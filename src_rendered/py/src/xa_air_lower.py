@@ -1717,6 +1717,8 @@ def xa_air_l_rt_builtin(hn):
         return [1, 1, "rt_b_read_file", "fs-ro"]
     elif al_equal(hn, "write-file"):
         return [2, 2, "rt_b_write_file", "fs-rw"]
+    elif al_equal(hn, "write-stdout"):
+        return [1, 1, "rt_b_write_stdout", "io"]
     elif al_equal(hn, "append-file"):
         return [2, 2, "rt_b_append_file", "fs-rw"]
     elif al_equal(hn, "xa-try"):

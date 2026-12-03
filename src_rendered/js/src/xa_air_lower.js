@@ -2064,6 +2064,8 @@ function xaAirLRtBuiltin(hn) {
     return [1n, 1n, "rt_b_read_file", "fs-ro"];
   } else if (al_equal(hn, "write-file")) {
     return [2n, 2n, "rt_b_write_file", "fs-rw"];
+  } else if (al_equal(hn, "write-stdout")) {
+    return [1n, 1n, "rt_b_write_stdout", "io"];
   } else if (al_equal(hn, "append-file")) {
     return [2n, 2n, "rt_b_append_file", "fs-rw"];
   } else if (al_equal(hn, "xa-try")) {

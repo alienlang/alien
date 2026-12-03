@@ -4487,6 +4487,7 @@
       (read-file p))))
 
 (xae-def-b-cap xae-b-write-file "write-file" !fs write-file str str)
+(xae-def-b-cap xae-b-write-stdout "write-stdout" !io write-stdout str)
 (xae-def-b-cap xae-b-append-file "append-file" !fs append-file str str)
 (xae-def-b-cap xae-b-read-line "read-line" !io read-line)
 (xae-def-b-cap xae-b-cli-args "cli-args" !io cli-args)
@@ -9402,6 +9403,7 @@
     (read-file (values (xae-b-read-file arg-vals genv) genv))
     (mmap-file (values (xae-b-read-file arg-vals genv) genv))
     (write-file (values (xae-b-write-file arg-vals genv) genv))
+    (write-stdout (values (xae-b-write-stdout arg-vals genv) genv))
     (append-file (values (xae-b-append-file arg-vals genv) genv))
     (read-line (values (xae-b-read-line arg-vals genv) genv))
     (cli-args (values (xae-b-cli-args arg-vals genv) genv))
@@ -9458,7 +9460,7 @@
                  string-length string-ref substring string-append string-downcase
                  sha256 hmac-sha256 char-code string-to-symbol symbol-to-string
                  string-to-number number-to-string
-                 funcall apply read-file mmap-file write-file append-file read-line cli-args
+                 funcall apply read-file mmap-file write-file write-stdout append-file read-line cli-args
                  format-sexp format-program parse-lisp print print-err error)))
          (m2 (xae-reg-builtins m1
                '(vec vec-ref vec-set vec-len vecp
@@ -9502,7 +9504,7 @@
 (def xae-make-pure-env () -> vec
   (let* ((env (xae-make-env-ex nil))
          (bm (xae-del-syms (xae-genv-bindings env)
-               '(read-file mmap-file write-file append-file read-line cli-args
+               '(read-file mmap-file write-file write-stdout append-file read-line cli-args
                  print print-err bytes-write-file
                  spawn self make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call

@@ -905,7 +905,7 @@ pub fn xat_stage0_vm_names() -> Val {
 
 /// Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO6); must NOT be in the VM list.
 pub fn xat_stage0_native_only_names() -> Val {
-    vec!["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-argv", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "append-file"]
+    vec!["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-argv", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "proc-spawn", "proc-write", "proc-read-line", "proc-wait", "append-file", "write-stdout"]
 }
 
 /// Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.

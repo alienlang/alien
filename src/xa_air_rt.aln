@@ -5232,7 +5232,7 @@
                  ("substring" 3) ("string_append" -1) ("string_downcase" 1) ("char_code" 1)
                  ("string_to_symbol" 1) ("symbol_to_string" 1) ("string_to_number" 1)
                  ("number_to_string" 1) ("funcall" -1) ("apply" -1) ("read_file" 1)
-                 ("write_file" 2) ("read_line" 0) ("cli_args" 0) ("format_sexp" 1)
+                 ("write_file" 2) ("write_stdout" 1) ("read_line" 0) ("cli_args" 0) ("format_sexp" 1)
                  ("format_program" 1) ("parse_lisp" 1) ("print" -1) ("print_err" -1)
                  ("xa_try" 1) ("error" -1)
                  ("vec" -1) ("vec_ref" 2) ("vec_set" 3) ("vec_len" 1) ("vecp" 1)

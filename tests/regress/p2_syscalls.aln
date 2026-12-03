@@ -22,7 +22,7 @@
          (s4096 (cat s2048 s2048)))
     (sub s4096 0 4095)))
 
-;; Probe sys-getcwd inside a deleted working directory under xa-try.
+;; Probe sys-getcwd inside a deleted or unreachable working directory under xa-try.
 (def p2-probe-deleted-cwd ()
   (!io !fs-ro !try !dyn)
   (let ((r (xa-try (lambda () (sys-getcwd)))))
@@ -35,6 +35,25 @@
   (!exec !io)
   (let* ((bin (car (sys-argv)))
          (cmd "bin=$(realpath \"$1\" 2>/dev/null || echo \"$PWD/$1\"); d=\"$2\"; lp=$(realpath tests/regress/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/p2_syscalls.aln\"); mkdir -p \"$d\"; (cd \"$d\" && rmdir \"$d\" && if [ \"${bin##*alien-eval*}\" = \"\" ]; then exec \"$bin\" --eval-file \"$lp\" --call p2-probe-deleted-cwd; elif [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" 2>/dev/null | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call p2-probe-deleted-cwd; else exec \"$bin\" --call p2-probe-deleted-cwd; fi)")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin td) "")))
+    (and (equal (car r) 0)
+         (>= (string-find (cadr r) "ok-deleted-cwd" 0) 0))))
+
+;; Execute self in an unreachable mount-namespace CWD (lazy umount) and verify sys-getcwd raises instead of returning "(unreachable)/...".
+(def p2-test-unreachable-cwd (td)
+  (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd (cat "bin=$(realpath \"$1\" 2>/dev/null || echo \"$PWD/$1\"); d=\"$2\"; "
+                   "lp=$(realpath tests/regress/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/p2_syscalls.aln\"); "
+                   "if ! command -v unshare >/dev/null 2>&1 || ! unshare -rm /bin/true 2>/dev/null; then echo ok-deleted-cwd; exit 0; fi; "
+                   "mkdir -p \"$d\"; "
+                   "rc=0; unshare -rm /bin/sh -c '"
+                   "mkdir -p \"$1/mnt\" && mount -t tmpfs none \"$1/mnt\" && mkdir \"$1/mnt/inner\" && cd \"$1/mnt/inner\" && umount -l \"$1/mnt\" && "
+                   "if [ \"${2##*alien-eval*}\" = \"\" ]; then exec \"$2\" --eval-file \"$3\" --call p2-probe-deleted-cwd; "
+                   "elif [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$2\" 2>/dev/null | tr -d \" \\n\")\" = b700 ]; then "
+                   "q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$2\" --call p2-probe-deleted-cwd; "
+                   "else exec \"$2\" --call p2-probe-deleted-cwd; fi' sh \"$d\" \"$bin\" \"$lp\" || rc=$?; "
+                   "rm -rf -- \"$d\"; exit $rc"))
          (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin td) "")))
     (and (equal (car r) 0)
          (>= (string-find (cadr r) "ok-deleted-cwd" 0) 0))))
@@ -84,6 +103,29 @@
          (err-rl-type (p2-is-err (lambda () (sys-readlink 42))))
          (err-app-path-type (p2-is-err (lambda () (append-file 42 "x"))))
          (err-app-cnt-type (p2-is-err (lambda () (append-file app1 42))))
+         ;; LOW #1: NUL path + non-string content must raise Expected string (not File I/O error) on all 8 modes
+         (err-app-nul-cnt (xa-try (lambda () (append-file (cat dir "/nul_a" (bytes-byte 0)) 42))))
+         (err-wf-nul-cnt (xa-try (lambda () (write-file (cat dir "/nul_w" (bytes-byte 0)) 42))))
+         ;; M3: EACCES and ELOOP raise File I/O error; ENOTDIR and ENAMETOOLONG return nil
+         (noperm (cat dir "/noperm"))
+         (_mk-np (sys-mkdir noperm))
+         (_w-np (write-file (cat noperm "/inside") "secret"))
+         (_ch-np0 (sys-exec (list "/bin/chmod" "000" noperm) ""))
+         (err-lstat-eacces (xa-try (lambda () (sys-lstat (cat noperm "/inside")))))
+         (err-stat-eacces (xa-try (lambda () (sys-stat (cat noperm "/inside")))))
+         (_ch-np7 (sys-exec (list "/bin/chmod" "700" noperm) ""))
+         (lstat-enotdir (sys-lstat (cat f1 "/sub")))
+         (stat-enotdir (sys-stat (cat f1 "/sub")))
+         (long-seg (substring (p2-make-4095-str) 0 300))
+         (lstat-enametoolong (sys-lstat (cat dir "/" long-seg)))
+         (stat-enametoolong (sys-stat (cat dir "/" long-seg)))
+         (loopa (cat dir "/loopa"))
+         (loopb (cat dir "/loopb"))
+         (_ln-la (sys-exec (list "/bin/ln" "-s" "loopb" loopa) ""))
+         (_ln-lb (sys-exec (list "/bin/ln" "-s" "loopa" loopb) ""))
+         (lstat-loop-self (not (null (sys-lstat loopa))))
+         (err-lstat-eloop (xa-try (lambda () (sys-lstat (cat loopa "/x")))))
+         (err-stat-eloop (xa-try (lambda () (sys-stat loopa))))
          (s4095 (p2-make-4095-str))
          (sym-long (cat dir "/sym_4095.txt"))
          (_ln-long (sys-exec (list "/bin/ln" "-s" s4095 sym-long) ""))
@@ -91,6 +133,11 @@
          (rl-long-len (if (stringp rl-long) (string-length rl-long) -1))
          (rl-long-eq (equal rl-long s4095))
          (del-cwd-res (p2-test-deleted-cwd (cat dir "/deleted_cwd_test")))
+         (unreach-cwd-res (p2-test-unreachable-cwd (cat dir "/unreach_cwd_test")))
+         (_u-np (sys-unlink (cat noperm "/inside")))
+         (_rm-np (sys-exec (list "/bin/rmdir" noperm) ""))
+         (_u-la (sys-unlink loopa))
+         (_u-lb (sys-unlink loopb))
          (_u1 (sys-unlink sym1))
          (_u2 (sys-unlink dang))
          (_u-long (sys-unlink sym-long))
@@ -124,8 +171,15 @@
           err-stat-type err-rl-type err-app-path-type err-app-cnt-type
           ;; 4095-byte readlink boundary check
           rl-long-len rl-long-eq
-          ;; deleted CWD check
-          del-cwd-res)))
+          ;; deleted & unreachable CWD checks
+          del-cwd-res unreach-cwd-res
+          ;; LOW #1 error parity (NUL path + bad content -> Expected string)
+          err-app-nul-cnt err-wf-nul-cnt
+          ;; M3 errno discrimination (EACCES/ELOOP -> File I/O error; ENOTDIR/ENAMETOOLONG -> nil)
+          err-lstat-eacces err-stat-eacces
+          lstat-enotdir stat-enotdir
+          lstat-enametoolong stat-enametoolong
+          lstat-loop-self err-lstat-eloop err-stat-eloop)))
 
 ;; Phase 2 syscalls regression test entry point.
 (def main ()

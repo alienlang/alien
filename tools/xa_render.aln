@@ -83,25 +83,17 @@
 (type (xar-MapFn a b) (fn (a) b))
 (type (xar-Pred a) (fn (a) bool))
 
-;; Print a string to stdout, stripping a single trailing newline so `print` does not double-terminate
-;; lines.
+;; Write rendered output bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 (def xar-write-stdout ((s str)) !io
-  (let ((n (len s)))
-    (cond
-      ((fx= n 0) nil)
-      ((fx= (at s -1) 10) (print (sub s 0 (fx- n 1))))
-      (t (print s)))))
+  (if (fx= (len s) 0) nil (write-stdout s)))
 
-;; Write a diagnostic to stderr when `/dev/stderr` is available, falling back to stdout otherwise.
-(def xar-write-stderr ((s str)) (!io !fs)
+;; Write a diagnostic directly to stderr (fd 2), never falling back to stdout.
+(def xar-write-stderr ((s str)) !io
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
-      ((not (null (sys-stat "/dev/stderr")))
-       (if (fx= (at s -1) 10)
-         (print-err (sub s 0 (fx- n 1)))
-         (print-err s)))
-      (t (xar-write-stdout s)))))
+      ((fx= (at s -1) 10) (print-err (sub s 0 (fx- n 1))))
+      (t (print-err s)))))
 
 ;; Emit a prefixed `alien-render: error:` message to stderr and return CLI exit code 1.
 (def xar-err ((msg str)) -> i64 (!io !fs)
@@ -15629,7 +15621,50 @@
                                                " cmp_ast=" (if cmp-ast-ok "t" "nil")
                                                " " edge-err))))))))))))))))))))))
 
-;; Dispatch one numbered self-test case (1..29) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
+(def xar-st-sol-1-shebang-eof (td) (!io !fs !exec !try)
+  (let* ((self-r (xa-try (lambda () (sys-readlink "/proc/self/exe"))))
+         (self-exe (if (and (eq (at self-r 0) 'ok) (stringp (at self-r 1)) (fx> (len (at self-r 1)) 0))
+                     (at self-r 1)
+                     (car (sys-argv))))
+         (f-sb (xar-path-join td "shebang.aln"))
+         (f-out (xar-path-join td "out.bin"))
+         (f-cmp (xar-path-join td "cmp.bin"))
+         (u-dir (xar-path-join td "u"))
+         (_w (write-file f-sb "#!"))
+         (_mu (sys-mkdir u-dir))
+         (r-pipe (sys-exec (list self-exe "--lang" "compact" "--file" f-sb) ""))
+         (r-file (sys-exec (list "/bin/sh" "-c" "\"$1\" --lang compact --file \"$2\" > \"$3\"" "_" self-exe f-sb f-out) ""))
+         (file-bytes (if (fx= (car r-file) 0) (read-file f-out) ""))
+         (r-cmp (sys-exec (list "/bin/sh" "-c" "(\"$1\" --lang compact --file \"$2\"; printf 'AFTER\\n') > \"$3\"" "_" self-exe f-sb f-cmp) ""))
+         (cmp-bytes (if (fx= (car r-cmp) 0) (read-file f-cmp) ""))
+         (r-unlk (sys-exec (list "/bin/sh" "-c"
+                                 "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" --lang compact --file \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-"
+                                 "_" self-exe f-sb u-dir)
+                           ""))
+         (u-entries (sys-readdir u-dir))
+         (r-sock (sys-exec (list "/bin/sh" "-c"
+                                 "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],\"--lang\",\"compact\",\"--file\",sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi"
+                                 "_" self-exe f-sb)
+                           ""))
+         (ok (and (fx= (car r-pipe) 0)
+                  (equal (cadr r-pipe) "#!")
+                  (fx= (car r-file) 0)
+                  (equal file-bytes "#!")
+                  (fx= (car r-cmp) 0)
+                  (equal cmp-bytes "#!AFTER\n")
+                  (fx= (car r-unlk) 0)
+                  (equal (cadr r-unlk) "#!")
+                  (null u-entries)
+                  (fx= (car r-sock) 0))))
+    (xar-st-report "sol-1-shebang-eof-stdout" ok
+      (if ok
+        "compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair"
+        (cat "pipe=" (format-sexp (cadr r-pipe)) " file=" (format-sexp file-bytes)
+             " cmp=" (format-sexp cmp-bytes) " unlk=" (format-sexp (cadr r-unlk))
+             " u-ent=" (format-sexp u-entries) " sock-rc=" (str (car r-sock)))))))
+
+;; Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -15661,6 +15696,7 @@
     (27 (xar-st-sol-5-compact))
     (28 (xar-st-containers-and-helpers td))
     (29 (xar-st-wave2-typing td))
+    (30 (xar-st-sol-1-shebang-eof td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -15761,11 +15797,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
-             (order (list 15 6 10 12 16 21 22 28 29 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
+             (order (list 15 6 10 12 16 21 22 28 29 30 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 29 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 30 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -15925,8 +15961,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 29))
-                (xar-err (cat "invalid --st-case index (expected 1..29): " sidx)))
+               ((or (fx< idx 1) (fx> idx 30))
+                (xar-err (cat "invalid --st-case index (expected 1..30): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t

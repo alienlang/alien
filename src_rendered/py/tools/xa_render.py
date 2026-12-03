@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 951 fns, 0 structs | 76 effectful]
-# effects: sys-exec=32, spawn=1
+# [Alien pure view (python) | 952 fns, 0 structs | 77 effectful]
+# effects: sys-exec=37, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -106,31 +106,24 @@ type XarMapFn[A, B] = Callable[[A], B]
 
 type XarPred[A] = Callable[[A], bool]
 
-# Print a string to stdout, stripping a single trailing newline so `print` does not double-terminate
-# lines.
+# Write rendered output bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 # !caps: !io
 def xar_write_stdout(s: str):
-    n = al_len(s)
-    if al_num_eq(n, 0):
+    if al_num_eq(al_len(s), 0):
         return None
-    elif al_num_eq(al_at(s, -1), 10):
-        return print(al_sub(s, 0, al_wrap((n - 1))))
     else:
-        return print(s)
+        return write_stdout(s)
 
-# Write a diagnostic to stderr when `/dev/stderr` is available, falling back to stdout otherwise.
-# !caps: (!io !fs)
+# Write a diagnostic directly to stderr (fd 2), never falling back to stdout.
+# !caps: !io
 def xar_write_stderr(s: str):
     n = al_len(s)
     if al_num_eq(n, 0):
         return None
-    elif (not (sys_stat("/dev/stderr") is None)):
-        if al_num_eq(al_at(s, -1), 10):
-            return print_err(al_sub(s, 0, al_wrap((n - 1))))
-        else:
-            return print_err(s)
+    elif al_num_eq(al_at(s, -1), 10):
+        return print_err(al_sub(s, 0, al_wrap((n - 1))))
     else:
-        return xar_write_stdout(s)
+        return print_err(s)
 
 # Emit a prefixed `alien-render: error:` message to stderr and return CLI exit code 1.
 # !caps: (!io !fs)
@@ -13203,7 +13196,29 @@ def xar_st_wave2_typing(td):
         cmp_ast, _a8, _b8, _c8, _d8 = xar_render_compact(forms, "", {})
         return xar_with_py_js_check(td, "w2ty", py, js, py_syn_ok, py_syn_err, js_syn_ok, js_syn_err, (lambda gp: (lambda ep: (write_file(gp, go_out), write_file(ep, erl_out), (lambda go_fmt_ok, go_fmt_err: (lambda erlc_ok, erlc_err: (xar_safe_unlink(gp), xar_safe_unlink(ep), xar_safe_unlink(xar_path_join(td, "alien_mod.beam")), (lambda pyb: (lambda nodeb: (lambda py_want: (lambda js_want: (lambda pr: (lambda jr: (lambda py_run: (lambda js_run: (lambda py_chk: (lambda js_chk: (lambda ts_chk: (lambda rs_chk: (lambda go_chk: (lambda erl_chk: (lambda cmp_src_ok: (lambda cmp_ast_ok: (lambda ok: (lambda edge_ok, edge_err: (lambda all_ok: xar_st_report("wave2-typing-all-langs", all_ok, ("fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok" if al_truthy(all_ok) else ("py_syn=" + xar_okstr(py_syn_ok, py_syn_err) + " js_syn=" + xar_okstr(js_syn_ok, js_syn_err) + " gofmt=" + xar_okstr(go_fmt_ok, go_fmt_err) + " erlc=" + xar_okstr(erlc_ok, erlc_err) + " py_run=" + ("t" if al_truthy(py_run) else ("nil:" + xar_trim(head(tail(pr))) + "|" + xar_trim(nth(2, pr)))) + " js_run=" + ("t" if al_truthy(js_run) else ("nil:" + xar_trim(head(tail(jr))) + "|" + xar_trim(nth(2, jr)))) + " py=" + ("t" if al_truthy(py_chk) else "nil") + " js=" + ("t" if al_truthy(js_chk) else "nil") + " ts=" + ("t" if al_truthy(ts_chk) else "nil") + " rs=" + ("t" if al_truthy(rs_chk) else "nil") + " go=" + ("t" if al_truthy(go_chk) else "nil") + " erl=" + ("t" if al_truthy(erl_chk) else "nil") + " cmp_src=" + ("t" if al_truthy(cmp_src_ok) else "nil") + " cmp_ast=" + ("t" if al_truthy(cmp_ast_ok) else "nil") + " " + edge_err))))((edge_ok if al_truthy(ok) else None)))(*(xar_st_wave2_edge_checks(td))))((((((((((((((cmp_ast_ok if al_truthy(cmp_src_ok) else None) if al_truthy(erl_chk) else None) if al_truthy(go_chk) else None) if al_truthy(rs_chk) else None) if al_truthy(ts_chk) else None) if al_truthy(js_chk) else None) if al_truthy(py_chk) else None) if al_truthy(js_run) else None) if al_truthy(py_run) else None) if al_truthy(erlc_ok) else None) if al_truthy(go_fmt_ok) else None) if al_truthy(js_syn_ok) else None) if al_truthy(py_syn_ok) else None)))((((al_bool((not al_truthy(xar_str_contains_p(cmp_ast, "(fn nil ")))) and (al_bool((not al_truthy(xar_str_contains_p(cmp_ast, "(defun ")))) and al_bool((not al_truthy(xar_str_contains_p(cmp_ast, "(defun-local ")))))) if al_truthy(xar_has_all(cmp_ast, "(type score i64)", "(type env (map str i64))", "(type (table v) (map str v))", "(type thunk (fn () i64))", "(def (swap a b)", "(def- (id t)", "(def (apply-fn a b)", "(def- (const-fn a b)")) else None) if (not (head(xar_parse_lisp(cmp_ast)) is None)) else None)))((((al_bool((not al_truthy(xar_str_contains_p(cmp_src, "(defun ")))) and al_bool((not al_truthy(xar_str_contains_p(cmp_src, "(defun-local "))))) if al_truthy(xar_has_all(cmp_src, "(type Score i64)", "(type Env (map str i64))", "(type (Table v) (map str v))", "(type Thunk (fn () i64))", "(def (swap a b) ((p (pair a b))) -> (pair b a)", "(def- (id t) ((x t)) -> t", "(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b", "(def- (const-fn a b) ((x a) (y b)) -> a")) else None) if (not (head(xar_parse_lisp(cmp_src)) is None)) else None)))(xar_has_all(erl_out, "-export_type([score/0, env/0, table/1, thunk/0, mapper/2, phantom/1, polymod__boxtable/1]).", "-type score() :: integer().", "-type env() :: #{string() => integer()}.", "-type table(V) :: #{string() => V}.", "-type thunk() :: fun(() -> integer()).", "-type mapper(A, B) :: fun((list(A), fun((A) -> B)) -> list(B)).", "-type phantom(_V) :: integer().", "-type polymod__boxtable(V) :: #{string() => V}.", "-spec swap({A, B}) -> {B, A}.", "-spec id(T) -> T.", "-spec run_thunk(fun(() -> integer())) -> score().", "-spec combine2(fun((integer(), string()) -> boolean()), integer(), string()) -> boolean().", "polymod__mswap/1", "-spec polymod__mswap({A, B}) -> {B, A}.", "al_vecp(P)", "al_len(P)", "al_at(P, 0)")))(xar_has_all(go_out, "type Score = int64", "type Env = map[string]int64", "type Table[V any] = map[string]V", "type Thunk = func() int64", "type Mapper[A any, B any] = func([]A, func(A) B) []B", "func swap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A }", "func id[T any](x T) T", "func runThunk(f func() int64) Score", "func combine2(f func(int64, string) bool, n int64, s string) bool", "type Polymod__BoxTable[V any] = map[string]V", "func polymod__mswap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A }")))(xar_has_all(rs, "pub type Score = i64;", "pub type Env = HashMap<String, i64>;", "pub type Table<V> = HashMap<String, V>;", "pub type Thunk = Box<dyn Fn() -> i64>;", "pub type Mapper<A, B> = Box<dyn Fn(Vec<A>, Box<dyn Fn(A) -> B>) -> Vec<B>>;", "pub fn swap<A, B>(p: (A, B)) -> (B, A)", "fn id<T>(x: T) -> T", "let y: T = x;", "pub fn run_thunk(f: impl Fn() -> i64) -> Score", "pub fn combine2(f: impl Fn(i64, String) -> bool, n: i64, s: String) -> bool", "pub mod polymod", "pub type BoxTable<V> = HashMap<String, V>;", "pub fn mswap<A, B>(p: (A, B)) -> (B, A)")))(xar_has_all(ts, "export type Score = bigint;", "export type Env = ReadonlyMap<string, bigint>;", "export type Table<V> = ReadonlyMap<string, V>;", "export type Thunk = (() => bigint);", "export type Mapper<A, B> = ((a0: readonly A[], a1: ((a0: A) => B)) => readonly B[]);", "export function swap<A, B>(p: [A, B]): [B, A]", "function id<T>(x: T): T", "const y: T = x;", "export function runThunk(f: (() => bigint)): Score", "export function combine2(f: ((a0: bigint, a1: string) => boolean), n: bigint, s: string): boolean", "export namespace polymod", "export type BoxTable<V> = ReadonlyMap<string, V>;", "export function mswap<A, B>(p: [A, B]): [B, A]")))(xar_has_all(js, "/** @typedef {bigint} Score */", "/** @typedef {ReadonlyMap<string, bigint>} Env */", "/** @template V @typedef {ReadonlyMap<string, V>} Table */", "/** @template A, B @param {[A, B]} p @returns {[B, A]} */\nfunction swap(p)", "/** @template T @param {T} x @returns {T} */\nfunction id(x)", "/** @template V @typedef {ReadonlyMap<string, V>} Polymod__BoxTable */", "/** @template A, B @param {[A, B]} p @returns {[B, A]} */\nfunction polymod__mswap(p)")))(xar_has_all(py, "# Integer score alias.\ntype Score = int", "# String-to-i64 environment map.\ntype Env = dict[str, int]", "type Table[V] = dict[str, V]", "type Thunk = Callable[[], int]", "type Mapper[A, B] = Callable[[list[A], Callable[[A], B]], list[B]]", "# Swap the two elements of a pair.\ndef swap[A, B](p: tuple[A, B]) -> tuple[B, A]:", "def id[T](x: T) -> T:", "y: T = x", "def apply_fn[A, B](f: Callable[[A], B], x: A) -> B:", "def run_thunk(f: Callable[[], int]) -> Score:", "def combine2(f: Callable[[int, str], bool], n: int, s: str) -> bool:", "type Polymod__BoxTable[V] = dict[str, V]", "def polymod__mswap[A, B](p: tuple[A, B]) -> tuple[B, A]:", "polymod__mid(")))((al_bool(al_num_eq(head(jr), 0)) and al_equal(xar_trim(head(tail(jr))), js_want))))((al_bool(al_num_eq(head(pr), 0)) and al_equal(xar_trim(head(tail(pr))), py_want))))(((xar_skip("node", "wave2-typing node", (td + "/x")), [0, js_want, ""])[-1] if al_equal(nodeb, "") else sys_exec([nodeb, "-"], (js + "\nconsole.log(useMod().map(String).join(','));\n")))))(((xar_skip("python3", "wave2-typing python", (td + "/x")), [0, py_want, ""])[-1] if al_equal(pyb, "") else sys_exec([pyb, "-"], (py + "\nprint(use_mod())\n")))))("42,7,99,5,20"))("[42, 7, 99, 5, 20]"))(xar_which_cached("node", td)))(xar_which_cached("python3", td)))[-1])(*(xar_validate_erl(ep, td))))(*(xar_validate_go(gp))))[-1])(xar_path_join(td, "alien_mod.erl")))(xar_path_join(td, "w2_typing.go")))
 
-# Dispatch one numbered self-test case (1..29) in an isolated temp directory for `--st-case` worker subprocesses.
+# Sol-1 + Rev-H1: CLI compact stdout must preserve EOF-only `#!` (exact bytes 23 21) on pipe, file, compound redirect, unlinked fd (0 files created), and socketpair.
+# !caps: (!io !fs !exec !try)
+def xar_st_sol_1_shebang_eof(td):
+    self_r = xa_try((lambda : sys_readlink("/proc/self/exe")))
+    self_exe = (al_at(self_r, 1) if (al_eq(al_at(self_r, 0), sym("ok")) and stringp(al_at(self_r, 1)) and (al_len(al_at(self_r, 1)) > 0)) else head(sys_argv()))
+    f_sb = xar_path_join(td, "shebang.aln")
+    f_out = xar_path_join(td, "out.bin")
+    f_cmp = xar_path_join(td, "cmp.bin")
+    u_dir = xar_path_join(td, "u")
+    _w = write_file(f_sb, "#!")
+    _mu = sys_mkdir(u_dir)
+    r_pipe = sys_exec([self_exe, "--lang", "compact", "--file", f_sb], "")
+    r_file = sys_exec(["/bin/sh", "-c", "\"$1\" --lang compact --file \"$2\" > \"$3\"", "_", self_exe, f_sb, f_out], "")
+    file_bytes = (read_file(f_out) if al_num_eq(head(r_file), 0) else "")
+    r_cmp = sys_exec(["/bin/sh", "-c", "(\"$1\" --lang compact --file \"$2\"; printf 'AFTER\\n') > \"$3\"", "_", self_exe, f_sb, f_cmp], "")
+    cmp_bytes = (read_file(f_cmp) if al_num_eq(head(r_cmp), 0) else "")
+    r_unlk = sys_exec(["/bin/sh", "-c", "exec 3<>\"$3/t\"; rm -f -- \"$3/t\"; \"$1\" --lang compact --file \"$2\" >&3 || exit 1; cat /proc/self/fd/3; exec 3>&-", "_", self_exe, f_sb, u_dir], "")
+    u_entries = sys_readdir(u_dir)
+    r_sock = sys_exec(["/bin/sh", "-c", "if command -v python3 >/dev/null 2>&1; then python3 -c 'import socket,subprocess,sys; a,b=socket.socketpair(); subprocess.run([sys.argv[1],\"--lang\",\"compact\",\"--file\",sys.argv[2]],stdout=b,check=True); b.close(); data=a.recv(64); a.close(); sys.exit(0 if data==b\"#!\" else 1)' \"$1\" \"$2\"; else exit 0; fi", "_", self_exe, f_sb], "")
+    ok = (al_bool(al_num_eq(head(r_pipe), 0)) and (al_equal(head(tail(r_pipe)), "#!") and (al_bool(al_num_eq(head(r_file), 0)) and (al_equal(file_bytes, "#!") and (al_bool(al_num_eq(head(r_cmp), 0)) and (al_equal(cmp_bytes, "#!AFTER\n") and (al_bool(al_num_eq(head(r_unlk), 0)) and (al_equal(head(tail(r_unlk)), "#!") and (al_bool((u_entries is None)) and al_bool(al_num_eq(head(r_sock), 0)))))))))))
+    return xar_st_report("sol-1-shebang-eof-stdout", ok, ("compact CLI stdout preserves exact EOF-only #! bytes (23 21) on pipe, file, compound redirect, unlinked fd, and socketpair" if al_truthy(ok) else ("pipe=" + format_sexp(head(tail(r_pipe))) + " file=" + format_sexp(file_bytes) + " cmp=" + format_sexp(cmp_bytes) + " unlk=" + format_sexp(head(tail(r_unlk))) + " u-ent=" + format_sexp(u_entries) + " sock-rc=" + str(head(r_sock)))))
+
+# Dispatch one numbered self-test case (1..30) in an isolated temp directory for `--st-case` worker subprocesses.
 # !caps: (!io !fs !exec !try)
 def xar_st_run_one(idx, td):
     __xar_case_k = idx
@@ -13265,6 +13280,8 @@ def xar_st_run_one(idx, td):
         return xar_st_containers_and_helpers(td)
     elif al_equal(__xar_case_k, 29):
         return xar_st_wave2_typing(td)
+    elif al_equal(__xar_case_k, 30):
+        return xar_st_sol_1_shebang_eof(td)
     else:
         return None
 
@@ -13379,11 +13396,11 @@ def xar_run_self_test():
         t0 = sys_time_ns()
         argv0 = head(sys_argv())
         self_exe = (argv0 if (stringp(argv0) and (string_find(argv0, "/", 0) >= 0)) else "/proc/self/exe")
-        order = [15, 6, 10, 12, 16, 21, 22, 28, 29, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11]
+        order = [15, 6, 10, 12, 16, 21, 22, 28, 29, 30, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11]
         pids = xar_st_spawn_workers(self(), self_exe, td, 6, None)
         rem, pend, active = xar_st_dispatch_init(pids, order, 0, {})
         rmap = xar_st_pool_loop(rem, pend, 6, {}, active)
-        all_ok, nskip = xar_st_collect(1, 29, td, rmap, True, 0)
+        all_ok, nskip = xar_st_collect(1, 30, td, rmap, True, 0)
         ms = xar_format_ms((sys_time_ns() - t0))
         print(("SUMMARY: " + ("all checks PASS" if al_truthy(all_ok) else "FAIL present") + "; SKIP=" + str(nskip) + " optional-tool checks skipped (not counted as PASS)"))
         xar_rm_temp_dir(td)
@@ -13547,8 +13564,8 @@ def xa_cli_main():
             return xar_err(("invalid --st-case index: " + sidx))
         else:
             idx = al_int(sidx)
-            if ((idx < 1) or (idx > 29)):
-                return xar_err(("invalid --st-case index (expected 1..29): " + sidx))
+            if ((idx < 1) or (idx > 30)):
+                return xar_err(("invalid --st-case index (expected 1..30): " + sidx))
             elif al_truthy(xar_st_run_one(idx, nth(2, args))):
                 return 0
             else:
