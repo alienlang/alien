@@ -157,6 +157,37 @@
                  tally))))
     (run-modes repo-dir alien "m0_num_test" "tests/ml/m0_num_test.aln" nil "M0_ALL_TESTS_PASSED" (ml-modes) t1)))
 
+;; Build a pure --caps none probe source importing all 5 M1a modules.
+(def m1a-pure-probe-src () -> str
+  (cat "(import exp.ml.gpu_ir :as ir)\n"
+       "(import exp.ml.kernels :as k)\n"
+       "(import exp.ml.gpu_fe :as fe)\n"
+       "(import exp.ml.gpu_verify :as gv)\n"
+       "(import exp.ml.simt_sim :as sim)\n\n"
+       ";; Smoke-test pure --caps none compilation of all M1a modules.\n"
+       "(def main () -> str\n"
+       "  (let* ((p (fe/parse-kernel (k/kernel-vec-add-f32)))\n"
+       "         (v (if (eq (car p) 'ok) (gv/verify-kernel (cdr p)) p)))\n"
+       "    (if (eq (car v) 'ok)\n"
+       "      \"M1A_PURE_CAPS_NONE_OK\"\n"
+       "      (error \"m1a pure probe failed\"))))\n"))
+
+;; Run the M1a suite: --caps none purity check on all 5 M1a modules plus m1a_gpu_sim_test across all modes.
+(def run-m1a (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
+  (let* ((probe-path (sh/path-join tmp-dir "m1a_pure_probe.aln"))
+         (wr (sh/write-atomic probe-path (m1a-pure-probe-src) 384))
+         (t1 (if (not wr)
+               (progn
+                 (print (cat "[FAIL] m1a pure probe write failed: " probe-path))
+                 (tally-fail tally))
+               (run-marker-check repo-dir
+                 "m1a pure --caps none (gpu_ir + kernels + gpu_fe + gpu_verify + simt_sim)"
+                 (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" probe-path "--run" "main")
+                 nil
+                 "M1A_PURE_CAPS_NONE_OK"
+                 tally))))
+    (run-modes repo-dir alien "m1a_gpu_sim_test" "tests/ml/m1a_gpu_sim_test.aln" nil "M1A_ALL_TESTS_PASSED" (ml-modes) t1)))
+
 ;; Run a future milestone suite if its test file exists, or print [SKIP] cleanly otherwise.
 (def run-optional-suite (repo-dir alien name rel-file marker tally) (!io !fs-ro !exec)
   (let ((full (sh/path-join repo-dir rel-file)))
@@ -171,14 +202,16 @@
   (let* ((all-p (equal section "all"))
          (t0 (tally-init))
          (t1 (if (or all-p (equal section "m0")) (run-m0 repo-dir alien tmp-dir t0) t0))
-         (t2 (if (or all-p (equal section "m1a")) (run-optional-suite repo-dir alien "m1a" "tests/ml/m1a_test.aln" "M1A_ALL_TESTS_PASSED" t1) t1))
-         (t3 (if (or all-p (equal section "m1b")) (run-optional-suite repo-dir alien "m1b" "tests/ml/m1b_test.aln" "M1B_ALL_TESTS_PASSED" t2) t2))
-         (t4 (if (or all-p (equal section "m2")) (run-optional-suite repo-dir alien "m2" "tests/ml/m2_test.aln" "M2_ALL_TESTS_PASSED" t3) t3))
-         (t5 (if (or all-p (equal section "m3")) (run-optional-suite repo-dir alien "m3" "tests/ml/m3_test.aln" "M3_ALL_TESTS_PASSED" t4) t4))
-         (t6 (if (or all-p (equal section "m4")) (run-optional-suite repo-dir alien "m4" "tests/ml/m4_test.aln" "M4_ALL_TESTS_PASSED" t5) t5)))
+         (t2 (if (or all-p (equal section "m1a")) (run-m1a repo-dir alien tmp-dir t1) t1))
+         (t3 (if (or all-p (equal section "m1b")) (run-optional-suite repo-dir alien "m1b" "tests/ml/m1b_ptx_test.aln" "M1B_ALL_TESTS_PASSED" t2) t2))
+         (t4 (if (or all-p (equal section "m2a")) (run-optional-suite repo-dir alien "m2a" "tests/ml/m2a_rt_test.aln" "M2A_ALL_TESTS_PASSED" t3) t3))
+         (t5 (if (or all-p (equal section "m2b")) (run-optional-suite repo-dir alien "m2b" "tests/ml/m2b_tensor_ops_test.aln" "M2B_ALL_TESTS_PASSED" t4) t4))
+         (t6 (if (or all-p (equal section "m3a")) (run-optional-suite repo-dir alien "m3a" "tests/ml/m3a_autograd_test.aln" "M3A_ALL_TESTS_PASSED" t5) t5))
+         (t7 (if (or all-p (equal section "m3b")) (run-optional-suite repo-dir alien "m3b" "tests/ml/m3b_fuse_test.aln" "M3B_ALL_TESTS_PASSED" t6) t6))
+         (t8 (if (or all-p (equal section "m4")) (run-optional-suite repo-dir alien "m4" "tests/ml/m4_model_train_test.aln" "M4_ALL_TESTS_PASSED" t7) t7)))
     (if (or all-p (equal section "m5"))
-      (run-optional-suite repo-dir alien "m5" "tests/ml/m5_test.aln" "M5_ALL_TESTS_PASSED" t6)
-      t6)))
+      (run-optional-suite repo-dir alien "m5" "tests/ml/m5_dist_test.aln" "M5_ALL_TESTS_PASSED" t8)
+      t8)))
 
 ;; Entry point parsing CLI arguments, running selected ML suites, and returning exit status 0 iff zero failures.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
@@ -187,12 +220,12 @@
     (cond
       ((or (equal section "-h") (equal section "--help"))
        (progn
-         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2|m3|m4|m5]")
+         (print "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5]")
          0))
       ((or (and (pairp args) (not (null (cdr args))))
-           (not (member section (list "all" "m0" "m1a" "m1b" "m2" "m3" "m4" "m5"))))
+           (not (member section (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5"))))
        (progn
-         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2|m3|m4|m5]")
+         (print-err "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5]")
          2))
       (t
        (let ((repo-dir (resolve-repo-dir)))
