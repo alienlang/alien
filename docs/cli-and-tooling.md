@@ -36,9 +36,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make check` | Runs the consolidated full verification gate (`test` + `examples` + `verify` in one run with zero duplicate work). |
 | `make fuzz` | Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle. |
 | `make examples` | Compiles and runs the pure-Lisp showcase examples in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). |
-| `make bench` | Runs the 4-language head-to-head Mini-Alien benchmark suite (Alien `-O1`/`-O2` vs Python, C, and Rust) and automatically updates benchmark charts and tables (`update-bench-docs`). |
+| `make bench` | Runs the 6-language head-to-head Mini-Alien benchmark suite (Alien `-O1`/`-O2` vs C, Rust, Go, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`). |
 | `make verify` | Runs Workload 5 Lean 4.36.0 extraction, the 504 suite proofs (minimum counts asserted by the harness), and the Live IR, Live Opt-Cert, Live `seccomp-bpf` Bytecode Parity, and Live 135/139-Opcode CFG/Encoder gates, then updates benchmark charts and tables (`update-bench-docs`). **Needs `python3` + `lean`; fails closed (exit 1) without them.** |
-| `make update-bench-docs` | Regenerates the 5 benchmark SVG charts (`docs/assets/bench-*.svg`) and updates auto-generated tables in `README.md` and `docs/benchmarks.md` from `bench/results.json` and `bench/verify/verif_results.json` (prints `[SKIP]` if `python3` is missing; run `python3 scripts/update-bench-docs.py --check` to verify freshness). |
+| `make update-bench-docs` | Regenerates the 6 benchmark SVG charts (`docs/assets/bench-*.svg`) and updates auto-generated tables and highlights in `README.md` and `docs/benchmarks.md` from `bench/results.json` and `bench/verify/verif_results.json` (prints `[SKIP]` if `python3` is missing; run `python3 scripts/update-bench-docs.py --check` to verify freshness). |
 | `make bootstrap` | **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile `bootstrap/stage0_vm.c`, bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`. |
 | `make setup-deps` | Runs `./scripts/setup-deps.sh` to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`). |
 | `make check-deps` / `make deps` | Runs `./scripts/setup-deps.sh --check` or `sh tools/run_tests.sh deps` dependency preflight. |
@@ -132,7 +132,7 @@ Everything outside the core and the two exceptions above is optional and enables
 | `node` / `python3` | Renderer output execution & syntax checks (`alien-render --self-test`), Python benchmark arm | `[SKIP]` per missing tool |
 | `python3` + `lean` *(for `make verify` only)* | Workload 5 proof harness (`bench/verify/run_verify.sh` + `audit_verif.py`) | **`make verify` FAILS (exit 1)** — never passes without running Lean proof stages (stated exception) |
 | `cc` (C11 + `libm`) | One-time cold `make bootstrap` (`bootstrap/stage0_vm.c`) on a host without `build/alien-compiler` (stated exception) | Not needed once a compiler binary exists |
-| `gcc` / `rustc` (+`cargo`) | C and Rust baselines in `make bench` | Those arms `[SKIP]`; Alien arms still run |
+| `gcc` / `rustc` (+`cargo`) / `go` / `erlc`+`erl` | C, Rust, Go, and Erlang/OTP baselines in `make bench` | Those arms `[SKIP]`; Alien arms still run |
 | `lean` (`~/.local/lean4/bin/lean`, `~/.local/bin/lean`, `~/.elan/bin/lean`, or `PATH`) | Lean 4 kernel checks (`--verify`, `alien-lean --self-test`, `alien-fuzz --lean-oracle`, `make verify`) | `[SKIP]` in `make test`/`alien-lean --self-test`; FAIL in `make verify` |
 | `make` | Convenience build/test targets | Use `sh tools/run_tests.sh [-j N] [deps\|test\|examples\|verify\|all\|fuzz]` (POSIX `sh`, zero Python for `deps\|test\|examples\|fuzz`) |
 

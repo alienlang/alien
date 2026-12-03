@@ -1,60 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 316" width="820" height="316" role="img" aria-label="Workload 5: Lean 4 Formal Verifiability">
-  <title>Workload 5: Lean 4 Formal Verifiability</title>
-  <desc>Three-panel comparison of handwritten Lean 4 proof LOC, manual proof hypotheses, and static safety hazards (lower is better).</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" role="img" aria-label="Formal Verifiability with Lean 4: Why Purity, Immutability &amp; GC Matter">
+  <title>Formal Verifiability with Lean 4: Why Purity, Immutability &amp; GC Matter</title>
+  <desc>Three-panel comparison of handwritten Lean 4 proof LOC, manual proof hypotheses, and static verification hazards across all 6 languages (lower is better).</desc>
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
   </style>
-  <rect x="0.5" y="0.5" width="819" height="315" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-  <text x="22" y="29" font-size="16" font-weight="700" fill="#1f2328">Workload 5: Lean 4.36.0 Formal Verifiability</text>
-  <text x="22" y="46" font-size="11.5" fill="#57606a">Lower is better · 7/7 universal theorems kernel-checked (0 sorry, 0 sorryAx) + static hazard surface audit</text>
-  <rect x="22.0" y="60.0" width="248.0" height="224.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-  <text x="36.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Handwritten Proof LOC</text>
+  <rect x="0.5" y="0.5" width="819" height="399" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <text x="22" y="29" font-size="15.5" font-weight="700" fill="#1f2328">Formal Verifiability with Lean 4.36.0: Why Purity, Immutability &amp; GC Matter</text>
+  <text x="22" y="46" font-size="11.5" fill="#57606a">Lower is better · 7/7 universal theorems kernel-checked (0 sorry, 0 sorryAx) + 6-language static hazard audit</text>
+  <rect x="22.0" y="60.0" width="248.0" height="244.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="36.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Handwritten Lean 4 Proof LOC</text>
   <text x="36.0" y="97.0" font-size="10" fill="#57606a">7 universal theorems in Lean 4</text>
-  <text x="36.0" y="126.0" font-size="11" font-weight="700" fill="#1f2328">Alien (--pure)</text>
-  <text x="256.0" y="126.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">101 LOC</text>
-  <rect x="36.0" y="132.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="132.0" width="43.2" height="11.0" rx="3" fill="#0f766e"/>
-  <text x="36.0" y="155.0" font-size="9.5" fill="#6e7781">+924 LOC auto-extracted in 3.47 ms</text>
-  <text x="36.0" y="192.0" font-size="11" font-weight="600" fill="#57606a">C11 Machine Model</text>
-  <text x="256.0" y="192.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">514 LOC</text>
-  <rect x="36.0" y="198.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="198.0" width="220.0" height="11.0" rx="3" fill="#475569"/>
-  <text x="36.0" y="221.0" font-size="9.5" fill="#6e7781">Manual heap + int64 UB model</text>
-  <rect x="36.0" y="252.0" width="220.0" height="22" rx="5" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="146.0" y="266.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">5.09x less handwritten Lean</text>
-  <rect x="286.0" y="60.0" width="248.0" height="224.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="36.0" y="132.0" font-size="11" font-weight="700" fill="#1f2328">Alien (--pure)</text>
+  <text x="256.0" y="132.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">101 LOC</text>
+  <rect x="36.0" y="138.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="138.0" width="43.2" height="11.0" rx="3" fill="#0f766e"/>
+  <text x="36.0" y="162.0" font-size="9.5" fill="#57606a">3.5 ms mechanical AST extraction (968 LOC)</text>
+  <text x="36.0" y="202.0" font-size="11" font-weight="600" fill="#57606a">C11 Machine Model</text>
+  <text x="256.0" y="202.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">514 LOC</text>
+  <rect x="36.0" y="208.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
+  <rect x="36.0" y="208.0" width="220.0" height="11.0" rx="3" fill="#475569"/>
+  <text x="36.0" y="232.0" font-size="9.5" fill="#57606a">Manual heap + int64 UB model</text>
+  <rect x="36.0" y="270.0" width="220.0" height="22" rx="5" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="146.0" y="284.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0f766e">5.1x less handwritten Lean</text>
+  <rect x="286.0" y="60.0" width="248.0" height="244.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="300.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Manual Proof Hypotheses</text>
-  <text x="300.0" y="97.0" font-size="10" fill="#57606a">Explicit preconditions across 7 thms</text>
-  <text x="300.0" y="126.0" font-size="11" font-weight="700" fill="#1f2328">Alien (--pure)</text>
-  <text x="520.0" y="126.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">1</text>
-  <rect x="300.0" y="132.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="300.0" y="132.0" width="4.2" height="11.0" rx="3" fill="#0f766e"/>
-  <text x="300.0" y="155.0" font-size="9.5" fill="#6e7781">k1 ≠ k2 key distinctness only</text>
-  <text x="300.0" y="192.0" font-size="11" font-weight="600" fill="#57606a">C11 Machine Model</text>
-  <text x="520.0" y="192.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">53</text>
-  <rect x="300.0" y="198.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="300.0" y="198.0" width="220.0" height="11.0" rx="3" fill="#475569"/>
-  <text x="300.0" y="221.0" font-size="9.5" fill="#6e7781">validPtr, nonAliasing, MemFrame, UB</text>
-  <rect x="300.0" y="252.0" width="220.0" height="22" rx="5" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="410.0" y="266.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">53.0x fewer proof preconditions</text>
-  <rect x="550.0" y="60.0" width="248.0" height="224.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-  <text x="564.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Static Safety Hazards</text>
-  <text x="564.0" y="97.0" font-size="10" fill="#57606a">Mutation, ptr, alloc, unsafe, FFI, UB</text>
-  <text x="564.0" y="122.0" font-size="11" font-weight="700" fill="#1f2328">Alien (--pure)</text>
-  <text x="784.0" y="122.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">0</text>
-  <rect x="564.0" y="128.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <line x1="564.5" y1="128.0" x2="564.5" y2="139.0" stroke="#0f766e" stroke-width="1"/>
-  <text x="564.0" y="160.0" font-size="11" font-weight="600" fill="#57606a">Python</text>
-  <text x="784.0" y="160.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">106</text>
-  <rect x="564.0" y="166.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="564.0" y="166.0" width="24.1" height="11.0" rx="3" fill="#6b8cae"/>
-  <text x="564.0" y="198.0" font-size="11" font-weight="600" fill="#57606a">Rust</text>
-  <text x="784.0" y="198.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">145</text>
-  <rect x="564.0" y="204.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="564.0" y="204.0" width="33.0" height="11.0" rx="3" fill="#b45309"/>
-  <text x="564.0" y="236.0" font-size="11" font-weight="600" fill="#57606a">C11</text>
-  <text x="784.0" y="236.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">967</text>
-  <rect x="564.0" y="242.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
-  <rect x="564.0" y="242.0" width="220.0" height="11.0" rx="3" fill="#475569"/>
-  <text x="22" y="304" font-size="10" fill="#6e7781">Source: bench/verify/verif_results.json · +504 formal security/compiler theorems (0 sorry)</text>
+  <text x="300.0" y="97.0" font-size="10" fill="#57606a">Preconditions across 7 universal thms</text>
+  <text x="300.0" y="132.0" font-size="11" font-weight="700" fill="#1f2328">Alien (--pure)</text>
+  <text x="520.0" y="132.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">1</text>
+  <rect x="300.0" y="138.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
+  <rect x="300.0" y="138.0" width="4.2" height="11.0" rx="3" fill="#0f766e"/>
+  <text x="300.0" y="162.0" font-size="9.5" fill="#57606a">k1 ≠ k2 only (no ptr/alias/UB)</text>
+  <text x="300.0" y="202.0" font-size="11" font-weight="600" fill="#57606a">C11 Machine Model</text>
+  <text x="520.0" y="202.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">53</text>
+  <rect x="300.0" y="208.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
+  <rect x="300.0" y="208.0" width="220.0" height="11.0" rx="3" fill="#475569"/>
+  <text x="300.0" y="232.0" font-size="9.5" fill="#57606a">validPtr, nonAliasing, MemFrame, UB</text>
+  <rect x="300.0" y="270.0" width="220.0" height="22" rx="5" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="410.0" y="284.5" text-anchor="middle" font-size="10.2" font-weight="700" fill="#0f766e">53x fewer proof preconditions</text>
+  <rect x="550.0" y="60.0" width="248.0" height="244.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="564.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Static Verification Hazards</text>
+  <text x="564.0" y="97.0" font-size="10" fill="#57606a">6 langs: mut, ptr, alloc, unsafe, FFI, UB</text>
+  <text x="564.0" y="118.0" font-size="10.5" font-weight="700" fill="#1f2328">Alien (--pure)</text>
+  <text x="784.0" y="118.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#0f766e">0</text>
+  <rect x="564.0" y="123.0" width="220.0" height="9.0" rx="3" fill="#eaeef2"/>
+  <line x1="564.5" y1="123.0" x2="564.5" y2="132.0" stroke="#0f766e" stroke-width="1"/>
+  <text x="564.0" y="149.0" font-size="10.5" font-weight="600" fill="#57606a">Erlang (OTP)</text>
+  <text x="784.0" y="149.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">2</text>
+  <rect x="564.0" y="154.0" width="220.0" height="9.0" rx="3" fill="#eaeef2"/>
+  <rect x="564.0" y="154.0" width="3.5" height="9.0" rx="3" fill="#be185d"/>
+  <text x="564.0" y="180.0" font-size="10.5" font-weight="600" fill="#57606a">Python</text>
+  <text x="784.0" y="180.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">106</text>
+  <rect x="564.0" y="185.0" width="220.0" height="9.0" rx="3" fill="#eaeef2"/>
+  <rect x="564.0" y="185.0" width="24.1" height="9.0" rx="3" fill="#4f46e5"/>
+  <text x="564.0" y="211.0" font-size="10.5" font-weight="600" fill="#57606a">Rust</text>
+  <text x="784.0" y="211.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">145</text>
+  <rect x="564.0" y="216.0" width="220.0" height="9.0" rx="3" fill="#eaeef2"/>
+  <rect x="564.0" y="216.0" width="33.0" height="9.0" rx="3" fill="#b45309"/>
+  <text x="564.0" y="242.0" font-size="10.5" font-weight="600" fill="#57606a">Go</text>
+  <text x="784.0" y="242.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">342</text>
+  <rect x="564.0" y="247.0" width="220.0" height="9.0" rx="3" fill="#eaeef2"/>
+  <rect x="564.0" y="247.0" width="77.8" height="9.0" rx="3" fill="#0284c7"/>
+  <text x="564.0" y="273.0" font-size="10.5" font-weight="600" fill="#57606a">C11</text>
+  <text x="784.0" y="273.0" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2328">967</text>
+  <rect x="564.0" y="278.0" width="220.0" height="9.0" rx="3" fill="#eaeef2"/>
+  <rect x="564.0" y="278.0" width="220.0" height="9.0" rx="3" fill="#475569"/>
+  <rect x="22" y="316.0" width="776" height="52.0" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="34" y="336.0" font-size="10.2" fill="#57606a"><tspan font-weight="700" fill="#0f766e">Alien: Immutable + Pure-by-default + GC + Lean 4</tspan>  ·  Erlang: Immutable + GC, no static purity/Lean</text>
+  <text x="34" y="355.0" font-size="10" fill="#57606a">Go / Python: GC, mutable  ·  Rust: Manual ownership + unsafe/FFI  ·  C11: Manual memory + 715 ptrs + 230 UB</text>
+  <text x="22" y="388" font-size="10" fill="#6e7781">Source: bench/verify/verif_results.json · +504 formal security/compiler theorems (0 sorry, 0 sorryAx)</text>
 </svg>
