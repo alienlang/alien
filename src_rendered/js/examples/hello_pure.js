@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 8 fns, 3 structs | 0 effectful]
+// [Alien pure view (js) | 11 fns, 3 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -30,6 +30,16 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
 
 // module adt.core
 
@@ -41,10 +51,10 @@ function AdtCore__None() { return { tag: "AdtCore__None" }; }
 /** @param {A} val @template A @returns {AdtCore__Option<A>} */
 function AdtCore__Some(val) { return { tag: "AdtCore__Some", val }; }
 
-/** @template Ok, Err @typedef {{ tag: "AdtCore__Ok", val: AdtCore__Ok } | { tag: "AdtCore__Err", msg: AdtCore__Err }} AdtCore__Result */
-/** @param {AdtCore__Ok} val @template Ok, Err @returns {AdtCore__Result<Ok, Err>} */
+/** @template Ok, Err @typedef {{ tag: "AdtCore__Ok", val: Ok } | { tag: "AdtCore__Err", msg: Err }} AdtCore__Result */
+/** @param {Ok} val @template Ok, Err @returns {AdtCore__Result<Ok, Err>} */
 function AdtCore__Ok(val) { return { tag: "AdtCore__Ok", val }; }
-/** @param {AdtCore__Err} msg @template Ok, Err @returns {AdtCore__Result<Ok, Err>} */
+/** @param {Err} msg @template Ok, Err @returns {AdtCore__Result<Ok, Err>} */
 function AdtCore__Err(msg) { return { tag: "AdtCore__Err", msg }; }
 
 /** @template A */
@@ -93,6 +103,24 @@ function adt_core__scoreResult(opt) {
   }
 }
 
+/** @typedef {readonly bigint[]} EntryVec */
+
+/** @typedef {ReadonlyMap<string, bigint>} ScoreMap */
+
+/** @typedef {ReadonlyMap<string, EntryVec>} EntryIndex */
+
+/** Generic polymorphic pair swap demonstrating explicit function-level type parameters. */
+/** @template A, B @param {[A, B]} p @returns {[B, A]} */
+function swap(p) {
+  return cons(tail(p), head(p));
+}
+
+/** Applies a statically checked unary endomorphism twice to a polymorphic value. */
+/** @template A @param {((a0: A) => A)} f @param {A} x @returns {A} */
+function applyTwice(f, x) {
+  return f(f(x));
+}
+
 /** Caps a refined positive integer at 100 while preserving the >= 0 postcondition. */
 // local
 /** @param {bigint} x @requires (x > 0n) @ensures (result >= 0n) @returns {bigint} */
@@ -104,9 +132,9 @@ function clampPos(x) {
   }
 }
 
-/** Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates. */
+/** Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates. */
 // local
-/** @param {bigint} i @param {bigint} n @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {bigint} i @param {bigint} n @param {ReadonlyMap<string, EntryVec>} m @unique m: (!map str entryvec), -> (!map str entryvec) @returns {ReadonlyMap<string, EntryVec>} */
 function buildUniqueIndex(i, n, m) {
   if ((i >= n)) {
     return m;
@@ -132,6 +160,7 @@ function bumpI32(iv, i, n) {
 
 /** Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results. */
 // local
+/** @returns {readonly bigint[]} */
 function simdSummary() {
   const fv = new Float32Array([f64(1n), f64(2n), f64(3n), f64(4n)]);
   const fv2 = f32VecScale(fv, f64(2n));
@@ -147,24 +176,40 @@ function simdSummary() {
 
 /** Returns map length along with the indexed id and square for key as multiple return values. */
 // local
-/** @param {ReadonlyMap<unknown, unknown>} m @param {string} key */
+/** @param {EntryIndex} m @param {string} key */
 function stats(m, key) {
-  const v = m.get(key);
-  return [al_len(m), al_at(v, 0n), al_at(v, 1n)];
+  const v = al_map_get_or(m, key, [0n, 0n]);
+  return [al_len(m), al_vec_get_or(v, 0n, 0n), al_vec_get_or(v, 1n, 0n)];
 }
 
-/** End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*. */
+/** Looks up a default score from a typed ScoreMap with a non-negative fallback. */
+// local
+/** @param {ScoreMap} m @param {string} key @returns {bigint} */
+function defaultScore(m, key) {
+  return al_map_get_or(m, key, 0n);
+}
+
+/**
+ * End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
+ * checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
+ */
 function demo() {
-  const boxed = adt_core__makeBox(clampPos(21n));
+  const seedPair = swap(cons(0n, 19n));
+  const seedVal = applyTwice(((n) => {
+  return (n + 1n);
+}), head(seedPair));
+  const boxed = adt_core__makeBox(clampPos(seedVal));
   const optHit = AdtCore__Some(AdtCore__Ok(adt_core__boxVal(boxed)));
   const optMiss = AdtCore__None();
+  const defaults = new Map([["fallback", 7n]]);
+  const fallback = defaultScore(defaults, "fallback");
   const arenaRes = (() => {
   const m0 = new Map(); // !unique
   const m1 = buildUniqueIndex(0n, 100n, m0); // !unique
   const origCnt = al_len(m1);
   const m2 = mapDel(m1, "agent-0"); // !unique
   const sScore = adt_core__scoreResult(optHit);
-  const sNone = adt_core__unwrapOr(optMiss, 7n);
+  const sNone = adt_core__unwrapOr(optMiss, fallback);
   const [cnt, id, sq] = stats(m2, "agent-42");
   return [origCnt, cnt, id, sq, sScore, sNone];
 })();

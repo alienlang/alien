@@ -98,19 +98,47 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alDel(m map[any]any, k any) map[any]any {
 	out := make(map[any]any, len(m))
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
 
+// List of SSA variable names, diagnostic messages, or reserved identifier strings.
+type XaAirLStrList = []string
+
+// List of generated or parameter symbol names in AST lowering.
+type XaAirLSymList = []AlSym
+
+// Pair of AIR-H opcode strings for compound accessor expansions (`cadr`/`cddr`/etc.).
+type XaAirLStrPair = struct{ Head string; Tail string }
+
+// String-to-string lookup map used by lowering environments and kind maps.
+type XaAirLStrMap = map[string]string
+
+// String membership set used by Tarjan SCC and f64 box-elision analyses.
+type XaAirLStrSet = map[string]bool
+
+// Function-name to effect-bitmask map used by interprocedural effect summarization.
+type XaAirLEffMap = map[string]int64
+
 // Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]).
-func xaAirLFixnumFits(n any) any {
+func xaAirLFixnumFits(n any) bool {
 	return ((n >= -1152921504606846976) && (n <= 1152921504606846975))
 }
 
 // Test whether a value is a symbol whose print name equals the target string.
-func xaAirLSymEq(s any, target any) any {
+func xaAirLSymEq(s any, target string) bool {
 	return (symbolp(s) && alEqual(symbolToString(s), target))
 }
 
@@ -124,7 +152,7 @@ func xaAirLHeadName(expr any) any {
 }
 
 // Concatenate verifier error entries into a single `; `-delimited diagnostic string.
-func xaAirLJoinErrs(errs any, acc any) any {
+func xaAirLJoinErrs(errs any, acc string) string {
 	if (errs == nil) {
 		return acc
 	} else if pairp(errs) {
@@ -143,7 +171,7 @@ func xaAirLJoinErrs(errs any, acc any) any {
 }
 
 // Build an AIR return-type list containing the requested count of `val` entries.
-func xaAirLNVals(n any, acc any) any {
+func xaAirLNVals(n int64, acc XaAirLStrList) XaAirLStrList {
 	if (n <= 0) {
 		return acc
 	} else {
@@ -152,7 +180,7 @@ func xaAirLNVals(n any, acc any) any {
 }
 
 // Take the first N elements of a list, padding missing tail slots with nil.
-func xaAirLTakeN(xs any, n any, acc any) any {
+func xaAirLTakeN(xs []any, n int64, acc []any) []any {
 	if (n <= 0) {
 		return reverse(acc)
 	} else if (xs == nil) {
@@ -163,7 +191,7 @@ func xaAirLTakeN(xs any, n any, acc any) any {
 }
 
 // Wrap SSA variable names into `(var <name>)` AIR instruction operands.
-func xaAirLMapVars(vnames any, acc any) any {
+func xaAirLMapVars(vnames XaAirLStrList, acc []any) []any {
 	if (vnames == nil) {
 		return reverse(acc)
 	} else {
@@ -172,7 +200,7 @@ func xaAirLMapVars(vnames any, acc any) any {
 }
 
 // Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`).
-func xaAirLBangSymP(x any) any {
+func xaAirLBangSymP(x any) bool {
 	return alAnd(symbolp(x), func() any { return func() any {
 	s := symbolToString(x)
 	return ((alLen(s) > 1) && (alAt(s, 0) == 33))
@@ -180,7 +208,7 @@ func xaAirLBangSymP(x any) any {
 }
 
 // Check that a syntactic keyword is not shadowed by a lexical binding or user function.
-func xaAirLKwFreeP(nm any, env any, fnSigs any) any {
+func xaAirLKwFreeP(nm string, env any, fnSigs any) bool {
 	return ((xaSbHasP(nm, env) == nil) && (xaSbHasP(nm, fnSigs) == nil))
 }
 
@@ -764,9 +792,11 @@ func xaAirLGuardKind(typ any) any {
 		hs := stringDowncase(symbolToString(alHead(typ)))
 		if alEqual(hs, "pair") {
 			return "pair"
-		} else if (alEqual(hs, "vec") || alEqual(hs, "vector")) {
+		} else if alEqual(hs, "list") {
+			return "list"
+		} else if (alEqual(hs, "vec") || alEqual(hs, "vector") || alEqual(hs, "!vec")) {
 			return "vec"
-		} else if alEqual(hs, "map") {
+		} else if (alEqual(hs, "map") || alEqual(hs, "!map")) {
 			return "map"
 		} else {
 			return nil
@@ -1819,7 +1849,7 @@ func xaAirLPredKind(hn any) any {
 }
 
 // Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode.
-func xaAirLCmpOp(hn any) any {
+func xaAirLCmpOp(hn string) any {
 	if alEqual(hn, "<") {
 		return "h.lt"
 	} else if alEqual(hn, "<=") {
@@ -1850,7 +1880,7 @@ func xaAirLCmpOp(hn any) any {
 }
 
 // Map a unary structural builtin (`car`, `cdr`, `vec-len`, `string-length`) to its AIR-H opcode.
-func xaAirLUnaryHOp(hn any) any {
+func xaAirLUnaryHOp(hn string) any {
 	if alEqual(hn, "car") {
 		return "h.car"
 	} else if alEqual(hn, "cdr") {
@@ -1865,7 +1895,7 @@ func xaAirLUnaryHOp(hn any) any {
 }
 
 // Expand 2-deep cons accessors (`cadr`, `cddr`, `caar`, `cdar`) into ordered pairs of `h.car`/`h.cdr` opcodes.
-func xaAirLCompoundPairOps(hn any) any {
+func xaAirLCompoundPairOps(hn string) any {
 	if alEqual(hn, "cadr") {
 		return alCons("h.cdr", "h.car")
 	} else if alEqual(hn, "cddr") {
@@ -1880,7 +1910,7 @@ func xaAirLCompoundPairOps(hn any) any {
 }
 
 // Map a binary fixnum, pair, vector, string-byte, or map builtin to its AIR-H opcode.
-func xaAirLBinaryHOp(hn any) any {
+func xaAirLBinaryHOp(hn string) any {
 	if alEqual(hn, "fx+") {
 		return "h.fx.add"
 	} else if alEqual(hn, "fx*") {
@@ -5635,7 +5665,7 @@ func xaAirLBuildLeffAdj(infos any, leffM any, adjM any) any {
 }
 
 // Linear membership test for a string in a callee list (used to detect direct self-recursion cycles).
-func xaAirLHasStrP(xs any, target any) any {
+func xaAirLHasStrP(xs XaAirLStrList, target string) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(alHead(xs), target) {
@@ -5646,7 +5676,7 @@ func xaAirLHasStrP(xs any, target any) any {
 }
 
 // Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set.
-func xaAirLTarjanPopScc(sccStk any, onScc any, root any, sccAcc any) any {
+func xaAirLTarjanPopScc(sccStk XaAirLStrList, onScc XaAirLStrSet, root string, sccAcc XaAirLStrList) []any {
 	if (sccStk == nil) {
 		return []any{sccAcc, nil, onScc}
 	} else {
@@ -5663,7 +5693,7 @@ func xaAirLTarjanPopScc(sccStk any, onScc any, root any, sccAcc any) any {
 }
 
 // Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC.
-func xaAirLSccCalleesEff(callees any, effM any, acc any) any {
+func xaAirLSccCalleesEff(callees XaAirLStrList, effM XaAirLEffMap, acc int64) int64 {
 	if (callees == nil) {
 		return acc
 	} else {
@@ -5856,7 +5886,7 @@ func xaAirLLowerModFormsOpts(modName any, forms any, topFnName any, pureCloVerif
 }
 
 // Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
-func xaAirLCmodInStrListP(s any, xs any) any {
+func xaAirLCmodInStrListP(s string, xs XaAirLStrList) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(s, alHead(xs)) {
@@ -5867,7 +5897,7 @@ func xaAirLCmodInStrListP(s any, xs any) any {
 }
 
 // Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-func xaAirLCmodTagSymName(pt any) any {
+func xaAirLCmodTagSymName(pt string) string {
 	low := stringDowncase(pt)
 	if ((alLen(low) >= 7) && alEqual(alSub(low, 0, 7), "struct:")) {
 		return alCat("__struct_", alSub(low, 7, alLen(low)))
@@ -5877,7 +5907,7 @@ func xaAirLCmodTagSymName(pt any) any {
 }
 
 // Collapse a function body expression list into a single expression (wrapping multi-form bodies in `progn`).
-func xaAirLCmodBodyExpr(body any) any {
+func xaAirLCmodBodyExpr(body []any) any {
 	if (body == nil) {
 		return nil
 	} else if (alTail(body) == nil) {
@@ -5892,6 +5922,8 @@ func xaAirLCmodBodyExpr(body any) any {
 func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
 	if (!stringp(pt)) {
 		return nil
+	} else if alEqual(pt, "pvec") {
+		return []any{alSym("and"), []any{alSym("__xa_b_vecp"), varSym}, []any{alSym("__xa_b_fx="), []any{alSym("__xa_b_vec-len"), varSym}, 5}, []any{alSym("__xa_b_eq"), []any{alSym("__xa_b_vec-ref"), varSym, 0}, []any{alSym("quote"), alSym("__pvec")}}}
 	} else {
 		nf := xaTypStructNf(pt, cmod)
 		if numberp(nf) {
@@ -5945,7 +5977,7 @@ func xaAirLCmodHasStructParamP(ptypes any, cmod any) any {
 }
 
 // Zip parameter symbols with their declared types in reverse order for inside-out guard wrapping.
-func xaAirLCmodRevParamTypes(params any, ptypes any, pacc any, tacc any) any {
+func xaAirLCmodRevParamTypes(params []any, ptypes []any, pacc []any, tacc []any) struct{ Head []any; Tail []any } {
 	if (params == nil) {
 		return alCons(pacc, tacc)
 	} else {
@@ -5956,7 +5988,7 @@ func xaAirLCmodRevParamTypes(params any, ptypes any, pacc any, tacc any) any {
 }
 
 // Wrap a function body in nested `if` runtime struct/ADT parameter guards preserving left-to-right check order.
-func xaAirLCmodWrapParamGuardsRev(rparams any, rptypes any, body any, cmod any) any {
+func xaAirLCmodWrapParamGuardsRev(rparams []any, rptypes []any, body []any, cmod any) []any {
 	if ((rparams == nil) || (rptypes == nil)) {
 		return body
 	} else {
@@ -5971,13 +6003,13 @@ func xaAirLCmodWrapParamGuardsRev(rparams any, rptypes any, body any, cmod any) 
 // The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
 // `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 // are alpha-renamed first.
-func xaAirLCmodGuardReservedNames() any {
+func xaAirLCmodGuardReservedNames() XaAirLStrList {
 	return []any{"__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"}
 }
 
 // Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 // struct/ADT guards.
-func xaAirLCmodAnyReservedParamP(params any) any {
+func xaAirLCmodAnyReservedParamP(params []any) bool {
 	if (params == nil) {
 		return nil
 	} else if (symbolp(alHead(params)) && alTruthy(xaAirLCmodInStrListP(alStr(alHead(params)), xaAirLCmodGuardReservedNames()))) {
@@ -5989,7 +6021,7 @@ func xaAirLCmodAnyReservedParamP(params any) any {
 
 // Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 // by user parameters.
-func xaAirLCmodGuardFreshParams(params any, idx any, acc any) any {
+func xaAirLCmodGuardFreshParams(params []any, idx int64, acc XaAirLSymList) XaAirLSymList {
 	if (params == nil) {
 		return reverse(acc)
 	} else {
@@ -5999,7 +6031,7 @@ func xaAirLCmodGuardFreshParams(params any, idx any, acc any) any {
 
 // Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
 // skipping a fixnum-only return guard).
-func xaAirLCmodRawI64RefP(body any) any {
+func xaAirLCmodRawI64RefP(body []any) bool {
 	if (pairp(body) && (alTail(body) == nil)) {
 		e := alHead(body)
 		return (pairp(e) && symbolp(alHead(e)) && alEqual(alStr(alHead(e)), "__xa_raw_i64_ref"))
@@ -6037,7 +6069,7 @@ func xaAirLCmodRawI64CtorP(rtype any, body any, cmod any) any {
 func xaAirLCmodTypeSymName(tc any, allowbig any) any {
 	if (alTruthy(allowbig) && alEqual(tc, 1)) {
 		return nil
-	} else if ((tc == nil) || alEqual(tc, 0) || alEqual(tc, "bool")) {
+	} else if ((tc == nil) || alEqual(tc, 0) || alEqual(tc, "bool") || alEqual(tc, "pvec")) {
 		return nil
 	} else if alEqual(tc, 1) {
 		return "i64"
@@ -7441,7 +7473,7 @@ func xaAirH2lKnownVecNewP(opnd any, valtbl any) any {
 }
 
 // Repeatedly divide by 2 to find the exponent `k` (<= 59) of a power-of-two integer, or return -1.
-func xaAirH2lPow2ExpLoop(n any, k any) any {
+func xaAirH2lPow2ExpLoop(n any, k int64) int64 {
 	if (k > 59) {
 		return -1
 	} else if (n == 1) {
@@ -7454,7 +7486,7 @@ func xaAirH2lPow2ExpLoop(n any, k any) any {
 }
 
 // Return `k >= 1` when `n` is a positive integer power of two (`2^k`), or -1 otherwise.
-func xaAirH2lPow2Exp(n any) any {
+func xaAirH2lPow2Exp(n any) int64 {
 	if ((!numberp(n)) || f64p(n) || (n <= 1)) {
 		return -1
 	} else {
@@ -7463,7 +7495,7 @@ func xaAirH2lPow2Exp(n any) any {
 }
 
 // Compute `2^k` iteratively for building power-of-two modulo bitmasks.
-func xaAirH2lPow2ValLoop(k any, acc any) any {
+func xaAirH2lPow2ValLoop(k int64, acc any) any {
 	if (k <= 0) {
 		return acc
 	} else {
@@ -9251,18 +9283,18 @@ func xaAirH2lScanF64UsesBlks(blocks any, b any, nb any, valtbl any, subst any, d
 }
 
 // Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`.
-func xaAirH2lBuildElideSet(cands any, mustBox any, acc any) any {
+func xaAirH2lBuildElideSet(cands XaAirLStrList, mustBox XaAirLStrSet, acc XaAirLStrSet) XaAirLStrSet {
 	if (cands == nil) {
 		return acc
 	} else {
 		v := alHead(cands)
-		return xaAirH2lBuildElideSet(alTail(cands), mustBox, func() any { if alTruthy(xaSbHasP(v, mustBox)) { return acc }; return xaSbPut(v, true, acc) }())
+		return xaAirH2lBuildElideSet(alTail(cands), mustBox, func() any { if alHas(mustBox, v) { return acc }; return alPut(acc, v, true) }())
 	}
 }
 
 // Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers
 // so their heap boxing can be skipped.
-func xaAirH2lF64ElideSet(blocks any, nb any, valtbl any, subst any, kmap any) any {
+func xaAirH2lF64ElideSet(blocks []any, nb int64, valtbl any, subst any, kmap any) XaAirLStrSet {
 	dr := xaAirH2lScanF64DefsBlks(blocks, 0, nb, valtbl, subst, kmap, map[any]any{}, nil)
 	cands := alTail(dr)
 	if (cands == nil) {
@@ -9302,7 +9334,7 @@ func xaAirH2lBlksLoop(blocks any, b any, nb any, valtbl any, st any) any {
 }
 
 // Check whether a block contains any arena or catch region enter/exit instruction.
-func xaAirH2lInstsHasRegionP(insts any, i any, n any) any {
+func xaAirH2lInstsHasRegionP(insts []any, i int64, n int64) bool {
 	if (i >= n) {
 		return nil
 	} else {
@@ -9317,7 +9349,7 @@ func xaAirH2lInstsHasRegionP(insts any, i any, n any) any {
 
 // Check whether a function contains any region or handler block (which disables shared trap blocks
 // across region boundaries).
-func xaAirH2lFnHasRegionP(blocks any, b any, nb any) any {
+func xaAirH2lFnHasRegionP(blocks []any, b int64, nb int64) bool {
 	if (b >= nb) {
 		return nil
 	} else {

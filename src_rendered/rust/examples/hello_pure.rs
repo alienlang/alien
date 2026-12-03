@@ -1,8 +1,9 @@
-// [Alien pure view (rust) | 8 fns, 3 structs | 0 effectful]
+// [Alien pure view (rust) | 11 fns, 3 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 
 pub mod adt {
     pub mod core {
@@ -74,6 +75,22 @@ pub mod adt {
 
 use crate::adt::core as adt;
 
+pub type EntryVec = Vec<i64>;
+
+pub type ScoreMap = HashMap<String, i64>;
+
+pub type EntryIndex = HashMap<String, EntryVec>;
+
+/// Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+pub fn swap<A, B>(p: (A, B)) -> (B, A) {
+    cons(tail(p), head(p))
+}
+
+/// Applies a statically checked unary endomorphism twice to a polymorphic value.
+pub fn apply_twice<A>(f: impl Fn(A) -> A, x: A) -> A {
+    f(f(x))
+}
+
 /// Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 // local
 fn clamp_pos(x: i64) -> i64 {
@@ -83,17 +100,17 @@ fn clamp_pos(x: i64) -> i64 {
     result
 }
 
-/// Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates.
+/// Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
 // local
-// !unique: m: !map, -> !map
-fn build_unique_index(i: i64, n: i64, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+// !unique: m: (!map str entryvec), -> (!map str entryvec)
+fn build_unique_index(i: i64, n: i64, m: HashMap<String, EntryVec>) -> HashMap<String, EntryVec> {
     if (i >= n) {
         m
     } else {
         let k = concat("agent-", i.to_string());
-        let v0: Vec<Val> = vec![0, 0]; // !unique
-        let v1: Vec<Val> = map_put(v0, 0, i); // !unique
-        let v2: Vec<Val> = map_put(v1, 1, (i * i)); // !unique
+        let v0: Vec<i64> = vec![0, 0]; // !unique
+        let v1: Vec<i64> = map_put(v0, 0, i); // !unique
+        let v2: Vec<i64> = map_put(v1, 1, (i * i)); // !unique
         build_unique_index((i + 1), n, map_put(m, k, v2))
     }
 }
@@ -111,7 +128,7 @@ fn bump_i32(iv: Vec<i32>, i: i64, n: i64) -> Vec<i32> {
 
 /// Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
 // local
-fn simd_summary() -> Val {
+fn simd_summary() -> Vec<i64> {
     let fv = (vec![f64(1), f64(2), f64(3), f64(4)]).clone();
     let fv2 = f32_vec_scale(fv, f64(2));
     let fdot = f64_to_int(f32_vec_dot(fv, fv2));
@@ -126,23 +143,36 @@ fn simd_summary() -> Val {
 
 /// Returns map length along with the indexed id and square for key as multiple return values.
 // local
-fn stats(m: HashMap<Val, Val>, key: String) -> Val {
-    let v: Vec<Val> = m.get(key);
-    (m.len(), al_at(v, 0), al_at(v, 1))
+fn stats(m: EntryIndex, key: String) -> Val {
+    let v: EntryVec = al_map_get_or(m, key, vec![0, 0]);
+    (m.len(), al_vec_get_or(v, 0, 0), al_vec_get_or(v, 1, 0))
 }
 
-/// End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*.
+/// Looks up a default score from a typed ScoreMap with a non-negative fallback.
+// local
+fn default_score(m: ScoreMap, key: String) -> i64 {
+    al_map_get_or(m, key, 0)
+}
+
+/// End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
+/// checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
 pub fn demo() -> Val {
-    let boxed = adt::make_box(clamp_pos(21));
+    let seed_pair = swap(cons(0, 19));
+    let seed_val = apply_twice((|n| {
+    (n + 1)
+}), head(seed_pair));
+    let boxed = adt::make_box(clamp_pos(seed_val));
     let opt_hit = adt::core::Option::adt::Some(adt::core::Result::adt::Ok(adt::box_val(boxed)));
     let opt_miss = adt::core::Option::adt::None;
+    let defaults: ScoreMap = HashMap::from([("fallback", 7)]);
+    let fallback = default_score(defaults, "fallback");
     let arena_res = {
-    let m0: HashMap<Val, Val> = HashMap::new(); // !unique
-    let m1: HashMap<Val, Val> = build_unique_index(0, 100, m0); // !unique
+    let m0: HashMap<String, EntryVec> = HashMap::new(); // !unique
+    let m1: HashMap<String, EntryVec> = build_unique_index(0, 100, m0); // !unique
     let orig_cnt = m1.len();
-    let m2: HashMap<Val, Val> = map_del(m1, "agent-0"); // !unique
+    let m2: HashMap<String, EntryVec> = map_del(m1, "agent-0"); // !unique
     let s_score = adt::score_result(opt_hit);
-    let s_none = adt::unwrap_or(opt_miss, 7);
+    let s_none = adt::unwrap_or(opt_miss, fallback);
     let (cnt, id, sq) = stats(m2, "agent-42");
     vec![orig_cnt, cnt, id, sq, s_score, s_none]
 };

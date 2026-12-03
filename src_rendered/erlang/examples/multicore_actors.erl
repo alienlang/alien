@@ -1,9 +1,16 @@
-% [Alien pure view (erlang) | 7 fns, 1 structs | 5 effectful]
-% effects: spawn=6
+% [Alien pure view (erlang) | 8 fns, 1 structs | 6 effectful]
+% effects: spawn=3
 -module(alien_mod).
 -export([demo/0]).
+-export_type([workerid/0, workerpids/0, echotuple/0]).
 
-%% -type actormsg() :: {workresult, integer(), integer()} | {binbatch, string(), list(float()), list(integer())} | {echoreply, integer(), integer(), string(), list(float()), list(integer())}.
+-type workerid() :: integer().
+
+-type workerpids() :: list(pid()).
+
+-type echotuple() :: list(any()).
+
+%% -type actormsg() :: {workresult, workerid(), integer()} | {binbatch, string(), list(float()), list(integer())} | {echoreply, integer(), integer(), string(), list(float()), list(integer())}.
 
 %% Pure 0-tag compute helpers
 %% Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
@@ -28,9 +35,19 @@ dbl_str(S, K) ->
 %% Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 % local
 % !caps: !actors
-% -spec worker(pid(), integer(), integer()) -> any().
+% -spec worker(pid(), workerid(), integer()) -> any().
 worker(Parent, Id, N) ->
     (Parent ! {workresult, Id, fib(N, 0, 1)}).
+
+%% Spawns one Fibonacci worker actor per worker id and returns their collected pids.
+% local
+% !caps: !actors
+% -spec spawn_fib_workers(pid(), list(workerid()), integer(), workerpids()) -> workerpids().
+spawn_fib_workers(Parent, Ids, N, Acc) ->
+    case (Ids =:= nil orelse Ids =:= []) of
+        true -> lists:reverse(Acc);
+        false -> spawn_fib_workers(Parent, al_cdr(Ids), N, [spawn(fun() -> worker(Parent, al_car(Ids), N) end) | Acc])
+    end.
 
 %% Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
 % local
@@ -61,6 +78,7 @@ echo_bin(Parent) ->
 %% Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
 % local
 % !caps: !actors
+% -spec recv_echo() -> echotuple().
 recv_echo() ->
     receive
         {echoreply, Nb, B0, Buf, Fv, Uv} when (Nb > 0) -> [Nb, B0, Buf, Fv, Uv]
@@ -72,10 +90,7 @@ recv_echo() ->
 % !caps: !actors
 demo() ->
     Me = self(),
-    _P1 = spawn(fun() -> worker(Me, 1, 30) end),
-    _P2 = spawn(fun() -> worker(Me, 2, 30) end),
-    _P3 = spawn(fun() -> worker(Me, 3, 30) end),
-    _P4 = spawn(fun() -> worker(Me, 4, 30) end),
+    _Workers = spawn_fib_workers(Me, [1, 2, 3, 4], 30, nil),
     Total = collect_results(4, 0),
     Big = dbl_str("ALIEN001", 17),
     _P = (Me ! Big),
@@ -120,6 +135,12 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
 al_vec_sum({al_vec, L}) -> lists:sum(L);
 al_vec_sum(L) when is_list(L) -> lists:sum(L).

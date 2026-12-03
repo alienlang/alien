@@ -1,9 +1,10 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 70 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 68 effectful]
 // effects: sys-exec=21, io=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -56,9 +57,27 @@ defmacro(xar_let_err_with, err_spec(bnds, _rest, body), (if bnds.is_none() { (if
 })
 } }));
 
+/// List of strings (CLI arguments, path segments, module names).
+pub type XarStrList = Vec<String>;
+
+/// CLI option map storing boolean flags, optional string paths, and forwarded arg lists.
+pub type XarOpts = HashMap<String, Val>;
+
+/// Set of string names backed by a bool-valued map.
+pub type XarStrSet = HashMap<String, bool>;
+
+/// Boolean-tagged result pair: (t . value) on success or (nil . error-message) on failure.
+pub type XarResult = (bool, Val);
+
+/// Symbol-tagged result pair: ('ok . value), ('err . msg), ('sec . msg), or ('missing . nil).
+pub type XarTagResult = (Symbol, Val);
+
+/// Tagged tuple vector returned by compilation or self-test helpers.
+pub type XarVecRes = Vec<Val>;
+
 /// Write non-empty text to stdout without duplicating a trailing newline.
 // !caps: !io
-pub fn xar_write_stdout(s: Val) -> Val {
+pub fn xar_write_stdout(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -71,7 +90,7 @@ pub fn xar_write_stdout(s: Val) -> Val {
 
 /// Write non-empty text to fd 2 via print-err without duplicating a trailing newline.
 // !caps: !io
-pub fn xar_print_err_raw(s: Val, n: Val) -> Val {
+pub fn xar_print_err_raw(s: String, n: i64) -> Val {
     if (al_at(s, -1) == 10) {
         print_err((&s[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
@@ -81,7 +100,7 @@ pub fn xar_print_err_raw(s: Val, n: Val) -> Val {
 
 /// Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise.
 // !caps: (!io !fs-ro)
-pub fn xar_write_stderr(s: Val) -> Val {
+pub fn xar_write_stderr(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -94,14 +113,14 @@ pub fn xar_write_stderr(s: Val) -> Val {
 
 /// Relay captured child stdout and stderr faithfully without adding spurious blank lines.
 // !caps: (!io !fs-ro)
-pub fn xar_forward_io(out: Val, err: Val) -> Val {
+pub fn xar_forward_io(out: String, err: String) -> Val {
     xar_write_stdout(out);
     xar_write_stderr(err);
     None
 }
 
 /// Convert negative signal exit codes from sys-exec into standard POSIX 128+sig status codes.
-pub fn xar_norm_rc(rc: Val) -> Val {
+pub fn xar_norm_rc(rc: i64) -> i64 {
     if (rc < 0) {
         al_wrap((128 + al_wrap((0 - rc))))
     } else {
@@ -111,13 +130,13 @@ pub fn xar_norm_rc(rc: Val) -> Val {
 
 /// Print an alien-run error line to stderr and return the requested process exit code.
 // !caps: (!io !fs-ro)
-pub fn xar_err(msg: Val, code: Val) -> Val {
+pub fn xar_err(msg: String, code: i64) -> i64 {
     xar_write_stderr(concat("alien-run: error: ", msg, "\n"));
     code
 }
 
 /// Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte.
-pub fn xar_hex_nibble(v: Val) -> Val {
+pub fn xar_hex_nibble(v: i64) -> String {
     if (v < 10) {
         bytes_byte(al_wrap((48 + v)))
     } else {
@@ -137,7 +156,7 @@ pub fn xar_hex_val(c: Val) -> Val {
 }
 
 /// Tail-recursively convert a raw byte string into a lowercase hexadecimal string.
-pub fn xar_bytes_to_hex_loop(b: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xar_bytes_to_hex_loop(b: String, i: i64, n: i64, acc: XarStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
@@ -147,39 +166,44 @@ pub fn xar_bytes_to_hex_loop(b: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Compute the lowercase 64-character hexadecimal SHA-256 digest of a byte string using builtin sha256.
-pub fn xar_sha256_hex(s: Val) -> Val {
+pub fn xar_sha256_hex(s: String) -> String {
     let raw = sha256(s);
     xar_bytes_to_hex_loop(raw, 0, raw.len(), None)
 }
 
 /// Test whether an ASCII byte code is a lowercase hexadecimal digit ('0'-'9' or 'a'-'f').
-pub fn xar_hex_char_p(c: Val) -> Val {
+pub fn xar_hex_char_p(c: i64) -> bool {
     (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102)))
 }
 
-/// Tail-recursively verify that every byte of a string is lowercase hexadecimal.
-pub fn xar_hex_all_loop(s: Val, i: Val, n: Val) -> Val {
+/// Test whether an ASCII byte code is a decimal digit ('0'-'9').
+pub fn xar_digit_byte_p(c: i64) -> bool {
+    ((c >= 48) && (c <= 57))
+}
+
+/// Tail-recursively verify that every byte of a string satisfies a checked byte predicate.
+pub fn xar_str_all_bytes_loop(s: String, i: i64, n: i64, pred: impl Fn(i64) -> bool) -> bool {
     if (i >= n) {
         true
-    } else if al_truthy(xar_hex_char_p(al_at(s, i))) {
-        xar_hex_all_loop(s, al_wrap((i + 1)), n)
+    } else if al_truthy(pred(al_at(s, i))) {
+        xar_str_all_bytes_loop(s, al_wrap((i + 1)), n, pred)
     } else {
         None
     }
 }
 
 /// Validate that a string is a well-formed 64-character lowercase hexadecimal SHA-256 digest.
-pub fn xar_hex64_p(s: Val) -> Val {
-    (if stringp(s) { (if (s.len() == 64) { xar_hex_all_loop(s, 0, 64) } else { None }) } else { None })
+pub fn xar_hex64_p(s: Val) -> bool {
+    (if stringp(s) { (if (s.len() == 64) { xar_str_all_bytes_loop(s, 0, 64, xar_hex_char_p) } else { None }) } else { None })
 }
 
 /// Identify unsafe ASCII control bytes (NUL..US including CR/LF/TAB, plus DEL) rejected in paths and flags.
-pub fn xar_bad_ctrl_byte_p(cc: Val) -> Val {
+pub fn xar_bad_ctrl_byte_p(cc: i64) -> bool {
     ((cc < 32) || (cc == 127))
 }
 
 /// Tail-recursively scan a string for disallowed ASCII control bytes.
-pub fn xar_has_bad_ctrl_loop(s: Val, i: Val, n: Val) -> Val {
+pub fn xar_has_bad_ctrl_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
     } else if al_truthy(xar_bad_ctrl_byte_p(al_at(s, i))) {
@@ -190,7 +214,7 @@ pub fn xar_has_bad_ctrl_loop(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Return true if a string contains any unsafe control byte.
-pub fn xar_has_bad_ctrl_p(s: Val) -> Val {
+pub fn xar_has_bad_ctrl_p(s: Val) -> bool {
     if s.is_none() {
         None
     } else {
@@ -199,7 +223,7 @@ pub fn xar_has_bad_ctrl_p(s: Val) -> Val {
 }
 
 /// Strip at most one trailing LF byte without altering leading or trailing spaces in filenames.
-pub fn xar_strip_one_nl(s: Val) -> Val {
+pub fn xar_strip_one_nl(s: Val) -> String {
     if s.is_none() {
         ""
     } else {
@@ -212,29 +236,18 @@ pub fn xar_strip_one_nl(s: Val) -> Val {
     }
 }
 
-/// Tail-recursively check that every byte in a string is an ASCII decimal digit ('0'-'9').
-pub fn xar_uint_str_loop(s: Val, i: Val, n: Val) -> Val {
-    if (i >= n) {
-        true
-    } else if ((al_at(s, i) >= 48) && (al_at(s, i) <= 57)) {
-        xar_uint_str_loop(s, al_wrap((i + 1)), n)
-    } else {
-        None
-    }
-}
-
 /// Validate that a string is a non-empty unsigned ASCII decimal integer.
-pub fn xar_uint_str_p(s: Val) -> Val {
-    (if stringp(s) { (if (s.len() > 0) { xar_uint_str_loop(s, 0, s.len()) } else { None }) } else { None })
+pub fn xar_uint_str_p(s: Val) -> bool {
+    (if stringp(s) { (if (s.len() > 0) { xar_str_all_bytes_loop(s, 0, s.len(), xar_digit_byte_p) } else { None }) } else { None })
 }
 
 /// Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
-pub fn xar_ws_byte_p(cc: Val) -> Val {
+pub fn xar_ws_byte_p(cc: i64) -> bool {
     ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
 }
 
 /// Advance past leading ASCII whitespace to find the first non-blank index.
-pub fn xar_trim_left(s: Val, i: Val, n: Val) -> Val {
+pub fn xar_trim_left(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         i
     } else if al_truthy(xar_ws_byte_p(al_at(s, i))) {
@@ -245,7 +258,7 @@ pub fn xar_trim_left(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
-pub fn xar_trim_right(s: Val, lo: Val, hi: Val) -> Val {
+pub fn xar_trim_right(s: String, lo: i64, hi: i64) -> i64 {
     if (hi <= lo) {
         lo
     } else if al_truthy(xar_ws_byte_p(al_at(s, al_wrap((hi - 1))))) {
@@ -256,7 +269,7 @@ pub fn xar_trim_right(s: Val, lo: Val, hi: Val) -> Val {
 }
 
 /// Strip leading and trailing ASCII whitespace, returning empty string for nil.
-pub fn xar_trim(s: Val) -> Val {
+pub fn xar_trim(s: Val) -> String {
     if s.is_none() {
         ""
     } else {
@@ -268,7 +281,7 @@ pub fn xar_trim(s: Val) -> Val {
 }
 
 /// Scan backward to find the last '/' separator in a path, or -1 if none.
-pub fn xar_last_slash(s: Val, i: Val) -> Val {
+pub fn xar_last_slash(s: String, i: i64) -> i64 {
     if (i < 0) {
         -1
     } else if (al_at(s, i) == 47) {
@@ -279,7 +292,7 @@ pub fn xar_last_slash(s: Val, i: Val) -> Val {
 }
 
 /// Strip trailing slashes from a POSIX path while preserving root "/".
-pub fn xar_strip_trailing_slashes(path: Val, hi: Val) -> Val {
+pub fn xar_strip_trailing_slashes(path: String, hi: i64) -> String {
     if ((hi > 1) && (al_at(path, al_wrap((hi - 1))) == 47)) {
         xar_strip_trailing_slashes(path, al_wrap((hi - 1)))
     } else {
@@ -288,7 +301,7 @@ pub fn xar_strip_trailing_slashes(path: Val, hi: Val) -> Val {
 }
 
 /// Return the parent directory portion of a POSIX path.
-pub fn xar_dirname(path: Val) -> Val {
+pub fn xar_dirname(path: Val) -> String {
     if (path.is_none() || (path.len() == 0)) {
         "."
     } else {
@@ -306,7 +319,7 @@ pub fn xar_dirname(path: Val) -> Val {
 }
 
 /// Return the final path component of a POSIX path after stripping trailing slashes.
-pub fn xar_basename(path: Val) -> Val {
+pub fn xar_basename(path: Val) -> String {
     if (path.is_none() || (path.len() == 0)) {
         ""
     } else {
@@ -322,7 +335,7 @@ pub fn xar_basename(path: Val) -> Val {
 }
 
 /// Join a directory and child entry name with a single slash separator.
-pub fn xar_path_join(dir: Val, name: Val) -> Val {
+pub fn xar_path_join(dir: String, name: String) -> String {
     let n = dir.len();
     if (n == 0) {
         name
@@ -334,7 +347,7 @@ pub fn xar_path_join(dir: Val, name: Val) -> Val {
 }
 
 /// Check whether a path is non-empty and starts with '/'.
-pub fn xar_abs_path_p(p: Val) -> Val {
+pub fn xar_abs_path_p(p: Val) -> bool {
     ((!p.is_none()) && ((p.len() > 0) && (al_at(p, 0) == 47)))
 }
 
@@ -348,12 +361,12 @@ pub fn xar_explicit_path(p: Val) -> Val {
 }
 
 /// Test whether a CLI token begins with '-'.
-pub fn xar_starts_with_dash_p(s: Val) -> Val {
+pub fn xar_starts_with_dash_p(s: Val) -> bool {
     ((!s.is_none()) && ((s.len() > 0) && (al_at(s, 0) == 45)))
 }
 
 /// Compare needle bytes against haystack starting at pos.
-pub fn xar_match_at_loop(hay: Val, pos: Val, needle: Val, j: Val, nlen: Val) -> Val {
+pub fn xar_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i64) -> bool {
     if (j >= nlen) {
         true
     } else if (al_at(hay, al_wrap((pos + j))) == al_at(needle, j)) {
@@ -364,7 +377,7 @@ pub fn xar_match_at_loop(hay: Val, pos: Val, needle: Val, j: Val, nlen: Val) -> 
 }
 
 /// Linearly scan haystack positions for the first occurrence of needle.
-pub fn xar_str_find_loop(hay: Val, pos: Val, maxpos: Val, needle: Val, nlen: Val) -> Val {
+pub fn xar_str_find_loop(hay: String, pos: i64, maxpos: i64, needle: String, nlen: i64) -> i64 {
     if (pos > maxpos) {
         -1
     } else if al_truthy(xar_match_at_loop(hay, pos, needle, 0, nlen)) {
@@ -375,7 +388,7 @@ pub fn xar_str_find_loop(hay: Val, pos: Val, maxpos: Val, needle: Val, nlen: Val
 }
 
 /// Return true if needle occurs anywhere inside haystack.
-pub fn xar_str_contains_p(hay: Val, needle: Val) -> Val {
+pub fn xar_str_contains_p(hay: Val, needle: Val) -> bool {
     if (hay.is_none() || needle.is_none()) {
         None
     } else {
@@ -391,8 +404,8 @@ pub fn xar_str_contains_p(hay: Val, needle: Val) -> Val {
     }
 }
 
-/// Test string list membership by structural equality.
-pub fn xar_str_list_contains_p(xs: Val, target: Val) -> Val {
+/// Test list membership by structural equality.
+pub fn xar_str_list_contains_p<A>(xs: Vec<A>, target: A) -> bool {
     if xs.is_none() {
         None
     } else if (head(xs) == target) {
@@ -403,7 +416,7 @@ pub fn xar_str_list_contains_p(xs: Val, target: Val) -> Val {
 }
 
 /// Format a nanosecond duration as milliseconds rounded to one decimal place.
-pub fn xar_format_ms(dt_ns: Val) -> Val {
+pub fn xar_format_ms(dt_ns: i64) -> String {
     let safe_dt = (if (dt_ns < 0) { 0 } else { dt_ns });
     let tenths = al_div((safe_dt + 50000), 100000);
     let whole = al_div(tenths, 10);
@@ -470,27 +483,29 @@ pub fn xar_has_dot_seg_p(segs: Val) -> Val {
 
 /// Safely read a file under xa-try, converting runtime I/O errors into (nil . msg).
 // !caps: (!fs-ro !try)
-pub fn xar_try_read_file(path: Val) -> Val {
+pub fn xar_try_read_file(path: String) -> XarResult {
     let r = xa_try((|| {
     read_file(path)
 }));
-    if al_eq(al_at(r, 0), sym("ok")) {
-        cons(true, al_at(r, 1))
+    if al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok")) {
+        cons(true, al_vec_get_or(r, 1, ""))
     } else {
-        cons(None, concat("cannot read ", path, ": ", (if stringp(al_at(r, 1)) { al_at(r, 1) } else { format_sexp(al_at(r, 1)) })))
+        let ev = al_vec_get_or(r, 1, "read error");
+        cons(None, concat("cannot read ", path, ": ", (if stringp(ev) { ev } else { format_sexp(ev) })))
     }
 }
 
 /// Safely read a regular file via non-blocking mmap-file under xa-try, returning (t . bytes) or (nil . msg).
 // !caps: (!fs-ro !try)
-pub fn xar_try_mmap_file(path: Val) -> Val {
+pub fn xar_try_mmap_file(path: String) -> XarResult {
     let r = xa_try((|| {
     mmap_file(path)
 }));
-    if al_eq(al_at(r, 0), sym("ok")) {
-        cons(true, al_at(r, 1))
+    if al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok")) {
+        cons(true, al_vec_get_or(r, 1, ""))
     } else {
-        cons(None, concat("cannot read ", path, ": ", (if stringp(al_at(r, 1)) { al_at(r, 1) } else { format_sexp(al_at(r, 1)) })))
+        let ev = al_vec_get_or(r, 1, "read error");
+        cons(None, concat("cannot read ", path, ": ", (if stringp(ev) { ev } else { format_sexp(ev) })))
     }
 }
 
@@ -589,7 +604,7 @@ pub fn xar_load_proc_status() -> Val {
         } else {
             let utoks = xar_split_ws_loop(uid_raw, 0, uid_raw.len(), 0, None);
             let cap_s = xar_trim(cap_raw);
-            if ((utoks.len() < 4) || (!(al_truthy(xar_uint_str_p(nth(0, utoks))))) || (!(al_truthy(xar_uint_str_p(nth(1, utoks))))) || (!(al_truthy(xar_uint_str_p(nth(3, utoks))))) || (!(cap_s.len() == 16)) || (!(al_truthy(xar_hex_all_loop(cap_s, 0, 16))))) {
+            if ((utoks.len() < 4) || (!(al_truthy(xar_uint_str_p(nth(0, utoks))))) || (!(al_truthy(xar_uint_str_p(nth(1, utoks))))) || (!(al_truthy(xar_uint_str_p(nth(3, utoks))))) || (!(cap_s.len() == 16)) || (!(al_truthy(xar_str_all_bytes_loop(cap_s, 0, 16, xar_hex_char_p))))) {
                 vec![None, None, None]
             } else {
                 let ruid = nth(0, utoks);
@@ -770,32 +785,32 @@ pub fn xar_symlink_stat_p(st: Val) -> Val {
 
 /// Check via sys-stat that a path exists and is a regular file (S_IFREG).
 // !caps: !fs-ro
-pub fn xar_regular_file_p(path: Val) -> Val {
+pub fn xar_regular_file_p(path: String) -> bool {
     xar_reg_stat_p(sys_stat(path))
 }
 
 /// Check via sys-stat that a path exists and is a directory.
 // !caps: !fs-ro
-pub fn xar_dir_p(path: Val) -> Val {
+pub fn xar_dir_p(path: String) -> bool {
     xar_dir_stat_p(sys_stat(path))
 }
 
 /// Check via sys-stat that a non-directory path has at least one execute permission bit.
 // !caps: !fs-ro
-pub fn xar_executable_p(path: Val) -> Val {
+pub fn xar_executable_p(path: String) -> bool {
     let st = sys_stat(path);
     ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Verify via shell test -x that the current user actually has execute permission on path.
 // !caps: !exec
-pub fn xar_exec_ok_slow_p(path: Val) -> Val {
+pub fn xar_exec_ok_slow_p(path: String) -> bool {
     (nth(0, sys_exec(vec!["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")) == 0)
 }
 
 /// Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_exec_ok_p(path: Val, mnts: Val) -> Val {
+pub fn xar_exec_ok_p(path: String, mnts: Val) -> bool {
     let st = sys_stat(path);
     if (!al_truthy(xar_reg_stat_p(st))) {
         None
@@ -819,8 +834,8 @@ pub fn xar_try_getcwd() -> Val {
     let r = xa_try((|| {
     sys_getcwd()
 }));
-    if (al_eq(al_at(r, 0), sym("ok")) && al_truthy(xar_abs_path_p(al_at(r, 1)))) {
-        al_at(r, 1)
+    if (al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok")) && al_truthy(xar_abs_path_p(al_vec_get_or(r, 1, None)))) {
+        al_vec_get_or(r, 1, None)
     } else {
         None
     }
@@ -828,7 +843,7 @@ pub fn xar_try_getcwd() -> Val {
 
 /// Iteratively resolve path segments from root '/', enforcing intermediate directory existence and following symlinks up to 40 hops.
 // !caps: !fs-ro
-pub fn xar_realpath_loop(cur: Val, segs: Val, hops: Val) -> Val {
+pub fn xar_realpath_loop(cur: String, segs: XarStrList, hops: i64) -> Val {
     if (hops > 40) {
         None
     } else if segs.is_none() {
@@ -918,7 +933,7 @@ pub fn xar_logical_cwd(proc_env: Val) -> Val {
 
 /// Walk every prefix component of an absolute path via sys-lstat and return the first symlink component found.
 // !caps: !fs-ro
-pub fn xar_walk_symlink_segs(cur: Val, segs: Val) -> Val {
+pub fn xar_walk_symlink_segs(cur: String, segs: XarStrList) -> Val {
     if segs.is_none() {
         None
     } else {
@@ -934,7 +949,7 @@ pub fn xar_walk_symlink_segs(cur: Val, segs: Val) -> Val {
 
 /// Check both raw and lexically-collapsed prefixes of an absolute path so ghost/../sym traversal cannot evade symlink guards.
 // !caps: !fs-ro
-pub fn xar_check_abs_symlink_hit(abs_path: Val) -> Val {
+pub fn xar_check_abs_symlink_hit(abs_path: String) -> Val {
     let raw_segs = xar_split_slashes(abs_path);
     let raw_hit = xar_walk_symlink_segs("/", raw_segs);
     if (!raw_hit.is_none()) {
@@ -947,7 +962,7 @@ pub fn xar_check_abs_symlink_hit(abs_path: Val) -> Val {
 }
 
 /// Collapse "." and ".." segments lexically on a relative path segment list while preserving leading ".." traversals.
-pub fn xar_norm_rel_segs_loop(segs: Val, stk: Val) -> Val {
+pub fn xar_norm_rel_segs_loop(segs: XarStrList, stk: XarStrList) -> XarStrList {
     if segs.is_none() {
         reverse(stk)
     } else {
@@ -969,7 +984,7 @@ pub fn xar_norm_rel_segs_loop(segs: Val, stk: Val) -> Val {
 
 /// Check both raw and lexically-collapsed prefixes of a relative path without prepending $PWD.
 // !caps: !fs-ro
-pub fn xar_check_rel_symlink_hit(rel_path: Val) -> Val {
+pub fn xar_check_rel_symlink_hit(rel_path: String) -> Val {
     let raw_segs = xar_split_slashes(rel_path);
     let raw_hit = xar_walk_symlink_segs("", raw_segs);
     if (!raw_hit.is_none()) {
@@ -1022,7 +1037,7 @@ pub fn xar_path_symlink_hit(path: Val, proc_env: Val) -> Val {
 
 /// Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe, falling back to argv0.
 // !caps: (!fs-ro !try)
-pub fn xar_real_self_exe(argv0: Val) -> Val {
+pub fn xar_real_self_exe(argv0: String) -> String {
     let lnk = sys_readlink("/proc/self/exe");
     if ((!lnk.is_none()) && (lnk.len() > 1) && al_truthy(xar_abs_path_p(lnk))) {
         lnk
@@ -1040,7 +1055,7 @@ pub fn xar_real_self_exe(argv0: Val) -> Val {
 
 /// Return the canonical directory containing the running executable, or "" when unknown.
 // !caps: (!fs-ro !try)
-pub fn xar_real_self_dir(argv0: Val) -> Val {
+pub fn xar_real_self_dir(argv0: String) -> String {
     let exe = xar_real_self_exe(argv0);
     if al_truthy(xar_abs_path_p(exe)) {
         xar_dirname(exe)
@@ -1051,7 +1066,7 @@ pub fn xar_real_self_dir(argv0: Val) -> Val {
 
 /// Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
 // !caps: (!fs-ro !exec)
-pub fn xar_which(name: Val) -> Val {
+pub fn xar_which(name: String) -> Val {
     let ex = sys_exec(vec!["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "");
     let rc = nth(0, ex);
     let out = xar_strip_one_nl(nth(1, ex));
@@ -1063,7 +1078,7 @@ pub fn xar_which(name: Val) -> Val {
 }
 
 /// Join candidate binary names onto an absolute directory path for sibling probing.
-pub fn xar_join_abs_all(dir: Val, names: Val, acc: Val) -> Val {
+pub fn xar_join_abs_all(dir: String, names: XarStrList, acc: XarStrList) -> XarStrList {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -1074,7 +1089,7 @@ pub fn xar_join_abs_all(dir: Val, names: Val, acc: Val) -> Val {
 
 /// Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_probe_exec(paths: Val, mnts: Val) -> Val {
+pub fn xar_probe_exec(paths: XarStrList, mnts: Val) -> Val {
     if paths.is_none() {
         None
     } else {
@@ -1094,7 +1109,7 @@ pub fn xar_probe_exec(paths: Val, mnts: Val) -> Val {
 
 /// Search candidate binary names on trusted PATH and return the first hit.
 // !caps: (!fs-ro !exec)
-pub fn xar_which_first(names: Val) -> Val {
+pub fn xar_which_first(names: XarStrList) -> Val {
     if names.is_none() {
         None
     } else {
@@ -1109,7 +1124,7 @@ pub fn xar_which_first(names: Val) -> Val {
 
 /// Resolve an explicit or auto-discovered helper binary (sibling of self, build/ fallback, or trusted PATH), canonicalizing relative hits.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_resolve_tool(explicit: Val, self_dir: Val, names: Val, rel_fallbacks: Val, label: Val, flag: Val, mnts: Val) -> Val {
+pub fn xar_resolve_tool(explicit: Val, self_dir: String, names: XarStrList, rel_fallbacks: XarStrList, label: String, flag: String, mnts: Val) -> XarResult {
     if (!explicit.is_none()) {
         if ((explicit.len() == 0) || al_truthy(xar_has_bad_ctrl_p(explicit))) {
             cons(None, concat(label, " binary path is invalid"))
@@ -1137,7 +1152,7 @@ pub fn xar_resolve_tool(explicit: Val, self_dir: Val, names: Val, rel_fallbacks:
                 if (!wh.is_none()) {
                     cons(true, wh)
                 } else {
-                    cons(None, concat("no native ", head(names), " found (pass ", flag, " <path> or run 'make all')"))
+                    cons(None, concat("no native ", al_list_head_or(names, label), " found (pass ", flag, " <path> or run 'make all')"))
                 }
             }
         }
@@ -1146,7 +1161,7 @@ pub fn xar_resolve_tool(explicit: Val, self_dir: Val, names: Val, rel_fallbacks:
 
 /// Detect the Alien repository root from the runner's build/ parent, CLI's build/ parent, or CWD with Alien markers.
 // !caps: (!fs-ro !try)
-pub fn xar_detect_repo_root(self_dir: Val, cli_path: Val) -> Val {
+pub fn xar_detect_repo_root(self_dir: String, cli_path: String) -> Val {
     let self_parent = (if (al_truthy(xar_abs_path_p(self_dir)) && (xar_basename(self_dir) == "build")) { xar_dirname(self_dir) } else { None });
     let cli_dir = (if al_truthy(xar_abs_path_p(cli_path)) { xar_dirname(cli_path) } else { "" });
     let cli_parent = (if (al_truthy(xar_abs_path_p(cli_dir)) && (xar_basename(cli_dir) == "build")) { xar_dirname(cli_dir) } else { None });
@@ -1166,7 +1181,7 @@ pub fn xar_detect_repo_root(self_dir: Val, cli_path: Val) -> Val {
 
 /// Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
 // !caps: !fs-ro
-pub fn xar_resolve_lib_dir(explicit: Val, repo_root: Val) -> Val {
+pub fn xar_resolve_lib_dir(explicit: Val, repo_root: Val) -> XarResult {
     if (!explicit.is_none()) {
         if ((explicit.len() == 0) || al_truthy(xar_has_bad_ctrl_p(explicit))) {
             cons(None, concat("--lib-dir is invalid: ", explicit))
@@ -1194,7 +1209,7 @@ pub fn xar_resolve_lib_dir(explicit: Val, repo_root: Val) -> Val {
 
 /// Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
 // !caps: !exec
-pub fn xar_mktemp_dir(pfx: Val) -> Val {
+pub fn xar_mktemp_dir(pfx: String) -> XarResult {
     let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"", "_", pfx], "");
     let rc = nth(0, ex);
     let out = nth(1, ex);
@@ -1207,7 +1222,7 @@ pub fn xar_mktemp_dir(pfx: Val) -> Val {
 
 /// Create a mode-0700 private staging directory inside parent so atomic renames stay on one filesystem.
 // !caps: !exec
-pub fn xar_mktemp_dir_in(parent: Val, pfx: Val) -> Val {
+pub fn xar_mktemp_dir_in(parent: String, pfx: String) -> XarResult {
     let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"", "_", parent, pfx], "");
     let rc = nth(0, ex);
     let out = nth(1, ex);
@@ -1231,7 +1246,7 @@ pub fn xar_rm_temp_dir(dir: Val) -> Val {
 
 /// Compute stable zero-fork stat fingerprints (canonical-path:size:mtime:mode) for compiler and CLI binaries via sys-stat.
 // !caps: (!fs-ro !try)
-pub fn xar_stat_fingerprint(compiler: Val, cli: Val) -> Val {
+pub fn xar_stat_fingerprint(compiler: String, cli: String) -> XarResult {
     let st1 = sys_stat(compiler);
     let st2 = sys_stat(cli);
     if (st1.is_none() || st2.is_none()) {
@@ -1245,21 +1260,18 @@ pub fn xar_stat_fingerprint(compiler: Val, cli: Val) -> Val {
     }
 }
 
-/// Parse Alien source via builtin parse-lisp under xa-try, normalizing errors to (nil . msg).
-// !caps: !try
-pub fn xar_parse_lisp(src: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(src)
-}));
-    if al_eq(al_at(r, 0), sym("ok")) {
-        cons(true, al_at(r, 1))
+/// Parse Alien source via pure try-parse-lisp, normalizing errors to (nil . msg).
+pub fn xar_parse_lisp(src: String) -> XarResult {
+    let r = try_parse_lisp(src);
+    if al_eq(al_vec_get_or(r, 0, sym("err")), sym("ok")) {
+        cons(true, al_vec_get_or(r, 1, None))
     } else {
-        cons(None, xar_lc_first(al_at(r, 1)))
+        cons(None, xar_lc_first(al_vec_get_or(r, 1, "")))
     }
 }
 
 /// Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
-pub fn xar_ascii_tolower(c: Val) -> Val {
+pub fn xar_ascii_tolower(c: i64) -> i64 {
     if ((c >= 65) && (c <= 90)) {
         al_wrap((c + 32))
     } else {
@@ -1268,12 +1280,12 @@ pub fn xar_ascii_tolower(c: Val) -> Val {
 }
 
 /// Test whether the 6 bytes at index i spell 'import' case-insensitively.
-pub fn xar_import_at_p(s: Val, i: Val, n: Val) -> Val {
+pub fn xar_import_at_p(s: String, i: i64, n: i64) -> bool {
     ((al_wrap((i + 6)) <= n) && ((xar_ascii_tolower(al_at(s, i)) == 105) && ((xar_ascii_tolower(al_at(s, al_wrap((i + 1)))) == 109) && ((xar_ascii_tolower(al_at(s, al_wrap((i + 2)))) == 112) && ((xar_ascii_tolower(al_at(s, al_wrap((i + 3)))) == 111) && ((xar_ascii_tolower(al_at(s, al_wrap((i + 4)))) == 114) && (xar_ascii_tolower(al_at(s, al_wrap((i + 5)))) == 116)))))))
 }
 
 /// Conservative prescan for any potential import form or '|'/'\' escape that requires full parsing.
-pub fn xar_may_have_import_loop(s: Val, i: Val, n: Val) -> Val {
+pub fn xar_may_have_import_loop(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
     } else if al_truthy(xar_import_at_p(s, i, n)) {
@@ -1288,7 +1300,7 @@ pub fn xar_may_have_import_loop(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Return true if source text could contain an (import ...) form and needs AST import scanning.
-pub fn xar_may_have_import_p(s: Val) -> Val {
+pub fn xar_may_have_import_p(s: Val) -> bool {
     if s.is_none() {
         None
     } else {
@@ -1297,17 +1309,17 @@ pub fn xar_may_have_import_p(s: Val) -> Val {
 }
 
 /// Check whether a byte is a valid leading character of a module segment (letter or underscore).
-pub fn xar_mod_seg_start_p(c: Val) -> Val {
+pub fn xar_mod_seg_start_p(c: i64) -> bool {
     (((c >= 65) && (c <= 90)) || (((c >= 97) && (c <= 122)) || (c == 95)))
 }
 
 /// Check whether a byte is valid inside a module segment (alphanumeric, underscore, or hyphen).
-pub fn xar_mod_seg_char_p(c: Val) -> Val {
+pub fn xar_mod_seg_char_p(c: i64) -> bool {
     al_or(xar_mod_seg_start_p(c), || (((c >= 48) && (c <= 57)) || (c == 45)))
 }
 
 /// Validate dot-separated module segments (at most 8 segments, non-empty, safe identifier charset).
-pub fn xar_valid_mod_name_loop(s: Val, i: Val, n: Val, seg_len: Val, seg_cnt: Val) -> Val {
+pub fn xar_valid_mod_name_loop(s: String, i: i64, n: i64, seg_len: i64, seg_cnt: i64) -> bool {
     if (i >= n) {
         ((seg_len > 0) && (seg_cnt <= 8))
     } else {
@@ -1333,7 +1345,7 @@ pub fn xar_valid_mod_name_loop(s: Val, i: Val, n: Val, seg_len: Val, seg_cnt: Va
 }
 
 /// Enforce safe dotted module name syntax (1..64 bytes) to block path traversal in (import ...).
-pub fn xar_valid_mod_name_p(name: Val) -> Val {
+pub fn xar_valid_mod_name_p(name: Val) -> bool {
     if (name.is_none() || (!stringp(name))) {
         None
     } else {
@@ -1347,7 +1359,7 @@ pub fn xar_valid_mod_name_p(name: Val) -> Val {
 }
 
 /// Tail-recursively split a validated dotted module name on '.' into relative path segments.
-pub fn xar_split_mod_segs_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+pub fn xar_split_mod_segs_loop(s: String, i: i64, n: i64, start: i64, acc: XarStrList) -> XarStrList {
     if (i >= n) {
         reverse(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
     } else if (al_at(s, i) == 46) {
@@ -1358,13 +1370,13 @@ pub fn xar_split_mod_segs_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> 
 }
 
 /// Split a module name like 'exp.sh' into relative directory and filename segments.
-pub fn xar_split_mod_segs(name: Val) -> Val {
+pub fn xar_split_mod_segs(name: String) -> XarStrList {
     xar_split_mod_segs_loop(name, 0, name.len(), 0, None)
 }
 
 /// Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
 // !caps: !fs-ro
-pub fn xar_probe_mod_segs_loop(cur: Val, segs: Val) -> Val {
+pub fn xar_probe_mod_segs_loop(cur: String, segs: XarStrList) -> XarTagResult {
     if tail(segs).is_none() {
         let leaf = xar_path_join(cur, concat(head(segs), ".aln"));
         let st = sys_lstat(leaf);
@@ -1394,7 +1406,7 @@ pub fn xar_probe_mod_segs_loop(cur: Val, segs: Val) -> Val {
 
 /// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
 // !caps: !fs-ro
-pub fn xar_probe_one_mod_root(root: Val, segs: Val) -> Val {
+pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
     if (root.is_none() || (root.len() == 0)) {
         cons(sym("missing"), None)
     } else {
@@ -1415,7 +1427,7 @@ pub fn xar_probe_one_mod_root(root: Val, segs: Val) -> Val {
 
 /// Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
 // !caps: !fs-ro
-pub fn xar_probe_mod_roots(entry_dir: Val, lib_dir: Val, segs: Val) -> Val {
+pub fn xar_probe_mod_roots(entry_dir: String, lib_dir: Val, segs: XarStrList) -> XarTagResult {
     if al_truthy(xar_has_bad_ctrl_p(entry_dir)) {
         cons(sym("sec"), concat("Security error: invalid search root: ", entry_dir))
     } else if ((!lib_dir.is_none()) && al_truthy(xar_has_bad_ctrl_p(lib_dir))) {
@@ -1434,7 +1446,7 @@ pub fn xar_probe_mod_roots(entry_dir: Val, lib_dir: Val, segs: Val) -> Val {
 
 /// Locate an imported module file by probing the script's directory first and --lib-dir second.
 // !caps: !fs-ro
-pub fn xar_find_mod_file(mod_name: Val, entry_dir: Val, lib_dir: Val) -> Val {
+pub fn xar_find_mod_file(mod_name: String, entry_dir: String, lib_dir: Val) -> XarTagResult {
     if (!al_truthy(xar_valid_mod_name_p(mod_name))) {
         cons(sym("err"), concat("Security error: invalid module name: ", mod_name))
     } else {
@@ -1453,7 +1465,7 @@ pub fn xar_find_mod_file(mod_name: Val, entry_dir: Val, lib_dir: Val) -> Val {
 }
 
 /// Format a non-symbol (import ...) argument for error diagnostics.
-pub fn xar_format_bad_mod_arg(arg: Val) -> Val {
+pub fn xar_format_bad_mod_arg(arg: Val) -> String {
     if stringp(arg) {
         arg
     } else if arg.is_none() {
@@ -1468,7 +1480,7 @@ pub fn xar_format_bad_mod_arg(arg: Val) -> Val {
 }
 
 /// Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating imports.
-pub fn xar_check_import_form(form: Val, cur_mod: Val, seen_imps: Val, imps_rev: Val) -> Val {
+pub fn xar_check_import_form(form: Val, cur_mod: Val, seen_imps: XarStrSet, imps_rev: XarStrList) -> XarResult {
     if (!pairp(tail(form))) {
         cons(None, "Security error: invalid module name: ")
     } else {
@@ -1491,7 +1503,7 @@ pub fn xar_check_import_form(form: Val, cur_mod: Val, seen_imps: Val, imps_rev: 
 }
 
 /// Scan direct child forms inside a (module ...) block to collect its (import ...) declarations.
-pub fn xar_scan_mod_children(forms: Val, cur_mod: Val, seen_imps: Val, imps_rev: Val) -> Val {
+pub fn xar_scan_mod_children(forms: Val, cur_mod: Val, seen_imps: XarStrSet, imps_rev: XarStrList) -> XarResult {
     if (!pairp(forms)) {
         cons(true, cons(seen_imps, imps_rev))
     } else {
@@ -1505,7 +1517,7 @@ pub fn xar_scan_mod_children(forms: Val, cur_mod: Val, seen_imps: Val, imps_rev:
 }
 
 /// Walk top-level forms of a file to collect inline (module ...) names and deduplicated (import ...) names.
-pub fn xar_scan_ast_mods_loop(forms: Val, inlines: Val, seen_imps: Val, imps_rev: Val) -> Val {
+pub fn xar_scan_ast_mods_loop(forms: Val, inlines: XarStrSet, seen_imps: XarStrSet, imps_rev: XarStrList) -> XarResult {
     if (!pairp(forms)) {
         cons(true, vec![inlines, reverse(imps_rev)])
     } else {
@@ -1523,12 +1535,12 @@ pub fn xar_scan_ast_mods_loop(forms: Val, inlines: Val, seen_imps: Val, imps_rev
 }
 
 /// Extract inline module names and ordered external import names from parsed top-level AST forms.
-pub fn xar_scan_ast_mods_imports(forms: Val) -> Val {
+pub fn xar_scan_ast_mods_imports(forms: Val) -> XarResult {
     xar_scan_ast_mods_loop(forms, HashMap::new(), HashMap::new(), None)
 }
 
 /// Filter out inline-defined modules from an import list so only external file dependencies remain.
-pub fn xar_filter_ext_imports_loop(imps: Val, inlines: Val, acc: Val) -> Val {
+pub fn xar_filter_ext_imports_loop(imps: XarStrList, inlines: XarStrSet, acc: XarStrList) -> XarStrList {
     if imps.is_none() {
         reverse(acc)
     } else {
@@ -1542,7 +1554,7 @@ pub fn xar_filter_ext_imports_loop(imps: Val, inlines: Val, acc: Val) -> Val {
 }
 
 /// Format a circular import chain from the active DFS stack for diagnostics.
-pub fn xar_format_cycle_loop(active: Val, target: Val, acc: Val) -> Val {
+pub fn xar_format_cycle_loop(active: XarStrList, target: String, acc: XarStrList) -> String {
     if active.is_none() {
         string_join(cons(target, acc), " -> ")
     } else {
@@ -1556,7 +1568,7 @@ pub fn xar_format_cycle_loop(active: Val, target: Val, acc: Val) -> Val {
 }
 
 /// Push pending ('visit mod depth) frames onto the explicit iterative DFS stack.
-pub fn xar_push_visit_frames(imps: Val, depth: Val, stack: Val) -> Val {
+pub fn xar_push_visit_frames(imps: XarStrList, depth: i64, stack: Vec<Val>) -> Vec<Val> {
     if imps.is_none() {
         stack
     } else {
@@ -1564,15 +1576,14 @@ pub fn xar_push_visit_frames(imps: Val, depth: Val, stack: Val) -> Val {
     }
 }
 
-/// Parse an Alien source file and extract its inline module names and import list.
-// !caps: !try
-pub fn xar_scan_file_imports(path: Val, txt: Val) -> Val {
+/// Parse an Alien source file purely and extract its inline module names and import list.
+pub fn xar_scan_file_imports(path: String, txt: String) -> XarResult {
     xar_let_ok_with(e(cons(None, concat("parse error in ", path, ": ", e))), forms(xar_parse_lisp(txt))(), xar_scan_ast_mods_imports(forms))
 }
 
 /// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
 // !caps: (!fs-ro !try)
-pub fn xar_resolve_dfs_loop(stack: Val, visiting: Val, active: Val, visited: Val, cnt: Val, ordered_rev: Val, entry_dir: Val, lib_dir: Val) -> Val {
+pub fn xar_resolve_dfs_loop(stack: Vec<Val>, visiting: XarStrSet, active: XarStrList, visited: XarStrSet, cnt: i64, ordered_rev: Vec<XarVecRes>, entry_dir: String, lib_dir: Val) -> XarResult {
     if stack.is_none() {
         cons(true, reverse(ordered_rev))
     } else {
@@ -1596,8 +1607,8 @@ pub fn xar_resolve_dfs_loop(stack: Val, visiting: Val, active: Val, visited: Val
                 cons(None, "Module error: resolved module count exceeds limit (256)")
             } else {
                 xar_let_err_with(e(cons(None, e)), (mpath(xar_find_mod_file(mname, entry_dir, lib_dir)))(), xar_let_ok(mtxt(xar_try_read_file(mpath))(info(xar_scan_file_imports(mpath, mtxt))), {
-    let inlines = al_at(info, 0);
-    let imps = al_at(info, 1);
+    let inlines = al_vec_get_or(info, 0, HashMap::new());
+    let imps = al_vec_get_or(info, 1, None);
     if (!inlines.contains_key(mname)) {
         cons(None, concat("Module error: file ", mpath, " must declare (module ", mname, " ...)"))
     } else if al_truthy(xar_str_list_contains_p(imps, mname)) {
@@ -1616,10 +1627,10 @@ pub fn xar_resolve_dfs_loop(stack: Val, visiting: Val, active: Val, visited: Val
 
 /// Read the script source and resolve all transitive imported modules into (t . #(src mods)).
 // !caps: (!fs-ro !try)
-pub fn xar_collect_script_deps(script_path: Val, lib_dir: Val) -> Val {
+pub fn xar_collect_script_deps(script_path: String, lib_dir: Val) -> XarResult {
     xar_let_ok(src(xar_try_read_file(script_path))(), (if (!al_truthy(xar_may_have_import_p(src))) { cons(true, vec![src, None]) } else { xar_let_ok((info(xar_scan_file_imports(script_path, src)))(), {
-    let inlines = al_at(info, 0);
-    let imps = al_at(info, 1);
+    let inlines = al_vec_get_or(info, 0, HashMap::new());
+    let imps = al_vec_get_or(info, 1, None);
     let ext_imps = xar_filter_ext_imports_loop(imps, inlines, None);
     if ext_imps.is_none() {
         cons(true, vec![src, None])
@@ -1632,34 +1643,35 @@ pub fn xar_collect_script_deps(script_path: Val, lib_dir: Val) -> Val {
 }
 
 /// Append length-framed module name and source byte entries onto the SHA-256 preimage list.
-pub fn xar_key_append_mods(mods: Val, acc: Val) -> Val {
+pub fn xar_key_append_mods(mods: Vec<XarVecRes>, acc: XarStrList) -> XarStrList {
     if mods.is_none() {
         reverse(acc)
     } else {
         let m = head(mods);
-        let mname = al_at(m, 0);
-        let mtxt = al_at(m, 2);
+        let mname = al_vec_get_or(m, 0, "");
+        let mtxt = al_vec_get_or(m, 2, "");
         let entry = bytes_concat(vec!["mod:", mname.len().to_string(), ":", mname, ":", mtxt.len().to_string(), ":", mtxt, "\n"]);
         xar_key_append_mods(tail(mods), cons(entry, acc))
     }
 }
 
-/// Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, tool fingerprint, script, and transitive modules.
-pub fn xar_compute_cache_key(opts: Val, tool_fp: Val, src: Val, mods: Val) -> Val {
-    let tier = (if al_truthy(opts.get("o2")) { "O2" } else { "O1" });
-    let caps = opts.get("caps");
+/// Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+pub fn xar_compute_cache_key(opts: XarOpts, tool_fp: String, src: String, mods: Vec<XarVecRes>) -> String {
+    let tier = (if al_truthy(al_map_get_or(opts, "o2", None)) { "O2" } else { "O1" });
+    let tc = (if al_truthy(al_map_get_or(opts, "no-typecheck", None)) { "no-tc" } else { "tc" });
+    let caps = al_map_get_or(opts, "caps", None);
     let caps_k = (if caps.is_none() { "-" } else { concat("=", caps) });
-    let cc_k = (if al_truthy(opts.get("check-contracts")) { "1" } else { "0" });
-    let fast_k = (if al_truthy(opts.get("fast")) { "1" } else { "0" });
-    let shake_k = (if al_truthy(opts.get("shake")) { "1" } else { "0" });
-    let hdr = vec!["alien-run-v2\n", "tier:", tier.len().to_string(), ":", tier, "\n", "caps:", caps_k.len().to_string(), ":", caps_k, "\n", "contracts:", cc_k.len().to_string(), ":", cc_k, "\n", "fast:", fast_k.len().to_string(), ":", fast_k, "\n", "shake:", shake_k.len().to_string(), ":", shake_k, "\n", "tools:", tool_fp.len().to_string(), ":", tool_fp, "\n", "script:", src.len().to_string(), ":", src, "\n"];
+    let cc_k = (if al_truthy(al_map_get_or(opts, "check-contracts", None)) { "1" } else { "0" });
+    let fast_k = (if al_truthy(al_map_get_or(opts, "fast", None)) { "1" } else { "0" });
+    let shake_k = (if al_truthy(al_map_get_or(opts, "shake", None)) { "1" } else { "0" });
+    let hdr = vec!["alien-run-v2\n", "tier:", tier.len().to_string(), ":", tier, "\n", "tc:", tc.len().to_string(), ":", tc, "\n", "caps:", caps_k.len().to_string(), ":", caps_k, "\n", "contracts:", cc_k.len().to_string(), ":", cc_k, "\n", "fast:", fast_k.len().to_string(), ":", fast_k, "\n", "shake:", shake_k.len().to_string(), ":", shake_k, "\n", "tools:", tool_fp.len().to_string(), ":", tool_fp, "\n", "script:", src.len().to_string(), ":", src, "\n"];
     let parts = append(hdr, xar_key_append_mods(mods, None));
     xar_sha256_hex(bytes_concat(parts))
 }
 
 /// Cold/fallback cache directory creator, symlink verifier, stale-foreign-entry purger, and mode-0700/ownership sentinel enforcer.
 // !caps: !exec
-pub fn xar_ensure_cache_dir_slow(dir: Val) -> Val {
+pub fn xar_ensure_cache_dir_slow(dir: String) -> XarResult {
     let sh_cmd = concat("PATH=/usr/bin:/bin; d=\"$1\"; ", "chk_pfx() { ", "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "[ -n \"$seg\" ] || continue; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; ", "done; return 0; }; ", "chk_pfx \"$d\" || exit 2; ", "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; ", "need_purge=0; me=$(id -u) || exit 1; ", "if [ -e \"$d\" ]; then ", "[ -d \"$d\" ] || exit 3; ", "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; ", "[ \"$ow\" = \"$me\" ] || exit 4; ", "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "else ", "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "need_purge=1; ", "fi; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; ", "sent=\"$d/.alien-run-v2-owner\"; ", "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; ", "if [ \"$need_purge\" = 1 ]; then ", "for f in \"$d\"/script-*; do ", "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; ", "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; ", "done; ", "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; ", "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; ", "fi; ", "readlink -f -- \"$d\"");
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", dir], "");
     let rc = nth(0, ex);
@@ -1683,8 +1695,8 @@ pub fn xar_ensure_cache_dir_slow(dir: Val) -> Val {
 
 /// Check whether a mode-0600 ownership sentinel inside cache-dir matches the current euid on a POSIX-DAC mount.
 // !caps: (!fs-ro !try)
-pub fn xar_cache_sentinel_ok_p(canon_dir: Val, proc_st: Val, mnts: Val) -> Val {
-    if (!(al_truthy(al_at(proc_st, 2)) && al_truthy(xar_posix_dac_mount_p(mnts, canon_dir)))) {
+pub fn xar_cache_sentinel_ok_p(canon_dir: String, proc_st: XarVecRes, mnts: Val) -> bool {
+    if (!(al_truthy(al_vec_get_or(proc_st, 2, None)) && al_truthy(xar_posix_dac_mount_p(mnts, canon_dir)))) {
         None
     } else {
         let sent = xar_path_join(canon_dir, ".alien-run-v2-owner");
@@ -1697,7 +1709,7 @@ pub fn xar_cache_sentinel_ok_p(canon_dir: Val, proc_st: Val, mnts: Val) -> Val {
                 None
             } else {
                 let st2 = sys_lstat(sent);
-                ((st1 == st2) && (xar_trim(tail(sr)) == al_at(proc_st, 1)))
+                ((st1 == st2) && (xar_trim(tail(sr)) == al_vec_get_or(proc_st, 1, "")))
             }
         }
     }
@@ -1705,7 +1717,7 @@ pub fn xar_cache_sentinel_ok_p(canon_dir: Val, proc_st: Val, mnts: Val) -> Val {
 
 /// Validate or create a mode-0700 user-owned non-symlink cache directory; warm hits run with zero forks via sys-lstat + sentinel.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_ensure_cache_dir(dir: Val, proc_env: Val, proc_st: Val, mnts: Val) -> Val {
+pub fn xar_ensure_cache_dir(dir: Val, proc_env: Val, proc_st: XarVecRes, mnts: Val) -> XarResult {
     if (dir.is_none() || (dir.len() == 0) || al_truthy(xar_has_bad_ctrl_p(dir))) {
         cons(None, "invalid cache directory path")
     } else {
@@ -1715,7 +1727,7 @@ pub fn xar_ensure_cache_dir(dir: Val, proc_env: Val, proc_st: Val, mnts: Val) ->
         } else {
             let clean = xar_strip_trailing_slashes(dir, dir.len());
             let st = sys_lstat(clean);
-            if (al_truthy(xar_dir_stat_p(st)) && ((nth(2, st) & 4095) == 448) && al_truthy(al_at(proc_st, 2))) {
+            if (al_truthy(xar_dir_stat_p(st)) && ((nth(2, st) & 4095) == 448) && al_truthy(al_vec_get_or(proc_st, 2, None))) {
                 let rp = xar_realpath(clean);
                 if ((!rp.is_none()) && al_truthy(xar_cache_sentinel_ok_p(rp, proc_st, mnts))) {
                     cons(true, rp)
@@ -1731,11 +1743,11 @@ pub fn xar_ensure_cache_dir(dir: Val, proc_env: Val, proc_st: Val, mnts: Val) ->
 
 /// Compute the per-user fallback cache path ${TMPDIR:-/tmp}/alien-script-cache-<uid> using /proc/self data (zero forks).
 // !caps: !exec
-pub fn xar_default_tmp_cache(proc_env: Val, proc_st: Val) -> Val {
-    if (al_truthy(al_at(proc_st, 0)) && (!(al_at(proc_st, 1)).is_none())) {
+pub fn xar_default_tmp_cache(proc_env: Val, proc_st: XarVecRes) -> XarResult {
+    if (al_truthy(al_vec_get_or(proc_st, 0, None)) && (!(al_vec_get_or(proc_st, 1, None)).is_none())) {
         let td_raw = xar_getenv(proc_env, "TMPDIR");
         let td = (if ((!td_raw.is_none()) && (td_raw.len() > 0)) { td_raw } else { "/tmp" });
-        cons(true, concat(td, "/alien-script-cache-", al_at(proc_st, 1)))
+        cons(true, concat(td, "/alien-script-cache-", al_vec_get_or(proc_st, 1, "")))
     } else {
         let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""], "");
         let out = nth(1, ex);
@@ -1749,7 +1761,7 @@ pub fn xar_default_tmp_cache(proc_env: Val, proc_st: Val) -> Val {
 
 /// Resolve and validate the binary cache directory from --cache-dir, $ALIEN_SCRIPT_CACHE, <repo>/.build_cache/scripts, or $TMPDIR.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_resolve_cache_dir(explicit: Val, repo_root: Val, proc_env: Val, proc_st: Val, mnts: Val) -> Val {
+pub fn xar_resolve_cache_dir(explicit: Val, repo_root: Val, proc_env: Val, proc_st: XarVecRes, mnts: Val) -> XarResult {
     if (!explicit.is_none()) {
         xar_ensure_cache_dir(explicit, proc_env, proc_st, mnts)
     } else {
@@ -1774,7 +1786,7 @@ pub fn xar_resolve_cache_dir(explicit: Val, repo_root: Val, proc_env: Val, proc_
 
 /// Privileged/non-POSIX-mount ownership check verifying cache-dir, entry, and sidecar are owned by current uid with nlink=1.
 // !caps: !exec
-pub fn xar_cache_check_owners_slow(cache_dir: Val, entry: Val, sidecar: Val) -> Val {
+pub fn xar_cache_check_owners_slow(cache_dir: String, entry: String, sidecar: String) -> bool {
     let sh_cmd = concat("PATH=/usr/bin:/bin; me=$(id -u) || exit 1; ", "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; ", "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; ", "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0");
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", cache_dir, entry, sidecar], "");
     (nth(0, ex) == 0)
@@ -1782,7 +1794,7 @@ pub fn xar_cache_check_owners_slow(cache_dir: Val, entry: Val, sidecar: Val) -> 
 
 /// Verify an existing cached binary and its .sha256 sidecar with zero forks on POSIX-DAC mounts via double-lstat + mmap-file + sha256.
 // !caps: (!fs-ro !exec !try)
-pub fn xar_cache_check(cache_dir: Val, key: Val, proc_st: Val, mnts: Val) -> Val {
+pub fn xar_cache_check(cache_dir: String, key: String, proc_st: XarVecRes, mnts: Val) -> Val {
     let entry = xar_path_join(cache_dir, concat("script-", key));
     let sidecar = concat(entry, ".sha256");
     let st_dir = sys_lstat(cache_dir);
@@ -1791,7 +1803,7 @@ pub fn xar_cache_check(cache_dir: Val, key: Val, proc_st: Val, mnts: Val) -> Val
     if (!(al_truthy(xar_dir_stat_p(st_dir)) && ((nth(2, st_dir) & 4095) == 448) && al_truthy(xar_reg_stat_p(st_bin)) && ((nth(2, st_bin) & 4095) == 448) && al_truthy(xar_reg_stat_p(st_sha)) && ((nth(2, st_sha) & 4095) == 384))) {
         None
     } else {
-        let own_ok = (if (al_truthy(al_at(proc_st, 2)) && al_truthy(xar_posix_dac_mount_p(mnts, cache_dir))) { true } else { xar_cache_check_owners_slow(cache_dir, entry, sidecar) });
+        let own_ok = (if (al_truthy(al_vec_get_or(proc_st, 2, None)) && al_truthy(xar_posix_dac_mount_p(mnts, cache_dir))) { true } else { xar_cache_check_owners_slow(cache_dir, entry, sidecar) });
         if (!al_truthy(own_ok)) {
             None
         } else {
@@ -1817,22 +1829,24 @@ pub fn xar_cache_check(cache_dir: Val, key: Val, proc_st: Val, mnts: Val) -> Val
     }
 }
 
-/// Build the argv list for invoking the alien CLI to compile a script with all safety/optimization flags.
-pub fn xar_build_alien_cmd(cli: Val, compiler: Val, lib_dir: Val, opts: Val, script_path: Val, out_bin: Val) -> Val {
+/// Build the argv list for invoking the alien CLI to compile a script with all safety, typecheck, and optimization flags.
+pub fn xar_build_alien_cmd(cli: String, compiler: String, lib_dir: Val, opts: XarOpts, script_path: String, out_bin: String) -> XarStrList {
     let p0 = vec![cli, "--compiler", compiler];
     let p1 = (if (!lib_dir.is_none()) { append(p0, vec!["--lib-dir", lib_dir]) } else { p0 });
-    let p2 = (if al_truthy(opts.get("o2")) { append(p1, vec!["-O2"]) } else { p1 });
-    let p3 = (if (!opts.get("caps").is_none()) { append(p2, vec!["--caps", opts.get("caps")]) } else { p2 });
-    let p4 = (if al_truthy(opts.get("check-contracts")) { append(p3, vec!["--check-contracts"]) } else { p3 });
-    let p5 = (if al_truthy(opts.get("fast")) { append(p4, vec!["--fast"]) } else { p4 });
-    let p6 = (if al_truthy(opts.get("shake")) { append(p5, vec!["--shake"]) } else { p5 });
+    let p2 = (if al_truthy(al_map_get_or(opts, "o2", None)) { append(p1, vec!["-O2"]) } else { p1 });
+    let p3 = (if al_truthy(al_map_get_or(opts, "no-typecheck", None)) { append(p2, vec!["--no-typecheck"]) } else { p2 });
+    let caps = al_map_get_or(opts, "caps", None);
+    let p4 = (if (!caps.is_none()) { append(p3, vec!["--caps", caps]) } else { p3 });
+    let p5 = (if al_truthy(al_map_get_or(opts, "check-contracts", None)) { append(p4, vec!["--check-contracts"]) } else { p4 });
+    let p6 = (if al_truthy(al_map_get_or(opts, "fast", None)) { append(p5, vec!["--fast"]) } else { p5 });
+    let p7 = (if al_truthy(al_map_get_or(opts, "shake", None)) { append(p6, vec!["--shake"]) } else { p6 });
     let safe_script = (if (al_truthy(xar_starts_with_dash_p(script_path)) && (xar_last_slash(script_path, al_wrap((script_path.len() - 1))) < 0)) { concat("./", script_path) } else { script_path });
-    append(p6, vec!["--file", safe_script, "--bin", out_bin])
+    append(p7, vec!["--file", safe_script, "--bin", out_bin])
 }
 
 /// Invoke the alien CLI to compile script-path into out-bin, returning #(ok nil) or #(err rc out err).
 // !caps: !exec
-pub fn xar_compile_to_bin(cli: Val, compiler: Val, lib_dir: Val, opts: Val, script_path: Val, out_bin: Val) -> Val {
+pub fn xar_compile_to_bin(cli: String, compiler: String, lib_dir: Val, opts: XarOpts, script_path: String, out_bin: String) -> XarVecRes {
     let cmd = xar_build_alien_cmd(cli, compiler, lib_dir, opts, script_path, out_bin);
     let ex = sys_exec(cmd, "");
     let rc = nth(0, ex);
@@ -1847,7 +1861,7 @@ pub fn xar_compile_to_bin(cli: Val, compiler: Val, lib_dir: Val, opts: Val, scri
 
 /// Enforce an exact permission mode on a staged regular file and re-verify via sys-lstat after chmod.
 // !caps: (!fs-ro !exec)
-pub fn xar_ensure_file_mode(path: Val, want_mode: Val, oct_str: Val) -> Val {
+pub fn xar_ensure_file_mode(path: String, want_mode: i64, oct_str: String) -> bool {
     let st = sys_lstat(path);
     if (!al_truthy(xar_reg_stat_p(st))) {
         None
@@ -1863,14 +1877,14 @@ pub fn xar_ensure_file_mode(path: Val, want_mode: Val, oct_str: Val) -> Val {
 
 /// Compile script into a private staging directory inside cache-dir and atomically publish sidecar before binary.
 // !caps: (!fs !exec !try)
-pub fn xar_cache_compile_store(cache_dir: Val, key: Val, cli: Val, compiler: Val, lib_dir: Val, opts: Val, script_path: Val) -> Val {
+pub fn xar_cache_compile_store(cache_dir: String, key: String, cli: String, compiler: String, lib_dir: Val, opts: XarOpts, script_path: String) -> XarVecRes {
     xar_let_ok_with(e(vec![sym("sys-err"), e]), (stage_dir(xar_mktemp_dir_in(cache_dir, ".tmp.stage")))(), {
     let staged_bin = xar_path_join(stage_dir, "script");
     let staged_sha = xar_path_join(stage_dir, "script.sha256");
     let entry = xar_path_join(cache_dir, concat("script-", key));
     let sidecar = concat(entry, ".sha256");
     let cres = xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, staged_bin);
-    if (!(al_eq(al_at(cres, 0), sym("ok")))) {
+    if (!(al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok")))) {
         xar_rm_temp_dir(stage_dir);
         cres
     } else if (!al_truthy(xar_regular_file_p(staged_bin))) {
@@ -1889,7 +1903,7 @@ pub fn xar_cache_compile_store(cache_dir: Val, key: Val, cli: Val, compiler: Val
             let wr = xa_try((|| {
     bytes_write_file(concat(bsha, "\n"), staged_sha, 384)
 }));
-            if (!(al_eq(al_at(wr, 0), sym("ok")))) {
+            if (!(al_eq(al_vec_get_or(wr, 0, sym("err")), sym("ok")))) {
                 xar_rm_temp_dir(stage_dir);
                 vec![sym("sys-err"), "failed to write cache sha256 sidecar"]
             } else if (!(al_truthy(xar_ensure_file_mode(staged_sha, 384, "00600")))) {
@@ -1912,7 +1926,7 @@ pub fn xar_cache_compile_store(cache_dir: Val, key: Val, cli: Val, compiler: Val
 
 /// Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via /usr/bin/env without an extra fork.
 // !caps: (!fs-ro !try)
-pub fn xar_build_exec_argv(bin_path: Val, script_path: Val, script_args: Val) -> Val {
+pub fn xar_build_exec_argv(bin_path: String, script_path: String, script_args: XarStrList) -> XarStrList {
     let abs_script = xar_realpath(script_path);
     if ((!abs_script.is_none()) && (!al_truthy(xar_has_bad_ctrl_p(abs_script))) && al_truthy(xar_regular_file_p("/usr/bin/env"))) {
         let env_assign = concat("ALIEN_SCRIPT_PATH=", abs_script);
@@ -1928,7 +1942,7 @@ pub fn xar_build_exec_argv(bin_path: Val, script_path: Val, script_args: Val) ->
 
 /// Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
 // !caps: (!io !fs-ro !exec !try)
-pub fn xar_run_compiled(bin_path: Val, script_path: Val, script_args: Val) -> Val {
+pub fn xar_run_compiled(bin_path: String, script_path: String, script_args: XarStrList) -> i64 {
     let cmd = xar_build_exec_argv(bin_path, script_path, script_args);
     let ex = sys_exec(cmd, "");
     let rc = nth(0, ex);
@@ -1940,10 +1954,10 @@ pub fn xar_run_compiled(bin_path: Val, script_path: Val, script_args: Val) -> Va
 
 /// Emit compiler diagnostics on failed script compilation and return its normalized exit code.
 // !caps: (!io !fs-ro)
-pub fn xar_report_compile_fail(cres: Val) -> Val {
-    let rc = al_at(cres, 1);
-    let out = al_at(cres, 2);
-    let err = al_at(cres, 3);
+pub fn xar_report_compile_fail(cres: XarVecRes) -> i64 {
+    let rc = al_vec_get_or(cres, 1, 1);
+    let out = al_vec_get_or(cres, 2, "");
+    let err = al_vec_get_or(cres, 3, "");
     xar_forward_io(out, err);
     if (rc == 0) {
         1
@@ -1954,13 +1968,13 @@ pub fn xar_report_compile_fail(cres: Val) -> Val {
 
 /// Execute a script in --no-cache mode inside a private temp directory that is always removed after execution.
 // !caps: (!io !fs !exec !try)
-pub fn xar_run_no_cache(opts: Val, cli: Val, compiler: Val, lib_dir: Val) -> Val {
-    let script_path = opts.get("script");
-    let script_args = opts.get("script-args");
+pub fn xar_run_no_cache(opts: XarOpts, cli: String, compiler: String, lib_dir: Val) -> i64 {
+    let script_path = al_map_get_or(opts, "script", "");
+    let script_args = al_map_get_or(opts, "script-args", None);
     xar_let_ok_with(e(xar_err(e, 1)), tmp_dir(xar_mktemp_dir("alien-run"))(), {
     let tmp_bin = xar_path_join(tmp_dir, "script");
     let cres = xar_compile_to_bin(cli, compiler, lib_dir, opts, script_path, tmp_bin);
-    if (!(al_eq(al_at(cres, 0), sym("ok")))) {
+    if (!(al_eq(al_vec_get_or(cres, 0, sym("err")), sym("ok")))) {
         xar_rm_temp_dir(tmp_dir);
         xar_report_compile_fail(cres)
     } else {
@@ -1973,13 +1987,13 @@ pub fn xar_run_no_cache(opts: Val, cli: Val, compiler: Val, lib_dir: Val) -> Val
 
 /// Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 // !caps: (!io !fs !exec !try)
-pub fn xar_run_cached(opts: Val, cli: Val, compiler: Val, lib_dir: Val, repo_root: Val, proc_env: Val, proc_st: Val, mnts: Val) -> Val {
-    let script_path = opts.get("script");
-    let script_args = opts.get("script-args");
-    let build_only = opts.get("build-only");
-    xar_let_ok_with(e(xar_err(e, 1)), (cache_dir(xar_resolve_cache_dir(opts.get("cache-dir"), repo_root, proc_env, proc_st, mnts)))(deps(xar_collect_script_deps(script_path, lib_dir)), tool_fp(xar_stat_fingerprint(compiler, cli))), {
-    let src = al_at(deps, 0);
-    let mods = al_at(deps, 1);
+pub fn xar_run_cached(opts: XarOpts, cli: String, compiler: String, lib_dir: Val, repo_root: Val, proc_env: Val, proc_st: XarVecRes, mnts: Val) -> i64 {
+    let script_path = al_map_get_or(opts, "script", "");
+    let script_args = al_map_get_or(opts, "script-args", None);
+    let build_only = al_map_get_or(opts, "build-only", None);
+    xar_let_ok_with(e(xar_err(e, 1)), (cache_dir(xar_resolve_cache_dir(al_map_get_or(opts, "cache-dir", None), repo_root, proc_env, proc_st, mnts)))(deps(xar_collect_script_deps(script_path, lib_dir)), tool_fp(xar_stat_fingerprint(compiler, cli))), {
+    let src = al_vec_get_or(deps, 0, "");
+    let mods = al_vec_get_or(deps, 1, None);
     let key = xar_compute_cache_key(opts, tool_fp, src, mods);
     let hit = xar_cache_check(cache_dir, key, proc_st, mnts);
     if (!hit.is_none()) {
@@ -1992,18 +2006,18 @@ pub fn xar_run_cached(opts: Val, cli: Val, compiler: Val, lib_dir: Val, repo_roo
         }
     } else {
         let sres = xar_cache_compile_store(cache_dir, key, cli, compiler, lib_dir, opts, script_path);
-        if al_eq(al_at(sres, 0), sym("ok")) {
-            let bin_path = al_at(sres, 1);
+        if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("ok")) {
+            let bin_path = al_vec_get_or(sres, 1, "");
             if al_truthy(build_only) {
                 print(bin_path);
                 0
             } else {
                 xar_run_compiled(bin_path, script_path, script_args)
             }
-        } else if al_eq(al_at(sres, 0), sym("err")) {
+        } else if al_eq(al_vec_get_or(sres, 0, sym("sys-err")), sym("err")) {
             xar_report_compile_fail(sres)
         } else {
-            xar_err(al_at(sres, 1), 1)
+            xar_err(al_vec_get_or(sres, 1, "cache compile error"), 1)
         }
     }
 })
@@ -2032,7 +2046,7 @@ pub fn xar_caps_valid_p(s: Val) -> Val {
 
 /// Print alien-run usage and option reference to stdout.
 // !caps: !io
-pub fn xar_print_help() -> Val {
+pub fn xar_print_help() -> i64 {
     print("Usage: alien-run [options] [--] <script.aln> [script-args...]");
     print("Options:");
     print("  --lib-dir <dir>       Module library root (default: auto-detected <repo>/lib if present)");
@@ -2045,20 +2059,21 @@ pub fn xar_print_help() -> Val {
     print("  --shake               Enable dead-code elimination for smaller cached binaries");
     print("  --build-only          Compile/fetch cached ELF binary and print its path (do not execute)");
     print("  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)");
+    print("  --no-typecheck        Skip offline static type checking for faster script launch");
     print("  -O2, --O2, --o2       Compile script with -O2 optimization");
     print("  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap");
-    print("  --self-test           Run built-in 13-check self-test suite");
+    print("  --self-test           Run built-in 14-check self-test suite");
     print("  -h, --help            Print usage and exit 0");
     0
 }
 
 /// Initialize the default CLI option map.
-pub fn xar_default_opts() -> Val {
-    map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(HashMap::new(), "lib-dir", None), "compiler", None), "cli", None), "cache-dir", None), "caps", None), "check-contracts", None), "fast", None), "shake", None), "build-only", None), "no-cache", None), "o2", None), "self-test", None), "help", None), "gc-size", None), "script", None)
+pub fn xar_default_opts() -> XarOpts {
+    HashMap::new()
 }
 
 /// Consume a required string value for flag and continue parsing alien-run options.
-pub fn xar_take_opt(flag: Val, rest: Val, opts: Val, key: Val) -> Val {
+pub fn xar_take_opt(flag: String, rest: XarStrList, opts: XarOpts, key: String) -> XarResult {
     if rest.is_none() {
         cons(None, concat("missing value for ", flag))
     } else {
@@ -2081,7 +2096,7 @@ pub fn xar_take_caps(rest: Val, opts: Val) -> Val {
 }
 
 /// Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
-pub fn xar_parse_args_loop(args: Val, opts: Val) -> Val {
+pub fn xar_parse_args_loop(args: XarStrList, opts: XarOpts) -> XarResult {
     if args.is_none() {
         cons(true, opts)
     } else {
@@ -2101,6 +2116,8 @@ pub fn xar_parse_args_loop(args: Val, opts: Val) -> Val {
             xar_parse_args_loop(rest, map_put(opts, "build-only", true))
         } else if (a == "--no-cache") {
             xar_parse_args_loop(rest, map_put(opts, "no-cache", true))
+        } else if (a == "--no-typecheck") {
+            xar_parse_args_loop(rest, map_put(opts, "no-typecheck", true))
         } else if ((a == "-O2") || (a == "--o2") || (a == "--O2")) {
             xar_parse_args_loop(rest, map_put(opts, "o2", true))
         } else if (a == "--check-contracts") {
@@ -2137,9 +2154,9 @@ pub fn xar_parse_args_loop(args: Val, opts: Val) -> Val {
 
 /// Record one self-test check result, printing [PASS] or [FAIL] and incrementing pass/fail counters.
 // !caps: !io
-pub fn xar_st_record(ok: Val, name: Val, detail: Val, st: Val) -> Val {
-    let passed = al_at(st, 0);
-    let failed = al_at(st, 1);
+pub fn xar_st_record(ok: bool, name: String, detail: String, st: Vec<i64>) -> Vec<i64> {
+    let passed = al_vec_get_or(st, 0, 0);
+    let failed = al_vec_get_or(st, 1, 0);
     if al_truthy(ok) {
         print(concat("[PASS] ", name, (if (detail.len() > 0) { concat(" (", detail, ")") } else { "" })));
         vec![al_wrap((passed + 1)), failed]
@@ -2151,7 +2168,7 @@ pub fn xar_st_record(ok: Val, name: Val, detail: Val, st: Val) -> Val {
 
 /// Read stat inode:ctime for a path to verify whether a cached binary file was reused untouched.
 // !caps: !exec
-pub fn xar_st_inode_stamp(path: Val) -> Val {
+pub fn xar_st_inode_stamp(path: String) -> String {
     let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; stat -c '%i:%Z' -- \"$1\" 2>/dev/null", "_", path], "");
     let out = xar_trim(nth(1, ex));
     if (nth(0, ex) == 0) {
@@ -2163,13 +2180,13 @@ pub fn xar_st_inode_stamp(path: Val) -> Val {
 
 /// Count non-dot entries in a directory (used to confirm --no-cache leaves zero temp directories behind).
 // !caps: !fs-ro
-pub fn xar_st_dir_entry_count(dir: Val) -> Val {
+pub fn xar_st_dir_entry_count(dir: String) -> i64 {
     let xs = sys_readdir(dir);
     xar_st_count_real_entries(xs, 0)
 }
 
 /// Tail-recursively count directory entries excluding "." and "..".
-pub fn xar_st_count_real_entries(xs: Val, acc: Val) -> Val {
+pub fn xar_st_count_real_entries(xs: XarStrList, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else {
@@ -2194,7 +2211,7 @@ pub fn xar_st_all_distinct_p(xs: Val) -> Val {
 }
 
 /// Build base invocation prefix for child self-test runs, forwarding resolved --cli, --compiler, and optional --gc-size.
-pub fn xar_st_base_cmd(self_exe: Val, cli: Val, compiler: Val, gc_size: Val) -> Val {
+pub fn xar_st_base_cmd(self_exe: String, cli: String, compiler: String, gc_size: Val) -> XarStrList {
     if (!gc_size.is_none()) {
         vec![self_exe, "--gc-size", gc_size, "--cli", cli, "--compiler", compiler]
     } else {
@@ -2204,7 +2221,7 @@ pub fn xar_st_base_cmd(self_exe: Val, cli: Val, compiler: Val, gc_size: Val) -> 
 
 /// Run a child alien-run invocation and return #(rc out err elapsed-ns).
 // !caps: (!io !exec)
-pub fn xar_st_exec(cmd: Val) -> Val {
+pub fn xar_st_exec(cmd: XarStrList) -> XarVecRes {
     let t0 = sys_time_ns();
     let ex = sys_exec(cmd, "");
     let t1 = sys_time_ns();
@@ -2213,7 +2230,7 @@ pub fn xar_st_exec(cmd: Val) -> Val {
 
 /// Run a child alien-run invocation with a custom TMPDIR to test --no-cache cleanup isolation.
 // !caps: (!io !exec)
-pub fn xar_st_exec_tmpdir(tmpdir: Val, cmd: Val) -> Val {
+pub fn xar_st_exec_tmpdir(tmpdir: String, cmd: XarStrList) -> XarVecRes {
     let sh_cmd = append(vec!["/bin/sh", "-c", "TMPDIR=\"$1\"; export TMPDIR; shift; exec -- \"$@\"", "_", tmpdir], cmd);
     let t0 = sys_time_ns();
     let ex = sys_exec(sh_cmd, "");
@@ -2223,7 +2240,7 @@ pub fn xar_st_exec_tmpdir(tmpdir: Val, cmd: Val) -> Val {
 
 /// Run a child alien-run invocation with custom TMPDIR and ALIEN_SCRIPT_NO_CACHE=1 for env bypass tests.
 // !caps: (!io !exec)
-pub fn xar_st_exec_env_nocache(tmpdir: Val, cmd: Val) -> Val {
+pub fn xar_st_exec_env_nocache(tmpdir: String, cmd: XarStrList) -> XarVecRes {
     let sh_cmd = append(vec!["/bin/sh", "-c", "TMPDIR=\"$1\"; ALIEN_SCRIPT_NO_CACHE=1; export TMPDIR ALIEN_SCRIPT_NO_CACHE; shift; exec -- \"$@\"", "_", tmpdir], cmd);
     let t0 = sys_time_ns();
     let ex = sys_exec(sh_cmd, "");
@@ -2233,7 +2250,7 @@ pub fn xar_st_exec_env_nocache(tmpdir: Val, cmd: Val) -> Val {
 
 /// Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 // !caps: (!io !fs !exec !try)
-pub fn xar_st_run_safety_and_speed(base: Val, work: Val, cache_dir: Val, st0: Val) -> Val {
+pub fn xar_st_run_safety_and_speed(base: XarStrList, work: String, cache_dir: String, st0: Vec<i64>) -> Vec<i64> {
     let pure_script = xar_path_join(work, "pure_ok.aln");
     let io_script = xar_path_join(work, "io_need.aln");
     let cc_script = xar_path_join(work, "contracts.aln");
@@ -2245,23 +2262,23 @@ pub fn xar_st_run_safety_and_speed(base: Val, work: Val, cache_dir: Val, st0: Va
     let r10_pure = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--caps", "none", pure_script]));
     let r10_io = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--caps", "none", io_script]));
     let r10_io_ok = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--caps", "io", io_script]));
-    let ok10 = (if (al_at(r10_pure, 0) == 0) { (if (!(al_at(r10_io, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_at(r10_io, 2), "Capability error")) { ((al_at(r10_io_ok, 0) == 0) && (al_at(r10_io_ok, 1) == "io-ok\n")) } else { None }) } else { None }) } else { None });
-    let st10 = xar_st_record(ok10, "10. --caps static isolation (pure ok, !io rejected under none)", concat("pure=", (al_at(r10_pure, 0)).to_string(), ", io/none=", (al_at(r10_io, 0)).to_string(), ", io/io=", (al_at(r10_io_ok, 0)).to_string()), st0);
+    let ok10 = (if (al_vec_get_or(r10_pure, 0, 1) == 0) { (if (!(al_vec_get_or(r10_io, 0, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_vec_get_or(r10_io, 2, ""), "Capability error")) { ((al_vec_get_or(r10_io_ok, 0, 1) == 0) && (al_vec_get_or(r10_io_ok, 1, "") == "io-ok\n")) } else { None }) } else { None }) } else { None });
+    let st10 = xar_st_record(ok10, "10. --caps static isolation (pure ok, !io rejected under none)", concat("pure=", (al_vec_get_or(r10_pure, 0, -1)).to_string(), ", io/none=", (al_vec_get_or(r10_io, 0, -1)).to_string(), ", io/io=", (al_vec_get_or(r10_io_ok, 0, -1)).to_string()), st0);
     let r11_ok = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--check-contracts", cc_script]));
     let r11_req = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--check-contracts", cc_script, "req"]));
     let r11_ens = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--check-contracts", cc_script, "ens"]));
-    let ok11 = (if (al_at(r11_ok, 0) == 0) { (if (al_at(r11_ok, 1) == "6\n") { (if (!(al_at(r11_req, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_at(r11_req, 2), "Contract violation")) { (if (!(al_at(r11_ens, 0) == 0)) { xar_str_contains_p(al_at(r11_ens, 2), "Contract violation") } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
-    let st11 = xar_st_record(ok11, "11. --check-contracts catches requires & ensures violations", concat("ok=", (al_at(r11_ok, 0)).to_string(), ", req=", (al_at(r11_req, 0)).to_string(), ", ens=", (al_at(r11_ens, 0)).to_string()), st10);
+    let ok11 = (if (al_vec_get_or(r11_ok, 0, 1) == 0) { (if (al_vec_get_or(r11_ok, 1, "") == "6\n") { (if (!(al_vec_get_or(r11_req, 0, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_vec_get_or(r11_req, 2, ""), "Contract violation")) { (if (!(al_vec_get_or(r11_ens, 0, 0) == 0)) { xar_str_contains_p(al_vec_get_or(r11_ens, 2, ""), "Contract violation") } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let st11 = xar_st_record(ok11, "11. --check-contracts catches requires & ensures violations", concat("ok=", (al_vec_get_or(r11_ok, 0, -1)).to_string(), ", req=", (al_vec_get_or(r11_req, 0, -1)).to_string(), ", ens=", (al_vec_get_or(r11_ens, 0, -1)).to_string()), st10);
     let b_base = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--build-only", io_script]));
     let b_o2 = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "-O2", "--build-only", io_script]));
     let b_caps = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--caps", "io", "--build-only", io_script]));
     let b_cc = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--check-contracts", "--build-only", io_script]));
     let b_shk = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--shake", "--build-only", io_script]));
     let b_fst = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--fast", "--build-only", io_script]));
-    let paths12 = vec![xar_strip_one_nl(al_at(b_base, 1)), xar_strip_one_nl(al_at(b_o2, 1)), xar_strip_one_nl(al_at(b_caps, 1)), xar_strip_one_nl(al_at(b_cc, 1)), xar_strip_one_nl(al_at(b_shk, 1)), xar_strip_one_nl(al_at(b_fst, 1))];
+    let paths12 = vec![xar_strip_one_nl(al_vec_get_or(b_base, 1, "")), xar_strip_one_nl(al_vec_get_or(b_o2, 1, "")), xar_strip_one_nl(al_vec_get_or(b_caps, 1, "")), xar_strip_one_nl(al_vec_get_or(b_cc, 1, "")), xar_strip_one_nl(al_vec_get_or(b_shk, 1, "")), xar_strip_one_nl(al_vec_get_or(b_fst, 1, ""))];
     let st_b0 = sys_lstat(head(paths12));
     let st_s0 = sys_lstat(concat(head(paths12), ".sha256"));
-    let ok12 = (if (al_at(b_base, 0) == 0) { (if (al_at(b_o2, 0) == 0) { (if (al_at(b_caps, 0) == 0) { (if (al_at(b_cc, 0) == 0) { (if (al_at(b_shk, 0) == 0) { (if (al_at(b_fst, 0) == 0) { (if al_truthy(xar_st_all_distinct_p(paths12)) { (if al_truthy(xar_reg_stat_p(st_b0)) { (if ((nth(2, st_b0) & 4095) == 448) { (if al_truthy(xar_reg_stat_p(st_s0)) { ((nth(2, st_s0) & 4095) == 384) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let ok12 = (if (al_vec_get_or(b_base, 0, 1) == 0) { (if (al_vec_get_or(b_o2, 0, 1) == 0) { (if (al_vec_get_or(b_caps, 0, 1) == 0) { (if (al_vec_get_or(b_cc, 0, 1) == 0) { (if (al_vec_get_or(b_shk, 0, 1) == 0) { (if (al_vec_get_or(b_fst, 0, 1) == 0) { (if al_truthy(xar_st_all_distinct_p(paths12)) { (if al_truthy(xar_reg_stat_p(st_b0)) { (if ((nth(2, st_b0) & 4095) == 448) { (if al_truthy(xar_reg_stat_p(st_s0)) { ((nth(2, st_s0) & 4095) == 384) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let st12 = xar_st_record(ok12, "12. distinct cache entries across -O2/--caps/--check-contracts/--shake/--fast", (if al_truthy(ok12) { "6 distinct 0700/0600 entries" } else { "cache key collision or build error" }), st11);
     let sp_script = xar_path_join(work, "script_path_check.aln");
     let _wsp = write_file(sp_script, "(def xa-cli-main () (!io !exec)\n  (let ((ex (sys-exec (list \"/bin/sh\" \"-c\" \"printf '%s' \\\"$ALIEN_SCRIPT_PATH\\\"\") \"\")))\n    (print (nth 1 ex))\n    0))\n");
@@ -2269,18 +2286,22 @@ pub fn xar_st_run_safety_and_speed(base: Val, work: Val, cache_dir: Val, st0: Va
     let want_sp = xar_realpath(sp_script);
     let r13_cold = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, fast_script]));
     let r13_warm = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, fast_script]));
-    let ok13 = ((al_at(r13_sp, 0) == 0) && ((!want_sp.is_none()) && ((xar_strip_one_nl(al_at(r13_sp, 1)) == want_sp) && ((al_at(r13_cold, 0) == 0) && ((al_at(r13_cold, 1) == "fast-ok\n") && ((al_at(r13_warm, 0) == 0) && ((al_at(r13_warm, 1) == "fast-ok\n") && ((al_at(r13_warm, 3) < al_at(r13_cold, 3)) && (al_at(r13_warm, 3) < 50000000)))))))));
-    let st13 = xar_st_record(ok13, "13. zero-fork warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", concat("cold=", xar_format_ms(al_at(r13_cold, 3)), "ms, warm=", xar_format_ms(al_at(r13_warm, 3)), "ms"), st12);
+    let ok13 = ((al_vec_get_or(r13_sp, 0, 1) == 0) && ((!want_sp.is_none()) && ((xar_strip_one_nl(al_vec_get_or(r13_sp, 1, "")) == want_sp) && ((al_vec_get_or(r13_cold, 0, 1) == 0) && ((al_vec_get_or(r13_cold, 1, "") == "fast-ok\n") && ((al_vec_get_or(r13_warm, 0, 1) == 0) && ((al_vec_get_or(r13_warm, 1, "") == "fast-ok\n") && ((al_vec_get_or(r13_warm, 3, 0) < al_vec_get_or(r13_cold, 3, 0)) && (al_vec_get_or(r13_warm, 3, 0) < 50000000)))))))));
+    let st13 = xar_st_record(ok13, "13. zero-fork warm cache hit latency (<50ms) + ALIEN_SCRIPT_PATH", concat("cold=", xar_format_ms(al_vec_get_or(r13_cold, 3, 0)), "ms, warm=", xar_format_ms(al_vec_get_or(r13_warm, 3, 0)), "ms"), st12);
     st13
 }
 
-/// Execute the 13-check built-in self-test suite in an isolated temporary workspace.
+/// Execute the 14-check built-in self-test suite in an isolated temporary workspace.
 // !caps: (!io !fs !exec !try)
-pub fn xar_run_self_test(opts: Val, self_exe: Val, self_dir: Val, mnts: Val) -> Val {
-    xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(opts.get("cli"), self_dir, vec!["alien"], vec!["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(opts.get("compiler"), self_dir, vec!["alien-compiler", "xa_stage2"], vec!["build/alien-compiler"], "compiler", "--compiler", mnts)), work(xar_mktemp_dir("alien-run-selftest"))), {
+pub fn xar_run_self_test(opts: XarOpts, self_exe: String, self_dir: String, mnts: Val) -> i64 {
+    xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, vec!["alien"], vec!["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(al_map_get_or(opts, "compiler", None), self_dir, vec!["alien-compiler", "xa_stage2"], vec!["build/alien-compiler"], "compiler", "--compiler", mnts)), work(xar_mktemp_dir("alien-run-selftest"))), {
     let proc_env = xar_load_proc_env();
-    let gc_size = opts.get("gc-size");
-    let raw_base = xar_st_base_cmd(self_exe, cli, compiler, gc_size);
+    let gc_size = al_map_get_or(opts, "gc-size", None);
+    let cli_rp = xar_realpath(cli);
+    let comp_rp = xar_realpath(compiler);
+    let cli_abs = (if (!cli_rp.is_none()) { cli_rp } else { cli });
+    let comp_abs = (if (!comp_rp.is_none()) { comp_rp } else { compiler });
+    let raw_base = xar_st_base_cmd(self_exe, cli_abs, comp_abs, gc_size);
     let base = (if (xar_getenv(proc_env, "ALIEN_SCRIPT_NO_CACHE") == "1") { append(vec!["/usr/bin/env", "-u", "ALIEN_SCRIPT_NO_CACHE"], raw_base) } else { raw_base });
     let lib_dir = xar_path_join(work, "lib");
     let sub_dir = xar_path_join(lib_dir, "sub");
@@ -2296,6 +2317,7 @@ pub fn xar_run_self_test(opts: Val, self_exe: Val, self_dir: Val, mnts: Val) -> 
     let app_script = xar_path_join(work, "app.aln");
     let args_script = xar_path_join(work, "args.aln");
     let exit_script = xar_path_join(work, "exit_code.aln");
+    let notc_script = xar_path_join(work, "notc.aln");
     sys_mkdir(lib_dir);
     sys_mkdir(sub_dir);
     sys_mkdir(tmp_root);
@@ -2308,45 +2330,46 @@ pub fn xar_run_self_test(opts: Val, self_exe: Val, self_dir: Val, mnts: Val) -> 
     write_file(app_script, "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val=\" (str (wrap-val))))\n  0)\n");
     write_file(args_script, "(def xa-cli-main () !io\n  (print (format-sexp (cdr (sys-argv))))\n  0)\n");
     write_file(exit_script, "(def xa-cli-main () !io\n  (let ((a (cdr (sys-argv))))\n    (if (null a) 0 (string-to-number (car a)))))\n");
+    write_file(notc_script, "(def f ((xs (list i64))) -> i64 (len xs))\n(def xa-cli-main () !io\n  (print (str (f (list \"a\" \"b\"))))\n  0)\n");
     let cmd_app = append(base, vec!["--lib-dir", lib_dir, "--cache-dir", cache_dir, app_script]);
     let r1 = xar_st_exec(cmd_app);
     let b1 = xar_st_exec(append(base, vec!["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]));
-    let bin1 = xar_trim(al_at(b1, 1));
+    let bin1 = xar_trim(al_vec_get_or(b1, 1, ""));
     let stamp1 = xar_st_inode_stamp(bin1);
-    let ok1 = (if (al_at(r1, 0) == 0) { (if (al_at(r1, 1) == "val=15\n") { (if (al_at(b1, 0) == 0) { (if al_truthy(xar_regular_file_p(bin1)) { xar_regular_file_p(concat(bin1, ".sha256")) } else { None }) } else { None }) } else { None }) } else { None });
-    let st1 = xar_st_record(ok1, "1. cold compile + transitive --lib-dir import", concat("cold=", xar_format_ms(al_at(r1, 3)), "ms"), vec![0, 0]);
+    let ok1 = (if (al_vec_get_or(r1, 0, 1) == 0) { (if (al_vec_get_or(r1, 1, "") == "val=15\n") { (if (al_vec_get_or(b1, 0, 1) == 0) { (if al_truthy(xar_regular_file_p(bin1)) { xar_regular_file_p(concat(bin1, ".sha256")) } else { None }) } else { None }) } else { None }) } else { None });
+    let st1 = xar_st_record(ok1, "1. cold compile + transitive --lib-dir import", concat("cold=", xar_format_ms(al_vec_get_or(r1, 3, 0)), "ms"), vec![0, 0]);
     let r2 = xar_st_exec(cmd_app);
     let stamp2 = xar_st_inode_stamp(bin1);
-    let ok2 = ((al_at(r2, 0) == 0) && ((al_at(r2, 1) == "val=15\n") && ((stamp1.len() > 0) && ((stamp1 == stamp2) && (al_at(r2, 3) < al_at(r1, 3))))));
-    let st2 = xar_st_record(ok2, "2. warm cache hit (reused + faster)", concat("warm=", xar_format_ms(al_at(r2, 3)), "ms vs cold=", xar_format_ms(al_at(r1, 3)), "ms"), st1);
+    let ok2 = ((al_vec_get_or(r2, 0, 1) == 0) && ((al_vec_get_or(r2, 1, "") == "val=15\n") && ((stamp1.len() > 0) && ((stamp1 == stamp2) && (al_vec_get_or(r2, 3, 0) < al_vec_get_or(r1, 3, 0))))));
+    let st2 = xar_st_record(ok2, "2. warm cache hit (reused + faster)", concat("warm=", xar_format_ms(al_vec_get_or(r2, 3, 0)), "ms vs cold=", xar_format_ms(al_vec_get_or(r1, 3, 0)), "ms"), st1);
     write_file(app_script, "(import wrap)\n(def xa-cli-main () !io\n  (print (cat \"val2=\" (str (wrap-val))))\n  0)\n");
     let r3 = xar_st_exec(cmd_app);
     let b3 = xar_st_exec(append(base, vec!["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]));
-    let bin3 = xar_trim(al_at(b3, 1));
-    let ok3 = ((al_at(r3, 0) == 0) && ((al_at(r3, 1) == "val2=15\n") && (!(bin3 == bin1))));
-    let st3 = xar_st_record(ok3, "3. cache invalidation on script change", (if al_truthy(ok3) { "new cache key" } else { concat("out=", al_at(r3, 1)) }), st2);
+    let bin3 = xar_trim(al_vec_get_or(b3, 1, ""));
+    let ok3 = ((al_vec_get_or(r3, 0, 1) == 0) && ((al_vec_get_or(r3, 1, "") == "val2=15\n") && (!(bin3 == bin1))));
+    let st3 = xar_st_record(ok3, "3. cache invalidation on script change", (if al_truthy(ok3) { "new cache key" } else { concat("out=", al_vec_get_or(r3, 1, "")) }), st2);
     write_file(mod_leaf, "(module sub.leaf\n  (export leaf-val)\n  (def leaf-val () 37))\n");
     let r4 = xar_st_exec(cmd_app);
     let b4 = xar_st_exec(append(base, vec!["--lib-dir", lib_dir, "--cache-dir", cache_dir, "--build-only", app_script]));
-    let bin4 = xar_trim(al_at(b4, 1));
-    let ok4 = ((al_at(r4, 0) == 0) && ((al_at(r4, 1) == "val2=42\n") && (!(bin4 == bin3))));
-    let st4 = xar_st_record(ok4, "4. cache invalidation on transitive module change", (if al_truthy(ok4) { "new cache key" } else { concat("out=", al_at(r4, 1)) }), st3);
+    let bin4 = xar_trim(al_vec_get_or(b4, 1, ""));
+    let ok4 = ((al_vec_get_or(r4, 0, 1) == 0) && ((al_vec_get_or(r4, 1, "") == "val2=42\n") && (!(bin4 == bin3))));
+    let st4 = xar_st_record(ok4, "4. cache invalidation on transitive module change", (if al_truthy(ok4) { "new cache key" } else { concat("out=", al_vec_get_or(r4, 1, "")) }), st3);
     let r5a = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, args_script, "--help", "--unknown", "-h", "--", "-j", "4"]));
     let r5b = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--", args_script, "--help"]));
-    let ok5 = ((al_at(r5a, 0) == 0) && ((al_at(r5a, 1) == "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") && ((al_at(r5b, 0) == 0) && (al_at(r5b, 1) == "(\"--help\")\n"))));
-    let st5 = xar_st_record(ok5, "5. verbatim argument forwarding (--help/--unknown/--)", (if al_truthy(ok5) { "forwarded exact" } else { concat("out=", al_at(r5a, 1)) }), st4);
+    let ok5 = ((al_vec_get_or(r5a, 0, 1) == 0) && ((al_vec_get_or(r5a, 1, "") == "(\"--help\" \"--unknown\" \"-h\" \"--\" \"-j\" \"4\")\n") && ((al_vec_get_or(r5b, 0, 1) == 0) && (al_vec_get_or(r5b, 1, "") == "(\"--help\")\n"))));
+    let st5 = xar_st_record(ok5, "5. verbatim argument forwarding (--help/--unknown/--)", (if al_truthy(ok5) { "forwarded exact" } else { concat("out=", al_vec_get_or(r5a, 1, "")) }), st4);
     let e0 = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, exit_script, "0"]));
     let e1 = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, exit_script, "1"]));
     let e2 = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, exit_script, "2"]));
     let e42 = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, exit_script, "42"]));
-    let ok6 = ((al_at(e0, 0) == 0) && ((al_at(e1, 0) == 1) && ((al_at(e2, 0) == 2) && (al_at(e42, 0) == 42))));
-    let st6 = xar_st_record(ok6, "6. exact exit code propagation (0, 1, 2, 42)", concat((al_at(e0, 0)).to_string(), ",", (al_at(e1, 0)).to_string(), ",", (al_at(e2, 0)).to_string(), ",", (al_at(e42, 0)).to_string()), st5);
+    let ok6 = ((al_vec_get_or(e0, 0, 1) == 0) && ((al_vec_get_or(e1, 0, 0) == 1) && ((al_vec_get_or(e2, 0, 0) == 2) && (al_vec_get_or(e42, 0, 0) == 42))));
+    let st6 = xar_st_record(ok6, "6. exact exit code propagation (0, 1, 2, 42)", concat((al_vec_get_or(e0, 0, -1)).to_string(), ",", (al_vec_get_or(e1, 0, -1)).to_string(), ",", (al_vec_get_or(e2, 0, -1)).to_string(), ",", (al_vec_get_or(e42, 0, -1)).to_string()), st5);
     let b7 = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--build-only", args_script]));
-    let bin7 = xar_strip_one_nl(al_at(b7, 1));
-    let d7 = (if ((al_at(b7, 0) == 0) && al_truthy(xar_abs_path_p(bin7)) && al_truthy(xar_executable_p(bin7))) { xar_st_exec(vec![bin7, "direct", "--ok"]) } else { vec![1, "", ""] });
+    let bin7 = xar_strip_one_nl(al_vec_get_or(b7, 1, ""));
+    let d7 = (if ((al_vec_get_or(b7, 0, 1) == 0) && al_truthy(xar_abs_path_p(bin7)) && al_truthy(xar_executable_p(bin7))) { xar_st_exec(vec![bin7, "direct", "--ok"]) } else { vec![1, "", "", 0] });
     let bad7 = xar_st_exec(append(base, vec!["--build-only", "--no-cache", args_script]));
-    let ok7 = ((al_at(b7, 0) == 0) && ((al_at(d7, 0) == 0) && ((al_at(d7, 1) == "(\"direct\" \"--ok\")\n") && (al_at(bad7, 0) == 2))));
-    let st7 = xar_st_record(ok7, "7. --build-only direct exec + --no-cache conflict (rc=2)", (if al_truthy(ok7) { "verified" } else { concat("rc=", (al_at(b7, 0)).to_string(), "/", (al_at(d7, 0)).to_string(), "/", (al_at(bad7, 0)).to_string()) }), st6);
+    let ok7 = ((al_vec_get_or(b7, 0, 1) == 0) && ((al_vec_get_or(d7, 0, 1) == 0) && ((al_vec_get_or(d7, 1, "") == "(\"direct\" \"--ok\")\n") && (al_vec_get_or(bad7, 0, 0) == 2))));
+    let st7 = xar_st_record(ok7, "7. --build-only direct exec + --no-cache conflict (rc=2)", (if al_truthy(ok7) { "verified" } else { concat("rc=", (al_vec_get_or(b7, 0, -1)).to_string(), "/", (al_vec_get_or(d7, 0, -1)).to_string(), "/", (al_vec_get_or(bad7, 0, -1)).to_string()) }), st6);
     let r8a = xar_st_exec_tmpdir(tmp_root, append(base, vec!["--no-cache", args_script, "nocache"]));
     let left8a = xar_st_dir_entry_count(tmp_root);
     let r8b = xar_st_exec_tmpdir(tmp_root, append(base, vec!["--no-cache", exit_script, "42"]));
@@ -2354,7 +2377,7 @@ pub fn xar_run_self_test(opts: Val, self_exe: Val, self_dir: Val, mnts: Val) -> 
     let r8c = xar_st_exec_env_nocache(tmp_root, append(raw_base, vec!["--cache-dir", unused_cache, args_script, "env-nocache"]));
     let left8c = xar_st_dir_entry_count(tmp_root);
     let r8d = xar_st_exec_env_nocache(tmp_root, append(raw_base, vec!["--cache-dir", cache_dir, "--build-only", args_script]));
-    let ok8 = (if (al_at(r8a, 0) == 0) { (if (al_at(r8a, 1) == "(\"nocache\")\n") { (if (left8a == 0) { (if (al_at(r8b, 0) == 42) { (if (left8b == 0) { (if (al_at(r8c, 0) == 0) { (if (al_at(r8c, 1) == "(\"env-nocache\")\n") { (if (left8c == 0) { (if (!al_truthy(xar_dir_p(unused_cache))) { (if (al_at(r8d, 0) == 0) { xar_regular_file_p(xar_strip_one_nl(al_at(r8d, 1))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let ok8 = (if (al_vec_get_or(r8a, 0, 1) == 0) { (if (al_vec_get_or(r8a, 1, "") == "(\"nocache\")\n") { (if (left8a == 0) { (if (al_vec_get_or(r8b, 0, 0) == 42) { (if (left8b == 0) { (if (al_vec_get_or(r8c, 0, 1) == 0) { (if (al_vec_get_or(r8c, 1, "") == "(\"env-nocache\")\n") { (if (left8c == 0) { (if (!al_truthy(xar_dir_p(unused_cache))) { (if (al_vec_get_or(r8d, 0, 1) == 0) { xar_regular_file_p(xar_strip_one_nl(al_vec_get_or(r8d, 1, ""))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let st8 = xar_st_record(ok8, "8. --no-cache & ALIEN_SCRIPT_NO_CACHE=1 temp dir cleanup", concat("leftover=", left8a.to_string(), ",", left8b.to_string(), ",", left8c.to_string()), st7);
     let r9a = xar_st_exec(append(base, vec!["--cache-dir", sym_cache, args_script]));
     let r9b = xar_st_exec(append(base, vec!["--cache-dir", concat(sym_cache, " "), args_script]));
@@ -2373,12 +2396,21 @@ pub fn xar_run_self_test(opts: Val, self_exe: Val, self_dir: Val, mnts: Val) -> 
     let r9h = xar_st_exec(append(vec!["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, vec!["--lib-dir", "sym_lib", "--cache-dir", cache_dir, "./app.aln"]));
     let r9i = xar_st_exec(append(vec!["/bin/sh", "-c", "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"", "_", work], base, vec!["--lib-dir", "ghost/../sym_lib", "--cache-dir", cache_dir, "./app.aln"]));
     let tgt_cnt = xar_st_dir_entry_count(real_sym_tgt);
-    let ok9 = (if (!(al_at(r9a, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_at(r9a, 2), "symlink")) { (if (al_at(r9b, 0) == 0) { (if (tgt_cnt == 0) { (if (!(al_at(r9c, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_at(r9c, 2), "symlink")) { (if (!(al_at(r9e, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_at(r9e, 2), "symlink")) { (if (al_at(r9d, 0) == 0) { (if (al_at(r9d, 1) == "(\"sgid-ok\")\n") { (if (al_at(r9f, 0) == 0) { (if (al_at(r9f, 1) == "(\"dpwd-ok\")\n") { (if (al_at(r9g, 0) == 0) { (if (al_at(r9g, 1) == "val2=42\n") { (if (!(al_at(r9h, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_at(r9h, 2), "symlink")) { (if (!(al_at(r9i, 0) == 0)) { xar_str_contains_p(al_at(r9i, 2), "symlink") } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
-    let st9 = xar_st_record(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", concat("rc=", (al_at(r9a, 0)).to_string(), "/", (al_at(r9c, 0)).to_string(), "/", (al_at(r9e, 0)).to_string(), "/", (al_at(r9g, 0)).to_string(), "/", (al_at(r9h, 0)).to_string(), "/", (al_at(r9i, 0)).to_string(), ", target-entries=", tgt_cnt.to_string()), st8);
-    let st_final = xar_st_run_safety_and_speed(base, work, cache_dir, st9);
+    let ok9 = (if (!(al_vec_get_or(r9a, 0, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_vec_get_or(r9a, 2, ""), "symlink")) { (if (al_vec_get_or(r9b, 0, 1) == 0) { (if (tgt_cnt == 0) { (if (!(al_vec_get_or(r9c, 0, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_vec_get_or(r9c, 2, ""), "symlink")) { (if (!(al_vec_get_or(r9e, 0, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_vec_get_or(r9e, 2, ""), "symlink")) { (if (al_vec_get_or(r9d, 0, 1) == 0) { (if (al_vec_get_or(r9d, 1, "") == "(\"sgid-ok\")\n") { (if (al_vec_get_or(r9f, 0, 1) == 0) { (if (al_vec_get_or(r9f, 1, "") == "(\"dpwd-ok\")\n") { (if (al_vec_get_or(r9g, 0, 1) == 0) { (if (al_vec_get_or(r9g, 1, "") == "val2=42\n") { (if (!(al_vec_get_or(r9h, 0, 0) == 0)) { (if al_truthy(xar_str_contains_p(al_vec_get_or(r9h, 2, ""), "symlink")) { (if (!(al_vec_get_or(r9i, 0, 0) == 0)) { xar_str_contains_p(al_vec_get_or(r9i, 2, ""), "symlink") } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let st9 = xar_st_record(ok9, "9. cache & module symlink guards (cache-cwd fail-closed, mod-cwd ok)", concat("rc=", (al_vec_get_or(r9a, 0, -1)).to_string(), "/", (al_vec_get_or(r9c, 0, -1)).to_string(), "/", (al_vec_get_or(r9e, 0, -1)).to_string(), "/", (al_vec_get_or(r9g, 0, -1)).to_string(), "/", (al_vec_get_or(r9h, 0, -1)).to_string(), "/", (al_vec_get_or(r9i, 0, -1)).to_string(), ", target-entries=", tgt_cnt.to_string()), st8);
+    let st13 = xar_st_run_safety_and_speed(base, work, cache_dir, st9);
+    let r14a = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, notc_script]));
+    let r14b = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--no-typecheck", notc_script]));
+    let r14c = xar_st_exec_tmpdir(tmp_root, append(base, vec!["--no-cache", "--no-typecheck", notc_script]));
+    let b14a = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--build-only", args_script]));
+    let b14b = xar_st_exec(append(base, vec!["--cache-dir", cache_dir, "--no-typecheck", "--build-only", args_script]));
+    let bin14a = xar_strip_one_nl(al_vec_get_or(b14a, 1, ""));
+    let bin14b = xar_strip_one_nl(al_vec_get_or(b14b, 1, ""));
+    let ok14 = (if (!(al_vec_get_or(r14a, 0, 0) == 0)) { (if al_truthy(al_or(xar_str_contains_p(al_vec_get_or(r14a, 2, ""), "Type error"), || xar_str_contains_p(al_vec_get_or(r14a, 1, ""), "Type error"))) { (if (al_vec_get_or(r14b, 0, 1) == 0) { (if (al_vec_get_or(r14b, 1, "") == "2\n") { (if (al_vec_get_or(r14c, 0, 1) == 0) { (if (al_vec_get_or(r14c, 1, "") == "2\n") { (if (al_vec_get_or(b14a, 0, 1) == 0) { (if (al_vec_get_or(b14b, 0, 1) == 0) { (if al_truthy(xar_regular_file_p(bin14a)) { (if al_truthy(xar_regular_file_p(bin14b)) { (!(bin14a == bin14b)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
+    let st_final = xar_st_record(ok14, "14. --no-typecheck bypass + cache key separation", (if al_truthy(ok14) { "distinct cache keys" } else { concat("rc=", (al_vec_get_or(r14a, 0, -1)).to_string(), "/", (al_vec_get_or(r14b, 0, -1)).to_string(), "/", (al_vec_get_or(r14c, 0, -1)).to_string()) }), st13);
     xar_rm_temp_dir(work);
-    print(concat("alien-run self-test: ", (al_at(st_final, 0)).to_string(), " passed, ", (al_at(st_final, 1)).to_string(), " failed"));
-    if (al_at(st_final, 1) == 0) {
+    print(concat("alien-run self-test: ", (al_vec_get_or(st_final, 0, 0)).to_string(), " passed, ", (al_vec_get_or(st_final, 1, 1)).to_string(), " failed"));
+    if (al_vec_get_or(st_final, 1, 1) == 0) {
         0
     } else {
         1
@@ -2388,20 +2420,20 @@ pub fn xar_run_self_test(opts: Val, self_exe: Val, self_dir: Val, mnts: Val) -> 
 
 /// Exported standalone alien-run entrypoint: parse options, resolve toolchain, and dispatch run or self-test.
 // !caps: (!io !fs !exec !try)
-pub fn xa_cli_main() -> Val {
+pub fn xa_cli_main() -> i64 {
     let argv = sys_argv();
-    let argv0 = (if argv.is_none() { "" } else { head(argv) });
+    let argv0 = al_list_head_or(argv, "");
     let args = (if argv.is_none() { None } else { tail(argv) });
     if args.is_none() {
         xar_err("no script given (use --help for usage)", 2)
     } else {
-        xar_let_ok_with(e(xar_err(e, 2)), (opts(xar_parse_args_loop(args, xar_default_opts())))(), (if al_truthy(opts.get("help")) { xar_print_help() } else { (if al_truthy(opts.get("self-test")) { {
+        xar_let_ok_with(e(xar_err(e, 2)), (opts(xar_parse_args_loop(args, xar_default_opts())))(), (if al_truthy(al_map_get_or(opts, "help", None)) { xar_print_help() } else { (if al_truthy(al_map_get_or(opts, "self-test", None)) { {
     let self_exe = xar_real_self_exe(argv0);
     let self_dir = (if al_truthy(xar_abs_path_p(self_exe)) { xar_dirname(self_exe) } else { "" });
     let mnts = xar_load_mountinfo();
     xar_run_self_test(opts, self_exe, self_dir, mnts)
-} } else { (if (al_truthy(opts.get("build-only")) && al_truthy(opts.get("no-cache"))) { xar_err("--build-only cannot be combined with --no-cache", 2) } else { (if opts.get("script").is_none() { xar_err("missing <script.aln> (use --help for usage)", 2) } else { {
-    let script_path = opts.get("script");
+} } else { (if (al_truthy(al_map_get_or(opts, "build-only", None)) && al_truthy(al_map_get_or(opts, "no-cache", None))) { xar_err("--build-only cannot be combined with --no-cache", 2) } else { (if (al_map_get_or(opts, "script", None)).is_none() { xar_err("missing <script.aln> (use --help for usage)", 2) } else { {
+    let script_path = al_map_get_or(opts, "script", "");
     if ((script_path.len() == 0) || al_truthy(xar_has_bad_ctrl_p(script_path))) {
         xar_err("invalid script path", 1)
     } else if (!al_truthy(xar_regular_file_p(script_path))) {
@@ -2411,11 +2443,11 @@ pub fn xa_cli_main() -> Val {
         let proc_env = xar_load_proc_env();
         let proc_st = xar_load_proc_status();
         let mnts = xar_load_mountinfo();
-        xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(opts.get("cli"), self_dir, vec!["alien"], vec!["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(opts.get("compiler"), self_dir, vec!["alien-compiler", "xa_stage2"], vec!["build/alien-compiler"], "compiler", "--compiler", mnts))), {
+        xar_let_ok_with(e(xar_err(e, 1)), (cli(xar_resolve_tool(al_map_get_or(opts, "cli", None), self_dir, vec!["alien"], vec!["build/alien"], "alien CLI", "--cli", mnts)))(compiler(xar_resolve_tool(al_map_get_or(opts, "compiler", None), self_dir, vec!["alien-compiler", "xa_stage2"], vec!["build/alien-compiler"], "compiler", "--compiler", mnts))), {
     let repo_root = xar_detect_repo_root(self_dir, cli);
-    xar_let_ok_with(e(xar_err(e, 1)), (lib_dir(xar_resolve_lib_dir(opts.get("lib-dir"), repo_root)))(), {
+    xar_let_ok_with(e(xar_err(e, 1)), (lib_dir(xar_resolve_lib_dir(al_map_get_or(opts, "lib-dir", None), repo_root)))(), {
     let env_no_cache = (xar_getenv(proc_env, "ALIEN_SCRIPT_NO_CACHE") == "1");
-    let no_cache = al_or(opts.get("no-cache"), || (if al_truthy(env_no_cache) { (!al_truthy(opts.get("build-only"))) } else { None }));
+    let no_cache = al_or(al_map_get_or(opts, "no-cache", None), || (if al_truthy(env_no_cache) { (!(al_truthy(al_map_get_or(opts, "build-only", None)))) } else { None }));
     if al_truthy(no_cache) {
         xar_run_no_cache(opts, cli, compiler, lib_dir)
     } else {

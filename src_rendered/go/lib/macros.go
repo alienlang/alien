@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 17 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 26 fns, 0 structs | 0 effectful]
 package macros
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -99,7 +100,7 @@ func alUnquoteSplice(x any) any { return x }
 
 // module macros
 
-// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*
+// export: when, unless, if-let, when-let, ->, doto, let-ok, cond-let, some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
 
 // Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
 // local
@@ -229,17 +230,6 @@ func dotoSteps(vsym any, steps any, acc any) any {
 	}
 }
 
-// Pre-validates every (var expr) entry in a let-ok binding list before expansion.
-// local
-func checkLetOkBnds(bnds any) any {
-	if (bnds == nil) {
-		return true
-	} else {
-		_b := checkBindingPair(alHead(bnds), "let-ok")
-		return checkLetOkBnds(alTail(bnds))
-	}
-}
-
 // Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
 // and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
 // local
@@ -338,14 +328,79 @@ func expandCondThread(acc any, clauses any, vgs any, idx any) any {
 	}
 }
 
-// Pre-validates every (var expr) entry in an and-let* binding list before expansion.
+// Pre-validates every (var expr) entry in a binding list for a named macro before expansion.
 // local
-func checkAndLetBnds(bnds any) any {
+func checkBndsFor(bnds any, who any) any {
 	if (bnds == nil) {
 		return true
 	} else {
-		_b := checkBindingPair(alHead(bnds), "and-let*")
-		return checkAndLetBnds(alTail(bnds))
+		_b := checkBindingPair(alHead(bnds), who)
+		return checkBndsFor(alTail(bnds), who)
+	}
+}
+
+// Permits callable non-special, non-macro symbols (excluding _) for bind-fn and ADT constructors.
+// local
+func validFnSymP(s any) any {
+	if (validSymP(s) == nil) {
+		return nil
+	} else {
+		low := stringDowncase(alStr(s))
+		return ((!(alEqual(low, "_"))) && ((stringFind(low, "|", 0) >= 0) || (stringFind("|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|", alCat("|", alCat(low, "|")), 0) < 0)))
+	}
+}
+
+// Parses optional (C1 C2) constructor pair plus bindings/body for let-result and let-some,
+// validating constructor symbols, proper-list bindings, and non-empty body.
+// local
+func parseAdtLet(arg1 any, rest any, defC1 any, defC2 any, who any) any {
+	hc := (pairp(arg1) && symbolp(alHead(arg1)) && pairp(alTail(arg1)) && symbolp(nth(1, arg1)) && (alTail(alTail(arg1)) == nil))
+	c1 := func() any { if alTruthy(hc) { return alHead(arg1) }; return alSym(defC1) }()
+	c2 := func() any { if alTruthy(hc) { return nth(1, arg1) }; return alSym(defC2) }()
+	bnds := func() any { if alTruthy(hc) { return func() any { if pairp(rest) { return alHead(rest) }; return func() any { panic(alCat(who, ": expected bindings and body")) }() }() }; return arg1 }()
+	body := func() any { if alTruthy(hc) { return alTail(rest) }; return rest }()
+	if (alTruthy(hc) && (!(alTruthy(validFnSymP(c1)) && alTruthy(validFnSymP(c2))))) {
+		panic(alCat(who, ": invalid constructor pair ", formatSexp(arg1)))
+	} else if (properListP(bnds) == nil) {
+		panic(alCat(who, ": bindings must be a proper list"))
+	} else if (properListP(body) == nil) {
+		panic(alCat(who, ": body must be a proper list"))
+	} else if (body == nil) {
+		panic(alCat(who, ": expected body"))
+	} else {
+		_ok := checkBndsFor(bnds, who)
+		return []any{c1, c2, bnds, body}
+	}
+}
+
+// Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+// local
+func expandLetResult(bnds any, body any, rgs any, egs any, idx any, okCtor any, errCtor any) any {
+	if (bnds == nil) {
+		return seqBody(body)
+	} else {
+		b := alHead(bnds)
+		var_ := alHead(b)
+		expr := nth(1, b)
+		rsym := alSym(alCat(alStr(rgs), alCat("_", alStr(idx))))
+		esym := alSym(alCat(alStr(egs), alCat("_", alStr(idx))))
+		rest := expandLetResult(alTail(bnds), body, rgs, egs, (idx + 1), okCtor, errCtor)
+		return []any{alSym("let"), []any{[]any{rsym, expr}}, []any{alSym("match"), rsym, []any{[]any{errCtor, esym}, []any{errCtor, esym}}, []any{[]any{okCtor, var_}, rest}}}
+	}
+}
+
+// Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+// local
+func expandLetSome(bnds any, body any, ogs any, idx any, someCtor any, noneCtor any) any {
+	if (bnds == nil) {
+		return seqBody(body)
+	} else {
+		b := alHead(bnds)
+		var_ := alHead(b)
+		expr := nth(1, b)
+		osym := alSym(alCat(alStr(ogs), alCat("_", alStr(idx))))
+		rest := expandLetSome(alTail(bnds), body, ogs, (idx + 1), someCtor, noneCtor)
+		return []any{alSym("let"), []any{[]any{osym, expr}}, []any{alSym("match"), osym, []any{[]any{noneCtor}, []any{noneCtor}}, []any{[]any{someCtor, var_}, rest}}}
 	}
 }
 
@@ -370,6 +425,89 @@ func expandAndLet(bnds any, body any, vgs any, idx any, lastVsym any) any {
 		rest := expandAndLet(rem, body, vgs, (idx + 1), vsym)
 		thenExpr := func() any { if ((rem == nil) && (body == nil)) { return vsym }; return []any{alSym("let"), []any{[]any{var_, vsym}}, rest} }()
 		return []any{alSym("let"), []any{[]any{vsym, expr}}, []any{alSym("if"), vsym, thenExpr, nil}}
+	}
+}
+
+// Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
+// local
+func validTypeIdentP(s any) any {
+	return alAnd(validBinderP(s), func() any { return func() any {
+	low := stringDowncase(alStr(s))
+	return ((stringFind(low, "|", 0) >= 0) || (stringFind("|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|pvec|map|pid|pair|list|fn|function|values|struct|data|type|module|import|", alCat("|", alCat(low, "|")), 0) < 0))
+}() })
+}
+
+// Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
+// local
+func checkNewtypeTparams(ps any, seen any) any {
+	if (ps == nil) {
+		return true
+	} else {
+		tp := alHead(ps)
+		low := func() any { if alTruthy(validTypeIdentP(tp)) { return stringDowncase(alStr(tp)) }; return func() any { panic(alCat("newtype: invalid type parameter ", formatSexp(tp))) }() }()
+		if alTruthy(member(low, seen)) {
+			panic(alCat("newtype: duplicate type parameter ", formatSexp(tp)))
+		} else {
+			return checkNewtypeTparams(alTail(ps), alCons(low, seen))
+		}
+	}
+}
+
+// Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
+// local
+func checkNewtypeHdr(hdr any) any {
+	if symbolp(hdr) {
+		if alTruthy(validTypeIdentP(hdr)) {
+			return true
+		} else {
+			panic(alCat("newtype: invalid type name ", formatSexp(hdr)))
+		}
+	} else if (pairp(hdr) && alTruthy(properListP(hdr)) && alTruthy(validTypeIdentP(alHead(hdr)))) {
+		if pairp(alTail(hdr)) {
+			return checkNewtypeTparams(alTail(hdr), []any{stringDowncase(alStr(alHead(hdr)))})
+		} else {
+			panic(alCat("newtype: generic type header expects at least 1 type parameter ", formatSexp(hdr)))
+		}
+	} else {
+		panic(alCat("newtype: invalid type header ", formatSexp(hdr)))
+	}
+}
+
+// Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
+// local
+func validTypeSymP(s any) any {
+	return alAnd(symbolp(s), func() any { return func() any {
+	low := stringDowncase(alStr(s))
+	n := alLen(low)
+	return alAnd((n > 0), func() any { return alAnd((!(alEqual(low, "_"))), func() any { return alAnd((!(alAt(low, 0) == 47)), func() any { return alAnd((!(alAt(low, (n - 1)) == 47)), func() any { return func() any { if (alAt(low, 0) == 33) { return (n > 1) }; return validSymP(s) }() }) }) }) })
+}() })
+}
+
+// Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
+// local
+func doWithShadowedP(bfLow any, bnds any) any {
+	if ((bnds == nil) || (alTail(bnds) == nil)) {
+		return nil
+	} else {
+		return alOr(alEqual(stringDowncase(alStr(alHead(alHead(bnds)))), bfLow), func() any { return doWithShadowedP(bfLow, alTail(bnds)) })
+	}
+}
+
+// Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+// local
+func expandDoWith(bf any, dir any, bnds any, body any, dgs any, idx any) any {
+	if (bnds == nil) {
+		return seqBody(body)
+	} else {
+		b := alHead(bnds)
+		var_ := alHead(b)
+		p := func() any { if alEqual(alStr(var_), "_") { return alSym(alCat(alStr(dgs), alCat("_", alStr(idx)))) }; return var_ }()
+		k := []any{alSym("lambda"), []any{p}, expandDoWith(bf, dir, alTail(bnds), body, dgs, (idx + 1))}
+		if alTruthy(dir) {
+			return []any{bf, nth(1, b), k}
+		} else {
+			return []any{alSym("funcall"), bf, nth(1, b), k}
+		}
 	}
 }
 
@@ -447,7 +585,7 @@ func letOk(bnds any, body ...any) any {
 	if (properListP(bnds) == nil) {
 		panic("let-ok: bindings must be a proper list")
 	} else {
-		_ok := checkLetOkBnds(bnds)
+		_ok := checkBndsFor(bnds, "let-ok")
 		return expandLetOk(bnds, body, alQuasiquote(alSym("r#")), alQuasiquote(alSym("v#")), 0)
 	}
 }
@@ -510,8 +648,72 @@ func andLetStar(bindings any, body ...any) any {
 	} else if (properListP(body) == nil) {
 		panic("and-let*: body must be a proper list")
 	} else {
-		_ok := checkAndLetBnds(bindings)
+		_ok := checkBndsFor(bindings, "and-let*")
 		return expandAndLet(bindings, body, alQuasiquote(alSym("a#")), 0, nil)
+	}
+}
+
+// Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
+// or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
+// macro
+func letResult(arg1 any, rest ...any) any {
+	p := parseAdtLet(arg1, rest, "result/Ok", "result/Err", "let-result")
+	return expandLetResult(nth(2, p), nth(3, p), alQuasiquote(alSym("r#")), alQuasiquote(alSym("e#")), 0, nth(0, p), nth(1, p))
+}
+
+// Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
+// or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
+// macro
+func letSome(arg1 any, rest ...any) any {
+	p := parseAdtLet(arg1, rest, "result/Some", "result/None", "let-some")
+	return expandLetSome(nth(2, p), nth(3, p), alQuasiquote(alSym("o#")), 0, nth(0, p), nth(1, p))
+}
+
+// Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
+// write (struct Name ((field BaseType))) directly since modules expand before user macros).
+// macro
+func newtype(hdr any, baseType any, rest ...any) any {
+	_h := checkNewtypeHdr(hdr)
+	_t := func() any { if (alTruthy(validTypeSymP(baseType)) || (pairp(baseType) && alTruthy(properListP(baseType)) && alTruthy(validTypeSymP(alHead(baseType))) && pairp(alTail(baseType)))) { return true }; return func() any { panic(alCat("newtype: invalid base type ", formatSexp(baseType))) }() }()
+	field := func() any {
+	if (rest == nil) {
+		return alSym("val")
+	} else if (pairp(rest) && (alTail(rest) == nil)) {
+		f := alHead(rest)
+		if (alTruthy(validBinderP(f)) && (!(alEqual(alStr(f), "_"))) && (!(alEqual(stringDowncase(alStr(f)), "p")))) {
+			return f
+		} else {
+			panic(alCat("newtype: invalid field name ", formatSexp(f)))
+		}
+	} else {
+		panic("newtype: expected (newtype Name BaseType [field-name])")
+	}
+}()
+	return alQuasiquote(alList(alSym("struct"), alUnquote(hdr), alList(alList(alUnquote(field), alUnquote(baseType)))))
+}
+
+// Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
+// direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
+// macro
+func doWith(bindFn any, bindings any, body ...any) any {
+	if (!(alTruthy(validFnSymP(bindFn)) || (pairp(bindFn) && alTruthy(properListP(bindFn))))) {
+		panic(alCat("do-with: invalid bind function ", formatSexp(bindFn)))
+	} else if (properListP(bindings) == nil) {
+		panic("do-with: bindings must be a proper list")
+	} else if (properListP(body) == nil) {
+		panic("do-with: body must be a proper list")
+	} else if (body == nil) {
+		panic("do-with: expected body")
+	} else {
+		_bs := checkBndsFor(bindings, "do-with")
+		if (bindings == nil) {
+			return []any{alSym("let"), []any{[]any{alQuasiquote(alSym("bf#")), bindFn}}, seqBody(body)}
+		} else if (symbolp(bindFn) && (doWithShadowedP(stringDowncase(alStr(bindFn)), bindings) == nil)) {
+			return expandDoWith(bindFn, true, bindings, body, alQuasiquote(alSym("d#")), 0)
+		} else {
+			bfsym := alQuasiquote(alSym("bf#"))
+			return []any{alSym("let"), []any{[]any{bfsym, bindFn}}, expandDoWith(bfsym, nil, bindings, body, alQuasiquote(alSym("d#")), 0)}
+		}
 	}
 }
 

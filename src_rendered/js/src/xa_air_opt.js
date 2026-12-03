@@ -55,10 +55,29 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists). */
+/** @typedef {readonly bigint[]} XaAirOptIntList */
+
+/** List of SSA variable names used across DCE and fact-propagation passes. */
+/** @typedef {readonly string[]} XaAirOptStrList */
+
+/** SSA variable live use-count map (`vname -> refcount`) for backward DCE. */
+/** @typedef {ReadonlyMap<string, bigint>} XaAirOptUseMap */
+
+/** String/SSA-name membership set used by persistent-LCA join intersections. */
+/** @typedef {ReadonlyMap<string, boolean>} XaAirOptStrSet */
+
+/** Basic-block ID membership set used by RPO and CFG reachability traversals. */
+/** @typedef {ReadonlyMap<bigint, boolean>} XaAirOptIntSet */
+
+/** String-to-string lookup map alias for optimizer metadata passes. */
+/** @typedef {ReadonlyMap<string, string>} XaAirOptStrMap */
+
 /**
  * Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
  * Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
  */
+/** @returns {bigint} */
 function xaAirOptFxWrap(n) {
   if (al_truthy(xaAirLFixnumFits(n))) {
     return n;
@@ -74,6 +93,7 @@ function xaAirOptFxWrap(n) {
 }
 
 /** Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1. */
+/** @param {bigint} k @returns {bigint} */
 function xaAirOptPow2ExpLoop(n, p, k) {
   if ((k > 60n)) {
     return -1n;
@@ -90,6 +110,7 @@ function xaAirOptPow2ExpLoop(n, p, k) {
  * Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
  * Used by AIR-L strength reduction to lower constant l.mul into l.shl.
  */
+/** @returns {bigint} */
 function xaAirOptPow2Exp(n) {
   if (((!numberp(n)) || (n < 2n))) {
     return -1n;
@@ -99,6 +120,7 @@ function xaAirOptPow2Exp(n) {
 }
 
 /** Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding. */
+/** @param {bigint} k */
 function xaAirOptPow2Val(k, acc) {
   if ((k <= 0n)) {
     return acc;
@@ -111,6 +133,7 @@ function xaAirOptPow2Val(k, acc) {
  * Unsigned 64-bit less-than comparison on signed two's-complement integers.
  * Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
  */
+/** @returns {boolean} */
 function xaAirOptU64Lt(a, b) {
   if (((a >= 0n) && (b < 0n))) {
     return true;
@@ -122,6 +145,7 @@ function xaAirOptU64Lt(a, b) {
 }
 
 /** Structural (equal) membership check over a list for fact deduplication and CFG queries. */
+/** @param {readonly unknown[]} xs @returns {boolean} */
 function xaAirOptListHasEqP(xs, item) {
   if ((xs === null)) {
     return null;
@@ -133,6 +157,7 @@ function xaAirOptListHasEqP(xs, item) {
 }
 
 /** Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged. */
+/** @param {readonly unknown[]} facts @returns {readonly unknown[]} */
 function xaAirOptFactsAdd(facts, f) {
   if ((f === null)) {
     return facts;
@@ -144,6 +169,7 @@ function xaAirOptFactsAdd(facts, f) {
 }
 
 /** Unions two fact lists into a single deduplicated fact list. */
+/** @param {readonly unknown[]} base @param {readonly unknown[]} extra @returns {readonly unknown[]} */
 function xaAirOptFactsMerge(base, extra) {
   if ((extra === null)) {
     return base;
@@ -153,6 +179,7 @@ function xaAirOptFactsMerge(base, extra) {
 }
 
 /** Tail-recursive filter removing attribute or fact entries matching a key (bare or pair). */
+/** @param {readonly unknown[]} attrs @param {string} key @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirOptAttrsDelLoop(attrs, key, acc) {
   if ((attrs === null)) {
     return reverse(acc);
@@ -167,11 +194,13 @@ function xaAirOptAttrsDelLoop(attrs, key, acc) {
 }
 
 /** Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding. */
+/** @param {readonly unknown[]} attrs @param {string} key @returns {readonly unknown[]} */
 function xaAirOptAttrsSet(attrs, key, val) {
   return cons([key, val], xaAirOptAttrsDelLoop(attrs, key, null));
 }
 
 /** Deletes all entries matching a key from an instruction or block attribute list. */
+/** @param {readonly unknown[]} attrs @param {string} key @returns {readonly unknown[]} */
 function xaAirOptAttrsDel(attrs, key) {
   return xaAirOptAttrsDelLoop(attrs, key, null);
 }
@@ -181,16 +210,19 @@ function xaAirOptAttrsDel(attrs, key) {
  * log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
  * Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
  */
+/** @returns {readonly unknown[]} */
 function xaAirOptFmapEmpty() {
   return [new Map(), null, 0n];
 }
 
 /** Looks up the proven fact list recorded for an SSA value name in a fact-map. */
+/** @param {readonly unknown[]} fm @param {string} vn @returns {readonly unknown[]} */
 function xaAirOptFmapGet(fm, vn) {
   return xaSbGetVal(vn, al_vec_ref(fm, 0n));
 }
 
 /** Stores a non-empty fact list in a fact-map while maintaining deterministic key order. */
+/** @param {readonly unknown[]} fm @param {string} vn @param {readonly unknown[]} flist @returns {readonly unknown[]} */
 function xaAirOptFmapPut(fm, vn, flist) {
   if ((flist === null)) {
     return fm;
@@ -202,6 +234,8 @@ function xaAirOptFmapPut(fm, vn, flist) {
   }
 }
 
+/** Records a non-empty fact list for an SSA value only if no entry already exists. */
+/** @param {readonly unknown[]} fm @param {string} vn @param {readonly unknown[]} flist @returns {readonly unknown[]} */
 function xaAirOptFmapPutOnce(fm, vn, flist) {
   if (((flist === null) || al_truthy(xaSbHasP(vn, al_vec_ref(fm, 0n))))) {
     return fm;
@@ -211,6 +245,7 @@ function xaAirOptFmapPutOnce(fm, vn, flist) {
 }
 
 /** Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates. */
+/** @param {readonly unknown[]} fm @returns {readonly unknown[]} */
 function xaAirOptFmapAdd(fm, vn, f) {
   if (((vn === null) || (f === null))) {
     return fm;
@@ -226,6 +261,7 @@ function xaAirOptFmapAdd(fm, vn, f) {
 }
 
 /** Merges every fact from a list into an SSA value's entry in a fact-map. */
+/** @param {readonly unknown[]} fm @param {readonly unknown[]} flist @returns {readonly unknown[]} */
 function xaAirOptFmapAddList(fm, vn, flist) {
   if ((flist === null)) {
     return fm;
@@ -235,6 +271,7 @@ function xaAirOptFmapAddList(fm, vn, flist) {
 }
 
 /** Computes the set intersection of two fact lists for conservative CFG join-point merging. */
+/** @param {readonly unknown[]} fl1 @param {readonly unknown[]} fl2 @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirOptFactsInterLoop(fl1, fl2, acc) {
   if ((fl1 === null)) {
     return reverse(acc);
@@ -249,6 +286,7 @@ function xaAirOptFactsInterLoop(fl1, fl2, acc) {
 }
 
 /** Walks keys in deterministic order to intersect fact lists common to both predecessor maps. */
+/** @param {XaAirOptStrList} keys @param {ReadonlyMap<unknown, unknown>} m1 @param {ReadonlyMap<unknown, unknown>} m2 @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirOptFmapInterLoop(keys, m1, m2, acc) {
   if ((keys === null)) {
     return acc;
@@ -266,6 +304,7 @@ function xaAirOptFmapInterLoop(keys, m1, m2, acc) {
 }
 
 /** Walk two persistent update logs down to their lowest common ancestor (bounded step cap). */
+/** @param {bigint} d1 @param {bigint} d2 @param {XaAirOptStrList} k1s @param {XaAirOptStrSet} k2m @param {bigint} steps @returns {readonly unknown[]} */
 function xaAirOptLcaWalk(l1, d1, l2, d2, k1s, k2m, steps) {
   if (al_eq(l1, l2)) {
     return [true, l1, d1, k1s, k2m];
@@ -274,21 +313,23 @@ function xaAirOptLcaWalk(l1, d1, l2, d2, k1s, k2m, steps) {
   } else if ((d1 > d2)) {
     return xaAirOptLcaWalk(al_vec_ref(l1, 2n), al_wrap((d1 - 1n)), l2, d2, cons(al_vec_ref(l1, 0n), k1s), k2m, al_wrap((steps + 1n)));
   } else if ((d2 > d1)) {
-    return xaAirOptLcaWalk(l1, d1, al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), k1s, xaSbPut(al_vec_ref(l2, 0n), true, k2m), al_wrap((steps + 1n)));
+    return xaAirOptLcaWalk(l1, d1, al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), k1s, mapPut(k2m, al_vec_ref(l2, 0n), true), al_wrap((steps + 1n)));
   } else {
-    return xaAirOptLcaWalk(al_vec_ref(l1, 2n), al_wrap((d1 - 1n)), al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), cons(al_vec_ref(l1, 0n), k1s), xaSbPut(al_vec_ref(l2, 0n), true, k2m), al_wrap((steps + 1n)));
+    return xaAirOptLcaWalk(al_vec_ref(l1, 2n), al_wrap((d1 - 1n)), al_vec_ref(l2, 2n), al_wrap((d2 - 1n)), cons(al_vec_ref(l1, 0n), k1s), mapPut(k2m, al_vec_ref(l2, 0n), true), al_wrap((steps + 1n)));
   }
 }
 
+/** Intersects only the delta keys modified since the LCA of two persistent fact-maps. */
+/** @param {XaAirOptStrList} k1s @param {XaAirOptStrSet} k2m @param {XaAirOptStrSet} seen @param {ReadonlyMap<unknown, unknown>} m1 @param {ReadonlyMap<unknown, unknown>} m2 @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirOptFmapInterDelta(k1s, k2m, seen, m1, m2, acc) {
   if ((k1s === null)) {
     return acc;
   } else {
     const vn = head(k1s);
-    if (((!(al_truthy(xaSbHasP(vn, k2m)))) || al_truthy(xaSbHasP(vn, seen)))) {
+    if (((!k2m.has(vn)) || seen.has(vn))) {
       return xaAirOptFmapInterDelta(tail(k1s), k2m, seen, m1, m2, acc);
     } else {
-      const nseen = xaSbPut(vn, true, seen);
+      const nseen = mapPut(seen, vn, true);
       const fl1 = xaSbGetVal(vn, m1);
       const fl2 = xaSbGetVal(vn, m2);
       if (((fl1 === null) || (fl2 === null))) {
@@ -307,11 +348,13 @@ function xaAirOptFmapInterDelta(k1s, k2m, seen, m1, m2, acc) {
 }
 
 /** Fallback cap only when two maps share no common ancestor within 512 log steps. */
+/** @returns {bigint} */
 function xaAirOptJoinLimit() {
   return 1536n;
 }
 
 /** Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit. */
+/** @param {readonly unknown[]} fm1 @param {readonly unknown[]} fm2 @returns {readonly unknown[]} */
 function xaAirOptFmapInter(fm1, fm2) {
   if (al_eq(fm1, fm2)) {
     return fm1;
@@ -355,18 +398,25 @@ function xaAirOptFmapInter(fm1, fm2) {
 }
 
 /** Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata) */
+/** @returns {readonly unknown[]} */
 function xaAirOptPmapEmpty() {
   return [new Map(), null, 0n];
 }
 
+/** Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`. */
+/** @param {readonly unknown[]} pm @param {string} k */
 function xaAirOptPmapGet(pm, k) {
   return xaSbGet(k, al_vec_ref(pm, 0n));
 }
 
+/** Tests whether a key is bound in a persistent-LCA scalar map. */
+/** @param {readonly unknown[]} pm @param {string} k @returns {boolean} */
 function xaAirOptPmapHasP(pm, k) {
   return xaSbHasP(k, al_vec_ref(pm, 0n));
 }
 
+/** Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node. */
+/** @param {readonly unknown[]} pm @param {string} k @returns {readonly unknown[]} */
 function xaAirOptPmapPut(pm, k, v) {
   const m = al_vec_ref(pm, 0n);
   if (al_truthy(xaSbHasP(k, m))) {
@@ -378,15 +428,17 @@ function xaAirOptPmapPut(pm, k, v) {
   }
 }
 
+/** Intersects delta keys modified since the LCA of two persistent scalar maps. */
+/** @param {XaAirOptStrList} k1s @param {XaAirOptStrSet} k2m @param {XaAirOptStrSet} seen @param {ReadonlyMap<unknown, unknown>} m1 @param {ReadonlyMap<unknown, unknown>} m2 @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirOptPmapInterDelta(k1s, k2m, seen, m1, m2, acc) {
   if ((k1s === null)) {
     return acc;
   } else {
     const k = head(k1s);
-    if (((!(al_truthy(xaSbHasP(k, k2m)))) || al_truthy(xaSbHasP(k, seen)))) {
+    if (((!k2m.has(k)) || seen.has(k))) {
       return xaAirOptPmapInterDelta(tail(k1s), k2m, seen, m1, m2, acc);
     } else {
-      const nseen = xaSbPut(k, true, seen);
+      const nseen = mapPut(seen, k, true);
       const h1 = xaSbGet(k, m1);
       const h2 = xaSbGet(k, m2);
       if (((!(h1 === null)) && (!(h2 === null)) && al_equal(tail(h1), tail(h2)))) {
@@ -398,6 +450,8 @@ function xaAirOptPmapInterDelta(k1s, k2m, seen, m1, m2, acc) {
   }
 }
 
+/** Intersects two scalar maps over an explicit key list when LCA fallback triggers. */
+/** @param {XaAirOptStrList} keys @param {ReadonlyMap<unknown, unknown>} m1 @param {ReadonlyMap<unknown, unknown>} m2 @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaAirOptPmapInterKeys(keys, m1, m2, acc) {
   if ((keys === null)) {
     return acc;
@@ -413,6 +467,8 @@ function xaAirOptPmapInterKeys(keys, m1, m2, acc) {
   }
 }
 
+/** Intersects two persistent-LCA scalar maps at a CFG join point. */
+/** @param {readonly unknown[]} pm1 @param {readonly unknown[]} pm2 @returns {readonly unknown[]} */
 function xaAirOptPmapInter(pm1, pm2) {
   if (al_eq(pm1, pm2)) {
     return pm1;
@@ -752,6 +808,7 @@ function xaAirOptPruneUnreachable(fn) {
  * Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
  * (conservatively returning all effect bits 511 for unrecognized opcodes).
  */
+/** @param {readonly unknown[]} inst @returns {bigint} */
 function xaAirOptInstEffMask(inst) {
   const op = xaAirInstOp(inst);
   const info = xaAirOpInfo(op);
@@ -765,6 +822,7 @@ function xaAirOptInstEffMask(inst) {
 }
 
 /** Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove. */
+/** @param {string} opstr @returns {boolean} */
 function xaAirOptProtectedOpP(opstr) {
   return (al_equal(opstr, "l.tag") || (al_equal(opstr, "h.catch.enter") || (al_equal(opstr, "h.catch.exit") || (al_equal(opstr, "h.arena.enter") || (al_equal(opstr, "h.arena.exit") || al_equal(opstr, "h.fuel"))))));
 }
@@ -773,6 +831,7 @@ function xaAirOptProtectedOpP(opstr) {
  * Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
  * effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
  */
+/** @param {readonly unknown[]} inst @param {XaAirOptUseMap} usesM @returns {boolean} */
 function xaAirOptDceDroppableP(inst, usesM) {
   const dsts = xaAirInstDsts(inst);
   if ((dsts === null)) {
@@ -792,10 +851,11 @@ function xaAirOptDceDroppableP(inst, usesM) {
 }
 
 /** Verifies that none of an instruction's destination SSA names appear in the live use-count map. */
+/** @param {readonly unknown[]} dsts @param {XaAirOptUseMap} usesM @returns {boolean} */
 function xaAirOptAllDstsUnusedP(dsts, usesM) {
   if ((dsts === null)) {
     return true;
-  } else if (al_truthy(xaSbHasP(xaAirVDstName(head(dsts)), usesM))) {
+  } else if (usesM.has(xaAirVDstName(head(dsts)))) {
     return null;
   } else {
     return xaAirOptAllDstsUnusedP(tail(dsts), usesM);
@@ -803,14 +863,15 @@ function xaAirOptAllDstsUnusedP(dsts, usesM) {
 }
 
 /** Increments use counts in the live use-count map for each SSA variable referenced by an op. */
+/** @param {XaAirOptStrList} vars @param {XaAirOptUseMap} usesM @returns {XaAirOptUseMap} */
 function xaAirOptIncVarsUses(vars, usesM) {
   if ((vars === null)) {
     return usesM;
   } else {
     const v = head(vars);
-    const c0 = xaSbGetVal(v, usesM);
+    const c0 = usesM.get(v);
     const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
-    return xaAirOptIncVarsUses(tail(vars), xaSbPut(v, c, usesM));
+    return xaAirOptIncVarsUses(tail(vars), mapPut(usesM, v, c));
   }
 }
 
@@ -818,21 +879,23 @@ function xaAirOptIncVarsUses(vars, usesM) {
  * Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
  * so newly dead upstream definitions are exposed within the same backward sweep.
  */
+/** @param {XaAirOptStrList} vars @param {XaAirOptUseMap} usesM @returns {XaAirOptUseMap} */
 function xaAirOptDecVarsUses(vars, usesM) {
   if ((vars === null)) {
     return usesM;
   } else {
     const v = head(vars);
-    const c = xaSbGetVal(v, usesM);
+    const c = usesM.get(v);
     if ((c === null)) {
       return xaAirOptDecVarsUses(tail(vars), usesM);
     } else {
-      return xaAirOptDecVarsUses(tail(vars), ((c <= 1n) ? mapDel(usesM, v) : xaSbPut(v, al_wrap((c - 1n)), usesM)));
+      return xaAirOptDecVarsUses(tail(vars), ((c <= 1n) ? mapDel(usesM, v) : mapPut(usesM, v, al_wrap((c - 1n)))));
     }
   }
 }
 
 /** Accumulates SSA variable use counts across all instructions in a basic block. */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {XaAirOptUseMap} usesM @returns {XaAirOptUseMap} */
 function xaAirOptCountUsesInsts(insts, i, n, usesM) {
   if ((i >= n)) {
     return usesM;
@@ -843,6 +906,7 @@ function xaAirOptCountUsesInsts(insts, i, n, usesM) {
 }
 
 /** Computes whole-function SSA variable use counts across all instructions and terminators. */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {XaAirOptUseMap} usesM @returns {XaAirOptUseMap} */
 function xaAirOptCountUsesBlks(blocks, b, nb, usesM) {
   if ((b >= nb)) {
     return usesM;
@@ -857,6 +921,7 @@ function xaAirOptCountUsesBlks(blocks, b, nb, usesM) {
 }
 
 /** Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts. */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {XaAirOptUseMap} usesM @param {readonly unknown[]} acc @param {boolean} changed @returns {readonly unknown[]} */
 function xaAirOptDceFilterRev(insts, i, usesM, acc, changed) {
   if ((i < 0n)) {
     return [xaAirListToVec(acc), usesM, changed];
@@ -871,6 +936,7 @@ function xaAirOptDceFilterRev(insts, i, usesM, acc, changed) {
 }
 
 /** Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass. */
+/** @param {XaAirOptIntList} revRpo @param {readonly unknown[]} blocks @param {XaAirOptUseMap} usesM @param {ReadonlyMap<unknown, unknown>} blksM @param {boolean} changed @returns {readonly unknown[]} */
 function xaAirOptDceRevRpoBlks(revRpo, blocks, usesM, blksM, changed) {
   if ((revRpo === null)) {
     return [blksM, usesM, changed];
@@ -886,13 +952,14 @@ function xaAirOptDceRevRpoBlks(revRpo, blocks, usesM, blksM, changed) {
       const ninsts = nth(0n, fr);
       const uses1 = nth(1n, fr);
       const bchg = nth(2n, fr);
-      const nblksM = ((bchg === null) ? blksM : xaSbPut(b, xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, xaAirBlkTerm(blk), xaAirBlkAttrs(blk)), blksM));
+      const nblksM = ((bchg === null) ? blksM : mapPut(blksM, b, xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, xaAirBlkTerm(blk), xaAirBlkAttrs(blk))));
       return xaAirOptDceRevRpoBlks(tail(revRpo), blocks, uses1, nblksM, (al_truthy(changed) ? changed : bchg));
     }
   }
 }
 
 /** Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly. */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {XaAirOptUseMap} usesM @param {readonly unknown[]} acc @param {boolean} changed @returns {[unknown, unknown]} */
 function xaAirOptDceRevIdxBlks(blocks, b, usesM, acc, changed) {
   if ((b < 0n)) {
     return cons(xaAirListToVec(acc), changed);
@@ -914,6 +981,7 @@ function xaAirOptDceRevIdxBlks(blocks, b, usesM, acc, changed) {
 }
 
 /** Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point. */
+/** @param {readonly unknown[]} blocks @param {bigint} remIters @param {boolean} anyChanged @returns {[unknown, unknown]} */
 function xaAirOptDceLoopSt(blocks, remIters, anyChanged) {
   if ((remIters <= 0n)) {
     return cons(blocks, anyChanged);
@@ -930,6 +998,7 @@ function xaAirOptDceLoopSt(blocks, remIters, anyChanged) {
 }
 
 /** Runs bounded reverse-index DCE and returns only the resulting block vector. */
+/** @param {readonly unknown[]} blocks @param {bigint} remIters @returns {readonly unknown[]} */
 function xaAirOptDceLoop(blocks, remIters) {
   return head(xaAirOptDceLoopSt(blocks, remIters, null));
 }

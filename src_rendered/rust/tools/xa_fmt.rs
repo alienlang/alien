@@ -1,9 +1,10 @@
-// [Alien pure view (rust) | 383 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 389 fns, 0 structs | 18 effectful]
 // effects: sys-exec=9, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -29,18 +30,31 @@ defmacro(xaf_st_unchanged, name(src, flags), quasiquote({
     xaf_st_case(unquote(name), s_, s_, unquote(flags))
 }));
 
+/// Shared type aliases for common formatter containers and pure higher-order callbacks.
+pub type XafStrList = Vec<String>;
+
+pub type XafStrSet = HashMap<String, bool>;
+
+pub type XafStrMap = HashMap<String, String>;
+
+pub type XafParseRes = (bool, Val);
+
+pub type XafPred<A> = Box<dyn Fn(A) -> bool>;
+
+pub type XafCmp<A> = Box<dyn Fn(A, A) -> bool>;
+
 /// Classify ASCII whitespace bytes (space, tab, LF, CR) for tokenization.
-pub fn xaf_ws_p(cc: Val) -> Val {
+pub fn xaf_ws_p(cc: i64) -> bool {
     ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
 }
 
 /// Identify delimiter bytes that terminate plain atoms in the Alien reader grammar.
-pub fn xaf_delim_p(cc: Val) -> Val {
+pub fn xaf_delim_p(cc: i64) -> bool {
     al_or(xaf_ws_p(cc), || ((cc == 40) || ((cc == 41) || ((cc == 59) || ((cc == 34) || ((cc == 39) || ((cc == 44) || (cc == 96))))))))
 }
 
 /// Tail-recursive accumulator measuring list length without stack growth.
-pub fn xaf_list_len_loop(xs: Val, n: Val) -> Val {
+pub fn xaf_list_len_loop<A>(xs: Vec<A>, n: i64) -> i64 {
     if xs.is_none() {
         n
     } else {
@@ -49,12 +63,12 @@ pub fn xaf_list_len_loop(xs: Val, n: Val) -> Val {
 }
 
 /// Compute proper list length for AST/CST arity and bounds checks.
-pub fn xaf_list_len(xs: Val) -> Val {
+pub fn xaf_list_len<A>(xs: Vec<A>) -> i64 {
     xaf_list_len_loop(xs, 0)
 }
 
 /// Prepend reversed elements onto a tail list in linear time.
-pub fn xaf_rev_append(rxs: Val, tail_2: Val) -> Val {
+pub fn xaf_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
     if rxs.is_none() {
         tail_2
     } else {
@@ -63,12 +77,34 @@ pub fn xaf_rev_append(rxs: Val, tail_2: Val) -> Val {
 }
 
 /// Non-destructively concatenate two lists for trivia and AST item splicing.
-pub fn xaf_append(a: Val, b: Val) -> Val {
-    xaf_rev_append(reverse(a), b)
+pub fn xaf_append<A>(xs: Vec<A>, ys: Vec<A>) -> Vec<A> {
+    xaf_rev_append(reverse(xs), ys)
+}
+
+/// Check whether a pure predicate holds for at least one element of a list.
+pub fn xaf_any_p<A>(xs: Vec<A>, pred: XafPred<A>) -> bool {
+    if xs.is_none() {
+        None
+    } else if al_truthy(pred(head(xs))) {
+        true
+    } else {
+        xaf_any_p(tail(xs), pred)
+    }
+}
+
+/// Check whether a pure predicate holds for every element of a list.
+pub fn xaf_all_p<A>(xs: Vec<A>, pred: XafPred<A>) -> bool {
+    if xs.is_none() {
+        true
+    } else if al_truthy(pred(head(xs))) {
+        xaf_all_p(tail(xs), pred)
+    } else {
+        None
+    }
 }
 
 /// Build an indentation string using 16-, 4-, and 1-space chunks to cut allocations.
-pub fn xaf_spaces_loop(n: Val, acc: Val) -> Val {
+pub fn xaf_spaces_loop(n: i64, acc: XafStrList) -> String {
     if (n <= 0) {
         bytes_concat(acc)
     } else if (n >= 16) {
@@ -81,7 +117,7 @@ pub fn xaf_spaces_loop(n: Val, acc: Val) -> Val {
 }
 
 /// Produce an indentation prefix of ASCII spaces for emitted lines.
-pub fn xaf_spaces(n: Val) -> Val {
+pub fn xaf_spaces(n: i64) -> String {
     if (n <= 0) {
         ""
     } else {
@@ -90,7 +126,7 @@ pub fn xaf_spaces(n: Val) -> Val {
 }
 
 /// Scan backward from a byte offset to the preceding newline to find its column.
-pub fn xaf_line_col_loop(src: Val, pos: Val, i: Val) -> Val {
+pub fn xaf_line_col_loop(src: String, pos: i64, i: i64) -> i64 {
     if (i < 0) {
         pos
     } else if (al_at(src, i) == 10) {
@@ -101,17 +137,17 @@ pub fn xaf_line_col_loop(src: Val, pos: Val, i: Val) -> Val {
 }
 
 /// Compute the 0-based source column of a token for span-preserving reindentation.
-pub fn xaf_line_col(src: Val, pos: Val) -> Val {
+pub fn xaf_line_col(src: String, pos: i64) -> i64 {
     xaf_line_col_loop(src, pos, al_wrap((pos - 1)))
 }
 
 /// Check whether a rendered fragment spans multiple lines to decide inline vs. block layout.
-pub fn xaf_has_nl(s: Val) -> Val {
+pub fn xaf_has_nl(s: String) -> bool {
     (bytes_find_byte(s, 0, 10) >= 0)
 }
 
 /// Strip trailing horizontal whitespace and CR bytes from the end of a comment slice.
-pub fn xaf_trim_right_loop(s: Val, i: Val) -> Val {
+pub fn xaf_trim_right_loop(s: String, i: i64) -> String {
     if (i <= 0) {
         ""
     } else {
@@ -125,12 +161,12 @@ pub fn xaf_trim_right_loop(s: Val, i: Val) -> Val {
 }
 
 /// Normalize captured comment text by removing trailing spaces, tabs, and CR.
-pub fn xaf_trim_right(s: Val) -> Val {
+pub fn xaf_trim_right(s: String) -> String {
     xaf_trim_right_loop(s, s.len())
 }
 
 /// Locate the first newline byte in a string, or -1 if single-line.
-pub fn xaf_first_nl_pos(s: Val) -> Val {
+pub fn xaf_first_nl_pos(s: String) -> i64 {
     bytes_find_byte(s, 0, 10)
 }
 
@@ -407,9 +443,14 @@ pub fn xaf_sym_low(nd: Val) -> Val {
 }
 
 /// Extract the lowercased head symbol name of a non-empty list node for form dispatch.
-pub fn xaf_list_head_low(nd: Val) -> Val {
-    if (al_eq(al_at(nd, 0), sym("list")) && pairp(al_at(nd, 1))) {
-        xaf_sym_low(xaf_item_node(head(al_at(nd, 1))))
+pub fn xaf_list_head_low(nd: Vec<Val>) -> Val {
+    if al_eq(al_at(nd, 0), sym("list")) {
+        let hd = al_list_head_or(al_at(nd, 1), None);
+        if hd.is_none() {
+            None
+        } else {
+            xaf_sym_low(xaf_item_node(hd))
+        }
     } else {
         None
     }
@@ -688,7 +729,7 @@ pub fn xaf_parse_loop(src: Val, i: Val, n: Val, ls: Val, fstk: Val, qstk: Val) -
 }
 
 /// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-pub fn xaf_shebang_end(src: Val) -> Val {
+pub fn xaf_shebang_end(src: String) -> i64 {
     let n = src.len();
     if ((n >= 2) && (al_at(src, 0) == 35) && (al_at(src, 1) == 33)) {
         let nl = bytes_find_byte(src, 2, 10);
@@ -724,14 +765,10 @@ pub fn xaf_is_kw_sym_p(nd: Val) -> Val {
 }
 
 /// Detect keyword arguments in a call so keyword-macro invocations are never threaded.
-pub fn xaf_has_kw_arg_p(items: Val) -> Val {
-    if items.is_none() {
-        None
-    } else if al_truthy(xaf_is_kw_sym_p(xaf_item_node(head(items)))) {
-        true
-    } else {
-        xaf_has_kw_arg_p(tail(items))
-    }
+pub fn xaf_has_kw_arg_p(items: Vec<Vec<Val>>) -> bool {
+    xaf_any_p(items, (|it| {
+    xaf_is_kw_sym_p(xaf_item_node(it))
+}))
 }
 
 /// Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites.
@@ -741,7 +778,7 @@ pub fn xaf_is_user_mac_p(hn: Val, bound: Val) -> Val {
 
 /// Whitelist built-in core functions known not to be macros even when opaque imports are present.
 pub fn xaf_is_core_fn_p(hn: Val) -> Val {
-    ((hn == "+") || ((hn == "-") || ((hn == "*") || ((hn == "/") || ((hn == "mod") || ((hn == "=") || ((hn == "<") || ((hn == ">") || ((hn == "<=") || ((hn == ">=") || ((hn == "fx+") || ((hn == "fx-") || ((hn == "fx*") || ((hn == "fx/") || ((hn == "fxmod") || ((hn == "fx=") || ((hn == "fx<") || ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "cons") || ((hn == "car") || ((hn == "cdr") || ((hn == "cadr") || ((hn == "cddr") || ((hn == "list") || ((hn == "null") || ((hn == "not") || ((hn == "eq") || ((hn == "equal") || ((hn == "pairp") || ((hn == "symbolp") || ((hn == "stringp") || ((hn == "numberp") || ((hn == "append") || ((hn == "reverse") || ((hn == "nth") || ((hn == "len") || ((hn == "at") || ((hn == "put") || ((hn == "get") || ((hn == "has") || ((hn == "del") || ((hn == "cat") || ((hn == "sub") || ((hn == "str") || ((hn == "sym") || ((hn == "int") || ((hn == "vec") || ((hn == "print") || (hn == "error")))))))))))))))))))))))))))))))))))))))))))))))))))
+    ((hn == "+") || ((hn == "-") || ((hn == "*") || ((hn == "/") || ((hn == "mod") || ((hn == "=") || ((hn == "<") || ((hn == ">") || ((hn == "<=") || ((hn == ">=") || ((hn == "fx+") || ((hn == "fx-") || ((hn == "fx*") || ((hn == "fx/") || ((hn == "fxmod") || ((hn == "fx=") || ((hn == "fx<") || ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "cons") || ((hn == "car") || ((hn == "cdr") || ((hn == "cadr") || ((hn == "cddr") || ((hn == "list") || ((hn == "null") || ((hn == "not") || ((hn == "eq") || ((hn == "equal") || ((hn == "pairp") || ((hn == "symbolp") || ((hn == "stringp") || ((hn == "numberp") || ((hn == "append") || ((hn == "reverse") || ((hn == "nth") || ((hn == "len") || ((hn == "at") || ((hn == "put") || ((hn == "get") || ((hn == "has") || ((hn == "del") || ((hn == "cat") || ((hn == "sub") || ((hn == "str") || ((hn == "sym") || ((hn == "int") || ((hn == "vec") || ((hn == "map-get-or") || ((hn == "get-or") || ((hn == "vec-get-or") || ((hn == "pvec-get-or") || ((hn == "list-head-or") || ((hn == "try-parse-lisp") || ((hn == "print") || (hn == "error")))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 }
 
 /// Register macro names (bare or module-prefixed) into the lexical bound/macro tracking map.
@@ -816,8 +853,8 @@ pub fn xaf_collect_top_pass1(items: Val, bmap: Val, mmods: Val, mexports: Val) -
             if ((hn == "defmacro") && pairp(tail(xs))) {
                 let mn = xaf_sym_low(xaf_item_node(head(tail(xs))));
                 xaf_collect_top_pass1(tail(items), (if mn.is_none() { bmap } else { map_put(bmap, concat("__xaf_mac__", mn), true) }), mmods, mexports)
-            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && pairp(tail(xs))) {
-                let fn_ = xaf_sym_low(xaf_item_node(head(tail(xs))));
+            } else if (al_truthy(xaf_defun_head_p(hn)) && pairp(tail(xs))) {
+                let fn_ = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
                 xaf_collect_top_pass1(tail(items), (if fn_.is_none() { bmap } else { map_put(bmap, concat("__xaf_ldef__", fn_), true) }), mmods, mexports)
             } else if ((hn == "module") && pairp(tail(xs))) {
                 let modn = xaf_sym_low(xaf_item_node(head(tail(xs))));
@@ -854,9 +891,10 @@ pub fn xaf_collect_imports_pass2(items: Val, mmods: Val, bmap: Val) -> Val {
                 } else if (!mmods.contains_key(modn)) {
                     xaf_collect_imports_pass2(tail(items), mmods, map_put(bmap, "__xaf_ext_imp__", true))
                 } else {
-                    let mmacs = mmods.get(modn);
+                    let mmacs = al_map_get_or(mmods, modn, None);
                     let rest = tail(tail(xs));
-                    let kw = (if pairp(rest) { xaf_sym_low(xaf_item_node(head(rest))) } else { None });
+                    let r0 = al_list_head_or(rest, None);
+                    let kw = (if r0.is_none() { None } else { xaf_sym_low(xaf_item_node(r0)) });
                     let b2 = (if ((kw == ":as") && pairp(tail(rest))) { {
     let al = xaf_sym_low(xaf_item_node(head(tail(rest))));
     if al.is_none() {
@@ -1110,14 +1148,10 @@ pub fn xaf_pure_atom_p(nd: Val) -> Val {
 }
 
 /// Verify that all intermediate arguments in a nested call are pure atoms so unwrapping preserves evaluation order.
-pub fn xaf_all_pure_atoms_p(items: Val) -> Val {
-    if items.is_none() {
-        true
-    } else if al_truthy(xaf_pure_atom_p(xaf_item_node(head(items)))) {
-        xaf_all_pure_atoms_p(tail(items))
-    } else {
-        None
-    }
+pub fn xaf_all_pure_atoms_p(items: Vec<Vec<Val>>) -> bool {
+    xaf_all_p(items, (|it| {
+    xaf_pure_atom_p(xaf_item_node(it))
+}))
 }
 
 /// Recognize pure constant literals (nil, t, numbers, strings, quoted atoms) safe to deduplicate in guards.
@@ -1209,14 +1243,10 @@ pub fn xaf_bnd_valid_p(bnd_nd: Val) -> Val {
 }
 
 /// Ensure every binding in a let/let* header is well-formed before attempting flattening.
-pub fn xaf_all_bnds_valid_p(bitems: Val) -> Val {
-    if bitems.is_none() {
-        true
-    } else if al_truthy(xaf_bnd_valid_p(xaf_item_node(head(bitems)))) {
-        xaf_all_bnds_valid_p(tail(bitems))
-    } else {
-        None
-    }
+pub fn xaf_all_bnds_valid_p(bitems: Vec<Vec<Val>>) -> bool {
+    xaf_all_p(bitems, (|it| {
+    xaf_bnd_valid_p(xaf_item_node(it))
+}))
 }
 
 /// Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header.
@@ -1386,7 +1416,7 @@ pub fn xaf_mk_list_node(items: Val, trail: Val) -> Val {
 }
 
 /// Split a non-empty list into its leading prefix elements and its final element.
-pub fn xaf_split_last_loop(xs: Val, acc: Val) -> Val {
+pub fn xaf_split_last_loop<A>(xs: Vec<A>, acc: Vec<A>) -> Val {
     if tail(xs).is_none() {
         (reverse(acc), head(xs))
     } else {
@@ -1395,19 +1425,13 @@ pub fn xaf_split_last_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Check whether a CST item carries any leading or end-of-line comments.
-pub fn xaf_item_has_cmts_p(it: Val) -> Val {
+pub fn xaf_item_has_cmts_p(it: Vec<Val>) -> bool {
     ((!(xaf_strip_blank_triv(xaf_item_triv(it), None)).is_none()) || (xaf_item_eol(it).len() > 0))
 }
 
 /// Check whether any item in a list carries comments that would be lost or reordered by a rewrite.
-pub fn xaf_items_have_cmts_p(items: Val) -> Val {
-    if items.is_none() {
-        None
-    } else if al_truthy(xaf_item_has_cmts_p(head(items))) {
-        true
-    } else {
-        xaf_items_have_cmts_p(tail(items))
-    }
+pub fn xaf_items_have_cmts_p(items: Vec<Vec<Val>>) -> bool {
+    xaf_any_p(items, xaf_item_has_cmts_p)
 }
 
 /// Match call (fn a1 ... ak target) or nested pure-arg (fn1 a... (fn2 b... target))
@@ -2098,7 +2122,7 @@ pub fn xaf_pure_op_p(hn: Val) -> Val {
 
 /// Identify built-in core symbols and keywords that remain safe even in scopes with opaque imports.
 pub fn xaf_is_core_sym_p(s: Val) -> Val {
-    (if (s == "t") { true } else { (if (s == "nil") { true } else { (if (s == "else") { true } else { (if (s == "otherwise") { true } else { (if (s == "_") { true } else { (if ((s.len() > 0) && (al_at(s, 0) == 58)) { true } else { al_or(xaf_thread_bad_head_p(s), || al_or(xaf_is_core_fn_p(s), || al_or(xaf_pure_op_p(s), || ((s == "f64/") || ((s == "bytes-concat") || ((s == "bytes-find-byte") || ((s == "string-find") || ((s == "char-code-at") || ((s == "read-file") || ((s == "write-file") || ((s == "map-keys") || ((s == "map-len") || ((s == "map-get") || ((s == "map-has") || ((s == "map-put") || ((s == "map-del") || ((s == "make-map") || ((s == "vec-len") || ((s == "vec-ref") || ((s == "i64") || ((s == "f64") || ((s == "bool") || ((s == "any") || (s == "f64-vec")))))))))))))))))))))))) }) }) }) }) }) })
+    (if (s == "t") { true } else { (if (s == "nil") { true } else { (if (s == "else") { true } else { (if (s == "otherwise") { true } else { (if (s == "_") { true } else { (if ((s.len() > 0) && (al_at(s, 0) == 58)) { true } else { al_or(xaf_thread_bad_head_p(s), || al_or(xaf_is_core_fn_p(s), || al_or(xaf_pure_op_p(s), || ((s == "f64/") || ((s == "bytes-concat") || ((s == "bytes-find-byte") || ((s == "string-find") || ((s == "char-code-at") || ((s == "read-file") || ((s == "write-file") || ((s == "map-keys") || ((s == "map-len") || ((s == "map-get") || ((s == "map-has") || ((s == "map-put") || ((s == "map-del") || ((s == "make-map") || ((s == "vec-len") || ((s == "vec-ref") || ((s == "pvecp") || ((s == "pvec-empty") || ((s == "pvec-len") || ((s == "pvec-ref") || ((s == "pvec-set") || ((s == "pvec-push") || ((s == "i64") || ((s == "f64") || ((s == "bool") || ((s == "any") || ((s == "pvec") || ((s == "f64-vec") || ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))))))))))))))))))))))))))))))))) }) }) }) }) }) })
 }
 
 /// Reject template symbols that module qualification or opaque imports could rebind at expansion time.
@@ -2292,7 +2316,7 @@ pub fn xaf_is_builtin_type_node_p(nd: Val, tparams: Val) -> Val {
         true
     } else if al_truthy(xaf_is_sym_node(nd)) {
         let s = al_at(nd, 2);
-        (tparams.contains_key(s) || (((s.len() > 1) && (al_at(s, 0) == 33)) || ((s == "int") || ((s == "i64") || ((s == "f64") || ((s == "str") || ((s == "string") || ((s == "bool") || ((s == "any") || ((s == "list") || ((s == "vec") || ((s == "map") || ((s == "pair") || ((s == "f64-vec") || ((s == "bytes") || ((s == "chan") || ((s == "pid") || ((s == "symbol") || ((s == "sym") || (s == "fn"))))))))))))))))))))
+        (tparams.contains_key(s) || (((s.len() > 1) && (al_at(s, 0) == 33)) || ((s == "int") || ((s == "i64") || ((s == "f64") || ((s == "str") || ((s == "string") || ((s == "bool") || ((s == "any") || ((s == "list") || ((s == "vec") || ((s == "pvec") || ((s == "map") || ((s == "pair") || ((s == "f64-vec") || ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "bytes") || ((s == "chan") || ((s == "pid") || ((s == "symbol") || ((s == "sym") || (s == "fn")))))))))))))))))))))))))
     } else {
         None
     }
@@ -2389,10 +2413,12 @@ pub fn xaf_collect_scope_defs(items: Val, topdefs: Val, mcnts: Val) -> Val {
                 if mn.is_none() {
                     xaf_collect_scope_defs(tail(items), topdefs, mcnts)
                 } else {
-                    let prev = mcnts.get(mn);
-                    xaf_collect_scope_defs(tail(items), topdefs, map_put(mcnts, mn, (if prev.is_none() { 1 } else { al_wrap((prev + 1)) })))
+                    xaf_collect_scope_defs(tail(items), topdefs, map_put(mcnts, mn, al_wrap((al_map_get_or(mcnts, mn, 0) + 1))))
                 }
-            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local") || (hn == "defvar")) && pairp(tail(xs))) {
+            } else if (al_truthy(xaf_defun_head_p(hn)) && pairp(tail(xs))) {
+                let fn_ = xaf_type_hdr_name(xaf_item_node(head(tail(xs))));
+                xaf_collect_scope_defs(tail(items), (if fn_.is_none() { topdefs } else { map_put(topdefs, fn_, true) }), mcnts)
+            } else if ((hn == "defvar") && pairp(tail(xs))) {
                 let fn_ = xaf_sym_low(xaf_item_node(head(tail(xs))));
                 xaf_collect_scope_defs(tail(items), (if fn_.is_none() { topdefs } else { map_put(topdefs, fn_, true) }), mcnts)
             } else if (((hn == "struct") || (hn == "defstruct")) && pairp(tail(xs))) {
@@ -2415,7 +2441,7 @@ pub fn xaf_collect_scope_defs(items: Val, topdefs: Val, mcnts: Val) -> Val {
 }
 
 /// Insert a list of string keys into a HAMT map with value `t`.
-pub fn xaf_put_str_list(ks: Val, m: Val) -> Val {
+pub fn xaf_put_str_list(ks: XafStrList, m: XafStrSet) -> XafStrSet {
     if ks.is_none() {
         m
     } else {
@@ -2424,8 +2450,8 @@ pub fn xaf_put_str_list(ks: Val, m: Val) -> Val {
 }
 
 /// Return the canonical list of macro names exported by standard `lib/macros.aln`.
-pub fn xaf_macros_exports_list() -> Val {
-    vec!["when", "unless", "if-let", "when-let", "->", "doto", "let-ok", "cond-let", "some->", "as->", "cond->", "and-let*"]
+pub fn xaf_macros_exports_list() -> XafStrList {
+    vec!["when", "unless", "if-let", "when-let", "->", "doto", "let-ok", "cond-let", "some->", "as->", "cond->", "and-let*", "let-result", "let-some", "newtype", "do-with"]
 }
 
 /// Validate a module alias or `:only` symbol name (non-keyword, non-cap, unqualified).
@@ -2530,7 +2556,7 @@ pub fn xaf_collect_alias_conflicts(items: Val, mmods: Val, amap: Val) -> Val {
 }
 
 /// Activate a Tier 1 macro (`when`/`unless`/`when-let`/`if-let`) in the fold table unless shadowed or filtered.
-pub fn xaf_t1_put_if_allowed(t1_map: Val, cname: Val, pfx: Val, onlymap: Val, has_only: Val, imp_syms: Val, alias: Val) -> Val {
+pub fn xaf_t1_put_if_allowed(t1_map: XafStrMap, cname: String, pfx: String, onlymap: Val, has_only: Val, imp_syms: XafStrSet, alias: Val) -> XafStrMap {
     if (t1_map.contains_key(cname) || (alias.is_none() && imp_syms.contains_key(cname)) || (al_truthy(has_only) && onlymap.get(cname).is_none())) {
         t1_map
     } else {
@@ -2595,7 +2621,7 @@ pub fn xaf_apply_import_to_fctx(nd: Val, fctx: Val, mmods: Val, mod_exports: Val
 }
 
 /// Check whether a head symbol matches any currently active Tier 1 macro name (bare or aliased).
-pub fn xaf_t1_uses_name_p(t1_map: Val, nm: Val) -> Val {
+pub fn xaf_t1_uses_name_p(t1_map: XafStrMap, nm: String) -> bool {
     ((t1_map.get("when") == nm) || ((t1_map.get("unless") == nm) || ((t1_map.get("when-let") == nm) || (t1_map.get("if-let") == nm))))
 }
 
@@ -2623,14 +2649,10 @@ pub fn xaf_t1_target(cname: Val, bound: Val, fctx: Val) -> Val {
 
 /// Tier 2 harvesting: validate pure quasiquote template macros
 /// Check string membership in a list (used for gensym scope tracking).
-pub fn xaf_list_mem_str(xs: Val, s: Val) -> Val {
-    if xs.is_none() {
-        None
-    } else if (head(xs) == s) {
-        true
-    } else {
-        xaf_list_mem_str(tail(xs), s)
-    }
+pub fn xaf_list_mem_str(xs: XafStrList, s: String) -> bool {
+    xaf_any_p(xs, (|x| {
+    (x == s)
+}))
 }
 
 /// Reject special forms, contracts, and proof directives as Tier 2 foldable macro names.
@@ -2662,14 +2684,10 @@ pub fn xaf_t2_parse_params(pitems: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Check that all items inside a quoted list literal in a template contain no unquotes or `#` symbols.
-pub fn xaf_t2_quote_literal_ok_items(items: Val) -> Val {
-    if items.is_none() {
-        true
-    } else if al_truthy(xaf_t2_quote_literal_ok_p(xaf_item_node(head(items)))) {
-        xaf_t2_quote_literal_ok_items(tail(items))
-    } else {
-        None
-    }
+pub fn xaf_t2_quote_literal_ok_items(items: Vec<Vec<Val>>) -> bool {
+    xaf_all_p(items, (|it| {
+    xaf_t2_quote_literal_ok_p(xaf_item_node(it))
+}))
 }
 
 /// Verify a quoted datum inside a Tier 2 template is a pure constant without unquotes or gensym suffixes.
@@ -3768,6 +3786,23 @@ pub fn xaf_defun_head_p(name: Val) -> Val {
     ((name == "def") || ((name == "defun") || ((name == "def-") || (name == "defun-local"))))
 }
 
+/// Transform top-level or direct `(module ...)` declaration items, preserving `(type ...)` aliases untouched.
+pub fn xaf_xform_decl_items(items: Val, bound: Val, flags: Val, acc: Val, any_chg: Val) -> Val {
+    if items.is_none() {
+        (any_chg, reverse(acc))
+    } else {
+        let it = head(items);
+        let nd = xaf_item_node(it);
+        if (xaf_list_head_low(nd) == "type") {
+            xaf_xform_decl_items(tail(items), bound, flags, cons(it, acc), any_chg)
+        } else {
+            let (chg, nd2) = xaf_xform_node(nd, bound, flags);
+            let it2 = (if al_truthy(chg) { xaf_item_with_node(it, nd2) } else { it });
+            xaf_xform_decl_items(tail(items), bound, flags, cons(it2, acc), (if al_truthy(any_chg) { any_chg } else { chg }))
+        }
+    }
+}
+
 /// Transform top-level or module items in source order, updating the fold context at each `import`.
 pub fn xaf_xform_scope_items(items: Val, bound: Val, flags: Val, mmods: Val, mexports: Val, aconf: Val, acc: Val, any_chg: Val) -> Val {
     if items.is_none() {
@@ -3780,6 +3815,8 @@ pub fn xaf_xform_scope_items(items: Val, bound: Val, flags: Val, mmods: Val, mex
             let fctx2 = xaf_apply_import_to_fctx(nd, bound.get("__xaf_fold_ctx__"), mmods, mexports, aconf);
             let b2 = map_put(bound, "__xaf_fold_ctx__", fctx2);
             xaf_xform_scope_items(tail(items), b2, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
+        } else if (name == "type") {
+            xaf_xform_scope_items(tail(items), bound, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
         } else if (al_truthy(al_at(flags, 5)) && (!al_truthy(xaf_defun_head_p(name)))) {
             xaf_xform_scope_items(tail(items), bound, flags, mmods, mexports, aconf, cons(it, acc), any_chg)
         } else {
@@ -4033,7 +4070,7 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                     let (chg, b2) = xaf_xform_scope_items(tail(tail(items)), mb, flags, mmods, mexports, maconf, None, None);
                     xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
                 } else {
-                    let (chg, b2) = xaf_xform_items(tail(tail(items)), mb0, flags, None, None);
+                    let (chg, b2) = xaf_xform_decl_items(tail(tail(items)), mb0, flags, None, None);
                     xaf_ret_list_if(chg, cons(head(items), cons(head(tail(items)), b2)), al_at(nd, 2), nd)
                 }
             } else if (((hn == "let") || (hn == "let*") || (hn == "par-let")) && (xaf_list_len(items) >= 3)) {
@@ -4338,6 +4375,30 @@ pub fn xaf_emit_inline_args(src: Val, items: Val, col: Val, acc: Val) -> Val {
     }
 }
 
+/// Render a function definition's optional `-> RetType` and `!cap` annotations inline when single-line, or cleanly aligned when multiline.
+pub fn xaf_emit_defun_hdr(src: Val, hdr: Val, col: Val, hdr_col: Val) -> Val {
+    if hdr.is_none() {
+        ""
+    } else {
+        let hs = xaf_emit_inline_args(src, hdr, hdr_col, None);
+        if (!hs.is_none()) {
+            hs
+        } else {
+            let hcol = al_wrap((col + 2));
+            let a_it = head(hdr);
+            if (pairp(tail(hdr)) && (xaf_sym_low(xaf_item_node(a_it)) == "->") && (xaf_item_eol(a_it).len() == 0) && xaf_item_triv(head(tail(hdr))).is_none()) {
+                let a_tr = xaf_emit_triv(xaf_item_triv(a_it), hcol, None);
+                let r_s = xaf_emit_item_body(src, head(tail(hdr)), al_wrap((hcol + 3)));
+                let rest = tail(tail(hdr));
+                let rest_s = (if rest.is_none() { "" } else { concat("\n", xaf_emit_lines_loop(src, rest, hcol, None)) });
+                concat("\n", a_tr, xaf_spaces(hcol), "-> ", r_s, rest_s)
+            } else {
+                concat("\n", xaf_emit_lines_loop(src, hdr, hcol, None))
+            }
+        }
+    }
+}
+
 /// Pretty-print a CST node: verbatim-reindent unmodified spans and lay out rewritten forms cleanly.
 pub fn xaf_emit_node(src: Val, nd: Val, col: Val) -> Val {
     let st = xaf_node_start(nd);
@@ -4427,20 +4488,18 @@ pub fn xaf_emit_node(src: Val, nd: Val, col: Val) -> Val {
                     let b_s = xaf_emit_lines_loop(src, tail(args), al_wrap((col + 2)), None);
                     let hdr = (if t_tr.is_none() { concat("(if ", t_s, "\n") } else { concat("(if\n", xaf_emit_triv(t_tr, al_wrap((col + 2)), None), xaf_spaces(al_wrap((col + 2))), xaf_emit_item_body(src, t_it, al_wrap((col + 2))), "\n") });
                     xaf_emit_close(concat(hdr, b_s), trail, al_wrap((col + 2)))
-                } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xaf_list_len(args) >= 3) && (!al_truthy(xaf_item_has_cmts_p(head(args)))) && (!al_truthy(xaf_item_has_cmts_p(head(tail(args)))))) {
+                } else if (al_truthy(xaf_defun_head_p(hn)) && (xaf_list_len(args) >= 3) && (!al_truthy(xaf_item_has_cmts_p(head(args)))) && (!al_truthy(xaf_item_has_cmts_p(head(tail(args)))))) {
                     let (hdr, body) = xaf_skip_defun_header(tail(tail(args)));
-                    let nm_s = xaf_emit_item_body(src, head(args), (col + hn.len() + 2));
-                    let ps_s = xaf_emit_item_body(src, head(tail(args)), (col + hn.len() + 3 + nm_s.len()));
-                    let hdr_s = (if hdr.is_none() { "" } else { {
-    let hs = xaf_emit_inline_args(src, hdr, al_wrap((col + 10)), None);
-    if hs.is_none() {
-        concat("\n", xaf_emit_lines_loop(src, hdr, al_wrap((col + 2)), None))
-    } else {
-        hs
-    }
-} });
+                    let nm_col = (col + hn.len() + 2);
+                    let nm_s = xaf_emit_item_body(src, head(args), nm_col);
+                    let nm_ml = xaf_has_nl(nm_s);
+                    let ps_col = (if al_truthy(nm_ml) { al_wrap((col + 2)) } else { al_wrap((al_wrap((nm_col + nm_s.len())) + 1)) });
+                    let ps_sep = (if al_truthy(nm_ml) { concat("\n", xaf_spaces(ps_col)) } else { " " });
+                    let ps_s = xaf_emit_item_body(src, head(tail(args)), ps_col);
+                    let hdr_col = (if al_truthy(xaf_has_nl(ps_s)) { al_wrap((col + 2)) } else { al_wrap((al_wrap((ps_col + ps_s.len())) + 1)) });
+                    let hdr_s = xaf_emit_defun_hdr(src, hdr, col, hdr_col);
                     let b_s = xaf_emit_lines_loop(src, body, al_wrap((col + 2)), None);
-                    xaf_emit_close(concat("(", hd_s, " ", nm_s, " ", ps_s, hdr_s, "\n", b_s), trail, al_wrap((col + 2)))
+                    xaf_emit_close(concat("(", hd_s, " ", nm_s, ps_sep, ps_s, hdr_s, "\n", b_s), trail, al_wrap((col + 2)))
                 } else if (((hn == "mv-let") || (hn == "bind")) && (xaf_list_len(args) >= 3) && (!al_truthy(xaf_item_has_cmts_p(head(args))))) {
                     let vs_s = xaf_emit_item_body(src, head(args), (col + hn.len() + 2));
                     let pr_it = head(tail(args));
@@ -4506,14 +4565,11 @@ pub fn xaf_emit_top_loop(src: Val, items: Val, acc: Val) -> Val {
     }
 }
 
-/// The compiler's own reader (builtin parse-lisp) is the oracle for what is valid source. A source it rejects is rejected with
-/// its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed); and a
-/// rewritten file that parse-lisp no longer reads is never returned.
-// !caps: !try
-pub fn xaf_ref_parse(src: Val) -> Val {
-    let r = xa_try((|| {
-    parse_lisp(src)
-}));
+/// The compiler's own reader (pure builtin try-parse-lisp) is the oracle for what is valid source. A source it rejects is
+/// rejected with its message; a source it accepts but this CST reader does not is an internal reader disagreement (fail closed);
+/// and a rewritten file that try-parse-lisp no longer reads is never returned.
+pub fn xaf_ref_parse(src: String) -> XafParseRes {
+    let r = try_parse_lisp(src);
     if al_eq(al_at(r, 0), sym("ok")) {
         cons(true, al_at(r, 1))
     } else {
@@ -4522,7 +4578,7 @@ pub fn xaf_ref_parse(src: Val) -> Val {
 }
 
 /// Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang.
-pub fn xaf_bar_escape_atom(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xaf_bar_escape_atom(s: String, i: i64, n: i64, acc: XafStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(cons("|", acc)))
     } else {
@@ -4538,7 +4594,7 @@ pub fn xaf_bar_escape_atom(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang.
-pub fn xaf_guard_lead_shebang(sb_pfx: Val, items: Val) -> Val {
+pub fn xaf_guard_lead_shebang(sb_pfx: String, items: Val) -> Val {
     if ((sb_pfx.len() > 0) || items.is_none()) {
         items
     } else {
@@ -4559,8 +4615,7 @@ pub fn xaf_guard_lead_shebang(sb_pfx: Val, items: Val) -> Val {
 }
 
 /// Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
-// !caps: !try
-pub fn xaf_format_checked(src: Val, flags: Val) -> Val {
+pub fn xaf_format_checked(src: String, flags: Vec<Val>) -> Val {
     let (ok, items, trail) = xaf_parse_cst(src);
     if ok.is_none() {
         (None, concat("internal reader disagreement (parse-lisp accepts this source): ", items), None)
@@ -4569,7 +4624,7 @@ pub fn xaf_format_checked(src: Val, flags: Val) -> Val {
         let has_uq = xaf_items_have_uq_or_imp_loop(xaf_push_item_nodes(items, None));
         let init_b = (if al_truthy(has_uq) { map_put(HashMap::new(), "__xaf_uq_file__", true) } else { HashMap::new() });
         let (b0, mmods, mexports) = xaf_collect_macros_with_mods(items, init_b);
-        if al_truthy(al_at(flags, 4)) {
+        if al_truthy(al_vec_get_or(flags, 4, None)) {
             let fctx0 = xaf_build_fold_ctx_init(items, None, None);
             let aconf = xaf_collect_alias_conflicts(items, mmods, HashMap::new());
             let b1 = map_put(map_put(map_put(map_put(b0, "__xaf_mmods__", mmods), "__xaf_mexports__", mexports), "__xaf_file_topdefs__", al_at(fctx0, 2)), "__xaf_fold_ctx__", fctx0);
@@ -4581,7 +4636,7 @@ pub fn xaf_format_checked(src: Val, flags: Val) -> Val {
                 xaf_checked_out(sb_pfx, concat(sb_pfx, xaf_emit_top_loop(src, gitems, None), xaf_emit_triv(trail, 0, None)))
             }
         } else {
-            let (chg, items2) = xaf_xform_items(items, b0, flags, None, None);
+            let (chg, items2) = xaf_xform_decl_items(items, b0, flags, None, None);
             if (!al_truthy(chg)) {
                 (true, None, src)
             } else {
@@ -4593,8 +4648,7 @@ pub fn xaf_format_checked(src: Val, flags: Val) -> Val {
 }
 
 /// Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
-// !caps: !try
-pub fn xaf_checked_out(sb_pfx: Val, out: Val) -> Val {
+pub fn xaf_checked_out(sb_pfx: String, out: String) -> Val {
     let chk = xaf_ref_parse(out);
     let out_sb = (&out[0..xaf_shebang_end(out)] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     if head(chk).is_none() {
@@ -4606,9 +4660,8 @@ pub fn xaf_checked_out(sb_pfx: Val, out: Val) -> Val {
     }
 }
 
-/// Public formatting pipeline: validate input via `parse-lisp`, transform, and fail closed on any parse error.
-// !caps: !try
-pub fn xaf_format_source(src: Val, flags: Val) -> Val {
+/// Public formatting pipeline: validate input via pure `try-parse-lisp`, transform, and fail closed on any parse error.
+pub fn xaf_format_source(src: String, flags: Vec<Val>) -> Val {
     let ref_ = xaf_ref_parse(src);
     if al_truthy(head(ref_)) {
         xaf_format_checked(src, flags)
@@ -4618,7 +4671,7 @@ pub fn xaf_format_source(src: Val, flags: Val) -> Val {
 }
 
 /// Lexicographically compare two strings byte-by-byte for deterministic candidate tie-breaking.
-pub fn xaf_disc_str_cmp_loop(a: Val, b: Val, i: Val, na: Val, nb: Val) -> Val {
+pub fn xaf_disc_str_cmp_loop(a: String, b: String, i: i64, na: i64, nb: i64) -> i64 {
     if ((i >= na) && (i >= nb)) {
         0
     } else if (i >= na) {
@@ -4639,12 +4692,12 @@ pub fn xaf_disc_str_cmp_loop(a: Val, b: Val, i: Val, na: Val, nb: Val) -> Val {
 }
 
 /// Compare two canonical template strings to guarantee deterministic MDL ranking order.
-pub fn xaf_disc_str_cmp(a: Val, b: Val) -> Val {
+pub fn xaf_disc_str_cmp(a: String, b: String) -> i64 {
     xaf_disc_str_cmp_loop(a, b, 0, a.len(), b.len())
 }
 
 /// Check that a CLI argument consists solely of ASCII decimal digits.
-pub fn xaf_disc_all_digits_p(s: Val, i: Val, n: Val) -> Val {
+pub fn xaf_disc_all_digits_p(s: String, i: i64, n: i64) -> bool {
     if (i >= n) {
         true
     } else {
@@ -5558,13 +5611,9 @@ pub fn xaf_disc_index_sites(sites: Val, scoped_p: Val, site_idx: Val, bmap: Val,
         let sz = xaf_disc_node_count_capped(nd, 81);
         let s2 = (if (sz <= 80) { vec![al_at(s, 0), al_at(s, 1), al_at(s, 2), nd, bound, fctx, al_at(s, 6), al_at(s, 7), sz] } else { s });
         let hak = xaf_disc_head_arity_key(nd);
-        let prev_s = site_idx.get(hak);
-        let site_idx1 = map_put(site_idx, hak, cons(s2, (if prev_s.is_none() { None } else { prev_s })));
+        let site_idx1 = map_put(site_idx, hak, cons(s2, al_map_get_or(site_idx, hak, None)));
         let subk = xaf_disc_site_subkey(hak, nd);
-        let site_idx2 = (if subk.is_none() { site_idx1 } else { {
-    let ps2 = site_idx1.get(subk);
-    map_put(site_idx1, subk, cons(s2, (if ps2.is_none() { None } else { ps2 })))
-} });
+        let site_idx2 = (if subk.is_none() { site_idx1 } else { map_put(site_idx1, subk, cons(s2, al_map_get_or(site_idx1, subk, None))) });
         if ((sz < 5) || (sz > 80)) {
             xaf_disc_index_sites(tail(sites), scoped_p, site_idx2, bmap, bkeys)
         } else {
@@ -6110,7 +6159,8 @@ pub fn xaf_disc_update_purity(i: Val, hcnt: Val, hmap: Val, fctx: Val, pmap: Val
 }
 
 /// Initialize all hole purity flags to `t` before intersecting across bucket instances.
-pub fn xaf_disc_init_pure_map(i: Val, hcnt: Val, pmap: Val) -> Val {
+// !unique: pmap: (!map i64 bool), -> (!map i64 bool)
+pub fn xaf_disc_init_pure_map(i: i64, hcnt: i64, pmap: HashMap<i64, bool>) -> HashMap<i64, bool> {
     if (i >= hcnt) {
         pmap
     } else {
@@ -6678,7 +6728,7 @@ pub fn xaf_disc_eval_buckets(bkeys: Val, bmap: Val, site_idx: Val, min_gain: Val
 }
 
 /// Total order comparator ranking candidates by MDL gain DESC, match count DESC, then canonical string ASC.
-pub fn xaf_disc_cand_better_p(a: Val, b: Val) -> Val {
+pub fn xaf_disc_cand_better_p(a: Vec<Val>, b: Vec<Val>) -> bool {
     let ga = al_at(a, 0);
     let gb = al_at(b, 0);
     if (ga > gb) {
@@ -6698,8 +6748,8 @@ pub fn xaf_disc_cand_better_p(a: Val, b: Val) -> Val {
     }
 }
 
-/// Split a candidate list into two alternating halves for deterministic merge sort.
-pub fn xaf_disc_split_loop(xs: Val, left: Val, right: Val, toggle: Val) -> Val {
+/// Split a list into two alternating halves for deterministic merge sort.
+pub fn xaf_disc_split_loop<A>(xs: Vec<A>, left: Vec<A>, right: Vec<A>, toggle: bool) -> Val {
     if xs.is_none() {
         (left, right)
     } else if al_truthy(toggle) {
@@ -6709,31 +6759,36 @@ pub fn xaf_disc_split_loop(xs: Val, left: Val, right: Val, toggle: Val) -> Val {
     }
 }
 
-/// Merge two sorted candidate lists under `xaf-disc-cand-better-p`.
-pub fn xaf_disc_merge_loop(xs: Val, ys: Val, acc: Val) -> Val {
+/// Merge two sorted lists under a checked binary comparator.
+pub fn xaf_disc_merge_loop<A>(xs: Vec<A>, ys: Vec<A>, cmp: XafCmp<A>, acc: Vec<A>) -> Vec<A> {
     if xs.is_none() {
         xaf_rev_append(acc, ys)
     } else if ys.is_none() {
         xaf_rev_append(acc, xs)
-    } else if al_truthy(xaf_disc_cand_better_p(head(xs), head(ys))) {
-        xaf_disc_merge_loop(tail(xs), ys, cons(head(xs), acc))
+    } else if al_truthy(cmp(head(xs), head(ys))) {
+        xaf_disc_merge_loop(tail(xs), ys, cmp, cons(head(xs), acc))
     } else {
-        xaf_disc_merge_loop(xs, tail(ys), cons(head(ys), acc))
+        xaf_disc_merge_loop(xs, tail(ys), cmp, cons(head(ys), acc))
     }
 }
 
-/// Deterministically merge-sort discovered macro candidates.
-pub fn xaf_disc_sort_cands(xs: Val) -> Val {
+/// Generic deterministic merge sort parameterized by a checked binary comparator.
+pub fn xaf_disc_merge_sort<A>(xs: Vec<A>, cmp: XafCmp<A>) -> Vec<A> {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
         let (l, r) = xaf_disc_split_loop(xs, None, None, true);
-        xaf_disc_merge_loop(xaf_disc_sort_cands(l), xaf_disc_sort_cands(r), None)
+        xaf_disc_merge_loop(xaf_disc_merge_sort(l, cmp), xaf_disc_merge_sort(r, cmp), cmp, None)
     }
 }
 
-/// Take the top-N highest-ranked macro candidates.
-pub fn xaf_disc_take_loop(xs: Val, n: Val, acc: Val) -> Val {
+/// Deterministically merge-sort discovered macro candidates.
+pub fn xaf_disc_sort_cands(xs: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    xaf_disc_merge_sort(xs, xaf_disc_cand_better_p)
+}
+
+/// Take the top-N highest-ranked items from a list.
+pub fn xaf_disc_take_loop<A>(xs: Vec<A>, n: i64, acc: Vec<A>) -> Vec<A> {
     if (xs.is_none() || (n <= 0)) {
         reverse(acc)
     } else {
@@ -6742,7 +6797,7 @@ pub fn xaf_disc_take_loop(xs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Format a macro parameter list as space-separated names.
-pub fn xaf_disc_join_params(params: Val, acc: Val) -> Val {
+pub fn xaf_disc_join_params(params: XafStrList, acc: XafStrList) -> String {
     if params.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -6752,7 +6807,7 @@ pub fn xaf_disc_join_params(params: Val, acc: Val) -> Val {
 }
 
 /// Allocate the next `<prefix><idx>` macro name unused anywhere in the input files.
-pub fn xaf_disc_next_free_name(prefix: Val, idx: Val, used: Val) -> Val {
+pub fn xaf_disc_next_free_name(prefix: String, idx: i64, used: XafStrSet) -> Val {
     let cand = concat(prefix, idx.to_string());
     let low = string_downcase(cand);
     if used.contains_key(low) {
@@ -6784,10 +6839,11 @@ pub fn xaf_disc_format_cands(cands: Val, prefix: Val, rank: Val, name_idx: Val, 
 }
 
 /// End-to-end macro discovery pipeline over `(path . src)` pairs returning formatted `defmacro` suggestions.
-pub fn xaf_discover_sources(src_pairs: Val, dcfg: Val) -> Val {
-    let prefix = al_at(dcfg, 1);
-    let min_gain = al_at(dcfg, 2);
-    let max_cnt = al_at(dcfg, 3);
+pub fn xaf_discover_sources(src_pairs: Vec<(String, String)>, dcfg: Vec<Val>) -> Val {
+    let prefix = al_vec_get_or(dcfg, 1, "auto-mac-");
+    let min_gain = al_vec_get_or(dcfg, 2, 25);
+    let max_cnt = al_vec_get_or(dcfg, 3, 15);
+    let scoped_p = al_vec_get_or(dcfg, 4, None);
     if (!al_truthy(xaf_disc_valid_prefix_p(prefix))) {
         (None, concat("alien-fmt: invalid --discover-prefix: ", prefix), None)
     } else {
@@ -6795,11 +6851,11 @@ pub fn xaf_discover_sources(src_pairs: Val, dcfg: Val) -> Val {
         if ok.is_none() {
             (None, sites, None)
         } else {
-            let (site_idx, bmap, bkeys) = xaf_disc_index_sites(sites, al_at(dcfg, 4), HashMap::new(), HashMap::new(), None);
-            let raw_cands = xaf_disc_eval_buckets(bkeys, bmap, site_idx, min_gain, al_at(dcfg, 4), HashMap::new(), None);
+            let (site_idx, bmap, bkeys) = xaf_disc_index_sites(sites, scoped_p, HashMap::new(), HashMap::new(), None);
+            let raw_cands = xaf_disc_eval_buckets(bkeys, bmap, site_idx, min_gain, scoped_p, HashMap::new(), None);
             let sorted = xaf_disc_sort_cands(raw_cands);
             let top = xaf_disc_take_loop(sorted, max_cnt, None);
-            let mode = (if al_truthy(al_at(dcfg, 4)) { "--discover-higher-order" } else { "--discover-macros" });
+            let mode = (if al_truthy(scoped_p) { "--discover-higher-order" } else { "--discover-macros" });
             let hdr = concat(";; alien-fmt ", mode, ": ", xaf_list_len(top).to_string(), " candidate(s) (files=", xaf_list_len(src_pairs).to_string(), " min_gain=", min_gain.to_string(), " max=", max_cnt.to_string(), ")");
             let out = concat(hdr, xaf_disc_format_cands(top, prefix, 1, 1, used, None));
             (true, out, top)
@@ -6809,7 +6865,7 @@ pub fn xaf_discover_sources(src_pairs: Val, dcfg: Val) -> Val {
 
 /// Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
 // !caps: !fs
-pub fn xaf_disc_read_files(files: Val, acc: Val) -> Val {
+pub fn xaf_disc_read_files(files: XafStrList, acc: Vec<(String, String)>) -> Vec<(String, String)> {
     if files.is_none() {
         reverse(acc)
     } else {
@@ -6821,7 +6877,7 @@ pub fn xaf_disc_read_files(files: Val, acc: Val) -> Val {
 
 /// CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
 // !caps: (!io !fs)
-pub fn xaf_discover_files(files: Val, dcfg: Val) -> Val {
+pub fn xaf_discover_files(files: XafStrList, dcfg: Vec<Val>) -> i64 {
     let src_pairs = xaf_disc_read_files(files, None);
     let (ok, out, top) = xaf_discover_sources(src_pairs, dcfg);
     if ok.is_none() {
@@ -6833,7 +6889,7 @@ pub fn xaf_discover_files(files: Val, dcfg: Val) -> Val {
 }
 
 /// Extract every `;` comment outside strings and `|symbol|` literals in exact source order.
-pub fn xaf_collect_cmts_loop(s: Val, i: Val, n: Val, m: Val, esc: Val, acc: Val) -> Val {
+pub fn xaf_collect_cmts_loop(s: String, i: i64, n: i64, m: Val, esc: Val, acc: XafStrList) -> XafStrList {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -6863,15 +6919,15 @@ pub fn xaf_collect_cmts_loop(s: Val, i: Val, n: Val, m: Val, esc: Val, acc: Val)
 }
 
 /// Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
-pub fn xaf_check_comments_preserved(before: Val, after: Val) -> Val {
+pub fn xaf_check_comments_preserved(before: String, after: String) -> bool {
     let sb_b = xaf_shebang_end(before);
     let sb_a = xaf_shebang_end(after);
     (((&before[0..sb_b] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&after[0..sb_a] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) && (xaf_collect_cmts_loop(before, sb_b, before.len(), None, None, None) == xaf_collect_cmts_loop(after, sb_a, after.len(), None, None, None)))
 }
 
 /// Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
-// !caps: (!io !try)
-pub fn xaf_st_case(name: Val, src: Val, expected: Val, flags: Val) -> Val {
+// !caps: !io
+pub fn xaf_st_case(name: String, src: String, expected: String, flags: Vec<Val>) -> bool {
     let (ok, chg, out) = xaf_format_source(src, flags);
     if ok.is_none() {
         print(concat("[FAIL] ", name, ": parse error: ", chg));
@@ -6895,8 +6951,8 @@ pub fn xaf_st_case(name: Val, src: Val, expected: Val, flags: Val) -> Val {
 }
 
 /// Self-test assertion verifying parse success, comment preservation, and idempotency without pinning exact layout.
-// !caps: (!io !try)
-pub fn xaf_st_cmt_ok(name: Val, src: Val, flags: Val) -> Val {
+// !caps: !io
+pub fn xaf_st_cmt_ok(name: String, src: String, flags: Vec<Val>) -> bool {
     let (ok, chg, out) = xaf_format_source(src, flags);
     if ok.is_none() {
         print(concat("[FAIL] ", name, ": parse error: ", chg));
@@ -6917,8 +6973,8 @@ pub fn xaf_st_cmt_ok(name: Val, src: Val, flags: Val) -> Val {
 }
 
 /// Self-test assertion verifying that malformed source is cleanly rejected by the parser.
-// !caps: (!io !try)
-pub fn xaf_st_parse_err(name: Val, src: Val, flags: Val) -> Val {
+// !caps: !io
+pub fn xaf_st_parse_err(name: String, src: String, flags: Vec<Val>) -> bool {
     let (ok, chg, out) = xaf_format_source(src, flags);
     if ok.is_none() {
         print(concat("  [PASS] ", name));
@@ -6930,7 +6986,7 @@ pub fn xaf_st_parse_err(name: Val, src: Val, flags: Val) -> Val {
 }
 
 /// Self-test suite covering Tier 1 (`when`/`unless`/`when-let`/`if-let`) and Tier 2 template macro folding.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 pub fn xaf_run_fold_self_tests() -> Val {
     let all = vec![true, true, true, true, None, None];
     let all_fold = vec![true, true, true, true, true, None];
@@ -6948,7 +7004,7 @@ pub fn xaf_st_count_substr(hay: Val, needle: Val, pos: Val, acc: Val) -> Val {
 }
 
 /// Self-test helper verifying macro discovery, expected match/arity stats, round-trip folding, and idempotency.
-// !caps: (!io !try)
+// !caps: !io
 pub fn xaf_st_disc_roundtrip(name: Val, src: Val, dcfg: Val, exp_matches: Val, exp_arity: Val, req_substr: Val) -> Val {
     let (ok, out, top) = xaf_discover_sources(vec![cons("test.aln", src)], dcfg);
     if ok.is_none() {
@@ -7004,7 +7060,7 @@ pub fn xaf_st_disc_roundtrip(name: Val, src: Val, dcfg: Val, exp_matches: Val, e
 }
 
 /// Self-test suite covering LGG discovery, purity-safe collapsing, scoped holes, tie-breaking, and guards.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 pub fn xaf_run_discover_self_tests() -> Val {
     let dcfg1 = vec![true, "auto-mac-", 10, 1, None];
     let dcfg_low = vec![true, "auto-mac-", 1, 15, None];
@@ -7057,7 +7113,7 @@ pub fn xaf_run_discover_self_tests() -> Val {
 }
 
 /// Regression suite locking in adversarial-audit fixes for module scoping, capture, gensym bijection, and `->>` safety.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 pub fn xaf_run_audit_regression_tests() -> Val {
     let all_fold = vec![true, true, true, true, true, None];
     let dcfg_low = vec![true, "auto-mac-", 1, 15, None];
@@ -7166,8 +7222,27 @@ pub fn xaf_st_atomic_guards() -> Val {
     }
 }
 
+/// Self-test suite verifying Wave 2 Haskell-style typing parity: type aliases, explicit fn type params, and checked `(fn ...)` types.
+// !caps: (!io !fs !exec)
+pub fn xaf_run_wave2_typing_self_tests() -> Val {
+    let all = vec![true, true, true, true, None, None];
+    let all_fold = vec![true, true, true, true, true, None];
+    let dcfg_low = vec![true, "auto-mac-", 1, 15, None];
+    xaf_all_pass(xaf_st_unchanged("wave2-type-aliases-top-level", ";; Map variable names to integers.\n(type Env (map str i64))\n\n;; Parameterized table alias.\n(type (Table v) (map str v))\n", all), xaf_st_unchanged("wave2-type-aliases-skip-fold", "(defmacro mk-map (k v) `(map ,k ,v))\n(type Env (map str i64))\n(type (Table v) (map str v))\n(type Pred (fn (i64 str) bool))\n", all_fold), {
+    let s_disc = "(type T1 (map str (list i64)))\n(type T2 (map str (list i64)))\n(type T3 (map str (list i64)))\n(type T4 (map str (list i64)))\n";
+    let (ok, out, top) = xaf_discover_sources(vec![cons("w2.aln", s_disc)], dcfg_low);
+    if (al_truthy(ok) && top.is_none()) {
+        print("  [PASS] wave2-type-aliases-skip-discover");
+        true
+    } else {
+        print(concat("[FAIL] wave2-type-aliases-skip-discover:\n", out));
+        None
+    }
+}, xaf_st_unchanged("wave2-def-tparams-swap-unchanged", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n", all), xaf_st_case("wave2-def-tparams-swap-letstar", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a)\n  (let ((x (car p)))\n    (let ((y (cdr p)))\n      (cons y x))))\n", ";; Swap pair components.\n(def (swap a b) ((p (pair a b))) -> (pair b a)\n  (let* ((x (car p))\n         (y (cdr p)))\n    (cons y x)))\n", all), xaf_st_unchanged("wave2-def-local-tparams-id-unchanged", "(def- (id a) ((x a)) -> a x)\n", all), xaf_st_case("wave2-def-local-tparams-thread", "(def- (pipe-id a) ((x a)) -> a\n  (let* ((y (f1 x))\n         (z (f2 y)))\n    (f3 z)))\n", "(def- (pipe-id a) ((x a)) -> a\n  (->> x\n    f1\n    f2\n    f3))\n", all), xaf_st_case("wave2-defun-and-defun-local-tparams", "(defun (const-fn a b) ((x a) (y b)) -> a\n  (let ((r x))\n    (let ((out r))\n      out)))\n\n(defun-local (apply-fn a b) ((f (fn (a) b)) (x a)) -> b !io\n  (if (null x)\n    (funcall f x)\n    (if (pairp x)\n      (funcall f x)\n      (funcall f x))))\n", "(defun (const-fn a b) ((x a) (y b)) -> a\n  (let* ((r x)\n         (out r))\n    out))\n\n(defun-local (apply-fn a b) ((f (fn (a) b)) (x a)) -> b !io\n  (cond\n    ((null x) (funcall f x))\n    ((pairp x) (funcall f x))\n    (t (funcall f x))))\n", all), xaf_st_case("wave2-checked-fn-types-all-positions", "(type Thunk (fn () i64))\n(type Pred (fn (i64 str) bool))\n(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n\n(def run-thunk ((f (fn () i64))) -> i64\n  (let ((v (funcall f)))\n    (let ((w (+ v 1)))\n      w)))\n\n(def (make-mapper a b) ()\n  -> (fn ((list a)\n          (fn (a) b))\n       (list b))\n  (lambda ((xs (list a)) (f (fn (a) b)))\n    (let (((p (fn (i64 str) bool)) (lambda ((n i64) (s str)) (> n 0))))\n      (let ((ys (map-impl xs f)))\n        ys))))\n", "(type Thunk (fn () i64))\n(type Pred (fn (i64 str) bool))\n(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n\n(def run-thunk ((f (fn () i64))) -> i64\n  (let* ((v (funcall f))\n         (w (+ v 1)))\n    w))\n\n(def (make-mapper a b) ()\n  -> (fn ((list a)\n          (fn (a) b))\n       (list b))\n  (lambda ((xs (list a)) (f (fn (a) b)))\n    (let* (((p (fn (i64 str) bool)) (lambda ((n i64) (s str)) (> n 0)))\n           (ys (map-impl xs f)))\n      ys)))\n", all), xaf_st_case("wave2-module-types-and-generic-defs", "(module w2\n  (export Env Table swap)\n\n  ;; Environment alias.\n  (type Env (map str i64))\n\n  ;; Table alias.\n  (type (Table v) (map str v))\n\n  ;; Swap pair.\n  (def (swap a b) ((p (pair a b))) -> (pair b a)\n    (let ((x (car p)))\n      (let ((y (cdr p)))\n        (cons y x))))\n\n  ;; Internal thunk helper.\n  (defun-local (call0 a) ((f (fn () i64)) (x a)) -> i64\n    (funcall f)))\n", "(module w2\n  (export Env Table swap)\n\n  ;; Environment alias.\n  (type Env (map str i64))\n\n  ;; Table alias.\n  (type (Table v) (map str v))\n\n  ;; Swap pair.\n  (def (swap a b) ((p (pair a b))) -> (pair b a)\n    (let* ((x (car p))\n           (y (cdr p)))\n      (cons y x)))\n\n  ;; Internal thunk helper.\n  (defun-local (call0 a) ((f (fn () i64)) (x a)) -> i64\n    (funcall f)))\n", all), xaf_st_unchanged("wave2-generic-def-shadows-tier1-macro", "(import macros)\n(def (when a) ((x a)) -> a x)\n(def f (c)\n  (if c 1 nil))\n", all_fold), xaf_st_case("wave2-generic-def-registers-local-def", "(import extmod)\n(def (step a) ((x a)) -> a x)\n(def f (acc)\n  (let* ((b (step acc))\n         (c (step b)))\n    (step c)))\n", "(import extmod)\n(def (step a) ((x a)) -> a x)\n(def f (acc)\n  (->> acc\n    step\n    step\n    step))\n", all), xaf_st_unchanged("wave2-ext-import-type-blocks-letstar", "(import ext)\n(def f (a)\n  (let ((x 1) (y (type a)))\n    (let ((z 3))\n      (list x y z))))\n", all), xaf_st_unchanged("wave2-ext-import-type-blocks-if-let", "(import macros)\n(import ext)\n(def f (m k)\n  (let ((v (get m k)))\n    (if v (+ v 1) (type))))\n", all_fold), xaf_st_case("wave2-expr-type-call-formatted-and-folded", "(type Env (map str i64))\n(def type (x) (+ x 1))\n(defmacro inc-type (x) `(type (+ ,x 1)))\n(def f (x)\n  (list\n    (type (let ((a x)) (let ((b (+ a 1))) b)))\n    (type (+ x 1))))\n", "(type Env (map str i64))\n(def type (x) (+ x 1))\n(defmacro inc-type (x) `(type (+ ,x 1)))\n(def f (x)\n  (list\n    (type\n      (let* ((a x)\n             (b (+ a 1)))\n        b))\n    (inc-type x)))\n", all_fold), xaf_st_disc_roundtrip("wave2-expr-type-call-discovered", "(def type (x) (+ x 1))\n(def f (a b c d)\n  (list\n    (type (+ a 1))\n    (type (+ b 1))\n    (type (+ c 1))\n    (type (+ d 1))))\n", vec![true, "auto-mac-", 1, 15, None], 4, 1, "(defmacro auto-mac-1 (p0)"), xaf_st_case("wave2-multiline-generic-hdr-and-params", "(def (swap a\n           b) ((p (pair a b))\n               (q (pair b a))) -> (pair b a)\n  (let ((x (car p)))\n    (let ((y (cdr p)))\n      (cons y x))))\n\n(module m\n  (def (swap2 a\n              b)\n    ((p (pair a b))\n     (q (pair b a))) -> (pair b a)\n    (let ((x (car p)))\n      (let ((y (cdr p)))\n        (cons y x)))))\n", "(def (swap a\n           b)\n  ((p (pair a b))\n   (q (pair b a))) -> (pair b a)\n  (let* ((x (car p))\n         (y (cdr p)))\n    (cons y x)))\n\n(module m\n  (def (swap2 a\n              b)\n    ((p (pair a b))\n     (q (pair b a))) -> (pair b a)\n    (let* ((x (car p))\n           (y (cdr p)))\n      (cons y x))))\n", all))
+}
+
 /// Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 pub fn xaf_run_self_test() -> Val {
     let all = vec![true, true, true, true, None, None];
     let ok = xaf_all_pass(xaf_st_case("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xaf_st_case("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xaf_st_case("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xaf_st_case("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xaf_st_case("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xaf_st_case("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xaf_st_unchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xaf_st_unchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xaf_st_case("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xaf_st_unchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xaf_st_case("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xaf_st_case("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xaf_st_case("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xaf_st_unchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xaf_st_unchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xaf_st_cmt_ok("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xaf_st_cmt_ok("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xaf_st_cmt_ok("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xaf_st_cmt_ok("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xaf_st_cmt_ok("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xaf_all_pass(xaf_st_cmt_ok("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xaf_st_parse_err("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xaf_st_cmt_ok("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xaf_st_unchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xaf_st_case("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xaf_st_case("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xaf_st_case("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xaf_st_case("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xaf_st_unchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xaf_st_unchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xaf_st_case("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xaf_st_unchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xaf_st_unchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xaf_st_unchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xaf_st_unchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xaf_st_case("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xaf_st_case("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xaf_st_case("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xaf_st_case("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), (if al_truthy(xaf_st_cmt_ok("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all)) { (if al_truthy(xaf_st_parse_err("reject-unterminated-bar", "(def f () |abc)\n", all)) { xaf_st_parse_err("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all) } else { None }) } else { None }), (if al_truthy(xaf_st_case("dot-is-ordinary-unless-penultimate-in-list", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", all)) { xaf_st_cmt_ok("comment-between-dot-and-tail", "(def f () '(a . ; c\n b))\n", all) } else { None }), {
@@ -7178,9 +7253,9 @@ pub fn xaf_run_self_test() -> Val {
     let ok = ((xaf_bar_low("|X|") == "x") && ((xaf_bar_low("|nil|") == "|nil") && ((xaf_bar_low("|T|") == "t") && ((xaf_bar_low("|12|") == "|12") && ((xaf_bar_low("||") == "|") && ((xaf_bar_low("|.|") == "|.") && ((xaf_bar_low("|\\|12|") == "||12") && ((xaf_bar_low("|\\|nil|") == "||nil") && ((xaf_bar_low("|\\|.|") == "||.") && ((xaf_bar_low("|\\||") == "||") && ((xaf_bar_low("|a\\|b|") == "a|b") && (xaf_bar_low("|a\\nb|") == "a\nb"))))))))))));
     print(concat((if al_truthy(ok) { "  [PASS] " } else { "[FAIL] " }), "bar-symbol-keys"));
     ok
-}, xaf_st_case("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), (if al_truthy(xaf_st_case("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) { (if al_truthy(xaf_st_case("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) { xaf_st_case("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) } else { None }) } else { None }), (if al_truthy(xaf_st_case("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) { xaf_st_case("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) } else { None }), (if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all)) { (if al_truthy(xaf_st_case("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) { (if al_truthy(xaf_st_case("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all)) { (if al_truthy(xaf_st_case("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) { (if al_truthy(xaf_st_case("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) { xaf_st_parse_err("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }), xaf_st_atomic_guards(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests());
+}, xaf_st_case("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), (if al_truthy(xaf_st_case("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) { (if al_truthy(xaf_st_case("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) { xaf_st_case("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) } else { None }) } else { None }), (if al_truthy(xaf_st_case("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) { xaf_st_case("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) } else { None }), xaf_st_case("param-uniq-containers-no-thread", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", "(def f ((v (!vec i64)) (m (!map str i64)) (p (pvec i64))) -> (!vec i64)\n  (let* (((u (!vec i64)) (vec-set v 0 (map-get-or m \"a\" 0)))\n         (x (pvec-get-or p 0 (vec-get-or u 0 (list-head-or nil 1)))))\n    (vec-set u 0 x)))\n", all), xaf_st_case("stdlib-helpers-and-macros-exports", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n", all), (if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all)) { (if al_truthy(xaf_st_case("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) { (if al_truthy(xaf_st_case("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all)) { (if al_truthy(xaf_st_case("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) { (if al_truthy(xaf_st_case("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) { xaf_st_parse_err("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }), xaf_st_atomic_guards(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests());
     if al_truthy(ok) {
-        print("[PASS] alien-fmt self-test: 120/120 cases passed");
+        print("[PASS] alien-fmt self-test: 151/151 cases passed");
         0
     } else {
         print("[FAIL] alien-fmt self-test failed");
@@ -7190,7 +7265,7 @@ pub fn xaf_run_self_test() -> Val {
 
 /// Print formatted source to stdout without introducing an extra trailing blank line.
 // !caps: !io
-pub fn xaf_write_stdout(s: Val) -> Val {
+pub fn xaf_write_stdout(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -7203,19 +7278,19 @@ pub fn xaf_write_stdout(s: Val) -> Val {
 
 /// Check via shell test whether a path is a symlink or non-regular file so `-i` refuses to clobber it.
 // !caps: !exec
-pub fn xaf_not_regular_p(path: Val) -> Val {
+pub fn xaf_not_regular_p(path: String) -> bool {
     let ex = sys_exec(vec!["/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path], "");
     (nth(0, ex) == 0)
 }
 
 /// Return the POSIX shell script that safely writes via temp-file + chmod + atomic rename with symlink/hardlink/RO guards.
-pub fn xaf_atomic_script() -> Val {
+pub fn xaf_atomic_script() -> String {
     "PATH=/usr/bin:/bin; if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then echo \"alien-fmt: refusing to overwrite symlink or non-regular file: $1\" >&2; exit 1; fi; if [ \"$(stat -c %h -- \"$1\")\" != 1 ]; then echo \"alien-fmt: refusing to rewrite a file with multiple hard links (rename would break the link): $1\" >&2; exit 1; fi; case \"$(stat -c %A -- \"$1\")\" in ??w*) ;; *) echo \"alien-fmt: refusing to overwrite a read-only file: $1\" >&2; exit 1;; esac; d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); t=$(mktemp -- \"$d/.${b}.fmt.XXXXXX\") || exit 1; cat > \"$t\" && chmod --reference=\"$1\" -- \"$t\" && mv -fT -- \"$t\" \"$1\" || { rm -f -- \"$t\"; exit 1; }"
 }
 
 /// Atomically replace a regular file in place with formatted output via `xaf-atomic-script`.
 // !caps: (!fs !exec)
-pub fn xaf_write_atomic(path: Val, out: Val) -> Val {
+pub fn xaf_write_atomic(path: String, out: String) -> bool {
     let ex = sys_exec(vec!["/bin/sh", "-c", xaf_atomic_script(), "_", path], out);
     let rc = nth(0, ex);
     if (rc == 0) {
@@ -7226,8 +7301,8 @@ pub fn xaf_write_atomic(path: Val, out: Val) -> Val {
 }
 
 /// Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-// !caps: (!io !fs !exec !try)
-pub fn xaf_process_files(files: Val, in_place: Val, check_only: Val, flags: Val, changed_cnt: Val) -> Val {
+// !caps: (!io !fs !exec)
+pub fn xaf_process_files(files: XafStrList, in_place: Val, check_only: Val, flags: Vec<Val>, changed_cnt: i64) -> i64 {
     if files.is_none() {
         if (al_truthy(check_only) && (changed_cnt > 0)) {
             panic!("{}", concat("alien-fmt --check: ", changed_cnt.to_string(), " file(s) need formatting"));
@@ -7269,7 +7344,7 @@ pub fn xaf_process_files(files: Val, in_place: Val, check_only: Val, flags: Val,
 }
 
 /// Collect all remaining arguments after `--` as literal file paths.
-pub fn xaf_parse_cli_files(args: Val, files: Val) -> Val {
+pub fn xaf_parse_cli_files(args: XafStrList, files: XafStrList) -> XafStrList {
     if args.is_none() {
         reverse(files)
     } else {
@@ -7351,13 +7426,13 @@ pub fn xaf_parse_cli(args: Val, in_place: Val, check_only: Val, self_test: Val, 
 }
 
 /// Return the one-line CLI usage summary for `alien-fmt`.
-pub fn xaf_usage_line() -> Val {
+pub fn xaf_usage_line() -> String {
     "Usage: alien-fmt [--self-test | -i | --check] [--no-letstar] [--no-thread] [--no-cond] [--no-and] [--fold-macros | --fold-discovered] [--discover-macros | --discover-higher-order] [--discover-prefix <pfx>] [--discover-min-gain <n>] [--discover-max <n>] [--] <file.aln ...>"
 }
 
 /// Print full CLI help text describing formatting, folding, and discovery options.
 // !caps: !io
-pub fn xaf_print_help() -> Val {
+pub fn xaf_print_help() -> i64 {
     print(xaf_usage_line());
     print("  -i, --in-place   Rewrite files in place (atomic rename; refuses symlinks, non-regular files,");
     print("                   read-only files and files with more than one hard link)");
@@ -7372,8 +7447,8 @@ pub fn xaf_print_help() -> Val {
 }
 
 /// Top-level `alien-fmt` CLI entrypoint dispatching help, self-test, macro discovery, and file formatting.
-// !caps: (!io !fs !exec !try)
-pub fn xa_cli_main() -> Val {
+// !caps: (!io !fs !exec)
+pub fn xa_cli_main() -> i64 {
     let argv = sys_argv();
     let args = (if argv.is_none() { None } else { tail(argv) });
     let cfg = xaf_parse_cli(args, None, None, None, vec![true, true, true, true, None, None], vec![None, "auto-mac-", 25, 15, None], None);

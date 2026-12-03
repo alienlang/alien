@@ -1,10 +1,11 @@
-// [Alien pure view (js) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 129 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -579,7 +580,7 @@ function xaStdScanRun(s, idx, n, term) {
   }
 }
 
-/** Scans a delimited string (34) or |symbol| (124) into (next-idx . text), erroring if unterminated. */
+/** Scans a delimited string (34) or |symbol| (124) into (next-idx . text), or (nil . msg) if unterminated. */
 function xaStdScanStr(s, idx, n, acc, term) {
   const e = xaStdScanRun(s, idx, n, term);
   const acc2 = ((e > idx) ? cons(al_sub(s, idx, e), acc) : acc);
@@ -587,7 +588,7 @@ function xaStdScanStr(s, idx, n, acc, term) {
     if (((e < n) && al_equal(al_at(s, e), term))) {
       return cons((e + 1n), xaStdJoinRev(acc2));
     } else {
-      throw new Error((al_equal(term, 34n) ? "Unterminated string literal" : "Unterminated |symbol|"));
+      return cons(null, (al_equal(term, 34n) ? "Unterminated string literal" : "Unterminated |symbol|"));
     }
   } else if (al_equal(al_at(s, e), term)) {
     return cons((e + 1n), xaStdJoinRev(acc2));
@@ -603,10 +604,10 @@ function xaStdScanStrEsc(s, idx, n, acc, term) {
   return xaStdScanStr(s, (idx + 2n), n, cons(rep, acc), term);
 }
 
-/** Tail-recursive lexer emitting (kind . val) tokens: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|. */
+/** Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|. */
 function xaStdTokLoop(s, idx, n, acc) {
   if ((idx >= n)) {
-    return reverse(acc);
+    return cons(true, reverse(acc));
   } else {
     const cc = charCode(stringRef(s, idx));
     if (al_truthy(xaStdIsWs(cc))) {
@@ -652,7 +653,11 @@ function xaStdTokStr(s, idx, n, acc) {
   const res = xaStdScanStr(s, idx, n, null, 34n);
   const nidx = head(res);
   const sv = tail(res);
-  return xaStdTokLoop(s, nidx, n, cons(cons(4n, sv), acc));
+  if ((nidx === null)) {
+    return cons(null, sv);
+  } else {
+    return xaStdTokLoop(s, nidx, n, cons(cons(4n, sv), acc));
+  }
 }
 
 /** |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar. */
@@ -660,7 +665,11 @@ function xaStdTokBar(s, idx, n, acc) {
   const res = xaStdScanStr(s, idx, n, null, 124n);
   const nidx = head(res);
   const sv = tail(res);
-  return xaStdTokLoop(s, nidx, n, cons(cons(7n, sv), acc));
+  if ((nidx === null)) {
+    return cons(null, sv);
+  } else {
+    return xaStdTokLoop(s, nidx, n, cons(cons(7n, sv), acc));
+  }
 }
 
 /** Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'. */
@@ -819,21 +828,21 @@ function xaStdCloseList(ritems) {
   }
 }
 
-/** Closes a #(...) frame into a vector, rejecting dotted-pair syntax inside vector literals. */
+/** Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals. */
 function xaStdCloseVec(ritems) {
   if (al_truthy(xaStdDotPenultP(ritems))) {
-    throw new Error("Dotted pair syntax not allowed inside vector literal");
+    return cons(null, "Dotted pair syntax not allowed inside vector literal");
   } else {
-    return vec(...(xaStdFixDots(ritems, null)));
+    return cons(true, vec(...(xaStdFixDots(ritems, null))));
   }
 }
 
-/** Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction. */
+/** Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg). */
 function xaStdCloseFrame(fkind, ritems) {
   if (al_equal(fkind, 2n)) {
     return xaStdCloseVec(ritems);
   } else {
-    return xaStdCloseList(ritems);
+    return cons(true, xaStdCloseList(ritems));
   }
 }
 
@@ -846,12 +855,12 @@ function xaStdAttach(val, stk, kstk, qstk, toks) {
   return xaStdParseLoop(toks, nstk, kstk, nqstk);
 }
 
-/** Finalizes parsing at EOF, erroring on unclosed delimiters or dangling quotes and returning top-level forms. */
+/** Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms). */
 function xaStdParseEnd(stk, qstk) {
   if ((pairp(tail(stk)) || (!(head(qstk) === null)))) {
-    throw new Error("Unclosed '(' or '#(' or dangling quote");
+    return [sym("err"), "Unclosed '(' or '#(' or dangling quote"];
   } else {
-    return xaStdFixDots(head(stk), null);
+    return [sym("ok"), xaStdFixDots(head(stk), null)];
   }
 }
 
@@ -883,20 +892,24 @@ function xaStdParseLoop(toks, stk, kstk, qstk) {
   }
 }
 
-/** Closes the innermost list/vector frame on ')', erroring on unmatched ')' or dangling quote prefixes. */
+/** Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors. */
 function xaStdParseRparen(rem, stk, kstk, qstk) {
   if ((tail(stk) === null)) {
-    throw new Error("Unexpected ')'");
+    return [sym("err"), "Unexpected ')'"];
   } else if ((!(head(qstk) === null))) {
-    throw new Error("Dangling quote before ')'");
+    return [sym("err"), "Dangling quote before ')'"];
   } else {
     const closed = xaStdCloseFrame(head(kstk), head(stk));
-    return xaStdAttach(closed, tail(stk), tail(kstk), tail(qstk), rem);
+    if ((head(closed) === null)) {
+      return [sym("err"), tail(closed)];
+    } else {
+      return xaStdAttach(tail(closed), tail(stk), tail(kstk), tail(qstk), rem);
+    }
   }
 }
 
-/** Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions. */
-function xaStdParseLisp(src) {
+/** Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults. */
+function xaStdParseLispTry(src) {
   const n = al_len(src);
   const start = (((n >= 2n) && al_equal(charCode(stringRef(src, 0n)), 35n) && al_equal(charCode(stringRef(src, 1n)), 33n)) ? (() => {
   const nl = xaStdSkipComment(src, 2n, n);
@@ -906,8 +919,22 @@ function xaStdParseLisp(src) {
     return n;
   }
 })() : 0n);
-  const toks = xaStdTokLoop(src, start, n, null);
-  return xaStdParseLoop(toks, [null], [0n], [null]);
+  const tres = xaStdTokLoop(src, start, n, null);
+  if ((head(tres) === null)) {
+    return [sym("err"), tail(tres)];
+  } else {
+    return xaStdParseLoop(tail(tres), [null], [0n], [null]);
+  }
+}
+
+/** Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions. */
+function xaStdParseLisp(src) {
+  const r = xaStdParseLispTry(src);
+  if (al_eq(al_vec_ref(r, 0n), sym("ok"))) {
+    return al_vec_ref(r, 1n);
+  } else {
+    throw new Error(al_vec_ref(r, 1n));
+  }
 }
 
 /**

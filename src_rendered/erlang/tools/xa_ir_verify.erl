@@ -1,7 +1,61 @@
-% [Alien pure view (erlang) | 331 fns, 0 structs | 30 effectful]
+% [Alien pure view (erlang) | 335 fns, 0 structs | 31 effectful]
 % effects: sys-exec=5
 -module(alien_mod).
--export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/6, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms/1, xav_verify_ir_file/1, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_parse_blocks_loop/6, xav_air_check_tgt_list/6, xav_air_collect_inst_blk_refs/2, xav_air_build_cfg_loop/6, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_pack_aux/2, xav_amir_step_aux/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form/1, xav_verify_air_file/1, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_run_air_pos_loop/7, xav_run_air_suite/3, xav_run_self_test/3, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/6, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms/1, xav_verify_ir_file/1, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_parse_blocks_loop/6, xav_air_check_tgt_list/6, xav_air_collect_inst_blk_refs/2, xav_air_build_cfg_loop/6, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_pack_aux/2, xav_amir_step_aux/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form/1, xav_verify_air_file/1, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_run_air_pos_loop/7, xav_run_air_suite/3, xav_run_self_test/3, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
+
+%% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
+-type xai_str_list() :: list(string()).
+
+-type xai_int_list() :: list(integer()).
+
+-type xai_str_set() :: #{string() => boolean()}.
+
+-type xai_int_set() :: #{integer() => boolean()}.
+
+-type xai_str_int_map() :: #{string() => integer()}.
+
+-type xai_int_int_map() :: #{integer() => integer()}.
+
+-type xai_int_list_map() :: #{integer() => xai_int_list()}.
+
+-type xai_dom_map() :: #{integer() => xai_int_set()}.
+
+-type xai_str_str_map() :: #{string() => string()}.
+
+-type xai_str_pair() :: {string(), string()}.
+
+-type xai_str_pair_list() :: list(xai_str_pair()).
+
+-type xai_int_pair() :: {integer(), integer()}.
+
+-type xai_int_pair_list() :: list(xai_int_pair()).
+
+-type xai_rslots_map() :: #{integer() => any()}.
+
+-type xai_inst_map() :: #{integer() => list()}.
+
+-type xai_state_map() :: #{integer() => list()}.
+
+-type xai_cfg_map() :: #{string() => any()}.
+
+-type xai_sym_cache() :: #{string() => atom()}.
+
+-type xai_p1_state() :: list(xai_str_set()).
+
+-type xai_p1_state_map() :: #{integer() => xai_p1_state()}.
+
+-type xai_rpo_frame() :: {integer(), xai_int_list()}.
+
+-type xai_edge() :: {integer(), list()}.
+
+-type xai_edge_list() :: list(xai_edge()).
+
+-type xai_pred(A) :: fun((A) -> boolean()).
+
+-type xai_neg_checker() :: fun((any()) -> {boolean(), string()}).
+
+-type xai_neg_case_list() :: list({string(), any()}).
 
 %% Hygienic multi-value error-chain binder.
 %% Each step is:
@@ -59,15 +113,18 @@ xav_neg_framed(Name, Noalloc, FnName, Nslots, Body) ->
     (['xav-neg-case'] ++ [Name] ++ [Noalloc] ++ [[list, 0, FnName]] ++ [[list, 18, 5]] ++ [[list, 1, 5, 4]] ++ [[list, 20, Nslots]] ++ [[list, 18, 3]] ++ [[list, 18, 14]] ++ [[list, 18, 15]] ++ Body ++ [[list, 2, 15, 5, -32]] ++ [[list, 2, 14, 5, -24]] ++ [[list, 2, 3, 5, -16]] ++ [[list, 1, 4, 5]] ++ [[list, 19, 5]] ++ [[list, 21]]).
 
 %% Return a 2-value failure tuple for xav-bind-ok error-chaining.
+% -spec xav_fail2(string()) -> any().
 xav_fail2(Msg) ->
     {values, nil, Msg}.
 
 %% Return a 3-value failure tuple for xav-bind-ok error-chaining.
+% -spec xav_fail3(string()) -> any().
 xav_fail3(Msg) ->
     {values, nil, nil, Msg}.
 
 %% Write text to stdout without duplicating a trailing newline.
 % !caps: !io
+% -spec xav_write_stdout(string()) -> any().
 xav_write_stdout(S) ->
     N = al_len(S),
     case (N =:= 0) of
@@ -80,6 +137,7 @@ xav_write_stdout(S) ->
 
 %% Write text to stderr (falling back to stdout when /dev/stderr is absent).
 % !caps: (!io !fs-ro)
+% -spec xav_write_stderr(string()) -> any().
 xav_write_stderr(S) ->
     N = al_len(S),
     case (N =:= 0) of
@@ -95,11 +153,13 @@ xav_write_stderr(S) ->
 
 %% Print a formatted CLI error to stderr and return failure exit code 1.
 % !caps: (!io !fs-ro)
+% -spec xav_err(string()) -> integer().
 xav_err(Msg) ->
     xav_write_stderr(("alien-ir-verify: error: " ++ Msg ++ "\n")),
     1.
 
 %% Tail-recursively prepend reversed list elements onto a tail without stack growth.
+% -spec xav_rev_append(list(A), list(A)) -> list(A).
 xav_rev_append(Rxs, Tail) ->
     case (Rxs =:= nil orelse Rxs =:= []) of
         true -> Tail;
@@ -107,10 +167,42 @@ xav_rev_append(Rxs, Tail) ->
     end.
 
 %% Concatenate two lists in O(n) via tail-recursive reverse-append for large IR streams.
-xav_append_fast(A, B) ->
-    xav_rev_append(lists:reverse(A), B).
+% -spec xav_append_fast(list(A), list(A)) -> list(A).
+xav_append_fast(Xs, Ys) ->
+    xav_rev_append(lists:reverse(Xs), Ys).
+
+%% Return true if every element of a list satisfies a checked predicate.
+% -spec xav_list_all_p(xai_pred(A), list(A)) -> boolean().
+xav_list_all_p(Pred, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case al_truthy(Pred(al_car(Xs))) of
+            true -> xav_list_all_p(Pred, al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
+%% Return true if any element of a list satisfies a checked predicate.
+% -spec xav_list_any_p(xai_pred(A), list(A)) -> boolean().
+xav_list_any_p(Pred, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(Pred(al_car(Xs))) of
+            true -> true;
+            false -> xav_list_any_p(Pred, al_cdr(Xs))
+        end
+    end.
+
+%% Left-fold a list using a checked accumulator step function.
+% -spec xav_list_fold(fun((B, A) -> B), B, list(A)) -> B.
+xav_list_fold(F, Acc, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xav_list_fold(F, F(Acc, al_car(Xs)), al_cdr(Xs))
+    end.
 
 %% Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+% -spec xav_list_len_loop(any(), integer()) -> integer().
 xav_list_len_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -121,11 +213,13 @@ xav_list_len_loop(Xs, Acc) ->
     end.
 
 %% Return proper list length or -1 for dotted lists during strict instruction arity checks.
+% -spec xav_list_len(any()) -> integer().
 xav_list_len(Xs) ->
     xav_list_len_loop(Xs, 0).
 
 %% Compute clamped non-negative elapsed milliseconds since a sys-time-ns timestamp.
 % !caps: !io
+% -spec xav_ms_since(any()) -> integer().
 xav_ms_since(T0) ->
     Dt = (sys_time_ns() - T0),
     case (Dt < 0) of
@@ -134,10 +228,12 @@ xav_ms_since(T0) ->
     end.
 
 %% Return true if a byte is ASCII space, tab, LF, or CR.
+% -spec xav_is_ws(integer()) -> boolean().
 xav_is_ws(Cc) ->
     ((Cc =:= 32) orelse (Cc =:= 9) orelse (Cc =:= 10) orelse (Cc =:= 13)).
 
 %% Scan forward past leading ASCII whitespace and return the first non-whitespace index.
+% -spec xav_trim_left(string(), integer(), integer()) -> integer().
 xav_trim_left(S, I, N) ->
     case (I >= N) of
         true -> N;
@@ -148,6 +244,7 @@ xav_trim_left(S, I, N) ->
     end.
 
 %% Scan backward past trailing ASCII whitespace and return the trimmed end index.
+% -spec xav_trim_right(string(), integer(), integer()) -> integer().
 xav_trim_right(S, End, Lo) ->
     case (End =< Lo) of
         true -> Lo;
@@ -158,6 +255,7 @@ xav_trim_right(S, End, Lo) ->
     end.
 
 %% Strip leading and trailing ASCII whitespace from a string.
+% -spec xav_trim(string()) -> string().
 xav_trim(S) ->
     N = al_len(S),
     Lo = xav_trim_left(S, 0, N),
@@ -168,6 +266,7 @@ xav_trim(S) ->
     end.
 
 %% Tail-recursively trim trailing CR/LF bytes from command output.
+% -spec xav_rstrip_nl_loop(string(), integer()) -> string().
 xav_rstrip_nl_loop(S, End) ->
     case (End =< 0) of
         true -> "";
@@ -180,10 +279,12 @@ xav_rstrip_nl_loop(S, End) ->
     end.
 
 %% Strip trailing CR/LF characters from a string.
+% -spec xav_rstrip_nl(string()) -> string().
 xav_rstrip_nl(S) ->
     xav_rstrip_nl_loop(S, al_len(S)).
 
 %% Cap diagnostic stdout/stderr snippets to a maximum byte length.
+% -spec xav_trunc(string(), integer()) -> string().
 xav_trunc(S, Maxn) ->
     case (al_len(S) =< Maxn) of
         true -> S;
@@ -191,6 +292,7 @@ xav_trunc(S, Maxn) ->
     end.
 
 %% Byte-by-byte equality loop backing prefix and suffix predicates.
+% -spec xav_match_at_loop(string(), integer(), string(), integer(), integer()) -> boolean().
 xav_match_at_loop(Hay, Pos, Needle, J, Nlen) ->
     case (J >= Nlen) of
         true -> true;
@@ -201,6 +303,7 @@ xav_match_at_loop(Hay, Pos, Needle, J, Nlen) ->
     end.
 
 %% Return true if string starts with the given literal prefix.
+% -spec xav_str_starts_with_p(string(), string()) -> boolean().
 xav_str_starts_with_p(S, Pfx) ->
     Slen = al_len(S),
     Plen = al_len(Pfx),
@@ -210,6 +313,7 @@ xav_str_starts_with_p(S, Pfx) ->
     end.
 
 %% Return true if string ends with the given literal suffix.
+% -spec xav_str_ends_with_p(string(), string()) -> boolean().
 xav_str_ends_with_p(S, Sfx) ->
     Slen = al_len(S),
     Xlen = al_len(Sfx),
@@ -219,10 +323,12 @@ xav_str_ends_with_p(S, Sfx) ->
     end.
 
 %% Return true if haystack contains the literal substring.
+% -spec xav_str_contains_p(string(), string()) -> boolean().
 xav_str_contains_p(Hay, Needle) ->
     (string_find(Hay, Needle, 0) >= 0).
 
 %% Verify that every byte in a string slice is an ASCII decimal digit (0-9).
+% -spec xav_all_digits_p(string(), integer(), integer()) -> boolean().
 xav_all_digits_p(S, I, End) ->
     case (I >= End) of
         true -> true;
@@ -235,10 +341,12 @@ xav_all_digits_p(S, I, End) ->
     end.
 
 %% Return true if a byte is an ASCII hexadecimal digit.
+% -spec xav_is_hex_char_p(integer()) -> boolean().
 xav_is_hex_char_p(Cc) ->
     (((Cc >= 48) andalso (Cc =< 57)) orelse ((Cc >= 97) andalso (Cc =< 102)) orelse ((Cc >= 65) andalso (Cc =< 70))).
 
 %% Tail-recursive hex-character check over a string range.
+% -spec xav_all_hex_loop(string(), integer(), integer()) -> boolean().
 xav_all_hex_loop(S, I, End) ->
     case (I >= End) of
         true -> true;
@@ -249,6 +357,7 @@ xav_all_hex_loop(S, I, End) ->
     end.
 
 %% Return true if a non-empty string consists solely of hexadecimal digits.
+% -spec xav_all_hex_p(string()) -> boolean().
 xav_all_hex_p(S) ->
     N = al_len(S),
     case (N =:= 0) of
@@ -257,6 +366,7 @@ xav_all_hex_p(S) ->
     end.
 
 %% Accumulate an unsigned decimal integer from ASCII digits, returning nil on invalid bytes.
+% -spec xav_parse_uint_loop(string(), integer(), integer(), any()) -> any().
 xav_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -269,6 +379,7 @@ xav_parse_uint_loop(S, I, N, Acc) ->
     end.
 
 %% Parse a non-empty unsigned decimal digit string, or return nil if malformed.
+% -spec xav_parse_uint(string()) -> any().
 xav_parse_uint(S) ->
     N = al_len(S),
     case (N =:= 0) of
@@ -277,6 +388,7 @@ xav_parse_uint(S) ->
     end.
 
 %% Decode a single ASCII hex digit byte to 0..15, or -1 if invalid.
+% -spec xav_hex_val(integer()) -> integer().
 xav_hex_val(Cc) ->
     case ((Cc >= 48) andalso (Cc =< 57)) of
         true -> al_wrap((Cc - 48));
@@ -290,6 +402,7 @@ xav_hex_val(Cc) ->
     end.
 
 %% Accumulate an unsigned hexadecimal integer from ASCII bytes, returning nil on invalid bytes.
+% -spec xav_parse_hex_loop(string(), integer(), integer(), any()) -> any().
 xav_parse_hex_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -302,6 +415,7 @@ xav_parse_hex_loop(S, I, N, Acc) ->
     end.
 
 %% Parse an optional-0x hexadecimal string (used for objdump addresses and immediates).
+% -spec xav_parse_hex(string()) -> any().
 xav_parse_hex(S) ->
     S1 = case al_truthy(xav_str_starts_with_p(S, "0x")) of
         true -> al_sub(S, 2, al_len(S));
@@ -314,6 +428,7 @@ xav_parse_hex(S) ->
     end.
 
 %% Join a directory path and filename with a single slash separator.
+% -spec xav_path_join(string(), string()) -> string().
 xav_path_join(Dir, Name) ->
     N = al_len(Dir),
     case (N =:= 0) of
@@ -326,17 +441,20 @@ xav_path_join(Dir, Name) ->
 
 %% Return true if a filesystem path exists according to sys-stat.
 % !caps: !fs-ro
+% -spec xav_file_exists_p(string()) -> boolean().
 xav_file_exists_p(Path) ->
     (not al_null(sys_stat(Path))).
 
 %% Return true if path is an existing non-directory file with any execute bit set.
 % !caps: !fs-ro
+% -spec xav_executable_p(string()) -> boolean().
 xav_executable_p(Path) ->
     St = sys_stat(Path),
     ((not (St =:= nil orelse St =:= [])) andalso (not al_truthy(al_nth(3, St))) andalso (not ((al_nth(2, St) band 73) =:= 0))).
 
 %% Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 % !caps: (!fs-ro !exec)
+% -spec xav_resolve_tool(string()) -> any().
 xav_resolve_tool(Name) ->
     case al_truthy(xav_executable_p(("/usr/bin/" ++ Name))) of
         true -> ("/usr/bin/" ++ Name);
@@ -360,6 +478,7 @@ xav_resolve_tool(Name) ->
 
 %% Create a umask-077 private scratch directory for temporary IR, ELF, and GAS artifacts.
 % !caps: !exec
+% -spec xav_mktemp_dir() -> {boolean(), string()}.
 xav_mktemp_dir() ->
     Ex = sys_exec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_irv.XXXXXXXX\""], ""),
     Rc = al_nth(0, Ex),
@@ -379,6 +498,7 @@ xav_rm_rf(Td) ->
 
 %% Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
 % !caps: !exec
+% -spec xav_run_cmd(xai_str_list(), string()) -> any().
 xav_run_cmd(Argv, Label) ->
     Res = sys_exec(Argv, ""),
     Rc = al_nth(0, Res),
@@ -393,6 +513,7 @@ xav_run_cmd(Argv, Label) ->
     end.
 
 %% Tail-recursively split a buffer on LF bytes using bytes-find-byte.
+% -spec xav_split_lines_loop(string(), integer(), integer(), xai_str_list()) -> xai_str_list().
 xav_split_lines_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> lists:reverse(Acc);
@@ -405,22 +526,25 @@ xav_split_lines_loop(S, I, N, Acc) ->
     end.
 
 %% Split subprocess output into a list of newline-delimited lines.
+% -spec xav_split_lines(string()) -> xai_str_list().
 xav_split_lines(S) ->
     xav_split_lines_loop(S, 0, al_len(S), nil).
 
 %% Insert keys from a source map into a destination map when not already present.
+% -spec xav_map_union_keys(list(K), #{K => V}, #{K => V}) -> #{K => V}.
 xav_map_union_keys(Ks, Src, Dst) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Dst;
         false ->
-            K = al_car(Ks),
-            xav_map_union_keys(al_cdr(Ks), Src, case maps:is_key(K, Dst) of
+            Key = al_car(Ks),
+            xav_map_union_keys(al_cdr(Ks), Src, case maps:is_key(Key, Dst) of
     true -> Dst;
-    false -> al_put(Dst, K, maps:get(K, Src, nil))
+    false -> al_put(Dst, Key, maps:get(Key, Src, nil))
 end)
     end.
 
 %% Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
+% -spec xav_map_union(#{K => V}, #{K => V}) -> #{K => V}.
 xav_map_union(A, B) ->
     case (al_len(A) =:= 0) of
         true -> B;
@@ -434,6 +558,7 @@ xav_map_union(A, B) ->
     end.
 
 %% Check that every key in a list exists in the comparison map.
+% -spec xav_map_keys_eq_loop(list(K), #{K => V}) -> boolean().
 xav_map_keys_eq_loop(Ks, B) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
@@ -444,6 +569,7 @@ xav_map_keys_eq_loop(Ks, B) ->
     end.
 
 %% Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
+% -spec xav_set_eq_p(#{K => V}, #{K => V}) -> boolean().
 xav_set_eq_p(A, B) ->
     La = al_len(A),
     Lb = al_len(B),
@@ -471,6 +597,8 @@ xav_rslots_merge_val(Va, Vb) ->
         end
     end.
 
+%% Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
+% -spec xav_rslots_merge_keys(xai_int_list(), xai_rslots_map(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_merge_keys(Ks, A, B, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -483,6 +611,8 @@ xav_rslots_merge_keys(Ks, A, B, Acc) ->
 end)
     end.
 
+%% Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+% -spec xav_rslots_merge(xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_merge(A, B) ->
     case (al_len(A) =:= 0) of
         true -> xav_rslots_merge_keys(maps:keys(B), A, B, #{});
@@ -492,6 +622,8 @@ xav_rslots_merge(A, B) ->
         end
     end.
 
+%% Compare rslots lattice tags for every offset key in `ks` across two maps.
+% -spec xav_rslots_eq_loop(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> boolean().
 xav_rslots_eq_loop(Ks, A, B) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
@@ -501,6 +633,8 @@ xav_rslots_eq_loop(Ks, A, B) ->
         end
     end.
 
+%% Test exact equality of two raw-slot taint maps for fixed-point convergence.
+% -spec xav_rslots_eq_p(xai_rslots_map(), xai_rslots_map()) -> boolean().
 xav_rslots_eq_p(A, B) ->
     La = al_len(A),
     Lb = al_len(B),
@@ -512,15 +646,23 @@ xav_rslots_eq_p(A, B) ->
         end
     end.
 
+%% Test whether GPR `r` is marked non-fixnum-tagged in the 16-bit `nfx` mask.
+% -spec xav_nfx_p(integer(), integer()) -> boolean().
 xav_nfx_p(Nfx, R) ->
     (not ((Nfx band xav_bit(R)) =:= 0)).
 
+%% Set GPR `r`'s non-fixnum bit in the 16-bit `nfx` mask.
+% -spec xav_nfx_set(integer(), integer()) -> integer().
 xav_nfx_set(Nfx, R) ->
     (Nfx bor xav_bit(R)).
 
+%% Clear GPR `r`'s non-fixnum bit in the 16-bit `nfx` mask.
+% -spec xav_nfx_clr(integer(), integer()) -> integer().
 xav_nfx_clr(Nfx, R) ->
     (Nfx band ((xav_bit(R) bxor 65535) band 65535)).
 
+%% Set or clear GPR `r`'s non-fixnum bit in `nfx` according to `flag`.
+% -spec xav_nfx_put(integer(), integer(), any()) -> integer().
 xav_nfx_put(Nfx, R, Flag) ->
     case al_truthy(Flag) of
         true -> xav_nfx_set(Nfx, R);
@@ -528,6 +670,7 @@ xav_nfx_put(Nfx, R, Flag) ->
     end.
 
 %% Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
+% -spec xav_collect_code_lbls_insts(list(), xai_str_set()) -> xai_str_set().
 xav_collect_code_lbls_insts(Insts, M) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> M;
@@ -539,12 +682,16 @@ xav_collect_code_lbls_insts(Insts, M) ->
 end)
     end.
 
+%% Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
+% -spec xav_collect_code_lbls_fns(list(), xai_str_set()) -> xai_str_set().
 xav_collect_code_lbls_fns(Fns, M) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> M;
         false -> xav_collect_code_lbls_fns(al_cdr(Fns), xav_collect_code_lbls_insts(al_cdr(al_car(Fns)), M))
     end.
 
+%% Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
+% -spec xav_amir_collect_code_lbls(list(), xai_str_set()) -> xai_str_set().
 xav_amir_collect_code_lbls(Fents, M) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> M;
@@ -562,6 +709,7 @@ xav_amir_collect_code_lbls(Fents, M) ->
     end.
 
 %% Advance past SSE2-scanned whitespace and semicolon line comments in S-expression input.
+% -spec xav_skip_ws(string(), integer(), integer()) -> integer().
 xav_skip_ws(S, Idx, N) ->
     P = bytes_skip_ws(S, Idx),
     case (P >= N) of
@@ -577,6 +725,7 @@ xav_skip_ws(S, Idx, N) ->
     end.
 
 %% Translate a backslash-escaped character inside an S-expression string literal.
+% -spec xav_unesc_char(integer(), string(), integer()) -> string().
 xav_unesc_char(Ncc, S, Idx1) ->
     case Ncc of
         110 -> "\n";
@@ -588,6 +737,7 @@ xav_unesc_char(Ncc, S, Idx1) ->
     end.
 
 %% Slow-path string literal scanner handling backslash escapes via chunked byte slices.
+% -spec xav_scan_str_esc(string(), integer(), integer(), integer(), xai_str_list()) -> any().
 xav_scan_str_esc(S, Idx, N, SegStart, Acc) ->
     case (Idx >= N) of
         true -> [nil | "unterminated string literal"];
@@ -614,6 +764,7 @@ xav_scan_str_esc(S, Idx, N, SegStart, Acc) ->
     end.
 
 %% Find the first backslash before a closing quote to choose fast-slice vs escape scanning.
+% -spec xav_find_bs_before(string(), integer(), integer()) -> integer().
 xav_find_bs_before(S, Idx, End) ->
     case (Idx >= End) of
         true -> -1;
@@ -624,6 +775,7 @@ xav_find_bs_before(S, Idx, End) ->
     end.
 
 %% Scan a double-quoted string literal, slicing directly when no escapes are present.
+% -spec xav_scan_str_fast(string(), integer(), integer()) -> any().
 xav_scan_str_fast(S, Start, N) ->
     Q = bytes_find_byte(S, Start, 34),
     case (Q < 0) of
@@ -637,6 +789,7 @@ xav_scan_str_fast(S, Start, N) ->
     end.
 
 %% Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
+% -spec xav_scan_fixnum(string(), integer(), integer(), integer()) -> any().
 xav_scan_fixnum(S, Idx, End, Acc) ->
     case (Idx >= End) of
         true -> Acc;
@@ -649,6 +802,7 @@ xav_scan_fixnum(S, Idx, End, Acc) ->
     end.
 
 %% Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
+% -spec xav_intern_sym(string(), integer(), integer(), xai_sym_cache()) -> any().
 xav_intern_sym(S, Idx, End, Symtab) ->
     Sl = al_sub(S, Idx, End),
     Hit = maps:get(Sl, Symtab, nil),
@@ -661,6 +815,7 @@ xav_intern_sym(S, Idx, End, Symtab) ->
     end.
 
 %% Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
+% -spec xav_parse_atom_slice(string(), integer(), integer(), xai_sym_cache()) -> any().
 xav_parse_atom_slice(S, Idx, End, Symtab) ->
     Nlen = al_wrap((End - Idx)),
     C0 = al_at(S, Idx),
@@ -708,6 +863,7 @@ end)) of
     end.
 
 %% Wrap a parsed S-expression in the pending count of (quote ...) forms.
+% -spec xav_wrap_quotes(any(), integer()) -> any().
 xav_wrap_quotes(Val, Cnt) ->
     case (Cnt =< 0) of
         true -> Val;
@@ -715,6 +871,7 @@ xav_wrap_quotes(Val, Cnt) ->
     end.
 
 %% Iterative explicit-stack S-expression parser for dumped IR files without recursion-depth limits.
+% -spec xav_parse_loop(string(), integer(), integer(), list(list()), xai_int_list(), xai_sym_cache()) -> any().
 xav_parse_loop(S, Idx, N, Stk, Qstk, Symtab) ->
     I = xav_skip_ws(S, Idx, N),
     case (I >= N) of
@@ -781,6 +938,7 @@ xav_parse_loop(S, Idx, N, Stk, Qstk, Symtab) ->
     end.
 
 %% Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+% -spec xav_skip_shebang(string(), integer()) -> integer().
 xav_skip_shebang(S, N) ->
     case ((N >= 2) andalso (al_at(S, 0) =:= 35) andalso (al_at(S, 1) =:= 33)) of
         true ->
@@ -793,11 +951,13 @@ xav_skip_shebang(S, N) ->
     end.
 
 %% Parse an IR dump source string into a list of S-expression forms or an error pair.
+% -spec xav_parse_sexps(string()) -> {boolean(), any()}.
 xav_parse_sexps(Src) ->
     N = al_len(Src),
     xav_parse_loop(Src, xav_skip_shebang(Src, N), N, [nil], [0], #{}).
 
 %% Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
+% -spec xav_reg_name(integer()) -> string().
 xav_reg_name(R) ->
     case R of
         0 -> "rax";
@@ -827,6 +987,7 @@ xav_lbl_key(Lbl) ->
     end.
 
 %% Validate that a conditional jump/cmov mnemonic suffix is one of the 14 supported x86-64 codes.
+% -spec xav_valid_cc_p(any()) -> boolean().
 xav_valid_cc_p(Cc) ->
     case (not is_list(Cc)) of
         true -> nil;
@@ -835,48 +996,50 @@ xav_valid_cc_p(Cc) ->
 
 %% Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
 %% NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!)
+% -spec xav_trap_label_p(any()) -> boolean().
 xav_trap_label_p(Lbl) ->
     case (not is_list(Lbl)) of
         true -> nil;
         false -> case xav_str_starts_with_p(Lbl, "rt_err_") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xav_str_starts_with_p(Lbl, "rt_sb_unwind") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> ((Lbl =:= "rt_fatal") orelse (Lbl =:= "rt_b_error") orelse (Lbl =:= "rt_b_error_sb") orelse (Lbl =:= "rt_prim_oob") orelse (Lbl =:= "rt_bytes_notstr") orelse (Lbl =:= "rt_io_err") orelse (Lbl =:= "rt_bad_ret") orelse (Lbl =:= "rt_unwind_return") orelse (Lbl =:= "rt_cap_err") orelse (Lbl =:= "rt_contract_err") orelse (Lbl =:= "rt_fx_ovf") orelse (Lbl =:= "rt_div_zero") orelse (Lbl =:= "rt_oom") orelse (Lbl =:= "rt_gc_oom") orelse (Lbl =:= "rt_oob_err") orelse (Lbl =:= "rt_type_err") orelse (Lbl =:= "rt_sandbox_fuel_err") orelse (Lbl =:= "rt_sandbox_mem_err") orelse (Lbl =:= "rt_sandbox_stack_err") orelse (Lbl =:= "rt_sb_stack_err") orelse (Lbl =:= "rt_sb_cap_err") orelse (Lbl =:= "rt_sb_bad_lim") orelse (Lbl =:= "rt_sb_bad_arity") orelse (Lbl =:= "rt_sb_fn_notstr") orelse (Lbl =:= "rt_sb_nested_err") orelse (Lbl =:= "rt_sb_nested_sb_err") orelse (Lbl =:= "rt_sb_nested_try_err") orelse (Lbl =:= "rt_sb_do_longjmp")) end end
     end.
 
-%% Populate a HAMT membership set from a list of runtime symbol names.
+%% Populate a HAMT membership set from a list of keys via checked higher-order fold.
+% -spec xav_build_set_loop(list(K), #{K => boolean()}) -> #{K => boolean()}.
 xav_build_set_loop(Xs, M) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> M;
-        false -> xav_build_set_loop(al_cdr(Xs), al_put(M, al_car(Xs), true))
-    end.
+    xav_list_fold(fun(Acc, X) -> al_put(Acc, X, true) end, M, Xs).
 
-%% Map a list of runtime helper names to a shared register-clobber bitmask.
+%% Map a list of keys to a shared value via checked higher-order fold.
+% -spec xav_build_mask_map_loop(list(K), V, #{K => V}) -> #{K => V}.
 xav_build_mask_map_loop(Xs, Mask, M) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> M;
-        false -> xav_build_mask_map_loop(al_cdr(Xs), Mask, al_put(M, al_car(Xs), Mask))
-    end.
+    xav_list_fold(fun(Acc, X) -> al_put(Acc, X, Mask) end, M, Xs).
 
 %% Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
+% -spec xav_rt_strict_noalloc_set() -> xai_str_set().
 xav_rt_strict_noalloc_set() ->
     xav_build_set_loop(["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i64_vec_ref", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap"], #{}).
 
 %% Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
+% -spec xav_rt_rax_only_set() -> xai_str_set().
 xav_rt_rax_only_set() ->
     xav_build_set_loop(["rt_b_car", "rt_b_cdr", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_string_length", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_char_code", "rt_sandbox_tick", "rt_sb_chk_cap"], #{}).
 
 %% rt_* helpers proven to clobber only (rax, rcx, rdx, rsi) and preserve r8..r11 + XMM0..15
 %% (rt_cmp / rt_cmp_i: the O1 branch codegen keeps chained-compare operands in r8..r11 across the call; the integer,
 %% BigInt and dynamic boxed-f64 slow paths touch only rax/rcx/rdx and the f64 wrappers save and restore the rest.)
+% -spec xav_rt_cca_preserve_set() -> xai_str_set().
 xav_rt_cca_preserve_set() ->
     xav_build_set_loop(["rt_b_char_code_at", "rt_b_string_ref", "rt_cmp", "rt_cmp_i"], #{}).
 
 %% Audited allowlist of rt_* helpers proven XMM-preserving (xmm_clob == 0 across all returning
 %% paths in src/xa_rt_*.aln). Any rt_* helper NOT listed here or in xav-rt-xmm-partial-map
 %% fails closed and clobbers ALL xmm0..15 (65535)!
+% -spec xav_rt_xmm_preserve_set() -> xai_str_set().
 xav_rt_xmm_preserve_set() ->
     xav_build_set_loop(["rt_alloc", "rt_gc", "rt_alloc_cell", "rt_alloc_clo", "rt_cons_slow", "rt_f64_box_slow", "rt_f64_xmm0_to_int", "rt_rem_slot", "rt_cell_set", "rt_val_to_i64", "rt_i64_to_val", "rt_intern_buf", "rt_cstr_to_num", "rt_slice_chk", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_eq", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_cons", "rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_list", "rt_b_append", "rt_b_reverse", "rt_fbip_reverse", "rt_b_nth", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_len", "rt_b_length", "rt_b_elt", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_vec", "rt_b_vec_ref", "rt_b_vec_set", "rt_fbip_vec_set", "rt_b_i64_vec_make", "rt_b_i64_vec_from_list", "rt_b_i64_vec_ref", "rt_b_i64_vec_set", "rt_fbip_i64_vec_set", "rt_b_i64_vec_sum", "rt_b_i32_vec_make", "rt_b_i32_vec_from_list", "rt_b_i32_vec_ref", "rt_b_i32_vec_set", "rt_fbip_i32_vec_set", "rt_b_i32_vec_sum", "rt_b_u8_vec_make", "rt_b_u8_vec_from_list", "rt_b_u8_vec_ref", "rt_b_u8_vec_set", "rt_fbip_u8_vec_set", "rt_b_u8_vec_sum", "rt_b_f64_vec_ref", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_string_append", "rt_str_append2", "rt_b_string_downcase", "rt_b_string_join", "rt_b_string_eq_at", "rt_b_string_find", "rt_str_range_eq", "rt_b_substring", "rt_b_sub", "rt_b_slice", "rt_b_slice_eq", "rt_b_slice_ref", "rt_b_slice_to_string", "rt_b_slice_to_symbol", "rt_str_range_to_str", "rt_str_range_to_sym", "rt_b_string_to_number", "rt_b_number_to_string", "rt_b_string_to_symbol", "rt_b_symbol_to_string", "rt_b_sym", "rt_b_bytes_byte", "rt_b_bytes_concat", "rt_b_bytes_scan_atom", "rt_b_bytes_u32", "rt_b_bytes_u32_at", "rt_b_bytes_u64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at", "rt_b_bytes_patch_u32", "rt_b_bytes_write_file", "rt_b_make_map", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_read_file", "rt_b_read_line", "rt_b_write_file", "rt_b_append_file", "rt_b_write_elf_raw", "rt_b_mmap_file", "rt_b_sys_argv", "rt_b_cli_args", "rt_b_sys_mkdir", "rt_b_sys_readdir", "rt_b_sys_rename", "rt_b_sys_stat", "rt_b_sys_lstat", "rt_b_sys_readlink", "rt_b_sys_getcwd", "rt_b_sys_time_ns", "rt_b_sys_unlink", "rt_b_self", "rt_b_send", "rt_b_make_pid", "rt_b_monitor", "rt_b_node_listen", "rt_b_unix_accept", "rt_b_unix_close", "rt_b_unix_connect", "rt_b_unix_listen", "rt_b_unix_read_line", "rt_b_unix_read_line_bounded", "rt_b_unix_write", "rt_b_unix_write_bounded", "rt_b_proc_spawn", "rt_b_proc_write", "rt_b_proc_read_line", "rt_b_proc_wait"], #{}).
 
 %% Audited partial XMM clobber masks for rt_* helpers that touch a bounded subset of XMM/YMMs
 %% (verified via fixed-point CFG audit of src/xa_rt_*.aln; axpy clobbers xmm0..8 = 511!)
+% -spec xav_rt_xmm_partial_map() -> xai_str_int_map().
 xav_rt_xmm_partial_map() ->
     M0 = #{},
     M1 = xav_build_mask_map_loop(["rt_equal_bool", "rt_b_equal", "rt_b_assoc", "rt_b_member", "rt_b_bytes_find_byte", "rt_b_u8_vec_find", "rt_b_map_get", "rt_b_map_get_raw", "rt_b_map_has", "rt_b_map_has_raw", "rt_b_map_put", "rt_b_map_del", "rt_b_map_merge", "rt_b_map_from_pairs", "rt_fbip_map_put", "rt_b_recv", "rt_b_recv_timeout"], 3, M0),
@@ -889,10 +1052,12 @@ xav_rt_xmm_partial_map() ->
     xav_build_mask_map_loop(["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 2047, M7).
 
 %% Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
+% -spec xav_make_rt_tables() -> list().
 xav_make_rt_tables() ->
     [xav_rt_strict_noalloc_set(), xav_rt_rax_only_set(), xav_rt_cca_preserve_set(), xav_rt_xmm_preserve_set(), xav_rt_xmm_partial_map()].
 
 %% Convert a register index 0..15 into its single-bit 16-bit mask.
+% -spec xav_bit(integer()) -> integer().
 xav_bit(R) ->
     al_wrap((1 bsl R)).
 
@@ -904,6 +1069,7 @@ xav_norm_callee_fn(Lbl) ->
     end.
 
 %% Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
+% -spec xav_call_clobber_masks(any(), list(), xai_str_int_map()) -> any().
 xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
     RaxOnly = al_nth(1, RtTbls),
     CcaSet = al_nth(2, RtTbls),
@@ -912,12 +1078,7 @@ xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
     case ((Lbl =:= nil orelse Lbl =:= []) orelse (Lbl =:= "rt_call_clo") orelse (Lbl =:= "rt_b_apply") orelse (not al_truthy(xav_str_starts_with_p(Lbl, "rt_")))) of
         true -> IsF64abi = case is_list(Lbl) of true -> xav_str_ends_with_p(Lbl, "$f64"); false -> nil end,
         Mvn = case ((not (Lbl =:= nil orelse Lbl =:= [])) andalso (not al_truthy(xav_str_starts_with_p(Lbl, "rt_")))) of
-            true ->
-                Hit = maps:get(xav_norm_callee_fn(Lbl), FnMvMin, nil),
-                case (Hit =:= nil orelse Hit =:= []) of
-                    true -> 1;
-                    false -> Hit
-                end;
+            true -> al_map_get_or(FnMvMin, xav_norm_callee_fn(Lbl), 1);
             false -> 1
         end,
         Gclr = case (Mvn >= 4) of
@@ -954,22 +1115,27 @@ xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
     end.
 
 %% Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
+% -spec xav_reg_ok_p(any()) -> boolean().
 xav_reg_ok_p(X) ->
     (is_number(X) andalso (X >= 0) andalso (X =< 15)).
 
 %% Check that a displacement or immediate fits in a signed 32-bit integer.
+% -spec xav_i32_ok_p(any()) -> boolean().
 xav_i32_ok_p(X) ->
     (is_number(X) andalso (X >= -2147483648) andalso (X =< 2147483647)).
 
 %% Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
+% -spec xav_i64_ok_p(any()) -> boolean().
 xav_i64_ok_p(X) ->
     (is_number(X) andalso (X >= -9223372036854775808) andalso (X =< 18446744073709551615)).
 
 %% Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
+% -spec xav_lbl_operand_ok_p(any()) -> boolean().
 xav_lbl_operand_ok_p(X) ->
     ((is_list(X) andalso (al_len(X) > 0)) orelse is_number(X)).
 
 %% Analysis 1: validate opcode range 0..139, arity, register/immediate bounds, SIB rsp-index ban, and label targets.
+% -spec xav_check_inst_bounds(any(), string(), integer(), #{string() => V}, xai_str_set()) -> any().
 xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": instruction is not a list");
@@ -1126,6 +1292,7 @@ xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
     end.
 
 %% Recognize param-type-guard sublabel "<fn>_tg<digits>"
+% -spec xav_is_tg_sublabel_p(string()) -> boolean().
 xav_is_tg_sublabel_p(Lbl) ->
     Pos = string_find(Lbl, "_tg", 0),
     case (Pos < 0) of
@@ -1137,6 +1304,7 @@ xav_is_tg_sublabel_p(Lbl) ->
     end.
 
 %% Top-level function boundary label (keeps ONLY cur-fn's own $u, _body, _ret, and _tgN inside owning fn!)
+% -spec xav_fn_start_label_p(any(), any()) -> boolean().
 xav_fn_start_label_p(Lbl, CurFn) ->
     case (not is_list(Lbl)) of
         true -> nil;
@@ -1147,6 +1315,7 @@ xav_fn_start_label_p(Lbl, CurFn) ->
     end.
 
 %% Collect local label definitions in an instruction stream into a map
+% -spec xav_collect_labels_loop(list(), xai_str_set()) -> xai_str_set().
 xav_collect_labels_loop(Insts, M) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> M;
@@ -1160,6 +1329,7 @@ xav_collect_labels_loop(Insts, M) ->
 
 %% Collect ONLY valid callable function entry labels (top-level fn name + optional "$u" entry)
 %% Check whether a function's instruction list defines a specific label key (e.g. its $u entry).
+% -spec xav_fn_has_lbl_loop(list(), string()) -> boolean().
 xav_fn_has_lbl_loop(Insts, Key) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
@@ -1172,6 +1342,7 @@ xav_fn_has_lbl_loop(Insts, Key) ->
     end.
 
 %% Record every callable function entry label and its optional $u unchecked entry in a lookup map.
+% -spec xav_collect_fn_entries_loop(list(), xai_str_set()) -> xai_str_set().
 xav_collect_fn_entries_loop(Fns, M) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> M;
@@ -1189,6 +1360,7 @@ xav_collect_fn_entries_loop(Fns, M) ->
     end.
 
 %% Split instruction stream into list of (cons fn-name fn-insts)
+% -spec xav_split_fns_loop(list(), any(), list(), list()) -> list().
 xav_split_fns_loop(Insts, CurFn, CurAcc, Out) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true ->
@@ -1217,10 +1389,12 @@ xav_split_fns_loop(Insts, CurFn, CurAcc, Out) ->
     end.
 
 %% Partition a flat IR instruction stream into per-function (name . insts) entries.
+% -spec xav_split_fns(list()) -> list().
 xav_split_fns(Insts) ->
     xav_split_fns_loop(Insts, nil, nil, nil).
 
 %% Pure alias trampoline: only labels / align + single unconditional jmp to an EXTERNAL fn entry or rt_*
+% -spec xav_alias_target_loop(list(), xai_str_int_map(), xai_str_set(), any()) -> any().
 xav_alias_target_loop(Insts, LocalLbls, FnEntries, SeenJmp) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true ->
@@ -1246,6 +1420,7 @@ xav_alias_target_loop(Insts, LocalLbls, FnEntries, SeenJmp) ->
     end.
 
 %% Pre-pass for H2: compute guaranteed minimum MV return count (1..4) per function
+% -spec xav_scan_fn_mv_loop(list(), xai_str_set(), any(), any(), integer(), xai_str_list(), boolean()) -> {integer(), xai_str_list()}.
 xav_scan_fn_mv_loop(Insts, LocalLbls, Prev2, Prev1, MinRet, TailCals, Dead) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> [MinRet | TailCals];
@@ -1309,6 +1484,7 @@ end, TailCals, true);
     end.
 
 %% Seed per-function minimum MV return counts and tail-call edges for the H2 MV fixed-point pass.
+% -spec xav_seed_mv_info_loop(list(), #{string() => {integer(), xai_str_list()}}, xai_str_int_map(), xai_str_list()) -> list().
 xav_seed_mv_info_loop(Fns, Info, Cur, Names) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> [Info, Cur, lists:reverse(Names)];
@@ -1332,15 +1508,12 @@ xav_seed_mv_info_loop(Fns, Info, Cur, Names) ->
     end.
 
 %% Lower a function's guaranteed MV return count by the minimum across all of its tail callees.
+% -spec xav_min_tail_mv_loop(xai_str_list(), xai_str_int_map(), integer()) -> integer().
 xav_min_tail_mv_loop(Tcs, Cur, Acc) ->
     case (Tcs =:= nil orelse Tcs =:= []) of
         true -> Acc;
         false ->
-            H = maps:get(al_car(Tcs), Cur, nil),
-            Tv = case (H =:= nil orelse H =:= []) of
-                true -> 1;
-                false -> H
-            end,
+            Tv = al_map_get_or(Cur, al_car(Tcs), 1),
             Acc2 = case (Tv < Acc) of
                 true -> Tv;
                 false -> Acc
@@ -1349,6 +1522,7 @@ xav_min_tail_mv_loop(Tcs, Cur, Acc) ->
     end.
 
 %% Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
+% -spec xav_mv_fixpt_pass(xai_str_list(), #{string() => {integer(), xai_str_list()}}, xai_str_int_map(), boolean()) -> any().
 xav_mv_fixpt_pass(Names, Info, Cur, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> {values, Cur, Changed};
@@ -1364,6 +1538,7 @@ xav_mv_fixpt_pass(Names, Info, Cur, Changed) ->
     end.
 
 %% Iterate MV return-count relaxation until fixed point or iteration cap.
+% -spec xav_mv_fixpt_loop(xai_str_list(), #{string() => {integer(), xai_str_list()}}, xai_str_int_map(), integer()) -> xai_str_int_map().
 xav_mv_fixpt_loop(Names, Info, Cur, Iters) ->
     case (Iters =< 0) of
         true -> Cur;
@@ -1376,6 +1551,7 @@ xav_mv_fixpt_loop(Names, Info, Cur, Iters) ->
     end.
 
 %% Compute each function's statically guaranteed minimum MV return count (1..4) for Analysis 5.
+% -spec xav_compute_fn_mv_min(list()) -> xai_str_int_map().
 xav_compute_fn_mv_min(AllFns) ->
     Seeded = xav_seed_mv_info_loop(AllFns, #{}, #{}, nil),
     Info = al_nth(0, Seeded),
@@ -1385,11 +1561,13 @@ xav_compute_fn_mv_min(AllFns) ->
 
 %% Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 %% Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
+% -spec xav_is_term_inst_p(list()) -> boolean().
 xav_is_term_inst_p(Ins) ->
     Op = al_car(Ins),
     case (Op =:= 5) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Op =:= 6) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Op =:= 7) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (Op =:= 8) of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case (Op =:= 21) of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> case (Op =:= 60) of AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6; _ -> case (Op =:= 9) of true -> xav_trap_label_p(al_nth(1, Ins)); false -> nil end end end end end end end.
 
 %% Index a function's instructions by offset, mapping labels and marking basic-block leader indices.
+% -spec xav_index_fn_loop(list(), integer(), xai_inst_map(), xai_str_int_map(), list(), xai_int_set()) -> list().
 xav_index_fn_loop(Insts, Idx, Imap, L2i, Llist, Bstarts) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> [Idx, Imap, L2i, lists:reverse(Llist), Bstarts];
@@ -1423,6 +1601,7 @@ xav_index_fn_loop(Insts, Idx, Imap, L2i, Llist, Bstarts) ->
 
 %% Build basic blocks from bstarts over 0..n-1
 %% Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
+% -spec xav_build_blocks_loop(integer(), integer(), xai_int_set(), integer(), integer(), xai_int_list_map(), xai_int_int_map()) -> list().
 xav_build_blocks_loop(Idx, N, Bstarts, CurStart, Nb, Bmap, I2b) ->
     case (Idx >= N) of
         true -> case (CurStart < N) of
@@ -1436,6 +1615,7 @@ xav_build_blocks_loop(Idx, N, Bstarts, CurStart, Nb, Bmap, I2b) ->
     end.
 
 %% Map every label key in l2i to its block id
+% -spec xav_map_lbls_to_blks(xai_str_list(), xai_str_int_map(), xai_int_int_map(), xai_str_int_map()) -> xai_str_int_map().
 xav_map_lbls_to_blks(Ks, L2i, I2b, Out) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Out;
@@ -1449,6 +1629,7 @@ xav_map_lbls_to_blks(Ks, L2i, I2b, Out) ->
 %% Check if jmp-r at last-idx is a case jump-table dispatch:
 %% Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
 %% Returns jump-table label string or nil
+% -spec xav_jtbl_label_at(xai_inst_map(), integer(), integer(), integer()) -> any().
 xav_jtbl_label_at(Imap, StartIdx, LastIdx, DstReg) ->
     case (al_wrap((LastIdx - StartIdx)) < 2) of
         true -> nil;
@@ -1462,6 +1643,7 @@ xav_jtbl_label_at(Imap, StartIdx, LastIdx, DstReg) ->
     end.
 
 %% Given tlbl = "<pfx>.Lctbl_<tid>", collect all local block IDs matching "<pfx>.Lcta_<tid>_" or "<pfx>.Lctd_<tid>"
+% -spec xav_collect_jtbl_succs_loop(list(), string(), string(), xai_str_int_map(), xai_int_list()) -> xai_int_list().
 xav_collect_jtbl_succs_loop(Llist, ArmPfx, DefLbl, L2b, Acc) ->
     case (Llist =:= nil orelse Llist =:= []) of
         true -> Acc;
@@ -1476,6 +1658,7 @@ xav_collect_jtbl_succs_loop(Llist, ArmPfx, DefLbl, L2b, Acc) ->
     end.
 
 %% Resolve a case jump-table label (.Lctbl_<tid>) to all matching local arm (.Lcta_) and default (.Lctd_) blocks.
+% -spec xav_jtbl_succs(string(), list(), xai_str_int_map()) -> xai_int_list().
 xav_jtbl_succs(Tlbl, Llist, L2b) ->
     Pos = string_find(Tlbl, ".Lctbl_", 0),
     Pfx = al_sub(Tlbl, 0, Pos),
@@ -1486,6 +1669,7 @@ xav_jtbl_succs(Tlbl, Llist, L2b) ->
 
 %% Compute successors of block b: (values succs is-jtbl-p fall-err)
 %% Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
+% -spec xav_block_succs(integer(), integer(), xai_int_list_map(), xai_inst_map(), list(), xai_str_int_map(), string()) -> any().
 xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
     Br = maps:get(B, Bmap, nil),
     S = al_nth(0, Br),
@@ -1540,36 +1724,44 @@ xav_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
     end.
 
 %% Pack the 9 components of the unified CFG abstract state into a fixed-layout list.
+% -spec xav_mk_st(integer(), integer(), integer(), integer(), integer(), integer(), xai_rslots_map(), integer(), integer(), integer()) -> list().
 xav_mk_st(Rsp, Nslots, Flags, R12c, R12b, Vk, Rslots, Gcl, Xcl, Nfx) ->
     [Rsp, Nslots, Flags, R12c, R12b, Vk, Rslots, Gcl, Xcl, Nfx].
 
 %% Initial reg-vkind: all 16 GPRs start tagged (1 = 0b01 -> 0x55555555 = 1431655765)
+% -spec xav_entry_state() -> list().
 xav_entry_state() ->
     xav_mk_st(0, 0, 0, 4096, 0, 1431655765, #{}, 0, 0, 0).
 
 %% Test whether a bit is set in the abstract state's frame/provenance flags word.
+% -spec xav_flag_p(integer(), integer()) -> boolean().
 xav_flag_p(Flags, Bit) ->
     (not ((Flags band Bit) =:= 0)).
 
 %% Set a bit in the abstract state's frame/provenance flags word.
+% -spec xav_flag_set(integer(), integer()) -> integer().
 xav_flag_set(Flags, Bit) ->
     (Flags bor Bit).
 
 %% Clear bit(s) in the 13-bit frame/provenance flags word.
+% -spec xav_flag_clr(integer(), integer()) -> integer().
 xav_flag_clr(Flags, Bit) ->
     (Flags band (Bit bxor 8191)).
 
 %% Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
+% -spec xav_vk_get(integer(), integer()) -> integer().
 xav_vk_get(Vk, R) ->
     ((Vk bsr al_wrap((R bsl 1))) band 3).
 
 %% Update a single GPR's 2-bit value-kind tag inside the packed 32-bit value-kind word.
+% -spec xav_vk_set(integer(), integer(), integer()) -> integer().
 xav_vk_set(Vk, R, V) ->
     Sh = al_wrap((R bsl 1)),
     Clr = ((al_wrap((3 bsl Sh)) bxor 4294967295) band 4294967295),
     ((Vk band Clr) bor al_wrap(((V band 3) bsl Sh))).
 
 %% Lattice total order: tagged(1) < any(3) < uninit(0) < raw(2)
+% -spec xav_vk_rank(integer()) -> integer().
 xav_vk_rank(V) ->
     case V of
         1 -> 0;
@@ -1579,6 +1771,7 @@ xav_vk_rank(V) ->
     end.
 
 %% Join two single-register value kinds using the conservative safety lattice (tagged < any < uninit < raw).
+% -spec xav_vk_join1(integer(), integer()) -> integer().
 xav_vk_join1(A, B) ->
     case (A =:= B) of
         true -> A;
@@ -1589,6 +1782,7 @@ xav_vk_join1(A, B) ->
     end.
 
 %% Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
+% -spec xav_vk_join_loop(integer(), integer(), integer(), integer()) -> integer().
 xav_vk_join_loop(V1, V2, R, Acc) ->
     case (R >= 16) of
         true -> Acc;
@@ -1600,6 +1794,7 @@ xav_vk_join_loop(V1, V2, R, Acc) ->
     end.
 
 %% Join two packed 16-GPR value-kind words, short-circuiting when equal.
+% -spec xav_vk_join(integer(), integer()) -> integer().
 xav_vk_join(V1, V2) ->
     case (V1 =:= V2) of
         true -> V1;
@@ -1607,12 +1802,14 @@ xav_vk_join(V1, V2) ->
     end.
 
 %% Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
+% -spec xav_state_eq_p(list(), list()) -> boolean().
 xav_state_eq_p(S1, S2) ->
     case (al_nth(0, S1) =:= al_nth(0, S2)) of true -> case (al_nth(1, S1) =:= al_nth(1, S2)) of true -> case (al_nth(2, S1) =:= al_nth(2, S2)) of true -> case (al_nth(3, S1) =:= al_nth(3, S2)) of true -> case (al_nth(4, S1) =:= al_nth(4, S2)) of true -> case (al_nth(5, S1) =:= al_nth(5, S2)) of true -> case (al_nth(7, S1) =:= al_nth(7, S2)) of true -> case (al_nth(8, S1) =:= al_nth(8, S2)) of true -> case (al_nth(9, S1) =:= al_nth(9, S2)) of true -> xav_rslots_eq_p(al_nth(6, S1), al_nth(6, S2)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
 
 %% Merge two abstract states at a CFG join point.
 %% Structural frame bits (0..5, 9 = 575) and nslots MUST match EXACTLY across incoming edges!
 %% Returns (values ok-p merged-or-err)
+% -spec xav_state_merge(list(), list(), string(), integer()) -> any().
 xav_state_merge(Old, New, FnName, Blk) ->
     Rsp1 = al_nth(0, Old),
     Rsp2 = al_nth(0, New),
@@ -1713,6 +1910,7 @@ xav_inst_rw_masks(Ins) ->
     end.
 
 %% Find first set bit index in 16-bit mask (for diagnostic reporting)
+% -spec xav_first_bit_loop(integer(), integer()) -> integer().
 xav_first_bit_loop(Mask, I) ->
     case (I >= 16) of
         true -> -1;
@@ -1723,14 +1921,17 @@ xav_first_bit_loop(Mask, I) ->
     end.
 
 %% Check whether [rbp + off] is inside the GC-scanned local slot window [-8*(nslots+1), -40]
+% -spec xav_is_gc_slot_p(boolean(), integer(), integer()) -> boolean().
 xav_is_gc_slot_p(Framed, Nslots, Off) ->
     case al_truthy(Framed) of true -> ((Nslots > 3) andalso (Off =< -40) andalso (Off >= al_wrap((-8 * al_wrap((Nslots + 1)))))); false -> nil end.
 
 %% Floor-align signed byte offset to 8-byte slot boundary via two's-complement bitmask
+% -spec xav_align_down_8(integer()) -> integer().
 xav_align_down_8(X) ->
     (X band -8).
 
 %% Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+% -spec xav_taint_gc_loop(integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
 xav_taint_gc_loop(Slot, EndSlot, Rslots) ->
     case (Slot > EndSlot) of
         true -> Rslots;
@@ -1738,6 +1939,7 @@ xav_taint_gc_loop(Slot, EndSlot, Rslots) ->
     end.
 
 %% Clamp a stack write byte span to the GC-root window and taint every overlapped 8-byte GC slot.
+% -spec xav_taint_gc_range(integer(), integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
 xav_taint_gc_range(Lo, Hi, GcLo, Rslots) ->
     Alo = case (Lo > GcLo) of
         true -> Lo;
@@ -1893,6 +2095,7 @@ xav_check_reg_writes(Ins, Wmask, Rsp, Framed, RbpSaved, Flags, R12c, R12b, FnNam
     end.
 
 %% Downgrade any 'alloc stack markers to plain raw (t) across GC-capable calls (GC may move nursery!)
+% -spec xav_rslots_clear_alloc_loop(xai_int_list(), xai_rslots_map(), xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_clear_alloc_loop(Ks, Src, Dst) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Dst;
@@ -1905,6 +2108,7 @@ end)
     end.
 
 %% Invalidate nursery-pointer 'alloc stack slot markers across GC-capable calls.
+% -spec xav_rslots_clear_alloc(xai_rslots_map()) -> xai_rslots_map().
 xav_rslots_clear_alloc(Rslots) ->
     case (al_len(Rslots) =:= 0) of
         true -> Rslots;
@@ -1913,6 +2117,7 @@ xav_rslots_clear_alloc(Rslots) ->
 
 %% Check whether rslots contains any raw/uninit tainted offset inside GC-root window [-8*(nslots+1), -40]
 %% ('nfx marks known non-fixnum tagged values like nil/ptrs, which are valid GC roots!)
+% -spec xav_rslots_has_gc_loop(xai_int_list(), xai_rslots_map(), boolean(), integer()) -> boolean().
 xav_rslots_has_gc_loop(Ks, Rslots, Framed, Nslots) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
@@ -1923,6 +2128,7 @@ xav_rslots_has_gc_loop(Ks, Rslots, Framed, Nslots) ->
     end.
 
 %% Return true if any tainted raw/uninit slot currently lies within the active GC-root window.
+% -spec xav_rslots_has_gc_p(xai_rslots_map(), boolean(), integer()) -> boolean().
 xav_rslots_has_gc_p(Rslots, Framed, Nslots) ->
     case ((not al_truthy(Framed)) orelse (Nslots =< 3) orelse (al_len(Rslots) =:= 0)) of
         true -> nil;
@@ -1931,6 +2137,7 @@ xav_rslots_has_gc_p(Rslots, Framed, Nslots) ->
 
 %% Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag).
 %% Excludes all defined .text code labels (code-lbls) and xfn_* / xfn:* prefixes so raw code pointers cannot be laundered!
+% -spec xav_static_data_tag_p(any(), integer(), xai_str_set()) -> boolean().
 xav_static_data_tag_p(Lbl, Tag, CodeLbls) ->
     case ((not is_list(Lbl)) orelse ((not (CodeLbls =:= nil orelse CodeLbls =:= [])) andalso maps:is_key(xav_lbl_key(Lbl), CodeLbls)) orelse al_truthy(xav_str_starts_with_p(Lbl, "xfn_")) orelse al_truthy(xav_str_starts_with_p(Lbl, "xfn:")) orelse al_truthy(xav_str_contains_p(Lbl, "_xfn_")) orelse al_truthy(xav_str_contains_p(Lbl, "_xfn:"))) of
         true -> nil;
@@ -1954,6 +2161,7 @@ xav_rt_nonfx_ret_p(Tgt) ->
 %% Update reg-vkind, raw-slots, and non-fixnum mask (nfx) for a non-call instruction.
 %% raw (2) is STICKY through arithmetic/bitwise/shift/lea/mul ops so raw cannot be laundered to any (3)!
 %% Non-fixnum tagged values (nil=7, heap/static pointers) are tracked in nfx so tag-forging ALU ops yield raw (2)!
+% -spec xav_update_vkind(list(), any(), integer(), integer(), integer(), boolean(), integer(), integer(), xai_rslots_map(), boolean(), integer(), xai_str_set()) -> any().
 xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls) ->
     Op = al_car(Ins),
     GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
@@ -2260,6 +2468,7 @@ end), Rslots, xav_nfx_clr(Nfx, Dst_10)};
     end.
 
 %% Detect mv-let guarded cmovge: r10-mv-cnt set AND exact (10 10 K) immediately before (76 "ge" dst src)
+% -spec xav_is_mv_guarded_cmov_p(any(), list(), integer()) -> boolean().
 xav_is_mv_guarded_cmov_p(PrevIns, Ins, Flags) ->
     case al_truthy(xav_flag_p(Flags, 1024)) of true -> case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 10) of true -> case (al_nth(1, PrevIns) =:= 10) of true -> case (al_car(Ins) =:= 76) of true -> case (al_nth(1, Ins) =:= "ge") of true -> begin
         K = al_nth(2, PrevIns),
@@ -2269,6 +2478,7 @@ xav_is_mv_guarded_cmov_p(PrevIns, Ins, Flags) ->
 
 %% Step a single instruction on abstract state st.
 %% Returns (values ok-p next-st err-msg)
+% -spec xav_step_inst(list(), any(), integer(), integer(), list(), string(), integer(), boolean(), xai_str_int_map(), list(), xai_str_int_map(), xai_str_set()) -> any().
 xav_step_inst(Ins, PrevIns, PrevVk, PrevNfx, St, FnName, Idx, IsJtblLast, L2b, RtTbls, FnMvMin, CodeLbls) ->
     Op = al_car(Ins),
     Rsp = al_nth(0, St),
@@ -2638,6 +2848,7 @@ end)};
 
 %% Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 %% Returns (values ok-p out-st catch-edges err-msg)
+% -spec xav_exec_block_loop(integer(), integer(), xai_inst_map(), list(), string(), boolean(), xai_str_int_map(), list(), xai_str_int_map(), xai_str_set(), xai_edge_list(), any(), integer(), integer()) -> any().
 xav_exec_block_loop(Idx, End, Imap, St, FnName, IsJtbl, L2b, RtTbls, FnMvMin, CodeLbls, CatchEdges, PrevIns, PrevVk, PrevNfx) ->
     case (Idx >= End) of
         true -> {values, true, St, CatchEdges, nil};
@@ -2663,6 +2874,7 @@ xav_exec_block_loop(Idx, End, Imap, St, FnName, IsJtbl, L2b, RtTbls, FnMvMin, Co
 
 %% Propagate state into a list of (blk . st) targets
 %% Returns (values ok-p new-in-states new-wl err-msg)
+% -spec xav_propagate_edges(xai_edge_list(), xai_state_map(), xai_int_list(), string()) -> any().
 xav_propagate_edges(Edges, InStates, Wl, FnName) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> {values, true, InStates, Wl, nil};
@@ -2690,6 +2902,7 @@ xav_propagate_edges(Edges, InStates, Wl, FnName) ->
 %%   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
 %%   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
 %% Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
+% -spec xav_legacy_fallthrough_fx_mask(xai_inst_map(), integer(), integer(), xai_str_int_map(), integer()) -> integer().
 xav_legacy_fallthrough_fx_mask(Imap, S, E, L2b, FallBlk) ->
     I0 = al_wrap((E - 1)),
     case (I0 < al_wrap((S + 1))) of
@@ -2721,6 +2934,8 @@ end) andalso (al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
             end
     end.
 
+%% Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the fallthrough edge.
+% -spec xav_pair_succs_fx(xai_int_list(), list(), integer(), integer(), xai_edge_list()) -> xai_edge_list().
 xav_pair_succs_fx(Succs, St, FallBlk, FxClr, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
@@ -2735,6 +2950,7 @@ xav_pair_succs_fx(Succs, St, FallBlk, FxClr, Acc) ->
 
 %% Worklist fixed-point loop over CFG blocks
 %% Returns (values ok-p in-states fn-is-noalloc err-msg)
+% -spec xav_cfg_worklist(xai_int_list(), xai_state_map(), integer(), xai_int_list_map(), xai_inst_map(), list(), xai_str_int_map(), string(), list(), xai_str_int_map(), xai_str_set(), boolean()) -> any().
 xav_cfg_worklist(Wl, InStates, Nb, Bmap, Imap, Llist, L2b, FnName, RtTbls, FnMvMin, CodeLbls, FnNoalloc) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> {values, true, InStates, FnNoalloc, nil};
@@ -2768,6 +2984,7 @@ xav_cfg_worklist(Wl, InStates, Nb, Bmap, Imap, Llist, L2b, FnName, RtTbls, FnMvM
 %% Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 %% is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
 %% Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
+% -spec xav_scan_fn_summary_loop(integer(), integer(), xai_inst_map(), xai_str_int_map(), xai_int_set(), boolean(), boolean(), boolean(), boolean(), xai_str_list()) -> list().
 xav_scan_fn_summary_loop(Idx, N, Imap, L2b, Bstarts, IsNoalloc, IsFramed, HasAlloc, HasInd, Callees) ->
     case (Idx >= N) of
         true -> [IsNoalloc, IsFramed, HasAlloc, HasInd, Callees];
@@ -2824,6 +3041,7 @@ xav_scan_fn_summary_loop(Idx, N, Imap, L2b, Bstarts, IsNoalloc, IsFramed, HasAll
     end.
 
 %% Run Analysis 1 on every instruction of a function
+% -spec xav_check_fn_bounds_loop(integer(), integer(), xai_inst_map(), string(), xai_str_int_map(), xai_str_set()) -> any().
 xav_check_fn_bounds_loop(Idx, N, Imap, FnName, L2i, FnEntries) ->
     case (Idx >= N) of
         true -> nil;
@@ -2837,6 +3055,7 @@ xav_check_fn_bounds_loop(Idx, N, Imap, FnName, L2i, FnEntries) ->
 
 %% Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 %% Returns (values ok-p summary-or-err inst-count)
+% -spec xav_verify_fn(string(), list(), xai_str_set(), list(), xai_str_int_map(), xai_str_set()) -> any().
 xav_verify_fn(FnName, Insts, FnEntries, RtTbls, FnMvMin, CodeLbls) ->
     Idxed = xav_index_fn_loop(Insts, 0, #{}, #{}, nil, #{}),
     N = al_nth(0, Idxed),
@@ -2859,17 +3078,13 @@ xav_verify_fn(FnName, Insts, FnEntries, RtTbls, FnMvMin, CodeLbls) ->
                     L2b = xav_map_lbls_to_blks(maps:keys(L2i), L2i, I2b, #{}),
                     Est = xav_entry_state(),
                     UKey = xav_lbl_key((FnName ++ "$u")),
-                    HasU = maps:is_key(UKey, L2b),
-                    UBlk = case al_truthy(HasU) of
-                        true -> maps:get(UKey, L2b, nil);
-                        false -> -1
-                    end,
+                    UBlk = al_map_get_or(L2b, UKey, -1),
                     In0 = al_put(#{}, 0, Est),
-                    In1 = case (al_truthy(HasU) andalso (not (UBlk =:= 0))) of
+                    In1 = case (UBlk > 0) of
                         true -> al_put(In0, UBlk, Est);
                         false -> In0
                     end,
-                    Wl0 = case (al_truthy(HasU) andalso (not (UBlk =:= 0))) of
+                    Wl0 = case (UBlk > 0) of
                         true -> [0, UBlk];
                         false -> [0]
                     end,
@@ -2885,6 +3100,7 @@ xav_verify_fn(FnName, Insts, FnEntries, RtTbls, FnMvMin, CodeLbls) ->
 
 %% BFS from a noalloc root function checking that no reachable callee allocates
 %% (sound rule: ONLY allow strictly non-allocating rt_* or provably idx==0 rt_b_vec_ref_idx0!)
+% -spec xav_noalloc_bfs(string(), xai_str_list(), xai_str_set(), #{string() => list()}, xai_str_set()) -> any().
 xav_noalloc_bfs(Root, Wl, Vis, Summaries, StrictNoalloc) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> nil;
@@ -2924,6 +3140,7 @@ xav_noalloc_bfs(Root, Wl, Vis, Summaries, StrictNoalloc) ->
     end.
 
 %% Analysis 4c driver: verify every noalloc and $f64-ABI function never transitively allocates.
+% -spec xav_check_all_noalloc_loop(xai_str_list(), #{string() => list()}, xai_str_set()) -> any().
 xav_check_all_noalloc_loop(FnNames, Summaries, StrictNoalloc) ->
     case (FnNames =:= nil orelse FnNames =:= []) of
         true -> nil;
@@ -2942,6 +3159,7 @@ xav_check_all_noalloc_loop(FnNames, Summaries, StrictNoalloc) ->
     end.
 
 %% Run intraprocedural Analyses 1..5 over every function in a module and accumulate call-graph summaries.
+% -spec xav_verify_fn_list_loop(list(), xai_str_set(), list(), xai_str_int_map(), xai_str_set(), #{string() => list()}, xai_str_list(), integer()) -> any().
 xav_verify_fn_list_loop(Fns, FnEntries, RtTbls, FnMvMin, CodeLbls, Summaries, FnNames, TotInsts) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> {values, true, Summaries, lists:reverse(FnNames), TotInsts, nil};
@@ -2998,6 +3216,7 @@ xav_verify_ir_forms(Forms) ->
 
 %% Read, parse, and verify a dumped IR S-expression file.
 % !caps: !fs-ro
+% -spec xav_verify_ir_file(string()) -> any().
 xav_verify_ir_file(IrPath) ->
     case (not al_truthy(xav_file_exists_p(IrPath))) of
         true -> {values, nil, ("IR file not found: " ++ IrPath), 0, 0};
@@ -3011,6 +3230,7 @@ xav_verify_ir_file(IrPath) ->
 
 %% Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
 % !caps: (!fs-ro !exec)
+% -spec xav_verify_lisp_opt(string(), string(), string(), string(), boolean()) -> any().
 xav_verify_lisp_opt(Comp, LispPath, Td, Tag, O2P) ->
     IrPath = xav_path_join(Td, (Tag ++ ".ir")),
     FnName = case al_truthy(O2P) of
@@ -3025,6 +3245,7 @@ xav_verify_lisp_opt(Comp, LispPath, Td, Tag, O2P) ->
 
 %% Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
 %% Escape quotes, backslashes, and newlines when serializing IR string operands.
+% -spec xav_esc_str_loop(string(), integer(), integer(), xai_str_list()) -> string().
 xav_esc_str_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> bytes_concat(["\"" | lists:reverse(["\"" | Acc])]);
@@ -3043,6 +3264,7 @@ xav_esc_str_loop(S, I, N, Acc) ->
     end.
 
 %% Format a single IR operand atom as S-expression text.
+% -spec xav_fmt_atom(any()) -> string().
 xav_fmt_atom(X) ->
     case is_list(X) of
         true -> xav_esc_str_loop(X, 0, al_len(X), nil);
@@ -3059,6 +3281,7 @@ xav_fmt_atom(X) ->
     end.
 
 %% Format one raw IR instruction list as a parenthesized S-expression line.
+% -spec xav_fmt_inst_args(list(), xai_str_list()) -> string().
 xav_fmt_inst_args(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> bytes_concat(["(" | lists:reverse([")\n" | Acc])]);
@@ -3071,6 +3294,7 @@ xav_fmt_inst_args(Xs, Acc) ->
     end.
 
 %% Serialize a list of raw IR instructions into S-expression text for encoder testing.
+% -spec xav_fmt_ir_loop(list(), xai_str_list()) -> string().
 xav_fmt_ir_loop(Insts, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
@@ -3079,6 +3303,7 @@ xav_fmt_ir_loop(Insts, Acc) ->
 
 %% Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
 %% Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
+% -spec xav_gen_mov_rm_mr_disps(integer(), xai_int_list(), list()) -> list().
 xav_gen_mov_rm_mr_disps(Base, Disps, Acc) ->
     case (Disps =:= nil orelse Disps =:= []) of
         true -> Acc;
@@ -3094,6 +3319,7 @@ xav_gen_mov_rm_mr_disps(Base, Disps, Acc) ->
     end.
 
 %% Sweep mov/lea memory encodings across all tricky base registers (rsp/rbp/r12/r13) and displacements.
+% -spec xav_gen_mov_mem_bases(xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_mov_mem_bases(Bases, Disps, Acc) ->
     case (Bases =:= nil orelse Bases =:= []) of
         true -> Acc;
@@ -3101,6 +3327,7 @@ xav_gen_mov_mem_bases(Bases, Disps, Acc) ->
     end.
 
 %% Generate mov-ri encoding tests across registers and 8/32/64-bit signed/unsigned immediate classes.
+% -spec xav_gen_mov_ri_imms(xai_int_list(), list(any()), list()) -> list().
 xav_gen_mov_ri_imms(Regs, Imms, Acc) ->
     case (Regs =:= nil orelse Regs =:= []) of
         true -> Acc;
@@ -3108,6 +3335,7 @@ xav_gen_mov_ri_imms(Regs, Imms, Acc) ->
     end.
 
 %% Emit mov-ri test instructions for one destination register over all immediate values.
+% -spec xav_gen_mov_ri_for_reg(integer(), list(any()), list()) -> list().
 xav_gen_mov_ri_for_reg(R, Imms, Acc) ->
     case (Imms =:= nil orelse Imms =:= []) of
         true -> Acc;
@@ -3115,6 +3343,7 @@ xav_gen_mov_ri_for_reg(R, Imms, Acc) ->
     end.
 
 %% Emit conditional jump instructions (short or near) across all 14 x86-64 condition codes.
+% -spec xav_gen_jcc_all(integer(), xai_str_list(), string(), list()) -> list().
 xav_gen_jcc_all(Op, Ccs, Lbl, Acc) ->
     case (Ccs =:= nil orelse Ccs =:= []) of
         true -> Acc;
@@ -3122,6 +3351,7 @@ xav_gen_jcc_all(Op, Ccs, Lbl, Acc) ->
     end.
 
 %% Emit low- and high-register cmovcc instructions across all 14 condition codes.
+% -spec xav_gen_cmov_all(xai_str_list(), list()) -> list().
 xav_gen_cmov_all(Ccs, Acc) ->
     case (Ccs =:= nil orelse Ccs =:= []) of
         true -> Acc;
@@ -3134,6 +3364,7 @@ xav_gen_cmov_all(Ccs, Acc) ->
     end.
 
 %% Emit 1/4/8-byte SIB indexed load and store tests for one base register across valid index registers.
+% -spec xav_gen_sib_for_base(integer(), xai_int_list(), list()) -> list().
 xav_gen_sib_for_base(Base, Idxs, Acc) ->
     case (Idxs =:= nil orelse Idxs =:= []) of
         true -> Acc;
@@ -3156,6 +3387,7 @@ xav_gen_sib_for_base(Base, Idxs, Acc) ->
     end.
 
 %% Sweep all SIB indexed load/store opcodes (40..45) across tricky bases and non-rsp indices.
+% -spec xav_gen_sib_all(xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_sib_all(Bases, Idxs, Acc) ->
     case (Bases =:= nil orelse Bases =:= []) of
         true -> Acc;
@@ -3163,6 +3395,7 @@ xav_gen_sib_all(Bases, Idxs, Acc) ->
     end.
 
 %% Generate register-immediate ALU/shift encoder tests across opcodes, registers, and immediates.
+% -spec xav_gen_aluri_ops(xai_int_list(), xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_aluri_ops(Ops, Regs, Imms, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -3170,6 +3403,7 @@ xav_gen_aluri_ops(Ops, Regs, Imms, Acc) ->
     end.
 
 %% Emit register-immediate tests for one ALU opcode across a list of target registers.
+% -spec xav_gen_aluri_regs(integer(), xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_aluri_regs(Op, Regs, Imms, Acc) ->
     case (Regs =:= nil orelse Regs =:= []) of
         true -> Acc;
@@ -3177,6 +3411,7 @@ xav_gen_aluri_regs(Op, Regs, Imms, Acc) ->
     end.
 
 %% Emit register-immediate tests for one opcode/register pair over all immediate classes.
+% -spec xav_gen_aluri_imms(integer(), integer(), xai_int_list(), list()) -> list().
 xav_gen_aluri_imms(Op, R, Imms, Acc) ->
     case (Imms =:= nil orelse Imms =:= []) of
         true -> Acc;
@@ -3184,6 +3419,7 @@ xav_gen_aluri_imms(Op, R, Imms, Acc) ->
     end.
 
 %% Generate register-register encoder tests across a list of opcodes and register pairs.
+% -spec xav_gen_rr_ops(xai_int_list(), xai_int_pair_list(), list()) -> list().
 xav_gen_rr_ops(Ops, Pairs, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> Acc;
@@ -3191,6 +3427,7 @@ xav_gen_rr_ops(Ops, Pairs, Acc) ->
     end.
 
 %% Emit one register-register opcode across low/high REX-boundary register pairs.
+% -spec xav_gen_rr_pairs(integer(), xai_int_pair_list(), list()) -> list().
 xav_gen_rr_pairs(Op, Pairs, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Acc;
@@ -3200,6 +3437,7 @@ xav_gen_rr_pairs(Op, Pairs, Acc) ->
     end.
 
 %% Generate SSE2/AVX2/32-bit memory-operand encoder tests across registers, bases, and displacements.
+% -spec xav_gen_sse_mem(integer(), xai_int_list(), xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_sse_mem(Op, Xregs, Bases, Disps, Acc) ->
     case (Xregs =:= nil orelse Xregs =:= []) of
         true -> Acc;
@@ -3207,6 +3445,7 @@ xav_gen_sse_mem(Op, Xregs, Bases, Disps, Acc) ->
     end.
 
 %% Sweep one SSE/AVX memory opcode for a fixed vector/GPR register across tricky base registers.
+% -spec xav_gen_sse_mem_bases(integer(), integer(), xai_int_list(), xai_int_list(), list()) -> list().
 xav_gen_sse_mem_bases(Op, Xr, Bases, Disps, Acc) ->
     case (Bases =:= nil orelse Bases =:= []) of
         true -> Acc;
@@ -3214,6 +3453,7 @@ xav_gen_sse_mem_bases(Op, Xr, Bases, Disps, Acc) ->
     end.
 
 %% Emit load or store memory-operand test instructions across displacements for one reg/base pair.
+% -spec xav_gen_sse_mem_disps(integer(), integer(), integer(), xai_int_list(), list()) -> list().
 xav_gen_sse_mem_disps(Op, Xr, Base, Disps, Acc) ->
     case (Disps =:= nil orelse Disps =:= []) of
         true -> Acc;
@@ -3227,6 +3467,7 @@ xav_gen_sse_mem_disps(Op, Xr, Base, Disps, Acc) ->
     end.
 
 %% Emit k 1-byte push-rax instructions to step alignment offset before testing align16 padding.
+% -spec xav_push_rax_n(integer(), list()) -> list().
 xav_push_rax_n(K, Acc) ->
     case (K =< 0) of
         true -> Acc;
@@ -3234,6 +3475,7 @@ xav_push_rax_n(K, Acc) ->
     end.
 
 %% Loop over alignment shifts 1..15 to cover every multi-byte NOP length emitted by align16.
+% -spec xav_gen_align16_shifts_loop(integer(), list()) -> list().
 xav_gen_align16_shifts_loop(K, Acc) ->
     case (K > 15) of
         true -> Acc;
@@ -3245,12 +3487,14 @@ xav_gen_align16_shifts_loop(K, Acc) ->
     end.
 
 %% Exercise all 15 16-byte alignment residues (testing all 7 NOP lengths 1..7 in xa-push-nops-raw!)
+% -spec xav_gen_align16_shifts(list()) -> list().
 xav_gen_align16_shifts(Acc) ->
     xav_gen_align16_shifts_loop(1, [[51] | Acc]).
 
 %% Cross product helpers for the R5 opcodes 140..150 and indexed-with-displacement forms:
 %% (xav-gen-cross op (list vals1 vals2 ...) acc) conses (op v1 v2 ...) for every combination.
 %% Extend every accumulated operand prefix tuple with each candidate value for Cartesian test generation.
+% -spec xav_cross_ext(list(list()), list(), list(list())) -> list(list()).
 xav_cross_ext(Prefixes, Vals, Acc) ->
     case (Prefixes =:= nil orelse Prefixes =:= []) of
         true -> Acc;
@@ -3258,6 +3502,7 @@ xav_cross_ext(Prefixes, Vals, Acc) ->
     end.
 
 %% Append each value in a domain list onto a single operand prefix tuple.
+% -spec xav_cross_ext_vals(list(), list(), list(list())) -> list(list()).
 xav_cross_ext_vals(P, Vals, Acc) ->
     case (Vals =:= nil orelse Vals =:= []) of
         true -> Acc;
@@ -3265,6 +3510,7 @@ xav_cross_ext_vals(P, Vals, Acc) ->
     end.
 
 %% Build the full Cartesian product of operand value lists for exhaustive encoder matrix tests.
+% -spec xav_cross_loop(list(list()), list()) -> list(list()).
 xav_cross_loop(Prefixes, Lists) ->
     case (Lists =:= nil orelse Lists =:= []) of
         true -> Prefixes;
@@ -3272,6 +3518,7 @@ xav_cross_loop(Prefixes, Lists) ->
     end.
 
 %% Prepend an opcode onto each generated operand tuple and push onto the IR accumulator.
+% -spec xav_cross_emit(integer(), list(list()), list()) -> list().
 xav_cross_emit(Op, Tuples, Acc) ->
     case (Tuples =:= nil orelse Tuples =:= []) of
         true -> Acc;
@@ -3279,10 +3526,12 @@ xav_cross_emit(Op, Tuples, Acc) ->
     end.
 
 %% Emit instructions for the Cartesian product of operand lists under one opcode.
+% -spec xav_gen_cross(integer(), list(), list()) -> list().
 xav_gen_cross(Op, Lists, Acc) ->
     xav_cross_emit(Op, xav_cross_loop([nil], Lists), Acc).
 
 %% Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
+% -spec xav_gen_r5_ops(xai_str_list(), list()) -> list().
 xav_gen_r5_ops(Ccs, A0) ->
     Regs16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     Dst = [0, 15],
@@ -3313,6 +3562,7 @@ xav_gen_r5_ops(Ccs, A0) ->
 
 %% Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 %% plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+% -spec xav_build_enc_code_ir() -> list().
 xav_build_enc_code_ir() ->
     Ccs = ["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"],
     TrickyBases = [0, 3, 4, 5, 8, 12, 13, 15],
@@ -3404,10 +3654,13 @@ xav_build_enc_code_ir() ->
     lists:reverse(A_76).
 
 %% Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
+% -spec xav_build_enc_all114_ir() -> list().
 xav_build_enc_all114_ir() ->
-    xav_append_fast(xav_build_enc_code_ir(), [[50], [46, 123456789], [47, "_start"], [48, "hello_alien"], [49, 13], [50], [51]]).
+    Tail = [[50], [46, 123456789], [47, "_start"], [48, "hello_alien"], [49, 13], [50], [51]],
+    xav_append_fast(xav_build_enc_code_ir(), Tail).
 
 %% Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison.
+% -spec xav_collapse_ws_loop(string(), integer(), integer(), boolean(), xai_str_list()) -> string().
 xav_collapse_ws_loop(S, I, N, PrevSp, Acc) ->
     case (I >= N) of
         true -> bytes_concat(lists:reverse(Acc));
@@ -3424,11 +3677,13 @@ xav_collapse_ws_loop(S, I, N, PrevSp, Acc) ->
     end.
 
 %% Trim and normalize internal horizontal whitespace in a disassembled instruction line.
+% -spec xav_collapse_ws(string()) -> string().
 xav_collapse_ws(S) ->
     T1 = xav_trim(S),
     xav_collapse_ws_loop(T1, 0, al_len(T1), nil, nil).
 
 %% Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<').
+% -spec xav_strip_from_char(string(), integer()) -> string().
 xav_strip_from_char(S, ChByte) ->
     P = bytes_find_byte(S, 0, ChByte),
     case (P < 0) of
@@ -3437,6 +3692,7 @@ xav_strip_from_char(S, ChByte) ->
     end.
 
 %% Extract the resolved hex target address from an objdump '# <hex>' RIP-relative comment.
+% -spec xav_extract_comment_addr(string()) -> any().
 xav_extract_comment_addr(Raw) ->
     H = bytes_find_byte(Raw, 0, 35),
     case (H < 0) of
@@ -3452,6 +3708,7 @@ xav_extract_comment_addr(Raw) ->
     end.
 
 %% Strip objdump comments, symbol tags, extra whitespace, and redundant bare 'rex ' prefixes.
+% -spec xav_pre_clean_disasm(string()) -> string().
 xav_pre_clean_disasm(Raw) ->
     S0 = xav_strip_from_char(Raw, 35),
     S1 = xav_strip_from_char(S0, 60),
@@ -3462,6 +3719,7 @@ xav_pre_clean_disasm(Raw) ->
     end.
 
 %% Replace [rip+...] / [rip-...] with exact resolved target index TGT#<idx> or offset OFF#<off>!
+% -spec xav_norm_rip_expr(string(), any(), xai_int_int_map(), any()) -> any().
 xav_norm_rip_expr(S, RipTgt, A2i, BaseAddr) ->
     P0 = string_find(S, "[rip+", 0),
     P = case (P0 >= 0) of
@@ -3486,6 +3744,7 @@ xav_norm_rip_expr(S, RipTgt, A2i, BaseAddr) ->
     end.
 
 %% Canonicalize 32-bit GPR names to 64-bit names when comparing zero-extending mov-u32 encodings.
+% -spec xav_reg32_to_64(string()) -> string().
 xav_reg32_to_64(R) ->
     case (R =:= "eax") of
         true -> "rax";
@@ -3538,6 +3797,7 @@ xav_reg32_to_64(R) ->
     end.
 
 %% Canonicalize 8-bit GPR names to 64-bit names when comparing short test-imm7 encodings.
+% -spec xav_reg8_to_64(string()) -> string().
 xav_reg8_to_64(R) ->
     case (R =:= "al") of
         true -> "rax";
@@ -3590,14 +3850,17 @@ xav_reg8_to_64(R) ->
     end.
 
 %% Return true if a disassembled mnemonic is an x86-64 direct jump, call, or conditional branch.
+% -spec xav_is_branch_mnem_p(string()) -> boolean().
 xav_is_branch_mnem_p(M) ->
     ((M =:= "jmp") orelse (M =:= "call") orelse (M =:= "je") orelse (M =:= "jne") orelse (M =:= "jl") orelse (M =:= "jle") orelse (M =:= "jg") orelse (M =:= "jge") orelse (M =:= "jb") orelse (M =:= "jbe") orelse (M =:= "ja") orelse (M =:= "jae") orelse (M =:= "jo") orelse (M =:= "jno") orelse (M =:= "js") orelse (M =:= "jns")).
 
 %% Tight NOP filter: match ONLY genuine NOP encodings (never arbitrary "data16 ..." instructions!)
+% -spec xav_is_nop_line_p(string()) -> boolean().
 xav_is_nop_line_p(S) ->
     case (S =:= "nop") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xav_str_starts_with_p(S, "nop ") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xav_str_starts_with_p(S, "cs nop") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case xav_str_starts_with_p(S, "data16 cs nop") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case xav_str_starts_with_p(S, "data16 nop") of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> ((S =:= "data16 xchg ax,ax") orelse (S =:= "xchg ax,ax")) end end end end end.
 
 %% Canonicalize one objdump Intel-syntax instruction, resolving exact branch and RIP targets to indices.
+% -spec xav_norm_disasm_insn(string(), xai_int_int_map(), any()) -> any().
 xav_norm_disasm_insn(Raw, A2i, BaseAddr) ->
     RipTgt = xav_extract_comment_addr(Raw),
     S3 = xav_pre_clean_disasm(Raw),
@@ -3655,6 +3918,7 @@ end))) of
     end.
 
 %% Pass 1: collect (addr . body) for non-NOP insns, build addr->next-real-idx map, reject "(bad)"!
+% -spec xav_parse_objdump_p1(xai_str_list(), integer(), any(), xai_int_int_map(), list({integer(), string()})) -> any().
 xav_parse_objdump_p1(Lines, CurIdx, BaseAddr, A2i, Acc) ->
     case (Lines =:= nil orelse Lines =:= []) of
         true -> {values, true, lists:reverse(Acc), A2i, BaseAddr, nil};
@@ -3692,6 +3956,7 @@ xav_parse_objdump_p1(Lines, CurIdx, BaseAddr, A2i, Acc) ->
     end.
 
 %% Pass 2: normalize every instruction resolving exact branch & RIP target indices!
+% -spec xav_parse_objdump_p2(list({integer(), string()}), xai_int_int_map(), any(), xai_str_list()) -> any().
 xav_parse_objdump_p2(RawList, A2i, BaseAddr, Acc) ->
     case (RawList =:= nil orelse RawList =:= []) of
         true -> {values, true, lists:reverse(Acc), nil};
@@ -3706,6 +3971,7 @@ xav_parse_objdump_p2(RawList, A2i, BaseAddr, Acc) ->
 
 %% Parse objdump output into normalized instruction list with exact branch/RIP target verification!
 %% Returns (values ok-p norm-insts err-msg)
+% -spec xav_parse_objdump(xai_str_list()) -> any().
 xav_parse_objdump(Lines) ->
     {values, Ok1, RawList, A2i, BaseAddr, Err1} = xav_parse_objdump_p1(Lines, 0, nil, #{}, nil),
     case (Ok1 =:= nil orelse Ok1 =:= []) of
@@ -3714,6 +3980,7 @@ xav_parse_objdump(Lines) ->
     end.
 
 %% Compare normalized direct-ELF64 and GNU-as disassembly streams 1-to-1 and report the first divergence.
+% -spec xav_cmp_disasm_loop(xai_str_list(), xai_str_list(), integer()) -> any().
 xav_cmp_disasm_loop(Xs, Ys, Idx) ->
     case ((Xs =:= nil orelse Xs =:= []) andalso (Ys =:= nil orelse Ys =:= [])) of
         true -> {values, true, Idx, nil};
@@ -3734,6 +4001,7 @@ end ++ ")")};
 
 %% Disassemble an ELF64 binary (handles sectionless Alien ELF64 via PT_LOAD[0] p_filesz!)
 % !caps: (!fs-ro !exec)
+% -spec xav_disasm_elf(string(), string()) -> any().
 xav_disasm_elf(Objdump, ElfPath) ->
     xav_bind_ok(fun xav_fail3/1, ((ok1(out1))(xav_run_cmd([Objdump, "-d", "-M", "intel", "--no-show-raw-insn", ElfPath], "objdump ELF"), out1))((pok1(ins1, err1))(xav_parse_objdump(xav_split_lines(out1)))), case (not (ins1 =:= nil orelse ins1 =:= [])) of
     true -> {values, true, ins1, nil};
@@ -3755,6 +4023,7 @@ end).
 %% Returns (values ok-p summary-msg)
 %% Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
 % !caps: (!io !fs !exec)
+% -spec xav_run_check_sizes_only(string(), string()) -> any().
 xav_run_check_sizes_only(Comp, Td) ->
     PAll = xav_path_join(Td, "enc_all114.ir"),
     print("[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found"),
@@ -3772,6 +4041,7 @@ xav_run_check_sizes_only(Comp, Td) ->
 
 %% Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 % !caps: (!io !fs !exec)
+% -spec xav_run_check_encoder(string(), string()) -> any().
 xav_run_check_encoder(Comp, Td) ->
     Objdump = xav_resolve_tool("objdump"),
     Gas = xav_resolve_tool("as"),
@@ -3805,33 +4075,42 @@ end)
 xav_negative_tests() ->
     [xav_neg_case("neg-stack-unbalanced", nil, [0, "xfn_neg1"], [10, 7, 0], [5, "e", ".L1"], [18, 0], [0, ".L1"], [21]), xav_neg_case("neg-stack-ret-non0", nil, [0, "xfn_neg2"], [18, 0], [21]), xav_neg_case("neg-leaf-clobber-rbx", nil, [0, "xfn_neg3"], [4, 3, 8], [21]), xav_neg_case("neg-framed-missing-r14-restore", nil, [0, "xfn_neg4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 14, 16], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [20, 7], [92, 0, 7], [96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, [20, 7], [92, 0, 7], [93, 0, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, [20, 7], [135, 0, 7, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, [20, 7], [4, 0, 8], [137, 0, 3], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, [20, 7], [4, 0, 8], [138, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, [20, 7], [4, 0, 8], [3, 5, -40, 0], [136, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg8"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 8], [9, "xfn_foo"], [23, 0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-caller-saved-xmm12-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg9"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [92, 12, 7], [9, "xfn_foo"], [92, 0, 0], [86, 0, 12], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-sib-idx-rsp", nil, [0, "xfn_neg10"], [44, 0, 3, 4], [21]), xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [4, 0, 0], [3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, [9, "rt_sandbox_tick"], [4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [0, "xfn_neg13"], [4, 5, 8], [21]), xav_neg_case("neg-c2-unsaved-rbx-restore", nil, [0, "xfn_neg14"], [18, 5], [1, 5, 4], [20, 3], [18, 0], [18, 14], [18, 15], [4, 3, 16], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c2-push-before-rbp", nil, [0, "xfn_neg15"], [18, 0], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c3-pre-prodone-retaddr", nil, [0, "xfn_neg16"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [4, 0, 0], [3, 5, 8, 0], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [4, 1, 1], [4, 0, 0], [45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [4, 0, 0], [3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, [12, 4, 8], [113, 0, 0, 0], [107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, [92, 0, 7], [93, 0, 0], [18, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, [20, 7], [92, 0, 7], [93, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, [0, "xfn_neg23"], [18, 5], [1, 5, 4], [4, 0, 0], [20, 0], [18, 3], [18, 14], [18, 15], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c6-fallthrough-eof", nil, [0, "xfn_neg24"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", nil, [0, "xfn_victim"], [4, 0, 8], [21], [0, ".Lsecret"], [4, 13, 0], [21], [0, "xfn_neg25"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [9, ".Lsecret"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, [92, 8, 7], [9, "rt_b_f64_vec_axpy"], [92, 0, 0], [86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg27"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 2, 16], [9, "xfn_foo"], [23, 0, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-h3-r12-rewind", nil, [0, "xfn_neg28"], [12, 12, 65536], [21]), xav_neg_framed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, [1, 3, 12], [11, 3, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", nil, [0, "xfn_neg30"], [12, 4, 8], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_neg_case("neg-f1-f64-at-call", true, [0, "xfn_neg31$f64"], [12, 4, 8], [9, "rt_b_at"], [11, 4, 8], [21]), xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [92, 0, 7], [9, "rt_b_at"], [86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, [20, 7], [4, 0, 5], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, [20, 7], [36, 3, 1], [18, 3], [19, 3], [9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, [20, 7], [4, 0, 24], [53], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", nil, [0, "xfn_neg36"], [4, 0, 8], [21], [0, "rt_evil"], [4, 13, 0], [21]), xav_neg_case("neg-f4-empty-jtbl-spoof", nil, [0, "xfn_neg37"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 10, "xfn_other.Lctbl_0"], [44, 0, 10, 1], [60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, [20, 7], [36, 10, 3], [14, 3, 10, 1], [9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, [20, 7], [4, 0, 13], [4, 1, 5], [36, 0, 3], [37, 0, 1], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, [92, 0, 7], [9, "rt_b_map_keys"], [86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", nil, [0, "xfn_clobber_r15_via_push"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [11, 4, 8], [4, 0, 7992], [18, 0], [4, 15, 0], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-8-nslots-smash", nil, [0, "xfn_smash_nslots"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [11, 4, 40], [20, 999999], [12, 4, 24], [20, 7], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [19, 0], [18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, [20, 7], [4, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", nil, [0, "xfn_other"], [4, 0, 0], [21], [0, "xfn_codeptr_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", nil, [0, "xfn_other2"], [4, 0, 0], [21], [0, "xfn_codeptr_add4_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other2"], [11, 0, 4], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, [20, 7], [4, 0, 0], [14, 0, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", nil, [0, "xfn_rev_h1a"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [4, 0, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", nil, [0, "xfn_rev_h1b"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", nil, [0, "xfn_rev_h2a"], [18, 5], [1, 5, 4], [20, 3], [20, 1], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", nil, [0, "xfn_rev_h2b"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 0], [18, 15], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, [20, 7], [4, 0, 7], [31, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, [20, 7], [4, 0, 8], [62, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, [20, 7], [4, 0, 7], [61, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, [20, 7], [4, 0, 8], [4, 1, 7], [24, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", nil, [0, "xstr_fake_code"], [4, 0, 0], [21], [0, "xfn_rev_m2a"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xstr_fake_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, [20, 7], [0, "xstr_local_code"], [15, 0, "xstr_local_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"])].
 
-%% Execute every negative fault-injection case and fail if any malformed IR is accepted.
+%% Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 % !caps: !io
-xav_run_neg_tests_loop(Tests, Cnt, Verbose) ->
+% -spec xav_run_neg_cases(xai_neg_case_list(), integer(), any(), string(), xai_neg_checker()) -> any().
+xav_run_neg_cases(Tests, Cnt, Verbose, FailPfx, CheckFn) ->
     case (Tests =:= nil orelse Tests =:= []) of
         true -> {values, true, Cnt, nil};
         false ->
             Tc = al_car(Tests),
             Tname = al_car(Tc),
-            Forms = al_cdr(Tc),
-            {values, Ok, Msg, _Nf, _Ni} = xav_verify_ir_forms(Forms),
-            case al_truthy(Ok) of
-                true -> {values, nil, Cnt, ("negative test FAILED to reject: " ++ Tname)};
+            Res = CheckFn(al_cdr(Tc)),
+            case al_truthy(al_car(Res)) of
+                true -> {values, nil, Cnt, (FailPfx ++ Tname)};
                 false ->
                     case al_truthy(Verbose) of
-                        true -> print(("  [OK-REJECT] " ++ Tname ++ " -> " ++ Msg));
+                        true -> print(("  [OK-REJECT] " ++ Tname ++ " -> " ++ al_cdr(Res)));
                         false -> nil
                     end,
-                    xav_run_neg_tests_loop(al_cdr(Tests), al_wrap((Cnt + 1)), Verbose)
+                    xav_run_neg_cases(al_cdr(Tests), al_wrap((Cnt + 1)), Verbose, FailPfx, CheckFn)
             end
     end.
 
+%% Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
+% !caps: !io
+% -spec xav_run_neg_tests_loop(xai_neg_case_list(), integer(), any()) -> any().
+xav_run_neg_tests_loop(Tests, Cnt, Verbose) ->
+    xav_run_neg_cases(Tests, Cnt, Verbose, "negative test FAILED to reject: ", fun(Forms) -> {values, Ok, Msg, _Nf, _Ni} = xav_verify_ir_forms(Forms),
+    [Ok | Msg] end).
+
 %% Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
+% -spec xav_self_test_targets() -> xai_str_pair_list().
 xav_self_test_targets() ->
     [["verif_targets" | "bench/verify/verif_targets.aln"], ["mini_alien" | "bench/mini_alien.aln"], ["xa_fuzz" | "tools/xa_fuzz.aln"], ["xa_stdlib" | "src/xa_stdlib.aln"]].
 
 %% Dump and verify -O1 and -O2 live IR for each positive self-test target program.
 % !caps: (!io !fs-ro !exec)
+% -spec xav_run_pos_targets_loop(xai_str_pair_list(), string(), string(), integer(), integer(), any()) -> any().
 xav_run_pos_targets_loop(Targets, Comp, Td, TotFns, TotInsts, Verbose) ->
     case (Targets =:= nil orelse Targets =:= []) of
         true -> {values, true, TotFns, TotInsts, nil};
@@ -3866,6 +4145,7 @@ xav_run_pos_targets_loop(Targets, Comp, Td, TotFns, TotInsts, Verbose) ->
 
 %% Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
 % !caps: (!io !fs !exec)
+% -spec xav_run_cmp_i_reg(string(), string()) -> any().
 xav_run_cmp_i_reg(Comp, Td) ->
     Lp = (Td ++ "/reg_cmp_i.aln"),
     _W = write_file(Lp, ("(def leaf-le (a b) (<= a b))\n" ++ "(def leaf-ge (a b) (>= a b))\n" ++ "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n" ++ "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n")),
@@ -3891,10 +4171,12 @@ xav_air_id(X) ->
     end.
 
 %% Recognized AIR block terminators
+% -spec xav_air_term_op_p(any()) -> boolean().
 xav_air_term_op_p(Op) ->
     (is_list(Op) andalso ((Op =:= "jump") orelse (Op =:= "br") orelse (Op =:= "switch") orelse (Op =:= "ret") orelse (Op =:= "tailcall") orelse (Op =:= "tailcall.u") orelse (Op =:= "tailcall.clo") orelse (Op =:= "tailcall.rt") orelse (Op =:= "h.catch-ret") orelse (Op =:= "trap") orelse (Op =:= "unreachable"))).
 
 %% Tail clauses emitted at end of instructions / terminators by xa-air-print-mod
+% -spec xav_air_tail_clause_p(any()) -> boolean().
 xav_air_tail_clause_p(X) ->
     case (is_list(X) andalso X =/= []) of true -> begin
         H = xav_air_id(al_car(X)),
@@ -3902,6 +4184,7 @@ xav_air_tail_clause_p(X) ->
     end; false -> nil end.
 
 %% Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
+% -spec xav_air_split_clauses_loop(list(), list(), list()) -> {list(), list()}.
 xav_air_split_clauses_loop(Xs, Args, Cls) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [lists:reverse(Args) | lists:reverse(Cls)];
@@ -3914,6 +4197,7 @@ xav_air_split_clauses_loop(Xs, Args, Cls) ->
     end.
 
 %% Check whether clause list contains (attr key val) or bare key inside (attrs ...)
+% -spec xav_air_clauses_has_attr_p(list(), string()) -> boolean().
 xav_air_clauses_has_attr_p(Cls, Key) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> nil;
@@ -3939,6 +4223,7 @@ xav_air_clauses_has_attr_p(Cls, Key) ->
     end.
 
 %% Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
+% -spec xav_air_list_has_id_p(list(), string()) -> boolean().
 xav_air_list_has_id_p(Xs, Key) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -3955,6 +4240,7 @@ xav_air_list_has_id_p(Xs, Key) ->
     end.
 
 %% Extract effect names from function attrs list ((effects ...) ...)
+% -spec xav_air_fn_has_alloc_eff_p(list()) -> boolean().
 xav_air_fn_has_alloc_eff_p(Attrs) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> nil;
@@ -3971,6 +4257,7 @@ xav_air_fn_has_alloc_eff_p(Attrs) ->
     end.
 
 %% Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
+% -spec xav_air_type_str(any()) -> string().
 xav_air_type_str(Ty) ->
     case is_atom(Ty) of
         true -> al_str(Ty);
@@ -3984,6 +4271,7 @@ xav_air_type_str(Ty) ->
     end.
 
 %% Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
+% -spec xav_air_parse_params_loop(list(), xai_str_pair_list()) -> any().
 xav_air_parse_params_loop(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> {values, true, lists:reverse(Acc), nil};
@@ -4069,6 +4357,7 @@ xav_air_parse_blk_ref(X) ->
     end.
 
 %% Extract all SSA variable names (strings) referenced by a single AIR operand
+% -spec xav_air_opnd_vars(any(), xai_str_list()) -> xai_str_list().
 xav_air_opnd_vars(X, Acc) ->
     case ((X =:= nil orelse X =:= []) orelse (X =:= true) orelse is_number(X) orelse is_list(X)) of
         true -> Acc;
@@ -4098,6 +4387,7 @@ xav_air_opnd_vars(X, Acc) ->
     end.
 
 %% Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
+% -spec xav_air_opnds_vars_loop(list(), xai_str_list()) -> xai_str_list().
 xav_air_opnds_vars_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -4105,6 +4395,7 @@ xav_air_opnds_vars_loop(Xs, Acc) ->
     end.
 
 %% Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
+% -spec xav_air_collect_blk_opnds_loop(list(), list({string(), list()})) -> list({string(), list()}).
 xav_air_collect_blk_opnds_loop(Args, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -4212,6 +4503,7 @@ xav_air_term_info(Term) ->
     end.
 
 %% Collect all SSA argument variables passed along a terminator's list of `(target-block . args)` jump edges.
+% -spec xav_air_collect_tgts_vars(list({string(), list()}), xai_str_list()) -> xai_str_list().
 xav_air_collect_tgts_vars(Tgts, Acc) ->
     case (Tgts =:= nil orelse Tgts =:= []) of
         true -> Acc;
@@ -4221,6 +4513,7 @@ xav_air_collect_tgts_vars(Tgts, Acc) ->
 %% Parse all blocks of a function:
 %% Returns (values ok-p blks-list bname->id bname->arity err)
 %% Each parsed block is: (list bid bname bparams insts-list term)
+% -spec xav_air_parse_blk_body(list(), list(), string(), string()) -> any().
 xav_air_parse_blk_body(Forms, InstsAcc, FnName, Bname) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": empty block missing terminator")};
@@ -4247,6 +4540,7 @@ xav_air_parse_blk_body(Forms, InstsAcc, FnName, Bname) ->
     end.
 
 %% Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
+% -spec xav_air_parse_blocks_loop(list(), integer(), list(), xai_str_int_map(), xai_str_int_map(), string()) -> any().
 xav_air_parse_blocks_loop(Forms, Bid, Blks, B2i, B2a, FnName) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true ->
@@ -4289,6 +4583,7 @@ xav_air_parse_blocks_loop(Forms, Bid, Blks, B2i, B2a, FnName) ->
     end.
 
 %% Check all block targets in a block (terminator + embedded (blk ...) ops) & build succs/preds
+% -spec xav_air_check_tgt_list(list({string(), list()}), xai_str_int_map(), xai_str_int_map(), string(), string(), xai_int_list()) -> any().
 xav_air_check_tgt_list(Tgts, B2i, B2a, FnName, Bname, SuccsAcc) ->
     case (Tgts =:= nil orelse Tgts =:= []) of
         true -> {values, true, lists:reverse(SuccsAcc), nil};
@@ -4306,6 +4601,7 @@ xav_air_check_tgt_list(Tgts, B2i, B2a, FnName, Bname, SuccsAcc) ->
     end.
 
 %% Extract all block-reference operands (e.g. exception/catch handler targets) embedded inside a block's non-terminator instructions.
+% -spec xav_air_collect_inst_blk_refs(list(), list({string(), list()})) -> list({string(), list()}).
 xav_air_collect_inst_blk_refs(Insts, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> Acc;
@@ -4313,6 +4609,7 @@ xav_air_collect_inst_blk_refs(Insts, Acc) ->
     end.
 
 %% Validate every block's terminator and instruction block-references against `b2i`/`b2a` and build the CFG successor and predecessor maps.
+% -spec xav_air_build_cfg_loop(list(), xai_str_int_map(), xai_str_int_map(), string(), xai_int_list_map(), xai_int_list_map()) -> any().
 xav_air_build_cfg_loop(Blks, B2i, B2a, FnName, SuccsM, PredsM) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> {values, true, SuccsM, PredsM, nil};
@@ -4338,16 +4635,18 @@ xav_air_build_cfg_loop(Blks, B2i, B2a, FnName, SuccsM, PredsM) ->
     end.
 
 %% Record `from-b` as a CFG predecessor for each successor block ID in `sids`.
+% -spec xav_air_add_preds(xai_int_list(), integer(), xai_int_list_map()) -> xai_int_list_map().
 xav_air_add_preds(Sids, FromB, PredsM) ->
     case (Sids =:= nil orelse Sids =:= []) of
         true -> PredsM;
         false ->
             Sb = al_car(Sids),
-            Cur = maps:get(Sb, PredsM, nil),
+            Cur = al_map_get_or(PredsM, Sb, nil),
             xav_air_add_preds(al_cdr(Sids), FromB, al_put(PredsM, Sb, [FromB | Cur]))
     end.
 
 %% Reachability BFS/DFS from entry block 0
+% -spec xav_air_reach_loop(xai_int_list(), xai_int_list_map(), xai_int_set()) -> xai_int_set().
 xav_air_reach_loop(Wl, SuccsM, Seen) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> Seen;
@@ -4356,23 +4655,25 @@ xav_air_reach_loop(Wl, SuccsM, Seen) ->
             Rem = al_cdr(Wl),
             case maps:is_key(B, Seen) of
                 true -> xav_air_reach_loop(Rem, SuccsM, Seen);
-                false -> xav_air_reach_loop(xav_append_fast(maps:get(B, SuccsM, nil), Rem), SuccsM, al_put(Seen, B, true))
+                false -> xav_air_reach_loop(xav_append_fast(al_map_get_or(SuccsM, B, nil), Rem), SuccsM, al_put(Seen, B, true))
             end
     end.
 
 %% Iterative Dominator Computation on Reachable Blocks (map-set intersection)
+% -spec xav_air_map_inter_keys(list(K), #{K => V}, #{K => boolean()}) -> #{K => boolean()}.
 xav_air_map_inter_keys(Ks, B, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
         false ->
-            K = al_car(Ks),
-            xav_air_map_inter_keys(al_cdr(Ks), B, case maps:is_key(K, B) of
-    true -> al_put(Acc, K, true);
+            Key = al_car(Ks),
+            xav_air_map_inter_keys(al_cdr(Ks), B, case maps:is_key(Key, B) of
+    true -> al_put(Acc, Key, true);
     false -> Acc
 end)
     end.
 
-%% Compute the set intersection of two block-ID maps, iterating over the smaller map for speed.
+%% Compute the set intersection of two maps by key, iterating over the smaller map for speed.
+% -spec xav_air_map_inter(#{K => V}, #{K => V}) -> #{K => boolean()}.
 xav_air_map_inter(A, B) ->
     case (al_len(A) =< al_len(B)) of
         true -> xav_air_map_inter_keys(maps:keys(A), B, #{});
@@ -4380,6 +4681,7 @@ xav_air_map_inter(A, B) ->
     end.
 
 %% Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
+% -spec xav_air_init_dom_loop(xai_int_list(), xai_int_set(), xai_dom_map()) -> xai_dom_map().
 xav_air_init_dom_loop(Rblks, AllReach, DomM) ->
     case (Rblks =:= nil orelse Rblks =:= []) of
         true -> DomM;
@@ -4392,6 +4694,7 @@ end))
     end.
 
 %% Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
+% -spec xav_air_inter_preds(xai_int_list(), xai_int_set(), xai_dom_map(), any()) -> any().
 xav_air_inter_preds(Preds, Reach, DomM, Acc) ->
     case (Preds =:= nil orelse Preds =:= []) of
         true -> Acc;
@@ -4409,6 +4712,7 @@ end)
     end.
 
 %% Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
+% -spec xav_air_dom_pass(xai_int_list(), xai_int_set(), xai_int_list_map(), xai_dom_map(), boolean()) -> any().
 xav_air_dom_pass(Rblks, Reach, PredsM, DomM, Changed) ->
     case (Rblks =:= nil orelse Rblks =:= []) of
         true -> {values, DomM, Changed};
@@ -4417,7 +4721,7 @@ xav_air_dom_pass(Rblks, Reach, PredsM, DomM, Changed) ->
             case (B =:= 0) of
                 true -> xav_air_dom_pass(al_cdr(Rblks), Reach, PredsM, DomM, Changed);
                 false ->
-                    Inter = xav_air_inter_preds(maps:get(B, PredsM, nil), Reach, DomM, nil),
+                    Inter = xav_air_inter_preds(al_map_get_or(PredsM, B, nil), Reach, DomM, nil),
                     Nd = al_put(case (Inter =:= nil orelse Inter =:= []) of
     true -> #{};
     false -> Inter
@@ -4432,6 +4736,7 @@ end, B, true),
 
 %% Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
 %% Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
+% -spec xav_air_rpo_loop(list(xai_rpo_frame()), xai_int_list_map(), xai_int_set(), xai_int_list()) -> any().
 xav_air_rpo_loop(Stk, SuccsM, Vis, Po) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> {values, Po, Vis};
@@ -4446,16 +4751,13 @@ xav_air_rpo_loop(Stk, SuccsM, Vis, Po) ->
                     Stk1 = [[B | al_cdr(Srem)] | al_cdr(Stk)],
                     case maps:is_key(S, Vis) of
                         true -> xav_air_rpo_loop(Stk1, SuccsM, Vis, Po);
-                        false ->
-                            xav_air_rpo_loop([[S | case maps:is_key(S, SuccsM) of
-    true -> maps:get(S, SuccsM, nil);
-    false -> nil
-end] | Stk1], SuccsM, al_put(Vis, S, true), Po)
+                        false -> xav_air_rpo_loop([[S | al_map_get_or(SuccsM, S, nil)] | Stk1], SuccsM, al_put(Vis, S, true), Po)
                     end
             end
     end.
 
 %% Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
+% -spec xav_air_dom_fixpt(xai_int_list(), xai_int_set(), xai_int_list_map(), xai_dom_map(), integer(), string()) -> any().
 xav_air_dom_fixpt(Rpo, Reach, PredsM, DomM, Iters, FnName) ->
     case (Iters =< 0) of
         true -> {values, nil, DomM, (FnName ++ ": AIR dominator fixed-point did not converge")};
@@ -4470,6 +4772,7 @@ xav_air_dom_fixpt(Rpo, Reach, PredsM, DomM, Iters, FnName) ->
 %% Collect SSA defs across the function & reject duplicate defs.
 %% Entry block params may mirror function params (exact same names).
 %% Returns (values ok-p def-blk def-pos val-ty err)
+% -spec xav_air_reg_defs_loop(xai_str_pair_list(), integer(), integer(), xai_str_int_map(), xai_str_int_map(), xai_str_str_map(), string(), xai_str_set()) -> any().
 xav_air_reg_defs_loop(Defs, Bid, Pos, DefBlk, DefPos, ValTy, FnName, AllowDupM) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> {values, true, DefBlk, DefPos, ValTy, nil};
@@ -4484,6 +4787,7 @@ xav_air_reg_defs_loop(Defs, Bid, Pos, DefBlk, DefPos, ValTy, FnName, AllowDupM) 
     end.
 
 %% Register every instruction destination in a block into the SSA definition block/position/type maps, rejecting duplicate SSA definitions.
+% -spec xav_air_reg_insts_defs(list(), integer(), integer(), xai_str_int_map(), xai_str_int_map(), xai_str_str_map(), string()) -> any().
 xav_air_reg_insts_defs(Insts, Bid, Idx, DefBlk, DefPos, ValTy, FnName) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> {values, true, DefBlk, DefPos, ValTy, nil};
@@ -4497,6 +4801,7 @@ xav_air_reg_insts_defs(Insts, Bid, Idx, DefBlk, DefPos, ValTy, FnName) ->
     end.
 
 %% Register all block-parameter and instruction SSA definitions across a function (allowing entry block params to match function params).
+% -spec xav_air_collect_all_defs(list(), xai_str_set(), xai_str_int_map(), xai_str_int_map(), xai_str_str_map(), string()) -> any().
 xav_air_collect_all_defs(Blks, FnParamsM, DefBlk, DefPos, ValTy, FnName) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> {values, true, DefBlk, DefPos, ValTy, nil};
@@ -4522,6 +4827,7 @@ xav_air_collect_all_defs(Blks, FnParamsM, DefBlk, DefPos, ValTy, FnName) ->
     end.
 
 %% Check strict dominance of every SSA variable use in reachable blocks
+% -spec xav_air_check_uses_list(xai_str_list(), integer(), integer(), xai_int_set(), xai_str_int_map(), xai_str_int_map(), string(), string()) -> any().
 xav_air_check_uses_list(Vars, Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> nil;
@@ -4543,6 +4849,7 @@ xav_air_check_uses_list(Vars, Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname) ->
     end.
 
 %% Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
+% -spec xav_air_check_blk_dom_insts(list(), integer(), integer(), xai_int_set(), xai_str_int_map(), xai_str_int_map(), string(), string()) -> any().
 xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
@@ -4557,6 +4864,7 @@ xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname
     end.
 
 %% Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
+% -spec xav_air_check_all_dom(list(), xai_int_set(), xai_dom_map(), xai_str_int_map(), xai_str_int_map(), string()) -> any().
 xav_air_check_all_dom(Blks, Reach, DomM, DefBlk, DefPos, FnName) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> nil;
@@ -4585,15 +4893,13 @@ xav_air_check_all_dom(Blks, Reach, DomM, DefBlk, DefPos, FnName) ->
     end.
 
 %% Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p)
+% -spec xav_air_inst_is_safepoint_p(list(), xai_str_set()) -> boolean().
 xav_air_inst_is_safepoint_p(Ins, FnEffMap) ->
     Op = al_nth(1, Ins),
     Args = al_nth(2, Ins),
     Cls = al_nth(3, Ins),
     case ((Op =:= "call") orelse (Op =:= "call.u")) of
-        true -> C0 = case (is_list(Args) andalso Args =/= []) of
-            true -> al_car(Args);
-            false -> nil
-        end,
+        true -> C0 = al_list_head_or(Args, nil),
         case ((is_list(C0) andalso C0 =/= []) andalso (xav_air_id(al_car(C0)) =:= "sym") andalso al_pairp(al_cdr(C0))) of
             true ->
                 Cn = xav_air_id(al_nth(1, C0)),
@@ -4616,11 +4922,13 @@ xav_air_inst_is_safepoint_p(Ins, FnEffMap) ->
     end.
 
 %% Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks.
+% -spec xav_air_is_any_call_p(string()) -> boolean().
 xav_air_is_any_call_p(Op) ->
     ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.clo") orelse (Op =:= "call.rt") orelse (Op =:= "h.mv.call")).
 
 %% Rule P1 + Alloc->Init->Tag Forward CFG Dataflow
 %% State at each block: (list defd-ptrs poisoned-ptrs untagged-allocs)
+% -spec xav_air_p1_check_poisoned(xai_str_list(), xai_str_set(), string(), string()) -> any().
 xav_air_p1_check_poisoned(Vars, Pois, FnName, Bname) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> nil;
@@ -4631,6 +4939,7 @@ xav_air_p1_check_poisoned(Vars, Pois, FnName, Bname) ->
     end.
 
 %% Enforce Rule P1 by rejecting any live raw heap `ptr` passed directly as an argument to a safepointing call or tailcall.
+% -spec xav_air_p1_check_call_args(xai_str_list(), xai_str_set(), string(), string(), string()) -> any().
 xav_air_p1_check_call_args(Vars, Defd, Op, FnName, Bname) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> nil;
@@ -4641,6 +4950,7 @@ xav_air_p1_check_call_args(Vars, Defd, Op, FnName, Bname) ->
     end.
 
 %% Record newly defined heap `ptr` results (excluding stack `l.alloca`) in `defd` and mark `l.alloc`/`l.alloc.fill` pointers as untagged until `l.tag`.
+% -spec xav_air_p1_add_dsts(xai_str_pair_list(), string(), xai_str_set(), xai_str_set()) -> {xai_str_set(), xai_str_set()}.
 xav_air_p1_add_dsts(Dsts, Op, Defd, Untag) ->
     case (Dsts =:= nil orelse Dsts =:= []) of
         true -> [Defd | Untag];
@@ -4660,6 +4970,7 @@ end)
     end.
 
 %% Abstractly step a block's instructions for Rule P1 and Alloc-Init-Tag: reject poisoned ptr uses, ptr call args, and untagged allocs at safepoints, poisoning live ptrs on GC.
+% -spec xav_air_p1_step_insts(list(), xai_str_set(), xai_str_set(), xai_str_set(), xai_str_set(), string(), string()) -> any().
 xav_air_p1_step_insts(Insts, Defd, Pois, Untag, FnEffMap, FnName, Bname) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> {values, true, [Defd, Pois, Untag], nil};
@@ -4708,6 +5019,7 @@ xav_air_p1_step_insts(Insts, Defd, Pois, Untag, FnEffMap, FnName, Bname) ->
     end.
 
 %% Clear poison bits for SSA names being freshly (re)defined by an instruction or block parameter list.
+% -spec xav_air_p1_del_dsts(xai_str_pair_list(), xai_str_set()) -> xai_str_set().
 xav_air_p1_del_dsts(Dsts, Pois) ->
     case (Dsts =:= nil orelse Dsts =:= []) of
         true -> Pois;
@@ -4720,14 +5032,17 @@ end)
     end.
 
 %% Join two Rule P1 abstract states at a CFG merge by unioning their live-ptr, poisoned-ptr, and untagged-alloc sets.
+% -spec xav_air_p1_st_merge(xai_p1_state(), xai_p1_state()) -> xai_p1_state().
 xav_air_p1_st_merge(S1, S2) ->
     [xav_map_union(al_nth(0, S1), al_nth(0, S2)), xav_map_union(al_nth(1, S1), al_nth(1, S2)), xav_map_union(al_nth(2, S1), al_nth(2, S2))].
 
 %% Check exact equality of two Rule P1 3-set abstract states to detect fixed-point convergence.
+% -spec xav_air_p1_st_eq_p(xai_p1_state(), xai_p1_state()) -> boolean().
 xav_air_p1_st_eq_p(S1, S2) ->
     case al_truthy(xav_set_eq_p(al_nth(0, S1), al_nth(0, S2))) of true -> case al_truthy(xav_set_eq_p(al_nth(1, S1), al_nth(1, S2))) of true -> xav_set_eq_p(al_nth(2, S1), al_nth(2, S2)); false -> nil end; false -> nil end.
 
 %% Insert any `ptr`-typed block parameters into the active live-heap-pointer set at block entry.
+% -spec xav_air_p1_add_param_ptrs(xai_str_pair_list(), xai_str_set()) -> xai_str_set().
 xav_air_p1_add_param_ptrs(Bparams, Defd) ->
     case (Bparams =:= nil orelse Bparams =:= []) of
         true -> Defd;
@@ -4740,6 +5055,7 @@ end)
     end.
 
 %% Propagate a block's Rule P1 exit state into successor blocks (poisoning live ptrs along exception-handler edges) and enqueue changed successors.
+% -spec xav_air_p1_prop_succs(xai_int_list(), xai_p1_state(), boolean(), xai_p1_state_map(), xai_int_list()) -> any().
 xav_air_p1_prop_succs(Sids, OutSt, IsHandlerP, InM, Wl) ->
     case (Sids =:= nil orelse Sids =:= []) of
         true -> {values, InM, Wl};
@@ -4762,15 +5078,13 @@ xav_air_p1_prop_succs(Sids, OutSt, IsHandlerP, InM, Wl) ->
     end.
 
 %% Determine whether an AIR terminator (`tailcall*`) can trigger GC using transitive callee effects and explicit `nogc`/`safepoint` attributes.
+% -spec xav_air_term_is_safepoint_p(list(), xai_str_set()) -> boolean().
 xav_air_term_is_safepoint_p(Term, FnEffMap) ->
     Op = al_nth(1, Term),
     Args = al_nth(2, Term),
     Cls = al_nth(3, Term),
     case ((Op =:= "tailcall") orelse (Op =:= "tailcall.u")) of
-        true -> C0 = case (is_list(Args) andalso Args =/= []) of
-            true -> al_car(Args);
-            false -> nil
-        end,
+        true -> C0 = al_list_head_or(Args, nil),
         case ((is_list(C0) andalso C0 =/= []) andalso (xav_air_id(al_car(C0)) =:= "sym") andalso al_pairp(al_cdr(C0))) of
             true ->
                 Cn = xav_air_id(al_nth(1, C0)),
@@ -4790,6 +5104,7 @@ xav_air_term_is_safepoint_p(Term, FnEffMap) ->
     end.
 
 %% Worklist dataflow driver verifying Rule P1 and Alloc-Init-Tag across all reachable blocks, terminators, and handler edges of an AIR function.
+% -spec xav_air_p1_wl_loop(xai_int_list(), xai_inst_map(), xai_str_int_map(), xai_str_set(), xai_p1_state_map(), string(), integer()) -> any().
 xav_air_p1_wl_loop(Wl, BlkM, B2i, FnEffMap, InM, FnName, Steps) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> nil;
@@ -4839,6 +5154,7 @@ xav_air_p1_wl_loop(Wl, BlkM, B2i, FnEffMap, InM, FnName, Steps) ->
     end.
 
 %% Map a list of `(block-name . args)` edge targets to their numeric block IDs via `b2i`.
+% -spec xav_air_tgts_to_ids(list({string(), list()}), xai_str_int_map(), xai_int_list()) -> xai_int_list().
 xav_air_tgts_to_ids(Tgts, B2i, Acc) ->
     case (Tgts =:= nil orelse Tgts =:= []) of
         true -> lists:reverse(Acc);
@@ -4846,6 +5162,7 @@ xav_air_tgts_to_ids(Tgts, B2i, Acc) ->
     end.
 
 %% Build a block-ID-to-block-record lookup map for O(1) block access during worklist verification.
+% -spec xav_air_index_blks_m(list(), xai_inst_map()) -> xai_inst_map().
 xav_air_index_blks_m(Blks, M) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> M;
@@ -4853,6 +5170,7 @@ xav_air_index_blks_m(Blks, M) ->
     end.
 
 %% Verify a single parsed AIR (func ...) form
+% -spec xav_air_verify_fn_form(any(), xai_str_set()) -> any().
 xav_air_verify_fn_form(Fform, FnEffMap) ->
     case (not ((is_list(Fform) andalso Fform =/= []) andalso (xav_air_id(al_car(Fform)) =:= "func") andalso (xav_list_len(Fform) >= 6))) of
         true -> {values, nil, "malformed (func ...) form"};
@@ -4892,10 +5210,7 @@ xav_air_verify_fn_form(Fform, FnEffMap) ->
                                             case (OkD =:= nil orelse OkD =:= []) of
                                                 true -> {values, nil, ErrD};
                                                 false ->
-                                                    {values, Rpo, Reach} = xav_air_rpo_loop([[0 | case maps:is_key(0, SuccsM) of
-    true -> maps:get(0, SuccsM, nil);
-    false -> nil
-end]], SuccsM, al_put(#{}, 0, true), nil),
+                                                    {values, Rpo, Reach} = xav_air_rpo_loop([[0 | al_map_get_or(SuccsM, 0, nil)]], SuccsM, al_put(#{}, 0, true), nil),
                                                     Dom0 = xav_air_init_dom_loop(Rpo, Reach, #{}),
                                                     MaxIt = al_wrap((al_wrap((4 * xav_list_len(Rpo))) + 64)),
                                                     {values, OkDom, DomM, DomConvErr} = xav_air_dom_fixpt(Rpo, Reach, PredsM, Dom0, MaxIt, FnName),
@@ -4925,27 +5240,22 @@ end]], SuccsM, al_put(#{}, 0, true), nil),
     end.
 
 %% Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
+% -spec xav_air_p1_add_param_ptrs_all(xai_str_pair_list(), xai_str_set()) -> xai_str_set().
 xav_air_p1_add_param_ptrs_all(Ps, M) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> M;
-        false -> xav_air_p1_add_param_ptrs_all(al_cdr(Ps), al_put(M, al_car(al_car(Ps)), true))
-    end.
+    xav_list_fold(fun(Acc, P) -> al_put(Acc, al_car(P), true) end, M, Ps).
 
-%% Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `v` for all function parameters.
-xav_air_init_fp_map(Ps, V, M) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> M;
-        false -> xav_air_init_fp_map(al_cdr(Ps), V, al_put(M, al_car(al_car(Ps)), V))
-    end.
+%% Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `val` for all function parameters.
+% -spec xav_air_init_fp_map(list({K, A}), V, #{K => V}) -> #{K => V}.
+xav_air_init_fp_map(Ps, Val, M) ->
+    xav_list_fold(fun(Acc, P) -> al_put(Acc, al_car(P), Val) end, M, Ps).
 
 %% Seed the SSA value-type map with the declared types of all function parameters.
+% -spec xav_air_init_fp_ty(xai_str_pair_list(), xai_str_str_map()) -> xai_str_str_map().
 xav_air_init_fp_ty(Ps, M) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> M;
-        false -> xav_air_init_fp_ty(al_cdr(Ps), al_put(M, al_car(al_car(Ps)), al_cdr(al_car(Ps))))
-    end.
+    xav_list_fold(fun(Acc, P) -> al_put(Acc, al_car(P), al_cdr(P)) end, M, Ps).
 
 %% Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
+% -spec xav_air_scan_mod_items(list(), list(), xai_str_set()) -> any().
 xav_air_scan_mod_items(Items, Fns, FnEffMap) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> {values, lists:reverse(Fns), FnEffMap};
@@ -4969,6 +5279,7 @@ end);
     end.
 
 %% Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
+% -spec xav_air_verify_fns_loop(list(), xai_str_set(), integer()) -> any().
 xav_air_verify_fns_loop(Fns, FnEffMap, Cnt) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> {values, true, "OK", Cnt};
@@ -4981,6 +5292,7 @@ xav_air_verify_fns_loop(Fns, FnEffMap, Cnt) ->
     end.
 
 %% Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!)
+% -spec xav_air_eff_raw_inst_sp_p(any(), xai_str_set()) -> boolean().
 xav_air_eff_raw_inst_sp_p(Form, FnEffMap) ->
     case (not (is_list(Form) andalso Form =/= [])) of
         true -> nil;
@@ -4993,6 +5305,7 @@ xav_air_eff_raw_inst_sp_p(Form, FnEffMap) ->
     end.
 
 %% Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
+% -spec xav_air_eff_scan_stmts(list(), xai_str_set()) -> boolean().
 xav_air_eff_scan_stmts(Stmts, FnEffMap) ->
     case (Stmts =:= nil orelse Stmts =:= []) of
         true -> nil;
@@ -5003,6 +5316,7 @@ xav_air_eff_scan_stmts(Stmts, FnEffMap) ->
     end.
 
 %% Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
+% -spec xav_air_eff_scan_blks(list(), xai_str_set()) -> boolean().
 xav_air_eff_scan_blks(Blks, FnEffMap) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> nil;
@@ -5013,6 +5327,7 @@ xav_air_eff_scan_blks(Blks, FnEffMap) ->
     end.
 
 %% Skip optional function `(attrs ...)` and check whether an AIR function's body can trigger a safepoint under the current effect map.
+% -spec xav_air_eff_fn_body_sp_p(any(), xai_str_set()) -> boolean().
 xav_air_eff_fn_body_sp_p(FnForm, FnEffMap) ->
     case (not ((is_list(FnForm) andalso FnForm =/= []) andalso (xav_list_len(FnForm) >= 6))) of
         true -> nil;
@@ -5026,13 +5341,14 @@ xav_air_eff_fn_body_sp_p(FnForm, FnEffMap) ->
     end.
 
 %% Run one monotone pass marking AIR functions as safepointing whenever their bodies call an already-marked callee or allocating op.
+% -spec xav_air_eff_pass(list(), xai_str_set(), boolean()) -> any().
 xav_air_eff_pass(Fns, FnEffMap, Changed) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> {values, FnEffMap, Changed};
         false ->
             FnForm = al_car(Fns),
             Fname = xav_air_id(al_nth(1, FnForm)),
-            case ((Fname =:= nil orelse Fname =:= []) orelse (maps:is_key(Fname, FnEffMap) andalso al_truthy(maps:get(Fname, FnEffMap, nil)))) of
+            case ((Fname =:= nil orelse Fname =:= []) orelse al_truthy(al_map_get_or(FnEffMap, Fname, nil))) of
                 true -> xav_air_eff_pass(al_cdr(Fns), FnEffMap, Changed);
                 false -> case al_truthy(xav_air_eff_fn_body_sp_p(FnForm, FnEffMap)) of
                     true -> xav_air_eff_pass(al_cdr(Fns), al_put(FnEffMap, Fname, true), true);
@@ -5042,6 +5358,7 @@ xav_air_eff_pass(Fns, FnEffMap, Changed) ->
     end.
 
 %% Compute the transitive safepoint effect closure across all functions in an AIR module so callees cannot lie about `nogc`/purity.
+% -spec xav_air_eff_fixpt(list(), xai_str_set(), integer()) -> any().
 xav_air_eff_fixpt(Fns, FnEffMap, Iters) ->
     case (Iters =< 0) of
         true -> {values, nil, FnEffMap, "AIR transitive safepoint effect closure did not converge"};
@@ -5071,6 +5388,7 @@ xav_air_verify_mod(ModForm) ->
     end.
 
 %% Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
+% -spec xav_amir_check_inst_bounds(any(), string(), integer(), xai_str_set(), xai_str_set()) -> any().
 xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR instruction is not a list");
@@ -5171,6 +5489,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
     end.
 
 %% Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
+% -spec xav_amir_check_bounds_loop(list(), integer(), string(), xai_str_set(), xai_str_set()) -> any().
 xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
@@ -5220,26 +5539,32 @@ xav_amir_mem_info(Ins) ->
 %%   7: saved-offs    (HAMT map of reg-id -> rbp-off where callee-saved reg was saved)
 %%   8: aux           (32-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask)
 %%   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
+% -spec xav_amir_mk_st(integer(), integer(), integer(), integer(), integer(), integer(), xai_rslots_map(), xai_int_int_map(), integer(), integer()) -> list().
 xav_amir_mk_st(Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx) ->
     [Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx].
 
 %% Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, all GPRs tagged, and empty raw/saved slot maps.
+% -spec xav_amir_entry_st() -> list().
 xav_amir_entry_st() ->
     xav_amir_mk_st(0, 0, 0, 4096, 0, 1431655765, #{}, #{}, 0, 0).
 
 %% Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
+% -spec xav_amir_hdr_has_p(integer(), integer()) -> boolean().
 xav_amir_hdr_has_p(Aux, R) ->
     (not ((Aux band xav_bit(R)) =:= 0)).
 
 %% Test whether register `r` is proven to hold a fixnum (low 3 bits zero) in packed provenance mask `aux`.
+% -spec xav_amir_fx_has_p(integer(), integer()) -> boolean().
 xav_amir_fx_has_p(Aux, R) ->
     (not (((Aux bsr 16) band xav_bit(R)) =:= 0)).
 
 %% Pack the 16-bit header-word provenance mask and 16-bit proven-fixnum mask into a single 32-bit `aux` word.
+% -spec xav_amir_pack_aux(integer(), integer()) -> integer().
 xav_amir_pack_aux(Hdr, Fx) ->
     ((Hdr band 65535) bor al_wrap(((Fx band 65535) bsl 16))).
 
 %% Update packed header-word (`hdr`) and proven-fixnum (`fx`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
+% -spec xav_amir_step_aux(list(), any(), integer(), integer(), integer(), integer()) -> integer().
 xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Wmask) ->
     Op = al_car(Ins),
     Notw = ((Wmask bxor 65535) band 65535),
@@ -5283,6 +5608,7 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Wmask) ->
     xav_amir_pack_aux(H1, Fx1).
 
 %% Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
+% -spec xav_amir_cs_saved_bit(integer()) -> integer().
 xav_amir_cs_saved_bit(R) ->
     case R of
         3 -> 8;
@@ -5292,6 +5618,7 @@ xav_amir_cs_saved_bit(R) ->
     end.
 
 %% Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its dirty-status bit in the MIR abstract state flags.
+% -spec xav_amir_cs_dirty_bit(integer()) -> integer().
 xav_amir_cs_dirty_bit(R) ->
     case R of
         3 -> 64;
@@ -5301,10 +5628,12 @@ xav_amir_cs_dirty_bit(R) ->
     end.
 
 %% AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!)
+% -spec xav_amir_is_gc_slot_p(boolean(), boolean(), integer(), integer()) -> boolean().
 xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, Off) ->
     case al_truthy(Framed) of true -> case al_truthy(HasPushi) of true -> ((Nslots > 0) andalso (Off =< -16) andalso (Off >= al_wrap((-8 * al_wrap((Nslots + 1)))))); false -> nil end; false -> nil end.
 
 %% Taint every 8-byte aligned GC root slot overlapping `[lo, hi)` within `[gc-lo, -8)` as holding raw/unrooted data.
+% -spec xav_amir_taint_gc_range(integer(), integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
 xav_amir_taint_gc_range(Lo, Hi, GcLo, Rslots) ->
     Alo = case (Lo > GcLo) of
         true -> Lo;
@@ -5320,6 +5649,7 @@ xav_amir_taint_gc_range(Lo, Hi, GcLo, Rslots) ->
     end.
 
 %% Check whether any tainted stack offset in `ks` falls inside the active GC root-slot range.
+% -spec xav_amir_rslots_has_gc_loop(xai_int_list(), xai_rslots_map(), boolean(), boolean(), integer()) -> boolean().
 xav_amir_rslots_has_gc_loop(Ks, Rslots, Framed, HasPushi, Nslots) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
@@ -5330,6 +5660,7 @@ xav_amir_rslots_has_gc_loop(Ks, Rslots, Framed, HasPushi, Nslots) ->
     end.
 
 %% Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
+% -spec xav_amir_rslots_has_gc_p(xai_rslots_map(), boolean(), boolean(), integer()) -> boolean().
 xav_amir_rslots_has_gc_p(Rslots, Framed, HasPushi, Nslots) ->
     case ((not al_truthy(Framed)) orelse (not al_truthy(HasPushi)) orelse (Nslots =< 0) orelse (al_len(Rslots) =:= 0)) of
         true -> nil;
@@ -5337,46 +5668,33 @@ xav_amir_rslots_has_gc_p(Rslots, Framed, HasPushi, Nslots) ->
     end.
 
 %% Check whether a stack write spanning `[lo, hi)` overlaps any 8-byte slot holding a saved callee-saved register.
+% -spec xav_amir_soffs_overlap_p(xai_int_list(), xai_int_int_map(), integer(), integer()) -> boolean().
 xav_amir_soffs_overlap_p(Ks, Soffs, Lo, Hi) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false ->
-            Off = maps:get(al_car(Ks), Soffs, nil),
-            case ((Lo < al_wrap((Off + 8))) andalso (Hi > Off)) of
-                true -> true;
-                false -> xav_amir_soffs_overlap_p(al_cdr(Ks), Soffs, Lo, Hi)
-            end
-    end.
+    xav_list_any_p(fun(K) -> Off = maps:get(K, Soffs, nil),
+    ((Lo < al_wrap((Off + 8))) andalso (Hi > Off)) end, Ks).
 
 %% True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
+% -spec xav_amir_soffs_popped_p(xai_int_list(), xai_int_int_map(), integer()) -> boolean().
 xav_amir_soffs_popped_p(Ks, Soffs, NrspRbp) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> nil;
-        false -> case (maps:get(al_car(Ks), Soffs, nil) < NrspRbp) of
-            true -> true;
-            false -> xav_amir_soffs_popped_p(al_cdr(Ks), Soffs, NrspRbp)
-        end
-    end.
+    xav_list_any_p(fun(K) -> (maps:get(K, Soffs, nil) < NrspRbp) end, Ks).
 
 %% Compare every key in `ks` for identical saved-register stack offsets across two `soffs` maps.
+% -spec xav_amir_soffs_eq_loop(xai_int_list(), xai_int_int_map(), xai_int_int_map()) -> boolean().
 xav_amir_soffs_eq_loop(Ks, A, B) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false -> case (maps:is_key(al_car(Ks), B) andalso (maps:get(al_car(Ks), A, nil) =:= maps:get(al_car(Ks), B, nil))) of
-            true -> xav_amir_soffs_eq_loop(al_cdr(Ks), A, B);
-            false -> nil
-        end
-    end.
+    xav_list_all_p(fun(K) -> (maps:is_key(K, B) andalso (maps:get(K, A, nil) =:= maps:get(K, B, nil))) end, Ks).
 
 %% Return true when two callee-saved register offset maps have identical entries.
+% -spec xav_amir_soffs_eq_p(xai_int_int_map(), xai_int_int_map()) -> boolean().
 xav_amir_soffs_eq_p(A, B) ->
     case (al_len(A) =:= al_len(B)) of true -> xav_amir_soffs_eq_loop(maps:keys(A), A, B); false -> nil end.
 
 %% Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
+% -spec xav_amir_st_eq_p(list(), list()) -> boolean().
 xav_amir_st_eq_p(S1, S2) ->
     case (al_nth(0, S1) =:= al_nth(0, S2)) of true -> case (al_nth(1, S1) =:= al_nth(1, S2)) of true -> case (al_nth(2, S1) =:= al_nth(2, S2)) of true -> case (al_nth(3, S1) =:= al_nth(3, S2)) of true -> case (al_nth(4, S1) =:= al_nth(4, S2)) of true -> case (al_nth(5, S1) =:= al_nth(5, S2)) of true -> case (al_nth(8, S1) =:= al_nth(8, S2)) of true -> case (al_nth(9, S1) =:= al_nth(9, S2)) of true -> case al_truthy(xav_rslots_eq_p(al_nth(6, S1), al_nth(6, S2))) of true -> xav_amir_soffs_eq_p(al_nth(7, S1), al_nth(7, S2)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
 
 %% Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
+% -spec xav_amir_st_merge(list(), list(), string(), integer()) -> any().
 xav_amir_st_merge(Old, New, FnName, Blk) ->
     Rsp1 = al_nth(0, Old),
     Rsp2 = al_nth(0, New),
@@ -5403,6 +5721,7 @@ xav_amir_st_merge(Old, New, FnName, Blk) ->
     end.
 
 %% Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
+% -spec xav_amir_update_vkind(list(), any(), integer(), integer(), integer(), integer(), boolean(), boolean(), integer(), integer(), integer(), integer(), xai_rslots_map(), integer(), xai_str_set()) -> any().
 xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPushi, Nslots, Amask, Aux, Vk, Rslots, Nfx, CodeLbls) ->
     Op = al_car(Ins),
     GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
@@ -5584,6 +5903,7 @@ end, Nfx}
     end.
 
 %% Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
+% -spec xav_amir_step_inst(list(), any(), integer(), integer(), integer(), list(), string(), integer(), any(), boolean(), xai_str_int_map(), list(), xai_str_set()) -> any().
 xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, IsJtblLast, L2b, RtTbls, CodeLbls) ->
     Op = al_car(Ins),
     Rsp = al_nth(0, St),
@@ -5998,6 +6318,7 @@ end)};
     end.
 
 %% Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
+% -spec xav_vk_clobber_mask_loop(integer(), integer(), integer()) -> integer().
 xav_vk_clobber_mask_loop(Vk, Mask, R) ->
     case (R >= 16) of
         true -> Vk;
@@ -6010,6 +6331,7 @@ xav_vk_clobber_mask_loop(Vk, Mask, R) ->
     end.
 
 %% Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
+% -spec xav_amir_exec_blk(integer(), integer(), xai_inst_map(), list(), string(), any(), boolean(), xai_str_int_map(), list(), xai_str_set(), xai_edge_list(), any(), integer(), integer(), integer()) -> any().
 xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, L2b, RtTbls, CodeLbls, CatchEdges, PrevIns, PrevVk, PrevAux, PrevNfx) ->
     case (Idx >= End) of
         true -> {values, true, St, CatchEdges, nil};
@@ -6036,6 +6358,7 @@ xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, L2b, RtTbls, Code
     end.
 
 %% Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
+% -spec xav_amir_prop_edges(xai_edge_list(), xai_state_map(), xai_int_list(), string()) -> any().
 xav_amir_prop_edges(Edges, InStates, Wl, FnName) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> {values, true, InStates, Wl, nil};
@@ -6057,7 +6380,8 @@ xav_amir_prop_edges(Edges, InStates, Wl, FnName) ->
             end
     end.
 
-%% Pair each successor block ID in `succs` with the same outgoing MIR state `st`.
+%% Pair each successor key in `succs` with the same outgoing state `st`.
+% -spec xav_amir_make_edges(list(A), B, list({A, B})) -> list({A, B}).
 xav_amir_make_edges(Succs, St, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
@@ -6067,6 +6391,7 @@ xav_amir_make_edges(Succs, St, Acc) ->
 %% Recognize AIR switch jump-table dispatch:
 %%   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 %% Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
+% -spec xav_amir_jtbl_find_mov(xai_inst_map(), integer(), integer(), integer(), integer()) -> any().
 xav_amir_jtbl_find_mov(Imap, StartIdx, CurIdx, DstReg, Rem) ->
     case ((CurIdx < StartIdx) orelse (Rem < 0)) of
         true -> nil;
@@ -6092,6 +6417,7 @@ xav_amir_jtbl_find_mov(Imap, StartIdx, CurIdx, DstReg, Rem) ->
     end.
 
 %% Collect block IDs for all jump-table arm (`xjta_*`) and default (`xjtd_*`) labels in a function as conservative indirect-jump successors.
+% -spec xav_amir_collect_xjta_loop(list(), xai_str_int_map(), xai_int_list()) -> xai_int_list().
 xav_amir_collect_xjta_loop(Llist, L2b, Acc) ->
     case (Llist =:= nil orelse Llist =:= []) of
         true -> Acc;
@@ -6104,6 +6430,7 @@ xav_amir_collect_xjta_loop(Llist, L2b, Acc) ->
     end.
 
 %% Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
+% -spec xav_amir_block_succs(integer(), integer(), xai_int_list_map(), xai_inst_map(), list(), xai_str_int_map(), string()) -> any().
 xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
     Br = maps:get(B, Bmap, nil),
     S = al_nth(0, Br),
@@ -6130,6 +6457,7 @@ xav_amir_block_succs(B, Nb, Bmap, Imap, Llist, L2b, FnName) ->
 %%   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
 %%   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 %% Requires slow != fall-blk (either a trap label or a distinct local block)!
+% -spec xav_amir_fallthrough_fx_mask(xai_inst_map(), integer(), integer(), xai_str_int_map(), integer()) -> integer().
 xav_amir_fallthrough_fx_mask(Imap, S, E, L2b, FallBlk) ->
     I0 = al_wrap((E - 1)),
     case (I0 < al_wrap((S + 1))) of
@@ -6185,6 +6513,8 @@ end)) of
             end
     end.
 
+%% Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the fallthrough edge.
+% -spec xav_amir_make_edges_fx(xai_int_list(), list(), integer(), integer(), xai_edge_list()) -> xai_edge_list().
 xav_amir_make_edges_fx(Succs, St, FallBlk, FxMask, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
@@ -6202,6 +6532,7 @@ xav_amir_make_edges_fx(Succs, St, FallBlk, FxMask, Acc) ->
     end.
 
 %% Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
+% -spec xav_amir_wl_loop(xai_int_list(), integer(), xai_int_list_map(), xai_inst_map(), list(), xai_str_int_map(), xai_state_map(), string(), any(), list(), xai_str_set(), integer()) -> any().
 xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTbls, CodeLbls, Steps) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> {values, true, "OK"};
@@ -6233,6 +6564,7 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
     end.
 
 %% Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
+% -spec xav_amir_has_guard_p(list()) -> boolean().
 xav_amir_has_guard_p(Insts) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
@@ -6243,6 +6575,7 @@ xav_amir_has_guard_p(Insts) ->
     end.
 
 %% Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts)
+% -spec xav_amir_verify_fn(any(), xai_str_set(), list(), xai_str_set()) -> any().
 xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
     case (not ((is_list(Fent) andalso Fent =/= []) andalso (xav_list_len(Fent) =:= 5))) of
         true -> {values, nil, "malformed AIR MIR function entry", 0};
@@ -6283,6 +6616,7 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
     end.
 
 %% Build the set of all defined function entry labels in a MIR dump so direct call/tailcall targets can be validated.
+% -spec xav_amir_collect_entries(list(), xai_str_set()) -> xai_str_set().
 xav_amir_collect_entries(Fents, M) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> M;
@@ -6299,6 +6633,7 @@ end)
     end.
 
 %% Verify every lowered x86-64 MIR function in a module dump, accumulating total function and instruction counts.
+% -spec xav_amir_verify_fns_loop(list(), xai_str_set(), list(), xai_str_set(), integer(), integer()) -> any().
 xav_amir_verify_fns_loop(Fents, FnEntries, RtTbls, CodeLbls, Nf, Ni) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> {values, true, "OK", Nf, Ni};
@@ -6361,24 +6696,31 @@ xav_verify_air_form(Form) ->
 
 %% Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 % !caps: (!fs-ro !try)
+% -spec xav_verify_air_file(string()) -> any().
 xav_verify_air_file(AirPath) ->
     case (not al_truthy(xav_file_exists_p(AirPath))) of
         true -> {values, nil, ("AIR file not found: " ++ AirPath), 0, 0, 0};
         false ->
-            Tr = al_try(fun() -> parse_lisp(read_file(AirPath)) end),
-            case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
-                true -> {values, nil, ("AIR parse error in " ++ AirPath ++ ": " ++ al_str(al_at(Tr, 1))), 0, 0, 0};
+            Rf = al_try(fun() -> read_file(AirPath) end),
+            case (not ((is_tuple(Rf) andalso element(1, Rf) =:= al_vec) andalso (al_at(Rf, 0) =:= ok))) of
+                true -> {values, nil, ("AIR parse error in " ++ AirPath ++ ": " ++ al_str(al_at(Rf, 1))), 0, 0, 0};
                 false ->
-                    Forms = al_at(Tr, 1),
-                    case (Forms =:= nil orelse Forms =:= []) of
-                        true -> {values, nil, ("empty AIR file: " ++ AirPath), 0, 0, 0};
-                        false -> xav_verify_air_form(al_car(Forms))
+                    Pr = al_try_parse_lisp(al_at(Rf, 1)),
+                    case (not ((is_tuple(Pr) andalso element(1, Pr) =:= al_vec) andalso (al_at(Pr, 0) =:= ok))) of
+                        true -> {values, nil, ("AIR parse error in " ++ AirPath ++ ": " ++ al_str(al_at(Pr, 1))), 0, 0, 0};
+                        false ->
+                            Forms = al_at(Pr, 1),
+                            case (Forms =:= nil orelse Forms =:= []) of
+                                true -> {values, nil, ("empty AIR file: " ++ AirPath), 0, 0, 0};
+                                false -> xav_verify_air_form(al_car(Forms))
+                            end
                     end
             end
     end.
 
 %% Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
 % !caps: (!fs-ro !exec !try)
+% -spec xav_verify_lisp_air(string(), string(), string(), string(), boolean()) -> any().
 xav_verify_lisp_air(Comp, LispPath, Td, Tag, M4bP) ->
     Ap = xav_path_join(Td, (Tag ++ ".airdump")),
     FnName = case al_truthy(M4bP) of
@@ -6400,33 +6742,21 @@ xav_amir_neg(Name, FnLbl, MetaNgc, Noguard, Insts) ->
 xav_air_negative_tests() ->
     [["air-neg-missing-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]]]]]], ["air-neg-mid-block-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [ret, x], ['=', [v0, i64], ['l.val.bits', x]], [ret, x]]]]], ["air-neg-bad-jump-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, nonexistent_blk]]]]], ["air-neg-bad-br-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, ok_blk, missing_else]], [block, ok_blk, nil, [ret, x]]]]], ["air-neg-bad-block-arity" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, join, x, x]], [block, join, [[y, val]], [ret, y]]]]], ["air-neg-dup-ssa-def" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]], ['=', [v0, i64], ['l.add', v0, [i, 1]]], [ret, x]]]]], ["air-neg-undef-ssa-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.add', ghost_var, [i, 1]]], [ret, x]]]]], ["air-neg-non-dom-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, left, right]], [block, left, nil, ['=', [lv, i64], ['l.val.bits', x]], [jump, merge]], [block, right, nil, [jump, merge]], [block, merge, nil, ['=', [bad, i64], ['l.add', lv, [i, 1]]], [ret, x]]]]], ["air-neg-p1-ptr-across-safepoint" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], ["air-neg-p1-untagged-alloc" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.alloc', [i, 24], [i, 0]]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], [ret, r]]]]], ["air-neg-p1-ptr-passed-to-call" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_print], p]], [ret, r]]]]], ["air-neg-p1-ptr-tailcall" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['tailcall.rt', [sym, rt_b_print], p]]]]], ["air-neg-p1-lying-callee-attrs" | ['air-module', m, [func, g, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, val], ['h.cons', x, x]], [ret, c]]], [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], [call, [sym, g], x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [0, "xfn_aneg12"], [4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, [0, "xfn_aneg13"], [7, 9999], [21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, [0, "xfn_aneg14"], [4, 0, 8], [21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, [0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, [0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, [0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, [0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, [0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, [0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, [0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, [0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, [0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, [0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, [0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, [0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, [0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, [0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, [0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, [0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, [0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, [0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, [0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, [0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, [0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, [0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])].
 
-%% Run every AIR/MIR negative fault-injection test and fail if any malformed module is erroneously accepted.
+%% Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 % !caps: !io
+% -spec xav_run_air_neg_loop(xai_neg_case_list(), integer(), any()) -> any().
 xav_run_air_neg_loop(Tests, Cnt, Verbose) ->
-    case (Tests =:= nil orelse Tests =:= []) of
-        true -> {values, true, Cnt, nil};
-        false ->
-            Tc = al_car(Tests),
-            Tname = al_car(Tc),
-            Form = al_cdr(Tc),
-            {values, Ok, Msg, _Af, _Mf, _Mi} = xav_verify_air_form(Form),
-            case al_truthy(Ok) of
-                true -> {values, nil, Cnt, ("AIR negative test FAILED to reject: " ++ Tname)};
-                false ->
-                    case al_truthy(Verbose) of
-                        true -> print(("  [OK-REJECT] " ++ Tname ++ " -> " ++ Msg));
-                        false -> nil
-                    end,
-                    xav_run_air_neg_loop(al_cdr(Tests), al_wrap((Cnt + 1)), Verbose)
-            end
-    end.
+    xav_run_neg_cases(Tests, Cnt, Verbose, "AIR negative test FAILED to reject: ", fun(Form) -> {values, Ok, Msg, _Af, _Mf, _Mi} = xav_verify_air_form(Form),
+    [Ok | Msg] end).
 
 %% Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
+% -spec xav_air_self_test_targets() -> xai_str_pair_list().
 xav_air_self_test_targets() ->
     [["hello_pure" | "examples/hello_pure.aln"], ["multicore_actors" | "examples/multicore_actors.aln"], ["verif_targets" | "bench/verify/verif_targets.aln"], ["mini_alien" | "bench/mini_alien.aln"]].
 
 %% Dump and verify every positive self-test target under both `--backend air` and `--backend air-m4b`, totaling verified AIR and MIR counts.
 % !caps: (!io !fs-ro !exec !try)
+% -spec xav_run_air_pos_loop(xai_str_pair_list(), string(), string(), integer(), integer(), integer(), any()) -> any().
 xav_run_air_pos_loop(Targets, Comp, Td, TotAf, TotMf, TotMi, Verbose) ->
     case (Targets =:= nil orelse Targets =:= []) of
         true -> {values, true, TotAf, TotMf, TotMi, nil};
@@ -6461,6 +6791,7 @@ xav_run_air_pos_loop(Targets, Comp, Td, TotAf, TotMf, TotMi, Verbose) ->
 
 %% Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
 % !caps: (!io !fs-ro !exec !try)
+% -spec xav_run_air_suite(string(), string(), any()) -> any().
 xav_run_air_suite(Comp, Td, Verbose) ->
     {values, OkP, Af, Mf, Mi, ErrP} = xav_run_air_pos_loop(xav_air_self_test_targets(), Comp, Td, 0, 0, 0, Verbose),
     case (OkP =:= nil orelse OkP =:= []) of
@@ -6476,6 +6807,7 @@ xav_run_air_suite(Comp, Td, Verbose) ->
 
 %% Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, and encoder cross-check.
 % !caps: (!io !fs !exec !try)
+% -spec xav_run_self_test(string(), string(), any()) -> any().
 xav_run_self_test(Comp, Td, Verbose) ->
     xav_bind_ok(fun xav_fail2/1, ((ok_pos('tot-fns0', 'tot-insts0', 'err-pos'))(xav_run_pos_targets_loop(xav_self_test_targets(), Comp, Td, 0, 0, Verbose)))((ok_ci('err-ci', 'ci-fns', 'ci-insts'))(xav_run_cmp_i_reg(Comp, Td), 'err-ci'), begin
     TotFns = al_wrap(('tot-fns0' + 'ci-fns')),
@@ -6507,6 +6839,7 @@ xav_print_help() ->
 %% resolved), never CWD-relative: running a tool inside an untrusted checkout must not
 %% execute that checkout's build/ binaries.  Explicit --flag <path> overrides still win.
 %% Find the index of the final '/' separator in a path string, or -1 if none.
+% -spec xav_last_slash(string(), integer()) -> integer().
 xav_last_slash(S, I) ->
     case (I < 0) of
         true -> -1;
@@ -6538,6 +6871,7 @@ xav_self_dir() ->
     end.
 
 %% Build a sibling binary path under the verifier's own install directory.
+% -spec xav_default_path(any(), string()) -> string().
 xav_default_path(Dir, Name) ->
     case (Dir =:= nil orelse Dir =:= []) of
         true -> "";
@@ -6549,6 +6883,7 @@ xav_default_path(Dir, Name) ->
 
 %% Populate the default sibling alien-compiler path when --compiler was not supplied.
 % !caps: !exec
+% -spec xav_fill_defaults(xai_cfg_map()) -> xai_cfg_map().
 xav_fill_defaults(Cfg) ->
     case al_null(maps:get("compiler", Cfg, nil)) of
         true -> al_put(Cfg, "compiler", xav_default_path(xav_self_dir(), "alien-compiler"));
@@ -6556,6 +6891,7 @@ xav_fill_defaults(Cfg) ->
     end.
 
 %% Construct the default CLI configuration map before argument parsing.
+% -spec xav_default_cfg() -> xai_cfg_map().
 xav_default_cfg() ->
     M = #{},
     M_1 = al_put(M, "file", nil),
@@ -6572,6 +6908,7 @@ xav_default_cfg() ->
     M_11.
 
 %% Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
+% -spec xav_parse_args_loop(xai_str_list(), xai_cfg_map()) -> {boolean(), any()}.
 xav_parse_args_loop(Args, Cfg) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> [true | Cfg];
@@ -6628,6 +6965,7 @@ xav_parse_args_loop(Args, Cfg) ->
 
 %% Clean up the scratch directory, print timed PASS/FAIL summary, and return exit code 0 or 1.
 % !caps: (!io !fs-ro !exec)
+% -spec xav_finish(any(), any(), boolean(), string()) -> integer().
 xav_finish(Td, T0, OkP, Msg) ->
     _Rm = xav_rm_rf(Td),
     Ms = xav_ms_since(T0),
@@ -6642,6 +6980,7 @@ xav_finish(Td, T0, OkP, Msg) ->
 
 %% Verify a single .aln source file under -O1, -O2, or both according to CLI flags.
 % !caps: (!io !fs-ro !exec !try)
+% -spec xav_run_file_mode(xai_cfg_map(), string(), any()) -> integer().
 xav_run_file_mode(Cfg, Td, T0) ->
     Comp = maps:get("compiler", Cfg, nil),
     Lp = maps:get("file", Cfg, nil),
@@ -6781,6 +7120,21 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_list_head_or(nil, D) -> D;
+al_list_head_or([], D) -> D;
+al_list_head_or([H | _], _) -> H;
+al_list_head_or(_, _) -> erlang:error(badarg).
+
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

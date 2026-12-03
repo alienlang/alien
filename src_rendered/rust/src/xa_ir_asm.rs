@@ -3,62 +3,81 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// List of string chunks, label names, or mnemonics used across IR and assembler passes.
+pub type XaIrStrList = Vec<String>;
+
+/// List of fixnum integers used for register indices, opcodes, and packed byte chunks.
+pub type XaIrIntList = Vec<i64>;
+
+/// Pair of strings for two-part assembler and label records.
+pub type XaIrStrPair = (String, String);
+
+/// Pair of fixnum integers for offset/size and code/data records.
+pub type XaIrIntPair = (i64, i64);
+
+/// String-to-integer map alias for assembler label and symbol tables.
+pub type XaIrIdMap = HashMap<String, i64>;
+
+/// String membership set alias for assembler label and routine tables.
+pub type XaIrStrSet = HashMap<String, bool>;
+
 /// Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
-pub fn make_xa_elfres(xaerhex: Val, xaerbytes: Val, xaercode: Val, xaerdata: Val, xaerlabels: Val) -> Val {
+pub fn make_xa_elfres(xaerhex: String, xaerbytes: i64, xaercode: i64, xaerdata: i64, xaerlabels: Val) -> Vec<Val> {
     vec![xaerhex, xaerbytes, xaercode, xaerdata, xaerlabels]
 }
 
 /// Extract the hex-encoded ELF image string from an ELF emission result.
-pub fn xa_elfres_xaerhex(item: Val) -> Val {
+pub fn xa_elfres_xaerhex(item: Vec<Val>) -> String {
     nth(0, item)
 }
 
 /// Extract the total ELF file byte length from an ELF emission result.
-pub fn xa_elfres_xaerbytes(item: Val) -> Val {
+pub fn xa_elfres_xaerbytes(item: Vec<Val>) -> i64 {
     nth(1, item)
 }
 
 /// Extract the .text machine-code byte length from an ELF emission result.
-pub fn xa_elfres_xaercode(item: Val) -> Val {
+pub fn xa_elfres_xaercode(item: Vec<Val>) -> i64 {
     nth(2, item)
 }
 
 /// Extract the .data section byte length from an ELF emission result.
-pub fn xa_elfres_xaerdata(item: Val) -> Val {
+pub fn xa_elfres_xaerdata(item: Vec<Val>) -> i64 {
     nth(3, item)
 }
 
 /// Extract the final label-to-vaddr map from an ELF emission result.
-pub fn xa_elfres_xaerlabels(item: Val) -> Val {
+pub fn xa_elfres_xaerlabels(item: Vec<Val>) -> Val {
     nth(4, item)
 }
 
 /// Concatenate two strings using Stage-0-safe fixed-arity cat.
-pub fn xa_cat2(s1: Val, s2: Val) -> Val {
+pub fn xa_cat2(s1: String, s2: String) -> String {
     concat(s1, s2)
 }
 
 /// Concatenate three strings using Stage-0-safe fixed-arity cat.
-pub fn xa_cat3(s1: Val, s2: Val, s3: Val) -> Val {
+pub fn xa_cat3(s1: String, s2: String, s3: String) -> String {
     concat(s1, s2, s3)
 }
 
 /// Concatenate four strings without variadic cat overhead in Stage-0.
-pub fn xa_cat4(s1: Val, s2: Val, s3: Val, s4: Val) -> Val {
+pub fn xa_cat4(s1: String, s2: String, s3: String, s4: String) -> String {
     concat(s1, concat(s2, s3, s4))
 }
 
 /// Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility.
-pub fn xa_cat5(s1: Val, s2: Val, s3: Val, s4: Val, s5: Val) -> Val {
+pub fn xa_cat5(s1: String, s2: String, s3: String, s4: String, s5: String) -> String {
     concat(s1, xa_cat4(s2, s3, s4, s5))
 }
 
 /// Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying.
-pub fn xa_join_pass(xs: Val, acc: Val) -> Val {
+pub fn xa_join_pass(xs: XaIrStrList, acc: XaIrStrList) -> XaIrStrList {
     if xs.is_none() {
         reverse(acc)
     } else if tail(xs).is_none() {
@@ -70,7 +89,7 @@ pub fn xa_join_pass(xs: Val, acc: Val) -> Val {
 }
 
 /// Concatenate a list of string chunks in O(n log n) via repeated pairwise merges.
-pub fn xa_join_chunks(xs: Val) -> Val {
+pub fn xa_join_chunks(xs: XaIrStrList) -> String {
     if xs.is_none() {
         ""
     } else if tail(xs).is_none() {
@@ -81,12 +100,12 @@ pub fn xa_join_chunks(xs: Val) -> Val {
 }
 
 /// Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
-pub fn xa_join_rev(revxs: Val) -> Val {
+pub fn xa_join_rev(revxs: XaIrStrList) -> String {
     xa_join_chunks(reverse(revxs))
 }
 
 /// Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-pub fn xa_rev_prepend(xs: Val, acc: Val) -> Val {
+pub fn xa_rev_prepend(xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if xs.is_none() {
         acc
     } else {
@@ -95,12 +114,12 @@ pub fn xa_rev_prepend(xs: Val, acc: Val) -> Val {
 }
 
 /// Append two lists tail-recursively without non-tail recursion under Stage-0.
-pub fn xa_append_fast(xs: Val, ys: Val) -> Val {
+pub fn xa_append_fast(xs: Vec<Val>, ys: Vec<Val>) -> Vec<Val> {
     xa_rev_prepend(reverse(xs), ys)
 }
 
 /// Tail-recursive list-length counter used by IR and Alien-S validation.
-pub fn xa_list_len_loop(xs: Val, acc: Val) -> Val {
+pub fn xa_list_len_loop(xs: Vec<Val>, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else {
@@ -109,17 +128,17 @@ pub fn xa_list_len_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Compute the length of a proper list in O(n) without risking Stage-0 stack overflow.
-pub fn xa_list_len(xs: Val) -> Val {
+pub fn xa_list_len(xs: Vec<Val>) -> i64 {
     xa_list_len_loop(xs, 0)
 }
 
 /// Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
-pub fn xa_op_id_bad(op: Val) -> Val {
+pub fn xa_op_id_bad(op: String) -> i64 {
     panic!("{}", concat("Unknown IR opcode: ", op));
 }
 
 /// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-pub fn xa_op_id_a(op: Val) -> Val {
+pub fn xa_op_id_a(op: String) -> i64 {
     if (op == "add-ri") {
         11
     } else if (op == "add-rr") {
@@ -148,7 +167,7 @@ pub fn xa_op_id_a(op: Val) -> Val {
 }
 
 /// Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
-pub fn xa_op_id_c(op: Val) -> Val {
+pub fn xa_op_id_c(op: String) -> i64 {
     if (op == "cmp-ri") {
         10
     } else if (op == "cmp-rr") {
@@ -177,7 +196,7 @@ pub fn xa_op_id_c(op: Val) -> Val {
 }
 
 /// Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
-pub fn xa_op_id_m(op: Val) -> Val {
+pub fn xa_op_id_m(op: String) -> i64 {
     if (op == "mov-rr") {
         1
     } else if (op == "mov-rm") {
@@ -206,7 +225,7 @@ pub fn xa_op_id_m(op: Val) -> Val {
 }
 
 /// Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
-pub fn xa_op_id_m2(op: Val) -> Val {
+pub fn xa_op_id_m2(op: String) -> i64 {
     if (op == "mov-xr32") {
         43
     } else if (op == "mov-rx64") {
@@ -275,7 +294,7 @@ pub fn xa_op_id_m2(op: Val) -> Val {
 }
 
 /// Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
-pub fn xa_op_id_p(op: Val) -> Val {
+pub fn xa_op_id_p(op: String) -> i64 {
     if (op == "push") {
         18
     } else if (op == "pop") {
@@ -310,7 +329,7 @@ pub fn xa_op_id_p(op: Val) -> Val {
 }
 
 /// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
-pub fn xa_op_id_s(op: Val) -> Val {
+pub fn xa_op_id_s(op: String) -> i64 {
     if (op == "sub-ri") {
         12
     } else if (op == "sub-rr") {
@@ -349,7 +368,7 @@ pub fn xa_op_id_s(op: Val) -> Val {
 }
 
 /// Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
-pub fn xa_op_id_v(op: Val) -> Val {
+pub fn xa_op_id_v(op: String) -> i64 {
     if (op == "vzeroupper") {
         105
     } else if (op == "vmovupd-ym") {
@@ -374,7 +393,7 @@ pub fn xa_op_id_v(op: Val) -> Val {
 }
 
 /// Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
-pub fn xa_op_id_v2(op: Val) -> Val {
+pub fn xa_op_id_v2(op: String) -> i64 {
     if (op == "vmovups-ym") {
         121
     } else if (op == "vmovups-my") {
@@ -409,7 +428,7 @@ pub fn xa_op_id_v2(op: Val) -> Val {
 }
 
 /// Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
-pub fn xa_op_id(op: Val) -> Val {
+pub fn xa_op_id(op: Val) -> i64 {
     if numberp(op) {
         op
     } else if (op.len() == 0) {
@@ -908,12 +927,12 @@ pub fn xa_sys_i64_p(v: Val) -> Val {
 }
 
 /// Test whether a string begins with a given prefix without allocating slices when too short.
-pub fn xa_sys_prefix_p(str1: Val, pfx: Val) -> Val {
+pub fn xa_sys_prefix_p(str1: String, pfx: String) -> bool {
     ((str1.len() >= pfx.len()) && ((&str1[0..pfx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx))
 }
 
 /// Linear substring search used to classify Alien-S label names and allocator patterns.
-pub fn xa_sys_contains_loop(str1: Val, pat: Val, i: Val) -> Val {
+pub fn xa_sys_contains_loop(str1: String, pat: String, i: i64) -> bool {
     if ((i + pat.len()) > str1.len()) {
         None
     } else if ((&str1[i..(i + pat.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pat) {
@@ -924,7 +943,7 @@ pub fn xa_sys_contains_loop(str1: Val, pat: Val, i: Val) -> Val {
 }
 
 /// Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
-pub fn xa_sys_digits_p(str1: Val, i: Val) -> Val {
+pub fn xa_sys_digits_p(str1: String, i: i64) -> bool {
     if (i >= str1.len()) {
         true
     } else if ((al_at(str1, i) >= 48) && (al_at(str1, i) <= 57)) {
@@ -935,12 +954,12 @@ pub fn xa_sys_digits_p(str1: Val, i: Val) -> Val {
 }
 
 /// Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
-pub fn xa_sys_gen_name_p(nm: Val, pfx: Val) -> Val {
+pub fn xa_sys_gen_name_p(nm: String, pfx: String) -> bool {
     (if al_truthy(xa_sys_prefix_p(nm, concat(pfx, ".L"))) { (if (nm.len() > (pfx.len() + 2)) { xa_sys_digits_p(nm, (pfx.len() + 2)) } else { None }) } else { None })
 }
 
 /// Look up a local register alias in the Alien-S parameter/reg association list.
-pub fn xa_sys_env_find(env: Val, nm: Val) -> Val {
+pub fn xa_sys_env_find(env: Vec<Val>, nm: String) -> Val {
     if env.is_none() {
         None
     } else if (head(head(env)) == nm) {
@@ -951,7 +970,7 @@ pub fn xa_sys_env_find(env: Val, nm: Val) -> Val {
 }
 
 /// Resolve an Alien-S register symbol through local aliases first, then hardware register names.
-pub fn xa_sys_reg_of(x: Val, env: Val) -> Val {
+pub fn xa_sys_reg_of(x: Val, env: Vec<Val>) -> Val {
     let nm = xa_sys_sym_name(x);
     if nm.is_none() {
         None
@@ -966,7 +985,7 @@ pub fn xa_sys_reg_of(x: Val, env: Val) -> Val {
 }
 
 /// Linear membership test over Alien-S keyword, ABI, register, and label lists.
-pub fn xa_sys_memq(x: Val, xs: Val) -> Val {
+pub fn xa_sys_memq<A>(x: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if (head(xs) == x) {
@@ -977,7 +996,7 @@ pub fn xa_sys_memq(x: Val, xs: Val) -> Val {
 }
 
 /// Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
-pub fn xa_sys_revapp(acc: Val, tail_2: Val) -> Val {
+pub fn xa_sys_revapp<A>(acc: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
     if acc.is_none() {
         tail_2
     } else {
@@ -2893,7 +2912,7 @@ pub fn xa_rt_epi_onto(acc: Val) -> Val {
 }
 
 /// Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
-pub fn xa_str_cmp_rev(s1: Val, s2: Val, idx: Val) -> Val {
+pub fn xa_str_cmp_rev(s1: String, s2: String, idx: i64) -> i64 {
     if (idx < 0) {
         0
     } else {
@@ -2910,7 +2929,7 @@ pub fn xa_str_cmp_rev(s1: Val, s2: Val, idx: Val) -> Val {
 }
 
 /// Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
-pub fn xa_str_cmp(s1: Val, s2: Val) -> Val {
+pub fn xa_str_cmp(s1: String, s2: String) -> i64 {
     if (s1 == s2) {
         0
     } else {
@@ -3024,7 +3043,7 @@ pub fn xa_lbl_put(lbl: Val, v: Val, ltbl: Val) -> Val {
 }
 
 /// Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
-pub fn xa_reg_name(r: Val) -> Val {
+pub fn xa_reg_name(r: i64) -> String {
     match r {
         0 => {
             "rax"
@@ -3078,7 +3097,7 @@ pub fn xa_reg_name(r: Val) -> Val {
 }
 
 /// Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
-pub fn xa_reg8_name(r: Val) -> Val {
+pub fn xa_reg8_name(r: i64) -> String {
     match r {
         0 => {
             "al"
@@ -3132,7 +3151,7 @@ pub fn xa_reg8_name(r: Val) -> Val {
 }
 
 /// Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
-pub fn xa_reg32_name(r: Val) -> Val {
+pub fn xa_reg32_name(r: i64) -> String {
     match r {
         0 => {
             "eax"
@@ -3186,7 +3205,7 @@ pub fn xa_reg32_name(r: Val) -> Val {
 }
 
 /// Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
-pub fn xa_reg16_name(r: Val) -> Val {
+pub fn xa_reg16_name(r: i64) -> String {
     match r {
         0 => {
             "ax"
@@ -3240,17 +3259,17 @@ pub fn xa_reg16_name(r: Val) -> Val {
 }
 
 /// Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
-pub fn xa_xmm_name(r: Val) -> Val {
+pub fn xa_xmm_name(r: i64) -> String {
     concat("xmm", r.to_string())
 }
 
 /// Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
-pub fn xa_ymm_name(r: Val) -> Val {
+pub fn xa_ymm_name(r: i64) -> String {
     concat("ymm", r.to_string())
 }
 
 /// Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
-pub fn xa_cc_code(cc: Val) -> Val {
+pub fn xa_cc_code(cc: String) -> i64 {
     if (cc == "o") {
         0
     } else if (cc == "no") {
@@ -3283,14 +3302,14 @@ pub fn xa_cc_code(cc: Val) -> Val {
 }
 
 /// Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
-pub fn xa_hex_byte(b: Val) -> Val {
+pub fn xa_hex_byte(b: i64) -> String {
     let u = (b & 255);
     let off = al_wrap((u << 1));
     (&"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"[off..al_wrap((off + 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
 }
 
 /// Format a 16-bit integer as four little-endian lowercase hex characters.
-pub fn xa_hex_u16(n: Val) -> Val {
+pub fn xa_hex_u16(n: i64) -> String {
     let u = (n & 65535);
     let b0 = (u & 255);
     let b1 = (u >> 8);
@@ -3298,7 +3317,7 @@ pub fn xa_hex_u16(n: Val) -> Val {
 }
 
 /// Format a 32-bit integer as eight little-endian lowercase hex characters.
-pub fn xa_hex_u32(n: Val) -> Val {
+pub fn xa_hex_u32(n: i64) -> String {
     let u = (n & 4294967295);
     let lo = (u & 65535);
     let hi = (u >> 16);
@@ -3306,7 +3325,7 @@ pub fn xa_hex_u32(n: Val) -> Val {
 }
 
 /// Format a 64-bit integer as sixteen little-endian lowercase hex characters.
-pub fn xa_hex_u64(n: Val) -> Val {
+pub fn xa_hex_u64(n: Val) -> String {
     let lo = al_mod(n, 4294967296);
     let diff = (n - lo);
     let q = al_div(diff, 4294967296);
@@ -3315,7 +3334,7 @@ pub fn xa_hex_u64(n: Val) -> Val {
 }
 
 /// Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
-pub fn xa_hex_zeros_loop(cnt: Val, acc: Val) -> Val {
+pub fn xa_hex_zeros_loop(cnt: i64, acc: XaIrStrList) -> String {
     if (cnt <= 0) {
         xa_join_rev(acc)
     } else if (cnt >= 8) {
@@ -3326,7 +3345,7 @@ pub fn xa_hex_zeros_loop(cnt: Val, acc: Val) -> Val {
 }
 
 /// Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator.
-pub fn xa_hex_str_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
+pub fn xa_hex_str_loop(s: String, idx: i64, lim: i64, acc: XaIrStrList) -> String {
     if (idx >= lim) {
         xa_join_rev(acc)
     } else {
@@ -3336,57 +3355,57 @@ pub fn xa_hex_str_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
 }
 
 /// Encode a raw byte string into lowercase hex for ELF hex output.
-pub fn xa_hex_ascii(s: Val) -> Val {
+pub fn xa_hex_ascii(s: String) -> String {
     xa_hex_str_loop(s, 0, s.len(), None)
 }
 
 /// Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63).
-pub fn xa_pk1(b0: Val) -> Val {
+pub fn xa_pk1(b0: i64) -> i64 {
     (72057594037927936 | (b0 & 255))
 }
 
 /// Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte).
-pub fn xa_pk2(b0: Val, b1: Val) -> Val {
+pub fn xa_pk2(b0: i64, b1: i64) -> i64 {
     (144115188075855872 | ((b0 & 255) | al_wrap(((b1 & 255) << 8))))
 }
 
 /// Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte).
-pub fn xa_pk3(b0: Val, b1: Val, b2: Val) -> Val {
+pub fn xa_pk3(b0: i64, b1: i64, b2: i64) -> i64 {
     (216172782113783808 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | al_wrap(((b2 & 255) << 16)))))
 }
 
 /// Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte).
-pub fn xa_pk4(b0: Val, b1: Val, b2: Val, b3: Val) -> Val {
+pub fn xa_pk4(b0: i64, b1: i64, b2: i64, b3: i64) -> i64 {
     (288230376151711744 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | al_wrap(((b3 & 255) << 24))))))
 }
 
 /// Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte).
-pub fn xa_pk5(b0: Val, b1: Val, b2: Val, b3: Val, b4: Val) -> Val {
+pub fn xa_pk5(b0: i64, b1: i64, b2: i64, b3: i64, b4: i64) -> i64 {
     (360287970189639680 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | (al_wrap(((b3 & 255) << 24)) | al_wrap(((b4 & 255) << 32)))))))
 }
 
 /// Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte).
-pub fn xa_pk6(b0: Val, b1: Val, b2: Val, b3: Val, b4: Val, b5: Val) -> Val {
+pub fn xa_pk6(b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64) -> i64 {
     (432345564227567616 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | (al_wrap(((b3 & 255) << 24)) | (al_wrap(((b4 & 255) << 32)) | al_wrap(((b5 & 255) << 40))))))))
 }
 
 /// Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63).
-pub fn xa_pk_u32(n: Val) -> Val {
+pub fn xa_pk_u32(n: i64) -> i64 {
     (288230376151711744 | (n & 4294967295))
 }
 
 /// Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk.
-pub fn xa_pk1_u32(b0: Val, n: Val) -> Val {
+pub fn xa_pk1_u32(b0: i64, n: i64) -> i64 {
     (360287970189639680 | ((b0 & 255) | al_wrap(((n & 4294967295) << 8))))
 }
 
 /// Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk.
-pub fn xa_pk2_u32(b0: Val, b1: Val, n: Val) -> Val {
+pub fn xa_pk2_u32(b0: i64, b1: i64, n: i64) -> i64 {
     (432345564227567616 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | al_wrap(((n & 4294967295) << 16)))))
 }
 
 /// Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk.
-pub fn xa_pk3_u32(b0: Val, b1: Val, b2: Val, n: Val) -> Val {
+pub fn xa_pk3_u32(b0: i64, b1: i64, b2: i64, n: i64) -> i64 {
     (504403158265495552 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | al_wrap(((n & 4294967295) << 24))))))
 }
 
@@ -3466,12 +3485,12 @@ pub fn xa_chk_i32_lbl(n: Val, lbl: Val) -> Val {
 }
 
 /// Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
-pub fn xa_i8_fits(n: Val) -> Val {
+pub fn xa_i8_fits(n: i64) -> bool {
     ((n >= -128) && (n <= 127))
 }
 
 /// Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
-pub fn xa_reg_hi(r: Val) -> Val {
+pub fn xa_reg_hi(r: i64) -> i64 {
     if (r >= 8) {
         1
     } else {
@@ -3480,32 +3499,32 @@ pub fn xa_reg_hi(r: Val) -> Val {
 }
 
 /// Extract the low 3-bit hardware register encoding field (0..7).
-pub fn xa_reg_lo(r: Val) -> Val {
+pub fn xa_reg_lo(r: i64) -> i64 {
     (r & 7)
 }
 
 /// Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B).
-pub fn xa_rex(w: Val, r: Val, x: Val, b: Val) -> Val {
+pub fn xa_rex(w: i64, r: i64, x: i64, b: i64) -> i64 {
     (64 | (al_wrap((w << 3)) | (al_wrap((r << 2)) | (al_wrap((x << 1)) | b))))
 }
 
 /// Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`.
-pub fn xa_rex_w1(rhi: Val, bhi: Val) -> Val {
+pub fn xa_rex_w1(rhi: i64, bhi: i64) -> i64 {
     (72 | (al_wrap((rhi << 2)) | bhi))
 }
 
 /// Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`.
-pub fn xa_rex_rb(w: Val, rhi: Val, bhi: Val) -> Val {
+pub fn xa_rex_rb(w: i64, rhi: i64, bhi: i64) -> i64 {
     ((64 | al_wrap((w << 3))) | (al_wrap((rhi << 2)) | bhi))
 }
 
 /// Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set.
-pub fn xa_rex_b(bhi: Val) -> Val {
+pub fn xa_rex_b(bhi: i64) -> i64 {
     (72 | bhi)
 }
 
 /// Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm).
-pub fn xa_modrm(m: Val, reg: Val, rm: Val) -> Val {
+pub fn xa_modrm(m: i64, reg: i64, rm: i64) -> i64 {
     (al_wrap((m << 6)) | (al_wrap((reg << 3)) | rm))
 }
 
@@ -4370,7 +4389,7 @@ pub fn xa_peephole_o2(insts: Val) -> Val {
 }
 
 /// Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
-pub fn xa_gas_mem(base: Val, disp: Val) -> Val {
+pub fn xa_gas_mem(base: i64, disp: i64) -> String {
     let bn = xa_reg_name(base);
     if (disp == 0) {
         xa_cat3("[", bn, "]")
@@ -4383,7 +4402,7 @@ pub fn xa_gas_mem(base: Val, disp: Val) -> Val {
 }
 
 /// Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly.
-pub fn xa_gas_idxmem_disp(base: Val, idx: Val, scale: Val, disp: Val) -> Val {
+pub fn xa_gas_idxmem_disp(base: i64, idx: i64, scale: i64, disp: i64) -> String {
     let bn = xa_reg_name(base);
     let iname = xa_reg_name(idx);
     let idxpart = (if (scale == 1) { iname } else { concat(iname, concat("*", scale.to_string())) });
@@ -4392,12 +4411,12 @@ pub fn xa_gas_idxmem_disp(base: Val, idx: Val, scale: Val, disp: Val) -> Val {
 }
 
 /// Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
-pub fn xa_gas_idxmem(base: Val, idx: Val, scale: Val) -> Val {
+pub fn xa_gas_idxmem(base: i64, idx: i64, scale: i64) -> String {
     xa_gas_idxmem_disp(base, idx, scale, 0)
 }
 
 /// Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
-pub fn xa_gas_bytes_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
+pub fn xa_gas_bytes_loop(s: String, idx: i64, lim: i64, acc: XaIrStrList) -> String {
     if (idx >= lim) {
         xa_join_rev(acc)
     } else {
@@ -4412,7 +4431,7 @@ pub fn xa_gas_bytes_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
 }
 
 /// Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
-pub fn xa_gas_alu_op(op: Val) -> Val {
+pub fn xa_gas_alu_op(op: i64) -> String {
     match op {
         23 | 11 => {
             "add"
@@ -4457,7 +4476,7 @@ pub fn xa_gas_alu_op(op: Val) -> Val {
 }
 
 /// Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
-pub fn xa_gas_ascii(s: Val) -> Val {
+pub fn xa_gas_ascii(s: String) -> String {
     if (s.len() == 0) {
         ""
     } else {
@@ -4991,14 +5010,14 @@ pub fn xa_gas_yyy(pfx: Val, ydst: Val, ysrc1: Val, ysrc2: Val) -> Val {
 }
 
 /// Format a generic two-operand Intel-syntax GAS ALU instruction line.
-pub fn xa_gas_alu_line(pfx: Val, lhs: Val, rhs: Val) -> Val {
+pub fn xa_gas_alu_line(pfx: String, lhs: String, rhs: String) -> String {
     let head_2 = concat(pfx, " ");
     let tail_2 = concat(", ", rhs);
     xa_cat4(head_2, lhs, tail_2, "\n")
 }
 
 /// Tail-recursively render an entire normalized IR list into Intel-syntax GAS text.
-pub fn xa_emit_gas_loop(insts: Val, acc: Val) -> Val {
+pub fn xa_emit_gas_loop(insts: Vec<Val>, acc: XaIrStrList) -> String {
     if insts.is_none() {
         xa_join_rev(acc)
     } else {
@@ -5007,7 +5026,7 @@ pub fn xa_emit_gas_loop(insts: Val, acc: Val) -> Val {
 }
 
 /// Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
-pub fn xa_emit_gas(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
+pub fn xa_emit_gas(codeinsts: Vec<Val>, datainsts: Vec<Val>, bsssize: i64) -> String {
     let hdr = ".intel_syntax noprefix\n.text\n.global _start\n";
     let ctxt = xa_emit_gas_loop(xa_norm_insts(codeinsts), None);
     let dhdr = "\n.data\n.p2align 3\n";
@@ -5017,7 +5036,7 @@ pub fn xa_emit_gas(codeinsts: Val, datainsts: Val, bsssize: Val) -> Val {
 }
 
 /// Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-pub fn xa_mem_tail_len(base: Val, disp: Val) -> Val {
+pub fn xa_mem_tail_len(base: i64, disp: i64) -> i64 {
     let bl = (base & 7);
     let sib = (if (bl == 4) { 1 } else { 0 });
     if ((disp == 0) && (!(bl == 5))) {
@@ -5030,7 +5049,7 @@ pub fn xa_mem_tail_len(base: Val, disp: Val) -> Val {
 }
 
 /// Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
-pub fn xa_idx_disp(ins: Val) -> Val {
+pub fn xa_idx_disp(ins: Vec<Val>) -> i64 {
     let t4 = tail(tail(tail(tail(ins))));
     if pairp(t4) {
         head(t4)
@@ -5040,7 +5059,7 @@ pub fn xa_idx_disp(ins: Val) -> Val {
 }
 
 /// Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-pub fn xa_idx_disp_tail_len(base: Val, disp: Val) -> Val {
+pub fn xa_idx_disp_tail_len(base: i64, disp: i64) -> i64 {
     let bl = (base & 7);
     if ((disp == 0) && (!(bl == 5))) {
         2
@@ -5052,12 +5071,12 @@ pub fn xa_idx_disp_tail_len(base: Val, disp: Val) -> Val {
 }
 
 /// Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
-pub fn xa_idx_tail_len(base: Val) -> Val {
+pub fn xa_idx_tail_len(base: i64) -> i64 {
     xa_idx_disp_tail_len(base, 0)
 }
 
 /// Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
-pub fn xa_align8_pad(n: Val) -> Val {
+pub fn xa_align8_pad(n: i64) -> i64 {
     let rem = (n & 7);
     if (rem == 0) {
         0
@@ -5067,7 +5086,7 @@ pub fn xa_align8_pad(n: Val) -> Val {
 }
 
 /// Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
-pub fn xa_align16_pad(n: Val) -> Val {
+pub fn xa_align16_pad(n: i64) -> i64 {
     let rem = (n & 15);
     if (rem == 0) {
         0
@@ -7892,7 +7911,7 @@ pub fn xa_stream_finish_jit(sst: Val, udata: Val, jitvbase: Val) -> Val {
 }
 
 /// Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-pub fn xa_pk_hex_loop(val: Val, cnt: Val, acc: Val) -> Val {
+pub fn xa_pk_hex_loop(val: i64, cnt: i64, acc: XaIrStrList) -> String {
     if (cnt <= 0) {
         xa_join_rev(acc)
     } else {
@@ -7903,7 +7922,7 @@ pub fn xa_pk_hex_loop(val: Val, cnt: Val, acc: Val) -> Val {
 }
 
 /// Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-pub fn xa_pvec_chunk_hex_loop(pvec: Val, plen: Val, rvec: Val, rlen: Val, pi: Val, ri: Val, acc: Val) -> Val {
+pub fn xa_pvec_chunk_hex_loop(pvec: Vec<i64>, plen: i64, rvec: Vec<i64>, rlen: i64, pi: i64, ri: i64, acc: XaIrStrList) -> String {
     if (pi >= plen) {
         xa_join_rev(acc)
     } else {
@@ -7916,7 +7935,7 @@ pub fn xa_pvec_chunk_hex_loop(pvec: Val, plen: Val, rvec: Val, rlen: Val, pi: Va
 }
 
 /// Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-pub fn xa_chunk_to_hex(ch: Val) -> Val {
+pub fn xa_chunk_to_hex(ch: Val) -> String {
     if stringp(ch) {
         xa_hex_ascii(ch)
     } else if vecp(ch) {
@@ -7932,7 +7951,7 @@ pub fn xa_chunk_to_hex(ch: Val) -> Val {
 }
 
 /// Tail-recursively convert an entire packed ELF chunk list into one hex string.
-pub fn xa_chunks_to_hex_loop(xs: Val, acc: Val) -> Val {
+pub fn xa_chunks_to_hex_loop(xs: Vec<Val>, acc: XaIrStrList) -> String {
     if xs.is_none() {
         xa_join_rev(acc)
     } else {

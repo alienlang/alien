@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 490 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 491 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -44,27 +45,61 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# List of AIR identifiers, names, tokens, or verifier diagnostic messages.
+type XaAirStrList = list[str]
+
+# List of AIR integer block IDs or indices.
+type XaAirIntList = list[int]
+
+# String-to-string AIR lookup map alias.
+type XaAirStrMap = dict[str, str]
+
+# String-to-integer AIR index map alias (e.g., block-name to block-ID maps).
+type XaAirIdMap = dict[str, int]
+
+# String membership set alias for AIR passes.
+type XaAirSet = dict[str, bool]
+
+# Integer membership set alias for AIR CFG and verifier passes.
+type XaAirIntSet = dict[int, bool]
+
+# Pair of fixnum integers for AIR bounds and counts.
+type XaAirIntPair = tuple[int, int]
+
+# Tagged AIR parse/verify result pair: `(t . val)` on success, `(nil . msg)` on error.
+type XaAirRes = tuple[Any, Any]
+
+# Checked unary mapping function type for AIR list transformers.
+type XaAirMapper[A, B] = Callable[[A], B]
+
 # Wraps a successful AIR parse or verification result in a (t . value) pair.
-def xa_air_ok(v):
+def xa_air_ok(v) -> XaAirRes:
     return cons(True, v)
 
 # Constructs a tagged AIR error result (nil . msg) for uniform failure propagation.
-def xa_air_err(msg):
+def xa_air_err(msg) -> XaAirRes:
     return cons(None, msg)
 
 # Tests whether an AIR result pair represents an error (car is nil).
-def xa_air_err_p(res):
+def xa_air_err_p(res: XaAirRes) -> bool:
     return al_bool((head(res) is None))
 
 # Converts a Lisp list into a fixed-length vector, handling the empty-list case.
-def xa_air_list_to_vec(xs):
+def xa_air_list_to_vec(xs: list[Any]) -> list[Any]:
     if (xs is None):
         return []
     else:
         return vec(*xs)
 
+# Tail-recursively maps a unary function over a list into an accumulator, preserving order.
+def xa_air_map_list_loop[A, B](f: XaAirMapper[A, B], xs: list[A], acc: list[B]) -> list[B]:
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_map_list_loop(f, tail(xs), cons(f(head(xs)), acc))
+
 # Validates that an S-expression is nil-terminated rather than an improper dotted pair.
-def xa_air_proper_list_p(xs):
+def xa_air_proper_list_p(xs) -> bool:
     if (xs is None):
         return True
     elif pairp(xs):
@@ -97,7 +132,7 @@ def xa_air_val_ident_str(x):
         return s
 
 # Formats a symbol name for canonical AIR printing, bar-escaping nil and t so they round-trip.
-def xa_air_sym_repr(s):
+def xa_air_sym_repr(s) -> str:
     if (not stringp(s)):
         return xa_std_format_sexp(s)
     else:
@@ -108,11 +143,11 @@ def xa_air_sym_repr(s):
             return xa_std_sym_repr(s)
 
 # Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F).
-def xa_air_hex_char_p(c):
+def xa_air_hex_char_p(c: int) -> bool:
     return ((al_bool((c >= 48)) and al_bool((c <= 57))) or ((al_bool((c >= 97)) and al_bool((c <= 102))) or (al_bool((c >= 65)) and al_bool((c <= 70)))))
 
 # Tail-recursively checks that all remaining characters from the given index are hex digits.
-def xa_air_hex_digits_loop(s, i, n):
+def xa_air_hex_digits_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
     elif al_truthy(xa_air_hex_char_p(al_at(s, i))):
@@ -121,7 +156,7 @@ def xa_air_hex_digits_loop(s, i, n):
         return None
 
 # Recognizes #x... / #X... hexadecimal float bit-pattern immediates of 1 to 16 digits.
-def xa_air_hex_imm_p(s):
+def xa_air_hex_imm_p(s: str) -> bool:
     n = al_len(s)
     if ((n < 3) or (n > 18)):
         return None
@@ -134,7 +169,7 @@ def xa_air_hex_imm_p(s):
             return None
 
 # Tail-recursively accumulates string tokens separated by single spaces in reverse order.
-def xa_air_join_sp_loop(xs, acc):
+def xa_air_join_sp_loop(xs: XaAirStrList, acc: XaAirStrList) -> str:
     if (xs is None):
         return xa_join_rev(acc)
     else:
@@ -145,7 +180,7 @@ def xa_air_join_sp_loop(xs, acc):
             return xa_air_join_sp_loop(nxt, cons(" ", cons(head(xs), acc)))
 
 # Joins a list of string tokens with single spaces for canonical AIR rendering.
-def xa_air_join_sp(xs):
+def xa_air_join_sp(xs: XaAirStrList) -> str:
     if (xs is None):
         return ""
     else:
@@ -292,11 +327,11 @@ def xa_air_term_attrs(tm):
     return nth(4, tm)
 
 # Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
-def xa_air_young_max():
+def xa_air_young_max() -> int:
     return 32768
 
 # Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown).
-def xa_air_scalar_type_bytes(ty):
+def xa_air_scalar_type_bytes(ty: str) -> int:
     if al_equal(ty, "val"):
         return 8
     elif al_equal(ty, "i64"):
@@ -319,11 +354,11 @@ def xa_air_scalar_type_bytes(ty):
         return -1
 
 # Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64).
-def xa_air_vec_elem_type_p(ty):
+def xa_air_vec_elem_type_p(ty: str) -> bool:
     return (al_equal(ty, "i64") or (al_equal(ty, "i32") or (al_equal(ty, "i16") or (al_equal(ty, "i8") or (al_equal(ty, "f64") or al_equal(ty, "f32"))))))
 
 # Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes.
-def xa_air_type_valid_p(ty):
+def xa_air_type_valid_p(ty) -> bool:
     if stringp(ty):
         return al_bool((xa_air_scalar_type_bytes(ty) >= 0))
     elif (pairp(ty) and al_equal(head(ty), sym("vec")) and pairp(tail(ty)) and pairp(tail(tail(ty))) and (tail(tail(tail(ty))) is None)):
@@ -334,7 +369,7 @@ def xa_air_type_valid_p(ty):
         return None
 
 # Checks structural equality between two normalized AIR scalar or vector types.
-def xa_air_type_eq_p(t1, t2):
+def xa_air_type_eq_p(t1, t2) -> bool:
     if (stringp(t1) and stringp(t2)):
         return al_equal(t1, t2)
     elif (pairp(t1) and pairp(t2) and al_equal(head(t1), sym("vec")) and al_equal(head(t2), sym("vec"))):
@@ -343,7 +378,7 @@ def xa_air_type_eq_p(t1, t2):
         return None
 
 # Computes the total storage size in bytes for a scalar or SIMD vector AIR type.
-def xa_air_type_bytes(ty):
+def xa_air_type_bytes(ty) -> int:
     if stringp(ty):
         b = xa_air_scalar_type_bytes(ty)
         if (b >= 0):
@@ -361,7 +396,7 @@ def xa_air_type_bytes(ty):
         return 0
 
 # Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value.
-def xa_air_eff_bit(name):
+def xa_air_eff_bit(name: str) -> int:
     if al_equal(name, "read"):
         return 1
     elif al_equal(name, "write"):
@@ -384,7 +419,7 @@ def xa_air_eff_bit(name):
         return 0
 
 # Decodes a 9-bit effect bitmask into its canonical ordered list of effect names.
-def xa_air_eff_names(mask):
+def xa_air_eff_names(mask) -> XaAirStrList:
     if ((not numberp(mask)) or (mask < 0) or (mask > 511)):
         return None
     else:
@@ -402,7 +437,7 @@ def xa_air_eff_names(mask):
             return e1
 
 # Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
-def xa_air_cap_bit(name):
+def xa_air_cap_bit(name: str) -> int:
     if al_equal(name, "io"):
         return 1
     elif al_equal(name, "fs-ro"):
@@ -427,7 +462,7 @@ def xa_air_cap_bit(name):
         return 0
 
 # Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
-def xa_air_cap_names(mask):
+def xa_air_cap_names(mask) -> XaAirStrList:
     if ((not numberp(mask)) or (mask < 0) or (mask > 511)):
         return None
     else:
@@ -445,7 +480,7 @@ def xa_air_cap_names(mask):
             return c1
 
 # Checks whether required capabilities are permitted, treating fs-rw as implying fs-ro.
-def xa_air_cap_allowed_p(req, allowed):
+def xa_air_cap_allowed_p(req, allowed) -> bool:
     if ((not numberp(req)) or (not numberp(allowed)) or (req < 0) or (req > 511) or (allowed < 0) or (allowed > 511)):
         return None
     else:
@@ -453,11 +488,11 @@ def xa_air_cap_allowed_p(req, allowed):
         return al_equal((req & eff), req)
 
 # Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
-def xa_air_trap_valid_p(name):
+def xa_air_trap_valid_p(name: str) -> bool:
     return (al_equal(name, "type") or (al_equal(name, "pair") or (al_equal(name, "int") or (al_equal(name, "i64") or (al_equal(name, "bounds") or (al_equal(name, "div0") or (al_equal(name, "arity") or (al_equal(name, "overflow") or (al_equal(name, "cap") or (al_equal(name, "stack") or (al_equal(name, "fuel") or (al_equal(name, "oom") or al_equal(name, "user")))))))))))))
 
 # Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
-def xa_air_ord_valid_p(name):
+def xa_air_ord_valid_p(name) -> bool:
     return (al_equal(name, "rlx") or (al_equal(name, "acq") or (al_equal(name, "rel") or (al_equal(name, "acqrel") or al_equal(name, "sc")))))
 
 # Returns (list kind-num tag min-off max-off var-size-p) or nil
@@ -2611,7 +2646,7 @@ def xa_air_parse_str(src):
             return xa_air_parse_mod(head(forms))
 
 # Renders a normalized scalar or SIMD vector AIR type to its canonical S-expression string.
-def xa_air_fmt_type(ty):
+def xa_air_fmt_type(ty) -> str:
     if stringp(ty):
         return xa_air_sym_repr(ty)
     elif (pairp(ty) and al_equal(head(ty), sym("vec"))):
@@ -2620,7 +2655,7 @@ def xa_air_fmt_type(ty):
         return "val"
 
 # Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
-def xa_air_fmt_fact(f):
+def xa_air_fmt_fact(f) -> str:
     if stringp(f):
         return xa_air_sym_repr(f)
     elif pairp(f):
@@ -2639,14 +2674,11 @@ def xa_air_fmt_fact(f):
         return xa_std_format_sexp(f)
 
 # Tail-recursively formats a list of refinement facts into printable strings.
-def xa_air_fmt_facts_loop(fs, acc):
-    if (fs is None):
-        return reverse(acc)
-    else:
-        return xa_air_fmt_facts_loop(tail(fs), cons(xa_air_fmt_fact(head(fs)), acc))
+def xa_air_fmt_facts_loop(fs: list[Any], acc: XaAirStrList) -> XaAirStrList:
+    return xa_air_map_list_loop(xa_air_fmt_fact, fs, acc)
 
 # Formats a function or block parameter as (name type) or (name type (facts...)).
-def xa_air_fmt_param(p):
+def xa_air_fmt_param(p: list[Any]) -> str:
     nm = xa_air_sym_repr(nth(0, p))
     ty = xa_air_fmt_type(nth(1, p))
     fs = nth(2, p)
@@ -2656,28 +2688,28 @@ def xa_air_fmt_param(p):
         return xa_cat5("(", nm, " ", ty, xa_cat3(" (", xa_air_join_sp(xa_air_fmt_facts_loop(fs, None)), "))"))
 
 # Formats a parameter list as a parenthesized, space-separated sequence.
-def xa_air_fmt_params_loop(ps, acc):
+def xa_air_fmt_params_loop(ps: list[Any], acc: XaAirStrList) -> str:
     if (ps is None):
         return xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     else:
         return xa_air_fmt_params_loop(tail(ps), cons(xa_air_fmt_param(head(ps)), acc))
 
 # Formats a function's return type list as a parenthesized, space-separated sequence.
-def xa_air_fmt_rets_loop(rs, acc):
+def xa_air_fmt_rets_loop(rs: list[Any], acc: XaAirStrList) -> str:
     if (rs is None):
         return xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     else:
         return xa_air_fmt_rets_loop(tail(rs), cons(xa_air_fmt_type(head(rs)), acc))
 
 # Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
-def xa_air_fmt_imm_f(s):
+def xa_air_fmt_imm_f(s: str) -> str:
     if (al_truthy(xa_air_hex_imm_p(s)) or al_truthy(xa_std_fl_lit_p(s))):
         return xa_cat3("(f ", s, ")")
     else:
         return xa_cat3("(f ", xa_std_escape_str(s), ")")
 
 # Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
-def xa_air_fmt_simple_operand(opnd):
+def xa_air_fmt_simple_operand(opnd) -> str:
     if (not pairp(opnd)):
         return xa_std_format_sexp(opnd)
     else:
@@ -2710,14 +2742,11 @@ def xa_air_fmt_simple_operand(opnd):
             return xa_std_format_sexp(opnd)
 
 # Tail-recursively formats a list of simple operands into canonical text fragments.
-def xa_air_fmt_simple_op_list_loop(xs, acc):
-    if (xs is None):
-        return reverse(acc)
-    else:
-        return xa_air_fmt_simple_op_list_loop(tail(xs), cons(xa_air_fmt_simple_operand(head(xs)), acc))
+def xa_air_fmt_simple_op_list_loop(xs: list[Any], acc: XaAirStrList) -> XaAirStrList:
+    return xa_air_map_list_loop(xa_air_fmt_simple_operand, xs, acc)
 
 # Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
-def xa_air_fmt_blk_ref_list(br1):
+def xa_air_fmt_blk_ref_list(br1: list[Any]) -> str:
     bn = xa_air_sym_repr(nth(1, br1))
     args = nth(2, br1)
     if (args is None):
@@ -2726,7 +2755,7 @@ def xa_air_fmt_blk_ref_list(br1):
         return xa_cat4("(", bn, " ", (xa_air_join_sp(xa_air_fmt_simple_op_list_loop(args, None)) + ")"))
 
 # Renders a br target as bare label when nullary or (label args...) when passing block arguments.
-def xa_air_fmt_blk_ref_br(br1):
+def xa_air_fmt_blk_ref_br(br1: list[Any]) -> str:
     bn = xa_air_sym_repr(nth(1, br1))
     args = nth(2, br1)
     if (args is None):
@@ -2735,20 +2764,20 @@ def xa_air_fmt_blk_ref_br(br1):
         return xa_cat4("(", bn, " ", (xa_air_join_sp(xa_air_fmt_simple_op_list_loop(args, None)) + ")"))
 
 # Renders a switch arm key as a decimal integer or canonical AIR symbol.
-def xa_air_fmt_sw_key(k):
+def xa_air_fmt_sw_key(k) -> str:
     if numberp(k):
         return number_to_string(k)
     else:
         return xa_air_sym_repr(k)
 
 # Renders a (sw-arm key blk-ref) entry as (key (label args...)).
-def xa_air_fmt_sw_arm(arm):
+def xa_air_fmt_sw_arm(arm: list[Any]) -> str:
     k = xa_air_fmt_sw_key(nth(1, arm))
     br1 = xa_air_fmt_blk_ref_list(nth(2, arm))
     return xa_cat5("(", k, " ", br1, ")")
 
 # Renders any instruction operand, including (blk label args...) references and sw-arm entries.
-def xa_air_fmt_operand(opnd):
+def xa_air_fmt_operand(opnd) -> str:
     if (not pairp(opnd)):
         return xa_std_format_sexp(opnd)
     else:
@@ -2766,11 +2795,8 @@ def xa_air_fmt_operand(opnd):
             return xa_air_fmt_simple_operand(opnd)
 
 # Tail-recursively formats a list of general AIR operands into canonical strings.
-def xa_air_fmt_op_list_loop(xs, acc):
-    if (xs is None):
-        return reverse(acc)
-    else:
-        return xa_air_fmt_op_list_loop(tail(xs), cons(xa_air_fmt_operand(head(xs)), acc))
+def xa_air_fmt_op_list_loop(xs: list[Any], acc: XaAirStrList) -> XaAirStrList:
+    return xa_air_map_list_loop(xa_air_fmt_operand, xs, acc)
 
 # Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
 def xa_air_fmt_attr(kv):
@@ -3010,39 +3036,39 @@ def xa_air_print_mod(mod):
     return xa_join_rev(__th_4)
 
 # Formats a verifier diagnostic prefixed with [AIR verify], function name, optional block, and src span.
-def xa_air_v_err_fmt(fn_name, blk_name, src, msg):
+def xa_air_v_err_fmt(fn_name, blk_name, src, msg: str) -> str:
     p0 = ("[AIR verify] " + str(fn_name))
     p1 = (p0 if (blk_name is None) else xa_cat4(p0, " (", str(blk_name), ")"))
     p2 = (p1 if (src is None) else xa_cat4(p1, " (src ", str(src), ")"))
     return xa_cat3(p2, ": ", msg)
 
 # Prepends a formatted AIR verifier diagnostic message to the accumulated error list.
-def xa_air_v_push_err(errs, fn_name, blk_name, src, msg):
+def xa_air_v_push_err(errs: XaAirStrList, fn_name, blk_name, src, msg: str) -> XaAirStrList:
     return cons(xa_air_v_err_fmt(fn_name, blk_name, src, msg), errs)
 
 # Returns the number of basic blocks whether stored as a vector or a plain list.
-def xa_air_v_nblks(blocks):
+def xa_air_v_nblks(blocks) -> int:
     if vecp(blocks):
         return al_len(blocks)
     else:
         return xa_list_len(blocks)
 
 # Indexes the i-th basic block from either a vector or a list representation.
-def xa_air_v_blk_at(blocks, i):
+def xa_air_v_blk_at(blocks, i: int):
     if vecp(blocks):
         return al_vec_ref(blocks, i)
     else:
         return nth(i, blocks)
 
 # Returns the instruction count of a block whether stored as a vector or a list.
-def xa_air_v_ninsts(insts):
+def xa_air_v_ninsts(insts) -> int:
     if vecp(insts):
         return al_len(insts)
     else:
         return xa_list_len(insts)
 
 # Indexes the i-th instruction from either a vector or a list representation.
-def xa_air_v_inst_at(insts, i):
+def xa_air_v_inst_at(insts, i: int):
     if vecp(insts):
         return al_vec_ref(insts, i)
     else:
@@ -3105,7 +3131,7 @@ def xa_air_v_op_arg2(op):
         return None
 
 # Linearly tests whether a value is equal to any element of a list.
-def xa_air_v_in_list_p(x, xs):
+def xa_air_v_in_list_p[A](x: A, xs: list[A]) -> bool:
     if (xs is None):
         return None
     elif al_equal(x, head(xs)):
@@ -3114,7 +3140,7 @@ def xa_air_v_in_list_p(x, xs):
         return xa_air_v_in_list_p(x, tail(xs))
 
 # Tail-recursively deduplicates a list of integer block IDs while preserving first-seen order.
-def xa_air_v_dedup_ints_loop(xs, seen, acc):
+def xa_air_v_dedup_ints_loop(xs: XaAirIntList, seen, acc: XaAirIntList) -> XaAirIntList:
     if (xs is None):
         return reverse(acc)
     else:
@@ -3125,11 +3151,11 @@ def xa_air_v_dedup_ints_loop(xs, seen, acc):
             return xa_air_v_dedup_ints_loop(tail(xs), seen, acc)
 
 # Removes duplicate integer IDs from a list while preserving order.
-def xa_air_v_dedup_ints(xs):
+def xa_air_v_dedup_ints(xs: XaAirIntList) -> XaAirIntList:
     return xa_air_v_dedup_ints_loop(xs, None, None)
 
 # Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key.
-def xa_air_v_has_tag_p(items, key):
+def xa_air_v_has_tag_p(items: list[Any], key: str) -> bool:
     if (items is None):
         return None
     else:
@@ -3142,7 +3168,7 @@ def xa_air_v_has_tag_p(items, key):
             return xa_air_v_has_tag_p(tail(items), key)
 
 # Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
-def xa_air_v_get_tag_val(items, key):
+def xa_air_v_get_tag_val(items: list[Any], key: str):
     if (items is None):
         return None
     else:
@@ -3153,7 +3179,7 @@ def xa_air_v_get_tag_val(items, key):
             return xa_air_v_get_tag_val(tail(items), key)
 
 # Counts how many (key ...) pair entries in a list match a given tag name.
-def xa_air_v_count_tag(items, key, acc):
+def xa_air_v_count_tag(items: list[Any], key: str, acc: int) -> int:
     if (items is None):
         return acc
     else:
@@ -3164,19 +3190,19 @@ def xa_air_v_count_tag(items, key, acc):
             return xa_air_v_count_tag(tail(items), key, acc)
 
 # Tests whether an attribute list contains a given attribute key.
-def xa_air_v_has_attr_p(attrs, key):
+def xa_air_v_has_attr_p(attrs: list[Any], key: str) -> bool:
     return xa_air_v_has_tag_p(attrs, key)
 
 # Retrieves the value associated with a key in an attribute list as (t . val) or nil.
-def xa_air_v_get_attr(attrs, key):
+def xa_air_v_get_attr(attrs: list[Any], key: str):
     return xa_air_v_get_tag_val(attrs, key)
 
 # Tests whether a refinement fact list contains a given fact name.
-def xa_air_v_has_fact_p(facts, fname):
+def xa_air_v_has_fact_p(facts: list[Any], fname: str) -> bool:
     return xa_air_v_has_tag_p(facts, fname)
 
 # Retrieves the payload of a structured refinement fact as (t . val) or nil.
-def xa_air_v_get_fact(facts, fname):
+def xa_air_v_get_fact(facts: list[Any], fname: str):
     return xa_air_v_get_tag_val(facts, fname)
 
 # Removes a key from a map-backed verifier set, treating nil as the empty set.

@@ -3,6 +3,7 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 
 /// Builds the raw byte table of 256 pre-allocated 1-byte Alien string heap objects (255..0)
 /// so rt_d_byte_strs serves zero-allocation single-byte strings for byte and slice indexing.

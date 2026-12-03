@@ -100,8 +100,15 @@ func alList(xs ...any) []any { return xs }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 
+// Expression-codegen type aliases (Wave 1+2 parameterized containers).
+type XaCompExprRegList = []int64
+
+type XaCompExprStrList = []string
+
+type XaCompExprPairList[A any, B any] = []struct{ Head A; Tail B }
+
 // Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers.
-func xaSlotOff(slot any) any {
+func xaSlotOff(slot int64) int64 {
 	s8 := (slot * 8)
 	return (-40 - s8)
 }
@@ -1616,7 +1623,7 @@ func xaBceApplyCmp(hn any, args any, wt any, fix any, ctx any, mod any) any {
 }
 
 // Push a list of sub-conditions with a shared truth polarity onto the flow-narrowing worklist.
-func xaBcePushList(xs any, wt any, wl any) any {
+func xaBcePushList[A any, B any](xs []A, wt B, wl XaCompExprPairList[A, B]) XaCompExprPairList[A, B] {
 	if (xs == nil) {
 		return wl
 	} else {
@@ -2840,7 +2847,7 @@ func xaFixFlag(isbox any, ismut any, rhs any, ctx any, mod any) any {
 }
 
 // Map callee-saved register ids (`rbx`=3, `r14`=14, `r15`=15) to their 3-bit liveness bitmask positions.
-func xaO2RegBit(r any) any {
+func xaO2RegBit(r int64) int64 {
 	if alEqual(r, 3) {
 		return 1
 	} else if alEqual(r, 14) {
@@ -2853,7 +2860,7 @@ func xaO2RegBit(r any) any {
 }
 
 // Membership test for an integer register id in a list.
-func xaIntInListP(x any, xs any) any {
+func xaIntInListP(x int64, xs XaCompExprRegList) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(alHead(xs), x) {
@@ -2892,7 +2899,7 @@ func xaO2LiveRegMask(env any, remexprs any, seen any, mask any) any {
 }
 
 // Append callee-saved registers not present in the live bitmask to the available free-register pool.
-func xaO2AddDeadRegs(cands any, mask any, freeregs any, acc any) any {
+func xaO2AddDeadRegs(cands XaCompExprRegList, mask int64, freeregs XaCompExprRegList, acc XaCompExprRegList) XaCompExprRegList {
 	if (cands == nil) {
 		return xaAppendFast(freeregs, reverse(acc))
 	} else {
@@ -3342,7 +3349,7 @@ func xaO2CfLoopExtRegs(fname any, body any, ctx any, mod any) any {
 }
 
 // Push expressions with a shared context onto the basic call-free analysis worklist.
-func xaO2CfPushList(es any, ctx any, wl any) any {
+func xaO2CfPushList[A any, B any](es []A, ctx B, wl XaCompExprPairList[A, B]) XaCompExprPairList[A, B] {
 	if (es == nil) {
 		return wl
 	} else {
@@ -4565,7 +4572,7 @@ func xaCgEvalArgsRevSlots(args any, topslot any, ctx any, mod any) any {
 }
 
 // Map 0-based call argument index (0..5) to the System V x86-64 register id (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
-func xaArgReg(idx any) any {
+func xaArgReg(idx int64) int64 {
 	if alEqual(idx, 0) {
 		return 7
 	} else if alEqual(idx, 1) {

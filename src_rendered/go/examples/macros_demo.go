@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 6 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 8 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10,31 +10,47 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
-func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 
 // import macros
 
+// import result as result
+
+type ScoreMap = map[string]int64
+
+func init() {
+	newtype(score, i64)
+}
+
 // Increments a number by 1; used as a bare-symbol step in some-> demos.
 // local
-func inc(n any) any {
+func inc(n int64) int64 {
 	return (n + 1)
 }
 
 // Doubles a number; used as a bare-symbol step in -> and cond-> demos.
 // local
-func dbl(n any) any {
+func dbl(n int64) int64 {
 	return (n * 2)
 }
 
 // Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
 // local
-func lookupPos(m any, key any) any {
-	v := alGet(m, key)
-	if (alTruthy(v) && (v > 0)) {
+func lookupPos(m ScoreMap, key string) any {
+	v := alMapGetOr(m, key, 0)
+	if (v > 0) {
 		return v
 	} else {
 		return nil
@@ -43,7 +59,7 @@ func lookupPos(m any, key any) any {
 
 // Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
 // local
-func safeHalf(n any) any {
+func safeHalf(n int64) any {
 	if (alMod(n, 2) == 0) {
 		return alDiv(n, 2)
 	} else {
@@ -53,7 +69,7 @@ func safeHalf(n any) any {
 
 // Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
 // local
-func parsePositive(n any) any {
+func parsePositive(n int64) any {
 	if (n > 0) {
 		return alCons(alSym("ok"), n)
 	} else {
@@ -61,9 +77,30 @@ func parsePositive(n any) any {
 	}
 }
 
-// Exercises all 12 standard macros from lib/macros.aln and returns a tagged summary list.
+// Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
+// local
+func checkPosRes(n int64) result.Result[int64, string] {
+	if (n > 0) {
+		return result.ok(n)
+	} else {
+		return result.err("non-positive")
+	}
+}
+
+// Looks up a strictly positive score as a typed Option for let-some and do-with demos.
+// local
+func lookupPosOpt(m ScoreMap, key string) result.Option[int64] {
+	v := alMapGetOr(m, key, 0)
+	if (v > 0) {
+		return result.some(v)
+	} else {
+		return result.none()
+	}
+}
+
+// Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
 func demo() any {
-	scores := map[any]any{"alpha": 10, "beta": 0}
+	var scores ScoreMap = map[any]any{"alpha": 10, "beta": 0}
 	a := when((3 > 2), 10, 11)
 	b := unless(nil, 22)
 	c := ifLet(v(lookupPos(scores, "alpha")), (v * 3), 0)
@@ -77,6 +114,10 @@ func demo() any {
 	k := asTo(3, n, (n + 7), (n * 2), (100 - n))
 	l := condTo(10, (2 > 1), 5, (2 < 1), 99, true, dbl)
 	m := andLetStar((x(lookupPos(scores, "alpha")))(y(safeHalf(x))), (x + y))
-	return []any{alSym("macros-ok"), []any{alSym("when"), a, alSym("unless"), b, alSym("if-let"), c, alSym("when-let"), d}, []any{alSym("thread"), e, alSym("doto"), f, alSym("let-ok"), g, alSym("cond-let"), h}, []any{alSym("some-ok"), i, alSym("some-nil"), j, alSym("as"), k, alSym("cond"), l, alSym("and-let"), m}}
+	nt := scoreVal(makeScore(42))
+	lr := letResult(x(checkPosRes(7))(y(checkPosRes((x + 3)))), result.ok((y * 2)))
+	ls := letSome((x(lookupPosOpt(scores, "alpha")))(y(result.some(5))), result.some((x + y)))
+	dw := doWith(result.optionAndThen, (x(lookupPosOpt(scores, "alpha")))(_(result.some(0)), y(result.some(2))), result.some((x * y)))
+	return []any{alSym("macros-ok"), []any{alSym("when"), a, alSym("unless"), b, alSym("if-let"), c, alSym("when-let"), d}, []any{alSym("thread"), e, alSym("doto"), f, alSym("let-ok"), g, alSym("cond-let"), h}, []any{alSym("some-ok"), i, alSym("some-nil"), j, alSym("as"), k, alSym("cond"), l, alSym("and-let"), m}, []any{alSym("newtype"), nt, alSym("let-result"), result.resultUnwrapOr(lr, 0), alSym("let-some"), result.optionUnwrapOr(ls, 0), alSym("do-with"), result.optionUnwrapOr(dw, 0)}}
 }
 

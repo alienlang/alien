@@ -61,8 +61,15 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** Expression-codegen type aliases (Wave 1+2 parameterized containers). */
+export type XaCompExprRegList = readonly bigint[];
+
+export type XaCompExprStrList = readonly string[];
+
+export type XaCompExprPairList<A, B> = readonly [A, B][];
+
 /** Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers. */
-export function xaSlotOff(slot: unknown): unknown {
+export function xaSlotOff(slot: bigint): bigint {
   const s8 = (slot * 8n);
   return (-40n - s8);
 }
@@ -1574,7 +1581,7 @@ export function xaBceApplyCmp(hn: unknown, args: unknown, wt: unknown, fix: unkn
 }
 
 /** Push a list of sub-conditions with a shared truth polarity onto the flow-narrowing worklist. */
-export function xaBcePushList(xs: unknown, wt: unknown, wl: unknown): unknown {
+export function xaBcePushList<A, B>(xs: readonly A[], wt: B, wl: XaCompExprPairList<A, B>): XaCompExprPairList<A, B> {
   if ((xs === null)) {
     return wl;
   } else {
@@ -2784,7 +2791,7 @@ export function xaFixFlag(isbox: unknown, ismut: unknown, rhs: unknown, ctx: unk
 }
 
 /** Map callee-saved register ids (`rbx`=3, `r14`=14, `r15`=15) to their 3-bit liveness bitmask positions. */
-export function xaO2RegBit(r: unknown): unknown {
+export function xaO2RegBit(r: bigint): bigint {
   if (al_equal(r, 3n)) {
     return 1n;
   } else if (al_equal(r, 14n)) {
@@ -2797,7 +2804,7 @@ export function xaO2RegBit(r: unknown): unknown {
 }
 
 /** Membership test for an integer register id in a list. */
-export function xaIntInListP(x: unknown, xs: unknown): unknown {
+export function xaIntInListP(x: bigint, xs: XaCompExprRegList): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(head(xs), x)) {
@@ -2836,7 +2843,7 @@ export function xaO2LiveRegMask(env: unknown, remexprs: unknown, seen: unknown, 
 }
 
 /** Append callee-saved registers not present in the live bitmask to the available free-register pool. */
-export function xaO2AddDeadRegs(cands: unknown, mask: unknown, freeregs: unknown, acc: unknown): unknown {
+export function xaO2AddDeadRegs(cands: XaCompExprRegList, mask: bigint, freeregs: XaCompExprRegList, acc: XaCompExprRegList): XaCompExprRegList {
   if ((cands === null)) {
     return xaAppendFast(freeregs, reverse(acc));
   } else {
@@ -3286,7 +3293,7 @@ export function xaO2CfLoopExtRegs(fname: unknown, body: unknown, ctx: unknown, m
 }
 
 /** Push expressions with a shared context onto the basic call-free analysis worklist. */
-export function xaO2CfPushList(es: unknown, ctx: unknown, wl: unknown): unknown {
+export function xaO2CfPushList<A, B>(es: readonly A[], ctx: B, wl: XaCompExprPairList<A, B>): XaCompExprPairList<A, B> {
   if ((es === null)) {
     return wl;
   } else {
@@ -4495,7 +4502,7 @@ export function xaCgEvalArgsRevSlots(args: unknown, topslot: unknown, ctx: unkno
 }
 
 /** Map 0-based call argument index (0..5) to the System V x86-64 register id (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`). */
-export function xaArgReg(idx: unknown): unknown {
+export function xaArgReg(idx: bigint): bigint {
   if (al_equal(idx, 0n)) {
     return 7n;
   } else if (al_equal(idx, 1n)) {

@@ -1,4 +1,5 @@
 # [Alien pure view (python) | 373 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -39,6 +40,19 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+type XaBeX64StrList = list[str]
+
+type XaBeX64I64List = list[int]
+
+type XaBeX64I64Pair = tuple[int, int]
+
+type XaBeX64SlotMap = dict[int, int]
+
+type XaBeX64RegOffList = list[tuple[str, int]]
+
+type XaBeX64Alist[K, V] = list[tuple[K, V]]
+
 # Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 # ([-2^60, 2^60 - 1]) so immediate constants can avoid heap bigint boxing.
 def xa_be_x64_fixnum_fits(n):
@@ -51,7 +65,7 @@ def xa_be_x64_i32_fits(n):
 
 # Round a non-negative byte size up to the next multiple of the alignment
 # boundary for stack frames, SIMD spill slots, and static data objects.
-def xa_be_x64_align_up(n, align):
+def xa_be_x64_align_up(n: int, align: int) -> int:
     if ((align <= 1) or (n <= 0)):
         if (n < 0):
             return 0
@@ -65,7 +79,7 @@ def xa_be_x64_align_up(n, align):
             return al_wrap((n + al_wrap((align - rem))))
 
 # Return the larger of two fixnums; used when sizing per-function staging slots.
-def xa_be_x64_max2(a, b):
+def xa_be_x64_max2(a: int, b: int) -> int:
     if (a >= b):
         return a
     else:
@@ -73,7 +87,7 @@ def xa_be_x64_max2(a, b):
 
 # Structural membership predicate over a list; used to avoid forbidden scratch
 # registers when picking temporary GPRs or XMM registers.
-def xa_be_x64_in_list_p(x, xs):
+def xa_be_x64_in_list_p[A](x: A, xs: list[A]) -> bool:
     if (xs is None):
         return None
     elif al_equal(x, head(xs)):
@@ -99,7 +113,7 @@ def xa_be_x64_join_errs(errs):
     return xa_be_x64_join_errs_loop(errs, "")
 
 # Convert an ASCII code point for '0'-'9', 'a'-'f', or 'A'-'F' to 0..15, or -1.
-def xa_be_x64_hex_digit(cc):
+def xa_be_x64_hex_digit(cc: int) -> int:
     if ((cc >= 48) and (cc <= 57)):
         return al_wrap((cc - 48))
     elif ((cc >= 97) and (cc <= 102)):
@@ -152,7 +166,7 @@ def xa_be_x64_norm_qval_push_vec(v, i, n, stk):
         return xa_be_x64_norm_qval_push_vec(v, al_wrap((i - 1)), n, cons([sym("eval"), al_vec_ref(v, i)], stk))
 
 # Convert a compile-time map literal into an association list for quote serialization.
-def xa_be_x64_norm_qval_map_alist(ks, m, acc):
+def xa_be_x64_norm_qval_map_alist[Tk, Tv](ks: list[Tk], m: dict[Tk, Tv], acc: XaBeX64Alist[Tk, Tv]) -> XaBeX64Alist[Tk, Tv]:
     if (ks is None):
         return reverse(acc)
     else:
@@ -243,17 +257,17 @@ def xa_be_x64_fn_arity(fname, fn_lbl_map):
 
 # Return all 25 caller-saved x86-64 registers (9 GPRs + 16 XMMs) clobbered
 # across C/runtime ABI calls.
-def xa_be_x64_c_clobbers():
+def xa_be_x64_c_clobbers() -> XaBeX64StrList:
     return ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"]
 
 # Identify runtime entry points that use the variadic (argc, argv_ptr) ABI
 # instead of fixed SysV argument registers.
-def xa_be_x64_rt_variadic_p(rt_name):
+def xa_be_x64_rt_variadic_p(rt_name: str) -> bool:
     return (al_equal(rt_name, "rt_b_vec") or (al_equal(rt_name, "rt_b_list") or (al_equal(rt_name, "rt_b_append") or (al_equal(rt_name, "rt_b_string_append") or (al_equal(rt_name, "rt_b_print") or (al_equal(rt_name, "rt_b_print_err") or (al_equal(rt_name, "rt_b_funcall") or (al_equal(rt_name, "rt_b_apply") or (al_equal(rt_name, "rt_b_error") or (al_equal(rt_name, "rt_b_add") or (al_equal(rt_name, "rt_b_sub") or (al_equal(rt_name, "rt_b_mul") or (al_equal(rt_name, "rt_b_fx_sub_v") or (al_equal(rt_name, "rt_b_xa_jit_sandbox") or (al_equal(rt_name, "rt_b_xa_jit_sandbox_stats") or al_equal(rt_name, "rt_b_xa_jit_sandbox_isolated"))))))))))))))))
 
 # Whitelist runtime routines proven not to trigger GC so call.rt sites can omit
 # safepoint flags and avoid forcing a counted GC frame.
-def xa_be_x64_rt_nogc_p(rt_name):
+def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
     return (al_equal(rt_name, "rt_b_fx_add") or (al_equal(rt_name, "rt_b_fx_sub") or (al_equal(rt_name, "rt_b_fx_mul") or (al_equal(rt_name, "rt_b_fx_div") or (al_equal(rt_name, "rt_b_fx_mod") or (al_equal(rt_name, "rt_b_fx_lt") or (al_equal(rt_name, "rt_b_fx_gt") or (al_equal(rt_name, "rt_b_fx_le") or (al_equal(rt_name, "rt_b_fx_ge") or (al_equal(rt_name, "rt_b_fx_eq") or (al_equal(rt_name, "rt_b_fxand") or (al_equal(rt_name, "rt_b_fxor") or (al_equal(rt_name, "rt_b_fxxor") or (al_equal(rt_name, "rt_b_fxshl") or (al_equal(rt_name, "rt_b_fxshr") or (al_equal(rt_name, "rt_b_fx_sub_v") or (al_equal(rt_name, "rt_b_null") or (al_equal(rt_name, "rt_b_not") or (al_equal(rt_name, "rt_b_pairp") or (al_equal(rt_name, "rt_b_symbolp") or (al_equal(rt_name, "rt_b_stringp") or (al_equal(rt_name, "rt_b_numberp") or (al_equal(rt_name, "rt_b_functionp") or (al_equal(rt_name, "rt_b_vecp") or (al_equal(rt_name, "rt_b_mapp") or (al_equal(rt_name, "rt_b_pidp") or (al_equal(rt_name, "rt_b_slicep") or (al_equal(rt_name, "rt_b_futurep") or (al_equal(rt_name, "rt_b_f64p") or (al_equal(rt_name, "rt_b_f64_vecp") or (al_equal(rt_name, "rt_b_i64_vecp") or (al_equal(rt_name, "rt_b_f32_vecp") or (al_equal(rt_name, "rt_b_i32_vecp") or (al_equal(rt_name, "rt_b_u8_vecp") or (al_equal(rt_name, "rt_b_eq") or (al_equal(rt_name, "rt_b_equal") or (al_equal(rt_name, "rt_equal_bool") or (al_equal(rt_name, "rt_cmp") or (al_equal(rt_name, "rt_cmp_i") or (al_equal(rt_name, "rt_b_len") or (al_equal(rt_name, "rt_b_length") or (al_equal(rt_name, "rt_b_vec_len") or (al_equal(rt_name, "rt_b_string_length") or (al_equal(rt_name, "rt_b_slice_len") or (al_equal(rt_name, "rt_b_map_len") or (al_equal(rt_name, "rt_b_f64_vec_len") or (al_equal(rt_name, "rt_b_i64_vec_len") or (al_equal(rt_name, "rt_b_f32_vec_len") or (al_equal(rt_name, "rt_b_i32_vec_len") or (al_equal(rt_name, "rt_b_u8_vec_len") or (al_equal(rt_name, "rt_b_char_code") or (al_equal(rt_name, "rt_b_char_code_at") or (al_equal(rt_name, "rt_b_string_eq_at") or (al_equal(rt_name, "rt_b_string_find") or (al_equal(rt_name, "rt_b_f64_lt") or (al_equal(rt_name, "rt_b_f64_gt") or (al_equal(rt_name, "rt_b_f64_eq") or (al_equal(rt_name, "rt_b_i32_vec_ref") or (al_equal(rt_name, "rt_b_u8_vec_ref") or (al_equal(rt_name, "rt_b_u8_vec_find") or (al_equal(rt_name, "rt_b_u8_vec_sum") or (al_equal(rt_name, "rt_b_slice_ref") or (al_equal(rt_name, "rt_b_slice_eq") or (al_equal(rt_name, "rt_slice_chk") or (al_equal(rt_name, "rt_map_get_str_range") or (al_equal(rt_name, "rt_str_range_eq") or (al_equal(rt_name, "rt_b_map_has") or (al_equal(rt_name, "rt_b_map_get") or (al_equal(rt_name, "rt_b_map_get_raw") or (al_equal(rt_name, "rt_b_map_has_raw") or (al_equal(rt_name, "rt_b_map_get_sym_raw") or (al_equal(rt_name, "rt_b_map_has_sym_raw") or (al_equal(rt_name, "rt_b_bytes_byte") or (al_equal(rt_name, "rt_b_bytes_u32_at") or (al_equal(rt_name, "rt_b_bytes_find_byte") or (al_equal(rt_name, "rt_b_bytes_skip_ws") or (al_equal(rt_name, "rt_b_unix_close") or (al_equal(rt_name, "rt_rem_slot") or (al_equal(rt_name, "rt_arena_enter") or (al_equal(rt_name, "rt_arena_exit_mv") or (al_equal(rt_name, "rt_arena_unwind_to") or (al_equal(rt_name, "rt_arena_unwind_to_depth") or (al_equal(rt_name, "rt_f64_unbox") or (al_equal(rt_name, "rt_val_to_i64") or (al_equal(rt_name, "rt_b_recv_stash_take") or (al_equal(rt_name, "rt_b_recv_stash_put") or (al_equal(rt_name, "rt_b_recv_deadline") or (al_equal(rt_name, "rt_b_lt") or (al_equal(rt_name, "rt_b_gt") or (al_equal(rt_name, "rt_b_le") or (al_equal(rt_name, "rt_b_ge") or (al_equal(rt_name, "rt_b_num_eq") or (al_equal(rt_name, "rt_b_nth") or (al_equal(rt_name, "rt_f64_both") or (al_equal(rt_name, "rt_big_cmp_abs") or (al_equal(rt_name, "rt_el_core") or (al_equal(rt_name, "rt_ryu_ent_mv") or al_equal(rt_name, "rt_sha256_blocks_shani"))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
 
 # Lookup table for 0- and 1-argument fixed-arity runtime helpers (delegates >=2 to -2).
@@ -550,7 +564,7 @@ def xa_be_x64_vregs_has_simd_p(vregs, i, n):
         return xa_be_x64_vregs_has_simd_p(vregs, al_wrap((i + 1)), n)
 
 # Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-def xa_be_x64_split_raw_slots(i, max_idx, simd_m, s16_acc, s8_acc):
+def xa_be_x64_split_raw_slots(i: int, max_idx: int, simd_m, s16_acc: XaBeX64I64List, s8_acc: XaBeX64I64List) -> tuple[XaBeX64I64List, XaBeX64I64List]:
     if (i > max_idx):
         return cons(reverse(s16_acc), reverse(s8_acc))
     elif al_truthy(xa_sb_has_p(i, simd_m)):
@@ -559,7 +573,7 @@ def xa_be_x64_split_raw_slots(i, max_idx, simd_m, s16_acc, s8_acc):
         return xa_be_x64_split_raw_slots(al_wrap((i + 1)), max_idx, simd_m, s16_acc, cons(i, s8_acc))
 
 # Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
-def xa_be_x64_map_16b_slots(slots, base_pos, m):
+def xa_be_x64_map_16b_slots(slots: XaBeX64I64List, base_pos: int, m: XaBeX64SlotMap) -> XaBeX64SlotMap:
     if (slots is None):
         return m
     else:
@@ -567,7 +581,7 @@ def xa_be_x64_map_16b_slots(slots, base_pos, m):
         return xa_be_x64_map_16b_slots(tail(slots), npos, xa_sb_put(head(slots), al_wrap((0 - npos)), m))
 
 # Assign 8-byte negative rbp offsets to each scalar raw spill slot.
-def xa_be_x64_map_8b_slots(slots, base_pos, m):
+def xa_be_x64_map_8b_slots(slots: XaBeX64I64List, base_pos: int, m: XaBeX64SlotMap) -> XaBeX64SlotMap:
     if (slots is None):
         return m
     else:
@@ -575,7 +589,7 @@ def xa_be_x64_map_8b_slots(slots, base_pos, m):
         return xa_be_x64_map_8b_slots(tail(slots), npos, xa_sb_put(head(slots), al_wrap((0 - npos)), m))
 
 # Unwrap RA saved-root entries into a plain list of callee-saved GPR names.
-def xa_be_x64_extract_root_regs(saved_roots, acc):
+def xa_be_x64_extract_root_regs(saved_roots, acc: XaBeX64StrList) -> XaBeX64StrList:
     if (saved_roots is None):
         return reverse(acc)
     else:
@@ -584,7 +598,7 @@ def xa_be_x64_extract_root_regs(saved_roots, acc):
         return xa_be_x64_extract_root_regs(tail(saved_roots), cons(r, acc))
 
 # Assign 8-byte negative rbp save offsets for callee-saved roots in uncounted frames.
-def xa_be_x64_map_saved_regs(regs, base_pos, acc):
+def xa_be_x64_map_saved_regs(regs: XaBeX64StrList, base_pos: int, acc: XaBeX64RegOffList) -> XaBeX64RegOffList:
     if (regs is None):
         return reverse(acc)
     else:
@@ -592,7 +606,7 @@ def xa_be_x64_map_saved_regs(regs, base_pos, acc):
         return xa_be_x64_map_saved_regs(tail(regs), npos, cons(cons(head(regs), al_wrap((0 - npos))), acc))
 
 # Count GPR versus FP/SIMD function parameters to detect SysV register overflow (>6 GPR or >8 XMM).
-def xa_be_x64_count_params_kinds(params, gcnt, fcnt):
+def xa_be_x64_count_params_kinds(params, gcnt: int, fcnt: int) -> XaBeX64I64Pair:
     if (params is None):
         return cons(gcnt, fcnt)
     else:
@@ -604,7 +618,7 @@ def xa_be_x64_count_params_kinds(params, gcnt, fcnt):
             return xa_be_x64_count_params_kinds(tail(params), al_wrap((gcnt + 1)), fcnt)
 
 # Count GPR versus FP/SIMD call arguments to detect extra-arg staging needs.
-def xa_be_x64_count_args_kinds(args, gcnt, fcnt, valtbl):
+def xa_be_x64_count_args_kinds(args, gcnt: int, fcnt: int, valtbl) -> XaBeX64I64Pair:
     if (args is None):
         return cons(gcnt, fcnt)
     else:
@@ -1000,7 +1014,7 @@ def xa_be_x64_op_xmm_id(xloc):
         return -1
 
 # Return the first candidate register id not present in the forbidden set.
-def xa_be_x64_pick_temp_loop(cands, forbid):
+def xa_be_x64_pick_temp_loop(cands: XaBeX64I64List, forbid: XaBeX64I64List) -> int:
     if (cands is None):
         return 0
     elif al_truthy(xa_be_x64_in_list_p(head(cands), forbid)):
@@ -1009,11 +1023,11 @@ def xa_be_x64_pick_temp_loop(cands, forbid):
         return head(cands)
 
 # Pick a temporary GPR outside the forbidden list (preferring caller-saved regs) for save/restore use.
-def xa_be_x64_pick_gpr_temp(forbid):
+def xa_be_x64_pick_gpr_temp(forbid: XaBeX64I64List) -> int:
     return xa_be_x64_pick_temp_loop([0, 1, 2, 6, 7, 8, 9, 10], forbid)
 
 # Pick a temporary XMM register outside the forbidden list (preferring xmm15/xmm14 first).
-def xa_be_x64_pick_xmm_temp(forbid):
+def xa_be_x64_pick_xmm_temp(forbid: XaBeX64I64List) -> int:
     return xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3], forbid)
 
 # Emit a move loading a resolved GPR, rbp-relative slot, or XMM operand into a target GPR.
@@ -1204,7 +1218,7 @@ def xa_be_x64_emit_i32_list_data(xs, cm):
         return xa_be_x64_emit_i32_list_data(rest, xa_cmod_emit_data([46, qw], cm))
 
 # Tail-recursively convert a vector slice to a list.
-def xa_be_x64_vec_to_list_loop(v, i, n, acc):
+def xa_be_x64_vec_to_list_loop[A](v: list[A], i: int, n: int, acc: list[A]) -> list[A]:
     if (i >= n):
         return reverse(acc)
     else:
@@ -6064,23 +6078,22 @@ def xa_be_x64_bool_join_info(blk, bid, use_cnt_m):
                         a0s = xa_air_inst_args(ins0)
                         if (not (pairp(d0s) and (tail(d0s) is None) and al_equal(xa_air_v_dst_name(head(d0s)), cname) and al_equal(xa_sb_get_val(cname, use_cnt_m), 1))):
                             return None
-                        else:
-                            if ((al_equal(op0, "l.ne") or al_equal(op0, "l.eq")) and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 0)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 0))))))(nth(0, a0s), nth(1, a0s)))):
-                                if al_equal(op0, "l.eq"):
-                                    return [fbref, tbref]
-                                else:
-                                    return [tbref, fbref]
-                            elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.and") and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 1)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 1))))))(nth(0, a0s), nth(1, a0s)))):
+                        elif ((al_equal(op0, "l.ne") or al_equal(op0, "l.eq")) and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 0)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 0))))))(nth(0, a0s), nth(1, a0s)))):
+                            if al_equal(op0, "l.eq"):
+                                return [fbref, tbref]
+                            else:
                                 return [tbref, fbref]
-                            elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.zext")):
-                                has_ty = (pairp(a0s) and al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")))
-                                s0 = (nth(1, a0s) if al_truthy(has_ty) else head(a0s))
-                                if (al_eq(xa_air_v_op_tag(s0), sym("var")) and al_equal(xa_air_v_op_arg1(s0), pname)):
-                                    return [tbref, fbref]
-                                else:
-                                    return None
+                        elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.and") and al_truthy((lambda x0, x1: ((al_eq(xa_air_v_op_tag(x0), sym("var")) and (al_equal(xa_air_v_op_arg1(x0), pname) and (al_eq(xa_air_v_op_tag(x1), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x1), 1)))) or (al_eq(xa_air_v_op_tag(x1), sym("var")) and (al_equal(xa_air_v_op_arg1(x1), pname) and (al_eq(xa_air_v_op_tag(x0), sym("imm-i")) and al_equal(xa_air_v_op_arg1(x0), 1))))))(nth(0, a0s), nth(1, a0s)))):
+                            return [tbref, fbref]
+                        elif (al_truthy(xa_air_v_type_is_p(pty, "b1")) and al_equal(op0, "l.zext")):
+                            has_ty = (pairp(a0s) and al_eq(xa_air_v_op_tag(head(a0s)), sym("imm-type")))
+                            s0 = (nth(1, a0s) if al_truthy(has_ty) else head(a0s))
+                            if (al_eq(xa_air_v_op_tag(s0), sym("var")) and al_equal(xa_air_v_op_arg1(s0), pname)):
+                                return [tbref, fbref]
                             else:
                                 return None
+                        else:
+                            return None
                     else:
                         return None
 

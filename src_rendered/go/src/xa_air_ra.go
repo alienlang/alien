@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 383 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 391 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -87,14 +87,58 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alDel(m map[any]any, k any) map[any]any {
 	out := make(map[any]any, len(m))
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
 
+// List of physical register names for target register descriptors and ABI pools.
+type XaAirRaRegList = []string
+
+// Canonical sorted ascending deduplicated integer set used by liveness and CFG passes.
+type XaAirRaIset = []int64
+
+// Sorted integer position vector used for safepoint, call, and clobber binary searches.
+type XaAirRaIntVec = []int64
+
+// Register-name to 0-based index map used by target descriptors.
+type XaAirRaRegIdxMap = map[string]int64
+
+// Integer membership set used by worklists and handler must-spill maps.
+type XaAirRaIntSet = map[int64]bool
+
+// String/register membership set used for physical register tracking.
+type XaAirRaStrSet = map[string]bool
+
+// Integer-to-integer map alias (e.g. block order positions, raw slot sizes).
+type XaAirRaIntMap = map[int64]int64
+
+// Pair of fixnum integers (e.g. `[start . end]` live spans and slot tallies).
+type XaAirRaIntPair = struct{ Head int64; Tail int64 }
+
+// Map from vreg ID to its `[start . end]` linear live-interval span pair.
+type XaAirRaSpanMap = map[int64]XaAirRaIntPair
+
+// Amortized-O(1) two-list FIFO queue `(cons front back)` parameterized by element type.
+type XaAirRaQueue[A any] = struct{ Head []A; Tail []A }
+
+// Checked strict-less-than comparator function type for polymorphic sorting.
+type XaAirRaCmp[A any] = func(A, A) bool
+
 // Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
-func xaAirRaToVec(xs any) any {
+func xaAirRaToVec(xs any) []any {
 	if vecp(xs) {
 		return xs
 	} else {
@@ -103,7 +147,7 @@ func xaAirRaToVec(xs any) any {
 }
 
 // Returns the element count of either a vector or a plain list.
-func xaAirRaVlen(v any) any {
+func xaAirRaVlen(v any) int64 {
 	if vecp(v) {
 		return alLen(v)
 	} else {
@@ -112,7 +156,7 @@ func xaAirRaVlen(v any) any {
 }
 
 // Indexed element lookup that works uniformly over vectors and lists.
-func xaAirRaVref(v any, i any) any {
+func xaAirRaVref(v any, i int64) any {
 	if vecp(v) {
 		return alVecRef(v, i)
 	} else {
@@ -121,7 +165,7 @@ func xaAirRaVref(v any, i any) any {
 }
 
 // Structural membership predicate over a list using `equal`.
-func xaAirRaInListP(x any, xs any) any {
+func xaAirRaInListP[A any](x A, xs []A) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(x, alHead(xs)) {
@@ -132,7 +176,7 @@ func xaAirRaInListP(x any, xs any) any {
 }
 
 // Prepends an element to a list only if an `equal` entry is not already present.
-func xaAirRaAddUnique(x any, xs any) any {
+func xaAirRaAddUnique[A any](x A, xs []A) []A {
 	if alTruthy(xaAirRaInListP(x, xs)) {
 		return xs
 	} else {
@@ -141,7 +185,7 @@ func xaAirRaAddUnique(x any, xs any) any {
 }
 
 // Tail-recursively drops all elements `equal` to the target while preserving order.
-func xaAirRaFilterNeq(x any, xs any, acc any) any {
+func xaAirRaFilterNeq[A any](x A, xs []A, acc []A) []A {
 	if (xs == nil) {
 		return reverse(acc)
 	} else if alEqual(x, alHead(xs)) {
@@ -152,30 +196,30 @@ func xaAirRaFilterNeq(x any, xs any, acc any) any {
 }
 
 // Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
-func xaAirRaMapFromListLoop(xs any, idx any, m any) any {
+func xaAirRaMapFromListLoop[A any](xs []A, idx int64, m map[A]int64) map[A]int64 {
 	if (xs == nil) {
 		return m
 	} else {
-		return xaAirRaMapFromListLoop(alTail(xs), alWrap((idx + 1)), xaSbPut(alHead(xs), idx, m))
+		return xaAirRaMapFromListLoop(alTail(xs), alWrap((idx + 1)), alPut(m, alHead(xs), idx))
 	}
 }
 
 // Builds an element-to-index map from a register or symbol list for fast membership tests.
-func xaAirRaMapFromList(xs any) any {
+func xaAirRaMapFromList[A any](xs []A) map[A]int64 {
 	return xaAirRaMapFromListLoop(xs, 0, map[any]any{})
 }
 
 // Inserts every item of a list into a boolean set map used by worklists and checks.
-func xaAirRaWlSetLoop(xs any, m any) any {
+func xaAirRaWlSetLoop[A any](xs []A, m map[A]bool) map[A]bool {
 	if (xs == nil) {
 		return m
 	} else {
-		return xaAirRaWlSetLoop(alTail(xs), xaSbPut(alHead(xs), true, m))
+		return xaAirRaWlSetLoop(alTail(xs), alPut(m, alHead(xs), true))
 	}
 }
 
 // Rounds a byte size up to the next multiple of the required stack alignment boundary.
-func xaAirRaAlignUp(n any, align any) any {
+func xaAirRaAlignUp(n int64, align int64) int64 {
 	if ((align <= 1) || (n <= 0)) {
 		if (n < 0) {
 			return 0
@@ -193,7 +237,7 @@ func xaAirRaAlignUp(n any, align any) any {
 }
 
 // Fixnum maximum used for extending live-interval endpoints and frame alignment.
-func xaAirRaMax2(a any, b any) any {
+func xaAirRaMax2(a int64, b int64) int64 {
 	if (a >= b) {
 		return a
 	} else {
@@ -202,7 +246,7 @@ func xaAirRaMax2(a any, b any) any {
 }
 
 // Fixnum minimum used for tracking earliest live-interval start positions.
-func xaAirRaMin2(a any, b any) any {
+func xaAirRaMin2(a int64, b int64) int64 {
 	if (a <= b) {
 		return a
 	} else {
@@ -212,17 +256,17 @@ func xaAirRaMin2(a any, b any) any {
 
 // Two-list FIFO queue: (cons front back)
 // Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
-func xaAirRaQEmptyP(q any) any {
+func xaAirRaQEmptyP[A any](q XaAirRaQueue[A]) bool {
 	return ((alHead(q) == nil) && (alTail(q) == nil))
 }
 
 // Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
-func xaAirRaQPush(x any, q any) any {
+func xaAirRaQPush[A any](x A, q XaAirRaQueue[A]) XaAirRaQueue[A] {
 	return alCons(alHead(q), alCons(x, alTail(q)))
 }
 
 // Enqueues every element of a list in order onto the FIFO worklist queue.
-func xaAirRaQPushList(xs any, q any) any {
+func xaAirRaQPushList[A any](xs []A, q XaAirRaQueue[A]) XaAirRaQueue[A] {
 	if (xs == nil) {
 		return q
 	} else {
@@ -231,20 +275,20 @@ func xaAirRaQPushList(xs any, q any) any {
 }
 
 // Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed.
-func xaAirRaQPop(q any) any {
+func xaAirRaQPop[A any](q XaAirRaQueue[A]) struct{ Head A; Tail XaAirRaQueue[A] } {
 	front := alHead(q)
 	back := alTail(q)
 	if (!(front == nil)) {
 		return alCons(alHead(front), alCons(alTail(front), back))
 	} else {
 		nf := reverse(back)
-		return alCons(alHead(nf), alCons(alTail(nf), nil))
+		return alCons(alHead(nf), alCons(alTail(nf), front))
 	}
 }
 
 // Sorted ascending integer lists (deduplicated)
 // Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
-func xaAirRaIsetUnionLoop(a any, b any, acc any) any {
+func xaAirRaIsetUnionLoop(a XaAirRaIset, b XaAirRaIset, acc XaAirRaIset) XaAirRaIset {
 	if (a == nil) {
 		return xaRevPrepend(acc, b)
 	} else if (b == nil) {
@@ -263,7 +307,7 @@ func xaAirRaIsetUnionLoop(a any, b any, acc any) any {
 }
 
 // Computes the sorted set union of two deduplicated integer lists for dataflow liveness.
-func xaAirRaIsetUnion(a any, b any) any {
+func xaAirRaIsetUnion(a XaAirRaIset, b XaAirRaIset) XaAirRaIset {
 	if (a == nil) {
 		return b
 	} else if (b == nil) {
@@ -274,7 +318,7 @@ func xaAirRaIsetUnion(a any, b any) any {
 }
 
 // Two-pointer merge loop subtracting sorted integer set `b` from `a`.
-func xaAirRaIsetDiffLoop(a any, b any, acc any) any {
+func xaAirRaIsetDiffLoop(a XaAirRaIset, b XaAirRaIset, acc XaAirRaIset) XaAirRaIset {
 	if (a == nil) {
 		return reverse(acc)
 	} else if (b == nil) {
@@ -293,7 +337,7 @@ func xaAirRaIsetDiffLoop(a any, b any, acc any) any {
 }
 
 // Computes the sorted set difference `a \ b` used for live-out minus block defs/params.
-func xaAirRaIsetDiff(a any, b any) any {
+func xaAirRaIsetDiff(a XaAirRaIset, b XaAirRaIset) XaAirRaIset {
 	if (a == nil) {
 		return nil
 	} else if (b == nil) {
@@ -304,7 +348,7 @@ func xaAirRaIsetDiff(a any, b any) any {
 }
 
 // Linear equality check on canonical sorted integer sets for liveness fixpoint detection.
-func xaAirRaIsetEqP(a any, b any) any {
+func xaAirRaIsetEqP(a XaAirRaIset, b XaAirRaIset) bool {
 	if ((a == nil) && (b == nil)) {
 		return true
 	} else if ((a == nil) || (b == nil)) {
@@ -317,7 +361,7 @@ func xaAirRaIsetEqP(a any, b any) any {
 }
 
 // Early-exit membership test on a sorted ascending integer set.
-func xaAirRaIsetHasP(a any, x any) any {
+func xaAirRaIsetHasP(a XaAirRaIset, x int64) bool {
 	if (a == nil) {
 		return nil
 	} else if (alHead(a) == x) {
@@ -331,12 +375,12 @@ func xaAirRaIsetHasP(a any, x any) any {
 
 // 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
 // Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
-func xaAirRaBmAndnot(a any, b any) any {
+func xaAirRaBmAndnot(a int64, b int64) int64 {
 	return (a ^ (a & b))
 }
 
 // Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`.
-func xaAirRaBmFromListLoop(xs any, acc any) any {
+func xaAirRaBmFromListLoop(xs []any, acc int64) int64 {
 	if (xs == nil) {
 		return acc
 	} else {
@@ -350,7 +394,7 @@ func xaAirRaBmFromListLoop(xs any, acc any) any {
 }
 
 // Extracts set bit indices from a bitmask into an ascending integer list.
-func xaAirRaBmToListLoop(m any, v any, acc any) any {
+func xaAirRaBmToListLoop(m int64, v int64, acc XaAirRaIset) XaAirRaIset {
 	if (m == 0) {
 		return reverse(acc)
 	} else {
@@ -360,7 +404,7 @@ func xaAirRaBmToListLoop(m any, v any, acc any) any {
 }
 
 // Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
-func xaAirRaBmToList(m any) any {
+func xaAirRaBmToList(m any) XaAirRaIset {
 	if ((m == nil) || (m == 0)) {
 		return nil
 	} else {
@@ -369,29 +413,62 @@ func xaAirRaBmToList(m any) any {
 }
 
 // Tail-recursive bottom-up merge sort
+// Strict-less-than comparator for ascending integer sorting.
+func xaAirRaCmpIntLt(a int64, b int64) bool {
+	return (a < b)
+}
+
+// Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID.
+func xaAirRaCmpIvStartLt(a []any, b []any) bool {
+	sa := nth(2, a)
+	sb := nth(2, b)
+	if (sa == sb) {
+		return (nth(0, a) < nth(0, b))
+	} else {
+		return (sa < sb)
+	}
+}
+
+// Strict-less-than comparator ordering pairs by their integer `car`.
+func xaAirRaCmpPairCarLt(a AlPair, b AlPair) bool {
+	return (alHead(a) < alHead(b))
+}
+
+// Strict-less-than comparator ordering strings via fast length-first reverse-byte order.
+func xaAirRaCmpStrLt(a string, b string) bool {
+	return (xaStrCmp(a, b) < 0)
+}
+
 // Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
-func xaAirRaCmpLt(cmpKind any, a any, b any) any {
+func xaAirRaCmpLt(cmpKind any, a any, b any) bool {
 	if alEq(cmpKind, alSym("int")) {
-		return (a < b)
+		return xaAirRaCmpIntLt(a, b)
 	} else if alEq(cmpKind, alSym("iv-start")) {
-		sa := nth(2, a)
-		sb := nth(2, b)
-		if (sa == sb) {
-			return (nth(0, a) < nth(0, b))
-		} else {
-			return (sa < sb)
-		}
+		return xaAirRaCmpIvStartLt(a, b)
 	} else if alEq(cmpKind, alSym("pair-car-int")) {
-		return (alHead(a) < alHead(b))
+		return xaAirRaCmpPairCarLt(a, b)
 	} else if alEq(cmpKind, alSym("str")) {
-		return (xaStrCmp(a, b) < 0)
+		return xaAirRaCmpStrLt(a, b)
 	} else {
 		return nil
 	}
 }
 
-// Tail-recursive stable merge of two sorted runs under the selected comparator.
-func xaAirRaMsortMerge(a any, b any, cmpKind any, acc any) any {
+// Tail-recursive stable merge of two sorted runs under a checked comparator function.
+func xaAirRaMsortMergeBy[A any](xs []A, ys []A, lt XaAirRaCmp[A], acc []A) []A {
+	if (xs == nil) {
+		return xaRevPrepend(acc, ys)
+	} else if (ys == nil) {
+		return xaRevPrepend(acc, xs)
+	} else if alTruthy(lt(alHead(ys), alHead(xs))) {
+		return xaAirRaMsortMergeBy(xs, alTail(ys), lt, alCons(alHead(ys), acc))
+	} else {
+		return xaAirRaMsortMergeBy(alTail(xs), ys, lt, alCons(alHead(xs), acc))
+	}
+}
+
+// Tail-recursive stable merge of two sorted runs under the selected comparator kind.
+func xaAirRaMsortMerge(a []any, b []any, cmpKind any, acc []any) []any {
 	if (a == nil) {
 		return xaRevPrepend(acc, b)
 	} else if (b == nil) {
@@ -404,7 +481,7 @@ func xaAirRaMsortMerge(a any, b any, cmpKind any, acc any) any {
 }
 
 // Wraps each input element into a singleton run to seed bottom-up merge sort.
-func xaAirRaMsortWrap(xs any, acc any) any {
+func xaAirRaMsortWrap[A any](xs []A, acc [][]A) [][]A {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -412,8 +489,39 @@ func xaAirRaMsortWrap(xs any, acc any) any {
 	}
 }
 
+// Merges adjacent pairs of sorted runs for one bottom-up merge-sort level using a checked comparator.
+func xaAirRaMsortPassBy[A any](runs [][]A, lt XaAirRaCmp[A], acc [][]A) [][]A {
+	if (runs == nil) {
+		return reverse(acc)
+	} else if (alTail(runs) == nil) {
+		return reverse(alCons(alHead(runs), acc))
+	} else {
+		return xaAirRaMsortPassBy(alTail(alTail(runs)), lt, alCons(xaAirRaMsortMergeBy(alHead(runs), alHead(alTail(runs)), lt, nil), acc))
+	}
+}
+
+// Repeatedly merges runs until a single fully sorted list remains under a checked comparator.
+func xaAirRaMsortOuterBy[A any](runs [][]A, lt XaAirRaCmp[A]) []A {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaAirRaMsortOuterBy(xaAirRaMsortPassBy(runs, lt, nil), lt)
+	}
+}
+
+// Stable, polymorphic tail-recursive bottom-up merge sort parameterized by a checked comparator.
+func xaAirRaSortBy[A any](xs []A, lt XaAirRaCmp[A]) []A {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return xs
+	} else {
+		return xaAirRaMsortOuterBy(xaAirRaMsortWrap(xs, nil), lt)
+	}
+}
+
 // Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
-func xaAirRaMsortPass(runs any, cmpKind any, acc any) any {
+func xaAirRaMsortPass(runs []any, cmpKind any, acc []any) []any {
 	if (runs == nil) {
 		return reverse(acc)
 	} else if (alTail(runs) == nil) {
@@ -424,7 +532,7 @@ func xaAirRaMsortPass(runs any, cmpKind any, acc any) any {
 }
 
 // Repeatedly merges runs until a single fully sorted list remains.
-func xaAirRaMsortOuter(runs any, cmpKind any) any {
+func xaAirRaMsortOuter(runs []any, cmpKind any) []any {
 	if (runs == nil) {
 		return nil
 	} else if (alTail(runs) == nil) {
@@ -435,16 +543,24 @@ func xaAirRaMsortOuter(runs any, cmpKind any) any {
 }
 
 // Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets.
-func xaAirRaSort(xs any, cmpKind any) any {
+func xaAirRaSort(xs []any, cmpKind any) []any {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return xs
+	} else if alEq(cmpKind, alSym("int")) {
+		return xaAirRaSortBy(xs, xaAirRaCmpIntLt)
+	} else if alEq(cmpKind, alSym("iv-start")) {
+		return xaAirRaSortBy(xs, xaAirRaCmpIvStartLt)
+	} else if alEq(cmpKind, alSym("pair-car-int")) {
+		return xaAirRaSortBy(xs, xaAirRaCmpPairCarLt)
+	} else if alEq(cmpKind, alSym("str")) {
+		return xaAirRaSortBy(xs, xaAirRaCmpStrLt)
 	} else {
 		return xaAirRaMsortOuter(xaAirRaMsortWrap(xs, nil), cmpKind)
 	}
 }
 
 // Collapses adjacent duplicate integers in an already-sorted list.
-func xaAirRaDedupSortedIntLoop(xs any, prev any, hasPrev any, acc any) any {
+func xaAirRaDedupSortedIntLoop(xs XaAirRaIset, prev int64, hasPrev bool, acc XaAirRaIset) XaAirRaIset {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -458,17 +574,17 @@ func xaAirRaDedupSortedIntLoop(xs any, prev any, hasPrev any, acc any) any {
 }
 
 // Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
-func xaAirRaIsetFromList(xs any) any {
+func xaAirRaIsetFromList(xs XaAirRaIset) XaAirRaIset {
 	if (xs == nil) {
 		return nil
 	} else {
-		return xaAirRaDedupSortedIntLoop(xaAirRaSort(xs, alSym("int")), 0, nil, nil)
+		return xaAirRaDedupSortedIntLoop(xaAirRaSortBy(xs, xaAirRaCmpIntLt), 0, nil, nil)
 	}
 }
 
 // Iterative tail-recursive skew min-heap: node = (list key val left right)
 // Min-heap ordering comparator breaking key ties deterministically on numeric values.
-func xaAirRaHeapLt(k1 any, v1 any, k2 any, v2 any) any {
+func xaAirRaHeapLt(k1 int64, v1 any, k2 int64, v2 any) bool {
 	if (k1 == k2) {
 		if (numberp(v1) && numberp(v2)) {
 			return (v1 < v2)
@@ -481,7 +597,7 @@ func xaAirRaHeapLt(k1 any, v1 any, k2 any, v2 any) any {
 }
 
 // Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
-func xaAirRaHeapUp(acc any, stk any) any {
+func xaAirRaHeapUp(acc []any, stk []any) []any {
 	if (stk == nil) {
 		return acc
 	} else {
@@ -491,7 +607,7 @@ func xaAirRaHeapUp(acc any, stk any) any {
 }
 
 // Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
-func xaAirRaHeapDown(h1 any, h2 any, stk any) any {
+func xaAirRaHeapDown(h1 []any, h2 []any, stk []any) []any {
 	if (h1 == nil) {
 		return xaAirRaHeapUp(h2, stk)
 	} else if (h2 == nil) {
@@ -504,7 +620,7 @@ func xaAirRaHeapDown(h1 any, h2 any, stk any) any {
 }
 
 // Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
-func xaAirRaHeapMerge(h1 any, h2 any) any {
+func xaAirRaHeapMerge(h1 []any, h2 []any) []any {
 	if (h1 == nil) {
 		return h2
 	} else if (h2 == nil) {
@@ -515,27 +631,27 @@ func xaAirRaHeapMerge(h1 any, h2 any) any {
 }
 
 // Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
-func xaAirRaHeapPush(h any, k any, v any) any {
+func xaAirRaHeapPush(h []any, k int64, v any) []any {
 	return xaAirRaHeapMerge(h, []any{k, v, nil, nil})
 }
 
 // Reads the minimum key at the root of a non-empty skew min-heap.
-func xaAirRaHeapMinKey(h any) any {
+func xaAirRaHeapMinKey(h []any) int64 {
 	return nth(0, h)
 }
 
 // Reads the payload value associated with the root of a non-empty skew min-heap.
-func xaAirRaHeapMinVal(h any) any {
+func xaAirRaHeapMinVal(h []any) any {
 	return nth(1, h)
 }
 
 // Removes the minimum root node by merging its left and right sub-heaps.
-func xaAirRaHeapPop(h any) any {
+func xaAirRaHeapPop(h []any) []any {
 	return xaAirRaHeapMerge(nth(2, h), nth(3, h))
 }
 
 // Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi
-func xaAirRaVecAnyBetweenLoop(v any, lo any, hi any, l any, r any) any {
+func xaAirRaVecAnyBetweenLoop(v XaAirRaIntVec, lo int64, hi int64, l int64, r int64) bool {
 	if (l > r) {
 		return nil
 	} else {
@@ -553,7 +669,7 @@ func xaAirRaVecAnyBetweenLoop(v any, lo any, hi any, l any, r any) any {
 
 // Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
 // Used to detect safepoint, call, and register-clobber crossings over a live interval.
-func xaAirRaVecAnyBetweenP(v any, lo any, hi any) any {
+func xaAirRaVecAnyBetweenP(v any, lo int64, hi int64) bool {
 	if ((v == nil) || (alLen(v) == 0) || (alWrap((lo + 1)) >= hi)) {
 		return nil
 	} else {
@@ -562,121 +678,122 @@ func xaAirRaVecAnyBetweenP(v any, lo any, hi any) any {
 }
 
 // Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
-func xaAirRaMkTarget(name any, root any, rawsave any, scratch any, fp any, fpsave any, pinned any, reserved any, stackAlign any, args any, rets any) any {
+func xaAirRaMkTarget(name string, root XaAirRaRegList, rawsave XaAirRaRegList, scratch XaAirRaRegList, fp XaAirRaRegList, fpsave XaAirRaRegList, pinned XaAirRaRegList, reserved XaAirRaRegList, stackAlign int64, args XaAirRaRegList, rets XaAirRaRegList) []any {
 	return []any{alSym("ra-target"), name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stackAlign, args, rets, xaAirRaMapFromList(root), xaAirRaMapFromList(rawsave), xaAirRaMapFromList(scratch), xaAirRaMapFromList(fp), xaAirRaMapFromList(fpsave), xaAirRaMapFromList(pinned), xaAirRaMapFromList(reserved), xaAppendFast(scratch, root), xaAppendFast(scratch, rawsave), xaAppendFast(fp, fpsave), xaAppendFast(scratch, fp)}
 }
 
 // Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
-func xaAirRaTgtName(t any) any {
-	return nth(1, true)
+func xaAirRaTgtName(tgt []any) string {
+	return nth(1, tgt)
 }
 
 // Accessor for callee-saved GPRs scanned as GC roots across safepoints.
-func xaAirRaTgtRoot(t any) any {
-	return nth(2, true)
+func xaAirRaTgtRoot(tgt []any) XaAirRaRegList {
+	return nth(2, tgt)
 }
 
 // Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
-func xaAirRaTgtRawsave(t any) any {
-	return nth(3, true)
+func xaAirRaTgtRawsave(tgt []any) XaAirRaRegList {
+	return nth(3, tgt)
 }
 
 // Accessor for caller-saved GPRs clobbered across calls and safepoints.
-func xaAirRaTgtScratch(t any) any {
-	return nth(4, true)
+func xaAirRaTgtScratch(tgt []any) XaAirRaRegList {
+	return nth(4, tgt)
 }
 
 // Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
-func xaAirRaTgtFp(t any) any {
-	return nth(5, true)
+func xaAirRaTgtFp(tgt []any) XaAirRaRegList {
+	return nth(5, tgt)
 }
 
 // Accessor for callee-saved FP registers preserved across calls and safepoints.
-func xaAirRaTgtFpsave(t any) any {
-	return nth(6, true)
+func xaAirRaTgtFpsave(tgt []any) XaAirRaRegList {
+	return nth(6, tgt)
 }
 
 // Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
-func xaAirRaTgtPinned(t any) any {
-	return nth(7, true)
+func xaAirRaTgtPinned(tgt []any) XaAirRaRegList {
+	return nth(7, tgt)
 }
 
 // Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
-func xaAirRaTgtReserved(t any) any {
-	return nth(8, true)
+func xaAirRaTgtReserved(tgt []any) XaAirRaRegList {
+	return nth(8, tgt)
 }
 
 // Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
-func xaAirRaTgtStackAlign(t any) any {
-	return nth(9, true)
+func xaAirRaTgtStackAlign(tgt []any) int64 {
+	return nth(9, tgt)
 }
 
 // Accessor for the ordered integer ABI argument registers used when lowering call uses.
-func xaAirRaTgtArgs(t any) any {
-	return nth(10, true)
+func xaAirRaTgtArgs(tgt []any) XaAirRaRegList {
+	return nth(10, tgt)
 }
 
 // Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
-func xaAirRaTgtRets(t any) any {
-	return nth(11, true)
+func xaAirRaTgtRets(tgt []any) XaAirRaRegList {
+	return nth(11, tgt)
 }
 
 // Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
-func xaAirRaTgtValUnprot(t any) any {
-	return nth(19, true)
+func xaAirRaTgtValUnprot(tgt []any) XaAirRaRegList {
+	return nth(19, tgt)
 }
 
 // Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
-func xaAirRaTgtRawUnprot(t any) any {
-	return nth(20, true)
+func xaAirRaTgtRawUnprot(tgt []any) XaAirRaRegList {
+	return nth(20, tgt)
 }
 
 // Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
-func xaAirRaTgtFpUnprot(t any) any {
-	return nth(21, true)
+func xaAirRaTgtFpUnprot(tgt []any) XaAirRaRegList {
+	return nth(21, tgt)
 }
 
-func xaAirRaTgtAllCaller(t any) any {
-	return nth(22, true)
+// Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls.
+func xaAirRaTgtAllCaller(tgt []any) XaAirRaRegList {
+	return nth(22, tgt)
 }
 
 // O(1) predicate testing whether a physical register belongs to the target's GC root class.
-func xaAirRaTgtIsRootP(tgt any, r any) any {
+func xaAirRaTgtIsRootP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(12, tgt))
 }
 
 // O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
-func xaAirRaTgtIsRawsaveP(tgt any, r any) any {
+func xaAirRaTgtIsRawsaveP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(13, tgt))
 }
 
 // O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
-func xaAirRaTgtIsScratchP(tgt any, r any) any {
+func xaAirRaTgtIsScratchP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(14, tgt))
 }
 
 // O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
-func xaAirRaTgtIsFpP(tgt any, r any) any {
+func xaAirRaTgtIsFpP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(15, tgt))
 }
 
 // O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
-func xaAirRaTgtIsFpsaveP(tgt any, r any) any {
+func xaAirRaTgtIsFpsaveP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(16, tgt))
 }
 
 // O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
-func xaAirRaTgtIsPinnedP(tgt any, r any) any {
+func xaAirRaTgtIsPinnedP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(17, tgt))
 }
 
 // O(1) predicate testing whether a physical register is reserved for lowering temporaries.
-func xaAirRaTgtIsReservedP(tgt any, r any) any {
+func xaAirRaTgtIsReservedP(tgt []any, r any) bool {
 	return xaSbHasP(r, nth(18, tgt))
 }
 
 // Classifies a physical register name into its target register class symbol for legality checks.
-func xaAirRaTgtRegClass(tgt any, r any) any {
+func xaAirRaTgtRegClass(tgt []any, r any) AlSym {
 	if alTruthy(xaAirRaTgtIsRootP(tgt, r)) {
 		return alSym("root")
 	} else if alTruthy(xaAirRaTgtIsRawsaveP(tgt, r)) {
@@ -2188,37 +2305,39 @@ func xaAirRaComputeMustSpillLoop(blks any, ord any, liveIn any, m any) any {
 }
 
 // Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen.
-func xaAirRaIvExtendSpan(vid any, pos any, spans any) any {
-	sp := xaSbGetVal(vid, spans)
+func xaAirRaIvExtendSpan(vid int64, pos int64, spans XaAirRaSpanMap) XaAirRaSpanMap {
+	sp := alGet(spans, vid)
 	if (sp == nil) {
-		return xaSbPut(vid, alCons(pos, pos), spans)
+		return alPut(spans, vid, alCons(pos, pos))
 	} else {
 		s0 := alHead(sp)
 		e0 := alTail(sp)
 		if ((pos >= s0) && (pos <= e0)) {
 			return spans
 		} else {
-			return xaSbPut(vid, alCons(xaAirRaMin2(s0, pos), xaAirRaMax2(e0, pos)), spans)
+			return alPut(spans, vid, alCons(xaAirRaMin2(s0, pos), xaAirRaMax2(e0, pos)))
 		}
 	}
 }
 
-func xaAirRaIvExtendRange(vid any, lo any, hi any, spans any) any {
-	sp := xaSbGetVal(vid, spans)
+// Widens a vreg's `[start, end]` linear span to cover `[lo, hi]`, initializing it if first seen.
+func xaAirRaIvExtendRange(vid int64, lo int64, hi int64, spans XaAirRaSpanMap) XaAirRaSpanMap {
+	sp := alGet(spans, vid)
 	if (sp == nil) {
-		return xaSbPut(vid, alCons(lo, hi), spans)
+		return alPut(spans, vid, alCons(lo, hi))
 	} else {
 		s0 := alHead(sp)
 		e0 := alTail(sp)
 		if ((s0 <= lo) && (e0 >= hi)) {
 			return spans
 		} else {
-			return xaSbPut(vid, alCons(xaAirRaMin2(s0, lo), xaAirRaMax2(e0, hi)), spans)
+			return alPut(spans, vid, alCons(xaAirRaMin2(s0, lo), xaAirRaMax2(e0, hi)))
 		}
 	}
 }
 
-func xaAirRaIvExtendVidsRange(vids any, lo any, hi any, spans any) any {
+// Extends linear spans over `[lo, hi]` for every vreg ID in a list.
+func xaAirRaIvExtendVidsRange(vids XaAirRaIset, lo int64, hi int64, spans XaAirRaSpanMap) XaAirRaSpanMap {
 	if (vids == nil) {
 		return spans
 	} else {
@@ -2228,11 +2347,11 @@ func xaAirRaIvExtendVidsRange(vids any, lo any, hi any, spans any) any {
 
 // Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
 // order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
-func xaAirRaIvNoteStart(vid any, pos any, starts any) any {
-	if alTruthy(xaSbHasP(vid, starts)) {
+func xaAirRaIvNoteStart(vid int64, pos int64, starts XaAirRaIntMap) XaAirRaIntMap {
+	if alHas(starts, vid) {
 		return starts
 	} else {
-		return xaSbPut(vid, pos, starts)
+		return alPut(starts, vid, pos)
 	}
 }
 
@@ -2248,7 +2367,7 @@ func xaAirRaIvNoteStartMin(vid any, pos any, starts any) any {
 }
 
 // Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`.
-func xaAirRaIvNoteStartVids(vids any, pos any, starts any) any {
+func xaAirRaIvNoteStartVids(vids XaAirRaIset, pos int64, starts XaAirRaIntMap) XaAirRaIntMap {
 	if (vids == nil) {
 		return starts
 	} else {
@@ -3446,9 +3565,10 @@ func xaAirRaWInsts(minsts any, i any, n any, bw any, wm any) any {
 		return wm
 	} else {
 		mi := alVecRef(minsts, i)
-		wm1 := xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, wm)
-		wm2 := xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, wm1)
-		return xaAirRaWInsts(minsts, alWrap((i + 1)), n, bw, wm2)
+		__th_1 := wm
+		__th_2 := xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, __th_1)
+		__th_3 := xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, __th_2)
+		return xaAirRaWInsts(minsts, alWrap((i + 1)), n, bw, __th_3)
 	}
 }
 
@@ -3479,9 +3599,10 @@ func xaAirRaWBlks(ord any, blks any, ordPos any, backedges any, hdrM any, wm any
 		params := xaAirRaMblkParams(blk)
 		wm0 := func() any { if (pairp(params) && alTruthy(xaSbHasP(bid, hdrM))) { return xaAirRaWVids(params, alWrap((2 * bw)), wm) }; return xaAirRaWVids(params, bw, wm) }()
 		minsts := xaAirRaMblkMinsts(blk)
-		wm1 := xaAirRaWInsts(minsts, 0, alLen(minsts), bw, wm0)
-		wm2 := xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, wm1)
-		return xaAirRaWBlks(alTail(ord), blks, ordPos, backedges, hdrM, wm2)
+		__th_1 := wm0
+		__th_2 := xaAirRaWInsts(minsts, 0, alLen(minsts), bw, __th_1)
+		__th_3 := xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, __th_2)
+		return xaAirRaWBlks(alTail(ord), blks, ordPos, backedges, hdrM, __th_3)
 	}
 }
 
@@ -3720,14 +3841,14 @@ func xaAirRaLsLoop(sortedIvs any, target any, clobMap any, allowGcP any, allowRa
 }
 
 // Collects the set of all physical registers actually assigned to at least one vreg.
-func xaAirRaCollectUsedRegsMap(vregs any, i any, n any, locMap any, usedM any) any {
+func xaAirRaCollectUsedRegsMap(vregs []any, i int64, n int64, locMap map[any]any, usedM XaAirRaStrSet) XaAirRaStrSet {
 	if (i >= n) {
 		return usedM
 	} else {
 		vid := xaAirRaVregId(alVecRef(vregs, i))
-		loc := xaSbGetVal(vid, locMap)
+		loc := alGet(locMap, vid)
 		if stringp(loc) {
-			return xaAirRaCollectUsedRegsMap(vregs, alWrap((i + 1)), n, locMap, xaSbPut(loc, true, usedM))
+			return xaAirRaCollectUsedRegsMap(vregs, alWrap((i + 1)), n, locMap, alPut(usedM, loc, true))
 		} else {
 			return xaAirRaCollectUsedRegsMap(vregs, alWrap((i + 1)), n, locMap, usedM)
 		}
@@ -3735,12 +3856,12 @@ func xaAirRaCollectUsedRegsMap(vregs any, i any, n any, locMap any, usedM any) a
 }
 
 // Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-func xaAirRaFilterOrderedUsed(regs any, usedM any, acc any) any {
+func xaAirRaFilterOrderedUsed(regs XaAirRaRegList, usedM XaAirRaStrSet, acc XaAirRaRegList) XaAirRaRegList {
 	if (regs == nil) {
 		return reverse(acc)
 	} else {
 		r := alHead(regs)
-		if alTruthy(xaSbHasP(r, usedM)) {
+		if alHas(usedM, r) {
 			return xaAirRaFilterOrderedUsed(alTail(regs), usedM, alCons(r, acc))
 		} else {
 			return xaAirRaFilterOrderedUsed(alTail(regs), usedM, acc)
@@ -4981,11 +5102,11 @@ func xaAirRaChkParcopies(pcs any, errs any) any {
 }
 
 // Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
-func xaAirRaChkSumRawSizes(keys any, rawSizes any, n16 any, n8 any) any {
+func xaAirRaChkSumRawSizes(keys XaAirRaIset, rawSizes XaAirRaIntMap, n16 int64, n8 int64) XaAirRaIntPair {
 	if (keys == nil) {
 		return alCons(n16, n8)
 	} else {
-		sz := xaSbGetVal(alHead(keys), rawSizes)
+		sz := alGet(rawSizes, alHead(keys))
 		if (sz > 8) {
 			return xaAirRaChkSumRawSizes(alTail(keys), rawSizes, alWrap((n16 + 1)), n8)
 		} else {
@@ -5139,7 +5260,7 @@ func xaAirRaGenBlkInsts(vids any, liveVal any, liveI64 any, liveF64 any, liveSim
 }
 
 // Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs.
-func xaAirRaGenVidList(start any, cnt any, acc any) any {
+func xaAirRaGenVidList(start int64, cnt int64, acc XaAirRaIset) XaAirRaIset {
 	if (cnt <= 0) {
 		return reverse(acc)
 	} else {

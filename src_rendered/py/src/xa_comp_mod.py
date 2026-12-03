@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 748 fns, 0 structs | 104 effectful]
+# [Alien pure view (python) | 770 fns, 0 structs | 108 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -47,6 +48,21 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+type XaCompStrList = list[str]
+
+type XaCompStrPair = tuple[str, str]
+
+type XaCompU64Map = dict[str, int]
+
+type XaCompAlist[K, V] = list[tuple[K, V]]
+
+type XaCompStrAlist[V] = list[tuple[str, V]]
+
+type XaCompFxAlist[V] = list[tuple[int, V]]
+
+type XaCompPred[A] = Callable[[A], bool]
 
 # Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
 def xa_assign_params(params, regs, boxed, slot, env, locs):
@@ -112,6 +128,16 @@ def xa_emit_tg_struct_tag(reg, scr, scr2, off, pt, mod, acc):
     else:
         slbl = xa_obj_sym("xsym_", tail(hit), mod)
         return xa_asm(acc, mov_rm(scr, reg, off), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+
+# Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`).
+def xa_emit_tg_pvec(reg, scr, scr2, mod, acc):
+    hit = (None if (mod is None) else xa_sb_get("__pvec", xa_cmod_xcmsyms(mod)))
+    b1 = xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 104), mov_rm(scr, reg, 3), cmp_ri(scr, 5), jcc("ne", "rt_err_type"))
+    if (not (hit is None)):
+        slbl = xa_obj_sym("xsym_", tail(hit), mod)
+        return xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+    else:
+        return xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type"))
 
 # Emit runtime type guards for raw `f64`/`i64` structs, boxed structs (length + tag symbol), and ADTs (variant tag range).
 def xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc):
@@ -183,6 +209,8 @@ def xa_emit_type_guard_core(pt, reg, scr, scr2, lok, allowbig, mod, acc):
         return xa_emit_tg_box_sub(reg, scr, 72, acc)
     elif al_equal(pt, "vec"):
         return xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+    elif al_equal(pt, "pvec"):
+        return xa_emit_tg_pvec(reg, scr, scr2, mod, acc)
     elif stringp(pt):
         return xa_emit_tg_struct(reg, scr, scr2, pt, mod, acc)
     else:
@@ -781,7 +809,7 @@ def xa_o2_alist_get(k, al):
         return xa_o2_alist_get(k, tail(al))
 
 # Pair priority-ordered parameter names with available registers, returning the assignment alist and leftover registers.
-def xa_o2_build_regmap(names, regs, rmap):
+def xa_o2_build_regmap[A, B](names: list[A], regs: list[B], rmap: XaCompAlist[A, B]) -> tuple[XaCompAlist[A, B], list[B]]:
     if ((names is None) or (regs is None)):
         return cons(rmap, regs)
     else:
@@ -1476,13 +1504,65 @@ def xa_trace_retcounts(mod):
     seed = xa_air_l_fnsigs_to_retmap_defs(defs, {})
     return xa_air_l_retcnt_fp_loop(defs, seed, al_wrap((xa_list_len(defs) + 2)))
 
+# Test whether a compiler runtime flag consumes the following argv element as its value.
+def xa_cli_val_flag_p(a):
+    return xa_str_in(a, "--call", "--args", "--arg", "--int-arg", "--file-arg", "--file-arg2", "--aln-file-arg", "--aln-manifest", "--out", "--out-elf", "--out-elf-hex", "--jit-aln", "--gc-size", "--gc-thresh", "-s", "--bench", "--repl-init", "--repl-step", "--repl-reply", "--turn-sep", "--script-file")
+
+# Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
+def xa_cli_no_typecheck_loop(argv):
+    if (pairp(argv) is None):
+        return None
+    else:
+        a = head(argv)
+        if al_equal(a, "--"):
+            return None
+        elif al_equal(a, "--no-typecheck"):
+            return True
+        elif al_truthy(xa_cli_val_flag_p(a)):
+            rest = tail(argv)
+            if pairp(rest):
+                return xa_cli_no_typecheck_loop(tail(rest))
+            else:
+                return None
+        else:
+            return xa_cli_no_typecheck_loop(tail(argv))
+
+# Check the live compiler process argv (skipping `argv[0]`) for `--no-typecheck` directly (safe inside sandbox compile mode 1).
+# !caps: !io
+def xa_cli_no_typecheck_direct_p():
+    av = sys_argv()
+    if pairp(av):
+        return xa_cli_no_typecheck_loop(tail(av))
+    else:
+        return None
+
+# Check the compiler process argv (skipping `argv[0]`) for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+# !caps: (!io !try)
+def xa_cli_no_typecheck_p():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
+        return xa_cli_no_typecheck_loop(tail(r[1]))
+    else:
+        return None
+
+# Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
+def xa_cflags_with_no_tc(cflags, no_tc):
+    if (no_tc is None):
+        return cflags
+    else:
+        return [xa_nth_safe(0, cflags), xa_nth_safe(1, cflags), xa_nth_safe(2, cflags), xa_nth_safe(3, cflags), xa_nth_safe(4, cflags), xa_nth_safe(5, cflags), True]
+
+# Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
+def xa_cmod_no_typecheck_p(mod):
+    return al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod)) is None)))
+
 # Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 def xa_trace_cache_retcounts(mod):
     if (xa_cmod_trace_fn(mod) is None):
         return mod
     else:
         cf = xa_cmod_cflags(mod)
-        return xa_cmod_set_cflags(mod, [nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod), xa_nth_safe(5, cf)])
+        return xa_cmod_set_cflags(mod, xa_cflags_with_no_tc([nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod), xa_nth_safe(5, cf)], xa_nth_safe(6, cf)))
 
 # Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
 def xa_trace_retcnt(name, params, body, mod):
@@ -2087,16 +2167,18 @@ def xa_build_inline_tbl_mod(mod, o2):
         return xa_build_inline_tbl_loop(names, xa_cmod_xcmfuns(mod), None)
 
 # Compile user S-expression forms into `(code-ir . data-ir)` without tree-shaking.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_build_user_ir(forms):
     return xa_build_user_ir_shk(forms, None)
 
 # Full non-streaming frontend+codegen pipeline compiling user forms (with optional tree-shaking) into `(code-ir . data-ir)`.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_build_user_ir_shk(forms, shk):
     uforms = xa_expand_user_macros(forms)
     pforms = xa_prep_forms(uforms)
-    mod0 = xa_cmod_new()
+    no_tc = xa_cli_no_typecheck_p()
+    mod0a = xa_cmod_new()
+    mod0 = (xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)]) if al_truthy(no_tc) else mod0a)
     mod1 = xa_scan_top_loop_pre(pforms, mod0)
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), shk)
     mod1f = xa_infer_fixparams(mod1s)
@@ -2112,7 +2194,7 @@ def xa_build_user_ir_shk(forms, shk):
     return cons(optuser, udata)
 
 # Combine user-compiled IR with the full runtime code and data IR into a standalone `(fullcode . fulldata)` pair.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_build_module_ir(forms):
     uir = xa_build_user_ir(forms)
     rtcode = xa_rt_emit_all_code_onto(None)
@@ -2565,9 +2647,10 @@ def xa_stream_compile_init_as(initlbl, mod, vbase, sst):
         return cons(smod3, sst2)
 
 # Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags):
-    return xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cflags)
+    cf = xa_cflags_with_no_tc(cflags, al_or(xa_nth_safe(6, cflags), lambda: xa_cli_no_typecheck_p()))
+    return xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cf)
 
 # Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
 def xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags):
@@ -2575,7 +2658,7 @@ def xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags):
 
 # Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
 def xa_o2_precheck_types(mod):
-    if al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod))):
+    if (al_truthy(xa_cmod_no_typecheck_p(mod)) or al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod)))):
         return None
     else:
         return xa_infer_types_mod(xa_infer_fixparams(mod))
@@ -2612,27 +2695,27 @@ def xa_compile_stream_opts3_core(forms, pfx, shk, prof, pure, o2, cflags):
     return xa_stream_finish_elf(sstf, rtdata, udata, 180224)
 
 # Compile forms into a streaming ELF image with optional shaking, profiling, purity, and `-O2` (no extra `cflags`).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stream_opts2(forms, pfx, shk, prof, pure, o2):
     return xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, None)
 
 # Compile forms into a streaming ELF image at `-O1` with shaking, profiling, and purity options.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stream_opts(forms, pfx, shk, prof, pure):
     return xa_compile_stream_opts2(forms, pfx, shk, prof, pure, None)
 
 # Compile forms into a pure streaming ELF image at `-O1` using a pre-built runtime stream prefix.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stream_core(forms, pfx, shk, prof):
     return xa_compile_stream_opts(forms, pfx, shk, prof, True)
 
 # Compile forms at `-O1` without shaking or profiling against a pre-built runtime stream prefix.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_stream_compile_pfx(forms, pfx):
     return xa_compile_stream_core(forms, pfx, None, None)
 
 # Compile forms into GNU assembler (`.s`) text using the non-streaming full module IR builder.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_gas(forms):
     ir = xa_build_module_ir(forms)
     code = head(ir)
@@ -2640,7 +2723,7 @@ def xa_compile_to_gas(forms):
     return xa_emit_gas(code, data, 180224)
 
 # Compile forms into a hex-encoded ELF64 binary string via the non-streaming module IR path.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_res(forms):
     ir = xa_build_module_ir(forms)
     code = head(ir)
@@ -2648,55 +2731,55 @@ def xa_compile_to_elf_res(forms):
     return xa_emit_elf_hex(code, data, 180224)
 
 # Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_packed(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_core(forms, pfx, None, None)
 
 # Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_shaken(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_core(forms, pfx, True, None)
 
 # Compile forms at `-O2` without tree-shaking into a packed ELF64 image.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_o2(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_opts2(forms, pfx, None, None, None, True)
 
 # Compile forms at `-O2` with tree-shaking enabled into a packed ELF64 image.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_shaken_o2(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_opts2(forms, pfx, True, None, None, True)
 
 # Compile forms at `-O1` with `--profile` RDTSC instrumentation into a packed ELF64 image.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_profiled(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_core(forms, pfx, None, True)
 
 # Compile forms at `-O1` with both tree-shaking and `--profile` enabled into a packed ELF64 image.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_shaken_profiled(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_core(forms, pfx, True, True)
 
 # Compile forms at `-O1` with runtime `requires`/`ensures` contract checks enabled.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_contracts(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_opts3(forms, pfx, None, None, None, None, [True, None, None])
 
 # Compile forms at `-O2` with runtime `requires`/`ensures` contract checks enabled.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_contracts_o2(forms):
     pfx = xa_rt_stream_prefix()
     return xa_compile_stream_opts3(forms, pfx, None, None, None, True, [True, None, None])
 
 # Full-featured ELF64 entrypoint accepting capability specs, shaking, profiling, purity, `-O2`, contracts, and `--trace`.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
     cspec = xa_parse_caps_spec(caps_str)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
@@ -2705,38 +2788,39 @@ def xa_compile_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts,
     return xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, cflags)
 
 # ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, contracts, and `--trace` flags (profiling off).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_full(forms, caps_str, shk, pure, o2, contracts, trace_fn):
     return xa_compile_to_elf_full_prof(forms, caps_str, shk, None, pure, o2, contracts, trace_fn)
 
 # ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, and contracts flags (profiling and tracing off).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_caps(forms, caps_str, shk, pure, o2, contracts):
     return xa_compile_to_elf_full(forms, caps_str, shk, pure, o2, contracts, None)
 
 # Compile forms at `-O1` and serialize the resulting ELF64 image to a lowercase hex string.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_to_elf_hex_str(forms):
     packed = xa_compile_to_elf_packed(forms)
     return xa_chunks_to_hex_loop(tail(packed), None)
 
 # Compile forms via non-streaming user IR against a pre-relaxed runtime prefix into an ELF64 image.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_pfx(forms, pfx):
     uir = xa_build_user_ir(forms)
     return xa_emit_elf_pfx(pfx, head(uir), tail(uir), 180224)
 
 # Dispatch AArch64 W^X JIT compilation to the AIR AArch64 backend.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_a64_to_jit(forms, symalist, jitvbase):
     return xa_be_a64_compile_jit(forms, symalist, jitvbase)
 
 # Dispatch sandboxed AArch64 W^X JIT compilation to the AIR AArch64 backend.
+# !caps: !io
 def xa_compile_air_a64_to_jit_sandbox(forms0, symalist, jitvbase, caps):
     return xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
 
 # Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_jit_compile(forms, symalist, jitvbase):
     seedtbl = xa_build_sym_tbl_loop(symalist, None)
     if (not (xa_sb_get("__xa_arch_a64", seedtbl) is None)):
@@ -2744,7 +2828,9 @@ def xa_jit_compile(forms, symalist, jitvbase):
     else:
         uforms = xa_expand_user_macros(forms)
         mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p([uforms]))
-        mod0 = xa_cmod_new()
+        no_tc = xa_cli_no_typecheck_p()
+        mod0a = xa_cmod_new()
+        mod0 = (xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)]) if al_truthy(no_tc) else mod0a)
         mod1 = xa_scan_top_loop_pre(mforms, mod0)
         mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None)
         mod1f = xa_infer_fixparams(mod1s)
@@ -2857,6 +2943,7 @@ def xa_sbx_check_depth(forms):
         return True
 
 # Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
+# !caps: !io
 def xa_jit_compile_sandbox(forms0, symalist, jitvbase, caps):
     seedtbl = xa_build_sym_tbl_loop(symalist, None)
     if (not (xa_sb_get("__xa_arch_a64", seedtbl) is None)):
@@ -2875,8 +2962,9 @@ def xa_jit_compile_sandbox(forms0, symalist, jitvbase, caps):
         _nstd = xa_sb_check_no_std_redef(expanded)
         pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
         cspec = xa_sandbox_caps_spec(caps)
+        cf = xa_cflags_with_no_tc([None, cspec, True], xa_cli_no_typecheck_direct_p())
         mod0a = xa_cmod_new()
-        mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, [None, cspec, True]])
+        mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, cf])
         mod1 = xa_scan_top_loop(pforms, mod0)
         mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
         mod1s = xa_shake_mod(mod1u, None)
@@ -3111,14 +3199,14 @@ def xa_xao_fmt_uniq_exports(names, utbl, acc):
                 return xa_xao_fmt_uniq_exports(tail(names), utbl, acc)
 
 # Insertion-sort helper placing a `(key . val)` pair in lexicographical key order.
-def xa_xao_ins_pair_loop(p, xs, revpfx):
+def xa_xao_ins_pair_loop[V](p: tuple[str, V], xs: XaCompStrAlist[V], revpfx: XaCompStrAlist[V]) -> XaCompStrAlist[V]:
     if ((xs is None) or (xa_str_cmp(head(p), head(head(xs))) <= 0)):
         return xa_rev_prepend(revpfx, cons(p, xs))
     else:
         return xa_xao_ins_pair_loop(p, tail(xs), cons(head(xs), revpfx))
 
 # Sort `(key . val)` pairs deterministically by key name so XAO metadata output is reproducible.
-def xa_xao_sort_pairs(xs, acc):
+def xa_xao_sort_pairs[V](xs: XaCompStrAlist[V], acc: XaCompStrAlist[V]) -> XaCompStrAlist[V]:
     if (xs is None):
         return acc
     else:
@@ -3413,7 +3501,7 @@ def xa_xao6_str_lt_(a, b):
         return al_bool((c < 0))
 
 # Merge two sorted lists of strings in ascending lexicographical order.
-def xa_xao6_merge_str(a, b, acc):
+def xa_xao6_merge_str(a: XaCompStrList, b: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
     if (a is None):
         return xa_rev_prepend(acc, b)
     elif (b is None):
@@ -3424,7 +3512,7 @@ def xa_xao6_merge_str(a, b, acc):
         return xa_xao6_merge_str(tail(a), b, cons(head(a), acc))
 
 # Perform one bottom-up natural merge-sort pass over sorted string runs.
-def xa_xao6_merge_str_pass(runs, acc):
+def xa_xao6_merge_str_pass(runs: list[XaCompStrList], acc: list[XaCompStrList]) -> list[XaCompStrList]:
     if (runs is None):
         return reverse(acc)
     elif (tail(runs) is None):
@@ -3433,7 +3521,7 @@ def xa_xao6_merge_str_pass(runs, acc):
         return xa_xao6_merge_str_pass(tail(tail(runs)), cons(xa_xao6_merge_str(head(runs), head(tail(runs)), None), acc))
 
 # Partition a string list into ascending runs for bottom-up natural merge sort.
-def xa_xao6_runs_str(xs, cur_rev, runs):
+def xa_xao6_runs_str(xs: XaCompStrList, cur_rev: XaCompStrList, runs: list[XaCompStrList]) -> list[XaCompStrList]:
     if (xs is None):
         return reverse((runs if (cur_rev is None) else cons(reverse(cur_rev), runs)))
     else:
@@ -3444,7 +3532,7 @@ def xa_xao6_runs_str(xs, cur_rev, runs):
             return xa_xao6_runs_str(tail(xs), [x], cons(reverse(cur_rev), runs))
 
 # Repeatedly merge string runs until a single sorted list remains.
-def xa_xao6_msort_str_runs(runs):
+def xa_xao6_msort_str_runs(runs: list[XaCompStrList]) -> XaCompStrList:
     if (runs is None):
         return None
     elif (tail(runs) is None):
@@ -3453,14 +3541,14 @@ def xa_xao6_msort_str_runs(runs):
         return xa_xao6_msort_str_runs(xa_xao6_merge_str_pass(runs, None))
 
 # Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
-def xa_xao6_sort_str_list(xs):
+def xa_xao6_sort_str_list(xs: XaCompStrList) -> XaCompStrList:
     if ((xs is None) or (tail(xs) is None)):
         return xs
     else:
         return xa_xao6_msort_str_runs(xa_xao6_runs_str(xs, None, None))
 
 # Merge two lists of `(fixnum-key . val)` pairs sorted ascending by `car`.
-def xa_xao6_merge_fx(a, b, acc):
+def xa_xao6_merge_fx[V](a: XaCompFxAlist[V], b: XaCompFxAlist[V], acc: XaCompFxAlist[V]) -> XaCompFxAlist[V]:
     if (a is None):
         return xa_rev_prepend(acc, b)
     elif (b is None):
@@ -3471,7 +3559,7 @@ def xa_xao6_merge_fx(a, b, acc):
         return xa_xao6_merge_fx(tail(a), b, cons(head(a), acc))
 
 # Perform one pairwise merge pass over sorted fixnum-keyed runs.
-def xa_xao6_merge_fx_pass(runs, acc):
+def xa_xao6_merge_fx_pass[V](runs: list[XaCompFxAlist[V]], acc: list[XaCompFxAlist[V]]) -> list[XaCompFxAlist[V]]:
     if (runs is None):
         return reverse(acc)
     elif (tail(runs) is None):
@@ -3480,7 +3568,7 @@ def xa_xao6_merge_fx_pass(runs, acc):
         return xa_xao6_merge_fx_pass(tail(tail(runs)), cons(xa_xao6_merge_fx(head(runs), head(tail(runs)), None), acc))
 
 # Split a fixnum-keyed pair list into ascending runs for natural merge sort.
-def xa_xao6_runs_fx(xs, cur_rev, runs):
+def xa_xao6_runs_fx[V](xs: XaCompFxAlist[V], cur_rev: XaCompFxAlist[V], runs: list[XaCompFxAlist[V]]) -> list[XaCompFxAlist[V]]:
     if (xs is None):
         return reverse((runs if (cur_rev is None) else cons(reverse(cur_rev), runs)))
     else:
@@ -3491,7 +3579,7 @@ def xa_xao6_runs_fx(xs, cur_rev, runs):
             return xa_xao6_runs_fx(tail(xs), [x], cons(reverse(cur_rev), runs))
 
 # Iteratively merge fixnum-keyed runs until one sorted list remains.
-def xa_xao6_msort_fx_runs(runs):
+def xa_xao6_msort_fx_runs[V](runs: list[XaCompFxAlist[V]]) -> XaCompFxAlist[V]:
     if (runs is None):
         return None
     elif (tail(runs) is None):
@@ -3500,7 +3588,7 @@ def xa_xao6_msort_fx_runs(runs):
         return xa_xao6_msort_fx_runs(xa_xao6_merge_fx_pass(runs, None))
 
 # Sort relocation pairs ascending by byte offset via natural merge sort.
-def xa_xao6_sort_by_car_fx(xs):
+def xa_xao6_sort_by_car_fx[V](xs: XaCompFxAlist[V]) -> XaCompFxAlist[V]:
     if ((xs is None) or (tail(xs) is None)):
         return xs
     else:
@@ -3673,7 +3761,7 @@ def xa_xao6_pack_exports_loop(names, mod, loc_map, xclo_map, acc):
             return xa_xao6_pack_exports_loop(tail(names), mod, loc_map, xclo_map, cons(bytes_u32(ar), cons(cstr, cons(bytes_u32(al_len(cstr)), cons(bytes_u32(4294967295), a1)))))
 
 # Serialize sorted `(string-key -> u64-mask)` map entries into length-prefixed binary records.
-def xa_xao6_pack_u64_map_loop(keys, mp, acc):
+def xa_xao6_pack_u64_map_loop(keys: XaCompStrList, mp: XaCompU64Map, acc: XaCompStrList) -> str:
     if (keys is None):
         if (acc is None):
             return ""
@@ -3684,7 +3772,7 @@ def xa_xao6_pack_u64_map_loop(keys, mp, acc):
         return xa_xao6_pack_u64_map_loop(tail(keys), mp, cons(bytes_u64(mp.get(k)), cons(k, cons(bytes_u32(al_len(k)), acc))))
 
 # Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
-def xa_xao6_pack_u64_map(mp):
+def xa_xao6_pack_u64_map(mp: XaCompU64Map) -> str:
     keys = map_keys(mp)
     if (keys is None):
         return ""
@@ -3705,7 +3793,7 @@ def xa_xao6_collect_uexp(names, utbl, acc):
             return xa_xao6_collect_uexp(tail(names), utbl, (map_put(acc, string_downcase(fname), umask) if (umask > 0) else acc))
 
 # Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
-def xa_xao6_pairs_to_map(pairs, mp):
+def xa_xao6_pairs_to_map[V](pairs: XaCompStrAlist[V], mp: dict[str, V]) -> dict[str, V]:
     if (pairs is None):
         return mp
     else:
@@ -3794,12 +3882,14 @@ def xa_xao6_format(objid, initsym, is_rt, tres, gres, mres, cres, expnames, mod,
     return bytes_concat(["XAO6", bytes_u32(flags), bytes_u32(al_len(objid)), bytes_u32(al_len(init_s)), bytes_u32(al_len(tb)), bytes_u32(al_len(gb)), bytes_u32(al_len(mb)), bytes_u32(al_len(cb)), bytes_u32(al_len(td_bin)), bytes_u32(al_len(gd_bin)), bytes_u32(al_len(md_bin)), bytes_u32(al_len(cd_bin)), bytes_u32(al_len(tr_bin)), bytes_u32(al_len(cr_bin)), bytes_u32(al_len(rs_bin)), bytes_u32(al_len(ex_bin)), bytes_u32(al_len(xc_bin)), bytes_u32(al_len(ue_bin)), bytes_u32(al_len(uc_bin)), bytes_u32(al_len(ce_bin)), bytes_u32(al_len(cc_bin)), objid, init_s, tb, gb, mb, cb, td_bin, gd_bin, md_bin, cd_bin, tr_bin, cr_bin, rs_bin, ex_bin, xc_bin, ue_bin, uc_bin, ce_bin, cc_bin])
 
 # Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO6` binary.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p):
     mforms = xa_expand_program(forms0)
     _pchk = xa_check_pure_syntax(mforms)
+    no_tc = xa_cli_no_typecheck_p()
     mod0a = xa_cmod_new()
-    mod0 = xa_cmod_upd(mod0a, _objpfx, objid)
+    mod0b = (xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)]) if al_truthy(no_tc) else mod0a)
+    mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     ifm = xa_xif_pick_item_metas(ifitems, None)
     mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e))
@@ -3838,12 +3928,12 @@ def xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p
         return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
 
 # Compile one x86-64 module into text-format `XAO1` object representation.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 
 # Compile one x86-64 module into compact binary `XAO6` object representation.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao6_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
 
@@ -3868,12 +3958,12 @@ def xa_compile_rt_xao6():
     return xa_xao6_format("_runtime", None, True, tres, gres, mres, cres, None, xa_cmod_new(), None)
 
 # Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stdlib_xao():
     return xa_compile_xao_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Compile the embedded standard library into a linkable `std_` `XAO6` binary object with stdlib hooks enabled.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stdlib_xao6():
     return xa_compile_xao6_core(xa_std_embedded_forms(), "std_", None, True, None)
 
@@ -3906,12 +3996,12 @@ def xa_xao_chk_ifitems(xs):
     else:
         it = head(xs)
         if al_truthy(xa_xif_item_kind_p(it, "xif-meta")):
-            if (pairp(tail(it)) and (tail(tail(it)) is None) and al_truthy((lambda m: (((lambda mh: (al_equal(mh, "__xa_struct_meta") or al_equal(mh, "__xa_data_meta")))(string_downcase(str(head(m)))) if symbolp(head(m)) else None) if pairp(m) else None))(nth(1, it)))):
+            if (pairp(tail(it)) and (tail(tail(it)) is None) and al_truthy((lambda m: (((lambda mh: (al_equal(mh, "__xa_struct_meta") or (al_equal(mh, "__xa_data_meta") or al_equal(mh, "__xa_type_meta"))))(string_downcase(str(head(m)))) if symbolp(head(m)) else None) if pairp(m) else None))(nth(1, it)))):
                 return xa_xao_chk_ifitems(tail(xs))
             else:
                 raise RuntimeError("Malformed XAO interface meta item")
         elif al_truthy(xa_xif_item_kind_p(it, "xif-sig")):
-            if (pairp(tail(it)) and pairp(tail(tail(it))) and pairp(tail(tail(tail(it)))) and (tail(tail(tail(tail(it)))) is None) and stringp(nth(1, it)) and numberp(nth(2, it)) and al_truthy((lambda st: ((((pairp(tail(st)) and (symbolp(nth(1, st)) and (pairp(tail(tail(st))) and al_equal(string_downcase(str(nth(1, st))), string_downcase(nth(1, it)))))) if al_truthy((lambda sh: (al_equal(sh, "def") or al_equal(sh, "defun")))(string_downcase(str(head(st))))) else None) if symbolp(head(st)) else None) if pairp(st) else None))(nth(3, it)))):
+            if (pairp(tail(it)) and pairp(tail(tail(it))) and pairp(tail(tail(tail(it)))) and (tail(tail(tail(tail(it)))) is None) and stringp(nth(1, it)) and numberp(nth(2, it)) and al_truthy((lambda st: ((((((lambda hdn: (symbolp(hdn) and al_equal(string_downcase(str(hdn)), string_downcase(nth(1, it)))))(xa_def_hdr_name(nth(1, st))) if pairp(tail(tail(st))) else None) if pairp(tail(st)) else None) if al_truthy((lambda sh: (al_equal(sh, "def") or al_equal(sh, "defun")))(string_downcase(str(head(st))))) else None) if symbolp(head(st)) else None) if pairp(st) else None))(nth(3, it)))):
                 return xa_xao_chk_ifitems(tail(xs))
             else:
                 raise RuntimeError("Malformed XAO interface sig item")
@@ -3934,15 +4024,14 @@ def xa_xao_unpack_extforms(extforms):
     else:
         raise RuntimeError("Malformed XAO extforms: unexpected trailing forms")
 
-# extforms: (externs-alist [interface-items]). interface-items are the sibling
-# modules' struct/data metas and extern signatures (see xa-xao-iface).
-# !caps: !jit
+# Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO1` text object.
+# !caps: (!jit !io !try)
 def xa_compile_xao(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao_core(forms, objid, head(u), None, tail(u))
 
 # Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao6(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao6_core(forms, objid, head(u), None, tail(u))
@@ -4042,7 +4131,7 @@ def xa_xao_a64_ext_lbls_loop(extlist, local_set, acc):
             return xa_xao_a64_ext_lbls_loop(tail(extlist), local_set, xa_sb_put(nm, [("xfn:" + nm), ("xclo:" + nm), ar], acc))
 
 # Overlay local module function labels on top of the extern label map so local definitions shadow externs.
-def xa_xao_a64_overlay_map(keys, src, dst):
+def xa_xao_a64_overlay_map[Tk, Tv](keys: list[Tk], src: dict[Tk, Tv], dst: dict[Tk, Tv]) -> dict[Tk, Tv]:
     if (keys is None):
         return dst
     else:
@@ -4058,12 +4147,14 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
         return [[sym("lbl"), "xfn___xa_parse_lisp"], [sym("b"), "xfn:xa-std-parse-lisp"], [sym("lbl"), "xfn___xa_format_sexp"], [sym("b"), "xfn:xa-std-format-sexp"], [sym("lbl"), "xfn___xa_format_program"], [sym("b"), "xfn:xa-std-format-program"], [sym("lbl"), "xfn___xa_sort_keys"], [sym("b"), "xfn:xa-std-sort-keys"], [sym("lbl"), "xfn___xa_f64_parse"], [sym("b"), "xfn:xa-std-f64-parse"]]
 
 # Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO6`.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao6_p):
     mforms = xa_expand_program(forms0)
     _pchk = xa_check_pure_syntax(mforms)
+    no_tc = xa_cli_no_typecheck_p()
     mod0a = xa_cmod_new()
-    mod0 = xa_cmod_upd(mod0a, _objpfx, objid)
+    mod0b = (xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_no_tc(None, True)]) if al_truthy(no_tc) else mod0a)
+    mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     ifm = xa_xif_pick_item_metas(ifitems, None)
     mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e))
@@ -4125,12 +4216,12 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
         return xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5)
 
 # Compile one AArch64 module into `XAO1` text format.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao_a64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 
 # Compile one AArch64 module into `XAO6` binary format.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao6_a64_core(forms0, objid, extalist, forcehooks, ifitems):
     return xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, True)
 
@@ -4169,23 +4260,23 @@ def xa_compile_rt_xao6_a64():
     return xa_compile_rt_xao_a64_fmt(True)
 
 # Compile the embedded standard library for AArch64 into a `std_` `XAO1` object.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stdlib_xao_a64():
     return xa_compile_xao_a64_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Compile the embedded standard library for AArch64 into a `std_` `XAO6` object.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_stdlib_xao6_a64():
     return xa_compile_xao6_a64_core(xa_std_embedded_forms(), "std_", None, True, None)
 
 # Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao_a64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao_a64_core(forms, objid, head(u), None, tail(u))
 
 # Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_xao6_a64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao6_a64_core(forms, objid, head(u), None, tail(u))
@@ -4222,6 +4313,31 @@ def xa_xif_strip_params(ps, acc):
         p = head(ps)
         return xa_xif_strip_params(tail(ps), cons(([head(p), nth(1, p)] if (pairp(p) and pairp(tail(p))) else p), acc))
 
+# Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
+def xa_xif_params_typed_p(ps):
+    if (pairp(ps) is None):
+        return None
+    elif pairp(head(ps)):
+        return True
+    else:
+        return xa_xif_params_typed_p(tail(ps))
+
+# Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+def xa_xif_strip_ret_ref(rawret, fntpset):
+    if (pairp(rawret) and al_truthy(xa_proper_list_p(rawret)) and pairp(tail(rawret)) and (tail(tail(rawret)) is None) and pairp(nth(1, rawret))):
+        t0 = head(rawret)
+        p0 = nth(1, rawret)
+        res_is_tp = (al_bool((not (fntpset is None))) and al_bool((not (xa_sb_has_p("result", fntpset) is None))))
+        ment_res = (xa_ret_mentions_result_p(p0) if (res_is_tp is None) else None)
+        if (symbolp(t0) and (al_equal(string_downcase(str(t0)), "values") or al_equal(string_downcase(str(t0)), "fn") or al_equal(string_downcase(str(t0)), "struct"))):
+            return rawret
+        elif (al_truthy(ment_res) or al_truthy(xa_ret_pred_head_p(p0))):
+            return t0
+        else:
+            return rawret
+    else:
+        return rawret
+
 # Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
 def xa_xif_esc_line_rep(c):
     if al_equal(c, 92):
@@ -4248,20 +4364,21 @@ def xa_xif_esc_line_loop(s, i, n, start, acc):
 def xa_xif_esc_line(s):
     return xa_xif_esc_line_loop(s, 0, al_len(s), 0, None)
 
-# Format a typed, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line.
+# Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+# without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 def xa_xif_sig_line(f, stypes, isgen):
-    fname = string_downcase(str(nth(1, f)))
+    hdr = nth(1, f)
+    isgenfn = pairp(hdr)
+    hinfo = (xa_parse_type_hdr(hdr, "Function error") if al_truthy(isgenfn) else None)
+    fname = (nth(0, hinfo) if al_truthy(isgenfn) else string_downcase(str(hdr)))
+    fntpset = (xa_str_list_to_avl(nth(2, hinfo), None) if al_truthy(isgenfn) else None)
     params = nth(2, f)
-    pr = xa_parse_typed_params_in(params, stypes, None, None, None, None, None)
-    pu = xa_parse_param_uniques(params, None, None)
     sig = xa_split_defun_sig(tail(tail(tail(f))))
-    retsp = (xa_split_ret_refinement_in(nth(1, sig), stypes, True) if al_truthy(head(sig)) else cons(None, None))
-    rawret = head(retsp)
-    rtype = (xa_norm_type_val_in(rawret, stypes, True, None, True) if al_truthy(head(sig)) else 0)
-    runiq = (xa_type_unique_base(rawret) if (al_truthy(head(sig)) and al_truthy(xa_type_is_unique_p(rawret))) else None)
-    if (al_truthy(isgen) or al_truthy(nth(2, pr)) or (not al_equal(rtype, 0)) or al_truthy(tail(pu)) or (not (runiq is None))):
+    hasret = head(sig)
+    rawret = (xa_xif_strip_ret_ref(nth(1, sig), fntpset) if al_truthy(hasret) else None)
+    if (al_truthy(isgen) or al_truthy(isgenfn) or al_truthy(hasret) or al_truthy(xa_xif_params_typed_p(params))):
         sp = xa_xif_strip_params(params, None)
-        stub = ([sym("def"), nth(1, f), sp, sym("->"), rawret, None] if al_truthy(head(sig)) else [sym("def"), nth(1, f), sp, None])
+        stub = ([sym("def"), hdr, sp, sym("->"), rawret, None] if al_truthy(hasret) else [sym("def"), hdr, sp, None])
         return xa_cat5("S ", xa_xao_esc(fname), " ", str(xa_list_len(params)), (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n"))
     else:
         return None
@@ -4272,7 +4389,7 @@ def xa_xif_sig_lines(defs, stypes, isgen, seen, acc):
         return cons(acc, seen)
     else:
         f = head(defs)
-        nm = string_downcase(str(nth(1, f)))
+        nm = string_downcase(str(xa_def_hdr_name(nth(1, f))))
         if al_truthy(xa_sb_get(nm, seen)):
             return xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
         else:
@@ -4305,7 +4422,7 @@ def xa_xif_def_triggers(defs, acc):
     if (defs is None):
         return acc
     else:
-        return xa_xif_def_triggers(tail(defs), cons(string_downcase(str(nth(1, head(defs)))), acc))
+        return xa_xif_def_triggers(tail(defs), cons(string_downcase(str(xa_def_hdr_name(nth(1, head(defs))))), acc))
 
 # Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
 def xa_xif_mod_triggers(forms, seen, acc):
@@ -4343,7 +4460,7 @@ def xa_xif_meta_lines(metas, acc):
         return xa_xif_meta_lines(tail(metas), cons(("M " + xa_xif_esc_line(xa_std_format_sexp(head(metas))) + "\n"), acc))
 
 # Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
-def xa_xif_join_names(ns, acc):
+def xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
     if (ns is None):
         return acc
     else:
@@ -4377,18 +4494,22 @@ def xa_xif_strip_def(f):
     else:
         return f
 
-# Derive a module's `XIF1` cross-module interface (triggers, struct/data metas, and typed/unique signature stubs) for incremental XAO linking.
+# Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 # !caps: !jit
 def xa_xao_iface(forms0):
     has_mac = xa_umac_has_defmacro_p(forms0)
     has_mod = (None if al_truthy(has_mac) else xa_mod_has_forms_p(forms0))
-    mforms = (xa_expand_program(forms0) if al_truthy(has_mac) else (xa_expand_modules(xa_xif_strip_forms(forms0, None)) if al_truthy(has_mod) else forms0))
+    mforms0 = (xa_expand_program(forms0) if al_truthy(has_mac) else (xa_expand_modules(xa_xif_strip_forms(forms0, None)) if al_truthy(has_mod) else forms0))
+    tares = xa_ta_xif_expand(mforms0)
+    mforms = head(tares)
+    tmetas = tail(tares)
     sd0 = xa_xif_pick(mforms, ["struct", "defstruct", "data"], None)
     sd = (sd0 if al_truthy(has_mac) else xa_norm_vec_lits(sd0))
     stbl = xa_mac_collect_structs(sd, None)
     exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None)
-    metas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta"], None)
-    mod1 = xa_scan_pre_metas(metas, xa_cmod_new())
+    sdmetas = xa_xif_pick(exp, ["__xa_struct_meta", "__xa_data_meta"], None)
+    metas = xa_append_fast(tmetas, sdmetas)
+    mod1 = xa_scan_pre_metas(sdmetas, xa_cmod_new())
     tt = xa_cmod_typtbl(mod1)
     stypes = (None if (tt is None) else head(tail(tt)))
     gdefs = xa_xif_pick(exp, ["defun"], None)
@@ -4425,24 +4546,95 @@ def xa_xif_record_xu(name, pu, mod):
     else:
         return mod
 
-# Register a sibling module's `xif-sig` stub into the current module's uniqueness metadata and external type table.
-def xa_xif_apply_sig(name, stub, mod):
+# Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
+def xa_xif_raw_has_param_p(stk, stypes):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (pairp(x) and symbolp(head(x)) and pairp(tail(x))):
+            hs = string_downcase(str(head(x)))
+            if (al_equal(hs, "vec") or al_equal(hs, "!vec") or al_equal(hs, "list") or al_equal(hs, "pvec") or al_equal(hs, "map") or al_equal(hs, "!map") or al_equal(hs, "pair") or al_equal(hs, "slice") or al_equal(hs, "fn")):
+                return True
+            elif al_equal(hs, "values"):
+                return xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
+            elif al_equal(hs, "struct"):
+                return xa_xif_raw_has_param_p(rem, stypes)
+            else:
+                tm = (None if (stypes is None) else xa_sb_get_val((" ?typmeta:" + hs), stypes))
+                if ((not (tm is None)) and (nth(0, tm) > 0)):
+                    return True
+                else:
+                    return xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
+        elif pairp(x):
+            return xa_xif_raw_has_param_p(cons(head(x), cons(tail(x), rem)), stypes)
+        else:
+            return xa_xif_raw_has_param_p(rem, stypes)
+
+# Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
+def xa_xif_record_gfn(fname, rawptypes, rawret, hasret, fntps, need_gen, mod):
+    tt = xa_cmod_typtbl(mod)
+    ft = (None if (tt is None) else head(tt))
+    st0 = (None if (tt is None) else head(tail(tt)))
+    st1 = (xa_sb_put(" ?has_gen", True, st0) if ((al_truthy(need_gen) or (not (fntps is None))) and ((st0 is None) or (xa_sb_get(" ?has_gen", st0) is None))) else st0)
+    if ((st1 is None) or (xa_sb_get(" ?has_gen", st1) is None)):
+        return mod
+    else:
+        st2 = xa_sb_put((" ?gfn:" + fname), cons(rawptypes, (rawret if al_truthy(hasret) else None)), st1)
+        st3 = (st2 if (fntps is None) else xa_sb_put((" ?gfntp:" + fname), fntps, st2))
+        return xa_cmod_set_typtbl(mod, [ft, st3])
+
+# Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+def xa_xif_type_known_p(rawt, stypes, fntpset):
+    return xa_is_type_expr_loop([cons(rawt, None)], stypes, True, fntpset, True, None)
+
+# Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
+def xa_xif_sanitize_params(ps, stypes, fntpset, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        if (pairp(p) and pairp(tail(p)) and (xa_xif_type_known_p(nth(1, p), stypes, fntpset) is None)):
+            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(head(p), acc))
+        else:
+            return xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(p, acc))
+
+# Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
+def xa_xif_apply_sig_if(name, stub0, ifm, mod):
+    stub = (stub0 if (ifm is None) else (lambda ex: (head(ex) if pairp(ex) else stub0))(xa_expand_type_aliases_if([stub0], ifm)))
     tt0 = xa_cmod_typtbl(mod)
     stypes = (None if (tt0 is None) else head(tail(tt0)))
-    params = nth(2, stub)
-    pr = xa_parse_typed_params_in(params, stypes, None, None, None, None, None)
-    pu = xa_parse_param_uniques(params, None, None)
+    hdr = (nth(1, stub) if pairp(tail(stub)) else None)
+    isgenfn = pairp(hdr)
+    hinfo = (xa_parse_type_hdr(hdr, "Function error") if al_truthy(isgenfn) else None)
+    fntps = (nth(2, hinfo) if al_truthy(isgenfn) else None)
+    fntpset = (xa_str_list_to_avl(fntps, None) if al_truthy(isgenfn) else None)
+    rawparams = nth(2, stub)
+    pu = xa_parse_param_uniques(rawparams, None, None)
+    params = xa_xif_sanitize_params(rawparams, stypes, fntpset, None)
+    pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None)
     sig = xa_split_defun_sig(tail(tail(tail(stub))))
-    rawret = (nth(1, sig) if al_truthy(head(sig)) else None)
-    rtype = (xa_norm_type_val_in(rawret, stypes, True, None, True) if al_truthy(head(sig)) else 0)
-    runiq = (xa_type_unique_base(rawret) if (al_truthy(head(sig)) and al_truthy(xa_type_is_unique_p(rawret))) else None)
-    sname = (str(nth(1, stub)) if (pairp(tail(stub)) and symbolp(nth(1, stub))) else name)
+    rawret0 = (nth(1, sig) if al_truthy(head(sig)) else None)
+    ret_ok = (xa_xif_type_known_p(rawret0, stypes, fntpset) if al_truthy(head(sig)) else None)
+    rawret = (rawret0 if al_truthy(ret_ok) else None)
+    rtype = (xa_norm_type_val_in(rawret, stypes, True, fntpset, True) if al_truthy(ret_ok) else 0)
+    runiq = (xa_type_unique_base(rawret0) if (al_truthy(head(sig)) and al_truthy(xa_type_is_unique_p(rawret0))) else None)
+    sname = (str(head(hdr)) if al_truthy(isgenfn) else (str(hdr) if symbolp(hdr) else name))
+    rawptypes = nth(4, pr)
+    need_gen = (isgenfn if al_truthy(isgenfn) else xa_xif_raw_has_param_p((cons(rawret, rawptypes) if al_truthy(ret_ok) else rawptypes), stypes))
     mod1 = xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod))
     mod2 = xa_xif_put_extft(name, nth(1, pr), rtype, nth(2, pr), mod1)
+    mod3 = (mod2 if al_equal(sname, name) else xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2))
+    mod4 = xa_xif_record_gfn(name, rawptypes, rawret, ret_ok, fntps, need_gen, mod3)
     if al_equal(sname, name):
-        return mod2
+        return mod4
     else:
-        return xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2)
+        return xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
+
+# Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
+def xa_xif_apply_sig(name, stub, mod):
+    return xa_xif_apply_sig_if(name, stub, None, mod)
 
 # Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 def xa_xif_put_extft(name, ptypes, rtype, hastyp, mod):
@@ -4455,23 +4647,27 @@ def xa_xif_put_extft(name, ptypes, rtype, hastyp, mod):
     else:
         return mod
 
-# Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
-def xa_xif_apply_sigs(items, mod):
+# Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata.
+def xa_xif_apply_sigs_loop(items, ifm, mod):
     if (items is None):
         return mod
     else:
         it = head(items)
         if al_truthy(xa_xif_item_kind_p(it, "xif-sig")):
-            return xa_xif_apply_sigs(tail(items), xa_xif_apply_sig(nth(1, it), nth(3, it), mod))
+            return xa_xif_apply_sigs_loop(tail(items), ifm, xa_xif_apply_sig_if(nth(1, it), nth(3, it), ifm, mod))
         else:
-            return xa_xif_apply_sigs(tail(items), mod)
+            return xa_xif_apply_sigs_loop(tail(items), ifm, mod)
+
+# Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
+def xa_xif_apply_sigs(items, mod):
+    return xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod)
 
 # Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-def xa_uxd_ws_p(ch):
+def xa_uxd_ws_p(ch: int) -> bool:
     return (al_equal(ch, 32) or (al_equal(ch, 9) or al_equal(ch, 13)))
 
 # Advance an index past leading horizontal whitespace in a daemon manifest line.
-def xa_uxd_skip_ws_l(s, i, end):
+def xa_uxd_skip_ws_l(s: str, i: int, end: int) -> int:
     if (i >= end):
         return i
     elif al_truthy(xa_uxd_ws_p(al_at(s, i))):
@@ -4480,7 +4676,7 @@ def xa_uxd_skip_ws_l(s, i, end):
         return i
 
 # Trim trailing horizontal whitespace from a daemon manifest line.
-def xa_uxd_trim_ws_r(s, l0, i):
+def xa_uxd_trim_ws_r(s: str, l0: int, i: int) -> int:
     if (i <= l0):
         return i
     elif al_truthy(xa_uxd_ws_p(al_at(s, (i - 1)))):
@@ -4489,7 +4685,7 @@ def xa_uxd_trim_ws_r(s, l0, i):
         return i
 
 # Join a base directory and relative file path for daemon manifest resolution.
-def xa_uxd_join_path(dir, rel):
+def xa_uxd_join_path(dir: str, rel: str) -> str:
     if al_equal(dir, "."):
         return rel
     elif al_equal(dir, "/"):
@@ -4538,7 +4734,7 @@ def xa_uxd_read_manifest(mpath, cwd):
         return xa_uxd_man_loop(text, 0, al_len(text), cwd, None)
 
 # Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
-def xa_uxd_one_line_loop(s, i, n, acc):
+def xa_uxd_one_line_loop(s: str, i: int, n: int, acc: XaCompStrList) -> str:
     if (i >= n):
         return xa_join_rev(acc)
     else:
@@ -4547,7 +4743,7 @@ def xa_uxd_one_line_loop(s, i, n, acc):
         return xa_uxd_one_line_loop(s, (i + 1), n, cons(p, acc))
 
 # Sanitize an arbitrary message string into a single-line daemon response.
-def xa_uxd_one_line(s):
+def xa_uxd_one_line(s: str) -> str:
     return xa_uxd_one_line_loop(s, 0, al_len(s), None)
 
 # Write a bounded-timeout reply to a client Unix socket fd and close it.
@@ -4557,11 +4753,11 @@ def xa_uxd_reply_close(cfd, msg):
     return unix_close(cfd)
 
 # Verify a single capability token requested for daemon eval is empty or `none`.
-def xa_uxd_eval_cap_safe_p(c):
+def xa_uxd_eval_cap_safe_p(c: str) -> bool:
     return (al_equal(c, "") or al_equal(c, "none"))
 
 # Verify every comma-separated capability token in a daemon eval request is safe (`none`).
-def xa_uxd_eval_caps_list_ok_p(xs):
+def xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool:
     if (xs is None):
         return True
     elif al_truthy(xa_uxd_eval_cap_safe_p(head(xs))):
@@ -4585,11 +4781,11 @@ def xa_uxd_eval_caps_ok_p(caps):
 def xa_uxd_absolute_path_p(path):
     return (stringp(path) and (al_bool((al_len(path) > 0)) and al_equal(al_at(path, 0), 47)))
 
-# Validate a 13-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
+# Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
 # !caps: !fs
 def xa_uxd_read_compile_req(req, fingerprint):
     rlen = xa_list_len(req)
-    if ((not al_equal(rlen, 13)) or (not al_equal(nth(11, req), fingerprint))):
+    if (((not al_equal(rlen, 13)) and (not al_equal(rlen, 14))) or (not al_equal(nth(11, req), fingerprint))):
         return cons(None, "bad compile request or compiler identity mismatch")
     else:
         src_path = nth(1, req)
@@ -4615,9 +4811,11 @@ def xa_uxd_handle_compile_pre(forms, req, pfx):
     contracts = nth(7, req)
     trace_fn = nth(8, req)
     prof = nth(10, req)
+    no_tc = al_bool((not (xa_nth_safe(13, req) is None)))
     cspec = (None if (caps is None) else xa_parse_caps_spec(caps))
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
-    cflags = ([contracts, cspec, None, tfn] if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None))) else None)
+    cflags0 = ([contracts, cspec, None, tfn] if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None))) else None)
+    cflags = xa_cflags_with_no_tc(cflags0, no_tc)
     packed = xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags)
     _ = xa_write_elf_raw(out_path, packed)
     return ("OK " + (str(head(packed)) + "\n"))
@@ -4645,9 +4843,10 @@ def xa_uxd_handle_compile(cfd, req, pfx, fingerprint):
                     emsg = (al_at(res, 1) if stringp(al_at(res, 1)) else format_sexp(al_at(res, 1)))
                     return xa_uxd_reply_close(cfd, ("ERR " + (xa_uxd_one_line(emsg) + "\n")))
 
-# Parse and clamp a daemon `(eval ...)` request (checking capability safety, 64 MiB mem cap, and 10M step cap).
+# Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
 def xa_uxd_eval_parse(req):
-    if (xa_list_len(req) < 7):
+    rlen = xa_list_len(req)
+    if ((not al_equal(rlen, 7)) and (not al_equal(rlen, 8))):
         return cons(None, "bad eval request")
     else:
         forms_raw = nth(1, req)
@@ -4656,6 +4855,7 @@ def xa_uxd_eval_parse(req):
         caps = nth(4, req)
         mb_raw = nth(5, req)
         ms_raw = nth(6, req)
+        no_tc = al_bool((not (xa_nth_safe(7, req) is None)))
         if (stringp(fn_name) is None):
             return cons(None, "bad eval fn name")
         elif (xa_uxd_eval_caps_ok_p(caps) is None):
@@ -4665,7 +4865,7 @@ def xa_uxd_eval_parse(req):
             max_steps = ((10000000 if (ms_raw > 10000000) else ms_raw) if (numberp(ms_raw) and (ms_raw > 0)) else 1000000)
             forms = (xa_std_parse_lisp(forms_raw) if stringp(forms_raw) else forms_raw)
             args = ((None if (al_equal(args_raw, "") or al_equal(args_raw, "()")) else (lambda ap: (None if (ap is None) else head(ap)))(xa_std_parse_lisp(args_raw))) if stringp(args_raw) else args_raw)
-            return cons(True, [forms, fn_name, args, ("none" if (caps is None) else caps), max_bytes, max_steps])
+            return cons(True, [forms, fn_name, args, ("none" if (caps is None) else caps), max_bytes, max_steps, no_tc])
 
 # Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
 # !caps: !jit
@@ -4691,20 +4891,33 @@ def xa_uxd_run_eval(line):
 def xa_uxd_eval_worker():
     return xa_uxd_run_eval(read_line())
 
+# Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
+def xa_uxd_eval_no_tc_p(line: str) -> bool:
+    pres = xa_std_parse_lisp_try(line)
+    if (not al_eq(al_at(pres, 0), sym("ok"))):
+        return None
+    else:
+        parsed = al_at(pres, 1)
+        if (pairp(head(parsed)) and (tail(parsed) is None) and al_eq(head(head(parsed)), sym("eval"))):
+            return al_bool((not (xa_nth_safe(7, head(parsed)) is None)))
+        else:
+            return None
+
 # Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 # !caps: (!exec !net)
-def xa_uxd_handle_eval(cfd, line):
-    res = sys_exec(["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"], (line + "\n"))
+def xa_uxd_handle_eval(cfd, line: str):
+    cmd = ("exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" if al_truthy(xa_uxd_eval_no_tc_p(line)) else "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker")
+    res = sys_exec(["/bin/sh", "-c", cmd], (line + "\n"))
     out = head(tail(res))
     if (al_equal(head(res), 0) and (al_len(out) > 0) and (al_len(out) <= 262144)):
         return xa_uxd_reply_close(cfd, (xa_uxd_one_line(out) + "\n"))
     else:
         return xa_uxd_reply_close(cfd, "ERR eval worker failed or exceeded a resource limit\n")
 
-# Parse a `(compile-v2 ...)` wire line safely inside `xa-try` and hand it off to `xa-uxd-handle-compile`.
+# Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`.
 # !caps: (!try !fs !net !jit)
-def xa_uxd_dispatch_compile(cfd, line, pfx, fingerprint):
-    pres = xa_try((lambda : xa_std_parse_lisp(line)))
+def xa_uxd_dispatch_compile(cfd, line: str, pfx, fingerprint):
+    pres = xa_std_parse_lisp_try(line)
     if (not al_eq(al_at(pres, 0), sym("ok"))):
         return xa_uxd_reply_close(cfd, "ERR parse error\n")
     else:
@@ -4765,27 +4978,32 @@ def xa_unix_daemon_serve(sock_path):
         else:
             return xa_uxd_loop(lfd, sock_path, pfx, al_sub(fingerprint, 0, (al_len(fingerprint) - 1)))
 
-# Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-def xa_filter_user_funnames(names, acc):
-    if (names is None):
+# Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
+def xa_comp_filter_list[A](pred: XaCompPred[A], xs: list[A], acc: list[A]) -> list[A]:
+    if (xs is None):
         return reverse(acc)
     else:
-        nm = head(names)
-        if ((al_len(nm) >= 7) and al_equal(al_sub(nm, 0, 7), "xa-std-")):
-            return xa_filter_user_funnames(tail(names), acc)
+        x = head(xs)
+        if al_truthy(pred(x)):
+            return xa_comp_filter_list(pred, tail(xs), cons(x, acc))
         else:
-            return xa_filter_user_funnames(tail(names), cons(nm, acc))
+            return xa_comp_filter_list(pred, tail(xs), acc)
+
+# Predicate recognizing embedded `xa-std-*` stdlib function names.
+def xa_comp_std_funname_p(nm: str) -> bool:
+    return (al_bool((al_len(nm) >= 7)) and al_equal(al_sub(nm, 0, 7), "xa-std-"))
+
+# Predicate recognizing non-stdlib (user/compiler) function names.
+def xa_comp_user_funname_p(nm: str) -> bool:
+    return al_bool((not al_truthy(xa_comp_std_funname_p(nm))))
+
+# Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
+def xa_filter_user_funnames(names: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
+    return xa_comp_filter_list(xa_comp_user_funname_p, names, acc)
 
 # Filter module function names to keep only embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-def xa_filter_std_funnames(names, acc):
-    if (names is None):
-        return reverse(acc)
-    else:
-        nm = head(names)
-        if ((al_len(nm) >= 7) and al_equal(al_sub(nm, 0, 7), "xa-std-")):
-            return xa_filter_std_funnames(tail(names), cons(nm, acc))
-        else:
-            return xa_filter_std_funnames(tail(names), acc)
+def xa_filter_std_funnames(names: XaCompStrList, acc: XaCompStrList) -> XaCompStrList:
+    return xa_comp_filter_list(xa_comp_std_funname_p, names, acc)
 
 # Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
 def xa_lean_nat(n):
@@ -4988,15 +5206,18 @@ def xa_lean_format_live_ir(items):
     return xa_cat3(hdr, body, ftr)
 
 # Compile forms separating stdlib (`optstd`) and user (`optuser`) IR + `udata` for Lean 4 live-IR verification.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_build_user_ir_for_lean(forms, o2):
     uforms = xa_expand_user_macros(forms)
     pforms = xa_prep_forms(uforms)
+    no_tc = xa_cli_no_typecheck_p()
+    cflags = xa_cflags_with_no_tc(None, no_tc)
     mod0a = xa_cmod_new()
-    xcmo2 = ([True, None, None, None] if al_truthy(o2) else None)
+    xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
     mod0 = xa_cmod_upd(mod0a, _o2, xcmo2)
     mod1 = xa_scan_top_loop_pre(pforms, mod0)
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None)
+    _prety = (xa_o2_precheck_types(mod1s) if al_truthy(o2) else None)
     mod1t = (xa_check_fn_caps_mod(xa_o2_transform_mod(mod1s), None) if al_truthy(o2) else mod1s)
     mod1f = xa_infer_fixparams(mod1t)
     mod1ty = xa_infer_types_mod(mod1f)
@@ -5022,7 +5243,7 @@ def xa_build_user_ir_for_lean(forms, o2):
     return [optstd, optuser, udata]
 
 # Relax full runtime, stdlib, user code, and data sections to compute exact VAs and emit a Lean 4 verification file.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_dump_ir_lean_core(forms, o2):
     pfx = xa_rt_build_prefix()
     rtrcode = head(pfx)
@@ -5060,24 +5281,24 @@ def xa_dump_ir_lean_core(forms, o2):
     return xa_lean_format_live_ir(__th_5)
 
 # Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O1`.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_dump_ir_lean(forms):
     return xa_dump_ir_lean_core(forms, None)
 
 # Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O2`.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_dump_ir_lean_o2(forms):
     return xa_dump_ir_lean_core(forms, True)
 
 # Compile forms at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_ir_lean_to(forms, out_path):
     src = xa_dump_ir_lean_core(forms, None)
     _ = write_file(out_path, src)
     return "OK"
 
 # Compile forms at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_ir_lean_o2_to(forms, out_path):
     src = xa_dump_ir_lean_core(forms, True)
     _ = write_file(out_path, src)
@@ -5171,7 +5392,7 @@ def xa_ir_sexp_list(insts):
         return xa_ir_sexp_list_loop(insts, cons("(\n", None))
 
 # Build `(xa-ir-dump <o2?> <std-ir> <user-ir>)` S-expression text for differential and encoder tooling.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_dump_ir_sexp_core(forms, o2):
     uir = xa_build_user_ir_for_lean(forms, o2)
     optstd = xa_norm_insts(head(uir))
@@ -5182,14 +5403,14 @@ def xa_dump_ir_sexp_core(forms, o2):
     return xa_cat5(xa_cat3("(xa-ir-dump ", flag, "\n"), sstd, "\n", susr, ")\n")
 
 # Dump `-O1` compiled IR as S-expressions to `out-path`.
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_ir_sexp_to(forms, out_path):
     src = xa_dump_ir_sexp_core(forms, None)
     _ = write_file(out_path, src)
     return "OK"
 
 # Dump `-O2` compiled IR as S-expressions to `out-path`.
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_ir_sexp_o2_to(forms, out_path):
     src = xa_dump_ir_sexp_core(forms, True)
     _ = write_file(out_path, src)
@@ -5577,13 +5798,20 @@ def xa_umac_index_helpers_in(forms, vmap, tmap, allow_pre):
         f = head(forms)
         if (pairp(f) and al_truthy(xa_proper_list_p(f)) and symbolp(head(f)) and pairp(tail(f))):
             hn = string_downcase(str(head(f)))
-            if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and (xa_list_len(f) >= 4) and symbolp(nth(1, f))):
+            if ((al_equal(hn, "def") or al_equal(hn, "defun") or al_equal(hn, "def-") or al_equal(hn, "defun-local")) and (xa_list_len(f) >= 4) and (not (xa_def_hdr_name(nth(1, f)) is None))):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
-                nm = string_downcase(str(nth(1, f)))
+                nm = string_downcase(str(xa_def_hdr_name(nth(1, f))))
                 if (al_truthy(nth(2, sig)) or al_truthy(xa_umac_xam_bad_p(nm, allow_pre))):
                     return xa_umac_index_helpers_in(tail(forms), vmap, tmap, allow_pre)
                 else:
                     return xa_umac_index_helpers_in(tail(forms), xa_avl_put(nm, f, vmap), tmap, allow_pre)
+            elif (al_equal(hn, "type") and al_equal(xa_list_len(f), 3) and (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
+                hinfo = xa_parse_type_hdr(nth(1, f), "Type error")
+                tn = nth(0, hinfo)
+                if al_truthy(xa_umac_xam_bad_p(tn, allow_pre)):
+                    return xa_umac_index_helpers_in(tail(forms), vmap, tmap, allow_pre)
+                else:
+                    return xa_umac_index_helpers_in(tail(forms), vmap, xa_avl_put(tn, f, tmap), allow_pre)
             elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct")) and (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 sn = nth(0, hinfo)
@@ -5919,6 +6147,8 @@ def xa_umac_helper_extra_syms(hf, vmap):
         return xa_umac_struct_field_type_syms(tail(tail(hf)), None)
     elif al_equal(hhd, "data"):
         return xa_umac_data_var_type_syms(tail(tail(hf)), None)
+    elif al_equal(hhd, "type"):
+        return xa_umac_tag_type_syms(xa_umac_all_syms_loop([nth(2, hf)], None), None)
     elif (al_equal(hhd, "def") or al_equal(hhd, "defun") or al_equal(hhd, "def-") or al_equal(hhd, "defun-local")):
         sig = xa_split_defun_sig(tail(tail(tail(hf))))
         hlex = xa_umac_bind_ps_avl(nth(2, hf), None)
@@ -5967,7 +6197,7 @@ def xa_umac_reach_loop(todo, vmap, tmap, all_mset, vseen, tseen, forms_acc):
             else:
                 hf = tail(hit)
                 hhd = string_downcase(str(head(hf)))
-                is_type = (al_equal(hhd, "struct") or (al_equal(hhd, "defstruct") or al_equal(hhd, "data")))
+                is_type = (al_equal(hhd, "struct") or (al_equal(hhd, "defstruct") or (al_equal(hhd, "data") or al_equal(hhd, "type"))))
                 hnm0 = string_downcase(str((head(nth(1, hf)) if pairp(nth(1, hf)) else nth(1, hf))))
                 vseen1 = (xa_avl_put(nm, True, vseen) if al_truthy(is_type) else xa_avl_put(nm, True, xa_avl_put(hnm0, True, vseen)))
                 tseen1 = (xa_avl_put(hnm0, True, tseen) if al_truthy(is_type) else tseen)
@@ -5977,7 +6207,8 @@ def xa_umac_reach_loop(todo, vmap, tmap, all_mset, vseen, tseen, forms_acc):
                 hbody = (nth(4, xa_split_defun_sig(tail(tail(tail(hf))))) if (al_truthy(is_def) and (already is None)) else None)
                 hlex = (xa_umac_bind_ps_avl(nth(2, hf), None) if (al_truthy(is_def) and (already is None)) else None)
                 hsyms0 = (None if al_truthy(already) else xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None))
-                hsyms = (None if al_truthy(already) else xa_rev_prepend(xa_umac_helper_extra_syms(hf, vmap), hsyms0))
+                hsyms1 = (xa_umac_filter_type_syms(xa_umac_all_syms_loop([hbody], None), tmap, hsyms0) if (al_truthy(is_def) and (already is None)) else hsyms0)
+                hsyms = (None if al_truthy(already) else xa_rev_prepend(xa_umac_helper_extra_syms(hf, vmap), hsyms1))
                 return xa_umac_reach_loop(xa_rev_prepend(hsyms, rem), vmap, tmap, all_mset, vseen1, tseen1, facc1)
 
 # Deduplicate reachable helper forms across multiple ready macros in the same expansion wave.
@@ -5987,7 +6218,7 @@ def xa_umac_merge_helpers(hfs, hseen, acc):
     else:
         hf = head(hfs)
         hhd = string_downcase(str(head(hf)))
-        is_type = (al_equal(hhd, "struct") or (al_equal(hhd, "defstruct") or al_equal(hhd, "data")))
+        is_type = (al_equal(hhd, "struct") or (al_equal(hhd, "defstruct") or (al_equal(hhd, "data") or al_equal(hhd, "type"))))
         hnm0 = string_downcase(str((head(nth(1, hf)) if pairp(nth(1, hf)) else nth(1, hf))))
         vs = head(hseen)
         ts = tail(hseen)
@@ -6025,6 +6256,17 @@ def xa_umac_collect_macros(forms, mset, macs):
         else:
             return xa_umac_collect_macros(tail(forms), mset, macs)
 
+# Filter symbol names against `tmap` so type aliases and structs referenced in `defmacro`/helper `let` bindings are pulled into the sandbox.
+def xa_umac_filter_type_syms(syms, tmap, acc):
+    if (syms is None):
+        return acc
+    else:
+        nm = head(syms)
+        if (not (xa_avl_get(nm, tmap) is None)):
+            return xa_umac_filter_type_syms(tail(syms), tmap, cons(cons(True, nm), acc))
+        else:
+            return xa_umac_filter_type_syms(tail(syms), tmap, acc)
+
 # Partition active macros into those ready to compile now (no dependencies on unexpanded macros) and those deferred to later waves.
 def xa_umac_split_ready(macs, all_mset, vmap, tmap, ready, defer, hseen, hacc):
     if (macs is None):
@@ -6033,8 +6275,10 @@ def xa_umac_split_ready(macs, all_mset, vmap, tmap, ready, defer, hseen, hacc):
         mf = head(macs)
         body = tail(tail(tail(mf)))
         mlex = xa_umac_bind_ps_avl(nth(2, mf), None)
+        all_s = xa_umac_all_syms_loop([body], None)
         bsyms0 = xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(body, mlex, None), None), None)
-        bsyms = xa_umac_filter_data_syms(xa_umac_all_syms_loop([body], None), vmap, bsyms0)
+        bsyms1 = xa_umac_filter_data_syms(all_s, vmap, bsyms0)
+        bsyms = xa_umac_filter_type_syms(all_s, tmap, bsyms1)
         rr = xa_umac_reach_loop(bsyms, vmap, tmap, all_mset, None, None, None)
         if (head(rr) is None):
             return xa_umac_split_ready(tail(macs), all_mset, vmap, tmap, ready, cons(mf, defer), hseen, hacc)
@@ -7290,6 +7534,12 @@ def xa_xao_index_unit_helpers(forms, uid, rmap, hmap, tmap, priv_raw, pub_raw):
                 h2 = xa_umac_add_data_ops(tail(tail(f)), tagf, h1)
                 t1 = xa_avl_put(tn, tagf, tmap)
                 return xa_xao_index_unit_helpers(tail(forms), uid, rmap, h2, t1, priv_raw, pub_raw)
+            elif (al_equal(hn, "type") and al_equal(xa_list_len(f), 3) and (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
+                hinfo = xa_parse_type_hdr(nth(1, f), "Type error")
+                tn = nth(0, hinfo)
+                tagf = cons(uid, f)
+                t1 = xa_avl_put(tn, tagf, tmap)
+                return xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, t1, priv_raw, pub_raw)
             else:
                 return xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, tmap, priv_raw, pub_raw)
         else:
@@ -7366,7 +7616,7 @@ def xa_xao_index_mac_map(tmacs, acc):
         return xa_xao_index_mac_map(tail(tmacs), xa_avl_put(mnm, mf, acc))
 
 # Linear membership test checking whether `target` occurs in a list of lowercase symbol strings.
-def xa_xao_sym_in_list_p(target, xs):
+def xa_xao_sym_in_list_p(target: str, xs: XaCompStrList) -> bool:
     if (xs is None):
         return None
     elif al_equal(head(xs), target):
@@ -7386,8 +7636,8 @@ def xa_xao_filter_tagged_data_syms(syms, hmap, acc):
         else:
             return xa_xao_filter_tagged_data_syms(tail(syms), hmap, acc)
 
-# Gather initial helper-dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
-def xa_xao_seed_mac_syms(tmacs, hmap, acc):
+# Gather initial helper and type-alias dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
+def xa_xao_seed_mac_syms(tmacs, hmap, tmap, acc):
     if (tmacs is None):
         return acc
     else:
@@ -7398,8 +7648,9 @@ def xa_xao_seed_mac_syms(tmacs, hmap, acc):
         all_s = xa_umac_all_syms_loop([body], None)
         acc0 = xa_umac_tag_val_syms(bsyms, acc)
         acc1 = xa_xao_filter_tagged_data_syms(all_s, hmap, acc0)
-        acc2 = (xa_umac_tag_val_syms(all_s, acc1) if al_truthy(xa_xao_sym_in_list_p("defmacro", all_s)) else acc1)
-        return xa_xao_seed_mac_syms(tail(tmacs), hmap, acc2)
+        acc1b = xa_umac_filter_type_syms(all_s, tmap, acc1)
+        acc2 = (xa_umac_tag_val_syms(all_s, acc1b) if al_truthy(xa_xao_sym_in_list_p("defmacro", all_s)) else acc1b)
+        return xa_xao_seed_mac_syms(tail(tmacs), hmap, tmap, acc2)
 
 # Collect type, refinement, and ADT-constructor dependencies for a unit-tagged helper form.
 def xa_xao_tagged_extra_syms(hf, hmap):
@@ -7408,6 +7659,8 @@ def xa_xao_tagged_extra_syms(hf, hmap):
         return xa_umac_struct_field_type_syms(tail(tail(hf)), None)
     elif al_equal(hhd, "data"):
         return xa_umac_data_var_type_syms(tail(tail(hf)), None)
+    elif al_equal(hhd, "type"):
+        return xa_umac_tag_type_syms(xa_umac_all_syms_loop([nth(2, hf)], None), None)
     elif (al_equal(hhd, "def") or al_equal(hhd, "defun") or al_equal(hhd, "def-") or al_equal(hhd, "defun-local")):
         sig = xa_split_defun_sig(tail(tail(tail(hf))))
         hlex = xa_umac_bind_ps_avl(nth(2, hf), None)
@@ -7470,7 +7723,7 @@ def xa_xao_reach_all(todo, hmap, tmap, mmap, vseen, tseen, mseen, facc):
                         uid = head(tagf)
                         hf = tail(tagf)
                         hhd = string_downcase(str(head(hf)))
-                        is_type = (al_equal(hhd, "struct") or (al_equal(hhd, "defstruct") or al_equal(hhd, "data")))
+                        is_type = (al_equal(hhd, "struct") or (al_equal(hhd, "defstruct") or (al_equal(hhd, "data") or al_equal(hhd, "type"))))
                         hnm0 = string_downcase(str((head(nth(1, hf)) if pairp(nth(1, hf)) else nth(1, hf))))
                         fkey = (str(uid) + (":" + hnm0))
                         if al_truthy(is_type):
@@ -7742,7 +7995,7 @@ def xa_xao_macro_prelude(units):
         return None
     else:
         mmap0 = xa_xao_index_mac_map(tmacs0, None)
-        todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, None)
+        todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None)
         helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None)
         mgset = xa_xao_macgen_set(tmacs0, None)
         if (mgset is None):
@@ -7758,7 +8011,7 @@ def xa_xao_macro_prelude(units):
             extra_tmacs = xa_xao_harvest_macgen_units(uinfos, mgset, base_forms, mset0, rmaps, mset0, None)
             tmacs1 = (tmacs0 if (extra_tmacs is None) else xa_append_fast(tmacs0, reverse(extra_tmacs)))
             mmap1 = xa_xao_index_mac_map(tmacs1, None)
-            todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, None))
+            todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, None))
             helpers1 = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None)
             mg_seen = xa_xao_alias_names_set(mg_aliases, None)
             pal = xa_xao_collect_pub_aliases(helpers1, pub_raw, mg_seen, None)
@@ -7913,7 +8166,7 @@ def xa_air_drv_join_errs(errs, acc):
 
 # Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
 def xa_air_type_code_to_sym(tc):
-    if ((tc is None) or al_equal(tc, 0) or al_equal(tc, "bool")):
+    if ((tc is None) or al_equal(tc, 0) or al_equal(tc, "bool") or al_equal(tc, "pvec")):
         return None
     elif al_equal(tc, 1):
         return sym("i64")
@@ -7934,7 +8187,7 @@ def xa_air_in_str_list_p(s, xs):
     else:
         return xa_air_in_str_list_p(s, tail(xs))
 
-# Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
+# Synthesize an explicit S-expression runtime type-check predicate for a struct, ADT, or `pvec` annotation lowered to AIR.
 def xa_air_struct_guard_expr(var_sym, pt, cmod):
     return xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod)
 
@@ -7984,6 +8237,17 @@ def xa_air_caps_to_form(dcaps, acc):
             return cs
     else:
         return xa_air_caps_to_form(tail(dcaps), cons(string_to_symbol(("!" + head(dcaps))), acc))
+
+# Check whether any parameter type in `ptypes` needs a reconstructed struct, ADT, or `pvec` runtime guard.
+def xa_air_has_struct_param_p(ptypes, cmod):
+    if (ptypes is None):
+        return None
+    else:
+        pt = head(ptypes)
+        if (stringp(pt) and (not (xa_air_struct_guard_expr(sym("p"), pt, cmod) is None))):
+            return True
+        else:
+            return xa_air_has_struct_param_p(tail(ptypes), cmod)
 
 # Reconstruct a standalone typed, capability-annotated, guard-wrapped, optionally traced `(def ...)` form for AIR lowering.
 def xa_air_reconstruct_def(fname, frec, cmod):
@@ -8076,10 +8340,14 @@ def xa_air_build_data_map_loop(items, acc):
         payload = nth(2, it)
         return xa_air_build_data_map_loop(tail(items), xa_sb_put(lbl, [kind, payload], acc))
 
+# Identify the six additional public stdlib result/lookup helpers retained when referenced in AIR builds.
+def xa_air_extra_pub_std_p(nm):
+    return (al_equal(nm, "map-get-or") or (al_equal(nm, "get-or") or (al_equal(nm, "vec-get-or") or (al_equal(nm, "pvec-get-or") or (al_equal(nm, "list-head-or") or al_equal(nm, "try-parse-lisp"))))))
+
 # Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots.
 def xa_air_embedded_std_fn_p(nm, locals):
     n = al_len(nm)
-    return (True if ((n >= 7) and al_equal(al_sub(nm, 0, 7), "xa-std-")) else al_or(((xa_sb_get_val(nm, locals) if al_equal(al_sub(nm, 0, 8), "xa-pvec-") else None) if (n >= 8) else None), lambda: xa_pub_std_name_p(nm)))
+    return (True if ((n >= 7) and al_equal(al_sub(nm, 0, 7), "xa-std-")) else al_or(((xa_sb_get_val(nm, locals) if al_equal(al_sub(nm, 0, 8), "xa-pvec-") else None) if (n >= 8) else None), lambda: al_or(xa_pub_std_name_p(nm), lambda: xa_air_extra_pub_std_p(nm))))
 
 # Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
 def xa_air_collect_user_roots(names, locals, acc):
@@ -8099,7 +8367,9 @@ def xa_air_hook_mask_sym(sn, mask):
         return (mask | 4)
     elif (al_equal(sn, "eval") or ((al_len(sn) >= 7) and al_equal(al_sub(sn, 0, 7), "xa-jit-"))):
         return (mask | 16)
-    elif (al_truthy(xa_pub_std_name_p(sn)) or al_equal(sn, "unquote-splicing")):
+    elif al_equal(sn, "try-parse-lisp"):
+        return (mask | 33)
+    elif (al_truthy(xa_pub_std_name_p(sn)) or al_truthy(xa_air_extra_pub_std_p(sn)) or al_equal(sn, "unquote-splicing")):
         return (mask | 32)
     else:
         return mask
@@ -8125,7 +8395,7 @@ def xa_air_std_roots(no_std_hooks_p, mask, tfn):
     r3 = (cons("xa-std-parse-lisp", r2) if ((no_std_hooks_p is None) and ((not al_num_eq((mask & 1), 0)) or (not al_num_eq((mask & 16), 0)))) else r2)
     r4 = (cons("xa-std-f64-parse", cons("xa-std-format-sexp", r3)) if (no_std_hooks_p is None) else r3)
     if (not al_num_eq((mask & 32), 0)):
-        return cons("pvec-empty", cons("pvecp", cons("pvec-len", cons("pvec-ref", cons("pvec-set", cons("pvec-push", r4))))))
+        return cons("pvec-empty", cons("pvecp", cons("pvec-len", cons("pvec-ref", cons("pvec-set", cons("pvec-push", cons("map-get-or", cons("get-or", cons("vec-get-or", cons("pvec-get-or", cons("list-head-or", cons("try-parse-lisp", r4))))))))))))
     else:
         return r4
 
@@ -8145,11 +8415,13 @@ def xa_air_shake_mod(mod, force_2, std_roots, keep_all_std_p):
             return xa_shake_mod_finish(mod, exps, r0)
 
 # Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p):
     cspec = xa_parse_caps_spec(caps_str)
     tfn = (trace_fn if (stringp(trace_fn) and (al_len(trace_fn) > 0)) else None)
-    cflags = ([contracts, cspec, None, tfn] if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None))) else None)
+    no_tc = xa_cli_no_typecheck_p()
+    cflags0 = ([contracts, cspec, None, tfn] if (al_truthy(contracts) or (not (cspec is None)) or (not (tfn is None))) else None)
+    cflags = xa_cflags_with_no_tc(cflags0, no_tc)
     uforms = xa_expand_user_macros(forms)
     hmask = xa_air_hook_mask([uforms], 0)
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
@@ -8169,7 +8441,7 @@ def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace
     return xa_trace_cache_retcounts(xa_infer_types_mod(mod1t))
 
 # Standard AIR frontend preparation wrapper with stdlib hooks enabled.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
     return xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, None)
 
@@ -8352,7 +8624,7 @@ def xa_air_preintern_data_loop(items, mod):
             return xa_air_preintern_data_loop(tail(items), mod)
 
 # Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_emit_air_text(forms, caps_str, shk, o2):
     cmod = xa_air_prep_cmod(forms, caps_str, shk, None, True, o2, None, None)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
@@ -8368,7 +8640,7 @@ def xa_emit_air_text(forms, caps_str, shk, o2):
             return xa_air_print_mod(hmod)
 
 # Compile forms through AIR-H, H-to-L lowering, optimization, and verification, printing textual AIR-L (`--emit-air-l`).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_emit_air_l_text(forms, caps_str, shk, o2):
     cmod = xa_air_prep_cmod(forms, caps_str, shk, None, True, o2, None, None)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
@@ -8441,7 +8713,7 @@ def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, acc):
 
 # Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 # stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
     cmod0 = (xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True) if al_truthy(m4b_p) else xa_air_prep_cmod(forms, "all", None, None, True, o2, None, None))
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -8461,21 +8733,21 @@ def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
     return xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
 
 # Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_mir_to(forms, out_path):
     src = xa_dump_air_mir_sexp_core(forms, None, None)
     _ = write_file(out_path, src)
     return "OK"
 
 # Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_mir_o2_to(forms, out_path):
     src = xa_dump_air_mir_sexp_core(forms, None, True)
     _ = write_file(out_path, src)
     return "OK"
 
 # Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
-# !caps: (!fs-rw !jit)
+# !caps: (!fs-rw !jit !io !try)
 def xa_dump_air_m4b_mir_to(forms, out_path):
     src = xa_dump_air_mir_sexp_core(forms, True, None)
     _ = write_file(out_path, src)
@@ -8975,7 +9247,7 @@ def xa_air_append_chunk_code(cres, vbase, sst):
     return [al_wrap((pos0a + cpos)), gtbl1, acc1]
 
 # Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
     cmod0 = xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -9003,17 +9275,17 @@ def xa_compile_air_to_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contra
     return xa_stream_finish_elf(sstf, rtdata, udata, 180224)
 
 # x86-64 AIR-to-ELF64 entrypoint with caps, shaking, purity, `-O2`, contracts, and `--trace` (profiling off).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_to_elf_full(forms, caps_str, shk, pure, o2, contracts, trace_fn):
     return xa_compile_air_to_elf_full_prof(forms, caps_str, shk, None, pure, o2, contracts, trace_fn)
 
 # Default x86-64 AIR-to-ELF64 packed-binary entrypoint (`--caps all`, pure, `-O1`).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_to_elf_packed(forms):
     return xa_compile_air_to_elf_full(forms, "all", None, True, None, None, None)
 
 # Frontend preparation for Milestone 4a minimal AIR-runtime builds (with stdlib hooks disabled).
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_air_m4a_prep_cmod(forms, caps_str, shk, pure, o2):
     return xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True)
 
@@ -9063,7 +9335,7 @@ def xa_air_m4a_compile_init_program(cmod, top_fn, sst):
     return cons(smod3, sst2)
 
 # Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_m4a_elf_full(forms, caps_str, shk, pure, o2):
     cmod0 = xa_air_m4a_prep_cmod(forms, caps_str, shk, pure, o2)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -9101,28 +9373,28 @@ def xa_compile_air_m4a_elf_full(forms, caps_str, shk, pure, o2):
     return xa_stream_finish_elf(sstf, rtdata, udata, 0)
 
 # Compile forms into a packed shaken M4a AIR-runtime ELF64 binary.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_m4a_elf_packed(forms):
     return xa_compile_air_m4a_elf_full(forms, "all", True, True, None)
 
 # Compile forms into a hex-encoded M4a AIR-runtime ELF64 binary.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_m4a_elf(forms):
     packed = xa_compile_air_m4a_elf_packed(forms)
     return xa_chunks_to_hex_loop(tail(packed), None)
 
 # Compile forms through the AIR AArch64 backend into an AArch64 ELF64 binary with full option flags.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_a64_to_elf_full(forms, caps_str, shk, pure, o2):
     return xa_be_a64_build_elf_from_air(forms, caps_str, shk, pure, o2)
 
 # Compile forms through the AIR AArch64 backend into a packed AArch64 ELF64 binary.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_a64_to_elf_packed(forms):
     return xa_be_a64_compile_elf_packed(forms)
 
 # Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_a64_to_elf(forms):
     packed = xa_compile_air_a64_to_elf_packed(forms)
     return xa_chunks_to_hex_loop(tail(packed), None)
@@ -9243,7 +9515,7 @@ def xa_air_m4b_rt_data_cstrs(acc):
     __th_23 = xa_rt_data_cstr("m4b_fl_raw", "--raw", __th_22)
     __th_24 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_23)
     __th_25 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_24)
-    __th_26 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox or another xa-try", __th_25)
+    __th_26 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_25)
     __th_27 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_26)
     __th_28 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_27)
     __th_29 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_28)
@@ -9328,7 +9600,7 @@ def xa_air_m4b_tramp_clo_ir(acc):
 
 # Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 def xa_air_m4b_tramp_try_unwind_ir(acc):
-    return xa_asm(acc, label("rt_catch_barrier"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", ".Lm4b_cb_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", ".Lm4b_cb_nj"), mov_rgs(2, 0), add_ri(2, 66624), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_nj"), cmp_rr(2, 0), jcc("b", ".Lm4b_cb_push"), mov_rgs(0, 0), add_ri(0, 69632), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_zero"), mov_rgs(2, 0), add_ri(2, 8704), label(".Lm4b_cb_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), lea_rm(0, 4, 32), mov_mr(2, 16, 0), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), ret(), label("rt_bad_ret"), lea_rip(7, "m4b_msg_bad_ret"), add_ri(7, 2), jmp("rt_fatal_str"), label("rt_unwind_return"), mov_rgs(9, 208), cmp_ri(9, 0), jcc("e", "rt_bad_ret"), mov_rgs(0, 65496), cmp_ri(0, 0), jcc("e", ".Lm4b_ur_noar"), push(7), push(9), mov_rr(10, 4), and_ri(4, -16), push(10), sub_ri(4, 8), mov_rm(7, 9, 8), mov_rr(6, 9), call("rt_arena_unwind_to"), add_ri(4, 8), pop(10), mov_rr(4, 10), pop(9), pop(7), label(".Lm4b_ur_noar"), mov_rm(10, 9, 0), mov_gsr(208, 10), mov_rm(5, 9, 8), mov_rm(4, 9, 16), mov_ri(11, 0), mov_gsr(224, 11), mov_rm(11, 9, 24), mov_rr(0, 7), jmp_r(11), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("ne", ".Lm4b_try_nested"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", ".Lm4b_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push(7), push_i(7), sub_ri(4, 128), mov_rgs(8, 320), mov_mr(5, -56, 8), mov_rgs(8, 344), mov_mr(5, -64, 8), mov_rgs(8, 352), mov_mr(5, -72, 8), mov_rgs(8, 360), mov_mr(5, -80, 8), mov_rgs(8, 376), mov_mr(5, -88, 8), mov_rgs(8, 384), mov_mr(5, -96, 8), mov_rgs(8, 392), mov_mr(5, -104, 8), mov_rgs(8, 208), mov_mr(5, -112, 8), mov_rgs(8, 224), mov_mr(5, -120, 8), mov_rgs(8, 504), mov_mr(5, -128, 8), mov_rgs(8, 65496), mov_mr(5, -136, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_rr(0, 4), sub_ri(0, 1048576), cmp_rr(0, 4), jcc("b", ".Lm4b_try_nw"), mov_ri(0, 0), label(".Lm4b_try_nw"), mov_rgs(1, 504), cmp_ri(1, 0), jcc("e", ".Lm4b_try_fok"), cmp_rr(0, 1), jcc("ae", ".Lm4b_try_fok"), mov_rr(0, 1), label(".Lm4b_try_fok"), mov_gsr(504, 0), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_ri(8, 0), mov_gsr(200, 8), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_try_mkvec"), label("rt_try_catch"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -136), cmp_rr(0, 1), jcc("be", ".Lm4b_try_noar"), mov_rr(7, 5), mov_ri(6, 0), call("rt_arena_unwind_to"), label(".Lm4b_try_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_try_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_try_notfn"), lea_rip(7, "m4b_msg_bad_try"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_try_nested"), lea_rip(7, "m4b_msg_sb_try"), add_ri(7, 2), jmp("rt_fatal_str"))
+    return xa_asm(acc, label("rt_catch_barrier"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", ".Lm4b_cb_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", ".Lm4b_cb_nj"), mov_rgs(2, 0), add_ri(2, 66624), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_nj"), cmp_rr(2, 0), jcc("b", ".Lm4b_cb_push"), mov_rgs(0, 0), add_ri(0, 69632), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_zero"), mov_rgs(2, 0), add_ri(2, 8704), label(".Lm4b_cb_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), lea_rm(0, 4, 32), mov_mr(2, 16, 0), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), ret(), label("rt_bad_ret"), lea_rip(7, "m4b_msg_bad_ret"), add_ri(7, 2), jmp("rt_fatal_str"), label("rt_unwind_return"), mov_rgs(9, 208), cmp_ri(9, 0), jcc("e", "rt_bad_ret"), mov_rgs(0, 65496), cmp_ri(0, 0), jcc("e", ".Lm4b_ur_noar"), push(7), push(9), mov_rr(10, 4), and_ri(4, -16), push(10), sub_ri(4, 8), mov_rm(7, 9, 8), mov_rr(6, 9), call("rt_arena_unwind_to"), add_ri(4, 8), pop(10), mov_rr(4, 10), pop(9), pop(7), label(".Lm4b_ur_noar"), mov_rm(10, 9, 0), mov_gsr(208, 10), mov_rm(5, 9, 8), mov_rm(4, 9, 16), mov_ri(11, 0), mov_gsr(224, 11), mov_rm(11, 9, 24), mov_rr(0, 7), jmp_r(11), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("e", ".Lm4b_try_mok"), cmp_ri(0, 3), jcc("ne", ".Lm4b_try_nested"), label(".Lm4b_try_mok"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", ".Lm4b_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push(7), push_i(7), sub_ri(4, 176), mov_rgs(8, 320), mov_mr(5, -56, 8), mov_rgs(8, 344), mov_mr(5, -64, 8), mov_rgs(8, 352), mov_mr(5, -72, 8), mov_rgs(8, 360), mov_mr(5, -80, 8), mov_rgs(8, 376), mov_mr(5, -88, 8), mov_rgs(8, 384), mov_mr(5, -96, 8), mov_rgs(8, 392), mov_mr(5, -104, 8), mov_rgs(8, 208), mov_mr(5, -112, 8), mov_rgs(8, 224), mov_mr(5, -120, 8), mov_rgs(8, 504), mov_mr(5, -128, 8), mov_rgs(8, 65496), mov_mr(5, -136, 8), mov_rgs(8, 496), mov_mr(5, -144, 8), mov_rgs(8, 63400), mov_mr(5, -152, 8), mov_rgs(8, 65528), mov_mr(5, -160, 8), mov_rgs(8, 69696), mov_mr(5, -168, 8), mov_rgs(8, 63408), mov_mr(5, -176, 8), mov_rgs(8, 69656), mov_mr(5, -184, 8), mov_rgs(8, 69664), mov_mr(5, -192, 8), mov_rgs(8, 69672), mov_mr(5, -200, 8), mov_rgs(8, 69680), mov_mr(5, -208, 8), mov_rgs(8, 69688), mov_mr(5, -216, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_ri(0, 0), mov_gsr(69656, 0), mov_gsr(69664, 0), mov_gsr(69672, 0), mov_gsr(69680, 0), mov_gsr(69688, 0), mov_gsr(69696, 0), mov_rgs(0, 400), mov_gsr(63408, 0), mov_rr(0, 4), sub_ri(0, 1048576), cmp_rr(0, 4), jcc("b", ".Lm4b_try_nw"), mov_ri(0, 0), label(".Lm4b_try_nw"), mov_rgs(1, 504), cmp_ri(1, 0), jcc("e", ".Lm4b_try_fok"), cmp_rr(0, 1), jcc("ae", ".Lm4b_try_fok"), mov_rr(0, 1), label(".Lm4b_try_fok"), mov_gsr(504, 0), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_try_mkvec"), label("rt_try_catch"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -136), cmp_rr(0, 1), jcc("be", ".Lm4b_try_noar"), mov_rr(7, 5), mov_ri(6, 0), call("rt_arena_unwind_to"), label(".Lm4b_try_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_try_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_try_notfn"), lea_rip(7, "m4b_msg_bad_try"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_try_nested"), lea_rip(7, "m4b_msg_sb_try"), add_ri(7, 2), jmp("rt_fatal_str"))
 
 # Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 def xa_air_m4b_tramp_par_sb_ir(acc):
@@ -9566,7 +9838,7 @@ def xa_air_m4b_par_vhl_chunk(task):
         return xa_air_ok(cons(lfuncs, chunk_data))
 
 # M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_air_m4b_stage1_user(forms, caps_str, shk, pure, o2):
     cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -9602,7 +9874,7 @@ def xa_air_m4b_stage3_compile(lfuncs, fn_lbl_map, data_map, cmod0d, top_fn, sst2
     return cons(modf, sstf)
 
 # Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf_full(forms, caps_str, shk, pure, o2):
     cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
@@ -9688,12 +9960,12 @@ def xa_compile_air_m4b_elf_full(forms, caps_str, shk, pure, o2):
         return xa_stream_finish_elf(sstf, rtdata, udata, 0)
 
 # Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf_packed(forms):
     return xa_compile_air_m4b_elf_full(forms, "all", True, True, None)
 
 # Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
-# !caps: !jit
+# !caps: (!jit !io !try)
 def xa_compile_air_m4b_elf(forms):
     packed = xa_compile_air_m4b_elf_packed(forms)
     return xa_chunks_to_hex_loop(tail(packed), None)

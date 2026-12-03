@@ -55,10 +55,30 @@ func alLen(v any) int64 {
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alHead(x any) any { return x.(AlPair).Head }
+func alListHeadOr(xs any, d any) any {
+	if xs == nil {
+		return d
+	}
+	switch v := xs.(type) {
+	case AlPair:
+		return v.Head
+	case []any:
+		if len(v) == 0 {
+			return d
+		}
+		return v[0]
+	default:
+		panic("list-head-or: expected list")
+	}
+}
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
+
+type Port = int64
+
+type PayloadVec = []int64
 
 type TcpMsg interface {
 	isTcpMsg()
@@ -66,7 +86,7 @@ type TcpMsg interface {
 
 type TcpReq struct {
 	N any
-	Values []any
+	Values PayloadVec
 }
 
 func (TcpReq) isTcpMsg() {}
@@ -88,14 +108,14 @@ func validTcpReqP(n any, vals any) bool {
 
 // Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 // local
-func buildTcpReply(n any, vals []any) any {
+func buildTcpReply(n any, vals PayloadVec) TcpMsg {
 	return TcpOk{Tag: alSym("tcp-actors-ok"), Doubled: (n * 2), Count: alLen(vals)}
 }
 
 // TCP / Actor shell functions
 // Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 // !caps: (!actors !net)
-func runServer(serverPort int64, clientPort int64) any {
+func runServer(serverPort Port, clientPort Port) any {
 	nodeListen(1, serverPort)
 	__xar_msg := alRecvTimeout(2000) // recv-match
 	if __xar_msg == nil {
@@ -115,7 +135,7 @@ func runServer(serverPort int64, clientPort int64) any {
 
 // Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
 // !caps: (!actors !net)
-func runClient(serverPort int64) any {
+func runClient(serverPort Port) []any {
 	nodeConnect(1, "127.0.0.1", serverPort)
 	send(makePid(1, 1), TcpReq{N: alBigInt("1000000000000000000000000000000"), Values: []any{10, 20, 30, 40}})
 	__xar_msg := alRecvTimeout(2000) // recv-match
@@ -136,7 +156,7 @@ func runClient(serverPort int64) any {
 
 // Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 // !caps: (!actors !exec)
-func spawnServer(parent AlPid, program string, serverPort int64, clientPort int64) any {
+func spawnServer(parent AlPid, program string, serverPort Port, clientPort Port) any {
 	return send(parent, sysExec([]any{program, "--call", "run-server", "--args", alCat("(", alStr(serverPort), " ", alStr(clientPort), ")")}, ""))
 }
 
@@ -148,7 +168,7 @@ func demo() any {
 	clientPort := (serverPort + 1)
 	_ = nodeListen(2, clientPort)
 	parent := self()
-	program := alHead(sysArgv())
+	program := alListHeadOr(sysArgv(), "")
 	_worker := spawn(spawnServer, []any{parent, program, serverPort, clientPort})
 	earlyExit := func() any {
 	__xar_msg := alRecvTimeout(200) // recv-match

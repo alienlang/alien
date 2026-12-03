@@ -1,12 +1,66 @@
-// [Alien pure view (rust) | 331 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 335 fns, 0 structs | 31 effectful]
 // effects: sys-exec=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
+pub type XaiStrList = Vec<String>;
+
+pub type XaiIntList = Vec<i64>;
+
+pub type XaiStrSet = HashMap<String, bool>;
+
+pub type XaiIntSet = HashMap<i64, bool>;
+
+pub type XaiStrIntMap = HashMap<String, i64>;
+
+pub type XaiIntIntMap = HashMap<i64, i64>;
+
+pub type XaiIntListMap = HashMap<i64, XaiIntList>;
+
+pub type XaiDomMap = HashMap<i64, XaiIntSet>;
+
+pub type XaiStrStrMap = HashMap<String, String>;
+
+pub type XaiStrPair = (String, String);
+
+pub type XaiStrPairList = Vec<XaiStrPair>;
+
+pub type XaiIntPair = (i64, i64);
+
+pub type XaiIntPairList = Vec<XaiIntPair>;
+
+pub type XaiRslotsMap = HashMap<i64, Val>;
+
+pub type XaiInstMap = HashMap<i64, Vec<Val>>;
+
+pub type XaiStateMap = HashMap<i64, Vec<Val>>;
+
+pub type XaiCfgMap = HashMap<String, Val>;
+
+pub type XaiSymCache = HashMap<&str, Symbol>;
+
+pub type XaiP1State = Vec<XaiStrSet>;
+
+pub type XaiP1StateMap = HashMap<i64, XaiP1State>;
+
+pub type XaiRpoFrame = (i64, XaiIntList);
+
+pub type XaiEdge = (i64, Vec<Val>);
+
+pub type XaiEdgeList = Vec<XaiEdge>;
+
+pub type XaiPred<A> = Box<dyn Fn(A) -> bool>;
+
+pub type XaiNegChecker = Box<dyn Fn(Val) -> (bool, String)>;
+
+pub type XaiNegCaseList = Vec<(String, Val)>;
 
 /// Hygienic multi-value error-chain binder.
 /// Each step is:
@@ -49,18 +103,18 @@ defmacro(xav_neg_case, name(noalloc, _rest, insts), quasiquote(cons(unquote(name
 defmacro(xav_neg_framed, name(noalloc, fn_name, nslots, _rest, body), quasiquote(xav_neg_case(unquote(name), unquote(noalloc), vec![0, unquote(fn_name)], vec![18, 5], vec![1, 5, 4], vec![20, unquote(nslots)], vec![18, 3], vec![18, 14], vec![18, 15], unquote_splicing(body), vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])));
 
 /// Return a 2-value failure tuple for xav-bind-ok error-chaining.
-pub fn xav_fail2(msg: Val) -> Val {
+pub fn xav_fail2(msg: String) -> Val {
     (None, msg)
 }
 
 /// Return a 3-value failure tuple for xav-bind-ok error-chaining.
-pub fn xav_fail3(msg: Val) -> Val {
+pub fn xav_fail3(msg: String) -> Val {
     (None, None, msg)
 }
 
 /// Write text to stdout without duplicating a trailing newline.
 // !caps: !io
-pub fn xav_write_stdout(s: Val) -> Val {
+pub fn xav_write_stdout(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -73,7 +127,7 @@ pub fn xav_write_stdout(s: Val) -> Val {
 
 /// Write text to stderr (falling back to stdout when /dev/stderr is absent).
 // !caps: (!io !fs-ro)
-pub fn xav_write_stderr(s: Val) -> Val {
+pub fn xav_write_stderr(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -90,13 +144,13 @@ pub fn xav_write_stderr(s: Val) -> Val {
 
 /// Print a formatted CLI error to stderr and return failure exit code 1.
 // !caps: (!io !fs-ro)
-pub fn xav_err(msg: Val) -> Val {
+pub fn xav_err(msg: String) -> i64 {
     xav_write_stderr(concat("alien-ir-verify: error: ", msg, "\n"));
     1
 }
 
 /// Tail-recursively prepend reversed list elements onto a tail without stack growth.
-pub fn xav_rev_append(rxs: Val, tail_2: Val) -> Val {
+pub fn xav_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
     if rxs.is_none() {
         tail_2
     } else {
@@ -105,12 +159,43 @@ pub fn xav_rev_append(rxs: Val, tail_2: Val) -> Val {
 }
 
 /// Concatenate two lists in O(n) via tail-recursive reverse-append for large IR streams.
-pub fn xav_append_fast(a: Val, b: Val) -> Val {
-    xav_rev_append(reverse(a), b)
+pub fn xav_append_fast<A>(xs: Vec<A>, ys: Vec<A>) -> Vec<A> {
+    xav_rev_append(reverse(xs), ys)
+}
+
+/// Return true if every element of a list satisfies a checked predicate.
+pub fn xav_list_all_p<A>(pred: XaiPred<A>, xs: Vec<A>) -> bool {
+    if xs.is_none() {
+        true
+    } else if al_truthy(pred(head(xs))) {
+        xav_list_all_p(pred, tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Return true if any element of a list satisfies a checked predicate.
+pub fn xav_list_any_p<A>(pred: XaiPred<A>, xs: Vec<A>) -> bool {
+    if xs.is_none() {
+        None
+    } else if al_truthy(pred(head(xs))) {
+        true
+    } else {
+        xav_list_any_p(pred, tail(xs))
+    }
+}
+
+/// Left-fold a list using a checked accumulator step function.
+pub fn xav_list_fold<A, B>(f: impl Fn(B, A) -> B, acc: B, xs: Vec<A>) -> B {
+    if xs.is_none() {
+        acc
+    } else {
+        xav_list_fold(f, f(acc, head(xs)), tail(xs))
+    }
 }
 
 /// Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
-pub fn xav_list_len_loop(xs: Val, acc: Val) -> Val {
+pub fn xav_list_len_loop(xs: Val, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else if pairp(xs) {
@@ -121,13 +206,13 @@ pub fn xav_list_len_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Return proper list length or -1 for dotted lists during strict instruction arity checks.
-pub fn xav_list_len(xs: Val) -> Val {
+pub fn xav_list_len(xs: Val) -> i64 {
     xav_list_len_loop(xs, 0)
 }
 
 /// Compute clamped non-negative elapsed milliseconds since a sys-time-ns timestamp.
 // !caps: !io
-pub fn xav_ms_since(t0: Val) -> Val {
+pub fn xav_ms_since(t0: Val) -> i64 {
     let dt = (sys_time_ns() - t0);
     if (dt < 0) {
         0
@@ -137,12 +222,12 @@ pub fn xav_ms_since(t0: Val) -> Val {
 }
 
 /// Return true if a byte is ASCII space, tab, LF, or CR.
-pub fn xav_is_ws(cc: Val) -> Val {
+pub fn xav_is_ws(cc: i64) -> bool {
     ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
 }
 
 /// Scan forward past leading ASCII whitespace and return the first non-whitespace index.
-pub fn xav_trim_left(s: Val, i: Val, n: Val) -> Val {
+pub fn xav_trim_left(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         n
     } else if al_truthy(xav_is_ws(al_at(s, i))) {
@@ -153,7 +238,7 @@ pub fn xav_trim_left(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Scan backward past trailing ASCII whitespace and return the trimmed end index.
-pub fn xav_trim_right(s: Val, end: Val, lo: Val) -> Val {
+pub fn xav_trim_right(s: String, end: i64, lo: i64) -> i64 {
     if (end <= lo) {
         lo
     } else if al_truthy(xav_is_ws(al_at(s, al_wrap((end - 1))))) {
@@ -164,7 +249,7 @@ pub fn xav_trim_right(s: Val, end: Val, lo: Val) -> Val {
 }
 
 /// Strip leading and trailing ASCII whitespace from a string.
-pub fn xav_trim(s: Val) -> Val {
+pub fn xav_trim(s: String) -> String {
     let n = s.len();
     let lo = xav_trim_left(s, 0, n);
     let hi = xav_trim_right(s, n, lo);
@@ -176,7 +261,7 @@ pub fn xav_trim(s: Val) -> Val {
 }
 
 /// Tail-recursively trim trailing CR/LF bytes from command output.
-pub fn xav_rstrip_nl_loop(s: Val, end: Val) -> Val {
+pub fn xav_rstrip_nl_loop(s: String, end: i64) -> String {
     if (end <= 0) {
         ""
     } else {
@@ -190,12 +275,12 @@ pub fn xav_rstrip_nl_loop(s: Val, end: Val) -> Val {
 }
 
 /// Strip trailing CR/LF characters from a string.
-pub fn xav_rstrip_nl(s: Val) -> Val {
+pub fn xav_rstrip_nl(s: String) -> String {
     xav_rstrip_nl_loop(s, s.len())
 }
 
 /// Cap diagnostic stdout/stderr snippets to a maximum byte length.
-pub fn xav_trunc(s: Val, maxn: Val) -> Val {
+pub fn xav_trunc(s: String, maxn: i64) -> String {
     if (s.len() <= maxn) {
         s
     } else {
@@ -204,7 +289,7 @@ pub fn xav_trunc(s: Val, maxn: Val) -> Val {
 }
 
 /// Byte-by-byte equality loop backing prefix and suffix predicates.
-pub fn xav_match_at_loop(hay: Val, pos: Val, needle: Val, j: Val, nlen: Val) -> Val {
+pub fn xav_match_at_loop(hay: String, pos: i64, needle: String, j: i64, nlen: i64) -> bool {
     if (j >= nlen) {
         true
     } else if (al_at(hay, al_wrap((pos + j))) == al_at(needle, j)) {
@@ -215,7 +300,7 @@ pub fn xav_match_at_loop(hay: Val, pos: Val, needle: Val, j: Val, nlen: Val) -> 
 }
 
 /// Return true if string starts with the given literal prefix.
-pub fn xav_str_starts_with_p(s: Val, pfx: Val) -> Val {
+pub fn xav_str_starts_with_p(s: String, pfx: String) -> bool {
     let slen = s.len();
     let plen = pfx.len();
     if (slen < plen) {
@@ -226,7 +311,7 @@ pub fn xav_str_starts_with_p(s: Val, pfx: Val) -> Val {
 }
 
 /// Return true if string ends with the given literal suffix.
-pub fn xav_str_ends_with_p(s: Val, sfx: Val) -> Val {
+pub fn xav_str_ends_with_p(s: String, sfx: String) -> bool {
     let slen = s.len();
     let xlen = sfx.len();
     if (slen < xlen) {
@@ -237,12 +322,12 @@ pub fn xav_str_ends_with_p(s: Val, sfx: Val) -> Val {
 }
 
 /// Return true if haystack contains the literal substring.
-pub fn xav_str_contains_p(hay: Val, needle: Val) -> Val {
+pub fn xav_str_contains_p(hay: String, needle: String) -> bool {
     (string_find(hay, needle, 0) >= 0)
 }
 
 /// Verify that every byte in a string slice is an ASCII decimal digit (0-9).
-pub fn xav_all_digits_p(s: Val, i: Val, end: Val) -> Val {
+pub fn xav_all_digits_p(s: String, i: i64, end: i64) -> bool {
     if (i >= end) {
         true
     } else {
@@ -256,12 +341,12 @@ pub fn xav_all_digits_p(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Return true if a byte is an ASCII hexadecimal digit.
-pub fn xav_is_hex_char_p(cc: Val) -> Val {
+pub fn xav_is_hex_char_p(cc: i64) -> bool {
     (((cc >= 48) && (cc <= 57)) || (((cc >= 97) && (cc <= 102)) || ((cc >= 65) && (cc <= 70))))
 }
 
 /// Tail-recursive hex-character check over a string range.
-pub fn xav_all_hex_loop(s: Val, i: Val, end: Val) -> Val {
+pub fn xav_all_hex_loop(s: String, i: i64, end: i64) -> bool {
     if (i >= end) {
         true
     } else if al_truthy(xav_is_hex_char_p(al_at(s, i))) {
@@ -272,7 +357,7 @@ pub fn xav_all_hex_loop(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Return true if a non-empty string consists solely of hexadecimal digits.
-pub fn xav_all_hex_p(s: Val) -> Val {
+pub fn xav_all_hex_p(s: String) -> bool {
     let n = s.len();
     if (n == 0) {
         None
@@ -282,7 +367,7 @@ pub fn xav_all_hex_p(s: Val) -> Val {
 }
 
 /// Accumulate an unsigned decimal integer from ASCII digits, returning nil on invalid bytes.
-pub fn xav_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xav_parse_uint_loop(s: String, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -296,7 +381,7 @@ pub fn xav_parse_uint_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Parse a non-empty unsigned decimal digit string, or return nil if malformed.
-pub fn xav_parse_uint(s: Val) -> Val {
+pub fn xav_parse_uint(s: String) -> Val {
     let n = s.len();
     if (n == 0) {
         None
@@ -306,7 +391,7 @@ pub fn xav_parse_uint(s: Val) -> Val {
 }
 
 /// Decode a single ASCII hex digit byte to 0..15, or -1 if invalid.
-pub fn xav_hex_val(cc: Val) -> Val {
+pub fn xav_hex_val(cc: i64) -> i64 {
     if ((cc >= 48) && (cc <= 57)) {
         al_wrap((cc - 48))
     } else if ((cc >= 97) && (cc <= 102)) {
@@ -319,7 +404,7 @@ pub fn xav_hex_val(cc: Val) -> Val {
 }
 
 /// Accumulate an unsigned hexadecimal integer from ASCII bytes, returning nil on invalid bytes.
-pub fn xav_parse_hex_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xav_parse_hex_loop(s: String, i: i64, n: i64, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -333,7 +418,7 @@ pub fn xav_parse_hex_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Parse an optional-0x hexadecimal string (used for objdump addresses and immediates).
-pub fn xav_parse_hex(s: Val) -> Val {
+pub fn xav_parse_hex(s: String) -> Val {
     let s1 = (if al_truthy(xav_str_starts_with_p(s, "0x")) { (&s[2..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { s });
     let n = s1.len();
     if (n == 0) {
@@ -344,7 +429,7 @@ pub fn xav_parse_hex(s: Val) -> Val {
 }
 
 /// Join a directory path and filename with a single slash separator.
-pub fn xav_path_join(dir: Val, name: Val) -> Val {
+pub fn xav_path_join(dir: String, name: String) -> String {
     let n = dir.len();
     if (n == 0) {
         name
@@ -357,20 +442,20 @@ pub fn xav_path_join(dir: Val, name: Val) -> Val {
 
 /// Return true if a filesystem path exists according to sys-stat.
 // !caps: !fs-ro
-pub fn xav_file_exists_p(path: Val) -> Val {
+pub fn xav_file_exists_p(path: String) -> bool {
     (!sys_stat(path).is_none())
 }
 
 /// Return true if path is an existing non-directory file with any execute bit set.
 // !caps: !fs-ro
-pub fn xav_executable_p(path: Val) -> Val {
+pub fn xav_executable_p(path: String) -> bool {
     let st = sys_stat(path);
     ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 // !caps: (!fs-ro !exec)
-pub fn xav_resolve_tool(name: Val) -> Val {
+pub fn xav_resolve_tool(name: String) -> Val {
     if al_truthy(xav_executable_p(concat("/usr/bin/", name))) {
         concat("/usr/bin/", name)
     } else if al_truthy(xav_executable_p(concat("/bin/", name))) {
@@ -391,7 +476,7 @@ pub fn xav_resolve_tool(name: Val) -> Val {
 
 /// Create a umask-077 private scratch directory for temporary IR, ELF, and GAS artifacts.
 // !caps: !exec
-pub fn xav_mktemp_dir() -> Val {
+pub fn xav_mktemp_dir() -> (bool, String) {
     let ex = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_irv.XXXXXXXX\""], "");
     let rc = nth(0, ex);
     let td = xav_rstrip_nl(nth(1, ex));
@@ -414,7 +499,7 @@ pub fn xav_rm_rf(td: Val) -> Val {
 
 /// Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
 // !caps: !exec
-pub fn xav_run_cmd(argv: Val, label: Val) -> Val {
+pub fn xav_run_cmd(argv: XaiStrList, label: String) -> Val {
     let res = sys_exec(argv, "");
     let rc = nth(0, res);
     let out = nth(1, res);
@@ -429,7 +514,7 @@ pub fn xav_run_cmd(argv: Val, label: Val) -> Val {
 }
 
 /// Tail-recursively split a buffer on LF bytes using bytes-find-byte.
-pub fn xav_split_lines_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xav_split_lines_loop(s: String, i: i64, n: i64, acc: XaiStrList) -> XaiStrList {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -443,22 +528,22 @@ pub fn xav_split_lines_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Split subprocess output into a list of newline-delimited lines.
-pub fn xav_split_lines(s: Val) -> Val {
+pub fn xav_split_lines(s: String) -> XaiStrList {
     xav_split_lines_loop(s, 0, s.len(), None)
 }
 
 /// Insert keys from a source map into a destination map when not already present.
-pub fn xav_map_union_keys(ks: Val, src: Val, dst: Val) -> Val {
+pub fn xav_map_union_keys<K, V>(ks: Vec<K>, src: HashMap<K, V>, dst: HashMap<K, V>) -> HashMap<K, V> {
     if ks.is_none() {
         dst
     } else {
-        let k = head(ks);
-        xav_map_union_keys(tail(ks), src, (if dst.contains_key(k) { dst } else { map_put(dst, k, src.get(k)) }))
+        let key = head(ks);
+        xav_map_union_keys(tail(ks), src, (if dst.contains_key(key) { dst } else { map_put(dst, key, src.get(key)) }))
     }
 }
 
 /// Compute the functional key-union of two maps, iterating the smaller map for CFG merges.
-pub fn xav_map_union(a: Val, b: Val) -> Val {
+pub fn xav_map_union<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> HashMap<K, V> {
     if (a.len() == 0) {
         b
     } else if (b.len() == 0) {
@@ -471,7 +556,7 @@ pub fn xav_map_union(a: Val, b: Val) -> Val {
 }
 
 /// Check that every key in a list exists in the comparison map.
-pub fn xav_map_keys_eq_loop(ks: Val, b: Val) -> Val {
+pub fn xav_map_keys_eq_loop<K, V>(ks: Vec<K>, b: HashMap<K, V>) -> bool {
     if ks.is_none() {
         true
     } else if b.contains_key(head(ks)) {
@@ -482,7 +567,7 @@ pub fn xav_map_keys_eq_loop(ks: Val, b: Val) -> Val {
 }
 
 /// Test exact key-set equality between two HAMT maps for CFG fixed-point convergence.
-pub fn xav_set_eq_p(a: Val, b: Val) -> Val {
+pub fn xav_set_eq_p<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> bool {
     let la = a.len();
     let lb = b.len();
     if (!(la == lb)) {
@@ -509,7 +594,8 @@ pub fn xav_rslots_merge_val(va: Val, vb: Val) -> Val {
     }
 }
 
-pub fn xav_rslots_merge_keys(ks: Val, a: Val, b: Val, acc: Val) -> Val {
+/// Merge lattice tags for a list of stack-slot keys from two rslots maps into an accumulator.
+pub fn xav_rslots_merge_keys(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap, acc: XaiRslotsMap) -> XaiRslotsMap {
     if ks.is_none() {
         acc
     } else {
@@ -519,7 +605,8 @@ pub fn xav_rslots_merge_keys(ks: Val, a: Val, b: Val, acc: Val) -> Val {
     }
 }
 
-pub fn xav_rslots_merge(a: Val, b: Val) -> Val {
+/// Compute the conservative join of two raw-slot taint maps at a CFG merge point.
+pub fn xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap {
     if (a.len() == 0) {
         xav_rslots_merge_keys(map_keys(b), a, b, HashMap::new())
     } else if (b.len() == 0) {
@@ -529,7 +616,8 @@ pub fn xav_rslots_merge(a: Val, b: Val) -> Val {
     }
 }
 
-pub fn xav_rslots_eq_loop(ks: Val, a: Val, b: Val) -> Val {
+/// Compare rslots lattice tags for every offset key in `ks` across two maps.
+pub fn xav_rslots_eq_loop(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> bool {
     if ks.is_none() {
         true
     } else if al_eq(a.get(head(ks)), b.get(head(ks))) {
@@ -539,7 +627,8 @@ pub fn xav_rslots_eq_loop(ks: Val, a: Val, b: Val) -> Val {
     }
 }
 
-pub fn xav_rslots_eq_p(a: Val, b: Val) -> Val {
+/// Test exact equality of two raw-slot taint maps for fixed-point convergence.
+pub fn xav_rslots_eq_p(a: XaiRslotsMap, b: XaiRslotsMap) -> bool {
     let la = a.len();
     let lb = b.len();
     if (!(la == lb)) {
@@ -551,19 +640,23 @@ pub fn xav_rslots_eq_p(a: Val, b: Val) -> Val {
     }
 }
 
-pub fn xav_nfx_p(nfx: Val, r: Val) -> Val {
+/// Test whether GPR `r` is marked non-fixnum-tagged in the 16-bit `nfx` mask.
+pub fn xav_nfx_p(nfx: i64, r: i64) -> bool {
     (!((nfx & xav_bit(r)) == 0))
 }
 
-pub fn xav_nfx_set(nfx: Val, r: Val) -> Val {
+/// Set GPR `r`'s non-fixnum bit in the 16-bit `nfx` mask.
+pub fn xav_nfx_set(nfx: i64, r: i64) -> i64 {
     (nfx | xav_bit(r))
 }
 
-pub fn xav_nfx_clr(nfx: Val, r: Val) -> Val {
+/// Clear GPR `r`'s non-fixnum bit in the 16-bit `nfx` mask.
+pub fn xav_nfx_clr(nfx: i64, r: i64) -> i64 {
     (nfx & ((xav_bit(r) ^ 65535) & 65535))
 }
 
-pub fn xav_nfx_put(nfx: Val, r: Val, flag: Val) -> Val {
+/// Set or clear GPR `r`'s non-fixnum bit in `nfx` according to `flag`.
+pub fn xav_nfx_put(nfx: i64, r: i64, flag: Val) -> i64 {
     if al_truthy(flag) {
         xav_nfx_set(nfx, r)
     } else {
@@ -572,7 +665,7 @@ pub fn xav_nfx_put(nfx: Val, r: Val, flag: Val) -> Val {
 }
 
 /// Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-pub fn xav_collect_code_lbls_insts(insts: Val, m: Val) -> Val {
+pub fn xav_collect_code_lbls_insts(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if insts.is_none() {
         m
     } else {
@@ -581,7 +674,8 @@ pub fn xav_collect_code_lbls_insts(insts: Val, m: Val) -> Val {
     }
 }
 
-pub fn xav_collect_code_lbls_fns(fns: Val, m: Val) -> Val {
+/// Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
+pub fn xav_collect_code_lbls_fns(fns: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if fns.is_none() {
         m
     } else {
@@ -589,7 +683,8 @@ pub fn xav_collect_code_lbls_fns(fns: Val, m: Val) -> Val {
     }
 }
 
-pub fn xav_amir_collect_code_lbls(fents: Val, m: Val) -> Val {
+/// Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
+pub fn xav_amir_collect_code_lbls(fents: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if fents.is_none() {
         m
     } else {
@@ -601,7 +696,7 @@ pub fn xav_amir_collect_code_lbls(fents: Val, m: Val) -> Val {
 }
 
 /// Advance past SSE2-scanned whitespace and semicolon line comments in S-expression input.
-pub fn xav_skip_ws(s: Val, idx: Val, n: Val) -> Val {
+pub fn xav_skip_ws(s: String, idx: i64, n: i64) -> i64 {
     let p = bytes_skip_ws(s, idx);
     if (p >= n) {
         n
@@ -618,7 +713,7 @@ pub fn xav_skip_ws(s: Val, idx: Val, n: Val) -> Val {
 }
 
 /// Translate a backslash-escaped character inside an S-expression string literal.
-pub fn xav_unesc_char(ncc: Val, s: Val, idx1: Val) -> Val {
+pub fn xav_unesc_char(ncc: i64, s: String, idx1: i64) -> String {
     match ncc {
         110 => {
             "\n"
@@ -642,7 +737,7 @@ pub fn xav_unesc_char(ncc: Val, s: Val, idx1: Val) -> Val {
 }
 
 /// Slow-path string literal scanner handling backslash escapes via chunked byte slices.
-pub fn xav_scan_str_esc(s: Val, idx: Val, n: Val, seg_start: Val, acc: Val) -> Val {
+pub fn xav_scan_str_esc(s: String, idx: i64, n: i64, seg_start: i64, acc: XaiStrList) -> Val {
     if (idx >= n) {
         cons(None, "unterminated string literal")
     } else {
@@ -663,7 +758,7 @@ pub fn xav_scan_str_esc(s: Val, idx: Val, n: Val, seg_start: Val, acc: Val) -> V
 }
 
 /// Find the first backslash before a closing quote to choose fast-slice vs escape scanning.
-pub fn xav_find_bs_before(s: Val, idx: Val, end: Val) -> Val {
+pub fn xav_find_bs_before(s: String, idx: i64, end: i64) -> i64 {
     if (idx >= end) {
         -1
     } else if (al_at(s, idx) == 92) {
@@ -674,7 +769,7 @@ pub fn xav_find_bs_before(s: Val, idx: Val, end: Val) -> Val {
 }
 
 /// Scan a double-quoted string literal, slicing directly when no escapes are present.
-pub fn xav_scan_str_fast(s: Val, start: Val, n: Val) -> Val {
+pub fn xav_scan_str_fast(s: String, start: i64, n: i64) -> Val {
     let q = bytes_find_byte(s, start, 34);
     if (q < 0) {
         cons(None, "unterminated string literal")
@@ -689,7 +784,7 @@ pub fn xav_scan_str_fast(s: Val, start: Val, n: Val) -> Val {
 }
 
 /// Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-pub fn xav_scan_fixnum(s: Val, idx: Val, end: Val, acc: Val) -> Val {
+pub fn xav_scan_fixnum(s: String, idx: i64, end: i64, acc: i64) -> Val {
     if (idx >= end) {
         acc
     } else {
@@ -703,7 +798,7 @@ pub fn xav_scan_fixnum(s: Val, idx: Val, end: Val, acc: Val) -> Val {
 }
 
 /// Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-pub fn xav_intern_sym(s: Val, idx: Val, end: Val, symtab: Val) -> Val {
+pub fn xav_intern_sym(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> Val {
     let sl = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let hit = symtab.get(sl);
     if al_truthy(hit) {
@@ -716,7 +811,7 @@ pub fn xav_intern_sym(s: Val, idx: Val, end: Val, symtab: Val) -> Val {
 }
 
 /// Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-pub fn xav_parse_atom_slice(s: Val, idx: Val, end: Val, symtab: Val) -> Val {
+pub fn xav_parse_atom_slice(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> Val {
     let nlen = al_wrap((end - idx));
     let c0 = al_at(s, idx);
     if ((c0 >= 48) && (c0 <= 57)) {
@@ -764,7 +859,7 @@ pub fn xav_parse_atom_slice(s: Val, idx: Val, end: Val, symtab: Val) -> Val {
 }
 
 /// Wrap a parsed S-expression in the pending count of (quote ...) forms.
-pub fn xav_wrap_quotes(val: Val, cnt: Val) -> Val {
+pub fn xav_wrap_quotes(val: Val, cnt: i64) -> Val {
     if (cnt <= 0) {
         val
     } else {
@@ -773,7 +868,7 @@ pub fn xav_wrap_quotes(val: Val, cnt: Val) -> Val {
 }
 
 /// Iterative explicit-stack S-expression parser for dumped IR files without recursion-depth limits.
-pub fn xav_parse_loop(s: Val, idx: Val, n: Val, stk: Val, qstk: Val, symtab: Val) -> Val {
+pub fn xav_parse_loop(s: String, idx: i64, n: i64, stk: Vec<Vec<Val>>, qstk: XaiIntList, symtab: XaiSymCache) -> Val {
     let i = xav_skip_ws(s, idx, n);
     if (i >= n) {
         if (pairp(tail(stk)) || (head(qstk) > 0)) {
@@ -841,7 +936,7 @@ pub fn xav_parse_loop(s: Val, idx: Val, n: Val, stk: Val, qstk: Val, symtab: Val
 }
 
 /// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-pub fn xav_skip_shebang(s: Val, n: Val) -> Val {
+pub fn xav_skip_shebang(s: String, n: i64) -> i64 {
     if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
         let nl = bytes_find_byte(s, 2, 10);
         if (nl < 0) {
@@ -855,13 +950,13 @@ pub fn xav_skip_shebang(s: Val, n: Val) -> Val {
 }
 
 /// Parse an IR dump source string into a list of S-expression forms or an error pair.
-pub fn xav_parse_sexps(src: Val) -> Val {
+pub fn xav_parse_sexps(src: String) -> (bool, Val) {
     let n = src.len();
     xav_parse_loop(src, xav_skip_shebang(src, n), n, vec![None], vec![0], HashMap::new())
 }
 
 /// Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
-pub fn xav_reg_name(r: Val) -> Val {
+pub fn xav_reg_name(r: i64) -> String {
     match r {
         0 => {
             "rax"
@@ -927,7 +1022,7 @@ pub fn xav_lbl_key(lbl: Val) -> Val {
 }
 
 /// Validate that a conditional jump/cmov mnemonic suffix is one of the 14 supported x86-64 codes.
-pub fn xav_valid_cc_p(cc: Val) -> Val {
+pub fn xav_valid_cc_p(cc: Val) -> bool {
     if (!stringp(cc)) {
         None
     } else {
@@ -937,7 +1032,7 @@ pub fn xav_valid_cc_p(cc: Val) -> Val {
 
 /// Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
 /// NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!)
-pub fn xav_trap_label_p(lbl: Val) -> Val {
+pub fn xav_trap_label_p(lbl: Val) -> bool {
     if (!stringp(lbl)) {
         None
     } else {
@@ -945,51 +1040,47 @@ pub fn xav_trap_label_p(lbl: Val) -> Val {
     }
 }
 
-/// Populate a HAMT membership set from a list of runtime symbol names.
-pub fn xav_build_set_loop(xs: Val, m: Val) -> Val {
-    if xs.is_none() {
-        m
-    } else {
-        xav_build_set_loop(tail(xs), map_put(m, head(xs), true))
-    }
+/// Populate a HAMT membership set from a list of keys via checked higher-order fold.
+pub fn xav_build_set_loop<K>(xs: Vec<K>, m: HashMap<K, bool>) -> HashMap<K, bool> {
+    xav_list_fold((|acc, x| {
+    map_put(acc, x, true)
+}), m, xs)
 }
 
-/// Map a list of runtime helper names to a shared register-clobber bitmask.
-pub fn xav_build_mask_map_loop(xs: Val, mask: Val, m: Val) -> Val {
-    if xs.is_none() {
-        m
-    } else {
-        xav_build_mask_map_loop(tail(xs), mask, map_put(m, head(xs), mask))
-    }
+/// Map a list of keys to a shared value via checked higher-order fold.
+pub fn xav_build_mask_map_loop<K, V>(xs: Vec<K>, mask: V, m: HashMap<K, V>) -> HashMap<K, V> {
+    xav_list_fold((|acc, x| {
+    map_put(acc, x, mask)
+}), m, xs)
 }
 
 /// Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
-pub fn xav_rt_strict_noalloc_set() -> Val {
+pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
     xav_build_set_loop(vec!["rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_len", "rt_b_length", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_eq", "rt_b_equal", "rt_equal_bool", "rt_cmp", "rt_cmp_i", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_bytes_skip_ws", "rt_b_bytes_scan_atom", "rt_b_bytes_find_byte", "rt_b_bytes_u32_at", "rt_b_i64_vec_ref", "rt_b_i32_vec_ref", "rt_b_u8_vec_ref", "rt_b_u8_vec_find", "rt_b_u8_vec_sum", "rt_b_nth", "rt_b_assoc", "rt_b_member", "rt_b_map_get_raw", "rt_b_map_has_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_string_eq_at", "rt_b_string_find", "rt_b_slice_eq", "rt_str_range_eq", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_val_to_i64", "rt_rem_slot", "rt_cell_set", "rt_sandbox_tick", "rt_sb_chk_cap"], HashMap::new())
 }
 
 /// Leaf rt_* helpers proven to ONLY write rax(0) (preserve all other GPRs and all XMM0..15)
-pub fn xav_rt_rax_only_set() -> Val {
+pub fn xav_rt_rax_only_set() -> XaiStrSet {
     xav_build_set_loop(vec!["rt_b_car", "rt_b_cdr", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_string_length", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_char_code", "rt_sandbox_tick", "rt_sb_chk_cap"], HashMap::new())
 }
 
 /// rt_* helpers proven to clobber only (rax, rcx, rdx, rsi) and preserve r8..r11 + XMM0..15
 /// (rt_cmp / rt_cmp_i: the O1 branch codegen keeps chained-compare operands in r8..r11 across the call; the integer,
 /// BigInt and dynamic boxed-f64 slow paths touch only rax/rcx/rdx and the f64 wrappers save and restore the rest.)
-pub fn xav_rt_cca_preserve_set() -> Val {
+pub fn xav_rt_cca_preserve_set() -> XaiStrSet {
     xav_build_set_loop(vec!["rt_b_char_code_at", "rt_b_string_ref", "rt_cmp", "rt_cmp_i"], HashMap::new())
 }
 
 /// Audited allowlist of rt_* helpers proven XMM-preserving (xmm_clob == 0 across all returning
 /// paths in src/xa_rt_*.aln). Any rt_* helper NOT listed here or in xav-rt-xmm-partial-map
 /// fails closed and clobbers ALL xmm0..15 (65535)!
-pub fn xav_rt_xmm_preserve_set() -> Val {
+pub fn xav_rt_xmm_preserve_set() -> XaiStrSet {
     xav_build_set_loop(vec!["rt_alloc", "rt_gc", "rt_alloc_cell", "rt_alloc_clo", "rt_cons_slow", "rt_f64_box_slow", "rt_f64_xmm0_to_int", "rt_rem_slot", "rt_cell_set", "rt_val_to_i64", "rt_i64_to_val", "rt_intern_buf", "rt_cstr_to_num", "rt_slice_chk", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_eq", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_cons", "rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_list", "rt_b_append", "rt_b_reverse", "rt_fbip_reverse", "rt_b_nth", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_len", "rt_b_length", "rt_b_elt", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_vec", "rt_b_vec_ref", "rt_b_vec_set", "rt_fbip_vec_set", "rt_b_i64_vec_make", "rt_b_i64_vec_from_list", "rt_b_i64_vec_ref", "rt_b_i64_vec_set", "rt_fbip_i64_vec_set", "rt_b_i64_vec_sum", "rt_b_i32_vec_make", "rt_b_i32_vec_from_list", "rt_b_i32_vec_ref", "rt_b_i32_vec_set", "rt_fbip_i32_vec_set", "rt_b_i32_vec_sum", "rt_b_u8_vec_make", "rt_b_u8_vec_from_list", "rt_b_u8_vec_ref", "rt_b_u8_vec_set", "rt_fbip_u8_vec_set", "rt_b_u8_vec_sum", "rt_b_f64_vec_ref", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_string_append", "rt_str_append2", "rt_b_string_downcase", "rt_b_string_join", "rt_b_string_eq_at", "rt_b_string_find", "rt_str_range_eq", "rt_b_substring", "rt_b_sub", "rt_b_slice", "rt_b_slice_eq", "rt_b_slice_ref", "rt_b_slice_to_string", "rt_b_slice_to_symbol", "rt_str_range_to_str", "rt_str_range_to_sym", "rt_b_string_to_number", "rt_b_number_to_string", "rt_b_string_to_symbol", "rt_b_symbol_to_string", "rt_b_sym", "rt_b_bytes_byte", "rt_b_bytes_concat", "rt_b_bytes_scan_atom", "rt_b_bytes_u32", "rt_b_bytes_u32_at", "rt_b_bytes_u64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at", "rt_b_bytes_patch_u32", "rt_b_bytes_write_file", "rt_b_make_map", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_read_file", "rt_b_read_line", "rt_b_write_file", "rt_b_append_file", "rt_b_write_elf_raw", "rt_b_mmap_file", "rt_b_sys_argv", "rt_b_cli_args", "rt_b_sys_mkdir", "rt_b_sys_readdir", "rt_b_sys_rename", "rt_b_sys_stat", "rt_b_sys_lstat", "rt_b_sys_readlink", "rt_b_sys_getcwd", "rt_b_sys_time_ns", "rt_b_sys_unlink", "rt_b_self", "rt_b_send", "rt_b_make_pid", "rt_b_monitor", "rt_b_node_listen", "rt_b_unix_accept", "rt_b_unix_close", "rt_b_unix_connect", "rt_b_unix_listen", "rt_b_unix_read_line", "rt_b_unix_read_line_bounded", "rt_b_unix_write", "rt_b_unix_write_bounded", "rt_b_proc_spawn", "rt_b_proc_write", "rt_b_proc_read_line", "rt_b_proc_wait"], HashMap::new())
 }
 
 /// Audited partial XMM clobber masks for rt_* helpers that touch a bounded subset of XMM/YMMs
 /// (verified via fixed-point CFG audit of src/xa_rt_*.aln; axpy clobbers xmm0..8 = 511!)
-pub fn xav_rt_xmm_partial_map() -> Val {
+pub fn xav_rt_xmm_partial_map() -> XaiStrIntMap {
     let m0 = HashMap::new();
     let m1 = xav_build_mask_map_loop(vec!["rt_equal_bool", "rt_b_equal", "rt_b_assoc", "rt_b_member", "rt_b_bytes_find_byte", "rt_b_u8_vec_find", "rt_b_map_get", "rt_b_map_get_raw", "rt_b_map_has", "rt_b_map_has_raw", "rt_b_map_put", "rt_b_map_del", "rt_b_map_merge", "rt_b_map_from_pairs", "rt_fbip_map_put", "rt_b_recv", "rt_b_recv_timeout"], 3, m0);
     let m2 = xav_build_mask_map_loop(vec!["rt_b_f64", "rt_b_f64_add", "rt_b_f64_sub", "rt_b_f64_mul", "rt_b_f64_div", "rt_b_f64_sqrt", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt", "rt_b_f64_to_int", "rt_b_f64_to_str", "rt_b_int", "rt_b_f64_vec_add", "rt_b_f64_vec_mul", "rt_b_f64_vec_set", "rt_fbip_f64_vec_set", "rt_b_f64_vec_scale", "rt_b_f64_vec_from_list", "rt_b_print", "rt_b_print_err", "rt_b_at", "rt_b_put", "rt_b_str", "rt_b_format_sexp"], 15, m1);
@@ -1002,12 +1093,12 @@ pub fn xav_rt_xmm_partial_map() -> Val {
 }
 
 /// Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
-pub fn xav_make_rt_tables() -> Val {
+pub fn xav_make_rt_tables() -> Vec<Val> {
     vec![xav_rt_strict_noalloc_set(), xav_rt_rax_only_set(), xav_rt_cca_preserve_set(), xav_rt_xmm_preserve_set(), xav_rt_xmm_partial_map()]
 }
 
 /// Convert a register index 0..15 into its single-bit 16-bit mask.
-pub fn xav_bit(r: Val) -> Val {
+pub fn xav_bit(r: i64) -> i64 {
     al_wrap((1 << (r & 63)))
 }
 
@@ -1021,21 +1112,14 @@ pub fn xav_norm_callee_fn(lbl: Val) -> Val {
 }
 
 /// Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Val, fn_mv_min: Val) -> Val {
+pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap) -> Val {
     let rax_only = nth(1, rt_tbls);
     let cca_set = nth(2, rt_tbls);
     let xmm_pres = nth(3, rt_tbls);
     let xmm_part = nth(4, rt_tbls);
     if (lbl.is_none() || (lbl == "rt_call_clo") || (lbl == "rt_b_apply") || (!(al_truthy(xav_str_starts_with_p(lbl, "rt_"))))) {
         let is_f64abi = (if stringp(lbl) { xav_str_ends_with_p(lbl, "$f64") } else { None });
-        let mvn = (if ((!lbl.is_none()) && (!(al_truthy(xav_str_starts_with_p(lbl, "rt_"))))) { {
-    let hit = fn_mv_min.get(xav_norm_callee_fn(lbl));
-    if hit.is_none() {
-        1
-    } else {
-        hit
-    }
-} } else { 1 });
+        let mvn = (if ((!lbl.is_none()) && (!(al_truthy(xav_str_starts_with_p(lbl, "rt_"))))) { al_map_get_or(fn_mv_min, xav_norm_callee_fn(lbl), 1) } else { 1 });
         let gclr = (if (mvn >= 4) { 263 } else { (if (mvn == 3) { 7 } else { (if (mvn == 2) { 5 } else { 1 }) }) });
         let gset = (4038 & (gclr ^ 65535));
         if al_truthy(is_f64abi) {
@@ -1059,27 +1143,27 @@ pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Val, fn_mv_min: Val) -> Val {
 }
 
 /// Check that an operand is a valid x86-64 GPR/XMM/YMM register index in 0..15.
-pub fn xav_reg_ok_p(x: Val) -> Val {
+pub fn xav_reg_ok_p(x: Val) -> bool {
     (numberp(x) && ((x >= 0) && (x <= 15)))
 }
 
 /// Check that a displacement or immediate fits in a signed 32-bit integer.
-pub fn xav_i32_ok_p(x: Val) -> Val {
+pub fn xav_i32_ok_p(x: Val) -> bool {
     (numberp(x) && ((x >= -2147483648) && (x <= 2147483647)))
 }
 
 /// Check that a 64-bit immediate fits within signed/unsigned 64-bit bounds.
-pub fn xav_i64_ok_p(x: Val) -> Val {
+pub fn xav_i64_ok_p(x: Val) -> bool {
     (numberp(x) && ((x >= -9223372036854775808) && (x <= bigint("18446744073709551615"))))
 }
 
 /// Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
-pub fn xav_lbl_operand_ok_p(x: Val) -> Val {
+pub fn xav_lbl_operand_ok_p(x: Val) -> bool {
     ((stringp(x) && (x.len() > 0)) || numberp(x))
 }
 
 /// Analysis 1: validate opcode range 0..139, arity, register/immediate bounds, SIB rsp-index ban, and label targets.
-pub fn xav_check_inst_bounds(ins: Val, fn_name: Val, idx: Val, local_lbls: Val, fn_entries: Val) -> Val {
+pub fn xav_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": instruction is not a list")
     } else {
@@ -1316,7 +1400,7 @@ pub fn xav_check_inst_bounds(ins: Val, fn_name: Val, idx: Val, local_lbls: Val, 
 }
 
 /// Recognize param-type-guard sublabel "<fn>_tg<digits>"
-pub fn xav_is_tg_sublabel_p(lbl: Val) -> Val {
+pub fn xav_is_tg_sublabel_p(lbl: String) -> bool {
     let pos = string_find(lbl, "_tg", 0);
     if (pos < 0) {
         None
@@ -1328,7 +1412,7 @@ pub fn xav_is_tg_sublabel_p(lbl: Val) -> Val {
 }
 
 /// Top-level function boundary label (keeps ONLY cur-fn's own $u, _body, _ret, and _tgN inside owning fn!)
-pub fn xav_fn_start_label_p(lbl: Val, cur_fn: Val) -> Val {
+pub fn xav_fn_start_label_p(lbl: Val, cur_fn: Val) -> bool {
     if (!stringp(lbl)) {
         None
     } else if ((!cur_fn.is_none()) && ((lbl == concat(cur_fn, "$u")) || (lbl == concat(cur_fn, "_body")) || (lbl == concat(cur_fn, "_ret")) || al_truthy(xav_str_starts_with_p(lbl, concat(cur_fn, "_tg"))))) {
@@ -1339,7 +1423,7 @@ pub fn xav_fn_start_label_p(lbl: Val, cur_fn: Val) -> Val {
 }
 
 /// Collect local label definitions in an instruction stream into a map
-pub fn xav_collect_labels_loop(insts: Val, m: Val) -> Val {
+pub fn xav_collect_labels_loop(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if insts.is_none() {
         m
     } else {
@@ -1354,7 +1438,7 @@ pub fn xav_collect_labels_loop(insts: Val, m: Val) -> Val {
 
 /// Collect ONLY valid callable function entry labels (top-level fn name + optional "$u" entry)
 /// Check whether a function's instruction list defines a specific label key (e.g. its $u entry).
-pub fn xav_fn_has_lbl_loop(insts: Val, key: Val) -> Val {
+pub fn xav_fn_has_lbl_loop(insts: Vec<Val>, key: String) -> bool {
     if insts.is_none() {
         None
     } else {
@@ -1368,7 +1452,7 @@ pub fn xav_fn_has_lbl_loop(insts: Val, key: Val) -> Val {
 }
 
 /// Record every callable function entry label and its optional $u unchecked entry in a lookup map.
-pub fn xav_collect_fn_entries_loop(fns: Val, m: Val) -> Val {
+pub fn xav_collect_fn_entries_loop(fns: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if fns.is_none() {
         m
     } else {
@@ -1383,7 +1467,7 @@ pub fn xav_collect_fn_entries_loop(fns: Val, m: Val) -> Val {
 }
 
 /// Split instruction stream into list of (cons fn-name fn-insts)
-pub fn xav_split_fns_loop(insts: Val, cur_fn: Val, cur_acc: Val, out: Val) -> Val {
+pub fn xav_split_fns_loop(insts: Vec<Val>, cur_fn: Val, cur_acc: Vec<Val>, out: Vec<Val>) -> Vec<Val> {
     if insts.is_none() {
         let out2 = (if cur_fn.is_none() { out } else { cons(cons(cur_fn, reverse(cur_acc)), out) });
         reverse(out2)
@@ -1406,12 +1490,12 @@ pub fn xav_split_fns_loop(insts: Val, cur_fn: Val, cur_acc: Val, out: Val) -> Va
 }
 
 /// Partition a flat IR instruction stream into per-function (name . insts) entries.
-pub fn xav_split_fns(insts: Val) -> Val {
+pub fn xav_split_fns(insts: Vec<Val>) -> Vec<Val> {
     xav_split_fns_loop(insts, None, None, None)
 }
 
 /// Pure alias trampoline: only labels / align + single unconditional jmp to an EXTERNAL fn entry or rt_*
-pub fn xav_alias_target_loop(insts: Val, local_lbls: Val, fn_entries: Val, seen_jmp: Val) -> Val {
+pub fn xav_alias_target_loop(insts: Vec<Val>, local_lbls: XaiStrIntMap, fn_entries: XaiStrSet, seen_jmp: Val) -> Val {
     if insts.is_none() {
         if seen_jmp.is_none() {
             None
@@ -1437,7 +1521,7 @@ pub fn xav_alias_target_loop(insts: Val, local_lbls: Val, fn_entries: Val, seen_
 }
 
 /// Pre-pass for H2: compute guaranteed minimum MV return count (1..4) per function
-pub fn xav_scan_fn_mv_loop(insts: Val, local_lbls: Val, prev2: Val, prev1: Val, min_ret: Val, tail_cals: Val, dead: Val) -> Val {
+pub fn xav_scan_fn_mv_loop(insts: Vec<Val>, local_lbls: XaiStrSet, prev2: Val, prev1: Val, min_ret: i64, tail_cals: XaiStrList, dead: bool) -> (i64, XaiStrList) {
     if insts.is_none() {
         cons(min_ret, tail_cals)
     } else {
@@ -1481,7 +1565,7 @@ pub fn xav_scan_fn_mv_loop(insts: Val, local_lbls: Val, prev2: Val, prev1: Val, 
 }
 
 /// Seed per-function minimum MV return counts and tail-call edges for the H2 MV fixed-point pass.
-pub fn xav_seed_mv_info_loop(fns: Val, info: Val, cur: Val, names: Val) -> Val {
+pub fn xav_seed_mv_info_loop(fns: Vec<Val>, info: HashMap<String, (i64, XaiStrList)>, cur: XaiStrIntMap, names: XaiStrList) -> Vec<Val> {
     if fns.is_none() {
         vec![info, cur, reverse(names)]
     } else {
@@ -1498,19 +1582,18 @@ pub fn xav_seed_mv_info_loop(fns: Val, info: Val, cur: Val, names: Val) -> Val {
 }
 
 /// Lower a function's guaranteed MV return count by the minimum across all of its tail callees.
-pub fn xav_min_tail_mv_loop(tcs: Val, cur: Val, acc: Val) -> Val {
+pub fn xav_min_tail_mv_loop(tcs: XaiStrList, cur: XaiStrIntMap, acc: i64) -> i64 {
     if tcs.is_none() {
         acc
     } else {
-        let h = cur.get(head(tcs));
-        let tv = (if h.is_none() { 1 } else { h });
+        let tv = al_map_get_or(cur, head(tcs), 1);
         let acc2 = (if (tv < acc) { tv } else { acc });
         xav_min_tail_mv_loop(tail(tcs), cur, acc2)
     }
 }
 
 /// Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-pub fn xav_mv_fixpt_pass(names: Val, info: Val, cur: Val, changed: Val) -> Val {
+pub fn xav_mv_fixpt_pass(names: XaiStrList, info: HashMap<String, (i64, XaiStrList)>, cur: XaiStrIntMap, changed: bool) -> Val {
     if names.is_none() {
         (cur, changed)
     } else {
@@ -1527,7 +1610,7 @@ pub fn xav_mv_fixpt_pass(names: Val, info: Val, cur: Val, changed: Val) -> Val {
 }
 
 /// Iterate MV return-count relaxation until fixed point or iteration cap.
-pub fn xav_mv_fixpt_loop(names: Val, info: Val, cur: Val, iters: Val) -> Val {
+pub fn xav_mv_fixpt_loop(names: XaiStrList, info: HashMap<String, (i64, XaiStrList)>, cur: XaiStrIntMap, iters: i64) -> XaiStrIntMap {
     if (iters <= 0) {
         cur
     } else {
@@ -1541,7 +1624,7 @@ pub fn xav_mv_fixpt_loop(names: Val, info: Val, cur: Val, iters: Val) -> Val {
 }
 
 /// Compute each function's statically guaranteed minimum MV return count (1..4) for Analysis 5.
-pub fn xav_compute_fn_mv_min(all_fns: Val) -> Val {
+pub fn xav_compute_fn_mv_min(all_fns: Vec<Val>) -> XaiStrIntMap {
     let seeded = xav_seed_mv_info_loop(all_fns, HashMap::new(), HashMap::new(), None);
     let info = nth(0, seeded);
     let cur0 = nth(1, seeded);
@@ -1551,13 +1634,13 @@ pub fn xav_compute_fn_mv_min(all_fns: Val) -> Val {
 
 /// Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 /// Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
-pub fn xav_is_term_inst_p(ins: Val) -> Val {
+pub fn xav_is_term_inst_p(ins: Vec<Val>) -> bool {
     let op = head(ins);
     (if (op == 5) { true } else { (if (op == 6) { true } else { (if (op == 7) { true } else { (if (op == 8) { true } else { (if (op == 21) { true } else { (if (op == 60) { true } else { (if (op == 9) { xav_trap_label_p(nth(1, ins)) } else { None }) }) }) }) }) }) })
 }
 
 /// Index a function's instructions by offset, mapping labels and marking basic-block leader indices.
-pub fn xav_index_fn_loop(insts: Val, idx: Val, imap: Val, l2i: Val, llist: Val, bstarts: Val) -> Val {
+pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, imap: XaiInstMap, l2i: XaiStrIntMap, llist: Vec<Val>, bstarts: XaiIntSet) -> Vec<Val> {
     if insts.is_none() {
         vec![idx, imap, l2i, reverse(llist), bstarts]
     } else {
@@ -1576,7 +1659,7 @@ pub fn xav_index_fn_loop(insts: Val, idx: Val, imap: Val, l2i: Val, llist: Val, 
 
 /// Build basic blocks from bstarts over 0..n-1
 /// Returns (list nb bmap idx-to-blk) where bmap[b] = (list start end)
-pub fn xav_build_blocks_loop(idx: Val, n: Val, bstarts: Val, cur_start: Val, nb: Val, bmap: Val, i2b: Val) -> Val {
+pub fn xav_build_blocks_loop(idx: i64, n: i64, bstarts: XaiIntSet, cur_start: i64, nb: i64, bmap: XaiIntListMap, i2b: XaiIntIntMap) -> Vec<Val> {
     if (idx >= n) {
         if (cur_start < n) {
             vec![al_wrap((nb + 1)), map_put(bmap, nb, vec![cur_start, n]), map_put(i2b, cur_start, nb)]
@@ -1591,7 +1674,7 @@ pub fn xav_build_blocks_loop(idx: Val, n: Val, bstarts: Val, cur_start: Val, nb:
 }
 
 /// Map every label key in l2i to its block id
-pub fn xav_map_lbls_to_blks(ks: Val, l2i: Val, i2b: Val, out: Val) -> Val {
+pub fn xav_map_lbls_to_blks(ks: XaiStrList, l2i: XaiStrIntMap, i2b: XaiIntIntMap, out: XaiStrIntMap) -> XaiStrIntMap {
     if ks.is_none() {
         out
     } else {
@@ -1605,7 +1688,7 @@ pub fn xav_map_lbls_to_blks(ks: Val, l2i: Val, i2b: Val, out: Val) -> Val {
 /// Check if jmp-r at last-idx is a case jump-table dispatch:
 /// Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)
 /// Returns jump-table label string or nil
-pub fn xav_jtbl_label_at(imap: Val, start_idx: Val, last_idx: Val, dst_reg: Val) -> Val {
+pub fn xav_jtbl_label_at(imap: XaiInstMap, start_idx: i64, last_idx: i64, dst_reg: i64) -> Val {
     if (al_wrap((last_idx - start_idx)) < 2) {
         None
     } else {
@@ -1620,7 +1703,7 @@ pub fn xav_jtbl_label_at(imap: Val, start_idx: Val, last_idx: Val, dst_reg: Val)
 }
 
 /// Given tlbl = "<pfx>.Lctbl_<tid>", collect all local block IDs matching "<pfx>.Lcta_<tid>_" or "<pfx>.Lctd_<tid>"
-pub fn xav_collect_jtbl_succs_loop(llist: Val, arm_pfx: Val, def_lbl: Val, l2b: Val, acc: Val) -> Val {
+pub fn xav_collect_jtbl_succs_loop(llist: Vec<Val>, arm_pfx: String, def_lbl: String, l2b: XaiStrIntMap, acc: XaiIntList) -> XaiIntList {
     if llist.is_none() {
         acc
     } else {
@@ -1635,7 +1718,7 @@ pub fn xav_collect_jtbl_succs_loop(llist: Val, arm_pfx: Val, def_lbl: Val, l2b: 
 }
 
 /// Resolve a case jump-table label (.Lctbl_<tid>) to all matching local arm (.Lcta_) and default (.Lctd_) blocks.
-pub fn xav_jtbl_succs(tlbl: Val, llist: Val, l2b: Val) -> Val {
+pub fn xav_jtbl_succs(tlbl: String, llist: Vec<Val>, l2b: XaiStrIntMap) -> XaiIntList {
     let pos = string_find(tlbl, ".Lctbl_", 0);
     let pfx = (&tlbl[0..pos] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let tid = (&tlbl[al_wrap((pos + 7))..tlbl.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
@@ -1646,7 +1729,7 @@ pub fn xav_jtbl_succs(tlbl: Val, llist: Val, l2b: Val) -> Val {
 
 /// Compute successors of block b: (values succs is-jtbl-p fall-err)
 /// Rejects any reachable fallthrough off the end of a function (b == nb - 1)!
-pub fn xav_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, fn_name: Val) -> Val {
+pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
     let br = bmap.get(b);
     let s = nth(0, br);
     let e = nth(1, br);
@@ -1699,44 +1782,44 @@ pub fn xav_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: V
 }
 
 /// Pack the 9 components of the unified CFG abstract state into a fixed-layout list.
-pub fn xav_mk_st(rsp: Val, nslots: Val, flags: Val, r12c: Val, r12b: Val, vk: Val, rslots: Val, gcl: Val, xcl: Val, nfx: Val) -> Val {
+pub fn xav_mk_st(rsp: i64, nslots: i64, flags: i64, r12c: i64, r12b: i64, vk: i64, rslots: XaiRslotsMap, gcl: i64, xcl: i64, nfx: i64) -> Vec<Val> {
     vec![rsp, nslots, flags, r12c, r12b, vk, rslots, gcl, xcl, nfx]
 }
 
 /// Initial reg-vkind: all 16 GPRs start tagged (1 = 0b01 -> 0x55555555 = 1431655765)
-pub fn xav_entry_state() -> Val {
+pub fn xav_entry_state() -> Vec<Val> {
     xav_mk_st(0, 0, 0, 4096, 0, 1431655765, HashMap::new(), 0, 0, 0)
 }
 
 /// Test whether a bit is set in the abstract state's frame/provenance flags word.
-pub fn xav_flag_p(flags: Val, bit: Val) -> Val {
+pub fn xav_flag_p(flags: i64, bit: i64) -> bool {
     (!((flags & bit) == 0))
 }
 
 /// Set a bit in the abstract state's frame/provenance flags word.
-pub fn xav_flag_set(flags: Val, bit: Val) -> Val {
+pub fn xav_flag_set(flags: i64, bit: i64) -> i64 {
     (flags | bit)
 }
 
 /// Clear bit(s) in the 13-bit frame/provenance flags word.
-pub fn xav_flag_clr(flags: Val, bit: Val) -> Val {
+pub fn xav_flag_clr(flags: i64, bit: i64) -> i64 {
     (flags & (bit ^ 8191))
 }
 
 /// Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
-pub fn xav_vk_get(vk: Val, r: Val) -> Val {
+pub fn xav_vk_get(vk: i64, r: i64) -> i64 {
     ((vk >> (al_wrap((r << 1)) & 63)) & 3)
 }
 
 /// Update a single GPR's 2-bit value-kind tag inside the packed 32-bit value-kind word.
-pub fn xav_vk_set(vk: Val, r: Val, v: Val) -> Val {
+pub fn xav_vk_set(vk: i64, r: i64, v: i64) -> i64 {
     let sh = al_wrap((r << 1));
     let clr = ((al_wrap((3 << (sh & 63))) ^ 4294967295) & 4294967295);
     ((vk & clr) | al_wrap(((v & 3) << (sh & 63))))
 }
 
 /// Lattice total order: tagged(1) < any(3) < uninit(0) < raw(2)
-pub fn xav_vk_rank(v: Val) -> Val {
+pub fn xav_vk_rank(v: i64) -> i64 {
     match v {
         1 => {
             0
@@ -1754,7 +1837,7 @@ pub fn xav_vk_rank(v: Val) -> Val {
 }
 
 /// Join two single-register value kinds using the conservative safety lattice (tagged < any < uninit < raw).
-pub fn xav_vk_join1(a: Val, b: Val) -> Val {
+pub fn xav_vk_join1(a: i64, b: i64) -> i64 {
     if (a == b) {
         a
     } else if (xav_vk_rank(a) >= xav_vk_rank(b)) {
@@ -1765,7 +1848,7 @@ pub fn xav_vk_join1(a: Val, b: Val) -> Val {
 }
 
 /// Pointwise-join packed 2-bit value kinds across all 16 GPRs at a CFG merge.
-pub fn xav_vk_join_loop(v1: Val, v2: Val, r: Val, acc: Val) -> Val {
+pub fn xav_vk_join_loop(v1: i64, v2: i64, r: i64, acc: i64) -> i64 {
     if (r >= 16) {
         acc
     } else {
@@ -1777,7 +1860,7 @@ pub fn xav_vk_join_loop(v1: Val, v2: Val, r: Val, acc: Val) -> Val {
 }
 
 /// Join two packed 16-GPR value-kind words, short-circuiting when equal.
-pub fn xav_vk_join(v1: Val, v2: Val) -> Val {
+pub fn xav_vk_join(v1: i64, v2: i64) -> i64 {
     if (v1 == v2) {
         v1
     } else {
@@ -1786,14 +1869,14 @@ pub fn xav_vk_join(v1: Val, v2: Val) -> Val {
 }
 
 /// Test exact equality of two CFG abstract states to detect worklist fixed-point convergence.
-pub fn xav_state_eq_p(s1: Val, s2: Val) -> Val {
+pub fn xav_state_eq_p(s1: Vec<Val>, s2: Vec<Val>) -> bool {
     (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(7, s1) == nth(7, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { xav_rslots_eq_p(nth(6, s1), nth(6, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Merge two abstract states at a CFG join point.
 /// Structural frame bits (0..5, 9 = 575) and nslots MUST match EXACTLY across incoming edges!
 /// Returns (values ok-p merged-or-err)
-pub fn xav_state_merge(old: Val, new: Val, fn_name: Val, blk: Val) -> Val {
+pub fn xav_state_merge(old: Vec<Val>, new: Vec<Val>, fn_name: String, blk: i64) -> Val {
     let rsp1 = nth(0, old);
     let rsp2 = nth(0, new);
     let ns1 = nth(1, old);
@@ -1984,7 +2067,7 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
 }
 
 /// Find first set bit index in 16-bit mask (for diagnostic reporting)
-pub fn xav_first_bit_loop(mask: Val, i: Val) -> Val {
+pub fn xav_first_bit_loop(mask: i64, i: i64) -> i64 {
     if (i >= 16) {
         -1
     } else if (!((mask & al_wrap((1 << (i & 63)))) == 0)) {
@@ -1995,17 +2078,17 @@ pub fn xav_first_bit_loop(mask: Val, i: Val) -> Val {
 }
 
 /// Check whether [rbp + off] is inside the GC-scanned local slot window [-8*(nslots+1), -40]
-pub fn xav_is_gc_slot_p(framed: Val, nslots: Val, off: Val) -> Val {
+pub fn xav_is_gc_slot_p(framed: bool, nslots: i64, off: i64) -> bool {
     (if al_truthy(framed) { ((nslots > 3) && ((off <= -40) && (off >= al_wrap((-8 * al_wrap((nslots + 1))))))) } else { None })
 }
 
 /// Floor-align signed byte offset to 8-byte slot boundary via two's-complement bitmask
-pub fn xav_align_down_8(x: Val) -> Val {
+pub fn xav_align_down_8(x: i64) -> i64 {
     (x & -8)
 }
 
 /// Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
-pub fn xav_taint_gc_loop(slot: Val, end_slot: Val, rslots: Val) -> Val {
+pub fn xav_taint_gc_loop(slot: i64, end_slot: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     if (slot > end_slot) {
         rslots
     } else {
@@ -2014,7 +2097,7 @@ pub fn xav_taint_gc_loop(slot: Val, end_slot: Val, rslots: Val) -> Val {
 }
 
 /// Clamp a stack write byte span to the GC-root window and taint every overlapped 8-byte GC slot.
-pub fn xav_taint_gc_range(lo: Val, hi: Val, gc_lo: Val, rslots: Val) -> Val {
+pub fn xav_taint_gc_range(lo: i64, hi: i64, gc_lo: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     let alo = (if (lo > gc_lo) { lo } else { gc_lo });
     let ahi = (if (hi < -32) { hi } else { -32 });
     if (alo >= ahi) {
@@ -2188,7 +2271,7 @@ pub fn xav_check_reg_writes(ins: Val, wmask: Val, rsp: Val, framed: Val, rbp_sav
 }
 
 /// Downgrade any 'alloc stack markers to plain raw (t) across GC-capable calls (GC may move nursery!)
-pub fn xav_rslots_clear_alloc_loop(ks: Val, src: Val, dst: Val) -> Val {
+pub fn xav_rslots_clear_alloc_loop(ks: XaiIntList, src: XaiRslotsMap, dst: XaiRslotsMap) -> XaiRslotsMap {
     if ks.is_none() {
         dst
     } else {
@@ -2198,7 +2281,7 @@ pub fn xav_rslots_clear_alloc_loop(ks: Val, src: Val, dst: Val) -> Val {
 }
 
 /// Invalidate nursery-pointer 'alloc stack slot markers across GC-capable calls.
-pub fn xav_rslots_clear_alloc(rslots: Val) -> Val {
+pub fn xav_rslots_clear_alloc(rslots: XaiRslotsMap) -> XaiRslotsMap {
     if (rslots.len() == 0) {
         rslots
     } else {
@@ -2208,7 +2291,7 @@ pub fn xav_rslots_clear_alloc(rslots: Val) -> Val {
 
 /// Check whether rslots contains any raw/uninit tainted offset inside GC-root window [-8*(nslots+1), -40]
 /// ('nfx marks known non-fixnum tagged values like nil/ptrs, which are valid GC roots!)
-pub fn xav_rslots_has_gc_loop(ks: Val, rslots: Val, framed: Val, nslots: Val) -> Val {
+pub fn xav_rslots_has_gc_loop(ks: XaiIntList, rslots: XaiRslotsMap, framed: bool, nslots: i64) -> bool {
     if ks.is_none() {
         None
     } else if ((!(al_eq(rslots.get(head(ks)), sym("nfx")))) && al_truthy(xav_is_gc_slot_p(framed, nslots, head(ks)))) {
@@ -2219,7 +2302,7 @@ pub fn xav_rslots_has_gc_loop(ks: Val, rslots: Val, framed: Val, nslots: Val) ->
 }
 
 /// Return true if any tainted raw/uninit slot currently lies within the active GC-root window.
-pub fn xav_rslots_has_gc_p(rslots: Val, framed: Val, nslots: Val) -> Val {
+pub fn xav_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, nslots: i64) -> bool {
     if ((!al_truthy(framed)) || (nslots <= 3) || (rslots.len() == 0)) {
         None
     } else {
@@ -2229,7 +2312,7 @@ pub fn xav_rslots_has_gc_p(rslots: Val, framed: Val, nslots: Val) -> Val {
 
 /// Static .rodata object labels that may be tagged immediately after (15 dst lbl) via (11 dst tag).
 /// Excludes all defined .text code labels (code-lbls) and xfn_* / xfn:* prefixes so raw code pointers cannot be laundered!
-pub fn xav_static_data_tag_p(lbl: Val, tag: Val, code_lbls: Val) -> Val {
+pub fn xav_static_data_tag_p(lbl: Val, tag: i64, code_lbls: XaiStrSet) -> bool {
     if ((!stringp(lbl)) || ((!code_lbls.is_none()) && code_lbls.contains_key(xav_lbl_key(lbl))) || al_truthy(xav_str_starts_with_p(lbl, "xfn_")) || al_truthy(xav_str_starts_with_p(lbl, "xfn:")) || al_truthy(xav_str_contains_p(lbl, "_xfn_")) || al_truthy(xav_str_contains_p(lbl, "_xfn:"))) {
         None
     } else {
@@ -2263,7 +2346,7 @@ pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
 /// Update reg-vkind, raw-slots, and non-fixnum mask (nfx) for a non-call instruction.
 /// raw (2) is STICKY through arithmetic/bitwise/shift/lea/mul ops so raw cannot be laundered to any (3)!
 /// Non-fixnum tagged values (nil=7, heap/static pointers) are tracked in nfx so tag-forging ALU ops yield raw (2)!
-pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val, rsp: Val, framed: Val, nslots: Val, vk: Val, rslots: Val, r10_alloc: Val, nfx: Val, code_lbls: Val) -> Val {
+pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, rsp: i64, framed: bool, nslots: i64, vk: i64, rslots: XaiRslotsMap, r10_alloc: bool, nfx: i64, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
     let gc_lo = al_wrap((-8 * al_wrap((nslots + 1))));
     match op {
@@ -2505,7 +2588,7 @@ pub fn xav_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val, rs
 }
 
 /// Detect mv-let guarded cmovge: r10-mv-cnt set AND exact (10 10 K) immediately before (76 "ge" dst src)
-pub fn xav_is_mv_guarded_cmov_p(prev_ins: Val, ins: Val, flags: Val) -> Val {
+pub fn xav_is_mv_guarded_cmov_p(prev_ins: Val, ins: Vec<Val>, flags: i64) -> bool {
     (if al_truthy(xav_flag_p(flags, 1024)) { (if (!prev_ins.is_none()) { (if (head(prev_ins) == 10) { (if (nth(1, prev_ins) == 10) { (if (head(ins) == 76) { (if (nth(1, ins) == "ge") { {
     let k = nth(2, prev_ins);
     let src = nth(3, ins);
@@ -2515,7 +2598,7 @@ pub fn xav_is_mv_guarded_cmov_p(prev_ins: Val, ins: Val, flags: Val) -> Val {
 
 /// Step a single instruction on abstract state st.
 /// Returns (values ok-p next-st err-msg)
-pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val, st: Val, fn_name: Val, idx: Val, is_jtbl_last: Val, l2b: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val) -> Val {
+pub fn xav_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, st: Vec<Val>, fn_name: String, idx: i64, is_jtbl_last: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
     let rsp = nth(0, st);
     let nslots = nth(1, st);
@@ -2763,7 +2846,7 @@ pub fn xav_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val, st: V
 
 /// Execute all instructions in block b from start..end-1, collecting any catch-handler edges from lea-rip (15)
 /// Returns (values ok-p out-st catch-edges err-msg)
-pub fn xav_exec_block_loop(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, is_jtbl: Val, l2b: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val, catch_edges: Val, prev_ins: Val, prev_vk: Val, prev_nfx: Val) -> Val {
+pub fn xav_exec_block_loop(idx: i64, end: i64, imap: XaiInstMap, st: Vec<Val>, fn_name: String, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_nfx: i64) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else {
@@ -2787,7 +2870,7 @@ pub fn xav_exec_block_loop(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val,
 
 /// Propagate state into a list of (blk . st) targets
 /// Returns (values ok-p new-in-states new-wl err-msg)
-pub fn xav_propagate_edges(edges: Val, in_states: Val, wl: Val, fn_name: Val) -> Val {
+pub fn xav_propagate_edges(edges: XaiEdgeList, in_states: XaiStateMap, wl: XaiIntList, fn_name: String) -> Val {
     if edges.is_none() {
         (true, in_states, wl, None)
     } else {
@@ -2815,7 +2898,7 @@ pub fn xav_propagate_edges(edges: Val, in_states: Val, wl: Val, fn_name: Val) ->
 ///   (13 r 7) (5 "ne" slow) -> proves r is fixnum on fallthrough!
 ///   (1 tmp r1) (25 tmp r2) (13 tmp 7) (5 "ne" slow) -> proves both r1 and r2 are fixnums on fallthrough!
 /// Returns 16-bit mask of regs proven fixnum on fallthrough (0 if none).
-pub fn xav_legacy_fallthrough_fx_mask(imap: Val, s: Val, e: Val, l2b: Val, fall_blk: Val) -> Val {
+pub fn xav_legacy_fallthrough_fx_mask(imap: XaiInstMap, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> i64 {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
         0
@@ -2848,7 +2931,8 @@ pub fn xav_legacy_fallthrough_fx_mask(imap: Val, s: Val, e: Val, l2b: Val, fall_
     }
 }
 
-pub fn xav_pair_succs_fx(succs: Val, st: Val, fall_blk: Val, fx_clr: Val, acc: Val) -> Val {
+/// Pair CFG successors with the outgoing state, clearing proven-fixnum `nfx` bits along the fallthrough edge.
+pub fn xav_pair_succs_fx(succs: XaiIntList, st: Vec<Val>, fall_blk: i64, fx_clr: i64, acc: XaiEdgeList) -> XaiEdgeList {
     if succs.is_none() {
         acc
     } else {
@@ -2860,7 +2944,7 @@ pub fn xav_pair_succs_fx(succs: Val, st: Val, fall_blk: Val, fx_clr: Val, acc: V
 
 /// Worklist fixed-point loop over CFG blocks
 /// Returns (values ok-p in-states fn-is-noalloc err-msg)
-pub fn xav_cfg_worklist(wl: Val, in_states: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, fn_name: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val, fn_noalloc: Val) -> Val {
+pub fn xav_cfg_worklist(wl: XaiIntList, in_states: XaiStateMap, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, fn_noalloc: bool) -> Val {
     if wl.is_none() {
         (true, in_states, fn_noalloc, None)
     } else {
@@ -2895,7 +2979,7 @@ pub fn xav_cfg_worklist(wl: Val, in_states: Val, nb: Val, bmap: Val, imap: Val, 
 /// Extract function metadata for Analysis 4c (noalloc call-graph soundness):
 /// is-noalloc is derived DIRECTLY from CFG state (fn-noalloc), never pattern-matched!
 /// Returns (list is-noalloc is-framed has-inline-alloc has-indirect callees)
-pub fn xav_scan_fn_summary_loop(idx: Val, n: Val, imap: Val, l2b: Val, bstarts: Val, is_noalloc: Val, is_framed: Val, has_alloc: Val, has_ind: Val, callees: Val) -> Val {
+pub fn xav_scan_fn_summary_loop(idx: i64, n: i64, imap: XaiInstMap, l2b: XaiStrIntMap, bstarts: XaiIntSet, is_noalloc: bool, is_framed: bool, has_alloc: bool, has_ind: bool, callees: XaiStrList) -> Vec<Val> {
     if (idx >= n) {
         vec![is_noalloc, is_framed, has_alloc, has_ind, callees]
     } else {
@@ -2928,7 +3012,7 @@ pub fn xav_scan_fn_summary_loop(idx: Val, n: Val, imap: Val, l2b: Val, bstarts: 
 }
 
 /// Run Analysis 1 on every instruction of a function
-pub fn xav_check_fn_bounds_loop(idx: Val, n: Val, imap: Val, fn_name: Val, l2i: Val, fn_entries: Val) -> Val {
+pub fn xav_check_fn_bounds_loop(idx: i64, n: i64, imap: XaiInstMap, fn_name: String, l2i: XaiStrIntMap, fn_entries: XaiStrSet) -> Val {
     if (idx >= n) {
         None
     } else {
@@ -2943,7 +3027,7 @@ pub fn xav_check_fn_bounds_loop(idx: Val, n: Val, imap: Val, fn_name: Val, l2i: 
 
 /// Verify a single function (Analyses 1, 2, 3, 4a/4b, 5) and return summary for 4c
 /// Returns (values ok-p summary-or-err inst-count)
-pub fn xav_verify_fn(fn_name: Val, insts: Val, fn_entries: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val) -> Val {
+pub fn xav_verify_fn(fn_name: String, insts: Vec<Val>, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet) -> Val {
     let idxed = xav_index_fn_loop(insts, 0, HashMap::new(), HashMap::new(), None, HashMap::new());
     let n = nth(0, idxed);
     let imap = nth(1, idxed);
@@ -2965,11 +3049,10 @@ pub fn xav_verify_fn(fn_name: Val, insts: Val, fn_entries: Val, rt_tbls: Val, fn
             let l2b = xav_map_lbls_to_blks(map_keys(l2i), l2i, i2b, HashMap::new());
             let est = xav_entry_state();
             let u_key = xav_lbl_key(concat(fn_name, "$u"));
-            let has_u = l2b.contains_key(u_key);
-            let u_blk = (if al_truthy(has_u) { l2b.get(u_key) } else { -1 });
+            let u_blk = al_map_get_or(l2b, u_key, -1);
             let in0 = map_put(HashMap::new(), 0, est);
-            let in1 = (if (al_truthy(has_u) && (!(u_blk == 0))) { map_put(in0, u_blk, est) } else { in0 });
-            let wl0 = (if (al_truthy(has_u) && (!(u_blk == 0))) { vec![0, u_blk] } else { vec![0] });
+            let in1 = (if (u_blk > 0) { map_put(in0, u_blk, est) } else { in0 });
+            let wl0 = (if (u_blk > 0) { vec![0, u_blk] } else { vec![0] });
             let (ok, _in_final, fn_noalloc, err) = xav_cfg_worklist(wl0, in1, nb, bmap, imap, llist, l2b, fn_name, rt_tbls, fn_mv_min, code_lbls, None);
             if ok.is_none() {
                 (None, err, n)
@@ -2983,7 +3066,7 @@ pub fn xav_verify_fn(fn_name: Val, insts: Val, fn_entries: Val, rt_tbls: Val, fn
 
 /// BFS from a noalloc root function checking that no reachable callee allocates
 /// (sound rule: ONLY allow strictly non-allocating rt_* or provably idx==0 rt_b_vec_ref_idx0!)
-pub fn xav_noalloc_bfs(root: Val, wl: Val, vis: Val, summaries: Val, strict_noalloc: Val) -> Val {
+pub fn xav_noalloc_bfs(root: String, wl: XaiStrList, vis: XaiStrSet, summaries: HashMap<String, Vec<Val>>, strict_noalloc: XaiStrSet) -> Val {
     if wl.is_none() {
         None
     } else {
@@ -3024,7 +3107,7 @@ pub fn xav_noalloc_bfs(root: Val, wl: Val, vis: Val, summaries: Val, strict_noal
 }
 
 /// Analysis 4c driver: verify every noalloc and $f64-ABI function never transitively allocates.
-pub fn xav_check_all_noalloc_loop(fn_names: Val, summaries: Val, strict_noalloc: Val) -> Val {
+pub fn xav_check_all_noalloc_loop(fn_names: XaiStrList, summaries: HashMap<String, Vec<Val>>, strict_noalloc: XaiStrSet) -> Val {
     if fn_names.is_none() {
         None
     } else {
@@ -3044,7 +3127,7 @@ pub fn xav_check_all_noalloc_loop(fn_names: Val, summaries: Val, strict_noalloc:
 }
 
 /// Run intraprocedural Analyses 1..5 over every function in a module and accumulate call-graph summaries.
-pub fn xav_verify_fn_list_loop(fns: Val, fn_entries: Val, rt_tbls: Val, fn_mv_min: Val, code_lbls: Val, summaries: Val, fn_names: Val, tot_insts: Val) -> Val {
+pub fn xav_verify_fn_list_loop(fns: Vec<Val>, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap, code_lbls: XaiStrSet, summaries: HashMap<String, Vec<Val>>, fn_names: XaiStrList, tot_insts: i64) -> Val {
     if fns.is_none() {
         (true, summaries, reverse(fn_names), tot_insts, None)
     } else {
@@ -3098,7 +3181,7 @@ pub fn xav_verify_ir_forms(forms: Val) -> Val {
 
 /// Read, parse, and verify a dumped IR S-expression file.
 // !caps: !fs-ro
-pub fn xav_verify_ir_file(ir_path: Val) -> Val {
+pub fn xav_verify_ir_file(ir_path: String) -> Val {
     if (!al_truthy(xav_file_exists_p(ir_path))) {
         (None, concat("IR file not found: ", ir_path), 0, 0)
     } else {
@@ -3113,7 +3196,7 @@ pub fn xav_verify_ir_file(ir_path: Val) -> Val {
 
 /// Invoke the compiler to dump -O1 or -O2 IR for a .aln source file and verify the resulting dump.
 // !caps: (!fs-ro !exec)
-pub fn xav_verify_lisp_opt(comp: Val, lisp_path: Val, td: Val, tag: Val, o2_p: Val) -> Val {
+pub fn xav_verify_lisp_opt(comp: String, lisp_path: String, td: String, tag: String, o2_p: bool) -> Val {
     let ir_path = xav_path_join(td, concat(tag, ".ir"));
     let fn_name = (if al_truthy(o2_p) { "xa-dump-ir-sexp-o2-to" } else { "xa-dump-ir-sexp-to" });
     let (ok_d, msg_d) = xav_run_cmd(vec![comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ir_path], concat("dump-ir ", tag));
@@ -3126,7 +3209,7 @@ pub fn xav_verify_lisp_opt(comp: Val, lisp_path: Val, td: Val, tag: Val, o2_p: V
 
 /// Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
 /// Escape quotes, backslashes, and newlines when serializing IR string operands.
-pub fn xav_esc_str_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xav_esc_str_loop(s: String, i: i64, n: i64, acc: XaiStrList) -> String {
     if (i >= n) {
         bytes_concat(cons("\"", reverse(cons("\"", acc))))
     } else {
@@ -3144,7 +3227,7 @@ pub fn xav_esc_str_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Format a single IR operand atom as S-expression text.
-pub fn xav_fmt_atom(x: Val) -> Val {
+pub fn xav_fmt_atom(x: Val) -> String {
     if stringp(x) {
         xav_esc_str_loop(x, 0, x.len(), None)
     } else if numberp(x) {
@@ -3159,7 +3242,7 @@ pub fn xav_fmt_atom(x: Val) -> Val {
 }
 
 /// Format one raw IR instruction list as a parenthesized S-expression line.
-pub fn xav_fmt_inst_args(xs: Val, acc: Val) -> Val {
+pub fn xav_fmt_inst_args(xs: Vec<Val>, acc: XaiStrList) -> String {
     if xs.is_none() {
         bytes_concat(cons("(", reverse(cons(")\n", acc))))
     } else {
@@ -3169,7 +3252,7 @@ pub fn xav_fmt_inst_args(xs: Val, acc: Val) -> Val {
 }
 
 /// Serialize a list of raw IR instructions into S-expression text for encoder testing.
-pub fn xav_fmt_ir_loop(insts: Val, acc: Val) -> Val {
+pub fn xav_fmt_ir_loop(insts: Vec<Val>, acc: XaiStrList) -> String {
     if insts.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -3179,7 +3262,7 @@ pub fn xav_fmt_ir_loop(insts: Val, acc: Val) -> Val {
 
 /// Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
 /// Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
-pub fn xav_gen_mov_rm_mr_disps(base: Val, disps: Val, acc: Val) -> Val {
+pub fn xav_gen_mov_rm_mr_disps(base: i64, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if disps.is_none() {
         acc
     } else {
@@ -3195,7 +3278,7 @@ pub fn xav_gen_mov_rm_mr_disps(base: Val, disps: Val, acc: Val) -> Val {
 }
 
 /// Sweep mov/lea memory encodings across all tricky base registers (rsp/rbp/r12/r13) and displacements.
-pub fn xav_gen_mov_mem_bases(bases: Val, disps: Val, acc: Val) -> Val {
+pub fn xav_gen_mov_mem_bases(bases: XaiIntList, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if bases.is_none() {
         acc
     } else {
@@ -3204,7 +3287,7 @@ pub fn xav_gen_mov_mem_bases(bases: Val, disps: Val, acc: Val) -> Val {
 }
 
 /// Generate mov-ri encoding tests across registers and 8/32/64-bit signed/unsigned immediate classes.
-pub fn xav_gen_mov_ri_imms(regs: Val, imms: Val, acc: Val) -> Val {
+pub fn xav_gen_mov_ri_imms(regs: XaiIntList, imms: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if regs.is_none() {
         acc
     } else {
@@ -3213,7 +3296,7 @@ pub fn xav_gen_mov_ri_imms(regs: Val, imms: Val, acc: Val) -> Val {
 }
 
 /// Emit mov-ri test instructions for one destination register over all immediate values.
-pub fn xav_gen_mov_ri_for_reg(r: Val, imms: Val, acc: Val) -> Val {
+pub fn xav_gen_mov_ri_for_reg(r: i64, imms: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if imms.is_none() {
         acc
     } else {
@@ -3222,7 +3305,7 @@ pub fn xav_gen_mov_ri_for_reg(r: Val, imms: Val, acc: Val) -> Val {
 }
 
 /// Emit conditional jump instructions (short or near) across all 14 x86-64 condition codes.
-pub fn xav_gen_jcc_all(op: Val, ccs: Val, lbl: Val, acc: Val) -> Val {
+pub fn xav_gen_jcc_all(op: i64, ccs: XaiStrList, lbl: String, acc: Vec<Val>) -> Vec<Val> {
     if ccs.is_none() {
         acc
     } else {
@@ -3231,7 +3314,7 @@ pub fn xav_gen_jcc_all(op: Val, ccs: Val, lbl: Val, acc: Val) -> Val {
 }
 
 /// Emit low- and high-register cmovcc instructions across all 14 condition codes.
-pub fn xav_gen_cmov_all(ccs: Val, acc: Val) -> Val {
+pub fn xav_gen_cmov_all(ccs: XaiStrList, acc: Vec<Val>) -> Vec<Val> {
     if ccs.is_none() {
         acc
     } else {
@@ -3244,7 +3327,7 @@ pub fn xav_gen_cmov_all(ccs: Val, acc: Val) -> Val {
 }
 
 /// Emit 1/4/8-byte SIB indexed load and store tests for one base register across valid index registers.
-pub fn xav_gen_sib_for_base(base: Val, idxs: Val, acc: Val) -> Val {
+pub fn xav_gen_sib_for_base(base: i64, idxs: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if idxs.is_none() {
         acc
     } else {
@@ -3267,7 +3350,7 @@ pub fn xav_gen_sib_for_base(base: Val, idxs: Val, acc: Val) -> Val {
 }
 
 /// Sweep all SIB indexed load/store opcodes (40..45) across tricky bases and non-rsp indices.
-pub fn xav_gen_sib_all(bases: Val, idxs: Val, acc: Val) -> Val {
+pub fn xav_gen_sib_all(bases: XaiIntList, idxs: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if bases.is_none() {
         acc
     } else {
@@ -3276,7 +3359,7 @@ pub fn xav_gen_sib_all(bases: Val, idxs: Val, acc: Val) -> Val {
 }
 
 /// Generate register-immediate ALU/shift encoder tests across opcodes, registers, and immediates.
-pub fn xav_gen_aluri_ops(ops: Val, regs: Val, imms: Val, acc: Val) -> Val {
+pub fn xav_gen_aluri_ops(ops: XaiIntList, regs: XaiIntList, imms: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if ops.is_none() {
         acc
     } else {
@@ -3285,7 +3368,7 @@ pub fn xav_gen_aluri_ops(ops: Val, regs: Val, imms: Val, acc: Val) -> Val {
 }
 
 /// Emit register-immediate tests for one ALU opcode across a list of target registers.
-pub fn xav_gen_aluri_regs(op: Val, regs: Val, imms: Val, acc: Val) -> Val {
+pub fn xav_gen_aluri_regs(op: i64, regs: XaiIntList, imms: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if regs.is_none() {
         acc
     } else {
@@ -3294,7 +3377,7 @@ pub fn xav_gen_aluri_regs(op: Val, regs: Val, imms: Val, acc: Val) -> Val {
 }
 
 /// Emit register-immediate tests for one opcode/register pair over all immediate classes.
-pub fn xav_gen_aluri_imms(op: Val, r: Val, imms: Val, acc: Val) -> Val {
+pub fn xav_gen_aluri_imms(op: i64, r: i64, imms: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if imms.is_none() {
         acc
     } else {
@@ -3303,7 +3386,7 @@ pub fn xav_gen_aluri_imms(op: Val, r: Val, imms: Val, acc: Val) -> Val {
 }
 
 /// Generate register-register encoder tests across a list of opcodes and register pairs.
-pub fn xav_gen_rr_ops(ops: Val, pairs: Val, acc: Val) -> Val {
+pub fn xav_gen_rr_ops(ops: XaiIntList, pairs: XaiIntPairList, acc: Vec<Val>) -> Vec<Val> {
     if ops.is_none() {
         acc
     } else {
@@ -3312,7 +3395,7 @@ pub fn xav_gen_rr_ops(ops: Val, pairs: Val, acc: Val) -> Val {
 }
 
 /// Emit one register-register opcode across low/high REX-boundary register pairs.
-pub fn xav_gen_rr_pairs(op: Val, pairs: Val, acc: Val) -> Val {
+pub fn xav_gen_rr_pairs(op: i64, pairs: XaiIntPairList, acc: Vec<Val>) -> Vec<Val> {
     if pairs.is_none() {
         acc
     } else {
@@ -3322,7 +3405,7 @@ pub fn xav_gen_rr_pairs(op: Val, pairs: Val, acc: Val) -> Val {
 }
 
 /// Generate SSE2/AVX2/32-bit memory-operand encoder tests across registers, bases, and displacements.
-pub fn xav_gen_sse_mem(op: Val, xregs: Val, bases: Val, disps: Val, acc: Val) -> Val {
+pub fn xav_gen_sse_mem(op: i64, xregs: XaiIntList, bases: XaiIntList, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if xregs.is_none() {
         acc
     } else {
@@ -3331,7 +3414,7 @@ pub fn xav_gen_sse_mem(op: Val, xregs: Val, bases: Val, disps: Val, acc: Val) ->
 }
 
 /// Sweep one SSE/AVX memory opcode for a fixed vector/GPR register across tricky base registers.
-pub fn xav_gen_sse_mem_bases(op: Val, xr: Val, bases: Val, disps: Val, acc: Val) -> Val {
+pub fn xav_gen_sse_mem_bases(op: i64, xr: i64, bases: XaiIntList, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if bases.is_none() {
         acc
     } else {
@@ -3340,7 +3423,7 @@ pub fn xav_gen_sse_mem_bases(op: Val, xr: Val, bases: Val, disps: Val, acc: Val)
 }
 
 /// Emit load or store memory-operand test instructions across displacements for one reg/base pair.
-pub fn xav_gen_sse_mem_disps(op: Val, xr: Val, base: Val, disps: Val, acc: Val) -> Val {
+pub fn xav_gen_sse_mem_disps(op: i64, xr: i64, base: i64, disps: XaiIntList, acc: Vec<Val>) -> Vec<Val> {
     if disps.is_none() {
         acc
     } else {
@@ -3351,7 +3434,7 @@ pub fn xav_gen_sse_mem_disps(op: Val, xr: Val, base: Val, disps: Val, acc: Val) 
 }
 
 /// Emit k 1-byte push-rax instructions to step alignment offset before testing align16 padding.
-pub fn xav_push_rax_n(k: Val, acc: Val) -> Val {
+pub fn xav_push_rax_n(k: i64, acc: Vec<Val>) -> Vec<Val> {
     if (k <= 0) {
         acc
     } else {
@@ -3360,7 +3443,7 @@ pub fn xav_push_rax_n(k: Val, acc: Val) -> Val {
 }
 
 /// Loop over alignment shifts 1..15 to cover every multi-byte NOP length emitted by align16.
-pub fn xav_gen_align16_shifts_loop(k: Val, acc: Val) -> Val {
+pub fn xav_gen_align16_shifts_loop(k: i64, acc: Vec<Val>) -> Vec<Val> {
     if (k > 15) {
         acc
     } else {
@@ -3372,14 +3455,14 @@ pub fn xav_gen_align16_shifts_loop(k: Val, acc: Val) -> Val {
 }
 
 /// Exercise all 15 16-byte alignment residues (testing all 7 NOP lengths 1..7 in xa-push-nops-raw!)
-pub fn xav_gen_align16_shifts(acc: Val) -> Val {
+pub fn xav_gen_align16_shifts(acc: Vec<Val>) -> Vec<Val> {
     xav_gen_align16_shifts_loop(1, cons(vec![51], acc))
 }
 
 /// Cross product helpers for the R5 opcodes 140..150 and indexed-with-displacement forms:
 /// (xav-gen-cross op (list vals1 vals2 ...) acc) conses (op v1 v2 ...) for every combination.
 /// Extend every accumulated operand prefix tuple with each candidate value for Cartesian test generation.
-pub fn xav_cross_ext(prefixes: Val, vals: Val, acc: Val) -> Val {
+pub fn xav_cross_ext(prefixes: Vec<Vec<Val>>, vals: Vec<Val>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if prefixes.is_none() {
         acc
     } else {
@@ -3388,7 +3471,7 @@ pub fn xav_cross_ext(prefixes: Val, vals: Val, acc: Val) -> Val {
 }
 
 /// Append each value in a domain list onto a single operand prefix tuple.
-pub fn xav_cross_ext_vals(p: Val, vals: Val, acc: Val) -> Val {
+pub fn xav_cross_ext_vals(p: Vec<Val>, vals: Vec<Val>, acc: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
     if vals.is_none() {
         acc
     } else {
@@ -3397,7 +3480,7 @@ pub fn xav_cross_ext_vals(p: Val, vals: Val, acc: Val) -> Val {
 }
 
 /// Build the full Cartesian product of operand value lists for exhaustive encoder matrix tests.
-pub fn xav_cross_loop(prefixes: Val, lists: Val) -> Val {
+pub fn xav_cross_loop(prefixes: Vec<Vec<Val>>, lists: Vec<Val>) -> Vec<Vec<Val>> {
     if lists.is_none() {
         prefixes
     } else {
@@ -3406,7 +3489,7 @@ pub fn xav_cross_loop(prefixes: Val, lists: Val) -> Val {
 }
 
 /// Prepend an opcode onto each generated operand tuple and push onto the IR accumulator.
-pub fn xav_cross_emit(op: Val, tuples: Val, acc: Val) -> Val {
+pub fn xav_cross_emit(op: i64, tuples: Vec<Vec<Val>>, acc: Vec<Val>) -> Vec<Val> {
     if tuples.is_none() {
         acc
     } else {
@@ -3415,12 +3498,12 @@ pub fn xav_cross_emit(op: Val, tuples: Val, acc: Val) -> Val {
 }
 
 /// Emit instructions for the Cartesian product of operand lists under one opcode.
-pub fn xav_gen_cross(op: Val, lists: Val, acc: Val) -> Val {
+pub fn xav_gen_cross(op: i64, lists: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     xav_cross_emit(op, xav_cross_loop(vec![None], lists), acc)
 }
 
 /// Generate exhaustive encoder tests for R5 opcodes (140..145, 148, 150) and 5-operand displaced SIB ops.
-pub fn xav_gen_r5_ops(ccs: Val, a0: Val) -> Val {
+pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let regs16 = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let dst = vec![0, 15];
     let tb = vec![0, 3, 4, 5, 8, 12, 13, 15];
@@ -3451,7 +3534,7 @@ pub fn xav_gen_r5_ops(ccs: Val, a0: Val) -> Val {
 
 /// Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
 /// plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
-pub fn xav_build_enc_code_ir() -> Val {
+pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let ccs = vec!["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"];
     let tricky_bases = vec![0, 3, 4, 5, 8, 12, 13, 15];
     let tricky_idxs = vec![0, 1, 5, 12, 13, 15];
@@ -3543,12 +3626,13 @@ pub fn xav_build_enc_code_ir() -> Val {
 }
 
 /// Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
-pub fn xav_build_enc_all114_ir() -> Val {
-    xav_append_fast(xav_build_enc_code_ir(), vec![vec![50], vec![46, 123456789], vec![47, "_start"], vec![48, "hello_alien"], vec![49, 13], vec![50], vec![51]])
+pub fn xav_build_enc_all114_ir() -> Vec<Val> {
+    let tail_2: Vec<Val> = vec![vec![50], vec![46, 123456789], vec![47, "_start"], vec![48, "hello_alien"], vec![49, 13], vec![50], vec![51]];
+    xav_append_fast(xav_build_enc_code_ir(), tail_2)
 }
 
 /// Collapse runs of spaces and tabs into single spaces for deterministic objdump comparison.
-pub fn xav_collapse_ws_loop(s: Val, i: Val, n: Val, prev_sp: Val, acc: Val) -> Val {
+pub fn xav_collapse_ws_loop(s: String, i: i64, n: i64, prev_sp: bool, acc: XaiStrList) -> String {
     if (i >= n) {
         bytes_concat(reverse(acc))
     } else {
@@ -3566,13 +3650,13 @@ pub fn xav_collapse_ws_loop(s: Val, i: Val, n: Val, prev_sp: Val, acc: Val) -> V
 }
 
 /// Trim and normalize internal horizontal whitespace in a disassembled instruction line.
-pub fn xav_collapse_ws(s: Val) -> Val {
+pub fn xav_collapse_ws(s: String) -> String {
     let t1 = xav_trim(s);
     xav_collapse_ws_loop(t1, 0, t1.len(), None, None)
 }
 
 /// Truncate a disassembly line at the first occurrence of a delimiter byte (e.g. '#' or '<').
-pub fn xav_strip_from_char(s: Val, ch_byte: Val) -> Val {
+pub fn xav_strip_from_char(s: String, ch_byte: i64) -> String {
     let p = bytes_find_byte(s, 0, ch_byte);
     if (p < 0) {
         s
@@ -3582,7 +3666,7 @@ pub fn xav_strip_from_char(s: Val, ch_byte: Val) -> Val {
 }
 
 /// Extract the resolved hex target address from an objdump '# <hex>' RIP-relative comment.
-pub fn xav_extract_comment_addr(raw: Val) -> Val {
+pub fn xav_extract_comment_addr(raw: String) -> Val {
     let h = bytes_find_byte(raw, 0, 35);
     if (h < 0) {
         None
@@ -3595,7 +3679,7 @@ pub fn xav_extract_comment_addr(raw: Val) -> Val {
 }
 
 /// Strip objdump comments, symbol tags, extra whitespace, and redundant bare 'rex ' prefixes.
-pub fn xav_pre_clean_disasm(raw: Val) -> Val {
+pub fn xav_pre_clean_disasm(raw: String) -> String {
     let s0 = xav_strip_from_char(raw, 35);
     let s1 = xav_strip_from_char(s0, 60);
     let s2 = xav_collapse_ws(s1);
@@ -3607,7 +3691,7 @@ pub fn xav_pre_clean_disasm(raw: Val) -> Val {
 }
 
 /// Replace [rip+...] / [rip-...] with exact resolved target index TGT#<idx> or offset OFF#<off>!
-pub fn xav_norm_rip_expr(s: Val, rip_tgt: Val, a2i: Val, base_addr: Val) -> Val {
+pub fn xav_norm_rip_expr(s: String, rip_tgt: Val, a2i: XaiIntIntMap, base_addr: Val) -> Val {
     let p0 = string_find(s, "[rip+", 0);
     let p = (if (p0 >= 0) { p0 } else { string_find(s, "[rip-", 0) });
     if (p < 0) {
@@ -3626,7 +3710,7 @@ pub fn xav_norm_rip_expr(s: Val, rip_tgt: Val, a2i: Val, base_addr: Val) -> Val 
 }
 
 /// Canonicalize 32-bit GPR names to 64-bit names when comparing zero-extending mov-u32 encodings.
-pub fn xav_reg32_to_64(r: Val) -> Val {
+pub fn xav_reg32_to_64(r: String) -> String {
     if (r == "eax") {
         "rax"
     } else if (r == "ecx") {
@@ -3665,7 +3749,7 @@ pub fn xav_reg32_to_64(r: Val) -> Val {
 }
 
 /// Canonicalize 8-bit GPR names to 64-bit names when comparing short test-imm7 encodings.
-pub fn xav_reg8_to_64(r: Val) -> Val {
+pub fn xav_reg8_to_64(r: String) -> String {
     if (r == "al") {
         "rax"
     } else if (r == "cl") {
@@ -3704,17 +3788,17 @@ pub fn xav_reg8_to_64(r: Val) -> Val {
 }
 
 /// Return true if a disassembled mnemonic is an x86-64 direct jump, call, or conditional branch.
-pub fn xav_is_branch_mnem_p(m: Val) -> Val {
+pub fn xav_is_branch_mnem_p(m: String) -> bool {
     ((m == "jmp") || ((m == "call") || ((m == "je") || ((m == "jne") || ((m == "jl") || ((m == "jle") || ((m == "jg") || ((m == "jge") || ((m == "jb") || ((m == "jbe") || ((m == "ja") || ((m == "jae") || ((m == "jo") || ((m == "jno") || ((m == "js") || (m == "jns"))))))))))))))))
 }
 
 /// Tight NOP filter: match ONLY genuine NOP encodings (never arbitrary "data16 ..." instructions!)
-pub fn xav_is_nop_line_p(s: Val) -> Val {
+pub fn xav_is_nop_line_p(s: String) -> bool {
     (if (s == "nop") { true } else { al_or(xav_str_starts_with_p(s, "nop "), || al_or(xav_str_starts_with_p(s, "cs nop"), || al_or(xav_str_starts_with_p(s, "data16 cs nop"), || al_or(xav_str_starts_with_p(s, "data16 nop"), || ((s == "data16 xchg ax,ax") || (s == "xchg ax,ax")))))) })
 }
 
 /// Canonicalize one objdump Intel-syntax instruction, resolving exact branch and RIP targets to indices.
-pub fn xav_norm_disasm_insn(raw: Val, a2i: Val, base_addr: Val) -> Val {
+pub fn xav_norm_disasm_insn(raw: String, a2i: XaiIntIntMap, base_addr: Val) -> Val {
     let rip_tgt = xav_extract_comment_addr(raw);
     let s3 = xav_pre_clean_disasm(raw);
     let s4 = (if al_truthy(xav_str_starts_with_p(s3, "movabs ")) { concat("mov ", (&s3[7..s3.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { s3 });
@@ -3767,7 +3851,7 @@ pub fn xav_norm_disasm_insn(raw: Val, a2i: Val, base_addr: Val) -> Val {
 }
 
 /// Pass 1: collect (addr . body) for non-NOP insns, build addr->next-real-idx map, reject "(bad)"!
-pub fn xav_parse_objdump_p1(lines: Val, cur_idx: Val, base_addr: Val, a2i: Val, acc: Val) -> Val {
+pub fn xav_parse_objdump_p1(lines: XaiStrList, cur_idx: i64, base_addr: Val, a2i: XaiIntIntMap, acc: Vec<(i64, String)>) -> Val {
     if lines.is_none() {
         (true, reverse(acc), a2i, base_addr, None)
     } else {
@@ -3803,7 +3887,7 @@ pub fn xav_parse_objdump_p1(lines: Val, cur_idx: Val, base_addr: Val, a2i: Val, 
 }
 
 /// Pass 2: normalize every instruction resolving exact branch & RIP target indices!
-pub fn xav_parse_objdump_p2(raw_list: Val, a2i: Val, base_addr: Val, acc: Val) -> Val {
+pub fn xav_parse_objdump_p2(raw_list: Vec<(i64, String)>, a2i: XaiIntIntMap, base_addr: Val, acc: XaiStrList) -> Val {
     if raw_list.is_none() {
         (true, reverse(acc), None)
     } else {
@@ -3819,7 +3903,7 @@ pub fn xav_parse_objdump_p2(raw_list: Val, a2i: Val, base_addr: Val, acc: Val) -
 
 /// Parse objdump output into normalized instruction list with exact branch/RIP target verification!
 /// Returns (values ok-p norm-insts err-msg)
-pub fn xav_parse_objdump(lines: Val) -> Val {
+pub fn xav_parse_objdump(lines: XaiStrList) -> Val {
     let (ok1, raw_list, a2i, base_addr, err1) = xav_parse_objdump_p1(lines, 0, None, HashMap::new(), None);
     if ok1.is_none() {
         (None, None, err1)
@@ -3829,7 +3913,7 @@ pub fn xav_parse_objdump(lines: Val) -> Val {
 }
 
 /// Compare normalized direct-ELF64 and GNU-as disassembly streams 1-to-1 and report the first divergence.
-pub fn xav_cmp_disasm_loop(xs: Val, ys: Val, idx: Val) -> Val {
+pub fn xav_cmp_disasm_loop(xs: XaiStrList, ys: XaiStrList, idx: i64) -> Val {
     if (xs.is_none() && ys.is_none()) {
         (true, idx, None)
     } else if (xs.is_none() || ys.is_none()) {
@@ -3843,7 +3927,7 @@ pub fn xav_cmp_disasm_loop(xs: Val, ys: Val, idx: Val) -> Val {
 
 /// Disassemble an ELF64 binary (handles sectionless Alien ELF64 via PT_LOAD[0] p_filesz!)
 // !caps: (!fs-ro !exec)
-pub fn xav_disasm_elf(objdump: Val, elf_path: Val) -> Val {
+pub fn xav_disasm_elf(objdump: String, elf_path: String) -> Val {
     xav_bind_ok(xav_fail3, (ok1(out1)(xav_run_cmd(vec![objdump, "-d", "-M", "intel", "--no-show-raw-insn", elf_path], "objdump ELF"), out1))((pok1(ins1, err1))(xav_parse_objdump(xav_split_lines(out1)))), (if (!ins1.is_none()) { (true, ins1, None) } else { {
     let raw = read_file(elf_path);
     let rlen = raw.len();
@@ -3864,7 +3948,7 @@ pub fn xav_disasm_elf(objdump: Val, elf_path: Val) -> Val {
 /// Returns (values ok-p summary-msg)
 /// Fallback encoder gate when objdump is unavailable: verify exact instruction size predictions via xa-check-enc-sizes.
 // !caps: (!io !fs !exec)
-pub fn xav_run_check_sizes_only(comp: Val, td: Val) -> Val {
+pub fn xav_run_check_sizes_only(comp: String, td: String) -> Val {
     let p_all = xav_path_join(td, "enc_all114.ir");
     print("[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found");
     write_file(p_all, xav_fmt_ir_loop(xav_build_enc_all114_ir(), None));
@@ -3883,7 +3967,7 @@ pub fn xav_run_check_sizes_only(comp: Val, td: Val) -> Val {
 
 /// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 // !caps: (!io !fs !exec)
-pub fn xav_run_check_encoder(comp: Val, td: Val) -> Val {
+pub fn xav_run_check_encoder(comp: String, td: String) -> Val {
     let objdump = xav_resolve_tool("objdump");
     let gas = xav_resolve_tool("as");
     if objdump.is_none() {
@@ -3916,35 +4000,43 @@ pub fn xav_negative_tests() -> Val {
     vec![xav_neg_case("neg-stack-unbalanced", None, vec![0, "xfn_neg1"], vec![10, 7, 0], vec![5, "e", ".L1"], vec![18, 0], vec![0, ".L1"], vec![21]), xav_neg_case("neg-stack-ret-non0", None, vec![0, "xfn_neg2"], vec![18, 0], vec![21]), xav_neg_case("neg-leaf-clobber-rbx", None, vec![0, "xfn_neg3"], vec![4, 3, 8], vec![21]), xav_neg_case("neg-framed-missing-r14-restore", None, vec![0, "xfn_neg4"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 14, 16], vec![2, 15, 5, -32], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-float-in-gc-slot", None, "xfn_neg5", 4, vec![20, 7], vec![92, 0, 7], vec![96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", None, "xfn_neg6", 4, vec![20, 7], vec![92, 0, 7], vec![93, 0, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", None, "xfn_neg6b", 4, vec![20, 7], vec![135, 0, 7, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", None, "xfn_neg6c", 4, vec![20, 7], vec![4, 0, 8], vec![137, 0, 3], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", None, "xfn_neg6d", 4, vec![20, 7], vec![4, 0, 8], vec![138, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", None, "xfn_neg6e", 4, vec![20, 7], vec![4, 0, 8], vec![3, 5, -40, 0], vec![136, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg8"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 9, 8], vec![9, "xfn_foo"], vec![23, 0, 9], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-caller-saved-xmm12-clobber", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg9"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![92, 12, 7], vec![9, "xfn_foo"], vec![92, 0, 0], vec![86, 0, 12], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-sib-idx-rsp", None, vec![0, "xfn_neg10"], vec![44, 0, 3, 4], vec![21]), xav_neg_framed("neg-write-retaddr", None, "xfn_neg11", 3, vec![4, 0, 0], vec![3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", None, "xfn_neg12", 3, vec![9, "rt_sandbox_tick"], vec![4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", None, vec![0, "xfn_neg13"], vec![4, 5, 8], vec![21]), xav_neg_case("neg-c2-unsaved-rbx-restore", None, vec![0, "xfn_neg14"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 0], vec![18, 14], vec![18, 15], vec![4, 3, 16], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c2-push-before-rbp", None, vec![0, "xfn_neg15"], vec![18, 0], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c3-pre-prodone-retaddr", None, vec![0, "xfn_neg16"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![4, 0, 0], vec![3, 5, 8, 0], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-c3-sib-retaddr", None, "xfn_neg17", 3, vec![4, 1, 1], vec![4, 0, 0], vec![45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", None, "xfn_neg18", 3, vec![4, 0, 0], vec![3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", None, "xfn_neg19", 3, vec![12, 4, 8], vec![113, 0, 0, 0], vec![107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", None, "xfn_neg20", 100, vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", None, "xfn_neg21", 4, vec![92, 0, 7], vec![93, 0, 0], vec![18, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", None, "xfn_neg22", 4, vec![20, 7], vec![92, 0, 7], vec![93, 0, 0], vec![11, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, vec![0, "xfn_neg23"], vec![18, 5], vec![1, 5, 4], vec![4, 0, 0], vec![20, 0], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-c6-fallthrough-eof", None, vec![0, "xfn_neg24"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", None, vec![0, "xfn_victim"], vec![4, 0, 8], vec![21], vec![0, ".Lsecret"], vec![4, 13, 0], vec![21], vec![0, "xfn_neg25"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![9, ".Lsecret"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-h1-axpy-xmm8", None, "xfn_neg26", 3, vec![92, 8, 7], vec![9, "rt_b_f64_vec_axpy"], vec![92, 0, 0], vec![86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", None, vec![0, "xfn_foo"], vec![4, 0, 8], vec![21], vec![0, "xfn_neg27"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![4, 2, 16], vec![9, "xfn_foo"], vec![23, 0, 2], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-h3-r12-rewind", None, vec![0, "xfn_neg28"], vec![12, 12, 65536], vec![21]), xav_neg_framed("neg-h3-r12-stale-gc", None, "xfn_neg29", 3, vec![1, 3, 12], vec![11, 3, 16], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", None, vec![0, "xfn_neg30"], vec![12, 4, 8], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![11, 4, 8], vec![21]), xav_neg_case("neg-f1-f64-at-call", true, vec![0, "xfn_neg31$f64"], vec![12, 4, 8], vec![9, "rt_b_at"], vec![11, 4, 8], vec![21]), xav_neg_framed("neg-f2-rt-at-xmm0", None, "xfn_neg32", 3, vec![92, 0, 7], vec![9, "rt_b_at"], vec![86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", None, "xfn_neg33", 4, vec![20, 7], vec![4, 0, 5], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", None, "xfn_neg34", 4, vec![20, 7], vec![36, 3, 1], vec![18, 3], vec![19, 3], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", None, "xfn_neg35", 4, vec![20, 7], vec![4, 0, 24], vec![53], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", None, vec![0, "xfn_neg36"], vec![4, 0, 8], vec![21], vec![0, "rt_evil"], vec![4, 13, 0], vec![21]), xav_neg_case("neg-f4-empty-jtbl-spoof", None, vec![0, "xfn_neg37"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![15, 10, "xfn_other.Lctbl_0"], vec![44, 0, 10, 1], vec![60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", None, "xfn_neg38", 4, vec![20, 7], vec![36, 10, 3], vec![14, 3, 10, 1], vec![9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", None, "xfn_neg39", 4, vec![20, 7], vec![4, 0, 13], vec![4, 1, 5], vec![36, 0, 3], vec![37, 0, 1], vec![3, 5, -40, 0], vec![9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", None, "xfn_neg40", 3, vec![92, 0, 7], vec![9, "rt_b_map_keys"], vec![86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", None, vec![0, "xfn_clobber_r15_via_push"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![11, 4, 8], vec![4, 0, 7992], vec![18, 0], vec![4, 15, 0], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-r5-8-nslots-smash", None, vec![0, "xfn_smash_nslots"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![11, 4, 40], vec![20, 999999], vec![12, 4, 24], vec![20, 7], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-r5-8-pop-protected", None, "xfn_pop_prot", 3, vec![19, 0], vec![18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", None, "xfn_corrupt_gc_ptr", 4, vec![20, 7], vec![4, 0, 0], vec![11, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", None, vec![0, "xfn_other"], vec![4, 0, 0], vec![21], vec![0, "xfn_codeptr_gc"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![15, 0, "xfn_other"], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", None, vec![0, "xfn_other2"], vec![4, 0, 0], vec![21], vec![0, "xfn_codeptr_add4_gc"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![15, 0, "xfn_other2"], vec![11, 0, 4], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", None, "xfn_lea_rm_forge", 4, vec![20, 7], vec![4, 0, 0], vec![14, 0, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", None, vec![0, "xfn_rev_h1a"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![11, 4, 8], vec![4, 0, 0], vec![18, 0], vec![19, 5], vec![21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", None, vec![0, "xfn_rev_h1b"], vec![18, 5], vec![19, 0], vec![18, 0], vec![19, 5], vec![21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", None, vec![0, "xfn_rev_h2a"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![20, 1], vec![18, 14], vec![18, 15], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", None, vec![0, "xfn_rev_h2b"], vec![18, 5], vec![1, 5, 4], vec![20, 3], vec![18, 3], vec![18, 0], vec![18, 15], vec![2, 15, 5, -32], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", None, "xfn_rev_h3a", 4, vec![20, 7], vec![4, 0, 7], vec![31, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", None, "xfn_rev_h3b", 4, vec![20, 7], vec![4, 0, 8], vec![62, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", None, "xfn_rev_h3c", 4, vec![20, 7], vec![4, 0, 7], vec![61, 0], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", None, "xfn_rev_h3d", 4, vec![20, 7], vec![4, 0, 8], vec![4, 1, 7], vec![24, 0, 1], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", None, vec![0, "xstr_fake_code"], vec![4, 0, 0], vec![21], vec![0, "xfn_rev_m2a"], vec![18, 5], vec![1, 5, 4], vec![20, 4], vec![18, 3], vec![18, 14], vec![18, 15], vec![20, 7], vec![15, 0, "xstr_fake_code"], vec![11, 0, 2], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 15, 5, -32], vec![2, 14, 5, -24], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", None, "xfn_rev_m2b", 4, vec![20, 7], vec![0, "xstr_local_code"], vec![15, 0, "xstr_local_code"], vec![11, 0, 2], vec![3, 5, -40, 0], vec![4, 7, 8], vec![4, 6, 7], vec![9, "rt_b_cons"])]
 }
 
-/// Execute every negative fault-injection case and fail if any malformed IR is accepted.
+/// Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 // !caps: !io
-pub fn xav_run_neg_tests_loop(tests: Val, cnt: Val, verbose: Val) -> Val {
+pub fn xav_run_neg_cases(tests: XaiNegCaseList, cnt: i64, verbose: Val, fail_pfx: String, check_fn: XaiNegChecker) -> Val {
     if tests.is_none() {
         (true, cnt, None)
     } else {
         let tc = head(tests);
         let tname = head(tc);
-        let forms = tail(tc);
-        let (ok, msg, _nf, _ni) = xav_verify_ir_forms(forms);
-        if al_truthy(ok) {
-            (None, cnt, concat("negative test FAILED to reject: ", tname))
+        let res = check_fn(tail(tc));
+        if al_truthy(head(res)) {
+            (None, cnt, concat(fail_pfx, tname))
         } else {
             if al_truthy(verbose) {
-                print(concat("  [OK-REJECT] ", tname, " -> ", msg));
+                print(concat("  [OK-REJECT] ", tname, " -> ", tail(res)));
             }
-            xav_run_neg_tests_loop(tail(tests), al_wrap((cnt + 1)), verbose)
+            xav_run_neg_cases(tail(tests), al_wrap((cnt + 1)), verbose, fail_pfx, check_fn)
         }
     }
 }
 
+/// Run all legacy IR negative fault-injection tests via the shared checked negative-case runner.
+// !caps: !io
+pub fn xav_run_neg_tests_loop(tests: XaiNegCaseList, cnt: i64, verbose: Val) -> Val {
+    xav_run_neg_cases(tests, cnt, verbose, "negative test FAILED to reject: ", (|forms| {
+    let (ok, msg, _nf, _ni) = xav_verify_ir_forms(forms);
+    cons(ok, msg)
+}))
+}
+
 /// Return the 4 real Alien programs verified at both -O1 and -O2 during --self-test.
-pub fn xav_self_test_targets() -> Val {
+pub fn xav_self_test_targets() -> XaiStrPairList {
     vec![cons("verif_targets", "bench/verify/verif_targets.aln"), cons("mini_alien", "bench/mini_alien.aln"), cons("xa_fuzz", "tools/xa_fuzz.aln"), cons("xa_stdlib", "src/xa_stdlib.aln")]
 }
 
 /// Dump and verify -O1 and -O2 live IR for each positive self-test target program.
 // !caps: (!io !fs-ro !exec)
-pub fn xav_run_pos_targets_loop(targets: Val, comp: Val, td: Val, tot_fns: Val, tot_insts: Val, verbose: Val) -> Val {
+pub fn xav_run_pos_targets_loop(targets: XaiStrPairList, comp: String, td: String, tot_fns: i64, tot_insts: i64, verbose: Val) -> Val {
     if targets.is_none() {
         (true, tot_fns, tot_insts, None)
     } else {
@@ -3977,7 +4069,7 @@ pub fn xav_run_pos_targets_loop(targets: Val, comp: Val, td: Val, tot_fns: Val, 
 
 /// Regression check ensuring rt_cmp_i register-preservation paths verify cleanly at -O1 and -O2.
 // !caps: (!io !fs !exec)
-pub fn xav_run_cmp_i_reg(comp: Val, td: Val) -> Val {
+pub fn xav_run_cmp_i_reg(comp: String, td: String) -> Val {
     let lp = concat(td, "/reg_cmp_i.aln");
     let _w = write_file(lp, concat("(def leaf-le (a b) (<= a b))\n", "(def leaf-ge (a b) (>= a b))\n", "(def- f64-branch-priv ((x f64) a b) -> f64 (if (<= a b) x (f64+ x (f64 1))))\n", "(def f64-branch ((x f64) a b) -> f64 (f64-branch-priv x a b))\n"));
     let (ok1, m1, nf1, ni1) = xav_verify_lisp_opt(comp, lp, td, "reg_cmp_i_o1", None);
@@ -4005,12 +4097,12 @@ pub fn xav_air_id(x: Val) -> Val {
 }
 
 /// Recognized AIR block terminators
-pub fn xav_air_term_op_p(op: Val) -> Val {
+pub fn xav_air_term_op_p(op: Val) -> bool {
     (stringp(op) && ((op == "jump") || ((op == "br") || ((op == "switch") || ((op == "ret") || ((op == "tailcall") || ((op == "tailcall.u") || ((op == "tailcall.clo") || ((op == "tailcall.rt") || ((op == "h.catch-ret") || ((op == "trap") || (op == "unreachable"))))))))))))
 }
 
 /// Tail clauses emitted at end of instructions / terminators by xa-air-print-mod
-pub fn xav_air_tail_clause_p(x: Val) -> Val {
+pub fn xav_air_tail_clause_p(x: Val) -> bool {
     (if pairp(x) { {
     let h = xav_air_id(head(x));
     ((!h.is_none()) && ((h == "facts") || ((h == "src") || ((h == "ord") || ((h == "reuse") || ((h == "cap") || ((h == "eff") || ((h == "attr") || (h == "attrs")))))))))
@@ -4018,7 +4110,7 @@ pub fn xav_air_tail_clause_p(x: Val) -> Val {
 }
 
 /// Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
-pub fn xav_air_split_clauses_loop(xs: Val, args: Val, cls: Val) -> Val {
+pub fn xav_air_split_clauses_loop(xs: Vec<Val>, args: Vec<Val>, cls: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
     if xs.is_none() {
         cons(reverse(args), reverse(cls))
     } else {
@@ -4032,7 +4124,7 @@ pub fn xav_air_split_clauses_loop(xs: Val, args: Val, cls: Val) -> Val {
 }
 
 /// Check whether clause list contains (attr key val) or bare key inside (attrs ...)
-pub fn xav_air_clauses_has_attr_p(cls: Val, key: Val) -> Val {
+pub fn xav_air_clauses_has_attr_p(cls: Vec<Val>, key: String) -> bool {
     if cls.is_none() {
         None
     } else {
@@ -4057,7 +4149,7 @@ pub fn xav_air_clauses_has_attr_p(cls: Val, key: Val) -> Val {
 }
 
 /// Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
-pub fn xav_air_list_has_id_p(xs: Val, key: Val) -> Val {
+pub fn xav_air_list_has_id_p(xs: Vec<Val>, key: String) -> bool {
     if xs.is_none() {
         None
     } else if (xav_air_id(head(xs)) == key) {
@@ -4074,7 +4166,7 @@ pub fn xav_air_list_has_id_p(xs: Val, key: Val) -> Val {
 }
 
 /// Extract effect names from function attrs list ((effects ...) ...)
-pub fn xav_air_fn_has_alloc_eff_p(attrs: Val) -> Val {
+pub fn xav_air_fn_has_alloc_eff_p(attrs: Vec<Val>) -> bool {
     if attrs.is_none() {
         None
     } else {
@@ -4089,7 +4181,7 @@ pub fn xav_air_fn_has_alloc_eff_p(attrs: Val) -> Val {
 }
 
 /// Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
-pub fn xav_air_type_str(ty: Val) -> Val {
+pub fn xav_air_type_str(ty: Val) -> String {
     if symbolp(ty) {
         ty.to_string()
     } else if stringp(ty) {
@@ -4102,7 +4194,7 @@ pub fn xav_air_type_str(ty: Val) -> Val {
 }
 
 /// Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
-pub fn xav_air_parse_params_loop(ps: Val, acc: Val) -> Val {
+pub fn xav_air_parse_params_loop(ps: Vec<Val>, acc: XaiStrPairList) -> Val {
     if ps.is_none() {
         (true, reverse(acc), None)
     } else {
@@ -4194,7 +4286,7 @@ pub fn xav_air_parse_blk_ref(x: Val) -> Val {
 }
 
 /// Extract all SSA variable names (strings) referenced by a single AIR operand
-pub fn xav_air_opnd_vars(x: Val, acc: Val) -> Val {
+pub fn xav_air_opnd_vars(x: Val, acc: XaiStrList) -> XaiStrList {
     if (x.is_none() || al_eq(x, true) || numberp(x) || stringp(x)) {
         acc
     } else if symbolp(x) {
@@ -4224,7 +4316,7 @@ pub fn xav_air_opnd_vars(x: Val, acc: Val) -> Val {
 }
 
 /// Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
-pub fn xav_air_opnds_vars_loop(xs: Val, acc: Val) -> Val {
+pub fn xav_air_opnds_vars_loop(xs: Vec<Val>, acc: XaiStrList) -> XaiStrList {
     if xs.is_none() {
         acc
     } else {
@@ -4233,7 +4325,7 @@ pub fn xav_air_opnds_vars_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
-pub fn xav_air_collect_blk_opnds_loop(args: Val, acc: Val) -> Val {
+pub fn xav_air_collect_blk_opnds_loop(args: Vec<Val>, acc: Vec<(String, Vec<Val>)>) -> Vec<(String, Vec<Val>)> {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -4337,7 +4429,7 @@ pub fn xav_air_term_info(term: Val) -> Val {
 }
 
 /// Collect all SSA argument variables passed along a terminator's list of `(target-block . args)` jump edges.
-pub fn xav_air_collect_tgts_vars(tgts: Val, acc: Val) -> Val {
+pub fn xav_air_collect_tgts_vars(tgts: Vec<(String, Vec<Val>)>, acc: XaiStrList) -> XaiStrList {
     if tgts.is_none() {
         acc
     } else {
@@ -4348,7 +4440,7 @@ pub fn xav_air_collect_tgts_vars(tgts: Val, acc: Val) -> Val {
 /// Parse all blocks of a function:
 /// Returns (values ok-p blks-list bname->id bname->arity err)
 /// Each parsed block is: (list bid bname bparams insts-list term)
-pub fn xav_air_parse_blk_body(forms: Val, insts_acc: Val, fn_name: Val, bname: Val) -> Val {
+pub fn xav_air_parse_blk_body(forms: Vec<Val>, insts_acc: Vec<Val>, fn_name: String, bname: String) -> Val {
     if forms.is_none() {
         (None, None, None, concat(fn_name, "/", bname, ": empty block missing terminator"))
     } else {
@@ -4376,7 +4468,7 @@ pub fn xav_air_parse_blk_body(forms: Val, insts_acc: Val, fn_name: Val, bname: V
 }
 
 /// Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-pub fn xav_air_parse_blocks_loop(forms: Val, bid: Val, blks: Val, b2i: Val, b2a: Val, fn_name: Val) -> Val {
+pub fn xav_air_parse_blocks_loop(forms: Vec<Val>, bid: i64, blks: Vec<Val>, b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: String) -> Val {
     if forms.is_none() {
         if (bid == 0) {
             (None, None, None, None, concat(fn_name, ": function has zero blocks"))
@@ -4414,7 +4506,7 @@ pub fn xav_air_parse_blocks_loop(forms: Val, bid: Val, blks: Val, b2i: Val, b2a:
 }
 
 /// Check all block targets in a block (terminator + embedded (blk ...) ops) & build succs/preds
-pub fn xav_air_check_tgt_list(tgts: Val, b2i: Val, b2a: Val, fn_name: Val, bname: Val, succs_acc: Val) -> Val {
+pub fn xav_air_check_tgt_list(tgts: Vec<(String, Vec<Val>)>, b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: String, bname: String, succs_acc: XaiIntList) -> Val {
     if tgts.is_none() {
         (true, reverse(succs_acc), None)
     } else {
@@ -4432,7 +4524,7 @@ pub fn xav_air_check_tgt_list(tgts: Val, b2i: Val, b2a: Val, fn_name: Val, bname
 }
 
 /// Extract all block-reference operands (e.g. exception/catch handler targets) embedded inside a block's non-terminator instructions.
-pub fn xav_air_collect_inst_blk_refs(insts: Val, acc: Val) -> Val {
+pub fn xav_air_collect_inst_blk_refs(insts: Vec<Val>, acc: Vec<(String, Vec<Val>)>) -> Vec<(String, Vec<Val>)> {
     if insts.is_none() {
         acc
     } else {
@@ -4441,7 +4533,7 @@ pub fn xav_air_collect_inst_blk_refs(insts: Val, acc: Val) -> Val {
 }
 
 /// Validate every block's terminator and instruction block-references against `b2i`/`b2a` and build the CFG successor and predecessor maps.
-pub fn xav_air_build_cfg_loop(blks: Val, b2i: Val, b2a: Val, fn_name: Val, succs_m: Val, preds_m: Val) -> Val {
+pub fn xav_air_build_cfg_loop(blks: Vec<Val>, b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: String, succs_m: XaiIntListMap, preds_m: XaiIntListMap) -> Val {
     if blks.is_none() {
         (true, succs_m, preds_m, None)
     } else {
@@ -4467,18 +4559,18 @@ pub fn xav_air_build_cfg_loop(blks: Val, b2i: Val, b2a: Val, fn_name: Val, succs
 }
 
 /// Record `from-b` as a CFG predecessor for each successor block ID in `sids`.
-pub fn xav_air_add_preds(sids: Val, from_b: Val, preds_m: Val) -> Val {
+pub fn xav_air_add_preds(sids: XaiIntList, from_b: i64, preds_m: XaiIntListMap) -> XaiIntListMap {
     if sids.is_none() {
         preds_m
     } else {
         let sb = head(sids);
-        let cur = preds_m.get(sb);
+        let cur = al_map_get_or(preds_m, sb, None);
         xav_air_add_preds(tail(sids), from_b, map_put(preds_m, sb, cons(from_b, cur)))
     }
 }
 
 /// Reachability BFS/DFS from entry block 0
-pub fn xav_air_reach_loop(wl: Val, succs_m: Val, seen: Val) -> Val {
+pub fn xav_air_reach_loop(wl: XaiIntList, succs_m: XaiIntListMap, seen: XaiIntSet) -> XaiIntSet {
     if wl.is_none() {
         seen
     } else {
@@ -4487,23 +4579,23 @@ pub fn xav_air_reach_loop(wl: Val, succs_m: Val, seen: Val) -> Val {
         if seen.contains_key(b) {
             xav_air_reach_loop(rem, succs_m, seen)
         } else {
-            xav_air_reach_loop(xav_append_fast(succs_m.get(b), rem), succs_m, map_put(seen, b, true))
+            xav_air_reach_loop(xav_append_fast(al_map_get_or(succs_m, b, None), rem), succs_m, map_put(seen, b, true))
         }
     }
 }
 
 /// Iterative Dominator Computation on Reachable Blocks (map-set intersection)
-pub fn xav_air_map_inter_keys(ks: Val, b: Val, acc: Val) -> Val {
+pub fn xav_air_map_inter_keys<K, V>(ks: Vec<K>, b: HashMap<K, V>, acc: HashMap<K, bool>) -> HashMap<K, bool> {
     if ks.is_none() {
         acc
     } else {
-        let k = head(ks);
-        xav_air_map_inter_keys(tail(ks), b, (if b.contains_key(k) { map_put(acc, k, true) } else { acc }))
+        let key = head(ks);
+        xav_air_map_inter_keys(tail(ks), b, (if b.contains_key(key) { map_put(acc, key, true) } else { acc }))
     }
 }
 
-/// Compute the set intersection of two block-ID maps, iterating over the smaller map for speed.
-pub fn xav_air_map_inter(a: Val, b: Val) -> Val {
+/// Compute the set intersection of two maps by key, iterating over the smaller map for speed.
+pub fn xav_air_map_inter<K, V>(a: HashMap<K, V>, b: HashMap<K, V>) -> HashMap<K, bool> {
     if (a.len() <= b.len()) {
         xav_air_map_inter_keys(map_keys(a), b, HashMap::new())
     } else {
@@ -4512,7 +4604,7 @@ pub fn xav_air_map_inter(a: Val, b: Val) -> Val {
 }
 
 /// Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
-pub fn xav_air_init_dom_loop(rblks: Val, all_reach: Val, dom_m: Val) -> Val {
+pub fn xav_air_init_dom_loop(rblks: XaiIntList, all_reach: XaiIntSet, dom_m: XaiDomMap) -> XaiDomMap {
     if rblks.is_none() {
         dom_m
     } else {
@@ -4522,7 +4614,7 @@ pub fn xav_air_init_dom_loop(rblks: Val, all_reach: Val, dom_m: Val) -> Val {
 }
 
 /// Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
-pub fn xav_air_inter_preds(preds: Val, reach: Val, dom_m: Val, acc: Val) -> Val {
+pub fn xav_air_inter_preds(preds: XaiIntList, reach: XaiIntSet, dom_m: XaiDomMap, acc: Val) -> Val {
     if preds.is_none() {
         acc
     } else {
@@ -4537,7 +4629,7 @@ pub fn xav_air_inter_preds(preds: Val, reach: Val, dom_m: Val, acc: Val) -> Val 
 }
 
 /// Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
-pub fn xav_air_dom_pass(rblks: Val, reach: Val, preds_m: Val, dom_m: Val, changed: Val) -> Val {
+pub fn xav_air_dom_pass(rblks: XaiIntList, reach: XaiIntSet, preds_m: XaiIntListMap, dom_m: XaiDomMap, changed: bool) -> Val {
     if rblks.is_none() {
         (dom_m, changed)
     } else {
@@ -4545,7 +4637,7 @@ pub fn xav_air_dom_pass(rblks: Val, reach: Val, preds_m: Val, dom_m: Val, change
         if (b == 0) {
             xav_air_dom_pass(tail(rblks), reach, preds_m, dom_m, changed)
         } else {
-            let inter = xav_air_inter_preds(preds_m.get(b), reach, dom_m, None);
+            let inter = xav_air_inter_preds(al_map_get_or(preds_m, b, None), reach, dom_m, None);
             let nd = map_put((if inter.is_none() { HashMap::new() } else { inter }), b, true);
             let od = dom_m.get(b);
             if al_truthy(xav_set_eq_p(od, nd)) {
@@ -4559,7 +4651,7 @@ pub fn xav_air_dom_pass(rblks: Val, reach: Val, preds_m: Val, dom_m: Val, change
 
 /// Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
 /// Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
-pub fn xav_air_rpo_loop(stk: Val, succs_m: Val, vis: Val, po: Val) -> Val {
+pub fn xav_air_rpo_loop(stk: Vec<XaiRpoFrame>, succs_m: XaiIntListMap, vis: XaiIntSet, po: XaiIntList) -> Val {
     if stk.is_none() {
         (po, vis)
     } else {
@@ -4574,14 +4666,14 @@ pub fn xav_air_rpo_loop(stk: Val, succs_m: Val, vis: Val, po: Val) -> Val {
             if vis.contains_key(s) {
                 xav_air_rpo_loop(stk1, succs_m, vis, po)
             } else {
-                xav_air_rpo_loop(cons(cons(s, (if succs_m.contains_key(s) { succs_m.get(s) } else { None })), stk1), succs_m, map_put(vis, s, true), po)
+                xav_air_rpo_loop(cons(cons(s, al_map_get_or(succs_m, s, None)), stk1), succs_m, map_put(vis, s, true), po)
             }
         }
     }
 }
 
 /// Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
-pub fn xav_air_dom_fixpt(rpo: Val, reach: Val, preds_m: Val, dom_m: Val, iters: Val, fn_name: Val) -> Val {
+pub fn xav_air_dom_fixpt(rpo: XaiIntList, reach: XaiIntSet, preds_m: XaiIntListMap, dom_m: XaiDomMap, iters: i64, fn_name: String) -> Val {
     if (iters <= 0) {
         (None, dom_m, concat(fn_name, ": AIR dominator fixed-point did not converge"))
     } else {
@@ -4597,7 +4689,7 @@ pub fn xav_air_dom_fixpt(rpo: Val, reach: Val, preds_m: Val, dom_m: Val, iters: 
 /// Collect SSA defs across the function & reject duplicate defs.
 /// Entry block params may mirror function params (exact same names).
 /// Returns (values ok-p def-blk def-pos val-ty err)
-pub fn xav_air_reg_defs_loop(defs: Val, bid: Val, pos: Val, def_blk: Val, def_pos: Val, val_ty: Val, fn_name: Val, allow_dup_m: Val) -> Val {
+pub fn xav_air_reg_defs_loop(defs: XaiStrPairList, bid: i64, pos: i64, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, val_ty: XaiStrStrMap, fn_name: String, allow_dup_m: XaiStrSet) -> Val {
     if defs.is_none() {
         (true, def_blk, def_pos, val_ty, None)
     } else {
@@ -4613,7 +4705,7 @@ pub fn xav_air_reg_defs_loop(defs: Val, bid: Val, pos: Val, def_blk: Val, def_po
 }
 
 /// Register every instruction destination in a block into the SSA definition block/position/type maps, rejecting duplicate SSA definitions.
-pub fn xav_air_reg_insts_defs(insts: Val, bid: Val, idx: Val, def_blk: Val, def_pos: Val, val_ty: Val, fn_name: Val) -> Val {
+pub fn xav_air_reg_insts_defs(insts: Vec<Val>, bid: i64, idx: i64, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, val_ty: XaiStrStrMap, fn_name: String) -> Val {
     if insts.is_none() {
         (true, def_blk, def_pos, val_ty, None)
     } else {
@@ -4628,7 +4720,7 @@ pub fn xav_air_reg_insts_defs(insts: Val, bid: Val, idx: Val, def_blk: Val, def_
 }
 
 /// Register all block-parameter and instruction SSA definitions across a function (allowing entry block params to match function params).
-pub fn xav_air_collect_all_defs(blks: Val, fn_params_m: Val, def_blk: Val, def_pos: Val, val_ty: Val, fn_name: Val) -> Val {
+pub fn xav_air_collect_all_defs(blks: Vec<Val>, fn_params_m: XaiStrSet, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, val_ty: XaiStrStrMap, fn_name: String) -> Val {
     if blks.is_none() {
         (true, def_blk, def_pos, val_ty, None)
     } else {
@@ -4652,7 +4744,7 @@ pub fn xav_air_collect_all_defs(blks: Val, fn_params_m: Val, def_blk: Val, def_p
 }
 
 /// Check strict dominance of every SSA variable use in reachable blocks
-pub fn xav_air_check_uses_list(vars: Val, bid: Val, pos: Val, dom_b: Val, def_blk: Val, def_pos: Val, fn_name: Val, bname: Val) -> Val {
+pub fn xav_air_check_uses_list(vars: XaiStrList, bid: i64, pos: i64, dom_b: XaiIntSet, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: String, bname: String) -> Val {
     if vars.is_none() {
         None
     } else {
@@ -4674,7 +4766,7 @@ pub fn xav_air_check_uses_list(vars: Val, bid: Val, pos: Val, dom_b: Val, def_bl
 }
 
 /// Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
-pub fn xav_air_check_blk_dom_insts(insts: Val, bid: Val, idx: Val, dom_b: Val, def_blk: Val, def_pos: Val, fn_name: Val, bname: Val) -> Val {
+pub fn xav_air_check_blk_dom_insts(insts: Vec<Val>, bid: i64, idx: i64, dom_b: XaiIntSet, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: String, bname: String) -> Val {
     if insts.is_none() {
         None
     } else {
@@ -4690,7 +4782,7 @@ pub fn xav_air_check_blk_dom_insts(insts: Val, bid: Val, idx: Val, dom_b: Val, d
 }
 
 /// Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
-pub fn xav_air_check_all_dom(blks: Val, reach: Val, dom_m: Val, def_blk: Val, def_pos: Val, fn_name: Val) -> Val {
+pub fn xav_air_check_all_dom(blks: Vec<Val>, reach: XaiIntSet, dom_m: XaiDomMap, def_blk: XaiStrIntMap, def_pos: XaiStrIntMap, fn_name: String) -> Val {
     if blks.is_none() {
         None
     } else {
@@ -4720,12 +4812,12 @@ pub fn xav_air_check_all_dom(blks: Val, reach: Val, dom_m: Val, def_blk: Val, de
 }
 
 /// Classify safepointing AIR instructions (matches src/xa_air.aln xa-air-v-is-safepoint-p)
-pub fn xav_air_inst_is_safepoint_p(ins: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_inst_is_safepoint_p(ins: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
     let op = nth(1, ins);
     let args = nth(2, ins);
     let cls = nth(3, ins);
     if ((op == "call") || (op == "call.u")) {
-        let c0 = (if pairp(args) { head(args) } else { None });
+        let c0 = al_list_head_or(args, None);
         if (pairp(c0) && (xav_air_id(head(c0)) == "sym") && pairp(tail(c0))) {
             let cn = xav_air_id(nth(1, c0));
             if ((!cn.is_none()) && fn_eff_map.contains_key(cn)) {
@@ -4748,13 +4840,13 @@ pub fn xav_air_inst_is_safepoint_p(ins: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Return true when an AIR opcode is any call instruction (`call`, `call.u`, `call.clo`, `call.rt`, `h.mv.call`) subject to Rule P1 call-argument checks.
-pub fn xav_air_is_any_call_p(op: Val) -> Val {
+pub fn xav_air_is_any_call_p(op: String) -> bool {
     ((op == "call") || ((op == "call.u") || ((op == "call.clo") || ((op == "call.rt") || (op == "h.mv.call")))))
 }
 
 /// Rule P1 + Alloc->Init->Tag Forward CFG Dataflow
 /// State at each block: (list defd-ptrs poisoned-ptrs untagged-allocs)
-pub fn xav_air_p1_check_poisoned(vars: Val, pois: Val, fn_name: Val, bname: Val) -> Val {
+pub fn xav_air_p1_check_poisoned(vars: XaiStrList, pois: XaiStrSet, fn_name: String, bname: String) -> Val {
     if vars.is_none() {
         None
     } else if pois.contains_key(head(vars)) {
@@ -4765,7 +4857,7 @@ pub fn xav_air_p1_check_poisoned(vars: Val, pois: Val, fn_name: Val, bname: Val)
 }
 
 /// Enforce Rule P1 by rejecting any live raw heap `ptr` passed directly as an argument to a safepointing call or tailcall.
-pub fn xav_air_p1_check_call_args(vars: Val, defd: Val, op: Val, fn_name: Val, bname: Val) -> Val {
+pub fn xav_air_p1_check_call_args(vars: XaiStrList, defd: XaiStrSet, op: String, fn_name: String, bname: String) -> Val {
     if vars.is_none() {
         None
     } else if defd.contains_key(head(vars)) {
@@ -4776,7 +4868,7 @@ pub fn xav_air_p1_check_call_args(vars: Val, defd: Val, op: Val, fn_name: Val, b
 }
 
 /// Record newly defined heap `ptr` results (excluding stack `l.alloca`) in `defd` and mark `l.alloc`/`l.alloc.fill` pointers as untagged until `l.tag`.
-pub fn xav_air_p1_add_dsts(dsts: Val, op: Val, defd: Val, untag: Val) -> Val {
+pub fn xav_air_p1_add_dsts(dsts: XaiStrPairList, op: String, defd: XaiStrSet, untag: XaiStrSet) -> (XaiStrSet, XaiStrSet) {
     if dsts.is_none() {
         cons(defd, untag)
     } else {
@@ -4790,7 +4882,7 @@ pub fn xav_air_p1_add_dsts(dsts: Val, op: Val, defd: Val, untag: Val) -> Val {
 }
 
 /// Abstractly step a block's instructions for Rule P1 and Alloc-Init-Tag: reject poisoned ptr uses, ptr call args, and untagged allocs at safepoints, poisoning live ptrs on GC.
-pub fn xav_air_p1_step_insts(insts: Val, defd: Val, pois: Val, untag: Val, fn_eff_map: Val, fn_name: Val, bname: Val) -> Val {
+pub fn xav_air_p1_step_insts(insts: Vec<Val>, defd: XaiStrSet, pois: XaiStrSet, untag: XaiStrSet, fn_eff_map: XaiStrSet, fn_name: String, bname: String) -> Val {
     if insts.is_none() {
         (true, vec![defd, pois, untag], None)
     } else {
@@ -4829,7 +4921,7 @@ pub fn xav_air_p1_step_insts(insts: Val, defd: Val, pois: Val, untag: Val, fn_ef
 }
 
 /// Clear poison bits for SSA names being freshly (re)defined by an instruction or block parameter list.
-pub fn xav_air_p1_del_dsts(dsts: Val, pois: Val) -> Val {
+pub fn xav_air_p1_del_dsts(dsts: XaiStrPairList, pois: XaiStrSet) -> XaiStrSet {
     if dsts.is_none() {
         pois
     } else {
@@ -4839,17 +4931,17 @@ pub fn xav_air_p1_del_dsts(dsts: Val, pois: Val) -> Val {
 }
 
 /// Join two Rule P1 abstract states at a CFG merge by unioning their live-ptr, poisoned-ptr, and untagged-alloc sets.
-pub fn xav_air_p1_st_merge(s1: Val, s2: Val) -> Val {
+pub fn xav_air_p1_st_merge(s1: XaiP1State, s2: XaiP1State) -> XaiP1State {
     vec![xav_map_union(nth(0, s1), nth(0, s2)), xav_map_union(nth(1, s1), nth(1, s2)), xav_map_union(nth(2, s1), nth(2, s2))]
 }
 
 /// Check exact equality of two Rule P1 3-set abstract states to detect fixed-point convergence.
-pub fn xav_air_p1_st_eq_p(s1: Val, s2: Val) -> Val {
+pub fn xav_air_p1_st_eq_p(s1: XaiP1State, s2: XaiP1State) -> bool {
     (if al_truthy(xav_set_eq_p(nth(0, s1), nth(0, s2))) { (if al_truthy(xav_set_eq_p(nth(1, s1), nth(1, s2))) { xav_set_eq_p(nth(2, s1), nth(2, s2)) } else { None }) } else { None })
 }
 
 /// Insert any `ptr`-typed block parameters into the active live-heap-pointer set at block entry.
-pub fn xav_air_p1_add_param_ptrs(bparams: Val, defd: Val) -> Val {
+pub fn xav_air_p1_add_param_ptrs(bparams: XaiStrPairList, defd: XaiStrSet) -> XaiStrSet {
     if bparams.is_none() {
         defd
     } else {
@@ -4859,7 +4951,7 @@ pub fn xav_air_p1_add_param_ptrs(bparams: Val, defd: Val) -> Val {
 }
 
 /// Propagate a block's Rule P1 exit state into successor blocks (poisoning live ptrs along exception-handler edges) and enqueue changed successors.
-pub fn xav_air_p1_prop_succs(sids: Val, out_st: Val, is_handler_p: Val, in_m: Val, wl: Val) -> Val {
+pub fn xav_air_p1_prop_succs(sids: XaiIntList, out_st: XaiP1State, is_handler_p: bool, in_m: XaiP1StateMap, wl: XaiIntList) -> Val {
     if sids.is_none() {
         (in_m, wl)
     } else {
@@ -4880,12 +4972,12 @@ pub fn xav_air_p1_prop_succs(sids: Val, out_st: Val, is_handler_p: Val, in_m: Va
 }
 
 /// Determine whether an AIR terminator (`tailcall*`) can trigger GC using transitive callee effects and explicit `nogc`/`safepoint` attributes.
-pub fn xav_air_term_is_safepoint_p(term: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_term_is_safepoint_p(term: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
     let op = nth(1, term);
     let args = nth(2, term);
     let cls = nth(3, term);
     if ((op == "tailcall") || (op == "tailcall.u")) {
-        let c0 = (if pairp(args) { head(args) } else { None });
+        let c0 = al_list_head_or(args, None);
         if (pairp(c0) && (xav_air_id(head(c0)) == "sym") && pairp(tail(c0))) {
             let cn = xav_air_id(nth(1, c0));
             if ((!cn.is_none()) && fn_eff_map.contains_key(cn)) {
@@ -4906,7 +4998,7 @@ pub fn xav_air_term_is_safepoint_p(term: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Worklist dataflow driver verifying Rule P1 and Alloc-Init-Tag across all reachable blocks, terminators, and handler edges of an AIR function.
-pub fn xav_air_p1_wl_loop(wl: Val, blk_m: Val, b2i: Val, fn_eff_map: Val, in_m: Val, fn_name: Val, steps: Val) -> Val {
+pub fn xav_air_p1_wl_loop(wl: XaiIntList, blk_m: XaiInstMap, b2i: XaiStrIntMap, fn_eff_map: XaiStrSet, in_m: XaiP1StateMap, fn_name: String, steps: i64) -> Val {
     if wl.is_none() {
         None
     } else if (steps <= 0) {
@@ -4944,7 +5036,7 @@ pub fn xav_air_p1_wl_loop(wl: Val, blk_m: Val, b2i: Val, fn_eff_map: Val, in_m: 
 }
 
 /// Map a list of `(block-name . args)` edge targets to their numeric block IDs via `b2i`.
-pub fn xav_air_tgts_to_ids(tgts: Val, b2i: Val, acc: Val) -> Val {
+pub fn xav_air_tgts_to_ids(tgts: Vec<(String, Vec<Val>)>, b2i: XaiStrIntMap, acc: XaiIntList) -> XaiIntList {
     if tgts.is_none() {
         reverse(acc)
     } else {
@@ -4953,7 +5045,7 @@ pub fn xav_air_tgts_to_ids(tgts: Val, b2i: Val, acc: Val) -> Val {
 }
 
 /// Build a block-ID-to-block-record lookup map for O(1) block access during worklist verification.
-pub fn xav_air_index_blks_m(blks: Val, m: Val) -> Val {
+pub fn xav_air_index_blks_m(blks: Vec<Val>, m: XaiInstMap) -> XaiInstMap {
     if blks.is_none() {
         m
     } else {
@@ -4962,7 +5054,7 @@ pub fn xav_air_index_blks_m(blks: Val, m: Val) -> Val {
 }
 
 /// Verify a single parsed AIR (func ...) form
-pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet) -> Val {
     if (!(pairp(fform) && (xav_air_id(head(fform)) == "func") && (xav_list_len(fform) >= 6))) {
         (None, "malformed (func ...) form")
     } else {
@@ -4996,7 +5088,7 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: Val) -> Val {
                         if ok_d.is_none() {
                             (None, err_d)
                         } else {
-                            let (rpo, reach) = xav_air_rpo_loop(vec![cons(0, (if succs_m.contains_key(0) { succs_m.get(0) } else { None }))], succs_m, map_put(HashMap::new(), 0, true), None);
+                            let (rpo, reach) = xav_air_rpo_loop(vec![cons(0, al_map_get_or(succs_m, 0, None))], succs_m, map_put(HashMap::new(), 0, true), None);
                             let dom0 = xav_air_init_dom_loop(rpo, reach, HashMap::new());
                             let max_it = al_wrap((al_wrap((4 * xav_list_len(rpo))) + 64));
                             let (ok_dom, dom_m, dom_conv_err) = xav_air_dom_fixpt(rpo, reach, preds_m, dom0, max_it, fn_name);
@@ -5027,34 +5119,28 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
-pub fn xav_air_p1_add_param_ptrs_all(ps: Val, m: Val) -> Val {
-    if ps.is_none() {
-        m
-    } else {
-        xav_air_p1_add_param_ptrs_all(tail(ps), map_put(m, head(head(ps)), true))
-    }
+pub fn xav_air_p1_add_param_ptrs_all(ps: XaiStrPairList, m: XaiStrSet) -> XaiStrSet {
+    xav_list_fold((|acc, p| {
+    map_put(acc, head(p), true)
+}), m, ps)
 }
 
-/// Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `v` for all function parameters.
-pub fn xav_air_init_fp_map(ps: Val, v: Val, m: Val) -> Val {
-    if ps.is_none() {
-        m
-    } else {
-        xav_air_init_fp_map(tail(ps), v, map_put(m, head(head(ps)), v))
-    }
+/// Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `val` for all function parameters.
+pub fn xav_air_init_fp_map<K, A, V>(ps: Vec<(K, A)>, val: V, m: HashMap<K, V>) -> HashMap<K, V> {
+    xav_list_fold((|acc, p| {
+    map_put(acc, head(p), val)
+}), m, ps)
 }
 
 /// Seed the SSA value-type map with the declared types of all function parameters.
-pub fn xav_air_init_fp_ty(ps: Val, m: Val) -> Val {
-    if ps.is_none() {
-        m
-    } else {
-        xav_air_init_fp_ty(tail(ps), map_put(m, head(head(ps)), tail(head(ps))))
-    }
+pub fn xav_air_init_fp_ty(ps: XaiStrPairList, m: XaiStrStrMap) -> XaiStrStrMap {
+    xav_list_fold((|acc, p| {
+    map_put(acc, head(p), tail(p))
+}), m, ps)
 }
 
 /// Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
-pub fn xav_air_scan_mod_items(items: Val, fns: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_scan_mod_items(items: Vec<Val>, fns: Vec<Val>, fn_eff_map: XaiStrSet) -> Val {
     if items.is_none() {
         (reverse(fns), fn_eff_map)
     } else {
@@ -5072,7 +5158,7 @@ pub fn xav_air_scan_mod_items(items: Val, fns: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
-pub fn xav_air_verify_fns_loop(fns: Val, fn_eff_map: Val, cnt: Val) -> Val {
+pub fn xav_air_verify_fns_loop(fns: Vec<Val>, fn_eff_map: XaiStrSet, cnt: i64) -> Val {
     if fns.is_none() {
         (true, "OK", cnt)
     } else {
@@ -5086,7 +5172,7 @@ pub fn xav_air_verify_fns_loop(fns: Val, fn_eff_map: Val, cnt: Val) -> Val {
 }
 
 /// Compute actual transitive safepointing effects from function bodies (never blindly trust attrs!)
-pub fn xav_air_eff_raw_inst_sp_p(form: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_eff_raw_inst_sp_p(form: Val, fn_eff_map: XaiStrSet) -> bool {
     if (!pairp(form)) {
         None
     } else {
@@ -5100,7 +5186,7 @@ pub fn xav_air_eff_raw_inst_sp_p(form: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
-pub fn xav_air_eff_scan_stmts(stmts: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_eff_scan_stmts(stmts: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
     if stmts.is_none() {
         None
     } else if al_truthy(xav_air_eff_raw_inst_sp_p(head(stmts), fn_eff_map)) {
@@ -5111,7 +5197,7 @@ pub fn xav_air_eff_scan_stmts(stmts: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
-pub fn xav_air_eff_scan_blks(blks: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_eff_scan_blks(blks: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
     if blks.is_none() {
         None
     } else if (pairp(head(blks)) && (xav_air_id(head(head(blks))) == "block") && (xav_list_len(head(blks)) >= 4) && al_truthy(xav_air_eff_scan_stmts(tail(tail(tail(head(blks)))), fn_eff_map))) {
@@ -5122,7 +5208,7 @@ pub fn xav_air_eff_scan_blks(blks: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Skip optional function `(attrs ...)` and check whether an AIR function's body can trigger a safepoint under the current effect map.
-pub fn xav_air_eff_fn_body_sp_p(fn_form: Val, fn_eff_map: Val) -> Val {
+pub fn xav_air_eff_fn_body_sp_p(fn_form: Val, fn_eff_map: XaiStrSet) -> bool {
     if (!(pairp(fn_form) && (xav_list_len(fn_form) >= 6))) {
         None
     } else {
@@ -5133,13 +5219,13 @@ pub fn xav_air_eff_fn_body_sp_p(fn_form: Val, fn_eff_map: Val) -> Val {
 }
 
 /// Run one monotone pass marking AIR functions as safepointing whenever their bodies call an already-marked callee or allocating op.
-pub fn xav_air_eff_pass(fns: Val, fn_eff_map: Val, changed: Val) -> Val {
+pub fn xav_air_eff_pass(fns: Vec<Val>, fn_eff_map: XaiStrSet, changed: bool) -> Val {
     if fns.is_none() {
         (fn_eff_map, changed)
     } else {
         let fn_form = head(fns);
         let fname = xav_air_id(nth(1, fn_form));
-        if (fname.is_none() || (fn_eff_map.contains_key(fname) && al_truthy(fn_eff_map.get(fname)))) {
+        if (fname.is_none() || al_truthy(al_map_get_or(fn_eff_map, fname, None))) {
             xav_air_eff_pass(tail(fns), fn_eff_map, changed)
         } else if al_truthy(xav_air_eff_fn_body_sp_p(fn_form, fn_eff_map)) {
             xav_air_eff_pass(tail(fns), map_put(fn_eff_map, fname, true), true)
@@ -5150,7 +5236,7 @@ pub fn xav_air_eff_pass(fns: Val, fn_eff_map: Val, changed: Val) -> Val {
 }
 
 /// Compute the transitive safepoint effect closure across all functions in an AIR module so callees cannot lie about `nogc`/purity.
-pub fn xav_air_eff_fixpt(fns: Val, fn_eff_map: Val, iters: Val) -> Val {
+pub fn xav_air_eff_fixpt(fns: Vec<Val>, fn_eff_map: XaiStrSet, iters: i64) -> Val {
     if (iters <= 0) {
         (None, fn_eff_map, "AIR transitive safepoint effect closure did not converge")
     } else {
@@ -5183,7 +5269,7 @@ pub fn xav_air_verify_mod(mod_form: Val) -> Val {
 }
 
 /// Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
-pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: Val, idx: Val, local_lbls: Val, fn_entries: Val) -> Val {
+pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: String, idx: i64, local_lbls: XaiStrSet, fn_entries: XaiStrSet) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
@@ -5282,7 +5368,7 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: Val, idx: Val, local_lbls: 
 }
 
 /// Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-pub fn xav_amir_check_bounds_loop(insts: Val, idx: Val, fn_name: Val, local_lbls: Val, fn_entries: Val) -> Val {
+pub fn xav_amir_check_bounds_loop(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: XaiStrSet, fn_entries: XaiStrSet) -> Val {
     if insts.is_none() {
         None
     } else {
@@ -5361,32 +5447,32 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
 ///   7: saved-offs    (HAMT map of reg-id -> rbp-off where callee-saved reg was saved)
 ///   8: aux           (32-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask)
 ///   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
-pub fn xav_amir_mk_st(rsp: Val, nslots: Val, flags: Val, amask: Val, r12b: Val, vk: Val, rslots: Val, soffs: Val, aux: Val, nfx: Val) -> Val {
+pub fn xav_amir_mk_st(rsp: i64, nslots: i64, flags: i64, amask: i64, r12b: i64, vk: i64, rslots: XaiRslotsMap, soffs: XaiIntIntMap, aux: i64, nfx: i64) -> Vec<Val> {
     vec![rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx]
 }
 
 /// Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, all GPRs tagged, and empty raw/saved slot maps.
-pub fn xav_amir_entry_st() -> Val {
+pub fn xav_amir_entry_st() -> Vec<Val> {
     xav_amir_mk_st(0, 0, 0, 4096, 0, 1431655765, HashMap::new(), HashMap::new(), 0, 0)
 }
 
 /// Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
-pub fn xav_amir_hdr_has_p(aux: Val, r: Val) -> Val {
+pub fn xav_amir_hdr_has_p(aux: i64, r: i64) -> bool {
     (!((aux & xav_bit(r)) == 0))
 }
 
 /// Test whether register `r` is proven to hold a fixnum (low 3 bits zero) in packed provenance mask `aux`.
-pub fn xav_amir_fx_has_p(aux: Val, r: Val) -> Val {
+pub fn xav_amir_fx_has_p(aux: i64, r: i64) -> bool {
     (!(((aux >> 16) & xav_bit(r)) == 0))
 }
 
 /// Pack the 16-bit header-word provenance mask and 16-bit proven-fixnum mask into a single 32-bit `aux` word.
-pub fn xav_amir_pack_aux(hdr: Val, fx: Val) -> Val {
+pub fn xav_amir_pack_aux(hdr: i64, fx: i64) -> i64 {
     ((hdr & 65535) | al_wrap(((fx & 65535) << 16)))
 }
 
 /// Update packed header-word (`hdr`) and proven-fixnum (`fx`) register provenance masks across one MIR instruction to soundly allow fixnum math while blocking tag laundering.
-pub fn xav_amir_step_aux(ins: Val, prev_ins: Val, prev_aux: Val, aux: Val, vk: Val, wmask: Val) -> Val {
+pub fn xav_amir_step_aux(ins: Vec<Val>, prev_ins: Val, prev_aux: i64, aux: i64, vk: i64, wmask: i64) -> i64 {
     let op = head(ins);
     let notw = ((wmask ^ 65535) & 65535);
     let h0 = (aux & notw);
@@ -5397,7 +5483,7 @@ pub fn xav_amir_step_aux(ins: Val, prev_ins: Val, prev_aux: Val, aux: Val, vk: V
 }
 
 /// Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
-pub fn xav_amir_cs_saved_bit(r: Val) -> Val {
+pub fn xav_amir_cs_saved_bit(r: i64) -> i64 {
     match r {
         3 => {
             8
@@ -5415,7 +5501,7 @@ pub fn xav_amir_cs_saved_bit(r: Val) -> Val {
 }
 
 /// Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its dirty-status bit in the MIR abstract state flags.
-pub fn xav_amir_cs_dirty_bit(r: Val) -> Val {
+pub fn xav_amir_cs_dirty_bit(r: i64) -> i64 {
     match r {
         3 => {
             64
@@ -5433,12 +5519,12 @@ pub fn xav_amir_cs_dirty_bit(r: Val) -> Val {
 }
 
 /// AIR GC-slot range: [-8*(nslots+1) .. -16] (slots 0..nslots-1; saved roots occupy first k slots!)
-pub fn xav_amir_is_gc_slot_p(framed: Val, has_pushi: Val, nslots: Val, off: Val) -> Val {
+pub fn xav_amir_is_gc_slot_p(framed: bool, has_pushi: bool, nslots: i64, off: i64) -> bool {
     (if al_truthy(framed) { (if al_truthy(has_pushi) { ((nslots > 0) && ((off <= -16) && (off >= al_wrap((-8 * al_wrap((nslots + 1))))))) } else { None }) } else { None })
 }
 
 /// Taint every 8-byte aligned GC root slot overlapping `[lo, hi)` within `[gc-lo, -8)` as holding raw/unrooted data.
-pub fn xav_amir_taint_gc_range(lo: Val, hi: Val, gc_lo: Val, rslots: Val) -> Val {
+pub fn xav_amir_taint_gc_range(lo: i64, hi: i64, gc_lo: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     let alo = (if (lo > gc_lo) { lo } else { gc_lo });
     let ahi = (if (hi < -8) { hi } else { -8 });
     if (alo >= ahi) {
@@ -5449,7 +5535,7 @@ pub fn xav_amir_taint_gc_range(lo: Val, hi: Val, gc_lo: Val, rslots: Val) -> Val
 }
 
 /// Check whether any tainted stack offset in `ks` falls inside the active GC root-slot range.
-pub fn xav_amir_rslots_has_gc_loop(ks: Val, rslots: Val, framed: Val, has_pushi: Val, nslots: Val) -> Val {
+pub fn xav_amir_rslots_has_gc_loop(ks: XaiIntList, rslots: XaiRslotsMap, framed: bool, has_pushi: bool, nslots: i64) -> bool {
     if ks.is_none() {
         None
     } else if ((!(al_eq(rslots.get(head(ks)), sym("nfx")))) && al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, head(ks)))) {
@@ -5460,7 +5546,7 @@ pub fn xav_amir_rslots_has_gc_loop(ks: Val, rslots: Val, framed: Val, has_pushi:
 }
 
 /// Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
-pub fn xav_amir_rslots_has_gc_p(rslots: Val, framed: Val, has_pushi: Val, nslots: Val) -> Val {
+pub fn xav_amir_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, has_pushi: bool, nslots: i64) -> bool {
     if ((!al_truthy(framed)) || (!al_truthy(has_pushi)) || (nslots <= 0) || (rslots.len() == 0)) {
         None
     } else {
@@ -5469,53 +5555,39 @@ pub fn xav_amir_rslots_has_gc_p(rslots: Val, framed: Val, has_pushi: Val, nslots
 }
 
 /// Check whether a stack write spanning `[lo, hi)` overlaps any 8-byte slot holding a saved callee-saved register.
-pub fn xav_amir_soffs_overlap_p(ks: Val, soffs: Val, lo: Val, hi: Val) -> Val {
-    if ks.is_none() {
-        None
-    } else {
-        let off = soffs.get(head(ks));
-        if ((lo < al_wrap((off + 8))) && (hi > off)) {
-            true
-        } else {
-            xav_amir_soffs_overlap_p(tail(ks), soffs, lo, hi)
-        }
-    }
+pub fn xav_amir_soffs_overlap_p(ks: XaiIntList, soffs: XaiIntIntMap, lo: i64, hi: i64) -> bool {
+    xav_list_any_p((|k| {
+    let off = soffs.get(k);
+    ((lo < al_wrap((off + 8))) && (hi > off))
+}), ks)
 }
 
 /// True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
-pub fn xav_amir_soffs_popped_p(ks: Val, soffs: Val, nrsp_rbp: Val) -> Val {
-    if ks.is_none() {
-        None
-    } else if (soffs.get(head(ks)) < nrsp_rbp) {
-        true
-    } else {
-        xav_amir_soffs_popped_p(tail(ks), soffs, nrsp_rbp)
-    }
+pub fn xav_amir_soffs_popped_p(ks: XaiIntList, soffs: XaiIntIntMap, nrsp_rbp: i64) -> bool {
+    xav_list_any_p((|k| {
+    (soffs.get(k) < nrsp_rbp)
+}), ks)
 }
 
 /// Compare every key in `ks` for identical saved-register stack offsets across two `soffs` maps.
-pub fn xav_amir_soffs_eq_loop(ks: Val, a: Val, b: Val) -> Val {
-    if ks.is_none() {
-        true
-    } else if (b.contains_key(head(ks)) && (a.get(head(ks)) == b.get(head(ks)))) {
-        xav_amir_soffs_eq_loop(tail(ks), a, b)
-    } else {
-        None
-    }
+pub fn xav_amir_soffs_eq_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap) -> bool {
+    xav_list_all_p((|k| {
+    (b.contains_key(k) && (a.get(k) == b.get(k)))
+}), ks)
 }
 
 /// Return true when two callee-saved register offset maps have identical entries.
-pub fn xav_amir_soffs_eq_p(a: Val, b: Val) -> Val {
+pub fn xav_amir_soffs_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool {
     (if (a.len() == b.len()) { xav_amir_soffs_eq_loop(map_keys(a), a, b) } else { None })
 }
 
 /// Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
-pub fn xav_amir_st_eq_p(s1: Val, s2: Val) -> Val {
+pub fn xav_amir_st_eq_p(s1: Vec<Val>, s2: Vec<Val>) -> bool {
     (if (nth(0, s1) == nth(0, s2)) { (if (nth(1, s1) == nth(1, s2)) { (if (nth(2, s1) == nth(2, s2)) { (if (nth(3, s1) == nth(3, s2)) { (if (nth(4, s1) == nth(4, s2)) { (if (nth(5, s1) == nth(5, s2)) { (if (nth(8, s1) == nth(8, s2)) { (if (nth(9, s1) == nth(9, s2)) { (if al_truthy(xav_rslots_eq_p(nth(6, s1), nth(6, s2))) { xav_amir_soffs_eq_p(nth(7, s1), nth(7, s2)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
-pub fn xav_amir_st_merge(old: Val, new: Val, fn_name: Val, blk: Val) -> Val {
+pub fn xav_amir_st_merge(old: Vec<Val>, new: Vec<Val>, fn_name: String, blk: i64) -> Val {
     let rsp1 = nth(0, old);
     let rsp2 = nth(0, new);
     let ns1 = nth(1, old);
@@ -5540,7 +5612,7 @@ pub fn xav_amir_st_merge(old: Val, new: Val, fn_name: Val, blk: Val) -> Val {
 }
 
 /// Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
-pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, prev_nfx: Val, rsp: Val, framed: Val, has_pushi: Val, nslots: Val, amask: Val, aux: Val, vk: Val, rslots: Val, nfx: Val, code_lbls: Val) -> Val {
+pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64, rsp: i64, framed: bool, has_pushi: bool, nslots: i64, amask: i64, aux: i64, vk: i64, rslots: XaiRslotsMap, nfx: i64, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
     let gc_lo = al_wrap((-8 * al_wrap((nslots + 1))));
     match op {
@@ -5710,7 +5782,7 @@ pub fn xav_amir_update_vkind(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Va
 }
 
 /// Step one AIR MIR instruction; enforces CFG, stack balance, and R1-R4 invariants!
-pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, prev_nfx: Val, st: Val, fn_name: Val, idx: Val, meta_ngc: Val, is_jtbl_last: Val, l2b: Val, rt_tbls: Val, code_lbls: Val) -> Val {
+pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64, st: Vec<Val>, fn_name: String, idx: i64, meta_ngc: Val, is_jtbl_last: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet) -> Val {
     let op = head(ins);
     let rsp = nth(0, st);
     let nslots = nth(1, st);
@@ -5975,7 +6047,7 @@ pub fn xav_amir_step_inst(ins: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, 
 }
 
 /// Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
-pub fn xav_vk_clobber_mask_loop(vk: Val, mask: Val, r: Val) -> Val {
+pub fn xav_vk_clobber_mask_loop(vk: i64, mask: i64, r: i64) -> i64 {
     if (r >= 16) {
         vk
     } else {
@@ -5985,7 +6057,7 @@ pub fn xav_vk_clobber_mask_loop(vk: Val, mask: Val, r: Val) -> Val {
 }
 
 /// Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-pub fn xav_amir_exec_blk(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, meta_ngc: Val, is_jtbl: Val, l2b: Val, rt_tbls: Val, code_lbls: Val, catch_edges: Val, prev_ins: Val, prev_vk: Val, prev_aux: Val, prev_nfx: Val) -> Val {
+pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstMap, st: Vec<Val>, fn_name: String, meta_ngc: Val, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64) -> Val {
     if (idx >= end) {
         (true, st, catch_edges, None)
     } else {
@@ -6010,7 +6082,7 @@ pub fn xav_amir_exec_blk(idx: Val, end: Val, imap: Val, st: Val, fn_name: Val, m
 }
 
 /// Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
-pub fn xav_amir_prop_edges(edges: Val, in_states: Val, wl: Val, fn_name: Val) -> Val {
+pub fn xav_amir_prop_edges(edges: XaiEdgeList, in_states: XaiStateMap, wl: XaiIntList, fn_name: String) -> Val {
     if edges.is_none() {
         (true, in_states, wl, None)
     } else {
@@ -6032,8 +6104,8 @@ pub fn xav_amir_prop_edges(edges: Val, in_states: Val, wl: Val, fn_name: Val) ->
     }
 }
 
-/// Pair each successor block ID in `succs` with the same outgoing MIR state `st`.
-pub fn xav_amir_make_edges(succs: Val, st: Val, acc: Val) -> Val {
+/// Pair each successor key in `succs` with the same outgoing state `st`.
+pub fn xav_amir_make_edges<A, B>(succs: Vec<A>, st: B, acc: Vec<(A, B)>) -> Vec<(A, B)> {
     if succs.is_none() {
         acc
     } else {
@@ -6044,7 +6116,7 @@ pub fn xav_amir_make_edges(succs: Val, st: Val, acc: Val) -> Val {
 /// Recognize AIR switch jump-table dispatch:
 ///   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
 /// Collects local "xjta_*" and "xjtd_*" blocks defined in THIS function (never cross-function!).
-pub fn xav_amir_jtbl_find_mov(imap: Val, start_idx: Val, cur_idx: Val, dst_reg: Val, rem: Val) -> Val {
+pub fn xav_amir_jtbl_find_mov(imap: XaiInstMap, start_idx: i64, cur_idx: i64, dst_reg: i64, rem: i64) -> Val {
     if ((cur_idx < start_idx) || (rem < 0)) {
         None
     } else {
@@ -6072,7 +6144,7 @@ pub fn xav_amir_jtbl_find_mov(imap: Val, start_idx: Val, cur_idx: Val, dst_reg: 
 }
 
 /// Collect block IDs for all jump-table arm (`xjta_*`) and default (`xjtd_*`) labels in a function as conservative indirect-jump successors.
-pub fn xav_amir_collect_xjta_loop(llist: Val, l2b: Val, acc: Val) -> Val {
+pub fn xav_amir_collect_xjta_loop(llist: Vec<Val>, l2b: XaiStrIntMap, acc: XaiIntList) -> XaiIntList {
     if llist.is_none() {
         acc
     } else {
@@ -6086,7 +6158,7 @@ pub fn xav_amir_collect_xjta_loop(llist: Val, l2b: Val, acc: Val) -> Val {
 }
 
 /// Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-pub fn xav_amir_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, fn_name: Val) -> Val {
+pub fn xav_amir_block_succs(b: i64, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String) -> Val {
     let br = bmap.get(b);
     let s = nth(0, br);
     let e = nth(1, br);
@@ -6114,7 +6186,7 @@ pub fn xav_amir_block_succs(b: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l
 ///   A) [(1 r src) | (1 r r1) (25 r r2)] (13 r 7) (5 "ne" slow)
 ///   B) [(1 tmp r)] (31 tmp 7) (28 tmp tmp | 10 tmp 0) (5 "ne" slow)
 /// Requires slow != fall-blk (either a trap label or a distinct local block)!
-pub fn xav_amir_fallthrough_fx_mask(imap: Val, s: Val, e: Val, l2b: Val, fall_blk: Val) -> Val {
+pub fn xav_amir_fallthrough_fx_mask(imap: XaiInstMap, s: i64, e: i64, l2b: XaiStrIntMap, fall_blk: i64) -> i64 {
     let i0 = al_wrap((e - 1));
     if (i0 < al_wrap((s + 1))) {
         0
@@ -6170,7 +6242,8 @@ pub fn xav_amir_fallthrough_fx_mask(imap: Val, s: Val, e: Val, l2b: Val, fall_bl
     }
 }
 
-pub fn xav_amir_make_edges_fx(succs: Val, st: Val, fall_blk: Val, fx_mask: Val, acc: Val) -> Val {
+/// Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the fallthrough edge.
+pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: Vec<Val>, fall_blk: i64, fx_mask: i64, acc: XaiEdgeList) -> XaiEdgeList {
     if succs.is_none() {
         acc
     } else {
@@ -6186,7 +6259,7 @@ pub fn xav_amir_make_edges_fx(succs: Val, st: Val, fall_blk: Val, fx_mask: Val, 
 }
 
 /// Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum fallthroughs, and catch edges.
-pub fn xav_amir_wl_loop(wl: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b: Val, in_states: Val, fn_name: Val, meta_ngc: Val, rt_tbls: Val, code_lbls: Val, steps: Val) -> Val {
+pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiIntListMap, imap: XaiInstMap, llist: Vec<Val>, l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: String, meta_ngc: Val, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, steps: i64) -> Val {
     if wl.is_none() {
         (true, "OK")
     } else if (steps <= 0) {
@@ -6219,7 +6292,7 @@ pub fn xav_amir_wl_loop(wl: Val, nb: Val, bmap: Val, imap: Val, llist: Val, l2b:
 }
 
 /// Check entry stack guard (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
-pub fn xav_amir_has_guard_p(insts: Val) -> Val {
+pub fn xav_amir_has_guard_p(insts: Vec<Val>) -> bool {
     if insts.is_none() {
         None
     } else if (pairp(tail(insts)) && pairp(tail(tail(insts))) && (head(insts) == vec![70, 11, 504]) && (nth(1, insts) == vec![22, 4, 11]) && (nth(2, insts) == vec![5, "be", "rt_sb_stack_err"])) {
@@ -6230,7 +6303,7 @@ pub fn xav_amir_has_guard_p(insts: Val) -> Val {
 }
 
 /// Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts)
-pub fn xav_amir_verify_fn(fent: Val, fn_entries: Val, rt_tbls: Val, code_lbls: Val) -> Val {
+pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, code_lbls: XaiStrSet) -> Val {
     if (!(pairp(fent) && (xav_list_len(fent) == 5))) {
         (None, "malformed AIR MIR function entry", 0)
     } else {
@@ -6272,7 +6345,7 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: Val, rt_tbls: Val, code_lbls: V
 }
 
 /// Build the set of all defined function entry labels in a MIR dump so direct call/tailcall targets can be validated.
-pub fn xav_amir_collect_entries(fents: Val, m: Val) -> Val {
+pub fn xav_amir_collect_entries(fents: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
     if fents.is_none() {
         m
     } else {
@@ -6283,7 +6356,7 @@ pub fn xav_amir_collect_entries(fents: Val, m: Val) -> Val {
 }
 
 /// Verify every lowered x86-64 MIR function in a module dump, accumulating total function and instruction counts.
-pub fn xav_amir_verify_fns_loop(fents: Val, fn_entries: Val, rt_tbls: Val, code_lbls: Val, nf: Val, ni: Val) -> Val {
+pub fn xav_amir_verify_fns_loop(fents: Vec<Val>, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, nf: i64, ni: i64) -> Val {
     if fents.is_none() {
         (true, "OK", nf, ni)
     } else {
@@ -6339,21 +6412,26 @@ pub fn xav_verify_air_form(form: Val) -> Val {
 
 /// Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 // !caps: (!fs-ro !try)
-pub fn xav_verify_air_file(air_path: Val) -> Val {
+pub fn xav_verify_air_file(air_path: String) -> Val {
     if (!al_truthy(xav_file_exists_p(air_path))) {
         (None, concat("AIR file not found: ", air_path), 0, 0, 0)
     } else {
-        let tr = xa_try((|| {
-    parse_lisp(read_file(air_path))
+        let rf = xa_try((|| {
+    read_file(air_path)
 }));
-        if (!(vecp(tr) && al_eq(al_at(tr, 0), sym("ok")))) {
-            (None, concat("AIR parse error in ", air_path, ": ", (al_at(tr, 1)).to_string()), 0, 0, 0)
+        if (!(vecp(rf) && al_eq(al_at(rf, 0), sym("ok")))) {
+            (None, concat("AIR parse error in ", air_path, ": ", (al_at(rf, 1)).to_string()), 0, 0, 0)
         } else {
-            let forms = al_at(tr, 1);
-            if forms.is_none() {
-                (None, concat("empty AIR file: ", air_path), 0, 0, 0)
+            let pr = try_parse_lisp(al_at(rf, 1));
+            if (!(vecp(pr) && al_eq(al_at(pr, 0), sym("ok")))) {
+                (None, concat("AIR parse error in ", air_path, ": ", (al_at(pr, 1)).to_string()), 0, 0, 0)
             } else {
-                xav_verify_air_form(head(forms))
+                let forms = al_at(pr, 1);
+                if forms.is_none() {
+                    (None, concat("empty AIR file: ", air_path), 0, 0, 0)
+                } else {
+                    xav_verify_air_form(head(forms))
+                }
             }
         }
     }
@@ -6361,7 +6439,7 @@ pub fn xav_verify_air_file(air_path: Val) -> Val {
 
 /// Compile a `.aln` source file through the compiler's AIR or M4b dump entrypoint into a temporary `.airdump` and run the full AIR+MIR verifier on it.
 // !caps: (!fs-ro !exec !try)
-pub fn xav_verify_lisp_air(comp: Val, lisp_path: Val, td: Val, tag: Val, m4b_p: Val) -> Val {
+pub fn xav_verify_lisp_air(comp: String, lisp_path: String, td: String, tag: String, m4b_p: bool) -> Val {
     let ap = xav_path_join(td, concat(tag, ".airdump"));
     let fn_name = (if al_truthy(m4b_p) { "xa-dump-air-m4b-mir-to" } else { "xa-dump-air-mir-to" });
     let (ok_d, msg_d) = xav_run_cmd(vec![comp, "--call", fn_name, "--aln-file-arg", lisp_path, "--arg", ap], concat("dump-air ", tag));
@@ -6380,35 +6458,23 @@ pub fn xav_air_negative_tests() -> Val {
     vec![cons("air-neg-missing-term", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]]]]]), cons("air-neg-mid-block-term", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("ret"), sym("x")], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-bad-jump-target", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("jump"), sym("nonexistent_blk")]]]]), cons("air-neg-bad-br-target", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.eq"), vec![sym("i"), 1], vec![sym("i"), 1]]], vec![sym("br"), sym("c"), sym("ok_blk"), sym("missing_else")]], vec![sym("block"), sym("ok_blk"), None, vec![sym("ret"), sym("x")]]]]), cons("air-neg-bad-block-arity", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("jump"), sym("join"), sym("x"), sym("x")]], vec![sym("block"), sym("join"), vec![vec![sym("y"), sym("val")]], vec![sym("ret"), sym("y")]]]]), cons("air-neg-dup-ssa-def", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.add"), sym("v0"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-undef-ssa-use", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("v0"), sym("i64")], vec![sym("l.add"), sym("ghost_var"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-non-dom-use", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("b1")], vec![sym("l.eq"), vec![sym("i"), 1], vec![sym("i"), 1]]], vec![sym("br"), sym("c"), sym("left"), sym("right")]], vec![sym("block"), sym("left"), None, vec![sym("="), vec![sym("lv"), sym("i64")], vec![sym("l.val.bits"), sym("x")]], vec![sym("jump"), sym("merge")]], vec![sym("block"), sym("right"), None, vec![sym("jump"), sym("merge")]], vec![sym("block"), sym("merge"), None, vec![sym("="), vec![sym("bad"), sym("i64")], vec![sym("l.add"), sym("lv"), vec![sym("i"), 1]]], vec![sym("ret"), sym("x")]]]]), cons("air-neg-p1-ptr-across-safepoint", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], vec![sym("="), vec![sym("w"), sym("i64")], vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("p"), vec![sym("i"), 0]]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-untagged-alloc", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.alloc"), vec![sym("i"), 24], vec![sym("i"), 0]]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("x"), sym("x")]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-passed-to-call", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_print")], sym("p")]], vec![sym("ret"), sym("r")]]]]), cons("air-neg-p1-ptr-tailcall", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("tailcall.rt"), vec![sym("sym"), sym("rt_b_print")], sym("p")]]]]), cons("air-neg-p1-lying-callee-attrs", vec![sym("air-module"), sym("m"), vec![sym("func"), sym("g"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("c"), sym("val")], vec![sym("h.cons"), sym("x"), sym("x")]], vec![sym("ret"), sym("c")]]], vec![sym("func"), sym("f"), vec![vec![sym("x"), sym("val")]], sym("->"), vec![sym("val")], vec![sym("block"), sym("entry"), vec![vec![sym("x"), sym("val")]], vec![sym("="), vec![sym("p"), sym("ptr")], vec![sym("l.addr"), sym("x")]], vec![sym("="), vec![sym("r"), sym("val")], vec![sym("call"), vec![sym("sym"), sym("g")], sym("x")]], vec![sym("="), vec![sym("w"), sym("i64")], vec![sym("l.load"), vec![sym("type"), sym("i64")], sym("p"), vec![sym("i"), 0]]], vec![sym("ret"), sym("r")]]]]), xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, vec![0, "xfn_aneg12"], vec![4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, vec![0, "xfn_aneg13"], vec![7, 9999], vec![21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, None, vec![0, "xfn_aneg14"], vec![4, 0, 8], vec![21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, vec![0, "xfn_aneg15"], vec![10, 7, 0], vec![5, "e", 1], vec![18, 0], vec![0, 1], vec![21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, vec![0, "xfn_aneg16"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![92, 0, 7], vec![93, 0, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, vec![0, "xfn_aneg17"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![140, "e", 3], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, vec![0, "xfn_aneg18"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![92, 0, 7], vec![96, 5, -24, 0], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, vec![0, "xfn_aneg19"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![4, 3, 16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, vec![0, "xfn_aneg20"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![4, 0, 0], vec![3, 5, 8, 0], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, vec![0, "xfn_aneg21"], vec![12, 4, 8], vec![9, "rt_b_cons"], vec![11, 4, 8], vec![21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, vec![0, "xfn_aneg22"], vec![18, 5], vec![1, 5, 4], vec![20, 40], vec![18, 3], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, vec![0, "xfn_aneg23"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 7, 0], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, vec![0, "xfn_aneg24"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![4, 11, 2], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, vec![0, "xfn_aneg25"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![15, 11, "xjtbl_0"], vec![44, 11, 11, 0], vec![4, 11, 12345], vec![60, 11], vec![0, "xjta_0"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, vec![0, "xfn_aneg26"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![1, 11, 0], vec![31, 11, 7], vec![28, 11, 11], vec![5, "ne", 1], vec![0, 1], vec![4, 11, 2], vec![37, 0, 11], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, vec![0, "xfn_aneg27"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 1], vec![72, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, vec![0, "xfn_aneg28"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![2, 0, 5, -1], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, vec![0, "xfn_aneg29"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![14, 10, 12, 16], vec![9, "rt_b_equal"], vec![1, 12, 10], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, vec![0, "xfn_aneg30"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![1, 10, 12], vec![9, "rt_b_equal"], vec![11, 10, 1], vec![3, 5, -24, 10], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, vec![0, "xfn_aneg31"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![9, "rt_b_cons"], vec![3, 5, -24, 1], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, vec![0, "xfn_aneg32"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![14, 10, 12, -4096], vec![14, 12, 10, 8], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, vec![0, "xfn_aneg33"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![11, 4, 88], vec![20, 999999], vec![12, 4, 80], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, vec![0, "xfn_aneg34"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 0], vec![11, 0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, vec![0, "xfn_aneg35"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![15, 0, "xfn_aneg35"], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, vec![0, "xfn_aneg36"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![18, 3], vec![12, 4, 64], vec![2, 3, 5, -16], vec![1, 4, 5], vec![11, 4, 8], vec![18, 0], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, vec![0, "xfn_aneg37"], vec![18, 5], vec![19, 0], vec![18, 0], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, vec![0, "xfn_aneg38"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![31, 0, 1], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, vec![0, "xfn_aneg39"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 8], vec![62, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, vec![0, "xfn_aneg40"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![61, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, vec![0, "xfn_aneg41"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 0, 7], vec![148, 0, 0, 0, 0, 0], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, vec![0, "xfn_aneg42"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![0, "xstr_mir_code"], vec![15, 0, "xstr_mir_code"], vec![11, 0, 2], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])]
 }
 
-/// Run every AIR/MIR negative fault-injection test and fail if any malformed module is erroneously accepted.
+/// Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 // !caps: !io
-pub fn xav_run_air_neg_loop(tests: Val, cnt: Val, verbose: Val) -> Val {
-    if tests.is_none() {
-        (true, cnt, None)
-    } else {
-        let tc = head(tests);
-        let tname = head(tc);
-        let form = tail(tc);
-        let (ok, msg, _af, _mf, _mi) = xav_verify_air_form(form);
-        if al_truthy(ok) {
-            (None, cnt, concat("AIR negative test FAILED to reject: ", tname))
-        } else {
-            if al_truthy(verbose) {
-                print(concat("  [OK-REJECT] ", tname, " -> ", msg));
-            }
-            xav_run_air_neg_loop(tail(tests), al_wrap((cnt + 1)), verbose)
-        }
-    }
+pub fn xav_run_air_neg_loop(tests: XaiNegCaseList, cnt: i64, verbose: Val) -> Val {
+    xav_run_neg_cases(tests, cnt, verbose, "AIR negative test FAILED to reject: ", (|form| {
+    let (ok, msg, _af, _mf, _mi) = xav_verify_air_form(form);
+    cons(ok, msg)
+}))
 }
 
 /// Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
-pub fn xav_air_self_test_targets() -> Val {
+pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![cons("hello_pure", "examples/hello_pure.aln"), cons("multicore_actors", "examples/multicore_actors.aln"), cons("verif_targets", "bench/verify/verif_targets.aln"), cons("mini_alien", "bench/mini_alien.aln")]
 }
 
 /// Dump and verify every positive self-test target under both `--backend air` and `--backend air-m4b`, totaling verified AIR and MIR counts.
 // !caps: (!io !fs-ro !exec !try)
-pub fn xav_run_air_pos_loop(targets: Val, comp: Val, td: Val, tot_af: Val, tot_mf: Val, tot_mi: Val, verbose: Val) -> Val {
+pub fn xav_run_air_pos_loop(targets: XaiStrPairList, comp: String, td: String, tot_af: i64, tot_mf: i64, tot_mi: i64, verbose: Val) -> Val {
     if targets.is_none() {
         (true, tot_af, tot_mf, tot_mi, None)
     } else {
@@ -6441,7 +6507,7 @@ pub fn xav_run_air_pos_loop(targets: Val, comp: Val, td: Val, tot_af: Val, tot_m
 
 /// Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
 // !caps: (!io !fs-ro !exec !try)
-pub fn xav_run_air_suite(comp: Val, td: Val, verbose: Val) -> Val {
+pub fn xav_run_air_suite(comp: String, td: String, verbose: Val) -> Val {
     let (ok_p, af, mf, mi, err_p) = xav_run_air_pos_loop(xav_air_self_test_targets(), comp, td, 0, 0, 0, verbose);
     if ok_p.is_none() {
         (None, err_p)
@@ -6458,7 +6524,7 @@ pub fn xav_run_air_suite(comp: Val, td: Val, verbose: Val) -> Val {
 
 /// Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, and encoder cross-check.
 // !caps: (!io !fs !exec !try)
-pub fn xav_run_self_test(comp: Val, td: Val, verbose: Val) -> Val {
+pub fn xav_run_self_test(comp: String, td: String, verbose: Val) -> Val {
     xav_bind_ok(xav_fail2, (ok_pos(tot_fns0, tot_insts0, err_pos))(xav_run_pos_targets_loop(xav_self_test_targets(), comp, td, 0, 0, verbose))((ok_ci(err_ci, ci_fns, ci_insts))(xav_run_cmp_i_reg(comp, td), err_ci), {
     let tot_fns = al_wrap((tot_fns0 + ci_fns));
     let tot_insts = al_wrap((tot_insts0 + ci_insts));
@@ -6491,7 +6557,7 @@ pub fn xav_print_help() -> Val {
 /// resolved), never CWD-relative: running a tool inside an untrusted checkout must not
 /// execute that checkout's build/ binaries.  Explicit --flag <path> overrides still win.
 /// Find the index of the final '/' separator in a path string, or -1 if none.
-pub fn xav_last_slash(s: Val, i: Val) -> Val {
+pub fn xav_last_slash(s: String, i: i64) -> i64 {
     if (i < 0) {
         -1
     } else if (al_at(s, i) == 47) {
@@ -6522,7 +6588,7 @@ pub fn xav_self_dir() -> Val {
 }
 
 /// Build a sibling binary path under the verifier's own install directory.
-pub fn xav_default_path(dir: Val, name: Val) -> Val {
+pub fn xav_default_path(dir: Val, name: String) -> String {
     if dir.is_none() {
         ""
     } else if (dir == "/") {
@@ -6534,7 +6600,7 @@ pub fn xav_default_path(dir: Val, name: Val) -> Val {
 
 /// Populate the default sibling alien-compiler path when --compiler was not supplied.
 // !caps: !exec
-pub fn xav_fill_defaults(cfg: Val) -> Val {
+pub fn xav_fill_defaults(cfg: XaiCfgMap) -> XaiCfgMap {
     if cfg.get("compiler").is_none() {
         map_put(cfg, "compiler", xav_default_path(xav_self_dir(), "alien-compiler"))
     } else {
@@ -6543,7 +6609,7 @@ pub fn xav_fill_defaults(cfg: Val) -> Val {
 }
 
 /// Construct the default CLI configuration map before argument parsing.
-pub fn xav_default_cfg() -> Val {
+pub fn xav_default_cfg() -> XaiCfgMap {
     let m = HashMap::new();
     let m_2 = map_put(m, "file", None);
     let m_3 = map_put(m_2, "ir-file", None);
@@ -6560,7 +6626,7 @@ pub fn xav_default_cfg() -> Val {
 }
 
 /// Parse CLI flags and option values into the configuration map, rejecting unknown or incomplete flags.
-pub fn xav_parse_args_loop(args: Val, cfg: Val) -> Val {
+pub fn xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> (bool, Val) {
     if args.is_none() {
         cons(true, cfg)
     } else {
@@ -6612,7 +6678,7 @@ pub fn xav_parse_args_loop(args: Val, cfg: Val) -> Val {
 
 /// Clean up the scratch directory, print timed PASS/FAIL summary, and return exit code 0 or 1.
 // !caps: (!io !fs-ro !exec)
-pub fn xav_finish(td: Val, t0: Val, ok_p: Val, msg: Val) -> Val {
+pub fn xav_finish(td: Val, t0: Val, ok_p: bool, msg: String) -> i64 {
     let _rm = xav_rm_rf(td);
     let ms = xav_ms_since(t0);
     if al_truthy(ok_p) {
@@ -6626,7 +6692,7 @@ pub fn xav_finish(td: Val, t0: Val, ok_p: Val, msg: Val) -> Val {
 
 /// Verify a single .aln source file under -O1, -O2, or both according to CLI flags.
 // !caps: (!io !fs-ro !exec !try)
-pub fn xav_run_file_mode(cfg: Val, td: Val, t0: Val) -> Val {
+pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     let comp = cfg.get("compiler");
     let lp = cfg.get("file");
     let air_p = cfg.get("air");

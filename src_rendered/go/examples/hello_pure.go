@@ -1,8 +1,13 @@
-// [Alien pure view (go) | 8 fns, 3 structs | 0 effectful]
+// [Alien pure view (go) | 11 fns, 3 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alAt(v any, i int64) any {
@@ -16,6 +21,28 @@ func alAt(v any, i int64) any {
 	default:
 		return nil
 	}
+}
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
 }
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -41,7 +68,19 @@ func alSub(s any, i, j int64) any {
 }
 func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
-func alGet(m map[any]any, k any) any { return m[k] }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -145,6 +184,22 @@ func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) 
 	return result
 }
 
+type EntryVec = []int64
+
+type ScoreMap = map[string]int64
+
+type EntryIndex = map[string]EntryVec
+
+// Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+func swap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A } {
+	return alCons(alTail(p), alHead(p))
+}
+
+// Applies a statically checked unary endomorphism twice to a polymorphic value.
+func applyTwice[A any](f func(A) A, x A) A {
+	return f(f(x))
+}
+
 // Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 // local
 func clampPos(x int64) int64 {
@@ -160,17 +215,17 @@ func clampPos(x int64) int64 {
 	return result
 }
 
-// Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates.
+// Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
 // local
-// !unique: m: !map, -> !map
-func buildUniqueIndex(i int64, n int64, m map[any]any) map[any]any {
+// !unique: m: (!map str entryvec), -> (!map str entryvec)
+func buildUniqueIndex(i int64, n int64, m map[string]EntryVec) map[string]EntryVec {
 	if (i >= n) {
 		return m
 	} else {
 		k := alCat("agent-", alStr(i))
-		var v0 []any = []any{0, 0} // !unique
-		var v1 []any = alPut(v0, 0, i) // !unique
-		var v2 []any = alPut(v1, 1, (i * i)) // !unique
+		var v0 []int64 = []any{0, 0} // !unique
+		var v1 []int64 = alPut(v0, 0, i) // !unique
+		var v2 []int64 = alPut(v1, 1, (i * i)) // !unique
 		return buildUniqueIndex((i + 1), n, alPut(m, k, v2))
 	}
 }
@@ -188,7 +243,7 @@ func bumpI32(iv []int32, i int64, n int64) []int32 {
 
 // Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
 // local
-func simdSummary() any {
+func simdSummary() []int64 {
 	fv := f32VecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
 	fv2 := f32VecScale(fv, f64(2))
 	fdot := f64ToInt(f32VecDot(fv, fv2))
@@ -203,24 +258,37 @@ func simdSummary() any {
 
 // Returns map length along with the indexed id and square for key as multiple return values.
 // local
-func stats(m map[any]any, key string) (any, any, any) {
-	var v []any = alGet(m, key)
-	return alLen(m), alAt(v, 0), alAt(v, 1)
+func stats(m EntryIndex, key string) (any, any, any) {
+	var v EntryVec = alMapGetOr(m, key, []any{0, 0})
+	return alLen(m), alVecGetOr(v, 0, 0), alVecGetOr(v, 1, 0)
 }
 
-// End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*.
+// Looks up a default score from a typed ScoreMap with a non-negative fallback.
+// local
+func defaultScore(m ScoreMap, key string) int64 {
+	return alMapGetOr(m, key, 0)
+}
+
+// End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
+// checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
 func demo() any {
-	boxed := adt_core__makeBox(clampPos(21))
+	seedPair := swap(alCons(0, 19))
+	seedVal := applyTwice(func(n any) any {
+	return (n + 1)
+}, alHead(seedPair))
+	boxed := adt_core__makeBox(clampPos(seedVal))
 	optHit := AdtCore__Some{Val: AdtCore__Ok{Val: adt_core__boxVal(boxed)}}
 	optMiss := AdtCore__None{}
+	var defaults ScoreMap = map[any]any{"fallback": 7}
+	fallback := defaultScore(defaults, "fallback")
 	arenaRes := func() any {
 	// with-arena
-	var m0 map[any]any = map[any]any{} // !unique
-	var m1 map[any]any = buildUniqueIndex(0, 100, m0) // !unique
+	var m0 map[string]EntryVec = map[any]any{} // !unique
+	var m1 map[string]EntryVec = buildUniqueIndex(0, 100, m0) // !unique
 	origCnt := alLen(m1)
-	var m2 map[any]any = alDel(m1, "agent-0") // !unique
+	var m2 map[string]EntryVec = alDel(m1, "agent-0") // !unique
 	sScore := adt_core__scoreResult(optHit)
-	sNone := adt_core__unwrapOr(optMiss, 7)
+	sNone := adt_core__unwrapOr(optMiss, fallback)
 	cnt, id, sq := stats(m2, "agent-42")
 	return []any{origCnt, cnt, id, sq, sScore, sNone}
 }()

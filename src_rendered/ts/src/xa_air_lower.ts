@@ -66,13 +66,31 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of SSA variable names, diagnostic messages, or reserved identifier strings. */
+export type XaAirLStrList = readonly string[];
+
+/** List of generated or parameter symbol names in AST lowering. */
+export type XaAirLSymList = readonly string[];
+
+/** Pair of AIR-H opcode strings for compound accessor expansions (`cadr`/`cddr`/etc.). */
+export type XaAirLStrPair = [string, string];
+
+/** String-to-string lookup map used by lowering environments and kind maps. */
+export type XaAirLStrMap = ReadonlyMap<string, string>;
+
+/** String membership set used by Tarjan SCC and f64 box-elision analyses. */
+export type XaAirLStrSet = ReadonlyMap<string, boolean>;
+
+/** Function-name to effect-bitmask map used by interprocedural effect summarization. */
+export type XaAirLEffMap = ReadonlyMap<string, bigint>;
+
 /** Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]). */
-export function xaAirLFixnumFits(n: unknown): unknown {
+export function xaAirLFixnumFits(n: unknown): boolean {
   return (al_bool((n >= -1152921504606846976n)) && al_bool((n <= 1152921504606846975n)));
 }
 
 /** Test whether a value is a symbol whose print name equals the target string. */
-export function xaAirLSymEq(s: unknown, target: unknown): unknown {
+export function xaAirLSymEq(s: unknown, target: string): boolean {
   return (symbolp(s) && al_equal(symbolToString(s), target));
 }
 
@@ -86,7 +104,7 @@ export function xaAirLHeadName(expr: unknown): unknown {
 }
 
 /** Concatenate verifier error entries into a single `; `-delimited diagnostic string. */
-export function xaAirLJoinErrs(errs: unknown, acc: unknown): unknown {
+export function xaAirLJoinErrs(errs: unknown, acc: string): string {
   if ((errs === null)) {
     return acc;
   } else if (pairp(errs)) {
@@ -105,7 +123,7 @@ export function xaAirLJoinErrs(errs: unknown, acc: unknown): unknown {
 }
 
 /** Build an AIR return-type list containing the requested count of `val` entries. */
-export function xaAirLNVals(n: unknown, acc: unknown): unknown {
+export function xaAirLNVals(n: bigint, acc: XaAirLStrList): XaAirLStrList {
   if ((n <= 0n)) {
     return acc;
   } else {
@@ -114,7 +132,7 @@ export function xaAirLNVals(n: unknown, acc: unknown): unknown {
 }
 
 /** Take the first N elements of a list, padding missing tail slots with nil. */
-export function xaAirLTakeN(xs: unknown, n: unknown, acc: unknown): unknown {
+export function xaAirLTakeN(xs: readonly unknown[], n: bigint, acc: readonly unknown[]): readonly unknown[] {
   if ((n <= 0n)) {
     return reverse(acc);
   } else if ((xs === null)) {
@@ -125,7 +143,7 @@ export function xaAirLTakeN(xs: unknown, n: unknown, acc: unknown): unknown {
 }
 
 /** Wrap SSA variable names into `(var <name>)` AIR instruction operands. */
-export function xaAirLMapVars(vnames: unknown, acc: unknown): unknown {
+export function xaAirLMapVars(vnames: XaAirLStrList, acc: readonly unknown[]): readonly unknown[] {
   if ((vnames === null)) {
     return reverse(acc);
   } else {
@@ -134,7 +152,7 @@ export function xaAirLMapVars(vnames: unknown, acc: unknown): unknown {
 }
 
 /** Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`). */
-export function xaAirLBangSymP(x: unknown): unknown {
+export function xaAirLBangSymP(x: unknown): boolean {
   return (symbolp(x) ? (() => {
   const s = symbolToString(x);
   return (al_bool((al_len(s) > 1n)) && al_bool((al_at(s, 0n) === 33n)));
@@ -142,7 +160,7 @@ export function xaAirLBangSymP(x: unknown): unknown {
 }
 
 /** Check that a syntactic keyword is not shadowed by a lexical binding or user function. */
-export function xaAirLKwFreeP(nm: unknown, env: unknown, fnSigs: unknown): unknown {
+export function xaAirLKwFreeP(nm: string, env: unknown, fnSigs: unknown): boolean {
   return (al_bool((xaSbHasP(nm, env) === null)) && al_bool((xaSbHasP(nm, fnSigs) === null)));
 }
 
@@ -738,9 +756,11 @@ export function xaAirLGuardKind(typ: unknown): unknown {
     const hs = stringDowncase(symbolToString(head(typ)));
     if (al_equal(hs, "pair")) {
       return "pair";
-    } else if ((al_equal(hs, "vec") || al_equal(hs, "vector"))) {
+    } else if (al_equal(hs, "list")) {
+      return "list";
+    } else if ((al_equal(hs, "vec") || al_equal(hs, "vector") || al_equal(hs, "!vec"))) {
       return "vec";
-    } else if (al_equal(hs, "map")) {
+    } else if ((al_equal(hs, "map") || al_equal(hs, "!map"))) {
       return "map";
     } else {
       return null;
@@ -1797,7 +1817,7 @@ export function xaAirLPredKind(hn: unknown): unknown {
 }
 
 /** Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode. */
-export function xaAirLCmpOp(hn: unknown): unknown {
+export function xaAirLCmpOp(hn: string): unknown {
   if (al_equal(hn, "<")) {
     return "h.lt";
   } else if (al_equal(hn, "<=")) {
@@ -1828,7 +1848,7 @@ export function xaAirLCmpOp(hn: unknown): unknown {
 }
 
 /** Map a unary structural builtin (`car`, `cdr`, `vec-len`, `string-length`) to its AIR-H opcode. */
-export function xaAirLUnaryHOp(hn: unknown): unknown {
+export function xaAirLUnaryHOp(hn: string): unknown {
   if (al_equal(hn, "car")) {
     return "h.car";
   } else if (al_equal(hn, "cdr")) {
@@ -1843,7 +1863,7 @@ export function xaAirLUnaryHOp(hn: unknown): unknown {
 }
 
 /** Expand 2-deep cons accessors (`cadr`, `cddr`, `caar`, `cdar`) into ordered pairs of `h.car`/`h.cdr` opcodes. */
-export function xaAirLCompoundPairOps(hn: unknown): unknown {
+export function xaAirLCompoundPairOps(hn: string): unknown {
   if (al_equal(hn, "cadr")) {
     return cons("h.cdr", "h.car");
   } else if (al_equal(hn, "cddr")) {
@@ -1858,7 +1878,7 @@ export function xaAirLCompoundPairOps(hn: unknown): unknown {
 }
 
 /** Map a binary fixnum, pair, vector, string-byte, or map builtin to its AIR-H opcode. */
-export function xaAirLBinaryHOp(hn: unknown): unknown {
+export function xaAirLBinaryHOp(hn: string): unknown {
   if (al_equal(hn, "fx+")) {
     return "h.fx.add";
   } else if (al_equal(hn, "fx*")) {
@@ -5643,7 +5663,7 @@ export function xaAirLBuildLeffAdj(infos: unknown, leffM: unknown, adjM: unknown
 }
 
 /** Linear membership test for a string in a callee list (used to detect direct self-recursion cycles). */
-export function xaAirLHasStrP(xs: unknown, target: unknown): unknown {
+export function xaAirLHasStrP(xs: XaAirLStrList, target: string): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(head(xs), target)) {
@@ -5654,7 +5674,7 @@ export function xaAirLHasStrP(xs: unknown, target: unknown): unknown {
 }
 
 /** Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set. */
-export function xaAirLTarjanPopScc(sccStk: unknown, onScc: unknown, root: unknown, sccAcc: unknown): unknown {
+export function xaAirLTarjanPopScc(sccStk: XaAirLStrList, onScc: XaAirLStrSet, root: string, sccAcc: XaAirLStrList): readonly unknown[] {
   if ((sccStk === null)) {
     return [sccAcc, null, onScc];
   } else {
@@ -5671,7 +5691,7 @@ export function xaAirLTarjanPopScc(sccStk: unknown, onScc: unknown, root: unknow
 }
 
 /** Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC. */
-export function xaAirLSccCalleesEff(callees: unknown, effM: unknown, acc: unknown): unknown {
+export function xaAirLSccCalleesEff(callees: XaAirLStrList, effM: XaAirLEffMap, acc: bigint): bigint {
   if ((callees === null)) {
     return acc;
   } else {
@@ -5860,7 +5880,7 @@ export function xaAirLLowerModFormsOpts(modName: unknown, forms: unknown, topFnN
 }
 
 /** Test whether a string appears in a list of strings (used for reserved-name and capability-list checks). */
-export function xaAirLCmodInStrListP(s: unknown, xs: unknown): unknown {
+export function xaAirLCmodInStrListP(s: string, xs: XaAirLStrList): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(s, head(xs))) {
@@ -5871,7 +5891,7 @@ export function xaAirLCmodInStrListP(s: unknown, xs: unknown): unknown {
 }
 
 /** Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`. */
-export function xaAirLCmodTagSymName(pt: unknown): unknown {
+export function xaAirLCmodTagSymName(pt: string): string {
   const low = stringDowncase(pt);
   if (((al_len(low) >= 7n) && al_equal(al_sub(low, 0n, 7n), "struct:"))) {
     return ("__struct_" + al_sub(low, 7n, al_len(low)));
@@ -5881,7 +5901,7 @@ export function xaAirLCmodTagSymName(pt: unknown): unknown {
 }
 
 /** Collapse a function body expression list into a single expression (wrapping multi-form bodies in `progn`). */
-export function xaAirLCmodBodyExpr(body: unknown): unknown {
+export function xaAirLCmodBodyExpr(body: readonly unknown[]): unknown {
   if ((body === null)) {
     return null;
   } else if ((tail(body) === null)) {
@@ -5898,6 +5918,8 @@ export function xaAirLCmodBodyExpr(body: unknown): unknown {
 export function xaAirLCmodStructGuardExpr(varSym: unknown, pt: unknown, cmod: unknown): unknown {
   if ((!stringp(pt))) {
     return null;
+  } else if (al_equal(pt, "pvec")) {
+    return [sym("and"), [sym("__xa_b_vecp"), varSym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), varSym], 5n], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), varSym, 0n], [sym("quote"), sym("__pvec")]]];
   } else {
     const nf = xaTypStructNf(pt, cmod);
     if (numberp(nf)) {
@@ -5953,7 +5975,7 @@ export function xaAirLCmodHasStructParamP(ptypes: unknown, cmod: unknown): unkno
 }
 
 /** Zip parameter symbols with their declared types in reverse order for inside-out guard wrapping. */
-export function xaAirLCmodRevParamTypes(params: unknown, ptypes: unknown, pacc: unknown, tacc: unknown): unknown {
+export function xaAirLCmodRevParamTypes(params: readonly unknown[], ptypes: readonly unknown[], pacc: readonly unknown[], tacc: readonly unknown[]): [readonly unknown[], readonly unknown[]] {
   if ((params === null)) {
     return cons(pacc, tacc);
   } else {
@@ -5964,7 +5986,7 @@ export function xaAirLCmodRevParamTypes(params: unknown, ptypes: unknown, pacc: 
 }
 
 /** Wrap a function body in nested `if` runtime struct/ADT parameter guards preserving left-to-right check order. */
-export function xaAirLCmodWrapParamGuardsRev(rparams: unknown, rptypes: unknown, body: unknown, cmod: unknown): unknown {
+export function xaAirLCmodWrapParamGuardsRev(rparams: readonly unknown[], rptypes: readonly unknown[], body: readonly unknown[], cmod: unknown): readonly unknown[] {
   if (((rparams === null) || (rptypes === null))) {
     return body;
   } else {
@@ -5981,7 +6003,7 @@ export function xaAirLCmodWrapParamGuardsRev(rparams: unknown, rptypes: unknown,
  * `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
  * are alpha-renamed first.
  */
-export function xaAirLCmodGuardReservedNames(): unknown {
+export function xaAirLCmodGuardReservedNames(): XaAirLStrList {
   return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"];
 }
 
@@ -5989,7 +6011,7 @@ export function xaAirLCmodGuardReservedNames(): unknown {
  * Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
  * struct/ADT guards.
  */
-export function xaAirLCmodAnyReservedParamP(params: unknown): unknown {
+export function xaAirLCmodAnyReservedParamP(params: readonly unknown[]): boolean {
   if ((params === null)) {
     return null;
   } else if ((symbolp(head(params)) && al_truthy(xaAirLCmodInStrListP(String(head(params)), xaAirLCmodGuardReservedNames())))) {
@@ -6003,7 +6025,7 @@ export function xaAirLCmodAnyReservedParamP(params: unknown): unknown {
  * Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
  * by user parameters.
  */
-export function xaAirLCmodGuardFreshParams(params: unknown, idx: unknown, acc: unknown): unknown {
+export function xaAirLCmodGuardFreshParams(params: readonly unknown[], idx: bigint, acc: XaAirLSymList): XaAirLSymList {
   if ((params === null)) {
     return reverse(acc);
   } else {
@@ -6015,7 +6037,7 @@ export function xaAirLCmodGuardFreshParams(params: unknown, idx: unknown, acc: u
  * Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
  * skipping a fixnum-only return guard).
  */
-export function xaAirLCmodRawI64RefP(body: unknown): unknown {
+export function xaAirLCmodRawI64RefP(body: readonly unknown[]): boolean {
   if ((pairp(body) && (tail(body) === null))) {
     const e = head(body);
     return (pairp(e) && (symbolp(head(e)) && al_equal(String(head(e)), "__xa_raw_i64_ref")));
@@ -6057,7 +6079,7 @@ export function xaAirLCmodRawI64CtorP(rtype: unknown, body: unknown, cmod: unkno
 export function xaAirLCmodTypeSymName(tc: unknown, allowbig: unknown): unknown {
   if ((al_truthy(allowbig) && al_equal(tc, 1n))) {
     return null;
-  } else if (((tc === null) || al_equal(tc, 0n) || al_equal(tc, "bool"))) {
+  } else if (((tc === null) || al_equal(tc, 0n) || al_equal(tc, "bool") || al_equal(tc, "pvec"))) {
     return null;
   } else if (al_equal(tc, 1n)) {
     return "i64";
@@ -7473,7 +7495,7 @@ export function xaAirH2lKnownVecNewP(opnd: unknown, valtbl: unknown): unknown {
 }
 
 /** Repeatedly divide by 2 to find the exponent `k` (<= 59) of a power-of-two integer, or return -1. */
-export function xaAirH2lPow2ExpLoop(n: unknown, k: unknown): unknown {
+export function xaAirH2lPow2ExpLoop(n: unknown, k: bigint): bigint {
   if ((k > 59n)) {
     return -1n;
   } else if ((n === 1n)) {
@@ -7486,7 +7508,7 @@ export function xaAirH2lPow2ExpLoop(n: unknown, k: unknown): unknown {
 }
 
 /** Return `k >= 1` when `n` is a positive integer power of two (`2^k`), or -1 otherwise. */
-export function xaAirH2lPow2Exp(n: unknown): unknown {
+export function xaAirH2lPow2Exp(n: unknown): bigint {
   if (((!numberp(n)) || f64p(n) || (n <= 1n))) {
     return -1n;
   } else {
@@ -7495,7 +7517,7 @@ export function xaAirH2lPow2Exp(n: unknown): unknown {
 }
 
 /** Compute `2^k` iteratively for building power-of-two modulo bitmasks. */
-export function xaAirH2lPow2ValLoop(k: unknown, acc: unknown): unknown {
+export function xaAirH2lPow2ValLoop(k: bigint, acc: unknown): unknown {
   if ((k <= 0n)) {
     return acc;
   } else {
@@ -9245,12 +9267,12 @@ export function xaAirH2lScanF64UsesBlks(blocks: unknown, b: unknown, nb: unknown
 }
 
 /** Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`. */
-export function xaAirH2lBuildElideSet(cands: unknown, mustBox: unknown, acc: unknown): unknown {
+export function xaAirH2lBuildElideSet(cands: XaAirLStrList, mustBox: XaAirLStrSet, acc: XaAirLStrSet): XaAirLStrSet {
   if ((cands === null)) {
     return acc;
   } else {
     const v = head(cands);
-    return xaAirH2lBuildElideSet(tail(cands), mustBox, (al_truthy(xaSbHasP(v, mustBox)) ? acc : xaSbPut(v, true, acc)));
+    return xaAirH2lBuildElideSet(tail(cands), mustBox, (mustBox.has(v) ? acc : mapPut(acc, v, true)));
   }
 }
 
@@ -9258,7 +9280,7 @@ export function xaAirH2lBuildElideSet(cands: unknown, mustBox: unknown, acc: unk
  * Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers
  * so their heap boxing can be skipped.
  */
-export function xaAirH2lF64ElideSet(blocks: unknown, nb: unknown, valtbl: unknown, subst: unknown, kmap: unknown): unknown {
+export function xaAirH2lF64ElideSet(blocks: readonly unknown[], nb: bigint, valtbl: unknown, subst: unknown, kmap: unknown): XaAirLStrSet {
   const dr = xaAirH2lScanF64DefsBlks(blocks, 0n, nb, valtbl, subst, kmap, new Map(), null);
   const cands = tail(dr);
   if ((cands === null)) {
@@ -9300,7 +9322,7 @@ export function xaAirH2lBlksLoop(blocks: unknown, b: unknown, nb: unknown, valtb
 }
 
 /** Check whether a block contains any arena or catch region enter/exit instruction. */
-export function xaAirH2lInstsHasRegionP(insts: unknown, i: unknown, n: unknown): unknown {
+export function xaAirH2lInstsHasRegionP(insts: readonly unknown[], i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return null;
   } else {
@@ -9317,7 +9339,7 @@ export function xaAirH2lInstsHasRegionP(insts: unknown, i: unknown, n: unknown):
  * Check whether a function contains any region or handler block (which disables shared trap blocks
  * across region boundaries).
  */
-export function xaAirH2lFnHasRegionP(blocks: unknown, b: unknown, nb: unknown): unknown {
+export function xaAirH2lFnHasRegionP(blocks: readonly unknown[], b: bigint, nb: bigint): boolean {
   if ((b >= nb)) {
     return null;
   } else {

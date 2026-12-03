@@ -1,0 +1,214 @@
+// [Alien pure view (rust) | 16 fns, 2 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+
+pub mod result {
+    // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Option<A> {
+        None,
+        Some(A),
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Result<Ok, Err> {
+        Ok(Ok),
+        Err(Err),
+    }
+
+    /// Extracts the payload from Some or yields the fallback on None without raising.
+    pub fn option_unwrap_or<A>(o: Option<A>, default: A) -> A {
+        match o {
+            result::Option::None => {
+                default
+            }
+            result::Option::Some(v) => {
+                v
+            }
+        }
+    }
+
+    /// Transforms a Some payload with a pure unary function while preserving None.
+    pub fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B> {
+        match o {
+            result::Option::None => {
+                result::Option::None
+            }
+            result::Option::Some(v) => {
+                result::Option::Some(f(v))
+            }
+        }
+    }
+
+    /// Chains a fallible Option-returning step over Some, short-circuiting on None.
+    pub fn option_and_then<A, B>(o: Option<A>, f: impl Fn(A) -> Option<B>) -> Option<B> {
+        match o {
+            result::Option::None => {
+                result::Option::None
+            }
+            result::Option::Some(v) => {
+                f(v)
+            }
+        }
+    }
+
+    /// Returns the primary Option when present, falling back to an alternative Option on None.
+    pub fn option_or<A>(o: Option<A>, alt: Option<A>) -> Option<A> {
+        match o {
+            result::Option::None => {
+                alt
+            }
+            result::Option::Some(_) => {
+                o
+            }
+        }
+    }
+
+    /// Extracts the payload from Ok or yields the fallback on Err without raising.
+    pub fn result_unwrap_or<Ok, Err>(r: Result<Ok, Err>, default: Ok) -> Ok {
+        match r {
+            result::Result::Ok(v) => {
+                v
+            }
+            result::Result::Err(_e) => {
+                default
+            }
+        }
+    }
+
+    /// Transforms an Ok payload with a pure unary function while re-wrapping Err unchanged.
+    pub fn result_map<Ok, Ok2, Err>(r: Result<Ok, Err>, f: impl Fn(Ok) -> Ok2) -> Result<Ok2, Err> {
+        match r {
+            result::Result::Ok(v) => {
+                result::Result::Ok(f(v))
+            }
+            result::Result::Err(e) => {
+                result::Result::Err(e)
+            }
+        }
+    }
+
+    /// Transforms an Err payload with a pure unary function while re-wrapping Ok unchanged.
+    pub fn result_map_err<Ok, Err, Err2>(r: Result<Ok, Err>, f: impl Fn(Err) -> Err2) -> Result<Ok, Err2> {
+        match r {
+            result::Result::Ok(v) => {
+                result::Result::Ok(v)
+            }
+            result::Result::Err(e) => {
+                result::Result::Err(f(e))
+            }
+        }
+    }
+
+    /// Chains a fallible Result-returning step over Ok, short-circuiting and re-wrapping Err.
+    pub fn result_and_then<Ok, Ok2, Err>(r: Result<Ok, Err>, f: impl Fn(Ok) -> Result<Ok2, Err>) -> Result<Ok2, Err> {
+        match r {
+            result::Result::Ok(v) => {
+                f(v)
+            }
+            result::Result::Err(e) => {
+                result::Result::Err(e)
+            }
+        }
+    }
+
+    /// Converts Ok to Some and discards any Err payload as None.
+    pub fn result_to_option<Ok, Err>(r: Result<Ok, Err>) -> Option<Ok> {
+        match r {
+            result::Result::Ok(v) => {
+                result::Option::Some(v)
+            }
+            result::Result::Err(_e) => {
+                result::Option::None
+            }
+        }
+    }
+
+    /// Promotes an Option into a Result, supplying the given error value when absent.
+    pub fn option_to_result<A, Err>(o: Option<A>, e: Err) -> Result<A, Err> {
+        match o {
+            result::Option::None => {
+                result::Result::Err(e)
+            }
+            result::Option::Some(v) => {
+                result::Result::Ok(v)
+            }
+        }
+    }
+
+    /// Safe map lookup returning Some even when the stored value is nil, or None if absent.
+    pub fn map_get_opt<K, V>(m: HashMap<K, V>, key: K) -> Option<V> {
+        if m.contains_key(key) {
+            result::Option::Some(m.get(key))
+        } else {
+            result::Option::None
+        }
+    }
+
+    /// Safe vector lookup supporting negative and arbitrary-precision indices; errors on non-integer index.
+    pub fn vec_get_opt<A>(v: Vec<A>, i: Val) -> Option<A> {
+        if numberp(i).is_none() {
+            panic!("{}", "vec-get-opt: expected integer index");
+        } else {
+            let n = v.len();
+            let idx = (if (i < 0) { (i + n) } else { i });
+            if ((idx < 0) || (idx >= n)) {
+                result::Option::None
+            } else {
+                result::Option::Some(al_vec_ref(v, idx))
+            }
+        }
+    }
+
+    /// Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+    pub fn pvec_get_opt<A>(pv: Vec<A>, i: Val) -> Option<A> {
+        if numberp(i).is_none() {
+            panic!("{}", "pvec-get-opt: expected integer index");
+        } else {
+            let n = pvec_len(pv);
+            let idx = (if (i < 0) { (i + n) } else { i });
+            if ((idx < 0) || (idx >= n)) {
+                result::Option::None
+            } else {
+                result::Option::Some(pvec_ref(pv, idx))
+            }
+        }
+    }
+
+    /// Safe list head extraction returning Some on pairs (including nil car) and None on nil.
+    pub fn list_head_opt<A>(xs: Vec<A>) -> Option<A> {
+        if pairp(xs) {
+            result::Option::Some(head(xs))
+        } else {
+            result::Option::None
+        }
+    }
+
+    /// Adapts a runtime #(ok v) / #(err msg) try-vector into Result, returning Err on malformed inputs.
+    pub fn from_try(r: Val) -> Result<Val, String> {
+        if (vecp(r) && (r.len() == 2)) {
+            let tag = r[0];
+            let payload = r[1];
+            if al_eq(tag, sym("ok")) {
+                result::Result::Ok(payload)
+            } else if al_eq(tag, sym("err")) {
+                result::Result::Err((if stringp(payload) { payload } else { format_sexp(payload) }))
+            } else {
+                result::Result::Err("from-try: invalid try result")
+            }
+        } else {
+            result::Result::Err("from-try: invalid try result")
+        }
+    }
+
+    /// Pure S-expression parser returning Ok forms or Err message without requiring !try.
+    pub fn parse_lisp_result(src: String) -> Result<Val, String> {
+        from_try(try_parse_lisp(src))
+    }
+
+}
+

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 914 fns, 0 structs | 74 effectful]
-// effects: sys-exec=27, spawn=1
+// [Alien pure view (go) | 951 fns, 0 structs | 76 effectful]
+// effects: sys-exec=32, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -73,6 +73,28 @@ func alAt(v any, i int64) any {
 	}
 }
 func alVecRef(v any, i int64) any { return alAt(v, i) }
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -109,11 +131,37 @@ func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
+func alListHeadOr(xs any, d any) any {
+	if xs == nil {
+		return d
+	}
+	switch v := xs.(type) {
+	case AlPair:
+		return v.Head
+	case []any:
+		if len(v) == 0 {
+			return d
+		}
+		return v[0]
+	default:
+		panic("list-head-or: expected list")
+	}
+}
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alIsVec(x any) bool { _, ok := x.([]any); return ok }
 func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -201,10 +249,23 @@ func xarWithPyJsCheck(td any, stem any, pyOut any, jsOut any, pyOk any, pyErr an
 	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("td#"), alUnquote(td)), alList(alSym("stem#"), alUnquote(stem)), alList(alSym("pyo#"), alUnquote(pyOut)), alList(alSym("jso#"), alUnquote(jsOut)), alList(alSym("pyp#"), alList(alSym("xar-path-join"), alSym("td#"), alList(alSym("cat"), alSym("stem#"), ".py"))), alList(alSym("jsp#"), alList(alSym("xar-path-join"), alSym("td#"), alList(alSym("cat"), alSym("stem#"), ".js")))), alList(alSym("progn"), alList(alSym("write-file"), alSym("pyp#"), alSym("pyo#")), alList(alSym("write-file"), alSym("jsp#"), alSym("jso#")), alList(alSym("bind"), alList(alUnquote(pyOk), alUnquote(pyErr)), alList(alSym("xar-validate-py"), alSym("pyp#")), alList(alSym("bind"), alList(alUnquote(jsOk), alUnquote(jsErr)), alList(alSym("xar-validate-js"), alSym("jsp#")), alList(alSym("progn"), alList(alSym("xar-safe-unlink"), alSym("pyp#")), alList(alSym("xar-safe-unlink"), alSym("jsp#")), alUnquoteSplice(bforms)))))))
 }
 
+// Shared type aliases for common renderer containers and pure higher-order callbacks.
+type XarStrList = []string
+
+type XarStrSet = map[string]bool
+
+type XarStrMap = map[string]string
+
+type XarParseRes = struct{ Head bool; Tail any }
+
+type XarMapFn[A any, B any] = func(A) B
+
+type XarPred[A any] = func(A) bool
+
 // Print a string to stdout, stripping a single trailing newline so `print` does not double-terminate
 // lines.
 // !caps: !io
-func xarWriteStdout(s any) any {
+func xarWriteStdout(s string) any {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
@@ -217,7 +278,7 @@ func xarWriteStdout(s any) any {
 
 // Write a diagnostic to stderr when `/dev/stderr` is available, falling back to stdout otherwise.
 // !caps: (!io !fs)
-func xarWriteStderr(s any) any {
+func xarWriteStderr(s string) any {
 	n := alLen(s)
 	if (n == 0) {
 		return nil
@@ -234,14 +295,14 @@ func xarWriteStderr(s any) any {
 
 // Emit a prefixed `alien-render: error:` message to stderr and return CLI exit code 1.
 // !caps: (!io !fs)
-func xarErr(msg any) any {
+func xarErr(msg string) int64 {
 	xarWriteStderr(alCat("alien-render: error: ", msg, "\n"))
 	return 1
 }
 
 // Tail-recursive `rev-append` prepending reversed list elements onto an existing tail without stack
 // growth.
-func xarRevAppend(rxs any, tail any) any {
+func xarRevAppend[A any](rxs []A, tail any) any {
 	if (rxs == nil) {
 		return tail
 	} else {
@@ -250,8 +311,33 @@ func xarRevAppend(rxs any, tail any) any {
 }
 
 // Tail-recursive list concatenation built on `xar-rev-append` for pure-by-default stack safety.
-func xarAppendFast(a any, b any) any {
-	return xarRevAppend(reverse(a), b)
+func xarAppendFast[A any](xs []A, ys []A) []A {
+	return xarRevAppend(reverse(xs), ys)
+}
+
+// Tail-recursively apply a pure transform function to every element of a list.
+func xarMapListLoop[A any, B any](xs []A, f XarMapFn[A, B], acc []B) []B {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xarMapListLoop(alTail(xs), f, alCons(f(alHead(xs)), acc))
+	}
+}
+
+// Map a pure checked function over a list preserving element order.
+func xarMapList[A any, B any](xs []A, f XarMapFn[A, B]) []B {
+	return xarMapListLoop(xs, f, nil)
+}
+
+// Check whether a pure predicate holds for every element of a list.
+func xarAllP[A any](xs []A, pred XarPred[A]) bool {
+	if (xs == nil) {
+		return true
+	} else if alTruthy(pred(alHead(xs))) {
+		return xarAllP(alTail(xs), pred)
+	} else {
+		return nil
+	}
 }
 
 // Tail-recursive accumulator measuring a proper list's length, returning -1 if a dotted tail is
@@ -314,7 +400,7 @@ func xarSafeUnlink(path any) any {
 }
 
 // Join a directory prefix and child path with `/`, avoiding duplicate slashes.
-func xarPathJoin(dir any, name any) any {
+func xarPathJoin(dir string, name string) string {
 	if (alLen(dir) == 0) {
 		return name
 	} else if (alAt(dir, alWrap((alLen(dir) - 1))) == 47) {
@@ -325,7 +411,7 @@ func xarPathJoin(dir any, name any) any {
 }
 
 // Tail-recursively count newline bytes in a buffer using SSE2 `bytes-find-byte`.
-func xarCountLinesLoop(s any, i any, n any, acc any) any {
+func xarCountLinesLoop(s string, i int64, n int64, acc int64) int64 {
 	hit := bytesFindByte(s, i, 10)
 	if (hit < 0) {
 		return acc
@@ -335,7 +421,7 @@ func xarCountLinesLoop(s any, i any, n any, acc any) any {
 }
 
 // Count logical lines in a rendered source string, counting a final unterminated line as one.
-func xarCountLines(s any) any {
+func xarCountLines(s string) int64 {
 	n := alLen(s)
 	if (n == 0) {
 		return 0
@@ -350,7 +436,7 @@ func xarCountLines(s any) any {
 }
 
 // Return true if a haystack byte string contains the given substring.
-func xarStrContainsP(hay any, needle any) any {
+func xarStrContainsP(hay string, needle string) bool {
 	if (alLen(needle) == 0) {
 		return true
 	} else {
@@ -359,7 +445,7 @@ func xarStrContainsP(hay any, needle any) any {
 }
 
 // Build a run of spaces in 8-space chunks for deep indentation levels beyond the precomputed cache.
-func xarSpacesLoop(n any, acc any) any {
+func xarSpacesLoop(n int64, acc XarStrList) string {
 	if (n <= 0) {
 		return bytesConcat(acc)
 	} else if (n >= 8) {
@@ -370,7 +456,7 @@ func xarSpacesLoop(n any, acc any) any {
 }
 
 // Return 4-space indentation for Python and Rust output, fast-pathing nesting depths 0..6.
-func xarIndent(lvl any) any {
+func xarIndent(lvl int64) string {
 	__xar_case_k := lvl
 	switch __xar_case_k {
 	case 0:
@@ -393,7 +479,7 @@ func xarIndent(lvl any) any {
 }
 
 // Return 2-space indentation for JS/TS output, fast-pathing nesting depths 0..6.
-func xarIndent2(lvl any) any {
+func xarIndent2(lvl int64) string {
 	__xar_case_k := lvl
 	switch __xar_case_k {
 	case 0:
@@ -416,7 +502,7 @@ func xarIndent2(lvl any) any {
 }
 
 // Select 2-space indentation for JS/TS and 4-space indentation for Python/Rust.
-func xarLangIndent(lang any, lvl any) any {
+func xarLangIndent(lang string, lvl int64) string {
 	if alTruthy(xarStrEq2(lang, "js", "ts")) {
 		return xarIndent2(lvl)
 	} else {
@@ -425,7 +511,7 @@ func xarLangIndent(lang any, lvl any) any {
 }
 
 // Convert a 0..15 nibble into its lowercase ASCII hexadecimal byte.
-func xarHexNibble(v any) any {
+func xarHexNibble(v int64) string {
 	if (v < 10) {
 		return bytesByte(alWrap((48 + v)))
 	} else {
@@ -434,7 +520,7 @@ func xarHexNibble(v any) any {
 }
 
 // Escape quotes, backslashes, and ASCII control bytes for double-quoted target string literals.
-func xarEscapeCtrl(cc any) any {
+func xarEscapeCtrl(cc int64) string {
 	__xar_case_k := cc
 	switch __xar_case_k {
 	case 10:
@@ -453,7 +539,7 @@ func xarEscapeCtrl(cc any) any {
 }
 
 // Tail-recursively slice and escape a byte string into a double-quoted host string literal.
-func xarEscapeStrLoop(s any, i any, n any, seg any, acc any) any {
+func xarEscapeStrLoop(s string, i int64, n int64, seg int64, acc XarStrList) string {
 	if (i >= n) {
 		acc2 := func() any { if (i > seg) { return alCons(alSub(s, seg, i), acc) }; return acc }()
 		return bytesConcat(alCons("\"", reverse(alCons("\"", acc2))))
@@ -470,7 +556,7 @@ func xarEscapeStrLoop(s any, i any, n any, seg any, acc any) any {
 
 // Render an Alien string as a double-quoted literal with standard escapes for quotes, backslashes,
 // and control bytes.
-func xarEscapeStr(s any) any {
+func xarEscapeStr(s string) string {
 	return xarEscapeStrLoop(s, 0, alLen(s), 0, nil)
 }
 
@@ -608,9 +694,9 @@ func xarFixBytes(s any, lang any) any {
 	}
 }
 
-// Tail-recursively populate a map-backed membership set from a list of keys.
-// !unique: m: !map, -> !map
-func xarListToSetLoop(xs any, m map[any]any) map[any]any {
+// Tail-recursively populate a unique map-backed membership set from a list of keys.
+// !unique: m: (!map a bool), -> (!map a bool)
+func xarListToSetLoop[A any](xs []A, m map[A]bool) map[A]bool {
 	if (xs == nil) {
 		return m
 	} else {
@@ -619,12 +705,12 @@ func xarListToSetLoop(xs any, m map[any]any) map[any]any {
 }
 
 // Convert a list of keys into an O(1)-lookup map set.
-func xarListToSet(xs any) any {
+func xarListToSet[A any](xs []A) map[A]bool {
 	return xarListToSetLoop(xs, map[any]any{})
 }
 
 // Tail-recursively copy vector elements from back to front into a cons list.
-func xarVecToListLoop(v any, i any, acc any) any {
+func xarVecToListLoop[A any](v []A, i int64, acc []A) []A {
 	if (i < 0) {
 		return acc
 	} else {
@@ -633,7 +719,7 @@ func xarVecToListLoop(v any, i any, acc any) any {
 }
 
 // Convert a vector into a proper list preserving element order.
-func xarVecToList(v any) any {
+func xarVecToList[A any](v []A) []A {
 	return xarVecToListLoop(v, alWrap((alLen(v) - 1)), nil)
 }
 
@@ -904,13 +990,10 @@ func xarHasVecLoop(stk any) any {
 	}
 }
 
-// Parse Alien source via the authoritative builtin `parse-lisp`, normalizing vector literals and
+// Parse Alien source via pure `try-parse-lisp`, normalizing vector literals and
 // lower-casing error text.
-// !caps: !try
-func xarParseLisp(src any) any {
-	r := xaTry(func() any {
-	return parseLisp(src)
-})
+func xarParseLisp(src string) XarParseRes {
+	r := tryParseLisp(src)
 	if alEq(alAt(r, 0), alSym("ok")) {
 		ast := alAt(r, 1)
 		return alCons(true, func() any { if ((stringFind(src, "#(", 0) < 0) || (!alTruthy(xarHasVecLoop([]any{ast})))) { return ast }; return xarVl(ast) }())
@@ -921,22 +1004,22 @@ func xarParseLisp(src any) any {
 
 // Reserved Python 3 keywords (including soft keywords `match`/`case`/`type`) that cannot be emitted
 // as bare identifiers.
-func xarKwPy() any {
+func xarKwPy() map[any]any {
 	return xarListToSet([]any{"False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "match", "case", "type"})
 }
 
 // Reserved JavaScript/TypeScript keywords and strict-mode forbidden identifiers.
-func xarKwJs() any {
+func xarKwJs() map[any]any {
 	return xarListToSet([]any{"var", "let", "const", "function", "return", "class", "new", "delete", "in", "of", "default", "switch", "case", "break", "continue", "try", "catch", "finally", "throw", "typeof", "void", "this", "super", "import", "export", "null", "true", "false", "do", "while", "for", "if", "else", "with", "yield", "await", "async", "enum", "interface", "package", "private", "protected", "public", "static", "implements", "debugger", "arguments", "eval", "extends", "instanceof"})
 }
 
 // Reserved Rust keywords (including strict and reserved-for-future keywords).
-func xarKwRust() any {
+func xarKwRust() map[any]any {
 	return xarListToSet([]any{"fn", "let", "mut", "match", "if", "else", "loop", "while", "for", "in", "return", "struct", "enum", "impl", "trait", "pub", "use", "mod", "type", "const", "static", "ref", "move", "self", "Self", "super", "crate", "where", "as", "break", "continue", "true", "false", "async", "await", "dyn", "box", "extern", "unsafe", "abstract", "become", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield"})
 }
 
 // Return the reserved-keyword map for the selected target language.
-func xarKwMap(lang any) any {
+func xarKwMap(lang string) map[any]any {
 	if alEqual(lang, "py") {
 		return xarKwPy()
 	} else if alTruthy(xarStrEq2(lang, "js", "ts")) {
@@ -1095,7 +1178,7 @@ func xarLastSlashLoop(s any, i any, n any, last any) any {
 }
 
 // Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
-func xarSplitDotLoop(s any, i any, n any, start any, acc any) any {
+func xarSplitDotLoop(s string, i int64, n int64, start int64, acc XarStrList) XarStrList {
 	if (i >= n) {
 		return reverse(alCons(alSub(s, start, n), acc))
 	} else if (alAt(s, i) == 46) {
@@ -1106,16 +1189,20 @@ func xarSplitDotLoop(s any, i any, n any, start any, acc any) any {
 }
 
 // Sanitize each segment of a dotted module path into a target-valid identifier.
-func xarFmtModSegs(segs any, lang any, kw any, acc any) any {
-	if (segs == nil) {
-		return reverse(acc)
+func xarFmtModSegs(segs XarStrList, lang string, kw map[any]any, acc XarStrList) XarStrList {
+	if (acc == nil) {
+		return xarMapList(segs, func(seg any) any {
+	return xarSanitizeIdent(seg, lang, kw)
+})
 	} else {
-		return xarFmtModSegs(alTail(segs), lang, kw, alCons(xarSanitizeIdent(alHead(segs), lang, kw), acc))
+		return xarAppendFast(reverse(acc), xarMapList(segs, func(seg any) any {
+	return xarSanitizeIdent(seg, lang, kw)
+}))
 	}
 }
 
 // Render a dotted Alien module path using `::` in Rust and `.` in Python/JS/TS.
-func xarFmtModPath(modraw any, lang any, kw any) any {
+func xarFmtModPath(modraw string, lang string, kw map[any]any) string {
 	sep := func() any { if alEqual(lang, "rust") { return "::" }; return "." }()
 	segs := xarSplitDotLoop(modraw, 0, alLen(modraw), 0, nil)
 	fsegs := xarFmtModSegs(segs, lang, kw, nil)
@@ -1210,7 +1297,7 @@ func xarPascalIdent(raw any, kw any) any {
 }
 
 // Sanitize dotted module segments and join them with `_` for flattened single-file Py/JS prefixes.
-func xarModFlatSegsLoop(segs any, lang any, kw any, acc any) any {
+func xarModFlatSegsLoop(segs XarStrList, lang string, kw map[any]any, acc XarStrList) string {
 	if (segs == nil) {
 		return stringJoin(reverse(acc), "_")
 	} else {
@@ -1220,7 +1307,7 @@ func xarModFlatSegsLoop(segs any, lang any, kw any, acc any) any {
 
 // Convert dotted module segments into concatenated PascalCase tokens for flattened Py/JS type
 // prefixes.
-func xarModPascalSegsLoop(segs any, kw any, acc any) any {
+func xarModPascalSegsLoop(segs XarStrList, kw map[any]any, acc XarStrList) string {
 	if (segs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -1231,13 +1318,13 @@ func xarModPascalSegsLoop(segs any, kw any, acc any) any {
 
 // Build the flattened `mod_sub` value prefix used when lowering inline modules into top-level Py/JS
 // code.
-func xarModFlatPfx(mlow any, lang any, kw any) any {
+func xarModFlatPfx(mlow string, lang string, kw map[any]any) string {
 	segs := xarSplitDotLoop(mlow, 0, alLen(mlow), 0, nil)
 	return xarModFlatSegsLoop(segs, lang, kw, nil)
 }
 
 // Build the flattened PascalCase type prefix used when lowering inline module types into Py/JS.
-func xarModPascalPfx(mlow any, kw any) any {
+func xarModPascalPfx(mlow string, kw map[any]any) string {
 	segs := xarSplitDotLoop(mlow, 0, alLen(mlow), 0, nil)
 	return xarModPascalSegsLoop(segs, kw, nil)
 }
@@ -1272,8 +1359,7 @@ func xarResolveModSym(raw any, isType any, env any, stbl any) (any, any) {
 			pfx := stringDowncase(alSub(raw, 0, sl))
 			mem := alSub(raw, alWrap((sl + 1)), n)
 			al := xarEnvAliases(env)
-			tm0 := func() any { if (al == nil) { return nil }; return alGet(al, pfx) }()
-			tm := func() any { if (tm0 == nil) { return pfx }; return tm0 }()
+			tm := func() any { if (al == nil) { return pfx }; return alMapGetOr(al, pfx, pfx) }()
 			if alTruthy(xarInlineModP(tm, stbl)) {
 				return tm, mem
 			} else {
@@ -1299,7 +1385,7 @@ func xarResolveModSym(raw any, isType any, env any, stbl any) (any, any) {
 }
 
 // Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
-// types in Py/JS.
+// types in Py/JS and honoring module-local declaration casing in TS/Rust.
 func xarLookupPascalIn(raw any, env any, stbl any, kw any, lang any) any {
 	if alTruthy(xarStrEq2(lang, "py", "js")) {
 		tmod, mem := xarResolveModSym(raw, true, env, stbl)
@@ -1312,7 +1398,14 @@ func xarLookupPascalIn(raw any, env any, stbl any, kw any, lang any) any {
 			return xarLookupPascal(raw, stbl, kw)
 		}
 	} else {
-		return xarLookupPascal(raw, stbl, kw)
+		cm := func() any { if (env == nil) { return nil }; return xarEnvCurmod(env) }()
+		sl := xarLastSlashLoop(raw, 0, alLen(raw), -1)
+		hitCm := func() any { if ((!(cm == nil)) && (sl < 0) && (!(stbl == nil))) { return alGet(stbl, alCat("__pascal_", cm, "/", stringDowncase(raw))) }; return nil }()
+		if (!(hitCm == nil)) {
+			return xarFixIdentHead(hitCm, kw)
+		} else {
+			return xarLookupPascal(raw, stbl, kw)
+		}
 	}
 }
 
@@ -1351,60 +1444,48 @@ func xarEnvEmptyS(lang any, stbl any) any {
 }
 
 // Read the raw-symbol-to-rendered-identifier rename map from a scope environment vector.
-func xarEnvRmap(env any) any {
+func xarEnvRmap(env []any) any {
 	return alAt(env, 0)
 }
 
 // Read the set of rendered identifiers already bound in the current lexical scope.
-func xarEnvUsed(env any) any {
+func xarEnvUsed(env []any) any {
 	return alAt(env, 1)
 }
 
 // Read the keyword and injective-mangling table from a scope environment vector.
-func xarEnvKw(env any) any {
+func xarEnvKw(env []any) any {
 	return alAt(env, 2)
 }
 
 // Read the enclosing inline module name (or nil at top level) from a scope environment.
-func xarEnvCurmod(env any) any {
-	if (alLen(env) >= 4) {
-		return alAt(env, 3)
-	} else {
-		return nil
-	}
+func xarEnvCurmod(env []any) any {
+	return alVecGetOr(env, 3, nil)
 }
 
 // Read the import-alias map (`alias -> module`) from a scope environment.
-func xarEnvAliases(env any) any {
-	if (alLen(env) >= 5) {
-		return alAt(env, 4)
-	} else {
-		return nil
-	}
+func xarEnvAliases(env []any) any {
+	return alVecGetOr(env, 4, nil)
 }
 
 // Read the unqualified-import map (`member -> module`) from a scope environment.
-func xarEnvUnqual(env any) any {
-	if (alLen(env) >= 6) {
-		return alAt(env, 5)
-	} else {
-		return nil
-	}
+func xarEnvUnqual(env []any) any {
+	return alVecGetOr(env, 5, nil)
 }
 
 // Return a copy of the scope environment updated with a new module context, import aliases, and
 // unqualified imports.
-func xarEnvWithMod(env any, curmod any, aliases any, unqual any) any {
+func xarEnvWithMod(env []any, curmod any, aliases any, unqual any) []any {
 	return []any{xarEnvRmap(env), xarEnvUsed(env), xarEnvKw(env), curmod, aliases, unqual}
 }
 
 // Return a copy of the scope environment with an updated set of used rendered names.
-func xarEnvWithUsed(env any, used any) any {
+func xarEnvWithUsed(env []any, used any) []any {
 	return []any{xarEnvRmap(env), used, xarEnvKw(env), xarEnvCurmod(env), xarEnvAliases(env), xarEnvUnqual(env)}
 }
 
 // Merge a list of rendered identifier names into a `used` set to prevent inner shadow collisions.
-func xarMergeUsedLoop(ks any, dst any) any {
+func xarMergeUsedLoop(ks XarStrList, dst XarStrSet) XarStrSet {
 	if (ks == nil) {
 		return dst
 	} else {
@@ -1510,7 +1591,7 @@ func xarCollectSymsLoop(stk any, seen any, acc any) any {
 
 // Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
 // another symbol's base.
-func xarMangleBases(names any, lang any, kw any, acc any) any {
+func xarMangleBases(names XarStrList, lang string, kw map[any]any, acc XarStrSet) XarStrSet {
 	if (names == nil) {
 		return acc
 	} else {
@@ -1520,7 +1601,7 @@ func xarMangleBases(names any, lang any, kw any, acc any) any {
 
 // Find the lowest `base_N` candidate unused by both already-assigned names and every symbol's base
 // form.
-func xarMangleFresh(base any, k any, taken any, bases any) any {
+func xarMangleFresh(base string, k int64, taken map[any]any, bases XarStrSet) string {
 	cand := alCat(base, "_", alStr(k))
 	if (alHas(taken, cand) || alHas(bases, cand)) {
 		return xarMangleFresh(base, alWrap((k + 1)), taken, bases)
@@ -1531,7 +1612,7 @@ func xarMangleFresh(base any, k any, taken any, bases any) any {
 
 // Legacy first-occurrence injective mangling pass assigning `_2`/`_3` overrides for colliding
 // sanitized names.
-func xarMangleAssign(names any, lang any, kw any, bases any, taken any, ov any) (any, any) {
+func xarMangleAssign(names XarStrList, lang string, kw map[any]any, bases XarStrSet, taken map[any]any, ov XarStrMap) (any, any) {
 	if (names == nil) {
 		return taken, ov
 	} else {
@@ -1548,20 +1629,20 @@ func xarMangleAssign(names any, lang any, kw any, bases any, taken any, ov any) 
 
 // Seed the taken-name table with all `al_*` runtime helper names so user identifiers never shadow
 // emitted helpers.
-func xarMangleReserved(lang any) any {
+func xarMangleReserved(lang string) map[any]any {
 	return xarListToSet(xarHelperNames())
 }
 
 // Identifiers the renderer itself emits (quote/cons helpers, prelude names, host-language builtins it calls). A user
 // name that sanitizes onto one of them is renamed (`sym` -> `sym_2`), so user code can never capture or forge a helper;
 // the builtin that legitimately owns the name (not defined by the program) keeps it.
-func xarInternalNames() any {
+func xarInternalNames() XarStrSet {
 	return xarListToSet([]any{"sym", "cons", "head", "tail", "concat", "apply", "isStruct", "raise_err", "catch_return", "return_val", "string_to_symbol", "map_put", "map_del", "force", "par_let", "parLet", "print", "str", "int", "list", "sum", "max", "min", "abs", "len", "isinstance", "float", "bool", "range", "dict", "set", "tuple", "String", "Number", "BigInt", "Math", "Array", "Map", "Error", "Object", "TextEncoder", "TextDecoder", "Float32Array", "Float64Array", "Int32Array", "Uint8Array", "Infinity", "NaN", "undefined", "vec", "Vec", "Some", "None", "Ok", "Err", "Box", "Val", "Option", "Result", "String", "f64", "i64"})
 }
 
 // Record every final program-wide mangled identifier under `out: <name>` so local fresh-name
 // allocation avoids them.
-func xarMangleMarks(ks any, kw any) any {
+func xarMangleMarks(ks XarStrList, kw map[any]any) map[any]any {
 	if (ks == nil) {
 		return kw
 	} else {
@@ -1578,8 +1659,9 @@ func xarUserDefsLoop(stk any, acc any) any {
 		rest := alTail(stk)
 		if (!(pairp(f) && symbolp(alHead(f)))) {
 			return xarUserDefsLoop(rest, acc)
-		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-			return xarUserDefsLoop(rest, alPut(acc, alStr(alHead(alTail(f))), true))
+		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			return xarUserDefsLoop(rest, alPut(acc, fraw, true))
 		} else if (alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
 			return xarUserDefsLoop(xarAppendFast(alTail(alTail(f)), rest), acc)
 		} else {
@@ -1610,7 +1692,7 @@ func xarQualModsLoop(stk any, acc any) any {
 }
 
 // Insert a list of keys into a map under a shared string prefix (e.g. `int: ` for internal names).
-func xarMangleMarksPfx(ks any, pfx any, kw any) any {
+func xarMangleMarksPfx(ks XarStrList, pfx string, kw map[any]any) map[any]any {
 	if (ks == nil) {
 		return kw
 	} else {
@@ -1619,7 +1701,7 @@ func xarMangleMarksPfx(ks any, pfx any, kw any) any {
 }
 
 // Precompute sanitized target-language base identifiers in one pass, returning both the occupied base set and raw-to-base map for collision avoidance.
-func xarMangleBasesAndMap(names any, lang any, kw any, bases any, bmap any) (any, any) {
+func xarMangleBasesAndMap(names XarStrList, lang string, kw map[any]any, bases XarStrSet, bmap XarStrMap) (any, any) {
 	if (names == nil) {
 		return bases, bmap
 	} else {
@@ -1631,7 +1713,7 @@ func xarMangleBasesAndMap(names any, lang any, kw any, bases any, bmap any) (any
 
 // Assign injective `mg:` renames across all program symbols while allowing non-redefined builtins to
 // keep internal host names.
-func xarMangleAssign2(names any, lang any, kw any, bases any, bmap any, taken any, ov any, scache any, udefs any, inames any) (any, any, any) {
+func xarMangleAssign2(names XarStrList, lang string, kw map[any]any, bases XarStrSet, bmap XarStrMap, taken map[any]any, ov XarStrMap, scache XarStrMap, udefs XarStrSet, inames XarStrSet) (any, any, any) {
 	if (names == nil) {
 		return taken, ov, scache
 	} else {
@@ -1650,7 +1732,7 @@ func xarMangleAssign2(names any, lang any, kw any, bases any, bmap any, taken an
 
 // Tag renderer-internal and host-builtin names in the taken map so user defs colliding with them get
 // renamed.
-func xarMarkInternal(ks any, taken any) any {
+func xarMarkInternal(ks XarStrList, taken map[any]any) map[any]any {
 	if (ks == nil) {
 		return taken
 	} else {
@@ -1660,7 +1742,7 @@ func xarMarkInternal(ks any, taken any) any {
 
 // Build the per-target keyword + injective-mangling table (`qm:`, `int:`, `mg:`, `out:`) for an
 // entire parsed program.
-func xarBuildMangle(forms any, lang any) any {
+func xarBuildMangle(forms any, lang string) map[any]any {
 	kw00 := alPut(xarKwMap(lang), "qm-on", true)
 	kw0 := xarMergeMap(kw00, xarQualModsLoop(forms, map[any]any{}))
 	names := xarCollectSymsLoop([]any{forms}, map[any]any{}, nil)
@@ -1674,12 +1756,12 @@ func xarBuildMangle(forms any, lang any) any {
 }
 
 // Return a map containing all entries of the base map overlaid with entries from an extra map.
-func xarMergeMap(m any, extra any) any {
+func xarMergeMap[K any, V any](m map[K]V, extra map[K]V) map[K]V {
 	return xarMergeKeys(m, extra, mapKeys(extra))
 }
 
 // Tail-recursively copy a key list from an overlay map into a target map.
-func xarMergeKeys(m any, extra any, ks any) any {
+func xarMergeKeys[K any, V any](m map[K]V, extra map[K]V, ks []K) map[K]V {
 	if (ks == nil) {
 		return m
 	} else {
@@ -1688,7 +1770,7 @@ func xarMergeKeys(m any, extra any, ks any) any {
 }
 
 // Keyword map for LANG that carries the program's mangling table (falls back to plain).
-func xarStblKw(stbl any, lang any) any {
+func xarStblKw(stbl any, lang string) map[any]any {
 	k := func() any { if (stbl == nil) { return nil }; return alGet(stbl, alCat("__kw_", lang)) }()
 	if (k == nil) {
 		return xarKwMap(lang)
@@ -1700,12 +1782,12 @@ func xarStblKw(stbl any, lang any) any {
 // Type / variant names go through PascalCase, which is not injective either
 // (`foo-bar` and `foo_bar` -> FooBar).  Disambiguate with a numeric suffix.
 // Check whether a symbol-table key is a recorded PascalCase type or variant entry (`__pascal_*`).
-func xarPascalKeyP(k any) any {
+func xarPascalKeyP(k string) bool {
 	return ((alLen(k) > 9) && alEqual(alSub(k, 0, 9), "__pascal_"))
 }
 
 // Extract the unqualified lowercased type/variant name from a `__pascal_*` symbol-table key.
-func xarPascalUlow(k any) any {
+func xarPascalUlow(k string) string {
 	low := alSub(k, 9, alLen(k))
 	sl := xarLastSlashLoop(low, 0, alLen(low), -1)
 	if ((sl >= 0) && (alWrap((sl + 1)) < alLen(low))) {
@@ -1717,7 +1799,7 @@ func xarPascalUlow(k any) any {
 
 // Collect unique unqualified PascalCase keys and their base rendered names to detect case-folding
 // collisions.
-func xarPascalCollect(ks any, stbl any, bases any, order any) (any, any) {
+func xarPascalCollect(ks XarStrList, stbl map[any]any, bases map[any]any, order XarStrList) (any, any) {
 	if (ks == nil) {
 		return bases, reverse(order)
 	} else {
@@ -1732,7 +1814,7 @@ func xarPascalCollect(ks any, stbl any, bases any, order any) (any, any) {
 
 // Pick the first unused numeric suffix (`Name2`, `Name3`, ...) that avoids both assigned and base
 // PascalCase names.
-func xarPascalFresh(b any, k any, taken any, all any) any {
+func xarPascalFresh(b string, k int64, taken XarStrSet, all map[any]any) string {
 	cand := alCat(b, alStr(k))
 	if (alHas(taken, cand) || alHas(all, alCat("all: ", cand))) {
 		return xarPascalFresh(b, alWrap((k + 1)), taken, all)
@@ -1743,7 +1825,7 @@ func xarPascalFresh(b any, k any, taken any, all any) any {
 
 // Assign disambiguated PascalCase names for any distinct Alien types/variants that collapse to the
 // same PascalCase spelling.
-func xarPascalAssign(lows any, bases any, taken any, final any) any {
+func xarPascalAssign(lows XarStrList, bases map[any]any, taken XarStrSet, final XarStrMap) XarStrMap {
 	if (lows == nil) {
 		return final
 	} else {
@@ -1759,7 +1841,7 @@ func xarPascalAssign(lows any, bases any, taken any, final any) any {
 }
 
 // Rewrite colliding `__pascal_*` entries in the symbol table with their disambiguated names.
-func xarPascalApply(ks any, stbl any, final any) any {
+func xarPascalApply(ks XarStrList, stbl map[any]any, final XarStrMap) map[any]any {
 	if (ks == nil) {
 		return stbl
 	} else {
@@ -1788,19 +1870,29 @@ func xarStripBang(s any) (any, any) {
 	}
 }
 
-// Return true when a type symbol carries Alien's leading `!` linear/unique ownership sigil.
+// Return true when a type symbol or parameterized unique container carries Alien's leading `!` linear/unique ownership sigil.
 func xarTyIsUniqueP(ty any) any {
-	return alAnd(symbolp(ty), func() any { return func() any {
-	s := alStr(ty)
-	return ((alLen(s) > 1) && (alAt(s, 0) == 33))
-}() })
+	if symbolp(ty) {
+		s := alStr(ty)
+		return ((alLen(s) > 1) && (alAt(s, 0) == 33))
+	} else if (pairp(ty) && symbolp(alHead(ty))) {
+		isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		return alAnd(isb, func() any { return xarStrEq2(hn, "vec", "map") })
+	} else {
+		return nil
+	}
 }
 
-// Strip a leading `!` from a unique type symbol to recover its underlying base type symbol.
+// Strip a leading `!` from a unique type symbol or parameterized unique container to recover its underlying base type.
 func xarTyUniqueBase(ty any) any {
-	if alTruthy(xarTyIsUniqueP(ty)) {
+	if (!alTruthy(xarTyIsUniqueP(ty))) {
+		return ty
+	} else if symbolp(ty) {
 		s := alStr(ty)
 		return alSym(alSub(s, 1, alLen(s)))
+	} else if (pairp(ty) && symbolp(alHead(ty))) {
+		s := alStr(alHead(ty))
+		return alCons(alSym(alSub(s, 1, alLen(s))), alTail(ty))
 	} else {
 		return ty
 	}
@@ -1817,13 +1909,96 @@ func xarTparamStrs(xs any, acc any) any {
 	}
 }
 
-// Split a `struct`/`data` header (plain symbol or `(Name T1 T2)`) into `(values sym raw-name
+// Split a `struct`/`data`/`type` header (plain symbol or `(Name T1 T2)`) into `(values sym raw-name
 // tparams)`.
 func xarSplitTypeHdr(hdr any) (any, any, any) {
 	if (pairp(hdr) && symbolp(alHead(hdr))) {
 		return alHead(hdr), alStr(alHead(hdr)), xarTparamStrs(alTail(hdr), nil)
 	} else {
 		return hdr, func() any { if symbolp(hdr) { return alStr(hdr) }; return "" }(), nil
+	}
+}
+
+// Return true when every element of a proper list is a symbol (validating generic type parameter lists).
+func xarAllSymsP(xs any) bool {
+	return alAnd(xarProperListP(xs), func() any { return xarAllP(xs, func(x any) any {
+	return symbolp(x)
+}) })
+}
+
+// Check whether a `def`/`def-`/`defun`/`defun-local` header is a symbol or a proper `(name tp1 ...)` symbol list.
+func xarFnHdrP(hdr any) any {
+	return alOr(symbolp(hdr), func() any { return alAnd(pairp(hdr), func() any { return alAnd(xarProperListP(hdr), func() any { return alAnd(symbolp(alHead(hdr)), func() any { return alAnd((!(alHead(hdr) == nil)), func() any { return alAnd((!(alEq(alHead(hdr), true))), func() any { return xarAllSymsP(alTail(hdr)) }) }) }) }) }) })
+}
+
+// Split a function header (symbol or `(name tp1 ...)`) into `(values fn-sym raw-name tparams)`.
+func xarSplitFnHdr(hdr any) (any, any, any) {
+	if (pairp(hdr) && symbolp(alHead(hdr))) {
+		return alHead(hdr), alStr(alHead(hdr)), xarTparamStrs(alTail(hdr), nil)
+	} else {
+		return hdr, func() any { if symbolp(hdr) { return alStr(hdr) }; return "" }(), nil
+	}
+}
+
+// Attach the active generic type-parameter set to an immutable symbol table copy for scoped type rendering.
+func xarStblWithTpset(stbl any, tpset any) any {
+	if (tpset == nil) {
+		return stbl
+	} else {
+		return alPut(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__cur_tpset", tpset)
+	}
+}
+
+// Resolve the active generic type-parameter set from an explicit argument or the symbol table's scoped slot.
+func xarEffTpset(tpset any, stbl any) any {
+	if (!(tpset == nil)) {
+		return tpset
+	} else if (stbl == nil) {
+		return nil
+	} else {
+		return alGet(stbl, "__cur_tpset")
+	}
+}
+
+// Mark a symbol-table copy so Rust `(fn ...)` types inside aliases, structs, ADTs, containers, or nested fn types emit `Box<dyn Fn(...) -> R>`.
+func xarStblRustDyn(stbl any, lang any) any {
+	if alEqual(lang, "rust") {
+		return alPut(func() any { if (stbl == nil) { return map[any]any{} }; return stbl }(), "__rust_dyn_fn", true)
+	} else {
+		return stbl
+	}
+}
+
+// Find the first unused numeric suffix (`Base2`, `Base3`, ...) for disambiguating colliding generic type parameters.
+func xarTparamFresh(base string, k int64, taken XarStrSet) string {
+	cand := alCat(base, alStr(k))
+	if alHas(taken, cand) {
+		return xarTparamFresh(base, alWrap((k + 1)), taken)
+	} else {
+		return cand
+	}
+}
+
+// Disambiguate generic type parameters per declaration into distinct PascalCase identifiers and a `raw-low -> rendered` lookup map.
+func xarDisambigTparamsLoop(tps any, kw any, isGo any, taken any, accVs any, tpmap any) (any, any) {
+	if (tps == nil) {
+		return reverse(accVs), tpmap
+	} else {
+		tp := alHead(tps)
+		base := func() any { if alTruthy(isGo) { return xarGoPascalIdent(tp, kw) }; return xarPascalIdent(tp, kw) }()
+		chosen := func() any { if alHas(taken, base) { return xarTparamFresh(base, 2, taken) }; return base }()
+		ntaken := alPut(taken, chosen, true)
+		ntpmap := func() any { if alHas(tpmap, tp) { return tpmap }; return alPut(tpmap, tp, chosen) }()
+		return xarDisambigTparamsLoop(alTail(tps), kw, isGo, ntaken, alCons(chosen, accVs), ntpmap)
+	}
+}
+
+// Convert a declaration's generic type parameters into collision-free target identifiers and a scoped lookup map.
+func xarDisambigTparams(tps any, kw any, isGo any) (any, any) {
+	if (tps == nil) {
+		return nil, nil
+	} else {
+		return xarDisambigTparamsLoop(tps, kw, isGo, map[any]any{}, nil, map[any]any{})
 	}
 }
 
@@ -1937,15 +2112,21 @@ func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
 	if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		if alTruthy(isb) {
-			return xarKnownPrimTypeP(nm)
+			return alOr(xarKnownPrimTypeP(nm), func() any { return alOr(((!(tpset == nil)) && alHas(tpset, nm)), func() any { return xarAllTparamsHasP(nm, stbl) }) })
 		} else {
 			return alOr(xarKnownPrimTypeP(nm), func() any { return alOr(((!(tpset == nil)) && alHas(tpset, nm)), func() any { return alOr(xarAllTparamsHasP(nm, stbl), func() any { return xarHasZeroTypeInCtxP(nm, stbl, modCtx) }) }) })
 		}
 	} else if (pairp(ty) && alTruthy(xarProperListP(ty)) && symbolp(alHead(ty)) && (!(alHead(ty) == nil)) && (!(alEq(alHead(ty), true)))) {
-		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		args := alTail(ty)
 		n := xarProperListLen(args)
-		if alTruthy(xarStrEq2(hn, "list", "vec")) {
+		if (alTruthy(isb) && alEqual(hn, "vec")) {
+			return alAnd((n == 1), func() any { return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx) })
+		} else if (alTruthy(isb) && alEqual(hn, "map")) {
+			return alAnd((n == 2), func() any { return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) })
+		} else if alTruthy(isb) {
+			return nil
+		} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			return alAnd((n == 1), func() any { return xarIsTypeExprCtxP(alHead(args), stbl, tpset, modCtx) })
 		} else if alTruthy(xarStrEq2(hn, "map", "pair")) {
 			return alAnd((n == 2), func() any { return xarIsTypeExprListCtxP(args, stbl, tpset, modCtx) })
@@ -2039,7 +2220,15 @@ func xarRenderTypeIn(ty any, lang any, kw any, env any, stbl any) any {
 		isb, nm0 := xarStripBang(stringDowncase(alStr(ty)))
 		nm := nm0
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
-		if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
+		effTp := xarEffTpset(nil, stbl)
+		if ((!(effTp == nil)) && alHas(effTp, nm)) {
+			hit := alGet(effTp, nm)
+			if stringp(hit) {
+				return hit
+			} else {
+				return xarPascalIdent(nm, kw)
+			}
+		} else if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
 			return xarLangCase(lang, "int", "bigint", "i64")
 		} else if alTruthy(xarStrEq2(nm, "f64", "float")) {
 			return xarLangCase(lang, "float", "number", "f64")
@@ -2081,26 +2270,28 @@ func xarRenderTypeIn(ty any, lang any, kw any, env any, stbl any) any {
 			return xarLookupPascalIn(rawSym, env, stbl, kw, lang)
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		hn := stringDowncase(alStr(alHead(ty)))
+		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		args := alTail(ty)
-		if alTruthy(xarStrEq2(hn, "list", "vec")) {
-			elem := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stbl) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl) }()
-			return xarLangCase(lang, alCat("list[", elem, "]"), func() any { if alTruthy(xarStrContainsP(elem, "=>")) { return alCat("readonly (", elem, ")[]") }; return alCat("readonly ", elem, "[]") }(), alCat("Vec<", elem, ">"))
+		stblSub := xarStblRustDyn(stbl, lang)
+		if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
+			elem := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
+			return xarLangCase(lang, alCat("list[", elem, "]"), func() any { if (alTruthy(xarStrContainsP(elem, "=>")) || ((alLen(elem) >= 9) && alEqual(alSub(elem, 0, 9), "readonly "))) { return alCat("readonly (", elem, ")[]") }; return alCat("readonly ", elem, "[]") }(), alCat("Vec<", elem, ">"))
 		} else if alEqual(hn, "map") {
-			kt := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stbl) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl) }()
-			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stbl) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl) }()
+			kt := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
+			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
 			return xarLangCase(lang, alCat("dict[", kt, ", ", vt, "]"), alCat("ReadonlyMap<", kt, ", ", vt, ">"), alCat("HashMap<", kt, ", ", vt, ">"))
 		} else if alEqual(hn, "pair") {
-			at := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stbl) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl) }()
-			bt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stbl) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl) }()
+			at := func() any { if pairp(args) { return xarRenderTypeIn(alHead(args), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
+			bt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
 			return xarLangCase(lang, alCat("tuple[", at, ", ", bt, "]"), alCat("[", at, ", ", bt, "]"), alCat("(", at, ", ", bt, ")"))
 		} else if alEqual(hn, "values") {
-			ts := xarRenderTypeListIn(args, lang, kw, env, stbl, nil)
+			ts := xarRenderTypeListIn(args, lang, kw, env, stblSub, nil)
 			return xarLangCase(lang, func() any { if (ts == nil) { return "tuple[()]" }; return alCat("tuple[", stringJoin(ts, ", "), "]") }(), alCat("[", stringJoin(ts, ", "), "]"), alCat("(", stringJoin(ts, ", "), ")"))
-		} else if alEqual(hn, "fn") {
-			ps := func() any { if (pairp(args) && alTruthy(xarProperListP(alHead(args)))) { return xarRenderTypeListIn(alHead(args), lang, kw, env, stbl, nil) }; return nil }()
-			rt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stbl) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stbl) }()
-			return xarLangCase(lang, alCat("Callable[[", stringJoin(ps, ", "), "], ", rt, "]"), alCat("((", xarTsFnArgsLoop(ps, 0, nil), ") => ", rt, ")"), alCat("impl Fn(", stringJoin(ps, ", "), ") -> ", rt))
+		} else if alTruthy(xarStrEq2(hn, "fn", "function")) {
+			ps := func() any { if (pairp(args) && alTruthy(xarProperListP(alHead(args)))) { return xarRenderTypeListIn(alHead(args), lang, kw, env, stblSub, nil) }; return nil }()
+			rt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarRenderTypeIn(alHead(alTail(args)), lang, kw, env, stblSub) }; return xarRenderTypeIn(alSym("any"), lang, kw, env, stblSub) }()
+			rsDyn := (alEqual(lang, "rust") && (!(stbl == nil)) && alHas(stbl, "__rust_dyn_fn"))
+			return xarLangCase(lang, alCat("Callable[[", stringJoin(ps, ", "), "], ", rt, "]"), alCat("((", xarTsFnArgsLoop(ps, 0, nil), ") => ", rt, ")"), func() any { if alTruthy(rsDyn) { return alCat("Box<dyn Fn(", stringJoin(ps, ", "), ") -> ", rt, ">") }; return alCat("impl Fn(", stringJoin(ps, ", "), ") -> ", rt) }())
 		} else if alEqual(hn, "struct") {
 			if (pairp(args) && (alTail(args) == nil)) {
 				return xarRenderTypeIn(alHead(args), lang, kw, env, stbl)
@@ -2109,7 +2300,7 @@ func xarRenderTypeIn(ty any, lang any, kw any, env any, stbl any) any {
 			}
 		} else {
 			cname := func() any { if (env == nil) { return xarLookupPascal(alStr(alHead(ty)), stbl, kw) }; return xarLookupPascalIn(alStr(alHead(ty)), env, stbl, kw, lang) }()
-			ts := xarRenderTypeListIn(args, lang, kw, env, stbl, nil)
+			ts := xarRenderTypeListIn(args, lang, kw, env, stblSub, nil)
 			if (ts == nil) {
 				return cname
 			} else if alEqual(lang, "py") {
@@ -2129,7 +2320,7 @@ func xarRenderType(ty any, lang any, kw any, stbl any) any {
 }
 
 // Insert a list of generic type-parameter names into a lookup set.
-func xarTparamStrsToSet(tps any, m any) any {
+func xarTparamStrsToSet(tps XarStrList, m XarStrSet) XarStrSet {
 	if (tps == nil) {
 		return m
 	} else {
@@ -2220,14 +2411,8 @@ func xarCapSymValidP(x any) any {
 }
 
 // Validate that every element of a capability list `(!io !fs ...)` is a valid capability symbol.
-func xarCapListValidP(xs any) any {
-	if (xs == nil) {
-		return true
-	} else if (pairp(xs) && alTruthy(xarCapSymValidP(alHead(xs)))) {
-		return xarCapListValidP(alTail(xs))
-	} else {
-		return nil
-	}
+func xarCapListValidP(xs any) bool {
+	return alAnd(xarProperListP(xs), func() any { return xarAllP(xs, xarCapSymValidP) })
 }
 
 // Check whether a form is a valid capability spec (either a single `!cap` or a proper list of `!cap`
@@ -2271,15 +2456,14 @@ func xarFmtCapSpec(c0 any) any {
 	}
 }
 
-// Split a refined return type `(T pred)` from a compound type expression (such as `(list i64)`) in
-// function signatures.
-func xarSplitRetRefinementCtx(rawret any, stbl any, modCtx any) (any, any, any) {
+// Split a refined return type `(T pred)` from a compound type expression while honoring local type parameters.
+func xarSplitRetRefinementTp(rawret any, stbl any, tpset any, modCtx any) (any, any, any) {
 	if (pairp(rawret) && alTruthy(xarProperListP(rawret)) && pairp(alTail(rawret)) && (alTail(alTail(rawret)) == nil)) {
 		t0 := alHead(rawret)
 		p0 := alHead(alTail(rawret))
 		if alEq(p0, alSym("result")) {
 			return t0, true, p0
-		} else if ((!pairp(p0)) || alTruthy(xarIsTypeExprCtxP(rawret, stbl, nil, modCtx))) {
+		} else if ((!pairp(p0)) || alTruthy(xarIsTypeExprCtxP(rawret, stbl, tpset, modCtx))) {
 			return rawret, nil, nil
 		} else {
 			return t0, true, p0
@@ -2287,6 +2471,12 @@ func xarSplitRetRefinementCtx(rawret any, stbl any, modCtx any) (any, any, any) 
 	} else {
 		return rawret, nil, nil
 	}
+}
+
+// Split a refined return type `(T pred)` from a compound type expression (such as `(list i64)`) in
+// function signatures.
+func xarSplitRetRefinementCtx(rawret any, stbl any, modCtx any) any {
+	return xarSplitRetRefinementTp(rawret, stbl, nil, modCtx)
 }
 
 // Top-level wrapper splitting a refined return type `(T pred)` without a module context.
@@ -2511,7 +2701,7 @@ func xarScanDeclCasesLoop(src any, idx any, n any, depth any, kind any, inmod an
 				nk := func() any {
 	if alEqual(low, "data") {
 		return 2
-	} else if alTruthy(xarStrEq2(low, "struct", "defstruct")) {
+	} else if (alEqual(low, "struct") || alEqual(low, "defstruct") || alEqual(low, "type")) {
 		return 3
 	} else if ((depth == 1) && alEqual(low, "module")) {
 		return 10
@@ -2770,15 +2960,19 @@ func xarPascalBaseFor(raw any, cases any) any {
 	return xarPascalLoop(orig, 0, alLen(orig), true, nil)
 }
 
-// Record declared generic type parameters in the symbol table and flag that the file uses generics.
+// Record declared generic type parameters (and their disambiguated Python TypeVar names) in the symbol table.
 func xarAddTparamsMap(tps any, stbl any) any {
 	if (tps == nil) {
 		return stbl
 	} else {
+		tvars, _tpm := xarDisambigTparams(tps, xarKwPy(), nil)
 		old := alGet(stbl, "__all_tparams")
 		m0 := func() any { if (old == nil) { return map[any]any{} }; return old }()
 		m1 := xarTparamStrsToSet(tps, m0)
-		return alPut(alPut(stbl, "__all_tparams", m1), "__has_generics", true)
+		oldv := alGet(stbl, "__all_tvar_names")
+		v0 := func() any { if (oldv == nil) { return map[any]any{} }; return oldv }()
+		v1 := xarTparamStrsToSet(tvars, v0)
+		return alPut(alPut(alPut(stbl, "__all_tparams", m1), "__all_tvar_names", v1), "__has_generics", true)
 	}
 }
 
@@ -2917,8 +3111,18 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 				return xarPrescanTypeHdrsLoop(rem, s1, cases, modPfx)
 			} else if (alEqual(hn, "export") && (!(modPfx == nil))) {
 				return xarPrescanTypeHdrsLoop(rem, xarPrescanModExps(alTail(f), stbl, modPfx), cases, modPfx)
-			} else if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
-				return xarPrescanTypeHdrsLoop(rem, xarModPutDef(stbl, modPfx, stringDowncase(alStr(alHead(alTail(f))))), cases, modPfx)
+			} else if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				return xarPrescanTypeHdrsLoop(rem, xarModPutDef(stbl, modPfx, stringDowncase(fraw)), cases, modPfx)
+			} else if (alEqual(hn, "type") && pairp(alTail(f)) && pairp(alTail(alTail(f))) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+				_tsym, traw, tps := xarSplitTypeHdr(alHead(alTail(f)))
+				tlow := stringDowncase(traw)
+				tpbase := xarPascalBaseFor(traw, cases)
+				key := func() any { if (modPfx == nil) { return tlow }; return alCat(modPfx, "/", tlow) }()
+				st0 := alPut(alPut(alPut(stbl, alCat("__type_", key), true), alCat("__pascal_", key), tpbase), "__has_type_alias", true)
+				st1 := func() any { if (tps == nil) { return st0 }; return alPut(st0, alCat("__type_tparams_", key), tps) }()
+				st2 := xarModPutDef(st1, modPfx, tlow)
+				return xarPrescanTypeHdrsLoop(rem, st2, cases, modPfx)
 			} else if (alTruthy(xarStrEq2(hn, "defstruct", "struct")) && pairp(alTail(f)) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 				_ssym, sname, tps := xarSplitTypeHdr(alHead(alTail(f)))
 				slow := stringDowncase(sname)
@@ -2937,18 +3141,7 @@ func xarPrescanTypeHdrsLoop(forms any, stbl any, cases any, modPfx any) any {
 				st0 := alPut(alPut(alPut(stbl, alCat("__type_", key), true), alCat("__adt_dtag_", key), dtag), alCat("__pascal_", key), tpbase)
 				st1 := func() any { if (tps == nil) { return st0 }; return xarAddTparamsMap(tps, alPut(st0, alCat("__type_tparams_", key), tps)) }()
 				st2 := xarModPutDef(xarModPutDef(st1, modPfx, tlow), modPfx, alCat(tlow, "-p"))
-				md0 := func() any {
-	if (modPfx == nil) {
-		return map[any]any{}
-	} else {
-		m := alGet(st2, alCat("__mod_defs_", modPfx))
-		if (m == nil) {
-			return map[any]any{}
-		} else {
-			return m
-		}
-	}
-}()
+				md0 := func() any { if (modPfx == nil) { return map[any]any{} }; return alMapGetOr(st2, alCat("__mod_defs_", modPfx), map[any]any{}) }()
 				md1 := xarModAddDataVarDefs(md0, alTail(alTail(f)))
 				st3 := func() any { if (modPfx == nil) { return st2 }; return alPut(st2, alCat("__mod_defs_", modPfx), md1) }()
 				st4 := xarPrescanDataVariants(tlow, alTail(alTail(f)), st3, cases, modPfx)
@@ -3054,14 +3247,7 @@ func xarPrescanTypeFieldsLoop(forms any, stbl any, modCtx any, modPfx any) any {
 		return alPut(alPut(stbl, sname, fnames), slow, fnames)
 	} else {
 		qlow := alCat(modPfx, "/", slow)
-		md0 := func() any {
-	m := alGet(stbl, alCat("__mod_defs_", modPfx))
-	if (m == nil) {
-		return map[any]any{}
-	} else {
-		return m
-	}
-}()
+		md0 := alMapGetOr(stbl, alCat("__mod_defs_", modPfx), map[any]any{})
 		return alPut(alPut(alPut(stbl, alCat(modPfx, "/", sname), fnames), qlow, fnames), alCat("__mod_defs_", modPfx), xarModAddStructDefNames(md0, slow, fnames))
 	}
 }()
@@ -3112,14 +3298,25 @@ func xarPrescanTopLoopMod(forms any, df any, st any, ef any, sx any, jt any, sp 
 				} else if alEqual(hn, "export") {
 					return xarPrescanTopLoopMod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, modCtx, modPfx)
 				} else if (alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) {
+					tps := func() any {
+	if (pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+		_fs, _fr, ts := xarSplitFnHdr(alHead(alTail(f)))
+		return ts
+	} else {
+		return nil
+	}
+}()
+					tpset := func() any { if (tps == nil) { return nil }; return xarTparamStrsToSet(tps, map[any]any{}) }()
 					rest := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return alTail(alTail(alTail(f))) }; return nil }()
 					ppreds := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return xarPrescanParamPreds(alHead(alTail(alTail(f))), nil) }; return nil }()
 					hr, rty, hc, _cs, reqs, ens, decs, body := xarSplitDefunPartsEx(rest)
-					_rbase, hrp, rpred := func() any { if alTruthy(hr) { return xarSplitRetRefinementCtx(rty, stbl, modCtx) }; return alValues(nil, nil, nil) }()
+					_rbase, hrp, rpred := func() any { if alTruthy(hr) { return xarSplitRetRefinementTp(rty, stbl, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 					e0 := xarPushListRev(ppreds, xarPushListRev(reqs, xarPushListRev(ens, xarPushListRev(decs, xarPushListRev(body, nil)))))
 					allE := func() any { if alTruthy(hrp) { return alCons(rpred, e0) }; return e0 }()
 					nsx, njt, nsp, npm, nio := xarPrescanExprLoop(allE, sx, jt, sp, pm, io)
 					return xarPrescanTopLoopMod(rem, alWrap((df + 1)), st, func() any { if alTruthy(hc) { return alWrap((ef + 1)) }; return ef }(), nsx, njt, nsp, npm, nio, stbl, cases, modCtx, modPfx)
+				} else if (alEqual(hn, "type") && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+					return xarPrescanTopLoopMod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, modCtx, modPfx)
 				} else if (alEqual(hn, "defstruct") || alEqual(hn, "struct") || alEqual(hn, "data")) {
 					if (pairp(alTail(f)) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 						return xarPrescanTopLoopMod(rem, df, alWrap((st + 1)), ef, sx, jt, sp, pm, io, stbl, cases, modCtx, modPfx)
@@ -3156,12 +3353,12 @@ func xarPrescan(forms any) any {
 
 // Format non-zero effect counts (`sys-exec`, `xa-jit-call`, `spawn`, `pmap`, `io`) into a
 // comma-separated banner summary.
-func xarFormatEffects(stats any) any {
+func xarFormatEffects(stats []any) any {
 	sx := alAt(stats, 3)
 	jt := alAt(stats, 4)
 	sp := alAt(stats, 5)
 	pm := alAt(stats, 6)
-	io := func() any { if (alLen(stats) >= 9) { return alAt(stats, 8) }; return 0 }()
+	io := alVecGetOr(stats, 8, 0)
 	p5 := func() any { if (io > 0) { return []any{alCat("io=", alStr(io))} }; return nil }()
 	p4 := func() any { if (pm > 0) { return alCons(alCat("pmap=", alStr(pm)), p5) }; return p5 }()
 	p3 := func() any { if (sp > 0) { return alCons(alCat("spawn=", alStr(sp)), p4) }; return p4 }()
@@ -3174,8 +3371,18 @@ func xarFormatEffects(stats any) any {
 	}
 }
 
+// Emit deduplicated `T = TypeVar("T")` declarations for all generic TypeVar names used in a Python rendering.
+func xarRenderPyTvarNames(vs XarStrList, acc XarStrList) string {
+	if (vs == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		tv := alHead(vs)
+		return xarRenderPyTvarNames(alTail(vs), alCons(alCat(tv, " = TypeVar(\"", tv, "\")\n"), acc))
+	}
+}
+
 // Emit `T = TypeVar("T")` declarations for all generic type parameters used in a Python rendering.
-func xarRenderPyTvarLines(ks any, kw any, acc any) any {
+func xarRenderPyTvarLines(ks XarStrList, kw map[any]any, acc XarStrList) string {
 	if (ks == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -3201,9 +3408,9 @@ func xarRenderBanner(stats any, lang any) any {
 	pyDc := func() any { if (alEqual(lang, "py") && (st > 0)) { return "from __future__ import annotations\nfrom dataclasses import dataclass\n" }; return "" }()
 	pyGen := func() any {
 	if (alEqual(lang, "py") && alTruthy(hasGen)) {
-		atp := alGet(stbl, "__all_tparams")
-		ks := func() any { if (atp == nil) { return nil }; return mapKeys(atp) }()
-		return alCat(func() any { if (st > 0) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Generic, TypeVar\n", xarRenderPyTvarLines(ks, xarKwPy(), nil))
+		atv := alGet(stbl, "__all_tvar_names")
+		vs := func() any { if (atv == nil) { return nil }; return mapKeys(atv) }()
+		return alCat(func() any { if (st > 0) { return "" }; return "from __future__ import annotations\n" }(), "from typing import Generic, TypeVar\n", xarRenderPyTvarNames(vs, nil))
 	} else {
 		return ""
 	}
@@ -3553,7 +3760,7 @@ func xarFxWrapOpP(hn any) any {
 // Master list of `al_*` semantics helpers and `sym` whose calls trigger conditional prelude emission
 // and identifier reservation.
 func xarHelperNames() any {
-	return []any{"al_truthy", "al_bool", "al_num_eq", "al_or", "al_eq", "al_equal", "al_at", "al_vec_ref", "al_div", "al_mod", "al_wrap", "al_len", "al_sub", "al_bytes", "al_int", "al_idx", "sym"}
+	return []any{"al_truthy", "al_bool", "al_num_eq", "al_or", "al_eq", "al_equal", "al_at", "al_vec_ref", "al_map_get_or", "al_vec_get_or", "al_list_head_or", "al_div", "al_mod", "al_wrap", "al_len", "al_sub", "al_bytes", "al_int", "al_idx", "sym"}
 }
 
 // Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
@@ -3569,7 +3776,7 @@ func xarHelpersUsedLoop(hs any, body any, acc any) any {
 // Emit Python implementations of the referenced `al_*` and `sym` helpers preserving Alien truthiness,
 // byte strings, and 61-bit wrap.
 func xarPreludePy(used any) any {
-	return alCat(func() any { if alHas(used, "sym") { return alCat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n") }; return "" }(), func() any { if alHas(used, "al_truthy") { return "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n" }; return "" }(), func() any { if alHas(used, "al_bool") { return "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n" }; return "" }(), func() any { if alHas(used, "al_num_eq") { return "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n" }; return "" }(), func() any { if alHas(used, "al_or") { return "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n" }; return "" }(), func() any { if alHas(used, "al_eq") { return alCat("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    return True if (type(a) is int and type(b) is int and a == b) else None\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return alCat("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    if type(a) is not type(b): return None\n", "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n", "    if isinstance(a, dict):\n", "        if len(a) != len(b): return None\n", "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n", "        for k, v in a.items():\n", "            hit = bm.get((type(k), k))\n", "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n", "        return True\n", "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n", "    return True if a == b else None\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n", "    if type(a) is int and type(b) is int: return a // b\n", "    if type(a) is float and type(b) is float:\n", "        if b == 0.0:\n", "            if a == 0.0 or a != a: return float(\"nan\")\n", "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n", "        return a / b\n", "    raise TypeError(\"Cannot mix integer and float operands\")\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "    if type(x) is int: return x\n", "    if type(x) is float:\n", "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n", "        return int(x)\n", "    if type(x) is str:\n", "        i, n = 0, len(x)\n", "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n", "        j = i + 1 if i < n and x[i] in \"+-\" else i\n", "        k = j\n", "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n", "        return int(x[i:k]) if k > j else 0\n", "    raise TypeError(\"int: unsupported operand\")\n") }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "    if v is None: return None\n", "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n", "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n", "    if not isinstance(s, str): return s[i:j]\n", "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n") }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n" }; return "" }())
+	return alCat(func() any { if alHas(used, "sym") { return alCat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n") }; return "" }(), func() any { if alHas(used, "al_truthy") { return "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n" }; return "" }(), func() any { if alHas(used, "al_bool") { return "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n" }; return "" }(), func() any { if alHas(used, "al_num_eq") { return "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n" }; return "" }(), func() any { if alHas(used, "al_or") { return "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n" }; return "" }(), func() any { if alHas(used, "al_eq") { return alCat("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    return True if (type(a) is int and type(b) is int and a == b) else None\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return alCat("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n", "    if a is b: return True\n", "    if (a is None or a is False) and (b is None or b is False): return True\n", "    if type(a) is not type(b): return None\n", "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n", "    if isinstance(a, dict):\n", "        if len(a) != len(b): return None\n", "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n", "        for k, v in a.items():\n", "            hit = bm.get((type(k), k))\n", "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n", "        return True\n", "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n", "    return True if a == b else None\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n", "    if type(a) is int and type(b) is int: return a // b\n", "    if type(a) is float and type(b) is float:\n", "        if b == 0.0:\n", "            if a == 0.0 or a != a: return float(\"nan\")\n", "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n", "        return a / b\n", "    raise TypeError(\"Cannot mix integer and float operands\")\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "    if type(x) is int: return x\n", "    if type(x) is float:\n", "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n", "        return int(x)\n", "    if type(x) is str:\n", "        i, n = 0, len(x)\n", "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n", "        j = i + 1 if i < n and x[i] in \"+-\" else i\n", "        k = j\n", "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n", "        return int(x[i:k]) if k > j else 0\n", "    raise TypeError(\"int: unsupported operand\")\n") }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "    if v is None: return None\n", "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n", "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n", "    if not isinstance(s, str): return s[i:j]\n", "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n") }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n" }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n", "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n", "    return m[k] if k in m else d\n") }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n", "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n", "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n", "    k = i + len(v) if i < 0 else i\n", "    return v[k] if 0 <= k < len(v) else d\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("def al_list_head_or(xs, d):  # head of list or default when empty\n", "    if xs is None: return d\n", "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n", "    return d if len(xs) == 0 else xs[0]\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n" }; return "" }())
 }
 
 // Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
@@ -3577,13 +3784,13 @@ func xarPreludePy(used any) any {
 func xarPreludeJs(used any, ts any) any {
 	a := func() any { if alTruthy(ts) { return ": any" }; return "" }()
 	r := func() any { if alTruthy(ts) { return ": any" }; return "" }()
-	return alCat(func() any { if alHas(used, "sym") { return alCat("const sym = (s", func() any { if alTruthy(ts) { return ": string" }; return "" }(), ")", func() any { if alTruthy(ts) { return ": symbol" }; return "" }(), " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n") }; return "" }(), func() any { if alHas(used, "al_truthy") { return alCat("const al_truthy = (x", a, ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n") }; return "" }(), func() any { if alHas(used, "al_bool") { return alCat("const al_bool = (x", a, ")", r, " => (x ? true : null); // Alien predicates return true or null (nil)\n") }; return "" }(), func() any { if alHas(used, "al_or") { return alCat("const al_or = (a", a, ", b", a, ") => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand\n") }; return "" }(), func() any { if alHas(used, "al_eq") { return alCat("const al_eq = (a", a, ", b", a, ")", r, " => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return alCat("function al_equal(a", a, ", b", a, ")", r, " { // equal: structural; returns true or null\n", "  if (a === b) return true;\n", "  if (Array.isArray(a) !== Array.isArray(b)) return null;\n", "  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;\n", "  if (a && b && typeof a === \"object\" && typeof b === \"object\") {\n", "    if (a.constructor !== b.constructor) return null;\n", "    const ka = Object.keys(a), kb = Object.keys(b);\n", "    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;\n", "  }\n", "  return null;\n", "}\n") }; return "" }(), func() any { if (alHas(used, "al_at") || alHas(used, "al_len") || alHas(used, "al_sub")) { return alCat("function al_bytes(s", a, ")", r, " { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF\n", "  const out", func() any { if alTruthy(ts) { return ": number[]" }; return "" }(), " = [];\n", "  for (const ch of s) {\n", "    const c = ch.codePointAt(0)", func() any { if alTruthy(ts) { return "!" }; return "" }(), ";\n", "    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);\n", "    else for (const b of new TextEncoder().encode(ch)) out.push(b);\n", "  }\n", "  return Uint8Array.from(out);\n", "}\n") }; return "" }(), func() any { if (alHas(used, "al_idx") || alHas(used, "al_at") || alHas(used, "al_sub") || alHas(used, "al_vec_ref")) { return alCat("function al_idx(i", a, ")", func() any { if alTruthy(ts) { return ": number" }; return "" }(), " { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien\n", "  if (typeof i !== \"bigint\") throw new TypeError(\"index must be an integer\");\n", "  return Number(i);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("function al_at(v", a, ", i", a, ")", r, " { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "  if (v === null) return null;\n", "  const b = typeof v === \"string\" ? al_bytes(v) : v; // strings are byte strings (UTF-8)\n", "  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);\n", "  if (k < 0 || k >= b.length) throw new Error(\"Index out of bounds\");\n", "  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("function al_len(v", a, ")", r, " { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)\n", "  return BigInt(typeof v === \"string\" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("function al_sub(s", a, ", i", a, ", j", a, ")", r, " { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)\n", "  if (typeof s !== \"string\") return s.slice(al_idx(i), al_idx(j));\n", "  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return alCat("function al_vec_ref(v", a, ", i", a, ")", r, " { // negative i counts from the end; out of range is an error\n", "  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);\n", "  if (k < 0 || k >= v.length) throw new Error(\"Index out of bounds\");\n", "  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("function al_int(x", a, ")", r, " { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "  if (typeof x === \"bigint\") return x;\n", "  if (typeof x === \"number\") { if (!Number.isFinite(x)) throw new RangeError(\"int of a non-finite float\"); return BigInt(Math.trunc(x)); }\n", "  if (typeof x === \"string\") { const m = /^[ \\t\\n\\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }\n", "  throw new TypeError(\"int: unsupported operand\");\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("function al_div(a", a, ", b", a, ")", r, " { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error\n", "  if (typeof a === \"bigint\" && typeof b === \"bigint\") {\n", "    if (b === 0n) throw new Error(\"division by zero\");\n", "    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;\n", "  }\n", "  if (typeof a === \"number\" && typeof b === \"number\") return a / b;\n", "  throw new TypeError(\"Cannot mix integer and float operands\");\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("function al_mod(a", a, ", b", a, ")", r, " { // integer floored modulo: result has the sign of b\n", "  if (typeof a !== \"bigint\" || typeof b !== \"bigint\") throw new TypeError(\"mod expects integer operands\");\n", "  if (b === 0n) throw new Error(\"division by zero\");\n", "  const m = a % b;\n", "  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return alCat("const al_wrap = (x", a, ")", r, " => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)\n") }; return "" }())
+	return alCat(func() any { if alHas(used, "sym") { return alCat("const sym = (s", func() any { if alTruthy(ts) { return ": string" }; return "" }(), ")", func() any { if alTruthy(ts) { return ": symbol" }; return "" }(), " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n") }; return "" }(), func() any { if alHas(used, "al_truthy") { return alCat("const al_truthy = (x", a, ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n") }; return "" }(), func() any { if alHas(used, "al_bool") { return alCat("const al_bool = (x", a, ")", r, " => (x ? true : null); // Alien predicates return true or null (nil)\n") }; return "" }(), func() any { if alHas(used, "al_or") { return alCat("const al_or = (a", a, ", b", a, ") => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand\n") }; return "" }(), func() any { if alHas(used, "al_eq") { return alCat("const al_eq = (a", a, ", b", a, ")", r, " => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return alCat("function al_equal(a", a, ", b", a, ")", r, " { // equal: structural; returns true or null\n", "  if (a === b) return true;\n", "  if (Array.isArray(a) !== Array.isArray(b)) return null;\n", "  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;\n", "  if (a && b && typeof a === \"object\" && typeof b === \"object\") {\n", "    if (a.constructor !== b.constructor) return null;\n", "    const ka = Object.keys(a), kb = Object.keys(b);\n", "    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;\n", "  }\n", "  return null;\n", "}\n") }; return "" }(), func() any { if (alHas(used, "al_at") || alHas(used, "al_len") || alHas(used, "al_sub")) { return alCat("function al_bytes(s", a, ")", r, " { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF\n", "  const out", func() any { if alTruthy(ts) { return ": number[]" }; return "" }(), " = [];\n", "  for (const ch of s) {\n", "    const c = ch.codePointAt(0)", func() any { if alTruthy(ts) { return "!" }; return "" }(), ";\n", "    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);\n", "    else for (const b of new TextEncoder().encode(ch)) out.push(b);\n", "  }\n", "  return Uint8Array.from(out);\n", "}\n") }; return "" }(), func() any { if (alHas(used, "al_idx") || alHas(used, "al_at") || alHas(used, "al_sub") || alHas(used, "al_vec_ref") || alHas(used, "al_vec_get_or")) { return alCat("function al_idx(i", a, ")", func() any { if alTruthy(ts) { return ": number" }; return "" }(), " { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien\n", "  if (typeof i !== \"bigint\") throw new TypeError(\"index must be an integer\");\n", "  return Number(i);\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("function al_at(v", a, ", i", a, ")", r, " { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n", "  if (v === null) return null;\n", "  const b = typeof v === \"string\" ? al_bytes(v) : v; // strings are byte strings (UTF-8)\n", "  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);\n", "  if (k < 0 || k >= b.length) throw new Error(\"Index out of bounds\");\n", "  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("function al_len(v", a, ")", r, " { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)\n", "  return BigInt(typeof v === \"string\" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("function al_sub(s", a, ", i", a, ", j", a, ")", r, " { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)\n", "  if (typeof s !== \"string\") return s.slice(al_idx(i), al_idx(j));\n", "  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_ref") { return alCat("function al_vec_ref(v", a, ", i", a, ")", r, " { // negative i counts from the end; out of range is an error\n", "  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);\n", "  if (k < 0 || k >= v.length) throw new Error(\"Index out of bounds\");\n", "  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("function al_map_get_or(m", a, ", k", a, ", d", a, ")", r, " { // preserves nil values when key is present\n", "  if (!(m instanceof Map)) throw new TypeError(\"map-get-or: expected map\");\n", "  return m.has(k) ? m.get(k) : d;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("function al_vec_get_or(v", a, ", i", a, ", d", a, ")", r, " { // negative i counts from the end; out of range returns default\n", "  if (!Array.isArray(v)) throw new TypeError(\"vec-get-or: expected vec\");\n", "  const idx = al_idx(i);\n", "  const k = idx < 0 ? v.length + idx : idx;\n", "  return (k >= 0 && k < v.length) ? v[k] : d;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("function al_list_head_or(xs", a, ", d", a, ")", r, " { // head of list or default\n", "  if (xs === null || xs === undefined) return d;\n", "  if (!Array.isArray(xs)) throw new TypeError(\"list-head-or: expected list\");\n", "  return xs.length === 0 ? d : xs[0];\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("function al_int(x", a, ")", r, " { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n", "  if (typeof x === \"bigint\") return x;\n", "  if (typeof x === \"number\") { if (!Number.isFinite(x)) throw new RangeError(\"int of a non-finite float\"); return BigInt(Math.trunc(x)); }\n", "  if (typeof x === \"string\") { const m = /^[ \\t\\n\\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }\n", "  throw new TypeError(\"int: unsupported operand\");\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("function al_div(a", a, ", b", a, ")", r, " { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error\n", "  if (typeof a === \"bigint\" && typeof b === \"bigint\") {\n", "    if (b === 0n) throw new Error(\"division by zero\");\n", "    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;\n", "  }\n", "  if (typeof a === \"number\" && typeof b === \"number\") return a / b;\n", "  throw new TypeError(\"Cannot mix integer and float operands\");\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("function al_mod(a", a, ", b", a, ")", r, " { // integer floored modulo: result has the sign of b\n", "  if (typeof a !== \"bigint\" || typeof b !== \"bigint\") throw new TypeError(\"mod expects integer operands\");\n", "  if (b === 0n) throw new Error(\"division by zero\");\n", "  const m = a % b;\n", "  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;\n", "}\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return alCat("const al_wrap = (x", a, ")", r, " => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)\n") }; return "" }())
 }
 
 // Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
 // in the view.
 func xarPreludeRust(used any) any {
-	return alCat(func() any { if (alHas(used, "al_truthy") || alHas(used, "al_or") || alHas(used, "al_eq") || alHas(used, "al_equal") || alHas(used, "al_at") || alHas(used, "al_vec_ref")) { return alCat("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n", "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n", "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n") }; return "" }(), func() any { if alHas(used, "al_div") { return "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_mod") { return "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" }; return "" }())
+	return alCat(func() any { if (alHas(used, "al_truthy") || alHas(used, "al_or") || alHas(used, "al_eq") || alHas(used, "al_equal") || alHas(used, "al_at") || alHas(used, "al_vec_ref") || alHas(used, "al_map_get_or") || alHas(used, "al_vec_get_or") || alHas(used, "al_list_head_or")) { return alCat("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n", "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n", "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n", "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n") }; return "" }(), func() any { if alHas(used, "al_div") { return "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_mod") { return "fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored\n" }; return "" }(), func() any { if alHas(used, "al_wrap") { return "fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits\n" }; return "" }())
 }
 
 // Definitions for exactly the al_* helpers that BODY calls (empty when none).
@@ -3608,7 +3815,7 @@ func xarRenderPrelude(body any, lang any) any {
 	} else {
 		nset := xarListToSet(names)
 		used0 := func() any { if alHas(nset, "al_or") { return alPut(nset, "al_truthy", true) }; return nset }()
-		used := func() any { if (alHas(used0, "al_at") || alHas(used0, "al_sub") || alHas(used0, "al_vec_ref")) { return alPut(used0, "al_idx", true) }; return used0 }()
+		used := func() any { if (alHas(used0, "al_at") || alHas(used0, "al_sub") || alHas(used0, "al_vec_ref") || alHas(used0, "al_vec_get_or")) { return alPut(used0, "al_idx", true) }; return used0 }()
 		cmt := func() any { if alEqual(lang, "py") { return "# " }; return "// " }()
 		code := func() any {
 	if alEqual(lang, "py") {
@@ -4150,7 +4357,7 @@ func xarRenderCompoundExpr(expr any, env any, stbl any, lang any) any {
 		} else if alTruthy(xarStrEq2(lang, "js", "ts")) {
 			return alCat("(() => { throw new Error(", argS, "); })()")
 		} else {
-			return alCat("panic!(\"{}\", ", func() any { if (vals == nil) { return "\"error\"" }; return alHead(vals) }(), ")")
+			return alCat("panic!(\"{}\", ", alListHeadOr(vals, "\"error\""), ")")
 		}
 	} else if alEqual(hn, "catch-return") {
 		if alTruthy(xarStrEq2(lang, "js", "ts")) {
@@ -4174,12 +4381,12 @@ func xarRenderCompoundExpr(expr any, env any, stbl any, lang any) any {
 
 // Group flat `(map k1 v1 k2 v2 ...)` arguments into Python `k: v`, JS `[k, v]`, or Rust `(k, v)` map
 // literal entries.
-func xarRenderMapPairs(vals any, lang any, acc any) any {
+func xarRenderMapPairs(vals XarStrList, lang string, acc XarStrList) XarStrList {
 	if (vals == nil) {
 		return reverse(acc)
 	} else {
 		k := alHead(vals)
-		v := func() any { if pairp(alTail(vals)) { return alHead(alTail(vals)) }; return xarLitNil(lang) }()
+		v := alListHeadOr(alTail(vals), xarLitNil(lang))
 		rem := func() any { if pairp(alTail(vals)) { return alTail(alTail(vals)) }; return nil }()
 		pairS := xarLangCase(lang, alCat(k, ": ", v), alCat("[", k, ", ", v, "]"), alCat("(", k, ", ", v, ")"))
 		return xarRenderMapPairs(rem, lang, alCons(pairS, acc))
@@ -4439,6 +4646,15 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		m := xarWrapRecv(xarRenderExpr(alHead(args), env, stbl, lang))
 		k := xarRenderExpr(alHead(alTail(args)), env, stbl, lang)
 		return alCat(m, ".get(", k, ")")
+	} else if (alTruthy(xarStrEq2(hn, "map-get-or", "get-or")) && (n == 3)) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return alCat("al_map_get_or(", stringJoin(vals, ", "), ")")
+	} else if (alTruthy(xarStrEq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return alCat("al_vec_get_or(", stringJoin(vals, ", "), ")")
+	} else if (alEqual(hn, "list-head-or") && (n == 2)) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return alCat("al_list_head_or(", stringJoin(vals, ", "), ")")
 	} else if (alTruthy(xarStrEq2(hn, "map-put", "put")) && (n == 3)) {
 		fn := xarEnvLookupStr("map-put", env, lang)
 		vals := xarRenderExprList(args, env, stbl, lang, nil)
@@ -4588,8 +4804,7 @@ func xarResolveAdtVar(raw any, env any, stbl any) (any, any, any, any) {
 			mem := alSub(raw, alWrap((sl + 1)), n)
 			meml := stringDowncase(mem)
 			al := func() any { if (env == nil) { return nil }; return xarEnvAliases(env) }()
-			tm0 := func() any { if (al == nil) { return nil }; return alGet(al, pfx) }()
-			tm := func() any { if (tm0 == nil) { return pfx }; return tm0 }()
+			tm := func() any { if (al == nil) { return pfx }; return alMapGetOr(al, pfx, pfx) }()
 			bk := alCat(tm, "/", meml)
 			ak := alCat("__adt_", bk)
 			if alHas(stbl, ak) {
@@ -4655,8 +4870,7 @@ func xarStblResolveKey(hn any, env any, stbl any) any {
 			pfx := stringDowncase(alSub(hn, 0, sl))
 			meml := stringDowncase(alSub(hn, alWrap((sl + 1)), n))
 			al := func() any { if (env == nil) { return nil }; return xarEnvAliases(env) }()
-			tm0 := func() any { if (al == nil) { return nil }; return alGet(al, pfx) }()
-			tm := func() any { if (tm0 == nil) { return pfx }; return tm0 }()
+			tm := func() any { if (al == nil) { return pfx }; return alMapGetOr(al, pfx, pfx) }()
 			qk := alCat(tm, "/", meml)
 			if alHas(stbl, qk) {
 				return qk
@@ -6371,7 +6585,7 @@ func xarEmitLetBnds(pbnds any, lvl any, lang any, acc any) any {
 		nm := alAt(b, 0)
 		rstr := alAt(b, 1)
 		tyS := alAt(b, 2)
-		isU := func() any { if (alLen(b) >= 4) { return alAt(b, 3) }; return nil }()
+		isU := alVecGetOr(b, 3, nil)
 		pad := xarLangIndent(lang, lvl)
 		line := xarEmitLetLine(nm, rstr, tyS, isU, pad, lang)
 		return xarEmitLetBnds(alTail(pbnds), lvl, lang, alCons(line, acc))
@@ -7037,7 +7251,7 @@ func xarRenderStmts(stmts any, mode any, lvl any, env any, stbl any, lang any, a
 	} else if alTruthy(xarStrEq2(lang, "js", "ts")) {
 		return alCat(pad, "throw new Error(", argS, ");\n")
 	} else {
-		return alCat(pad, "panic!(\"{}\", ", func() any { if (vals == nil) { return "\"error\"" }; return alHead(vals) }(), ");\n")
+		return alCat(pad, "panic!(\"{}\", ", alListHeadOr(vals, "\"error\""), ");\n")
 	}
 }()
 				return bytesConcat(reverse(alCons(line, acc)))
@@ -7370,29 +7584,34 @@ func xarBindDefunParamsKeepUsed(params any, env0 any, stbl any, lang any) (any, 
 	return pnames, ptypes, paramReqs, uniqPs, env1
 }
 
-// Render a `def`/`defun`/`def-`/`defun-local` form with gradual types, capabilities, `!unique` notes,
-// contracts, and inline-module prefixing.
+// Render a `def`/`defun`/`def-`/`defun-local` form with optional generic type parameters, gradual
+// types, capabilities, `!unique` notes, contracts, and inline-module prefixing.
 func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any {
-	fnSym := alHead(alTail(form))
+	_fnSym, fnRaw, tparams := xarSplitFnHdr(alHead(alTail(form)))
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarEnvKw(env0)
 	cm := xarEnvCurmod(env0)
-	baseFn := xarSanitizeIdent(alStr(fnSym), lang, kw)
+	baseFn := xarSanitizeIdent(fnRaw, lang, kw)
 	fnName := func() any { if ((!(cm == nil)) && alTruthy(xarStrEq2(lang, "py", "js"))) { return xarFixIdentHead(alCat(xarModFlatPfx(cm, lang, kw), "__", baseFn), kw) }; return baseFn }()
 	modCtx := xarEnvToModCtx(env0)
+	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
+	stblTp := xarStblWithTpset(stbl, tpset)
+	tgenPy := func() any { if (tvars == nil) { return "" }; return alCat("[", stringJoin(tvars, ", "), "]") }()
+	tgenBr := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
+	tmplAcc := func() any { if (tvars == nil) { return nil }; return []any{alCat("@template ", stringJoin(tvars, ", "))} }()
 	hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEx(rest)
-	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementCtx(rawRet, stbl, modCtx) }; return alValues(nil, nil, nil) }()
-	pnames, ptypes, paramReqs, uniqPs, env1 := xarBindDefunParamsKeepUsed(params, env0, stbl, lang)
+	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
+	pnames, ptypes, paramReqs, uniqPs, env1 := xarBindDefunParamsKeepUsed(params, env0, stblTp, lang)
 	reqs := xarAppendFast(paramReqs, reqs0)
 	ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
-	retTy := func() any { if alTruthy(hasRet) { return xarRenderTypeIn(retTyExpr, lang, kw, env1, stbl) }; return nil }()
+	retTy := func() any { if alTruthy(hasRet) { return xarRenderTypeIn(retTyExpr, lang, kw, env1, stblTp) }; return nil }()
 	uniqAll := func() any { if (alTruthy(hasRet) && alTruthy(xarTyIsUniqueP(retTyExpr))) { return xarAppendFast(uniqPs, []any{alCat("-> ", alStr(retTyExpr))}) }; return uniqPs }()
 	capS := func() any { if alTruthy(hasCap) { return xarFmtCapSpec(capSpec) }; return nil }()
 	capTag := func() any { if (capS == nil) { return nil }; return []any{alCat("@caps ", xarSanitizeComment(capS, true))} }()
 	uniqTag := func() any { if (uniqAll == nil) { return nil }; return []any{alCat("@unique ", xarSanitizeComment(stringJoin(uniqAll, ", "), true))} }()
 	ensEnv := xarMakeEnsEnv(env1, lang)
-	decS := xarRenderDecreasesComments(decs, env1, stbl, lang, nil)
+	decS := xarRenderDecreasesComments(decs, env1, stblTp, lang, nil)
 	pstr := func() any {
 	if alEqual(lang, "py") {
 		return xarFmtPyParams(pnames, ptypes, nil)
@@ -7409,36 +7628,36 @@ func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any 
 		capCmt := xarRenderCapComment(capS, "py")
 		uniqCmt := xarRenderUniqComment(uniqAll, "py")
 		retAnn := func() any { if alTruthy(hasRet) { return alCat(" -> ", retTy) }; return "" }()
-		reqS := xarRenderContractAsserts(reqs, "requires", env1, stbl, "py", nil)
-		bstr := func() any { if (ens == nil) { return xarRenderStmts(body, "ret", 1, env1, stbl, "py", nil) }; return alCat(xarRenderStmts(body, "result", 1, env1, stbl, "py", nil), xarRenderContractAsserts(ens, "ensures", ensEnv, stbl, "py", nil), "    return result\n") }()
-		return alCat(locCmt, capCmt, uniqCmt, "def ", fnName, "(", pstr, ")", retAnn, ":\n", decS, reqS, bstr, "\n")
+		reqS := xarRenderContractAsserts(reqs, "requires", env1, stblTp, "py", nil)
+		bstr := func() any { if (ens == nil) { return xarRenderStmts(body, "ret", 1, env1, stblTp, "py", nil) }; return alCat(xarRenderStmts(body, "result", 1, env1, stblTp, "py", nil), xarRenderContractAsserts(ens, "ensures", ensEnv, stblTp, "py", nil), "    return result\n") }()
+		return alCat(locCmt, capCmt, uniqCmt, "def ", fnName, tgenPy, "(", pstr, ")", retAnn, ":\n", decS, reqS, bstr, "\n")
 	} else if alEqual(lang, "js") {
-		ctags := xarAppendFast(capTag, xarAppendFast(uniqTag, xarAppendFast(xarJsdocContractTags(reqs, "requires", env1, stbl, "js", nil), xarJsdocContractTags(ens, "ensures", ensEnv, stbl, "js", nil))))
-		jsdoc := xarJsJsdocTags(pnames, ptypes, hasRet, retTy, ctags, nil)
-		bstr := xarRenderStmts(body, "ret", 1, env1, stbl, lang, nil)
+		ctags := xarAppendFast(capTag, xarAppendFast(uniqTag, xarAppendFast(xarJsdocContractTags(reqs, "requires", env1, stblTp, "js", nil), xarJsdocContractTags(ens, "ensures", ensEnv, stblTp, "js", nil))))
+		jsdoc := xarJsJsdocTags(pnames, ptypes, hasRet, retTy, ctags, tmplAcc)
+		bstr := xarRenderStmts(body, "ret", 1, env1, stblTp, lang, nil)
 		return alCat(locCmt, jsdoc, "function ", fnName, "(", pstr, ") {\n", decS, bstr, "}\n\n")
 	} else if alEqual(lang, "ts") {
 		exp := func() any { if alTruthy(isLocal) { return "" }; return "export " }()
 		retAnn := func() any { if alTruthy(hasRet) { return retTy }; return "unknown" }()
-		ctags := xarAppendFast(capTag, xarAppendFast(uniqTag, xarAppendFast(xarJsdocContractTags(reqs, "requires", env1, stbl, "ts", nil), xarJsdocContractTags(ens, "ensures", ensEnv, stbl, "ts", nil))))
+		ctags := xarAppendFast(capTag, xarAppendFast(uniqTag, xarAppendFast(xarJsdocContractTags(reqs, "requires", env1, stblTp, "ts", nil), xarJsdocContractTags(ens, "ensures", ensEnv, stblTp, "ts", nil))))
 		jsdoc := func() any { if (ctags == nil) { return "" }; return alCat("/** ", xarSanitizeComment(stringJoin(ctags, " "), true), " */\n") }()
-		bstr := xarRenderStmts(body, "ret", 1, env1, stbl, lang, nil)
-		return alCat(locCmt, jsdoc, exp, "function ", fnName, "(", pstr, "): ", retAnn, " {\n", decS, bstr, "}\n\n")
+		bstr := xarRenderStmts(body, "ret", 1, env1, stblTp, lang, nil)
+		return alCat(locCmt, jsdoc, exp, "function ", fnName, tgenBr, "(", pstr, "): ", retAnn, " {\n", decS, bstr, "}\n\n")
 	} else {
 		capCmt := xarRenderCapComment(capS, "rust")
 		uniqCmt := xarRenderUniqComment(uniqAll, "rust")
 		pub := func() any { if alTruthy(isLocal) { return "" }; return "pub " }()
 		retAnn := func() any { if alTruthy(hasRet) { return retTy }; return "Val" }()
-		reqS := xarRenderContractAsserts(reqs, "requires", env1, stbl, "rust", nil)
+		reqS := xarRenderContractAsserts(reqs, "requires", env1, stblTp, "rust", nil)
 		bstr := func() any {
 	if (ens == nil) {
-		return xarRenderStmts(body, "ret", 1, env1, stbl, "rust", nil)
+		return xarRenderStmts(body, "ret", 1, env1, stblTp, "rust", nil)
 	} else {
-		resBind := func() any { if (alTail(body) == nil) { return alCat("    let result = ", xarRenderExpr(alHead(body), env1, stbl, "rust"), ";\n") }; return alCat("    let result = {\n", xarRenderStmts(body, "ret", 2, env1, stbl, "rust", nil), "    };\n") }()
-		return alCat(resBind, xarRenderContractAsserts(ens, "ensures", ensEnv, stbl, "rust", nil), "    result\n")
+		resBind := func() any { if (alTail(body) == nil) { return alCat("    let result = ", xarRenderExpr(alHead(body), env1, stblTp, "rust"), ";\n") }; return alCat("    let result = {\n", xarRenderStmts(body, "ret", 2, env1, stblTp, "rust", nil), "    };\n") }()
+		return alCat(resBind, xarRenderContractAsserts(ens, "ensures", ensEnv, stblTp, "rust", nil), "    result\n")
 	}
 }()
-		return alCat(locCmt, capCmt, uniqCmt, pub, "fn ", fnName, "(", pstr, ") -> ", retAnn, " {\n", decS, reqS, bstr, "}\n\n")
+		return alCat(locCmt, capCmt, uniqCmt, pub, "fn ", fnName, tgenBr, "(", pstr, ") -> ", retAnn, " {\n", decS, reqS, bstr, "}\n\n")
 	}
 }
 
@@ -7481,11 +7700,12 @@ func xarRenderDefstructEnv(form any, env any, stbl any, lang any) any {
 	_ssym, snameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	cname := xarLookupPascalIn(snameRaw, env, stbl, kw, lang)
-	tvars := xarPascalTparams(tparams, kw, nil)
+	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
+	stblTp := xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang)
 	tgenPy := func() any { if (tvars == nil) { return "" }; return alCat("(Generic[", stringJoin(tvars, ", "), "])") }()
 	tgenBr := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
-	fields := xarStructFieldsCtx(form, stbl, xarTparamStrsToSet(tparams, map[any]any{}), xarEnvToModCtx(env))
-	fnames, ftypes := xarPrepStructFieldsIn(fields, env, stbl, lang, kw, nil, nil)
+	fields := xarStructFieldsCtx(form, stblTp, func() any { if (tpset == nil) { return map[any]any{} }; return tpset }(), xarEnvToModCtx(env))
+	fnames, ftypes := xarPrepStructFieldsIn(fields, env, stblTp, lang, kw, nil, nil)
 	if alEqual(lang, "py") {
 		flines := func() any { if (fnames == nil) { return "    pass\n" }; return xarPyStructFields(fnames, ftypes, nil) }()
 		return alCat("@dataclass(frozen=True)\nclass ", cname, tgenPy, ":\n", flines, "\n")
@@ -7556,11 +7776,18 @@ func xarRenderExport(args any, lang any) any {
 }
 
 // Stringify the symbol list of an `(export ...)` declaration for comment rendering.
-func xarExportNames(args any, acc any) any {
-	if (args == nil) {
-		return reverse(acc)
+func xarExportNames(args []any, acc XarStrList) XarStrList {
+	mapped := xarMapList(args, func(a any) any {
+	if symbolp(a) {
+		return alStr(a)
 	} else {
-		return xarExportNames(alTail(args), alCons(func() any { if symbolp(alHead(args)) { return alStr(alHead(args)) }; return formatSexp(alHead(args)) }(), acc))
+		return formatSexp(a)
+	}
+})
+	if (acc == nil) {
+		return mapped
+	} else {
+		return xarAppendFast(reverse(acc), mapped)
 	}
 }
 
@@ -7724,26 +7951,52 @@ func xarRenderDataEnv(form any, env any, stbl any, lang any) any {
 	tlow := stringDowncase(tnameRaw)
 	kw := xarEnvKw(env)
 	tname := xarLookupPascalIn(tnameRaw, env, stbl, kw, lang)
-	tvars := xarPascalTparams(tparams, kw, nil)
+	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
+	stblTp := xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang)
 	variants := alTail(alTail(form))
 	cm := xarEnvCurmod(env)
 	dkey := func() any { if (cm == nil) { return tlow }; return alCat(cm, "/", tlow) }()
 	dt := func() any { if (stbl == nil) { return nil }; return alGet(stbl, alCat("__adt_dtag_", dkey)) }()
 	dtag := func() any { if (dt == nil) { return "tag" }; return dt }()
 	if alEqual(lang, "py") {
-		return xarRenderDataPyIn(variants, env, tname, tlow, tvars, stbl, kw, nil, nil)
+		return xarRenderDataPyIn(variants, env, tname, tlow, tvars, stblTp, kw, nil, nil)
 	} else if alEqual(lang, "js") {
-		return xarRenderDataJsIn(variants, env, tname, tlow, tvars, stbl, kw, dtag, nil, nil)
+		return xarRenderDataJsIn(variants, env, tname, tlow, tvars, stblTp, kw, dtag, nil, nil)
 	} else if alEqual(lang, "ts") {
-		return xarRenderDataTsIn(variants, env, tname, tlow, tvars, stbl, kw, dtag, nil, nil)
+		return xarRenderDataTsIn(variants, env, tname, tlow, tvars, stblTp, kw, dtag, nil, nil)
 	} else {
-		return xarRenderDataRustIn(variants, env, tname, tlow, tvars, stbl, kw, nil)
+		return xarRenderDataRustIn(variants, env, tname, tlow, tvars, stblTp, kw, nil)
 	}
 }
 
 // Top-level wrapper rendering a `(data ...)` declaration using a fresh scope environment.
 func xarRenderData(form any, stbl any, lang any) any {
 	return xarRenderDataEnv(form, xarEnvEmptyS(lang, stbl), stbl, lang)
+}
+
+// Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` alias declaration across
+// Python (PEP 695), JS (JSDoc `@typedef`), TypeScript (`export type`), and Rust (`pub type`).
+func xarRenderTypeAliasEnv(form any, env any, stbl any, lang any) any {
+	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	targetTy := alHead(alTail(alTail(form)))
+	kw := xarEnvKw(env)
+	cname := xarLookupPascalIn(tnameRaw, env, stbl, kw, lang)
+	tvars, tpset := xarDisambigTparams(tparams, kw, nil)
+	stblTp := xarStblRustDyn(xarStblWithTpset(stbl, tpset), lang)
+	rhs := xarRenderTypeIn(targetTy, lang, kw, env, stblTp)
+	if alEqual(lang, "py") {
+		tgen := func() any { if (tvars == nil) { return "" }; return alCat("[", stringJoin(tvars, ", "), "]") }()
+		return alCat("type ", cname, tgen, " = ", rhs, "\n\n")
+	} else if alEqual(lang, "js") {
+		tmpl := func() any { if (tvars == nil) { return "" }; return alCat("@template ", stringJoin(tvars, ", "), " ") }()
+		return alCat("/** ", tmpl, "@typedef {", xarSanitizeComment(rhs, true), "} ", xarSanitizeComment(cname, true), " */\n\n")
+	} else if alEqual(lang, "ts") {
+		tgen := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
+		return alCat("export type ", cname, tgen, " = ", rhs, ";\n\n")
+	} else {
+		tgen := func() any { if (tvars == nil) { return "" }; return alCat("<", stringJoin(tvars, ", "), ">") }()
+		return alCat("pub type ", cname, tgen, " = ", rhs, ";\n\n")
+	}
 }
 
 // Tail-recursively prepend an indentation prefix to every non-empty line in a rendered multi-line
@@ -7896,8 +8149,9 @@ func xarCollectModFlatDefs(forms any, lang any, kw any, mlow any, used any) any 
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
-		if (pairp(f) && symbolp(alHead(f)) && (alEqual(alStr(alHead(f)), "defun") || alEqual(alStr(alHead(f)), "defun-local") || alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "def-")) && (xarProperListLen(f) >= 3) && symbolp(alHead(alTail(f)))) {
-			baseFn := xarSanitizeIdent(alStr(alHead(alTail(f))), lang, kw)
+		if (pairp(f) && symbolp(alHead(f)) && (alEqual(alStr(alHead(f)), "defun") || alEqual(alStr(alHead(f)), "defun-local") || alEqual(alStr(alHead(f)), "def") || alEqual(alStr(alHead(f)), "def-")) && (xarProperListLen(f) >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			baseFn := xarSanitizeIdent(fraw, lang, kw)
 			flatFn := xarFixIdentHead(alCat(xarModFlatPfx(mlow, lang, kw), "__", baseFn), kw)
 			return xarCollectModFlatDefs(rem, lang, kw, mlow, alPut(used, flatFn, true))
 		} else {
@@ -7919,8 +8173,9 @@ func xarCollectTopDefsLoop(forms any, lang any, kw any, curmod any, used any) an
 		} else {
 			hn := alStr(alHead(f))
 			flen := xarProperListLen(f)
-			if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
-				baseFn := xarSanitizeIdent(alStr(alHead(alTail(f))), lang, kw)
+			if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				baseFn := xarSanitizeIdent(fraw, lang, kw)
 				u1 := alPut(used, baseFn, true)
 				u2 := func() any { if ((!(curmod == nil)) && alTruthy(xarStrEq2(lang, "py", "js"))) { return alPut(u1, xarFixIdentHead(alCat(xarModFlatPfx(curmod, lang, kw), "__", baseFn), kw), true) }; return u1 }()
 				return xarCollectTopDefsLoop(rem, lang, kw, curmod, u2)
@@ -7942,8 +8197,8 @@ func xarSeedDefNamesLoop(forms any, rmap any, lang any, kw any, curmod any) any 
 		return rmap
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && (alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && (xarProperListLen(f) >= 3) && symbolp(alHead(alTail(f)))) {
-			raw := alStr(alHead(alTail(f)))
+		if (pairp(f) && symbolp(alHead(f)) && (alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && (xarProperListLen(f) >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			_fsym, raw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 			base := xarSanitizeIdent(raw, lang, kw)
 			nm := func() any { if ((!(curmod == nil)) && (alEqual(lang, "py") || alEqual(lang, "js"))) { return xarFixIdentHead(alCat(xarModFlatPfx(curmod, lang, kw), "__", base), kw) }; return base }()
 			return xarSeedDefNamesLoop(alTail(forms), alPut(rmap, raw, nm), lang, kw, curmod)
@@ -7962,11 +8217,11 @@ func xarEnvSeedTopDefs(forms any, env any, lang any) any {
 	return []any{rm, u1, kw, xarEnvCurmod(env), xarEnvAliases(env), xarEnvUnqual(env)}
 }
 
-// Decide whether a parsed declaration form accepts an attached docblock (`def*`, `struct`, `defstruct`, `data`, `module`, `defmacro`).
+// Decide whether a parsed declaration form accepts an attached docblock (`def*`, `struct`, `defstruct`, `data`, `type`, `module`, `defmacro`).
 func xarDocblockFormP(f any) any {
 	if (pairp(f) && symbolp(alHead(f))) {
 		hn := alStr(alHead(f))
-		return (alEqual(hn, "def") || alEqual(hn, "def-") || alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "module") || alEqual(hn, "defmacro"))
+		return (alEqual(hn, "def") || alEqual(hn, "def-") || alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "type") || alEqual(hn, "module") || alEqual(hn, "defmacro"))
 	} else {
 		return nil
 	}
@@ -8062,12 +8317,14 @@ func xarRenderTopFormEnv(f any, env any, stbl any, lang any, annotate any, docma
 	if (pairp(f) && symbolp(alHead(f))) {
 		hn := alStr(alHead(f))
 		flen := xarProperListLen(f)
-		if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
+		if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
 			return xarRenderDefunEnv(f, xarStrEq2(hn, "defun-local", "def-"), env, stbl, lang)
 		} else if (alTruthy(xarStrEq2(hn, "defstruct", "struct")) && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarRenderDefstructEnv(f, env, stbl, lang)
 		} else if (alEqual(hn, "data") && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarRenderDataEnv(f, env, stbl, lang)
+		} else if (alEqual(hn, "type") && (flen >= 3) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+			return xarRenderTypeAliasEnv(f, env, stbl, lang)
 		} else if alEqual(hn, "export") {
 			return xarRenderExport(alTail(f), lang)
 		} else if alEqual(hn, "import") {
@@ -8126,6 +8383,8 @@ func xarCompactRenameBuiltin(hn any) any {
 		return alSym("sub")
 	} else if alEqual(hn, "map-get") {
 		return alSym("get")
+	} else if alEqual(hn, "map-get-or") {
+		return alSym("get-or")
 	} else if alEqual(hn, "map-has") {
 		return alSym("has")
 	} else if alEqual(hn, "map-del") {
@@ -8365,9 +8624,9 @@ func xarCompactRecvClausesCtx(clauses any, bound any, stbl any, modCtx any, acc 
 	}
 }
 
-// Compact a function/lambda's optional return refinement predicate (with `result` bound), capability
-// header, and body forms.
-func xarCompactRetRestCtx(rest any, bound any, stbl any, modCtx any) any {
+// Compact a function/lambda's optional return refinement predicate (with `result` bound and local
+// type parameters), capability header, and body forms.
+func xarCompactRetRestTp(rest any, bound any, stbl any, tpset any, modCtx any) any {
 	hasRet, rawRet, hasCap, capSpec, reqs, ens, decs, body := xarSplitDefunPartsEx(rest)
 	afterRetList := func() any {
 	if alTruthy(hasRet) {
@@ -8388,10 +8647,16 @@ func xarCompactRetRestCtx(rest any, bound any, stbl any, modCtx any) any {
 	if (!alTruthy(hasRet)) {
 		return withCap
 	} else {
-		rbase, hasRp, rpred := xarSplitRetRefinementCtx(rawRet, stbl, modCtx)
+		rbase, hasRp, rpred := xarSplitRetRefinementTp(rawRet, stbl, tpset, modCtx)
 		nret := func() any { if alTruthy(hasRp) { return []any{rbase, xarCompactExprCtx(rpred, alPut(bound, "result", true), stbl, modCtx)} }; return rawRet }()
 		return alCons(alSym("->"), alCons(nret, withCap))
 	}
+}
+
+// Compact a function/lambda's optional return refinement predicate (with `result` bound), capability
+// header, and body forms.
+func xarCompactRetRestCtx(rest any, bound any, stbl any, modCtx any) any {
+	return xarCompactRetRestTp(rest, bound, stbl, nil, modCtx)
 }
 
 // Convenience wrapper compacting a function/lambda tail without symbol-table or module context.
@@ -8495,14 +8760,16 @@ func xarCompactTopFormCtxB(f any, topBound any, stbl any, modCtx any) any {
 	} else {
 		hn := alStr(alHead(f))
 		flen := xarProperListLen(f)
-		if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
+		if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && (flen >= 3) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			_fsym, _fraw, tps := xarSplitFnHdr(alHead(alTail(f)))
 			nhd := func() any { if alTruthy(xarStrEq2(hn, "defun", "def")) { return alSym("def") }; return alSym("def-") }()
 			fname := alHead(alTail(f))
+			tpset := func() any { if (tps == nil) { return nil }; return xarTparamStrsToSet(tps, map[any]any{}) }()
 			params := alHead(alTail(alTail(f)))
 			rest := alTail(alTail(alTail(f)))
 			bound := xarCompactBindParams(params, topBound)
 			params2 := xarCompactParamsListCtx(params, bound, stbl, modCtx, nil)
-			rest2 := xarCompactRetRestCtx(rest, bound, stbl, modCtx)
+			rest2 := xarCompactRetRestTp(rest, bound, stbl, tpset, modCtx)
 			return alCons(nhd, alCons(fname, alCons(params2, rest2)))
 		} else if (alEqual(hn, "defmacro") && (flen >= 4) && symbolp(alHead(alTail(f)))) {
 			params := alHead(alTail(alTail(f)))
@@ -8513,11 +8780,13 @@ func xarCompactTopFormCtxB(f any, topBound any, stbl any, modCtx any) any {
 			return alCons(alSym("struct"), alTail(f))
 		} else if (alEqual(hn, "data") && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return f
+		} else if (alEqual(hn, "type") && (flen >= 3) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+			return f
 		} else if alTruthy(xarStrEq2(hn, "export", "import")) {
 			return f
 		} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 			mpfx := stringDowncase(alStr(alHead(alTail(f))))
-			return alCons(alSym("module"), alCons(alHead(alTail(f)), xarCompactFormsCtx(alTail(alTail(f)), stbl, xarModCtxEmpty(mpfx), nil)))
+			return alCons(alSym("module"), alCons(alHead(alTail(f)), xarCompactFormsCtxLoop(alTail(alTail(f)), topBound, stbl, xarModCtxEmpty(mpfx), nil)))
 		} else {
 			return xarCompactExprCtx(f, topBound, stbl, modCtx)
 		}
@@ -8616,6 +8885,8 @@ func xarFmtCompactFlatLoop(stk any, out any) any {
 				s1 := alCons(alCons(0, ")"), rem)
 				s2 := xarFmtPushRevElems(relems, s1)
 				return xarFmtCompactFlatLoop(s2, alCons("#(", out))
+			} else if (symbolp(alHead(item)) && (alEq(alHead(item), alSym("fn")) || alEq(alHead(item), alSym("function"))) && pairp(alTail(item)) && (alHead(alTail(item)) == nil) && pairp(alTail(alTail(item))) && (alTail(alTail(alTail(item))) == nil)) {
+				return xarFmtCompactFlatLoop(alCons(alCons(0, alCat("(", alStr(alHead(item)), " () ")), alCons(alCons(1, alHead(alTail(alTail(item)))), alCons(alCons(0, ")"), rem))), out)
 			} else {
 				col := xarFmtCollectList(item, nil)
 				relems := alHead(col)
@@ -8817,10 +9088,14 @@ func xarFmtCompactNode(node any, col any) any {
 					return xarFmtCompactDefun(hn, node, col)
 				} else if (alEqual(hn, "lambda") && (len_2 >= 2)) {
 					return xarFmtCompactDefun(hn, node, col)
-				} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data")) && (len_2 >= 2)) {
+				} else if ((alEqual(hn, "struct") || alEqual(hn, "defstruct") || alEqual(hn, "data") || alEqual(hn, "type")) && (len_2 >= 2)) {
 					bcol := alWrap((col + 2))
 					sep := alCat("\n", xarSpacesLoop(bcol, nil))
 					return alCat("(", hn, " ", xarFmtCompactFlat(alHead(alTail(node))), xarFmtCompactItems(alTail(alTail(node)), bcol, sep, nil), ")")
+				} else if (alTruthy(xarStrEq2(hn, "fn", "function")) && (len_2 == 3) && (alHead(alTail(node)) == nil)) {
+					bcol := alWrap((col + 2))
+					sep := alCat("\n", xarSpacesLoop(bcol, nil))
+					return alCat("(", hn, " ()", xarFmtCompactItems(alTail(alTail(node)), bcol, sep, nil), ")")
 				} else if ((alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) && (len_2 >= 2) && alTruthy(xarProperListP(alHead(alTail(node))))) {
 					return xarFmtCompactLet(hn, node, col)
 				} else if (alTruthy(xarStrEq2(hn, "bind", "mv-let")) && (len_2 >= 3)) {
@@ -8919,6 +9194,8 @@ func xarCsRenameBuiltin(hn any) any {
 		return "sub"
 	} else if alEqual(hn, "map-get") {
 		return "get"
+	} else if alEqual(hn, "map-get-or") {
+		return "get-or"
 	} else if alEqual(hn, "map-has") {
 		return "has"
 	} else if alEqual(hn, "map-del") {
@@ -8928,53 +9205,60 @@ func xarCsRenameBuiltin(hn any) any {
 	}
 }
 
-// Collect ADT variant constructor names from `(data ...)` variant clauses into `acc`.
-func xarCsCollectDataCtors(variants any, acc any) any {
-	if (variants == nil) {
+// Collect top-level and inline-module user function names so the source rewriter never renames
+// shadowed builtins.
+// Record generated struct accessor (`S-field`) and updater (`S-with-field`) names in the top-level shadow map.
+func xarCsAddStructFields(sn any, fnames any, acc any) any {
+	if (fnames == nil) {
 		return acc
 	} else {
-		v := alHead(variants)
-		acc2 := func() any {
-	if symbolp(v) {
-		return alPut(acc, stringDowncase(alStr(v)), true)
-	} else if (pairp(v) && symbolp(alHead(v))) {
-		return alPut(acc, stringDowncase(alStr(alHead(v))), true)
-	} else {
-		return acc
-	}
-}()
-		return xarCsCollectDataCtors(alTail(variants), acc2)
+		fn := stringDowncase(alStr(alHead(fnames)))
+		return xarCsAddStructFields(sn, alTail(fnames), alPut(alPut(acc, alCat(sn, "-", fn), true), alCat(sn, "-with-", fn), true))
 	}
 }
 
-// Collect generated constructor, predicate, accessor, and updater names for a `(struct ...)` form.
-func xarCsCollectStructFns(sname any, fields any, acc any) any {
-	a1 := alPut(alPut(acc, alCat("make-", sname), true), alCat(sname, "?"), true)
-	return xarCsCollectStructFields(sname, fields, a1)
-}
-
-// Collect `<struct>-<field>` and `<struct>-with-<field>` names from struct field specs.
-func xarCsCollectStructFields(sname any, fields any, acc any) any {
-	if (fields == nil) {
+// Record generated data variant field accessor (`V-field`) names in the top-level shadow map.
+func xarCsAddDataFields(vn any, fnames any, acc any) any {
+	if (fnames == nil) {
 		return acc
 	} else {
-		fl := alHead(fields)
-		fnm := func() any {
-	if symbolp(fl) {
-		return stringDowncase(alStr(fl))
-	} else if (pairp(fl) && symbolp(alHead(fl))) {
-		return stringDowncase(alStr(alHead(fl)))
-	} else {
-		return nil
-	}
-}()
-		acc2 := func() any { if (fnm == nil) { return acc }; return alPut(alPut(acc, alCat(sname, "-", fnm), true), alCat(sname, "-with-", fnm), true) }()
-		return xarCsCollectStructFields(sname, alTail(fields), acc2)
+		fn := stringDowncase(alStr(alHead(fnames)))
+		return xarCsAddDataFields(vn, alTail(fnames), alPut(acc, alCat(vn, "-", fn), true))
 	}
 }
 
-// Collect top-level and inline-module user function, macro, ADT constructor, and struct helper names
-// so the compact rewriters never rename shadowed builtins.
+// Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
+func xarCsAddDataVariants(vs any, acc any) any {
+	if (vs == nil) {
+		return acc
+	} else {
+		v := alHead(vs)
+		if symbolp(v) {
+			vn := stringDowncase(alStr(v))
+			return xarCsAddDataVariants(alTail(vs), alPut(alPut(acc, vn, true), alCat(vn, "-p"), true))
+		} else if (pairp(v) && symbolp(alHead(v))) {
+			vn := stringDowncase(alStr(alHead(v)))
+			__th_1 := true
+			__th_2 := alPut(alPut(acc, vn, true), alCat(vn, "-p"), __th_1)
+			__th_3 := xarCsAddDataFields(vn, xarFieldNamesLoop(alTail(v), nil), __th_2)
+			return xarCsAddDataVariants(alTail(vs), __th_3)
+		} else {
+			return xarCsAddDataVariants(alTail(vs), acc)
+		}
+	}
+}
+
+// Record a list of imported symbol names in the top-level shadow map.
+func xarCsAddSymList(syms any, acc any) any {
+	if (!pairp(syms)) {
+		return acc
+	} else {
+		s := alHead(syms)
+		return xarCsAddSymList(alTail(syms), func() any { if symbolp(s) { return alPut(acc, stringDowncase(alStr(s)), true) }; return acc }())
+	}
+}
+
+// Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 func xarCsCollectTopfnsLoop(forms any, acc any) any {
 	if (forms == nil) {
 		return acc
@@ -8982,22 +9266,37 @@ func xarCsCollectTopfnsLoop(forms any, acc any) any {
 		f := alHead(forms)
 		rem := alTail(forms)
 		if (pairp(f) && symbolp(alHead(f))) {
-			if ((alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defmacro"))) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
+			if ((alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def-"))) && pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				return xarCsCollectTopfnsLoop(rem, alPut(acc, stringDowncase(fraw), true))
+			} else if (alEq(alHead(f), alSym("defmacro")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
 				return xarCsCollectTopfnsLoop(rem, alPut(acc, stringDowncase(alStr(alHead(alTail(f)))), true))
-			} else if (alEq(alHead(f), alSym("data")) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
-				return xarCsCollectTopfnsLoop(rem, xarCsCollectDataCtors(alTail(alTail(f)), acc))
 			} else if ((alEq(alHead(f), alSym("struct")) || alEq(alHead(f), alSym("defstruct"))) && pairp(alTail(f))) {
-				hd := alHead(alTail(f))
-				sn := func() any {
-	if symbolp(hd) {
-		return stringDowncase(alStr(hd))
-	} else if (pairp(hd) && symbolp(alHead(hd))) {
-		return stringDowncase(alStr(alHead(hd)))
-	} else {
-		return nil
-	}
-}()
-				return xarCsCollectTopfnsLoop(rem, func() any { if (sn == nil) { return acc }; return xarCsCollectStructFns(sn, alTail(alTail(f)), acc) }())
+				_ssym, sraw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				if (alLen(sraw) == 0) {
+					return xarCsCollectTopfnsLoop(rem, acc)
+				} else {
+					sn := stringDowncase(sraw)
+					a1 := alPut(alPut(alPut(acc, alCat("make-", sn), true), alCat(sn, "-p"), true), alCat(sn, "?"), true)
+					fnames := xarFieldNamesLoop(xarStructFields(f, nil), nil)
+					a2 := xarCsAddStructFields(sn, fnames, a1)
+					return xarCsCollectTopfnsLoop(rem, a2)
+				}
+			} else if (alEq(alHead(f), alSym("data")) && pairp(alTail(f))) {
+				_dsym, draw, _tps := xarSplitTypeHdr(alHead(alTail(f)))
+				if (alLen(draw) == 0) {
+					return xarCsCollectTopfnsLoop(rem, acc)
+				} else {
+					dn := stringDowncase(draw)
+					__th_1 := true
+					__th_2 := alPut(acc, alCat(dn, "-p"), __th_1)
+					__th_3 := xarCsAddDataVariants(alTail(alTail(f)), __th_2)
+					return xarCsCollectTopfnsLoop(rem, __th_3)
+				}
+			} else if (alEq(alHead(f), alSym("import")) && pairp(alTail(f))) {
+				hasAl, _alias, hasOn, onlys := xarParseImportOpts(alTail(alTail(f)), nil, nil, nil, nil)
+				a1 := func() any { if ((!alTruthy(hasAl)) && alTruthy(hasOn) && pairp(onlys)) { return xarCsAddSymList(onlys, acc) }; return acc }()
+				return xarCsCollectTopfnsLoop(rem, a1)
 			} else if (alEq(alHead(f), alSym("module")) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
 				return xarCsCollectTopfnsLoop(rem, xarCsCollectTopfnsLoop(alTail(alTail(f)), acc))
 			} else {
@@ -9250,6 +9549,8 @@ func xarCsPushOpen(stk any, pending any) any {
 		return []any{alSym("raw"), 0, 1, fbound, nil, nil, 0}
 	} else if (nqq > 0) {
 		return []any{alSym("expr"), 0, 0, fbound, nil, nil, nqq}
+	} else if (alEq(fk, alSym("defun")) && (fidx == 1)) {
+		return []any{alSym("raw"), 0, 1, fbound, nil, nil, 0}
 	} else if ((alEq(fk, alSym("defun")) && (fidx == 2)) || (alEq(fk, alSym("lambda")) && (fidx == 1)) || (alEq(fk, alSym("bind")) && (fidx == 1))) {
 		return []any{alSym("params"), 0, 1, fbound, fbound, nil, 0}
 	} else if ((alEq(fk, alSym("defun")) || alEq(fk, alSym("lambda"))) && alEq(fctx, alSym("ret-ty"))) {
@@ -9426,6 +9727,8 @@ func xarCsHandleAtom(src any, i any, end any, n any, topfns any, stk any, pendin
 				}
 			} else if alEqual(hn, "data") {
 				return alCons([]any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
+			} else if alEqual(hn, "type") {
+				return alCons([]any{alSym("struct"), 1, 1, fbound, fextra, nil, 0}, rem), spanStart, out
 			} else if alEqual(hn, "make-map") {
 				nfr := []any{alSym("expr"), 1, 0, fbound, fextra, nil, 0}
 				if ((!alTruthy(isBar)) && (!(alHas(fbound, "make-map"))) && (!(alHas(topfns, "make-map"))) && (!(alHas(fbound, "map"))) && (!(alHas(topfns, "map"))) && alTruthy(func() any {
@@ -9519,8 +9822,9 @@ func xarRenderProgramWithCases(forms any, lang any, annotate any, cases any, doc
 	// with-arena
 	stats := xarPrescanWithCases(forms, cases)
 	stbl := xarFixPascalCollisions(alPut(alAt(stats, 7), alCat("__kw_", lang), xarBuildMangle(forms, lang)))
-	banner := xarRenderBanner(stats, lang)
+	banner0 := xarRenderBanner(stats, lang)
 	body := xarRenderTopLoopEnv(forms, stbl, lang, annotate, xarEnvSeedTopDefs(forms, xarEnvEmptyS(lang, stbl), lang), docmap, "t:", 0, nil)
+	banner := func() any { if (alEqual(lang, "py") && (!(alTruthy(xarStrContainsP(banner0, "from __future__ import annotations")))) && (alHas(stbl, "__has_type_alias") || alTruthy(xarStrContainsP(body, "Callable[")))) { return alCat(banner0, "from __future__ import annotations\n") }; return banner0 }()
 	prelude := xarRenderPrelude(body, lang)
 	out := xarFixBytes(func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, prelude, "\n", body) }(), lang)
 	return []any{out, alAt(stats, 0), alAt(stats, 1), alAt(stats, 2), xarCountLines(out)}
@@ -9659,17 +9963,17 @@ func xarGoFixUtf8(s any) any {
 }
 
 // Return the set of Go reserved keywords that mangled identifiers must avoid colliding with.
-func xarGoKwMap() any {
+func xarGoKwMap() map[any]any {
 	return xarListToSet([]any{"break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var"})
 }
 
 // List all `al*` runtime helper functions that the selective Go prelude can emit on demand.
-func xarGoHelperNames() any {
-	return []any{"alSym", "alTruthy", "alAnd", "alOr", "alEq", "alEqual", "alDiv", "alMod", "alWrap", "alAt", "alVecRef", "alLen", "alSub", "alInt", "alStr", "alCat", "alCons", "alHead", "alTail", "alIsPair", "alIsVec", "alList", "alGet", "alPut", "alHas", "alDel", "alApply", "alAssert", "alBigInt", "alNaN", "alInf", "alCatchReturn", "alReturnVal", "alFuture", "alForce", "alRecv", "alRecvTimeout", "alQuasiquote", "alUnquote", "alUnquoteSplice", "alValues"}
+func xarGoHelperNames() XarStrList {
+	return []any{"alSym", "alTruthy", "alAnd", "alOr", "alEq", "alEqual", "alDiv", "alMod", "alWrap", "alAt", "alVecRef", "alVecGetOr", "alLen", "alSub", "alInt", "alStr", "alCat", "alCons", "alHead", "alListHeadOr", "alTail", "alIsPair", "alIsVec", "alList", "alGet", "alMapGetOr", "alPut", "alHas", "alDel", "alApply", "alAssert", "alBigInt", "alNaN", "alInf", "alCatchReturn", "alReturnVal", "alFuture", "alForce", "alRecv", "alRecvTimeout", "alQuasiquote", "alUnquote", "alUnquoteSplice", "alValues"}
 }
 
 // Return Go predeclared types, constants, builtins, and renderer helpers that user definitions must not shadow.
-func xarGoInternalNames() any {
+func xarGoInternalNames() XarStrSet {
 	return xarListToSet(xarAppendFast([]any{"AlSym", "AlPid", "AlPair", "any", "bool", "byte", "comparable", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "true", "false", "iota", "nil", "append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover"}, xarGoHelperNames()))
 }
 
@@ -9830,7 +10134,10 @@ func xarGoUserDefsLoop(stk any, acc any) any {
 		rest := alTail(stk)
 		if (!(pairp(f) && symbolp(alHead(f)))) {
 			return xarGoUserDefsLoop(rest, acc)
-		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("defmacro"))) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
+		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			return xarGoUserDefsLoop(rest, alPut(acc, fraw, true))
+		} else if (alEq(alHead(f), alSym("defmacro")) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
 			return xarGoUserDefsLoop(rest, alPut(acc, alStr(alHead(alTail(f))), true))
 		} else if (alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
 			return xarGoUserDefsLoop(xarAppendFast(alTail(alTail(f)), rest), acc)
@@ -10119,8 +10426,9 @@ func xarGoCollectModFlatDefs(forms any, kw any, mlow any, stbl any, used any) an
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
-		if (pairp(f) && symbolp(alHead(f)) && (alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defmacro"))) && (xarProperListLen(f) >= 3) && symbolp(alHead(alTail(f)))) {
-			baseFn := xarGoSanitizeIdent(alStr(alHead(alTail(f))), kw)
+		if (pairp(f) && symbolp(alHead(f)) && (xarProperListLen(f) >= 3) && (((alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("def-"))) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEq(alHead(f), alSym("defmacro")) && symbolp(alHead(alTail(f)))))) {
+			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			baseFn := xarGoSanitizeIdent(fraw, kw)
 			flatFn := func() any { if alTruthy(xarGoSoleModP(mlow, stbl)) { return baseFn }; return xarGoFixHead(alCat(xarGoModFlatPfx(mlow, kw), "__", baseFn), kw) }()
 			return xarGoCollectModFlatDefs(rem, kw, mlow, stbl, alPut(used, flatFn, true))
 		} else {
@@ -10141,8 +10449,9 @@ func xarGoCollectTopDefs(forms any, kw any, curmod any, stbl any, used any) any 
 		} else {
 			hn := alStr(alHead(f))
 			flen := xarProperListLen(f)
-			if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-") || alEqual(hn, "defmacro")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
-				baseFn := xarGoSanitizeIdent(alStr(alHead(alTail(f))), kw)
+			if ((flen >= 3) && (((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEqual(hn, "defmacro") && symbolp(alHead(alTail(f)))))) {
+				_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+				baseFn := xarGoSanitizeIdent(fraw, kw)
 				u1 := alPut(used, baseFn, true)
 				u2 := func() any { if ((!(curmod == nil)) && (!(alTruthy(xarGoSoleModP(curmod, stbl))))) { return alPut(u1, xarGoFixHead(alCat(xarGoModFlatPfx(curmod, kw), "__", baseFn), kw), true) }; return u1 }()
 				return xarGoCollectTopDefs(rem, kw, curmod, stbl, u2)
@@ -10163,8 +10472,8 @@ func xarGoSeedDefNames(forms any, rmap any, kw any, curmod any, stbl any) any {
 		return rmap
 	} else {
 		f := alHead(forms)
-		if (pairp(f) && symbolp(alHead(f)) && (alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("defmacro"))) && (xarProperListLen(f) >= 3) && symbolp(alHead(alTail(f)))) {
-			raw := alStr(alHead(alTail(f)))
+		if (pairp(f) && symbolp(alHead(f)) && (xarProperListLen(f) >= 3) && (((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEq(alHead(f), alSym("defmacro")) && symbolp(alHead(alTail(f)))))) {
+			_fsym, raw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 			base := xarGoSanitizeIdent(raw, kw)
 			nm := func() any { if ((!(curmod == nil)) && (!(alTruthy(xarGoSoleModP(curmod, stbl))))) { return xarGoFixHead(alCat(xarGoModFlatPfx(curmod, kw), "__", base), kw) }; return base }()
 			return xarGoSeedDefNames(alTail(forms), alPut(rmap, raw, nm), kw, curmod, stbl)
@@ -10194,11 +10503,17 @@ func xarGoRenderTypeList(tys any, kw any, env any, stbl any, tpset any, acc any)
 
 // Translate an Alien gradual type (primitives, slices, maps, pairs, funcs, generic ADTs) into Go type syntax.
 func xarGoRenderTypeTp(ty any, kw any, env any, stbl any, tpset any) any {
+	effTp := xarEffTpset(tpset, stbl)
 	if symbolp(ty) {
 		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
 		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
-		if ((!alTruthy(isb)) && (!(tpset == nil)) && alHas(tpset, nm)) {
-			return xarGoPascalIdent(rawSym, kw)
+		if ((!(effTp == nil)) && alHas(effTp, nm)) {
+			hit := alGet(effTp, nm)
+			if stringp(hit) {
+				return hit
+			} else {
+				return xarGoPascalIdent(nm, kw)
+			}
 		} else if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
 			return "int64"
 		} else if alTruthy(xarStrEq2(nm, "f64", "float")) {
@@ -10233,9 +10548,9 @@ func xarGoRenderTypeTp(ty any, kw any, env any, stbl any, tpset any) any {
 			return xarGoLookupPascal(rawSym, env, stbl, kw)
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		hn := stringDowncase(alStr(alHead(ty)))
+		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		args := alTail(ty)
-		if alTruthy(xarStrEq2(hn, "list", "vec")) {
+		if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
 			elem := func() any { if pairp(args) { return xarGoRenderTypeTp(alHead(args), kw, env, stbl, tpset) }; return "any" }()
 			return alCat("[]", elem)
 		} else if alEqual(hn, "map") {
@@ -10264,7 +10579,7 @@ func xarGoRenderTypeTp(ty any, kw any, env any, stbl any, tpset any) any {
 			}
 		} else {
 			cname := xarGoLookupPascal(alStr(alHead(ty)), env, stbl, kw)
-			ts := xarGoRenderTypeList(args, kw, env, stbl, tpset, nil)
+			ts := xarGoRenderTypeList(args, kw, env, stbl, effTp, nil)
 			if (ts == nil) {
 				return cname
 			} else {
@@ -10658,12 +10973,12 @@ func xarGoRenderExprList(xs any, env any, stbl any, acc any) any {
 }
 
 // Pair alternating key/value Go expressions into `k: v` entries for a Go map literal.
-func xarGoRenderMapPairs(vals any, acc any) any {
+func xarGoRenderMapPairs(vals XarStrList, acc XarStrList) XarStrList {
 	if (vals == nil) {
 		return reverse(acc)
 	} else {
 		k := alHead(vals)
-		v := func() any { if pairp(alTail(vals)) { return alHead(alTail(vals)) }; return "nil" }()
+		v := alListHeadOr(alTail(vals), "nil")
 		rem := func() any { if pairp(alTail(vals)) { return alTail(alTail(vals)) }; return nil }()
 		return xarGoRenderMapPairs(rem, alCons(alCat(k, ": ", v), acc))
 	}
@@ -10802,6 +11117,12 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 		return alCat("alVecRef(", xarGoRenderExpr(alHead(args), env, stbl), ", ", xarGoRenderExpr(alHead(alTail(args)), env, stbl), ")")
 	} else if (alTruthy(xarStrEq2(hn, "map-get", "get")) && (n == 2)) {
 		return alCat("alGet(", xarGoRenderExpr(alHead(args), env, stbl), ", ", xarGoRenderExpr(alHead(alTail(args)), env, stbl), ")")
+	} else if (alTruthy(xarStrEq2(hn, "map-get-or", "get-or")) && (n == 3)) {
+		return alCat("alMapGetOr(", stringJoin(xarGoRenderExprList(args, env, stbl, nil), ", "), ")")
+	} else if (alTruthy(xarStrEq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
+		return alCat("alVecGetOr(", stringJoin(xarGoRenderExprList(args, env, stbl, nil), ", "), ")")
+	} else if (alEqual(hn, "list-head-or") && (n == 2)) {
+		return alCat("alListHeadOr(", xarGoRenderExpr(alHead(args), env, stbl), ", ", xarGoRenderExpr(alHead(alTail(args)), env, stbl), ")")
 	} else if (alTruthy(xarStrEq2(hn, "map-has", "has")) && (n == 2)) {
 		return alCat("alHas(", xarGoRenderExpr(alHead(args), env, stbl), ", ", xarGoRenderExpr(alHead(alTail(args)), env, stbl), ")")
 	} else if (alTruthy(xarStrEq2(hn, "map-put", "put")) && (n == 3)) {
@@ -10878,7 +11199,7 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 		return alCat("alReturnVal(", func() any { if (args == nil) { return "nil" }; return xarGoRenderExpr(alHead(args), env, stbl) }(), ")")
 	} else if alEqual(hn, "error") {
 		vals := xarGoRenderExprList(args, env, stbl, nil)
-		return alCat("func() any { panic(", func() any { if (vals == nil) { return "\"error\"" }; return alHead(vals) }(), ") }()")
+		return alCat("func() any { panic(", alListHeadOr(vals, "\"error\""), ") }()")
 	} else if (alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*") || alEqual(hn, "mv-let") || alEqual(hn, "bind") || alEqual(hn, "progn") || alEqual(hn, "with-arena") || alEqual(hn, "cond") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "recv-match") || alEqual(hn, "setq") || alEqual(hn, "while")) {
 		return xarGoRenderIife(expr, env, stbl)
 	} else if alTruthy(xarAdtCtorHeadP(hn, env, stbl)) {
@@ -11548,7 +11869,7 @@ func xarGoRenderStmts(stmts any, mode any, lvl any, env any, stbl any, multiRet 
 			} else if alEqual(hn, "error") {
 				pad := xarGoIndent(lvl)
 				vals := xarGoRenderExprList(args, env, stbl, nil)
-				argS := func() any { if (vals == nil) { return "\"error\"" }; return alHead(vals) }()
+				argS := alListHeadOr(vals, "\"error\"")
 				return bytesConcat(reverse(alCons(alCat(pad, "panic(", argS, ")\n"), acc)))
 			} else if (alEqual(hn, "setq") && (xarProperListLen(args) == 2) && symbolp(alHead(args))) {
 				pad := xarGoIndent(lvl)
@@ -11674,29 +11995,32 @@ func xarGoRenderContractComments(exprs any, kind any, env any, stbl any, acc any
 	}
 }
 
-// Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (or `var` constant) with docblocks, contracts, and multi-return.
+// Render a top-level or module `def`/`defun`/`def-`/`defmacro` as a Go `func` (with optional generic type params) or `var` constant.
 func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
-	fnSym := alHead(alTail(form))
+	_fnSym, fnRaw, tparams := xarSplitFnHdr(alHead(alTail(form)))
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarEnvKw(env0)
 	cm := xarEnvCurmod(env0)
-	baseFn := xarGoSanitizeIdent(alStr(fnSym), kw)
+	baseFn := xarGoSanitizeIdent(fnRaw, kw)
 	fnName := func() any { if ((!(cm == nil)) && (!(alTruthy(xarGoSoleModP(cm, stbl))))) { return xarGoFixHead(alCat(xarGoModFlatPfx(cm, kw), "__", baseFn), kw) }; return baseFn }()
 	modCtx := xarEnvToModCtx(env0)
+	tvars, tpset := xarDisambigTparams(tparams, kw, true)
+	tdecl := xarGoFmtTparamsDecl(tvars, nil)
+	stblTp := xarStblWithTpset(stbl, tpset)
 	if (!((params == nil) || pairp(params) || symbolp(params))) {
 		return alCat("var ", fnName, " = ", xarGoRenderExpr(params, env0, stbl), "\n\n")
 	} else {
 		hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEx(rest)
-		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementCtx(rawRet, stbl, modCtx) }; return alValues(nil, nil, nil) }()
-		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarGoBindParams(params, env0, stbl)
+		retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
+		pnames, ptypes, hasRest, paramReqs, uniqPs, env1 := xarGoBindParams(params, env0, stblTp)
 		reqs := xarAppendFast(paramReqs, reqs0)
 		ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
 		inferredMv := func() any { if alTruthy(hasRet) { return 0 }; return xarGoBodyValuesArity(body) }()
 		multiRet := alOr(alAnd(hasRet, func() any { return xarGoMultiRetTyP(retTyExpr) }), func() any { return (inferredMv >= 2) })
 		retAnn := func() any {
 	if alTruthy(hasRet) {
-		return xarGoRenderRetType(retTyExpr, kw, env1, stbl)
+		return xarGoRenderRetTypeTp(retTyExpr, kw, env1, stblTp, tpset)
 	} else if (inferredMv >= 2) {
 		return xarGoAnyTuple(inferredMv, nil)
 	} else {
@@ -11717,21 +12041,21 @@ func xarGoRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 }()
 		capCmt := func() any { if (capS == nil) { return "" }; return alCat("// !caps: ", xarSanitizeComment(capS, nil), "\n") }()
 		uniqCmt := func() any { if (uniqAll == nil) { return "" }; return alCat("// !unique: ", xarSanitizeComment(stringJoin(uniqAll, ", "), nil), "\n") }()
-		decS := xarGoRenderContractComments(decs, "decreases", env1, stbl, nil)
-		reqS := xarGoRenderContractAsserts(reqs, "requires", env1, stbl, nil)
+		decS := xarGoRenderContractComments(decs, "decreases", env1, stblTp, nil)
+		reqS := xarGoRenderContractAsserts(reqs, "requires", env1, stblTp, nil)
 		pstr := xarGoFmtParams(pnames, ptypes, hasRest, nil)
 		bstr := func() any {
 	if (ens == nil) {
-		return xarGoRenderStmts(body, "ret", 1, env1, stbl, multiRet, nil)
+		return xarGoRenderStmts(body, "ret", 1, env1, stblTp, multiRet, nil)
 	} else if alTruthy(multiRet) {
-		return alCat(xarGoRenderContractComments(ens, "ensures", env1, stbl, nil), xarGoRenderStmts(body, "ret", 1, env1, stbl, multiRet, nil))
+		return alCat(xarGoRenderContractComments(ens, "ensures", env1, stblTp, nil), xarGoRenderStmts(body, "ret", 1, env1, stblTp, multiRet, nil))
 	} else {
 		resNm, envEns := xarGoEnvAlloc(alSym("result"), env1)
-		resBind := func() any { if ((alTail(body) == nil) && (!alTruthy(xarGoCompoundFormP(alHead(body))))) { return alCat("\t", resNm, " := ", xarGoRenderExpr(alHead(body), env1, stbl), "\n") }; return alCat("\t", resNm, " := func()", retSp, " {\n", xarGoRenderStmts(body, "ret", 2, env1, stbl, nil, nil), "\t}()\n") }()
-		return alCat(resBind, xarGoRenderContractAsserts(ens, "ensures", envEns, stbl, nil), "\treturn ", resNm, "\n")
+		resBind := func() any { if ((alTail(body) == nil) && (!alTruthy(xarGoCompoundFormP(alHead(body))))) { return alCat("\t", resNm, " := ", xarGoRenderExpr(alHead(body), env1, stblTp), "\n") }; return alCat("\t", resNm, " := func()", retSp, " {\n", xarGoRenderStmts(body, "ret", 2, env1, stblTp, nil, nil), "\t}()\n") }()
+		return alCat(resBind, xarGoRenderContractAsserts(ens, "ensures", envEns, stblTp, nil), "\treturn ", resNm, "\n")
 	}
 }()
-		return alCat(kindCmt, capCmt, uniqCmt, "func ", fnName, "(", pstr, ")", retSp, " {\n", decS, reqS, bstr, "}\n\n")
+		return alCat(kindCmt, capCmt, uniqCmt, "func ", fnName, tdecl, "(", pstr, ")", retSp, " {\n", decS, reqS, bstr, "}\n\n")
 	}
 }
 
@@ -11816,12 +12140,12 @@ func xarGoRenderDefstructEnv(form any, env any, stbl any) any {
 	cm := xarEnvCurmod(env)
 	slow := stringDowncase(snameRaw)
 	cname := xarGoLookupPascal(snameRaw, env, stbl, kw)
-	tvars := xarGoPascalTparams(tparams, kw, nil)
+	tvars, tpset := xarDisambigTparams(tparams, kw, true)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
 	tuse := xarGoFmtTparamsUse(tvars)
-	tpset := xarTparamStrsToSet(tparams, map[any]any{})
-	fields := xarStructFieldsCtx(form, stbl, tpset, xarEnvToModCtx(env))
-	fnames, pnames, ftypes := xarGoPrepStructFields(fields, env, stbl, kw, slow, tpset, nil, nil, nil, map[any]any{})
+	stblTp := xarStblWithTpset(stbl, tpset)
+	fields := xarStructFieldsCtx(form, stblTp, func() any { if (tpset == nil) { return map[any]any{} }; return tpset }(), xarEnvToModCtx(env))
+	fnames, pnames, ftypes := xarGoPrepStructFields(fields, env, stblTp, kw, slow, tpset, nil, nil, nil, map[any]any{})
 	tdef := func() any { if (fnames == nil) { return alCat("type ", cname, tdecl, " struct{}\n\n") }; return alCat("type ", cname, tdecl, " struct {\n", xarGoStructFieldLines(fnames, ftypes, nil), "}\n\n") }()
 	makeRaw := alCat("make-", snameRaw)
 	userHasMake := (!(alGet(xarEnvRmap(env), makeRaw) == nil))
@@ -11854,12 +12178,24 @@ func xarGoRenderDataEnv(form any, env any, stbl any) any {
 	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
 	kw := xarEnvKw(env)
 	tname := xarGoLookupPascal(tnameRaw, env, stbl, kw)
-	tvars := xarGoPascalTparams(tparams, kw, nil)
-	tpset := xarTparamStrsToSet(tparams, map[any]any{})
+	tvars, tpset := xarDisambigTparams(tparams, kw, true)
+	stblTp := xarStblWithTpset(stbl, tpset)
 	tdecl := xarGoFmtTparamsDecl(tvars, nil)
 	iface := alCat("type ", tname, tdecl, " interface {\n\tis", tname, "()\n}\n\n")
-	vdefs := xarGoRenderDataVariants(alTail(alTail(form)), env, tname, tvars, tpset, stbl, kw, nil)
+	vdefs := xarGoRenderDataVariants(alTail(alTail(form)), env, tname, tvars, tpset, stblTp, kw, nil)
 	return alCat(iface, vdefs)
+}
+
+// Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a Go type alias.
+func xarGoRenderTypeAliasEnv(form any, env any, stbl any) any {
+	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	kw := xarEnvKw(env)
+	cname := xarGoLookupPascal(tnameRaw, env, stbl, kw)
+	tvars, tpset := xarDisambigTparams(tparams, kw, true)
+	tdecl := xarGoFmtTparamsDecl(tvars, nil)
+	stblTp := xarStblWithTpset(stbl, tpset)
+	rhs := xarGoRenderTypeTp(alHead(alTail(alTail(form))), kw, env, stblTp, tpset)
+	return alCat("type ", cname, tdecl, " = ", rhs, "\n\n")
 }
 
 // Render external `(import ...)` forms as Go comments while eliding imports of inline modules defined in the same file.
@@ -11896,7 +12232,7 @@ func xarGoRenderTopForm(f any, env any, stbl any, annotate any, docmap any, docP
 	if (pairp(f) && symbolp(alHead(f))) {
 		hn := alStr(alHead(f))
 		flen := xarProperListLen(f)
-		if ((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-") || alEqual(hn, "defmacro")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
+		if ((flen >= 3) && (((alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEqual(hn, "defmacro") && symbolp(alHead(alTail(f)))))) {
 			ktag := func() any {
 	if alTruthy(xarStrEq2(hn, "defun-local", "def-")) {
 		return "local"
@@ -11911,6 +12247,8 @@ func xarGoRenderTopForm(f any, env any, stbl any, annotate any, docmap any, docP
 			return xarGoRenderDefstructEnv(f, env, stbl)
 		} else if (alEqual(hn, "data") && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 			return xarGoRenderDataEnv(f, env, stbl)
+		} else if (alEqual(hn, "type") && (flen >= 3) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+			return xarGoRenderTypeAliasEnv(f, env, stbl)
 		} else if (alEqual(hn, "defvar") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 			vnm := xarGoSanitizeIdent(alStr(alHead(alTail(f))), xarEnvKw(env))
 			vval := func() any { if (flen >= 3) { return xarGoRenderExpr(alHead(alTail(alTail(f))), env, stbl) }; return "nil" }()
@@ -11951,7 +12289,7 @@ func xarGoRenderTopLoop(forms any, stbl any, annotate any, env any, docmap any, 
 
 // Emit Go source definitions for only the `Al*` types and `al*` runtime helper functions present in the used set.
 func xarGoPreludeCode(used any) any {
-	return alCat(func() any { if (alHas(used, "AlSym") || alHas(used, "alSym")) { return "type AlSym string\n\n" }; return "" }(), func() any { if alHas(used, "AlPid") { return "type AlPid any\n\n" }; return "" }(), func() any { if (alHas(used, "AlPair") || alHas(used, "alCons") || alHas(used, "alHead") || alHas(used, "alTail") || alHas(used, "alIsPair")) { return "type AlPair struct {\n\tHead any\n\tTail any\n}\n\n" }; return "" }(), func() any { if alHas(used, "alSym") { return "func alSym(s string) AlSym { return AlSym(s) }\n" }; return "" }(), func() any { if alHas(used, "alTruthy") { return "func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, \"\", [] are true)\n" }; return "" }(), func() any { if alHas(used, "alAnd") { return "func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }\n" }; return "" }(), func() any { if alHas(used, "alOr") { return "func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }\n" }; return "" }(), func() any { if alHas(used, "alEq") { return alCat("func alEq(a, b any) (eq bool) {\n", "\tswitch a.(type) {\n", "\tcase []any, map[any]any:\n", "\t\treturn false\n", "\t}\n", "\tdefer func() {\n", "\t\tif recover() != nil {\n", "\t\t\teq = false\n", "\t\t}\n", "\t}()\n", "\treturn a == b\n", "}\n") }; return "" }(), func() any { if alHas(used, "alEqual") { return alCat("func alEqual(a, b any) bool { // structural equality\n", "\tswitch x := a.(type) {\n", "\tcase []any:\n", "\t\ty, ok := b.([]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor i := range x {\n", "\t\t\tif !alEqual(x[i], y[i]) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tcase map[any]any:\n", "\t\ty, ok := b.(map[any]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor k, v := range x {\n", "\t\t\tyv, exists := y[k]\n", "\t\t\tif !exists || !alEqual(v, yv) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tdefault:\n", "\t\treturn alEq(a, b)\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alDiv") { return "func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored\n" }; return "" }(), func() any { if alHas(used, "alMod") { return "func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored\n" }; return "" }(), func() any { if alHas(used, "alWrap") { return "func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap\n" }; return "" }(), func() any { if alHas(used, "alAt") { return alCat("func alAt(v any, i int64) any {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tcase []any:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alVecRef") { return "func alVecRef(v any, i int64) any { return alAt(v, i) }\n" }; return "" }(), func() any { if alHas(used, "alLen") { return alCat("func alLen(v any) int64 {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\treturn int64(len(x))\n", "\tcase []any:\n", "\t\treturn int64(len(x))\n", "\tcase map[any]any:\n", "\t\treturn int64(len(x))\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alSub") { return alCat("func alSub(s any, i, j int64) any {\n", "\tswitch x := s.(type) {\n", "\tcase string:\n", "\t\treturn x[i:j]\n", "\tcase []any:\n", "\t\treturn x[i:j]\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alInt") { return alCat("func alInt(x any) int64 {\n", "\tswitch v := x.(type) {\n", "\tcase int64:\n", "\t\treturn v\n", "\tcase float64:\n", "\t\treturn int64(v)\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alStr") { return "func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n" }; return "" }(), func() any { if alHas(used, "alCat") { return "func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n" }; return "" }(), func() any { if alHas(used, "alCons") { return "func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n" }; return "" }(), func() any { if alHas(used, "alHead") { return "func alHead(x any) any { return x.(AlPair).Head }\n" }; return "" }(), func() any { if alHas(used, "alTail") { return "func alTail(x any) any { return x.(AlPair).Tail }\n" }; return "" }(), func() any { if alHas(used, "alIsPair") { return "func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n" }; return "" }(), func() any { if alHas(used, "alIsVec") { return "func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n" }; return "" }(), func() any { if alHas(used, "alList") { return "func alList(xs ...any) []any { return xs }\n" }; return "" }(), func() any { if alHas(used, "alGet") { return "func alGet(m map[any]any, k any) any { return m[k] }\n" }; return "" }(), func() any { if alHas(used, "alPut") { return alCat("func alPut(m any, k, v any) any {\n", "\tif mp, ok := m.(map[any]any); ok {\n", "\t\tout := make(map[any]any, len(mp)+1)\n", "\t\tfor mk, mv := range mp { out[mk] = mv }\n", "\t\tout[k] = v\n", "\t\treturn out\n", "\t}\n", "\treturn m\n", "}\n") }; return "" }(), func() any { if alHas(used, "alHas") { return "func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n" }; return "" }(), func() any { if alHas(used, "alDel") { return alCat("func alDel(m map[any]any, k any) map[any]any {\n", "\tout := make(map[any]any, len(m))\n", "\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n", "\treturn out\n", "}\n") }; return "" }(), func() any { if alHas(used, "alApply") { return "func alApply(fn any, args any) any { _ = args; return fn }\n" }; return "" }(), func() any { if alHas(used, "alAssert") { return "func alAssert(ok bool, kind string) { if !ok { panic(kind + \" contract failed\") } }\n" }; return "" }(), func() any { if alHas(used, "alBigInt") { return "func alBigInt(s string) any { return s } // arbitrary-precision Alien integer\n" }; return "" }(), func() any { if alHas(used, "alNaN") { return "func alNaN() float64 { var z float64; return z / z }\n" }; return "" }(), func() any { if alHas(used, "alInf") { return "func alInf(sign float64) float64 { var z float64; return sign / z }\n" }; return "" }(), func() any { if alHas(used, "alCatchReturn") { return alCat("func alCatchReturn(fn func() any) (res any) {\n", "\tdefer func() {\n", "\t\tif r := recover(); r != nil {\n", "\t\t\tres = r\n", "\t\t}\n", "\t}()\n", "\treturn fn()\n", "}\n") }; return "" }(), func() any { if alHas(used, "alReturnVal") { return "func alReturnVal(v any) any { panic(v) }\n" }; return "" }(), func() any { if alHas(used, "alFuture") { return "func alFuture(fn func() any) chan any { ch := make(chan any, 1); go func() { ch <- fn() }(); return ch }\n" }; return "" }(), func() any { if alHas(used, "alForce") { return "func alForce(ch chan any) any { return <-ch }\n" }; return "" }(), func() any { if alHas(used, "alRecv") { return "func alRecv() any { return nil }\n" }; return "" }(), func() any { if alHas(used, "alRecvTimeout") { return "func alRecvTimeout(ms int64) any { _ = ms; return nil }\n" }; return "" }(), func() any { if alHas(used, "alQuasiquote") { return "func alQuasiquote(x any) any { return x }\n" }; return "" }(), func() any { if alHas(used, "alUnquote") { return "func alUnquote(x any) any { return x }\n" }; return "" }(), func() any { if alHas(used, "alUnquoteSplice") { return "func alUnquoteSplice(x any) any { return x }\n" }; return "" }(), func() any { if alHas(used, "alValues") { return "func alValues(xs ...any) []any { return xs }\n" }; return "" }())
+	return alCat(func() any { if (alHas(used, "AlSym") || alHas(used, "alSym")) { return "type AlSym string\n\n" }; return "" }(), func() any { if alHas(used, "AlPid") { return "type AlPid any\n\n" }; return "" }(), func() any { if (alHas(used, "AlPair") || alHas(used, "alCons") || alHas(used, "alHead") || alHas(used, "alTail") || alHas(used, "alIsPair")) { return "type AlPair struct {\n\tHead any\n\tTail any\n}\n\n" }; return "" }(), func() any { if alHas(used, "alSym") { return "func alSym(s string) AlSym { return AlSym(s) }\n" }; return "" }(), func() any { if alHas(used, "alTruthy") { return "func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, \"\", [] are true)\n" }; return "" }(), func() any { if alHas(used, "alAnd") { return "func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }\n" }; return "" }(), func() any { if alHas(used, "alOr") { return "func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }\n" }; return "" }(), func() any { if alHas(used, "alEq") { return alCat("func alEq(a, b any) (eq bool) {\n", "\tswitch a.(type) {\n", "\tcase []any, map[any]any:\n", "\t\treturn false\n", "\t}\n", "\tdefer func() {\n", "\t\tif recover() != nil {\n", "\t\t\teq = false\n", "\t\t}\n", "\t}()\n", "\treturn a == b\n", "}\n") }; return "" }(), func() any { if alHas(used, "alEqual") { return alCat("func alEqual(a, b any) bool { // structural equality\n", "\tswitch x := a.(type) {\n", "\tcase []any:\n", "\t\ty, ok := b.([]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor i := range x {\n", "\t\t\tif !alEqual(x[i], y[i]) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tcase map[any]any:\n", "\t\ty, ok := b.(map[any]any)\n", "\t\tif !ok || len(x) != len(y) {\n", "\t\t\treturn false\n", "\t\t}\n", "\t\tfor k, v := range x {\n", "\t\t\tyv, exists := y[k]\n", "\t\t\tif !exists || !alEqual(v, yv) {\n", "\t\t\t\treturn false\n", "\t\t\t}\n", "\t\t}\n", "\t\treturn true\n", "\tdefault:\n", "\t\treturn alEq(a, b)\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alDiv") { return "func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored\n" }; return "" }(), func() any { if alHas(used, "alMod") { return "func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored\n" }; return "" }(), func() any { if alHas(used, "alWrap") { return "func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap\n" }; return "" }(), func() any { if alHas(used, "alAt") { return alCat("func alAt(v any, i int64) any {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn int64(x[i])\n", "\tcase []any:\n", "\t\tif i < 0 { i += int64(len(x)) }\n", "\t\treturn x[i]\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alVecRef") { return "func alVecRef(v any, i int64) any { return alAt(v, i) }\n" }; return "" }(), func() any { if alHas(used, "alVecGetOr") { return alCat("func alVecGetOr(v any, i any, d any) any {\n", "\txs, ok := v.([]any)\n", "\tif !ok {\n", "\t\tpanic(\"vec-get-or: expected vec\")\n", "\t}\n", "\tvar idx int64\n", "\tswitch iv := i.(type) {\n", "\tcase int64:\n", "\t\tidx = iv\n", "\tcase int:\n", "\t\tidx = int64(iv)\n", "\tdefault:\n", "\t\tpanic(\"vec-get-or: expected integer index\")\n", "\t}\n", "\tif idx < 0 {\n", "\t\tidx += int64(len(xs))\n", "\t}\n", "\tif idx < 0 || idx >= int64(len(xs)) {\n", "\t\treturn d\n", "\t}\n", "\treturn xs[idx]\n", "}\n") }; return "" }(), func() any { if alHas(used, "alLen") { return alCat("func alLen(v any) int64 {\n", "\tswitch x := v.(type) {\n", "\tcase string:\n", "\t\treturn int64(len(x))\n", "\tcase []any:\n", "\t\treturn int64(len(x))\n", "\tcase map[any]any:\n", "\t\treturn int64(len(x))\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alSub") { return alCat("func alSub(s any, i, j int64) any {\n", "\tswitch x := s.(type) {\n", "\tcase string:\n", "\t\treturn x[i:j]\n", "\tcase []any:\n", "\t\treturn x[i:j]\n", "\tdefault:\n", "\t\treturn nil\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alInt") { return alCat("func alInt(x any) int64 {\n", "\tswitch v := x.(type) {\n", "\tcase int64:\n", "\t\treturn v\n", "\tcase float64:\n", "\t\treturn int64(v)\n", "\tdefault:\n", "\t\treturn 0\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alStr") { return "func alStr(x any) string { if s, ok := x.(string); ok { return s }; return \"\" }\n" }; return "" }(), func() any { if alHas(used, "alCat") { return "func alCat(parts ...any) string { out := \"\"; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }\n" }; return "" }(), func() any { if alHas(used, "alCons") { return "func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }\n" }; return "" }(), func() any { if alHas(used, "alHead") { return "func alHead(x any) any { return x.(AlPair).Head }\n" }; return "" }(), func() any { if alHas(used, "alListHeadOr") { return alCat("func alListHeadOr(xs any, d any) any {\n", "\tif xs == nil {\n", "\t\treturn d\n", "\t}\n", "\tswitch v := xs.(type) {\n", "\tcase AlPair:\n", "\t\treturn v.Head\n", "\tcase []any:\n", "\t\tif len(v) == 0 {\n", "\t\t\treturn d\n", "\t\t}\n", "\t\treturn v[0]\n", "\tdefault:\n", "\t\tpanic(\"list-head-or: expected list\")\n", "\t}\n", "}\n") }; return "" }(), func() any { if alHas(used, "alTail") { return "func alTail(x any) any { return x.(AlPair).Tail }\n" }; return "" }(), func() any { if alHas(used, "alIsPair") { return "func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }\n" }; return "" }(), func() any { if alHas(used, "alIsVec") { return "func alIsVec(x any) bool { _, ok := x.([]any); return ok }\n" }; return "" }(), func() any { if alHas(used, "alList") { return "func alList(xs ...any) []any { return xs }\n" }; return "" }(), func() any { if alHas(used, "alGet") { return "func alGet(m map[any]any, k any) any { return m[k] }\n" }; return "" }(), func() any { if alHas(used, "alMapGetOr") { return alCat("func alMapGetOr(m any, k any, d any) any {\n", "\tmp, ok := m.(map[any]any)\n", "\tif !ok {\n", "\t\tpanic(\"map-get-or: expected map\")\n", "\t}\n", "\tif v, found := mp[k]; found {\n", "\t\treturn v\n", "\t}\n", "\treturn d\n", "}\n") }; return "" }(), func() any { if alHas(used, "alPut") { return alCat("func alPut(m any, k, v any) any {\n", "\tif mp, ok := m.(map[any]any); ok {\n", "\t\tout := make(map[any]any, len(mp)+1)\n", "\t\tfor mk, mv := range mp { out[mk] = mv }\n", "\t\tout[k] = v\n", "\t\treturn out\n", "\t}\n", "\treturn m\n", "}\n") }; return "" }(), func() any { if alHas(used, "alHas") { return "func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }\n" }; return "" }(), func() any { if alHas(used, "alDel") { return alCat("func alDel(m map[any]any, k any) map[any]any {\n", "\tout := make(map[any]any, len(m))\n", "\tfor mk, mv := range m { if mk != k { out[mk] = mv } }\n", "\treturn out\n", "}\n") }; return "" }(), func() any { if alHas(used, "alApply") { return "func alApply(fn any, args any) any { _ = args; return fn }\n" }; return "" }(), func() any { if alHas(used, "alAssert") { return "func alAssert(ok bool, kind string) { if !ok { panic(kind + \" contract failed\") } }\n" }; return "" }(), func() any { if alHas(used, "alBigInt") { return "func alBigInt(s string) any { return s } // arbitrary-precision Alien integer\n" }; return "" }(), func() any { if alHas(used, "alNaN") { return "func alNaN() float64 { var z float64; return z / z }\n" }; return "" }(), func() any { if alHas(used, "alInf") { return "func alInf(sign float64) float64 { var z float64; return sign / z }\n" }; return "" }(), func() any { if alHas(used, "alCatchReturn") { return alCat("func alCatchReturn(fn func() any) (res any) {\n", "\tdefer func() {\n", "\t\tif r := recover(); r != nil {\n", "\t\t\tres = r\n", "\t\t}\n", "\t}()\n", "\treturn fn()\n", "}\n") }; return "" }(), func() any { if alHas(used, "alReturnVal") { return "func alReturnVal(v any) any { panic(v) }\n" }; return "" }(), func() any { if alHas(used, "alFuture") { return "func alFuture(fn func() any) chan any { ch := make(chan any, 1); go func() { ch <- fn() }(); return ch }\n" }; return "" }(), func() any { if alHas(used, "alForce") { return "func alForce(ch chan any) any { return <-ch }\n" }; return "" }(), func() any { if alHas(used, "alRecv") { return "func alRecv() any { return nil }\n" }; return "" }(), func() any { if alHas(used, "alRecvTimeout") { return "func alRecvTimeout(ms int64) any { _ = ms; return nil }\n" }; return "" }(), func() any { if alHas(used, "alQuasiquote") { return "func alQuasiquote(x any) any { return x }\n" }; return "" }(), func() any { if alHas(used, "alUnquote") { return "func alUnquote(x any) any { return x }\n" }; return "" }(), func() any { if alHas(used, "alUnquoteSplice") { return "func alUnquoteSplice(x any) any { return x }\n" }; return "" }(), func() any { if alHas(used, "alValues") { return "func alValues(xs ...any) []any { return xs }\n" }; return "" }())
 }
 
 // Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
@@ -11963,7 +12301,7 @@ func xarGoRenderPrelude(body any) any {
 	u2b := func() any { if alHas(u2, "alEqual") { return alPut(u2, "alEq", true) }; return u2 }()
 	u3 := func() any { if alTruthy(xarStrContainsP(body, "AlSym")) { return alPut(u2b, "AlSym", true) }; return u2b }()
 	u4 := func() any { if alTruthy(xarStrContainsP(body, "AlPid")) { return alPut(u3, "AlPid", true) }; return u3 }()
-	u5 := func() any { if alTruthy(xarStrContainsP(body, "AlPair")) { return alPut(u4, "AlPair", true) }; return u4 }()
+	u5 := func() any { if (alTruthy(xarStrContainsP(body, "AlPair")) || alHas(u4, "alListHeadOr")) { return alPut(u4, "AlPair", true) }; return u4 }()
 	if (alLen(mapKeys(u5)) == 0) {
 		return ""
 	} else {
@@ -12013,7 +12351,7 @@ func xarRenderGoProgramSrc(src any, forms any, annotate any) any {
 }
 
 // Erlang reserved keywords (OTP 27+, including maybe/else)
-func xarErlKw() any {
+func xarErlKw() map[any]any {
 	return xarListToSet([]any{"after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case", "catch", "cond", "div", "end", "fun", "if", "let", "not", "of", "or", "orelse", "receive", "rem", "try", "when", "xor", "maybe", "else"})
 }
 
@@ -12024,7 +12362,7 @@ func xarErlBifs() any {
 
 // Reserved helper names emitted by this renderer
 func xarErlHelperNames() any {
-	return []any{"al_truthy", "al_assert", "al_div", "al_mod", "al_wrap", "al_equal", "al_eq", "al_vec", "al_at", "al_put", "al_len", "al_sub", "al_nth", "al_car", "al_cdr", "al_str", "al_int", "al_f64", "al_sym", "al_vec_sum", "al_apply", "al_future", "al_force", "al_try", "al_while", "al_pairp", "al_null", "al_vecp", "al_futurep", "al_toplevel"}
+	return []any{"al_truthy", "al_assert", "al_div", "al_mod", "al_wrap", "al_equal", "al_eq", "al_vec", "al_at", "al_map_get_or", "al_vec_get_or", "al_list_head_or", "al_try_parse_lisp", "al_put", "al_len", "al_sub", "al_nth", "al_car", "al_cdr", "al_str", "al_int", "al_f64", "al_sym", "al_vec_sum", "al_apply", "al_future", "al_force", "al_try", "al_while", "al_pairp", "al_null", "al_vecp", "al_futurep", "al_toplevel"}
 }
 
 // Check whether an ASCII byte is a lowercase letter `a`..`z` for Erlang atom/variable classification.
@@ -12239,7 +12577,10 @@ func xarErlCollectAllUdefs(stk any, acc any) any {
 		rest := alTail(stk)
 		if (!(pairp(f) && symbolp(alHead(f)))) {
 			return xarErlCollectAllUdefs(rest, acc)
-		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local")) || alEq(alHead(f), alSym("defmacro")) || alEq(alHead(f), alSym("defvar"))) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
+		} else if ((alEq(alHead(f), alSym("def")) || alEq(alHead(f), alSym("defun")) || alEq(alHead(f), alSym("def-")) || alEq(alHead(f), alSym("defun-local"))) && pairp(alTail(f)) && alTruthy(xarFnHdrP(alHead(alTail(f))))) {
+			_fsym, fraw, _tps := xarSplitFnHdr(alHead(alTail(f)))
+			return xarErlCollectAllUdefs(rest, alPut(acc, fraw, true))
+		} else if ((alEq(alHead(f), alSym("defmacro")) || alEq(alHead(f), alSym("defvar"))) && pairp(alTail(f)) && symbolp(alHead(alTail(f)))) {
 			return xarErlCollectAllUdefs(rest, alPut(acc, alStr(alHead(alTail(f))), true))
 		} else if (alEq(alHead(f), alSym("module")) && pairp(alTail(f))) {
 			return xarErlCollectAllUdefs(xarAppendFast(alTail(alTail(f)), rest), acc)
@@ -12554,12 +12895,58 @@ func xarErlRenderTypeList(tys any, env any, stbl any, tpset any, acc any) any {
 	}
 }
 
+// Resolve a user type reference in Erlang across module-qualified, module-local, and imported scopes,
+// returning `(values rendered-name is-remote)`.
+func xarErlResolveTypeAtom(raw any, env any, stbl any) (any, any) {
+	kw := xarErlEnvKw(env)
+	n := alLen(raw)
+	sl := func() any { if (alEqual(raw, "/") || alEqual(raw, "fx/") || alEqual(raw, "f64/")) { return -1 }; return xarLastSlashLoop(raw, 0, n, -1) }()
+	if ((sl > 0) && (alWrap((sl + 1)) < n) && alTruthy(xarQualPrefixOk(alSub(raw, 0, sl), kw))) {
+		pfx := stringDowncase(alSub(raw, 0, sl))
+		mem := alSub(raw, alWrap((sl + 1)), n)
+		al := xarErlEnvAliases(env)
+		tm := func() any { if (al == nil) { return pfx }; return alMapGetOr(al, pfx, pfx) }()
+		if alTruthy(xarInlineModP(tm, stbl)) {
+			return xarErlFlatFnName(mem, tm, kw, stbl), nil
+		} else {
+			return alCat(xarErlModAtom(tm, kw), ":", xarErlAtomIdent(mem, kw)), true
+		}
+	} else {
+		low := stringDowncase(raw)
+		cm := xarErlEnvCurmod(env)
+		if ((!(cm == nil)) && alTruthy(xarModHasTypeP(cm, low, stbl))) {
+			return xarErlFlatFnName(raw, cm, kw, stbl), nil
+		} else if alTruthy(func() any {
+	uq := xarErlEnvUnqual(env)
+	tm := func() any { if (uq == nil) { return nil }; return alGet(uq, low) }()
+	return alAnd((!(tm == nil)), func() any { return alAnd(xarInlineModP(tm, stbl), func() any { return xarModHasTypeP(tm, low, stbl) }) })
+}()) {
+			return xarErlFlatFnName(raw, alGet(xarErlEnvUnqual(env), low), kw, stbl), nil
+		} else {
+			return xarErlAtomIdent(low, kw), nil
+		}
+	}
+}
+
+// Convert a type parameter name to a valid Erlang type variable, mapping bare `_` to `_V` so `erlc` never rejects `-type t(_)`.
+func xarErlTvarName(tp any) any {
+	v := xarErlVarBase(tp)
+	if alEqual(v, "_") {
+		return "_V"
+	} else {
+		return v
+	}
+}
+
 // Translate an Alien gradual type expression into idiomatic Erlang Dialyzer type syntax (`integer()`, `list(...)`, `fun(...)`, etc.).
 func xarErlRenderType(ty any, env any, stbl any, tpset any) any {
-	kw := xarErlEnvKw(env)
+	effTp := xarEffTpset(tpset, stbl)
 	if symbolp(ty) {
-		_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
-		if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
+		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
+		if ((!(effTp == nil)) && alHas(effTp, nm)) {
+			return xarErlTvarName(nm)
+		} else if (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum")) {
 			return "integer()"
 		} else if alTruthy(xarStrEq2(nm, "f64", "float")) {
 			return "float()"
@@ -12583,45 +12970,46 @@ func xarErlRenderType(ty any, env any, stbl any, tpset any) any {
 			return "map()"
 		} else if alEqual(nm, "pair") {
 			return "{any(), any()}"
-		} else if ((!(tpset == nil)) && alHas(tpset, nm)) {
-			return xarErlVarBase(nm)
 		} else {
-			return alCat(xarErlAtomIdent(nm, kw), "()")
+			tatom, _rem := xarErlResolveTypeAtom(rawSym, env, stbl)
+			return alCat(tatom, "()")
 		}
 	} else if (pairp(ty) && symbolp(alHead(ty))) {
-		hn := stringDowncase(alStr(alHead(ty)))
+		isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
 		args := alTail(ty)
-		if alTruthy(xarStrEq2(hn, "list", "vec")) {
-			el := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, tpset) }; return "any()" }()
+		rawHd := func() any { if alTruthy(isb) { return alSub(alStr(alHead(ty)), 1, alLen(alStr(alHead(ty)))) }; return alStr(alHead(ty)) }()
+		if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
+			el := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, effTp) }; return "any()" }()
 			return alCat("list(", el, ")")
 		} else if alEqual(hn, "map") {
-			kt := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, tpset) }; return "any()" }()
-			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, tpset) }; return "any()" }()
+			kt := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, effTp) }; return "any()" }()
+			vt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, effTp) }; return "any()" }()
 			return alCat("#{", kt, " => ", vt, "}")
 		} else if alEqual(hn, "pair") {
-			at := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, tpset) }; return "any()" }()
-			bt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, tpset) }; return "any()" }()
+			at := func() any { if pairp(args) { return xarErlRenderType(alHead(args), env, stbl, effTp) }; return "any()" }()
+			bt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, effTp) }; return "any()" }()
 			return alCat("{", at, ", ", bt, "}")
 		} else if alEqual(hn, "values") {
-			ts := xarErlRenderTypeList(args, env, stbl, tpset, nil)
+			ts := xarErlRenderTypeList(args, env, stbl, effTp, nil)
 			if (ts == nil) {
 				return "{values}"
 			} else {
 				return alCat("{values, ", stringJoin(ts, ", "), "}")
 			}
 		} else if alTruthy(xarStrEq2(hn, "fn", "function")) {
-			ps := func() any { if (pairp(args) && alTruthy(xarProperListP(alHead(args)))) { return xarErlRenderTypeList(alHead(args), env, stbl, tpset, nil) }; return nil }()
-			rt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, tpset) }; return "any()" }()
+			ps := func() any { if (pairp(args) && alTruthy(xarProperListP(alHead(args)))) { return xarErlRenderTypeList(alHead(args), env, stbl, effTp, nil) }; return nil }()
+			rt := func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlRenderType(alHead(alTail(args)), env, stbl, effTp) }; return "any()" }()
 			return alCat("fun((", stringJoin(ps, ", "), ") -> ", rt, ")")
 		} else if alEqual(hn, "struct") {
 			if (pairp(args) && (alTail(args) == nil)) {
-				return xarErlRenderType(alHead(args), env, stbl, tpset)
+				return xarErlRenderType(alHead(args), env, stbl, effTp)
 			} else {
 				return "any()"
 			}
 		} else {
-			ts := xarErlRenderTypeList(args, env, stbl, tpset, nil)
-			return alCat(xarErlAtomIdent(hn, kw), "(", stringJoin(ts, ", "), ")")
+			tatom, _rem := xarErlResolveTypeAtom(rawHd, env, stbl)
+			ts := xarErlRenderTypeList(args, env, stbl, effTp, nil)
+			return alCat(tatom, "(", stringJoin(ts, ", "), ")")
 		}
 	} else {
 		return "any()"
@@ -12646,8 +13034,8 @@ func xarErlCollectFunsLoop(forms any, curmod any, kw any, stbl any, funs any, va
 				exps2 := xarRevAppend(e1, exps)
 				seen2 := xarErlAddSeenList(e1, expSeen)
 				return xarErlCollectFunsLoop(rem, curmod, kw, stbl, f1, v1, exps2, seen2)
-			} else if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "defmacro")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
-				raw := alStr(alHead(alTail(f)))
+			} else if ((flen >= 3) && (((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local")) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEqual(hn, "defmacro") && symbolp(alHead(alTail(f)))))) {
+				_fsym, raw, _tps := xarSplitFnHdr(alHead(alTail(f)))
 				low := stringDowncase(raw)
 				arity := xarErlCountParamsLoop(alHead(alTail(alTail(f))), 0)
 				ename := xarErlFlatFnName(raw, curmod, kw, stbl)
@@ -12691,8 +13079,7 @@ func xarErlResolveCallTarget(raw any, env any, stbl any) any {
 		pfx := stringDowncase(alSub(raw, 0, sl))
 		mem := alSub(raw, alWrap((sl + 1)), n)
 		al := xarErlEnvAliases(env)
-		tm0 := func() any { if (al == nil) { return nil }; return alGet(al, pfx) }()
-		tm := func() any { if (tm0 == nil) { return pfx }; return tm0 }()
+		tm := func() any { if (al == nil) { return pfx }; return alMapGetOr(al, pfx, pfx) }()
 		if alTruthy(xarInlineModP(tm, stbl)) {
 			return xarErlFlatFnName(mem, tm, kw, stbl)
 		} else {
@@ -12724,8 +13111,7 @@ func xarErlLookupFunEntry(raw any, env any, stbl any) any {
 		pfx := stringDowncase(alSub(raw, 0, sl))
 		meml := stringDowncase(alSub(raw, alWrap((sl + 1)), n))
 		al := xarErlEnvAliases(env)
-		tm0 := func() any { if (al == nil) { return nil }; return alGet(al, pfx) }()
-		tm := func() any { if (tm0 == nil) { return pfx }; return tm0 }()
+		tm := func() any { if (al == nil) { return pfx }; return alMapGetOr(al, pfx, pfx) }()
 		return alGet(funs, alCat(tm, "/", meml))
 	} else {
 		low := stringDowncase(raw)
@@ -13749,12 +14135,12 @@ func xarErlRenderRecvMatch(args any, env any, stbl any, lvl any) (any, any) {
 }
 
 // Pair alternating key/value expressions into `K => V` entries for an Erlang `#{...}` map literal.
-func xarErlMapPairs(vals any, acc any) any {
+func xarErlMapPairs(vals XarStrList, acc XarStrList) XarStrList {
 	if (vals == nil) {
 		return reverse(acc)
 	} else {
 		k := alHead(vals)
-		v := func() any { if pairp(alTail(vals)) { return alHead(alTail(vals)) }; return "nil" }()
+		v := alListHeadOr(alTail(vals), "nil")
 		rem := func() any { if pairp(alTail(vals)) { return alTail(alTail(vals)) }; return nil }()
 		return xarErlMapPairs(rem, alCons(alCat(k, " => ", v), acc))
 	}
@@ -14071,6 +14457,9 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 	} else if (alEqual(hn, "pidp") && (n == 1)) {
 		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		return alValues(alCat("is_pid(", a0, ")"), u1)
+	} else if (alEqual(hn, "pvecp") && (n == 1)) {
+		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+		return alValues(alCat("al_vecp(", a0, ")"), u1)
 	} else if ((alEqual(hn, "vecp") || alEqual(hn, "i64-vecp") || alEqual(hn, "f64-vecp") || alEqual(hn, "f32-vecp") || alEqual(hn, "i32-vecp") || alEqual(hn, "u8-vecp")) && (n == 1)) {
 		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		if alTruthy(xarAtomExprP(alHead(args))) {
@@ -14128,6 +14517,18 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 		m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
 		return alValues(alCat("maps:get(", k, ", ", m, ", nil)"), u2)
+	} else if (alTruthy(xarStrEq2(hn, "map-get-or", "get-or")) && (n == 3)) {
+		avals, u1 := xarErlExprList(args, env, stbl, nil)
+		return alValues(alCat("al_map_get_or(", stringJoin(avals, ", "), ")"), u1)
+	} else if (alTruthy(xarStrEq2(hn, "vec-get-or", "pvec-get-or")) && (n == 3)) {
+		avals, u1 := xarErlExprList(args, env, stbl, nil)
+		return alValues(alCat("al_vec_get_or(", stringJoin(avals, ", "), ")"), u1)
+	} else if (alEqual(hn, "list-head-or") && (n == 2)) {
+		avals, u1 := xarErlExprList(args, env, stbl, nil)
+		return alValues(alCat("al_list_head_or(", stringJoin(avals, ", "), ")"), u1)
+	} else if (alEqual(hn, "try-parse-lisp") && (n == 1)) {
+		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
+		return alValues(alCat("al_try_parse_lisp(", a0, ")"), u1)
 	} else if (alTruthy(xarStrEq2(hn, "map-has", "has")) && (n == 2)) {
 		m, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		k, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
@@ -14176,10 +14577,10 @@ func xarErlCallExpr(expr any, env any, stbl any, inSeq any, lvl any) any {
 	} else if (alEqual(hn, "string-downcase") && (n == 1)) {
 		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		return alValues(alCat("string:lowercase(", a0, ")"), u1)
-	} else if ((alEqual(hn, "string-length") || alEqual(hn, "vec-len") || alEqual(hn, "map-len") || alEqual(hn, "length") || alEqual(hn, "slice-len") || alEqual(hn, "i64-vec-len") || alEqual(hn, "f32-vec-len") || alEqual(hn, "i32-vec-len") || alEqual(hn, "u8-vec-len") || alEqual(hn, "len")) && (n == 1)) {
+	} else if ((alEqual(hn, "string-length") || alEqual(hn, "vec-len") || alEqual(hn, "pvec-len") || alEqual(hn, "map-len") || alEqual(hn, "length") || alEqual(hn, "slice-len") || alEqual(hn, "i64-vec-len") || alEqual(hn, "f32-vec-len") || alEqual(hn, "i32-vec-len") || alEqual(hn, "u8-vec-len") || alEqual(hn, "len")) && (n == 1)) {
 		a0, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		return alValues(alCat("al_len(", a0, ")"), u1)
-	} else if ((alEqual(hn, "at") || alEqual(hn, "vec-ref") || alEqual(hn, "char-code-at") || alEqual(hn, "byte") || alEqual(hn, "i64-vec-ref") || alEqual(hn, "f32-vec-ref") || alEqual(hn, "i32-vec-ref") || alEqual(hn, "u8-vec-ref")) && (n == 2)) {
+	} else if ((alEqual(hn, "at") || alEqual(hn, "vec-ref") || alEqual(hn, "pvec-ref") || alEqual(hn, "char-code-at") || alEqual(hn, "byte") || alEqual(hn, "i64-vec-ref") || alEqual(hn, "f32-vec-ref") || alEqual(hn, "i32-vec-ref") || alEqual(hn, "u8-vec-ref")) && (n == 2)) {
 		v, u1 := xarErlExpr(alHead(args), env, stbl, nil, 0)
 		i, u2 := xarErlExpr(alHead(alTail(args)), xarErlEnvWithUsed(env, u1), stbl, nil, 0)
 		return alValues(alCat("al_at(", v, ", ", i, ")"), u2)
@@ -14254,22 +14655,23 @@ func xarErlHasAnyTypeP(ptypes any) any {
 
 // Render a `def`/`defun`/`def-`/`defmacro` as an Erlang function clause with docblocks, `-spec` comments, contracts, and `Result` postcondition checks.
 func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, doc any, annotate any) any {
-	fnSym := alHead(alTail(form))
-	rawFn := alStr(fnSym)
+	_fnSym, rawFn, tparams := xarSplitFnHdr(alHead(alTail(form)))
 	params := alHead(alTail(alTail(form)))
 	rest := alTail(alTail(alTail(form)))
 	kw := xarErlEnvKw(env0)
 	cm := xarErlEnvCurmod(env0)
 	fnName := xarErlFlatFnName(rawFn, cm, kw, stbl)
 	modCtx := xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0)))
+	tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
+	stblTp := xarStblWithTpset(stbl, tpset)
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
 	hasRet, rawRet, hasCap, capSpec, reqs0, ens0, decs, body := xarSplitDefunPartsEx(rest)
-	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementCtx(rawRet, stbl, modCtx) }; return alValues(nil, nil, nil) }()
+	retTyExpr, hasRpred, rpred := func() any { if alTruthy(hasRet) { return xarSplitRetRefinementTp(rawRet, stblTp, tpset, modCtx) }; return alValues(nil, nil, nil) }()
 	fnEnv0 := xarErlEnvMake(map[any]any{}, map[any]any{}, kw, cm, xarErlEnvAliases(env0), xarErlEnvUnqual(env0), xarErlEnvFuns(env0), xarErlEnvVars(env0))
-	pnames, ptypes, paramReqs, uniqPs, env1 := xarErlBindParamsEx(params, fnEnv0, stbl, nil, nil, nil, nil)
+	pnames, ptypes, paramReqs, uniqPs, env1 := xarErlBindParamsEx(params, fnEnv0, stblTp, nil, nil, nil, nil)
 	reqs := xarAppendFast(paramReqs, reqs0)
 	ens := func() any { if alTruthy(hasRpred) { return alCons(rpred, ens0) }; return ens0 }()
-	retTy := func() any { if alTruthy(hasRet) { return xarErlRenderType(retTyExpr, env1, stbl, nil) }; return nil }()
+	retTy := func() any { if alTruthy(hasRet) { return xarErlRenderType(retTyExpr, env1, stblTp, tpset) }; return nil }()
 	uniqAll := func() any { if (alTruthy(hasRet) && alTruthy(xarTyIsUniqueP(retTyExpr))) { return xarAppendFast(uniqPs, []any{alCat("-> ", alStr(retTyExpr))}) }; return uniqPs }()
 	specCmt := func() any { if (alTruthy(hasRet) || alTruthy(xarErlHasAnyTypeP(ptypes))) { return alCat("% -spec ", fnName, "(", xarErlFmtSpecParams(ptypes, nil), ") -> ", func() any { if alTruthy(hasRet) { return retTy }; return "any()" }(), ".\n") }; return "" }()
 	locCmt := func() any {
@@ -14283,18 +14685,18 @@ func xarErlRenderDefun(form any, isLocal any, isMacro any, env0 any, stbl any, d
 }()
 	capCmt := func() any { if alTruthy(hasCap) { return alCat("% !caps: ", xarSanitizeComment(xarFmtCapSpec(capSpec), nil), "\n") }; return "" }()
 	uniqCmt := func() any { if (uniqAll == nil) { return "" }; return alCat("% !unique: ", xarSanitizeComment(stringJoin(uniqAll, ", "), nil), "\n") }()
-	decS := xarErlRenderDecreases(decs, env1, stbl, nil)
-	reqLines, u1 := xarErlRenderAsserts(reqs, "requires", env1, stbl, nil)
+	decS := xarErlRenderDecreases(decs, env1, stblTp, nil)
+	reqLines, u1 := xarErlRenderAsserts(reqs, "requires", env1, stblTp, nil)
 	env2 := xarErlEnvWithUsed(env1, u1)
 	reqPfx := func() any { if (reqLines == nil) { return "" }; return alCat(stringJoin(reqLines, ",\n"), ",\n") }()
 	if (ens == nil) {
-		bstr, _u2 := xarErlRenderBody(body, env2, stbl, true, 1)
+		bstr, _u2 := xarErlRenderBody(body, env2, stblTp, true, 1)
 		return alCat(ann, doc, locCmt, capCmt, uniqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", bstr, ".\n\n")
 	} else {
 		rvar, env3 := xarErlFreshTmp("Result", env2)
-		bstr, u2 := xarErlRenderBody(body, env3, stbl, nil, 1)
+		bstr, u2 := xarErlRenderBody(body, env3, stblTp, nil, 1)
 		ensEnv := xarErlEnvMake(alPut(xarErlEnvRmap(env3), "result", rvar), u2, kw, cm, xarErlEnvAliases(env3), xarErlEnvUnqual(env3), xarErlEnvFuns(env3), xarErlEnvVars(env3))
-		ensLines, _u3 := xarErlRenderAsserts(ens, "ensures", ensEnv, stbl, nil)
+		ensLines, _u3 := xarErlRenderAsserts(ens, "ensures", ensEnv, stblTp, nil)
 		return alCat(ann, doc, locCmt, capCmt, uniqCmt, specCmt, fnName, "(", stringJoin(pnames, ", "), ") ->\n", decS, reqPfx, "    ", rvar, " = ", bstr, ",\n", stringJoin(ensLines, ",\n"), ",\n", "    ", rvar, ".\n\n")
 	}
 }
@@ -14398,7 +14800,7 @@ func xarErlTparamsVars(tps any, acc any) any {
 	if (tps == nil) {
 		return reverse(acc)
 	} else {
-		return xarErlTparamsVars(alTail(tps), alCons(xarErlVarBase(alHead(tps)), acc))
+		return xarErlTparamsVars(alTail(tps), alCons(xarErlTvarName(alHead(tps)), acc))
 	}
 }
 
@@ -14414,6 +14816,251 @@ func xarErlRenderData(form any, env any, stbl any, doc any, annotate any) any {
 	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
 	rhs := func() any { if (vstrs == nil) { return "none()" }; return stringJoin(vstrs, " | ") }()
 	return alCat(ann, doc, "%% -type ", tatom, "(", stringJoin(tvars, ", "), ") :: ", rhs, ".\n\n")
+}
+
+// Recognize Alien primitive/container names that translate directly to built-in Erlang Dialyzer types.
+func xarErlPrimTypeP(nm any) any {
+	return (alEqual(nm, "i64") || alEqual(nm, "int") || alEqual(nm, "fixnum") || alEqual(nm, "f64") || alEqual(nm, "float") || alEqual(nm, "bool") || alEqual(nm, "boolean") || alEqual(nm, "str") || alEqual(nm, "string") || alEqual(nm, "slice") || alEqual(nm, "sym") || alEqual(nm, "symbol") || alEqual(nm, "pid") || alEqual(nm, "any") || alEqual(nm, "val") || alEqual(nm, "t") || alEqual(nm, "f64-vec") || alEqual(nm, "f32-vec") || alEqual(nm, "i64-vec") || alEqual(nm, "i32-vec") || alEqual(nm, "u8-vec") || alEqual(nm, "list") || alEqual(nm, "vec") || alEqual(nm, "vector") || alEqual(nm, "pvec") || alEqual(nm, "map") || alEqual(nm, "pair"))
+}
+
+// Return the set of built-in Erlang `name/arity` type keys that must not be redefined by user `-type` attributes.
+func xarErlBuiltinTypeSet() any {
+	return xarListToSet([]any{"integer/0", "string/0", "list/0", "list/1", "map/0", "boolean/0", "term/0", "number/0", "node/0", "timeout/0", "byte/0", "char/0", "any/0", "none/0", "tuple/0", "atom/0", "float/0", "binary/0", "bitstring/0", "pid/0", "port/0", "reference/0", "function/0", "fun/0", "iolist/0", "iodata/0", "module/0", "mfa/0", "arity/0", "identifier/0", "no_return/0", "pos_integer/0", "neg_integer/0", "non_neg_integer/0", "nonempty_list/0", "nonempty_list/1", "maybe_improper_list/0", "maybe_improper_list/2", "nonempty_improper_list/2", "nonempty_maybe_improper_list/0", "nonempty_maybe_improper_list/2", "nonempty_string/0", "nonempty_binary/0", "nonempty_bitstring/0", "nil/0", "dynamic/0"})
+}
+
+// Check whether a list of type parameter names contains duplicate Erlang variable spellings.
+func xarErlTparamsDupP(tps any, seen any) any {
+	if (tps == nil) {
+		return nil
+	} else {
+		v := xarErlTvarName(alHead(tps))
+		if alHas(seen, v) {
+			return true
+		} else {
+			return xarErlTparamsDupP(alTail(tps), alPut(seen, v, true))
+		}
+	}
+}
+
+// Check whether a lowercased type parameter occurs anywhere inside a proper list of Alien type expressions.
+func xarErlTvarUsedListP(tp any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if pairp(xs) {
+		if alTruthy(xarErlTvarUsedP(tp, alHead(xs))) {
+			return true
+		} else {
+			return xarErlTvarUsedListP(tp, alTail(xs))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check whether a lowercased type parameter is actually emitted by `xar-erl-render-type` for `ty`, matching its exact arity rules so unused Erlang `-type` params get `_`-prefixed.
+func xarErlTvarUsedP(tp any, ty any) any {
+	if symbolp(ty) {
+		_isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+		return alEqual(nm, tp)
+	} else if (pairp(ty) && symbolp(alHead(ty))) {
+		_isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		args := alTail(ty)
+		if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
+			return alAnd(pairp(args), func() any { return xarErlTvarUsedP(tp, alHead(args)) })
+		} else if alTruthy(xarStrEq2(hn, "map", "pair")) {
+			return alOr(alAnd(pairp(args), func() any { return xarErlTvarUsedP(tp, alHead(args)) }), func() any { return alAnd(pairp(args), func() any { return alAnd(pairp(alTail(args)), func() any { return xarErlTvarUsedP(tp, alHead(alTail(args))) }) }) })
+		} else if alEqual(hn, "values") {
+			return alAnd(xarProperListP(args), func() any { return xarErlTvarUsedListP(tp, args) })
+		} else if alTruthy(xarStrEq2(hn, "fn", "function")) {
+			return alOr(alAnd(pairp(args), func() any { return alAnd(xarProperListP(alHead(args)), func() any { return xarErlTvarUsedListP(tp, alHead(args)) }) }), func() any { return alAnd(pairp(args), func() any { return alAnd(pairp(alTail(args)), func() any { return xarErlTvarUsedP(tp, alHead(alTail(args))) }) }) })
+		} else if alEqual(hn, "struct") {
+			return alAnd(pairp(args), func() any { return alAnd((alTail(args) == nil), func() any { return xarErlTvarUsedP(tp, alHead(args)) }) })
+		} else {
+			return alAnd(xarProperListP(args), func() any { return xarErlTvarUsedListP(tp, args) })
+		}
+	} else {
+		return nil
+	}
+}
+
+// Format generic type parameters for an Erlang `-type` header, mapping bare `_` to `_V` and prefixing `_` on parameters unused in the RHS so `erlc` accepts them.
+func xarErlAliasTparamsVars(tps any, ty any, acc any) any {
+	if (tps == nil) {
+		return reverse(acc)
+	} else {
+		tp := alHead(tps)
+		v0 := xarErlTvarName(tp)
+		v := func() any { if (alTruthy(xarErlTvarUsedP(tp, ty)) || ((alLen(v0) > 0) && (alAt(v0, 0) == 95))) { return v0 }; return alCat("_", v0) }()
+		return xarErlAliasTparamsVars(alTail(tps), ty, alCons(v, acc))
+	}
+}
+
+// Validate that every type expression in a list is safe to emit inside a real Erlang `-type` attribute.
+func xarErlTypeSafeListP(xs any, env any, stbl any, tpset any, safeSet any) any {
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		if alTruthy(xarErlTypeSafeP(alHead(xs), env, stbl, tpset, safeSet)) {
+			return xarErlTypeSafeListP(alTail(xs), env, stbl, tpset, safeSet)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Check whether an Alien type expression references only built-in Erlang types, scoped type vars, and declared safe `-type` aliases.
+func xarErlTypeSafeP(ty any, env any, stbl any, tpset any, safeSet any) any {
+	if symbolp(ty) {
+		isb, nm := xarStripBang(stringDowncase(alStr(ty)))
+		rawSym := func() any { if alTruthy(isb) { return alSub(alStr(ty), 1, alLen(alStr(ty))) }; return alStr(ty) }()
+		if ((!(tpset == nil)) && alHas(tpset, nm)) {
+			return true
+		} else if alTruthy(xarErlPrimTypeP(nm)) {
+			return true
+		} else {
+			tatom, isRem := xarErlResolveTypeAtom(rawSym, env, stbl)
+			return ((!alTruthy(isRem)) && alHas(safeSet, alCat(tatom, "/0")))
+		}
+	} else if (pairp(ty) && symbolp(alHead(ty))) {
+		isb, hn := xarStripBang(stringDowncase(alStr(alHead(ty))))
+		args := alTail(ty)
+		rawHd := func() any { if alTruthy(isb) { return alSub(alStr(alHead(ty)), 1, alLen(alStr(alHead(ty)))) }; return alStr(alHead(ty)) }()
+		if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "pvec")) {
+			if pairp(args) {
+				return xarErlTypeSafeP(alHead(args), env, stbl, tpset, safeSet)
+			} else {
+				return true
+			}
+		} else if alTruthy(xarStrEq2(hn, "map", "pair")) {
+			return alAnd(func() any { if pairp(args) { return xarErlTypeSafeP(alHead(args), env, stbl, tpset, safeSet) }; return true }(), func() any { return func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlTypeSafeP(alHead(alTail(args)), env, stbl, tpset, safeSet) }; return true }() })
+		} else if alEqual(hn, "values") {
+			return alAnd(xarProperListP(args), func() any { return xarErlTypeSafeListP(args, env, stbl, tpset, safeSet) })
+		} else if alTruthy(xarStrEq2(hn, "fn", "function")) {
+			return alAnd(func() any { if (pairp(args) && alTruthy(xarProperListP(alHead(args)))) { return xarErlTypeSafeListP(alHead(args), env, stbl, tpset, safeSet) }; return true }(), func() any { return func() any { if (pairp(args) && pairp(alTail(args))) { return xarErlTypeSafeP(alHead(alTail(args)), env, stbl, tpset, safeSet) }; return true }() })
+		} else if alEqual(hn, "struct") {
+			if (pairp(args) && (alTail(args) == nil)) {
+				return xarErlTypeSafeP(alHead(args), env, stbl, tpset, safeSet)
+			} else {
+				return true
+			}
+		} else {
+			tatom, isRem := xarErlResolveTypeAtom(rawHd, env, stbl)
+			n := xarProperListLen(args)
+			return alAnd((!alTruthy(isRem)), func() any { return alAnd((n >= 0), func() any { return alAnd(alHas(safeSet, alCat(tatom, "/", alStr(n))), func() any { return xarErlTypeSafeListP(args, env, stbl, tpset, safeSet) }) }) })
+		}
+	} else {
+		return true
+	}
+}
+
+// Collect all `(type ...)` alias declarations across top-level and module forms, skipping duplicates and built-in Erlang type keys.
+func xarErlCollectTypeAliasesLoop(forms any, env any, stbl any, posPfx any, idx any, builtins any, seen any, acc any) (any, any) {
+	if (forms == nil) {
+		return reverse(acc), seen
+	} else {
+		f := alHead(forms)
+		rem := alTail(forms)
+		nidx := alWrap((idx + 1))
+		if (!(pairp(f) && symbolp(alHead(f)))) {
+			return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc)
+		} else {
+			hn := alStr(alHead(f))
+			flen := xarProperListLen(f)
+			if alEqual(hn, "import") {
+				return xarErlCollectTypeAliasesLoop(rem, xarErlEnvApplyImport(env, f, stbl), stbl, posPfx, nidx, builtins, seen, acc)
+			} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
+				mlow := stringDowncase(alStr(alHead(alTail(f))))
+				cpfx := func() any { if alEqual(posPfx, "t:") { return alCat("m:", alStr(idx), ":") }; return alCat(posPfx, alStr(idx), ":") }()
+				menv := xarErlEnvWithMod(env, mlow, map[any]any{}, map[any]any{})
+				subEntries, seen1 := xarErlCollectTypeAliasesLoop(alTail(alTail(f)), menv, stbl, cpfx, 0, builtins, seen, nil)
+				return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen1, xarRevAppend(subEntries, acc))
+			} else if (alEqual(hn, "type") && (flen >= 3) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+				_tsym, traw, tparams := xarSplitTypeHdr(alHead(alTail(f)))
+				kw := xarErlEnvKw(env)
+				cm := xarErlEnvCurmod(env)
+				tatom := xarErlFlatFnName(traw, cm, kw, stbl)
+				arity := xarProperListLen(tparams)
+				taKey := alCat(tatom, "/", alStr(arity))
+				posKey := alCat(posPfx, alStr(idx))
+				dupTp := xarErlTparamsDupP(tparams, map[any]any{})
+				if (alTruthy(dupTp) || alHas(seen, taKey) || alHas(builtins, taKey)) {
+					return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc)
+				} else {
+					return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, alPut(seen, taKey, true), alCons([]any{taKey, posKey, tparams, alHead(alTail(alTail(f))), env}, acc))
+				}
+			} else {
+				return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc)
+			}
+		}
+	}
+}
+
+// Run one filtering pass over collected Erlang type aliases, retaining only those whose RHS is `erlc`-safe under `safe-set`.
+func xarErlFilterSafeOnce(entries any, stbl any, safeSet any, nextSet any, dropped any) (any, any) {
+	if (entries == nil) {
+		return nextSet, dropped
+	} else {
+		e := alHead(entries)
+		taKey := alAt(e, 0)
+		tparams := alAt(e, 2)
+		target := alAt(e, 3)
+		eenv := alAt(e, 4)
+		if (!(alHas(safeSet, taKey))) {
+			return xarErlFilterSafeOnce(alTail(entries), stbl, safeSet, nextSet, dropped)
+		} else {
+			tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
+			if alTruthy(xarErlTypeSafeP(target, eenv, stbl, tpset, safeSet)) {
+				return xarErlFilterSafeOnce(alTail(entries), stbl, safeSet, alPut(nextSet, taKey, true), dropped)
+			} else {
+				return xarErlFilterSafeOnce(alTail(entries), stbl, safeSet, nextSet, true)
+			}
+		}
+	}
+}
+
+// Compute the greatest fixed point of mutually `erlc`-safe Erlang `-type` aliases.
+func xarErlComputeSafeTypes(entries any, stbl any, safeSet any) any {
+	nextSet, dropped := xarErlFilterSafeOnce(entries, stbl, safeSet, map[any]any{}, nil)
+	if alTruthy(dropped) {
+		return xarErlComputeSafeTypes(entries, stbl, nextSet)
+	} else {
+		return nextSet
+	}
+}
+
+// Extract positional keys and ordered `atom/arity` export entries for all `erlc`-safe Erlang type aliases.
+func xarErlFinalizeSafeTypes(entries any, safeSet any, safePos any, expAcc any) (any, any) {
+	if (entries == nil) {
+		return safePos, reverse(expAcc)
+	} else {
+		e := alHead(entries)
+		taKey := alAt(e, 0)
+		posKey := alAt(e, 1)
+		if alHas(safeSet, taKey) {
+			return xarErlFinalizeSafeTypes(alTail(entries), safeSet, alPut(safePos, posKey, true), alCons(taKey, expAcc))
+		} else {
+			return xarErlFinalizeSafeTypes(alTail(entries), safeSet, safePos, expAcc)
+		}
+	}
+}
+
+// Render a `(type Alias Target)` or `(type (Alias tp1 ...) Target)` form as a real Erlang `-type` attribute when `erlc`-safe, or a `%% -type` comment otherwise.
+func xarErlRenderTypeAlias(form any, env any, stbl any, doc any, annotate any, posKey any) any {
+	_tsym, tnameRaw, tparams := xarSplitTypeHdr(alHead(alTail(form)))
+	targetTy := alHead(alTail(alTail(form)))
+	kw := xarErlEnvKw(env)
+	cm := xarErlEnvCurmod(env)
+	tatom := xarErlFlatFnName(tnameRaw, cm, kw, stbl)
+	tpset := func() any { if (tparams == nil) { return nil }; return xarTparamStrsToSet(tparams, map[any]any{}) }()
+	stblTp := xarStblWithTpset(stbl, tpset)
+	tvars := xarErlAliasTparamsVars(tparams, targetTy, nil)
+	rhs := xarErlRenderType(targetTy, env, stblTp, tpset)
+	ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(form) }; return "" }()
+	spos := func() any { if (stbl == nil) { return nil }; return alGet(stbl, "__erl_safe_pos") }()
+	pfx := func() any { if ((!(spos == nil)) && alHas(spos, posKey)) { return "-type " }; return "%% -type " }()
+	return alCat(ann, doc, pfx, tatom, "(", stringJoin(tvars, ", "), ") :: ", rhs, ".\n\n")
 }
 
 // Apply (import ...) to Erlang env
@@ -14450,8 +15097,8 @@ func xarErlEnvApplyImport(env any, f any, stbl any) any {
 	}
 }
 
-// Top-level walk collecting records, type specs, functions, and stray expressions with positional docblocks
-func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, idx any, annotate any, recAcc any, typeAcc any, fnAcc any, topAcc any) (any, any, any, any) {
+// Top-level walk collecting records, type specs, functions, and stray expressions with positional docblocks and recursive `pos-pfx` keys.
+func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, posPfx any, idx any, annotate any, recAcc any, typeAcc any, fnAcc any, topAcc any) (any, any, any, any) {
 	if (forms == nil) {
 		return recAcc, typeAcc, fnAcc, topAcc
 	} else {
@@ -14459,20 +15106,23 @@ func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, i
 		rem := alTail(forms)
 		nidx := alWrap((idx + 1))
 		if (!(pairp(f) && symbolp(alHead(f)))) {
-			return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, recAcc, typeAcc, fnAcc, alCons(f, topAcc))
+			return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, typeAcc, fnAcc, alCons(f, topAcc))
 		} else {
 			hn := alStr(alHead(f))
 			flen := xarProperListLen(f)
 			doc := xarRenderDocblockFor(f, docs, docPfx, idx, "erl")
-			if ((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local") || alEqual(hn, "defmacro")) && (flen >= 3) && symbolp(alHead(alTail(f)))) {
+			if ((flen >= 3) && (((alEqual(hn, "def") || alEqual(hn, "defun") || alEqual(hn, "def-") || alEqual(hn, "defun-local")) && alTruthy(xarFnHdrP(alHead(alTail(f))))) || (alEqual(hn, "defmacro") && symbolp(alHead(alTail(f)))))) {
 				code := xarErlRenderDefun(f, xarStrEq2(hn, "def-", "defun-local"), alEqual(hn, "defmacro"), env, stbl, doc, annotate)
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, recAcc, typeAcc, alCons(code, fnAcc), topAcc)
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, typeAcc, alCons(code, fnAcc), topAcc)
 			} else if (alTruthy(xarStrEq2(hn, "struct", "defstruct")) && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 				rdecl, hcode := xarErlRenderStruct(f, env, stbl, doc, annotate)
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, alCons(rdecl, recAcc), typeAcc, func() any { if (alLen(hcode) == 0) { return fnAcc }; return alCons(hcode, fnAcc) }(), topAcc)
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, alCons(rdecl, recAcc), typeAcc, func() any { if (alLen(hcode) == 0) { return fnAcc }; return alCons(hcode, fnAcc) }(), topAcc)
 			} else if (alEqual(hn, "data") && (flen >= 2) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
 				tdecl := xarErlRenderData(f, env, stbl, doc, annotate)
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, recAcc, alCons(tdecl, typeAcc), fnAcc, topAcc)
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, alCons(tdecl, typeAcc), fnAcc, topAcc)
+			} else if (alEqual(hn, "type") && (flen >= 3) && (symbolp(alHead(alTail(f))) || (pairp(alHead(alTail(f))) && symbolp(alHead(alHead(alTail(f))))))) {
+				tdecl := xarErlRenderTypeAlias(f, env, stbl, doc, annotate, alCat(posPfx, alStr(idx)))
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, alCons(tdecl, typeAcc), fnAcc, topAcc)
 			} else if (alEqual(hn, "defvar") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 				raw := alStr(alHead(alTail(f)))
 				kw := xarErlEnvKw(env)
@@ -14482,22 +15132,23 @@ func xarErlRenderFormsLoop(forms any, env any, stbl any, docs any, docPfx any, i
 				ann := func() any { if alTruthy(annotate) { return xarErlAnnotateLine(f) }; return "" }()
 				istr, _u := xarErlExpr(init, env, stbl, true, 1)
 				code := alCat(ann, vfn, "() ->\n    ", istr, ".\n\n")
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, recAcc, typeAcc, alCons(code, fnAcc), topAcc)
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, typeAcc, alCons(code, fnAcc), topAcc)
 			} else if alEqual(hn, "export") {
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, recAcc, typeAcc, fnAcc, topAcc)
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, typeAcc, fnAcc, topAcc)
 			} else if alEqual(hn, "import") {
 				env2 := xarErlEnvApplyImport(env, f, stbl)
-				return xarErlRenderFormsLoop(rem, env2, stbl, docs, docPfx, nidx, annotate, recAcc, typeAcc, fnAcc, topAcc)
+				return xarErlRenderFormsLoop(rem, env2, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, typeAcc, fnAcc, topAcc)
 			} else if (alEqual(hn, "module") && (flen >= 2) && symbolp(alHead(alTail(f)))) {
 				mraw := alStr(alHead(alTail(f)))
 				mlow := stringDowncase(mraw)
 				cpfx := func() any { if alEqual(docPfx, "t:") { return alCat("m:", alStr(idx), ":") }; return "" }()
+				pcpfx := func() any { if alEqual(posPfx, "t:") { return alCat("m:", alStr(idx), ":") }; return alCat(posPfx, alStr(idx), ":") }()
 				mhdr := alCat(doc, "% module ", xarSanitizeComment(mraw, nil), "\n\n")
 				menv := xarErlEnvWithMod(env, mlow, map[any]any{}, map[any]any{})
-				r1, t1, f1, top1 := xarErlRenderFormsLoop(alTail(alTail(f)), menv, stbl, docs, cpfx, 0, annotate, recAcc, typeAcc, alCons(mhdr, fnAcc), topAcc)
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, r1, t1, f1, top1)
+				r1, t1, f1, top1 := xarErlRenderFormsLoop(alTail(alTail(f)), menv, stbl, docs, cpfx, pcpfx, 0, annotate, recAcc, typeAcc, alCons(mhdr, fnAcc), topAcc)
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, r1, t1, f1, top1)
 			} else {
-				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, nidx, annotate, recAcc, typeAcc, fnAcc, alCons(f, topAcc))
+				return xarErlRenderFormsLoop(rem, env, stbl, docs, docPfx, posPfx, nidx, annotate, recAcc, typeAcc, fnAcc, alCons(f, topAcc))
 			}
 		}
 	}
@@ -14517,7 +15168,7 @@ func xarErlRenderHelpers(body any) any {
 	if (mapKeys(used) == nil) {
 		return ""
 	} else {
-		return alCat("%% Alien semantics helpers\n\n", func() any { if alHas(used, "al_truthy") { return alCat("al_truthy(nil) -> false;\n", "al_truthy(false) -> false;\n", "al_truthy(_) -> true.\n\n") }; return "" }(), func() any { if alHas(used, "al_assert") { return alCat("al_assert(Cond, Kind) ->\n", "    case al_truthy(Cond) of\n", "        true -> ok;\n", "        false -> erlang:error({contract_failed, Kind})\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    Q = A div B,\n", "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n", "        true -> Q - 1;\n", "        false -> Q\n", "    end;\n", "al_div(A, B) when is_float(A), is_float(B) ->\n", "    A / B.\n\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    M = A rem B,\n", "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n", "        true -> M + B;\n", "        false -> M\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return alCat("al_wrap(X) when is_integer(X) ->\n", "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return "al_equal(A, B) -> A =:= B.\n\n" }; return "" }(), func() any { if alHas(used, "al_eq") { return "al_eq(A, B) -> A =:= B.\n\n" }; return "" }(), func() any { if alHas(used, "al_vec") { return "al_vec(Xs) -> {al_vec, Xs}.\n\n" }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("al_at(nil, _) -> nil;\n", "al_at({al_vec, L}, I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L);\n", "al_at(L, I) when is_list(L) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L).\n\n") }; return "" }(), func() any { if alHas(used, "al_put") { return alCat("al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n", "al_put({al_vec, L}, I, V) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n", "    {al_vec, Prefix ++ [V | Suffix]}.\n\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("al_len(nil) -> 0;\n", "al_len({al_vec, L}) -> length(L);\n", "al_len(M) when is_map(M) -> map_size(M);\n", "al_len(L) when is_list(L) -> length(L);\n", "al_len(B) when is_binary(B) -> byte_size(B).\n\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n", "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n") }; return "" }(), func() any { if alHas(used, "al_nth") { return alCat("al_nth(I, L) when is_list(L), I >= 0 ->\n", "    case I < length(L) of\n", "        true -> lists:nth(I + 1, L);\n", "        false -> nil\n", "    end;\n", "al_nth(_, _) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_car") { return alCat("al_car([H | _]) -> H;\n", "al_car(_) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_cdr") { return alCat("al_cdr([_ | T]) -> T;\n", "al_cdr(_) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_str") { return alCat("al_str(X) when is_integer(X) -> integer_to_list(X);\n", "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n", "al_str(X) when is_atom(X) -> atom_to_list(X);\n", "al_str(X) when is_list(X) -> X;\n", "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("al_int(X) when is_integer(X) -> X;\n", "al_int(X) when is_float(X) -> trunc(X);\n", "al_int(S) when is_list(S) ->\n", "    case string:to_integer(string:trim(S, leading)) of\n", "        {N, _} when is_integer(N) -> N;\n", "        _ -> 0\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_f64") { return alCat("al_f64(X) when is_float(X) -> X;\n", "al_f64(X) when is_integer(X) -> float(X);\n", "al_f64(S) when is_list(S) ->\n", "    case string:to_float(S) of\n", "        {F, _} when is_float(F) -> F;\n", "        _ -> float(al_int(S))\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_sym") { return alCat("al_sym(S) when is_list(S) -> list_to_atom(S);\n", "al_sym(A) when is_atom(A) -> A.\n\n") }; return "" }(), func() any { if alHas(used, "al_vec_sum") { return alCat("al_vec_sum({al_vec, L}) -> lists:sum(L);\n", "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n") }; return "" }(), func() any { if alHas(used, "al_apply") { return "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n" }; return "" }(), func() any { if alHas(used, "al_future") { return alCat("al_future(Thunk) ->\n", "    Ref = make_ref(),\n", "    Parent = self(),\n", "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n", "    {al_future, Ref}.\n\n") }; return "" }(), func() any { if alHas(used, "al_force") { return alCat("al_force({al_future, Ref}) ->\n", "    receive {Ref, Val} -> Val end.\n\n") }; return "" }(), func() any { if alHas(used, "al_try") { return alCat("al_try(Thunk) ->\n", "    try {al_vec, [ok, Thunk()]}\n", "    catch _:Reason -> {al_vec, [err, Reason]}\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_while") { return alCat("al_while(Cond, Body) ->\n", "    case Cond() of\n", "        true -> Body(), al_while(Cond, Body);\n", "        false -> nil\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_pairp") { return alCat("al_pairp([_ | _]) -> true;\n", "al_pairp(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_null") { return alCat("al_null(nil) -> true;\n", "al_null([]) -> true;\n", "al_null(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_vecp") { return alCat("al_vecp({al_vec, _}) -> true;\n", "al_vecp(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_futurep") { return alCat("al_futurep({al_future, _}) -> true;\n", "al_futurep(_) -> false.\n\n") }; return "" }())
+		return alCat("%% Alien semantics helpers\n\n", func() any { if alHas(used, "al_truthy") { return alCat("al_truthy(nil) -> false;\n", "al_truthy(false) -> false;\n", "al_truthy(_) -> true.\n\n") }; return "" }(), func() any { if alHas(used, "al_assert") { return alCat("al_assert(Cond, Kind) ->\n", "    case al_truthy(Cond) of\n", "        true -> ok;\n", "        false -> erlang:error({contract_failed, Kind})\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_div") { return alCat("al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    Q = A div B,\n", "    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of\n", "        true -> Q - 1;\n", "        false -> Q\n", "    end;\n", "al_div(A, B) when is_float(A), is_float(B) ->\n", "    A / B.\n\n") }; return "" }(), func() any { if alHas(used, "al_mod") { return alCat("al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->\n", "    M = A rem B,\n", "    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of\n", "        true -> M + B;\n", "        false -> M\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_wrap") { return alCat("al_wrap(X) when is_integer(X) ->\n", "    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).\n\n") }; return "" }(), func() any { if alHas(used, "al_equal") { return "al_equal(A, B) -> A =:= B.\n\n" }; return "" }(), func() any { if alHas(used, "al_eq") { return "al_eq(A, B) -> A =:= B.\n\n" }; return "" }(), func() any { if alHas(used, "al_vec") { return "al_vec(Xs) -> {al_vec, Xs}.\n\n" }; return "" }(), func() any { if alHas(used, "al_at") { return alCat("al_at(nil, _) -> nil;\n", "al_at({al_vec, L}, I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L);\n", "al_at(L, I) when is_list(L) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    lists:nth(K + 1, L).\n\n") }; return "" }(), func() any { if alHas(used, "al_map_get_or") { return alCat("al_map_get_or(M, K, D) when is_map(M) ->\n", "    case maps:find(K, M) of\n", "        {ok, V} -> V;\n", "        error -> D\n", "    end;\n", "al_map_get_or(_, _, _) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_vec_get_or") { return alCat("al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    case K >= 0 andalso K < Len of\n", "        true -> lists:nth(K + 1, L);\n", "        false -> D\n", "    end;\n", "al_vec_get_or(_, _, _) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_list_head_or") { return alCat("al_list_head_or(nil, D) -> D;\n", "al_list_head_or([], D) -> D;\n", "al_list_head_or([H | _], _) -> H;\n", "al_list_head_or(_, _) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_try_parse_lisp") { return alCat("al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);\n", "al_try_parse_lisp(_) -> erlang:error(badarg).\n\n") }; return "" }(), func() any { if alHas(used, "al_put") { return alCat("al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);\n", "al_put({al_vec, L}, I, V) ->\n", "    Len = length(L),\n", "    K = case I < 0 of true -> Len + I; false -> I end,\n", "    {Prefix, [_ | Suffix]} = lists:split(K, L),\n", "    {al_vec, Prefix ++ [V | Suffix]}.\n\n") }; return "" }(), func() any { if alHas(used, "al_len") { return alCat("al_len(nil) -> 0;\n", "al_len({al_vec, L}) -> length(L);\n", "al_len(M) when is_map(M) -> map_size(M);\n", "al_len(L) when is_list(L) -> length(L);\n", "al_len(B) when is_binary(B) -> byte_size(B).\n\n") }; return "" }(), func() any { if alHas(used, "al_sub") { return alCat("al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};\n", "al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).\n\n") }; return "" }(), func() any { if alHas(used, "al_nth") { return alCat("al_nth(I, L) when is_list(L), I >= 0 ->\n", "    case I < length(L) of\n", "        true -> lists:nth(I + 1, L);\n", "        false -> nil\n", "    end;\n", "al_nth(_, _) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_car") { return alCat("al_car([H | _]) -> H;\n", "al_car(_) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_cdr") { return alCat("al_cdr([_ | T]) -> T;\n", "al_cdr(_) -> nil.\n\n") }; return "" }(), func() any { if alHas(used, "al_str") { return alCat("al_str(X) when is_integer(X) -> integer_to_list(X);\n", "al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);\n", "al_str(X) when is_atom(X) -> atom_to_list(X);\n", "al_str(X) when is_list(X) -> X;\n", "al_str(X) -> lists:flatten(io_lib:format(\"~p\", [X])).\n\n") }; return "" }(), func() any { if alHas(used, "al_int") { return alCat("al_int(X) when is_integer(X) -> X;\n", "al_int(X) when is_float(X) -> trunc(X);\n", "al_int(S) when is_list(S) ->\n", "    case string:to_integer(string:trim(S, leading)) of\n", "        {N, _} when is_integer(N) -> N;\n", "        _ -> 0\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_f64") { return alCat("al_f64(X) when is_float(X) -> X;\n", "al_f64(X) when is_integer(X) -> float(X);\n", "al_f64(S) when is_list(S) ->\n", "    case string:to_float(S) of\n", "        {F, _} when is_float(F) -> F;\n", "        _ -> float(al_int(S))\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_sym") { return alCat("al_sym(S) when is_list(S) -> list_to_atom(S);\n", "al_sym(A) when is_atom(A) -> A.\n\n") }; return "" }(), func() any { if alHas(used, "al_vec_sum") { return alCat("al_vec_sum({al_vec, L}) -> lists:sum(L);\n", "al_vec_sum(L) when is_list(L) -> lists:sum(L).\n\n") }; return "" }(), func() any { if alHas(used, "al_apply") { return "al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).\n\n" }; return "" }(), func() any { if alHas(used, "al_future") { return alCat("al_future(Thunk) ->\n", "    Ref = make_ref(),\n", "    Parent = self(),\n", "    spawn(fun() -> Parent ! {Ref, Thunk()} end),\n", "    {al_future, Ref}.\n\n") }; return "" }(), func() any { if alHas(used, "al_force") { return alCat("al_force({al_future, Ref}) ->\n", "    receive {Ref, Val} -> Val end.\n\n") }; return "" }(), func() any { if alHas(used, "al_try") { return alCat("al_try(Thunk) ->\n", "    try {al_vec, [ok, Thunk()]}\n", "    catch _:Reason -> {al_vec, [err, Reason]}\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_while") { return alCat("al_while(Cond, Body) ->\n", "    case Cond() of\n", "        true -> Body(), al_while(Cond, Body);\n", "        false -> nil\n", "    end.\n\n") }; return "" }(), func() any { if alHas(used, "al_pairp") { return alCat("al_pairp([_ | _]) -> true;\n", "al_pairp(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_null") { return alCat("al_null(nil) -> true;\n", "al_null([]) -> true;\n", "al_null(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_vecp") { return alCat("al_vecp({al_vec, _}) -> true;\n", "al_vecp(_) -> false.\n\n") }; return "" }(), func() any { if alHas(used, "al_futurep") { return alCat("al_futurep({al_future, _}) -> true;\n", "al_futurep(_) -> false.\n\n") }; return "" }())
 	}
 }
 
@@ -14538,18 +15189,23 @@ func xarRenderErlProgramDocs(forms any, annotate any, cases any, docs any) (any,
 	banner := alCat("% [Alien pure view (erlang) | ", alStr(df), " fns, ", alStr(st), " structs | ", alStr(ef), " effectful]\n", func() any { if (eff == nil) { return "" }; return alCat("% effects: ", eff, "\n") }())
 	funs, vars, exps := xarErlCollectFunsLoop(forms, nil, kw, stbl, map[any]any{}, map[any]any{}, nil, map[any]any{})
 	env0 := xarErlEnvMake(map[any]any{}, map[any]any{}, kw, nil, map[any]any{}, map[any]any{}, funs, vars)
-	recAcc, typeAcc, fnAcc, topAcc := xarErlRenderFormsLoop(forms, env0, stbl, docs, "t:", 0, annotate, nil, nil, nil, nil)
+	taEntries, taSeen := xarErlCollectTypeAliasesLoop(forms, env0, stbl, "t:", 0, xarErlBuiltinTypeSet(), map[any]any{}, nil)
+	safeKeys := xarErlComputeSafeTypes(taEntries, stbl, taSeen)
+	safePos, expTypes := xarErlFinalizeSafeTypes(taEntries, safeKeys, map[any]any{}, nil)
+	stbl2 := alPut(stbl, "__erl_safe_pos", safePos)
+	recAcc, typeAcc, fnAcc, topAcc := xarErlRenderFormsLoop(forms, env0, stbl2, docs, "t:", "t:", 0, annotate, nil, nil, nil, nil)
 	topExprs := reverse(topAcc)
 	topFn := func() any {
 	if (topExprs == nil) {
 		return ""
 	} else {
-		tb, _u := xarErlRenderBody(topExprs, env0, stbl, true, 1)
+		tb, _u := xarErlRenderBody(topExprs, env0, stbl2, true, 1)
 		return alCat("al_toplevel() ->\n    ", tb, ".\n\n")
 	}
 }()
 	expsAll := func() any { if (topExprs == nil) { return exps }; return xarAppendFast(exps, []any{"al_toplevel/0"}) }()
-	modHdr := alCat("-module(", modName, ").\n", func() any { if (expsAll == nil) { return "-export([]).\n\n" }; return alCat("-export([", stringJoin(expsAll, ", "), "]).\n\n") }())
+	expTypeLine := func() any { if (expTypes == nil) { return "" }; return alCat("-export_type([", stringJoin(expTypes, ", "), "]).\n") }()
+	modHdr := alCat("-module(", modName, ").\n", func() any { if (expsAll == nil) { return "-export([]).\n" }; return alCat("-export([", stringJoin(expsAll, ", "), "]).\n") }(), expTypeLine, "\n")
 	recStr := bytesConcat(reverse(recAcc))
 	typeStr := bytesConcat(reverse(typeAcc))
 	fnStr := alCat(bytesConcat(reverse(fnAcc)), topFn)
@@ -14959,7 +15615,7 @@ func xarRmTempDir(td any) any {
 
 // Self-test rendering the synthetic all-features program to py/js/ts/rust and validating Python/JS
 // syntax and idioms.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStSynthetic(td any) any {
 	return xarWithParsed("synthetic-all-features", forms, xarStSyntheticSrc(), func() any {
 	pyOut, _d1, _s1, _i1, _l1 := xarRenderProgram(forms, "py", true)
@@ -14977,7 +15633,7 @@ func xarStSynthetic(td any) any {
 
 // Self-test verifying pure-by-default banners, static capability comments/tags (`!io`, `!fs-ro`,
 // `!dyn`, `!exec`), and absence of legacy `!pure`/`!IMPURE` markers.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStEffectsPureByDefault(td any) any {
 	src := alCat("(def pure-add ((x i64) (y i64)) -> i64 (+ x y))\n", "(def log-msg ((s str)) -> i64 !io (print s) 0)\n", "(def read-and-log ((p str)) -> i64 (!io !fs-ro) (print (read-file p)) 0)\n", "(def apply-dyn ((f (fn (i64) i64)) (x i64)) -> i64 !dyn (funcall f x))\n", "(def run-cmd ((cmd str)) -> i64 !exec (car (sys-exec (list cmd) \"\")))\n")
 	return xarWithParsed("effects-pure-by-default", forms, src, func() any {
@@ -14999,7 +15655,7 @@ func xarStEffectsPureByDefault(td any) any {
 
 // Stress self-test rendering `bench/mini_alien.aln` (when present) to Python and JS and
 // syntax-checking both.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStMiniAlien(td any) any {
 	if (!alTruthy(xarRegularFileP("bench/mini_alien.aln"))) {
 		return xarStReport("stress-mini-alien", true, "skipped (bench/mini_alien.aln not in cwd)")
@@ -15019,7 +15675,7 @@ func xarStMiniAlien(td any) any {
 
 // Self-test checking gradual type hints, PEP 484 / JSDoc / TS / Rust signatures, typed containers,
 // and short alias ops across all 4 target languages.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStTypedHints(td any) any {
 	src := alCat("(defstruct point (x i64) (y i64))\n", "(defstruct box (val f64))\n", "(defstruct legacy-pt (x y))\n", "(defstruct node (tag sym) val (next any))\n", "(struct pair-box (a i64) (b str))\n", "(defun add-pts ((a point) (b point)) -> point\n", "  (let (((x i64) (fx+ (point-x a) (point-x b)))\n", "        ((y i64) (fx+ (point-y a) (point-y b))))\n", "    (make-point x y)))\n", "(defun-local stats-fn ((xs (list i64)) (m (map str i64)) (fv f64-vec) n (f (fn (i64) i64))) -> (values i64 str)\n", "  (let* (((k i64) (funcall f (vec-ref xs 0)))\n", "         (v (f64-vec-ref fv 0)))\n", "    (values (fx+ k (map-get m \"a\")) (number-to-string n))))\n", "(def short-ops ((s str) (xs (list i64)) (v f64)) -> (values i64 str)\n", "  (bind (k c) (values (len xs) (byte s 0))\n", "    (let* ((m0 (map))\n", "           (m1 (map \"a\" k \"b\" c))\n", "           (m2 (put m1 \"c\" (int v)))\n", "           (m3 (del m2 \"b\"))\n", "           (ok (has m3 \"a\"))\n", "           (g (get m3 \"a\"))\n", "           (s1 (cat (sub s 0 1) (str g)))\n", "           (x0 (at xs 0))\n", "           (sy (sym s1)))\n", "      (values (if ok (+ x0 g) 0) (str sy)))))\n", "(def- local-inc ((x i64)) -> i64 (+ x 1))\n")
 	return xarWithParsed("typed-hints-all-langs", forms, src, func() any {
@@ -15040,7 +15696,7 @@ func xarStTypedHints(td any) any {
 
 // Self-test verifying source-preserving compact rewriting: canonical renames, preserved
 // comments/quotes, shadowing safety, size shrink, and re-parse parity.
-// !caps: (!io !try)
+// !caps: !io
 func xarStCompact() any {
 	src := alCat("; keep-this-comment!\n", "(defstruct pt (x i64) (y i64))\n", "(defun-local helper ((n i64)) -> i64 (fx+ n 1))\n", "(defun process ((s str) (i i64) (v vec) (fv f64-vec)) -> i64\n", "  (mv-let (a b) (values (string-length s) (vec-ref v 0))\n", "    (let* ((m0 (make-map))\n", "           (m1 (map-put m0 \"k\" (number-to-string a)))\n", "           (g (map-get m1 \"k\"))\n", "           (c (char-code-at s i))\n", "           (msg (string-append g \"\\n\\\"ok\\\"\"))\n", "           (q '(defun string-append map-get))\n", "           (fv-ok (fx+ (f64-vec-len fv) (f64->int (f64-vec-ref fv 0))))\n", "           (sh1 (let ((str \"x\")) (number-to-string 5)))\n", "           (sh2 (let ((sub (lambda (x) x))) (sub 1)))\n", "           (sh3 (let ((string-length (lambda (x) x)) (sub 1))\n", "                  (fx+ (string-length sub) (len msg)))))\n", "      (fx+ (helper b) (fx+ c (fx+ (string-length (car q)) (fx+ fv-ok (fx+ (string-length sh1) (fx+ sh2 sh3)))))))))\n")
 	return xarWithParsed("compact-rerender-roundtrip", forms, src, func() any {
@@ -15062,7 +15718,7 @@ func xarStCompact() any {
 
 // Self-test checking `(requires ...)` / `(ensures ...)` contract emission plus `i64-vec`, `f64-vec`,
 // and `xa-jit-sandbox` rendering across all 5 targets.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStContracts(td any) any {
 	src := alCat("(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n", "  (requires (<= lo hi))\n", "  (ensures (and (>= result lo) (<= result hi)))\n", "  (if (< x lo) lo (if (> x hi) hi x)))\n", "(def vec-op-demo ((xs i64-vec) (fv f64-vec) (g f64-vec)) -> i64\n", "  (requires (> (vec-len xs) 0))\n", "  (ensures (>= result 0))\n", "  (let* ((v1 (i64-vec-make 3 1))\n", "         (v2 (i64-vec-from-list '(1 2 3)))\n", "         (v3 (i64-vec-set v1 0 9))\n", "         (s1 (i64-vec-sum v3))\n", "         (fv2 (f64-vec-set fv 0 (f64 1)))\n", "         (fsum (f64-vec-sum (f64-vec-scale (f64-vec-mul (f64-vec-add fv2 g) fv) (f64 2))))\n", "         (jb (xa-jit-sandbox '((def id (z) z)) \"id\" '(1))))\n", "    (if (and (i64-vecp v2) (f64-vecp fv)) (+ (i64-vec-len xs) (+ (i64-vec-ref v2 0) (+ s1 (int fsum)))) jb)))\n")
 	return xarWithParsed("contracts-and-wave1", forms, src, func() any {
@@ -15085,7 +15741,7 @@ func xarStContracts(td any) any {
 
 // Self-test checking `(data ...)` ADTs, recursive Rust `Box<T>`, `t`/`else` match defaults,
 // `(decreases ...)` comments, and mmap/Unix-socket I/O accounting.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStAdtAndDecreases(td any) any {
 	src := alCat("(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n", "(def eval-expr ((e Expr)) -> i64\n", "  (match e\n", "    ((Lit n) n)\n", "    ((Add a b) (+ (eval-expr a) (eval-expr b)))))\n", "(def sample-expr () -> Expr\n", "  (Add (Lit 2) (Lit 3)))\n", "(def is-lit ((e Expr)) -> i64\n", "  (match e\n", "    ((Lit _) 1)\n", "    (t 0)))\n", "(def is-lit-expr ((e Expr)) -> i64\n", "  (+ 0 (match e\n", "         ((Lit _) 1)\n", "         (t 0))))\n", "(def is-add ((e Expr)) -> i64\n", "  (match e\n", "    ((Add _ _) 1)\n", "    (else 0)))\n", "(def bool-t ((b bool)) -> i64\n", "  (match b\n", "    (t 1)\n", "    (else 0)))\n", "(def sum-to ((n i64)) -> i64\n", "  (requires (>= n 0))\n", "  (decreases n)\n", "  (ensures (>= result 0))\n", "  (if (= n 0) 0 (+ n (sum-to (- n 1)))))\n", "(def wave1-demo ((p str) (a f64) (x f64-vec) (y f64-vec)) -> i64\n", "  (let* ((raw (mmap-file p))\n", "         (ax (f64-vec-axpy a x y))\n", "         (st (xa-jit-sandbox-stats))\n", "         (srv (unix-listen \"/tmp/s\"))\n", "         (cli (unix-connect \"/tmp/s\"))\n", "         (acc (unix-accept srv))\n", "         (ln (unix-read-line acc))\n", "         (wr (unix-write cli \"ok\")))\n", "    (unix-close acc)\n", "    (unix-close cli)\n", "    (unix-close srv)\n", "    (+ (len raw) (+ (f64-vec-len ax) (+ (len st) (+ (len ln) wr))))))\n")
 	return xarWithParsed("adt-and-decreases", forms, src, func() any {
@@ -15109,7 +15765,7 @@ func xarStAdtAndDecreases(td any) any {
 
 // Self-test checking 0-field ADT constructors, original-case PascalCase preservation, collision-free
 // JS/TS `_tag`, comment `*/`/newline sanitization, and `_xa_m0` hygiene.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStSecurityFixes(td any) any {
 	src := alCat("(data Opt (None) (Some (val i64)))\n", "(data TagNode (Leaf (tag sym)) (EmptyVal))\n", "(def opt-or ((o Opt) (d i64)) -> i64\n", "  (match o (None d) ((Some v) v)))\n", "(def mk-none () -> Opt None)\n", "(def mk-empty-tag () -> TagNode EmptyVal)\n", "(def match-tag ((n TagNode)) -> sym\n", "  (match n (EmptyVal 'empty) ((Leaf v) v)))\n", "(def cmt-safe ((s str) (n i64)) -> i64\n", "  (requires (equal s \"*/ alert(1) /*\"))\n", "  (decreases \"a\\nb\")\n", "  n)\n", "(def py-sym-match ((_g0 i64) (x any)) -> i64\n", "  (match x ('ok _g0) (_ 0)))\n")
 	return xarWithParsed("security-fixes", forms, src, func() any {
@@ -15131,7 +15787,7 @@ func xarStSecurityFixes(td any) any {
 
 // Self-test covering generic ADTs/structs, parameter/return refinements, `:when` guards,
 // `with-arena`, `par-let`, `recv-match`, typed arrays, and `(module ...)`.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStSprint234(td any) any {
 	src := alCat("(data (Option a) (None) (Some (val a)))\n", "(data (Result a e) (Ok (val a)) (Err (err e)))\n", "(struct (Box a) (val a))\n", "(data Msg (Ping (n i64)))\n", "(def mk-opt ((x i64 (> x 0))) -> (Option i64)\n", "  (Some x))\n", "(def unwrap-pos ((o (Option i64))) -> (i64 (>= result 0)) (!io !fs-ro)\n", "  (match o\n", "    ((Some v) :when (> v 0) v)\n", "    ((Some v) 0)\n", "    (None 0)))\n", "(def dyn-apply ((f (fn (i64) i64)) (x i64)) -> i64 !dyn\n", "  (funcall f x))\n", "(def vec-work ((a !f32-vec) (b i32-vec) (c u8-vec)) -> f64\n", "  (with-arena\n", "    (let (((tmp !f32-vec) (f32-vec-make 4 (f64 \"1.0\"))))\n", "      (let ((d (f32-vec-dot a tmp))\n", "            (s1 (i32-vec-sum b))\n", "            (idx (u8-vec-find c 65 0)))\n", "        (if (>= idx 0) (+ d (f64 s1)) d)))))\n", "(def check-res ((r (Result i64 str))) -> i64\n", "  (match r\n", "    ((Ok v) :when (> v 10) v)\n", "    ((Ok v) (unwrap-pos (Some v)))\n", "    ((Err _) -1)))\n", "(def guard-fall ((x i64)) -> i64\n", "  (match x\n", "    (n :when (> n 5) n)\n", "    (_ 0)))\n", "(def wait-msg () -> i64\n", "  (recv-match\n", "    ((Ping v) :when (> v 0) v)\n", "    ((:after 50) 0)))\n", "(def par-demo ((xs (list i64)) (f (fn (i64) i64))) -> i64\n", "  (par-let (((a i64) (force (future 10)))\n", "            (b (if (futurep (future 1)) 1 0)))\n", "    (let ((ys (pmap-vec f xs)))\n", "      (+ (+ a b) (pfold (lambda (x) x) (lambda (acc v) (+ acc v)) 0 ys)))))\n", "(module Geo\n", "  (export norm2)\n", "  (import Extra :only (helper) :as ex)\n", "  (def norm2 ((x i64)) -> i64\n", "    (+ (ex/helper x) 1)))\n")
 	return xarWithParsed("sprint234", forms, src, func() any {
@@ -15163,7 +15819,7 @@ func xarStFidSrc() any {
 
 // Self-test verifying semantics-preserving rendering of injective mangling, floored division/modulo,
 // parallel `let`, truthiness, equality, indexing, 61-bit wrap, and BigInts.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStFidelity(td any) any {
 	return xarWithParsed("render-fidelity", forms, xarStFidSrc(), func() any {
 	py, _d1, _s1, _i1, _l1 := xarRenderProgram(forms, "py", nil)
@@ -15208,7 +15864,7 @@ func xarStCfSafe(o any) any {
 
 // Self-test confirming both source and AST compact rewriters preserve typed builtins, canonicalize
 // exact aliases, and respect pattern-bound shadowing.
-// !caps: (!io !try)
+// !caps: !io
 func xarStCompactFidelity() any {
 	src := alCat("(def f (a b s)\n", "  (list (number-to-string a) (symbol-to-string a) (string-length s) (vec-ref a 0)\n", "        (char-code-at s 0) (map-put a b 1) (vec-set a 0 1) (string-to-number s)\n", "        (f64->str a) (f64->int a) (string-to-symbol s) (map-len a) (vec-len a)\n", "        (string-append s s) (substring s 0 1) (map-get a b) (map-has a b) (map-del a b)))\n", "(def g (e) (match e ((or (Some sub) (Other sub)) (substring \"ab\" 0 1))))\n")
 	return xarWithParsed("compact-fidelity", forms, src, func() any {
@@ -15221,7 +15877,7 @@ func xarStCompactFidelity() any {
 
 // Self-test verifying inline module flattening/scoping in Py/JS, TS namespaces, Rust `pub mod`, and
 // generic-arity vs refinement return-type disambiguation.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStModScopeAndRefinements(td any) any {
 	src := alCat("(struct Point (x i64) (y i64))\n", "(struct (Box a) (val a))\n", "(data (Option a) (None) (Some (val a)))\n", "(def use-list-ref ((xs (list i64))) -> (list (not (null result))) xs)\n", "(def use-point-ref ((x i64)) -> (Point (> (point-x result) 0)) (make-point x 1))\n", "(def use-box-opt ((x i64)) -> (Box (Option i64)) (make-box (Some x)))\n", "(def use-box-ref ((x i64)) -> ((Box i64) (> (box-val result) 0)) (make-box x))\n", "(module Alpha\n", "  (export helper Tag MakeTag EmptyTag)\n", "  (struct Tag (v i64))\n", "  (data TagAdt (MakeTag (n i64)) (EmptyTag))\n", "  (def helper ((x i64)) -> i64 (+ x 1))\n", "  (def use-tag ((tv TagAdt)) -> (Tag (> (tag-v result) 0))\n", "    (match tv ((MakeTag n) (make-tag n)) (EmptyTag (make-tag 1)))))\n", "(module Beta\n", "  (export helper Tag MakeTag EmptyTag)\n", "  (struct Tag (v i64))\n", "  (data TagAdt (MakeTag (n i64)) (EmptyTag))\n", "  (def helper ((x i64)) -> i64 (+ x 10))\n", "  (def use-beta ((x i64)) -> i64 (helper x)))\n", "(module foo-bar (export k) (def k () -> i64 1))\n", "(module foo_bar (export k) (def k () -> i64 2))\n", "(import Alpha :as al)\n", "(import Beta :only (helper))\n", "(import ExtMod :only (extfn))\n", "(def test-mods () -> i64 (+ (+ (al/helper 5) (helper 5)) (extfn 1)))\n")
 	return xarWithParsed("mod-scope-and-refinements", forms, src, func() any {
@@ -15249,7 +15905,7 @@ func xarStFloatSrc() any {
 
 // f64 literals render as host float literals in every language, quoted floats stay floats, tokens that are not
 // literals (a.b 1e e5 1. .5 1.2.3 1/2 0x1f) stay symbols; python3 / node execution checks SKIP when the tool is missing.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStFloatLiterals(td any) any {
 	pres := xarParseLisp(xarStFloatSrc())
 	if (alHead(pres) == nil) {
@@ -15302,7 +15958,7 @@ func xarStFloatCheck(td any, py any, js any, ts any, rs any) any {
 
 // JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
 // and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStJsInts(td any) any {
 	src := alCat("(def fact (n) (if (<= n 1) 1 (* n (fact (- n 1)))))\n", "(def main () (list (fact 25) (+ 9007199254740993 1) (/ -7 2) (mod -7 2) (/ 7 -2) (mod 7 -2)", " (vec-ref #(10 20 30) (- 3 2)) (at \"abc\" (+ 1 0)) (len \"héllo\") (+ 9007199254740993 1 -5)", " (int \"12abc\") (int 3.7) (fx+ 1152921504606846975 1) (fxshl 1 62)", " (if (= 9007199254740993 (+ 9007199254740992 1)) 1 0) (str (* 99999999999 99999999999))", " (int \" 5\") (int \"\\t5\") (int \"\\n5\") (int \" +5x\") (int \"- 5\") (int \"1e3\")", " (case 7 (1 \"one\") (2 \"two\") (t \"other\")) (case 2 (1 \"one\") (2 \"two\") (t \"other\"))))\n", "(def bad () (+ 1 1.5))\n", "(def idx ((i i64)) (vec-ref #(10 20 30) i))\n")
 	pres := xarParseLisp(src)
@@ -15329,7 +15985,7 @@ func xarStJsInts(td any) any {
 
 // Self-test verifying UTF-8 byte-string semantics for `len`/`at`/`byte`/`sub` under Python/Node and
 // confirming a `nil` `case` key never matches.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStBytesCase(td any) any {
 	src := alCat("(def main () (let ((s \"héllo\")) (list (len s) (at s 1) (byte s 1) (len (sub s 0 3)))))\n", "(def cs (x) (case x ((1 2) 1) (nil 0) (else 9)))\n", "(def cm (x) (case x (nil 0) (else 3)))\n")
 	return xarWithParsed("bytes-and-nil-case", forms, src, func() any {
@@ -15361,7 +16017,7 @@ func xarStBytesCase(td any) any {
 
 // Self-test verifying that `let`/`par-let` bindings never capture outer top-level or imported module
 // defs and deduplicate across all 4 targets.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStShadowing(td any) any {
 	src := alCat("(def g () 10)\n", "(def- h () 5)\n", "(def f () (par-let ((g 20) (y (+ (g) 1))) (+ g y)))\n", "(def f1 () (let ((x (h))) (let ((h 20)) (+ x h))))\n", "(def f2 (x) (let ((x 20) (y (+ x 1))) y))\n", "(def f3 (g) (+ g 1))\n", "(def f4 (par-let) (+ 1 (par-let ((x 2)) x)))\n", "(module ShMod\n", "  (export mg mf)\n", "  (def mg () 10)\n", "  (def mf () (par-let ((mg 20) (y (+ (mg) 1))) (+ mg y))))\n", "(import ShMod)\n", "(def mf-imp () (par-let ((mg 20) (y (+ (mg) 1))) (+ mg y)))\n")
 	return xarWithParsed("shadowing-dedup", forms, src, func() any {
@@ -15382,7 +16038,7 @@ func xarStShadowing(td any) any {
 
 // Self-test checking `->>` thread-last desugaring order in Python execution, hygienic `__th_1` temps
 // in JS/Rust, compact preservation, and bad-step rejection.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStThreadLast(td any) any {
 	src := alCat("(def inc (x) (+ x 1))\n", "(def g (a b) (+ a b))\n", "(def h (a b) (- a b))\n", "(def demo () (->> 5 inc (- 20) inc))\n", "(def ord () !io (->> (progn (print 1) 10) (g (progn (print 2) 5)) (h (progn (print 3) 100))))\n", "(print (demo))\n", "(print (ord))\n")
 	return xarWithParsed("thread-last-render", forms, src, func() any {
@@ -15478,7 +16134,7 @@ func xarRcCorpusPath() any {
 }
 
 // names defined by "def NAME(" lines of a python rendering
-func xarRcPyDefNames(py any, i any, n any, acc any) any {
+func xarRcPyDefNames(py string, i int64, n int64, acc XarStrList) XarStrList {
 	p := stringFind(py, "\ndef ", i)
 	if (p < 0) {
 		return reverse(acc)
@@ -15493,7 +16149,7 @@ func xarRcPyDefNames(py any, i any, n any, acc any) any {
 }
 
 // Return true when all rendered Python `def` names in a list are pairwise distinct.
-func xarRcDistinctP(names any, seen any) any {
+func xarRcDistinctP(names XarStrList, seen XarStrSet) bool {
 	if (names == nil) {
 		return true
 	} else if alHas(seen, alHead(names)) {
@@ -15552,8 +16208,8 @@ func xarStReaderParity(td any) any {
 
 // Fix round 3: `/` in binder names, user defs shadowing builtins/helpers, +-inf literals, non-UTF-8 string bytes.
 // Helper rendering an Alien snippet to Python, JS, and Rust for the round-3 regression checks.
-// !caps: (!io !try)
-func xarStRenderPy(src any) any {
+// !caps: !io
+func xarStRenderPy(src string) any {
 	pres := xarParseLisp(src)
 	if (alHead(pres) == nil) {
 		return alCons(nil, alTail(pres))
@@ -15581,7 +16237,7 @@ func xarStRunPy(td any, label any, py any, tail any, want any) any {
 
 // Self-test verifying `/` inside binder names, user defs shadowing builtins/helpers, `+-inf`
 // literals, and non-UTF-8 byte escaping across Py/JS/Rust.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStFix3(td any) any {
 	r1 := xarStRenderPy(alCat("(def a/b (x) (+ x 1))\n(def a_div_b (x) 100)\n", "(def main () (let ((c/d 5)) (list (a/b c/d) ((lambda (e/f) (+ e/f 1)) 2) (a_div_b 3))))\n"))
 	r2 := xarStRenderPy(alCat("(def sym (x) 42)\n(def len (x) 7)\n(def list (x) 8)\n(def max (a b) 9)\n(def cons (a b) 10)\n", "(def q () 'a)\n", "(def main () (+ (sym 1) (+ (len 2) (+ (max 1 2) (+ (list 3) (let ((head 3) (tail 4)) (+ head tail)))))))\n"))
@@ -15597,7 +16253,7 @@ func xarStFix3(td any) any {
 
 // Symbol `case` keys, a `t`/`else` default that is not the last clause, and the JS `int` helper on VT / FF / NUL.
 // The rendered code is executed under python3 / node and compared with what Alien itself returns.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStSymCase(td any) any {
 	src := alCat("(def c9 (x) (case x (t \"all\") (1 \"one\")))\n", "(def c8 (x) (case x (else \"all\") (1 \"one\")))\n", "(def c7 (x) (case x (1 \"one\") (else \"dflt\") (2 \"two\")))\n", "(def cs (x) (case x (a 1) (b 2) (else 3)))\n", "(def cl (x) (case x ((a b) 1) ((c) 2) (otherwise 4) (else 3)))\n", "(def main () (list (c9 1) (c9 5) (c8 1) (c7 1) (c7 2) (cs 'b) (cs 'z) (cl 'b) (cl 'c) (cl 'otherwise) (cl 'q) (cs 'a) (cl 'a)))\n", "(def ints () (list (int \"", bytesByte(11), "12\") (int \"", bytesByte(12), "12\") (int \"", bytesByte(0), "12\") ", "(int \"12", bytesByte(0), "5\") (int \" ", bytesByte(11), "-3\") (int \" \t-7x\") (int \"+5\") (int \"\")))\n")
 	want := "all,all,all,one,dflt,2,3,1,2,4,3,1,1"
@@ -15634,7 +16290,7 @@ func xarStSymCase(td any) any {
 }
 
 // Self-test verifying `;;` docblock preservation, escaping, indentation, `--annotate` interplay, and banner/header filtering across py/js/ts/rust.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStDocblocks(td any) any {
 	src := alCat(";;; FILE-HEADER-MUST-NOT-ATTACH\n", ";;; Second file header line\n", "\n", ";;; ========\n", ";; --------\n", ";; Core math module.\r\n", "(module doc.math\n", "  (export Box make-box Val ok-p add-safe)\n", "  ;; Tagged value ADT.\n", "  (data Val (Empty) (Num (v i64))) ;; TRAILING-MUST-NOT-ATTACH\n", "  (struct Box (x i64))\n", "\n", "  ;; Adds x and y; handles tricky chars: */ alert(1), \"\"\"triple\"\"\", 'q', \\bs, λ.\n", "  ;;\n", "  ;;   - preserves extra leading space\n", "  (def add-safe ((x i64) (y i64)) -> i64\n", "    (+ x y)))\n", "\n", "(import doc.math :as dm)\n", "\n", ";; Private helper after elided inline import.\n", "(def- helper-double ((n i64)) -> i64\n", "  (dm/add-safe n n))\n", "\n", ";;; ========\n", ";;; SECTION-BANNER-MUST-NOT-ATTACH\n", ";;; ========\n", "(def no-doc-after-divider ((n i64)) -> i64 n)\n", "\n", ";; Pipe-escaped function docblock.\n", "(def |pipe-fn| ((x i64)) -> i64 x)\n", "\n", ";; Macro docblock.\n", "(defmacro id-mac (x) x)\n")
 	return xarWithParsed("docblocks", forms, src, func() any {
@@ -15671,7 +16327,7 @@ func xarStGoCheckOne(td any, stem any, srcGo any) (any, any) {
 }
 
 // Self-test verifying the Go renderer across `go`/`golang` aliases, ADTs, generics, injective mangling, docblocks, actors, contracts, and `gofmt`.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStGo(td any) any {
 	normOk := (alEqual(xarNormLang("go"), "go") && alEqual(xarNormLang("golang"), "go") && alEqual(xarNormLang("GoLang"), "go"))
 	richSrc := alCat(";;; ============================================================================\n", ";;; Section 1: Should NOT attach as docblock\n", ";;; ============================================================================\n", "(def no-banner-doc ((x i64)) -> i64 x)\n\n", ";; Detached comment before blank line.\n\n", "(def detached-doc ((x i64)) -> i64 x)\n\n", ";; Core ADT module.\n", "(module adt.core\n", "  ;; Generic option sum type.\n", "  (data (Option a) (None) (Some (val a)))\n", "  (data (Result ok err) (Ok (val ok)) (Err (msg err)))\n", "  ;; Boxed value struct.\n", "  (struct (Box a) (val a))\n", "  ;; Unwraps positive option values.\n", "  ;; Falls back when None or non-positive.\n", "  (def unwrap-pos ((opt (Option i64)) (fb i64 (>= fb 0))) -> (i64 (>= result 0))\n", "    (decreases fb)\n", "    (match opt\n", "      (None fb)\n", "      ((Some v) :when (> v 0) v)\n", "      ((Some _) fb)))\n", "  ;; Pure macro inside module.\n", "  (defmacro when-ok (c &rest body)\n", "    `(if ,c (progn ,@body) nil)))\n\n", "(import adt.core :as adt)\n\n", ";; Injective mangling + Go keywords + literals + actors.\n", "(def foo-bar ((type i64) (func i64) (range i64) (select i64)) -> i64\n", "  (+ type func range select))\n", "(def foo_bar ((chan i64) (defer i64) (go i64) (map map)) -> any !actors\n", "  (let* ((big 1000000000000000000000000000000)\n", "         (inf 1e999)\n", "         (ninf -1e999)\n", "         (nan (f64/ (f64 0) (f64 0)))\n", "         (raw \"a\\nb\\t\\\"", bytesByte(255), bytesByte(128), "caf", bytesByte(195), bytesByte(169), "\")\n", "         (opt (adt/Some (adt/box-val (adt/make-box 42))))\n", "         (res (adt/unwrap-pos opt 0))\n", "         (fut (par-let ((a (force (future 10))) (b 20)) (+ a b)))\n", "         (rm (recv-match\n", "               ((or 'ping 'pong) 1)\n", "               ((:after 100) 0))))\n", "    (with-arena\n", "      (catch-return\n", "        (if (> res 0)\n", "          (return-val (list big inf ninf nan raw fut rm chan defer go (get map 'k)))\n", "          (foo-bar 1 2 3 4))))))\n", "(def punct-arg (|-|) (+ |-| 1))\n")
@@ -15695,7 +16351,7 @@ func xarStGo(td any) any {
 }
 
 // Self-test verifying the Erlang renderer across `-module`/`-export`, records, ADTs, shadowing, actors, injective mangling, docblocks, and `erlc`.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStErl(td any) any {
 	src := alCat(";;; ============================================================================\n", ";;; Section 1: Erlang self-test\n", ";;; ============================================================================\n", "\n", ";; Detached comment followed by blank line must NOT attach.\n", "\n", ";; Option ADT for testing tagged tuples.\n", "(data (Option a) (None) (Some (val a)))\n", ";; Point record.\n", "(defstruct pt x y)\n", ";; Helper with shadowed let* bindings.\n", "(def- helper-inc ((x i64))\n", "  (let* ((x (fx+ x 1))\n", "         (y (fx* x 2))\n", "         (x (fx+ y 3)))\n", "    x))\n", ";; Actor demo with spawn, send, recv-match, and timeout.\n", "(def actor-demo ((opt (Option i64))) !actors\n", "  (let* ((me (self))\n", "         (_p (spawn helper-inc (list 5)))\n", "         (_s (send me (Some 42)))\n", "         (v (match opt\n", "              (None 0)\n", "              ((Some n) :when (> n 0) n)\n", "              ((Some _) 0)))\n", "         (r (recv-match\n", "              ((Some m) :when (> m 0) m)\n", "              ((:after 100) nil))))\n", "    (if (and r (> v 0))\n", "      (+ r v 1000000000000000000000000000000)\n", "      (list (f64 \"nan\") (f64 \"inf\") (f64 \"-inf\") #(1 2) (map 'k 1)))))\n", "(def foo-bar (x) x)\n", "(def foo_bar (x) (+ x 1))\n", "(def case (after) (if after 1 2))\n", "(def guard-truthy (v) (match v (x :when x 1) (x :when (and x (> x 0)) 2) (_ 0)))\n", "(def under-arg (__) (+ __ 1))\n")
 	pres := xarParseLisp(src)
@@ -15725,8 +16381,84 @@ func xarStErl(td any) any {
 	}
 }
 
+// Verify that both AST-level and source-preserving compact renderers keep `map-get-or` un-renamed when `get-or` is shadowed.
+func xarStCompactShadowKeptP(src string) bool {
+	pres := xarParseLisp(src)
+	if (alHead(pres) == nil) {
+		return nil
+	} else {
+		forms := alTail(pres)
+		cmp, _a, _b, _c, _d := xarRenderCompact(forms, "", nil)
+		cs, _e, _f, _g, _h := xarRenderCompactSrc(src, forms, nil)
+		return alAnd(xarStrContainsP(cmp, "(map-get-or m"), func() any { return xarStrContainsP(cs, "(map-get-or m") })
+	}
+}
+
+// Self-test verifying parameterized containers (`pvec`/`!vec`/`!map`/`pair`), `@unique` annotations,
+// container/index guards for `map-get-or`/`get-or`/`vec-get-or`/`pvec-get-or`/`list-head-or`/`try-parse-lisp`,
+// and compact shadow protection across all 7 targets (py, js, ts, rust, go, erl, compact).
+// !caps: (!io !fs !exec)
+func xarStContainersAndHelpers(td any) any {
+	src := alCat("(struct Bag (pv (pvec i64)) (uv (!vec str)) (um (!map str i64)) (pr (pair str i64)) (nested (pvec (vec i64))))\n", "(def lookup ((m (!map str i64)) (v (!vec i64)) (p (pvec i64)) (xs (list i64))) -> (pair str i64)\n", "  (let* (((u (!vec i64)) v)\n", "         (a (map-get-or m \"a\" 99))\n", "         (b (get-or m \"nilk\" 99))\n", "         (c (map-get-or m \"missing\" 7))\n", "         (d (vec-get-or u -1 -1))\n", "         (e (vec-get-or u 9 -5))\n", "         (f (pvec-get-or p 0 -2))\n", "         (g (pvec-get-or p -9 -3))\n", "         (h (list-head-or xs 11))\n", "         (k (list-head-or nil 13)))\n", "    (list a b c d e f g h k)))\n", "(def parse-demo ((s str)) (try-parse-lisp s))\n", "(def run-demo ()\n", "  (lookup (map \"a\" 1 \"nilk\" nil) #(10 20) #(30 40) '(5 6)))\n")
+	pres := xarParseLisp(src)
+	if (alHead(pres) == nil) {
+		return xarStReport("containers-and-helpers", nil, alTail(pres))
+	} else {
+		forms := alTail(pres)
+		py, _a1, _b1, _c1, _d1 := xarRenderProgram(forms, "py", nil)
+		js, _a2, _b2, _c2, _d2 := xarRenderProgram(forms, "js", nil)
+		ts, _a3, _b3, _c3, _d3 := xarRenderProgram(forms, "ts", nil)
+		rs, _a4, _b4, _c4, _d4 := xarRenderProgram(forms, "rust", nil)
+		goOut, _a5, _b5, _c5, _d5 := xarRenderProgram(forms, "go", nil)
+		erlOut, _a6, _b6, _c6, _d6 := xarRenderProgram(forms, "erl", nil)
+		cmp, _a7, _b7, _c7, _d7 := xarRenderCompact(forms, "", nil)
+		gp := xarPathJoin(td, "ct_helpers.go")
+		ep := xarPathJoin(td, "alien_mod.erl")
+		writeFile(gp, goOut)
+		writeFile(ep, erlOut)
+		goFmtOk, goFmtErr := xarValidateGo(gp)
+		erlcOk, erlcErr := xarValidateErl(ep, td)
+		xarSafeUnlink(gp)
+		xarSafeUnlink(ep)
+		xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"))
+		pyb := xarWhichCached("python3", td)
+		nodeb := xarWhichCached("node", td)
+		pyWant := "1,None,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok"
+		jsWant := "1,null,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok"
+		pyDrv := alCat(py, "\ndef _chk(fn):\n", "    try:\n", "        fn()\n", "        return 'bad'\n", "    except TypeError:\n", "        return 'ok'\n", "print(\",\".join(map(str, run_demo()))", " + '|' + _chk(lambda: al_vec_get_or([10,20], 5.5, -1))", " + '|' + _chk(lambda: al_vec_get_or([10,20], True, -1))", " + '|' + _chk(lambda: al_vec_get_or('hello', 0, -1))", " + '|' + _chk(lambda: al_map_get_or([0, 20], 0, 99))", " + '|' + _chk(lambda: al_list_head_or('abc', -1))", " + '|' + _chk(lambda: al_list_head_or(42, -1)))\n")
+		jsDrv := alCat(js, "\nfunction _chk(fn) { try { fn(); return 'bad'; } catch (e) { return e instanceof TypeError ? 'ok' : 'bad:' + e; } }\n", "console.log(runDemo().map(String).join(',')", " + '|' + _chk(() => al_vec_get_or([10n, 20n], 5.5, -1n))", " + '|' + _chk(() => al_vec_get_or([10n, 20n], true, -1n))", " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))", " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))", " + '|' + _chk(() => al_list_head_or('abc', -1n))", " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n")
+		pr := func() any {
+	if alEqual(pyb, "") {
+		xarSkip("python3", "containers-and-helpers python", alCat(td, "/x"))
+		return []any{0, pyWant, ""}
+	} else {
+		return sysExec([]any{pyb, "-"}, pyDrv)
+	}
+}()
+		jr := func() any {
+	if alEqual(nodeb, "") {
+		xarSkip("node", "containers-and-helpers node", alCat(td, "/x"))
+		return []any{0, jsWant, ""}
+	} else {
+		return sysExec([]any{nodeb, "-"}, jsDrv)
+	}
+}()
+		pyOk := alAnd((alHead(pr) == 0), func() any { return alAnd(alEqual(xarTrim(alHead(alTail(pr))), pyWant), func() any { return xarHasAll(py, "pv: list[int]", "uv: list[str]", "um: dict[str, int]", "pr: tuple[str, int]", "u: list[int] = v  # !unique", "try_parse_lisp(s)") }) })
+		jsOk := alAnd((alHead(jr) == 0), func() any { return alAnd(alEqual(xarTrim(alHead(alTail(jr))), jsWant), func() any { return xarStrContainsP(js, "tryParseLisp(s)") }) })
+		tsOk := xarHasAll(ts, "pv: readonly bigint[]", "uv: readonly string[]", "um: ReadonlyMap<string, bigint>", "pr: [string, bigint]", "nested: readonly (readonly bigint[])[]", "const u: readonly bigint[] = v; // !unique", "al_map_get_or", "al_vec_get_or", "al_list_head_or")
+		rsOk := xarHasAll(rs, "pv: Vec<i64>", "uv: Vec<String>", "um: HashMap<String, i64>", "pr: (String, i64)", "let u: Vec<i64> = v; // !unique", "try_parse_lisp(s)")
+		goOk := alAnd(goFmtOk, func() any { return xarHasAll(goOut, "Pv []int64", "Uv []string", "Um map[string]int64", "Nested [][]int64", "alMapGetOr(", "alVecGetOr(", "alListHeadOr(", "tryParseLisp(s)") })
+		erlOk := alAnd(erlcOk, func() any { return xarHasAll(erlOut, "list(integer())", "#{string() => integer()}", "al_map_get_or(", "al_vec_get_or(", "al_list_head_or(", "al_try_parse_lisp(S)") })
+		cmpRe := xarParseLisp(cmp)
+		shOk := alAnd(xarStCompactShadowKeptP("(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n"), func() any { return alAnd(xarStCompactShadowKeptP("(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n"), func() any { return alAnd(xarStCompactShadowKeptP("(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n"), func() any { return xarStCompactShadowKeptP("(import ext :only (get-or))\n(def f (m) (map-get-or m \"a\" 1))\n") }) }) })
+		cmpOk := alAnd((!(alHead(cmpRe) == nil)), func() any { return alAnd(xarHasAll(cmp, "(pvec i64)", "(!vec i64)", "(!map str i64)", "(get-or m", "(vec-get-or u", "(pvec-get-or p", "(list-head-or xs", "(try-parse-lisp s)"), func() any { return shOk }) })
+		ok := alAnd(pyOk, func() any { return alAnd(jsOk, func() any { return alAnd(tsOk, func() any { return alAnd(rsOk, func() any { return alAnd(goOk, func() any { return alAnd(erlOk, func() any { return cmpOk }) }) }) }) }) })
+		return xarStReport("containers-and-helpers", ok, func() any { if alTruthy(ok) { return "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok" }; return alCat("py=", alStr(pyOk), ":", xarTrim(alHead(alTail(pr))), " ", xarTrim(nth(2, pr)), " js=", alStr(jsOk), ":", xarTrim(alHead(alTail(jr))), " ", xarTrim(nth(2, jr)), " ts=", alStr(tsOk), " rs=", alStr(rsOk), " go=", alStr(goOk), ":", goFmtErr, " erl=", alStr(erlOk), ":", erlcErr, " cmp=", alStr(cmpOk), " sh=", alStr(shOk)) }())
+	}
+}
+
 // R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStR410Match(td any) any {
 	src := alCat("(data E (A (x i64) (y i64)) (B (y i64) (x i64)))\n", "(def f ((e E)) -> i64 (match e ((or (A x y) (B y x)) (- x y))))\n", "(def fg ((e E)) -> i64 (match e ((or (A x y) (B y x)) :when (> x y) (- x y)) (_ 0)))\n", "(def fexpr ((e E)) -> i64 (+ 1 (match e ((or (A x y) (B y x)) (- x y)))))\n", "(def g (xs) (match xs ((cons a (cons b rest)) (list a b rest)) ((cons a nil) (list a)) (nil 'empty) (_ 'other)))\n", "(def g2 (xs) (match xs ((cons a (list b c)) (list a b c)) (_ 'nope)))\n")
 	pres := xarParseLisp(src)
@@ -15771,7 +16503,7 @@ func xarStR410Match(td any) any {
 }
 
 // R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStR411Sem(td any) any {
 	src := alCat("(def f ()\n", "  (list (eq t 1) (equal 1 1.0)\n", "        (null (= 1 2)) (eq (= 1 2) nil) (eq (= 1 2) 0)\n", "        (/ 5.0 2.0) (/ -5.0 2.0) (/ -7 2)\n", "        (fxshl 1 64) (fxshl 1 -1) (fxshr -8 64) (fxshr 8 -1)\n", "        (+ (+) 1) (* (*) 5)\n", "        (not t) (not nil)\n", "        (int \"12abc\") (int \"abc\") (int -3.7)\n", "        (equal (list 1 2) (list 1.0 2.0)) (equal (list (= 1 2)) (list nil))\n", "        (case (= 1 2) ((nil) 1) (0 3) (else 9))\n", "        (case (= 1 1) (1 10) (else 20))\n", "        (case 1.0 (1 10) (else 30))))\n", "(def cstmt (x) (case x ((nil) 1) (0 3) (1 10) (else 9)))\n")
 	pres := xarParseLisp(src)
@@ -15814,7 +16546,7 @@ func xarStR411Sem(td any) any {
 
 // Rev-FixR5R4Tools H5, M1, M3, M4, L1, L2: live Python + Node parity for numeric match patterns,
 // dict-key al_equal, shadowed-builtin expr-mode :when guards, IEEE 754 f64 div-by-zero, *rest -> None, and strict `=`.
-// !caps: (!io !fs !exec !try)
+// !caps: (!io !fs !exec)
 func xarStRevParity(td any) any {
 	src := alCat("(data E (A (x any) (y any)) (B (y any) (x any)))\n", "(def mnum (x) (match x (1 'one) (0 'zero) (1.0 'fone) ('1 'qone) (_ 'other)))\n", "(def mcons (xs)\n", "  (match xs\n", "    ((cons a (cons b rest)) :when (null rest) (list 'two a b))\n", "    ((cons a (cons b rest)) (list a b rest))\n", "    (nil 'empty)\n", "    (_ 'other)))\n", "(def mcons-tail (xs) (match xs ((cons a rest) (list a (null rest) rest)) (_ 'other)))\n", "(def mguard-shadow (e)\n", "  (+ 10 (match e\n", "          ((or (A not _) (B _ not)) :when (not 1) 5)\n", "          (_ 0))))\n", "(def sem-extra ()\n", "  (list\n", "    (mnum t) (mnum 1.0) (mnum 1) (mnum nil) (mnum 0)\n", "    (equal (map 1 10) (map t 10))\n", "    (equal (map 1 10) (map 1.0 10))\n", "    (equal (map 1 10) (map 1 10))\n", "    (mguard-shadow (A (lambda (z) 0) 99))\n", "    (mguard-shadow (B 99 (lambda (z) 0)))\n", "    (mguard-shadow (A (lambda (z) nil) 99))\n", "    (= 1 1.0) (= t 1) (= 1 1) (= 1.5 1.5)\n", "    (if (= 1 1.0) 1 0) (if (= t 1) 1 0)\n", "    (/ 1.0 0.0) (/ -1.0 0.0) (/ 1.0 -0.0) (/ -1.0 -0.0) (f64= (/ 0.0 0.0) (/ 0.0 0.0))))\n")
 	pres := xarParseLisp(src)
@@ -15855,7 +16587,7 @@ func xarStRevParity(td any) any {
 }
 
 // Sol-5: compact mode must track quasiquote/unquote nesting depth and decode pipe-escaped binders like |cat|.
-// !caps: (!io !try)
+// !caps: !io
 func xarStSol5Compact() any {
 	src := alCat("(def q () `(defun foo () (string-append \"a\" \"b\")))\n", "(def q2 (x) `(defun foo () ,(string-append x \"b\") `(inner ,(string-append \"c\" \"d\") ,,(string-append x \"e\"))))\n", "(def q3 () (quasiquote (defun bar () (string-append \"x\" \"y\"))))\n", "(def s (|cat|) (string-append \"a\" \"b\"))\n", "(def s2 () (let ((|\\c\\aT| (lambda (a b) 77))) (string-append \"a\" \"b\")))\n", "(def s3 () (let ((|CAT| (lambda (a b) 77))) (string-append \"a\" \"b\")))\n", "(def ok-act () (string-append \"a\" \"b\"))\n")
 	return xarWithParsed("sol-5-compact-qq-bar", forms, src, func() any {
@@ -15868,6 +16600,127 @@ func xarStSol5Compact() any {
 }())
 }
 
+// Regression helper for Wave 2 adversarial findings (H1-H3, M4-M8): nested-module Erlang types,
+// colliding type params with Python `compile()`, `_`/arity-mismatch/built-in Erlang types, `!a` unique params, multiline `(fn () R)`, and Rust `Box<dyn Fn>`.
+// !caps: (!io !fs !exec)
+func xarStWave2EdgeChecks(td any) (any, any) {
+	src := alCat("(struct (ColBox a-b a_b) (x a-b) (y a_b))\n", "(type (ColAlias a-b a_b) (pair a-b a_b))\n", "(def (collide a-b a_b) ((x a-b) (y a_b)) -> (pair a-b a_b) (cons x y))\n", "(def (take-uniq a) ((x !a)) -> !a x)\n", "(def higher ((f (fn ((fn (i64) i64)) i64))) -> i64 (f (lambda (n) n)))\n", "(type LongThunk (fn () (map str (map str (map str (map str (pair i64 str)))))))\n", "(module Outer (module Inner (type DeepAlias i64)))\n", "(type (UnderTp _) i64)\n", "(type (UnderUse _) _)\n", "(type (ExtraList a b) (list a b))\n", "(type (ExtraPair a b c) (pair a b c))\n", "(type (ExtraStruct a b) (struct a b))\n", "(type (BadHead a) ((i64 a) i64))\n", "(type (ImpFn a b) (fn (a . b) i64))\n", "(module ValOnly (export foo) (def foo ((x i64)) -> i64 x))\n", "(import ValOnly)\n", "(type foo i64)\n", "(type bar foo)\n", "(type node i64)\n", "(type (list a) a)\n")
+	pres := xarParseLisp(src)
+	if (alHead(pres) == nil) {
+		return nil, alTail(pres)
+	} else {
+		forms := alTail(pres)
+		py, _a1, _b1, _c1, _d1 := xarRenderProgramSrc(src, forms, "py", nil)
+		js, _a2, _b2, _c2, _d2 := xarRenderProgramSrc(src, forms, "js", nil)
+		ts, _a3, _b3, _c3, _d3 := xarRenderProgramSrc(src, forms, "ts", nil)
+		rs, _a4, _b4, _c4, _d4 := xarRenderProgramSrc(src, forms, "rust", nil)
+		goOut, _a5, _b5, _c5, _d5 := xarRenderGoProgramSrc(src, forms, nil)
+		erlOut, _a6, _b6, _c6, _d6 := xarRenderProgramSrc(src, forms, "erl", nil)
+		cmpAst, _a7, _b7, _c7, _d7 := xarRenderCompact(forms, "", map[any]any{})
+		pyp := xarPathJoin(td, "w2_edge.py")
+		jsp := xarPathJoin(td, "w2_edge.js")
+		gp := xarPathJoin(td, "w2_edge.go")
+		ep := xarPathJoin(td, "alien_mod.erl")
+		writeFile(pyp, py)
+		writeFile(jsp, js)
+		writeFile(gp, goOut)
+		writeFile(ep, erlOut)
+		jsOk, jsErr := xarValidateJs(jsp)
+		goOk, goErr := xarValidateGo(gp)
+		erlcOk, erlcErr := xarValidateErl(ep, td)
+		pyb := xarWhichCached("python3", td)
+		pycRes := func() any {
+	if alEqual(pyb, "") {
+		xarSkip("python3", "wave2-edge python compile", alCat(td, "/x"))
+		return []any{0, "", ""}
+	} else {
+		return sysExec([]any{pyb, "-c", "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')", pyp}, "")
+	}
+}()
+		pyOk := (alHead(pycRes) == 0)
+		pyErr := nth(2, pycRes)
+		xarSafeUnlink(pyp)
+		xarSafeUnlink(jsp)
+		xarSafeUnlink(gp)
+		xarSafeUnlink(ep)
+		xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"))
+		h2Ok := alAnd(xarHasAll(py, "AB = TypeVar(\"AB\")", "AB2 = TypeVar(\"AB2\")", "class ColBox(Generic[AB, AB2]):", "type ColAlias[AB, AB2] = tuple[AB, AB2]", "def collide[AB, AB2](x: AB, y: AB2) -> tuple[AB, AB2]:"), func() any { return alAnd(xarHasAll(ts, "export type ColAlias<AB, AB2> = [AB, AB2];", "export function collide<AB, AB2>(x: AB, y: AB2): [AB, AB2]"), func() any { return alAnd(xarHasAll(rs, "pub type ColAlias<AB, AB2> = (AB, AB2);", "pub fn collide<AB, AB2>(x: AB, y: AB2) -> (AB, AB2)"), func() any { return xarHasAll(goOut, "type ColAlias[AB any, AB2 any] = struct{ Head AB; Tail AB2 }", "func collide[AB any, AB2 any](x AB, y AB2) struct{ Head AB; Tail AB2 }") }) }) })
+		m4Ok := alAnd(xarStrContainsP(py, "def take_uniq[A](x: A) -> A:"), func() any { return alAnd(xarStrContainsP(js, "@template A @param {A} x @unique x: !a, -> !a @returns {A}"), func() any { return alAnd(xarStrContainsP(ts, "export function takeUniq<A>(x: A): A"), func() any { return alAnd(xarStrContainsP(rs, "pub fn take_uniq<A>(x: A) -> A"), func() any { return alAnd(xarStrContainsP(goOut, "func takeUniq[A any](x A) A"), func() any { return xarStrContainsP(erlOut, "-spec take_uniq(A) -> A.") }) }) }) }) })
+		m6Ok := alAnd(xarStrContainsP(cmpAst, "(fn ()"), func() any { return (!(alTruthy(xarStrContainsP(cmpAst, "(fn nil")))) })
+		m8Ok := xarStrContainsP(rs, "pub fn higher(f: impl Fn(Box<dyn Fn(i64) -> i64>) -> i64) -> i64")
+		erlOk := alAnd(erlcOk, func() any { return alAnd((!(alTruthy(xarStrContainsP(erlcErr, "local redefinition of built-in type")))), func() any { return alAnd(xarHasAll(erlOut, "inner__deepalias/0", "-type inner__deepalias() :: integer().", "-type undertp(_V) :: integer().", "-type underuse(_V) :: _V.", "-type extralist(A, _B) :: list(A).", "-type extrapair(A, B, _C) :: {A, B}.", "-type extrastruct(_A, _B) :: any().", "-type badhead(_A) :: any().", "-type impfn(_A, _B) :: fun(() -> integer()).", "-type foo() :: integer().", "-type bar() :: foo().", "%% -type node() :: integer().", "%% -type list(A) :: A."), func() any { return ((!(alTruthy(xarStrContainsP(erlOut, "valonly__foo()")))) && (!(alTruthy(xarStrContainsP(erlOut, "node/0")))) && (!(alTruthy(xarStrContainsP(erlOut, "list/1"))))) }) }) })
+		ok := alAnd(pyOk, func() any { return alAnd(jsOk, func() any { return alAnd(goOk, func() any { return alAnd(erlOk, func() any { return alAnd(h2Ok, func() any { return alAnd(m4Ok, func() any { return alAnd(m6Ok, func() any { return m8Ok }) }) }) }) }) }) })
+		return ok, func() any { if alTruthy(ok) { return "" }; return alCat("edge[py=", xarOkstr(pyOk, pyErr), " js=", xarOkstr(jsOk, jsErr), " go=", xarOkstr(goOk, goErr), " erlc=", xarOkstr(erlcOk, erlcErr), " h2=", func() any { if alTruthy(h2Ok) { return "t" }; return "nil" }(), " m4=", func() any { if alTruthy(m4Ok) { return "t" }; return "nil" }(), " m6=", func() any { if alTruthy(m6Ok) { return "t" }; return "nil" }(), " m8=", func() any { if alTruthy(m8Ok) { return "t" }; return "nil" }(), " erl=", func() any { if alTruthy(erlOk) { return "t" }; return "nil" }(), "]") }()
+	}
+}
+
+// Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
+// and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
+// !caps: (!io !fs !exec)
+func xarStWave2Typing(td any) any {
+	src := alCat(";; Integer score alias.\n", "(type Score i64)\n", ";; String-to-i64 environment map.\n", "(type Env (map str i64))\n", "(type (Table v) (map str v))\n", "(type Thunk (fn () i64))\n", "(type (Mapper a b) (fn ((list a) (fn (a) b)) (list b)))\n", "(type (Phantom v) i64)\n", ";; Swap the two elements of a pair.\n", "(def (swap a b) ((p (pair a b))) -> (pair b a)\n", "  (cons (cdr p) (car p)))\n", "(def- (id t) ((x t)) -> t\n", "  (let (((y t) x)) y))\n", "(defun (apply-fn a b) ((f (fn (a) b)) (x a)) -> b\n", "  (f x))\n", "(defun-local (const-fn a b) ((x a) (y b)) -> a\n", "  x)\n", "(def run-thunk ((f (fn () i64))) -> Score\n", "  (f))\n", "(def combine2 ((f (fn (i64 str) bool)) (n i64) (s str)) -> bool\n", "  (f n s))\n", "(def (map-head a b) ((xs (list a)) (f (fn (a) b))) -> (list b)\n", "  (list (f (car xs))))\n", "(def lookup-score ((e Env) (k str)) -> Score\n", "  (map-get-or e k 0))\n", "(def pvec-erl-ops ((p (pvec i64))) -> i64\n", "  (if (pvecp p) (+ (pvec-len p) (pvec-ref p 0)) 0))\n", "(module PolyMod\n", "  (export mswap mid BoxTable)\n", "  (type (BoxTable v) (map str v))\n", "  ;; Module-scoped generic swap.\n", "  (def (mswap a b) ((p (pair a b))) -> (pair b a)\n", "    (cons (cdr p) (car p)))\n", "  (def (mid a) ((x a)) -> a x))\n", "(def use-mod ()\n", "  (list (apply-fn (lambda (n) (+ n 1)) 41)\n", "        (const-fn 7 \"ok\")\n", "        (run-thunk (lambda () 99))\n", "        (id 5)\n", "        (PolyMod/mid 20)))\n")
+	pres := xarParseLisp(src)
+	if (alHead(pres) == nil) {
+		return xarStReport("wave2-typing-all-langs", nil, alTail(pres))
+	} else {
+		forms := alTail(pres)
+		py, _a1, _b1, _c1, _d1 := xarRenderProgramSrc(src, forms, "py", nil)
+		js, _a2, _b2, _c2, _d2 := xarRenderProgramSrc(src, forms, "js", nil)
+		ts, _a3, _b3, _c3, _d3 := xarRenderProgramSrc(src, forms, "ts", nil)
+		rs, _a4, _b4, _c4, _d4 := xarRenderProgramSrc(src, forms, "rust", nil)
+		goOut, _a5, _b5, _c5, _d5 := xarRenderGoProgramSrc(src, forms, nil)
+		erlOut, _a6, _b6, _c6, _d6 := xarRenderProgramSrc(src, forms, "erl", nil)
+		cmpSrc, _a7, _b7, _c7, _d7 := xarRenderCompactSrc(src, forms, map[any]any{})
+		cmpAst, _a8, _b8, _c8, _d8 := xarRenderCompact(forms, "", map[any]any{})
+		return xarWithPyJsCheck(td, "w2ty", py, js, pySynOk, pySynErr, jsSynOk, jsSynErr, func() any {
+	gp := xarPathJoin(td, "w2_typing.go")
+	ep := xarPathJoin(td, "alien_mod.erl")
+	writeFile(gp, goOut)
+	writeFile(ep, erlOut)
+	goFmtOk, goFmtErr := xarValidateGo(gp)
+	erlcOk, erlcErr := xarValidateErl(ep, td)
+	xarSafeUnlink(gp)
+	xarSafeUnlink(ep)
+	xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"))
+	pyb := xarWhichCached("python3", td)
+	nodeb := xarWhichCached("node", td)
+	pyWant := "[42, 7, 99, 5, 20]"
+	jsWant := "42,7,99,5,20"
+	pr := func() any {
+	if alEqual(pyb, "") {
+		xarSkip("python3", "wave2-typing python", alCat(td, "/x"))
+		return []any{0, pyWant, ""}
+	} else {
+		return sysExec([]any{pyb, "-"}, alCat(py, "\nprint(use_mod())\n"))
+	}
+}()
+	jr := func() any {
+	if alEqual(nodeb, "") {
+		xarSkip("node", "wave2-typing node", alCat(td, "/x"))
+		return []any{0, jsWant, ""}
+	} else {
+		return sysExec([]any{nodeb, "-"}, alCat(js, "\nconsole.log(useMod().map(String).join(','));\n"))
+	}
+}()
+	pyRun := ((alHead(pr) == 0) && alEqual(xarTrim(alHead(alTail(pr))), pyWant))
+	jsRun := ((alHead(jr) == 0) && alEqual(xarTrim(alHead(alTail(jr))), jsWant))
+	pyChk := xarHasAll(py, "# Integer score alias.\ntype Score = int", "# String-to-i64 environment map.\ntype Env = dict[str, int]", "type Table[V] = dict[str, V]", "type Thunk = Callable[[], int]", "type Mapper[A, B] = Callable[[list[A], Callable[[A], B]], list[B]]", "# Swap the two elements of a pair.\ndef swap[A, B](p: tuple[A, B]) -> tuple[B, A]:", "def id[T](x: T) -> T:", "y: T = x", "def apply_fn[A, B](f: Callable[[A], B], x: A) -> B:", "def run_thunk(f: Callable[[], int]) -> Score:", "def combine2(f: Callable[[int, str], bool], n: int, s: str) -> bool:", "type Polymod__BoxTable[V] = dict[str, V]", "def polymod__mswap[A, B](p: tuple[A, B]) -> tuple[B, A]:", "polymod__mid(")
+	jsChk := xarHasAll(js, "/** @typedef {bigint} Score */", "/** @typedef {ReadonlyMap<string, bigint>} Env */", "/** @template V @typedef {ReadonlyMap<string, V>} Table */", "/** @template A, B @param {[A, B]} p @returns {[B, A]} */\nfunction swap(p)", "/** @template T @param {T} x @returns {T} */\nfunction id(x)", "/** @template V @typedef {ReadonlyMap<string, V>} Polymod__BoxTable */", "/** @template A, B @param {[A, B]} p @returns {[B, A]} */\nfunction polymod__mswap(p)")
+	tsChk := xarHasAll(ts, "export type Score = bigint;", "export type Env = ReadonlyMap<string, bigint>;", "export type Table<V> = ReadonlyMap<string, V>;", "export type Thunk = (() => bigint);", "export type Mapper<A, B> = ((a0: readonly A[], a1: ((a0: A) => B)) => readonly B[]);", "export function swap<A, B>(p: [A, B]): [B, A]", "function id<T>(x: T): T", "const y: T = x;", "export function runThunk(f: (() => bigint)): Score", "export function combine2(f: ((a0: bigint, a1: string) => boolean), n: bigint, s: string): boolean", "export namespace polymod", "export type BoxTable<V> = ReadonlyMap<string, V>;", "export function mswap<A, B>(p: [A, B]): [B, A]")
+	rsChk := xarHasAll(rs, "pub type Score = i64;", "pub type Env = HashMap<String, i64>;", "pub type Table<V> = HashMap<String, V>;", "pub type Thunk = Box<dyn Fn() -> i64>;", "pub type Mapper<A, B> = Box<dyn Fn(Vec<A>, Box<dyn Fn(A) -> B>) -> Vec<B>>;", "pub fn swap<A, B>(p: (A, B)) -> (B, A)", "fn id<T>(x: T) -> T", "let y: T = x;", "pub fn run_thunk(f: impl Fn() -> i64) -> Score", "pub fn combine2(f: impl Fn(i64, String) -> bool, n: i64, s: String) -> bool", "pub mod polymod", "pub type BoxTable<V> = HashMap<String, V>;", "pub fn mswap<A, B>(p: (A, B)) -> (B, A)")
+	goChk := xarHasAll(goOut, "type Score = int64", "type Env = map[string]int64", "type Table[V any] = map[string]V", "type Thunk = func() int64", "type Mapper[A any, B any] = func([]A, func(A) B) []B", "func swap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A }", "func id[T any](x T) T", "func runThunk(f func() int64) Score", "func combine2(f func(int64, string) bool, n int64, s string) bool", "type Polymod__BoxTable[V any] = map[string]V", "func polymod__mswap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A }")
+	erlChk := xarHasAll(erlOut, "-export_type([score/0, env/0, table/1, thunk/0, mapper/2, phantom/1, polymod__boxtable/1]).", "-type score() :: integer().", "-type env() :: #{string() => integer()}.", "-type table(V) :: #{string() => V}.", "-type thunk() :: fun(() -> integer()).", "-type mapper(A, B) :: fun((list(A), fun((A) -> B)) -> list(B)).", "-type phantom(_V) :: integer().", "-type polymod__boxtable(V) :: #{string() => V}.", "-spec swap({A, B}) -> {B, A}.", "-spec id(T) -> T.", "-spec run_thunk(fun(() -> integer())) -> score().", "-spec combine2(fun((integer(), string()) -> boolean()), integer(), string()) -> boolean().", "polymod__mswap/1", "-spec polymod__mswap({A, B}) -> {B, A}.", "al_vecp(P)", "al_len(P)", "al_at(P, 0)")
+	cmpSrcOk := alAnd((!(alHead(xarParseLisp(cmpSrc)) == nil)), func() any { return alAnd(xarHasAll(cmpSrc, "(type Score i64)", "(type Env (map str i64))", "(type (Table v) (map str v))", "(type Thunk (fn () i64))", "(def (swap a b) ((p (pair a b))) -> (pair b a)", "(def- (id t) ((x t)) -> t", "(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b", "(def- (const-fn a b) ((x a) (y b)) -> a"), func() any { return ((!(alTruthy(xarStrContainsP(cmpSrc, "(defun ")))) && (!(alTruthy(xarStrContainsP(cmpSrc, "(defun-local "))))) }) })
+	cmpAstOk := alAnd((!(alHead(xarParseLisp(cmpAst)) == nil)), func() any { return alAnd(xarHasAll(cmpAst, "(type score i64)", "(type env (map str i64))", "(type (table v) (map str v))", "(type thunk (fn () i64))", "(def (swap a b)", "(def- (id t)", "(def (apply-fn a b)", "(def- (const-fn a b)"), func() any { return ((!(alTruthy(xarStrContainsP(cmpAst, "(fn nil ")))) && (!(alTruthy(xarStrContainsP(cmpAst, "(defun ")))) && (!(alTruthy(xarStrContainsP(cmpAst, "(defun-local "))))) }) })
+	ok := alAnd(pySynOk, func() any { return alAnd(jsSynOk, func() any { return alAnd(goFmtOk, func() any { return alAnd(erlcOk, func() any { return alAnd(pyRun, func() any { return alAnd(jsRun, func() any { return alAnd(pyChk, func() any { return alAnd(jsChk, func() any { return alAnd(tsChk, func() any { return alAnd(rsChk, func() any { return alAnd(goChk, func() any { return alAnd(erlChk, func() any { return alAnd(cmpSrcOk, func() any { return cmpAstOk }) }) }) }) }) }) }) }) }) }) }) }) })
+	edgeOk, edgeErr := xarStWave2EdgeChecks(td)
+	allOk := alAnd(ok, func() any { return edgeOk })
+	return xarStReport("wave2-typing-all-langs", allOk, func() any { if alTruthy(allOk) { return "fn type params, type aliases (concrete/generic/module/phantom/nested/edge), (fn () R)/(fn (A B) R) across py/js/ts/rust/go/erl/compact + python3/node/gofmt/erlc ok" }; return alCat("py_syn=", xarOkstr(pySynOk, pySynErr), " js_syn=", xarOkstr(jsSynOk, jsSynErr), " gofmt=", xarOkstr(goFmtOk, goFmtErr), " erlc=", xarOkstr(erlcOk, erlcErr), " py_run=", func() any { if alTruthy(pyRun) { return "t" }; return alCat("nil:", xarTrim(alHead(alTail(pr))), "|", xarTrim(nth(2, pr))) }(), " js_run=", func() any { if alTruthy(jsRun) { return "t" }; return alCat("nil:", xarTrim(alHead(alTail(jr))), "|", xarTrim(nth(2, jr))) }(), " py=", func() any { if alTruthy(pyChk) { return "t" }; return "nil" }(), " js=", func() any { if alTruthy(jsChk) { return "t" }; return "nil" }(), " ts=", func() any { if alTruthy(tsChk) { return "t" }; return "nil" }(), " rs=", func() any { if alTruthy(rsChk) { return "t" }; return "nil" }(), " go=", func() any { if alTruthy(goChk) { return "t" }; return "nil" }(), " erl=", func() any { if alTruthy(erlChk) { return "t" }; return "nil" }(), " cmp_src=", func() any { if alTruthy(cmpSrcOk) { return "t" }; return "nil" }(), " cmp_ast=", func() any { if alTruthy(cmpAstOk) { return "t" }; return "nil" }(), " ", edgeErr) }())
+}())
+	}
+}
+
+// Dispatch one numbered self-test case (1..29) in an isolated temp directory for `--st-case` worker subprocesses.
 // !caps: (!io !fs !exec !try)
 func xarStRunOne(idx any, td any) any {
 	__xar_case_k := idx
@@ -15926,6 +16779,10 @@ func xarStRunOne(idx any, td any) any {
 		return xarStRevParity(td)
 	case 27:
 		return xarStSol5Compact()
+	case 28:
+		return xarStContainersAndHelpers(td)
+	case 29:
+		return xarStWave2Typing(td)
 	default:
 		return nil
 	}
@@ -16010,7 +16867,7 @@ func xarStPoolLoop(rem any, pend any, alive any, rmap any, active any) any {
 }
 
 // Trim a single trailing newline from captured subprocess output so `print` does not emit extra blank lines.
-func xarStripNl1(s any) any {
+func xarStripNl1(s string) string {
 	n := alLen(s)
 	if ((n > 0) && (alAt(s, alWrap((n - 1))) == 10)) {
 		return alSub(s, 0, alWrap((n - 1)))
@@ -16063,11 +16920,11 @@ func xarRunSelfTest() any {
 		t0 := sysTimeNs()
 		argv0 := alHead(sysArgv())
 		selfExe := func() any { if (stringp(argv0) && (stringFind(argv0, "/", 0) >= 0)) { return argv0 }; return "/proc/self/exe" }()
-		order := []any{15, 6, 10, 12, 16, 21, 22, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
+		order := []any{15, 6, 10, 12, 16, 21, 22, 28, 29, 3, 2, 20, 14, 8, 9, 4, 19, 1, 7, 13, 17, 18, 23, 24, 25, 26, 27, 5, 11}
 		pids := xarStSpawnWorkers(self(), selfExe, td, 6, nil)
 		rem, pend, active := xarStDispatchInit(pids, order, 0, map[any]any{})
 		rmap := xarStPoolLoop(rem, pend, 6, map[any]any{}, active)
-		allOk, nskip := xarStCollect(1, 27, td, rmap, true, 0)
+		allOk, nskip := xarStCollect(1, 29, td, rmap, true, 0)
 		ms := xarFormatMs((sysTimeNs() - t0))
 		print(alCat("SUMMARY: ", func() any { if alTruthy(allOk) { return "all checks PASS" }; return "FAIL present" }(), "; SKIP=", alStr(nskip), " optional-tool checks skipped (not counted as PASS)"))
 		xarRmTempDir(td)
@@ -16125,7 +16982,7 @@ func xarDefaultOpts() any {
 }
 
 // Consume a required string argument following a CLI flag or return a missing-value error.
-func xarTakeStr(flag any, rest any, opts any, key any) any {
+func xarTakeStr(flag string, rest XarStrList, opts map[any]any, key string) XarParseRes {
 	if (rest == nil) {
 		return alCons(nil, alCat("missing value for ", flag))
 	} else {
@@ -16135,7 +16992,7 @@ func xarTakeStr(flag any, rest any, opts any, key any) any {
 
 // Tail-recursive CLI argument parser supporting flags, `--` end-of-options, and a single positional
 // input path.
-func xarParseArgsLoop(args any, opts any) any {
+func xarParseArgsLoop(args XarStrList, opts map[any]any) XarParseRes {
 	if (args == nil) {
 		return alCons(true, opts)
 	} else {
@@ -16186,14 +17043,14 @@ func xarParseArgsLoop(args any, opts any) any {
 
 // Format the single-line `RENDER lang=... defuns=... structs=... effectful=... lines=... ms=...`
 // summary for `--stats`.
-func xarFormatStats(lang any, df any, st any, ef any, lines any, ms any) any {
+func xarFormatStats(lang string, df int64, st int64, ef int64, lines int64, ms int64) string {
 	return alCat("RENDER lang=", lang, " defuns=", alStr(df), " structs=", alStr(st), " effectful=", alStr(ef), " lines=", alStr(lines), " ms=", alStr(ms))
 }
 
 // Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats` and
 // returning CLI exit code 0 or 1.
-// !caps: (!io !fs !try)
-func xarRunRenderFile(opts any) any {
+// !caps: (!io !fs)
+func xarRunRenderFile(opts map[any]any) int64 {
 	inPath := alGet(opts, "file")
 	if (inPath == nil) {
 		return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)")
@@ -16206,7 +17063,7 @@ func xarRunRenderFile(opts any) any {
 		if (alHead(pres) == nil) {
 			return xarErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
 		} else {
-			lang := alGet(opts, "lang")
+			lang := alMapGetOr(opts, "lang", "py")
 			outPath := alGet(opts, "out")
 			wantAnn := alGet(opts, "annotate")
 			wantStats := alGet(opts, "stats")
@@ -16230,7 +17087,7 @@ func xarRunRenderFile(opts any) any {
 }
 
 // Check that a non-empty CLI argument contains only ASCII digits before converting it as a `--st-case` index.
-func xarDigitsOnlyP(s any, i any, n any) any {
+func xarDigitsOnlyP(s string, i int64, n int64) bool {
 	if (n == 0) {
 		return nil
 	} else if (i >= n) {
@@ -16256,8 +17113,8 @@ func xaCliMain() any {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)
-			if ((idx < 1) || (idx > 27)) {
-				return xarErr(alCat("invalid --st-case index (expected 1..27): ", sidx))
+			if ((idx < 1) || (idx > 29)) {
+				return xarErr(alCat("invalid --st-case index (expected 1..29): ", sidx))
 			} else if alTruthy(xarStRunOne(idx, nth(2, args))) {
 				return 0
 			} else {

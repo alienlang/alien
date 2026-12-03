@@ -3,13 +3,32 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
+pub type XaAirOptIntList = Vec<i64>;
+
+/// List of SSA variable names used across DCE and fact-propagation passes.
+pub type XaAirOptStrList = Vec<String>;
+
+/// SSA variable live use-count map (`vname -> refcount`) for backward DCE.
+pub type XaAirOptUseMap = HashMap<String, i64>;
+
+/// String/SSA-name membership set used by persistent-LCA join intersections.
+pub type XaAirOptStrSet = HashMap<String, bool>;
+
+/// Basic-block ID membership set used by RPO and CFG reachability traversals.
+pub type XaAirOptIntSet = HashMap<i64, bool>;
+
+/// String-to-string lookup map alias for optimizer metadata passes.
+pub type XaAirOptStrMap = HashMap<String, String>;
+
 /// Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 /// Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
-pub fn xa_air_opt_fx_wrap(n: Val) -> Val {
+pub fn xa_air_opt_fx_wrap(n: Val) -> i64 {
     if al_truthy(xa_air_l_fixnum_fits(n)) {
         n
     } else {
@@ -24,7 +43,7 @@ pub fn xa_air_opt_fx_wrap(n: Val) -> Val {
 }
 
 /// Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1.
-pub fn xa_air_opt_pow2_exp_loop(n: Val, p: Val, k: Val) -> Val {
+pub fn xa_air_opt_pow2_exp_loop(n: Val, p: Val, k: i64) -> i64 {
     if (k > 60) {
         -1
     } else if (n == p) {
@@ -38,7 +57,7 @@ pub fn xa_air_opt_pow2_exp_loop(n: Val, p: Val, k: Val) -> Val {
 
 /// Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
 /// Used by AIR-L strength reduction to lower constant l.mul into l.shl.
-pub fn xa_air_opt_pow2_exp(n: Val) -> Val {
+pub fn xa_air_opt_pow2_exp(n: Val) -> i64 {
     if ((!numberp(n)) || (n < 2)) {
         -1
     } else {
@@ -47,7 +66,7 @@ pub fn xa_air_opt_pow2_exp(n: Val) -> Val {
 }
 
 /// Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding.
-pub fn xa_air_opt_pow2_val(k: Val, acc: Val) -> Val {
+pub fn xa_air_opt_pow2_val(k: i64, acc: Val) -> Val {
     if (k <= 0) {
         acc
     } else {
@@ -57,7 +76,7 @@ pub fn xa_air_opt_pow2_val(k: Val, acc: Val) -> Val {
 
 /// Unsigned 64-bit less-than comparison on signed two's-complement integers.
 /// Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
-pub fn xa_air_opt_u64_lt(a: Val, b: Val) -> Val {
+pub fn xa_air_opt_u64_lt(a: Val, b: Val) -> bool {
     if ((a >= 0) && (b < 0)) {
         true
     } else if ((a < 0) && (b >= 0)) {
@@ -68,7 +87,7 @@ pub fn xa_air_opt_u64_lt(a: Val, b: Val) -> Val {
 }
 
 /// Structural (equal) membership check over a list for fact deduplication and CFG queries.
-pub fn xa_air_opt_list_has_eq_p(xs: Val, item: Val) -> Val {
+pub fn xa_air_opt_list_has_eq_p(xs: Vec<Val>, item: Val) -> bool {
     if xs.is_none() {
         None
     } else if (head(xs) == item) {
@@ -79,7 +98,7 @@ pub fn xa_air_opt_list_has_eq_p(xs: Val, item: Val) -> Val {
 }
 
 /// Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged.
-pub fn xa_air_opt_facts_add(facts: Val, f: Val) -> Val {
+pub fn xa_air_opt_facts_add(facts: Vec<Val>, f: Val) -> Vec<Val> {
     if f.is_none() {
         facts
     } else if al_truthy(xa_air_opt_list_has_eq_p(facts, f)) {
@@ -90,7 +109,7 @@ pub fn xa_air_opt_facts_add(facts: Val, f: Val) -> Val {
 }
 
 /// Unions two fact lists into a single deduplicated fact list.
-pub fn xa_air_opt_facts_merge(base: Val, extra: Val) -> Val {
+pub fn xa_air_opt_facts_merge(base: Vec<Val>, extra: Vec<Val>) -> Vec<Val> {
     if extra.is_none() {
         base
     } else {
@@ -99,7 +118,7 @@ pub fn xa_air_opt_facts_merge(base: Val, extra: Val) -> Val {
 }
 
 /// Tail-recursive filter removing attribute or fact entries matching a key (bare or pair).
-pub fn xa_air_opt_attrs_del_loop(attrs: Val, key: Val, acc: Val) -> Val {
+pub fn xa_air_opt_attrs_del_loop(attrs: Vec<Val>, key: String, acc: Vec<Val>) -> Vec<Val> {
     if attrs.is_none() {
         reverse(acc)
     } else {
@@ -113,29 +132,29 @@ pub fn xa_air_opt_attrs_del_loop(attrs: Val, key: Val, acc: Val) -> Val {
 }
 
 /// Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding.
-pub fn xa_air_opt_attrs_set(attrs: Val, key: Val, val: Val) -> Val {
+pub fn xa_air_opt_attrs_set(attrs: Vec<Val>, key: String, val: Val) -> Vec<Val> {
     cons(vec![key, val], xa_air_opt_attrs_del_loop(attrs, key, None))
 }
 
 /// Deletes all entries matching a key from an instruction or block attribute list.
-pub fn xa_air_opt_attrs_del(attrs: Val, key: Val) -> Val {
+pub fn xa_air_opt_attrs_del(attrs: Vec<Val>, key: String) -> Vec<Val> {
     xa_air_opt_attrs_del_loop(attrs, key, None)
 }
 
 /// Persistent-LCA fact-map: (vec hamt log depth)
 /// log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
 /// Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
-pub fn xa_air_opt_fmap_empty() -> Val {
+pub fn xa_air_opt_fmap_empty() -> Vec<Val> {
     vec![HashMap::new(), None, 0]
 }
 
 /// Looks up the proven fact list recorded for an SSA value name in a fact-map.
-pub fn xa_air_opt_fmap_get(fm: Val, vn: Val) -> Val {
+pub fn xa_air_opt_fmap_get(fm: Vec<Val>, vn: String) -> Vec<Val> {
     xa_sb_get_val(vn, fm[0])
 }
 
 /// Stores a non-empty fact list in a fact-map while maintaining deterministic key order.
-pub fn xa_air_opt_fmap_put(fm: Val, vn: Val, flist: Val) -> Val {
+pub fn xa_air_opt_fmap_put(fm: Vec<Val>, vn: String, flist: Vec<Val>) -> Vec<Val> {
     if flist.is_none() {
         fm
     } else {
@@ -146,7 +165,8 @@ pub fn xa_air_opt_fmap_put(fm: Val, vn: Val, flist: Val) -> Val {
     }
 }
 
-pub fn xa_air_opt_fmap_put_once(fm: Val, vn: Val, flist: Val) -> Val {
+/// Records a non-empty fact list for an SSA value only if no entry already exists.
+pub fn xa_air_opt_fmap_put_once(fm: Vec<Val>, vn: String, flist: Vec<Val>) -> Vec<Val> {
     if (flist.is_none() || al_truthy(xa_sb_has_p(vn, fm[0]))) {
         fm
     } else {
@@ -155,7 +175,7 @@ pub fn xa_air_opt_fmap_put_once(fm: Val, vn: Val, flist: Val) -> Val {
 }
 
 /// Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates.
-pub fn xa_air_opt_fmap_add(fm: Val, vn: Val, f: Val) -> Val {
+pub fn xa_air_opt_fmap_add(fm: Vec<Val>, vn: Val, f: Val) -> Vec<Val> {
     if (vn.is_none() || f.is_none()) {
         fm
     } else {
@@ -170,7 +190,7 @@ pub fn xa_air_opt_fmap_add(fm: Val, vn: Val, f: Val) -> Val {
 }
 
 /// Merges every fact from a list into an SSA value's entry in a fact-map.
-pub fn xa_air_opt_fmap_add_list(fm: Val, vn: Val, flist: Val) -> Val {
+pub fn xa_air_opt_fmap_add_list(fm: Vec<Val>, vn: Val, flist: Vec<Val>) -> Vec<Val> {
     if flist.is_none() {
         fm
     } else {
@@ -179,7 +199,7 @@ pub fn xa_air_opt_fmap_add_list(fm: Val, vn: Val, flist: Val) -> Val {
 }
 
 /// Computes the set intersection of two fact lists for conservative CFG join-point merging.
-pub fn xa_air_opt_facts_inter_loop(fl1: Val, fl2: Val, acc: Val) -> Val {
+pub fn xa_air_opt_facts_inter_loop(fl1: Vec<Val>, fl2: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if fl1.is_none() {
         reverse(acc)
     } else {
@@ -193,7 +213,7 @@ pub fn xa_air_opt_facts_inter_loop(fl1: Val, fl2: Val, acc: Val) -> Val {
 }
 
 /// Walks keys in deterministic order to intersect fact lists common to both predecessor maps.
-pub fn xa_air_opt_fmap_inter_loop(keys: Val, m1: Val, m2: Val, acc: Val) -> Val {
+pub fn xa_air_opt_fmap_inter_loop(keys: XaAirOptStrList, m1: HashMap<Val, Val>, m2: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
     if keys.is_none() {
         acc
     } else {
@@ -210,7 +230,7 @@ pub fn xa_air_opt_fmap_inter_loop(keys: Val, m1: Val, m2: Val, acc: Val) -> Val 
 }
 
 /// Walk two persistent update logs down to their lowest common ancestor (bounded step cap).
-pub fn xa_air_opt_lca_walk(l1: Val, d1: Val, l2: Val, d2: Val, k1s: Val, k2m: Val, steps: Val) -> Val {
+pub fn xa_air_opt_lca_walk(l1: Val, d1: i64, l2: Val, d2: i64, k1s: XaAirOptStrList, k2m: XaAirOptStrSet, steps: i64) -> Vec<Val> {
     if al_eq(l1, l2) {
         vec![true, l1, d1, k1s, k2m]
     } else if (steps >= 512) {
@@ -218,21 +238,22 @@ pub fn xa_air_opt_lca_walk(l1: Val, d1: Val, l2: Val, d2: Val, k1s: Val, k2m: Va
     } else if (d1 > d2) {
         xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2, d2, cons(l1[0], k1s), k2m, al_wrap((steps + 1)))
     } else if (d2 > d1) {
-        xa_air_opt_lca_walk(l1, d1, l2[2], al_wrap((d2 - 1)), k1s, xa_sb_put(l2[0], true, k2m), al_wrap((steps + 1)))
+        xa_air_opt_lca_walk(l1, d1, l2[2], al_wrap((d2 - 1)), k1s, map_put(k2m, l2[0], true), al_wrap((steps + 1)))
     } else {
-        xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2[2], al_wrap((d2 - 1)), cons(l1[0], k1s), xa_sb_put(l2[0], true, k2m), al_wrap((steps + 1)))
+        xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2[2], al_wrap((d2 - 1)), cons(l1[0], k1s), map_put(k2m, l2[0], true), al_wrap((steps + 1)))
     }
 }
 
-pub fn xa_air_opt_fmap_inter_delta(k1s: Val, k2m: Val, seen: Val, m1: Val, m2: Val, acc: Val) -> Val {
+/// Intersects only the delta keys modified since the LCA of two persistent fact-maps.
+pub fn xa_air_opt_fmap_inter_delta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: HashMap<Val, Val>, m2: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
     if k1s.is_none() {
         acc
     } else {
         let vn = head(k1s);
-        if ((!(al_truthy(xa_sb_has_p(vn, k2m)))) || al_truthy(xa_sb_has_p(vn, seen))) {
+        if ((!k2m.contains_key(vn)) || seen.contains_key(vn)) {
             xa_air_opt_fmap_inter_delta(tail(k1s), k2m, seen, m1, m2, acc)
         } else {
-            let nseen = xa_sb_put(vn, true, seen);
+            let nseen = map_put(seen, vn, true);
             let fl1 = xa_sb_get_val(vn, m1);
             let fl2 = xa_sb_get_val(vn, m2);
             if (fl1.is_none() || fl2.is_none()) {
@@ -251,12 +272,12 @@ pub fn xa_air_opt_fmap_inter_delta(k1s: Val, k2m: Val, seen: Val, m1: Val, m2: V
 }
 
 /// Fallback cap only when two maps share no common ancestor within 512 log steps.
-pub fn xa_air_opt_join_limit() -> Val {
+pub fn xa_air_opt_join_limit() -> i64 {
     1536
 }
 
 /// Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit.
-pub fn xa_air_opt_fmap_inter(fm1: Val, fm2: Val) -> Val {
+pub fn xa_air_opt_fmap_inter(fm1: Vec<Val>, fm2: Vec<Val>) -> Vec<Val> {
     if al_eq(fm1, fm2) {
         fm1
     } else {
@@ -299,19 +320,22 @@ pub fn xa_air_opt_fmap_inter(fm1: Val, fm2: Val) -> Val {
 }
 
 /// Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata)
-pub fn xa_air_opt_pmap_empty() -> Val {
+pub fn xa_air_opt_pmap_empty() -> Vec<Val> {
     vec![HashMap::new(), None, 0]
 }
 
-pub fn xa_air_opt_pmap_get(pm: Val, k: Val) -> Val {
+/// Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`.
+pub fn xa_air_opt_pmap_get(pm: Vec<Val>, k: String) -> Val {
     xa_sb_get(k, pm[0])
 }
 
-pub fn xa_air_opt_pmap_has_p(pm: Val, k: Val) -> Val {
+/// Tests whether a key is bound in a persistent-LCA scalar map.
+pub fn xa_air_opt_pmap_has_p(pm: Vec<Val>, k: String) -> bool {
     xa_sb_has_p(k, pm[0])
 }
 
-pub fn xa_air_opt_pmap_put(pm: Val, k: Val, v: Val) -> Val {
+/// Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
+pub fn xa_air_opt_pmap_put(pm: Vec<Val>, k: String, v: Val) -> Vec<Val> {
     let m = pm[0];
     if al_truthy(xa_sb_has_p(k, m)) {
         pm
@@ -322,15 +346,16 @@ pub fn xa_air_opt_pmap_put(pm: Val, k: Val, v: Val) -> Val {
     }
 }
 
-pub fn xa_air_opt_pmap_inter_delta(k1s: Val, k2m: Val, seen: Val, m1: Val, m2: Val, acc: Val) -> Val {
+/// Intersects delta keys modified since the LCA of two persistent scalar maps.
+pub fn xa_air_opt_pmap_inter_delta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: HashMap<Val, Val>, m2: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
     if k1s.is_none() {
         acc
     } else {
         let k = head(k1s);
-        if ((!(al_truthy(xa_sb_has_p(k, k2m)))) || al_truthy(xa_sb_has_p(k, seen))) {
+        if ((!k2m.contains_key(k)) || seen.contains_key(k)) {
             xa_air_opt_pmap_inter_delta(tail(k1s), k2m, seen, m1, m2, acc)
         } else {
-            let nseen = xa_sb_put(k, true, seen);
+            let nseen = map_put(seen, k, true);
             let h1 = xa_sb_get(k, m1);
             let h2 = xa_sb_get(k, m2);
             if ((!h1.is_none()) && (!h2.is_none()) && (tail(h1) == tail(h2))) {
@@ -342,7 +367,8 @@ pub fn xa_air_opt_pmap_inter_delta(k1s: Val, k2m: Val, seen: Val, m1: Val, m2: V
     }
 }
 
-pub fn xa_air_opt_pmap_inter_keys(keys: Val, m1: Val, m2: Val, acc: Val) -> Val {
+/// Intersects two scalar maps over an explicit key list when LCA fallback triggers.
+pub fn xa_air_opt_pmap_inter_keys(keys: XaAirOptStrList, m1: HashMap<Val, Val>, m2: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
     if keys.is_none() {
         acc
     } else {
@@ -357,7 +383,8 @@ pub fn xa_air_opt_pmap_inter_keys(keys: Val, m1: Val, m2: Val, acc: Val) -> Val 
     }
 }
 
-pub fn xa_air_opt_pmap_inter(pm1: Val, pm2: Val) -> Val {
+/// Intersects two persistent-LCA scalar maps at a CFG join point.
+pub fn xa_air_opt_pmap_inter(pm1: Vec<Val>, pm2: Vec<Val>) -> Vec<Val> {
     if al_eq(pm1, pm2) {
         pm1
     } else {
@@ -686,7 +713,7 @@ pub fn xa_air_opt_prune_unreachable(fn_: Val) -> Val {
 /// Effect-safe DCE (shared between H and L)
 /// Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
 /// (conservatively returning all effect bits 511 for unrecognized opcodes).
-pub fn xa_air_opt_inst_eff_mask(inst: Val) -> Val {
+pub fn xa_air_opt_inst_eff_mask(inst: Vec<Val>) -> i64 {
     let op = xa_air_inst_op(inst);
     let info = xa_air_op_info(op);
     if info.is_none() {
@@ -699,13 +726,13 @@ pub fn xa_air_opt_inst_eff_mask(inst: Val) -> Val {
 }
 
 /// Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
-pub fn xa_air_opt_protected_op_p(opstr: Val) -> Val {
+pub fn xa_air_opt_protected_op_p(opstr: String) -> bool {
     ((opstr == "l.tag") || ((opstr == "h.catch.enter") || ((opstr == "h.catch.exit") || ((opstr == "h.arena.enter") || ((opstr == "h.arena.exit") || (opstr == "h.fuel"))))))
 }
 
 /// Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
 /// effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
-pub fn xa_air_opt_dce_droppable_p(inst: Val, uses_m: Val) -> Val {
+pub fn xa_air_opt_dce_droppable_p(inst: Vec<Val>, uses_m: XaAirOptUseMap) -> bool {
     let dsts = xa_air_inst_dsts(inst);
     if dsts.is_none() {
         None
@@ -724,10 +751,10 @@ pub fn xa_air_opt_dce_droppable_p(inst: Val, uses_m: Val) -> Val {
 }
 
 /// Verifies that none of an instruction's destination SSA names appear in the live use-count map.
-pub fn xa_air_opt_all_dsts_unused_p(dsts: Val, uses_m: Val) -> Val {
+pub fn xa_air_opt_all_dsts_unused_p(dsts: Vec<Val>, uses_m: XaAirOptUseMap) -> bool {
     if dsts.is_none() {
         true
-    } else if al_truthy(xa_sb_has_p(xa_air_v_dst_name(head(dsts)), uses_m)) {
+    } else if uses_m.contains_key(xa_air_v_dst_name(head(dsts))) {
         None
     } else {
         xa_air_opt_all_dsts_unused_p(tail(dsts), uses_m)
@@ -735,35 +762,35 @@ pub fn xa_air_opt_all_dsts_unused_p(dsts: Val, uses_m: Val) -> Val {
 }
 
 /// Increments use counts in the live use-count map for each SSA variable referenced by an op.
-pub fn xa_air_opt_inc_vars_uses(vars: Val, uses_m: Val) -> Val {
+pub fn xa_air_opt_inc_vars_uses(vars: XaAirOptStrList, uses_m: XaAirOptUseMap) -> XaAirOptUseMap {
     if vars.is_none() {
         uses_m
     } else {
         let v = head(vars);
-        let c0 = xa_sb_get_val(v, uses_m);
+        let c0 = uses_m.get(v);
         let c = (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) });
-        xa_air_opt_inc_vars_uses(tail(vars), xa_sb_put(v, c, uses_m))
+        xa_air_opt_inc_vars_uses(tail(vars), map_put(uses_m, v, c))
     }
 }
 
 /// Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
 /// so newly dead upstream definitions are exposed within the same backward sweep.
-pub fn xa_air_opt_dec_vars_uses(vars: Val, uses_m: Val) -> Val {
+pub fn xa_air_opt_dec_vars_uses(vars: XaAirOptStrList, uses_m: XaAirOptUseMap) -> XaAirOptUseMap {
     if vars.is_none() {
         uses_m
     } else {
         let v = head(vars);
-        let c = xa_sb_get_val(v, uses_m);
+        let c = uses_m.get(v);
         if c.is_none() {
             xa_air_opt_dec_vars_uses(tail(vars), uses_m)
         } else {
-            xa_air_opt_dec_vars_uses(tail(vars), (if (c <= 1) { map_del(uses_m, v) } else { xa_sb_put(v, al_wrap((c - 1)), uses_m) }))
+            xa_air_opt_dec_vars_uses(tail(vars), (if (c <= 1) { map_del(uses_m, v) } else { map_put(uses_m, v, al_wrap((c - 1))) }))
         }
     }
 }
 
 /// Accumulates SSA variable use counts across all instructions in a basic block.
-pub fn xa_air_opt_count_uses_insts(insts: Val, i: Val, n: Val, uses_m: Val) -> Val {
+pub fn xa_air_opt_count_uses_insts(insts: Vec<Val>, i: i64, n: i64, uses_m: XaAirOptUseMap) -> XaAirOptUseMap {
     if (i >= n) {
         uses_m
     } else {
@@ -773,7 +800,7 @@ pub fn xa_air_opt_count_uses_insts(insts: Val, i: Val, n: Val, uses_m: Val) -> V
 }
 
 /// Computes whole-function SSA variable use counts across all instructions and terminators.
-pub fn xa_air_opt_count_uses_blks(blocks: Val, b: Val, nb: Val, uses_m: Val) -> Val {
+pub fn xa_air_opt_count_uses_blks(blocks: Vec<Val>, b: i64, nb: i64, uses_m: XaAirOptUseMap) -> XaAirOptUseMap {
     if (b >= nb) {
         uses_m
     } else {
@@ -787,7 +814,7 @@ pub fn xa_air_opt_count_uses_blks(blocks: Val, b: Val, nb: Val, uses_m: Val) -> 
 }
 
 /// Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
-pub fn xa_air_opt_dce_filter_rev(insts: Val, i: Val, uses_m: Val, acc: Val, changed: Val) -> Val {
+pub fn xa_air_opt_dce_filter_rev(insts: Vec<Val>, i: i64, uses_m: XaAirOptUseMap, acc: Vec<Val>, changed: bool) -> Vec<Val> {
     if (i < 0) {
         vec![xa_air_list_to_vec(acc), uses_m, changed]
     } else {
@@ -801,7 +828,7 @@ pub fn xa_air_opt_dce_filter_rev(insts: Val, i: Val, uses_m: Val, acc: Val, chan
 }
 
 /// Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
-pub fn xa_air_opt_dce_rev_rpo_blks(rev_rpo: Val, blocks: Val, uses_m: Val, blks_m: Val, changed: Val) -> Val {
+pub fn xa_air_opt_dce_rev_rpo_blks(rev_rpo: XaAirOptIntList, blocks: Vec<Val>, uses_m: XaAirOptUseMap, blks_m: HashMap<Val, Val>, changed: bool) -> Vec<Val> {
     if rev_rpo.is_none() {
         vec![blks_m, uses_m, changed]
     } else {
@@ -816,14 +843,14 @@ pub fn xa_air_opt_dce_rev_rpo_blks(rev_rpo: Val, blocks: Val, uses_m: Val, blks_
             let ninsts = nth(0, fr);
             let uses1 = nth(1, fr);
             let bchg = nth(2, fr);
-            let nblks_m = (if bchg.is_none() { blks_m } else { xa_sb_put(b, xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), ninsts, xa_air_blk_term(blk), xa_air_blk_attrs(blk)), blks_m) });
+            let nblks_m = (if bchg.is_none() { blks_m } else { map_put(blks_m, b, xa_air_mk_blk(xa_air_blk_id(blk), xa_air_blk_name(blk), xa_air_blk_params(blk), ninsts, xa_air_blk_term(blk), xa_air_blk_attrs(blk))) });
             xa_air_opt_dce_rev_rpo_blks(tail(rev_rpo), blocks, uses1, nblks_m, (if al_truthy(changed) { changed } else { bchg }))
         }
     }
 }
 
 /// Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly.
-pub fn xa_air_opt_dce_rev_idx_blks(blocks: Val, b: Val, uses_m: Val, acc: Val, changed: Val) -> Val {
+pub fn xa_air_opt_dce_rev_idx_blks(blocks: Vec<Val>, b: i64, uses_m: XaAirOptUseMap, acc: Vec<Val>, changed: bool) -> (Val, Val) {
     if (b < 0) {
         cons(xa_air_list_to_vec(acc), changed)
     } else {
@@ -844,7 +871,7 @@ pub fn xa_air_opt_dce_rev_idx_blks(blocks: Val, b: Val, uses_m: Val, acc: Val, c
 }
 
 /// Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point.
-pub fn xa_air_opt_dce_loop_st(blocks: Val, rem_iters: Val, any_changed: Val) -> Val {
+pub fn xa_air_opt_dce_loop_st(blocks: Vec<Val>, rem_iters: i64, any_changed: bool) -> (Val, Val) {
     if (rem_iters <= 0) {
         cons(blocks, any_changed)
     } else {
@@ -860,7 +887,7 @@ pub fn xa_air_opt_dce_loop_st(blocks: Val, rem_iters: Val, any_changed: Val) -> 
 }
 
 /// Runs bounded reverse-index DCE and returns only the resulting block vector.
-pub fn xa_air_opt_dce_loop(blocks: Val, rem_iters: Val) -> Val {
+pub fn xa_air_opt_dce_loop(blocks: Vec<Val>, rem_iters: i64) -> Vec<Val> {
     head(xa_air_opt_dce_loop_st(blocks, rem_iters, None))
 }
 

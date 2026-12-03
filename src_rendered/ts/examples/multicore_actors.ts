@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 7 fns, 1 structs | 5 effectful]
-// effects: spawn=6
+// [Alien pure view (ts) | 8 fns, 1 structs | 6 effectful]
+// effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29,8 +29,14 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 
-export type ActorMsg = { tag: "WorkResult"; id: bigint; val: bigint } | { tag: "BinBatch"; buf: string; f32s: Float32Array; u8s: Uint8Array } | { tag: "EchoReply"; nbytes: bigint; b0: bigint; buf: string; f32s: Float32Array; u8s: Uint8Array };
-export function WorkResult(id: bigint, val: bigint): ActorMsg { return { tag: "WorkResult", id, val }; }
+export type WorkerId = bigint;
+
+export type WorkerPids = readonly Pid[];
+
+export type EchoTuple = readonly unknown[];
+
+export type ActorMsg = { tag: "WorkResult"; id: WorkerId; val: bigint } | { tag: "BinBatch"; buf: string; f32s: Float32Array; u8s: Uint8Array } | { tag: "EchoReply"; nbytes: bigint; b0: bigint; buf: string; f32s: Float32Array; u8s: Uint8Array };
+export function WorkResult(id: WorkerId, val: bigint): ActorMsg { return { tag: "WorkResult", id, val }; }
 export function BinBatch(buf: string, f32s: Float32Array, u8s: Uint8Array): ActorMsg { return { tag: "BinBatch", buf, f32s, u8s }; }
 export function EchoReply(nbytes: bigint, b0: bigint, buf: string, f32s: Float32Array, u8s: Uint8Array): ActorMsg { return { tag: "EchoReply", nbytes, b0, buf, f32s, u8s }; }
 
@@ -63,8 +69,19 @@ function dblStr(s: string, k: bigint): string {
  */
 // local
 /** @caps !actors */
-function worker(parent: Pid, id: bigint, n: bigint): unknown {
+function worker(parent: Pid, id: WorkerId, n: bigint): unknown {
   return send(parent, WorkResult(id, fib(n, 0n, 1n)));
+}
+
+/** Spawns one Fibonacci worker actor per worker id and returns their collected pids. */
+// local
+/** @caps !actors */
+function spawnFibWorkers(parent: Pid, ids: readonly WorkerId[], n: bigint, acc: WorkerPids): WorkerPids {
+  if ((ids === null)) {
+    return reverse(acc);
+  } else {
+    return spawnFibWorkers(parent, tail(ids), n, cons(spawn(worker, [parent, head(ids), n]), acc));
+  }
 }
 
 /** Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout. */
@@ -113,7 +130,7 @@ function echoBin(parent: Pid): unknown {
 /** Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks. */
 // local
 /** @caps !actors */
-function recvEcho(): unknown {
+function recvEcho(): EchoTuple {
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     throw new Error("Timed out waiting for EchoReply");
@@ -136,10 +153,7 @@ function recvEcho(): unknown {
 /** @caps !actors */
 export function demo(): unknown {
   const me = self();
-  const _p1 = spawn(worker, [me, 1n, 30n]);
-  const _p2 = spawn(worker, [me, 2n, 30n]);
-  const _p3 = spawn(worker, [me, 3n, 30n]);
-  const _p4 = spawn(worker, [me, 4n, 30n]);
+  const _workers = spawnFibWorkers(me, [1n, 2n, 3n, 4n], 30n, null);
   const total = collectResults(4n, 0n);
   const big = dblStr("ALIEN001", 17n);
   const _p = send(me, big);

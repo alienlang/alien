@@ -1,13 +1,20 @@
-// [Alien pure view (rust) | 7 fns, 1 structs | 5 effectful]
-// effects: spawn=6
+// [Alien pure view (rust) | 8 fns, 1 structs | 6 effectful]
+// effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+
+pub type WorkerId = i64;
+
+pub type WorkerPids = Vec<Pid>;
+
+pub type EchoTuple = Vec<Val>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActorMsg {
-    WorkResult(i64, i64),
+    WorkResult(WorkerId, i64),
     BinBatch(String, Vec<f32>, Vec<u8>),
     EchoReply(i64, i64, String, Vec<f32>, Vec<u8>),
 }
@@ -37,8 +44,19 @@ fn dbl_str(s: String, k: i64) -> String {
 /// Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-fn worker(parent: Pid, id: i64, n: i64) -> Val {
+fn worker(parent: Pid, id: WorkerId, n: i64) -> Val {
     send(parent, ActorMsg::WorkResult(id, fib(n, 0, 1)))
+}
+
+/// Spawns one Fibonacci worker actor per worker id and returns their collected pids.
+// local
+// !caps: !actors
+fn spawn_fib_workers(parent: Pid, ids: Vec<WorkerId>, n: i64, acc: WorkerPids) -> WorkerPids {
+    if ids.is_none() {
+        reverse(acc)
+    } else {
+        spawn_fib_workers(parent, tail(ids), n, cons(spawn(worker, vec![parent, head(ids), n]), acc))
+    }
 }
 
 /// Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
@@ -87,7 +105,7 @@ fn echo_bin(parent: Pid) -> Val {
 /// Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
 // local
 // !caps: !actors
-fn recv_echo() -> Val {
+fn recv_echo() -> EchoTuple {
     let __xar_msg = recv_timeout(5000); // recv-match
     match __xar_msg {
         None => {
@@ -108,10 +126,7 @@ fn recv_echo() -> Val {
 // !caps: !actors
 pub fn demo() -> Val {
     let me = self_();
-    let _p1 = spawn(worker, vec![me, 1, 30]);
-    let _p2 = spawn(worker, vec![me, 2, 30]);
-    let _p3 = spawn(worker, vec![me, 3, 30]);
-    let _p4 = spawn(worker, vec![me, 4, 30]);
+    let _workers = spawn_fib_workers(me, vec![1, 2, 3, 4], 30, None);
     let total = collect_results(4, 0);
     let big = dbl_str("ALIEN001", 17);
     let _p = send(me, big);

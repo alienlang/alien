@@ -1,4 +1,5 @@
 # [Alien pure view (python) | 476 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -47,48 +48,66 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# List of string chunks, label names, or mnemonics used across IR and assembler passes.
+type XaIrStrList = list[str]
+
+# List of fixnum integers used for register indices, opcodes, and packed byte chunks.
+type XaIrIntList = list[int]
+
+# Pair of strings for two-part assembler and label records.
+type XaIrStrPair = tuple[str, str]
+
+# Pair of fixnum integers for offset/size and code/data records.
+type XaIrIntPair = tuple[int, int]
+
+# String-to-integer map alias for assembler label and symbol tables.
+type XaIrIdMap = dict[str, int]
+
+# String membership set alias for assembler label and routine tables.
+type XaIrStrSet = dict[str, bool]
+
 # Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
-def make_xa_elfres(xaerhex, xaerbytes, xaercode, xaerdata, xaerlabels):
+def make_xa_elfres(xaerhex: str, xaerbytes: int, xaercode: int, xaerdata: int, xaerlabels) -> list[Any]:
     return [xaerhex, xaerbytes, xaercode, xaerdata, xaerlabels]
 
 # Extract the hex-encoded ELF image string from an ELF emission result.
-def xa_elfres_xaerhex(item):
+def xa_elfres_xaerhex(item: list[Any]) -> str:
     return nth(0, item)
 
 # Extract the total ELF file byte length from an ELF emission result.
-def xa_elfres_xaerbytes(item):
+def xa_elfres_xaerbytes(item: list[Any]) -> int:
     return nth(1, item)
 
 # Extract the .text machine-code byte length from an ELF emission result.
-def xa_elfres_xaercode(item):
+def xa_elfres_xaercode(item: list[Any]) -> int:
     return nth(2, item)
 
 # Extract the .data section byte length from an ELF emission result.
-def xa_elfres_xaerdata(item):
+def xa_elfres_xaerdata(item: list[Any]) -> int:
     return nth(3, item)
 
 # Extract the final label-to-vaddr map from an ELF emission result.
-def xa_elfres_xaerlabels(item):
+def xa_elfres_xaerlabels(item: list[Any]):
     return nth(4, item)
 
 # Concatenate two strings using Stage-0-safe fixed-arity cat.
-def xa_cat2(s1, s2):
+def xa_cat2(s1: str, s2: str) -> str:
     return (s1 + s2)
 
 # Concatenate three strings using Stage-0-safe fixed-arity cat.
-def xa_cat3(s1, s2, s3):
+def xa_cat3(s1: str, s2: str, s3: str) -> str:
     return (s1 + s2 + s3)
 
 # Concatenate four strings without variadic cat overhead in Stage-0.
-def xa_cat4(s1, s2, s3, s4):
+def xa_cat4(s1: str, s2: str, s3: str, s4: str) -> str:
     return (s1 + (s2 + s3 + s4))
 
 # Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility.
-def xa_cat5(s1, s2, s3, s4, s5):
+def xa_cat5(s1: str, s2: str, s3: str, s4: str, s5: str) -> str:
     return (s1 + xa_cat4(s2, s3, s4, s5))
 
 # Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying.
-def xa_join_pass(xs, acc):
+def xa_join_pass(xs: XaIrStrList, acc: XaIrStrList) -> XaIrStrList:
     if (xs is None):
         return reverse(acc)
     elif (tail(xs) is None):
@@ -98,7 +117,7 @@ def xa_join_pass(xs, acc):
         return xa_join_pass(tail(tail(xs)), cons(merged, acc))
 
 # Concatenate a list of string chunks in O(n log n) via repeated pairwise merges.
-def xa_join_chunks(xs):
+def xa_join_chunks(xs: XaIrStrList) -> str:
     if (xs is None):
         return ""
     elif (tail(xs) is None):
@@ -107,37 +126,37 @@ def xa_join_chunks(xs):
         return xa_join_chunks(xa_join_pass(xs, None))
 
 # Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
-def xa_join_rev(revxs):
+def xa_join_rev(revxs: XaIrStrList) -> str:
     return xa_join_chunks(reverse(revxs))
 
 # Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-def xa_rev_prepend(xs, acc):
+def xa_rev_prepend(xs: list[Any], acc: list[Any]) -> list[Any]:
     if (xs is None):
         return acc
     else:
         return xa_rev_prepend(tail(xs), cons(head(xs), acc))
 
 # Append two lists tail-recursively without non-tail recursion under Stage-0.
-def xa_append_fast(xs, ys):
+def xa_append_fast(xs: list[Any], ys: list[Any]) -> list[Any]:
     return xa_rev_prepend(reverse(xs), ys)
 
 # Tail-recursive list-length counter used by IR and Alien-S validation.
-def xa_list_len_loop(xs, acc):
+def xa_list_len_loop(xs: list[Any], acc: int) -> int:
     if (xs is None):
         return acc
     else:
         return xa_list_len_loop(tail(xs), al_wrap((acc + 1)))
 
 # Compute the length of a proper list in O(n) without risking Stage-0 stack overflow.
-def xa_list_len(xs):
+def xa_list_len(xs: list[Any]) -> int:
     return xa_list_len_loop(xs, 0)
 
 # Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
-def xa_op_id_bad(op):
+def xa_op_id_bad(op: str) -> int:
     raise RuntimeError(("Unknown IR opcode: " + op))
 
 # Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-def xa_op_id_a(op):
+def xa_op_id_a(op: str) -> int:
     if al_equal(op, "add-ri"):
         return 11
     elif al_equal(op, "add-rr"):
@@ -164,7 +183,7 @@ def xa_op_id_a(op):
         return xa_op_id_bad(op)
 
 # Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
-def xa_op_id_c(op):
+def xa_op_id_c(op: str) -> int:
     if al_equal(op, "cmp-ri"):
         return 10
     elif al_equal(op, "cmp-rr"):
@@ -191,7 +210,7 @@ def xa_op_id_c(op):
         return xa_op_id_bad(op)
 
 # Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
-def xa_op_id_m(op):
+def xa_op_id_m(op: str) -> int:
     if al_equal(op, "mov-rr"):
         return 1
     elif al_equal(op, "mov-rm"):
@@ -218,7 +237,7 @@ def xa_op_id_m(op):
         return xa_op_id_m2(op)
 
 # Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
-def xa_op_id_m2(op):
+def xa_op_id_m2(op: str) -> int:
     if al_equal(op, "mov-xr32"):
         return 43
     elif al_equal(op, "mov-rx64"):
@@ -285,7 +304,7 @@ def xa_op_id_m2(op):
         return xa_op_id_bad(op)
 
 # Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
-def xa_op_id_p(op):
+def xa_op_id_p(op: str) -> int:
     if al_equal(op, "push"):
         return 18
     elif al_equal(op, "pop"):
@@ -318,7 +337,7 @@ def xa_op_id_p(op):
         return xa_op_id_bad(op)
 
 # Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
-def xa_op_id_s(op):
+def xa_op_id_s(op: str) -> int:
     if al_equal(op, "sub-ri"):
         return 12
     elif al_equal(op, "sub-rr"):
@@ -355,7 +374,7 @@ def xa_op_id_s(op):
         return xa_op_id_bad(op)
 
 # Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
-def xa_op_id_v(op):
+def xa_op_id_v(op: str) -> int:
     if al_equal(op, "vzeroupper"):
         return 105
     elif al_equal(op, "vmovupd-ym"):
@@ -378,7 +397,7 @@ def xa_op_id_v(op):
         return xa_op_id_v2(op)
 
 # Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
-def xa_op_id_v2(op):
+def xa_op_id_v2(op: str) -> int:
     if al_equal(op, "vmovups-ym"):
         return 121
     elif al_equal(op, "vmovups-my"):
@@ -411,7 +430,7 @@ def xa_op_id_v2(op):
         return xa_op_id_bad(op)
 
 # Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
-def xa_op_id(op):
+def xa_op_id(op) -> int:
     if numberp(op):
         return op
     elif al_num_eq(al_len(op), 0):
@@ -834,11 +853,11 @@ def xa_sys_i64_p(v):
     return (numberp(v) and (al_bool((not f64p(v))) and (al_bool((v >= (0 - (2147483648 * 4294967296)))) and al_bool((v < (4294967296 * 4294967296))))))
 
 # Test whether a string begins with a given prefix without allocating slices when too short.
-def xa_sys_prefix_p(str1, pfx):
+def xa_sys_prefix_p(str1: str, pfx: str) -> bool:
     return (al_bool((al_len(str1) >= al_len(pfx))) and al_equal(al_sub(str1, 0, al_len(pfx)), pfx))
 
 # Linear substring search used to classify Alien-S label names and allocator patterns.
-def xa_sys_contains_loop(str1, pat, i):
+def xa_sys_contains_loop(str1: str, pat: str, i: int) -> bool:
     if ((i + al_len(pat)) > al_len(str1)):
         return None
     elif al_equal(al_sub(str1, i, (i + al_len(pat))), pat):
@@ -847,7 +866,7 @@ def xa_sys_contains_loop(str1, pat, i):
         return xa_sys_contains_loop(str1, pat, (i + 1))
 
 # Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
-def xa_sys_digits_p(str1, i):
+def xa_sys_digits_p(str1: str, i: int) -> bool:
     if (i >= al_len(str1)):
         return True
     elif ((al_at(str1, i) >= 48) and (al_at(str1, i) <= 57)):
@@ -856,11 +875,11 @@ def xa_sys_digits_p(str1, i):
         return None
 
 # Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
-def xa_sys_gen_name_p(nm, pfx):
+def xa_sys_gen_name_p(nm: str, pfx: str) -> bool:
     return ((xa_sys_digits_p(nm, (al_len(pfx) + 2)) if (al_len(nm) > (al_len(pfx) + 2)) else None) if al_truthy(xa_sys_prefix_p(nm, (pfx + ".L"))) else None)
 
 # Look up a local register alias in the Alien-S parameter/reg association list.
-def xa_sys_env_find(env, nm):
+def xa_sys_env_find(env: list[Any], nm: str):
     if (env is None):
         return None
     elif al_equal(head(head(env)), nm):
@@ -869,7 +888,7 @@ def xa_sys_env_find(env, nm):
         return xa_sys_env_find(tail(env), nm)
 
 # Resolve an Alien-S register symbol through local aliases first, then hardware register names.
-def xa_sys_reg_of(x, env):
+def xa_sys_reg_of(x, env: list[Any]):
     nm = xa_sys_sym_name(x)
     if (nm is None):
         return None
@@ -881,7 +900,7 @@ def xa_sys_reg_of(x, env):
             return b
 
 # Linear membership test over Alien-S keyword, ABI, register, and label lists.
-def xa_sys_memq(x, xs):
+def xa_sys_memq[A](x: A, xs: list[A]) -> bool:
     if (xs is None):
         return None
     elif al_equal(head(xs), x):
@@ -890,7 +909,7 @@ def xa_sys_memq(x, xs):
         return xa_sys_memq(x, tail(xs))
 
 # Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
-def xa_sys_revapp(acc, tail_2):
+def xa_sys_revapp[A](acc: list[A], tail_2: list[A]) -> list[A]:
     if (acc is None):
         return tail_2
     else:
@@ -2538,7 +2557,7 @@ def xa_rt_epi_onto(acc):
     return xa_asm(acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
 
 # Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
-def xa_str_cmp_rev(s1, s2, idx):
+def xa_str_cmp_rev(s1: str, s2: str, idx: int) -> int:
     if (idx < 0):
         return 0
     else:
@@ -2552,7 +2571,7 @@ def xa_str_cmp_rev(s1, s2, idx):
             return xa_str_cmp_rev(s1, s2, al_wrap((idx - 1)))
 
 # Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
-def xa_str_cmp(s1, s2):
+def xa_str_cmp(s1: str, s2: str) -> int:
     if al_equal(s1, s2):
         return 0
     else:
@@ -2642,7 +2661,7 @@ def xa_lbl_put(lbl, v, ltbl):
     return map_put(({} if (ltbl is None) else ltbl), lbl, v)
 
 # Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
-def xa_reg_name(r):
+def xa_reg_name(r: int) -> str:
     __xar_case_k = r
     if al_equal(__xar_case_k, 0):
         return "rax"
@@ -2678,7 +2697,7 @@ def xa_reg_name(r):
         return "r15"
 
 # Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
-def xa_reg8_name(r):
+def xa_reg8_name(r: int) -> str:
     __xar_case_k = r
     if al_equal(__xar_case_k, 0):
         return "al"
@@ -2714,7 +2733,7 @@ def xa_reg8_name(r):
         return "r15b"
 
 # Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
-def xa_reg32_name(r):
+def xa_reg32_name(r: int) -> str:
     __xar_case_k = r
     if al_equal(__xar_case_k, 0):
         return "eax"
@@ -2750,7 +2769,7 @@ def xa_reg32_name(r):
         return "r15d"
 
 # Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
-def xa_reg16_name(r):
+def xa_reg16_name(r: int) -> str:
     __xar_case_k = r
     if al_equal(__xar_case_k, 0):
         return "ax"
@@ -2786,15 +2805,15 @@ def xa_reg16_name(r):
         return "r15w"
 
 # Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
-def xa_xmm_name(r):
+def xa_xmm_name(r: int) -> str:
     return ("xmm" + str(r))
 
 # Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
-def xa_ymm_name(r):
+def xa_ymm_name(r: int) -> str:
     return ("ymm" + str(r))
 
 # Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
-def xa_cc_code(cc):
+def xa_cc_code(cc: str) -> int:
     if al_equal(cc, "o"):
         return 0
     elif al_equal(cc, "no"):
@@ -2825,27 +2844,27 @@ def xa_cc_code(cc):
         return 15
 
 # Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
-def xa_hex_byte(b):
+def xa_hex_byte(b: int) -> str:
     u = (b & 255)
     off = al_wrap((u << 1))
     return al_sub("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", off, al_wrap((off + 2)))
 
 # Format a 16-bit integer as four little-endian lowercase hex characters.
-def xa_hex_u16(n):
+def xa_hex_u16(n: int) -> str:
     u = (n & 65535)
     b0 = (u & 255)
     b1 = (u >> 8)
     return (xa_hex_byte(b0) + xa_hex_byte(b1))
 
 # Format a 32-bit integer as eight little-endian lowercase hex characters.
-def xa_hex_u32(n):
+def xa_hex_u32(n: int) -> str:
     u = (n & 4294967295)
     lo = (u & 65535)
     hi = (u >> 16)
     return (xa_hex_u16(lo) + xa_hex_u16(hi))
 
 # Format a 64-bit integer as sixteen little-endian lowercase hex characters.
-def xa_hex_u64(n):
+def xa_hex_u64(n) -> str:
     lo = (n % 4294967296)
     diff = (n - lo)
     q = al_div(diff, 4294967296)
@@ -2853,7 +2872,7 @@ def xa_hex_u64(n):
     return (xa_hex_u32(lo) + xa_hex_u32(hi))
 
 # Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
-def xa_hex_zeros_loop(cnt, acc):
+def xa_hex_zeros_loop(cnt: int, acc: XaIrStrList) -> str:
     if (cnt <= 0):
         return xa_join_rev(acc)
     elif (cnt >= 8):
@@ -2862,7 +2881,7 @@ def xa_hex_zeros_loop(cnt, acc):
         return xa_hex_zeros_loop(al_wrap((cnt - 1)), cons("00", acc))
 
 # Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator.
-def xa_hex_str_loop(s, idx, lim, acc):
+def xa_hex_str_loop(s: str, idx: int, lim: int, acc: XaIrStrList) -> str:
     if (idx >= lim):
         return xa_join_rev(acc)
     else:
@@ -2870,47 +2889,47 @@ def xa_hex_str_loop(s, idx, lim, acc):
         return xa_hex_str_loop(s, al_wrap((idx + 1)), lim, cons(xa_hex_byte(cc), acc))
 
 # Encode a raw byte string into lowercase hex for ELF hex output.
-def xa_hex_ascii(s):
+def xa_hex_ascii(s: str) -> str:
     return xa_hex_str_loop(s, 0, al_len(s), None)
 
 # Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63).
-def xa_pk1(b0):
+def xa_pk1(b0: int) -> int:
     return (72057594037927936 | (b0 & 255))
 
 # Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte).
-def xa_pk2(b0, b1):
+def xa_pk2(b0: int, b1: int) -> int:
     return (144115188075855872 | ((b0 & 255) | al_wrap(((b1 & 255) << 8))))
 
 # Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte).
-def xa_pk3(b0, b1, b2):
+def xa_pk3(b0: int, b1: int, b2: int) -> int:
     return (216172782113783808 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | al_wrap(((b2 & 255) << 16)))))
 
 # Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte).
-def xa_pk4(b0, b1, b2, b3):
+def xa_pk4(b0: int, b1: int, b2: int, b3: int) -> int:
     return (288230376151711744 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | al_wrap(((b3 & 255) << 24))))))
 
 # Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte).
-def xa_pk5(b0, b1, b2, b3, b4):
+def xa_pk5(b0: int, b1: int, b2: int, b3: int, b4: int) -> int:
     return (360287970189639680 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | (al_wrap(((b3 & 255) << 24)) | al_wrap(((b4 & 255) << 32)))))))
 
 # Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte).
-def xa_pk6(b0, b1, b2, b3, b4, b5):
+def xa_pk6(b0: int, b1: int, b2: int, b3: int, b4: int, b5: int) -> int:
     return (432345564227567616 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | (al_wrap(((b3 & 255) << 24)) | (al_wrap(((b4 & 255) << 32)) | al_wrap(((b5 & 255) << 40))))))))
 
 # Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63).
-def xa_pk_u32(n):
+def xa_pk_u32(n: int) -> int:
     return (288230376151711744 | (n & 4294967295))
 
 # Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk.
-def xa_pk1_u32(b0, n):
+def xa_pk1_u32(b0: int, n: int) -> int:
     return (360287970189639680 | ((b0 & 255) | al_wrap(((n & 4294967295) << 8))))
 
 # Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk.
-def xa_pk2_u32(b0, b1, n):
+def xa_pk2_u32(b0: int, b1: int, n: int) -> int:
     return (432345564227567616 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | al_wrap(((n & 4294967295) << 16)))))
 
 # Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk.
-def xa_pk3_u32(b0, b1, b2, n):
+def xa_pk3_u32(b0: int, b1: int, b2: int, n: int) -> int:
     return (504403158265495552 | ((b0 & 255) | (al_wrap(((b1 & 255) << 8)) | (al_wrap(((b2 & 255) << 16)) | al_wrap(((n & 4294967295) << 24))))))
 
 # Emit a 64-bit little-endian integer as two 4-byte packed chunks onto the raw byte stream.
@@ -2972,38 +2991,38 @@ def xa_chk_i32_lbl(n, lbl):
         raise RuntimeError(("32-bit immediate/disp/rel out of range: " + xa_gas_lbl(lbl)))
 
 # Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
-def xa_i8_fits(n):
+def xa_i8_fits(n: int) -> bool:
     return (al_bool((n >= -128)) and al_bool((n <= 127)))
 
 # Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
-def xa_reg_hi(r):
+def xa_reg_hi(r: int) -> int:
     if (r >= 8):
         return 1
     else:
         return 0
 
 # Extract the low 3-bit hardware register encoding field (0..7).
-def xa_reg_lo(r):
+def xa_reg_lo(r: int) -> int:
     return (r & 7)
 
 # Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B).
-def xa_rex(w, r, x, b):
+def xa_rex(w: int, r: int, x: int, b: int) -> int:
     return (64 | (al_wrap((w << 3)) | (al_wrap((r << 2)) | (al_wrap((x << 1)) | b))))
 
 # Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`.
-def xa_rex_w1(rhi, bhi):
+def xa_rex_w1(rhi: int, bhi: int) -> int:
     return (72 | (al_wrap((rhi << 2)) | bhi))
 
 # Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`.
-def xa_rex_rb(w, rhi, bhi):
+def xa_rex_rb(w: int, rhi: int, bhi: int) -> int:
     return ((64 | al_wrap((w << 3))) | (al_wrap((rhi << 2)) | bhi))
 
 # Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set.
-def xa_rex_b(bhi):
+def xa_rex_b(bhi: int) -> int:
     return (72 | bhi)
 
 # Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm).
-def xa_modrm(m, reg, rm):
+def xa_modrm(m: int, reg: int, rm: int) -> int:
     return (al_wrap((m << 6)) | (al_wrap((reg << 3)) | rm))
 
 # O1 streaming peephole emitter: folds push/pop, jmp-to-next-label, redundant movs, and dead imm loads.
@@ -3683,7 +3702,7 @@ def xa_peephole_o2(insts):
         return head(p1)
 
 # Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
-def xa_gas_mem(base, disp):
+def xa_gas_mem(base: int, disp: int) -> str:
     bn = xa_reg_name(base)
     if al_equal(disp, 0):
         return xa_cat3("[", bn, "]")
@@ -3694,7 +3713,7 @@ def xa_gas_mem(base, disp):
         return xa_cat5("[", bn, " - ", str(negd), "]")
 
 # Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly.
-def xa_gas_idxmem_disp(base, idx, scale, disp):
+def xa_gas_idxmem_disp(base: int, idx: int, scale: int, disp: int) -> str:
     bn = xa_reg_name(base)
     iname = xa_reg_name(idx)
     idxpart = (iname if al_equal(scale, 1) else (iname + ("*" + str(scale))))
@@ -3702,11 +3721,11 @@ def xa_gas_idxmem_disp(base, idx, scale, disp):
     return ("[" + (bn + (" + " + (idxpart + (dpart + "]")))))
 
 # Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
-def xa_gas_idxmem(base, idx, scale):
+def xa_gas_idxmem(base: int, idx: int, scale: int) -> str:
     return xa_gas_idxmem_disp(base, idx, scale, 0)
 
 # Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
-def xa_gas_bytes_loop(s, idx, lim, acc):
+def xa_gas_bytes_loop(s: str, idx: int, lim: int, acc: XaIrStrList) -> str:
     if (idx >= lim):
         return xa_join_rev(acc)
     else:
@@ -3718,7 +3737,7 @@ def xa_gas_bytes_loop(s, idx, lim, acc):
             return xa_gas_bytes_loop(s, al_wrap((idx + 1)), lim, cons(piece, cons(", ", acc)))
 
 # Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
-def xa_gas_alu_op(op):
+def xa_gas_alu_op(op: int) -> str:
     __xar_case_k = op
     if al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 11):
         return "add"
@@ -3748,7 +3767,7 @@ def xa_gas_alu_op(op):
         return "imul"
 
 # Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
-def xa_gas_ascii(s):
+def xa_gas_ascii(s: str) -> str:
     if al_num_eq(al_len(s), 0):
         return ""
     else:
@@ -4119,20 +4138,20 @@ def xa_gas_yyy(pfx, ydst, ysrc1, ysrc2):
     return xa_cat5(pfx, xa_ymm_name(ydst), ", ", xa_ymm_name(ysrc1), xa_cat3(", ", xa_ymm_name(ysrc2), "\n"))
 
 # Format a generic two-operand Intel-syntax GAS ALU instruction line.
-def xa_gas_alu_line(pfx, lhs, rhs):
+def xa_gas_alu_line(pfx: str, lhs: str, rhs: str) -> str:
     head_2 = (pfx + " ")
     tail_2 = (", " + rhs)
     return xa_cat4(head_2, lhs, tail_2, "\n")
 
 # Tail-recursively render an entire normalized IR list into Intel-syntax GAS text.
-def xa_emit_gas_loop(insts, acc):
+def xa_emit_gas_loop(insts: list[Any], acc: XaIrStrList) -> str:
     if (insts is None):
         return xa_join_rev(acc)
     else:
         return xa_emit_gas_loop(tail(insts), cons(xa_gas_inst(head(insts)), acc))
 
 # Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
-def xa_emit_gas(codeinsts, datainsts, bsssize):
+def xa_emit_gas(codeinsts: list[Any], datainsts: list[Any], bsssize: int) -> str:
     hdr = ".intel_syntax noprefix\n.text\n.global _start\n"
     ctxt = xa_emit_gas_loop(xa_norm_insts(codeinsts), None)
     dhdr = "\n.data\n.p2align 3\n"
@@ -4141,7 +4160,7 @@ def xa_emit_gas(codeinsts, datainsts, bsssize):
     return xa_cat5(hdr, ctxt, dhdr, dtxt, btxt)
 
 # Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-def xa_mem_tail_len(base, disp):
+def xa_mem_tail_len(base: int, disp: int) -> int:
     bl = (base & 7)
     sib = (1 if al_num_eq(bl, 4) else 0)
     if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
@@ -4152,7 +4171,7 @@ def xa_mem_tail_len(base, disp):
         return al_wrap((5 + sib))
 
 # Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
-def xa_idx_disp(ins):
+def xa_idx_disp(ins: list[Any]) -> int:
     t4 = tail(tail(tail(tail(ins))))
     if pairp(t4):
         return head(t4)
@@ -4160,7 +4179,7 @@ def xa_idx_disp(ins):
         return 0
 
 # Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-def xa_idx_disp_tail_len(base, disp):
+def xa_idx_disp_tail_len(base: int, disp: int) -> int:
     bl = (base & 7)
     if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
         return 2
@@ -4170,11 +4189,11 @@ def xa_idx_disp_tail_len(base, disp):
         return 6
 
 # Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
-def xa_idx_tail_len(base):
+def xa_idx_tail_len(base: int) -> int:
     return xa_idx_disp_tail_len(base, 0)
 
 # Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
-def xa_align8_pad(n):
+def xa_align8_pad(n: int) -> int:
     rem = (n & 7)
     if al_num_eq(rem, 0):
         return 0
@@ -4182,7 +4201,7 @@ def xa_align8_pad(n):
         return al_wrap((8 - rem))
 
 # Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
-def xa_align16_pad(n):
+def xa_align16_pad(n: int) -> int:
     rem = (n & 15)
     if al_num_eq(rem, 0):
         return 0
@@ -6410,7 +6429,7 @@ def xa_stream_finish_jit(sst, udata, jitvbase):
     return [totbytes, dataoff, initaddr, expaddr, gsaddr, geaddr, chunks]
 
 # Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-def xa_pk_hex_loop(val, cnt, acc):
+def xa_pk_hex_loop(val: int, cnt: int, acc: XaIrStrList) -> str:
     if (cnt <= 0):
         return xa_join_rev(acc)
     else:
@@ -6419,7 +6438,7 @@ def xa_pk_hex_loop(val, cnt, acc):
         return xa_pk_hex_loop(nxt, al_wrap((cnt - 1)), cons(xa_hex_byte(b), acc))
 
 # Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-def xa_pvec_chunk_hex_loop(pvec, plen, rvec, rlen, pi, ri, acc):
+def xa_pvec_chunk_hex_loop(pvec: list[int], plen: int, rvec: list[int], rlen: int, pi: int, ri: int, acc: XaIrStrList) -> str:
     if (pi >= plen):
         return xa_join_rev(acc)
     else:
@@ -6430,7 +6449,7 @@ def xa_pvec_chunk_hex_loop(pvec, plen, rvec, rlen, pi, ri, acc):
         return xa_pvec_chunk_hex_loop(pvec, plen, rvec, rlen, al_wrap((pi + 1)), nri, cons(h, acc))
 
 # Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-def xa_chunk_to_hex(ch):
+def xa_chunk_to_hex(ch) -> str:
     if stringp(ch):
         return xa_hex_ascii(ch)
     elif vecp(ch):
@@ -6444,7 +6463,7 @@ def xa_chunk_to_hex(ch):
         return xa_pk_hex_loop(ch, cnt, None)
 
 # Tail-recursively convert an entire packed ELF chunk list into one hex string.
-def xa_chunks_to_hex_loop(xs, acc):
+def xa_chunks_to_hex_loop(xs: list[Any], acc: XaIrStrList) -> str:
     if (xs is None):
         return xa_join_rev(acc)
     else:

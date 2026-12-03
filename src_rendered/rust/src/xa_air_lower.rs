@@ -3,17 +3,36 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
+/// List of SSA variable names, diagnostic messages, or reserved identifier strings.
+pub type XaAirLStrList = Vec<String>;
+
+/// List of generated or parameter symbol names in AST lowering.
+pub type XaAirLSymList = Vec<Symbol>;
+
+/// Pair of AIR-H opcode strings for compound accessor expansions (`cadr`/`cddr`/etc.).
+pub type XaAirLStrPair = (String, String);
+
+/// String-to-string lookup map used by lowering environments and kind maps.
+pub type XaAirLStrMap = HashMap<String, String>;
+
+/// String membership set used by Tarjan SCC and f64 box-elision analyses.
+pub type XaAirLStrSet = HashMap<String, bool>;
+
+/// Function-name to effect-bitmask map used by interprocedural effect summarization.
+pub type XaAirLEffMap = HashMap<String, i64>;
+
 /// Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]).
-pub fn xa_air_l_fixnum_fits(n: Val) -> Val {
+pub fn xa_air_l_fixnum_fits(n: Val) -> bool {
     ((n >= -1152921504606846976) && (n <= 1152921504606846975))
 }
 
 /// Test whether a value is a symbol whose print name equals the target string.
-pub fn xa_air_l_sym_eq(s: Val, target: Val) -> Val {
+pub fn xa_air_l_sym_eq(s: Val, target: String) -> bool {
     (symbolp(s) && (symbol_to_string(s) == target))
 }
 
@@ -27,7 +46,7 @@ pub fn xa_air_l_head_name(expr: Val) -> Val {
 }
 
 /// Concatenate verifier error entries into a single `; `-delimited diagnostic string.
-pub fn xa_air_l_join_errs(errs: Val, acc: Val) -> Val {
+pub fn xa_air_l_join_errs(errs: Val, acc: String) -> String {
     if errs.is_none() {
         acc
     } else if pairp(errs) {
@@ -46,7 +65,7 @@ pub fn xa_air_l_join_errs(errs: Val, acc: Val) -> Val {
 }
 
 /// Build an AIR return-type list containing the requested count of `val` entries.
-pub fn xa_air_l_n_vals(n: Val, acc: Val) -> Val {
+pub fn xa_air_l_n_vals(n: i64, acc: XaAirLStrList) -> XaAirLStrList {
     if (n <= 0) {
         acc
     } else {
@@ -55,7 +74,7 @@ pub fn xa_air_l_n_vals(n: Val, acc: Val) -> Val {
 }
 
 /// Take the first N elements of a list, padding missing tail slots with nil.
-pub fn xa_air_l_take_n(xs: Val, n: Val, acc: Val) -> Val {
+pub fn xa_air_l_take_n(xs: Vec<Val>, n: i64, acc: Vec<Val>) -> Vec<Val> {
     if (n <= 0) {
         reverse(acc)
     } else if xs.is_none() {
@@ -66,7 +85,7 @@ pub fn xa_air_l_take_n(xs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Wrap SSA variable names into `(var <name>)` AIR instruction operands.
-pub fn xa_air_l_map_vars(vnames: Val, acc: Val) -> Val {
+pub fn xa_air_l_map_vars(vnames: XaAirLStrList, acc: Vec<Val>) -> Vec<Val> {
     if vnames.is_none() {
         reverse(acc)
     } else {
@@ -75,7 +94,7 @@ pub fn xa_air_l_map_vars(vnames: Val, acc: Val) -> Val {
 }
 
 /// Recognize `!`-prefixed capability or annotation symbols (length > 1, leading `!`).
-pub fn xa_air_l_bang_sym_p(x: Val) -> Val {
+pub fn xa_air_l_bang_sym_p(x: Val) -> bool {
     (if symbolp(x) { {
     let s = symbol_to_string(x);
     ((s.len() > 1) && (al_at(s, 0) == 33))
@@ -83,7 +102,7 @@ pub fn xa_air_l_bang_sym_p(x: Val) -> Val {
 }
 
 /// Check that a syntactic keyword is not shadowed by a lexical binding or user function.
-pub fn xa_air_l_kw_free_p(nm: Val, env: Val, fn_sigs: Val) -> Val {
+pub fn xa_air_l_kw_free_p(nm: String, env: Val, fn_sigs: Val) -> bool {
     ((xa_sb_has_p(nm, env)).is_none() && (xa_sb_has_p(nm, fn_sigs)).is_none())
 }
 
@@ -667,9 +686,11 @@ pub fn xa_air_l_guard_kind(typ: Val) -> Val {
         let hs = string_downcase(symbol_to_string(head(typ)));
         if (hs == "pair") {
             "pair"
-        } else if ((hs == "vec") || (hs == "vector")) {
+        } else if (hs == "list") {
+            "list"
+        } else if ((hs == "vec") || (hs == "vector") || (hs == "!vec")) {
             "vec"
-        } else if (hs == "map") {
+        } else if ((hs == "map") || (hs == "!map")) {
             "map"
         } else {
             None
@@ -1708,7 +1729,7 @@ pub fn xa_air_l_pred_kind(hn: Val) -> Val {
 }
 
 /// Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode.
-pub fn xa_air_l_cmp_op(hn: Val) -> Val {
+pub fn xa_air_l_cmp_op(hn: String) -> Val {
     if (hn == "<") {
         "h.lt"
     } else if (hn == "<=") {
@@ -1739,7 +1760,7 @@ pub fn xa_air_l_cmp_op(hn: Val) -> Val {
 }
 
 /// Map a unary structural builtin (`car`, `cdr`, `vec-len`, `string-length`) to its AIR-H opcode.
-pub fn xa_air_l_unary_h_op(hn: Val) -> Val {
+pub fn xa_air_l_unary_h_op(hn: String) -> Val {
     if (hn == "car") {
         "h.car"
     } else if (hn == "cdr") {
@@ -1754,7 +1775,7 @@ pub fn xa_air_l_unary_h_op(hn: Val) -> Val {
 }
 
 /// Expand 2-deep cons accessors (`cadr`, `cddr`, `caar`, `cdar`) into ordered pairs of `h.car`/`h.cdr` opcodes.
-pub fn xa_air_l_compound_pair_ops(hn: Val) -> Val {
+pub fn xa_air_l_compound_pair_ops(hn: String) -> Val {
     if (hn == "cadr") {
         cons("h.cdr", "h.car")
     } else if (hn == "cddr") {
@@ -1769,7 +1790,7 @@ pub fn xa_air_l_compound_pair_ops(hn: Val) -> Val {
 }
 
 /// Map a binary fixnum, pair, vector, string-byte, or map builtin to its AIR-H opcode.
-pub fn xa_air_l_binary_h_op(hn: Val) -> Val {
+pub fn xa_air_l_binary_h_op(hn: String) -> Val {
     if (hn == "fx+") {
         "h.fx.add"
     } else if (hn == "fx*") {
@@ -5446,7 +5467,7 @@ pub fn xa_air_l_build_leff_adj(infos: Val, leff_m: Val, adj_m: Val) -> Val {
 }
 
 /// Linear membership test for a string in a callee list (used to detect direct self-recursion cycles).
-pub fn xa_air_l_has_str_p(xs: Val, target: Val) -> Val {
+pub fn xa_air_l_has_str_p(xs: XaAirLStrList, target: String) -> bool {
     if xs.is_none() {
         None
     } else if (head(xs) == target) {
@@ -5457,7 +5478,7 @@ pub fn xa_air_l_has_str_p(xs: Val, target: Val) -> Val {
 }
 
 /// Pop nodes off Tarjan's SCC stack down to the component root and remove them from the on-stack set.
-pub fn xa_air_l_tarjan_pop_scc(scc_stk: Val, on_scc: Val, root: Val, scc_acc: Val) -> Val {
+pub fn xa_air_l_tarjan_pop_scc(scc_stk: XaAirLStrList, on_scc: XaAirLStrSet, root: String, scc_acc: XaAirLStrList) -> Vec<Val> {
     if scc_stk.is_none() {
         vec![scc_acc, None, on_scc]
     } else {
@@ -5474,7 +5495,7 @@ pub fn xa_air_l_tarjan_pop_scc(scc_stk: Val, on_scc: Val, root: Val, scc_acc: Va
 }
 
 /// Bitwise-OR the already-solved effect summaries of all outgoing callees from a node in an SCC.
-pub fn xa_air_l_scc_callees_eff(callees: Val, eff_m: Val, acc: Val) -> Val {
+pub fn xa_air_l_scc_callees_eff(callees: XaAirLStrList, eff_m: XaAirLEffMap, acc: i64) -> i64 {
     if callees.is_none() {
         acc
     } else {
@@ -5657,7 +5678,7 @@ pub fn xa_air_l_lower_mod_forms_opts(mod_name: Val, forms: Val, top_fn_name: Val
 }
 
 /// Test whether a string appears in a list of strings (used for reserved-name and capability-list checks).
-pub fn xa_air_l_cmod_in_str_list_p(s: Val, xs: Val) -> Val {
+pub fn xa_air_l_cmod_in_str_list_p(s: String, xs: XaAirLStrList) -> bool {
     if xs.is_none() {
         None
     } else if (s == head(xs)) {
@@ -5668,7 +5689,7 @@ pub fn xa_air_l_cmod_in_str_list_p(s: Val, xs: Val) -> Val {
 }
 
 /// Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-pub fn xa_air_l_cmod_tag_sym_name(pt: Val) -> Val {
+pub fn xa_air_l_cmod_tag_sym_name(pt: String) -> String {
     let low = string_downcase(pt);
     if ((low.len() >= 7) && ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) {
         concat("__struct_", (&low[7..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
@@ -5678,7 +5699,7 @@ pub fn xa_air_l_cmod_tag_sym_name(pt: Val) -> Val {
 }
 
 /// Collapse a function body expression list into a single expression (wrapping multi-form bodies in `progn`).
-pub fn xa_air_l_cmod_body_expr(body: Val) -> Val {
+pub fn xa_air_l_cmod_body_expr(body: Vec<Val>) -> Val {
     if body.is_none() {
         None
     } else if tail(body).is_none() {
@@ -5693,6 +5714,8 @@ pub fn xa_air_l_cmod_body_expr(body: Val) -> Val {
 pub fn xa_air_l_cmod_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
     if (!stringp(pt)) {
         None
+    } else if (pt == "pvec") {
+        vec![sym("and"), vec![sym("__xa_b_vecp"), var_sym], vec![sym("__xa_b_fx="), vec![sym("__xa_b_vec-len"), var_sym], 5], vec![sym("__xa_b_eq"), vec![sym("__xa_b_vec-ref"), var_sym, 0], vec![sym("quote"), sym("__pvec")]]]
     } else {
         let nf = xa_typ_struct_nf(pt, cmod);
         if numberp(nf) {
@@ -5746,7 +5769,7 @@ pub fn xa_air_l_cmod_has_struct_param_p(ptypes: Val, cmod: Val) -> Val {
 }
 
 /// Zip parameter symbols with their declared types in reverse order for inside-out guard wrapping.
-pub fn xa_air_l_cmod_rev_param_types(params: Val, ptypes: Val, pacc: Val, tacc: Val) -> Val {
+pub fn xa_air_l_cmod_rev_param_types(params: Vec<Val>, ptypes: Vec<Val>, pacc: Vec<Val>, tacc: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
     if params.is_none() {
         cons(pacc, tacc)
     } else {
@@ -5757,7 +5780,7 @@ pub fn xa_air_l_cmod_rev_param_types(params: Val, ptypes: Val, pacc: Val, tacc: 
 }
 
 /// Wrap a function body in nested `if` runtime struct/ADT parameter guards preserving left-to-right check order.
-pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Val, rptypes: Val, body: Val, cmod: Val) -> Val {
+pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Vec<Val>, rptypes: Vec<Val>, body: Vec<Val>, cmod: Val) -> Vec<Val> {
     if (rparams.is_none() || rptypes.is_none()) {
         body
     } else {
@@ -5772,13 +5795,13 @@ pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Val, rptypes: Val, body: Val
 /// The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
 /// `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 /// are alpha-renamed first.
-pub fn xa_air_l_cmod_guard_reserved_names() -> Val {
+pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
     vec!["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
 }
 
 /// Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 /// struct/ADT guards.
-pub fn xa_air_l_cmod_any_reserved_param_p(params: Val) -> Val {
+pub fn xa_air_l_cmod_any_reserved_param_p(params: Vec<Val>) -> bool {
     if params.is_none() {
         None
     } else if (symbolp(head(params)) && al_truthy(xa_air_l_cmod_in_str_list_p(head(params).to_string(), xa_air_l_cmod_guard_reserved_names()))) {
@@ -5790,7 +5813,7 @@ pub fn xa_air_l_cmod_any_reserved_param_p(params: Val) -> Val {
 
 /// Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 /// by user parameters.
-pub fn xa_air_l_cmod_guard_fresh_params(params: Val, idx: Val, acc: Val) -> Val {
+pub fn xa_air_l_cmod_guard_fresh_params(params: Vec<Val>, idx: i64, acc: XaAirLSymList) -> XaAirLSymList {
     if params.is_none() {
         reverse(acc)
     } else {
@@ -5800,7 +5823,7 @@ pub fn xa_air_l_cmod_guard_fresh_params(params: Val, idx: Val, acc: Val) -> Val 
 
 /// Recognize a single-expression body calling `__xa_raw_i64_ref` (whose i64 result can be a bignum,
 /// skipping a fixnum-only return guard).
-pub fn xa_air_l_cmod_raw_i64_ref_p(body: Val) -> Val {
+pub fn xa_air_l_cmod_raw_i64_ref_p(body: Vec<Val>) -> bool {
     if (pairp(body) && tail(body).is_none()) {
         let e = head(body);
         (pairp(e) && (symbolp(head(e)) && (head(e).to_string() == "__xa_raw_i64_ref")))
@@ -5838,7 +5861,7 @@ pub fn xa_air_l_cmod_raw_i64_ctor_p(rtype: Val, body: Val, cmod: Val) -> Val {
 pub fn xa_air_l_cmod_type_sym_name(tc: Val, allowbig: Val) -> Val {
     if (al_truthy(allowbig) && (tc == 1)) {
         None
-    } else if (tc.is_none() || (tc == 0) || (tc == "bool")) {
+    } else if (tc.is_none() || (tc == 0) || (tc == "bool") || (tc == "pvec")) {
         None
     } else if (tc == 1) {
         "i64"
@@ -7198,7 +7221,7 @@ pub fn xa_air_h2l_known_vec_new_p(opnd: Val, valtbl: Val) -> Val {
 }
 
 /// Repeatedly divide by 2 to find the exponent `k` (<= 59) of a power-of-two integer, or return -1.
-pub fn xa_air_h2l_pow2_exp_loop(n: Val, k: Val) -> Val {
+pub fn xa_air_h2l_pow2_exp_loop(n: Val, k: i64) -> i64 {
     if (k > 59) {
         -1
     } else if (n == 1) {
@@ -7211,7 +7234,7 @@ pub fn xa_air_h2l_pow2_exp_loop(n: Val, k: Val) -> Val {
 }
 
 /// Return `k >= 1` when `n` is a positive integer power of two (`2^k`), or -1 otherwise.
-pub fn xa_air_h2l_pow2_exp(n: Val) -> Val {
+pub fn xa_air_h2l_pow2_exp(n: Val) -> i64 {
     if ((!numberp(n)) || f64p(n) || (n <= 1)) {
         -1
     } else {
@@ -7220,7 +7243,7 @@ pub fn xa_air_h2l_pow2_exp(n: Val) -> Val {
 }
 
 /// Compute `2^k` iteratively for building power-of-two modulo bitmasks.
-pub fn xa_air_h2l_pow2_val_loop(k: Val, acc: Val) -> Val {
+pub fn xa_air_h2l_pow2_val_loop(k: i64, acc: Val) -> Val {
     if (k <= 0) {
         acc
     } else {
@@ -8888,18 +8911,18 @@ pub fn xa_air_h2l_scan_f64_uses_blks(blocks: Val, b: Val, nb: Val, valtbl: Val, 
 }
 
 /// Subtract `must-box` variables from box-elision candidates to form the final `elide-box-set`.
-pub fn xa_air_h2l_build_elide_set(cands: Val, must_box: Val, acc: Val) -> Val {
+pub fn xa_air_h2l_build_elide_set(cands: XaAirLStrList, must_box: XaAirLStrSet, acc: XaAirLStrSet) -> XaAirLStrSet {
     if cands.is_none() {
         acc
     } else {
         let v = head(cands);
-        xa_air_h2l_build_elide_set(tail(cands), must_box, (if al_truthy(xa_sb_has_p(v, must_box)) { acc } else { xa_sb_put(v, true, acc) }))
+        xa_air_h2l_build_elide_set(tail(cands), must_box, (if must_box.contains_key(v) { acc } else { map_put(acc, v, true) }))
     }
 }
 
 /// Compute the set of f64-producing SSA destinations used exclusively by same-block inline f64 consumers
 /// so their heap boxing can be skipped.
-pub fn xa_air_h2l_f64_elide_set(blocks: Val, nb: Val, valtbl: Val, subst: Val, kmap: Val) -> Val {
+pub fn xa_air_h2l_f64_elide_set(blocks: Vec<Val>, nb: i64, valtbl: Val, subst: Val, kmap: Val) -> XaAirLStrSet {
     let dr = xa_air_h2l_scan_f64_defs_blks(blocks, 0, nb, valtbl, subst, kmap, HashMap::new(), None);
     let cands = tail(dr);
     if cands.is_none() {
@@ -8939,7 +8962,7 @@ pub fn xa_air_h2l_blks_loop(blocks: Val, b: Val, nb: Val, valtbl: Val, st: Val) 
 }
 
 /// Check whether a block contains any arena or catch region enter/exit instruction.
-pub fn xa_air_h2l_insts_has_region_p(insts: Val, i: Val, n: Val) -> Val {
+pub fn xa_air_h2l_insts_has_region_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
     } else {
@@ -8954,7 +8977,7 @@ pub fn xa_air_h2l_insts_has_region_p(insts: Val, i: Val, n: Val) -> Val {
 
 /// Check whether a function contains any region or handler block (which disables shared trap blocks
 /// across region boundaries).
-pub fn xa_air_h2l_fn_has_region_p(blocks: Val, b: Val, nb: Val) -> Val {
+pub fn xa_air_h2l_fn_has_region_p(blocks: Vec<Val>, b: i64, nb: i64) -> bool {
     if (b >= nb) {
         None
     } else {

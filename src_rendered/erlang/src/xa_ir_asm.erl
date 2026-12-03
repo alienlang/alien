@@ -1,48 +1,78 @@
 % [Alien pure view (erlang) | 476 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_build_fwd_loop/2, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_next_real_ins/1, xa_peep_o2_emit_mov/4, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/3, xa_vex_b2/2, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_raw/2, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/8, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_p2_memop/12, xa_stream_fn_p2_movri/9, xa_stream_fn_p2_aluri/10, xa_stream_fn_p2_testri/9, xa_stream_fn_pass2_loop/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_loop/3, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
+-export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
+
+%% List of string chunks, label names, or mnemonics used across IR and assembler passes.
+-type xa_ir_str_list() :: list(string()).
+
+%% List of fixnum integers used for register indices, opcodes, and packed byte chunks.
+-type xa_ir_int_list() :: list(integer()).
+
+%% Pair of strings for two-part assembler and label records.
+-type xa_ir_str_pair() :: {string(), string()}.
+
+%% Pair of fixnum integers for offset/size and code/data records.
+-type xa_ir_int_pair() :: {integer(), integer()}.
+
+%% String-to-integer map alias for assembler label and symbol tables.
+-type xa_ir_id_map() :: #{string() => integer()}.
+
+%% String membership set alias for assembler label and routine tables.
+-type xa_ir_str_set() :: #{string() => boolean()}.
 
 %% Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
+% -spec make_xa_elfres(string(), integer(), integer(), integer(), any()) -> list().
 make_xa_elfres(Xaerhex, Xaerbytes, Xaercode, Xaerdata, Xaerlabels) ->
     [Xaerhex, Xaerbytes, Xaercode, Xaerdata, Xaerlabels].
 
 %% Extract the hex-encoded ELF image string from an ELF emission result.
+% -spec xa_elfres_xaerhex(list()) -> string().
 xa_elfres_xaerhex(Item) ->
     al_nth(0, Item).
 
 %% Extract the total ELF file byte length from an ELF emission result.
+% -spec xa_elfres_xaerbytes(list()) -> integer().
 xa_elfres_xaerbytes(Item) ->
     al_nth(1, Item).
 
 %% Extract the .text machine-code byte length from an ELF emission result.
+% -spec xa_elfres_xaercode(list()) -> integer().
 xa_elfres_xaercode(Item) ->
     al_nth(2, Item).
 
 %% Extract the .data section byte length from an ELF emission result.
+% -spec xa_elfres_xaerdata(list()) -> integer().
 xa_elfres_xaerdata(Item) ->
     al_nth(3, Item).
 
 %% Extract the final label-to-vaddr map from an ELF emission result.
+% -spec xa_elfres_xaerlabels(list()) -> any().
 xa_elfres_xaerlabels(Item) ->
     al_nth(4, Item).
 
 %% Concatenate two strings using Stage-0-safe fixed-arity cat.
+% -spec xa_cat2(string(), string()) -> string().
 xa_cat2(S1, S2) ->
     (S1 ++ S2).
 
 %% Concatenate three strings using Stage-0-safe fixed-arity cat.
+% -spec xa_cat3(string(), string(), string()) -> string().
 xa_cat3(S1, S2, S3) ->
     (S1 ++ S2 ++ S3).
 
 %% Concatenate four strings without variadic cat overhead in Stage-0.
+% -spec xa_cat4(string(), string(), string(), string()) -> string().
 xa_cat4(S1, S2, S3, S4) ->
     (S1 ++ (S2 ++ S3 ++ S4)).
 
 %% Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility.
+% -spec xa_cat5(string(), string(), string(), string(), string()) -> string().
 xa_cat5(S1, S2, S3, S4, S5) ->
     (S1 ++ xa_cat4(S2, S3, S4, S5)).
 
 %% Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying.
+% -spec xa_join_pass(xa_ir_str_list(), xa_ir_str_list()) -> xa_ir_str_list().
 xa_join_pass(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -54,6 +84,7 @@ xa_join_pass(Xs, Acc) ->
     end.
 
 %% Concatenate a list of string chunks in O(n log n) via repeated pairwise merges.
+% -spec xa_join_chunks(xa_ir_str_list()) -> string().
 xa_join_chunks(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> "";
@@ -64,10 +95,12 @@ xa_join_chunks(Xs) ->
     end.
 
 %% Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation.
+% -spec xa_join_rev(xa_ir_str_list()) -> string().
 xa_join_rev(Revxs) ->
     xa_join_chunks(lists:reverse(Revxs)).
 
 %% Tail-recursively prepend elements of a list in reverse order onto an accumulator.
+% -spec xa_rev_prepend(list(), list()) -> list().
 xa_rev_prepend(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -75,10 +108,12 @@ xa_rev_prepend(Xs, Acc) ->
     end.
 
 %% Append two lists tail-recursively without non-tail recursion under Stage-0.
+% -spec xa_append_fast(list(), list()) -> list().
 xa_append_fast(Xs, Ys) ->
     xa_rev_prepend(lists:reverse(Xs), Ys).
 
 %% Tail-recursive list-length counter used by IR and Alien-S validation.
+% -spec xa_list_len_loop(list(), integer()) -> integer().
 xa_list_len_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -86,14 +121,17 @@ xa_list_len_loop(Xs, Acc) ->
     end.
 
 %% Compute the length of a proper list in O(n) without risking Stage-0 stack overflow.
+% -spec xa_list_len(list()) -> integer().
 xa_list_len(Xs) ->
     xa_list_len_loop(Xs, 0).
 
 %% Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
+% -spec xa_op_id_bad(string()) -> integer().
 xa_op_id_bad(Op) ->
     error(("Unknown IR opcode: " ++ Op)).
 
 %% Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+% -spec xa_op_id_a(string()) -> integer().
 xa_op_id_a(Op) ->
     case (Op =:= "add-ri") of
         true -> 11;
@@ -131,6 +169,7 @@ xa_op_id_a(Op) ->
     end.
 
 %% Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
+% -spec xa_op_id_c(string()) -> integer().
 xa_op_id_c(Op) ->
     case (Op =:= "cmp-ri") of
         true -> 10;
@@ -168,6 +207,7 @@ xa_op_id_c(Op) ->
     end.
 
 %% Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
+% -spec xa_op_id_m(string()) -> integer().
 xa_op_id_m(Op) ->
     case (Op =:= "mov-rr") of
         true -> 1;
@@ -205,6 +245,7 @@ xa_op_id_m(Op) ->
     end.
 
 %% Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
+% -spec xa_op_id_m2(string()) -> integer().
 xa_op_id_m2(Op) ->
     case (Op =:= "mov-xr32") of
         true -> 43;
@@ -302,6 +343,7 @@ xa_op_id_m2(Op) ->
     end.
 
 %% Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
+% -spec xa_op_id_p(string()) -> integer().
 xa_op_id_p(Op) ->
     case (Op =:= "push") of
         true -> 18;
@@ -348,6 +390,7 @@ xa_op_id_p(Op) ->
     end.
 
 %% Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
+% -spec xa_op_id_s(string()) -> integer().
 xa_op_id_s(Op) ->
     case (Op =:= "sub-ri") of
         true -> 12;
@@ -400,6 +443,7 @@ xa_op_id_s(Op) ->
     end.
 
 %% Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
+% -spec xa_op_id_v(string()) -> integer().
 xa_op_id_v(Op) ->
     case (Op =:= "vzeroupper") of
         true -> 105;
@@ -431,6 +475,7 @@ xa_op_id_v(Op) ->
     end.
 
 %% Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
+% -spec xa_op_id_v2(string()) -> integer().
 xa_op_id_v2(Op) ->
     case (Op =:= "vmovups-ym") of
         true -> 121;
@@ -477,6 +522,7 @@ xa_op_id_v2(Op) ->
     end.
 
 %% Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
+% -spec xa_op_id(any()) -> integer().
 xa_op_id(Op) ->
     case is_number(Op) of
         true -> Op;
@@ -944,10 +990,12 @@ xa_sys_i64_p(V) ->
     (is_number(V) andalso (not is_float(V)) andalso (V >= (0 - (2147483648 * 4294967296))) andalso (V < (4294967296 * 4294967296))).
 
 %% Test whether a string begins with a given prefix without allocating slices when too short.
+% -spec xa_sys_prefix_p(string(), string()) -> boolean().
 xa_sys_prefix_p(Str1, Pfx) ->
     ((al_len(Str1) >= al_len(Pfx)) andalso (al_sub(Str1, 0, al_len(Pfx)) =:= Pfx)).
 
 %% Linear substring search used to classify Alien-S label names and allocator patterns.
+% -spec xa_sys_contains_loop(string(), string(), integer()) -> boolean().
 xa_sys_contains_loop(Str1, Pat, I) ->
     case ((I + al_len(Pat)) > al_len(Str1)) of
         true -> nil;
@@ -958,6 +1006,7 @@ xa_sys_contains_loop(Str1, Pat, I) ->
     end.
 
 %% Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation).
+% -spec xa_sys_digits_p(string(), integer()) -> boolean().
 xa_sys_digits_p(Str1, I) ->
     case (I >= al_len(Str1)) of
         true -> true;
@@ -968,10 +1017,12 @@ xa_sys_digits_p(Str1, I) ->
     end.
 
 %% Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide.
+% -spec xa_sys_gen_name_p(string(), string()) -> boolean().
 xa_sys_gen_name_p(Nm, Pfx) ->
     case al_truthy(xa_sys_prefix_p(Nm, (Pfx ++ ".L"))) of true -> case (al_len(Nm) > (al_len(Pfx) + 2)) of true -> xa_sys_digits_p(Nm, (al_len(Pfx) + 2)); false -> nil end; false -> nil end.
 
 %% Look up a local register alias in the Alien-S parameter/reg association list.
+% -spec xa_sys_env_find(list(), string()) -> any().
 xa_sys_env_find(Env, Nm) ->
     case (Env =:= nil orelse Env =:= []) of
         true -> nil;
@@ -982,6 +1033,7 @@ xa_sys_env_find(Env, Nm) ->
     end.
 
 %% Resolve an Alien-S register symbol through local aliases first, then hardware register names.
+% -spec xa_sys_reg_of(any(), list()) -> any().
 xa_sys_reg_of(X, Env) ->
     Nm = xa_sys_sym_name(X),
     case (Nm =:= nil orelse Nm =:= []) of
@@ -995,6 +1047,7 @@ xa_sys_reg_of(X, Env) ->
     end.
 
 %% Linear membership test over Alien-S keyword, ABI, register, and label lists.
+% -spec xa_sys_memq(A, list(A)) -> boolean().
 xa_sys_memq(X, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -1005,6 +1058,7 @@ xa_sys_memq(X, Xs) ->
     end.
 
 %% Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates.
+% -spec xa_sys_revapp(list(A), list(A)) -> list(A).
 xa_sys_revapp(Acc, Tail) ->
     case (Acc =:= nil orelse Acc =:= []) of
         true -> Tail;
@@ -2971,6 +3025,7 @@ xa_rt_epi_onto(Acc) ->
     xa_asm(Acc, mov_rm(15, 5, -32), mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret()).
 
 %% Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
+% -spec xa_str_cmp_rev(string(), string(), integer()) -> integer().
 xa_str_cmp_rev(S1, S2, Idx) ->
     case (Idx < 0) of
         true -> 0;
@@ -2987,6 +3042,7 @@ xa_str_cmp_rev(S1, S2, Idx) ->
     end.
 
 %% Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees.
+% -spec xa_str_cmp(string(), string()) -> integer().
 xa_str_cmp(S1, S2) ->
     case (S1 =:= S2) of
         true -> 0;
@@ -3094,6 +3150,7 @@ xa_lbl_put(Lbl, V, Ltbl) ->
 end, Lbl, V).
 
 %% Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).
+% -spec xa_reg_name(integer()) -> string().
 xa_reg_name(R) ->
     case R of
         0 -> "rax";
@@ -3115,6 +3172,7 @@ xa_reg_name(R) ->
     end.
 
 %% Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b).
+% -spec xa_reg8_name(integer()) -> string().
 xa_reg8_name(R) ->
     case R of
         0 -> "al";
@@ -3136,6 +3194,7 @@ xa_reg8_name(R) ->
     end.
 
 %% Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d).
+% -spec xa_reg32_name(integer()) -> string().
 xa_reg32_name(R) ->
     case R of
         0 -> "eax";
@@ -3157,6 +3216,7 @@ xa_reg32_name(R) ->
     end.
 
 %% Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w).
+% -spec xa_reg16_name(integer()) -> string().
 xa_reg16_name(R) ->
     case R of
         0 -> "ax";
@@ -3178,14 +3238,17 @@ xa_reg16_name(R) ->
     end.
 
 %% Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15).
+% -spec xa_xmm_name(integer()) -> string().
 xa_xmm_name(R) ->
     ("xmm" ++ al_str(R)).
 
 %% Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15).
+% -spec xa_ymm_name(integer()) -> string().
 xa_ymm_name(R) ->
     ("ymm" ++ al_str(R)).
 
 %% Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15.
+% -spec xa_cc_code(string()) -> integer().
 xa_cc_code(Cc) ->
     case (Cc =:= "o") of
         true -> 0;
@@ -3229,12 +3292,14 @@ xa_cc_code(Cc) ->
     end.
 
 %% Format the low 8 bits of an integer as a two-character lowercase hex string via table slice.
+% -spec xa_hex_byte(integer()) -> string().
 xa_hex_byte(B) ->
     U = (B band 255),
     Off = al_wrap((U bsl 1)),
     al_sub("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", Off, al_wrap((Off + 2))).
 
 %% Format a 16-bit integer as four little-endian lowercase hex characters.
+% -spec xa_hex_u16(integer()) -> string().
 xa_hex_u16(N) ->
     U = (N band 65535),
     B0 = (U band 255),
@@ -3242,6 +3307,7 @@ xa_hex_u16(N) ->
     (xa_hex_byte(B0) ++ xa_hex_byte(B1)).
 
 %% Format a 32-bit integer as eight little-endian lowercase hex characters.
+% -spec xa_hex_u32(integer()) -> string().
 xa_hex_u32(N) ->
     U = (N band 4294967295),
     Lo = (U band 65535),
@@ -3249,6 +3315,7 @@ xa_hex_u32(N) ->
     (xa_hex_u16(Lo) ++ xa_hex_u16(Hi)).
 
 %% Format a 64-bit integer as sixteen little-endian lowercase hex characters.
+% -spec xa_hex_u64(any()) -> string().
 xa_hex_u64(N) ->
     Lo = al_mod(N, 4294967296),
     Diff = (N - Lo),
@@ -3257,6 +3324,7 @@ xa_hex_u64(N) ->
     (xa_hex_u32(Lo) ++ xa_hex_u32(Hi)).
 
 %% Build a hex string of cnt zero bytes using 8-byte chunks for fast padding.
+% -spec xa_hex_zeros_loop(integer(), xa_ir_str_list()) -> string().
 xa_hex_zeros_loop(Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> xa_join_rev(Acc);
@@ -3267,6 +3335,7 @@ xa_hex_zeros_loop(Cnt, Acc) ->
     end.
 
 %% Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator.
+% -spec xa_hex_str_loop(string(), integer(), integer(), xa_ir_str_list()) -> string().
 xa_hex_str_loop(S, Idx, Lim, Acc) ->
     case (Idx >= Lim) of
         true -> xa_join_rev(Acc);
@@ -3276,46 +3345,57 @@ xa_hex_str_loop(S, Idx, Lim, Acc) ->
     end.
 
 %% Encode a raw byte string into lowercase hex for ELF hex output.
+% -spec xa_hex_ascii(string()) -> string().
 xa_hex_ascii(S) ->
     xa_hex_str_loop(S, 0, al_len(S), nil).
 
 %% Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63).
+% -spec xa_pk1(integer()) -> integer().
 xa_pk1(B0) ->
     (72057594037927936 bor (B0 band 255)).
 
 %% Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte).
+% -spec xa_pk2(integer(), integer()) -> integer().
 xa_pk2(B0, B1) ->
     (144115188075855872 bor ((B0 band 255) bor al_wrap(((B1 band 255) bsl 8)))).
 
 %% Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte).
+% -spec xa_pk3(integer(), integer(), integer()) -> integer().
 xa_pk3(B0, B1, B2) ->
     (216172782113783808 bor ((B0 band 255) bor (al_wrap(((B1 band 255) bsl 8)) bor al_wrap(((B2 band 255) bsl 16))))).
 
 %% Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte).
+% -spec xa_pk4(integer(), integer(), integer(), integer()) -> integer().
 xa_pk4(B0, B1, B2, B3) ->
     (288230376151711744 bor ((B0 band 255) bor (al_wrap(((B1 band 255) bsl 8)) bor (al_wrap(((B2 band 255) bsl 16)) bor al_wrap(((B3 band 255) bsl 24)))))).
 
 %% Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte).
+% -spec xa_pk5(integer(), integer(), integer(), integer(), integer()) -> integer().
 xa_pk5(B0, B1, B2, B3, B4) ->
     (360287970189639680 bor ((B0 band 255) bor (al_wrap(((B1 band 255) bsl 8)) bor (al_wrap(((B2 band 255) bsl 16)) bor (al_wrap(((B3 band 255) bsl 24)) bor al_wrap(((B4 band 255) bsl 32))))))).
 
 %% Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte).
+% -spec xa_pk6(integer(), integer(), integer(), integer(), integer(), integer()) -> integer().
 xa_pk6(B0, B1, B2, B3, B4, B5) ->
     (432345564227567616 bor ((B0 band 255) bor (al_wrap(((B1 band 255) bsl 8)) bor (al_wrap(((B2 band 255) bsl 16)) bor (al_wrap(((B3 band 255) bsl 24)) bor (al_wrap(((B4 band 255) bsl 32)) bor al_wrap(((B5 band 255) bsl 40)))))))).
 
 %% Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63).
+% -spec xa_pk_u32(integer()) -> integer().
 xa_pk_u32(N) ->
     (288230376151711744 bor (N band 4294967295)).
 
 %% Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk.
+% -spec xa_pk1_u32(integer(), integer()) -> integer().
 xa_pk1_u32(B0, N) ->
     (360287970189639680 bor ((B0 band 255) bor al_wrap(((N band 4294967295) bsl 8)))).
 
 %% Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk.
+% -spec xa_pk2_u32(integer(), integer(), integer()) -> integer().
 xa_pk2_u32(B0, B1, N) ->
     (432345564227567616 bor ((B0 band 255) bor (al_wrap(((B1 band 255) bsl 8)) bor al_wrap(((N band 4294967295) bsl 16))))).
 
 %% Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk.
+% -spec xa_pk3_u32(integer(), integer(), integer(), integer()) -> integer().
 xa_pk3_u32(B0, B1, B2, N) ->
     (504403158265495552 bor ((B0 band 255) bor (al_wrap(((B1 band 255) bsl 8)) bor (al_wrap(((B2 band 255) bsl 16)) bor al_wrap(((N band 4294967295) bsl 24)))))).
 
@@ -3376,10 +3456,12 @@ xa_chk_i32_lbl(N, Lbl) ->
     end.
 
 %% Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127].
+% -spec xa_i8_fits(integer()) -> boolean().
 xa_i8_fits(N) ->
     ((N >= -128) andalso (N =< 127)).
 
 %% Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding.
+% -spec xa_reg_hi(integer()) -> integer().
 xa_reg_hi(R) ->
     case (R >= 8) of
         true -> 1;
@@ -3387,26 +3469,32 @@ xa_reg_hi(R) ->
     end.
 
 %% Extract the low 3-bit hardware register encoding field (0..7).
+% -spec xa_reg_lo(integer()) -> integer().
 xa_reg_lo(R) ->
     (R band 7).
 
 %% Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B).
+% -spec xa_rex(integer(), integer(), integer(), integer()) -> integer().
 xa_rex(W, R, X, B) ->
     (64 bor (al_wrap((W bsl 3)) bor (al_wrap((R bsl 2)) bor (al_wrap((X bsl 1)) bor B)))).
 
 %% Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`.
+% -spec xa_rex_w1(integer(), integer()) -> integer().
 xa_rex_w1(Rhi, Bhi) ->
     (72 bor (al_wrap((Rhi bsl 2)) bor Bhi)).
 
 %% Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`.
+% -spec xa_rex_rb(integer(), integer(), integer()) -> integer().
 xa_rex_rb(W, Rhi, Bhi) ->
     ((64 bor al_wrap((W bsl 3))) bor (al_wrap((Rhi bsl 2)) bor Bhi)).
 
 %% Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set.
+% -spec xa_rex_b(integer()) -> integer().
 xa_rex_b(Bhi) ->
     (72 bor Bhi).
 
 %% Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm).
+% -spec xa_modrm(integer(), integer(), integer()) -> integer().
 xa_modrm(M, Reg, Rm) ->
     (al_wrap((M bsl 6)) bor (al_wrap((Reg bsl 3)) bor Rm)).
 
@@ -4115,6 +4203,7 @@ xa_peephole_o2(Insts) ->
     end.
 
 %% Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
+% -spec xa_gas_mem(integer(), integer()) -> string().
 xa_gas_mem(Base, Disp) ->
     Bn = xa_reg_name(Base),
     case (Disp =:= 0) of
@@ -4127,6 +4216,7 @@ xa_gas_mem(Base, Disp) ->
     end.
 
 %% Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly.
+% -spec xa_gas_idxmem_disp(integer(), integer(), integer(), integer()) -> string().
 xa_gas_idxmem_disp(Base, Idx, Scale, Disp) ->
     Bn = xa_reg_name(Base),
     Iname = xa_reg_name(Idx),
@@ -4144,10 +4234,12 @@ xa_gas_idxmem_disp(Base, Idx, Scale, Disp) ->
     ("[" ++ (Bn ++ (" + " ++ (Idxpart ++ (Dpart ++ "]"))))).
 
 %% Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly.
+% -spec xa_gas_idxmem(integer(), integer(), integer()) -> string().
 xa_gas_idxmem(Base, Idx, Scale) ->
     xa_gas_idxmem_disp(Base, Idx, Scale, 0).
 
 %% Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives.
+% -spec xa_gas_bytes_loop(string(), integer(), integer(), xa_ir_str_list()) -> string().
 xa_gas_bytes_loop(S, Idx, Lim, Acc) ->
     case (Idx >= Lim) of
         true -> xa_join_rev(Acc);
@@ -4161,6 +4253,7 @@ xa_gas_bytes_loop(S, Idx, Lim, Acc) ->
     end.
 
 %% Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings.
+% -spec xa_gas_alu_op(integer()) -> string().
 xa_gas_alu_op(Op) ->
     case Op of
         AlCase_1 when AlCase_1 =:= 23; AlCase_1 =:= 11 -> "add";
@@ -4179,6 +4272,7 @@ xa_gas_alu_op(Op) ->
     end.
 
 %% Render a raw byte string as a GAS .byte directive line (or empty string if length 0).
+% -spec xa_gas_ascii(string()) -> string().
 xa_gas_ascii(S) ->
     case (al_len(S) =:= 0) of
         true -> "";
@@ -4412,12 +4506,14 @@ xa_gas_yyy(Pfx, Ydst, Ysrc1, Ysrc2) ->
     xa_cat5(Pfx, xa_ymm_name(Ydst), ", ", xa_ymm_name(Ysrc1), xa_cat3(", ", xa_ymm_name(Ysrc2), "\n")).
 
 %% Format a generic two-operand Intel-syntax GAS ALU instruction line.
+% -spec xa_gas_alu_line(string(), string(), string()) -> string().
 xa_gas_alu_line(Pfx, Lhs, Rhs) ->
     Head = (Pfx ++ " "),
     Tail = (", " ++ Rhs),
     xa_cat4(Head, Lhs, Tail, "\n").
 
 %% Tail-recursively render an entire normalized IR list into Intel-syntax GAS text.
+% -spec xa_emit_gas_loop(list(), xa_ir_str_list()) -> string().
 xa_emit_gas_loop(Insts, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> xa_join_rev(Acc);
@@ -4425,6 +4521,7 @@ xa_emit_gas_loop(Insts, Acc) ->
     end.
 
 %% Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks.
+% -spec xa_emit_gas(list(), list(), integer()) -> string().
 xa_emit_gas(Codeinsts, Datainsts, Bsssize) ->
     Hdr = ".intel_syntax noprefix\n.text\n.global _start\n",
     Ctxt = xa_emit_gas_loop(xa_norm_insts(Codeinsts), nil),
@@ -4434,6 +4531,7 @@ xa_emit_gas(Codeinsts, Datainsts, Bsssize) ->
     xa_cat5(Hdr, Ctxt, Dhdr, Dtxt, Btxt).
 
 %% Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
+% -spec xa_mem_tail_len(integer(), integer()) -> integer().
 xa_mem_tail_len(Base, Disp) ->
     Bl = (Base band 7),
     Sib = case (Bl =:= 4) of
@@ -4449,6 +4547,7 @@ xa_mem_tail_len(Base, Disp) ->
     end.
 
 %% Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0).
+% -spec xa_idx_disp(list()) -> integer().
 xa_idx_disp(Ins) ->
     T4 = al_cdr(al_cdr(al_cdr(al_cdr(Ins)))),
     case (is_list(T4) andalso T4 =/= []) of
@@ -4457,6 +4556,7 @@ xa_idx_disp(Ins) ->
     end.
 
 %% Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
+% -spec xa_idx_disp_tail_len(integer(), integer()) -> integer().
 xa_idx_disp_tail_len(Base, Disp) ->
     Bl = (Base band 7),
     case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
@@ -4468,10 +4568,12 @@ xa_idx_disp_tail_len(Base, Disp) ->
     end.
 
 %% Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length.
+% -spec xa_idx_tail_len(integer()) -> integer().
 xa_idx_tail_len(Base) ->
     xa_idx_disp_tail_len(Base, 0).
 
 %% Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary.
+% -spec xa_align8_pad(integer()) -> integer().
 xa_align8_pad(N) ->
     Rem = (N band 7),
     case (Rem =:= 0) of
@@ -4480,6 +4582,7 @@ xa_align8_pad(N) ->
     end.
 
 %% Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary.
+% -spec xa_align16_pad(integer()) -> integer().
 xa_align16_pad(N) ->
     Rem = (N band 15),
     case (Rem =:= 0) of
@@ -6606,6 +6709,7 @@ xa_stream_finish_jit(Sst, Udata, Jitvbase) ->
     [Totbytes, Dataoff, Initaddr, Expaddr, Gsaddr, Geaddr, Chunks].
 
 %% Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
+% -spec xa_pk_hex_loop(integer(), integer(), xa_ir_str_list()) -> string().
 xa_pk_hex_loop(Val, Cnt, Acc) ->
     case (Cnt =< 0) of
         true -> xa_join_rev(Acc);
@@ -6616,6 +6720,7 @@ xa_pk_hex_loop(Val, Cnt, Acc) ->
     end.
 
 %% Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
+% -spec xa_pvec_chunk_hex_loop(list(integer()), integer(), list(integer()), integer(), integer(), integer(), xa_ir_str_list()) -> string().
 xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, Pi, Ri, Acc) ->
     case (Pi >= Plen) of
         true -> xa_join_rev(Acc);
@@ -6637,6 +6742,7 @@ xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, Pi, Ri, Acc) ->
     end.
 
 %% Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
+% -spec xa_chunk_to_hex(any()) -> string().
 xa_chunk_to_hex(Ch) ->
     case is_list(Ch) of
         true -> xa_hex_ascii(Ch);
@@ -6653,6 +6759,7 @@ xa_chunk_to_hex(Ch) ->
     end.
 
 %% Tail-recursively convert an entire packed ELF chunk list into one hex string.
+% -spec xa_chunks_to_hex_loop(list(), xa_ir_str_list()) -> string().
 xa_chunks_to_hex_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_join_rev(Acc);

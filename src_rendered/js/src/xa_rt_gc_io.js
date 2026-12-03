@@ -135,59 +135,60 @@ function xaRtEmitDataMsgsOnto(acc) {
   const __th_63 = xaRtDataCstr("rt_fl_profjson", "--profile-json", __th_62);
   const __th_64 = xaRtDataCstr("rt_fl_compd", "--compile-daemon", __th_63);
   const __th_65 = xaRtDataCstr("rt_fl_sbworker", "--sandbox-worker", __th_64);
-  const __th_66 = xaRtDataCstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_65);
-  const __th_67 = xaRtDataCstr("rt_msg_prof_calls", " calls=", __th_66);
-  const __th_68 = xaRtDataCstr("rt_msg_prof_cyc", " cycles=", __th_67);
-  const __th_69 = xaRtDataCstr("rt_msg_profj_hdr", "{\"profile\":[", __th_68);
-  const __th_70 = xaRtDataCstr("rt_msg_profj_fn", "{\"fn\":\"", __th_69);
-  const __th_71 = xaRtDataCstr("rt_msg_profj_calls", "\",\"calls\":", __th_70);
-  const __th_72 = xaRtDataCstr("rt_msg_profj_cyc", ",\"cycles\":", __th_71);
-  const __th_73 = xaRtDataCstr("rt_msg_profj_rbrace", "}", __th_72);
-  const __th_74 = xaRtDataCstr("rt_msg_profj_comma", ",", __th_73);
-  const __th_75 = xaRtDataCstr("rt_msg_profj_end", "]}\n", __th_74);
-  const __th_76 = xaRtDataCstr("rt_msg_profj_esc_q", "\\\"", __th_75);
-  const __th_77 = xaRtDataCstr("rt_msg_profj_esc_bs", "\\\\", __th_76);
-  const __th_78 = xaRtDataCstr("rt_msg_profj_qmark", "?", __th_77);
-  const __th_79 = xaRtDataQ("rt_msg_vec_open", 10275n, __th_78);
-  const __th_80 = xaRtDataQ("rt_msg_vec_close", 41n, __th_79);
-  const __th_81 = xaRtDataCstr("rt_msg_map_pfx", "#<map:", __th_80);
-  const __th_82 = xaRtDataCstr("rt_msg_pid_pfx", "#<pid:", __th_81);
-  const __th_83 = xaRtDataCstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_82);
-  const __th_84 = xaRtDataCstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_83);
-  const __th_85 = xaRtDataCstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_84);
-  const __th_86 = xaRtDataCstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_85);
-  const __th_87 = xaRtDataCstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_86);
-  const __th_88 = xaRtDataCstr("rt_msg_gt", ">", __th_87);
-  const __th_89 = xaRtDataCstr("rt_msg_not_map", "Expected map\n", __th_88);
-  const __th_90 = xaRtDataCstr("rt_msg_not_pid", "Expected pid\n", __th_89);
-  const __th_91 = xaRtDataCstr("rt_msg_clone_err", "Actor clone failed\n", __th_90);
-  const __th_92 = xaRtDataCstr("rt_msg_net_err", "Network syscall error\n", __th_91);
-  const __th_93 = xaRtDataCstr("rt_msg_msg_err", "Unserializable message value\n", __th_92);
-  const __th_94 = xaRtDataCstr("rt_sym_down_cstr", "down", __th_93);
-  const __th_95 = xaRtDataCstr("rt_sym_normal_cstr", "normal", __th_94);
-  const __th_96 = xaRtDataCstr("rt_sym_timeout_cstr", "timeout", __th_95);
-  const __th_97 = xaRtDataCstr("rt_sym_ok_cstr", "ok", __th_96);
-  const __th_98 = xaRtDataCstr("rt_sym_error_cstr", "error", __th_97);
-  const __th_99 = xaRtDataCstr("rt_sym_noproc_cstr", "noproc", __th_98);
-  const __th_100 = xaRtPlErrdata(__th_99);
-  const __th_101 = xaRtDataCstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", __th_100);
-  const __th_102 = xaRtDataCstr("rt_msg_parse_err", "Lisp parse error\n", __th_101);
-  const __th_103 = xaRtDataCstr("rt_msg_ok_pfx", "OK ", __th_102);
-  const __th_104 = xaRtDataCstr("rt_sym_quote_cstr", "quote", __th_103);
-  const __th_105 = xaRtDataCstr("rt_sym_qq_cstr", "quasiquote", __th_104);
-  const __th_106 = xaRtDataCstr("rt_sym_unq_cstr", "unquote", __th_105);
-  const __th_107 = xaRtDataCstr("rt_sym_unqs_cstr", "unquote-splicing", __th_106);
-  const __th_108 = xaRtDataCstr("rt_sym_dot_cstr", ".", __th_107);
-  const __th_109 = xaRtDataCstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_108);
-  const __th_110 = xaRtDataCstr("rt_fl_dashdash", "--", __th_109);
-  const __th_111 = xaRtDataCstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_110);
-  const __th_112 = xaRtDataCstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_111);
-  const __th_113 = xaRtDataCstr("rt_cstr_pfx_bin", "/bin/", __th_112);
-  const __th_114 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_113);
-  const __th_115 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_114);
-  const __th_116 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_115);
-  const __th_117 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_116);
-  return xaRtEmitSandboxDataOnto(__th_117);
+  const __th_66 = xaRtDataCstr("rt_fl_notypecheck", "--no-typecheck", __th_65);
+  const __th_67 = xaRtDataCstr("rt_msg_prof_hdr", "PROFILE_TOP:\n", __th_66);
+  const __th_68 = xaRtDataCstr("rt_msg_prof_calls", " calls=", __th_67);
+  const __th_69 = xaRtDataCstr("rt_msg_prof_cyc", " cycles=", __th_68);
+  const __th_70 = xaRtDataCstr("rt_msg_profj_hdr", "{\"profile\":[", __th_69);
+  const __th_71 = xaRtDataCstr("rt_msg_profj_fn", "{\"fn\":\"", __th_70);
+  const __th_72 = xaRtDataCstr("rt_msg_profj_calls", "\",\"calls\":", __th_71);
+  const __th_73 = xaRtDataCstr("rt_msg_profj_cyc", ",\"cycles\":", __th_72);
+  const __th_74 = xaRtDataCstr("rt_msg_profj_rbrace", "}", __th_73);
+  const __th_75 = xaRtDataCstr("rt_msg_profj_comma", ",", __th_74);
+  const __th_76 = xaRtDataCstr("rt_msg_profj_end", "]}\n", __th_75);
+  const __th_77 = xaRtDataCstr("rt_msg_profj_esc_q", "\\\"", __th_76);
+  const __th_78 = xaRtDataCstr("rt_msg_profj_esc_bs", "\\\\", __th_77);
+  const __th_79 = xaRtDataCstr("rt_msg_profj_qmark", "?", __th_78);
+  const __th_80 = xaRtDataQ("rt_msg_vec_open", 10275n, __th_79);
+  const __th_81 = xaRtDataQ("rt_msg_vec_close", 41n, __th_80);
+  const __th_82 = xaRtDataCstr("rt_msg_map_pfx", "#<map:", __th_81);
+  const __th_83 = xaRtDataCstr("rt_msg_pid_pfx", "#<pid:", __th_82);
+  const __th_84 = xaRtDataCstr("rt_msg_i64v_pfx", "#<i64-vec:", __th_83);
+  const __th_85 = xaRtDataCstr("rt_msg_f32v_pfx", "#<f32-vec:", __th_84);
+  const __th_86 = xaRtDataCstr("rt_msg_i32v_pfx", "#<i32-vec:", __th_85);
+  const __th_87 = xaRtDataCstr("rt_msg_f64v_pfx", "#<f64-vec:", __th_86);
+  const __th_88 = xaRtDataCstr("rt_msg_u8v_pfx", "#<u8-vec:", __th_87);
+  const __th_89 = xaRtDataCstr("rt_msg_gt", ">", __th_88);
+  const __th_90 = xaRtDataCstr("rt_msg_not_map", "Expected map\n", __th_89);
+  const __th_91 = xaRtDataCstr("rt_msg_not_pid", "Expected pid\n", __th_90);
+  const __th_92 = xaRtDataCstr("rt_msg_clone_err", "Actor clone failed\n", __th_91);
+  const __th_93 = xaRtDataCstr("rt_msg_net_err", "Network syscall error\n", __th_92);
+  const __th_94 = xaRtDataCstr("rt_msg_msg_err", "Unserializable message value\n", __th_93);
+  const __th_95 = xaRtDataCstr("rt_sym_down_cstr", "down", __th_94);
+  const __th_96 = xaRtDataCstr("rt_sym_normal_cstr", "normal", __th_95);
+  const __th_97 = xaRtDataCstr("rt_sym_timeout_cstr", "timeout", __th_96);
+  const __th_98 = xaRtDataCstr("rt_sym_ok_cstr", "ok", __th_97);
+  const __th_99 = xaRtDataCstr("rt_sym_error_cstr", "error", __th_98);
+  const __th_100 = xaRtDataCstr("rt_sym_noproc_cstr", "noproc", __th_99);
+  const __th_101 = xaRtPlErrdata(__th_100);
+  const __th_102 = xaRtDataCstr("rt_msg_parse_vdot", "Dotted pair syntax not allowed inside vector literal\n", __th_101);
+  const __th_103 = xaRtDataCstr("rt_msg_parse_err", "Lisp parse error\n", __th_102);
+  const __th_104 = xaRtDataCstr("rt_msg_ok_pfx", "OK ", __th_103);
+  const __th_105 = xaRtDataCstr("rt_sym_quote_cstr", "quote", __th_104);
+  const __th_106 = xaRtDataCstr("rt_sym_qq_cstr", "quasiquote", __th_105);
+  const __th_107 = xaRtDataCstr("rt_sym_unq_cstr", "unquote", __th_106);
+  const __th_108 = xaRtDataCstr("rt_sym_unqs_cstr", "unquote-splicing", __th_107);
+  const __th_109 = xaRtDataCstr("rt_sym_dot_cstr", ".", __th_108);
+  const __th_110 = xaRtDataCstr("rt_sym_veclit_cstr", "__xa_vec_lit", __th_109);
+  const __th_111 = xaRtDataCstr("rt_fl_dashdash", "--", __th_110);
+  const __th_112 = xaRtDataCstr("rt_cstr_xa_cli_main", "xa-cli-main", __th_111);
+  const __th_113 = xaRtDataCstr("rt_cstr_pfx_usrbin", "/usr/bin/", __th_112);
+  const __th_114 = xaRtDataCstr("rt_cstr_pfx_bin", "/bin/", __th_113);
+  const __th_115 = xaRtDataCstr("rt_cstr_pfx_usrlocbin", "/usr/local/bin/", __th_114);
+  const __th_116 = xaRtDataCstr("rt_env_profjson", "ALIEN_PROFILE_JSON=", __th_115);
+  const __th_117 = xaRtDataCstr("rt_env_gcstats", "ALIEN_GC_STATS=", __th_116);
+  const __th_118 = xaRtDataCstr("rt_env_no_shani", "ALIEN_NO_SHA_NI=", __th_117);
+  return xaRtEmitSandboxDataOnto(__th_118);
 }
 
 /** Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data. */
@@ -865,7 +866,7 @@ function xaRtEmitVcfOnto(acc) {
 
 /** Classify each runtime CLI flag into gc/bench/int/value/boolean buckets or report unknown option and exit 2. */
 function xaRtEmitVcfBodyOnto(acc) {
-  return xaAsm(acc, call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("ne", "rt_vcf_done"), xaRtEmitVcfChainOnto(["rt_fl_gcsize", "rt_fl_gcthresh"], "rt_vcf_gc"), xaRtEmitVcfChainOnto(["rt_fl_bench"], "rt_vcf_bench"), xaRtEmitVcfChainOnto(["rt_fl_intarg"], "rt_vcf_int"), xaRtEmitVcfChainOnto(["rt_fl_call", "rt_fl_arg", "rt_fl_args", "rt_fl_filearg", "rt_fl_filearg2", "rt_fl_lisparg", "rt_fl_lispman", "rt_fl_out", "rt_fl_outelf", "rt_fl_outelfraw", "rt_fl_jitlisp", "rt_fl_rinit", "rt_fl_rstep", "rt_fl_rreply", "rt_fl_tsep", "rt_fl_sfile"], "rt_vcf_val"), xaRtEmitVcfChainOnto(["rt_fl_raw", "rt_fl_fmtprog", "rt_fl_gcstats", "rt_fl_profile", "rt_fl_profjson", "rt_fl_sbworker", "rt_fl_compd"], "rt_vcf_next"), label("rt_vcf_unknown"), xaRtEmitVcfWriteOnto("rt_msg_vcf_err", null), xaRtEmitVcfWriteOnto("rt_msg_vcf_unk", null), xaRtEmitVcfWriteOnto(-24n, true), xaRtEmitVcfWriteOnto("rt_msg_vcf_unk2", null), xaRtEmitVcfTailOnto);
+  return xaAsm(acc, call("rt_cstr_eq"), cmpRi(0n, 0n), jcc("ne", "rt_vcf_done"), xaRtEmitVcfChainOnto(["rt_fl_gcsize", "rt_fl_gcthresh"], "rt_vcf_gc"), xaRtEmitVcfChainOnto(["rt_fl_bench"], "rt_vcf_bench"), xaRtEmitVcfChainOnto(["rt_fl_intarg"], "rt_vcf_int"), xaRtEmitVcfChainOnto(["rt_fl_call", "rt_fl_arg", "rt_fl_args", "rt_fl_filearg", "rt_fl_filearg2", "rt_fl_lisparg", "rt_fl_lispman", "rt_fl_out", "rt_fl_outelf", "rt_fl_outelfraw", "rt_fl_jitlisp", "rt_fl_rinit", "rt_fl_rstep", "rt_fl_rreply", "rt_fl_tsep", "rt_fl_sfile"], "rt_vcf_val"), xaRtEmitVcfChainOnto(["rt_fl_raw", "rt_fl_fmtprog", "rt_fl_gcstats", "rt_fl_profile", "rt_fl_profjson", "rt_fl_sbworker", "rt_fl_compd", "rt_fl_notypecheck"], "rt_vcf_next"), label("rt_vcf_unknown"), xaRtEmitVcfWriteOnto("rt_msg_vcf_err", null), xaRtEmitVcfWriteOnto("rt_msg_vcf_unk", null), xaRtEmitVcfWriteOnto(-24n, true), xaRtEmitVcfWriteOnto("rt_msg_vcf_unk2", null), xaRtEmitVcfTailOnto);
 }
 
 /** Emit the exit_group(2) failure exit for invalid runtime CLI flags. */
@@ -1552,19 +1553,19 @@ function xaRtEmitSandboxStatsHelpersOnto(acc) {
   return xaAsm(acc, label("rt_sb_now_ns"), movRi(7n, 1n), leaRm(6n, 5n, -272n), movRi(0n, 228n), xaRtEmitSbNowChkOnto, movRm(0n, 5n, -272n), movRi(1n, 1000000000n), imulRr(0n, 1n), movRm(2n, 5n, -264n), addRr(0n, 2n), ret(), label("rt_sb_capture_stats"), call("rt_sb_now_ns"), movRm(1n, 5n, -232n), subRr(0n, 1n), cmpRi(0n, 0n), jcc("ge", "rt_sbcs_ns_ok"), movRi(0n, 0n), label("rt_sbcs_ns_ok"), movMr(5n, -256n, 0n), movRm(0n, 5n, -224n), cmpRi(0n, 0n), jcc("ne", "rt_sbcs_exec"), movMr(5n, -240n, 0n), movMr(5n, -248n, 0n), ret(), label("rt_sbcs_exec"), movRm(0n, 5n, -128n), movRgs(1n, 328n), subRr(0n, 1n), cmpRi(0n, 0n), jcc("ge", "rt_sbcs_st_ok"), movRi(0n, 0n), label("rt_sbcs_st_ok"), movMr(5n, -240n, 0n), movRm(2n, 5n, -120n), movRgs(1n, 424n), cmpRi(1n, 0n), jcc("e", "rt_sbcs_mem_calc"), movRr(0n, 2n), jmp("rt_sbcs_mem_st"), label("rt_sbcs_mem_calc"), movRgs(0n, 416n), movRgs(1n, 408n), subRr(0n, 1n), movRgs(1n, 336n), subRr(1n, 0n), movRr(0n, 2n), subRr(0n, 1n), cmpRi(0n, 0n), jcc("ge", "rt_sbcs_mem_hi"), movRi(0n, 0n), label("rt_sbcs_mem_hi"), cmpRr(0n, 2n), jcc("le", "rt_sbcs_mem_st"), movRr(0n, 2n), label("rt_sbcs_mem_st"), movMr(5n, -248n, 0n), ret());
 }
 
-/** Save caller JIT globals/exports/chain and actor receive stash before entering xa-try. */
+/** Save caller JIT globals/exports/chain before entering xa-try (live actor receive stash TLS[65480] is preserved/evacuated on unwind). */
 function xaRtEmitTrySaveJitOnto(acc) {
-  return xaAsm(acc, movRgs(8n, 280n), movMr(5n, -64n, 8n), movRgs(8n, 288n), movMr(5n, -72n, 8n), movRgs(8n, 296n), movMr(5n, -80n, 8n), movRgs(8n, 304n), movMr(5n, -88n, 8n), movRgs(8n, 480n), movMr(5n, -120n, 8n), movRgs(8n, 488n), movMr(5n, -128n, 8n), movRgs(8n, 400n), movMr(5n, -112n, 8n), movRgs(8n, 65480n), movMr(5n, -56n, 8n));
+  return xaAsm(acc, movRgs(8n, 280n), movMr(5n, -64n, 8n), movRgs(8n, 288n), movMr(5n, -72n, 8n), movRgs(8n, 296n), movMr(5n, -80n, 8n), movRgs(8n, 304n), movMr(5n, -88n, 8n), movRgs(8n, 480n), movMr(5n, -120n, 8n), movRgs(8n, 488n), movMr(5n, -128n, 8n), movRgs(8n, 400n), movMr(5n, -112n, 8n));
 }
 
 /** Restore caller JIT pointers and evacuate/unmap any 32 MiB JIT arenas abandoned by an error inside xa-try. */
 function xaRtEmitTryCatchJitOnto(acc) {
-  return xaAsm(acc, movRm(8n, 5n, -64n), movGsr(280n, 8n), movRm(8n, 5n, -72n), movGsr(288n, 8n), movRm(8n, 5n, -80n), movGsr(296n, 8n), movRm(8n, 5n, -88n), movGsr(304n, 8n), movRm(8n, 5n, -120n), movGsr(480n, 8n), movRm(8n, 5n, -128n), movGsr(488n, 8n), label("rt_try_jit_loop"), movRgs(8n, 400n), cmpRi(8n, 0n), jcc("e", "rt_try_nojit"), movRm(9n, 5n, -112n), cmpRr(8n, 9n), jcc("e", "rt_try_nojit"), movRm(7n, 5n, -56n), movGsr(65480n, 7n), movRm(7n, 5n, -40n), movRr(6n, 8n), movRr(2n, 8n), addRi(2n, 33554432n), xaRtEmitJevCallResetOnto, movMr(5n, -40n, 0n), movRgs(7n, 400n), movRm(9n, 7n, 33554424n), movGsr(400n, 9n), movRi(0n, 11n), movRi(6n, 33554432n), syscall(), jmp("rt_try_jit_loop"), label("rt_try_nojit"), movRm(8n, 5n, -112n), movGsr(400n, 8n));
+  return xaAsm(acc, movRm(8n, 5n, -64n), movGsr(280n, 8n), movRm(8n, 5n, -72n), movGsr(288n, 8n), movRm(8n, 5n, -80n), movGsr(296n, 8n), movRm(8n, 5n, -88n), movGsr(304n, 8n), movRm(8n, 5n, -120n), movGsr(480n, 8n), movRm(8n, 5n, -128n), movGsr(488n, 8n), label("rt_try_jit_loop"), movRgs(8n, 400n), cmpRi(8n, 0n), jcc("e", "rt_try_nojit"), movRm(9n, 5n, -112n), cmpRr(8n, 9n), jcc("e", "rt_try_nojit"), movRgs(7n, 65480n), cmpRi(7n, 7n), jcc("e", "rt_try_jit_st_ok"), movRr(6n, 8n), movRr(2n, 8n), addRi(2n, 33554432n), xaRtEmitJevCallResetOnto, movGsr(65480n, 0n), label("rt_try_jit_st_ok"), movRgs(8n, 400n), movRm(7n, 5n, -40n), movRr(6n, 8n), movRr(2n, 8n), addRi(2n, 33554432n), xaRtEmitJevCallResetOnto, movMr(5n, -40n, 0n), movRgs(7n, 400n), movRm(9n, 7n, 33554424n), movGsr(400n, 9n), movRi(0n, 11n), movRi(6n, 33554432n), syscall(), jmp("rt_try_jit_loop"), label("rt_try_nojit"), movRm(8n, 5n, -112n), movGsr(400n, 8n));
 }
 
 /** Emit rt_catch_barrier / rt_catch_barrier_task (isolate return-val frames) and rt_b_xa_try (mode-3 error trap returning #(ok v) or #(err msg)). */
 function xaRtEmitXaTryOnto(acc) {
-  return xaAsm(acc, label("rt_catch_barrier"), push(3n), movRi(3n, 63392n), jmp("rt_cbar_body"), label("rt_catch_barrier_task"), push(3n), movRi(3n, 69632n), label("rt_cbar_body"), push(0n), push(1n), push(2n), movRgs(1n, 208n), cmpRi(1n, 0n), jcc("e", "rt_cbar_zero"), leaRm(2n, 1n, 32n), movRgs(0n, 0n), addRi(0n, 63392n), cmpRr(2n, 0n), jcc("ne", "rt_cbar_nj"), cmpRi(3n, 63392n), jcc("e", "rt_err_catch_depth"), movRgs(2n, 0n), addRi(2n, 66624n), jmp("rt_cbar_push"), label("rt_cbar_nj"), movRgs(0n, 0n), addRr(0n, 3n), cmpRr(2n, 0n), jcc("ae", "rt_err_catch_depth"), jmp("rt_cbar_push"), label("rt_cbar_zero"), movRgs(2n, 0n), addRi(2n, 8704n), label("rt_cbar_push"), movMr(2n, 0n, 1n), movMr(2n, 8n, 5n), movMr(2n, 16n, 4n), leaRip(0n, "rt_bad_ret"), movMr(2n, 24n, 0n), movGsr(208n, 2n), pop(2n), pop(1n), pop(0n), pop(3n), ret(), label("rt_b_xa_try"), movRgs(0n, 320n), cmpRi(0n, 0n), jcc("ne", "rt_sb_nested_try_err"), movRr(0n, 7n), andRi(0n, 7n), cmpRi(0n, 4n), jcc("ne", "rt_try_notfn"), xaRtProWith(6n, 104n), movMr(5n, -40n, 7n), xaRtEmitTrySaveJitOnto, movRgs(8n, 208n), movMr(5n, -96n, 8n), movRgs(8n, 224n), movMr(5n, -104n, 8n), movRgs(8n, 504n), movMr(5n, -136n, 8n), call("rt_catch_barrier"), movGsr(344n, 5n), movGsr(352n, 4n), leaRip(0n, "rt_try_catch"), movGsr(360n, 0n), movGsr(376n, 3n), movGsr(384n, 14n), movGsr(392n, 15n), xaRtEmitClampFloorOnto("rt_tryf"), movRi(0n, 3n), movGsr(320n, 0n), movRm(7n, 5n, -40n), movRi(6n, 0n), movRr(2n, 4n), call("rt_call_clo"), movRi(8n, 0n), movGsr(320n, 8n), movGsr(200n, 8n), movRm(8n, 5n, -136n), movGsr(504n, 8n), movRm(8n, 5n, -96n), movGsr(208n, 8n), movRm(8n, 5n, -104n), movGsr(224n, 8n), movMr(5n, -40n, 0n), leaRip(7n, "rt_sym_ok_cstr"), movRi(6n, 2n), call("rt_intern_buf"), movMr(5n, -48n, 0n), jmp("rt_try_mkvec"), label("rt_try_catch"), movMr(5n, -40n, 0n), movRi(8n, 0n), movGsr(320n, 8n), movGsr(200n, 8n), movRm(8n, 5n, -96n), movGsr(208n, 8n), movRm(8n, 5n, -104n), movGsr(224n, 8n), xaRtEmitTryCatchJitOnto, movRm(8n, 5n, -136n), movGsr(504n, 8n), leaRip(7n, "rt_sym_err_cstr"), movRi(6n, 3n), call("rt_intern_buf"), movMr(5n, -48n, 0n), label("rt_try_mkvec"), movRi(7n, 32n), call("rt_alloc"), movRi(2n, 8296n), movMr(0n, 0n, 2n), movRi(1n, 2n), movMr(0n, 8n, 1n), movRm(8n, 5n, -48n), movMr(0n, 16n, 8n), movRm(9n, 5n, -40n), movMr(0n, 24n, 9n), movRr(7n, 0n), call("rt_vec_rem_chk"), xaRtEpiOnto, label("rt_try_notfn"), leaRip(7n, "rt_msg_bad_try"), jmp("rt_fatal"));
+  return xaAsm(acc, label("rt_catch_barrier"), push(3n), movRi(3n, 63392n), jmp("rt_cbar_body"), label("rt_catch_barrier_task"), push(3n), movRi(3n, 69632n), label("rt_cbar_body"), push(0n), push(1n), push(2n), movRgs(1n, 208n), cmpRi(1n, 0n), jcc("e", "rt_cbar_zero"), leaRm(2n, 1n, 32n), movRgs(0n, 0n), addRi(0n, 63392n), cmpRr(2n, 0n), jcc("ne", "rt_cbar_nj"), cmpRi(3n, 63392n), jcc("e", "rt_err_catch_depth"), movRgs(2n, 0n), addRi(2n, 66624n), jmp("rt_cbar_push"), label("rt_cbar_nj"), movRgs(0n, 0n), addRr(0n, 3n), cmpRr(2n, 0n), jcc("ae", "rt_err_catch_depth"), jmp("rt_cbar_push"), label("rt_cbar_zero"), movRgs(2n, 0n), addRi(2n, 8704n), label("rt_cbar_push"), movMr(2n, 0n, 1n), movMr(2n, 8n, 5n), movMr(2n, 16n, 4n), leaRip(0n, "rt_bad_ret"), movMr(2n, 24n, 0n), movGsr(208n, 2n), pop(2n), pop(1n), pop(0n), pop(3n), ret(), label("rt_b_xa_try"), movRgs(0n, 320n), cmpRi(0n, 0n), jcc("e", "rt_try_mode_ok"), cmpRi(0n, 3n), jcc("ne", "rt_sb_nested_try_err"), label("rt_try_mode_ok"), movRr(0n, 7n), andRi(0n, 7n), cmpRi(0n, 4n), jcc("ne", "rt_try_notfn"), movRgs(0n, 504n), cmpRr(4n, 0n), jcc("be", "rt_sb_stack_err"), xaRtProWith(6n, 168n), movMr(5n, -40n, 7n), xaRtEmitTrySaveJitOnto, movRgs(8n, 208n), movMr(5n, -96n, 8n), movRgs(8n, 224n), movMr(5n, -104n, 8n), movRgs(8n, 504n), movMr(5n, -136n, 8n), movRgs(8n, 320n), movMr(5n, -144n, 8n), movRgs(8n, 344n), movMr(5n, -152n, 8n), movRgs(8n, 352n), movMr(5n, -160n, 8n), movRgs(8n, 360n), movMr(5n, -168n, 8n), movRgs(8n, 376n), movMr(5n, -176n, 8n), movRgs(8n, 384n), movMr(5n, -184n, 8n), movRgs(8n, 392n), movMr(5n, -192n, 8n), movRgs(8n, 496n), movMr(5n, -200n, 8n), movRgs(8n, xaRtTlsSortkeysOff()), movMr(5n, -208n, 8n), movRgs(8n, 65528n), movMr(5n, -216n, 8n), call("rt_catch_barrier"), movGsr(344n, 5n), movGsr(352n, 4n), leaRip(0n, "rt_try_catch"), movGsr(360n, 0n), movGsr(376n, 3n), movGsr(384n, 14n), movGsr(392n, 15n), xaRtEmitClampFloorOnto("rt_tryf"), movRi(0n, 3n), movGsr(320n, 0n), movRm(7n, 5n, -40n), movRi(6n, 0n), movRr(2n, 4n), call("rt_call_clo"), movRm(8n, 5n, -144n), movGsr(320n, 8n), movRm(8n, 5n, -152n), movGsr(344n, 8n), movRm(8n, 5n, -160n), movGsr(352n, 8n), movRm(8n, 5n, -168n), movGsr(360n, 8n), movRm(8n, 5n, -176n), movGsr(376n, 8n), movRm(8n, 5n, -184n), movGsr(384n, 8n), movRm(8n, 5n, -192n), movGsr(392n, 8n), movRm(8n, 5n, -200n), movGsr(496n, 8n), movRm(8n, 5n, -208n), movGsr(xaRtTlsSortkeysOff(), 8n), movRm(8n, 5n, -216n), movGsr(65528n, 8n), movRi(8n, 0n), movGsr(200n, 8n), movRm(8n, 5n, -136n), movGsr(504n, 8n), movRm(8n, 5n, -96n), movGsr(208n, 8n), movRm(8n, 5n, -104n), movGsr(224n, 8n), movMr(5n, -40n, 0n), leaRip(7n, "rt_sym_ok_cstr"), movRi(6n, 2n), call("rt_intern_buf"), movMr(5n, -48n, 0n), jmp("rt_try_mkvec"), label("rt_try_catch"), movMr(5n, -40n, 0n), movRm(8n, 5n, -144n), movGsr(320n, 8n), movRm(8n, 5n, -152n), movGsr(344n, 8n), movRm(8n, 5n, -160n), movGsr(352n, 8n), movRm(8n, 5n, -168n), movGsr(360n, 8n), movRm(8n, 5n, -176n), movGsr(376n, 8n), movRm(8n, 5n, -184n), movGsr(384n, 8n), movRm(8n, 5n, -192n), movGsr(392n, 8n), movRm(8n, 5n, -200n), movGsr(496n, 8n), movRm(8n, 5n, -208n), movGsr(xaRtTlsSortkeysOff(), 8n), movRm(8n, 5n, -216n), movGsr(65528n, 8n), movRi(8n, 0n), movGsr(200n, 8n), movRm(8n, 5n, -96n), movGsr(208n, 8n), movRm(8n, 5n, -104n), movGsr(224n, 8n), movRm(8n, 5n, -136n), movGsr(504n, 8n), xaRtEmitTryCatchJitOnto, leaRip(7n, "rt_sym_err_cstr"), movRi(6n, 3n), call("rt_intern_buf"), movMr(5n, -48n, 0n), label("rt_try_mkvec"), movRi(7n, 32n), call("rt_alloc"), movRi(2n, 8296n), movMr(0n, 0n, 2n), movRi(1n, 2n), movMr(0n, 8n, 1n), movRm(8n, 5n, -48n), movMr(0n, 16n, 8n), movRm(9n, 5n, -40n), movMr(0n, 24n, 9n), movRr(7n, 0n), call("rt_vec_rem_chk"), xaRtEpiOnto, label("rt_try_notfn"), leaRip(7n, "rt_msg_bad_try"), jmp("rt_fatal"));
 }
 
 /** Assemble the complete W^X JIT sandbox, stack-guard, unwind, and xa-try runtime subsystem. */
@@ -1584,7 +1585,7 @@ function xaRtEmitSbStackDataOnto(acc) {
   const __th_1 = acc;
   const __th_2 = xaRtDataCstr("rt_msg_sb_jitcall", "xa-jit-call is not allowed inside a sandbox", __th_1);
   const __th_3 = xaRtDataCstr("rt_msg_sb_nested", "xa-jit-sandbox cannot be nested inside a sandbox or xa-try", __th_2);
-  return xaRtDataCstr("rt_msg_sb_try", "xa-try is not available inside a sandbox or another xa-try", __th_3);
+  return xaRtDataCstr("rt_msg_sb_try", "xa-try is not available inside a sandbox", __th_3);
 }
 
 /** Emit sandbox stack/nesting error unwind trampolines and include rt_sb_stkchk / rt_sb_stk_release. */

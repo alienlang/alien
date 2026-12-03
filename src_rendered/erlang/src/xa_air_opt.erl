@@ -1,9 +1,29 @@
 % [Alien pure view (erlang) | 281 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_fx_wrap/1, xa_air_opt_pow2_exp_loop/3, xa_air_opt_pow2_exp/1, xa_air_opt_pow2_val/2, xa_air_opt_u64_lt/2, xa_air_opt_list_has_eq_p/2, xa_air_opt_facts_add/2, xa_air_opt_facts_merge/2, xa_air_opt_attrs_del_loop/3, xa_air_opt_attrs_set/3, xa_air_opt_attrs_del/2, xa_air_opt_fmap_empty/0, xa_air_opt_fmap_get/2, xa_air_opt_fmap_put/3, xa_air_opt_fmap_put_once/3, xa_air_opt_fmap_add/3, xa_air_opt_fmap_add_list/3, xa_air_opt_facts_inter_loop/3, xa_air_opt_fmap_inter_loop/4, xa_air_opt_lca_walk/7, xa_air_opt_fmap_inter_delta/6, xa_air_opt_join_limit/0, xa_air_opt_fmap_inter/2, xa_air_opt_pmap_empty/0, xa_air_opt_pmap_get/2, xa_air_opt_pmap_has_p/2, xa_air_opt_pmap_put/3, xa_air_opt_pmap_inter_delta/6, xa_air_opt_pmap_inter_keys/4, xa_air_opt_pmap_inter/2, xa_air_opt_subst_resolve/3, xa_air_opt_subst_blkref/2, xa_air_opt_subst_op/2, xa_air_opt_subst_ops/3, xa_air_opt_subst_inst/2, xa_air_opt_subst_insts_loop/5, xa_air_opt_subst_term/2, xa_air_opt_apply_subst_blks/5, xa_air_opt_reg_params_vt/5, xa_air_opt_reg_dsts_vt/8, xa_air_opt_reg_insts_vt/7, xa_air_opt_rebuild_blks_loop/8, xa_air_opt_rebuild_fn/2, xa_air_opt_blk_succs/2, xa_air_opt_rpo_dfs_loop/5, xa_air_opt_blks_rpo/2, xa_air_opt_fn_rpo/1, xa_air_opt_blks_cfg_rpo/2, xa_air_opt_fn_cfg_rpo/1, xa_air_opt_collect_reach_blks/5, xa_air_opt_renum_blks_loop/5, xa_air_opt_prune_unreachable_with_rpo/3, xa_air_opt_prune_unreachable_core/2, xa_air_opt_prune_unreachable/1, xa_air_opt_inst_eff_mask/1, xa_air_opt_protected_op_p/1, xa_air_opt_dce_droppable_p/2, xa_air_opt_all_dsts_unused_p/2, xa_air_opt_inc_vars_uses/2, xa_air_opt_dec_vars_uses/2, xa_air_opt_count_uses_insts/4, xa_air_opt_count_uses_blks/4, xa_air_opt_dce_filter_rev/5, xa_air_opt_dce_rev_rpo_blks/5, xa_air_opt_dce_rev_idx_blks/5, xa_air_opt_dce_loop_st/3, xa_air_opt_dce_loop/2, xa_air_opt_h_kind_to_fact/1, xa_air_opt_h_fact_tag/1, xa_air_opt_h_facts_known_tag/1, xa_air_opt_h_facts_known_kind/1, xa_air_opt_h_kind_norm/1, xa_air_opt_h_vec_subkind_p/1, xa_air_opt_h_kind_tag/1, xa_air_opt_h_known_kind_p/1, xa_air_opt_h_kind_satisfy_p/2, xa_air_opt_h_fact_satisfy_p/2, xa_air_opt_h_facts_satisfy_p/2, xa_air_opt_h_kind_disjoint_p/2, xa_air_opt_h_fact_disjoint_p/2, xa_air_opt_h_facts_disjoint_p/2, xa_air_opt_h_facts_is_nil_p/1, xa_air_opt_h_facts_non_nil_p/1, xa_air_opt_h_op_facts/2, xa_air_opt_h_seed_params/2, xa_air_opt_h_filter_rpreds/3, xa_air_opt_h_all_done_p/2, xa_air_opt_h_inter_preds_fm/3, xa_air_opt_h_inter_preds_chk/3, xa_air_opt_h_edge_param_facts/4, xa_air_opt_h_inter_param_maps/4, xa_air_opt_h_collect_in_param_facts/5, xa_air_opt_h_apply_edge_pfacts/3, xa_air_opt_h_branch_edge_fact/4, xa_air_opt_h_rt_proven_fact/1, xa_air_opt_h_def_proven_fact/2, xa_air_opt_h_chk_key/2, xa_air_opt_h_b1_fold_inst/4, xa_air_opt_h_op_int_const/2, xa_air_opt_h_op_small_const_p/2, xa_air_opt_h_op_shr1_p/2, xa_air_opt_h_inter_sb_loop/4, xa_air_opt_h_inter_sb/2, xa_air_opt_h_inter_preds_meta/3, xa_air_opt_h_facts_insts/14, xa_air_opt_h_fix2_op_p/1, xa_air_opt_h_enrich_consumer/4, xa_air_opt_h_filter_ir_facts/2, xa_air_opt_h_attach_param_facts/4, xa_air_opt_h_has_backedge_p/3, xa_air_opt_h_find_lh_bparams/6, xa_air_opt_h_lh_scan_insts/7, xa_air_opt_h_lh_scan_rpo/10, xa_air_opt_h_filter_pm_loop/3, xa_air_opt_h_lh_update_all/7, xa_air_opt_h_lh_fixpoint/9, xa_air_opt_h_has_handler_in_edge_p/1, xa_air_opt_h_facts_rpo_loop/15, xa_air_opt_h_merge_blks/5, xa_air_opt_h_facts_with_rpo/2, xa_air_opt_h_facts_core/2, xa_air_opt_h_facts/1, xa_air_opt_h_resolve_cval/2, xa_air_opt_h_eval_eq/3, xa_air_opt_h_eval_fx_bin/3, xa_air_opt_h_eval_fx_cmp/3, xa_air_opt_h_eval_gen_arith/3, xa_air_opt_h_cfold_insts/7, xa_air_opt_facts_del_unique/1, xa_air_opt_cfold_term/2, xa_air_opt_h_cfold_rpo_loop/5, xa_air_opt_h_cfold_with_rpo/3, xa_air_opt_h_cfold_core/2, xa_air_opt_h_cfold/1, xa_air_opt_dce_rpo_loop_u/5, xa_air_opt_dce_rpo_loop/4, xa_air_opt_dce_with_rpo/3, xa_air_opt_dce_core/2, xa_air_opt_dce_fn/1, xa_air_opt_h_dce/1, xa_air_opt_h_inline_fn_forbidden_attr_p/1, xa_air_opt_h_inline_dsts_unique_p/2, xa_air_opt_h_inline_params_ok_p/2, xa_air_opt_h_inline_data_ok_p/2, xa_air_opt_h_inline_inst_ok_p/3, xa_air_opt_h_inline_insts_ok_p/5, xa_air_opt_h_inline_term_ok_p/4, xa_air_opt_h_inline_term_refs_valid_p/2, xa_air_opt_h_inline_entry_has_pred_p/4, xa_air_opt_h_inline_dfs_acyclic/4, xa_air_opt_h_inline_acyclic_all_p/5, xa_air_opt_h_inline_acyclic_p/2, xa_air_opt_h_inline_multi_blks_ok_p/8, xa_air_opt_h_inline_callee_ok_p/2, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_inline_build_cands/3, xa_air_opt_h_inline_args_match_p/3, xa_air_opt_h_inline_dsts_match_p/2, xa_air_opt_h_inline_subst_op/2, xa_air_opt_h_inline_subst_ops/3, xa_air_opt_h_inline_rename_fact/2, xa_air_opt_h_inline_rename_facts/3, xa_air_opt_h_inline_bind_params/9, xa_air_opt_h_inline_rename_dsts/8, xa_air_opt_h_inline_clone_insts/9, xa_air_opt_h_inline_bind_rets/6, xa_air_opt_h_inline_count_insts_blks/4, xa_air_opt_h_inline_seed_bnames/4, xa_air_opt_h_inline_alloc_bnames/6, xa_air_opt_h_inline_rename_bparams/6, xa_air_opt_h_inline_rewrite_blk_ref/3, xa_air_opt_h_inline_rewrite_term_op/3, xa_air_opt_h_inline_rewrite_term_ops/4, xa_air_opt_h_inline_clone_term/5, xa_air_opt_h_inline_clone_blks_rpo/11, xa_air_opt_h_inline_insts/23, xa_air_opt_h_inline_rpo_loop/16, xa_air_opt_vec_to_rev_list/4, xa_air_opt_h_inline_append_extra/4, xa_air_opt_h_inline_fn/2, xa_air_opt_h_inline_fns_loop/3, xa_air_opt_h_inline_mod/1, xa_air_opt_h_fn/1, xa_air_opt_h_fns_loop/2, xa_air_opt_h_mod_opts/2, xa_air_opt_h_mod/1, xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/12, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_target/2, xa_air_opt_l_has_cbr_cand_p/3, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_scan_pred_selects/5, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_tag_cse_barrier_p/1, xa_air_opt_l_tag_cse_key/2, xa_air_opt_l_tag_cse_insts/7, xa_air_opt_l_tag_cse_rpo/7, xa_air_opt_l_tag_cse/2, xa_air_opt_l_fn/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_check/2, xa_air_opt_selftest/0, xa_air_opt_st_collect_fails/2]).
+-export_type([xa_air_opt_int_list/0, xa_air_opt_str_list/0, xa_air_opt_use_map/0, xa_air_opt_str_set/0, xa_air_opt_int_set/0, xa_air_opt_str_map/0]).
+
+%% List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
+-type xa_air_opt_int_list() :: list(integer()).
+
+%% List of SSA variable names used across DCE and fact-propagation passes.
+-type xa_air_opt_str_list() :: list(string()).
+
+%% SSA variable live use-count map (`vname -> refcount`) for backward DCE.
+-type xa_air_opt_use_map() :: #{string() => integer()}.
+
+%% String/SSA-name membership set used by persistent-LCA join intersections.
+-type xa_air_opt_str_set() :: #{string() => boolean()}.
+
+%% Basic-block ID membership set used by RPO and CFG reachability traversals.
+-type xa_air_opt_int_set() :: #{integer() => boolean()}.
+
+%% String-to-string lookup map alias for optimizer metadata passes.
+-type xa_air_opt_str_map() :: #{string() => string()}.
 
 %% Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 %% Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
+% -spec xa_air_opt_fx_wrap(any()) -> integer().
 xa_air_opt_fx_wrap(N) ->
     case al_truthy(xa_air_l_fixnum_fits(N)) of
         true -> N;
@@ -17,6 +37,7 @@ xa_air_opt_fx_wrap(N) ->
     end.
 
 %% Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1.
+% -spec xa_air_opt_pow2_exp_loop(any(), any(), integer()) -> integer().
 xa_air_opt_pow2_exp_loop(N, P, K) ->
     case (K > 60) of
         true -> -1;
@@ -31,6 +52,7 @@ xa_air_opt_pow2_exp_loop(N, P, K) ->
 
 %% Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
 %% Used by AIR-L strength reduction to lower constant l.mul into l.shl.
+% -spec xa_air_opt_pow2_exp(any()) -> integer().
 xa_air_opt_pow2_exp(N) ->
     case ((not is_number(N)) orelse (N < 2)) of
         true -> -1;
@@ -38,6 +60,7 @@ xa_air_opt_pow2_exp(N) ->
     end.
 
 %% Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding.
+% -spec xa_air_opt_pow2_val(integer(), any()) -> any().
 xa_air_opt_pow2_val(K, Acc) ->
     case (K =< 0) of
         true -> Acc;
@@ -46,6 +69,7 @@ xa_air_opt_pow2_val(K, Acc) ->
 
 %% Unsigned 64-bit less-than comparison on signed two's-complement integers.
 %% Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
+% -spec xa_air_opt_u64_lt(any(), any()) -> boolean().
 xa_air_opt_u64_lt(A, B) ->
     case ((A >= 0) andalso (B < 0)) of
         true -> true;
@@ -56,6 +80,7 @@ xa_air_opt_u64_lt(A, B) ->
     end.
 
 %% Structural (equal) membership check over a list for fact deduplication and CFG queries.
+% -spec xa_air_opt_list_has_eq_p(list(), any()) -> boolean().
 xa_air_opt_list_has_eq_p(Xs, Item) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -66,6 +91,7 @@ xa_air_opt_list_has_eq_p(Xs, Item) ->
     end.
 
 %% Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged.
+% -spec xa_air_opt_facts_add(list(), any()) -> list().
 xa_air_opt_facts_add(Facts, F) ->
     case (F =:= nil orelse F =:= []) of
         true -> Facts;
@@ -76,6 +102,7 @@ xa_air_opt_facts_add(Facts, F) ->
     end.
 
 %% Unions two fact lists into a single deduplicated fact list.
+% -spec xa_air_opt_facts_merge(list(), list()) -> list().
 xa_air_opt_facts_merge(Base, Extra) ->
     case (Extra =:= nil orelse Extra =:= []) of
         true -> Base;
@@ -83,6 +110,7 @@ xa_air_opt_facts_merge(Base, Extra) ->
     end.
 
 %% Tail-recursive filter removing attribute or fact entries matching a key (bare or pair).
+% -spec xa_air_opt_attrs_del_loop(list(), string(), list()) -> list().
 xa_air_opt_attrs_del_loop(Attrs, Key, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(Acc);
@@ -95,24 +123,29 @@ xa_air_opt_attrs_del_loop(Attrs, Key, Acc) ->
     end.
 
 %% Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding.
+% -spec xa_air_opt_attrs_set(list(), string(), any()) -> list().
 xa_air_opt_attrs_set(Attrs, Key, Val) ->
     [[Key, Val] | xa_air_opt_attrs_del_loop(Attrs, Key, nil)].
 
 %% Deletes all entries matching a key from an instruction or block attribute list.
+% -spec xa_air_opt_attrs_del(list(), string()) -> list().
 xa_air_opt_attrs_del(Attrs, Key) ->
     xa_air_opt_attrs_del_loop(Attrs, Key, nil).
 
 %% Persistent-LCA fact-map: (vec hamt log depth)
 %% log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
 %% Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
+% -spec xa_air_opt_fmap_empty() -> list().
 xa_air_opt_fmap_empty() ->
     al_vec([#{}, nil, 0]).
 
 %% Looks up the proven fact list recorded for an SSA value name in a fact-map.
+% -spec xa_air_opt_fmap_get(list(), string()) -> list().
 xa_air_opt_fmap_get(Fm, Vn) ->
     xa_sb_get_val(Vn, al_at(Fm, 0)).
 
 %% Stores a non-empty fact list in a fact-map while maintaining deterministic key order.
+% -spec xa_air_opt_fmap_put(list(), string(), list()) -> list().
 xa_air_opt_fmap_put(Fm, Vn, Flist) ->
     case (Flist =:= nil orelse Flist =:= []) of
         true -> Fm;
@@ -123,6 +156,8 @@ xa_air_opt_fmap_put(Fm, Vn, Flist) ->
             al_vec([Nm, Nlog, al_wrap((al_at(Fm, 2) + 1))])
     end.
 
+%% Records a non-empty fact list for an SSA value only if no entry already exists.
+% -spec xa_air_opt_fmap_put_once(list(), string(), list()) -> list().
 xa_air_opt_fmap_put_once(Fm, Vn, Flist) ->
     case ((Flist =:= nil orelse Flist =:= []) orelse al_truthy(xa_sb_has_p(Vn, al_at(Fm, 0)))) of
         true -> Fm;
@@ -130,6 +165,7 @@ xa_air_opt_fmap_put_once(Fm, Vn, Flist) ->
     end.
 
 %% Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates.
+% -spec xa_air_opt_fmap_add(list(), any(), any()) -> list().
 xa_air_opt_fmap_add(Fm, Vn, F) ->
     case ((Vn =:= nil orelse Vn =:= []) orelse (F =:= nil orelse F =:= [])) of
         true -> Fm;
@@ -143,6 +179,7 @@ xa_air_opt_fmap_add(Fm, Vn, F) ->
     end.
 
 %% Merges every fact from a list into an SSA value's entry in a fact-map.
+% -spec xa_air_opt_fmap_add_list(list(), any(), list()) -> list().
 xa_air_opt_fmap_add_list(Fm, Vn, Flist) ->
     case (Flist =:= nil orelse Flist =:= []) of
         true -> Fm;
@@ -150,6 +187,7 @@ xa_air_opt_fmap_add_list(Fm, Vn, Flist) ->
     end.
 
 %% Computes the set intersection of two fact lists for conservative CFG join-point merging.
+% -spec xa_air_opt_facts_inter_loop(list(), list(), list()) -> list().
 xa_air_opt_facts_inter_loop(Fl1, Fl2, Acc) ->
     case (Fl1 =:= nil orelse Fl1 =:= []) of
         true -> lists:reverse(Acc);
@@ -162,6 +200,7 @@ xa_air_opt_facts_inter_loop(Fl1, Fl2, Acc) ->
     end.
 
 %% Walks keys in deterministic order to intersect fact lists common to both predecessor maps.
+% -spec xa_air_opt_fmap_inter_loop(xa_air_opt_str_list(), map(), map(), list()) -> list().
 xa_air_opt_fmap_inter_loop(Keys, M1, M2, Acc) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Acc;
@@ -181,6 +220,7 @@ end)
     end.
 
 %% Walk two persistent update logs down to their lowest common ancestor (bounded step cap).
+% -spec xa_air_opt_lca_walk(any(), integer(), any(), integer(), xa_air_opt_str_list(), xa_air_opt_str_set(), integer()) -> list().
 xa_air_opt_lca_walk(L1, D1, L2, D2, K1s, K2m, Steps) ->
     case (L1 =:= L2) of
         true -> [true, L1, D1, K1s, K2m];
@@ -189,22 +229,24 @@ xa_air_opt_lca_walk(L1, D1, L2, D2, K1s, K2m, Steps) ->
             false -> case (D1 > D2) of
                 true -> xa_air_opt_lca_walk(al_at(L1, 2), al_wrap((D1 - 1)), L2, D2, [al_at(L1, 0) | K1s], K2m, al_wrap((Steps + 1)));
                 false -> case (D2 > D1) of
-                    true -> xa_air_opt_lca_walk(L1, D1, al_at(L2, 2), al_wrap((D2 - 1)), K1s, xa_sb_put(al_at(L2, 0), true, K2m), al_wrap((Steps + 1)));
-                    false -> xa_air_opt_lca_walk(al_at(L1, 2), al_wrap((D1 - 1)), al_at(L2, 2), al_wrap((D2 - 1)), [al_at(L1, 0) | K1s], xa_sb_put(al_at(L2, 0), true, K2m), al_wrap((Steps + 1)))
+                    true -> xa_air_opt_lca_walk(L1, D1, al_at(L2, 2), al_wrap((D2 - 1)), K1s, al_put(K2m, al_at(L2, 0), true), al_wrap((Steps + 1)));
+                    false -> xa_air_opt_lca_walk(al_at(L1, 2), al_wrap((D1 - 1)), al_at(L2, 2), al_wrap((D2 - 1)), [al_at(L1, 0) | K1s], al_put(K2m, al_at(L2, 0), true), al_wrap((Steps + 1)))
                 end
             end
         end
     end.
 
+%% Intersects only the delta keys modified since the LCA of two persistent fact-maps.
+% -spec xa_air_opt_fmap_inter_delta(xa_air_opt_str_list(), xa_air_opt_str_set(), xa_air_opt_str_set(), map(), map(), list()) -> list().
 xa_air_opt_fmap_inter_delta(K1s, K2m, Seen, M1, M2, Acc) ->
     case (K1s =:= nil orelse K1s =:= []) of
         true -> Acc;
         false ->
             Vn = al_car(K1s),
-            case ((not al_truthy(xa_sb_has_p(Vn, K2m))) orelse al_truthy(xa_sb_has_p(Vn, Seen))) of
+            case ((not maps:is_key(Vn, K2m)) orelse maps:is_key(Vn, Seen)) of
                 true -> xa_air_opt_fmap_inter_delta(al_cdr(K1s), K2m, Seen, M1, M2, Acc);
                 false ->
-                    Nseen = xa_sb_put(Vn, true, Seen),
+                    Nseen = al_put(Seen, Vn, true),
                     Fl1 = xa_sb_get_val(Vn, M1),
                     Fl2 = xa_sb_get_val(Vn, M2),
                     case ((Fl1 =:= nil orelse Fl1 =:= []) orelse (Fl2 =:= nil orelse Fl2 =:= [])) of
@@ -221,10 +263,12 @@ xa_air_opt_fmap_inter_delta(K1s, K2m, Seen, M1, M2, Acc) ->
     end.
 
 %% Fallback cap only when two maps share no common ancestor within 512 log steps.
+% -spec xa_air_opt_join_limit() -> integer().
 xa_air_opt_join_limit() ->
     1536.
 
 %% Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit.
+% -spec xa_air_opt_fmap_inter(list(), list()) -> list().
 xa_air_opt_fmap_inter(Fm1, Fm2) ->
     case (Fm1 =:= Fm2) of
         true -> Fm1;
@@ -259,11 +303,10 @@ xa_air_opt_fmap_inter(Fm1, Fm2) ->
                                     N2 = al_len(M2),
                                     case ((N1 > xa_air_opt_join_limit()) orelse (N2 > xa_air_opt_join_limit())) of
                                         true -> xa_air_opt_fmap_empty();
-                                        false ->
-                                            case (N1 =< N2) of
-                                                true -> xa_air_opt_fmap_inter_loop(maps:keys(M1), M1, M2, xa_air_opt_fmap_empty());
-                                                false -> xa_air_opt_fmap_inter_loop(maps:keys(M2), M2, M1, xa_air_opt_fmap_empty())
-                                            end
+                                        false -> case (N1 =< N2) of
+                                            true -> xa_air_opt_fmap_inter_loop(maps:keys(M1), M1, M2, xa_air_opt_fmap_empty());
+                                            false -> xa_air_opt_fmap_inter_loop(maps:keys(M2), M2, M1, xa_air_opt_fmap_empty())
+                                        end
                                     end
                             end
                     end
@@ -271,15 +314,22 @@ xa_air_opt_fmap_inter(Fm1, Fm2) ->
     end.
 
 %% Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata)
+% -spec xa_air_opt_pmap_empty() -> list().
 xa_air_opt_pmap_empty() ->
     al_vec([#{}, nil, 0]).
 
+%% Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`.
+% -spec xa_air_opt_pmap_get(list(), string()) -> any().
 xa_air_opt_pmap_get(Pm, K) ->
     xa_sb_get(K, al_at(Pm, 0)).
 
+%% Tests whether a key is bound in a persistent-LCA scalar map.
+% -spec xa_air_opt_pmap_has_p(list(), string()) -> boolean().
 xa_air_opt_pmap_has_p(Pm, K) ->
     xa_sb_has_p(K, al_at(Pm, 0)).
 
+%% Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
+% -spec xa_air_opt_pmap_put(list(), string(), any()) -> list().
 xa_air_opt_pmap_put(Pm, K, V) ->
     M = al_at(Pm, 0),
     case al_truthy(xa_sb_has_p(K, M)) of
@@ -290,15 +340,17 @@ xa_air_opt_pmap_put(Pm, K, V) ->
             al_vec([Nm, Nlog, al_wrap((al_at(Pm, 2) + 1))])
     end.
 
+%% Intersects delta keys modified since the LCA of two persistent scalar maps.
+% -spec xa_air_opt_pmap_inter_delta(xa_air_opt_str_list(), xa_air_opt_str_set(), xa_air_opt_str_set(), map(), map(), list()) -> list().
 xa_air_opt_pmap_inter_delta(K1s, K2m, Seen, M1, M2, Acc) ->
     case (K1s =:= nil orelse K1s =:= []) of
         true -> Acc;
         false ->
             K = al_car(K1s),
-            case ((not al_truthy(xa_sb_has_p(K, K2m))) orelse al_truthy(xa_sb_has_p(K, Seen))) of
+            case ((not maps:is_key(K, K2m)) orelse maps:is_key(K, Seen)) of
                 true -> xa_air_opt_pmap_inter_delta(al_cdr(K1s), K2m, Seen, M1, M2, Acc);
                 false ->
-                    Nseen = xa_sb_put(K, true, Seen),
+                    Nseen = al_put(Seen, K, true),
                     H1 = xa_sb_get(K, M1),
                     H2 = xa_sb_get(K, M2),
                     case ((not (H1 =:= nil orelse H1 =:= [])) andalso (not (H2 =:= nil orelse H2 =:= [])) andalso (al_cdr(H1) =:= al_cdr(H2))) of
@@ -308,6 +360,8 @@ xa_air_opt_pmap_inter_delta(K1s, K2m, Seen, M1, M2, Acc) ->
             end
     end.
 
+%% Intersects two scalar maps over an explicit key list when LCA fallback triggers.
+% -spec xa_air_opt_pmap_inter_keys(xa_air_opt_str_list(), map(), map(), list()) -> list().
 xa_air_opt_pmap_inter_keys(Keys, M1, M2, Acc) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Acc;
@@ -321,6 +375,8 @@ xa_air_opt_pmap_inter_keys(Keys, M1, M2, Acc) ->
             end
     end.
 
+%% Intersects two persistent-LCA scalar maps at a CFG join point.
+% -spec xa_air_opt_pmap_inter(list(), list()) -> list().
 xa_air_opt_pmap_inter(Pm1, Pm2) ->
     case (Pm1 =:= Pm2) of
         true -> Pm1;
@@ -355,11 +411,10 @@ xa_air_opt_pmap_inter(Pm1, Pm2) ->
                                     N2 = al_len(M2),
                                     case ((N1 > xa_air_opt_join_limit()) orelse (N2 > xa_air_opt_join_limit())) of
                                         true -> xa_air_opt_pmap_empty();
-                                        false ->
-                                            case (N1 =< N2) of
-                                                true -> xa_air_opt_pmap_inter_keys(maps:keys(M1), M1, M2, xa_air_opt_pmap_empty());
-                                                false -> xa_air_opt_pmap_inter_keys(maps:keys(M2), M2, M1, xa_air_opt_pmap_empty())
-                                            end
+                                        false -> case (N1 =< N2) of
+                                            true -> xa_air_opt_pmap_inter_keys(maps:keys(M1), M1, M2, xa_air_opt_pmap_empty());
+                                            false -> xa_air_opt_pmap_inter_keys(maps:keys(M2), M2, M1, xa_air_opt_pmap_empty())
+                                        end
                                     end
                             end
                     end
@@ -646,6 +701,7 @@ xa_air_opt_prune_unreachable(Fn) ->
 %% Effect-safe DCE (shared between H and L)
 %% Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
 %% (conservatively returning all effect bits 511 for unrecognized opcodes).
+% -spec xa_air_opt_inst_eff_mask(list()) -> integer().
 xa_air_opt_inst_eff_mask(Inst) ->
     Op = xa_air_inst_op(Inst),
     Info = xa_air_op_info(Op),
@@ -658,11 +714,13 @@ xa_air_opt_inst_eff_mask(Inst) ->
     end.
 
 %% Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
+% -spec xa_air_opt_protected_op_p(string()) -> boolean().
 xa_air_opt_protected_op_p(Opstr) ->
     ((Opstr =:= "l.tag") orelse (Opstr =:= "h.catch.enter") orelse (Opstr =:= "h.catch.exit") orelse (Opstr =:= "h.arena.enter") orelse (Opstr =:= "h.arena.exit") orelse (Opstr =:= "h.fuel")).
 
 %% Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
 %% effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
+% -spec xa_air_opt_dce_droppable_p(list(), xa_air_opt_use_map()) -> boolean().
 xa_air_opt_dce_droppable_p(Inst, UsesM) ->
     Dsts = xa_air_inst_dsts(Inst),
     case (Dsts =:= nil orelse Dsts =:= []) of
@@ -681,48 +739,52 @@ xa_air_opt_dce_droppable_p(Inst, UsesM) ->
     end.
 
 %% Verifies that none of an instruction's destination SSA names appear in the live use-count map.
+% -spec xa_air_opt_all_dsts_unused_p(list(), xa_air_opt_use_map()) -> boolean().
 xa_air_opt_all_dsts_unused_p(Dsts, UsesM) ->
     case (Dsts =:= nil orelse Dsts =:= []) of
         true -> true;
-        false -> case al_truthy(xa_sb_has_p(xa_air_v_dst_name(al_car(Dsts)), UsesM)) of
+        false -> case maps:is_key(xa_air_v_dst_name(al_car(Dsts)), UsesM) of
             true -> nil;
             false -> xa_air_opt_all_dsts_unused_p(al_cdr(Dsts), UsesM)
         end
     end.
 
 %% Increments use counts in the live use-count map for each SSA variable referenced by an op.
+% -spec xa_air_opt_inc_vars_uses(xa_air_opt_str_list(), xa_air_opt_use_map()) -> xa_air_opt_use_map().
 xa_air_opt_inc_vars_uses(Vars, UsesM) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> UsesM;
         false ->
             V = al_car(Vars),
-            C0 = xa_sb_get_val(V, UsesM),
+            C0 = maps:get(V, UsesM, nil),
             C = case (C0 =:= nil orelse C0 =:= []) of
                 true -> 1;
                 false -> al_wrap((C0 + 1))
             end,
-            xa_air_opt_inc_vars_uses(al_cdr(Vars), xa_sb_put(V, C, UsesM))
+            xa_air_opt_inc_vars_uses(al_cdr(Vars), al_put(UsesM, V, C))
     end.
 
 %% Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
 %% so newly dead upstream definitions are exposed within the same backward sweep.
+% -spec xa_air_opt_dec_vars_uses(xa_air_opt_str_list(), xa_air_opt_use_map()) -> xa_air_opt_use_map().
 xa_air_opt_dec_vars_uses(Vars, UsesM) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> UsesM;
         false ->
             V = al_car(Vars),
-            C = xa_sb_get_val(V, UsesM),
+            C = maps:get(V, UsesM, nil),
             case (C =:= nil orelse C =:= []) of
                 true -> xa_air_opt_dec_vars_uses(al_cdr(Vars), UsesM);
                 false ->
                     xa_air_opt_dec_vars_uses(al_cdr(Vars), case (C =< 1) of
     true -> maps:remove(V, UsesM);
-    false -> xa_sb_put(V, al_wrap((C - 1)), UsesM)
+    false -> al_put(UsesM, V, al_wrap((C - 1)))
 end)
             end
     end.
 
 %% Accumulates SSA variable use counts across all instructions in a basic block.
+% -spec xa_air_opt_count_uses_insts(list(), integer(), integer(), xa_air_opt_use_map()) -> xa_air_opt_use_map().
 xa_air_opt_count_uses_insts(Insts, I, N, UsesM) ->
     case (I >= N) of
         true -> UsesM;
@@ -732,6 +794,7 @@ xa_air_opt_count_uses_insts(Insts, I, N, UsesM) ->
     end.
 
 %% Computes whole-function SSA variable use counts across all instructions and terminators.
+% -spec xa_air_opt_count_uses_blks(list(), integer(), integer(), xa_air_opt_use_map()) -> xa_air_opt_use_map().
 xa_air_opt_count_uses_blks(Blocks, B, Nb, UsesM) ->
     case (B >= Nb) of
         true -> UsesM;
@@ -748,6 +811,7 @@ xa_air_opt_count_uses_blks(Blocks, B, Nb, UsesM) ->
     end.
 
 %% Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
+% -spec xa_air_opt_dce_filter_rev(list(), integer(), xa_air_opt_use_map(), list(), boolean()) -> list().
 xa_air_opt_dce_filter_rev(Insts, I, UsesM, Acc, Changed) ->
     case (I < 0) of
         true -> [xa_air_list_to_vec(Acc), UsesM, Changed];
@@ -760,6 +824,7 @@ xa_air_opt_dce_filter_rev(Insts, I, UsesM, Acc, Changed) ->
     end.
 
 %% Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
+% -spec xa_air_opt_dce_rev_rpo_blks(xa_air_opt_int_list(), list(), xa_air_opt_use_map(), map(), boolean()) -> list().
 xa_air_opt_dce_rev_rpo_blks(RevRpo, Blocks, UsesM, BlksM, Changed) ->
     case (RevRpo =:= nil orelse RevRpo =:= []) of
         true -> [BlksM, UsesM, Changed];
@@ -777,13 +842,14 @@ xa_air_opt_dce_rev_rpo_blks(RevRpo, Blocks, UsesM, BlksM, Changed) ->
                     Bchg = al_nth(2, Fr),
                     NblksM = case (Bchg =:= nil orelse Bchg =:= []) of
                         true -> BlksM;
-                        false -> xa_sb_put(B, xa_air_mk_blk(xa_air_blk_id(Blk), xa_air_blk_name(Blk), xa_air_blk_params(Blk), Ninsts, xa_air_blk_term(Blk), xa_air_blk_attrs(Blk)), BlksM)
+                        false -> al_put(BlksM, B, xa_air_mk_blk(xa_air_blk_id(Blk), xa_air_blk_name(Blk), xa_air_blk_params(Blk), Ninsts, xa_air_blk_term(Blk), xa_air_blk_attrs(Blk)))
                     end,
                     xa_air_opt_dce_rev_rpo_blks(al_cdr(RevRpo), Blocks, Uses1, NblksM, case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Bchg end)
             end
     end.
 
 %% Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly.
+% -spec xa_air_opt_dce_rev_idx_blks(list(), integer(), xa_air_opt_use_map(), list(), boolean()) -> {any(), any()}.
 xa_air_opt_dce_rev_idx_blks(Blocks, B, UsesM, Acc, Changed) ->
     case (B < 0) of
         true -> [xa_air_list_to_vec(Acc) | Changed];
@@ -807,6 +873,7 @@ xa_air_opt_dce_rev_idx_blks(Blocks, B, UsesM, Acc, Changed) ->
     end.
 
 %% Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point.
+% -spec xa_air_opt_dce_loop_st(list(), integer(), boolean()) -> {any(), any()}.
 xa_air_opt_dce_loop_st(Blocks, RemIters, AnyChanged) ->
     case (RemIters =< 0) of
         true -> [Blocks | AnyChanged];
@@ -821,6 +888,7 @@ xa_air_opt_dce_loop_st(Blocks, RemIters, AnyChanged) ->
     end.
 
 %% Runs bounded reverse-index DCE and returns only the resulting block vector.
+% -spec xa_air_opt_dce_loop(list(), integer()) -> list().
 xa_air_opt_dce_loop(Blocks, RemIters) ->
     al_car(xa_air_opt_dce_loop_st(Blocks, RemIters, nil)).
 
@@ -1917,11 +1985,10 @@ xa_air_opt_h_lh_scan_rpo(Rpo, Blocks, PredsM, InEdgesM, RpoNum, Idom, LhPfacts, 
                             Lpm = xa_sb_get_val(B, LhPfacts),
                             Epf_3 = case (not (Lpm =:= nil orelse Lpm =:= [])) of
                                 true -> Lpm;
-                                false ->
-                                    case (Bparams =:= nil orelse Bparams =:= []) of
-                                        true -> #{};
-                                        false -> xa_air_opt_h_collect_in_param_facts(InEdges, Bparams, ExitM, #{}, nil)
-                                    end
+                                false -> case (Bparams =:= nil orelse Bparams =:= []) of
+                                    true -> #{};
+                                    false -> xa_air_opt_h_collect_in_param_facts(InEdges, Bparams, ExitM, #{}, nil)
+                                end
                             end,
                             Fm2_1 = case (Bparams =:= nil orelse Bparams =:= []) of
                                 true -> Fm0_1;
@@ -5893,6 +5960,13 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

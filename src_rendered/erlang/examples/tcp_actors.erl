@@ -2,8 +2,13 @@
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
 -export([run_server/2, run_client/1, spawn_server/4, demo/0]).
+-export_type([payloadvec/0]).
 
-%% -type tcpmsg() :: {tcpreq, any(), list()} | {tcpok, atom(), any(), integer()}.
+%% -type port() :: integer().
+
+-type payloadvec() :: list(integer()).
+
+%% -type tcpmsg() :: {tcpreq, any(), payloadvec()} | {tcpok, atom(), any(), integer()}.
 
 %% Pure 0-tag helpers
 %% Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
@@ -14,14 +19,14 @@ valid_tcp_req_p(N, Vals) ->
 
 %% Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 % local
-% -spec build_tcp_reply(any(), list()) -> any().
+% -spec build_tcp_reply(any(), payloadvec()) -> tcpmsg().
 build_tcp_reply(N, Vals) ->
     {tcpok, 'tcp-actors-ok', (N * 2), al_len(Vals)}.
 
 %% TCP / Actor shell functions
 %% Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 % !caps: (!actors !net)
-% -spec run_server(integer(), integer()) -> any().
+% -spec run_server(port(), port()) -> any().
 run_server(ServerPort, ClientPort) ->
     node_listen(1, ServerPort),
     receive
@@ -38,7 +43,7 @@ run_server(ServerPort, ClientPort) ->
 
 %% Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
 % !caps: (!actors !net)
-% -spec run_client(integer()) -> any().
+% -spec run_client(port()) -> list(any()).
 run_client(ServerPort) ->
     node_connect(1, "127.0.0.1", ServerPort),
     (make_pid(1, 1) ! {tcpreq, 1000000000000000000000000000000, al_vec([10, 20, 30, 40])}),
@@ -50,7 +55,7 @@ run_client(ServerPort) ->
 
 %% Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 % !caps: (!actors !exec)
-% -spec spawn_server(pid(), string(), integer(), integer()) -> any().
+% -spec spawn_server(pid(), string(), port(), port()) -> any().
 spawn_server(Parent, Program, ServerPort, ClientPort) ->
     (Parent ! sys_exec([Program, "--call", "run-server", "--args", ("(" ++ al_str(ServerPort) ++ " " ++ al_str(ClientPort) ++ ")")], "")).
 
@@ -62,7 +67,7 @@ demo() ->
     ClientPort = (ServerPort + 1),
     _ = node_listen(2, ClientPort),
     Parent = self(),
-    Program = al_car(sys_argv()),
+    Program = al_list_head_or(sys_argv(), ""),
     _Worker = spawn(fun() -> spawn_server(Parent, Program, ServerPort, ClientPort) end),
     EarlyExit = receive
         [Rc, _Out, _Err] -> error(("Actor server exited early with code " ++ al_str(Rc)))
@@ -106,6 +111,11 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     end.
 
 al_vec(Xs) -> {al_vec, Xs}.
+
+al_list_head_or(nil, D) -> D;
+al_list_head_or([], D) -> D;
+al_list_head_or([H | _], _) -> H;
+al_list_head_or(_, _) -> erlang:error(badarg).
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

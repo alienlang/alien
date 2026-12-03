@@ -81,16 +81,24 @@ func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
+type Port = int64
+
+type AstWorkItem = struct{ Head any; Tail int64 }
+
+type AstWorkStack = []AstWorkItem
+
+type PayloadMap = map[AlSym]any
+
 type JitMsg interface {
 	isJitMsg()
 }
 
 type JitReq struct {
 	ReplyPid AlPid
-	ReplyPort int64
+	ReplyPort Port
 	Code []any
 	FnName string
-	Payload map[any]any
+	Payload PayloadMap
 }
 
 func (JitReq) isJitMsg() {}
@@ -110,7 +118,7 @@ func (JitBye) isJitMsg() {}
 // Pure 0-tag helpers
 // Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
 // local
-func astPushVec(v any, i any, n any, d any, stk any) any {
+func astPushVec(v []any, i int64, n int64, d int64, stk AstWorkStack) AstWorkStack {
 	if (i >= n) {
 		return stk
 	} else {
@@ -120,7 +128,7 @@ func astPushVec(v any, i any, n any, d any, stk any) any {
 
 // Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 // local
-func astBoundedLoop(stk any, rem any, maxDepth any) any {
+func astBoundedLoop(stk AstWorkStack, rem int64, maxDepth int64) bool {
 	if (rem < 0) {
 		return nil
 	} else if (stk == nil) {
@@ -155,7 +163,7 @@ func astBoundedLoop(stk any, rem any, maxDepth any) any {
 
 // Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 // local
-func astBoundedP(form any, maxNodes any, maxDepth any) any {
+func astBoundedP(form any, maxNodes int64, maxDepth int64) bool {
 	return astBoundedLoop([]any{alCons(form, 0)}, maxNodes, maxDepth)
 }
 
@@ -183,7 +191,7 @@ func rstripNlLoop(s string, end int64) string {
 
 // Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
 // local
-func parsePortPair(p1 int64, p2Raw int64) int64 {
+func parsePortPair(p1 Port, p2Raw Port) Port {
 	if (p2Raw == p1) {
 		if (p1 < 31999) {
 			return alWrap((p1 + 1))
@@ -228,18 +236,18 @@ func srvLoop() any {
 
 // Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
 // !caps: (!actors !net !jit !try)
-func runServer(port int64) any {
+func runServer(port Port) any {
 	nodeListen(1, port)
 	return srvLoop()
 }
 
 // Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
 // !caps: (!actors !net)
-func runClient(srvPort int64, cliPort int64) any {
+func runClient(srvPort Port, cliPort Port) []any {
 	nodeConnect(1, "127.0.0.1", srvPort)
 	remoteMain := makePid(1, 1)
 	code := []any{[]any{alSym("def"), alSym("agent-task"), []any{alSym("m")}, []any{alSym("list"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("kind")}}, []any{alSym("*"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("n")}}, 2}, []any{alSym("len"), []any{alSym("get"), alSym("m"), []any{alSym("quote"), alSym("v")}}}}}}
-	m := map[any]any{alSym("kind"): alSym("shipped-ast"), alSym("n"): alBigInt("1000000000000000000000000000000"), alSym("v"): []any{10, 20, 30, 40}}
+	var m PayloadMap = map[any]any{alSym("kind"): alSym("shipped-ast"), alSym("n"): alBigInt("1000000000000000000000000000000"), alSym("v"): []any{10, 20, 30, 40}}
 	_s := send(remoteMain, JitReq{ReplyPid: self(), ReplyPort: cliPort, Code: code, FnName: "agent-task", Payload: m})
 	ans := func() any {
 	__xar_msg := alRecvTimeout(5000) // recv-match
@@ -263,7 +271,7 @@ func runClient(srvPort int64, cliPort int64) any {
 
 // Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 // !caps: (!actors !exec)
-func spawnSrv(parent AlPid, comp string, srvLp string, port int64) any {
+func spawnSrv(parent AlPid, comp string, srvLp string, port Port) any {
 	return send(parent, sysExec([]any{comp, "--jit-aln", srvLp, "--call", "run-server", "--args", alCat("(", alStr(port), ")")}, ""))
 }
 
@@ -284,7 +292,7 @@ func mkPrivDir() string {
 // Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
 // local
 // !caps: !exec
-func randomPort() int64 {
+func randomPort() Port {
 	r := sysExec([]any{"/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"}, "")
 	out := rstripNlLoop(nth(1, r), alLen(nth(1, r)))
 	if ((nth(0, r) == 0) && (alLen(out) > 0)) {

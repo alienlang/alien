@@ -4,11 +4,20 @@
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+pub type Port = i64;
+
+pub type AstWorkItem = (Val, i64);
+
+pub type AstWorkStack = Vec<AstWorkItem>;
+
+pub type PayloadMap = HashMap<Symbol, Val>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JitMsg {
-    JitReq(Pid, i64, Vec<Val>, String, HashMap<Val, Val>),
+    JitReq(Pid, Port, Vec<Val>, String, PayloadMap),
     JitResp(Symbol, Pid, Val),
     JitBye,
 }
@@ -16,7 +25,7 @@ pub enum JitMsg {
 /// Pure 0-tag helpers
 /// Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
 // local
-fn ast_push_vec(v: Val, i: Val, n: Val, d: Val, stk: Val) -> Val {
+fn ast_push_vec(v: Vec<Val>, i: i64, n: i64, d: i64, stk: AstWorkStack) -> AstWorkStack {
     if (i >= n) {
         stk
     } else {
@@ -26,7 +35,7 @@ fn ast_push_vec(v: Val, i: Val, n: Val, d: Val, stk: Val) -> Val {
 
 /// Iterative worklist validator rejecting remote ASTs exceeding node budget, nesting depth, or 64 KiB strings.
 // local
-fn ast_bounded_loop(stk: Val, rem: Val, max_depth: Val) -> Val {
+fn ast_bounded_loop(stk: AstWorkStack, rem: i64, max_depth: i64) -> bool {
     if (rem < 0) {
         None
     } else if stk.is_none() {
@@ -61,7 +70,7 @@ fn ast_bounded_loop(stk: Val, rem: Val, max_depth: Val) -> Val {
 
 /// Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 // local
-fn ast_bounded_p(form: Val, max_nodes: Val, max_depth: Val) -> Val {
+fn ast_bounded_p(form: Val, max_nodes: i64, max_depth: i64) -> bool {
     ast_bounded_loop(vec![cons(form, 0)], max_nodes, max_depth)
 }
 
@@ -89,7 +98,7 @@ fn rstrip_nl_loop(s: String, end: i64) -> String {
 
 /// Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
 // local
-fn parse_port_pair(p1: i64, p2_raw: i64) -> i64 {
+fn parse_port_pair(p1: Port, p2_raw: Port) -> Port {
     if (p2_raw == p1) {
         if (p1 < 31999) {
             al_wrap((p1 + 1))
@@ -135,18 +144,18 @@ pub fn srv_loop() -> Val {
 
 /// Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
 // !caps: (!actors !net !jit !try)
-pub fn run_server(port: i64) -> Val {
+pub fn run_server(port: Port) -> Val {
     node_listen(1, port);
     srv_loop()
 }
 
 /// Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
 // !caps: (!actors !net)
-pub fn run_client(srv_port: i64, cli_port: i64) -> Val {
+pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
     node_connect(1, "127.0.0.1", srv_port);
     let remote_main = make_pid(1, 1);
     let code = vec![vec![sym("def"), sym("agent-task"), vec![sym("m")], vec![sym("list"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("kind")]], vec![sym("*"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("n")]], 2], vec![sym("len"), vec![sym("get"), sym("m"), vec![sym("quote"), sym("v")]]]]]];
-    let m = HashMap::from([(sym("kind"), sym("shipped-ast")), (sym("n"), bigint("1000000000000000000000000000000")), (sym("v"), vec![10, 20, 30, 40])]);
+    let m: PayloadMap = HashMap::from([(sym("kind"), sym("shipped-ast")), (sym("n"), bigint("1000000000000000000000000000000")), (sym("v"), vec![10, 20, 30, 40])]);
     let _s = send(remote_main, JitMsg::JitReq(self_(), cli_port, code, "agent-task", m));
     let ans = {
     let __xar_msg = recv_timeout(5000); // recv-match
@@ -169,7 +178,7 @@ pub fn run_client(srv_port: i64, cli_port: i64) -> Val {
 
 /// Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
 // !caps: (!actors !exec)
-pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: i64) -> Val {
+pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: Port) -> Val {
     send(parent, sys_exec(vec![comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", concat("(", port.to_string(), ")")], ""))
 }
 
@@ -190,7 +199,7 @@ fn mk_priv_dir() -> String {
 /// Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
 // local
 // !caps: !exec
-fn random_port() -> i64 {
+fn random_port() -> Port {
     let r = sys_exec(vec!["/bin/sh", "-c", "PATH=/usr/bin:/bin; echo $((20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 12000))"], "");
     let out = rstrip_nl_loop(nth(1, r), (nth(1, r)).len());
     if ((nth(0, r) == 0) && (out.len() > 0)) {

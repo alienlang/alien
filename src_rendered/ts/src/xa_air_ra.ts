@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 383 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 391 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,8 +62,41 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of physical register names for target register descriptors and ABI pools. */
+export type XaAirRaRegList = readonly string[];
+
+/** Canonical sorted ascending deduplicated integer set used by liveness and CFG passes. */
+export type XaAirRaIset = readonly bigint[];
+
+/** Sorted integer position vector used for safepoint, call, and clobber binary searches. */
+export type XaAirRaIntVec = readonly bigint[];
+
+/** Register-name to 0-based index map used by target descriptors. */
+export type XaAirRaRegIdxMap = ReadonlyMap<string, bigint>;
+
+/** Integer membership set used by worklists and handler must-spill maps. */
+export type XaAirRaIntSet = ReadonlyMap<bigint, boolean>;
+
+/** String/register membership set used for physical register tracking. */
+export type XaAirRaStrSet = ReadonlyMap<string, boolean>;
+
+/** Integer-to-integer map alias (e.g. block order positions, raw slot sizes). */
+export type XaAirRaIntMap = ReadonlyMap<bigint, bigint>;
+
+/** Pair of fixnum integers (e.g. `[start . end]` live spans and slot tallies). */
+export type XaAirRaIntPair = [bigint, bigint];
+
+/** Map from vreg ID to its `[start . end]` linear live-interval span pair. */
+export type XaAirRaSpanMap = ReadonlyMap<bigint, XaAirRaIntPair>;
+
+/** Amortized-O(1) two-list FIFO queue `(cons front back)` parameterized by element type. */
+export type XaAirRaQueue<A> = [readonly A[], readonly A[]];
+
+/** Checked strict-less-than comparator function type for polymorphic sorting. */
+export type XaAirRaCmp<A> = ((a0: A, a1: A) => boolean);
+
 /** Normalizes a list or vector into a vector for O(1) indexed access in RA passes. */
-export function xaAirRaToVec(xs: unknown): unknown {
+export function xaAirRaToVec(xs: unknown): readonly unknown[] {
   if (vecp(xs)) {
     return xs;
   } else {
@@ -72,7 +105,7 @@ export function xaAirRaToVec(xs: unknown): unknown {
 }
 
 /** Returns the element count of either a vector or a plain list. */
-export function xaAirRaVlen(v: unknown): unknown {
+export function xaAirRaVlen(v: unknown): bigint {
   if (vecp(v)) {
     return al_len(v);
   } else {
@@ -81,7 +114,7 @@ export function xaAirRaVlen(v: unknown): unknown {
 }
 
 /** Indexed element lookup that works uniformly over vectors and lists. */
-export function xaAirRaVref(v: unknown, i: unknown): unknown {
+export function xaAirRaVref(v: unknown, i: bigint): unknown {
   if (vecp(v)) {
     return al_vec_ref(v, i);
   } else {
@@ -90,7 +123,7 @@ export function xaAirRaVref(v: unknown, i: unknown): unknown {
 }
 
 /** Structural membership predicate over a list using `equal`. */
-export function xaAirRaInListP(x: unknown, xs: unknown): unknown {
+export function xaAirRaInListP<A>(x: A, xs: readonly A[]): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(x, head(xs))) {
@@ -101,7 +134,7 @@ export function xaAirRaInListP(x: unknown, xs: unknown): unknown {
 }
 
 /** Prepends an element to a list only if an `equal` entry is not already present. */
-export function xaAirRaAddUnique(x: unknown, xs: unknown): unknown {
+export function xaAirRaAddUnique<A>(x: A, xs: readonly A[]): readonly A[] {
   if (al_truthy(xaAirRaInListP(x, xs))) {
     return xs;
   } else {
@@ -110,7 +143,7 @@ export function xaAirRaAddUnique(x: unknown, xs: unknown): unknown {
 }
 
 /** Tail-recursively drops all elements `equal` to the target while preserving order. */
-export function xaAirRaFilterNeq(x: unknown, xs: unknown, acc: unknown): unknown {
+export function xaAirRaFilterNeq<A>(x: A, xs: readonly A[], acc: readonly A[]): readonly A[] {
   if ((xs === null)) {
     return reverse(acc);
   } else if (al_equal(x, head(xs))) {
@@ -121,30 +154,30 @@ export function xaAirRaFilterNeq(x: unknown, xs: unknown, acc: unknown): unknown
 }
 
 /** Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup. */
-export function xaAirRaMapFromListLoop(xs: unknown, idx: unknown, m: unknown): unknown {
+export function xaAirRaMapFromListLoop<A>(xs: readonly A[], idx: bigint, m: ReadonlyMap<A, bigint>): ReadonlyMap<A, bigint> {
   if ((xs === null)) {
     return m;
   } else {
-    return xaAirRaMapFromListLoop(tail(xs), al_wrap((idx + 1n)), xaSbPut(head(xs), idx, m));
+    return xaAirRaMapFromListLoop(tail(xs), al_wrap((idx + 1n)), mapPut(m, head(xs), idx));
   }
 }
 
 /** Builds an element-to-index map from a register or symbol list for fast membership tests. */
-export function xaAirRaMapFromList(xs: unknown): unknown {
+export function xaAirRaMapFromList<A>(xs: readonly A[]): ReadonlyMap<A, bigint> {
   return xaAirRaMapFromListLoop(xs, 0n, new Map());
 }
 
 /** Inserts every item of a list into a boolean set map used by worklists and checks. */
-export function xaAirRaWlSetLoop(xs: unknown, m: unknown): unknown {
+export function xaAirRaWlSetLoop<A>(xs: readonly A[], m: ReadonlyMap<A, boolean>): ReadonlyMap<A, boolean> {
   if ((xs === null)) {
     return m;
   } else {
-    return xaAirRaWlSetLoop(tail(xs), xaSbPut(head(xs), true, m));
+    return xaAirRaWlSetLoop(tail(xs), mapPut(m, head(xs), true));
   }
 }
 
 /** Rounds a byte size up to the next multiple of the required stack alignment boundary. */
-export function xaAirRaAlignUp(n: unknown, align: unknown): unknown {
+export function xaAirRaAlignUp(n: bigint, align: bigint): bigint {
   if (((align <= 1n) || (n <= 0n))) {
     if ((n < 0n)) {
       return 0n;
@@ -162,7 +195,7 @@ export function xaAirRaAlignUp(n: unknown, align: unknown): unknown {
 }
 
 /** Fixnum maximum used for extending live-interval endpoints and frame alignment. */
-export function xaAirRaMax2(a: unknown, b: unknown): unknown {
+export function xaAirRaMax2(a: bigint, b: bigint): bigint {
   if ((a >= b)) {
     return a;
   } else {
@@ -171,7 +204,7 @@ export function xaAirRaMax2(a: unknown, b: unknown): unknown {
 }
 
 /** Fixnum minimum used for tracking earliest live-interval start positions. */
-export function xaAirRaMin2(a: unknown, b: unknown): unknown {
+export function xaAirRaMin2(a: bigint, b: bigint): bigint {
   if ((a <= b)) {
     return a;
   } else {
@@ -183,17 +216,17 @@ export function xaAirRaMin2(a: unknown, b: unknown): unknown {
  * Two-list FIFO queue: (cons front back)
  * Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
  */
-export function xaAirRaQEmptyP(q: unknown): unknown {
+export function xaAirRaQEmptyP<A>(q: XaAirRaQueue<A>): boolean {
   return (al_bool((head(q) === null)) && al_bool((tail(q) === null)));
 }
 
 /** Enqueues an item at the back of the two-list FIFO worklist queue in O(1). */
-export function xaAirRaQPush(x: unknown, q: unknown): unknown {
+export function xaAirRaQPush<A>(x: A, q: XaAirRaQueue<A>): XaAirRaQueue<A> {
   return cons(head(q), cons(x, tail(q)));
 }
 
 /** Enqueues every element of a list in order onto the FIFO worklist queue. */
-export function xaAirRaQPushList(xs: unknown, q: unknown): unknown {
+export function xaAirRaQPushList<A>(xs: readonly A[], q: XaAirRaQueue<A>): XaAirRaQueue<A> {
   if ((xs === null)) {
     return q;
   } else {
@@ -202,14 +235,14 @@ export function xaAirRaQPushList(xs: unknown, q: unknown): unknown {
 }
 
 /** Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed. */
-export function xaAirRaQPop(q: unknown): unknown {
+export function xaAirRaQPop<A>(q: XaAirRaQueue<A>): [A, XaAirRaQueue<A>] {
   const front = head(q);
   const back = tail(q);
   if ((!(front === null))) {
     return cons(head(front), cons(tail(front), back));
   } else {
     const nf = reverse(back);
-    return cons(head(nf), cons(tail(nf), null));
+    return cons(head(nf), cons(tail(nf), front));
   }
 }
 
@@ -217,7 +250,7 @@ export function xaAirRaQPop(q: unknown): unknown {
  * Sorted ascending integer lists (deduplicated)
  * Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
  */
-export function xaAirRaIsetUnionLoop(a: unknown, b: unknown, acc: unknown): unknown {
+export function xaAirRaIsetUnionLoop(a: XaAirRaIset, b: XaAirRaIset, acc: XaAirRaIset): XaAirRaIset {
   if ((a === null)) {
     return xaRevPrepend(acc, b);
   } else if ((b === null)) {
@@ -236,7 +269,7 @@ export function xaAirRaIsetUnionLoop(a: unknown, b: unknown, acc: unknown): unkn
 }
 
 /** Computes the sorted set union of two deduplicated integer lists for dataflow liveness. */
-export function xaAirRaIsetUnion(a: unknown, b: unknown): unknown {
+export function xaAirRaIsetUnion(a: XaAirRaIset, b: XaAirRaIset): XaAirRaIset {
   if ((a === null)) {
     return b;
   } else if ((b === null)) {
@@ -247,7 +280,7 @@ export function xaAirRaIsetUnion(a: unknown, b: unknown): unknown {
 }
 
 /** Two-pointer merge loop subtracting sorted integer set `b` from `a`. */
-export function xaAirRaIsetDiffLoop(a: unknown, b: unknown, acc: unknown): unknown {
+export function xaAirRaIsetDiffLoop(a: XaAirRaIset, b: XaAirRaIset, acc: XaAirRaIset): XaAirRaIset {
   if ((a === null)) {
     return reverse(acc);
   } else if ((b === null)) {
@@ -266,7 +299,7 @@ export function xaAirRaIsetDiffLoop(a: unknown, b: unknown, acc: unknown): unkno
 }
 
 /** Computes the sorted set difference `a \ b` used for live-out minus block defs/params. */
-export function xaAirRaIsetDiff(a: unknown, b: unknown): unknown {
+export function xaAirRaIsetDiff(a: XaAirRaIset, b: XaAirRaIset): XaAirRaIset {
   if ((a === null)) {
     return null;
   } else if ((b === null)) {
@@ -277,7 +310,7 @@ export function xaAirRaIsetDiff(a: unknown, b: unknown): unknown {
 }
 
 /** Linear equality check on canonical sorted integer sets for liveness fixpoint detection. */
-export function xaAirRaIsetEqP(a: unknown, b: unknown): unknown {
+export function xaAirRaIsetEqP(a: XaAirRaIset, b: XaAirRaIset): boolean {
   if (((a === null) && (b === null))) {
     return true;
   } else if (((a === null) || (b === null))) {
@@ -290,7 +323,7 @@ export function xaAirRaIsetEqP(a: unknown, b: unknown): unknown {
 }
 
 /** Early-exit membership test on a sorted ascending integer set. */
-export function xaAirRaIsetHasP(a: unknown, x: unknown): unknown {
+export function xaAirRaIsetHasP(a: XaAirRaIset, x: bigint): boolean {
   if ((a === null)) {
     return null;
   } else if ((head(a) === x)) {
@@ -306,12 +339,12 @@ export function xaAirRaIsetHasP(a: unknown, x: unknown): unknown {
  * 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
  * Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
  */
-export function xaAirRaBmAndnot(a: unknown, b: unknown): unknown {
+export function xaAirRaBmAndnot(a: bigint, b: bigint): bigint {
   return (a ^ (a & b));
 }
 
 /** Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`. */
-export function xaAirRaBmFromListLoop(xs: unknown, acc: unknown): unknown {
+export function xaAirRaBmFromListLoop(xs: readonly unknown[], acc: bigint): bigint {
   if ((xs === null)) {
     return acc;
   } else {
@@ -325,7 +358,7 @@ export function xaAirRaBmFromListLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Extracts set bit indices from a bitmask into an ascending integer list. */
-export function xaAirRaBmToListLoop(m: unknown, v: unknown, acc: unknown): unknown {
+export function xaAirRaBmToListLoop(m: bigint, v: bigint, acc: XaAirRaIset): XaAirRaIset {
   if ((m === 0n)) {
     return reverse(acc);
   } else {
@@ -335,7 +368,7 @@ export function xaAirRaBmToListLoop(m: unknown, v: unknown, acc: unknown): unkno
 }
 
 /** Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list. */
-export function xaAirRaBmToList(m: unknown): unknown {
+export function xaAirRaBmToList(m: unknown): XaAirRaIset {
   if (((m === null) || (m === 0n))) {
     return null;
   } else {
@@ -345,30 +378,63 @@ export function xaAirRaBmToList(m: unknown): unknown {
 
 /**
  * Tail-recursive bottom-up merge sort
- * Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
+ * Strict-less-than comparator for ascending integer sorting.
  */
-export function xaAirRaCmpLt(cmpKind: unknown, a: unknown, b: unknown): unknown {
+export function xaAirRaCmpIntLt(a: bigint, b: bigint): boolean {
+  return al_bool((a < b));
+}
+
+/** Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID. */
+export function xaAirRaCmpIvStartLt(a: readonly unknown[], b: readonly unknown[]): boolean {
+  const sa = nth(2n, a);
+  const sb = nth(2n, b);
+  if ((sa === sb)) {
+    return al_bool((nth(0n, a) < nth(0n, b)));
+  } else {
+    return al_bool((sa < sb));
+  }
+}
+
+/** Strict-less-than comparator ordering pairs by their integer `car`. */
+export function xaAirRaCmpPairCarLt(a: [unknown, unknown], b: [unknown, unknown]): boolean {
+  return al_bool((head(a) < head(b)));
+}
+
+/** Strict-less-than comparator ordering strings via fast length-first reverse-byte order. */
+export function xaAirRaCmpStrLt(a: string, b: string): boolean {
+  return al_bool((xaStrCmp(a, b) < 0n));
+}
+
+/** Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings. */
+export function xaAirRaCmpLt(cmpKind: unknown, a: unknown, b: unknown): boolean {
   if (al_eq(cmpKind, sym("int"))) {
-    return al_bool((a < b));
+    return xaAirRaCmpIntLt(a, b);
   } else if (al_eq(cmpKind, sym("iv-start"))) {
-    const sa = nth(2n, a);
-    const sb = nth(2n, b);
-    if ((sa === sb)) {
-      return al_bool((nth(0n, a) < nth(0n, b)));
-    } else {
-      return al_bool((sa < sb));
-    }
+    return xaAirRaCmpIvStartLt(a, b);
   } else if (al_eq(cmpKind, sym("pair-car-int"))) {
-    return al_bool((head(a) < head(b)));
+    return xaAirRaCmpPairCarLt(a, b);
   } else if (al_eq(cmpKind, sym("str"))) {
-    return al_bool((xaStrCmp(a, b) < 0n));
+    return xaAirRaCmpStrLt(a, b);
   } else {
     return null;
   }
 }
 
-/** Tail-recursive stable merge of two sorted runs under the selected comparator. */
-export function xaAirRaMsortMerge(a: unknown, b: unknown, cmpKind: unknown, acc: unknown): unknown {
+/** Tail-recursive stable merge of two sorted runs under a checked comparator function. */
+export function xaAirRaMsortMergeBy<A>(xs: readonly A[], ys: readonly A[], lt: XaAirRaCmp<A>, acc: readonly A[]): readonly A[] {
+  if ((xs === null)) {
+    return xaRevPrepend(acc, ys);
+  } else if ((ys === null)) {
+    return xaRevPrepend(acc, xs);
+  } else if (al_truthy(lt(head(ys), head(xs)))) {
+    return xaAirRaMsortMergeBy(xs, tail(ys), lt, cons(head(ys), acc));
+  } else {
+    return xaAirRaMsortMergeBy(tail(xs), ys, lt, cons(head(xs), acc));
+  }
+}
+
+/** Tail-recursive stable merge of two sorted runs under the selected comparator kind. */
+export function xaAirRaMsortMerge(a: readonly unknown[], b: readonly unknown[], cmpKind: unknown, acc: readonly unknown[]): readonly unknown[] {
   if ((a === null)) {
     return xaRevPrepend(acc, b);
   } else if ((b === null)) {
@@ -381,7 +447,7 @@ export function xaAirRaMsortMerge(a: unknown, b: unknown, cmpKind: unknown, acc:
 }
 
 /** Wraps each input element into a singleton run to seed bottom-up merge sort. */
-export function xaAirRaMsortWrap(xs: unknown, acc: unknown): unknown {
+export function xaAirRaMsortWrap<A>(xs: readonly A[], acc: readonly (readonly A[])[]): readonly (readonly A[])[] {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -389,8 +455,39 @@ export function xaAirRaMsortWrap(xs: unknown, acc: unknown): unknown {
   }
 }
 
+/** Merges adjacent pairs of sorted runs for one bottom-up merge-sort level using a checked comparator. */
+export function xaAirRaMsortPassBy<A>(runs: readonly (readonly A[])[], lt: XaAirRaCmp<A>, acc: readonly (readonly A[])[]): readonly (readonly A[])[] {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaAirRaMsortPassBy(tail(tail(runs)), lt, cons(xaAirRaMsortMergeBy(head(runs), head(tail(runs)), lt, null), acc));
+  }
+}
+
+/** Repeatedly merges runs until a single fully sorted list remains under a checked comparator. */
+export function xaAirRaMsortOuterBy<A>(runs: readonly (readonly A[])[], lt: XaAirRaCmp<A>): readonly A[] {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return xaAirRaMsortOuterBy(xaAirRaMsortPassBy(runs, lt, null), lt);
+  }
+}
+
+/** Stable, polymorphic tail-recursive bottom-up merge sort parameterized by a checked comparator. */
+export function xaAirRaSortBy<A>(xs: readonly A[], lt: XaAirRaCmp<A>): readonly A[] {
+  if (((xs === null) || (tail(xs) === null))) {
+    return xs;
+  } else {
+    return xaAirRaMsortOuterBy(xaAirRaMsortWrap(xs, null), lt);
+  }
+}
+
 /** Merges adjacent pairs of sorted runs for one bottom-up merge-sort level. */
-export function xaAirRaMsortPass(runs: unknown, cmpKind: unknown, acc: unknown): unknown {
+export function xaAirRaMsortPass(runs: readonly unknown[], cmpKind: unknown, acc: readonly unknown[]): readonly unknown[] {
   if ((runs === null)) {
     return reverse(acc);
   } else if ((tail(runs) === null)) {
@@ -401,7 +498,7 @@ export function xaAirRaMsortPass(runs: unknown, cmpKind: unknown, acc: unknown):
 }
 
 /** Repeatedly merges runs until a single fully sorted list remains. */
-export function xaAirRaMsortOuter(runs: unknown, cmpKind: unknown): unknown {
+export function xaAirRaMsortOuter(runs: readonly unknown[], cmpKind: unknown): readonly unknown[] {
   if ((runs === null)) {
     return null;
   } else if ((tail(runs) === null)) {
@@ -412,16 +509,24 @@ export function xaAirRaMsortOuter(runs: unknown, cmpKind: unknown): unknown {
 }
 
 /** Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets. */
-export function xaAirRaSort(xs: unknown, cmpKind: unknown): unknown {
+export function xaAirRaSort(xs: readonly unknown[], cmpKind: unknown): readonly unknown[] {
   if (((xs === null) || (tail(xs) === null))) {
     return xs;
+  } else if (al_eq(cmpKind, sym("int"))) {
+    return xaAirRaSortBy(xs, xaAirRaCmpIntLt);
+  } else if (al_eq(cmpKind, sym("iv-start"))) {
+    return xaAirRaSortBy(xs, xaAirRaCmpIvStartLt);
+  } else if (al_eq(cmpKind, sym("pair-car-int"))) {
+    return xaAirRaSortBy(xs, xaAirRaCmpPairCarLt);
+  } else if (al_eq(cmpKind, sym("str"))) {
+    return xaAirRaSortBy(xs, xaAirRaCmpStrLt);
   } else {
     return xaAirRaMsortOuter(xaAirRaMsortWrap(xs, null), cmpKind);
   }
 }
 
 /** Collapses adjacent duplicate integers in an already-sorted list. */
-export function xaAirRaDedupSortedIntLoop(xs: unknown, prev: unknown, hasPrev: unknown, acc: unknown): unknown {
+export function xaAirRaDedupSortedIntLoop(xs: XaAirRaIset, prev: bigint, hasPrev: boolean, acc: XaAirRaIset): XaAirRaIset {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -435,11 +540,11 @@ export function xaAirRaDedupSortedIntLoop(xs: unknown, prev: unknown, hasPrev: u
 }
 
 /** Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set. */
-export function xaAirRaIsetFromList(xs: unknown): unknown {
+export function xaAirRaIsetFromList(xs: XaAirRaIset): XaAirRaIset {
   if ((xs === null)) {
     return null;
   } else {
-    return xaAirRaDedupSortedIntLoop(xaAirRaSort(xs, sym("int")), 0n, null, null);
+    return xaAirRaDedupSortedIntLoop(xaAirRaSortBy(xs, xaAirRaCmpIntLt), 0n, null, null);
   }
 }
 
@@ -447,7 +552,7 @@ export function xaAirRaIsetFromList(xs: unknown): unknown {
  * Iterative tail-recursive skew min-heap: node = (list key val left right)
  * Min-heap ordering comparator breaking key ties deterministically on numeric values.
  */
-export function xaAirRaHeapLt(k1: unknown, v1: unknown, k2: unknown, v2: unknown): unknown {
+export function xaAirRaHeapLt(k1: bigint, v1: unknown, k2: bigint, v2: unknown): boolean {
   if ((k1 === k2)) {
     if ((numberp(v1) && numberp(v2))) {
       return al_bool((v1 < v2));
@@ -460,7 +565,7 @@ export function xaAirRaHeapLt(k1: unknown, v1: unknown, k2: unknown, v2: unknown
 }
 
 /** Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance. */
-export function xaAirRaHeapUp(acc: unknown, stk: unknown): unknown {
+export function xaAirRaHeapUp(acc: readonly unknown[], stk: readonly unknown[]): readonly unknown[] {
   if ((stk === null)) {
     return acc;
   } else {
@@ -470,7 +575,7 @@ export function xaAirRaHeapUp(acc: unknown, stk: unknown): unknown {
 }
 
 /** Iteratively descends the right spines of two skew heaps onto an explicit continuation stack. */
-export function xaAirRaHeapDown(h1: unknown, h2: unknown, stk: unknown): unknown {
+export function xaAirRaHeapDown(h1: readonly unknown[], h2: readonly unknown[], stk: readonly unknown[]): readonly unknown[] {
   if ((h1 === null)) {
     return xaAirRaHeapUp(h2, stk);
   } else if ((h2 === null)) {
@@ -483,7 +588,7 @@ export function xaAirRaHeapDown(h1: unknown, h2: unknown, stk: unknown): unknown
 }
 
 /** Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling. */
-export function xaAirRaHeapMerge(h1: unknown, h2: unknown): unknown {
+export function xaAirRaHeapMerge(h1: readonly unknown[], h2: readonly unknown[]): readonly unknown[] {
   if ((h1 === null)) {
     return h2;
   } else if ((h2 === null)) {
@@ -494,27 +599,27 @@ export function xaAirRaHeapMerge(h1: unknown, h2: unknown): unknown {
 }
 
 /** Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node. */
-export function xaAirRaHeapPush(h: unknown, k: unknown, v: unknown): unknown {
+export function xaAirRaHeapPush(h: readonly unknown[], k: bigint, v: unknown): readonly unknown[] {
   return xaAirRaHeapMerge(h, [k, v, null, null]);
 }
 
 /** Reads the minimum key at the root of a non-empty skew min-heap. */
-export function xaAirRaHeapMinKey(h: unknown): unknown {
+export function xaAirRaHeapMinKey(h: readonly unknown[]): bigint {
   return nth(0n, h);
 }
 
 /** Reads the payload value associated with the root of a non-empty skew min-heap. */
-export function xaAirRaHeapMinVal(h: unknown): unknown {
+export function xaAirRaHeapMinVal(h: readonly unknown[]): unknown {
   return nth(1n, h);
 }
 
 /** Removes the minimum root node by merging its left and right sub-heaps. */
-export function xaAirRaHeapPop(h: unknown): unknown {
+export function xaAirRaHeapPop(h: readonly unknown[]): readonly unknown[] {
   return xaAirRaHeapMerge(nth(2n, h), nth(3n, h));
 }
 
 /** Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi */
-export function xaAirRaVecAnyBetweenLoop(v: unknown, lo: unknown, hi: unknown, l: unknown, r: unknown): unknown {
+export function xaAirRaVecAnyBetweenLoop(v: XaAirRaIntVec, lo: bigint, hi: bigint, l: bigint, r: bigint): boolean {
   if ((l > r)) {
     return null;
   } else {
@@ -534,7 +639,7 @@ export function xaAirRaVecAnyBetweenLoop(v: unknown, lo: unknown, hi: unknown, l
  * Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
  * Used to detect safepoint, call, and register-clobber crossings over a live interval.
  */
-export function xaAirRaVecAnyBetweenP(v: unknown, lo: unknown, hi: unknown): unknown {
+export function xaAirRaVecAnyBetweenP(v: unknown, lo: bigint, hi: bigint): boolean {
   if (((v === null) || (al_len(v) === 0n) || (al_wrap((lo + 1n)) >= hi))) {
     return null;
   } else {
@@ -543,121 +648,122 @@ export function xaAirRaVecAnyBetweenP(v: unknown, lo: unknown, hi: unknown): unk
 }
 
 /** Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools. */
-export function xaAirRaMkTarget(name: unknown, root: unknown, rawsave: unknown, scratch: unknown, fp: unknown, fpsave: unknown, pinned: unknown, reserved: unknown, stackAlign: unknown, args: unknown, rets: unknown): unknown {
+export function xaAirRaMkTarget(name: string, root: XaAirRaRegList, rawsave: XaAirRaRegList, scratch: XaAirRaRegList, fp: XaAirRaRegList, fpsave: XaAirRaRegList, pinned: XaAirRaRegList, reserved: XaAirRaRegList, stackAlign: bigint, args: XaAirRaRegList, rets: XaAirRaRegList): readonly unknown[] {
   return [sym("ra-target"), name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stackAlign, args, rets, xaAirRaMapFromList(root), xaAirRaMapFromList(rawsave), xaAirRaMapFromList(scratch), xaAirRaMapFromList(fp), xaAirRaMapFromList(fpsave), xaAirRaMapFromList(pinned), xaAirRaMapFromList(reserved), xaAppendFast(scratch, root), xaAppendFast(scratch, rawsave), xaAppendFast(fp, fpsave), xaAppendFast(scratch, fp)];
 }
 
 /** Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`). */
-export function xaAirRaTgtName(t: unknown): unknown {
-  return nth(1n, true);
+export function xaAirRaTgtName(tgt: readonly unknown[]): string {
+  return nth(1n, tgt);
 }
 
 /** Accessor for callee-saved GPRs scanned as GC roots across safepoints. */
-export function xaAirRaTgtRoot(t: unknown): unknown {
-  return nth(2n, true);
+export function xaAirRaTgtRoot(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(2n, tgt);
 }
 
 /** Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints. */
-export function xaAirRaTgtRawsave(t: unknown): unknown {
-  return nth(3n, true);
+export function xaAirRaTgtRawsave(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(3n, tgt);
 }
 
 /** Accessor for caller-saved GPRs clobbered across calls and safepoints. */
-export function xaAirRaTgtScratch(t: unknown): unknown {
-  return nth(4n, true);
+export function xaAirRaTgtScratch(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(4n, tgt);
 }
 
 /** Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints. */
-export function xaAirRaTgtFp(t: unknown): unknown {
-  return nth(5n, true);
+export function xaAirRaTgtFp(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(5n, tgt);
 }
 
 /** Accessor for callee-saved FP registers preserved across calls and safepoints. */
-export function xaAirRaTgtFpsave(t: unknown): unknown {
-  return nth(6n, true);
+export function xaAirRaTgtFpsave(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(6n, tgt);
 }
 
 /** Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable. */
-export function xaAirRaTgtPinned(t: unknown): unknown {
-  return nth(7n, true);
+export function xaAirRaTgtPinned(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(7n, tgt);
 }
 
 /** Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups. */
-export function xaAirRaTgtReserved(t: unknown): unknown {
-  return nth(8n, true);
+export function xaAirRaTgtReserved(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(8n, tgt);
 }
 
 /** Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64). */
-export function xaAirRaTgtStackAlign(t: unknown): unknown {
-  return nth(9n, true);
+export function xaAirRaTgtStackAlign(tgt: readonly unknown[]): bigint {
+  return nth(9n, tgt);
 }
 
 /** Accessor for the ordered integer ABI argument registers used when lowering call uses. */
-export function xaAirRaTgtArgs(t: unknown): unknown {
-  return nth(10n, true);
+export function xaAirRaTgtArgs(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(10n, tgt);
 }
 
 /** Accessor for the ordered integer ABI return registers used when lowering call/ret defs. */
-export function xaAirRaTgtRets(t: unknown): unknown {
-  return nth(11n, true);
+export function xaAirRaTgtRets(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(11n, tgt);
 }
 
 /** Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values. */
-export function xaAirRaTgtValUnprot(t: unknown): unknown {
-  return nth(19n, true);
+export function xaAirRaTgtValUnprot(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(19n, tgt);
 }
 
 /** Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints. */
-export function xaAirRaTgtRawUnprot(t: unknown): unknown {
-  return nth(20n, true);
+export function xaAirRaTgtRawUnprot(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(20n, tgt);
 }
 
 /** Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values. */
-export function xaAirRaTgtFpUnprot(t: unknown): unknown {
-  return nth(21n, true);
+export function xaAirRaTgtFpUnprot(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(21n, tgt);
 }
 
-export function xaAirRaTgtAllCaller(t: unknown): unknown {
-  return nth(22n, true);
+/** Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls. */
+export function xaAirRaTgtAllCaller(tgt: readonly unknown[]): XaAirRaRegList {
+  return nth(22n, tgt);
 }
 
 /** O(1) predicate testing whether a physical register belongs to the target's GC root class. */
-export function xaAirRaTgtIsRootP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsRootP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(12n, tgt));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class. */
-export function xaAirRaTgtIsRawsaveP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsRawsaveP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(13n, tgt));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the caller-saved GPR class. */
-export function xaAirRaTgtIsScratchP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsScratchP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(14n, tgt));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class. */
-export function xaAirRaTgtIsFpP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsFpP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(15n, tgt));
 }
 
 /** O(1) predicate testing whether a physical register belongs to the callee-saved FP class. */
-export function xaAirRaTgtIsFpsaveP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsFpsaveP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(16n, tgt));
 }
 
 /** O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA. */
-export function xaAirRaTgtIsPinnedP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsPinnedP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(17n, tgt));
 }
 
 /** O(1) predicate testing whether a physical register is reserved for lowering temporaries. */
-export function xaAirRaTgtIsReservedP(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtIsReservedP(tgt: readonly unknown[], r: unknown): boolean {
   return xaSbHasP(r, nth(18n, tgt));
 }
 
 /** Classifies a physical register name into its target register class symbol for legality checks. */
-export function xaAirRaTgtRegClass(tgt: unknown, r: unknown): unknown {
+export function xaAirRaTgtRegClass(tgt: readonly unknown[], r: unknown): string {
   if (al_truthy(xaAirRaTgtIsRootP(tgt, r))) {
     return sym("root");
   } else if (al_truthy(xaAirRaTgtIsRawsaveP(tgt, r))) {
@@ -2119,37 +2225,39 @@ export function xaAirRaComputeMustSpillLoop(blks: unknown, ord: unknown, liveIn:
 }
 
 /** Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen. */
-export function xaAirRaIvExtendSpan(vid: unknown, pos: unknown, spans: unknown): unknown {
-  const sp = xaSbGetVal(vid, spans);
+export function xaAirRaIvExtendSpan(vid: bigint, pos: bigint, spans: XaAirRaSpanMap): XaAirRaSpanMap {
+  const sp = spans.get(vid);
   if ((sp === null)) {
-    return xaSbPut(vid, cons(pos, pos), spans);
+    return mapPut(spans, vid, cons(pos, pos));
   } else {
     const s0 = head(sp);
     const e0 = tail(sp);
     if (((pos >= s0) && (pos <= e0))) {
       return spans;
     } else {
-      return xaSbPut(vid, cons(xaAirRaMin2(s0, pos), xaAirRaMax2(e0, pos)), spans);
+      return mapPut(spans, vid, cons(xaAirRaMin2(s0, pos), xaAirRaMax2(e0, pos)));
     }
   }
 }
 
-export function xaAirRaIvExtendRange(vid: unknown, lo: unknown, hi: unknown, spans: unknown): unknown {
-  const sp = xaSbGetVal(vid, spans);
+/** Widens a vreg's `[start, end]` linear span to cover `[lo, hi]`, initializing it if first seen. */
+export function xaAirRaIvExtendRange(vid: bigint, lo: bigint, hi: bigint, spans: XaAirRaSpanMap): XaAirRaSpanMap {
+  const sp = spans.get(vid);
   if ((sp === null)) {
-    return xaSbPut(vid, cons(lo, hi), spans);
+    return mapPut(spans, vid, cons(lo, hi));
   } else {
     const s0 = head(sp);
     const e0 = tail(sp);
     if (((s0 <= lo) && (e0 >= hi))) {
       return spans;
     } else {
-      return xaSbPut(vid, cons(xaAirRaMin2(s0, lo), xaAirRaMax2(e0, hi)), spans);
+      return mapPut(spans, vid, cons(xaAirRaMin2(s0, lo), xaAirRaMax2(e0, hi)));
     }
   }
 }
 
-export function xaAirRaIvExtendVidsRange(vids: unknown, lo: unknown, hi: unknown, spans: unknown): unknown {
+/** Extends linear spans over `[lo, hi]` for every vreg ID in a list. */
+export function xaAirRaIvExtendVidsRange(vids: XaAirRaIset, lo: bigint, hi: bigint, spans: XaAirRaSpanMap): XaAirRaSpanMap {
   if ((vids === null)) {
     return spans;
   } else {
@@ -2161,11 +2269,11 @@ export function xaAirRaIvExtendVidsRange(vids: unknown, lo: unknown, hi: unknown
  * Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
  * order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
  */
-export function xaAirRaIvNoteStart(vid: unknown, pos: unknown, starts: unknown): unknown {
-  if (al_truthy(xaSbHasP(vid, starts))) {
+export function xaAirRaIvNoteStart(vid: bigint, pos: bigint, starts: XaAirRaIntMap): XaAirRaIntMap {
+  if (starts.has(vid)) {
     return starts;
   } else {
-    return xaSbPut(vid, pos, starts);
+    return mapPut(starts, vid, pos);
   }
 }
 
@@ -2183,7 +2291,7 @@ export function xaAirRaIvNoteStartMin(vid: unknown, pos: unknown, starts: unknow
 }
 
 /** Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`. */
-export function xaAirRaIvNoteStartVids(vids: unknown, pos: unknown, starts: unknown): unknown {
+export function xaAirRaIvNoteStartVids(vids: XaAirRaIset, pos: bigint, starts: XaAirRaIntMap): XaAirRaIntMap {
   if ((vids === null)) {
     return starts;
   } else {
@@ -3377,9 +3485,10 @@ export function xaAirRaWInsts(minsts: unknown, i: unknown, n: unknown, bw: unkno
     return wm;
   } else {
     const mi = al_vec_ref(minsts, i);
-    const wm1 = xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, wm);
-    const wm2 = xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, wm1);
-    return xaAirRaWInsts(minsts, al_wrap((i + 1n)), n, bw, wm2);
+    const __th_1 = wm;
+    const __th_2 = xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, __th_1);
+    const __th_3 = xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, __th_2);
+    return xaAirRaWInsts(minsts, al_wrap((i + 1n)), n, bw, __th_3);
   }
 }
 
@@ -3404,9 +3513,10 @@ export function xaAirRaWBlks(ord: unknown, blks: unknown, ordPos: unknown, backe
     const params = xaAirRaMblkParams(blk);
     const wm0 = ((pairp(params) && al_truthy(xaSbHasP(bid, hdrM))) ? xaAirRaWVids(params, al_wrap((2n * bw)), wm) : xaAirRaWVids(params, bw, wm));
     const minsts = xaAirRaMblkMinsts(blk);
-    const wm1 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, wm0);
-    const wm2 = xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, wm1);
-    return xaAirRaWBlks(tail(ord), blks, ordPos, backedges, hdrM, wm2);
+    const __th_1 = wm0;
+    const __th_2 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, __th_1);
+    const __th_3 = xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, __th_2);
+    return xaAirRaWBlks(tail(ord), blks, ordPos, backedges, hdrM, __th_3);
   }
 }
 
@@ -3645,14 +3755,14 @@ export function xaAirRaLsLoop(sortedIvs: unknown, target: unknown, clobMap: unkn
 }
 
 /** Collects the set of all physical registers actually assigned to at least one vreg. */
-export function xaAirRaCollectUsedRegsMap(vregs: unknown, i: unknown, n: unknown, locMap: unknown, usedM: unknown): unknown {
+export function xaAirRaCollectUsedRegsMap(vregs: readonly unknown[], i: bigint, n: bigint, locMap: ReadonlyMap<unknown, unknown>, usedM: XaAirRaStrSet): XaAirRaStrSet {
   if ((i >= n)) {
     return usedM;
   } else {
     const vid = xaAirRaVregId(al_vec_ref(vregs, i));
-    const loc = xaSbGetVal(vid, locMap);
+    const loc = locMap.get(vid);
     if (stringp(loc)) {
-      return xaAirRaCollectUsedRegsMap(vregs, al_wrap((i + 1n)), n, locMap, xaSbPut(loc, true, usedM));
+      return xaAirRaCollectUsedRegsMap(vregs, al_wrap((i + 1n)), n, locMap, mapPut(usedM, loc, true));
     } else {
       return xaAirRaCollectUsedRegsMap(vregs, al_wrap((i + 1n)), n, locMap, usedM);
     }
@@ -3660,12 +3770,12 @@ export function xaAirRaCollectUsedRegsMap(vregs: unknown, i: unknown, n: unknown
 }
 
 /** Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order. */
-export function xaAirRaFilterOrderedUsed(regs: unknown, usedM: unknown, acc: unknown): unknown {
+export function xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: XaAirRaRegList): XaAirRaRegList {
   if ((regs === null)) {
     return reverse(acc);
   } else {
     const r = head(regs);
-    if (al_truthy(xaSbHasP(r, usedM))) {
+    if (usedM.has(r)) {
       return xaAirRaFilterOrderedUsed(tail(regs), usedM, cons(r, acc));
     } else {
       return xaAirRaFilterOrderedUsed(tail(regs), usedM, acc);
@@ -4868,11 +4978,11 @@ export function xaAirRaChkParcopies(pcs: unknown, errs: unknown): unknown {
 }
 
 /** Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`. */
-export function xaAirRaChkSumRawSizes(keys: unknown, rawSizes: unknown, n16: unknown, n8: unknown): unknown {
+export function xaAirRaChkSumRawSizes(keys: XaAirRaIset, rawSizes: XaAirRaIntMap, n16: bigint, n8: bigint): XaAirRaIntPair {
   if ((keys === null)) {
     return cons(n16, n8);
   } else {
-    const sz = xaSbGetVal(head(keys), rawSizes);
+    const sz = rawSizes.get(head(keys));
     if ((sz > 8n)) {
       return xaAirRaChkSumRawSizes(tail(keys), rawSizes, al_wrap((n16 + 1n)), n8);
     } else {
@@ -4998,7 +5108,7 @@ export function xaAirRaGenBlkInsts(vids: unknown, liveVal: unknown, liveI64: unk
 }
 
 /** Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs. */
-export function xaAirRaGenVidList(start: unknown, cnt: unknown, acc: unknown): unknown {
+export function xaAirRaGenVidList(start: bigint, cnt: bigint, acc: XaAirRaIset): XaAirRaIset {
   if ((cnt <= 0n)) {
     return reverse(acc);
   } else {

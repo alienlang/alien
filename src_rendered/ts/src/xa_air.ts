@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 490 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 491 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,23 +62,50 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of AIR identifiers, names, tokens, or verifier diagnostic messages. */
+export type XaAirStrList = readonly string[];
+
+/** List of AIR integer block IDs or indices. */
+export type XaAirIntList = readonly bigint[];
+
+/** String-to-string AIR lookup map alias. */
+export type XaAirStrMap = ReadonlyMap<string, string>;
+
+/** String-to-integer AIR index map alias (e.g., block-name to block-ID maps). */
+export type XaAirIdMap = ReadonlyMap<string, bigint>;
+
+/** String membership set alias for AIR passes. */
+export type XaAirSet = ReadonlyMap<string, boolean>;
+
+/** Integer membership set alias for AIR CFG and verifier passes. */
+export type XaAirIntSet = ReadonlyMap<bigint, boolean>;
+
+/** Pair of fixnum integers for AIR bounds and counts. */
+export type XaAirIntPair = [bigint, bigint];
+
+/** Tagged AIR parse/verify result pair: `(t . val)` on success, `(nil . msg)` on error. */
+export type XaAirRes = [unknown, unknown];
+
+/** Checked unary mapping function type for AIR list transformers. */
+export type XaAirMapper<A, B> = ((a0: A) => B);
+
 /** Wraps a successful AIR parse or verification result in a (t . value) pair. */
-export function xaAirOk(v: unknown): unknown {
+export function xaAirOk(v: unknown): XaAirRes {
   return cons(true, v);
 }
 
 /** Constructs a tagged AIR error result (nil . msg) for uniform failure propagation. */
-export function xaAirErr(msg: unknown): unknown {
+export function xaAirErr(msg: unknown): XaAirRes {
   return cons(null, msg);
 }
 
 /** Tests whether an AIR result pair represents an error (car is nil). */
-export function xaAirErrP(res: unknown): unknown {
+export function xaAirErrP(res: XaAirRes): boolean {
   return al_bool((head(res) === null));
 }
 
 /** Converts a Lisp list into a fixed-length vector, handling the empty-list case. */
-export function xaAirListToVec(xs: unknown): unknown {
+export function xaAirListToVec(xs: readonly unknown[]): readonly unknown[] {
   if ((xs === null)) {
     return [];
   } else {
@@ -86,8 +113,17 @@ export function xaAirListToVec(xs: unknown): unknown {
   }
 }
 
+/** Tail-recursively maps a unary function over a list into an accumulator, preserving order. */
+export function xaAirMapListLoop<A, B>(f: XaAirMapper<A, B>, xs: readonly A[], acc: readonly B[]): readonly B[] {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirMapListLoop(f, tail(xs), cons(f(head(xs)), acc));
+  }
+}
+
 /** Validates that an S-expression is nil-terminated rather than an improper dotted pair. */
-export function xaAirProperListP(xs: unknown): unknown {
+export function xaAirProperListP(xs: unknown): boolean {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
@@ -128,7 +164,7 @@ export function xaAirValIdentStr(x: unknown): unknown {
 }
 
 /** Formats a symbol name for canonical AIR printing, bar-escaping nil and t so they round-trip. */
-export function xaAirSymRepr(s: unknown): unknown {
+export function xaAirSymRepr(s: unknown): string {
   if ((!stringp(s))) {
     return xaStdFormatSexp(s);
   } else {
@@ -142,12 +178,12 @@ export function xaAirSymRepr(s: unknown): unknown {
 }
 
 /** Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F). */
-export function xaAirHexCharP(c: unknown): unknown {
+export function xaAirHexCharP(c: bigint): boolean {
   return ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || ((al_bool((c >= 97n)) && al_bool((c <= 102n))) || (al_bool((c >= 65n)) && al_bool((c <= 70n)))));
 }
 
 /** Tail-recursively checks that all remaining characters from the given index are hex digits. */
-export function xaAirHexDigitsLoop(s: unknown, i: unknown, n: unknown): unknown {
+export function xaAirHexDigitsLoop(s: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return true;
   } else if (al_truthy(xaAirHexCharP(al_at(s, i)))) {
@@ -158,7 +194,7 @@ export function xaAirHexDigitsLoop(s: unknown, i: unknown, n: unknown): unknown 
 }
 
 /** Recognizes #x... / #X... hexadecimal float bit-pattern immediates of 1 to 16 digits. */
-export function xaAirHexImmP(s: unknown): unknown {
+export function xaAirHexImmP(s: string): boolean {
   const n = al_len(s);
   if (((n < 3n) || (n > 18n))) {
     return null;
@@ -174,7 +210,7 @@ export function xaAirHexImmP(s: unknown): unknown {
 }
 
 /** Tail-recursively accumulates string tokens separated by single spaces in reverse order. */
-export function xaAirJoinSpLoop(xs: unknown, acc: unknown): unknown {
+export function xaAirJoinSpLoop(xs: XaAirStrList, acc: XaAirStrList): string {
   if ((xs === null)) {
     return xaJoinRev(acc);
   } else {
@@ -188,7 +224,7 @@ export function xaAirJoinSpLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Joins a list of string tokens with single spaces for canonical AIR rendering. */
-export function xaAirJoinSp(xs: unknown): unknown {
+export function xaAirJoinSp(xs: XaAirStrList): string {
   if ((xs === null)) {
     return "";
   } else {
@@ -372,12 +408,12 @@ export function xaAirTermAttrs(tm: unknown): unknown {
 }
 
 /** Maximum object byte size (32 KiB) eligible for young-generation nursery allocation. */
-export function xaAirYoungMax(): unknown {
+export function xaAirYoungMax(): bigint {
   return 32768n;
 }
 
 /** Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown). */
-export function xaAirScalarTypeBytes(ty: unknown): unknown {
+export function xaAirScalarTypeBytes(ty: string): bigint {
   if (al_equal(ty, "val")) {
     return 8n;
   } else if (al_equal(ty, "i64")) {
@@ -402,12 +438,12 @@ export function xaAirScalarTypeBytes(ty: unknown): unknown {
 }
 
 /** Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64). */
-export function xaAirVecElemTypeP(ty: unknown): unknown {
+export function xaAirVecElemTypeP(ty: string): boolean {
   return (al_equal(ty, "i64") || (al_equal(ty, "i32") || (al_equal(ty, "i16") || (al_equal(ty, "i8") || (al_equal(ty, "f64") || al_equal(ty, "f32"))))));
 }
 
 /** Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes. */
-export function xaAirTypeValidP(ty: unknown): unknown {
+export function xaAirTypeValidP(ty: unknown): boolean {
   if (stringp(ty)) {
     return al_bool((xaAirScalarTypeBytes(ty) >= 0n));
   } else if ((pairp(ty) && al_equal(head(ty), sym("vec")) && pairp(tail(ty)) && pairp(tail(tail(ty))) && (tail(tail(tail(ty))) === null))) {
@@ -420,7 +456,7 @@ export function xaAirTypeValidP(ty: unknown): unknown {
 }
 
 /** Checks structural equality between two normalized AIR scalar or vector types. */
-export function xaAirTypeEqP(t1: unknown, t2: unknown): unknown {
+export function xaAirTypeEqP(t1: unknown, t2: unknown): boolean {
   if ((stringp(t1) && stringp(t2))) {
     return al_equal(t1, t2);
   } else if ((pairp(t1) && pairp(t2) && al_equal(head(t1), sym("vec")) && al_equal(head(t2), sym("vec")))) {
@@ -431,7 +467,7 @@ export function xaAirTypeEqP(t1: unknown, t2: unknown): unknown {
 }
 
 /** Computes the total storage size in bytes for a scalar or SIMD vector AIR type. */
-export function xaAirTypeBytes(ty: unknown): unknown {
+export function xaAirTypeBytes(ty: unknown): bigint {
   if (stringp(ty)) {
     const b = xaAirScalarTypeBytes(ty);
     if ((b >= 0n)) {
@@ -453,7 +489,7 @@ export function xaAirTypeBytes(ty: unknown): unknown {
 }
 
 /** Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value. */
-export function xaAirEffBit(name: unknown): unknown {
+export function xaAirEffBit(name: string): bigint {
   if (al_equal(name, "read")) {
     return 1n;
   } else if (al_equal(name, "write")) {
@@ -478,7 +514,7 @@ export function xaAirEffBit(name: unknown): unknown {
 }
 
 /** Decodes a 9-bit effect bitmask into its canonical ordered list of effect names. */
-export function xaAirEffNames(mask: unknown): unknown {
+export function xaAirEffNames(mask: unknown): XaAirStrList {
   if (((!numberp(mask)) || (mask < 0n) || (mask > 511n))) {
     return null;
   } else {
@@ -499,7 +535,7 @@ export function xaAirEffNames(mask: unknown): unknown {
 }
 
 /** Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value. */
-export function xaAirCapBit(name: unknown): unknown {
+export function xaAirCapBit(name: string): bigint {
   if (al_equal(name, "io")) {
     return 1n;
   } else if (al_equal(name, "fs-ro")) {
@@ -526,7 +562,7 @@ export function xaAirCapBit(name: unknown): unknown {
 }
 
 /** Decodes a 9-bit capability bitmask into its canonical ordered list of capability names. */
-export function xaAirCapNames(mask: unknown): unknown {
+export function xaAirCapNames(mask: unknown): XaAirStrList {
   if (((!numberp(mask)) || (mask < 0n) || (mask > 511n))) {
     return null;
   } else {
@@ -547,7 +583,7 @@ export function xaAirCapNames(mask: unknown): unknown {
 }
 
 /** Checks whether required capabilities are permitted, treating fs-rw as implying fs-ro. */
-export function xaAirCapAllowedP(req: unknown, allowed: unknown): unknown {
+export function xaAirCapAllowedP(req: unknown, allowed: unknown): boolean {
   if (((!numberp(req)) || (!numberp(allowed)) || (req < 0n) || (req > 511n) || (allowed < 0n) || (allowed > 511n))) {
     return null;
   } else {
@@ -557,12 +593,12 @@ export function xaAirCapAllowedP(req: unknown, allowed: unknown): unknown {
 }
 
 /** Validates that a trap reason name belongs to the fixed set of AIR runtime traps. */
-export function xaAirTrapValidP(name: unknown): unknown {
+export function xaAirTrapValidP(name: string): boolean {
   return (al_equal(name, "type") || (al_equal(name, "pair") || (al_equal(name, "int") || (al_equal(name, "i64") || (al_equal(name, "bounds") || (al_equal(name, "div0") || (al_equal(name, "arity") || (al_equal(name, "overflow") || (al_equal(name, "cap") || (al_equal(name, "stack") || (al_equal(name, "fuel") || (al_equal(name, "oom") || al_equal(name, "user")))))))))))));
 }
 
 /** Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc. */
-export function xaAirOrdValidP(name: unknown): unknown {
+export function xaAirOrdValidP(name: unknown): boolean {
   return (al_equal(name, "rlx") || (al_equal(name, "acq") || (al_equal(name, "rel") || (al_equal(name, "acqrel") || al_equal(name, "sc")))));
 }
 
@@ -3076,7 +3112,7 @@ export function xaAirParseStr(src: unknown): unknown {
 }
 
 /** Renders a normalized scalar or SIMD vector AIR type to its canonical S-expression string. */
-export function xaAirFmtType(ty: unknown): unknown {
+export function xaAirFmtType(ty: unknown): string {
   if (stringp(ty)) {
     return xaAirSymRepr(ty);
   } else if ((pairp(ty) && al_equal(head(ty), sym("vec")))) {
@@ -3087,7 +3123,7 @@ export function xaAirFmtType(ty: unknown): unknown {
 }
 
 /** Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text. */
-export function xaAirFmtFact(f: unknown): unknown {
+export function xaAirFmtFact(f: unknown): string {
   if (stringp(f)) {
     return xaAirSymRepr(f);
   } else if (pairp(f)) {
@@ -3109,16 +3145,12 @@ export function xaAirFmtFact(f: unknown): unknown {
 }
 
 /** Tail-recursively formats a list of refinement facts into printable strings. */
-export function xaAirFmtFactsLoop(fs: unknown, acc: unknown): unknown {
-  if ((fs === null)) {
-    return reverse(acc);
-  } else {
-    return xaAirFmtFactsLoop(tail(fs), cons(xaAirFmtFact(head(fs)), acc));
-  }
+export function xaAirFmtFactsLoop(fs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
+  return xaAirMapListLoop(xaAirFmtFact, fs, acc);
 }
 
 /** Formats a function or block parameter as (name type) or (name type (facts...)). */
-export function xaAirFmtParam(p: unknown): unknown {
+export function xaAirFmtParam(p: readonly unknown[]): string {
   const nm = xaAirSymRepr(nth(0n, p));
   const ty = xaAirFmtType(nth(1n, p));
   const fs = nth(2n, p);
@@ -3130,7 +3162,7 @@ export function xaAirFmtParam(p: unknown): unknown {
 }
 
 /** Formats a parameter list as a parenthesized, space-separated sequence. */
-export function xaAirFmtParamsLoop(ps: unknown, acc: unknown): unknown {
+export function xaAirFmtParamsLoop(ps: readonly unknown[], acc: XaAirStrList): string {
   if ((ps === null)) {
     return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
   } else {
@@ -3139,7 +3171,7 @@ export function xaAirFmtParamsLoop(ps: unknown, acc: unknown): unknown {
 }
 
 /** Formats a function's return type list as a parenthesized, space-separated sequence. */
-export function xaAirFmtRetsLoop(rs: unknown, acc: unknown): unknown {
+export function xaAirFmtRetsLoop(rs: readonly unknown[], acc: XaAirStrList): string {
   if ((rs === null)) {
     return xaCat3("(", xaAirJoinSp(reverse(acc)), ")");
   } else {
@@ -3148,7 +3180,7 @@ export function xaAirFmtRetsLoop(rs: unknown, acc: unknown): unknown {
 }
 
 /** Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values. */
-export function xaAirFmtImmF(s: unknown): unknown {
+export function xaAirFmtImmF(s: string): string {
   if ((al_truthy(xaAirHexImmP(s)) || al_truthy(xaStdFlLitP(s)))) {
     return xaCat3("(f ", s, ")");
   } else {
@@ -3157,7 +3189,7 @@ export function xaAirFmtImmF(s: unknown): unknown {
 }
 
 /** Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax. */
-export function xaAirFmtSimpleOperand(opnd: unknown): unknown {
+export function xaAirFmtSimpleOperand(opnd: unknown): string {
   if ((!pairp(opnd))) {
     return xaStdFormatSexp(opnd);
   } else {
@@ -3193,16 +3225,12 @@ export function xaAirFmtSimpleOperand(opnd: unknown): unknown {
 }
 
 /** Tail-recursively formats a list of simple operands into canonical text fragments. */
-export function xaAirFmtSimpleOpListLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else {
-    return xaAirFmtSimpleOpListLoop(tail(xs), cons(xaAirFmtSimpleOperand(head(xs)), acc));
-  }
+export function xaAirFmtSimpleOpListLoop(xs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
+  return xaAirMapListLoop(xaAirFmtSimpleOperand, xs, acc);
 }
 
 /** Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms). */
-export function xaAirFmtBlkRefList(br1: unknown): unknown {
+export function xaAirFmtBlkRefList(br1: readonly unknown[]): string {
   const bn = xaAirSymRepr(nth(1n, br1));
   const args = nth(2n, br1);
   if ((args === null)) {
@@ -3213,7 +3241,7 @@ export function xaAirFmtBlkRefList(br1: unknown): unknown {
 }
 
 /** Renders a br target as bare label when nullary or (label args...) when passing block arguments. */
-export function xaAirFmtBlkRefBr(br1: unknown): unknown {
+export function xaAirFmtBlkRefBr(br1: readonly unknown[]): string {
   const bn = xaAirSymRepr(nth(1n, br1));
   const args = nth(2n, br1);
   if ((args === null)) {
@@ -3224,7 +3252,7 @@ export function xaAirFmtBlkRefBr(br1: unknown): unknown {
 }
 
 /** Renders a switch arm key as a decimal integer or canonical AIR symbol. */
-export function xaAirFmtSwKey(k: unknown): unknown {
+export function xaAirFmtSwKey(k: unknown): string {
   if (numberp(k)) {
     return numberToString(k);
   } else {
@@ -3233,14 +3261,14 @@ export function xaAirFmtSwKey(k: unknown): unknown {
 }
 
 /** Renders a (sw-arm key blk-ref) entry as (key (label args...)). */
-export function xaAirFmtSwArm(arm: unknown): unknown {
+export function xaAirFmtSwArm(arm: readonly unknown[]): string {
   const k = xaAirFmtSwKey(nth(1n, arm));
   const br1 = xaAirFmtBlkRefList(nth(2n, arm));
   return xaCat5("(", k, " ", br1, ")");
 }
 
 /** Renders any instruction operand, including (blk label args...) references and sw-arm entries. */
-export function xaAirFmtOperand(opnd: unknown): unknown {
+export function xaAirFmtOperand(opnd: unknown): string {
   if ((!pairp(opnd))) {
     return xaStdFormatSexp(opnd);
   } else {
@@ -3262,12 +3290,8 @@ export function xaAirFmtOperand(opnd: unknown): unknown {
 }
 
 /** Tail-recursively formats a list of general AIR operands into canonical strings. */
-export function xaAirFmtOpListLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else {
-    return xaAirFmtOpListLoop(tail(xs), cons(xaAirFmtOperand(head(xs)), acc));
-  }
+export function xaAirFmtOpListLoop(xs: readonly unknown[], acc: XaAirStrList): XaAirStrList {
+  return xaAirMapListLoop(xaAirFmtOperand, xs, acc);
 }
 
 /** Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v). */
@@ -3564,7 +3588,7 @@ export function xaAirPrintMod(mod: unknown): unknown {
 }
 
 /** Formats a verifier diagnostic prefixed with [AIR verify], function name, optional block, and src span. */
-export function xaAirVErrFmt(fnName: unknown, blkName: unknown, src: unknown, msg: unknown): unknown {
+export function xaAirVErrFmt(fnName: unknown, blkName: unknown, src: unknown, msg: string): string {
   const p0 = ("[AIR verify] " + String(fnName));
   const p1 = ((blkName === null) ? p0 : xaCat4(p0, " (", String(blkName), ")"));
   const p2 = ((src === null) ? p1 : xaCat4(p1, " (src ", String(src), ")"));
@@ -3572,12 +3596,12 @@ export function xaAirVErrFmt(fnName: unknown, blkName: unknown, src: unknown, ms
 }
 
 /** Prepends a formatted AIR verifier diagnostic message to the accumulated error list. */
-export function xaAirVPushErr(errs: unknown, fnName: unknown, blkName: unknown, src: unknown, msg: unknown): unknown {
+export function xaAirVPushErr(errs: XaAirStrList, fnName: unknown, blkName: unknown, src: unknown, msg: string): XaAirStrList {
   return cons(xaAirVErrFmt(fnName, blkName, src, msg), errs);
 }
 
 /** Returns the number of basic blocks whether stored as a vector or a plain list. */
-export function xaAirVNblks(blocks: unknown): unknown {
+export function xaAirVNblks(blocks: unknown): bigint {
   if (vecp(blocks)) {
     return al_len(blocks);
   } else {
@@ -3586,7 +3610,7 @@ export function xaAirVNblks(blocks: unknown): unknown {
 }
 
 /** Indexes the i-th basic block from either a vector or a list representation. */
-export function xaAirVBlkAt(blocks: unknown, i: unknown): unknown {
+export function xaAirVBlkAt(blocks: unknown, i: bigint): unknown {
   if (vecp(blocks)) {
     return al_vec_ref(blocks, i);
   } else {
@@ -3595,7 +3619,7 @@ export function xaAirVBlkAt(blocks: unknown, i: unknown): unknown {
 }
 
 /** Returns the instruction count of a block whether stored as a vector or a list. */
-export function xaAirVNinsts(insts: unknown): unknown {
+export function xaAirVNinsts(insts: unknown): bigint {
   if (vecp(insts)) {
     return al_len(insts);
   } else {
@@ -3604,7 +3628,7 @@ export function xaAirVNinsts(insts: unknown): unknown {
 }
 
 /** Indexes the i-th instruction from either a vector or a list representation. */
-export function xaAirVInstAt(insts: unknown, i: unknown): unknown {
+export function xaAirVInstAt(insts: unknown, i: bigint): unknown {
   if (vecp(insts)) {
     return al_vec_ref(insts, i);
   } else {
@@ -3685,7 +3709,7 @@ export function xaAirVOpArg2(op: unknown): unknown {
 }
 
 /** Linearly tests whether a value is equal to any element of a list. */
-export function xaAirVInListP(x: unknown, xs: unknown): unknown {
+export function xaAirVInListP<A>(x: A, xs: readonly A[]): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(x, head(xs))) {
@@ -3696,7 +3720,7 @@ export function xaAirVInListP(x: unknown, xs: unknown): unknown {
 }
 
 /** Tail-recursively deduplicates a list of integer block IDs while preserving first-seen order. */
-export function xaAirVDedupIntsLoop(xs: unknown, seen: unknown, acc: unknown): unknown {
+export function xaAirVDedupIntsLoop(xs: XaAirIntList, seen: unknown, acc: XaAirIntList): XaAirIntList {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -3710,12 +3734,12 @@ export function xaAirVDedupIntsLoop(xs: unknown, seen: unknown, acc: unknown): u
 }
 
 /** Removes duplicate integer IDs from a list while preserving order. */
-export function xaAirVDedupInts(xs: unknown): unknown {
+export function xaAirVDedupInts(xs: XaAirIntList): XaAirIntList {
   return xaAirVDedupIntsLoop(xs, null, null);
 }
 
 /** Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key. */
-export function xaAirVHasTagP(items: unknown, key: unknown): unknown {
+export function xaAirVHasTagP(items: readonly unknown[], key: string): boolean {
   if ((items === null)) {
     return null;
   } else {
@@ -3731,7 +3755,7 @@ export function xaAirVHasTagP(items: unknown, key: unknown): unknown {
 }
 
 /** Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil. */
-export function xaAirVGetTagVal(items: unknown, key: unknown): unknown {
+export function xaAirVGetTagVal(items: readonly unknown[], key: string): unknown {
   if ((items === null)) {
     return null;
   } else {
@@ -3745,7 +3769,7 @@ export function xaAirVGetTagVal(items: unknown, key: unknown): unknown {
 }
 
 /** Counts how many (key ...) pair entries in a list match a given tag name. */
-export function xaAirVCountTag(items: unknown, key: unknown, acc: unknown): unknown {
+export function xaAirVCountTag(items: readonly unknown[], key: string, acc: bigint): bigint {
   if ((items === null)) {
     return acc;
   } else {
@@ -3759,22 +3783,22 @@ export function xaAirVCountTag(items: unknown, key: unknown, acc: unknown): unkn
 }
 
 /** Tests whether an attribute list contains a given attribute key. */
-export function xaAirVHasAttrP(attrs: unknown, key: unknown): unknown {
+export function xaAirVHasAttrP(attrs: readonly unknown[], key: string): boolean {
   return xaAirVHasTagP(attrs, key);
 }
 
 /** Retrieves the value associated with a key in an attribute list as (t . val) or nil. */
-export function xaAirVGetAttr(attrs: unknown, key: unknown): unknown {
+export function xaAirVGetAttr(attrs: readonly unknown[], key: string): unknown {
   return xaAirVGetTagVal(attrs, key);
 }
 
 /** Tests whether a refinement fact list contains a given fact name. */
-export function xaAirVHasFactP(facts: unknown, fname: unknown): unknown {
+export function xaAirVHasFactP(facts: readonly unknown[], fname: string): boolean {
   return xaAirVHasTagP(facts, fname);
 }
 
 /** Retrieves the payload of a structured refinement fact as (t . val) or nil. */
-export function xaAirVGetFact(facts: unknown, fname: unknown): unknown {
+export function xaAirVGetFact(facts: readonly unknown[], fname: string): unknown {
   return xaAirVGetTagVal(facts, fname);
 }
 

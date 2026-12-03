@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 357 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 354 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -50,6 +50,15 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_list_head_or(xs: any, d: any): any { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
+}
 function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
   if (typeof x === "bigint") return x;
   if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
@@ -71,6 +80,48 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Homogeneous list of strings (formatted tokens, function order, CLI args). */
+export type XaaeStrList = readonly string[];
+
+/** Homogeneous list of fixnum integers (0..255 byte lists, kind metadata, unpacked float parts). */
+export type XaaeIntList = readonly bigint[];
+
+/** Set of exited/dead arena generation ids (`gen -> bool`). */
+export type XaaeGenSet = ReadonlyMap<bigint, boolean>;
+
+/** Map from virtual addresses to fixnum metadata (arena generation ids or allocation byte sizes). */
+export type XaaeIntMap = ReadonlyMap<bigint, bigint>;
+
+/** Sparse word-addressed virtual memory and Thread Context slot map (`addr/offset -> word/val`). */
+export type XaaeMemMap = ReadonlyMap<bigint, unknown>;
+
+/** String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config). */
+export type XaaeStrMap = ReadonlyMap<string, unknown>;
+
+/** Runtime SSA environment mapping string var names and symbol MV-count tags to values. */
+export type XaaeEnvMap = ReadonlyMap<unknown, unknown>;
+
+/** Stack of active arena frames pairing `(gen-id . owner-frame-id)`. */
+export type XaaeArenaStack = readonly [bigint, bigint][];
+
+/** Explicit tail-recursive formatter stack of `(0 . literal-str)` and `(1 . runtime-val)` entries. */
+export type XaaeFmtStk = readonly [bigint, unknown][];
+
+/** Parser result pair `(t . value)` on success or `(nil . error-msg)` on failure. */
+export type XaaeParseRes = [boolean, unknown];
+
+/** Homogeneous list of key-value or element pairs. */
+export type XaaePairList<A, B> = readonly [A, B][];
+
+/** Unary predicate function type. */
+export type XaaePred<A> = ((a0: A) => boolean);
+
+/** Homogeneous list of arbitrary runtime or AST values. */
+export type XaaeAnyList = readonly unknown[];
+
+/** Homogeneous flat vector of arbitrary runtime or AST values. */
+export type XaaeAnyVec = readonly unknown[];
 
 /** Minimum signed 61-bit Alien fixnum (-2^60), lower bound for unboxed fixnum arithmetic. */
 export function xaireFxMin(): unknown {
@@ -118,7 +169,7 @@ export function xaireU32Mod(): unknown {
 }
 
 /** Checks whether a runtime value is a non-float integer within the signed 61-bit fixnum range. */
-export function xaireFixnumP(v: unknown): unknown {
+export function xaireFixnumP(v: unknown): boolean {
   return (numberp(v) && (al_bool((!f64p(v))) && (al_bool((v >= xaireFxMin())) && al_bool((v <= xaireFxMax())))));
 }
 
@@ -165,7 +216,7 @@ export function xairePow2(k: unknown): unknown {
 }
 
 /** Maps an AIR scalar type name to its bit width (1..64) for integer wrapping and sign/zero extension. */
-export function xaireTypeBits(ty: unknown): unknown {
+export function xaireTypeBits(ty: unknown): bigint {
   if (al_equal(ty, "i8")) {
     return 8n;
   } else if (al_equal(ty, "i16")) {
@@ -190,7 +241,7 @@ export function xaireTypeBits(ty: unknown): unknown {
 }
 
 /** Computes byte size of an AIR scalar or SIMD vector type for memory alignment and stride calculations. */
-export function xaireTypeBytes(ty: unknown): unknown {
+export function xaireTypeBytes(ty: unknown): bigint {
   if (stringp(ty)) {
     if (al_equal(ty, "i8")) {
       return 1n;
@@ -409,7 +460,7 @@ export function xaireTruncRem(a: unknown, b: unknown): unknown {
 }
 
 /** Tail-recursive counter for computing proper-list length without host stack growth. */
-export function xaireListLenLoop(xs: unknown, n: unknown): unknown {
+export function xaireListLenLoop<A>(xs: readonly A[], n: bigint): bigint {
   if ((xs === null)) {
     return n;
   } else {
@@ -418,12 +469,12 @@ export function xaireListLenLoop(xs: unknown, n: unknown): unknown {
 }
 
 /** Computes the length of a proper list in O(n) tail-recursively. */
-export function xaireListLen(xs: unknown): unknown {
+export function xaireListLen<A>(xs: readonly A[]): bigint {
   return xaireListLenLoop(xs, 0n);
 }
 
 /** Verifies that a host value is a nil-terminated proper list (rejecting dotted pairs). */
-export function xaireProperListP(xs: unknown): unknown {
+export function xaireProperListP(xs: unknown): boolean {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
@@ -434,7 +485,7 @@ export function xaireProperListP(xs: unknown): unknown {
 }
 
 /** Tail-recursively reverses a prefix list onto a tail list. */
-export function xaireRevAppend(rxs: unknown, tail_2: unknown): unknown {
+export function xaireRevAppend<A>(rxs: readonly A[], tail_2: readonly A[]): readonly A[] {
   if ((rxs === null)) {
     return tail_2;
   } else {
@@ -443,12 +494,12 @@ export function xaireRevAppend(rxs: unknown, tail_2: unknown): unknown {
 }
 
 /** Tail-recursive list concatenation built on reverse and xaire-rev-append. */
-export function xaireAppend(a: unknown, b: unknown): unknown {
-  return xaireRevAppend(reverse(a), b);
+export function xaireAppend<A>(xs: readonly A[], ys: readonly A[]): readonly A[] {
+  return xaireRevAppend(reverse(xs), ys);
 }
 
 /** Tail-recursive loop rebuilding a list with one indexed element replaced. */
-export function xaireListSetLoop(xs: unknown, idx: unknown, v: unknown, i: unknown, acc: unknown): unknown {
+export function xaireListSetLoop<A>(xs: readonly A[], idx: bigint, v: A, i: bigint, acc: readonly A[]): readonly A[] {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -457,12 +508,32 @@ export function xaireListSetLoop(xs: unknown, idx: unknown, v: unknown, i: unkno
 }
 
 /** Functional indexed update for struct field lists without mutating host state. */
-export function xaireListSet(xs: unknown, idx: unknown, v: unknown): unknown {
+export function xaireListSet<A>(xs: readonly A[], idx: bigint, v: A): readonly A[] {
   return xaireListSetLoop(xs, idx, v, 0n, null);
 }
 
+/** Tail-recursively checks whether every element of a list satisfies a checked unary predicate. */
+export function xaireListEvery<A>(pred: XaaePred<A>, xs: readonly A[]): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if (al_truthy(pred(head(xs)))) {
+    return xaireListEvery(pred, tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursively maps a checked unary function over a list, preserving element order. */
+export function xaireListMapLoop<A, B>(f: ((a0: A) => B), xs: readonly A[], acc: readonly B[]): readonly B[] {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaireListMapLoop(f, tail(xs), cons(f(head(xs)), acc));
+  }
+}
+
 /** Tail-recursive loop interspersing single spaces between string fragments. */
-export function xaireJoinSpLoop(xs: unknown, acc: unknown): unknown {
+export function xaireJoinSpLoop(xs: XaaeStrList, acc: XaaeStrList): string {
   if ((xs === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -476,7 +547,7 @@ export function xaireJoinSpLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Joins a list of formatted strings with spaces for multi-value and trap output. */
-export function xaireJoinSp(xs: unknown): unknown {
+export function xaireJoinSp(xs: XaaeStrList): string {
   if ((xs === null)) {
     return "";
   } else {
@@ -485,7 +556,7 @@ export function xaireJoinSp(xs: unknown): unknown {
 }
 
 /** Decodes an ASCII hex digit code point to 0..15, returning -1 on invalid characters. */
-export function xaireHexVal(cc: unknown): unknown {
+export function xaireHexVal(cc: bigint): bigint {
   if (((cc >= 48n) && (cc <= 57n))) {
     return al_wrap((cc - 48n));
   } else if (((cc >= 97n) && (cc <= 102n))) {
@@ -498,7 +569,7 @@ export function xaireHexVal(cc: unknown): unknown {
 }
 
 /** Tail-recursive hex accumulator returning nil if any character is non-hexadecimal. */
-export function xaireParseHexLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaireParseHexLoop(s: string, i: bigint, n: bigint, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -512,7 +583,7 @@ export function xaireParseHexLoop(s: unknown, i: unknown, n: unknown, acc: unkno
 }
 
 /** Parses an unsigned hexadecimal string for #x... IEEE-754 bit-pattern float literals. */
-export function xaireParseHex(s: unknown): unknown {
+export function xaireParseHex(s: string): unknown {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
@@ -522,7 +593,7 @@ export function xaireParseHex(s: unknown): unknown {
 }
 
 /** Checks that every character in a string slice is an ASCII decimal digit. */
-export function xaireAllDigitsP(s: unknown, i: unknown, n: unknown): unknown {
+export function xaireAllDigitsP(s: string, i: bigint, n: bigint): boolean {
   if ((i >= n)) {
     return true;
   } else {
@@ -536,7 +607,7 @@ export function xaireAllDigitsP(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Safely parses an optional-sign decimal integer string (e.g., --fuel), returning nil on invalid text. */
-export function xaireParseIntStr(s: unknown): unknown {
+export function xaireParseIntStr(s: string): unknown {
   const n = al_len(s);
   if ((n === 0n)) {
     return null;
@@ -550,7 +621,7 @@ export function xaireParseIntStr(s: unknown): unknown {
 }
 
 /** Converts a nibble 0..15 to its lowercase ASCII hexadecimal single-byte string. */
-export function xaireHexDigitCh(d: unknown): unknown {
+export function xaireHexDigitCh(d: bigint): string {
   if ((d < 10n)) {
     return bytesByte(al_wrap((48n + d)));
   } else {
@@ -559,7 +630,7 @@ export function xaireHexDigitCh(d: unknown): unknown {
 }
 
 /** Tail-recursive unsigned integer to lowercase hex digit accumulator. */
-export function xaireToHexLoop(u: unknown, acc: unknown): unknown {
+export function xaireToHexLoop(u: unknown, acc: XaaeStrList): string {
   if ((u === 0n)) {
     if ((acc === null)) {
       return "0";
@@ -572,7 +643,7 @@ export function xaireToHexLoop(u: unknown, acc: unknown): unknown {
 }
 
 /** Formats a 64-bit unsigned address or value in lowercase hexadecimal for diagnostics and ptr printing. */
-export function xaireToHex(u: unknown): unknown {
+export function xaireToHex(u: unknown): string {
   return xaireToHexLoop(xaireUwrap(u, 64n), null);
 }
 
@@ -607,7 +678,7 @@ export function xaireValIdentStr(x: unknown): unknown {
 }
 
 /** Converts a host list to a host vector, handling the empty-list case cleanly. */
-export function xaireListToVec(xs: unknown): unknown {
+export function xaireListToVec<A>(xs: readonly A[]): readonly A[] {
   if ((xs === null)) {
     return [];
   } else {
@@ -616,7 +687,7 @@ export function xaireListToVec(xs: unknown): unknown {
 }
 
 /** Tail-recursive reverse-index traversal converting a host vector into a list. */
-export function xaireVecToListLoop(v: unknown, i: unknown, acc: unknown): unknown {
+export function xaireVecToListLoop<A>(v: readonly A[], i: bigint, acc: readonly A[]): readonly A[] {
   if ((i < 0n)) {
     return acc;
   } else {
@@ -625,47 +696,47 @@ export function xaireVecToListLoop(v: unknown, i: unknown, acc: unknown): unknow
 }
 
 /** Materializes a host vector's elements as a list for uniform traversal and formatting. */
-export function xaireVecToList(v: unknown): unknown {
+export function xaireVecToList<A>(v: readonly A[]): readonly A[] {
   return xaireVecToListLoop(v, al_wrap((al_len(v) - 1n)), null);
 }
 
 /** Constant f64 value 2^64 used to accelerate large-exponent ldexp scaling. */
-export function xaireF64Two64(): unknown {
+export function xaireF64Two64(): number {
   return (f64(4294967296n) * f64(4294967296n));
 }
 
 /** Constructs IEEE-754 negative zero (-0.0) to preserve signed-zero rounding rules. */
-export function xaireF64NegZero(): unknown {
+export function xaireF64NegZero(): number {
   return (f64(0n) * f64(-1n));
 }
 
 /** Constructs a canonical IEEE-754 quiet NaN via 0.0 / 0.0. */
-export function xaireF64Nan(): unknown {
+export function xaireF64Nan(): number {
   return (f64(0n) / f64(0n));
 }
 
 /** Constructs IEEE-754 positive infinity (+inf). */
-export function xaireF64Inf(): unknown {
+export function xaireF64Inf(): number {
   return f64("inf");
 }
 
 /** Constructs IEEE-754 negative infinity (-inf). */
-export function xaireF64Ninf(): unknown {
+export function xaireF64Ninf(): number {
   return f64("-inf");
 }
 
 /** Tests IEEE-754 NaN via reflexivity failure (x != x). */
-export function xaireF64NanP(x: unknown): unknown {
+export function xaireF64NanP(x: number): boolean {
   return al_bool((!(x === x)));
 }
 
 /** Distinguishes -0.0 from +0.0 using the sign of 1.0 / x. */
-export function xaireF64NegZeroP(x: unknown): unknown {
+export function xaireF64NegZeroP(x: number): boolean {
   return (al_bool((x === f64(0n))) && al_bool(((f64(1n) / x) < f64(0n))));
 }
 
 /** Tail-recursive power-of-two scaling (x * 2^k) in 64-bit and 1-bit steps without libm. */
-export function xaireF64Ldexp(x: unknown, k: unknown): unknown {
+export function xaireF64Ldexp(x: number, k: bigint): number {
   if ((k === 0n)) {
     return x;
   } else if ((k >= 64n)) {
@@ -680,7 +751,7 @@ export function xaireF64Ldexp(x: unknown, k: unknown): unknown {
 }
 
 /** Decodes a raw 64-bit IEEE-754 bit pattern (normals, subnormals, inf, NaN, -0.0) into an f64. */
-export function xaireBitsToF64(u64: unknown): unknown {
+export function xaireBitsToF64(u64: unknown): number {
   const u = xaireUwrap(u64, 64n);
   const sign = al_div(u, xaireI64Half());
   const rem1 = al_mod(u, xaireI64Half());
@@ -698,7 +769,7 @@ export function xaireBitsToF64(u64: unknown): unknown {
 }
 
 /** Normalizes a positive f64 into [2^52, 2^53) while tracking its biased IEEE-754 exponent. */
-export function xaireF64ScaleStep(ax: unknown, e: unknown, lo: unknown, hi: unknown): unknown {
+export function xaireF64ScaleStep(ax: number, e: bigint, lo: number, hi: number): [number, bigint] {
   if ((ax < lo)) {
     return xaireF64ScaleStep((ax * f64(2n)), (e - 1n), lo, hi);
   } else if ((!(ax < hi))) {
@@ -709,7 +780,7 @@ export function xaireF64ScaleStep(ax: unknown, e: unknown, lo: unknown, hi: unkn
 }
 
 /** Encodes an f64 into its exact 64-bit IEEE-754 bit pattern (canonical qNaN for NaN, preserving -0.0). */
-export function xaireF64ToBits(x: unknown): unknown {
+export function xaireF64ToBits(x: number): unknown {
   if (al_truthy(xaireF64NanP(x))) {
     return 9221120237041090560n;
   } else if ((x === xaireF64Inf())) {
@@ -744,7 +815,7 @@ export function xaireF64ToBits(x: unknown): unknown {
 }
 
 /** Decodes a 32-bit IEEE-754 binary32 bit pattern into an exact f64 representation. */
-export function xaireBits32ToF64(u32: unknown): unknown {
+export function xaireBits32ToF64(u32: unknown): number {
   const u = xaireUwrap(u32, 32n);
   const p31 = 2147483648n;
   const p23 = 8388608n;
@@ -763,7 +834,7 @@ export function xaireBits32ToF64(u32: unknown): unknown {
 }
 
 /** Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges. */
-export function xaireF64ToBits32(x: unknown): unknown {
+export function xaireF64ToBits32(x: number): bigint {
   if (al_truthy(xaireF64NanP(x))) {
     return 2143289344n;
   } else if ((x === xaireF64Inf())) {
@@ -817,12 +888,12 @@ export function xaireF64ToBits32(x: unknown): unknown {
 }
 
 /** Rounds an f64 value to single-precision binary32 semantics via binary32 bit round-trip. */
-export function xaireRoundF32(x: unknown): unknown {
+export function xaireRoundF32(x: number): number {
   return xaireBits32ToF64(xaireF64ToBits32(x));
 }
 
 /** Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63. */
-export function xaireCvtF64ToI64(x: unknown): unknown {
+export function xaireCvtF64ToI64(x: number): unknown {
   const u = xaireF64ToBits(x);
   const p52 = 4503599627370496n;
   const sign = al_div(u, xaireI64Half());
@@ -850,7 +921,7 @@ export function xaireCvtF64ToI64(x: unknown): unknown {
 }
 
 /** Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) to binary64 round-to-nearest-even. */
-export function xaireRoundDyadicF64(mag: unknown, exp: unknown, sign: unknown): unknown {
+export function xaireRoundDyadicF64(mag: unknown, exp: bigint, sign: bigint): number {
   if ((mag === 0n)) {
     if ((sign === 1n)) {
       return xaireF64NegZero();
@@ -910,7 +981,7 @@ export function xaireRoundDyadicF64(mag: unknown, exp: unknown, sign: unknown): 
 }
 
 /** Rounds an exact arbitrary-precision dyadic integer (sign, mag * 2^exp) directly to binary32 without double rounding. */
-export function xaireRoundDyadicF32(mag: unknown, exp: unknown, sign: unknown): unknown {
+export function xaireRoundDyadicF32(mag: unknown, exp: bigint, sign: bigint): number {
   if ((mag === 0n)) {
     if ((sign === 1n)) {
       return xaireF64NegZero();
@@ -970,7 +1041,7 @@ export function xaireRoundDyadicF32(mag: unknown, exp: unknown, sign: unknown): 
 }
 
 /** Unpacks a finite f64 into exact integer components (list sign significand exponent) for software FMA. */
-export function xaireF64UnpackFin(x: unknown): unknown {
+export function xaireF64UnpackFin(x: number): XaaeIntList {
   const u = xaireF64ToBits(x);
   const p52 = 4503599627370496n;
   const sign = al_div(u, xaireI64Half());
@@ -987,7 +1058,7 @@ export function xaireF64UnpackFin(x: unknown): unknown {
 }
 
 /** Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits. */
-export function xaireFmaCore(a: unknown, b: unknown, c: unknown, isF32: unknown): unknown {
+export function xaireFmaCore(a: number, b: number, c: number, isF32: boolean): number {
   if ((al_truthy(xaireF64NanP(a)) || al_truthy(xaireF64NanP(b)) || al_truthy(xaireF64NanP(c)))) {
     return xaireF64Nan();
   } else if (((a === xaireF64Inf()) || (a === xaireF64Ninf()) || (b === xaireF64Inf()) || (b === xaireF64Ninf()))) {
@@ -1098,17 +1169,17 @@ export function xaireFmaCore(a: unknown, b: unknown, c: unknown, isF32: unknown)
 }
 
 /** Double-precision single-rounding FMA wrapper for AIR-L l.fma and SIMD f64 v.fma. */
-export function xaireF64Fma(a: unknown, b: unknown, c: unknown): unknown {
+export function xaireF64Fma(a: number, b: number, c: number): number {
   return xaireFmaCore(a, b, c, null);
 }
 
 /** Single-precision single-rounding FMA wrapper avoiding double rounding via direct binary32 rounding. */
-export function xaireF32Fma(a: unknown, b: unknown, c: unknown): unknown {
+export function xaireF32Fma(a: number, b: number, c: number): number {
   return xaireFmaCore(a, b, c, true);
 }
 
 /** Evaluates ordered and unordered IEEE-754 floating-point comparison predicates for AIR-L l.fcmp. */
-export function xaireFcmp(pred: unknown, a: unknown, b: unknown): unknown {
+export function xaireFcmp(pred: string, a: number, b: number): boolean {
   const ord = (al_bool((a === a)) && al_bool((b === b)));
   if ((al_equal(pred, "eq") || al_equal(pred, "oeq") || al_equal(pred, "=="))) {
     return (al_truthy(ord) ? al_bool((a === b)) : null);
@@ -1194,17 +1265,17 @@ export function xaireMkAobj(gen: unknown, payload: unknown): unknown {
 }
 
 /** Checks whether a runtime value is an internal tagged record with a specific symbol head. */
-export function xaireTagHeadP(v: unknown, tag: unknown): unknown {
+export function xaireTagHeadP(v: unknown, tag: string): boolean {
   return (pairp(v) && al_eq(head(v), tag));
 }
 
 /** Recognizes unboxed AIR-L raw values (i64, f64, ptr, b1, SIMD vec) distinct from boxed val objects. */
-export function xaireRawP(v: unknown): unknown {
+export function xaireRawP(v: unknown): boolean {
   return (pairp(v) && (al_eq(head(v), sym("xaire-i64")) || (al_eq(head(v), sym("xaire-f64")) || (al_eq(head(v), sym("xaire-ptr")) || (al_eq(head(v), sym("xaire-b1")) || al_eq(head(v), sym("xaire-vec")))))));
 }
 
 /** Recognizes interpreter-internal boxed wrapper records that must not be treated as user cons pairs. */
-export function xaireSpecialValP(v: unknown): unknown {
+export function xaireSpecialValP(v: unknown): boolean {
   return (pairp(v) && (al_eq(head(v), sym("xaire-href")) || (al_eq(head(v), sym("xaire-clo")) || (al_eq(head(v), sym("xaire-struct")) || (al_eq(head(v), sym("xaire-aobj")) || al_eq(head(v), sym("xaire-hamt-fallback")))))));
 }
 
@@ -1250,7 +1321,7 @@ export function xaireUnwrapF64(v: unknown): unknown {
 }
 
 /** Interprets a b1, raw i64 (nonzero), or boxed val (non-nil) as a branch/select truth value. */
-export function xaireB1TrueP(v: unknown): unknown {
+export function xaireB1TrueP(v: unknown): boolean {
   if (al_truthy(xaireTagHeadP(v, sym("xaire-b1")))) {
     return al_bool((!(nth(1n, v) === null)));
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-i64")))) {
@@ -1261,7 +1332,7 @@ export function xaireB1TrueP(v: unknown): unknown {
 }
 
 /** Dereference arena wrapper (checking dead_gens). Returns (values ok v-or-trap). */
-export function xaireDeref(v: unknown, deadGens: unknown): unknown {
+export function xaireDeref(v: unknown, deadGens: XaaeGenSet): unknown {
   if (al_truthy(xaireTagHeadP(v, sym("xaire-aobj")))) {
     const gen = nth(1n, v);
     const payload = nth(2n, v);
@@ -1276,7 +1347,7 @@ export function xaireDeref(v: unknown, deadGens: unknown): unknown {
 }
 
 /** Tags a newly allocated value with the innermost active arena generation, or leaves it bare outside arenas. */
-export function xaireWrapArena(v: unknown, arenaStack: unknown): unknown {
+export function xaireWrapArena(v: unknown, arenaStack: XaaeArenaStack): unknown {
   if ((arenaStack === null)) {
     return v;
   } else {
@@ -1288,7 +1359,7 @@ export function xaireWrapArena(v: unknown, arenaStack: unknown): unknown {
  * Tail-recursive deep check ensuring no nested dead arena objects exist
  * Prepends a list of values onto the dead-arena traversal worklist.
  */
-export function xairePushAllWl(xs: unknown, wl: unknown): unknown {
+export function xairePushAllWl<A>(xs: readonly A[], wl: readonly A[]): readonly A[] {
   if ((xs === null)) {
     return wl;
   } else {
@@ -1297,7 +1368,7 @@ export function xairePushAllWl(xs: unknown, wl: unknown): unknown {
 }
 
 /** Pushes all keys and values of a map onto the dead-arena traversal worklist. */
-export function xairePushMapWl(ks: unknown, m: unknown, wl: unknown): unknown {
+export function xairePushMapWl<Kt, Vt>(ks: readonly Kt[], m: ReadonlyMap<Kt, Vt>, wl: XaaeAnyList): XaaeAnyList {
   if ((ks === null)) {
     return wl;
   } else {
@@ -1307,7 +1378,7 @@ export function xairePushMapWl(ks: unknown, m: unknown, wl: unknown): unknown {
 }
 
 /** Iteratively walks nested values and hrefs via an explicit worklist, trapping on any dead arena generation. */
-export function xaireCheckNoDeadWl(wl: unknown, deadGens: unknown, agen: unknown): unknown {
+export function xaireCheckNoDeadWl(wl: XaaeAnyList, deadGens: XaaeGenSet, agen: XaaeIntMap): unknown {
   if ((wl === null)) {
     return [true, null];
   } else {
@@ -1346,7 +1417,7 @@ export function xaireCheckNoDeadWl(wl: unknown, deadGens: unknown, agen: unknown
  * Tail-recursive deep structural equality (checking dead-gens at every level; closures compared by eq)
  * Pushes element-wise pairs from two lists onto the deep structural-equality worklist.
  */
-export function xairePushZipWl(xs: unknown, ys: unknown, wl: unknown): unknown {
+export function xairePushZipWl<A, B>(xs: readonly A[], ys: readonly B[], wl: XaaePairList<A, B>): XaaePairList<A, B> {
   if (((xs === null) || (ys === null))) {
     return wl;
   } else {
@@ -1355,7 +1426,7 @@ export function xairePushZipWl(xs: unknown, ys: unknown, wl: unknown): unknown {
 }
 
 /** Verifies matching map keys and pushes corresponding value pairs onto the deep equality worklist. */
-export function xairePushMapCmpWl(ks: unknown, m1: unknown, m2: unknown, wl: unknown): unknown {
+export function xairePushMapCmpWl<Kt, Vt>(ks: readonly Kt[], m1: ReadonlyMap<Kt, Vt>, m2: ReadonlyMap<Kt, Vt>, wl: XaaePairList<Vt, Vt>): unknown {
   if ((ks === null)) {
     return [true, wl];
   } else {
@@ -1369,7 +1440,7 @@ export function xairePushMapCmpWl(ks: unknown, m1: unknown, m2: unknown, wl: unk
 }
 
 /** Dereferences arena wrappers and reifies single-level heap hrefs (pairs, vecs, boxed f64) from virtual memory. */
-export function xaireDerefMem(v: unknown, deadGens: unknown, mem: unknown): unknown {
+export function xaireDerefMem(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   const [ok, dv] = xaireDeref(v, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -1397,7 +1468,7 @@ export function xaireDerefMem(v: unknown, deadGens: unknown, mem: unknown): unkn
 }
 
 /** Recursively materializes href-backed keys and values inside a map when returning top-level results. */
-export function xaireReifyMapKvs(ks: unknown, m: unknown, mem: unknown, dgen: unknown, depth: unknown, acc: unknown): unknown {
+export function xaireReifyMapKvs(ks: XaaeAnyList, m: XaaeEnvMap, mem: XaaeMemMap, dgen: XaaeGenSet, depth: bigint, acc: XaaePairList<unknown, unknown>): XaaeEnvMap {
   if ((ks === null)) {
     return mapFromPairs(reverse(acc));
   } else {
@@ -1409,7 +1480,7 @@ export function xaireReifyMapKvs(ks: unknown, m: unknown, mem: unknown, dgen: un
 }
 
 /** Materializes each element of a list through xaire-reify-mem-val for final result formatting. */
-export function xaireReifyListItems(xs: unknown, mem: unknown, dgen: unknown, depth: unknown, acc: unknown): unknown {
+export function xaireReifyListItems(xs: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, depth: bigint, acc: XaaeAnyList): XaaeAnyList {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -1418,7 +1489,7 @@ export function xaireReifyListItems(xs: unknown, mem: unknown, dgen: unknown, de
 }
 
 /** Converts AIR-L heap hrefs (pairs, vecs, boxed f64) and arena wrappers into host values (capped at depth 128). */
-export function xaireReifyMemVal(v: unknown, mem: unknown, dgen: unknown, depth: unknown): unknown {
+export function xaireReifyMemVal(v: unknown, mem: XaaeMemMap, dgen: XaaeGenSet, depth: bigint): unknown {
   if ((depth > 128n)) {
     return v;
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-aobj")))) {
@@ -1453,7 +1524,7 @@ export function xaireReifyMemVal(v: unknown, mem: unknown, dgen: unknown, depth:
 }
 
 /** Reifies a list of return values from virtual memory before finalizing interpreter output. */
-export function xaireReifyMemList(vals: unknown, mem: unknown, dgen: unknown, acc: unknown): unknown {
+export function xaireReifyMemList(vals: XaaeAnyList, mem: XaaeMemMap, dgen: XaaeGenSet, acc: XaaeAnyList): XaaeAnyList {
   if ((vals === null)) {
     return reverse(acc);
   } else {
@@ -1462,7 +1533,7 @@ export function xaireReifyMemList(vals: unknown, mem: unknown, dgen: unknown, ac
 }
 
 /** Compares raw f64 or i64 payload words of two raw-struct heap objects word-by-word. */
-export function xaireHrefRawPayloadEq(a1: unknown, a2: unknown, off: unknown, totb: unknown, isF64: unknown, mem: unknown): unknown {
+export function xaireHrefRawPayloadEq(a1: unknown, a2: unknown, off: bigint, totb: bigint, isF64: boolean, mem: XaaeMemMap): boolean {
   if ((off >= totb)) {
     return true;
   } else if (al_truthy(isF64)) {
@@ -1485,7 +1556,7 @@ export function xaireHrefRawPayloadEq(a1: unknown, a2: unknown, off: unknown, to
 }
 
 /** Pushes element pairs of two heap-allocated vec hrefs onto the structural-equality worklist. */
-export function xaireHrefVecPushWl(a1: unknown, a2: unknown, i: unknown, n: unknown, wl: unknown, mem: unknown): unknown {
+export function xaireHrefVecPushWl(a1: unknown, a2: unknown, i: bigint, n: bigint, wl: XaaePairList<unknown, unknown>, mem: XaaeMemMap): XaaePairList<unknown, unknown> {
   if ((i >= n)) {
     return wl;
   } else {
@@ -1496,7 +1567,7 @@ export function xaireHrefVecPushWl(a1: unknown, a2: unknown, i: unknown, n: unkn
 }
 
 /** Compares raw-f64/raw-i64 heap struct payload fields against a host vector's boxed elements. */
-export function xaireHrefRawVsVecEq(a1: unknown, v2: unknown, i: unknown, k: unknown, isF64: unknown, deadGens: unknown, mem: unknown): unknown {
+export function xaireHrefRawVsVecEq(a1: unknown, v2: XaaeAnyVec, i: bigint, k: bigint, isF64: boolean, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   if ((i > k)) {
     return [true, true];
   } else {
@@ -1524,7 +1595,7 @@ export function xaireHrefRawVsVecEq(a1: unknown, v2: unknown, i: unknown, k: unk
 }
 
 /** Tail-recursive structural equality across host values and heap hrefs, checking dead arenas and comparing closures by eq. */
-export function xaireDeepEqualWl(wl: unknown, deadGens: unknown, mem: unknown): unknown {
+export function xaireDeepEqualWl(wl: XaaePairList<unknown, unknown>, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   if ((wl === null)) {
     return [true, true];
   } else {
@@ -1634,7 +1705,7 @@ export function xaireDeepEqualWl(wl: unknown, deadGens: unknown, mem: unknown): 
 }
 
 /** Computes proper-list length while dereferencing each cons link against dead-arena generations. */
-export function xaireListLenDeref(xs: unknown, deadGens: unknown, n: unknown): unknown {
+export function xaireListLenDeref(xs: unknown, deadGens: XaaeGenSet, n: bigint): unknown {
   const [ok, dv] = xaireDeref(xs, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -1648,7 +1719,7 @@ export function xaireListLenDeref(xs: unknown, deadGens: unknown, n: unknown): u
 }
 
 /** Computes runtime list length across both host cons lists and tag-1 heap pair hrefs for rt_b_length. */
-export function xaireRtListLength(xs: unknown, deadGens: unknown, mem: unknown, n: unknown): unknown {
+export function xaireRtListLength(xs: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap, n: bigint): unknown {
   const [ok, dv] = xaireDeref(xs, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -1662,7 +1733,7 @@ export function xaireRtListLength(xs: unknown, deadGens: unknown, mem: unknown, 
 }
 
 /** Reverses a list onto a tail while checking arena liveness at each cons cell; traps on improper lists. */
-export function xaireRevAppendDeref(xs: unknown, tail_2: unknown, deadGens: unknown): unknown {
+export function xaireRevAppendDeref(xs: unknown, tail_2: XaaeAnyList, deadGens: XaaeGenSet): unknown {
   const [ok, dv] = xaireDeref(xs, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -1676,7 +1747,7 @@ export function xaireRevAppendDeref(xs: unknown, tail_2: unknown, deadGens: unkn
 }
 
 /** Marks every 8-byte aligned word of a heap allocation with its owning arena generation for UAF checks. */
-export function xaireRecordAllocGen(agen: unknown, base: unknown, off: unknown, limit: unknown, gen: unknown): unknown {
+export function xaireRecordAllocGen(agen: XaaeIntMap, base: unknown, off: bigint, limit: bigint, gen: bigint): XaaeIntMap {
   if ((off >= limit)) {
     return agen;
   } else {
@@ -1688,7 +1759,7 @@ export function xaireRecordAllocGen(agen: unknown, base: unknown, off: unknown, 
  * Tail-recursive explicit-stack evacuator for h.arena.exit and h.catch-ret.
  * evst = (list mem hp agen asize)
  */
-export function xaireEvacHrefStep(srcAddr: unknown, dstBase: unknown, off: unknown, limit: unknown, tag: unknown, stk: unknown, deadGens: unknown, outerGen: unknown, evst: unknown): unknown {
+export function xaireEvacHrefStep(srcAddr: unknown, dstBase: unknown, off: bigint, limit: bigint, tag: bigint, stk: XaaeAnyList, deadGens: XaaeGenSet, outerGen: bigint, evst: XaaeAnyList): unknown {
   if ((off >= limit)) {
     return xaireEvacFinish(xaireMkHref(dstBase, tag), stk, deadGens, outerGen, evst);
   } else {
@@ -1706,7 +1777,7 @@ export function xaireEvacHrefStep(srcAddr: unknown, dstBase: unknown, off: unkno
 }
 
 /** Unwinds explicit evacuation continuation frames, rebuilding copied values in the surviving outer generation. */
-export function xaireEvacFinish(val: unknown, stk: unknown, deadGens: unknown, outerGen: unknown, evst: unknown): unknown {
+export function xaireEvacFinish(val: unknown, stk: XaaeAnyList, deadGens: XaaeGenSet, outerGen: bigint, evst: XaaeAnyList): unknown {
   if ((stk === null)) {
     return [true, cons(val, evst)];
   } else {
@@ -1772,7 +1843,7 @@ export function xaireEvacFinish(val: unknown, stk: unknown, deadGens: unknown, o
 }
 
 /** Extracts a map's entries into an explicit (key . val) list for tail-recursive evacuation and formatting. */
-export function xaireEvacMapPairs(ks: unknown, m: unknown, acc: unknown): unknown {
+export function xaireEvacMapPairs<Kt, Vt>(ks: readonly Kt[], m: ReadonlyMap<Kt, Vt>, acc: XaaePairList<Kt, Vt>): XaaePairList<Kt, Vt> {
   if ((ks === null)) {
     return reverse(acc);
   } else {
@@ -1782,7 +1853,7 @@ export function xaireEvacMapPairs(ks: unknown, m: unknown, acc: unknown): unknow
 }
 
 /** Inspects a value during arena evacuation, deep-copying younger-generation aobj/href allocations into outer-gen. */
-export function xaireEvacPush(v: unknown, stk: unknown, deadGens: unknown, outerGen: unknown, evst: unknown): unknown {
+export function xaireEvacPush(v: unknown, stk: XaaeAnyList, deadGens: XaaeGenSet, outerGen: bigint, evst: XaaeAnyList): unknown {
   if (al_truthy(xaireTagHeadP(v, sym("xaire-aobj")))) {
     const gen = nth(1n, v);
     const pl = nth(2n, v);
@@ -1804,8 +1875,7 @@ export function xaireEvacPush(v: unknown, stk: unknown, deadGens: unknown, outer
       return [null, [sym("trap"), "arena-use-after-free", ("evacuate dead arena href 0x" + xaireToHex(addr))]];
     } else if ((numberp(g) && (g > outerGen))) {
       const asize = nth(3n, evst);
-      const asz0 = asize.get(addr);
-      const asz = (numberp(asz0) ? asz0 : 8n);
+      const asz = al_map_get_or(asize, addr, 8n);
       const hp = nth(1n, evst);
       const nhp = (hp + asz);
       const agen1 = ((outerGen > 0n) ? xaireRecordAllocGen(agen, hp, 0n, asz, outerGen) : agen);
@@ -1853,7 +1923,7 @@ export function xaireEvacPush(v: unknown, stk: unknown, deadGens: unknown, outer
 }
 
 /** Evacuates a list of escaping values (from h.arena.exit or h.catch-ret) out of dying arena generations. */
-export function xaireEvacuateList(vals: unknown, deadGens: unknown, outerGen: unknown, evst: unknown, acc: unknown): unknown {
+export function xaireEvacuateList(vals: XaaeAnyList, deadGens: XaaeGenSet, outerGen: bigint, evst: XaaeAnyList, acc: XaaeAnyList): unknown {
   if ((vals === null)) {
     return [true, cons(reverse(acc), evst)];
   } else {
@@ -1870,7 +1940,7 @@ export function xaireEvacuateList(vals: unknown, deadGens: unknown, outerGen: un
  * Canonical formatter (tail-recursive explicit stack)
  * Formats a host f64 using canonical lowercase nan, inf, and -inf spellings for non-finite values.
  */
-export function xaireFmtF64(x: unknown): unknown {
+export function xaireFmtF64(x: number): string {
   if (al_truthy(xaireF64NanP(x))) {
     return "nan";
   } else if ((x === xaireF64Inf())) {
@@ -1883,7 +1953,7 @@ export function xaireFmtF64(x: unknown): unknown {
 }
 
 /** Joins a list of strings with a separator string using tail-recursive accumulation. */
-export function xaireFmtListJoin(xs: unknown, sep: unknown, acc: unknown): unknown {
+export function xaireFmtListJoin(xs: XaaeStrList, sep: string, acc: XaaeStrList): string {
   if ((xs === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -1897,7 +1967,7 @@ export function xaireFmtListJoin(xs: unknown, sep: unknown, acc: unknown): unkno
 }
 
 /** Schedules reversed map key:value entries onto the explicit formatter stack. */
-export function xairePushMapFmtRev(rkvs: unknown, stk: unknown): unknown {
+export function xairePushMapFmtRev(rkvs: XaaePairList<unknown, unknown>, stk: XaaeFmtStk): XaaeFmtStk {
   if ((rkvs === null)) {
     return stk;
   } else {
@@ -1913,7 +1983,7 @@ export function xairePushMapFmtRev(rkvs: unknown, stk: unknown): unknown {
 }
 
 /** Decodes raw f64/f32 bit lanes of a SIMD vector into printable floats before formatting. */
-export function xaireFmtVecElems(ety: unknown, elems: unknown, acc: unknown): unknown {
+export function xaireFmtVecElems(ety: string, elems: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if ((elems === null)) {
     return reverse(acc);
   } else {
@@ -1923,7 +1993,7 @@ export function xaireFmtVecElems(ety: unknown, elems: unknown, acc: unknown): un
 }
 
 /** Tail-recursive explicit-stack value printer handling raw AIR values, hrefs, closures, structs, lists, vecs, and maps. */
-export function xaireFmtLoop(stk: unknown, out: unknown): unknown {
+export function xaireFmtLoop(stk: XaaeFmtStk, out: XaaeStrList): string {
   if ((stk === null)) {
     return bytesConcat(reverse(out));
   } else {
@@ -1978,7 +2048,7 @@ export function xaireFmtLoop(stk: unknown, out: unknown): unknown {
 }
 
 /** Walks a cons spine (unwrapping arena objects) to separate list elements from any non-nil dotted tail. */
-export function xaireCollectPair(p: unknown, acc: unknown): unknown {
+export function xaireCollectPair(p: unknown, acc: XaaeAnyList): [XaaeAnyList, unknown] {
   if (al_truthy(xaireTagHeadP(p, sym("xaire-aobj")))) {
     return xaireCollectPair(nth(2n, p), acc);
   } else if ((pairp(p) && (!al_truthy(xaireRawP(p))) && (!al_truthy(xaireSpecialValP(p))))) {
@@ -1989,7 +2059,7 @@ export function xaireCollectPair(p: unknown, acc: unknown): unknown {
 }
 
 /** Pushes reversed items separated by space tokens onto the explicit formatter stack. */
-export function xairePushSepItemsRev(ritems: unknown, stk: unknown): unknown {
+export function xairePushSepItemsRev(ritems: XaaeAnyList, stk: XaaeFmtStk): XaaeFmtStk {
   if ((ritems === null)) {
     return stk;
   } else {
@@ -2005,17 +2075,17 @@ export function xairePushSepItemsRev(ritems: unknown, stk: unknown): unknown {
 }
 
 /** Schedules a sequence of values onto the formatter stack in forward order with space separators. */
-export function xairePushSepItems(items: unknown, stk: unknown): unknown {
+export function xairePushSepItems(items: XaaeAnyList, stk: XaaeFmtStk): XaaeFmtStk {
   return xairePushSepItemsRev(reverse(items), stk);
 }
 
 /** Formats any interpreter runtime value into its canonical printable string representation. */
-export function xaireFormatVal(v: unknown): unknown {
+export function xaireFormatVal(v: unknown): string {
   return xaireFmtLoop([cons(1n, v)], null);
 }
 
 /** Kind info: (list kind-num tag) */
-export function xaireKindInfo(name: unknown): unknown {
+export function xaireKindInfo(name: string): XaaeIntList {
   if (al_equal(name, "pair")) {
     return [8n, 1n];
   } else if (al_equal(name, "string")) {
@@ -2062,7 +2132,7 @@ export function xaireKindInfo(name: unknown): unknown {
 }
 
 /** Maps a Thread Context (TC) slot name to its byte offset and GC-root boolean flag per the Alien runtime ABI. */
-export function xaireTcSlotInfo(name: unknown): unknown {
+export function xaireTcSlotInfo(name: string): XaaeAnyList {
   if (al_equal(name, "base")) {
     return [0n, null];
   } else if (al_equal(name, "thread-kind")) {
@@ -2155,7 +2225,7 @@ export function xaireTcSlotInfo(name: unknown): unknown {
 }
 
 /** Returns the qword array capacity of a named TC slot for bounds-checking indexed l.tc.load/l.tc.store. */
-export function xaireTcSlotQwords(name: unknown): unknown {
+export function xaireTcSlotQwords(name: string): bigint {
   if (al_equal(name, "mv-roots")) {
     return 4n;
   } else if (al_equal(name, "extra-args")) {
@@ -2180,7 +2250,7 @@ export function xaireTcSlotQwords(name: unknown): unknown {
 }
 
 /** Computes the 3-bit Alien runtime tag (0..7, or -1 for raw values) of a dereferenced value for (tag N) fact checks. */
-export function xaireValTag(v: unknown, deadGens: unknown, mem: unknown): unknown {
+export function xaireValTag(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   const [ok, dv] = xaireDeref(v, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -2190,7 +2260,7 @@ export function xaireValTag(v: unknown, deadGens: unknown, mem: unknown): unknow
 }
 
 /** Reads the low-byte object-kind subtag from an AIR-L heap object's header word at its base address. */
-export function xaireHrefHdrKind(addr: unknown, mem: unknown): unknown {
+export function xaireHrefHdrKind(addr: unknown, mem: XaaeMemMap): unknown {
   const w = mem.get(addr);
   if ((w === null)) {
     return null;
@@ -2204,7 +2274,7 @@ export function xaireHrefHdrKind(addr: unknown, mem: unknown): unknown {
 }
 
 /** Checks whether a dereferenced value or heap href matches an AIR kind name (fix, number, list, pair, vec, etc.). */
-export function xaireValIsKindP(v: unknown, kname: unknown, deadGens: unknown, mem: unknown): unknown {
+export function xaireValIsKindP(v: unknown, kname: string, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   const [ok, dv] = xaireDeref(v, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -2230,7 +2300,7 @@ export function xaireValIsKindP(v: unknown, kname: unknown, deadGens: unknown, m
 }
 
 /** Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification. */
-export function xaireValLen(v: unknown, deadGens: unknown): unknown {
+export function xaireValLen(v: unknown, deadGens: XaaeGenSet): unknown {
   const [ok, dv] = xaireDeref(v, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -2264,7 +2334,7 @@ export function xaireValLen(v: unknown, deadGens: unknown): unknown {
 }
 
 /** Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of) under --check-facts. */
-export function xaireCheckFact(v: unknown, fact: unknown, env: unknown, deadGens: unknown, mem: unknown, ctx: unknown): unknown {
+export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   const [ok0, dv] = xaireDeref(v, deadGens);
   if ((ok0 === null)) {
     return [null, dv];
@@ -2352,7 +2422,7 @@ export function xaireCheckFact(v: unknown, fact: unknown, env: unknown, deadGens
 }
 
 /** Checks a list of AIR facts against a value, halting on the first fact-fail or dead-arena trap. */
-export function xaireCheckFactsList(v: unknown, facts: unknown, env: unknown, deadGens: unknown, mem: unknown, ctx: unknown): unknown {
+export function xaireCheckFactsList(v: unknown, facts: XaaeAnyList, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   if ((facts === null)) {
     return [true, null];
   } else {
@@ -2366,12 +2436,12 @@ export function xaireCheckFactsList(v: unknown, facts: unknown, env: unknown, de
 }
 
 /** Initial virtual heap bump pointer (0x10000000) above the raw data segment. */
-export function xaireHpInit(): unknown {
+export function xaireHpInit(): bigint {
   return 268435456n;
 }
 
 /** Initializes the simulated Thread Context map with nursery bounds, caps-mask, and virtual stack pointer. */
-export function xaireTcInit(): unknown {
+export function xaireTcInit(): XaaeMemMap {
   const tc = new Map();
   const tc_2 = mapPut(tc, 0n, 0n);
   const tc_3 = mapPut(tc_2, 16n, 268435456n);
@@ -2461,7 +2531,7 @@ export function xaireWordAsVal(w: unknown): unknown {
 }
 
 /** Reads a single byte from an arbitrary byte address inside the 8-byte-aligned word memory map. */
-export function xaireReadByte(mem: unknown, addr: unknown): unknown {
+export function xaireReadByte(mem: XaaeMemMap, addr: unknown): bigint {
   const off = al_mod(addr, 8n);
   const waddr = (addr - off);
   const u = xaireWordAsU64(mem.get(waddr));
@@ -2469,7 +2539,7 @@ export function xaireReadByte(mem: unknown, addr: unknown): unknown {
 }
 
 /** Updates a single byte inside an 8-byte word cell, converting the touched word into raw wraw bits. */
-export function xaireWriteByte(mem: unknown, addr: unknown, b: unknown): unknown {
+export function xaireWriteByte(mem: XaaeMemMap, addr: unknown, b: unknown): XaaeMemMap {
   const off = al_mod(addr, 8n);
   const waddr = (addr - off);
   const u = xaireWordAsU64(mem.get(waddr));
@@ -2480,7 +2550,7 @@ export function xaireWriteByte(mem: unknown, addr: unknown, b: unknown): unknown
 }
 
 /** Tail-recursively reads n little-endian bytes from virtual memory into an unsigned integer. */
-export function xaireReadBytesLeLoop(mem: unknown, addr: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaireReadBytesLeLoop(mem: XaaeMemMap, addr: unknown, i: bigint, n: bigint, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -2490,7 +2560,7 @@ export function xaireReadBytesLeLoop(mem: unknown, addr: unknown, i: unknown, n:
 }
 
 /** Tail-recursively writes the low n little-endian bytes of an unsigned integer into virtual memory. */
-export function xaireWriteBytesLeLoop(mem: unknown, addr: unknown, u: unknown, i: unknown, n: unknown): unknown {
+export function xaireWriteBytesLeLoop(mem: XaaeMemMap, addr: unknown, u: unknown, i: bigint, n: bigint): XaaeMemMap {
   if ((i >= n)) {
     return mem;
   } else {
@@ -2499,7 +2569,7 @@ export function xaireWriteBytesLeLoop(mem: unknown, addr: unknown, u: unknown, i
 }
 
 /** Loads a typed AIR value (val, ptr, f64, f32, b1, i64..i8) from virtual memory, preserving wval on aligned val loads. */
-export function xaireMemLoad(mem: unknown, addr: unknown, ty: unknown): unknown {
+export function xaireMemLoad(mem: XaaeMemMap, addr: unknown, ty: unknown): unknown {
   if ((al_equal(ty, "val") && (al_mod(addr, 8n) === 0n))) {
     return xaireWordAsVal(mem.get(addr));
   } else if (al_equal(ty, "val")) {
@@ -2530,7 +2600,7 @@ export function xaireMemLoad(mem: unknown, addr: unknown, ty: unknown): unknown 
 }
 
 /** Stores a typed AIR value into virtual memory, using wval for aligned val stores and little-endian bytes otherwise. */
-export function xaireMemStore(mem: unknown, addr: unknown, ty: unknown, v: unknown): unknown {
+export function xaireMemStore(mem: XaaeMemMap, addr: unknown, ty: unknown, v: unknown): XaaeMemMap {
   if ((al_equal(ty, "val") && (al_mod(addr, 8n) === 0n))) {
     return mapPut(mem, addr, [sym("wval"), v]);
   } else if (al_equal(ty, "val")) {
@@ -2572,7 +2642,7 @@ export function xaireMemStore(mem: unknown, addr: unknown, ty: unknown, v: unkno
 }
 
 /** Validates that the stored value matches the float or integer/pointer memory type before calling xaire-mem-store. */
-export function xaireMemStoreSafe(mem: unknown, addr: unknown, ty: unknown, v: unknown, op: unknown): unknown {
+export function xaireMemStoreSafe(mem: XaaeMemMap, addr: unknown, ty: unknown, v: unknown, op: string): unknown {
   if ((al_equal(ty, "f64") || al_equal(ty, "f32"))) {
     const fv = xaireUnwrapF64(v);
     if (f64p(fv)) {
@@ -2593,7 +2663,7 @@ export function xaireMemStoreSafe(mem: unknown, addr: unknown, ty: unknown, v: u
 }
 
 /** Checks whether the 8-byte word containing an address belongs to a dead arena generation, trapping on UAF. */
-export function xaireCheckAddrLive(addr: unknown, deadGens: unknown, allocGens: unknown): unknown {
+export function xaireCheckAddrLive(addr: unknown, deadGens: XaaeGenSet, allocGens: XaaeIntMap): unknown {
   const aligned = (addr - al_mod(addr, 8n));
   const agen = allocGens.get(aligned);
   if ((numberp(agen) && deadGens.has(agen))) {
@@ -2604,7 +2674,7 @@ export function xaireCheckAddrLive(addr: unknown, deadGens: unknown, allocGens: 
 }
 
 /** Extracts an effective base address from a ptr, tag-folded href (base + tag), or int and verifies arena liveness. */
-export function xaireBaseAddr(base: unknown, deadGens: unknown, allocGens: unknown): unknown {
+export function xaireBaseAddr(base: unknown, deadGens: XaaeGenSet, allocGens: XaaeIntMap): unknown {
   const [ok, dv] = xaireDeref(base, deadGens);
   if ((ok === null)) {
     return [null, dv];
@@ -2619,7 +2689,7 @@ export function xaireBaseAddr(base: unknown, deadGens: unknown, allocGens: unkno
 }
 
 /** Forward word-granularity copy loop preserving wval boxed entries when src, dst, and length are 8-byte aligned. */
-export function xaireMemcpyWordsLoop(mem: unknown, dst: unknown, src: unknown, i: unknown, n: unknown): unknown {
+export function xaireMemcpyWordsLoop(mem: XaaeMemMap, dst: unknown, src: unknown, i: unknown, n: unknown): XaaeMemMap {
   if ((i >= n)) {
     return mem;
   } else {
@@ -2630,7 +2700,7 @@ export function xaireMemcpyWordsLoop(mem: unknown, dst: unknown, src: unknown, i
 }
 
 /** Zero-initializes 8-byte words across an allocated stack buffer for l.alloca. */
-export function xaireZeroMemLoop(mem: unknown, base: unknown, off: unknown, limit: unknown): unknown {
+export function xaireZeroMemLoop(mem: XaaeMemMap, base: unknown, off: bigint, limit: bigint): XaaeMemMap {
   if ((off >= limit)) {
     return mem;
   } else {
@@ -2639,7 +2709,7 @@ export function xaireZeroMemLoop(mem: unknown, base: unknown, off: unknown, limi
 }
 
 /** Backward word-granularity copy loop preserving wval entries for overlapping aligned regions. */
-export function xaireMemcpyWordsRevLoop(mem: unknown, dst: unknown, src: unknown, i: unknown): unknown {
+export function xaireMemcpyWordsRevLoop(mem: XaaeMemMap, dst: unknown, src: unknown, i: unknown): XaaeMemMap {
   if ((i < 0n)) {
     return mem;
   } else {
@@ -2650,7 +2720,7 @@ export function xaireMemcpyWordsRevLoop(mem: unknown, dst: unknown, src: unknown
 }
 
 /** Forward byte-by-byte memory copy loop for unaligned transfers. */
-export function xaireMemcpyLoop(mem: unknown, dst: unknown, src: unknown, i: unknown, n: unknown): unknown {
+export function xaireMemcpyLoop(mem: XaaeMemMap, dst: unknown, src: unknown, i: unknown, n: unknown): XaaeMemMap {
   if ((i >= n)) {
     return mem;
   } else {
@@ -2660,7 +2730,7 @@ export function xaireMemcpyLoop(mem: unknown, dst: unknown, src: unknown, i: unk
 }
 
 /** Backward byte-by-byte memory copy loop handling overlapping unaligned transfers safely. */
-export function xaireMemcpyRevLoop(mem: unknown, dst: unknown, src: unknown, i: unknown): unknown {
+export function xaireMemcpyRevLoop(mem: XaaeMemMap, dst: unknown, src: unknown, i: unknown): XaaeMemMap {
   if ((i < 0n)) {
     return mem;
   } else {
@@ -2670,7 +2740,7 @@ export function xaireMemcpyRevLoop(mem: unknown, dst: unknown, src: unknown, i: 
 }
 
 /** Copies n bytes in virtual memory, preserving wval objects on aligned copies and handling overlap safely. */
-export function xaireMemcpy(mem: unknown, dst: unknown, src: unknown, n: unknown): unknown {
+export function xaireMemcpy(mem: XaaeMemMap, dst: unknown, src: unknown, n: unknown): XaaeMemMap {
   if ((n <= 0n)) {
     return mem;
   } else if (((al_mod(dst, 8n) === 0n) && (al_mod(src, 8n) === 0n) && (al_mod(n, 8n) === 0n))) {
@@ -2687,7 +2757,7 @@ export function xaireMemcpy(mem: unknown, dst: unknown, src: unknown, n: unknown
 }
 
 /** Tail-recursive byte fill loop implementing AIR-L l.memset. */
-export function xaireMemsetLoop(mem: unknown, dst: unknown, bytev: unknown, i: unknown, n: unknown): unknown {
+export function xaireMemsetLoop(mem: XaaeMemMap, dst: unknown, bytev: unknown, i: unknown, n: unknown): XaaeMemMap {
   if ((i >= n)) {
     return mem;
   } else {
@@ -2696,163 +2766,59 @@ export function xaireMemsetLoop(mem: unknown, dst: unknown, bytev: unknown, i: u
 }
 
 /** Wraps a successful parser result as (t . value). */
-export function xaireOk(v: unknown): unknown {
+export function xaireOk(v: unknown): XaaeParseRes {
   return cons(true, v);
 }
 
 /** Wraps a parser failure diagnostic as (nil . message). */
-export function xaireErr(msg: unknown): unknown {
+export function xaireErr(msg: string): XaaeParseRes {
   return cons(null, msg);
 }
 
 /** Tests whether a parser result pair represents an error. */
-export function xaireErrP(r: unknown): unknown {
+export function xaireErrP(r: XaaeParseRes): boolean {
   return al_bool((head(r) === null));
 }
 
-/**
- * Pre-check balanced parens/strings so invalid input fails cleanly before parse-lisp.
- * Scans past a double-quoted string literal (respecting backslash escapes), returning nil if unterminated.
- */
-export function xaireScanStrBal(s: unknown, i: unknown, n: unknown): unknown {
-  if ((i >= n)) {
-    return null;
+/** Tail-recursively maps a fallible parser function over a list, short-circuiting on the first error. */
+export function xaireParseMapLoop<A>(parseFn: ((a0: A) => XaaeParseRes), xs: readonly A[], acc: XaaeAnyList): XaaeParseRes {
+  if ((xs === null)) {
+    return xaireOk(reverse(acc));
   } else {
-    const cc = al_at(s, i);
-    if ((cc === 34n)) {
-      return al_wrap((i + 1n));
-    } else if ((cc === 92n)) {
-      if ((al_wrap((i + 1n)) < n)) {
-        return xaireScanStrBal(s, al_wrap((i + 2n)), n);
-      } else {
-        return null;
-      }
+    const r = parseFn(head(xs));
+    if (al_truthy(xaireErrP(r))) {
+      return r;
     } else {
-      return xaireScanStrBal(s, al_wrap((i + 1n)), n);
+      return xaireParseMapLoop(parseFn, tail(xs), cons(tail(r), acc));
     }
   }
-}
-
-/** Scans past a pipe-delimited |symbol| literal (respecting backslash escapes), returning nil if unterminated. */
-export function xaireScanBarBal(s: unknown, i: unknown, n: unknown): unknown {
-  if ((i >= n)) {
-    return null;
-  } else {
-    const cc = al_at(s, i);
-    if ((cc === 124n)) {
-      return al_wrap((i + 1n));
-    } else if ((cc === 92n)) {
-      if ((al_wrap((i + 1n)) < n)) {
-        return xaireScanBarBal(s, al_wrap((i + 2n)), n);
-      } else {
-        return null;
-      }
-    } else {
-      return xaireScanBarBal(s, al_wrap((i + 1n)), n);
-    }
-  }
-}
-
-/** Advances past a `;` line comment to the next newline during delimiter pre-checking. */
-export function xaireSkipCmtBal(s: unknown, i: unknown, n: unknown): unknown {
-  if ((i >= n)) {
-    return n;
-  } else if ((al_at(s, i) === 10n)) {
-    return al_wrap((i + 1n));
-  } else {
-    return xaireSkipCmtBal(s, al_wrap((i + 1n)), n);
-  }
-}
-
-/** Checks whether an ASCII byte is horizontal or vertical whitespace (space, tab, LF, CR). */
-export function xaireWsP(cc: unknown): unknown {
-  return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /**
- * Pre-validates balanced parens, strings, |symbols|, and trailing quotes so malformed AIR
- * fails with a clean parse trap instead of crashing host parse-lisp.
+ * Parses S-expressions non-trappingly via `try-parse-lisp` (skipping an optional `#!` shebang),
+ * returning `(t . forms)` on success or `(nil . msg)` on syntax error.
  */
-export function xaireCheckBalLoop(s: unknown, i: unknown, n: unknown, depth: unknown, qpend: unknown): unknown {
-  if ((i >= n)) {
-    if ((!(depth === 0n))) {
-      return xaireErr("unclosed '(' in input");
-    } else if (al_truthy(qpend)) {
-      return xaireErr("dangling quote at end of input");
-    } else {
-      return xaireOk(true);
-    }
+export function xaireSafeParseLisp(src: string): XaaeParseRes {
+  const r = tryParseLisp(src);
+  if (al_eq(al_vec_ref(r, 0n), sym("ok"))) {
+    return xaireOk(al_vec_ref(r, 1n));
   } else {
-    const cc = al_at(s, i);
-    if (al_truthy(xaireWsP(cc))) {
-      return xaireCheckBalLoop(s, al_wrap((i + 1n)), n, depth, qpend);
-    } else if ((cc === 59n)) {
-      return xaireCheckBalLoop(s, xaireSkipCmtBal(s, al_wrap((i + 1n)), n), n, depth, qpend);
-    } else if ((cc === 34n)) {
-      const ni = xaireScanStrBal(s, al_wrap((i + 1n)), n);
-      if ((ni === null)) {
-        return xaireErr("unterminated string literal");
-      } else {
-        return xaireCheckBalLoop(s, ni, n, depth, null);
-      }
-    } else if ((cc === 124n)) {
-      const ni = xaireScanBarBal(s, al_wrap((i + 1n)), n);
-      if ((ni === null)) {
-        return xaireErr("unterminated |symbol|");
-      } else {
-        return xaireCheckBalLoop(s, ni, n, depth, null);
-      }
-    } else if (((cc === 39n) || (cc === 96n) || (cc === 44n))) {
-      const ni = (((cc === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n)) ? al_wrap((i + 2n)) : al_wrap((i + 1n)));
-      return xaireCheckBalLoop(s, ni, n, depth, true);
-    } else if ((cc === 40n)) {
-      return xaireCheckBalLoop(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)), null);
-    } else if ((cc === 41n)) {
-      if (al_truthy(qpend)) {
-        return xaireErr("dangling quote before ')'");
-      } else if ((depth <= 0n)) {
-        return xaireErr("unexpected ')' in input");
-      } else {
-        return xaireCheckBalLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null);
-      }
-    } else {
-      return xaireCheckBalLoop(s, al_wrap((i + 1n)), n, depth, null);
-    }
-  }
-}
-
-/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
-export function xaireSkipShebang(s: unknown, n: unknown): unknown {
-  if (((n >= 2n) && (al_at(s, 0n) === 35n) && (al_at(s, 1n) === 33n))) {
-    return xaireSkipCmtBal(s, 2n, n);
-  } else {
-    return 0n;
-  }
-}
-
-/** Runs delimiter balance pre-checking before invoking host parse-lisp, returning a parse result pair. */
-export function xaireSafeParseLisp(src: unknown): unknown {
-  const n = al_len(src);
-  const chk = xaireCheckBalLoop(src, xaireSkipShebang(src, n), n, 0n, null);
-  if (al_truthy(xaireErrP(chk))) {
-    return chk;
-  } else {
-    return xaireOk(parseLisp(src));
+    return xaireErr(al_vec_ref(r, 1n));
   }
 }
 
 /** Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1). */
-export function xaireScalarTypeP(ty: unknown): unknown {
+export function xaireScalarTypeP(ty: unknown): boolean {
   return (al_equal(ty, "val") || (al_equal(ty, "i64") || (al_equal(ty, "i32") || (al_equal(ty, "i16") || (al_equal(ty, "i8") || (al_equal(ty, "f64") || (al_equal(ty, "f32") || (al_equal(ty, "ptr") || al_equal(ty, "b1")))))))));
 }
 
 /** Recognizes valid SIMD vector lane element types (i64..i8, f64, f32). */
-export function xaireVecElemP(ty: unknown): unknown {
+export function xaireVecElemP(ty: unknown): boolean {
   return (al_equal(ty, "i64") || (al_equal(ty, "i32") || (al_equal(ty, "i16") || (al_equal(ty, "i8") || (al_equal(ty, "f64") || al_equal(ty, "f32"))))));
 }
 
 /** Parses an AIR scalar type name or SIMD vector type form `(v|vec ELEM LANES)`. */
-export function xaireParseType(form: unknown): unknown {
+export function xaireParseType(form: unknown): XaaeParseRes {
   if (symbolp(form)) {
     const s = symbolToString(form);
     if (al_truthy(xaireScalarTypeP(s))) {
@@ -2881,12 +2847,12 @@ export function xaireParseType(form: unknown): unknown {
 }
 
 /** Recognizes valid bare symbolic AIR §4.2 fact names (fix, nonzero, immutable, unique, young, noescape). */
-export function xaireFactValidStrP(s: unknown): unknown {
+export function xaireFactValidStrP(s: unknown): boolean {
   return (al_equal(s, "fix") || (al_equal(s, "nonzero") || (al_equal(s, "immutable") || (al_equal(s, "unique") || (al_equal(s, "young") || al_equal(s, "noescape"))))));
 }
 
 /** Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`. */
-export function xaireParseFact(form: unknown): unknown {
+export function xaireParseFact(form: unknown): XaaeParseRes {
   if (symbolp(form)) {
     const s = symbolToString(form);
     if (al_truthy(xaireFactValidStrP(s))) {
@@ -2941,21 +2907,12 @@ export function xaireParseFact(form: unknown): unknown {
 }
 
 /** Tail-recursively parses a list of AIR fact annotations, short-circuiting on the first error. */
-export function xaireParseFactsLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaireOk(reverse(acc));
-  } else {
-    const fr = xaireParseFact(head(xs));
-    if (al_truthy(xaireErrP(fr))) {
-      return fr;
-    } else {
-      return xaireParseFactsLoop(tail(xs), cons(tail(fr), acc));
-    }
-  }
+export function xaireParseFactsLoop(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
+  return xaireParseMapLoop(xaireParseFact, xs, acc);
 }
 
 /** Parses a function or block parameter as bare `name` (default val) or `(name type [facts...])`. */
-export function xaireParseParam(form: unknown): unknown {
+export function xaireParseParam(form: unknown): XaaeParseRes {
   if (symbolp(form)) {
     const nm = xaireValIdentStr(form);
     if ((nm === null)) {
@@ -3010,35 +2967,17 @@ export function xaireParseParam(form: unknown): unknown {
 }
 
 /** Parses a parameter list into `(name type facts)` triples. */
-export function xaireParseParamsLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaireOk(reverse(acc));
-  } else {
-    const pr = xaireParseParam(head(xs));
-    if (al_truthy(xaireErrP(pr))) {
-      return pr;
-    } else {
-      return xaireParseParamsLoop(tail(xs), cons(tail(pr), acc));
-    }
-  }
+export function xaireParseParamsLoop(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
+  return xaireParseMapLoop(xaireParseParam, xs, acc);
 }
 
 /** Parses the return type list following `->` in a function signature. */
-export function xaireParseRetsLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaireOk(reverse(acc));
-  } else {
-    const tr = xaireParseType(head(xs));
-    if (al_truthy(xaireErrP(tr))) {
-      return tr;
-    } else {
-      return xaireParseRetsLoop(tail(xs), cons(tail(tr), acc));
-    }
-  }
+export function xaireParseRetsLoop(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
+  return xaireParseMapLoop(xaireParseType, xs, acc);
 }
 
 /** Checks whether a string uses the `#x...` / `#X...` 64-bit IEEE-754 hex float literal prefix. */
-export function xaireHexImmP(s: unknown): unknown {
+export function xaireHexImmP(s: string): boolean {
   const n = al_len(s);
   if (((n < 3n) || (n > 18n))) {
     return null;
@@ -3048,7 +2987,7 @@ export function xaireHexImmP(s: unknown): unknown {
 }
 
 /** Advances an index past contiguous ASCII decimal digits for float literal validation. */
-export function xaireScanDigits(s: unknown, i: unknown, n: unknown): unknown {
+export function xaireScanDigits(s: string, i: bigint, n: bigint): bigint {
   if (((i >= n) || (al_at(s, i) < 48n) || (al_at(s, i) > 57n))) {
     return i;
   } else {
@@ -3057,7 +2996,7 @@ export function xaireScanDigits(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Validates decimal/scientific float literal syntax so invalid text traps cleanly before calling host `f64`. */
-export function xaireFlLitValidP(s: unknown): unknown {
+export function xaireFlLitValidP(s: string): boolean {
   const n = al_len(s);
   const c0 = ((n > 0n) ? al_at(s, 0n) : 0n);
   const i1 = (((c0 === 45n) || (c0 === 43n)) ? 1n : 0n);
@@ -3085,7 +3024,7 @@ export function xaireFlLitValidP(s: unknown): unknown {
 }
 
 /** Parses a float token string supporting `#x` IEEE-754 bit patterns, +/-inf, nan, and validated decimal literals. */
-export function xaireParseF64Str(s: unknown): unknown {
+export function xaireParseF64Str(s: string): unknown {
   const low = stringDowncase(s);
   if (al_truthy(xaireHexImmP(s))) {
     const u = xaireParseHex(al_sub(s, 2n, al_len(s)));
@@ -3108,7 +3047,7 @@ export function xaireParseF64Str(s: unknown): unknown {
 }
 
 /** Parses the argument of an `(f ...)` immediate float operand into an `imm-f` AST node. */
-export function xaireParseFOperand(v: unknown): unknown {
+export function xaireParseFOperand(v: unknown): XaaeParseRes {
   if (f64p(v)) {
     return xaireOk([sym("imm-f"), v]);
   } else if (numberp(v)) {
@@ -3127,7 +3066,7 @@ export function xaireParseFOperand(v: unknown): unknown {
 }
 
 /** Parses a non-block AIR operand: variable, literal, or tagged form (quote, i, f, sym, str, data, type, kind, fact, vec). */
-export function xaireParseSimpleOp(form: unknown): unknown {
+export function xaireParseSimpleOp(form: unknown): XaaeParseRes {
   if ((form === null)) {
     return xaireOk([sym("imm-nil")]);
   } else if (al_equal(form, true)) {
@@ -3207,21 +3146,12 @@ export function xaireParseSimpleOp(form: unknown): unknown {
 }
 
 /** Parses the edge-argument operand list of a block target reference. */
-export function xaireParseBlkRefArgs(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaireOk(reverse(acc));
-  } else {
-    const or1 = xaireParseSimpleOp(head(xs));
-    if (al_truthy(xaireErrP(or1))) {
-      return or1;
-    } else {
-      return xaireParseBlkRefArgs(tail(xs), cons(tail(or1), acc));
-    }
-  }
+export function xaireParseBlkRefArgs(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
+  return xaireParseMapLoop(xaireParseSimpleOp, xs, acc);
 }
 
 /** Parses a block target reference `bname` or `(bname arg...)` into a `blk-ref` AST node. */
-export function xaireParseBlkRef(form: unknown): unknown {
+export function xaireParseBlkRef(form: unknown): XaaeParseRes {
   if ((symbolp(form) || stringp(form))) {
     const bn = xaireIdentStr(form);
     if ((bn === null)) {
@@ -3247,7 +3177,7 @@ export function xaireParseBlkRef(form: unknown): unknown {
 }
 
 /** Parses a general AIR instruction operand, recognizing `(blk ...)` references in addition to simple operands. */
-export function xaireParseOperand(form: unknown): unknown {
+export function xaireParseOperand(form: unknown): XaaeParseRes {
   if ((pairp(form) && al_truthy(xaireProperListP(form)) && (xaireListLen(form) >= 2n) && al_equal(xaireIdentStr(head(form)), "blk"))) {
     return xaireParseBlkRef(tail(form));
   } else {
@@ -3256,36 +3186,27 @@ export function xaireParseOperand(form: unknown): unknown {
 }
 
 /** Tail-recursively parses a sequence of general AIR operands. */
-export function xaireParseOpList(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaireOk(reverse(acc));
-  } else {
-    const or1 = xaireParseOperand(head(xs));
-    if (al_truthy(xaireErrP(or1))) {
-      return or1;
-    } else {
-      return xaireParseOpList(tail(xs), cons(tail(or1), acc));
-    }
-  }
+export function xaireParseOpList(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
+  return xaireParseMapLoop(xaireParseOperand, xs, acc);
 }
 
 /** Identifies memory, atomic, and SIMD load/store ops that accept an optional leading type operand. */
-export function xaireOpTakesType0P(op: unknown): unknown {
+export function xaireOpTakesType0P(op: string): boolean {
   return (al_equal(op, "l.load") || (al_equal(op, "l.load.imm") || (al_equal(op, "l.load.vol") || (al_equal(op, "l.store") || (al_equal(op, "l.loadx") || (al_equal(op, "l.storex") || (al_equal(op, "l.load.acq") || (al_equal(op, "l.load.sc") || (al_equal(op, "l.store.rel") || (al_equal(op, "l.store.sc") || (al_equal(op, "l.cas") || (al_equal(op, "l.xchg") || (al_equal(op, "l.xadd") || (al_equal(op, "v.load") || al_equal(op, "v.store")))))))))))))));
 }
 
 /** Identifies call, closure, CPU, syscall, symbol-address, and trap ops whose first operand is a bare symbol name. */
-export function xaireOpTakesSym0P(op: unknown): unknown {
+export function xaireOpTakesSym0P(op: string): boolean {
   return (al_equal(op, "call") || (al_equal(op, "call.u") || (al_equal(op, "call.rt") || (al_equal(op, "tailcall") || (al_equal(op, "tailcall.u") || (al_equal(op, "tailcall.rt") || (al_equal(op, "h.clo.new") || (al_equal(op, "l.cpu.has") || (al_equal(op, "l.sys") || (al_equal(op, "l.sym.addr") || al_equal(op, "trap")))))))))));
 }
 
 /** Tests whether a raw S-expression form is an explicit `(type ...)` wrapper or valid bare AIR type. */
-export function xaireTypeFormP(x: unknown): unknown {
+export function xaireTypeFormP(x: unknown): boolean {
   return al_or((pairp(x) ? (al_truthy(xaireProperListP(x)) ? al_equal(xaireIdentStr(head(x)), "type") : null) : null), () => al_bool((!al_truthy(xaireErrP(xaireParseType(x))))));
 }
 
 /** Parses a leading type operand (explicit `(type T)` or bare `T`) into an `imm-type` node. */
-export function xaireParseTypeArg0(a0: unknown): unknown {
+export function xaireParseTypeArg0(a0: unknown): XaaeParseRes {
   if ((pairp(a0) && al_truthy(xaireProperListP(a0)) && al_equal(xaireIdentStr(head(a0)), "type"))) {
     return xaireParseSimpleOp(a0);
   } else {
@@ -3299,7 +3220,7 @@ export function xaireParseTypeArg0(a0: unknown): unknown {
 }
 
 /** Parses a leading bare symbol or string name as an `imm-sym` node, falling back to general operand parsing. */
-export function xaireParseSymArg0(a0: unknown): unknown {
+export function xaireParseSymArg0(a0: unknown): XaaeParseRes {
   if ((symbolp(a0) && (!(al_equal(a0, true))))) {
     const s = symbolToString(a0);
     if ((al_len(s) > 0n)) {
@@ -3319,7 +3240,7 @@ export function xaireParseSymArg0(a0: unknown): unknown {
 }
 
 /** Parses the kind operand of `h.is` / `h.check` (bare kind or `(kind K)`), including `fix`, `number`, and `list`. */
-export function xaireParseKindArg0(a0: unknown): unknown {
+export function xaireParseKindArg0(a0: unknown): XaaeParseRes {
   if ((pairp(a0) && al_truthy(xaireProperListP(a0)) && al_equal(xaireIdentStr(head(a0)), "kind"))) {
     return xaireParseSimpleOp(a0);
   } else {
@@ -3333,7 +3254,7 @@ export function xaireParseKindArg0(a0: unknown): unknown {
 }
 
 /** Parses the fact operand of `h.refine` (bare fact or `(fact F)`) into an `imm-fact` node. */
-export function xaireParseFactArg(a1: unknown): unknown {
+export function xaireParseFactArg(a1: unknown): XaaeParseRes {
   if ((pairp(a1) && al_truthy(xaireProperListP(a1)) && al_equal(xaireIdentStr(head(a1)), "fact"))) {
     return xaireParseSimpleOp(a1);
   } else {
@@ -3347,7 +3268,7 @@ export function xaireParseFactArg(a1: unknown): unknown {
 }
 
 /** Parses a `switch` / `h.case` dispatch key (nil, t, int, symbol, string, or tagged `(i|sym|str ...)`). */
-export function xaireParseSwKey(k: unknown): unknown {
+export function xaireParseSwKey(k: unknown): XaaeParseRes {
   if ((k === null)) {
     return xaireOk([sym("k-nil")]);
   } else if (al_eq(k, true)) {
@@ -3380,7 +3301,7 @@ export function xaireParseSwKey(k: unknown): unknown {
 }
 
 /** Distinguishes a single tagged switch key `(i|sym|str V)` from a grouped list of multiple keys sharing one arm. */
-export function xaireSwKeyTagListP(k: unknown): unknown {
+export function xaireSwKeyTagListP(k: unknown): boolean {
   return (pairp(k) ? (al_truthy(xaireProperListP(k)) ? ((xaireListLen(k) === 2n) ? (() => {
   const hd = xaireIdentStr(head(k));
   return (al_equal(hd, "i") || (al_equal(hd, "sym") || al_equal(hd, "str")));
@@ -3388,7 +3309,7 @@ export function xaireSwKeyTagListP(k: unknown): unknown {
 }
 
 /** Expands a multi-key arm `((k1 k2 ...) target)` into individual `sw-arm` nodes targeting the same block. */
-export function xaireParseSwKeyGroup(ks: unknown, bref: unknown, acc: unknown): unknown {
+export function xaireParseSwKeyGroup(ks: XaaeAnyList, bref: unknown, acc: XaaeAnyList): XaaeParseRes {
   if ((ks === null)) {
     return xaireOk(reverse(acc));
   } else {
@@ -3402,7 +3323,7 @@ export function xaireParseSwKeyGroup(ks: unknown, bref: unknown, acc: unknown): 
 }
 
 /** Parses a single `(key-or-keys target)` arm of a `switch` or `h.case` dispatch. */
-export function xaireParseSwArm(arm: unknown): unknown {
+export function xaireParseSwArm(arm: unknown): XaaeParseRes {
   if ((!(pairp(arm) && al_truthy(xaireProperListP(arm)) && (xaireListLen(arm) === 2n)))) {
     return xaireErr("malformed switch arm");
   } else {
@@ -3424,7 +3345,7 @@ export function xaireParseSwArm(arm: unknown): unknown {
 }
 
 /** Parses a list of switch arms and flattens multi-key arms into a linear `sw-arm` sequence. */
-export function xaireParseSwArms(xs: unknown, acc: unknown): unknown {
+export function xaireParseSwArms(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
   if ((xs === null)) {
     return xaireOk(acc);
   } else {
@@ -3438,18 +3359,14 @@ export function xaireParseSwArms(xs: unknown, acc: unknown): unknown {
 }
 
 /** Checks whether every element of a list has the 2-element shape of a switch arm. */
-export function xaireAllSwArmsP(xs: unknown): unknown {
-  if ((xs === null)) {
-    return true;
-  } else if ((pairp(head(xs)) && al_truthy(xaireProperListP(head(xs))) && (xaireListLen(head(xs)) === 2n))) {
-    return xaireAllSwArmsP(tail(xs));
-  } else {
-    return null;
-  }
+export function xaireAllSwArmsP(xs: XaaeAnyList): boolean {
+  return xaireListEvery(((x) => {
+  return (pairp(x) ? (al_truthy(xaireProperListP(x)) ? al_bool((xaireListLen(x) === 2n)) : null) : null);
+}), xs);
 }
 
 /** Detects grouped `((k1 b1) (k2 b2) ...)` switch-arm syntax without misclassifying a tagged `(i|sym|str ...)` operand. */
-export function xaireGroupedSwArmsP(r1: unknown): unknown {
+export function xaireGroupedSwArmsP(r1: unknown): boolean {
   if ((r1 === null)) {
     return true;
   } else if ((pairp(r1) && al_truthy(xaireProperListP(r1)) && al_truthy(xaireAllSwArmsP(r1)))) {
@@ -3462,17 +3379,17 @@ export function xaireGroupedSwArmsP(r1: unknown): unknown {
 }
 
 /** Recognizes a `(default target)` clause in `switch` and `h.case`. */
-export function xaireDefaultClauseP(x: unknown): unknown {
+export function xaireDefaultClauseP(x: unknown): boolean {
   return (pairp(x) ? (al_truthy(xaireProperListP(x)) ? (al_bool((xaireListLen(x) === 2n)) && al_equal(xaireIdentStr(head(x)), "default")) : null) : null);
 }
 
 /** Recognizes head tags of structured operands (i, f, sym, str, data, type, kind, fact, blk) to disambiguate flat `h.case` arms. */
-export function xaireOpTagHdP(hd: unknown): unknown {
+export function xaireOpTagHdP(hd: unknown): boolean {
   return (al_equal(hd, "i") || (al_equal(hd, "f") || (al_equal(hd, "sym") || (al_equal(hd, "str") || (al_equal(hd, "data") || (al_equal(hd, "type") || (al_equal(hd, "kind") || (al_equal(hd, "fact") || al_equal(hd, "blk")))))))));
 }
 
 /** Parses ungrouped `h.case` tail entries supporting `(default ...)`, `(key target)` arms, and bare trailing default targets. */
-export function xaireParseHcaseFlat(xs: unknown, acc: unknown): unknown {
+export function xaireParseHcaseFlat(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
   if ((xs === null)) {
     return xaireOk(acc);
   } else {
@@ -3522,7 +3439,7 @@ export function xaireParseHcaseFlat(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses the arm list and optional `(default ...)` clause of an `h.case` instruction or terminator. */
-export function xaireParseHcaseTail(rest: unknown): unknown {
+export function xaireParseHcaseTail(rest: XaaeAnyList): XaaeParseRes {
   if ((rest === null)) {
     return xaireOk(null);
   } else {
@@ -3552,7 +3469,7 @@ export function xaireParseHcaseTail(rest: unknown): unknown {
 }
 
 /** Parses a leading type operand followed by ordinary operands for typed AIR-L instructions. */
-export function xaireParseTyped0Rest(a0: unknown, rest: unknown): unknown {
+export function xaireParseTyped0Rest(a0: unknown, rest: XaaeAnyList): XaaeParseRes {
   const r0 = xaireParseTypeArg0(a0);
   if (al_truthy(xaireErrP(r0))) {
     return r0;
@@ -3567,7 +3484,7 @@ export function xaireParseTyped0Rest(a0: unknown, rest: unknown): unknown {
 }
 
 /** Parses a leading symbol operand followed by ordinary operands for named-target instructions. */
-export function xaireParseSym0Rest(a0: unknown, rest: unknown): unknown {
+export function xaireParseSym0Rest(a0: unknown, rest: XaaeAnyList): XaaeParseRes {
   const r0 = xaireParseSymArg0(a0);
   if (al_truthy(xaireErrP(r0))) {
     return r0;
@@ -3582,7 +3499,7 @@ export function xaireParseSym0Rest(a0: unknown, rest: unknown): unknown {
 }
 
 /** Dispatches op-specific argument parsing rules (types, symbols, kinds, facts, TC slots, predicates, and `h.case`). */
-export function xaireParseOpArgs(op: unknown, rawArgs: unknown): unknown {
+export function xaireParseOpArgs(op: string, rawArgs: XaaeAnyList): XaaeParseRes {
   if ((rawArgs === null)) {
     return xaireOk(null);
   } else {
@@ -3680,7 +3597,7 @@ export function xaireParseOpArgs(op: unknown, rawArgs: unknown): unknown {
 }
 
 /** Identifies trailing instruction metadata clauses: `facts`, `src`, `ord`, `reuse`, `cap`, `eff`, `attr`. */
-export function xaireClauseHeadP(x: unknown): unknown {
+export function xaireClauseHeadP(x: unknown): boolean {
   if ((pairp(x) && al_truthy(xaireProperListP(x)))) {
     const hd = xaireIdentStr(head(x));
     return (al_equal(hd, "facts") || (al_equal(hd, "src") || (al_equal(hd, "ord") || (al_equal(hd, "reuse") || (al_equal(hd, "cap") || (al_equal(hd, "eff") || al_equal(hd, "attr")))))));
@@ -3690,7 +3607,7 @@ export function xaireClauseHeadP(x: unknown): unknown {
 }
 
 /** Peels recognized trailing metadata clauses off a reversed argument list, preserving operand order. */
-export function xaireSplitTailClauses(revXs: unknown, clauses: unknown): unknown {
+export function xaireSplitTailClauses(revXs: XaaeAnyList, clauses: XaaeAnyList): [XaaeAnyList, XaaeAnyList] {
   if ((pairp(revXs) && al_truthy(xaireClauseHeadP(head(revXs))))) {
     return xaireSplitTailClauses(tail(revXs), cons(head(revXs), clauses));
   } else {
@@ -3699,7 +3616,7 @@ export function xaireSplitTailClauses(revXs: unknown, clauses: unknown): unknown
 }
 
 /** Parses trailing metadata clauses into `(facts src attrs)` for instructions and terminators. */
-export function xaireParseClauses(xs: unknown, facts: unknown, src: unknown, attrs: unknown): unknown {
+export function xaireParseClauses(xs: XaaeAnyList, facts: XaaeAnyList, src: unknown, attrs: XaaeAnyList): XaaeParseRes {
   if ((xs === null)) {
     return xaireOk([facts, src, reverse(attrs)]);
   } else {
@@ -3732,7 +3649,7 @@ export function xaireParseClauses(xs: unknown, facts: unknown, src: unknown, att
 }
 
 /** Parses one SSA destination binding as `name` (default val) or `(name type)`. */
-export function xaireParseDstSpec(spec: unknown): unknown {
+export function xaireParseDstSpec(spec: unknown): XaaeParseRes {
   if ((symbolp(spec) || stringp(spec))) {
     const nm = xaireValIdentStr(spec);
     if ((nm === null)) {
@@ -3756,26 +3673,17 @@ export function xaireParseDstSpec(spec: unknown): unknown {
 }
 
 /** Parses a list of SSA destination specifications for multi-result instructions. */
-export function xaireParseDstsLoop(xs: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return xaireOk(reverse(acc));
-  } else {
-    const dr = xaireParseDstSpec(head(xs));
-    if (al_truthy(xaireErrP(dr))) {
-      return dr;
-    } else {
-      return xaireParseDstsLoop(tail(xs), cons(tail(dr), acc));
-    }
-  }
+export function xaireParseDstsLoop(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
+  return xaireParseMapLoop(xaireParseDstSpec, xs, acc);
 }
 
 /** Disambiguates a single typed destination `(x i64)` from a 2-destination list `(x y)` where `y` is not a type. */
-export function xaireSingleTypedDstP(dstForm: unknown): unknown {
+export function xaireSingleTypedDstP(dstForm: unknown): boolean {
   return (pairp(dstForm) ? (al_truthy(xaireProperListP(dstForm)) ? (al_bool((xaireListLen(dstForm) === 2n)) && (al_bool((!(xaireValIdentStr(head(dstForm)) === null))) && al_bool((!(al_truthy(xaireErrP(xaireParseType(nth(1n, dstForm))))))))) : null) : null);
 }
 
 /** Parses the LHS destination specification of `(= dsts (op ...))` (empty, single bare/typed, or multi-result list). */
-export function xaireParseDsts(dstForm: unknown): unknown {
+export function xaireParseDsts(dstForm: unknown): XaaeParseRes {
   if ((dstForm === null)) {
     return xaireOk(null);
   } else if (symbolp(dstForm)) {
@@ -3796,7 +3704,7 @@ export function xaireParseDsts(dstForm: unknown): unknown {
 }
 
 /** Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses. */
-export function xaireParseInst(form: unknown): unknown {
+export function xaireParseInst(form: unknown): XaaeParseRes {
   if ((!(pairp(form) && al_truthy(xaireProperListP(form))))) {
     return xaireErr("malformed instruction");
   } else {
@@ -3845,7 +3753,7 @@ export function xaireParseInst(form: unknown): unknown {
 }
 
 /** Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause. */
-export function xaireSplitSwitchFlat(xs: unknown, acc: unknown): unknown {
+export function xaireSplitSwitchFlat(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
   if ((xs === null)) {
     return xaireErr("switch missing (default ...)");
   } else if (al_truthy(xaireDefaultClauseP(head(xs)))) {
@@ -3856,7 +3764,7 @@ export function xaireSplitSwitchFlat(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses a block terminator (`br`, `jump`, `switch`, `ret`, `tailcall*`, `h.catch-ret`, `trap`, `h.case`, `unreachable`). */
-export function xaireParseTerm(form: unknown): unknown {
+export function xaireParseTerm(form: unknown): XaaeParseRes {
   if ((!(pairp(form) && al_truthy(xaireProperListP(form))))) {
     return xaireErr("malformed terminator");
   } else {
@@ -3967,7 +3875,7 @@ export function xaireParseTerm(form: unknown): unknown {
 }
 
 /** Parses a block's instruction sequence and final terminator, rejecting empty blocks without a terminator. */
-export function xaireParseBlkBody(xs: unknown, acc: unknown): unknown {
+export function xaireParseBlkBody(xs: XaaeAnyList, acc: XaaeAnyList): XaaeParseRes {
   if ((xs === null)) {
     return xaireErr("block missing terminator");
   } else if ((tail(xs) === null)) {
@@ -3988,7 +3896,7 @@ export function xaireParseBlkBody(xs: unknown, acc: unknown): unknown {
 }
 
 /** Parses `(block name (params...) [(attrs ...)] insts... term)` into a `blk` record with a vector of instructions. */
-export function xaireParseBlock(form: unknown): unknown {
+export function xaireParseBlock(form: unknown): XaaeParseRes {
   if ((!(pairp(form) && al_truthy(xaireProperListP(form)) && (xaireListLen(form) >= 4n)))) {
     return xaireErr("malformed block");
   } else {
@@ -4021,7 +3929,7 @@ export function xaireParseBlock(form: unknown): unknown {
 }
 
 /** Records declared parameter types into a function's `valtypes` map for width-sensitive AIR-L ops. */
-export function xaireRegParamsTypes(params: unknown, valtypes: unknown): unknown {
+export function xaireRegParamsTypes(params: XaaeAnyList, valtypes: XaaeStrMap): XaaeStrMap {
   if ((params === null)) {
     return valtypes;
   } else {
@@ -4031,7 +3939,7 @@ export function xaireRegParamsTypes(params: unknown, valtypes: unknown): unknown
 }
 
 /** Records declared SSA destination types into a function's `valtypes` map. */
-export function xaireRegDstsTypes(dsts: unknown, op: unknown, args: unknown, valtypes: unknown): unknown {
+export function xaireRegDstsTypes(dsts: XaaeAnyList, op: string, args: XaaeAnyList, valtypes: XaaeStrMap): XaaeStrMap {
   if ((dsts === null)) {
     return valtypes;
   } else {
@@ -4045,7 +3953,7 @@ export function xaireRegDstsTypes(dsts: unknown, op: unknown, args: unknown, val
 }
 
 /** Walks a block's instruction vector to register all SSA destination types in `valtypes`. */
-export function xaireRegInstsTypes(insts: unknown, i: unknown, n: unknown, valtypes: unknown): unknown {
+export function xaireRegInstsTypes(insts: XaaeAnyVec, i: bigint, n: bigint, valtypes: XaaeStrMap): XaaeStrMap {
   if ((i >= n)) {
     return valtypes;
   } else {
@@ -4055,7 +3963,7 @@ export function xaireRegInstsTypes(insts: unknown, i: unknown, n: unknown, valty
 }
 
 /** Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`. */
-export function xaireParseBlocksLoop(bforms: unknown, blkMap: unknown, firstBlk: unknown, valtypes: unknown): unknown {
+export function xaireParseBlocksLoop(bforms: XaaeAnyList, blkMap: XaaeStrMap, firstBlk: unknown, valtypes: XaaeStrMap): XaaeParseRes {
   if ((bforms === null)) {
     return xaireOk([blkMap, firstBlk, valtypes]);
   } else {
@@ -4075,7 +3983,7 @@ export function xaireParseBlocksLoop(bforms: unknown, blkMap: unknown, firstBlk:
 }
 
 /** Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record. */
-export function xaireParseFunc(form: unknown): unknown {
+export function xaireParseFunc(form: unknown): XaaeParseRes {
   if ((!(pairp(form) && al_truthy(xaireProperListP(form)) && (xaireListLen(form) >= 4n)))) {
     return xaireErr("malformed func");
   } else {
@@ -4120,12 +4028,12 @@ export function xaireParseFunc(form: unknown): unknown {
 }
 
 /** Checks that a data payload element is an integer byte in 0..255. */
-export function xaireByteIntP(x: unknown): unknown {
+export function xaireByteIntP(x: unknown): boolean {
   return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= 255n)))));
 }
 
 /** Validates that a list contains only integer byte values 0..255. */
-export function xaireByteListOkP(xs: unknown): unknown {
+export function xaireByteListOkP(xs: unknown): boolean {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
@@ -4140,7 +4048,7 @@ export function xaireByteListOkP(xs: unknown): unknown {
 }
 
 /** Validates and extracts byte elements 0..255 from a vector data payload. */
-export function xaireByteVecToList(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaireByteVecToList(v: XaaeAnyVec, i: bigint, n: bigint, acc: XaaeIntList): unknown {
   if ((i >= n)) {
     return [true, reverse(acc)];
   } else {
@@ -4165,7 +4073,7 @@ export function xaireExtractByteList(payload: unknown): unknown {
 }
 
 /** Converts a list of byte integers into a host byte-string. */
-export function xaireByteListToStrLoop(bs: unknown, acc: unknown): unknown {
+export function xaireByteListToStrLoop(bs: XaaeIntList, acc: XaaeStrList): string {
   if ((bs === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -4174,7 +4082,7 @@ export function xaireByteListToStrLoop(bs: unknown, acc: unknown): unknown {
 }
 
 /** Encodes a host string as a NUL-terminated list of byte integers for `raw` data materialization. */
-export function xaireStrToCbytesLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaireStrToCbytesLoop(s: string, i: bigint, n: bigint, acc: XaaeIntList): XaaeIntList {
   if ((i >= n)) {
     return reverse(cons(0n, acc));
   } else {
@@ -4183,7 +4091,7 @@ export function xaireStrToCbytesLoop(s: unknown, i: unknown, n: unknown, acc: un
 }
 
 /** Resolves a `(data label kind payload)` declaration into its runtime value or deferred `xaire-raw-bytes` buffer. */
-export function xaireResolveDataVal(kind: unknown, payload: unknown): unknown {
+export function xaireResolveDataVal(kind: string, payload: unknown): unknown {
   if (al_equal(kind, "string")) {
     return [true, (stringp(payload) ? payload : String(payload))];
   } else if (al_equal(kind, "bytes")) {
@@ -4233,7 +4141,7 @@ export function xaireResolveDataVal(kind: unknown, payload: unknown): unknown {
 }
 
 /** Parses top-level `(air-module ...)` items (`attrs`, `data`, `func`) into data/function maps and declaration order. */
-export function xaireParseModItems(items: unknown, dataMap: unknown, fnMap: unknown, fnOrder: unknown): unknown {
+export function xaireParseModItems(items: XaaeAnyList, dataMap: XaaeStrMap, fnMap: XaaeStrMap, fnOrder: XaaeStrList): XaaeParseRes {
   if ((items === null)) {
     return xaireOk([dataMap, fnMap, reverse(fnOrder)]);
   } else {
@@ -4278,7 +4186,7 @@ export function xaireParseModItems(items: unknown, dataMap: unknown, fnMap: unkn
 }
 
 /** Parses a full AIR-H/AIR-L module string into a `mod` record, reporting syntax or schema errors without crashing. */
-export function xaireParseModule(src: unknown): unknown {
+export function xaireParseModule(src: unknown): XaaeParseRes {
   if ((!stringp(src))) {
     return xaireErr("expected string AIR source");
   } else {
@@ -4310,127 +4218,127 @@ export function xaireParseModule(src: unknown): unknown {
 }
 
 /** Reads slot 0 of engine state: the currently executing function record. */
-export function xaireStFn(st: unknown): unknown {
+export function xaireStFn(st: XaaeAnyList): XaaeAnyList {
   return nth(0n, st);
 }
 
 /** Reads slot 1 of engine state: the currently executing basic block record. */
-export function xaireStBlk(st: unknown): unknown {
+export function xaireStBlk(st: XaaeAnyList): XaaeAnyList {
   return nth(1n, st);
 }
 
 /** Reads slot 2 of engine state: the instruction index within the current block. */
-export function xaireStPc(st: unknown): unknown {
+export function xaireStPc(st: XaaeAnyList): bigint {
   return nth(2n, st);
 }
 
 /** Reads slot 3 of engine state: the SSA variable environment map (plus symbol-keyed MV result-count tables). */
-export function xaireStEnv(st: unknown): unknown {
+export function xaireStEnv(st: XaaeAnyList): XaaeEnvMap {
   return nth(3n, st);
 }
 
 /** Reads slot 4 of engine state: the explicit call-return frame stack. */
-export function xaireStCstk(st: unknown): unknown {
+export function xaireStCstk(st: XaaeAnyList): XaaeAnyList {
   return nth(4n, st);
 }
 
 /** Reads slot 5 of engine state: the dynamic `h.catch.enter` handler stack. */
-export function xaireStKstk(st: unknown): unknown {
+export function xaireStKstk(st: XaaeAnyList): XaaeAnyList {
   return nth(5n, st);
 }
 
 /** Reads slot 6 of engine state: the active arena stack of `(gen-id . owner-fid)` pairs. */
-export function xaireStAstk(st: unknown): unknown {
+export function xaireStAstk(st: XaaeAnyList): XaaeArenaStack {
   return nth(6n, st);
 }
 
 /** Reads slot 7 of engine state: the next monotonic arena generation counter. */
-export function xaireStNgen(st: unknown): unknown {
+export function xaireStNgen(st: XaaeAnyList): bigint {
   return nth(7n, st);
 }
 
 /** Reads slot 8 of engine state: the map of exited/dead arena generations for UAF detection. */
-export function xaireStDgen(st: unknown): unknown {
+export function xaireStDgen(st: XaaeAnyList): XaaeGenSet {
   return nth(8n, st);
 }
 
 /** Reads slot 9 of engine state: the map from 8-byte aligned heap addresses to owning arena generations. */
-export function xaireStAgen(st: unknown): unknown {
+export function xaireStAgen(st: XaaeAnyList): XaaeIntMap {
   return nth(9n, st);
 }
 
 /** Reads slot 10 of engine state: the virtual memory map of 8-byte aligned addresses to words. */
-export function xaireStMem(st: unknown): unknown {
+export function xaireStMem(st: XaaeAnyList): XaaeMemMap {
   return nth(10n, st);
 }
 
 /** Reads slot 11 of engine state: the virtual heap bump pointer. */
-export function xaireStHp(st: unknown): unknown {
+export function xaireStHp(st: XaaeAnyList): unknown {
   return nth(11n, st);
 }
 
 /** Reads slot 12 of engine state: the simulated Thread Context slot map. */
-export function xaireStTc(st: unknown): unknown {
+export function xaireStTc(st: XaaeAnyList): XaaeMemMap {
   return nth(12n, st);
 }
 
 /** Reads slot 13 of engine state: remaining execution fuel before trapping with `fuel`. */
-export function xaireStFuel(st: unknown): unknown {
+export function xaireStFuel(st: XaaeAnyList): unknown {
   return nth(13n, st);
 }
 
 /** Reads slot 14 of engine state: the monotonic cycle counter returned by `l.cycles`. */
-export function xaireStCyc(st: unknown): unknown {
+export function xaireStCyc(st: XaaeAnyList): unknown {
   return nth(14n, st);
 }
 
 /** Reads slot 15 of engine state: the module `(data ...)` label-to-value map. */
-export function xaireStData(st: unknown): unknown {
+export function xaireStData(st: XaaeAnyList): XaaeStrMap {
   return nth(15n, st);
 }
 
 /** Reads slot 16 of engine state: the module function-name-to-record map. */
-export function xaireStFmap(st: unknown): unknown {
+export function xaireStFmap(st: XaaeAnyList): XaaeStrMap {
   return nth(16n, st);
 }
 
 /** Reads slot 17 of engine state: the `--check-facts` dynamic verification toggle. */
-export function xaireStChkf(st: unknown): unknown {
+export function xaireStChkf(st: XaaeAnyList): boolean {
   return nth(17n, st);
 }
 
 /** Reads slot 18 of engine state: the next monotonic call frame id counter. */
-export function xaireStNfid(st: unknown): unknown {
+export function xaireStNfid(st: XaaeAnyList): bigint {
   return nth(18n, st);
 }
 
 /** Reads slot 19 of engine state: the current call frame id used to scope catch/arena frames and O(1) TCO. */
-export function xaireStCfid(st: unknown): unknown {
+export function xaireStCfid(st: XaaeAnyList): bigint {
   return nth(19n, st);
 }
 
 /** Reads slot 20 of engine state: the map from heap allocation base addresses to byte sizes for evacuation. */
-export function xaireStAsize(st: unknown): unknown {
+export function xaireStAsize(st: XaaeAnyList): XaaeIntMap {
   return nth(20n, st);
 }
 
 /** Reads slot 21 of engine state: the active closure value exposed by `l.clo.self`. */
-export function xaireStCurClo(st: unknown): unknown {
+export function xaireStCurClo(st: XaaeAnyList): unknown {
   return nth(21n, st);
 }
 
 /** Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1. */
-export function xaireStWithPc(st: unknown, fn: unknown, blk: unknown, pc: unknown, env: unknown): unknown {
+export function xaireStWithPc(st: XaaeAnyList, fn: XaaeAnyList, blk: XaaeAnyList, pc: bigint, env: XaaeEnvMap): XaaeAnyList {
   return [fn, blk, pc, env, nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), nth(9n, st), nth(10n, st), nth(11n, st), nth(12n, st), (nth(13n, st) - 1n), (nth(14n, st) + 1n), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), nth(20n, st), nth(21n, st)];
 }
 
 /** Updates engine state after a memory, heap, or TC mutation while charging the operation's fuel cost. */
-export function xaireStWithMem(st: unknown, pc: unknown, env: unknown, agen: unknown, mem: unknown, hp: unknown, tc: unknown, fuelCost: unknown, asize: unknown): unknown {
+export function xaireStWithMem(st: XaaeAnyList, pc: bigint, env: XaaeEnvMap, agen: XaaeIntMap, mem: XaaeMemMap, hp: unknown, tc: XaaeMemMap, fuelCost: unknown, asize: XaaeIntMap): XaaeAnyList {
   return [nth(0n, st), nth(1n, st), pc, env, nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st), agen, mem, hp, tc, (nth(13n, st) - fuelCost), (nth(14n, st) + fuelCost), nth(15n, st), nth(16n, st), nth(17n, st), nth(18n, st), nth(19n, st), asize, nth(21n, st)];
 }
 
 /** Unwraps an integer/pointer operand or returns a `type` trap naming the instruction. */
-export function xaireReqInt(v: unknown, op: unknown): unknown {
+export function xaireReqInt(v: unknown, op: string): unknown {
   const n = xaireUnwrapInt(v);
   if (numberp(n)) {
     return [true, n];
@@ -4440,7 +4348,7 @@ export function xaireReqInt(v: unknown, op: unknown): unknown {
 }
 
 /** Unwraps an f64 operand or returns a `type` trap naming the instruction. */
-export function xaireReqF64(v: unknown, op: unknown): unknown {
+export function xaireReqF64(v: unknown, op: string): unknown {
   const x = xaireUnwrapF64(v);
   if (f64p(x)) {
     return [true, x];
@@ -4450,7 +4358,7 @@ export function xaireReqF64(v: unknown, op: unknown): unknown {
 }
 
 /** Evaluates a single parsed AIR operand (SSA var, immediate, or data label) in the current environment. */
-export function xaireEvalOp(op: unknown, env: unknown, modData: unknown, valtypes: unknown): unknown {
+export function xaireEvalOp(op: XaaeAnyList, env: XaaeEnvMap, modData: XaaeStrMap, valtypes: XaaeStrMap): unknown {
   const tag = head(op);
   if (al_eq(tag, sym("var"))) {
     const nm = nth(1n, op);
@@ -4486,7 +4394,7 @@ export function xaireEvalOp(op: unknown, env: unknown, modData: unknown, valtype
 }
 
 /** Evaluates a list of AIR operands left-to-right, short-circuiting on the first trap. */
-export function xaireEvalOpsLoop(ops: unknown, env: unknown, modData: unknown, valtypes: unknown, acc: unknown): unknown {
+export function xaireEvalOpsLoop(ops: XaaeAnyList, env: XaaeEnvMap, modData: XaaeStrMap, valtypes: XaaeStrMap, acc: XaaeAnyList): unknown {
   if ((ops === null)) {
     return [true, reverse(acc)];
   } else {
@@ -4500,15 +4408,10 @@ export function xaireEvalOpsLoop(ops: unknown, env: unknown, modData: unknown, v
 }
 
 /** Determines an operand's static AIR type from `valtypes` (or immediate tag) for width-sensitive ops like `l.sext`/`l.store`. */
-export function xaireOpValType(op: unknown, valtypes: unknown): unknown {
+export function xaireOpValType(op: XaaeAnyList, valtypes: XaaeStrMap): unknown {
   const tag = head(op);
   if (al_eq(tag, sym("var"))) {
-    const t1 = valtypes.get(nth(1n, op));
-    if ((t1 === null)) {
-      return "val";
-    } else {
-      return t1;
-    }
+    return al_map_get_or(valtypes, nth(1n, op), "val");
   } else if (al_eq(tag, sym("imm-i"))) {
     return "i64";
   } else if (al_eq(tag, sym("imm-f"))) {
@@ -4519,7 +4422,7 @@ export function xaireOpValType(op: unknown, valtypes: unknown): unknown {
 }
 
 /** Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings. */
-export function xaireBindParamsEnv(params: unknown, vals: unknown, env: unknown, ctx: unknown): unknown {
+export function xaireBindParamsEnv(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: string): unknown {
   if (((params === null) && (vals === null))) {
     return [true, env];
   } else if (((params === null) || (vals === null))) {
@@ -4530,7 +4433,7 @@ export function xaireBindParamsEnv(params: unknown, vals: unknown, env: unknown,
 }
 
 /** Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound. */
-export function xaireCheckParamsFacts(params: unknown, env: unknown, deadGens: unknown, mem: unknown, ctx: unknown): unknown {
+export function xaireCheckParamsFacts(params: XaaeAnyList, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   if ((params === null)) {
     return [true, null];
   } else {
@@ -4551,7 +4454,7 @@ export function xaireCheckParamsFacts(params: unknown, env: unknown, deadGens: u
 }
 
 /** Binds function or block parameters with arity checking and optional `--check-facts` verification. */
-export function xaireBindParamsLoop(params: unknown, vals: unknown, env: unknown, chkFacts: unknown, deadGens: unknown, mem: unknown, ctx: unknown): unknown {
+export function xaireBindParamsLoop(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, chkFacts: boolean, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   const [ok, nenv] = xaireBindParamsEnv(params, vals, env, ctx);
   if ((ok === null)) {
     return [null, nenv];
@@ -4568,7 +4471,7 @@ export function xaireBindParamsLoop(params: unknown, vals: unknown, env: unknown
 }
 
 /** Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only. */
-export function xaireBindDstsLoop(dsts: unknown, vals: unknown, env: unknown, facts: unknown, chkFacts: unknown, deadGens: unknown, mem: unknown, ctx: unknown): unknown {
+export function xaireBindDstsLoop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chkFacts: boolean, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   if ((dsts === null)) {
     return [true, env];
   } else if ((vals === null)) {
@@ -4592,7 +4495,7 @@ export function xaireBindDstsLoop(dsts: unknown, vals: unknown, env: unknown, fa
 }
 
 /** Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control. */
-export function xaireJumpToBlk(st: unknown, fn: unknown, bname: unknown, edgeArgOps: unknown): unknown {
+export function xaireJumpToBlk(st: XaaeAnyList, fn: XaaeAnyList, bname: string, edgeArgOps: XaaeAnyList): unknown {
   const blkMap = nth(4n, fn);
   const tblk = blkMap.get(bname);
   if ((tblk === null)) {
@@ -4616,7 +4519,7 @@ export function xaireJumpToBlk(st: unknown, fn: unknown, bname: unknown, edgeArg
 }
 
 /** Pops any stale `h.catch.enter` entries owned by frames deeper than the returning frame id. */
-export function xaireDropCatchesForFrame(kstk: unknown, rfid: unknown): unknown {
+export function xaireDropCatchesForFrame(kstk: XaaeAnyList, rfid: bigint): XaaeAnyList {
   if ((kstk === null)) {
     return null;
   } else if ((nth(0n, head(kstk)) > rfid)) {
@@ -4627,7 +4530,7 @@ export function xaireDropCatchesForFrame(kstk: unknown, rfid: unknown): unknown 
 }
 
 /** Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead. */
-export function xaireUnwindArenasTo(astk: unknown, targetDepth: unknown, dgen: unknown): unknown {
+export function xaireUnwindArenasTo(astk: XaaeArenaStack, targetDepth: bigint, dgen: XaaeGenSet): [XaaeArenaStack, XaaeGenSet] {
   if ((xaireListLen(astk) <= targetDepth)) {
     return cons(astk, dgen);
   } else {
@@ -4636,7 +4539,7 @@ export function xaireUnwindArenasTo(astk: unknown, targetDepth: unknown, dgen: u
 }
 
 /** Tail-recursive 56-bit polynomial hash loop used to synthesize non-aliasing pseudo-addresses. */
-export function xaireStrHash56Loop(s: unknown, i: unknown, n: unknown, h: unknown): unknown {
+export function xaireStrHash56Loop(s: string, i: bigint, n: bigint, h: bigint): bigint {
   if ((i >= n)) {
     return (1n + al_mod(h, 72057594037927935n));
   } else {
@@ -4645,12 +4548,12 @@ export function xaireStrHash56Loop(s: unknown, i: unknown, n: unknown, h: unknow
 }
 
 /** Computes a deterministic nonzero 56-bit hash for `l.val.bits` and `l.sym.addr` synthetic pointers. */
-export function xaireStrHash56(s: unknown): unknown {
+export function xaireStrHash56(s: string): bigint {
   return xaireStrHash56Loop(s, 0n, al_len(s), 2166136261n);
 }
 
 /** Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps. */
-export function xaireRtNumBinop(rname: unknown, vals: unknown, dgen: unknown, astk: unknown): unknown {
+export function xaireRtNumBinop(rname: string, vals: XaaeAnyList, dgen: XaaeGenSet, astk: XaaeArenaStack): unknown {
   if ((!(xaireListLen(vals) === 2n))) {
     return [null, [sym("trap"), "arity", (rname + " expects 2 args")]];
   } else {
@@ -4679,7 +4582,7 @@ export function xaireRtNumBinop(rname: unknown, vals: unknown, dgen: unknown, as
 }
 
 /** Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s. */
-export function xaireRtNumCmp(rname: unknown, vals: unknown, dgen: unknown): unknown {
+export function xaireRtNumCmp(rname: string, vals: XaaeAnyList, dgen: XaaeGenSet): unknown {
   if ((!(xaireListLen(vals) === 2n))) {
     return [null, [sym("trap"), "arity", (rname + " expects 2 args")]];
   } else {
@@ -4704,7 +4607,7 @@ export function xaireRtNumCmp(rname: unknown, vals: unknown, dgen: unknown): unk
 }
 
 /** Dereferences and bounds-checks `(str/slice, i, j)` arguments for `rt_slice_chk` and `rt_str_range_*` routines. */
-export function xaireCheckStrRange(sOp: unknown, iOp: unknown, jOp: unknown, dgen: unknown, opname: unknown): unknown {
+export function xaireCheckStrRange(sOp: unknown, iOp: unknown, jOp: unknown, dgen: XaaeGenSet, opname: string): unknown {
   const [ok1, ds] = xaireDeref(sOp, dgen);
   if ((ok1 === null)) {
     return [null, ds];
@@ -4730,7 +4633,7 @@ export function xaireCheckStrRange(sOp: unknown, iOp: unknown, jOp: unknown, dge
 }
 
 /** Extracts total allocation byte size from the upper bits of an AIR-L heap object's header word. */
-export function xaireHrefTotb(addr: unknown, mem: unknown): unknown {
+export function xaireHrefTotb(addr: unknown, mem: XaaeMemMap): unknown {
   const w = mem.get(addr);
   if (al_truthy(xaireTagHeadP(w, sym("wraw")))) {
     return al_div(nth(1n, w), 256n);
@@ -4742,7 +4645,7 @@ export function xaireHrefTotb(addr: unknown, mem: unknown): unknown {
 }
 
 /** Reads all boxed `val` elements of a tag-5 heap vector href (header kind 104) into a host list. */
-export function xaireHrefVecToList(mem: unknown, addr: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaireHrefVecToList(mem: XaaeMemMap, addr: unknown, i: bigint, n: bigint, acc: XaaeAnyList): XaaeAnyList {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -4751,7 +4654,7 @@ export function xaireHrefVecToList(mem: unknown, addr: unknown, i: unknown, n: u
 }
 
 /** Unboxes an f64 from a host float, integer, or tag-5 kind-216 heap f64 href for `rt_f64_unbox` and `rt_b_f64_*`. */
-export function xaireRtUnboxF64(v: unknown, dgen: unknown, mem: unknown): unknown {
+export function xaireRtUnboxF64(v: unknown, dgen: XaaeGenSet, mem: XaaeMemMap): unknown {
   const [okd, dv] = xaireDeref(v, dgen);
   if ((okd === null)) {
     return [null, dv];
@@ -4772,7 +4675,7 @@ export function xaireRtUnboxF64(v: unknown, dgen: unknown, mem: unknown): unknow
 }
 
 /** Runtime routine fallback for call.rt / tailcall.rt */
-export function xaireCallRt(rname: unknown, vals: unknown, st: unknown): unknown {
+export function xaireCallRt(rname: string, vals: XaaeAnyList, st: XaaeAnyList): unknown {
   const astk = xaireStAstk(st);
   const dgen = xaireStDgen(st);
   const agen = xaireStAgen(st);
@@ -5241,29 +5144,21 @@ export function xaireCallRt(rname: unknown, vals: unknown, st: unknown): unknown
 }
 
 /** Checks that every element in a list is a host number. */
-export function xaireAllNumsP(xs: unknown): unknown {
-  if ((xs === null)) {
-    return true;
-  } else if (numberp(head(xs))) {
-    return xaireAllNumsP(tail(xs));
-  } else {
-    return null;
-  }
+export function xaireAllNumsP(xs: XaaeAnyList): boolean {
+  return xaireListEvery(((x) => {
+  return numberp(x);
+}), xs);
 }
 
 /** Checks that every element in a list is a host string for string concatenation routines. */
-export function xaireAllStrsP(xs: unknown): unknown {
-  if ((xs === null)) {
-    return true;
-  } else if (stringp(head(xs))) {
-    return xaireAllStrsP(tail(xs));
-  } else {
-    return null;
-  }
+export function xaireAllStrsP(xs: XaaeAnyList): boolean {
+  return xaireListEvery(((x) => {
+  return stringp(x);
+}), xs);
 }
 
 /** Dereferences every element of a list against `dead-gens`, trapping immediately on any dead arena object. */
-export function xaireDerefList(xs: unknown, deadGens: unknown, acc: unknown): unknown {
+export function xaireDerefList(xs: XaaeAnyList, deadGens: XaaeGenSet, acc: XaaeAnyList): unknown {
   if ((xs === null)) {
     return [true, reverse(acc)];
   } else {
@@ -5277,7 +5172,7 @@ export function xaireDerefList(xs: unknown, deadGens: unknown, acc: unknown): un
 }
 
 /** Check integer index (raw i64 or val int) and support negative indexing */
-export function xaireResolveIdx(iv: unknown, lenN: unknown, opname: unknown): unknown {
+export function xaireResolveIdx(iv: unknown, lenN: bigint, opname: string): unknown {
   const idx = xaireUnwrapStrictInt(iv);
   if ((idx === null)) {
     return [null, [sym("trap"), "type", (opname + ": index must be integer")]];
@@ -5292,7 +5187,7 @@ export function xaireResolveIdx(iv: unknown, lenN: unknown, opname: unknown): un
 }
 
 /** Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0. */
-export function xaireEvalHNumOp(op: unknown, a: unknown, b: unknown, astk: unknown): unknown {
+export function xaireEvalHNumOp(op: string, a: unknown, b: unknown, astk: XaaeArenaStack): unknown {
   if (((!numberp(a)) || (!numberp(b)))) {
     return [null, [sym("trap"), "type", (op + ": expected integer operands")]];
   } else if (al_equal(op, "h.add")) {
@@ -5324,7 +5219,7 @@ export function xaireEvalHNumOp(op: unknown, a: unknown, b: unknown, astk: unkno
 }
 
 /** Evaluates 61-bit wrapping fixnum arithmetic and bitwise/shift-mod-64 ops (`h.fx.*`), trapping on non-fixnums or div0. */
-export function xaireEvalHFxOp(op: unknown, a: unknown, b: unknown): unknown {
+export function xaireEvalHFxOp(op: string, a: unknown, b: unknown): unknown {
   if (((!al_truthy(xaireFixnumP(a))) || (!al_truthy(xaireFixnumP(b))))) {
     return [null, [sym("trap"), "type", (op + ": expected fixnum operands")]];
   } else if (al_equal(op, "h.fx.add")) {
@@ -5361,7 +5256,7 @@ export function xaireEvalHFxOp(op: unknown, a: unknown, b: unknown): unknown {
 }
 
 /** Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons. */
-export function xaireEvalHCmp(op: unknown, a: unknown, b: unknown, deadGens: unknown, mem: unknown): unknown {
+export function xaireEvalHCmp(op: string, a: unknown, b: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): unknown {
   if (al_equal(op, "h.eq")) {
     const res = ((al_truthy(xaireTagHeadP(a, sym("xaire-href"))) && al_truthy(xaireTagHeadP(b, sym("xaire-href")))) ? (al_bool((nth(1n, a) === nth(1n, b))) && al_bool((nth(2n, a) === nth(2n, b)))) : al_eq(a, b));
     return [true, xaireMkB1(res)];
@@ -5394,7 +5289,7 @@ export function xaireEvalHCmp(op: unknown, a: unknown, b: unknown, deadGens: unk
  * Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
  * edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
  */
-export function xaireEvalLInt2(op: unknown, a: unknown, b: unknown, w: unknown): unknown {
+export function xaireEvalLInt2(op: string, a: unknown, b: unknown, w: bigint): unknown {
   if (al_equal(op, "l.add")) {
     return [true, xaireMkIntTyped((a + b), ((w === 64n) ? "i64" : ("i" + String(w))))];
   } else if (al_equal(op, "l.sub")) {
@@ -5507,7 +5402,7 @@ export function xaireHostTag5Subtag(dv: unknown): unknown {
 }
 
 /** Fast-path `l.load*` over host-represented boxed values (pairs, closures, f64, vecs, strings, maps, headers at -5). */
-export function xaireHostLoadShortcut(op: unknown, mty: unknown, base: unknown, off: unknown, dgen: unknown): unknown {
+export function xaireHostLoadShortcut(op: string, mty: unknown, base: unknown, off: unknown, dgen: XaaeGenSet): unknown {
   if ((!(al_equal(op, "l.load") || al_equal(op, "l.load.imm") || al_equal(op, "l.load.vol")))) {
     return [null, null];
   } else {
@@ -5581,7 +5476,7 @@ export function xaireHostLoadShortcut(op: unknown, mty: unknown, base: unknown, 
 }
 
 /** Fast-path indexed `l.loadx` over host vectors (scale 8, disp 11) and strings (i8, scale 1, disp 14). */
-export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unknown, disp: unknown, mty: unknown, dgen: unknown): unknown {
+export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unknown, disp: unknown, mty: unknown, dgen: XaaeGenSet): unknown {
   const [okd, dv] = xaireDeref(base, dgen);
   if ((okd === null)) {
     return [sym("err"), dv];
@@ -5595,7 +5490,7 @@ export function xaireHostLoadxShortcut(base: unknown, idx: unknown, scale: unkno
 }
 
 /** Evaluates 64-bit overflow- and carry/borrow-flagging ops (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`, `l.add.c`, `l.sub.c`). */
-export function xaireEvalLOvf(op: unknown, a: unknown, b: unknown): unknown {
+export function xaireEvalLOvf(op: string, a: unknown, b: unknown): unknown {
   const sa = xaireI64Wrap(a);
   const sb = xaireI64Wrap(b);
   if (al_equal(op, "l.add.ovf")) {
@@ -5627,7 +5522,7 @@ export function xaireEvalLOvf(op: unknown, a: unknown, b: unknown): unknown {
 }
 
 /** Evaluates signed and unsigned 64-bit AIR-L integer comparisons (`l.eq`..`l.uge`) returning a `b1`. */
-export function xaireEvalLCmp(op: unknown, a: unknown, b: unknown): unknown {
+export function xaireEvalLCmp(op: string, a: unknown, b: unknown): unknown {
   const sa = xaireI64Wrap(a);
   const sb = xaireI64Wrap(b);
   const ua = xaireUwrap(a, 64n);
@@ -5636,7 +5531,7 @@ export function xaireEvalLCmp(op: unknown, a: unknown, b: unknown): unknown {
 }
 
 /** Evaluates AIR-L scalar IEEE-754 f64/f32 arithmetic, sqrt, exact FMA, and float/int conversions with INT64_MIN sentinel. */
-export function xaireEvalLFloat(op: unknown, args: unknown, d0ty: unknown): unknown {
+export function xaireEvalLFloat(op: string, args: XaaeAnyList, d0ty: unknown): unknown {
   const isF32 = al_equal(d0ty, "f32");
   if (al_equal(op, "l.fadd")) {
     if ((xaireListLen(args) < 2n)) {
@@ -5793,7 +5688,7 @@ export function xaireEvalLFloat(op: unknown, args: unknown, d0ty: unknown): unkn
  * SIMD helpers (float lanes stored as raw bits u64/u32)
  * Decodes a raw binary32 or binary64 SIMD lane bit pattern into a host f64.
  */
-export function xaireSimdLaneToF64(ety: unknown, bits: unknown): unknown {
+export function xaireSimdLaneToF64(ety: string, bits: unknown): number {
   if (al_equal(ety, "f32")) {
     return xaireBits32ToF64(bits);
   } else {
@@ -5802,7 +5697,7 @@ export function xaireSimdLaneToF64(ety: unknown, bits: unknown): unknown {
 }
 
 /** Encodes a host f64 into a raw binary32 or binary64 SIMD lane bit pattern. */
-export function xaireSimdF64ToLane(ety: unknown, fv: unknown): unknown {
+export function xaireSimdF64ToLane(ety: string, fv: number): unknown {
   if (al_equal(ety, "f32")) {
     return xaireF64ToBits32(fv);
   } else {
@@ -5811,7 +5706,7 @@ export function xaireSimdF64ToLane(ety: unknown, fv: unknown): unknown {
 }
 
 /** Computes single-lane SIMD addition with binary32/binary64 float rounding or width-masked integer wrap. */
-export function xaireSimdLaneAdd(ety: unknown, a: unknown, b: unknown): unknown {
+export function xaireSimdLaneAdd(ety: string, a: unknown, b: unknown): unknown {
   if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
     const fa = xaireSimdLaneToF64(ety, a);
     const fb = xaireSimdLaneToF64(ety, b);
@@ -5829,7 +5724,7 @@ export function xaireSimdLaneAdd(ety: unknown, a: unknown, b: unknown): unknown 
 }
 
 /** Computes single-lane SIMD multiplication with binary32/binary64 float rounding or width-masked integer wrap. */
-export function xaireSimdLaneMul(ety: unknown, a: unknown, b: unknown): unknown {
+export function xaireSimdLaneMul(ety: string, a: unknown, b: unknown): unknown {
   if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
     const fa = xaireSimdLaneToF64(ety, a);
     const fb = xaireSimdLaneToF64(ety, b);
@@ -5847,7 +5742,7 @@ export function xaireSimdLaneMul(ety: unknown, a: unknown, b: unknown): unknown 
 }
 
 /** Computes single-lane SIMD fused multiply-add using exact single-rounding FMA for floats or wrapped int math. */
-export function xaireSimdLaneFma(ety: unknown, a: unknown, b: unknown, c: unknown): unknown {
+export function xaireSimdLaneFma(ety: string, a: unknown, b: unknown, c: unknown): unknown {
   if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
     const fa = xaireSimdLaneToF64(ety, a);
     const fb = xaireSimdLaneToF64(ety, b);
@@ -5859,7 +5754,7 @@ export function xaireSimdLaneFma(ety: unknown, a: unknown, b: unknown, c: unknow
 }
 
 /** Computes single-lane SIMD equality mask (all-ones bitmask on equal non-NaN lanes, 0 otherwise). */
-export function xaireSimdLaneCmpeq(ety: unknown, a: unknown, b: unknown): unknown {
+export function xaireSimdLaneCmpeq(ety: string, a: unknown, b: unknown): unknown {
   if ((al_equal(ety, "f64") || al_equal(ety, "f32"))) {
     const fa = xaireSimdLaneToF64(ety, a);
     const fb = xaireSimdLaneToF64(ety, b);
@@ -5881,7 +5776,7 @@ export function xaireSimdLaneCmpeq(ety: unknown, a: unknown, b: unknown): unknow
 }
 
 /** Applies a binary lane op (`v.add`, `v.mul`, `v.cmpeq`) pairwise across two SIMD lane lists. */
-export function xaireSimdMap2(op: unknown, ety: unknown, xs: unknown, ys: unknown, acc: unknown): unknown {
+export function xaireSimdMap2(op: string, ety: string, xs: XaaeAnyList, ys: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if (((xs === null) || (ys === null))) {
     return reverse(acc);
   } else {
@@ -5893,7 +5788,7 @@ export function xaireSimdMap2(op: unknown, ety: unknown, xs: unknown, ys: unknow
 }
 
 /** Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`. */
-export function xaireSimdMap3(ety: unknown, xs: unknown, ys: unknown, zs: unknown, acc: unknown): unknown {
+export function xaireSimdMap3(ety: string, xs: XaaeAnyList, ys: XaaeAnyList, zs: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if (((xs === null) || (ys === null) || (zs === null))) {
     return reverse(acc);
   } else {
@@ -5902,7 +5797,7 @@ export function xaireSimdMap3(ety: unknown, xs: unknown, ys: unknown, zs: unknow
 }
 
 /** Builds a lane list of length n filled with a single broadcast scalar value. */
-export function xaireSimdBcastLoop(n: unknown, v: unknown, acc: unknown): unknown {
+export function xaireSimdBcastLoop<A>(n: bigint, v: A, acc: readonly A[]): readonly A[] {
   if ((n <= 0n)) {
     return acc;
   } else {
@@ -5911,7 +5806,7 @@ export function xaireSimdBcastLoop(n: unknown, v: unknown, acc: unknown): unknow
 }
 
 /** Loads n contiguous little-endian SIMD lanes from virtual memory (keeping float lanes as raw bits). */
-export function xaireSimdLoadLoop(mem: unknown, addr: unknown, ety: unknown, eb: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+export function xaireSimdLoadLoop(mem: XaaeMemMap, addr: unknown, ety: string, eb: bigint, i: bigint, n: bigint, acc: XaaeAnyList): XaaeAnyList {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -5921,7 +5816,7 @@ export function xaireSimdLoadLoop(mem: unknown, addr: unknown, ety: unknown, eb:
 }
 
 /** Stores SIMD lane values contiguously into virtual memory in little-endian element order. */
-export function xaireSimdStoreLoop(mem: unknown, addr: unknown, ety: unknown, eb: unknown, elems: unknown, i: unknown): unknown {
+export function xaireSimdStoreLoop(mem: XaaeMemMap, addr: unknown, ety: string, eb: bigint, elems: XaaeAnyList, i: bigint): XaaeMemMap {
   if ((elems === null)) {
     return mem;
   } else {
@@ -5931,7 +5826,7 @@ export function xaireSimdStoreLoop(mem: unknown, addr: unknown, ety: unknown, eb
 }
 
 /** Packs the sign/MSB bit of each SIMD lane into an integer bitmask for `v.movemask`. */
-export function xaireSimdMovemaskLoop(ety: unknown, elems: unknown, bit: unknown, acc: unknown): unknown {
+export function xaireSimdMovemaskLoop(ety: string, elems: XaaeAnyList, bit: unknown, acc: unknown): unknown {
   if ((elems === null)) {
     return acc;
   } else {
@@ -5941,11 +5836,13 @@ export function xaireSimdMovemaskLoop(ety: unknown, elems: unknown, bit: unknown
   }
 }
 
-export function xaireSimdVecMatchesMtyP(v0: unknown, mty: unknown): unknown {
+/** Verifies that a SIMD vector value matches an optional explicit `(vec ETY LANES)` type operand. */
+export function xaireSimdVecMatchesMtyP(v0: XaaeAnyList, mty: unknown): boolean {
   return (al_bool((mty === null)) || (pairp(mty) && (al_eq(head(mty), sym("vec")) && (al_equal(nth(1n, mty), nth(1n, v0)) && al_bool((nth(2n, mty) === xaireListLen(nth(2n, v0))))))));
 }
 
-export function xaireSimdReduceOpOkP(rop: unknown, isFl: unknown): unknown {
+/** Checks whether a horizontal `v.reduce` reduction operator is valid for integer or float lanes. */
+export function xaireSimdReduceOpOkP(rop: string, isFl: boolean): boolean {
   if ((al_equal(rop, "add") || al_equal(rop, "mul") || al_equal(rop, "min") || al_equal(rop, "max"))) {
     return true;
   } else if ((al_equal(rop, "and") || al_equal(rop, "or") || al_equal(rop, "xor"))) {
@@ -5956,7 +5853,7 @@ export function xaireSimdReduceOpOkP(rop: unknown, isFl: unknown): unknown {
 }
 
 /** Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`. */
-export function xaireSimdReduceLoop(rop: unknown, ety: unknown, elems: unknown, acc: unknown): unknown {
+export function xaireSimdReduceLoop(rop: string, ety: string, elems: XaaeAnyList, acc: unknown): unknown {
   if ((elems === null)) {
     return acc;
   } else {
@@ -5983,13 +5880,13 @@ export function xaireSimdReduceLoop(rop: unknown, ety: unknown, elems: unknown, 
 }
 
 /** Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2). */
-export function xaireCpuHasP(feat: unknown): unknown {
+export function xaireCpuHasP(feat: string): boolean {
   const f = stringDowncase(feat);
   return (al_equal(f, "avx2") || (al_equal(f, "fma") || (al_equal(f, "sse2") || (al_equal(f, "sse4.2") || (al_equal(f, "lzcnt") || (al_equal(f, "tzcnt") || (al_equal(f, "popcnt") || (al_equal(f, "bmi1") || al_equal(f, "bmi2")))))))));
 }
 
 /** Separates an optional leading `imm-type` operand from the remaining instruction operands. */
-export function xaireExtractMtyAndRest(args: unknown, defaultTy: unknown): unknown {
+export function xaireExtractMtyAndRest(args: XaaeAnyList, defaultTy: unknown): [unknown, XaaeAnyList] {
   if ((pairp(args) && al_eq(head(head(args)), sym("imm-type")))) {
     return cons(nth(1n, head(args)), tail(args));
   } else {
@@ -5998,7 +5895,7 @@ export function xaireExtractMtyAndRest(args: unknown, defaultTy: unknown): unkno
 }
 
 /** Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints). */
-export function xaireCasEqP(mty: unknown, cur: unknown, expv: unknown): unknown {
+export function xaireCasEqP(mty: unknown, cur: unknown, expv: unknown): boolean {
   if (al_equal(mty, "val")) {
     if ((al_truthy(xaireTagHeadP(cur, sym("xaire-href"))) && al_truthy(xaireTagHeadP(expv, sym("xaire-href"))))) {
       return (al_bool((nth(1n, cur) === nth(1n, expv))) && al_bool((nth(2n, cur) === nth(2n, expv))));
@@ -6024,7 +5921,7 @@ export function xaireCasEqP(mty: unknown, cur: unknown, expv: unknown): unknown 
 }
 
 /** Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops. */
-export function xaireEvalLMem(inst: unknown, st: unknown): unknown {
+export function xaireEvalLMem(inst: XaaeAnyList, st: XaaeAnyList): unknown {
   const op = nth(2n, inst);
   const args = nth(3n, inst);
   const dsts = nth(1n, inst);
@@ -6580,7 +6477,7 @@ export function xaireEvalLMem(inst: unknown, st: unknown): unknown {
 }
 
 /** Initializes payload slots (from offset 8 to limit) of an `l.alloc.fill` allocation with a repeated fill value. */
-export function xaireAllocFillLoop(mem: unknown, base: unknown, off: unknown, limit: unknown, v: unknown): unknown {
+export function xaireAllocFillLoop(mem: XaaeMemMap, base: unknown, off: unknown, limit: unknown, v: unknown): XaaeMemMap {
   if ((off >= limit)) {
     return mem;
   } else {
@@ -6592,7 +6489,7 @@ export function xaireAllocFillLoop(mem: unknown, base: unknown, off: unknown, li
  * Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`,
  * `v.mul`, `v.fma`, `v.cmpeq`, `v.movemask`, and `v.reduce`).
  */
-export function xaireEvalSimd(inst: unknown, st: unknown): unknown {
+export function xaireEvalSimd(inst: XaaeAnyList, st: XaaeAnyList): unknown {
   const op = nth(2n, inst);
   const args = nth(3n, inst);
   const dsts = nth(1n, inst);
@@ -6846,7 +6743,7 @@ export function xaireEvalSimd(inst: unknown, st: unknown): unknown {
 }
 
 /** Tests whether a dereferenced scrutinee matches a parsed `switch` / `h.case` key descriptor. */
-export function xaireMatchSwKeyP(v: unknown, kdesc: unknown): unknown {
+export function xaireMatchSwKeyP(v: unknown, kdesc: XaaeAnyList): boolean {
   const ktag = head(kdesc);
   if (al_eq(ktag, sym("k-int"))) {
     const nv = xaireUnwrapStrictInt(v);
@@ -6865,7 +6762,7 @@ export function xaireMatchSwKeyP(v: unknown, kdesc: unknown): unknown {
 }
 
 /** Scans `switch` / `h.case` arms in order, returning the first matching target block or trailing default `blk-ref`. */
-export function xaireMatchCaseArms(v: unknown, arms: unknown, deadGens: unknown): unknown {
+export function xaireMatchCaseArms(v: unknown, arms: XaaeAnyList, deadGens: XaaeGenSet): unknown {
   if ((arms === null)) {
     return null;
   } else {
@@ -6885,7 +6782,7 @@ export function xaireMatchCaseArms(v: unknown, arms: unknown, deadGens: unknown)
 }
 
 /** Checks a function's attribute list for `var-results`, indicating variable-arity multi-value return padding. */
-export function xaireVarResultsP(attrs: unknown): unknown {
+export function xaireVarResultsP(attrs: XaaeAnyList): boolean {
   if ((attrs === null)) {
     return null;
   } else if (al_equal(xaireIdentStr(head(attrs)), "var-results")) {
@@ -6896,7 +6793,7 @@ export function xaireVarResultsP(attrs: unknown): unknown {
 }
 
 /** Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees). */
-export function xaireCallFillsResultsP(calleeFn: unknown, st: unknown): unknown {
+export function xaireCallFillsResultsP(calleeFn: XaaeAnyList, st: XaaeAnyList): boolean {
   const ins = al_vec_ref(nth(3n, xaireStBlk(st)), xaireStPc(st));
   const op = nth(2n, ins);
   const args = nth(3n, ins);
@@ -6908,7 +6805,7 @@ export function xaireCallFillsResultsP(calleeFn: unknown, st: unknown): unknown 
  * Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
  * on tail calls and trapping if a tail call occurs inside an active catch or arena region.
  */
-export function xaireExecCallClo(calleeFn: unknown, argVals: unknown, cloV: unknown, dsts: unknown, isTail: unknown, st: unknown): unknown {
+export function xaireExecCallClo(calleeFn: XaaeAnyList, argVals: XaaeAnyList, cloV: unknown, dsts: XaaeAnyList, isTail: boolean, st: XaaeAnyList): unknown {
   const cfid = xaireStCfid(st);
   const kstk = xaireStKstk(st);
   const astk = xaireStAstk(st);
@@ -6938,12 +6835,12 @@ export function xaireExecCallClo(calleeFn: unknown, argVals: unknown, cloV: unkn
 }
 
 /** Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`. */
-export function xaireExecCall(calleeFn: unknown, argVals: unknown, dsts: unknown, isTail: unknown, st: unknown): unknown {
+export function xaireExecCall(calleeFn: XaaeAnyList, argVals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeAnyList): unknown {
   return xaireExecCallClo(calleeFn, argVals, null, dsts, isTail, st);
 }
 
 /** Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines. */
-export function xaireFoldRtBinop(rname: unknown, acc: unknown, rest: unknown, st: unknown): unknown {
+export function xaireFoldRtBinop(rname: string, acc: unknown, rest: XaaeAnyList, st: XaaeAnyList): unknown {
   if ((rest === null)) {
     return [true, [acc]];
   } else {
@@ -6957,7 +6854,7 @@ export function xaireFoldRtBinop(rname: unknown, acc: unknown, rest: unknown, st
 }
 
 /** Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`. */
-export function xaireCallBuiltinVals(bname: unknown, vals: unknown, st: unknown): unknown {
+export function xaireCallBuiltinVals(bname: string, vals: XaaeAnyList, st: XaaeAnyList): unknown {
   const dgen = xaireStDgen(st);
   const astk = xaireStAstk(st);
   const mem = xaireStMem(st);
@@ -7096,13 +6993,13 @@ export function xaireCallBuiltinVals(bname: unknown, vals: unknown, st: unknown)
  * AIR SSA identifiers are strings. Symbol keys keep the result-count
  * tables separate from every identifier the parser can introduce.
  */
-export function xaireSaveResultCount(env: unknown, kind: unknown, name: unknown, count: unknown): unknown {
-  const counts = env.get(kind);
-  return mapPut(env, kind, mapPut(((counts === null) ? new Map() : counts), name, count));
+export function xaireSaveResultCount(env: XaaeEnvMap, kind: string, name: string, count: unknown): XaaeEnvMap {
+  const counts = al_map_get_or(env, kind, new Map());
+  return mapPut(env, kind, mapPut(counts, name, count));
 }
 
 /** Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table. */
-export function xaireReadResultCount(env: unknown, kind: unknown, name: unknown): unknown {
+export function xaireReadResultCount(env: XaaeEnvMap, kind: string, name: string): unknown {
   const counts = env.get(kind);
   if ((counts === null)) {
     return null;
@@ -7112,7 +7009,7 @@ export function xaireReadResultCount(env: unknown, kind: unknown, name: unknown)
 }
 
 /** Records the actual returned MV count for multi-destination calls so downstream `catch-result-count` attrs preserve arity. */
-export function xaireSaveCallResultCount(dsts: unknown, rvals: unknown, env: unknown): unknown {
+export function xaireSaveCallResultCount(dsts: XaaeAnyList, rvals: XaaeAnyList, env: XaaeEnvMap): XaaeEnvMap {
   if (((dsts === null) || (tail(dsts) === null))) {
     return env;
   } else {
@@ -7124,7 +7021,7 @@ export function xaireSaveCallResultCount(dsts: unknown, rvals: unknown, env: unk
  * Delivers runtime/builtin return values to the current call's destinations, or directly
  * to the caller frame (popping stale catches) on tail calls.
  */
-export function xaireReturnRvals(rvals: unknown, dsts: unknown, isTail: unknown, st: unknown): unknown {
+export function xaireReturnRvals(rvals: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeAnyList): unknown {
   const fn = xaireStFn(st);
   const blk = xaireStBlk(st);
   const pc = xaireStPc(st);
@@ -7171,7 +7068,7 @@ export function xaireReturnRvals(rvals: unknown, dsts: unknown, isTail: unknown,
  * Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
  * arity) or to `__xa_b_*` builtin routines.
  */
-export function xaireExecCloCall(cloV: unknown, callArgs: unknown, dsts: unknown, isTail: unknown, st: unknown): unknown {
+export function xaireExecCloCall(cloV: unknown, callArgs: XaaeAnyList, dsts: XaaeAnyList, isTail: boolean, st: XaaeAnyList): unknown {
   const [ok, dc] = xaireDeref(cloV, xaireStDgen(st));
   if ((ok === null)) {
     return [null, dc];
@@ -7209,7 +7106,7 @@ export function xaireExecCloCall(cloV: unknown, callArgs: unknown, dsts: unknown
 }
 
 /** Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments. */
-export function xaireFlattenApplyTail(xs: unknown, dgen: unknown, mem: unknown, acc: unknown): unknown {
+export function xaireFlattenApplyTail(xs: unknown, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList): unknown {
   const [ok, dv] = xaireDerefMem(xs, dgen, mem);
   if ((ok === null)) {
     return [null, dv];
@@ -7228,7 +7125,7 @@ export function xaireFlattenApplyTail(xs: unknown, dgen: unknown, mem: unknown, 
 }
 
 /** Collects leading positional arguments and appends the flattened final list argument for `rt_b_apply`. */
-export function xaireFlattenApplyArgs(args: unknown, dgen: unknown, mem: unknown, acc: unknown): unknown {
+export function xaireFlattenApplyArgs(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap, acc: XaaeAnyList): unknown {
   if ((args === null)) {
     return [null, [sym("trap"), "arity", "rt_b_apply expects closure and list"]];
   } else if ((tail(args) === null)) {
@@ -7239,7 +7136,7 @@ export function xaireFlattenApplyArgs(args: unknown, dgen: unknown, mem: unknown
 }
 
 /** Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap. */
-export function xaireExecInst(inst: unknown, st: unknown): unknown {
+export function xaireExecInst(inst: XaaeAnyList, st: XaaeAnyList): unknown {
   const dsts = nth(1n, inst);
   const op = nth(2n, inst);
   const args = nth(3n, inst);
@@ -8759,8 +8656,7 @@ export function xaireExecInst(inst: unknown, st: unknown): unknown {
         } else {
           const asz = (al_div((sz + 15n), 16n) * 16n);
           const tc = xaireStTc(st);
-          const sp0 = tc.get(-2n);
-          const base = (numberp(sp0) ? sp0 : 536870912n);
+          const base = al_map_get_or(tc, -2n, 536870912n);
           const nsp = (base + asz);
           const m1 = xaireZeroMemLoop(mem, base, 0n, asz);
           const ntc = mapPut(tc, -2n, nsp);
@@ -8810,7 +8706,7 @@ export function xaireExecInst(inst: unknown, st: unknown): unknown {
 }
 
 /** Truncates excess multi-value results or pads missing slots with `nil` to match an exact target arity. */
-export function xaireFitMvVals(xs: unknown, n: unknown, acc: unknown): unknown {
+export function xaireFitMvVals(xs: XaaeAnyList, n: bigint, acc: XaaeAnyList): XaaeAnyList {
   if ((n <= 0n)) {
     return reverse(acc);
   } else if ((xs === null)) {
@@ -8821,7 +8717,7 @@ export function xaireFitMvVals(xs: unknown, n: unknown, acc: unknown): unknown {
 }
 
 /** Pops any arenas owned by a returning call frame and marks their generations dead in `dead-gens`. */
-export function xaireDropArenasForFrame(astk: unknown, dgen: unknown, cfid: unknown): unknown {
+export function xaireDropArenasForFrame(astk: XaaeArenaStack, dgen: XaaeGenSet, cfid: bigint): [XaaeArenaStack, XaaeGenSet] {
   if ((pairp(astk) && (tail(head(astk)) === cfid))) {
     return xaireDropArenasForFrame(tail(astk), mapPut(dgen, head(head(astk)), true), cfid);
   } else {
@@ -8830,7 +8726,7 @@ export function xaireDropArenasForFrame(astk: unknown, dgen: unknown, cfid: unkn
 }
 
 /** Resolves a `catch-result-count` attribute (literal count, prior `call`, `handler`, or `join`) for exact MV propagation. */
-export function xaireResultCountAttr(attrs: unknown, args: unknown, env: unknown): unknown {
+export function xaireResultCountAttr(attrs: XaaeAnyList, args: XaaeAnyList, env: XaaeEnvMap): unknown {
   if ((attrs === null)) {
     return null;
   } else {
@@ -8859,7 +8755,7 @@ export function xaireResultCountAttr(attrs: unknown, args: unknown, env: unknown
 }
 
 /** Slices a returned value list down to the dynamic result count when fewer values were produced than static slots. */
-export function xaireTakeResultCount(vals: unknown, count: unknown): unknown {
+export function xaireTakeResultCount(vals: XaaeAnyList, count: unknown): XaaeAnyList {
   const n = xaireListLen(vals);
   if (((count === null) || (count >= n))) {
     return vals;
@@ -8869,7 +8765,7 @@ export function xaireTakeResultCount(vals: unknown, count: unknown): unknown {
 }
 
 /** Reads a `catch-result-handler` attribute on `ret` to forward the dynamic MV count delivered to that catch handler. */
-export function xaireRetResultCount(attrs: unknown, env: unknown): unknown {
+export function xaireRetResultCount(attrs: XaaeAnyList, env: XaaeEnvMap): unknown {
   if ((attrs === null)) {
     return null;
   } else {
@@ -8891,7 +8787,7 @@ export function xaireRetResultCount(attrs: unknown, env: unknown): unknown {
  * Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
  * `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
  */
-export function xaireExecTerm(term: unknown, st: unknown): unknown {
+export function xaireExecTerm(term: XaaeAnyList, st: XaaeAnyList): unknown {
   const op = nth(1n, term);
   const args = nth(2n, term);
   const fn = xaireStFn(st);
@@ -9146,7 +9042,7 @@ export function xaireExecTerm(term: unknown, st: unknown): unknown {
 }
 
 /** Unwinds the call stack down to the frame owning a `h.catch-ret` target handler. */
-export function xaireUnwindCstkTo(cstk: unknown, targetFid: unknown): unknown {
+export function xaireUnwindCstkTo(cstk: XaaeAnyList, targetFid: bigint): XaaeAnyList {
   if ((cstk === null)) {
     return null;
   } else {
@@ -9160,16 +9056,12 @@ export function xaireUnwindCstkTo(cstk: unknown, targetFid: unknown): unknown {
 }
 
 /** Formats a list of runtime values via `xaire-format-val` for multi-value output and trap messages. */
-export function xaireFmtValsList(vals: unknown, acc: unknown): unknown {
-  if ((vals === null)) {
-    return reverse(acc);
-  } else {
-    return xaireFmtValsList(tail(vals), cons(xaireFormatVal(head(vals)), acc));
-  }
+export function xaireFmtValsList(vals: XaaeAnyList, acc: XaaeStrList): XaaeStrList {
+  return xaireListMapLoop(xaireFormatVal, vals, acc);
 }
 
 /** Main trampoline step loop (100% tail-recursive) */
-export function xaireStepLoop(st: unknown): unknown {
+export function xaireStepLoop(st: XaaeAnyList): XaaeAnyList {
   if ((xaireStFuel(st) <= 0n)) {
     return [sym("trap"), "fuel", "fuel limit exhausted"];
   } else {
@@ -9219,7 +9111,7 @@ export function xaireCoerceCliArg(arg: unknown, pty: unknown): unknown {
 }
 
 /** Coerces CLI arguments pairwise against the entry function's parameter list. */
-export function xaireCoerceCliArgs(args: unknown, params: unknown, acc: unknown): unknown {
+export function xaireCoerceCliArgs(args: XaaeAnyList, params: XaaeAnyList, acc: XaaeAnyList): XaaeAnyList {
   if ((args === null)) {
     return reverse(acc);
   } else if ((params === null)) {
@@ -9230,7 +9122,7 @@ export function xaireCoerceCliArgs(args: unknown, params: unknown, acc: unknown)
 }
 
 /** Writes a `raw` data section's byte sequence into virtual memory and yields the updated memory and byte length. */
-export function xaireWriteRawBytesLoop(mem: unknown, addr: unknown, bs: unknown, i: unknown): unknown {
+export function xaireWriteRawBytesLoop(mem: XaaeMemMap, addr: unknown, bs: XaaeIntList, i: bigint): unknown {
   if ((bs === null)) {
     return [mem, i];
   } else {
@@ -9242,7 +9134,7 @@ export function xaireWriteRawBytesLoop(mem: unknown, addr: unknown, bs: unknown,
  * Allocates all `xaire-raw-bytes` module data buffers into virtual memory (8-byte aligned from
  * 0x08000000) and rebinds their data labels to raw pointers.
  */
-export function xaireMaterializeRawDataLoop(keys: unknown, mdata: unknown, mem: unknown, dptr: unknown): unknown {
+export function xaireMaterializeRawDataLoop(keys: XaaeStrList, mdata: XaaeStrMap, mem: XaaeMemMap, dptr: unknown): unknown {
   if ((keys === null)) {
     return [mdata, mem];
   } else {
@@ -9263,11 +9155,11 @@ export function xaireMaterializeRawDataLoop(keys: unknown, mdata: unknown, mem: 
  * Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
  * binds coerced CLI args, and starts the trampoline step loop.
  */
-export function xaireEvalModule(mod: unknown, fnNameOpt: unknown, cliArgs: unknown, fuel: unknown, checkFacts: unknown): unknown {
+export function xaireEvalModule(mod: XaaeAnyList, fnNameOpt: unknown, cliArgs: XaaeAnyList, fuel: unknown, checkFacts: boolean): XaaeAnyList {
   const mdata0 = nth(2n, mod);
   const fmap = nth(3n, mod);
   const forder = nth(4n, mod);
-  const fname = ((!(fnNameOpt === null)) ? fnNameOpt : (fmap.has("xa_main") ? "xa_main" : (fmap.has("main") ? "main" : (pairp(forder) ? head(forder) : "xa_main"))));
+  const fname = ((!(fnNameOpt === null)) ? fnNameOpt : (fmap.has("xa_main") ? "xa_main" : (fmap.has("main") ? "main" : al_list_head_or(forder, "xa_main"))));
   const entryFn = fmap.get(fname);
   if ((entryFn === null)) {
     return [sym("trap"), "user", ("function not found: " + fname)];
@@ -9293,7 +9185,7 @@ export function xaireEvalModule(mod: unknown, fnNameOpt: unknown, cliArgs: unkno
 }
 
 /** Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results. */
-export function xaireRunSrc(src: unknown, fnName: unknown, args: unknown, fuel: unknown, checkFacts: unknown): unknown {
+export function xaireRunSrc(src: unknown, fnName: unknown, args: XaaeAnyList, fuel: unknown, checkFacts: boolean): XaaeAnyList {
   const mr = xaireParseModule(src);
   if (al_truthy(xaireErrP(mr))) {
     return [sym("trap"), "parse", tail(mr)];
@@ -9303,7 +9195,7 @@ export function xaireRunSrc(src: unknown, fnName: unknown, args: unknown, fuel: 
 }
 
 /** Formats a terminal interpreter outcome (`done`, `trap`, or `fact-fail`) into its canonical CLI/test output line. */
-export function xaireResOkStr(res: unknown): unknown {
+export function xaireResOkStr(res: XaaeAnyList): string {
   if (al_eq(head(res), sym("done"))) {
     const vs = tail(res);
     if ((vs === null)) {
@@ -9321,7 +9213,7 @@ export function xaireResOkStr(res: unknown): unknown {
 }
 
 /** Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry. */
-export function xaireStCheck(name: unknown, src: unknown, fn: unknown, args: unknown, fuel: unknown, chk: unknown, expTag: unknown, expVal: unknown, acc: unknown): unknown {
+export function xaireStCheck(name: string, src: string, fn: unknown, args: XaaeAnyList, fuel: unknown, chk: boolean, expTag: string, expVal: string, acc: XaaeAnyList): XaaeAnyList {
   const res = xaireRunSrc(src, fn, args, fuel, chk);
   const tag = head(res);
   const pass = ((!(al_eq(tag, expTag))) ? null : (al_eq(expTag, sym("done")) ? al_equal(xaireResOkStr(res), expVal) : (al_eq(expTag, sym("trap")) ? al_equal(nth(1n, res), expVal) : (al_eq(expTag, sym("fact-fail")) ? true : null))));
@@ -9332,7 +9224,7 @@ export function xaireStCheck(name: unknown, src: unknown, fn: unknown, args: unk
  * Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
  * fact-check, and privileged-op regression suite.
  */
-export function xaireRunAllSelfTests(): unknown {
+export function xaireRunAllSelfTests(): XaaeAnyList {
   const acc = null;
   const m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
   const acc_2 = xaireStCheck("1.airh_sum_list", m1, "xa_main", null, 100000n, true, sym("done"), "100", acc);
@@ -9477,7 +9369,7 @@ export function xaireRunAllSelfTests(): unknown {
 
 /** Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1. */
 /** @caps !io */
-export function xaireReportSelfTests(results: unknown, passCnt: unknown, failCnt: unknown): unknown {
+export function xaireReportSelfTests(results: XaaeAnyList, passCnt: bigint, failCnt: bigint): bigint {
   if ((results === null)) {
     print(("AIR-EVAL SELF-TEST: " + (String(passCnt) + ("/" + (String((passCnt + failCnt)) + " passed")))));
     if ((failCnt === 0n)) {
@@ -9502,7 +9394,7 @@ export function xaireReportSelfTests(results: unknown, passCnt: unknown, failCnt
 
 /** Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0. */
 /** @caps !io */
-export function xairePrintHelp(): unknown {
+export function xairePrintHelp(): bigint {
   print("Usage: xa_air_eval [OPTIONS]");
   print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite");
   print("  --file <path>         Load AIR module from file");
@@ -9517,7 +9409,7 @@ export function xairePrintHelp(): unknown {
 }
 
 /** Constructs the default CLI option map (including the default 10,000,000 fuel limit). */
-export function xaireDefaultCfg(): unknown {
+export function xaireDefaultCfg(): XaaeStrMap {
   const m = new Map();
   const m_2 = mapPut(m, "self-test", null);
   const m_3 = mapPut(m_2, "file", null);
@@ -9535,7 +9427,7 @@ export function xaireDefaultCfg(): unknown {
  * Tail-recursively parses CLI flags (`--self-test`, `--file`, `--eval`, `--call`, `--args`,
  * `--check-facts`, `--fuel`, `--expect-trap`, `--help`).
  */
-export function xaireParseCli(args: unknown, cfg: unknown): unknown {
+export function xaireParseCli(args: XaaeStrList, cfg: XaaeStrMap): XaaeParseRes {
   if ((args === null)) {
     return cons(true, cfg);
   } else {
@@ -9595,7 +9487,7 @@ export function xaireParseCli(args: unknown, cfg: unknown): unknown {
 }
 
 /** Parses the `--args` S-expression string into a proper list of entry arguments, rejecting malformed or dotted lists. */
-export function xaireParseCliArgsStr(s: unknown): unknown {
+export function xaireParseCliArgsStr(s: unknown): XaaeParseRes {
   if ((s === null)) {
     return xaireOk(null);
   } else {
@@ -9623,7 +9515,7 @@ export function xaireParseCliArgsStr(s: unknown): unknown {
 
 /** Prints a CLI usage error to stderr and returns exit code 2. */
 /** @caps !io */
-export function xaireUsageErr(msg: unknown): unknown {
+export function xaireUsageErr(msg: string): bigint {
   printErr(("xa_air_eval: error: " + msg));
   return 2n;
 }
@@ -9633,7 +9525,7 @@ export function xaireUsageErr(msg: unknown): unknown {
  * execution with `--expect-trap` exit-code matching.
  */
 /** @caps (!io !fs-ro) */
-export function xaCliMain(): unknown {
+export function xaCliMain(): bigint {
   const pres = xaireParseCli(tail(sysArgv()), xaireDefaultCfg());
   if ((head(pres) === null)) {
     return xaireUsageErr(tail(pres));

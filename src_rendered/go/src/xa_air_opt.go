@@ -87,6 +87,17 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alDel(m map[any]any, k any) map[any]any {
 	out := make(map[any]any, len(m))
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
@@ -94,9 +105,27 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
+// List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
+type XaAirOptIntList = []int64
+
+// List of SSA variable names used across DCE and fact-propagation passes.
+type XaAirOptStrList = []string
+
+// SSA variable live use-count map (`vname -> refcount`) for backward DCE.
+type XaAirOptUseMap = map[string]int64
+
+// String/SSA-name membership set used by persistent-LCA join intersections.
+type XaAirOptStrSet = map[string]bool
+
+// Basic-block ID membership set used by RPO and CFG reachability traversals.
+type XaAirOptIntSet = map[int64]bool
+
+// String-to-string lookup map alias for optimizer metadata passes.
+type XaAirOptStrMap = map[string]string
+
 // Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 // Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
-func xaAirOptFxWrap(n any) any {
+func xaAirOptFxWrap(n any) int64 {
 	if alTruthy(xaAirLFixnumFits(n)) {
 		return n
 	} else {
@@ -111,7 +140,7 @@ func xaAirOptFxWrap(n any) any {
 }
 
 // Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1.
-func xaAirOptPow2ExpLoop(n any, p any, k any) any {
+func xaAirOptPow2ExpLoop(n any, p any, k int64) int64 {
 	if (k > 60) {
 		return -1
 	} else if (n == p) {
@@ -125,7 +154,7 @@ func xaAirOptPow2ExpLoop(n any, p any, k any) any {
 
 // Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
 // Used by AIR-L strength reduction to lower constant l.mul into l.shl.
-func xaAirOptPow2Exp(n any) any {
+func xaAirOptPow2Exp(n any) int64 {
 	if ((!numberp(n)) || (n < 2)) {
 		return -1
 	} else {
@@ -134,7 +163,7 @@ func xaAirOptPow2Exp(n any) any {
 }
 
 // Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding.
-func xaAirOptPow2Val(k any, acc any) any {
+func xaAirOptPow2Val(k int64, acc any) any {
 	if (k <= 0) {
 		return acc
 	} else {
@@ -144,7 +173,7 @@ func xaAirOptPow2Val(k any, acc any) any {
 
 // Unsigned 64-bit less-than comparison on signed two's-complement integers.
 // Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
-func xaAirOptU64Lt(a any, b any) any {
+func xaAirOptU64Lt(a any, b any) bool {
 	if ((a >= 0) && (b < 0)) {
 		return true
 	} else if ((a < 0) && (b >= 0)) {
@@ -155,7 +184,7 @@ func xaAirOptU64Lt(a any, b any) any {
 }
 
 // Structural (equal) membership check over a list for fact deduplication and CFG queries.
-func xaAirOptListHasEqP(xs any, item any) any {
+func xaAirOptListHasEqP(xs []any, item any) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(alHead(xs), item) {
@@ -166,7 +195,7 @@ func xaAirOptListHasEqP(xs any, item any) any {
 }
 
 // Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged.
-func xaAirOptFactsAdd(facts any, f any) any {
+func xaAirOptFactsAdd(facts []any, f any) []any {
 	if (f == nil) {
 		return facts
 	} else if alTruthy(xaAirOptListHasEqP(facts, f)) {
@@ -177,7 +206,7 @@ func xaAirOptFactsAdd(facts any, f any) any {
 }
 
 // Unions two fact lists into a single deduplicated fact list.
-func xaAirOptFactsMerge(base any, extra any) any {
+func xaAirOptFactsMerge(base []any, extra []any) []any {
 	if (extra == nil) {
 		return base
 	} else {
@@ -186,7 +215,7 @@ func xaAirOptFactsMerge(base any, extra any) any {
 }
 
 // Tail-recursive filter removing attribute or fact entries matching a key (bare or pair).
-func xaAirOptAttrsDelLoop(attrs any, key any, acc any) any {
+func xaAirOptAttrsDelLoop(attrs []any, key string, acc []any) []any {
 	if (attrs == nil) {
 		return reverse(acc)
 	} else {
@@ -200,29 +229,29 @@ func xaAirOptAttrsDelLoop(attrs any, key any, acc any) any {
 }
 
 // Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding.
-func xaAirOptAttrsSet(attrs any, key any, val any) any {
+func xaAirOptAttrsSet(attrs []any, key string, val any) []any {
 	return alCons([]any{key, val}, xaAirOptAttrsDelLoop(attrs, key, nil))
 }
 
 // Deletes all entries matching a key from an instruction or block attribute list.
-func xaAirOptAttrsDel(attrs any, key any) any {
+func xaAirOptAttrsDel(attrs []any, key string) []any {
 	return xaAirOptAttrsDelLoop(attrs, key, nil)
 }
 
 // Persistent-LCA fact-map: (vec hamt log depth)
 // log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
 // Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
-func xaAirOptFmapEmpty() any {
+func xaAirOptFmapEmpty() []any {
 	return []any{map[any]any{}, nil, 0}
 }
 
 // Looks up the proven fact list recorded for an SSA value name in a fact-map.
-func xaAirOptFmapGet(fm any, vn any) any {
+func xaAirOptFmapGet(fm []any, vn string) []any {
 	return xaSbGetVal(vn, alVecRef(fm, 0))
 }
 
 // Stores a non-empty fact list in a fact-map while maintaining deterministic key order.
-func xaAirOptFmapPut(fm any, vn any, flist any) any {
+func xaAirOptFmapPut(fm []any, vn string, flist []any) []any {
 	if (flist == nil) {
 		return fm
 	} else {
@@ -233,7 +262,8 @@ func xaAirOptFmapPut(fm any, vn any, flist any) any {
 	}
 }
 
-func xaAirOptFmapPutOnce(fm any, vn any, flist any) any {
+// Records a non-empty fact list for an SSA value only if no entry already exists.
+func xaAirOptFmapPutOnce(fm []any, vn string, flist []any) []any {
 	if ((flist == nil) || alTruthy(xaSbHasP(vn, alVecRef(fm, 0)))) {
 		return fm
 	} else {
@@ -242,7 +272,7 @@ func xaAirOptFmapPutOnce(fm any, vn any, flist any) any {
 }
 
 // Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates.
-func xaAirOptFmapAdd(fm any, vn any, f any) any {
+func xaAirOptFmapAdd(fm []any, vn any, f any) []any {
 	if ((vn == nil) || (f == nil)) {
 		return fm
 	} else {
@@ -257,7 +287,7 @@ func xaAirOptFmapAdd(fm any, vn any, f any) any {
 }
 
 // Merges every fact from a list into an SSA value's entry in a fact-map.
-func xaAirOptFmapAddList(fm any, vn any, flist any) any {
+func xaAirOptFmapAddList(fm []any, vn any, flist []any) []any {
 	if (flist == nil) {
 		return fm
 	} else {
@@ -266,7 +296,7 @@ func xaAirOptFmapAddList(fm any, vn any, flist any) any {
 }
 
 // Computes the set intersection of two fact lists for conservative CFG join-point merging.
-func xaAirOptFactsInterLoop(fl1 any, fl2 any, acc any) any {
+func xaAirOptFactsInterLoop(fl1 []any, fl2 []any, acc []any) []any {
 	if (fl1 == nil) {
 		return reverse(acc)
 	} else {
@@ -280,7 +310,7 @@ func xaAirOptFactsInterLoop(fl1 any, fl2 any, acc any) any {
 }
 
 // Walks keys in deterministic order to intersect fact lists common to both predecessor maps.
-func xaAirOptFmapInterLoop(keys any, m1 any, m2 any, acc any) any {
+func xaAirOptFmapInterLoop(keys XaAirOptStrList, m1 map[any]any, m2 map[any]any, acc []any) []any {
 	if (keys == nil) {
 		return acc
 	} else {
@@ -297,7 +327,7 @@ func xaAirOptFmapInterLoop(keys any, m1 any, m2 any, acc any) any {
 }
 
 // Walk two persistent update logs down to their lowest common ancestor (bounded step cap).
-func xaAirOptLcaWalk(l1 any, d1 any, l2 any, d2 any, k1s any, k2m any, steps any) any {
+func xaAirOptLcaWalk(l1 any, d1 int64, l2 any, d2 int64, k1s XaAirOptStrList, k2m XaAirOptStrSet, steps int64) []any {
 	if alEq(l1, l2) {
 		return []any{true, l1, d1, k1s, k2m}
 	} else if (steps >= 512) {
@@ -305,21 +335,22 @@ func xaAirOptLcaWalk(l1 any, d1 any, l2 any, d2 any, k1s any, k2m any, steps any
 	} else if (d1 > d2) {
 		return xaAirOptLcaWalk(alVecRef(l1, 2), alWrap((d1 - 1)), l2, d2, alCons(alVecRef(l1, 0), k1s), k2m, alWrap((steps + 1)))
 	} else if (d2 > d1) {
-		return xaAirOptLcaWalk(l1, d1, alVecRef(l2, 2), alWrap((d2 - 1)), k1s, xaSbPut(alVecRef(l2, 0), true, k2m), alWrap((steps + 1)))
+		return xaAirOptLcaWalk(l1, d1, alVecRef(l2, 2), alWrap((d2 - 1)), k1s, alPut(k2m, alVecRef(l2, 0), true), alWrap((steps + 1)))
 	} else {
-		return xaAirOptLcaWalk(alVecRef(l1, 2), alWrap((d1 - 1)), alVecRef(l2, 2), alWrap((d2 - 1)), alCons(alVecRef(l1, 0), k1s), xaSbPut(alVecRef(l2, 0), true, k2m), alWrap((steps + 1)))
+		return xaAirOptLcaWalk(alVecRef(l1, 2), alWrap((d1 - 1)), alVecRef(l2, 2), alWrap((d2 - 1)), alCons(alVecRef(l1, 0), k1s), alPut(k2m, alVecRef(l2, 0), true), alWrap((steps + 1)))
 	}
 }
 
-func xaAirOptFmapInterDelta(k1s any, k2m any, seen any, m1 any, m2 any, acc any) any {
+// Intersects only the delta keys modified since the LCA of two persistent fact-maps.
+func xaAirOptFmapInterDelta(k1s XaAirOptStrList, k2m XaAirOptStrSet, seen XaAirOptStrSet, m1 map[any]any, m2 map[any]any, acc []any) []any {
 	if (k1s == nil) {
 		return acc
 	} else {
 		vn := alHead(k1s)
-		if ((!(alTruthy(xaSbHasP(vn, k2m)))) || alTruthy(xaSbHasP(vn, seen))) {
+		if ((!(alHas(k2m, vn))) || alHas(seen, vn)) {
 			return xaAirOptFmapInterDelta(alTail(k1s), k2m, seen, m1, m2, acc)
 		} else {
-			nseen := xaSbPut(vn, true, seen)
+			nseen := alPut(seen, vn, true)
 			fl1 := xaSbGetVal(vn, m1)
 			fl2 := xaSbGetVal(vn, m2)
 			if ((fl1 == nil) || (fl2 == nil)) {
@@ -338,12 +369,12 @@ func xaAirOptFmapInterDelta(k1s any, k2m any, seen any, m1 any, m2 any, acc any)
 }
 
 // Fallback cap only when two maps share no common ancestor within 512 log steps.
-func xaAirOptJoinLimit() any {
+func xaAirOptJoinLimit() int64 {
 	return 1536
 }
 
 // Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit.
-func xaAirOptFmapInter(fm1 any, fm2 any) any {
+func xaAirOptFmapInter(fm1 []any, fm2 []any) []any {
 	if alEq(fm1, fm2) {
 		return fm1
 	} else {
@@ -386,19 +417,22 @@ func xaAirOptFmapInter(fm1 any, fm2 any) any {
 }
 
 // Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata)
-func xaAirOptPmapEmpty() any {
+func xaAirOptPmapEmpty() []any {
 	return []any{map[any]any{}, nil, 0}
 }
 
-func xaAirOptPmapGet(pm any, k any) any {
+// Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`.
+func xaAirOptPmapGet(pm []any, k string) any {
 	return xaSbGet(k, alVecRef(pm, 0))
 }
 
-func xaAirOptPmapHasP(pm any, k any) any {
+// Tests whether a key is bound in a persistent-LCA scalar map.
+func xaAirOptPmapHasP(pm []any, k string) bool {
 	return xaSbHasP(k, alVecRef(pm, 0))
 }
 
-func xaAirOptPmapPut(pm any, k any, v any) any {
+// Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
+func xaAirOptPmapPut(pm []any, k string, v any) []any {
 	m := alVecRef(pm, 0)
 	if alTruthy(xaSbHasP(k, m)) {
 		return pm
@@ -409,15 +443,16 @@ func xaAirOptPmapPut(pm any, k any, v any) any {
 	}
 }
 
-func xaAirOptPmapInterDelta(k1s any, k2m any, seen any, m1 any, m2 any, acc any) any {
+// Intersects delta keys modified since the LCA of two persistent scalar maps.
+func xaAirOptPmapInterDelta(k1s XaAirOptStrList, k2m XaAirOptStrSet, seen XaAirOptStrSet, m1 map[any]any, m2 map[any]any, acc []any) []any {
 	if (k1s == nil) {
 		return acc
 	} else {
 		k := alHead(k1s)
-		if ((!(alTruthy(xaSbHasP(k, k2m)))) || alTruthy(xaSbHasP(k, seen))) {
+		if ((!(alHas(k2m, k))) || alHas(seen, k)) {
 			return xaAirOptPmapInterDelta(alTail(k1s), k2m, seen, m1, m2, acc)
 		} else {
-			nseen := xaSbPut(k, true, seen)
+			nseen := alPut(seen, k, true)
 			h1 := xaSbGet(k, m1)
 			h2 := xaSbGet(k, m2)
 			if ((!(h1 == nil)) && (!(h2 == nil)) && alEqual(alTail(h1), alTail(h2))) {
@@ -429,7 +464,8 @@ func xaAirOptPmapInterDelta(k1s any, k2m any, seen any, m1 any, m2 any, acc any)
 	}
 }
 
-func xaAirOptPmapInterKeys(keys any, m1 any, m2 any, acc any) any {
+// Intersects two scalar maps over an explicit key list when LCA fallback triggers.
+func xaAirOptPmapInterKeys(keys XaAirOptStrList, m1 map[any]any, m2 map[any]any, acc []any) []any {
 	if (keys == nil) {
 		return acc
 	} else {
@@ -444,7 +480,8 @@ func xaAirOptPmapInterKeys(keys any, m1 any, m2 any, acc any) any {
 	}
 }
 
-func xaAirOptPmapInter(pm1 any, pm2 any) any {
+// Intersects two persistent-LCA scalar maps at a CFG join point.
+func xaAirOptPmapInter(pm1 []any, pm2 []any) []any {
 	if alEq(pm1, pm2) {
 		return pm1
 	} else {
@@ -781,7 +818,7 @@ func xaAirOptPruneUnreachable(fn any) any {
 // Effect-safe DCE (shared between H and L)
 // Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
 // (conservatively returning all effect bits 511 for unrecognized opcodes).
-func xaAirOptInstEffMask(inst any) any {
+func xaAirOptInstEffMask(inst []any) int64 {
 	op := xaAirInstOp(inst)
 	info := xaAirOpInfo(op)
 	if (info == nil) {
@@ -794,13 +831,13 @@ func xaAirOptInstEffMask(inst any) any {
 }
 
 // Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
-func xaAirOptProtectedOpP(opstr any) any {
+func xaAirOptProtectedOpP(opstr string) bool {
 	return (alEqual(opstr, "l.tag") || alEqual(opstr, "h.catch.enter") || alEqual(opstr, "h.catch.exit") || alEqual(opstr, "h.arena.enter") || alEqual(opstr, "h.arena.exit") || alEqual(opstr, "h.fuel"))
 }
 
 // Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
 // effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
-func xaAirOptDceDroppableP(inst any, usesM any) any {
+func xaAirOptDceDroppableP(inst []any, usesM XaAirOptUseMap) bool {
 	dsts := xaAirInstDsts(inst)
 	if (dsts == nil) {
 		return nil
@@ -819,10 +856,10 @@ func xaAirOptDceDroppableP(inst any, usesM any) any {
 }
 
 // Verifies that none of an instruction's destination SSA names appear in the live use-count map.
-func xaAirOptAllDstsUnusedP(dsts any, usesM any) any {
+func xaAirOptAllDstsUnusedP(dsts []any, usesM XaAirOptUseMap) bool {
 	if (dsts == nil) {
 		return true
-	} else if alTruthy(xaSbHasP(xaAirVDstName(alHead(dsts)), usesM)) {
+	} else if alHas(usesM, xaAirVDstName(alHead(dsts))) {
 		return nil
 	} else {
 		return xaAirOptAllDstsUnusedP(alTail(dsts), usesM)
@@ -830,35 +867,35 @@ func xaAirOptAllDstsUnusedP(dsts any, usesM any) any {
 }
 
 // Increments use counts in the live use-count map for each SSA variable referenced by an op.
-func xaAirOptIncVarsUses(vars any, usesM any) any {
+func xaAirOptIncVarsUses(vars XaAirOptStrList, usesM XaAirOptUseMap) XaAirOptUseMap {
 	if (vars == nil) {
 		return usesM
 	} else {
 		v := alHead(vars)
-		c0 := xaSbGetVal(v, usesM)
+		c0 := alGet(usesM, v)
 		c := func() any { if (c0 == nil) { return 1 }; return alWrap((c0 + 1)) }()
-		return xaAirOptIncVarsUses(alTail(vars), xaSbPut(v, c, usesM))
+		return xaAirOptIncVarsUses(alTail(vars), alPut(usesM, v, c))
 	}
 }
 
 // Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
 // so newly dead upstream definitions are exposed within the same backward sweep.
-func xaAirOptDecVarsUses(vars any, usesM any) any {
+func xaAirOptDecVarsUses(vars XaAirOptStrList, usesM XaAirOptUseMap) XaAirOptUseMap {
 	if (vars == nil) {
 		return usesM
 	} else {
 		v := alHead(vars)
-		c := xaSbGetVal(v, usesM)
+		c := alGet(usesM, v)
 		if (c == nil) {
 			return xaAirOptDecVarsUses(alTail(vars), usesM)
 		} else {
-			return xaAirOptDecVarsUses(alTail(vars), func() any { if (c <= 1) { return alDel(usesM, v) }; return xaSbPut(v, alWrap((c - 1)), usesM) }())
+			return xaAirOptDecVarsUses(alTail(vars), func() any { if (c <= 1) { return alDel(usesM, v) }; return alPut(usesM, v, alWrap((c - 1))) }())
 		}
 	}
 }
 
 // Accumulates SSA variable use counts across all instructions in a basic block.
-func xaAirOptCountUsesInsts(insts any, i any, n any, usesM any) any {
+func xaAirOptCountUsesInsts(insts []any, i int64, n int64, usesM XaAirOptUseMap) XaAirOptUseMap {
 	if (i >= n) {
 		return usesM
 	} else {
@@ -868,7 +905,7 @@ func xaAirOptCountUsesInsts(insts any, i any, n any, usesM any) any {
 }
 
 // Computes whole-function SSA variable use counts across all instructions and terminators.
-func xaAirOptCountUsesBlks(blocks any, b any, nb any, usesM any) any {
+func xaAirOptCountUsesBlks(blocks []any, b int64, nb int64, usesM XaAirOptUseMap) XaAirOptUseMap {
 	if (b >= nb) {
 		return usesM
 	} else {
@@ -882,7 +919,7 @@ func xaAirOptCountUsesBlks(blocks any, b any, nb any, usesM any) any {
 }
 
 // Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
-func xaAirOptDceFilterRev(insts any, i any, usesM any, acc any, changed any) any {
+func xaAirOptDceFilterRev(insts []any, i int64, usesM XaAirOptUseMap, acc []any, changed bool) []any {
 	if (i < 0) {
 		return []any{xaAirListToVec(acc), usesM, changed}
 	} else {
@@ -896,7 +933,7 @@ func xaAirOptDceFilterRev(insts any, i any, usesM any, acc any, changed any) any
 }
 
 // Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
-func xaAirOptDceRevRpoBlks(revRpo any, blocks any, usesM any, blksM any, changed any) any {
+func xaAirOptDceRevRpoBlks(revRpo XaAirOptIntList, blocks []any, usesM XaAirOptUseMap, blksM map[any]any, changed bool) []any {
 	if (revRpo == nil) {
 		return []any{blksM, usesM, changed}
 	} else {
@@ -911,14 +948,14 @@ func xaAirOptDceRevRpoBlks(revRpo any, blocks any, usesM any, blksM any, changed
 			ninsts := nth(0, fr)
 			uses1 := nth(1, fr)
 			bchg := nth(2, fr)
-			nblksM := func() any { if (bchg == nil) { return blksM }; return xaSbPut(b, xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, xaAirBlkTerm(blk), xaAirBlkAttrs(blk)), blksM) }()
+			nblksM := func() any { if (bchg == nil) { return blksM }; return alPut(blksM, b, xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ninsts, xaAirBlkTerm(blk), xaAirBlkAttrs(blk))) }()
 			return xaAirOptDceRevRpoBlks(alTail(revRpo), blocks, uses1, nblksM, alOr(changed, func() any { return bchg }))
 		}
 	}
 }
 
 // Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly.
-func xaAirOptDceRevIdxBlks(blocks any, b any, usesM any, acc any, changed any) any {
+func xaAirOptDceRevIdxBlks(blocks []any, b int64, usesM XaAirOptUseMap, acc []any, changed bool) AlPair {
 	if (b < 0) {
 		return alCons(xaAirListToVec(acc), changed)
 	} else {
@@ -939,7 +976,7 @@ func xaAirOptDceRevIdxBlks(blocks any, b any, usesM any, acc any, changed any) a
 }
 
 // Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point.
-func xaAirOptDceLoopSt(blocks any, remIters any, anyChanged any) any {
+func xaAirOptDceLoopSt(blocks []any, remIters int64, anyChanged bool) AlPair {
 	if (remIters <= 0) {
 		return alCons(blocks, anyChanged)
 	} else {
@@ -955,7 +992,7 @@ func xaAirOptDceLoopSt(blocks any, remIters any, anyChanged any) any {
 }
 
 // Runs bounded reverse-index DCE and returns only the resulting block vector.
-func xaAirOptDceLoop(blocks any, remIters any) any {
+func xaAirOptDceLoop(blocks []any, remIters int64) []any {
 	return alHead(xaAirOptDceLoopSt(blocks, remIters, nil))
 }
 
@@ -1911,7 +1948,15 @@ func xaAirOptHLhScanRpo(rpo any, blocks any, predsM any, inEdgesM any, rpoNum an
 		fm1 := func() any { if (!(pfm == nil)) { return pfm }; return xaSbGetVal(dom, exitM) }()
 		fm0 := func() any { if (fm1 == nil) { return xaAirOptFmapEmpty() }; return fm1 }()
 		lpm := xaSbGetVal(b, lhPfacts)
-		epf := func() any { if (!(lpm == nil)) { return lpm }; return func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }() }()
+		epf := func() any {
+	if (!(lpm == nil)) {
+		return lpm
+	} else if (bparams == nil) {
+		return map[any]any{}
+	} else {
+		return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil)
+	}
+}()
 		fm2 := func() any { if (bparams == nil) { return fm0 }; return xaAirOptHApplyEdgePfacts(bparams, epf, fm0) }()
 		if (bparams == nil) {
 			return fm2

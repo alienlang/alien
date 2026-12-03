@@ -1,12 +1,49 @@
-// [Alien pure view (rust) | 675 fns, 0 structs | 120 effectful]
+// [Alien pure view (rust) | 735 fns, 0 structs | 123 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
+pub type XaeStrList = Vec<String>;
+
+/// List of symbols (builtin names, parameter lists, symbol key lists).
+pub type XaeSymList = Vec<Symbol>;
+
+/// Set of string keys (type params, alias DFS sets, module export/def sets, lexical shadow sets).
+pub type XaeStrSet = HashMap<String, bool>;
+
+/// String-to-string lookup table (module privacy maps).
+pub type XaeStrMap = HashMap<String, String>;
+
+/// String-to-integer lookup table (module type-arity maps, macro gensym ownership maps).
+pub type XaeStrIntMap = HashMap<String, i64>;
+
+/// Symbol-keyed table holding arbitrary evaluator values (global bindings, struct/type registry).
+pub type XaeSymMap = HashMap<Symbol, Val>;
+
+/// Pair of strings (module prefix and local name).
+pub type XaeStrPair = (String, String);
+
+/// Lexical environment association list mapping bound symbols to runtime values.
+pub type XaeLenv = Vec<(Symbol, Val)>;
+
+/// Token stream or iterative formatter work stack of tagged items (tag-code . payload).
+pub type XaeTaggedList = Vec<(i64, Val)>;
+
+/// Interpreted callable (closure, builtin, or future) represented as a 0-arg descriptor thunk.
+pub type XaeCallable = Box<dyn Fn() -> Vec<Val>>;
+
+/// Result pair from high-level try helpers: (ok-bool . value-or-error-msg).
+pub type XaeTryRes = (bool, Val);
+
+/// Polymorphic predicate function type used by higher-order list helpers.
+pub type XaePred<A> = Box<dyn Fn(A) -> bool>;
 
 /// Unforgeable marker tagging normal return values inside catch-return envelopes.
 pub fn xae_ok_sentinel() -> Val {
@@ -39,13 +76,13 @@ pub fn xae_crash_tag() -> Val {
 }
 
 /// Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
-pub fn xae_raise(msg: Val) -> Val {
+pub fn xae_raise(msg: String) -> Val {
     return cons(xae_err_sentinel, msg);
 }
 
 /// Errors the compiled runtime reports WITHOUT a trailing newline (user (error ...) and parse-lisp errors): xa-try must return
 /// exactly the same string as compiled code, so these are carried as #(nonl msg) and unwrapped at the boundaries.
-pub fn xae_raise_nonl(msg: Val) -> Val {
+pub fn xae_raise_nonl(msg: String) -> Val {
     return cons(xae_err_sentinel, vec![sym("nonl"), msg]);
 }
 
@@ -59,19 +96,14 @@ pub fn xae_err_text(m: Val) -> Val {
 }
 
 /// Recognizes packed multi-value envelopes produced by (values ...) with 2+ results.
-pub fn xae_mvp(v: Val) -> Val {
+pub fn xae_mvp(v: Val) -> bool {
     (pairp(v) && al_eq(head(v), xae_mv_sentinel))
 }
 
 /// Truncates a multi-value envelope to its primary (first) value for single-value contexts.
 pub fn xae_single(v: Val) -> Val {
     if al_truthy(xae_mvp(v)) {
-        let vs = tail(v);
-        if pairp(vs) {
-            head(vs)
-        } else {
-            None
-        }
+        al_list_head_or(tail(v), None)
     } else {
         v
     }
@@ -100,7 +132,7 @@ pub fn xae_to_fix61(n: Val) -> Val {
 /// returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 /// all behave with 100% exact parity without tag collisions or escaping effects.
 /// Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
-pub fn xae_make_clo_cd(params: Val, body: Val, lenv: Val, genv: Val, name: Val, reqs: Val, ens: Val, decs: Val) -> Val {
+pub fn xae_make_clo_cd(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val) -> XaeCallable {
     let desc = vec![sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs];
     (|| {
     desc
@@ -108,7 +140,7 @@ pub fn xae_make_clo_cd(params: Val, body: Val, lenv: Val, genv: Val, name: Val, 
 }
 
 /// Builds an interpreted closure carrying contracts plus parameter/return runtime type guards.
-pub fn xae_make_clo_t(params: Val, body: Val, lenv: Val, genv: Val, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val) -> Val {
+pub fn xae_make_clo_t(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val) -> XaeCallable {
     let desc = vec![sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt];
     (|| {
     desc
@@ -116,17 +148,17 @@ pub fn xae_make_clo_t(params: Val, body: Val, lenv: Val, genv: Val, name: Val, r
 }
 
 /// Builds an interpreted closure with requires/ensures contracts and no decreases or type guards.
-pub fn xae_make_clo_c(params: Val, body: Val, lenv: Val, genv: Val, name: Val, reqs: Val, ens: Val) -> Val {
+pub fn xae_make_clo_c(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val, reqs: Val, ens: Val) -> XaeCallable {
     xae_make_clo_cd(params, body, lenv, genv, name, reqs, ens, None)
 }
 
 /// Builds a plain interpreted closure with no contracts or runtime type annotations.
-pub fn xae_make_clo(params: Val, body: Val, lenv: Val, genv: Val, name: Val) -> Val {
+pub fn xae_make_clo(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, name: Val) -> XaeCallable {
     xae_make_clo_c(params, body, lenv, genv, name, None, None)
 }
 
 /// Wraps a builtin name in a zero-arg descriptor closure for uniform functionp/eq parity.
-pub fn xae_make_builtin(bname: Val) -> Val {
+pub fn xae_make_builtin(bname: Symbol) -> XaeCallable {
     let desc = vec![sym("xae-builtin"), bname];
     (|| {
     desc
@@ -134,7 +166,7 @@ pub fn xae_make_builtin(bname: Val) -> Val {
 }
 
 /// Wraps a thunk closure and memoization id in a future descriptor closure.
-pub fn xae_make_future_id(fid: Val, val: Val) -> Val {
+pub fn xae_make_future_id(fid: i64, val: Val) -> XaeCallable {
     let desc = vec![xae_future_sentinel, val, fid];
     (|| {
     desc
@@ -142,141 +174,161 @@ pub fn xae_make_future_id(fid: Val, val: Val) -> Val {
 }
 
 /// Wraps a restored or uncached thunk in a future descriptor closure with id -1.
-pub fn xae_make_future(val: Val) -> Val {
+pub fn xae_make_future(val: Val) -> XaeCallable {
     xae_make_future_id(-1, val)
 }
 
 /// Recognizes interpreted future objects without misclassifying ordinary closures.
-pub fn xae_futurep(v: Val) -> Val {
+pub fn xae_futurep(v: Val) -> bool {
     (if al_truthy(functionp(v)) { {
     let desc = v();
     (vecp(desc) && ((desc.len() >= 2) && al_eq(al_at(desc, 0), xae_future_sentinel)))
 } } else { None })
 }
 
-/// genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache)
+/// genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache barrier try-depth nest-try)
 /// Reads the global symbol-to-value binding map from evaluator state.
-pub fn xae_genv_bindings(genv: Val) -> Val {
+pub fn xae_genv_bindings(genv: Vec<Val>) -> XaeSymMap {
     al_at(genv, 0)
 }
 
 /// Reads the local distributed-actor node descriptor from evaluator state.
-pub fn xae_genv_node(genv: Val) -> Val {
+pub fn xae_genv_node(genv: Vec<Val>) -> Val {
     al_at(genv, 1)
 }
 
 /// Reads the map of connected remote actor peer nodes from evaluator state.
-pub fn xae_genv_peers(genv: Val) -> Val {
+pub fn xae_genv_peers(genv: Vec<Val>) -> HashMap<Val, Val> {
     al_at(genv, 2)
 }
 
 /// Reads the set of child actor pids that reported internal crash tags.
-pub fn xae_genv_crashed(genv: Val) -> Val {
+pub fn xae_genv_crashed(genv: Vec<Val>) -> HashMap<Val, Val> {
     al_at(genv, 3)
 }
 
 /// Returns whether this evaluator instance runs inside a spawned child actor thread.
-pub fn xae_genv_is_child(genv: Val) -> Val {
+pub fn xae_genv_is_child(genv: Vec<Val>) -> bool {
     al_at(genv, 4)
 }
 
 /// Reads the struct/ADT descriptor and type-declaration registry from evaluator state.
-pub fn xae_genv_structs(genv: Val) -> Val {
+pub fn xae_genv_structs(genv: Vec<Val>) -> XaeSymMap {
     al_at(genv, 5)
 }
 
 /// Reads the selective-receive mailbox stash of unmatched actor messages.
-pub fn xae_genv_stash(genv: Val) -> Val {
+pub fn xae_genv_stash(genv: Vec<Val>) -> Vec<Val> {
     al_at(genv, 6)
 }
 
 /// Reads the unique environment identity used to detect cross-environment closure calls.
-pub fn xae_genv_id(genv: Val) -> Val {
+pub fn xae_genv_id(genv: Vec<Val>) -> Val {
     al_at(genv, 7)
 }
 
 /// Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
-pub fn xae_genv_depth(genv: Val) -> Val {
+pub fn xae_genv_depth(genv: Vec<Val>) -> i64 {
     al_at(genv, 8)
 }
 
 /// Reads whether --check-contracts runtime contract checking is enabled.
-pub fn xae_genv_ctr(genv: Val) -> Val {
+pub fn xae_genv_ctr(genv: Vec<Val>) -> bool {
     al_at(genv, 9)
 }
 
 /// Reads the (depth . pending-return-types) frame used for O(1)-stack typed tail calls.
-pub fn xae_genv_chk(genv: Val) -> Val {
+pub fn xae_genv_chk(genv: Vec<Val>) -> Val {
     al_at(genv, 10)
 }
 
 /// Reads the (next-id . results-map) future memoization cache from evaluator state.
-pub fn xae_genv_fcache(genv: Val) -> Val {
+pub fn xae_genv_fcache(genv: Vec<Val>) -> Val {
     al_at(genv, 11)
 }
 
 /// 12: task barrier flag (t while evaluating a pmap/pmap-vec/pfold/force/par-let task body outside any catch-return of that body)
-pub fn xae_genv_barrier(genv: Val) -> Val {
+pub fn xae_genv_barrier(genv: Vec<Val>) -> bool {
     al_at(genv, 12)
 }
 
+/// Reads the current xa-try nesting depth from evaluator state (0 outside xa-try).
+pub fn xae_genv_try_depth(genv: Vec<Val>) -> i64 {
+    al_at(genv, 13)
+}
+
+/// Reads the cached native xa-try nestability probe result (0 unchecked, 1 nestable, -1 not nestable).
+pub fn xae_genv_nest_try(genv: Vec<Val>) -> i64 {
+    al_at(genv, 14)
+}
+
 /// Returns updated evaluator state with a replaced global binding map.
-pub fn xae_genv_with_bindings(genv: Val, nb: Val) -> Val {
+pub fn xae_genv_with_bindings(genv: Vec<Val>, nb: XaeSymMap) -> Vec<Val> {
     map_put(genv, 0, nb)
 }
 
 /// Returns updated evaluator state with a replaced local distributed node descriptor.
-pub fn xae_genv_with_node(genv: Val, nn: Val) -> Val {
+pub fn xae_genv_with_node(genv: Vec<Val>, nn: Val) -> Vec<Val> {
     map_put(genv, 1, nn)
 }
 
 /// Returns updated evaluator state with a replaced remote actor peer table.
-pub fn xae_genv_with_peers(genv: Val, np: Val) -> Val {
+pub fn xae_genv_with_peers(genv: Vec<Val>, np: HashMap<Val, Val>) -> Vec<Val> {
     map_put(genv, 2, np)
 }
 
 /// Returns updated evaluator state with a replaced crashed-child pid set.
-pub fn xae_genv_with_crashed(genv: Val, nc: Val) -> Val {
+pub fn xae_genv_with_crashed(genv: Vec<Val>, nc: HashMap<Val, Val>) -> Vec<Val> {
     map_put(genv, 3, nc)
 }
 
 /// Returns updated evaluator state with a replaced struct/ADT metadata registry.
-pub fn xae_genv_with_structs(genv: Val, ns: Val) -> Val {
+pub fn xae_genv_with_structs(genv: Vec<Val>, ns: XaeSymMap) -> Vec<Val> {
     map_put(genv, 5, ns)
 }
 
 /// Returns updated evaluator state with a replaced selective-receive message stash.
-pub fn xae_genv_with_stash(genv: Val, nst: Val) -> Val {
+pub fn xae_genv_with_stash(genv: Vec<Val>, nst: Vec<Val>) -> Vec<Val> {
     map_put(genv, 6, nst)
 }
 
 /// Returns updated evaluator state with a replaced non-tail recursion depth counter.
-pub fn xae_genv_with_depth(genv: Val, nd: Val) -> Val {
+pub fn xae_genv_with_depth(genv: Vec<Val>, nd: i64) -> Vec<Val> {
     map_put(genv, 8, nd)
 }
 
 /// Returns updated evaluator state with contract-checking mode toggled.
-pub fn xae_genv_with_ctr(genv: Val, nc: Val) -> Val {
+pub fn xae_genv_with_ctr(genv: Vec<Val>, nc: bool) -> Vec<Val> {
     map_put(genv, 9, nc)
 }
 
 /// Returns updated evaluator state with a replaced pending typed-return check frame.
-pub fn xae_genv_with_chk(genv: Val, nck: Val) -> Val {
+pub fn xae_genv_with_chk(genv: Vec<Val>, nck: Val) -> Vec<Val> {
     map_put(genv, 10, nck)
 }
 
 /// Returns updated evaluator state with a replaced future memoization cache.
-pub fn xae_genv_with_fcache(genv: Val, nfc: Val) -> Val {
+pub fn xae_genv_with_fcache(genv: Vec<Val>, nfc: Val) -> Vec<Val> {
     map_put(genv, 11, nfc)
 }
 
 /// Returns updated evaluator state with the parallel-task catch-return barrier flag updated.
-pub fn xae_genv_with_barrier(genv: Val, nb: Val) -> Val {
+pub fn xae_genv_with_barrier(genv: Vec<Val>, nb: bool) -> Vec<Val> {
     map_put(genv, 12, nb)
 }
 
-/// Searches the lexical association list for a binding entry by pointer-equal symbol.
-pub fn xae_lenv_find(sym_2: Val, lenv: Val) -> Val {
+/// Returns updated evaluator state with a replaced xa-try nesting depth.
+pub fn xae_genv_with_try_depth(genv: Vec<Val>, td: i64) -> Vec<Val> {
+    map_put(genv, 13, td)
+}
+
+/// Returns updated evaluator state with a replaced native xa-try nestability cache flag.
+pub fn xae_genv_with_nest_try(genv: Vec<Val>, nt: i64) -> Vec<Val> {
+    map_put(genv, 14, nt)
+}
+
+/// Searches a lexical association list for a binding entry by pointer-equal key.
+pub fn xae_lenv_find<K, V>(sym_2: K, lenv: Vec<(K, V)>) -> Val {
     if lenv.is_none() {
         None
     } else {
@@ -290,7 +342,7 @@ pub fn xae_lenv_find(sym_2: Val, lenv: Val) -> Val {
 }
 
 /// Resolves lexical bindings first and uses one HAMT lookup for non-nil globals.
-pub fn xae_env_lookup(sym_2: Val, lenv: Val, genv: Val) -> Val {
+pub fn xae_env_lookup(sym_2: Symbol, lenv: XaeLenv, genv: Vec<Val>) -> Val {
     let ent = xae_lenv_find(sym_2, lenv);
     if al_truthy(ent) {
         tail(ent)
@@ -310,12 +362,43 @@ pub fn xae_env_lookup(sym_2: Val, lenv: Val, genv: Val) -> Val {
 }
 
 /// Inserts or overwrites a top-level symbol binding in the threaded global environment.
-pub fn xae_env_define_global(sym_2: Val, val: Val, genv: Val) -> Val {
+pub fn xae_env_define_global(sym_2: Symbol, val: Val, genv: Vec<Val>) -> Vec<Val> {
     xae_genv_with_bindings(genv, map_put(xae_genv_bindings(genv), sym_2, val))
 }
 
+/// Tests whether every element of a proper list satisfies a predicate (tail-recursive).
+pub fn xae_list_all_p<A>(pred: XaePred<A>, xs: Vec<A>) -> bool {
+    if xs.is_none() {
+        true
+    } else if al_truthy(pred(head(xs))) {
+        xae_list_all_p(pred, tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Tests whether any element of a proper list satisfies a predicate (tail-recursive).
+pub fn xae_list_any_p<A>(pred: XaePred<A>, xs: Vec<A>) -> bool {
+    if xs.is_none() {
+        None
+    } else if al_truthy(pred(head(xs))) {
+        true
+    } else {
+        xae_list_any_p(pred, tail(xs))
+    }
+}
+
+/// Maps a function over a proper list using an accumulator (tail-recursive).
+pub fn xae_list_map_acc<A, B>(f: impl Fn(A) -> B, xs: Vec<A>, acc: Vec<B>) -> Vec<B> {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xae_list_map_acc(f, tail(xs), cons(f(head(xs)), acc))
+    }
+}
+
 /// Counts elements of a proper list tail-recursively, returning -1 on improper/dotted tails.
-pub fn xae_proper_list_len_loop(xs: Val, acc: Val) -> Val {
+pub fn xae_proper_list_len_loop(xs: Val, acc: i64) -> i64 {
     if xs.is_none() {
         acc
     } else if pairp(xs) {
@@ -326,7 +409,7 @@ pub fn xae_proper_list_len_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Verifies a value is a proper list and returns its length, raising a formatted error otherwise.
-pub fn xae_check_proper_list(xs: Val, who: Val) -> Val {
+pub fn xae_check_proper_list(xs: Val, who: String) -> i64 {
     let n = xae_proper_list_len_loop(xs, 0);
     if (n < 0) {
         xae_raise(concat(who, ": expected proper list, got ", xae_format_sexp(xs)))
@@ -336,7 +419,7 @@ pub fn xae_check_proper_list(xs: Val, who: Val) -> Val {
 }
 
 /// Maps a runtime value to the compiler-parity type name used in error diagnostics.
-pub fn xae_type_name(v: Val) -> Val {
+pub fn xae_type_name(v: Val) -> String {
     if v.is_none() {
         "nil"
     } else if numberp(v) {
@@ -377,7 +460,7 @@ pub fn xae_type_name(v: Val) -> Val {
 }
 
 /// Normalizes anonymous lambda/future/empty names to "function" for arity mismatch messages.
-pub fn xae_arity_display_name(fn_name: Val) -> Val {
+pub fn xae_arity_display_name(fn_name: Val) -> String {
     if (fn_name.is_none() || (fn_name == "") || (fn_name == "<lambda>") || (fn_name == "<future>")) {
         "function"
     } else {
@@ -386,17 +469,17 @@ pub fn xae_arity_display_name(fn_name: Val) -> Val {
 }
 
 /// Raises an exact-arity mismatch error matching the compiled runtime's diagnostic format.
-pub fn xae_raise_arity(fn_name: Val, expected: Val, got: Val) -> Val {
+pub fn xae_raise_arity(fn_name: Val, expected: i64, got: i64) -> Val {
     xae_raise(concat("Arity mismatch: ", xae_arity_display_name(fn_name), " expects ", expected.to_string(), (if (expected == 1) { " argument, got " } else { " arguments, got " }), got.to_string()))
 }
 
 /// Raises a minimum-arity mismatch error for variadic callables like funcall and apply.
-pub fn xae_raise_arity_min(fn_name: Val, min_n: Val, got: Val) -> Val {
+pub fn xae_raise_arity_min(fn_name: Val, min_n: i64, got: i64) -> Val {
     xae_raise(concat("Arity mismatch: ", xae_arity_display_name(fn_name), " expects at least ", min_n.to_string(), (if (min_n == 1) { " argument, got " } else { " arguments, got " }), got.to_string()))
 }
 
 /// Tests whether a list has strictly more than a threshold number of pairs without scanning the full tail.
-pub fn xae_len_gt_p(xs: Val, lim: Val) -> Val {
+pub fn xae_len_gt_p(xs: Val, lim: i64) -> bool {
     if (lim <= 0) {
         pairp(xs)
     } else if pairp(xs) {
@@ -585,7 +668,7 @@ pub fn xae_check_sym_list(xs: Val, who: Val) -> Val {
 }
 
 /// Maps escapable ASCII control/quote/backslash byte codes to their Lisp string-literal escapes.
-pub fn xae_esc_char(cc: Val, ch: Val) -> Val {
+pub fn xae_esc_char(cc: i64, ch: String) -> String {
     match cc {
         92 => {
             "\\\\"
@@ -609,7 +692,7 @@ pub fn xae_esc_char(cc: Val, ch: Val) -> Val {
 }
 
 /// Tail-recursively scans string bytes and wraps the escaped text in double quotes.
-pub fn xae_esc_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
+pub fn xae_esc_loop(s: String, idx: i64, lim: i64, acc: XaeStrList) -> String {
     if (idx >= lim) {
         bytes_concat(reverse(cons("\"", acc)))
     } else {
@@ -620,17 +703,17 @@ pub fn xae_esc_loop(s: Val, idx: Val, lim: Val, acc: Val) -> Val {
 }
 
 /// Formats a string as a double-quoted Lisp literal with standard backslash escapes.
-pub fn xae_escape_str(s: Val) -> Val {
+pub fn xae_escape_str(s: String) -> String {
     xae_esc_loop(s, 0, s.len(), vec!["\""])
 }
 
 /// Recognizes 2-element (quote x) lists so the formatter prints them using shorthand 'x syntax.
-pub fn xae_is_quote_form(v: Val) -> Val {
+pub fn xae_is_quote_form(v: Val) -> bool {
     (pairp(v) && (al_eq(head(v), sym("quote")) && (pairp(tail(v)) && tail(tail(v)).is_none())))
 }
 
 /// Splits a pair chain into reversed proper elements and its final tail (nil or dotted cdr).
-pub fn xae_collect_list(cur: Val, acc: Val) -> Val {
+pub fn xae_collect_list(cur: Val, acc: Vec<Val>) -> (Vec<Val>, Val) {
     if pairp(cur) {
         xae_collect_list(tail(cur), cons(head(cur), acc))
     } else {
@@ -639,7 +722,7 @@ pub fn xae_collect_list(cur: Val, acc: Val) -> Val {
 }
 
 /// Pushes reversed list elements separated by spaces onto the iterative formatter work stack.
-pub fn xae_push_rev_elems(relems: Val, stk: Val) -> Val {
+pub fn xae_push_rev_elems(relems: Vec<Val>, stk: XaeTaggedList) -> XaeTaggedList {
     if relems.is_none() {
         stk
     } else {
@@ -654,7 +737,7 @@ pub fn xae_push_rev_elems(relems: Val, stk: Val) -> Val {
 }
 
 /// Pushes vector elements in index order separated by spaces onto the iterative formatter stack.
-pub fn xae_push_vec_elems(v: Val, idx: Val, stk: Val) -> Val {
+pub fn xae_push_vec_elems(v: Vec<Val>, idx: i64, stk: XaeTaggedList) -> XaeTaggedList {
     if (idx < 0) {
         stk
     } else {
@@ -668,7 +751,7 @@ pub fn xae_push_vec_elems(v: Val, idx: Val, stk: Val) -> Val {
 }
 
 /// Stack-driven iterative S-expression serializer matching native format-sexp plus #<fn>/#<future>.
-pub fn xae_fmt_loop(stk: Val, out: Val) -> Val {
+pub fn xae_fmt_loop(stk: XaeTaggedList, out: XaeStrList) -> String {
     if stk.is_none() {
         bytes_concat(reverse(out))
     } else {
@@ -722,12 +805,12 @@ pub fn xae_fmt_loop(stk: Val, out: Val) -> Val {
 }
 
 /// Formats any Alien runtime value into its canonical S-expression string representation.
-pub fn xae_format_sexp(val: Val) -> Val {
+pub fn xae_format_sexp(val: Val) -> String {
     xae_fmt_loop(vec![cons(1, val)], None)
 }
 
 /// Tail-recursively builds an indentation string using 8-space chunks to minimize consing.
-pub fn xae_spaces_loop(n: Val, acc: Val) -> Val {
+pub fn xae_spaces_loop(n: i64, acc: XaeStrList) -> String {
     if (n <= 0) {
         bytes_concat(acc)
     } else if (n >= 8) {
@@ -738,12 +821,12 @@ pub fn xae_spaces_loop(n: Val, acc: Val) -> Val {
 }
 
 /// Returns a string of n ASCII spaces for pretty-printer indentation.
-pub fn xae_spaces(n: Val) -> Val {
+pub fn xae_spaces(n: i64) -> String {
     xae_spaces_loop(n, None)
 }
 
 /// Formats a list of values with xae-format-sexp joined by a fixed separator string.
-pub fn xae_fmt_list_sep(xs: Val, sep: Val, acc: Val) -> Val {
+pub fn xae_fmt_list_sep(xs: Vec<Val>, sep: String, acc: XaeStrList) -> String {
     if xs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -758,7 +841,7 @@ pub fn xae_fmt_list_sep(xs: Val, sep: Val, acc: Val) -> Val {
 }
 
 /// Formats each sub-form with xae-format-pretty prefixed by a newline-plus-indent pad.
-pub fn xae_fmt_pretty_items(xs: Val, ind: Val, pad: Val, acc: Val) -> Val {
+pub fn xae_fmt_pretty_items(xs: Vec<Val>, ind: i64, pad: String, acc: XaeStrList) -> String {
     if xs.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -768,7 +851,7 @@ pub fn xae_fmt_pretty_items(xs: Val, ind: Val, pad: Val, acc: Val) -> Val {
 }
 
 /// 88-column pretty printer for def/let/par-let/if/progn forms matching native format-program.
-pub fn xae_format_pretty(val: Val, ind: Val) -> Val {
+pub fn xae_format_pretty(val: Val, ind: i64) -> String {
     if (pairp(val) && (al_eq(head(val), sym("defun")) || al_eq(head(val), sym("defun-local")) || al_eq(head(val), sym("def")) || al_eq(head(val), sym("def-")))) {
         let n = xae_proper_list_len_loop(val, 0);
         if (n >= 4) {
@@ -829,7 +912,7 @@ pub fn xae_format_pretty(val: Val, ind: Val) -> Val {
 }
 
 /// Formats top-level forms separated by blank lines with a single trailing newline.
-pub fn xae_format_program_loop(forms: Val, acc: Val) -> Val {
+pub fn xae_format_program_loop(forms: Vec<Val>, acc: XaeStrList) -> String {
     if forms.is_none() {
         bytes_concat(reverse(cons("\n", acc)))
     } else {
@@ -844,7 +927,7 @@ pub fn xae_format_program_loop(forms: Val, acc: Val) -> Val {
 }
 
 /// Validates a proper list of forms and pretty-prints them as a complete Alien source file.
-pub fn xae_format_program(forms: Val) -> Val {
+pub fn xae_format_program(forms: Val) -> String {
     xae_check_proper_list(forms, "format-program");
     if forms.is_none() {
         ""
@@ -854,17 +937,17 @@ pub fn xae_format_program(forms: Val) -> Val {
 }
 
 /// Tests whether an ASCII byte code is S-expression whitespace (space, tab, LF, CR).
-pub fn xae_is_ws(cc: Val) -> Val {
+pub fn xae_is_ws(cc: i64) -> bool {
     ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
 }
 
 /// Tests whether an ASCII byte code terminates an unquoted atom token.
-pub fn xae_is_delim(cc: Val) -> Val {
+pub fn xae_is_delim(cc: i64) -> bool {
     al_or(xae_is_ws(cc), || ((cc == 40) || ((cc == 41) || ((cc == 59) || ((cc == 34) || ((cc == 39) || ((cc == 44) || (cc == 96))))))))
 }
 
 /// Advances the scanner index past a semicolon line comment up to the terminating newline or EOF.
-pub fn xae_skip_comment(s: Val, idx: Val, n: Val) -> Val {
+pub fn xae_skip_comment(s: String, idx: i64, n: i64) -> i64 {
     if (idx >= n) {
         idx
     } else if (al_at(s, idx) == 10) {
@@ -875,7 +958,7 @@ pub fn xae_skip_comment(s: Val, idx: Val, n: Val) -> Val {
 }
 
 /// Advances the scanner index across an unquoted symbol or numeric atom until the next delimiter.
-pub fn xae_scan_atom(s: Val, idx: Val, n: Val) -> Val {
+pub fn xae_scan_atom(s: String, idx: i64, n: i64) -> i64 {
     if (idx >= n) {
         idx
     } else if al_truthy(xae_is_delim(al_at(s, idx))) {
@@ -886,7 +969,7 @@ pub fn xae_scan_atom(s: Val, idx: Val, n: Val) -> Val {
 }
 
 /// Translates backslash escape characters inside string and |symbol| literals.
-pub fn xae_unesc_char(cc: Val, ch: Val) -> Val {
+pub fn xae_unesc_char(cc: i64, ch: String) -> String {
     match cc {
         110 => {
             "\n"
@@ -910,7 +993,7 @@ pub fn xae_unesc_char(cc: Val, ch: Val) -> Val {
 }
 
 /// Scans a quoted string or |...| escaped symbol until its matching terminator, raising on EOF.
-pub fn xae_scan_str(s: Val, idx: Val, n: Val, seg_start: Val, acc: Val, term: Val) -> Val {
+pub fn xae_scan_str(s: String, idx: i64, n: i64, seg_start: i64, acc: XaeStrList, term: i64) -> (i64, String) {
     if (idx >= n) {
         xae_raise((if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
     } else {
@@ -931,7 +1014,7 @@ pub fn xae_scan_str(s: Val, idx: Val, n: Val, seg_start: Val, acc: Val, term: Va
 
 /// Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
 /// Lexes Alien source text into tagged tokens covering parens, #(...), quotes, strings, |syms|, and atoms.
-pub fn xae_tok_loop(s: Val, idx: Val, n: Val, acc: Val) -> Val {
+pub fn xae_tok_loop(s: String, idx: i64, n: i64, acc: XaeTaggedList) -> XaeTaggedList {
     if (idx >= n) {
         reverse(acc)
     } else {
@@ -970,7 +1053,7 @@ pub fn xae_tok_loop(s: Val, idx: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Checks whether every byte in a string slice is an ASCII decimal digit.
-pub fn xae_all_digits(s: Val, idx: Val, n: Val) -> Val {
+pub fn xae_all_digits(s: String, idx: i64, n: i64) -> bool {
     if (idx >= n) {
         true
     } else {
@@ -984,7 +1067,7 @@ pub fn xae_all_digits(s: Val, idx: Val, n: Val) -> Val {
 }
 
 /// Recognizes optional-minus decimal integer literals for exact Fixnum/BigInt parsing.
-pub fn xae_is_int_str(s: Val) -> Val {
+pub fn xae_is_int_str(s: String) -> bool {
     let n = s.len();
     if (n == 0) {
         None
@@ -1001,7 +1084,7 @@ pub fn xae_is_int_str(s: Val) -> Val {
 /// f64 literal token: [+-]? D+ ( "." D+ )? ( [eE] [+-]? D+ )? with a fraction or an exponent (1.5 -0.5 1e5 1.0e+22);
 /// "1." ".5" "1e" "e5" "1.2.3" "0x1f" "a.b" stay symbols. Same grammar as the runtime reader / xa-std-fl-lit-p.
 /// Advances past a run of ASCII decimal digits while matching the f64 literal grammar.
-pub fn xae_fl_digits(s: Val, i: Val, n: Val) -> Val {
+pub fn xae_fl_digits(s: String, i: i64, n: i64) -> i64 {
     if (i >= n) {
         i
     } else {
@@ -1015,7 +1098,7 @@ pub fn xae_fl_digits(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Parses an optional [eE][+-]?D+ float exponent suffix, returning -1 if the exponent has no digits.
-pub fn xae_fl_exp_end(s: Val, i: Val, n: Val) -> Val {
+pub fn xae_fl_exp_end(s: String, i: i64, n: i64) -> i64 {
     if ((i < n) && ((al_at(s, i) == 101) || (al_at(s, i) == 69))) {
         let j = (if (((i + 1) < n) && ((al_at(s, (i + 1)) == 45) || (al_at(s, (i + 1)) == 43))) { (i + 2) } else { (i + 1) });
         let k = xae_fl_digits(s, j, n);
@@ -1030,7 +1113,7 @@ pub fn xae_fl_exp_end(s: Val, i: Val, n: Val) -> Val {
 }
 
 /// Validates the runtime f64 literal grammar so invalid forms like 1. or .5 remain symbols.
-pub fn xae_fl_lit_p(s: Val) -> Val {
+pub fn xae_fl_lit_p(s: String) -> bool {
     let n = s.len();
     let c0 = (if (n > 0) { al_at(s, 0) } else { 0 });
     let i1 = (if ((c0 == 45) || (c0 == 43)) { 1 } else { 0 });
@@ -1050,7 +1133,7 @@ pub fn xae_fl_lit_p(s: Val) -> Val {
 }
 
 /// Converts a bare atom token into nil, t, Fixnum/BigInt, f64, dotted-pair sentinel, or symbol.
-pub fn xae_parse_atom(s: Val) -> Val {
+pub fn xae_parse_atom(s: String) -> Val {
     let low = string_downcase(s);
     if (low == "nil") {
         None
@@ -1068,7 +1151,7 @@ pub fn xae_parse_atom(s: Val) -> Val {
 }
 
 /// Applies stacked prefix reader macros (', `, ,, ,@) around a parsed datum from innermost outward.
-pub fn xae_wrap_quotes(val: Val, qs: Val) -> Val {
+pub fn xae_wrap_quotes(val: Val, qs: Vec<i64>) -> Val {
     if qs.is_none() {
         val
     } else {
@@ -1087,12 +1170,12 @@ pub fn xae_wrap_quotes(val: Val, qs: Val) -> Val {
 
 /// A bare unescaped "." token is the dotted-pair marker (an f64 NaN: no token can produce one); the quoted tokens |.| and
 /// (quote .) are ordinary symbols. A marker that is not the penultimate item of a list turns back into the symbol '.
-pub fn xae_dot_marker() -> Val {
+pub fn xae_dot_marker() -> f64 {
     (f64(0) / f64(0))
 }
 
 /// Detects the NaN dotted-pair sentinel produced exclusively by an unescaped bare "." token.
-pub fn xae_dot_p(x: Val) -> Val {
+pub fn xae_dot_p(x: Val) -> bool {
     (f64p(x) && (!(x == x)))
 }
 
@@ -1106,7 +1189,7 @@ pub fn xae_undot(x: Val) -> Val {
 }
 
 /// Reverses accumulated frame elements while restoring any non-structural dot sentinels to symbols.
-pub fn xae_fix_dots(ritems: Val, acc: Val) -> Val {
+pub fn xae_fix_dots(ritems: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if ritems.is_none() {
         acc
     } else {
@@ -1115,7 +1198,7 @@ pub fn xae_fix_dots(ritems: Val, acc: Val) -> Val {
 }
 
 /// Reverses elements before a penultimate dot onto the dotted tail cdr.
-pub fn xae_build_dotted_rev(ritems: Val, acc: Val) -> Val {
+pub fn xae_build_dotted_rev(ritems: Vec<Val>, acc: Val) -> Val {
     if ritems.is_none() {
         acc
     } else {
@@ -1124,12 +1207,12 @@ pub fn xae_build_dotted_rev(ritems: Val, acc: Val) -> Val {
 }
 
 /// Checks whether a reversed frame ends with the valid dotted-pair pattern (a ... . b).
-pub fn xae_has_dot_penult(ritems: Val) -> Val {
+pub fn xae_has_dot_penult(ritems: Vec<Val>) -> bool {
     (if pairp(ritems) { (if pairp(tail(ritems)) { (if pairp(tail(tail(ritems))) { xae_dot_p(head(tail(ritems))) } else { None }) } else { None }) } else { None })
 }
 
 /// Finalizes a closed list or #(...) vector frame, rejecting dotted pairs inside vector literals.
-pub fn xae_close_frame(fkind: Val, ritems: Val) -> Val {
+pub fn xae_close_frame(fkind: i64, ritems: Vec<Val>) -> Val {
     if (fkind == 2) {
         if al_truthy(xae_has_dot_penult(ritems)) {
             xae_raise("Dotted pair syntax not allowed inside vector literal")
@@ -1144,7 +1227,7 @@ pub fn xae_close_frame(fkind: Val, ritems: Val) -> Val {
 }
 
 /// Wraps a completed datum in any pending prefix quotes and appends it to the active parser frame.
-pub fn xae_parse_attach(val: Val, stk: Val, kstk: Val, qstk: Val, toks: Val) -> Val {
+pub fn xae_parse_attach(val: Val, stk: Vec<Vec<Val>>, kstk: Vec<i64>, qstk: Vec<Vec<i64>>, toks: XaeTaggedList) -> Vec<Val> {
     let qs = head(qstk);
     let w = xae_wrap_quotes((if (!qs.is_none()) { xae_undot(val) } else { val }), qs);
     let nstk = cons(cons(w, head(stk)), tail(stk));
@@ -1154,7 +1237,7 @@ pub fn xae_parse_attach(val: Val, stk: Val, kstk: Val, qstk: Val, toks: Val) -> 
 
 /// kstk kinds: 0=TOP, 1=LIST, 2=VEC
 /// Iterative shift-reduce S-expression parser enforcing balanced frames, quotes, and dotted-pair rules.
-pub fn xae_parse_loop(toks: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
+pub fn xae_parse_loop(toks: XaeTaggedList, stk: Vec<Vec<Val>>, kstk: Vec<i64>, qstk: Vec<Vec<i64>>) -> Vec<Val> {
     if toks.is_none() {
         if (pairp(tail(stk)) || (!head(qstk).is_none())) {
             xae_raise("Unclosed '(' or '#(' or dangling quote")
@@ -1210,7 +1293,7 @@ pub fn xae_parse_loop(toks: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
 
 /// The compiler merges identical string / BigInt literals into one constant, so
 /// (eq "ab" "ab") is t in compiled code: intern literals per source text.
-pub fn xae_intern_toks(toks: Val, m: Val, acc: Val) -> Val {
+pub fn xae_intern_toks(toks: XaeTaggedList, m: HashMap<Val, Val>, acc: XaeTaggedList) -> XaeTaggedList {
     if toks.is_none() {
         reverse(acc)
     } else {
@@ -1240,7 +1323,7 @@ pub fn xae_intern_toks(toks: Val, m: Val, acc: Val) -> Val {
 }
 
 /// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
-pub fn xae_skip_shebang(s: Val, n: Val) -> Val {
+pub fn xae_skip_shebang(s: String, n: i64) -> i64 {
     if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
         let nl = xae_skip_comment(s, 2, n);
         if (nl < n) {
@@ -1254,15 +1337,15 @@ pub fn xae_skip_shebang(s: Val, n: Val) -> Val {
 }
 
 /// Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
-pub fn xae_parse_lisp(src: Val) -> Val {
+pub fn xae_parse_lisp(src: String) -> Vec<Val> {
     let n = src.len();
     let start = xae_skip_shebang(src, n);
     let toks = xae_intern_toks(xae_tok_loop(src, start, n, None), HashMap::new(), None);
     xae_parse_loop(toks, vec![None], vec![0], vec![None])
 }
 
-/// Pushes vector elements onto the iterative immutability-check work stack.
-pub fn xae_push_vec_work(v: Val, idx: Val, stk: Val) -> Val {
+/// Pushes vector elements onto an iterative work stack.
+pub fn xae_push_vec_work<A>(v: Vec<A>, idx: i64, stk: Vec<A>) -> Vec<A> {
     if (idx < 0) {
         stk
     } else {
@@ -1270,18 +1353,18 @@ pub fn xae_push_vec_work(v: Val, idx: Val, stk: Val) -> Val {
     }
 }
 
-/// Pushes map keys and values onto the iterative immutability-check work stack.
-pub fn xae_push_map_work(m: Val, ks: Val, stk: Val) -> Val {
+/// Pushes map keys and values onto an iterative work stack.
+pub fn xae_push_map_work<K, V>(m: HashMap<K, V>, ks: Vec<K>, stk: Vec<Val>) -> Vec<Val> {
     if ks.is_none() {
         stk
     } else {
-        let k = head(ks);
-        xae_push_map_work(m, tail(ks), cons(k, cons(m.get(k), stk)))
+        let k0 = head(ks);
+        xae_push_map_work(m, tail(ks), cons(k0, cons(m.get(k0), stk)))
     }
 }
 
 /// Iteratively verifies that a value graph contains only pure immutable data (no closures or futures).
-pub fn xae_pure_loop(stk: Val) -> Val {
+pub fn xae_pure_loop(stk: Vec<Val>) -> bool {
     if stk.is_none() {
         true
     } else {
@@ -1304,12 +1387,12 @@ pub fn xae_pure_loop(stk: Val) -> Val {
 }
 
 /// Returns true iff a value and all nested containers are pure immutable values safe to send across actors.
-pub fn xae_is_pure_p(val: Val) -> Val {
+pub fn xae_is_pure_p(val: Val) -> bool {
     xae_pure_loop(vec![val])
 }
 
 /// Enforces pure immutability for actor message sends and spawn args, raising a descriptive error on failure.
-pub fn xae_check_pure(val: Val, who: Val) -> Val {
+pub fn xae_check_pure(val: Val, who: String) -> Val {
     if al_truthy(xae_is_pure_p(val)) {
         val
     } else {
@@ -1318,14 +1401,14 @@ pub fn xae_check_pure(val: Val, who: Val) -> Val {
 }
 
 /// Extracts the numeric node id from a formatted #<pid node.local> value.
-pub fn xae_pid_node_id(pid: Val) -> Val {
+pub fn xae_pid_node_id(pid: Pid) -> i64 {
     let s = format_sexp(pid);
     let dot = string_find(s, ".", 6);
     ((&s[6..dot] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64)
 }
 
 /// Extracts the numeric local actor id from a formatted #<pid node.local> value.
-pub fn xae_pid_local_id(pid: Val) -> Val {
+pub fn xae_pid_local_id(pid: Pid) -> i64 {
     let s = format_sexp(pid);
     let dot = string_find(s, ".", 6);
     let n = s.len();
@@ -1333,12 +1416,12 @@ pub fn xae_pid_local_id(pid: Val) -> Val {
 }
 
 /// Serializes an interpreted closure descriptor and its captured lexical snapshot into a pure vector for spawn.
-pub fn xae_snap_clo(desc: Val, sub: Val) -> Val {
-    vec![sym("sc"), al_at(desc, 1), al_at(desc, 2), sub, al_at(desc, 5), al_at(desc, 6), al_at(desc, 7), (if (desc.len() >= 11) { al_at(desc, 9) } else { None }), (if (desc.len() >= 11) { al_at(desc, 10) } else { None })]
+pub fn xae_snap_clo(desc: Vec<Val>, sub: XaeLenv) -> Vec<Val> {
+    vec![sym("sc"), al_at(desc, 1), al_at(desc, 2), sub, al_at(desc, 5), al_at(desc, 6), al_at(desc, 7), al_vec_get_or(desc, 9, None), al_vec_get_or(desc, 10, None)]
 }
 
 /// Snapshots pure values, builtins, futures, and closures (up to bounded depth) from a lexical env for child actors.
-pub fn xae_snap_lenv(lenv: Val, depth: Val, acc: Val) -> Val {
+pub fn xae_snap_lenv(lenv: XaeLenv, depth: i64, acc: XaeLenv) -> XaeLenv {
     if lenv.is_none() {
         reverse(acc)
     } else {
@@ -1372,7 +1455,7 @@ pub fn xae_snap_lenv(lenv: Val, depth: Val, acc: Val) -> Val {
 }
 
 /// Serializes a top-level builtin or closure value into a sendable snapshot vector for actor spawn.
-pub fn xae_snap_fn(fn_: Val) -> Val {
+pub fn xae_snap_fn(fn_: XaeCallable) -> Vec<Val> {
     let desc = fn_();
     if al_eq(al_at(desc, 0), sym("xae-builtin")) {
         vec![sym("sb"), al_at(desc, 1)]
@@ -1382,7 +1465,7 @@ pub fn xae_snap_fn(fn_: Val) -> Val {
 }
 
 /// Serializes non-default global bindings into pure snapshot entries transferable across OS-thread actors.
-pub fn xae_snap_genv_loop(m: Val, ks: Val, acc: Val) -> Val {
+pub fn xae_snap_genv_loop(m: XaeSymMap, ks: XaeSymList, acc: XaeSymMap) -> XaeSymMap {
     if ks.is_none() {
         acc
     } else {
@@ -1411,13 +1494,13 @@ pub fn xae_snap_genv_loop(m: Val, ks: Val, acc: Val) -> Val {
 }
 
 /// Bundles global bindings, node/peer state, struct metadata, and contract mode for spawning a child actor.
-pub fn xae_snap_genv(genv: Val) -> Val {
+pub fn xae_snap_genv(genv: Vec<Val>) -> Vec<Val> {
     let m = xae_genv_bindings(genv);
     vec![xae_snap_genv_loop(m, map_keys(m), HashMap::new()), xae_genv_node(genv), xae_genv_peers(genv), xae_genv_structs(genv), xae_genv_ctr(genv)]
 }
 
 /// Reconstructs a live lexical environment from a spawned actor's serialized closure snapshot.
-pub fn xae_restore_lenv(entries: Val, genv: Val, acc: Val) -> Val {
+pub fn xae_restore_lenv(entries: XaeLenv, genv: Vec<Val>, acc: XaeLenv) -> XaeLenv {
     if entries.is_none() {
         reverse(acc)
     } else {
@@ -1429,7 +1512,7 @@ pub fn xae_restore_lenv(entries: Val, genv: Val, acc: Val) -> Val {
 }
 
 /// Materializes a serialized pure value, builtin, future, or closure snapshot inside a child actor's genv.
-pub fn xae_restore_val(sval: Val, genv: Val) -> Val {
+pub fn xae_restore_val(sval: Vec<Val>, genv: Vec<Val>) -> Val {
     let tag = al_at(sval, 0);
     if al_eq(tag, sym("sv")) {
         al_at(sval, 1)
@@ -1439,14 +1522,14 @@ pub fn xae_restore_val(sval: Val, genv: Val) -> Val {
         xae_genv_bindings(genv).get(al_at(sval, 1))
     } else {
         let rlenv = xae_restore_lenv(al_at(sval, 3), genv, None);
-        let reqs = (if (sval.len() >= 7) { al_at(sval, 5) } else { None });
-        let ens = (if (sval.len() >= 7) { al_at(sval, 6) } else { None });
-        xae_make_clo_t(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, (if (sval.len() >= 9) { al_at(sval, 7) } else { None }), (if (sval.len() >= 9) { al_at(sval, 8) } else { None }))
+        let reqs = al_vec_get_or(sval, 5, None);
+        let ens = al_vec_get_or(sval, 6, None);
+        xae_make_clo_t(al_at(sval, 1), al_at(sval, 2), rlenv, genv, al_at(sval, 4), reqs, ens, None, al_vec_get_or(sval, 7, None), al_vec_get_or(sval, 8, None))
     }
 }
 
 /// Populates a newly spawned child actor's global environment from the parent's binding snapshot.
-pub fn xae_restore_genv_loop(snap_map: Val, ks: Val, genv: Val) -> Val {
+pub fn xae_restore_genv_loop(snap_map: XaeSymMap, ks: XaeSymList, genv: Vec<Val>) -> Vec<Val> {
     if ks.is_none() {
         genv
     } else {
@@ -1700,7 +1783,7 @@ pub fn xae_extract_bind_lhs(lhs: Val) -> Val {
     if symbolp(lhs) {
         lhs
     } else if (pairp(lhs) && symbolp(head(lhs)) && pairp(tail(lhs)) && tail(tail(lhs)).is_none()) {
-        let _chk = (if (symbolp(head(tail(lhs))) && (head(tail(lhs)).to_string().len() > 0) && (al_at(head(tail(lhs)).to_string(), 0) == 33)) { xae_check_bang_type(head(tail(lhs))) } else { true });
+        let _chk = xae_validate_type_expr_bangs(head(tail(lhs)));
         head(lhs)
     } else {
         None
@@ -1731,8 +1814,8 @@ pub fn xae_eval_let_bnds(bnds: Val, lenv: Val, genv: Val, acc: Val, seen: Val, w
     }
 }
 
-/// Prepends evaluated (symbol . value) binding pairs onto a lexical environment.
-pub fn xae_bind_pairs(pairs: Val, lenv: Val) -> Val {
+/// Prepends evaluated (key . value) binding pairs onto an association list.
+pub fn xae_bind_pairs<K, V>(pairs: Vec<(K, V)>, lenv: Vec<(K, V)>) -> Vec<(K, V)> {
     if pairs.is_none() {
         lenv
     } else {
@@ -1761,11 +1844,11 @@ pub fn xae_eval_letstar_bnds(bnds: Val, lenv: Val, genv: Val) -> Val {
 }
 
 /// Binds mv-let/bind target variables to positional multi-values, padding missing values with nil.
-pub fn xae_bind_mv_vars(vars: Val, mvals: Val, lenv: Val) -> Val {
+pub fn xae_bind_mv_vars(vars: XaeSymList, mvals: Vec<Val>, lenv: XaeLenv) -> XaeLenv {
     if vars.is_none() {
         lenv
     } else {
-        let v = (if pairp(mvals) { head(mvals) } else { None });
+        let v = al_list_head_or(mvals, None);
         let rm = (if pairp(mvals) { tail(mvals) } else { None });
         xae_bind_mv_vars(tail(vars), rm, cons(cons(head(vars), v), lenv))
     }
@@ -1960,7 +2043,7 @@ pub fn xae_eval_catch(body: Val, lenv: Val, genv: Val) -> Val {
 }
 
 /// Binds positional call arguments to parameter names while enforcing exact arity.
-pub fn xae_bind_params_loop(params: Val, args: Val, lenv: Val, fn_name: Val, n_done: Val) -> Val {
+pub fn xae_bind_params_loop(params: XaeSymList, args: Vec<Val>, lenv: XaeLenv, fn_name: Val, n_done: i64) -> XaeLenv {
     if params.is_none() {
         if args.is_none() {
             lenv
@@ -1975,12 +2058,12 @@ pub fn xae_bind_params_loop(params: Val, args: Val, lenv: Val, fn_name: Val, n_d
 }
 
 /// Entry helper binding a closure's formal parameters to its evaluated call arguments.
-pub fn xae_bind_params(params: Val, args: Val, lenv: Val, fn_name: Val) -> Val {
+pub fn xae_bind_params(params: XaeSymList, args: Vec<Val>, lenv: XaeLenv, fn_name: Val) -> XaeLenv {
     xae_bind_params_loop(params, args, lenv, fn_name, 0)
 }
 
 /// Identifies variadic builtins (+, *, list, vec, append, string-append, cat) exempt from the 1030-arg apply cap.
-pub fn xae_large_apply_builtin_p(fn_: Val) -> Val {
+pub fn xae_large_apply_builtin_p(fn_: Val) -> bool {
     if ((!al_truthy(functionp(fn_))) || al_truthy(xae_futurep(fn_))) {
         None
     } else {
@@ -1995,7 +2078,7 @@ pub fn xae_large_apply_builtin_p(fn_: Val) -> Val {
 }
 
 /// Extracts the display name of an apply target for argument-limit mismatch diagnostics.
-pub fn xae_callee_apply_name(fn_: Val) -> Val {
+pub fn xae_callee_apply_name(fn_: XaeCallable) -> String {
     let desc = fn_();
     if al_eq(al_at(desc, 0), sym("xae-clo")) {
         xae_arity_display_name(al_at(desc, 5))
@@ -2105,13 +2188,13 @@ pub fn xae_apply_tail(fn_: Val, arg_vals: Val, genv: Val) -> Val {
             let clenv = al_at(desc, 3);
             let cgenv = al_at(desc, 4);
             let cname = al_at(desc, 5);
-            let reqs = (if (desc.len() >= 8) { al_at(desc, 6) } else { None });
-            let ens = (if (desc.len() >= 8) { al_at(desc, 7) } else { None });
-            let decs = (if (desc.len() >= 9) { al_at(desc, 8) } else { None });
-            let ptypes = (if (desc.len() >= 11) { al_at(desc, 9) } else { None });
-            let rt = (if (desc.len() >= 11) { al_at(desc, 10) } else { None });
+            let reqs = al_vec_get_or(desc, 6, None);
+            let ens = al_vec_get_or(desc, 7, None);
+            let decs = al_vec_get_or(desc, 8, None);
+            let ptypes = al_vec_get_or(desc, 9, None);
+            let rt = al_vec_get_or(desc, 10, None);
             let same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv));
-            let use_genv = (if al_truthy(same_env) { genv } else { xae_genv_with_depth(cgenv, xae_genv_depth(genv)) });
+            let use_genv = (if al_truthy(same_env) { genv } else { xae_genv_with_nest_try(xae_genv_with_try_depth(xae_genv_with_barrier(xae_genv_with_depth(cgenv, xae_genv_depth(genv)), xae_genv_barrier(genv)), xae_genv_try_depth(genv)), xae_genv_nest_try(genv)) });
             let chk_ctr = xae_genv_ctr(use_genv);
             let has_rt = ((rt == "any") || ((rt == "bool") || (!al_truthy(xae_pt_trivial_p(rt)))));
             let call_lenv = xae_bind_params(params, arg_vals, clenv, cname);
@@ -2199,12 +2282,12 @@ pub fn xae_match_or_pats(pats: Val, val: Val, lenv: Val, genv: Val) -> Val {
 }
 
 /// Looks up a struct or ADT variant descriptor in the registry with case-insensitive symbol fallback.
-pub fn xae_struct_lookup(s: Val, smap: Val) -> Val {
+pub fn xae_struct_lookup(s: Val, smap: XaeSymMap) -> Val {
     al_or(smap.get(s), || (if symbolp(s) { smap.get(string_to_symbol(string_downcase(s.to_string()))) } else { None }))
 }
 
 /// Tests whether a symbol names a registered ADT variant (identified by an integer variant tag).
-pub fn xae_is_adt_variant_sym_p(s: Val, smap: Val) -> Val {
+pub fn xae_is_adt_variant_sym_p(s: Val, smap: XaeSymMap) -> bool {
     if (!symbolp(s)) {
         None
     } else {
@@ -2214,7 +2297,7 @@ pub fn xae_is_adt_variant_sym_p(s: Val, smap: Val) -> Val {
 }
 
 /// Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.
-pub fn xae_is_adt_match_p(cls: Val, smap: Val) -> Val {
+pub fn xae_is_adt_match_p(cls: Val, smap: XaeSymMap) -> bool {
     if (cls.is_none() || (!pairp(cls))) {
         None
     } else {
@@ -2519,7 +2602,17 @@ pub fn xae_known_type_sym_p(sym_2: Val) -> Val {
         None
     } else {
         let s = string_downcase(sym_2.to_string());
-        ((s == "i64") || ((s == "int") || ((s == "fixnum") || ((s == "f64") || ((s == "float") || ((s == "bool") || ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || ((s == "symbol") || ((s == "slice") || ((s == "f64-vec") || ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "vec") || ((s == "vector") || ((s == "map") || ((s == "pid") || ((s == "any") || ((s == "t") || ((s == "nil") || ((s == "_") || ((s == "list") || ((s == "pair") || ((s == "fn") || ((s == "function") || ((s == "values") || ((s == "struct") || ((s == "data") || ((s == "module") || (s == "import"))))))))))))))))))))))))))))))))))
+        ((s == "i64") || ((s == "int") || ((s == "fixnum") || ((s == "f64") || ((s == "float") || ((s == "bool") || ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || ((s == "symbol") || ((s == "slice") || ((s == "f64-vec") || ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "vec") || ((s == "vector") || ((s == "pvec") || ((s == "map") || ((s == "pid") || ((s == "any") || ((s == "t") || ((s == "nil") || ((s == "_") || ((s == "list") || ((s == "pair") || ((s == "fn") || ((s == "function") || ((s == "values") || ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import"))))))))))))))))))))))))))))))))))))
+    }
+}
+
+/// Recognizes built-in atomic type names valid bare in type positions (excluding declaration keywords).
+pub fn xae_atomic_type_sym_p(sym_2: Val) -> Val {
+    if (!symbolp(sym_2)) {
+        None
+    } else {
+        let s = string_downcase(sym_2.to_string());
+        ((s == "i64") || ((s == "int") || ((s == "fixnum") || ((s == "f64") || ((s == "float") || ((s == "bool") || ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || ((s == "symbol") || ((s == "slice") || ((s == "f64-vec") || ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || ((s == "u8-vec") || ((s == "vec") || ((s == "vector") || ((s == "pvec") || ((s == "map") || ((s == "pid") || ((s == "any") || ((s == "t") || ((s == "nil") || ((s == "_") || ((s == "list") || ((s == "pair") || ((s == "fn") || (s == "function"))))))))))))))))))))))))))))))
     }
 }
 
@@ -2547,26 +2640,121 @@ pub fn xae_check_bang_type(typ: Val) -> Val {
     }
 }
 
-/// Recursively validates all !-prefixed uniqueness annotations inside a type expression.
-pub fn xae_validate_type_expr_bangs(texpr: Val) -> Val {
-    if symbolp(texpr) {
-        if al_truthy(xae_sym_bang_p(texpr)) {
-            xae_check_bang_type(texpr);
+/// Validates every type expression element in a proper type argument list with the given allow-bang policy.
+pub fn xae_validate_type_expr_list(xs: Val, allow_bang: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        xae_validate_type_expr_bangs_in(head(xs), allow_bang);
+        xae_validate_type_expr_list(tail(xs), allow_bang)
+    } else {
+        xae_raise("Type error: malformed type argument list")
+    }
+}
+
+/// Validates !-uniqueness annotations (disallowing nested !), container arities, and non-type/reserved/wildcard args inside type expressions.
+pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val) -> Val {
+    if texpr.is_none() {
+        if al_truthy(allow_bang) {
             true
+        } else {
+            xae_raise("Type error: invalid type argument nil")
+        }
+    } else if symbolp(texpr) {
+        if al_truthy(xae_sym_bang_p(texpr)) {
+            if al_truthy(allow_bang) {
+                xae_check_bang_type(texpr);
+                true
+            } else {
+                xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
+            }
+        } else if (!al_truthy(allow_bang)) {
+            let s = string_downcase(texpr.to_string());
+            if ((s == "values") || (s == "struct") || (s == "data") || (s == "type") || (s == "module") || (s == "import") || (s == "_") || (s == "nil") || (s == "t")) {
+                xae_raise(concat("Type error: invalid type argument ", s))
+            } else {
+                true
+            }
         } else {
             true
         }
     } else if pairp(texpr) {
-        xae_validate_type_expr_bangs(head(texpr));
-        xae_validate_type_expr_bangs(tail(texpr))
+        if (symbolp(head(texpr)) && (!head(texpr).is_none()) && (xae_proper_list_len_loop(texpr, 0) >= 0)) {
+            let hd = head(texpr);
+            let args = tail(texpr);
+            let isb = xae_sym_bang_p(hd);
+            let s = (if al_truthy(isb) { xae_check_bang_type(hd) } else { string_downcase(hd.to_string()) });
+            let n = xae_proper_list_len_loop(args, 0);
+            if (al_truthy(isb) && (!al_truthy(allow_bang))) {
+                xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
+            } else if (al_truthy(isb) && (s == "vec")) {
+                if (!(n == 1)) {
+                    xae_raise("Type error: !vec expects 1 type argument")
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if (al_truthy(isb) && (s == "map")) {
+                if (!(n == 2)) {
+                    xae_raise("Type error: !map expects 2 type arguments")
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if al_truthy(isb) {
+                xae_raise(concat("Type error: uniqueness annotation !", s, " cannot be parameterized"))
+            } else if ((s == "vec") || (s == "list") || (s == "pvec")) {
+                if (!(n == 1)) {
+                    xae_raise(concat("Type error: ", s, " expects 1 type argument"))
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if ((s == "map") || (s == "pair")) {
+                if (!(n == 2)) {
+                    xae_raise(concat("Type error: ", s, " expects 2 type arguments"))
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if (s == "values") {
+                if (n < 1) {
+                    xae_raise("Type error: values expects at least 1 type argument")
+                } else {
+                    xae_validate_type_expr_list(args, None)
+                }
+            } else if (s == "struct") {
+                if ((!(n == 1)) || (!symbolp(head(args))) || head(args).is_none()) {
+                    xae_raise("Type error: invalid struct type specifier")
+                } else {
+                    true
+                }
+            } else if ((s == "fn") || (s == "function")) {
+                if ((!(n == 2)) || (xae_proper_list_len_loop(head(args), 0) < 0)) {
+                    xae_raise(concat("Type error: invalid ", s, " type specifier"))
+                } else {
+                    xae_validate_type_expr_list(head(args), None);
+                    xae_validate_type_expr_bangs_in(head(tail(args)), None)
+                }
+            } else {
+                xae_validate_type_expr_list(args, None)
+            }
+        } else {
+            xae_raise(concat("Type error: invalid type expression ", xae_format_sexp(texpr)))
+        }
     } else {
-        true
+        if al_truthy(allow_bang) {
+            xae_raise(concat("Type error: invalid type expression ", xae_format_sexp(texpr)))
+        } else {
+            xae_raise(concat("Type error: invalid type argument ", xae_format_sexp(texpr)))
+        }
     }
+}
+
+/// Top-level entry validating !-uniqueness annotations and container type arguments inside a type expression.
+pub fn xae_validate_type_expr_bangs(texpr: Val) -> Val {
+    xae_validate_type_expr_bangs_in(texpr, true)
 }
 
 /// Recognizes built-in parameterized type constructors (vec, list, map, pair, values, fn, struct).
 pub fn xae_builtin_type_ctor_p(s: Val) -> Val {
-    ((s == "vec") || ((s == "list") || ((s == "map") || ((s == "pair") || ((s == "values") || ((s == "fn") || (s == "struct")))))))
+    ((s == "vec") || ((s == "pvec") || ((s == "list") || ((s == "map") || ((s == "pair") || ((s == "values") || ((s == "fn") || (s == "struct"))))))))
 }
 
 /// Validates and lowercases generic type parameters, rejecting reserved names, slashes, !-prefixes, and duplicates.
@@ -2593,9 +2781,9 @@ pub fn xae_parse_tparams_loop(ps: Val, nstr: Val, seen: Val, acc: Val) -> Val {
 
 /// Parses a struct or data type header (bare name or generic (Name T ...)) into #(name arity tparams).
 pub fn xae_parse_type_hdr(hdr: Val, errpfx: Val) -> Val {
-    if symbolp(hdr) {
+    if (symbolp(hdr) && (!hdr.is_none())) {
         vec![string_downcase(hdr.to_string()), 0, None]
-    } else if (pairp(hdr) && (xae_proper_list_len_loop(hdr, 0) >= 0) && symbolp(head(hdr))) {
+    } else if (pairp(hdr) && (xae_proper_list_len_loop(hdr, 0) >= 0) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
         let nstr = string_downcase(head(hdr).to_string());
         if (!pairp(tail(hdr))) {
             xae_raise(concat("Type error: generic ", nstr, " expects at least 1 type parameter"))
@@ -2608,8 +2796,72 @@ pub fn xae_parse_type_hdr(hdr: Val, errpfx: Val) -> Val {
     }
 }
 
+/// Extracts the function or type name symbol from a plain symbol or generic (Name T ...) header, or nil if invalid.
+pub fn xae_def_hdr_name(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none())) {
+        hdr
+    } else if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
+        head(hdr)
+    } else {
+        None
+    }
+}
+
+/// Parses a def/def-/defun/defun-local header (name or (name tp1 ...)) into #(name-sym tparams tpset), rejecting invalid headers.
+pub fn xae_parse_fn_hdr(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none())) {
+        vec![hdr, None, HashMap::new()]
+    } else if pairp(hdr) {
+        if (xae_proper_list_len_loop(hdr, 0) < 0) {
+            xae_raise("Type error: malformed generic function header")
+        } else if ((!symbolp(head(hdr))) || head(hdr).is_none()) {
+            xae_raise("Type error: invalid generic function header")
+        } else if (!pairp(tail(hdr))) {
+            xae_raise(concat("Type error: generic ", string_downcase(head(hdr).to_string()), " expects at least 1 type parameter"))
+        } else {
+            let nstr = string_downcase(head(hdr).to_string());
+            let tps = xae_parse_tparams_loop(tail(hdr), nstr, HashMap::new(), None);
+            vec![head(hdr), tps, xae_tparam_set(tps, HashMap::new())]
+        }
+    } else {
+        xae_raise("defun requires name, params, and body")
+    }
+}
+
+/// Parses a (type Alias ...) or (type (Alias tp1 ...) ...) header into #(name arity tparams), rejecting reserved or invalid names.
+pub fn xae_parse_type_alias_hdr(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none())) {
+        let raw = hdr.to_string();
+        let low = string_downcase(raw);
+        if ((raw.len() == 0) || al_truthy(xae_sym_bang_p(hdr)) || al_truthy(xae_known_type_sym_p(hdr))) {
+            xae_raise(concat("Type error: invalid type alias name ", raw))
+        } else {
+            vec![low, 0, None]
+        }
+    } else if pairp(hdr) {
+        if (xae_proper_list_len_loop(hdr, 0) < 0) {
+            xae_raise("Type error: malformed type alias header")
+        } else if ((!symbolp(head(hdr))) || head(hdr).is_none()) {
+            xae_raise("Type error: invalid type alias header")
+        } else {
+            let raw = head(hdr).to_string();
+            let low = string_downcase(raw);
+            if ((raw.len() == 0) || al_truthy(xae_sym_bang_p(head(hdr))) || al_truthy(xae_known_type_sym_p(head(hdr)))) {
+                xae_raise(concat("Type error: invalid type alias name ", raw))
+            } else if (!pairp(tail(hdr))) {
+                xae_raise(concat("Type error: generic ", low, " expects at least 1 type parameter"))
+            } else {
+                let tps = xae_parse_tparams_loop(tail(hdr), low, HashMap::new(), None);
+                vec![low, xae_proper_list_len_loop(tps, 0), tps]
+            }
+        }
+    } else {
+        xae_raise("Type error: invalid type alias header")
+    }
+}
+
 /// Scans for the rightmost '/' in a qualified name to separate module prefix from local type name.
-pub fn xae_split_mod_prefix_loop(s: Val, i: Val, last: Val) -> Val {
+pub fn xae_split_mod_prefix_loop(s: String, i: i64, last: i64) -> XaeStrPair {
     if (i >= s.len()) {
         if (last < 0) {
             cons("", s)
@@ -2622,17 +2874,547 @@ pub fn xae_split_mod_prefix_loop(s: Val, i: Val, last: Val) -> Val {
 }
 
 /// Splits a possibly module-qualified type name into (prefix-with-slash . base-name).
-pub fn xae_split_mod_prefix(s: Val) -> Val {
+pub fn xae_split_mod_prefix(s: String) -> XaeStrPair {
     xae_split_mod_prefix_loop(s, 0, -1)
 }
 
-/// Queries the registered generic type-parameter arity for a declared struct or data type.
-pub fn xae_lookup_tdecl_arity(nm: Val, smap: Val) -> Val {
+/// Queries the registered generic type-parameter arity for a declared struct, data type, or type alias.
+pub fn xae_lookup_tdecl_arity(nm: String, smap: XaeSymMap) -> Val {
     let hit = smap.get(string_to_symbol(concat("__typ_decl:", nm)));
     if (!hit.is_none()) {
         hit
     } else {
         None
+    }
+}
+
+/// Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+pub fn xae_lookup_alias(nm: String, smap: XaeSymMap) -> Val {
+    smap.get(string_to_symbol(concat("__typ_alias:", nm)))
+}
+
+/// Collects all alias names referenced across a list of type expressions for cycle detection.
+pub fn xae_alias_refs_list(xs: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeStrList) -> XaeStrList {
+    if (!pairp(xs)) {
+        acc
+    } else {
+        xae_alias_refs_list(tail(xs), tpset, smap, xae_alias_refs_loop(head(xs), tpset, smap, acc))
+    }
+}
+
+/// Walks a type expression collecting every referenced type alias name while ignoring bound type parameters.
+pub fn xae_alias_refs_loop(texpr: Val, tpset: XaeStrSet, smap: XaeSymMap, acc: XaeStrList) -> XaeStrList {
+    if texpr.is_none() {
+        acc
+    } else if symbolp(texpr) {
+        if al_truthy(xae_sym_bang_p(texpr)) {
+            acc
+        } else {
+            let s = string_downcase(texpr.to_string());
+            if (tpset.contains_key(s) || (xae_lookup_alias(s, smap)).is_none()) {
+                acc
+            } else {
+                cons(s, acc)
+            }
+        }
+    } else if (pairp(texpr) && (xae_proper_list_len_loop(texpr, 0) >= 0) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
+        let hd = head(texpr);
+        let hs = string_downcase(hd.to_string());
+        let args = tail(texpr);
+        let acc1 = (if (al_truthy(xae_sym_bang_p(hd)) || (xae_lookup_alias(hs, smap)).is_none()) { acc } else { cons(hs, acc) });
+        if (((hs == "fn") || (hs == "function")) && pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+            xae_alias_refs_loop(head(tail(args)), tpset, smap, xae_alias_refs_list(head(args), tpset, smap, acc1))
+        } else {
+            xae_alias_refs_list(args, tpset, smap, acc1)
+        }
+    } else if pairp(texpr) {
+        xae_alias_refs_loop(tail(texpr), tpset, smap, xae_alias_refs_loop(head(texpr), tpset, smap, acc))
+    } else {
+        acc
+    }
+}
+
+/// Runs DFS cycle detection over a list of alias dependency names, threading the completed-node set.
+pub fn xae_alias_check_dfs_list(refs: XaeStrList, visiting: XaeStrSet, done: XaeStrSet, smap: XaeSymMap) -> XaeStrSet {
+    if refs.is_none() {
+        done
+    } else {
+        xae_alias_check_dfs_list(tail(refs), visiting, xae_alias_check_dfs(head(refs), visiting, done, smap), smap)
+    }
+}
+
+/// Detects direct or mutual cycles in type alias definitions via DFS and raises a Type error on cycles.
+pub fn xae_alias_check_dfs(nm: String, visiting: XaeStrSet, done: XaeStrSet, smap: XaeSymMap) -> XaeStrSet {
+    if visiting.contains_key(nm) {
+        xae_raise(concat("Type error: cyclic type alias ", nm))
+    } else if done.contains_key(nm) {
+        done
+    } else {
+        let arec = xae_lookup_alias(nm, smap);
+        if arec.is_none() {
+            map_put(done, nm, true)
+        } else {
+            let tpset = xae_tparam_set(al_at(arec, 0), HashMap::new());
+            let rhs = al_at(arec, 1);
+            let refs = xae_alias_refs_loop(rhs, tpset, smap, None);
+            let done1 = xae_alias_check_dfs_list(refs, map_put(visiting, nm, true), done, smap);
+            map_put(done1, nm, true)
+        }
+    }
+}
+
+/// Checks all registered type alias names in a batch for direct or mutual dependency cycles.
+pub fn xae_alias_check_all(names: XaeStrList, done: XaeStrSet, smap: XaeSymMap) -> XaeStrSet {
+    if names.is_none() {
+        done
+    } else {
+        xae_alias_check_all(tail(names), xae_alias_check_dfs(head(names), HashMap::new(), done, smap), smap)
+    }
+}
+
+/// Validates every element of a type argument list against declared types, arities, and in-scope type parameters.
+pub fn xae_validate_type_list(xs: Val, smap: Val, tpset: Val, intarg: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        xae_validate_type_expr(head(xs), smap, tpset, intarg);
+        xae_validate_type_list(tail(xs), smap, tpset, intarg)
+    } else {
+        xae_raise("Type error: malformed type argument list")
+    }
+}
+
+/// Strictly validates a surface type expression: !-uniqueness, builtin/user/alias arities, fn types, and scoped type params.
+pub fn xae_validate_type_expr(texpr: Val, smap: Val, tpset: Val, intarg: Val) -> Val {
+    if texpr.is_none() {
+        if al_truthy(intarg) {
+            xae_raise("Type error: invalid type argument nil")
+        } else {
+            true
+        }
+    } else if symbolp(texpr) {
+        let s = string_downcase(texpr.to_string());
+        if al_truthy(xae_sym_bang_p(texpr)) {
+            if al_truthy(intarg) {
+                xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
+            } else {
+                xae_check_bang_type(texpr);
+                true
+            }
+        } else if al_truthy(xae_atomic_type_sym_p(texpr)) {
+            if (al_truthy(intarg) && ((s == "t") || (s == "nil") || (s == "_"))) {
+                xae_raise(concat("Type error: invalid type argument ", s))
+            } else {
+                true
+            }
+        } else if al_truthy(xae_known_type_sym_p(texpr)) {
+            xae_raise(concat("Type error: invalid type expression ", s))
+        } else if tpset.contains_key(s) {
+            true
+        } else {
+            let ar = xae_lookup_tdecl_arity(s, smap);
+            if ar.is_none() {
+                xae_raise(concat("Type error: unknown type ", s))
+            } else if (ar == 0) {
+                true
+            } else {
+                xae_raise(concat("Type error: type ", s, " expects ", ar.to_string(), (if (ar == 1) { " type argument, got 0" } else { " type arguments, got 0" })))
+            }
+        }
+    } else if pairp(texpr) {
+        if (!((xae_proper_list_len_loop(texpr, 0) >= 0) && symbolp(head(texpr)) && (!head(texpr).is_none()))) {
+            xae_raise(concat("Type error: invalid type expression ", xae_format_sexp(texpr)))
+        } else {
+            let hd = head(texpr);
+            let args = tail(texpr);
+            let isb = xae_sym_bang_p(hd);
+            let s = (if al_truthy(isb) { xae_check_bang_type(hd) } else { string_downcase(hd.to_string()) });
+            let n = xae_proper_list_len_loop(args, 0);
+            if (al_truthy(isb) && al_truthy(intarg)) {
+                xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
+            } else if (al_truthy(isb) && (s == "vec")) {
+                if (!(n == 1)) {
+                    xae_raise("Type error: !vec expects 1 type argument")
+                } else {
+                    xae_validate_type_expr(head(args), smap, tpset, true)
+                }
+            } else if (al_truthy(isb) && (s == "map")) {
+                if (!(n == 2)) {
+                    xae_raise("Type error: !map expects 2 type arguments")
+                } else {
+                    xae_validate_type_list(args, smap, tpset, true)
+                }
+            } else if al_truthy(isb) {
+                xae_raise(concat("Type error: uniqueness annotation !", s, " cannot be parameterized"))
+            } else if ((s == "vec") || (s == "list") || (s == "pvec")) {
+                if (!(n == 1)) {
+                    xae_raise(concat("Type error: ", s, " expects 1 type argument"))
+                } else {
+                    xae_validate_type_expr(head(args), smap, tpset, true)
+                }
+            } else if ((s == "map") || (s == "pair")) {
+                if (!(n == 2)) {
+                    xae_raise(concat("Type error: ", s, " expects 2 type arguments"))
+                } else {
+                    xae_validate_type_list(args, smap, tpset, true)
+                }
+            } else if (s == "values") {
+                if (n < 1) {
+                    xae_raise("Type error: values expects at least 1 type argument")
+                } else {
+                    xae_validate_type_list(args, smap, tpset, true)
+                }
+            } else if (s == "struct") {
+                if ((!(n == 1)) || (!symbolp(head(args))) || head(args).is_none()) {
+                    xae_raise("Type error: invalid struct type specifier")
+                } else {
+                    true
+                }
+            } else if ((s == "fn") || (s == "function")) {
+                if ((!(n == 2)) || (xae_proper_list_len_loop(head(args), 0) < 0)) {
+                    xae_raise(concat("Type error: invalid ", s, " type specifier"))
+                } else {
+                    xae_validate_type_list(head(args), smap, tpset, true);
+                    xae_validate_type_expr(head(tail(args)), smap, tpset, true)
+                }
+            } else {
+                let ar = xae_lookup_tdecl_arity(s, smap);
+                if (!ar.is_none()) {
+                    if (!(n == ar)) {
+                        xae_raise(concat("Type error: type ", s, " expects ", ar.to_string(), (if (ar == 1) { " type argument, got " } else { " type arguments, got " }), n.to_string()))
+                    } else {
+                        xae_validate_type_list(args, smap, tpset, true)
+                    }
+                } else if al_truthy(xae_known_type_sym_p(hd)) {
+                    xae_raise(concat("Type error: type ", s, " expects 0 type arguments, got ", n.to_string()))
+                } else {
+                    xae_raise(concat("Type error: unknown parameterized type ", s))
+                }
+            }
+        }
+    } else {
+        xae_raise(concat("Type error: invalid type expression ", xae_format_sexp(texpr)))
+    }
+}
+
+/// Builds a simultaneous type-parameter substitution map pairing each formal tparam string with (expanded-type . node-size).
+pub fn xae_bind_tparam_sub(tps: Val, args: Val, szs: Val, acc: Val) -> Val {
+    if (tps.is_none() || args.is_none()) {
+        acc
+    } else {
+        xae_bind_tparam_sub(tail(tps), tail(args), tail(szs), map_put(acc, head(tps), cons(head(args), head(szs))))
+    }
+}
+
+/// Expands all type aliases across a list of type expressions while threading expanded node sizes and the shared budget.
+pub fn xae_expand_type_list_in(xs: Val, smap: Val, tpset: Val, submap: Val, visiting: Val, budget: Val, eacc: Val, szacc: Val, tot_sz: Val) -> Val {
+    if xs.is_none() {
+        (reverse(eacc), reverse(szacc), tot_sz, budget)
+    } else {
+        let (et, sz, b1) = xae_expand_type_in(head(xs), smap, tpset, submap, visiting, budget);
+        xae_expand_type_list_in(tail(xs), smap, tpset, submap, visiting, b1, cons(et, eacc), cons(sz, szacc), al_wrap((tot_sz + sz)))
+    }
+}
+
+/// Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
+pub fn xae_expand_type_in(texpr: Val, smap: Val, tpset: Val, submap: Val, visiting: Val, budget: Val) -> Val {
+    if (budget <= 0) {
+        xae_raise("Type error: type alias expansion limit exceeded")
+    } else {
+        let b0 = al_wrap((budget - 1));
+        if texpr.is_none() {
+            (None, 1, b0)
+        } else if symbolp(texpr) {
+            if al_truthy(xae_sym_bang_p(texpr)) {
+                (texpr, 1, b0)
+            } else {
+                let s = string_downcase(texpr.to_string());
+                if submap.contains_key(s) {
+                    let ent = submap.get(s);
+                    let sz = tail(ent);
+                    if (budget < sz) {
+                        xae_raise("Type error: type alias expansion limit exceeded")
+                    } else {
+                        (head(ent), sz, al_wrap((budget - sz)))
+                    }
+                } else if tpset.contains_key(s) {
+                    (texpr, 1, b0)
+                } else {
+                    let arec = xae_lookup_alias(s, smap);
+                    if arec.is_none() {
+                        (texpr, 1, b0)
+                    } else {
+                        let tps = al_at(arec, 0);
+                        let rhs = al_at(arec, 1);
+                        if (!tps.is_none()) {
+                            let want = xae_proper_list_len_loop(tps, 0);
+                            xae_raise(concat("Type error: type ", s, " expects ", want.to_string(), (if (want == 1) { " type argument, got 0" } else { " type arguments, got 0" })))
+                        } else if visiting.contains_key(s) {
+                            xae_raise(concat("Type error: cyclic type alias ", s))
+                        } else {
+                            xae_expand_type_in(rhs, smap, HashMap::new(), HashMap::new(), map_put(visiting, s, true), b0)
+                        }
+                    }
+                }
+            }
+        } else if (pairp(texpr) && symbolp(head(texpr)) && (!head(texpr).is_none())) {
+            let hd = head(texpr);
+            let args = tail(texpr);
+            let hs = string_downcase(hd.to_string());
+            if ((hs == "fn") || (hs == "function")) {
+                if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+                    let (eparams, _pszs, psz, b1) = xae_expand_type_list_in(head(args), smap, tpset, submap, visiting, b0, None, None, 0);
+                    let (eret, rsz, b2) = xae_expand_type_in(head(tail(args)), smap, tpset, submap, visiting, b1);
+                    (vec![hd, eparams, eret], al_wrap((1 + al_wrap((psz + rsz)))), b2)
+                } else {
+                    (texpr, 1, b0)
+                }
+            } else if (hs == "struct") {
+                if (pairp(args) && tail(args).is_none() && symbolp(head(args))) {
+                    let (et, esz, b1) = xae_expand_type_in(head(args), smap, tpset, submap, visiting, b0);
+                    ((if symbolp(et) { vec![hd, et] } else { et }), al_wrap((1 + esz)), b1)
+                } else {
+                    (texpr, 1, b0)
+                }
+            } else {
+                let arec = (if al_truthy(xae_sym_bang_p(hd)) { None } else { xae_lookup_alias(hs, smap) });
+                if arec.is_none() {
+                    let (eargs, _szs, asz, b1) = xae_expand_type_list_in(args, smap, tpset, submap, visiting, b0, None, None, 0);
+                    (cons(hd, eargs), al_wrap((1 + asz)), b1)
+                } else {
+                    let tps = al_at(arec, 0);
+                    let rhs = al_at(arec, 1);
+                    let want = xae_proper_list_len_loop(tps, 0);
+                    let got = xae_proper_list_len_loop(args, 0);
+                    if (!(want == got)) {
+                        xae_raise(concat("Type error: type ", hs, " expects ", want.to_string(), (if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))
+                    } else {
+                        let (eargs, eszs, _asz, b1) = xae_expand_type_list_in(args, smap, tpset, submap, visiting, b0, None, None, 0);
+                        if visiting.contains_key(hs) {
+                            xae_raise(concat("Type error: cyclic type alias ", hs))
+                        } else {
+                            xae_expand_type_in(rhs, smap, HashMap::new(), xae_bind_tparam_sub(tps, eargs, eszs, HashMap::new()), map_put(visiting, hs, true), b1)
+                        }
+                    }
+                }
+            }
+        } else {
+            (texpr, 1, b0)
+        }
+    }
+}
+
+/// Entry point expanding all type aliases in a type expression under a bounded 4096-node expansion budget.
+pub fn xae_expand_type(texpr: Val, smap: Val, tpset: Val, submap: Val, visiting: Val) -> Val {
+    let (et, _sz, _rem) = xae_expand_type_in(texpr, smap, tpset, submap, visiting, 4096);
+    et
+}
+
+/// Validates a surface type expression, expands all type aliases, and re-validates the expanded target type.
+pub fn xae_validate_and_expand_type(texpr: Val, smap: Val, tpset: Val) -> Val {
+    xae_validate_type_expr(texpr, smap, tpset, None);
+    let et = xae_expand_type(texpr, smap, tpset, HashMap::new(), HashMap::new());
+    xae_validate_type_expr(et, smap, tpset, None);
+    et
+}
+
+/// Walks elements of a quasiquoted vector literal to validate typed let annotations inside depth-0 unquote holes.
+pub fn xae_validate_qq_vec_types(v: Val, i: Val, n: Val, depth: Val, smap: Val, tpset: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        xae_validate_qq_types(al_at(v, i), depth, smap, tpset);
+        xae_validate_qq_vec_types(v, al_wrap((i + 1)), n, depth, smap, tpset)
+    }
+}
+
+/// Walks quasiquote templates (lists and vectors) to validate typed let annotations inside depth-0 unquote holes.
+pub fn xae_validate_qq_types(form: Val, depth: Val, smap: Val, tpset: Val) -> Val {
+    if vecp(form) {
+        xae_validate_qq_vec_types(form, 0, form.len(), depth, smap, tpset)
+    } else if (!pairp(form)) {
+        true
+    } else {
+        let hd = head(form);
+        let tl = tail(form);
+        if (symbolp(hd) && al_truthy({
+    let hn = string_downcase(hd.to_string());
+    ((hn == "unquote") || (hn == "unquote-splicing"))
+}) && pairp(tl) && tail(tl).is_none()) {
+            if (depth == 0) {
+                xae_validate_expr_types(head(tl), smap, tpset)
+            } else {
+                xae_validate_qq_types(head(tl), al_wrap((depth - 1)), smap, tpset)
+            }
+        } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "quasiquote") && pairp(tl) && tail(tl).is_none()) {
+            xae_validate_qq_types(head(tl), al_wrap((depth + 1)), smap, tpset)
+        } else {
+            xae_validate_qq_types(hd, depth, smap, tpset);
+            xae_validate_qq_types(tl, depth, smap, tpset)
+        }
+    }
+}
+
+/// Validates typed let annotations across both test and body expressions of every cond clause.
+pub fn xae_validate_cond_types(cls: Val, smap: Val, tpset: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else {
+        let cl = head(cls);
+        if pairp(cl) {
+            xae_validate_exprs_types(cl, smap, tpset);
+        } else {
+            xae_validate_expr_types(cl, smap, tpset);
+        }
+        xae_validate_cond_types(tail(cls), smap, tpset)
+    }
+}
+
+/// Validates type annotations and initializer expressions across a let/let*/par-let binding list.
+pub fn xae_validate_let_bnds_types(bnds: Val, smap: Val, tpset: Val) -> Val {
+    if (!pairp(bnds)) {
+        true
+    } else {
+        let b = head(bnds);
+        if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
+            let lhs = head(b);
+            if (pairp(lhs) && symbolp(head(lhs)) && pairp(tail(lhs)) && tail(tail(lhs)).is_none()) {
+                xae_validate_and_expand_type(head(tail(lhs)), smap, tpset);
+            } else {
+                true;
+            }
+            xae_validate_expr_types(head(tail(b)), smap, tpset);
+        } else {
+            true;
+        }
+        xae_validate_let_bnds_types(tail(bnds), smap, tpset)
+    }
+}
+
+/// Validates typed let annotations inside case clause bodies while skipping literal datum keys.
+pub fn xae_validate_case_types(cls: Val, smap: Val, tpset: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else {
+        let cl = head(cls);
+        if pairp(cl) {
+            xae_validate_exprs_types(tail(cl), smap, tpset);
+        } else {
+            true;
+        }
+        xae_validate_case_types(tail(cls), smap, tpset)
+    }
+}
+
+/// Validates typed let annotations inside match/recv-match guards, bodies, and :after timeouts while skipping patterns.
+pub fn xae_validate_match_types(cls: Val, isrecv: Val, smap: Val, tpset: Val) -> Val {
+    if (!pairp(cls)) {
+        true
+    } else {
+        let cl = head(cls);
+        if pairp(cl) {
+            let pat = head(cl);
+            let rem = tail(cl);
+            if (al_truthy(isrecv) && pairp(pat) && symbolp(head(pat)) && (string_downcase(head(pat).to_string()) == ":after") && pairp(tail(pat))) {
+                xae_validate_expr_types(head(tail(pat)), smap, tpset);
+                xae_validate_exprs_types(rem, smap, tpset);
+            } else if (pairp(rem) && symbolp(head(rem)) && (string_downcase(head(rem).to_string()) == ":when") && pairp(tail(rem))) {
+                xae_validate_exprs_types(tail(rem), smap, tpset);
+            } else {
+                xae_validate_exprs_types(rem, smap, tpset);
+            }
+        } else {
+            true;
+        }
+        xae_validate_match_types(tail(cls), isrecv, smap, tpset)
+    }
+}
+
+/// Recursively validates typed let annotations across a list of expressions under the active function tpset.
+pub fn xae_validate_exprs_types(exprs: Val, smap: Val, tpset: Val) -> Val {
+    if (!pairp(exprs)) {
+        true
+    } else {
+        xae_validate_expr_types(head(exprs), smap, tpset);
+        xae_validate_exprs_types(tail(exprs), smap, tpset)
+    }
+}
+
+/// Walks an expression tree to enforce scoped type-parameter and alias validation on all nested typed let forms.
+pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val) -> Val {
+    if (!pairp(expr)) {
+        true
+    } else {
+        let hd = head(expr);
+        let args = tail(expr);
+        if (!symbolp(hd)) {
+            xae_validate_exprs_types(expr, smap, tpset)
+        } else {
+            let hn = string_downcase(hd.to_string());
+            if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+                true
+            } else if (hn == "quasiquote") {
+                if (pairp(args) && tail(args).is_none()) {
+                    xae_validate_qq_types(head(args), 0, smap, tpset)
+                } else {
+                    true
+                }
+            } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
+                if pairp(args) {
+                    xae_validate_let_bnds_types(head(args), smap, tpset);
+                    xae_validate_exprs_types(tail(args), smap, tpset)
+                } else {
+                    true
+                }
+            } else if ((hn == "lambda") || (hn == "mv-let") || (hn == "bind")) {
+                if pairp(args) {
+                    xae_validate_exprs_types(tail(args), smap, tpset)
+                } else {
+                    true
+                }
+            } else if (hn == "case") {
+                if pairp(args) {
+                    xae_validate_expr_types(head(args), smap, tpset);
+                    xae_validate_case_types(tail(args), smap, tpset)
+                } else {
+                    true
+                }
+            } else if (hn == "cond") {
+                xae_validate_cond_types(args, smap, tpset)
+            } else if (hn == "match") {
+                if pairp(args) {
+                    xae_validate_expr_types(head(args), smap, tpset);
+                    xae_validate_match_types(tail(args), None, smap, tpset)
+                } else {
+                    true
+                }
+            } else if (hn == "recv-match") {
+                xae_validate_match_types(args, true, smap, tpset)
+            } else if (hn == "type") {
+                xae_raise("Type error: type alias declaration must be at top level or inside a module")
+            } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local") || (hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "export")) {
+                true
+            } else {
+                xae_validate_exprs_types(args, smap, tpset)
+            }
+        }
+    }
+}
+
+/// Validates typed let annotations in top-level expressions (descending into top-level progn) using an empty tpset.
+pub fn xae_validate_top_types(forms: Val, smap: Val) -> Val {
+    if forms.is_none() {
+        true
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && (string_downcase(head(f).to_string()) == "progn") && al_truthy(xae_proper_list_p(f))) {
+            xae_validate_top_types(tail(f), smap);
+        } else if (pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && (string_downcase(head(f).to_string()) == "type")) {
+            true;
+        } else {
+            xae_validate_expr_types(f, smap, HashMap::new());
+        }
+        xae_validate_top_types(tail(forms), smap)
     }
 }
 
@@ -2647,57 +3429,135 @@ pub fn xae_unbang_type_str(sym_2: Val) -> Val {
 }
 
 /// Checks that every element of a list is a well-formed type expression.
-pub fn xae_type_expr_list_p(xs: Val, smap: Val) -> Val {
+pub fn xae_type_expr_list_p(xs: Val, smap: Val, tpset: Val) -> Val {
     if xs.is_none() {
         true
-    } else if (pairp(xs) && al_truthy(xae_type_expr_p(head(xs), smap))) {
-        xae_type_expr_list_p(tail(xs), smap)
+    } else if (pairp(xs) && al_truthy(xae_type_expr_p(head(xs), smap, tpset))) {
+        xae_type_expr_list_p(tail(xs), smap, tpset)
     } else {
         None
     }
 }
 
 /// Recognizes valid type expressions so return-type refinements (T pred) are not confused with parameterized types.
-pub fn xae_type_expr_p(expr: Val, smap: Val) -> Val {
+pub fn xae_type_expr_p(expr: Val, smap: Val, tpset: Val) -> Val {
     if symbolp(expr) {
         let s = xae_unbang_type_str(expr);
-        al_or(xae_known_type_sym_p(expr), || al_or(xae_sym_bang_p(expr), || {
+        al_or(xae_known_type_sym_p(expr), || al_or((if al_truthy(xae_sym_bang_p(expr)) { xae_type_fbip_base_p(s) } else { None }), || (if tpset.contains_key(string_downcase(expr.to_string())) { true } else { {
     let ar = xae_lookup_tdecl_arity(s, smap);
     ((!ar.is_none()) && (ar == 0))
-}))
+} })))
     } else if (pairp(expr) && (xae_proper_list_len_loop(expr, 0) >= 0) && symbolp(head(expr)) && (!head(expr).is_none()) && (!(al_eq(head(expr), true)))) {
         let hd = head(expr);
         let args = tail(expr);
+        let raw_s = string_downcase(hd.to_string());
+        let is_bang = xae_sym_bang_p(hd);
         let s = xae_unbang_type_str(hd);
         let n = xae_proper_list_len_loop(args, 0);
-        if ((s == "list") || (s == "vec")) {
-            (if (n == 1) { xae_type_expr_p(head(args), smap) } else { None })
+        if (al_truthy(is_bang) && (s == "vec")) {
+            (if (n == 1) { xae_type_expr_p(head(args), smap, tpset) } else { None })
+        } else if (al_truthy(is_bang) && (s == "map")) {
+            (if (n == 2) { xae_type_expr_list_p(args, smap, tpset) } else { None })
+        } else if al_truthy(is_bang) {
+            None
+        } else if ((s == "list") || (s == "vec") || (s == "pvec")) {
+            (if (n == 1) { xae_type_expr_p(head(args), smap, tpset) } else { None })
         } else if ((s == "map") || (s == "pair")) {
-            (if (n == 2) { xae_type_expr_list_p(args, smap) } else { None })
+            (if (n == 2) { xae_type_expr_list_p(args, smap, tpset) } else { None })
         } else if (s == "values") {
-            xae_type_expr_list_p(args, smap)
+            xae_type_expr_list_p(args, smap, tpset)
         } else if (s == "struct") {
-            (if (n == 1) { xae_type_expr_p(head(args), smap) } else { None })
+            (if (n == 1) { xae_type_expr_p(head(args), smap, tpset) } else { None })
         } else if ((s == "fn") || (s == "function")) {
-            (if (n == 2) { (if (xae_proper_list_len_loop(head(args), 0) >= 0) { (if al_truthy(xae_type_expr_list_p(head(args), smap)) { xae_type_expr_p(head(tail(args)), smap) } else { None }) } else { None }) } else { None })
+            (if (n == 2) { (if (xae_proper_list_len_loop(head(args), 0) >= 0) { (if al_truthy(xae_type_expr_list_p(head(args), smap, tpset)) { xae_type_expr_p(head(tail(args)), smap, tpset) } else { None }) } else { None }) } else { None })
         } else {
-            let ar = xae_lookup_tdecl_arity(string_downcase(hd.to_string()), smap);
-            (if (!ar.is_none()) { (if (ar > 0) { (if (n == ar) { xae_type_expr_list_p(args, smap) } else { None }) } else { None }) } else { None })
+            let ar = xae_lookup_tdecl_arity(raw_s, smap);
+            (if (!ar.is_none()) { (if (ar > 0) { (if (n == ar) { xae_type_expr_list_p(args, smap, tpset) } else { None }) } else { None }) } else { None })
         }
     } else {
         None
     }
 }
 
+/// Explicit-stack walk checking whether a return-annotation subform contains an unquoted reference to result.
+pub fn xae_ret_mentions_result_loop(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let expr = head(stk);
+        let rem = tail(stk);
+        if (symbolp(expr) && (!expr.is_none())) {
+            if (string_downcase(expr.to_string()) == "result") {
+                true
+            } else {
+                xae_ret_mentions_result_loop(rem)
+            }
+        } else if pairp(expr) {
+            let hd = head(expr);
+            if (symbolp(hd) && (!hd.is_none()) && al_truthy({
+    let hn = string_downcase(hd.to_string());
+    ((hn == "quote") || (hn == "__xa_vec_lit"))
+})) {
+                xae_ret_mentions_result_loop(rem)
+            } else {
+                xae_ret_mentions_result_loop(cons(hd, cons(tail(expr), rem)))
+            }
+        } else {
+            xae_ret_mentions_result_loop(rem)
+        }
+    }
+}
+
+/// Detects whether a return-annotation subform mentions result, distinguishing refinement predicates from type args.
+pub fn xae_ret_mentions_result_p(expr: Val) -> Val {
+    xae_ret_mentions_result_loop(vec![expr])
+}
+
+/// Recognizes known refinement predicate head operators to distinguish (list (= x 999)) from invalid (vec (Bogus)).
+pub fn xae_ret_pred_head_p(p0: Val) -> Val {
+    (if pairp(p0) { (if symbolp(head(p0)) { (if (!head(p0).is_none()) { {
+    let s = string_downcase(head(p0).to_string());
+    ((s == "=") || ((s == "<") || ((s == ">") || ((s == "<=") || ((s == ">=") || ((s == "fx=") || ((s == "fx<") || ((s == "fx>") || ((s == "fx<=") || ((s == "fx>=") || ((s == "f64=") || ((s == "f64<") || ((s == "f64>") || ((s == "f64<=") || ((s == "f64>=") || ((s == "and") || ((s == "or") || ((s == "not") || ((s == "eq") || ((s == "equal") || ((s == "null") || ((s == "pairp") || ((s == "vecp") || ((s == "pvecp") || ((s == "mapp") || ((s == "numberp") || ((s == "stringp") || (s == "symbolp"))))))))))))))))))))))))))))
+} } else { None }) } else { None }) } else { None })
+}
+
 /// Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations.
-pub fn xae_split_ret_refinement(rawret: Val, smap: Val) -> Val {
+pub fn xae_split_ret_refinement(rawret: Val, smap: Val, tpset: Val) -> Val {
     if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
         let t0 = head(rawret);
         let p0 = head(tail(rawret));
-        if al_eq(p0, sym("result")) {
+        let res_tp = tpset.contains_key("result");
+        let has_res = (if (!al_truthy(res_tp)) { xae_ret_mentions_result_p(p0) } else { None });
+        if ((!al_truthy(res_tp)) && al_eq(p0, sym("result"))) {
             cons(t0, p0)
-        } else if ((!pairp(p0)) || al_truthy(xae_type_expr_p(rawret, smap))) {
+        } else if (!pairp(p0)) {
             cons(rawret, None)
+        } else if (symbolp(t0) && (!t0.is_none())) {
+            let ts = string_downcase(t0.to_string());
+            if ((ts == "values") || (ts == "fn") || (ts == "function") || (ts == "struct")) {
+                cons(rawret, None)
+            } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec") || (ts == "map") || (ts == "!map") || (ts == "pair")) {
+                if (al_truthy(has_res) || al_truthy(xae_ret_pred_head_p(p0))) {
+                    cons(t0, p0)
+                } else {
+                    cons(rawret, None)
+                }
+            } else {
+                let ar = xae_lookup_tdecl_arity(ts, smap);
+                if ((!ar.is_none()) && (ar > 0)) {
+                    if ((ar == 1) && (!al_truthy(has_res)) && al_truthy(xae_type_expr_p(p0, smap, tpset))) {
+                        cons(rawret, None)
+                    } else if al_truthy(has_res) {
+                        cons(t0, p0)
+                    } else {
+                        cons(rawret, None)
+                    }
+                } else if al_truthy(xae_type_expr_p(rawret, smap, tpset)) {
+                    cons(rawret, None)
+                } else {
+                    cons(t0, p0)
+                }
+            }
         } else {
             cons(t0, p0)
         }
@@ -2772,7 +3632,7 @@ pub fn xae_split_defun_cap(rest: Val) -> Val {
 }
 
 /// Tail-recursively prepends reversed list elements onto a target list.
-pub fn xae_rev_append(rxs: Val, tail_2: Val) -> Val {
+pub fn xae_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
     if rxs.is_none() {
         tail_2
     } else {
@@ -2798,17 +3658,17 @@ pub fn xae_split_contracts_loop(forms: Val, reqs_rev: Val, ens_rev: Val, decs_re
     }
 }
 
-/// Strips type annotations from parameter or field declarations while validating ! uniqueness types.
-pub fn xae_strip_param_types_loop(xs: Val, who: Val, acc: Val) -> Val {
+/// Strips type annotations from parameter or field declarations while validating and expanding types in scope.
+pub fn xae_strip_param_types_loop(xs: Val, who: String, smap: XaeSymMap, tpset: XaeStrSet, acc: XaeSymList) -> XaeSymList {
     if xs.is_none() {
         reverse(acc)
     } else if pairp(xs) {
         let p = head(xs);
         if symbolp(p) {
-            xae_strip_param_types_loop(tail(xs), who, cons(p, acc))
+            xae_strip_param_types_loop(tail(xs), who, smap, tpset, cons(p, acc))
         } else if (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && tail(tail(p)).is_none()) {
-            xae_validate_type_expr_bangs(head(tail(p)));
-            xae_strip_param_types_loop(tail(xs), who, cons(head(p), acc))
+            xae_validate_and_expand_type(head(tail(p)), smap, tpset);
+            xae_strip_param_types_loop(tail(xs), who, smap, tpset, cons(head(p), acc))
         } else {
             xae_raise(concat(who, " expects symbol or (name type), got ", xae_format_sexp(p)))
         }
@@ -2818,24 +3678,24 @@ pub fn xae_strip_param_types_loop(xs: Val, who: Val, acc: Val) -> Val {
 }
 
 /// Extracts bare parameter/field symbol names from an optionally typed declaration list.
-pub fn xae_strip_param_types(xs: Val, who: Val) -> Val {
-    xae_strip_param_types_loop(xs, who, None)
+pub fn xae_strip_param_types(xs: Val, who: String, smap: XaeSymMap, tpset: XaeStrSet) -> XaeSymList {
+    xae_strip_param_types_loop(xs, who, smap, tpset, None)
 }
 
-/// Parses def/lambda parameters of shape x, (x T), or refined (x T pred), collecting inline requires predicates.
-pub fn xae_parse_params_with_reqs_loop(xs: Val, who: Val, pacc: Val, racc: Val) -> Val {
+/// Parses def/lambda parameters of shape x, (x T), or refined (x T pred), validating types and collecting inline requires.
+pub fn xae_parse_params_with_reqs_loop(xs: Val, who: Val, smap: Val, tpset: Val, pacc: Val, racc: Val) -> Val {
     if xs.is_none() {
         cons(reverse(pacc), reverse(racc))
     } else if pairp(xs) {
         let p = head(xs);
         if symbolp(p) {
-            xae_parse_params_with_reqs_loop(tail(xs), who, cons(p, pacc), racc)
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, cons(p, pacc), racc)
         } else if (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && tail(tail(p)).is_none()) {
-            xae_validate_type_expr_bangs(head(tail(p)));
-            xae_parse_params_with_reqs_loop(tail(xs), who, cons(head(p), pacc), racc)
+            xae_validate_and_expand_type(head(tail(p)), smap, tpset);
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, cons(head(p), pacc), racc)
         } else if (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && pairp(tail(tail(p))) && tail(tail(tail(p))).is_none()) {
-            xae_validate_type_expr_bangs(head(tail(p)));
-            xae_parse_params_with_reqs_loop(tail(xs), who, cons(head(p), pacc), cons(nth(2, p), racc))
+            xae_validate_and_expand_type(head(tail(p)), smap, tpset);
+            xae_parse_params_with_reqs_loop(tail(xs), who, smap, tpset, cons(head(p), pacc), cons(nth(2, p), racc))
         } else {
             xae_raise(concat(who, " expects symbol, (name type), or (name type pred), got ", xae_format_sexp(p)))
         }
@@ -2858,8 +3718,8 @@ pub fn xae_reject_typed_binders(ps: Val) -> Val {
 }
 
 /// Extracts parameter names and any inline refinement predicates from a function parameter list.
-pub fn xae_parse_params_with_reqs(xs: Val, who: Val) -> Val {
-    xae_parse_params_with_reqs_loop(xs, who, None, None)
+pub fn xae_parse_params_with_reqs(xs: Val, who: Val, smap: Val, tpset: Val) -> Val {
+    xae_parse_params_with_reqs_loop(xs, who, smap, tpset, None, None)
 }
 
 /// Runtime type descriptors (mirror of the compiler's normalised types):
@@ -2868,13 +3728,13 @@ pub fn xae_parse_params_with_reqs(xs: Val, who: Val) -> Val {
 ///   "u8-vec" "vec" "map" "pid" "pair" "list" "fn"
 ///   (name-sym . dtype-key-sym)  struct / data type reference
 /// Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
-pub fn xae_struct_pt(s: Val) -> Val {
+pub fn xae_struct_pt(s: String) -> (Symbol, Symbol) {
     cons(string_to_symbol(s), string_to_symbol(concat("__dtype:", s)))
 }
 
 /// Normalizes a lowercase atomic type name into the evaluator's compact runtime type descriptor.
 pub fn xae_norm_sym_type(s: Val) -> Val {
-    if ((s == "any") || (s == "t") || (s == "nil")) {
+    if ((s == "any") || (s == "t") || (s == "nil") || (s == "_")) {
         0
     } else if ((s == "i64") || (s == "int") || (s == "fixnum")) {
         1
@@ -2890,7 +3750,7 @@ pub fn xae_norm_sym_type(s: Val) -> Val {
         s
     } else if ((s == "vec") || (s == "vector")) {
         "vec"
-    } else if ((s == "map") || (s == "pid") || (s == "pair") || (s == "list")) {
+    } else if ((s == "pvec") || (s == "map") || (s == "pid") || (s == "pair") || (s == "list")) {
         s
     } else if ((s == "fn") || (s == "function")) {
         "fn"
@@ -2899,8 +3759,9 @@ pub fn xae_norm_sym_type(s: Val) -> Val {
     }
 }
 
-/// Normalizes a surface type expression (stripping ! and erasing generic type params) into a runtime descriptor.
-pub fn xae_norm_type(typ: Val, tpset: Val) -> Val {
+/// Normalizes a surface type expression (expanding aliases, stripping !, and erasing generic type params) into a runtime descriptor.
+pub fn xae_norm_type(typ0: Val, tpset: Val, smap: Val) -> Val {
+    let typ = xae_expand_type(typ0, smap, tpset, HashMap::new(), HashMap::new());
     if typ.is_none() {
         0
     } else if symbolp(typ) {
@@ -2913,9 +3774,11 @@ pub fn xae_norm_type(typ: Val, tpset: Val) -> Val {
             xae_norm_sym_type(s)
         }
     } else if (pairp(typ) && symbolp(head(typ))) {
-        let hs = string_downcase(head(typ).to_string());
-        if ((hs == "vec") || (hs == "list") || (hs == "map") || (hs == "pair") || (hs == "fn")) {
+        let hs = xae_unbang_type_str(head(typ));
+        if ((hs == "vec") || (hs == "pvec") || (hs == "list") || (hs == "map") || (hs == "pair")) {
             hs
+        } else if ((hs == "fn") || (hs == "function")) {
+            "fn"
         } else if (hs == "values") {
             0
         } else if ((hs == "struct") && pairp(tail(typ)) && symbolp(head(tail(typ)))) {
@@ -2936,12 +3799,13 @@ pub fn xae_values_type_p(typ: Val) -> Val {
     (pairp(typ) && (symbolp(head(typ)) && (string_downcase(head(typ).to_string()) == "values")))
 }
 
-/// Produces the return-type check marker for a -> annotation, preserving multi-values only for -> (values ...).
-pub fn xae_ret_marker(typ: Val) -> Val {
+/// Produces the return-type check marker for a -> annotation, expanding aliases and preserving multi-values for -> (values ...).
+pub fn xae_ret_marker(typ0: Val, tpset: Val, smap: Val) -> Val {
+    let typ = xae_expand_type(typ0, smap, tpset, HashMap::new(), HashMap::new());
     if al_truthy(xae_values_type_p(typ)) {
         None
     } else {
-        let nt = xae_norm_type(typ, HashMap::new());
+        let nt = xae_norm_type(typ, tpset, smap);
         if (nt == 0) {
             "any"
         } else {
@@ -2991,9 +3855,11 @@ pub fn xae_type_ok_p(pt: Val, v: Val, smap: Val) -> Val {
     } else if (pt == "pair") {
         pairp(v)
     } else if (pt == "fn") {
-        functionp(v)
+        (if al_truthy(functionp(v)) { (!al_truthy(xae_futurep(v))) } else { None })
     } else if (pt == "vec") {
         vecp(v)
+    } else if (pt == "pvec") {
+        pvecp(v)
     } else if (pt == "map") {
         mapp(v)
     } else if (pt == "slice") {
@@ -3064,12 +3930,12 @@ pub fn xae_check_rets(pend: Val, v: Val, smap: Val, cname: Val) -> Val {
 }
 
 /// Identifies type descriptors (nil, any/0, bool) that impose no runtime representation check.
-pub fn xae_pt_trivial_p(pt: Val) -> Val {
+pub fn xae_pt_trivial_p(pt: Val) -> bool {
     (pt.is_none() || ((pt == 0) || (pt == "bool")))
 }
 
-/// Tests whether a return-type descriptor is already registered in the current tail frame's pending list.
-pub fn xae_pt_in(pt: Val, xs: Val) -> Val {
+/// Tests whether a value is already present (by equal) in a proper list.
+pub fn xae_pt_in<A>(pt: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if (pt == head(xs)) {
@@ -3106,23 +3972,19 @@ pub fn xae_eval_seq_rt(body: Val, lenv: Val, cgenv: Val, rt: Val, cname: Val) ->
 }
 
 /// Extracts normalized runtime type descriptors for each parameter in a function signature.
-pub fn xae_params_ptypes(xs: Val, tpset: Val) -> Val {
+pub fn xae_params_ptypes(xs: Val, tpset: Val, smap: Val) -> Val {
     if pairp(xs) {
-        cons((if (pairp(head(xs)) && pairp(tail(head(xs)))) { xae_norm_type(head(tail(head(xs))), tpset) } else { 0 }), xae_params_ptypes(tail(xs), tpset))
+        cons((if (pairp(head(xs)) && pairp(tail(head(xs)))) { xae_norm_type(head(tail(head(xs))), tpset, smap) } else { 0 }), xae_params_ptypes(tail(xs), tpset, smap))
     } else {
         None
     }
 }
 
 /// Checks whether every parameter type descriptor is untyped (0) so call-time type checks can be skipped.
-pub fn xae_all_trivial_p(pts: Val) -> Val {
-    if pts.is_none() {
-        true
-    } else if (head(pts) == 0) {
-        xae_all_trivial_p(tail(pts))
-    } else {
-        None
-    }
+pub fn xae_all_trivial_p(pts: Vec<Val>) -> bool {
+    xae_list_all_p((|pt| {
+    (pt == 0)
+}), pts)
 }
 
 /// Heuristic distinguishing a single typed struct field (f T) from a list of untyped field names.
@@ -3161,36 +4023,30 @@ pub fn xae_defstruct_raw_fields(r2: Val, tpset: Val, smap: Val) -> Val {
 }
 
 /// Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
-pub fn xae_field_pts(raw_fields: Val, tpset: Val) -> Val {
+pub fn xae_field_pts(raw_fields: Val, tpset: Val, smap: Val) -> Val {
     if pairp(raw_fields) {
-        cons((if (pairp(head(raw_fields)) && pairp(tail(head(raw_fields)))) { xae_norm_type(head(tail(head(raw_fields))), tpset) } else { 0 }), xae_field_pts(tail(raw_fields), tpset))
+        cons((if (pairp(head(raw_fields)) && pairp(tail(head(raw_fields)))) { xae_norm_type(head(tail(head(raw_fields))), tpset, smap) } else { 0 }), xae_field_pts(tail(raw_fields), tpset, smap))
     } else {
         None
     }
 }
 
 /// Detects unboxed all-i64 structs (1..6 fields, non-generic) whose fields accept full 64-bit raw i64s in AOT.
-pub fn xae_all_i64_pts_p(pts: Val) -> Val {
-    if pts.is_none() {
-        true
-    } else if (head(pts) == 1) {
-        xae_all_i64_pts_p(tail(pts))
-    } else {
-        None
-    }
+pub fn xae_all_i64_pts_p(pts: Vec<Val>) -> bool {
+    xae_list_all_p((|pt| {
+    (pt == 1)
+}), pts)
 }
 
 /// Replaces fixnum-i64 descriptors with "i64raw" descriptors for unboxed all-i64 struct constructors and updaters.
-pub fn xae_raw_i64_pts(pts: Val) -> Val {
-    if pts.is_none() {
-        None
-    } else {
-        cons("i64raw", xae_raw_i64_pts(tail(pts)))
-    }
+pub fn xae_raw_i64_pts(pts: Vec<Val>) -> XaeStrList {
+    xae_list_map_acc((|_p| {
+    "i64raw"
+}), pts, None)
 }
 
 /// Returns nil when all parameter descriptors are trivial so closures omit unnecessary runtime type checks.
-pub fn xae_opt_pts(pts: Val) -> Val {
+pub fn xae_opt_pts(pts: Vec<Val>) -> Vec<Val> {
     if al_truthy(xae_all_trivial_p(pts)) {
         None
     } else {
@@ -3198,8 +4054,8 @@ pub fn xae_opt_pts(pts: Val) -> Val {
     }
 }
 
-/// Builds a lookup map of generic type parameter names to erase them during runtime type normalization.
-pub fn xae_tparam_set(tps: Val, acc: Val) -> Val {
+/// Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
+pub fn xae_tparam_set<K>(tps: Vec<K>, acc: HashMap<K, bool>) -> HashMap<K, bool> {
     if tps.is_none() {
         acc
     } else {
@@ -3234,18 +4090,19 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
         let tpset = xae_tparam_set(tparams, HashMap::new());
         let sname = string_to_symbol(nstr);
         let smap = xae_genv_structs(genv);
+        let smap0 = map_put(smap, string_to_symbol(concat("__typ_decl:", nstr)), ntparams);
         let r2 = tail(args);
-        let raw_fields = xae_defstruct_raw_fields(r2, tpset, smap);
-        let fields = xae_strip_param_types(raw_fields, "defstruct");
+        let raw_fields = xae_defstruct_raw_fields(r2, tpset, smap0);
+        let fields = xae_strip_param_types(raw_fields, "defstruct", smap0, tpset);
         let nf = xae_proper_list_len_loop(fields, 0);
-        let pts = xae_field_pts(raw_fields, tpset);
+        let pts = xae_field_pts(raw_fields, tpset, smap0);
         let rawi64 = (if (ntparams == 0) { (if (nf >= 1) { (if (nf <= 6) { xae_all_i64_pts_p(pts) } else { None }) } else { None }) } else { None });
         let cpts = (if al_truthy(rawi64) { xae_raw_i64_pts(pts) } else { pts });
         let tag = string_to_symbol(concat("__struct_", nstr));
         let mp = xae_split_mod_prefix(nstr);
         let mksym = string_to_symbol(concat(head(mp), "make-", tail(mp)));
         let predsym = string_to_symbol(concat(nstr, "-p"));
-        let smap1 = map_put(map_put(smap, sname, cons(tag, nf)), string_to_symbol(concat("__typ_decl:", nstr)), ntparams);
+        let smap1 = map_put(smap0, sname, cons(tag, nf));
         let g1 = xae_genv_with_structs(genv, smap1);
         let g2 = xae_env_define_global(mksym, xae_make_clo_t(fields, vec![cons(sym("vec"), cons(vec![sym("quote"), tag], fields))], None, g1, mksym.to_string(), None, None, None, xae_opt_pts(cpts), None), g1);
         let g3 = xae_env_define_global(predsym, xae_make_clo(vec![sym("v")], vec![vec![sym("and"), vec![sym("vecp"), sym("v")], vec![sym("and"), vec![sym("fx="), vec![sym("vec-len"), sym("v")], al_wrap((nf + 1))], vec![sym("eq"), vec![sym("vec-ref"), sym("v"), 0], vec![sym("quote"), tag]]]]], None, g2, predsym.to_string()), g2);
@@ -3303,8 +4160,8 @@ pub fn xae_data_validate_loop(tstr: Val, variants: Val, k: Val, smap: Val, seen:
                 xae_raise(concat("Data error: duplicate variant name ", vlow))
             } else {
                 let raw_fields = (if pairp(v) { tail(v) } else { None });
-                let fields = xae_strip_param_types(raw_fields, "data");
-                xae_data_validate_loop(tstr, tail(variants), al_wrap((k + 1)), smap, map_put(seen, vlow, true), cons(vec![vsym, fields, xae_field_pts(raw_fields, tpset)], acc), tpset)
+                let fields = xae_strip_param_types(raw_fields, "data", smap, tpset);
+                xae_data_validate_loop(tstr, tail(variants), al_wrap((k + 1)), smap, map_put(seen, vlow, true), cons(vec![vsym, fields, xae_field_pts(raw_fields, tpset, smap)], acc), tpset)
             }
         }
     }
@@ -3352,8 +4209,9 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
                 xae_raise(concat("Data error: tag hash collision for ", tlow))
             }
         } else {
-            let vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap, HashMap::new(), None, xae_tparam_set(al_at(hinfo, 2), HashMap::new()));
-            let g1 = xae_genv_with_structs(genv, map_put(map_put(map_put(smap, bkey, tlow), string_to_symbol(concat("__typ_decl:", tlow)), ntparams), string_to_symbol(concat("__dtype:", tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0))));
+            let smap0 = map_put(smap, string_to_symbol(concat("__typ_decl:", tlow)), ntparams);
+            let vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, HashMap::new(), None, xae_tparam_set(al_at(hinfo, 2), HashMap::new()));
+            let g1 = xae_genv_with_structs(genv, map_put(map_put(smap0, bkey, tlow), string_to_symbol(concat("__dtype:", tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0))));
             let (arities, g2) = xae_data_commit_loop(vspecs, base_tag, 0, g1, None, xae_struct_pt(tlow));
             let nv = xae_proper_list_len_loop(arities, 0);
             let tpredsym = string_to_symbol(concat(tlow, "-p"));
@@ -3362,6 +4220,34 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
     xae_env_define_global(tpredsym, xae_make_clo(vec![sym("v")], vec![vec![sym("and"), vec![sym("vecp"), sym("v")], vec![sym("and"), vec![sym("fx>="), vec![sym("vec-len"), sym("v")], 1], vec![sym("and"), vec![sym("numberp"), vec![sym("vec-ref"), sym("v"), 0]], vec![sym("let"), vec![vec![sym("idx"), vec![sym("fx-"), vec![sym("vec-ref"), sym("v"), 0], base_tag]]], vec![sym("and"), vec![sym("fx>="), sym("idx"), 0], vec![sym("and"), vec![sym("fx<"), sym("idx"), nv], vec![sym("fx="), vec![sym("vec-len"), sym("v")], vec![sym("fx+"), vec![sym("vec-ref"), vec![sym("quote"), avec], sym("idx")], 1]]]]]]]]], None, g2, tpredsym.to_string()), g2)
 } });
             (tname, g3)
+        }
+    }
+}
+
+/// Evaluates a (type Alias Target) or (type (Alias T ...) Target) declaration as a no-op returning nil after validation.
+pub fn xae_eval_type(args: Val, genv: Val) -> Val {
+    if (!(xae_proper_list_len_loop(args, 0) == 2)) {
+        xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+    } else {
+        let hinfo = xae_parse_type_alias_hdr(head(args));
+        let aname = al_at(hinfo, 0);
+        let ntparams = al_at(hinfo, 1);
+        let tparams = al_at(hinfo, 2);
+        let rhs = head(tail(args));
+        let smap = xae_genv_structs(genv);
+        let prev = xae_lookup_alias(aname, smap);
+        let decl = xae_lookup_tdecl_arity(aname, smap);
+        if ((!prev.is_none()) && (al_at(prev, 0) == tparams) && (al_at(prev, 1) == rhs)) {
+            (None, genv)
+        } else if (!prev.is_none()) {
+            xae_raise(concat("Type error: duplicate type alias ", aname))
+        } else if (!decl.is_none()) {
+            xae_raise(concat("Type error: duplicate type definition ", aname))
+        } else {
+            let smap1 = map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", aname)), ntparams), string_to_symbol(concat("__typ_alias:", aname)), vec![tparams, rhs]);
+            let _cyc = xae_alias_check_dfs(aname, HashMap::new(), HashMap::new(), smap1);
+            let _val = xae_validate_and_expand_type(rhs, smap1, xae_tparam_set(tparams, HashMap::new()));
+            (None, xae_genv_with_structs(genv, smap1))
         }
     }
 }
@@ -3593,7 +4479,7 @@ pub fn xae_eval_special(hd: Val, args: Val, lenv: Val, genv: Val) -> Val {
         } else {
             let vars = {
     xae_reject_typed_binders(head(args));
-    xae_strip_param_types(head(args), "mv-let")
+    xae_strip_param_types(head(args), "mv-let", xae_genv_structs(genv), HashMap::new())
 };
             let prod_e = head(tail(args));
             let body = tail(tail(args));
@@ -3650,25 +4536,28 @@ pub fn xae_eval_special(hd: Val, args: Val, lenv: Val, genv: Val) -> Val {
             xae_raise("lambda requires params and body")
         } else {
             let _tb = xae_reject_typed_binders(head(args));
-            let pinfo = xae_parse_params_with_reqs(head(args), "lambda");
+            let pinfo = xae_parse_params_with_reqs(head(args), "lambda", xae_genv_structs(genv), HashMap::new());
             let params = head(pinfo);
             let preqs = tail(pinfo);
             let body = tail(args);
             (xae_make_clo_cd(params, body, lenv, genv, "<lambda>", preqs, None, None), genv)
         }
     } else if (al_eq(hd, sym("defun")) || al_eq(hd, sym("defun-local")) || al_eq(hd, sym("def")) || al_eq(hd, sym("def-"))) {
-        if ((!pairp(args)) || (!symbolp(head(args))) || (!pairp(tail(args))) || (!pairp(tail(tail(args))))) {
+        if ((!pairp(args)) || (!pairp(tail(args))) || (!pairp(tail(tail(args))))) {
             xae_raise("defun requires name, params, and body")
         } else {
-            let fname = head(args);
-            let pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun");
+            let hinfo = xae_parse_fn_hdr(head(args));
+            let fname = al_at(hinfo, 0);
+            let tpset = al_at(hinfo, 2);
+            let smap = xae_genv_structs(genv);
+            let pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset);
             let params = head(pinfo);
             let preqs = tail(pinfo);
             let after = tail(tail(args));
             let has_ret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
             let rawret = (if al_truthy(has_ret) { (if (pairp(tail(after)) && pairp(tail(tail(after)))) { head(tail(after)) } else { xae_raise("defun -> requires return type and body") }) } else { None });
-            let _retchk = (if al_truthy(has_ret) { xae_validate_type_expr_bangs(rawret) } else { true });
-            let rpair = (if al_truthy(has_ret) { xae_split_ret_refinement(rawret, xae_genv_structs(genv)) } else { cons(None, None) });
+            let rpair = (if al_truthy(has_ret) { xae_split_ret_refinement(rawret, smap, tpset) } else { cons(None, None) });
+            let _retchk = (if al_truthy(has_ret) { xae_validate_and_expand_type(head(rpair), smap, tpset) } else { true });
             let rpred = tail(rpair);
             let after1 = (if al_truthy(has_ret) { tail(tail(after)) } else { after });
             let rem = xae_split_defun_cap(after1);
@@ -3678,7 +4567,11 @@ pub fn xae_eval_special(hd: Val, args: Val, lenv: Val, genv: Val) -> Val {
             let ens = (if rpred.is_none() { ens0 } else { cons(rpred, ens0) });
             let decs = al_at(cinfo, 2);
             let body = al_at(cinfo, 3);
-            let clo = xae_make_clo_t(params, body, lenv, genv, fname.to_string(), reqs, ens, decs, xae_opt_pts(xae_params_ptypes(head(tail(args)), HashMap::new())), (if al_truthy(has_ret) { xae_ret_marker(head(rpair)) } else { None }));
+            let _bchk = xae_validate_exprs_types(body, smap, tpset);
+            let _qchk = xae_validate_exprs_types(reqs, smap, tpset);
+            let _echk = xae_validate_exprs_types(ens, smap, tpset);
+            let _dchk = xae_validate_exprs_types(decs, smap, tpset);
+            let clo = xae_make_clo_t(params, body, lenv, genv, fname.to_string(), reqs, ens, decs, xae_opt_pts(xae_params_ptypes(head(tail(args)), tpset, smap)), (if al_truthy(has_ret) { xae_ret_marker(head(rpair), tpset, smap) } else { None }));
             let ng = xae_env_define_global(fname, clo, genv);
             (fname, ng)
         }
@@ -3689,6 +4582,8 @@ pub fn xae_eval_special(hd: Val, args: Val, lenv: Val, genv: Val) -> Val {
         xae_eval_defstruct(args, genv)
     } else if al_eq(hd, sym("data")) {
         xae_eval_data(args, genv)
+    } else if al_eq(hd, sym("type")) {
+        xae_eval_type(args, genv)
     } else if al_eq(hd, sym("match")) {
         if (!pairp(args)) {
             xae_raise("match requires a scrutinee expression")
@@ -3807,7 +4702,7 @@ pub fn xae_proper_list_p(xs: Val) -> Val {
 
 /// Rejects special forms and reserved keywords as ->> thread-last step heads for compiler parity.
 pub fn xae_thread_bad_head_p(hn: Val) -> Val {
-    ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "defmacro") || ((hn == "__xa_vec_lit") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))))))))))))))))))))))))))))))))))))))
+    ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "defmacro") || ((hn == "__xa_vec_lit") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "type") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>")))))))))))))))))))))))))))))))))))))))))
 }
 
 /// Validates that a single ->> pipeline step is a callable symbol or proper list with an allowed head.
@@ -4514,6 +5409,17 @@ pub fn xae_b_parse_lisp(args: Val, genv: Val) -> Val {
     }
 }
 
+/// Builtin handler for pure try-parse-lisp returning #(ok forms) or #(err msg) without !try.
+pub fn xae_b_try_parse_lisp(args: Val, genv: Val) -> Val {
+    let src = xae_expect_str(xae_arity1(args, "try-parse-lisp"), "try-parse-lisp");
+    let res = catch_return(|| cons(xae_ok_sentinel, xae_parse_lisp(src)));
+    if (pairp(res) && al_eq(head(res), xae_ok_sentinel)) {
+        vec![sym("ok"), tail(res)]
+    } else {
+        vec![sym("err"), xae_err_text(tail(res))]
+    }
+}
+
 /// Formats print/print-err/error arguments space-separated (strings unquoted) and tracks the last value.
 pub fn xae_fmt_print_items(args: Val, acc: Val, last: Val) -> Val {
     if args.is_none() {
@@ -4829,7 +5735,7 @@ pub fn xae_mod_valid_name_p(s: Val) -> Val {
 }
 
 /// Finds the byte index of the rightmost '/' in a string, or -1 if unqualified.
-pub fn xae_mod_last_slash(s: Val, i: Val, last: Val) -> Val {
+pub fn xae_mod_last_slash(s: String, i: i64, last: i64) -> i64 {
     if (i >= s.len()) {
         last
     } else {
@@ -4838,7 +5744,7 @@ pub fn xae_mod_last_slash(s: Val, i: Val, last: Val) -> Val {
 }
 
 /// Fast-path check testing whether a top-level form list contains any module or import declarations.
-pub fn xae_mod_has_forms_p(forms: Val) -> Val {
+pub fn xae_mod_has_forms_p(forms: Vec<Val>) -> bool {
     if forms.is_none() {
         None
     } else {
@@ -4857,7 +5763,7 @@ pub fn xae_mod_has_forms_p(forms: Val) -> Val {
 }
 
 /// Validates a module-local identifier symbol, rejecting any '/' character and returning lowercase text.
-pub fn xae_mod_check_no_slash_sym(sym_2: Val, what: Val) -> Val {
+pub fn xae_mod_check_no_slash_sym(sym_2: Val, what: String) -> String {
     if (!symbolp(sym_2)) {
         xae_raise(concat("Module error: expected identifier for ", what))
     } else {
@@ -4871,7 +5777,7 @@ pub fn xae_mod_check_no_slash_sym(sym_2: Val, what: Val) -> Val {
 }
 
 /// Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
-pub fn xae_mod_add_struct_defs(nstr: Val, fields: Val, defmap: Val) -> Val {
+pub fn xae_mod_add_struct_defs(nstr: String, fields: Vec<Val>, defmap: XaeStrSet) -> XaeStrSet {
     if fields.is_none() {
         defmap
     } else {
@@ -4885,7 +5791,7 @@ pub fn xae_mod_add_struct_defs(nstr: Val, fields: Val, defmap: Val) -> Val {
 }
 
 /// Registers generated ADT variant field accessors (V-f) in a module's local def table.
-pub fn xae_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
+pub fn xae_mod_add_data_var_defs(vname: String, fspecs: Vec<Val>, defmap: XaeStrSet) -> XaeStrSet {
     if fspecs.is_none() {
         defmap
     } else {
@@ -4897,7 +5803,7 @@ pub fn xae_mod_add_data_var_defs(vname: Val, fspecs: Val, defmap: Val) -> Val {
 }
 
 /// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
-pub fn xae_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val) -> Val {
+pub fn xae_mod_add_data_vars(tname: String, vars: Vec<Val>, defmap: XaeStrSet, adtset: HashMap<String, Symbol>) -> (XaeStrSet, HashMap<String, Symbol>) {
     if vars.is_none() {
         cons(defmap, adtset)
     } else {
@@ -4913,7 +5819,7 @@ pub fn xae_mod_add_data_vars(tname: Val, vars: Val, defmap: Val, adtset: Val) ->
 }
 
 /// Collects validated lowercase symbol names from an (export ...) form inside a module body.
-pub fn xae_mod_add_exports_loop(syms: Val, mname: Val, exps: Val) -> Val {
+pub fn xae_mod_add_exports_loop(syms: Vec<Val>, mname: String, exps: XaeStrList) -> XaeStrList {
     if syms.is_none() {
         exps
     } else {
@@ -4923,7 +5829,7 @@ pub fn xae_mod_add_exports_loop(syms: Val, mname: Val, exps: Val) -> Val {
 }
 
 /// Module-pass heuristic distinguishing a typed struct field (f T) from an untyped field name list.
-pub fn xae_mod_field_texpr_p(texpr: Val, tpset: Val, typmap: Val) -> Val {
+pub fn xae_mod_field_texpr_p(texpr: Val, tpset: XaeStrSet, typmap: XaeStrIntMap) -> bool {
     if al_truthy(xae_known_type_sym_p(texpr)) {
         true
     } else if al_truthy(xae_sym_bang_p(texpr)) {
@@ -4973,12 +5879,30 @@ pub fn xae_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: 
                 } else {
                     xae_mod_scan_body(tail(body), mname, xae_mod_add_exports_loop(tail(f), mname, exps), defmap, typmap, adtset)
                 }
-            } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local") || (hn == "defmacro")) {
+            } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
+                if (!pairp(tail(f))) {
+                    xae_raise(concat("Module error: malformed definition in module ", mname))
+                } else {
+                    let hinfo = xae_parse_fn_hdr(head(tail(f)));
+                    let nm = xae_mod_check_no_slash_sym(al_at(hinfo, 0), concat(hn, " in module ", mname));
+                    xae_mod_scan_body(tail(body), mname, exps, map_put(defmap, nm, true), typmap, adtset)
+                }
+            } else if (hn == "defmacro") {
                 if (!pairp(tail(f))) {
                     xae_raise(concat("Module error: malformed definition in module ", mname))
                 } else {
                     let nm = xae_mod_check_no_slash_sym(head(tail(f)), concat(hn, " in module ", mname));
                     xae_mod_scan_body(tail(body), mname, exps, map_put(defmap, nm, true), typmap, adtset)
+                }
+            } else if (hn == "type") {
+                if (!(xae_proper_list_len_loop(f, 0) == 3)) {
+                    xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+                } else {
+                    let hinfo = xae_parse_type_alias_hdr(head(tail(f)));
+                    let aname = al_at(hinfo, 0);
+                    let ntparams = al_at(hinfo, 1);
+                    let _chk = (if (string_find(aname, "/", 0) >= 0) { xae_raise(concat("Module error: type alias name cannot contain '/': ", aname)) } else { true });
+                    xae_mod_scan_body(tail(body), mname, exps, map_put(defmap, aname, true), map_put(typmap, aname, ntparams), adtset)
                 }
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
@@ -5018,7 +5942,7 @@ pub fn xae_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: 
 }
 
 /// Verifies every symbol named in (export ...) is actually defined in the module and builds the export map.
-pub fn xae_mod_verify_exports(exps: Val, defmap: Val, mname: Val, acc: Val) -> Val {
+pub fn xae_mod_verify_exports(exps: XaeStrList, defmap: XaeStrSet, mname: String, acc: XaeStrSet) -> XaeStrSet {
     if exps.is_none() {
         acc
     } else {
@@ -5032,7 +5956,7 @@ pub fn xae_mod_verify_exports(exps: Val, defmap: Val, mname: Val, acc: Val) -> V
 }
 
 /// Collects lowercase names of all defmacro definitions inside a module body for import conflict checks.
-pub fn xae_mod_macro_names(body: Val, acc: Val) -> Val {
+pub fn xae_mod_macro_names(body: Val, acc: XaeStrSet) -> XaeStrSet {
     if (!pairp(body)) {
         acc
     } else {
@@ -5069,12 +5993,30 @@ pub fn xae_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val
                         xae_mod_collect_loop(tail(forms), map_put(modmap, mname, mrec), topdefs, toptypes, topadt)
                     }
                 }
-            } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local") || (hn == "defmacro")) {
+            } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
+                if pairp(tail(f)) {
+                    let hinfo = xae_parse_fn_hdr(head(tail(f)));
+                    let nm = xae_mod_check_no_slash_sym(al_at(hinfo, 0), hn);
+                    xae_mod_collect_loop(tail(forms), modmap, map_put(topdefs, nm, true), toptypes, topadt)
+                } else {
+                    xae_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
+                }
+            } else if (hn == "defmacro") {
                 if pairp(tail(f)) {
                     let nm = xae_mod_check_no_slash_sym(head(tail(f)), hn);
                     xae_mod_collect_loop(tail(forms), modmap, map_put(topdefs, nm, true), toptypes, topadt)
                 } else {
                     xae_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
+                }
+            } else if (hn == "type") {
+                if (!(xae_proper_list_len_loop(f, 0) == 3)) {
+                    xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+                } else {
+                    let hinfo = xae_parse_type_alias_hdr(head(tail(f)));
+                    let aname = al_at(hinfo, 0);
+                    let ntparams = al_at(hinfo, 1);
+                    let _chk = (if (string_find(aname, "/", 0) >= 0) { xae_raise(concat("Module error: identifier cannot contain '/': ", aname)) } else { true });
+                    xae_mod_collect_loop(tail(forms), modmap, topdefs, map_put(toptypes, aname, ntparams), topadt)
                 }
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
@@ -5101,7 +6043,7 @@ pub fn xae_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val
 }
 
 /// Validates every symbol in an import's :only (...) list against the target module's exports.
-pub fn xae_mod_parse_only_list(syms: Val, tname: Val, expmap: Val, onlyset: Val) -> Val {
+pub fn xae_mod_parse_only_list(syms: Vec<Val>, tname: String, expmap: XaeStrSet, onlyset: XaeStrSet) -> XaeStrSet {
     if syms.is_none() {
         onlyset
     } else {
@@ -5150,7 +6092,7 @@ pub fn xae_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, on
 }
 
 /// Binds unqualified imported names while rejecting conflicts with local defs, top-level macros, or other imports.
-pub fn xae_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Val, unqual: Val, macset: Val) -> Val {
+pub fn xae_mod_bind_unqual_keys(keys: XaeStrList, tname: String, curmod: Val, localdefs: XaeStrSet, unqual: HashMap<String, XaeStrPair>, macset: XaeStrSet) -> HashMap<String, XaeStrPair> {
     if keys.is_none() {
         unqual
     } else {
@@ -5213,7 +6155,7 @@ pub fn xae_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual:
 }
 
 /// Checks whether a symbol is both exported and declared as a struct/data type by a given module.
-pub fn xae_mod_is_exported_type_p(tmod: Val, nm: Val, modmap: Val) -> Val {
+pub fn xae_mod_is_exported_type_p(tmod: String, nm: String, modmap: HashMap<String, Vec<Val>>) -> bool {
     let mrec = modmap.get(tmod);
     if mrec.is_none() {
         None
@@ -5312,9 +6254,21 @@ pub fn xae_mod_rw_sym(s: Val, lex: Val, istype: Val, env: Val) -> Val {
     }
 }
 
-/// Qualifies user-defined struct/data type names inside a type expression while leaving ! types and generics intact.
+/// Reads the active function type-parameter set stored on slot 11 of a module rewrite env, or an empty map.
+pub fn xae_mod_env_tpset(env: Vec<Val>) -> XaeStrSet {
+    al_vec_get_or(env, 11, HashMap::new())
+}
+
+/// Returns a copy of a module rewrite env with its active function type-parameter set replaced on slot 11.
+pub fn xae_mod_env_with_tpset(env: Vec<Val>, tpset: XaeStrSet) -> Vec<Val> {
+    vec![al_at(env, 0), al_at(env, 1), al_at(env, 2), al_at(env, 3), al_at(env, 4), al_at(env, 5), al_at(env, 6), al_at(env, 7), al_at(env, 8), al_at(env, 9), al_at(env, 10), tpset]
+}
+
+/// Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types and generics intact.
 pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
-    if symbolp(texpr) {
+    if texpr.is_none() {
+        None
+    } else if symbolp(texpr) {
         let s = texpr.to_string();
         if ((s.len() > 0) && (al_at(s, 0) == 33)) {
             texpr
@@ -5382,7 +6336,7 @@ pub fn xae_mod_pat_list(xs: Val, env: Val, pvars: Val, acc: Val) -> Val {
 }
 
 /// Adds parameter or binding variable names (bare or typed pairs) into a lexical shadowing map.
-pub fn xae_mod_add_syms_lex(xs: Val, lex: Val) -> Val {
+pub fn xae_mod_add_syms_lex(xs: Vec<Val>, lex: XaeStrSet) -> XaeStrSet {
     if xs.is_none() {
         lex
     } else {
@@ -5398,7 +6352,7 @@ pub fn xae_mod_rw_bnd_pair(b: Val, lex: Val, env: Val) -> Val {
     if pairp(b) {
         let lhs = head(b);
         if pairp(lhs) {
-            vec![head(lhs), xae_mod_rw_type(head(tail(lhs)), HashMap::new(), env)]
+            vec![head(lhs), xae_mod_rw_type(head(tail(lhs)), xae_mod_env_tpset(env), env)]
         } else {
             lhs
         }
@@ -5486,7 +6440,7 @@ pub fn xae_mod_rw_params_loop(ps: Val, lex: Val, env: Val, acc: Val) -> Val {
     } else {
         let p = head(ps);
         if pairp(p) {
-            let nt = xae_mod_rw_type(head(tail(p)), HashMap::new(), env);
+            let nt = xae_mod_rw_type(head(tail(p)), xae_mod_env_tpset(env), env);
             if (pairp(tail(p)) && pairp(tail(tail(p)))) {
                 let np = xae_mod_rw_expr(nth(2, p), lex, env);
                 xae_mod_rw_params_loop(tail(ps), lex, env, cons(vec![head(p), nt, np], acc))
@@ -5523,7 +6477,7 @@ pub fn xae_mfl_lookup_p(hn: Val) -> Val {
 }
 
 /// Pointer-identity membership test used to recognize flow-tagged AST template nodes without structural equality.
-pub fn xae_mfl_memq(x: Val, xs: Val) -> Val {
+pub fn xae_mfl_memq<A>(x: A, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if al_eq(x, head(xs)) {
@@ -5688,6 +6642,13 @@ pub fn xae_mfl_call(e: Val, hd: Val, hn: Val, tl: Val, fl: Val, fv: Val, acc: Va
         xae_mfl_list(tl, fl, fv, acc1)
     } else if al_truthy(xae_mfl_lookup_p(hn)) {
         xae_mfl_lookup_args(tl, fl, fv, acc1)
+    } else if ((hn == "map-get-or") || (hn == "get-or")) {
+        if (pairp(tl) && pairp(tail(tl))) {
+            let acc2 = xae_mfl_lookup_args(vec![head(tl), head(tail(tl))], fl, fv, acc1);
+            xae_mfl_list(tail(tail(tl)), fl, fv, acc2)
+        } else {
+            xae_mfl_list(tl, fl, fv, acc1)
+        }
     } else if (hn == "list") {
         xae_mfl_list_args(tl, fv, acc1)
     } else {
@@ -5806,12 +6767,12 @@ pub fn xae_mfl_specs(forms: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let f = head(forms);
-        xae_mfl_specs(tail(forms), (if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1, f)) && pairp(tail(tail(f)))) { {
+        xae_mfl_specs(tail(forms), (if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && pairp(tail(tail(f)))) { {
     let hn = string_downcase(head(f).to_string());
-    if (hn == "defmacro") {
+    if ((hn == "defmacro") && symbolp(nth(1, f))) {
         cons(vec![true, "", tail(tail(tail(f)))], acc)
-    } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
-        cons(vec![None, string_downcase((nth(1, f)).to_string()), xae_mfl_def_body(f)], acc)
+    } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (!(xae_def_hdr_name(nth(1, f))).is_none())) {
+        cons(vec![None, string_downcase((xae_def_hdr_name(nth(1, f))).to_string()), xae_mfl_def_body(f)], acc)
     } else {
         acc
     }
@@ -5974,6 +6935,135 @@ pub fn xae_mtp_params_ok(ps: Val) -> Val {
     }
 }
 
+/// Maps xae-mtp-rw-type across compound type arguments inside a hygienic macro template.
+pub fn xae_mtp_rw_type_list(xs: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xae_mtp_rw_type_list(tail(xs), mlex, env, cons(xae_mtp_rw_type(head(xs), mlex, env), acc))
+    }
+}
+
+/// Rewrites a type expression inside a macro template, honoring unquote holes and active generic tparams.
+pub fn xae_mtp_rw_type(texpr: Val, mlex: Val, env: Val) -> Val {
+    if texpr.is_none() {
+        None
+    } else if al_truthy(xae_mtp_hole_p(texpr)) {
+        xae_mtp_hole(texpr, mlex, env)
+    } else if symbolp(texpr) {
+        xae_mod_rw_type(texpr, xae_mod_env_tpset(env), env)
+    } else if (pairp(texpr) && al_truthy(xae_proper_list_p(texpr))) {
+        xae_mtp_rw_type_list(texpr, mlex, env, None)
+    } else {
+        xae_mtp_opaque(texpr, mlex, env)
+    }
+}
+
+/// Checks that every type parameter entry in a template generic def header is a non-nil symbol or unquote hole.
+pub fn xae_mtp_hdr_tps_ok(tps: Val) -> Val {
+    if tps.is_none() {
+        true
+    } else if pairp(tps).is_none() {
+        None
+    } else if ((symbolp(head(tps)) && (!head(tps).is_none())) || al_truthy(xae_mtp_hole_p(head(tps)))) {
+        xae_mtp_hdr_tps_ok(tail(tps))
+    } else {
+        None
+    }
+}
+
+/// Checks whether a template def header is a valid plain name, unquote hole, or generic (name tp1 ...) list.
+pub fn xae_mtp_hdr_ok(hdr: Val) -> Val {
+    (if (symbolp(hdr) && (!hdr.is_none())) { true } else { al_or(xae_mtp_hole_p(hdr), || (if pairp(hdr) { (if al_truthy(xae_proper_list_p(hdr)) { (if pairp(tail(hdr)) { (if al_truthy((if (symbolp(head(hdr)) && (!head(hdr).is_none())) { true } else { xae_mtp_hole_p(head(hdr)) })) { xae_mtp_hdr_tps_ok(tail(hdr)) } else { None }) } else { None }) } else { None }) } else { None })) })
+}
+
+/// Collects literal type-parameter names from a template generic def header into a tpset map.
+pub fn xae_mtp_hdr_tpset(tps: Val, acc: XaeStrSet) -> XaeStrSet {
+    if pairp(tps).is_none() {
+        acc
+    } else if (symbolp(head(tps)) && (!head(tps).is_none())) {
+        xae_mtp_hdr_tpset(tail(tps), map_put(acc, string_downcase(head(tps).to_string()), true))
+    } else {
+        xae_mtp_hdr_tpset(tail(tps), acc)
+    }
+}
+
+/// Rewrites unquote holes inside a generic template def header while leaving literal name and tparams intact.
+pub fn xae_mtp_rw_hdr_list(xs: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let x = head(xs);
+        xae_mtp_rw_hdr_list(tail(xs), mlex, env, cons((if al_truthy(xae_mtp_hole_p(x)) { xae_mtp_hole(x, mlex, env) } else { x }), acc))
+    }
+}
+
+/// Rewrites a plain or generic template def header, processing only unquote holes.
+pub fn xae_mtp_rw_hdr(hdr: Val, mlex: Val, env: Val) -> Val {
+    if al_truthy(xae_mtp_hole_p(hdr)) {
+        xae_mtp_hole(hdr, mlex, env)
+    } else if pairp(hdr) {
+        xae_mtp_rw_hdr_list(hdr, mlex, env, None)
+    } else {
+        hdr
+    }
+}
+
+/// Rewrites a template def's -> return type or (T pred) refinement hygienically under the def's tpset and scope.
+pub fn xae_mtp_rw_ret(rawret: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    if al_truthy(xae_mtp_hole_p(rawret)) {
+        xae_mtp_hole(rawret, mlex, env)
+    } else {
+        let typs = xae_mod_all_types_map(env);
+        let aliases = al_at(env, 5);
+        let modmap = al_at(env, 6);
+        let tpset = xae_mod_env_tpset(env);
+        if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
+            let t0 = head(rawret);
+            let p0 = head(tail(rawret));
+            let res_tp = tpset.contains_key("result");
+            let has_res = (if (!al_truthy(res_tp)) { xae_ret_mentions_result_p(p0) } else { None });
+            if al_truthy(xae_mtp_hole_p(p0)) {
+                xae_mtp_rw_type(rawret, mlex, env)
+            } else if ((!al_truthy(res_tp)) && al_eq(p0, sym("result"))) {
+                vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+            } else if (!pairp(p0)) {
+                xae_mtp_rw_type(rawret, mlex, env)
+            } else if (symbolp(t0) && (!t0.is_none())) {
+                let ts = string_downcase(t0.to_string());
+                if ((ts == "values") || (ts == "fn") || (ts == "function") || (ts == "struct")) {
+                    xae_mtp_rw_type(rawret, mlex, env)
+                } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec") || (ts == "map") || (ts == "!map") || (ts == "pair")) {
+                    if (al_truthy(has_res) || al_truthy(xae_ret_pred_head_p(p0))) {
+                        vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                    } else {
+                        xae_mtp_rw_type(rawret, mlex, env)
+                    }
+                } else {
+                    let ar = xae_mod_lookup_type_arity(ts, typs, aliases, modmap);
+                    if ((!ar.is_none()) && (ar > 0)) {
+                        if ((ar == 1) && (!al_truthy(has_res)) && al_truthy(xae_mod_type_expr_p(p0, typs, aliases, modmap, tpset))) {
+                            xae_mtp_rw_type(rawret, mlex, env)
+                        } else if al_truthy(has_res) {
+                            vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                        } else {
+                            xae_mtp_rw_type(rawret, mlex, env)
+                        }
+                    } else if al_truthy(xae_mod_type_expr_p(rawret, typs, aliases, modmap, tpset)) {
+                        xae_mtp_rw_type(rawret, mlex, env)
+                    } else {
+                        vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+                    }
+                }
+            } else {
+                vec![xae_mtp_rw_type(t0, mlex, env), xae_mtp_sub(p0, sc, mlex, env)]
+            }
+        } else {
+            xae_mtp_rw_type(rawret, mlex, env)
+        }
+    }
+}
+
 /// Rewrites template parameter list entries (types, defaults, unquote holes) while extending template binder scope.
 pub fn xae_mtp_params_loop(ps: Val, sc: Val, nsc: Val, mlex: Val, env: Val, acc: Val) -> Val {
     if ps.is_none() {
@@ -5984,7 +7074,7 @@ pub fn xae_mtp_params_loop(ps: Val, sc: Val, nsc: Val, mlex: Val, env: Val, acc:
         cons(xae_mtp_rev_onto(acc, xae_mtp_hole(ps, mlex, env)), nsc)
     } else {
         let p = head(ps);
-        xae_mtp_params_loop(tail(ps), sc, xae_mtp_bind(p, nsc), mlex, env, cons((if al_truthy(xae_mtp_hole_p(p)) { xae_mtp_hole(p, mlex, env) } else { (if pairp(p) { (if pairp(tail(tail(p))) { vec![head(p), xae_mod_rw_type(nth(1, p), HashMap::new(), env), xae_mtp_sub(nth(2, p), sc, mlex, env)] } else { vec![head(p), xae_mod_rw_type(nth(1, p), HashMap::new(), env)] }) } else { p }) }), acc))
+        xae_mtp_params_loop(tail(ps), sc, xae_mtp_bind(p, nsc), mlex, env, cons((if al_truthy(xae_mtp_hole_p(p)) { xae_mtp_hole(p, mlex, env) } else { (if pairp(p) { (if pairp(tail(tail(p))) { vec![head(p), xae_mtp_rw_type(nth(1, p), mlex, env), xae_mtp_sub(nth(2, p), sc, mlex, env)] } else { vec![head(p), xae_mtp_rw_type(nth(1, p), mlex, env)] }) } else { p }) }), acc))
     }
 }
 
@@ -5998,12 +7088,30 @@ pub fn xae_mtp_lambda(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     }
 }
 
-/// (def name params body...) emitted by a template: the name belongs to the use site; params scope the body
+/// (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope body
 pub fn xae_mtp_def(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
-    if (pairp(tail(f)) && pairp(tail(tail(f))) && (symbolp(nth(1, f)) || al_truthy(xae_mtp_hole_p(nth(1, f)))) && al_truthy(xae_mtp_params_ok(nth(2, f))) && (pairp(tail(tail(tail(f)))) && (symbolp(nth(3, f)) && ((nth(3, f)).to_string() == "->"))).is_none()) {
-        let pr = xae_mtp_params_loop(nth(2, f), sc, map_put(sc, "result", true), mlex, env, None);
-        let nm = nth(1, f);
-        cons(head(f), cons((if al_truthy(xae_mtp_hole_p(nm)) { xae_mtp_hole(nm, mlex, env) } else { nm }), cons(head(pr), xae_mtp_list(tail(tail(tail(f))), tail(pr), mlex, env))))
+    let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
+    let after = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { tail(tail(tail(f))) } else { None });
+    if (pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xae_mtp_hdr_ok(hdr)) && al_truthy(xae_mtp_params_ok(nth(2, f)))) {
+        let hasret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
+        let retok = ((!al_truthy(hasret)) || (pairp(tail(after)) && pairp(tail(tail(after)))));
+        if (!al_truthy(retok)) {
+            xae_mtp_opaque(f, mlex, env)
+        } else {
+            let tpset = (if (pairp(hdr) && (!al_truthy(xae_mtp_hole_p(hdr)))) { xae_mtp_hdr_tpset(tail(hdr), HashMap::new()) } else { HashMap::new() });
+            let env1 = xae_mod_env_with_tpset(env, tpset);
+            let pr = xae_mtp_params_loop(nth(2, f), sc, map_put(sc, "result", true), mlex, env1, None);
+            let sc1 = tail(pr);
+            let nhdr = xae_mtp_rw_hdr(hdr, mlex, env);
+            let nret = (if al_truthy(hasret) { xae_mtp_rw_ret(head(tail(after)), sc1, mlex, env1) } else { None });
+            let after1 = (if al_truthy(hasret) { tail(tail(after)) } else { after });
+            let hascap = (if pairp(after1) { (if pairp(tail(after1)) { al_or(xae_sym_bang_p(head(after1)), || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })) } else { None }) } else { None });
+            let rem = (if al_truthy(hascap) { tail(after1) } else { after1 });
+            let nbody = xae_mtp_list(rem, sc1, mlex, env1);
+            let wcap = (if al_truthy(hascap) { cons(head(after1), nbody) } else { nbody });
+            let nrest = (if al_truthy(hasret) { cons(head(after), cons(nret, wcap)) } else { wcap });
+            cons(head(f), cons(nhdr, cons(head(pr), nrest)))
+        }
     } else {
         xae_mtp_opaque(f, mlex, env)
     }
@@ -6036,7 +7144,7 @@ pub fn xae_mtp_bnds_loop(bnds: Val, sc: Val, isstar: Val, nsc: Val, mlex: Val, e
         } else if pairp(b) {
             let lhs = head(b);
             let init = xae_mtp_sub(nth(1, b), (if al_truthy(isstar) { nsc } else { sc }), mlex, env);
-            let nlhs = (if al_truthy(xae_mtp_hole_p(lhs)) { xae_mtp_hole(lhs, mlex, env) } else { (if pairp(lhs) { vec![head(lhs), xae_mod_rw_type(nth(1, lhs), HashMap::new(), env)] } else { lhs }) });
+            let nlhs = (if al_truthy(xae_mtp_hole_p(lhs)) { xae_mtp_hole(lhs, mlex, env) } else { (if pairp(lhs) { vec![head(lhs), xae_mtp_rw_type(nth(1, lhs), mlex, env)] } else { lhs }) });
             xae_mtp_bnds_loop(tail(bnds), sc, isstar, xae_mtp_bind(lhs, nsc), mlex, env, cons(vec![nlhs, init], acc))
         } else {
             xae_mtp_bnds_loop(tail(bnds), sc, isstar, xae_mtp_bind(b, nsc), mlex, env, cons(b, acc))
@@ -6169,7 +7277,7 @@ pub fn xae_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
         xae_mtp_list(f, sc, mlex, env)
     } else {
         let hn = string_downcase(head(f).to_string());
-        if ((hn == "quote") || (hn == "__xa_vec_lit") || (hn == "quasiquote") || (hn == "unquote") || (hn == "unquote-splicing") || (hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "module") || (hn == "import") || (hn == "export")) {
+        if ((hn == "quote") || (hn == "__xa_vec_lit") || (hn == "quasiquote") || (hn == "unquote") || (hn == "unquote-splicing") || (hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type") || (hn == "module") || (hn == "import") || (hn == "export")) {
             xae_mtp_opaque(f, mlex, env)
         } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
             xae_mtp_let(f, sc, mlex, env)
@@ -6213,7 +7321,8 @@ pub fn xae_mtp_def_names(stk: Val, sc: Val) -> Val {
         let x = head(stk);
         let hd = head(x);
         let hn = (if symbolp(hd) { string_downcase(hd.to_string()) } else { "" });
-        let sc2 = (if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local") || (hn == "defmacro")) && pairp(tail(x)) && symbolp(nth(1, x)) && (!(nth(1, x)).is_none())) { map_put(sc, string_downcase((nth(1, x)).to_string()), true) } else { sc });
+        let dnm = (if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local") || (hn == "defmacro")) && pairp(tail(x))) { xae_def_hdr_name(nth(1, x)) } else { None });
+        let sc2 = (if (!dnm.is_none()) { map_put(sc, string_downcase(dnm.to_string()), true) } else { sc });
         xae_mtp_def_names(cons(head(x), cons(tail(x), tail(stk))), sc2)
     }
 }
@@ -6302,6 +7411,8 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
                 xae_raise("Module error: module must be at top level")
             } else if (hn == "import") {
                 xae_raise("Module error: import must be at top level")
+            } else if (hn == "type") {
+                xae_raise("Type error: type alias declaration must be at top level or inside a module")
             } else if ((hn == "let") || (hn == "par-let") || (hn == "let*")) {
                 let br = xae_mod_rw_let_bnds(head(args), lex, lex, (hn == "let*"), env, None);
                 let rbnds = head(br);
@@ -6352,7 +7463,7 @@ pub fn xae_mod_rw_exprs(xs: Val, lex: Val, env: Val) -> Val {
 }
 
 /// Merges local module type arities with exported types brought in via unqualified imports.
-pub fn xae_mod_all_types_map(env: Val) -> Val {
+pub fn xae_mod_all_types_map(env: Vec<Val>) -> XaeStrIntMap {
     let typmap = al_at(env, 2);
     let unqual = al_at(env, 4);
     let modmap = al_at(env, 6);
@@ -6360,7 +7471,7 @@ pub fn xae_mod_all_types_map(env: Val) -> Val {
 }
 
 /// Populates a type-arity map with every unqualified-imported symbol that names an exported struct or data type.
-pub fn xae_mod_collect_typs_unqual(ks: Val, unqual: Val, modmap: Val, acc: Val) -> Val {
+pub fn xae_mod_collect_typs_unqual(ks: XaeStrList, unqual: HashMap<String, XaeStrPair>, modmap: HashMap<String, Vec<Val>>, acc: XaeStrIntMap) -> XaeStrIntMap {
     if ks.is_none() {
         acc
     } else {
@@ -6397,42 +7508,50 @@ pub fn xae_mod_lookup_type_arity(hs: Val, typs: Val, aliases: Val, modmap: Val) 
 }
 
 /// Checks that every argument in a module-level compound type expression is a valid type expression.
-pub fn xae_mod_type_expr_list_p(xs: Val, typs: Val, aliases: Val, modmap: Val) -> Val {
+pub fn xae_mod_type_expr_list_p(xs: Val, typs: Val, aliases: Val, modmap: Val, tpset: Val) -> Val {
     if xs.is_none() {
         true
-    } else if (pairp(xs) && al_truthy(xae_mod_type_expr_p(head(xs), typs, aliases, modmap))) {
-        xae_mod_type_expr_list_p(tail(xs), typs, aliases, modmap)
+    } else if (pairp(xs) && al_truthy(xae_mod_type_expr_p(head(xs), typs, aliases, modmap, tpset))) {
+        xae_mod_type_expr_list_p(tail(xs), typs, aliases, modmap, tpset)
     } else {
         None
     }
 }
 
 /// Module-pass predicate distinguishing valid type expressions from return-type refinement pairs (T pred).
-pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val) -> Val {
+pub fn xae_mod_type_expr_p(expr: Val, typs: Val, aliases: Val, modmap: Val, tpset: Val) -> Val {
     if symbolp(expr) {
         let ls = xae_unbang_type_str(expr);
-        al_or(xae_known_type_sym_p(expr), || al_or(xae_sym_bang_p(expr), || {
+        al_or(xae_known_type_sym_p(expr), || al_or((if al_truthy(xae_sym_bang_p(expr)) { xae_type_fbip_base_p(ls) } else { None }), || (if tpset.contains_key(string_downcase(expr.to_string())) { true } else { {
     let ar = xae_mod_lookup_type_arity(ls, typs, aliases, modmap);
     ((!ar.is_none()) && (ar == 0))
-}))
+} })))
     } else if (pairp(expr) && (xae_proper_list_len_loop(expr, 0) >= 0) && symbolp(head(expr)) && (!head(expr).is_none()) && (!(al_eq(head(expr), true)))) {
         let hd = head(expr);
         let args = tail(expr);
+        let raw_s = string_downcase(hd.to_string());
+        let is_bang = xae_sym_bang_p(hd);
         let s = xae_unbang_type_str(hd);
         let n = xae_proper_list_len_loop(args, 0);
-        if ((s == "list") || (s == "vec")) {
-            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap) } else { None })
+        if (al_truthy(is_bang) && (s == "vec")) {
+            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
+        } else if (al_truthy(is_bang) && (s == "map")) {
+            (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
+        } else if al_truthy(is_bang) {
+            None
+        } else if ((s == "list") || (s == "vec") || (s == "pvec")) {
+            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
         } else if ((s == "map") || (s == "pair")) {
-            (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap) } else { None })
+            (if (n == 2) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None })
         } else if (s == "values") {
-            xae_mod_type_expr_list_p(args, typs, aliases, modmap)
+            xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset)
         } else if (s == "struct") {
-            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap) } else { None })
+            (if (n == 1) { xae_mod_type_expr_p(head(args), typs, aliases, modmap, tpset) } else { None })
         } else if ((s == "fn") || (s == "function")) {
-            (if (n == 2) { (if (xae_proper_list_len_loop(head(args), 0) >= 0) { (if al_truthy(xae_mod_type_expr_list_p(head(args), typs, aliases, modmap)) { xae_mod_type_expr_p(head(tail(args)), typs, aliases, modmap) } else { None }) } else { None }) } else { None })
+            (if (n == 2) { (if (xae_proper_list_len_loop(head(args), 0) >= 0) { (if al_truthy(xae_mod_type_expr_list_p(head(args), typs, aliases, modmap, tpset)) { xae_mod_type_expr_p(head(tail(args)), typs, aliases, modmap, tpset) } else { None }) } else { None }) } else { None })
         } else {
-            let ar = xae_mod_lookup_type_arity(string_downcase(hd.to_string()), typs, aliases, modmap);
-            (if (!ar.is_none()) { (if (ar > 0) { (if (n == ar) { xae_mod_type_expr_list_p(args, typs, aliases, modmap) } else { None }) } else { None }) } else { None })
+            let ar = xae_mod_lookup_type_arity(raw_s, typs, aliases, modmap);
+            (if (!ar.is_none()) { (if (ar > 0) { (if (n == ar) { xae_mod_type_expr_list_p(args, typs, aliases, modmap, tpset) } else { None }) } else { None }) } else { None })
         }
     } else {
         None
@@ -6444,18 +7563,47 @@ pub fn xae_mod_rw_ret_sig(rawret: Val, lex: Val, env: Val) -> Val {
     let typs = xae_mod_all_types_map(env);
     let aliases = al_at(env, 5);
     let modmap = al_at(env, 6);
+    let tpset = xae_mod_env_tpset(env);
     if (pairp(rawret) && (xae_proper_list_len_loop(rawret, 0) == 2)) {
         let t0 = head(rawret);
         let p0 = head(tail(rawret));
-        if al_eq(p0, sym("result")) {
-            vec![xae_mod_rw_type(t0, HashMap::new(), env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
-        } else if ((!pairp(p0)) || al_truthy(xae_mod_type_expr_p(rawret, typs, aliases, modmap))) {
-            xae_mod_rw_type(rawret, HashMap::new(), env)
+        let res_tp = tpset.contains_key("result");
+        let has_res = (if (!al_truthy(res_tp)) { xae_ret_mentions_result_p(p0) } else { None });
+        if ((!al_truthy(res_tp)) && al_eq(p0, sym("result"))) {
+            vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+        } else if (!pairp(p0)) {
+            xae_mod_rw_type(rawret, tpset, env)
+        } else if (symbolp(t0) && (!t0.is_none())) {
+            let ts = string_downcase(t0.to_string());
+            if ((ts == "values") || (ts == "fn") || (ts == "function") || (ts == "struct")) {
+                xae_mod_rw_type(rawret, tpset, env)
+            } else if ((ts == "list") || (ts == "vec") || (ts == "pvec") || (ts == "!vec") || (ts == "map") || (ts == "!map") || (ts == "pair")) {
+                if (al_truthy(has_res) || al_truthy(xae_ret_pred_head_p(p0))) {
+                    vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+                } else {
+                    xae_mod_rw_type(rawret, tpset, env)
+                }
+            } else {
+                let ar = xae_mod_lookup_type_arity(ts, typs, aliases, modmap);
+                if ((!ar.is_none()) && (ar > 0)) {
+                    if ((ar == 1) && (!al_truthy(has_res)) && al_truthy(xae_mod_type_expr_p(p0, typs, aliases, modmap, tpset))) {
+                        xae_mod_rw_type(rawret, tpset, env)
+                    } else if al_truthy(has_res) {
+                        vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+                    } else {
+                        xae_mod_rw_type(rawret, tpset, env)
+                    }
+                } else if al_truthy(xae_mod_type_expr_p(rawret, typs, aliases, modmap, tpset)) {
+                    xae_mod_rw_type(rawret, tpset, env)
+                } else {
+                    vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+                }
+            }
         } else {
-            vec![xae_mod_rw_type(t0, HashMap::new(), env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
+            vec![xae_mod_rw_type(t0, tpset, env), xae_mod_rw_expr(p0, map_put(lex, "result", true), env)]
         }
     } else {
-        xae_mod_rw_type(rawret, HashMap::new(), env)
+        xae_mod_rw_type(rawret, tpset, env)
     }
 }
 
@@ -6482,7 +7630,7 @@ pub fn xae_mod_rw_contracts_body(xs: Val, lex: Val, env: Val, acc: Val) -> Val {
 
 /// the same environment in macro-time mode: templates are qualified and flowing helpers are called through their copies
 pub fn xae_mod_env_mt(env: Val) -> Val {
-    vec![al_at(env, 0), al_at(env, 1), al_at(env, 2), al_at(env, 3), al_at(env, 4), al_at(env, 5), al_at(env, 6), true, al_at(env, 8), al_at(env, 9), al_at(env, 10)]
+    vec![al_at(env, 0), al_at(env, 1), al_at(env, 2), al_at(env, 3), al_at(env, 4), al_at(env, 5), al_at(env, 6), true, al_at(env, 8), al_at(env, 9), al_at(env, 10), xae_mod_env_tpset(env)]
 }
 
 /// names of the module's function definitions that some flowing position names (they get a macro-time copy)
@@ -6491,32 +7639,45 @@ pub fn xae_mfl_copyset(forms: Val, fv: Val, acc: Val) -> Val {
         acc
     } else {
         let f = head(forms);
-        xae_mfl_copyset(tail(forms), fv, (if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(head(tail(f))) && pairp(tail(tail(f))) && al_truthy({
+        xae_mfl_copyset(tail(forms), fv, {
+    let dnm = (if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy({
     let hn = string_downcase(head(f).to_string());
     ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
-}) && fv.contains_key(string_downcase(head(tail(f)).to_string()))) { map_put(acc, string_downcase(head(tail(f)).to_string()), true) } else { acc }))
+})) { xae_def_hdr_name(head(tail(f))) } else { None });
+    if ((!dnm.is_none()) && fv.contains_key(string_downcase(dnm.to_string()))) {
+        map_put(acc, string_downcase(dnm.to_string()), true)
+    } else {
+        acc
+    }
+})
     }
 }
 
 /// Rewrites a def/defun/def-/defun-local definition, qualifying its name, params, return sig, contracts, and body.
 pub fn xae_mod_rw_def_form(f: Val, env: Val) -> Val {
     let curmod = al_at(env, 0);
-    let fnm = head(tail(f));
+    let hdr = head(tail(f));
+    let hinfo = xae_parse_fn_hdr(hdr);
+    let fnm = al_at(hinfo, 0);
+    let tparams = al_at(hinfo, 1);
+    let tpset = al_at(hinfo, 2);
     let nfnm = (if curmod.is_none() { fnm } else { string_to_symbol(concat(curmod, "/", string_downcase(fnm.to_string()))) });
-    let pr = xae_mod_rw_params(nth(2, f), HashMap::new(), env);
+    let nhdr = (if tparams.is_none() { nfnm } else { cons(nfnm, tail(hdr)) });
+    let env1 = xae_mod_env_with_tpset(env, tpset);
+    let pr = xae_mod_rw_params(nth(2, f), HashMap::new(), env1);
     let nparams = head(pr);
     let lex0 = tail(pr);
     let after = tail(tail(tail(f)));
     let hasret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
-    let nret = (if al_truthy(hasret) { xae_mod_rw_ret_sig(head(tail(after)), lex0, env) } else { None });
+    let nret = (if al_truthy(hasret) { xae_mod_rw_ret_sig(head(tail(after)), lex0, env1) } else { None });
     let after1 = (if al_truthy(hasret) { tail(tail(after)) } else { after });
     let hascap = (if pairp(after1) { (if pairp(tail(after1)) { al_or(xae_sym_bang_p(head(after1)), || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })) } else { None }) } else { None });
     let rawcap = (if al_truthy(hascap) { head(after1) } else { None });
     let rem = (if al_truthy(hascap) { tail(after1) } else { after1 });
-    let nbody = xae_mod_rw_contracts_body(rem, lex0, env, None);
+    let nbody = xae_mod_rw_contracts_body(rem, lex0, env1, None);
     let withcap = (if al_truthy(hascap) { cons(rawcap, nbody) } else { nbody });
     let nrest = (if al_truthy(hasret) { cons(sym("->"), cons(nret, withcap)) } else { withcap });
-    cons(head(f), cons(nfnm, cons(nparams, nrest)))
+    cons(head(f), cons(nhdr, cons(nparams, nrest)))
 }
 
 /// Rewrites field type annotations inside a module struct or ADT variant declaration.
@@ -6566,9 +7727,13 @@ pub fn xae_mod_rw_top_hdr(hdr: Val, curmod: Val) -> Val {
 /// the macro-time copy of a flowing helper definition: same source, qualified templates, copy-calling, fresh name
 pub fn xae_mod_rw_def_copy(f: Val, env: Val) -> Val {
     let curmod = al_at(env, 0);
-    let lowfn = string_downcase(head(tail(f)).to_string());
-    if ((!curmod.is_none()) && (env.len() > 10) && (al_at(env, 10)).contains_key(lowfn)) {
-        let cf = xae_mod_rw_def_form(cons(head(f), cons(string_to_symbol(concat("__xa_mh_", lowfn)), tail(tail(f)))), xae_mod_env_mt(env));
+    let hdr = head(tail(f));
+    let fnm = xae_def_hdr_name(hdr);
+    let lowfn = (if fnm.is_none() { "" } else { string_downcase(fnm.to_string()) });
+    if ((!curmod.is_none()) && (!fnm.is_none()) && (env.len() > 10) && (al_at(env, 10)).contains_key(lowfn)) {
+        let mhsym = string_to_symbol(concat("__xa_mh_", lowfn));
+        let mhhdr = (if pairp(hdr) { cons(mhsym, tail(hdr)) } else { mhsym });
+        let cf = xae_mod_rw_def_form(cons(head(f), cons(mhhdr, tail(tail(f)))), xae_mod_env_mt(env));
         cons(sym("defun-local"), tail(cf))
     } else {
         None
@@ -6634,6 +7799,16 @@ pub fn xae_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                 let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
                 let nvs = xae_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None);
                 xae_mod_rw_top_list(tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+            } else if (hn == "type") {
+                if (!(xae_proper_list_len_loop(f, 0) == 3)) {
+                    xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+                } else {
+                    let hinfo = xae_parse_type_alias_hdr(head(tail(f)));
+                    let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
+                    let nhdr = xae_mod_rw_top_hdr(head(tail(f)), curmod);
+                    let nrhs = xae_mod_rw_type(nth(2, f), tpset, env);
+                    xae_mod_rw_top_list(tail(forms), env, stk, cons(vec![sym("type"), nhdr, nrhs], acc))
+                }
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             } else {
@@ -6650,7 +7825,7 @@ pub fn xae_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
 }
 
 /// Records all non-exported module definitions as qualified private keys mapped to their owning module.
-pub fn xae_mod_add_privs_for(mname: Val, ks: Val, expmap: Val, acc: Val) -> Val {
+pub fn xae_mod_add_privs_for(mname: String, ks: XaeStrList, expmap: XaeStrSet, acc: XaeStrMap) -> XaeStrMap {
     if ks.is_none() {
         acc
     } else {
@@ -6664,7 +7839,7 @@ pub fn xae_mod_add_privs_for(mname: Val, ks: Val, expmap: Val, acc: Val) -> Val 
 }
 
 /// Builds the global map of private qualified module symbols used to enforce encapsulation after macro expansion.
-pub fn xae_mod_build_privmap_loop(mns: Val, modmap: Val, acc: Val) -> Val {
+pub fn xae_mod_build_privmap_loop(mns: XaeStrList, modmap: HashMap<String, Vec<Val>>, acc: XaeStrMap) -> XaeStrMap {
     if mns.is_none() {
         acc
     } else {
@@ -6677,7 +7852,7 @@ pub fn xae_mod_build_privmap_loop(mns: Val, modmap: Val, acc: Val) -> Val {
 }
 
 /// Extracts the owning module prefix from a qualified function name, or nil for top-level definitions.
-pub fn xae_mod_priv_of_fn(fnm: Val) -> Val {
+pub fn xae_mod_priv_of_fn(fnm: String) -> Val {
     let low = string_downcase(fnm);
     let sl = xae_mod_last_slash(low, 0, -1);
     if (sl < 0) {
@@ -6688,7 +7863,7 @@ pub fn xae_mod_priv_of_fn(fnm: Val) -> Val {
 }
 
 /// Iteratively scans an AST tree and raises a Module error if any private symbol is referenced outside its owning module.
-pub fn xae_mod_chk_priv_stk(stk: Val, privmap: Val, ownmod: Val) -> Val {
+pub fn xae_mod_chk_priv_stk(stk: Vec<Val>, privmap: XaeStrMap, ownmod: Val) -> bool {
     if ((privmap.len() == 0) || stk.is_none()) {
         true
     } else {
@@ -6715,7 +7890,7 @@ pub fn xae_mod_chk_priv_stk(stk: Val, privmap: Val, ownmod: Val) -> Val {
 }
 
 /// Enforces module privacy across all top-level forms and unwraps internal __xa_mod_top ownership markers.
-pub fn xae_mod_enforce_privs_loop(forms: Val, privmap: Val, acc: Val) -> Val {
+pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, acc: Vec<Val>) -> Vec<Val> {
     if forms.is_none() {
         reverse(acc)
     } else {
@@ -6727,8 +7902,12 @@ pub fn xae_mod_enforce_privs_loop(forms: Val, privmap: Val, acc: Val) -> Val {
                 let inn = nth(2, f);
                 let _ok = xae_mod_chk_priv_stk(vec![inn], privmap, own);
                 xae_mod_enforce_privs_loop(tail(forms), privmap, cons(inn, acc))
-            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
-                let own = xae_mod_priv_of_fn(head(tail(f)).to_string());
+            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let own = xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string());
+                let _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own);
+                xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
+            } else if ((hn == "type") && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                let own = xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string());
                 let _ok = xae_mod_chk_priv_stk(tail(tail(f)), privmap, own);
                 xae_mod_enforce_privs_loop(tail(forms), privmap, cons(f, acc))
             } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
@@ -6760,33 +7939,100 @@ pub fn xae_expand_modules(forms: Val) -> Val {
     xae_mod_enforce_privs_loop(head(pr), tail(pr), None)
 }
 
-/// Pre-populates generic struct/data type-declaration arities in smap so forward return-refinement parsing matches AOT.
-pub fn xae_prescan_type_decls_loop(forms: Val, smap: Val) -> Val {
+/// Pass 1 of type prescanning: indexes struct, data, and type alias arities/bodies while rejecting alias name collisions.
+pub fn xae_prescan_collect_loop(forms: Val, smap: Val, sd_seen: Val, al_seen: Val, al_names: Val) -> Val {
     if forms.is_none() {
-        smap
+        cons(smap, reverse(al_names))
     } else {
         let f = head(forms);
         if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
-            if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
+            if ((hn == "progn") && al_truthy(xae_proper_list_p(f))) {
+                xae_prescan_collect_loop(append(tail(f), tail(forms)), smap, sd_seen, al_seen, al_names)
+            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
                 let hdr = head(tail(f));
-                if symbolp(hdr) {
+                if (symbolp(hdr) && (!hdr.is_none())) {
                     let nm = string_downcase(hdr.to_string());
-                    xae_prescan_type_decls_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), 0))
-                } else if (pairp(hdr) && symbolp(head(hdr)) && (xae_proper_list_len_loop(tail(hdr), 0) > 0)) {
+                    if al_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type definition ", nm))
+                    } else {
+                        xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), 0), map_put(sd_seen, nm, true), al_seen, al_names)
+                    }
+                } else if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none()) && (xae_proper_list_len_loop(tail(hdr), 0) > 0)) {
                     let nm = string_downcase(head(hdr).to_string());
                     let ar = xae_proper_list_len_loop(tail(hdr), 0);
-                    xae_prescan_type_decls_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar))
+                    if al_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type definition ", nm))
+                    } else {
+                        xae_prescan_collect_loop(tail(forms), map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), map_put(sd_seen, nm, true), al_seen, al_names)
+                    }
                 } else {
-                    xae_prescan_type_decls_loop(tail(forms), smap)
+                    xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
+                }
+            } else if (hn == "type") {
+                if (!(xae_proper_list_len_loop(f, 0) == 3)) {
+                    xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+                } else {
+                    let hinfo = xae_parse_type_alias_hdr(head(tail(f)));
+                    let nm = al_at(hinfo, 0);
+                    let ar = al_at(hinfo, 1);
+                    let tps = al_at(hinfo, 2);
+                    let rhs = nth(2, f);
+                    if al_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type alias ", nm))
+                    } else if sd_seen.contains_key(nm) {
+                        xae_raise(concat("Type error: duplicate type definition ", nm))
+                    } else {
+                        let sm1 = map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_alias:", nm)), vec![tps, rhs]);
+                        xae_prescan_collect_loop(tail(forms), sm1, sd_seen, map_put(al_seen, nm, true), cons(nm, al_names))
+                    }
                 }
             } else {
-                xae_prescan_type_decls_loop(tail(forms), smap)
+                xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
             }
         } else {
-            xae_prescan_type_decls_loop(tail(forms), smap)
+            xae_prescan_collect_loop(tail(forms), smap, sd_seen, al_seen, al_names)
         }
     }
+}
+
+/// Pass 2 of type prescanning: validates every collected type alias RHS for boundness, arities, and expanded validity.
+pub fn xae_prescan_validate_aliases(al_names: Val, smap: Val) -> Val {
+    if al_names.is_none() {
+        true
+    } else {
+        let arec = xae_lookup_alias(head(al_names), smap);
+        if (!arec.is_none()) {
+            xae_validate_and_expand_type(al_at(arec, 1), smap, xae_tparam_set(al_at(arec, 0), HashMap::new()));
+        } else {
+            true;
+        }
+        xae_prescan_validate_aliases(tail(al_names), smap)
+    }
+}
+
+/// Lenient type prescan for intermediate macro-expansion waves where macro-emitted types may not yet be expanded.
+pub fn xae_prescan_type_decls_soft(forms: Val, smap: Val) -> Val {
+    let res = catch_return(|| cons(xae_ok_sentinel, head(xae_prescan_collect_loop(forms, smap, HashMap::new(), HashMap::new(), None))));
+    if (pairp(res) && al_eq(head(res), xae_ok_sentinel)) {
+        tail(res)
+    } else {
+        smap
+    }
+}
+
+/// Pre-populates struct, data, and type alias declarations into smap and verifies alias acyclicity and well-formedness.
+pub fn xae_prescan_type_decls_loop(forms: Val, smap: Val) -> Val {
+    let res = xae_prescan_collect_loop(forms, smap, HashMap::new(), HashMap::new(), None);
+    let sm1 = head(res);
+    let al_names = tail(res);
+    if (!al_names.is_none()) {
+        xae_alias_check_all(al_names, HashMap::new(), sm1);
+        xae_prescan_validate_aliases(al_names, sm1);
+    } else {
+        true;
+    }
+    sm1
 }
 
 /// Up-front program validation (parity with the compiler's xa-check-no-internal-ops): the whole program is walked
@@ -6804,14 +8050,10 @@ pub fn xae_pv_plen(xs: Val, n: Val) -> Val {
 }
 
 /// String-equality membership check over small fixed keyword and internal-op lists.
-pub fn xae_pv_member(s: Val, names: Val) -> Val {
-    if names.is_none() {
-        None
-    } else if (s == head(names)) {
-        true
-    } else {
-        xae_pv_member(s, tail(names))
-    }
+pub fn xae_pv_member(s: String, names: XaeStrList) -> bool {
+    xae_list_any_p((|nm| {
+    (s == nm)
+}), names)
 }
 
 /// Recognizes compiler-internal __xa_* operator names forbidden in user code.
@@ -6878,7 +8120,7 @@ pub fn xae_pv_case_else_p(hd: Val) -> Val {
 
 /// Identifies special forms whose argument list shape is validated up front before execution.
 pub fn xae_pv_shape_special_p(hn: Val) -> Val {
-    xae_pv_member(hn, vec!["if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "def", "defun", "def-", "defun-local", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>"])
+    xae_pv_member(hn, vec!["if", "let", "par-let", "let*", "quote", "setq", "while", "lambda", "bind", "mv-let", "case", "cond", "defvar", "match", "def", "defun", "def-", "defun-local", "type", "return-val", "progn", "and", "or", "with-arena", "catch-return", "values", "future", "->>"])
 }
 
 /// Validates that every let/par-let/let* binding entry is a proper 2-element (lhs init) pair.
@@ -6988,10 +8230,18 @@ pub fn xae_pv_shape_form_b(hn: Val, args: Val, n: Val) -> Val {
             xae_pv_shape_match_cls(tail(args))
         }
     } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
-        if ((n >= 3) && symbolp(head(args)) && head(args).is_none().is_none()) {
-            xae_pv_shape_params(nth(1, args))
-        } else {
+        if (n < 3) {
             xae_raise("defun requires name, params, and body")
+        } else {
+            let _h = xae_parse_fn_hdr(head(args));
+            xae_pv_shape_params(nth(1, args))
+        }
+    } else if (hn == "type") {
+        if (!(n == 2)) {
+            xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+        } else {
+            let _h = xae_parse_type_alias_hdr(head(args));
+            true
         }
     } else if (hn == "return-val") {
         if (n > 1) {
@@ -7212,7 +8462,7 @@ pub fn xae_pv_syms_or_exprs(xs: Val, allow_licm: Val) -> Val {
     }
 }
 
-/// Validates def/defun typed parameter lists against forbidden internal binder names.
+/// Validates def/defun typed parameter lists (plain, (name type), or (name type pred)) against forbidden internal names.
 pub fn xae_pv_typed_params(ps: Val) -> Val {
     if ps.is_none() {
         true
@@ -7224,12 +8474,16 @@ pub fn xae_pv_typed_params(ps: Val) -> Val {
         }
     } else {
         let p = head(ps);
-        let _a = (if symbolp(p) { (if al_truthy(xae_pv_bad_bind_p(p.to_string(), None)) { xae_pv_forbid(p.to_string()) } else { true }) } else { (if pairp(p) { xae_pv_decl(p) } else { true }) });
+        let _a = (if symbolp(p) { (if al_truthy(xae_pv_bad_bind_p(p.to_string(), None)) { xae_pv_forbid(p.to_string()) } else { true }) } else { (if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p))) && tail(tail(tail(p))).is_none()) { {
+    let _n = (if symbolp(head(p)) { (if al_truthy(xae_pv_bad_bind_p(head(p).to_string(), None)) { xae_pv_forbid(head(p).to_string()) } else { true }) } else { xae_pv_decl(head(p)) });
+    let _t = xae_pv_decl(head(tail(p)));
+    xae_pv_expr(nth(2, p), None)
+} } else { (if pairp(p) { xae_pv_decl(p) } else { true }) }) });
         xae_pv_typed_params(tail(ps))
     }
 }
 
-/// Checks whether a def parameter list has valid bare-symbol or 2-element (name type) entries.
+/// Checks whether a def parameter list has valid bare-symbol, (name type), or (name type pred) entries.
 pub fn xae_pv_param_list_p(ps: Val) -> Val {
     if ps.is_none() {
         true
@@ -7237,7 +8491,7 @@ pub fn xae_pv_param_list_p(ps: Val) -> Val {
         None
     } else {
         let p = head(ps);
-        if (symbolp(p) || (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && tail(tail(p)).is_none())) {
+        if (symbolp(p) || (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && tail(tail(p)).is_none()) || (pairp(p) && symbolp(head(p)) && pairp(tail(p)) && pairp(tail(tail(p))) && tail(tail(tail(p))).is_none())) {
             xae_pv_param_list_p(tail(ps))
         } else {
             None
@@ -7245,11 +8499,12 @@ pub fn xae_pv_param_list_p(ps: Val) -> Val {
     }
 }
 
-/// Validates a top-level def/defun name, parameter list, optional -> return type, and body expressions.
+/// Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions.
 pub fn xae_pv_def_form(args: Val) -> Val {
-    if (pairp(args) && symbolp(head(args)) && pairp(tail(args)) && al_truthy(xae_pv_param_list_p(nth(1, args)))) {
-        let fn_ = head(args);
+    let fn_ = (if pairp(args) { xae_def_hdr_name(head(args)) } else { None });
+    if ((!fn_.is_none()) && pairp(tail(args)) && al_truthy(xae_pv_param_list_p(nth(1, args)))) {
         let _f = (if al_truthy(xae_pv_bad_bind_p(fn_.to_string(), None)) { xae_pv_forbid(fn_.to_string()) } else { true });
+        let _tp = (if pairp(head(args)) { xae_pv_decl_list(tail(head(args))) } else { true });
         let _p = xae_pv_typed_params(nth(1, args));
         let rest = tail(tail(args));
         if (pairp(rest) && symbolp(head(rest)) && (head(rest).to_string() == "->") && pairp(tail(rest))) {
@@ -7263,7 +8518,7 @@ pub fn xae_pv_def_form(args: Val) -> Val {
     }
 }
 
-/// Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data, export, and module forms.
+/// Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data/type, export, and module forms.
 pub fn xae_pv_form_b(hn: Val, args: Val, istop: Val) -> Val {
     if ((hn == "lambda") || (hn == "mv-let") || (hn == "bind")) {
         if pairp(args) {
@@ -7282,10 +8537,14 @@ pub fn xae_pv_form_b(hn: Val, args: Val, istop: Val) -> Val {
         } else {
             xae_pv_exprs(args, None)
         }
+    } else if (al_truthy(istop) && (hn == "progn")) {
+        xae_pv_exprs(args, true)
     } else if (al_truthy(istop) && ((hn == "defun") || (hn == "def") || (hn == "def-") || (hn == "defun-local"))) {
         xae_pv_def_form(args)
-    } else if (al_truthy(istop) && ((hn == "defstruct") || (hn == "struct") || (hn == "data"))) {
+    } else if (al_truthy(istop) && ((hn == "defstruct") || (hn == "struct") || (hn == "data") || (hn == "type"))) {
         xae_pv_decl_list(args)
+    } else if ((!al_truthy(istop)) && (hn == "type")) {
+        xae_raise("Type error: type alias declaration must be at top level or inside a module")
     } else if (al_truthy(istop) && (hn == "export")) {
         xae_pv_syms_or_exprs(args, None)
     } else if (al_truthy(istop) && (hn == "module")) {
@@ -7445,8 +8704,9 @@ pub fn xae_pv_case_dups(cls: Val, seen: Val) -> Val {
 /// Dispatches up-front duplicate binder and duplicate case-key checks for binding and case forms.
 pub fn xae_pv_dup_form(hn: Val, args: Val) -> Val {
     if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
-        if (pairp(args) && symbolp(head(args)) && pairp(tail(args))) {
-            xae_pv_dup_binders(nth(1, args), HashMap::new(), "parameter", head(args).to_string())
+        let fn_ = (if pairp(args) { xae_def_hdr_name(head(args)) } else { None });
+        if ((!fn_.is_none()) && pairp(tail(args))) {
+            xae_pv_dup_binders(nth(1, args), HashMap::new(), "parameter", fn_.to_string())
         } else {
             true
         }
@@ -7716,13 +8976,17 @@ pub fn xae_pvi_expr(e: Val) -> Val {
                 xae_pvi_list((if pairp(tl) { tail(tl) } else { tl }))
             }
         } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
-            let _n = (if (pairp(tl) && symbolp(head(tl)) && al_truthy(xae_pv_bad_bind_p(head(tl).to_string(), None))) { xae_pv_forbid(head(tl).to_string()) } else { true });
+            let fn_ = (if pairp(tl) { xae_def_hdr_name(head(tl)) } else { None });
+            let _n = (if ((!fn_.is_none()) && al_truthy(xae_pv_bad_bind_p(fn_.to_string(), None))) { xae_pv_forbid(fn_.to_string()) } else { true });
+            let _tp = (if (pairp(tl) && pairp(head(tl))) { xae_pv_decl_list(tail(head(tl))) } else { true });
             if (pairp(tl) && pairp(tail(tl))) {
                 let _p = xae_pvi_def_params(head(tail(tl)));
                 xae_pvi_list(tail(tail(tl)))
             } else {
                 xae_pvi_list((if pairp(tl) { tail(tl) } else { tl }))
             }
+        } else if (hn == "type") {
+            xae_pv_decl_list(tl)
         } else {
             xae_pvi_list(tl)
         }
@@ -7799,7 +9063,7 @@ pub fn xae_mac_xam_pfx_p(s: Val) -> Val {
 
 /// Lists special forms, contract/proof keywords, and reserved prefixes that cannot be named by defmacro.
 pub fn xae_mac_reserved_p(hn: Val) -> Val {
-    ((hn == "nil") || ((hn == "t") || ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "defmacro") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "law") || ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "requires") || ((hn == "ensures") || ((hn == "decreases") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || ((hn == "->>") || (((hn.len() >= 5) && ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")) || (((hn.len() >= 6) && ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) || ((hn.len() >= 7) && ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")))))))))))))))))))))))))))))))))))))))))))))))))))
+    ((hn == "nil") || ((hn == "t") || ((hn == "quote") || ((hn == "quasiquote") || ((hn == "unquote") || ((hn == "unquote-splicing") || ((hn == "if") || ((hn == "cond") || ((hn == "case") || ((hn == "match") || ((hn == "recv-match") || ((hn == "let") || ((hn == "let*") || ((hn == "par-let") || ((hn == "mv-let") || ((hn == "bind") || ((hn == "lambda") || ((hn == "progn") || ((hn == "and") || ((hn == "or") || ((hn == "def") || ((hn == "defun") || ((hn == "def-") || ((hn == "defun-local") || ((hn == "defmacro") || ((hn == "struct") || ((hn == "defstruct") || ((hn == "data") || ((hn == "type") || ((hn == "module") || ((hn == "import") || ((hn == "export") || ((hn == "law") || ((hn == "bidi-law") || ((hn == "verify-theorem") || ((hn == "requires") || ((hn == "ensures") || ((hn == "decreases") || ((hn == "setq") || ((hn == "defvar") || ((hn == "while") || ((hn == "with-arena") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "values") || ((hn == "future") || ((hn == "map") || ((hn == "->>") || (((hn.len() >= 5) && ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")) || (((hn.len() >= 6) && ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")) || ((hn.len() >= 7) && ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-"))))))))))))))))))))))))))))))))))))))))))))))))))))
 }
 
 /// Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
@@ -7823,7 +9087,7 @@ pub fn xae_mac_mgid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Collects all __mg_<id>_... gensym symbols passed into a macro via its arguments as legitimate pass-throughs.
-pub fn xae_mac_mg_collect(stk: Val, am: Val) -> Val {
+pub fn xae_mac_mg_collect(stk: Vec<Val>, am: XaeStrSet) -> XaeStrSet {
     if stk.is_none() {
         am
     } else {
@@ -7848,8 +9112,8 @@ pub fn xae_mac_mg_collect(stk: Val, am: Val) -> Val {
 
 /// Macro output may only contain gensym-prefixed (__mg_<id>_...) symbols that this expansion generated itself
 /// (id == its own expansion id) or that were handed to it in its arguments; anything else is a forged name.
-/// Inserts a list of allowed gensym identifier strings into the macro output audit map.
-pub fn xae_mac_ids_put(ids: Val, am: Val) -> Val {
+/// Inserts a list of allowed keys into a membership set map.
+pub fn xae_mac_ids_put<K>(ids: Vec<K>, am: HashMap<K, bool>) -> HashMap<K, bool> {
     if ids.is_none() {
         am
     } else {
@@ -7858,7 +9122,7 @@ pub fn xae_mac_ids_put(ids: Val, am: Val) -> Val {
 }
 
 /// a name derived from a received/defined gensym: the full name followed by a suffix whose first character is not alphanumeric
-pub fn xae_mac_derived_p(s: Val, am: Val, i: Val, n: Val) -> Val {
+pub fn xae_mac_derived_p(s: String, am: XaeStrSet, i: i64, n: i64) -> bool {
     if (i >= n) {
         None
     } else if al_truthy({
@@ -7876,7 +9140,7 @@ pub fn xae_mac_derived_p(s: Val, am: Val, i: Val, n: Val) -> Val {
 }
 
 /// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
-pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val, gm: Val) -> Val {
+pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: i64, am: Val, dids: XaeStrList, gm: XaeStrIntMap) -> XaeStrIntMap {
     if stk.is_none() {
         gm
     } else {
@@ -8269,7 +9533,7 @@ pub fn xae_mac_uses_code(stk: Val, mset: Val) -> Val {
 }
 
 /// Fast syntactic pre-check testing whether any symbol in an AST matches a registered macro name.
-pub fn xae_mac_uses_any(stk: Val, mset: Val) -> Val {
+pub fn xae_mac_uses_any(stk: Vec<Val>, mset: XaeStrSet) -> bool {
     if stk.is_none() {
         None
     } else {
@@ -8292,7 +9556,7 @@ pub fn xae_mac_uses_any(stk: Val, mset: Val) -> Val {
 }
 
 /// Pre-scans top-level defmacro forms to validate names, purity, uniqueness, and parameters before expansion.
-pub fn xae_mac_collect_set(forms: Val, acc: Val) -> Val {
+pub fn xae_mac_collect_set(forms: Vec<Val>, acc: XaeStrSet) -> XaeStrSet {
     if forms.is_none() {
         acc
     } else {
@@ -8352,7 +9616,7 @@ pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val, gm: Val) -> Val 
     let _arity = (if (nargs < 0) { true } else { (if (rest_sym.is_none() && (!(nargs == nfix))) { xae_raise(concat("Macro ", mname, " expects ", nfix.to_string(), " arg(s)")) } else { (if ((!rest_sym.is_none()) && (nargs < nfix)) { xae_raise(concat("Macro ", mname, " expects at least ", nfix.to_string(), " arg(s)")) } else { true }) }) });
     let lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname);
     let (res, _ng) = xae_eval_nt(body, lenv, menv);
-    let gm2 = xae_mac_chk_out_loop(vec![res], args, mid, 0, (if (mrec.len() > 4) { al_at(mrec, 4) } else { None }), gm);
+    let gm2 = xae_mac_chk_out_loop(vec![res], args, mid, 0, al_vec_get_or(mrec, 4, None), gm);
     (res, gm2)
 }
 
@@ -8698,7 +9962,7 @@ pub fn xae_mac_exp_top_loop(todo: Val, mmap: Val, mid: Val, tot: Val, menv: Val,
                 }
             } else if ((hn == "progn") && al_truthy(xae_proper_list_p(f))) {
                 xae_mac_exp_top_loop(append(tail(f), rem), mmap, mid, tot, menv, acc)
-            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "export")) {
+            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type") || (hn == "export")) {
                 xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
             } else if (!(al_truthy(xae_mac_uses_any(vec![f], mmap)))) {
                 xae_mac_exp_top_loop(rem, mmap, mid, tot, menv, cons(f, acc))
@@ -8754,10 +10018,10 @@ pub fn xae_mac_blocked_pass(forms: Val, blocked: Val, changed: Val) -> Val {
         cons(blocked, changed)
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(head(tail(f)))) {
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
             let hn = string_downcase(head(f).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && pairp(tail(tail(f))) && pairp(tail(tail(tail(f))))) {
-                let nm = string_downcase(head(tail(f)).to_string());
+                let nm = string_downcase(xae_def_hdr_name(head(tail(f))).to_string());
                 let hlex = xae_mac_bind_ps(nth(2, f), HashMap::new());
                 if ((!blocked.contains_key(nm)) && al_truthy(xae_mac_uses_code(xae_mac_push_lex(tail(tail(tail(f))), hlex, None), blocked))) {
                     xae_mac_blocked_pass(tail(forms), map_put(blocked, nm, true), true)
@@ -8780,6 +10044,20 @@ pub fn xae_mac_blocked_closure(forms: Val, blocked: Val) -> Val {
         xae_mac_blocked_closure(forms, head(r))
     } else {
         head(r)
+    }
+}
+
+/// Evaluates a pure helper or type form into the sandboxed macro env, skipping forms that depend on unexpanded macro types.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_mac_try_eval(f: Val, menv: Val) -> Val {
+    let res = catch_return(|| {
+    let (_v, ng) = xae_eval(f, menv);
+    cons(xae_ok_sentinel, ng)
+});
+    if (pairp(res) && al_eq(head(res), xae_ok_sentinel)) {
+        tail(res)
+    } else {
+        menv
     }
 }
 
@@ -8806,19 +10084,18 @@ pub fn xae_mac_prep_wave(forms: Val, blocked: Val, menv: Val, mmap: Val) -> Val 
                     xae_mac_prep_wave(tail(forms), blocked, menv, map_put(mmap, mname, vec![mname, head(ps), tail(ps), body1, xae_mac_mg_ids(vec![body0], None)]))
                 }
             } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
-                let nm = (if (pairp(tail(f)) && symbolp(head(tail(f)))) { string_downcase(head(tail(f)).to_string()) } else { "" });
+                let fnm = (if pairp(tail(f)) { xae_def_hdr_name(head(tail(f))) } else { None });
+                let nm = (if (!fnm.is_none()) { string_downcase(fnm.to_string()) } else { "" });
                 if (al_truthy(xae_mac_xam_pfx_p(nm)) || al_truthy(xae_mac_def_has_cap_p(f)) || (pairp(tail(tail(f))) && pairp(tail(tail(tail(f)))) && al_truthy(xae_mac_uses_code(xae_mac_push_lex(tail(tail(tail(f))), xae_mac_bind_ps(nth(2, f), HashMap::new()), None), blocked)))) {
                     xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
                 } else {
-                    let (_v, ng) = xae_eval(f, menv);
-                    xae_mac_prep_wave(tail(forms), blocked, ng, mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap)
                 }
-            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
+            } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) {
                 if al_truthy(xae_mac_uses_code(vec![cons(f, HashMap::new())], blocked)) {
                     xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
                 } else {
-                    let (_v, ng) = xae_eval(f, menv);
-                    xae_mac_prep_wave(tail(forms), blocked, ng, mmap)
+                    xae_mac_prep_wave(tail(forms), blocked, xae_mac_try_eval(f, menv), mmap)
                 }
             } else {
                 xae_mac_prep_wave(tail(forms), blocked, menv, mmap)
@@ -8835,9 +10112,9 @@ pub fn xae_mac_chk_fn_clash(forms: Val, mset: Val) -> Val {
         true
     } else {
         let f = head(forms);
-        if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(head(tail(f)))) {
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
             let hn = string_downcase(head(f).to_string());
-            let nm = string_downcase(head(tail(f)).to_string());
+            let nm = string_downcase(xae_def_hdr_name(head(tail(f))).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && mset.contains_key(nm)) {
                 xae_raise(concat("Name defined as both a function and a macro: ", nm))
             } else {
@@ -8861,7 +10138,7 @@ pub fn xae_mac_run_waves(forms: Val, start_id: Val, pass_num: Val) -> Val {
         let _clash = xae_mac_chk_fn_clash(forms, all_mset);
         let blocked = xae_mac_blocked_closure(forms, all_mset);
         let menv0 = xae_make_pure_env();
-        let menv1 = xae_genv_with_structs(menv0, xae_prescan_type_decls_loop(forms, xae_genv_structs(menv0)));
+        let menv1 = xae_genv_with_structs(menv0, xae_prescan_type_decls_soft(forms, xae_genv_structs(menv0)));
         let (menv, mmap) = xae_mac_prep_wave(forms, blocked, menv1, HashMap::new());
         if (mmap.len() == 0) {
             xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
@@ -8883,8 +10160,11 @@ pub fn xae_mod_chk_all_privs_pre(forms: Val, privmap: Val) -> Val {
             if ((hn == "__xa_mod_top") && pairp(tail(f)) && pairp(tail(tail(f))) && tail(tail(tail(f))).is_none()) {
                 xae_mod_chk_priv_stk(vec![nth(2, f)], privmap, head(tail(f)));
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
-            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local") || (hn == "defmacro")) && pairp(tail(f)) && symbolp(head(tail(f)))) {
-                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(head(tail(f)).to_string()));
+            } else if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local") || (hn == "defmacro")) && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
+                xae_mod_chk_all_privs_pre(tail(forms), privmap)
+            } else if ((hn == "type") && pairp(tail(f)) && (!xae_def_hdr_name(head(tail(f))).is_none())) {
+                xae_mod_chk_priv_stk(tail(tail(f)), privmap, xae_mod_priv_of_fn(xae_def_hdr_name(head(tail(f))).to_string()));
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
             } else if ((hn == "struct") || (hn == "defstruct") || (hn == "data")) {
                 xae_mod_chk_all_privs_pre(tail(forms), privmap)
@@ -8964,8 +10244,8 @@ pub fn xae_nfl_list_tail(x: Val) -> Val {
     }
 }
 
-/// Pops n reconstructed child values from the value stack onto a target tail list.
-pub fn xae_nfl_pop_n(n: Val, vals: Val, acc: Val) -> Val {
+/// Pops n reconstructed child values from a value stack onto a target tail list.
+pub fn xae_nfl_pop_n<A>(n: i64, vals: Vec<A>, acc: Vec<A>) -> (Vec<A>, Vec<A>) {
     if (n == 0) {
         cons(acc, vals)
     } else {
@@ -9070,10 +10350,11 @@ pub fn xae_norm_f64_lits(forms: Val) -> Val {
 
 /// macro-time helper copies only serve the macro expansion: drop them from the expanded program
 pub fn xae_mh_copy_form_p(f: Val) -> Val {
-    (if pairp(f) { (if symbolp(head(f)) { (if pairp(tail(f)) { (if symbolp(head(tail(f))) { (if al_truthy({
+    let fnm = (if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) { xae_def_hdr_name(head(tail(f))) } else { None });
+    (if (!fnm.is_none()) { (if al_truthy({
     let hn = string_downcase(head(f).to_string());
     ((hn == "def") || ((hn == "defun") || ((hn == "def-") || (hn == "defun-local"))))
-}) { (string_find(string_downcase(head(tail(f)).to_string()), "/__xa_mh_", 0) >= 0) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}) { (string_find(string_downcase(fnm.to_string()), "/__xa_mh_", 0) >= 0) } else { None }) } else { None })
 }
 
 /// Strips temporary /__xa_mh_* macro-time helper copies out of the form list after macro expansion completes.
@@ -9102,7 +10383,9 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let expanded1 = (if al_truthy(xae_has_defmacro_p(expanded0)) { xae_mac_run_waves(expanded0, (xae_mac_max_mg(vec![expanded0], 0) + 1), 0) } else { expanded0 });
     let expanded = (if al_truthy(hasm) { xae_mod_enforce_privs_loop(xae_mh_strip_loop(expanded1, None), privmap, None) } else { expanded1 });
     let _pv1 = (if al_truthy(hasmac) { xae_prevalidate(expanded) } else { true });
-    let g1 = xae_genv_with_structs(genv, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)));
+    let smap1 = xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv));
+    let _tchk = xae_validate_top_types(expanded, smap1);
+    let g1 = xae_genv_with_structs(genv, smap1);
     xae_eval_forms_loop(expanded, g1, None)
 }
 
@@ -9115,10 +10398,10 @@ pub fn xae_b_xa_jit_call(args: Val, genv: Val) -> Val {
     let call_args = nth(2, args);
     xae_check_proper_list(forms, "xa-jit-call");
     xae_check_proper_list(call_args, "xa-jit-call");
-    let jit_env0 = xae_make_env();
+    let jit_env0 = xae_genv_with_nest_try(xae_genv_with_try_depth(xae_make_env(), xae_genv_try_depth(genv)), xae_genv_nest_try(genv));
     let fn_sym = string_to_symbol(fn_name);
     let bm0 = xae_genv_bindings(jit_env0);
-    let pre_val = (if bm0.contains_key(fn_sym) { bm0.get(fn_sym) } else { xae_ok_sentinel });
+    let pre_val = al_map_get_or(bm0, fn_sym, xae_ok_sentinel);
     let (_res, jit_env1) = xae_eval_program(forms, jit_env0);
     let bm1 = xae_genv_bindings(jit_env1);
     if (!bm1.contains_key(fn_sym)) {
@@ -9240,7 +10523,7 @@ pub fn xae_b_force(args: Val, genv: Val) -> Val {
     if al_truthy(xae_futurep(f)) {
         let desc = f();
         let thunk = al_at(desc, 1);
-        let fid = (if (desc.len() >= 3) { al_at(desc, 2) } else { -1 });
+        let fid = al_vec_get_or(desc, 2, -1);
         let fc = xae_genv_fcache(genv);
         let cmap = tail(fc);
         if ((fid >= 0) && cmap.contains_key(fid)) {
@@ -10039,14 +11322,91 @@ pub fn xae_b_byte(args: Val, genv: Val) -> Val {
     xae_b_char_code_at(args, genv)
 }
 
+/// Builtin handler for 3-arg map-get-or / get-or returning the stored value (including nil) when present or default otherwise.
+pub fn xae_b_map_get_or(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "map-get-or");
+    let m = head(args);
+    let k = head(tail(args));
+    let default = nth(2, args);
+    if (!mapp(m)) {
+        xae_raise_nonl("map-get-or: expected map")
+    } else {
+        al_map_get_or(m, k, default)
+    }
+}
+
+/// Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
+pub fn xae_b_vec_get_or(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "vec-get-or");
+    let v = head(args);
+    let i = head(tail(args));
+    let default = nth(2, args);
+    if (!vecp(v)) {
+        xae_raise_nonl("vec-get-or: expected vec")
+    } else if (!numberp(i)) {
+        xae_raise_nonl("vec-get-or: expected integer index")
+    } else {
+        al_vec_get_or(v, i, default)
+    }
+}
+
+/// Builtin handler for 3-arg pvec-get-or supporting negative indices and returning default when out of bounds.
+pub fn xae_b_pvec_get_or(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "pvec-get-or");
+    let v = head(args);
+    let i = head(tail(args));
+    let default = nth(2, args);
+    if (!al_truthy(pvecp(v))) {
+        xae_raise_nonl("pvec-get-or: expected pvec")
+    } else if (!numberp(i)) {
+        xae_raise_nonl("pvec-get-or: expected integer index")
+    } else {
+        al_vec_get_or(v, i, default)
+    }
+}
+
+/// Builtin handler for 2-arg list-head-or returning car on pairs, default on nil, or raising on non-lists.
+pub fn xae_b_list_head_or(args: Val, genv: Val) -> Val {
+    xae_arity2(args, "list-head-or");
+    let xs = head(args);
+    let default = head(tail(args));
+    if pairp(xs) {
+        head(xs)
+    } else if xs.is_none() {
+        default
+    } else {
+        xae_raise_nonl("list-head-or: expected list")
+    }
+}
+
+/// Probes once whether the host compiled runtime supports native nested xa-try (1 yes, -1 no).
+// !caps: !try
+pub fn xae_probe_native_nest_try() -> Val {
+    let p = xa_try((|| {
+    xa_try((|| {
+    true
+}))
+}));
+    if (vecp(p) && al_eq(al_at(p, 0), sym("ok")) && vecp(al_at(p, 1)) && al_eq(al_at(al_at(p, 1), 0), sym("ok"))) {
+        1
+    } else {
+        -1
+    }
+}
+
 /// (xa-try thunk) -> #(ok v) | #(err msg); catches evaluator errors and native
-/// runtime errors alike (used for batch differential testing).
-/// Translates native xa-try + catch-return envelopes into #(ok v) or #(err msg) with AOT newline parity.
+/// runtime errors alike (used for batch differential testing). Nestable both
+/// before and after native nestable xa-try lands.
+/// Translates native xa-try + catch-return envelopes into #(ok v) or #(err msg) with AOT newline parity and state restoration.
 pub fn xae_try_unwrap(r: Val, genv: Val) -> Val {
+    let d0 = xae_genv_depth(genv);
+    let c0 = xae_genv_chk(genv);
+    let b0 = xae_genv_barrier(genv);
+    let td0 = xae_genv_try_depth(genv);
     if al_eq(al_at(r, 0), sym("ok")) {
         let res = al_at(r, 1);
         if (vecp(res) && (res.len() == 3) && al_eq(al_at(res, 0), xae_ok_sentinel)) {
-            (vec![sym("ok"), al_at(res, 1)], al_at(res, 2))
+            (vec![sym("ok"), al_at(res, 1)], xae_genv_with_try_depth(xae_genv_with_barrier(xae_genv_with_chk(xae_genv_with_depth(al_at(res, 2), d0), c0), b0), td0))
         } else if (pairp(res) && al_eq(head(res), xae_err_sentinel)) {
             (vec![sym("err"), (if vecp(tail(res)) { al_at(tail(res), 1) } else { concat(tail(res), "\n") })], genv)
         } else if (vecp(res) && (res.len() == 3) && al_eq(al_at(res, 0), xae_ret_sentinel)) {
@@ -10059,19 +11419,31 @@ pub fn xae_try_unwrap(r: Val, genv: Val) -> Val {
     }
 }
 
-/// Builtin handler for xa-try catching both evaluator-raised and native runtime errors into #(ok v) or #(err msg).
+/// Builtin handler for nestable xa-try catching both evaluator-raised and native runtime errors into #(ok v) or #(err msg).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_b_xa_try(args: Val, genv: Val) -> Val {
     let f = xae_arity1(args, "xa-try");
     if ((!al_truthy(functionp(f))) || al_truthy(xae_futurep(f))) {
         xae_raise("xa-try expects a 0-arg function")
     } else {
-        xae_try_unwrap(xa_try((|| {
+        let td = xae_genv_try_depth(genv);
+        let nc0 = xae_genv_nest_try(genv);
+        let nc = (if ((td == 0) && (nc0 == 0)) { xae_probe_native_nest_try() } else { nc0 });
+        let g0 = (if (nc == nc0) { genv } else { xae_genv_with_nest_try(genv, nc) });
+        let igenv = xae_genv_with_try_depth(xae_genv_with_barrier(g0, None), al_wrap((td + 1)));
+        if ((td > 0) && (!(nc == 1))) {
+            xae_try_unwrap(vec![sym("ok"), catch_return(|| {
+    let (v, ng) = xae_apply_nt(f, None, igenv);
+    vec![xae_ok_sentinel, v, ng]
+})], g0)
+        } else {
+            xae_try_unwrap(xa_try((|| {
     catch_return(|| {
-        let (v, ng) = xae_apply_nt(f, None, genv);
+        let (v, ng) = xae_apply_nt(f, None, igenv);
         vec![xae_ok_sentinel, v, ng]
     })
-})), genv)
+})), g0)
+        }
     }
 }
 
@@ -10286,6 +11658,18 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_map_has(arg_vals, genv)
     } else if __xar_case_k == sym("del") {
         xae_b_map_del(arg_vals, genv)
+    } else if __xar_case_k == sym("map-get-or") {
+        xae_b_map_get_or(arg_vals, genv)
+    } else if __xar_case_k == sym("get-or") {
+        xae_b_map_get_or(arg_vals, genv)
+    } else if __xar_case_k == sym("vec-get-or") {
+        xae_b_vec_get_or(arg_vals, genv)
+    } else if __xar_case_k == sym("pvec-get-or") {
+        xae_b_pvec_get_or(arg_vals, genv)
+    } else if __xar_case_k == sym("list-head-or") {
+        xae_b_list_head_or(arg_vals, genv)
+    } else if __xar_case_k == sym("try-parse-lisp") {
+        xae_b_try_parse_lisp(arg_vals, genv)
     } else if __xar_case_k == sym("futurep") {
         xae_b_futurep(arg_vals, genv)
     } else {
@@ -10543,7 +11927,7 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
 }
 
 /// Registers a list of builtin symbol names as descriptor closures in the global binding map.
-pub fn xae_reg_builtins(m: Val, specs: Val) -> Val {
+pub fn xae_reg_builtins(m: XaeSymMap, specs: XaeSymList) -> XaeSymMap {
     if specs.is_none() {
         m
     } else {
@@ -10553,15 +11937,15 @@ pub fn xae_reg_builtins(m: Val, specs: Val) -> Val {
 }
 
 /// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
-pub fn xae_make_env_ex(is_child: Val) -> Val {
+pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
     let m0 = HashMap::new();
     let m1 = xae_reg_builtins(m0, vec![sym("cons"), sym("car"), sym("cdr"), sym("cadr"), sym("cddr"), sym("caar"), sym("cdar"), sym("list"), sym("null"), sym("not"), sym("pairp"), sym("symbolp"), sym("stringp"), sym("numberp"), sym("functionp"), sym("eq"), sym("equal"), sym("append"), sym("reverse"), sym("length"), sym("nth"), sym("elt"), sym("assoc"), sym("member"), sym("+"), sym("-"), sym("*"), sym("/"), sym("mod"), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("string-length"), sym("string-ref"), sym("substring"), sym("string-append"), sym("string-downcase"), sym("sha256"), sym("hmac-sha256"), sym("char-code"), sym("string-to-symbol"), sym("symbol-to-string"), sym("string-to-number"), sym("number-to-string"), sym("funcall"), sym("apply"), sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("format-sexp"), sym("format-program"), sym("parse-lisp"), sym("print"), sym("print-err"), sym("error")]);
-    let m2 = xae_reg_builtins(m1, vec![sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("proc-spawn"), sym("proc-write"), sym("proc-read-line"), sym("proc-wait"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del")]);
-    vec![m2, 0, HashMap::new(), HashMap::new(), is_child, HashMap::new(), None, cons(sym("env-id"), is_child), 0, None, None, cons(0, HashMap::new()), None]
+    let m2 = xae_reg_builtins(m1, vec![sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("proc-spawn"), sym("proc-write"), sym("proc-read-line"), sym("proc-wait"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del"), sym("map-get-or"), sym("get-or"), sym("vec-get-or"), sym("pvec-get-or"), sym("list-head-or"), sym("try-parse-lisp")]);
+    vec![m2, 0, HashMap::new(), HashMap::new(), is_child, HashMap::new(), None, cons(sym("env-id"), is_child), 0, None, None, cons(0, HashMap::new()), None, 0, 0]
 }
 
-/// Removes a list of symbol keys from a binding map (used to strip impure builtins from macro environments).
-pub fn xae_del_syms(m: Val, syms: Val) -> Val {
+/// Removes a list of keys from a map (used to strip impure builtins from macro environments).
+pub fn xae_del_syms<K, V>(m: HashMap<K, V>, syms: Vec<K>) -> HashMap<K, V> {
     if syms.is_none() {
         m
     } else {
@@ -10570,26 +11954,26 @@ pub fn xae_del_syms(m: Val, syms: Val) -> Val {
 }
 
 /// Constructs a sandboxed pure evaluator environment for macro expansion by stripping all IO/FS/net/actor/JIT builtins.
-pub fn xae_make_pure_env() -> Val {
+pub fn xae_make_pure_env() -> Vec<Val> {
     let env = xae_make_env_ex(None);
     let bm = xae_del_syms(xae_genv_bindings(env), vec![sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("print"), sym("print-err"), sym("bytes-write-file"), sym("spawn"), sym("self"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("proc-spawn"), sym("proc-write"), sym("proc-read-line"), sym("proc-wait"), sym("xa-try")]);
     xae_genv_with_bindings(env, bm)
 }
 
 /// Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
-pub fn xae_make_env() -> Val {
+pub fn xae_make_env() -> Vec<Val> {
     xae_make_env_ex(None)
 }
 
 /// Contracts (requires/ensures/decreases/refinements) are only checked when
 /// enabled (CLI --check-contracts), matching the compiled default.
-pub fn xae_make_env_ct() -> Val {
+pub fn xae_make_env_ct() -> Vec<Val> {
     xae_genv_with_ctr(xae_make_env_ex(None), true)
 }
 
 /// Returns (values ok-p val-or-err new-genv).
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_try_run_ex(src: Val, genv: Val) -> Val {
+pub fn xae_try_run_ex(src: String, genv: Vec<Val>) -> Val {
     let res = catch_return(|| {
     let forms = xae_parse_lisp(src);
     let (v, ng) = xae_eval_program(forms, genv);
@@ -10606,14 +11990,14 @@ pub fn xae_try_run_ex(src: Val, genv: Val) -> Val {
 
 /// Returns (cons t value) on success, or (cons nil err-msg) on interpreter error.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_try_run(src: Val, genv: Val) -> Val {
+pub fn xae_try_run(src: String, genv: Vec<Val>) -> XaeTryRes {
     let (ok, v, _ng) = xae_try_run_ex(src, genv);
     cons(ok, v)
 }
 
 /// Invokes a named global function with pre-parsed args inside catch-return, returning (t . val) or (nil . err).
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_try_call(genv: Val, fn_name: Val, call_args: Val) -> Val {
+pub fn xae_try_call(genv: Vec<Val>, fn_name: String, call_args: Vec<Val>) -> XaeTryRes {
     let res = catch_return(|| {
     let fn_ = xae_env_lookup(string_to_symbol(fn_name), None, genv);
     let (v, _ng) = xae_apply_tail(fn_, call_args, genv);
@@ -10629,7 +12013,7 @@ pub fn xae_try_call(genv: Val, fn_name: Val, call_args: Val) -> Val {
 }
 
 /// Parses the CLI --args string and validates it is a single proper list S-expression.
-pub fn xae_try_parse_args(args_str: Val) -> Val {
+pub fn xae_try_parse_args(args_str: String) -> XaeTryRes {
     let res = catch_return(|| {
     let forms = xae_parse_lisp(args_str);
     if (pairp(forms) && tail(forms).is_none()) {
@@ -10936,12 +12320,18 @@ pub fn xae_parity_error_wording() -> Val {
 /// Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_test_parity() -> Val {
-    (if al_truthy(xae_assert_run("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", vec![97, 99, None, 2, 1, 0, 3, 0, vec![2], vec![1, 3], vec![1], None, 0, 65, 1], xae_make_env())) { (if al_truthy(xae_assert_run("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", vec![12, 0, 0, 12, 12, 0, 1, 5, 0, 12, 0, bigint("99999999999999999999999"), bigint("-123456789012345678901234567890"), 12, 0, -5, 5, 1, 0], xae_make_env())) { (if al_truthy(xae_assert_run("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", vec!["1.0", 7, f64("3.0"), true, true, true, None], xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-string-join-nonlist", "(string-join 5 \",\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-at", "(at (list 1) 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xae_make_env())) { (if al_truthy(xae_assert_run("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8, xae_make_env())) { (if al_truthy(xae_assert_run("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1, xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xae_make_env())) { (if al_truthy(xae_assert_err("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xae_make_env())) { (if al_truthy(xae_assert_run("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", vec![bigint("13835058042397261827"), bigint("9223372036854775808")], xae_make_env())) { (if al_truthy(xae_assert_run("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", vec![5, 1, "a", f64("2.0"), None, vec![1], 3, "b", 1152921504606846976, f64_vec_from_list(None), true], xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xae_make_env())) { (if al_truthy(xae_assert_run("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", vec!["evil", 7], xae_make_env())) { (if al_truthy(xae_assert_run("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", vec![300000, 1], xae_make_env())) { (if al_truthy(xae_assert_run("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000, xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-unary-sub-f64", "(- (f64 \"1.5\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-if-extra-args", "(if t 1 2 3)", xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_run("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", vec![sym("err"), 100], xae_make_env())) { (if al_truthy(xae_assert_run("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", vec![sym("err"), vec![sym("ok"), 7], sym("err"), sym("err")], xae_make_env())) { (if al_truthy(xae_assert_err("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", vec![true, true, true, 20, 10], xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", vec![42, true, 99], xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", vec![42], xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", vec![1, 42, 3], xae_make_env())) { (if al_truthy(xae_assert_run("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", vec![42], xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-def-xam", "(def __xam_bad () 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-param-quote", "(defmacro m (quote) 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", vec![None, None], xae_make_env())) { (if al_truthy(xae_assert_run("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", vec![None, true, true], xae_make_env())) { (if al_truthy(xae_parity_state_reuse()) { xae_parity_error_wording() } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+    (if al_truthy(xae_assert_run("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", vec![97, 99, None, 2, 1, 0, 3, 0, vec![2], vec![1, 3], vec![1], None, 0, 65, 1], xae_make_env())) { (if al_truthy(xae_assert_run("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", vec![12, 0, 0, 12, 12, 0, 1, 5, 0, 12, 0, bigint("99999999999999999999999"), bigint("-123456789012345678901234567890"), 12, 0, -5, 5, 1, 0], xae_make_env())) { (if al_truthy(xae_assert_run("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", vec!["1.0", 7, f64("3.0"), true, true, true, None], xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-string-join-nonlist", "(string-join 5 \",\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-at", "(at (list 1) 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xae_make_env())) { (if al_truthy(xae_assert_run("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8, xae_make_env())) { (if al_truthy(xae_assert_run("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1, xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xae_make_env())) { (if al_truthy(xae_assert_err("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xae_make_env())) { (if al_truthy(xae_assert_err("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xae_make_env())) { (if al_truthy(xae_assert_run("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", vec![bigint("13835058042397261827"), bigint("9223372036854775808")], xae_make_env())) { (if al_truthy(xae_assert_run("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", vec![5, 1, "a", f64("2.0"), None, vec![1], 3, "b", 1152921504606846976, f64_vec_from_list(None), true], xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xae_make_env())) { (if al_truthy(xae_assert_run("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", vec!["evil", 7], xae_make_env())) { (if al_truthy(xae_assert_run("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", vec![300000, 1], xae_make_env())) { (if al_truthy(xae_assert_run("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000, xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-unary-sub-f64", "(- (f64 \"1.5\"))", xae_make_env())) { (if al_truthy(xae_assert_err("par-if-extra-args", "(if t 1 2 3)", xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_err("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xae_make_env())) { (if al_truthy(xae_assert_run("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", vec![sym("err"), 100], xae_make_env())) { (if al_truthy(xae_assert_run("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", vec![sym("err"), vec![sym("ok"), 7], sym("err"), sym("err")], xae_make_env())) { (if al_truthy(xae_assert_err("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", vec![true, true, true, 20, 10], xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", vec![42, true, 99], xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", vec![42], xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", vec![1, 42, 3], xae_make_env())) { (if al_truthy(xae_assert_run("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", vec![42], xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-def-xam", "(def __xam_bad () 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-param-quote", "(defmacro m (quote) 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xae_make_env())) { (if al_truthy(xae_assert_err("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xae_make_env())) { (if al_truthy(xae_assert_run("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", vec![None, None], xae_make_env())) { (if al_truthy(xae_assert_run("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", vec![None, true, true], xae_make_env())) { (if al_truthy(xae_assert_run("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", vec![1, None, 99, 1, None, 99, 10, 30, -1, -1, -1, -1, 7, 8, -1, -1, -1, 5, -1, 9, vec![sym("ok"), vec![vec![sym("+"), 1, 2], 3]], sym("err")], xae_make_pure_env())) { (if al_truthy(xae_assert_run("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", vec![vec![sym("err"), "map-get-or: expected map"], vec![sym("err"), "map-get-or: expected map"], vec![sym("err"), "vec-get-or: expected vec"], vec![sym("err"), "vec-get-or: expected integer index"], vec![sym("err"), "pvec-get-or: expected pvec"], vec![sym("err"), "pvec-get-or: expected integer index"], vec![sym("err"), "list-head-or: expected list"], vec![sym("err"), "Expected string\n"], true], xae_make_env())) { (if al_truthy(xae_assert_run("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", vec![vec![sym("ok"), vec![sym("err"), "inner"]], vec![sym("ok"), vec![sym("ok"), vec![sym("ok"), 42]]], vec![sym("ok"), vec![vec![sym("err"), "e1"], vec![sym("ok"), 7]]], vec![sym("err"), "outer"], vec![sym("ok"), vec![sym("err"), "return-val outside catch-return\n"]]], xae_make_env())) { (if al_truthy(xae_assert_run("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", vec![99, 7, 2, cons("x", 10), true, true, true], xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xae_make_env())) { (if al_truthy(xae_assert_err("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xae_make_env())) { (if al_truthy(xae_assert_run("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", vec![15, 17], xae_make_env())) { (if al_truthy(xae_assert_run("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", vec![sym("ok"), vec![sym("err"), "inner"]], xae_make_env())) { (if al_truthy(xae_parity_state_reuse()) { (if al_truthy(xae_parity_error_wording()) { xae_parity_wave2_typing() } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
+}
+
+/// Verifies Wave 2 Haskell-style typing parity: generic fn tparams, scoped tparams, type aliases, cycles, modules, and fn types.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_parity_wave2_typing() -> Val {
+    (if al_truthy(xae_assert_run("w2-generic-defs", "(def (swap a b) ((p (pair a b))) -> (pair b a)\n         (let (((fst a) (car p))\n               ((snd b) (cdr p)))\n           (cons snd fst)))\n       (def- (id a) ((x a)) -> a x)\n       (defun (wrap-pair a b) ((x a) (y b)) -> (pair a b) (cons x y))\n       (defun-local (second-of a b) ((p (pair a b))) -> b (cdr p))\n       (list\n         (swap (cons 1 \"hi\"))\n         (id 42)\n         (id \"ok\")\n         (wrap-pair 'k 9)\n         (second-of (cons \"a\" 7)))", vec![cons("hi", 1), 42, "ok", cons(sym("k"), 9), 7], xae_make_env())) { (if al_truthy(xae_assert_err("w2-generic-swap-param-guard", "(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n       (swap 42)", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-tparam-no-leak-param", "(def (fn1 a) ((x a)) -> a x)\n       (def fn2 ((x a)) -> a x)\n       (fn2 1)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-tparam-no-leak-ret", "(def (fn1 a) ((x a)) -> a x)\n       (def fn2 (x) -> a x)\n       (fn2 1)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-tparam-no-leak-body-let", "(def (fn1 a) ((x a)) -> a (let (((y a) x)) y))\n       (def fn2 (x) (let (((y a) x)) y))\n       (fn1 1)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-tparam-unbound-in-own-let", "(def (fn1 a) ((x a)) -> a (let (((y b) x)) y))\n       (fn1 1)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-tparam-no-leak-top-let", "(def (fn1 a) ((x a)) -> a x)\n       (let (((y a) 1)) y)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-empty", "(def (f) (x) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-dup", "(def (f a a) ((x a)) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-dup-case", "(def (f a A) ((x a)) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-builtin-i64", "(def (f i64) ((x i64)) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-builtin-type", "(def (f type) ((x type)) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-bang", "(def (f !vec) (x) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-slash", "(def (f m/a) (x) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-nonsym", "(def (f 123) (x) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-bad-hdr-improper", "(def (f a . b) (x) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-type-alias-noop", "(type Score i64)", None, xae_make_env())) { (if al_truthy(xae_assert_run("w2-type-aliases-core", "(type Score i64)\n       (type Env (map str Score))\n       (type (Table v) (map str v))\n       (type (Pair2 a) (pair a a))\n       (type Quad (Pair2 (Pair2 Score)))\n       (type (Multi a b) (values a b))\n       (struct Record (hi Score) (env Env))\n       (data Entry (EScore (s Score)) (EEmpty))\n       (def add-score ((a Score) (b Score)) -> Score (+ a b))\n       (def (tbl-get v) ((t (Table v)) (k str)) -> v (map-get t k))\n       (def (mk-pair2 a) ((x a)) -> (Pair2 a) (cons x x))\n       (def (dup2 a) ((x a)) -> (Multi a a) (values x x))\n       (let* (((e Env) (map \"x\" 10))\n              ((q Quad) (cons (cons 1 2) (cons 3 4)))\n              (r (make-record 99 e))\n              (en (EScore 7)))\n         (bind (u v) (dup2 5)\n           (list (add-score 3 4)\n                 (tbl-get e \"x\")\n                 (mk-pair2 8)\n                 (car (car q))\n                 (record-hi r)\n                 (escore-s en)\n                 (+ u v))))", vec![7, 10, cons(8, 8), 1, 99, 7, 10], xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-param-guard", "(type Score i64)\n       (def inc-score ((s Score)) -> Score (+ s 1))\n       (inc-score \"bad\")", "Type error: expected i64", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-ret-guard", "(type Score i64)\n       (def bad-ret (x) -> Score x)\n       (bad-ret \"nope\")", "Type error: expected i64", xae_make_env())) { (if al_truthy(xae_assert_err("w2-alias-env-param-guard", "(type Env (map str i64))\n       (def f ((e Env)) -> Env e)\n       (f '(1 2))", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-struct-field-guard", "(type Score i64)\n       (struct S (x Score))\n       (make-s \"bad\")", "Type error: expected i64", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-data-field-guard", "(type Score i64)\n       (data D (DS (x Score)))\n       (DS \"bad\")", "Type error: expected i64", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-cycle-direct", "(type Loop (list Loop))\n       1", "Type error: cyclic type alias", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-cycle-self", "(type A A)\n       1", "Type error: cyclic type alias", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-cycle-mutual", "(type A (vec B))\n       (type B (map str A))\n       1", "Type error: cyclic type alias", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-cycle-param", "(type (F a) (G a))\n       (type (G b) (pair b (F b)))\n       1", "Type error: cyclic type alias", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-arity-too-many", "(type (Table v) (map str v))\n       (def f ((t (Table i64 str))) t)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-arity-bare", "(type (Table v) (map str v))\n       (def f ((t Table)) t)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-arity-on-zero", "(type Score i64)\n       (def f ((s (Score i64))) s)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-unbound-rhs", "(type (Bad a) (pair a b))\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-malformed-arity", "(type OnlyName)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-empty-tparams", "(type (Bad) i64)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-alias-builtin-name", "(type i64 str)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-module-aliases-and-generic-defs", "(module M\n         (export Env Table Score swap put-tbl bump)\n         (type PrivInt i64)\n         (type Score PrivInt)\n         (type Env (map str Score))\n         (type (Table v) (map str v))\n         (def (swap a b) ((p (pair a b))) -> (pair b a)\n           (cons (cdr p) (car p)))\n         (def (put-tbl v) ((t (Table v)) (k str) (x v)) -> (Table v)\n           (map-put t k x))\n         (def bump ((s PrivInt)) -> Score (+ s 1)))\n       (import M :as m)\n       (import M :only (Env swap))\n       (def read-env ((e m/Env) (k str)) -> m/Score (map-get e k))\n       (let* (((e Env) (m/put-tbl (map) \"a\" 10))\n              (sw1 (m/swap (cons 1 \"x\")))\n              (sw2 (swap (cons \"y\" 2))))\n         (list (read-env e \"a\") (m/bump 41) sw1 sw2))", vec![10, 42, cons("x", 1), cons(2, "y")], xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-module-alias-guard", "(module M\n         (export Score bump)\n         (type Score i64)\n         (def bump ((s Score)) -> Score (+ s 1)))\n       (import M :as m)\n       (m/bump \"bad\")", "Type error: expected i64", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-module-private-alias-blocked", "(module M\n         (export pub)\n         (type Priv i64)\n         (def pub () 1))\n       (import M :as m)\n       (def f ((x m/Priv)) x)\n       1", "Module error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-fn-types-with-tparams-and-aliases", "(type Score i64)\n       (type (Mapper a b) (fn (a) b))\n       (type (Thunk a) (fn () a))\n       (def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (def (apply-mapper a b) ((f (Mapper a b)) (x a)) -> b (f x))\n       (def (run-thunk a) ((f (fn () a))) -> a (f))\n       (def (run-thunk-alias a) ((f (Thunk a))) -> a (f))\n       (def (combine a b c) ((f (fn (a b) c)) (x a) (y b)) -> c (f x y))\n       (def apply-nested ((f (fn ((pair Score str)) (list Score))) (p (pair Score str))) -> (list Score)\n         (f p))\n       (list\n         (apply-fn (lambda (n) (+ n 1)) 41)\n         (apply-mapper (lambda (s) (len s)) \"hello\")\n         (run-thunk (lambda () 99))\n         (run-thunk-alias (lambda () \"ok\"))\n         (combine (lambda (x y) (cons y x)) 1 \"a\")\n         (apply-nested (lambda (p) (list (car p) (+ (car p) 1))) (cons 10 \"k\")))", vec![42, 5, 99, "ok", cons("a", 1), vec![10, 11]], xae_make_env())) { (if al_truthy(xae_assert_err("w2-fn-type-param-guard", "(def (apply-fn a b) ((f (fn (a) b)) (x a)) -> b (f x))\n       (apply-fn 123 1)", xae_make_env())) { (if al_truthy(xae_assert_err("w2-fn-thunk-param-guard", "(def (run-thunk a) ((f (fn () a))) -> a (f))\n       (run-thunk 123)", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-fn-type-malformed-noparen", "(def f ((g (fn i64 i64))) g)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-fn-type-malformed-arity", "(def f ((g (fn (i64)))) g)\n       1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-nested-bang-uvec-umap", "(def f ((v (!vec (!map str i64)))) v) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-nested-bang-vec-uvec", "(def f ((v (vec (!vec i64)))) v) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-nested-bang-vec-bare", "(def f ((v (vec !vec))) v) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-nested-bang-let", "(let (((v (vec !vec)) #(1))) v)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-nested-bang-via-alias", "(type UVec (!vec i64)) (def f ((xs (list UVec))) xs) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-container-arg-int", "(def f ((v (vec 1))) v) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-container-arg-str", "(def f ((xs (list \"foo\"))) xs) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-container-arg-values", "(def f ((v (vec values))) v) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-container-arg-wild", "(def f ((xs (list _))) xs) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-container-arg-nil", "(def f ((p (pair nil i64))) p) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-container-arg-t", "(def f ((v (vec t))) v) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-ret-vec-bogus", "(def f () -> (vec (Bogus)) #(1)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-ret-vec-bad-arity", "(def f () -> (vec (vec i64 str)) #(1)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-ret-pvec-bogus", "(def f () -> (pvec (Bogus)) (pvec-empty)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-ret-uvec-bogus", "(def f () -> (!vec (Bogus)) #(1)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m5-mod-ret-vec-bogus", "(module M (export f) (def f () -> (vec (Bogus)) #(1))) (import M) (M/f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-m5-ret-refinement-still-works", "(def f ((x i64)) -> (list (= x 5)) (list x))\n       (def g () -> (vec (> (vec-len result) 0)) #(1 2))\n       (list (f 5) (vec-len (g)))", vec![vec![5], 2], xae_make_env_ct())) { (if al_truthy(xae_assert_err("w2-m5-ret-refinement-enforced", "(def f ((x i64)) -> (list (= x 5)) (list x)) (f 6)", xae_make_env_ct())) { (if al_truthy(xae_assert_run("w2-macro-emitted-alias", "(defmacro mk-alias (n ty) `(type ,n ,ty))\n       (mk-alias Score i64)\n       (def (id a) ((x a)) -> a x)\n       (def f ((s Score)) -> Score (+ (id s) 1))\n       (f 41)", 42, xae_make_env())) { (if al_truthy(xae_assert_run("w2-h1-tparam-named-result", "(struct (Box a) (val a))\n       (def (f result) ((x (Box (vec result)))) -> (Box (vec result)) x)\n       (def (g result) ((x (list result))) -> (list result) x)\n       (list (vec-ref (box-val (f (make-box #(10 20)))) 1) (car (g '(7 8))))", vec![20, 7], xae_make_env_ct())) { (if al_truthy(xae_assert_run("w2-h1-mod-tparam-named-result", "(module M\n         (export Box make-box box-val f g)\n         (struct (Box a) (val a))\n         (def (f result) ((x (Box (vec result)))) -> (Box (vec result)) x)\n         (def (g result) ((x (list result))) -> (list result) x))\n       (import M)\n       (list (vec-ref (box-val (f (make-box #(3 4)))) 0) (cadr (g '(5 6))))", vec![3, 6], xae_make_env_ct())) { (if al_truthy(xae_assert_run("w2-h2-mod-macro-generic-def-hygiene", "(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (type a str)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (let (((fst a) (car p))\n                    ((snd b) (cdr p))\n                    ((n Score) (helper s)))\n                (cons snd n)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 99 \"ok\") 41)", cons("ok", 42), xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-h2-mod-macro-generic-def-alias-guard", "(module M\n         (export Score helper mk-swap)\n         (type Score i64)\n         (def helper ((x i64)) -> i64 (+ x 1))\n         (defmacro mk-swap (nm)\n           `(def (,nm a b) ((p (pair a b)) (s Score)) -> (pair b Score)\n              (cons (cdr p) (helper s)))))\n       (import M :only (mk-swap))\n       (mk-swap do-swap)\n       (do-swap (cons 1 \"ok\") \"bad\")", "Type error: expected i64", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m1-ret-map-bogus", "(def f () -> (map (Bogus)) (map)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m1-ret-pair-bogus", "(def f () -> (pair (Bogus)) (cons 1 2)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m1-ret-umap-bogus", "(def f () -> (!map (Bogus)) (map)) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m1-mod-ret-map-bogus", "(module M (export f) (def f () -> (map (Bogus)) (map))) (import M) (M/f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-m1-ret-map-refinement-ok", "(def f () -> (map (> (len result) 0)) (map \"k\" 1)) (map-get (f) \"k\")", 1, xae_make_env_ct())) { (if al_truthy(xae_assert_err("w2-m1-ret-map-refinement-enforced", "(def f () -> (map (> (len result) 0)) (map)) (f)", xae_make_env_ct())) { (if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_err_msg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xae_make_env())) { (if al_truthy(xae_assert_run("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", vec![7], xae_make_env())) { (if al_truthy(xae_assert_run("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", vec![1, 2], xae_make_env_ct())) { (if al_truthy(xae_assert_err("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xae_make_env_ct())) { xae_assert_err_msg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xae_make_env()) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 }
 
 /// Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_run_all_suites(suites: Val, passed: Val, failed: Val) -> Val {
+pub fn xae_run_all_suites(suites: XaeStrList, passed: XaeStrList, failed: XaeStrList) -> i64 {
     if suites.is_none() {
         if failed.is_none() {
             print(concat("xa_eval_ext self-test PASS (15/15 suites: ", string_join(reverse(passed), ", "), ")"));
@@ -10963,12 +12353,12 @@ pub fn xae_run_all_suites(suites: Val, passed: Val, failed: Val) -> Val {
 
 /// Runs all 15 built-in reference-evaluator verification suites for CLI --self-test.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_run_self_test() -> Val {
+pub fn xae_run_self_test() -> i64 {
     xae_run_all_suites(vec!["vec", "mv", "fx", "case", "pmap", "bytes", "str", "vis", "jit", "actor", "dist", "sys", "v2", "sprint234", "parity"], None, None)
 }
 
 /// Parses alien-eval CLI flags (--self-test, --eval-file, --call, --args, --raw, --eval, --dist-node2, GC/contract flags) into a config vector.
-pub fn xae_cli_parse(argv: Val, mode: Val, eval_file: Val, call_fn: Val, args_str: Val, raw_flag: Val, eval_expr: Val, dist_args: Val) -> Val {
+pub fn xae_cli_parse(argv: XaeStrList, mode: Val, eval_file: Val, call_fn: Val, args_str: Val, raw_flag: bool, eval_expr: Val, dist_args: Val) -> Vec<Val> {
     if argv.is_none() {
         vec![mode, eval_file, call_fn, args_str, raw_flag, eval_expr, dist_args]
     } else {
@@ -11037,14 +12427,10 @@ pub fn xae_print_result(val: Val, raw_flag: Val) -> Val {
 }
 
 /// Scans the CLI argument list for an exact flag token (e.g. --check-contracts).
-pub fn xae_cli_has_flag(argv: Val, flag: Val) -> Val {
-    if argv.is_none() {
-        None
-    } else if (head(argv) == flag) {
-        true
-    } else {
-        xae_cli_has_flag(tail(argv), flag)
-    }
+pub fn xae_cli_has_flag(argv: XaeStrList, flag: String) -> bool {
+    xae_list_any_p((|a| {
+    (a == flag)
+}), argv)
 }
 
 /// Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.

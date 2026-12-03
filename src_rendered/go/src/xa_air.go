@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 490 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 491 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -94,23 +94,50 @@ func alDel(m map[any]any, k any) map[any]any {
 }
 func alApply(fn any, args any) any { _ = args; return fn }
 
+// List of AIR identifiers, names, tokens, or verifier diagnostic messages.
+type XaAirStrList = []string
+
+// List of AIR integer block IDs or indices.
+type XaAirIntList = []int64
+
+// String-to-string AIR lookup map alias.
+type XaAirStrMap = map[string]string
+
+// String-to-integer AIR index map alias (e.g., block-name to block-ID maps).
+type XaAirIdMap = map[string]int64
+
+// String membership set alias for AIR passes.
+type XaAirSet = map[string]bool
+
+// Integer membership set alias for AIR CFG and verifier passes.
+type XaAirIntSet = map[int64]bool
+
+// Pair of fixnum integers for AIR bounds and counts.
+type XaAirIntPair = struct{ Head int64; Tail int64 }
+
+// Tagged AIR parse/verify result pair: `(t . val)` on success, `(nil . msg)` on error.
+type XaAirRes = AlPair
+
+// Checked unary mapping function type for AIR list transformers.
+type XaAirMapper[A any, B any] = func(A) B
+
 // Wraps a successful AIR parse or verification result in a (t . value) pair.
-func xaAirOk(v any) any {
+func xaAirOk(v any) XaAirRes {
 	return alCons(true, v)
 }
 
 // Constructs a tagged AIR error result (nil . msg) for uniform failure propagation.
-func xaAirErr(msg any) any {
+func xaAirErr(msg any) XaAirRes {
 	return alCons(nil, msg)
 }
 
 // Tests whether an AIR result pair represents an error (car is nil).
-func xaAirErrP(res any) any {
+func xaAirErrP(res XaAirRes) bool {
 	return (alHead(res) == nil)
 }
 
 // Converts a Lisp list into a fixed-length vector, handling the empty-list case.
-func xaAirListToVec(xs any) any {
+func xaAirListToVec(xs []any) []any {
 	if (xs == nil) {
 		return []any{}
 	} else {
@@ -118,8 +145,17 @@ func xaAirListToVec(xs any) any {
 	}
 }
 
+// Tail-recursively maps a unary function over a list into an accumulator, preserving order.
+func xaAirMapListLoop[A any, B any](f XaAirMapper[A, B], xs []A, acc []B) []B {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirMapListLoop(f, alTail(xs), alCons(f(alHead(xs)), acc))
+	}
+}
+
 // Validates that an S-expression is nil-terminated rather than an improper dotted pair.
-func xaAirProperListP(xs any) any {
+func xaAirProperListP(xs any) bool {
 	if (xs == nil) {
 		return true
 	} else if pairp(xs) {
@@ -160,7 +196,7 @@ func xaAirValIdentStr(x any) any {
 }
 
 // Formats a symbol name for canonical AIR printing, bar-escaping nil and t so they round-trip.
-func xaAirSymRepr(s any) any {
+func xaAirSymRepr(s any) string {
 	if (!stringp(s)) {
 		return xaStdFormatSexp(s)
 	} else {
@@ -174,12 +210,12 @@ func xaAirSymRepr(s any) any {
 }
 
 // Tests whether an ASCII byte code is a valid hexadecimal digit (0-9, a-f, A-F).
-func xaAirHexCharP(c any) any {
+func xaAirHexCharP(c int64) bool {
 	return (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102)) || ((c >= 65) && (c <= 70)))
 }
 
 // Tail-recursively checks that all remaining characters from the given index are hex digits.
-func xaAirHexDigitsLoop(s any, i any, n any) any {
+func xaAirHexDigitsLoop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
 	} else if alTruthy(xaAirHexCharP(alAt(s, i))) {
@@ -190,7 +226,7 @@ func xaAirHexDigitsLoop(s any, i any, n any) any {
 }
 
 // Recognizes #x... / #X... hexadecimal float bit-pattern immediates of 1 to 16 digits.
-func xaAirHexImmP(s any) any {
+func xaAirHexImmP(s string) bool {
 	n := alLen(s)
 	if ((n < 3) || (n > 18)) {
 		return nil
@@ -206,7 +242,7 @@ func xaAirHexImmP(s any) any {
 }
 
 // Tail-recursively accumulates string tokens separated by single spaces in reverse order.
-func xaAirJoinSpLoop(xs any, acc any) any {
+func xaAirJoinSpLoop(xs XaAirStrList, acc XaAirStrList) string {
 	if (xs == nil) {
 		return xaJoinRev(acc)
 	} else {
@@ -220,7 +256,7 @@ func xaAirJoinSpLoop(xs any, acc any) any {
 }
 
 // Joins a list of string tokens with single spaces for canonical AIR rendering.
-func xaAirJoinSp(xs any) any {
+func xaAirJoinSp(xs XaAirStrList) string {
 	if (xs == nil) {
 		return ""
 	} else {
@@ -404,12 +440,12 @@ func xaAirTermAttrs(tm any) any {
 }
 
 // Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
-func xaAirYoungMax() any {
+func xaAirYoungMax() int64 {
 	return 32768
 }
 
 // Maps each AIR scalar type name to its byte width (0 for b1, -1 if unknown).
-func xaAirScalarTypeBytes(ty any) any {
+func xaAirScalarTypeBytes(ty string) int64 {
 	if alEqual(ty, "val") {
 		return 8
 	} else if alEqual(ty, "i64") {
@@ -434,12 +470,12 @@ func xaAirScalarTypeBytes(ty any) any {
 }
 
 // Tests whether a scalar type is a valid SIMD vector lane element (i8..i64, f32, f64).
-func xaAirVecElemTypeP(ty any) any {
+func xaAirVecElemTypeP(ty string) bool {
 	return (alEqual(ty, "i64") || alEqual(ty, "i32") || alEqual(ty, "i16") || alEqual(ty, "i8") || alEqual(ty, "f64") || alEqual(ty, "f32"))
 }
 
 // Validates that an AIR type is a known scalar or a (vec elem lanes) with 1..65536 lanes.
-func xaAirTypeValidP(ty any) any {
+func xaAirTypeValidP(ty any) bool {
 	if stringp(ty) {
 		return (xaAirScalarTypeBytes(ty) >= 0)
 	} else if (pairp(ty) && alEqual(alHead(ty), alSym("vec")) && pairp(alTail(ty)) && pairp(alTail(alTail(ty))) && (alTail(alTail(alTail(ty))) == nil)) {
@@ -452,7 +488,7 @@ func xaAirTypeValidP(ty any) any {
 }
 
 // Checks structural equality between two normalized AIR scalar or vector types.
-func xaAirTypeEqP(t1 any, t2 any) any {
+func xaAirTypeEqP(t1 any, t2 any) bool {
 	if (stringp(t1) && stringp(t2)) {
 		return alEqual(t1, t2)
 	} else if (pairp(t1) && pairp(t2) && alEqual(alHead(t1), alSym("vec")) && alEqual(alHead(t2), alSym("vec"))) {
@@ -463,7 +499,7 @@ func xaAirTypeEqP(t1 any, t2 any) any {
 }
 
 // Computes the total storage size in bytes for a scalar or SIMD vector AIR type.
-func xaAirTypeBytes(ty any) any {
+func xaAirTypeBytes(ty any) int64 {
 	if stringp(ty) {
 		b := xaAirScalarTypeBytes(ty)
 		if (b >= 0) {
@@ -485,7 +521,7 @@ func xaAirTypeBytes(ty any) any {
 }
 
 // Maps a canonical AIR effect name (read..noreturn) to its single-bit mask value.
-func xaAirEffBit(name any) any {
+func xaAirEffBit(name string) int64 {
 	if alEqual(name, "read") {
 		return 1
 	} else if alEqual(name, "write") {
@@ -510,7 +546,7 @@ func xaAirEffBit(name any) any {
 }
 
 // Decodes a 9-bit effect bitmask into its canonical ordered list of effect names.
-func xaAirEffNames(mask any) any {
+func xaAirEffNames(mask any) XaAirStrList {
 	if ((!numberp(mask)) || (mask < 0) || (mask > 511)) {
 		return nil
 	} else {
@@ -531,7 +567,7 @@ func xaAirEffNames(mask any) any {
 }
 
 // Maps a capability name (io, fs-ro, fs-rw, fs, net, etc.) to its bitmask value.
-func xaAirCapBit(name any) any {
+func xaAirCapBit(name string) int64 {
 	if alEqual(name, "io") {
 		return 1
 	} else if alEqual(name, "fs-ro") {
@@ -558,7 +594,7 @@ func xaAirCapBit(name any) any {
 }
 
 // Decodes a 9-bit capability bitmask into its canonical ordered list of capability names.
-func xaAirCapNames(mask any) any {
+func xaAirCapNames(mask any) XaAirStrList {
 	if ((!numberp(mask)) || (mask < 0) || (mask > 511)) {
 		return nil
 	} else {
@@ -579,7 +615,7 @@ func xaAirCapNames(mask any) any {
 }
 
 // Checks whether required capabilities are permitted, treating fs-rw as implying fs-ro.
-func xaAirCapAllowedP(req any, allowed any) any {
+func xaAirCapAllowedP(req any, allowed any) bool {
 	if ((!numberp(req)) || (!numberp(allowed)) || (req < 0) || (req > 511) || (allowed < 0) || (allowed > 511)) {
 		return nil
 	} else {
@@ -589,12 +625,12 @@ func xaAirCapAllowedP(req any, allowed any) any {
 }
 
 // Validates that a trap reason name belongs to the fixed set of AIR runtime traps.
-func xaAirTrapValidP(name any) any {
+func xaAirTrapValidP(name string) bool {
 	return (alEqual(name, "type") || alEqual(name, "pair") || alEqual(name, "int") || alEqual(name, "i64") || alEqual(name, "bounds") || alEqual(name, "div0") || alEqual(name, "arity") || alEqual(name, "overflow") || alEqual(name, "cap") || alEqual(name, "stack") || alEqual(name, "fuel") || alEqual(name, "oom") || alEqual(name, "user"))
 }
 
 // Validates that an atomic memory ordering is one of rlx, acq, rel, acqrel, or sc.
-func xaAirOrdValidP(name any) any {
+func xaAirOrdValidP(name any) bool {
 	return (alEqual(name, "rlx") || alEqual(name, "acq") || alEqual(name, "rel") || alEqual(name, "acqrel") || alEqual(name, "sc"))
 }
 
@@ -3108,7 +3144,7 @@ func xaAirParseStr(src any) any {
 }
 
 // Renders a normalized scalar or SIMD vector AIR type to its canonical S-expression string.
-func xaAirFmtType(ty any) any {
+func xaAirFmtType(ty any) string {
 	if stringp(ty) {
 		return xaAirSymRepr(ty)
 	} else if (pairp(ty) && alEqual(alHead(ty), alSym("vec"))) {
@@ -3119,7 +3155,7 @@ func xaAirFmtType(ty any) any {
 }
 
 // Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of) to canonical text.
-func xaAirFmtFact(f any) any {
+func xaAirFmtFact(f any) string {
 	if stringp(f) {
 		return xaAirSymRepr(f)
 	} else if pairp(f) {
@@ -3141,16 +3177,12 @@ func xaAirFmtFact(f any) any {
 }
 
 // Tail-recursively formats a list of refinement facts into printable strings.
-func xaAirFmtFactsLoop(fs any, acc any) any {
-	if (fs == nil) {
-		return reverse(acc)
-	} else {
-		return xaAirFmtFactsLoop(alTail(fs), alCons(xaAirFmtFact(alHead(fs)), acc))
-	}
+func xaAirFmtFactsLoop(fs []any, acc XaAirStrList) XaAirStrList {
+	return xaAirMapListLoop(xaAirFmtFact, fs, acc)
 }
 
 // Formats a function or block parameter as (name type) or (name type (facts...)).
-func xaAirFmtParam(p any) any {
+func xaAirFmtParam(p []any) string {
 	nm := xaAirSymRepr(nth(0, p))
 	ty := xaAirFmtType(nth(1, p))
 	fs := nth(2, p)
@@ -3162,7 +3194,7 @@ func xaAirFmtParam(p any) any {
 }
 
 // Formats a parameter list as a parenthesized, space-separated sequence.
-func xaAirFmtParamsLoop(ps any, acc any) any {
+func xaAirFmtParamsLoop(ps []any, acc XaAirStrList) string {
 	if (ps == nil) {
 		return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
 	} else {
@@ -3171,7 +3203,7 @@ func xaAirFmtParamsLoop(ps any, acc any) any {
 }
 
 // Formats a function's return type list as a parenthesized, space-separated sequence.
-func xaAirFmtRetsLoop(rs any, acc any) any {
+func xaAirFmtRetsLoop(rs []any, acc XaAirStrList) string {
 	if (rs == nil) {
 		return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
 	} else {
@@ -3180,7 +3212,7 @@ func xaAirFmtRetsLoop(rs any, acc any) any {
 }
 
 // Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
-func xaAirFmtImmF(s any) any {
+func xaAirFmtImmF(s string) string {
 	if (alTruthy(xaAirHexImmP(s)) || alTruthy(xaStdFlLitP(s))) {
 		return xaCat3("(f ", s, ")")
 	} else {
@@ -3189,7 +3221,7 @@ func xaAirFmtImmF(s any) any {
 }
 
 // Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
-func xaAirFmtSimpleOperand(opnd any) any {
+func xaAirFmtSimpleOperand(opnd any) string {
 	if (!pairp(opnd)) {
 		return xaStdFormatSexp(opnd)
 	} else {
@@ -3225,16 +3257,12 @@ func xaAirFmtSimpleOperand(opnd any) any {
 }
 
 // Tail-recursively formats a list of simple operands into canonical text fragments.
-func xaAirFmtSimpleOpListLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return reverse(acc)
-	} else {
-		return xaAirFmtSimpleOpListLoop(alTail(xs), alCons(xaAirFmtSimpleOperand(alHead(xs)), acc))
-	}
+func xaAirFmtSimpleOpListLoop(xs []any, acc XaAirStrList) XaAirStrList {
+	return xaAirMapListLoop(xaAirFmtSimpleOperand, xs, acc)
 }
 
 // Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
-func xaAirFmtBlkRefList(br1 any) any {
+func xaAirFmtBlkRefList(br1 []any) string {
 	bn := xaAirSymRepr(nth(1, br1))
 	args := nth(2, br1)
 	if (args == nil) {
@@ -3245,7 +3273,7 @@ func xaAirFmtBlkRefList(br1 any) any {
 }
 
 // Renders a br target as bare label when nullary or (label args...) when passing block arguments.
-func xaAirFmtBlkRefBr(br1 any) any {
+func xaAirFmtBlkRefBr(br1 []any) string {
 	bn := xaAirSymRepr(nth(1, br1))
 	args := nth(2, br1)
 	if (args == nil) {
@@ -3256,7 +3284,7 @@ func xaAirFmtBlkRefBr(br1 any) any {
 }
 
 // Renders a switch arm key as a decimal integer or canonical AIR symbol.
-func xaAirFmtSwKey(k any) any {
+func xaAirFmtSwKey(k any) string {
 	if numberp(k) {
 		return numberToString(k)
 	} else {
@@ -3265,14 +3293,14 @@ func xaAirFmtSwKey(k any) any {
 }
 
 // Renders a (sw-arm key blk-ref) entry as (key (label args...)).
-func xaAirFmtSwArm(arm any) any {
+func xaAirFmtSwArm(arm []any) string {
 	k := xaAirFmtSwKey(nth(1, arm))
 	br1 := xaAirFmtBlkRefList(nth(2, arm))
 	return xaCat5("(", k, " ", br1, ")")
 }
 
 // Renders any instruction operand, including (blk label args...) references and sw-arm entries.
-func xaAirFmtOperand(opnd any) any {
+func xaAirFmtOperand(opnd any) string {
 	if (!pairp(opnd)) {
 		return xaStdFormatSexp(opnd)
 	} else {
@@ -3294,12 +3322,8 @@ func xaAirFmtOperand(opnd any) any {
 }
 
 // Tail-recursively formats a list of general AIR operands into canonical strings.
-func xaAirFmtOpListLoop(xs any, acc any) any {
-	if (xs == nil) {
-		return reverse(acc)
-	} else {
-		return xaAirFmtOpListLoop(alTail(xs), alCons(xaAirFmtOperand(alHead(xs)), acc))
-	}
+func xaAirFmtOpListLoop(xs []any, acc XaAirStrList) XaAirStrList {
+	return xaAirMapListLoop(xaAirFmtOperand, xs, acc)
 }
 
 // Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
@@ -3602,7 +3626,7 @@ func xaAirPrintMod(mod any) any {
 }
 
 // Formats a verifier diagnostic prefixed with [AIR verify], function name, optional block, and src span.
-func xaAirVErrFmt(fnName any, blkName any, src any, msg any) any {
+func xaAirVErrFmt(fnName any, blkName any, src any, msg string) string {
 	p0 := alCat("[AIR verify] ", alStr(fnName))
 	p1 := func() any { if (blkName == nil) { return p0 }; return xaCat4(p0, " (", alStr(blkName), ")") }()
 	p2 := func() any { if (src == nil) { return p1 }; return xaCat4(p1, " (src ", alStr(src), ")") }()
@@ -3610,12 +3634,12 @@ func xaAirVErrFmt(fnName any, blkName any, src any, msg any) any {
 }
 
 // Prepends a formatted AIR verifier diagnostic message to the accumulated error list.
-func xaAirVPushErr(errs any, fnName any, blkName any, src any, msg any) any {
+func xaAirVPushErr(errs XaAirStrList, fnName any, blkName any, src any, msg string) XaAirStrList {
 	return alCons(xaAirVErrFmt(fnName, blkName, src, msg), errs)
 }
 
 // Returns the number of basic blocks whether stored as a vector or a plain list.
-func xaAirVNblks(blocks any) any {
+func xaAirVNblks(blocks any) int64 {
 	if vecp(blocks) {
 		return alLen(blocks)
 	} else {
@@ -3624,7 +3648,7 @@ func xaAirVNblks(blocks any) any {
 }
 
 // Indexes the i-th basic block from either a vector or a list representation.
-func xaAirVBlkAt(blocks any, i any) any {
+func xaAirVBlkAt(blocks any, i int64) any {
 	if vecp(blocks) {
 		return alVecRef(blocks, i)
 	} else {
@@ -3633,7 +3657,7 @@ func xaAirVBlkAt(blocks any, i any) any {
 }
 
 // Returns the instruction count of a block whether stored as a vector or a list.
-func xaAirVNinsts(insts any) any {
+func xaAirVNinsts(insts any) int64 {
 	if vecp(insts) {
 		return alLen(insts)
 	} else {
@@ -3642,7 +3666,7 @@ func xaAirVNinsts(insts any) any {
 }
 
 // Indexes the i-th instruction from either a vector or a list representation.
-func xaAirVInstAt(insts any, i any) any {
+func xaAirVInstAt(insts any, i int64) any {
 	if vecp(insts) {
 		return alVecRef(insts, i)
 	} else {
@@ -3723,7 +3747,7 @@ func xaAirVOpArg2(op any) any {
 }
 
 // Linearly tests whether a value is equal to any element of a list.
-func xaAirVInListP(x any, xs any) any {
+func xaAirVInListP[A any](x A, xs []A) bool {
 	if (xs == nil) {
 		return nil
 	} else if alEqual(x, alHead(xs)) {
@@ -3734,7 +3758,7 @@ func xaAirVInListP(x any, xs any) any {
 }
 
 // Tail-recursively deduplicates a list of integer block IDs while preserving first-seen order.
-func xaAirVDedupIntsLoop(xs any, seen any, acc any) any {
+func xaAirVDedupIntsLoop(xs XaAirIntList, seen any, acc XaAirIntList) XaAirIntList {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -3748,12 +3772,12 @@ func xaAirVDedupIntsLoop(xs any, seen any, acc any) any {
 }
 
 // Removes duplicate integer IDs from a list while preserving order.
-func xaAirVDedupInts(xs any) any {
+func xaAirVDedupInts(xs XaAirIntList) XaAirIntList {
 	return xaAirVDedupIntsLoop(xs, nil, nil)
 }
 
 // Checks whether an attribute or fact list contains a bare or pair-headed entry matching a key.
-func xaAirVHasTagP(items any, key any) any {
+func xaAirVHasTagP(items []any, key string) bool {
 	if (items == nil) {
 		return nil
 	} else {
@@ -3769,7 +3793,7 @@ func xaAirVHasTagP(items any, key any) any {
 }
 
 // Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
-func xaAirVGetTagVal(items any, key any) any {
+func xaAirVGetTagVal(items []any, key string) any {
 	if (items == nil) {
 		return nil
 	} else {
@@ -3783,7 +3807,7 @@ func xaAirVGetTagVal(items any, key any) any {
 }
 
 // Counts how many (key ...) pair entries in a list match a given tag name.
-func xaAirVCountTag(items any, key any, acc any) any {
+func xaAirVCountTag(items []any, key string, acc int64) int64 {
 	if (items == nil) {
 		return acc
 	} else {
@@ -3797,22 +3821,22 @@ func xaAirVCountTag(items any, key any, acc any) any {
 }
 
 // Tests whether an attribute list contains a given attribute key.
-func xaAirVHasAttrP(attrs any, key any) any {
+func xaAirVHasAttrP(attrs []any, key string) bool {
 	return xaAirVHasTagP(attrs, key)
 }
 
 // Retrieves the value associated with a key in an attribute list as (t . val) or nil.
-func xaAirVGetAttr(attrs any, key any) any {
+func xaAirVGetAttr(attrs []any, key string) any {
 	return xaAirVGetTagVal(attrs, key)
 }
 
 // Tests whether a refinement fact list contains a given fact name.
-func xaAirVHasFactP(facts any, fname any) any {
+func xaAirVHasFactP(facts []any, fname string) bool {
 	return xaAirVHasTagP(facts, fname)
 }
 
 // Retrieves the payload of a structured refinement fact as (t . val) or nil.
-func xaAirVGetFact(facts any, fname any) any {
+func xaAirVGetFact(facts []any, fname string) any {
 	return xaAirVGetTagVal(facts, fname)
 }
 
@@ -8156,7 +8180,15 @@ func xaAirVCheckUntaggedStore(opstr any, args any, st any, valtbl any, dataMap a
 	hasHdr := (numberp(hdr) && (hdr >= 0) && (alMod(hdr, 8) == 0))
 	kind := func() any { if alTruthy(hasHdr) { return alMod(hdr, 256) }; return -1 }()
 	hsz := func() any { if alTruthy(hasHdr) { return alDiv((hdr - kind), 256) }; return 0 }()
-	tb := func() any { if (!(mty == nil)) { return xaAirTypeBytes(mty) }; return func() any { if (!(vty == nil)) { return xaAirTypeBytes(vty) }; return 8 }() }()
+	tb := func() any {
+	if (!(mty == nil)) {
+		return xaAirTypeBytes(mty)
+	} else if (!(vty == nil)) {
+		return xaAirTypeBytes(vty)
+	} else {
+		return 8
+	}
+}()
 	sw := func() any { if (tb > 0) { return tb }; return 8 }()
 	if (!(alEq(xaAirVOpTag(offOp), alSym("imm-i")))) {
 		e1 := func() any { if (alTruthy(emitP) && (privP == nil)) { return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " to untagged l.alloc ptr requires constant offset")) }; return errs }()

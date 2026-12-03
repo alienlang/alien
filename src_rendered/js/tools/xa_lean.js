@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 703 fns, 0 structs | 51 effectful]
+// [Alien pure view (js) | 747 fns, 0 structs | 52 effectful]
 // effects: sys-exec=4, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -45,6 +45,15 @@ function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vector
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_list_head_or(xs, d) { // head of list or default
+  if (xs === null || xs === undefined) return d;
+  if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
+  return xs.length === 0 ? d : xs[0];
 }
 function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
   if (typeof x === "bigint") return x;
@@ -127,18 +136,47 @@ defmacro(xalnEmitBinop, e0(e1, t0, t1, retTy, pfx), quasiquote((() => {
   }
 })()));
 
+/** Type aliases for common Alien-to-Lean extractor container, result, and predicate shapes. */
+/** @typedef {readonly string[]} XalStrList */
+
+/** @typedef {readonly string[]} XalSymList */
+
+/** @typedef {ReadonlyMap<string, string>} XalStrMap */
+
+/** @typedef {ReadonlyMap<string, boolean>} XalStrSet */
+
+/** @typedef {ReadonlyMap<string, boolean>} XalSymSet */
+
+/** @typedef {ReadonlyMap<string, boolean>} XalSymUSet */
+
+/** @typedef {ReadonlyMap<string, bigint>} XalSymIntUMap */
+
+/** @typedef {ReadonlyMap<string, unknown>} XalSymAnyUMap */
+
+/** @typedef {ReadonlyMap<string, readonly string[]>} XalSymListUMap */
+
+/** @typedef {[string, string]} XalStrPair */
+
+/** @typedef {[boolean, unknown]} XalResPair */
+
+/** @template A @typedef {[boolean, A]} XalRes */
+
+/** @template A @typedef {((a0: A) => boolean)} XalPred */
+
 /** Discards an error message and returns the empty failure sentinel (nil . nil). */
+/** @returns {[boolean, unknown]} */
 function xalFailCons(_msg) {
   return cons(null, null);
 }
 
 /** Packs an extraction failure message into a 3-slot result vector for callers expecting a triple. */
+/** @param {string} msg @returns {readonly unknown[]} */
 function xalFailVec3(msg) {
   return [null, msg, null];
 }
 
 /** Writes a string to stdout, stripping a trailing newline because Alien's print appends one. */
-/** @caps !io */
+/** @param {string} s @caps !io */
 function xalWriteStdout(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -151,7 +189,7 @@ function xalWriteStdout(s) {
 }
 
 /** Writes diagnostics to stderr when /dev/stderr exists, falling back to stdout otherwise. */
-/** @caps (!io !fs) */
+/** @param {string} s @caps (!io !fs) */
 function xalWriteStderr(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -168,19 +206,20 @@ function xalWriteStderr(s) {
 }
 
 /** Prints a prefixed alien-lean error diagnostic to stderr and returns the specified exit status. */
-/** @caps (!io !fs) */
+/** @param {string} msg @param {bigint} code @caps (!io !fs) @returns {bigint} */
 function xalErrCode(msg, code) {
   xalWriteStderr(("alien-lean: error: " + msg + "\n"));
   return code;
 }
 
 /** Prints a prefixed alien-lean error diagnostic to stderr and returns exit code 1. */
-/** @caps (!io !fs) */
+/** @param {string} msg @caps (!io !fs) @returns {bigint} */
 function xalErr(msg) {
   return xalErrCode(msg, 1n);
 }
 
 /** Returns the smaller of two fixnums. */
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
 function xalMin2(a, b) {
   if ((a < b)) {
     return a;
@@ -190,6 +229,7 @@ function xalMin2(a, b) {
 }
 
 /** Tail-recursively prepends a reversed list onto a tail list without stack growth. */
+/** @template A @param {readonly A[]} rxs @param {readonly A[]} tail_2 @returns {readonly A[]} */
 function xalRevAppend(rxs, tail_2) {
   if ((rxs === null)) {
     return tail_2;
@@ -199,11 +239,41 @@ function xalRevAppend(rxs, tail_2) {
 }
 
 /** Concatenates two lists in linear time using tail-recursive reversal. */
-function xalAppendFast(a, b) {
-  return xalRevAppend(reverse(a), b);
+/** @template A @param {readonly A[]} xs @param {readonly A[]} ys @returns {readonly A[]} */
+function xalAppendFast(xs, ys) {
+  return xalRevAppend(reverse(xs), ys);
+}
+
+/** Tail-recursively checks that every element of a list satisfies a predicate function. */
+/** @template A @param {XalPred<A>} pred @param {readonly A[]} xs @returns {boolean} */
+function xalListAllP(pred, xs) {
+  if ((xs === null)) {
+    return true;
+  } else if (al_truthy(pred(head(xs)))) {
+    return xalListAllP(pred, tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Tail-recursively maps a function over a list into a reversed accumulator. */
+/** @template A, B @param {((a0: A) => B)} f @param {readonly A[]} xs @param {readonly B[]} acc @returns {readonly B[]} */
+function xalListMapRev(f, xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xalListMapRev(f, tail(xs), cons(f(head(xs)), acc));
+  }
+}
+
+/** Maps a pure function over a list in linear time preserving element order. */
+/** @template A, B @param {((a0: A) => B)} f @param {readonly A[]} xs @returns {readonly B[]} */
+function xalListMap(f, xs) {
+  return xalListMapRev(f, xs, null);
 }
 
 /** Tail-recursively counts elements of a proper list, returning -1 if an improper tail is encountered. */
+/** @param {unknown} xs @param {bigint} acc @returns {bigint} */
 function xalProperListLenLoop(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -215,16 +285,19 @@ function xalProperListLenLoop(xs, acc) {
 }
 
 /** Returns the length of a proper list, or -1 for dotted/non-list values. */
+/** @param {unknown} xs @returns {bigint} */
 function xalProperListLen(xs) {
   return xalProperListLenLoop(xs, 0n);
 }
 
 /** Tests whether a value is a nil-terminated proper list. */
+/** @param {unknown} xs @returns {boolean} */
 function xalProperListP(xs) {
   return al_bool((xalProperListLen(xs) >= 0n));
 }
 
 /** Validates that a value is a proper list whose elements are all symbols (e.g. law binder lists). */
+/** @param {unknown} xs @returns {boolean} */
 function xalAllSymbolsP(xs) {
   if ((xs === null)) {
     return true;
@@ -266,20 +339,21 @@ function xalFormatMs(dtNs) {
 }
 
 /** Checks via sys-stat that a path exists and is not a directory. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro @returns {boolean} */
 function xalRegularFileP(path) {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
 }
 
 /** Checks that a path is a regular file with any POSIX execute permission bit (0o111) set. */
-/** @caps !fs-ro */
+/** @param {string} path @caps !fs-ro @returns {boolean} */
 function xalExecutableP(path) {
   const st = sysStat(path);
   return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
 }
 
 /** Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string. */
+/** @param {string} s @param {bigint} i @returns {string} */
 function xalTrimWsRight(s, i) {
   if ((i <= 0n)) {
     return "";
@@ -294,11 +368,13 @@ function xalTrimWsRight(s, i) {
 }
 
 /** Trims trailing ASCII whitespace from a string. */
+/** @param {string} s @returns {string} */
 function xalTrimRight(s) {
   return xalTrimWsRight(s, al_len(s));
 }
 
 /** Tail-recursively counts newline bytes in a string using fast byte-search scans. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {bigint} */
 function xalCountLinesLoop(s, i, n, acc) {
   const hit = bytesFindByte(s, i, 10n);
   if ((hit < 0n)) {
@@ -309,6 +385,7 @@ function xalCountLinesLoop(s, i, n, acc) {
 }
 
 /** Counts display lines in emitted Lean source, counting a non-newline-terminated final line. */
+/** @param {string} s @returns {bigint} */
 function xalCountLines(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -324,6 +401,7 @@ function xalCountLines(s) {
 }
 
 /** Verifies byte-for-byte equality of a needle against a haystack starting at a given offset. */
+/** @param {string} hay @param {bigint} pos @param {string} needle @param {bigint} j @param {bigint} nlen @returns {boolean} */
 function xalMatchAtLoop(hay, pos, needle, j, nlen) {
   if ((j >= nlen)) {
     return true;
@@ -335,6 +413,7 @@ function xalMatchAtLoop(hay, pos, needle, j, nlen) {
 }
 
 /** Scans haystack positions up to maxpos looking for a literal substring match. */
+/** @param {string} hay @param {bigint} pos @param {bigint} maxpos @param {string} needle @param {bigint} nlen @param {bigint} b0 @returns {boolean} */
 function xalStrContainsLoop(hay, pos, maxpos, needle, nlen, b0) {
   if ((pos > maxpos)) {
     return null;
@@ -351,6 +430,7 @@ function xalStrContainsLoop(hay, pos, maxpos, needle, nlen, b0) {
 }
 
 /** Reports whether a string contains a literal substring without regex overhead. */
+/** @param {string} hay @param {string} needle @returns {boolean} */
 function xalStrContainsP(hay, needle) {
   const hlen = al_len(hay);
   const nlen = al_len(needle);
@@ -364,6 +444,7 @@ function xalStrContainsP(hay, needle) {
 }
 
 /** Reports whether a string starts with a given literal byte prefix. */
+/** @param {string} s @param {string} pfx @returns {boolean} */
 function xalStrStartsWithP(s, pfx) {
   const slen = al_len(s);
   const plen = al_len(pfx);
@@ -375,6 +456,7 @@ function xalStrStartsWithP(s, pfx) {
 }
 
 /** Tail-recursively interleaves separator strings into an accumulator for linear-time joining. */
+/** @param {XalStrList} items @param {string} sep @param {boolean} first @param {XalStrList} acc @returns {string} */
 function xalJoinLoop(items, sep, first, acc) {
   if ((items === null)) {
     return bytesConcat(reverse(acc));
@@ -385,6 +467,7 @@ function xalJoinLoop(items, sep, first, acc) {
 }
 
 /** Joins a list of strings with a separator string using a single final bytes-concat. */
+/** @param {XalStrList} items @param {string} sep @returns {string} */
 function xalJoin(items, sep) {
   if ((items === null)) {
     return "";
@@ -394,6 +477,7 @@ function xalJoin(items, sep) {
 }
 
 /** Walks a vector backwards to construct its element list in original order. */
+/** @template A @param {readonly A[]} v @param {bigint} i @param {readonly A[]} acc @returns {readonly A[]} */
 function xalVecToListLoop(v, i, acc) {
   if ((i < 0n)) {
     return acc;
@@ -403,6 +487,7 @@ function xalVecToListLoop(v, i, acc) {
 }
 
 /** Converts a vector into a proper list for uniform AST traversal. */
+/** @template A @param {readonly A[]} v @returns {readonly A[]} */
 function xalVecToList(v) {
   return xalVecToListLoop(v, al_wrap((al_len(v) - 1n)), null);
 }
@@ -411,12 +496,13 @@ function xalVecToList(v) {
  * Source reader.  The extractor MUST read a program exactly as the compiler does, so it uses the builtin `parse-lisp`
  * (the compiler's own reader: `|...|` escaped symbols, string escapes, `#(..)`, quote/quasiquote chains, dotted tails,
  * ASCII case folding of symbols) instead of a private re-implementation; a re-implementation drifted (it did not know
- * `|"|`, so `(quote |"|)` read as two atoms and a one-argument `eq` was extracted).  A reader error raises (see xal-parse-lisp-guarded).
+ * `|"|`, so `(quote |"|)` read as two atoms and a one-argument `eq` was extracted).  Guarded parsing uses pure `try-parse-lisp`.
  * f64 values have no faithful Lean model (a Lean Float is not the runtime's IEEE double under every operation and the
  * printed form is only opaque), so a float literal anywhere in a program -- code or quoted data -- is rejected here
  * rather than modelled as exact.  (`|1.5|` is a symbol, not a float literal, and is accepted.)
  * Checks that every byte in a string slice is an ASCII decimal digit.
  */
+/** @param {string} s @param {bigint} idx @param {bigint} n @returns {boolean} */
 function xalAllDigits(s, idx, n) {
   if ((idx >= n)) {
     return true;
@@ -431,6 +517,7 @@ function xalAllDigits(s, idx, n) {
 }
 
 /** Recognizes signed or unsigned base-10 integer spellings to distinguish exact ints from floats. */
+/** @param {string} s @returns {boolean} */
 function xalIsIntStr(s) {
   const n = al_len(s);
   if ((n === 0n)) {
@@ -446,6 +533,7 @@ function xalIsIntStr(s) {
 }
 
 /** Iteratively walks parsed S-expressions and vectors to detect any unmodelled f64 literal. */
+/** @param {readonly unknown[]} stk @returns {boolean} */
 function xalHasF64P(stk) {
   if ((stk === null)) {
     return null;
@@ -465,6 +553,7 @@ function xalHasF64P(stk) {
 }
 
 /** Parses Alien source via the compiler's own parse-lisp reader and fails closed on any f64 literal. */
+/** @param {string} src @returns {XalResPair} */
 function xalParseLisp(src) {
   const forms = parseLisp(src);
   if (al_truthy(xalHasF64P([forms]))) {
@@ -474,19 +563,16 @@ function xalParseLisp(src) {
   }
 }
 
-/**
- * parse-lisp RAISES on malformed source (unbalanced parens, unterminated string or |symbol|, ...).  xa-try cannot nest
- * (the self-test already runs under one), so only the single top-level extraction entry catches it.
- */
-/** @caps !try */
+/** Parses Alien source with pure `try-parse-lisp`, returning `(t . forms)` or `(nil . msg)` without `!try`. */
+/** @param {string} src @returns {XalResPair} */
 function xalParseLispGuarded(src) {
-  const r = xaTry((() => {
-  return xalParseLisp(src);
-}));
-  if (al_eq(al_at(r, 0n), sym("ok"))) {
-    return al_at(r, 1n);
-  } else {
+  const r = tryParseLisp(src);
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
     return cons(null, ("parse error: " + String(al_at(r, 1n))));
+  } else if (al_truthy(xalHasF64P([al_at(r, 1n)]))) {
+    return cons(null, "float literal is not modelled by the Lean extractor (f64 values are unmodelled; extraction fails closed)");
+  } else {
+    return cons(true, al_at(r, 1n));
   }
 }
 
@@ -711,6 +797,7 @@ function xalBuiltinArityRange(op) {
     case sym("char-code-at"):
     case sym("byte"):
     case sym("at"):
+    case sym("list-head-or"):
     {
       return cons(2n, 2n);
     }
@@ -770,6 +857,9 @@ function xalBuiltinArityRange(op) {
     case sym("put"):
     case sym("substring"):
     case sym("sub"):
+    case sym("map-get-or"):
+    case sym("get-or"):
+    case sym("vec-get-or"):
     {
       return cons(3n, 3n);
     }
@@ -793,6 +883,7 @@ function xalBuiltinArityRange(op) {
 }
 
 /** Formats a compiler-compatible arity mismatch diagnostic from a builtin's (min . max) range. */
+/** @param {string} name @param {[bigint, bigint]} rng @param {bigint} argc @returns {string} */
 function xalArityErrorText(name, rng, argc) {
   return ("Arity mismatch: " + name + " expects " + ((head(rng) === tail(rng)) ? (String(head(rng)) + ((head(rng) === 1n) ? " argument" : " arguments")) : ((tail(rng) < 0n) ? ("at least " + String(head(rng)) + ((head(rng) === 1n) ? " argument" : " arguments")) : (String(head(rng)) + " to " + String(tail(rng)) + " arguments"))) + ", got " + String(argc));
 }
@@ -979,6 +1070,10 @@ function xalPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("list-head-or"):
+    {
+      return true;
+    }
     case sym("null"):
     {
       return true;
@@ -1044,6 +1139,10 @@ function xalPureBuiltinP(op) {
       return true;
     }
     case sym("vec-len"):
+    {
+      return true;
+    }
+    case sym("vec-get-or"):
     {
       return true;
     }
@@ -1171,6 +1270,10 @@ function xalPureBuiltinP(op) {
     {
       return true;
     }
+    case sym("map-get-or"):
+    {
+      return true;
+    }
     case sym("map-put"):
     {
       return true;
@@ -1188,6 +1291,10 @@ function xalPureBuiltinP(op) {
       return true;
     }
     case sym("get"):
+    {
+      return true;
+    }
+    case sym("get-or"):
     {
       return true;
     }
@@ -1353,6 +1460,7 @@ function xalValidClausesP(clauses) {
 }
 
 /** Records a bindable symbol in the lexical-scope map while ignoring nil and t constants. */
+/** @param {unknown} s @param {XalSymSet} bnd @returns {XalSymSet} */
 function xalPureAddSym(s, bnd) {
   if ((symbolp(s) && (!(s === null)) && (!(al_eq(s, true))))) {
     return mapPut(bnd, s, true);
@@ -1362,6 +1470,7 @@ function xalPureAddSym(s, bnd) {
 }
 
 /** Inserts a list of parameter or binder symbols into the purity checker's lexical environment. */
+/** @param {readonly unknown[]} syms @param {XalSymSet} bnd @returns {XalSymSet} */
 function xalPureAddSyms(syms, bnd) {
   if ((syms === null)) {
     return bnd;
@@ -1484,7 +1593,7 @@ function xalVerifiedKeysP(expr, bnd) {
   const hd = head(expr);
   if (al_eq(hd, sym("map"))) {
     return xalMapLiteralKeysOk(tail(expr), bnd);
-  } else if (al_truthy(member(hd, [sym("get"), sym("map-get"), sym("put"), sym("map-put"), sym("has"), sym("map-has"), sym("del"), sym("map-del")]))) {
+  } else if (al_truthy(member(hd, [sym("get"), sym("map-get"), sym("get-or"), sym("map-get-or"), sym("put"), sym("map-put"), sym("has"), sym("map-has"), sym("del"), sym("map-del")]))) {
     return (pairp(tail(tail(expr))) ? xalKeySize(nth(2n, expr), bnd, 64n) : null);
   } else if (al_truthy(member(hd, [sym("member"), sym("assoc")]))) {
     return (pairp(tail(expr)) ? xalKeySize(head(tail(expr)), bnd, 64n) : null);
@@ -1691,7 +1800,7 @@ function xalKnownTypeSymP(sym_2) {
     return null;
   } else {
     const s = xalUnbangTypeStr(sym_2);
-    return (al_equal(s, "i64") || (al_equal(s, "int") || (al_equal(s, "fixnum") || (al_equal(s, "f64") || (al_equal(s, "float") || (al_equal(s, "bool") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || (al_equal(s, "symbol") || (al_equal(s, "slice") || (al_equal(s, "f64-vec") || (al_equal(s, "i64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || (al_equal(s, "vec") || (al_equal(s, "pvec") || (al_equal(s, "map") || (al_equal(s, "pid") || (al_equal(s, "any") || (al_equal(s, "val") || (al_equal(s, "list") || al_equal(s, "pair"))))))))))))))))))))))));
+    return (al_equal(s, "i64") || (al_equal(s, "int") || (al_equal(s, "fixnum") || (al_equal(s, "f64") || (al_equal(s, "float") || (al_equal(s, "bool") || (al_equal(s, "boolean") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || (al_equal(s, "symbol") || (al_equal(s, "slice") || (al_equal(s, "f64-vec") || (al_equal(s, "i64-vec") || (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || (al_equal(s, "u8-vec") || (al_equal(s, "vec") || (al_equal(s, "vector") || (al_equal(s, "pvec") || (al_equal(s, "map") || (al_equal(s, "pid") || (al_equal(s, "any") || (al_equal(s, "val") || (al_equal(s, "list") || (al_equal(s, "pair") || (al_equal(s, "fn") || al_equal(s, "function"))))))))))))))))))))))))))));
   }
 }
 
@@ -1733,17 +1842,15 @@ function xalFnI64Guard(d, bstr) {
  * Field guards of a constructor: raw (all-i64) structs accept the full 64-bit range, every other typed i64 field the 61-bit range.
  * Detects all-i64 ('raw') structs whose fields allow full signed 64-bit integers instead of 61-bit fixnums.
  */
+/** @param {readonly unknown[]} ftypes @returns {boolean} */
 function xalAllI64TypesP(ftypes) {
-  if ((ftypes === null)) {
-    return true;
-  } else if (al_truthy(xalI64TypeP(head(ftypes)))) {
-    return xalAllI64TypesP(tail(ftypes));
-  } else {
-    return null;
-  }
+  return xalListAllP(((ty) => {
+  return xalI64TypeP(ty);
+}), ftypes);
 }
 
 /** Builds `aIn61` or `aIn64` guard predicates for all i64-typed fields of a struct or data constructor. */
+/** @param {readonly unknown[]} ftypes @param {XalStrList} names @param {string} guardFn @param {XalStrList} acc @returns {XalStrList} */
 function xalFieldConds(ftypes, names, guardFn, acc) {
   if (((names === null) || (!pairp(ftypes)))) {
     return reverse(acc);
@@ -1753,6 +1860,7 @@ function xalFieldConds(ftypes, names, guardFn, acc) {
 }
 
 /** data-constructor application: bind the already-emitted arguments so the guard and the value share one evaluation. */
+/** @param {string} tag @param {readonly unknown[]} ftypes @param {XalStrList} es @returns {string} */
 function xalDataCtorWrap(tag, ftypes, es) {
   const names = xalDataCtorNames(xalProperListLen(es), 1n, null);
   const conds = xalFieldConds(ftypes, names, "aIn61", null);
@@ -1763,6 +1871,7 @@ function xalDataCtorWrap(tag, ftypes, es) {
 }
 
 /** Generates temporary Lean let-binder names (__xg1, __xg2, ...) to evaluate constructor args once. */
+/** @param {bigint} n @param {bigint} i @param {XalStrList} acc @returns {XalStrList} */
 function xalDataCtorNames(n, i, acc) {
   if ((i > n)) {
     return reverse(acc);
@@ -1772,6 +1881,7 @@ function xalDataCtorNames(n, i, acc) {
 }
 
 /** Formats chained Lean `let __xgN := expr;` bindings preceding a guarded data constructor vector. */
+/** @param {XalStrList} names @param {XalStrList} es @returns {string} */
 function xalDataCtorLets(names, es) {
   if ((names === null)) {
     return "";
@@ -1889,43 +1999,59 @@ function xalParseFnCapSpec(c0) {
   }
 }
 
-/** Validates that every element of a list is a well-formed Alien type expression. */
-function xalTypeExprListP(xs, tmap) {
+/** Validates that every element of a type-argument list is a well-formed Alien type expression. */
+function xalTypeExprListP(xs, tmap, allowBang) {
   if ((xs === null)) {
     return true;
-  } else if ((pairp(xs) && al_truthy(xalTypeExprP(head(xs), tmap)))) {
-    return xalTypeExprListP(tail(xs), tmap);
+  } else if ((pairp(xs) && al_truthy(xalTypeExprPWith(head(xs), tmap, allowBang, true)))) {
+    return xalTypeExprListP(tail(xs), tmap, allowBang);
   } else {
     return null;
   }
 }
 
-/** Recognizes valid built-in, parameterized, function, and user-declared Alien type expressions. */
-function xalTypeExprP(expr, tmap) {
-  if (symbolp(expr)) {
-    return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(expr)) && al_bool((tmap.get(expr) === 0n)))));
+/** Recognizes valid built-in, parameterized, function, and user-declared Alien type expressions with `!` and type-arg rules. */
+function xalTypeExprPWith(expr, tmap, allowBang, inArg) {
+  if ((expr === null)) {
+    return al_bool((inArg === null));
+  } else if (symbolp(expr)) {
+    if ((al_eq(expr, true) || al_eq(expr, sym("_")))) {
+      return al_bool((inArg === null));
+    } else if (al_truthy(xalSymBangP(expr))) {
+      return (al_truthy(allowBang) ? xalKnownTypeSymP(expr) : null);
+    } else {
+      return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(tmap === null))) && (al_bool(tmap.has(expr)) && al_bool((tmap.get(expr) === 0n)))));
+    }
   } else if ((pairp(expr) && al_truthy(xalProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_truthy(xalnTagP(expr, true)))))) {
     const hd = head(expr);
     const args = tail(expr);
+    const hasBang = xalSymBangP(hd);
     const s = xalUnbangTypeStr(hd);
     const n = xalProperListLen(args);
-    if ((al_equal(s, "list") || al_equal(s, "vec"))) {
-      return ((n === 1n) ? xalTypeExprP(head(args), tmap) : null);
+    if (al_truthy(hasBang)) {
+      return (al_truthy(allowBang) ? (al_equal(s, "vec") ? ((n === 1n) ? xalTypeExprPWith(head(args), tmap, null, true) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalTypeExprListP(args, tmap, null) : null) : null)) : null);
+    } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
+      return ((n === 1n) ? xalTypeExprPWith(head(args), tmap, null, true) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
-      return ((n === 2n) ? xalTypeExprListP(args, tmap) : null);
+      return ((n === 2n) ? xalTypeExprListP(args, tmap, null) : null);
     } else if (al_equal(s, "values")) {
-      return xalTypeExprListP(args, tmap);
+      return ((n >= 1n) ? xalTypeExprListP(args, tmap, null) : null);
     } else if (al_equal(s, "struct")) {
-      return ((n === 1n) ? xalTypeExprP(head(args), tmap) : null);
-    } else if (al_equal(s, "fn")) {
-      return ((n === 2n) ? (al_truthy(xalProperListP(head(args))) ? (al_truthy(xalTypeExprListP(head(args), tmap)) ? xalTypeExprP(head(tail(args)), tmap) : null) : null) : null);
+      return ((n === 1n) ? (symbolp(head(args)) ? ((!(head(args) === null)) ? ((!(al_eq(head(args), true))) ? xalTypeExprPWith(head(args), tmap, null, true) : null) : null) : null) : null);
+    } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
+      return ((n === 2n) ? (al_truthy(xalProperListP(head(args))) ? (al_truthy(xalTypeExprListP(head(args), tmap, null)) ? xalTypeExprPWith(head(tail(args)), tmap, null, true) : null) : null) : null);
     } else {
-      const nt = (((!(tmap === null)) && tmap.has(hd)) ? tmap.get(hd) : 0n);
-      return ((nt > 0n) ? ((n === nt) ? xalTypeExprListP(args, tmap) : null) : null);
+      const nt = ((tmap === null) ? 0n : al_map_get_or(tmap, hd, 0n));
+      return ((nt > 0n) ? ((n === nt) ? xalTypeExprListP(args, tmap, null) : null) : null);
     }
   } else {
     return null;
   }
+}
+
+/** Recognizes valid top-level Alien type expressions (allowing top-level `!` uniqueness annotations). */
+function xalTypeExprP(expr, tmap) {
+  return xalTypeExprPWith(expr, tmap, true, null);
 }
 
 /** Alias delegating type-expression recognition during signature parsing. */
@@ -1933,21 +2059,107 @@ function xalTypeExprHeadP(expr, tmap) {
   return xalTypeExprP(expr, tmap);
 }
 
-/** Splits a return type `(ty pred)` into base type and postcondition while preserving parameterized types. */
-function xalSplitRetRefinementWith(rawret, tmap) {
+/** Tail-recursive worklist scan checking whether a return-refinement expression mentions unquoted `result` in value position. */
+function xalRetMentionsResultLoop(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const expr = head(stk);
+    const rem = tail(stk);
+    if (symbolp(expr)) {
+      if (al_equal(stringDowncase(String(expr)), "result")) {
+        return true;
+      } else {
+        return xalRetMentionsResultLoop(rem);
+      }
+    } else if (pairp(expr)) {
+      const hd = head(expr);
+      if ((symbolp(hd) && (al_equal(stringDowncase(String(hd)), "quote") || al_equal(String(hd), "__xa_vec_lit")))) {
+        return xalRetMentionsResultLoop(rem);
+      } else if (symbolp(hd)) {
+        if (al_truthy(xalProperListP(tail(expr)))) {
+          return xalRetMentionsResultLoop(xalRevAppend(tail(expr), rem));
+        } else {
+          return xalRetMentionsResultLoop(cons(tail(expr), rem));
+        }
+      } else {
+        return xalRetMentionsResultLoop(cons(hd, cons(tail(expr), rem)));
+      }
+    } else {
+      return xalRetMentionsResultLoop(rem);
+    }
+  }
+}
+
+/** Detects whether a candidate return refinement mentions `result` (skipping quoted datums). */
+function xalRetMentionsResultP(expr) {
+  return xalRetMentionsResultLoop([expr]);
+}
+
+/** Checks whether a 2-element return spec's second item starts with a known refinement predicate head. */
+function xalRetPredHeadP(p0) {
+  return (pairp(p0) ? (symbolp(head(p0)) ? (() => {
+  const s = stringDowncase(String(head(p0)));
+  return (al_equal(s, "=") || (al_equal(s, "<") || (al_equal(s, ">") || (al_equal(s, "<=") || (al_equal(s, ">=") || (al_equal(s, "fx=") || (al_equal(s, "fx<") || (al_equal(s, "fx>") || (al_equal(s, "fx<=") || (al_equal(s, "fx>=") || (al_equal(s, "f64=") || (al_equal(s, "f64<") || (al_equal(s, "f64>") || (al_equal(s, "f64<=") || (al_equal(s, "f64>=") || (al_equal(s, "and") || (al_equal(s, "or") || (al_equal(s, "not") || (al_equal(s, "eq") || (al_equal(s, "equal") || (al_equal(s, "null") || (al_equal(s, "pairp") || (al_equal(s, "vecp") || (al_equal(s, "pvecp") || (al_equal(s, "mapp") || (al_equal(s, "numberp") || (al_equal(s, "stringp") || al_equal(s, "symbolp"))))))))))))))))))))))))))));
+})() : null) : null);
+}
+
+/** Checks whether a list of type-parameter symbols contains a given lowercased name (e.g. `"result"`). */
+function xalTparamsHasNameP(tps, name) {
+  if ((tps === null)) {
+    return null;
+  } else if (al_equal(stringDowncase(String(head(tps))), name)) {
+    return true;
+  } else {
+    return xalTparamsHasNameP(tail(tps), name);
+  }
+}
+
+/** Splits a return type `(ty pred)` into base type and postcondition without mis-splitting invalid container/generic types. */
+function xalSplitRetRefinementIn(rawret, tmap, resIsTp) {
   if ((pairp(rawret) && (xalProperListLen(rawret) === 2n))) {
     const t0 = head(rawret);
     const p0 = nth(1n, rawret);
-    if (al_eq(p0, sym("result"))) {
+    if ((al_eq(p0, sym("result")) && (!al_truthy(resIsTp)) && (!(al_truthy(xalTypeExprPWith(p0, tmap, null, true)))))) {
       return cons(t0, p0);
-    } else if (((!pairp(p0)) || al_truthy(xalTypeExprP(rawret, tmap)))) {
+    } else if ((!pairp(p0))) {
       return cons(rawret, null);
+    } else if (symbolp(t0)) {
+      const ts = stringDowncase(String(t0));
+      const mres = ((!al_truthy(resIsTp)) ? xalRetMentionsResultP(p0) : null);
+      if ((al_equal(ts, "values") || al_equal(ts, "fn") || al_equal(ts, "function") || al_equal(ts, "struct"))) {
+        return cons(rawret, null);
+      } else if ((al_equal(ts, "list") || al_equal(ts, "vec") || al_equal(ts, "pvec") || al_equal(ts, "!vec") || al_equal(ts, "map") || al_equal(ts, "!map") || al_equal(ts, "pair"))) {
+        if ((al_truthy(mres) || al_truthy(xalRetPredHeadP(p0)))) {
+          return cons(t0, p0);
+        } else {
+          return cons(rawret, null);
+        }
+      } else {
+        const nt = ((tmap === null) ? 0n : al_map_get_or(tmap, t0, 0n));
+        if ((nt > 0n)) {
+          if (((nt === 1n) && (!al_truthy(mres)) && al_truthy(xalTypeExprPWith(p0, tmap, null, true)))) {
+            return cons(rawret, null);
+          } else if (al_truthy(mres)) {
+            return cons(t0, p0);
+          } else {
+            return cons(rawret, null);
+          }
+        } else {
+          return cons(t0, p0);
+        }
+      }
     } else {
       return cons(t0, p0);
     }
   } else {
     return cons(rawret, null);
   }
+}
+
+/** Splits a return type `(ty pred)` when `result` is not shadowed by a generic type parameter. */
+function xalSplitRetRefinementWith(rawret, tmap) {
+  return xalSplitRetRefinementIn(rawret, tmap, null);
 }
 
 /** Strips leading `(requires ...)`, `(ensures ...)`, and `(decreases ...)` clauses from a function body. */
@@ -1968,10 +2180,104 @@ function xalSplitContractsLoop(forms, reqsRev, ensRev, decsRev) {
   }
 }
 
-/** Returns nil or (vec nm params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec) */
+/** Recognizes reserved type/declaration names forbidden as generic type parameters or type alias names. */
+function xalReservedTypeNameP(sym_2) {
+  if ((!symbolp(sym_2))) {
+    return null;
+  } else {
+    const s = xalUnbangTypeStr(sym_2);
+    return al_or(xalKnownTypeSymP(sym_2), () => (al_equal(s, "values") || (al_equal(s, "struct") || (al_equal(s, "data") || (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))))));
+  }
+}
+
+/** Validates a generic type parameter symbol, rejecting constants, wildcards, capabilities, slashes, and builtin types. */
+function xalTparamSymValidP(tp) {
+  return (symbolp(tp) ? ((!(tp === null)) ? ((!(al_eq(tp, true))) ? ((!(al_eq(tp, sym("_")))) ? (() => {
+  const s = stringDowncase(String(tp));
+  return (al_bool((al_len(s) > 0n)) && (al_bool((!(al_at(s, 0n) === 33n))) && (al_bool((xalLastSlashLoop(s, 0n, -1n) < 0n)) && al_bool((!al_truthy(xalReservedTypeNameP(tp)))))));
+})() : null) : null) : null) : null);
+}
+
+/** Validates a list of generic type parameters, returning `(t . tps)` or `(nil . "Type error: ...")`. */
+function xalParseTparamsChecked(tps, nstr, seen, acc) {
+  if ((tps === null)) {
+    return cons(true, reverse(acc));
+  } else if ((!pairp(tps))) {
+    return cons(null, ("Type error: malformed type parameter list in " + nstr));
+  } else {
+    const tp = head(tps);
+    if ((!al_truthy(xalTparamSymValidP(tp)))) {
+      return cons(null, ("Type error: invalid type parameter " + String(tp) + " in " + nstr));
+    } else {
+      const low = stringDowncase(String(tp));
+      if (seen.has(low)) {
+        return cons(null, ("Type error: duplicate type parameter " + low + " in " + nstr));
+      } else {
+        return xalParseTparamsChecked(tail(tps), nstr, mapPut(seen, low, true), cons(tp, acc));
+      }
+    }
+  }
+}
+
+/** Parses a plain `name` or generic `(name tp1 tp2 ...)` function header into `(t . (name . tparams))` or `(nil . "Type error: ...")`. */
+function xalParseDefunHeaderChecked(hdr) {
+  if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
+    return cons(true, cons(hdr, null));
+  } else if (pairp(hdr)) {
+    if ((!al_truthy(xalProperListP(hdr)))) {
+      return cons(null, ("Type error: malformed function header " + formatSexp(hdr)));
+    } else {
+      const fn = head(hdr);
+      if (((!symbolp(fn)) || (fn === null) || al_eq(fn, true))) {
+        return cons(null, ("Type error: invalid function name in header " + formatSexp(hdr)));
+      } else if ((tail(hdr) === null)) {
+        return cons(null, ("Type error: generic function " + String(fn) + " expects at least 1 type parameter"));
+      } else {
+        return xalLetOk((tps(xalParseTparamsChecked(tail(hdr), String(fn), new Map(), null)))(), cons(true, cons(fn, tps)));
+      }
+    }
+  } else {
+    return cons(null, ("Type error: invalid function name " + formatSexp(hdr)));
+  }
+}
+
+/** Parses a plain `Alias` or generic `(Alias tp1 tp2 ...)` type alias header, rejecting reserved/builtin names and bad tparams. */
+function xalParseTypeAliasHeaderChecked(hdr) {
+  if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))) && (!(al_eq(hdr, sym("_")))))) {
+    const s = stringDowncase(String(hdr));
+    if (((al_len(s) === 0n) || (al_at(s, 0n) === 33n) || al_truthy(xalReservedTypeNameP(hdr)))) {
+      return cons(null, ("Type error: invalid type alias name " + String(hdr)));
+    } else {
+      return cons(true, cons(hdr, null));
+    }
+  } else if (pairp(hdr)) {
+    if ((!al_truthy(xalProperListP(hdr)))) {
+      return cons(null, ("Type error: malformed type alias header " + formatSexp(hdr)));
+    } else {
+      const nm = head(hdr);
+      if (((!symbolp(nm)) || (nm === null) || al_eq(nm, true) || al_eq(nm, sym("_")) || al_truthy((() => {
+  const s = stringDowncase(String(nm));
+  return ((al_len(s) === 0n) ? true : ((al_at(s, 0n) === 33n) ? true : xalReservedTypeNameP(nm)));
+})()))) {
+        return cons(null, ("Type error: invalid type alias name " + formatSexp(nm)));
+      } else if ((tail(hdr) === null)) {
+        return cons(null, ("Type error: generic type alias " + String(nm) + " expects at least 1 type parameter"));
+      } else {
+        return xalLetOk((tps(xalParseTparamsChecked(tail(hdr), String(nm), new Map(), null)))(), cons(true, cons(nm, tps)));
+      }
+    }
+  } else {
+    return cons(null, ("Type error: invalid type alias header " + formatSexp(hdr)));
+  }
+}
+
+/** Returns nil or (vec nm params body ptypes ret-ty has-t reqs ens decs cap-mode cap-err cap-spec tparams) */
 function xalParseDefunFormWith(f, tmap) {
-  if ((pairp(f) && (al_truthy(xalnTagP(f, sym("defun"))) || al_truthy(xalnTagP(f, sym("defun-local"))) || al_truthy(xalnTagP(f, sym("def"))) || al_truthy(xalnTagP(f, sym("def-")))) && (xalProperListLen(f) >= 4n) && symbolp(head(tail(f))))) {
-    return xalLetOkNil((info(xalParseParamList(nth(2n, f))))(), (() => {
+  if ((pairp(f) && (al_truthy(xalnTagP(f, sym("defun"))) || al_truthy(xalnTagP(f, sym("defun-local"))) || al_truthy(xalnTagP(f, sym("def"))) || al_truthy(xalnTagP(f, sym("def-")))) && (xalProperListLen(f) >= 4n))) {
+    return xalLetOkNil(hdr(xalParseDefunHeaderChecked(head(tail(f))))(info(xalParseParamList(nth(2n, f)))), (() => {
+  const fnm = head(hdr);
+  const tparams = tail(hdr);
+  const tmap2 = ((tparams === null) ? tmap : xalTmapWithTparams(((tmap === null) ? new Map() : tmap), tparams));
   const params = al_at(info, 0n);
   const ptypes = al_at(info, 1n);
   const hasPt = al_at(info, 2n);
@@ -1979,7 +2285,7 @@ function xalParseDefunFormWith(f, tmap) {
   const after = tail(tail(tail(f)));
   if ((pairp(after) && al_truthy(xalArrowSymP(head(after))))) {
     if ((xalProperListLen(after) >= 3n)) {
-      const rr = xalSplitRetRefinementWith(head(tail(after)), tmap);
+      const rr = xalSplitRetRefinementIn(head(tail(after)), tmap2, xalTparamsHasNameP(tparams, "result"));
       const retTy = head(rr);
       const retPred = tail(rr);
       const rest1 = tail(tail(after));
@@ -1992,7 +2298,7 @@ function xalParseDefunFormWith(f, tmap) {
         const cinfo = xalSplitContractsLoop(bforms, null, null, null);
         const reqs = xalAppendFast(preqs, al_at(cinfo, 0n));
         const ens = ((retPred === null) ? al_at(cinfo, 1n) : cons(retPred, al_at(cinfo, 1n)));
-        return [head(tail(f)), params, al_at(cinfo, 3n), ptypes, retTy, true, reqs, ens, al_at(cinfo, 2n), al_at(cvec, 0n), al_at(cvec, 1n), al_at(cvec, 2n)];
+        return [fnm, params, al_at(cinfo, 3n), ptypes, retTy, true, reqs, ens, al_at(cinfo, 2n), al_at(cvec, 0n), al_at(cvec, 1n), al_at(cvec, 2n), tparams];
       }
     } else {
       return null;
@@ -2006,7 +2312,7 @@ function xalParseDefunFormWith(f, tmap) {
       const bforms = (al_truthy(hascap) ? tail(after) : after);
       const cinfo = xalSplitContractsLoop(bforms, null, null, null);
       const reqs = xalAppendFast(preqs, al_at(cinfo, 0n));
-      return [head(tail(f)), params, al_at(cinfo, 3n), ptypes, null, hasPt, reqs, al_at(cinfo, 1n), al_at(cinfo, 2n), al_at(cvec, 0n), al_at(cvec, 1n), al_at(cvec, 2n)];
+      return [fnm, params, al_at(cinfo, 3n), ptypes, null, hasPt, reqs, al_at(cinfo, 1n), al_at(cinfo, 2n), al_at(cvec, 0n), al_at(cvec, 1n), al_at(cvec, 2n), tparams];
     }
   }
 })());
@@ -2020,22 +2326,19 @@ function xalParseDefunForm(f) {
   return xalParseDefunFormWith(f, null);
 }
 
-/** Validates a generic type parameter symbol, rejecting constants, wildcards, capabilities, and builtin types. */
-function xalTparamSymValidP(tp) {
-  return (symbolp(tp) ? ((!(tp === null)) ? ((!(al_eq(tp, true))) ? ((!(al_eq(tp, sym("_")))) ? (() => {
-  const s = stringDowncase(String(tp));
-  return (al_bool((al_len(s) > 0n)) && (al_bool((!(al_at(s, 0n) === 33n))) && al_bool((!al_truthy(xalKnownTypeSymP(tp))))));
-})() : null) : null) : null) : null);
-}
-
 /** Ensures all generic type parameters on a struct/data declaration are valid and pairwise distinct. */
 function xalCheckTparamsLoop(tps, seen) {
   if ((tps === null)) {
     return true;
   } else {
     const tp = head(tps);
-    if ((al_truthy(xalTparamSymValidP(tp)) && (!seen.has(tp)))) {
-      return xalCheckTparamsLoop(tail(tps), mapPut(seen, tp, true));
+    if (al_truthy(xalTparamSymValidP(tp))) {
+      const low = stringDowncase(String(tp));
+      if ((!seen.has(low))) {
+        return xalCheckTparamsLoop(tail(tps), mapPut(seen, low, true));
+      } else {
+        return null;
+      }
     } else {
       return null;
     }
@@ -2054,7 +2357,7 @@ function xalParseTypeHeader(hdr) {
 }
 
 /** Pre-scans top-level struct/data forms to map each user type name to its generic arity. */
-/** @param {ReadonlyMap<unknown, unknown>} tmap @unique tmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} forms @param {XalSymIntUMap} tmap @returns {XalSymIntUMap} */
 function xalCollectTypeNamesLoop(forms, tmap) {
   if ((forms === null)) {
     return tmap;
@@ -2081,7 +2384,7 @@ function xalDefstructRawFieldsWith(r2, tmap, tparams) {
     const f0 = head(r2);
     if ((f0 === null)) {
       return null;
-    } else if ((symbolp(head(f0)) && pairp(tail(f0)) && (tail(tail(f0)) === null) && (al_truthy(xalKnownTypeSymP(head(tail(f0)))) || pairp(head(tail(f0))) || ((!(tparams === null)) && (!(member(head(tail(f0)), tparams) === null))) || ((!(tmap === null)) && tmap.has(head(tail(f0))))))) {
+    } else if ((symbolp(head(f0)) && pairp(tail(f0)) && (tail(tail(f0)) === null) && (al_truthy(xalKnownTypeSymP(head(tail(f0)))) || pairp(head(tail(f0))) || (symbolp(head(tail(f0))) && (xalLastSlashLoop(String(head(tail(f0))), 0n, -1n) >= 0n)) || ((!(tparams === null)) && (!(member(head(tail(f0)), tparams) === null))) || ((!(tmap === null)) && tmap.has(head(tail(f0))))))) {
       return [f0];
     } else {
       return f0;
@@ -2167,6 +2470,7 @@ function xalParseDataForm(f) {
 }
 
 /** Finds the index of the final `/` byte in a module-qualified identifier string. */
+/** @param {string} s @param {bigint} i @param {bigint} last @returns {bigint} */
 function xalLastSlashLoop(s, i, last) {
   if ((i >= al_len(s))) {
     return last;
@@ -2176,6 +2480,7 @@ function xalLastSlashLoop(s, i, last) {
 }
 
 /** Splits 'mod/name -> (cons "mod/" "name"), 'name -> (cons "" "name") */
+/** @param {unknown} sym_2 @returns {XalStrPair} */
 function xalModSplitPrefix(sym_2) {
   const s = String(sym_2);
   const sl = xalLastSlashLoop(s, 0n, -1n);
@@ -2187,6 +2492,7 @@ function xalModSplitPrefix(sym_2) {
 }
 
 /** Interns a freshly sliced copy of a string as a permanent symbol safe across arena lifetimes. */
+/** @param {string} s @returns {string} */
 function xalSymPerm(s) {
   return stringToSymbol(al_sub(s, 0n, al_len(s)));
 }
@@ -2267,7 +2573,7 @@ function xalCollectAllowedOpsLoop(forms, tmap, allowed, effects, parsed) {
 }
 
 /** Populate the ADT variant-constructor map from already-parsed `'data` entries so purity checks recognize constructors without re-parsing. */
-/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} parsed @param {XalSymAnyUMap} acc @returns {XalSymAnyUMap} */
 function xalCollectVmapFromParsed(parsed, acc) {
   if ((parsed === null)) {
     return acc;
@@ -2282,8 +2588,495 @@ function xalCollectVmapFromParsed(parsed, acc) {
   }
 }
 
-/** Enforce Lean-extraction purity across pre-parsed pure `defun` bodies, contracts, laws, and top-level forms while skipping `effect` functions and type declarations. */
-function xalVerifyPurityWithParsed(parsed, tmap, allowed, effects, vmap) {
+/** Extends a type-arity map with generic type parameter symbols bound at arity 0. */
+function xalTmapWithTparams(tmap, tps) {
+  if ((tps === null)) {
+    return tmap;
+  } else {
+    return xalTmapWithTparams(mapPut(tmap, head(tps), 0n), tail(tps));
+  }
+}
+
+/** Validates a list of optional type expressions with explicit control over top-level `!` uniqueness annotations. */
+function xalCheckOptTypesValidWithP(tys, tmap, allowBang) {
+  if ((tys === null)) {
+    return true;
+  } else if (((head(tys) === null) || al_truthy(xalTypeExprPWith(head(tys), tmap, allowBang, null)))) {
+    return xalCheckOptTypesValidWithP(tail(tys), tmap, allowBang);
+  } else {
+    return null;
+  }
+}
+
+/** Validates a list of optional type expressions (nil entries are untyped and accepted; top-level `!` allowed). */
+function xalCheckOptTypesValidP(tys, tmap) {
+  return xalCheckOptTypesValidWithP(tys, tmap, true);
+}
+
+/** Validates all field type annotations across every variant of a parsed data declaration (rejecting `!` fields). */
+function xalCheckVariantsTypesValidP(vs, tmap) {
+  if ((vs === null)) {
+    return true;
+  } else if (al_truthy(xalCheckOptTypesValidWithP(al_at(head(vs), 2n), tmap, null))) {
+    return xalCheckVariantsTypesValidP(tail(vs), tmap);
+  } else {
+    return null;
+  }
+}
+
+/** Collects all type parameters declared by generic structs and data types into tmap for defun signature validation. */
+function xalCollectAllTparamsTmap(parsed, tmap) {
+  if ((parsed === null)) {
+    return tmap;
+  } else {
+    const it = head(parsed);
+    const tag = al_at(it, 0n);
+    if (al_eq(tag, sym("struct"))) {
+      return xalCollectAllTparamsTmap(tail(parsed), xalTmapWithTparams(tmap, al_at(al_at(it, 2n), 4n)));
+    } else if (al_eq(tag, sym("data"))) {
+      return xalCollectAllTparamsTmap(tail(parsed), xalTmapWithTparams(tmap, al_at(al_at(it, 2n), 2n)));
+    } else {
+      return xalCollectAllTparamsTmap(tail(parsed), tmap);
+    }
+  }
+}
+
+/** Builds an identity substitution map `{tp -> tp}` so active generic type parameters shadow global aliases. */
+function xalTaIdSubst(tps, acc) {
+  if ((tps === null)) {
+    return acc;
+  } else {
+    return xalTaIdSubst(tail(tps), mapPut(acc, head(tps), head(tps)));
+  }
+}
+
+/** Zips alias type parameters with expanded argument types into a substitution map for alias body instantiation. */
+function xalTaBindSubst(tps, args, acc) {
+  if (((tps === null) || (args === null))) {
+    return acc;
+  } else {
+    return xalTaBindSubst(tail(tps), tail(args), mapPut(acc, head(tps), head(args)));
+  }
+}
+
+/** Charges the node count of a substituted type tree against the expansion budget, returning -1 on exhaustion. */
+function xalTaChargeSize(stk, budget) {
+  if ((budget < 0n)) {
+    return -1n;
+  } else if ((stk === null)) {
+    return budget;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (pairp(x)) {
+      return xalTaChargeSize(cons(head(x), cons(tail(x), rem)), al_wrap((budget - 1n)));
+    } else {
+      return xalTaChargeSize(rem, al_wrap((budget - 1n)));
+    }
+  }
+}
+
+/** Expands type aliases across a list of type expressions while threading the remaining expansion budget. */
+function xalTaExpandTypeListBudget(xs, amap, subst, active, depth, budget, acc) {
+  if ((xs === null)) {
+    return cons(true, cons(reverse(acc), budget));
+  } else {
+    return xalLetOk((er(xalTaExpandTypeBudget(head(xs), amap, subst, active, depth, budget)))(), xalTaExpandTypeListBudget(tail(xs), amap, subst, active, depth, tail(er), cons(head(er), acc)));
+  }
+}
+
+/** Expands type aliases in one type expression with a shared step/node budget, rejecting cycles, arity errors, and DoS blowups. */
+function xalTaExpandTypeBudget(ty, amap, subst, active, depth, budget) {
+  if ((budget <= 0n)) {
+    return cons(null, "Type error: type alias expansion limit exceeded");
+  } else if ((depth <= 0n)) {
+    return cons(null, "Type error: type alias expansion depth exceeded");
+  } else if ((ty === null)) {
+    return cons(true, cons(null, al_wrap((budget - 1n))));
+  } else if (symbolp(ty)) {
+    const b1 = al_wrap((budget - 1n));
+    if (((!(subst === null)) && subst.has(ty))) {
+      const val = subst.get(ty);
+      const b2 = xalTaChargeSize([val], b1);
+      if ((b2 < 0n)) {
+        return cons(null, "Type error: type alias expansion limit exceeded");
+      } else {
+        return cons(true, cons(val, b2));
+      }
+    } else if (((!(amap === null)) && amap.has(ty))) {
+      const arec = amap.get(ty);
+      const atps = al_at(arec, 1n);
+      const atarget = al_at(arec, 2n);
+      if ((!(atps === null))) {
+        return cons(null, ("Type error: type alias " + String(ty) + " expects " + String(xalProperListLen(atps)) + " type arguments, got 0"));
+      } else if (active.has(ty)) {
+        return cons(null, ("Type error: cyclic type alias involving " + String(ty)));
+      } else {
+        return xalTaExpandTypeBudget(atarget, amap, new Map(), mapPut(active, ty, true), al_wrap((depth - 1n)), b1);
+      }
+    } else {
+      return cons(true, cons(ty, b1));
+    }
+  } else if ((pairp(ty) && al_truthy(xalProperListP(ty)) && symbolp(head(ty)) && (!(head(ty) === null)) && (!(al_truthy(xalnTagP(ty, true)))))) {
+    const hd = head(ty);
+    const args = tail(ty);
+    const n = xalProperListLen(args);
+    const s = xalUnbangTypeStr(hd);
+    const b1 = al_wrap((budget - 1n));
+    if ((al_equal(s, "fn") || al_equal(s, "function"))) {
+      if (((n === 2n) && al_truthy(xalProperListP(head(args))))) {
+        return xalLetOk((ep(xalTaExpandTypeListBudget(head(args), amap, subst, active, depth, b1, null)))(er(xalTaExpandTypeBudget(head(tail(args)), amap, subst, active, depth, tail(ep)))), cons(true, cons([hd, head(ep), head(er)], tail(er))));
+      } else {
+        return cons(null, ("Type error: malformed function type " + formatSexp(ty)));
+      }
+    } else if (((!(subst === null)) && subst.has(hd))) {
+      return cons(null, ("Type error: type parameter " + String(hd) + " cannot take type arguments"));
+    } else if (((!(amap === null)) && amap.has(hd))) {
+      const arec = amap.get(hd);
+      const atps = al_at(arec, 1n);
+      const atarget = al_at(arec, 2n);
+      const expected = xalProperListLen(atps);
+      if ((expected === 0n)) {
+        return cons(null, ("Type error: type alias " + String(hd) + " takes no type arguments"));
+      } else if ((!(n === expected))) {
+        return cons(null, ("Type error: type alias " + String(hd) + " expects " + String(expected) + " type arguments, got " + String(n)));
+      } else if (active.has(hd)) {
+        return cons(null, ("Type error: cyclic type alias involving " + String(hd)));
+      } else {
+        return xalLetOk((eargs(xalTaExpandTypeListBudget(args, amap, subst, active, al_wrap((depth - 1n)), b1, null)))(), (() => {
+  const subst2 = xalTaBindSubst(atps, head(eargs), new Map());
+  return xalTaExpandTypeBudget(atarget, amap, subst2, mapPut(active, hd, true), al_wrap((depth - 1n)), tail(eargs));
+})());
+      }
+    } else {
+      return xalLetOk((eargs(xalTaExpandTypeListBudget(args, amap, subst, active, depth, b1, null)))(), cons(true, cons(cons(hd, head(eargs)), tail(eargs))));
+    }
+  } else {
+    return cons(true, cons(ty, al_wrap((budget - 1n))));
+  }
+}
+
+/** Expands type aliases in one type expression under a fresh 4096-node expansion budget. */
+function xalTaExpandType(ty, amap, subst, active, depth) {
+  return xalLetOk((r(xalTaExpandTypeBudget(ty, amap, subst, active, depth, 4096n)))(), cons(true, head(r)));
+}
+
+/** Expands type aliases across parameter annotations and refinement predicates of a function or lambda header. */
+function xalTaExpandParams(ps, amap, subst, depth, acc) {
+  if ((ps === null)) {
+    return cons(true, reverse(acc));
+  } else if ((!pairp(ps))) {
+    return cons(true, xalAppendFast(reverse(acc), ps));
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && al_truthy(xalProperListP(p)) && (xalProperListLen(p) === 2n) && symbolp(head(p)))) {
+      return xalLetOk((et(xalTaExpandType(head(tail(p)), amap, subst, new Map(), depth)))(), xalTaExpandParams(tail(ps), amap, subst, depth, cons([head(p), et], acc)));
+    } else if ((pairp(p) && al_truthy(xalProperListP(p)) && (xalProperListLen(p) === 3n) && symbolp(head(p)))) {
+      return xalLetOk((et(xalTaExpandType(head(tail(p)), amap, subst, new Map(), depth)))(ep(xalTaExpandExpr(nth(2n, p), amap, subst, depth))), xalTaExpandParams(tail(ps), amap, subst, depth, cons([head(p), et, ep], acc)));
+    } else {
+      return xalTaExpandParams(tail(ps), amap, subst, depth, cons(p, acc));
+    }
+  }
+}
+
+/** Expands type aliases inside typed `let`/`let*`/`par-let` bindings and their initializer expressions. */
+function xalTaExpandLetBinds(bnds, amap, subst, depth, acc) {
+  if ((bnds === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) && al_truthy(xalProperListP(b)) && (xalProperListLen(b) === 2n))) {
+      const lhs = head(b);
+      const rhs = head(tail(b));
+      return xalLetOk((elhs(((pairp(lhs) && al_truthy(xalProperListP(lhs)) && (xalProperListLen(lhs) === 2n) && symbolp(head(lhs))) ? xalLetOk((et(xalTaExpandType(head(tail(lhs)), amap, subst, new Map(), depth)))(), cons(true, [head(lhs), et])) : cons(true, lhs))))(erhs(xalTaExpandExpr(rhs, amap, subst, depth))), xalTaExpandLetBinds(tail(bnds), amap, subst, depth, cons([elhs, erhs], acc)));
+    } else {
+      return xalTaExpandLetBinds(tail(bnds), amap, subst, depth, cons(b, acc));
+    }
+  }
+}
+
+/** Expands type annotations nested inside `cond` clause tests and bodies. */
+function xalTaExpandCondCls(cls, amap, subst, depth, acc) {
+  if ((cls === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && al_truthy(xalProperListP(cl)))) {
+      return xalLetOk((ecl(xalTaExpandExprList(cl, amap, subst, depth, null)))(), xalTaExpandCondCls(tail(cls), amap, subst, depth, cons(ecl, acc)));
+    } else {
+      return xalTaExpandCondCls(tail(cls), amap, subst, depth, cons(cl, acc));
+    }
+  }
+}
+
+/** Expands type annotations nested inside `case` clause bodies while leaving datum keys intact. */
+function xalTaExpandCaseCls(cls, amap, subst, depth, acc) {
+  if ((cls === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && al_truthy(xalProperListP(cl)) && pairp(tail(cl)))) {
+      return xalLetOk((eb(xalTaExpandExprList(tail(cl), amap, subst, depth, null)))(), xalTaExpandCaseCls(tail(cls), amap, subst, depth, cons(cons(head(cl), eb), acc)));
+    } else {
+      return xalTaExpandCaseCls(tail(cls), amap, subst, depth, cons(cl, acc));
+    }
+  }
+}
+
+/** Expands type annotations nested inside `match` `:when` guards and arm bodies while preserving patterns. */
+function xalTaExpandMatchCls(cls, amap, subst, depth, acc) {
+  if ((cls === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const cl = head(cls);
+    const sr = xalSplitMatchClause(cl);
+    if ((al_at(sr, 0n) === null)) {
+      return xalTaExpandMatchCls(tail(cls), amap, subst, depth, cons(cl, acc));
+    } else {
+      const pat = al_at(sr, 1n);
+      const hasg = al_at(sr, 2n);
+      const guard = al_at(sr, 3n);
+      const body = al_at(sr, 4n);
+      return xalLetOk((eg((al_truthy(hasg) ? xalTaExpandExpr(guard, amap, subst, depth) : cons(true, null))))(eb(xalTaExpandExprList(body, amap, subst, depth, null))), (() => {
+  const ncl = (al_truthy(hasg) ? cons(pat, cons(sym(":when"), cons(eg, eb))) : cons(pat, eb));
+  return xalTaExpandMatchCls(tail(cls), amap, subst, depth, cons(ncl, acc));
+})());
+    }
+  }
+}
+
+/** Expands type aliases across a list of expressions. */
+function xalTaExpandExprList(xs, amap, subst, depth, acc) {
+  if ((xs === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    return xalLetOk((ex(xalTaExpandExpr(head(xs), amap, subst, depth)))(), xalTaExpandExprList(tail(xs), amap, subst, depth, cons(ex, acc)));
+  }
+}
+
+/** Recursively expands type aliases inside typed `let`/`lambda` annotations within an expression without altering quoted datums. */
+function xalTaExpandExpr(expr, amap, subst, depth) {
+  if (((!pairp(expr)) || (!al_truthy(xalProperListP(expr))))) {
+    return cons(true, expr);
+  } else if ((!symbolp(head(expr)))) {
+    return xalTaExpandExprList(expr, amap, subst, depth, null);
+  } else {
+    const hd = head(expr);
+    const args = tail(expr);
+    if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
+      return cons(true, expr);
+    } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("let*")) || al_eq(hd, sym("par-let"))) && pairp(args) && al_truthy(xalProperListP(head(args))))) {
+      return xalLetOk((eb(xalTaExpandLetBinds(head(args), amap, subst, depth, null)))(ebd(xalTaExpandExprList(tail(args), amap, subst, depth, null))), cons(true, cons(hd, cons(eb, ebd))));
+    } else if (((al_eq(hd, sym("mv-let")) || al_eq(hd, sym("bind"))) && pairp(args) && pairp(tail(args)))) {
+      return xalLetOk((ep(xalTaExpandExpr(head(tail(args)), amap, subst, depth)))(ebd(xalTaExpandExprList(tail(tail(args)), amap, subst, depth, null))), cons(true, cons(hd, cons(head(args), cons(ep, ebd)))));
+    } else if ((al_eq(hd, sym("lambda")) && pairp(args) && al_truthy(xalProperListP(head(args))))) {
+      return xalLetOk((ep(xalTaExpandParams(head(args), amap, subst, depth, null)))(ebd(xalTaExpandExprList(tail(args), amap, subst, depth, null))), cons(true, cons(hd, cons(ep, ebd))));
+    } else if (al_eq(hd, sym("cond"))) {
+      return xalLetOk((ec(xalTaExpandCondCls(args, amap, subst, depth, null)))(), cons(true, cons(hd, ec)));
+    } else if ((al_eq(hd, sym("case")) && pairp(args))) {
+      return xalLetOk((es(xalTaExpandExpr(head(args), amap, subst, depth)))(ec(xalTaExpandCaseCls(tail(args), amap, subst, depth, null))), cons(true, cons(hd, cons(es, ec))));
+    } else if ((al_eq(hd, sym("match")) && pairp(args))) {
+      return xalLetOk((es(xalTaExpandExpr(head(args), amap, subst, depth)))(ec(xalTaExpandMatchCls(tail(args), amap, subst, depth, null))), cons(true, cons(hd, cons(es, ec))));
+    } else {
+      return xalLetOk((ea(xalTaExpandExprList(args, amap, subst, depth, null)))(), cons(true, cons(hd, ea)));
+    }
+  }
+}
+
+/** Expands type aliases across field type annotations of a `struct` or `data` variant. */
+function xalTaExpandStructFields(fields, amap, subst, depth, acc) {
+  if ((fields === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const fld = head(fields);
+    if ((pairp(fld) && al_truthy(xalProperListP(fld)) && (xalProperListLen(fld) === 2n) && symbolp(head(fld)))) {
+      return xalLetOk((et(xalTaExpandType(head(tail(fld)), amap, subst, new Map(), depth)))(), xalTaExpandStructFields(tail(fields), amap, subst, depth, cons([head(fld), et], acc)));
+    } else {
+      return xalTaExpandStructFields(tail(fields), amap, subst, depth, cons(fld, acc));
+    }
+  }
+}
+
+/** Expands type aliases across all variant field types of a `data` declaration. */
+function xalTaExpandDataVars(vs, amap, subst, depth, acc) {
+  if ((vs === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const v = head(vs);
+    if ((pairp(v) && al_truthy(xalProperListP(v)) && symbolp(head(v)))) {
+      return xalLetOk((ef(xalTaExpandStructFields(tail(v), amap, subst, depth, null)))(), xalTaExpandDataVars(tail(vs), amap, subst, depth, cons(cons(head(v), ef), acc)));
+    } else {
+      return xalTaExpandDataVars(tail(vs), amap, subst, depth, cons(v, acc));
+    }
+  }
+}
+
+/** Pre-scans top-level forms to validate `def`/`type` headers and index type aliases, `struct`/`data` arities, and Wave 1 tparams. */
+function xalTaCollectLoop(forms, amap, aorder, baseTmap, allTmap, sdTparams) {
+  if ((forms === null)) {
+    return cons(true, [amap, reverse(aorder), baseTmap, allTmap, xalTmapWithTparams(allTmap, sdTparams)]);
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)))) {
+      const hn = stringDowncase(String(head(f)));
+      if (al_equal(hn, "type")) {
+        if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) === 3n)))) {
+          return cons(null, "Type error: malformed type alias (expected (type Name Target) or (type (Name tp1 ...) Target))");
+        } else {
+          return xalLetOk(hr(xalParseTypeAliasHeaderChecked(head(tail(f))))(), (() => {
+  const aname = head(hr);
+  const atps = tail(hr);
+  const ar = xalProperListLen(atps);
+  if (amap.has(aname)) {
+    return cons(null, ("Type error: duplicate type alias " + String(aname)));
+  } else if (baseTmap.has(aname)) {
+    return cons(null, ("Type error: type alias " + String(aname) + " conflicts with type declaration"));
+  } else {
+    return xalTaCollectLoop(tail(forms), mapPut(amap, aname, [aname, atps, nth(2n, f)]), cons(aname, aorder), baseTmap, mapPut(allTmap, aname, ar), sdTparams);
+  }
+})());
+        }
+      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
+        if ((al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n))) {
+          const hdr = xalParseTypeHeader(head(tail(f)));
+          if ((hdr === null)) {
+            return xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams);
+          } else {
+            const tn = head(hdr);
+            const tps = tail(hdr);
+            const ar = xalProperListLen(tail(hdr));
+            if (amap.has(tn)) {
+              return cons(null, ("Type error: type alias " + String(tn) + " conflicts with type declaration"));
+            } else {
+              return xalTaCollectLoop(tail(forms), amap, aorder, mapPut(baseTmap, tn, ar), mapPut(allTmap, tn, ar), xalRevAppend(tps, sdTparams));
+            }
+          }
+        } else {
+          return xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams);
+        }
+      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+        if ((al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n))) {
+          return xalLetOk(_hr(xalParseDefunHeaderChecked(head(tail(f))))(), xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams));
+        } else {
+          return xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams);
+        }
+      } else {
+        return xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams);
+      }
+    } else {
+      return xalTaCollectLoop(tail(forms), amap, aorder, baseTmap, allTmap, sdTparams);
+    }
+  }
+}
+
+/** Validates every declared type alias for direct/mutual cycles, arity errors, and well-formed expanded targets. */
+function xalTaValidateAll(aorder, amap, baseTmap) {
+  if ((aorder === null)) {
+    return cons(true, null);
+  } else {
+    const aname = head(aorder);
+    const arec = amap.get(aname);
+    const atps = al_at(arec, 1n);
+    const atarget = al_at(arec, 2n);
+    const idSubst = xalTaIdSubst(atps, new Map());
+    return xalLetOk((et(xalTaExpandType(atarget, amap, idSubst, mapPut(new Map(), aname, true), 64n)))(), (((!(et === null)) && (!(al_eq(et, true))) && (!(al_eq(et, sym("_")))) && al_truthy(xalTypeExprP(et, xalTmapWithTparams(baseTmap, atps)))) ? xalTaValidateAll(tail(aorder), amap, baseTmap) : cons(null, ("Type error: invalid target type in type alias " + String(aname)))));
+  }
+}
+
+/** Rewrites all top-level declarations and expressions with type aliases expanded, dropping `(type ...)` forms. */
+function xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, acc) {
+  if ((forms === null)) {
+    return cons(true, reverse(acc));
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_truthy(xalProperListP(f)) && symbolp(head(f)) && (!(head(f) === null)))) {
+      const hn = stringDowncase(String(head(f)));
+      if (al_equal(hn, "type")) {
+        return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, acc);
+      } else if (al_equal(hn, "export")) {
+        return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
+      } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+        const hdr = (pairp(tail(f)) ? xalParseTypeHeader(head(tail(f))) : null);
+        if ((hdr === null)) {
+          return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
+        } else {
+          const tparams = tail(hdr);
+          const subst = xalTaIdSubst(tparams, new Map());
+          const fields = xalDefstructRawFieldsWith(tail(tail(f)), allTmap, tparams);
+          return xalLetOk((ef(xalTaExpandStructFields(fields, amap, subst, 64n, null)))(), (() => {
+  const nf = ((pairp(ef) && (tail(ef) === null) && pairp(head(ef))) ? [head(f), head(tail(f)), ef] : cons(head(f), cons(head(tail(f)), ef)));
+  return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(nf, acc));
+})());
+        }
+      } else if (al_equal(hn, "data")) {
+        const hdr = (pairp(tail(f)) ? xalParseTypeHeader(head(tail(f))) : null);
+        if ((hdr === null)) {
+          return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
+        } else {
+          const subst = xalTaIdSubst(tail(hdr), new Map());
+          return xalLetOk((ev(xalTaExpandDataVars(tail(tail(f)), amap, subst, 64n, null)))(), xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(cons(sym("data"), cons(head(tail(f)), ev)), acc)));
+        }
+      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+        if (((xalProperListLen(f) < 4n) || (!(al_truthy(xalProperListP(nth(2n, f))))))) {
+          return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
+        } else {
+          return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(), (() => {
+  const tparams = tail(hr);
+  const subst = xalTaIdSubst(tparams, new Map());
+  const tmapFn = ((tparams === null) ? wave1Tmap : xalTmapWithTparams(allTmap, tparams));
+  const resIsTp = xalTparamsHasNameP(tparams, "result");
+  return xalLetOk((ep(xalTaExpandParams(nth(2n, f), amap, subst, 64n, null)))(), (() => {
+  const sig = xalModSplitDefunSig(tail(tail(tail(f))));
+  const hasret = al_at(sig, 0n);
+  const hascap = al_at(sig, 2n);
+  const rawcap = al_at(sig, 3n);
+  return xalLetOk((er((al_truthy(hasret) ? (() => {
+  const rr = xalSplitRetRefinementIn(al_at(sig, 1n), tmapFn, resIsTp);
+  const rt0 = head(rr);
+  const rp0 = tail(rr);
+  return xalLetOk((ert(xalTaExpandType(rt0, amap, subst, new Map(), 64n)))(), ((rp0 === null) ? cons(true, ert) : xalLetOk((erp(xalTaExpandExpr(rp0, amap, subst, 64n)))(), cons(true, [ert, erp]))));
+})() : cons(true, null))))(eb(xalTaExpandExprList(al_at(sig, 4n), amap, subst, 64n, null))), (() => {
+  const withcap = (al_truthy(hascap) ? cons(rawcap, eb) : eb);
+  const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(er, withcap)) : withcap);
+  const nf = cons(head(f), cons(head(tail(f)), cons(ep, nrest)));
+  return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(nf, acc));
+})());
+})());
+})());
+        }
+      } else if ((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem"))) {
+        if (al_truthy(xalLawFormValidP(f))) {
+          return xalLetOk((el(xalTaExpandExpr(nth(3n, f), amap, new Map(), 64n)))(er(xalTaExpandExpr(nth(4n, f), amap, new Map(), 64n))), xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons([head(f), head(tail(f)), nth(2n, f), el, er], acc)));
+        } else {
+          return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
+        }
+      } else {
+        return xalLetOk((ex(xalTaExpandExpr(f, amap, new Map(), 64n)))(), xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(ex, acc)));
+      }
+    } else {
+      return xalTaRwFormsLoop(tail(forms), amap, allTmap, wave1Tmap, cons(f, acc));
+    }
+  }
+}
+
+/** Validates function type-parameter headers and expands all `(type ...)` aliases across a program before purity/type checks. */
+function xalExpandTypeAliases(forms) {
+  return xalLetOk((col(xalTaCollectLoop(forms, new Map(), null, new Map(), new Map(), null)))(), (() => {
+  const amap = al_at(col, 0n);
+  const aorder = al_at(col, 1n);
+  const baseTmap = al_at(col, 2n);
+  const allTmap = al_at(col, 3n);
+  const wave1Tmap = al_at(col, 4n);
+  if ((aorder === null)) {
+    return cons(true, forms);
+  } else {
+    return xalLetOk((_ok(xalTaValidateAll(aorder, amap, baseTmap)))(), xalTaRwFormsLoop(forms, amap, allTmap, wave1Tmap, null));
+  }
+})());
+}
+
+/** Enforce Lean-extraction purity and type-annotation validity across pre-parsed `defun`, `struct`, `data`, laws, and top-level forms. */
+function xalVerifyPurityWithParsed(parsed, tmap, fnTmap, allowed, effects, vmap) {
   if ((parsed === null)) {
     return cons(true, null);
   } else {
@@ -2292,10 +3085,14 @@ function xalVerifyPurityWithParsed(parsed, tmap, allowed, effects, vmap) {
     const f = al_at(it, 1n);
     if (al_eq(tag, sym("defun"))) {
       const drec = al_at(it, 2n);
+      const ftps = al_at(drec, 12n);
+      const localFnTmap = ((ftps === null) ? fnTmap : xalTmapWithTparams(tmap, ftps));
       if ((!(al_at(drec, 10n) === null))) {
         return cons(null, al_at(drec, 10n));
+      } else if ((!(al_truthy(xalCheckOptTypesValidP(al_at(drec, 3n), localFnTmap)) && ((al_at(drec, 4n) === null) || al_truthy(xalTypeExprP(al_at(drec, 4n), localFnTmap)))))) {
+        return cons(null, ("invalid type annotation in defun " + String(al_at(drec, 0n))));
       } else if (al_eq(al_at(drec, 9n), sym("effect"))) {
-        return xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap);
+        return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
       } else {
         const fname = String(al_at(drec, 0n));
         const bnd0 = xalPureAddSyms(al_at(drec, 1n), new Map());
@@ -2304,33 +3101,47 @@ function xalVerifyPurityWithParsed(parsed, tmap, allowed, effects, vmap) {
         const stk1 = xalPurePush(reverse(al_at(drec, 8n)), bnd0, stk0);
         const stk2 = xalPurePush(reverse(al_at(drec, 7n)), ensBnd, stk1);
         const stk3 = xalPurePush(reverse(al_at(drec, 6n)), bnd0, stk2);
-        return xalLetOk((res(xalCheckExprPureLoop(stk3, ("defun " + fname), allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap));
+        return xalLetOk((res(xalCheckExprPureLoop(stk3, ("defun " + fname), allowed, effects, vmap, localFnTmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap));
       }
-    } else if ((al_eq(tag, sym("struct")) || al_eq(tag, sym("data")))) {
-      return xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap);
+    } else if (al_eq(tag, sym("struct"))) {
+      const srec = al_at(it, 2n);
+      const tm2 = xalTmapWithTparams(tmap, al_at(srec, 4n));
+      if (al_truthy(xalCheckOptTypesValidWithP(al_at(srec, 2n), tm2, null))) {
+        return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
+      } else {
+        return cons(null, ("invalid type annotation in struct " + String(al_at(srec, 0n))));
+      }
+    } else if (al_eq(tag, sym("data"))) {
+      const darec = al_at(it, 2n);
+      const tm2 = xalTmapWithTparams(tmap, al_at(darec, 2n));
+      if (al_truthy(xalCheckVariantsTypesValidP(al_at(darec, 1n), tm2))) {
+        return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
+      } else {
+        return cons(null, ("invalid type annotation in data " + String(al_at(darec, 0n))));
+      }
     } else if ((!pairp(f))) {
       if ((vecp(f) || symbolp(f))) {
-        return xalLetOk((res(xalCheckExprPureLoop([cons(f, new Map())], "top-level", allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap));
+        return xalLetOk((res(xalCheckExprPureLoop([cons(f, new Map())], "top-level", allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap));
       } else {
-        return xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap);
+        return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
       }
     } else {
       const hd = head(f);
       if (al_truthy(xalImpureOpP(hd))) {
         return cons(null, ("purity violation at top level: forbidden impure form (" + String(hd) + " ...)"));
       } else if (al_eq(hd, sym("export"))) {
-        return xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap);
+        return xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap);
       } else if ((al_eq(hd, sym("law")) || al_eq(hd, sym("bidi-law")) || al_eq(hd, sym("verify-theorem")))) {
         if (al_truthy(xalLawFormValidP(f))) {
           const lname = String(head(tail(f)));
           const lbnd = xalPureAddSyms(nth(2n, f), new Map());
           const stk0 = xalPurePush([nth(4n, f), nth(3n, f)], lbnd, null);
-          return xalLetOk((res(xalCheckExprPureLoop(stk0, ("law " + lname), allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap));
+          return xalLetOk((res(xalCheckExprPureLoop(stk0, ("law " + lname), allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap));
         } else {
           return xalMalformedLaw(f);
         }
       } else {
-        return xalLetOk((res(xalCheckExprPureLoop([cons(f, new Map())], "top-level", allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, allowed, effects, vmap));
+        return xalLetOk((res(xalCheckExprPureLoop([cons(f, new Map())], "top-level", allowed, effects, vmap, tmap)))(), xalVerifyPurityWithParsed(tail(parsed), tmap, fnTmap, allowed, effects, vmap));
       }
     }
   }
@@ -2350,17 +3161,19 @@ function xalModeledNameConflict(names) {
   }
 }
 
-/** Single-pass purity gate and top-level parser that rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records. */
-function xalVerifyPurityAndParse(forms) {
+/** Single-pass purity gate and top-level parser that expands type aliases, rejects shadowed modeled operators, verifies purity in a scratch arena, and returns parsed records. */
+function xalVerifyPurityAndParse(forms0) {
+  return xalLetOk(forms(xalExpandTypeAliases(forms0))(), (() => {
   const tmap = xalCollectTypeNamesLoop(forms, new Map());
   const ae = xalCollectAllowedOpsLoop(forms, tmap, new Map(), new Map(), null);
   const allowed = al_at(ae, 0n);
   const effects = al_at(ae, 1n);
   const parsed = al_at(ae, 2n);
   const vmap = xalCollectVmapFromParsed(parsed, new Map());
+  const fnTmap = xalCollectAllTparamsTmap(parsed, tmap);
   const conflict = al_or(xalModeledNameConflict(mapKeys(allowed)), () => xalModeledNameConflict(mapKeys(effects)));
   if ((conflict === null)) {
-    const okR = xalVerifyPurityWithParsed(parsed, tmap, allowed, effects, vmap);
+    const okR = xalVerifyPurityWithParsed(parsed, tmap, fnTmap, allowed, effects, vmap);
     if ((head(okR) === null)) {
       return okR;
     } else {
@@ -2369,6 +3182,7 @@ function xalVerifyPurityAndParse(forms) {
   } else {
     return cons(null, ("Lean verify error: declaration shadows modeled operator " + String(conflict)));
   }
+})());
 }
 
 /** Top-level purity-verification pass: collects type/op tables, rejects builtin shadowing, and checks all forms. */
@@ -2382,7 +3196,7 @@ function xalVerifyPurityLoop(forms) {
 }
 
 /** Inserts each variant of a `data` declaration into the extractor's variant metadata map. */
-/** @param {ReadonlyMap<unknown, unknown>} vmap @unique vmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} tname @param {readonly unknown[]} vs @param {XalSymList} tparams @param {XalSymAnyUMap} vmap @returns {XalSymAnyUMap} */
 function xalRegVariantsLoop(tname, vs, tparams, vmap) {
   if ((vs === null)) {
     return vmap;
@@ -2396,23 +3210,23 @@ function xalRegVariantsLoop(tname, vs, tparams, vmap) {
 }
 
 /** Registers typed struct field getters and functional updaters in the struct-op dispatch table. */
-/** @param {ReadonlyMap<unknown, unknown>} sopMap @unique sopMap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {string} sn @param {XalSymList} fields @param {readonly unknown[]} ftypes @param {XalSymList} tparams @param {XalSymAnyUMap} sopMap @returns {XalSymAnyUMap} */
 function xalRegStructOpsFields(sn, fields, ftypes, tparams, sopMap) {
   if ((fields === null)) {
     return sopMap;
   } else {
     const fn = head(fields);
-    const ft = (pairp(ftypes) ? head(ftypes) : null);
+    const ft = al_list_head_or(ftypes, null);
     const gsym = xalStructOpSymGet(sn, fn);
     const ssym = xalStructOpSymSet(sn, fn);
-    const m1 = mapPut(sopMap, gsym, [sym("get"), sn, fn, ft, tparams]); // !unique
-    const m2 = mapPut(m1, ssym, [sym("set"), sn, fn, ft, tparams]); // !unique
+    const m1 = mapPut(sopMap, gsym, [sym("get"), sn, fn, ft, tparams]);
+    const m2 = mapPut(m1, ssym, [sym("set"), sn, fn, ft, tparams]);
     return xalRegStructOpsFields(sn, tail(fields), (pairp(ftypes) ? tail(ftypes) : null), tparams, m2);
   }
 }
 
 /** Registers constructor and field ops for typed structs so the typed Lean emitter can lower them directly. */
-/** @param {ReadonlyMap<unknown, unknown>} sopMap @unique sopMap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} srec @param {XalSymAnyUMap} sopMap @returns {XalSymAnyUMap} */
 function xalRegStructOps(srec, sopMap) {
   if ((al_at(srec, 3n) === null)) {
     return sopMap;
@@ -2422,13 +3236,13 @@ function xalRegStructOps(srec, sopMap) {
     const ftypes = al_at(srec, 2n);
     const tparams = al_at(srec, 4n);
     const mksym = xalStructOpSymMake(sn);
-    const m1 = mapPut(sopMap, mksym, [sym("make"), sn, fields, ftypes, tparams]); // !unique
+    const m1 = mapPut(sopMap, mksym, [sym("make"), sn, fields, ftypes, tparams]);
     return xalRegStructOpsFields(sn, fields, ftypes, tparams, m1);
   }
 }
 
 /** Partition pre-parsed top-level records into pure defuns, type declarations, laws, and other expressions while indexing def/struct/data/variant/struct-op maps. */
-/** @param {ReadonlyMap<unknown, unknown>} defMap @param {ReadonlyMap<unknown, unknown>} structMap @param {ReadonlyMap<unknown, unknown>} dataMap @param {ReadonlyMap<unknown, unknown>} variantMap @param {ReadonlyMap<unknown, unknown>} sopMap @unique defMap: !map, structMap: !map, dataMap: !map, variantMap: !map, sopMap: !map */
+/** @param {readonly unknown[]} parsed @param {readonly unknown[]} defuns @param {readonly unknown[]} tdecls @param {readonly unknown[]} laws @param {readonly unknown[]} topOther @param {XalSymAnyUMap} defMap @param {XalSymAnyUMap} structMap @param {XalSymAnyUMap} dataMap @param {XalSymAnyUMap} variantMap @param {XalSymAnyUMap} sopMap */
 function xalCollectParsedLoop(parsed, defuns, tdecls, laws, topOther, defMap, structMap, dataMap, variantMap, sopMap) {
   if ((parsed === null)) {
     return [reverse(defuns), reverse(tdecls), reverse(laws), defMap, [structMap, dataMap, variantMap, sopMap], reverse(topOther)];
@@ -2465,6 +3279,7 @@ function xalCollectParsedLoop(parsed, defuns, tdecls, laws, topOther, defMap, st
 }
 
 /** Prepends an element to a small list only if it is not already present. */
+/** @template A @param {A} x @param {readonly A[]} xs @returns {readonly A[]} */
 function xalAddUniq(x, xs) {
   if (al_truthy(member(x, xs))) {
     return xs;
@@ -2520,7 +3335,7 @@ function xalCollectCallsLoop(stk, defMap, acc) {
 }
 
 /** Omit functions without callees so the SCC pass can skip terminal edges. */
-/** @param {ReadonlyMap<unknown, unknown>} cg @unique cg: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} defuns @param {XalSymListUMap} cg @returns {XalSymListUMap} */
 function xalBuildCallgraphLoop(defuns, defMap, cg) {
   if ((defuns === null)) {
     return cg;
@@ -2635,7 +3450,8 @@ function xalFindCycles(defuns, cg) {
   return xalFindCyclesLoop(defuns, cg, new Map(), new Map());
 }
 
-/** Reports whether any symbol in a list is present as a key in a map. */
+/** Reports whether any key in a list is present in a map. */
+/** @template K, V @param {readonly K[]} xs @param {ReadonlyMap<K, V>} m @returns {boolean} */
 function xalAnyInMapP(xs, m) {
   if ((xs === null)) {
     return null;
@@ -2729,6 +3545,7 @@ function xalMarkMutualLoop(defuns, cg, mut, nf, lim) {
  * Topological sort for acyclic subsets of defuns
  * Checks whether all tracked dependencies of a function or type have already been emitted.
  */
+/** @template K, V @param {readonly K[]} deps @param {ReadonlyMap<K, V>} allowed @param {ReadonlyMap<K, V>} emitted @returns {boolean} */
 function xalDepsReadyP(deps, allowed, emitted) {
   if ((deps === null)) {
     return true;
@@ -2780,7 +3597,7 @@ function xalTopoSortLoop(rem, allowed, emitted, cg, acc) {
 }
 
 /** Indexes the names of a defun subset into a fast membership map for topological sorting. */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} defuns @param {XalSymUSet} m @returns {XalSymUSet} */
 function xalBuildAllowedMap(defuns, m) {
   if ((defuns === null)) {
     return m;
@@ -2839,7 +3656,7 @@ function xalTdeclName(td) {
 }
 
 /** Maps every declared struct/data type name to t for type-dependency resolution. */
-/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} tdecls @param {XalSymUSet} m @returns {XalSymUSet} */
 function xalBuildTdeclNameMap(tdecls, m) {
   if ((tdecls === null)) {
     return m;
@@ -2882,7 +3699,7 @@ function xalCollectVariantsDeps(vs, selfName, tmap, acc) {
 }
 
 /** Constructs the dependency graph among user-declared struct and data types for emission ordering. */
-/** @param {ReadonlyMap<unknown, unknown>} depmap @unique depmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+/** @param {readonly unknown[]} tdecls @param {XalSymSet} tmap @param {XalSymListUMap} depmap @returns {XalSymListUMap} */
 function xalBuildTdeclDeps(tdecls, tmap, depmap) {
   if ((tdecls === null)) {
     return depmap;
@@ -3547,7 +4364,7 @@ function xalEmitDecavalOffdiag() {
 
 /** Alien's Minimal Formal Core Prelude (pure Lean 4 Init only, ZERO Mathlib, ZERO sorry, exact DecidableEq) */
 function xalEmitPrelude(modName) {
-  return bytesConcat(["-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n", "namespace ", modName, "\n\n", "set_option linter.unusedVariables false\n\n", "inductive AVal where\n", "  | nil : AVal\n", "  | int : Int -> AVal\n", "  | float : UInt64 -> AVal\n", "  | str : String -> AVal\n", "  | sym : String -> AVal\n", "  | pair : AVal -> AVal -> AVal\n", "  | vec : List AVal -> AVal\n", "  | i64vec : List Int -> AVal\n", "  | f64vec : List UInt64 -> AVal\n", "  | f32vec : List UInt32 -> AVal\n", "  | i32vec : List Int -> AVal\n", "  | u8vec : List Int -> AVal\n", "  | map : List (AVal × AVal) -> AVal\n", "  | err : String -> AVal\n", "  deriving Repr, BEq\n\n", "mutual\n", "def decAVal : (a b : AVal) -> Decidable (a = b)\n", "  | .nil, .nil => isTrue rfl\n", "  | .int a, .int b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .float a, .float b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .str a, .str b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .sym a, .sym b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .pair a1 a2, .pair b1 b2 =>\n", "    match decAVal a1 b1, decAVal a2 b2 with\n", "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n", "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n", "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n", "  | .vec xs, .vec ys =>\n", "    match decAValList xs ys with\n", "    | isTrue h => isTrue (by subst h; rfl)\n", "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n", "  | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .i32vec xs, .i32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .u8vec xs, .u8vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .map xs, .map ys =>\n", "    match decAValPairs xs ys with\n", "    | isTrue h => isTrue (by subst h; rfl)\n", "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n", "  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", xalEmitDecavalOffdiag(), "def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)\n", "  | [], [] => isTrue rfl\n", "  | x :: xs, y :: ys =>\n", "    match decAVal x y, decAValList xs ys with\n", "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n", "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n", "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n", "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n", "def decAValPairs : (xs ys : List (AVal × AVal)) -> Decidable (xs = ys)\n", "  | [], [] => isTrue rfl\n", "  | (k1, v1) :: xs, (k2, v2) :: ys =>\n", "    match decAVal k1 k2, decAVal v1 v2, decAValPairs xs ys with\n", "    | isTrue hk, isTrue hv, isTrue hr => isTrue (by subst hk; subst hv; subst hr; rfl)\n", "    | isFalse hk, _, _ => isFalse (by intro he; cases he; exact hk rfl)\n", "    | _, isFalse hv, _ => isFalse (by intro he; cases he; exact hv rfl)\n", "    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)\n", "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n", "end\n\n", "instance : DecidableEq AVal := decAVal\n\n", "instance : Inhabited AVal := ⟨AVal.nil⟩\n", "-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a\n", "-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem\n", "-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat\n", "-- an #eval of an expression that reaches aUnmodelled as the program's value.\n", "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n\n", "abbrev aTrue : AVal := AVal.sym \"t\"\n", "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n", "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n", "@[simp] def aIsErr : AVal -> Bool | AVal.err _ => true | _ => false\n", "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n", "@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fdiv a b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a / Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fmod a b) | _, _ => AVal.err \"type\"\n", "abbrev aFxModVal : Int := 2305843009213693952\n", "abbrev aFxHalf   : Int := 1152921504606846976\n", "@[simp] def aIsFix (n : Int) : Bool := decide (n >= -aFxHalf ∧ n < aFxHalf)\n", "@[simp] def aFxWrap (n : Int) : Int :=\n", "  let m := Int.emod n aFxModVal\n", "  if m >= aFxHalf then m - aFxModVal else m\n", "@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)\n", "@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)\n", "@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)\n", "@[simp] def aFxDivInt (a b : Int) : Int :=\n", "  let b' := aFxWrap b\n", "  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')\n", "@[simp] def aFxModInt (a b : Int) : Int :=\n", "  let b' := aFxWrap b\n", "  if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')\n", "@[simp] def aFxAndInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat &&& (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxOrInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ||| (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxXorInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ^^^ (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxShlInt (a b : Int) : Int :=\n", "  let s := (Int.emod (aFxWrap b) 64).toNat\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat <<< s))\n", "@[simp] def aFxShrInt (a b : Int) : Int :=\n", "  let s := (Int.emod (aFxWrap b) 64).toNat\n", "  aFxWrap (Int.fdiv (aFxWrap a) ((2 : Int) ^ s))\n", "@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxOr  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxOrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxXor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxXorInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShlInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShlLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShlInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShrLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShrInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a < b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a < Float.ofBits b) | _, _ => AVal.err \"type\"\n", "@[simp] def aGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a > b)) | AVal.float a, AVal.float b => aBool (Float.ofBits b < Float.ofBits a) | _, _ => AVal.err \"type\"\n", "@[simp] def aLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a <= b)) | _, _ => AVal.err \"type\"\n", "@[simp] def aGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a >= b)) | _, _ => AVal.err \"type\"\n", "@[simp] def aNumEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a = b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a == Float.ofBits b) | _, _ => AVal.err \"type\"\n", "@[simp] def aFxLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a < b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a > b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a <= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a >= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aEq : AVal -> AVal -> AVal\n", "  | AVal.nil, AVal.nil => aTrue\n", "  | AVal.sym a, AVal.sym b => aBool (decide (a = b))\n", "  | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else if aIsFix a || aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n", "  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil\n", "  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err \"eq-bigint\"\n", "  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n", "  | _, _ => AVal.err \"eq-heap\"\n", "@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | hd :: tl => p hd || aPairListAny p tl\n", "@[simp] def aPairListAll (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n", "  | [] => true\n", "  | hd :: tl => p hd && aPairListAll p tl\n", "@[simp] def aF64ListEq : List UInt64 -> List UInt64 -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => (Float.ofBits x == Float.ofBits y) && aF64ListEq xs ys\n", "  | _, _ => false\n", "@[simp] def aF32ListEq : List UInt32 -> List UInt32 -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => ((Float32.ofBits x).toFloat == (Float32.ofBits y).toFloat) && aF32ListEq xs ys\n", "  | _, _ => false\n", "mutual\n", "@[simp] def aValEq : AVal -> AVal -> Bool\n", "  | .nil, .nil => true\n", "  | .int a, .int b => decide (a = b)\n", "  | .float a, .float b => Float.ofBits a == Float.ofBits b\n", "  | .str a, .str b => decide (a = b)\n", "  | .sym a, .sym b => decide (a = b)\n", "  | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2\n", "  | .vec xs, .vec ys => aValListEq xs ys\n", "  | .i64vec xs, .i64vec ys => decide (xs = ys)\n", "  | .f64vec xs, .f64vec ys => aF64ListEq xs ys\n", "  | .f32vec xs, .f32vec ys => aF32ListEq xs ys\n", "  | .i32vec xs, .i32vec ys => decide (xs = ys)\n", "  | .u8vec xs, .u8vec ys => decide (xs = ys)\n", "  | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys\n", "  | .err a, .err b => decide (a = b)\n", "  | _, _ => false\n", "@[simp] def aValListEq : List AVal -> List AVal -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => aValEq x y && aValListEq xs ys\n", "  | _, _ => false\n", "@[simp] def aMapFwdEq : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n", "  | [], _ => true\n", "  | (k, v) :: rest, ys => aPairListAny (fun q => aValEq k q.1 && aValEq v q.2) ys && aMapFwdEq rest ys\n", "@[simp] def aMapMemEq : List (AVal × AVal) -> AVal -> AVal -> Bool\n", "  | [], _, _ => false\n", "  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'\n", "end\n", "@[simp] def aF64IsNaN (b : UInt64) : Bool :=\n", "  ((b &&& (0x7FF0000000000000 : UInt64)) == (0x7FF0000000000000 : UInt64)) &&\n", "  ((b &&& (0x000FFFFFFFFFFFFF : UInt64)) != (0 : UInt64))\n", "@[simp] def aF32IsNaN (b : UInt32) : Bool :=\n", "  ((b &&& (0x7F800000 : UInt32)) == (0x7F800000 : UInt32)) &&\n", "  ((b &&& (0x007FFFFF : UInt32)) != (0 : UInt32))\n", "@[simp] def aF64ListHasNaN : List UInt64 -> Bool\n", "  | [] => false\n", "  | x :: xs => aF64IsNaN x || aF64ListHasNaN xs\n", "@[simp] def aF32ListHasNaN : List UInt32 -> Bool\n", "  | [] => false\n", "  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n", "mutual\n", "@[simp] def aHasNaN : AVal -> Bool\n", "  | .float b => aF64IsNaN b\n", "  | .f64vec xs => aF64ListHasNaN xs\n", "  | .f32vec xs => aF32ListHasNaN xs\n", "  | .pair a b => aHasNaN a || aHasNaN b\n", "  | .vec xs => aHasNaNList xs\n", "  | .map xs => aHasNaNPairs xs\n", "  | _ => false\n", "@[simp] def aHasNaNList : List AVal -> Bool\n", "  | [] => false\n", "  | x :: xs => aHasNaN x || aHasNaNList xs\n", "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n", "end\n", "@[simp] def aEqual (a b : AVal) : AVal :=\n", "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n", "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n", "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n", "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n", "@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil\n", "@[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)\n", "@[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)\n", "@[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)\n", "@[simp] def aCdar (x : AVal) : AVal := aCdr (aCar x)\n", "@[simp] def aList : List AVal -> AVal | [] => AVal.nil | h :: t => AVal.pair h (aList t)\n", "@[simp] def aNull : AVal -> AVal | AVal.nil => aTrue | _ => AVal.nil\n", "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n", "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n", "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n", "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n", "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n", "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aI32VecP : AVal -> AVal | AVal.i32vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aU8VecP : AVal -> AVal | AVal.u8vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aMapP : AVal -> AVal | AVal.map _ => aTrue | _ => AVal.nil\n\n", "-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.\n", "@[simp] def aKeyEq : AVal -> AVal -> Bool\n", "  | .sym x, .sym y | .str x, .str y => decide (x = y)\n", "  | .int x, .int y => decide (x = y)\n", "  | .nil, .nil => true\n", "  | x, y => aValEq x y\n", "@[simp] def aMapEmpty : AVal := AVal.map []\n", "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n", "  | [] => AVal.nil\n", "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n", "@[simp] def aMapGet : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n", "  | _, _ => AVal.nil\n", "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n", "  | [] => []\n", "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n", "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n", "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n", "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n", "@[simp] def aMapHas : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n", "  | _, _ => AVal.nil\n", "@[simp] def aMapDel : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n", "  | _, _ => AVal.map []\n", "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n", "-- Distinct key classes share no matching stored key.\n", "def aKeysDisjoint (k1 k2 : AVal) : Prop :=\n", "  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false\n", "@[simp] theorem aMapGetList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapGetList k2 (aMapRemoveList k1 kvs) = aMapGetList k2 kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]\n", "@[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n", "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n", "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n", "-- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).\n", "@[simp] def aVecRaw : AVal -> AVal -> AVal\n", "  | AVal.err e, _ => AVal.err e\n", "  | AVal.vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)\n", "  | _, _ => AVal.nil\n", "@[simp] def aVecRef (v i : AVal) : AVal :=\n", "  match aVecRaw v i with\n", "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n", "  | x => x\n", "@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)\n", "  | x, _, _ => x\n", "@[simp] def aVecLen : AVal -> AVal | AVal.vec xs => AVal.int xs.length | _ => AVal.nil\n", "-- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range\n", "-- raises \"i64 overflow\"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type\n", "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err.\n", "@[simp] def aIn61 : AVal -> Bool\n", "  | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)\n", "  | _ => false\n", "@[simp] def aIn64 : AVal -> Bool\n", "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n", "  | _ => false\n", "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n", "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n", "@[simp] def aI64VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToInts : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => h :: aPairListToInts t\n", "  | AVal.pair _ t => 0 :: aPairListToInts t\n", "  | _ => []\n", "@[simp] def aI64VecFromList (xs : AVal) : AVal := AVal.i64vec (aPairListToInts xs)\n", "@[simp] def aI64VecLen : AVal -> AVal | AVal.i64vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aI64VecRef : AVal -> AVal -> AVal\n", "  | AVal.i64vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int v\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.i64vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)\n", "  | x, _, _ => x\n", "@[simp] def aSumInts : List Int -> Int\n", "  | [] => 0\n", "  | n :: rest => n + aSumInts rest\n", "@[simp] def aI64VecSum : AVal -> AVal | AVal.i64vec xs => AVal.int (aSumInts xs) | _ => AVal.err \"type\"\n", "@[simp] def aI64VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aI64VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat v\n", "@[simp] def aI64VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aI64VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat v\n", "@[simp] theorem aI64VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by\n", "  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aValToFloat : AVal -> Float\n", "  | AVal.float bits => Float.ofBits bits\n", "  | AVal.int n => Int.toFloat n\n", "  | _ => 0.0\n", "@[simp] def aValToF64Bits (v : AVal) : UInt64 := (aValToFloat v).toBits\n", "@[simp] def aF64VecRef : AVal -> AVal -> AVal\n", "  | AVal.f64vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some b => AVal.float b\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.f64vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))\n", "  | x, _, _ => x\n", "@[simp] def aValToF32Bits (v : AVal) : UInt32 := (aValToFloat v).toFloat32.toBits\n", "@[simp] def aI32Wrap (n : Int) : Int :=\n", "  let m := Int.emod n 4294967296\n", "  if m >= 2147483648 then m - 4294967296 else m\n", "@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256\n", "@[simp] def aF32VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToF32Bits : AVal -> List UInt32\n", "  | AVal.pair h t => aValToF32Bits h :: aPairListToF32Bits t\n", "  | _ => []\n", "@[simp] def aF32VecFromList (xs : AVal) : AVal := AVal.f32vec (aPairListToF32Bits xs)\n", "@[simp] def aF32VecLen : AVal -> AVal | AVal.f32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aF32VecRef : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some b => AVal.float (Float32.ofBits b).toFloat.toBits\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))\n", "  | x, _, _ => x\n", "@[simp] def aF32VecAdd : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.f32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.f32vec (List.zipWith (fun a b => (Float32.ofBits a + Float32.ofBits b).toBits) xs ys)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecScale : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, s =>\n", "    let sb := aValToF32Bits s\n", "    AVal.f32vec (xs.map (fun a => (Float32.ofBits a * Float32.ofBits sb).toBits))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecDot : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.f32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.float (List.foldl (fun acc p => acc + (Float32.ofBits p.1).toFloat * (Float32.ofBits p.2).toFloat) 0.0 (xs.zip ys)).toBits\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecSum : AVal -> AVal\n", "  | AVal.f32vec xs => AVal.float (xs.foldl (fun acc b => acc + (Float32.ofBits b).toFloat) 0.0).toBits\n", "  | _ => AVal.err \"type\"\n", "@[simp] def aI32VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i32vec (List.replicate n.toNat (aI32Wrap v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToI32s : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => aI32Wrap h :: aPairListToI32s t\n", "  | AVal.pair _ t => 0 :: aPairListToI32s t\n", "  | _ => []\n", "@[simp] def aI32VecFromList (xs : AVal) : AVal := AVal.i32vec (aPairListToI32s xs)\n", "@[simp] def aI32VecLen : AVal -> AVal | AVal.i32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aI32VecRef : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int (aI32Wrap v)\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))\n", "  | x, _, _ => x\n", "@[simp] def aI32VecAdd : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.i32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.i32vec (List.zipWith (fun a b => aI32Wrap (a + b)) xs ys)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecDot : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.i32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.int (List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecSum : AVal -> AVal | AVal.i32vec xs => AVal.int (aSumInts (xs.map aI32Wrap)) | _ => AVal.err \"type\"\n", "@[simp] def aU8VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.u8vec (List.replicate n.toNat (aU8Wrap v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToU8s : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => aU8Wrap h :: aPairListToU8s t\n", "  | AVal.pair _ t => 0 :: aPairListToU8s t\n", "  | _ => []\n", "@[simp] def aU8VecFromList (xs : AVal) : AVal := AVal.u8vec (aPairListToU8s xs)\n", "@[simp] def aU8VecLen : AVal -> AVal | AVal.u8vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aU8VecRef : AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int (aU8Wrap v)\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))\n", "  | x, _, _ => x\n", "@[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int\n", "  | [] => -1\n", "  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs\n", "@[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int ch, AVal.int start =>\n", "    if start < 0 || start > Int.ofNat xs.length then AVal.err \"oob\"\n", "    else AVal.int (aU8FindList (aU8Wrap ch) start (xs.drop start.toNat))\n", "  | _, _, _ => AVal.err \"type\"\n", "@[simp] def aU8VecSum : AVal -> AVal | AVal.u8vec xs => AVal.int (aSumInts (xs.map aU8Wrap)) | _ => AVal.err \"type\"\n", "@[simp] def aI32VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aI32VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aI32Wrap v)\n", "@[simp] def aI32VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else aI32Wrap (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aI32VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aI32Wrap v)\n", "@[simp] def aI32VecAddTyped (xs ys : List Int) : List Int := List.zipWith (fun a b => aI32Wrap (a + b)) xs ys\n", "@[simp] def aI32VecDotTyped (xs ys : List Int) : Int :=\n", "  List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys)\n", "@[simp] def aI32VecSumTyped (xs : List Int) : Int := aSumInts (xs.map aI32Wrap)\n", "@[simp] theorem aI32VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aI32VecLenTyped (aI32VecSetTyped xs i v) = aI32VecLenTyped xs := by\n", "  unfold aI32VecLenTyped aI32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aU8VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aU8VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aU8Wrap v)\n", "@[simp] def aU8VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else aU8Wrap (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aU8VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aU8Wrap v)\n", "@[simp] theorem aU8VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n", "  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n", "  if start < 0 || start > Int.ofNat xs.length then -1\n", "  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n", "@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n", "@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n", "@[simp] def aF32VecMakeTyped (n : Int) (v : Float) : List Float := if n < 0 then [] else List.replicate n.toNat (aF32Cast v)\n", "@[simp] def aF32VecRefTyped (xs : List Float) (i : Int) : Float :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0.0 else aF32Cast (xs[ridx.toNat]?.getD 0.0)\n", "@[simp] def aF32VecSetTyped (xs : List Float) (i : Int) (v : Float) : List Float :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aF32Cast v)\n", "@[simp] theorem aF32VecLenTyped_set (xs : List Float) (i : Int) (v : Float) :\n", "    aF32VecLenTyped (aF32VecSetTyped xs i v) = aF32VecLenTyped xs := by\n", "  unfold aF32VecLenTyped aF32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aF32VecAddTyped (xs ys : List Float) : List Float :=\n", "  List.zipWith (fun a b => (a.toFloat32 + b.toFloat32).toFloat) xs ys\n", "@[simp] def aF32VecScaleTyped (xs : List Float) (s : Float) : List Float :=\n", "  let s32 := s.toFloat32\n", "  xs.map (fun a => (a.toFloat32 * s32).toFloat)\n", "@[simp] theorem aF32VecLenTyped_scale (xs : List Float) (s : Float) :\n", "    aF32VecLenTyped (aF32VecScaleTyped xs s) = aF32VecLenTyped xs := by\n", "  simp [aF32VecLenTyped, aF32VecScaleTyped]\n", "@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=\n", "  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)\n", "@[simp] def aF32VecSumTyped (xs : List Float) : Float :=\n", "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n", "@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b\n", "@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc\n", "@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n", "@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n\n", "-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)\n", "@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)\n", "@[simp] def aNthNat : Nat -> AVal -> AVal\n", "  | 0, AVal.pair h _ => h\n", "  | n + 1, AVal.pair _ t => aNthNat n t\n", "  | _, _ => AVal.nil\n", "@[simp] def aNth : AVal -> AVal -> AVal\n", "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n", "  | _, _ => AVal.nil\n", "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n", "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n", "  | AVal.pair _ rest => aAssocList k rest\n", "  | _ => AVal.nil\n", "@[simp] def aAssoc (k xs : AVal) : AVal :=\n", "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n", "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n", "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n", "  | _ => AVal.nil\n", "@[simp] def aMember (x xs : AVal) : AVal :=\n", "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n", "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n", "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n", "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n", "@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)\n", "@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str \"nil\" | _ => AVal.err \"not-sym\"\n", "@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.err \"not-str\"\n", "@[simp] def aNumToStr : AVal -> AVal\n", "  | AVal.int n => AVal.str (toString n)\n", "  | AVal.float b => aUnmodelled \"number-to-string-float\" (AVal.float b)\n", "  | _ => AVal.err \"not-num\"\n", "@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal\n", "  | AVal.str s, AVal.int i, AVal.int j =>\n", "    let bs := s.toUTF8\n", "    let n := Int.ofNat bs.size\n", "    let s0 := if i < 0 then i + n else i\n", "    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0\n", "    let e0 := if j < 0 then j + n else j\n", "    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0\n", "    if e1 <= s1 then AVal.str \"\"\n", "    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with\n", "      | some r => AVal.str r\n", "      | none => aUnmodelled \"non-utf8-sub\" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))\n", "  | _, _, _ => AVal.nil\n", "@[simp] def aCharCodeAt : AVal -> AVal -> AVal\n", "  | AVal.str s, AVal.int i =>\n", "    let bs := s.toUTF8\n", "    let ridx := if i < 0 then i + Int.ofNat bs.size else i\n", "    if ridx < 0 then AVal.nil\n", "    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)\n", "    else AVal.nil\n", "  | _, _ => AVal.nil\n", "@[simp] def aLen : AVal -> AVal\n", "  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)\n", "  | AVal.vec xs => AVal.int xs.length\n", "  | AVal.i64vec xs => AVal.int xs.length\n", "  | AVal.f64vec xs => AVal.int xs.length\n", "  | AVal.f32vec xs => AVal.int xs.length\n", "  | AVal.i32vec xs => AVal.int xs.length\n", "  | AVal.u8vec xs => AVal.int xs.length\n", "  | AVal.map kvs => AVal.int kvs.length\n", "  | AVal.pair h t => AVal.int (aLenAcc (AVal.pair h t) 0)\n", "  | AVal.nil => AVal.int 0\n", "  | _ => AVal.err \"type\"\n", "@[simp] def aAt : AVal -> AVal -> AVal\n", "  | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)\n", "  | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)\n", "  | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)\n", "  | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)\n", "  | AVal.i32vec xs, AVal.int i => aI32VecRef (AVal.i32vec xs) (AVal.int i)\n", "  | AVal.u8vec xs, AVal.int i => aU8VecRef (AVal.u8vec xs) (AVal.int i)\n", "  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)\n", "  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)\n", "  | AVal.nil, AVal.int _ => AVal.nil\n", "-- Map indexing differs across runtimes. Preserve both operands in the opaque result.\n", "  | AVal.map kvs, k => aUnmodelled \"at-map\" (AVal.pair (AVal.map kvs) k)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPut : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v\n", "  | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v\n", "  | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v\n", "  | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v\n", "  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v\n", "  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v\n", "  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v\n", "  | _, k, v => AVal.map [(k, v)]\n", "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n", "-- vectors nested deeper than 256 print as \"...\"; typed vectors / maps print as #<kind:N>.\n", "@[simp] def aEscList : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => (if c = '\\n' then ['\\\\', 'n'] else if c = '\\t' then ['\\\\', 't'] else if c = '\\r' then ['\\\\', 'r'] else if c = '\"' then ['\\\\', '\"'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aEscList t\n", "@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = \"quote\") | _ => false\n", "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n", "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\'\n", "@[simp] def aAllDigits : List Char -> Bool\n", "  | [] => true\n", "  | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t\n", "@[simp] def aIntLike : List Char -> Bool\n", "  | [] => false\n", "  | c :: t => if c = '-' then (!t.isEmpty && aAllDigits t) else aAllDigits (c :: t)\n", "-- f64-literal-like names ([+-]? D+ (. D+)? ([eE] [+-]? D+)? with a fraction or exponent) also print as |name|: the readers turn them into floats.\n", "@[simp] def aSpanDig : List Char -> Nat × List Char\n", "  | [] => (0, [])\n", "  | c :: t => if decide ('0' ≤ c) && decide (c ≤ '9') then ((aSpanDig t).1 + 1, (aSpanDig t).2) else (0, c :: t)\n", "@[simp] def aSkipSign : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => if c = '-' || c = '+' then t else c :: t\n", "@[simp] def aFloatTail (hasFrac : Bool) : List Char -> Bool\n", "  | [] => hasFrac\n", "  | c :: t => if c = 'e' || c = 'E' then (decide (0 < (aSpanDig (aSkipSign t)).1) && (aSpanDig (aSkipSign t)).2.isEmpty) else false\n", "@[simp] def aFloatFrac : List Char -> Bool\n", "  | '.' :: t => decide (0 < (aSpanDig t).1) && aFloatTail true (aSpanDig t).2\n", "  | l => aFloatTail false l\n", "@[simp] def aFloatLike (l : List Char) : Bool := decide (0 < (aSpanDig (aSkipSign l)).1) && aFloatFrac (aSpanDig (aSkipSign l)).2\n", "@[simp] def aSymNeedsBar (s : String) : Bool := s.isEmpty || decide (s = \"nil\") || decide (s = \".\") || decide (s.toList.head? = some '#') || aIntLike s.toList || aFloatLike s.toList || s.toList.any aSymBadChar\n", "@[simp] def aBarEsc : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => (if c = '|' then ['\\\\', '|'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aBarEsc t\n", "@[simp] def aSymRepr (s : String) : String := if aSymNeedsBar s then \"|\" ++ String.ofList (aBarEsc s.toList) ++ \"|\" else s\n", "mutual\n", "@[simp] def aHasUnprintable : AVal -> Bool\n", "  | .float _ => true\n", "  | .err _ => true\n", "  | .pair a b => aHasUnprintable a || aHasUnprintable b\n", "  | .vec xs => aHasUnprintableList xs\n", "  | _ => false\n", "@[simp] def aHasUnprintableList : List AVal -> Bool\n", "  | [] => false\n", "  | x :: xs => aHasUnprintable x || aHasUnprintableList xs\n", "end\n", "mutual\n", "@[simp] def aPrint : AVal -> Nat -> String\n", "  | .nil, _ => \"nil\"\n", "  | .int n, _ => toString n\n", "  | .float _, _ => \"#<float>\"\n", "  | .str s, _ => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n", "  | .sym s, _ => aSymRepr s\n", "  | .pair (.sym \"quote\") (.pair x .nil), d => \"'\" ++ aPrint x d\n", "  | .pair h t, d => \"(\" ++ aPrint h d ++ aPrintTail t d ++ \")\"\n", "  | .vec xs, d => if d >= 256 then \"...\" else \"#(\" ++ aPrintItems xs (d + 1) ++ \")\"\n", "  | .i64vec xs, _ => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n", "  | .f64vec xs, _ => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n", "  | .f32vec xs, _ => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n", "  | .i32vec xs, _ => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n", "  | .u8vec xs, _ => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n", "  | .map kvs, _ => \"#<map:\" ++ toString kvs.length ++ \">\"\n", "  | .err _, _ => \"#<err>\"\n", "@[simp] def aPrintTail : AVal -> Nat -> String\n", "  | .nil, _ => \"\"\n", "  | .pair h t, d => \" \" ++ aPrint h d ++ aPrintTail t d\n", "  | x, d => \" . \" ++ aPrint x d\n", "@[simp] def aPrintItems : List AVal -> Nat -> String\n", "  | [], _ => \"\"\n", "  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d\n", "@[simp] def aPrintItemsTail : List AVal -> Nat -> String\n", "  | [], _ => \"\"\n", "  | x :: xs, d => \" \" ++ aPrint x d ++ aPrintItemsTail xs d\n", "end\n", "@[simp] def aStr : AVal -> AVal\n", "  | AVal.str s => AVal.str s\n", "  | AVal.sym s => AVal.str s\n", "  | AVal.int n => AVal.str (toString n)\n", "  | AVal.nil => AVal.str \"nil\"\n", "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v 0)\n", "@[simp] def aSym : AVal -> AVal\n", "  | AVal.sym s => AVal.sym s\n", "  | AVal.str s => AVal.sym (aFoldSym s)\n", "  | _ => AVal.err \"type\"\n", "-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),\n", "-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.\n", "@[simp] def aSkipWs : List Char -> List Char\n", "  | c :: t => if c = ' ' || c = '\\n' || c = '\\r' || c = '\\t' then aSkipWs t else c :: t\n", "  | [] => []\n", "@[simp] def aDigitsAcc : List Char -> Int -> Int\n", "  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc\n", "  | [], acc => acc\n", "@[simp] def aParseIntChars : List Char -> Int\n", "  | '-' :: t => - aDigitsAcc t 0\n", "  | '+' :: t => aDigitsAcc t 0\n", "  | t => aDigitsAcc t 0\n", "@[simp] def aInt : AVal -> AVal\n", "  | AVal.int n => AVal.int n\n", "  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))\n", "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n", "  | _ => AVal.err \"not-num\"\n", "\n"]);
+  return bytesConcat(["-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n", "namespace ", modName, "\n\n", "set_option linter.unusedVariables false\n\n", "inductive AVal where\n", "  | nil : AVal\n", "  | int : Int -> AVal\n", "  | float : UInt64 -> AVal\n", "  | str : String -> AVal\n", "  | sym : String -> AVal\n", "  | pair : AVal -> AVal -> AVal\n", "  | vec : List AVal -> AVal\n", "  | i64vec : List Int -> AVal\n", "  | f64vec : List UInt64 -> AVal\n", "  | f32vec : List UInt32 -> AVal\n", "  | i32vec : List Int -> AVal\n", "  | u8vec : List Int -> AVal\n", "  | map : List (AVal × AVal) -> AVal\n", "  | err : String -> AVal\n", "  deriving Repr, BEq\n\n", "mutual\n", "def decAVal : (a b : AVal) -> Decidable (a = b)\n", "  | .nil, .nil => isTrue rfl\n", "  | .int a, .int b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .float a, .float b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .str a, .str b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .sym a, .sym b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .pair a1 a2, .pair b1 b2 =>\n", "    match decAVal a1 b1, decAVal a2 b2 with\n", "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n", "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n", "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n", "  | .vec xs, .vec ys =>\n", "    match decAValList xs ys with\n", "    | isTrue h => isTrue (by subst h; rfl)\n", "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n", "  | .i64vec xs, .i64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .f64vec xs, .f64vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .f32vec xs, .f32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .i32vec xs, .i32vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .u8vec xs, .u8vec ys => if h : xs = ys then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", "  | .map xs, .map ys =>\n", "    match decAValPairs xs ys with\n", "    | isTrue h => isTrue (by subst h; rfl)\n", "    | isFalse h => isFalse (by intro he; cases he; exact h rfl)\n", "  | .err a, .err b => if h : a = b then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl)\n", xalEmitDecavalOffdiag(), "def decAValList : (xs ys : List AVal) -> Decidable (xs = ys)\n", "  | [], [] => isTrue rfl\n", "  | x :: xs, y :: ys =>\n", "    match decAVal x y, decAValList xs ys with\n", "    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)\n", "    | isFalse h1, _ => isFalse (by intro he; cases he; exact h1 rfl)\n", "    | _, isFalse h2 => isFalse (by intro he; cases he; exact h2 rfl)\n", "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n", "def decAValPairs : (xs ys : List (AVal × AVal)) -> Decidable (xs = ys)\n", "  | [], [] => isTrue rfl\n", "  | (k1, v1) :: xs, (k2, v2) :: ys =>\n", "    match decAVal k1 k2, decAVal v1 v2, decAValPairs xs ys with\n", "    | isTrue hk, isTrue hv, isTrue hr => isTrue (by subst hk; subst hv; subst hr; rfl)\n", "    | isFalse hk, _, _ => isFalse (by intro he; cases he; exact hk rfl)\n", "    | _, isFalse hv, _ => isFalse (by intro he; cases he; exact hv rfl)\n", "    | _, _, isFalse hr => isFalse (by intro he; cases he; exact hr rfl)\n", "  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)\n", "end\n\n", "instance : DecidableEq AVal := decAVal\n\n", "instance : Inhabited AVal := ⟨AVal.nil⟩\n", "-- Kernel-opaque marker for results the model cannot represent faithfully (e.g. the runtime returns a\n", "-- byte string that is not valid UTF-8, or prints a float). The kernel cannot unfold it, so no theorem\n", "-- can depend on its value. NOTE: compiled #eval yields the Inhabited default (nil) for it -- never treat\n", "-- an #eval of an expression that reaches aUnmodelled as the program's value.\n", "opaque aUnmodelled (tag : String) (v : AVal) : AVal\n\n", "abbrev aTrue : AVal := AVal.sym \"t\"\n", "@[simp] def aBool (b : Bool) : AVal := if b then aTrue else AVal.nil\n", "@[simp] def aTruth : AVal -> Bool | AVal.nil => false | _ => true\n", "@[simp] def aIsErr : AVal -> Bool | AVal.err _ => true | _ => false\n", "@[simp] theorem aTruth_aBool (b : Bool) : aTruth (aBool b) = b := by cases b <;> rfl\n\n", "@[simp] def aAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a + b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a + Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a - b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a - Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => AVal.int (a * b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a * Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fdiv a b) | AVal.float a, AVal.float b => AVal.float (Float.ofBits a / Float.ofBits b).toBits | _, _ => AVal.err \"type\"\n", "@[simp] def aMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if b == 0 then AVal.err \"div0\" else AVal.int (Int.fmod a b) | _, _ => AVal.err \"type\"\n", "abbrev aFxModVal : Int := 2305843009213693952\n", "abbrev aFxHalf   : Int := 1152921504606846976\n", "@[simp] def aIsFix (n : Int) : Bool := decide (n >= -aFxHalf ∧ n < aFxHalf)\n", "@[simp] def aFxWrap (n : Int) : Int :=\n", "  let m := Int.emod n aFxModVal\n", "  if m >= aFxHalf then m - aFxModVal else m\n", "@[simp] def aFxAddInt (a b : Int) : Int := aFxWrap (aFxWrap a + aFxWrap b)\n", "@[simp] def aFxSubInt (a b : Int) : Int := aFxWrap (aFxWrap a - aFxWrap b)\n", "@[simp] def aFxMulInt (a b : Int) : Int := aFxWrap (aFxWrap a * aFxWrap b)\n", "@[simp] def aFxDivInt (a b : Int) : Int :=\n", "  let b' := aFxWrap b\n", "  if b' == 0 then 0 else aFxWrap (Int.fdiv (aFxWrap a) b')\n", "@[simp] def aFxModInt (a b : Int) : Int :=\n", "  let b' := aFxWrap b\n", "  if b' == 0 then 0 else aFxWrap (Int.fmod (aFxWrap a) b')\n", "@[simp] def aFxAndInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat &&& (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxOrInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ||| (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxXorInt (a b : Int) : Int :=\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat ^^^ (Int.emod b aFxModVal).toNat))\n", "@[simp] def aFxShlInt (a b : Int) : Int :=\n", "  let s := (Int.emod (aFxWrap b) 64).toNat\n", "  aFxWrap (Int.ofNat ((Int.emod a aFxModVal).toNat <<< s))\n", "@[simp] def aFxShrInt (a b : Int) : Int :=\n", "  let s := (Int.emod (aFxWrap b) 64).toNat\n", "  aFxWrap (Int.fdiv (aFxWrap a) ((2 : Int) ^ s))\n", "@[simp] def aFxAdd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAddInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxSub : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxSubInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxMul : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxMulInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxDiv : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fdiv a b)) | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxMod : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if !(aIsFix a && aIsFix b) then AVal.err \"not-fixnum\" else if b == 0 then AVal.err \"div0\" else AVal.int (aFxWrap (Int.fmod a b)) | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxAnd : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxAndInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxOr  : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxOrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxXor : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxXorInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShl : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShlInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShr : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then AVal.int (aFxShrInt a b) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShlLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShlInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxShrLit : AVal -> Int -> AVal | AVal.int a, k => if aIsFix a then AVal.int (aFxShrInt a k) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a < b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a < Float.ofBits b) | _, _ => AVal.err \"type\"\n", "@[simp] def aGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a > b)) | AVal.float a, AVal.float b => aBool (Float.ofBits b < Float.ofBits a) | _, _ => AVal.err \"type\"\n", "@[simp] def aLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a <= b)) | _, _ => AVal.err \"type\"\n", "@[simp] def aGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a >= b)) | _, _ => AVal.err \"type\"\n", "@[simp] def aNumEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide (a = b)) | AVal.float a, AVal.float b => aBool (Float.ofBits a == Float.ofBits b) | _, _ => AVal.err \"type\"\n", "@[simp] def aFxLt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a < b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxGt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a > b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxLe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a <= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxGe : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a >= b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aFxEq : AVal -> AVal -> AVal | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else AVal.err \"not-fixnum\" | _, _ => AVal.err \"not-fixnum\"\n", "@[simp] def aEq : AVal -> AVal -> AVal\n", "  | AVal.nil, AVal.nil => aTrue\n", "  | AVal.sym a, AVal.sym b => aBool (decide (a = b))\n", "  | AVal.int a, AVal.int b => if aIsFix a && aIsFix b then aBool (decide (a = b)) else if aIsFix a || aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n", "  | AVal.nil, _ | _, AVal.nil | AVal.sym _, _ | _, AVal.sym _ => AVal.nil\n", "  | AVal.int a, _ => if aIsFix a then AVal.nil else AVal.err \"eq-bigint\"\n", "  | _, AVal.int b => if aIsFix b then AVal.nil else AVal.err \"eq-bigint\"\n", "  | _, _ => AVal.err \"eq-heap\"\n", "@[simp] def aPairListAny (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | hd :: tl => p hd || aPairListAny p tl\n", "@[simp] def aPairListAll (p : AVal × AVal -> Bool) : List (AVal × AVal) -> Bool\n", "  | [] => true\n", "  | hd :: tl => p hd && aPairListAll p tl\n", "@[simp] def aF64ListEq : List UInt64 -> List UInt64 -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => (Float.ofBits x == Float.ofBits y) && aF64ListEq xs ys\n", "  | _, _ => false\n", "@[simp] def aF32ListEq : List UInt32 -> List UInt32 -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => ((Float32.ofBits x).toFloat == (Float32.ofBits y).toFloat) && aF32ListEq xs ys\n", "  | _, _ => false\n", "mutual\n", "@[simp] def aValEq : AVal -> AVal -> Bool\n", "  | .nil, .nil => true\n", "  | .int a, .int b => decide (a = b)\n", "  | .float a, .float b => Float.ofBits a == Float.ofBits b\n", "  | .str a, .str b => decide (a = b)\n", "  | .sym a, .sym b => decide (a = b)\n", "  | .pair a1 a2, .pair b1 b2 => aValEq a1 b1 && aValEq a2 b2\n", "  | .vec xs, .vec ys => aValListEq xs ys\n", "  | .i64vec xs, .i64vec ys => decide (xs = ys)\n", "  | .f64vec xs, .f64vec ys => aF64ListEq xs ys\n", "  | .f32vec xs, .f32vec ys => aF32ListEq xs ys\n", "  | .i32vec xs, .i32vec ys => decide (xs = ys)\n", "  | .u8vec xs, .u8vec ys => decide (xs = ys)\n", "  | .map xs, .map ys => aMapFwdEq xs ys && aPairListAll (fun q => aMapMemEq xs q.1 q.2) ys\n", "  | .err a, .err b => decide (a = b)\n", "  | _, _ => false\n", "@[simp] def aValListEq : List AVal -> List AVal -> Bool\n", "  | [], [] => true\n", "  | x :: xs, y :: ys => aValEq x y && aValListEq xs ys\n", "  | _, _ => false\n", "@[simp] def aMapFwdEq : List (AVal × AVal) -> List (AVal × AVal) -> Bool\n", "  | [], _ => true\n", "  | (k, v) :: rest, ys => aPairListAny (fun q => aValEq k q.1 && aValEq v q.2) ys && aMapFwdEq rest ys\n", "@[simp] def aMapMemEq : List (AVal × AVal) -> AVal -> AVal -> Bool\n", "  | [], _, _ => false\n", "  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'\n", "end\n", "@[simp] def aF64IsNaN (b : UInt64) : Bool :=\n", "  ((b &&& (0x7FF0000000000000 : UInt64)) == (0x7FF0000000000000 : UInt64)) &&\n", "  ((b &&& (0x000FFFFFFFFFFFFF : UInt64)) != (0 : UInt64))\n", "@[simp] def aF32IsNaN (b : UInt32) : Bool :=\n", "  ((b &&& (0x7F800000 : UInt32)) == (0x7F800000 : UInt32)) &&\n", "  ((b &&& (0x007FFFFF : UInt32)) != (0 : UInt32))\n", "@[simp] def aF64ListHasNaN : List UInt64 -> Bool\n", "  | [] => false\n", "  | x :: xs => aF64IsNaN x || aF64ListHasNaN xs\n", "@[simp] def aF32ListHasNaN : List UInt32 -> Bool\n", "  | [] => false\n", "  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n", "mutual\n", "@[simp] def aHasNaN : AVal -> Bool\n", "  | .float b => aF64IsNaN b\n", "  | .f64vec xs => aF64ListHasNaN xs\n", "  | .f32vec xs => aF32ListHasNaN xs\n", "  | .pair a b => aHasNaN a || aHasNaN b\n", "  | .vec xs => aHasNaNList xs\n", "  | .map xs => aHasNaNPairs xs\n", "  | _ => false\n", "@[simp] def aHasNaNList : List AVal -> Bool\n", "  | [] => false\n", "  | x :: xs => aHasNaN x || aHasNaNList xs\n", "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n", "end\n", "@[simp] def aEqual (a b : AVal) : AVal :=\n", "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n", "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n", "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n", "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n", "@[simp] def aListHeadOr : AVal -> AVal -> AVal | AVal.pair h _, _ => h | AVal.nil, d => d | _, _ => AVal.err \"list-head-or\"\n", "@[simp] def aCdr : AVal -> AVal | AVal.pair _ t => t | _ => AVal.nil\n", "@[simp] def aCadr (x : AVal) : AVal := aCar (aCdr x)\n", "@[simp] def aCddr (x : AVal) : AVal := aCdr (aCdr x)\n", "@[simp] def aCaar (x : AVal) : AVal := aCar (aCar x)\n", "@[simp] def aCdar (x : AVal) : AVal := aCdr (aCar x)\n", "@[simp] def aList : List AVal -> AVal | [] => AVal.nil | h :: t => AVal.pair h (aList t)\n", "@[simp] def aNull : AVal -> AVal | AVal.nil => aTrue | _ => AVal.nil\n", "@[simp] def aNot (x : AVal) : AVal := aBool (!aTruth x)\n", "@[simp] def aPairp : AVal -> AVal | AVal.pair _ _ => aTrue | _ => AVal.nil\n", "@[simp] def aNumP : AVal -> AVal | AVal.int _ => aTrue | _ => AVal.nil\n", "@[simp] def aSymP : AVal -> AVal | AVal.sym _ => aTrue | _ => AVal.nil\n", "@[simp] def aStrP : AVal -> AVal | AVal.str _ => aTrue | _ => AVal.nil\n", "@[simp] def aVecP : AVal -> AVal | AVal.vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aI64VecP : AVal -> AVal | AVal.i64vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aF64VecP : AVal -> AVal | AVal.f64vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aF32VecP : AVal -> AVal | AVal.f32vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aI32VecP : AVal -> AVal | AVal.i32vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aU8VecP : AVal -> AVal | AVal.u8vec _ => aTrue | _ => AVal.nil\n", "@[simp] def aMapP : AVal -> AVal | AVal.map _ => aTrue | _ => AVal.nil\n\n", "-- Keep common scalar keys reducible in kernel computations. Compound keys use native structural equality.\n", "@[simp] def aKeyEq : AVal -> AVal -> Bool\n", "  | .sym x, .sym y | .str x, .str y => decide (x = y)\n", "  | .int x, .int y => decide (x = y)\n", "  | .nil, .nil => true\n", "  | x, y => aValEq x y\n", "@[simp] def aMapEmpty : AVal := AVal.map []\n", "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n", "  | [] => AVal.nil\n", "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n", "@[simp] def aMapGet : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n", "  | _, _ => AVal.nil\n", "@[simp] def aMapGetOrList (k d : AVal) : List (AVal × AVal) -> AVal\n", "  | [] => d\n", "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetOrList k d rest\n", "@[simp] def aMapGetOr : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, d => if aHasNaN k then aUnmodelled \"map-get-or-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetOrList k d kvs\n", "  | _, _, _ => AVal.err \"map-get-or\"\n", "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n", "  | [] => []\n", "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n", "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n", "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n", "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n", "  | [] => false\n", "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n", "@[simp] def aMapHas : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n", "  | _, _ => AVal.nil\n", "@[simp] def aMapDel : AVal -> AVal -> AVal\n", "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n", "  | _, _ => AVal.map []\n", "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n", "-- Distinct key classes share no matching stored key.\n", "def aKeysDisjoint (k1 k2 : AVal) : Prop :=\n", "  aKeyEq k2 k1 = false ∧ ∀ key, aKeyEq k1 key = true → aKeyEq k2 key = false\n", "@[simp] theorem aMapGetList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapGetList k2 (aMapRemoveList k1 kvs) = aMapGetList k2 kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapGetList, aMapRemoveList, hk, h.2 k hk, ih]\n", "@[simp] theorem aMapGetOrList_remove_ne (k1 k2 d : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapGetOrList k2 d (aMapRemoveList k1 kvs) = aMapGetOrList k2 d kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapGetOrList, aMapRemoveList, hk, h.2 k hk, ih]\n", "@[simp] theorem aMapHasList_remove_ne (k1 k2 : AVal) (kvs : List (AVal × AVal)) (h : aKeysDisjoint k1 k2) :\n", "    aMapHasList k2 (aMapRemoveList k1 kvs) = aMapHasList k2 kvs := by\n", "  induction kvs with\n", "  | nil => rfl\n", "  | cons hd tl ih =>\n", "    obtain ⟨k, v⟩ := hd\n", "    cases hk : aKeyEq k1 k with\n", "    | false => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, ih]\n", "    | true => simp [-aKeyEq, aMapHasList, aMapRemoveList, hk, h.2 k hk, ih]\n", "-- aVecRaw: raw element read (used only by data-constructor tag tests). A data-constructor tag is a runtime-assigned\n", "-- numeric id (compilation dependent, printed as a number), modelled by the err marker `AVal.err tag`; aVecRef therefore\n", "-- returns the kernel-opaque aUnmodelled for any err element (a data tag, or the product of a trap).\n", "@[simp] def aVecRaw : AVal -> AVal -> AVal\n", "  | AVal.err e, _ => AVal.err e\n", "  | AVal.vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil else (xs[ridx.toNat]?.getD AVal.nil)\n", "  | _, _ => AVal.nil\n", "@[simp] def aVecRef (v i : AVal) : AVal :=\n", "  match aVecRaw v i with\n", "  | AVal.err _ => aUnmodelled \"vec-ref-err\" (AVal.pair v i)\n", "  | x => x\n", "@[simp] def aVecGetOr (v i d : AVal) : AVal :=\n", "  match v, i with\n", "  | AVal.err _, _ => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n", "  | AVal.vec xs, AVal.int idx =>\n", "    let ridx := if idx < 0 then idx + Int.ofNat xs.length else idx\n", "    if ridx < 0 then d\n", "    else match xs[ridx.toNat]? with\n", "      | none => d\n", "      | some (AVal.err _) => aUnmodelled \"vec-get-or-err\" (AVal.pair v i)\n", "      | some x => x\n", "  | AVal.vec _, _ => AVal.err \"vec-get-or-index\"\n", "  | _, _ => AVal.err \"vec-get-or-vec\"\n", "@[simp] def aVecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.vec xs else AVal.vec (xs.set ridx.toNat v)\n", "  | x, _, _ => x\n", "@[simp] def aVecLen : AVal -> AVal | AVal.vec xs => AVal.int xs.length | _ => AVal.nil\n", "-- Typed i64 range guards (runtime: a typed i64 parameter / return / struct or data field outside the 61-bit fixnum range\n", "-- raises \"i64 overflow\"; all-i64 (raw) struct fields accept the full signed 64-bit range; a non-integer raises a type\n", "-- error).  A violated guard yields the unspecified-behaviour marker AVal.err.\n", "@[simp] def aIn61 : AVal -> Bool\n", "  | AVal.int n => decide (-1152921504606846976 <= n ∧ n <= 1152921504606846975)\n", "  | _ => false\n", "@[simp] def aIn64 : AVal -> Bool\n", "  | AVal.int n => decide (-9223372036854775808 <= n ∧ n <= 9223372036854775807)\n", "  | _ => false\n", "@[simp] def aGuard (ok : Bool) (v : AVal) : AVal := if ok then v else AVal.err \"i64-range\"\n", "@[simp] def aRet61 (v : AVal) : AVal := if aIn61 v then v else AVal.err \"i64-range\"\n", "@[simp] def aI64VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i64vec (List.replicate n.toNat v)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToInts : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => h :: aPairListToInts t\n", "  | AVal.pair _ t => 0 :: aPairListToInts t\n", "  | _ => []\n", "@[simp] def aI64VecFromList (xs : AVal) : AVal := AVal.i64vec (aPairListToInts xs)\n", "@[simp] def aI64VecLen : AVal -> AVal | AVal.i64vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aI64VecRef : AVal -> AVal -> AVal\n", "  | AVal.i64vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int v\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI64VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.i64vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.i64vec xs else AVal.i64vec (xs.set ridx.toNat v)\n", "  | x, _, _ => x\n", "@[simp] def aSumInts : List Int -> Int\n", "  | [] => 0\n", "  | n :: rest => n + aSumInts rest\n", "@[simp] def aI64VecSum : AVal -> AVal | AVal.i64vec xs => AVal.int (aSumInts xs) | _ => AVal.err \"type\"\n", "@[simp] def aI64VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aI64VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat v\n", "@[simp] def aI64VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aI64VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat v\n", "@[simp] theorem aI64VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aI64VecLenTyped (aI64VecSetTyped xs i v) = aI64VecLenTyped xs := by\n", "  unfold aI64VecLenTyped aI64VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aValToFloat : AVal -> Float\n", "  | AVal.float bits => Float.ofBits bits\n", "  | AVal.int n => Int.toFloat n\n", "  | _ => 0.0\n", "@[simp] def aValToF64Bits (v : AVal) : UInt64 := (aValToFloat v).toBits\n", "@[simp] def aF64VecRef : AVal -> AVal -> AVal\n", "  | AVal.f64vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some b => AVal.float b\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF64VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.f64vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.f64vec xs else AVal.f64vec (xs.set ridx.toNat (aValToF64Bits v))\n", "  | x, _, _ => x\n", "@[simp] def aValToF32Bits (v : AVal) : UInt32 := (aValToFloat v).toFloat32.toBits\n", "@[simp] def aI32Wrap (n : Int) : Int :=\n", "  let m := Int.emod n 4294967296\n", "  if m >= 2147483648 then m - 4294967296 else m\n", "@[simp] def aU8Wrap (n : Int) : Int := Int.emod n 256\n", "@[simp] def aF32VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, v => if n < 0 then AVal.nil else AVal.f32vec (List.replicate n.toNat (aValToF32Bits v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToF32Bits : AVal -> List UInt32\n", "  | AVal.pair h t => aValToF32Bits h :: aPairListToF32Bits t\n", "  | _ => []\n", "@[simp] def aF32VecFromList (xs : AVal) : AVal := AVal.f32vec (aPairListToF32Bits xs)\n", "@[simp] def aF32VecLen : AVal -> AVal | AVal.f32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aF32VecRef : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some b => AVal.float (Float32.ofBits b).toFloat.toBits\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.int i, v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.f32vec xs else AVal.f32vec (xs.set ridx.toNat (aValToF32Bits v))\n", "  | x, _, _ => x\n", "@[simp] def aF32VecAdd : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.f32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.f32vec (List.zipWith (fun a b => (Float32.ofBits a + Float32.ofBits b).toBits) xs ys)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecScale : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, s =>\n", "    let sb := aValToF32Bits s\n", "    AVal.f32vec (xs.map (fun a => (Float32.ofBits a * Float32.ofBits sb).toBits))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecDot : AVal -> AVal -> AVal\n", "  | AVal.f32vec xs, AVal.f32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.float (List.foldl (fun acc p => acc + (Float32.ofBits p.1).toFloat * (Float32.ofBits p.2).toFloat) 0.0 (xs.zip ys)).toBits\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aF32VecSum : AVal -> AVal\n", "  | AVal.f32vec xs => AVal.float (xs.foldl (fun acc b => acc + (Float32.ofBits b).toFloat) 0.0).toBits\n", "  | _ => AVal.err \"type\"\n", "@[simp] def aI32VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.i32vec (List.replicate n.toNat (aI32Wrap v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToI32s : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => aI32Wrap h :: aPairListToI32s t\n", "  | AVal.pair _ t => 0 :: aPairListToI32s t\n", "  | _ => []\n", "@[simp] def aI32VecFromList (xs : AVal) : AVal := AVal.i32vec (aPairListToI32s xs)\n", "@[simp] def aI32VecLen : AVal -> AVal | AVal.i32vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aI32VecRef : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int (aI32Wrap v)\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.i32vec xs else AVal.i32vec (xs.set ridx.toNat (aI32Wrap v))\n", "  | x, _, _ => x\n", "@[simp] def aI32VecAdd : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.i32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.i32vec (List.zipWith (fun a b => aI32Wrap (a + b)) xs ys)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecDot : AVal -> AVal -> AVal\n", "  | AVal.i32vec xs, AVal.i32vec ys =>\n", "    if xs.length != ys.length then AVal.err \"pvec-len\"\n", "    else AVal.int (List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aI32VecSum : AVal -> AVal | AVal.i32vec xs => AVal.int (aSumInts (xs.map aI32Wrap)) | _ => AVal.err \"type\"\n", "@[simp] def aU8VecMake : AVal -> AVal -> AVal\n", "  | AVal.int n, AVal.int v => if n < 0 then AVal.nil else AVal.u8vec (List.replicate n.toNat (aU8Wrap v))\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPairListToU8s : AVal -> List Int\n", "  | AVal.pair (AVal.int h) t => aU8Wrap h :: aPairListToU8s t\n", "  | AVal.pair _ t => 0 :: aPairListToU8s t\n", "  | _ => []\n", "@[simp] def aU8VecFromList (xs : AVal) : AVal := AVal.u8vec (aPairListToU8s xs)\n", "@[simp] def aU8VecLen : AVal -> AVal | AVal.u8vec xs => AVal.int xs.length | _ => AVal.err \"type\"\n", "@[simp] def aU8VecRef : AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int i =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.nil\n", "    else match xs[ridx.toNat]? with\n", "      | some v => AVal.int (aU8Wrap v)\n", "      | none => AVal.nil\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aU8VecSet : AVal -> AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int i, AVal.int v =>\n", "    let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "    if ridx < 0 then AVal.u8vec xs else AVal.u8vec (xs.set ridx.toNat (aU8Wrap v))\n", "  | x, _, _ => x\n", "@[simp] def aU8FindList (target : Int) (idx : Int) : List Int -> Int\n", "  | [] => -1\n", "  | x :: xs => if x == target then idx else aU8FindList target (idx + 1) xs\n", "@[simp] def aU8VecFind : AVal -> AVal -> AVal -> AVal\n", "  | AVal.u8vec xs, AVal.int ch, AVal.int start =>\n", "    if start < 0 || start > Int.ofNat xs.length then AVal.err \"oob\"\n", "    else AVal.int (aU8FindList (aU8Wrap ch) start (xs.drop start.toNat))\n", "  | _, _, _ => AVal.err \"type\"\n", "@[simp] def aU8VecSum : AVal -> AVal | AVal.u8vec xs => AVal.int (aSumInts (xs.map aU8Wrap)) | _ => AVal.err \"type\"\n", "@[simp] def aI32VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aI32VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aI32Wrap v)\n", "@[simp] def aI32VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else aI32Wrap (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aI32VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aI32Wrap v)\n", "@[simp] def aI32VecAddTyped (xs ys : List Int) : List Int := List.zipWith (fun a b => aI32Wrap (a + b)) xs ys\n", "@[simp] def aI32VecDotTyped (xs ys : List Int) : Int :=\n", "  List.foldl (fun acc p => acc + aI32Wrap p.1 * aI32Wrap p.2) 0 (xs.zip ys)\n", "@[simp] def aI32VecSumTyped (xs : List Int) : Int := aSumInts (xs.map aI32Wrap)\n", "@[simp] theorem aI32VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aI32VecLenTyped (aI32VecSetTyped xs i v) = aI32VecLenTyped xs := by\n", "  unfold aI32VecLenTyped aI32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aU8VecLenTyped (xs : List Int) : Int := Int.ofNat xs.length\n", "@[simp] def aU8VecMakeTyped (n v : Int) : List Int := if n < 0 then [] else List.replicate n.toNat (aU8Wrap v)\n", "@[simp] def aU8VecRefTyped (xs : List Int) (i : Int) : Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0 else aU8Wrap (xs[ridx.toNat]?.getD 0)\n", "@[simp] def aU8VecSetTyped (xs : List Int) (i v : Int) : List Int :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aU8Wrap v)\n", "@[simp] theorem aU8VecLenTyped_set (xs : List Int) (i v : Int) :\n", "    aU8VecLenTyped (aU8VecSetTyped xs i v) = aU8VecLenTyped xs := by\n", "  unfold aU8VecLenTyped aU8VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aU8VecFindTyped (xs : List Int) (ch start : Int) : Int :=\n", "  if start < 0 || start > Int.ofNat xs.length then -1\n", "  else aU8FindList (aU8Wrap ch) start (xs.drop start.toNat)\n", "@[simp] def aF32Cast (x : Float) : Float := x.toFloat32.toFloat\n", "@[simp] def aF32VecLenTyped (xs : List Float) : Int := Int.ofNat xs.length\n", "@[simp] def aF32VecMakeTyped (n : Int) (v : Float) : List Float := if n < 0 then [] else List.replicate n.toNat (aF32Cast v)\n", "@[simp] def aF32VecRefTyped (xs : List Float) (i : Int) : Float :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then 0.0 else aF32Cast (xs[ridx.toNat]?.getD 0.0)\n", "@[simp] def aF32VecSetTyped (xs : List Float) (i : Int) (v : Float) : List Float :=\n", "  let ridx := if i < 0 then i + Int.ofNat xs.length else i\n", "  if ridx < 0 then xs else xs.set ridx.toNat (aF32Cast v)\n", "@[simp] theorem aF32VecLenTyped_set (xs : List Float) (i : Int) (v : Float) :\n", "    aF32VecLenTyped (aF32VecSetTyped xs i v) = aF32VecLenTyped xs := by\n", "  unfold aF32VecLenTyped aF32VecSetTyped; dsimp only; repeat (first | rfl | split | simp)\n", "@[simp] def aF32VecAddTyped (xs ys : List Float) : List Float :=\n", "  List.zipWith (fun a b => (a.toFloat32 + b.toFloat32).toFloat) xs ys\n", "@[simp] def aF32VecScaleTyped (xs : List Float) (s : Float) : List Float :=\n", "  let s32 := s.toFloat32\n", "  xs.map (fun a => (a.toFloat32 * s32).toFloat)\n", "@[simp] theorem aF32VecLenTyped_scale (xs : List Float) (s : Float) :\n", "    aF32VecLenTyped (aF32VecScaleTyped xs s) = aF32VecLenTyped xs := by\n", "  simp [aF32VecLenTyped, aF32VecScaleTyped]\n", "@[simp] def aF32VecDotTyped (xs ys : List Float) : Float :=\n", "  List.foldl (fun acc p => acc + (p.1.toFloat32.toFloat * p.2.toFloat32.toFloat)) 0.0 (xs.zip ys)\n", "@[simp] def aF32VecSumTyped (xs : List Float) : Float :=\n", "  xs.foldl (fun acc x => acc + x.toFloat32.toFloat) 0.0\n", "@[simp] def aAppend : AVal -> AVal -> AVal | AVal.pair h t, b => AVal.pair h (aAppend t b) | _, b => b\n", "@[simp] def aRevAcc : AVal -> AVal -> AVal | AVal.pair h t, acc => aRevAcc t (AVal.pair h acc) | _, acc => acc\n", "@[simp] def aReverse (xs : AVal) : AVal := aRevAcc xs AVal.nil\n", "@[simp] def aLenAcc : AVal -> Int -> Int | AVal.pair _ t, n => aLenAcc t (n + 1) | _, n => n\n", "-- runtime `length`: pair chain length; vector element count; string byte count; 0 for every other value (incl. typed vectors, maps, atoms)\n", "@[simp] def aLength : AVal -> AVal | AVal.vec xs => AVal.int xs.length | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | xs => AVal.int (aLenAcc xs 0)\n", "@[simp] def aNthNat : Nat -> AVal -> AVal\n", "  | 0, AVal.pair h _ => h\n", "  | n + 1, AVal.pair _ t => aNthNat n t\n", "  | _, _ => AVal.nil\n", "@[simp] def aNth : AVal -> AVal -> AVal\n", "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n", "  | _, _ => AVal.nil\n", "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n", "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n", "  | AVal.pair _ rest => aAssocList k rest\n", "  | _ => AVal.nil\n", "@[simp] def aAssoc (k xs : AVal) : AVal :=\n", "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n", "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n", "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n", "  | _ => AVal.nil\n", "@[simp] def aMember (x xs : AVal) : AVal :=\n", "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n", "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n", "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n", "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n", "@[simp] def aFoldSym (s : String) : String := String.ofList (s.toList.map Char.toLower)\n", "@[simp] def aSymToStr : AVal -> AVal | AVal.sym s => AVal.str s | AVal.nil => AVal.str \"nil\" | _ => AVal.err \"not-sym\"\n", "@[simp] def aStrToSym : AVal -> AVal | AVal.str s => AVal.sym (aFoldSym s) | _ => AVal.err \"not-str\"\n", "@[simp] def aNumToStr : AVal -> AVal\n", "  | AVal.int n => AVal.str (toString n)\n", "  | AVal.float b => aUnmodelled \"number-to-string-float\" (AVal.float b)\n", "  | _ => AVal.err \"not-num\"\n", "@[simp] def aSubstring : AVal -> AVal -> AVal -> AVal\n", "  | AVal.str s, AVal.int i, AVal.int j =>\n", "    let bs := s.toUTF8\n", "    let n := Int.ofNat bs.size\n", "    let s0 := if i < 0 then i + n else i\n", "    let s1 := if s0 < 0 then 0 else if s0 > n then n else s0\n", "    let e0 := if j < 0 then j + n else j\n", "    let e1 := if e0 < 0 then 0 else if e0 > n then n else e0\n", "    if e1 <= s1 then AVal.str \"\"\n", "    else match String.fromUTF8? (bs.extract s1.toNat e1.toNat) with\n", "      | some r => AVal.str r\n", "      | none => aUnmodelled \"non-utf8-sub\" (AVal.pair (AVal.str s) (AVal.pair (AVal.int i) (AVal.int j)))\n", "  | _, _, _ => AVal.nil\n", "@[simp] def aCharCodeAt : AVal -> AVal -> AVal\n", "  | AVal.str s, AVal.int i =>\n", "    let bs := s.toUTF8\n", "    let ridx := if i < 0 then i + Int.ofNat bs.size else i\n", "    if ridx < 0 then AVal.nil\n", "    else if h : ridx.toNat < bs.size then AVal.int (Int.ofNat (bs.get ridx.toNat h).toNat)\n", "    else AVal.nil\n", "  | _, _ => AVal.nil\n", "@[simp] def aLen : AVal -> AVal\n", "  | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize)\n", "  | AVal.vec xs => AVal.int xs.length\n", "  | AVal.i64vec xs => AVal.int xs.length\n", "  | AVal.f64vec xs => AVal.int xs.length\n", "  | AVal.f32vec xs => AVal.int xs.length\n", "  | AVal.i32vec xs => AVal.int xs.length\n", "  | AVal.u8vec xs => AVal.int xs.length\n", "  | AVal.map kvs => AVal.int kvs.length\n", "  | AVal.pair h t => AVal.int (aLenAcc (AVal.pair h t) 0)\n", "  | AVal.nil => AVal.int 0\n", "  | _ => AVal.err \"type\"\n", "@[simp] def aAt : AVal -> AVal -> AVal\n", "  | AVal.vec xs, AVal.int i => aVecRef (AVal.vec xs) (AVal.int i)\n", "  | AVal.i64vec xs, AVal.int i => aI64VecRef (AVal.i64vec xs) (AVal.int i)\n", "  | AVal.f64vec xs, AVal.int i => aF64VecRef (AVal.f64vec xs) (AVal.int i)\n", "  | AVal.f32vec xs, AVal.int i => aF32VecRef (AVal.f32vec xs) (AVal.int i)\n", "  | AVal.i32vec xs, AVal.int i => aI32VecRef (AVal.i32vec xs) (AVal.int i)\n", "  | AVal.u8vec xs, AVal.int i => aU8VecRef (AVal.u8vec xs) (AVal.int i)\n", "  | AVal.str s, AVal.int i => aCharCodeAt (AVal.str s) (AVal.int i)\n", "  | AVal.pair h t, AVal.int i => aNth (AVal.int i) (AVal.pair h t)\n", "  | AVal.nil, AVal.int _ => AVal.nil\n", "-- Map indexing differs across runtimes. Preserve both operands in the opaque result.\n", "  | AVal.map kvs, k => aUnmodelled \"at-map\" (AVal.pair (AVal.map kvs) k)\n", "  | _, _ => AVal.err \"type\"\n", "@[simp] def aPut : AVal -> AVal -> AVal -> AVal\n", "  | AVal.map kvs, k, v => aMapPut (AVal.map kvs) k v\n", "  | AVal.vec xs, AVal.int i, v => aVecSet (AVal.vec xs) (AVal.int i) v\n", "  | AVal.i64vec xs, AVal.int i, v => aI64VecSet (AVal.i64vec xs) (AVal.int i) v\n", "  | AVal.f64vec xs, AVal.int i, v => aF64VecSet (AVal.f64vec xs) (AVal.int i) v\n", "  | AVal.f32vec xs, AVal.int i, v => aF32VecSet (AVal.f32vec xs) (AVal.int i) v\n", "  | AVal.i32vec xs, AVal.int i, v => aI32VecSet (AVal.i32vec xs) (AVal.int i) v\n", "  | AVal.u8vec xs, AVal.int i, v => aU8VecSet (AVal.u8vec xs) (AVal.int i) v\n", "  | _, k, v => AVal.map [(k, v)]\n", "-- Runtime printer (str of compound values). Escapes only \\t \\n \\r \" \\ inside strings; (quote x) prints as 'x;\n", "-- vectors nested deeper than 256 print as \"...\"; typed vectors / maps print as #<kind:N>.\n", "@[simp] def aEscList : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => (if c = '\\n' then ['\\\\', 'n'] else if c = '\\t' then ['\\\\', 't'] else if c = '\\r' then ['\\\\', 'r'] else if c = '\"' then ['\\\\', '\"'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aEscList t\n", "@[simp] def aIsQuoteSym : AVal -> Bool | AVal.sym s => decide (s = \"quote\") | _ => false\n", "-- Symbols print as their name unless the plain name would not read back (empty, nil, integer-like, \".\", leading #, or any of whitespace ( ) ; ' \" ` , | \\): then |name| with | and \\ escaped.\n", "@[simp] def aSymBadChar (c : Char) : Bool := c = ' ' || c = '\\t' || c = '\\n' || c = '\\r' || c = '(' || c = ')' || c = ';' || c = '\\'' || c = '\"' || c = '`' || c = ',' || c = '|' || c = '\\\\'\n", "@[simp] def aAllDigits : List Char -> Bool\n", "  | [] => true\n", "  | c :: t => decide ('0' ≤ c) && decide (c ≤ '9') && aAllDigits t\n", "@[simp] def aIntLike : List Char -> Bool\n", "  | [] => false\n", "  | c :: t => if c = '-' then (!t.isEmpty && aAllDigits t) else aAllDigits (c :: t)\n", "-- f64-literal-like names ([+-]? D+ (. D+)? ([eE] [+-]? D+)? with a fraction or exponent) also print as |name|: the readers turn them into floats.\n", "@[simp] def aSpanDig : List Char -> Nat × List Char\n", "  | [] => (0, [])\n", "  | c :: t => if decide ('0' ≤ c) && decide (c ≤ '9') then ((aSpanDig t).1 + 1, (aSpanDig t).2) else (0, c :: t)\n", "@[simp] def aSkipSign : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => if c = '-' || c = '+' then t else c :: t\n", "@[simp] def aFloatTail (hasFrac : Bool) : List Char -> Bool\n", "  | [] => hasFrac\n", "  | c :: t => if c = 'e' || c = 'E' then (decide (0 < (aSpanDig (aSkipSign t)).1) && (aSpanDig (aSkipSign t)).2.isEmpty) else false\n", "@[simp] def aFloatFrac : List Char -> Bool\n", "  | '.' :: t => decide (0 < (aSpanDig t).1) && aFloatTail true (aSpanDig t).2\n", "  | l => aFloatTail false l\n", "@[simp] def aFloatLike (l : List Char) : Bool := decide (0 < (aSpanDig (aSkipSign l)).1) && aFloatFrac (aSpanDig (aSkipSign l)).2\n", "@[simp] def aSymNeedsBar (s : String) : Bool := s.isEmpty || decide (s = \"nil\") || decide (s = \".\") || decide (s.toList.head? = some '#') || aIntLike s.toList || aFloatLike s.toList || s.toList.any aSymBadChar\n", "@[simp] def aBarEsc : List Char -> List Char\n", "  | [] => []\n", "  | c :: t => (if c = '|' then ['\\\\', '|'] else if c = '\\\\' then ['\\\\', '\\\\'] else [c]) ++ aBarEsc t\n", "@[simp] def aSymRepr (s : String) : String := if aSymNeedsBar s then \"|\" ++ String.ofList (aBarEsc s.toList) ++ \"|\" else s\n", "mutual\n", "@[simp] def aHasUnprintable : AVal -> Bool\n", "  | .float _ => true\n", "  | .err _ => true\n", "  | .pair a b => aHasUnprintable a || aHasUnprintable b\n", "  | .vec xs => aHasUnprintableList xs\n", "  | _ => false\n", "@[simp] def aHasUnprintableList : List AVal -> Bool\n", "  | [] => false\n", "  | x :: xs => aHasUnprintable x || aHasUnprintableList xs\n", "end\n", "mutual\n", "@[simp] def aPrint : AVal -> Nat -> String\n", "  | .nil, _ => \"nil\"\n", "  | .int n, _ => toString n\n", "  | .float _, _ => \"#<float>\"\n", "  | .str s, _ => \"\\\"\" ++ String.ofList (aEscList s.toList) ++ \"\\\"\"\n", "  | .sym s, _ => aSymRepr s\n", "  | .pair (.sym \"quote\") (.pair x .nil), d => \"'\" ++ aPrint x d\n", "  | .pair h t, d => \"(\" ++ aPrint h d ++ aPrintTail t d ++ \")\"\n", "  | .vec xs, d => if d >= 256 then \"...\" else \"#(\" ++ aPrintItems xs (d + 1) ++ \")\"\n", "  | .i64vec xs, _ => \"#<i64-vec:\" ++ toString xs.length ++ \">\"\n", "  | .f64vec xs, _ => \"#<f64-vec:\" ++ toString xs.length ++ \">\"\n", "  | .f32vec xs, _ => \"#<f32-vec:\" ++ toString xs.length ++ \">\"\n", "  | .i32vec xs, _ => \"#<i32-vec:\" ++ toString xs.length ++ \">\"\n", "  | .u8vec xs, _ => \"#<u8-vec:\" ++ toString xs.length ++ \">\"\n", "  | .map kvs, _ => \"#<map:\" ++ toString kvs.length ++ \">\"\n", "  | .err _, _ => \"#<err>\"\n", "@[simp] def aPrintTail : AVal -> Nat -> String\n", "  | .nil, _ => \"\"\n", "  | .pair h t, d => \" \" ++ aPrint h d ++ aPrintTail t d\n", "  | x, d => \" . \" ++ aPrint x d\n", "@[simp] def aPrintItems : List AVal -> Nat -> String\n", "  | [], _ => \"\"\n", "  | x :: xs, d => aPrint x d ++ aPrintItemsTail xs d\n", "@[simp] def aPrintItemsTail : List AVal -> Nat -> String\n", "  | [], _ => \"\"\n", "  | x :: xs, d => \" \" ++ aPrint x d ++ aPrintItemsTail xs d\n", "end\n", "@[simp] def aStr : AVal -> AVal\n", "  | AVal.str s => AVal.str s\n", "  | AVal.sym s => AVal.str s\n", "  | AVal.int n => AVal.str (toString n)\n", "  | AVal.nil => AVal.str \"nil\"\n", "  | v => if aHasUnprintable v then aUnmodelled \"str\" v else AVal.str (aPrint v 0)\n", "@[simp] def aSym : AVal -> AVal\n", "  | AVal.sym s => AVal.sym s\n", "  | AVal.str s => AVal.sym (aFoldSym s)\n", "  | _ => AVal.err \"type\"\n", "-- Runtime integer parse (int / string-to-number on strings): skip leading ASCII blanks (9 10 13 32 only),\n", "-- optional single '+'/'-', then the maximal run of ASCII digits (value 0 if none); trailing text ignored; arbitrary precision.\n", "@[simp] def aSkipWs : List Char -> List Char\n", "  | c :: t => if c = ' ' || c = '\\n' || c = '\\r' || c = '\\t' then aSkipWs t else c :: t\n", "  | [] => []\n", "@[simp] def aDigitsAcc : List Char -> Int -> Int\n", "  | c :: t, acc => if 48 <= c.toNat && c.toNat <= 57 then aDigitsAcc t (acc * 10 + Int.ofNat (c.toNat - 48)) else acc\n", "  | [], acc => acc\n", "@[simp] def aParseIntChars : List Char -> Int\n", "  | '-' :: t => - aDigitsAcc t 0\n", "  | '+' :: t => aDigitsAcc t 0\n", "  | t => aDigitsAcc t 0\n", "@[simp] def aInt : AVal -> AVal\n", "  | AVal.int n => AVal.int n\n", "  | AVal.str s => AVal.int (aParseIntChars (aSkipWs s.toList))\n", "  | AVal.float b => aUnmodelled \"int-float\" (AVal.float b)\n", "  | _ => AVal.err \"not-num\"\n", "\n"]);
 }
 
 /** Extracts the struct-declaration map from the translator's 4-slot type environment vector. */
@@ -4501,6 +5318,10 @@ function xalBuiltinBinary(op) {
     {
       return "aMember";
     }
+    case sym("list-head-or"):
+    {
+      return "aListHeadOr";
+    }
     case sym("i64-vec-make"):
     {
       return "aI64VecMake";
@@ -4563,6 +5384,18 @@ function xalBuiltinBinary(op) {
 /** Maps 3-argument typed-vector Alien builtins to their Lean `AVal` prelude function names. */
 function xalBuiltinTernary(op) {
   switch (op) {
+    case sym("map-get-or"):
+    {
+      return "aMapGetOr";
+    }
+    case sym("get-or"):
+    {
+      return "aMapGetOr";
+    }
+    case sym("vec-get-or"):
+    {
+      return "aVecGetOr";
+    }
     case sym("f32-vec-set"):
     {
       return "aF32VecSet";
@@ -5181,9 +6014,16 @@ function xalTypeKindIn(ty, tpEnv, smap, dmap, allowAval) {
     const hd = head(ty);
     const targs = tail(ty);
     const tlen = xalProperListLen(tail(ty));
+    const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       const ik = xalTypeKindIn(head(targs), tpEnv, smap, dmap, true);
       return [sym("list"), ((ik === null) ? sym("aval") : ik)];
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+      if (al_truthy(allowAval)) {
+        return sym("aval");
+      } else {
+        return null;
+      }
     } else if (((!(dmap === null)) && dmap.has(hd))) {
       const tps = al_at(dmap.get(hd), 2n);
       if (((!(tps === null)) && (tlen === xalProperListLen(tps)))) {
@@ -5357,6 +6197,7 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
     const hd = head(ty);
     const targs = tail(ty);
     const tlen = xalProperListLen(tail(ty));
+    const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       const inner = ("List " + xalTypeToLeanInner(head(targs), tpset, smap, dmap, null));
       if (al_truthy(topP)) {
@@ -5364,6 +6205,8 @@ function xalTypeToLeanInner(ty, tpset, smap, dmap, topP) {
       } else {
         return ("(" + inner + ")");
       }
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+      return "AVal";
     } else if ((((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n)))) || ((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n)))))) {
       const base = xalLeanTypeIdent(hd);
       const astrs = xalTypeToLeanArgs(targs, tpset, smap, dmap, null);
@@ -5416,8 +6259,11 @@ function xalTypeDecidableEqPWith(ty, tpset, smap, dmap, depth) {
     const hd = head(ty);
     const targs = tail(ty);
     const tlen = xalProperListLen(tail(ty));
+    const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       return xalTypeDecidableEqPWith(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)));
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+      return true;
     } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
       return (al_truthy(xalAllDecidableEqPWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllDecidableEqPWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
     } else if (((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n))))) {
@@ -5541,15 +6387,16 @@ function xalKindDecidableEqP(k, smap, dmap) {
 }
 
 /** Formats parameter types into arrow-separated segments for Lean `/-- Alien type: ... -/` doc comments. */
-function xalFmtDocParamsLoop(params, ptypes, smap, dmap, acc) {
+/** @param {XalSymList} params @param {readonly unknown[]} ptypes @param {XalStrList} acc @returns {XalStrList} */
+function xalFmtDocParamsLoop(params, ptypes, tpset, smap, dmap, acc) {
   if ((params === null)) {
     return reverse(acc);
   } else {
     const pn = xalLeanIdent(head(params));
-    const pt = (pairp(ptypes) ? head(ptypes) : null);
-    const ptStr = xalTypeToLeanTop(pt, smap, dmap);
+    const pt = al_list_head_or(ptypes, null);
+    const ptStr = xalTypeToLeanInner(pt, tpset, smap, dmap, true);
     const seg = ("(" + pn + " : " + ptStr + ") -> ");
-    return xalFmtDocParamsLoop(tail(params), (pairp(ptypes) ? tail(ptypes) : null), smap, dmap, cons(seg, acc));
+    return xalFmtDocParamsLoop(tail(params), (pairp(ptypes) ? tail(ptypes) : null), tpset, smap, dmap, cons(seg, acc));
   }
 }
 
@@ -5561,8 +6408,9 @@ function xalEmitDefunDoc(d, smap, dmap) {
     const params = al_at(d, 1n);
     const ptypes = al_at(d, 3n);
     const retTy = al_at(d, 4n);
-    const psegs = xalFmtDocParamsLoop(params, ptypes, smap, dmap, null);
-    const rstr = xalTypeToLeanTop(retTy, smap, dmap);
+    const tpset = al_at(d, 12n);
+    const psegs = xalFmtDocParamsLoop(params, ptypes, tpset, smap, dmap, null);
+    const rstr = xalTypeToLeanInner(retTy, tpset, smap, dmap, true);
     return ("/-- Alien type: " + bytesConcat(psegs) + rstr + " -/\n");
   }
 }
@@ -5589,12 +6437,13 @@ function xalFmtTparamAppLoop(tps, acc) {
 }
 
 /** Emits Lean `structure` field declarations (`field : LeanType`) for a typed `defstruct`. */
+/** @param {XalSymList} fields @param {readonly unknown[]} ftypes @param {XalStrList} acc @returns {string} */
 function xalStructFieldLines(fields, ftypes, tpset, smap, dmap, acc) {
   if ((fields === null)) {
     return bytesConcat(reverse(acc));
   } else {
     const fn = xalLeanIdent(head(fields));
-    const ft = (pairp(ftypes) ? head(ftypes) : null);
+    const ft = al_list_head_or(ftypes, null);
     const lt = xalTypeToLeanInner(ft, tpset, smap, dmap, true);
     const ln = ("  " + fn + " : " + lt + "\n");
     return xalStructFieldLines(tail(fields), (pairp(ftypes) ? tail(ftypes) : null), tpset, smap, dmap, cons(ln, acc));
@@ -5602,12 +6451,11 @@ function xalStructFieldLines(fields, ftypes, tpset, smap, dmap, acc) {
 }
 
 /** Encodes struct field names as Lean parameter variables for the `AVal` vector constructor. */
+/** @param {XalSymList} fields @param {XalStrList} acc @returns {XalStrList} */
 function xalStructMkElems(fields, acc) {
-  if ((fields === null)) {
-    return reverse(acc);
-  } else {
-    return xalStructMkElems(tail(fields), cons(xalLeanVar(head(fields)), acc));
-  }
+  return xalRevAppend(acc, xalListMap(((f) => {
+  return xalLeanVar(f);
+}), fields));
 }
 
 /** Emits `AVal` struct getter (`aVecRef`) and i64-range-guarded functional updater (`aVecSet`) definitions. */
@@ -5627,6 +6475,7 @@ function xalStructAccFns(sn, tag, fields, ftypes, gfn, idx, acc) {
 }
 
 /** Builds a list of `_` wildcard patterns matching the field arity of a struct type predicate. */
+/** @param {bigint} n @param {XalStrList} acc @returns {XalStrList} */
 function xalStructWilds(n, acc) {
   if ((n <= 0n)) {
     return acc;
@@ -5666,12 +6515,13 @@ function xalEmitStruct(srec, smap, dmap) {
 }
 
 /** Formats an ADT variant's fields as Lean `(field : Type)` inductive constructor parameters. */
+/** @param {XalSymList} fields @param {readonly unknown[]} ftypes @param {XalStrList} acc @returns {XalStrList} */
 function xalDataCtorParams(fields, ftypes, tpset, smap, dmap, acc) {
   if ((fields === null)) {
     return reverse(acc);
   } else {
     const fn = xalLeanIdent(head(fields));
-    const ft = (pairp(ftypes) ? head(ftypes) : null);
+    const ft = al_list_head_or(ftypes, null);
     const lt = xalTypeToLeanInner(ft, tpset, smap, dmap, true);
     const seg = ("(" + fn + " : " + lt + ")");
     return xalDataCtorParams(tail(fields), (pairp(ftypes) ? tail(ftypes) : null), tpset, smap, dmap, cons(seg, acc));
@@ -5736,42 +6586,38 @@ function xalEmitTypeDeclsLoop(tdecls, smap, dmap, acc) {
  * Non-zero divisor tracking inside vt (integer keys 0=nz-int, 1=nz-fx, disjoint from symbol keys)
  * Retrieves the map of symbols proven nonzero (either unbounded int or mod-2^61 fixnum) from the value-typing env.
  */
+/** @param {ReadonlyMap<unknown, unknown>} vt @param {boolean} isFx @returns {ReadonlyMap<unknown, unknown>} */
 function xalVtGetNzMap(vt, isFx) {
-  const m = vt.get((al_truthy(isFx) ? 1n : 0n));
-  if ((m === null)) {
-    return new Map();
-  } else {
-    return m;
-  }
+  return al_map_get_or(vt, (al_truthy(isFx) ? 1n : 0n), new Map());
 }
 
 /** Tests whether a variable symbol is statically known to be nonzero in the current branch. */
+/** @param {ReadonlyMap<unknown, unknown>} vt @param {unknown} sym_2 @param {boolean} isFx @returns {boolean} */
 function xalVtIsNzP(vt, sym_2, isFx) {
   return (symbolp(sym_2) && al_bool((xalVtGetNzMap(vt, isFx)).has(sym_2)));
 }
 
 /** Records that a variable symbol is proven nonzero under the current branch condition. */
+/** @param {ReadonlyMap<unknown, unknown>} vt @param {unknown} sym_2 @param {boolean} isFx @returns {ReadonlyMap<unknown, unknown>} */
 function xalVtMarkNz(vt, sym_2, isFx) {
   const k = (al_truthy(isFx) ? 1n : 0n);
   return mapPut(vt, k, mapPut(xalVtGetNzMap(vt, isFx), sym_2, true));
 }
 
 /** Retrieves the map of variables proven to lie inside the 61-bit signed fixnum range from `vt`. */
+/** @param {ReadonlyMap<unknown, unknown>} vt @returns {ReadonlyMap<unknown, unknown>} */
 function xalVtGetFixMap(vt) {
-  const m = vt.get(2n);
-  if ((m === null)) {
-    return new Map();
-  } else {
-    return m;
-  }
+  return al_map_get_or(vt, 2n, new Map());
 }
 
 /** Tests whether a variable is statically known to be a valid 61-bit fixnum. */
+/** @param {ReadonlyMap<unknown, unknown>} vt @param {unknown} sym_2 @returns {boolean} */
 function xalVtIsFixP(vt, sym_2) {
   return (symbolp(sym_2) && al_bool(xalVtGetFixMap(vt).has(sym_2)));
 }
 
 /** Records that a variable is proven to be within the 61-bit signed fixnum range. */
+/** @param {ReadonlyMap<unknown, unknown>} vt @param {unknown} sym_2 @returns {ReadonlyMap<unknown, unknown>} */
 function xalVtMarkFix(vt, sym_2) {
   return mapPut(vt, 2n, mapPut(xalVtGetFixMap(vt), sym_2, true));
 }
@@ -5813,13 +6659,9 @@ function xalI32MaxVal() {
 }
 
 /** Fetches a keyed sub-map from the `vt` refinement environment, defaulting to an empty map. */
+/** @param {ReadonlyMap<unknown, unknown>} vt @param {bigint} k @returns {ReadonlyMap<unknown, unknown>} */
 function xalVtGetMapK(vt, k) {
-  const m = vt.get(k);
-  if ((m === null)) {
-    return new Map();
-  } else {
-    return m;
-  }
+  return al_map_get_or(vt, k, new Map());
 }
 
 /** Fetches a keyed association list (e.g. `<`/`<=` length relations) from the `vt` refinement environment. */
@@ -8477,8 +9319,11 @@ function xalTypeAvalfreePWith(ty, tpset, smap, dmap, depth) {
     const hd = head(ty);
     const targs = tail(ty);
     const tlen = xalProperListLen(tail(ty));
+    const hs = xalUnbangTypeStr(head(ty));
     if ((al_equal(stringDowncase(String(hd)), "list") && (tlen === 1n))) {
       return xalTypeAvalfreePWith(head(targs), tpset, smap, dmap, al_wrap((depth - 1n)));
+    } else if ((((al_equal(hs, "vec") || al_equal(hs, "pvec")) && (tlen === 1n)) || ((al_equal(hs, "map") || al_equal(hs, "pair")) && (tlen === 2n)))) {
+      return null;
     } else if (((!(smap === null)) && smap.has(hd) && al_truthy(al_at(smap.get(hd), 3n)) && (tlen === xalProperListLen(al_at(smap.get(hd), 4n))))) {
       return (al_truthy(xalAllAvalfreePWith(al_at(smap.get(hd), 2n), al_at(smap.get(hd), 4n), smap, dmap, al_wrap((depth - 1n)))) ? xalAllAvalfreePWith(targs, tpset, smap, dmap, al_wrap((depth - 1n))) : null);
     } else if (((!(dmap === null)) && dmap.has(hd) && (tlen === xalProperListLen(al_at(dmap.get(hd), 2n))))) {
@@ -9637,6 +10482,15 @@ function xalHasDataParamP(pkinds) {
   }
 }
 
+/** Removes a list of shadowed type-parameter symbols from a struct/data declaration map. */
+function xalMapDelSyms(m, syms) {
+  if (((syms === null) || (m === null))) {
+    return m;
+  } else {
+    return xalMapDelSyms((m.has(head(syms)) ? mapDel(m, head(syms)) : m), tail(syms));
+  }
+}
+
 /** Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower. */
 function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
   const nm = al_at(d, 0n);
@@ -9648,12 +10502,14 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
   const reqs = al_at(d, 6n);
   const ens = al_at(d, 7n);
   const decs = al_at(d, 8n);
+  const fnTparams = al_at(d, 12n);
   const hasEns = al_bool((!(ens === null)));
   const hasContract = ((!(reqs === null)) ? true : (al_truthy(hasEns) ? hasEns : al_bool((!(decs === null)))));
   const failMsg = ("Lean verify error: cannot extract contract for " + String(nm));
-  const smap = xalTenvSmap(tenv);
-  const dmap = xalTenvDmap(tenv);
-  const retK = xalTypeKind(retTy, smap, dmap);
+  const smap = xalMapDelSyms(xalTenvSmap(tenv), fnTparams);
+  const dmap = xalMapDelSyms(xalTenvDmap(tenv), fnTparams);
+  const tenv1 = ((fnTparams === null) ? tenv : [smap, dmap, xalTenvVmap(tenv), xalTenvSop(tenv)]);
+  const retK = (((!(fnTparams === null)) && (!al_truthy(hasContract))) ? null : xalTypeKind(retTy, smap, dmap));
   if (((retK === null) || (body === null) || (al_truthy(isRec) && al_truthy(inMutual)))) {
     if (al_truthy(hasContract)) {
       return [null, failMsg, tsigs];
@@ -9681,7 +10537,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
         const allowBig = (pairp(retK) ? xalnTagP(retK, sym("struct")) : null);
         const vt0 = xalTypedBindVars(params, pkinds, new Map(), allowBig);
         const hasReqs = al_bool((!(reqs === null)));
-        const rrRes = (al_truthy(hasReqs) ? xalRecReqBinders(reqs, 0n, vt0, tsigs, tenv, null) : cons(true, null));
+        const rrRes = (al_truthy(hasReqs) ? xalRecReqBinders(reqs, 0n, vt0, tsigs, tenv1, null) : cons(true, null));
         if ((head(rrRes) === null)) {
           if (al_truthy(hasContract)) {
             return [null, failMsg, tsigs];
@@ -9691,7 +10547,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
         } else {
           const vt = xalVtAddNzFromPreds(reqs, vt0);
           const tsigsBody = mapPut(tsigs, nm, cons(retK, pkinds));
-          const bres = xalTypedProgn(body, vt, tsigsBody, tenv, retK);
+          const bres = xalTypedProgn(body, vt, tsigsBody, tenv1, retK);
           if (((bres === null) || (!(al_equal(head(bres), retK))))) {
             if (al_truthy(hasContract)) {
               return [null, failMsg, tsigs];
@@ -9699,7 +10555,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
               return [true, "", tsigs];
             }
           } else {
-            const measure = ((decs === null) ? "" : xalEmitTerminationBy(decs, vt, tsigsBody, tenv));
+            const measure = ((decs === null) ? "" : xalEmitTerminationBy(decs, vt, tsigsBody, tenv1));
             const termStr = (al_truthy(isRec) ? measure : "");
             if ((measure === null)) {
               if (al_truthy(hasContract)) {
@@ -9714,7 +10570,7 @@ function xalTryEmitTypedDefun(d, tsigs, tenv, cg, nf, isRec, inMutual) {
               const rstr = xalKindLeanType(retK);
               const emitBody = tail(bres);
               const tdef = ((al_len(allPstr) === 0n) ? ("def " + lname + "_typed : " + rstr + " :=\n  " + emitBody + termStr + "\n\n") : ("def " + lname + "_typed " + allPstr + " : " + rstr + " :=\n  " + emitBody + termStr + "\n\n"));
-              const specThm = xalTryEmitSpecTheorem(lname, nm, params, pkinds, reqs, ens, retK, vt0, tsigsBody, tenv, cg, nf, isRec, hasReqs);
+              const specThm = xalTryEmitSpecTheorem(lname, nm, params, pkinds, reqs, ens, retK, vt0, tsigsBody, tenv1, cg, nf, isRec, hasReqs);
               if ((al_truthy(hasEns) && (al_len(specThm) === 0n))) {
                 return [null, failMsg, tsigs];
               } else {
@@ -9882,8 +10738,24 @@ function xalLawIsIntP(vars, lhs, rhs) {
   return (al_truthy(xalPureIntExprP(lhs, vars)) ? xalPureIntExprP(rhs, vars) : null);
 }
 
+/** Collects transitive non-fuel user-defined function names called by a law so Lean's `simp` can unfold them safely. */
+function xalLawCalleesBfs(work, cg, nf, seen, acc) {
+  if ((work === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(work);
+    const rem = tail(work);
+    if ((seen.has(fn) || nf.has(fn))) {
+      return xalLawCalleesBfs(rem, cg, nf, seen, acc);
+    } else {
+      const next = cg.get(fn);
+      return xalLawCalleesBfs(xalRevAppend(next, rem), cg, nf, mapPut(seen, fn, true), cons(xalLeanIdent(fn), acc));
+    }
+  }
+}
+
 /** Emits a `theorem law_<name>` equality proof (with `#print axioms`) over either unboxed `Int` or `AVal` parameters. */
-function xalEmitLaw(form, nf, tenv) {
+function xalEmitLaw(form, nf, defMap, cg, tenv) {
   const lname = xalLeanIdent(nth(1n, form));
   const vars = nth(2n, form);
   const lhs = nth(3n, form);
@@ -9898,16 +10770,22 @@ function xalEmitLaw(form, nf, tenv) {
     const pstr = xalFmtParamsLoop(vars, "AVal", null);
     const lstr = xalEmitExpr(lhs, nf, null, tenv, vars);
     const rstr = xalEmitExpr(rhs, nf, null, tenv, vars);
-    return ("theorem law_" + lname + " " + pstr + " :\n" + "    " + lstr + " = " + rstr + " := by\n" + "  simp\n" + "#print axioms law_" + lname + "\n\n");
+    const direct = xalCollectCallsLoop([lhs, rhs], defMap, null);
+    const unfolds = ((direct === null) ? null : xalLawCalleesBfs(direct, cg, nf, new Map(), null));
+    if ((unfolds === null)) {
+      return ("theorem law_" + lname + " " + pstr + " :\n" + "    " + lstr + " = " + rstr + " := by\n" + "  simp\n" + "#print axioms law_" + lname + "\n\n");
+    } else {
+      return ("set_option linter.unusedSimpArgs false in\n" + "theorem law_" + lname + " " + pstr + " :\n" + "    " + lstr + " = " + rstr + " := by\n" + "  simp [" + xalJoin(unfolds, ", ") + "]\n" + "#print axioms law_" + lname + "\n\n");
+    }
   }
 }
 
 /** Emits Lean theorem blocks for all collected `law`, `bidi-law`, and `verify-theorem` declarations. */
-function xalEmitLawsLoop(laws, nf, tenv, acc) {
+function xalEmitLawsLoop(laws, nf, defMap, cg, tenv, acc) {
   if ((laws === null)) {
     return bytesConcat(reverse(acc));
   } else {
-    return xalEmitLawsLoop(tail(laws), nf, tenv, cons(xalEmitLaw(head(laws), nf, tenv), acc));
+    return xalEmitLawsLoop(tail(laws), nf, defMap, cg, tenv, cons(xalEmitLaw(head(laws), nf, defMap, cg, tenv), acc));
   }
 }
 
@@ -10160,7 +11038,7 @@ function xalCollectMatchStkLoop(forms, tmap, acc) {
         const acc1 = xalRevAppend(al_at(drec, 6n), xalRevAppend(al_at(drec, 7n), xalRevAppend(al_at(drec, 8n), xalRevAppend(al_at(drec, 2n), acc))));
         return xalCollectMatchStkLoop(tail(forms), tmap, acc1);
       }
-    } else if (((!(xalParseDefstructFormWith(f, tmap) === null)) || (!(xalParseDataForm(f) === null)) || (pairp(f) && al_truthy(xalnTagP(f, sym("export")))))) {
+    } else if (((!(xalParseDefstructFormWith(f, tmap) === null)) || (!(xalParseDataForm(f) === null)) || (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
       return xalCollectMatchStkLoop(tail(forms), tmap, acc);
     } else if ((pairp(f) && (al_truthy(xalnTagP(f, sym("law"))) || al_truthy(xalnTagP(f, sym("bidi-law"))) || al_truthy(xalnTagP(f, sym("verify-theorem")))) && (xalProperListLen(f) >= 5n) && symbolp(head(tail(f))))) {
       return xalCollectMatchStkLoop(tail(forms), tmap, cons(nth(3n, f), cons(nth(4n, f), acc)));
@@ -10281,7 +11159,7 @@ function xalCheckDefunsCollisions(defuns, seenTop, seenSibs) {
     const nm = al_at(d, 0n);
     const lname = xalLeanIdent(nm);
     const params = al_at(d, 1n);
-    return xalLetOkOr(xalFailVec3, (pr((al_truthy(member(true, params)) ? cons(null, ("Lean verify error: parameter shadows t in " + String(nm))) : xalCheckUniqueSanitizedSyms(params, new Map(), ("defun " + String(nm) + " parameter")))))(top1(xalRegTopName(lname, ("defun " + String(nm)), seenTop, seenSibs)), sib1((al_truthy(xalDefunPureIntP(d)) ? xalRegSiblingName((lname + "_int"), ("unboxed " + String(nm) + "_int"), top1, seenSibs) : cons(true, seenSibs))), sib2((((!(al_at(d, 4n) === null)) || (!(al_at(d, 6n) === null)) || (!(al_at(d, 7n) === null)) || (!(al_at(d, 8n) === null))) ? xalRegSiblingName((lname + "_typed"), ("typed " + String(nm) + "_typed"), top1, sib1) : cons(true, sib1))), r3(((!(al_at(d, 7n) === null)) ? xalRegSiblingName((lname + "_spec"), ("spec theorem " + String(nm) + "_spec"), top1, sib2) : cons(true, sib2)))), xalCheckDefunsCollisions(tail(defuns), top1, r3));
+    return xalLetOkOr(xalFailVec3, (pr((al_truthy(member(true, params)) ? cons(null, ("Lean verify error: parameter shadows t in " + String(nm))) : xalCheckUniqueSanitizedSyms(params, new Map(), ("defun " + String(nm) + " parameter")))))(top1(xalRegTopName(lname, ("defun " + String(nm)), seenTop, seenSibs)), sib1((al_truthy(xalDefunPureIntP(d)) ? xalRegSiblingName((lname + "_int"), ("unboxed " + String(nm) + "_int"), top1, seenSibs) : cons(true, seenSibs))), sib2(((((al_at(d, 12n) === null) || (!(al_at(d, 6n) === null)) || (!(al_at(d, 7n) === null)) || (!(al_at(d, 8n) === null))) && ((!(al_at(d, 4n) === null)) || (!(al_at(d, 6n) === null)) || (!(al_at(d, 7n) === null)) || (!(al_at(d, 8n) === null)))) ? xalRegSiblingName((lname + "_typed"), ("typed " + String(nm) + "_typed"), top1, sib1) : cons(true, sib1))), r3(((!(al_at(d, 7n) === null)) ? xalRegSiblingName((lname + "_spec"), ("spec theorem " + String(nm) + "_spec"), top1, sib2) : cons(true, sib2)))), xalCheckDefunsCollisions(tail(defuns), top1, r3));
   }
 }
 
@@ -10538,12 +11416,13 @@ function xalCheckDiv0Forms(forms, tmap) {
  * Soundness audit for i64-vec-make / i64-vec-ref / i64-vec-set across BOTH typed & untyped defs
  * Seeds `vt` with known parameter types and 61-bit fixnum facts for the standalone typed-vector safety audit.
  */
+/** @param {XalSymList} params @param {readonly unknown[]} ptypes @param {ReadonlyMap<unknown, unknown>} vt @param {boolean} allowBig @returns {ReadonlyMap<unknown, unknown>} */
 function xalBindI64ParamsOnly(params, ptypes, vt, smap, dmap, allowBig) {
   if ((params === null)) {
     return vt;
   } else {
     const p = head(params);
-    const pt = (pairp(ptypes) ? head(ptypes) : null);
+    const pt = al_list_head_or(ptypes, null);
     const k = ((pt === null) ? null : xalTypeKind(pt, smap, dmap));
     const vt0 = ((k === null) ? vt : mapPut(vt, p, k));
     const vt1 = ((al_eq(k, sym("int")) && (allowBig === null)) ? xalVtMarkFix(vt0, p) : vt0);
@@ -10828,9 +11707,12 @@ function xalCheckI64vecDefuns(defuns, smap, dmap, vmap) {
       const params = al_at(d, 1n);
       const ptypes = al_at(d, 3n);
       const retTy = al_at(d, 4n);
-      const retK = xalTypeKind(retTy, smap, dmap);
+      const fnTparams = al_at(d, 12n);
+      const smap1 = xalMapDelSyms(smap, fnTparams);
+      const dmap1 = xalMapDelSyms(dmap, fnTparams);
+      const retK = xalTypeKind(retTy, smap1, dmap1);
       const allowBig = (pairp(retK) ? xalnTagP(retK, sym("struct")) : null);
-      const vt0 = xalBindI64ParamsOnly(params, ptypes, new Map(), smap, dmap, allowBig);
+      const vt0 = xalBindI64ParamsOnly(params, ptypes, new Map(), smap1, dmap1, allowBig);
       return xalLetOk((vt(xalCheckI64vecReqs(reqs, vt0, nm, vmap)))(rb(xalCheckI64vecList(body, vt, nm, vmap)), re(xalCheckI64vecList(ens, vt, nm, vmap)), rd(xalCheckI64vecList(decs, vt, nm, vmap))), xalCheckI64vecDefuns(tail(defuns), smap, dmap, vmap));
     }
   }
@@ -10869,7 +11751,7 @@ function xalCheckI64vecTopNondefuns(forms, tmap, vmap) {
     return cons(true, null);
   } else {
     const f = head(forms);
-    if (((!(xalParseDefunFormWith(f, tmap) === null)) || (!(xalParseDefstructFormWith(f, tmap) === null)) || (!(xalParseDataForm(f) === null)) || (pairp(f) && al_truthy(xalnTagP(f, sym("export")))))) {
+    if (((!(xalParseDefunFormWith(f, tmap) === null)) || (!(xalParseDefstructFormWith(f, tmap) === null)) || (!(xalParseDataForm(f) === null)) || (pairp(f) && (al_truthy(xalnTagP(f, sym("export"))) || al_truthy(xalnTagP(f, sym("type"))))))) {
       return xalCheckI64vecTopNondefuns(tail(forms), tmap, vmap);
     } else if ((pairp(f) && (al_truthy(xalnTagP(f, sym("law"))) || al_truthy(xalnTagP(f, sym("bidi-law"))) || al_truthy(xalnTagP(f, sym("verify-theorem")))) && (xalProperListLen(f) >= 5n) && symbolp(head(tail(f))))) {
       return xalLetOk((r(xalCheckI64vecList([nth(3n, f), nth(4n, f)], new Map(), ("law " + String(head(tail(f)))), vmap)))(), xalCheckI64vecTopNondefuns(tail(forms), tmap, vmap));
@@ -11005,7 +11887,7 @@ function xalModMergeMaps(dst, srcKeys, src) {
   }
 }
 
-/** Pre-scans a module body for `struct`/`defstruct`/`data` declarations to map local type names to generic arity. */
+/** Pre-scans a module body for `struct`/`defstruct`/`data`/`type` declarations to map local type names to generic arity. */
 function xalModCollectBodyTnames(body, tmap) {
   if ((body === null)) {
     return tmap;
@@ -11013,7 +11895,7 @@ function xalModCollectBodyTnames(body, tmap) {
     const f = head(body);
     if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && (xalProperListLen(f) >= 2n))) {
       const hn = stringDowncase(String(head(f)));
-      if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
+      if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "type"))) {
         const hdr = xalParseTypeHeader(head(tail(f)));
         if ((!(hdr === null))) {
           return xalModCollectBodyTnames(tail(body), mapPut(tmap, head(hdr), xalProperListLen(tail(hdr))));
@@ -11106,11 +11988,23 @@ function xalModScanBody(body, mname, bodyTmap, exps, defmap, typmap, adtset, imp
         } else {
           return xalLetOk((er(xalModAddExportsLoop(tail(f), mname, exps)))(), xalModScanBody(tail(body), mname, bodyTmap, er, defmap, typmap, adtset, imps));
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local") || al_equal(hn, "defvar"))) {
+      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
+        if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
+          return cons(null, ("Module error: malformed " + hn + " in module " + mname));
+        } else {
+          return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(nr(xalModCheckNoSlashSym(head(hr), (hn + " in module " + mname)))), xalModScanBody(tail(body), mname, bodyTmap, exps, mapPut(defmap, nr, true), typmap, adtset, imps));
+        }
+      } else if (al_equal(hn, "defvar")) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
           return cons(null, ("Module error: malformed " + hn + " in module " + mname));
         } else {
           return xalLetOk((nr(xalModCheckNoSlashSym(head(tail(f)), (hn + " in module " + mname))))(), xalModScanBody(tail(body), mname, bodyTmap, exps, mapPut(defmap, nr, true), typmap, adtset, imps));
+        }
+      } else if (al_equal(hn, "type")) {
+        if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) === 3n)))) {
+          return cons(null, ("Type error: malformed type alias in module " + mname));
+        } else {
+          return xalLetOk(hr(xalParseTypeAliasHeaderChecked(head(tail(f))))(aname(xalModCheckNoSlashSym(head(hr), ("type alias in module " + mname)))), xalModScanBody(tail(body), mname, bodyTmap, exps, mapPut(defmap, aname, true), mapPut(typmap, aname, xalProperListLen(tail(hr))), adtset, imps));
         }
       } else if ((al_equal(hn, "law") || al_equal(hn, "bidi-law") || al_equal(hn, "verify-theorem"))) {
         if ((al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 5n))) {
@@ -11178,7 +12072,7 @@ function xalModVerifyExports(exps, defmap, mname, acc) {
 }
 
 /** Module record in modmap: (vec expmap defmap typmap adtset imps) */
-function xalModCollectLoop(forms, modmap, modOrder, topdefs, toptypes, topadt) {
+function xalModCollectLoop(forms, topSymTmap, modmap, modOrder, topdefs, toptypes, topadt) {
   if ((forms === null)) {
     return cons(true, [modmap, reverse(modOrder), topdefs, toptypes, topadt]);
   } else {
@@ -11196,7 +12090,7 @@ function xalModCollectLoop(forms, modmap, modOrder, topdefs, toptypes, topadt) {
             return cons(null, ("Module error: duplicate module " + mname));
           } else {
             const body = tail(tail(f));
-            const bodyTmap = xalModCollectBodyTnames(body, new Map());
+            const bodyTmap = xalModCollectBodyTnames(body, topSymTmap);
             return xalLetOk((sc(xalModScanBody(body, mname, bodyTmap, null, new Map(), new Map(), new Map(), null)))(), (() => {
   const exps = al_at(sc, 0n);
   const defmap = al_at(sc, 1n);
@@ -11205,44 +12099,56 @@ function xalModCollectLoop(forms, modmap, modOrder, topdefs, toptypes, topadt) {
   const imps = al_at(sc, 4n);
   return xalLetOk((vr(xalModVerifyExports(exps, defmap, mname, new Map())))(), (() => {
   const mrec = [vr, defmap, typmap, adtset, imps];
-  return xalModCollectLoop(tail(forms), mapPut(modmap, mname, mrec), cons(mname, modOrder), topdefs, toptypes, topadt);
+  return xalModCollectLoop(tail(forms), topSymTmap, mapPut(modmap, mname, mrec), cons(mname, modOrder), topdefs, toptypes, topadt);
 })());
 })());
           }
         }
-      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local") || al_equal(hn, "defvar"))) {
+      } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
         if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
-          return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+          return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
         } else {
-          return xalLetOk((nr(xalModCheckNoSlashSym(head(tail(f)), hn)))(), xalModCollectLoop(tail(forms), modmap, modOrder, mapPut(topdefs, nr, true), toptypes, topadt));
+          return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(nr(xalModCheckNoSlashSym(head(hr), hn))), xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, mapPut(topdefs, nr, true), toptypes, topadt));
+        }
+      } else if (al_equal(hn, "defvar")) {
+        if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) >= 2n)))) {
+          return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
+        } else {
+          return xalLetOk((nr(xalModCheckNoSlashSym(head(tail(f)), hn)))(), xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, mapPut(topdefs, nr, true), toptypes, topadt));
+        }
+      } else if (al_equal(hn, "type")) {
+        if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) === 3n)))) {
+          return cons(null, "Type error: malformed type alias");
+        } else {
+          return xalLetOk(hr(xalParseTypeAliasHeaderChecked(head(tail(f))))(aname(xalModCheckNoSlashSym(head(hr), "type alias"))), xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, mapPut(toptypes, aname, xalProperListLen(tail(hr))), topadt));
         }
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         if ((!(al_truthy(xalProperListP(f)) && pairp(tail(f))))) {
-          return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+          return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
         } else {
           const hdr = xalParseTypeHeader(head(tail(f)));
           if ((hdr === null)) {
-            return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+            return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
           } else {
-            return xalLetOk((sr(xalModCheckNoSlashSym(head(hdr), "struct")))(), xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, mapPut(toptypes, sr, xalProperListLen(tail(hdr))), topadt));
+            return xalLetOk((sr(xalModCheckNoSlashSym(head(hdr), "struct")))(), xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, mapPut(toptypes, sr, xalProperListLen(tail(hdr))), topadt));
           }
         }
       } else if (al_equal(hn, "data")) {
         if ((!(al_truthy(xalProperListP(f)) && pairp(tail(f))))) {
-          return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+          return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
         } else {
           const hdr = xalParseTypeHeader(head(tail(f)));
           if ((hdr === null)) {
-            return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+            return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
           } else {
-            return xalLetOk((tr(xalModCheckNoSlashSym(head(hdr), "data")))(vr(xalModAddDataVars(tr, tail(tail(f)), topdefs, topadt, ""))), xalModCollectLoop(tail(forms), modmap, modOrder, head(vr), mapPut(toptypes, tr, xalProperListLen(tail(hdr))), tail(vr)));
+            return xalLetOk((tr(xalModCheckNoSlashSym(head(hdr), "data")))(vr(xalModAddDataVars(tr, tail(tail(f)), topdefs, topadt, ""))), xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, head(vr), mapPut(toptypes, tr, xalProperListLen(tail(hdr))), tail(vr)));
           }
         }
       } else {
-        return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+        return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
       }
     } else {
-      return xalModCollectLoop(tail(forms), modmap, modOrder, topdefs, toptypes, topadt);
+      return xalModCollectLoop(tail(forms), topSymTmap, modmap, modOrder, topdefs, toptypes, topadt);
     }
   }
 }
@@ -11415,7 +12321,7 @@ function xalModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap
 }
 
 /**
- * env = (vec curmod defmap typmap adtset unqual aliases modmap)
+ * env = (vec curmod defmap typmap adtset unqual aliases modmap tpset toptypes)
  * Returns the generic arity of an exported type in a target module, or nil if absent or unexported.
  */
 function xalModTypeArityInMod(tmod, nm, modmap) {
@@ -11546,12 +12452,15 @@ function xalModCollectTypsUnqual(ks, unqual, modmap, acc) {
   }
 }
 
-/** Combines current-module types and unqualified imported types into a unified type-arity map. */
+/** Combines top-level types, current-module types, and unqualified imported types into a unified type-arity map. */
 function xalModAllTypesEnv(env) {
   const typmap = al_at(env, 2n);
   const unqual = al_at(env, 4n);
   const modmap = al_at(env, 6n);
-  return xalModCollectTypsUnqual(((unqual === null) ? null : mapKeys(unqual)), unqual, modmap, ((typmap === null) ? new Map() : typmap));
+  const toptypes = al_at(env, 8n);
+  const base0 = ((toptypes === null) ? new Map() : toptypes);
+  const base1 = ((typmap === null) ? base0 : xalModMergeMaps(base0, mapKeys(typmap), typmap));
+  return xalModCollectTypsUnqual(((unqual === null) ? null : mapKeys(unqual)), unqual, modmap, base1);
 }
 
 /** Converts a string-keyed type-arity map into a symbol-keyed map for `xal-defstruct-raw-fields-with`. */
@@ -11564,7 +12473,7 @@ function xalModToSymTmap(keys, m, acc) {
   }
 }
 
-/** Resolves the generic arity of a local, unqualified-imported, or alias-qualified type symbol. */
+/** Resolves the generic arity of a local, unqualified-imported, top-level, or alias-qualified type symbol. */
 function xalModTypeAritySym(t0, env) {
   if (((!symbolp(t0)) || (t0 === null) || al_eq(t0, true))) {
     return null;
@@ -11588,12 +12497,18 @@ function xalModTypeAritySym(t0, env) {
         return null;
       }
     } else {
+      const tpset = al_at(env, 7n);
       const typmap = al_at(env, 2n);
       const unqual = al_at(env, 4n);
-      if (((!(typmap === null)) && typmap.has(nm))) {
+      const toptypes = al_at(env, 8n);
+      if (((!(tpset === null)) && tpset.has(nm))) {
+        return 0n;
+      } else if (((!(typmap === null)) && typmap.has(nm))) {
         return typmap.get(nm);
       } else if (((!(unqual === null)) && unqual.has(nm))) {
         return xalModTypeArityInMod(head(unqual.get(nm)), nm, modmap);
+      } else if (((!(toptypes === null)) && toptypes.has(nm))) {
+        return toptypes.get(nm);
       } else {
         return null;
       }
@@ -11601,44 +12516,60 @@ function xalModTypeAritySym(t0, env) {
   }
 }
 
-/** Validates a list of type expressions against the module flattener's visibility environment. */
-function xalModTypeExprListP(xs, env) {
+/** Validates a list of type arguments against the module flattener's visibility environment. */
+function xalModTypeExprListP(xs, env, allowBang) {
   if ((xs === null)) {
     return true;
-  } else if ((pairp(xs) && al_truthy(xalModTypeExprP(head(xs), env)))) {
-    return xalModTypeExprListP(tail(xs), env);
+  } else if ((pairp(xs) && al_truthy(xalModTypeExprPWith(head(xs), env, allowBang, true)))) {
+    return xalModTypeExprListP(tail(xs), env, allowBang);
   } else {
     return null;
   }
 }
 
-/** Recognizes built-in and module-visible user type expressions so return refinements are split accurately. */
-function xalModTypeExprP(expr, env) {
-  if (symbolp(expr)) {
-    const ar = xalModTypeAritySym(expr, env);
-    return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(ar === null))) && al_bool((ar === 0n))));
+/** Recognizes built-in and module-visible user type expressions while enforcing `!` and type-arg placement rules. */
+function xalModTypeExprPWith(expr, env, allowBang, inArg) {
+  if ((expr === null)) {
+    return al_bool((inArg === null));
+  } else if (symbolp(expr)) {
+    if ((al_eq(expr, true) || al_eq(expr, sym("_")))) {
+      return al_bool((inArg === null));
+    } else if (al_truthy(xalSymBangP(expr))) {
+      return (al_truthy(allowBang) ? xalKnownTypeSymP(expr) : null);
+    } else {
+      const ar = xalModTypeAritySym(expr, env);
+      return al_or(xalKnownTypeSymP(expr), () => (al_bool((!(ar === null))) && al_bool((ar === 0n))));
+    }
   } else if ((pairp(expr) && al_truthy(xalProperListP(expr)) && symbolp(head(expr)) && (!(head(expr) === null)) && (!(al_truthy(xalnTagP(expr, true)))))) {
     const hd = head(expr);
     const args = tail(expr);
+    const hasBang = xalSymBangP(hd);
     const s = xalUnbangTypeStr(hd);
     const n = xalProperListLen(args);
-    if ((al_equal(s, "list") || al_equal(s, "vec"))) {
-      return ((n === 1n) ? xalModTypeExprP(head(args), env) : null);
+    if (al_truthy(hasBang)) {
+      return (al_truthy(allowBang) ? (al_equal(s, "vec") ? ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : null) : (al_equal(s, "map") ? ((n === 2n) ? xalModTypeExprListP(args, env, null) : null) : null)) : null);
+    } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
+      return ((n === 1n) ? xalModTypeExprPWith(head(args), env, null, true) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
-      return ((n === 2n) ? xalModTypeExprListP(args, env) : null);
+      return ((n === 2n) ? xalModTypeExprListP(args, env, null) : null);
     } else if (al_equal(s, "values")) {
-      return xalModTypeExprListP(args, env);
+      return ((n >= 1n) ? xalModTypeExprListP(args, env, null) : null);
     } else if (al_equal(s, "struct")) {
-      return ((n === 1n) ? xalModTypeExprP(head(args), env) : null);
-    } else if (al_equal(s, "fn")) {
-      return ((n === 2n) ? (al_truthy(xalProperListP(head(args))) ? (al_truthy(xalModTypeExprListP(head(args), env)) ? xalModTypeExprP(head(tail(args)), env) : null) : null) : null);
+      return ((n === 1n) ? (symbolp(head(args)) ? ((!(head(args) === null)) ? ((!(al_eq(head(args), true))) ? xalModTypeExprPWith(head(args), env, null, true) : null) : null) : null) : null);
+    } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
+      return ((n === 2n) ? (al_truthy(xalProperListP(head(args))) ? (al_truthy(xalModTypeExprListP(head(args), env, null)) ? xalModTypeExprPWith(head(tail(args)), env, null, true) : null) : null) : null);
     } else {
       const ar = xalModTypeAritySym(hd, env);
-      return ((!(ar === null)) ? ((ar > 0n) ? ((n === ar) ? xalModTypeExprListP(args, env) : null) : null) : null);
+      return ((!(ar === null)) ? ((ar > 0n) ? ((n === ar) ? xalModTypeExprListP(args, env, null) : null) : null) : null);
     }
   } else {
     return null;
   }
+}
+
+/** Recognizes top-level built-in and module-visible user type expressions so return refinements split accurately. */
+function xalModTypeExprP(expr, env) {
+  return xalModTypeExprPWith(expr, env, true, null);
 }
 
 /** Alias delegating module-aware type-expression recognition to `xal-mod-type-expr-p`. */
@@ -11699,7 +12630,8 @@ function xalModRwTypeCont(res, tpset, env, kstk) {
 
 /** Rewrites all module-local and imported type names inside a type expression into qualified `mod/type` symbols. */
 function xalModRwType(texpr, tpset, env) {
-  return xalModRwTypeEval(texpr, tpset, env, null);
+  const effTp = ((tpset === null) ? al_at(env, 7n) : tpset);
+  return xalModRwTypeEval(texpr, effTp, env, null);
 }
 
 /** Tail-recursive match-pattern rewriter: returns (cons t (cons new-pat pvars)) or (cons nil err) */
@@ -12087,19 +13019,51 @@ function xalModRwExprsLoop(xs, lex, env, acc) {
   }
 }
 
+/** Decides whether a 2-element module return spec `(t0 p0)` is a return refinement `(ty pred)` vs a compound type. */
+function xalModRetIsRefinementP(rawret, env) {
+  const t0 = head(rawret);
+  const p0 = head(tail(rawret));
+  const tpset = al_at(env, 7n);
+  const resIsTp = (al_bool((!(tpset === null))) && al_bool(tpset.has("result")));
+  if ((al_eq(p0, sym("result")) && (!al_truthy(resIsTp)) && (!(al_truthy(xalModTypeExprPWith(p0, env, null, true)))))) {
+    return true;
+  } else if ((!pairp(p0))) {
+    return null;
+  } else if (symbolp(t0)) {
+    const ts = stringDowncase(String(t0));
+    const mres = ((!al_truthy(resIsTp)) ? xalRetMentionsResultP(p0) : null);
+    if ((al_equal(ts, "values") || al_equal(ts, "fn") || al_equal(ts, "function") || al_equal(ts, "struct"))) {
+      return null;
+    } else if ((al_equal(ts, "list") || al_equal(ts, "vec") || al_equal(ts, "pvec") || al_equal(ts, "!vec") || al_equal(ts, "map") || al_equal(ts, "!map") || al_equal(ts, "pair"))) {
+      return (al_truthy(mres) ? mres : xalRetPredHeadP(p0));
+    } else {
+      const ar = xalModTypeAritySym(t0, env);
+      if (((!(ar === null)) && (ar > 0n))) {
+        if (((ar === 1n) && (!al_truthy(mres)) && al_truthy(xalModTypeExprPWith(p0, env, null, true)))) {
+          return null;
+        } else if (al_truthy(mres)) {
+          return true;
+        } else {
+          return null;
+        }
+      } else {
+        return true;
+      }
+    }
+  } else {
+    return true;
+  }
+}
+
 /** Rewrites a function's return type and optional `(ty pred)` refinement predicate (with `result` in lexical scope). */
 function xalModRwRetSig(rawret, lex, env) {
-  if ((pairp(rawret) && al_truthy(xalProperListP(rawret)) && (xalProperListLen(rawret) === 2n))) {
+  if ((pairp(rawret) && al_truthy(xalProperListP(rawret)) && (xalProperListLen(rawret) === 2n) && al_truthy(xalModRetIsRefinementP(rawret, env)))) {
     const t0 = head(rawret);
     const p0 = head(tail(rawret));
-    if (((!(al_eq(p0, sym("result")))) && ((!pairp(p0)) || al_truthy(xalModTypeExprP(rawret, env))))) {
-      return xalModRwType(rawret, null, env);
-    } else {
-      return xalLetOk((tr(xalModRwType(t0, null, env)))(), (() => {
+    return xalLetOk((tr(xalModRwType(t0, null, env)))(), (() => {
   const elex = mapPut(((lex === null) ? new Map() : lex), "result", true);
   return xalLetOk((pr(xalModRwExpr(p0, elex, env)))(), cons(true, [tr, pr]));
 })());
-    }
   } else {
     return xalModRwType(rawret, null, env);
   }
@@ -12182,26 +13146,32 @@ function xalModRwTopHdr(hdr, curmod) {
   }
 }
 
-/** Qualifies a module `def`/`defun` name and rewrites its parameters, return signature, contracts, and body. */
+/** Qualifies a module `def`/`defun` name (preserving explicit type parameters) and rewrites its parameters, return signature, contracts, and body. */
 function xalModRwDefForm(f, env) {
   if (((!al_truthy(xalProperListP(f))) || (xalProperListLen(f) < 4n))) {
     return cons(true, f);
   } else {
-    const curmod = al_at(env, 0n);
-    const fnm = head(tail(f));
-    const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + "/" + stringDowncase(String(fnm)))));
-    return xalLetOk((pr(xalModRwParams(nth(2n, f), null, env)))(), (() => {
+    return xalLetOk(hr(xalParseDefunHeaderChecked(head(tail(f))))(), (() => {
+  const curmod = al_at(env, 0n);
+  const fnm = head(hr);
+  const tparams = tail(hr);
+  const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + "/" + stringDowncase(String(fnm)))));
+  const nhdr = ((tparams === null) ? nfnm : cons(nfnm, tparams));
+  const tpset = ((tparams === null) ? null : xalModStrListToMap(tparams, new Map()));
+  const env2 = ((tpset === null) ? env : [al_at(env, 0n), al_at(env, 1n), al_at(env, 2n), al_at(env, 3n), al_at(env, 4n), al_at(env, 5n), al_at(env, 6n), tpset, al_at(env, 8n)]);
+  return xalLetOk((pr(xalModRwParams(nth(2n, f), null, env2)))(), (() => {
   const nparams = head(pr);
   const lex0 = tail(pr);
   const sig = xalModSplitDefunSig(tail(tail(tail(f))));
   const hasret = al_at(sig, 0n);
-  return xalLetOk((rr((al_truthy(hasret) ? xalModRwRetSig(al_at(sig, 1n), lex0, env) : cons(true, null))))(), (() => {
+  return xalLetOk((rr((al_truthy(hasret) ? xalModRwRetSig(al_at(sig, 1n), lex0, env2) : cons(true, null))))(), (() => {
   const hascap = al_at(sig, 2n);
   const rawcap = al_at(sig, 3n);
-  return xalLetOk((br(xalModRwContractsBody(al_at(sig, 4n), lex0, env, null)))(), (() => {
+  return xalLetOk((br(xalModRwContractsBody(al_at(sig, 4n), lex0, env2, null)))(), (() => {
   const withcap = (al_truthy(hascap) ? cons(rawcap, br) : br);
   const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(rr, withcap)) : withcap);
-  return cons(true, cons(head(f), cons(nfnm, cons(nparams, nrest))));
+  return cons(true, cons(head(f), cons(nhdr, cons(nparams, nrest))));
+})());
 })());
 })());
 })());
@@ -12239,11 +13209,11 @@ function xalModRwTopList(forms, env, stk, acc) {
       if (al_equal(hn, "module")) {
         const mname = stringDowncase(String(head(tail(f))));
         const mrec = (al_at(env, 6n)).get(mname);
-        const menv = [mname, al_at(mrec, 1n), al_at(mrec, 2n), al_at(mrec, 3n), new Map(), new Map(), al_at(env, 6n)];
+        const menv = [mname, al_at(mrec, 1n), al_at(mrec, 2n), al_at(mrec, 3n), new Map(), new Map(), al_at(env, 6n), null, al_at(env, 8n)];
         return xalModRwTopList(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
       } else if (al_equal(hn, "import")) {
         return xalLetOk((ir(xalModProcessImport(f, curmod, al_at(env, 1n), al_at(env, 4n), al_at(env, 5n), al_at(env, 6n))))(), (() => {
-  const nenv = [curmod, al_at(env, 1n), al_at(env, 2n), al_at(env, 3n), head(ir), tail(ir), al_at(env, 6n)];
+  const nenv = [curmod, al_at(env, 1n), al_at(env, 2n), al_at(env, 3n), head(ir), tail(ir), al_at(env, 6n), null, al_at(env, 8n)];
   return xalModRwTopList(tail(forms), nenv, stk, acc);
 })());
       } else if (al_equal(hn, "export")) {
@@ -12251,6 +13221,16 @@ function xalModRwTopList(forms, env, stk, acc) {
           return xalModRwTopList(tail(forms), env, stk, cons(f, acc));
         } else {
           return xalModRwTopList(tail(forms), env, stk, acc);
+        }
+      } else if (al_equal(hn, "type")) {
+        if ((!(al_truthy(xalProperListP(f)) && (xalProperListLen(f) === 3n)))) {
+          return cons(null, "Type error: malformed type alias");
+        } else {
+          return xalLetOk(hr(xalParseTypeAliasHeaderChecked(head(tail(f))))(), (() => {
+  const tpset = xalModStrListToMap(tail(hr), new Map());
+  const nhdr = xalModRwTopHdr(head(tail(f)), curmod);
+  return xalLetOk((tr(xalModRwType(nth(2n, f), tpset, env)))(), xalModRwTopList(tail(forms), env, stk, cons([sym("type"), nhdr, tr], acc)));
+})());
         }
       } else if ((al_equal(hn, "def") || al_equal(hn, "def-") || al_equal(hn, "defun") || al_equal(hn, "defun-local"))) {
         return xalLetOk((dr(xalModRwDefForm(f, env)))(), xalModRwTopList(tail(forms), env, stk, cons(dr, acc)));
@@ -12298,8 +13278,9 @@ function xalExpandModules(forms) {
   if ((!al_truthy(xalModHasFormsP(forms)))) {
     return cons(true, forms);
   } else {
-    return xalLetOk((col(xalModCollectLoop(forms, new Map(), null, new Map(), new Map(), new Map())))(_cyc(xalModCheckCycles(al_at(col, 1n), al_at(col, 0n)))), (() => {
-  const env0 = [null, al_at(col, 2n), al_at(col, 3n), al_at(col, 4n), new Map(), new Map(), al_at(col, 0n)];
+    const topSymTmap = xalModCollectBodyTnames(forms, new Map());
+    return xalLetOk((col(xalModCollectLoop(forms, topSymTmap, new Map(), null, new Map(), new Map(), new Map())))(_cyc(xalModCheckCycles(al_at(col, 1n), al_at(col, 0n)))), (() => {
+  const env0 = [null, al_at(col, 2n), al_at(col, 3n), al_at(col, 4n), new Map(), new Map(), al_at(col, 0n), null, al_at(col, 3n)];
   return xalModRwTopList(forms, env0, null, null);
 })());
   }
@@ -12307,7 +13288,7 @@ function xalExpandModules(forms) {
 
 /** Rejects special forms and declarations from being used as thread-last (`->>`) pipeline steps. */
 function xalThreadBadHeadP(hn) {
-  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t"))))))))))))))))))))))))))))))))))))))))));
+  return (al_equal(hn, "quote") || (al_equal(hn, "__xa_vec_lit") || (al_equal(hn, "if") || (al_equal(hn, "cond") || (al_equal(hn, "case") || (al_equal(hn, "match") || (al_equal(hn, "recv-match") || (al_equal(hn, "let") || (al_equal(hn, "let*") || (al_equal(hn, "par-let") || (al_equal(hn, "mv-let") || (al_equal(hn, "bind") || (al_equal(hn, "lambda") || (al_equal(hn, "progn") || (al_equal(hn, "and") || (al_equal(hn, "or") || (al_equal(hn, "def") || (al_equal(hn, "defun") || (al_equal(hn, "def-") || (al_equal(hn, "defun-local") || (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || (al_equal(hn, "data") || (al_equal(hn, "type") || (al_equal(hn, "module") || (al_equal(hn, "import") || (al_equal(hn, "export") || (al_equal(hn, "setq") || (al_equal(hn, "defvar") || (al_equal(hn, "while") || (al_equal(hn, "with-arena") || (al_equal(hn, "catch-return") || (al_equal(hn, "return-val") || (al_equal(hn, "values") || (al_equal(hn, "future") || (al_equal(hn, "map") || (al_equal(hn, "->>") || (al_equal(hn, "quasiquote") || (al_equal(hn, "unquote") || (al_equal(hn, "unquote-splicing") || (al_equal(hn, "defmacro") || (al_equal(hn, "nil") || al_equal(hn, "t")))))))))))))))))))))))))))))))))))))))))));
 }
 
 /** Fast scan checking whether any form in the program mentions the `->>` threading macro. */
@@ -12669,7 +13650,7 @@ function xalThreadExpandTopLoop(forms, n, used, acc) {
     const f = head(forms);
     if ((pairp(f) && al_truthy(xalProperListP(f)) && symbolp(head(f)))) {
       const hn = stringDowncase(String(head(f)));
-      if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "export"))) {
+      if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data") || al_equal(hn, "type") || al_equal(hn, "export"))) {
         return xalThreadExpandTopLoop(tail(forms), n, used, cons(f, acc));
       } else if (((al_equal(hn, "def") || al_equal(hn, "defun") || al_equal(hn, "def-") || al_equal(hn, "defun-local")) && pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xalProperListP(nth(2n, f))))) {
         const [ok, ps2, n1, u1] = xalThreadExpandParams(nth(2n, f), n, used, null);
@@ -12852,7 +13833,7 @@ function xalTranslateEmit(modName, defuns, tdeclsOrd, laws, defMap, tenv) {
           return [null, tail(rq), 0n, 0n];
         } else {
           const sRecT = (al_at(mutTRes, 1n) + al_at(wrapTRes, 1n));
-          const sLaws = xalEmitLawsLoop(laws, nf, tenv, null);
+          const sLaws = xalEmitLawsLoop(laws, nf, defMap, cg, tenv, null);
           const out = bytesConcat([sPre, sTypes, sNonf, sMut, sWrap, sRecT, sLaws, "end ", modName, "\n"]);
           const dcnt = xalProperListLen(defuns);
           const lcnt = xalCountLines(out);
@@ -12939,27 +13920,28 @@ function xalStAllRejectedP(srcs) {
 }
 
 /** Verifies that every invalid-literal snippet (such as f64 floats) fails closed in `xal-parse-lisp`. */
+/** @param {XalStrList} srcs @returns {boolean} */
 function xalStAllParseFailP(srcs) {
-  if ((srcs === null)) {
-    return true;
-  } else if ((head(xalParseLisp(head(srcs))) === null)) {
-    return xalStAllParseFailP(tail(srcs));
-  } else {
-    return null;
-  }
+  return xalListAllP(((s) => {
+  return al_bool((head(xalParseLisp(s)) === null));
+}), srcs);
 }
 
 /** Self-test verifying rejection of impure ops, malformed bindings, builtin shadowing, arity errors, and f64 literals. */
 /** @caps !io */
 function xalStPurityReject() {
-  const badSrcs = ["(def bad-map (make-map) (map))", "(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))", "(def bad-key (m k) (get m k))", "(def bad-nested-key (v) (let ((k (map 'slot v))) (member k (list k))))", "(def bad-shadow (m k other) (if (symbolp k) (let ((k other)) (has m k)) nil))", "(def empty () nil) (def bad-ref () (if empty 1 2))", "(defvar g 42) (defun f (x) (+ x g))", "(defun bad (x) (progn (setq x 1) x))", "(defun bad-w (x) (while (> x 0) x))", "(defun bad-io (x) (print x))", "(defun bad-err (x) (print-err x))", "(defun bad-rf (p) (read-file p))", "(defun bad-wf (p s) (write-file p s))", "(defun bad-bwf (p s n) (bytes-write-file p s n))", "(defun bad-rl () (read-line))", "(defun bad-mm (p) (mmap-file p))", "(defun bad-sys () (sys-time-ns))", "(defun bad-exec () (sys-exec '(\"/bin/true\") \"\"))", "(defun bad-ux (p) (unix-listen p))", "(defun bad-sp (f a) (spawn f a))", "(defun bad-pm (f xs) (pmap f xs))", "(defun bad-snd (p m) (send p m))", "(defun bad-rcv () (recv))", "(defun bad-rt () (recv-timeout 10))", "(defun bad-mon (p) (monitor p))", "(defun bad-nd () (node-listen \"127.0.0.1\" 9000))", "(defun bad-jit () (xa-jit-sandbox-stats))", "(defun bad-elf (p b) (xa-write-elf-raw p b))", "(defun bad-try (f) (xa-try f))", "(defun bad-e () (error \"boom\"))", "(defun bad-rv () (return-val 1))", "(defun bad-cr () (catch-return 1))", "(defun bad-f64v () (f64-vec-axpy nil nil nil))", "(data A (Dup)) (data B (Dup (x i64)))", "(defstruct CycA (b CycB)) (defstruct CycB (a CycA))", "(defun bad-let1 () (let ((x 1 2)) x))", "(defun bad-let2 () (let (x . 1) 0))", "(defun bad-let3 () (let ((x 1 (setq y 2))) x))", "(defun bad-let4 () (let* ((1 2)) 0))", "(defun bad-fut () (future 1))", "(defun bad-frc (x) (force x))", "(defun bad-futp (x) (futurep x))", "(defun bad-pmv (f v) (pmap-vec f v))", "(defun bad-pfold (f c i v) (pfold f c i v))", "(def bad-bare-let () let)", "(def bad-bare-parlet () par-let)", "(def f ((x i64)) i64 (+ x 1))", "(def g ((x f64)) f64 x)", "(def if (a b c) !io a)", "(def bad-ar1 ((x int)) -> int (fx+ x 2 3))", "(def bad-ar2 () (/ 100 5 2))", "(def bad-ar3 () (< 1 2 3))", "(def bad-ar4 (x) (car x x))", "(def bad-ar5 () (-))", "(def bad-ar6 (x) (fx- x 1 2))", "(def bad-ar7 (x) (put x 1))", "(def bad-ar8 () (make-map 1))", "(def bad-case-vec ((v i64-vec) (k symbol)) -> i64 (case k (quote (i64-vec-ref v 999)) (else 0)))", "(def bad-let-veclit ((v i64-vec)) -> i64 (let ((__xa_vec_lit (i64-vec-ref v 999))) __xa_vec_lit))", "(def bad-match-vec ((v i64-vec) (k symbol)) -> i64 (match k (quote (i64-vec-ref v 999))))", "(def bad-cond-vec ((v i64-vec) (quote bool)) -> i64 (cond (quote (i64-vec-ref v 999)) (t 0)))", "(let ((__xa_vec_lit (i64-vec-ref (i64-vec-make 1 0) 999))) __xa_vec_lit)"];
+  const badSrcs = ["(def bad-map (make-map) (map))", "(def map-put (m k v) !io (print k)) (def bad-map () (map 'a 1))", "(def bad-key (m k) (get m k))", "(def bad-nested-key (v) (let ((k (map 'slot v))) (member k (list k))))", "(def bad-shadow (m k other) (if (symbolp k) (let ((k other)) (has m k)) nil))", "(def empty () nil) (def bad-ref () (if empty 1 2))", "(defvar g 42) (defun f (x) (+ x g))", "(defun bad (x) (progn (setq x 1) x))", "(defun bad-w (x) (while (> x 0) x))", "(defun bad-io (x) (print x))", "(defun bad-err (x) (print-err x))", "(defun bad-rf (p) (read-file p))", "(defun bad-wf (p s) (write-file p s))", "(defun bad-bwf (p s n) (bytes-write-file p s n))", "(defun bad-rl () (read-line))", "(defun bad-mm (p) (mmap-file p))", "(defun bad-sys () (sys-time-ns))", "(defun bad-exec () (sys-exec '(\"/bin/true\") \"\"))", "(defun bad-ux (p) (unix-listen p))", "(defun bad-sp (f a) (spawn f a))", "(defun bad-pm (f xs) (pmap f xs))", "(defun bad-snd (p m) (send p m))", "(defun bad-rcv () (recv))", "(defun bad-rt () (recv-timeout 10))", "(defun bad-mon (p) (monitor p))", "(defun bad-nd () (node-listen \"127.0.0.1\" 9000))", "(defun bad-jit () (xa-jit-sandbox-stats))", "(defun bad-elf (p b) (xa-write-elf-raw p b))", "(defun bad-try (f) (xa-try f))", "(defun bad-e () (error \"boom\"))", "(defun bad-rv () (return-val 1))", "(defun bad-cr () (catch-return 1))", "(defun bad-f64v () (f64-vec-axpy nil nil nil))", "(data A (Dup)) (data B (Dup (x i64)))", "(defstruct CycA (b CycB)) (defstruct CycB (a CycA))", "(defun bad-let1 () (let ((x 1 2)) x))", "(defun bad-let2 () (let (x . 1) 0))", "(defun bad-let3 () (let ((x 1 (setq y 2))) x))", "(defun bad-let4 () (let* ((1 2)) 0))", "(defun bad-fut () (future 1))", "(defun bad-frc (x) (force x))", "(defun bad-futp (x) (futurep x))", "(defun bad-pmv (f v) (pmap-vec f v))", "(defun bad-pfold (f c i v) (pfold f c i v))", "(def bad-bare-let () let)", "(def bad-bare-parlet () par-let)", "(def f ((x i64)) i64 (+ x 1))", "(def g ((x f64)) f64 x)", "(def if (a b c) !io a)", "(def bad-ar1 ((x int)) -> int (fx+ x 2 3))", "(def bad-ar2 () (/ 100 5 2))", "(def bad-ar3 () (< 1 2 3))", "(def bad-ar4 (x) (car x x))", "(def bad-ar5 () (-))", "(def bad-ar6 (x) (fx- x 1 2))", "(def bad-ar7 (x) (put x 1))", "(def bad-ar8 () (make-map 1))", "(def bad-case-vec ((v i64-vec) (k symbol)) -> i64 (case k (quote (i64-vec-ref v 999)) (else 0)))", "(def bad-let-veclit ((v i64-vec)) -> i64 (let ((__xa_vec_lit (i64-vec-ref v 999))) __xa_vec_lit))", "(def bad-match-vec ((v i64-vec) (k symbol)) -> i64 (match k (quote (i64-vec-ref v 999))))", "(def bad-cond-vec ((v i64-vec) (quote bool)) -> i64 (cond (quote (i64-vec-ref v 999)) (t 0)))", "(let ((__xa_vec_lit (i64-vec-ref (i64-vec-make 1 0) 999))) __xa_vec_lit)", "(def bad-mgo-key (m k d) (map-get-or m k d))", "(def bad-go-key (m k d) (get-or m k d))", "(def bad-mgo-ar (m) (map-get-or m 'a))", "(def bad-vgo-ar (v) (vec-get-or v 0))", "(def bad-lho-ar (xs) (list-head-or xs))", "(def bad-pgo (p) (pvec-get-or p 0 -1))", "(def bad-tpl (s) (try-parse-lisp s))", "(def bad-ty-vec ((v (vec i64 str))) v)", "(def bad-ty-map ((m (map i64))) m)", "(def bad-ty-pvec ((p (pvec i64 str))) p)", "(def bad-ty-uvec ((v (!vec i64 str))) v)", "(def bad-ty-umap ((m (!map i64))) m)", "(def bad-ty-ulist ((xs (!list i64))) xs)", "(struct BadS (v (vec i64 str)))", "(data BadD (C (m (map i64))))"];
   const allBadRej = xalStAllRejectedP(badSrcs);
-  const p3 = xalParseLisp("(def ok-var (a) (list (+ a 1 2) (- a) (fx- a 1) (* a a a) (append a a a) (+) (list))) (def empty () nil) (def ok () (empty)) (def shadow (empty) empty) (defun ok-quote (op) (or (eq op 'defvar) (eq op 'setq)))");
+  const p3 = xalParseLisp("(def ok-var (a) (list (+ a 1 2) (- a) (fx- a 1) (* a a a) (append a a a) (+) (list))) (def empty () nil) (def ok () (empty)) (def shadow (empty) empty) (defun ok-quote (op) (or (eq op 'defvar) (eq op 'setq))) (data (Opt a) (OEmpty) (OSome (v a))) (def unwrap-opt ((o (Opt a)) (d a)) -> a (match o ((OEmpty) d) ((OSome x) x))) (def ok-any ((x any) (v (vec any))) -> any x) (def ok-uniq ((v (!vec i64)) (m (!map str i64))) -> (!vec i64) v) (struct CBox (v (vec i64)) (m (map str i64)) (pv (pvec i64)) (pr (pair str i64)) (xs (list i64))) (def ok-ct ((v (!vec i64)) (m (!map str i64)) (pv (pvec i64)) (xs (list i64))) -> (pair str i64) (cons \"k\" (+ (map-get-or m \"a\" 0) (get-or m \"b\" 1) (vec-get-or v 0 2) (list-head-or xs 3))))");
   const r3 = (al_truthy(head(p3)) ? xalVerifyPurityLoop(tail(p3)) : cons(null, "parse"));
+  const t3 = ((al_truthy(head(p3)) && al_truthy(head(r3))) ? (() => {
+  const [ok, lc, _dc, _lc] = xalTranslateProgram(tail(p3), "ContainerParity");
+  return (al_truthy(ok) ? (al_truthy(xalStrContainsP(lc, "aMapGetOr")) ? (al_truthy(xalStrContainsP(lc, "aMapGetOrList_remove_ne")) ? (al_truthy(xalStrContainsP(lc, "aVecGetOr")) ? xalStrContainsP(lc, "aListHeadOr") : null) : null) : null) : null);
+})() : null);
   const flBad = ["(def bad-fl () 1.5)", "(def bad-fl () -0.0)", "(def bad-fl () '(a 1e5))", "(def bad-fl () (list 2E-3 +1.25 1.0e+22))"];
   const flOk = xalParseLisp("(def ok-fl () (list 'a.b 'e5 '1e '1. '.5 '1.2.3 '1/2 '0x1f 12 -7))");
   const flRej = xalStAllParseFailP(flBad);
-  const pass = (al_truthy(allBadRej) ? ((!(head(r3) === null)) ? (al_truthy(flRej) ? al_bool((!(head(flOk) === null))) : null) : null) : null);
+  const pass = (al_truthy(allBadRej) ? ((!(head(r3) === null)) ? ((!(t3 === null)) ? (al_truthy(flRej) ? al_bool((!(head(flOk) === null))) : null) : null) : null) : null);
   return xalStReport("purity-refuses-defvar-setq", pass, (al_truthy(pass) ? ("rejected " + String(al_len(badSrcs)) + " impure or unmodeled cases + float literals (fail closed); accepted quoted symbols") : "FAILED strict purity/validation check"));
 }
 
@@ -13875,17 +14857,12 @@ function xalStReaderFloatBad() {
 }
 
 /** Verifies `xal-parse-lisp` returns ASTs `equal` to the compiler's builtin `parse-lisp` on every corpus snippet. */
+/** @param {XalStrList} srcs @returns {boolean} */
 function xalStReaderAllAgreeP(srcs) {
-  if ((srcs === null)) {
-    return true;
-  } else {
-    const r = xalParseLisp(head(srcs));
-    if ((al_truthy(head(r)) && al_equal(tail(r), parseLisp(head(srcs))))) {
-      return xalStReaderAllAgreeP(tail(srcs));
-    } else {
-      return null;
-    }
-  }
+  return xalListAllP(((s) => {
+  const r = xalParseLisp(s);
+  return (al_truthy(head(r)) ? al_equal(tail(r), parseLisp(s)) : null);
+}), srcs);
 }
 
 /** Offline self-test verifying reader parity with `parse-lisp`, bar-escaped symbol extraction, and f64 literal rejection. */
@@ -14106,6 +15083,75 @@ function xalStR5Soundness() {
   return xalStReport("r5-soundness-regression", pass, (al_truthy(pass) ? "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity" : ("r1=" + (al_truthy(r1) ? "t" : "nil") + " r2=" + (al_truthy(r2) ? "t" : "nil") + " r3=" + (al_truthy(r3) ? "t" : "nil") + " r4=" + (al_truthy(r4) ? "t" : "nil"))));
 }
 
+/** Verifies that every negative test snippet parses and fails translation with an error containing `needle`. */
+function xalStAllRejectedWithP(srcs, needle) {
+  if ((srcs === null)) {
+    return true;
+  } else {
+    return xalLetOkNil(p(xalParseLisp(head(srcs)))(), (() => {
+  const [ok, msg, _dc, _lc] = xalTranslateProgram(p, "RejectTest");
+  if (((ok === null) && al_truthy(xalStrContainsP(msg, needle)))) {
+    return xalStAllRejectedWithP(tail(srcs), needle);
+  } else {
+    return null;
+  }
+})());
+  }
+}
+
+/** Prepares offline Wave 2 negative checks and a live Lean 4.36.0 kernel suite for polymorphic defs, type aliases, and fn types. */
+/** @caps !fs */
+function xalStPrepWave2(leanBin, tmpDir) {
+  const cycOk = xalStAllRejectedWithP(["(type A A) (def f ((x i64)) -> i64 x)", "(type A (list A)) (def f ((x i64)) -> i64 x)", "(type A B) (type B A) (def f ((x i64)) -> i64 x)", "(type (F a) (list (F a))) (def f ((x i64)) -> i64 x)", "(type (A x) (B x)) (type (B y) (list (A y))) (def f ((x i64)) -> i64 x)", "(type A (fn (A) i64)) (def f ((x i64)) -> i64 x)", "(module M (type A B) (type B A) (def f ((x i64)) -> i64 x))"], "Type error: cyclic type alias");
+  const dosOk = xalStAllRejectedWithP(["(type (D0 x) (pair x x)) (type (D1 x) (D0 (D0 x))) (type (D2 x) (D1 (D1 x))) (type (D3 x) (D2 (D2 x))) (type (D4 x) (D3 (D3 x))) (type (D5 x) (D4 (D4 x))) (def f ((x (D5 i64))) -> i64 0)"], "Type error: type alias expansion limit exceeded");
+  const terrOk = xalStAllRejectedWithP(["(type (Table v) (map str v)) (def f ((x Table)) -> i64 0)", "(type (Table v) (map str v)) (def f ((x (Table i64 str))) -> i64 0)", "(type (Table v) (map str v)) (def f ((x (Table))) -> i64 0)", "(type Score i64) (def f ((x (Score i64))) -> i64 0)", "(type Score i64) (def f ((x (Score))) -> i64 0)", "(type Score) (def f ((x i64)) -> i64 x)", "(type Score i64 str) (def f ((x i64)) -> i64 x)", "(type (Bad) i64) (def f ((x i64)) -> i64 x)", "(type (Bad a a) (pair a a)) (def f ((x i64)) -> i64 x)", "(type i64 str) (def f ((x i64)) -> i64 x)", "(type Foo i64) (type Foo str) (def f ((x i64)) -> i64 x)", "(type Foo i64) (struct Foo (x i64))", "(type Bad UnknownType) (def f ((x i64)) -> i64 x)", "(type BadNil nil) (def f ((x i64)) -> i64 x)", "(type BadT t) (def f ((x i64)) -> i64 x)", "(type BadWc _) (def f ((x i64)) -> i64 x)", "(def (bad) ((x i64)) -> i64 x)", "(def (bad a a) ((x a)) -> a x)", "(def (bad i64) ((x i64)) -> i64 x)", "(def (bad !a) ((x i64)) -> i64 x)", "(def (bad a/b) ((x i64)) -> i64 x)", "(def (bad 123) ((x i64)) -> i64 x)", "(def (bad a . b) ((x a)) -> a x)", "(module M (def (bad) ((x i64)) -> i64 x))"], "Type error:");
+  const leakOk = xalStAllRejectedP(["(def (id q) ((x q)) -> q x) (def leaked ((x q)) -> q x)", "(def (id q) ((x q)) -> q x) (def leaked-let ((x i64)) -> i64 (let (((y q) x)) y))", "(type (Table v) (map str v)) (def leaked-tp ((x v)) -> v x)", "(def bad-fn1 ((f (fn i64 i64))) -> i64 0)", "(def bad-fn2 ((f (fn (i64)))) -> i64 0)", "(module M (export f) (type Secret i64) (def f ((x Secret)) -> Secret x)) (import M :as m) (def leak ((x m/Secret)) -> i64 x)", "(def bad-nb1 ((v (!vec (!map str i64)))) -> i64 0)", "(def bad-nb2 ((v (vec (!vec i64)))) -> i64 0)", "(def bad-nb3 ((v (vec !vec))) -> i64 0)", "(def bad-nb4 ((v (map str !map))) -> i64 0)", "(def bad-nb5 ((v (!list i64))) -> i64 0)", "(def bad-arg-nil ((v (vec nil))) -> i64 0)", "(def bad-arg-t ((v (list t))) -> i64 0)", "(def bad-arg-wc ((v (pair i64 _))) -> i64 0)", "(def bad-fn-nil ((f (fn (nil) i64))) -> i64 0)", "(struct BadBang1 (v (!vec i64)))", "(struct BadBang2 (m (!map str i64)))", "(struct BadBang3 (v !vec))", "(type UV (!vec i64)) (struct BadBangAlias (v UV))", "(struct Foo (a i64)) (def (id Foo) ((x Foo)) -> Foo (ensures (= (Foo-a result) (Foo-a x))) x)", "(data Foo (MkFoo (a i64))) (def (id Foo) ((x Foo)) -> Foo (ensures (equal result x)) x)", "(data BadDataBang1 (Mk (v (!vec i64))))", "(data BadDataBang2 (Mk (v !vec)))", "(type UV (!vec i64)) (data BadDataBangAlias (Mk (v UV)))", "(def bad-ret1 () -> (list (Bogus)) nil)", "(def bad-ret2 () -> (vec (Bogus)) (vec))", "(def bad-ret3 () -> (vec (!vec i64)) (vec))", "(def bad-ret4 () -> (map (Bogus)) (map))", "(type UV (!vec i64)) (def bad-ret5 () -> (vec UV) (vec))", "(module M (def bad-ret-mod () -> (vec (Bogus)) (vec)))", "(struct (Box a) (v a)) (def bad-ret6 () -> (Box (Bogus)) (make-Box 1))", "(def bad-val0 () -> (values) 0)", "(def bad-st1 ((x (struct (list i64)))) -> i64 0)", "(module M (def bad-val0-m () -> (values) 0))", "(module M (def bad-st1-m ((x (struct (list i64)))) -> i64 0))", "(data (Opt a) (OEmpty) (OSome (v a))) (def (f b) ((x a)) -> b x)"]);
+  const src = ("(type TopScore i64)\n" + "(module TopRefMod\n" + "  (export WrapTop make-WrapTop WrapTop-v get-top)\n" + "  (struct WrapTop (v TopScore))\n" + "  (def get-top ((w WrapTop)) -> TopScore (WrapTop-v w)))\n" + "(module ResMod\n" + "  (export mod-res-tp)\n" + "  (def (mod-res-tp result) ((xs (list result))) -> (list result) xs))\n" + "(module M\n" + "  (export MScore MTable mswap mbump)\n" + "  (type MScore i64)\n" + "  (type (MTable v) (map str v))\n" + "  (def (mswap a b) ((p (pair a b))) -> (pair b a)\n" + "    (cons (cdr p) (car p)))\n" + "  (def mbump ((s MScore (> s 0))) -> (MScore (> result 1))\n" + "    (+ s 1)))\n" + "(module N\n" + "  (import M :as mm)\n" + "  (export use-m MBox make-MBox MBox-v)\n" + "  (struct MBox (v mm/MScore))\n" + "  (def use-m ((s mm/MScore (> s 0))) -> (mm/MScore (> result 1))\n" + "    (mm/mbump s)))\n" + "(import M)\n" + "(import N :only (use-m))\n" + "(import TopRefMod :as tr)\n" + "(import ResMod :as rm)\n" + "(type Score i64)\n" + "(type Env (map str i64))\n" + "(type (Table v) (map str v))\n" + "(type ScoreTable (Table Score))\n" + "(type (Pair2 x) (pair x x))\n" + "(type (Quad x) (Pair2 (Pair2 x)))\n" + "(type Thunk (fn () Score))\n" + "(type BinOp (fn (Score Score) Score))\n" + "(struct Player (name str) (score Score) (bag (Table Score)))\n" + "(struct SingleScore (val Score))\n" + "(struct Hook (run (fn () i64)) (prio Score))\n" + "(struct ShadowT (a i64))\n" + "(data Outcome (Win (pts Score)) (Lose (env Env)))\n" + "(data (WOpt a) (WNone) (WSome (v a)))\n" + "(type (WWrap x) (WOpt x))\n" + "(def (id a) ((x a)) -> a x)\n" + "(def (swap a b) ((p (pair a b))) -> (pair b a) (cons (cdr p) (car p)))\n" + "(def (id-let a) ((x a)) -> a (let (((tmp a) x)) tmp))\n" + "(def- (local-second a b) ((x a) (y b)) -> b y)\n" + "(defun (dup a) ((x a)) -> (pair a a) (cons x x))\n" + "(defun-local (snd-pair a b) ((p (pair a b))) -> b (cdr p))\n" + "(def (quad-id a) ((q (Quad a))) -> (Quad a) q)\n" + "(def (id-res-tp result) ((xs (list result))) -> (list result) xs)\n" + "(def (len-shadow ShadowT) ((xs (list ShadowT))) -> (i64 (>= result 0)) (length xs))\n" + "(def wrap-wopt ((w (WWrap a))) -> (WWrap (WOpt a)) (WSome w))\n" + "(def is-nonempty ((xs list)) -> bool (not (null xs)))\n" + "(def list-ref-pred ((xs list)) -> (list (is-nonempty result))\n" + "  (requires (not (null xs)))\n" + "  xs)\n" + "(def add-scores ((a Score (> a 0)) (b Score (> b 0))) -> (Score (> result 0))\n" + "  (let (((s Score) (+ a b))) s))\n" + "(def outcome-pts ((o Outcome)) -> Score\n" + "  (match o ((Win p) p) ((Lose _) 0)))\n" + "(def env-get ((e Env)) -> Score (get-or e \"hp\" 0))\n" + "(def tbl-get ((tb ScoreTable)) -> Score (get-or tb \"k\" 0))\n" + "(def use-unqual ((s MScore) (tb (MTable MScore))) -> MScore (+ s (get-or tb \"x\" 0)))\n" + "(def keep-thunk ((f (fn () i64))) -> (fn () i64) f)\n" + "(def keep-binop ((f (fn (i64 i64) i64)) (x i64)) -> i64 (+ x 1))\n" + "(def keep-alias-fn ((f Thunk) (g BinOp)) -> (pair Thunk BinOp) (cons f g))\n" + "(def (keep-poly-fn a b) ((f (fn (a b) a))) -> (fn (a b) a) f)\n" + "(def dyn-binop ((f (fn (i64 i64) i64)) (a i64) (b i64)) -> i64 !dyn (funcall f a b))\n" + "(law id-self (x) (id x) x)\n" + "(law swap-involutive (x y) (swap (swap (cons x y))) (cons x y))\n" + "(law id-let-self (x) (id-let x) x)\n" + "(law dup-swap (x) (swap (dup x)) (dup x))\n" + "(law mod-swap-invol (x y) (mswap (mswap (cons x y))) (cons x y))\n");
+  const pres = xalParseLisp(src);
+  if (((cycOk === null) || (dosOk === null) || (terrOk === null) || (leakOk === null) || (head(pres) === null))) {
+    return [sym("done"), null, ((cycOk === null) ? "cyclic type alias not rejected with expected error" : ((dosOk === null) ? "exponential type alias bomb not rejected with limit error" : ((terrOk === null) ? "arity mismatch or malformed header not rejected with Type error" : ((leakOk === null) ? "leaked type param, nested !, bad data !, bad ret, or malformed fn type not rejected" : tail(pres)))))];
+  } else if ((leanBin === null)) {
+    return [sym("skip")];
+  } else {
+    const [ok, leanCode, dcnt, _lcnt] = xalTranslateProgram(tail(pres), "Wave2Test");
+    if ((ok === null)) {
+      return [sym("done"), null, leanCode];
+    } else {
+      const p = (tmpDir + "/wave2_test.lean");
+      const full = (leanCode + "\ntheorem st_wave2_eval :\n" + "    Wave2Test.id (.int 7) = .int 7 ∧\n" + "    Wave2Test.swap (.pair (.int 1) (.str \"a\")) = .pair (.str \"a\") (.int 1) ∧\n" + "    Wave2Test.add_scores_typed 3 4 (by omega) (by omega) = 7 ∧\n" + "    Wave2Test.outcome_pts_typed (Wave2Test.Outcome.win 99) = 99 ∧\n" + "    Wave2Test.m_mbump_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.n_use_m_typed 41 (by omega) = 42 ∧\n" + "    Wave2Test.toprefmod_get_top_typed (Wave2Test.ToprefmodWraptop.mk 77) = 77 ∧\n" + "    Wave2Test.len_shadow_typed [.int 1, .str \"b\"] = 2 ∧\n" + "    Wave2Test.m_mswap (.pair (.int 2) (.int 3)) = .pair (.int 3) (.int 2) ∧\n" + "    Wave2Test.keep_thunk (.int 5) = .int 5 ∧\n" + "    Wave2Test.keep_binop (.int 0) (.int 9) = .int 10 := by decide\n" + "#print axioms st_wave2_eval\n");
+      const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(full, "sorry")))));
+      const hasSpecs = (al_truthy(xalStrContainsP(leanCode, "theorem add_scores_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem m_mbump_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem n_use_m_spec")) ? (al_truthy(xalStrContainsP(leanCode, "theorem len_shadow_spec")) ? (al_truthy(xalStrContainsP(leanCode, "def len_shadow_typed (__xal_var_xs : List AVal) : Int")) ? (al_truthy(xalStrContainsP(leanCode, "theorem law_swap_involutive")) ? xalStrContainsP(leanCode, "theorem law_mod_swap_invol") : null) : null) : null) : null) : null) : null);
+      writeFile(p, full);
+      return [sym("run"), [["wave2_test", p]], [p, dcnt, noSorrySrc, hasSpecs]];
+    }
+  }
+}
+
+/** Evaluates the Lean 4.36.0 kernel result for the Wave 2 Haskell-style typing parity self-test. */
+/** @caps (!io !exec) */
+function xalStFinishWave2(leanBin, tmpDir, prep, resMap) {
+  const tag = al_at(prep, 0n);
+  if (al_eq(tag, sym("skip"))) {
+    return xalStSkip("wave2-typing-parity-lean4");
+  } else if (al_eq(tag, sym("done"))) {
+    return xalStReport("wave2-typing-parity-lean4", al_at(prep, 1n), al_at(prep, 2n));
+  } else {
+    const st = al_at(prep, 2n);
+    const p = al_at(st, 0n);
+    const dcnt = al_at(st, 1n);
+    const noSorrySrc = al_at(st, 2n);
+    const hasSpecs = al_at(st, 3n);
+    const rx = xalStGetLeanRes(leanBin, tmpDir, resMap, "wave2_test", p);
+    const rc = nth(0n, rx);
+    const out = nth(1n, rx);
+    const err = nth(2n, rx);
+    const noSorryAx = xalStNoSorryAxP(out, err);
+    const noWarn = xalStNoWarnP(out, err);
+    const pass = ((rc === 0n) ? (al_truthy(noSorrySrc) ? (al_truthy(noSorryAx) ? (al_truthy(noWarn) ? hasSpecs : null) : null) : null) : null);
+    return xalStReport("wave2-typing-parity-lean4", pass, (al_truthy(pass) ? ("exit=0 sorry=0 warns=0 neg_rejected=68 defuns=" + String(dcnt)) : ("rc=" + String(rc) + " has_specs=" + (al_truthy(hasSpecs) ? "t" : "nil") + " err=" + err + " out=" + out)));
+  }
+}
+
 /** Runs all offline and Lean-kernel self-test suites sequentially (used when `--jobs 1` or when Lean is absent). */
 /** @caps (!io !fs !exec) */
 function xalRunSelfTestSerial(leanBin, tmpDir) {
@@ -14123,7 +15169,8 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
   const k12 = xalStFinishSoundness2(leanBin, tmpDir, xalStPrepSoundness2(leanBin, tmpDir), null);
   const k13 = xalStFinishThread(leanBin, tmpDir, xalStPrepThread(leanBin, tmpDir), null);
   const k14 = xalStR5Soundness();
-  return (al_truthy(xalStCallgraphCycles()) ? (al_truthy(k1) ? (al_truthy(k2) ? (al_truthy(k3) ? (al_truthy(k4) ? (al_truthy(k5) ? (al_truthy(k6) ? (al_truthy(k7) ? (al_truthy(k8) ? (al_truthy(k9) ? (al_truthy(k10) ? (al_truthy(k11) ? (al_truthy(k12) ? (al_truthy(k13) ? k14 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const k15 = xalStFinishWave2(leanBin, tmpDir, xalStPrepWave2(leanBin, tmpDir), null);
+  return (al_truthy(xalStCallgraphCycles()) ? (al_truthy(k1) ? (al_truthy(k2) ? (al_truthy(k3) ? (al_truthy(k4) ? (al_truthy(k5) ? (al_truthy(k6) ? (al_truthy(k7) ? (al_truthy(k8) ? (al_truthy(k9) ? (al_truthy(k10) ? (al_truthy(k11) ? (al_truthy(k12) ? (al_truthy(k13) ? (al_truthy(k14) ? k15 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Prepares all Lean self-test files, verifies them concurrently via the actor worker pool, and reports all suites. */
@@ -14140,7 +15187,8 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs) {
   const p9 = xalStPrepModelFidelity(leanBin, tmpDir);
   const p12 = xalStPrepSoundness2(leanBin, tmpDir);
   const p13 = xalStPrepThread(leanBin, tmpDir);
-  const allJobs = xalStCollectJobs([p2, p3, p4, p5, p6, p7, p8, p9, p12, p13], null);
+  const p15 = xalStPrepWave2(leanBin, tmpDir);
+  const allJobs = xalStCollectJobs([p2, p3, p4, p5, p6, p7, p8, p9, p12, p13, p15], null);
   const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs);
   const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap);
   const k3 = xalStFinishTyped(leanBin, tmpDir, p3, resMap);
@@ -14155,18 +15203,19 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs) {
   const k12 = xalStFinishSoundness2(leanBin, tmpDir, p12, resMap);
   const k13 = xalStFinishThread(leanBin, tmpDir, p13, resMap);
   const k14 = xalStR5Soundness();
-  return (al_truthy(xalStCallgraphCycles()) ? (al_truthy(k1) ? (al_truthy(k2) ? (al_truthy(k3) ? (al_truthy(k4) ? (al_truthy(k5) ? (al_truthy(k6) ? (al_truthy(k7) ? (al_truthy(k8) ? (al_truthy(k9) ? (al_truthy(k10) ? (al_truthy(k11) ? (al_truthy(k12) ? (al_truthy(k13) ? k14 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const k15 = xalStFinishWave2(leanBin, tmpDir, p15, resMap);
+  return (al_truthy(xalStCallgraphCycles()) ? (al_truthy(k1) ? (al_truthy(k2) ? (al_truthy(k3) ? (al_truthy(k4) ? (al_truthy(k5) ? (al_truthy(k6) ? (al_truthy(k7) ? (al_truthy(k8) ? (al_truthy(k9) ? (al_truthy(k10) ? (al_truthy(k11) ? (al_truthy(k12) ? (al_truthy(k13) ? (al_truthy(k14) ? k15 : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
 }
 
 /** Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time. */
-/** @caps (!io !fs !exec !actors !try) */
+/** @param {ReadonlyMap<string, unknown>} opts @param {string} tmpDir @caps (!io !fs !exec !actors !try) @returns {bigint} */
 function xalRunSelfTestIn(opts, tmpDir) {
   const t0 = sysTimeNs();
-  const leanBin = xalResolveLean(opts.get("lean"));
-  const njobs = al_or(opts.get("jobs"), () => 6n);
+  const leanBin = xalResolveLean(al_map_get_or(opts, "lean", null));
+  const njobs = al_map_get_or(opts, "jobs", 6n);
   const allOk = (((leanBin === null) || (njobs <= 1n)) ? xalRunSelfTestSerial(leanBin, tmpDir) : xalRunSelfTestParallel(leanBin, tmpDir, njobs));
   const ms = xalFormatMs((sysTimeNs() - t0));
-  print(("SELF-TEST " + (al_truthy(allOk) ? ((leanBin === null) ? "PASSED WITH 10 SKIPPED CHECKS (lean not found)" : "ALL PASSED") : "FAILED") + " in " + ms + " ms" + ((leanBin === null) ? " (10 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" : "")));
+  print(("SELF-TEST " + (al_truthy(allOk) ? ((leanBin === null) ? "PASSED WITH 11 SKIPPED CHECKS (lean not found)" : "ALL PASSED") : "FAILED") + " in " + ms + " ms" + ((leanBin === null) ? " (11 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" : "")));
   if (al_truthy(allOk)) {
     return 0n;
   } else {
@@ -14214,11 +15263,13 @@ function xalPrintHelp() {
 }
 
 /** Builds the default CLI options map (`module="AlienExtracted"`, `jobs=6`). */
+/** @returns {ReadonlyMap<string, unknown>} */
 function xalDefaultOpts() {
   return mapPut(mapPut(new Map(), "module", "AlienExtracted"), "jobs", 6n);
 }
 
 /** Consumes a required string argument following a CLI flag and resumes argument parsing. */
+/** @param {string} flag @param {XalStrList} rest @param {ReadonlyMap<string, unknown>} opts @param {string} key @returns {XalResPair} */
 function xalTakeStr(flag, rest, opts, key) {
   if ((rest === null)) {
     return cons(null, ("missing value for " + flag));
@@ -14228,6 +15279,7 @@ function xalTakeStr(flag, rest, opts, key) {
 }
 
 /** Parses and bounds-checks the `--jobs` worker count string as an integer in `1..16`. */
+/** @param {string} s */
 function xalParseJobsStr(s) {
   const n = al_len(s);
   if (((n === 0n) || (!(al_truthy(xalAllDigits(s, 0n, n)))))) {
@@ -14243,6 +15295,7 @@ function xalParseJobsStr(s) {
 }
 
 /** Consumes and validates the `--jobs` flag value, returning exit code 2 on missing or out-of-range values. */
+/** @param {XalStrList} rest @param {ReadonlyMap<string, unknown>} opts @returns {XalResPair} */
 function xalTakeJobs(rest, opts) {
   if ((rest === null)) {
     return cons(null, cons("missing value for --jobs", 2n));
@@ -14257,6 +15310,7 @@ function xalTakeJobs(rest, opts) {
 }
 
 /** Tail-recursively parses `alien-lean` CLI flags into an options map or an error diagnostic. */
+/** @param {XalStrList} args @param {ReadonlyMap<string, unknown>} opts @returns {XalResPair} */
 function xalParseArgsLoop(args, opts) {
   if ((args === null)) {
     return cons(true, opts);
@@ -14293,9 +15347,9 @@ function xalFormatStats(dcnt, pureOk, lcnt, ms) {
 }
 
 /** Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats. */
-/** @caps (!io !fs !try) */
+/** @param {ReadonlyMap<string, unknown>} opts @caps (!io !fs) @returns {bigint} */
 function xalRunExtractFile(opts) {
-  const inPath = opts.get("file");
+  const inPath = al_map_get_or(opts, "file", null);
   if ((inPath === null)) {
     return xalErr("missing --file <in.aln> (or pass --self-test / --help)");
   } else if ((!al_truthy(xalRegularFileP(inPath)))) {
@@ -14306,9 +15360,9 @@ function xalRunExtractFile(opts) {
     if ((head(pres) === null)) {
       return xalErr(("parse error in " + inPath + ": " + tail(pres)));
     } else {
-      const modName = opts.get("module");
-      const outPath = opts.get("out");
-      const wantStats = opts.get("stats");
+      const modName = al_map_get_or(opts, "module", "AlienExtracted");
+      const outPath = al_map_get_or(opts, "out", null);
+      const wantStats = al_map_get_or(opts, "stats", null);
       const [ok, res, dcnt, lcnt] = xalTranslateProgram(tail(pres), modName);
       if ((ok === null)) {
         return xalErr(res);

@@ -1,4 +1,5 @@
 # [Alien pure view (python) | 785 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -45,8 +46,15 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# Expression-codegen type aliases (Wave 1+2 parameterized containers).
+type XaCompExprRegList = list[int]
+
+type XaCompExprStrList = list[str]
+
+type XaCompExprPairList[A, B] = list[tuple[A, B]]
+
 # Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers.
-def xa_slot_off(slot):
+def xa_slot_off(slot: int) -> int:
     s8 = (slot * 8)
     return (-40 - s8)
 
@@ -1317,7 +1325,7 @@ def xa_bce_apply_cmp(hn, args, wt, fix, ctx, mod):
                 return xa_bce_apply_eq(e1, e2, fix, ctx, mod)
 
 # Push a list of sub-conditions with a shared truth polarity onto the flow-narrowing worklist.
-def xa_bce_push_list(xs, wt, wl):
+def xa_bce_push_list[A, B](xs: list[A], wt: B, wl: XaCompExprPairList[A, B]) -> XaCompExprPairList[A, B]:
     if (xs is None):
         return wl
     else:
@@ -2337,7 +2345,7 @@ def xa_fix_flag(isbox, ismut, rhs, ctx, mod):
         return xa_expr_type(rhs, ctx, mod)
 
 # Map callee-saved register ids (`rbx`=3, `r14`=14, `r15`=15) to their 3-bit liveness bitmask positions.
-def xa_o2_reg_bit(r):
+def xa_o2_reg_bit(r: int) -> int:
     if al_equal(r, 3):
         return 1
     elif al_equal(r, 14):
@@ -2348,7 +2356,7 @@ def xa_o2_reg_bit(r):
         return 0
 
 # Membership test for an integer register id in a list.
-def xa_int_in_list_p(x, xs):
+def xa_int_in_list_p(x: int, xs: XaCompExprRegList) -> bool:
     if (xs is None):
         return None
     elif al_equal(head(xs), x):
@@ -2380,7 +2388,7 @@ def xa_o2_live_reg_mask(env, remexprs, seen, mask):
                 return xa_o2_live_reg_mask(tail(env), remexprs, nseen, mask)
 
 # Append callee-saved registers not present in the live bitmask to the available free-register pool.
-def xa_o2_add_dead_regs(cands, mask, freeregs, acc):
+def xa_o2_add_dead_regs(cands: XaCompExprRegList, mask: int, freeregs: XaCompExprRegList, acc: XaCompExprRegList) -> XaCompExprRegList:
     if (cands is None):
         return xa_append_fast(freeregs, reverse(acc))
     else:
@@ -2749,7 +2757,7 @@ def xa_o2_cf_loop_ext_regs(fname, body, ctx, mod):
         return [3, 14, 15, 11, 9, 8]
 
 # Push expressions with a shared context onto the basic call-free analysis worklist.
-def xa_o2_cf_push_list(es, ctx, wl):
+def xa_o2_cf_push_list[A, B](es: list[A], ctx: B, wl: XaCompExprPairList[A, B]) -> XaCompExprPairList[A, B]:
     if (es is None):
         return wl
     else:
@@ -3785,7 +3793,7 @@ def xa_cg_eval_args_rev_slots(args, topslot, ctx, mod):
         return xa_cg_eval_args_rev_slots(tail(args), (topslot - 1), ctx1, m1)
 
 # Map 0-based call argument index (0..5) to the System V x86-64 register id (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
-def xa_arg_reg(idx):
+def xa_arg_reg(idx: int) -> int:
     if al_equal(idx, 0):
         return 7
     elif al_equal(idx, 1):

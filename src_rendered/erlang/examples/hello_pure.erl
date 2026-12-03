@@ -1,12 +1,19 @@
-% [Alien pure view (erlang) | 8 fns, 3 structs | 0 effectful]
+% [Alien pure view (erlang) | 11 fns, 3 structs | 0 effectful]
 -module(alien_mod).
--export([adt_core__unwrap_or/2, adt_core__score_result/1, demo/0]).
+-export([adt_core__unwrap_or/2, adt_core__score_result/1, swap/1, apply_twice/2, demo/0]).
+-export_type([entryvec/0, scoremap/0, entryindex/0]).
 
 -record(adt_core__box, {val}).
 
 %% -type adt_core__option(A) :: {none} | {some, A}.
 
 %% -type adt_core__result(Ok, Err) :: {ok, Ok} | {err, Err}.
+
+-type entryvec() :: list(integer()).
+
+-type scoremap() :: #{string() => integer()}.
+
+-type entryindex() :: #{string() => entryvec()}.
 
 % module adt.core
 
@@ -16,7 +23,7 @@ adt_core__box_val(#adt_core__box{val = Val}) -> Val.
 adt_core__box_with_val(Rec, Val) -> Rec#adt_core__box{val = Val}.
 
 %% Extracts a positive Some payload or falls back to preserve the >= 0 refinement postcondition.
-% -spec adt_core__unwrap_or(option(integer()), integer()) -> integer().
+% -spec adt_core__unwrap_or(adt_core__option(integer()), integer()) -> integer().
 adt_core__unwrap_or(Opt, Fallback) ->
     al_assert((Fallback >= 0), "requires"),
     Result_1 = case Opt of
@@ -29,7 +36,7 @@ adt_core__unwrap_or(Opt, Fallback) ->
     Result_1.
 
 %% Demonstrates nested Option/Result pattern matching with :when guards and a non-negative refinement.
-% -spec adt_core__score_result(option(result(integer(), string()))) -> integer().
+% -spec adt_core__score_result(adt_core__option(adt_core__result(integer(), string()))) -> integer().
 adt_core__score_result(Opt) ->
     Result_1 = case Opt of
         {none} -> 0;
@@ -41,6 +48,16 @@ adt_core__score_result(Opt) ->
     end,
     al_assert((Result_1 >= 0), "ensures"),
     Result_1.
+
+%% Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+% -spec swap({A, B}) -> {B, A}.
+swap(P) ->
+    [al_cdr(P) | al_car(P)].
+
+%% Applies a statically checked unary endomorphism twice to a polymorphic value.
+% -spec apply_twice(fun((A) -> A), A) -> A.
+apply_twice(F, X) ->
+    F(F(X)).
 
 %% Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 % local
@@ -54,10 +71,10 @@ clamp_pos(X) ->
     al_assert((Result_1 >= 0), "ensures"),
     Result_1.
 
-%% Populates a linear !map with "agent-<i>" -> #(i, i^2) entries using in-place !vec updates.
+%% Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
 % local
-% !unique: M: !map, -> !map
-% -spec build_unique_index(integer(), integer(), map()) -> map().
+% !unique: M: (!map str entryvec), -> (!map str entryvec)
+% -spec build_unique_index(integer(), integer(), #{string() => entryvec()}) -> #{string() => entryvec()}.
 build_unique_index(I, N, M) ->
     case (I >= N) of
         true -> M;
@@ -81,6 +98,7 @@ bump_i32(Iv, I, N) ->
 
 %% Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
 % local
+% -spec simd_summary() -> list(integer()).
 simd_summary() ->
     Fv = al_vec([1.0, 2.0, 3.0, 4.0]),
     Fv2 = f32_vec_scale(Fv, 2.0),
@@ -95,16 +113,27 @@ simd_summary() ->
 
 %% Returns map length along with the indexed id and square for key as multiple return values.
 % local
-% -spec stats(map(), string()) -> any().
+% -spec stats(entryindex(), string()) -> any().
 stats(M, Key) ->
-    V = maps:get(Key, M, nil),
-    {values, al_len(M), al_at(V, 0), al_at(V, 1)}.
+    V = al_map_get_or(M, Key, al_vec([0, 0])),
+    {values, al_len(M), al_vec_get_or(V, 0, 0), al_vec_get_or(V, 1, 0)}.
 
-%% End-to-end pure v2 showcase combining qualified ADTs, with-arena linear maps, SIMD vecs, and bytes-*.
+%% Looks up a default score from a typed ScoreMap with a non-negative fallback.
+% local
+% -spec default_score(scoremap(), string()) -> integer().
+default_score(M, Key) ->
+    al_map_get_or(M, Key, 0).
+
+%% End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
+%% checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
 demo() ->
-    Boxed = adt_core__make_box(clamp_pos(21)),
+    SeedPair = swap([0 | 19]),
+    SeedVal = apply_twice(fun(N) -> (N + 1) end, al_car(SeedPair)),
+    Boxed = adt_core__make_box(clamp_pos(SeedVal)),
     OptHit = {some, {ok, adt_core__box_val(Boxed)}},
     OptMiss = {none},
+    Defaults = #{"fallback" => 7},
+    Fallback = default_score(Defaults, "fallback"),
     ArenaRes = begin
         % with-arena
         M0 = #{},
@@ -112,7 +141,7 @@ demo() ->
         OrigCnt = al_len(M1),
         M2 = maps:remove("agent-0", M1),
         SScore = adt_core__score_result(OptHit),
-        SNone = adt_core__unwrap_or(OptMiss, 7),
+        SNone = adt_core__unwrap_or(OptMiss, Fallback),
         {values, Cnt, Id, Sq} = stats(M2, "agent-42"),
         [OrigCnt, Cnt, Id, Sq, SScore, SNone]
     end,
@@ -144,6 +173,22 @@ al_at(L, I) when is_list(L) ->
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
 
+al_map_get_or(M, K, D) when is_map(M) ->
+    case maps:find(K, M) of
+        {ok, V} -> V;
+        error -> D
+    end;
+al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    case K >= 0 andalso K < Len of
+        true -> lists:nth(K + 1, L);
+        false -> D
+    end;
+al_vec_get_or(_, _, _) -> erlang:error(badarg).
+
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
     Len = length(L),
@@ -166,6 +211,12 @@ al_nth(I, L) when is_list(L), I >= 0 ->
         false -> nil
     end;
 al_nth(_, _) -> nil.
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);

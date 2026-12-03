@@ -1,12 +1,28 @@
-// [Alien pure view (rust) | 748 fns, 0 structs | 104 effectful]
+// [Alien pure view (rust) | 770 fns, 0 structs | 108 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+pub type XaCompStrList = Vec<String>;
+
+pub type XaCompStrPair = (String, String);
+
+pub type XaCompU64Map = HashMap<String, i64>;
+
+pub type XaCompAlist<K, V> = Vec<(K, V)>;
+
+pub type XaCompStrAlist<V> = Vec<(String, V)>;
+
+pub type XaCompFxAlist<V> = Vec<(i64, V)>;
+
+pub type XaCompPred<A> = Box<dyn Fn(A) -> bool>;
 
 /// Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
 pub fn xa_assign_params(params: Val, regs: Val, boxed: Val, slot: Val, env: Val, locs: Val) -> Val {
@@ -87,6 +103,18 @@ pub fn xa_emit_tg_struct_tag(reg: Val, scr: Val, scr2: Val, off: Val, pt: Val, m
     }
 }
 
+/// Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`).
+pub fn xa_emit_tg_pvec(reg: Val, scr: Val, scr2: Val, mod_: Val, acc: Val) -> Val {
+    let hit = (if mod_.is_none() { None } else { xa_sb_get("__pvec", xa_cmod_xcmsyms(mod_)) });
+    let b1 = xa_asm(acc, xa_emit_tg_box_sub(reg, scr, 104), mov_rm(scr, reg, 3), cmp_ri(scr, 5), jcc("ne", "rt_err_type"));
+    if (!hit.is_none()) {
+        let slbl = xa_obj_sym("xsym_", tail(hit), mod_);
+        xa_asm(b1, mov_rm(scr, reg, 11), mov_rrip(scr2, slbl), cmp_rr(scr, scr2), jcc("ne", "rt_err_type"))
+    } else {
+        xa_asm(b1, mov_rm(scr, reg, 11), lea_rm(scr2, scr, -3), test_ri(scr2, 7), jcc("ne", "rt_err_type"), mov_rm(scr, scr, 5), mov_rm(scr2, scr, 6), cmp_ri(scr2, 6), jcc("ne", "rt_err_type"), mov_rm(scr2, scr, 14), shl_ri(scr2, 16), shr_ri(scr2, 16), mov_ri(scr, 109287429922655), cmp_rr(scr2, scr), jcc("ne", "rt_err_type"))
+    }
+}
+
 /// Emit runtime type guards for raw `f64`/`i64` structs, boxed structs (length + tag symbol), and ADTs (variant tag range).
 pub fn xa_emit_tg_struct(reg: Val, scr: Val, scr2: Val, pt: Val, mod_: Val, acc: Val) -> Val {
     let nf = xa_typ_struct_nf(pt, mod_);
@@ -162,6 +190,8 @@ pub fn xa_emit_type_guard_core(pt: Val, reg: Val, scr: Val, scr2: Val, lok: Val,
         xa_emit_tg_box_sub(reg, scr, 72, acc)
     } else if (pt == "vec") {
         xa_asm(acc, xa_emit_tg_tag(reg, scr, 5), mov_rm(scr, reg, -5), and_ri(scr, 248), cmp_ri(scr, 104), jcc("e", lok), cmp_ri(scr, 120), jcc("e", lok), cmp_ri(scr, 152), jcc("ne", "rt_err_type"), label(lok))
+    } else if (pt == "pvec") {
+        xa_emit_tg_pvec(reg, scr, scr2, mod_, acc)
     } else if stringp(pt) {
         xa_emit_tg_struct(reg, scr, scr2, pt, mod_, acc)
     } else {
@@ -865,7 +895,7 @@ pub fn xa_o2_alist_get(k: Val, al: Val) -> Val {
 }
 
 /// Pair priority-ordered parameter names with available registers, returning the assignment alist and leftover registers.
-pub fn xa_o2_build_regmap(names: Val, regs: Val, rmap: Val) -> Val {
+pub fn xa_o2_build_regmap<A, B>(names: Vec<A>, regs: Vec<B>, rmap: XaCompAlist<A, B>) -> (XaCompAlist<A, B>, Vec<B>) {
     if (names.is_none() || regs.is_none()) {
         cons(rmap, regs)
     } else {
@@ -1677,13 +1707,79 @@ pub fn xa_trace_retcounts(mod_: Val) -> Val {
     xa_air_l_retcnt_fp_loop(defs, seed, al_wrap((xa_list_len(defs) + 2)))
 }
 
+/// Test whether a compiler runtime flag consumes the following argv element as its value.
+pub fn xa_cli_val_flag_p(a: Val) -> Val {
+    xa_str_in(a, "--call", "--args", "--arg", "--int-arg", "--file-arg", "--file-arg2", "--aln-file-arg", "--aln-manifest", "--out", "--out-elf", "--out-elf-hex", "--jit-aln", "--gc-size", "--gc-thresh", "-s", "--bench", "--repl-init", "--repl-step", "--repl-reply", "--turn-sep", "--script-file")
+}
+
+/// Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
+pub fn xa_cli_no_typecheck_loop(argv: Val) -> Val {
+    if pairp(argv).is_none() {
+        None
+    } else {
+        let a = head(argv);
+        if (a == "--") {
+            None
+        } else if (a == "--no-typecheck") {
+            true
+        } else if al_truthy(xa_cli_val_flag_p(a)) {
+            let rest = tail(argv);
+            if pairp(rest) {
+                xa_cli_no_typecheck_loop(tail(rest))
+            } else {
+                None
+            }
+        } else {
+            xa_cli_no_typecheck_loop(tail(argv))
+        }
+    }
+}
+
+/// Check the live compiler process argv (skipping `argv[0]`) for `--no-typecheck` directly (safe inside sandbox compile mode 1).
+// !caps: !io
+pub fn xa_cli_no_typecheck_direct_p() -> Val {
+    let av = sys_argv();
+    if pairp(av) {
+        xa_cli_no_typecheck_loop(tail(av))
+    } else {
+        None
+    }
+}
+
+/// Check the compiler process argv (skipping `argv[0]`) for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+// !caps: (!io !try)
+pub fn xa_cli_no_typecheck_p() -> Val {
+    let r = xa_try((|| {
+    sys_argv()
+}));
+    if (al_eq(r[0], sym("ok")) && pairp(r[1])) {
+        xa_cli_no_typecheck_loop(tail(r[1]))
+    } else {
+        None
+    }
+}
+
+/// Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
+pub fn xa_cflags_with_no_tc(cflags: Val, no_tc: Val) -> Val {
+    if no_tc.is_none() {
+        cflags
+    } else {
+        vec![xa_nth_safe(0, cflags), xa_nth_safe(1, cflags), xa_nth_safe(2, cflags), xa_nth_safe(3, cflags), xa_nth_safe(4, cflags), xa_nth_safe(5, cflags), true]
+    }
+}
+
+/// Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
+pub fn xa_cmod_no_typecheck_p(mod_: Val) -> Val {
+    (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none())
+}
+
 /// Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
     if xa_cmod_trace_fn(mod_).is_none() {
         mod_
     } else {
         let cf = xa_cmod_cflags(mod_);
-        xa_cmod_set_cflags(mod_, vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod_), xa_nth_safe(5, cf)])
+        xa_cmod_set_cflags(mod_, xa_cflags_with_no_tc(vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_trace_retcounts(mod_), xa_nth_safe(5, cf)], xa_nth_safe(6, cf)))
     }
 }
 
@@ -2389,17 +2485,19 @@ pub fn xa_build_inline_tbl_mod(mod_: Val, o2: Val) -> Val {
 }
 
 /// Compile user S-expression forms into `(code-ir . data-ir)` without tree-shaking.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_build_user_ir(forms: Val) -> Val {
     xa_build_user_ir_shk(forms, None)
 }
 
 /// Full non-streaming frontend+codegen pipeline compiling user forms (with optional tree-shaking) into `(code-ir . data-ir)`.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_build_user_ir_shk(forms: Val, shk: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let pforms = xa_prep_forms(uforms);
-    let mod0 = xa_cmod_new();
+    let no_tc = xa_cli_no_typecheck_p();
+    let mod0a = xa_cmod_new();
+    let mod0 = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), shk);
     let mod1f = xa_infer_fixparams(mod1s);
@@ -2416,7 +2514,7 @@ pub fn xa_build_user_ir_shk(forms: Val, shk: Val) -> Val {
 }
 
 /// Combine user-compiled IR with the full runtime code and data IR into a standalone `(fullcode . fulldata)` pair.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_build_module_ir(forms: Val) -> Val {
     let uir = xa_build_user_ir(forms);
     let rtcode = xa_rt_emit_all_code_onto(None);
@@ -2942,9 +3040,10 @@ pub fn xa_stream_compile_init_as(initlbl: Val, mod_: Val, vbase: Val, sst: Val) 
 }
 
 /// Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stream_opts3(forms: Val, pfx: Val, shk: Val, prof: Val, pure: Val, o2: Val, cflags: Val) -> Val {
-    xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cflags)
+    let cf = xa_cflags_with_no_tc(cflags, al_or(xa_nth_safe(6, cflags), || xa_cli_no_typecheck_p()));
+    xa_compile_stream_opts3_core(xa_expand_user_macros(forms), pfx, shk, prof, pure, o2, cf)
 }
 
 /// Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
@@ -2954,7 +3053,7 @@ pub fn xa_compile_stream_opts3_pre(forms: Val, pfx: Val, shk: Val, prof: Val, pu
 
 /// Type-check declared annotations on the un-rewritten module before `-O2` transforms can simplify expressions away.
 pub fn xa_o2_precheck_types(mod_: Val) -> Val {
-    if al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod_))) {
+    if (al_truthy(xa_cmod_no_typecheck_p(mod_)) || al_truthy(xa_typ_table_empty_p(xa_cmod_typtbl(mod_)))) {
         None
     } else {
         xa_infer_types_mod(xa_infer_fixparams(mod_))
@@ -2994,31 +3093,31 @@ pub fn xa_compile_stream_opts3_core(forms: Val, pfx: Val, shk: Val, prof: Val, p
 }
 
 /// Compile forms into a streaming ELF image with optional shaking, profiling, purity, and `-O2` (no extra `cflags`).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stream_opts2(forms: Val, pfx: Val, shk: Val, prof: Val, pure: Val, o2: Val) -> Val {
     xa_compile_stream_opts3(forms, pfx, shk, prof, pure, o2, None)
 }
 
 /// Compile forms into a streaming ELF image at `-O1` with shaking, profiling, and purity options.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stream_opts(forms: Val, pfx: Val, shk: Val, prof: Val, pure: Val) -> Val {
     xa_compile_stream_opts2(forms, pfx, shk, prof, pure, None)
 }
 
 /// Compile forms into a pure streaming ELF image at `-O1` using a pre-built runtime stream prefix.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stream_core(forms: Val, pfx: Val, shk: Val, prof: Val) -> Val {
     xa_compile_stream_opts(forms, pfx, shk, prof, true)
 }
 
 /// Compile forms at `-O1` without shaking or profiling against a pre-built runtime stream prefix.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_stream_compile_pfx(forms: Val, pfx: Val) -> Val {
     xa_compile_stream_core(forms, pfx, None, None)
 }
 
 /// Compile forms into GNU assembler (`.s`) text using the non-streaming full module IR builder.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_gas(forms: Val) -> Val {
     let ir = xa_build_module_ir(forms);
     let code = head(ir);
@@ -3027,7 +3126,7 @@ pub fn xa_compile_to_gas(forms: Val) -> Val {
 }
 
 /// Compile forms into a hex-encoded ELF64 binary string via the non-streaming module IR path.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_res(forms: Val) -> Val {
     let ir = xa_build_module_ir(forms);
     let code = head(ir);
@@ -3036,63 +3135,63 @@ pub fn xa_compile_to_elf_res(forms: Val) -> Val {
 }
 
 /// Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_packed(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_core(forms, pfx, None, None)
 }
 
 /// Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_shaken(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_core(forms, pfx, true, None)
 }
 
 /// Compile forms at `-O2` without tree-shaking into a packed ELF64 image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_o2(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_opts2(forms, pfx, None, None, None, true)
 }
 
 /// Compile forms at `-O2` with tree-shaking enabled into a packed ELF64 image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_shaken_o2(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_opts2(forms, pfx, true, None, None, true)
 }
 
 /// Compile forms at `-O1` with `--profile` RDTSC instrumentation into a packed ELF64 image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_profiled(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_core(forms, pfx, None, true)
 }
 
 /// Compile forms at `-O1` with both tree-shaking and `--profile` enabled into a packed ELF64 image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_shaken_profiled(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_core(forms, pfx, true, true)
 }
 
 /// Compile forms at `-O1` with runtime `requires`/`ensures` contract checks enabled.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_contracts(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_opts3(forms, pfx, None, None, None, None, vec![true, None, None])
 }
 
 /// Compile forms at `-O2` with runtime `requires`/`ensures` contract checks enabled.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_contracts_o2(forms: Val) -> Val {
     let pfx = xa_rt_stream_prefix();
     xa_compile_stream_opts3(forms, pfx, None, None, None, true, vec![true, None, None])
 }
 
 /// Full-featured ELF64 entrypoint accepting capability specs, shaking, profiling, purity, `-O2`, contracts, and `--trace`.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
@@ -3102,44 +3201,45 @@ pub fn xa_compile_to_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Va
 }
 
 /// ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, contracts, and `--trace` flags (profiling off).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     xa_compile_to_elf_full_prof(forms, caps_str, shk, None, pure, o2, contracts, trace_fn)
 }
 
 /// ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, and contracts flags (profiling and tracing off).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_caps(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, contracts: Val) -> Val {
     xa_compile_to_elf_full(forms, caps_str, shk, pure, o2, contracts, None)
 }
 
 /// Compile forms at `-O1` and serialize the resulting ELF64 image to a lowercase hex string.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_to_elf_hex_str(forms: Val) -> Val {
     let packed = xa_compile_to_elf_packed(forms);
     xa_chunks_to_hex_loop(tail(packed), None)
 }
 
 /// Compile forms via non-streaming user IR against a pre-relaxed runtime prefix into an ELF64 image.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_pfx(forms: Val, pfx: Val) -> Val {
     let uir = xa_build_user_ir(forms);
     xa_emit_elf_pfx(pfx, head(uir), tail(uir), 180224)
 }
 
 /// Dispatch AArch64 W^X JIT compilation to the AIR AArch64 backend.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_a64_to_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     xa_be_a64_compile_jit(forms, symalist, jitvbase)
 }
 
 /// Dispatch sandboxed AArch64 W^X JIT compilation to the AIR AArch64 backend.
+// !caps: !io
 pub fn xa_compile_air_a64_to_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps)
 }
 
 /// Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_jit_compile(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let seedtbl = xa_build_sym_tbl_loop(symalist, None);
     if (!(xa_sb_get("__xa_arch_a64", seedtbl)).is_none()) {
@@ -3147,7 +3247,9 @@ pub fn xa_jit_compile(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     } else {
         let uforms = xa_expand_user_macros(forms);
         let mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p(vec![uforms]));
-        let mod0 = xa_cmod_new();
+        let no_tc = xa_cli_no_typecheck_p();
+        let mod0a = xa_cmod_new();
+        let mod0 = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
         let mod1 = xa_scan_top_loop_pre(mforms, mod0);
         let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
         let mod1f = xa_infer_fixparams(mod1s);
@@ -3281,6 +3383,7 @@ pub fn xa_sbx_check_depth(forms: Val) -> Val {
 }
 
 /// Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
+// !caps: !io
 pub fn xa_jit_compile_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: Val) -> Val {
     let seedtbl = xa_build_sym_tbl_loop(symalist, None);
     if (!(xa_sb_get("__xa_arch_a64", seedtbl)).is_none()) {
@@ -3299,8 +3402,9 @@ pub fn xa_jit_compile_sandbox(forms0: Val, symalist: Val, jitvbase: Val, caps: V
         let _nstd = xa_sb_check_no_std_redef(expanded);
         let pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded);
         let cspec = xa_sandbox_caps_spec(caps);
+        let cf = xa_cflags_with_no_tc(vec![None, cspec, true], xa_cli_no_typecheck_direct_p());
         let mod0a = xa_cmod_new();
-        let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, vec![None, cspec, true]]);
+        let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, cf]);
         let mod1 = xa_scan_top_loop(pforms, mod0);
         let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
         let mod1s = xa_shake_mod(mod1u, None);
@@ -3587,7 +3691,7 @@ pub fn xa_xao_fmt_uniq_exports(names: Val, utbl: Val, acc: Val) -> Val {
 }
 
 /// Insertion-sort helper placing a `(key . val)` pair in lexicographical key order.
-pub fn xa_xao_ins_pair_loop(p: Val, xs: Val, revpfx: Val) -> Val {
+pub fn xa_xao_ins_pair_loop<V>(p: (String, V), xs: XaCompStrAlist<V>, revpfx: XaCompStrAlist<V>) -> XaCompStrAlist<V> {
     if (xs.is_none() || (xa_str_cmp(head(p), head(head(xs))) <= 0)) {
         xa_rev_prepend(revpfx, cons(p, xs))
     } else {
@@ -3596,7 +3700,7 @@ pub fn xa_xao_ins_pair_loop(p: Val, xs: Val, revpfx: Val) -> Val {
 }
 
 /// Sort `(key . val)` pairs deterministically by key name so XAO metadata output is reproducible.
-pub fn xa_xao_sort_pairs(xs: Val, acc: Val) -> Val {
+pub fn xa_xao_sort_pairs<V>(xs: XaCompStrAlist<V>, acc: XaCompStrAlist<V>) -> XaCompStrAlist<V> {
     if xs.is_none() {
         acc
     } else {
@@ -3949,7 +4053,7 @@ pub fn xa_xao6_str_lt_(a: Val, b: Val) -> Val {
 }
 
 /// Merge two sorted lists of strings in ascending lexicographical order.
-pub fn xa_xao6_merge_str(a: Val, b: Val, acc: Val) -> Val {
+pub fn xa_xao6_merge_str(a: XaCompStrList, b: XaCompStrList, acc: XaCompStrList) -> XaCompStrList {
     if a.is_none() {
         xa_rev_prepend(acc, b)
     } else if b.is_none() {
@@ -3962,7 +4066,7 @@ pub fn xa_xao6_merge_str(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Perform one bottom-up natural merge-sort pass over sorted string runs.
-pub fn xa_xao6_merge_str_pass(runs: Val, acc: Val) -> Val {
+pub fn xa_xao6_merge_str_pass(runs: Vec<XaCompStrList>, acc: Vec<XaCompStrList>) -> Vec<XaCompStrList> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -3973,7 +4077,7 @@ pub fn xa_xao6_merge_str_pass(runs: Val, acc: Val) -> Val {
 }
 
 /// Partition a string list into ascending runs for bottom-up natural merge sort.
-pub fn xa_xao6_runs_str(xs: Val, cur_rev: Val, runs: Val) -> Val {
+pub fn xa_xao6_runs_str(xs: XaCompStrList, cur_rev: XaCompStrList, runs: Vec<XaCompStrList>) -> Vec<XaCompStrList> {
     if xs.is_none() {
         reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
     } else {
@@ -3987,7 +4091,7 @@ pub fn xa_xao6_runs_str(xs: Val, cur_rev: Val, runs: Val) -> Val {
 }
 
 /// Repeatedly merge string runs until a single sorted list remains.
-pub fn xa_xao6_msort_str_runs(runs: Val) -> Val {
+pub fn xa_xao6_msort_str_runs(runs: Vec<XaCompStrList>) -> XaCompStrList {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -3998,7 +4102,7 @@ pub fn xa_xao6_msort_str_runs(runs: Val) -> Val {
 }
 
 /// Deterministically sort a list of strings via natural merge sort for `XAO6` binary maps.
-pub fn xa_xao6_sort_str_list(xs: Val) -> Val {
+pub fn xa_xao6_sort_str_list(xs: XaCompStrList) -> XaCompStrList {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
@@ -4007,7 +4111,7 @@ pub fn xa_xao6_sort_str_list(xs: Val) -> Val {
 }
 
 /// Merge two lists of `(fixnum-key . val)` pairs sorted ascending by `car`.
-pub fn xa_xao6_merge_fx(a: Val, b: Val, acc: Val) -> Val {
+pub fn xa_xao6_merge_fx<V>(a: XaCompFxAlist<V>, b: XaCompFxAlist<V>, acc: XaCompFxAlist<V>) -> XaCompFxAlist<V> {
     if a.is_none() {
         xa_rev_prepend(acc, b)
     } else if b.is_none() {
@@ -4020,7 +4124,7 @@ pub fn xa_xao6_merge_fx(a: Val, b: Val, acc: Val) -> Val {
 }
 
 /// Perform one pairwise merge pass over sorted fixnum-keyed runs.
-pub fn xa_xao6_merge_fx_pass(runs: Val, acc: Val) -> Val {
+pub fn xa_xao6_merge_fx_pass<V>(runs: Vec<XaCompFxAlist<V>>, acc: Vec<XaCompFxAlist<V>>) -> Vec<XaCompFxAlist<V>> {
     if runs.is_none() {
         reverse(acc)
     } else if tail(runs).is_none() {
@@ -4031,7 +4135,7 @@ pub fn xa_xao6_merge_fx_pass(runs: Val, acc: Val) -> Val {
 }
 
 /// Split a fixnum-keyed pair list into ascending runs for natural merge sort.
-pub fn xa_xao6_runs_fx(xs: Val, cur_rev: Val, runs: Val) -> Val {
+pub fn xa_xao6_runs_fx<V>(xs: XaCompFxAlist<V>, cur_rev: XaCompFxAlist<V>, runs: Vec<XaCompFxAlist<V>>) -> Vec<XaCompFxAlist<V>> {
     if xs.is_none() {
         reverse((if cur_rev.is_none() { runs } else { cons(reverse(cur_rev), runs) }))
     } else {
@@ -4045,7 +4149,7 @@ pub fn xa_xao6_runs_fx(xs: Val, cur_rev: Val, runs: Val) -> Val {
 }
 
 /// Iteratively merge fixnum-keyed runs until one sorted list remains.
-pub fn xa_xao6_msort_fx_runs(runs: Val) -> Val {
+pub fn xa_xao6_msort_fx_runs<V>(runs: Vec<XaCompFxAlist<V>>) -> XaCompFxAlist<V> {
     if runs.is_none() {
         None
     } else if tail(runs).is_none() {
@@ -4056,7 +4160,7 @@ pub fn xa_xao6_msort_fx_runs(runs: Val) -> Val {
 }
 
 /// Sort relocation pairs ascending by byte offset via natural merge sort.
-pub fn xa_xao6_sort_by_car_fx(xs: Val) -> Val {
+pub fn xa_xao6_sort_by_car_fx<V>(xs: XaCompFxAlist<V>) -> XaCompFxAlist<V> {
     if (xs.is_none() || tail(xs).is_none()) {
         xs
     } else {
@@ -4266,7 +4370,7 @@ pub fn xa_xao6_pack_exports_loop(names: Val, mod_: Val, loc_map: Val, xclo_map: 
 }
 
 /// Serialize sorted `(string-key -> u64-mask)` map entries into length-prefixed binary records.
-pub fn xa_xao6_pack_u64_map_loop(keys: Val, mp: Val, acc: Val) -> Val {
+pub fn xa_xao6_pack_u64_map_loop(keys: XaCompStrList, mp: XaCompU64Map, acc: XaCompStrList) -> String {
     if keys.is_none() {
         if acc.is_none() {
             ""
@@ -4280,7 +4384,7 @@ pub fn xa_xao6_pack_u64_map_loop(keys: Val, mp: Val, acc: Val) -> Val {
 }
 
 /// Sort and serialize a string-to-u64 metadata map for `XAO6` uniqueness/capability sections.
-pub fn xa_xao6_pack_u64_map(mp: Val) -> Val {
+pub fn xa_xao6_pack_u64_map(mp: XaCompU64Map) -> String {
     let keys = map_keys(mp);
     if keys.is_none() {
         ""
@@ -4313,7 +4417,7 @@ pub fn xa_xao6_collect_uexp(names: Val, utbl: Val, acc: Val) -> Val {
 }
 
 /// Convert `(name . mask)` pairs into a lowercased map for `XAO6` serialization.
-pub fn xa_xao6_pairs_to_map(pairs: Val, mp: Val) -> Val {
+pub fn xa_xao6_pairs_to_map<V>(pairs: XaCompStrAlist<V>, mp: HashMap<String, V>) -> HashMap<String, V> {
     if pairs.is_none() {
         mp
     } else {
@@ -4412,12 +4516,14 @@ pub fn xa_xao6_format(objid: Val, initsym: Val, is_rt: Val, tres: Val, gres: Val
 }
 
 /// Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO6` binary.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao6_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
     let _pchk = xa_check_pure_syntax(mforms);
+    let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
-    let mod0 = xa_cmod_upd(mod0a, _objpfx, objid);
+    let mod0b = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
+    let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
     let mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e));
@@ -4458,13 +4564,13 @@ pub fn xa_compile_xao_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehook
 }
 
 /// Compile one x86-64 module into text-format `XAO1` object representation.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 }
 
 /// Compile one x86-64 module into compact binary `XAO6` object representation.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao6_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_core_fmt(forms0, objid, extalist, forcehooks, ifitems, true)
 }
@@ -4492,13 +4598,13 @@ pub fn xa_compile_rt_xao6() -> Val {
 }
 
 /// Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stdlib_xao() -> Val {
     xa_compile_xao_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
 /// Compile the embedded standard library into a linkable `std_` `XAO6` binary object with stdlib hooks enabled.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stdlib_xao6() -> Val {
     xa_compile_xao6_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
@@ -4543,7 +4649,7 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
     let m = nth(1, it);
     (if pairp(m) { (if symbolp(head(m)) { {
     let mh = string_downcase(head(m).to_string());
-    ((mh == "__xa_struct_meta") || (mh == "__xa_data_meta"))
+    ((mh == "__xa_struct_meta") || ((mh == "__xa_data_meta") || (mh == "__xa_type_meta")))
 } } else { None }) } else { None })
 })) {
                 xa_xao_chk_ifitems(tail(xs))
@@ -4556,7 +4662,10 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
     (if pairp(st) { (if symbolp(head(st)) { (if al_truthy({
     let sh = string_downcase(head(st).to_string());
     ((sh == "def") || (sh == "defun"))
-}) { (pairp(tail(st)) && (symbolp(nth(1, st)) && (pairp(tail(tail(st))) && (string_downcase((nth(1, st)).to_string()) == string_downcase(nth(1, it)))))) } else { None }) } else { None }) } else { None })
+}) { (if pairp(tail(st)) { (if pairp(tail(tail(st))) { {
+    let hdn = xa_def_hdr_name(nth(1, st));
+    (symbolp(hdn) && (string_downcase(hdn.to_string()) == string_downcase(nth(1, it))))
+} } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
 })) {
                 xa_xao_chk_ifitems(tail(xs))
             } else {
@@ -4586,16 +4695,15 @@ pub fn xa_xao_unpack_extforms(extforms: Val) -> Val {
     }
 }
 
-/// extforms: (externs-alist [interface-items]). interface-items are the sibling
-/// modules' struct/data metas and extern signatures (see xa-xao-iface).
-// !caps: !jit
+/// Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO1` text object.
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
     xa_compile_xao_core(forms, objid, head(u), None, tail(u))
 }
 
 /// Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao6(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
     xa_compile_xao6_core(forms, objid, head(u), None, tail(u))
@@ -4708,7 +4816,7 @@ pub fn xa_xao_a64_ext_lbls_loop(extlist: Val, local_set: Val, acc: Val) -> Val {
 }
 
 /// Overlay local module function labels on top of the extern label map so local definitions shadow externs.
-pub fn xa_xao_a64_overlay_map(keys: Val, src: Val, dst: Val) -> Val {
+pub fn xa_xao_a64_overlay_map<Tk, Tv>(keys: Vec<Tk>, src: HashMap<Tk, Tv>, dst: HashMap<Tk, Tv>) -> HashMap<Tk, Tv> {
     if keys.is_none() {
         dst
     } else {
@@ -4728,12 +4836,14 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
 }
 
 /// Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO6`.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao6_p: Val) -> Val {
     let mforms = xa_expand_program(forms0);
     let _pchk = xa_check_pure_syntax(mforms);
+    let no_tc = xa_cli_no_typecheck_p();
     let mod0a = xa_cmod_new();
-    let mod0 = xa_cmod_upd(mod0a, _objpfx, objid);
+    let mod0b = (if al_truthy(no_tc) { xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_no_tc(None, true)]) } else { mod0a });
+    let mod0 = xa_cmod_upd(mod0b, _objpfx, objid);
     let mod0e = xa_xao_seed_externs(extalist, mod0);
     let ifm = xa_xif_pick_item_metas(ifitems, None);
     let mod0m = xa_xif_apply_sigs(ifitems, xa_scan_pre_metas(ifm, mod0e));
@@ -4797,13 +4907,13 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
 }
 
 /// Compile one AArch64 module into `XAO1` text format.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None)
 }
 
 /// Compile one AArch64 module into `XAO6` binary format.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao6_a64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, true)
 }
@@ -4851,26 +4961,26 @@ pub fn xa_compile_rt_xao6_a64() -> Val {
 }
 
 /// Compile the embedded standard library for AArch64 into a `std_` `XAO1` object.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stdlib_xao_a64() -> Val {
     xa_compile_xao_a64_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
 /// Compile the embedded standard library for AArch64 into a `std_` `XAO6` object.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_stdlib_xao6_a64() -> Val {
     xa_compile_xao6_a64_core(xa_std_embedded_forms(), "std_", None, true, None)
 }
 
 /// Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
     xa_compile_xao_a64_core(forms, objid, head(u), None, tail(u))
 }
 
 /// Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_xao6_a64(forms: Val, objid: Val, extforms: Val) -> Val {
     let u = xa_xao_unpack_extforms(extforms);
     xa_compile_xao6_a64_core(forms, objid, head(u), None, tail(u))
@@ -4916,6 +5026,36 @@ pub fn xa_xif_strip_params(ps: Val, acc: Val) -> Val {
     }
 }
 
+/// Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
+pub fn xa_xif_params_typed_p(ps: Val) -> Val {
+    if pairp(ps).is_none() {
+        None
+    } else if pairp(head(ps)) {
+        true
+    } else {
+        xa_xif_params_typed_p(tail(ps))
+    }
+}
+
+/// Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
+    if (pairp(rawret) && al_truthy(xa_proper_list_p(rawret)) && pairp(tail(rawret)) && tail(tail(rawret)).is_none() && pairp(nth(1, rawret))) {
+        let t0 = head(rawret);
+        let p0 = nth(1, rawret);
+        let res_is_tp = ((!fntpset.is_none()) && (!(xa_sb_has_p("result", fntpset)).is_none()));
+        let ment_res = (if res_is_tp.is_none() { xa_ret_mentions_result_p(p0) } else { None });
+        if (symbolp(t0) && ((string_downcase(t0.to_string()) == "values") || (string_downcase(t0.to_string()) == "fn") || (string_downcase(t0.to_string()) == "struct"))) {
+            rawret
+        } else if (al_truthy(ment_res) || al_truthy(xa_ret_pred_head_p(p0))) {
+            t0
+        } else {
+            rawret
+        }
+    } else {
+        rawret
+    }
+}
+
 /// Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
 pub fn xa_xif_esc_line_rep(c: Val) -> Val {
     if (c == 92) {
@@ -4948,20 +5088,21 @@ pub fn xa_xif_esc_line(s: Val) -> Val {
     xa_xif_esc_line_loop(s, 0, s.len(), 0, None)
 }
 
-/// Format a typed, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line.
+/// Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+/// without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
-    let fname = string_downcase((nth(1, f)).to_string());
+    let hdr = nth(1, f);
+    let isgenfn = pairp(hdr);
+    let hinfo = (if al_truthy(isgenfn) { xa_parse_type_hdr(hdr, "Function error") } else { None });
+    let fname = (if al_truthy(isgenfn) { nth(0, hinfo) } else { string_downcase(hdr.to_string()) });
+    let fntpset = (if al_truthy(isgenfn) { xa_str_list_to_avl(nth(2, hinfo), None) } else { None });
     let params = nth(2, f);
-    let pr = xa_parse_typed_params_in(params, stypes, None, None, None, None, None);
-    let pu = xa_parse_param_uniques(params, None, None);
     let sig = xa_split_defun_sig(tail(tail(tail(f))));
-    let retsp = (if al_truthy(head(sig)) { xa_split_ret_refinement_in(nth(1, sig), stypes, true) } else { cons(None, None) });
-    let rawret = head(retsp);
-    let rtype = (if al_truthy(head(sig)) { xa_norm_type_val_in(rawret, stypes, true, None, true) } else { 0 });
-    let runiq = (if (al_truthy(head(sig)) && al_truthy(xa_type_is_unique_p(rawret))) { xa_type_unique_base(rawret) } else { None });
-    if (al_truthy(isgen) || al_truthy(nth(2, pr)) || (!(rtype == 0)) || al_truthy(tail(pu)) || (!runiq.is_none())) {
+    let hasret = head(sig);
+    let rawret = (if al_truthy(hasret) { xa_xif_strip_ret_ref(nth(1, sig), fntpset) } else { None });
+    if (al_truthy(isgen) || al_truthy(isgenfn) || al_truthy(hasret) || al_truthy(xa_xif_params_typed_p(params))) {
         let sp = xa_xif_strip_params(params, None);
-        let stub = (if al_truthy(head(sig)) { vec![sym("def"), nth(1, f), sp, sym("->"), rawret, None] } else { vec![sym("def"), nth(1, f), sp, None] });
+        let stub = (if al_truthy(hasret) { vec![sym("def"), hdr, sp, sym("->"), rawret, None] } else { vec![sym("def"), hdr, sp, None] });
         xa_cat5("S ", xa_xao_esc(fname), " ", xa_list_len(params).to_string(), concat(" ", xa_xif_esc_line(xa_std_format_sexp(stub)), "\n"))
     } else {
         None
@@ -4974,7 +5115,7 @@ pub fn xa_xif_sig_lines(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val)
         cons(acc, seen)
     } else {
         let f = head(defs);
-        let nm = string_downcase((nth(1, f)).to_string());
+        let nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
         if al_truthy(xa_sb_get(nm, seen)) {
             xa_xif_sig_lines(tail(defs), stypes, isgen, seen, acc)
         } else {
@@ -5016,7 +5157,7 @@ pub fn xa_xif_def_triggers(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
-        xa_xif_def_triggers(tail(defs), cons(string_downcase((nth(1, head(defs))).to_string()), acc))
+        xa_xif_def_triggers(tail(defs), cons(string_downcase((xa_def_hdr_name(nth(1, head(defs)))).to_string()), acc))
     }
 }
 
@@ -5065,7 +5206,7 @@ pub fn xa_xif_meta_lines(metas: Val, acc: Val) -> Val {
 }
 
 /// Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
-pub fn xa_xif_join_names(ns: Val, acc: Val) -> Val {
+pub fn xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList {
     if ns.is_none() {
         acc
     } else {
@@ -5108,18 +5249,22 @@ pub fn xa_xif_strip_def(f: Val) -> Val {
     }
 }
 
-/// Derive a module's `XIF1` cross-module interface (triggers, struct/data metas, and typed/unique signature stubs) for incremental XAO linking.
+/// Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 pub fn xa_xao_iface(forms0: Val) -> Val {
     let has_mac = xa_umac_has_defmacro_p(forms0);
     let has_mod = (if al_truthy(has_mac) { None } else { xa_mod_has_forms_p(forms0) });
-    let mforms = (if al_truthy(has_mac) { xa_expand_program(forms0) } else { (if al_truthy(has_mod) { xa_expand_modules(xa_xif_strip_forms(forms0, None)) } else { forms0 }) });
+    let mforms0 = (if al_truthy(has_mac) { xa_expand_program(forms0) } else { (if al_truthy(has_mod) { xa_expand_modules(xa_xif_strip_forms(forms0, None)) } else { forms0 }) });
+    let tares = xa_ta_xif_expand(mforms0);
+    let mforms = head(tares);
+    let tmetas = tail(tares);
     let sd0 = xa_xif_pick(mforms, vec!["struct", "defstruct", "data"], None);
     let sd = (if al_truthy(has_mac) { sd0 } else { xa_norm_vec_lits(sd0) });
     let stbl = xa_mac_collect_structs(sd, None);
     let exp = xa_mac_expand_top_loop(sd, stbl, cons(1, None), None);
-    let metas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta"], None);
-    let mod1 = xa_scan_pre_metas(metas, xa_cmod_new());
+    let sdmetas = xa_xif_pick(exp, vec!["__xa_struct_meta", "__xa_data_meta"], None);
+    let metas = xa_append_fast(tmetas, sdmetas);
+    let mod1 = xa_scan_pre_metas(sdmetas, xa_cmod_new());
     let tt = xa_cmod_typtbl(mod1);
     let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
     let gdefs = xa_xif_pick(exp, vec!["defun"], None);
@@ -5162,25 +5307,115 @@ pub fn xa_xif_record_xu(name: Val, pu: Val, mod_: Val) -> Val {
     }
 }
 
-/// Register a sibling module's `xif-sig` stub into the current module's uniqueness metadata and external type table.
-pub fn xa_xif_apply_sig(name: Val, stub: Val, mod_: Val) -> Val {
+/// Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
+pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if (pairp(x) && symbolp(head(x)) && pairp(tail(x))) {
+            let hs = string_downcase(head(x).to_string());
+            if ((hs == "vec") || (hs == "!vec") || (hs == "list") || (hs == "pvec") || (hs == "map") || (hs == "!map") || (hs == "pair") || (hs == "slice") || (hs == "fn")) {
+                true
+            } else if (hs == "values") {
+                xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
+            } else if (hs == "struct") {
+                xa_xif_raw_has_param_p(rem, stypes)
+            } else {
+                let tm = (if stypes.is_none() { None } else { xa_sb_get_val(concat(" ?typmeta:", hs), stypes) });
+                if ((!tm.is_none()) && (nth(0, tm) > 0)) {
+                    true
+                } else {
+                    xa_xif_raw_has_param_p(xa_rev_prepend(tail(x), rem), stypes)
+                }
+            }
+        } else if pairp(x) {
+            xa_xif_raw_has_param_p(cons(head(x), cons(tail(x), rem)), stypes)
+        } else {
+            xa_xif_raw_has_param_p(rem, stypes)
+        }
+    }
+}
+
+/// Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
+pub fn xa_xif_record_gfn(fname: Val, rawptypes: Val, rawret: Val, hasret: Val, fntps: Val, need_gen: Val, mod_: Val) -> Val {
+    let tt = xa_cmod_typtbl(mod_);
+    let ft = (if tt.is_none() { None } else { head(tt) });
+    let st0 = (if tt.is_none() { None } else { head(tail(tt)) });
+    let st1 = (if ((al_truthy(need_gen) || (!fntps.is_none())) && (st0.is_none() || (xa_sb_get(" ?has_gen", st0)).is_none())) { xa_sb_put(" ?has_gen", true, st0) } else { st0 });
+    if (st1.is_none() || (xa_sb_get(" ?has_gen", st1)).is_none()) {
+        mod_
+    } else {
+        let st2 = xa_sb_put(concat(" ?gfn:", fname), cons(rawptypes, (if al_truthy(hasret) { rawret } else { None })), st1);
+        let st3 = (if fntps.is_none() { st2 } else { xa_sb_put(concat(" ?gfntp:", fname), fntps, st2) });
+        xa_cmod_set_typtbl(mod_, vec![ft, st3])
+    }
+}
+
+/// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+pub fn xa_xif_type_known_p(rawt: Val, stypes: Val, fntpset: Val) -> Val {
+    xa_is_type_expr_loop(vec![cons(rawt, None)], stypes, true, fntpset, true, None)
+}
+
+/// Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
+pub fn xa_xif_sanitize_params(ps: Val, stypes: Val, fntpset: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        if (pairp(p) && pairp(tail(p)) && (xa_xif_type_known_p(nth(1, p), stypes, fntpset)).is_none()) {
+            xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(head(p), acc))
+        } else {
+            xa_xif_sanitize_params(tail(ps), stypes, fntpset, cons(p, acc))
+        }
+    }
+}
+
+/// Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
+pub fn xa_xif_apply_sig_if(name: Val, stub0: Val, ifm: Val, mod_: Val) -> Val {
+    let stub = (if ifm.is_none() { stub0 } else { {
+    let ex = xa_expand_type_aliases_if(vec![stub0], ifm);
+    if pairp(ex) {
+        head(ex)
+    } else {
+        stub0
+    }
+} });
     let tt0 = xa_cmod_typtbl(mod_);
     let stypes = (if tt0.is_none() { None } else { head(tail(tt0)) });
-    let params = nth(2, stub);
-    let pr = xa_parse_typed_params_in(params, stypes, None, None, None, None, None);
-    let pu = xa_parse_param_uniques(params, None, None);
+    let hdr = (if pairp(tail(stub)) { nth(1, stub) } else { None });
+    let isgenfn = pairp(hdr);
+    let hinfo = (if al_truthy(isgenfn) { xa_parse_type_hdr(hdr, "Function error") } else { None });
+    let fntps = (if al_truthy(isgenfn) { nth(2, hinfo) } else { None });
+    let fntpset = (if al_truthy(isgenfn) { xa_str_list_to_avl(fntps, None) } else { None });
+    let rawparams = nth(2, stub);
+    let pu = xa_parse_param_uniques(rawparams, None, None);
+    let params = xa_xif_sanitize_params(rawparams, stypes, fntpset, None);
+    let pr = xa_parse_typed_params_tp(params, stypes, fntpset, None, None, None, None, None);
     let sig = xa_split_defun_sig(tail(tail(tail(stub))));
-    let rawret = (if al_truthy(head(sig)) { nth(1, sig) } else { None });
-    let rtype = (if al_truthy(head(sig)) { xa_norm_type_val_in(rawret, stypes, true, None, true) } else { 0 });
-    let runiq = (if (al_truthy(head(sig)) && al_truthy(xa_type_is_unique_p(rawret))) { xa_type_unique_base(rawret) } else { None });
-    let sname = (if (pairp(tail(stub)) && symbolp(nth(1, stub))) { (nth(1, stub)).to_string() } else { name });
+    let rawret0 = (if al_truthy(head(sig)) { nth(1, sig) } else { None });
+    let ret_ok = (if al_truthy(head(sig)) { xa_xif_type_known_p(rawret0, stypes, fntpset) } else { None });
+    let rawret = (if al_truthy(ret_ok) { rawret0 } else { None });
+    let rtype = (if al_truthy(ret_ok) { xa_norm_type_val_in(rawret, stypes, true, fntpset, true) } else { 0 });
+    let runiq = (if (al_truthy(head(sig)) && al_truthy(xa_type_is_unique_p(rawret0))) { xa_type_unique_base(rawret0) } else { None });
+    let sname = (if al_truthy(isgenfn) { head(hdr).to_string() } else { (if symbolp(hdr) { hdr.to_string() } else { name }) });
+    let rawptypes = nth(4, pr);
+    let need_gen = (if al_truthy(isgenfn) { isgenfn } else { xa_xif_raw_has_param_p((if al_truthy(ret_ok) { cons(rawret, rawptypes) } else { rawptypes }), stypes) });
     let mod1 = xa_xif_record_xu(name, head(pu), xa_scan_record_fnmeta(sname, cons(tail(pu), head(pu)), runiq, None, mod_));
     let mod2 = xa_xif_put_extft(name, nth(1, pr), rtype, nth(2, pr), mod1);
+    let mod3 = (if (sname == name) { mod2 } else { xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2) });
+    let mod4 = xa_xif_record_gfn(name, rawptypes, rawret, ret_ok, fntps, need_gen, mod3);
     if (sname == name) {
-        mod2
+        mod4
     } else {
-        xa_xif_put_extft(sname, nth(1, pr), rtype, nth(2, pr), mod2)
+        xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
     }
+}
+
+/// Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
+pub fn xa_xif_apply_sig(name: Val, stub: Val, mod_: Val) -> Val {
+    xa_xif_apply_sig_if(name, stub, None, mod_)
 }
 
 /// Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
@@ -5203,27 +5438,32 @@ pub fn xa_xif_put_extft(name: Val, ptypes: Val, rtype: Val, hastyp: Val, mod_: V
     }
 }
 
-/// Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
-pub fn xa_xif_apply_sigs(items: Val, mod_: Val) -> Val {
+/// Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata.
+pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
     if items.is_none() {
         mod_
     } else {
         let it = head(items);
         if al_truthy(xa_xif_item_kind_p(it, "xif-sig")) {
-            xa_xif_apply_sigs(tail(items), xa_xif_apply_sig(nth(1, it), nth(3, it), mod_))
+            xa_xif_apply_sigs_loop(tail(items), ifm, xa_xif_apply_sig_if(nth(1, it), nth(3, it), ifm, mod_))
         } else {
-            xa_xif_apply_sigs(tail(items), mod_)
+            xa_xif_apply_sigs_loop(tail(items), ifm, mod_)
         }
     }
 }
 
+/// Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
+pub fn xa_xif_apply_sigs(items: Val, mod_: Val) -> Val {
+    xa_xif_apply_sigs_loop(items, xa_xif_pick_item_metas(items, None), mod_)
+}
+
 /// Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-pub fn xa_uxd_ws_p(ch: Val) -> Val {
+pub fn xa_uxd_ws_p(ch: i64) -> bool {
     ((ch == 32) || ((ch == 9) || (ch == 13)))
 }
 
 /// Advance an index past leading horizontal whitespace in a daemon manifest line.
-pub fn xa_uxd_skip_ws_l(s: Val, i: Val, end: Val) -> Val {
+pub fn xa_uxd_skip_ws_l(s: String, i: i64, end: i64) -> i64 {
     if (i >= end) {
         i
     } else if al_truthy(xa_uxd_ws_p(al_at(s, i))) {
@@ -5234,7 +5474,7 @@ pub fn xa_uxd_skip_ws_l(s: Val, i: Val, end: Val) -> Val {
 }
 
 /// Trim trailing horizontal whitespace from a daemon manifest line.
-pub fn xa_uxd_trim_ws_r(s: Val, l0: Val, i: Val) -> Val {
+pub fn xa_uxd_trim_ws_r(s: String, l0: i64, i: i64) -> i64 {
     if (i <= l0) {
         i
     } else if al_truthy(xa_uxd_ws_p(al_at(s, (i - 1)))) {
@@ -5245,7 +5485,7 @@ pub fn xa_uxd_trim_ws_r(s: Val, l0: Val, i: Val) -> Val {
 }
 
 /// Join a base directory and relative file path for daemon manifest resolution.
-pub fn xa_uxd_join_path(dir: Val, rel: Val) -> Val {
+pub fn xa_uxd_join_path(dir: String, rel: String) -> String {
     if (dir == ".") {
         rel
     } else if (dir == "/") {
@@ -5304,7 +5544,7 @@ pub fn xa_uxd_read_manifest(mpath: Val, cwd: Val) -> Val {
 }
 
 /// Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
-pub fn xa_uxd_one_line_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+pub fn xa_uxd_one_line_loop(s: String, i: i64, n: i64, acc: XaCompStrList) -> String {
     if (i >= n) {
         xa_join_rev(acc)
     } else {
@@ -5315,7 +5555,7 @@ pub fn xa_uxd_one_line_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Sanitize an arbitrary message string into a single-line daemon response.
-pub fn xa_uxd_one_line(s: Val) -> Val {
+pub fn xa_uxd_one_line(s: String) -> String {
     xa_uxd_one_line_loop(s, 0, s.len(), None)
 }
 
@@ -5327,12 +5567,12 @@ pub fn xa_uxd_reply_close(cfd: Val, msg: Val) -> Val {
 }
 
 /// Verify a single capability token requested for daemon eval is empty or `none`.
-pub fn xa_uxd_eval_cap_safe_p(c: Val) -> Val {
+pub fn xa_uxd_eval_cap_safe_p(c: String) -> bool {
     ((c == "") || (c == "none"))
 }
 
 /// Verify every comma-separated capability token in a daemon eval request is safe (`none`).
-pub fn xa_uxd_eval_caps_list_ok_p(xs: Val) -> Val {
+pub fn xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool {
     if xs.is_none() {
         true
     } else if al_truthy(xa_uxd_eval_cap_safe_p(head(xs))) {
@@ -5362,11 +5602,11 @@ pub fn xa_uxd_absolute_path_p(path: Val) -> Val {
     (stringp(path) && ((path.len() > 0) && (al_at(path, 0) == 47)))
 }
 
-/// Validate a 13-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
+/// Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
 // !caps: !fs
 pub fn xa_uxd_read_compile_req(req: Val, fingerprint: Val) -> Val {
     let rlen = xa_list_len(req);
-    if ((!(rlen == 13)) || (!(nth(11, req) == fingerprint))) {
+    if (((!(rlen == 13)) && (!(rlen == 14))) || (!(nth(11, req) == fingerprint))) {
         cons(None, "bad compile request or compiler identity mismatch")
     } else {
         let src_path = nth(1, req);
@@ -5395,9 +5635,11 @@ pub fn xa_uxd_handle_compile_pre(forms: Val, req: Val, pfx: Val) -> Val {
     let contracts = nth(7, req);
     let trace_fn = nth(8, req);
     let prof = nth(10, req);
+    let no_tc = (!(xa_nth_safe(13, req)).is_none());
     let cspec = (if caps.is_none() { None } else { xa_parse_caps_spec(caps) });
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
-    let cflags = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let cflags0 = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let cflags = xa_cflags_with_no_tc(cflags0, no_tc);
     let packed = xa_compile_stream_opts3_pre(forms, pfx, shk, prof, pure, o2, cflags);
     let _ = xa_write_elf_raw(out_path, packed);
     concat("OK ", concat(head(packed).to_string(), "\n"))
@@ -5435,9 +5677,10 @@ pub fn xa_uxd_handle_compile(cfd: Val, req: Val, pfx: Val, fingerprint: Val) -> 
     }
 }
 
-/// Parse and clamp a daemon `(eval ...)` request (checking capability safety, 64 MiB mem cap, and 10M step cap).
+/// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
 pub fn xa_uxd_eval_parse(req: Val) -> Val {
-    if (xa_list_len(req) < 7) {
+    let rlen = xa_list_len(req);
+    if ((!(rlen == 7)) && (!(rlen == 8))) {
         cons(None, "bad eval request")
     } else {
         let forms_raw = nth(1, req);
@@ -5446,6 +5689,7 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
         let caps = nth(4, req);
         let mb_raw = nth(5, req);
         let ms_raw = nth(6, req);
+        let no_tc = (!(xa_nth_safe(7, req)).is_none());
         if stringp(fn_name).is_none() {
             cons(None, "bad eval fn name")
         } else if xa_uxd_eval_caps_ok_p(caps).is_none() {
@@ -5462,7 +5706,7 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
         head(ap)
     }
 } }) } else { args_raw });
-            cons(true, vec![forms, fn_name, args, (if caps.is_none() { "none" } else { caps }), max_bytes, max_steps])
+            cons(true, vec![forms, fn_name, args, (if caps.is_none() { "none" } else { caps }), max_bytes, max_steps, no_tc])
         }
     }
 }
@@ -5496,10 +5740,26 @@ pub fn xa_uxd_eval_worker() -> Val {
     xa_uxd_run_eval(read_line())
 }
 
+/// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to check whether its optional 8th element requests `--no-typecheck`.
+pub fn xa_uxd_eval_no_tc_p(line: String) -> bool {
+    let pres = xa_std_parse_lisp_try(line);
+    if (!(al_eq(al_at(pres, 0), sym("ok")))) {
+        None
+    } else {
+        let parsed = al_at(pres, 1);
+        if (pairp(head(parsed)) && tail(parsed).is_none() && al_eq(head(head(parsed)), sym("eval"))) {
+            (!(xa_nth_safe(7, head(parsed))).is_none())
+        } else {
+            None
+        }
+    }
+}
+
 /// Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 // !caps: (!exec !net)
-pub fn xa_uxd_handle_eval(cfd: Val, line: Val) -> Val {
-    let res = sys_exec(vec!["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"], concat(line, "\n"));
+pub fn xa_uxd_handle_eval(cfd: Val, line: String) -> Val {
+    let cmd = (if al_truthy(xa_uxd_eval_no_tc_p(line)) { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" } else { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker" });
+    let res = sys_exec(vec!["/bin/sh", "-c", cmd], concat(line, "\n"));
     let out = head(tail(res));
     if ((head(res) == 0) && (out.len() > 0) && (out.len() <= 262144)) {
         xa_uxd_reply_close(cfd, concat(xa_uxd_one_line(out), "\n"))
@@ -5508,12 +5768,10 @@ pub fn xa_uxd_handle_eval(cfd: Val, line: Val) -> Val {
     }
 }
 
-/// Parse a `(compile-v2 ...)` wire line safely inside `xa-try` and hand it off to `xa-uxd-handle-compile`.
+/// Parse a `(compile-v2 ...)` wire line safely via pure `xa-std-parse-lisp-try` and hand it off to `xa-uxd-handle-compile`.
 // !caps: (!try !fs !net !jit)
-pub fn xa_uxd_dispatch_compile(cfd: Val, line: Val, pfx: Val, fingerprint: Val) -> Val {
-    let pres = xa_try((|| {
-    xa_std_parse_lisp(line)
-}));
+pub fn xa_uxd_dispatch_compile(cfd: Val, line: String, pfx: Val, fingerprint: Val) -> Val {
+    let pres = xa_std_parse_lisp_try(line);
     if (!(al_eq(al_at(pres, 0), sym("ok")))) {
         xa_uxd_reply_close(cfd, "ERR parse error\n")
     } else {
@@ -5585,32 +5843,38 @@ pub fn xa_unix_daemon_serve(sock_path: Val) -> Val {
     }
 }
 
-/// Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-pub fn xa_filter_user_funnames(names: Val, acc: Val) -> Val {
-    if names.is_none() {
+/// Tail-recursive generic list filter retaining elements satisfying `pred` in original order.
+pub fn xa_comp_filter_list<A>(pred: XaCompPred<A>, xs: Vec<A>, acc: Vec<A>) -> Vec<A> {
+    if xs.is_none() {
         reverse(acc)
     } else {
-        let nm = head(names);
-        if ((nm.len() >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) {
-            xa_filter_user_funnames(tail(names), acc)
+        let x = head(xs);
+        if al_truthy(pred(x)) {
+            xa_comp_filter_list(pred, tail(xs), cons(x, acc))
         } else {
-            xa_filter_user_funnames(tail(names), cons(nm, acc))
+            xa_comp_filter_list(pred, tail(xs), acc)
         }
     }
 }
 
+/// Predicate recognizing embedded `xa-std-*` stdlib function names.
+pub fn xa_comp_std_funname_p(nm: String) -> bool {
+    ((nm.len() >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-"))
+}
+
+/// Predicate recognizing non-stdlib (user/compiler) function names.
+pub fn xa_comp_user_funname_p(nm: String) -> bool {
+    (!al_truthy(xa_comp_std_funname_p(nm)))
+}
+
+/// Filter module function names to exclude embedded `xa-std-*` stdlib functions for Lean 4 IR export.
+pub fn xa_filter_user_funnames(names: XaCompStrList, acc: XaCompStrList) -> XaCompStrList {
+    xa_comp_filter_list(xa_comp_user_funname_p, names, acc)
+}
+
 /// Filter module function names to keep only embedded `xa-std-*` stdlib functions for Lean 4 IR export.
-pub fn xa_filter_std_funnames(names: Val, acc: Val) -> Val {
-    if names.is_none() {
-        reverse(acc)
-    } else {
-        let nm = head(names);
-        if ((nm.len() >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) {
-            xa_filter_std_funnames(tail(names), cons(nm, acc))
-        } else {
-            xa_filter_std_funnames(tail(names), acc)
-        }
-    }
+pub fn xa_filter_std_funnames(names: XaCompStrList, acc: XaCompStrList) -> XaCompStrList {
+    xa_comp_filter_list(xa_comp_std_funname_p, names, acc)
 }
 
 /// Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
@@ -5875,15 +6139,18 @@ pub fn xa_lean_format_live_ir(items: Val) -> Val {
 }
 
 /// Compile forms separating stdlib (`optstd`) and user (`optuser`) IR + `udata` for Lean 4 live-IR verification.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_build_user_ir_for_lean(forms: Val, o2: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let pforms = xa_prep_forms(uforms);
+    let no_tc = xa_cli_no_typecheck_p();
+    let cflags = xa_cflags_with_no_tc(None, no_tc);
     let mod0a = xa_cmod_new();
-    let xcmo2 = (if al_truthy(o2) { vec![true, None, None, None] } else { None });
+    let xcmo2 = (if (al_truthy(o2) || (!cflags.is_none())) { vec![o2, None, None, cflags] } else { None });
     let mod0 = xa_cmod_upd(mod0a, _o2, xcmo2);
     let mod1 = xa_scan_top_loop_pre(pforms, mod0);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None)), None);
+    let _prety = (if al_truthy(o2) { xa_o2_precheck_types(mod1s) } else { None });
     let mod1t = (if al_truthy(o2) { xa_check_fn_caps_mod(xa_o2_transform_mod(mod1s), None) } else { mod1s });
     let mod1f = xa_infer_fixparams(mod1t);
     let mod1ty = xa_infer_types_mod(mod1f);
@@ -5910,7 +6177,7 @@ pub fn xa_build_user_ir_for_lean(forms: Val, o2: Val) -> Val {
 }
 
 /// Relax full runtime, stdlib, user code, and data sections to compute exact VAs and emit a Lean 4 verification file.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_dump_ir_lean_core(forms: Val, o2: Val) -> Val {
     let pfx = xa_rt_build_prefix();
     let rtrcode = head(pfx);
@@ -5949,19 +6216,19 @@ pub fn xa_dump_ir_lean_core(forms: Val, o2: Val) -> Val {
 }
 
 /// Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O1`.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_dump_ir_lean(forms: Val) -> Val {
     xa_dump_ir_lean_core(forms, None)
 }
 
 /// Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O2`.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_dump_ir_lean_o2(forms: Val) -> Val {
     xa_dump_ir_lean_core(forms, true)
 }
 
 /// Compile forms at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_ir_lean_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_ir_lean_core(forms, None);
     let _ = write_file(out_path, src);
@@ -5969,7 +6236,7 @@ pub fn xa_dump_ir_lean_to(forms: Val, out_path: Val) -> Val {
 }
 
 /// Compile forms at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_ir_lean_o2_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_ir_lean_core(forms, true);
     let _ = write_file(out_path, src);
@@ -6104,7 +6371,7 @@ pub fn xa_ir_sexp_list(insts: Val) -> Val {
 }
 
 /// Build `(xa-ir-dump <o2?> <std-ir> <user-ir>)` S-expression text for differential and encoder tooling.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_dump_ir_sexp_core(forms: Val, o2: Val) -> Val {
     let uir = xa_build_user_ir_for_lean(forms, o2);
     let optstd = xa_norm_insts(head(uir));
@@ -6116,7 +6383,7 @@ pub fn xa_dump_ir_sexp_core(forms: Val, o2: Val) -> Val {
 }
 
 /// Dump `-O1` compiled IR as S-expressions to `out-path`.
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_ir_sexp_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_ir_sexp_core(forms, None);
     let _ = write_file(out_path, src);
@@ -6124,7 +6391,7 @@ pub fn xa_dump_ir_sexp_to(forms: Val, out_path: Val) -> Val {
 }
 
 /// Dump `-O2` compiled IR as S-expressions to `out-path`.
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_ir_sexp_o2_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_ir_sexp_core(forms, true);
     let _ = write_file(out_path, src);
@@ -6590,13 +6857,21 @@ pub fn xa_umac_index_helpers_in(forms: Val, vmap: Val, tmap: Val, allow_pre: Val
         let f = head(forms);
         if (pairp(f) && al_truthy(xa_proper_list_p(f)) && symbolp(head(f)) && pairp(tail(f))) {
             let hn = string_downcase(head(f).to_string());
-            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xa_list_len(f) >= 4) && symbolp(nth(1, f))) {
+            if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) && (xa_list_len(f) >= 4) && (!(xa_def_hdr_name(nth(1, f))).is_none())) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
-                let nm = string_downcase((nth(1, f)).to_string());
+                let nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
                 if (al_truthy(nth(2, sig)) || al_truthy(xa_umac_xam_bad_p(nm, allow_pre))) {
                     xa_umac_index_helpers_in(tail(forms), vmap, tmap, allow_pre)
                 } else {
                     xa_umac_index_helpers_in(tail(forms), xa_avl_put(nm, f, vmap), tmap, allow_pre)
+                }
+            } else if ((hn == "type") && (xa_list_len(f) == 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+                let hinfo = xa_parse_type_hdr(nth(1, f), "Type error");
+                let tn = nth(0, hinfo);
+                if al_truthy(xa_umac_xam_bad_p(tn, allow_pre)) {
+                    xa_umac_index_helpers_in(tail(forms), vmap, tmap, allow_pre)
+                } else {
+                    xa_umac_index_helpers_in(tail(forms), vmap, xa_avl_put(tn, f, tmap), allow_pre)
                 }
             } else if (((hn == "struct") || (hn == "defstruct")) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
@@ -7005,6 +7280,8 @@ pub fn xa_umac_helper_extra_syms(hf: Val, vmap: Val) -> Val {
         xa_umac_struct_field_type_syms(tail(tail(hf)), None)
     } else if (hhd == "data") {
         xa_umac_data_var_type_syms(tail(tail(hf)), None)
+    } else if (hhd == "type") {
+        xa_umac_tag_type_syms(xa_umac_all_syms_loop(vec![nth(2, hf)], None), None)
     } else if ((hhd == "def") || (hhd == "defun") || (hhd == "def-") || (hhd == "defun-local")) {
         let sig = xa_split_defun_sig(tail(tail(tail(hf))));
         let hlex = xa_umac_bind_ps_avl(nth(2, hf), None);
@@ -7057,7 +7334,7 @@ pub fn xa_umac_reach_loop(todo: Val, vmap: Val, tmap: Val, all_mset: Val, vseen:
             } else {
                 let hf = tail(hit);
                 let hhd = string_downcase(head(hf).to_string());
-                let is_type = ((hhd == "struct") || ((hhd == "defstruct") || (hhd == "data")));
+                let is_type = ((hhd == "struct") || ((hhd == "defstruct") || ((hhd == "data") || (hhd == "type"))));
                 let hnm0 = string_downcase((if pairp(nth(1, hf)) { head(nth(1, hf)) } else { nth(1, hf) }).to_string());
                 let vseen1 = (if al_truthy(is_type) { xa_avl_put(nm, true, vseen) } else { xa_avl_put(nm, true, xa_avl_put(hnm0, true, vseen)) });
                 let tseen1 = (if al_truthy(is_type) { xa_avl_put(hnm0, true, tseen) } else { tseen });
@@ -7067,7 +7344,8 @@ pub fn xa_umac_reach_loop(todo: Val, vmap: Val, tmap: Val, all_mset: Val, vseen:
                 let hbody = (if (al_truthy(is_def) && already.is_none()) { nth(4, xa_split_defun_sig(tail(tail(tail(hf))))) } else { None });
                 let hlex = (if (al_truthy(is_def) && already.is_none()) { xa_umac_bind_ps_avl(nth(2, hf), None) } else { None });
                 let hsyms0 = (if al_truthy(already) { None } else { xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(hbody, hlex, None), None), None) });
-                let hsyms = (if al_truthy(already) { None } else { xa_rev_prepend(xa_umac_helper_extra_syms(hf, vmap), hsyms0) });
+                let hsyms1 = (if (al_truthy(is_def) && already.is_none()) { xa_umac_filter_type_syms(xa_umac_all_syms_loop(vec![hbody], None), tmap, hsyms0) } else { hsyms0 });
+                let hsyms = (if al_truthy(already) { None } else { xa_rev_prepend(xa_umac_helper_extra_syms(hf, vmap), hsyms1) });
                 xa_umac_reach_loop(xa_rev_prepend(hsyms, rem), vmap, tmap, all_mset, vseen1, tseen1, facc1)
             }
         }
@@ -7081,7 +7359,7 @@ pub fn xa_umac_merge_helpers(hfs: Val, hseen: Val, acc: Val) -> Val {
     } else {
         let hf = head(hfs);
         let hhd = string_downcase(head(hf).to_string());
-        let is_type = ((hhd == "struct") || ((hhd == "defstruct") || (hhd == "data")));
+        let is_type = ((hhd == "struct") || ((hhd == "defstruct") || ((hhd == "data") || (hhd == "type"))));
         let hnm0 = string_downcase((if pairp(nth(1, hf)) { head(nth(1, hf)) } else { nth(1, hf) }).to_string());
         let vs = head(hseen);
         let ts = tail(hseen);
@@ -7128,6 +7406,20 @@ pub fn xa_umac_collect_macros(forms: Val, mset: Val, macs: Val) -> Val {
     }
 }
 
+/// Filter symbol names against `tmap` so type aliases and structs referenced in `defmacro`/helper `let` bindings are pulled into the sandbox.
+pub fn xa_umac_filter_type_syms(syms: Val, tmap: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        acc
+    } else {
+        let nm = head(syms);
+        if (!(xa_avl_get(nm, tmap)).is_none()) {
+            xa_umac_filter_type_syms(tail(syms), tmap, cons(cons(true, nm), acc))
+        } else {
+            xa_umac_filter_type_syms(tail(syms), tmap, acc)
+        }
+    }
+}
+
 /// Partition active macros into those ready to compile now (no dependencies on unexpanded macros) and those deferred to later waves.
 pub fn xa_umac_split_ready(macs: Val, all_mset: Val, vmap: Val, tmap: Val, ready: Val, defer: Val, hseen: Val, hacc: Val) -> Val {
     if macs.is_none() {
@@ -7136,8 +7428,10 @@ pub fn xa_umac_split_ready(macs: Val, all_mset: Val, vmap: Val, tmap: Val, ready
         let mf = head(macs);
         let body = tail(tail(tail(mf)));
         let mlex = xa_umac_bind_ps_avl(nth(2, mf), None);
+        let all_s = xa_umac_all_syms_loop(vec![body], None);
         let bsyms0 = xa_umac_tag_val_syms(xa_umac_scan_eval_syms(xa_umac_push_lex_list(body, mlex, None), None), None);
-        let bsyms = xa_umac_filter_data_syms(xa_umac_all_syms_loop(vec![body], None), vmap, bsyms0);
+        let bsyms1 = xa_umac_filter_data_syms(all_s, vmap, bsyms0);
+        let bsyms = xa_umac_filter_type_syms(all_s, tmap, bsyms1);
         let rr = xa_umac_reach_loop(bsyms, vmap, tmap, all_mset, None, None, None);
         if head(rr).is_none() {
             xa_umac_split_ready(tail(macs), all_mset, vmap, tmap, ready, cons(mf, defer), hseen, hacc)
@@ -8706,6 +9000,12 @@ pub fn xa_xao_index_unit_helpers(forms: Val, uid: Val, rmap: Val, hmap: Val, tma
                 let h2 = xa_umac_add_data_ops(tail(tail(f)), tagf, h1);
                 let t1 = xa_avl_put(tn, tagf, tmap);
                 xa_xao_index_unit_helpers(tail(forms), uid, rmap, h2, t1, priv_raw, pub_raw)
+            } else if ((hn == "type") && (xa_list_len(f) == 3) && (symbolp(nth(1, f)) || (pairp(nth(1, f)) && symbolp(head(nth(1, f)))))) {
+                let hinfo = xa_parse_type_hdr(nth(1, f), "Type error");
+                let tn = nth(0, hinfo);
+                let tagf = cons(uid, f);
+                let t1 = xa_avl_put(tn, tagf, tmap);
+                xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, t1, priv_raw, pub_raw)
             } else {
                 xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, tmap, priv_raw, pub_raw)
             }
@@ -8798,7 +9098,7 @@ pub fn xa_xao_index_mac_map(tmacs: Val, acc: Val) -> Val {
 }
 
 /// Linear membership test checking whether `target` occurs in a list of lowercase symbol strings.
-pub fn xa_xao_sym_in_list_p(target: Val, xs: Val) -> Val {
+pub fn xa_xao_sym_in_list_p(target: String, xs: XaCompStrList) -> bool {
     if xs.is_none() {
         None
     } else if (head(xs) == target) {
@@ -8823,8 +9123,8 @@ pub fn xa_xao_filter_tagged_data_syms(syms: Val, hmap: Val, acc: Val) -> Val {
     }
 }
 
-/// Gather initial helper-dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
-pub fn xa_xao_seed_mac_syms(tmacs: Val, hmap: Val, acc: Val) -> Val {
+/// Gather initial helper and type-alias dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
+pub fn xa_xao_seed_mac_syms(tmacs: Val, hmap: Val, tmap: Val, acc: Val) -> Val {
     if tmacs.is_none() {
         acc
     } else {
@@ -8835,8 +9135,9 @@ pub fn xa_xao_seed_mac_syms(tmacs: Val, hmap: Val, acc: Val) -> Val {
         let all_s = xa_umac_all_syms_loop(vec![body], None);
         let acc0 = xa_umac_tag_val_syms(bsyms, acc);
         let acc1 = xa_xao_filter_tagged_data_syms(all_s, hmap, acc0);
-        let acc2 = (if al_truthy(xa_xao_sym_in_list_p("defmacro", all_s)) { xa_umac_tag_val_syms(all_s, acc1) } else { acc1 });
-        xa_xao_seed_mac_syms(tail(tmacs), hmap, acc2)
+        let acc1b = xa_umac_filter_type_syms(all_s, tmap, acc1);
+        let acc2 = (if al_truthy(xa_xao_sym_in_list_p("defmacro", all_s)) { xa_umac_tag_val_syms(all_s, acc1b) } else { acc1b });
+        xa_xao_seed_mac_syms(tail(tmacs), hmap, tmap, acc2)
     }
 }
 
@@ -8847,6 +9148,8 @@ pub fn xa_xao_tagged_extra_syms(hf: Val, hmap: Val) -> Val {
         xa_umac_struct_field_type_syms(tail(tail(hf)), None)
     } else if (hhd == "data") {
         xa_umac_data_var_type_syms(tail(tail(hf)), None)
+    } else if (hhd == "type") {
+        xa_umac_tag_type_syms(xa_umac_all_syms_loop(vec![nth(2, hf)], None), None)
     } else if ((hhd == "def") || (hhd == "defun") || (hhd == "def-") || (hhd == "defun-local")) {
         let sig = xa_split_defun_sig(tail(tail(tail(hf))));
         let hlex = xa_umac_bind_ps_avl(nth(2, hf), None);
@@ -8913,7 +9216,7 @@ pub fn xa_xao_reach_all(todo: Val, hmap: Val, tmap: Val, mmap: Val, vseen: Val, 
                         let uid = head(tagf);
                         let hf = tail(tagf);
                         let hhd = string_downcase(head(hf).to_string());
-                        let is_type = ((hhd == "struct") || ((hhd == "defstruct") || (hhd == "data")));
+                        let is_type = ((hhd == "struct") || ((hhd == "defstruct") || ((hhd == "data") || (hhd == "type"))));
                         let hnm0 = string_downcase((if pairp(nth(1, hf)) { head(nth(1, hf)) } else { nth(1, hf) }).to_string());
                         let fkey = concat(uid.to_string(), concat(":", hnm0));
                         if al_truthy(is_type) {
@@ -9239,7 +9542,7 @@ pub fn xa_xao_macro_prelude(units: Val) -> Val {
         None
     } else {
         let mmap0 = xa_xao_index_mac_map(tmacs0, None);
-        let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, None);
+        let todo0 = xa_xao_seed_mac_syms(tmacs0, hmap, tmap, None);
         let helpers0 = xa_xao_reach_all(todo0, hmap, tmap, mmap0, cons(None, None), cons(None, None), None, None);
         let mgset = xa_xao_macgen_set(tmacs0, None);
         if mgset.is_none() {
@@ -9255,7 +9558,7 @@ pub fn xa_xao_macro_prelude(units: Val) -> Val {
             let extra_tmacs = xa_xao_harvest_macgen_units(uinfos, mgset, base_forms, mset0, rmaps, mset0, None);
             let tmacs1 = (if extra_tmacs.is_none() { tmacs0 } else { xa_append_fast(tmacs0, reverse(extra_tmacs)) });
             let mmap1 = xa_xao_index_mac_map(tmacs1, None);
-            let todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, None));
+            let todo1 = xa_rev_prepend(al_todo, xa_xao_seed_mac_syms(tmacs1, hmap, tmap, None));
             let helpers1 = xa_xao_reach_all(todo1, hmap, tmap, mmap1, cons(None, None), cons(None, None), None, None);
             let mg_seen = xa_xao_alias_names_set(mg_aliases, None);
             let pal = xa_xao_collect_pub_aliases(helpers1, pub_raw, mg_seen, None);
@@ -9439,7 +9742,7 @@ pub fn xa_air_drv_join_errs(errs: Val, acc: Val) -> Val {
 
 /// Convert a legacy compiler type code (`1` -> `i64`, primitive string -> symbol; skip struct/adt/bool) for AIR def reconstruction.
 pub fn xa_air_type_code_to_sym(tc: Val) -> Val {
-    if (tc.is_none() || (tc == 0) || (tc == "bool")) {
+    if (tc.is_none() || (tc == 0) || (tc == "bool") || (tc == "pvec")) {
         None
     } else if (tc == 1) {
         sym("i64")
@@ -9465,7 +9768,7 @@ pub fn xa_air_in_str_list_p(s: Val, xs: Val) -> Val {
     }
 }
 
-/// Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
+/// Synthesize an explicit S-expression runtime type-check predicate for a struct, ADT, or `pvec` annotation lowered to AIR.
 pub fn xa_air_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
     xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod)
 }
@@ -9525,6 +9828,20 @@ pub fn xa_air_caps_to_form(dcaps: Val, acc: Val) -> Val {
         }
     } else {
         xa_air_caps_to_form(tail(dcaps), cons(string_to_symbol(concat("!", head(dcaps))), acc))
+    }
+}
+
+/// Check whether any parameter type in `ptypes` needs a reconstructed struct, ADT, or `pvec` runtime guard.
+pub fn xa_air_has_struct_param_p(ptypes: Val, cmod: Val) -> Val {
+    if ptypes.is_none() {
+        None
+    } else {
+        let pt = head(ptypes);
+        if (stringp(pt) && (!(xa_air_struct_guard_expr(sym("p"), pt, cmod)).is_none())) {
+            true
+        } else {
+            xa_air_has_struct_param_p(tail(ptypes), cmod)
+        }
     }
 }
 
@@ -9635,10 +9952,15 @@ pub fn xa_air_build_data_map_loop(items: Val, acc: Val) -> Val {
     }
 }
 
+/// Identify the six additional public stdlib result/lookup helpers retained when referenced in AIR builds.
+pub fn xa_air_extra_pub_std_p(nm: Val) -> Val {
+    ((nm == "map-get-or") || ((nm == "get-or") || ((nm == "vec-get-or") || ((nm == "pvec-get-or") || ((nm == "list-head-or") || (nm == "try-parse-lisp"))))))
+}
+
 /// Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots.
 pub fn xa_air_embedded_std_fn_p(nm: Val, locals: Val) -> Val {
     let n = nm.len();
-    (if ((n >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) { true } else { al_or((if (n >= 8) { (if ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-") { xa_sb_get_val(nm, locals) } else { None }) } else { None }), || xa_pub_std_name_p(nm)) })
+    (if ((n >= 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")) { true } else { al_or((if (n >= 8) { (if ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-") { xa_sb_get_val(nm, locals) } else { None }) } else { None }), || al_or(xa_pub_std_name_p(nm), || xa_air_extra_pub_std_p(nm))) })
 }
 
 /// Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
@@ -9661,7 +9983,9 @@ pub fn xa_air_hook_mask_sym(sn: Val, mask: Val) -> Val {
         (mask | 4)
     } else if ((sn == "eval") || ((sn.len() >= 7) && ((&sn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-jit-"))) {
         (mask | 16)
-    } else if (al_truthy(xa_pub_std_name_p(sn)) || (sn == "unquote-splicing")) {
+    } else if (sn == "try-parse-lisp") {
+        (mask | 33)
+    } else if (al_truthy(xa_pub_std_name_p(sn)) || al_truthy(xa_air_extra_pub_std_p(sn)) || (sn == "unquote-splicing")) {
         (mask | 32)
     } else {
         mask
@@ -9692,7 +10016,7 @@ pub fn xa_air_std_roots(no_std_hooks_p: Val, mask: Val, tfn: Val) -> Val {
     let r3 = (if (no_std_hooks_p.is_none() && ((!((mask & 1) == 0)) || (!((mask & 16) == 0)))) { cons("xa-std-parse-lisp", r2) } else { r2 });
     let r4 = (if no_std_hooks_p.is_none() { cons("xa-std-f64-parse", cons("xa-std-format-sexp", r3)) } else { r3 });
     if (!((mask & 32) == 0)) {
-        cons("pvec-empty", cons("pvecp", cons("pvec-len", cons("pvec-ref", cons("pvec-set", cons("pvec-push", r4))))))
+        cons("pvec-empty", cons("pvecp", cons("pvec-len", cons("pvec-ref", cons("pvec-set", cons("pvec-push", cons("map-get-or", cons("get-or", cons("vec-get-or", cons("pvec-get-or", cons("list-head-or", cons("try-parse-lisp", r4))))))))))))
     } else {
         r4
     }
@@ -9717,11 +10041,13 @@ pub fn xa_air_shake_mod(mod_: Val, force_2: Val, std_roots: Val, keep_all_std_p:
 }
 
 /// Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, no_std_hooks_p: Val) -> Val {
     let cspec = xa_parse_caps_spec(caps_str);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
-    let cflags = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let no_tc = xa_cli_no_typecheck_p();
+    let cflags0 = (if (al_truthy(contracts) || (!cspec.is_none()) || (!tfn.is_none())) { vec![contracts, cspec, None, tfn] } else { None });
+    let cflags = xa_cflags_with_no_tc(cflags0, no_tc);
     let uforms = xa_expand_user_macros(forms);
     let hmask = xa_air_hook_mask(vec![uforms], 0);
     let has_user_std = (!(xa_prep_user_std_defs(uforms, None)).is_none());
@@ -9742,7 +10068,7 @@ pub fn xa_air_prep_cmod_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pur
 }
 
 /// Standard AIR frontend preparation wrapper with stdlib hooks enabled.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_air_prep_cmod(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, None)
 }
@@ -9964,7 +10290,7 @@ pub fn xa_air_preintern_data_loop(items: Val, mod_: Val) -> Val {
 }
 
 /// Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_emit_air_text(forms: Val, caps_str: Val, shk: Val, o2: Val) -> Val {
     let cmod = xa_air_prep_cmod(forms, caps_str, shk, None, true, o2, None, None);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
@@ -9983,7 +10309,7 @@ pub fn xa_emit_air_text(forms: Val, caps_str: Val, shk: Val, o2: Val) -> Val {
 }
 
 /// Compile forms through AIR-H, H-to-L lowering, optimization, and verification, printing textual AIR-L (`--emit-air-l`).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_emit_air_l_text(forms: Val, caps_str: Val, shk: Val, o2: Val) -> Val {
     let cmod = xa_air_prep_cmod(forms, caps_str, shk, None, true, o2, None, None);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
@@ -10069,7 +10395,7 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
 
 /// Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 /// stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
     let cmod0 = (if al_truthy(m4b_p) { xa_air_prep_cmod_opts(forms, "all", true, None, true, o2, None, None, true) } else { xa_air_prep_cmod(forms, "all", None, None, true, o2, None, None) });
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
@@ -10090,7 +10416,7 @@ pub fn xa_dump_air_mir_sexp_core(forms: Val, m4b_p: Val, o2: Val) -> Val {
 }
 
 /// Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_mir_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_air_mir_sexp_core(forms, None, None);
     let _ = write_file(out_path, src);
@@ -10098,7 +10424,7 @@ pub fn xa_dump_air_mir_to(forms: Val, out_path: Val) -> Val {
 }
 
 /// Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_mir_o2_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_air_mir_sexp_core(forms, None, true);
     let _ = write_file(out_path, src);
@@ -10106,7 +10432,7 @@ pub fn xa_dump_air_mir_o2_to(forms: Val, out_path: Val) -> Val {
 }
 
 /// Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
-// !caps: (!fs-rw !jit)
+// !caps: (!fs-rw !jit !io !try)
 pub fn xa_dump_air_m4b_mir_to(forms: Val, out_path: Val) -> Val {
     let src = xa_dump_air_mir_sexp_core(forms, true, None);
     let _ = write_file(out_path, src);
@@ -10697,7 +11023,7 @@ pub fn xa_air_append_chunk_code(cres: Val, vbase: Val, sst: Val) -> Val {
 }
 
 /// Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_to_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     let cmod0 = xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
@@ -10840,19 +11166,19 @@ pub fn xa_compile_air_to_elf_full_prof(forms: Val, caps_str: Val, shk: Val, prof
 }
 
 /// x86-64 AIR-to-ELF64 entrypoint with caps, shaking, purity, `-O2`, contracts, and `--trace` (profiling off).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_to_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
     xa_compile_air_to_elf_full_prof(forms, caps_str, shk, None, pure, o2, contracts, trace_fn)
 }
 
 /// Default x86-64 AIR-to-ELF64 packed-binary entrypoint (`--caps all`, pure, `-O1`).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_to_elf_packed(forms: Val) -> Val {
     xa_compile_air_to_elf_full(forms, "all", None, true, None, None, None)
 }
 
 /// Frontend preparation for Milestone 4a minimal AIR-runtime builds (with stdlib hooks disabled).
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_air_m4a_prep_cmod(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true)
 }
@@ -10908,7 +11234,7 @@ pub fn xa_air_m4a_compile_init_program(cmod: Val, top_fn: Val, sst: Val) -> Val 
 }
 
 /// Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_m4a_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     let cmod0 = xa_air_m4a_prep_cmod(forms, caps_str, shk, pure, o2);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
@@ -10947,32 +11273,32 @@ pub fn xa_compile_air_m4a_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Va
 }
 
 /// Compile forms into a packed shaken M4a AIR-runtime ELF64 binary.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_m4a_elf_packed(forms: Val) -> Val {
     xa_compile_air_m4a_elf_full(forms, "all", true, true, None)
 }
 
 /// Compile forms into a hex-encoded M4a AIR-runtime ELF64 binary.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_m4a_elf(forms: Val) -> Val {
     let packed = xa_compile_air_m4a_elf_packed(forms);
     xa_chunks_to_hex_loop(tail(packed), None)
 }
 
 /// Compile forms through the AIR AArch64 backend into an AArch64 ELF64 binary with full option flags.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_a64_to_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     xa_be_a64_build_elf_from_air(forms, caps_str, shk, pure, o2)
 }
 
 /// Compile forms through the AIR AArch64 backend into a packed AArch64 ELF64 binary.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_a64_to_elf_packed(forms: Val) -> Val {
     xa_be_a64_compile_elf_packed(forms)
 }
 
 /// Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_a64_to_elf(forms: Val) -> Val {
     let packed = xa_compile_air_a64_to_elf_packed(forms);
     xa_chunks_to_hex_loop(tail(packed), None)
@@ -11099,7 +11425,7 @@ pub fn xa_air_m4b_rt_data_cstrs(acc: Val) -> Val {
     let __th_23 = xa_rt_data_cstr("m4b_fl_raw", "--raw", __th_22);
     let __th_24 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_23);
     let __th_25 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_24);
-    let __th_26 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox or another xa-try", __th_25);
+    let __th_26 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_25);
     let __th_27 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_26);
     let __th_28 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_27);
     let __th_29 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_28);
@@ -11201,7 +11527,7 @@ pub fn xa_air_m4b_tramp_clo_ir(acc: Val) -> Val {
 
 /// Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 pub fn xa_air_m4b_tramp_try_unwind_ir(acc: Val) -> Val {
-    xa_asm(acc, label("rt_catch_barrier"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", ".Lm4b_cb_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", ".Lm4b_cb_nj"), mov_rgs(2, 0), add_ri(2, 66624), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_nj"), cmp_rr(2, 0), jcc("b", ".Lm4b_cb_push"), mov_rgs(0, 0), add_ri(0, 69632), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_zero"), mov_rgs(2, 0), add_ri(2, 8704), label(".Lm4b_cb_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), lea_rm(0, 4, 32), mov_mr(2, 16, 0), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), ret(), label("rt_bad_ret"), lea_rip(7, "m4b_msg_bad_ret"), add_ri(7, 2), jmp("rt_fatal_str"), label("rt_unwind_return"), mov_rgs(9, 208), cmp_ri(9, 0), jcc("e", "rt_bad_ret"), mov_rgs(0, 65496), cmp_ri(0, 0), jcc("e", ".Lm4b_ur_noar"), push(7), push(9), mov_rr(10, 4), and_ri(4, -16), push(10), sub_ri(4, 8), mov_rm(7, 9, 8), mov_rr(6, 9), call("rt_arena_unwind_to"), add_ri(4, 8), pop(10), mov_rr(4, 10), pop(9), pop(7), label(".Lm4b_ur_noar"), mov_rm(10, 9, 0), mov_gsr(208, 10), mov_rm(5, 9, 8), mov_rm(4, 9, 16), mov_ri(11, 0), mov_gsr(224, 11), mov_rm(11, 9, 24), mov_rr(0, 7), jmp_r(11), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("ne", ".Lm4b_try_nested"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", ".Lm4b_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push(7), push_i(7), sub_ri(4, 128), mov_rgs(8, 320), mov_mr(5, -56, 8), mov_rgs(8, 344), mov_mr(5, -64, 8), mov_rgs(8, 352), mov_mr(5, -72, 8), mov_rgs(8, 360), mov_mr(5, -80, 8), mov_rgs(8, 376), mov_mr(5, -88, 8), mov_rgs(8, 384), mov_mr(5, -96, 8), mov_rgs(8, 392), mov_mr(5, -104, 8), mov_rgs(8, 208), mov_mr(5, -112, 8), mov_rgs(8, 224), mov_mr(5, -120, 8), mov_rgs(8, 504), mov_mr(5, -128, 8), mov_rgs(8, 65496), mov_mr(5, -136, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_rr(0, 4), sub_ri(0, 1048576), cmp_rr(0, 4), jcc("b", ".Lm4b_try_nw"), mov_ri(0, 0), label(".Lm4b_try_nw"), mov_rgs(1, 504), cmp_ri(1, 0), jcc("e", ".Lm4b_try_fok"), cmp_rr(0, 1), jcc("ae", ".Lm4b_try_fok"), mov_rr(0, 1), label(".Lm4b_try_fok"), mov_gsr(504, 0), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_ri(8, 0), mov_gsr(200, 8), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_try_mkvec"), label("rt_try_catch"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -136), cmp_rr(0, 1), jcc("be", ".Lm4b_try_noar"), mov_rr(7, 5), mov_ri(6, 0), call("rt_arena_unwind_to"), label(".Lm4b_try_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_try_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_try_notfn"), lea_rip(7, "m4b_msg_bad_try"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_try_nested"), lea_rip(7, "m4b_msg_sb_try"), add_ri(7, 2), jmp("rt_fatal_str"))
+    xa_asm(acc, label("rt_catch_barrier"), push(0), push(1), push(2), mov_rgs(1, 208), cmp_ri(1, 0), jcc("e", ".Lm4b_cb_zero"), lea_rm(2, 1, 32), mov_rgs(0, 0), add_ri(0, 63392), cmp_rr(2, 0), jcc("ne", ".Lm4b_cb_nj"), mov_rgs(2, 0), add_ri(2, 66624), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_nj"), cmp_rr(2, 0), jcc("b", ".Lm4b_cb_push"), mov_rgs(0, 0), add_ri(0, 69632), cmp_rr(2, 0), jcc("ae", "rt_err_catch_depth"), jmp(".Lm4b_cb_push"), label(".Lm4b_cb_zero"), mov_rgs(2, 0), add_ri(2, 8704), label(".Lm4b_cb_push"), mov_mr(2, 0, 1), mov_mr(2, 8, 5), lea_rm(0, 4, 32), mov_mr(2, 16, 0), lea_rip(0, "rt_bad_ret"), mov_mr(2, 24, 0), mov_gsr(208, 2), pop(2), pop(1), pop(0), ret(), label("rt_bad_ret"), lea_rip(7, "m4b_msg_bad_ret"), add_ri(7, 2), jmp("rt_fatal_str"), label("rt_unwind_return"), mov_rgs(9, 208), cmp_ri(9, 0), jcc("e", "rt_bad_ret"), mov_rgs(0, 65496), cmp_ri(0, 0), jcc("e", ".Lm4b_ur_noar"), push(7), push(9), mov_rr(10, 4), and_ri(4, -16), push(10), sub_ri(4, 8), mov_rm(7, 9, 8), mov_rr(6, 9), call("rt_arena_unwind_to"), add_ri(4, 8), pop(10), mov_rr(4, 10), pop(9), pop(7), label(".Lm4b_ur_noar"), mov_rm(10, 9, 0), mov_gsr(208, 10), mov_rm(5, 9, 8), mov_rm(4, 9, 16), mov_ri(11, 0), mov_gsr(224, 11), mov_rm(11, 9, 24), mov_rr(0, 7), jmp_r(11), label("rt_b_xa_try"), mov_rgs(0, 320), cmp_ri(0, 0), jcc("e", ".Lm4b_try_mok"), cmp_ri(0, 3), jcc("ne", ".Lm4b_try_nested"), label(".Lm4b_try_mok"), mov_rr(0, 7), and_ri(0, 7), cmp_ri(0, 4), jcc("ne", ".Lm4b_try_notfn"), mov_rgs(0, 504), cmp_rr(4, 0), jcc("be", "rt_sb_stack_err"), push(5), mov_rr(5, 4), push_i(5), push(3), push(14), push(15), push(7), push_i(7), sub_ri(4, 176), mov_rgs(8, 320), mov_mr(5, -56, 8), mov_rgs(8, 344), mov_mr(5, -64, 8), mov_rgs(8, 352), mov_mr(5, -72, 8), mov_rgs(8, 360), mov_mr(5, -80, 8), mov_rgs(8, 376), mov_mr(5, -88, 8), mov_rgs(8, 384), mov_mr(5, -96, 8), mov_rgs(8, 392), mov_mr(5, -104, 8), mov_rgs(8, 208), mov_mr(5, -112, 8), mov_rgs(8, 224), mov_mr(5, -120, 8), mov_rgs(8, 504), mov_mr(5, -128, 8), mov_rgs(8, 65496), mov_mr(5, -136, 8), mov_rgs(8, 496), mov_mr(5, -144, 8), mov_rgs(8, 63400), mov_mr(5, -152, 8), mov_rgs(8, 65528), mov_mr(5, -160, 8), mov_rgs(8, 69696), mov_mr(5, -168, 8), mov_rgs(8, 63408), mov_mr(5, -176, 8), mov_rgs(8, 69656), mov_mr(5, -184, 8), mov_rgs(8, 69664), mov_mr(5, -192, 8), mov_rgs(8, 69672), mov_mr(5, -200, 8), mov_rgs(8, 69680), mov_mr(5, -208, 8), mov_rgs(8, 69688), mov_mr(5, -216, 8), call("rt_catch_barrier"), mov_gsr(344, 5), mov_gsr(352, 4), lea_rip(0, "rt_try_catch"), mov_gsr(360, 0), mov_gsr(376, 3), mov_gsr(384, 14), mov_gsr(392, 15), mov_ri(0, 0), mov_gsr(69656, 0), mov_gsr(69664, 0), mov_gsr(69672, 0), mov_gsr(69680, 0), mov_gsr(69688, 0), mov_gsr(69696, 0), mov_rgs(0, 400), mov_gsr(63408, 0), mov_rr(0, 4), sub_ri(0, 1048576), cmp_rr(0, 4), jcc("b", ".Lm4b_try_nw"), mov_ri(0, 0), label(".Lm4b_try_nw"), mov_rgs(1, 504), cmp_ri(1, 0), jcc("e", ".Lm4b_try_fok"), cmp_rr(0, 1), jcc("ae", ".Lm4b_try_fok"), mov_rr(0, 1), label(".Lm4b_try_fok"), mov_gsr(504, 0), mov_ri(0, 3), mov_gsr(320, 0), mov_rm(7, 5, -40), mov_ri(6, 0), mov_rr(2, 4), call("rt_call_clo"), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), lea_rip(7, "m4b_str_ok_raw"), mov_ri(6, 2), call("rt_intern_buf"), mov_mr(5, -48, 0), jmp(".Lm4b_try_mkvec"), label("rt_try_catch"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_mr(5, -40, 0), mov_rm(8, 5, -56), mov_gsr(320, 8), mov_rm(8, 5, -64), mov_gsr(344, 8), mov_rm(8, 5, -72), mov_gsr(352, 8), mov_rm(8, 5, -80), mov_gsr(360, 8), mov_rm(8, 5, -88), mov_gsr(376, 8), mov_rm(8, 5, -96), mov_gsr(384, 8), mov_rm(8, 5, -104), mov_gsr(392, 8), mov_rm(8, 5, -112), mov_gsr(208, 8), mov_rm(8, 5, -120), mov_gsr(224, 8), mov_rm(8, 5, -128), mov_gsr(504, 8), mov_rm(8, 5, -144), mov_gsr(496, 8), mov_rm(8, 5, -152), mov_gsr(63400, 8), mov_rm(8, 5, -160), mov_gsr(65528, 8), mov_rm(8, 5, -168), mov_gsr(69696, 8), mov_rm(8, 5, -176), mov_gsr(63408, 8), mov_rm(8, 5, -184), mov_gsr(69656, 8), mov_rm(8, 5, -192), mov_gsr(69664, 8), mov_rm(8, 5, -200), mov_gsr(69672, 8), mov_rm(8, 5, -208), mov_gsr(69680, 8), mov_rm(8, 5, -216), mov_gsr(69688, 8), mov_ri(8, 0), mov_gsr(200, 8), mov_rgs(0, 65496), mov_rm(1, 5, -136), cmp_rr(0, 1), jcc("be", ".Lm4b_try_noar"), mov_rr(7, 5), mov_ri(6, 0), call("rt_arena_unwind_to"), label(".Lm4b_try_noar"), lea_rip(7, "m4b_str_err_raw"), mov_ri(6, 3), call("rt_intern_buf"), mov_mr(5, -48, 0), label(".Lm4b_try_mkvec"), mov_ri(7, 2), lea_rm(6, 5, -48), call("rt_b_vec"), mov_rm(3, 5, -16), mov_rm(14, 5, -24), mov_rm(15, 5, -32), mov_rr(4, 5), pop(5), ret(), label(".Lm4b_try_notfn"), lea_rip(7, "m4b_msg_bad_try"), add_ri(7, 2), jmp("rt_fatal_str"), label(".Lm4b_try_nested"), lea_rip(7, "m4b_msg_sb_try"), add_ri(7, 2), jmp("rt_fatal_str"))
 }
 
 /// Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
@@ -11499,7 +11825,7 @@ pub fn xa_air_m4b_par_vhl_chunk(task: Val) -> Val {
 }
 
 /// M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_air_m4b_stage1_user(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     let cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
@@ -11570,7 +11896,7 @@ pub fn xa_air_m4b_stage3_compile(lfuncs: Val, fn_lbl_map: Val, data_map: Val, cm
 }
 
 /// Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_m4b_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val) -> Val {
     let cmod0 = xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true);
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
@@ -11665,13 +11991,13 @@ pub fn xa_compile_air_m4b_elf_full(forms: Val, caps_str: Val, shk: Val, pure: Va
 }
 
 /// Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_m4b_elf_packed(forms: Val) -> Val {
     xa_compile_air_m4b_elf_full(forms, "all", true, true, None)
 }
 
 /// Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
-// !caps: !jit
+// !caps: (!jit !io !try)
 pub fn xa_compile_air_m4b_elf(forms: Val) -> Val {
     let packed = xa_compile_air_m4b_elf_packed(forms);
     xa_chunks_to_hex_loop(tail(packed), None)

@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 383 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 391 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -36,29 +37,62 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# List of physical register names for target register descriptors and ABI pools.
+type XaAirRaRegList = list[str]
+
+# Canonical sorted ascending deduplicated integer set used by liveness and CFG passes.
+type XaAirRaIset = list[int]
+
+# Sorted integer position vector used for safepoint, call, and clobber binary searches.
+type XaAirRaIntVec = list[int]
+
+# Register-name to 0-based index map used by target descriptors.
+type XaAirRaRegIdxMap = dict[str, int]
+
+# Integer membership set used by worklists and handler must-spill maps.
+type XaAirRaIntSet = dict[int, bool]
+
+# String/register membership set used for physical register tracking.
+type XaAirRaStrSet = dict[str, bool]
+
+# Integer-to-integer map alias (e.g. block order positions, raw slot sizes).
+type XaAirRaIntMap = dict[int, int]
+
+# Pair of fixnum integers (e.g. `[start . end]` live spans and slot tallies).
+type XaAirRaIntPair = tuple[int, int]
+
+# Map from vreg ID to its `[start . end]` linear live-interval span pair.
+type XaAirRaSpanMap = dict[int, XaAirRaIntPair]
+
+# Amortized-O(1) two-list FIFO queue `(cons front back)` parameterized by element type.
+type XaAirRaQueue[A] = tuple[list[A], list[A]]
+
+# Checked strict-less-than comparator function type for polymorphic sorting.
+type XaAirRaCmp[A] = Callable[[A, A], bool]
+
 # Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
-def xa_air_ra_to_vec(xs):
+def xa_air_ra_to_vec(xs) -> list[Any]:
     if vecp(xs):
         return xs
     else:
         return xa_air_list_to_vec(xs)
 
 # Returns the element count of either a vector or a plain list.
-def xa_air_ra_vlen(v):
+def xa_air_ra_vlen(v) -> int:
     if vecp(v):
         return al_len(v)
     else:
         return xa_list_len(v)
 
 # Indexed element lookup that works uniformly over vectors and lists.
-def xa_air_ra_vref(v, i):
+def xa_air_ra_vref(v, i: int):
     if vecp(v):
         return al_vec_ref(v, i)
     else:
         return nth(i, v)
 
 # Structural membership predicate over a list using `equal`.
-def xa_air_ra_in_list_p(x, xs):
+def xa_air_ra_in_list_p[A](x: A, xs: list[A]) -> bool:
     if (xs is None):
         return None
     elif al_equal(x, head(xs)):
@@ -67,14 +101,14 @@ def xa_air_ra_in_list_p(x, xs):
         return xa_air_ra_in_list_p(x, tail(xs))
 
 # Prepends an element to a list only if an `equal` entry is not already present.
-def xa_air_ra_add_unique(x, xs):
+def xa_air_ra_add_unique[A](x: A, xs: list[A]) -> list[A]:
     if al_truthy(xa_air_ra_in_list_p(x, xs)):
         return xs
     else:
         return cons(x, xs)
 
 # Tail-recursively drops all elements `equal` to the target while preserving order.
-def xa_air_ra_filter_neq(x, xs, acc):
+def xa_air_ra_filter_neq[A](x: A, xs: list[A], acc: list[A]) -> list[A]:
     if (xs is None):
         return reverse(acc)
     elif al_equal(x, head(xs)):
@@ -83,25 +117,25 @@ def xa_air_ra_filter_neq(x, xs, acc):
         return xa_air_ra_filter_neq(x, tail(xs), cons(head(xs), acc))
 
 # Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
-def xa_air_ra_map_from_list_loop(xs, idx, m):
+def xa_air_ra_map_from_list_loop[A](xs: list[A], idx: int, m: dict[A, int]) -> dict[A, int]:
     if (xs is None):
         return m
     else:
-        return xa_air_ra_map_from_list_loop(tail(xs), al_wrap((idx + 1)), xa_sb_put(head(xs), idx, m))
+        return xa_air_ra_map_from_list_loop(tail(xs), al_wrap((idx + 1)), map_put(m, head(xs), idx))
 
 # Builds an element-to-index map from a register or symbol list for fast membership tests.
-def xa_air_ra_map_from_list(xs):
+def xa_air_ra_map_from_list[A](xs: list[A]) -> dict[A, int]:
     return xa_air_ra_map_from_list_loop(xs, 0, {})
 
 # Inserts every item of a list into a boolean set map used by worklists and checks.
-def xa_air_ra_wl_set_loop(xs, m):
+def xa_air_ra_wl_set_loop[A](xs: list[A], m: dict[A, bool]) -> dict[A, bool]:
     if (xs is None):
         return m
     else:
-        return xa_air_ra_wl_set_loop(tail(xs), xa_sb_put(head(xs), True, m))
+        return xa_air_ra_wl_set_loop(tail(xs), map_put(m, head(xs), True))
 
 # Rounds a byte size up to the next multiple of the required stack alignment boundary.
-def xa_air_ra_align_up(n, align):
+def xa_air_ra_align_up(n: int, align: int) -> int:
     if ((align <= 1) or (n <= 0)):
         if (n < 0):
             return 0
@@ -115,14 +149,14 @@ def xa_air_ra_align_up(n, align):
             return al_wrap((n + al_wrap((align - rem))))
 
 # Fixnum maximum used for extending live-interval endpoints and frame alignment.
-def xa_air_ra_max2(a, b):
+def xa_air_ra_max2(a: int, b: int) -> int:
     if (a >= b):
         return a
     else:
         return b
 
 # Fixnum minimum used for tracking earliest live-interval start positions.
-def xa_air_ra_min2(a, b):
+def xa_air_ra_min2(a: int, b: int) -> int:
     if (a <= b):
         return a
     else:
@@ -130,33 +164,33 @@ def xa_air_ra_min2(a, b):
 
 # Two-list FIFO queue: (cons front back)
 # Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
-def xa_air_ra_q_empty_p(q):
+def xa_air_ra_q_empty_p[A](q: XaAirRaQueue[A]) -> bool:
     return (al_bool((head(q) is None)) and al_bool((tail(q) is None)))
 
 # Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
-def xa_air_ra_q_push(x, q):
+def xa_air_ra_q_push[A](x: A, q: XaAirRaQueue[A]) -> XaAirRaQueue[A]:
     return cons(head(q), cons(x, tail(q)))
 
 # Enqueues every element of a list in order onto the FIFO worklist queue.
-def xa_air_ra_q_push_list(xs, q):
+def xa_air_ra_q_push_list[A](xs: list[A], q: XaAirRaQueue[A]) -> XaAirRaQueue[A]:
     if (xs is None):
         return q
     else:
         return xa_air_ra_q_push_list(tail(xs), xa_air_ra_q_push(head(xs), q))
 
 # Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed.
-def xa_air_ra_q_pop(q):
+def xa_air_ra_q_pop[A](q: XaAirRaQueue[A]) -> tuple[A, XaAirRaQueue[A]]:
     front = head(q)
     back = tail(q)
     if (not (front is None)):
         return cons(head(front), cons(tail(front), back))
     else:
         nf = reverse(back)
-        return cons(head(nf), cons(tail(nf), None))
+        return cons(head(nf), cons(tail(nf), front))
 
 # Sorted ascending integer lists (deduplicated)
 # Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
-def xa_air_ra_iset_union_loop(a, b, acc):
+def xa_air_ra_iset_union_loop(a: XaAirRaIset, b: XaAirRaIset, acc: XaAirRaIset) -> XaAirRaIset:
     if (a is None):
         return xa_rev_prepend(acc, b)
     elif (b is None):
@@ -172,7 +206,7 @@ def xa_air_ra_iset_union_loop(a, b, acc):
             return xa_air_ra_iset_union_loop(tail(a), tail(b), cons(x, acc))
 
 # Computes the sorted set union of two deduplicated integer lists for dataflow liveness.
-def xa_air_ra_iset_union(a, b):
+def xa_air_ra_iset_union(a: XaAirRaIset, b: XaAirRaIset) -> XaAirRaIset:
     if (a is None):
         return b
     elif (b is None):
@@ -181,7 +215,7 @@ def xa_air_ra_iset_union(a, b):
         return xa_air_ra_iset_union_loop(a, b, None)
 
 # Two-pointer merge loop subtracting sorted integer set `b` from `a`.
-def xa_air_ra_iset_diff_loop(a, b, acc):
+def xa_air_ra_iset_diff_loop(a: XaAirRaIset, b: XaAirRaIset, acc: XaAirRaIset) -> XaAirRaIset:
     if (a is None):
         return reverse(acc)
     elif (b is None):
@@ -197,7 +231,7 @@ def xa_air_ra_iset_diff_loop(a, b, acc):
             return xa_air_ra_iset_diff_loop(tail(a), tail(b), acc)
 
 # Computes the sorted set difference `a \ b` used for live-out minus block defs/params.
-def xa_air_ra_iset_diff(a, b):
+def xa_air_ra_iset_diff(a: XaAirRaIset, b: XaAirRaIset) -> XaAirRaIset:
     if (a is None):
         return None
     elif (b is None):
@@ -206,7 +240,7 @@ def xa_air_ra_iset_diff(a, b):
         return xa_air_ra_iset_diff_loop(a, b, None)
 
 # Linear equality check on canonical sorted integer sets for liveness fixpoint detection.
-def xa_air_ra_iset_eq_p(a, b):
+def xa_air_ra_iset_eq_p(a: XaAirRaIset, b: XaAirRaIset) -> bool:
     if ((a is None) and (b is None)):
         return True
     elif ((a is None) or (b is None)):
@@ -217,7 +251,7 @@ def xa_air_ra_iset_eq_p(a, b):
         return None
 
 # Early-exit membership test on a sorted ascending integer set.
-def xa_air_ra_iset_has_p(a, x):
+def xa_air_ra_iset_has_p(a: XaAirRaIset, x: int) -> bool:
     if (a is None):
         return None
     elif al_num_eq(head(a), x):
@@ -229,11 +263,11 @@ def xa_air_ra_iset_has_p(a, x):
 
 # 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
 # Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
-def xa_air_ra_bm_andnot(a, b):
+def xa_air_ra_bm_andnot(a: int, b: int) -> int:
     return (a ^ (a & b))
 
 # Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`.
-def xa_air_ra_bm_from_list_loop(xs, acc):
+def xa_air_ra_bm_from_list_loop(xs: list[Any], acc: int) -> int:
     if (xs is None):
         return acc
     else:
@@ -244,7 +278,7 @@ def xa_air_ra_bm_from_list_loop(xs, acc):
             return xa_air_ra_bm_from_list_loop(tail(xs), (acc | al_wrap((1 << (x & 63)))))
 
 # Extracts set bit indices from a bitmask into an ascending integer list.
-def xa_air_ra_bm_to_list_loop(m, v, acc):
+def xa_air_ra_bm_to_list_loop(m: int, v: int, acc: XaAirRaIset) -> XaAirRaIset:
     if al_num_eq(m, 0):
         return reverse(acc)
     else:
@@ -252,33 +286,60 @@ def xa_air_ra_bm_to_list_loop(m, v, acc):
         return xa_air_ra_bm_to_list_loop((m >> 1), al_wrap((v + 1)), nacc)
 
 # Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
-def xa_air_ra_bm_to_list(m):
+def xa_air_ra_bm_to_list(m) -> XaAirRaIset:
     if ((m is None) or al_num_eq(m, 0)):
         return None
     else:
         return xa_air_ra_bm_to_list_loop(m, 0, None)
 
 # Tail-recursive bottom-up merge sort
+# Strict-less-than comparator for ascending integer sorting.
+def xa_air_ra_cmp_int_lt(a: int, b: int) -> bool:
+    return al_bool((a < b))
+
+# Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID.
+def xa_air_ra_cmp_iv_start_lt(a: list[Any], b: list[Any]) -> bool:
+    sa = nth(2, a)
+    sb = nth(2, b)
+    if al_num_eq(sa, sb):
+        return al_bool((nth(0, a) < nth(0, b)))
+    else:
+        return al_bool((sa < sb))
+
+# Strict-less-than comparator ordering pairs by their integer `car`.
+def xa_air_ra_cmp_pair_car_lt(a: tuple[Any, Any], b: tuple[Any, Any]) -> bool:
+    return al_bool((head(a) < head(b)))
+
+# Strict-less-than comparator ordering strings via fast length-first reverse-byte order.
+def xa_air_ra_cmp_str_lt(a: str, b: str) -> bool:
+    return al_bool((xa_str_cmp(a, b) < 0))
+
 # Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
-def xa_air_ra_cmp_lt(cmp_kind, a, b):
+def xa_air_ra_cmp_lt(cmp_kind, a, b) -> bool:
     if al_eq(cmp_kind, sym("int")):
-        return al_bool((a < b))
+        return xa_air_ra_cmp_int_lt(a, b)
     elif al_eq(cmp_kind, sym("iv-start")):
-        sa = nth(2, a)
-        sb = nth(2, b)
-        if al_num_eq(sa, sb):
-            return al_bool((nth(0, a) < nth(0, b)))
-        else:
-            return al_bool((sa < sb))
+        return xa_air_ra_cmp_iv_start_lt(a, b)
     elif al_eq(cmp_kind, sym("pair-car-int")):
-        return al_bool((head(a) < head(b)))
+        return xa_air_ra_cmp_pair_car_lt(a, b)
     elif al_eq(cmp_kind, sym("str")):
-        return al_bool((xa_str_cmp(a, b) < 0))
+        return xa_air_ra_cmp_str_lt(a, b)
     else:
         return None
 
-# Tail-recursive stable merge of two sorted runs under the selected comparator.
-def xa_air_ra_msort_merge(a, b, cmp_kind, acc):
+# Tail-recursive stable merge of two sorted runs under a checked comparator function.
+def xa_air_ra_msort_merge_by[A](xs: list[A], ys: list[A], lt: XaAirRaCmp[A], acc: list[A]) -> list[A]:
+    if (xs is None):
+        return xa_rev_prepend(acc, ys)
+    elif (ys is None):
+        return xa_rev_prepend(acc, xs)
+    elif al_truthy(lt(head(ys), head(xs))):
+        return xa_air_ra_msort_merge_by(xs, tail(ys), lt, cons(head(ys), acc))
+    else:
+        return xa_air_ra_msort_merge_by(tail(xs), ys, lt, cons(head(xs), acc))
+
+# Tail-recursive stable merge of two sorted runs under the selected comparator kind.
+def xa_air_ra_msort_merge(a: list[Any], b: list[Any], cmp_kind, acc: list[Any]) -> list[Any]:
     if (a is None):
         return xa_rev_prepend(acc, b)
     elif (b is None):
@@ -289,14 +350,39 @@ def xa_air_ra_msort_merge(a, b, cmp_kind, acc):
         return xa_air_ra_msort_merge(tail(a), b, cmp_kind, cons(head(a), acc))
 
 # Wraps each input element into a singleton run to seed bottom-up merge sort.
-def xa_air_ra_msort_wrap(xs, acc):
+def xa_air_ra_msort_wrap[A](xs: list[A], acc: list[list[A]]) -> list[list[A]]:
     if (xs is None):
         return reverse(acc)
     else:
         return xa_air_ra_msort_wrap(tail(xs), cons([head(xs)], acc))
 
+# Merges adjacent pairs of sorted runs for one bottom-up merge-sort level using a checked comparator.
+def xa_air_ra_msort_pass_by[A](runs: list[list[A]], lt: XaAirRaCmp[A], acc: list[list[A]]) -> list[list[A]]:
+    if (runs is None):
+        return reverse(acc)
+    elif (tail(runs) is None):
+        return reverse(cons(head(runs), acc))
+    else:
+        return xa_air_ra_msort_pass_by(tail(tail(runs)), lt, cons(xa_air_ra_msort_merge_by(head(runs), head(tail(runs)), lt, None), acc))
+
+# Repeatedly merges runs until a single fully sorted list remains under a checked comparator.
+def xa_air_ra_msort_outer_by[A](runs: list[list[A]], lt: XaAirRaCmp[A]) -> list[A]:
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_air_ra_msort_outer_by(xa_air_ra_msort_pass_by(runs, lt, None), lt)
+
+# Stable, polymorphic tail-recursive bottom-up merge sort parameterized by a checked comparator.
+def xa_air_ra_sort_by[A](xs: list[A], lt: XaAirRaCmp[A]) -> list[A]:
+    if ((xs is None) or (tail(xs) is None)):
+        return xs
+    else:
+        return xa_air_ra_msort_outer_by(xa_air_ra_msort_wrap(xs, None), lt)
+
 # Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
-def xa_air_ra_msort_pass(runs, cmp_kind, acc):
+def xa_air_ra_msort_pass(runs: list[Any], cmp_kind, acc: list[Any]) -> list[Any]:
     if (runs is None):
         return reverse(acc)
     elif (tail(runs) is None):
@@ -305,7 +391,7 @@ def xa_air_ra_msort_pass(runs, cmp_kind, acc):
         return xa_air_ra_msort_pass(tail(tail(runs)), cmp_kind, cons(xa_air_ra_msort_merge(head(runs), head(tail(runs)), cmp_kind, None), acc))
 
 # Repeatedly merges runs until a single fully sorted list remains.
-def xa_air_ra_msort_outer(runs, cmp_kind):
+def xa_air_ra_msort_outer(runs: list[Any], cmp_kind) -> list[Any]:
     if (runs is None):
         return None
     elif (tail(runs) is None):
@@ -314,14 +400,22 @@ def xa_air_ra_msort_outer(runs, cmp_kind):
         return xa_air_ra_msort_outer(xa_air_ra_msort_pass(runs, cmp_kind, None), cmp_kind)
 
 # Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets.
-def xa_air_ra_sort(xs, cmp_kind):
+def xa_air_ra_sort(xs: list[Any], cmp_kind) -> list[Any]:
     if ((xs is None) or (tail(xs) is None)):
         return xs
+    elif al_eq(cmp_kind, sym("int")):
+        return xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt)
+    elif al_eq(cmp_kind, sym("iv-start")):
+        return xa_air_ra_sort_by(xs, xa_air_ra_cmp_iv_start_lt)
+    elif al_eq(cmp_kind, sym("pair-car-int")):
+        return xa_air_ra_sort_by(xs, xa_air_ra_cmp_pair_car_lt)
+    elif al_eq(cmp_kind, sym("str")):
+        return xa_air_ra_sort_by(xs, xa_air_ra_cmp_str_lt)
     else:
         return xa_air_ra_msort_outer(xa_air_ra_msort_wrap(xs, None), cmp_kind)
 
 # Collapses adjacent duplicate integers in an already-sorted list.
-def xa_air_ra_dedup_sorted_int_loop(xs, prev, has_prev, acc):
+def xa_air_ra_dedup_sorted_int_loop(xs: XaAirRaIset, prev: int, has_prev: bool, acc: XaAirRaIset) -> XaAirRaIset:
     if (xs is None):
         return reverse(acc)
     else:
@@ -332,15 +426,15 @@ def xa_air_ra_dedup_sorted_int_loop(xs, prev, has_prev, acc):
             return xa_air_ra_dedup_sorted_int_loop(tail(xs), x, True, cons(x, acc))
 
 # Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
-def xa_air_ra_iset_from_list(xs):
+def xa_air_ra_iset_from_list(xs: XaAirRaIset) -> XaAirRaIset:
     if (xs is None):
         return None
     else:
-        return xa_air_ra_dedup_sorted_int_loop(xa_air_ra_sort(xs, sym("int")), 0, None, None)
+        return xa_air_ra_dedup_sorted_int_loop(xa_air_ra_sort_by(xs, xa_air_ra_cmp_int_lt), 0, None, None)
 
 # Iterative tail-recursive skew min-heap: node = (list key val left right)
 # Min-heap ordering comparator breaking key ties deterministically on numeric values.
-def xa_air_ra_heap_lt(k1, v1, k2, v2):
+def xa_air_ra_heap_lt(k1: int, v1, k2: int, v2) -> bool:
     if al_num_eq(k1, k2):
         if (numberp(v1) and numberp(v2)):
             return al_bool((v1 < v2))
@@ -350,7 +444,7 @@ def xa_air_ra_heap_lt(k1, v1, k2, v2):
         return al_bool((k1 < k2))
 
 # Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
-def xa_air_ra_heap_up(acc, stk):
+def xa_air_ra_heap_up(acc: list[Any], stk: list[Any]) -> list[Any]:
     if (stk is None):
         return acc
     else:
@@ -358,7 +452,7 @@ def xa_air_ra_heap_up(acc, stk):
         return xa_air_ra_heap_up([nth(0, fr), nth(1, fr), acc, nth(2, fr)], tail(stk))
 
 # Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
-def xa_air_ra_heap_down(h1, h2, stk):
+def xa_air_ra_heap_down(h1: list[Any], h2: list[Any], stk: list[Any]) -> list[Any]:
     if (h1 is None):
         return xa_air_ra_heap_up(h2, stk)
     elif (h2 is None):
@@ -369,7 +463,7 @@ def xa_air_ra_heap_down(h1, h2, stk):
         return xa_air_ra_heap_down(h1, nth(3, h2), cons([nth(0, h2), nth(1, h2), nth(2, h2)], stk))
 
 # Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
-def xa_air_ra_heap_merge(h1, h2):
+def xa_air_ra_heap_merge(h1: list[Any], h2: list[Any]) -> list[Any]:
     if (h1 is None):
         return h2
     elif (h2 is None):
@@ -378,23 +472,23 @@ def xa_air_ra_heap_merge(h1, h2):
         return xa_air_ra_heap_down(h1, h2, None)
 
 # Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
-def xa_air_ra_heap_push(h, k, v):
+def xa_air_ra_heap_push(h: list[Any], k: int, v) -> list[Any]:
     return xa_air_ra_heap_merge(h, [k, v, None, None])
 
 # Reads the minimum key at the root of a non-empty skew min-heap.
-def xa_air_ra_heap_min_key(h):
+def xa_air_ra_heap_min_key(h: list[Any]) -> int:
     return nth(0, h)
 
 # Reads the payload value associated with the root of a non-empty skew min-heap.
-def xa_air_ra_heap_min_val(h):
+def xa_air_ra_heap_min_val(h: list[Any]):
     return nth(1, h)
 
 # Removes the minimum root node by merging its left and right sub-heaps.
-def xa_air_ra_heap_pop(h):
+def xa_air_ra_heap_pop(h: list[Any]) -> list[Any]:
     return xa_air_ra_heap_merge(nth(2, h), nth(3, h))
 
 # Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi
-def xa_air_ra_vec_any_between_loop(v, lo, hi, l, r):
+def xa_air_ra_vec_any_between_loop(v: XaAirRaIntVec, lo: int, hi: int, l: int, r: int) -> bool:
     if (l > r):
         return None
     else:
@@ -409,105 +503,106 @@ def xa_air_ra_vec_any_between_loop(v, lo, hi, l, r):
 
 # Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
 # Used to detect safepoint, call, and register-clobber crossings over a live interval.
-def xa_air_ra_vec_any_between_p(v, lo, hi):
+def xa_air_ra_vec_any_between_p(v, lo: int, hi: int) -> bool:
     if ((v is None) or al_num_eq(al_len(v), 0) or (al_wrap((lo + 1)) >= hi)):
         return None
     else:
         return xa_air_ra_vec_any_between_loop(v, lo, hi, 0, al_wrap((al_len(v) - 1)))
 
 # Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
-def xa_air_ra_mk_target(name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stack_align, args, rets):
+def xa_air_ra_mk_target(name: str, root: XaAirRaRegList, rawsave: XaAirRaRegList, scratch: XaAirRaRegList, fp: XaAirRaRegList, fpsave: XaAirRaRegList, pinned: XaAirRaRegList, reserved: XaAirRaRegList, stack_align: int, args: XaAirRaRegList, rets: XaAirRaRegList) -> list[Any]:
     return [sym("ra-target"), name, root, rawsave, scratch, fp, fpsave, pinned, reserved, stack_align, args, rets, xa_air_ra_map_from_list(root), xa_air_ra_map_from_list(rawsave), xa_air_ra_map_from_list(scratch), xa_air_ra_map_from_list(fp), xa_air_ra_map_from_list(fpsave), xa_air_ra_map_from_list(pinned), xa_air_ra_map_from_list(reserved), xa_append_fast(scratch, root), xa_append_fast(scratch, rawsave), xa_append_fast(fp, fpsave), xa_append_fast(scratch, fp)]
 
 # Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
-def xa_air_ra_tgt_name(t):
-    return nth(1, True)
+def xa_air_ra_tgt_name(tgt: list[Any]) -> str:
+    return nth(1, tgt)
 
 # Accessor for callee-saved GPRs scanned as GC roots across safepoints.
-def xa_air_ra_tgt_root(t):
-    return nth(2, True)
+def xa_air_ra_tgt_root(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(2, tgt)
 
 # Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
-def xa_air_ra_tgt_rawsave(t):
-    return nth(3, True)
+def xa_air_ra_tgt_rawsave(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(3, tgt)
 
 # Accessor for caller-saved GPRs clobbered across calls and safepoints.
-def xa_air_ra_tgt_scratch(t):
-    return nth(4, True)
+def xa_air_ra_tgt_scratch(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(4, tgt)
 
 # Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
-def xa_air_ra_tgt_fp(t):
-    return nth(5, True)
+def xa_air_ra_tgt_fp(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(5, tgt)
 
 # Accessor for callee-saved FP registers preserved across calls and safepoints.
-def xa_air_ra_tgt_fpsave(t):
-    return nth(6, True)
+def xa_air_ra_tgt_fpsave(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(6, tgt)
 
 # Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
-def xa_air_ra_tgt_pinned(t):
-    return nth(7, True)
+def xa_air_ra_tgt_pinned(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(7, tgt)
 
 # Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
-def xa_air_ra_tgt_reserved(t):
-    return nth(8, True)
+def xa_air_ra_tgt_reserved(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(8, tgt)
 
 # Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
-def xa_air_ra_tgt_stack_align(t):
-    return nth(9, True)
+def xa_air_ra_tgt_stack_align(tgt: list[Any]) -> int:
+    return nth(9, tgt)
 
 # Accessor for the ordered integer ABI argument registers used when lowering call uses.
-def xa_air_ra_tgt_args(t):
-    return nth(10, True)
+def xa_air_ra_tgt_args(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(10, tgt)
 
 # Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
-def xa_air_ra_tgt_rets(t):
-    return nth(11, True)
+def xa_air_ra_tgt_rets(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(11, tgt)
 
 # Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
-def xa_air_ra_tgt_val_unprot(t):
-    return nth(19, True)
+def xa_air_ra_tgt_val_unprot(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(19, tgt)
 
 # Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
-def xa_air_ra_tgt_raw_unprot(t):
-    return nth(20, True)
+def xa_air_ra_tgt_raw_unprot(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(20, tgt)
 
 # Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
-def xa_air_ra_tgt_fp_unprot(t):
-    return nth(21, True)
+def xa_air_ra_tgt_fp_unprot(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(21, tgt)
 
-def xa_air_ra_tgt_all_caller(t):
-    return nth(22, True)
+# Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls.
+def xa_air_ra_tgt_all_caller(tgt: list[Any]) -> XaAirRaRegList:
+    return nth(22, tgt)
 
 # O(1) predicate testing whether a physical register belongs to the target's GC root class.
-def xa_air_ra_tgt_is_root_p(tgt, r):
+def xa_air_ra_tgt_is_root_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(12, tgt))
 
 # O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
-def xa_air_ra_tgt_is_rawsave_p(tgt, r):
+def xa_air_ra_tgt_is_rawsave_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(13, tgt))
 
 # O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
-def xa_air_ra_tgt_is_scratch_p(tgt, r):
+def xa_air_ra_tgt_is_scratch_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(14, tgt))
 
 # O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
-def xa_air_ra_tgt_is_fp_p(tgt, r):
+def xa_air_ra_tgt_is_fp_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(15, tgt))
 
 # O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
-def xa_air_ra_tgt_is_fpsave_p(tgt, r):
+def xa_air_ra_tgt_is_fpsave_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(16, tgt))
 
 # O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
-def xa_air_ra_tgt_is_pinned_p(tgt, r):
+def xa_air_ra_tgt_is_pinned_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(17, tgt))
 
 # O(1) predicate testing whether a physical register is reserved for lowering temporaries.
-def xa_air_ra_tgt_is_reserved_p(tgt, r):
+def xa_air_ra_tgt_is_reserved_p(tgt: list[Any], r) -> bool:
     return xa_sb_has_p(r, nth(18, tgt))
 
 # Classifies a physical register name into its target register class symbol for legality checks.
-def xa_air_ra_tgt_reg_class(tgt, r):
+def xa_air_ra_tgt_reg_class(tgt: list[Any], r) -> str:
     if al_truthy(xa_air_ra_tgt_is_root_p(tgt, r)):
         return sym("root")
     elif al_truthy(xa_air_ra_tgt_is_rawsave_p(tgt, r)):
@@ -1702,31 +1797,33 @@ def xa_air_ra_compute_must_spill_loop(blks, ord, live_in, m):
             return xa_air_ra_compute_must_spill_loop(blks, tail(ord), live_in, m)
 
 # Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen.
-def xa_air_ra_iv_extend_span(vid, pos, spans):
-    sp = xa_sb_get_val(vid, spans)
+def xa_air_ra_iv_extend_span(vid: int, pos: int, spans: XaAirRaSpanMap) -> XaAirRaSpanMap:
+    sp = spans.get(vid)
     if (sp is None):
-        return xa_sb_put(vid, cons(pos, pos), spans)
+        return map_put(spans, vid, cons(pos, pos))
     else:
         s0 = head(sp)
         e0 = tail(sp)
         if ((pos >= s0) and (pos <= e0)):
             return spans
         else:
-            return xa_sb_put(vid, cons(xa_air_ra_min2(s0, pos), xa_air_ra_max2(e0, pos)), spans)
+            return map_put(spans, vid, cons(xa_air_ra_min2(s0, pos), xa_air_ra_max2(e0, pos)))
 
-def xa_air_ra_iv_extend_range(vid, lo, hi, spans):
-    sp = xa_sb_get_val(vid, spans)
+# Widens a vreg's `[start, end]` linear span to cover `[lo, hi]`, initializing it if first seen.
+def xa_air_ra_iv_extend_range(vid: int, lo: int, hi: int, spans: XaAirRaSpanMap) -> XaAirRaSpanMap:
+    sp = spans.get(vid)
     if (sp is None):
-        return xa_sb_put(vid, cons(lo, hi), spans)
+        return map_put(spans, vid, cons(lo, hi))
     else:
         s0 = head(sp)
         e0 = tail(sp)
         if ((s0 <= lo) and (e0 >= hi)):
             return spans
         else:
-            return xa_sb_put(vid, cons(xa_air_ra_min2(s0, lo), xa_air_ra_max2(e0, hi)), spans)
+            return map_put(spans, vid, cons(xa_air_ra_min2(s0, lo), xa_air_ra_max2(e0, hi)))
 
-def xa_air_ra_iv_extend_vids_range(vids, lo, hi, spans):
+# Extends linear spans over `[lo, hi]` for every vreg ID in a list.
+def xa_air_ra_iv_extend_vids_range(vids: XaAirRaIset, lo: int, hi: int, spans: XaAirRaSpanMap) -> XaAirRaSpanMap:
     if (vids is None):
         return spans
     else:
@@ -1734,11 +1831,11 @@ def xa_air_ra_iv_extend_vids_range(vids, lo, hi, spans):
 
 # Records a vreg's span start at its first sighting; the forward interval walk visits positions in non-decreasing
 # order, so the first sighting is the minimum (span ends are found by the reverse pass `xa-air-ra-iv-rev-blks`).
-def xa_air_ra_iv_note_start(vid, pos, starts):
-    if al_truthy(xa_sb_has_p(vid, starts)):
+def xa_air_ra_iv_note_start(vid: int, pos: int, starts: XaAirRaIntMap) -> XaAirRaIntMap:
+    if (vid in starts):
         return starts
     else:
-        return xa_sb_put(vid, pos, starts)
+        return map_put(starts, vid, pos)
 
 # Start update for an early-clobber def at `ipos`: the only event that can sit below an already-recorded start,
 # namely a normal def (`ipos+1`) of the same vreg listed earlier in the same instruction; keeps the minimum.
@@ -1750,7 +1847,7 @@ def xa_air_ra_iv_note_start_min(vid, pos, starts):
         return starts
 
 # Records span starts for every vreg ID in a list (such as block live-in or live-out sets) at `pos`.
-def xa_air_ra_iv_note_start_vids(vids, pos, starts):
+def xa_air_ra_iv_note_start_vids(vids: XaAirRaIset, pos: int, starts: XaAirRaIntMap) -> XaAirRaIntMap:
     if (vids is None):
         return starts
     else:
@@ -2725,9 +2822,10 @@ def xa_air_ra_w_insts(minsts, i, n, bw, wm):
         return wm
     else:
         mi = al_vec_ref(minsts, i)
-        wm1 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, wm)
-        wm2 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, wm1)
-        return xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, wm2)
+        __th_1 = wm
+        __th_2 = xa_air_ra_w_opnds(xa_air_ra_minst_uses(mi), bw, __th_1)
+        __th_3 = xa_air_ra_w_opnds(xa_air_ra_minst_defs(mi), bw, __th_2)
+        return xa_air_ra_w_insts(minsts, al_wrap((i + 1)), n, bw, __th_3)
 
 # Accumulates loop-depth-weighted spill costs for all vregs across `order`.
 def xa_air_ra_w_blks(ord, blks, ord_pos, backedges, hdr_m, wm):
@@ -2741,9 +2839,10 @@ def xa_air_ra_w_blks(ord, blks, ord_pos, backedges, hdr_m, wm):
         params = xa_air_ra_mblk_params(blk)
         wm0 = (xa_air_ra_w_vids(params, al_wrap((2 * bw)), wm) if (pairp(params) and al_truthy(xa_sb_has_p(bid, hdr_m))) else xa_air_ra_w_vids(params, bw, wm))
         minsts = xa_air_ra_mblk_minsts(blk)
-        wm1 = xa_air_ra_w_insts(minsts, 0, al_len(minsts), bw, wm0)
-        wm2 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, wm1)
-        return xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, wm2)
+        __th_1 = wm0
+        __th_2 = xa_air_ra_w_insts(minsts, 0, al_len(minsts), bw, __th_1)
+        __th_3 = xa_air_ra_w_ecs(xa_air_ra_mblk_edge_copies(blk), bw, __th_2)
+        return xa_air_ra_w_blks(tail(ord), blks, ord_pos, backedges, hdr_m, __th_3)
 
 # Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
 def xa_air_ra_compute_weights(order, blks):
@@ -2922,24 +3021,24 @@ def xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p
         return xa_air_ra_ls_loop(tail(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, xa_air_ra_ls_step(head(sorted_ivs), target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, st))
 
 # Collects the set of all physical registers actually assigned to at least one vreg.
-def xa_air_ra_collect_used_regs_map(vregs, i, n, loc_map, used_m):
+def xa_air_ra_collect_used_regs_map(vregs: list[Any], i: int, n: int, loc_map: dict[Any, Any], used_m: XaAirRaStrSet) -> XaAirRaStrSet:
     if (i >= n):
         return used_m
     else:
         vid = xa_air_ra_vreg_id(al_vec_ref(vregs, i))
-        loc = xa_sb_get_val(vid, loc_map)
+        loc = loc_map.get(vid)
         if stringp(loc):
-            return xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, xa_sb_put(loc, True, used_m))
+            return xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, map_put(used_m, loc, True))
         else:
             return xa_air_ra_collect_used_regs_map(vregs, al_wrap((i + 1)), n, loc_map, used_m)
 
 # Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-def xa_air_ra_filter_ordered_used(regs, used_m, acc):
+def xa_air_ra_filter_ordered_used(regs: XaAirRaRegList, used_m: XaAirRaStrSet, acc: XaAirRaRegList) -> XaAirRaRegList:
     if (regs is None):
         return reverse(acc)
     else:
         r = head(regs)
-        if al_truthy(xa_sb_has_p(r, used_m)):
+        if (r in used_m):
             return xa_air_ra_filter_ordered_used(tail(regs), used_m, cons(r, acc))
         else:
             return xa_air_ra_filter_ordered_used(tail(regs), used_m, acc)
@@ -3920,11 +4019,11 @@ def xa_air_ra_chk_parcopies(pcs, errs):
             return xa_air_ra_chk_parcopies(tail(pcs), xa_air_ra_chk_parcopy_movs(movs, errs))
 
 # Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
-def xa_air_ra_chk_sum_raw_sizes(keys, raw_sizes, n16, n8):
+def xa_air_ra_chk_sum_raw_sizes(keys: XaAirRaIset, raw_sizes: XaAirRaIntMap, n16: int, n8: int) -> XaAirRaIntPair:
     if (keys is None):
         return cons(n16, n8)
     else:
-        sz = xa_sb_get_val(head(keys), raw_sizes)
+        sz = raw_sizes.get(head(keys))
         if (sz > 8):
             return xa_air_ra_chk_sum_raw_sizes(tail(keys), raw_sizes, al_wrap((n16 + 1)), n8)
         else:
@@ -4034,7 +4133,7 @@ def xa_air_ra_gen_blk_insts(vids, live_val, live_i64, live_f64, live_simd, bid, 
             return xa_air_ra_gen_blk_insts(rest, live_val, live_i64, live_f64, vid, bid, in_arena, cons(xa_air_ra_mk_minst("v.add", [xa_air_ra_mk_use(live_simd, sym("fp"))], [xa_air_ra_mk_def(vid, sym("fp"))], None, 0), acc))
 
 # Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs.
-def xa_air_ra_gen_vid_list(start, cnt, acc):
+def xa_air_ra_gen_vid_list(start: int, cnt: int, acc: XaAirRaIset) -> XaAirRaIset:
     if (cnt <= 0):
         return reverse(acc)
     else:

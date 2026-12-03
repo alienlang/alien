@@ -66,58 +66,76 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** List of string chunks, label names, or mnemonics used across IR and assembler passes. */
+export type XaIrStrList = readonly string[];
+
+/** List of fixnum integers used for register indices, opcodes, and packed byte chunks. */
+export type XaIrIntList = readonly bigint[];
+
+/** Pair of strings for two-part assembler and label records. */
+export type XaIrStrPair = [string, string];
+
+/** Pair of fixnum integers for offset/size and code/data records. */
+export type XaIrIntPair = [bigint, bigint];
+
+/** String-to-integer map alias for assembler label and symbol tables. */
+export type XaIrIdMap = ReadonlyMap<string, bigint>;
+
+/** String membership set alias for assembler label and routine tables. */
+export type XaIrStrSet = ReadonlyMap<string, boolean>;
+
 /** Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map. */
-export function makeXaElfres(xaerhex: unknown, xaerbytes: unknown, xaercode: unknown, xaerdata: unknown, xaerlabels: unknown): unknown {
+export function makeXaElfres(xaerhex: string, xaerbytes: bigint, xaercode: bigint, xaerdata: bigint, xaerlabels: unknown): readonly unknown[] {
   return [xaerhex, xaerbytes, xaercode, xaerdata, xaerlabels];
 }
 
 /** Extract the hex-encoded ELF image string from an ELF emission result. */
-export function xaElfresXaerhex(item: unknown): unknown {
+export function xaElfresXaerhex(item: readonly unknown[]): string {
   return nth(0n, item);
 }
 
 /** Extract the total ELF file byte length from an ELF emission result. */
-export function xaElfresXaerbytes(item: unknown): unknown {
+export function xaElfresXaerbytes(item: readonly unknown[]): bigint {
   return nth(1n, item);
 }
 
 /** Extract the .text machine-code byte length from an ELF emission result. */
-export function xaElfresXaercode(item: unknown): unknown {
+export function xaElfresXaercode(item: readonly unknown[]): bigint {
   return nth(2n, item);
 }
 
 /** Extract the .data section byte length from an ELF emission result. */
-export function xaElfresXaerdata(item: unknown): unknown {
+export function xaElfresXaerdata(item: readonly unknown[]): bigint {
   return nth(3n, item);
 }
 
 /** Extract the final label-to-vaddr map from an ELF emission result. */
-export function xaElfresXaerlabels(item: unknown): unknown {
+export function xaElfresXaerlabels(item: readonly unknown[]): unknown {
   return nth(4n, item);
 }
 
 /** Concatenate two strings using Stage-0-safe fixed-arity cat. */
-export function xaCat2(s1: unknown, s2: unknown): unknown {
+export function xaCat2(s1: string, s2: string): string {
   return (s1 + s2);
 }
 
 /** Concatenate three strings using Stage-0-safe fixed-arity cat. */
-export function xaCat3(s1: unknown, s2: unknown, s3: unknown): unknown {
+export function xaCat3(s1: string, s2: string, s3: string): string {
   return (s1 + s2 + s3);
 }
 
 /** Concatenate four strings without variadic cat overhead in Stage-0. */
-export function xaCat4(s1: unknown, s2: unknown, s3: unknown, s4: unknown): unknown {
+export function xaCat4(s1: string, s2: string, s3: string, s4: string): string {
   return (s1 + (s2 + s3 + s4));
 }
 
 /** Concatenate five strings via nested fixed-arity cat calls for Stage-0 compatibility. */
-export function xaCat5(s1: unknown, s2: unknown, s3: unknown, s4: unknown, s5: unknown): unknown {
+export function xaCat5(s1: string, s2: string, s3: string, s4: string, s5: string): string {
   return (s1 + xaCat4(s2, s3, s4, s5));
 }
 
 /** Pairwise-merge adjacent strings in one O(n) pass so tree-joining avoids quadratic copying. */
-export function xaJoinPass(xs: unknown, acc: unknown): unknown {
+export function xaJoinPass(xs: XaIrStrList, acc: XaIrStrList): XaIrStrList {
   if ((xs === null)) {
     return reverse(acc);
   } else if ((tail(xs) === null)) {
@@ -129,7 +147,7 @@ export function xaJoinPass(xs: unknown, acc: unknown): unknown {
 }
 
 /** Concatenate a list of string chunks in O(n log n) via repeated pairwise merges. */
-export function xaJoinChunks(xs: unknown): unknown {
+export function xaJoinChunks(xs: XaIrStrList): string {
   if ((xs === null)) {
     return "";
   } else if ((tail(xs) === null)) {
@@ -140,12 +158,12 @@ export function xaJoinChunks(xs: unknown): unknown {
 }
 
 /** Reverse an accumulated string-chunk list and join it via balanced pairwise concatenation. */
-export function xaJoinRev(revxs: unknown): unknown {
+export function xaJoinRev(revxs: XaIrStrList): string {
   return xaJoinChunks(reverse(revxs));
 }
 
 /** Tail-recursively prepend elements of a list in reverse order onto an accumulator. */
-export function xaRevPrepend(xs: unknown, acc: unknown): unknown {
+export function xaRevPrepend(xs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
   if ((xs === null)) {
     return acc;
   } else {
@@ -154,12 +172,12 @@ export function xaRevPrepend(xs: unknown, acc: unknown): unknown {
 }
 
 /** Append two lists tail-recursively without non-tail recursion under Stage-0. */
-export function xaAppendFast(xs: unknown, ys: unknown): unknown {
+export function xaAppendFast(xs: readonly unknown[], ys: readonly unknown[]): readonly unknown[] {
   return xaRevPrepend(reverse(xs), ys);
 }
 
 /** Tail-recursive list-length counter used by IR and Alien-S validation. */
-export function xaListLenLoop(xs: unknown, acc: unknown): unknown {
+export function xaListLenLoop(xs: readonly unknown[], acc: bigint): bigint {
   if ((xs === null)) {
     return acc;
   } else {
@@ -168,17 +186,17 @@ export function xaListLenLoop(xs: unknown, acc: unknown): unknown {
 }
 
 /** Compute the length of a proper list in O(n) without risking Stage-0 stack overflow. */
-export function xaListLen(xs: unknown): unknown {
+export function xaListLen(xs: readonly unknown[]): bigint {
   return xaListLenLoop(xs, 0n);
 }
 
 /** Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered. */
-export function xaOpIdBad(op: unknown): unknown {
+export function xaOpIdBad(op: string): bigint {
   throw new Error(("Unknown IR opcode: " + op));
 }
 
 /** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
-export function xaOpIdA(op: unknown): unknown {
+export function xaOpIdA(op: string): bigint {
   if (al_equal(op, "add-ri")) {
     return 11n;
   } else if (al_equal(op, "add-rr")) {
@@ -207,7 +225,7 @@ export function xaOpIdA(op: unknown): unknown {
 }
 
 /** Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs. */
-export function xaOpIdC(op: unknown): unknown {
+export function xaOpIdC(op: string): bigint {
   if (al_equal(op, "cmp-ri")) {
     return 10n;
   } else if (al_equal(op, "cmp-rr")) {
@@ -236,7 +254,7 @@ export function xaOpIdC(op: unknown): unknown {
 }
 
 /** Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs. */
-export function xaOpIdM(op: unknown): unknown {
+export function xaOpIdM(op: string): bigint {
   if (al_equal(op, "mov-rr")) {
     return 1n;
   } else if (al_equal(op, "mov-rm")) {
@@ -265,7 +283,7 @@ export function xaOpIdM(op: unknown): unknown {
 }
 
 /** Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs. */
-export function xaOpIdM2(op: unknown): unknown {
+export function xaOpIdM2(op: string): bigint {
   if (al_equal(op, "mov-xr32")) {
     return 43n;
   } else if (al_equal(op, "mov-rx64")) {
@@ -334,7 +352,7 @@ export function xaOpIdM2(op: unknown): unknown {
 }
 
 /** Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs. */
-export function xaOpIdP(op: unknown): unknown {
+export function xaOpIdP(op: string): bigint {
   if (al_equal(op, "push")) {
     return 18n;
   } else if (al_equal(op, "pop")) {
@@ -369,7 +387,7 @@ export function xaOpIdP(op: unknown): unknown {
 }
 
 /** Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs. */
-export function xaOpIdS(op: unknown): unknown {
+export function xaOpIdS(op: string): bigint {
   if (al_equal(op, "sub-ri")) {
     return 12n;
   } else if (al_equal(op, "sub-rr")) {
@@ -408,7 +426,7 @@ export function xaOpIdS(op: unknown): unknown {
 }
 
 /** Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs. */
-export function xaOpIdV(op: unknown): unknown {
+export function xaOpIdV(op: string): bigint {
   if (al_equal(op, "vzeroupper")) {
     return 105n;
   } else if (al_equal(op, "vmovupd-ym")) {
@@ -433,7 +451,7 @@ export function xaOpIdV(op: unknown): unknown {
 }
 
 /** Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs. */
-export function xaOpIdV2(op: unknown): unknown {
+export function xaOpIdV2(op: string): bigint {
   if (al_equal(op, "vmovups-ym")) {
     return 121n;
   } else if (al_equal(op, "vmovups-my")) {
@@ -468,7 +486,7 @@ export function xaOpIdV2(op: unknown): unknown {
 }
 
 /** Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160. */
-export function xaOpId(op: unknown): unknown {
+export function xaOpId(op: unknown): bigint {
   if (numberp(op)) {
     return op;
   } else if ((al_len(op) === 0n)) {
@@ -989,12 +1007,12 @@ export function xaSysI64P(v: unknown): unknown {
 }
 
 /** Test whether a string begins with a given prefix without allocating slices when too short. */
-export function xaSysPrefixP(str1: unknown, pfx: unknown): unknown {
+export function xaSysPrefixP(str1: string, pfx: string): boolean {
   return (al_bool((al_len(str1) >= al_len(pfx))) && al_equal(al_sub(str1, 0n, al_len(pfx)), pfx));
 }
 
 /** Linear substring search used to classify Alien-S label names and allocator patterns. */
-export function xaSysContainsLoop(str1: unknown, pat: unknown, i: unknown): unknown {
+export function xaSysContainsLoop(str1: string, pat: string, i: bigint): boolean {
   if (((i + al_len(pat)) > al_len(str1))) {
     return null;
   } else if (al_equal(al_sub(str1, i, (i + al_len(pat))), pat)) {
@@ -1005,7 +1023,7 @@ export function xaSysContainsLoop(str1: unknown, pat: unknown, i: unknown): unkn
 }
 
 /** Verify that a label suffix consists solely of ASCII decimal digits (for NAME.L<n> reservation). */
-export function xaSysDigitsP(str1: unknown, i: unknown): unknown {
+export function xaSysDigitsP(str1: string, i: bigint): boolean {
   if ((i >= al_len(str1))) {
     return true;
   } else if (((al_at(str1, i) >= 48n) && (al_at(str1, i) <= 57n))) {
@@ -1016,12 +1034,12 @@ export function xaSysDigitsP(str1: unknown, i: unknown): unknown {
 }
 
 /** Detect labels matching the compiler-reserved NAME.L<digits> pattern so user labels cannot collide. */
-export function xaSysGenNameP(nm: unknown, pfx: unknown): unknown {
+export function xaSysGenNameP(nm: string, pfx: string): boolean {
   return (al_truthy(xaSysPrefixP(nm, (pfx + ".L"))) ? ((al_len(nm) > (al_len(pfx) + 2n)) ? xaSysDigitsP(nm, (al_len(pfx) + 2n)) : null) : null);
 }
 
 /** Look up a local register alias in the Alien-S parameter/reg association list. */
-export function xaSysEnvFind(env: unknown, nm: unknown): unknown {
+export function xaSysEnvFind(env: readonly unknown[], nm: string): unknown {
   if ((env === null)) {
     return null;
   } else if (al_equal(head(head(env)), nm)) {
@@ -1032,7 +1050,7 @@ export function xaSysEnvFind(env: unknown, nm: unknown): unknown {
 }
 
 /** Resolve an Alien-S register symbol through local aliases first, then hardware register names. */
-export function xaSysRegOf(x: unknown, env: unknown): unknown {
+export function xaSysRegOf(x: unknown, env: readonly unknown[]): unknown {
   const nm = xaSysSymName(x);
   if ((nm === null)) {
     return null;
@@ -1047,7 +1065,7 @@ export function xaSysRegOf(x: unknown, env: unknown): unknown {
 }
 
 /** Linear membership test over Alien-S keyword, ABI, register, and label lists. */
-export function xaSysMemq(x: unknown, xs: unknown): unknown {
+export function xaSysMemq<A>(x: A, xs: readonly A[]): boolean {
   if ((xs === null)) {
     return null;
   } else if (al_equal(head(xs), x)) {
@@ -1058,7 +1076,7 @@ export function xaSysMemq(x: unknown, xs: unknown): unknown {
 }
 
 /** Tail-recursively reverse-append a prefix list onto a tail list for Alien-S state updates. */
-export function xaSysRevapp(acc: unknown, tail_2: unknown): unknown {
+export function xaSysRevapp<A>(acc: readonly A[], tail_2: readonly A[]): readonly A[] {
   if ((acc === null)) {
     return tail_2;
   } else {
@@ -3012,7 +3030,7 @@ export function xaRtEpiOnto(acc: unknown): unknown {
 }
 
 /** Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately. */
-export function xaStrCmpRev(s1: unknown, s2: unknown, idx: unknown): unknown {
+export function xaStrCmpRev(s1: string, s2: string, idx: bigint): bigint {
   if ((idx < 0n)) {
     return 0n;
   } else {
@@ -3029,7 +3047,7 @@ export function xaStrCmpRev(s1: unknown, s2: unknown, idx: unknown): unknown {
 }
 
 /** Fast length-first, reverse-byte string comparator providing a total order for AVL symbol trees. */
-export function xaStrCmp(s1: unknown, s2: unknown): unknown {
+export function xaStrCmp(s1: string, s2: string): bigint {
   if (al_equal(s1, s2)) {
     return 0n;
   } else {
@@ -3145,7 +3163,7 @@ export function xaLblPut(lbl: unknown, v: unknown, ltbl: unknown): unknown {
 }
 
 /** Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15). */
-export function xaRegName(r: unknown): unknown {
+export function xaRegName(r: bigint): string {
   switch (r) {
     case 0n:
     {
@@ -3215,7 +3233,7 @@ export function xaRegName(r: unknown): unknown {
 }
 
 /** Map x86-64 GPR number 0..15 to its low 8-bit register name (al..r15b). */
-export function xaReg8Name(r: unknown): unknown {
+export function xaReg8Name(r: bigint): string {
   switch (r) {
     case 0n:
     {
@@ -3285,7 +3303,7 @@ export function xaReg8Name(r: unknown): unknown {
 }
 
 /** Map x86-64 GPR number 0..15 to its 32-bit register name (eax..r15d). */
-export function xaReg32Name(r: unknown): unknown {
+export function xaReg32Name(r: bigint): string {
   switch (r) {
     case 0n:
     {
@@ -3355,7 +3373,7 @@ export function xaReg32Name(r: unknown): unknown {
 }
 
 /** Map x86-64 GPR number 0..15 to its 16-bit register name (ax..r15w). */
-export function xaReg16Name(r: unknown): unknown {
+export function xaReg16Name(r: bigint): string {
   switch (r) {
     case 0n:
     {
@@ -3425,17 +3443,17 @@ export function xaReg16Name(r: unknown): unknown {
 }
 
 /** Format an XMM vector register index as its Intel/GAS name (xmm0..xmm15). */
-export function xaXmmName(r: unknown): unknown {
+export function xaXmmName(r: bigint): string {
   return ("xmm" + String(r));
 }
 
 /** Format a YMM AVX register index as its Intel/GAS name (ymm0..ymm15). */
-export function xaYmmName(r: unknown): unknown {
+export function xaYmmName(r: bigint): string {
   return ("ymm" + String(r));
 }
 
 /** Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15. */
-export function xaCcCode(cc: unknown): unknown {
+export function xaCcCode(cc: string): bigint {
   if (al_equal(cc, "o")) {
     return 0n;
   } else if (al_equal(cc, "no")) {
@@ -3468,14 +3486,14 @@ export function xaCcCode(cc: unknown): unknown {
 }
 
 /** Format the low 8 bits of an integer as a two-character lowercase hex string via table slice. */
-export function xaHexByte(b: unknown): unknown {
+export function xaHexByte(b: bigint): string {
   const u = (b & 255n);
   const off = al_wrap((u << 1n));
   return al_sub("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", off, al_wrap((off + 2n)));
 }
 
 /** Format a 16-bit integer as four little-endian lowercase hex characters. */
-export function xaHexU16(n: unknown): unknown {
+export function xaHexU16(n: bigint): string {
   const u = (n & 65535n);
   const b0 = (u & 255n);
   const b1 = (u >> 8n);
@@ -3483,7 +3501,7 @@ export function xaHexU16(n: unknown): unknown {
 }
 
 /** Format a 32-bit integer as eight little-endian lowercase hex characters. */
-export function xaHexU32(n: unknown): unknown {
+export function xaHexU32(n: bigint): string {
   const u = (n & 4294967295n);
   const lo = (u & 65535n);
   const hi = (u >> 16n);
@@ -3491,7 +3509,7 @@ export function xaHexU32(n: unknown): unknown {
 }
 
 /** Format a 64-bit integer as sixteen little-endian lowercase hex characters. */
-export function xaHexU64(n: unknown): unknown {
+export function xaHexU64(n: unknown): string {
   const lo = al_mod(n, 4294967296n);
   const diff = (n - lo);
   const q = al_div(diff, 4294967296n);
@@ -3500,7 +3518,7 @@ export function xaHexU64(n: unknown): unknown {
 }
 
 /** Build a hex string of cnt zero bytes using 8-byte chunks for fast padding. */
-export function xaHexZerosLoop(cnt: unknown, acc: unknown): unknown {
+export function xaHexZerosLoop(cnt: bigint, acc: XaIrStrList): string {
   if ((cnt <= 0n)) {
     return xaJoinRev(acc);
   } else if ((cnt >= 8n)) {
@@ -3511,7 +3529,7 @@ export function xaHexZerosLoop(cnt: unknown, acc: unknown): unknown {
 }
 
 /** Tail-recursively hex-encode bytes of an ASCII/raw string slice into a chunk accumulator. */
-export function xaHexStrLoop(s: unknown, idx: unknown, lim: unknown, acc: unknown): unknown {
+export function xaHexStrLoop(s: string, idx: bigint, lim: bigint, acc: XaIrStrList): string {
   if ((idx >= lim)) {
     return xaJoinRev(acc);
   } else {
@@ -3521,57 +3539,57 @@ export function xaHexStrLoop(s: unknown, idx: unknown, lim: unknown, acc: unknow
 }
 
 /** Encode a raw byte string into lowercase hex for ELF hex output. */
-export function xaHexAscii(s: unknown): unknown {
+export function xaHexAscii(s: string): string {
   return xaHexStrLoop(s, 0n, al_len(s), null);
 }
 
 /** Pack 1 machine-code byte into a tagged fixnum chunk (byte count 1 in bits 56..63). */
-export function xaPk1(b0: unknown): unknown {
+export function xaPk1(b0: bigint): bigint {
   return (72057594037927936n | (b0 & 255n));
 }
 
 /** Pack 2 machine-code bytes little-endian into a single fixnum chunk (length 2 in high byte). */
-export function xaPk2(b0: unknown, b1: unknown): unknown {
+export function xaPk2(b0: bigint, b1: bigint): bigint {
   return (144115188075855872n | ((b0 & 255n) | al_wrap(((b1 & 255n) << 8n))));
 }
 
 /** Pack 3 machine-code bytes little-endian into a single fixnum chunk (length 3 in high byte). */
-export function xaPk3(b0: unknown, b1: unknown, b2: unknown): unknown {
+export function xaPk3(b0: bigint, b1: bigint, b2: bigint): bigint {
   return (216172782113783808n | ((b0 & 255n) | (al_wrap(((b1 & 255n) << 8n)) | al_wrap(((b2 & 255n) << 16n)))));
 }
 
 /** Pack 4 machine-code bytes little-endian into a single fixnum chunk (length 4 in high byte). */
-export function xaPk4(b0: unknown, b1: unknown, b2: unknown, b3: unknown): unknown {
+export function xaPk4(b0: bigint, b1: bigint, b2: bigint, b3: bigint): bigint {
   return (288230376151711744n | ((b0 & 255n) | (al_wrap(((b1 & 255n) << 8n)) | (al_wrap(((b2 & 255n) << 16n)) | al_wrap(((b3 & 255n) << 24n))))));
 }
 
 /** Pack 5 machine-code bytes little-endian into a single fixnum chunk (length 5 in high byte). */
-export function xaPk5(b0: unknown, b1: unknown, b2: unknown, b3: unknown, b4: unknown): unknown {
+export function xaPk5(b0: bigint, b1: bigint, b2: bigint, b3: bigint, b4: bigint): bigint {
   return (360287970189639680n | ((b0 & 255n) | (al_wrap(((b1 & 255n) << 8n)) | (al_wrap(((b2 & 255n) << 16n)) | (al_wrap(((b3 & 255n) << 24n)) | al_wrap(((b4 & 255n) << 32n)))))));
 }
 
 /** Pack 6 machine-code bytes little-endian into a single fixnum chunk (length 6 in high byte). */
-export function xaPk6(b0: unknown, b1: unknown, b2: unknown, b3: unknown, b4: unknown, b5: unknown): unknown {
+export function xaPk6(b0: bigint, b1: bigint, b2: bigint, b3: bigint, b4: bigint, b5: bigint): bigint {
   return (432345564227567616n | ((b0 & 255n) | (al_wrap(((b1 & 255n) << 8n)) | (al_wrap(((b2 & 255n) << 16n)) | (al_wrap(((b3 & 255n) << 24n)) | (al_wrap(((b4 & 255n) << 32n)) | al_wrap(((b5 & 255n) << 40n))))))));
 }
 
 /** Pack a little-endian 32-bit word into a 4-byte fixnum chunk (length 4 in bits 56..63). */
-export function xaPkU32(n: unknown): unknown {
+export function xaPkU32(n: bigint): bigint {
   return (288230376151711744n | (n & 4294967295n));
 }
 
 /** Pack 1 prefix/opcode byte followed by a little-endian 32-bit word into a 5-byte fixnum chunk. */
-export function xaPk1U32(b0: unknown, n: unknown): unknown {
+export function xaPk1U32(b0: bigint, n: bigint): bigint {
   return (360287970189639680n | ((b0 & 255n) | al_wrap(((n & 4294967295n) << 8n))));
 }
 
 /** Pack 2 prefix/opcode bytes followed by a little-endian 32-bit word into a 6-byte fixnum chunk. */
-export function xaPk2U32(b0: unknown, b1: unknown, n: unknown): unknown {
+export function xaPk2U32(b0: bigint, b1: bigint, n: bigint): bigint {
   return (432345564227567616n | ((b0 & 255n) | (al_wrap(((b1 & 255n) << 8n)) | al_wrap(((n & 4294967295n) << 16n)))));
 }
 
 /** Pack 3 prefix/opcode/ModRM bytes followed by a little-endian 32-bit word into a 7-byte fixnum chunk. */
-export function xaPk3U32(b0: unknown, b1: unknown, b2: unknown, n: unknown): unknown {
+export function xaPk3U32(b0: bigint, b1: bigint, b2: bigint, n: bigint): bigint {
   return (504403158265495552n | ((b0 & 255n) | (al_wrap(((b1 & 255n) << 8n)) | (al_wrap(((b2 & 255n) << 16n)) | al_wrap(((n & 4294967295n) << 24n))))));
 }
 
@@ -3659,12 +3677,12 @@ export function xaChkI32Lbl(n: unknown, lbl: unknown): unknown {
 }
 
 /** Test whether a displacement, immediate, or short-branch offset fits in signed 8-bit [-128, 127]. */
-export function xaI8Fits(n: unknown): unknown {
+export function xaI8Fits(n: bigint): boolean {
   return (al_bool((n >= -128n)) && al_bool((n <= 127n)));
 }
 
 /** Return 1 if register index is extended (r8..r15 / xmm8..xmm15), else 0 for REX/VEX encoding. */
-export function xaRegHi(r: unknown): unknown {
+export function xaRegHi(r: bigint): bigint {
   if ((r >= 8n)) {
     return 1n;
   } else {
@@ -3673,32 +3691,32 @@ export function xaRegHi(r: unknown): unknown {
 }
 
 /** Extract the low 3-bit hardware register encoding field (0..7). */
-export function xaRegLo(r: unknown): unknown {
+export function xaRegLo(r: bigint): bigint {
   return (r & 7n);
 }
 
 /** Compose an x86-64 REX prefix byte (0x40 | W<<3 | R<<2 | X<<1 | B). */
-export function xaRex(w: unknown, r: unknown, x: unknown, b: unknown): unknown {
+export function xaRex(w: bigint, r: bigint, x: bigint, b: bigint): bigint {
   return (64n | (al_wrap((w << 3n)) | (al_wrap((r << 2n)) | (al_wrap((x << 1n)) | b))));
 }
 
 /** Encodes a 64-bit x86-64 REX.W (`0x48`) prefix byte with `R` and `B` high-register bits and `X=0`. */
-export function xaRexW1(rhi: unknown, bhi: unknown): unknown {
+export function xaRexW1(rhi: bigint, bhi: bigint): bigint {
   return (72n | (al_wrap((rhi << 2n)) | bhi));
 }
 
 /** Encodes an x86-64 REX prefix byte with configurable `W`, `R`, and `B` bits and `X=0`. */
-export function xaRexRb(w: unknown, rhi: unknown, bhi: unknown): unknown {
+export function xaRexRb(w: bigint, rhi: bigint, bhi: bigint): bigint {
   return ((64n | al_wrap((w << 3n))) | (al_wrap((rhi << 2n)) | bhi));
 }
 
 /** Encodes a 64-bit REX.W (`0x48`) prefix byte with only the `B` register-extension bit set. */
-export function xaRexB(bhi: unknown): unknown {
+export function xaRexB(bhi: bigint): bigint {
   return (72n | bhi);
 }
 
 /** Compose an x86-64 ModR/M byte (mod<<6 | reg<<3 | rm). */
-export function xaModrm(m: unknown, reg: unknown, rm: unknown): unknown {
+export function xaModrm(m: bigint, reg: bigint, rm: bigint): bigint {
   return (al_wrap((m << 6n)) | (al_wrap((reg << 3n)) | rm));
 }
 
@@ -4814,7 +4832,7 @@ export function xaPeepholeO2(insts: unknown): unknown {
 }
 
 /** Format a [base +/- disp] memory operand in Intel-syntax GAS assembly. */
-export function xaGasMem(base: unknown, disp: unknown): unknown {
+export function xaGasMem(base: bigint, disp: bigint): string {
   const bn = xaRegName(base);
   if (al_equal(disp, 0n)) {
     return xaCat3("[", bn, "]");
@@ -4827,7 +4845,7 @@ export function xaGasMem(base: unknown, disp: unknown): unknown {
 }
 
 /** Format a scaled SIB [base + idx*scale +/- disp] memory operand in Intel-syntax GAS assembly. */
-export function xaGasIdxmemDisp(base: unknown, idx: unknown, scale: unknown, disp: unknown): unknown {
+export function xaGasIdxmemDisp(base: bigint, idx: bigint, scale: bigint, disp: bigint): string {
   const bn = xaRegName(base);
   const iname = xaRegName(idx);
   const idxpart = (al_equal(scale, 1n) ? iname : (iname + ("*" + String(scale))));
@@ -4836,12 +4854,12 @@ export function xaGasIdxmemDisp(base: unknown, idx: unknown, scale: unknown, dis
 }
 
 /** Format a zero-displacement scaled SIB [base + idx*scale] operand in Intel-syntax GAS assembly. */
-export function xaGasIdxmem(base: unknown, idx: unknown, scale: unknown): unknown {
+export function xaGasIdxmem(base: bigint, idx: bigint, scale: bigint): string {
   return xaGasIdxmemDisp(base, idx, scale, 0n);
 }
 
 /** Format a raw string's bytes as a comma-separated decimal list for GAS .byte directives. */
-export function xaGasBytesLoop(s: unknown, idx: unknown, lim: unknown, acc: unknown): unknown {
+export function xaGasBytesLoop(s: string, idx: bigint, lim: bigint, acc: XaIrStrList): string {
   if ((idx >= lim)) {
     return xaJoinRev(acc);
   } else {
@@ -4856,7 +4874,7 @@ export function xaGasBytesLoop(s: unknown, idx: unknown, lim: unknown, acc: unkn
 }
 
 /** Map numeric ALU/shift/compare IR opcodes to their GAS Intel mnemonic strings. */
-export function xaGasAluOp(op: unknown): unknown {
+export function xaGasAluOp(op: bigint): string {
   switch (op) {
     case 23n:
     case 11n:
@@ -4921,7 +4939,7 @@ export function xaGasAluOp(op: unknown): unknown {
 }
 
 /** Render a raw byte string as a GAS .byte directive line (or empty string if length 0). */
-export function xaGasAscii(s: unknown): unknown {
+export function xaGasAscii(s: string): string {
   if ((al_len(s) === 0n)) {
     return "";
   } else {
@@ -5607,14 +5625,14 @@ export function xaGasYyy(pfx: unknown, ydst: unknown, ysrc1: unknown, ysrc2: unk
 }
 
 /** Format a generic two-operand Intel-syntax GAS ALU instruction line. */
-export function xaGasAluLine(pfx: unknown, lhs: unknown, rhs: unknown): unknown {
+export function xaGasAluLine(pfx: string, lhs: string, rhs: string): string {
   const head_2 = (pfx + " ");
   const tail_2 = (", " + rhs);
   return xaCat4(head_2, lhs, tail_2, "\n");
 }
 
 /** Tail-recursively render an entire normalized IR list into Intel-syntax GAS text. */
-export function xaEmitGasLoop(insts: unknown, acc: unknown): unknown {
+export function xaEmitGasLoop(insts: readonly unknown[], acc: XaIrStrList): string {
   if ((insts === null)) {
     return xaJoinRev(acc);
   } else {
@@ -5623,7 +5641,7 @@ export function xaEmitGasLoop(insts: unknown, acc: unknown): unknown {
 }
 
 /** Emit a complete Linux x86-64 .s assembly file (.text, .data, .bss) for optional GAS cross-checks. */
-export function xaEmitGas(codeinsts: unknown, datainsts: unknown, bsssize: unknown): unknown {
+export function xaEmitGas(codeinsts: readonly unknown[], datainsts: readonly unknown[], bsssize: bigint): string {
   const hdr = ".intel_syntax noprefix\n.text\n.global _start\n";
   const ctxt = xaEmitGasLoop(xaNormInsts(codeinsts), null);
   const dhdr = "\n.data\n.p2align 3\n";
@@ -5633,7 +5651,7 @@ export function xaEmitGas(codeinsts: unknown, datainsts: unknown, bsssize: unkno
 }
 
 /** Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail. */
-export function xaMemTailLen(base: unknown, disp: unknown): unknown {
+export function xaMemTailLen(base: bigint, disp: bigint): bigint {
   const bl = (base & 7n);
   const sib = ((bl === 4n) ? 1n : 0n);
   if (((disp === 0n) && (!(bl === 5n)))) {
@@ -5646,7 +5664,7 @@ export function xaMemTailLen(base: unknown, disp: unknown): unknown {
 }
 
 /** Extract the optional 5th-element displacement from an indexed SIB IR instruction (default 0). */
-export function xaIdxDisp(ins: unknown): unknown {
+export function xaIdxDisp(ins: readonly unknown[]): bigint {
   const t4 = tail(tail(tail(tail(ins))));
   if (pairp(t4)) {
     return head(t4);
@@ -5656,7 +5674,7 @@ export function xaIdxDisp(ins: unknown): unknown {
 }
 
 /** Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0). */
-export function xaIdxDispTailLen(base: unknown, disp: unknown): unknown {
+export function xaIdxDispTailLen(base: bigint, disp: bigint): bigint {
   const bl = (base & 7n);
   if (((disp === 0n) && (!(bl === 5n)))) {
     return 2n;
@@ -5668,12 +5686,12 @@ export function xaIdxDispTailLen(base: unknown, disp: unknown): unknown {
 }
 
 /** Compute the zero-displacement indexed SIB ModR/M+SIB(+disp8 for rbp/r13) byte length. */
-export function xaIdxTailLen(base: unknown): unknown {
+export function xaIdxTailLen(base: bigint): bigint {
   return xaIdxDispTailLen(base, 0n);
 }
 
 /** Compute bytes (0..7) needed to align an offset or vaddr up to an 8-byte boundary. */
-export function xaAlign8Pad(n: unknown): unknown {
+export function xaAlign8Pad(n: bigint): bigint {
   const rem = (n & 7n);
   if ((rem === 0n)) {
     return 0n;
@@ -5683,7 +5701,7 @@ export function xaAlign8Pad(n: unknown): unknown {
 }
 
 /** Compute bytes (0..15) needed to align an offset or vaddr up to a 16-byte boundary. */
-export function xaAlign16Pad(n: unknown): unknown {
+export function xaAlign16Pad(n: bigint): bigint {
   const rem = (n & 15n);
   if ((rem === 0n)) {
     return 0n;
@@ -8975,7 +8993,7 @@ export function xaStreamFinishJit(sst: unknown, udata: unknown, jitvbase: unknow
 }
 
 /** Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text. */
-export function xaPkHexLoop(val: unknown, cnt: unknown, acc: unknown): unknown {
+export function xaPkHexLoop(val: bigint, cnt: bigint, acc: XaIrStrList): string {
   if ((cnt <= 0n)) {
     return xaJoinRev(acc);
   } else {
@@ -8986,7 +9004,7 @@ export function xaPkHexLoop(val: unknown, cnt: unknown, acc: unknown): unknown {
 }
 
 /** Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order. */
-export function xaPvecChunkHexLoop(pvec: unknown, plen: unknown, rvec: unknown, rlen: unknown, pi: unknown, ri: unknown, acc: unknown): unknown {
+export function xaPvecChunkHexLoop(pvec: bigint[], plen: bigint, rvec: bigint[], rlen: bigint, pi: bigint, ri: bigint, acc: XaIrStrList): string {
   if ((pi >= plen)) {
     return xaJoinRev(acc);
   } else {
@@ -8999,7 +9017,7 @@ export function xaPvecChunkHexLoop(pvec: unknown, plen: unknown, rvec: unknown, 
 }
 
 /** Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex. */
-export function xaChunkToHex(ch: unknown): unknown {
+export function xaChunkToHex(ch: unknown): string {
   if (stringp(ch)) {
     return xaHexAscii(ch);
   } else if (vecp(ch)) {
@@ -9015,7 +9033,7 @@ export function xaChunkToHex(ch: unknown): unknown {
 }
 
 /** Tail-recursively convert an entire packed ELF chunk list into one hex string. */
-export function xaChunksToHexLoop(xs: unknown, acc: unknown): unknown {
+export function xaChunksToHexLoop(xs: readonly unknown[], acc: XaIrStrList): string {
   if ((xs === null)) {
     return xaJoinRev(acc);
   } else {
