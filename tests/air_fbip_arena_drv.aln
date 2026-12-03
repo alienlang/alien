@@ -25,7 +25,7 @@
     (list lmod0 (xa-tfa-replace-fn (xa-air-mod-funcs lmod0) (xa-tfa-user-lfn air-src) nil))))
 
 ;; ELF bytes (x86-64, portable air-m4b runtime) for the AIR-H module text air-src.
-(def xa-tfa-m4b-elf (air-src) !jit
+(def xa-tfa-m4b-elf (air-src) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts '((def main () 0)) "all" t nil t nil nil nil t))
          (flm (xa-air-build-fn-lbl-map cmod0 nil))
          (lp (xa-tfa-lfuncs cmod0 air-src))
@@ -43,7 +43,7 @@
     (xa-stream-finish-elf (cdr ipr) rtdata udata 0)))
 
 ;; ELF bytes (x86-64, legacy runtime: the --backend air pipeline) for the AIR-H module text air-src.
-(def xa-tfa-legacy-elf (air-src) !jit
+(def xa-tfa-legacy-elf (air-src) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts '((def main () 0)) "all" nil nil t nil nil nil nil))
          (flm (xa-air-build-fn-lbl-map cmod0 nil))
          (lp (xa-tfa-lfuncs cmod0 air-src))
