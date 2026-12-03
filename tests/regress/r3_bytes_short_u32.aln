@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Even an unaligned little-endian read needs all four bytes.
+(def main () (bytes-u32-at "abcd" 1))

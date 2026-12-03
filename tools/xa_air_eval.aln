@@ -3258,14 +3258,31 @@
 (def xaire-str-hash56 ((s str)) -> i64
   (xaire-str-hash56-loop s 0 (len s) 2166136261))
 
+;; Share boxed f64 arithmetic between AIR-H instructions and AIR-L runtime fallbacks.
+(def xaire-boxed-f64-binop ((op str) (a f64) (b f64) (astk xaae-arena-stack))
+  (xaire-wrap-arena
+    (cond
+      ((or (equal op "h.add") (equal op "rt_add2") (equal op "rt_b_add")) (f64+ a b))
+      ((or (equal op "h.sub") (equal op "rt_sub2") (equal op "rt_b_sub")) (f64- a b))
+      ((or (equal op "h.mul") (equal op "rt_mul2") (equal op "rt_b_mul")) (f64* a b))
+      (t (f64/ a b)))
+    astk))
+
+;; Share the IEEE ordered comparisons admitted by the dynamic numeric operations.
+(def xaire-boxed-f64-cmp ((op str) (a f64) (b f64)) -> bool
+  (cond
+    ((or (equal op "h.lt") (equal op "rt_b_lt")) (f64< a b))
+    ((or (equal op "h.gt") (equal op "rt_b_gt")) (f64> a b))
+    (t (f64= a b))))
+
 ;; Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
-(def xaire-rt-num-binop ((rname str) (vals xaae-any-list) (dgen xaae-gen-set) (astk xaae-arena-stack))
+(def xaire-rt-num-binop ((rname str) (vals xaae-any-list) (dgen xaae-gen-set) (astk xaae-arena-stack) (mem xaae-mem-map))
   (if (not (= (xaire-list-len vals) 2))
     (values nil (list 'trap "arity" (cat rname " expects 2 args")))
-    (bind (ok1 a) (xaire-deref (nth 0 vals) dgen)
+    (bind (ok1 a) (xaire-deref-mem (nth 0 vals) dgen mem)
       (if (null ok1)
         (values nil a)
-        (bind (ok2 b) (xaire-deref (nth 1 vals) dgen)
+        (bind (ok2 b) (xaire-deref-mem (nth 1 vals) dgen mem)
           (cond
             ((null ok2) (values nil b))
             ((and (numberp a) (numberp b))
@@ -3281,22 +3298,17 @@
                            (t (mod a b)))))
                   (values t (list (if (xaire-fixnum-p r) r (xaire-wrap-arena r astk))))))))
             ((and (f64p a) (f64p b) (not (equal rname "rt_mod2")))
-             (let ((r (cond
-                        ((or (equal rname "rt_add2") (equal rname "rt_b_add")) (f64+ a b))
-                        ((or (equal rname "rt_sub2") (equal rname "rt_b_sub")) (f64- a b))
-                        ((or (equal rname "rt_mul2") (equal rname "rt_b_mul")) (f64* a b))
-                        (t (f64/ a b)))))
-               (values t (list (xaire-wrap-arena r astk)))))
+             (values t (list (xaire-boxed-f64-binop rname a b astk))))
             (t (values nil (list 'trap "type" (cat rname " expects matching numbers"))))))))))
 
 ;; Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
-(def xaire-rt-num-cmp ((rname str) (vals xaae-any-list) (dgen xaae-gen-set))
+(def xaire-rt-num-cmp ((rname str) (vals xaae-any-list) (dgen xaae-gen-set) (mem xaae-mem-map))
   (if (not (= (xaire-list-len vals) 2))
     (values nil (list 'trap "arity" (cat rname " expects 2 args")))
-    (bind (ok1 a) (xaire-deref (nth 0 vals) dgen)
+    (bind (ok1 a) (xaire-deref-mem (nth 0 vals) dgen mem)
       (if (null ok1)
         (values nil a)
-        (bind (ok2 b) (xaire-deref (nth 1 vals) dgen)
+        (bind (ok2 b) (xaire-deref-mem (nth 1 vals) dgen mem)
           (cond
             ((null ok2) (values nil b))
             ((and (numberp a) (numberp b))
@@ -3307,14 +3319,8 @@
                           ((equal rname "rt_b_ge") (>= a b))
                           (t (= a b)))))
                (values t (list (if res t nil)))))
-            ((and (f64p a) (f64p b))
-             (let ((res (cond
-                          ((equal rname "rt_b_lt") (f64< a b))
-                          ((equal rname "rt_b_le") (or (f64< a b) (f64= a b)))
-                          ((equal rname "rt_b_gt") (f64> a b))
-                          ((equal rname "rt_b_ge") (or (f64> a b) (f64= a b)))
-                          (t (f64= a b)))))
-               (values t (list (if res t nil)))))
+            ((and (f64p a) (f64p b) (not (or (equal rname "rt_b_le") (equal rname "rt_b_ge"))))
+             (values t (list (if (xaire-boxed-f64-cmp rname a b) t nil))))
             (t (values nil (list 'trap "type" (cat rname " expects matching numbers"))))))))))
 
 ;; Dereferences and bounds-checks `(str/slice, i, j)` arguments for `rt_slice_chk` and `rt_str_range_*` routines.
@@ -3433,7 +3439,7 @@
       ((>= abs-bits 4890909195324358656)
        (if (= bits 14114281232179134464)
          (values t (list (xaire-wrap-arena (xaire-i64-min) astk)))
-         (values nil (list 'trap "overflow" "f64->int: float out of i64 range or NaN"))))
+         (values nil (list 'trap "overflow" "f64->int: value is NaN, infinite, or outside the 64-bit integer range"))))
       (t
        (let ((iv (f64->int fv)))
          (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk)))))))))
@@ -3560,6 +3566,100 @@
        (bind (ok args) (xaire-packed-args vals dgen agen mem nil)
          (if (null ok) (values nil args) (xaire-packed-apply f args astk)))))))
 
+;; Recognize the same byte primitives from a direct runtime call or a first-class builtin closure.
+(def xaire-byte-op ((key str))
+  (case key
+    (("bytes-byte" "rt_b_bytes_byte") '("rt_b_bytes_byte" 1 byte))
+    (("bytes-u32" "rt_b_bytes_u32") '("rt_b_bytes_u32" 1 u32))
+    (("bytes-u64" "rt_b_bytes_u64") '("rt_b_bytes_u64" 1 u64))
+    (("bytes-concat" "rt_b_bytes_concat") '("rt_b_bytes_concat" 1 concat))
+    (("bytes-u32-at" "rt_b_bytes_u32_at") '("rt_b_bytes_u32_at" 2 u32-at 4))
+    (("bytes-u64-at" "rt_b_bytes_u64_at") '("rt_b_bytes_u64_at" 2 u64-at 8))
+    (("bytes-i64-at" "rt_b_bytes_i64_at") '("rt_b_bytes_i64_at" 2 i64-at 8))
+    (("bytes-patch-u32" "rt_b_bytes_patch_u32") '("rt_b_bytes_patch_u32" 3 patch 4))
+    (("bytes-skip-ws" "rt_b_bytes_skip_ws") '("rt_b_bytes_skip_ws" 2 ws))
+    (("bytes-scan-atom" "rt_b_bytes_scan_atom") '("rt_b_bytes_scan_atom" 2 atom))
+    (("bytes-find-byte" "rt_b_bytes_find_byte") '("rt_b_bytes_find_byte" 3 find))
+    (("bytes-write-file" "rt_b_bytes_write_file") '("rt_b_bytes_write_file" 3 write))
+    (else nil)))
+
+;; Resolve the interpreted cons spine and each arena-wrapped string before concatenating.
+(def xaire-byte-concat ((xs any) (dgen xaae-gen-set) (mem xaae-mem-map) (acc xaae-str-list))
+  (bind (ok rest) (xaire-deref-mem xs dgen mem)
+    (cond
+      ((null ok) (values nil rest))
+      ((null rest) (values t (bytes-concat (reverse acc))))
+      ((or (not (pairp rest)) (xaire-raw-p rest) (xaire-special-val-p rest))
+       (values nil (list 'trap "type" "Expected pair")))
+      (t
+       (bind (ok-item item) (xaire-deref-mem (car rest) dgen mem)
+         (cond
+           ((null ok-item) (values nil item))
+           ((not (stringp item)) (values nil (list 'trap "type" "Expected string")))
+           (t (xaire-byte-concat (cdr rest) dgen mem (cons item acc)))))))))
+
+;; Distinguish reader/patch range checks from scanner offsets (which clamp in the native primitive).
+(def xaire-byte-indexed ((op sym) (width any) (text str) (args xaae-any-list)
+                         (dgen xaae-gen-set) (astk xaae-arena-stack) (mem xaae-mem-map))
+  (bind (ok i) (xaire-deref-mem (car args) dgen mem)
+    (cond
+      ((null ok) (values nil i))
+      ((or (not (xaire-fixnum-p i))
+           (and width (or (< i 0) (> (+ i width) (len text)))))
+       (values nil (list 'trap "bounds" "Index out of bounds")))
+      ((eq op 'ws) (values t (list (bytes-skip-ws text i))))
+      ((eq op 'atom) (values t (list (bytes-scan-atom text i))))
+      ((eq op 'patch)
+       (bind (ok-value n) (xaire-deref-mem (cadr args) dgen mem)
+         (cond
+           ((null ok-value) (values nil n))
+           ((not (numberp n)) (values nil (list 'trap "type" "Expected integer")))
+           (t (values t (list (xaire-wrap-arena (bytes-patch-u32 text i (mod n 4294967296)) astk)))))))
+      ((eq op 'find)
+       (bind (ok-byte n) (xaire-deref-mem (cadr args) dgen mem)
+         (cond
+           ((null ok-byte) (values nil n))
+           ((not (xaire-fixnum-p n)) (values nil (list 'trap "bounds" "Index out of bounds")))
+           (t (values t (list (bytes-find-byte text i n)))))))
+      (t
+       (let ((n (case op
+                  (u32-at (bytes-u32-at text i))
+                  (u64-at (bytes-u64-at text i))
+                  (else (bytes-i64-at text i)))))
+         (values t (list (if (xaire-fixnum-p n) n (xaire-wrap-arena n astk)))))))))
+
+;; Interpret pure binary primitives without bypassing the interpreter's ban on host filesystem writes.
+(def xaire-call-byte-op ((spec xaae-any-list) (args xaae-any-list) (st xaae-state))
+  (let* ((rname (car spec))
+         (arity (nth 1 spec))
+         (op (nth 2 spec))
+         (dgen (xaire-st-dgen st))
+         (mem (xaire-st-mem st))
+         (astk (xaire-st-astk st)))
+    (cond
+      ((not (= (xaire-list-len args) arity))
+       (values nil (list 'trap "arity" (cat rname " expects " (str arity) " args"))))
+      ((eq op 'write)
+       (values nil (list 'trap "cap" "bytes-write-file not permitted in interpreter")))
+      ((eq op 'concat)
+       (bind (ok text) (xaire-byte-concat (car args) dgen mem nil)
+         (if (null ok) (values nil text) (values t (list (xaire-wrap-arena text astk))))))
+      (t
+       (bind (ok v) (xaire-deref-mem (car args) dgen mem)
+         (cond
+           ((null ok) (values nil v))
+           ((= arity 1)
+            (if (not (numberp v))
+              (values nil (list 'trap "type" "Expected integer"))
+              (let ((text (case op
+                            (byte (bytes-byte (mod v 256)))
+                            (u32 (bytes-u32 (mod v 4294967296)))
+                            (else (bytes-u64 (mod v 18446744073709551616))))))
+                ;; bytes-byte returns a static string in the compiled runtimes.
+                (values t (list (if (eq op 'byte) text (xaire-wrap-arena text astk)))))))
+           ((not (stringp v)) (values nil (list 'trap "type" "Expected string")))
+           (t (xaire-byte-indexed op (nth 3 spec) v (cdr args) dgen astk mem))))))))
+
 ;; Runtime routine fallback for call.rt / tailcall.rt
 (def xaire-call-rt ((rname str) (vals xaae-any-list) (st xaae-state)) !try
   (let ((astk (xaire-st-astk st))
@@ -3585,7 +3685,7 @@
          (values nil (list 'trap "arity" "rt_f64_unbox expects 1 arg"))))
       ((or (equal rname "rt_val_to_i64") (equal rname "rt_val_to_raw_i64"))
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (numberp dv)) (values nil (list 'trap "type" (cat rname " expects integer"))))
@@ -3643,10 +3743,10 @@
       ((or (equal rname "rt_add2") (equal rname "rt_sub2") (equal rname "rt_mul2")
            (equal rname "rt_div2") (equal rname "rt_mod2")
            (equal rname "rt_b_add") (equal rname "rt_b_sub") (equal rname "rt_b_mul"))
-       (xaire-rt-num-binop rname vals dgen astk))
+       (xaire-rt-num-binop rname vals dgen astk mem))
       ((or (equal rname "rt_b_lt") (equal rname "rt_b_le") (equal rname "rt_b_gt")
            (equal rname "rt_b_ge") (equal rname "rt_b_num_eq"))
-       (xaire-rt-num-cmp rname vals dgen))
+       (xaire-rt-num-cmp rname vals dgen mem))
       ((equal rname "rt_b_equal")
        (if (= (xaire-list-len vals) 2)
          (bind (oke eqr) (xaire-deep-equal-wl (list (cons (nth 0 vals) (nth 1 vals))) dgen mem)
@@ -3664,7 +3764,7 @@
        (values t (list (xaire-wrap-arena (xaire-list-to-vec vals) astk))))
       ((or (equal rname "rt_b_vec_len") (equal rname "rt_b_length"))
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (let* ((is-length (equal rname "rt_b_length"))
                   (is-heap-vec (and okd (xaire-tag-head-p dv 'xaire-href) (= (nth 2 dv) 5)))
                   (addr (if is-heap-vec (nth 1 dv) 0))
@@ -3683,7 +3783,7 @@
          (values nil (list 'trap "arity" (cat rname " expects 1 arg")))))
       ((equal rname "rt_b_vec_ref")
        (if (= (xaire-list-len vals) 2)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((vecp dv)
@@ -3719,7 +3819,7 @@
          (values nil (list 'trap "arity" "rt_b_vec_ref expects 2 args"))))
       ((or (equal rname "rt_b_vec_set") (equal rname "rt_fbip_vec_set"))
        (if (= (xaire-list-len vals) 3)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((vecp dv)
@@ -3746,9 +3846,22 @@
                   (values nil (list 'trap "type" (cat rname " expects vec or struct"))))))
              (t (values nil (list 'trap "type" (cat rname " expects vec or struct"))))))
          (values nil (list 'trap "arity" (cat rname " expects 3 args")))))
+      ((equal rname "rt_b_len")
+       (if (= (xaire-list-len vals) 1)
+         (bind (ok dv) (xaire-deref-mem (car vals) dgen mem)
+           (cond
+             ((null ok) (values nil dv))
+             ((or (null dv) (stringp dv) (vecp dv) (mapp dv) (slicep dv))
+              (values t (list (len dv))))
+             ((xaire-tag-head-p dv 'xaire-struct)
+              (values t (list (xaire-list-len (nth 2 dv)))))
+             ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+              (xaire-rt-list-length dv dgen mem 0))
+             (t (values nil (list 'trap "type" "len expects str, vec, map, slice, or list")))))
+         (values nil (list 'trap "arity" "rt_b_len expects 1 arg"))))
       ((equal rname "rt_b_string_length")
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((stringp dv) (values t (list (len dv))))
@@ -3757,7 +3870,7 @@
       ((equal rname "rt_b_string_find") (xaire-rt-string-find vals dgen))
       ((equal rname "rt_b_char_code_at")
        (if (= (xaire-list-len vals) 2)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_char_code_at expects string")))
@@ -3767,7 +3880,7 @@
          (values nil (list 'trap "arity" "rt_b_char_code_at expects 2 args"))))
       ((equal rname "rt_b_string_ref")
        (if (= (xaire-list-len vals) 2)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_ref expects string")))
@@ -3782,7 +3895,7 @@
          (values nil (list 'trap "arity" "rt_b_string_ref expects 2 args"))))
       ((equal rname "rt_b_char_code")
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_char_code expects string")))
@@ -3790,7 +3903,7 @@
          (values nil (list 'trap "arity" "rt_b_char_code expects 1 arg"))))
       ((equal rname "rt_b_substring")
        (if (= (xaire-list-len vals) 3)
-         (bind (okd ds) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd ds) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil ds))
              ((not (stringp ds)) (values nil (list 'trap "type" "rt_b_substring expects string")))
@@ -3808,7 +3921,7 @@
          (values nil (list 'trap "arity" "rt_b_substring expects 3 args"))))
       ((equal rname "rt_b_string_downcase")
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_downcase expects string")))
@@ -3816,7 +3929,7 @@
          (values nil (list 'trap "arity" "rt_b_string_downcase expects 1 arg"))))
       ((equal rname "rt_b_string_to_number")
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_to_number expects string")))
@@ -3826,7 +3939,7 @@
          (values nil (list 'trap "arity" "rt_b_string_to_number expects 1 arg"))))
       ((equal rname "rt_b_string_to_symbol")
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_to_symbol expects string")))
@@ -3834,7 +3947,7 @@
          (values nil (list 'trap "arity" "rt_b_string_to_symbol expects 1 arg"))))
       ((equal rname "rt_b_sym")
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((and (not (null dv)) (symbolp dv)) (values t (list dv)))
@@ -3842,6 +3955,24 @@
              ((slicep dv) (values t (list (string-to-symbol (slice-to-string dv)))))
              (t (values nil (list 'trap "type" "rt_b_sym expects symbol, string, or slice")))))
          (values nil (list 'trap "arity" "rt_b_sym expects 1 arg"))))
+      ((or (equal rname "rt_b_str") (equal rname "rt_b_number_to_string"))
+       (if (= (xaire-list-len vals) 1)
+         (bind (ok dv) (xaire-deref-mem (car vals) dgen mem)
+           (cond
+             ((null ok) (values nil dv))
+             ((numberp dv) (values t (list (xaire-wrap-arena (number-to-string dv) astk))))
+             ((equal rname "rt_b_number_to_string") (values nil (list 'trap "type" "Expected integer")))
+             ((stringp dv) (values t (list (car vals))))
+             ((and (symbolp dv) (not (null dv)))
+              (values t (list (xaire-wrap-arena (symbol-to-string dv) astk))))
+             ((slicep dv) (values t (list (xaire-wrap-arena (slice-to-string dv) astk))))
+             (t
+              (bind (live err) (xaire-check-no-dead-wl (list (car vals)) dgen agen)
+                (if (null live)
+                  (values nil err)
+                  (values t (list (xaire-wrap-arena (xaire-format-val dv) astk))))))))
+         (values nil (list 'trap "arity" (cat rname " expects 1 arg")))))
+
       ((equal rname "rt_b_int")
        (if (= (xaire-list-len vals) 1)
          (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
@@ -3900,13 +4031,13 @@
          (values nil (list 'trap "arity" "rt_b_make_map expects 0 args"))))
       ((or (equal rname "rt_b_map_get") (equal rname "rt_b_map_get_sym_raw") (equal rname "rt_b_map_get_raw"))
        (if (= (xaire-list-len vals) 2)
-         (bind (okd dm) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dm) (xaire-deref-mem (nth 0 vals) dgen mem)
            (if (null okd)
              (values nil dm)
              (bind (okc err) (xaire-check-no-dead-wl (list (nth 1 vals)) dgen agen)
                (if (null okc)
                  (values nil err)
-                 (bind (okd2 dk) (xaire-deref (nth 1 vals) dgen)
+                 (bind (okd2 dk) (xaire-deref-mem (nth 1 vals) dgen mem)
                    (cond
                      ((null okd2) (values nil dk))
                      ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
@@ -3914,7 +4045,7 @@
          (values nil (list 'trap "arity" (cat rname " expects 2 args")))))
       ((or (equal rname "rt_b_map_has") (equal rname "rt_b_map_has_sym_raw") (equal rname "rt_b_map_has_raw"))
        (if (= (xaire-list-len vals) 2)
-         (bind (okd dm) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dm) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dm))
              ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
@@ -3922,20 +4053,20 @@
               (bind (okc err) (xaire-check-no-dead-wl (list (nth 1 vals)) dgen agen)
                 (if (null okc)
                   (values nil err)
-                  (bind (okd2 dk) (xaire-deref (nth 1 vals) dgen)
+                  (bind (okd2 dk) (xaire-deref-mem (nth 1 vals) dgen mem)
                     (if (null okd2)
                       (values nil dk)
                       (values t (list (if (has dm dk) t nil))))))))))
          (values nil (list 'trap "arity" (cat rname " expects 2 args")))))
       ((or (equal rname "rt_b_map_put") (equal rname "rt_fbip_map_put"))
        (if (= (xaire-list-len vals) 3)
-         (bind (okd dm) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dm) (xaire-deref-mem (nth 0 vals) dgen mem)
            (if (null okd)
              (values nil dm)
              (bind (okc err) (xaire-check-no-dead-wl (list (nth 1 vals)) dgen agen)
                (if (null okc)
                  (values nil err)
-                 (bind (okd2 dk) (xaire-deref (nth 1 vals) dgen)
+                 (bind (okd2 dk) (xaire-deref-mem (nth 1 vals) dgen mem)
                    (cond
                      ((null okd2) (values nil dk))
                      ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
@@ -3968,7 +4099,7 @@
          (values nil (list 'trap "arity" "rt_str_range_to_sym expects 3 args"))))
       ((equal rname "rt_map_get_str_range")
        (if (= (xaire-list-len vals) 4)
-         (bind (okm dm) (xaire-deref (nth 0 vals) dgen)
+         (bind (okm dm) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okm) (values nil dm))
              ((not (mapp dm)) (values nil (list 'trap "type" "rt_map_get_str_range expects map")))
@@ -4024,14 +4155,14 @@
          (values nil (list 'trap "arity" "rt_b_at expects 2 args"))))
       ((equal rname "rt_b_put")
        (if (= (xaire-list-len vals) 3)
-         (bind (okd coll) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd coll) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil coll))
              ((mapp coll)
               (bind (okc err) (xaire-check-no-dead-wl (list (nth 1 vals)) dgen agen)
                 (if (null okc)
                   (values nil err)
-                  (bind (ok2 dk) (xaire-deref (nth 1 vals) dgen)
+                  (bind (ok2 dk) (xaire-deref-mem (nth 1 vals) dgen mem)
                     (if (null ok2)
                       (values nil dk)
                       (values t (list (xaire-wrap-arena (put coll dk (nth 2 vals)) astk))))))))
@@ -4045,10 +4176,13 @@
              (t (values nil (list 'trap "type" "rt_b_put expects map or vec")))))
          (values nil (list 'trap "arity" "rt_b_put expects 3 args"))))
       (t
-       (let ((spec (xaire-packed-rt-spec rname)))
-         (if (null spec)
-           (values nil (list 'trap "user" (cat "unknown runtime routine: " rname)))
-           (xaire-call-packed-rt rname spec vals st)))))))
+       (let ((pspec (xaire-packed-rt-spec rname)))
+         (if (not (null pspec))
+           (xaire-call-packed-rt rname pspec vals st)
+           (let ((bspec (xaire-byte-op rname)))
+             (if (null bspec)
+               (values nil (list 'trap "user" (cat "unknown runtime routine: " rname)))
+               (xaire-call-byte-op bspec vals st)))))))))
 
 ;; Checks that every element in a list is a host number.
 (def xaire-all-nums-p ((xs xaae-any-list)) -> bool
@@ -4076,9 +4210,11 @@
            (values nil (list 'trap "bounds" (cat opname ": index " (cat (str idx) (cat " out of bounds [0.." (cat (str len-n) ")"))))))
            (values t idx1)))))))
 
-;; Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0.
+;; Evaluate generic AIR-H arithmetic with the same integer/f64 split as native code.
 (def xaire-eval-h-num-op ((op str) (a any) (b any) (astk xaae-arena-stack))
   (cond
+    ((and (f64p a) (f64p b) (not (equal op "h.mod")))
+     (values t (xaire-boxed-f64-binop op a b astk)))
     ((or (not (numberp a)) (not (numberp b)))
      (values nil (list 'trap "type" (cat op ": expected integer operands"))))
     ((equal op "h.add")
@@ -4121,7 +4257,7 @@
     ((equal op "h.fx.shr") (values t (fxshr a (fxand b 63))))
     (t (values nil (list 'trap "user" (cat "unknown h.fx op " op))))))
 
-;; Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
+;; Evaluate AIR-H identity, deep equality, and fixnum or generic numeric comparisons.
 (def xaire-eval-h-cmp ((op str) (a any) (b any) (dead-gens xaae-gen-set) (mem xaae-mem-map))
   (cond
     ((equal op "h.eq")
@@ -4155,17 +4291,25 @@
              ((equal op "h.fx.ge") (>= a b))
              (t nil))))))
     (t
-     (if (or (not (numberp a)) (not (numberp b)))
-       (values nil (list 'trap "type" (cat op ": expected integer operands")))
-       (values t
-         (xaire-mk-b1
-           (cond
-             ((equal op "h.num.eq") (= a b))
-             ((equal op "h.lt") (< a b))
-             ((equal op "h.le") (<= a b))
-             ((equal op "h.gt") (> a b))
-             ((equal op "h.ge") (>= a b))
-             (t nil))))))))
+     (bind (oka aa) (xaire-deref-mem a dead-gens mem)
+       (bind (okb bb) (xaire-deref-mem b dead-gens mem)
+         (cond
+           ((null oka) (values nil aa))
+           ((null okb) (values nil bb))
+           ((and (numberp aa) (numberp bb))
+            (values t
+              (xaire-mk-b1
+                (cond
+                  ((equal op "h.num.eq") (= aa bb))
+                  ((equal op "h.lt") (< aa bb))
+                  ((equal op "h.le") (<= aa bb))
+                  ((equal op "h.gt") (> aa bb))
+                  ((equal op "h.ge") (>= aa bb))
+                  (t nil)))))
+           ((and (or (equal op "h.num.eq") (equal op "h.lt") (equal op "h.gt"))
+                 (f64p aa) (f64p bb))
+            (values t (xaire-mk-b1 (xaire-boxed-f64-cmp op aa bb))))
+           (t (values nil (list 'trap "type" (cat op ": expected integer operands"))))))))))
 
 ;; Evaluates width-masked AIR-L binary integer ops, including `l.sdiv`/`l.srem` INT64_MIN/-1
 ;; edge cases, 128-bit high-half multiplies (`l.mulh`/`l.umulh`), and `l.rotr32`.
@@ -5591,10 +5735,10 @@
       ((equal bname "equal") (xaire-call-rt "rt_b_equal" vals st))
       ((equal bname "eq")
        (if (= (xaire-list-len vals) 2)
-         (bind (ok1 da) (xaire-deref (nth 0 vals) dgen)
+         (bind (ok1 da) (xaire-deref-mem (nth 0 vals) dgen mem)
            (if (null ok1)
              (values nil da)
-             (bind (ok2 db) (xaire-deref (nth 1 vals) dgen)
+             (bind (ok2 db) (xaire-deref-mem (nth 1 vals) dgen mem)
                (if (null ok2)
                  (values nil db)
                  (values t
@@ -5608,7 +5752,7 @@
       ((equal bname "cons") (xaire-call-rt "rt_b_cons" vals st))
       ((or (equal bname "car") (equal bname "cdr"))
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (cond
              ((null okd) (values nil dv))
              ((null dv) (values t (list nil)))
@@ -5619,7 +5763,7 @@
       ((equal bname "list") (values t (list (xaire-wrap-arena vals astk))))
       ((or (equal bname "not") (equal bname "null"))
        (if (= (xaire-list-len vals) 1)
-         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
            (if (null okd) (values nil dv) (values t (list (if (null dv) t nil)))))
          (values nil (list 'trap "arity" (cat bname " expects 1 arg")))))
       ((equal bname "numberp") (xaire-call-rt "rt_b_numberp" vals st))
@@ -5636,6 +5780,7 @@
          (values nil (list 'trap "arity" (cat bname " expects 1 arg")))))
       ((equal bname "vec-len") (xaire-call-rt "rt_b_vec_len" vals st))
       ((equal bname "length") (xaire-call-rt "rt_b_length" vals st))
+      ((equal bname "len") (xaire-call-rt "rt_b_len" vals st))
       ((equal bname "vec-ref") (xaire-call-rt "rt_b_vec_ref" vals st))
       ((equal bname "vec-set") (xaire-call-rt "rt_b_vec_set" vals st))
       ((equal bname "string-length") (xaire-call-rt "rt_b_string_length" vals st))
@@ -5647,6 +5792,7 @@
       ((equal bname "string-to-number") (xaire-call-rt "rt_b_string_to_number" vals st))
       ((equal bname "string-to-symbol") (xaire-call-rt "rt_b_string_to_symbol" vals st))
       ((equal bname "sym") (xaire-call-rt "rt_b_sym" vals st))
+      ((equal bname "str") (xaire-call-rt "rt_b_str" vals st))
       ((equal bname "int") (xaire-call-rt "rt_b_int" vals st))
       ((equal bname "f64") (xaire-call-rt "rt_b_f64" vals st))
       ((equal bname "f64->int") (xaire-call-rt "rt_b_f64_to_int" vals st))
@@ -5663,8 +5809,11 @@
       ((equal bname "reverse") (xaire-call-rt "rt_fbip_reverse" vals st))
       (t
        (let* ((rname (xaire-packed-builtin-label bname 0 nil))
-              (spec (xaire-packed-rt-spec rname)))
-         (if (null spec) (values 'unknown nil) (xaire-call-packed-rt rname spec vals st)))))))
+              (pspec (xaire-packed-rt-spec rname)))
+         (if (not (null pspec))
+           (xaire-call-packed-rt rname pspec vals st)
+           (let ((bspec (xaire-byte-op bname)))
+             (if (null bspec) (values 'unknown nil) (xaire-call-byte-op bspec vals st)))))))))
 
 ;; AIR SSA identifiers are strings. Symbol keys keep the result-count
 ;; tables separate from every identifier the parser can introduce.
@@ -5837,7 +5986,7 @@
         (cond
           ((null ok) (values nil dc))
           ((not (xaire-tag-head-p dc 'xaire-clo))
-           (values nil (list 'trap "type" "xa-try expects a function")))
+           (values nil (list 'trap "type" "xa-try expects a 0-arg function")))
           (t
            (let* ((nfid (xaire-st-nfid st))
                   (try-fid nfid)
@@ -5970,7 +6119,7 @@
          (bind (ok vals) (xaire-eval-ops-loop args env mdata vt nil)
            (if (null ok)
              (values nil vals)
-             (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+             (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
                (if (null okd)
                  (values nil dv)
                  (bind (ok2 nenv)
@@ -6031,10 +6180,10 @@
          (bind (ok vals) (xaire-eval-ops-loop args env mdata vt nil)
            (if (null ok)
              (values nil vals)
-             (bind (ok1 dv0) (xaire-deref (nth 0 vals) dgen)
+             (bind (ok1 dv0) (xaire-deref-mem (nth 0 vals) dgen mem)
                (if (null ok1)
                  (values nil dv0)
-                 (bind (ok2 dv1) (xaire-deref (nth 1 vals) dgen)
+                 (bind (ok2 dv1) (xaire-deref-mem (nth 1 vals) dgen mem)
                    (if (null ok2)
                      (values nil dv1)
                      (bind (ok3 res) (xaire-eval-h-num-op op dv0 dv1 astk)

@@ -3879,7 +3879,7 @@
     (cons svg-outputs blocks)))
 
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
-(def- run-update (root results-path verif-path check-mode quiet) (!io !fs !exec !try)
+(def- run-update (root results-path verif-path require-verif check-mode quiet) (!io !fs !exec !try)
   (if (not (sh/file-p results-path))
     (progn
       (print-err (cat "ERROR: benchmark results not found: " results-path))
@@ -3887,9 +3887,11 @@
     (let ((res-r (load-json-object results-path "benchmark results")))
       (if (not (eq (car res-r) 'ok))
         (progn (print-err (cdr res-r)) 1)
-        (let ((ver-r (if (sh/file-p verif-path)
-                       (load-json-object verif-path "verification results")
-                       (cons 'ok (map)))))
+        (let ((ver-r (cond
+                       ((sh/file-p verif-path) (load-json-object verif-path "verification results"))
+                       ((or require-verif (sys-stat verif-path))
+                        (cons 'err (cat "ERROR: verification results not found or not a regular file: " verif-path)))
+                       (t (cons 'ok (map))))))
           (if (not (eq (car ver-r) 'ok))
             (progn (print-err (cdr ver-r)) 1)
             (let* ((results (cdr res-r))
@@ -3990,5 +3992,5 @@
                    ((not (eq (car ver-r) 'ok))
                     (progn (print-err (cat "ERROR: " (cdr ver-r))) 1))
                    (t
-                    (run-update root (cdr res-r) (cdr ver-r)
+                    (run-update root (cdr res-r) (cdr ver-r) (not (null (get opts "verify-results")))
                       (get opts "check") (get opts "quiet")))))))))))))

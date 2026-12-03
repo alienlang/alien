@@ -4404,6 +4404,12 @@ func xaAirLPlanCallOpts(fnName any, argc any, args any, env any, fnSigs any, inT
 		} else {
 			return xaAirOk([]any{alSym("call-fn"), []any{fnName, retcnt, fcaps, inTail, wantMv, nth(3, sig), nth(4, sig)}})
 		}
+	} else if (alEqual(fnName, "t") || alEqual(fnName, "nil")) {
+		if (argc > 1030) {
+			return xaAirErr("Too many call arguments (max 1030)")
+		} else {
+			return xaAirOk([]any{alSym("call-clo-sym"), []any{inTail, wantMv}})
+		}
 	} else {
 		return xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, pureCloOk)
 	}
@@ -13717,8 +13723,8 @@ func xaAirH2lEqualStrWords(xOp any, s any, off any, n any, cv any, jblk any, src
 	}
 }
 
-// Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1); every
-// other case takes a cold `rt_b_bytes_skip_ws` call, so results and errors are unchanged.
+// Lower `bytes-skip-ws` inline for token boundaries (byte at idx > 32 -> idx; one space then > 32 -> idx + 1).
+// In sandbox mode 2 use the cold runtime call even at a token boundary; it accounts for fuel as well as scanning.
 func xaAirH2lEmitSkipWs(sOp any, iOp any, knownStr any, knownFix any, dst any, st any) any {
 	src := xaAirH2lStSrc(st)
 	iNm := xaAirVOpArg1(iOp)
@@ -13726,11 +13732,20 @@ func xaAirH2lEmitSkipWs(sOp any, iOp any, knownStr any, knownFix any, dst any, s
 	sblk := alHead(brs)
 	brj := xaAirH2lFreshBlk(alTail(brs))
 	jblk := alHead(brj)
+	brf := xaAirH2lFreshBlk(alTail(brj))
+	fblk := alHead(brf)
+	sbr := xaAirH2lEmitFresh("i64", "l.tc.load", []any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}}, alTail(brf))
+	scr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), alHead(sbr)}, []any{alSym("imm-i"), 2}}, alTail(sbr))
+	stf := func() any {
+		__th_1 := alTail(scr)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(scr), sblk, nil, fblk, nil, src), __th_1)
+		return xaAirH2lOpenBlk(fblk, nil, nil, __th_2)
+	}()
 	st1 := func() any {
 		if alTruthy(knownStr) {
-			return alTail(brj)
+			return stf
 		} else {
-			brn := xaAirH2lFreshBlk(alTail(brj))
+			brn := xaAirH2lFreshBlk(stf)
 			wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{sOp}, alTail(brn))
 			tr := xaAirH2lEmitFresh("i64", "l.and", []any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}}, alTail(wr))
 			cr := xaAirH2lEmitFresh("b1", "l.eq", []any{[]any{alSym("var"), alHead(tr)}, []any{alSym("imm-i"), 2}}, alTail(tr))

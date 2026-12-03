@@ -1839,6 +1839,9 @@
         (let ((jit_buf i64 (call "rt_w2s_jit_mmap")))
           (if (<= jit_buf 0)
             (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom")) (ret (nil))))
+          ;; Keep the same trailer reservation as other JIT units: name lookup walks the saved caller
+          ;; exports (+33554376) and next node (+33554424), including while this unit is compiling.
+          (store i64 (i64->ptr (+ jit_buf 33554376)) 0 (load i64 (i64->ptr (+ tc 296)) 0))
           (store i64 (i64->ptr (+ jit_buf 33554408)) 0 0)
           (store i64 (i64->ptr (+ jit_buf 33554416)) 0 0)
           (store i64 (i64->ptr (+ jit_buf 33554424)) 0 saved_chain)
@@ -1867,8 +1870,8 @@
                      (p5 val (call "rt_b_cdr" p4))
                      (r_end i64 (sar (val->i64 (call "rt_b_car" p5)) 3))
                      (chunks val (call "rt_b_car" (call "rt_b_cdr" p5))))
-                (if (or (<= code_len 0) (u> code_len 33488896) (u> tot_sz 33554408) (u> code_len tot_sz)
-                        (!= (call "rt_w2s_unpack_chunks" jit_buf chunks (+ jit_buf 33554408)) 0))
+                (if (or (<= code_len 0) (u> code_len 33488896) (u> tot_sz 33554352) (u> code_len tot_sz)
+                        (!= (call "rt_w2s_unpack_chunks" jit_buf chunks (+ jit_buf 33554352)) 0))
                   (progn (call-void "rt_fatal_str" (data "rt_d_w2s_msg_jit_oom")) (ret (nil))))
                 (store i64 (i64->ptr (+ jit_buf 33554408)) 0 r_start)
                 (store i64 (i64->ptr (+ jit_buf 33554416)) 0 r_end)

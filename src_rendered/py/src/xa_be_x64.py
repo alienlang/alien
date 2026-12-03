@@ -40,17 +40,22 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+# List of x86-64 register names, labels, or symbol strings.
 type XaBeX64StrList = list[str]
 
+# List of 64-bit integer register IDs, offsets, or immediates for x86-64 codegen.
 type XaBeX64I64List = list[int]
 
+# Pair of 64-bit integers representing x86-64 offsets, bounds, or register pairs.
 type XaBeX64I64Pair = tuple[int, int]
 
+# Map from integer vreg or slot indices to 64-bit stack frame offsets.
 type XaBeX64SlotMap = dict[int, int]
 
+# Association list pairing physical register names with saved stack offsets.
 type XaBeX64RegOffList = list[tuple[str, int]]
 
+# Generic association list mapping keys of type `k` to values of type `v`.
 type XaBeX64Alist[K, V] = list[tuple[K, V]]
 
 # Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -2690,6 +2695,7 @@ def xa_be_x64_move_op_to_xloc(dst_xloc, op, loc_map, vmap, fr, box_int_p, data_m
     else:
         return xa_be_x64_store_const_xloc(dst_xloc, op, box_int_p, data_map, st)
 
+# Classify an AIR-L opcode's fixed x86-64 input register constraint family (0 none, 1 div/mulh, 2 shift, 3 cas, 4 memcpy, 5 sys).
 def xa_be_x64_mir_use_kind(opstr):
     n = al_len(opstr)
     if ((n < 4) or (not al_num_eq(al_at(opstr, 0), 108))):
@@ -3178,6 +3184,7 @@ def xa_be_x64_mir_insts_loop(insts, i, n, vmap, vrep_m, target, all_caller_clobs
     else:
         return xa_be_x64_mir_insts_loop(insts, al_wrap((i + 1)), n, vmap, vrep_m, target, all_caller_clobs, cons(xa_be_x64_mir_inst(xa_air_v_inst_at(insts, i), vmap, vrep_m, target, all_caller_clobs), acc))
 
+# Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
 def xa_be_x64_mir_insts_rev(insts, i, n, vmap, vrep_m, target, all_caller_clobs, acc, fmask):
     if (i >= n):
         return cons(acc, fmask)
@@ -3731,6 +3738,7 @@ def xa_be_x64_mul_lea_sc(imm):
     else:
         return 0
 
+# Count trailing zero bits of a positive integer to compute log2 for power-of-two shift lowering, or -1 if non-power-of-two.
 def xa_be_x64_pow2_shift_loop(n, sh):
     if al_num_eq(n, 1):
         return sh
@@ -3739,12 +3747,14 @@ def xa_be_x64_pow2_shift_loop(n, sh):
     else:
         return xa_be_x64_pow2_shift_loop((n >> 1), al_wrap((sh + 1)))
 
+# Return log2(imm) when `imm >= 2` is an exact power of two for shift strength reduction, or -1 otherwise.
 def xa_be_x64_pow2_shift(imm):
     if ((imm >= 2) and al_num_eq((imm & al_wrap((imm - 1))), 0)):
         return xa_be_x64_pow2_shift_loop(imm, 0)
     else:
         return -1
 
+# Return true if an AIR type string is a 64-bit GPR-wide value (`i64`, `val`, or `ptr`).
 def xa_be_x64_w64_p(dty):
     return (al_equal(dty, "i64") or (al_equal(dty, "val") or al_equal(dty, "ptr")))
 
@@ -3988,6 +3998,7 @@ def xa_be_x64_test0_cc(cc):
     else:
         return None
 
+# Reverse an x86-64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown.
 def xa_be_x64_swap_cc(cc):
     if al_equal(cc, "e"):
         return "e"
@@ -4651,6 +4662,7 @@ def xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, zext_p, loc_map, vmap, f
         else:
             return st2
 
+# Lower `l.load*` without forced zero-extension via `xa-be-x64-emit-load-ex`.
 def xa_be_x64_emit_load(dst_xloc, args, dty, atom_p, loc_map, vmap, fr, data_map, st):
     return xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, None, loc_map, vmap, fr, data_map, st)
 
@@ -5184,6 +5196,7 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
         else:
             return st2
 
+# Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 def xa_be_x64_emit_loadx(dst_xloc, args, dty, loc_map, vmap, fr, data_map, st):
     return xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, None, loc_map, vmap, fr, data_map, st)
 
@@ -5399,6 +5412,7 @@ def xa_be_x64_emit_csp_restores_cold(saves, fr, st):
             else st1
         ))
 
+# Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 def xa_be_x64_emit_alloc_hdr(r_dst, hdr, st):
     if al_truthy(xa_be_x64_i32_fits(hdr)):
         return xa_be_x64_emit([142, r_dst, 0, hdr], st)
@@ -7135,6 +7149,7 @@ def xa_be_x64_emit_tc_load(dst_xloc, args, d0_ty, loc_map, vmap, fr, data_map, s
         __th_9 = xa_be_x64_load_from_mem(dst_xloc, mty, areg, off, fr, __th_8)
         return xa_be_x64_emit([2, areg, 5, tmp0], __th_9)
 
+# Emit a direct store into thread-context slot `[gs:off]` from a GPR, XMM register, i32 immediate, or materialized operand.
 def xa_be_x64_emit_tc_store_direct(off, op_v, loc_map, vmap, fr, data_map, st):
     v_var_p = al_eq(xa_air_v_op_tag(op_v), sym("var"))
     vxloc = (xa_be_x64_vreg_loc(xa_air_v_op_arg1(op_v), loc_map, vmap, fr) if al_truthy(v_var_p) else None)
@@ -11392,6 +11407,7 @@ def xa_be_x64_count_fn_uses_blks(blks, i, n, m):
         m2 = (m1 if (tm is None) else xa_be_x64_count_ops_wl(xa_air_term_args(tm), m1))
         return xa_be_x64_count_fn_uses_blks(blks, al_wrap((i + 1)), n, m2)
 
+# Count occurrences of variable `cname` in a block-reference argument list.
 def xa_be_x64_bref_var_count_loop(cname, ops, acc):
     if (ops is None):
         return acc
@@ -11403,6 +11419,7 @@ def xa_be_x64_bref_var_count_loop(cname, ops, acc):
             else acc
         ))
 
+# Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter.
 def xa_be_x64_bref_subst_safe_loop(cname, bparams, ops):
     if ((bparams is None) or (ops is None)):
         return True
@@ -11413,6 +11430,7 @@ def xa_be_x64_bref_subst_safe_loop(cname, bparams, ops):
     else:
         return xa_be_x64_bref_subst_safe_loop(cname, tail(bparams), tail(ops))
 
+# Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block.
 def xa_be_x64_bref_subst_safe_p(cname, bref, air_fn, bmap):
     bname = xa_air_v_op_arg1(bref)
     bargs = xa_air_v_op_arg2(bref)
@@ -11423,6 +11441,7 @@ def xa_be_x64_bref_subst_safe_p(cname, bref, air_fn, bmap):
         dblk = xa_air_v_blk_at(xa_air_fn_blocks(air_fn), dst_bid)
         return xa_be_x64_bref_subst_safe_loop(cname, xa_air_blk_params(dblk), bargs)
 
+# Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`.
 def xa_be_x64_bref_subst_args(cname, imm_val, ops, acc):
     if (ops is None):
         return reverse(acc)
@@ -11437,6 +11456,7 @@ def xa_be_x64_bref_subst_args(cname, imm_val, ops, acc):
             acc
         ))
 
+# Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 def xa_be_x64_bref_subst(cname, imm_val, bref):
     bargs = xa_air_v_op_arg2(bref)
     if (bargs is None):
@@ -11607,6 +11627,7 @@ def xa_be_x64_fusible_br_p(insts, ni, term, use_cnt_m):
                 else:
                     return None
 
+# Lower a fused `l.and` + `l.eq`/`l.ne 0` + `br` sequence directly into x86-64 `test` and conditional jump.
 def xa_be_x64_lower_fused_and_br(bid, prev_ins, last_ins, term, next_bid, air_fn, ctx, st):
     targs = xa_air_term_args(term)
     cname = xa_air_v_op_arg1(head(targs))
@@ -12599,6 +12620,7 @@ def xa_be_x64_bool_join_info(blk, bid, use_cnt_m):
                     else:
                         return None
 
+# Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
 def xa_be_x64_build_bool_joins(blks, i, n, use_cnt_m, m):
     if (i >= n):
         return m
@@ -12607,6 +12629,7 @@ def xa_be_x64_build_bool_joins(blks, i, n, use_cnt_m, m):
         info = xa_be_x64_bool_join_info(blk, i, use_cnt_m)
         return xa_be_x64_build_bool_joins(blks, al_wrap((i + 1)), n, use_cnt_m, (m if (info is None) else map_put(m, xa_air_blk_name(blk), info)))
 
+# Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 def xa_be_x64_resolve_bref(bref, bjoin_m, hops):
     if ((hops <= 0) or (bjoin_m is None)):
         return bref
@@ -12620,6 +12643,7 @@ def xa_be_x64_resolve_bref(bref, bjoin_m, hops):
         else:
             return bref
 
+# Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 def xa_be_x64_norm_term_bjoin(term, bjoin_m):
     if ((term is None) or
         (bjoin_m is None) or
@@ -12737,6 +12761,7 @@ def xa_be_x64_partition_cold_order_ex(ord, blks, bjoin_m, hot_acc, cold_acc):
         else:
             return xa_be_x64_partition_cold_order_ex(tail(ord), blks, bjoin_m, cons(bid, hot_acc), cold_acc)
 
+# Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 def xa_be_x64_partition_cold_order(ord, blks, hot_acc, cold_acc):
     return xa_be_x64_partition_cold_order_ex(ord, blks, None, hot_acc, cold_acc)
 
@@ -13283,6 +13308,7 @@ def xa_be_x64_peep_al_get(k, al):
     else:
         return xa_be_x64_peep_al_get(k, tail(al))
 
+# Remove all register-copy cache entries involving GPR `r` as either destination or source.
 def xa_be_x64_peep_al_del_copy(r, al, acc):
     if (al is None):
         return acc
@@ -13293,6 +13319,7 @@ def xa_be_x64_peep_al_del_copy(r, al, acc):
         else:
             return xa_be_x64_peep_al_del_copy(r, tail(al), cons(p, acc))
 
+# Remove all cached `and`-mask facts involving GPR `r` as either result or input register.
 def xa_be_x64_peep_al_del_and(r, al, acc):
     if (al is None):
         return acc
@@ -13303,6 +13330,7 @@ def xa_be_x64_peep_al_del_and(r, al, acc):
         else:
             return xa_be_x64_peep_al_del_and(r, tail(al), cons(p, acc))
 
+# Invalidate stack-slot cache entries whose cached value currently resides in GPR `r`.
 def xa_be_x64_peep_al_del_slot_reg(r, al, acc):
     if (al is None):
         return acc
@@ -13313,6 +13341,7 @@ def xa_be_x64_peep_al_del_slot_reg(r, al, acc):
         else:
             return xa_be_x64_peep_al_del_slot_reg(r, tail(al), cons(p, acc))
 
+# Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot.
 def xa_be_x64_peep_al_del_slot_off(off, al, acc):
     if (al is None):
         return acc
@@ -13334,6 +13363,7 @@ def xa_be_x64_peep_skip_unref_lbls(xs, ref_m):
     else:
         return xs
 
+# Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string).
 def xa_be_x64_peep_local_lbl_p(lbl):
     return (
         numberp(lbl) or
@@ -13690,6 +13720,7 @@ def xa_be_x64_peep_trim_acc_lbl(acc, lbl):
         else:
             return acc
 
+# Return true if an x86-64 IR opcode defines only the single destination GPR at operand 1.
 def xa_be_x64_peep_single_gpr_def_p(op):
     return (
         al_bool(al_num_eq(op, 1)) or
@@ -13828,6 +13859,7 @@ def xa_be_x64_peep_single_gpr_def_p(op):
         )
     )
 
+# Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result.
 def xa_be_x64_peep_logic_op_p(op):
     return (
         al_bool(al_num_eq(op, 25)) or
@@ -13840,6 +13872,7 @@ def xa_be_x64_peep_logic_op_p(op):
         )
     )
 
+# Return true if an x86-64 IR opcode is an `add`/`sub` reg or imm op that sets flags on its result.
 def xa_be_x64_peep_addsub_op_p(op):
     return (
         al_bool(al_num_eq(op, 11)) or
@@ -14610,6 +14643,7 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
 def xa_be_x64_peep_run(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, last_flags, acc):
     return xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, None, last_flags, None, None, acc)
 
+# Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds.
 def xa_be_x64_fn_has_jtbl_or_fp_p(blks, i, n, has_sw, has_fp):
     if (i >= n):
         return cons(has_sw, has_fp)
@@ -14628,6 +14662,7 @@ def xa_be_x64_fn_has_jtbl_or_fp_p(blks, i, n, has_sw, has_fp):
         )
         return xa_be_x64_fn_has_jtbl_or_fp_p(blks, al_wrap((i + 1)), n, sw1, fp1)
 
+# Return true if any instruction in a block is `l.fp.get`, which may alias stack slots via raw frame pointers.
 def xa_be_x64_blk_has_fp_get_p(insts, i, n):
     if (i >= n):
         return None
@@ -15665,6 +15700,7 @@ def xa_be_x64_ins_rbp_below_p(ins, limit):
         else:
             return None
 
+# Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
 def xa_be_x64_ir_uses_rbp_below_p(ir, limit):
     if (ir is None):
         return None
@@ -15673,6 +15709,7 @@ def xa_be_x64_ir_uses_rbp_below_p(ir, limit):
     else:
         return xa_be_x64_ir_uses_rbp_below_p(tail(ir), limit)
 
+# Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
 def xa_be_x64_patch_prologue_sub(xs, old_sub, new_sub, seen_pro, acc):
     if (xs is None):
         return reverse(acc)
@@ -15699,6 +15736,7 @@ def xa_be_x64_patch_prologue_sub(xs, old_sub, new_sub, seen_pro, acc):
                 )
             ), cons(ins, acc))
 
+# Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
 def xa_be_x64_trim_frame(ir_list, fr):
     pos_prof = xa_be_x64_fr_pos_after_prof(fr)
     top_used = xa_be_x64_fr_top_used(fr)
@@ -15893,6 +15931,7 @@ def xa_be_x64_gcd_set_count(xs, k, c, acc):
     else:
         return xa_be_x64_gcd_set_count(tail(xs), k, c, cons(head(xs), acc))
 
+# Emit a function body via `xa-be-x64-emit-fn-body-ex` with boolean-join jump threading disabled.
 def xa_be_x64_emit_fn_body(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, emit_ord, target, clo_self_vids, cmod1):
     return xa_be_x64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, target, clo_self_vids, cmod1)
 
@@ -15971,6 +16010,7 @@ def xa_be_x64_compile_fn_ra(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, che
         else:
             return xa_air_ok([ir_list, new_cmod, [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
 
+# Compile one AIR-L function to x86-64 IR using the default x86-64 RA target descriptor and caller-chosen check flags.
 def xa_be_x64_compile_fn_opts(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p):
     return xa_be_x64_compile_fn_with_tgt(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_x64())
 

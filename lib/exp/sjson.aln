@@ -16,10 +16,19 @@
           json-escape encode encode-pretty decode
           jget-str jget-int jget-f64 jget-bool jget-map jget-vec)
 
+  ;; List of string chunks accumulated during JSON encoding.
   (type StrChunks (list str))
+
+  ;; Persistent map representing a strict JSON object with string keys.
   (type JsonObj (map str any))
+
+  ;; Flat vector representing a strict JSON array.
   (type JsonArr (vec any))
+
+  ;; Tagged JSON decode result pair: `(ok . value)` on success, `(err . msg)` on failure.
   (type DecodeResult (pair sym any))
+
+  ;; Reserved symbol sentinel type for JSON null, true, and false atoms.
   (type SJsonAtom sym)
 
   ;; ---- Sentinels (reserved symbols: never constructible from JSON input) ----

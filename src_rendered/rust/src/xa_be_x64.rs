@@ -7,17 +7,22 @@
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Backend x86-64 type aliases (Wave 1+2 parameterized containers).
+/// List of x86-64 register names, labels, or symbol strings.
 pub type XaBeX64StrList = Vec<String>;
 
+/// List of 64-bit integer register IDs, offsets, or immediates for x86-64 codegen.
 pub type XaBeX64I64List = Vec<i64>;
 
+/// Pair of 64-bit integers representing x86-64 offsets, bounds, or register pairs.
 pub type XaBeX64I64Pair = (i64, i64);
 
+/// Map from integer vreg or slot indices to 64-bit stack frame offsets.
 pub type XaBeX64SlotMap = HashMap<i64, i64>;
 
+/// Association list pairing physical register names with saved stack offsets.
 pub type XaBeX64RegOffList = Vec<(String, i64)>;
 
+/// Generic association list mapping keys of type `k` to values of type `v`.
 pub type XaBeX64Alist<K, V> = Vec<(K, V)>;
 
 /// Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -2968,6 +2973,7 @@ pub fn xa_be_x64_move_op_to_xloc(dst_xloc: Val, op: Val, loc_map: Val, vmap: Val
     }
 }
 
+/// Classify an AIR-L opcode's fixed x86-64 input register constraint family (0 none, 1 div/mulh, 2 shift, 3 cas, 4 memcpy, 5 sys).
 pub fn xa_be_x64_mir_use_kind(opstr: Val) -> Val {
     let n = opstr.len();
     if ((n < 4) || (!(al_at(opstr, 0) == 108))) {
@@ -3503,6 +3509,7 @@ pub fn xa_be_x64_mir_insts_loop(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: V
     }
 }
 
+/// Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
 pub fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, acc: Val, fmask: Val) -> Val {
     if (i >= n) {
         cons(acc, fmask)
@@ -4103,6 +4110,7 @@ pub fn xa_be_x64_mul_lea_sc(imm: Val) -> Val {
     }
 }
 
+/// Count trailing zero bits of a positive integer to compute log2 for power-of-two shift lowering, or -1 if non-power-of-two.
 pub fn xa_be_x64_pow2_shift_loop(n: Val, sh: Val) -> Val {
     if (n == 1) {
         sh
@@ -4113,6 +4121,7 @@ pub fn xa_be_x64_pow2_shift_loop(n: Val, sh: Val) -> Val {
     }
 }
 
+/// Return log2(imm) when `imm >= 2` is an exact power of two for shift strength reduction, or -1 otherwise.
 pub fn xa_be_x64_pow2_shift(imm: Val) -> Val {
     if ((imm >= 2) && ((imm & al_wrap((imm - 1))) == 0)) {
         xa_be_x64_pow2_shift_loop(imm, 0)
@@ -4121,6 +4130,7 @@ pub fn xa_be_x64_pow2_shift(imm: Val) -> Val {
     }
 }
 
+/// Return true if an AIR type string is a 64-bit GPR-wide value (`i64`, `val`, or `ptr`).
 pub fn xa_be_x64_w64_p(dty: Val) -> Val {
     ((dty == "i64") || ((dty == "val") || (dty == "ptr")))
 }
@@ -4355,6 +4365,7 @@ pub fn xa_be_x64_test0_cc(cc: Val) -> Val {
     }
 }
 
+/// Reverse an x86-64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown.
 pub fn xa_be_x64_swap_cc(cc: Val) -> Val {
     if (cc == "e") {
         "e"
@@ -4980,6 +4991,7 @@ pub fn xa_be_x64_emit_load_ex(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, z
     }
 }
 
+/// Lower `l.load*` without forced zero-extension via `xa-be-x64-emit-load-ex`.
 pub fn xa_be_x64_emit_load(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, None, loc_map, vmap, fr, data_map, st)
 }
@@ -5422,6 +5434,7 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
     }
 }
 
+/// Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 pub fn xa_be_x64_emit_loadx(dst_xloc: Val, args: Val, dty: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, None, loc_map, vmap, fr, data_map, st)
 }
@@ -5639,6 +5652,7 @@ pub fn xa_be_x64_emit_csp_restores_cold(saves: Val, fr: Val, st: Val) -> Val {
     }
 }
 
+/// Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
 pub fn xa_be_x64_emit_alloc_hdr(r_dst: Val, hdr: Val, st: Val) -> Val {
     if al_truthy(xa_be_x64_i32_fits(hdr)) {
         xa_be_x64_emit(vec![142, r_dst, 0, hdr], st)
@@ -7167,6 +7181,7 @@ pub fn xa_be_x64_emit_tc_load(dst_xloc: Val, args: Val, d0_ty: Val, loc_map: Val
     }
 }
 
+/// Emit a direct store into thread-context slot `[gs:off]` from a GPR, XMM register, i32 immediate, or materialized operand.
 pub fn xa_be_x64_emit_tc_store_direct(off: Val, op_v: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let v_var_p = al_eq(xa_air_v_op_tag(op_v), sym("var"));
     let vxloc = if al_truthy(v_var_p) {
@@ -11294,6 +11309,7 @@ pub fn xa_be_x64_count_fn_uses_blks(blks: Val, i: Val, n: Val, m: Val) -> Val {
     }
 }
 
+/// Count occurrences of variable `cname` in a block-reference argument list.
 pub fn xa_be_x64_bref_var_count_loop(cname: Val, ops: Val, acc: Val) -> Val {
     if ops.is_none() {
         acc
@@ -11307,6 +11323,7 @@ pub fn xa_be_x64_bref_var_count_loop(cname: Val, ops: Val, acc: Val) -> Val {
     }
 }
 
+/// Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter.
 pub fn xa_be_x64_bref_subst_safe_loop(cname: Val, bparams: Val, ops: Val) -> Val {
     if (bparams.is_none() || ops.is_none()) {
         true
@@ -11319,6 +11336,7 @@ pub fn xa_be_x64_bref_subst_safe_loop(cname: Val, bparams: Val, ops: Val) -> Val
     }
 }
 
+/// Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block.
 pub fn xa_be_x64_bref_subst_safe_p(cname: Val, bref: Val, air_fn: Val, bmap: Val) -> Val {
     let bname = xa_air_v_op_arg1(bref);
     let bargs = xa_air_v_op_arg2(bref);
@@ -11331,6 +11349,7 @@ pub fn xa_be_x64_bref_subst_safe_p(cname: Val, bref: Val, air_fn: Val, bmap: Val
     }
 }
 
+/// Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`.
 pub fn xa_be_x64_bref_subst_args(cname: Val, imm_val: Val, ops: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
@@ -11347,6 +11366,7 @@ pub fn xa_be_x64_bref_subst_args(cname: Val, imm_val: Val, ops: Val, acc: Val) -
     }
 }
 
+/// Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 pub fn xa_be_x64_bref_subst(cname: Val, imm_val: Val, bref: Val) -> Val {
     let bargs = xa_air_v_op_arg2(bref);
     if bargs.is_none() {
@@ -11537,6 +11557,7 @@ pub fn xa_be_x64_fusible_br_p(insts: Val, ni: Val, term: Val, use_cnt_m: Val) ->
     }
 }
 
+/// Lower a fused `l.and` + `l.eq`/`l.ne 0` + `br` sequence directly into x86-64 `test` and conditional jump.
 pub fn xa_be_x64_lower_fused_and_br(bid: Val, prev_ins: Val, last_ins: Val, term: Val, next_bid: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
     let targs = xa_air_term_args(term);
     let cname = xa_air_v_op_arg1(head(targs));
@@ -12573,6 +12594,7 @@ pub fn xa_be_x64_bool_join_info(blk: Val, bid: Val, use_cnt_m: Val) -> Val {
     }
 }
 
+/// Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
 pub fn xa_be_x64_build_bool_joins(blks: Val, i: Val, n: Val, use_cnt_m: Val, m: Val) -> Val {
     if (i >= n) {
         m
@@ -12583,6 +12605,7 @@ pub fn xa_be_x64_build_bool_joins(blks: Val, i: Val, n: Val, use_cnt_m: Val, m: 
     }
 }
 
+/// Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 pub fn xa_be_x64_resolve_bref(bref: Val, bjoin_m: Val, hops: Val) -> Val {
     if ((hops <= 0) || bjoin_m.is_none()) {
         bref
@@ -12599,6 +12622,7 @@ pub fn xa_be_x64_resolve_bref(bref: Val, bjoin_m: Val, hops: Val) -> Val {
     }
 }
 
+/// Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 pub fn xa_be_x64_norm_term_bjoin(term: Val, bjoin_m: Val) -> Val {
     if (term.is_none() ||
         bjoin_m.is_none() ||
@@ -12733,6 +12757,7 @@ pub fn xa_be_x64_partition_cold_order_ex(ord: Val, blks: Val, bjoin_m: Val, hot_
     }
 }
 
+/// Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 pub fn xa_be_x64_partition_cold_order(ord: Val, blks: Val, hot_acc: Val, cold_acc: Val) -> Val {
     xa_be_x64_partition_cold_order_ex(ord, blks, None, hot_acc, cold_acc)
 }
@@ -13320,6 +13345,7 @@ pub fn xa_be_x64_peep_al_get(k: Val, al: Val) -> Val {
     }
 }
 
+/// Remove all register-copy cache entries involving GPR `r` as either destination or source.
 pub fn xa_be_x64_peep_al_del_copy(r: Val, al: Val, acc: Val) -> Val {
     if al.is_none() {
         acc
@@ -13333,6 +13359,7 @@ pub fn xa_be_x64_peep_al_del_copy(r: Val, al: Val, acc: Val) -> Val {
     }
 }
 
+/// Remove all cached `and`-mask facts involving GPR `r` as either result or input register.
 pub fn xa_be_x64_peep_al_del_and(r: Val, al: Val, acc: Val) -> Val {
     if al.is_none() {
         acc
@@ -13346,6 +13373,7 @@ pub fn xa_be_x64_peep_al_del_and(r: Val, al: Val, acc: Val) -> Val {
     }
 }
 
+/// Invalidate stack-slot cache entries whose cached value currently resides in GPR `r`.
 pub fn xa_be_x64_peep_al_del_slot_reg(r: Val, al: Val, acc: Val) -> Val {
     if al.is_none() {
         acc
@@ -13359,6 +13387,7 @@ pub fn xa_be_x64_peep_al_del_slot_reg(r: Val, al: Val, acc: Val) -> Val {
     }
 }
 
+/// Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot.
 pub fn xa_be_x64_peep_al_del_slot_off(off: Val, al: Val, acc: Val) -> Val {
     if al.is_none() {
         acc
@@ -13385,6 +13414,7 @@ pub fn xa_be_x64_peep_skip_unref_lbls(xs: Val, ref_m: Val) -> Val {
     }
 }
 
+/// Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string).
 pub fn xa_be_x64_peep_local_lbl_p(lbl: Val) -> Val {
     (
         numberp(lbl) ||
@@ -13797,6 +13827,7 @@ pub fn xa_be_x64_peep_trim_acc_lbl(acc: Val, lbl: Val) -> Val {
     }
 }
 
+/// Return true if an x86-64 IR opcode defines only the single destination GPR at operand 1.
 pub fn xa_be_x64_peep_single_gpr_def_p(op: Val) -> Val {
     (
         (op == 1) ||
@@ -13927,10 +13958,12 @@ pub fn xa_be_x64_peep_single_gpr_def_p(op: Val) -> Val {
     )
 }
 
+/// Return true if an x86-64 IR opcode is a bitwise logic op (`and`/`or`/`xor` reg or imm) that sets ZF/SF on its result.
 pub fn xa_be_x64_peep_logic_op_p(op: Val) -> Val {
     ((op == 25) || ((op == 26) || ((op == 27) || ((op == 31) || ((op == 32) || (op == 33))))))
 }
 
+/// Return true if an x86-64 IR opcode is an `add`/`sub` reg or imm op that sets flags on its result.
 pub fn xa_be_x64_peep_addsub_op_p(op: Val) -> Val {
     ((op == 11) || ((op == 12) || ((op == 23) || (op == 24))))
 }
@@ -14753,6 +14786,7 @@ pub fn xa_be_x64_peep_run(xs: Val, ref_m: Val, safe_slot_min: Val, has_jtbl_p: V
     xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, None, last_flags, None, None, acc)
 }
 
+/// Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds.
 pub fn xa_be_x64_fn_has_jtbl_or_fp_p(blks: Val, i: Val, n: Val, has_sw: Val, has_fp: Val) -> Val {
     if (i >= n) {
         cons(has_sw, has_fp)
@@ -14773,6 +14807,7 @@ pub fn xa_be_x64_fn_has_jtbl_or_fp_p(blks: Val, i: Val, n: Val, has_sw: Val, has
     }
 }
 
+/// Return true if any instruction in a block is `l.fp.get`, which may alias stack slots via raw frame pointers.
 pub fn xa_be_x64_blk_has_fp_get_p(insts: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
@@ -15984,6 +16019,7 @@ pub fn xa_be_x64_ins_rbp_below_p(ins: Val, limit: Val) -> Val {
     }
 }
 
+/// Return true if any instruction in an x86-64 IR list accesses `[rbp + disp]` below `limit`.
 pub fn xa_be_x64_ir_uses_rbp_below_p(ir: Val, limit: Val) -> Val {
     if ir.is_none() {
         None
@@ -15994,6 +16030,7 @@ pub fn xa_be_x64_ir_uses_rbp_below_p(ir: Val, limit: Val) -> Val {
     }
 }
 
+/// Rewrite (or drop when 0) the prologue `sub rsp, old-sub` instruction before the first body block label.
 pub fn xa_be_x64_patch_prologue_sub(xs: Val, old_sub: Val, new_sub: Val, seen_pro: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
@@ -16018,6 +16055,7 @@ pub fn xa_be_x64_patch_prologue_sub(xs: Val, old_sub: Val, new_sub: Val, seen_pr
     }
 }
 
+/// Shrink a framed function's prologue `sub rsp` when scratch slots below `pos-after-prof` were never referenced.
 pub fn xa_be_x64_trim_frame(ir_list: Val, fr: Val) -> Val {
     let pos_prof = xa_be_x64_fr_pos_after_prof(fr);
     let top_used = xa_be_x64_fr_top_used(fr);
@@ -16241,6 +16279,7 @@ pub fn xa_be_x64_gcd_set_count(xs: Val, k: Val, c: Val, acc: Val) -> Val {
     }
 }
 
+/// Emit a function body via `xa-be-x64-emit-fn-body-ex` with boolean-join jump threading disabled.
 pub fn xa_be_x64_emit_fn_body(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, fn_lbl_map: Val, data_map: Val, fn_lbl: Val, entry_aliases: Val, noguard_p: Val, blk_lbl_map: Val, bmap: Val, use_cnt_m: Val, emit_ord: Val, target: Val, clo_self_vids: Val, cmod1: Val) -> Val {
     xa_be_x64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map, data_map, fn_lbl, entry_aliases, noguard_p, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, target, clo_self_vids, cmod1)
 }
@@ -16333,6 +16372,7 @@ pub fn xa_be_x64_compile_fn_ra(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cm
     }
 }
 
+/// Compile one AIR-L function to x86-64 IR using the default x86-64 RA target descriptor and caller-chosen check flags.
 pub fn xa_be_x64_compile_fn_opts(air_l_fn: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val) -> Val {
     xa_be_x64_compile_fn_with_tgt(air_l_fn, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_x64())
 }

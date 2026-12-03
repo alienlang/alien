@@ -6,13 +6,25 @@
 ;;; 0. Pure Stage-0 Helpers
 ;;; ============================================================================
 
-;; Backend AArch64 type aliases (Wave 1+2 parameterized containers).
+;; List of AArch64 register names, labels, or symbol strings.
 (type xa-be-a64-str-list (list str))
+
+;; List of 64-bit integer register IDs, offsets, or immediates for AArch64 codegen.
 (type xa-be-a64-i64-list (list i64))
+
+;; Pair of 64-bit integers representing AArch64 offsets, bounds, or register pairs.
 (type xa-be-a64-i64-pair (pair i64 i64))
+
+;; Map from integer vreg or slot indices to 64-bit stack frame offsets.
 (type xa-be-a64-slot-map (map i64 i64))
+
+;; Association list pairing physical register names with saved stack offsets.
 (type xa-be-a64-reg-off-list (list (pair str i64)))
+
+;; List of integer register-ID pairs used for AArch64 `stp`/`ldp` pair grouping.
 (type xa-be-a64-reg-pair-list (list (pair i64 i64)))
+
+;; Generic association list mapping keys of type `k` to values of type `v`.
 (type (xa-be-a64-alist k v) (list (pair k v)))
 
 ;; Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -1405,10 +1417,12 @@
         (xa-be-a64-peep-al-del-slot-off off (cdr al) acc)
         (xa-be-a64-peep-al-del-slot-off off (cdr al) (cons p acc))))))
 
+;; Return true if `lbl` is a function-local label (numeric ID or `.L`-prefixed string).
 (def xa-be-a64-peep-local-lbl-p (lbl)
   (or (numberp lbl)
       (and (stringp lbl) (fx>= (len lbl) 2) (fx= (at lbl 0) 46) (fx= (at lbl 1) 76))))
 
+;; Collect the set of all labels referenced by branches, address loads, or jump-table entries in an AArch64 IR list.
 (def xa-be-a64-peep-count-refs (xs ref-m)
   (if (null xs)
     ref-m
@@ -1618,6 +1632,7 @@
     ((stur-b str-b) (cons 'str-rb 0))
     (else nil)))
 
+;; Map an AArch64 integer load opcode to its width/signedness kind symbol (`x`/`w`/`sw`/`h`/`sh`/`b`/`sb`), or nil.
 (def xa-be-a64-peep-load-wk (op)
   (case op
     ((ldr-x ldur-x) 'x)
@@ -1629,6 +1644,7 @@
     ((ldrsb-x ldursb-x) 'sb)
     (else nil)))
 
+;; Fold `add-i`/`sub-i rd, base, imm` into an immediately following load from `[rd + off]` into `rd`, or nil.
 (def xa-be-a64-peep-fold-add-load (ins ins1)
   (let ((op (car ins))
         (rd (nth 1 ins))
@@ -3601,6 +3617,7 @@
              (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc)))))
         (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc))))))
 
+;; Scan all blocks and terminators to find max call-staging need and whether the function requires a call frame.
 (def xa-be-a64-scan-fn-frame (blks i n mx hc)
   (if (fx>= i n)
     (cons mx hc)
@@ -4329,6 +4346,7 @@
 ;;; 4. AArch64 MIR Builder (xa-be-a64-build-mir)
 ;;; ============================================================================
 
+;; Classify an AIR-L opcode's fixed AArch64 input register constraint family (0 none, 1 memcpy/memset, 2 l.sys).
 (def xa-be-a64-mir-use-kind (opstr)
   (let ((n (len opstr)))
     (if (or (fx< n 5) (not (fx= (at opstr 0) 108)))
@@ -4346,6 +4364,7 @@
          (tfp (if fixed-call-p (xa-air-ra-tgt-fp target) nil)))
     (list ukind arg-regs tfp fixed-call-p n-targs)))
 
+;; Fast path translating AIR operand uses with no fixed-register constraints into `'any`/`'fp` MIR use descriptors.
 (def xa-be-a64-mir-add-uses-nofixed (raw-args vmap vrep-m acc)
   (if (null raw-args)
     (reverse acc)
@@ -4426,6 +4445,7 @@
         (cdr dvids) (fx+ idx 1) vrep-m sys-p trets n-trets tfp call-or-ret gidx1 fidx1
         (cons (xa-air-ra-mk-def vid con) acc)))))
 
+;; Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
 (def xa-be-a64-mir-build-defs (dvids idx vrep-m opstr target call-p ret-p gidx fidx acc)
   (let* ((call-or-ret (or call-p ret-p))
          (sys-p (and (not call-or-ret) (equal opstr "l.sys")))
@@ -4562,6 +4582,7 @@
       insts (fx+ i 1) n vmap vrep-m target all-caller-clobs
       (cons (xa-be-a64-mir-inst (xa-air-v-inst-at insts i) vmap vrep-m target all-caller-clobs) acc))))
 
+;; Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
 (def xa-be-a64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs acc fmask)
   (if (fx>= i n)
     (cons acc fmask)
@@ -5243,6 +5264,7 @@
                        (xa-be-a64-store-gpr d-flag r-flg))))))
         (cons "ne" s8)))))
 
+;; Reverse an AArch64 condition code for swapped comparison operands (`a < b` -> `b > a`), or nil if unknown.
 (def xa-be-a64-swap-cc (cc)
   (cond
     ((equal cc "eq") "eq") ((equal cc "ne") "ne")
@@ -5252,6 +5274,7 @@
     ((equal cc "ls") "hs") ((or (equal cc "hs") (equal cc "cs")) "ls")
     (t nil)))
 
+;; Emit integer comparison into NZCV flags, swapping operands to fold a 12-bit LHS immediate, returning `(eff-cc . st)`.
 (def xa-be-a64-emit-cmp-flags-cc (cc0 forbid op-a0 op-b0 loc-map vmap fr data-map st)
   (let* ((a-imm0 (if (eq (xa-air-v-op-tag op-a0) 'imm-i) (xa-air-v-op-arg1 op-a0) nil))
          (swap-cc (if (and (not (null cc0))
@@ -5588,6 +5611,7 @@
                (xa-be-a64-store-gpr dst-xloc rd)))
            (xa-be-a64-load-from-mem dst-xloc mty 16 0 fr s1)))))))
 
+;; Lower `l.load*` without forced zero-extension via `xa-be-a64-emit-load-ex`.
 (def xa-be-a64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
   (xa-be-a64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
 
@@ -5886,6 +5910,7 @@
               (xa-be-a64-store-gpr dst-xloc rd)))
           (xa-be-a64-load-from-mem dst-xloc mty 16 0 fr s1))))))
 
+;; Lower indexed `l.loadx` without forced zero-extension via `xa-be-a64-emit-loadx-ex`.
 (def xa-be-a64-emit-loadx (dst-xloc args dty loc-map vmap fr data-map st)
   (xa-be-a64-emit-loadx-ex dst-xloc args dty nil loc-map vmap fr data-map st))
 
@@ -9192,6 +9217,7 @@
           (fx+ acc 1)
           acc)))))
 
+;; Check that substituting an integer constant for `cname` in edge arguments never feeds a `val`-typed block parameter.
 (def xa-be-a64-bref-subst-safe-loop (cname bparams ops)
   (cond
     ((or (null bparams) (null ops)) t)
@@ -9201,6 +9227,7 @@
      nil)
     (t (xa-be-a64-bref-subst-safe-loop cname (cdr bparams) (cdr ops)))))
 
+;; Check whether replacing condition variable `cname` with a boolean immediate in `bref` is type-safe for its target block.
 (def xa-be-a64-bref-subst-safe-p (cname bref air-fn bmap)
   (let* ((bname (xa-air-v-op-arg1 bref))
          (bargs (xa-air-v-op-arg2 bref)))
@@ -9210,6 +9237,7 @@
              (dblk (xa-air-v-blk-at (xa-air-fn-blocks air-fn) dst-bid)))
         (xa-be-a64-bref-subst-safe-loop cname (xa-air-blk-params dblk) bargs)))))
 
+;; Replace every variable reference to `cname` in an edge argument list with `(imm-i imm-val)`.
 (def xa-be-a64-bref-subst-args (cname imm-val ops acc)
   (if (null ops)
     (reverse acc)
@@ -9220,12 +9248,14 @@
                 op)
               acc)))))
 
+;; Substitute known branch condition value `imm-val` for `cname` inside a block reference's arguments.
 (def xa-be-a64-bref-subst (cname imm-val bref)
   (let ((bargs (xa-air-v-op-arg2 bref)))
     (if (null bargs)
       bref
       (list 'blk-ref (xa-air-v-op-arg1 bref) (xa-be-a64-bref-subst-args cname imm-val bargs nil)))))
 
+;; Verify that condition variable `cname` is consumed only by this `br` (plus type-safe edge-arg uses that can be substituted).
 (def xa-be-a64-br-cond-only-in-term-p (cname targs use-cnt-m air-fn bmap from-bjoin-p)
   (let* ((uc (get use-cnt-m cname))
          (tbref (nth 1 targs))
@@ -9240,6 +9270,7 @@
                   (xa-be-a64-bref-subst-safe-p cname tbref air-fn bmap)
                   (xa-be-a64-bref-subst-safe-p cname fbref air-fn bmap))))))
 
+;; Pattern-match `l.and x, (1 << bit)` + `l.eq`/`l.ne 0|mask` + `br` for fusion into AArch64 `tbz`/`tbnz`, or nil.
 (def xa-be-a64-match-tbz-br-ex (insts ni term use-cnt-m air-fn bmap from-bjoin-p)
   (if (or (fx< ni 2) (null term) (not (equal (str (xa-air-term-op term)) "br")))
     nil
@@ -9306,6 +9337,7 @@
                              (list (if (equal lop "l.eq") "ne" "eq") src-op bit))
                             (t nil)))))))))))))))
 
+;; Match a `tbz`/`tbnz`-fusible bit test and branch without edge-argument substitution context.
 (def xa-be-a64-match-tbz-br (insts ni term use-cnt-m)
   (xa-be-a64-match-tbz-br-ex insts ni term use-cnt-m nil nil nil))
 
@@ -9397,6 +9429,7 @@
                              nil)))
                         (t nil)))))))))))))
 
+;; Match a `tst-bm`/`tst-r`-fusible mask test and branch without edge-argument substitution context.
 (def xa-be-a64-match-tst-br (insts ni term use-cnt-m ctx)
   (xa-be-a64-match-tst-br-ex insts ni term use-cnt-m ctx nil nil))
 
@@ -9476,6 +9509,7 @@
                       (equal (xa-air-v-dst-name (nth 1 ldsts)) cname)))
                 (t nil)))))))))
 
+;; Check whether a block's `br` is fusible with the preceding compare/ovf instruction without edge-arg substitution.
 (def xa-be-a64-fusible-br-p (insts ni term use-cnt-m)
   (xa-be-a64-fusible-br-p-ex insts ni term use-cnt-m nil nil nil))
 
@@ -9784,6 +9818,7 @@
        (let ((hp (xa-be-a64-collect-handler-params params loc-map vmap fr nil nil nil)))
          (xa-be-a64-emit-mv-gpr-recv-core (nth 0 hp) (nth 1 hp) (nth 2 hp) fr nil st1))))))
 
+;; Detect a single-parameter boolean-join block that immediately branches on its parameter, returning `(tbref fbref)` or nil.
 (def xa-be-a64-bool-join-info (blk bid use-cnt-m)
   (if (fx= bid 0)
     nil
@@ -9850,6 +9885,7 @@
                          (t nil))))
                     (t nil)))))))))))
 
+;; Build a map of single-parameter boolean-join blocks that branch directly on their parameter for jump threading.
 (def xa-be-a64-build-bool-joins (blks i n use-cnt-m m)
   (if (fx>= i n)
     m
@@ -9858,6 +9894,7 @@
       (xa-be-a64-build-bool-joins blks (fx+ i 1) n use-cnt-m
         (if (null info) m (put m (xa-air-blk-name blk) info))))))
 
+;; Thread a block reference with a constant integer argument through boolean-join blocks up to `hops` steps.
 (def xa-be-a64-resolve-bref (bref bjoin-m hops)
   (if (or (fx<= hops 0) (null bjoin-m))
     bref
@@ -9869,6 +9906,7 @@
           (xa-be-a64-resolve-bref nxt bjoin-m (fx- hops 1)))
         bref))))
 
+;; Rewrite a `jump` into a boolean-join block into a direct `br` (for var arg) or threaded `jump` (for const arg).
 (def xa-be-a64-norm-term-bjoin (term bjoin-m)
   (if (or (null term) (null bjoin-m) (not (equal (str (xa-air-term-op term)) "jump")))
     term
@@ -9892,6 +9930,7 @@
                nil nil))
             (t term)))))))
 
+;; Check whether a sub-word `l.load*`/`l.loadx` immediately followed by a single-use `l.zext` can fuse into one zero-extending load.
 (def xa-be-a64-fusible-load-zext-p (ins0 ins1 use-cnt-m)
   (let ((op1 (str (xa-air-inst-op ins1))))
     (if (not (equal op1 "l.zext"))
@@ -10329,6 +10368,7 @@
         (xa-be-a64-partition-cold-order-ex (cdr ord) blks bjoin-m hot-acc (cons bid cold-acc))
         (xa-be-a64-partition-cold-order-ex (cdr ord) blks bjoin-m (cons bid hot-acc) cold-acc)))))
 
+;; Partition RA block order with cold blocks deferred and no boolean-join cold overrides.
 (def xa-be-a64-partition-cold-order (ord blks hot-acc cold-acc)
   (xa-be-a64-partition-cold-order-ex ord blks nil hot-acc cold-acc))
 
@@ -10742,6 +10782,7 @@
      t)
     (t (xa-be-a64-blk-has-fp-get-p insts (fx+ i 1) n))))
 
+;; Scan all blocks of an AIR function and return `(has-switch-p . has-fp-get-p)` for peephole safety bounds.
 (def xa-be-a64-fn-has-jtbl-or-fp-p (blks i n has-sw has-fp)
   (if (fx>= i n)
     (cons has-sw has-fp)
@@ -10752,6 +10793,7 @@
            (fp1 (or has-fp (xa-be-a64-blk-has-fp-get-p insts 0 (xa-air-v-ninsts insts)))))
       (xa-be-a64-fn-has-jtbl-or-fp-p blks (fx+ i 1) n sw1 fp1))))
 
+;; Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
 (def xa-be-a64-ins-fp-below-p (ins limit)
   (if (not (pairp ins))
     nil
@@ -10772,12 +10814,14 @@
          (equal (nth 2 ins) 29))
         (t nil)))))
 
+;; Return true if any instruction in an AArch64 IR list accesses frame-pointer (`x29`) offsets below `limit`.
 (def xa-be-a64-ir-uses-fp-below-p (ir limit)
   (cond
     ((null ir) nil)
     ((xa-be-a64-ins-fp-below-p (car ir) limit) t)
     (t (xa-be-a64-ir-uses-fp-below-p (cdr ir) limit))))
 
+;; Rewrite (or drop when 0) the prologue `sub sp, sp, old-tot` instruction before the first body block label.
 (def xa-be-a64-patch-prologue-sub-sp (xs old-tot new-tot seen-fp acc)
   (if (null xs)
     (reverse acc)
@@ -10795,6 +10839,7 @@
            (or seen-fp (and (eq op 'mov-rr) (equal (nth 1 ins) 29) (equal (nth 2 ins) 31)))
            (cons ins acc)))))))
 
+;; Shrink a framed function's prologue `sub sp` when scratch slots below `pos-after-prof` were never referenced.
 (def xa-be-a64-trim-frame (ir-list fr)
   (let ((pos-prof (xa-be-a64-fr-pos-after-prof fr))
         (old-tot (xa-be-a64-fr-tot-below fr)))
@@ -10863,6 +10908,7 @@
          (ir-list (xa-append-fast (reverse (nth 0 st3)) (reverse (nth 1 st3)))))
     (cons ir-list (nth 2 st3))))
 
+;; Emit an AArch64 function body via `xa-be-a64-emit-fn-body-ex` with boolean-join jump threading disabled.
 (def xa-be-a64-emit-fn-body (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m emit-ord cmod1)
   (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m nil emit-ord cmod1))
 
@@ -11406,7 +11452,7 @@
   (reverse
     (xa-be-a64-flatten-irs
       (list
-        (xa-be-a64-rt-str-data "a64_d_msg_bad_try" "xa-try expects a 0-arg closure\n")
+        (xa-be-a64-rt-str-data "a64_d_msg_bad_try" "xa-try expects a 0-arg function\n")
         (xa-be-a64-rt-str-data "a64_d_msg_sb_try" "xa-try is not available inside a sandbox")
         (xa-be-a64-rt-str-data "a64_d_msg_bad_ret" "return-val outside catch-return\n")
         (xa-be-a64-rt-cstr-data "a64_fl_sbworker" "--sandbox-worker")

@@ -14,9 +14,16 @@
           median-i64 min-i64 max-i64 median-f64 min-f64 max-f64
           bytes-to-hex hex-to-bytes)
 
+  ;; Ordered list of strings for split, join, sort, and table formatting helpers.
   (type StrList (list str))
+
+  ;; List of 64-bit floating-point values for statistical helpers.
   (type F64List (list f64))
+
+  ;; Heterogeneous list of numeric values (`i64` or `f64`).
   (type NumList (list any))
+
+  ;; List of column character widths used by `fmt-table`.
   (type WidthList (list i64))
 
   ;; ---- Internal character & list utilities ----
