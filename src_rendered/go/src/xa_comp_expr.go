@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 783 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 794 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -612,6 +612,39 @@ func xaCgPairArgs(e1 any, e2 any, ctx any, mod any) any {
 	}
 }
 
+// Check whether any active lexical binding in `env` lives in an unboxed XMM register (`kind 3`).
+func xaEnvHasXmmP(env any) any {
+	if (env == nil) {
+		return nil
+	} else if alEqual(alHead(alTail(alHead(env))), 3) {
+		return true
+	} else {
+		return xaEnvHasXmmP(alTail(env))
+	}
+}
+
+// Test whether an expression is an unshadowed `fx*` binary or unary op with atomic operands that never clobbers `r10`.
+func xaCgR10FreeE2P(expr any, ctx any, mod any) any {
+	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
+		return nil
+	} else {
+		hn := alStr(alHead(expr))
+		args := alTail(expr)
+		argc := xaListLen(args)
+		if (xaUnshadowedBuiltinP(hn, ctx, mod) == nil) {
+			return nil
+		} else {
+			if (alEqual(argc, 1) && alEqual(hn, "fx-")) {
+				return xaAtomInP(alHead(args), ctx)
+			} else if (alEqual(argc, 2) && (alEqual(hn, "fx+") || alEqual(hn, "fx-") || alEqual(hn, "fx*") || alEqual(hn, "fxand") || alEqual(hn, "fxor") || alEqual(hn, "fxxor") || alEqual(hn, "fxshl") || alEqual(hn, "fxshr"))) {
+				return alAnd(xaAtomInP(alHead(args), ctx), func() any { return xaAtomInP(nth(1, args), ctx) })
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
 // Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 func xaCgPairArgsAlu(e1 any, e2 any, ctx any, mod any) any {
 	if alTruthy(xaAtomInP(e2, ctx)) {
@@ -634,6 +667,14 @@ func xaCgPairArgsAlu(e1 any, e2 any, ctx any, mod any) any {
 		__th_1 := xaEmit(alTail(r2), movRr(6, 0))
 		__th_2 := xaEmitAtomInto(e1, 0, ctx1, __th_1)
 		return alCons(ctx1, __th_2)
+	} else if (alTruthy(xaCmodO2P(mod)) && (xaFnctxXfcleaf(ctx) == nil) && (xaEnvUsesRegP(xaFnctxXfcenv(ctx), 10) == nil) && alTruthy(xaCgR10FreeE2P(e2, ctx, mod))) {
+		saved := xaFnctxXfcslot(ctx)
+		r1 := xaCgExpr(e1, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r1)
+		m1 := xaEmit(alTail(r1), movRr(10, 0))
+		r2 := xaCgExpr(e2, nil, ctx1, m1)
+		ctx2 := xaCtxRestoreCar(saved, r2)
+		return alCons(ctx2, xaEmit(xaEmit(alTail(r2), movRr(6, 0)), movRr(0, 10)))
 	} else {
 		saved := xaFnctxXfcslot(ctx)
 		sp := xaCtxAllocSlot(ctx)
@@ -3912,7 +3953,115 @@ func xaCgLet(args any, intail any, ctx any, mod any) any {
 	return alCons(ctx3, alTail(rb))
 }
 
-// Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+// Check whether any active (unshadowed) binding in `env` currently occupying register `r` is referenced in `remexprs`.
+func xaO2RegLiveInEnvP(env any, r any, remexprs any, seen any) any {
+	if (env == nil) {
+		return nil
+	} else {
+		ent := alHead(env)
+		nm := alHead(ent)
+		loc := alTail(ent)
+		if alEqual(nm, "") {
+			if (alEqual(alHead(loc), 0) && alEqual(nth(1, loc), r)) {
+				return true
+			} else {
+				return xaO2RegLiveInEnvP(alTail(env), r, remexprs, seen)
+			}
+		} else if (!(xaAvlGet(nm, seen) == nil)) {
+			return xaO2RegLiveInEnvP(alTail(env), r, remexprs, seen)
+		} else {
+			nseen := xaAvlPut(nm, true, seen)
+			if (alEqual(alHead(loc), 0) && alEqual(nth(1, loc), r) && alTruthy(xaExprsUseVarP(remexprs, nm))) {
+				return true
+			} else {
+				return xaO2RegLiveInEnvP(alTail(env), r, remexprs, nseen)
+			}
+		}
+	}
+}
+
+// Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
+func xaO2ScratchRegFreeP(r any, ctx any, savedenv any, remexprs any) any {
+	if (xaEnvUsesRegP(xaFnctxXfcenv(ctx), r) == nil) {
+		return true
+	} else if alTruthy(xaEnvUsesRegP(savedenv, r)) {
+		return nil
+	} else {
+		return (xaO2RegLiveInEnvP(xaFnctxXfcenv(ctx), r, remexprs, nil) == nil)
+	}
+}
+
+// Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
+func xaPickFreeScratchPairDead(cands any, ctx any, savedenv any, remexprs any, firstFree any) any {
+	if (cands == nil) {
+		return alCons(firstFree, nil)
+	} else {
+		r := alHead(cands)
+		if alTruthy(xaO2ScratchRegFreeP(r, ctx, savedenv, remexprs)) {
+			ff := func() any { if (firstFree == nil) { return r }; return firstFree }()
+			if (!(alEqual(r, 8))) {
+				return alCons(ff, r)
+			} else {
+				return xaPickFreeScratchPairDead(alTail(cands), ctx, savedenv, remexprs, ff)
+			}
+		} else {
+			return xaPickFreeScratchPairDead(alTail(cands), ctx, savedenv, remexprs, firstFree)
+		}
+	}
+}
+
+// Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
+func xaCgLetstarLiveToBodyP(vname any, rembnds any, body any) any {
+	if (rembnds == nil) {
+		return xaExprsUseVarP(body, vname)
+	} else if (pairp(alHead(rembnds)) && symbolp(alHead(alHead(rembnds))) && alEqual(alStr(alHead(alHead(rembnds))), vname)) {
+		return nil
+	} else {
+		return xaCgLetstarLiveToBodyP(vname, alTail(rembnds), body)
+	}
+}
+
+// Extract the shortest prefix of `rembnds` (stopping before any shadow of `vname`) containing all references to `vname`.
+func xaCgLetstarLivePrefixLoop(vname any, rembnds any, cur any, best any) any {
+	if (rembnds == nil) {
+		return reverse(best)
+	} else {
+		b := alHead(rembnds)
+		if ((pairp(b) == nil) || (symbolp(alHead(b)) == nil) || (pairp(alTail(b)) == nil)) {
+			return reverse(best)
+		} else {
+			ncur := alCons(b, cur)
+			nbest := func() any { if alTruthy(xaExprsUseVarP([]any{nth(1, b)}, vname)) { return ncur }; return best }()
+			if alEqual(alStr(alHead(b)), vname) {
+				return reverse(nbest)
+			} else {
+				return xaCgLetstarLivePrefixLoop(vname, alTail(rembnds), ncur, nbest)
+			}
+		}
+	}
+}
+
+// Recognize a terminal unshadowed 3-arg container-update builtin (`put`/`*-vec-set`/`map-put`) with atomic args so `sreg` is read into `rdi/rsi/rdx` before any call.
+func xaCgAtomicCallRhsP(rhs any, ctx any, mod any) any {
+	if ((pairp(rhs) == nil) || (symbolp(alHead(rhs)) == nil)) {
+		return nil
+	} else {
+		hn := alStr(alHead(rhs))
+		args := alTail(rhs)
+		return alAnd(alEqual(xaListLen(args), 3), func() any { return alAnd((alEqual(hn, "put") || alEqual(hn, "i64-vec-set") || alEqual(hn, "vec-set") || alEqual(hn, "f64-vec-set") || alEqual(hn, "f32-vec-set") || alEqual(hn, "i32-vec-set") || alEqual(hn, "u8-vec-set") || alEqual(hn, "map-put")), func() any { return alAnd(xaUnshadowedBuiltinP(hn, ctx, mod), func() any { return xaAllAtomsInP(args, ctx) }) }) })
+	}
+}
+
+// Split a non-empty list into `(init . last)` via tail-recursive accumulation.
+func xaListInitLast(xs any, acc any) any {
+	if (alTail(xs) == nil) {
+		return alCons(reverse(acc), alHead(xs))
+	} else {
+		return xaListInitLast(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Run call-free analysis once over a `let*` binding's live range (full scope or live prefix), returning `nil`, `'dyn-cca`, or `'safe`.
 func xaCgLetstarScratchRes(vname any, isfix any, sreg any, rembnds any, body any, ctx any, tailo2 any, mod any) any {
 	boxed := xaFnctxXfcboxed(ctx)
 	if ((!(xaAvlGet(vname, boxed) == nil)) || alTruthy(xaBndsAnyBoxedP(rembnds, boxed))) {
@@ -3921,13 +4070,33 @@ func xaCgLetstarScratchRes(vname any, isfix any, sreg any, rembnds any, body any
 		nenv := alCons(alCons(vname, []any{0, sreg, 0}), xaFnctxXfcenv(ctx))
 		nfix := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx))
 		chkctx := xaCtxWithFix(xaCtxWithEnv(ctx, nenv), nfix)
-		wexpr := []any{alSym("let*"), rembnds, alCons(alSym("progn"), body)}
-		selffn := func() any { if (alTruthy(tailo2) && (alLen(xaFnctxXfcbodylbl(ctx)) > 0)) { return xaFnctxXfcfn(ctx) }; return "" }()
-		return xaO2CfExtLoop([]any{[]any{wexpr, chkctx, tailo2}}, selffn, true, mod, alSym("safe"))
+		toBody := xaCgLetstarLiveToBodyP(vname, rembnds, body)
+		if alTruthy(toBody) {
+			wexpr := []any{alSym("let*"), rembnds, alCons(alSym("progn"), body)}
+			selffn := func() any { if (alTruthy(tailo2) && (alLen(xaFnctxXfcbodylbl(ctx)) > 0)) { return xaFnctxXfcfn(ctx) }; return "" }()
+			return xaO2CfExtLoop([]any{[]any{wexpr, chkctx, tailo2}}, selffn, true, mod, alSym("safe"))
+		} else {
+			pref := xaCgLetstarLivePrefixLoop(vname, rembnds, nil, nil)
+			if (pref == nil) {
+				return alSym("safe")
+			} else {
+				il := xaListInitLast(pref, nil)
+				initb := alHead(il)
+				lastb := alTail(il)
+				step := xaO2Cf2LetstarStep(initb, chkctx, mod, nil)
+				lastctx := func() any { if (step == nil) { return nil }; return alHead(step) }()
+				chkPref := func() any { if ((!(lastctx == nil)) && alTruthy(xaCgAtomicCallRhsP(nth(1, lastb), lastctx, mod))) { return initb }; return pref }()
+				if (chkPref == nil) {
+					return alSym("safe")
+				} else {
+					return xaO2CfExtLoop([]any{[]any{[]any{alSym("let*"), chkPref, 0}, chkctx, nil}}, "", true, mod, alSym("safe"))
+				}
+			}
+		}
 	}
 }
 
-// Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
+// Prove a `let*` binding can safely live in a caller-saved scratch register across its live range (or full remaining scope).
 func xaCgLetstarScratchOkP(vname any, isfix any, sreg any, rembnds any, body any, ctx any, tailo2 any, mod any) any {
 	if (sreg == nil) {
 		return nil
@@ -3943,9 +4112,9 @@ func xaCgLetstarScratchOkP(vname any, isfix any, sreg any, rembnds any, body any
 	}
 }
 
-// Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
-func xaCgLetstarPickScratch(cands any, vname any, isfix any, rembnds any, body any, ctx any, tailo2 any, mod any) any {
-	fp := xaPickFreeScratchPair(cands, xaFnctxXfcenv(ctx), nil)
+// Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+func xaCgLetstarPickScratch(cands any, vname any, isfix any, rembnds any, body any, ctx any, savedenv any, remexprs any, tailo2 any, mod any) any {
+	fp := xaPickFreeScratchPairDead(cands, ctx, savedenv, remexprs, nil)
 	ff := alHead(fp)
 	fn8 := alTail(fp)
 	if (ff == nil) {
@@ -3963,7 +4132,7 @@ func xaCgLetstarPickScratch(cands any, vname any, isfix any, rembnds any, body a
 }
 
 // Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
-func xaCgLetstarLoop(bnds any, tailo2 any, allowscr any, body any, ctx any, mod any) any {
+func xaCgLetstarLoop(bnds any, tailo2 any, allowscr any, body any, savedenv any, ctx any, mod any) any {
 	if (bnds == nil) {
 		return alCons(ctx, mod)
 	} else {
@@ -3974,15 +4143,16 @@ func xaCgLetstarLoop(bnds any, tailo2 any, allowscr any, body any, ctx any, mod 
 		isbox := ((xaAvlGet(vname, xaFnctxXfcboxed(ctx)) == nil) == nil)
 		ismut := ((xaAvlGet(vname, xaFnctxXfcmut(ctx)) == nil) == nil)
 		if (((fregs == nil) == nil) && (isbox == nil) && (ismut == nil)) {
-			return xaCgLetstarReg(vname, rhs, alHead(fregs), alTail(fregs), alTail(bnds), tailo2, allowscr, body, ctx, mod)
+			return xaCgLetstarReg(vname, rhs, alHead(fregs), alTail(fregs), alTail(bnds), tailo2, allowscr, body, savedenv, ctx, mod)
 		} else if (alTruthy(tailo2) && (isbox == nil) && (ismut == nil)) {
-			return xaCgLetstarReclaim(vname, rhs, alTail(bnds), allowscr, body, ctx, mod)
+			return xaCgLetstarReclaim(vname, rhs, alTail(bnds), allowscr, body, savedenv, ctx, mod)
 		} else {
 			iscapt := ((xaAvlGet(vname, xaFnctxXfccapt(ctx)) == nil) == nil)
 			isfix := xaFixFlag(isbox, ismut, rhs, ctx, mod)
-			sreg := func() any { if (alTruthy(allowscr) && (isbox == nil) && (ismut == nil) && (iscapt == nil)) { return xaCgLetstarPickScratch([]any{8, 9, 11}, vname, isfix, alTail(bnds), body, ctx, tailo2, mod) }; return nil }()
+			remexprs := func() any { if (alTruthy(allowscr) && (isbox == nil) && (ismut == nil) && (iscapt == nil)) { return alCons(rhs, xaAppendFast(xaBndsRhss(alTail(bnds), nil), body)) }; return nil }()
+			sreg := func() any { if (alTruthy(allowscr) && (isbox == nil) && (ismut == nil) && (iscapt == nil)) { return xaCgLetstarPickScratch([]any{8, 9, 11}, vname, isfix, alTail(bnds), body, ctx, savedenv, remexprs, tailo2, mod) }; return nil }()
 			if ((sreg == nil) == nil) {
-				return xaCgLetstarScratch(vname, rhs, isfix, sreg, alTail(bnds), tailo2, allowscr, body, ctx, mod)
+				return xaCgLetstarScratch(vname, rhs, isfix, sreg, alTail(bnds), tailo2, allowscr, body, savedenv, ctx, mod)
 			} else {
 				sp := xaCtxAllocSlot(ctx)
 				sl := alHead(sp)
@@ -3996,14 +4166,14 @@ func xaCgLetstarLoop(bnds any, tailo2 any, allowscr any, body any, ctx any, mod 
 				nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx2))
 				nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2)
 				ctx3 := xaFnctxUpd(ctx2, _env, nenv, _fix, nfix)
-				return xaCgLetstarLoop(alTail(bnds), tailo2, allowscr, body, ctx3, mod3)
+				return xaCgLetstarLoop(alTail(bnds), tailo2, allowscr, body, savedenv, ctx3, mod3)
 			}
 		}
 	}
 }
 
 // Evaluate a `let*` binding into a caller-saved scratch register and install it immediately into the lexical environment.
-func xaCgLetstarScratch(vname any, rhs any, isfix any, sreg any, rembnds any, tailo2 any, allowscr any, body any, ctx any, mod any) any {
+func xaCgLetstarScratch(vname any, rhs any, isfix any, sreg any, rembnds any, tailo2 any, allowscr any, body any, savedenv any, ctx any, mod any) any {
 	saved := xaFnctxXfcslot(ctx)
 	ev := func() any {
 	if alTruthy(xaAtomP(rhs)) {
@@ -4019,11 +4189,11 @@ func xaCgLetstarScratch(vname any, rhs any, isfix any, sreg any, rembnds any, ta
 	nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx1))
 	nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, alTail(ev))
 	ctx2 := xaCtxWithFix(xaCtxWithEnv(ctx1, nenv), nfix)
-	return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, ctx2, alTail(ev))
+	return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, savedenv, ctx2, alTail(ev))
 }
 
 // Evaluate a tail-position `-O2` `let*` binding and place it in a reclaimed dead register, scratch register, or stack slot.
-func xaCgLetstarReclaim(vname any, rhs any, rembnds any, allowscr any, body any, ctx any, mod any) any {
+func xaCgLetstarReclaim(vname any, rhs any, rembnds any, allowscr any, body any, savedenv any, ctx any, mod any) any {
 	isfix := xaFixFlag(nil, nil, rhs, ctx, mod)
 	saved := xaFnctxXfcslot(ctx)
 	ev := func() any {
@@ -4046,10 +4216,10 @@ func xaCgLetstarReclaim(vname any, rhs any, rembnds any, allowscr any, body any,
 		nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx1))
 		nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2)
 		ctx2 := xaFnctxUpd(ctx1, _env, nenv, _freeregs, alTail(nfregs), _fix, nfix)
-		return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx2, mod2)
+		return xaCgLetstarLoop(rembnds, true, allowscr, body, savedenv, ctx2, mod2)
 	} else {
 		iscapt := ((xaAvlGet(vname, xaFnctxXfccapt(ctx1)) == nil) == nil)
-		sreg := func() any { if (alTruthy(allowscr) && (iscapt == nil)) { return xaCgLetstarPickScratch([]any{8, 9, 11}, vname, isfix, rembnds, body, ctx1, true, mod1) }; return nil }()
+		sreg := func() any { if (alTruthy(allowscr) && (iscapt == nil)) { return xaCgLetstarPickScratch([]any{8, 9, 11}, vname, isfix, rembnds, body, ctx1, savedenv, remexprs, true, mod1) }; return nil }()
 		if ((sreg == nil) == nil) {
 			mod2 := xaEmit(mod1, movRr(sreg, 0))
 			loc := []any{0, sreg, 0}
@@ -4057,7 +4227,7 @@ func xaCgLetstarReclaim(vname any, rhs any, rembnds any, allowscr any, body any,
 			nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx1))
 			nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2)
 			ctx2 := xaCtxWithFix(xaCtxWithEnv(ctx1, nenv), nfix)
-			return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx2, mod2)
+			return xaCgLetstarLoop(rembnds, true, allowscr, body, savedenv, ctx2, mod2)
 		} else {
 			sp := xaCtxAllocSlot(ctx1)
 			sl := alHead(sp)
@@ -4068,15 +4238,15 @@ func xaCgLetstarReclaim(vname any, rhs any, rembnds any, allowscr any, body any,
 			nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx2))
 			nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2)
 			ctx3 := xaFnctxUpd(ctx2, _env, nenv, _freeregs, nil, _fix, nfix)
-			return xaCgLetstarLoop(rembnds, true, allowscr, body, ctx3, mod2)
+			return xaCgLetstarLoop(rembnds, true, allowscr, body, savedenv, ctx3, mod2)
 		}
 	}
 }
 
 // Evaluate a `let*` binding into a free callee-saved register, using the atomic fast path when possible.
-func xaCgLetstarReg(vname any, rhs any, reg any, remregs any, rembnds any, tailo2 any, allowscr any, body any, ctx any, mod any) any {
+func xaCgLetstarReg(vname any, rhs any, reg any, remregs any, rembnds any, tailo2 any, allowscr any, body any, savedenv any, ctx any, mod any) any {
 	if alTruthy(xaAtomP(rhs)) {
-		return xaCgLetstarRegAtom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, ctx, mod)
+		return xaCgLetstarRegAtom(vname, rhs, reg, remregs, rembnds, tailo2, allowscr, body, savedenv, ctx, mod)
 	} else {
 		isfix := xaFixFlag(nil, nil, rhs, ctx, mod)
 		saved := xaFnctxXfcslot(ctx)
@@ -4088,12 +4258,12 @@ func xaCgLetstarReg(vname any, rhs any, reg any, remregs any, rembnds any, tailo
 		nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx1))
 		nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2)
 		ctx2 := xaFnctxUpd(ctx1, _env, nenv, _freeregs, remregs, _fix, nfix)
-		return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, ctx2, mod2)
+		return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2)
 	}
 }
 
 // Fast path loading an atomic `let*` RHS directly into a callee-saved register and recording its BCE/type facts.
-func xaCgLetstarRegAtom(vname any, rhs any, reg any, remregs any, rembnds any, tailo2 any, allowscr any, body any, ctx any, mod any) any {
+func xaCgLetstarRegAtom(vname any, rhs any, reg any, remregs any, rembnds any, tailo2 any, allowscr any, body any, savedenv any, ctx any, mod any) any {
 	isfix := xaFixFlag(nil, nil, rhs, ctx, mod)
 	mod2 := xaEmitAtomInto(rhs, reg, ctx, mod)
 	loc := []any{0, reg, 0}
@@ -4101,7 +4271,7 @@ func xaCgLetstarRegAtom(vname any, rhs any, reg any, remregs any, rembnds any, t
 	nfix0 := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx))
 	nfix := xaBceAddBnd(vname, loc, rhs, ctx, nenv, nfix0, mod2)
 	ctx2 := xaFnctxUpd(ctx, _env, nenv, _freeregs, remregs, _fix, nfix)
-	return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, ctx2, mod2)
+	return xaCgLetstarLoop(rembnds, tailo2, allowscr, body, savedenv, ctx2, mod2)
 }
 
 // Compile `(let* ((v e) ...) body ...)` with sequential scoping, `-O2` register reclamation, and scope restoration on exit.
@@ -4116,7 +4286,7 @@ func xaCgLetstar(args any, intail any, ctx any, mod any) any {
 	allowscr := alAnd(xaCmodO2P(mod), func() any { return ((xaFnctxXfcleaf(ctx) == nil) && (!(alEqual(intail, 2)))) })
 	initregs := func() any { if alTruthy(tailo2) { return xaO2ReclaimTailRegs(savedenv, savedregs, xaAppendFast(xaBndsRhss(bnds, nil), body)) }; return savedregs }()
 	ctx0 := func() any { if alTruthy(tailo2) { return xaCtxWithFreeregs(ctx, initregs) }; return ctx }()
-	bd := xaCgLetstarLoop(bnds, tailo2, allowscr, body, ctx0, mod)
+	bd := xaCgLetstarLoop(bnds, tailo2, allowscr, body, savedenv, ctx0, mod)
 	ctx1 := alHead(bd)
 	mod1 := alTail(bd)
 	rb := xaCgSeq(body, intail, ctx1, mod1)
@@ -7255,6 +7425,12 @@ func xaCgBuiltinChecked(hname any, binfo any, args any, argc any, intail any, ct
 		} else {
 			return xaCgFixed2("rt_b_bytes_skip_ws", args, intail, ctx, mod)
 		}
+	} else if (alEqual(argc, 3) && alEqual(hname, "bytes-find-byte")) {
+		if ((xaEnvHasXmmP(xaFnctxXfcenv(ctx)) == nil) && alEqual(xaExprType(alHead(args), ctx, mod), "str") && alTruthy(xaExprFixnumP(nth(1, args), ctx, mod)) && alTruthy(xaExprFixnumP(nth(2, args), ctx, mod))) {
+			return xaCgFixed3("rt_b_bytes_find_byte_raw", args, intail, ctx, mod)
+		} else {
+			return xaCgFixed3("rt_b_bytes_find_byte", args, intail, ctx, mod)
+		}
 	} else if (alEqual(argc, 1) && alEqual(hname, "reverse")) {
 		if (alTruthy(xaCmodO2P(mod)) && symbolp(alHead(args)) && alTruthy(xaUnshadowedBuiltinP("reverse", ctx, mod)) && alTruthy(func() any {
 	pname := alStr(alHead(args))
@@ -8036,13 +8212,34 @@ func xaCgFixed2(flbl any, args any, intail any, ctx any, mod any) any {
 	return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
 }
 
-// Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), spilling the first two only when the third is non-atomic.
-func xaCgFixed3(flbl any, args any, intail any, ctx any, mod any) any {
-	a1 := alHead(args)
-	a2 := nth(1, args)
-	a3 := nth(2, args)
+// Check whether an atomic expression is pure, non-mutable, and guaranteed not to trap as an unbound global.
+func xaCgAtomPureLocalP(expr any, ctx any) any {
+	if ((expr == nil) || numberp(expr) || stringp(expr)) {
+		return true
+	} else if symbolp(expr) {
+		sname := alStr(expr)
+		return (((xaLexLookup(sname, xaFnctxXfcenv(ctx)) == nil) == nil) && (xaAvlGet(sname, xaFnctxXfcmut(ctx)) == nil) && (xaAvlGet(sname, xaFnctxXfcboxed(ctx)) == nil))
+	} else if (pairp(expr) && symbolp(alHead(expr)) && alEqual(alStr(alHead(expr)), "quote")) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Evaluate 3 arguments into `rdi` (7), `rsi` (6), `rdx` (2), avoiding stack spills when `a3` or both `(a1, a2)` are pure atoms.
+func xaCgLoad3Args(a1 any, a2 any, a3 any, ctx any, mod any) any {
 	if alTruthy(xaAtomInP(a3, ctx)) {
-		return xaCgFixed3Atom3(flbl, a1, a2, a3, intail, ctx, mod)
+		pr := xaCgPairArgs(a1, a2, ctx, mod)
+		m1 := xaEmitAtomInto(a3, 2, alHead(pr), alTail(pr))
+		return alCons(alHead(pr), m1)
+	} else if (alTruthy(xaAtomInP(a1, ctx)) && alTruthy(xaCgAtomPureLocalP(a1, ctx)) && alTruthy(xaAtomInP(a2, ctx)) && alTruthy(xaCgAtomPureLocalP(a2, ctx))) {
+		saved := xaFnctxXfcslot(ctx)
+		r3 := xaCgExpr(a3, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r3)
+		m1 := xaEmit(alTail(r3), movRr(2, 0))
+		m2 := xaEmitAtomInto(a1, 7, ctx1, m1)
+		m3 := xaEmitAtomInto(a2, 6, ctx1, m2)
+		return alCons(ctx1, m3)
 	} else {
 		saved := xaFnctxXfcslot(ctx)
 		sp := xaCtxAllocSlots(2, ctx)
@@ -8057,16 +8254,42 @@ func xaCgFixed3(flbl any, args any, intail any, ctx any, mod any) any {
 		m2 := xaEmit(alTail(r2), movMr(5, xaSlotOff(s1), 0))
 		r3 := xaCgExpr(a3, nil, ctx3, m2)
 		ctx4 := xaCtxRestoreCar(saved, r3)
-		return alCons(ctx4, xaEmit(xaEmit(alTail(r3), movRr(2, 0)), movRm(7, 5, xaSlotOff(s0)), movRm(6, 5, xaSlotOff(s1)), call(flbl), xaFinishTail(intail, ctx4)))
+		return alCons(ctx4, xaEmit(xaEmit(alTail(r3), movRr(2, 0)), movRm(7, 5, xaSlotOff(s0)), movRm(6, 5, xaSlotOff(s1))))
 	}
 }
 
-// Fast path for 3-argument runtime calls when the third argument is atomic and can load directly into `rdx`.
-func xaCgFixed3Atom3(flbl any, a1 any, a2 any, a3 any, intail any, ctx any, mod any) any {
-	pr := xaCgPairArgs(a1, a2, ctx, mod)
-	m1 := xaEmitAtomInto(a3, 2, alHead(pr), alTail(pr))
-	m2 := xaEmit(m1, call(flbl))
-	return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m2))
+// Emit an `-O2` inline nursery fast path for FBIP `i64-vec-set` / `put`, falling back to cold `rt_fbip_i64_vec_set` when tenured/OOB/negative.
+func xaCgInlineFbipI64vecset(a1 any, a2 any, a3 any, intail any, ctx any, mod any) any {
+	isi64v := alEqual(xaExprType(a1, ctx, mod), "i64-vec")
+	ifix := xaExprFixnumP(a2, ctx, mod)
+	vfix := xaExprFixnumP(a3, ctx, mod)
+	inb := xaBceInboundsP(a1, a2, ctx, mod)
+	pr := xaCgLoad3Args(a1, a2, a3, ctx, mod)
+	ctx1 := alHead(pr)
+	lp1 := xaCmodLabel(".Ls", alTail(pr))
+	lslow := alHead(lp1)
+	lp2 := xaCmodLabel(".Ld", alTail(lp1))
+	ldone := alHead(lp2)
+	m1 := xaCgI64vecTag5Chk(isi64v, 7, lslow, alTail(lp2))
+	m2 := func() any { if alTruthy(ifix) { return m1 }; return xaEmit(m1, testRi(6, 7), jcc("ne", lslow)) }()
+	m3 := func() any { if alTruthy(vfix) { return m2 }; return xaEmit(m2, testRi(2, 7), jcc("ne", lslow)) }()
+	m4 := xaEmit(m3, movRgs(10, 320), cmpRi(10, 2), jcc("e", lslow), movRgs(10, 16), movRgs(11, 65488), cmpRr(10, 11), cmovcc("b", 10, 11), leaRm(11, 7, -5), cmpRr(11, 10), jcc("b", lslow), movRgs(10, 24), cmpRr(11, 10), jcc("ae", lslow))
+	m5 := func() any { if alTruthy(inb) { return m4 }; return xaEmit(m4, movRm(1, 7, 3), shlRi(1, 3), cmpRr(6, 1), jcc("ae", lslow)) }()
+	return alCons(ctx1, xaEmit(m5, leaRm(1, 7, 11), addRr(1, 6), movRr(0, 2), sarRi(0, 3), movMr(1, 0, 0), movRr(0, 7), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{9, "rt_fbip_i64_vec_set"}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+}
+
+// Emit a 3-argument runtime helper call (`rdi`, `rsi`, `rdx`), specializing `-O2` FBIP `i64-vec-set` inline and avoiding unnecessary spills.
+func xaCgFixed3(flbl any, args any, intail any, ctx any, mod any) any {
+	a1 := alHead(args)
+	a2 := nth(1, args)
+	a3 := nth(2, args)
+	if (alTruthy(xaCmodO2P(mod)) && alEqual(flbl, "rt_fbip_i64_vec_set") && (xaFnctxXfcleaf(ctx) == nil)) {
+		return xaCgInlineFbipI64vecset(a1, a2, a3, intail, ctx, mod)
+	} else {
+		pr := xaCgLoad3Args(a1, a2, a3, ctx, mod)
+		m1 := xaEmit(alTail(pr), call(flbl))
+		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
+	}
 }
 
 // Emit a 4-argument runtime helper call (`rdi`, `rsi`, `rdx`, `rcx`), spilling earlier args when args 3-4 are non-atomic.
