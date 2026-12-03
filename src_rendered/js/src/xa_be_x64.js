@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 375 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -528,129 +528,135 @@ function xaBeX64XmmId(rname) {
 
 /**
  * Frame descriptor:
- * (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
- *       stage-start saved-roots-regs saved-raw-offs raw-off-map
- *       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
- *       prof-fid prof-off alloca-base alloca-map
- *       [pos-after-prof top-used])
- *       prof-fid prof-off alloca-base alloca-map)
+ * (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+ *      stage-start saved-roots-regs saved-raw-offs raw-off-map
+ *      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+ *      prof-fid prof-off alloca-base alloca-map
+ *      pos-after-prof top-used xloc-map)
  * Frame accessor: whether the prologue emits a GC-scanned counted slot header.
  */
 function xaBeX64FrCountedP(fr) {
-  return nth(1n, fr);
+  return al_at(fr, 1n);
 }
 
 /** Frame accessor: whether the function omits push rbp / mov rbp, rsp completely. */
 function xaBeX64FrFramelessP(fr) {
-  return nth(2n, fr);
+  return al_at(fr, 2n);
 }
 
 /** Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots. */
 function xaBeX64FrNGcRa(fr) {
-  return nth(3n, fr);
+  return al_at(fr, 3n);
 }
 
 /** Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function. */
 function xaBeX64FrMaxStage(fr) {
-  return nth(4n, fr);
+  return al_at(fr, 4n);
 }
 
 /** Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots). */
 function xaBeX64FrNTot(fr) {
-  return nth(5n, fr);
+  return al_at(fr, 5n);
 }
 
 /** Frame accessor: starting GC-slot index of the reusable call/closure staging area. */
 function xaBeX64FrStageStart(fr) {
-  return nth(6n, fr);
+  return al_at(fr, 6n);
 }
 
 /** Frame accessor: ordered list of callee-saved root GPR names preserved across the call. */
 function xaBeX64FrSavedRoots(fr) {
-  return nth(7n, fr);
+  return al_at(fr, 7n);
 }
 
 /** Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames. */
 function xaBeX64FrSavedRawOffs(fr) {
-  return nth(8n, fr);
+  return al_at(fr, 8n);
 }
 
 /** Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement. */
 function xaBeX64FrRawMap(fr) {
-  return nth(9n, fr);
+  return al_at(fr, 9n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0. */
 function xaBeX64FrTmp0(fr) {
-  return nth(10n, fr);
+  return al_at(fr, 10n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1. */
 function xaBeX64FrTmp1(fr) {
-  return nth(11n, fr);
+  return al_at(fr, 11n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2. */
 function xaBeX64FrTmp2(fr) {
-  return nth(12n, fr);
+  return al_at(fr, 12n);
 }
 
 /** Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3. */
 function xaBeX64FrTmp3(fr) {
-  return nth(13n, fr);
+  return al_at(fr, 13n);
 }
 
 /** Frame accessor: bytes to subtract from rsp below the pushed GC header+slots. */
 function xaBeX64FrRawSub(fr) {
-  return nth(14n, fr);
+  return al_at(fr, 14n);
 }
 
 /** Frame accessor: total 16B-aligned frame bytes allocated below saved rbp. */
 function xaBeX64FrTotBytes(fr) {
-  return nth(15n, fr);
+  return al_at(fr, 15n);
 }
 
 /** Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val"). */
 function xaBeX64FrVrepM(fr) {
-  return nth(16n, fr);
+  return al_at(fr, 16n);
 }
 
 /** Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore. */
 function xaBeX64FrHasSimd(fr) {
-  return nth(17n, fr);
+  return al_at(fr, 17n);
 }
 
 /** Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params). */
 function xaBeX64FrLiveM(fr) {
-  return nth(18n, fr);
+  return al_at(fr, 18n);
 }
 
 /** Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled. */
 function xaBeX64FrProfFid(fr) {
-  return nth(19n, fr);
+  return al_at(fr, 19n);
 }
 
 /** Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled. */
 function xaBeX64FrProfOff(fr) {
-  return nth(20n, fr);
+  return al_at(fr, 20n);
 }
 
 /** Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers. */
 function xaBeX64FrAllocaBase(fr) {
-  return nth(21n, fr);
+  return al_at(fr, 21n);
 }
 
 /** Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base. */
 function xaBeX64FrAllocaMap(fr) {
-  return nth(22n, fr);
+  return al_at(fr, 22n);
 }
 
+/** Frame accessor: frame byte offset immediately after the optional profiler timestamp slot. */
 function xaBeX64FrPosAfterProf(fr) {
-  return nth(23n, fr);
+  return al_at(fr, 23n);
 }
 
+/** Frame accessor: total bytes occupied by GC header and slots above the raw frame area. */
 function xaBeX64FrTopUsed(fr) {
-  return nth(24n, fr);
+  return al_at(fr, 24n);
+}
+
+/** Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand. */
+function xaBeX64FrXlocMap(fr) {
+  return al_at(fr, 25n);
 }
 
 /** Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)). */
@@ -1114,6 +1120,68 @@ function xaBeX64ScanFnFrame(blks, i, n, mx, hc) {
   }
 }
 
+/** Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function. */
+function xaBeX64BuildXlocMap(vregs, i, n, locMap, rmap1, tmp0, tmp1, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const vr = al_vec_ref(vregs, i);
+    const vid = xaAirRaVregId(vr);
+    const loc = locMap.get(vid);
+    if ((loc === null)) {
+      return xaBeX64BuildXlocMap(vregs, al_wrap((i + 1n)), n, locMap, rmap1, tmp0, tmp1, acc);
+    } else {
+      const vname = xaAirRaVregName(vr);
+      const xloc = (stringp(loc) ? (() => {
+  const gid = xaBeX64GprId(loc);
+  if ((gid >= 0n)) {
+    return cons(sym("gpr"), gid);
+  } else {
+    const xid = xaBeX64XmmId(loc);
+    if ((xid >= 0n)) {
+      return cons(sym("xmm"), xid);
+    } else {
+      return null;
+    }
+  }
+})() : (pairp(loc) ? (() => {
+  const tag = head(loc);
+  if (al_eq(tag, sym("gc-slot"))) {
+    return cons(sym("mem"), al_wrap((-16n - al_wrap((8n * nth(1n, loc))))));
+  } else if (al_eq(tag, sym("raw-slot"))) {
+    const off = rmap1.get(nth(1n, loc));
+    if ((off === null)) {
+      return null;
+    } else {
+      return cons((al_equal(xaAirRaVregRep(vr), "simd") ? sym("mem-simd") : sym("mem")), off);
+    }
+  } else if (al_eq(tag, sym("simd-slot"))) {
+    const off = rmap1.get(nth(1n, loc));
+    if ((off === null)) {
+      return null;
+    } else {
+      return cons(sym("mem-simd"), off);
+    }
+  } else if (al_eq(tag, sym("scratch-slot"))) {
+    return cons(sym("mem"), tmp0);
+  } else if (al_eq(tag, sym("fp-tmp"))) {
+    return cons(sym("mem-16tmp"), tmp0);
+  } else if (al_eq(tag, sym("fp-tmp2"))) {
+    return cons(sym("mem-16tmp"), tmp1);
+  } else if (al_eq(tag, sym("simd-tmp"))) {
+    return cons(sym("mem-simd"), tmp0);
+  } else if (al_eq(tag, sym("simd-tmp2"))) {
+    return cons(sym("mem-simd"), tmp1);
+  } else {
+    return null;
+  }
+})() : null));
+      const nacc = ((xloc === null) ? acc : mapPut(acc, vname, xloc));
+      return xaBeX64BuildXlocMap(vregs, al_wrap((i + 1n)), n, locMap, rmap1, tmp0, tmp1, nacc);
+    }
+  }
+}
+
 /**
  * Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
  * GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
@@ -1184,7 +1252,8 @@ function xaBeX64BuildFrameOpts(airFn, mfn, raRes, vrepM, framelessMode) {
   const allocaBaseRbpOff = (al_truthy(hasAlloca) ? al_wrap((0n - allocaEndPos)) : 0n);
   const totalBelow = (al_truthy(framelessP) ? 0n : (al_truthy(hasAlloca) ? allocaEndPos : xaBeX64AlignUp(al_wrap((tmpBase + 64n)), 16n)));
   const rawSub = (al_truthy(framelessP) ? 0n : al_wrap((totalBelow - topUsed)));
-  return [sym("x64-frame"), effCounted, framelessP, effNgcRa, maxStage, nTot, stageStart, savedRoots, savedRawOffs, rmap1, tmp0Off, tmp1Off, tmp2Off, tmp3Off, rawSub, totalBelow, vrepM, hasSimd, liveM, profFid, profOff, allocaBaseRbpOff, allocaOffsMap, posAfterProf, topUsed];
+  const xlocMap = xaBeX64BuildXlocMap(vregs, 0n, nv, locMap, rmap1, tmp0Off, tmp1Off, new Map());
+  return [sym("x64-frame"), effCounted, framelessP, effNgcRa, maxStage, nTot, stageStart, savedRoots, savedRawOffs, rmap1, tmp0Off, tmp1Off, tmp2Off, tmp3Off, rawSub, totalBelow, vrepM, hasSimd, liveM, profFid, profOff, allocaBaseRbpOff, allocaOffsMap, posAfterProf, topUsed, xlocMap];
 }
 
 /** Build the default x86-64 frame descriptor using conservative frameless eligibility. */
@@ -1271,7 +1340,7 @@ function xaBeX64StageArgvOff(fr, argc) {
  * Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
  */
 function xaBeX64Emit(ins, st) {
-  return [cons(ins, nth(0n, st)), nth(1n, st), nth(2n, st)];
+  return cons(cons(ins, head(st)), tail(st));
 }
 
 /** Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator. */
@@ -1744,31 +1813,36 @@ function xaBeX64LoadConstReg(op, reg, boxIntP, dataMap, st) {
   }
 }
 
-/** Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand. */
+/** Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss. */
 function xaBeX64VregLoc(vname, locMap, vmap, fr) {
-  const vid = xaSbGetVal(vname, vmap);
-  if ((vid === null)) {
-    throw new Error(("Unknown AIR vreg: " + vname));
+  const xloc = (al_at(fr, 25n)).get(vname);
+  if ((!(xloc === null))) {
+    return xloc;
   } else {
-    const loc = xaSbGetVal(vid, locMap);
-    if ((loc === null)) {
-      throw new Error(("Unallocated AIR vreg: " + vname));
-    } else if (stringp(loc)) {
-      const gid = xaBeX64GprId(loc);
-      if ((gid >= 0n)) {
-        return cons(sym("gpr"), gid);
-      } else {
-        const xid = xaBeX64XmmId(loc);
-        if ((xid >= 0n)) {
-          return cons(sym("xmm"), xid);
-        } else {
-          throw new Error(("Unknown x64 register: " + loc));
-        }
-      }
+    const vid = xaSbGetVal(vname, vmap);
+    if ((vid === null)) {
+      throw new Error(("Unknown AIR vreg: " + vname));
     } else {
-      const rep = xaSbGetVal(vid, xaBeX64FrVrepM(fr));
-      const simdP = (al_bool((!(rep === null))) && al_equal(rep, "simd"));
-      return xaBeX64ResolveLocTyped(loc, simdP, fr);
+      const loc = xaSbGetVal(vid, locMap);
+      if ((loc === null)) {
+        throw new Error(("Unallocated AIR vreg: " + vname));
+      } else if (stringp(loc)) {
+        const gid = xaBeX64GprId(loc);
+        if ((gid >= 0n)) {
+          return cons(sym("gpr"), gid);
+        } else {
+          const xid = xaBeX64XmmId(loc);
+          if ((xid >= 0n)) {
+            return cons(sym("xmm"), xid);
+          } else {
+            throw new Error(("Unknown x64 register: " + loc));
+          }
+        }
+      } else {
+        const rep = xaSbGetVal(vid, xaBeX64FrVrepM(fr));
+        const simdP = (al_bool((!(rep === null))) && al_equal(rep, "simd"));
+        return xaBeX64ResolveLocTyped(loc, simdP, fr);
+      }
     }
   }
 }
@@ -2271,7 +2345,7 @@ function xaBeX64BuildMir(airFn, target) {
   const bmap = xaAirRaBridgeBlkMapLoop(blocks, 0n, nblks, new Map());
   const bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0n, nblks, vmap, null);
   const cloSelfVids = xaBeX64CollectCloSelfBlks(blocks, 0n, nblks, vmap, null);
-  const allCallerClobs = xaAppendFast(xaAirRaTgtScratch(target), xaAirRaTgtFp(target));
+  const allCallerClobs = xaAirRaTgtAllCaller(target);
   const abnEdgesM = (((nblks === 0n) || (!(al_truthy(xaAirRaBlocksHaveHandlerP(blocks, 0n, nblks))))) ? new Map() : xaAirRaBridgeCatchWl(xaAirRaQPush(0n, cons(null, null)), xaSbPut(0n, true, new Map()), blocks, bmap, xaSbPut(0n, null, new Map()), new Map()));
   const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, null, null, null);
   return [xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0n, bres), nth(1n, bres), nth(2n, bres), xaAirFnAttrs(airFn)), vmap, vrepM, bmap, cloSelfVids];
@@ -7796,8 +7870,8 @@ function xaBeX64CountOpsWl(wl, m) {
     const tag = xaAirVOpTag(op);
     if (al_eq(tag, sym("var"))) {
       const vn = xaAirVOpArg1(op);
-      const c = xaSbGetVal(vn, m);
-      return xaBeX64CountOpsWl(rest, xaSbPut(vn, ((c === null) ? 1n : al_wrap((c + 1n))), m));
+      const c = m.get(vn);
+      return xaBeX64CountOpsWl(rest, mapPut(m, vn, ((c === null) ? 1n : al_wrap((c + 1n)))));
     } else if (al_eq(tag, sym("blk-ref"))) {
       return xaBeX64CountOpsWl(xaRevPrepend(xaAirVOpArg2(op), rest), m);
     } else if (al_eq(tag, sym("sw-arm"))) {
@@ -9859,7 +9933,7 @@ function xaBeX64Selftest() {
   const m4bFlIr = ((m4bIrs === null) ? null : nth(1n, m4bIrs));
   const m4bSyIr = ((m4bIrs === null) ? null : nth(2n, m4bIrs));
   const m4bOk = (al_truthy(m4bSysOk) ? ((!(m4bMod === null)) ? ((!al_truthy(xaAirErrP(m4bRes))) ? (al_truthy(xaBeX64IrHasOpP(m4bAlIr, 18n)) ? (al_truthy(xaBeX64IrHasOpP(m4bAlIr, 14n)) ? (al_truthy(head(xaBeX64CheckIrOpts(m4bAlIr, null, 0n, true))) ? ((!(al_truthy(xaBeX64IrHasOpP(m4bFlIr, 18n)))) ? (al_truthy(head(xaBeX64CheckIrOpts(m4bFlIr, null, 0n, true))) ? (al_truthy(xaBeX64IrHasOpP(m4bSyIr, 53n)) ? head(xaBeX64CheckIrOpts(m4bSyIr, null, 0n, true)) : null) : null) : null) : null) : null) : null) : null) : null) : null);
-  const shFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, new Map(), -16n, -24n, -32n, -40n, 48n, 48n, new Map(), null, new Map(), null, 0n, 0n, new Map()];
+  const shFr = [sym("x64-frame"), null, null, 0n, 0n, 0n, 0n, null, null, new Map(), -16n, -24n, -32n, -40n, 48n, 48n, new Map(), null, new Map(), null, 0n, 0n, new Map(), 0n, 0n, new Map()];
   const shVm = xaSbPut("a", 0n, xaSbPut("b", 1n, new Map()));
   const shLm = xaSbPut(0n, "rcx", xaSbPut(1n, "rax", new Map()));
   const shIr = reverse(nth(0n, xaBeX64EmitShift(57n, 57n, "shl", "i64", cons(sym("gpr"), 0n), [sym("var"), "a"], [sym("var"), "b"], shLm, shVm, shFr, new Map(), [null, null, cmod0])));

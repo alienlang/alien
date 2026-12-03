@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 375 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -97,6 +97,15 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
 // Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
@@ -513,128 +522,134 @@ func xaBeX64XmmId(rname any) any {
 }
 
 // Frame descriptor:
-// (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
-//       stage-start saved-roots-regs saved-raw-offs raw-off-map
-//       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
-//       prof-fid prof-off alloca-base alloca-map
-//       [pos-after-prof top-used])
-//       prof-fid prof-off alloca-base alloca-map)
+// (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+//      stage-start saved-roots-regs saved-raw-offs raw-off-map
+//      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+//      prof-fid prof-off alloca-base alloca-map
+//      pos-after-prof top-used xloc-map)
 // Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 func xaBeX64FrCountedP(fr any) any {
-	return nth(1, fr)
+	return alAt(fr, 1)
 }
 
 // Frame accessor: whether the function omits push rbp / mov rbp, rsp completely.
 func xaBeX64FrFramelessP(fr any) any {
-	return nth(2, fr)
+	return alAt(fr, 2)
 }
 
 // Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots.
 func xaBeX64FrNGcRa(fr any) any {
-	return nth(3, fr)
+	return alAt(fr, 3)
 }
 
 // Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function.
 func xaBeX64FrMaxStage(fr any) any {
-	return nth(4, fr)
+	return alAt(fr, 4)
 }
 
 // Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots).
 func xaBeX64FrNTot(fr any) any {
-	return nth(5, fr)
+	return alAt(fr, 5)
 }
 
 // Frame accessor: starting GC-slot index of the reusable call/closure staging area.
 func xaBeX64FrStageStart(fr any) any {
-	return nth(6, fr)
+	return alAt(fr, 6)
 }
 
 // Frame accessor: ordered list of callee-saved root GPR names preserved across the call.
 func xaBeX64FrSavedRoots(fr any) any {
-	return nth(7, fr)
+	return alAt(fr, 7)
 }
 
 // Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames.
 func xaBeX64FrSavedRawOffs(fr any) any {
-	return nth(8, fr)
+	return alAt(fr, 8)
 }
 
 // Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement.
 func xaBeX64FrRawMap(fr any) any {
-	return nth(9, fr)
+	return alAt(fr, 9)
 }
 
 // Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0.
 func xaBeX64FrTmp0(fr any) any {
-	return nth(10, fr)
+	return alAt(fr, 10)
 }
 
 // Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1.
 func xaBeX64FrTmp1(fr any) any {
-	return nth(11, fr)
+	return alAt(fr, 11)
 }
 
 // Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2.
 func xaBeX64FrTmp2(fr any) any {
-	return nth(12, fr)
+	return alAt(fr, 12)
 }
 
 // Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3.
 func xaBeX64FrTmp3(fr any) any {
-	return nth(13, fr)
+	return alAt(fr, 13)
 }
 
 // Frame accessor: bytes to subtract from rsp below the pushed GC header+slots.
 func xaBeX64FrRawSub(fr any) any {
-	return nth(14, fr)
+	return alAt(fr, 14)
 }
 
 // Frame accessor: total 16B-aligned frame bytes allocated below saved rbp.
 func xaBeX64FrTotBytes(fr any) any {
-	return nth(15, fr)
+	return alAt(fr, 15)
 }
 
 // Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val").
 func xaBeX64FrVrepM(fr any) any {
-	return nth(16, fr)
+	return alAt(fr, 16)
 }
 
 // Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore.
 func xaBeX64FrHasSimd(fr any) any {
-	return nth(17, fr)
+	return alAt(fr, 17)
 }
 
 // Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params).
 func xaBeX64FrLiveM(fr any) any {
-	return nth(18, fr)
+	return alAt(fr, 18)
 }
 
 // Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled.
 func xaBeX64FrProfFid(fr any) any {
-	return nth(19, fr)
+	return alAt(fr, 19)
 }
 
 // Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled.
 func xaBeX64FrProfOff(fr any) any {
-	return nth(20, fr)
+	return alAt(fr, 20)
 }
 
 // Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers.
 func xaBeX64FrAllocaBase(fr any) any {
-	return nth(21, fr)
+	return alAt(fr, 21)
 }
 
 // Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base.
 func xaBeX64FrAllocaMap(fr any) any {
-	return nth(22, fr)
+	return alAt(fr, 22)
 }
 
+// Frame accessor: frame byte offset immediately after the optional profiler timestamp slot.
 func xaBeX64FrPosAfterProf(fr any) any {
-	return nth(23, fr)
+	return alAt(fr, 23)
 }
 
+// Frame accessor: total bytes occupied by GC header and slots above the raw frame area.
 func xaBeX64FrTopUsed(fr any) any {
-	return nth(24, fr)
+	return alAt(fr, 24)
+}
+
+// Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand.
+func xaBeX64FrXlocMap(fr any) any {
+	return alAt(fr, 25)
 }
 
 // Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
@@ -1096,6 +1111,72 @@ func xaBeX64ScanFnFrame(blks any, i any, n any, mx any, hc any) any {
 	}
 }
 
+// Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function.
+func xaBeX64BuildXlocMap(vregs any, i any, n any, locMap any, rmap1 any, tmp0 any, tmp1 any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		vr := alVecRef(vregs, i)
+		vid := xaAirRaVregId(vr)
+		loc := alGet(locMap, vid)
+		if (loc == nil) {
+			return xaBeX64BuildXlocMap(vregs, alWrap((i + 1)), n, locMap, rmap1, tmp0, tmp1, acc)
+		} else {
+			vname := xaAirRaVregName(vr)
+			xloc := func() any {
+	if stringp(loc) {
+		gid := xaBeX64GprId(loc)
+		if (gid >= 0) {
+			return alCons(alSym("gpr"), gid)
+		} else {
+			xid := xaBeX64XmmId(loc)
+			if (xid >= 0) {
+				return alCons(alSym("xmm"), xid)
+			} else {
+				return nil
+			}
+		}
+	} else if pairp(loc) {
+		tag := alHead(loc)
+		if alEq(tag, alSym("gc-slot")) {
+			return alCons(alSym("mem"), alWrap((-16 - alWrap((8 * nth(1, loc))))))
+		} else if alEq(tag, alSym("raw-slot")) {
+			off := alGet(rmap1, nth(1, loc))
+			if (off == nil) {
+				return nil
+			} else {
+				return alCons(func() any { if alEqual(xaAirRaVregRep(vr), "simd") { return alSym("mem-simd") }; return alSym("mem") }(), off)
+			}
+		} else if alEq(tag, alSym("simd-slot")) {
+			off := alGet(rmap1, nth(1, loc))
+			if (off == nil) {
+				return nil
+			} else {
+				return alCons(alSym("mem-simd"), off)
+			}
+		} else if alEq(tag, alSym("scratch-slot")) {
+			return alCons(alSym("mem"), tmp0)
+		} else if alEq(tag, alSym("fp-tmp")) {
+			return alCons(alSym("mem-16tmp"), tmp0)
+		} else if alEq(tag, alSym("fp-tmp2")) {
+			return alCons(alSym("mem-16tmp"), tmp1)
+		} else if alEq(tag, alSym("simd-tmp")) {
+			return alCons(alSym("mem-simd"), tmp0)
+		} else if alEq(tag, alSym("simd-tmp2")) {
+			return alCons(alSym("mem-simd"), tmp1)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}()
+			nacc := func() any { if (xloc == nil) { return acc }; return alPut(acc, vname, xloc) }()
+			return xaBeX64BuildXlocMap(vregs, alWrap((i + 1)), n, locMap, rmap1, tmp0, tmp1, nacc)
+		}
+	}
+}
+
 // Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
 // GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
 func xaBeX64BuildFrameOpts(airFn any, mfn any, raRes any, vrepM any, framelessMode any) any {
@@ -1184,7 +1265,8 @@ func xaBeX64BuildFrameOpts(airFn any, mfn any, raRes any, vrepM any, framelessMo
 	}
 }()
 	rawSub := func() any { if alTruthy(framelessP) { return 0 }; return alWrap((totalBelow - topUsed)) }()
-	return []any{alSym("x64-frame"), effCounted, framelessP, effNgcRa, maxStage, nTot, stageStart, savedRoots, savedRawOffs, rmap1, tmp0Off, tmp1Off, tmp2Off, tmp3Off, rawSub, totalBelow, vrepM, hasSimd, liveM, profFid, profOff, allocaBaseRbpOff, allocaOffsMap, posAfterProf, topUsed}
+	xlocMap := xaBeX64BuildXlocMap(vregs, 0, nv, locMap, rmap1, tmp0Off, tmp1Off, map[any]any{})
+	return []any{alSym("x64-frame"), effCounted, framelessP, effNgcRa, maxStage, nTot, stageStart, savedRoots, savedRawOffs, rmap1, tmp0Off, tmp1Off, tmp2Off, tmp3Off, rawSub, totalBelow, vrepM, hasSimd, liveM, profFid, profOff, allocaBaseRbpOff, allocaOffsMap, posAfterProf, topUsed, xlocMap}
 }
 
 // Build the default x86-64 frame descriptor using conservative frameless eligibility.
@@ -1267,7 +1349,7 @@ func xaBeX64StageArgvOff(fr any, argc any) any {
 // (list acc cold-acc cmod)
 // Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 func xaBeX64Emit(ins any, st any) any {
-	return []any{alCons(ins, nth(0, st)), nth(1, st), nth(2, st)}
+	return alCons(alCons(ins, alHead(st)), alTail(st))
 }
 
 // Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
@@ -1758,31 +1840,36 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 	}
 }
 
-// Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand.
+// Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss.
 func xaBeX64VregLoc(vname any, locMap any, vmap any, fr any) any {
-	vid := xaSbGetVal(vname, vmap)
-	if (vid == nil) {
-		panic(alCat("Unknown AIR vreg: ", vname))
+	xloc := alGet(alAt(fr, 25), vname)
+	if (!(xloc == nil)) {
+		return xloc
 	} else {
-		loc := xaSbGetVal(vid, locMap)
-		if (loc == nil) {
-			panic(alCat("Unallocated AIR vreg: ", vname))
-		} else if stringp(loc) {
-			gid := xaBeX64GprId(loc)
-			if (gid >= 0) {
-				return alCons(alSym("gpr"), gid)
-			} else {
-				xid := xaBeX64XmmId(loc)
-				if (xid >= 0) {
-					return alCons(alSym("xmm"), xid)
-				} else {
-					panic(alCat("Unknown x64 register: ", loc))
-				}
-			}
+		vid := xaSbGetVal(vname, vmap)
+		if (vid == nil) {
+			panic(alCat("Unknown AIR vreg: ", vname))
 		} else {
-			rep := xaSbGetVal(vid, xaBeX64FrVrepM(fr))
-			simdP := ((!(rep == nil)) && alEqual(rep, "simd"))
-			return xaBeX64ResolveLocTyped(loc, simdP, fr)
+			loc := xaSbGetVal(vid, locMap)
+			if (loc == nil) {
+				panic(alCat("Unallocated AIR vreg: ", vname))
+			} else if stringp(loc) {
+				gid := xaBeX64GprId(loc)
+				if (gid >= 0) {
+					return alCons(alSym("gpr"), gid)
+				} else {
+					xid := xaBeX64XmmId(loc)
+					if (xid >= 0) {
+						return alCons(alSym("xmm"), xid)
+					} else {
+						panic(alCat("Unknown x64 register: ", loc))
+					}
+				}
+			} else {
+				rep := xaSbGetVal(vid, xaBeX64FrVrepM(fr))
+				simdP := ((!(rep == nil)) && alEqual(rep, "simd"))
+				return xaBeX64ResolveLocTyped(loc, simdP, fr)
+			}
 		}
 	}
 }
@@ -2358,7 +2445,7 @@ func xaBeX64BuildMir(airFn any, target any) any {
 	bmap := xaAirRaBridgeBlkMapLoop(blocks, 0, nblks, map[any]any{})
 	bpvids := xaAirRaBridgeBlkParamVidsLoop(blocks, 0, nblks, vmap, nil)
 	cloSelfVids := xaBeX64CollectCloSelfBlks(blocks, 0, nblks, vmap, nil)
-	allCallerClobs := xaAppendFast(xaAirRaTgtScratch(target), xaAirRaTgtFp(target))
+	allCallerClobs := xaAirRaTgtAllCaller(target)
 	abnEdgesM := func() any { if ((nblks == 0) || (!(alTruthy(xaAirRaBlocksHaveHandlerP(blocks, 0, nblks))))) { return map[any]any{} }; return xaAirRaBridgeCatchWl(xaAirRaQPush(0, alCons(nil, nil)), xaSbPut(0, true, map[any]any{}), blocks, bmap, xaSbPut(0, nil, map[any]any{}), map[any]any{}) }()
 	bres := xaBeX64MirBlocksLoop(blocks, 0, nblks, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, cloSelfVids, nil, nil, nil)
 	return []any{xaAirRaMkMfn(xaAirFnName(airFn), vregs, nth(0, bres), nth(1, bres), nth(2, bres), xaAirFnAttrs(airFn)), vmap, vrepM, bmap, cloSelfVids}
@@ -8323,8 +8410,8 @@ func xaBeX64CountOpsWl(wl any, m any) any {
 		tag := xaAirVOpTag(op)
 		if alEq(tag, alSym("var")) {
 			vn := xaAirVOpArg1(op)
-			c := xaSbGetVal(vn, m)
-			return xaBeX64CountOpsWl(rest, xaSbPut(vn, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }(), m))
+			c := alGet(m, vn)
+			return xaBeX64CountOpsWl(rest, alPut(m, vn, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }()))
 		} else if alEq(tag, alSym("blk-ref")) {
 			return xaBeX64CountOpsWl(xaRevPrepend(xaAirVOpArg2(op), rest), m)
 		} else if alEq(tag, alSym("sw-arm")) {
@@ -10348,7 +10435,7 @@ func xaBeX64Selftest() any {
 	m4bFlIr := func() any { if (m4bIrs == nil) { return nil }; return nth(1, m4bIrs) }()
 	m4bSyIr := func() any { if (m4bIrs == nil) { return nil }; return nth(2, m4bIrs) }()
 	m4bOk := alAnd(m4bSysOk, func() any { return alAnd((!(m4bMod == nil)), func() any { return alAnd((!alTruthy(xaAirErrP(m4bRes))), func() any { return alAnd(xaBeX64IrHasOpP(m4bAlIr, 18), func() any { return alAnd(xaBeX64IrHasOpP(m4bAlIr, 14), func() any { return alAnd(alHead(xaBeX64CheckIrOpts(m4bAlIr, nil, 0, true)), func() any { return alAnd((!(alTruthy(xaBeX64IrHasOpP(m4bFlIr, 18)))), func() any { return alAnd(alHead(xaBeX64CheckIrOpts(m4bFlIr, nil, 0, true)), func() any { return alAnd(xaBeX64IrHasOpP(m4bSyIr, 53), func() any { return alHead(xaBeX64CheckIrOpts(m4bSyIr, nil, 0, true)) }) }) }) }) }) }) }) }) })
-	shFr := []any{alSym("x64-frame"), nil, nil, 0, 0, 0, 0, nil, nil, map[any]any{}, -16, -24, -32, -40, 48, 48, map[any]any{}, nil, map[any]any{}, nil, 0, 0, map[any]any{}}
+	shFr := []any{alSym("x64-frame"), nil, nil, 0, 0, 0, 0, nil, nil, map[any]any{}, -16, -24, -32, -40, 48, 48, map[any]any{}, nil, map[any]any{}, nil, 0, 0, map[any]any{}, 0, 0, map[any]any{}}
 	shVm := xaSbPut("a", 0, xaSbPut("b", 1, map[any]any{}))
 	shLm := xaSbPut(0, "rcx", xaSbPut(1, "rax", map[any]any{}))
 	shIr := reverse(nth(0, xaBeX64EmitShift(57, 57, "shl", "i64", alCons(alSym("gpr"), 0), []any{alSym("var"), "a"}, []any{alSym("var"), "b"}, shLm, shVm, shFr, map[any]any{}, []any{nil, nil, cmod0})))

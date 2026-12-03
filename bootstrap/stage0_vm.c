@@ -8801,6 +8801,61 @@ static uint8_t *unpack_elf_packed(VM *vm, Val packed, size_t *out_len) {
                     buf[pos++] = (uint8_t)((u >> (b * 8u)) & 0xFFu);
                 }
             }
+        } else if (is_obj_kind(ch, OBJ_VEC)) {
+            ObjVec *ov = (ObjVec *)as_obj(ch);
+            if (ov->len != 2 || !is_obj_kind(ov->elems[0], OBJ_I64VEC) ||
+                !is_obj_kind(ov->elems[1], OBJ_I64VEC)) {
+                free(buf);
+                vm_errorf(vm, "Packed ELF invalid vector chunk");
+            }
+            ObjI64Vec *pv = (ObjI64Vec *)as_obj(ov->elems[0]);
+            ObjI64Vec *rv = (ObjI64Vec *)as_obj(ov->elems[1]);
+            if ((rv->len & 1u) != 0 || pv->len > 67108864u || rv->len > 67108864u) {
+                free(buf);
+                vm_errorf(vm, "Packed ELF invalid i64-vec chunk length");
+            }
+            size_t ri = 0;
+            for (size_t pi = 0; pi < pv->len; pi++) {
+                int64_t iv;
+                Val ev = pv->elems[pi];
+                if (ri < rv->len) {
+                    int64_t ridx;
+                    if (!val_to_i64_exact(rv->elems[ri], &ridx)) {
+                        free(buf);
+                        vm_errorf(vm, "Packed ELF reloc index out of range");
+                    }
+                    if (ridx == (int64_t)pi) {
+                        ev = rv->elems[ri + 1];
+                        ri += 2;
+                    }
+                }
+                if (!val_to_i64_exact(ev, &iv)) {
+                    free(buf);
+                    vm_errorf(vm, "Packed ELF vector integer out of int64 range");
+                }
+                if (iv < 0) {
+                    uint64_t z = (uint64_t)(-(iv + 1)) + 1ULL;
+                    if (z > tot_b - pos) {
+                        free(buf);
+                        vm_errorf(vm, "Packed ELF zero run overflows declared size");
+                    }
+                    pos += (size_t)z;
+                } else {
+                    uint64_t u = (uint64_t)iv;
+                    uint64_t cnt = u >> 56;
+                    if (cnt > 7 || cnt > tot_b - pos) {
+                        free(buf);
+                        vm_errorf(vm, "Packed ELF invalid vector packed-byte count %" PRIu64, cnt);
+                    }
+                    for (uint64_t b = 0; b < cnt; b++) {
+                        buf[pos++] = (uint8_t)((u >> (b * 8u)) & 0xFFu);
+                    }
+                }
+            }
+            if (ri != rv->len) {
+                free(buf);
+                vm_errorf(vm, "Packed ELF unconsumed chunk relocations");
+            }
         } else {
             free(buf);
             vm_errorf(vm, "Packed ELF unexpected chunk type");

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 785 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 788 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3544,45 +3544,74 @@ pub fn xa_env_add_bnd_sibs(bnds: Val, env: Val, fix: Val) -> Val {
     }
 }
 
+/// Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once.
+pub fn xa_pick_free_scratch_pair(cands: Val, env: Val, first_free: Val) -> Val {
+    if cands.is_none() {
+        cons(first_free, None)
+    } else {
+        let r = head(cands);
+        if (xa_env_uses_reg_p(env, r)).is_none() {
+            let ff = (if first_free.is_none() { r } else { first_free });
+            if (!(r == 8)) {
+                cons(ff, r)
+            } else {
+                xa_pick_free_scratch_pair(tail(cands), env, ff)
+            }
+        } else {
+            xa_pick_free_scratch_pair(tail(cands), env, first_free)
+        }
+    }
+}
+
+/// Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+pub fn xa_cg_let_scratch_res(vname: Val, isfix: Val, sreg: Val, acc: Val, rembnds: Val, body: Val, outerctx: Val, tailo2: Val, mod_: Val) -> Val {
+    let boxed = xa_fnctx_xfcboxed(outerctx);
+    if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_acc_any_boxed_p(acc, boxed)) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        None
+    } else {
+        let wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(rembnds, None), outerctx, None);
+        let p1 = xa_env_add_acc_sibs(reverse(acc), xa_fnctx_xfcenv(outerctx), xa_fnctx_xfcfix(outerctx));
+        let nenv1 = cons(cons(vname, vec![0, sreg, 0]), head(p1));
+        let nfix1 = cons(cons(vname, isfix), tail(p1));
+        let p2 = xa_env_add_bnd_sibs(rembnds, nenv1, nfix1);
+        let chkctx = xa_ctx_with_fix(xa_ctx_with_env(outerctx, head(p2)), tail(p2));
+        let wl2 = xa_o2_cf2_push_seq(body, chkctx, tailo2, wl1);
+        let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(outerctx).len() > 0)) { xa_fnctx_xfcfn(outerctx) } else { "" });
+        xa_o2_cf_ext_loop(wl2, selffn, true, mod_, sym("safe"))
+    }
+}
+
 /// Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body.
 pub fn xa_cg_let_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, acc: Val, rembnds: Val, body: Val, outerctx: Val, tailo2: Val, mod_: Val) -> Val {
     if sreg.is_none() {
         None
     } else {
-        let boxed = xa_fnctx_xfcboxed(outerctx);
-        if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_acc_any_boxed_p(acc, boxed)) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        let res = xa_cg_let_scratch_res(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
             None
         } else {
-            let wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(rembnds, None), outerctx, None);
-            let p1 = xa_env_add_acc_sibs(reverse(acc), xa_fnctx_xfcenv(outerctx), xa_fnctx_xfcfix(outerctx));
-            let nenv1 = cons(cons(vname, vec![0, sreg, 0]), head(p1));
-            let nfix1 = cons(cons(vname, isfix), tail(p1));
-            let p2 = xa_env_add_bnd_sibs(rembnds, nenv1, nfix1);
-            let chkctx = xa_ctx_with_fix(xa_ctx_with_env(outerctx, head(p2)), tail(p2));
-            let wl2 = xa_o2_cf2_push_seq(body, chkctx, tailo2, wl1);
-            let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(outerctx).len() > 0)) { xa_fnctx_xfcfn(outerctx) } else { "" });
-            let res = xa_o2_cf_ext_loop(wl2, selffn, true, mod_, sym("safe"));
-            if res.is_none() {
-                None
-            } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
-                None
-            } else {
-                true
-            }
+            true
         }
     }
 }
 
 /// Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope.
 pub fn xa_cg_let_pick_scratch(cands: Val, vname: Val, isfix: Val, acc: Val, rembnds: Val, body: Val, outerctx: Val, tailo2: Val, mod_: Val) -> Val {
-    if cands.is_none() {
+    let fp = xa_pick_free_scratch_pair(cands, xa_fnctx_xfcenv(outerctx), None);
+    let ff = head(fp);
+    let fn8 = tail(fp);
+    if ff.is_none() {
         None
     } else {
-        let r = head(cands);
-        if ((xa_env_uses_reg_p(xa_fnctx_xfcenv(outerctx), r)).is_none() && al_truthy(xa_cg_let_scratch_ok_p(vname, isfix, r, acc, rembnds, body, outerctx, tailo2, mod_))) {
-            r
+        let res = xa_cg_let_scratch_res(vname, isfix, ff, acc, rembnds, body, outerctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if (res == sym("dyn-cca")) {
+            fn8
         } else {
-            xa_cg_let_pick_scratch(tail(cands), vname, isfix, acc, rembnds, body, outerctx, tailo2, mod_)
+            ff
         }
     }
 }
@@ -3759,42 +3788,52 @@ pub fn xa_cg_let(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     cons(ctx3, tail(rb))
 }
 
+/// Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+pub fn xa_cg_letstar_scratch_res(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
+    let boxed = xa_fnctx_xfcboxed(ctx);
+    if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        None
+    } else {
+        let nenv = cons(cons(vname, vec![0, sreg, 0]), xa_fnctx_xfcenv(ctx));
+        let nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
+        let chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix);
+        let wexpr = vec![sym("let*"), rembnds, cons(sym("progn"), body)];
+        let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(ctx).len() > 0)) { xa_fnctx_xfcfn(ctx) } else { "" });
+        xa_o2_cf_ext_loop(vec![vec![wexpr, chkctx, tailo2]], selffn, true, mod_, sym("safe"))
+    }
+}
+
 /// Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
 pub fn xa_cg_letstar_scratch_ok_p(vname: Val, isfix: Val, sreg: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
     if sreg.is_none() {
         None
     } else {
-        let boxed = xa_fnctx_xfcboxed(ctx);
-        if ((!(xa_avl_get(vname, boxed)).is_none()) || al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))) {
+        let res = xa_cg_letstar_scratch_res(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
             None
         } else {
-            let nenv = cons(cons(vname, vec![0, sreg, 0]), xa_fnctx_xfcenv(ctx));
-            let nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx));
-            let chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix);
-            let wexpr = vec![sym("let*"), rembnds, cons(sym("progn"), body)];
-            let selffn = (if (al_truthy(tailo2) && (xa_fnctx_xfcbodylbl(ctx).len() > 0)) { xa_fnctx_xfcfn(ctx) } else { "" });
-            let res = xa_o2_cf_ext_loop(vec![vec![wexpr, chkctx, tailo2]], selffn, true, mod_, sym("safe"));
-            if res.is_none() {
-                None
-            } else if ((sreg == 8) && (res == sym("dyn-cca"))) {
-                None
-            } else {
-                true
-            }
+            true
         }
     }
 }
 
 /// Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
 pub fn xa_cg_letstar_pick_scratch(cands: Val, vname: Val, isfix: Val, rembnds: Val, body: Val, ctx: Val, tailo2: Val, mod_: Val) -> Val {
-    if cands.is_none() {
+    let fp = xa_pick_free_scratch_pair(cands, xa_fnctx_xfcenv(ctx), None);
+    let ff = head(fp);
+    let fn8 = tail(fp);
+    if ff.is_none() {
         None
     } else {
-        let r = head(cands);
-        if ((xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), r)).is_none() && al_truthy(xa_cg_letstar_scratch_ok_p(vname, isfix, r, rembnds, body, ctx, tailo2, mod_))) {
-            r
+        let res = xa_cg_letstar_scratch_res(vname, isfix, ff, rembnds, body, ctx, tailo2, mod_);
+        if res.is_none() {
+            None
+        } else if (res == sym("dyn-cca")) {
+            fn8
         } else {
-            xa_cg_letstar_pick_scratch(tail(cands), vname, isfix, rembnds, body, ctx, tailo2, mod_)
+            ff
         }
     }
 }

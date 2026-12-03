@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 282 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -802,15 +802,43 @@ function xaAirOptAllDstsUnusedP(dsts, usesM) {
   }
 }
 
-/** Increments use counts in the live use-count map for each SSA variable referenced by an op. */
+/** Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list. */
+function xaAirOptCountUsesOps(wl, usesM) {
+  if ((wl === null)) {
+    return usesM;
+  } else {
+    const op = head(wl);
+    const rem = tail(wl);
+    const tag = xaAirVOpTag(op);
+    if (al_eq(tag, sym("var"))) {
+      const v = xaAirVOpArg1(op);
+      const c0 = usesM.get(v);
+      const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
+      return xaAirOptCountUsesOps(rem, mapPut(usesM, v, c));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirOptCountUsesOps(xaRevPrepend(xaAirVOpArg2(op), rem), usesM);
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      const bref = xaAirVOpArg2(op);
+      if (al_eq(xaAirVOpTag(bref), sym("blk-ref"))) {
+        return xaAirOptCountUsesOps(xaRevPrepend(xaAirVOpArg2(bref), rem), usesM);
+      } else {
+        return xaAirOptCountUsesOps(rem, usesM);
+      }
+    } else {
+      return xaAirOptCountUsesOps(rem, usesM);
+    }
+  }
+}
+
+/** Increments SSA variable use counts in a map for every variable in `vars`. */
 function xaAirOptIncVarsUses(vars, usesM) {
   if ((vars === null)) {
     return usesM;
   } else {
     const v = head(vars);
-    const c0 = xaSbGetVal(v, usesM);
+    const c0 = usesM.get(v);
     const c = ((c0 === null) ? 1n : al_wrap((c0 + 1n)));
-    return xaAirOptIncVarsUses(tail(vars), xaSbPut(v, c, usesM));
+    return xaAirOptIncVarsUses(tail(vars), mapPut(usesM, v, c));
   }
 }
 
@@ -823,22 +851,21 @@ function xaAirOptDecVarsUses(vars, usesM) {
     return usesM;
   } else {
     const v = head(vars);
-    const c = xaSbGetVal(v, usesM);
+    const c = usesM.get(v);
     if ((c === null)) {
       return xaAirOptDecVarsUses(tail(vars), usesM);
     } else {
-      return xaAirOptDecVarsUses(tail(vars), ((c <= 1n) ? mapDel(usesM, v) : xaSbPut(v, al_wrap((c - 1n)), usesM)));
+      return xaAirOptDecVarsUses(tail(vars), ((c <= 1n) ? mapDel(usesM, v) : mapPut(usesM, v, al_wrap((c - 1n)))));
     }
   }
 }
 
-/** Accumulates SSA variable use counts across all instructions in a basic block. */
+/** Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation. */
 function xaAirOptCountUsesInsts(insts, i, n, usesM) {
   if ((i >= n)) {
     return usesM;
   } else {
-    const vars = xaAirVInstVars(al_vec_ref(insts, i));
-    return xaAirOptCountUsesInsts(insts, al_wrap((i + 1n)), n, xaAirOptIncVarsUses(vars, usesM));
+    return xaAirOptCountUsesInsts(insts, al_wrap((i + 1n)), n, xaAirOptCountUsesOps(xaAirInstArgs(al_vec_ref(insts, i)), usesM));
   }
 }
 
@@ -851,7 +878,7 @@ function xaAirOptCountUsesBlks(blocks, b, nb, usesM) {
     const insts = xaAirBlkInsts(blk);
     const u1 = xaAirOptCountUsesInsts(insts, 0n, al_len(insts), usesM);
     const term = xaAirBlkTerm(blk);
-    const u2 = ((term === null) ? u1 : xaAirOptIncVarsUses(xaAirVTermVars(term), u1));
+    const u2 = ((term === null) ? u1 : xaAirOptCountUsesOps(xaAirTermArgs(term), u1));
     return xaAirOptCountUsesBlks(blocks, al_wrap((b + 1n)), nb, u2);
   }
 }
@@ -859,7 +886,7 @@ function xaAirOptCountUsesBlks(blocks, b, nb, usesM) {
 /** Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts. */
 function xaAirOptDceFilterRev(insts, i, usesM, acc, changed) {
   if ((i < 0n)) {
-    return [xaAirListToVec(acc), usesM, changed];
+    return [(al_truthy(changed) ? xaAirListToVec(acc) : insts), usesM, changed];
   } else {
     const ins = al_vec_ref(insts, i);
     if (al_truthy(xaAirOptDceDroppableP(ins, usesM))) {

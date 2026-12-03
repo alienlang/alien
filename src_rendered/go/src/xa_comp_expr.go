@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 785 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 788 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3660,45 +3660,74 @@ func xaEnvAddBndSibs(bnds any, env any, fix any) any {
 	}
 }
 
+// Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once.
+func xaPickFreeScratchPair(cands any, env any, firstFree any) any {
+	if (cands == nil) {
+		return alCons(firstFree, nil)
+	} else {
+		r := alHead(cands)
+		if (xaEnvUsesRegP(env, r) == nil) {
+			ff := func() any { if (firstFree == nil) { return r }; return firstFree }()
+			if (!(alEqual(r, 8))) {
+				return alCons(ff, r)
+			} else {
+				return xaPickFreeScratchPair(alTail(cands), env, ff)
+			}
+		} else {
+			return xaPickFreeScratchPair(alTail(cands), env, firstFree)
+		}
+	}
+}
+
+// Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+func xaCgLetScratchRes(vname any, isfix any, sreg any, acc any, rembnds any, body any, outerctx any, tailo2 any, mod any) any {
+	boxed := xaFnctxXfcboxed(outerctx)
+	if ((!(xaAvlGet(vname, boxed) == nil)) || alTruthy(xaAccAnyBoxedP(acc, boxed)) || alTruthy(xaBndsAnyBoxedP(rembnds, boxed))) {
+		return nil
+	} else {
+		wl1 := xaO2Cf2PushNontail(xaBndsRhss(rembnds, nil), outerctx, nil)
+		p1 := xaEnvAddAccSibs(reverse(acc), xaFnctxXfcenv(outerctx), xaFnctxXfcfix(outerctx))
+		nenv1 := alCons(alCons(vname, []any{0, sreg, 0}), alHead(p1))
+		nfix1 := alCons(alCons(vname, isfix), alTail(p1))
+		p2 := xaEnvAddBndSibs(rembnds, nenv1, nfix1)
+		chkctx := xaCtxWithFix(xaCtxWithEnv(outerctx, alHead(p2)), alTail(p2))
+		wl2 := xaO2Cf2PushSeq(body, chkctx, tailo2, wl1)
+		selffn := func() any { if (alTruthy(tailo2) && (alLen(xaFnctxXfcbodylbl(outerctx)) > 0)) { return xaFnctxXfcfn(outerctx) }; return "" }()
+		return xaO2CfExtLoop(wl2, selffn, true, mod, alSym("safe"))
+	}
+}
+
 // Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body.
 func xaCgLetScratchOkP(vname any, isfix any, sreg any, acc any, rembnds any, body any, outerctx any, tailo2 any, mod any) any {
 	if (sreg == nil) {
 		return nil
 	} else {
-		boxed := xaFnctxXfcboxed(outerctx)
-		if ((!(xaAvlGet(vname, boxed) == nil)) || alTruthy(xaAccAnyBoxedP(acc, boxed)) || alTruthy(xaBndsAnyBoxedP(rembnds, boxed))) {
+		res := xaCgLetScratchRes(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod)
+		if (res == nil) {
+			return nil
+		} else if (alEqual(sreg, 8) && alEqual(res, alSym("dyn-cca"))) {
 			return nil
 		} else {
-			wl1 := xaO2Cf2PushNontail(xaBndsRhss(rembnds, nil), outerctx, nil)
-			p1 := xaEnvAddAccSibs(reverse(acc), xaFnctxXfcenv(outerctx), xaFnctxXfcfix(outerctx))
-			nenv1 := alCons(alCons(vname, []any{0, sreg, 0}), alHead(p1))
-			nfix1 := alCons(alCons(vname, isfix), alTail(p1))
-			p2 := xaEnvAddBndSibs(rembnds, nenv1, nfix1)
-			chkctx := xaCtxWithFix(xaCtxWithEnv(outerctx, alHead(p2)), alTail(p2))
-			wl2 := xaO2Cf2PushSeq(body, chkctx, tailo2, wl1)
-			selffn := func() any { if (alTruthy(tailo2) && (alLen(xaFnctxXfcbodylbl(outerctx)) > 0)) { return xaFnctxXfcfn(outerctx) }; return "" }()
-			res := xaO2CfExtLoop(wl2, selffn, true, mod, alSym("safe"))
-			if (res == nil) {
-				return nil
-			} else if (alEqual(sreg, 8) && alEqual(res, alSym("dyn-cca"))) {
-				return nil
-			} else {
-				return true
-			}
+			return true
 		}
 	}
 }
 
 // Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope.
 func xaCgLetPickScratch(cands any, vname any, isfix any, acc any, rembnds any, body any, outerctx any, tailo2 any, mod any) any {
-	if (cands == nil) {
+	fp := xaPickFreeScratchPair(cands, xaFnctxXfcenv(outerctx), nil)
+	ff := alHead(fp)
+	fn8 := alTail(fp)
+	if (ff == nil) {
 		return nil
 	} else {
-		r := alHead(cands)
-		if ((xaEnvUsesRegP(xaFnctxXfcenv(outerctx), r) == nil) && alTruthy(xaCgLetScratchOkP(vname, isfix, r, acc, rembnds, body, outerctx, tailo2, mod))) {
-			return r
+		res := xaCgLetScratchRes(vname, isfix, ff, acc, rembnds, body, outerctx, tailo2, mod)
+		if (res == nil) {
+			return nil
+		} else if alEqual(res, alSym("dyn-cca")) {
+			return fn8
 		} else {
-			return xaCgLetPickScratch(alTail(cands), vname, isfix, acc, rembnds, body, outerctx, tailo2, mod)
+			return ff
 		}
 	}
 }
@@ -3883,42 +3912,52 @@ func xaCgLet(args any, intail any, ctx any, mod any) any {
 	return alCons(ctx3, alTail(rb))
 }
 
+// Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+func xaCgLetstarScratchRes(vname any, isfix any, sreg any, rembnds any, body any, ctx any, tailo2 any, mod any) any {
+	boxed := xaFnctxXfcboxed(ctx)
+	if ((!(xaAvlGet(vname, boxed) == nil)) || alTruthy(xaBndsAnyBoxedP(rembnds, boxed))) {
+		return nil
+	} else {
+		nenv := alCons(alCons(vname, []any{0, sreg, 0}), xaFnctxXfcenv(ctx))
+		nfix := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx))
+		chkctx := xaCtxWithFix(xaCtxWithEnv(ctx, nenv), nfix)
+		wexpr := []any{alSym("let*"), rembnds, alCons(alSym("progn"), body)}
+		selffn := func() any { if (alTruthy(tailo2) && (alLen(xaFnctxXfcbodylbl(ctx)) > 0)) { return xaFnctxXfcfn(ctx) }; return "" }()
+		return xaO2CfExtLoop([]any{[]any{wexpr, chkctx, tailo2}}, selffn, true, mod, alSym("safe"))
+	}
+}
+
 // Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
 func xaCgLetstarScratchOkP(vname any, isfix any, sreg any, rembnds any, body any, ctx any, tailo2 any, mod any) any {
 	if (sreg == nil) {
 		return nil
 	} else {
-		boxed := xaFnctxXfcboxed(ctx)
-		if ((!(xaAvlGet(vname, boxed) == nil)) || alTruthy(xaBndsAnyBoxedP(rembnds, boxed))) {
+		res := xaCgLetstarScratchRes(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod)
+		if (res == nil) {
+			return nil
+		} else if (alEqual(sreg, 8) && alEqual(res, alSym("dyn-cca"))) {
 			return nil
 		} else {
-			nenv := alCons(alCons(vname, []any{0, sreg, 0}), xaFnctxXfcenv(ctx))
-			nfix := alCons(alCons(vname, isfix), xaFnctxXfcfix(ctx))
-			chkctx := xaCtxWithFix(xaCtxWithEnv(ctx, nenv), nfix)
-			wexpr := []any{alSym("let*"), rembnds, alCons(alSym("progn"), body)}
-			selffn := func() any { if (alTruthy(tailo2) && (alLen(xaFnctxXfcbodylbl(ctx)) > 0)) { return xaFnctxXfcfn(ctx) }; return "" }()
-			res := xaO2CfExtLoop([]any{[]any{wexpr, chkctx, tailo2}}, selffn, true, mod, alSym("safe"))
-			if (res == nil) {
-				return nil
-			} else if (alEqual(sreg, 8) && alEqual(res, alSym("dyn-cca"))) {
-				return nil
-			} else {
-				return true
-			}
+			return true
 		}
 	}
 }
 
 // Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
 func xaCgLetstarPickScratch(cands any, vname any, isfix any, rembnds any, body any, ctx any, tailo2 any, mod any) any {
-	if (cands == nil) {
+	fp := xaPickFreeScratchPair(cands, xaFnctxXfcenv(ctx), nil)
+	ff := alHead(fp)
+	fn8 := alTail(fp)
+	if (ff == nil) {
 		return nil
 	} else {
-		r := alHead(cands)
-		if ((xaEnvUsesRegP(xaFnctxXfcenv(ctx), r) == nil) && alTruthy(xaCgLetstarScratchOkP(vname, isfix, r, rembnds, body, ctx, tailo2, mod))) {
-			return r
+		res := xaCgLetstarScratchRes(vname, isfix, ff, rembnds, body, ctx, tailo2, mod)
+		if (res == nil) {
+			return nil
+		} else if alEqual(res, alSym("dyn-cca")) {
+			return fn8
 		} else {
-			return xaCgLetstarPickScratch(alTail(cands), vname, isfix, rembnds, body, ctx, tailo2, mod)
+			return ff
 		}
 	}
 }

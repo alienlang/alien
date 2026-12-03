@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 476 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 481 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8902,6 +8902,68 @@ export function xaStreamResolveRef(el: unknown, rem: unknown, tbl: unknown, out:
   return xaStreamResolveLoop(rem, tbl, cons(pk, out));
 }
 
+/** Worker resolving one `(el . tbl)` chunk-relocation task in parallel. */
+export function xaStreamResolveChunkTask(task: unknown): unknown {
+  return xaStreamResolveChunk(head(task), tail(task));
+}
+
+/** Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution. */
+export function xaStreamCollectVecTasks(revacc: unknown, tbl: unknown, cnt: unknown, acc: unknown): unknown {
+  if ((revacc === null)) {
+    return cons(cnt, acc);
+  } else {
+    const el = head(revacc);
+    if (vecp(el)) {
+      return xaStreamCollectVecTasks(tail(revacc), tbl, al_wrap((cnt + 1n)), cons(cons(el, tbl), acc));
+    } else {
+      return xaStreamCollectVecTasks(tail(revacc), tbl, cnt, acc);
+    }
+  }
+}
+
+/** Convert a list of tasks into a vector for `pmap-vec`. */
+export function xaStreamTasksToVec(xs: unknown): unknown {
+  if ((xs === null)) {
+    return [];
+  } else {
+    return vec(...xs);
+  }
+}
+
+/** Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs. */
+export function xaStreamResolveParLoop(revacc: unknown, tbl: unknown, resVec: unknown, vidx: unknown, out: unknown): unknown {
+  if ((revacc === null)) {
+    return out;
+  } else {
+    const el = head(revacc);
+    if (pairp(el)) {
+      const lbl = head(el);
+      const dst = xaLookupLabel(lbl, tbl);
+      const nxt = tail(el);
+      const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
+      const pk = xaPkU32(rel);
+      return xaStreamResolveParLoop(tail(revacc), tbl, resVec, vidx, cons(pk, out));
+    } else if (vecp(el)) {
+      return xaStreamResolveParLoop(tail(revacc), tbl, resVec, al_wrap((vidx + 1n)), cons(al_at(resVec, vidx), out));
+    } else {
+      return xaStreamResolveParLoop(tail(revacc), tbl, resVec, vidx, cons(el, out));
+    }
+  }
+}
+
+/** Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist. */
+export function xaStreamResolveAll(revacc: unknown, tbl: unknown): unknown {
+  const vc = xaStreamCollectVecTasks(revacc, tbl, 0n, null);
+  const cnt = head(vc);
+  if ((cnt >= 4n)) {
+    const tasks = xaStreamTasksToVec(reverse(tail(vc)));
+    const resVec = pmapVec(xaStreamResolveChunkTask, tasks);
+    return xaStreamResolveParLoop(revacc, tbl, resVec, 0n, null);
+  } else {
+    return xaStreamResolveLoop(revacc, tbl, null);
+  }
+}
+
 /** Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector. */
 export function xaStreamResolveLoop(revacc: unknown, tbl: unknown, out: unknown): unknown {
   if ((revacc === null)) {
@@ -8942,7 +9004,7 @@ export function xaStreamFinishElf(sst: unknown, rtdata: unknown, udata: unknown,
   const r4 = xaPushZerosRaw(padlen, codeacc);
   const r5a = xaPass2RawLoop(rtnorm, 0n, datavaddr, tbl3, r4);
   const r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a);
-  const bodychunks = xaStreamResolveLoop(r5, tbl3, null);
+  const bodychunks = xaStreamResolveAll(r5, tbl3);
   const h0 = xaPushElfEhdrRaw(entry, null);
   const h1 = xaPushElfPhdrRaw(5n, 0n, vbase, codeend, codeend, h0);
   const h2 = xaPushElfPhdrRaw(6n, dataoff, datavaddr, datasz, dmemsz, h1);

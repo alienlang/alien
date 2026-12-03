@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 748 fns, 0 structs | 104 effectful]
+// [Alien pure view (js) | 776 fns, 0 structs | 104 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1864,6 +1864,321 @@ function xaEmitStdlibHooksIn(mod) {
   return xaEmitHookAlias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5);
 }
 
+/** Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`. */
+function xaInitSymsBuf(symord, objpfx, buf) {
+  if ((symord === null)) {
+    return buf;
+  } else {
+    const ent = head(symord);
+    const sid = head(ent);
+    const nm = tail(ent);
+    const idstr = String(sid);
+    const slbl = ((al_len(objpfx) === 0n) ? ("xsym_" + idstr) : xaCat3(objpfx, "xsym_", idstr));
+    const nlbl = ((al_len(objpfx) === 0n) ? ("xsymn_" + idstr) : xaCat3(objpfx, "xsymn_", idstr));
+    const b1 = xaAsm(buf, leaRip(7n, nlbl), movRi(6n, al_len(nm)), call("rt_intern_buf"), movRipr(slbl, 0n));
+    return xaInitSymsBuf(tail(symord), objpfx, b1);
+  }
+}
+
+/** Emit startup code parsing every module bignum literal directly onto a reverse IR accumulator without copying `mod`. */
+function xaInitBigsBuf(bigord, objpfx, buf) {
+  if ((bigord === null)) {
+    return buf;
+  } else {
+    const ent = head(bigord);
+    const bid = head(ent);
+    const dec = tail(ent);
+    const idstr = String(bid);
+    const blbl = ((al_len(objpfx) === 0n) ? ("xbig_" + idstr) : xaCat3(objpfx, "xbig_", idstr));
+    const nlbl = ((al_len(objpfx) === 0n) ? ("xbign_" + idstr) : xaCat3(objpfx, "xbign_", idstr));
+    const b1 = xaAsm(buf, leaRip(7n, nlbl), movRi(6n, al_len(dec)), call("rt_cstr_to_num"), movRipr(blbl, 0n));
+    return xaInitBigsBuf(tail(bigord), objpfx, b1);
+  }
+}
+
+/** Format a quote/literal data label from prefix, numeric id, and optional XAO object prefix. */
+function xaInitQenvLbl(pfx, id, objpfx) {
+  if ((al_len(objpfx) === 0n)) {
+    return (pfx + String(id));
+  } else {
+    return xaCat3(objpfx, pfx, String(id));
+  }
+}
+
+/** Pre-intern literals inside elements of a quoted list or vector while tracking max spill slot and node weight. */
+function xaInitPreinternQelems(xs, slot, maxs, w, mod) {
+  if ((xs === null)) {
+    return [maxs, w, mod];
+  } else {
+    const r = xaInitPreinternQval(head(xs), slot, maxs, w, mod);
+    return xaInitPreinternQelems(tail(xs), slot, nth(0n, r), nth(1n, r), nth(2n, r));
+  }
+}
+
+/** Pre-intern a quoted map literal's key-value pair list in exact `xa-init-build-qmap` order. */
+function xaInitPreinternQmap(pairs, slot, maxs, w, mod) {
+  return xaInitPreinternQval(pairs, slot, maxs, al_wrap((w + 2n)), mod);
+}
+
+/** Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark. */
+function xaInitPreinternQvec(elems, slot, maxs, w, mod) {
+  if ((xaChkPlen(elems, 0n) < 0n)) {
+    throw new Error("Malformed vector literal: improper argument list");
+  } else {
+    const n = xaListLen(elems);
+    if ((n === 0n)) {
+      return [maxs, al_wrap((w + 3n)), mod];
+    } else {
+      const slot1 = al_wrap((slot + n));
+      const max1 = ((slot1 > maxs) ? slot1 : maxs);
+      return xaInitPreinternQelems(elems, slot1, max1, al_wrap((w + 3n)), mod);
+    }
+  }
+}
+
+/** Pre-intern a quoted list spine (tail first, then elements right-to-left) matching `xa-init-build-qlist-spine` exactly. */
+function xaInitPreinternQlist(qv, slot, maxs, w, mod) {
+  const sp = xaQpairSplit(qv, null);
+  const revs = head(sp);
+  const tail_2 = tail(sp);
+  const slot1 = al_wrap((slot + 1n));
+  const max1 = ((slot1 > maxs) ? slot1 : maxs);
+  const rt = xaInitPreinternQval(tail_2, slot1, max1, al_wrap((w + 1n)), mod);
+  return xaInitPreinternQelems(revs, slot1, nth(0n, rt), nth(1n, rt), nth(2n, rt));
+}
+
+/** Pre-intern every symbol, string, and bignum inside a quoted datum and return `(maxs weight mod)` without emitting IR. */
+function xaInitPreinternQval(qv, slot, maxs, w, mod) {
+  if ((qv === null)) {
+    return [maxs, al_wrap((w + 1n)), mod];
+  } else if (numberp(qv)) {
+    return [maxs, al_wrap((w + 1n)), (al_truthy(xaFixnumFits(qv)) ? mod : tail(xaCmodInternBig(String(qv), mod)))];
+  } else if (stringp(qv)) {
+    return [maxs, al_wrap((w + 1n)), ((al_len(qv) === 0n) ? mod : tail(xaCmodInternStr(qv, mod)))];
+  } else if (symbolp(qv)) {
+    const low = stringDowncase(String(qv));
+    return [maxs, al_wrap((w + 1n)), (al_equal(low, "t") ? mod : tail(xaCmodInternSym(low, mod)))];
+  } else if (f64p(qv)) {
+    const fs = f64ToStr(qv);
+    return [maxs, al_wrap((w + 2n)), ((al_len(fs) === 0n) ? mod : tail(xaCmodInternStr(fs, mod)))];
+  } else if ((pairp(qv) === null)) {
+    throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
+  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+    return xaInitPreinternQvec(tail(qv), slot, maxs, w, mod);
+  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
+    return xaInitPreinternQmap(tail(qv), slot, maxs, w, mod);
+  } else {
+    return xaInitPreinternQlist(qv, slot, maxs, w, mod);
+  }
+}
+
+/** Pre-intern all module quotes in emission order, returning `(maxs total-weight weighted-quos mod)`. */
+function xaInitPreinternQuotes(quos, slot, maxs, totw, wacc, mod) {
+  if ((quos === null)) {
+    return [maxs, totw, reverse(wacc), mod];
+  } else {
+    const ent = head(quos);
+    const r = xaInitPreinternQval(tail(ent), slot, maxs, 0n, mod);
+    const nmax = nth(0n, r);
+    const qw = nth(1n, r);
+    const nmod = nth(2n, r);
+    return xaInitPreinternQuotes(tail(quos), slot, nmax, al_wrap((totw + qw)), cons(cons(qw, ent), wacc), nmod);
+  }
+}
+
+/** Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator. */
+function xaInitEmitStrBuf(s, reg, qenv, acc) {
+  if ((al_len(s) === 0n)) {
+    return xaAsm(acc, movRrip(reg, "rt_val_empty_str"));
+  } else {
+    const lbl = xaInitQenvLbl("xstr_", xaSbGetVal(s, al_at(qenv, 1n)), al_at(qenv, 3n));
+    return xaAsm(acc, leaRip(reg, lbl), addRi(reg, 2n));
+  }
+}
+
+/** Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`. */
+function xaInitEmitQmapBuf(pairs, slot, qenv, acc) {
+  const a1 = xaInitEmitQvalBuf(pairs, slot, qenv, acc);
+  return xaAsm(a1, movRr(7n, 0n), call("rt_b_map_from_pairs"));
+}
+
+/** Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator. */
+function xaInitEmitQvecLoopBuf(elems, sl, slot1, qenv, acc) {
+  if ((elems === null)) {
+    return acc;
+  } else {
+    const a1 = xaInitEmitQvalBuf(head(elems), slot1, qenv, acc);
+    const a2 = xaAsm(a1, movMr(5n, xaSlotOff(sl), 0n));
+    return xaInitEmitQvecLoopBuf(tail(elems), al_wrap((sl - 1n)), slot1, qenv, a2);
+  }
+}
+
+/** Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator. */
+function xaInitEmitQvecBuf(elems, slot, qenv, acc) {
+  const n = xaListLen(elems);
+  if ((n === 0n)) {
+    return xaAsm(acc, movRi(7n, 0n), movRi(6n, 0n), call("rt_b_vec"));
+  } else {
+    const slot1 = al_wrap((slot + n));
+    const topsl = al_wrap((slot1 - 1n));
+    const a1 = xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc);
+    return xaAsm(a1, movRi(7n, n), leaRm(6n, 5n, xaSlotOff(topsl)), call("rt_b_vec"));
+  }
+}
+
+/** Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator. */
+function xaInitEmitQlistConsBuf(revs, toff, slot1, qenv, acc) {
+  if ((revs === null)) {
+    return acc;
+  } else {
+    const a1 = xaInitEmitQvalBuf(head(revs), slot1, qenv, acc);
+    const a2 = xaAsm(a1, movRr(7n, 0n), movRm(6n, 5n, toff), call("rt_b_cons"));
+    if ((tail(revs) === null)) {
+      return a2;
+    } else {
+      return xaInitEmitQlistConsBuf(tail(revs), toff, slot1, qenv, xaAsm(a2, movMr(5n, toff, 0n)));
+    }
+  }
+}
+
+/** Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations. */
+function xaInitEmitQlistBuf(qv, slot, qenv, acc) {
+  const sp = xaQpairSplit(qv, null);
+  const revs = head(sp);
+  const tail_2 = tail(sp);
+  const toff = xaSlotOff(slot);
+  const slot1 = al_wrap((slot + 1n));
+  const a1 = xaInitEmitQvalBuf(tail_2, slot1, qenv, acc);
+  const a2 = xaAsm(a1, movMr(5n, toff, 0n));
+  return xaInitEmitQlistConsBuf(revs, toff, slot1, qenv, a2);
+}
+
+/** Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator. */
+function xaInitEmitQvalBuf(qv, slot, qenv, acc) {
+  if ((qv === null)) {
+    return xaAsm(acc, movRi(0n, 7n));
+  } else if (numberp(qv)) {
+    if (al_truthy(xaFixnumFits(qv))) {
+      return xaAsm(acc, movRi(0n, (qv * 8n)));
+    } else {
+      const lbl = xaInitQenvLbl("xbig_", xaSbGetVal(String(qv), al_at(qenv, 2n)), al_at(qenv, 3n));
+      return xaAsm(acc, movRrip(0n, lbl));
+    }
+  } else if (stringp(qv)) {
+    return xaInitEmitStrBuf(qv, 0n, qenv, acc);
+  } else if (symbolp(qv)) {
+    const low = stringDowncase(String(qv));
+    if (al_equal(low, "t")) {
+      return xaAsm(acc, movRrip(0n, "rt_val_t"));
+    } else {
+      const lbl = xaInitQenvLbl("xsym_", xaSbGetVal(low, al_at(qenv, 0n)), al_at(qenv, 3n));
+      return xaAsm(acc, movRrip(0n, lbl));
+    }
+  } else if (f64p(qv)) {
+    return xaAsm(xaInitEmitStrBuf(f64ToStr(qv), 7n, qenv, acc), call("rt_b_f64"));
+  } else if ((pairp(qv) === null)) {
+    throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
+  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+    return xaInitEmitQvecBuf(tail(qv), slot, qenv, acc);
+  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
+    return xaInitEmitQmapBuf(tail(qv), slot, qenv, acc);
+  } else {
+    return xaInitEmitQlistBuf(qv, slot, qenv, acc);
+  }
+}
+
+/** Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state. */
+function xaInitParQuotesLoop(quos, slot, o2p, qenv, csst) {
+  if ((quos === null)) {
+    return csst;
+  } else {
+    const ent = head(quos);
+    const qid = head(ent);
+    const qv = tail(ent);
+    const qlbl = xaInitQenvLbl("xq_", qid, al_at(qenv, 3n));
+    const a1 = xaInitEmitQvalBuf(qv, slot, qenv, null);
+    const a2 = xaAsm(a1, movRipr(qlbl, 0n));
+    const ir = reverse(a2);
+    const opt = (al_truthy(o2p) ? xaPeepholeO2(ir) : xaPeephole(ir));
+    const nsst = xaStreamAddFnIr(opt, 0n, csst);
+    return xaInitParQuotesLoop(tail(quos), slot, o2p, qenv, nsst);
+  }
+}
+
+/** `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes. */
+function xaInitParQuoteChunk(task) {
+  const quos = nth(0n, task);
+  const slot = nth(1n, task);
+  const o2p = nth(2n, task);
+  const qenv = nth(3n, task);
+  const csst = xaInitParQuotesLoop(quos, slot, o2p, qenv, xaStreamNew(0n, null));
+  const cpos = head(csst);
+  const packed = xaParPackCacc(nth(2n, csst), 0n, null, null);
+  return [cpos, nth(0n, packed), nth(1n, packed), nth(2n, packed)];
+}
+
+/** Partition weighted quotes into up to `remk` contiguous order-preserving chunks balanced by node weight. */
+function xaInitSplitWquos(wquos, remk, target, cur, curw, acc) {
+  if ((wquos === null)) {
+    return reverse(((cur === null) ? acc : cons(reverse(cur), acc)));
+  } else if ((remk <= 1n)) {
+    return xaInitSplitWquos(tail(wquos), 1n, target, cons(tail(head(wquos)), cur), curw, acc);
+  } else {
+    const it = head(wquos);
+    const w = head(it);
+    const ent = tail(it);
+    const nw = al_wrap((curw + w));
+    if (((!(cur === null)) && (nw >= target))) {
+      return xaInitSplitWquos(tail(wquos), al_wrap((remk - 1n)), target, [ent], w, cons(reverse(cur), acc));
+    } else {
+      return xaInitSplitWquos(tail(wquos), remk, target, cons(ent, cur), nw, acc);
+    }
+  }
+}
+
+/** Build a vector of parallel quote-worker tasks from partitioned quote chunks. */
+function xaInitMkQtasks(chunks, slot, o2p, qenv, acc) {
+  if ((chunks === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaInitMkQtasks(tail(chunks), slot, o2p, qenv, cons([head(chunks), slot, o2p, qenv], acc));
+  }
+}
+
+/** Append packed quote chunks onto streaming assembler state `sst` in exact order without unpacking into cons cells. */
+function xaInitMergeQchunks(resVec, idx, n, vbase, pos, gtbl, acc) {
+  if ((idx >= n)) {
+    return [pos, gtbl, acc];
+  } else {
+    const ch = al_at(resVec, idx);
+    const cpos = nth(0n, ch);
+    const plen = nth(1n, ch);
+    const pvec = nth(2n, ch);
+    const rels = nth(3n, ch);
+    const cvbase = al_wrap((vbase + pos));
+    const nacc = ((plen === 0n) ? acc : cons([pvec, plen, rels, cvbase], acc));
+    return xaInitMergeQchunks(resVec, al_wrap((idx + 1n)), n, vbase, al_wrap((pos + cpos)), gtbl, nacc);
+  }
+}
+
+/** Compile pre-interned weighted quotes in parallel chunks and stream their packed byte chunks onto `sst`. */
+function xaInitStreamParQuotes(wquos, totw, slot, o2p, mod, vbase, sst) {
+  const nw = ((totw >= 4000n) ? 8n : 4n);
+  const target = (() => {
+  const t0 = al_wrap(al_div(al_wrap((totw + al_wrap((nw - 1n)))), nw));
+  if ((t0 < 1n)) {
+    return 1n;
+  } else {
+    return t0;
+  }
+})();
+  const chunks = xaInitSplitWquos(wquos, nw, target, null, 0n, null);
+  const qenv = [xaCmodXcmsyms(mod), xaCmodXcmstrs(mod), xaCmodXcmbigs(mod), xaCmodXcmobjpfx(mod)];
+  const tasks = xaInitMkQtasks(chunks, slot, o2p, qenv, null);
+  const resVec = pmapVec(xaInitParQuoteChunk, tasks);
+  return xaInitMergeQchunks(resVec, 0n, al_len(resVec), vbase, head(sst), nth(1n, sst), nth(2n, sst));
+}
+
 /** Emit startup code interning every module symbol literal via `rt_intern_buf` into its `xsym_*` global slot. */
 function xaInitSymsLoop(symord, mod) {
   if ((symord === null)) {
@@ -2906,30 +3221,33 @@ function xaParMergeChunks(resVec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms,
   return xaParMergeChunksOpts(resVec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, null);
 }
 
-/** Compile top-level functions via 4-way `pmap-vec` parallelism when `>= 160` non-sandbox defuns exist, else stream sequentially. */
+/** Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges. */
+function xaParMkDefunTasks(names, idx, nw, q, r, id0, mod1p, acc) {
+  if ((idx >= nw)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const sz = al_wrap((q + ((idx < r) ? 1n : 0n)));
+    const sp = xaTakeDrop(names, sz, null);
+    const baseId = (id0 + ((idx + 1n) * 10000000n));
+    return xaParMkDefunTasks(tail(sp), al_wrap((idx + 1n)), nw, q, r, id0, mod1p, cons([baseId, head(sp), mod1p], acc));
+  }
+}
+
+/** Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially. */
 function xaParCompileDefuns(names, mod1b, vbase, sst0) {
   const nDefuns = xaListLen(names);
   if (((nDefuns >= 160n) && (xaCmodSandboxP(mod1b) === null))) {
     const mod1p = xaParPreinternDefuns(names, mod1b);
-    const q = al_div(nDefuns, 4n);
-    const r = al_mod(nDefuns, 4n);
-    const k0 = (q + ((0n < r) ? 1n : 0n));
-    const k1 = (q + ((1n < r) ? 1n : 0n));
-    const k2 = (q + ((2n < r) ? 1n : 0n));
-    const p0 = xaTakeDrop(names, k0, null);
-    const p1 = xaTakeDrop(tail(p0), k1, null);
-    const p2 = xaTakeDrop(tail(p1), k2, null);
-    const id0 = xaCmodXcmid(mod1p);
-    const t0 = [(id0 + 10000000n), head(p0), mod1p];
-    const t1 = [(id0 + 20000000n), head(p1), mod1p];
-    const t2 = [(id0 + 30000000n), head(p2), mod1p];
-    const t3 = [(id0 + 40000000n), tail(p2), mod1p];
-    const resVec = pmapVec(xaParCompileChunk, [t0, t1, t2, t3]);
+    const nw = ((nDefuns >= 640n) ? 16n : ((nDefuns >= 320n) ? 8n : 4n));
+    const q = al_wrap(al_div(nDefuns, nw));
+    const r = al_mod(nDefuns, nw);
+    const tasks = xaParMkDefunTasks(names, 0n, nw, q, r, xaCmodXcmid(mod1p), mod1p, null);
+    const resVec = pmapVec(xaParCompileChunk, tasks);
     const pos0 = head(sst0);
     const pad0 = xaAlign16Pad(pos0);
     const pos0a = al_wrap((pos0 + pad0));
     const acc0a = xaPushNops(pad0, nth(2n, sst0));
-    return xaParMergeChunks(resVec, 0n, mod1p, vbase, pos0a, nth(1n, sst0), acc0a, xaCmodXcmcold(mod1p), xaCmodXcmsyms(mod1p), xaCmodXcmsymord(mod1p), xaCmodXcmstrs(mod1p), xaCmodXcmstrord(mod1p), xaCmodXcmbigs(mod1p), xaCmodXcmbigord(mod1p), xaCmodXcmquos(mod1p), xaCmodXcmdata(mod1p));
+    return xaParMergeChunksOpts(resVec, 0n, mod1p, vbase, pos0a, nth(1n, sst0), acc0a, xaCmodXcmcold(mod1p), xaCmodXcmsyms(mod1p), xaCmodXcmsymord(mod1p), xaCmodXcmstrs(mod1p), xaCmodXcmstrord(mod1p), xaCmodXcmbigs(mod1p), xaCmodXcmbigord(mod1p), xaCmodXcmquos(mod1p), xaCmodXcmdata(mod1p), true);
   } else {
     return xaStreamCompileDefuns(names, mod1b, vbase, sst0);
   }
@@ -2981,30 +3299,53 @@ function xaStreamCompileInitAs(initlbl, mod, vbase, sst) {
     const tmod3 = head(lpr);
     const sst1 = tail(lpr);
     const qmod0 = xaCmodUpd(tmod3, _code, null);
-    const rq = xaInitQuotesLoop(reverse(xaCmodXcmquos(qmod0)), ctx1, qmod0);
-    const ctx2 = head(rq);
-    const qmod1 = tail(rq);
-    const quocode = reverse(xaCmodXcmcode(qmod1));
-    const smod0 = xaCmodUpd(qmod1, _code, null);
-    const smod1 = xaInitSymsLoop(reverse(xaCmodXcmsymord(smod0)), smod0);
-    const smod2 = xaInitBigsLoop(reverse(xaCmodXcmbigord(smod1)), smod1);
-    const symbigcode = reverse(xaCmodXcmcode(smod2));
-    const nslots = (3n + xaFnctxXfcmaxslot(ctx2));
-    const buf = xaAsm(null, label(initlbl));
-    const buf_2 = xaEmitSandboxStackchk(smod2, nslots, buf);
-    const buf_3 = xaRtProWith(nslots, 0n, buf_2);
-    const buf_4 = xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, buf_3));
-    const buf_5 = xaRevPrepend(symbigcode, buf_4);
-    const buf_6 = xaRevPrepend(quocode, buf_5);
-    const allowskip = (al_bool((xaCmodSandboxP(smod2) === null)) && (al_equal(initlbl, "xa_init_program") && al_equal(vbase, 4194304n)));
-    const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_6);
-    const smod2b = tail(tpr);
-    const buf_7 = xaRtEpiOnto(head(tpr));
-    const buf_8 = xaRevPrepend(topcold, buf_7);
-    const opt = xaPeepholeForMod(reverse(buf_8), smod2b);
-    const sst2 = xaStreamAddIr(opt, vbase, sst1);
-    const smod3 = xaCmodUpd(smod2b, _code, null);
-    return cons(smod3, sst2);
+    const rquos = reverse(xaCmodXcmquos(qmod0));
+    const allowskip = (al_bool((xaCmodSandboxP(qmod0) === null)) && (al_equal(initlbl, "xa_init_program") && al_equal(vbase, 4194304n)));
+    if (((xaCmodSandboxP(qmod0) === null) && al_equal(vbase, 4194304n) && (xaListLen(rquos) >= 16n))) {
+      const pi = xaInitPreinternQuotes(rquos, xaFnctxXfcslot(ctx1), xaFnctxXfcmaxslot(ctx1), 0n, null, qmod0);
+      const maxs = nth(0n, pi);
+      const totw = nth(1n, pi);
+      const wquos = nth(2n, pi);
+      const smod2 = nth(3n, pi);
+      const nslots = (3n + maxs);
+      const objpfx = xaCmodXcmobjpfx(smod2);
+      const pbuf0 = xaAsm(null, label(initlbl));
+      const pbuf1 = xaRtProWith(nslots, 0n, pbuf0);
+      const pbuf2 = xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, pbuf1));
+      const pbuf3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, pbuf2);
+      const pbuf4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf3);
+      const sst2 = xaStreamAddIr(xaPeepholeForMod(reverse(pbuf4), smod2), vbase, sst1);
+      const sst3 = xaInitStreamParQuotes(wquos, totw, xaFnctxXfcslot(ctx1), xaCmodO2P(smod2), smod2, vbase, sst2);
+      const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, null);
+      const smod2b = tail(tpr);
+      const tbuf = xaRevPrepend(topcold, xaRtEpiOnto(head(tpr)));
+      const sst4 = xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), vbase, sst3);
+      const smod3 = xaCmodUpd(smod2b, _code, null);
+      return cons(smod3, sst4);
+    } else {
+      const rq = xaInitQuotesLoop(rquos, ctx1, qmod0);
+      const ctx2 = head(rq);
+      const qmod1 = tail(rq);
+      const quocode = reverse(xaCmodXcmcode(qmod1));
+      const smod2 = xaCmodUpd(qmod1, _code, null);
+      const objpfx = xaCmodXcmobjpfx(smod2);
+      const nslots = (3n + xaFnctxXfcmaxslot(ctx2));
+      const buf = xaAsm(null, label(initlbl));
+      const buf_2 = xaEmitSandboxStackchk(smod2, nslots, buf);
+      const buf_3 = xaRtProWith(nslots, 0n, buf_2);
+      const buf_4 = xaEmitSbSortHook(smod2, xaEmitPureFlag(initlbl, vbase, smod2, buf_3));
+      const buf_5 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_4);
+      const buf_6 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_5);
+      const buf_7 = xaRevPrepend(quocode, buf_6);
+      const tpr = xaEmitInitTopcode(topcode, allowskip, smod2, buf_7);
+      const smod2b = tail(tpr);
+      const buf_8 = xaRtEpiOnto(head(tpr));
+      const buf_9 = xaRevPrepend(topcold, buf_8);
+      const opt = xaPeepholeForMod(reverse(buf_9), smod2b);
+      const sst2 = xaStreamAddIr(opt, vbase, sst1);
+      const smod3 = xaCmodUpd(smod2b, _code, null);
+      return cons(smod3, sst2);
+    }
   }
 }
 
@@ -6699,11 +7040,16 @@ function xaUmacMaxMgLoop(stk, best) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const s = stringDowncase(String(x));
-      const n = al_len(s);
-      if (((n > 6n) && al_equal(al_sub(s, 0n, 5n), "__mg_"))) {
-        const v = xaUmacParseMgIdLoop(s, 5n, n, 0n);
-        return xaUmacMaxMgLoop(rem, ((v > best) ? v : best));
+      const raw = String(x);
+      const n = al_len(raw);
+      if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
+        const s = stringDowncase(raw);
+        if (al_equal(al_sub(s, 0n, 5n), "__mg_")) {
+          const v = xaUmacParseMgIdLoop(s, 5n, n, 0n);
+          return xaUmacMaxMgLoop(rem, ((v > best) ? v : best));
+        } else {
+          return xaUmacMaxMgLoop(rem, best);
+        }
       } else {
         return xaUmacMaxMgLoop(rem, best);
       }
@@ -6725,11 +7071,16 @@ function xaUmacMgUniqLoop(stk, seen, acc) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const s = stringDowncase(String(x));
-      const n = al_len(s);
-      const v = (((n > 6n) && al_equal(al_sub(s, 0n, 5n), "__mg_")) ? xaUmacParseMgIdLoop(s, 5n, n, 0n) : -1n);
-      if (((v >= 0n) && (xaAvlGet(s, seen) === null))) {
-        return xaUmacMgUniqLoop(rem, xaAvlPut(s, true, seen), cons(s, acc));
+      const raw = String(x);
+      const n = al_len(raw);
+      if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
+        const s = stringDowncase(raw);
+        const v = (al_equal(al_sub(s, 0n, 5n), "__mg_") ? xaUmacParseMgIdLoop(s, 5n, n, 0n) : -1n);
+        if (((v >= 0n) && (xaSbHasP(s, seen) === null))) {
+          return xaUmacMgUniqLoop(rem, xaAvlPut(s, true, seen), cons(s, acc));
+        } else {
+          return xaUmacMgUniqLoop(rem, seen, acc);
+        }
       } else {
         return xaUmacMgUniqLoop(rem, seen, acc);
       }
@@ -6760,10 +7111,15 @@ function xaUmacMgIdsLoop(stk, acc) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      const s = stringDowncase(String(x));
-      const n = al_len(s);
-      const v = (((n > 6n) && al_equal(al_sub(s, 0n, 5n), "__mg_")) ? xaUmacParseMgIdLoop(s, 5n, n, 0n) : -1n);
-      return xaUmacMgIdsLoop(rem, ((v >= 0n) ? cons(s, acc) : acc));
+      const raw = String(x);
+      const n = al_len(raw);
+      if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
+        const s = stringDowncase(raw);
+        const v = (al_equal(al_sub(s, 0n, 5n), "__mg_") ? xaUmacParseMgIdLoop(s, 5n, n, 0n) : -1n);
+        return xaUmacMgIdsLoop(rem, ((v >= 0n) ? cons(s, acc) : acc));
+      } else {
+        return xaUmacMgIdsLoop(rem, acc);
+      }
     } else if (pairp(x)) {
       return xaUmacMgIdsLoop(cons(head(x), cons(tail(x), rem)), acc);
     } else if (vecp(x)) {
@@ -7476,7 +7832,7 @@ function xaUmacMentionsAny(stk, rset) {
     const x = head(stk);
     const rem = tail(stk);
     if (symbolp(x)) {
-      if ((!(xaAvlGet(stringDowncase(String(x)), rset) === null))) {
+      if (al_truthy(xaSbHasP(stringDowncase(String(x)), rset))) {
         return true;
       } else {
         return xaUmacMentionsAny(rem, rset);
@@ -7849,7 +8205,31 @@ function xaUmacIsPrunableCandP(f, cmap, dups) {
   return (al_bool((!(nm === null))) && (al_bool((!(xaAvlGet(nm, cmap) === null))) && al_bool((xaAvlGet(nm, dups) === null))));
 }
 
-/** Seed liveness pruning with all symbols referenced anywhere outside prunable private macro helpers. */
+/** Collect only symbols present in `cmap` from an AST worklist without allocating a full-program symbol list. */
+function xaUmacAllSymsInLoop(stk, cmap, out) {
+  if ((stk === null)) {
+    return out;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if (symbolp(e)) {
+      const s = stringDowncase(String(e));
+      if (al_truthy(xaSbHasP(s, cmap))) {
+        return xaUmacAllSymsInLoop(rem, cmap, cons(s, out));
+      } else {
+        return xaUmacAllSymsInLoop(rem, cmap, out);
+      }
+    } else if (pairp(e)) {
+      return xaUmacAllSymsInLoop(cons(head(e), cons(tail(e), rem)), cmap, out);
+    } else if (vecp(e)) {
+      return xaUmacAllSymsInLoop(xaUmacPushVec(e, 0n, al_len(e), rem), cmap, out);
+    } else {
+      return xaUmacAllSymsInLoop(rem, cmap, out);
+    }
+  }
+}
+
+/** Seed liveness pruning with candidate symbols referenced anywhere outside prunable private macro helpers. */
 function xaUmacCollectNoncandSyms(forms, cmap, dups, acc) {
   if ((forms === null)) {
     return acc;
@@ -7858,7 +8238,7 @@ function xaUmacCollectNoncandSyms(forms, cmap, dups, acc) {
     if (al_truthy(xaUmacIsPrunableCandP(f, cmap, dups))) {
       return xaUmacCollectNoncandSyms(tail(forms), cmap, dups, acc);
     } else {
-      return xaUmacCollectNoncandSyms(tail(forms), cmap, dups, xaUmacAllSymsLoop([f], acc));
+      return xaUmacCollectNoncandSyms(tail(forms), cmap, dups, xaUmacAllSymsInLoop([f], cmap, acc));
     }
   }
 }
@@ -9495,8 +9875,58 @@ function xaXaoMacroPrelude(units) {
   }
 }
 
-/** Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`. */
+/** Validate that every entry in `srcs` is a string and count the list length before parallel parsing. */
+function xaXaoCheckUnitSrcs(srcs, n) {
+  if ((srcs === null)) {
+    return n;
+  } else if ((pairp(srcs) === null)) {
+    throw new Error("Malformed XAO unit source entry");
+  } else if ((stringp(head(srcs)) === null)) {
+    throw new Error("Malformed XAO unit source entry");
+  } else {
+    return xaXaoCheckUnitSrcs(tail(srcs), al_wrap((n + 1n)));
+  }
+}
+
+/** Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200. */
+function xaXaoParseUnitWorker(s) {
+  const parsed = xaStdParseLisp(s);
+  if (al_truthy(xaAstExceedsDepthP(parsed, 200n))) {
+    return sym("__xa_deep_unit");
+  } else {
+    return parsed;
+  }
+}
+
+/** Reconstruct parsed unit list from worker results, sequentially re-parsing any unit flagged `'__xa_deep_unit` on the main thread. */
+function xaXaoVecToListRev(v, srcv, i, acc) {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    const it = al_at(v, i);
+    const val = (al_eq(it, sym("__xa_deep_unit")) ? xaStdParseLisp(al_at(srcv, i)) : it);
+    return xaXaoVecToListRev(v, srcv, al_wrap((i - 1n)), cons(val, acc));
+  }
+}
+
+/** Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units. */
 function xaXaoParseUnitSrcs(srcs, acc) {
+  if (((acc === null) && pairp(srcs))) {
+    const n = xaXaoCheckUnitSrcs(srcs, 0n);
+    if ((n >= 4n)) {
+      const srcv = xaAirListToVec(srcs);
+      const pv = pmapVec(xaXaoParseUnitWorker, srcv);
+      return xaXaoVecToListRev(pv, srcv, al_wrap((al_len(pv) - 1n)), null);
+    } else {
+      return xaXaoParseUnitSrcsSeq(srcs, null);
+    }
+  } else {
+    return xaXaoParseUnitSrcsSeq(srcs, acc);
+  }
+}
+
+/** Sequential fallback parsing unit source strings into S-expression lists. */
+function xaXaoParseUnitSrcsSeq(srcs, acc) {
   if ((srcs === null)) {
     return reverse(acc);
   } else if ((pairp(srcs) === null)) {
@@ -9506,7 +9936,7 @@ function xaXaoParseUnitSrcs(srcs, acc) {
     if ((stringp(s) === null)) {
       throw new Error("Malformed XAO unit source entry");
     } else {
-      return xaXaoParseUnitSrcs(tail(srcs), cons(xaStdParseLisp(s), acc));
+      return xaXaoParseUnitSrcsSeq(tail(srcs), cons(xaStdParseLisp(s), acc));
     }
   }
 }
@@ -11480,28 +11910,52 @@ function xaAirM4bCompileInitProgram(cmod, topFn, sst) {
   const initregs = [3n, 14n, 15n];
   const ctx0 = makeXaFnctx("", "", null, null, 0n, 0n, null, null, null, null, null, initregs, 0n, null);
   const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
-  const rq = xaInitQuotesLoop(reverse(xaCmodXcmquos(qmod0)), ctx0, qmod0);
-  const ctx2 = head(rq);
-  const qmod1 = tail(rq);
-  const quocode = reverse(xaCmodXcmcode(qmod1));
-  const smod0 = xaCmodUpd(qmod1, _code, null);
-  const smod1 = xaInitSymsLoop(reverse(xaCmodXcmsymord(smod0)), smod0);
-  const smod2 = xaInitBigsLoop(reverse(xaCmodXcmbigord(smod1)), smod1);
-  const symbigcode = reverse(xaCmodXcmcode(smod2));
-  const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
-  const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
-  const buf = xaAsm(null, label("xa_init_program"));
-  const buf_2 = xaRtProWith(nslots, 0n, buf);
-  const buf_3 = xaRevPrepend(symbigcode, buf_2);
-  const buf_4 = xaRevPrepend(quocode, buf_3);
-  const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
-  const tpr = xaEmitInitTopcode(topcode, true, smod2, buf_4);
-  const smod2b = tail(tpr);
-  const buf_5 = xaRtEpiOnto(head(tpr));
-  const opt = xaPeepholeForMod(reverse(buf_5), smod2b);
-  const sst2 = xaStreamAddIr(opt, 4194304n, sst);
-  const smod3 = xaCmodUpd(smod2b, _code, null);
-  return cons(smod3, sst2);
+  const rquos = reverse(xaCmodXcmquos(qmod0));
+  if ((xaListLen(rquos) >= 16n)) {
+    const pi = xaInitPreinternQuotes(rquos, 0n, 0n, 0n, null, qmod0);
+    const maxs = nth(0n, pi);
+    const totw = nth(1n, pi);
+    const wquos = nth(2n, pi);
+    const smod2 = nth(3n, pi);
+    const nslots0 = (3n + maxs);
+    const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+    const objpfx = xaCmodXcmobjpfx(smod2);
+    const pbuf0 = xaAsm(null, label("xa_init_program"));
+    const pbuf1 = xaRtProWith(nslots, 0n, pbuf0);
+    const pbuf2 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, pbuf1);
+    const pbuf3 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, pbuf2);
+    const sst1 = xaStreamAddIr(xaPeepholeForMod(reverse(pbuf3), smod2), 4194304n, sst);
+    const sst2 = xaInitStreamParQuotes(wquos, totw, 0n, xaCmodO2P(smod2), smod2, 4194304n, sst1);
+    const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
+    const tpr = xaEmitInitTopcode(topcode, true, smod2, null);
+    const smod2b = tail(tpr);
+    const tbuf = xaRtEpiOnto(head(tpr));
+    const sst3 = xaStreamAddIr(xaPeepholeForMod(reverse(tbuf), smod2b), 4194304n, sst2);
+    const smod3 = xaCmodUpd(smod2b, _code, null);
+    return cons(smod3, sst3);
+  } else {
+    const rq = xaInitQuotesLoop(rquos, ctx0, qmod0);
+    const ctx2 = head(rq);
+    const qmod1 = tail(rq);
+    const quocode = reverse(xaCmodXcmcode(qmod1));
+    const smod2 = xaCmodUpd(qmod1, _code, null);
+    const objpfx = xaCmodXcmobjpfx(smod2);
+    const nslots0 = (3n + xaFnctxXfcmaxslot(ctx2));
+    const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+    const buf = xaAsm(null, label("xa_init_program"));
+    const buf_2 = xaRtProWith(nslots, 0n, buf);
+    const buf_3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, buf_2);
+    const buf_4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, buf_3);
+    const buf_5 = xaRevPrepend(quocode, buf_4);
+    const topcode = ((xaCmodXcmtops(smod2) === null) ? null : xaAsm(null, call(("xfn_" + topFn))));
+    const tpr = xaEmitInitTopcode(topcode, true, smod2, buf_5);
+    const smod2b = tail(tpr);
+    const buf_6 = xaRtEpiOnto(head(tpr));
+    const opt = xaPeepholeForMod(reverse(buf_6), smod2b);
+    const sst2 = xaStreamAddIr(opt, 4194304n, sst);
+    const smod3 = xaCmodUpd(smod2b, _code, null);
+    return cons(smod3, sst2);
+  }
 }
 
 /** Resolve referenced builtin closure labels (`rt_clo_*`) to their underlying runtime function names as tree-shaking roots. */
