@@ -1,0 +1,595 @@
+;;; lib/exp/ml/bin_codec.aln -- Pure IEEE-754 bit codec, FMA, ULP diff, and little-endian vec packing
+;;;
+;;; 100% pure, --caps none compatible. Implements exact IEEE-754 f32/f64/f16/bf16
+;;; bit packing/unpacking, single-rounded f32-fma via Boldo-Melquiond round-to-odd,
+;;; exact ULP distances, and little-endian byte vector serialization.
+
+(module exp.ml.bin_codec
+  (import exp.ml.num :as num)
+  (export f32-to-bits
+          bits-to-f32
+          f64-to-bits
+          bits-to-f64
+          f16-to-bits
+          bits-to-f16
+          bf16-to-bits
+          bits-to-bf16
+          f64-ulp-diff
+          f32-ulp-diff
+          f32-fma
+          pack-u32-le
+          unpack-u32-le
+          pack-u64-le
+          unpack-u64-le
+          pack-f32-vec-le
+          unpack-f32-vec-le
+          pack-f64-vec-le
+          unpack-f64-vec-le)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact power-of-two scaling and O(log E) binary exponent extraction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scales x by exact 2^e for non-negative e using binary power-of-two steps.
+  (def- scale-pow2-pos ((x f64) (e i64)) -> f64
+    (if (fx<= e 0)
+      x
+      (let* ((p64 (f64* 4294967296.0 4294967296.0))
+             (p128 (f64* p64 p64))
+             (p256 (f64* p128 p128))
+             (p512 (f64* p256 p256)))
+        (if (fx>= e 512)
+          (scale-pow2-pos (f64* x p512) (fx- e 512))
+          (let* ((x1 (if (fx= (fxand e 256) 0) x (f64* x p256)))
+                 (x2 (if (fx= (fxand e 128) 0) x1 (f64* x1 p128)))
+                 (x3 (if (fx= (fxand e 64) 0) x2 (f64* x2 p64)))
+                 (x4 (if (fx= (fxand e 32) 0) x3 (f64* x3 4294967296.0)))
+                 (x5 (if (fx= (fxand e 16) 0) x4 (f64* x4 65536.0)))
+                 (x6 (if (fx= (fxand e 8) 0) x5 (f64* x5 256.0)))
+                 (x7 (if (fx= (fxand e 4) 0) x6 (f64* x6 16.0)))
+                 (x8 (if (fx= (fxand e 2) 0) x7 (f64* x7 4.0))))
+            (if (fx= (fxand e 1) 0) x8 (f64* x8 2.0)))))))
+
+  ;; Scales x by exact 2^(-e) for non-negative e using binary power-of-two steps.
+  (def- scale-pow2-neg ((x f64) (e i64)) -> f64
+    (if (fx<= e 0)
+      x
+      (let* ((m16 (f64/ 1.0 65536.0))
+             (m32 (f64/ 1.0 4294967296.0))
+             (m64 (f64* m32 m32))
+             (m128 (f64* m64 m64))
+             (m256 (f64* m128 m128))
+             (m512 (f64* m256 m256)))
+        (if (fx>= e 512)
+          (scale-pow2-neg (f64* x m512) (fx- e 512))
+          (let* ((x1 (if (fx= (fxand e 256) 0) x (f64* x m256)))
+                 (x2 (if (fx= (fxand e 128) 0) x1 (f64* x1 m128)))
+                 (x3 (if (fx= (fxand e 64) 0) x2 (f64* x2 m64)))
+                 (x4 (if (fx= (fxand e 32) 0) x3 (f64* x3 m32)))
+                 (x5 (if (fx= (fxand e 16) 0) x4 (f64* x4 m16)))
+                 (x6 (if (fx= (fxand e 8) 0) x5 (f64* x5 0.00390625)))
+                 (x7 (if (fx= (fxand e 4) 0) x6 (f64* x6 0.0625)))
+                 (x8 (if (fx= (fxand e 2) 0) x7 (f64* x7 0.25))))
+            (if (fx= (fxand e 1) 0) x8 (f64* x8 0.5)))))))
+
+  ;; Scales x by exact 2^e for any signed integer exponent e.
+  (def- scale-pow2 ((x f64) (e i64)) -> f64
+    (if (fx< e 0)
+      (scale-pow2-neg x (fx- 0 e))
+      (scale-pow2-pos x e)))
+
+  ;; Extracts (m . e) with 1.0 <= m < 2.0 and x = m * 2^e for finite x >= 1.0 in O(log E).
+  (def- frexp-ge1 ((x f64)) -> (pair f64 i64)
+    (let* ((p32 4294967296.0)
+           (p64 (f64* p32 p32))
+           (p128 (f64* p64 p64))
+           (p256 (f64* p128 p128))
+           (p512 (f64* p256 p256))
+           (m16 (f64/ 1.0 65536.0))
+           (m32 (f64/ 1.0 p32))
+           (m64 (f64* m32 m32))
+           (m128 (f64* m64 m64))
+           (m256 (f64* m128 m128))
+           (m512 (f64* m256 m256))
+           (c512 (num/f64-ge x p512))
+           (x1 (if c512 (f64* x m512) x))
+           (e1 (if c512 512 0))
+           (c256 (num/f64-ge x1 p256))
+           (x2 (if c256 (f64* x1 m256) x1))
+           (e2 (if c256 (fx+ e1 256) e1))
+           (c128 (num/f64-ge x2 p128))
+           (x3 (if c128 (f64* x2 m128) x2))
+           (e3 (if c128 (fx+ e2 128) e2))
+           (c64 (num/f64-ge x3 p64))
+           (x4 (if c64 (f64* x3 m64) x3))
+           (e4 (if c64 (fx+ e3 64) e3))
+           (c32 (num/f64-ge x4 p32))
+           (x5 (if c32 (f64* x4 m32) x4))
+           (e5 (if c32 (fx+ e4 32) e4))
+           (c16 (num/f64-ge x5 65536.0))
+           (x6 (if c16 (f64* x5 m16) x5))
+           (e6 (if c16 (fx+ e5 16) e5))
+           (c8 (num/f64-ge x6 256.0))
+           (x7 (if c8 (f64* x6 0.00390625) x6))
+           (e7 (if c8 (fx+ e6 8) e6))
+           (c4 (num/f64-ge x7 16.0))
+           (x8 (if c4 (f64* x7 0.0625) x7))
+           (e8 (if c4 (fx+ e7 4) e7))
+           (c2 (num/f64-ge x8 4.0))
+           (x9 (if c2 (f64* x8 0.25) x8))
+           (e9 (if c2 (fx+ e8 2) e8))
+           (c1 (num/f64-ge x9 2.0))
+           (x10 (if c1 (f64* x9 0.5) x9))
+           (e10 (if c1 (fx+ e9 1) e9)))
+      (cons x10 e10)))
+
+  ;; Extracts (m . e) with 1.0 <= m < 2.0 and x = m * 2^e for finite 0 < x < 1.0 in O(log E).
+  (def- frexp-lt1 ((x f64)) -> (pair f64 i64)
+    (let* ((p32 4294967296.0)
+           (p64 (f64* p32 p32))
+           (p128 (f64* p64 p64))
+           (p256 (f64* p128 p128))
+           (p512 (f64* p256 p256))
+           (m16 (f64/ 1.0 65536.0))
+           (m32 (f64/ 1.0 p32))
+           (m64 (f64* m32 m32))
+           (m128 (f64* m64 m64))
+           (m256 (f64* m128 m128))
+           (m512 (f64* m256 m256))
+           (c512a (f64< x m512))
+           (x0 (if c512a (f64* x p512) x))
+           (e0 (if c512a -512 0))
+           (c512b (f64< x0 m512))
+           (x1 (if c512b (f64* x0 p512) x0))
+           (e1 (if c512b (fx- e0 512) e0))
+           (c256 (f64< x1 m256))
+           (x2 (if c256 (f64* x1 p256) x1))
+           (e2 (if c256 (fx- e1 256) e1))
+           (c128 (f64< x2 m128))
+           (x3 (if c128 (f64* x2 p128) x2))
+           (e3 (if c128 (fx- e2 128) e2))
+           (c64 (f64< x3 m64))
+           (x4 (if c64 (f64* x3 p64) x3))
+           (e4 (if c64 (fx- e3 64) e3))
+           (c32 (f64< x4 m32))
+           (x5 (if c32 (f64* x4 p32) x4))
+           (e5 (if c32 (fx- e4 32) e4))
+           (c16 (f64< x5 m16))
+           (x6 (if c16 (f64* x5 65536.0) x5))
+           (e6 (if c16 (fx- e5 16) e5))
+           (c8 (f64< x6 0.00390625))
+           (x7 (if c8 (f64* x6 256.0) x6))
+           (e7 (if c8 (fx- e6 8) e6))
+           (c4 (f64< x7 0.0625))
+           (x8 (if c4 (f64* x7 16.0) x7))
+           (e8 (if c4 (fx- e7 4) e7))
+           (c2 (f64< x8 0.25))
+           (x9 (if c2 (f64* x8 4.0) x8))
+           (e9 (if c2 (fx- e8 2) e8))
+           (c1 (f64< x9 0.5))
+           (x10 (if c1 (f64* x9 2.0) x9))
+           (e10 (if c1 (fx- e9 1) e9))
+           (c0 (f64< x10 1.0))
+           (x11 (if c0 (f64* x10 2.0) x10))
+           (e11 (if c0 (fx- e10 1) e10)))
+      (cons x11 e11)))
+
+  ;; Decomposes any finite positive f64 into (m . e) with 1.0 <= m < 2.0 and x = m * 2^e.
+  (def- frexp-pos ((x f64)) -> (pair f64 i64)
+    (if (f64< x 1.0)
+      (frexp-lt1 x)
+      (frexp-ge1 x)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; IEEE-754 f64 bit encoding and decoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encodes an f64 into IEEE-754 binary64 bits as (lo32 . hi32); canonical quiet NaN is (0 . 0x7ff80000).
+  (def f64-to-bits ((x f64)) -> (pair i64 i64)
+    (if (num/f64-nan-p x)
+      (cons 0 2146959360)
+      (let* ((sign (num/f64-signbit x))
+             (sign-hi (if (fx= sign 1) 2147483648 0)))
+        (if (num/f64-inf-p x)
+          (cons 0 (fxor sign-hi 2146435072))
+          (let ((ax (num/f64-abs x)))
+            (if (f64= ax 0.0)
+              (cons 0 sign-hi)
+              (let* ((me (frexp-pos ax))
+                     (m (car me))
+                     (e (cdr me)))
+                (if (fx>= e -1022)
+                  (let* ((exp-field (fx+ e 1023))
+                         (mant52 (f64->int (f64* (f64- m 1.0) 4503599627370496.0)))
+                         (lo32 (fxand mant52 4294967295))
+                         (hi32 (fxor sign-hi (fxor (fxshl exp-field 20) (fxshr mant52 32)))))
+                    (cons lo32 hi32))
+                  (let* ((mant52 (f64->int (scale-pow2 m (fx+ e 1074))))
+                         (lo32 (fxand mant52 4294967295))
+                         (hi32 (fxor sign-hi (fxshr mant52 32))))
+                    (cons lo32 hi32))))))))))
+
+  ;; Decodes IEEE-754 binary64 bits (lo32 . hi32) into an exact f64 value.
+  (def bits-to-f64 ((bits (pair i64 i64))) -> f64
+    (let* ((lo (num/u32-mask (car bits)))
+           (hi (num/u32-mask (cdr bits)))
+           (sign (fxshr hi 31))
+           (exp-field (fxand (fxshr hi 20) 2047))
+           (mant-hi (fxand hi 1048575))
+           (mant52 (fxor (fxshl mant-hi 32) lo)))
+      (cond
+        ((fx= exp-field 2047)
+         (if (fx= mant52 0)
+           (if (fx= sign 1) (num/f64-ninf) (num/f64-inf))
+           (num/f64-nan)))
+        ((fx= exp-field 0)
+         (if (fx= mant52 0)
+           (if (fx= sign 1) (num/f64-neg-zero) 0.0)
+           (let ((mag (scale-pow2 (f64 mant52) -1074)))
+             (if (fx= sign 1) (num/f64-neg mag) mag))))
+        (t
+         (let* ((sig (f64+ 4503599627370496.0 (f64 mant52)))
+                (mag (scale-pow2 sig (fx- exp-field 1075))))
+           (if (fx= sign 1) (num/f64-neg mag) mag))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; IEEE-754 f32 bit encoding and decoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encodes an f64 (rounded to IEEE f32) into unsigned 32-bit binary32 bits; canonical NaN is 0x7fc00000.
+  (def f32-to-bits ((x f64)) -> i64
+    (let ((r (num/f32-round x)))
+      (if (num/f64-nan-p r)
+        2143289344
+        (let* ((sign (num/f64-signbit r))
+               (sign-bit (if (fx= sign 1) 2147483648 0)))
+          (if (num/f64-inf-p r)
+            (fxor sign-bit 2139095040)
+            (let ((ar (num/f64-abs r)))
+              (if (f64= ar 0.0)
+                sign-bit
+                (let* ((me (frexp-pos ar))
+                       (m (car me))
+                       (e (cdr me)))
+                  (if (fx>= e -126)
+                    (let* ((exp-field (fx+ e 127))
+                           (mant23 (f64->int (f64* (f64- m 1.0) 8388608.0))))
+                      (fxor sign-bit (fxor (fxshl exp-field 23) mant23)))
+                    (let ((mant23 (f64->int (scale-pow2 m (fx+ e 149)))))
+                      (fxor sign-bit mant23)))))))))))
+
+  ;; Decodes unsigned 32-bit IEEE-754 binary32 bits into an exact f64 value.
+  (def bits-to-f32 ((u i64)) -> f64
+    (let* ((b (num/u32-mask u))
+           (sign (fxshr b 31))
+           (exp-field (fxand (fxshr b 23) 255))
+           (mant23 (fxand b 8388607)))
+      (cond
+        ((fx= exp-field 255)
+         (if (fx= mant23 0)
+           (if (fx= sign 1) (num/f64-ninf) (num/f64-inf))
+           (num/f64-nan)))
+        ((fx= exp-field 0)
+         (if (fx= mant23 0)
+           (if (fx= sign 1) (num/f64-neg-zero) 0.0)
+           (let ((mag (scale-pow2 (f64 mant23) -149)))
+             (if (fx= sign 1) (num/f64-neg mag) mag))))
+        (t
+         (let* ((sig (f64+ 8388608.0 (f64 mant23)))
+                (mag (scale-pow2 sig (fx- exp-field 150))))
+           (if (fx= sign 1) (num/f64-neg mag) mag))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; IEEE-754 f16 and bfloat16 direct round-to-nearest-even from f64
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rounds sig53 right by shift bits using exact IEEE round-to-nearest-even.
+  (def- rne-shift-sig53 ((sig53 i64) (shift i64)) -> i64
+    (let* ((q (fxshr sig53 shift))
+           (half (fxshl 1 (fx- shift 1)))
+           (mask (fx- (fxshl 1 shift) 1))
+           (rem (fxand sig53 mask))
+           (round-up (or (fx> rem half)
+                         (and (fx= rem half) (fx= (fxand q 1) 1)))))
+      (if round-up (fx+ q 1) q)))
+
+  ;; Encodes an f64 directly into IEEE-754 binary16 bits (u16) with exact RNE; canonical NaN is 0x7e00.
+  (def f16-to-bits ((x f64)) -> i64
+    (if (num/f64-nan-p x)
+      32256
+      (let* ((bits (f64-to-bits x))
+             (lo (car bits))
+             (hi (cdr bits))
+             (sign16 (fxshl (fxshr hi 31) 15))
+             (exp64 (fxand (fxshr hi 20) 2047))
+             (mant52 (fxor (fxshl (fxand hi 1048575) 32) lo)))
+        (cond
+          ((fx= exp64 2047)
+           (fxor sign16 31744))
+          ((and (fx= exp64 0) (fx= mant52 0))
+           sign16)
+          (t
+           (let ((e (fx- exp64 1023)))
+             (cond
+               ((fx< e -25) sign16)
+               ((fx> e 15) (fxor sign16 31744))
+               ((fx>= e -14)
+                (let* ((sig53 (fxor 4503599627370496 mant52))
+                       (q2 (rne-shift-sig53 sig53 42)))
+                  (if (fx= q2 2048)
+                    (let ((e2 (fx+ e 1)))
+                      (if (fx> e2 15)
+                        (fxor sign16 31744)
+                        (fxor sign16 (fxshl (fx+ e2 15) 10))))
+                    (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q2 1023))))))
+               (t
+                (let* ((sig53 (fxor 4503599627370496 mant52))
+                       (q2 (rne-shift-sig53 sig53 (fx- 28 e))))
+                  (fxor sign16 q2))))))))))
+
+  ;; Decodes unsigned 16-bit IEEE-754 binary16 bits into an exact f64 value.
+  (def bits-to-f16 ((u i64)) -> f64
+    (let* ((b (fxand u 65535))
+           (sign (fxshr b 15))
+           (exp-field (fxand (fxshr b 10) 31))
+           (mant10 (fxand b 1023)))
+      (cond
+        ((fx= exp-field 31)
+         (if (fx= mant10 0)
+           (if (fx= sign 1) (num/f64-ninf) (num/f64-inf))
+           (num/f64-nan)))
+        ((fx= exp-field 0)
+         (if (fx= mant10 0)
+           (if (fx= sign 1) (num/f64-neg-zero) 0.0)
+           (let ((mag (scale-pow2 (f64 mant10) -24)))
+             (if (fx= sign 1) (num/f64-neg mag) mag))))
+        (t
+         (let* ((sig (f64+ 1024.0 (f64 mant10)))
+                (mag (scale-pow2 sig (fx- exp-field 25))))
+           (if (fx= sign 1) (num/f64-neg mag) mag))))))
+
+  ;; Encodes an f64 directly into bfloat16 bits (u16) with exact RNE; canonical NaN is 0x7fc0.
+  (def bf16-to-bits ((x f64)) -> i64
+    (if (num/f64-nan-p x)
+      32704
+      (let* ((bits (f64-to-bits x))
+             (lo (car bits))
+             (hi (cdr bits))
+             (sign16 (fxshl (fxshr hi 31) 15))
+             (exp64 (fxand (fxshr hi 20) 2047))
+             (mant52 (fxor (fxshl (fxand hi 1048575) 32) lo)))
+        (cond
+          ((fx= exp64 2047)
+           (fxor sign16 32640))
+          ((and (fx= exp64 0) (fx= mant52 0))
+           sign16)
+          (t
+           (let ((e (fx- exp64 1023)))
+             (cond
+               ((fx< e -134) sign16)
+               ((fx> e 127) (fxor sign16 32640))
+               ((fx>= e -126)
+                (let* ((sig53 (fxor 4503599627370496 mant52))
+                       (q2 (rne-shift-sig53 sig53 45)))
+                  (if (fx= q2 256)
+                    (let ((e2 (fx+ e 1)))
+                      (if (fx> e2 127)
+                        (fxor sign16 32640)
+                        (fxor sign16 (fxshl (fx+ e2 127) 7))))
+                    (fxor sign16 (fxor (fxshl (fx+ e 127) 7) (fxand q2 127))))))
+               (t
+                (let* ((sig53 (fxor 4503599627370496 mant52))
+                       (q2 (rne-shift-sig53 sig53 (fx- -81 e))))
+                  (fxor sign16 q2))))))))))
+
+  ;; Decodes unsigned 16-bit bfloat16 bits into an exact f64 value.
+  (def bits-to-bf16 ((u i64)) -> f64
+    (let* ((b (fxand u 65535))
+           (sign (fxshr b 15))
+           (exp-field (fxand (fxshr b 7) 255))
+           (mant7 (fxand b 127)))
+      (cond
+        ((fx= exp-field 255)
+         (if (fx= mant7 0)
+           (if (fx= sign 1) (num/f64-ninf) (num/f64-inf))
+           (num/f64-nan)))
+        ((fx= exp-field 0)
+         (if (fx= mant7 0)
+           (if (fx= sign 1) (num/f64-neg-zero) 0.0)
+           (let ((mag (scale-pow2 (f64 mant7) -133)))
+             (if (fx= sign 1) (num/f64-neg mag) mag))))
+        (t
+         (let* ((sig (f64+ 128.0 (f64 mant7)))
+                (mag (scale-pow2 sig (fx- exp-field 134))))
+           (if (fx= sign 1) (num/f64-neg mag) mag))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact ULP distance for f64 and f32
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns exact ULP distance between two f64s, 0 for matching Inf, or -1 for NaN/mismatch/overflow.
+  (def f64-ulp-diff ((a f64) (b f64)) -> i64
+    (cond
+      ((or (num/f64-nan-p a) (num/f64-nan-p b)) -1)
+      ((and (num/f64-inf-p a) (num/f64-inf-p b))
+       (if (fx= (num/f64-signbit a) (num/f64-signbit b)) 0 -1))
+      ((or (num/f64-inf-p a) (num/f64-inf-p b)) -1)
+      (t
+       (let* ((ba (f64-to-bits a))
+              (bb (f64-to-bits b))
+              (sa (fxshr (cdr ba) 31))
+              (sb (fxshr (cdr bb) 31))
+              (ma (num/u64-make (car ba) (fxand (cdr ba) 2147483647)))
+              (mb (num/u64-make (car bb) (fxand (cdr bb) 2147483647)))
+              (d (if (fx= sa sb)
+                   (if (num/u64-lt ma mb)
+                     (num/u64-sub mb ma)
+                     (num/u64-sub ma mb))
+                   (num/u64-add ma mb)))
+              (dhi (num/u64-hi d)))
+         (if (fx>= dhi 268435456)
+           -1
+           (fxor (fxshl dhi 32) (num/u64-lo d)))))))
+
+  ;; Returns exact f32 ULP distance via f32-to-bits, 0 for matching Inf, or -1 for NaN/mismatch.
+  (def f32-ulp-diff ((a f64) (b f64)) -> i64
+    (let* ((ba (f32-to-bits a))
+           (bb (f32-to-bits b))
+           (am (fxand ba 2147483647))
+           (bm (fxand bb 2147483647)))
+      (cond
+        ((or (fx> am 2139095040) (fx> bm 2139095040)) -1)
+        ((and (fx= am 2139095040) (fx= bm 2139095040))
+         (if (fx= ba bb) 0 -1))
+        ((or (fx= am 2139095040) (fx= bm 2139095040)) -1)
+        (t
+         (let* ((oa (if (fx>= ba 2147483648) (fx- 0 am) am))
+                (ob (if (fx>= bb 2147483648) (fx- 0 bm) bm))
+                (diff (fx- oa ob)))
+           (if (fx< diff 0) (fx- 0 diff) diff))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact single-rounded IEEE f32-fma via Boldo-Melquiond round-to-odd
+  ;; ---------------------------------------------------------------------------
+
+  ;; Adjusts finite f64 sum s by 1 ULP toward odd mantissa when TwoSum residual e is non-zero.
+  (def- round-to-odd-step ((s f64) (e f64)) -> f64
+    (if (or (not (num/f64-finite-p s)) (f64= e 0.0))
+      s
+      (let* ((bits (f64-to-bits s))
+             (lo (car bits))
+             (hi (cdr bits)))
+        (cond
+          ((fx= (fxand lo 1) 1) s)
+          ((f64= s 0.0)
+           (bits-to-f64 (if (f64> e 0.0) (cons 1 0) (cons 1 2147483648))))
+          (t
+           (let* ((s-neg (fx= (num/f64-signbit s) 1))
+                  (e-neg (f64< e 0.0))
+                  (same-sign (or (and s-neg e-neg)
+                                 (and (not s-neg) (not e-neg)))))
+             (cond
+               (same-sign (bits-to-f64 (cons (fxor lo 1) hi)))
+               ((fx= lo 0) (bits-to-f64 (cons 4294967295 (fx- hi 1))))
+               (t (bits-to-f64 (cons (fx- lo 1) hi))))))))))
+
+  ;; Computes exact single-rounded IEEE fmaf(a, b, c) via TwoSum and Boldo-Melquiond round-to-odd.
+  (def f32-fma ((a f64) (b f64) (c f64)) -> f64
+    (let* ((fa (num/f32-round a))
+           (fb (num/f32-round b))
+           (fc (num/f32-round c)))
+      (if (or (num/f64-nan-p fa) (num/f64-nan-p fb) (num/f64-nan-p fc))
+        (num/f64-nan)
+        (let ((p (f64* fa fb)))
+          (cond
+            ((num/f64-nan-p p) (num/f64-nan))
+            ((or (num/f64-inf-p p) (num/f64-inf-p fc))
+             (num/f32-round (f64+ p fc)))
+            ((and (f64= p 0.0) (f64= fc 0.0))
+             (if (and (num/f64-neg-zero-p p) (num/f64-neg-zero-p fc))
+               (num/f64-neg-zero)
+               0.0))
+            (t
+             (let* ((s (f64+ p fc))
+                    (bp (f64- s p))
+                    (e (f64+ (f64- p (f64- s bp)) (f64- fc bp)))
+                    (s-rto (round-to-odd-step s e)))
+               (num/f32-round s-rto))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Little-endian u32, u64, f32-vec, and f64-vec binary codecs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes an unsigned 32-bit word in little-endian order into affine u8-vec at byte offset off.
+  (def- put-u32-le ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
+    (let* ((m (num/u32-mask u))
+           ((v1 !u8-vec) (put v off (fxand m 255)))
+           ((v2 !u8-vec) (put v1 (fx+ off 1) (fxand (fxshr m 8) 255)))
+           ((v3 !u8-vec) (put v2 (fx+ off 2) (fxand (fxshr m 16) 255))))
+      (put v3 (fx+ off 3) (fxand (fxshr m 24) 255))))
+
+  ;; Packs an unsigned 32-bit integer into a 4-byte little-endian u8-vec.
+  (def pack-u32-le ((u i64)) -> u8-vec
+    (let (((v !u8-vec) (u8-vec-make 4 0)))
+      (put-u32-le v 0 u)))
+
+  ;; Unpacks an unsigned 32-bit integer from a u8-vec in little-endian order at byte offset off.
+  (def unpack-u32-le ((buf u8-vec) (off i64)) -> i64
+    (let* ((b0 (fxand (u8-vec-ref buf off) 255))
+           (b1 (fxand (u8-vec-ref buf (fx+ off 1)) 255))
+           (b2 (fxand (u8-vec-ref buf (fx+ off 2)) 255))
+           (b3 (fxand (u8-vec-ref buf (fx+ off 3)) 255)))
+      (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+
+  ;; Packs a u64 limb pair (lo32 . hi32) into an 8-byte little-endian u8-vec.
+  (def pack-u64-le ((u (pair i64 i64))) -> u8-vec
+    (let* (((v !u8-vec) (u8-vec-make 8 0))
+           ((v1 !u8-vec) (put-u32-le v 0 (car u))))
+      (put-u32-le v1 4 (cdr u))))
+
+  ;; Unpacks a u64 limb pair (lo32 . hi32) from a u8-vec in little-endian order at byte offset off.
+  (def unpack-u64-le ((buf u8-vec) (off i64)) -> (pair i64 i64)
+    (cons (unpack-u32-le buf off)
+          (unpack-u32-le buf (fx+ off 4))))
+
+  ;; Packs elements [i, n) of f32-vec fv into affine u8-vec out in little-endian order.
+  (def- pack-f32-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let (((out1 !u8-vec) (put-u32-le out (fx* i 4) (f32-to-bits (f32-vec-ref fv i)))))
+        (pack-f32-loop fv out1 (fx+ i 1) n))))
+
+  ;; Packs an f32-vec into a little-endian u8-vec of length 4 * len.
+  (def pack-f32-vec-le ((fv f32-vec)) -> u8-vec
+    (let* ((n (f32-vec-len fv))
+           ((out !u8-vec) (u8-vec-make (fx* n 4) 0)))
+      (pack-f32-loop fv out 0 n)))
+
+  ;; Unpacks elements [i, n) from little-endian u8-vec buf into affine f32-vec out.
+  (def- unpack-f32-loop ((buf u8-vec) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n)
+      out
+      (let (((out1 !f32-vec) (put out i (bits-to-f32 (unpack-u32-le buf (fx* i 4))))))
+        (unpack-f32-loop buf out1 (fx+ i 1) n))))
+
+  ;; Unpacks a little-endian u8-vec (length divisible by 4) into an f32-vec.
+  (def unpack-f32-vec-le ((buf u8-vec)) -> f32-vec
+    (let ((blen (u8-vec-len buf)))
+      (if (not (fx= (fxmod blen 4) 0))
+        (error "unpack-f32-vec-le: byte length must be a multiple of 4")
+        (let* ((n (fx/ blen 4))
+               ((out !f32-vec) (f32-vec-make n 0.0)))
+          (unpack-f32-loop buf out 0 n)))))
+
+  ;; Packs elements [i, n) of f64-vec fv into affine u8-vec out in little-endian order.
+  (def- pack-f64-loop ((fv f64-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((bits (f64-to-bits (f64-vec-ref fv i)))
+             (off (fx* i 8))
+             ((out1 !u8-vec) (put-u32-le out off (car bits)))
+             ((out2 !u8-vec) (put-u32-le out1 (fx+ off 4) (cdr bits))))
+        (pack-f64-loop fv out2 (fx+ i 1) n))))
+
+  ;; Packs an f64-vec into a little-endian u8-vec of length 8 * len.
+  (def pack-f64-vec-le ((fv f64-vec)) -> u8-vec
+    (let* ((n (f64-vec-len fv))
+           ((out !u8-vec) (u8-vec-make (fx* n 8) 0)))
+      (pack-f64-loop fv out 0 n)))
+
+  ;; Unpacks elements [i, n) from little-endian u8-vec buf into a reversed f64 list.
+  (def- unpack-f64-loop ((buf u8-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n)
+      (reverse acc)
+      (unpack-f64-loop buf
+                       (fx+ i 1)
+                       n
+                       (cons (bits-to-f64 (unpack-u64-le buf (fx* i 8))) acc))))
+
+  ;; Unpacks a little-endian u8-vec (length divisible by 8) into an f64-vec.
+  (def unpack-f64-vec-le ((buf u8-vec)) -> f64-vec
+    (let ((blen (u8-vec-len buf)))
+      (if (not (fx= (fxmod blen 8) 0))
+        (error "unpack-f64-vec-le: byte length must be a multiple of 8")
+        (let ((n (fx/ blen 8)))
+          (f64-vec-from-list (unpack-f64-loop buf 0 n nil)))))))
