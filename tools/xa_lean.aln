@@ -729,9 +729,7 @@
            (rem (cdr stk)))
       (cond
         ((vecp expr)
-         (xal-check-expr-pure-loop
-           (xal-pure-push (reverse (xal-vec-to-list expr)) bnd rem)
-           ctx allowed effects vmap tmap))
+         (xal-check-expr-pure-loop rem ctx allowed effects vmap tmap))
         ((not (pairp expr))
          (cond
            ((or (not (symbolp expr)) (null expr) (eq expr t) (has bnd expr))
@@ -2374,7 +2372,36 @@
       "  | [], _, _ => false\n"
       "  | (k, v) :: rest, k', v' => (aValEq k k' && aValEq v v') || aMapMemEq rest k' v'\n"
       "end\n"
-      "@[simp] def aEqual (a b : AVal) : AVal := aBool (aValEq a b)\n"
+      "@[simp] def aF64IsNaN (b : UInt64) : Bool :=\n"
+      "  ((b &&& (0x7FF0000000000000 : UInt64)) == (0x7FF0000000000000 : UInt64)) &&\n"
+      "  ((b &&& (0x000FFFFFFFFFFFFF : UInt64)) != (0 : UInt64))\n"
+      "@[simp] def aF32IsNaN (b : UInt32) : Bool :=\n"
+      "  ((b &&& (0x7F800000 : UInt32)) == (0x7F800000 : UInt32)) &&\n"
+      "  ((b &&& (0x007FFFFF : UInt32)) != (0 : UInt32))\n"
+      "@[simp] def aF64ListHasNaN : List UInt64 -> Bool\n"
+      "  | [] => false\n"
+      "  | x :: xs => aF64IsNaN x || aF64ListHasNaN xs\n"
+      "@[simp] def aF32ListHasNaN : List UInt32 -> Bool\n"
+      "  | [] => false\n"
+      "  | x :: xs => aF32IsNaN x || aF32ListHasNaN xs\n"
+      "mutual\n"
+      "@[simp] def aHasNaN : AVal -> Bool\n"
+      "  | .float b => aF64IsNaN b\n"
+      "  | .f64vec xs => aF64ListHasNaN xs\n"
+      "  | .f32vec xs => aF32ListHasNaN xs\n"
+      "  | .pair a b => aHasNaN a || aHasNaN b\n"
+      "  | .vec xs => aHasNaNList xs\n"
+      "  | .map xs => aHasNaNPairs xs\n"
+      "  | _ => false\n"
+      "@[simp] def aHasNaNList : List AVal -> Bool\n"
+      "  | [] => false\n"
+      "  | x :: xs => aHasNaN x || aHasNaNList xs\n"
+      "@[simp] def aHasNaNPairs : List (AVal × AVal) -> Bool\n"
+      "  | [] => false\n"
+      "  | (k, v) :: xs => aHasNaN k || aHasNaN v || aHasNaNPairs xs\n"
+      "end\n"
+      "@[simp] def aEqual (a b : AVal) : AVal :=\n"
+      "  if aHasNaN a || aHasNaN b then aUnmodelled \"equal-nan\" (AVal.pair a b) else aBool (aValEq a b)\n"
       "@[simp] def aCaseHit (sc : AVal) (ks : List AVal) : AVal := aBool (ks.any (fun k => aValEq sc k))\n\n"
       "@[simp] def aCons (h t : AVal) : AVal := AVal.pair h t\n"
       "@[simp] def aCar : AVal -> AVal | AVal.pair h _ => h | _ => AVal.nil\n"
@@ -2407,19 +2434,23 @@
       "@[simp] def aMapGetList (k : AVal) : List (AVal × AVal) -> AVal\n"
       "  | [] => AVal.nil\n"
       "  | (k', v') :: rest => if aKeyEq k k' then v' else aMapGetList k rest\n"
-      "@[simp] def aMapGet : AVal -> AVal -> AVal | AVal.map kvs, k => aMapGetList k kvs | _, _ => AVal.nil\n"
+      "@[simp] def aMapGet : AVal -> AVal -> AVal\n"
+      "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-get-nan\" (AVal.pair (AVal.map kvs) k) else aMapGetList k kvs\n"
+      "  | _, _ => AVal.nil\n"
       "@[simp] def aMapRemoveList (k : AVal) : List (AVal × AVal) -> List (AVal × AVal)\n"
       "  | [] => []\n"
       "  | (k', v') :: rest => if aKeyEq k k' then aMapRemoveList k rest else (k', v') :: aMapRemoveList k rest\n"
       "@[simp] def aMapPut : AVal -> AVal -> AVal -> AVal\n"
-      "  | AVal.map kvs, k, v => AVal.map ((k, v) :: aMapRemoveList k kvs)\n"
-      "  | _, k, v => AVal.map [(k, v)]\n"
+      "  | AVal.map kvs, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair (AVal.map kvs) (AVal.pair k v)) else AVal.map ((k, v) :: aMapRemoveList k kvs)\n"
+      "  | m, k, v => if aHasNaN k then aUnmodelled \"map-put-nan\" (AVal.pair m (AVal.pair k v)) else AVal.map [(k, v)]\n"
       "@[simp] def aMapHasList (k : AVal) : List (AVal × AVal) -> Bool\n"
       "  | [] => false\n"
       "  | (k', _) :: rest => if aKeyEq k k' then true else aMapHasList k rest\n"
-      "@[simp] def aMapHas : AVal -> AVal -> AVal | AVal.map kvs, k => aBool (aMapHasList k kvs) | _, _ => AVal.nil\n"
+      "@[simp] def aMapHas : AVal -> AVal -> AVal\n"
+      "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-has-nan\" (AVal.pair (AVal.map kvs) k) else aBool (aMapHasList k kvs)\n"
+      "  | _, _ => AVal.nil\n"
       "@[simp] def aMapDel : AVal -> AVal -> AVal\n"
-      "  | AVal.map kvs, k => AVal.map (aMapRemoveList k kvs)\n"
+      "  | AVal.map kvs, k => if aHasNaN k then aUnmodelled \"map-del-nan\" (AVal.pair (AVal.map kvs) k) else AVal.map (aMapRemoveList k kvs)\n"
       "  | _, _ => AVal.map []\n"
       "@[simp] def aMapLen : AVal -> AVal | AVal.map kvs => AVal.int kvs.length | _ => AVal.nil\n"
       "-- Distinct key classes share no matching stored key.\n"
@@ -2702,13 +2733,17 @@
       "@[simp] def aNth : AVal -> AVal -> AVal\n"
       "  | AVal.int i, xs => if i < 0 then AVal.nil else aNthNat i.toNat xs\n"
       "  | _, _ => AVal.nil\n"
-      "@[simp] def aAssoc (k : AVal) : AVal -> AVal\n"
-      "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssoc k rest\n"
-      "  | AVal.pair _ rest => aAssoc k rest\n"
+      "@[simp] def aAssocList (k : AVal) : AVal -> AVal\n"
+      "  | AVal.pair (AVal.pair k' v') rest => if aKeyEq k k' then AVal.pair k' v' else aAssocList k rest\n"
+      "  | AVal.pair _ rest => aAssocList k rest\n"
       "  | _ => AVal.nil\n"
-      "@[simp] def aMember (x : AVal) : AVal -> AVal\n"
-      "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMember x t\n"
+      "@[simp] def aAssoc (k xs : AVal) : AVal :=\n"
+      "  if aHasNaN k then aUnmodelled \"assoc-nan\" (AVal.pair k xs) else aAssocList k xs\n"
+      "@[simp] def aMemberList (x : AVal) : AVal -> AVal\n"
+      "  | AVal.pair h t => if aKeyEq x h then AVal.pair h t else aMemberList x t\n"
       "  | _ => AVal.nil\n"
+      "@[simp] def aMember (x xs : AVal) : AVal :=\n"
+      "  if aHasNaN x then aUnmodelled \"member-nan\" (AVal.pair x xs) else aMemberList x xs\n"
       "@[simp] def aStrLen : AVal -> AVal | AVal.str s => AVal.int (Int.ofNat s.utf8ByteSize) | _ => AVal.err \"not-str\"\n"
       "@[simp] def aStrAppend : AVal -> AVal -> AVal | AVal.str a, AVal.str b => AVal.str (a ++ b) | _, _ => AVal.err \"not-str\"\n"
       "-- Runtime interns symbols from strings with ASCII-only case folding (A-Z -> a-z; bytes >= 0x80 untouched).\n"
@@ -3210,7 +3245,7 @@
 ;; Compiles `match` clauses (including `:when` guards and `or` patterns) into Lean conditionals with fallthrough thunks.
 (def xal-emit-match-clauses (clauses nf int-vars tenv bvars is-adt)
   (if (null clauses)
-    "AVal.err \"match-failure\""
+    "AVal.nil"
     (let* ((item (car clauses))
            (cl (if (vecp item) (at item 0) item))
            (from-or (if (vecp item) (at item 1) nil))
@@ -3431,9 +3466,7 @@
             (cat "(aUnmodelled \"nullary-ctor-fn\" AVal.nil)")
             (xal-lean-ident expr))))))
     ((vecp expr)
-     (cat "(AVal.vec ["
-                    (xal-join (xal-emit-expr-list (xal-vec-to-list expr) nf int-vars tenv bvars nil) ", ")
-                    "])"))
+     (xal-emit-datum expr))
     ((not (pairp expr)) "AVal.nil")
     (t
      (let ((hd (car expr))
@@ -5886,7 +5919,7 @@
            (rem (cdr work)))
       (cond
         ((vecp e)
-         (xal-expr-has-tsigs-call-p (xal-rev-append (xal-vec-to-list e) rem) tsigs))
+         (xal-expr-has-tsigs-call-p rem tsigs))
         ((not (pairp e)) (xal-expr-has-tsigs-call-p rem tsigs))
         (t
          (let ((hd (car e)))
@@ -8220,7 +8253,7 @@
            (rest (cdr work)))
       (cond
         ((vecp expr)
-         (xal-check-call-scope-loop (xal-scope-push (xal-vec-to-list expr) vars rest) vmap))
+         (xal-check-call-scope-loop rest vmap))
         ((not (pairp expr))
          (xal-check-call-scope-loop rest vmap))
         (t
@@ -8304,7 +8337,7 @@
           (rem (cdr stk)))
       (cond
         ((vecp expr)
-         (xal-check-div0-loop (xal-rev-append (xal-vec-to-list expr) rem)))
+         (xal-check-div0-loop rem))
         ((not (pairp expr))
          (xal-check-div0-loop rem))
         (t
@@ -8499,7 +8532,7 @@
 (def xal-check-i64vec-expr (expr vt fn-name vmap)
   (cond
     ((vecp expr)
-     (xal-check-i64vec-list (xal-vec-to-list expr) vt fn-name vmap))
+     (cons t nil))
     ((not (pairp expr))
      (cons t nil))
     (t
@@ -8579,12 +8612,12 @@
               (if (xal-vec-safe-op-p hd)
                 t
                 (xal-has-vec-safe-op-loop (if (null tl) rem (cons tl rem)))))
-             ((or (pairp hd) (vecp hd))
+             ((pairp hd)
               (xal-has-vec-safe-op-loop (if (null tl) (cons hd rem) (cons hd (cons tl rem)))))
              (t
               (xal-has-vec-safe-op-loop (if (null tl) rem (cons tl rem)))))))
         ((vecp expr)
-         (xal-has-vec-safe-op-loop (xal-rev-append (xal-vec-to-list expr) rem)))
+         (xal-has-vec-safe-op-loop rem))
         (t
          (xal-has-vec-safe-op-loop rem))))))
 
@@ -9484,7 +9517,7 @@
 (def xal-mod-rw-expr-eval (expr lex env kstk)
   (cond
     ((vecp expr)
-     (xal-mod-rw-expr-list (xal-vec-to-list expr) lex env (cons (vec 10) kstk)))
+     (xal-mod-rw-expr-cont (cons t expr) lex env kstk))
     ((not (pairp expr))
      (if (symbolp expr)
        (xal-mod-rw-expr-cont (xal-mod-rw-sym expr lex nil env) lex env kstk)
@@ -9828,7 +9861,9 @@
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
-      (equal hn "map") (equal hn "->>")))
+      (equal hn "map") (equal hn "->>")
+      (equal hn "quasiquote") (equal hn "unquote") (equal hn "unquote-splicing")
+      (equal hn "defmacro") (equal hn "nil") (equal hn "t")))
 
 ;; Fast scan checking whether any form in the program mentions the `->>` threading macro.
 (def xal-has-thread-loop (stk)
@@ -10190,7 +10225,7 @@
         ((pairp e)
          (xal-find-req-mention (cons (car e) (cons (cdr e) (cdr stk))) reqs))
         ((vecp e)
-         (xal-find-req-mention (xal-rev-append (xal-vec-to-list e) (cdr stk)) reqs))
+         (xal-find-req-mention (cdr stk) reqs))
         (t (xal-find-req-mention (cdr stk) reqs))))))
 
 ;; Enforces PROOF-2 by rejecting untyped functions that call or mention functions with unchecked `requires` contracts.
@@ -11938,7 +11973,26 @@
       (xal-st-fid-entry "fxshr_big_val" "Fid2.fsr" ".err \"not-fixnum\"" ".int 4" td)
       (xal-st-fid-entry "fxshl_negbig_val" "Fid2.fsn" ".err \"not-fixnum\"" ".int 0" td)
       (xal-st-fid-entry "fxshl_big_if" "Fid2.fsb" ".int 8" ".int 7" td)
-      (xal-st-fid-entry "fxshl_big_null" "Fid2.fsnull" "Fid2.aTrue" ".nil" td))))
+      (xal-st-fid-entry "fxshl_big_null" "Fid2.fsnull" "Fid2.aTrue" ".nil" td)
+      ;; R5-1: non-exhaustive match falls through to nil, never truthy AVal.err "match-failure".
+      (xal-st-fid-entry "match_fall_if" "(Fid2.mfall (.int 42))" ".int 100" ".int 200" td)
+      (xal-st-fid-entry "match_fall_null" "(Fid2.mfallnull (.int 42))" ".nil" "Fid2.aTrue" td)
+      ;; R5-2 + M4: equal / map / assoc / member on NaN keys are aUnmodelled (never contradictory AVal.nil).
+      (xal-st-fid-entry "equal_f64_nan" "(Fid2.aEqual (.float 0x7FF8000000000000) (.float 0x7FF8000000000000))" ".nil"
+        "(Fid2.aUnmodelled \"equal-nan\" (.pair (.float 0x7FF8000000000000) (.float 0x7FF8000000000000)))" td)
+      (xal-st-fid-entry "equal_f32v_nan" "(Fid2.aEqual (.f32vec [0x7FC00000]) (.f32vec [0x7FC00000]))" ".nil"
+        "(Fid2.aUnmodelled \"equal-nan\" (.pair (.f32vec [0x7FC00000]) (.f32vec [0x7FC00000])))" td)
+      (xal-st-fid-entry "map_get_nan" "(Fid2.aMapGet (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))" ".nil"
+        "(Fid2.aUnmodelled \"map-get-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))" td)
+      (xal-st-fid-entry "map_has_nan" "(Fid2.aMapHas (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000))" ".nil"
+        "(Fid2.aUnmodelled \"map-has-nan\" (.pair (.map [(.float 0x7FF8000000000000, .int 1)]) (.float 0x7FF8000000000000)))" td)
+      (xal-st-fid-entry "assoc_nan" "(Fid2.aAssoc (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)]))" ".nil"
+        "(Fid2.aUnmodelled \"assoc-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.pair (.float 0x7FF8000000000000) (.int 1)])))" td)
+      (xal-st-fid-entry "member_nan" "(Fid2.aMember (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000]))" ".nil"
+        "(Fid2.aUnmodelled \"member-nan\" (.pair (.float 0x7FF8000000000000) (Fid2.aList [.float 0x7FF8000000000000])))" td)
+      ;; R5-3: vector literals #(...) are quoted data, not evaluated element-wise.
+      (xal-st-fid-entry "vec_lit_quoted" "(Fid2.veclit (.int 5))" ".vec [.int 6, .int 2]"
+        ".vec [Fid2.aList [.sym \"+\", .sym \"x\", .int 1], .int 2]" td))))
 
 ;; Positive-only theorems confirming valid ADT equality/matching, in-range i64 values, raw structs, and `_` identifiers.
 (def xal-st-sound2-plain ()
@@ -12004,7 +12058,11 @@
                "(def fsl () (equal (fxshl 1 1152921504606846977) 2))\n(def fsl2 () (fxshl 1 1152921504606846977))\n"
                "(def fsr () (fxshr 8 1152921504606846977))\n(def fsn () (fxshl 1 -1152921504606846977))\n"
                "(def fsb () (if (fxshl 1 1152921504606846977) 7 8))\n(def fsnull () (null (fxshl 1 1152921504606846977)))\n"
-               "(def _ (x) x)\n(def usc () (_ 7))\n"))
+               "(def _ (x) x)\n(def usc () (_ 7))\n"
+               ;; R5-1 & R5-3: match fallthrough returns nil; vector literals #(...) are quoted data.
+               "(def mfall (x) (if (match x (1 10)) 100 200))\n"
+               "(def mfallnull (x) (null (match x (1 10))))\n"
+               "(def veclit (x) #((+ x 1) 2))\n"))
            (pres (xal-parse-lisp src)))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
@@ -12162,6 +12220,50 @@
       (if pass "diamond, mutual and self recursion in both declaration orders"
         "incorrect cycle membership"))))
 
+(def xal-st-r5-soundness () !io
+  (let* ((src1 "(def match-fall (x) (if (match x (1 10)) 100 200)) (def match-fall-null (x) (null (match x (1 10))))")
+         (p1 (xal-parse-lisp src1))
+         (r1 (if (car p1)
+               (bind (ok lc _dc _lc) (xal-translate-program (cdr p1) "R5M")
+                 (and ok
+                      (not (xal-str-contains-p lc "AVal.err \"match-failure\""))
+                      (xal-str-contains-p lc "then (AVal.int 10) else AVal.nil")))
+               nil))
+         (src2 (cat "(def nan-eq-self () (let* ((z (f32-vec-ref (f32-vec-make 1 0) 0)) (nan (/ z z))) (equal nan nan)))\n"
+                    "(def nan-f32v-eq () (let* ((z (f32-vec-ref (f32-vec-make 1 0) 0)) (nan (/ z z)) (v (f32-vec-from-list (list nan)))) (equal v v)))\n"))
+         (p2 (xal-parse-lisp src2))
+         (r2 (if (car p2)
+               (bind (ok lc _dc _lc) (xal-translate-program (cdr p2) "R5N")
+                 (and ok
+                      (xal-str-contains-p lc "aF64IsNaN")
+                      (xal-str-contains-p lc "aF32IsNaN")
+                      (xal-str-contains-p lc "aHasNaN")
+                      (xal-str-contains-p lc "aUnmodelled \"equal-nan\"")
+                      (xal-str-contains-p lc "aUnmodelled \"map-get-nan\"")
+                      (xal-str-contains-p lc "aUnmodelled \"map-put-nan\"")
+                      (xal-str-contains-p lc "aUnmodelled \"map-has-nan\"")
+                      (xal-str-contains-p lc "aUnmodelled \"map-del-nan\"")
+                      (xal-str-contains-p lc "aUnmodelled \"assoc-nan\"")
+                      (xal-str-contains-p lc "aUnmodelled \"member-nan\"")))
+               nil))
+         (src3 "(def vec-eval-test (x) #((+ x 1) 2)) (def vec-div0 () #((/ 1 0))) (def vec-impure () #((print 1)))")
+         (p3 (xal-parse-lisp src3))
+         (r3 (if (car p3)
+               (bind (ok lc _dc _lc) (xal-translate-program (cdr p3) "R5V")
+                 (and ok
+                      (not (xal-str-contains-p lc "aAdd __xal_var_x"))
+                      (xal-str-contains-p lc "(AVal.vec [(AVal.pair (AVal.sym \"+\") (AVal.pair (AVal.sym \"x\") (AVal.pair (AVal.int 1) AVal.nil))), (AVal.int 2)])")))
+               nil))
+         (r4 (xal-st-all-rejected-p
+               (list "(def f (x) (->> x t))"
+                     "(def f (x) (->> x (defmacro a)))"
+                     "(def f (x) (->> x (quasiquote a)))")))
+         (pass (and r1 r2 r3 r4)))
+    (xal-st-report "r5-soundness-regression" pass
+      (if pass "R5-1 match nil fallthrough, R5-2 NaN equal aUnmodelled, R5-3 quoted #(...) vec, R4-13 ->> parity"
+        (cat "r1=" (if r1 "t" "nil") " r2=" (if r2 "t" "nil")
+             " r3=" (if r3 "t" "nil") " r4=" (if r4 "t" "nil"))))))
+
 ;; Runs all offline and Lean-kernel self-test suites sequentially (used when `--jobs 1` or when Lean is absent).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec)
   (let* ((k1 (xal-st-purity-reject))
@@ -12176,8 +12278,9 @@
          (k10 (xal-st-reader-parity))
          (k11 (xal-st-bare-ctor-reject))
          (k12 (xal-st-finish-soundness2 lean-bin tmp-dir (xal-st-prep-soundness2 lean-bin tmp-dir) nil))
-         (k13 (xal-st-finish-thread lean-bin tmp-dir (xal-st-prep-thread lean-bin tmp-dir) nil)))
-    (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13)))
+         (k13 (xal-st-finish-thread lean-bin tmp-dir (xal-st-prep-thread lean-bin tmp-dir) nil))
+         (k14 (xal-st-r5-soundness)))
+    (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14)))
 
 ;; Prepares all Lean self-test files, verifies them concurrently via the actor worker pool, and reports all suites.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs) (!io !fs !exec !actors !try)
@@ -12205,8 +12308,9 @@
          (k10 (xal-st-reader-parity))
          (k11 (xal-st-bare-ctor-reject))
          (k12 (xal-st-finish-soundness2 lean-bin tmp-dir p12 res-map))
-         (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map)))
-    (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13)))
+         (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map))
+         (k14 (xal-st-r5-soundness)))
+    (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14)))
 
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in (opts tmp-dir) (!io !fs !exec !actors !try)
