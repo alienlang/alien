@@ -1,35 +1,51 @@
 ;;; examples/macros_demo.aln -- Standard pure, hygienic macro library showcase
-;;; Demonstrates all 12 macros exported by lib/macros.aln:
+;;; Demonstrates all 16 macros exported by lib/macros.aln:
 ;;;   when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
-;;;   some->, as->, cond->, and-let*
+;;;   some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
 ;;; Run:
 ;;;   build/alien --lib-dir lib --file examples/macros_demo.aln --out-elf /tmp/macros_demo && /tmp/macros_demo --call demo
 
 (import macros)
+(import result :as result)
+
+(type ScoreMap (map str i64))
+
+(newtype Score i64)
 
 ;; Increments a number by 1; used as a bare-symbol step in some-> demos.
-(def- inc (n) (+ n 1))
+(def- inc ((n i64)) -> i64 (+ n 1))
 ;; Doubles a number; used as a bare-symbol step in -> and cond-> demos.
-(def- dbl (n) (* n 2))
+(def- dbl ((n i64)) -> i64 (* n 2))
 
 ;; Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
-(def- lookup-pos (m key)
-  (let ((v (get m key)))
-    (if (and v (> v 0)) v nil)))
+(def- lookup-pos ((m ScoreMap) (key str))
+  (let ((v (map-get-or m key 0)))
+    (if (> v 0) v nil)))
 
 ;; Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
-(def- safe-half (n)
+(def- safe-half ((n i64))
   (if (= (mod n 2) 0) (/ n 2) nil))
 
 ;; Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
-(def- parse-positive (n)
+(def- parse-positive ((n i64)) -> any
   (if (> n 0)
     (cons 'ok n)
     (cons 'err "non-positive")))
 
-;; Exercises all 12 standard macros from lib/macros.aln and returns a tagged summary list.
+;; Wraps positive integers in result/Ok and non-positive ones in result/Err for let-result demos.
+(def- check-pos-res ((n i64)) -> (result/Result i64 str)
+  (if (> n 0)
+    (result/Ok n)
+    (result/Err "non-positive")))
+
+;; Looks up a strictly positive score as a typed Option for let-some and do-with demos.
+(def- lookup-pos-opt ((m ScoreMap) (key str)) -> (result/Option i64)
+  (let ((v (map-get-or m key 0)))
+    (if (> v 0) (result/Some v) (result/None))))
+
+;; Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
 (def demo ()
-  (let* ((scores (map "alpha" 10 "beta" 0))
+  (let* (((scores ScoreMap) (map "alpha" 10 "beta" 0))
          (a (when (> 3 2) 10 11))
          (b (unless nil 22))
          (c (if-let (v (lookup-pos scores "alpha")) (* v 3) 0))
@@ -52,8 +68,24 @@
               t dbl))
          (m (and-let* ((x (lookup-pos scores "alpha"))
                        (y (safe-half x)))
-              (+ x y))))
+              (+ x y)))
+         (nt (score-val (make-score 42)))
+         (lr (let-result ((x (check-pos-res 7))
+                          (y (check-pos-res (+ x 3))))
+               (result/Ok (* y 2))))
+         (ls (let-some ((x (lookup-pos-opt scores "alpha"))
+                        (y (result/Some 5)))
+               (result/Some (+ x y))))
+         (dw (do-with result/option-and-then
+               ((x (lookup-pos-opt scores "alpha"))
+                (_ (result/Some 0))
+                (y (result/Some 2)))
+               (result/Some (* x y)))))
     (list 'macros-ok
           (list 'when a 'unless b 'if-let c 'when-let d)
           (list 'thread e 'doto f 'let-ok g 'cond-let h)
-          (list 'some-ok i 'some-nil j 'as k 'cond l 'and-let m))))
+          (list 'some-ok i 'some-nil j 'as k 'cond l 'and-let m)
+          (list 'newtype nt
+                'let-result (result/result-unwrap-or lr 0)
+                'let-some (result/option-unwrap-or ls 0)
+                'do-with (result/option-unwrap-or dw 0)))))

@@ -7,39 +7,46 @@
   (import exp.str :as s)
   (export ok err ok-p unwrap-or parse-args format-usage)
 
+  (type CliResult (pair sym any))
+  (type SpecMap (map str vec))
+  (type ValMap (map str any))
+  (type MultiMap (map str (list str)))
+  (type UsageRow (pair str str))
+  (type UsageRows (list UsageRow))
+
   ;; ---- Result helpers ----
 
   ;; Wraps a successful value in an (ok . val) result pair.
-  (def ok (v)
+  (def (ok a) ((v a)) -> (pair sym a)
     (cons 'ok v))
 
   ;; Wraps an error message in an (err . msg) result pair.
-  (def err (msg)
+  (def err ((msg str)) -> CliResult
     (cons 'err msg))
 
   ;; Returns t iff r is an (ok . val) result pair.
-  (def ok-p (r)
+  (def ok-p (r) -> bool
     (and (pairp r) (eq (car r) 'ok)))
 
   ;; Unwraps an (ok . val) result or returns default when r is an error or malformed.
-  (def unwrap-or (r default)
+  (def (unwrap-or a) (r (default a)) -> a
     (if (ok-p r) (cdr r) default))
 
   ;; ---- Strict f64 argument validation ----
 
   ;; Tests whether byte b is an ASCII decimal digit '0'..'9'.
-  (def- digit-p (b)
+  (def- digit-p ((b i64)) -> bool
     (and (fx>= b 48) (fx<= b 57)))
 
   ;; Advances past zero or more ASCII decimal digits in raw[i..n).
-  (def- scan-digits (raw i n)
+  (def- scan-digits ((raw str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) i)
       ((digit-p (byte raw i)) (scan-digits raw (fx+ i 1) n))
       (t i)))
 
   ;; Validates optional exponent suffix [eE][+-]?DIGITS reaching exact end n.
-  (def- valid-f64-exp-p (raw i n)
+  (def- valid-f64-exp-p ((raw str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (byte raw i)))
@@ -55,7 +62,7 @@
           nil))))
 
   ;; Validates strict decimal/scientific float syntax (rejecting nan, inf, trailing dot, or junk).
-  (def- valid-f64-str-p (raw)
+  (def- valid-f64-str-p ((raw str)) -> bool
     (let ((n (len raw)))
       (if (fx= n 0)
         nil
@@ -81,7 +88,7 @@
                 (t nil))))))))
 
   ;; Parses a strict finite f64 from raw string, returning (ok . f64) or (err . msg).
-  (def- parse-f64-strict (opt-label raw)
+  (def- parse-f64-strict ((opt-label str) (raw str)) -> CliResult
     (if (not (valid-f64-str-p raw))
       (err (cat "invalid float for " opt-label ": " raw))
       (let* ((v (f64 raw))
@@ -93,21 +100,21 @@
   ;; ---- Spec indexing & validation ----
 
   ;; Tests whether xs is a nil-terminated proper list.
-  (def- proper-list-p (xs)
+  (def- proper-list-p (xs) -> bool
     (cond
       ((null xs) t)
       ((pairp xs) (proper-list-p (cdr xs)))
       (t nil)))
 
   ;; Validates that args is a proper list containing only string tokens.
-  (def- validate-args-strings (xs)
+  (def- validate-args-strings (xs) -> bool
     (cond
       ((null xs) t)
       ((and (pairp xs) (stringp (car xs))) (validate-args-strings (cdr xs)))
       (t nil)))
 
   ;; Tests whether option name bytes contain no '=' or ASCII whitespace.
-  (def- valid-opt-name-chars-p (name i n)
+  (def- valid-opt-name-chars-p ((name str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (byte name i)))
@@ -116,7 +123,7 @@
           (valid-opt-name-chars-p name (fx+ i 1) n)))))
 
   ;; Tests whether name is a valid long option name (non-empty, not "_pos", no leading '-', '=', or whitespace).
-  (def- valid-opt-name-p (name)
+  (def- valid-opt-name-p (name) -> bool
     (and (stringp name)
          (fx> (len name) 0)
          (not (equal name "_pos"))
@@ -124,7 +131,7 @@
          (valid-opt-name-chars-p name 0 (len name))))
 
   ;; Tests whether sym is one of the six supported option kinds.
-  (def- valid-kind-p (k)
+  (def- valid-kind-p (k) -> bool
     (or (eq k 'flag)
         (eq k 'str)
         (eq k 'int)
@@ -133,7 +140,7 @@
         (eq k 'multi-str)))
 
   ;; Normalizes a spec short flag (nil/"" -> nil, "-x" -> "-x", "x" -> "-x") or returns (err . msg).
-  (def- normalize-short (short name)
+  (def- normalize-short (short (name str)) -> CliResult
     (cond
       ((or (null short) (and (stringp short) (fx= (len short) 0))) (ok nil))
       ((not (stringp short))
@@ -147,7 +154,7 @@
       (t (err (cat "invalid short flag for --" name ": " short)))))
 
   ;; Validates and indexes option specs into (by-long by-short init-vals) maps.
-  (def- index-specs-loop (specs by-long by-short vals)
+  (def- index-specs-loop (specs (by-long SpecMap) (by-short SpecMap) (vals ValMap)) -> CliResult
     (cond
       ((null specs)
        (let ((vals2 (if (has vals "help") vals (put vals "help" nil))))
@@ -185,7 +192,7 @@
   ;; ---- Value parsing & option application ----
 
   ;; Parses and validates raw string value according to option kind, returning (ok . parsed) or (err . msg).
-  (def- parse-typed-val (opt-label kind raw)
+  (def- parse-typed-val ((opt-label str) (kind sym) (raw str)) -> CliResult
     (cond
       ((or (eq kind 'str) (eq kind 'multi-str)) (ok raw))
       ((eq kind 'int)
@@ -202,44 +209,44 @@
       (t (err (cat "option " opt-label " does not take a value")))))
 
   ;; Applies a parsed value to vals or multi-rev depending on option kind.
-  (def- apply-opt-val (name kind opt-label raw vals multi-rev)
+  (def- apply-opt-val ((name str) (kind sym) (opt-label str) (raw str) (vals ValMap) (multi-rev MultiMap)) -> CliResult
     (let ((pr (parse-typed-val opt-label kind raw)))
       (cond
         ((not (ok-p pr)) pr)
         ((eq kind 'multi-str)
-         (let ((prev (if (has multi-rev name) (get multi-rev name) nil)))
+         (let ((prev (map-get-or multi-rev name nil)))
            (ok (cons vals (put multi-rev name (cons (cdr pr) prev))))))
         (t (ok (cons (put vals name (cdr pr)) multi-rev))))))
 
   ;; Appends all remaining tokens after '--' directly onto pos-rev.
-  (def- push-all-pos (args pos-rev)
+  (def- push-all-pos ((args (list str)) (pos-rev (list str))) -> (list str)
     (if (null args)
       pos-rev
       (push-all-pos (cdr args) (cons (car args) pos-rev))))
 
   ;; Merges reversed multi-str accumulators into vals in original command-line order.
-  (def- finalize-multis (ks multi-rev vals)
+  (def- finalize-multis ((ks (list str)) (multi-rev MultiMap) (vals ValMap)) -> ValMap
     (if (null ks)
       vals
       (let ((k (car ks)))
         (finalize-multis (cdr ks) multi-rev (put vals k (reverse (get multi-rev k)))))))
 
   ;; Looks up a long option entry, synthesizing the built-in "help" flag when not explicitly specified.
-  (def- lookup-long (name by-long)
+  (def- lookup-long ((name str) (by-long SpecMap))
     (cond
       ((has by-long name) (get by-long name))
       ((equal name "help") (vec "help" 'flag "-h" nil))
       (t nil)))
 
   ;; Looks up a short option entry, synthesizing built-in "-h" only when neither "-h" nor "help" is user-defined.
-  (def- lookup-short (sh by-short by-long)
+  (def- lookup-short ((sh str) (by-short SpecMap) (by-long SpecMap))
     (cond
       ((has by-short sh) (get by-short sh))
       ((and (equal sh "-h") (not (has by-long "help"))) (vec "help" 'flag "-h" nil))
       (t nil)))
 
   ;; Main tail-recursive argument scanner handling long, short, attached, '=', '--', and positional tokens.
-  (def- parse-args-loop (args by-long by-short vals multi-rev pos-rev)
+  (def- parse-args-loop ((args (list str)) (by-long SpecMap) (by-short SpecMap) (vals ValMap) (multi-rev MultiMap) (pos-rev (list str))) -> CliResult
     (if (null args)
       (let ((v2 (finalize-multis (map-keys multi-rev) multi-rev vals)))
         (ok (put v2 "_pos" (reverse pos-rev))))
@@ -308,7 +315,7 @@
            (parse-args-loop rest by-long by-short vals multi-rev (cons tok pos-rev)))))))
 
   ;; Parses CLI string args per specs into (ok . map) with "_pos"/"help" or (err . msg); rejects empty --opt= while allowing --opt "".
-  (def parse-args (args specs)
+  (def parse-args (args specs) -> CliResult
     (if (not (validate-args-strings args))
       (err "exp.cli/parse-args: args must be a proper list of strings")
       (let ((idx (index-specs-loop specs (map) (map) (map))))
@@ -320,7 +327,7 @@
   ;; ---- Usage formatting ----
 
   ;; Returns the placeholder label for a value-taking option kind, or "" for flags.
-  (def- kind-metavar (kind)
+  (def- kind-metavar ((kind sym)) -> str
     (cond
       ((eq kind 'flag) "")
       ((eq kind 'str) " <str>")
@@ -339,14 +346,14 @@
       (t nil)))
 
   ;; Formats the left flag-signature column for one option spec.
-  (def- fmt-opt-lhs (name kind sh-norm)
+  (def- fmt-opt-lhs ((name str) (kind sym) sh-norm) -> str
     (let ((meta (kind-metavar kind)))
       (if sh-norm
         (cat "  " sh-norm ", --" name meta)
         (cat "      --" name meta))))
 
   ;; Formats the right description/default column for one option spec.
-  (def- fmt-opt-rhs (kind default opt-desc)
+  (def- fmt-opt-rhs ((kind sym) default opt-desc) -> str
     (let* ((def-str (cond
                       ((eq kind 'flag) (if default "(default: true)" ""))
                       ((null default) "")
@@ -362,7 +369,7 @@
         (t ""))))
 
   ;; Builds (lhs . rhs) usage rows for validated specs, omitting -h from synthesized --help if already claimed.
-  (def- build-usage-rows (specs has-help has-short-h acc)
+  (def- build-usage-rows ((specs (list any)) (has-help bool) (has-short-h bool) (acc UsageRows)) -> UsageRows
     (if (null specs)
       (let* ((help-lhs (if has-short-h "      --help" "  -h, --help"))
              (acc2 (if has-help
@@ -383,14 +390,14 @@
           (cons row acc)))))
 
   ;; Computes the maximum byte length across the left columns of usage rows.
-  (def- max-lhs-width (rows best)
+  (def- max-lhs-width ((rows UsageRows) (best i64)) -> i64
     (if (null rows)
       best
       (let ((w (len (car (car rows)))))
         (max-lhs-width (cdr rows) (if (fx> w best) w best)))))
 
   ;; Renders aligned option lines from (lhs . rhs) pairs against left column width.
-  (def- render-usage-rows (rows width acc)
+  (def- render-usage-rows ((rows UsageRows) (width i64) (acc (list str))) -> (list str)
     (if (null rows)
       (reverse acc)
       (let* ((lhs (car (car rows)))
@@ -401,7 +408,7 @@
         (render-usage-rows (cdr rows) width (cons line acc)))))
 
   ;; Formats a multi-line CLI usage and options help string for prog, optional desc, and validated specs.
-  (def format-usage (prog desc specs)
+  (def format-usage (prog desc specs) -> str
     (if (not (stringp prog))
       (error "exp.cli/format-usage: prog must be a string")
       (let ((idx (index-specs-loop specs (map) (map) (map))))
