@@ -710,8 +710,8 @@ static bool is_compute_verb(const char *v) {
  * BATCH_RUN Execution with Prevalidation, Last-Use Recycling & Poisoning
  * ------------------------------------------------------------------------- */
 
-#define MAX_BATCH_OPS 1024
-#define MAX_BATCH_HANDLES 256
+#define MAX_BATCH_OPS 8192
+#define MAX_BATCH_HANDLES 1024
 
 static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob_id) {
     RtBlob *b = rt_blob_find(st, blob_id);
@@ -728,7 +728,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         return;
     }
 
-    char *lines[MAX_BATCH_OPS + 8];
+    static char *lines[MAX_BATCH_OPS + 8];
     int nlines = 0;
     char *p = (char *)raw;
     while (*p && nlines < MAX_BATCH_OPS + 8) {
@@ -744,7 +744,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         return;
     }
 
-    char *toks[MAX_BATCH_HANDLES + 8];
+    static char *toks[MAX_BATCH_HANDLES + 8];
     /* Line 0: DONATE <nd> [h...] */
     int nt = split_ws(lines[0], toks, MAX_BATCH_HANDLES + 8);
     uint64_t nd = 0;
@@ -754,7 +754,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed DONATE line");
         return;
     }
-    uint64_t donate_h[MAX_BATCH_HANDLES];
+    static uint64_t donate_h[MAX_BATCH_HANDLES];
     for (uint64_t i = 0; i < nd; ++i) {
         if (!rt_parse_u64(toks[2 + i], &donate_h[i]) || !rt_lookup_handle(st, donate_h[i])) {
             free(raw);
@@ -779,7 +779,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         send_err(fd, req_id, 0, "ERR_PARSE", "malformed OUTPUTS line");
         return;
     }
-    uint64_t out_regs[MAX_BATCH_HANDLES];
+    static uint64_t out_regs[MAX_BATCH_HANDLES];
     for (uint64_t i = 0; i < no; ++i) {
         if (!rt_parse_u64(toks[2 + i], &out_regs[i])) {
             free(raw);
@@ -805,9 +805,9 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
         return;
     }
 
-    bool reg_is_out[MAX_BATCH_OPS];
-    int last_use[MAX_BATCH_OPS];
-    memset(reg_is_out, 0, sizeof(reg_is_out));
+    static bool reg_is_out[MAX_BATCH_OPS];
+    static int last_use[MAX_BATCH_OPS];
+    memset(reg_is_out, 0, k * sizeof(bool));
     for (uint64_t i = 0; i < k; ++i) last_use[i] = -1;
     for (uint64_t i = 0; i < no; ++i) {
         if (out_regs[i] >= k) {
@@ -819,8 +819,8 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     }
 
     /* Prevalidate all ops & compute last_use before running op 0 */
-    char *op_toks[MAX_BATCH_OPS][64];
-    int op_ntoks[MAX_BATCH_OPS];
+    static char *op_toks[MAX_BATCH_OPS][64];
+    static int op_ntoks[MAX_BATCH_OPS];
     for (uint64_t i = 0; i < k; ++i) {
         op_ntoks[i] = split_ws(lines[3 + i], op_toks[i], 64);
         if (op_ntoks[i] < 1) {
@@ -867,8 +867,8 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     }
 
     /* Execute ops 0..k-1 */
-    uint64_t reg_h[MAX_BATCH_OPS];
-    memset(reg_h, 0, sizeof(reg_h));
+    static uint64_t reg_h[MAX_BATCH_OPS];
+    memset(reg_h, 0, k * sizeof(uint64_t));
     char errcode[64];
     char errbuf[256];
     bool mutated_external = false;
@@ -1009,7 +1009,7 @@ static void handle_batch_run(RtState *st, int fd, uint64_t req_id, uint64_t blob
     }
 
     /* Set owner_epoch = st->epoch_depth on outputs and format response */
-    char out_buf[MAX_BATCH_HANDLES * 22 + 16];
+    static char out_buf[MAX_BATCH_HANDLES * 22 + 16];
     size_t pos = 0;
     out_buf[0] = '\0';
     for (uint64_t i = 0; i < no; ++i) {

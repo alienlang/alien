@@ -1,0 +1,228 @@
+;;; lib/exp/ml/optim.aln -- Pure ML optimizers, LR schedules, and gradient clipping
+;;;
+;;; 100% pure (--caps none). Implements SGD (with momentum and weight decay),
+;;; PyTorch-compatible decoupled AdamW, cosine warmup LR schedule, and global
+;;; L2 gradient norm clipping over arbitrary PyTrees.
+
+(module exp.ml.optim
+  (import exp.ml.math_pure :as mp)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.autograd :as ag)
+  (export SgdState make-sgdstate sgdstate-p sgdstate-step sgdstate-bufs
+          AdamState make-adamstate adamstate-p adamstate-step adamstate-m adamstate-v
+          sgd-init sgd-step
+          adamw-init adamw-step
+          cosine-warmup-lr
+          global-grad-norm clip-grad-norm-with-total clip-grad-norm)
+
+  ;; Optimizer state for SGD with momentum buffers.
+  (struct SgdState
+    (step i64)
+    (bufs any))
+
+  ;; Optimizer state for AdamW with first and second moment PyTrees.
+  (struct AdamState
+    (step i64)
+    (m any)
+    (v any))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns a PyTree of zero tensors matching the shape and dtype of each leaf in params.
+  (def- zeros-like-tree ((params any)) -> any
+    (ag/tree-map (lambda (p) (ten/tensor-zeros (ten/tensor-shape p) (ten/tensor-dtype p))) params))
+
+  ;; Returns t iff dt is a floating-point tensor dtype.
+  (def- float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'f16) (eq dt 'bf16)))
+
+  ;; Casts gradient tensor g to match param tensor p's dtype when both are float, else errors on mismatch.
+  (def- cast-grad-to-param ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+    (let ((pdt (ten/tensor-dtype p))
+          (gdt (ten/tensor-dtype g)))
+      (cond
+        ((eq pdt gdt) g)
+        ((and (float-dtype-p pdt) (float-dtype-p gdt)) (ops/t-cast g pdt))
+        (t (error "optim: parameter and gradient dtypes do not match")))))
+
+  ;; Casts tensor x to target dtype dt if it differs.
+  (def- cast-if-needed ((x ten/Tensor) (dt sym)) -> ten/Tensor
+    (if (eq (ten/tensor-dtype x) dt)
+      x
+      (ops/t-cast x dt)))
+
+  ;; Accumulates the sum of squared elements across a list of gradient tensors in target-dt.
+  (def- sum-sq-leaves ((leaves (list ten/Tensor)) (acc ten/Tensor) (target-dt sym)) -> ten/Tensor
+    (if (null leaves)
+      acc
+      (let* ((g (car leaves))
+             (sq (cast-if-needed (ops/t-sum (ops/t-mul g g) nil nil) target-dt)))
+        (sum-sq-leaves (cdr leaves) (ops/t-add acc sq) target-dt))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SGD optimizer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an SgdState with step 0 and zero momentum buffers matching params.
+  (def sgd-init ((params any)) -> SgdState
+    (make-sgdstate 0 (zeros-like-tree params)))
+
+  ;; Performs one SGD update with optional momentum and L2 weight decay, returning (new-params . new-state).
+  (def sgd-step ((params any) (grads any) (state SgdState) (lr f64) (momentum f64) (weight-decay f64)) -> (pair any SgdState)
+    (let* ((step (sgdstate-step state)))
+      (cond
+        ((fx< step 0) (error "sgd-step: step must be non-negative"))
+        ((f64< lr 0.0) (error "sgd-step: lr must be non-negative"))
+        (t
+         (let* ((step1 (fx+ step 1))
+                (bufs (sgdstate-bufs state))
+                (aligned-grads (ag/tree-map2 cast-grad-to-param params grads))
+                (eff-grads (if (f64= weight-decay 0.0)
+                             aligned-grads
+                             (ag/tree-map2
+                               (lambda (p g)
+                                 (let* ((dt (ten/tensor-dtype p)))
+                                   (ops/t-add g (ops/t-mul (ten/tensor-full '() dt weight-decay) p))))
+                               params aligned-grads)))
+                (new-bufs
+                  (cond
+                    ((f64= momentum 0.0) bufs)
+                    ((fx= step 0) eff-grads)
+                    (t
+                     (ag/tree-map2
+                       (lambda (b g)
+                         (let* ((dt (ten/tensor-dtype g))
+                                (b1 (cast-if-needed b dt)))
+                           (ops/t-add (ops/t-mul (ten/tensor-full '() dt momentum) b1) g)))
+                       bufs eff-grads))))
+                (upd-tree (if (f64= momentum 0.0) eff-grads new-bufs))
+                (new-params (ag/tree-map2
+                              (lambda (p u)
+                                (let* ((dt (ten/tensor-dtype p))
+                                       (u1 (cast-if-needed u dt)))
+                                  (ops/t-sub p (ops/t-mul (ten/tensor-full '() dt lr) u1))))
+                              params upd-tree)))
+           (cons new-params (make-sgdstate step1 new-bufs)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AdamW optimizer (exact PyTorch decoupled weight decay)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an AdamState with step 0 and zero first/second moment PyTrees matching params.
+  (def adamw-init ((params any)) -> AdamState
+    (make-adamstate 0 (zeros-like-tree params) (zeros-like-tree params)))
+
+  ;; Performs one AdamW update with decoupled weight decay, returning (new-params . new-state).
+  (def adamw-step ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (pair any AdamState)
+    (let* ((step (adamstate-step state)))
+      (cond
+        ((fx< step 0) (error "adamw-step: step must be non-negative"))
+        ((f64< lr 0.0) (error "adamw-step: lr must be non-negative"))
+        ((or (f64< beta1 0.0) (not (f64< beta1 1.0)))
+         (error "adamw-step: beta1 must be in [0.0, 1.0)"))
+        ((or (f64< beta2 0.0) (not (f64< beta2 1.0)))
+         (error "adamw-step: beta2 must be in [0.0, 1.0)"))
+        ((not (f64> eps 0.0)) (error "adamw-step: eps must be positive"))
+        (t
+         (let* ((step1 (fx+ step 1))
+                (bc1 (f64- 1.0 (mp/pow beta1 (f64 step1))))
+                (bc2 (f64- 1.0 (mp/pow beta2 (f64 step1))))
+                (one-m-b1 (f64- 1.0 beta1))
+                (one-m-b2 (f64- 1.0 beta2))
+                (decay (f64- 1.0 (f64* lr weight-decay)))
+                (aligned-grads (ag/tree-map2 cast-grad-to-param params grads))
+                (new-m (ag/tree-map2
+                         (lambda (m g)
+                           (let* ((dt (ten/tensor-dtype g))
+                                  (m0 (cast-if-needed m dt)))
+                             (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta1) m0)
+                                        (ops/t-mul (ten/tensor-full '() dt one-m-b1) g))))
+                         (adamstate-m state) aligned-grads))
+                (new-v (ag/tree-map2
+                         (lambda (v g)
+                           (let* ((dt (ten/tensor-dtype g))
+                                  (v0 (cast-if-needed v dt)))
+                             (ops/t-add (ops/t-mul (ten/tensor-full '() dt beta2) v0)
+                                        (ops/t-mul (ten/tensor-full '() dt one-m-b2) (ops/t-mul g g)))))
+                         (adamstate-v state) aligned-grads))
+                (step-delta (ag/tree-map2
+                              (lambda (m1 v1)
+                                (let* ((dt (ten/tensor-dtype m1))
+                                       (acc-dt (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
+                                       (m-acc (cast-if-needed m1 acc-dt))
+                                       (v-acc (cast-if-needed v1 acc-dt))
+                                       (m-hat (ops/t-div m-acc (ten/tensor-full '() acc-dt bc1)))
+                                       (v-hat (ops/t-div v-acc (ten/tensor-full '() acc-dt bc2)))
+                                       (denom (ops/t-add (ops/t-sqrt v-hat) (ten/tensor-full '() acc-dt eps)))
+                                       (delta (ops/t-mul (ten/tensor-full '() acc-dt lr) (ops/t-div m-hat denom))))
+                                  (cast-if-needed delta dt)))
+                              new-m new-v))
+                (new-params (ag/tree-map2
+                              (lambda (p delta)
+                                (let* ((dt (ten/tensor-dtype p))
+                                       (d1 (cast-if-needed delta dt)))
+                                  (ops/t-sub (ops/t-mul p (ten/tensor-full '() dt decay)) d1)))
+                              params step-delta)))
+           (cons new-params (make-adamstate step1 new-m new-v)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Learning rate schedule
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes learning rate with linear warmup for step < warmup-steps and cosine decay to min-lr.
+  (def cosine-warmup-lr ((step i64) (warmup-steps i64) (total-steps i64) (max-lr f64) (min-lr f64)) -> f64
+    (cond
+      ((fx< warmup-steps 0) (error "cosine-warmup-lr: warmup-steps must be non-negative"))
+      ((fx<= total-steps 0) (error "cosine-warmup-lr: total-steps must be positive"))
+      ((fx< step 0) 0.0)
+      ((fx>= step total-steps) min-lr)
+      ((and (fx> warmup-steps 0) (fx< step warmup-steps))
+       (f64* max-lr (f64/ (f64 (fx+ step 1)) (f64 warmup-steps))))
+      (t
+       (let* ((decay-steps (fx- total-steps warmup-steps)))
+         (if (fx<= decay-steps 0)
+           max-lr
+           (let* ((progress (f64/ (f64 (fx- step warmup-steps)) (f64 decay-steps)))
+                  (cos-val (mp/cos (f64* 3.141592653589793 progress)))
+                  (coeff (f64* 0.5 (f64+ 1.0 cos-val))))
+             (f64+ min-lr (f64* coeff (f64- max-lr min-lr)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Gradient norm and clipping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes the global L2 norm sqrt(sum_over_leaves(sum(g * g))) as a scalar Tensor.
+  (def global-grad-norm ((grads any)) -> ten/Tensor
+    (let* ((leaves (ag/tree-leaves grads)))
+      (if (null leaves)
+        (ten/tensor-full '() 'f32 0.0)
+        (let* ((first-g (car leaves))
+               (first-dt (ten/tensor-dtype first-g))
+               (target-dt (if (or (eq first-dt 'f16) (eq first-dt 'bf16)) 'f32 first-dt))
+               (first-sq (cast-if-needed (ops/t-sum (ops/t-mul first-g first-g) nil nil) target-dt))
+               (total-sq (sum-sq-leaves (cdr leaves) first-sq target-dt)))
+          (ops/t-sqrt total-sq)))))
+
+  ;; Scales every gradient leaf by min(1.0, max-norm / (total-norm + 1e-6)), returning (clipped . total-norm).
+  (def clip-grad-norm-with-total ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> (pair any ten/Tensor)
+    (if (f64< max-norm 0.0)
+      (error "clip-grad-norm-with-total: max-norm must be non-negative")
+      (let* ((dt (ten/tensor-dtype total-norm))
+             (eps-t (ten/tensor-full '() dt 1e-6))
+             (max-t (ten/tensor-full '() dt max-norm))
+             (one-t (ten/tensor-full '() dt 1.0))
+             (clip-coef (ops/t-min one-t (ops/t-div max-t (ops/t-add total-norm eps-t))))
+             (clipped (ag/tree-map
+                        (lambda (g)
+                          (let* ((gdt (ten/tensor-dtype g))
+                                 (c (if (eq gdt dt) clip-coef (ops/t-cast clip-coef gdt))))
+                            (ops/t-mul g c)))
+                        grads)))
+        (cons clipped total-norm))))
+
+  ;; Computes global gradient L2 norm and clips all gradient leaves to max-norm, returning (clipped . total-norm).
+  (def clip-grad-norm ((grads any) (max-norm f64)) -> (pair any ten/Tensor)
+    (clip-grad-norm-with-total grads (global-grad-norm grads) max-norm)))
