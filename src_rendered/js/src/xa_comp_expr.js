@@ -72,7 +72,10 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
  * Discovered pure macro (via alien-fmt --discover-macros)
  * Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
  */
-defmacro(xaCtxRestoreCar, saved(res), quasiquote(xaCtxRestoreSlot(unquote(saved), head(unquote(res)))));
+// macro
+function xaCtxRestoreCar(saved, res) {
+  return [sym("xa-ctx-restore-slot"), saved, [sym("car"), res]];
+}
 
 /** Append a single encoded IR instruction into the current compilation module's code buffer. */
 function xaEmitSeq(mod, ins) {

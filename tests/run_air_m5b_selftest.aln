@@ -538,8 +538,119 @@
                                  (_eq3 (assert-eq "hello_pure --xao-cache a64 mismatch" h-xao h-elf)))
                           (cons t (cons (fx+ p4 2) h-elf)))
                         (progn
-                          (print "[SKIP] air-m5b multi-module XAO6 qemu-aarch64 run: qemu-aarch64 not found")
+                          (print "[SKIP] air-m5b multi-module XAO7 qemu-aarch64 run: qemu-aarch64 not found")
                           (cons t (cons p4 ""))))))))))))))))
+
+;; Count non-overlapping occurrences of `needle` inside `text` starting at `pos`.
+(def bt-count-substr (text needle pos acc)
+  (let ((hit (string-find text needle pos)))
+    (if (fx< hit 0)
+      acc
+      (bt-count-substr text needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Return t iff every substring in `parts` appears in `text` in strictly increasing byte order from `pos`.
+(def bt-order-ok-p (text parts pos)
+  (if (null parts)
+    t
+    (let ((hit (string-find text (car parts) pos)))
+      (if (fx< hit 0)
+        nil
+        (bt-order-ok-p text (cdr parts) (fx+ hit (len (car parts))))))))
+
+;; Check multi-module XAO7 backtrace symbolization, --call privacy, and init-barrier dedup on one linked pair.
+(def check-xao7-bt-pair (tag pfx app top gc-args) !exec
+  (let* ((rp (sh/exec-cmd (append pfx (append (cons app gc-args) (list "--call" "main-priv"))) ""))
+         (bp (cat (at rp 1) (at rp 2)))
+         (rl (sh/exec-cmd (append pfx (append (cons app gc-args) (list "--call" "main-lam"))) ""))
+         (bl (cat (at rl 1) (at rl 2)))
+         (rpriv (sh/exec-cmd (append pfx (list app "--call" "secret-boom" "--args" "(5)")) ""))
+         (rt (sh/exec-cmd (append pfx (cons top gc-args)) ""))
+         (bt (cat (at rt 1) (at rt 2)))
+         (ecnt (bt-count-substr bt "at entry-fn" 0 0)))
+    (cond
+      ((or (fx= (at rp 0) 0)
+           (not (bt-order-ok-p bp (list "boom-private" "at secret-boom" "at entry-fn" "at main-priv") 0)))
+       (cons nil (cat tag " private def- backtrace mismatch: " bp)))
+      ((s/contains bp "at unrelated-pub")
+       (cons nil (cat tag " private def- blamed unrelated-pub: " bp)))
+      ((or (fx= (at rl 0) 0)
+           (not (bt-order-ok-p bl (list "boom-lam" "at secret-lam" "at entry-lam" "at main-lam") 0)))
+       (cons nil (cat tag " lifted-lambda backtrace mismatch: " bl)))
+      ((s/contains bl "at unrelated-pub")
+       (cons nil (cat tag " lifted-lambda blamed unrelated-pub: " bl)))
+      ((fx= (at rpriv 0) 0)
+       (cons nil (cat tag " private def- secret-boom was callable via --call")))
+      ((or (fx= (at rt 0) 0)
+           (not (bt-order-ok-p bt (list "boom-top" "at secret-boom" "at entry-fn") 0)))
+       (cons nil (cat tag " top-level init backtrace mismatch: " bt)))
+      ((s/contains bt "at unrelated-pub")
+       (cons nil (cat tag " top-level init blamed unrelated-pub: " bt)))
+      ((not (fx= ecnt 1))
+       (cons nil (cat tag " top-level init entry-fn frame count expected 1, got " (str ecnt) ": " bt)))
+      (t (cons t t)))))
+
+;; Run Section 2b: multi-module XAO7 BTBL backtrace checks on legacy x86-64, air-m4b, and aarch64-linux (+2 / +3 with qemu).
+(def run-section-2b (cfg w pass-cnt) (!io !fs !exec)
+  (let* ((comp (at cfg 0))
+         (link (at cfg 2))
+         (qemu (at cfg 4))
+         (btdir (sh/path-join w "bt"))
+         (cache (sh/path-join w "cache"))
+         (ma (sh/path-join btdir "mod_a.aln"))
+         (mb (sh/path-join btdir "mod_b.aln"))
+         (mt (sh/path-join btdir "mod_top.aln"))
+         (aman (sh/path-join btdir "app.manifest"))
+         (tman (sh/path-join btdir "top.manifest"))
+         (app-x64 (sh/path-join btdir "app_x64"))
+         (top-x64 (sh/path-join btdir "top_x64"))
+         (app-m4b (sh/path-join btdir "app_m4b"))
+         (top-m4b (sh/path-join btdir "top_m4b"))
+         (app-a64 (sh/path-join btdir "app_a64"))
+         (top-a64 (sh/path-join btdir "top_a64")))
+    (if (not (sh/mkdir-p btdir))
+      (cons nil (cat "failed to create " btdir))
+      (progn
+        (write-file ma
+          (cat "(def unrelated-pub ((x i64)) (+ x 1))\n"
+               "(def- secret-boom ((x i64)) (if (> x 0) (error \"boom-private\") x))\n"
+               "(def- secret-lam ((k i64)) (lambda (y) (if (> (+ y k) 0) (error \"boom-lam\") y)))\n"
+               "(def- secret-wrap ((x i64)) (let ((f (secret-lam 1))) (+ 1 (f x))))\n"
+               "(def entry-fn ((x i64)) (+ 1 (secret-boom x)))\n"
+               "(def entry-lam ((x i64)) (+ 1 (secret-wrap x)))\n"))
+        (write-file mb
+          (cat "(def main-priv () (+ 1 (entry-fn 5)))\n"
+               "(def main-lam () (+ 1 (entry-lam 5)))\n"))
+        (write-file aman (cat ma "\n" mb "\n"))
+        (write-file mt
+          (cat "(def unrelated-pub ((x i64)) (+ x 1))\n"
+               "(def- secret-boom ((x i64)) (if (> x 0) (error \"boom-top\") x))\n"
+               "(def entry-fn ((x i64)) (if (> x 1) (+ 1 (entry-fn (- x 1))) (+ 1 (secret-boom x))))\n"
+               "(entry-fn 1)\n"))
+        (write-file tman (cat mt "\n"))
+        (let-ok ((_1 (run-ok "bt link x64 app"
+                             (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app-x64)))
+                 (_2 (run-ok "bt link x64 top"
+                             (list link "--compiler" comp "--cache-dir" cache "--manifest" tman "--out-elf" top-x64)))
+                 (_3 (run-ok "bt link air-m4b app"
+                             (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" aman "--out-elf" app-m4b)))
+                 (_4 (run-ok "bt link air-m4b top"
+                             (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" tman "--out-elf" top-m4b)))
+                 (_5 (run-ok "bt link a64 app"
+                             (list link "--compiler" comp "--target" "aarch64-linux" "--cache-dir" cache "--manifest" aman "--out-elf" app-a64)))
+                 (_6 (run-ok "bt link a64 top"
+                             (list link "--compiler" comp "--target" "aarch64-linux" "--cache-dir" cache "--manifest" tman "--out-elf" top-a64)))
+                 (_h1 (check-a64-elf-hdr app-a64))
+                 (_h2 (check-a64-elf-hdr top-a64))
+                 (_bx (check-xao7-bt-pair "x86-64 XAO7" nil app-x64 top-x64 nil))
+                 (_bm (check-xao7-bt-pair "air-m4b XAO7" nil app-m4b top-m4b (list "--gc-size" "65536"))))
+          (let ((p2 (fx+ pass-cnt 2)))
+            (if (not (null qemu))
+              (let-ok ((_ba (check-xao7-bt-pair "aarch64 XAO7" (list qemu) app-a64 top-a64 nil))
+                       (_ba64 (check-xao7-bt-pair "aarch64 XAO7 GC64K" (list qemu) app-a64 top-a64 (list "--gc-size" "65536"))))
+                (cons t (fx+ p2 1)))
+              (progn
+                (print "[SKIP] air-m5b XAO7 aarch64 backtrace check: qemu-aarch64 not found")
+                (cons t p2)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 3: AArch64 W^X JIT Package + Live Qemu + 3b / 3c / 3d (+4 / +5)
@@ -873,7 +984,8 @@
 (def run-selftest (cfg w) (!io !fs !exec)
   (let ((res (let-ok ((p1 (run-section-1 cfg 0))
                       (s2 (run-section-2 cfg w p1))
-                      (p3a (run-section-3a cfg w (car s2)))
+                      (p2b (run-section-2b cfg w (car s2)))
+                      (p3a (run-section-3a cfg w p2b))
                       (p3 (run-section-3bcd cfg w p3a))
                       (p4 (run-section-4 p3))
                       (p5 (run-section-5 cfg w p4))

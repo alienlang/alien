@@ -41,7 +41,7 @@ function xaSysTagTest(nm, imm) {
  * INIT is the accumulator setup: ((set rax 7)) for rt_rev_slow; rt_frev_copy is entered with rax = nil already
  */
 function xaSysRevCopyRoutine(nm, group, init) {
-  return [nm, null, quasiquote(result(rax)(mayGc(), extern("rt_sandbox_tick", nogc), prologue(5n, 0n), store64(rbp, -40n, rdi), unquoteSplicing(init), store64(rbp, -48n, rax), loop(call("rt_sandbox_tick"), set(r8, load64(rbp, -40n)), set(rcx, r8), (al_truthy(rcx) ? 7n : null), breakIf(ne(rcx, 1n)), set(rdi, load64(r8, 7n)), set(rdx, load64(r8, 15n)), store64(rbp, -40n, rdx), set(rsi, load64(rbp, -48n)), call("rt_b_cons"), store64(rbp, -48n, rax)), set(rax, load64(rbp, -48n)), epilogue())), group];
+  return [nm, null, [[sym("result"), sym("rax")], [sym("may-gc")], [sym("extern"), "rt_sandbox_tick", sym("nogc")], [sym("prologue"), 5n, 0n], [sym("store64"), sym("rbp"), -40n, sym("rdi")], ...init, [sym("store64"), sym("rbp"), -48n, sym("rax")], [sym("loop"), [sym("call"), "rt_sandbox_tick"], [sym("set"), sym("r8"), [sym("load64"), sym("rbp"), -40n]], [sym("set"), sym("rcx"), sym("r8")], [sym("and"), sym("rcx"), 7n], [sym("break-if"), [sym("ne"), sym("rcx"), 1n]], [sym("set"), sym("rdi"), [sym("load64"), sym("r8"), 7n]], [sym("set"), sym("rdx"), [sym("load64"), sym("r8"), 15n]], [sym("store64"), sym("rbp"), -40n, sym("rdx")], [sym("set"), sym("rsi"), [sym("load64"), sym("rbp"), -48n]], [sym("call"), "rt_b_cons"], [sym("store64"), sym("rbp"), -48n, sym("rax")]], [sym("set"), sym("rax"), [sym("load64"), sym("rbp"), -48n]], [sym("epilogue")]], group];
 }
 
 /**
@@ -1345,7 +1345,10 @@ function xaRtBcloSteps(specs, acc) {
 }
 
 /** Macro generating a ->> chain of xa-rt-data-bclo emissions from compact builtin closure specifications. */
-defmacro(xaRtBcloChain, acc(_rest, specs), cons(sym("->>"), cons(acc, xaRtBcloSteps(specs, null))));
+// macro
+function xaRtBcloChain(acc, ...specs) {
+  return cons(sym("->>"), cons(acc, xaRtBcloSteps(specs, null)));
+}
 
 /** Emits static builtin closure descriptors for packed f32/i32/u8 vectors and parallel/future combinators. */
 function xaRtEmitBuiltinClosPart4Onto(acc) {
@@ -1395,7 +1398,10 @@ function xaRtJitExpList(specs, acc) {
 }
 
 /** Macro expanding a compact symbol-name and :range specification into a runtime list expression. */
-defmacro(xaRtJitSymList, _rest(specs), xaRtJitExpList(specs, null));
+// macro
+function xaRtJitSymList(...specs) {
+  return xaRtJitExpList(specs, null);
+}
 
 /** Macro helper splitting builtin suffix specs into parallel rt_b_* function and rt_clo_* closure symbol lists. */
 // local
@@ -1427,13 +1433,11 @@ function xaRtJitBcSplit(specs, bacc, cacc) {
 }
 
 /** Macro defining a pair of thunks returning rt_b_* and rt_clo_* JIT export symbol lists. */
-defmacro(xaRtDefJitBcGroup, bname(cname, _rest, specs), (() => {
+// macro
+function xaRtDefJitBcGroup(bname, cname, ...specs) {
   const bc = xaRtJitBcSplit(specs, null, null);
-  return quasiquote((() => {
-  def(unquote(bname), null, unquote(head(bc)));
-  return def(unquote(cname), null, unquote(tail(bc)));
-})());
-})());
+  return [sym("progn"), [sym("def"), bname, null, head(bc)], [sym("def"), cname, null, tail(bc)]];
+}
 
 /** Macro helper prepending a fixed prefix (rt_b_ or rt_clo_) to each suffix string in a list. */
 // local
@@ -1446,11 +1450,12 @@ function xaRtJitCatPfx(pfx, sfxs, acc) {
 }
 
 /** Macro defining a single thunk returning both rt_b_* and rt_clo_* JIT symbol names for a suffix list. */
-defmacro(xaRtDefJitBcCat, name(_rest, sfxs), (() => {
+// macro
+function xaRtDefJitBcCat(name, ...sfxs) {
   const acc1 = xaRtJitCatPfx("rt_b_", sfxs, null);
   const acc2 = xaRtJitCatPfx("rt_clo_", sfxs, acc1);
-  return quasiquote(def(unquote(name), null, unquote(cons(sym("list"), reverse(acc2)))));
-})());
+  return [sym("def"), name, null, cons(sym("list"), reverse(acc2))];
+}
 
 /** Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code. */
 function xaRtJitSymsCore() {

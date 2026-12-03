@@ -194,7 +194,7 @@ function macros__expandLetOk(bnds, body, rgs, vgs, idx) {
     const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
     const vsym = stringToSymbol((String(vgs) + ("_" + String(idx))));
     const rest = macros__expandLetOk(tail(bnds), body, rgs, vgs, (idx + 1n));
-    return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), null, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), true]], [sym("_"), null]], rsym, [sym("let"), [[var_, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), true, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), quasiquote((() => { throw new Error("let-ok: expected ok/err result"); })())]]]], rest]]];
+    return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), null, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), true]], [sym("_"), null]], rsym, [sym("let"), [[var_, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), true, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]]]], rest]]];
   }
 }
 
@@ -464,107 +464,129 @@ function macros__expandDoWith(bf, bnds, body, dgs, idx) {
 }
 
 /** Evaluates body forms in sequence when cond is truthy and returns nil otherwise. */
-defmacro(when, null, ((body === null) ? quasiquote((al_truthy(unquote(cond)) ? null : null)) : ((tail(body) === null) ? quasiquote((al_truthy(unquote(cond)) ? unquote(head(body)) : null)) : quasiquote((al_truthy(unquote(cond)) ? unquoteSplicing(body) : null)))));
+// macro
+function macros__when(cond, ...body) {
+  if ((body === null)) {
+    return [sym("if"), cond, null, null];
+  } else if ((tail(body) === null)) {
+    return [sym("if"), cond, head(body), null];
+  } else {
+    return [sym("if"), cond, [sym("progn"), ...body], null];
+  }
+}
 
 /** Evaluates body forms in sequence only when cond is nil, returning nil when truthy. */
-defmacro(unless, null, ((body === null) ? quasiquote((al_truthy(unquote(cond)) ? null : null)) : ((tail(body) === null) ? quasiquote((al_truthy(unquote(cond)) ? null : unquote(head(body)))) : quasiquote((al_truthy(unquote(cond)) ? null : unquoteSplicing(body))))));
+// macro
+function macros__unless(cond, ...body) {
+  if ((body === null)) {
+    return [sym("if"), cond, null, null];
+  } else if ((tail(body) === null)) {
+    return [sym("if"), cond, null, head(body)];
+  } else {
+    return [sym("if"), cond, null, [sym("progn"), ...body]];
+  }
+}
 
 /**
  * Evaluates the binding expression once into a hygienic temp; binds the var in then if truthy,
  * or evaluates the optional single else expression (default nil) otherwise.
  */
-defmacro(ifLet, bnd(then, _rest, else_), (() => {
+// macro
+function macros__ifLet(bnd, then, ...else_) {
   const _ok = macros__checkBindingPair(bnd, "if-let");
   if ((pairp(else_) && pairp(tail(else_)))) {
     throw new Error("if-let: expected at most 1 else expression");
   } else {
     const elseExpr = ((else_ === null) ? null : head(else_));
-    return quasiquote((() => {
-  const val_ = unquote(nth(1n, bnd));
-  if (al_truthy(val_)) {
-    const unquote = val_;
-    return unquote(then);
-  } else {
-    return unquote(elseExpr);
+    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], then], elseExpr]];
   }
-})());
-  }
-})());
+}
 
 /** Evaluates the binding expression once and runs body with the var bound when truthy, else nil. */
-defmacro(whenLet, bnd(_rest, body), (() => {
+// macro
+function macros__whenLet(bnd, ...body) {
   const _ok = macros__checkBindingPair(bnd, "when-let");
   if ((body === null)) {
-    return quasiquote((() => {
-  const val_ = unquote(nth(1n, bnd));
-  if (al_truthy(val_)) {
-    return null;
-  } else {
-    return null;
-  }
-})());
+    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), null, null]];
   } else if ((tail(body) === null)) {
-    return quasiquote((() => {
-  const val_ = unquote(nth(1n, bnd));
-  if (al_truthy(val_)) {
-    const unquote = val_;
-    return unquote(head(body));
+    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], head(body)], null]];
   } else {
-    return null;
+    return [sym("let"), [[sym("val#"), nth(1n, bnd)]], [sym("if"), sym("val#"), [sym("let"), [[head(bnd), sym("val#")]], [sym("progn"), ...body]], null]];
   }
-})());
-  } else {
-    return quasiquote((() => {
-  const val_ = unquote(nth(1n, bnd));
-  if (al_truthy(val_)) {
-    const unquote = val_;
-    return unquoteSplicing(body);
-  } else {
-    return null;
-  }
-})());
-  }
-})());
+}
 
 /** Thread-first macro: pipes x as the first argument through each successive step form or symbol. */
-defmacro(to, x(_rest, steps), macros__threadFirstLoop(x, steps));
+// macro
+function macros__to(x, ...steps) {
+  return macros__threadFirstLoop(x, steps);
+}
 
 /** Evaluates expr once, threads it as the first argument into each step, and returns that original value. */
-defmacro(doto, expr(_rest, steps), ((steps === null) ? expr : (() => {
-  const vs = quasiquote(v_);
-  const forms = macros__dotoSteps(vs, steps, null);
-  return quasiquote((() => {
-  const unquote = unquote(expr);
-  unquoteSplicing(forms);
-  return unquote(vs);
-})());
-})()));
+// macro
+function macros__doto(expr, ...steps) {
+  if ((steps === null)) {
+    return expr;
+  } else {
+    const vs = sym("v#");
+    const forms = macros__dotoSteps(vs, steps, null);
+    return [sym("let"), [[vs, expr]], ...forms, vs];
+  }
+}
 
 /** Sequential result-unwrapping let* that short-circuits on (err . _)/(nil . _)/#(err _) values. */
-defmacro(letOk, bnds(_rest, body), ((macros__properListP(bnds) === null) ? (() => { throw new Error("let-ok: bindings must be a proper list"); })() : (() => {
-  const _ok = macros__checkBndsFor(bnds, "let-ok");
-  return macros__expandLetOk(bnds, body, quasiquote(r_), quasiquote(v_), 0n);
-})()));
+// macro
+function macros__letOk(bnds, ...body) {
+  if ((macros__properListP(bnds) === null)) {
+    throw new Error("let-ok: bindings must be a proper list");
+  } else {
+    const _ok = macros__checkBndsFor(bnds, "let-ok");
+    return macros__expandLetOk(bnds, body, sym("r#"), sym("v#"), 0n);
+  }
+}
 
 /** Sequential conditional binding form executing the first truthy clause, with optional final (else ...). */
-defmacro(condLet, _rest(clauses), macros__expandCondLet(clauses, quasiquote(t_), 0n));
+// macro
+function macros__condLet(...clauses) {
+  return macros__expandCondLet(clauses, sym("t#"), 0n);
+}
 
 /** Nil-safe thread-first pipeline that short-circuits and returns nil if x or any step yields nil. */
-defmacro(someTo, x(_rest, forms), ((macros__properListP(forms) === null) ? (() => { throw new Error("some->: steps must be a proper list"); })() : macros__expandSomeThread(x, forms, quasiquote(s_), 0n)));
+// macro
+function macros__someTo(x, ...forms) {
+  if ((macros__properListP(forms) === null)) {
+    throw new Error("some->: steps must be a proper list");
+  } else {
+    return macros__expandSomeThread(x, forms, sym("s#"), 0n);
+  }
+}
 
 /** Threads expr through forms by re-binding name in a let*, allowing placement in any argument slot. */
-defmacro(asTo, expr(name, _rest, forms), ((macros__validBinderP(name) === null) ? (() => { throw new Error(("as->: invalid binding variable " + formatSexp(name))); })() : ((macros__properListP(forms) === null) ? (() => { throw new Error("as->: forms must be a proper list"); })() : ((forms === null) ? expr : quasiquote((() => {
-  const unquote = unquote(expr);
-  const unquoteSplicing = macros__asThreadBindings(name, forms);
-  return unquote(name);
-})())))));
+// macro
+function macros__asTo(expr, name, ...forms) {
+  if ((macros__validBinderP(name) === null)) {
+    throw new Error(("as->: invalid binding variable " + formatSexp(name)));
+  } else if ((macros__properListP(forms) === null)) {
+    throw new Error("as->: forms must be a proper list");
+  } else if ((forms === null)) {
+    return expr;
+  } else {
+    return [sym("let*"), [[name, expr], ...(macros__asThreadBindings(name, forms))], name];
+  }
+}
 
 /** Threads expr through test/form pairs, applying each step (thread-first) only when its test is truthy. */
-defmacro(condTo, expr(_rest, clauses), ((macros__properListP(clauses) === null) ? (() => { throw new Error("cond->: clauses must be a proper list"); })() : ((clauses === null) ? expr : (() => {
-  const vgs = quasiquote(v_);
-  const v0 = stringToSymbol((String(vgs) + "_0"));
-  return [sym("let"), [[v0, expr]], macros__expandCondThread(v0, clauses, vgs, 1n)];
-})())));
+// macro
+function macros__condTo(expr, ...clauses) {
+  if ((macros__properListP(clauses) === null)) {
+    throw new Error("cond->: clauses must be a proper list");
+  } else if ((clauses === null)) {
+    return expr;
+  } else {
+    const vgs = sym("v#");
+    const v0 = stringToSymbol((String(vgs) + "_0"));
+    return [sym("let"), [[v0, expr]], macros__expandCondThread(v0, clauses, vgs, 1n)];
+  }
+}
 
 /**
  * SRFI-2 style short-circuiting sequential let*.
@@ -575,34 +597,44 @@ defmacro(condTo, expr(_rest, clauses), ((macros__properListP(clauses) === null) 
  *   - empty body, non-empty bindings -> returns the last bound var's value
  *   - empty bindings and empty body -> returns t
  */
-defmacro(andLetStar, bindings(_rest, body), ((macros__properListP(bindings) === null) ? (() => { throw new Error("and-let*: bindings must be a proper list"); })() : ((macros__properListP(body) === null) ? (() => { throw new Error("and-let*: body must be a proper list"); })() : (() => {
-  const _ok = macros__checkBndsFor(bindings, "and-let*");
-  return macros__expandAndLet(bindings, body, quasiquote(a_), 0n, null);
-})())));
+// macro
+function macros__andLetStar(bindings, ...body) {
+  if ((macros__properListP(bindings) === null)) {
+    throw new Error("and-let*: bindings must be a proper list");
+  } else if ((macros__properListP(body) === null)) {
+    throw new Error("and-let*: body must be a proper list");
+  } else {
+    const _ok = macros__checkBndsFor(bindings, "and-let*");
+    return macros__expandAndLet(bindings, body, sym("a#"), 0n, null);
+  }
+}
 
 /**
  * Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
  * or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
  */
-defmacro(letResult, arg1(_rest, rest), (() => {
+// macro
+function macros__letResult(arg1, ...rest) {
   const p = macros__parseAdtLet(arg1, rest, "result/Ok", "result/Err", "let-result");
-  return macros__expandLetResult(nth(2n, p), nth(3n, p), quasiquote(r_), 0n, nth(0n, p), nth(1n, p));
-})());
+  return macros__expandLetResult(nth(2n, p), nth(3n, p), sym("r#"), 0n, nth(0n, p), nth(1n, p));
+}
 
 /**
  * Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
  * or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
  */
-defmacro(letSome, arg1(_rest, rest), (() => {
+// macro
+function macros__letSome(arg1, ...rest) {
   const p = macros__parseAdtLet(arg1, rest, "result/Some", "result/None", "let-some");
-  return macros__expandLetSome(nth(2n, p), nth(3n, p), quasiquote(o_), 0n, nth(0n, p), nth(1n, p));
-})());
+  return macros__expandLetSome(nth(2n, p), nth(3n, p), sym("o#"), 0n, nth(0n, p), nth(1n, p));
+}
 
 /**
  * Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
  * write (struct Name ((field BaseType))) directly since modules expand before user macros).
  */
-defmacro(newtype, hdr(baseType, _rest, rest), (() => {
+// macro
+function macros__newtype(hdr, baseType, ...rest) {
   const _h = macros__checkNewtypeHdr(hdr);
   const _t = ((al_truthy(macros__validTypeSymP(baseType)) || (pairp(baseType) && al_truthy(macros__properListP(baseType)) && al_truthy(macros__validTypeSymP(head(baseType))) && pairp(tail(baseType)))) ? true : (() => { throw new Error(("newtype: invalid base type " + formatSexp(baseType))); })());
   const field = ((rest === null) ? sym("val") : ((pairp(rest) && (tail(rest) === null)) ? (() => {
@@ -613,22 +645,33 @@ defmacro(newtype, hdr(baseType, _rest, rest), (() => {
     throw new Error(("newtype: invalid field name " + formatSexp(f)));
   }
 })() : (() => { throw new Error("newtype: expected (newtype Name BaseType [field-name])"); })()));
-  return quasiquote(struct(unquote(hdr), unquote(field)(unquote(baseType))()));
-})());
+  return [sym("struct"), hdr, [[field, baseType]]];
+}
 
 /**
  * Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
  * direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
  */
-defmacro(doWith, bindFn(bindings, _rest, body), ((!(al_truthy(macros__validFnSymP(bindFn)) || (pairp(bindFn) && al_truthy(macros__properListP(bindFn))))) ? (() => { throw new Error(("do-with: invalid bind function " + formatSexp(bindFn))); })() : ((macros__properListP(bindings) === null) ? (() => { throw new Error("do-with: bindings must be a proper list"); })() : ((macros__properListP(body) === null) ? (() => { throw new Error("do-with: body must be a proper list"); })() : ((body === null) ? (() => { throw new Error("do-with: expected body"); })() : (() => {
-  const _bs = macros__checkBndsFor(bindings, "do-with");
-  if ((bindings === null)) {
-    return [sym("let"), [[quasiquote(bf_), bindFn]], macros__seqBody(body)];
-  } else if ((symbolp(bindFn) && (macros__doWithShadowedP(stringDowncase(String(bindFn)), bindings) === null))) {
-    return macros__expandDoWith(bindFn, bindings, body, quasiquote(d_), 0n);
+// macro
+function macros__doWith(bindFn, bindings, ...body) {
+  if ((!(al_truthy(macros__validFnSymP(bindFn)) || (pairp(bindFn) && al_truthy(macros__properListP(bindFn)))))) {
+    throw new Error(("do-with: invalid bind function " + formatSexp(bindFn)));
+  } else if ((macros__properListP(bindings) === null)) {
+    throw new Error("do-with: bindings must be a proper list");
+  } else if ((macros__properListP(body) === null)) {
+    throw new Error("do-with: body must be a proper list");
+  } else if ((body === null)) {
+    throw new Error("do-with: expected body");
   } else {
-    const bfsym = quasiquote(bf_);
-    return [sym("let"), [[bfsym, bindFn]], macros__expandDoWith(bfsym, bindings, body, quasiquote(d_), 0n)];
+    const _bs = macros__checkBndsFor(bindings, "do-with");
+    if ((bindings === null)) {
+      return [sym("let"), [[sym("bf#"), bindFn]], macros__seqBody(body)];
+    } else if ((symbolp(bindFn) && (macros__doWithShadowedP(stringDowncase(String(bindFn)), bindings) === null))) {
+      return macros__expandDoWith(bindFn, bindings, body, sym("d#"), 0n);
+    } else {
+      const bfsym = sym("bf#");
+      return [sym("let"), [[bfsym, bindFn]], macros__expandDoWith(bfsym, bindings, body, sym("d#"), 0n)];
+    }
   }
-})())))));
+}
 

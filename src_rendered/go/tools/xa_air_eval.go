@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 365 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 385 fns, 0 structs | 17 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4970,6 +4970,76 @@ func xaireRtUnboxF64(v any, dgen XaaeGenSet, mem XaaeMemMap) any {
 	}
 }
 
+// Dereferences an index argument and requires a 61-bit fixnum (or raw i64), rejecting BigInts and non-integers.
+func xaireReqFixnum(v any, dgen XaaeGenSet, opname string) any {
+	ok, dv := xaireDeref(v, dgen)
+	if (ok == nil) {
+		return alValues(nil, dv)
+	} else if alTruthy(xaireTagHeadP(dv, alSym("xaire-i64"))) {
+		return alValues(true, nth(1, dv))
+	} else if alTruthy(xaireFixnumP(dv)) {
+		return alValues(true, dv)
+	} else {
+		return alValues(nil, []any{alSym("trap"), "type", alCat(opname, ": index must be fixnum")})
+	}
+}
+
+// Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
+func xaireClampStrIdx(idx int64, slen int64) int64 {
+	i1 := func() any { if (idx < 0) { return (idx + slen) }; return idx }()
+	if (i1 < 0) {
+		return 0
+	} else if (i1 > slen) {
+		return slen
+	} else {
+		return i1
+	}
+}
+
+// Tail-recursively indexes a list (host pairs or tag-1 hrefs) for `rt_b_nth`, returning nil past the end.
+func xaireRtNthLoop(i int64, xs any, dgen XaaeGenSet, mem XaaeMemMap) any {
+	ok, dv := xaireDerefMem(xs, dgen, mem)
+	if (ok == nil) {
+		return alValues(nil, dv)
+	} else if (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) {
+		if (i == 0) {
+			return alValues(true, []any{alHead(dv)})
+		} else {
+			return xaireRtNthLoop((i - 1), alTail(dv), dgen, mem)
+		}
+	} else {
+		return alValues(true, []any{nil})
+	}
+}
+
+// Tail-recursively reverses a list (host pairs or tag-1 hrefs) stopping at any non-pair, matching `rt_b_reverse`.
+func xaireRtReverseLoop(xs any, acc XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap) any {
+	ok, dv := xaireDerefMem(xs, dgen, mem)
+	if (ok == nil) {
+		return alValues(nil, dv)
+	} else if (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) {
+		return xaireRtReverseLoop(alTail(dv), alCons(alHead(dv), acc), dgen, mem)
+	} else {
+		return alValues(true, acc)
+	}
+}
+
+// Converts an f64 to a signed 64-bit integer with exact IEEE-754 range checks matching `rt_b_f64_to_int`.
+func xaireRtF64ToInt(fv float64, astk XaaeArenaStack) any {
+	bits := xaireF64ToBits(fv)
+	absBits := alMod(bits, xaireI64Half())
+	if (absBits >= 4890909195324358656) {
+		if (bits == alBigInt("14114281232179134464")) {
+			return alValues(true, []any{xaireWrapArena(xaireI64Min(), astk)})
+		} else {
+			return alValues(nil, []any{alSym("trap"), "overflow", "f64->int: float out of i64 range or NaN"})
+		}
+	} else {
+		iv := f64ToInt(fv)
+		return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(iv)) { return iv }; return xaireWrapArena(iv, astk) }()})
+	}
+}
+
 // Runtime routine fallback for call.rt / tailcall.rt
 func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 	astk := xaireStAstk(st)
@@ -5275,6 +5345,199 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_char_code_at expects 2 args"})
 		}
+	} else if alEqual(rname, "rt_b_string_ref") {
+		if (xaireListLen(vals) == 2) {
+			okd, dv := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if (!stringp(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_string_ref expects string"})
+			} else {
+				okf, iv := xaireReqFixnum(nth(1, vals), dgen, "rt_b_string_ref")
+				if (okf == nil) {
+					return alValues(nil, iv)
+				} else {
+					oki, idx := xaireResolveIdx(iv, alLen(dv), "rt_b_string_ref")
+					if (oki == nil) {
+						return alValues(nil, idx)
+					} else {
+						return alValues(true, []any{xaireWrapArena(stringRef(dv, idx), astk)})
+					}
+				}
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_string_ref expects 2 args"})
+		}
+	} else if alEqual(rname, "rt_b_char_code") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if (!stringp(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_char_code expects string"})
+			} else {
+				return alValues(true, []any{func() any { if (alLen(dv) == 0) { return 0 }; return charCode(dv) }()})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_char_code expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_substring") {
+		if (xaireListLen(vals) == 3) {
+			okd, ds := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, ds)
+			} else if (!stringp(ds)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_substring expects string"})
+			} else {
+				ok1, s0 := xaireReqFixnum(nth(1, vals), dgen, "rt_b_substring")
+				if (ok1 == nil) {
+					return alValues(nil, s0)
+				} else {
+					ok2, e0 := xaireReqFixnum(nth(2, vals), dgen, "rt_b_substring")
+					if (ok2 == nil) {
+						return alValues(nil, e0)
+					} else {
+						slen := alLen(ds)
+						si := xaireClampStrIdx(s0, slen)
+						ei := xaireClampStrIdx(e0, slen)
+						return alValues(true, []any{xaireWrapArena(func() any { if (ei <= si) { return "" }; return alSub(ds, si, ei) }(), astk)})
+					}
+				}
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_substring expects 3 args"})
+		}
+	} else if alEqual(rname, "rt_b_string_downcase") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if (!stringp(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_string_downcase expects string"})
+			} else {
+				return alValues(true, []any{xaireWrapArena(stringDowncase(dv), astk)})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_string_downcase expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_string_to_number") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if (!stringp(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_string_to_number expects string"})
+			} else {
+				iv := stringToNumber(dv)
+				return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(iv)) { return iv }; return xaireWrapArena(iv, astk) }()})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_string_to_number expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_string_to_symbol") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if (!stringp(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_string_to_symbol expects string"})
+			} else {
+				return alValues(true, []any{alSym(dv)})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_string_to_symbol expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_sym") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if ((!(dv == nil)) && symbolp(dv)) {
+				return alValues(true, []any{dv})
+			} else if stringp(dv) {
+				return alValues(true, []any{alSym(dv)})
+			} else if alTruthy(slicep(dv)) {
+				return alValues(true, []any{alSym(sliceToString(dv))})
+			} else {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_sym expects symbol, string, or slice"})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_sym expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_int") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if alTruthy(xaireRawP(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_int expects number, f64, or string"})
+			} else if (numberp(dv) && (!f64p(dv))) {
+				return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(dv)) { return dv }; return xaireWrapArena(dv, astk) }()})
+			} else if stringp(dv) {
+				iv := stringToNumber(dv)
+				return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(iv)) { return iv }; return xaireWrapArena(iv, astk) }()})
+			} else if f64p(dv) {
+				return xaireRtF64ToInt(dv, astk)
+			} else {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_int expects number, f64, or string"})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_int expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_f64") {
+		if (xaireListLen(vals) == 1) {
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
+			if (okd == nil) {
+				return alValues(nil, dv)
+			} else if alTruthy(xaireRawP(dv)) {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_f64 expects number or string"})
+			} else if f64p(dv) {
+				return alValues(true, []any{xaireWrapArena(dv, astk)})
+			} else if numberp(dv) {
+				return alValues(true, []any{xaireWrapArena(f64(dv), astk)})
+			} else if stringp(dv) {
+				return alValues(true, []any{xaireWrapArena(f64(dv), astk)})
+			} else {
+				return alValues(nil, []any{alSym("trap"), "type", "rt_b_f64 expects number or string"})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_f64 expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_f64_to_int") {
+		if (xaireListLen(vals) == 1) {
+			okf, fv := xaireRtUnboxF64(nth(0, vals), dgen, mem)
+			if (okf == nil) {
+				return alValues(nil, fv)
+			} else {
+				return xaireRtF64ToInt(fv, astk)
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_f64_to_int expects 1 arg"})
+		}
+	} else if alEqual(rname, "rt_b_nth") {
+		if (xaireListLen(vals) == 2) {
+			okf, idx := xaireReqFixnum(nth(0, vals), dgen, "rt_b_nth")
+			if (okf == nil) {
+				return alValues(nil, idx)
+			} else if (idx < 0) {
+				return alValues(true, []any{nil})
+			} else {
+				return xaireRtNthLoop(idx, nth(1, vals), dgen, mem)
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_nth expects 2 args"})
+		}
+	} else if alEqual(rname, "rt_b_reverse") {
+		if (xaireListLen(vals) == 1) {
+			okr, revl := xaireRtReverseLoop(nth(0, vals), nil, dgen, mem)
+			if (okr == nil) {
+				return alValues(nil, revl)
+			} else {
+				return alValues(true, []any{xaireWrapArena(revl, astk)})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_reverse expects 1 arg"})
+		}
 	} else if (alEqual(rname, "rt_str_append2") || alEqual(rname, "rt_b_string_append")) {
 		if (alEqual(rname, "rt_str_append2") && (!(xaireListLen(vals) == 2))) {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_str_append2 expects 2 args"})
@@ -5311,6 +5574,29 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeAnyList) any {
 						return alValues(nil, []any{alSym("trap"), "type", alCat(rname, " expects map")})
 					} else {
 						return alValues(true, []any{alGet(dm, dk)})
+					}
+				}
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects 2 args")})
+		}
+	} else if (alEqual(rname, "rt_b_map_has") || alEqual(rname, "rt_b_map_has_sym_raw") || alEqual(rname, "rt_b_map_has_raw")) {
+		if (xaireListLen(vals) == 2) {
+			okd, dm := xaireDeref(nth(0, vals), dgen)
+			if (okd == nil) {
+				return alValues(nil, dm)
+			} else if (!mapp(dm)) {
+				return alValues(nil, []any{alSym("trap"), "type", alCat(rname, " expects map")})
+			} else {
+				okc, err := xaireCheckNoDeadWl([]any{nth(1, vals)}, dgen, agen)
+				if (okc == nil) {
+					return alValues(nil, err)
+				} else {
+					okd2, dk := xaireDeref(nth(1, vals), dgen)
+					if (okd2 == nil) {
+						return alValues(nil, dk)
+					} else {
+						return alValues(true, []any{func() any { if alHas(dm, dk) { return true }; return nil }()})
 					}
 				}
 			}
@@ -7470,6 +7756,9 @@ func xairePushTailRg(rg any, st any) any {
 	} else if alEq(alHead(alHead(cstk)), alSym("root-rg")) {
 		fr := alHead(cstk)
 		return alCons([]any{alSym("root-rg"), nil, nil, nil, nil, -1, nil, nil, xaireRgAdd(rg, nth(8, fr))}, alTail(cstk))
+	} else if alEq(alHead(alHead(cstk)), alSym("try-frame")) {
+		fr := alHead(cstk)
+		return alCons([]any{alSym("try-frame"), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaireRgAdd(rg, nth(8, fr)), nth(9, fr), nth(10, fr), nth(11, fr)}, alTail(cstk))
 	} else {
 		fr := alHead(cstk)
 		return alCons([]any{nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaireRgAdd(rg, nth(8, fr))}, alTail(cstk))
@@ -7709,6 +7998,28 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
 		return xaireCallRt("rt_b_vec_set", vals, st)
 	} else if alEqual(bname, "string-length") {
 		return xaireCallRt("rt_b_string_length", vals, st)
+	} else if alEqual(bname, "string-ref") {
+		return xaireCallRt("rt_b_string_ref", vals, st)
+	} else if alEqual(bname, "char-code") {
+		return xaireCallRt("rt_b_char_code", vals, st)
+	} else if (alEqual(bname, "sub") || alEqual(bname, "substring")) {
+		return xaireCallRt("rt_b_substring", vals, st)
+	} else if alEqual(bname, "string-downcase") {
+		return xaireCallRt("rt_b_string_downcase", vals, st)
+	} else if alEqual(bname, "string-to-number") {
+		return xaireCallRt("rt_b_string_to_number", vals, st)
+	} else if alEqual(bname, "string-to-symbol") {
+		return xaireCallRt("rt_b_string_to_symbol", vals, st)
+	} else if alEqual(bname, "sym") {
+		return xaireCallRt("rt_b_sym", vals, st)
+	} else if alEqual(bname, "int") {
+		return xaireCallRt("rt_b_int", vals, st)
+	} else if alEqual(bname, "f64") {
+		return xaireCallRt("rt_b_f64", vals, st)
+	} else if alEqual(bname, "f64->int") {
+		return xaireCallRt("rt_b_f64_to_int", vals, st)
+	} else if alEqual(bname, "nth") {
+		return xaireCallRt("rt_b_nth", vals, st)
 	} else if (alEqual(bname, "char-code-at") || alEqual(bname, "byte")) {
 		return xaireCallRt("rt_b_char_code_at", vals, st)
 	} else if (alEqual(bname, "cat") || alEqual(bname, "string-append")) {
@@ -7717,6 +8028,8 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeAnyList) any {
 		return xaireCallRt("rt_b_make_map", vals, st)
 	} else if (alEqual(bname, "get") || alEqual(bname, "map-get")) {
 		return xaireCallRt("rt_b_map_get", vals, st)
+	} else if (alEqual(bname, "has") || alEqual(bname, "map-has")) {
+		return xaireCallRt("rt_b_map_has", vals, st)
 	} else if alEqual(bname, "map-put") {
 		return xaireCallRt("rt_b_map_put", vals, st)
 	} else if alEqual(bname, "put") {
@@ -7754,8 +8067,85 @@ func xaireSaveCallResultCount(dsts XaaeAnyList, rvals XaaeAnyList, env XaaeEnvMa
 	}
 }
 
+// Returns engine state with its Thread Context slot map replaced, preserving all other fields.
+func xaireStWithTc(st XaaeAnyList, ntc XaaeMemMap) XaaeAnyList {
+	return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), ntc, nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)}
+}
+
+// Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones.
+func xaireInstsHasCloSelfP(insts XaaeAnyVec, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alEqual(nth(2, alVecRef(insts, i)), "l.clo.self") {
+		return true
+	} else {
+		return xaireInstsHasCloSelfP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// Checks whether a parsed AIR function's entry block accesses its closure via `l.clo.self`.
+func xaireFnUsesCloSelfP(fn XaaeAnyList) bool {
+	eblk := alGet(nth(4, fn), nth(5, fn))
+	if (eblk == nil) {
+		return nil
+	} else {
+		insts := nth(3, eblk)
+		return xaireInstsHasCloSelfP(insts, 0, alLen(insts))
+	}
+}
+
+// Extracts the string error payload from a `(trap kind msg)` tuple for `xa-try`'s `#(err msg)` result.
+func xaireTrapErrMsg(trapRes XaaeAnyList) string {
+	m := nth(2, trapRes)
+	if stringp(m) {
+		return m
+	} else {
+		return xaireFormatVal(m)
+	}
+}
+
+// Walks the call stack to locate the nearest enclosing `'try-frame` and its outer remainder.
+func xaireFindTryFrame(cstk XaaeAnyList) any {
+	if (cstk == nil) {
+		return alValues(nil, nil)
+	} else if alEq(alHead(alHead(cstk)), alSym("try-frame")) {
+		return alValues(alHead(cstk), alTail(cstk))
+	} else {
+		return xaireFindTryFrame(alTail(cstk))
+	}
+}
+
+// Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates.
+func xaireRestoreTrySt(tf XaaeAnyList, outerCstk XaaeAnyList, nastk XaaeArenaStack, ndgen XaaeGenSet, st XaaeAnyList) XaaeAnyList {
+	return []any{nth(1, tf), nth(2, tf), nth(3, tf), nth(4, tf), outerCstk, nth(10, tf), nastk, xaireStNgen(st), ndgen, xaireStAgen(st), xaireStMem(st), xaireStHp(st), xaireStTc(st), xaireStFuel(st), xaireStCyc(st), xaireStData(st), xaireStFmap(st), xaireStChkf(st), xaireStNfid(st), nth(5, tf), xaireStAsize(st), nth(6, tf)}
+}
+
+// Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
+func xaireUnwindTrapFrame(trapRes XaaeAnyList, tf XaaeAnyList, outerCstk XaaeAnyList, st XaaeAnyList) any {
+	ua := xaireUnwindArenasTo(xaireStAstk(st), nth(11, tf), xaireStDgen(st))
+	nastk := alHead(ua)
+	ndgen := alTail(ua)
+	stOut := xaireRestoreTrySt(tf, outerCstk, nastk, ndgen, st)
+	errVec := xaireWrapArena([]any{alSym("err"), xaireTrapErrMsg(trapRes)}, nastk)
+	return xaireReturnRvals([]any{errVec}, nth(7, tf), nth(9, tf), stOut)
+}
+
+// Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
+func xaireUnwindTrap(res XaaeAnyList, st XaaeAnyList) (any, any) {
+	if (pairp(res) && alEq(alHead(res), alSym("trap")) && (!(alEqual(nth(1, res), "fuel")))) {
+		tf, outerCstk := xaireFindTryFrame(xaireStCstk(st))
+		if (tf == nil) {
+			return nil, res
+		} else {
+			return xaireUnwindTrapFrame(res, tf, outerCstk, st)
+		}
+	} else {
+		return nil, res
+	}
+}
+
 // Delivers runtime/builtin return values to the current call's destinations, or directly
-// to the caller frame (popping stale catches) on tail calls.
+// to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
 func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
 	fn := xaireStFn(st)
 	blk := xaireStBlk(st)
@@ -7769,7 +8159,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 		facts := nth(4, ins)
 		ok2, nenv := xaireBindDstsLoop(dsts, xaireFitMvVals(rvals, xaireListLen(dsts), nil), xaireSaveCallResultCount(dsts, rvals, env), facts, chkf, dgen, mem, nth(1, fn))
 		if (ok2 == nil) {
-			return nil, nenv
+			return xaireUnwindTrap(nenv, st)
 		} else {
 			return true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv)
 		}
@@ -7781,8 +8171,20 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 			fr := alHead(cstk)
 			rgs := nth(8, fr)
 			okrg, rvals1 := xaireApplyFrameRgs(rgs, rvals, dgen, mem)
-			if (okrg == nil) {
-				return nil, rvals1
+			if alEq(alHead(fr), alSym("try-frame")) {
+				if (okrg == nil) {
+					return xaireUnwindTrapFrame(rvals1, fr, alTail(cstk), st)
+				} else {
+					ua := xaireUnwindArenasTo(xaireStAstk(st), nth(11, fr), dgen)
+					nastk := alHead(ua)
+					ndgen := alTail(ua)
+					stOut := xaireRestoreTrySt(fr, alTail(cstk), nastk, ndgen, st)
+					v0 := func() any { if pairp(rvals1) { return alHead(rvals1) }; return nil }()
+					okVec := xaireWrapArena([]any{alSym("ok"), v0}, nastk)
+					return xaireReturnRvals([]any{okVec}, nth(7, fr), nth(9, fr), stOut)
+				}
+			} else if (okrg == nil) {
+				return xaireUnwindTrap(rvals1, st)
 			} else if alEq(alHead(fr), alSym("root-rg")) {
 				return nil, alCons(alSym("done"), xaireReifyMemList(rvals1, mem, dgen, nil))
 			} else {
@@ -7798,7 +8200,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 				rfacts := nth(4, rins)
 				ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) }; return rvals1 }(), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, dgen, mem, nth(1, rfn)) }()
 				if (ok2 == nil) {
-					return nil, nenv
+					return xaireUnwindTrap(nenv, st)
 				} else {
 					return true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1), (xaireStCyc(st) + 1), xaireStData(st), xaireStFmap(st), chkf, nth(18, st), rfid, xaireStAsize(st), rclo}
 				}
@@ -7807,8 +8209,69 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 	}
 }
 
+// Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
+// !caps: !io
+func xaireExecWriteStdout(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
+	if (!(xaireListLen(vals) == 1)) {
+		return nil, []any{alSym("trap"), "arity", "rt_b_write_stdout expects 1 arg"}
+	} else {
+		okd, dv := xaireDeref(nth(0, vals), xaireStDgen(st))
+		if (okd == nil) {
+			return nil, dv
+		} else if (!stringp(dv)) {
+			return nil, []any{alSym("trap"), "type", "rt_b_write_stdout expects string"}
+		} else {
+			tc := xaireStTc(st)
+			cap_2 := alGet(tc, -3)
+			st1 := func() any {
+	if (pairp(cap_2) && alEq(alHead(cap_2), alSym("capture"))) {
+		return xaireStWithTc(st, alPut(tc, -3, alCons(alSym("capture"), alCons(dv, alTail(cap_2)))))
+	} else {
+		writeStdout(dv)
+		return st
+	}
+}()
+			okr, res := xaireReturnRvals([]any{true}, dsts, isTail, st1)
+			if (!(okr == nil)) {
+				return true, res
+			} else {
+				return nil, []any{alSym("xaire-halt"), res, xaireStTc(st1)}
+			}
+		}
+	}
+}
+
+// Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
+// !caps: !io
+func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) (any, any) {
+	if (!(xaireListLen(vals) == 1)) {
+		return nil, []any{alSym("trap"), "arity", "rt_b_xa_try expects 1 arg"}
+	} else {
+		cloV := nth(0, vals)
+		ok, dc := xaireDeref(cloV, xaireStDgen(st))
+		if (ok == nil) {
+			return nil, dc
+		} else if (!(alTruthy(xaireTagHeadP(dc, alSym("xaire-clo"))))) {
+			return nil, []any{alSym("trap"), "type", "xa-try expects a function"}
+		} else {
+			nfid := xaireStNfid(st)
+			tryFid := nfid
+			astk := xaireStAstk(st)
+			tf := []any{alSym("try-frame"), xaireStFn(st), xaireStBlk(st), xaireStPc(st), xaireStEnv(st), xaireStCfid(st), xaireStCurClo(st), dsts, nil, isTail, xaireStKstk(st), xaireListLen(astk)}
+			stTry := []any{xaireStFn(st), xaireStBlk(st), xaireStPc(st), xaireStEnv(st), alCons(tf, xaireStCstk(st)), nil, astk, xaireStNgen(st), xaireStDgen(st), xaireStAgen(st), xaireStMem(st), xaireStHp(st), xaireStTc(st), xaireStFuel(st), xaireStCyc(st), xaireStData(st), xaireStFmap(st), xaireStChkf(st), (nfid + 1), tryFid, xaireStAsize(st), xaireStCurClo(st)}
+			okc, res := xaireExecCloCall(cloV, nil, nil, true, stTry)
+			if (!(okc == nil)) {
+				return true, res
+			} else {
+				return xaireUnwindTrap(res, stTry)
+			}
+		}
+	}
+}
+
 // Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 // arity) or to `__xa_b_*` builtin routines.
+// !caps: !io
 func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeAnyList) any {
 	ok, dc := xaireDeref(cloV, xaireStDgen(st))
 	if (ok == nil) {
@@ -7826,21 +8289,28 @@ func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail b
 			nargs := xaireListLen(callArgs)
 			if (nparams == nargs) {
 				return xaireExecCallClo(callee, callArgs, cloV, dsts, isTail, st)
-			} else if ((ncaps > 0) && (nparams == (ncaps + nargs))) {
+			} else if ((ncaps > 0) && (!alTruthy(xaireFnUsesCloSelfP(callee))) && (nparams == (ncaps + nargs))) {
 				return xaireExecCallClo(callee, xaireAppend(caps, callArgs), cloV, dsts, isTail, st)
-			} else if (nparams == (1 + nargs)) {
+			} else if ((ncaps > 0) && (!alTruthy(xaireFnUsesCloSelfP(callee))) && (nparams == (1 + nargs))) {
 				return xaireExecCallClo(callee, alCons(dc, callArgs), cloV, dsts, isTail, st)
 			} else {
 				return alValues(nil, []any{alSym("trap"), "arity", alCat("call.clo arity mismatch to ", cname)})
 			}
 		} else {
-			okb, rvals := xaireCallBuiltinVals(cname, xaireAppend(caps, callArgs), st)
-			if alEq(okb, alSym("unknown")) {
-				return alValues(nil, []any{alSym("trap"), "user", alCat("call.clo: unknown closure target ", cname)})
-			} else if (okb == nil) {
-				return alValues(nil, rvals)
+			bargs := xaireAppend(caps, callArgs)
+			if alEqual(cname, "write-stdout") {
+				return xaireExecWriteStdout(bargs, dsts, isTail, st)
+			} else if alEqual(cname, "xa-try") {
+				return xaireExecXaTry(bargs, dsts, isTail, st)
 			} else {
-				return xaireReturnRvals(rvals, dsts, isTail, st)
+				okb, rvals := xaireCallBuiltinVals(cname, bargs, st)
+				if alEq(okb, alSym("unknown")) {
+					return alValues(nil, []any{alSym("trap"), "user", alCat("call.clo: unknown closure target ", cname)})
+				} else if (okb == nil) {
+					return alValues(nil, rvals)
+				} else {
+					return xaireReturnRvals(rvals, dsts, isTail, st)
+				}
 			}
 		}
 	}
@@ -7877,6 +8347,7 @@ func xaireFlattenApplyArgs(args XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, ac
 }
 
 // Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
+// !caps: !io
 func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 	dsts := nth(1, inst)
 	op := nth(2, inst)
@@ -8825,6 +9296,10 @@ func xaireExecInst(inst XaaeAnyList, st XaaeAnyList) any {
 						return xaireExecCloCall(alHead(vals), fargs, dsts, nil, st)
 					}
 				}
+			} else if alEqual(rname, "rt_b_write_stdout") {
+				return xaireExecWriteStdout(vals, dsts, nil, st)
+			} else if alEqual(rname, "rt_b_xa_try") {
+				return xaireExecXaTry(vals, dsts, nil, st)
 			} else {
 				okr, rvals := xaireCallRt(rname, vals, st)
 				if (okr == nil) {
@@ -9600,6 +10075,7 @@ func xaireRetResultCount(attrs XaaeAnyList, env XaaeEnvMap) any {
 
 // Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 // `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
+// !caps: !io
 func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 	op := nth(1, term)
 	args := nth(2, term)
@@ -9670,30 +10146,34 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 			} else {
 				fr := alHead(cstk)
 				rgs := nth(8, fr)
-				okrg, rvals1 := xaireApplyFrameRgs(rgs, rvals, dgen, mem)
-				if (okrg == nil) {
-					return alValues(nil, rvals1)
-				} else if alEq(alHead(fr), alSym("root-rg")) {
-					return alValues(nil, alCons(alSym("done"), xaireReifyMemList(rvals1, mem, dgen, nil)))
+				if alEq(alHead(fr), alSym("try-frame")) {
+					return xaireReturnRvals(rvals, nil, true, st)
 				} else {
-					rfn := nth(0, fr)
-					rblk := nth(1, fr)
-					rpc := nth(2, fr)
-					renv := nth(3, fr)
-					rdsts := nth(4, fr)
-					rfid := nth(5, fr)
-					rclo := nth(6, fr)
-					nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
-					ad := xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st))
-					nastk := alHead(ad)
-					ndgen := alTail(ad)
-					rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
-					rfacts := nth(4, rins)
-					ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) }; return rvals1 }(), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) }()
-					if (ok2 == nil) {
-						return alValues(nil, nenv)
+					okrg, rvals1 := xaireApplyFrameRgs(rgs, rvals, dgen, mem)
+					if (okrg == nil) {
+						return alValues(nil, rvals1)
+					} else if alEq(alHead(fr), alSym("root-rg")) {
+						return alValues(nil, alCons(alSym("done"), xaireReifyMemList(rvals1, mem, dgen, nil)))
 					} else {
-						return alValues(true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo})
+						rfn := nth(0, fr)
+						rblk := nth(1, fr)
+						rpc := nth(2, fr)
+						renv := nth(3, fr)
+						rdsts := nth(4, fr)
+						rfid := nth(5, fr)
+						rclo := nth(6, fr)
+						nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
+						ad := xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st))
+						nastk := alHead(ad)
+						ndgen := alTail(ad)
+						rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
+						rfacts := nth(4, rins)
+						ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) }; return rvals1 }(), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) }()
+						if (ok2 == nil) {
+							return alValues(nil, nenv)
+						} else {
+							return alValues(true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo})
+						}
 					}
 				}
 			}
@@ -9764,6 +10244,10 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 							return xaireExecCloCall(alHead(vals), fargs, nil, true, st1)
 						}
 					}
+				} else if alEqual(rname, "rt_b_write_stdout") {
+					return xaireExecWriteStdout(vals, nil, true, st1)
+				} else if alEqual(rname, "rt_b_xa_try") {
+					return xaireExecXaTry(vals, nil, true, st1)
 				} else {
 					okr, rvals := xaireCallRt(rname, vals, st1)
 					if (okr == nil) {
@@ -9844,9 +10328,15 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 		ok, rvals := func() any { if pairp(args) { return xaireEvalOpsLoop(alTail(args), env, mdata, vt, nil) }; return alValues(true, nil) }()
 		if (ok == nil) {
 			return alValues(nil, rvals)
+		} else if (rvals == nil) {
+			return alValues(nil, []any{alSym("trap"), kind, kind})
 		} else {
-			msg := func() any { if (rvals == nil) { return kind }; return xaireJoinSp(xaireFmtValsList(rvals, nil)) }()
-			return alValues(nil, []any{alSym("trap"), kind, msg})
+			okf, parts := xaireFmtTrapVals(rvals, dgen, mem, nil)
+			if (okf == nil) {
+				return alValues(nil, parts)
+			} else {
+				return alValues(nil, []any{alSym("trap"), kind, xaireJoinSp(parts)})
+			}
 		}
 	} else if alEqual(op, "h.case") {
 		if (xaireListLen(args) < 1) {
@@ -9876,13 +10366,13 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 	}
 }
 
-// Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
+// Unwinds the call stack down to the frame owning a `h.catch-ret` target handler, never crossing a `'try-frame`.
 func xaireUnwindCstkTo(cstk XaaeAnyList, targetFid int64) XaaeAnyList {
 	if (cstk == nil) {
 		return nil
 	} else {
 		fr := alHead(cstk)
-		if (alEq(alHead(fr), alSym("root-rg")) || (nth(5, fr) < targetFid)) {
+		if (alEq(alHead(fr), alSym("root-rg")) || alEq(alHead(fr), alSym("try-frame")) || (nth(5, fr) < targetFid)) {
 			return cstk
 		} else {
 			return xaireUnwindCstkTo(alTail(cstk), targetFid)
@@ -9895,10 +10385,26 @@ func xaireFmtValsList(vals XaaeAnyList, acc XaaeStrList) XaaeStrList {
 	return xaireListMapLoop(xaireFormatVal, vals, acc)
 }
 
-// Main trampoline step loop (100% tail-recursive)
-func xaireStepLoop(st XaaeAnyList) XaaeAnyList {
+// Formats `(trap kind arg...)` operands with strings unquoted (matching `error` / `xa-try`) and arena/href deref.
+func xaireFmtTrapVals(vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, acc XaaeStrList) (any, any) {
+	if (vals == nil) {
+		return true, reverse(acc)
+	} else {
+		ok, dv := xaireDeref(alHead(vals), dgen)
+		if (ok == nil) {
+			return nil, dv
+		} else {
+			s := func() any { if stringp(dv) { return dv }; return xaireFormatVal(xaireReifyMemVal(dv, mem, dgen, 0)) }()
+			return xaireFmtTrapVals(alTail(vals), dgen, mem, alCons(s, acc))
+		}
+	}
+}
+
+// Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
+// !caps: !io
+func xaireStepLoop(st XaaeAnyList) (any, any) {
 	if (xaireStFuel(st) <= 0) {
-		return []any{alSym("trap"), "fuel", "fuel limit exhausted"}
+		return []any{alSym("trap"), "fuel", "fuel limit exhausted"}, xaireStTc(st)
 	} else {
 		blk := xaireStBlk(st)
 		pc := xaireStPc(st)
@@ -9906,17 +10412,31 @@ func xaireStepLoop(st XaaeAnyList) XaaeAnyList {
 		ninsts := alLen(insts)
 		if (pc < ninsts) {
 			ok, res := xaireExecInst(alVecRef(insts, pc), st)
-			if (ok == nil) {
-				return res
-			} else {
+			if (!(ok == nil)) {
 				return xaireStepLoop(res)
+			} else {
+				ok2, res2 := xaireUnwindTrap(res, st)
+				if (!(ok2 == nil)) {
+					return xaireStepLoop(res2)
+				} else if (pairp(res2) && alEq(alHead(res2), alSym("xaire-halt"))) {
+					return nth(1, res2), nth(2, res2)
+				} else {
+					return res2, xaireStTc(st)
+				}
 			}
 		} else {
 			ok, res := xaireExecTerm(nth(4, blk), st)
-			if (ok == nil) {
-				return res
-			} else {
+			if (!(ok == nil)) {
 				return xaireStepLoop(res)
+			} else {
+				ok2, res2 := xaireUnwindTrap(res, st)
+				if (!(ok2 == nil)) {
+					return xaireStepLoop(res2)
+				} else if (pairp(res2) && alEq(alHead(res2), alSym("xaire-halt"))) {
+					return nth(1, res2), nth(2, res2)
+				} else {
+					return res2, xaireStTc(st)
+				}
 			}
 		}
 	}
@@ -10000,9 +10520,20 @@ func xaireMaterializeRawDataLoop(keys XaaeStrList, mdata XaaeStrMap, mem XaaeMem
 	}
 }
 
-// Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
-// binds coerced CLI args, and starts the trampoline step loop.
-func xaireEvalModule(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
+// Extracts the concatenated stdout string recorded in TC slot -3 when running with I/O capture enabled.
+func xaireTcCapturedStdout(tc XaaeMemMap) string {
+	cap_2 := alGet(tc, -3)
+	if (pairp(cap_2) && alEq(alHead(cap_2), alSym("capture"))) {
+		return bytesConcat(reverse(alTail(cap_2)))
+	} else {
+		return ""
+	}
+}
+
+// Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
+// with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
+// !caps: !io
+func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel any, checkFacts bool, captureIo bool) (any, any) {
 	mdata0 := nth(2, mod)
 	fmap := nth(3, mod)
 	forder := nth(4, mod)
@@ -10019,42 +10550,60 @@ func xaireEvalModule(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel a
 }()
 	entryFn := alGet(fmap, fname)
 	if (entryFn == nil) {
-		return []any{alSym("trap"), "user", alCat("function not found: ", fname)}
+		return []any{alSym("trap"), "user", alCat("function not found: ", fname)}, ""
 	} else {
 		mdata, mem := xaireMaterializeRawDataLoop(mapKeys(mdata0), mdata0, map[any]any{}, 134217728)
 		fparams := nth(2, entryFn)
 		cargs := xaireCoerceCliArgs(cliArgs, fparams, nil)
 		bmap := nth(4, entryFn)
 		eblk := alGet(bmap, nth(5, entryFn))
-		tc := xaireTcInit()
+		tc0 := xaireTcInit()
+		tc := func() any { if alTruthy(captureIo) { return alPut(tc0, -3, alCons(alSym("capture"), nil)) }; return tc0 }()
 		ok, env1 := xaireBindParamsLoop(fparams, cargs, map[any]any{}, checkFacts, map[any]any{}, mem, fname)
 		if (ok == nil) {
-			return env1
+			return env1, ""
 		} else {
 			ok2, env2 := xaireBindParamsLoop(nth(2, eblk), cargs, env1, checkFacts, map[any]any{}, mem, alCat(fname, ":entry"))
 			if (ok2 == nil) {
-				return env2
+				return env2, ""
 			} else {
-				res := xaireStepLoop([]any{entryFn, eblk, 0, env2, nil, nil, nil, 1, map[any]any{}, map[any]any{}, mem, xaireHpInit(), tc, fuel, 0, mdata, fmap, checkFacts, 1, 0, map[any]any{}, nil})
+				res, finalTc := xaireStepLoop([]any{entryFn, eblk, 0, env2, nil, nil, nil, 1, map[any]any{}, map[any]any{}, mem, xaireHpInit(), tc, fuel, 0, mdata, fmap, checkFacts, 1, 0, map[any]any{}, nil})
 				erets := nth(3, entryFn)
 				en := xaireListLen(erets)
-				if (pairp(res) && alEq(alHead(res), alSym("done")) && (!(alTruthy(xaireVarResultsP(nth(7, entryFn))))) && (en >= 1) && (xaireListLen(alTail(res)) < en)) {
-					return alCons(alSym("done"), xaireFitMvVals(alTail(res), en, nil))
-				} else {
-					return res
-				}
+				fres := func() any { if (pairp(res) && alEq(alHead(res), alSym("done")) && (!(alTruthy(xaireVarResultsP(nth(7, entryFn))))) && (en >= 1) && (xaireListLen(alTail(res)) < en)) { return alCons(alSym("done"), xaireFitMvVals(alTail(res), en, nil)) }; return res }()
+				return fres, xaireTcCapturedStdout(finalTc)
 			}
 		}
 	}
 }
 
+// Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
+// binds coerced CLI args, and starts the trampoline step loop.
+// !caps: !io
+func xaireEvalModule(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
+	res, _out := xaireEvalModuleOpts(mod, fnNameOpt, cliArgs, fuel, checkFacts, nil)
+	return res
+}
+
 // Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
+// !caps: !io
 func xaireRunSrc(src any, fnName any, args XaaeAnyList, fuel any, checkFacts bool) XaaeAnyList {
 	mr := xaireParseModule(src)
 	if alTruthy(xaireErrP(mr)) {
 		return []any{alSym("trap"), "parse", alTail(mr)}
 	} else {
 		return xaireEvalModule(alTail(mr), fnName, args, fuel, checkFacts)
+	}
+}
+
+// Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
+// !caps: !io
+func xaireRunSrcIo(src any, fnName any, args XaaeAnyList, fuel any, checkFacts bool) (any, any) {
+	mr := xaireParseModule(src)
+	if alTruthy(xaireErrP(mr)) {
+		return []any{alSym("trap"), "parse", alTail(mr)}, ""
+	} else {
+		return xaireEvalModuleOpts(alTail(mr), fnName, args, fuel, checkFacts, true)
 	}
 }
 
@@ -10077,8 +10626,9 @@ func xaireResOkStr(res XaaeAnyList) string {
 }
 
 // Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
+// !caps: !io
 func xaireStCheck(name string, src string, fn any, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, acc XaaeAnyList) XaaeAnyList {
-	res := xaireRunSrc(src, fn, args, fuel, chk)
+	res, _out := xaireRunSrcIo(src, fn, args, fuel, chk)
 	tag := alHead(res)
 	pass := func() any {
 	if (!(alEq(tag, expTag))) {
@@ -10096,8 +10646,31 @@ func xaireStCheck(name string, src string, fn any, args XaaeAnyList, fuel any, c
 	return alCons([]any{name, pass, xaireResOkStr(res), expVal}, acc)
 }
 
+// Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
+// !caps: !io
+func xaireStCheckIo(name string, src string, fn any, args XaaeAnyList, fuel any, chk bool, expTag AlSym, expVal string, expOut string, acc XaaeAnyList) XaaeAnyList {
+	res, out := xaireRunSrcIo(src, fn, args, fuel, chk)
+	tag := alHead(res)
+	resOk := func() any {
+	if (!(alEq(tag, expTag))) {
+		return nil
+	} else if alEq(expTag, alSym("done")) {
+		return alEqual(xaireResOkStr(res), expVal)
+	} else if alEq(expTag, alSym("trap")) {
+		return alEqual(nth(1, res), expVal)
+	} else if alEq(expTag, alSym("fact-fail")) {
+		return true
+	} else {
+		return nil
+	}
+}()
+	pass := alAnd(resOk, func() any { return alEqual(out, expOut) })
+	return alCons([]any{name, pass, alCat(xaireResOkStr(res), alCat(" stdout=", formatSexp(out))), alCat(expVal, alCat(" stdout=", formatSexp(expOut)))}, acc)
+}
+
 // Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 // fact-check, and privileged-op regression suite.
+// !caps: !io
 func xaireRunAllSelfTests() XaaeAnyList {
 	acc := nil
 	m1 := "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))"
@@ -10242,7 +10815,35 @@ func xaireRunAllSelfTests() XaaeAnyList {
 	acc_72 := xaireStCheck("47.m4b_alloca_icache", m47, "xa_main", nil, 1000, nil, alSym("done"), "(values 0 0 12345 67890 t)", acc_71)
 	m48 := "(air-module m48\n                 (data s1 string \"abcdefghij\")\n                 (func xa_main () -> (i64 i64 b1)\n                   (block entry ()\n                     (= x (h.const (data s1)))\n                     (= (w0 i64) (l.load i64 x (i 14)))\n                     (= (w1 i64) (l.load i64 x (i 22)))\n                     (= (m1 i64) (l.and w1 (i 65535)))\n                     (= (e b1) (l.eq m1 (i 27241)))\n                     (ret w0 w1 e))))"
 	acc_73 := xaireStCheck("48.str_word_load", m48, "xa_main", nil, 1000, nil, alSym("done"), "(values 7523094288207667809 27241 t)", acc_72)
-	return reverse(acc_73)
+	m48a := "(air-module m48a\n                  (func xa_main () -> (val val val)\n                    (block entry ()\n                      (= s1 (h.const (str \"hi\\n\")))\n                      (= s2 (h.const (str \"\")))\n                      (= s3 (h.const (str \"!\")))\n                      (= r1 (call.rt (sym rt_b_write_stdout) s1))\n                      (= r2 (call.rt (sym rt_b_write_stdout) s2))\n                      (= wclo (h.clo.new __xa_b_write-stdout))\n                      (= r3 (call.clo wclo s3))\n                      (ret r1 r2 r3))))"
+	acc_74 := xaireStCheckIo("48a.rt_write_stdout_ok", m48a, "xa_main", nil, 1000, nil, alSym("done"), "(values t t t)", "hi\n!", acc_73)
+	m48b := "(air-module m48b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"tail\")))\n                      (tailcall.rt (sym rt_b_write_stdout) s))))"
+	acc_75 := xaireStCheckIo("48b.rt_write_stdout_tail", m48b, "xa_main", nil, 1000, nil, alSym("done"), "t", "tail", acc_74)
+	m48c := "(air-module m48c\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 123))\n                      (= r (call.rt (sym rt_b_write_stdout) x))\n                      (ret r))))"
+	acc_76 := xaireStCheck("48c.rt_write_stdout_type_trap", m48c, "xa_main", nil, 1000, nil, alSym("trap"), "type", acc_75)
+	m49a := "(air-module m49a\n                  (func xa_main () -> (val val val val val val val val val val val)\n                    (block entry ()\n                      (= s (h.const (str \"AbC\")))\n                      (= i0 (h.const 0)) (= ineg1 (h.const -1)) (= i1 (h.const 1)) (= i2 (h.const 2))\n                      (= c0 (call.rt (sym rt_b_string_ref) s i0))\n                      (= cm1 (call.rt (sym rt_b_string_ref) s ineg1))\n                      (= cc (call.rt (sym rt_b_char_code) c0))\n                      (= sub1 (call.rt (sym rt_b_substring) s i1 ineg1))\n                      (= low (call.rt (sym rt_b_string_downcase) s))\n                      (= numstr (h.const (str \"-42\")))\n                      (= nval (call.rt (sym rt_b_string_to_number) numstr))\n                      (= sym1 (call.rt (sym rt_b_string_to_symbol) low))\n                      (= sym2 (call.rt (sym rt_b_sym) (str \"Hi\")))\n                      (= iv (call.rt (sym rt_b_int) numstr))\n                      (= fv (call.rt (sym rt_b_f64) (str \"1.5\")))\n                      (= cn (h.const nil)) (= p2 (h.cons i2 cn)) (= p1 (h.cons i1 p2))\n                      (= rev (call.rt (sym rt_b_reverse) p1))\n                      (= nth0 (call.rt (sym rt_b_nth) i0 rev))\n                      (ret c0 cm1 cc sub1 low nval sym1 sym2 iv fv nth0))))"
+	acc_77 := xaireStCheck("49a.rt_string_ref_and_helpers", m49a, "xa_main", nil, 1000, nil, alSym("done"), "(values \"A\" \"C\" 65 \"b\" \"abc\" -42 abc hi -42 1.5 2)", acc_76)
+	m49b := "(air-module m49b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"abc\")))\n                      (= i3 (h.const 3))\n                      (= r (call.rt (sym rt_b_string_ref) s i3))\n                      (ret r))))"
+	acc_78 := xaireStCheck("49b.rt_string_ref_oob_hi", m49b, "xa_main", nil, 1000, nil, alSym("trap"), "bounds", acc_77)
+	m49c := "(air-module m49c\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"abc\")))\n                      (= im4 (h.const -4))\n                      (= r (call.rt (sym rt_b_string_ref) s im4))\n                      (ret r))))"
+	acc_79 := xaireStCheck("49c.rt_string_ref_oob_lo", m49c, "xa_main", nil, 1000, nil, alSym("trap"), "bounds", acc_78)
+	m49d := "(air-module m49d\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 99))\n                      (= i0 (h.const 0))\n                      (= r (call.rt (sym rt_b_string_ref) x i0))\n                      (ret r))))"
+	acc_80 := xaireStCheck("49d.rt_string_ref_non_str", m49d, "xa_main", nil, 1000, nil, alSym("trap"), "type", acc_79)
+	m49e := "(air-module m49e\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= s (h.const (str \"abc\")))\n                      (= big (h.const 18446744073709551616))\n                      (= r (call.rt (sym rt_b_string_ref) s big))\n                      (ret r))))"
+	acc_81 := xaireStCheck("49e.rt_string_ref_bigint_idx", m49e, "xa_main", nil, 1000, nil, alSym("trap"), "type", acc_80)
+	m50a := "(air-module m50a\n                  (func xa_main () -> (val val val val val val val)\n                    (block entry ()\n                      (= m0 (call.rt (sym rt_b_make_map)))\n                      (= ka (h.const (str \"a\"))) (= v1 (h.const 1))\n                      (= kb (h.const (str \"b\"))) (= vnil (h.const nil))\n                      (= kc (h.const (sym c))) (= v0 (h.const 0))\n                      (= kz (h.const (str \"z\")))\n                      (= m1 (h.map.put m0 ka v1))\n                      (= m2 (h.map.put m1 kb vnil))\n                      (= m3 (h.map.put m2 kc v0))\n                      (= h1 (call.rt (sym rt_b_map_has) m3 ka))\n                      (= h2 (call.rt (sym rt_b_map_has) m3 kb))\n                      (= h3 (call.rt (sym rt_b_map_has) m3 kz))\n                      (= h4 (call.rt (sym rt_b_map_has_raw) m3 kb))\n                      (= h5 (call.rt (sym rt_b_map_has_sym_raw) m3 kc))\n                      (= hclo (h.clo.new __xa_b_map-has))\n                      (= h6 (call.clo hclo m3 kb))\n                      (= h7 (call.clo hclo m3 kz))\n                      (ret h1 h2 h3 h4 h5 h6 h7))))"
+	acc_82 := xaireStCheck("50a.rt_map_has_present_nil_absent", m50a, "xa_main", nil, 1000, nil, alSym("done"), "(values t t nil t t t nil)", acc_81)
+	m50b := "(air-module m50b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 42))\n                      (= k (h.const (str \"a\")))\n                      (= r (call.rt (sym rt_b_map_has) x k))\n                      (ret r))))"
+	acc_83 := xaireStCheck("50b.rt_map_has_type_trap", m50b, "xa_main", nil, 1000, nil, alSym("trap"), "type", acc_82)
+	m51a := "(air-module m51a\n                  (func th_ok () -> (val) (block entry () (= a (h.const 1)) (= b (h.const 2)) (= s (h.add a b)) (ret s)))\n                  (func th_div0 () -> (val) (block entry () (= a (h.const 1)) (= z (h.const 0)) (= q (h.div a z)) (ret q)))\n                  (func th_err () -> (val) (block entry () (= m (h.const (str \"boom\"))) (trap (sym user) m)))\n                  (func th_oob () -> (val) (block entry () (= s (h.const (str \"a\"))) (= i5 (h.const 5)) (= r (call.rt (sym rt_b_string_ref) s i5)) (ret r)))\n                  (func th_arity ((x val)) -> (val) (block entry ((x val)) (ret x)))\n                  (func th_tail () -> (val) (block entry () (= c77 (h.const 77)) (ret c77)))\n                  (func xa_main () -> (val val val val val val)\n                    (block entry ()\n                      (= c1 (h.clo.new th_ok))\n                      (= r1 (call.rt (sym rt_b_xa_try) c1))\n                      (= c2 (h.clo.new th_div0))\n                      (= r2 (call.rt (sym rt_b_xa_try) c2))\n                      (= i0 (h.const 0)) (= t2 (h.vec.ref r2 i0))\n                      (= c3 (h.clo.new th_err))\n                      (= r3 (call.rt (sym rt_b_xa_try) c3))\n                      (= c4 (h.clo.new th_oob))\n                      (= r4 (call.rt (sym rt_b_xa_try) c4))\n                      (= t4 (h.vec.ref r4 i0))\n                      (= c5 (h.clo.new th_arity))\n                      (= r5 (call.rt (sym rt_b_xa_try) c5))\n                      (= t5 (h.vec.ref r5 i0))\n                      (= c6 (h.clo.new th_tail))\n                      (= tclo (h.clo.new __xa_b_xa-try))\n                      (= r6 (call.clo tclo c6))\n                      (ret r1 t2 r3 t4 t5 r6))))"
+	acc_84 := xaireStCheck("51a.rt_xa_try_ok_and_traps", m51a, "xa_main", nil, 2000, nil, alSym("done"), "(values #(ok 3) err #(err \"boom\") err err #(ok 77))", acc_83)
+	m51b := "(air-module m51b\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= x (h.const 42))\n                      (= r (call.rt (sym rt_b_xa_try) x))\n                      (ret r))))"
+	acc_85 := xaireStCheck("51b.rt_xa_try_nonfn_trap", m51b, "xa_main", nil, 1000, nil, alSym("trap"), "type", acc_84)
+	m51c := "(air-module m51c\n                  (func th_inner_err () -> (val) (block entry () (= m (h.const (str \"inner\"))) (trap (sym user) m)))\n                  (func th_nested1 () -> (val) (block entry () (= ci (h.clo.new th_inner_err)) (tailcall.rt (sym rt_b_xa_try) ci)))\n                  (func th_ok1 () -> (val) (block entry () (= c1 (h.const 1)) (ret c1)))\n                  (func th_after () -> (val)\n                    (block entry ()\n                      (= c1 (h.clo.new th_ok1))\n                      (= _r (call.rt (sym rt_b_xa_try) c1))\n                      (= m (h.const (str \"after-inner\")))\n                      (trap (sym user) m)))\n                  (func th_nonfn () -> (val) (block entry () (= x (h.const 42)) (= r (call.rt (sym rt_b_xa_try) x)) (ret r)))\n                  (func th_ret_escape () -> (val) (block entry () (= c99 (h.const 99)) (h.catch-ret c99)))\n                  (func th_inner_catch () -> (val)\n                    (block entry ()\n                      (h.catch.enter (blk h))\n                      (= c99 (h.const 99))\n                      (h.catch-ret c99))\n                    (block h ((v val)) (ret v)))\n                  (func th_arena_err () -> (val)\n                    (block entry ()\n                      (h.arena.enter)\n                      (= s (h.const (str \"side\")))\n                      (= _w (call.rt (sym rt_b_write_stdout) s))\n                      (= m (h.const (str \"arena-boom\")))\n                      (trap (sym user) m)))\n                  (func th_bad_rg_helper () -> (val) (block entry () (= s (h.const (str \"not-fix\"))) (ret s)))\n                  (func th_bad_rg () -> (val) (block entry () (tailcall th_bad_rg_helper (attr ret-guard fix))))\n                  (func xa_main () -> (val val val val val val val)\n                    (block entry ()\n                      (= i0 (h.const 0))\n                      (= cn1 (h.clo.new th_nested1))\n                      (= r1 (call.rt (sym rt_b_xa_try) cn1))\n                      (= ca (h.clo.new th_after))\n                      (= r2 (call.rt (sym rt_b_xa_try) ca))\n                      (= cnf (h.clo.new th_nonfn))\n                      (= r3 (call.rt (sym rt_b_xa_try) cnf))\n                      (= t3 (h.vec.ref r3 i0))\n                      (h.catch.enter (blk ch))\n                      (= cre (h.clo.new th_ret_escape))\n                      (= r4 (call.rt (sym rt_b_xa_try) cre))\n                      (h.catch.exit)\n                      (jump cj r4))\n                    (block ch ((cv val)) (jump cj cv))\n                    (block cj ((cr val))\n                      (= i0b (h.const 0))\n                      (= t4 (h.vec.ref cr i0b))\n                      (= cic (h.clo.new th_inner_catch))\n                      (= r5 (call.rt (sym rt_b_xa_try) cic))\n                      (h.arena.enter)\n                      (= c10 (h.const 10)) (= c20 (h.const 20))\n                      (= outer_p (h.cons c10 c20))\n                      (= cae (h.clo.new th_arena_err))\n                      (= r6 (call.rt (sym rt_b_xa_try) cae))\n                      (= oh (h.car outer_p))\n                      (= _ev (h.arena.exit oh))\n                      (= crg (h.clo.new th_bad_rg))\n                      (= r7 (call.rt (sym rt_b_xa_try) crg))\n                      (= t7 (h.vec.ref r7 i0b))\n                      (ret r1 r2 t3 t4 r5 r6 t7))))"
+	acc_86 := xaireStCheckIo("51c.rt_xa_try_nested_barrier_arena_rg", m51c, "xa_main", nil, 5000, nil, alSym("done"), "(values #(ok #(err \"inner\")) #(err \"after-inner\") err err #(ok 99) #(err \"arena-boom\") err)", "side", acc_85)
+	m51d := "(air-module m51d\n                  (func spin () -> (val) (block entry () (jump lp)) (block lp () (h.fuel) (jump lp)))\n                  (func xa_main () -> (val)\n                    (block entry ()\n                      (= cs (h.clo.new spin))\n                      (= r (call.rt (sym rt_b_xa_try) cs))\n                      (ret r))))"
+	acc_87 := xaireStCheck("51d.rt_xa_try_fuel_propagates", m51d, "xa_main", nil, 200, nil, alSym("trap"), "fuel", acc_86)
+	return reverse(acc_87)
 }
 
 // Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and

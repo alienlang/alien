@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 492 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 493 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -353,13 +353,8 @@ def xa_air_l_st_add_cap(st, cap_bit):
     c = st[4]
     return xa_air_l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], (c[12] | cap_bit), c[13], c[14], c[15], c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23], c[24], c[25]])
 
-# Clear the verified-pure-closure flag after encountering an impure closure or capability-bearing function ref.
-def xa_air_l_st_clear_pureclo(st):
-    c = st[4]
-    return xa_air_l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15], None, c[17], c[18], c[19], c[20], c[21], c[22], c[23], c[24], c[25]])
-
-# Configure per-function lowering options: pure-closure mode, entry-function flag, `setq` set, and root
-# function name.
+# Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
+# and root function name.
 def xa_air_l_st_set_opts(st, pure_clo_p, is_main_p, setq_names, root_fn):
     c = st[4]
     return xa_air_l_st_with_cold(st, [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15], pure_clo_p, is_main_p, c[18], c[19], setq_names, c[21], c[22], c[23], root_fn, c[25]])
@@ -2721,27 +2716,30 @@ def xa_air_l_eval_args_last(exprs, last_vs, env, tag, data, kstk, st):
 def xa_air_l_eval_args(exprs, env, tag, data, kstk, st):
     return xa_air_l_eval_args_last(exprs, None, env, tag, data, kstk, st)
 
-# Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically pure user
-# function or builtin.
-def xa_air_l_pure_callee_sym_p(s, env, fn_sigs):
-    if (not symbolp(s)):
+# Check whether a symbol passed as the callee to `apply`/`funcall` resolves to a statically known user
+# function or non-higher-order builtin whose exact capabilities are verified directly on `h.clo.new`.
+def xa_air_l_direct_callee_sym_p(s, env, fn_sigs):
+    if ((not symbolp(s)) or al_eq(s, True)):
         return None
     else:
         raw = symbol_to_string(s)
         is_alias = xa_bi_alias_p(raw)
         nm = (xa_bi_name(raw) if al_truthy(is_alias) else raw)
         if al_truthy(is_alias):
-            bi = xa_air_l_rt_builtin(nm)
-            return ((xa_air_l_builtin_sym_p(nm) if (bi is None) else al_bool((nth(3, bi) is None))) if (xa_op_required_cap(nm) is None) else None)
+            return (al_bool((xa_fncap_ho_kind(nm) is None)) if al_truthy(xa_air_l_builtin_sym_p(nm)) else None)
         elif al_truthy(xa_sb_has_p(nm, env)):
             return None
         elif al_truthy(xa_sb_has_p(nm, fn_sigs)):
-            return al_bool(al_num_eq(nth(2, xa_sb_get_val(nm, fn_sigs)), 0))
+            return True
         elif al_truthy(xa_air_l_builtin_sym_p(nm)):
-            bi = xa_air_l_rt_builtin(nm)
-            return ((True if (bi is None) else al_bool((nth(3, bi) is None))) if (xa_op_required_cap(nm) is None) else None)
+            return al_bool((xa_fncap_ho_kind(nm) is None))
         else:
             return None
+
+# Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
+# `lambda` whose capabilities are checked directly on its `h.clo.new`.
+def xa_air_l_direct_callee_p(s, env, fn_sigs):
+    return al_or(xa_air_l_direct_callee_sym_p(s, env, fn_sigs), lambda: ((((xa_air_l_kw_free_p("lambda", env, fn_sigs) if pairp(tail(s)) else None) if al_truthy(xa_air_l_sym_eq(head(s), "lambda")) else None) if al_truthy(xa_air_proper_list_p(s)) else None) if pairp(s) else None))
 
 # Format a compile-time call arity mismatch error matching legacy compiler wording.
 def xa_air_l_arity_err(name, lo, hi, argc):
@@ -2823,7 +2821,7 @@ def xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_
         mx = nth(1, bi)
         rtn = nth(2, bi)
         cap0 = nth(3, bi)
-        cap = (None if (al_equal(cap0, "dyn") and (al_truthy(pure_clo_ok) or (pairp(args) and al_truthy(xa_air_l_pure_callee_sym_p(head(args), env, fn_sigs))))) else cap0)
+        cap = (None if (al_equal(cap0, "dyn") and (al_truthy(pure_clo_ok) or (pairp(args) and al_truthy(xa_air_l_direct_callee_p(head(args), env, fn_sigs))))) else cap0)
         if ((argc < mn) or ((mx >= 0) and (argc > mx))):
             return xa_air_l_arity_err(fn_name, mn, mx, argc)
         elif (al_equal(rtn, "rt_b_funcall") and (al_wrap((argc - 1)) > 1030)):
@@ -3255,8 +3253,7 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                         nlifted = cons(lam_fn, xa_air_l_st_lifted(st_end))
                         st_back = xa_air_l_st_restore_lam(st, st_end, fn_sigs1, nlifted)
                         cattrs = xa_air_l_caps_attrs(lam_caps)
-                        st_cap0 = xa_air_l_st_add_cap(st_back, lam_caps)
-                        st_cap = (st_cap0 if al_num_eq(lam_caps, 0) else xa_air_l_st_clear_pureclo(st_cap0))
+                        st_cap = xa_air_l_st_add_cap(st_back, lam_caps)
                         clo_args = cons([sym("imm-sym"), lam_name], xa_air_l_cap_vars_loop(caps, None))
                         cr = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", clo_args, cattrs, st_cap)
                         return cons(xa_air_ok(head(cr)), tail(cr))
@@ -3819,7 +3816,7 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                         return xa_air_l_eval_args(tail(args), env, sym("call-fn"), [fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig), nth(4, sig)], kstk, st)
                     elif (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_apply") and al_truthy(in_tail) and al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))):
                         return xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
-                    elif (al_eq(tag, sym("prim-call-rt")) and al_equal(hn, "apply") and al_truthy(in_tail) and pairp(args) and pairp(tail(args)) and al_truthy(xa_air_proper_list_p(args)) and (xa_list_len(args) <= 7) and al_num_eq(xa_air_l_st_adepth(st), 0) and (xa_air_l_st_cstack(st) is None) and al_truthy((lambda tg: (al_bool((tg is None)) or stringp(tg)))(xa_air_l_tail_retguard_kind(st)))):
+                    elif (al_eq(tag, sym("prim-call-rt")) and al_equal(hn, "apply") and al_truthy(in_tail) and pairp(args) and pairp(tail(args)) and al_truthy(xa_air_proper_list_p(args)) and (xa_list_len(args) <= 7) and al_num_eq(xa_air_l_st_adepth(st), 0) and (xa_air_l_st_cstack(st) is None) and (al_truthy(xa_air_l_pure_clo_ok_p(st)) or (not (nth(1, data) is None)) or al_truthy(xa_air_l_direct_callee_sym_p(head(args), env, fn_sigs))) and al_truthy((lambda tg: (al_bool((tg is None)) or stringp(tg)))(xa_air_l_tail_retguard_kind(st)))):
                         return xa_air_l_eval(xa_air_l_apply_dispatch(args, env, fn_sigs), env, in_tail, want_mv, kstk, st)
                     elif (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_f64") and al_num_eq(argc, 1) and al_truthy((lambda a0: (True if f64p(a0) else (xa_air_l_fixnum_fits(a0) if numberp(a0) else None)))(head(args)))):
                         a0 = head(args)
@@ -3926,7 +3923,7 @@ def xa_air_l_apply_dispatch(args, env, fn_sigs):
     k = al_wrap((xa_list_len(args) - 2))
     ps = tail(reverse(tail(reverse(args))))
     lexpr = head(reverse(args))
-    direct = ((((xa_sb_has_p(symbol_to_string(f), fn_sigs) if (xa_sb_has_p(symbol_to_string(f), env) is None) else None) if (not al_eq(f, True)) else None) if (not (f is None)) else None) if symbolp(f) else None)
+    direct = xa_air_l_direct_callee_sym_p(f, env, fn_sigs)
     fsym = string_to_symbol("__xa_ap_f")
     fv = (f if al_truthy(direct) else fsym)
     pnames = xa_air_l_ap_names("__xa_ap_a", 0, k, None)
@@ -3998,14 +3995,13 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
             fcaps = nth(2, fh)
             attrs = xa_air_l_caps_attrs(fcaps)
             st0 = xa_air_l_st_add_cap(st, fcaps)
-            st1 = (st0 if al_num_eq(fcaps, 0) else xa_air_l_st_clear_pureclo(st0))
-            r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st1)
+            r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         elif al_truthy(xa_air_l_builtin_sym_p(bnm)):
             bi = xa_air_l_rt_builtin(bnm)
             cap = (xa_op_required_cap(bnm) if (bi is None) else nth(3, bi))
             attrs = (None if (cap is None) else [["cap", cap]])
-            st0 = (st if (cap is None) else xa_air_l_st_clear_pureclo(xa_air_l_st_add_cap(st, xa_air_cap_bit(cap))))
+            st0 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
             r = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0)
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         elif al_equal(nm, "t"):
@@ -5536,12 +5532,22 @@ def xa_air_l_scan_cmod(cmod, top_fn, ext_sigs):
         else:
             return xa_air_l_scan_top_loop(tops, fn_sigs0, defs_rev, None, tfn)
 
+# Determine module-wide `pureclop` for `cmod` lowering: true only when requested and `xa-check-fn-caps-mod`
+# recorded `" ?xe " = 0` (no escaping effectful closures) in `xcmglobs`.
+def xa_air_l_cmod_pure_clo_p(cmod, pure_clo_verified):
+    if (pure_clo_verified is None):
+        return None
+    else:
+        globs = xa_cmod_xcmglobs(cmod)
+        hit = (None if (globs is None) else xa_sb_get(" ?xe ", globs))
+        return (al_bool((not (hit is None))) and al_equal(tail(hit), 0))
+
 # Lower an entire compiler module (`cmod`) into a target-independent AIR-H module with converged
 # interprocedural effects.
 def xa_air_l_lower_mod_cmod_opts(cmod, top_fn, opts):
     op = xa_air_l_cmod_parse_opts(opts)
     mod_name = nth(0, op)
-    pure_clo_verified = nth(1, op)
+    pure_clo_verified = xa_air_l_cmod_pure_clo_p(cmod, nth(1, op))
     ext_sigs = nth(2, op)
     mn = (lambda s: (s if stringp(s) else "module"))(xa_air_ident_str(mod_name))
     tfn = ("xa_main" if (top_fn is None) else (top_fn if (stringp(top_fn) and (al_len(top_fn) > 0)) else (lambda ts: (ts if stringp(ts) else "xa_main"))(xa_air_ident_str(top_fn))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 867 fns, 0 structs | 133 effectful]
+// [Alien pure view (js) | 875 fns, 0 structs | 133 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1908,7 +1908,7 @@ function xaMaybeTraceFn(fname, params, body, mod) {
   }
 }
 
-/** Compile every top-level function in module order into the module's IR buffer. */
+/** Compile every top-level function and its immediate lifted lambdas in module order into the module's IR buffer. */
 function xaCompileDefunsLoop(names, mod) {
   if ((names === null)) {
     return mod;
@@ -1920,8 +1920,10 @@ function xaCompileDefunsLoop(names, mod) {
     const body = nth(3n, frec);
     const flbl = xaFnLblOf(fid, fname, mod);
     const tr = xaMaybeTraceFn(fname, params, body, mod);
-    const mod2 = xaCompileFnCommon(flbl, fname, head(tr), tail(tr), null, null, mod);
-    return xaCompileDefunsLoop(tail(names), mod2);
+    const __th_1 = mod;
+    const __th_2 = xaCompileFnCommon(flbl, fname, head(tr), tail(tr), null, null, __th_1);
+    const __th_3 = xaCompileLambdasLoop(__th_2);
+    return xaCompileDefunsLoop(tail(names), __th_3);
   }
 }
 
@@ -2950,13 +2952,14 @@ function xaParseUintUntil(s, i, n, endCh, acc, gotP) {
   }
 }
 
-/** Extract the owning function id encoded in a lifted-lambda closure label (`xclo_lam_f<fid>_*`), or `nil`. */
-function xaParseLamBtblFid(lbl) {
-  const p = stringFind(lbl, "xclo_lam_f", 0n);
-  if ((p < 0n)) {
-    return null;
+/** Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>xclo_lam_f<fid>_*`), or `nil`. */
+function xaParseLamBtblFid(lbl, objpfx) {
+  const pl = al_len(objpfx);
+  const n = al_len(lbl);
+  if (((n >= al_wrap((pl + 12n))) && ((pl === 0n) || al_truthy(stringEqAt(lbl, 0n, objpfx))) && al_truthy(stringEqAt(lbl, pl, "xclo_lam_f")))) {
+    return xaParseUintUntil(lbl, al_wrap((pl + 10n)), n, 95n, 0n, null);
   } else {
-    return xaParseUintUntil(lbl, al_wrap((p + 10n)), al_len(lbl), 95n, 0n, null);
+    return null;
   }
 }
 
@@ -2968,7 +2971,7 @@ function xaEmitDataLamBtblLoop(items, mod, acc) {
     const it = head(items);
     if ((pairp(it) && al_equal(head(it), 0n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
       const clbl = nth(1n, it);
-      const fid = xaParseLamBtblFid(clbl);
+      const fid = xaParseLamBtblFid(clbl, xaCmodXcmobjpfx(mod));
       if ((fid === null)) {
         return xaEmitDataLamBtblLoop(tail(items), mod, acc);
       } else {
@@ -4341,6 +4344,66 @@ function xaXaoFmtExports(names, mod, acc) {
   }
 }
 
+/** Extract the byte offset of the synthetic `xbt_end` boundary label from `tdefs` and strip it from exported defs. */
+function xaXaoExtractUserTextEnd(defs, lbl, acc) {
+  if ((defs === null)) {
+    return cons(null, reverse(acc));
+  } else {
+    const d = head(defs);
+    if (al_equal(head(d), lbl)) {
+      return cons(tail(d), xaRevPrepend(acc, tail(defs)));
+    } else {
+      return xaXaoExtractUserTextEnd(tail(defs), lbl, cons(d, acc));
+    }
+  }
+}
+
+/** Format `BTBL <clbl> <elbl>` XAO1 lines for every module function (public and private `def-`). */
+function xaXaoFmtBtblFuns(names, mod, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const fname = head(names);
+    const frec = tail(xaSbGet(fname, xaCmodXcmfuns(mod)));
+    const fid = head(frec);
+    const clbl = xaCloLblOf(fid, fname, mod);
+    const elbl = xaObjSym("xen_", fid, mod);
+    const ln = xaCat5("BTBL ", xaXaoEsc(clbl), " ", xaXaoEsc(elbl), "\n");
+    return xaXaoFmtBtblFuns(tail(names), mod, cons(ln, acc));
+  }
+}
+
+/** Format `BTBL <clbl> <elbl>` XAO1 lines for lifted-lambda closure labels owned by module functions. */
+function xaXaoFmtBtblLams(items, mod, acc) {
+  if ((items === null)) {
+    return acc;
+  } else {
+    const it = head(items);
+    if ((pairp(it) && al_equal(head(it), 0n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
+      const clbl = nth(1n, it);
+      const fid = xaParseLamBtblFid(clbl, xaCmodXcmobjpfx(mod));
+      if ((fid === null)) {
+        return xaXaoFmtBtblLams(tail(items), mod, acc);
+      } else {
+        const elbl = xaObjSym("xen_", fid, mod);
+        const ln = xaCat5("BTBL ", xaXaoEsc(clbl), " ", xaXaoEsc(elbl), "\n");
+        return xaXaoFmtBtblLams(tail(items), mod, cons(ln, acc));
+      }
+    } else {
+      return xaXaoFmtBtblLams(tail(items), mod, acc);
+    }
+  }
+}
+
+/** Conditionally format a `USER_TEXT_END <off>` XAO1 directive when a non-user tail boundary is recorded. */
+function xaXaoFmtUserTextEnd(ute, acc) {
+  if ((ute === null)) {
+    return acc;
+  } else {
+    return cons(xaCat3("USER_TEXT_END ", String(ute), "\n"), acc);
+  }
+}
+
 /** Pack a function's per-parameter uniqueness flags into a 60-bit fixnum bitmask for cross-module XAO metadata. */
 function xaXaoPuMask(pu, idx, acc) {
   if ((pu === null)) {
@@ -4524,8 +4587,8 @@ function xaXaoFmtGlobFlag(mod, key, line, acc) {
   }
 }
 
-/** Serialize x86-64 compiled text, data, relocations, exports, uniqueness, and capability metadata into an `XAO1` text object. */
-function xaXaoFormat(objid, initsym, tres, gres, mres, cres, expnames, mod) {
+/** Serialize x86-64 compiled text, data, relocations, exports, backtrace table, uniqueness, and capability metadata into `XAO1`. */
+function xaXaoFormat(objid, initsym, tres, gres, mres, cres, expnames, mod, userTextEnd) {
   const a0 = cons(xaCat3("XAO1 ", objid, "\n"), null);
   const a1 = cons(xaCat3("INIT ", initsym, "\n"), a0);
   const a2 = cons(xaCat3("TEXT_LEN ", String(head(tres)), "\n"), a1);
@@ -4543,8 +4606,11 @@ function xaXaoFormat(objid, initsym, tres, gres, mres, cres, expnames, mod) {
   const a11 = xaXaoFmtDefs("CDATA_DEF", nth(2n, cres), a10);
   const a12 = xaXaoFmtRels("CDATA_REL64", nth(3n, cres), a11);
   const a13 = xaXaoFmtExports(expnames, mod, a12);
+  const a13b = xaXaoFmtBtblFuns(xaCmodXcmfunord(mod), mod, a13);
+  const a13c = xaXaoFmtBtblLams(xaCmodXcmdata(mod), mod, a13b);
+  const a13d = xaXaoFmtUserTextEnd(userTextEnd, a13c);
   const pubs = xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null);
-  const __th_1 = a13;
+  const __th_1 = a13d;
   const __th_2 = xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1);
   const __th_3 = xaXaoFmtUniqChecked(mod, __th_2);
   const __th_4 = xaXaoFmtCapExports(pubs, mod, __th_3);
@@ -5174,8 +5240,73 @@ function xaXao6GlobFlagP(mod, key) {
   return (al_bool((!(hit === null))) && al_equal(tail(hit), 1n));
 }
 
-/** Assemble the complete binary `XAO6` object container (header, flags, section bytes, defs, relocs, exports, and uniq/cap maps). */
-function xaXao6Format(objid, initsym, isRt, tres, gres, mres, cres, expnames, mod, isA64) {
+/** Build a lookup map from every `.cdata` label to its local byte offset for compact `XAO7` `btbl` packing. */
+function xaXao7BuildCdataMap(defs, mp) {
+  if ((defs === null)) {
+    return mp;
+  } else {
+    const d = head(defs);
+    return xaXao7BuildCdataMap(tail(defs), mapPut(mp, head(d), tail(d)));
+  }
+}
+
+/** Pack one `BTBL` symbol field as a direct `.cdata` offset when local (rejecting out-of-bounds local defs), else as an external symbol name. */
+function xaXao7PackBtblField(sym_2, cmap, clen, need, acc) {
+  const off = cmap.get(sym_2);
+  if ((!(off === null))) {
+    if (((off >= 0n) && (al_wrap((off + need)) <= clen))) {
+      return cons(bytesU32(off), acc);
+    } else {
+      throw new Error(("Malformed XAO7 BTBL local .cdata offset: " + sym_2));
+    }
+  } else {
+    return cons(sym_2, cons(bytesU32(al_len(sym_2)), cons(bytesU32(4294967295n), acc)));
+  }
+}
+
+/** Pack `BTBL` `(clo, cstr)` records for all module functions (public and private `def-`) into `XAO7` binary chunks. */
+function xaXao7PackBtblFuns(names, mod, cmap, clen, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const fname = head(names);
+    const frec = tail(xaSbGet(fname, xaCmodXcmfuns(mod)));
+    const fid = head(frec);
+    const clbl = xaCloLblOf(fid, fname, mod);
+    const elbl = xaObjSym("xen_", fid, mod);
+    const __th_1 = acc;
+    const __th_2 = xaXao7PackBtblField(clbl, cmap, clen, 16n, __th_1);
+    const __th_3 = xaXao7PackBtblField(elbl, cmap, clen, 1n, __th_2);
+    return xaXao7PackBtblFuns(tail(names), mod, cmap, clen, __th_3);
+  }
+}
+
+/** Pack `BTBL` `(clo, cstr)` records for lifted-lambda closure labels owned by module functions into `XAO7` binary chunks. */
+function xaXao7PackBtblLams(items, mod, cmap, clen, acc) {
+  if ((items === null)) {
+    return acc;
+  } else {
+    const it = head(items);
+    if ((pairp(it) && al_equal(head(it), 0n) && pairp(tail(it)) && stringp(nth(1n, it)))) {
+      const clbl = nth(1n, it);
+      const fid = xaParseLamBtblFid(clbl, xaCmodXcmobjpfx(mod));
+      if ((fid === null)) {
+        return xaXao7PackBtblLams(tail(items), mod, cmap, clen, acc);
+      } else {
+        const elbl = xaObjSym("xen_", fid, mod);
+        const __th_1 = acc;
+        const __th_2 = xaXao7PackBtblField(clbl, cmap, clen, 16n, __th_1);
+        const __th_3 = xaXao7PackBtblField(elbl, cmap, clen, 1n, __th_2);
+        return xaXao7PackBtblLams(tail(items), mod, cmap, clen, __th_3);
+      }
+    } else {
+      return xaXao7PackBtblLams(tail(items), mod, cmap, clen, acc);
+    }
+  }
+}
+
+/** Assemble the complete binary `XAO7` object container (header, flags, section bytes, defs, relocs, exports, btbl, and uniq/cap maps). */
+function xaXao7Format(objid, initsym, isRt, tres, gres, mres, cres, expnames, mod, isA64, userTextEnd) {
   const tb = nth(1n, tres);
   const tdefs = nth(2n, tres);
   const trels0 = nth(3n, tres);
@@ -5202,6 +5333,11 @@ function xaXao6Format(objid, initsym, isRt, tres, gres, mres, cres, expnames, mo
   const srev2 = nth(2n, ir2);
   const rsBin = ((srev2 === null) ? "" : xaXao6PackSymsLoop(reverse(srev2), null));
   const exBin = ((expnames === null) ? "" : xaXao6PackExportsLoop(expnames, mod, lm4, xcloMap, null));
+  const cmap = xaXao7BuildCdataMap(cdefs, new Map());
+  const btAcc0 = xaXao7PackBtblFuns(xaCmodXcmfunord(mod), mod, cmap, al_len(cb), null);
+  const btAcc1 = xaXao7PackBtblLams(xaCmodXcmdata(mod), mod, cmap, al_len(cb), btAcc0);
+  const btBin = ((btAcc1 === null) ? "" : bytesConcat(reverse(btAcc1)));
+  const uteU32 = ((userTextEnd === null) ? 4294967295n : userTextEnd);
   const tdBin = head(tdPr);
   const gdBin = head(gdPr);
   const mdBin = head(mdPr);
@@ -5216,12 +5352,12 @@ function xaXao6Format(objid, initsym, isRt, tres, gres, mres, cres, expnames, mo
   const pureInd = xaXao6GlobFlagP(mod, " ?xi ");
   const initS = (al_truthy(initsym) ? initsym : "");
   const flags = ((al_truthy(rt) ? 1n : 0n) | ((al_truthy(initsym) ? 2n : 0n) | ((al_truthy(effEsc) ? 4n : 0n) | ((al_truthy(pureInd) ? 8n : 0n) | (al_truthy(isA64) ? 16n : 0n)))));
-  return bytesConcat(["XAO6", bytesU32(flags), bytesU32(al_len(objid)), bytesU32(al_len(initS)), bytesU32(al_len(tb)), bytesU32(al_len(gb)), bytesU32(al_len(mb)), bytesU32(al_len(cb)), bytesU32(al_len(tdBin)), bytesU32(al_len(gdBin)), bytesU32(al_len(mdBin)), bytesU32(al_len(cdBin)), bytesU32(al_len(trBin)), bytesU32(al_len(crBin)), bytesU32(al_len(rsBin)), bytesU32(al_len(exBin)), bytesU32(al_len(xcBin)), bytesU32(al_len(ueBin)), bytesU32(al_len(ucBin)), bytesU32(al_len(ceBin)), bytesU32(al_len(ccBin)), objid, initS, tb, gb, mb, cb, tdBin, gdBin, mdBin, cdBin, trBin, crBin, rsBin, exBin, xcBin, ueBin, ucBin, ceBin, ccBin]);
+  return bytesConcat(["XAO7", bytesU32(flags), bytesU32(al_len(objid)), bytesU32(al_len(initS)), bytesU32(al_len(tb)), bytesU32(al_len(gb)), bytesU32(al_len(mb)), bytesU32(al_len(cb)), bytesU32(al_len(tdBin)), bytesU32(al_len(gdBin)), bytesU32(al_len(mdBin)), bytesU32(al_len(cdBin)), bytesU32(al_len(trBin)), bytesU32(al_len(crBin)), bytesU32(al_len(rsBin)), bytesU32(al_len(exBin)), bytesU32(al_len(xcBin)), bytesU32(al_len(ueBin)), bytesU32(al_len(ucBin)), bytesU32(al_len(ceBin)), bytesU32(al_len(ccBin)), bytesU32(al_len(btBin)), bytesU32(uteU32), objid, initS, tb, gb, mb, cb, tdBin, gdBin, mdBin, cdBin, trBin, crBin, rsBin, exBin, xcBin, ueBin, ucBin, ceBin, ccBin, btBin]);
 }
 
-/** Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO6` binary. */
+/** Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary. */
 /** @caps (!jit !io !try) */
-function xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao6P) {
+function xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
   const mforms = xaExpandProgram(forms0);
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
@@ -5242,28 +5378,33 @@ function xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao6P
   const mod1b = xaCmodUpd(mod1ty, _inline, inltbl);
   const mod2 = xaCompileDefunsLoop(xaCmodXcmfunord(mod1b), mod1b);
   const mod3 = xaCompileLambdasLoop(mod2);
-  const mod4 = xaXaoOptHooks(mod3, forcehooks);
+  const btEndLbl = (objid + "xbt_end");
+  const mod3b = xaEmit(mod3, label(btEndLbl));
+  const mod4 = xaXaoOptHooks(mod3b, forcehooks);
   const initlbl = ("xa_init_" + objid);
   const mod5 = xaCompileInitProgramAs(initlbl, mod4);
   const optcode = xaPeepholeForMod(reverse(xaCmodXcmcode(mod5)), mod5);
-  const tres = (al_truthy(xao6P) ? xaXaoEncTextBin(optcode) : xaXaoEncText(optcode));
+  const tres0 = (al_truthy(xao7P) ? xaXaoEncTextBin(optcode) : xaXaoEncText(optcode));
+  const utePr = xaXaoExtractUserTextEnd(nth(2n, tres0), btEndLbl, null);
+  const userTextEnd = head(utePr);
+  const tres = [nth(0n, tres0), nth(1n, tres0), tail(utePr), nth(3n, tres0)];
   const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(mod5)), mod5, null);
   const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod5)), mod5, g2);
   const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(mod5)), mod5, g3);
-  const gres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4)));
+  const gres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4)));
   const m1 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod5)), mod5, null);
-  const mres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(m1)) : xaXaoEncData(reverse(m1)));
+  const mres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(m1)) : xaXaoEncData(reverse(m1)));
   const c1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(mod5)), mod5, null);
   const c2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(mod5)), mod5, c1);
   const c3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod5)), mod5, c2);
   const c4 = xaRevPrepend(reverse(xaCmodXcmdata(mod5)), c3);
   const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
-  const cres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
+  const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao6P)) {
-    return xaXao6Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null);
+  if (al_truthy(xao7P)) {
+    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd);
   } else {
-    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5);
+    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
   }
 }
 
@@ -5273,9 +5414,9 @@ function xaCompileXaoCore(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, null);
 }
 
-/** Compile one x86-64 module into compact binary `XAO6` object representation. */
+/** Compile one x86-64 module into compact binary `XAO7` object representation. */
 /** @caps (!jit !io !try) */
-function xaCompileXao6Core(forms0, objid, extalist, forcehooks, ifitems) {
+function xaCompileXao7Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, true);
 }
 
@@ -5287,18 +5428,18 @@ function xaCompileRtXao() {
   const gres = [0n, "", null, null];
   const mres = [0n, "", null, null];
   const cres = xaXaoEncData(rtdata);
-  return xaXaoFormat("_runtime", "NONE", tres, gres, mres, cres, null, xaCmodNew());
+  return xaXaoFormat("_runtime", "NONE", tres, gres, mres, cres, null, xaCmodNew(), 0n);
 }
 
-/** Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO6` binary object. */
-function xaCompileRtXao6() {
+/** Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO7` binary object. */
+function xaCompileRtXao7() {
   const rtcode = reverse(xaRtEmitAllCodeOnto(null));
   const rtdata = reverse(xaRtEmitAllDataOnto(null));
   const tres = xaXaoEncTextBin(rtcode);
   const gres = [0n, "", null, null];
   const mres = [0n, "", null, null];
   const cres = xaXaoEncDataBin(rtdata);
-  return xaXao6Format("_runtime", null, true, tres, gres, mres, cres, null, xaCmodNew(), null);
+  return xaXao7Format("_runtime", null, true, tres, gres, mres, cres, null, xaCmodNew(), null, 0n);
 }
 
 /** Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled. */
@@ -5307,10 +5448,10 @@ function xaCompileStdlibXao() {
   return xaCompileXaoCore(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
-/** Compile the embedded standard library into a linkable `std_` `XAO6` binary object with stdlib hooks enabled. */
+/** Compile the embedded standard library into a linkable `std_` `XAO7` binary object with stdlib hooks enabled. */
 /** @caps (!jit !io !try) */
-function xaCompileStdlibXao6() {
-  return xaCompileXao6Core(xaStdEmbeddedForms(), "std_", null, true, null);
+function xaCompileStdlibXao7() {
+  return xaCompileXao7Core(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
 /** Validate that every entry of an XAO externs alist is a well-formed `(name . arity|mask-spec)` pair. */
@@ -5412,11 +5553,11 @@ function xaCompileXao(forms, objid, extforms) {
   return xaCompileXaoCore(forms, objid, head(u), null, tail(u));
 }
 
-/** Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object. */
+/** Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO7` binary object. */
 /** @caps (!jit !io !try) */
-function xaCompileXao6(forms, objid, extforms) {
+function xaCompileXao7(forms, objid, extforms) {
   const u = xaXaoUnpackExtforms(extforms);
-  return xaCompileXao6Core(forms, objid, head(u), null, tail(u));
+  return xaCompileXao7Core(forms, objid, head(u), null, tail(u));
 }
 
 /** Format AArch64 `(tag offset sym)` relocations as `XAO1` text lines. */
@@ -5431,7 +5572,7 @@ function xaXaoFmtRelsA64(rels, acc) {
 }
 
 /** Serialize an AArch64 compiled object (with `ARCH aarch64` header) into `XAO1` text format. */
-function xaXaoFormatA64(objid, initsym, tres, gres, mres, cres, expnames, mod) {
+function xaXaoFormatA64(objid, initsym, tres, gres, mres, cres, expnames, mod, userTextEnd) {
   const a0 = cons(xaCat3("XAO1 ", objid, "\n"), null);
   const a0a = cons("ARCH aarch64\n", a0);
   const a1 = cons(xaCat3("INIT ", initsym, "\n"), a0a);
@@ -5450,8 +5591,11 @@ function xaXaoFormatA64(objid, initsym, tres, gres, mres, cres, expnames, mod) {
   const a11 = xaXaoFmtDefs("CDATA_DEF", nth(2n, cres), a10);
   const a12 = xaXaoFmtRels("CDATA_REL64", nth(3n, cres), a11);
   const a13 = xaXaoFmtExports(expnames, mod, a12);
+  const a13b = xaXaoFmtBtblFuns(xaCmodXcmfunord(mod), mod, a13);
+  const a13c = xaXaoFmtBtblLams(xaCmodXcmdata(mod), mod, a13b);
+  const a13d = xaXaoFmtUserTextEnd(userTextEnd, a13c);
   const pubs = xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null);
-  const __th_1 = a13;
+  const __th_1 = a13d;
   const __th_2 = xaXaoFmtUniqExports(pubs, xaCmodUtbl(mod), __th_1);
   const __th_3 = xaXaoFmtUniqChecked(mod, __th_2);
   const __th_4 = xaXaoFmtCapExports(pubs, mod, __th_3);
@@ -5546,9 +5690,9 @@ function xaXaoOptHooksA64(localSet, force_2) {
   }
 }
 
-/** Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO6`. */
+/** Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`. */
 /** @caps (!jit !io !try) */
-function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao6P) {
+function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
   const mforms = xaExpandProgram(forms0);
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
@@ -5583,37 +5727,46 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
   const lfuncs = xaAirModFuncs(lmod);
-  const uRes = xaBeA64CompileModLoopOpts(lfuncs, fnLblMap, dataMap, cmod0b, null, null, null);
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const uRes = xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, null, null);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
-  const cmod0c = xaBeA64CmodResetCode(nth(1n, uPl));
+  const cmod0c1 = xaBeA64CmodResetCode(nth(1n, uPl));
+  const tRes = ((tail(fSp) === null) ? xaAirOk([null, cmod0c1]) : xaBeA64CompileModLoopOpts(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null, null));
+  const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
+  const tIrs = nth(0n, tPl);
+  const cmod0c = xaBeA64CmodResetCode(nth(1n, tPl));
   const hookIr = xaXaoOptHooksA64(localSet, forcehooks);
   const initlbl = ("xa_init_" + objid);
   const ipr = xaBeA64InitProgramIrAs(initlbl, true, cmod0c, topFn, fnLblMap);
   const mod5 = head(ipr);
   const initIr = tail(ipr);
-  const codeForms = reverse(xaRevPrepend(initIr, xaRevPrepend(hookIr, xaBeA64FlattenIrs(uIrs, null))));
-  const tres = (al_truthy(xao6P) ? xaBeA64EncTextXaoBin(codeForms) : xaBeA64EncTextXao(codeForms));
+  const btEndLbl = (objid + "xbt_end");
+  const codeForms = reverse(xaRevPrepend(initIr, xaRevPrepend(hookIr, xaBeA64FlattenIrs(tIrs, cons([sym("lbl"), btEndLbl], xaBeA64FlattenIrs(uIrs, null))))));
+  const tres0 = (al_truthy(xao7P) ? xaBeA64EncTextXaoBin(codeForms) : xaBeA64EncTextXao(codeForms));
+  const utePr = xaXaoExtractUserTextEnd(nth(2n, tres0), btEndLbl, null);
+  const userTextEnd = head(utePr);
+  const tres = [nth(0n, tres0), nth(1n, tres0), tail(utePr), nth(3n, tres0)];
   const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(mod5)), mod5, null);
   const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod5)), mod5, g2);
   const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(mod5)), mod5, g3);
   const ga = xaBeA64X86dataToA64Loop(reverse(g4), null);
-  const gres = (al_truthy(xao6P) ? xaBeA64EncDataXaoBin(ga) : xaBeA64EncDataXao(ga));
+  const gres = (al_truthy(xao7P) ? xaBeA64EncDataXaoBin(ga) : xaBeA64EncDataXao(ga));
   const m1 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod5)), mod5, null);
   const ma = xaBeA64X86dataToA64Loop(reverse(m1), null);
-  const mres = (al_truthy(xao6P) ? xaBeA64EncDataXaoBin(ma) : xaBeA64EncDataXao(ma));
+  const mres = (al_truthy(xao7P) ? xaBeA64EncDataXaoBin(ma) : xaBeA64EncDataXao(ma));
   const c1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(mod5)), mod5, null);
   const c2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(mod5)), mod5, c1);
   const c3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod5)), mod5, c2);
   const c4 = xaRevPrepend(reverse(xaCmodXcmdata(mod5)), c3);
   const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
   const ca = xaBeA64X86dataToA64Loop(reverse(c5), null);
-  const cres = (al_truthy(xao6P) ? xaBeA64EncDataXaoBin(ca) : xaBeA64EncDataXao(ca));
+  const cres = (al_truthy(xao7P) ? xaBeA64EncDataXaoBin(ca) : xaBeA64EncDataXao(ca));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao6P)) {
-    return xaXao6Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, true);
+  if (al_truthy(xao7P)) {
+    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, true, userTextEnd);
   } else {
-    return xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5);
+    return xaXaoFormatA64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
   }
 }
 
@@ -5623,14 +5776,14 @@ function xaCompileXaoA64Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null);
 }
 
-/** Compile one AArch64 module into `XAO6` binary format. */
+/** Compile one AArch64 module into `XAO7` binary format. */
 /** @caps (!jit !io !try) */
-function xaCompileXao6A64Core(forms0, objid, extalist, forcehooks, ifitems) {
+function xaCompileXao7A64Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true);
 }
 
-/** Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO6`. */
-function xaCompileRtXaoA64Fmt(xao6P) {
+/** Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`. */
+function xaCompileRtXaoA64Fmt(xao7P) {
   const rtPr = xaAirRtFullModAndLblMap("aarch64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
@@ -5650,14 +5803,14 @@ function xaCompileRtXaoA64Fmt(xao6P) {
 })();
   const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
   const rtData = xaAppendFast(xaBeA64RtDataForOpts(bcloRefs, jitSyms), extraC);
-  const tres = (al_truthy(xao6P) ? xaBeA64EncTextXaoBin(rtCode) : xaBeA64EncTextXao(rtCode));
+  const tres = (al_truthy(xao7P) ? xaBeA64EncTextXaoBin(rtCode) : xaBeA64EncTextXao(rtCode));
   const gres = [0n, "", null, null];
   const mres = [0n, "", null, null];
-  const cres = (al_truthy(xao6P) ? xaBeA64EncDataXaoBin(rtData) : xaBeA64EncDataXao(rtData));
-  if (al_truthy(xao6P)) {
-    return xaXao6Format("_runtime", null, true, tres, gres, mres, cres, null, xaCmodNew(), true);
+  const cres = (al_truthy(xao7P) ? xaBeA64EncDataXaoBin(rtData) : xaBeA64EncDataXao(rtData));
+  if (al_truthy(xao7P)) {
+    return xaXao7Format("_runtime", null, true, tres, gres, mres, cres, null, xaCmodNew(), true, 0n);
   } else {
-    return xaXaoFormatA64("_runtime", "NONE", tres, gres, mres, cres, null, xaCmodNew());
+    return xaXaoFormatA64("_runtime", "NONE", tres, gres, mres, cres, null, xaCmodNew(), 0n);
   }
 }
 
@@ -5666,8 +5819,8 @@ function xaCompileRtXaoA64() {
   return xaCompileRtXaoA64Fmt(null);
 }
 
-/** Compile the AArch64 runtime into `XAO6` binary format. */
-function xaCompileRtXao6A64() {
+/** Compile the AArch64 runtime into `XAO7` binary format. */
+function xaCompileRtXao7A64() {
   return xaCompileRtXaoA64Fmt(true);
 }
 
@@ -5677,10 +5830,10 @@ function xaCompileStdlibXaoA64() {
   return xaCompileXaoA64Core(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
-/** Compile the embedded standard library for AArch64 into a `std_` `XAO6` object. */
+/** Compile the embedded standard library for AArch64 into a `std_` `XAO7` object. */
 /** @caps (!jit !io !try) */
-function xaCompileStdlibXao6A64() {
-  return xaCompileXao6A64Core(xaStdEmbeddedForms(), "std_", null, true, null);
+function xaCompileStdlibXao7A64() {
+  return xaCompileXao7A64Core(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
 /** Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object. */
@@ -5690,11 +5843,11 @@ function xaCompileXaoA64(forms, objid, extforms) {
   return xaCompileXaoA64Core(forms, objid, head(u), null, tail(u));
 }
 
-/** Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object. */
+/** Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO7` object. */
 /** @caps (!jit !io !try) */
-function xaCompileXao6A64(forms, objid, extforms) {
+function xaCompileXao7A64(forms, objid, extforms) {
   const u = xaXaoUnpackExtforms(extforms);
-  return xaCompileXao6A64Core(forms, objid, head(u), null, tail(u));
+  return xaCompileXao7A64Core(forms, objid, head(u), null, tail(u));
 }
 
 /**
@@ -5825,10 +5978,10 @@ function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod) {
 
 /**
  * Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, AIR lowering/opt, AIR
- * x86-64 codegen for the portable runtime) into `XAO1` text or `XAO6` binary, with externs and interface items.
+ * x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
  */
 /** @caps (!jit !io !try) */
-function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao6P) {
+function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
   const mforms = xaExpandProgram(forms0);
   const _pchk = xaCheckPureSyntax(mforms);
   const mod0a = xaCmodNew();
@@ -5859,34 +6012,44 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
   const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, mod1ty);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
-  const uRes = xaAirXaoX64CompilePar(xaAirModFuncs(lmod), modData, fnLblMap, dataMap, cmod0b);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const uRes = xaAirXaoX64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
-  const cmod0c = xaCmodUpd(nth(1n, uPl), _code, null);
+  const cmod0c1 = xaCmodUpd(nth(1n, uPl), _code, null);
+  const tRes = ((tail(fSp) === null) ? xaAirOk([null, cmod0c1]) : xaAirXaoX64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1));
+  const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
+  const tIrs = nth(0n, tPl);
+  const cmod0c = xaCmodUpd(nth(1n, tPl), _code, null);
   const hookIr = xaXaoOptHooksAirX64(localSet, forcehooks);
   const initlbl = ("xa_init_" + objid);
   const ipr = xaAirXaoX64InitIrAs(initlbl, true, cmod0c, topFn, fnLblMap);
   const mod5 = head(ipr);
   const initIr = tail(ipr);
-  const codeForms = reverse(xaRevPrepend(initIr, xaRevPrepend(hookIr, xaAirXaoX64FlattenIrs(uIrs, mod5, null))));
-  const tres = (al_truthy(xao6P) ? xaXaoEncTextBin(codeForms) : xaXaoEncText(codeForms));
+  const btEndLbl = (objid + "xbt_end");
+  const codeForms = reverse(xaRevPrepend(initIr, xaRevPrepend(hookIr, xaAirXaoX64FlattenIrs(tIrs, mod5, xaAsm(xaAirXaoX64FlattenIrs(uIrs, mod5, null), label(btEndLbl))))));
+  const tres0 = (al_truthy(xao7P) ? xaXaoEncTextBin(codeForms) : xaXaoEncText(codeForms));
+  const utePr = xaXaoExtractUserTextEnd(nth(2n, tres0), btEndLbl, null);
+  const userTextEnd = head(utePr);
+  const tres = [nth(0n, tres0), nth(1n, tres0), tail(utePr), nth(3n, tres0)];
   const g2 = xaEmitDataBigslots(reverse(xaCmodXcmbigord(mod5)), mod5, null);
   const g3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod5)), mod5, g2);
   const g4 = xaEmitDataSymslots(reverse(xaCmodXcmsymord(mod5)), mod5, g3);
-  const gres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4)));
+  const gres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4)));
   const m1 = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod5)), mod5, null);
-  const mres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(m1)) : xaXaoEncData(reverse(m1)));
+  const mres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(m1)) : xaXaoEncData(reverse(m1)));
   const c1 = xaEmitDataSymstrs(reverse(xaCmodXcmsymord(mod5)), mod5, null);
   const c2 = xaEmitDataBigstrs(reverse(xaCmodXcmbigord(mod5)), mod5, c1);
   const c3 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod5)), mod5, c2);
   const c4 = xaRevPrepend(reverse(xaCmodXcmdata(mod5)), c3);
   const c5 = xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4);
-  const cres = (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
+  const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(c5)) : xaXaoEncData(reverse(c5)));
   const expnames = xaExportNamesFor(mod5);
-  if (al_truthy(xao6P)) {
-    return xaXao6Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null);
+  if (al_truthy(xao7P)) {
+    return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd);
   } else {
-    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5);
+    return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
   }
 }
 
@@ -5896,17 +6059,17 @@ function xaCompileXaoAirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null);
 }
 
-/** Compile one x86-64 AIR module into binary `XAO6`. */
+/** Compile one x86-64 AIR module into binary `XAO7`. */
 /** @caps (!jit !io !try) */
-function xaCompileXao6AirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
+function xaCompileXao7AirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true);
 }
 
 /**
  * Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
- * a linkable x86-64 `_runtime` `XAO1`/`XAO6` object (plus an `xa_init__rt_` routine if it interns literals).
+ * a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
  */
-function xaCompileRtXaoAirX64Fmt(xao6P) {
+function xaCompileRtXaoAirX64Fmt(xao7P) {
   const rtPr = xaAirRtFullModAndLblMap("x86-64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
@@ -5935,14 +6098,14 @@ function xaCompileRtXaoAirX64Fmt(xao6P) {
   const defLbls = xaAirM4bCollectDataLbls(rtCode, xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, null)));
   const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
   const rtData = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC);
-  const tres = (al_truthy(xao6P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
-  const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao6P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));
+  const tres = (al_truthy(xao7P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
+  const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));
   const mres = [0n, "", null, null];
-  const cres = (al_truthy(xao6P) ? xaXaoEncDataBin(rtData) : xaXaoEncData(rtData));
-  if (al_truthy(xao6P)) {
-    return xaXao6Format("_runtime", (al_truthy(needInit) ? "xa_init__rt_" : null), true, tres, gres, mres, cres, null, xaCmodNew(), null);
+  const cres = (al_truthy(xao7P) ? xaXaoEncDataBin(rtData) : xaXaoEncData(rtData));
+  if (al_truthy(xao7P)) {
+    return xaXao7Format("_runtime", (al_truthy(needInit) ? "xa_init__rt_" : null), true, tres, gres, mres, cres, null, xaCmodNew(), null, 0n);
   } else {
-    return xaXaoFormat("_runtime", (al_truthy(needInit) ? "xa_init__rt_" : "NONE"), tres, gres, mres, cres, null, xaCmodNew());
+    return xaXaoFormat("_runtime", (al_truthy(needInit) ? "xa_init__rt_" : "NONE"), tres, gres, mres, cres, null, xaCmodNew(), 0n);
   }
 }
 
@@ -5951,8 +6114,8 @@ function xaCompileRtXaoAirX64() {
   return xaCompileRtXaoAirX64Fmt(null);
 }
 
-/** Compile the x86-64 portable runtime into a `_runtime` `XAO6` binary object. */
-function xaCompileRtXao6AirX64() {
+/** Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object. */
+function xaCompileRtXao7AirX64() {
   return xaCompileRtXaoAirX64Fmt(true);
 }
 
@@ -5962,10 +6125,10 @@ function xaCompileStdlibXaoAirX64() {
   return xaCompileXaoAirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
-/** Compile the embedded standard library into an x86-64 AIR `std_` `XAO6` object with stdlib hooks enabled. */
+/** Compile the embedded standard library into an x86-64 AIR `std_` `XAO7` object with stdlib hooks enabled. */
 /** @caps (!jit !io !try) */
-function xaCompileStdlibXao6AirX64() {
-  return xaCompileXao6AirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
+function xaCompileStdlibXao7AirX64() {
+  return xaCompileXao7AirX64Core(xaStdEmbeddedForms(), "std_", null, true, null);
 }
 
 /** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO1`. */
@@ -5975,11 +6138,11 @@ function xaCompileXaoAirX64(forms, objid, extforms) {
   return xaCompileXaoAirX64Core(forms, objid, head(u), null, tail(u));
 }
 
-/** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO6`. */
+/** Public entrypoint compiling user forms and validated `(externs-alist [interface-items])` into x86-64 AIR `XAO7`. */
 /** @caps (!jit !io !try) */
-function xaCompileXao6AirX64(forms, objid, extforms) {
+function xaCompileXao7AirX64(forms, objid, extforms) {
   const u = xaXaoUnpackExtforms(extforms);
-  return xaCompileXao6AirX64Core(forms, objid, head(u), null, tail(u));
+  return xaCompileXao7AirX64Core(forms, objid, head(u), null, tail(u));
 }
 
 /** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
@@ -11656,7 +11819,7 @@ function xaAirOptVerifyHmod(sb, hmod) {
 
 /** Lower reconstructed forms into AIR-H and run verified H->L optimization for AIR text emission. */
 function xaAirLowerAndOpt(cmod, rforms, topFn) {
-  const lr = xaAirLowerModFormsOpts("module", rforms, topFn, true);
+  const lr = xaAirLowerModFormsOpts("module", rforms, topFn, xaAirLCmodPureCloP(cmod, true));
   if (al_truthy(xaAirErrP(lr))) {
     throw new Error(tail(lr));
   } else {
@@ -12351,8 +12514,9 @@ function xaAirParLowerChunk(task) {
   const chunkDefs = nth(1n, task);
   const fnSigs = nth(2n, task);
   const topFn = nth(3n, task);
+  const pureCloP = nth(4n, task);
   const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
-  const st0a = xaAirLStSetOpts(st0, true, null, null, topFn);
+  const st0a = xaAirLStSetOpts(st0, pureCloP, null, null, topFn);
   return xaAirLLowerDefsLoop(chunkDefs, st0a, null);
 }
 
@@ -12398,11 +12562,12 @@ function xaAirParLowerCmodOpts(cmod0, topFn, fixEffP) {
   } else {
     const fnSigs = nth(0n, tail(sr));
     const defs = nth(1n, tail(sr));
+    const pureCloP = xaAirLCmodPureCloP(cmod0, true);
     const nDefs = xaListLen(defs);
     const nworkers = 8n;
     const qd = al_div(nDefs, nworkers);
     const rd = al_mod(nDefs, nworkers);
-    const tasks = xaAirSplitChunksLoop(defs, 0n, nworkers, qd, rd, 0n, 1000000n, fnSigs, topFn, null, null, null, null);
+    const tasks = xaAirSplitChunksLoop(defs, 0n, nworkers, qd, rd, 0n, 1000000n, fnSigs, topFn, pureCloP, null, null, null);
     const resVec = pmapVec(xaAirParLowerChunk, tasks);
     const mpr = xaAirMergeLowerChunks(resVec, 0n, null, null);
     return cons((al_truthy(fixEffP) ? xaAirLFixEffects(head(mpr)) : head(mpr)), tail(mpr));
@@ -12466,7 +12631,7 @@ function xaAirParFusedChunk(task) {
   const topFn = nth(7n, task);
   const prof = nth(8n, task);
   const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
-  const st0a = xaAirLStSetOpts(st0, true, null, null, topFn);
+  const st0a = xaAirLStSetOpts(st0, xaAirLCmodPureCloP(cmodp, true), null, null, topFn);
   const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
   if (al_truthy(xaAirErrP(lr))) {
     throw new Error(tail(lr));

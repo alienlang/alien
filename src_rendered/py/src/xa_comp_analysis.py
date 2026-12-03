@@ -413,10 +413,26 @@ def xa_fnctx_fields_alist():
     return [cons(":fn", sym("xa-fnctx-xfcfn")), cons(":bodylbl", sym("xa-fnctx-xfcbodylbl")), cons(":env", sym("xa-fnctx-xfcenv")), cons(":parlocs", sym("xa-fnctx-xfcparlocs")), cons(":slot", sym("xa-fnctx-xfcslot")), cons(":maxslot", sym("xa-fnctx-xfcmaxslot")), cons(":boxed", sym("xa-fnctx-xfcboxed")), cons(":capt", sym("xa-fnctx-xfccapt")), cons(":params", sym("xa-fnctx-xfcparams")), cons(":mut", sym("xa-fnctx-xfcmut")), cons(":leaf", sym("xa-fnctx-xfcleaf")), cons(":freeregs", sym("xa-fnctx-xfcfreeregs")), cons(":inlinedepth", sym("xa-fnctx-xfcinlinedepth")), cons(":fix", sym("xa-fnctx-xfcfix"))]
 
 # Functional record-update macro for `xa-cmod`; binds non-symbol targets once to avoid duplicate evaluation.
-defmacro(xa_cmod_upd, (_rest % kvs), (lambda fields: (lambda kvmap: (cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mod, kvmap, None)) if symbolp(mod) else (lambda mv: quasiquote((lambda unquote: unquote(cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mv, kvmap, None))))(unquote(mod))))(quasiquote(m_))))(xa_upd_parse_kvs(kvs, fields, None)))(xa_cmod_fields_alist()))
+# macro
+def xa_cmod_upd(mod, *kvs):
+    fields = xa_cmod_fields_alist()
+    kvmap = xa_upd_parse_kvs(kvs, fields, None)
+    if symbolp(mod):
+        return cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mod, kvmap, None))
+    else:
+        mv = sym("m#")
+        return [sym("let"), [[mv, mod]], cons(sym("make-xa-cmod"), xa_upd_build_args(fields, mv, kvmap, None))]
 
 # Functional record-update macro for `xa-fnctx`; binds non-symbol targets once to avoid duplicate evaluation.
-defmacro(xa_fnctx_upd, ctx(_rest, kvs), (lambda fields: (lambda kvmap: (cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, ctx, kvmap, None)) if symbolp(ctx) else (lambda cv: quasiquote((lambda unquote: unquote(cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, cv, kvmap, None))))(unquote(ctx))))(quasiquote(c_))))(xa_upd_parse_kvs(kvs, fields, None)))(xa_fnctx_fields_alist()))
+# macro
+def xa_fnctx_upd(ctx, *kvs):
+    fields = xa_fnctx_fields_alist()
+    kvmap = xa_upd_parse_kvs(kvs, fields, None)
+    if symbolp(ctx):
+        return cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, ctx, kvmap, None))
+    else:
+        cv = sym("c#")
+        return [sym("let"), [[cv, ctx]], cons(sym("make-xa-fnctx"), xa_upd_build_args(fields, cv, kvmap, None))]
 
 # Expands a list of string keys into `(equal v ...)` test forms for `xa-str-in` and `xa-str-case`.
 # local
@@ -455,10 +471,34 @@ def xa_str_case_clauses(v, cls, acc):
                 raise RuntimeError("xa-str-case: invalid key pattern")
 
 # Stage-0 string membership macro expanding to `equal` tests while evaluating non-atomic scrutinees once.
-defmacro(xa_str_in, v(_rest, ks), ((None if (symbolp(v) or stringp(v) or numberp(v)) else quasiquote((unquote(v), None)[-1])) if (ks is None) else (quasiquote(al_equal(unquote(v), unquote(head(ks)))) if (tail(ks) is None) else (cons(sym("or"), xa_str_eq_list(v, ks, None)) if (symbolp(v) and (not (v is None)) and (not al_eq(v, True))) else (lambda sv: quasiquote((lambda unquote: unquote(cons(sym("or"), xa_str_eq_list(sv, ks, None))))(unquote(v))))(quasiquote(v_))))))
+# macro
+def xa_str_in(v, *ks):
+    if (ks is None):
+        if (symbolp(v) or stringp(v) or numberp(v)):
+            return None
+        else:
+            return [sym("progn"), v, None]
+    elif (tail(ks) is None):
+        return [sym("equal"), v, head(ks)]
+    elif (symbolp(v) and (not (v is None)) and (not al_eq(v, True))):
+        return cons(sym("or"), xa_str_eq_list(v, ks, None))
+    else:
+        sv = sym("v#")
+        return [sym("let"), [[sv, v]], cons(sym("or"), xa_str_eq_list(sv, ks, None))]
 
 # Stage-0 string dispatch macro expanding to `cond` over `equal` tests with single scrutinee evaluation.
-defmacro(xa_str_case, v(_rest, clauses), ((None if (symbolp(v) or stringp(v) or numberp(v)) else quasiquote((unquote(v), None)[-1])) if (clauses is None) else (cons(sym("cond"), xa_str_case_clauses(v, clauses, None)) if (symbolp(v) and (not (v is None)) and (not al_eq(v, True))) else (lambda sv: quasiquote((lambda unquote: unquote(cons(sym("cond"), xa_str_case_clauses(sv, clauses, None))))(unquote(v))))(quasiquote(v_)))))
+# macro
+def xa_str_case(v, *clauses):
+    if (clauses is None):
+        if (symbolp(v) or stringp(v) or numberp(v)):
+            return None
+        else:
+            return [sym("progn"), v, None]
+    elif (symbolp(v) and (not (v is None)) and (not al_eq(v, True))):
+        return cons(sym("cond"), xa_str_case_clauses(v, clauses, None))
+    else:
+        sv = sym("v#")
+        return [sym("let"), [[sv, v]], cons(sym("cond"), xa_str_case_clauses(sv, clauses, None))]
 
 # Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 def xa_cmod_new():

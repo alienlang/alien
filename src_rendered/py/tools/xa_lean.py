@@ -69,20 +69,51 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Hygienic Result short-circuiting binders for (cons t val) / (cons nil err)
-defmacro(xal_let_ok, bnds(_rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b: quasiquote((lambda res_: (res_ if (head(res_) is None) else (lambda unquote: xal_let_ok(unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds))))
+# macro
+def xal_let_ok(bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], sym("res#"), [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xal-let-ok"), tail(bnds), *body]]]]
 
 # Short-circuiting Result binder that maps the first error through err-fn before aborting.
-defmacro(xal_let_ok_or, err_fn(bnds, _rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b: quasiquote((lambda res_: (unquote(err_fn)(tail(res_)) if (head(res_) is None) else (lambda unquote: xal_let_ok_or(unquote(err_fn), unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds))))
+# macro
+def xal_let_ok_or(err_fn, bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], [err_fn, [sym("cdr"), sym("res#")]], [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xal-let-ok-or"), err_fn, tail(bnds), *body]]]]
 
 # Short-circuiting Result binder that collapses any error pair into nil for optional parsers.
-defmacro(xal_let_ok_nil, bnds(_rest, body), ((head(body) if (tail(body) is None) else quasiquote(unquote_splicing(body))) if (bnds is None) else (lambda b: quasiquote((lambda res_: (None if (head(res_) is None) else (lambda unquote: xal_let_ok_nil(unquote(tail(bnds)), unquote_splicing(body)))(tail(res_))))(unquote(nth(1, b)))))(head(bnds))))
+# macro
+def xal_let_ok_nil(bnds, *body):
+    if (bnds is None):
+        if (tail(body) is None):
+            return head(body)
+        else:
+            return [sym("progn"), *body]
+    else:
+        b = head(bnds)
+        return [sym("let"), [[sym("res#"), nth(1, b)]], [sym("if"), [sym("null"), [sym("car"), sym("res#")]], None, [sym("let"), [[head(b), [sym("cdr"), sym("res#")]]], [sym("xal-let-ok-nil"), tail(bnds), *body]]]]
 
 # Discovered pure macros (via alien-fmt --discover-macros)
 # Checks whether an AST/IR node pair starts with the given tag symbol.
-defmacro(xaln_tag_p, node(tag), quasiquote(al_eq(head(unquote(node)), unquote(tag))))
+# macro
+def xaln_tag_p(node, tag):
+    return [sym("eq"), [sym("car"), node], tag]
 
 # Emits a typed Lean binary-operator application when both operands match expected scalar types.
-defmacro(xaln_emit_binop, e0(e1, t0, t1, ret_ty, pfx), quasiquote((lambda v0_: (lambda v1_: (cons(unquote(ret_ty), (unquote(pfx) + tail(v0_) + " " + tail(v1_) + ")")) if ((not (v0_ is None)) and (not (v1_ is None)) and al_truthy(xaln_tag_p(v0_, unquote(t0))) and al_truthy(xaln_tag_p(v1_, unquote(t1)))) else None))(unquote(e1)))(unquote(e0))))
+# macro
+def xaln_emit_binop(e0, e1, t0, t1, ret_ty, pfx):
+    return [sym("let*"), [[sym("v0#"), e0], [sym("v1#"), e1]], [sym("if"), [sym("and"), [sym("not"), [sym("null"), sym("v0#")]], [sym("not"), [sym("null"), sym("v1#")]], [sym("xaln-tag-p"), sym("v0#"), t0], [sym("xaln-tag-p"), sym("v1#"), t1]], [sym("cons"), ret_ty, [sym("cat"), pfx, [sym("cdr"), sym("v0#")], " ", [sym("cdr"), sym("v1#")], ")"]], None]]
 
 # Type aliases for common Alien-to-Lean extractor container, result, and predicate shapes.
 type XalStrList = list[str]

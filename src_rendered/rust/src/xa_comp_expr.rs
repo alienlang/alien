@@ -17,7 +17,10 @@ pub type XaCompExprPairList<A, B> = Vec<(A, B)>;
 
 /// Discovered pure macro (via alien-fmt --discover-macros)
 /// Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
-defmacro(xa_ctx_restore_car, saved(res), quasiquote(xa_ctx_restore_slot(unquote(saved), head(unquote(res)))));
+// macro
+pub fn xa_ctx_restore_car(saved: Val, res: Val) -> Val {
+    vec![sym("xa-ctx-restore-slot"), saved, vec![sym("car"), res]]
+}
 
 /// Append a single encoded IR instruction into the current compilation module's code buffer.
 pub fn xa_emit_seq(mod_: Val, ins: Val) -> Val {

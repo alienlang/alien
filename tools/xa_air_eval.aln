@@ -3363,6 +3363,56 @@
            (values nil (list 'trap "type" "expected f64 or number")))))
       (t (values nil (list 'trap "type" "expected f64 or number"))))))
 
+;; Dereferences an index argument and requires a 61-bit fixnum (or raw i64), rejecting BigInts and non-integers.
+(def xaire-req-fixnum ((v any) (dgen xaae-gen-set) (opname str))
+  (bind (ok dv) (xaire-deref v dgen)
+    (cond
+      ((null ok) (values nil dv))
+      ((xaire-tag-head-p dv 'xaire-i64) (values t (nth 1 dv)))
+      ((xaire-fixnum-p dv) (values t dv))
+      (t (values nil (list 'trap "type" (cat opname ": index must be fixnum")))))))
+
+;; Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
+(def xaire-clamp-str-idx ((idx i64) (slen i64)) -> i64
+  (let ((i1 (if (< idx 0) (+ idx slen) idx)))
+    (cond
+      ((< i1 0) 0)
+      ((> i1 slen) slen)
+      (t i1))))
+
+;; Tail-recursively indexes a list (host pairs or tag-1 hrefs) for `rt_b_nth`, returning nil past the end.
+(def xaire-rt-nth-loop ((i i64) (xs any) (dgen xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref-mem xs dgen mem)
+    (cond
+      ((null ok) (values nil dv))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (if (= i 0)
+         (values t (list (car dv)))
+         (xaire-rt-nth-loop (- i 1) (cdr dv) dgen mem)))
+      (t (values t (list nil))))))
+
+;; Tail-recursively reverses a list (host pairs or tag-1 hrefs) stopping at any non-pair, matching `rt_b_reverse`.
+(def xaire-rt-reverse-loop ((xs any) (acc xaae-any-list) (dgen xaae-gen-set) (mem xaae-mem-map))
+  (bind (ok dv) (xaire-deref-mem xs dgen mem)
+    (cond
+      ((null ok) (values nil dv))
+      ((and (pairp dv) (not (xaire-raw-p dv)) (not (xaire-special-val-p dv)))
+       (xaire-rt-reverse-loop (cdr dv) (cons (car dv) acc) dgen mem))
+      (t (values t acc)))))
+
+;; Converts an f64 to a signed 64-bit integer with exact IEEE-754 range checks matching `rt_b_f64_to_int`.
+(def xaire-rt-f64-to-int ((fv f64) (astk xaae-arena-stack))
+  (let* ((bits (xaire-f64-to-bits fv))
+         (abs-bits (mod bits (xaire-i64-half))))
+    (cond
+      ((>= abs-bits 4890909195324358656)
+       (if (= bits 14114281232179134464)
+         (values t (list (xaire-wrap-arena (xaire-i64-min) astk)))
+         (values nil (list 'trap "overflow" "f64->int: float out of i64 range or NaN"))))
+      (t
+       (let ((iv (f64->int fv)))
+         (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk)))))))))
+
 ;; Runtime routine fallback for call.rt / tailcall.rt
 (def xaire-call-rt ((rname str) (vals xaae-any-list) (st xaae-any-list))
   (let ((astk (xaire-st-astk st))
@@ -3567,6 +3617,126 @@
               (bind (oki idx) (xaire-resolve-idx (nth 1 vals) (len dv) "rt_b_char_code_at")
                 (if (null oki) (values nil idx) (values t (list (char-code-at dv idx))))))))
          (values nil (list 'trap "arity" "rt_b_char_code_at expects 2 args"))))
+      ((equal rname "rt_b_string_ref")
+       (if (= (xaire-list-len vals) 2)
+         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dv))
+             ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_ref expects string")))
+             (t
+              (bind (okf iv) (xaire-req-fixnum (nth 1 vals) dgen "rt_b_string_ref")
+                (if (null okf)
+                  (values nil iv)
+                  (bind (oki idx) (xaire-resolve-idx iv (len dv) "rt_b_string_ref")
+                    (if (null oki)
+                      (values nil idx)
+                      (values t (list (xaire-wrap-arena (string-ref dv idx) astk))))))))))
+         (values nil (list 'trap "arity" "rt_b_string_ref expects 2 args"))))
+      ((equal rname "rt_b_char_code")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dv))
+             ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_char_code expects string")))
+             (t (values t (list (if (= (len dv) 0) 0 (char-code dv)))))))
+         (values nil (list 'trap "arity" "rt_b_char_code expects 1 arg"))))
+      ((equal rname "rt_b_substring")
+       (if (= (xaire-list-len vals) 3)
+         (bind (okd ds) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil ds))
+             ((not (stringp ds)) (values nil (list 'trap "type" "rt_b_substring expects string")))
+             (t
+              (bind (ok1 s0) (xaire-req-fixnum (nth 1 vals) dgen "rt_b_substring")
+                (if (null ok1)
+                  (values nil s0)
+                  (bind (ok2 e0) (xaire-req-fixnum (nth 2 vals) dgen "rt_b_substring")
+                    (if (null ok2)
+                      (values nil e0)
+                      (let* ((slen (len ds))
+                             (si (xaire-clamp-str-idx s0 slen))
+                             (ei (xaire-clamp-str-idx e0 slen)))
+                        (values t (list (xaire-wrap-arena (if (<= ei si) "" (sub ds si ei)) astk)))))))))))
+         (values nil (list 'trap "arity" "rt_b_substring expects 3 args"))))
+      ((equal rname "rt_b_string_downcase")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dv))
+             ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_downcase expects string")))
+             (t (values t (list (xaire-wrap-arena (string-downcase dv) astk))))))
+         (values nil (list 'trap "arity" "rt_b_string_downcase expects 1 arg"))))
+      ((equal rname "rt_b_string_to_number")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dv))
+             ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_to_number expects string")))
+             (t
+              (let ((iv (string-to-number dv)))
+                (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk))))))))
+         (values nil (list 'trap "arity" "rt_b_string_to_number expects 1 arg"))))
+      ((equal rname "rt_b_string_to_symbol")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dv))
+             ((not (stringp dv)) (values nil (list 'trap "type" "rt_b_string_to_symbol expects string")))
+             (t (values t (list (string-to-symbol dv))))))
+         (values nil (list 'trap "arity" "rt_b_string_to_symbol expects 1 arg"))))
+      ((equal rname "rt_b_sym")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dv))
+             ((and (not (null dv)) (symbolp dv)) (values t (list dv)))
+             ((stringp dv) (values t (list (string-to-symbol dv))))
+             ((slicep dv) (values t (list (string-to-symbol (slice-to-string dv)))))
+             (t (values nil (list 'trap "type" "rt_b_sym expects symbol, string, or slice")))))
+         (values nil (list 'trap "arity" "rt_b_sym expects 1 arg"))))
+      ((equal rname "rt_b_int")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
+           (cond
+             ((null okd) (values nil dv))
+             ((xaire-raw-p dv) (values nil (list 'trap "type" "rt_b_int expects number, f64, or string")))
+             ((and (numberp dv) (not (f64p dv)))
+              (values t (list (if (xaire-fixnum-p dv) dv (xaire-wrap-arena dv astk)))))
+             ((stringp dv)
+              (let ((iv (string-to-number dv)))
+                (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk))))))
+             ((f64p dv) (xaire-rt-f64-to-int dv astk))
+             (t (values nil (list 'trap "type" "rt_b_int expects number, f64, or string")))))
+         (values nil (list 'trap "arity" "rt_b_int expects 1 arg"))))
+      ((equal rname "rt_b_f64")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okd dv) (xaire-deref-mem (nth 0 vals) dgen mem)
+           (cond
+             ((null okd) (values nil dv))
+             ((xaire-raw-p dv) (values nil (list 'trap "type" "rt_b_f64 expects number or string")))
+             ((f64p dv) (values t (list (xaire-wrap-arena dv astk))))
+             ((numberp dv) (values t (list (xaire-wrap-arena (f64 dv) astk))))
+             ((stringp dv) (values t (list (xaire-wrap-arena (f64 dv) astk))))
+             (t (values nil (list 'trap "type" "rt_b_f64 expects number or string")))))
+         (values nil (list 'trap "arity" "rt_b_f64 expects 1 arg"))))
+      ((equal rname "rt_b_f64_to_int")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okf fv) (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)
+           (if (null okf) (values nil fv) (xaire-rt-f64-to-int fv astk)))
+         (values nil (list 'trap "arity" "rt_b_f64_to_int expects 1 arg"))))
+      ((equal rname "rt_b_nth")
+       (if (= (xaire-list-len vals) 2)
+         (bind (okf idx) (xaire-req-fixnum (nth 0 vals) dgen "rt_b_nth")
+           (cond
+             ((null okf) (values nil idx))
+             ((< idx 0) (values t (list nil)))
+             (t (xaire-rt-nth-loop idx (nth 1 vals) dgen mem))))
+         (values nil (list 'trap "arity" "rt_b_nth expects 2 args"))))
+      ((equal rname "rt_b_reverse")
+       (if (= (xaire-list-len vals) 1)
+         (bind (okr revl) (xaire-rt-reverse-loop (nth 0 vals) nil dgen mem)
+           (if (null okr) (values nil revl) (values t (list (xaire-wrap-arena revl astk)))))
+         (values nil (list 'trap "arity" "rt_b_reverse expects 1 arg"))))
       ((or (equal rname "rt_str_append2") (equal rname "rt_b_string_append"))
        (if (and (equal rname "rt_str_append2") (not (= (xaire-list-len vals) 2)))
          (values nil (list 'trap "arity" "rt_str_append2 expects 2 args"))
@@ -3593,6 +3763,21 @@
                      ((null okd2) (values nil dk))
                      ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
                      (t (values t (list (get dm dk))))))))))
+         (values nil (list 'trap "arity" (cat rname " expects 2 args")))))
+      ((or (equal rname "rt_b_map_has") (equal rname "rt_b_map_has_sym_raw") (equal rname "rt_b_map_has_raw"))
+       (if (= (xaire-list-len vals) 2)
+         (bind (okd dm) (xaire-deref (nth 0 vals) dgen)
+           (cond
+             ((null okd) (values nil dm))
+             ((not (mapp dm)) (values nil (list 'trap "type" (cat rname " expects map"))))
+             (t
+              (bind (okc err) (xaire-check-no-dead-wl (list (nth 1 vals)) dgen agen)
+                (if (null okc)
+                  (values nil err)
+                  (bind (okd2 dk) (xaire-deref (nth 1 vals) dgen)
+                    (if (null okd2)
+                      (values nil dk)
+                      (values t (list (if (has dm dk) t nil))))))))))
          (values nil (list 'trap "arity" (cat rname " expects 2 args")))))
       ((or (equal rname "rt_b_map_put") (equal rname "rt_fbip_map_put"))
        (if (= (xaire-list-len vals) 3)
@@ -5089,6 +5274,12 @@
                      (let ((fr (car cstk)))
                        (cons (list 'root-rg nil nil nil nil -1 nil nil (xaire-rg-add rg (nth 8 fr)))
                              (cdr cstk))))
+                    ((eq (car (car cstk)) 'try-frame)
+                     (let ((fr (car cstk)))
+                       (cons (list 'try-frame (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
+                                   (nth 5 fr) (nth 6 fr) (nth 7 fr) (xaire-rg-add rg (nth 8 fr))
+                                   (nth 9 fr) (nth 10 fr) (nth 11 fr))
+                             (cdr cstk))))
                     (t
                      (let ((fr (car cstk)))
                        (cons (list (nth 0 fr) (nth 1 fr) (nth 2 fr) (nth 3 fr) (nth 4 fr)
@@ -5254,10 +5445,22 @@
       ((equal bname "vec-ref") (xaire-call-rt "rt_b_vec_ref" vals st))
       ((equal bname "vec-set") (xaire-call-rt "rt_b_vec_set" vals st))
       ((equal bname "string-length") (xaire-call-rt "rt_b_string_length" vals st))
+      ((equal bname "string-ref") (xaire-call-rt "rt_b_string_ref" vals st))
+      ((equal bname "char-code") (xaire-call-rt "rt_b_char_code" vals st))
+      ((or (equal bname "sub") (equal bname "substring")) (xaire-call-rt "rt_b_substring" vals st))
+      ((equal bname "string-downcase") (xaire-call-rt "rt_b_string_downcase" vals st))
+      ((equal bname "string-to-number") (xaire-call-rt "rt_b_string_to_number" vals st))
+      ((equal bname "string-to-symbol") (xaire-call-rt "rt_b_string_to_symbol" vals st))
+      ((equal bname "sym") (xaire-call-rt "rt_b_sym" vals st))
+      ((equal bname "int") (xaire-call-rt "rt_b_int" vals st))
+      ((equal bname "f64") (xaire-call-rt "rt_b_f64" vals st))
+      ((equal bname "f64->int") (xaire-call-rt "rt_b_f64_to_int" vals st))
+      ((equal bname "nth") (xaire-call-rt "rt_b_nth" vals st))
       ((or (equal bname "char-code-at") (equal bname "byte")) (xaire-call-rt "rt_b_char_code_at" vals st))
       ((or (equal bname "cat") (equal bname "string-append")) (xaire-call-rt "rt_b_string_append" vals st))
       ((equal bname "make-map") (xaire-call-rt "rt_b_make_map" vals st))
       ((or (equal bname "get") (equal bname "map-get")) (xaire-call-rt "rt_b_map_get" vals st))
+      ((or (equal bname "has") (equal bname "map-has")) (xaire-call-rt "rt_b_map_has" vals st))
       ((equal bname "map-put") (xaire-call-rt "rt_b_map_put" vals st))
       ((equal bname "put") (xaire-call-rt "rt_b_put" vals st))
       ((equal bname "reverse") (xaire-call-rt "rt_fbip_reverse" vals st))
@@ -5280,8 +5483,67 @@
     env
     (xaire-save-result-count env 'xaire-call-results (nth 0 (car dsts)) (xaire-list-len rvals))))
 
+;; Returns engine state with its Thread Context slot map replaced, preserving all other fields.
+(def xaire-st-with-tc ((st xaae-any-list) (ntc xaae-mem-map)) -> xaae-any-list
+  (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st)
+        (nth 8 st) (nth 9 st) (nth 10 st) (nth 11 st) ntc (nth 13 st) (nth 14 st) (nth 15 st)
+        (nth 16 st) (nth 17 st) (nth 18 st) (nth 19 st) (nth 20 st) (nth 21 st)))
+
+;; Scans a block's instruction vector for `l.clo.self` so `call.clo` distinguishes capture-loading lambdas from legacy arg-prepended ones.
+(def xaire-insts-has-clo-self-p ((insts xaae-any-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (nth 2 (vec-ref insts i)) "l.clo.self") t)
+    (t (xaire-insts-has-clo-self-p insts (fx+ i 1) n))))
+
+;; Checks whether a parsed AIR function's entry block accesses its closure via `l.clo.self`.
+(def xaire-fn-uses-clo-self-p ((fn xaae-any-list)) -> bool
+  (let ((eblk (get (nth 4 fn) (nth 5 fn))))
+    (if (null eblk)
+      nil
+      (let ((insts (nth 3 eblk)))
+        (xaire-insts-has-clo-self-p insts 0 (vec-len insts))))))
+
+;; Extracts the string error payload from a `(trap kind msg)` tuple for `xa-try`'s `#(err msg)` result.
+(def xaire-trap-err-msg ((trap-res xaae-any-list)) -> str
+  (let ((m (nth 2 trap-res)))
+    (if (stringp m) m (xaire-format-val m))))
+
+;; Walks the call stack to locate the nearest enclosing `'try-frame` and its outer remainder.
+(def xaire-find-try-frame ((cstk xaae-any-list))
+  (cond
+    ((null cstk) (values nil nil))
+    ((eq (car (car cstk)) 'try-frame) (values (car cstk) (cdr cstk)))
+    (t (xaire-find-try-frame (cdr cstk)))))
+
+;; Restores saved caller state from a `'try-frame` while preserving live heap, TC, fuel, and cycle updates.
+(def xaire-restore-try-st ((tf xaae-any-list) (outer-cstk xaae-any-list) (nastk xaae-arena-stack) (ndgen xaae-gen-set) (st xaae-any-list)) -> xaae-any-list
+  (list (nth 1 tf) (nth 2 tf) (nth 3 tf) (nth 4 tf) outer-cstk (nth 10 tf) nastk
+        (xaire-st-ngen st) ndgen (xaire-st-agen st) (xaire-st-mem st) (xaire-st-hp st)
+        (xaire-st-tc st) (xaire-st-fuel st) (xaire-st-cyc st) (xaire-st-data st)
+        (xaire-st-fmap st) (xaire-st-chkf st) (xaire-st-nfid st) (nth 5 tf)
+        (xaire-st-asize st) (nth 6 tf)))
+
+;; Unwinds arenas to a specific `'try-frame`'s saved depth and delivers `#(err msg)` to its continuation.
+(def xaire-unwind-trap-frame ((trap-res xaae-any-list) (tf xaae-any-list) (outer-cstk xaae-any-list) (st xaae-any-list))
+  (let* ((ua (xaire-unwind-arenas-to (xaire-st-astk st) (nth 11 tf) (xaire-st-dgen st)))
+         (nastk (car ua))
+         (ndgen (cdr ua))
+         (st-out (xaire-restore-try-st tf outer-cstk nastk ndgen st))
+         (err-vec (xaire-wrap-arena (vec 'err (xaire-trap-err-msg trap-res)) nastk)))
+    (xaire-return-rvals (list err-vec) (nth 7 tf) (nth 9 tf) st-out)))
+
+;; Catches non-fuel `'trap` outcomes into the nearest enclosing `'try-frame`; passes through `'done`, `'fact-fail`, `"fuel"`, and uncaught traps.
+(def xaire-unwind-trap ((res xaae-any-list) (st xaae-any-list))
+  (if (and (pairp res) (eq (car res) 'trap) (not (equal (nth 1 res) "fuel")))
+    (bind (tf outer-cstk) (xaire-find-try-frame (xaire-st-cstk st))
+      (if (null tf)
+        (values nil res)
+        (xaire-unwind-trap-frame res tf outer-cstk st)))
+    (values nil res)))
+
 ;; Delivers runtime/builtin return values to the current call's destinations, or directly
-;; to the caller frame (popping stale catches) on tail calls.
+;; to the caller frame (popping stale catches and unwinding `'try-frame` boundaries) on tail calls.
 (def xaire-return-rvals ((rvals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-any-list))
   (let ((fn (xaire-st-fn st))
         (blk (xaire-st-blk st))
@@ -5295,7 +5557,9 @@
              (facts (nth 4 ins)))
         (bind (ok2 nenv) (xaire-bind-dsts-loop dsts (xaire-fit-mv-vals rvals (xaire-list-len dsts) nil)
                            (xaire-save-call-result-count dsts rvals env) facts chkf dgen mem (nth 1 fn))
-          (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))
+          (if (null ok2)
+            (xaire-unwind-trap nenv st)
+            (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv)))))
       (let ((cstk (xaire-st-cstk st)))
         (if (null cstk)
           (values nil (cons 'done (xaire-reify-mem-list rvals mem dgen nil)))
@@ -5303,7 +5567,17 @@
                  (rgs (nth 8 fr)))
             (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
               (cond
-                ((null okrg) (values nil rvals1))
+                ((eq (car fr) 'try-frame)
+                 (if (null okrg)
+                   (xaire-unwind-trap-frame rvals1 fr (cdr cstk) st)
+                   (let* ((ua (xaire-unwind-arenas-to (xaire-st-astk st) (nth 11 fr) dgen))
+                          (nastk (car ua))
+                          (ndgen (cdr ua))
+                          (st-out (xaire-restore-try-st fr (cdr cstk) nastk ndgen st))
+                          (v0 (if (pairp rvals1) (car rvals1) nil))
+                          (ok-vec (xaire-wrap-arena (vec 'ok v0) nastk)))
+                     (xaire-return-rvals (list ok-vec) (nth 7 fr) (nth 9 fr) st-out))))
+                ((null okrg) (xaire-unwind-trap rvals1 st))
                 ((eq (car fr) 'root-rg)
                  (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
                 (t
@@ -5324,16 +5598,79 @@
                          (if (nth 7 fr) (xaire-fit-mv-vals rvals1 (xaire-list-len rdsts) nil) rvals1)
                          (xaire-save-call-result-count rdsts rvals1 renv) rfacts chkf dgen mem (nth 1 rfn)))
                      (if (null ok2)
-                       (values nil nenv)
+                       (xaire-unwind-trap nenv st)
                        (values t
                          (list rfn rblk rpc nenv (cdr cstk) nkstk (xaire-st-astk st) (xaire-st-ngen st) dgen
                                (xaire-st-agen st) mem (xaire-st-hp st) (xaire-st-tc st)
                                (- (xaire-st-fuel st) 1) (+ (xaire-st-cyc st) 1)
                                (xaire-st-data st) (xaire-st-fmap st) chkf (nth 18 st) rfid (xaire-st-asize st) rclo))))))))))))))
 
+;; Executes `rt_b_write_stdout` / `__xa_b_write-stdout`, emitting raw bytes to stdout (or capturing into TC slot -3 in self-tests) and returning `t`.
+(def xaire-exec-write-stdout ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-any-list)) !io
+  (if (not (= (xaire-list-len vals) 1))
+    (values nil (list 'trap "arity" "rt_b_write_stdout expects 1 arg"))
+    (bind (okd dv) (xaire-deref (nth 0 vals) (xaire-st-dgen st))
+      (cond
+        ((null okd) (values nil dv))
+        ((not (stringp dv))
+         (values nil (list 'trap "type" "rt_b_write_stdout expects string")))
+        (t
+         (let* ((tc (xaire-st-tc st))
+                (cap (get tc -3))
+                (st1
+                  (if (and (pairp cap) (eq (car cap) 'capture))
+                    (xaire-st-with-tc st (put tc -3 (cons 'capture (cons dv (cdr cap)))))
+                    (progn
+                      (write-stdout dv)
+                      st))))
+           (bind (okr res) (xaire-return-rvals (list t) dsts is-tail st1)
+             (if (not (null okr))
+               (values t res)
+               (values nil (list 'xaire-halt res (xaire-st-tc st1)))))))))))
+
+;; Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
+(def xaire-exec-xa-try ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-any-list)) !io
+  (if (not (= (xaire-list-len vals) 1))
+    (values nil (list 'trap "arity" "rt_b_xa_try expects 1 arg"))
+    (let ((clo-v (nth 0 vals)))
+      (bind (ok dc) (xaire-deref clo-v (xaire-st-dgen st))
+        (cond
+          ((null ok) (values nil dc))
+          ((not (xaire-tag-head-p dc 'xaire-clo))
+           (values nil (list 'trap "type" "xa-try expects a function")))
+          (t
+           (let* ((nfid (xaire-st-nfid st))
+                  (try-fid nfid)
+                  (astk (xaire-st-astk st))
+                  (tf (list 'try-frame
+                            (xaire-st-fn st)
+                            (xaire-st-blk st)
+                            (xaire-st-pc st)
+                            (xaire-st-env st)
+                            (xaire-st-cfid st)
+                            (xaire-st-cur-clo st)
+                            dsts
+                            nil
+                            is-tail
+                            (xaire-st-kstk st)
+                            (xaire-list-len astk)))
+                  (st-try (list (xaire-st-fn st) (xaire-st-blk st) (xaire-st-pc st) (xaire-st-env st)
+                                (cons tf (xaire-st-cstk st))
+                                nil
+                                astk
+                                (xaire-st-ngen st) (xaire-st-dgen st) (xaire-st-agen st)
+                                (xaire-st-mem st) (xaire-st-hp st) (xaire-st-tc st)
+                                (xaire-st-fuel st) (xaire-st-cyc st)
+                                (xaire-st-data st) (xaire-st-fmap st) (xaire-st-chkf st)
+                                (+ nfid 1) try-fid (xaire-st-asize st) (xaire-st-cur-clo st))))
+             (bind (okc res) (xaire-exec-clo-call clo-v nil nil t st-try)
+               (if (not (null okc))
+                 (values t res)
+                 (xaire-unwind-trap res st-try))))))))))
+
 ;; Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 ;; arity) or to `__xa_b_*` builtin routines.
-(def xaire-exec-clo-call ((clo-v any) (call-args xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-any-list))
+(def xaire-exec-clo-call ((clo-v any) (call-args xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-any-list)) !io
   (bind (ok dc) (xaire-deref clo-v (xaire-st-dgen st))
     (cond
       ((null ok) (values nil dc))
@@ -5351,17 +5688,22 @@
              (cond
                ((= nparams nargs)
                 (xaire-exec-call-clo callee call-args clo-v dsts is-tail st))
-               ((and (> ncaps 0) (= nparams (+ ncaps nargs)))
+               ((and (> ncaps 0) (not (xaire-fn-uses-clo-self-p callee)) (= nparams (+ ncaps nargs)))
                 (xaire-exec-call-clo callee (xaire-append caps call-args) clo-v dsts is-tail st))
-               ((= nparams (+ 1 nargs))
+               ((and (> ncaps 0) (not (xaire-fn-uses-clo-self-p callee)) (= nparams (+ 1 nargs)))
                 (xaire-exec-call-clo callee (cons dc call-args) clo-v dsts is-tail st))
                (t (values nil (list 'trap "arity" (cat "call.clo arity mismatch to " cname))))))
-           (bind (okb rvals) (xaire-call-builtin-vals cname (xaire-append caps call-args) st)
+           (let ((bargs (xaire-append caps call-args)))
              (cond
-               ((eq okb 'unknown)
-                (values nil (list 'trap "user" (cat "call.clo: unknown closure target " cname))))
-               ((null okb) (values nil rvals))
-               (t (xaire-return-rvals rvals dsts is-tail st))))))))))
+               ((equal cname "write-stdout") (xaire-exec-write-stdout bargs dsts is-tail st))
+               ((equal cname "xa-try") (xaire-exec-xa-try bargs dsts is-tail st))
+               (t
+                (bind (okb rvals) (xaire-call-builtin-vals cname bargs st)
+                  (cond
+                    ((eq okb 'unknown)
+                     (values nil (list 'trap "user" (cat "call.clo: unknown closure target " cname))))
+                    ((null okb) (values nil rvals))
+                    (t (xaire-return-rvals rvals dsts is-tail st)))))))))))))
 
 ;; Dereferences and flattens the trailing proper-list argument of `rt_b_apply` into individual call arguments.
 (def xaire-flatten-apply-tail ((xs any) (dgen xaae-gen-set) (mem xaae-mem-map) (acc xaae-any-list))
@@ -5385,7 +5727,7 @@
     (t (xaire-flatten-apply-args (cdr args) dgen mem (cons (car args) acc)))))
 
 ;; Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-(def xaire-exec-inst ((inst xaae-any-list) (st xaae-any-list))
+(def xaire-exec-inst ((inst xaae-any-list) (st xaae-any-list)) !io
   (let* ((dsts (nth 1 inst))
          (op (nth 2 inst))
          (args (nth 3 inst))
@@ -6031,6 +6373,10 @@
                   (values nil (list 'trap "arity" "rt_b_apply expects closure and args"))
                   (bind (oka fargs) (xaire-flatten-apply-args (cdr vals) dgen mem nil)
                     (if (null oka) (values nil fargs) (xaire-exec-clo-call (car vals) fargs dsts nil st)))))
+               ((equal rname "rt_b_write_stdout")
+                (xaire-exec-write-stdout vals dsts nil st))
+               ((equal rname "rt_b_xa_try")
+                (xaire-exec-xa-try vals dsts nil st))
                (t
                 (bind (okr rvals) (xaire-call-rt rname vals st)
                   (if (null okr)
@@ -6550,7 +6896,7 @@
 
 ;; Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 ;; `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-(def xaire-exec-term ((term xaae-any-list) (st xaae-any-list))
+(def xaire-exec-term ((term xaae-any-list) (st xaae-any-list)) !io
   (let* ((op (nth 1 term))
          (args (nth 2 term))
          (fn (xaire-st-fn st))
@@ -6612,38 +6958,40 @@
                (values nil (cons 'done (xaire-reify-mem-list rvals mem dgen nil)))
                (let* ((fr (car cstk))
                       (rgs (nth 8 fr)))
-                 (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
-                   (cond
-                     ((null okrg) (values nil rvals1))
-                     ((eq (car fr) 'root-rg)
-                      (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
-                     (t
-                      (let* ((rfn (nth 0 fr))
-                             (rblk (nth 1 fr))
-                             (rpc (nth 2 fr))
-                             (renv (nth 3 fr))
-                             (rdsts (nth 4 fr))
-                             (rfid (nth 5 fr))
-                             (rclo (nth 6 fr))
-                             (nkstk (xaire-drop-catches-for-frame (xaire-st-kstk st) rfid))
-                             (ad (xaire-drop-arenas-for-frame (xaire-st-astk st) dgen (xaire-st-cfid st)))
-                             (nastk (car ad))
-                             (ndgen (cdr ad))
-                             (rins (vec-ref (nth 3 rblk) (fx- rpc 1)))
-                             (rfacts (nth 4 rins)))
-                        (bind (ok2 nenv)
-                          (if (null rdsts)
-                            (values t renv)
-                            (xaire-bind-dsts-loop rdsts
-                              (if (nth 7 fr) (xaire-fit-mv-vals rvals1 (xaire-list-len rdsts) nil) rvals1)
-                              (xaire-save-call-result-count rdsts rvals1 renv) rfacts chkf ndgen mem (nth 1 rfn)))
-                          (if (null ok2)
-                            (values nil nenv)
-                            (values t
-                              (list rfn rblk rpc nenv (cdr cstk) nkstk nastk (nth 7 st)
-                                    ndgen (nth 9 st) mem (nth 11 st) (nth 12 st)
-                                    (- (nth 13 st) 1) (+ (nth 14 st) 1) mdata fmap chkf
-                                    (nth 18 st) rfid (nth 20 st) rclo))))))))))))))
+                 (if (eq (car fr) 'try-frame)
+                   (xaire-return-rvals rvals nil t st)
+                   (bind (okrg rvals1) (xaire-apply-frame-rgs rgs rvals dgen mem)
+                     (cond
+                       ((null okrg) (values nil rvals1))
+                       ((eq (car fr) 'root-rg)
+                        (values nil (cons 'done (xaire-reify-mem-list rvals1 mem dgen nil))))
+                       (t
+                        (let* ((rfn (nth 0 fr))
+                               (rblk (nth 1 fr))
+                               (rpc (nth 2 fr))
+                               (renv (nth 3 fr))
+                               (rdsts (nth 4 fr))
+                               (rfid (nth 5 fr))
+                               (rclo (nth 6 fr))
+                               (nkstk (xaire-drop-catches-for-frame (xaire-st-kstk st) rfid))
+                               (ad (xaire-drop-arenas-for-frame (xaire-st-astk st) dgen (xaire-st-cfid st)))
+                               (nastk (car ad))
+                               (ndgen (cdr ad))
+                               (rins (vec-ref (nth 3 rblk) (fx- rpc 1)))
+                               (rfacts (nth 4 rins)))
+                          (bind (ok2 nenv)
+                            (if (null rdsts)
+                              (values t renv)
+                              (xaire-bind-dsts-loop rdsts
+                                (if (nth 7 fr) (xaire-fit-mv-vals rvals1 (xaire-list-len rdsts) nil) rvals1)
+                                (xaire-save-call-result-count rdsts rvals1 renv) rfacts chkf ndgen mem (nth 1 rfn)))
+                            (if (null ok2)
+                              (values nil nenv)
+                              (values t
+                                (list rfn rblk rpc nenv (cdr cstk) nkstk nastk (nth 7 st)
+                                      ndgen (nth 9 st) mem (nth 11 st) (nth 12 st)
+                                      (- (nth 13 st) 1) (+ (nth 14 st) 1) mdata fmap chkf
+                                      (nth 18 st) rfid (nth 20 st) rclo)))))))))))))))
 
       ((or (equal op "tailcall") (equal op "tailcall.u"))
        (if (or (< (xaire-list-len args) 1) (null (nth 1 (nth 0 args))))
@@ -6691,6 +7039,10 @@
                       (values nil (list 'trap "arity" "rt_b_apply expects closure and args"))
                       (bind (oka fargs) (xaire-flatten-apply-args (cdr vals) dgen mem nil)
                         (if (null oka) (values nil fargs) (xaire-exec-clo-call (car vals) fargs nil t st1)))))
+                   ((equal rname "rt_b_write_stdout")
+                    (xaire-exec-write-stdout vals nil t st1))
+                   ((equal rname "rt_b_xa_try")
+                    (xaire-exec-xa-try vals nil t st1))
                    (t
                     (bind (okr rvals) (xaire-call-rt rname vals st1)
                       (if (null okr) (values nil rvals) (xaire-return-rvals rvals nil t st1)))))))))))
@@ -6755,10 +7107,14 @@
        (let ((kind (if (and (pairp args) (stringp (nth 1 (nth 0 args)))) (nth 1 (nth 0 args)) "user")))
          (bind (ok rvals)
            (if (pairp args) (xaire-eval-ops-loop (cdr args) env mdata vt nil) (values t nil))
-           (if (null ok)
-             (values nil rvals)
-             (let ((msg (if (null rvals) kind (xaire-join-sp (xaire-fmt-vals-list rvals nil)))))
-               (values nil (list 'trap kind msg)))))))
+           (cond
+             ((null ok) (values nil rvals))
+             ((null rvals) (values nil (list 'trap kind kind)))
+             (t
+              (bind (okf parts) (xaire-fmt-trap-vals rvals dgen mem nil)
+                (if (null okf)
+                  (values nil parts)
+                  (values nil (list 'trap kind (xaire-join-sp parts))))))))))
 
       ((equal op "h.case")
        (if (< (xaire-list-len args) 1)
@@ -6779,12 +7135,12 @@
 
       (t (values nil (list 'trap "user" (cat "unsupported terminator: " op)))))))
 
-;; Unwinds the call stack down to the frame owning a `h.catch-ret` target handler.
+;; Unwinds the call stack down to the frame owning a `h.catch-ret` target handler, never crossing a `'try-frame`.
 (def xaire-unwind-cstk-to ((cstk xaae-any-list) (target-fid i64)) -> xaae-any-list
   (if (null cstk)
     nil
     (let ((fr (car cstk)))
-      (if (or (eq (car fr) 'root-rg) (< (nth 5 fr) target-fid))
+      (if (or (eq (car fr) 'root-rg) (eq (car fr) 'try-frame) (< (nth 5 fr) target-fid))
         cstk
         (xaire-unwind-cstk-to (cdr cstk) target-fid)))))
 
@@ -6792,19 +7148,43 @@
 (def xaire-fmt-vals-list ((vals xaae-any-list) (acc xaae-str-list)) -> xaae-str-list
   (xaire-list-map-loop xaire-format-val vals acc))
 
-;; Main trampoline step loop (100% tail-recursive)
-(def xaire-step-loop ((st xaae-any-list)) -> xaae-any-list
+;; Formats `(trap kind arg...)` operands with strings unquoted (matching `error` / `xa-try`) and arena/href deref.
+(def xaire-fmt-trap-vals ((vals xaae-any-list) (dgen xaae-gen-set) (mem xaae-mem-map) (acc xaae-str-list))
+  (if (null vals)
+    (values t (reverse acc))
+    (bind (ok dv) (xaire-deref (car vals) dgen)
+      (if (null ok)
+        (values nil dv)
+        (let ((s (if (stringp dv) dv (xaire-format-val (xaire-reify-mem-val dv mem dgen 0)))))
+          (xaire-fmt-trap-vals (cdr vals) dgen mem (cons s acc)))))))
+
+;; Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
+(def xaire-step-loop ((st xaae-any-list)) !io
   (if (<= (xaire-st-fuel st) 0)
-    (list 'trap "fuel" "fuel limit exhausted")
+    (values (list 'trap "fuel" "fuel limit exhausted") (xaire-st-tc st))
     (let* ((blk (xaire-st-blk st))
            (pc (xaire-st-pc st))
            (insts (nth 3 blk))
            (ninsts (vec-len insts)))
       (if (fx< pc ninsts)
         (bind (ok res) (xaire-exec-inst (vec-ref insts pc) st)
-          (if (null ok) res (xaire-step-loop res)))
+          (if (not (null ok))
+            (xaire-step-loop res)
+            (bind (ok2 res2) (xaire-unwind-trap res st)
+              (cond
+                ((not (null ok2)) (xaire-step-loop res2))
+                ((and (pairp res2) (eq (car res2) 'xaire-halt))
+                 (values (nth 1 res2) (nth 2 res2)))
+                (t (values res2 (xaire-st-tc st)))))))
         (bind (ok res) (xaire-exec-term (nth 4 blk) st)
-          (if (null ok) res (xaire-step-loop res)))))))
+          (if (not (null ok))
+            (xaire-step-loop res)
+            (bind (ok2 res2) (xaire-unwind-trap res st)
+              (cond
+                ((not (null ok2)) (xaire-step-loop res2))
+                ((and (pairp res2) (eq (car res2) 'xaire-halt))
+                 (values (nth 1 res2) (nth 2 res2)))
+                (t (values res2 (xaire-st-tc st)))))))))))
 
 ;; Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
 (def xaire-coerce-cli-arg ((arg any) (pty any))
@@ -6848,9 +7228,16 @@
             (xaire-materialize-raw-data-loop (cdr keys) nmdata nmem (+ dptr step))))
         (xaire-materialize-raw-data-loop (cdr keys) mdata mem dptr)))))
 
-;; Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
-;; binds coerced CLI args, and starts the trampoline step loop.
-(def xaire-eval-module ((mod xaae-any-list) (fn-name-opt any) (cli-args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list
+;; Extracts the concatenated stdout string recorded in TC slot -3 when running with I/O capture enabled.
+(def xaire-tc-captured-stdout ((tc xaae-mem-map)) -> str
+  (let ((cap (get tc -3)))
+    (if (and (pairp cap) (eq (car cap) 'capture))
+      (bytes-concat (reverse (cdr cap)))
+      "")))
+
+;; Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
+;; with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
+(def xaire-eval-module-opts ((mod xaae-any-list) (fn-name-opt any) (cli-args xaae-any-list) (fuel any) (check-facts bool) (capture-io bool)) !io
   (let* ((mdata0 (nth 2 mod))
          (fmap (nth 3 mod))
          (forder (nth 4 mod))
@@ -6862,36 +7249,52 @@
              (t (list-head-or forder "xa_main"))))
          (entry-fn (get fmap fname)))
     (if (null entry-fn)
-      (list 'trap "user" (cat "function not found: " fname))
+      (values (list 'trap "user" (cat "function not found: " fname)) "")
       (bind (mdata mem) (xaire-materialize-raw-data-loop (map-keys mdata0) mdata0 (map) 134217728)
         (let* ((fparams (nth 2 entry-fn))
                (cargs (xaire-coerce-cli-args cli-args fparams nil))
                (bmap (nth 4 entry-fn))
                (eblk (get bmap (nth 5 entry-fn)))
-               (tc (xaire-tc-init)))
+               (tc0 (xaire-tc-init))
+               (tc (if capture-io (put tc0 -3 (cons 'capture nil)) tc0)))
           (bind (ok env1) (xaire-bind-params-loop fparams cargs (map) check-facts (map) mem fname)
             (if (null ok)
-              env1
+              (values env1 "")
               (bind (ok2 env2) (xaire-bind-params-loop (nth 2 eblk) cargs env1 check-facts (map) mem (cat fname ":entry"))
                 (if (null ok2)
-                  env2
-                  (let* ((res (xaire-step-loop
-                                (list entry-fn eblk 0 env2 nil nil nil 1 (map) (map)
-                                      mem (xaire-hp-init) tc fuel 0 mdata fmap check-facts 1 0 (map) nil)))
-                         (erets (nth 3 entry-fn))
-                         (en (xaire-list-len erets)))
-                    (if (and (pairp res) (eq (car res) 'done)
-                             (not (xaire-var-results-p (nth 7 entry-fn)))
-                             (>= en 1) (< (xaire-list-len (cdr res)) en))
-                      (cons 'done (xaire-fit-mv-vals (cdr res) en nil))
-                      res)))))))))))
+                  (values env2 "")
+                  (bind (res final-tc)
+                    (xaire-step-loop
+                      (list entry-fn eblk 0 env2 nil nil nil 1 (map) (map)
+                            mem (xaire-hp-init) tc fuel 0 mdata fmap check-facts 1 0 (map) nil))
+                    (let* ((erets (nth 3 entry-fn))
+                           (en (xaire-list-len erets))
+                           (fres (if (and (pairp res) (eq (car res) 'done)
+                                          (not (xaire-var-results-p (nth 7 entry-fn)))
+                                          (>= en 1) (< (xaire-list-len (cdr res)) en))
+                                   (cons 'done (xaire-fit-mv-vals (cdr res) en nil))
+                                   res)))
+                      (values fres (xaire-tc-captured-stdout final-tc)))))))))))))
+
+;; Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
+;; binds coerced CLI args, and starts the trampoline step loop.
+(def xaire-eval-module ((mod xaae-any-list) (fn-name-opt any) (cli-args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list !io
+  (bind (res _out) (xaire-eval-module-opts mod fn-name-opt cli-args fuel check-facts nil)
+    res))
 
 ;; Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-(def xaire-run-src ((src any) (fn-name any) (args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list
+(def xaire-run-src ((src any) (fn-name any) (args xaae-any-list) (fuel any) (check-facts bool)) -> xaae-any-list !io
   (let ((mr (xaire-parse-module src)))
     (if (xaire-err-p mr)
       (list 'trap "parse" (cdr mr))
       (xaire-eval-module (cdr mr) fn-name args fuel check-facts))))
+
+;; Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
+(def xaire-run-src-io ((src any) (fn-name any) (args xaae-any-list) (fuel any) (check-facts bool)) !io
+  (let ((mr (xaire-parse-module src)))
+    (if (xaire-err-p mr)
+      (values (list 'trap "parse" (cdr mr)) "")
+      (xaire-eval-module-opts (cdr mr) fn-name args fuel check-facts t))))
 
 ;;; ============================================================================
 ;;; Section 7: Built-in Self-Test Suite (--self-test)
@@ -6911,23 +7314,41 @@
     (t (cat "(fact-fail " (cat (format-sexp (nth 1 res)) ")")))))
 
 ;; Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-(def xaire-st-check ((name str) (src str) (fn any) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (acc xaae-any-list)) -> xaae-any-list
-  (let* ((res (xaire-run-src src fn args fuel chk))
-         (tag (car res))
-         (pass
-           (cond
-             ((not (eq tag exp-tag)) nil)
-             ((eq exp-tag 'done)
-              (equal (xaire-res-ok-str res) exp-val))
-             ((eq exp-tag 'trap)
-              (equal (nth 1 res) exp-val))
-             ((eq exp-tag 'fact-fail) t)
-             (t nil))))
-    (cons (list name pass (xaire-res-ok-str res) exp-val) acc)))
+(def xaire-st-check ((name str) (src str) (fn any) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (acc xaae-any-list)) -> xaae-any-list !io
+  (bind (res _out) (xaire-run-src-io src fn args fuel chk)
+    (let* ((tag (car res))
+           (pass
+             (cond
+               ((not (eq tag exp-tag)) nil)
+               ((eq exp-tag 'done)
+                (equal (xaire-res-ok-str res) exp-val))
+               ((eq exp-tag 'trap)
+                (equal (nth 1 res) exp-val))
+               ((eq exp-tag 'fact-fail) t)
+               (t nil))))
+      (cons (list name pass (xaire-res-ok-str res) exp-val) acc))))
+
+;; Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
+(def xaire-st-check-io ((name str) (src str) (fn any) (args xaae-any-list) (fuel any) (chk bool) (exp-tag sym) (exp-val str) (exp-out str) (acc xaae-any-list)) -> xaae-any-list !io
+  (bind (res out) (xaire-run-src-io src fn args fuel chk)
+    (let* ((tag (car res))
+           (res-ok
+             (cond
+               ((not (eq tag exp-tag)) nil)
+               ((eq exp-tag 'done)
+                (equal (xaire-res-ok-str res) exp-val))
+               ((eq exp-tag 'trap)
+                (equal (nth 1 res) exp-val))
+               ((eq exp-tag 'fact-fail) t)
+               (t nil)))
+           (pass (and res-ok (equal out exp-out))))
+      (cons (list name pass (cat (xaire-res-ok-str res) (cat " stdout=" (format-sexp out)))
+                  (cat exp-val (cat " stdout=" (format-sexp exp-out))))
+            acc))))
 
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
-(def xaire-run-all-self-tests () -> xaae-any-list
+(def xaire-run-all-self-tests () -> xaae-any-list !io
   (let* ((acc nil)
          ;; 1. AIR-H sum-list (AIR.md §3.1)
          (m1 "(air-module m1
@@ -7846,7 +8267,224 @@
                      (= (e b1) (l.eq m1 (i 27241)))
                      (ret w0 w1 e))))")
          (acc (xaire-st-check "48.str_word_load" m48 "xa_main" nil 1000 nil 'done
-                "(values 7523094288207667809 27241 t)" acc)))
+                "(values 7523094288207667809 27241 t)" acc))
+         ;; 48a. N-26: rt_b_write_stdout (call.rt, tailcall.rt, first-class clo, non-string trap)
+         (m48a "(air-module m48a
+                  (func xa_main () -> (val val val)
+                    (block entry ()
+                      (= s1 (h.const (str \"hi\\n\")))
+                      (= s2 (h.const (str \"\")))
+                      (= s3 (h.const (str \"!\")))
+                      (= r1 (call.rt (sym rt_b_write_stdout) s1))
+                      (= r2 (call.rt (sym rt_b_write_stdout) s2))
+                      (= wclo (h.clo.new __xa_b_write-stdout))
+                      (= r3 (call.clo wclo s3))
+                      (ret r1 r2 r3))))")
+         (acc (xaire-st-check-io "48a.rt_write_stdout_ok" m48a "xa_main" nil 1000 nil 'done "(values t t t)" "hi\n!" acc))
+         (m48b "(air-module m48b
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= s (h.const (str \"tail\")))
+                      (tailcall.rt (sym rt_b_write_stdout) s))))")
+         (acc (xaire-st-check-io "48b.rt_write_stdout_tail" m48b "xa_main" nil 1000 nil 'done "t" "tail" acc))
+         (m48c "(air-module m48c
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= x (h.const 123))
+                      (= r (call.rt (sym rt_b_write_stdout) x))
+                      (ret r))))")
+         (acc (xaire-st-check "48c.rt_write_stdout_type_trap" m48c "xa_main" nil 1000 nil 'trap "type" acc))
+         ;; 49. N-26: rt_b_string_ref + try-parse-lisp string/list/conversion helpers + error paths
+         (m49a "(air-module m49a
+                  (func xa_main () -> (val val val val val val val val val val val)
+                    (block entry ()
+                      (= s (h.const (str \"AbC\")))
+                      (= i0 (h.const 0)) (= ineg1 (h.const -1)) (= i1 (h.const 1)) (= i2 (h.const 2))
+                      (= c0 (call.rt (sym rt_b_string_ref) s i0))
+                      (= cm1 (call.rt (sym rt_b_string_ref) s ineg1))
+                      (= cc (call.rt (sym rt_b_char_code) c0))
+                      (= sub1 (call.rt (sym rt_b_substring) s i1 ineg1))
+                      (= low (call.rt (sym rt_b_string_downcase) s))
+                      (= numstr (h.const (str \"-42\")))
+                      (= nval (call.rt (sym rt_b_string_to_number) numstr))
+                      (= sym1 (call.rt (sym rt_b_string_to_symbol) low))
+                      (= sym2 (call.rt (sym rt_b_sym) (str \"Hi\")))
+                      (= iv (call.rt (sym rt_b_int) numstr))
+                      (= fv (call.rt (sym rt_b_f64) (str \"1.5\")))
+                      (= cn (h.const nil)) (= p2 (h.cons i2 cn)) (= p1 (h.cons i1 p2))
+                      (= rev (call.rt (sym rt_b_reverse) p1))
+                      (= nth0 (call.rt (sym rt_b_nth) i0 rev))
+                      (ret c0 cm1 cc sub1 low nval sym1 sym2 iv fv nth0))))")
+         (acc (xaire-st-check "49a.rt_string_ref_and_helpers" m49a "xa_main" nil 1000 nil 'done
+                "(values \"A\" \"C\" 65 \"b\" \"abc\" -42 abc hi -42 1.5 2)" acc))
+         (m49b "(air-module m49b
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= s (h.const (str \"abc\")))
+                      (= i3 (h.const 3))
+                      (= r (call.rt (sym rt_b_string_ref) s i3))
+                      (ret r))))")
+         (acc (xaire-st-check "49b.rt_string_ref_oob_hi" m49b "xa_main" nil 1000 nil 'trap "bounds" acc))
+         (m49c "(air-module m49c
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= s (h.const (str \"abc\")))
+                      (= im4 (h.const -4))
+                      (= r (call.rt (sym rt_b_string_ref) s im4))
+                      (ret r))))")
+         (acc (xaire-st-check "49c.rt_string_ref_oob_lo" m49c "xa_main" nil 1000 nil 'trap "bounds" acc))
+         (m49d "(air-module m49d
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= x (h.const 99))
+                      (= i0 (h.const 0))
+                      (= r (call.rt (sym rt_b_string_ref) x i0))
+                      (ret r))))")
+         (acc (xaire-st-check "49d.rt_string_ref_non_str" m49d "xa_main" nil 1000 nil 'trap "type" acc))
+         (m49e "(air-module m49e
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= s (h.const (str \"abc\")))
+                      (= big (h.const 18446744073709551616))
+                      (= r (call.rt (sym rt_b_string_ref) s big))
+                      (ret r))))")
+         (acc (xaire-st-check "49e.rt_string_ref_bigint_idx" m49e "xa_main" nil 1000 nil 'trap "type" acc))
+         ;; 50. N-26: rt_b_map_has (present, nil-valued key, absent, raw/sym_raw, first-class, non-map trap)
+         (m50a "(air-module m50a
+                  (func xa_main () -> (val val val val val val val)
+                    (block entry ()
+                      (= m0 (call.rt (sym rt_b_make_map)))
+                      (= ka (h.const (str \"a\"))) (= v1 (h.const 1))
+                      (= kb (h.const (str \"b\"))) (= vnil (h.const nil))
+                      (= kc (h.const (sym c))) (= v0 (h.const 0))
+                      (= kz (h.const (str \"z\")))
+                      (= m1 (h.map.put m0 ka v1))
+                      (= m2 (h.map.put m1 kb vnil))
+                      (= m3 (h.map.put m2 kc v0))
+                      (= h1 (call.rt (sym rt_b_map_has) m3 ka))
+                      (= h2 (call.rt (sym rt_b_map_has) m3 kb))
+                      (= h3 (call.rt (sym rt_b_map_has) m3 kz))
+                      (= h4 (call.rt (sym rt_b_map_has_raw) m3 kb))
+                      (= h5 (call.rt (sym rt_b_map_has_sym_raw) m3 kc))
+                      (= hclo (h.clo.new __xa_b_map-has))
+                      (= h6 (call.clo hclo m3 kb))
+                      (= h7 (call.clo hclo m3 kz))
+                      (ret h1 h2 h3 h4 h5 h6 h7))))")
+         (acc (xaire-st-check "50a.rt_map_has_present_nil_absent" m50a "xa_main" nil 1000 nil 'done
+                "(values t t nil t t t nil)" acc))
+         (m50b "(air-module m50b
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= x (h.const 42))
+                      (= k (h.const (str \"a\")))
+                      (= r (call.rt (sym rt_b_map_has) x k))
+                      (ret r))))")
+         (acc (xaire-st-check "50b.rt_map_has_type_trap" m50b "xa_main" nil 1000 nil 'trap "type" acc))
+         ;; 51. N-26: rt_b_xa_try (ok, div0, user error, OOB, wrong arity, non-fn, nested, catch barrier, arena, state, fuel)
+         (m51a "(air-module m51a
+                  (func th_ok () -> (val) (block entry () (= a (h.const 1)) (= b (h.const 2)) (= s (h.add a b)) (ret s)))
+                  (func th_div0 () -> (val) (block entry () (= a (h.const 1)) (= z (h.const 0)) (= q (h.div a z)) (ret q)))
+                  (func th_err () -> (val) (block entry () (= m (h.const (str \"boom\"))) (trap (sym user) m)))
+                  (func th_oob () -> (val) (block entry () (= s (h.const (str \"a\"))) (= i5 (h.const 5)) (= r (call.rt (sym rt_b_string_ref) s i5)) (ret r)))
+                  (func th_arity ((x val)) -> (val) (block entry ((x val)) (ret x)))
+                  (func th_tail () -> (val) (block entry () (= c77 (h.const 77)) (ret c77)))
+                  (func xa_main () -> (val val val val val val)
+                    (block entry ()
+                      (= c1 (h.clo.new th_ok))
+                      (= r1 (call.rt (sym rt_b_xa_try) c1))
+                      (= c2 (h.clo.new th_div0))
+                      (= r2 (call.rt (sym rt_b_xa_try) c2))
+                      (= i0 (h.const 0)) (= t2 (h.vec.ref r2 i0))
+                      (= c3 (h.clo.new th_err))
+                      (= r3 (call.rt (sym rt_b_xa_try) c3))
+                      (= c4 (h.clo.new th_oob))
+                      (= r4 (call.rt (sym rt_b_xa_try) c4))
+                      (= t4 (h.vec.ref r4 i0))
+                      (= c5 (h.clo.new th_arity))
+                      (= r5 (call.rt (sym rt_b_xa_try) c5))
+                      (= t5 (h.vec.ref r5 i0))
+                      (= c6 (h.clo.new th_tail))
+                      (= tclo (h.clo.new __xa_b_xa-try))
+                      (= r6 (call.clo tclo c6))
+                      (ret r1 t2 r3 t4 t5 r6))))")
+         (acc (xaire-st-check "51a.rt_xa_try_ok_and_traps" m51a "xa_main" nil 2000 nil 'done
+                "(values #(ok 3) err #(err \"boom\") err err #(ok 77))" acc))
+         (m51b "(air-module m51b
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= x (h.const 42))
+                      (= r (call.rt (sym rt_b_xa_try) x))
+                      (ret r))))")
+         (acc (xaire-st-check "51b.rt_xa_try_nonfn_trap" m51b "xa_main" nil 1000 nil 'trap "type" acc))
+         (m51c "(air-module m51c
+                  (func th_inner_err () -> (val) (block entry () (= m (h.const (str \"inner\"))) (trap (sym user) m)))
+                  (func th_nested1 () -> (val) (block entry () (= ci (h.clo.new th_inner_err)) (tailcall.rt (sym rt_b_xa_try) ci)))
+                  (func th_ok1 () -> (val) (block entry () (= c1 (h.const 1)) (ret c1)))
+                  (func th_after () -> (val)
+                    (block entry ()
+                      (= c1 (h.clo.new th_ok1))
+                      (= _r (call.rt (sym rt_b_xa_try) c1))
+                      (= m (h.const (str \"after-inner\")))
+                      (trap (sym user) m)))
+                  (func th_nonfn () -> (val) (block entry () (= x (h.const 42)) (= r (call.rt (sym rt_b_xa_try) x)) (ret r)))
+                  (func th_ret_escape () -> (val) (block entry () (= c99 (h.const 99)) (h.catch-ret c99)))
+                  (func th_inner_catch () -> (val)
+                    (block entry ()
+                      (h.catch.enter (blk h))
+                      (= c99 (h.const 99))
+                      (h.catch-ret c99))
+                    (block h ((v val)) (ret v)))
+                  (func th_arena_err () -> (val)
+                    (block entry ()
+                      (h.arena.enter)
+                      (= s (h.const (str \"side\")))
+                      (= _w (call.rt (sym rt_b_write_stdout) s))
+                      (= m (h.const (str \"arena-boom\")))
+                      (trap (sym user) m)))
+                  (func th_bad_rg_helper () -> (val) (block entry () (= s (h.const (str \"not-fix\"))) (ret s)))
+                  (func th_bad_rg () -> (val) (block entry () (tailcall th_bad_rg_helper (attr ret-guard fix))))
+                  (func xa_main () -> (val val val val val val val)
+                    (block entry ()
+                      (= i0 (h.const 0))
+                      (= cn1 (h.clo.new th_nested1))
+                      (= r1 (call.rt (sym rt_b_xa_try) cn1))
+                      (= ca (h.clo.new th_after))
+                      (= r2 (call.rt (sym rt_b_xa_try) ca))
+                      (= cnf (h.clo.new th_nonfn))
+                      (= r3 (call.rt (sym rt_b_xa_try) cnf))
+                      (= t3 (h.vec.ref r3 i0))
+                      (h.catch.enter (blk ch))
+                      (= cre (h.clo.new th_ret_escape))
+                      (= r4 (call.rt (sym rt_b_xa_try) cre))
+                      (h.catch.exit)
+                      (jump cj r4))
+                    (block ch ((cv val)) (jump cj cv))
+                    (block cj ((cr val))
+                      (= i0b (h.const 0))
+                      (= t4 (h.vec.ref cr i0b))
+                      (= cic (h.clo.new th_inner_catch))
+                      (= r5 (call.rt (sym rt_b_xa_try) cic))
+                      (h.arena.enter)
+                      (= c10 (h.const 10)) (= c20 (h.const 20))
+                      (= outer_p (h.cons c10 c20))
+                      (= cae (h.clo.new th_arena_err))
+                      (= r6 (call.rt (sym rt_b_xa_try) cae))
+                      (= oh (h.car outer_p))
+                      (= _ev (h.arena.exit oh))
+                      (= crg (h.clo.new th_bad_rg))
+                      (= r7 (call.rt (sym rt_b_xa_try) crg))
+                      (= t7 (h.vec.ref r7 i0b))
+                      (ret r1 r2 t3 t4 r5 r6 t7))))")
+         (acc (xaire-st-check-io "51c.rt_xa_try_nested_barrier_arena_rg" m51c "xa_main" nil 5000 nil 'done
+                "(values #(ok #(err \"inner\")) #(err \"after-inner\") err err #(ok 99) #(err \"arena-boom\") err)" "side" acc))
+         (m51d "(air-module m51d
+                  (func spin () -> (val) (block entry () (jump lp)) (block lp () (h.fuel) (jump lp)))
+                  (func xa_main () -> (val)
+                    (block entry ()
+                      (= cs (h.clo.new spin))
+                      (= r (call.rt (sym rt_b_xa_try) cs))
+                      (ret r))))")
+         (acc (xaire-st-check "51d.rt_xa_try_fuel_propagates" m51d "xa_main" nil 200 nil 'trap "fuel" acc)))
     (reverse acc)))
 
 ;; Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
