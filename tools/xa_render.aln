@@ -7483,10 +7483,11 @@
            (xar-cs-add-data-variants (cdr vs)
              (put (put acc vn t) (cat vn "-p") t))))
         ((and (pairp v) (symbolp (car v)))
-         (let* ((vn (string-downcase (str (car v))))
-                (a1 (put (put acc vn t) (cat vn "-p") t))
-                (a2 (xar-cs-add-data-fields vn (xar-field-names-loop (cdr v) nil) a1)))
-           (xar-cs-add-data-variants (cdr vs) a2)))
+         (let ((vn (string-downcase (str (car v)))))
+           (->> t
+             (put (put acc vn t) (cat vn "-p"))
+             (xar-cs-add-data-fields vn (xar-field-names-loop (cdr v) nil))
+             (xar-cs-add-data-variants (cdr vs)))))
         (t (xar-cs-add-data-variants (cdr vs) acc))))))
 
 ;; Record a list of imported symbol names in the top-level shadow map.
@@ -7524,10 +7525,11 @@
            (bind (_dsym draw _tps) (xar-split-type-hdr (cadr f))
              (if (fx= (len draw) 0)
                (xar-cs-collect-topfns-loop rem acc)
-               (let* ((dn (string-downcase draw))
-                      (a1 (put acc (cat dn "-p") t))
-                      (a2 (xar-cs-add-data-variants (cddr f) a1)))
-                 (xar-cs-collect-topfns-loop rem a2)))))
+               (let ((dn (string-downcase draw)))
+                 (->> t
+                   (put acc (cat dn "-p"))
+                   (xar-cs-add-data-variants (cddr f))
+                   (xar-cs-collect-topfns-loop rem))))))
           ((and (eq (car f) 'import) (pairp (cdr f)))
            (bind (has-al _alias has-on onlys) (xar-parse-import-opts (cddr f) nil nil nil nil)
              (let ((a1 (if (and (not has-al) has-on (pairp onlys))
@@ -14563,7 +14565,6 @@
                                        " erl=" (str erl-ok) ":" erlc-err
                                        " cmp=" (str cmp-ok) " sh=" (str sh-ok)))))))))))))))))))
 
-
 ;; R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
 (def xar-st-r4-10-match (td) (!io !fs !exec !try)
   (let* ((src (cat
@@ -14765,7 +14766,6 @@
                 "compact source & AST rewriters preserve quasiquote depth and decode |cat|/|\\c\\aT|/|CAT| binders"
                 (cat "src_ok=" (if src-ok "t" "nil") " ast_ok=" (if ast-ok "t" "nil")
                      "\nSRC:\n" out-src "\nAST:\n" out-ast)))))))))
-
 
 ;; Dispatch one numbered self-test case (1..28) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)

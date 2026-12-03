@@ -7644,11 +7644,10 @@
   (let ((m (car args))
         (k (cadr args))
         (default (nth 2 args)))
-    (if (not (mapp m))
-      (xae-raise-nonl "map-get-or: expected map")
-      (if (has m k)
-        (get m k)
-        default))))
+    (cond
+      ((not (mapp m)) (xae-raise-nonl "map-get-or: expected map"))
+      ((has m k) (get m k))
+      (t default))))
 
 ;; Builtin handler for 3-arg vec-get-or supporting negative indices and returning default when out of bounds.
 (def xae-b-vec-get-or (args genv)

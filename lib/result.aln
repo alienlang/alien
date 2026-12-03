@@ -102,23 +102,22 @@
 
   ;; Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-pvec or non-integer index.
   (def pvec-get-opt (pv i) -> (Option any)
-    (if (null (pvecp pv))
-      (error "pvec-get-opt: expected pvec")
-      (if (null (numberp i))
-        (error "pvec-get-opt: expected integer index")
-        (let* ((n (pvec-len pv))
-               (idx (if (< i 0) (+ i n) i)))
-          (if (or (< idx 0) (>= idx n))
-            (None)
-            (Some (pvec-ref pv idx)))))))
+    (cond
+      ((null (pvecp pv)) (error "pvec-get-opt: expected pvec"))
+      ((null (numberp i)) (error "pvec-get-opt: expected integer index"))
+      (t
+       (let* ((n (pvec-len pv))
+              (idx (if (< i 0) (+ i n) i)))
+         (if (or (< idx 0) (>= idx n))
+           (None)
+           (Some (pvec-ref pv idx)))))))
 
   ;; Safe list head extraction returning Some on pairs (including nil car), None on nil, or error on non-lists.
   (def list-head-opt (xs) -> (Option any)
-    (if (pairp xs)
-      (Some (car xs))
-      (if (null xs)
-        (None)
-        (error "list-head-opt: expected list"))))
+    (cond
+      ((pairp xs) (Some (car xs)))
+      ((null xs) (None))
+      (t (error "list-head-opt: expected list"))))
 
   ;; ---- Pure Result wrappers ----
 
