@@ -17,7 +17,7 @@
   (list
     (list "use-compiler" 'flag nil nil "Reuse the seed compiler directly instead of building Stage-2==Stage-3")))
 
-;; Return the ordered list of 22 compiler source modules assembled for isolated testing.
+;; Return the ordered list of 23 compiler source modules assembled for isolated testing.
 (def compiler-modules ()
   (list "src/xa_ir_asm.aln"
         "src/xa_rt_gc_io.aln"
@@ -34,6 +34,7 @@
         "src/xa_air_rt_w1_sys.aln"
         "src/xa_air_rt_w2_sb.aln"
         "src/xa_air_rt_w2_par.aln"
+        "src/xa_air_rt_x64_tmpl.aln"
         "src/xa_air_opt.aln"
         "src/xa_air_ra.aln"
         "src/xa_be_x64.aln"
@@ -50,7 +51,7 @@
            (acc1 (if first-p acc (cons "\n" acc))))
       (read-modules-acc (cdr mods) nil (cons body acc1)))))
 
-;; Assemble all 22 compiler modules into out-path with a guaranteed trailing newline.
+;; Assemble all 23 compiler modules into out-path with a guaranteed trailing newline.
 (def assemble-compiler (out-path) !fs
   (let* ((raw (read-modules-acc (compiler-modules) t nil))
          (n (len raw))

@@ -2909,6 +2909,7 @@ typedef enum {
     B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_LT, B_GT, B_LE, B_GE, B_NUMEQ,
     B_STR_LEN, B_STR_REF, B_SUBSTRING, B_STR_APPEND, B_STR_DOWNCASE,
     B_CHAR_CODE, B_CHAR_CODE_AT, B_STR_EQ_AT, B_STR_FIND, B_STR_JOIN,
+    B_BYTES_BYTE, B_BYTES_U32, B_BYTES_U64, B_BYTES_CONCAT,
     B_STR_TO_SYM, B_SYM_TO_STR, B_STR_TO_NUM, B_NUM_TO_STR,
     B_VEC, B_VEC_REF, B_VEC_SET, B_VEC_LEN, B_VECP,
     B_I64V_MAKE, B_I64V_FROM_LIST, B_I64V_LEN, B_I64V_REF, B_I64V_SET, B_I64V_SUM, B_I64VP,
@@ -5894,6 +5895,91 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
         }
         return make_fix(-1);
     }
+    case B_BYTES_BYTE: {
+        if (argc != 1) vm_errorf(vm, "bytes-byte expects 1 arg");
+        uint64_t u;
+        if (is_fix(a[0])) {
+            u = (uint64_t)unbox_fix(a[0]);
+        } else if (is_obj_kind(a[0], OBJ_BIGINT)) {
+            ObjBigInt *b = (ObjBigInt *)as_obj(a[0]);
+            uint64_t mag = (b->nlimbs >= 1 ? (uint64_t)b->limbs[0] : 0ULL)
+                         | (b->nlimbs >= 2 ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
+            u = (b->sign < 0) ? (0ULL - mag) : mag;
+        } else {
+            vm_errorf(vm, "Expected integer");
+        }
+        char buf[1] = { (char)(u & 0xFFu) };
+        return make_str_n(vm, buf, 1);
+    }
+    case B_BYTES_U32: {
+        if (argc != 1) vm_errorf(vm, "bytes-u32 expects 1 arg");
+        uint64_t u;
+        if (is_fix(a[0])) {
+            u = (uint64_t)unbox_fix(a[0]);
+        } else if (is_obj_kind(a[0], OBJ_BIGINT)) {
+            ObjBigInt *b = (ObjBigInt *)as_obj(a[0]);
+            uint64_t mag = (b->nlimbs >= 1 ? (uint64_t)b->limbs[0] : 0ULL)
+                         | (b->nlimbs >= 2 ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
+            u = (b->sign < 0) ? (0ULL - mag) : mag;
+        } else {
+            vm_errorf(vm, "Expected integer");
+        }
+        char buf[4] = {
+            (char)(u & 0xFFu), (char)((u >> 8) & 0xFFu),
+            (char)((u >> 16) & 0xFFu), (char)((u >> 24) & 0xFFu)
+        };
+        return make_str_n(vm, buf, 4);
+    }
+    case B_BYTES_U64: {
+        if (argc != 1) vm_errorf(vm, "bytes-u64 expects 1 arg");
+        uint64_t u;
+        if (is_fix(a[0])) {
+            u = (uint64_t)unbox_fix(a[0]);
+        } else if (is_obj_kind(a[0], OBJ_BIGINT)) {
+            ObjBigInt *b = (ObjBigInt *)as_obj(a[0]);
+            uint64_t mag = (b->nlimbs >= 1 ? (uint64_t)b->limbs[0] : 0ULL)
+                         | (b->nlimbs >= 2 ? ((uint64_t)b->limbs[1] << 32) : 0ULL);
+            u = (b->sign < 0) ? (0ULL - mag) : mag;
+        } else {
+            vm_errorf(vm, "Expected integer");
+        }
+        char buf[8] = {
+            (char)(u & 0xFFu), (char)((u >> 8) & 0xFFu),
+            (char)((u >> 16) & 0xFFu), (char)((u >> 24) & 0xFFu),
+            (char)((u >> 32) & 0xFFu), (char)((u >> 40) & 0xFFu),
+            (char)((u >> 48) & 0xFFu), (char)((u >> 56) & 0xFFu)
+        };
+        return make_str_n(vm, buf, 8);
+    }
+    case B_BYTES_CONCAT: {
+        if (argc != 1) vm_errorf(vm, "bytes-concat expects 1 arg");
+        size_t tot = 0;
+        Val cur = a[0];
+        while (is_pair(cur)) {
+            ObjStr *it = expect_str(vm, as_pair(cur)->car, "bytes-concat");
+            if (it->len > SIZE_MAX - sizeof(ObjStr) - 1u - tot) vm_errorf(vm, "bytes-concat length overflow");
+            tot += it->len;
+            cur = as_pair(cur)->cdr;
+        }
+        if (!is_nil(cur)) vm_errorf(vm, "bytes-concat expects proper list");
+        if (tot == 0) return vm->empty_str;
+        ObjStr *out = alloc_obj(vm, OBJ_STR, sizeof(ObjStr) + tot + 1);
+        out->len = tot;
+        out->hash = 0;
+        out->has_hash = 0;
+        size_t off = 0;
+        cur = a[0];
+        while (is_pair(cur)) {
+            ObjStr *it = (ObjStr *)as_obj(as_pair(cur)->car);
+            if (it->len > 0) {
+                memcpy(out->data + off, it->data, it->len);
+                off += it->len;
+            }
+            cur = as_pair(cur)->cdr;
+        }
+        out->data[tot] = '\0';
+        return make_obj_val(out);
+    }
     case B_STR_JOIN: {
         if (argc != 2) vm_errorf(vm, "string-join expects 2 args");
         ObjStr *sep = expect_str(vm, a[1], "string-join");
@@ -7787,6 +7873,10 @@ static void vm_init(VM *vm, bool gc_stress) {
     reg_builtin(vm, "string-eq-at", B_STR_EQ_AT);
     reg_builtin(vm, "string-find", B_STR_FIND);
     reg_builtin(vm, "string-join", B_STR_JOIN);
+    reg_builtin(vm, "bytes-byte", B_BYTES_BYTE);
+    reg_builtin(vm, "bytes-u32", B_BYTES_U32);
+    reg_builtin(vm, "bytes-u64", B_BYTES_U64);
+    reg_builtin(vm, "bytes-concat", B_BYTES_CONCAT);
     reg_builtin(vm, "string-to-symbol", B_STR_TO_SYM);
     reg_builtin(vm, "symbol-to-string", B_SYM_TO_STR);
     reg_builtin(vm, "string-to-number", B_STR_TO_NUM);

@@ -1,0 +1,587 @@
+;;; tests/air_m4b_gen_templates.aln -- Generator for the air-m4b x86-64 runtime template table
+;;; tests/run_air_m4b_gen_templates.aln (make air-m4b-templates) appends this file to src/xa_compiler_all.aln with the
+;;; generated table stubbed out, builds the result, and calls xa-air-m4b-gen-templates-to. It compiles every portable
+;;; runtime routine with the live backend, at -O1 and at -O2, and encodes the format documented in
+;;; src/xa_air_rt_x64_tmpl.aln. Before writing anything it links every record with the shipped linker into three modules
+;;; per tier (fresh, label ids offset by a million, every string pre-interned) and requires exactly the live compile
+;;; into the same module each time.
+;;; Nothing in this file ships in the compiler.
+
+;; Return the 64 table characters in value order.
+(def xa-air-m4b-gen-alphabet () "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+;; Prepend `n` table characters for the little-endian value w (6 bits each, low bits first) to a reversed string list.
+(def xa-air-m4b-gen-chars (w n acc)
+  (if (fx<= n 0)
+    acc
+    (let ((v (fxand w 63)))
+      (xa-air-m4b-gen-chars (fxshr w 6) (fx- n 1) (cons (sub (xa-air-m4b-gen-alphabet) v (fx+ v 1)) acc)))))
+
+;; Read `n` bytes of s from i as a little-endian integer.
+(def xa-air-m4b-gen-le (s i n shift acc)
+  (if (fx<= n 0)
+    acc
+    (xa-air-m4b-gen-le s (fx+ i 1) (fx- n 1) (fx+ shift 8) (fxor acc (fxshl (char-code-at s i) shift)))))
+
+;; Encode bytes [i, n) of s as eight characters per six bytes, then 2, 3, 4, 6 or 7 characters for a 1..5 byte tail.
+(def xa-air-m4b-gen-b64-loop (s i n acc)
+  (let ((r (fx- n i)))
+    (cond
+      ((fx>= r 6) (xa-air-m4b-gen-b64-loop s (fx+ i 6) n (xa-air-m4b-gen-chars (xa-air-m4b-gen-le s i 6 0 0) 8 acc)))
+      ((fx= r 0) acc)
+      (t (xa-air-m4b-gen-chars (xa-air-m4b-gen-le s i r 0 0) (fx/ (fx+ (fx* r 8) 5) 6) acc)))))
+
+;; Encode a byte string in the table's 6-bit alphabet.
+(def xa-air-m4b-gen-b64 (s)
+  (xa-join-rev (xa-air-m4b-gen-b64-loop s 0 (len s) nil)))
+
+;; Return the encoded length of an n-byte run.
+(def xa-air-m4b-gen-b64-len (n)
+  (fx+ (fx* (fx/ n 6) 8) (fx/ (fx+ (fx* (fxmod n 6) 8) 5) 6)))
+
+;; Encode a dictionary or pool index as two characters; the format holds at most 4096 entries of each.
+(def xa-air-m4b-gen-idx (k)
+  (if (fx>= k 4096)
+    (error "AIR M4b runtime template table has more than 4096 labels or pool pieces")
+    (xa-join-rev (xa-air-m4b-gen-chars k 2 nil))))
+
+;; Check that every byte of s in [i, n) is [0-9A-Za-z_], so a label can never contain a table delimiter.
+(def xa-air-m4b-gen-label-chars-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+        (xa-air-m4b-gen-label-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Return a label after checking that the table format can store it.
+(def xa-air-m4b-gen-label (s)
+  (if (and (stringp s) (fx> (len s) 0) (xa-air-m4b-gen-label-chars-p s 0 (len s)))
+    s
+    (error (cat "AIR M4b runtime template label is not [0-9A-Za-z_]+: " (str s)))))
+
+;; Split a code run at a repeatable subset of packed instruction words, so shared sequences become poolable pieces.
+(def xa-air-m4b-gen-split-p (x)
+  (and (numberp x) (fx> x 0) (fx= (fxand (fxxor x (fxshr x 13)) 31) 3)))
+
+;; Prepend the pending chunks (reversed) as one byte piece when there are any.
+(def xa-air-m4b-gen-flush (rev-run acc)
+  (if (null rev-run) acc (cons (xa-chunks-to-bytes (reverse rev-run)) acc)))
+
+;; Split a routine's assembled chunks (forward order, assembled at offset 0) into byte pieces and (label) rel32
+;; references, checking every deferred reference. Returns (size . segments).
+(def xa-air-m4b-gen-segs (chunks pos rev-run acc)
+  (if (null chunks)
+    (cons pos (reverse (xa-air-m4b-gen-flush rev-run acc)))
+    (let ((x (car chunks)))
+      (if (pairp x)
+        (if (and (stringp (car x)) (fx= (cdr x) (fx+ pos 4)))
+          (xa-air-m4b-gen-segs (cdr chunks) (fx+ pos 4) nil
+            (cons (list (xa-air-m4b-gen-label (car x))) (xa-air-m4b-gen-flush rev-run acc)))
+          (error "Invalid deferred relocation in AIR M4b runtime template"))
+        (let* ((size (cond ((stringp x) (len x)) ((fx< x 0) (fx- 0 x)) (t (fxshr x 56))))
+               (run (cons x rev-run)))
+          (if (xa-air-m4b-gen-split-p x)
+            (xa-air-m4b-gen-segs (cdr chunks) (fx+ pos size) nil (xa-air-m4b-gen-flush run acc))
+            (xa-air-m4b-gen-segs (cdr chunks) (fx+ pos size) run acc)))))))
+
+;; Test whether an instruction list has an absolute 64-bit label address (op 47), which a moved template cannot keep.
+(def xa-air-m4b-gen-abs-p (ir)
+  (cond
+    ((null ir) nil)
+    ((let ((op (car (car ir)))) (fx= (if (numberp op) op (xa-op-id op)) 47)) t)
+    (t (xa-air-m4b-gen-abs-p (cdr ir)))))
+
+;; Compile a runtime routine live into module `mod`; ctx is #(sigs fn-labels data-map target bclo-table).
+(def xa-air-m4b-gen-live (form ctx mod)
+  (xa-air-par-rt-compile-one form "x86-64" (at ctx 0) (at ctx 1) (at ctx 2) mod (at ctx 3)))
+
+;; Return f64 text that the table can store and the linker's `f64` reads back to the same value, or nil.
+(def xa-air-m4b-gen-f64-text (v)
+  (if (not (f64p v))
+    nil
+    (let ((t0 (f64->str v)))
+      (if (and (fx> (len t0) 0) (xa-air-m4b-gen-f64-chars-p t0 0 (len t0)) (equal (f64->str (f64 t0)) t0)) t0 nil))))
+
+;; Check that every byte of s in [i, n) is a decimal-float character (0-9 . e E + -).
+(def xa-air-m4b-gen-f64-chars-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (fx= c 46) (fx= c 101) (fx= c 69) (fx= c 43) (fx= c 45))
+        (xa-air-m4b-gen-f64-chars-p s (fx+ i 1) n)
+        nil))))
+
+;; Check that every quote is an f64 the table can store.
+(def xa-air-m4b-gen-quotes-ok-p (qs)
+  (cond
+    ((null qs) t)
+    ((null (xa-air-m4b-gen-f64-text (cdr (car qs)))) nil)
+    (t (xa-air-m4b-gen-quotes-ok-p (cdr qs)))))
+
+;; Test whether a label is a non-empty [0-9A-Za-z_]+ string.
+(def xa-air-m4b-gen-label-p (x)
+  (and (stringp x) (fx> (len x) 0) (xa-air-m4b-gen-label-chars-p x 0 (len x))))
+
+;; Check that one static data item has a shape the table stores: align8, label, signed 64-bit word, raw bytes, zero
+;; bytes or absolute label address.
+(def xa-air-m4b-gen-data-item-ok-p (ins)
+  (let ((op (car ins))
+        (a (if (pairp (cdr ins)) (nth 1 ins) nil)))
+    (cond
+      ((fx= op 50) (null (cdr ins)))
+      ((or (fx= op 0) (fx= op 47)) (xa-air-m4b-gen-label-p a))
+      ((fx= op 46) (and (numberp a) (not (f64p a)) (>= a -9223372036854775808) (<= a 9223372036854775807)))
+      ((fx= op 48) (stringp a))
+      ((fx= op 49) (and (numberp a) (not (f64p a)) (>= a 0) (<= a 1048576)))
+      (t nil))))
+
+;; Check every static data item of a routine.
+(def xa-air-m4b-gen-data-ok-p (items)
+  (cond
+    ((null items) t)
+    ((not (and (pairp (car items)) (numberp (car (car items))))) nil)
+    ((not (xa-air-m4b-gen-data-item-ok-p (car items))) nil)
+    (t (xa-air-m4b-gen-data-ok-p (cdr items)))))
+
+;; Explain why a compiled routine stays on the live path, or return nil when the table can reproduce its emission.
+(def xa-air-m4b-gen-why-live (ir mod)
+  (cond
+    ((xa-cmod-xcmsymord mod) "symbol interns")
+    ((xa-cmod-xcmbigord mod) "bignum interns")
+    ((xa-cmod-xcmcold mod) "cold code")
+    ((xa-air-m4b-gen-abs-p ir) "absolute code address")
+    ((not (xa-air-m4b-gen-quotes-ok-p (xa-cmod-xcmquos mod))) "non-f64 quote")
+    ((not (xa-air-m4b-gen-data-ok-p (xa-cmod-xcmdata mod))) "unsupported static data")
+    (t nil)))
+
+;; Return the start of the trailing run of decimal digits of a label ending before i.
+(def xa-air-m4b-gen-digits-start (lbl i)
+  (if (and (fx> i 0) (let ((c (char-code-at lbl (fx- i 1)))) (and (fx>= c 48) (fx<= c 57))))
+    (xa-air-m4b-gen-digits-start lbl (fx- i 1))
+    i))
+
+;; Split a label the routine allocated, named PFX<id> with PFX ending in `_` and 1 <= id < end-id, into (pfx . id);
+;; return nil for any other label.
+(def xa-air-m4b-gen-alloc-label (lbl end-id)
+  (let* ((n (len lbl))
+         (d (xa-air-m4b-gen-digits-start lbl n)))
+    (if (and (fx> d 0) (fx< d n) (fx< (fx- n d) 10) (fx= (char-code-at lbl (fx- d 1)) 95)
+             (not (fx= (char-code-at lbl d) 48)))
+      (let ((id (string-to-number (sub lbl d n))))
+        (if (and (fx>= id 1) (fx< id end-id)) (cons (sub lbl 0 d) id) nil))
+      nil)))
+
+;; Collect the labels a routine defines: its code definitions plus the labels of its static data.
+(def xa-air-m4b-gen-defined (defs data acc)
+  (cond
+    ((pairp defs) (xa-air-m4b-gen-defined (cdr defs) data (cons (car (car defs)) acc)))
+    ((null data) (reverse acc))
+    ((fx= (car (car data)) 0) (xa-air-m4b-gen-defined nil (cdr data) (cons (nth 1 (car data)) acc)))
+    (t (xa-air-m4b-gen-defined nil (cdr data) acc))))
+
+;; Turn string interns (id . str) and quotes (id . f64) into (id kind payload) events: kind 36 for $, 39 for '.
+(def xa-air-m4b-gen-intern-events (strs quos acc)
+  (cond
+    ((pairp strs) (xa-air-m4b-gen-intern-events (cdr strs) quos (cons (list (car (car strs)) 36 (cdr (car strs))) acc)))
+    ((pairp quos)
+     (xa-air-m4b-gen-intern-events nil (cdr quos)
+       (cons (list (car (car quos)) 39 (xa-air-m4b-gen-f64-text (cdr (car quos)))) acc)))
+    (t acc)))
+
+;; Turn the defined labels named PFX<id> for one of the routine's own label ids into (id 38 pfx) events, skipping ids
+;; that intern or quote events already account for.
+(def xa-air-m4b-gen-label-events (lbls end-id claimed acc)
+  (if (null lbls)
+    acc
+    (let* ((a (xa-air-m4b-gen-alloc-label (car lbls) end-id))
+           (k (if (null a) "" (str (cdr a)))))
+      (if (or (null a) (xa-sb-has-p k claimed))
+        (xa-air-m4b-gen-label-events (cdr lbls) end-id claimed acc)
+        (xa-air-m4b-gen-label-events (cdr lbls) end-id (xa-sb-put k t claimed) (cons (list (cdr a) 38 (car a)) acc))))))
+
+;; Map each event's id (as a string) to t.
+(def xa-air-m4b-gen-claim (evs acc)
+  (if (null evs) acc (xa-air-m4b-gen-claim (cdr evs) (xa-sb-put (str (car (car evs))) t acc))))
+
+;; Insert an event into a list sorted by increasing id (acc holds the smaller ids, reversed).
+(def xa-air-m4b-gen-insert (ev xs acc)
+  (cond
+    ((null xs) (xa-rev-prepend acc (list ev)))
+    ((fx< (car ev) (car (car xs))) (xa-rev-prepend acc (cons ev xs)))
+    (t (xa-air-m4b-gen-insert ev (cdr xs) (cons (car xs) acc)))))
+
+;; Sort events by increasing id.
+(def xa-air-m4b-gen-sort (evs acc)
+  (if (null evs) acc (xa-air-m4b-gen-sort (cdr evs) (xa-air-m4b-gen-insert (car evs) acc nil))))
+
+;; Return a fresh module that compiles at -O2 (the x86-64 backend's -O2 GC-slot pass rewrites some frames).
+(def xa-air-m4b-gen-o2-mod () (xa-cmod-upd (xa-cmod-new) :o2 t))
+
+;; Compile one routine live into the fresh module `mod0` and capture its template row
+;; (name aligned end-id events bclos defs size segments data form), or a "name: reason" string when it stays live.
+;; The name is the routine-form name the runtime workers look records up by.
+(def xa-air-m4b-gen-row (form ctx mod0)
+  (let* ((res (xa-air-m4b-gen-live form ctx mod0))
+         (ir (car res))
+         (mod (nth 1 res))
+         (why (xa-air-m4b-gen-why-live ir mod)))
+    (if (not (null why))
+      (cat (str (xa-air-rt-routine-name form)) ": " why)
+      (let* ((sst (xa-stream-add-fn-ir ir 0 (xa-stream-new 0 nil)))
+             (segs (xa-air-m4b-gen-segs (reverse (nth 2 sst)) 0 nil nil))
+             (defs (reverse (xa-par-collect-str-defs ir (nth 1 sst) nil)))
+             (data (reverse (xa-cmod-xcmdata mod)))
+             (end-id (xa-cmod-xcmid mod))
+             (ev0 (xa-air-m4b-gen-intern-events (reverse (xa-cmod-xcmstrord mod)) (xa-cmod-xcmquos mod) nil))
+             (evs (xa-air-m4b-gen-label-events (xa-air-m4b-gen-defined defs data nil) end-id
+                    (xa-air-m4b-gen-claim ev0 (map)) ev0)))
+        (if (not (fx= (car segs) (car sst)))
+          (error "AIR M4b runtime template size does not match the assembler layout")
+          (list (xa-air-m4b-gen-label (xa-air-rt-routine-name form)) (xa-air-m4b-tmpl-align-p ir) end-id
+                (xa-air-m4b-gen-sort evs nil) (xa-air-rt-fn-bclo-list (nth 2 res) (at ctx 4)) defs (car sst)
+                (cdr segs) data form))))))
+
+;; Test whether two rows of one routine encode the same record (everything but the form).
+(def xa-air-m4b-gen-same-row-p (a b)
+  (equal (cdr (xa-air-m4b-gen-take a 9 nil)) (cdr (xa-air-m4b-gen-take b 9 nil))))
+
+;; Return the first n elements of a list.
+(def xa-air-m4b-gen-take (xs n acc)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (xa-air-m4b-gen-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Compile every raw runtime routine in module order at -O1 and -O2. Returns (rows . live-reasons), each row a pair
+;; (o1-row . o2-row-or-nil) with an -O2 row only when its emission differs; a repeated routine name would make the
+;; index ambiguous, so it aborts generation.
+(def xa-air-m4b-gen-rows (forms ctx seen rows lives)
+  (if (null forms)
+    (cons (reverse rows) (reverse lives))
+    (let ((nm (xa-air-rt-routine-name (car forms))))
+      (if (xa-sb-has-p nm seen)
+        (error (cat "Duplicate AIR M4b runtime routine: " (str nm)))
+        (let ((r1 (xa-air-m4b-gen-row (car forms) ctx (xa-cmod-new)))
+              (r2 (xa-air-m4b-gen-row (car forms) ctx (xa-air-m4b-gen-o2-mod))))
+          (cond
+            ((stringp r1) (xa-air-m4b-gen-rows (cdr forms) ctx (xa-sb-put nm t seen) rows (cons r1 lives)))
+            ((stringp r2) (xa-air-m4b-gen-rows (cdr forms) ctx (xa-sb-put nm t seen) rows (cons (cat r2 " at -O2") lives)))
+            (t
+             (xa-air-m4b-gen-rows (cdr forms) ctx (xa-sb-put nm t seen)
+               (cons (cons r1 (if (xa-air-m4b-gen-same-row-p r1 r2) nil r2)) rows) lives))))))))
+
+;; Count how often each byte piece occurs across all rows' segments.
+(def xa-air-m4b-gen-count-segs (segs counts)
+  (cond
+    ((null segs) counts)
+    ((stringp (car segs))
+     (let ((k (car segs)))
+       (xa-air-m4b-gen-count-segs (cdr segs) (xa-sb-put k (fx+ 1 (let ((c (xa-sb-get-val k counts))) (if (null c) 0 c))) counts))))
+    (t (xa-air-m4b-gen-count-segs (cdr segs) counts))))
+
+;; Count byte pieces over all rows (both tiers).
+(def xa-air-m4b-gen-count-rows (rows counts)
+  (if (null rows)
+    counts
+    (let* ((pr (car rows))
+           (c1 (xa-air-m4b-gen-count-segs (nth 7 (car pr)) counts)))
+      (xa-air-m4b-gen-count-rows (cdr rows) (if (null (cdr pr)) c1 (xa-air-m4b-gen-count-segs (nth 7 (cdr pr)) c1))))))
+
+;; Pool a piece when sharing it beats repeating it inline: each pooled use costs about six characters (#P, a separator
+;; and the split run), the pool entry its encoding plus a separator.
+(def xa-air-m4b-gen-pool-p (piece counts)
+  (let ((c (xa-sb-get-val piece counts))
+        (l (xa-air-m4b-gen-b64-len (len piece))))
+    (and (fx>= c 2) (fx> (fx* l (fx- c 1)) (fx+ (fx* 6 c) 1)))))
+
+;; Return (index . table) for key in an insertion-ordered table (map size rev-keys), adding it when missing.
+(def xa-air-m4b-gen-intern (key tbl)
+  (let ((hit (xa-sb-get-val key (car tbl))))
+    (if (null hit)
+      (let ((k (nth 1 tbl)))
+        (cons k (list (xa-sb-put key k (car tbl)) (fx+ k 1) (cons key (nth 2 tbl)))))
+      (cons hit tbl))))
+
+;; Return an empty insertion-ordered table.
+(def xa-air-m4b-gen-table () (list (map) 0 nil))
+
+;; Encode the code segments: runs of inline pieces, #P pool references and @LBL rel32 references.
+;; Returns (tokens-rev dict pool).
+(def xa-air-m4b-gen-code (segs counts rev-run dict pool acc)
+  (if (null segs)
+    (list (if (null rev-run) acc (cons (xa-air-m4b-gen-b64 (bytes-concat (reverse rev-run))) acc)) dict pool)
+    (let* ((x (car segs))
+           (acc1 (if (and (or (pairp x) (xa-air-m4b-gen-pool-p x counts)) (not (null rev-run)))
+                   (cons (xa-air-m4b-gen-b64 (bytes-concat (reverse rev-run))) acc)
+                   acc)))
+      (cond
+        ((pairp x)
+         (let ((d (xa-air-m4b-gen-intern (car x) dict)))
+           (xa-air-m4b-gen-code (cdr segs) counts nil (cdr d) pool (cons (cat "@" (xa-air-m4b-gen-idx (car d))) acc1))))
+        ((xa-air-m4b-gen-pool-p x counts)
+         (let ((p (xa-air-m4b-gen-intern x pool)))
+           (xa-air-m4b-gen-code (cdr segs) counts nil dict (cdr p) (cons (cat "#" (xa-air-m4b-gen-idx (car p))) acc1))))
+        (t (xa-air-m4b-gen-code (cdr segs) counts (cons x rev-run) dict pool acc1))))))
+
+;; Encode the events as $ID:STR, 'ID:F64 and &ID:PFX tokens. Returns (tokens-rev . dict).
+(def xa-air-m4b-gen-events (evs dict acc)
+  (if (null evs)
+    (cons acc dict)
+    (let* ((ev (car evs))
+           (id (str (car ev)))
+           (k (nth 1 ev)))
+      (cond
+        ((fx= k 36) (xa-air-m4b-gen-events (cdr evs) dict (cons (cat "$" id ":" (xa-air-m4b-gen-b64 (nth 2 ev))) acc)))
+        ((fx= k 39) (xa-air-m4b-gen-events (cdr evs) dict (cons (cat "'" id ":" (nth 2 ev)) acc)))
+        (t
+         (let ((d (xa-air-m4b-gen-intern (xa-air-m4b-gen-label (nth 2 ev)) dict)))
+           (xa-air-m4b-gen-events (cdr evs) (cdr d) (cons (cat "&" id ":" (xa-air-m4b-gen-idx (car d))) acc))))))))
+
+;; Encode the static data items as .A, .L, .R, .N, .S and .Z tokens. Returns (tokens-rev . dict).
+(def xa-air-m4b-gen-data (items dict acc)
+  (if (null items)
+    (cons acc dict)
+    (let* ((ins (car items))
+           (op (car ins)))
+      (cond
+        ((fx= op 50) (xa-air-m4b-gen-data (cdr items) dict (cons ".A" acc)))
+        ((or (fx= op 0) (fx= op 47))
+         (let ((d (xa-air-m4b-gen-intern (nth 1 ins) dict)))
+           (xa-air-m4b-gen-data (cdr items) (cdr d) (cons (cat (if (fx= op 0) ".L" ".R") (xa-air-m4b-gen-idx (car d))) acc))))
+        ((fx= op 46) (xa-air-m4b-gen-data (cdr items) dict (cons (cat ".N" (str (nth 1 ins))) acc)))
+        ((fx= op 48) (xa-air-m4b-gen-data (cdr items) dict (cons (cat ".S" (xa-air-m4b-gen-b64 (nth 1 ins))) acc)))
+        (t (xa-air-m4b-gen-data (cdr items) dict (cons (cat ".Z" (str (nth 1 ins))) acc)))))))
+
+;; Encode labels as prefixed dictionary references; defs carry their offset. Returns (tokens-rev . dict).
+(def xa-air-m4b-gen-lbls (items prefix defs-p dict acc)
+  (if (null items)
+    (cons acc dict)
+    (let* ((it (car items))
+           (d (xa-air-m4b-gen-intern (xa-air-m4b-gen-label (if defs-p (car it) it)) dict))
+           (tok (cat prefix (xa-air-m4b-gen-idx (car d)) (if defs-p (str (cdr it)) ""))))
+      (xa-air-m4b-gen-lbls (cdr items) prefix defs-p (cdr d) (cons tok acc)))))
+
+;; Encode one row as a record line. Returns (line dict pool).
+(def xa-air-m4b-gen-record (row counts dict pool)
+  (let* ((nm (xa-air-m4b-gen-intern (car row) dict))
+         (hdr (cat (if (nth 1 row) "A" "U") (str (nth 2 row))))
+         (ev (xa-air-m4b-gen-events (nth 3 row) (cdr nm) (list hdr (xa-air-m4b-gen-idx (car nm)))))
+         (bl (xa-air-m4b-gen-lbls (nth 4 row) "%" nil (cdr ev) (car ev)))
+         (df (xa-air-m4b-gen-lbls (nth 5 row) "!" t (cdr bl) (car bl)))
+         (dt (xa-air-m4b-gen-data (nth 8 row) (cdr df) (car df)))
+         (code (xa-air-m4b-gen-code (nth 7 row) counts nil (cdr dt) pool (car dt))))
+    (list (string-join (reverse (car code)) " ") (nth 1 code) (nth 2 code))))
+
+;; Encode all rows in order: the -O1 records, then the -O2 variants as lines starting with *. Returns (lines dict pool).
+(def xa-air-m4b-gen-records (rows o2-p counts dict pool acc)
+  (cond
+    ((and (null rows) o2-p) (list (reverse acc) dict pool))
+    ((null rows) (list acc dict pool))
+    (t
+     (let ((row (if o2-p (cdr (car rows)) (car (car rows)))))
+       (if (null row)
+         (xa-air-m4b-gen-records (cdr rows) o2-p counts dict pool acc)
+         (let ((r (xa-air-m4b-gen-record row counts dict pool)))
+           (xa-air-m4b-gen-records (cdr rows) o2-p counts (nth 1 r) (nth 2 r)
+             (cons (if o2-p (cat "*" (car r)) (car r)) acc))))))))
+
+;; Merge adjacent byte chunks of a forward chunk list into canonical (bytes | (label . pos)) items for comparison.
+(def xa-air-m4b-gen-canon (chunks rev-run acc)
+  (if (null chunks)
+    (reverse (if (null rev-run) acc (cons (xa-chunks-to-bytes (reverse rev-run)) acc)))
+    (let ((x (car chunks)))
+      (if (pairp x)
+        (xa-air-m4b-gen-canon (cdr chunks) nil (cons x (if (null rev-run) acc (cons (xa-chunks-to-bytes (reverse rev-run)) acc))))
+        (xa-air-m4b-gen-canon (cdr chunks) (cons x rev-run) acc)))))
+
+;; Render quotes with f64 values as text, so values that compare equal but print differently (0.0, -0.0) differ.
+(def xa-air-m4b-gen-quote-sig (qs acc)
+  (if (null qs)
+    (reverse acc)
+    (let ((q (car qs)))
+      (xa-air-m4b-gen-quote-sig (cdr qs)
+        (cons (cons (car q) (if (f64p (cdr q)) (f64->str (cdr q)) (format-sexp (cdr q)))) acc)))))
+
+;; Summarize the module state a routine's emission changes: the label-id counter, interned strings, quotes, static
+;; data, symbol and bignum interns and cold code.
+(def xa-air-m4b-gen-mod-sig (mod)
+  (list (xa-cmod-xcmid mod) (xa-cmod-xcmstrord mod) (xa-air-m4b-gen-quote-sig (xa-cmod-xcmquos mod) nil)
+        (xa-cmod-xcmdata mod) (xa-cmod-xcmsymord mod) (xa-cmod-xcmbigord mod) (xa-cmod-xcmcold mod)))
+
+;; Check that linking the record the linker picks for module `mod` reproduces a live compile of the routine into the
+;; same module: code bytes and relocations, size, definitions, builtin closures and every module-state change.
+(def xa-air-m4b-gen-same-p (row index ctx mod)
+  (let* ((live (xa-air-m4b-gen-live (nth 9 row) ctx mod))
+         (lsst (xa-stream-add-fn-ir (car live) 0 (xa-stream-new 0 nil)))
+         (start (xa-air-m4b-tmpl-find index (car row) mod))
+         (res (if (null start)
+                (error (cat "AIR M4b template record missing: " (car row)))
+                (xa-air-m4b-tmpl-link index start mod (xa-stream-new 0 nil) nil)))
+         (sst (nth 1 res)))
+    (and (equal (xa-air-m4b-gen-canon (reverse (nth 2 sst)) nil nil) (xa-air-m4b-gen-canon (reverse (nth 2 lsst)) nil nil))
+         (fx= (car sst) (car lsst))
+         (equal (nth 2 res) (xa-par-collect-str-defs (car live) (nth 1 lsst) nil))
+         (equal (nth 3 res) (xa-air-rt-fn-bclo-list (nth 2 live) (at ctx 4)))
+         (equal (xa-air-m4b-gen-mod-sig (car res)) (xa-air-m4b-gen-mod-sig (nth 1 live))))))
+
+;; Intern a row's event strings into a module (last first, so ids differ from the routine's own order).
+(def xa-air-m4b-gen-preintern (evs mod)
+  (cond
+    ((null evs) mod)
+    ((fx= (nth 1 (car evs)) 36) (xa-air-m4b-gen-preintern (cdr evs) (cdr (xa-cmod-intern-str (nth 2 (car evs)) mod))))
+    (t (xa-air-m4b-gen-preintern (cdr evs) mod))))
+
+;; Require one routine's records to reproduce the live compile into a fresh module, a module whose label ids start a
+;; million higher, and a module that already holds the record's strings (so every intern takes the hit path), each
+;; built from the tier's fresh module `mod0`.
+(def xa-air-m4b-gen-verify-tier (row index ctx mod0 tier)
+  (cond
+    ((not (xa-air-m4b-gen-same-p row index ctx mod0))
+     (error (cat "AIR M4b template record does not round-trip (" tier ", fresh module): " (car row))))
+    ((not (xa-air-m4b-gen-same-p row index ctx (xa-cmod-upd mod0 :id 1000001)))
+     (error (cat "AIR M4b template record does not round-trip (" tier ", label ids offset): " (car row))))
+    ((not (xa-air-m4b-gen-same-p row index ctx (xa-air-m4b-gen-preintern (reverse (nth 3 row)) mod0)))
+     (error (cat "AIR M4b template record does not round-trip (" tier ", strings pre-interned): " (car row))))
+    (t t)))
+
+;; Verify every routine's records at -O1 and -O2.
+(def xa-air-m4b-gen-verify (rows index ctx)
+  (if (null rows)
+    t
+    (let* ((pr (car rows))
+           (r2 (if (null (cdr pr)) (car pr) (cdr pr)))
+           (_o1 (xa-air-m4b-gen-verify-tier (car pr) index ctx (xa-cmod-new) "-O1"))
+           (_o2 (xa-air-m4b-gen-verify-tier r2 index ctx (xa-air-m4b-gen-o2-mod) "-O2")))
+      (xa-air-m4b-gen-verify (cdr rows) index ctx))))
+
+;; Count the routines whose -O2 emission has its own record.
+(def xa-air-m4b-gen-count-o2 (rows n)
+  (if (null rows) n (xa-air-m4b-gen-count-o2 (cdr rows) (if (null (cdr (car rows))) n (fx+ n 1)))))
+
+;; Render the live-path routines as comment lines of the generated region.
+(def xa-air-m4b-gen-live-lines (lives acc)
+  (if (null lives) acc (xa-air-m4b-gen-live-lines (cdr lives) (cons (cat ";; Compiled live: " (car lives) "\n") acc))))
+
+;; Build the generated region (BEGIN to END markers, inclusive) for the current compiler source.
+(def xa-air-m4b-gen-region ()
+  (let* ((raw (xa-air-rt-full-raw-and-lbl-map))
+         (ctx (vec (nth 2 raw) (nth 3 raw) (xa-be-x64-build-data-map-loop (car raw) (map)) (xa-air-ra-target-x64)
+                (xa-air-rt-bclo-table)))
+         (rl (xa-air-m4b-gen-rows (nth 1 raw) ctx (map) nil nil))
+         (rows (car rl))
+         (counts (xa-air-m4b-gen-count-rows rows (map)))
+         (enc1 (xa-air-m4b-gen-records rows nil counts (xa-air-m4b-gen-table) (xa-air-m4b-gen-table) nil))
+         (enc (xa-air-m4b-gen-records rows t counts (nth 1 enc1) (nth 2 enc1) (car enc1)))
+         (dict-line (string-join (reverse (nth 2 (nth 1 enc))) " "))
+         (pool-line (string-join (xa-air-m4b-gen-pool-lines (reverse (nth 2 (nth 2 enc))) nil) " "))
+         (text (bytes-concat (list dict-line "\n" pool-line "\n" (string-join (car enc) "\n") "\n")))
+         (_ok (xa-air-m4b-gen-verify rows (xa-air-m4b-tmpl-index text) ctx)))
+    (bytes-concat
+      (xa-append-fast
+        (list ";; BEGIN GENERATED AIR-M4B RUNTIME\n"
+              ";; Regenerate with make air-m4b-templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.\n"
+              (cat ";; Templates for " (str (xa-list-len rows)) " of " (str (fx+ (xa-list-len rows) (xa-list-len (cdr rl))))
+                   " portable runtime routines (" (str (xa-air-m4b-gen-count-o2 rows 0)) " with an -O2 variant).\n"))
+        (xa-append-fast (reverse (xa-air-m4b-gen-live-lines (cdr rl) nil))
+          (list ";; Returns the x86-64 template table for the portable runtime routines (format in the module header).\n"
+                "(def xa-air-m4b-tmpl-text ()\n"
+                "  \"" text "\")\n"
+                ";; END GENERATED AIR-M4B RUNTIME\n"))))))
+
+;; Encode the pool pieces in index order.
+(def xa-air-m4b-gen-pool-lines (pieces acc)
+  (if (null pieces) (reverse acc) (xa-air-m4b-gen-pool-lines (cdr pieces) (cons (xa-air-m4b-gen-b64 (car pieces)) acc))))
+
+;; Write the generated region for tests/run_air_m4b_gen_templates.aln and tests/run_air_m4b_selftest.aln.
+(def xa-air-m4b-gen-templates-to (out) !fs
+  (write-file out (xa-air-m4b-gen-region)))
+
+;; Return the committed table text from a parsed module source (the body of xa-air-m4b-tmpl-text), or nil.
+(def xa-air-m4b-gen-find-text (forms)
+  (cond
+    ((null forms) nil)
+    ((let ((f (car forms)))
+       (and (pairp f) (pairp (cdr f)) (equal (str (nth 1 f)) "xa-air-m4b-tmpl-text") (stringp (nth 3 f))))
+     (nth 3 (car forms)))
+    (t (xa-air-m4b-gen-find-text (cdr forms)))))
+
+;; Count the records whose routine is in `names`, their string binds, and the binds whose string `strs` already holds.
+;; Returns (linked hits binds).
+(def xa-air-m4b-gen-cover-loop (names keys records index strs linked hits binds)
+  (if (null keys)
+    (list linked hits binds)
+    (let ((k (car keys)))
+      (if (not (xa-sb-has-p k names))
+        (xa-air-m4b-gen-cover-loop names (cdr keys) records index strs linked hits binds)
+        (let* ((s (at index 0))
+               (start (xa-sb-get-val k records))
+               (end (string-find s "\n" start))
+               (h (xa-air-m4b-tmpl-tok-end s (fx+ start 3) end))
+               (n (xa-air-m4b-gen-count-hits (at index 4) s (fx+ h 1) end strs 0 0)))
+          (xa-air-m4b-gen-cover-loop names (cdr keys) records index strs (fx+ linked 1) (fx+ hits (car n))
+            (fx+ binds (cdr n))))))))
+
+;; Test whether the token at i is an event ($, ' or &).
+(def xa-air-m4b-gen-event-tok-p (s i end)
+  (and (fx< i end) (let ((c (char-code-at s i))) (or (fx= c 36) (fx= c 39) (fx= c 38)))))
+
+;; Count a record's $ID:STR binds and those whose string is a key of `strs`. Returns (hits . binds).
+(def xa-air-m4b-gen-count-hits (lut s i end strs hits binds)
+  (if (not (xa-air-m4b-gen-event-tok-p s i end))
+    (cons hits binds)
+    (let ((j (xa-air-m4b-tmpl-tok-end s i end)))
+      (if (not (fx= (char-code-at s i) 36))
+        (xa-air-m4b-gen-count-hits lut s (fx+ j 1) end strs hits binds)
+        (let* ((colon (string-find s ":" i))
+               (v (xa-air-m4b-tmpl-bytes lut s (fx+ colon 1) j)))
+          (xa-air-m4b-gen-count-hits lut s (fx+ j 1) end strs (if (xa-sb-has-p v strs) (fx+ hits 1) hits)
+            (fx+ binds 1)))))))
+
+;; Report template coverage of an air-m4b compile of program `prog` against the committed module `module`:
+;; (linked records jit fused hits binds routines) = records naming a runtime routine the compile emits, all records,
+;; whether the program pulls in the full JIT runtime, whether it takes the fused >= 64-function path, how many string
+;; binds of the linked records hit a string the fused path pre-interned from the program, how many binds they have in
+;; all, and how many runtime routines the compile emits (linked or live).
+(def xa-air-m4b-gen-coverage (prog module) (!io !fs-ro !jit !try)
+  (let* ((forms (parse-lisp (read-file prog)))
+         (text (xa-air-m4b-gen-find-text (parse-lisp (read-file module))))
+         (index (xa-air-m4b-tmpl-index (if (null text) (error "xa-air-m4b-tmpl-text not found") text)))
+         (cmod0 (xa-air-prep-cmod-opts forms "all" t nil t nil nil nil t))
+         (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
+         (fused (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 64)))
+         (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
+         (s1 (xa-air-m4b-stage1-user forms "all" t t nil))
+         (lmod (nth 4 s1))
+         (jit (nth 5 s1))
+         (u-refs (if (or jit (null lmod)) nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
+         (raw (xa-air-m4b-select-rt-raw u-refs (nth 2 s1) jit (nth 6 s1) nil (xa-air-rt-bclo-table)))
+         (names (xa-air-rt-rform-names-map (nth 1 raw) (map)))
+         (records (at index 3))
+         (cov (xa-air-m4b-gen-cover-loop names (map-keys records) records index
+                (if fused (xa-cmod-xcmstrs cmodp) (map)) 0 0 0)))
+    (list (car cov) (len (map-keys records)) jit fused (nth 1 cov) (nth 2 cov) (len (map-keys names)))))
+
+;; Collect the distinct strings interned by the committed table's records (for colliding-string test programs).
+(def xa-air-m4b-gen-strings (module) !fs-ro
+  (let* ((text (xa-air-m4b-gen-find-text (parse-lisp (read-file module))))
+         (index (xa-air-m4b-tmpl-index (if (null text) (error "xa-air-m4b-tmpl-text not found") text)))
+         (records (at index 3)))
+    (map-keys (xa-air-m4b-gen-strings-loop (map-keys records) records index (map)))))
+
+;; Accumulate the strings of every record into a set.
+(def xa-air-m4b-gen-strings-loop (keys records index acc)
+  (if (null keys)
+    acc
+    (let* ((s (at index 0))
+           (start (xa-sb-get-val (car keys) records))
+           (end (string-find s "\n" start))
+           (h (xa-air-m4b-tmpl-tok-end s (fx+ start 3) end)))
+      (xa-air-m4b-gen-strings-loop (cdr keys) records index (xa-air-m4b-gen-strs-set (at index 4) s (fx+ h 1) end acc)))))
+
+;; Add a record's $ID:STR strings to a set.
+(def xa-air-m4b-gen-strs-set (lut s i end acc)
+  (if (not (xa-air-m4b-gen-event-tok-p s i end))
+    acc
+    (let ((j (xa-air-m4b-tmpl-tok-end s i end)))
+      (if (not (fx= (char-code-at s i) 36))
+        (xa-air-m4b-gen-strs-set lut s (fx+ j 1) end acc)
+        (let ((colon (string-find s ":" i)))
+          (xa-air-m4b-gen-strs-set lut s (fx+ j 1) end (xa-sb-put (xa-air-m4b-tmpl-bytes lut s (fx+ colon 1) j) t acc)))))))

@@ -773,9 +773,9 @@ def xat_first_err(errs):
     else:
         return head(errs)
 
-# Return the canonical 22-module concatenation order for assembling `src/xa_compiler_all.aln`.
+# Return the canonical 23-module concatenation order for assembling `src/xa_compiler_all.aln`.
 def xat_compiler_modules():
-    return ["xa_ir_asm", "xa_rt_gc_io", "xa_rt_num", "xa_rt_prims", "xa_rt_actors", "xa_stdlib", "xa_stdlib_embed", "xa_air", "xa_air_lower", "xa_air_rt", "xa_air_rt_w1_num", "xa_air_rt_w1_data", "xa_air_rt_w1_sys", "xa_air_rt_w2_sb", "xa_air_rt_w2_par", "xa_air_opt", "xa_air_ra", "xa_be_x64", "xa_be_a64", "xa_comp_analysis", "xa_comp_expr", "xa_comp_mod"]
+    return ["xa_ir_asm", "xa_rt_gc_io", "xa_rt_num", "xa_rt_prims", "xa_rt_actors", "xa_stdlib", "xa_stdlib_embed", "xa_air", "xa_air_lower", "xa_air_rt", "xa_air_rt_w1_num", "xa_air_rt_w1_data", "xa_air_rt_w1_sys", "xa_air_rt_w2_sb", "xa_air_rt_w2_par", "xa_air_rt_x64_tmpl", "xa_air_opt", "xa_air_ra", "xa_be_x64", "xa_be_a64", "xa_comp_analysis", "xa_comp_expr", "xa_comp_mod"]
 
 # Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`.
 # !caps: !fs-ro
@@ -1706,7 +1706,7 @@ def xat_phase0_wave12_selfcheck():
     else:
         return None
 
-# Phase 0: verify 22-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+# Phase 0: verify 23-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -1717,7 +1717,7 @@ def xat_run_phase0(cfg):
     assembled = xat_read_mods_loop(dir, xat_compiler_modules(), None)
     existing = (read_file(all_path) if al_truthy(xat_stat_exists(all_path)) else "")
     if ((not al_equal(existing, "")) and (not al_equal(assembled, existing))):
-        return ("Phase 0: 22-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
+        return ("Phase 0: 23-module concat != xa_compiler_all.aln (" + str(al_len(assembled)) + " vs " + str(al_len(existing)) + ")")
     else:
         raw_forms = xa_std_parse_lisp(assembled)
         has_mac = xat_forms_has_defmacro(raw_forms)
@@ -1767,7 +1767,7 @@ def xat_run_phase0(cfg):
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
-                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "22-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
+                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "23-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln files)"))
                         return None
 
 # Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).

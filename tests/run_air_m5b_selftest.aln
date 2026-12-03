@@ -6,7 +6,7 @@
 ;;;   4. Structural AArch64 seccomp-BPF check (AUDIT_ARCH_AARCH64=0xC00000B7 + asm-generic allowlist)
 ;;;   5. Audit regressions & portable CLI compiler flags on both x86-64 air-m4b and aarch64-linux
 ;;;   6. examples/remote_jit_tcp.aln + 12 core tests/regress/*.aln AArch64 compilation checks
-;;;   7. Optional FULL_A64_COMPILER=1 full 22-module self-hosted AArch64 compiler & W^X JIT checks
+;;;   7. Optional FULL_A64_COMPILER=1 full 23-module self-hosted AArch64 compiler & W^X JIT checks
 ;;; Usage: tests/run_air_m5b_selftest.aln [work-dir]
 
 (import exp.str :as s)
@@ -372,7 +372,7 @@
       "")
     "\n"))
 
-;; Return source code for Section 7's full 22-module AArch64 self-hosted JIT driver fixture.
+;; Return source code for Section 7's full 23-module AArch64 self-hosted JIT driver fixture.
 (def fixture-full-jit-drv ()
   (string-join
     (list
@@ -393,7 +393,7 @@
       "")
     "\n"))
 
-;; Return the canonical ordered list of all 22 compiler modules for Section 7 linking.
+;; Return the canonical ordered list of all 23 compiler modules for Section 7 linking.
 (def compiler-module-paths ()
   (list
     "src/xa_ir_asm.aln"
@@ -411,6 +411,7 @@
     "src/xa_air_rt_w1_sys.aln"
     "src/xa_air_rt_w2_sb.aln"
     "src/xa_air_rt_w2_par.aln"
+    "src/xa_air_rt_x64_tmpl.aln"
     "src/xa_air_opt.aln"
     "src/xa_air_ra.aln"
     "src/xa_be_x64.aln"
@@ -798,7 +799,7 @@
 ;; Section 7: Optional FULL_A64_COMPILER=1 Self-Hosted Verification (+1 / SKIP)
 ;; ---------------------------------------------------------------------------
 
-;; Run optional Section 7 full 22-module AArch64 self-hosted compiler and W^X JIT suite.
+;; Run optional Section 7 full 23-module AArch64 self-hosted compiler and W^X JIT suite.
 (def run-section-7 (cfg w h-elf pass-cnt) (!io !fs !exec)
   (let ((comp (at cfg 0))
         (link (at cfg 2))
@@ -822,31 +823,31 @@
          (write-file drv (fixture-full-jit-drv))
          (write-file manifest (cat (string-join (append (compiler-module-paths) (list drv)) "\n") "\n"))
          (write-file jhello "(def greet (n) (+ n 1000)) (print (list \"live-a64-jit-aln\" (greet 337)))\n")
-         (let-ok ((_lk (run-ok "link 22-module AArch64 compiler"
+         (let-ok ((_lk (run-ok "link 23-module AArch64 compiler"
                                (list link "--compiler" comp "--target" "aarch64-linux"
                                      "--cache-dir" cache "--manifest" manifest "--out-elf" comp-a64)))
-                  (full-jit (run-out "run full 22-mod AArch64 W^X JIT"
+                  (full-jit (run-out "run full 23-mod AArch64 W^X JIT"
                                      (list qemu comp-a64 "--call" "run-full-a64-jit")))
-                  (_e1 (assert-eq "full 22-mod AArch64 W^X JIT" full-jit
+                  (_e1 (assert-eq "full 23-mod AArch64 W^X JIT" full-jit
                                   "(52 42 #(ok 81) err t err t err t ok 144 t)"))
-                  (jhello-out (run-out "run full 22-mod AArch64 --jit-aln"
+                  (jhello-out (run-out "run full 23-mod AArch64 --jit-aln"
                                        (list qemu comp-a64 "--jit-aln" jhello)))
-                  (_e2 (assert-eq "full 22-mod AArch64 --jit-aln" jhello-out "(\"live-a64-jit-aln\" 1337)"))
-                  (a64-a2 (run-out "run full 22-mod AArch64 JIT Audit 2 GC64K"
+                  (_e2 (assert-eq "full 23-mod AArch64 --jit-aln" jhello-out "(\"live-a64-jit-aln\" 1337)"))
+                  (a64-a2 (run-out "run full 23-mod AArch64 JIT Audit 2 GC64K"
                                    (list qemu comp-a64 "--gc-size" "65536" "--jit-aln" a2-src "--call" "run-jit-audit2")))
-                  (_e3 (assert-eq "full 22-mod AArch64 JIT Audit 2 #3/#4b GC64K" a64-a2 a2-exp))
-                  (a64-r4 (run-out "run full 22-mod AArch64 R4 JIT"
+                  (_e3 (assert-eq "full 23-mod AArch64 JIT Audit 2 #3/#4b GC64K" a64-a2 a2-exp))
+                  (a64-r4 (run-out "run full 23-mod AArch64 R4 JIT"
                                    (list qemu comp-a64 "--jit-aln" r4-src "--call" "run-r4-jit-mv")))
-                  (_e4 (assert-eq "full 22-mod AArch64 R4 JIT with-arena MV/'dyn" a64-r4 r4-exp))
-                  (a64-r4-64k (run-out "run full 22-mod AArch64 R4 JIT GC64K"
+                  (_e4 (assert-eq "full 23-mod AArch64 R4 JIT with-arena MV/'dyn" a64-r4 r4-exp))
+                  (a64-r4-64k (run-out "run full 23-mod AArch64 R4 JIT GC64K"
                                        (list qemu comp-a64 "--gc-size" "65536" "--jit-aln" r4-src "--call" "run-r4-jit-mv")))
-                  (_e5 (assert-eq "full 22-mod AArch64 R4 JIT with-arena MV/'dyn GC64K" a64-r4-64k r4-exp))
-                  (a64-r5 (run-out "run full 22-mod AArch64 R5 JIT"
+                  (_e5 (assert-eq "full 23-mod AArch64 R4 JIT with-arena MV/'dyn GC64K" a64-r4-64k r4-exp))
+                  (a64-r5 (run-out "run full 23-mod AArch64 R5 JIT"
                                    (list qemu comp-a64 "--jit-aln" r5-src "--call" "run-r5-jit-sb")))
-                  (_e6 (assert-eq "full 22-mod AArch64 R5 JIT DAG/arena/stats" a64-r5 r5-exp))
-                  (a64-r5-64k (run-out "run full 22-mod AArch64 R5 JIT GC64K"
+                  (_e6 (assert-eq "full 23-mod AArch64 R5 JIT DAG/arena/stats" a64-r5 r5-exp))
+                  (a64-r5-64k (run-out "run full 23-mod AArch64 R5 JIT GC64K"
                                        (list qemu comp-a64 "--gc-size" "65536" "--jit-aln" r5-src "--call" "run-r5-jit-sb")))
-                  (_e7 (assert-eq "full 22-mod AArch64 R5 JIT DAG/arena/stats GC64K" a64-r5-64k r5-exp))
+                  (_e7 (assert-eq "full 23-mod AArch64 R5 JIT DAG/arena/stats GC64K" a64-r5-64k r5-exp))
                   (_sc (run-ok "self-hosted AArch64->AArch64 compile hello_pure"
                                (list qemu comp-a64 "--call" "xa-compile-air-a64-to-elf-packed"
                                      "--aln-file-arg" "examples/hello_pure.aln" "--out-elf" self-hello)))

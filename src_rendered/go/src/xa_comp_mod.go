@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 862 fns, 0 structs | 133 effectful]
+// [Alien pure view (go) | 864 fns, 0 structs | 133 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -11930,25 +11930,41 @@ func xaAirParCompileFns(funcs any, modData any, fnLblMap any, dataMap any, cmod 
 	}
 }
 
-// Worker inner loop lowering each raw runtime routine just before compiling it (so only one routine's AIR is live),
-// recording its builtin-closure labels when `bclo-tbl` is set; codegen matches `xa-air-par-compile-chunk-loop`.
-func xaAirParRtLowerCompileLoop(rforms any, targetS any, sigs any, bcloTbl any, fnLblMap any, dataMap any, mod any, sst any, sdefs any, target any, bacc any) any {
+// Compile one native runtime routine on the live path, retaining any module data it emits.
+func xaAirParRtCompileOne(form any, targetS any, sigs any, fnLblMap any, dataMap any, mod any, target any) any {
+	afn := xaAirRtLowerRoutineSigs(form, targetS, sigs)
+	res := xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, mod, nil, (!(xaCmodSandboxP(mod) == nil)), target)
+	if alTruthy(xaAirErrP(res)) {
+		panic(alTail(res))
+	} else {
+		payload := alTail(res)
+		newMod := nth(1, payload)
+		ir := alHead(payload)
+		opt := func() any { if alTruthy(xaCmodSandboxP(newMod)) { return xaPeepholeForMod(ir, newMod) }; return xaPeepholeO2(ir) }()
+		return []any{opt, xaParResetCode(newMod), afn}
+	}
+}
+
+// Emit one runtime chunk in the original round-robin order, linking the preassembled template of each routine that
+// has one (index from `xa-air-m4b-tmpl-index`). Both paths start routines with alignment directives on a 16-byte
+// boundary, so a single template layout reproduces the live bytes at any chunk position.
+func xaAirParRtLowerCompileLoop(rforms any, targetS any, sigs any, bcloTbl any, fnLblMap any, dataMap any, mod any, sst any, sdefs any, target any, bacc any, tmpl any) any {
 	if (rforms == nil) {
 		return []any{mod, sst, sdefs, reverse(bacc)}
 	} else {
-		afn := xaAirRtLowerRoutineSigs(alHead(rforms), targetS, sigs)
-		nbacc := func() any { if (bcloTbl == nil) { return bacc }; return alCons(xaAirRtFnBcloList(afn, bcloTbl), bacc) }()
-		res := xaBeX64CompileFnWithTgt(afn, fnLblMap, dataMap, mod, nil, (!(xaCmodSandboxP(mod) == nil)), target)
-		if alTruthy(xaAirErrP(res)) {
-			panic(alTail(res))
-		} else {
-			payload := alTail(res)
-			irList := nth(0, payload)
-			newMod := nth(1, payload)
-			opt := func() any { if alTruthy(xaCmodSandboxP(newMod)) { return xaPeepholeForMod(irList, newMod) }; return xaPeepholeO2(irList) }()
-			nsst := xaStreamAddFnIr(opt, 0, sst)
+		form := alHead(rforms)
+		start := xaAirM4bTmplFind(tmpl, xaAirRtRoutineName(form), mod)
+		if (start == nil) {
+			res := xaAirParRtCompileOne(form, targetS, sigs, fnLblMap, dataMap, mod, target)
+			opt := alHead(res)
+			sst1 := func() any { if alTruthy(xaAirM4bTmplAlignP(opt)) { return xaAirM4bTmplAlign(sst) }; return sst }()
+			nsst := xaStreamAddFnIr(opt, 0, sst1)
 			nsdefs := xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
-			return xaAirParRtLowerCompileLoop(alTail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, xaParResetCode(newMod), nsst, nsdefs, target, nbacc)
+			nbacc := func() any { if (bcloTbl == nil) { return bacc }; return alCons(xaAirRtFnBcloList(nth(2, res), bcloTbl), bacc) }()
+			return xaAirParRtLowerCompileLoop(alTail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, nth(1, res), nsst, nsdefs, target, nbacc, tmpl)
+		} else {
+			res := xaAirM4bTmplLink(tmpl, start, mod, sst, sdefs)
+			return xaAirParRtLowerCompileLoop(alTail(rforms), targetS, sigs, bcloTbl, fnLblMap, dataMap, alHead(res), nth(1, res), nth(2, res), target, func() any { if (bcloTbl == nil) { return bacc }; return alCons(nth(3, res), bacc) }(), tmpl)
 		}
 	}
 }
@@ -11965,7 +11981,7 @@ func xaAirParRtLowerCompileChunk(task any) any {
 	opts := nth(6, task)
 	m0 := xaCmodUpd(mod1b, _code, nil, _cold, nil, _id, baseId, _lams, nil, _symord, nil, _strord, nil, _bigord, nil, _quos, nil, _data, nil)
 	target := xaAirRaTargetX64()
-	res := xaAirParRtLowerCompileLoop(chunkRforms, alHead(opts), sigs, alTail(opts), fnLblMap, dataMap, m0, xaStreamNew(0, nil), nil, target, nil)
+	res := xaAirParRtLowerCompileLoop(chunkRforms, nth(0, opts), sigs, nth(1, opts), fnLblMap, dataMap, m0, xaStreamNew(0, nil), nil, target, nil, nth(2, opts))
 	mf := nth(0, res)
 	csst := nth(1, res)
 	cpos0 := alHead(csst)
@@ -12004,7 +12020,8 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 		cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
 		nworkers := 8
 		id0 := xaCmodXcmid(cmodp)
-		tasks := xaAirSplitChunksRr(rforms, nworkers, id0, 10000000, cmodw, fnLblMap, dataMap, sigs, alCons(targetS, bcloTbl))
+		tmpl := xaAirM4bTmplIndex(xaAirM4bTmplText())
+		tasks := xaAirSplitChunksRr(rforms, nworkers, id0, 10000000, cmodw, fnLblMap, dataMap, sigs, []any{targetS, bcloTbl, tmpl})
 		resVec := pmapVec(xaAirParRtLowerCompileChunk, tasks)
 		pos0 := alHead(sst0)
 		pad0 := xaAlign16Pad(pos0)
@@ -13274,17 +13291,14 @@ func xaAirM4bUnpackFusedLoop(rawVec any, idx any, n any, chunksRev any, jitP any
 	}
 }
 
-// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
-// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
-// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
-func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, jitNoteP any) any {
-	bcloTbl := xaAirRtBcloTable()
-	er0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil) }()
-	extraRoots := func() any { if ((!alTruthy(usesJitP)) && alTruthy(hasQuosP)) { return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))) }; return er0 }()
-	raw := func() any {
+// Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
+// runtime when the program can JIT, else the routines its references reach plus element 4, the kept-name set.
+func xaAirM4bSelectRtRaw(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, bcloTbl any) any {
 	if alTruthy(usesJitP) {
 		return xaAirRtFullRawAndLblMap()
 	} else {
+		er0 := xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil)
+		extraRoots := func() any { if alTruthy(hasQuosP) { return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_b_f64", alCons("rt_cstr_to_num", er0)))) }; return er0 }()
 		r1 := xaAirRtShakenRawFromRefs("x86-64", uRefs, extraRoots)
 		nm1 := xaAirRtRformNamesMap(nth(1, r1), map[any]any{})
 		if (alTruthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", nm1)) && (!(alTruthy(xaSbHasP("rt_sandbox_worker_main", nm1))))) {
@@ -13294,7 +13308,14 @@ func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any
 			return xaAppendFast(r1, []any{nm1})
 		}
 	}
-}()
+}
+
+// M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+// stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+// collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+func xaAirM4bStage2RtFromRefs(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, jitNoteP any) any {
+	bcloTbl := xaAirRtBcloTable()
+	raw := xaAirM4bSelectRtRaw(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl)
 	rtData := nth(0, raw)
 	rtRforms := nth(1, raw)
 	rtFnLblMap := nth(3, raw)
