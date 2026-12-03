@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 464 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 466 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3846,6 +3846,34 @@ func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any) any {
 	}
 }
 
+// Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
+func xaPeepOpModifiesRegP(ins any, reg any) any {
+	op := alHead(ins)
+	if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9) || (op == 18) || (op == 19) || (op == 21) || (op == 50) || (op == 60) || (op == 62) || (op == 63)) {
+		return true
+	} else if ((op == 1) || (op == 2) || (op == 4) || (op == 14) || (op == 16) || (op == 38) || (op == 40) || (op == 42) || (op == 44) || (op == 70) || (op == 80) || (op == 94) || (op == 11) || (op == 12) || (op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 31) || (op == 32) || (op == 33) || (op == 34) || (op == 35) || (op == 36)) {
+		return (nth(1, ins) == reg)
+	} else {
+		return nil
+	}
+}
+
+// Process mov-rr against immediate previous instruction in O2 peephole pass.
+func xaPeepO2EmitMov(prev any, ins any, acc any) any {
+	op1 := alHead(prev)
+	if (op1 == 1) {
+		return xaPeepO2FoldMovmov(prev, ins, acc)
+	} else if (op1 == 14) {
+		return xaPeepO2FoldLea(prev, ins, 1, acc)
+	} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+		return xaPeepO2Emit(ins, alTail(acc))
+	} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+		return xaPeepO2Emit(ins, alTail(acc))
+	} else {
+		return alCons(ins, acc)
+	}
+}
+
 // Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
 func xaPeepO2Emit(ins any, acc any) any {
 	if (acc == nil) {
@@ -3859,16 +3887,21 @@ func xaPeepO2Emit(ins any, acc any) any {
 		case 0:
 			return xaPeepO2EmitLbl(ins, acc)
 		case 1:
-			if (op1 == 1) {
-				return xaPeepO2FoldMovmov(prev, ins, acc)
-			} else if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 1, acc)
-			} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-				return xaPeepO2Emit(ins, alTail(acc))
-			} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+			if (nth(1, ins) == nth(2, ins)) {
+				return acc
+			} else if ((!(alTail(acc) == nil)) && (alHead(alHead(alTail(acc))) == 1)) {
+				prev2 := alHead(alTail(acc))
+				ra := nth(1, prev2)
+				rb := nth(2, prev2)
+				i1 := nth(1, ins)
+				i2 := nth(2, ins)
+				if ((((i1 == rb) && (i2 == ra)) || ((i1 == ra) && (i2 == rb))) && (xaPeepOpModifiesRegP(prev, ra) == nil) && (xaPeepOpModifiesRegP(prev, rb) == nil)) {
+					return acc
+				} else {
+					return xaPeepO2EmitMov(prev, ins, acc)
+				}
 			} else {
-				return alCons(ins, acc)
+				return xaPeepO2EmitMov(prev, ins, acc)
 			}
 		case 2:
 			if (op1 == 1) {
@@ -3910,6 +3943,36 @@ func xaPeepO2Emit(ins any, acc any) any {
 			} else {
 				return alCons(ins, acc)
 			}
+		case 11:
+			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else if ((op1 == 11) && (nth(1, prev) == nth(1, ins))) {
+				sum := (nth(2, prev) + nth(2, ins))
+				if alEqual(sum, 0) {
+					return alTail(acc)
+				} else if alTruthy(xaI32Fits(sum)) {
+					return xaPeepO2Emit([]any{11, nth(1, ins), sum}, alTail(acc))
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
+		case 12:
+			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else if ((op1 == 12) && (nth(1, prev) == nth(1, ins))) {
+				sum := (nth(2, prev) + nth(2, ins))
+				if alEqual(sum, 0) {
+					return alTail(acc)
+				} else if alTruthy(xaI32Fits(sum)) {
+					return xaPeepO2Emit([]any{12, nth(1, ins), sum}, alTail(acc))
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
 		case 14:
 			if (op1 == 1) {
 				if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
@@ -3931,6 +3994,45 @@ func xaPeepO2Emit(ins any, acc any) any {
 		case 19:
 			if (op1 == 18) {
 				return xaPeepO2FoldPp(nth(1, prev), nth(1, ins), alTail(acc))
+			} else {
+				return alCons(ins, acc)
+			}
+		case 31:
+			if ((op1 == 31) && (nth(1, prev) == nth(1, ins))) {
+				k := (nth(2, prev) & nth(2, ins))
+				return xaPeepO2Emit([]any{31, nth(1, ins), k}, alTail(acc))
+			} else {
+				return alCons(ins, acc)
+			}
+		case 34:
+			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else if ((op1 == 34) && (nth(1, prev) == nth(1, ins))) {
+				sum := (nth(2, prev) + nth(2, ins))
+				if (sum < 64) {
+					return xaPeepO2Emit([]any{34, nth(1, ins), sum}, alTail(acc))
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
+		case 36:
+			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else if ((op1 == 36) && (nth(1, prev) == nth(1, ins))) {
+				sum := (nth(2, prev) + nth(2, ins))
+				if (sum < 64) {
+					return xaPeepO2Emit([]any{36, nth(1, ins), sum}, alTail(acc))
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
+		case 32, 33, 35:
+			if alEqual(nth(2, ins), 0) {
+				return acc
 			} else {
 				return alCons(ins, acc)
 			}

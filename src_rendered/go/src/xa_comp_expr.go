@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 779 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 782 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -569,10 +569,34 @@ func xaEmitAtomInto(expr any, reg any, ctx any, mod any) any {
 	}
 }
 
-// Evaluate a two-argument expression pair into rdi (7) and rsi (6), spilling the first only when the second is non-atomic.
+// Test whether an atomic expression is pure and immutable across subexpression evaluation.
+func xaCgAtomPureP(expr any, ctx any) any {
+	if (expr == nil) {
+		return true
+	} else if numberp(expr) {
+		return true
+	} else if stringp(expr) {
+		return true
+	} else if symbolp(expr) {
+		return (xaAvlGet(alStr(expr), xaFnctxXfcmut(ctx)) == nil)
+	} else if (pairp(expr) && symbolp(alHead(expr)) && alEqual(alStr(alHead(expr)), "quote")) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Evaluate a two-argument expression pair into rdi (7) and rsi (6), spilling the first only when both operands are non-atomic.
 func xaCgPairArgs(e1 any, e2 any, ctx any, mod any) any {
 	if alTruthy(xaAtomInP(e2, ctx)) {
 		return xaCgPairArgsAtom(e1, e2, ctx, mod)
+	} else if (alTruthy(xaAtomInP(e1, ctx)) && alTruthy(xaCgAtomPureP(e1, ctx))) {
+		saved := xaFnctxXfcslot(ctx)
+		r2 := xaCgExpr(e2, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r2)
+		__th_1 := xaEmit(alTail(r2), movRr(6, 0))
+		__th_2 := xaEmitAtomInto(e1, 7, ctx1, __th_1)
+		return alCons(ctx1, __th_2)
 	} else {
 		saved := xaFnctxXfcslot(ctx)
 		sp := xaCtxAllocSlot(ctx)
@@ -584,6 +608,42 @@ func xaCgPairArgs(e1 any, e2 any, ctx any, mod any) any {
 		r2 := xaCgExpr(e2, nil, ctx2, m1)
 		ctx3 := xaCtxRestoreCar(saved, r2)
 		return alCons(ctx3, xaEmit(xaEmit(alTail(r2), movRr(6, 0)), movRm(7, 5, xaSlotOff(s0))))
+	}
+}
+
+// Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
+func xaCgPairArgsAlu(e1 any, e2 any, ctx any, mod any) any {
+	if alTruthy(xaAtomInP(e2, ctx)) {
+		if alTruthy(xaAtomP(e1)) {
+			__th_1 := mod
+			__th_2 := xaEmitAtomInto(e1, 0, ctx, __th_1)
+			__th_3 := xaEmitAtomInto(e2, 6, ctx, __th_2)
+			return alCons(ctx, __th_3)
+		} else {
+			saved := xaFnctxXfcslot(ctx)
+			r1 := xaCgExpr(e1, nil, ctx, mod)
+			ctx1 := xaCtxRestoreCar(saved, r1)
+			m1 := xaEmitAtomInto(e2, 6, ctx1, alTail(r1))
+			return alCons(ctx1, m1)
+		}
+	} else if (alTruthy(xaAtomInP(e1, ctx)) && alTruthy(xaCgAtomPureP(e1, ctx))) {
+		saved := xaFnctxXfcslot(ctx)
+		r2 := xaCgExpr(e2, nil, ctx, mod)
+		ctx1 := xaCtxRestoreCar(saved, r2)
+		__th_1 := xaEmit(alTail(r2), movRr(6, 0))
+		__th_2 := xaEmitAtomInto(e1, 0, ctx1, __th_1)
+		return alCons(ctx1, __th_2)
+	} else {
+		saved := xaFnctxXfcslot(ctx)
+		sp := xaCtxAllocSlot(ctx)
+		s0 := alHead(sp)
+		ctx1 := alTail(sp)
+		r1 := xaCgExpr(e1, nil, ctx1, mod)
+		ctx2 := xaCtxRestoreCar(xaFnctxXfcslot(ctx1), r1)
+		m1 := xaEmit(alTail(r1), movMr(5, xaSlotOff(s0), 0))
+		r2 := xaCgExpr(e2, nil, ctx2, m1)
+		ctx3 := xaCtxRestoreCar(saved, r2)
+		return alCons(ctx3, xaEmit(xaEmit(alTail(r2), movRr(6, 0)), movRm(0, 5, xaSlotOff(s0))))
 	}
 }
 
@@ -7125,6 +7185,10 @@ func xaCgBuiltinChecked(hname any, binfo any, args any, argc any, intail any, ct
 		return xaCgInlineSlicerefOver(args, intail, ctx, mod)
 	} else if (alEqual(argc, 2) && alEqual(hname, "char-code-at")) {
 		return xaCgInlineCcaOver(args, intail, ctx, mod)
+	} else if (alEqual(argc, 3) && alEqual(hname, "string-eq-at")) {
+		return xaCgFixed3("rt_b_string_eq_at", args, intail, ctx, mod)
+	} else if (alEqual(argc, 2) && alEqual(hname, "slice-eq")) {
+		return xaCgFixed2("rt_b_slice_eq", args, intail, ctx, mod)
 	} else if (alEqual(hname, "fx+") && alEqual(argc, 2)) {
 		return xaCgInlineFxaddsub(23, 11, alHead(args), nth(1, args), intail, ctx, mod)
 	} else if (alEqual(hname, "fx-") && alEqual(argc, 1)) {
@@ -10602,14 +10666,19 @@ func xaCgInlineTag5len(sub any, slowlbl any, arg any, intail any, ctx any, mod a
 
 // Emit an inline tag-5 length load from a caller-specified payload offset (e.g., `+19` for `slice-len`) with cold fallback.
 func xaCgInlineTag5lenOff(sub any, off any, slowlbl any, arg any, intail any, ctx any, mod any) any {
+	isslice := (alEqual(sub, 200) && alEqual(xaExprType(arg, ctx, mod), "slice"))
 	saved := xaFnctxXfcslot(ctx)
 	r1 := xaCgExpr(arg, nil, ctx, mod)
 	ctx1 := xaCtxRestoreCar(saved, r1)
-	lp1 := xaCmodLabel(".Ls", alTail(r1))
-	lslow := alHead(lp1)
-	lp2 := xaCmodLabel(".Ld", alTail(lp1))
-	ldone := alHead(lp2)
-	return alCons(ctx1, xaEmit(xaEmit(alTail(lp2), leaRm(1, 0, -5)), testRi(1, 7), jcc("ne", lslow), movRm(1, 0, -5), andRi(1, 248), cmpRi(1, sub), jcc("ne", lslow), movRm(0, 0, off), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+	if alTruthy(isslice) {
+		return alCons(ctx1, xaEmit(xaEmit(alTail(r1), movRm(0, 0, off)), shlRi(0, 3), xaFinishTail(intail, ctx1)))
+	} else {
+		lp1 := xaCmodLabel(".Ls", alTail(r1))
+		lslow := alHead(lp1)
+		lp2 := xaCmodLabel(".Ld", alTail(lp1))
+		ldone := alHead(lp2)
+		return alCons(ctx1, xaEmit(xaEmit(alTail(lp2), leaRm(1, 0, -5)), testRi(1, 7), jcc("ne", lslow), movRm(1, 0, -5), andRi(1, 248), cmpRi(1, sub), jcc("ne", lslow), movRm(0, 0, off), shlRi(0, 3), label(ldone), xaCmodEmitCold([]any{0, lslow}), xaCmodEmitCold([]any{1, 7, 0}), xaCmodEmitCold([]any{9, slowlbl}), xaCmodEmitCold([]any{7, ldone}), xaFinishTail(intail, ctx1)))
+	}
 }
 
 // Emit a fixnum tag check on index register `rsi` unless statically proven a fixnum.
@@ -10886,6 +10955,19 @@ func xaCgChkFix2(isf1 any, isf2 any, mod any) any {
 	}
 }
 
+// Emit fixnum tag checks for binary ALU operands residing in `rax` (0) and `rsi` (6).
+func xaCgChkFixAlu(isf1 any, isf2 any, mod any) any {
+	if (alTruthy(isf1) && alTruthy(isf2)) {
+		return mod
+	} else if alTruthy(isf1) {
+		return xaCgChkFixReg(6, nil, mod)
+	} else if alTruthy(isf2) {
+		return xaCgChkFixReg(0, nil, mod)
+	} else {
+		return xaEmit(mod, xaCgChkFixReg(0, nil), xaCgChkFixReg(6, nil))
+	}
+}
+
 // Emit a fused branch for `fx<`/`fx<=`/`fx>`/`fx>=`/`fx=` with inline fixnum tag guards (erroring on non-fixnums).
 func xaCgBranchFxCmp(cc any, e1 any, e2 any, wanttrue any, lbl any, ctx any, mod any) any {
 	jccuse := xaPickCc(cc, wanttrue)
@@ -10965,11 +11047,10 @@ func xaCgInlineFxaddsub(rrop any, riop any, e1 any, e2 any, intail any, ctx any,
 	} else {
 		isf1 := xaExprFixnumP(e1, ctx, mod)
 		isf2 := xaExprFixnumP(e2, ctx, mod)
-		pr := xaCgPairArgs(e1, e2, ctx, mod)
-		m0 := xaCgChkFix2(isf1, isf2, alTail(pr))
-		m1 := xaEmit(m0, movRr(0, 7))
-		m2 := xaCmodEmit([]any{rrop, 0, 6}, m1)
-		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m2))
+		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
+		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
+		m1 := xaCmodEmit([]any{rrop, 0, 6}, m0)
+		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
 	}
 }
 
@@ -10998,11 +11079,10 @@ func xaCgInlineFxbit(rrop any, riop any, e1 any, e2 any, intail any, ctx any, mo
 	} else {
 		isf1 := xaExprFixnumP(e1, ctx, mod)
 		isf2 := xaExprFixnumP(e2, ctx, mod)
-		pr := xaCgPairArgs(e1, e2, ctx, mod)
-		m0 := xaCgChkFix2(isf1, isf2, alTail(pr))
-		m1 := xaEmit(m0, movRr(0, 7))
-		m2 := xaCmodEmit([]any{rrop, 0, 6}, m1)
-		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m2))
+		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
+		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
+		m1 := xaCmodEmit([]any{rrop, 0, 6}, m0)
+		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m1))
 	}
 }
 
@@ -11015,12 +11095,11 @@ func xaCgInlineFxmulOn(e1 any, e2 any, intail any, ctx any, mod any) any {
 	} else {
 		isf1 := xaExprFixnumP(e1, ctx, mod)
 		isf2 := xaExprFixnumP(e2, ctx, mod)
-		pr := xaCgPairArgs(e1, e2, ctx, mod)
-		m0 := xaCgChkFix2(isf1, isf2, alTail(pr))
-		m1 := xaEmit(m0, movRr(0, 7))
-		m2 := xaEmit(m1, sarRi(0, 3))
-		m3 := xaEmit(m2, imulRr(0, 6))
-		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m3))
+		pr := xaCgPairArgsAlu(e1, e2, ctx, mod)
+		m0 := xaCgChkFixAlu(isf1, isf2, alTail(pr))
+		m1 := xaEmit(m0, sarRi(0, 3))
+		m2 := xaEmit(m1, imulRr(0, 6))
+		return alCons(alHead(pr), xaFinishTail(intail, alHead(pr), m2))
 	}
 }
 
