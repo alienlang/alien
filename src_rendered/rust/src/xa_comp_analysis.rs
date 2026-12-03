@@ -10825,7 +10825,8 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                     let hassl = (string_find(tname, "/", 0) >= 0);
                     let cr = (if (al_truthy(hassl) && al_truthy(hasauth)) { xa_mod_ac_consume(concat("typ:", tname), authcounts) } else { cons(true, authcounts) });
                     let _auth = (if head(cr).is_none() { panic!("{}", concat("Module error: identifier cannot contain '/': ", tname)) } else { true });
-                    let _ok = xa_mod_chk_priv_loop(vec![f], privmap, None);
+                    let ownmod = (if al_truthy(hassl) { xa_mod_priv_of_fn(tname) } else { None });
+                    let _ok = xa_mod_chk_priv_loop(tail(tail(f)), privmap, ownmod);
                     xa_mod_enforce_loop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc))
                 } else {
                     let _ok = xa_mod_chk_priv_loop(vec![f], privmap, None);
