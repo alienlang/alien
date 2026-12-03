@@ -4,12 +4,30 @@
 ;;; Namespace: xa-air-opt-* (all definitions).
 
 ;;; ============================================================================
-;;; 0. Stage-0 Utilities, Fact Helpers, CFG/DCE & Function Rebuild
+;;; 0. Type Aliases, Stage-0 Utilities, Fact Helpers, CFG/DCE & Function Rebuild
 ;;; ============================================================================
+
+;; List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
+(type xa-air-opt-int-list (list i64))
+
+;; List of SSA variable names used across DCE and fact-propagation passes.
+(type xa-air-opt-str-list (list str))
+
+;; SSA variable live use-count map (`vname -> refcount`) for backward DCE.
+(type xa-air-opt-use-map (map str i64))
+
+;; String/SSA-name membership set used by persistent-LCA join intersections.
+(type xa-air-opt-str-set (map str bool))
+
+;; Basic-block ID membership set used by RPO and CFG reachability traversals.
+(type xa-air-opt-int-set (map i64 bool))
+
+;; String-to-string lookup map alias for optimizer metadata passes.
+(type xa-air-opt-str-map (map str str))
 
 ;; Wraps an integer modulo 2^61 into the signed 61-bit fixnum range [-2^60, 2^60-1].
 ;; Used by AIR-H constant folding to preserve wrapping h.fx.* arithmetic semantics.
-(def xa-air-opt-fx-wrap (n)
+(def xa-air-opt-fx-wrap (n) -> i64
   (if (xa-air-l-fixnum-fits n)
     n
     (let* ((m 2305843009213693952)
@@ -17,7 +35,7 @@
       (if (>= r 1152921504606846976) (- r m) r))))
 
 ;; Tail-recursive helper searching for an exact power-of-two exponent in 1..60, or -1.
-(def xa-air-opt-pow2-exp-loop (n p k)
+(def xa-air-opt-pow2-exp-loop (n p (k i64)) -> i64
   (cond
     ((> k 60) -1)
     ((= n p) k)
@@ -26,45 +44,45 @@
 
 ;; Returns the base-2 exponent for exact powers of two up to 2^60, or -1 otherwise.
 ;; Used by AIR-L strength reduction to lower constant l.mul into l.shl.
-(def xa-air-opt-pow2-exp (n)
+(def xa-air-opt-pow2-exp (n) -> i64
   (if (or (not (numberp n)) (< n 2))
     -1
     (xa-air-opt-pow2-exp-loop n 2 1)))
 
 ;; Computes 2^k via tail-recursive doubling for AIR-L constant left-shift folding.
-(def xa-air-opt-pow2-val (k acc)
+(def xa-air-opt-pow2-val ((k i64) acc)
   (if (fx<= k 0) acc (xa-air-opt-pow2-val (fx- k 1) (* acc 2))))
 
 ;; Unsigned 64-bit less-than comparison on signed two's-complement integers.
 ;; Used to constant-fold AIR-L unsigned comparisons (l.ult/l.ule/l.ugt/l.uge).
-(def xa-air-opt-u64-lt (a b)
+(def xa-air-opt-u64-lt (a b) -> bool
   (cond
     ((and (>= a 0) (< b 0)) t)
     ((and (< a 0) (>= b 0)) nil)
     (t (< a b))))
 
 ;; Structural (equal) membership check over a list for fact deduplication and CFG queries.
-(def xa-air-opt-list-has-eq-p (xs item)
+(def xa-air-opt-list-has-eq-p ((xs list) item) -> bool
   (cond
     ((null xs) nil)
     ((equal (car xs) item) t)
     (t (xa-air-opt-list-has-eq-p (cdr xs) item))))
 
 ;; Inserts a non-nil fact into a deduplicated fact list, leaving duplicates unchanged.
-(def xa-air-opt-facts-add (facts f)
+(def xa-air-opt-facts-add ((facts list) f) -> list
   (cond
     ((null f) facts)
     ((xa-air-opt-list-has-eq-p facts f) facts)
     (t (cons f facts))))
 
 ;; Unions two fact lists into a single deduplicated fact list.
-(def xa-air-opt-facts-merge (base extra)
+(def xa-air-opt-facts-merge ((base list) (extra list)) -> list
   (if (null extra)
     base
     (xa-air-opt-facts-merge (xa-air-opt-facts-add base (car extra)) (cdr extra))))
 
 ;; Tail-recursive filter removing attribute or fact entries matching a key (bare or pair).
-(def xa-air-opt-attrs-del-loop (attrs key acc)
+(def xa-air-opt-attrs-del-loop ((attrs list) (key str) (acc list)) -> list
   (if (null attrs)
     (reverse acc)
     (let ((it (car attrs)))
@@ -73,25 +91,25 @@
         (xa-air-opt-attrs-del-loop (cdr attrs) key (cons it acc))))))
 
 ;; Replaces or prepends a (key val) entry in an attribute list, dropping any prior binding.
-(def xa-air-opt-attrs-set (attrs key val)
+(def xa-air-opt-attrs-set ((attrs list) (key str) val) -> list
   (cons (list key val) (xa-air-opt-attrs-del-loop attrs key nil)))
 
 ;; Deletes all entries matching a key from an instruction or block attribute list.
-(def xa-air-opt-attrs-del (attrs key)
+(def xa-air-opt-attrs-del ((attrs list) (key str)) -> list
   (xa-air-opt-attrs-del-loop attrs key nil))
 
 ;; Persistent-LCA fact-map: (vec hamt log depth)
 ;; log node: (vec key hamt-at-node prev-log) or nil when depth == 0.
 ;; Strictly monotonic updates allow O(|delta1| + |delta2|) exact join-point intersection.
-(def xa-air-opt-fmap-empty ()
+(def xa-air-opt-fmap-empty () -> vec
   (vec (map) nil 0))
 
 ;; Looks up the proven fact list recorded for an SSA value name in a fact-map.
-(def xa-air-opt-fmap-get (fm vn)
+(def xa-air-opt-fmap-get ((fm vec) (vn str)) -> list
   (xa-sb-get-val vn (vec-ref fm 0)))
 
 ;; Stores a non-empty fact list in a fact-map while maintaining deterministic key order.
-(def xa-air-opt-fmap-put (fm vn flist)
+(def xa-air-opt-fmap-put ((fm vec) (vn str) (flist list)) -> vec
   (if (null flist)
     fm
     (let* ((m (vec-ref fm 0))
@@ -99,13 +117,14 @@
            (nlog (vec vn nm (vec-ref fm 1))))
       (vec nm nlog (fx+ (vec-ref fm 2) 1)))))
 
-(def xa-air-opt-fmap-put-once (fm vn flist)
+;; Records a non-empty fact list for an SSA value only if no entry already exists.
+(def xa-air-opt-fmap-put-once ((fm vec) (vn str) (flist list)) -> vec
   (if (or (null flist) (xa-sb-has-p vn (vec-ref fm 0)))
     fm
     (xa-air-opt-fmap-put fm vn flist)))
 
 ;; Adds a single fact to an SSA value's entry in a fact-map without introducing duplicates.
-(def xa-air-opt-fmap-add (fm vn f)
+(def xa-air-opt-fmap-add ((fm vec) vn f) -> vec
   (if (or (null vn) (null f))
     fm
     (let* ((cur (xa-air-opt-fmap-get fm vn))
@@ -115,13 +134,13 @@
         (xa-air-opt-fmap-put fm vn nfl)))))
 
 ;; Merges every fact from a list into an SSA value's entry in a fact-map.
-(def xa-air-opt-fmap-add-list (fm vn flist)
+(def xa-air-opt-fmap-add-list ((fm vec) vn (flist list)) -> vec
   (if (null flist)
     fm
     (xa-air-opt-fmap-add-list (xa-air-opt-fmap-add fm vn (car flist)) vn (cdr flist))))
 
 ;; Computes the set intersection of two fact lists for conservative CFG join-point merging.
-(def xa-air-opt-facts-inter-loop (fl1 fl2 acc)
+(def xa-air-opt-facts-inter-loop ((fl1 list) (fl2 list) (acc list)) -> list
   (if (null fl1)
     (reverse acc)
     (let ((f (car fl1)))
@@ -130,7 +149,7 @@
         (xa-air-opt-facts-inter-loop (cdr fl1) fl2 acc)))))
 
 ;; Walks keys in deterministic order to intersect fact lists common to both predecessor maps.
-(def xa-air-opt-fmap-inter-loop (keys m1 m2 acc)
+(def xa-air-opt-fmap-inter-loop ((keys xa-air-opt-str-list) (m1 map) (m2 map) (acc vec)) -> vec
   (if (null keys)
     acc
     (let* ((vn (car keys))
@@ -143,7 +162,7 @@
             (if (null common) acc (xa-air-opt-fmap-put acc vn common))))))))
 
 ;; Walk two persistent update logs down to their lowest common ancestor (bounded step cap).
-(def xa-air-opt-lca-walk (l1 d1 l2 d2 k1s k2m steps)
+(def xa-air-opt-lca-walk (l1 (d1 i64) l2 (d2 i64) (k1s xa-air-opt-str-list) (k2m xa-air-opt-str-set) (steps i64)) -> list
   (cond
     ((eq l1 l2) (list t l1 d1 k1s k2m))
     ((fx>= steps 512) (list nil nil 0 nil nil))
@@ -152,18 +171,19 @@
        (cons (vec-ref l1 0) k1s) k2m (fx+ steps 1)))
     ((fx> d2 d1)
      (xa-air-opt-lca-walk l1 d1 (vec-ref l2 2) (fx- d2 1)
-       k1s (xa-sb-put (vec-ref l2 0) t k2m) (fx+ steps 1)))
+       k1s (put k2m (vec-ref l2 0) t) (fx+ steps 1)))
     (t
      (xa-air-opt-lca-walk (vec-ref l1 2) (fx- d1 1) (vec-ref l2 2) (fx- d2 1)
-       (cons (vec-ref l1 0) k1s) (xa-sb-put (vec-ref l2 0) t k2m) (fx+ steps 1)))))
+       (cons (vec-ref l1 0) k1s) (put k2m (vec-ref l2 0) t) (fx+ steps 1)))))
 
-(def xa-air-opt-fmap-inter-delta (k1s k2m seen m1 m2 acc)
+;; Intersects only the delta keys modified since the LCA of two persistent fact-maps.
+(def xa-air-opt-fmap-inter-delta ((k1s xa-air-opt-str-list) (k2m xa-air-opt-str-set) (seen xa-air-opt-str-set) (m1 map) (m2 map) (acc vec)) -> vec
   (if (null k1s)
     acc
     (let ((vn (car k1s)))
-      (if (or (not (xa-sb-has-p vn k2m)) (xa-sb-has-p vn seen))
+      (if (or (not (has k2m vn)) (has seen vn))
         (xa-air-opt-fmap-inter-delta (cdr k1s) k2m seen m1 m2 acc)
-        (let* ((nseen (xa-sb-put vn t seen))
+        (let* ((nseen (put seen vn t))
                (fl1 (xa-sb-get-val vn m1))
                (fl2 (xa-sb-get-val vn m2)))
           (if (or (null fl1) (null fl2))
@@ -176,10 +196,10 @@
                   (xa-air-opt-fmap-put acc vn common))))))))))
 
 ;; Fallback cap only when two maps share no common ancestor within 512 log steps.
-(def xa-air-opt-join-limit () 1536)
+(def xa-air-opt-join-limit () -> i64 1536)
 
 ;; Intersects two predecessor fact-maps at a CFG join, dropping all facts above xa-air-opt-join-limit.
-(def xa-air-opt-fmap-inter (fm1 fm2)
+(def xa-air-opt-fmap-inter ((fm1 vec) (fm2 vec)) -> vec
   (if (eq fm1 fm2)
     fm1
     (let ((d1 (vec-ref fm1 2))
@@ -202,23 +222,28 @@
                     (xa-air-opt-fmap-inter-delta k1s k2m (map) m1 m2 base)))
                 (let ((n1 (map-len m1))
                       (n2 (map-len m2)))
-                  (if (or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
-                    (xa-air-opt-fmap-empty)
-                    (if (fx<= n1 n2)
-                      (xa-air-opt-fmap-inter-loop (map-keys m1) m1 m2 (xa-air-opt-fmap-empty))
-                      (xa-air-opt-fmap-inter-loop (map-keys m2) m2 m1 (xa-air-opt-fmap-empty)))))))))))))
+                  (cond
+                    ((or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
+                     (xa-air-opt-fmap-empty))
+                    ((fx<= n1 n2)
+                     (xa-air-opt-fmap-inter-loop (map-keys m1) m1 m2 (xa-air-opt-fmap-empty)))
+                    (t
+                     (xa-air-opt-fmap-inter-loop (map-keys m2) m2 m1 (xa-air-opt-fmap-empty)))))))))))))
 
 ;; Persistent-LCA scalar map (for cint-m / shr1-m SSA metadata)
-(def xa-air-opt-pmap-empty ()
+(def xa-air-opt-pmap-empty () -> vec
   (vec (map) nil 0))
 
-(def xa-air-opt-pmap-get (pm k)
+;; Looks up a key in a persistent-LCA scalar map, returning `(t . val)` or `nil`.
+(def xa-air-opt-pmap-get ((pm vec) (k str))
   (xa-sb-get k (vec-ref pm 0)))
 
-(def xa-air-opt-pmap-has-p (pm k)
+;; Tests whether a key is bound in a persistent-LCA scalar map.
+(def xa-air-opt-pmap-has-p ((pm vec) (k str)) -> bool
   (xa-sb-has-p k (vec-ref pm 0)))
 
-(def xa-air-opt-pmap-put (pm k v)
+;; Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
+(def xa-air-opt-pmap-put ((pm vec) (k str) v) -> vec
   (let ((m (vec-ref pm 0)))
     (if (xa-sb-has-p k m)
       pm
@@ -226,13 +251,14 @@
              (nlog (vec k nm (vec-ref pm 1))))
         (vec nm nlog (fx+ (vec-ref pm 2) 1))))))
 
-(def xa-air-opt-pmap-inter-delta (k1s k2m seen m1 m2 acc)
+;; Intersects delta keys modified since the LCA of two persistent scalar maps.
+(def xa-air-opt-pmap-inter-delta ((k1s xa-air-opt-str-list) (k2m xa-air-opt-str-set) (seen xa-air-opt-str-set) (m1 map) (m2 map) (acc vec)) -> vec
   (if (null k1s)
     acc
     (let ((k (car k1s)))
-      (if (or (not (xa-sb-has-p k k2m)) (xa-sb-has-p k seen))
+      (if (or (not (has k2m k)) (has seen k))
         (xa-air-opt-pmap-inter-delta (cdr k1s) k2m seen m1 m2 acc)
-        (let* ((nseen (xa-sb-put k t seen))
+        (let* ((nseen (put seen k t))
                (h1 (xa-sb-get k m1))
                (h2 (xa-sb-get k m2)))
           (if (and (not (null h1)) (not (null h2)) (equal (cdr h1) (cdr h2)))
@@ -240,7 +266,8 @@
               (xa-air-opt-pmap-put acc k (cdr h1)))
             (xa-air-opt-pmap-inter-delta (cdr k1s) k2m nseen m1 m2 acc)))))))
 
-(def xa-air-opt-pmap-inter-keys (keys m1 m2 acc)
+;; Intersects two scalar maps over an explicit key list when LCA fallback triggers.
+(def xa-air-opt-pmap-inter-keys ((keys xa-air-opt-str-list) (m1 map) (m2 map) (acc vec)) -> vec
   (if (null keys)
     acc
     (let* ((k (car keys))
@@ -250,7 +277,8 @@
         (xa-air-opt-pmap-inter-keys (cdr keys) m1 m2 (xa-air-opt-pmap-put acc k (cdr h1)))
         (xa-air-opt-pmap-inter-keys (cdr keys) m1 m2 acc)))))
 
-(def xa-air-opt-pmap-inter (pm1 pm2)
+;; Intersects two persistent-LCA scalar maps at a CFG join point.
+(def xa-air-opt-pmap-inter ((pm1 vec) (pm2 vec)) -> vec
   (if (eq pm1 pm2)
     pm1
     (let ((d1 (vec-ref pm1 2))
@@ -273,11 +301,13 @@
                     (xa-air-opt-pmap-inter-delta k1s k2m (map) m1 m2 base)))
                 (let ((n1 (map-len m1))
                       (n2 (map-len m2)))
-                  (if (or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
-                    (xa-air-opt-pmap-empty)
-                    (if (fx<= n1 n2)
-                      (xa-air-opt-pmap-inter-keys (map-keys m1) m1 m2 (xa-air-opt-pmap-empty))
-                      (xa-air-opt-pmap-inter-keys (map-keys m2) m2 m1 (xa-air-opt-pmap-empty)))))))))))))
+                  (cond
+                    ((or (fx> n1 (xa-air-opt-join-limit)) (fx> n2 (xa-air-opt-join-limit)))
+                     (xa-air-opt-pmap-empty))
+                    ((fx<= n1 n2)
+                     (xa-air-opt-pmap-inter-keys (map-keys m1) m1 m2 (xa-air-opt-pmap-empty)))
+                    (t
+                     (xa-air-opt-pmap-inter-keys (map-keys m2) m2 m1 (xa-air-opt-pmap-empty)))))))))))))
 
 ;; Generic operand substitution (subst maps vname -> operand)
 ;; Transitively resolves a 'var operand through a substitution map (capped at 64 hops against cycles).
@@ -518,7 +548,7 @@
 ;; Effect-safe DCE (shared between H and L)
 ;; Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
 ;; (conservatively returning all effect bits 511 for unrecognized opcodes).
-(def xa-air-opt-inst-eff-mask (inst)
+(def xa-air-opt-inst-eff-mask ((inst list)) -> i64
   (let* ((op (xa-air-inst-op inst))
          (info (xa-air-op-info op)))
     (if (null info)
@@ -528,7 +558,7 @@
         (fxor op-eff (cdr aeres))))))
 
 ;; Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
-(def xa-air-opt-protected-op-p (opstr)
+(def xa-air-opt-protected-op-p ((opstr str)) -> bool
   (or (equal opstr "l.tag")
       (equal opstr "h.catch.enter")
       (equal opstr "h.catch.exit")
@@ -538,7 +568,7 @@
 
 ;; Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
 ;; effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
-(def xa-air-opt-dce-droppable-p (inst uses-m)
+(def xa-air-opt-dce-droppable-p ((inst list) (uses-m xa-air-opt-use-map)) -> bool
   (let ((dsts (xa-air-inst-dsts inst)))
     (cond
       ((null dsts) nil)
@@ -551,42 +581,42 @@
            (t t)))))))
 
 ;; Verifies that none of an instruction's destination SSA names appear in the live use-count map.
-(def xa-air-opt-all-dsts-unused-p (dsts uses-m)
+(def xa-air-opt-all-dsts-unused-p ((dsts list) (uses-m xa-air-opt-use-map)) -> bool
   (cond
     ((null dsts) t)
-    ((xa-sb-has-p (xa-air-v-dst-name (car dsts)) uses-m) nil)
+    ((has uses-m (xa-air-v-dst-name (car dsts))) nil)
     (t (xa-air-opt-all-dsts-unused-p (cdr dsts) uses-m))))
 
 ;; Increments use counts in the live use-count map for each SSA variable referenced by an op.
-(def xa-air-opt-inc-vars-uses (vars uses-m)
+(def xa-air-opt-inc-vars-uses ((vars xa-air-opt-str-list) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (null vars)
     uses-m
     (let* ((v (car vars))
-           (c0 (xa-sb-get-val v uses-m))
+           (c0 (get uses-m v))
            (c (if (null c0) 1 (fx+ c0 1))))
-      (xa-air-opt-inc-vars-uses (cdr vars) (xa-sb-put v c uses-m)))))
+      (xa-air-opt-inc-vars-uses (cdr vars) (put uses-m v c)))))
 
 ;; Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
 ;; so newly dead upstream definitions are exposed within the same backward sweep.
-(def xa-air-opt-dec-vars-uses (vars uses-m)
+(def xa-air-opt-dec-vars-uses ((vars xa-air-opt-str-list) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (null vars)
     uses-m
     (let* ((v (car vars))
-           (c (xa-sb-get-val v uses-m)))
+           (c (get uses-m v)))
       (if (null c)
         (xa-air-opt-dec-vars-uses (cdr vars) uses-m)
         (xa-air-opt-dec-vars-uses (cdr vars)
-          (if (fx<= c 1) (del uses-m v) (xa-sb-put v (fx- c 1) uses-m)))))))
+          (if (fx<= c 1) (del uses-m v) (put uses-m v (fx- c 1))))))))
 
 ;; Accumulates SSA variable use counts across all instructions in a basic block.
-(def xa-air-opt-count-uses-insts (insts i n uses-m)
+(def xa-air-opt-count-uses-insts ((insts vec) (i i64) (n i64) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (fx>= i n)
     uses-m
     (let ((vars (xa-air-v-inst-vars (vec-ref insts i))))
       (xa-air-opt-count-uses-insts insts (fx+ i 1) n (xa-air-opt-inc-vars-uses vars uses-m)))))
 
 ;; Computes whole-function SSA variable use counts across all instructions and terminators.
-(def xa-air-opt-count-uses-blks (blocks b nb uses-m)
+(def xa-air-opt-count-uses-blks ((blocks vec) (b i64) (nb i64) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (fx>= b nb)
     uses-m
     (let* ((blk (vec-ref blocks b))
@@ -597,7 +627,7 @@
       (xa-air-opt-count-uses-blks blocks (fx+ b 1) nb u2))))
 
 ;; Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
-(def xa-air-opt-dce-filter-rev (insts i uses-m acc changed)
+(def xa-air-opt-dce-filter-rev ((insts vec) (i i64) (uses-m xa-air-opt-use-map) (acc list) (changed bool)) -> list
   (if (fx< i 0)
     (list (xa-air-list-to-vec acc) uses-m changed)
     (let ((ins (vec-ref insts i)))
@@ -607,7 +637,7 @@
         (xa-air-opt-dce-filter-rev insts (fx- i 1) uses-m (cons ins acc) changed)))))
 
 ;; Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
-(def xa-air-opt-dce-rev-rpo-blks (rev-rpo blocks uses-m blks-m changed)
+(def xa-air-opt-dce-rev-rpo-blks ((rev-rpo xa-air-opt-int-list) (blocks vec) (uses-m xa-air-opt-use-map) (blks-m map) (changed bool)) -> list
   (if (null rev-rpo)
     (list blks-m uses-m changed)
     (let* ((b (car rev-rpo))
@@ -622,14 +652,13 @@
                (bchg (nth 2 fr))
                (nblks-m (if (null bchg)
                           blks-m
-                          (xa-sb-put b
+                          (put blks-m b
                             (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
-                              (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))
-                            blks-m))))
+                              (xa-air-blk-params blk) ninsts (xa-air-blk-term blk) (xa-air-blk-attrs blk))))))
           (xa-air-opt-dce-rev-rpo-blks (cdr rev-rpo) blocks uses1 nblks-m (or changed bchg)))))))
 
 ;; Runs one backward DCE sweep in reverse block-index order, rebuilding the block vector directly.
-(def xa-air-opt-dce-rev-idx-blks (blocks b uses-m acc changed)
+(def xa-air-opt-dce-rev-idx-blks ((blocks vec) (b i64) (uses-m xa-air-opt-use-map) (acc list) (changed bool)) -> pair
   (if (fx< b 0)
     (cons (xa-air-list-to-vec acc) changed)
     (let* ((blk (vec-ref blocks b))
@@ -648,7 +677,7 @@
           (xa-air-opt-dce-rev-idx-blks blocks (fx- b 1) uses1 (cons nblk acc) (or changed bchg)))))))
 
 ;; Iterates reverse-index DCE up to a fixed pass limit until reaching a fixed point.
-(def xa-air-opt-dce-loop-st (blocks rem-iters any-changed)
+(def xa-air-opt-dce-loop-st ((blocks vec) (rem-iters i64) (any-changed bool)) -> pair
   (if (fx<= rem-iters 0)
     (cons blocks any-changed)
     (let* ((nb (vec-len blocks))
@@ -659,7 +688,7 @@
         (xa-air-opt-dce-loop-st (car pr) (fx- rem-iters 1) t)))))
 
 ;; Runs bounded reverse-index DCE and returns only the resulting block vector.
-(def xa-air-opt-dce-loop (blocks rem-iters)
+(def xa-air-opt-dce-loop ((blocks vec) (rem-iters i64)) -> vec
   (car (xa-air-opt-dce-loop-st blocks rem-iters nil)))
 
 ;;; ============================================================================
@@ -1481,9 +1510,12 @@
                        (fm1 (if (not (null pfm)) pfm (xa-sb-get-val dom exit-m)))
                        (fm0 (if (null fm1) (xa-air-opt-fmap-empty) fm1))
                        (lpm (xa-sb-get-val b lh-pfacts))
-                       (epf (if (not (null lpm))
-                              lpm
-                              (if (null bparams) (map) (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil))))
+                       (epf
+                         (cond
+                           ((not (null lpm)) lpm)
+                           ((null bparams) (map))
+                           (t
+                            (xa-air-opt-h-collect-in-param-facts in-edges bparams exit-m (map) nil))))
                        (fm2 (if (null bparams) fm0 (xa-air-opt-h-apply-edge-pfacts bparams epf fm0))))
                   (if (null bparams) fm2 (xa-air-opt-h-seed-params bparams fm2))))))
            (sr (xa-air-opt-h-lh-scan-insts insts 0 (vec-len insts) in-fm cond-m nil nil))
