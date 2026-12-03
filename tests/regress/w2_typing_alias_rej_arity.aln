@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+(type (Table v) (map str v))
+(def f ((t (Table i64 str))) -> i64 (map-len t))
+(def main () (f (map)))

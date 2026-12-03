@@ -1557,7 +1557,15 @@
          (seed (xa-air-l-fnsigs-to-retmap-defs defs (map))))
     (xa-air-l-retcnt-fp-loop defs seed (fx+ (xa-list-len defs) 2))))
 
-;; Scan an argv list before `--` to detect whether `--no-typecheck` was supplied.
+;; Test whether a compiler runtime flag consumes the following argv element as its value.
+(def xa-cli-val-flag-p (a)
+  (xa-str-in a
+    "--call" "--args" "--arg" "--int-arg" "--file-arg" "--file-arg2"
+    "--aln-file-arg" "--aln-manifest" "--out" "--out-elf" "--out-elf-hex"
+    "--jit-aln" "--gc-size" "--gc-thresh" "-s" "--bench"
+    "--repl-init" "--repl-step" "--repl-reply" "--turn-sep" "--script-file"))
+
+;; Scan an argv tail (excluding `argv[0]`) before `--` for `--no-typecheck`, skipping values of value-taking flags.
 (def xa-cli-no-typecheck-loop (argv)
   (if (null (pairp argv))
     nil
@@ -1565,17 +1573,21 @@
       (cond
         ((equal a "--") nil)
         ((equal a "--no-typecheck") t)
+        ((xa-cli-val-flag-p a)
+         (let ((rest (cdr argv)))
+           (if (pairp rest) (xa-cli-no-typecheck-loop (cdr rest)) nil)))
         (t (xa-cli-no-typecheck-loop (cdr argv)))))))
 
-;; Check the live compiler process argv for `--no-typecheck` directly (safe inside sandbox compile mode 1).
+;; Check the live compiler process argv (skipping `argv[0]`) for `--no-typecheck` directly (safe inside sandbox compile mode 1).
 (def xa-cli-no-typecheck-direct-p () !io
-  (xa-cli-no-typecheck-loop (sys-argv)))
+  (let ((av (sys-argv)))
+    (if (pairp av) (xa-cli-no-typecheck-loop (cdr av)) nil)))
 
-;; Check the compiler process argv for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+;; Check the compiler process argv (skipping `argv[0]`) for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
 (def xa-cli-no-typecheck-p () (!io !try)
   (let ((r (xa-try (lambda () (sys-argv)))))
-    (if (eq (vec-ref r 0) 'ok)
-      (xa-cli-no-typecheck-loop (vec-ref r 1))
+    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
+      (xa-cli-no-typecheck-loop (cdr (vec-ref r 1)))
       nil)))
 
 ;; Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
@@ -3930,8 +3942,7 @@
 (def xa-compile-stdlib-xao6 () (!jit !io !try)
   (xa-compile-xao6-core (xa-std-embedded-forms) "std_" nil t nil))
 
-;;; extforms: (externs-alist [interface-items]). interface-items are the sibling
-;;; modules' struct/data metas and extern signatures (see xa-xao-iface).
+;; Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO1` text object.
 (def xa-compile-xao (forms objid extforms) (!jit !io !try)
   (if (null extforms)
     (xa-compile-xao-core forms objid nil nil nil)
@@ -4234,20 +4245,48 @@
     (let ((p (car ps)))
       (xa-xif-strip-params (cdr ps) (cons (if (and (pairp p) (pairp (cdr p))) (list (car p) (nth 1 p)) p) acc)))))
 
-;; Format a typed, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line.
+;; Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
+(def xa-xif-params-typed-p (ps)
+  (cond
+    ((null (pairp ps)) nil)
+    ((pairp (car ps)) t)
+    (t (xa-xif-params-typed-p (cdr ps)))))
+
+;; Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+(def xa-xif-strip-ret-ref (rawret fntpset)
+  (if (and (pairp rawret)
+           (xa-proper-list-p rawret)
+           (pairp (cdr rawret))
+           (null (cdr (cdr rawret)))
+           (pairp (nth 1 rawret)))
+    (let* ((t0 (car rawret))
+           (p0 (nth 1 rawret))
+           (res-is-tp (and (not (null fntpset)) (not (null (xa-sb-has-p "result" fntpset)))))
+           (ment-res (and (null res-is-tp) (xa-ret-mentions-result-p p0))))
+      (cond
+        ((and (symbolp t0) (or (equal (string-downcase (str t0)) "values")
+                               (equal (string-downcase (str t0)) "fn")
+                               (equal (string-downcase (str t0)) "struct")))
+         rawret)
+        ((or ment-res (xa-ret-pred-head-p p0)) t0)
+        (t rawret)))
+    rawret))
+
+;; Format a typed, generic, unique-annotated, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+;; without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
 (def xa-xif-sig-line (f stypes isgen)
-  (let* ((fname (string-downcase (str (nth 1 f))))
+  (let* ((hdr (nth 1 f))
+         (isgenfn (pairp hdr))
+         (hinfo (if isgenfn (xa-parse-type-hdr hdr "Function error") nil))
+         (fname (if isgenfn (nth 0 hinfo) (string-downcase (str hdr))))
+         (fntpset (if isgenfn (xa-str-list-to-avl (nth 2 hinfo) nil) nil))
          (params (nth 2 f))
-         (pr (xa-parse-typed-params-in params stypes nil nil nil nil nil))
-         (pu (xa-parse-param-uniques params nil nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-         (retsp (if (car sig) (xa-split-ret-refinement-in (nth 1 sig) stypes t) (cons nil nil)))
-         (rawret (car retsp))
-         (rtype (if (car sig) (xa-norm-type-val-in rawret stypes t nil t) 0))
-         (runiq (if (and (car sig) (xa-type-is-unique-p rawret)) (xa-type-unique-base rawret) nil)))
-    (if (or isgen (nth 2 pr) (not (equal rtype 0)) (cdr pu) (not (null runiq)))
+         (hasret (car sig))
+         (rawret (if hasret (xa-xif-strip-ret-ref (nth 1 sig) fntpset) nil)))
+    (if (or isgen isgenfn hasret (xa-xif-params-typed-p params))
       (let* ((sp (xa-xif-strip-params params nil))
-             (stub (if (car sig) (list 'def (nth 1 f) sp '-> rawret nil) (list 'def (nth 1 f) sp nil))))
+             (stub (if hasret (list 'def hdr sp '-> rawret nil) (list 'def hdr sp nil))))
         (xa-cat5 "S " fname " " (str (xa-list-len params)) (cat " " (str stub) "\n")))
       nil)))
 
@@ -4256,7 +4295,7 @@
   (if (null defs)
     (cons acc seen)
     (let* ((f (car defs))
-           (nm (string-downcase (str (nth 1 f)))))
+           (nm (string-downcase (str (xa-def-hdr-name (nth 1 f))))))
       (if (xa-sb-get nm seen)
         (xa-xif-sig-lines (cdr defs) stypes isgen seen acc)
         (let ((ln (xa-xif-sig-line f stypes isgen)))
@@ -4283,7 +4322,7 @@
 (def xa-xif-def-triggers (defs acc)
   (if (null defs)
     acc
-    (xa-xif-def-triggers (cdr defs) (cons (string-downcase (str (nth 1 (car defs)))) acc))))
+    (xa-xif-def-triggers (cdr defs) (cons (string-downcase (str (xa-def-hdr-name (nth 1 (car defs))))) acc))))
 
 ;; Collect `mod:<name>` triggers for top-level `(module <name> ...)` blocks so importers pull their metas.
 (def xa-xif-mod-triggers (forms seen acc)
@@ -4347,20 +4386,24 @@
         (t f)))
     f))
 
-;; Derive a module's `XIF1` cross-module interface (triggers, struct/data metas, and typed/unique signature stubs) for incremental XAO linking.
+;; Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 (def xa-xao-iface (forms0) !jit
   (let* ((has-mac (xa-umac-has-defmacro-p forms0))
          (has-mod (if has-mac nil (xa-mod-has-forms-p forms0)))
-         (mforms (cond
-                   (has-mac (xa-expand-program forms0))
-                   (has-mod (xa-expand-modules (xa-xif-strip-forms forms0 nil)))
-                   (t forms0)))
+         (mforms0 (cond
+                    (has-mac (xa-expand-program forms0))
+                    (has-mod (xa-expand-modules (xa-xif-strip-forms forms0 nil)))
+                    (t forms0)))
+         (tares (xa-ta-xif-expand mforms0))
+         (mforms (car tares))
+         (tmetas (cdr tares))
          (sd0 (xa-xif-pick mforms (list "struct" "defstruct" "data") nil))
          (sd (if has-mac sd0 (xa-norm-vec-lits sd0)))
          (stbl (xa-mac-collect-structs sd nil))
          (exp (xa-mac-expand-top-loop sd stbl (cons 1 nil) nil))
-         (metas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta") nil))
-         (mod1 (xa-scan-pre-metas metas (xa-cmod-new)))
+         (sdmetas (xa-xif-pick exp (list "__xa_struct_meta" "__xa_data_meta") nil))
+         (metas (xa-append-fast tmetas sdmetas))
+         (mod1 (xa-scan-pre-metas sdmetas (xa-cmod-new)))
          (tt (xa-cmod-typtbl mod1))
          (stypes (if (null tt) nil (car (cdr tt))))
          (gdefs (xa-xif-pick exp (list "defun") nil))
@@ -4408,13 +4451,14 @@
          (let ((hs (string-downcase (str (car x)))))
            (cond
              ((or (equal hs "vec") (equal hs "!vec")
-                  (equal hs "list") (equal hs "!list")
-                  (equal hs "pvec") (equal hs "!pvec")
+                  (equal hs "list")
+                  (equal hs "pvec")
                   (equal hs "map") (equal hs "!map")
-                  (equal hs "pair") (equal hs "!pair")
-                  (equal hs "slice") (equal hs "!slice"))
+                  (equal hs "pair")
+                  (equal hs "slice")
+                  (equal hs "fn"))
               t)
-             ((or (equal hs "values") (equal hs "fn"))
+             ((equal hs "values")
               (xa-xif-raw-has-param-p (xa-rev-prepend (cdr x) rem) stypes))
              ((equal hs "struct")
               (xa-xif-raw-has-param-p rem stypes))
@@ -4427,38 +4471,68 @@
          (xa-xif-raw-has-param-p (cons (car x) (cons (cdr x) rem)) stypes))
         (t (xa-xif-raw-has-param-p rem stypes))))))
 
-;; Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` (enabling ` ?has_gen` when needed).
-(def xa-xif-record-gfn (fname rawptypes rawret hasret need-gen mod)
+;; Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
+(def xa-xif-record-gfn (fname rawptypes rawret hasret fntps need-gen mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
          (st0 (if (null tt) nil (car (cdr tt))))
-         (st1 (if (and need-gen (or (null st0) (null (xa-sb-get " ?has_gen" st0))))
+         (st1 (if (and (or need-gen (not (null fntps))) (or (null st0) (null (xa-sb-get " ?has_gen" st0))))
                 (xa-sb-put " ?has_gen" t st0)
                 st0)))
     (if (or (null st1) (null (xa-sb-get " ?has_gen" st1)))
       mod
-      (xa-cmod-set-typtbl mod
-        (list ft (xa-sb-put (cat " ?gfn:" fname) (cons rawptypes (if hasret rawret nil)) st1))))))
+      (let* ((st2 (xa-sb-put (cat " ?gfn:" fname) (cons rawptypes (if hasret rawret nil)) st1))
+             (st3 (if (null fntps) st2 (xa-sb-put (cat " ?gfntp:" fname) fntps st2))))
+        (xa-cmod-set-typtbl mod (list ft st3))))))
 
-;; Register a sibling module's `xif-sig` stub into the current module's uniqueness metadata and external type table.
-(def xa-xif-apply-sig (name stub mod)
-  (let* ((tt0 (xa-cmod-typtbl mod))
+;; Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`.
+(def xa-xif-type-known-p (rawt stypes fntpset)
+  (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t nil))
+
+;; Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`.
+(def xa-xif-sanitize-params (ps stypes fntpset acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (if (and (pairp p) (pairp (cdr p)) (null (xa-xif-type-known-p (nth 1 p) stypes fntpset)))
+        (xa-xif-sanitize-params (cdr ps) stypes fntpset (cons (car p) acc))
+        (xa-xif-sanitize-params (cdr ps) stypes fntpset (cons p acc))))))
+
+;; Register a sibling module's `xif-sig` stub (expanding any seeded `__xa_type_meta` aliases first) into the current module.
+(def xa-xif-apply-sig-if (name stub0 ifm mod)
+  (let* ((stub (if (null ifm) stub0 (let ((ex (xa-expand-type-aliases-if (list stub0) ifm))) (if (pairp ex) (car ex) stub0))))
+         (tt0 (xa-cmod-typtbl mod))
          (stypes (if (null tt0) nil (car (cdr tt0))))
-         (params (nth 2 stub))
-         (pr (xa-parse-typed-params-in params stypes nil nil nil nil nil))
-         (pu (xa-parse-param-uniques params nil nil))
+         (hdr (if (pairp (cdr stub)) (nth 1 stub) nil))
+         (isgenfn (pairp hdr))
+         (hinfo (if isgenfn (xa-parse-type-hdr hdr "Function error") nil))
+         (fntps (if isgenfn (nth 2 hinfo) nil))
+         (fntpset (if isgenfn (xa-str-list-to-avl fntps nil) nil))
+         (rawparams (nth 2 stub))
+         (pu (xa-parse-param-uniques rawparams nil nil))
+         (params (xa-xif-sanitize-params rawparams stypes fntpset nil))
+         (pr (xa-parse-typed-params-tp params stypes fntpset nil nil nil nil nil))
          (sig (xa-split-defun-sig (cdr (cdr (cdr stub)))))
-         (rawret (if (car sig) (nth 1 sig) nil))
-         (rtype (if (car sig) (xa-norm-type-val-in rawret stypes t nil t) 0))
-         (runiq (if (and (car sig) (xa-type-is-unique-p rawret)) (xa-type-unique-base rawret) nil))
-         (sname (if (and (pairp (cdr stub)) (symbolp (nth 1 stub))) (str (nth 1 stub)) name))
+         (rawret0 (if (car sig) (nth 1 sig) nil))
+         (ret-ok (and (car sig) (xa-xif-type-known-p rawret0 stypes fntpset)))
+         (rawret (if ret-ok rawret0 nil))
+         (rtype (if ret-ok (xa-norm-type-val-in rawret stypes t fntpset t) 0))
+         (runiq (if (and (car sig) (xa-type-is-unique-p rawret0)) (xa-type-unique-base rawret0) nil))
+         (sname (cond
+                  (isgenfn (str (car hdr)))
+                  ((symbolp hdr) (str hdr))
+                  (t name)))
          (rawptypes (nth 4 pr))
-         (need-gen (xa-xif-raw-has-param-p (if (car sig) (cons rawret rawptypes) rawptypes) stypes))
+         (need-gen (or isgenfn (xa-xif-raw-has-param-p (if ret-ok (cons rawret rawptypes) rawptypes) stypes)))
          (mod1 (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod)))
          (mod2 (xa-xif-put-extft name (nth 1 pr) rtype (nth 2 pr) mod1))
          (mod3 (if (equal sname name) mod2 (xa-xif-put-extft sname (nth 1 pr) rtype (nth 2 pr) mod2)))
-         (mod4 (xa-xif-record-gfn name rawptypes rawret (car sig) need-gen mod3)))
-    (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret (car sig) need-gen mod4))))
+         (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3)))
+    (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4))))
+
+;; Wrapper registering a single `xif-sig` stub without sibling type-alias metas.
+(def xa-xif-apply-sig (name stub mod)
+  (xa-xif-apply-sig-if name stub nil mod))
 
 ;; Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 (def xa-xif-put-extft (name ptypes rtype hastyp mod)
@@ -4470,14 +4544,18 @@
       (xa-cmod-set-typtbl mod (list ft (xa-sb-put " ?extft" (cons (cons name (cons ptypes rtype)) old) st))))
     mod))
 
-;; Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
-(def xa-xif-apply-sigs (items mod)
+;; Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata.
+(def xa-xif-apply-sigs-loop (items ifm mod)
   (if (null items)
     mod
     (let ((it (car items)))
       (if (xa-xif-item-kind-p it "xif-sig")
-        (xa-xif-apply-sigs (cdr items) (xa-xif-apply-sig (nth 1 it) (nth 3 it) mod))
-        (xa-xif-apply-sigs (cdr items) mod)))))
+        (xa-xif-apply-sigs-loop (cdr items) ifm (xa-xif-apply-sig-if (nth 1 it) (nth 3 it) ifm mod))
+        (xa-xif-apply-sigs-loop (cdr items) ifm mod)))))
+
+;; Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
+(def xa-xif-apply-sigs (items mod)
+  (xa-xif-apply-sigs-loop items (xa-xif-pick-item-metas items nil) mod))
 
 ;; Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
 (def xa-uxd-ws-p (ch)
@@ -5503,12 +5581,20 @@
           (cond
             ((and (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
                   (>= (xa-list-len f) 4)
-                  (symbolp (nth 1 f)))
+                  (not (null (xa-def-hdr-name (nth 1 f)))))
              (let ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-                   (nm (string-downcase (str (nth 1 f)))))
+                   (nm (string-downcase (str (xa-def-hdr-name (nth 1 f))))))
                (if (or (nth 2 sig) (xa-umac-xam-bad-p nm allow-pre))
                  (xa-umac-index-helpers-in (cdr forms) vmap tmap allow-pre)
                  (xa-umac-index-helpers-in (cdr forms) (xa-avl-put nm f vmap) tmap allow-pre))))
+            ((and (equal hn "type")
+                  (equal (xa-list-len f) 3)
+                  (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
+                    (tn (nth 0 hinfo)))
+               (if (xa-umac-xam-bad-p tn allow-pre)
+                 (xa-umac-index-helpers-in (cdr forms) vmap tmap allow-pre)
+                 (xa-umac-index-helpers-in (cdr forms) vmap (xa-avl-put tn f tmap) allow-pre))))
             ((and (or (equal hn "struct") (equal hn "defstruct"))
                   (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
@@ -5814,6 +5900,8 @@
        (xa-umac-struct-field-type-syms (cdr (cdr hf)) nil))
       ((equal hhd "data")
        (xa-umac-data-var-type-syms (cdr (cdr hf)) nil))
+      ((equal hhd "type")
+       (xa-umac-tag-type-syms (xa-umac-all-syms-loop (list (nth 2 hf)) nil) nil))
       ((or (equal hhd "def") (equal hhd "defun") (equal hhd "def-") (equal hhd "defun-local"))
        (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr hf)))))
               (hlex (xa-umac-bind-ps-avl (nth 2 hf) nil))
@@ -5857,7 +5945,7 @@
              (xa-umac-reach-loop rem vmap tmap all-mset (xa-avl-put nm t vseen) tseen forms-acc)
              (let* ((hf (cdr hit))
                     (hhd (string-downcase (str (car hf))))
-                    (is-type (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data")))
+                    (is-type (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")))
                     (hnm0 (string-downcase (str (if (pairp (nth 1 hf)) (car (nth 1 hf)) (nth 1 hf)))))
                     (vseen1 (if is-type (xa-avl-put nm t vseen) (xa-avl-put nm t (xa-avl-put hnm0 t vseen))))
                     (tseen1 (if is-type (xa-avl-put hnm0 t tseen) tseen))
@@ -5867,7 +5955,8 @@
                     (hbody (if (and is-def (null already)) (nth 4 (xa-split-defun-sig (cdr (cdr (cdr hf))))) nil))
                     (hlex (if (and is-def (null already)) (xa-umac-bind-ps-avl (nth 2 hf) nil) nil))
                     (hsyms0 (if already nil (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-umac-push-lex-list hbody hlex nil) nil) nil)))
-                    (hsyms (if already nil (xa-rev-prepend (xa-umac-helper-extra-syms hf vmap) hsyms0))))
+                    (hsyms1 (if (and is-def (null already)) (xa-umac-filter-type-syms (xa-umac-all-syms-loop (list hbody) nil) tmap hsyms0) hsyms0))
+                    (hsyms (if already nil (xa-rev-prepend (xa-umac-helper-extra-syms hf vmap) hsyms1))))
                (xa-umac-reach-loop (xa-rev-prepend hsyms rem) vmap tmap all-mset vseen1 tseen1 facc1)))))))))
 
 ;; Deduplicate reachable helper forms across multiple ready macros in the same expansion wave.
@@ -5876,7 +5965,7 @@
     (cons hseen acc)
     (let* ((hf (car hfs))
            (hhd (string-downcase (str (car hf))))
-           (is-type (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data")))
+           (is-type (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")))
            (hnm0 (string-downcase (str (if (pairp (nth 1 hf)) (car (nth 1 hf)) (nth 1 hf)))))
            (vs (car hseen))
            (ts (cdr hseen)))
@@ -5912,6 +6001,15 @@
                  (xa-umac-collect-macros (cdr forms) (xa-avl-put mnm t mset) (cons f macs)))))))
         (xa-umac-collect-macros (cdr forms) mset macs)))))
 
+;; Filter symbol names against `tmap` so type aliases and structs referenced in `defmacro`/helper `let` bindings are pulled into the sandbox.
+(def xa-umac-filter-type-syms (syms tmap acc)
+  (if (null syms)
+    acc
+    (let ((nm (car syms)))
+      (if (not (null (xa-avl-get nm tmap)))
+        (xa-umac-filter-type-syms (cdr syms) tmap (cons (cons t nm) acc))
+        (xa-umac-filter-type-syms (cdr syms) tmap acc)))))
+
 ;; Partition active macros into those ready to compile now (no dependencies on unexpanded macros) and those deferred to later waves.
 (def xa-umac-split-ready (macs all-mset vmap tmap ready defer hseen hacc)
   (if (null macs)
@@ -5919,8 +6017,10 @@
     (let* ((mf (car macs))
            (body (cdr (cdr (cdr mf))))
            (mlex (xa-umac-bind-ps-avl (nth 2 mf) nil))
+           (all-s (xa-umac-all-syms-loop (list body) nil))
            (bsyms0 (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-umac-push-lex-list body mlex nil) nil) nil))
-           (bsyms (xa-umac-filter-data-syms (xa-umac-all-syms-loop (list body) nil) vmap bsyms0))
+           (bsyms1 (xa-umac-filter-data-syms all-s vmap bsyms0))
+           (bsyms (xa-umac-filter-type-syms all-s tmap bsyms1))
            (rr (xa-umac-reach-loop bsyms vmap tmap all-mset nil nil nil)))
       (if (null (car rr))
         (xa-umac-split-ready (cdr macs) all-mset vmap tmap ready (cons mf defer) hseen hacc)
@@ -7121,6 +7221,14 @@
                     (h2 (xa-umac-add-data-ops (cdr (cdr f)) tagf h1))
                     (t1 (xa-avl-put tn tagf tmap)))
                (xa-xao-index-unit-helpers (cdr forms) uid rmap h2 t1 priv-raw pub-raw)))
+            ((and (equal hn "type")
+                  (equal (xa-list-len f) 3)
+                  (or (symbolp (nth 1 f)) (and (pairp (nth 1 f)) (symbolp (car (nth 1 f))))))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
+                    (tn (nth 0 hinfo))
+                    (tagf (cons uid f))
+                    (t1 (xa-avl-put tn tagf tmap)))
+               (xa-xao-index-unit-helpers (cdr forms) uid rmap hmap t1 priv-raw pub-raw)))
             (t (xa-xao-index-unit-helpers (cdr forms) uid rmap hmap tmap priv-raw pub-raw))))
         (xa-xao-index-unit-helpers (cdr forms) uid rmap hmap tmap priv-raw pub-raw)))))
 
@@ -7210,8 +7318,8 @@
         (xa-xao-filter-tagged-data-syms (cdr syms) hmap (cons (cons nil nm) acc))
         (xa-xao-filter-tagged-data-syms (cdr syms) hmap acc)))))
 
-;; Gather initial helper-dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
-(def xa-xao-seed-mac-syms (tmacs hmap acc)
+;; Gather initial helper and type-alias dependency symbols from all exported macros (pulling all symbols if a macro generates `defmacro`).
+(def xa-xao-seed-mac-syms (tmacs hmap tmap acc)
   (if (null tmacs)
     acc
     (let* ((mf (cdr (car tmacs)))
@@ -7221,8 +7329,9 @@
            (all-s (xa-umac-all-syms-loop (list body) nil))
            (acc0 (xa-umac-tag-val-syms bsyms acc))
            (acc1 (xa-xao-filter-tagged-data-syms all-s hmap acc0))
-           (acc2 (if (xa-xao-sym-in-list-p "defmacro" all-s) (xa-umac-tag-val-syms all-s acc1) acc1)))
-      (xa-xao-seed-mac-syms (cdr tmacs) hmap acc2))))
+           (acc1b (xa-umac-filter-type-syms all-s tmap acc1))
+           (acc2 (if (xa-xao-sym-in-list-p "defmacro" all-s) (xa-umac-tag-val-syms all-s acc1b) acc1b)))
+      (xa-xao-seed-mac-syms (cdr tmacs) hmap tmap acc2))))
 
 ;; Collect type, refinement, and ADT-constructor dependencies for a unit-tagged helper form.
 (def xa-xao-tagged-extra-syms (hf hmap)
@@ -7232,6 +7341,8 @@
        (xa-umac-struct-field-type-syms (cdr (cdr hf)) nil))
       ((equal hhd "data")
        (xa-umac-data-var-type-syms (cdr (cdr hf)) nil))
+      ((equal hhd "type")
+       (xa-umac-tag-type-syms (xa-umac-all-syms-loop (list (nth 2 hf)) nil) nil))
       ((or (equal hhd "def") (equal hhd "defun") (equal hhd "def-") (equal hhd "defun-local"))
        (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr hf)))))
               (hlex (xa-umac-bind-ps-avl (nth 2 hf) nil))
@@ -7287,7 +7398,7 @@
                            (uid (car tagf))
                            (hf (cdr tagf))
                            (hhd (string-downcase (str (car hf))))
-                           (is-type (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data")))
+                           (is-type (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")))
                            (hnm0 (string-downcase (str (if (pairp (nth 1 hf)) (car (nth 1 hf)) (nth 1 hf)))))
                            (fkey (cat (str uid) (cat ":" hnm0))))
                       (if is-type
@@ -7537,7 +7648,7 @@
     (if (null tmacs0)
       nil
       (let* ((mmap0 (xa-xao-index-mac-map tmacs0 nil))
-             (todo0 (xa-xao-seed-mac-syms tmacs0 hmap nil))
+             (todo0 (xa-xao-seed-mac-syms tmacs0 hmap tmap nil))
              (helpers0 (xa-xao-reach-all todo0 hmap tmap mmap0 (cons nil nil) (cons nil nil) nil nil))
              (mgset (xa-xao-macgen-set tmacs0 nil)))
         (if (null mgset)
@@ -7552,7 +7663,7 @@
                  (extra-tmacs (xa-xao-harvest-macgen-units uinfos mgset base-forms mset0 rmaps mset0 nil))
                  (tmacs1 (if (null extra-tmacs) tmacs0 (xa-append-fast tmacs0 (reverse extra-tmacs))))
                  (mmap1 (xa-xao-index-mac-map tmacs1 nil))
-                 (todo1 (xa-rev-prepend al-todo (xa-xao-seed-mac-syms tmacs1 hmap nil)))
+                 (todo1 (xa-rev-prepend al-todo (xa-xao-seed-mac-syms tmacs1 hmap tmap nil)))
                  (helpers1 (xa-xao-reach-all todo1 hmap tmap mmap1 (cons nil nil) (cons nil nil) nil nil))
                  (mg-seen (xa-xao-alias-names-set mg-aliases nil))
                  (pal (xa-xao-collect-pub-aliases helpers1 pub-raw mg-seen nil))
