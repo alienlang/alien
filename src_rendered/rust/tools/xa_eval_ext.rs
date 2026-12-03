@@ -7875,10 +7875,10 @@ pub fn xae_mac_derived_p(s: Val, am: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged __mg_ gensyms.
-pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val) -> Val {
+/// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val, gm: Val) -> Val {
     if stk.is_none() {
-        true
+        gm
     } else {
         let x = head(stk);
         let rem = tail(stk);
@@ -7888,29 +7888,36 @@ pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val) -
                 xae_raise(concat("Macro output cannot emit internal symbol ", x.to_string()))
             } else if ((s.len() >= 7) && ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_")) {
                 let id = xae_mac_mgid_loop(s, 5, s.len(), 0);
-                if ((id < 0) || (id == mid)) {
-                    xae_mac_chk_out_loop(rem, args, mid, am, dids)
+                if (id < 0) {
+                    xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                } else if (id == mid) {
+                    xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid))
                 } else {
                     let am2 = (if numberp(am) { xae_mac_ids_put(dids, xae_mac_mg_collect(vec![args], HashMap::new())) } else { am });
-                    if (am2.contains_key(s) || al_truthy(xae_mac_derived_p(s, am2, 7, s.len()))) {
-                        xae_mac_chk_out_loop(rem, args, mid, am2, dids)
+                    if am2.contains_key(s) {
+                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm)
+                    } else if (al_truthy(xae_mac_derived_p(s, am2, 7, s.len())) && al_truthy({
+    let ow = gm.get(s);
+    (ow.is_none() || (ow == mid))
+})) {
+                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid))
                     } else {
                         xae_raise(concat("Macro output cannot emit reserved gensym symbol ", x.to_string()))
                     }
                 }
             } else {
-                xae_mac_chk_out_loop(rem, args, mid, am, dids)
+                xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
             }
         } else if pairp(x) {
             if (symbolp(head(x)) && (string_downcase(head(x).to_string()) == "__xa_vec_lit")) {
-                xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids)
+                xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             } else {
-                xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids)
+                xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)
             }
         } else if vecp(x) {
-            xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), args, mid, am, dids)
+            xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), args, mid, am, dids, gm)
         } else {
-            xae_mac_chk_out_loop(rem, args, mid, am, dids)
+            xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
         }
     }
 }
@@ -8332,9 +8339,9 @@ pub fn xae_mac_bind_args(fixed: Val, rest_sym: Val, args: Val, lenv: Val, mname:
     }
 }
 
-/// Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output.
+/// Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val) -> Val {
+pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val, gm: Val) -> Val {
     let mname = al_at(mrec, 0);
     let fixed = al_at(mrec, 1);
     let rest_sym = al_at(mrec, 2);
@@ -8345,8 +8352,8 @@ pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val) -> Val {
     let _arity = (if (nargs < 0) { true } else { (if (rest_sym.is_none() && (!(nargs == nfix))) { xae_raise(concat("Macro ", mname, " expects ", nfix.to_string(), " arg(s)")) } else { (if ((!rest_sym.is_none()) && (nargs < nfix)) { xae_raise(concat("Macro ", mname, " expects at least ", nfix.to_string(), " arg(s)")) } else { true }) }) });
     let lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname);
     let (res, _ng) = xae_eval_nt(body, lenv, menv);
-    xae_mac_chk_out_loop(vec![res], args, mid, 0, (if (mrec.len() > 4) { al_at(mrec, 4) } else { None }));
-    res
+    let gm2 = xae_mac_chk_out_loop(vec![res], args, mid, 0, (if (mrec.len() > 4) { al_at(mrec, 4) } else { None }), gm);
+    (res, gm2)
 }
 
 /// Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
@@ -8601,11 +8608,11 @@ pub fn xae_mac_exp_expr(expr: Val, mmap: Val, lex: Val, step: Val, mid: Val, tot
             } else if (mmap.contains_key(hn) && (!lex.contains_key(hn))) {
                 if (step >= 256) {
                     xae_raise(concat("Macro expansion depth limit exceeded in ", hn))
-                } else if (tot >= 200000) {
+                } else if (head(tot) >= 200000) {
                     xae_raise("Macro expansion count limit exceeded")
                 } else {
-                    let ex = xae_mac_apply(mmap.get(hn), args, mid, menv);
-                    xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), al_wrap((tot + 1)), menv)
+                    let (ex, gm2) = xae_mac_apply(mmap.get(hn), args, mid, menv, tail(tot));
+                    xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
                 }
             } else {
                 let (na, m1, t1) = xae_mac_exp_list(args, mmap, lex, mid, tot, menv, None);
@@ -8624,10 +8631,11 @@ pub fn xae_mac_exp_top_mac(f: Val, mmap: Val, step: Val, mid: Val, tot: Val, men
             xae_raise(concat("Malformed macro call in ", hn))
         } else if (step >= 256) {
             xae_raise(concat("Macro expansion depth limit exceeded in ", hn))
-        } else if (tot >= 200000) {
+        } else if (head(tot) >= 200000) {
             xae_raise("Macro expansion count limit exceeded")
         } else {
-            xae_mac_exp_top_mac(xae_mac_apply(mmap.get(hn), tail(f), mid, menv), mmap, al_wrap((step + 1)), (mid + 1), al_wrap((tot + 1)), menv)
+            let (ex, gm2) = xae_mac_apply(mmap.get(hn), tail(f), mid, menv, tail(tot));
+            xae_mac_exp_top_mac(ex, mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
         }
     } else {
         (f, mid, tot)
@@ -8858,7 +8866,7 @@ pub fn xae_mac_run_waves(forms: Val, start_id: Val, pass_num: Val) -> Val {
         if (mmap.len() == 0) {
             xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         } else {
-            let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, 0, menv, None);
+            let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect(vec![forms], HashMap::new())), menv, None);
             xae_mac_run_waves(nforms, nid, al_wrap((pass_num + 1)))
         }
     }
