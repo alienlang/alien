@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 742 fns, 0 structs | 104 effectful]
+# [Alien pure view (python) | 748 fns, 0 structs | 104 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8173,21 +8173,32 @@ def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace
 def xa_air_prep_cmod(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn):
     return xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, None)
 
-# Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
-def xa_air_opt_compile_hmod_opts(fast_p, hmod, no_inline_p):
-    hor = (xa_air_ok(hmod) if al_truthy(fast_p) else xa_air_opt_h_mod_opts(hmod, no_inline_p))
-    if al_truthy(xa_air_err_p(hor)):
-        raise RuntimeError(tail(hor))
+# Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
+# function's intermediate forms are live at a time (no materialized H-opt or H2L module).
+def xa_air_opt_hl_fns_loop(fns, data_kinds, acc):
+    if (fns is None):
+        return reverse(acc)
     else:
-        hlr = xa_air_h2l_mod(tail(hor))
+        return xa_air_opt_hl_fns_loop(tail(fns), data_kinds, cons(xa_air_opt_l_fn(xa_air_h2l_fn_with_data(xa_air_opt_h_fn(head(fns)), data_kinds)), acc))
+
+# Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
+# The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
+# final AIR-L functions: the intermediate H/H2L fixpoints only rewrite function effect masks, which no pass
+# before the final fixpoint reads and which the fixpoint recomputes from instructions alone.
+def xa_air_opt_compile_hmod_opts(fast_p, hmod, no_inline_p):
+    if al_truthy(fast_p):
+        hlr = xa_air_h2l_mod(hmod)
         if al_truthy(xa_air_err_p(hlr)):
             raise RuntimeError(tail(hlr))
         else:
-            lor = (hlr if al_truthy(fast_p) else xa_air_opt_l_mod(tail(hlr)))
-            if al_truthy(xa_air_err_p(lor)):
-                raise RuntimeError(tail(lor))
-            else:
-                return tail(lor)
+            return tail(hlr)
+    elif (not (pairp(hmod) and al_eq(head(hmod), sym("air-mod")))):
+        raise RuntimeError("xa-air-opt-h-mod: expected air-mod record")
+    else:
+        hmod1 = (hmod if al_truthy(no_inline_p) else xa_air_opt_h_inline_mod(hmod))
+        data_kinds = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), {})
+        lfns = xa_air_l_fix_effects(xa_air_opt_hl_fns_loop(xa_air_mod_funcs(hmod1), data_kinds, None))
+        return xa_air_mk_mod(xa_air_mod_name(hmod1), xa_air_mod_data(hmod1), lfns, xa_air_mod_attrs(hmod1))
 
 # Optimize and lower an AIR-H module to AIR-L with inlining enabled.
 def xa_air_opt_compile_hmod(fast_p, hmod):
@@ -8580,6 +8591,85 @@ def xa_air_par_compile_fns(funcs, mod_data, fn_lbl_map, data_map, cmod, fast_ra_
         return xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), True)
     else:
         return xa_air_compile_fns_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst0)
+
+# Worker inner loop lowering each raw runtime routine just before compiling it (so only one routine's AIR is live),
+# recording its builtin-closure labels when `bclo-tbl` is set; codegen matches `xa-air-par-compile-chunk-loop`.
+def xa_air_par_rt_lower_compile_loop(rforms, target_s, sigs, bclo_tbl, fn_lbl_map, data_map, mod, sst, sdefs, target, bacc):
+    if (rforms is None):
+        return [mod, sst, sdefs, reverse(bacc)]
+    else:
+        afn = xa_air_rt_lower_routine_sigs(head(rforms), target_s, sigs)
+        nbacc = (bacc if (bclo_tbl is None) else cons(xa_air_rt_fn_bclo_list(afn, bclo_tbl), bacc))
+        res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod, None, al_bool((not (xa_cmod_sandbox_p(mod) is None))), target)
+        if al_truthy(xa_air_err_p(res)):
+            raise RuntimeError(tail(res))
+        else:
+            payload = tail(res)
+            ir_list = nth(0, payload)
+            new_mod = nth(1, payload)
+            opt = (xa_peephole_for_mod(ir_list, new_mod) if al_truthy(xa_cmod_sandbox_p(new_mod)) else xa_peephole_o2(ir_list))
+            nsst = xa_stream_add_fn_ir(opt, 0, sst)
+            nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs)
+            return xa_air_par_rt_lower_compile_loop(tail(rforms), target_s, sigs, bclo_tbl, fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target, nbacc)
+
+# Parallel worker fusing runtime routine lowering with x86-64 codegen; returns the `xa-air-par-compile-chunk`
+# record plus a 12th element: the chunk's per-routine builtin-closure label lists (nil when not collected).
+def xa_air_par_rt_lower_compile_chunk(task):
+    base_id = nth(0, task)
+    chunk_rforms = nth(1, task)
+    mod1b = nth(2, task)
+    fn_lbl_map = nth(3, task)
+    data_map = nth(4, task)
+    sigs = nth(5, task)
+    opts = nth(6, task)
+    m0 = xa_cmod_upd(mod1b, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None)
+    target = xa_air_ra_target_x64()
+    res = xa_air_par_rt_lower_compile_loop(chunk_rforms, head(opts), sigs, tail(opts), fn_lbl_map, data_map, m0, xa_stream_new(0, None), None, target, None)
+    mf = nth(0, res)
+    csst = nth(1, res)
+    cpos0 = head(csst)
+    cpad = xa_align16_pad(cpos0)
+    cpos = al_wrap((cpos0 + cpad))
+    cacc = xa_push_nops(cpad, nth(2, csst))
+    packed = xa_par_pack_cacc(cacc, 0, None, None)
+    return [cpos, nth(0, packed), nth(1, packed), nth(2, packed), nth(2, res), xa_cmod_xcmcold(mf), xa_cmod_xcmsymord(mf), xa_cmod_xcmstrord(mf), xa_cmod_xcmbigord(mf), xa_cmod_xcmquos(mf), xa_cmod_xcmdata(mf), nth(3, res)]
+
+# Re-interleaves the per-chunk lists (element 11 of each round-robin worker result) back into module order.
+def xa_air_rr_unchunk_loop(cvecs, j, n, nworkers, acc):
+    if (j >= n):
+        return reverse(acc)
+    else:
+        return xa_air_rr_unchunk_loop(cvecs, al_wrap((j + 1)), n, nworkers, cons(al_at(al_at(cvecs, (j % nworkers)), al_div(j, nworkers)), acc))
+
+# Collects element 11 of every worker result as a vector per chunk (index = round-robin position).
+def xa_air_rr_chunk_vecs_loop(res_vec, idx, acc):
+    if (idx >= al_len(res_vec)):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_rr_chunk_vecs_loop(res_vec, al_wrap((idx + 1)), cons(xa_air_list_to_vec(nth(11, al_at(res_vec, idx))), acc))
+
+# Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
+# but with lowering fused into the parallel workers instead of serialized on the main thread.
+# Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
+def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_lbl_map, data_map, cmod, sst0):
+    n = xa_list_len(rforms)
+    if ((n >= 48) and (xa_cmod_sandbox_p(cmod) is None)):
+        cmodp = xa_air_preintern_data_loop(mod_data, cmod)
+        cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
+        nworkers = 8
+        id0 = xa_cmod_xcmid(cmodp)
+        tasks = xa_air_split_chunks_rr(rforms, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, sigs, cons(target_s, bclo_tbl))
+        res_vec = pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
+        pos0 = head(sst0)
+        pad0 = xa_align16_pad(pos0)
+        pos0a = al_wrap((pos0 + pad0))
+        acc0a = xa_push_nops(pad0, nth(2, sst0))
+        mpr = xa_par_merge_chunks_opts(res_vec, 0, cmodp, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), True)
+        return [head(mpr), tail(mpr), (None if (bclo_tbl is None) else xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(res_vec, 0, None), 0, n, nworkers, None))]
+    else:
+        fns = xa_air_rt_lower_routines(rforms, target_s, sigs)
+        cpr = xa_air_compile_fns_loop(fns, fn_lbl_map, data_map, cmod, None, sst0)
+        return [head(cpr), tail(cpr), (None if (bclo_tbl is None) else xa_air_rt_fns_bclo_lists(fns, bclo_tbl, None))]
 
 # Compile the AIR ELF `xa_init_program` routine initializing symbols, bignums, quotes, pure/sandbox hooks, and calling `top-fn`.
 def xa_air_compile_init_program(cmod, top_fn, sst):
@@ -9318,11 +9408,12 @@ def xa_air_m4b_extra_roots(cmod, bclo_refs, bclo_tbl):
     return xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, None)
 
 # Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
-def xa_air_m4b_nonjit_stubs_ir(rt_fns):
+# `rt-names` is the name -> t membership map of the kept runtime routines.
+def xa_air_m4b_nonjit_stubs_ir(rt_names):
     a0 = None
-    a1 = (xa_asm(a0, label("rt_sandbox_worker_main"), mov_ri(7, 1), mov_ri(0, 231), syscall()) if (xa_air_rt_find_fn(rt_fns, "rt_sandbox_worker_main") is None) else a0)
-    a2 = (xa_asm(a1, label("rt_w2s_jit_cli_exec"), mov_ri(7, 1), mov_ri(0, 231), syscall()) if (xa_air_rt_find_fn(rt_fns, "rt_w2s_jit_cli_exec") is None) else a1)
-    a3 = (xa_asm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) if (xa_air_rt_find_fn(rt_fns, "rt_w2s_jit_cli_cleanup") is None) else a2)
+    a1 = (xa_asm(a0, label("rt_sandbox_worker_main"), mov_ri(7, 1), mov_ri(0, 231), syscall()) if (xa_sb_has_p("rt_sandbox_worker_main", rt_names) is None) else a0)
+    a2 = (xa_asm(a1, label("rt_w2s_jit_cli_exec"), mov_ri(7, 1), mov_ri(0, 231), syscall()) if (xa_sb_has_p("rt_w2s_jit_cli_exec", rt_names) is None) else a1)
+    a3 = (xa_asm(a2, label("rt_w2s_jit_cli_cleanup"), ret()) if (xa_sb_has_p("rt_w2s_jit_cli_cleanup", rt_names) is None) else a2)
     return reverse(a3)
 
 # Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
@@ -9439,17 +9530,18 @@ def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_q
     bclo_tbl = xa_air_rt_bclo_table()
     er0 = (None if al_truthy(uses_jit_p) else xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
     extra_roots = (cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) if ((not al_truthy(uses_jit_p)) and al_truthy(has_quos_p)) else er0)
-    rt_pr = (xa_air_rt_full_mod_and_lbl_map("x86-64") if al_truthy(uses_jit_p) else (lambda pr1: (cons(head(xa_air_rt_shaken_mod_from_refs_opts("x86-64", u_refs, cons("rt_sandbox_worker_main", extra_roots), None)), tail(pr1)) if ((not (xa_air_rt_find_fn(xa_air_mod_funcs(head(pr1)), "rt_b_xa_jit_sandbox_isolated") is None)) and (xa_air_rt_find_fn(xa_air_mod_funcs(head(pr1)), "rt_sandbox_worker_main") is None)) else pr1))(xa_air_rt_shaken_mod_from_refs_opts("x86-64", u_refs, extra_roots, None)))
-    rt_mod = head(rt_pr)
-    rt_fn_lbl_map = tail(rt_pr)
-    bclo_refs = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0b)))
+    raw = (xa_air_rt_full_raw_and_lbl_map() if al_truthy(uses_jit_p) else (lambda r1: (lambda nm1: ((lambda r2: xa_append_fast(r2, [xa_air_rt_rform_names_map(nth(1, r2), {})]))(xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, cons("rt_sandbox_worker_main", extra_roots))) if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) and (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1)))) else xa_append_fast(r1, [nm1])))(xa_air_rt_rform_names_map(nth(1, r1), {})))(xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, extra_roots)))
+    rt_data = nth(0, raw)
+    rt_rforms = nth(1, raw)
+    rt_fn_lbl_map = nth(3, raw)
     sst0 = xa_stream_new(176, None)
     sst1a = xa_stream_add_ir(xa_air_m4b_trampoline_ir(), 4194304, sst0)
-    sst1 = (xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a) if al_truthy(uses_jit_p) else (lambda stubs: (sst1a if (stubs is None) else xa_stream_add_ir(stubs, 4194304, sst1a)))(xa_air_m4b_nonjit_stubs_ir(xa_air_mod_funcs(rt_mod))))
-    rt_dm = xa_be_x64_build_data_map_loop(xa_air_mod_data(rt_mod), {})
-    rpr = xa_air_par_compile_fns(xa_air_mod_funcs(rt_mod), xa_air_mod_data(rt_mod), rt_fn_lbl_map, rt_dm, cmod0b, None, sst1)
-    cmod0d = head(rpr)
-    sst2 = tail(rpr)
+    sst1 = (xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a) if al_truthy(uses_jit_p) else (lambda stubs: (sst1a if (stubs is None) else xa_stream_add_ir(stubs, 4194304, sst1a)))(xa_air_m4b_nonjit_stubs_ir(nth(4, raw))))
+    rt_dm = xa_be_x64_build_data_map_loop(rt_data, {})
+    rpr = xa_air_par_lower_compile_rt(rt_rforms, "x86-64", nth(2, raw), (None if al_truthy(uses_jit_p) else bclo_tbl), rt_data, rt_fn_lbl_map, rt_dm, cmod0b, sst1)
+    cmod0d = nth(0, rpr)
+    sst2 = nth(1, rpr)
+    bclo_refs = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), rt_data, cmod0b, bclo_tbl)))
     jit_syms = ((lambda rt_data0: (lambda def_lbls: xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None))(xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", True, nth(1, sst2)))))(xa_air_m4b_rt_data_opts(bclo_refs, None)) if al_truthy(uses_jit_p) else None)
     return [cmod0d, sst2, bclo_refs, jit_syms]
 

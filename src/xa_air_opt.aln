@@ -2177,12 +2177,6 @@
        (xa-air-opt-h-inline-dsts-match-p (cdr dsts) (cdr frets))
        nil))))
 
-;; Seeds the caller's used-SSA-name set from existing value-table keys to avoid collisions when cloning.
-(def xa-air-opt-h-inline-seed-used (keys acc)
-  (if (null keys)
-    acc
-    (xa-air-opt-h-inline-seed-used (cdr keys) (xa-sb-put (car keys) t acc))))
-
 ;; Substitutes a cloned callee 'var operand through the inliner's fresh-name/argument map.
 (def xa-air-opt-h-inline-subst-op (opnd subst)
   (if (and (pairp opnd) (eq (car opnd) 'var))
@@ -2589,7 +2583,9 @@
     (if (fx<= nb 0)
       fn
       (let* ((valtbl (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
-             (used-names (xa-air-opt-h-inline-seed-used (map-keys valtbl) (map)))
+             ;; Used-SSA-name set: only ever probed with `xa-sb-has-p` and extended with `xa-sb-put`, so the value
+             ;; table itself (keyed by every existing SSA name) seeds it without copying or sorting its keys.
+             (used-names valtbl)
              (used-bnames (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)))
              (caller-caps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
              (rpo (if (fx= nb 1) (list 0) (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn)))))
@@ -2842,6 +2838,81 @@
   (or (equal opstr "l.eq")  (equal opstr "l.ne")  (equal opstr "l.lt")  (equal opstr "l.le")
       (equal opstr "l.gt")  (equal opstr "l.ge")  (equal opstr "l.ult") (equal opstr "l.ule")
       (equal opstr "l.ugt") (equal opstr "l.uge")))
+
+;; Identify comparison results that the native backends already materialize as full-width 0 or 1.
+(def xa-air-opt-l-cmp-result-p (op valtbl)
+  (and (eq (xa-air-v-op-tag op) 'var)
+       (let ((def-op (str (nth 5 (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))))
+         (or (xa-air-opt-l-cmp-op-p def-op) (equal def-op "l.fcmp")))))
+
+;; Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
+;; including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+(def xa-air-opt-l-unmask-shift-count (op valtbl blocks)
+  (if (not (eq (xa-air-v-op-tag op) 'var))
+    op
+    (let ((ent (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
+      (if (not (equal (str (nth 5 ent)) "l.and"))
+        op
+        (let* ((blk (xa-air-v-blk-at blocks (nth 3 ent)))
+               (ins (xa-air-v-inst-at (xa-air-blk-insts blk) (nth 4 ent)))
+               (args (xa-air-inst-args ins))
+               (a (nth 0 args))
+               (b (nth 1 args)))
+          (cond
+            ((equal a '(imm-i 63)) b)
+            ((equal b '(imm-i 63)) a)
+            (t op)))))))
+
+;; Remove a nearby block from the remaining layout, rebuilding only the short prefix scanned.
+(def xa-air-opt-remove-nearby-block (ord bid budget prefix)
+  (cond
+    ((or (null ord) (fx= budget 0)) nil)
+    ((fx= (car ord) bid) (cons t (xa-rev-prepend prefix (cdr ord))))
+    (t (xa-air-opt-remove-nearby-block (cdr ord) bid (fx- budget 1) (cons (car ord) prefix)))))
+
+;; Recognize a hot single-block loop whose body can fall through to the condition.
+;; Leave the exit immediately after the condition so the only loop branch is the backedge.
+(def xa-air-opt-loop-layout-body (head ord blks bmap)
+  (let* ((term (xa-air-blk-term head))
+         (args (xa-air-term-args term))
+         (take (nth 1 args)))
+    (if (and (equal (str (xa-air-term-op term)) "br") (null (xa-air-v-op-arg2 take)))
+      (let* ((body-id (xa-sb-get-val (xa-air-v-op-arg1 take) bmap))
+             (exit-id (xa-sb-get-val (xa-air-v-op-arg1 (nth 2 args)) bmap))
+             (rest (if (or (null body-id) (fx= body-id 0)) nil
+                     (xa-air-opt-remove-nearby-block ord body-id 8 nil))))
+        (if (and (pairp (cdr rest)) (equal (car (cdr rest)) exit-id))
+          (let* ((body (xa-air-v-blk-at blks body-id))
+                 (attrs (xa-air-blk-attrs body))
+                 (back (xa-air-blk-term body)))
+            (if (and (null (xa-air-blk-params body))
+                     (not (xa-air-v-has-attr-p attrs "cold"))
+                     (not (xa-air-v-has-attr-p attrs "handler"))
+                     (not (xa-air-v-has-attr-p attrs "loop-header"))
+                     (equal (str (xa-air-term-op back)) "jump")
+                     (equal (xa-air-v-op-arg1 (car (xa-air-term-args back))) (xa-air-blk-name head)))
+              (cons body-id (cdr rest)) nil))
+          nil))
+      nil)))
+
+;; Rotate native block layout while leaving every CFG edge and its copies in place.
+;; Record new loop-body alignment in the returned map for the x86-64 emitter.
+(def xa-air-opt-loop-layout (ord blks bmap acc align-m)
+  (if (null ord)
+    (cons (reverse acc) align-m)
+    (let* ((bid (car ord))
+           (blk (xa-air-v-blk-at blks bid))
+           (attrs (xa-air-blk-attrs blk))
+           (rot (if (and (fx> bid 0) (pairp attrs)
+                         (xa-air-v-has-attr-p attrs "loop-header")
+                         (not (xa-air-v-has-attr-p attrs "cold"))
+                         (not (xa-air-v-has-attr-p attrs "handler")))
+                  (xa-air-opt-loop-layout-body blk (cdr ord) blks bmap) nil)))
+      (if (null rot)
+        (xa-air-opt-loop-layout (cdr ord) blks bmap (cons bid acc) align-m)
+        (let ((m (if (null align-m) (map) align-m)))
+          (xa-air-opt-loop-layout (cdr rot) blks bmap (cons bid (cons (car rot) acc))
+            (xa-sb-put (car rot) 'body (xa-sb-put bid 'head m))))))))
 
 ;; Checks whether a single fact ("fix" or fixnum-bounded range) proves an i64 value fits in signed 61 bits.
 (def xa-air-opt-l-fact-fit61-p (f)
@@ -3192,10 +3263,17 @@
           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst next tmp-id (cons ins acc) (or chg sub-chg)))
         (let* ((op (xa-air-inst-op ins))
                (opstr (str op))
-               (args (xa-air-inst-args ins))
+               (args0 (xa-air-inst-args ins))
+               (count0 (if (or (equal opstr "l.shl") (equal opstr "l.shr") (equal opstr "l.sar"))
+                         (nth 1 args0) nil))
+               (count1 (if (null count0) nil (xa-air-opt-l-unmask-shift-count count0 valtbl blocks)))
+               (args (if (eq count0 count1) args0
+                       (list (car args0) (xa-air-opt-subst-op count1 subst))))
                (facts (xa-air-inst-facts ins))
                (src (xa-air-inst-src ins))
                (attrs (xa-air-inst-attrs ins))
+               (sub-chg (or sub-chg (not (eq args args0))))
+               (ins (if (eq args args0) ins (xa-air-mk-inst dsts op args facts src attrs)))
                (d0ty (str (xa-air-v-dst-type (car dsts))))
                (fstore1 (if (and (fx> (map-len fstore-m) 0) (xa-air-opt-l-sr-kills-mem-p ins)) (map) fstore-m))
                (ext1 (if (eq fstore1 fstore-m) ext (list fit61-m alloc-m fstore1))))
@@ -4835,6 +4913,14 @@
              "      (= (s2 i64) (l.shl u (i 3)))\n"
              "      (= (r2 i64) (l.sar s2 (i 3)))\n"
              "      (ret r1 r2)))\n"
+             "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n"
+             "    (block entry ((x i64) (n i64) (w i32))\n"
+             "      (= (m i64) (l.and (i 63) n))\n"
+             "      (jump (shift)))\n"
+             "    (block shift ()\n"
+             "      (= (a i64) (l.shr x m))\n"
+             "      (= (b i32) (l.sar w m))\n"
+             "      (ret a b m)))\n"
              "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n"
              "    (attrs (effects trap))\n"
              "    (block entry ((x i64) (fv val fix))\n"
@@ -4862,6 +4948,7 @@
          (fn-lfb (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_f64_box_barrier")))
          (fn-lss (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_sar_shl_61")))
          (fn-lsd (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_sdivrem_sr")))
+         (fn-lms (if (null lmod) nil (xa-air-opt-st-find-fn lmod "l_masked_shifts")))
          (shl-lvc (if (null fn-lvc) nil (xa-air-opt-st-find-inst fn-lvc "l.shl")))
          (e2e-src "(def sum2 ((x fixnum)) (+ (fx+ x 10) 0)) (sum2 32)")
          (e2e-h0 (xa-air-lower-str "opt_e2e" e2e-src))
@@ -4939,6 +5026,11 @@
                                        (fx= (xa-air-opt-st-count-op fn-lvc "l.add") 0)) "l-valbits-const-fold")
              (xa-air-opt-st-check (and (not (null shl-lvc))
                                        (equal (nth 1 (xa-air-inst-args shl-lvc)) (list 'imm-i 6))) "l-valbits-const-shl6")
+             (xa-air-opt-st-check (and (not (null fn-lms))
+                                       (fx= (xa-air-opt-st-count-op fn-lms "l.and") 1)
+                                       (equal (nth 1 (xa-air-inst-args (xa-air-opt-st-find-inst fn-lms "l.shr"))) '(var "n"))
+                                       (equal (nth 1 (xa-air-inst-args (xa-air-opt-st-find-inst fn-lms "l.sar"))) '(var "n")))
+                                  "l-bypass-mod64-shift-count-only")
              (xa-air-opt-st-check (and (not (null fn-lvc)) (fx= (vec-len (xa-air-fn-blocks fn-lvc)) 2)) "l-valbits-nil-prune")
              (xa-air-opt-st-check (and (not (null fn-sum2)) (fx= (xa-air-opt-st-count-op fn-sum2 "l.val.bits") 3)) "e2e-sum2-const-valbits")
              (xa-air-opt-st-check (and (not (null fn-lud))
