@@ -105701,7 +105701,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (fr (xa-air-opt-h-facts-with-rpo blocks0 blkidx0))
          (rr0 (nth 2 fr))
          (gv (xa-air-opt-gvn (nth 0 fr) blkidx0 rr0 t (xa-air-fn-valtbl fn)))
-         (cr (xa-air-opt-h-cfold-with-rpo (nth 0 gv) blkidx0 (car rr0)))
+         (cr (xa-air-opt-h-cfold-with-rpo (nth 0 gv) blkidx0 (let ((gv-rr (nth 3 gv))) (if (null gv-rr) nil (car gv-rr)))))
          (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx0 (if (cdr cr) nil (nth 3 gv))))
          (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
     (if (or (nth 1 fr) (nth 1 gv) (cdr cr) (nth 2 pr) (cdr dr))
@@ -107903,7 +107903,24 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (xa-air-opt-l-sc-scan-rpo (cdr rpo) blocks blkidx scan-body-p
         (car er) (cdr er) (car br) (cdr br)))))
 
-;; Checks whether a single fact is a lowered AIR-H tag/kind hint safe to drop at AIR-L if absent on rep.
+;; Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
+;; `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
+;; and offset-checked ops); all other facts (ownership, immutability, range, len-of, noescape, unknown) stay protected.
+(def xa-air-opt-l-sc-fact-compat-p (f rep-facts)
+  (cond
+    ((equal f "fix") t)
+    ((and (pairp f) (or (equal (car f) "kind") (equal (car f) "tag")))
+     (xa-air-opt-list-has-eq-p rep-facts f))
+    (t nil)))
+
+;; Checks whether every fact in `facts` is preserved by `rep-facts` during AIR-L block-parameter elimination.
+(def xa-air-opt-l-sc-facts-compat-p (facts rep-facts)
+  (cond
+    ((null facts) t)
+    ((not (xa-air-opt-l-sc-fact-compat-p (car facts) rep-facts)) nil)
+    (t (xa-air-opt-l-sc-facts-compat-p (cdr facts) rep-facts))))
+
+;; Checks whether a single fact is an AIR-L candidate (safe to inspect against `rep-facts`).
 (def xa-air-opt-l-sc-droppable-fact-p (f)
   (or (equal f "fix")
       (and (pairp f) (or (equal (car f) "kind") (equal (car f) "tag")))))
@@ -107963,6 +107980,8 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                     (not (null def-rpo))
                     (fx< def-rpo b-rpo)
                     (xa-air-type-eq-p pty (nth 1 ve))
+                    (xa-air-opt-l-sc-facts-compat-p pfacts (nth 2 ve))
+                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
                     (not (xa-air-v-has-fact-p (nth 2 ve) "unique"))
                     (not (xa-air-v-has-fact-p (nth 2 ve) "young"))
                     (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks)))))
@@ -108210,10 +108229,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (sc-rr (nth 3 sc))
          (gv (xa-air-opt-gvn-opt sc-blks sc-blkidx sc-rr nil valtbl0 has-hnd has-hcase))
          (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) has-hcase) (cons (car gv) nil)))
-         (need-pr (or (nth 2 gv) (cdr tr1)))
-         (pr (if need-pr
-               (xa-air-opt-prune-unreachable-with-rpo (car tr1) sc-blkidx nil)
-               (list (car tr1) sc-blkidx nil (nth 3 gv))))
+         (pr (xa-air-opt-prune-unreachable-with-rpo (car tr1) sc-blkidx (if (cdr tr1) nil (nth 3 gv))))
          (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
@@ -108969,7 +108985,21 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
              "      (jump (b1 x)))\n"
              "    (block b1 ((p val))\n"
              "      (= (n i64) (l.load (type i64) base (i 0)) (facts (len-of p)))\n"
-             "      (ret n))))\n"))
+             "      (ret n)))\n"
+             "  (func l_sc_atomic_tag ((x val)) -> (i64)\n"
+             "    (attrs (effects read sync) (caps))\n"
+             "    (block entry ((x val))\n"
+             "      (jump (b1 x)))\n"
+             "    (block b1 ((p val (tag 1)))\n"
+             "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n"
+             "      (ret v)))\n"
+             "  (func l_sc_atomic_kind ((x val)) -> (i64)\n"
+             "    (attrs (effects read sync) (caps))\n"
+             "    (block entry ((x val))\n"
+             "      (jump (b1 x)))\n"
+             "    (block b1 ((p val (kind pair)))\n"
+             "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n"
+             "      (ret v))))\n"))
          (lp (xa-air-parse-str l-src))
          (lr (if (xa-air-err-p lp) lp (xa-air-opt-l-mod (cdr lp))))
          (lmod (if (xa-air-err-p lr) nil (cdr lr)))
