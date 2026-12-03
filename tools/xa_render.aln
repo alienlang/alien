@@ -2489,6 +2489,76 @@
     (xar-render-cond-list (cdr xs) env stbl lang
       (cons (xar-render-cond (car xs) env stbl lang) acc))))
 
+(def xar-cmp-head-p (hn)
+  (or (equal hn "=") (equal hn "fx=") (equal hn "f64=")
+      (equal hn "<") (equal hn "fx<") (equal hn "f64<")
+      (equal hn "<=") (equal hn "fx<=") (equal hn "f64<=")
+      (equal hn ">") (equal hn "fx>") (equal hn "f64>")
+      (equal hn ">=") (equal hn "fx>=") (equal hn "f64>=")))
+
+(def xar-wrap-al-bool (s lang)
+  (if (or (equal lang "py") (xar-str-eq2 lang "js" "ts"))
+    (cat "al_bool(" s ")")
+    s))
+
+(def xar-raw-bool-call-p (hn n)
+  (or (and (equal hn "not") (fx= n 1))
+      (and (equal hn "null") (fx= n 1))
+      (and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
+      (and (or (equal hn "i64-vecp") (equal hn "f64-vecp") (equal hn "f32-vecp")
+               (equal hn "i32-vecp") (equal hn "u8-vecp"))
+           (fx= n 1))
+      (and (xar-cmp-head-p hn) (fx>= n 2))))
+
+(def xar-py-num-eq-chain (vals acc)
+  (if (or (null vals) (null (cdr vals)))
+    (cond
+      ((null acc) "True")
+      ((null (cdr acc)) (car acc))
+      (t (cat "(" (string-join (reverse acc) " and ") ")")))
+    (xar-py-num-eq-chain (cdr vals)
+      (cons (cat "al_num_eq(" (car vals) ", " (cadr vals) ")") acc))))
+
+;; Render host-boolean primitive calls without al_bool(...) wrapper (returns nil if not such a call).
+;; Used directly in condition position (xar-render-cond) and wrapped with al_bool(...) in value position
+;; for py/js/ts so predicates return True/None (py) or true/null (js/ts) instead of False/false.
+(def xar-render-raw-bool-call (hn args n env stbl lang)
+  (cond
+    ((and (equal hn "not") (fx= n 1))
+     (xar-not-str (xar-render-cond (car args) env stbl lang) lang))
+    ((and (equal hn "null") (fx= n 1))
+     (let ((a0 (xar-render-expr (car args) env stbl lang)))
+       (cond
+         ((equal lang "py") (cat "(" a0 " is None)"))
+         ((xar-str-eq2 lang "js" "ts") (cat "(" a0 " === null)"))
+         (t (cat (xar-wrap-recv a0) ".is_none()")))))
+    ((and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
+     (let ((m (xar-render-expr (car args) env stbl lang))
+           (k (xar-render-expr (cadr args) env stbl lang)))
+       (cond
+         ((equal lang "py") (cat "(" k " in " m ")"))
+         ((xar-str-eq2 lang "js" "ts") (cat (xar-wrap-recv m) ".has(" k ")"))
+         (t (cat (xar-wrap-recv m) ".contains_key(" k ")")))))
+    ((and (or (equal hn "i64-vecp") (equal hn "f64-vecp") (equal hn "f32-vecp")
+              (equal hn "i32-vecp") (equal hn "u8-vecp"))
+          (fx= n 1))
+     (let ((v (xar-render-expr (car args) env stbl lang))
+           (js-ctor (cond ((equal hn "f64-vecp") "Float64Array")
+                          ((equal hn "f32-vecp") "Float32Array")
+                          ((equal hn "i32-vecp") "Int32Array")
+                          ((equal hn "u8-vecp") "Uint8Array")
+                          (t nil))))
+       (cond
+         ((equal lang "py") (cat "isinstance(" v ", list)"))
+         ((xar-str-eq2 lang "js" "ts")
+          (if (null js-ctor) (cat "Array.isArray(" v ")") (cat "(" v " instanceof " js-ctor ")")))
+         (t (cat (xar-sanitize-ident hn "rust" (xar-env-kw env)) "(" v ")")))))
+    ((and (or (equal hn "=") (equal hn "fx=") (equal hn "f64=")) (fx>= n 2) (equal lang "py"))
+     (xar-py-num-eq-chain (xar-render-expr-list args env stbl lang nil) nil))
+    ((and (xar-cmp-head-p hn) (fx>= n 2))
+     (xar-render-infix-raw hn args env stbl lang))
+    (t nil)))
+
 ;; Render EXPR as a host-language boolean condition with Alien truthiness.
 (def xar-render-cond (expr env stbl lang)
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
@@ -2502,8 +2572,13 @@
        (cat "(" (string-join (xar-render-cond-list args env stbl lang nil)
                             (cat " " (xar-cond-op hn lang) " ")) ")"))
       (t
-       (let ((s (xar-render-expr expr env stbl lang)))
-         (if (xar-static-bool-p expr env) s (xar-truthy-call s lang)))))))
+       (let ((rb (if (and (not local) (pairp expr) (symbolp (car expr)))
+                   (xar-render-raw-bool-call hn args n env stbl lang)
+                   nil)))
+         (if (not (null rb))
+           rb
+           (let ((s (xar-render-expr expr env stbl lang)))
+             (if (xar-static-bool-p expr env) s (xar-truthy-call s lang)))))))))
 
 ;; Return true for side-effect-free atomic expressions safe to duplicate in a conditional `or`
 ;; expression.
@@ -2524,15 +2599,17 @@
     (all-bool
      (cat "(" first-s " " (xar-cond-op hn lang) " " rest-s ")"))
     ((and first-bool (equal hn "and"))
-     (xar-lang-case lang
-       (cat "(" rest-s " if " first-s " else None)")
-       (cat "(" first-s " ? " rest-s " : null)")
-       (cat "(if " first-s " { " rest-s " } else { None })")))
+     (let ((fc (xar-render-cond first env stbl lang)))
+       (xar-lang-case lang
+         (cat "(" rest-s " if " fc " else None)")
+         (cat "(" fc " ? " rest-s " : null)")
+         (cat "(if " fc " { " rest-s " } else { None })"))))
     ((and first-bool (equal hn "or"))
-     (xar-lang-case lang
-       (cat "(True if " first-s " else " rest-s ")")
-       (cat "(" first-s " ? true : " rest-s ")")
-       (cat "(if " first-s " { true } else { " rest-s " })")))
+     (let ((fc (xar-render-cond first env stbl lang)))
+       (xar-lang-case lang
+         (cat "(True if " fc " else " rest-s ")")
+         (cat "(" fc " ? true : " rest-s ")")
+         (cat "(if " fc " { true } else { " rest-s " })"))))
     ((equal hn "and")
      (let ((c (xar-truthy-call first-s lang)))
        (xar-lang-case lang
@@ -2585,7 +2662,7 @@
 ;; Master list of `al_*` semantics helpers and `sym` whose calls trigger conditional prelude emission
 ;; and identifier reservation.
 (def xar-helper-names ()
-  (list "al_truthy" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
+  (list "al_truthy" "al_bool" "al_num_eq" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
         "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "sym"))
 
 ;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
@@ -2609,12 +2686,55 @@
            "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n") "")
     (if (has used "al_truthy")
       "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n" "")
+    (if (has used "al_bool")
+      "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n" "")
+    (if (has used "al_num_eq")
+      "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n" "")
     (if (has used "al_or")
       "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n" "")
     (if (has used "al_eq")
-      "def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)\n" "")
+      (cat "def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n"
+           "    if a is b: return True\n"
+           "    if (a is None or a is False) and (b is None or b is False): return True\n"
+           "    return True if (type(a) is int and type(b) is int and a == b) else None\n") "")
     (if (has used "al_equal")
-      "def al_equal(a, b): return a == b  # equal: structural\n" "")
+      (cat "def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n"
+           "    if a is b: return True\n"
+           "    if (a is None or a is False) and (b is None or b is False): return True\n"
+           "    if type(a) is not type(b): return None\n"
+           "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n"
+           "    if isinstance(a, dict):\n"
+           "        if len(a) != len(b): return None\n"
+           "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n"
+           "        for k, v in a.items():\n"
+           "            hit = bm.get((type(k), k))\n"
+           "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n"
+           "        return True\n"
+           "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n"
+           "    return True if a == b else None\n") "")
+    (if (has used "al_div")
+      (cat "def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n"
+           "    if type(a) is int and type(b) is int: return a // b\n"
+           "    if type(a) is float and type(b) is float:\n"
+           "        if b == 0.0:\n"
+           "            if a == 0.0 or a != a: return float(\"nan\")\n"
+           "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n"
+           "        return a / b\n"
+           "    raise TypeError(\"Cannot mix integer and float operands\")\n") "")
+    (if (has used "al_int")
+      (cat "def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n"
+           "    if type(x) is int: return x\n"
+           "    if type(x) is float:\n"
+           "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n"
+           "        return int(x)\n"
+           "    if type(x) is str:\n"
+           "        i, n = 0, len(x)\n"
+           "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n"
+           "        j = i + 1 if i < n and x[i] in \"+-\" else i\n"
+           "        k = j\n"
+           "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n"
+           "        return int(x[i:k]) if k > j else 0\n"
+           "    raise TypeError(\"int: unsupported operand\")\n") "")
     (if (has used "al_at")
       (cat "def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n"
            "    if v is None: return None\n"
@@ -2641,19 +2761,23 @@
         (cat "const sym = (s" (if ts ": string" "") ")" (if ts ": symbol" "") " => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name\n") "")
       (if (has used "al_truthy")
         (cat "const al_truthy = (x" a ") => x !== null && x !== undefined && x !== false; // only nil is false (0, \"\", [] are true)\n") "")
+      (if (has used "al_bool")
+        (cat "const al_bool = (x" a ")" r " => (x ? true : null); // Alien predicates return true or null (nil)\n") "")
       (if (has used "al_or")
         (cat "const al_or = (a" a ", b" a ") => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand\n") "")
       (if (has used "al_eq")
-        (cat "const al_eq = (a" a ", b" a ") => a === b; // eq: identity (numbers by value; string identity is not observable here)\n") "")
+        (cat "const al_eq = (a" a ", b" a ")" r " => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)\n") "")
       (if (has used "al_equal")
-        (cat "function al_equal(a" a ", b" a ")" r " { // equal: structural\n"
+        (cat "function al_equal(a" a ", b" a ")" r " { // equal: structural; returns true or null\n"
              "  if (a === b) return true;\n"
-             "  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));\n"
+             "  if (Array.isArray(a) !== Array.isArray(b)) return null;\n"
+             "  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;\n"
              "  if (a && b && typeof a === \"object\" && typeof b === \"object\") {\n"
+             "    if (a.constructor !== b.constructor) return null;\n"
              "    const ka = Object.keys(a), kb = Object.keys(b);\n"
-             "    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));\n"
+             "    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;\n"
              "  }\n"
-             "  return false;\n"
+             "  return null;\n"
              "}\n") "")
       (if (or (has used "al_at") (has used "al_len") (has used "al_sub"))
         (cat "function al_bytes(s" a ")" r " { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF\n"
@@ -2879,9 +3003,9 @@
     ((equal hn "fxshl") "<<")
     ((equal hn "fxshr") ">>")
     ((or (equal hn "<") (equal hn "fx<") (equal hn "f64<")) "<")
-    ((xar-str-eq2 hn "<=" "fx<=") "<=")
+    ((or (equal hn "<=") (equal hn "fx<=") (equal hn "f64<=")) "<=")
     ((or (equal hn ">") (equal hn "fx>") (equal hn "f64>")) ">")
-    ((xar-str-eq2 hn ">=" "fx>=") ">=")
+    ((or (equal hn ">=") (equal hn "fx>=") (equal hn "f64>=")) ">=")
     ((or (equal hn "=") (equal hn "fx=") (equal hn "f64=") (equal hn "eq") (equal hn "equal"))
      (if (xar-str-eq2 lang "js" "ts")
        "==="
@@ -2914,10 +3038,12 @@
     (cond
       ((fx= n 0)
        (cond
-         ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")) "0")
-         ((or (equal hn "*") (equal hn "fx*") (equal hn "f64*")) "1")
+         ((xar-str-eq2 hn "+" "fx+") (xar-render-int-lit 0 lang))
+         ((equal hn "f64+") "0.0")
+         ((xar-str-eq2 hn "*" "fx*") (xar-render-int-lit 1 lang))
+         ((equal hn "f64*") "1.0")
          ((equal hn "and") (xar-lit-true lang))
-         ((equal hn "or") (xar-lit-false lang))
+         ((equal hn "or") (xar-lit-nil lang))
          (t (cat (xar-sanitize-ident hn lang (xar-env-kw env)) "()"))))
       ((fx= n 1)
        (let ((a0 (xar-render-expr (car args) env stbl lang)))
@@ -2929,6 +3055,15 @@
                 (equal hn "and") (equal hn "or"))
             a0)
            (t (cat (xar-sanitize-ident hn lang (xar-env-kw env)) "(" a0 ")")))))
+      ((and (xar-str-eq2 hn "fxshl" "fxshr") (fx= n 2))
+       ;; x86-64/Alien fixnum shifts mask the shift count by & 63
+       (let* ((a0 (xar-render-expr (car args) env stbl lang))
+              (a1-ast (cadr args))
+              (a1 (xar-render-expr a1-ast env stbl lang))
+              (rhs (if (and (numberp a1-ast) (>= a1-ast 0) (<= a1-ast 63))
+                     a1
+                     (cat "(" a1 " & " (xar-render-int-lit 63 lang) ")"))))
+         (cat "(" a0 " " op " " rhs ")")))
       (t
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
          (cat "(" (string-join vals (cat " " op " ")) ")"))))))
@@ -3055,7 +3190,7 @@
     (reverse acc)
     (let ((kstr (xar-render-quote (car keys) "py")))
       (xar-py-case-key-checks kvar (cdr keys) env
-        (cons (cat kvar " == " kstr) acc)))))
+        (cons (cat "al_equal(" kvar ", " kstr ")") acc)))))
 
 ;; Lower expression-position `(case ...)` in Python to nested ternary expressions respecting
 ;; `else`/`t` defaults.
@@ -3225,11 +3360,11 @@
 ;; special form.
 (def xar-thread-step-ok-p (st)
   (cond
-    ((symbolp st) (and (not (null st)) (not (xar-thread-bad-head-p (string-downcase (str st))))))
+    ((symbolp st) (and (not (null st)) (not (eq st t)) (not (xar-thread-bad-head-p (string-downcase (str st))))))
     ((and (pairp st) (xar-proper-list-p st))
      (let ((shd (car st)))
        (or (pairp shd)
-           (and (symbolp shd) (not (xar-thread-bad-head-p (string-downcase (str shd))))))))
+           (and (symbolp shd) (not (null shd)) (not (eq shd t)) (not (xar-thread-bad-head-p (string-downcase (str shd))))))))
     (t nil)))
 
 ;; Collect all symbols occurring in a `->>` form so synthetic `__th_N` temporaries never capture user
@@ -3304,26 +3439,21 @@
       ((xar-str-eq2 hn "and" "or") (xar-render-andor hn args env stbl lang))
       ((and (equal hn "eq") (fx= n 2))
        (cat "al_eq(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
-      ((and (equal hn "equal") (fx= n 2) (xar-str-eq2 lang "js" "ts"))
+      ((and (equal hn "equal") (fx= n 2) (or (equal lang "py") (xar-str-eq2 lang "js" "ts")))
        (cat "al_equal(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
-      ((and (xar-str-eq2 hn "/" "fx/") (fx>= n 2) (not (equal lang "py")))
+      ((and (equal hn "/") (fx>= n 2))
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (if (equal hn "fx/")
-           (xar-fx-wrap (xar-render-helper-fold "al_div" (cdr vals) (car vals)))
-           (xar-render-helper-fold "al_div" (cdr vals) (car vals)))))
+         (xar-render-helper-fold "al_div" (cdr vals) (car vals))))
+      ((and (equal hn "fx/") (fx>= n 2) (not (equal lang "py")))
+       (let ((vals (xar-render-expr-list args env stbl lang nil)))
+         (xar-fx-wrap (xar-render-helper-fold "al_div" (cdr vals) (car vals)))))
       ((and (xar-str-eq2 hn "mod" "fxmod") (fx>= n 2) (not (equal lang "py")))
        (let ((vals (xar-render-expr-list args env stbl lang nil)))
          (xar-render-helper-fold "al_mod" (cdr vals) (car vals))))
+      ((xar-raw-bool-call-p hn n)
+       (xar-wrap-al-bool (xar-render-raw-bool-call hn args n env stbl lang) lang))
       ((xar-infix-op hn lang)
        (xar-render-infix hn args env stbl lang))
-      ((and (equal hn "not") (fx= n 1))
-       (xar-render-cond expr env stbl lang))
-      ((and (equal hn "null") (fx= n 1))
-       (let ((a0 (xar-render-expr (car args) env stbl lang)))
-         (cond
-           ((equal lang "py") (cat "(" a0 " is None)"))
-           ((xar-str-eq2 lang "js" "ts") (cat "(" a0 " === null)"))
-           (t (cat (xar-wrap-recv a0) ".is_none()")))))
       ((and (equal hn "if") (fx>= n 2))
        (let ((c (xar-render-cond (car args) env stbl lang))
              (th (xar-render-expr (cadr args) env stbl lang))
@@ -3391,32 +3521,10 @@
               ((or (equal hn "i32-vec-sum") (equal hn "u8-vec-sum")) (cat (xar-wrap-recv v) ".reduce((a, b) => a + BigInt(b), 0n)"))
               (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)"))))
            (t (cat (xar-wrap-recv v) ".iter().sum()")))))
-      ((and (or (equal hn "i64-vecp") (equal hn "f64-vecp") (equal hn "f32-vecp")
-                (equal hn "i32-vecp") (equal hn "u8-vecp"))
-            (fx= n 1))
-       (let ((v (xar-render-expr (car args) env stbl lang))
-             (js-ctor (cond ((equal hn "f64-vecp") "Float64Array")
-                            ((equal hn "f32-vecp") "Float32Array")
-                            ((equal hn "i32-vecp") "Int32Array")
-                            ((equal hn "u8-vecp") "Uint8Array")
-                            (t nil))))
-         (cond
-           ((equal lang "py") (cat "isinstance(" v ", list)"))
-           ((xar-str-eq2 lang "js" "ts")
-            (if (null js-ctor) (cat "Array.isArray(" v ")") (cat "(" v " instanceof " js-ctor ")")))
-           (t (cat (xar-sanitize-ident hn "rust" (xar-env-kw env)) "(" v ")")))))
       ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
        (let ((m (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
              (k (xar-render-expr (cadr args) env stbl lang)))
          (cat m ".get(" k ")")))
-      ((and (xar-str-eq2 hn "map-has" "has") (fx= n 2))
-       (let ((m (xar-render-expr (car args) env stbl lang))
-             (k (xar-render-expr (cadr args) env stbl lang)))
-         (cond
-           ((equal lang "py") (cat "(" k " in " m ")"))
-           ((xar-str-eq2 lang "js" "ts")
-            (cat (xar-wrap-recv m) ".has(" k ")"))
-           (t (cat (xar-wrap-recv m) ".contains_key(" k ")")))))
       ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3))
        (let ((fn (xar-env-lookup-str "map-put" env lang))
              (vals (xar-render-expr-list args env stbl lang nil)))
@@ -3466,8 +3574,7 @@
       ((and (equal hn "int") (fx= n 1))
        (let ((x (xar-render-expr (car args) env stbl lang)))
          (cond
-           ((equal lang "py") (cat "int(" x ")"))
-           ((xar-str-eq2 lang "js" "ts") (cat "al_int(" x ")"))
+           ((or (equal lang "py") (xar-str-eq2 lang "js" "ts")) (cat "al_int(" x ")"))
            (t (cat "(" (xar-wrap-recv x) " as i64)")))))
       ((and (equal hn "car") (fx= n 1))
        (cat "head(" (xar-render-expr (car args) env stbl lang) ")"))
@@ -3695,7 +3802,7 @@
     ((null pat) (cat "(" scrut " is None)"))
     ((eq pat t) (cat "(" scrut " is True)"))
     ((or (numberp pat) (f64p pat))
-     (cat "(" scrut " == " (xar-num-lit pat "py") ")"))
+     (cat "al_equal(" scrut ", " (xar-num-lit pat "py") ")"))
     ((stringp pat) (cat "(" scrut " == " (xar-escape-str pat) ")"))
     ((symbolp pat)
      (let ((nm (str pat)))
@@ -3707,9 +3814,9 @@
          (t "True"))))
     ((not (pairp pat)) "True")
     ((and (symbolp (car pat)) (eq (car pat) 'quote))
-     (cat "(" scrut " == " (xar-render-quote (cadr pat) "py") ")"))
+     (cat "al_equal(" scrut ", " (xar-render-quote (cadr pat) "py") ")"))
     ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
-     (cat "(" scrut " == " (xar-render-quote pat "py") ")"))
+     (cat "al_equal(" scrut ", " (xar-render-quote pat "py") ")"))
     ((symbolp (car pat))
      (let* ((hn (str (car pat)))
             (args (cdr pat)))
@@ -3837,6 +3944,124 @@
       (xar-pat-collect-struct-binds-in (cdr fields) (cdr args) access env stbl lang
         (xar-pat-collect-binds-in (car args) facc env stbl lang acc)))))
 
+;; Pattern variable set helpers (for `or`-pattern shared bindings & expansion)
+(def xar-pat-bind-vars-in (pat env stbl acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (let ((nm (str pat)))
+       (if (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
+               (xar-adt-zero-field-in-p pat env stbl))
+         acc
+         (put acc nm t))))
+    ((not (pairp pat)) acc)
+    ((and (symbolp (car pat)) (or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)))
+     acc)
+    ((symbolp (car pat)) (xar-pats-bind-vars-in (cdr pat) env stbl acc))
+    (t acc)))
+
+(def xar-pats-bind-vars-in (ps env stbl acc)
+  (if (null ps)
+    acc
+    (xar-pats-bind-vars-in (cdr ps) env stbl (xar-pat-bind-vars-in (car ps) env stbl acc))))
+
+(def xar-map-same-keys-loop (ks b)
+  (cond
+    ((null ks) t)
+    ((not (has b (car ks))) nil)
+    (t (xar-map-same-keys-loop (cdr ks) b))))
+
+(def xar-map-same-keys-p (a b)
+  (and (fx= (map-len a) (map-len b))
+       (xar-map-same-keys-loop (map-keys a) b)))
+
+(def xar-or-same-vars-loop (ps v0 env stbl)
+  (cond
+    ((null ps) t)
+    ((not (xar-map-same-keys-p v0 (xar-pat-bind-vars-in (car ps) env stbl (map)))) nil)
+    (t (xar-or-same-vars-loop (cdr ps) v0 env stbl))))
+
+(def xar-or-same-vars-in-p (ps env stbl)
+  (if (null ps)
+    nil
+    (let ((v0 (xar-pat-bind-vars-in (car ps) env stbl (map))))
+      (xar-or-same-vars-loop (cdr ps) v0 env stbl))))
+
+(def xar-shared-add-vars (ks rmap shared)
+  (if (null ks)
+    shared
+    (let* ((k (car ks))
+           (v (get rmap k)))
+      (xar-shared-add-vars (cdr ks) rmap (if (null v) shared (put shared k v))))))
+
+(def xar-pat-has-or-binds-in-p (pat env stbl)
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) nil)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) nil)
+    ((equal (str (car pat)) "or")
+     (fx> (map-len (xar-pats-bind-vars-in (cdr pat) env stbl (map))) 0))
+    (t (xar-pats-has-or-binds-in-p (cdr pat) env stbl))))
+
+(def xar-pats-has-or-binds-in-p (ps env stbl)
+  (cond
+    ((null ps) nil)
+    ((xar-pat-has-or-binds-in-p (car ps) env stbl) t)
+    (t (xar-pats-has-or-binds-in-p (cdr ps) env stbl))))
+
+(def xar-pat-cart-prepend-one (h tails acc)
+  (if (null tails)
+    (reverse acc)
+    (xar-pat-cart-prepend-one h (cdr tails) (cons (cons h (car tails)) acc))))
+
+(def xar-pat-cart-prepend (heads tails acc)
+  (if (null heads)
+    acc
+    (xar-pat-cart-prepend (cdr heads) tails
+      (xar-append-fast acc (xar-pat-cart-prepend-one (car heads) tails nil)))))
+
+(def xar-pat-expand-args (args env stbl)
+  (if (null args)
+    (list nil)
+    (let ((h-alts (xar-pat-expand-ors-in (car args) env stbl))
+          (t-alts (xar-pat-expand-args (cdr args) env stbl)))
+      (xar-pat-cart-prepend h-alts t-alts nil))))
+
+(def xar-pat-wrap-head (hd combos acc)
+  (if (null combos)
+    (reverse acc)
+    (xar-pat-wrap-head hd (cdr combos) (cons (cons hd (car combos)) acc))))
+
+(def xar-pat-expand-or-list (ps env stbl acc)
+  (if (null ps)
+    acc
+    (xar-pat-expand-or-list (cdr ps) env stbl
+      (xar-append-fast acc (xar-pat-expand-ors-in (car ps) env stbl)))))
+
+(def xar-pat-expand-ors-in (pat env stbl)
+  (cond
+    ((not (xar-pat-has-or-binds-in-p pat env stbl)) (list pat))
+    ((equal (str (car pat)) "or") (xar-pat-expand-or-list (cdr pat) env stbl nil))
+    (t (xar-pat-wrap-head (car pat) (xar-pat-expand-args (cdr pat) env stbl) nil))))
+
+(def xar-or-plain-clauses (alts body rem)
+  (if (null alts)
+    rem
+    (cons (cons (car alts) body) (xar-or-plain-clauses (cdr alts) body rem))))
+
+(def xar-negate-cond-list (conds lang acc)
+  (if (null conds)
+    (reverse acc)
+    (let* ((c (car conds))
+           (nc (if (equal lang "py") (cat "(not " c ")") (cat "(!" (xar-wrap-recv c) ")"))))
+      (xar-negate-cond-list (cdr conds) lang (cons nc acc)))))
+
+(def xar-prepend-prev-negs (prev-conds cond-s lang)
+  (if (null prev-conds)
+    cond-s
+    (let ((negs (xar-negate-cond-list (reverse prev-conds) lang nil))
+          (sep (if (equal lang "py") " and " " && ")))
+      (cat "(" (string-join (xar-append-fast negs (list cond-s)) sep) ")"))))
+
 ;; Split a `match` clause into `(values pattern has-guard guard-expr body-forms)`, handling optional
 ;; `:when` guards.
 (def xar-split-match-clause (cl)
@@ -3863,29 +4088,63 @@
           (values (reverse acc-p) t to-e abody))
         (xar-split-recv-clauses (cdr clauses) (cons cl acc-p))))))
 
+(def xar-pat-is-adt-in-p (pat env stbl)
+  (cond
+    ((and (pairp pat) (symbolp (car pat)) (equal (str (car pat)) "or"))
+     (xar-pats-any-adt-in-p (cdr pat) env stbl))
+    ((and (pairp pat) (symbolp (car pat)) (xar-adt-ctor-head-p (str (car pat)) env stbl))
+     t)
+    ((and (symbolp pat)
+          (let ((sn (string-downcase (str pat))))
+            (and (not (equal sn "_")) (not (equal sn "else"))
+                 (not (equal sn "t")) (not (equal sn "nil"))
+                 (xar-adt-ctor-head-p (str pat) env stbl))))
+     t)
+    (t nil)))
+
+(def xar-pats-any-adt-in-p (ps env stbl)
+  (cond
+    ((null ps) nil)
+    ((xar-pat-is-adt-in-p (car ps) env stbl) t)
+    (t (xar-pats-any-adt-in-p (cdr ps) env stbl))))
+
 ;; Detect whether any clause in a `match` discriminates on an ADT variant (so bare `t` acts as a
 ;; wildcard fallback rather than boolean true).
 (def xar-match-adt-in-p (clauses env stbl)
   (if (or (null clauses) (null stbl))
     nil
     (let ((cl (car clauses)))
-      (if (not (pairp cl))
-        (xar-match-adt-in-p (cdr clauses) env stbl)
-        (let ((pat (car cl)))
-          (cond
-            ((and (pairp pat) (symbolp (car pat)) (xar-adt-ctor-head-p (str (car pat)) env stbl))
-             t)
-            ((and (symbolp pat)
-                  (let ((sn (string-downcase (str pat))))
-                    (and (not (equal sn "_")) (not (equal sn "else"))
-                         (not (equal sn "t")) (not (equal sn "nil"))
-                         (xar-adt-ctor-head-p (str pat) env stbl))))
-             t)
-            (t (xar-match-adt-in-p (cdr clauses) env stbl))))))))
+      (cond
+        ((not (pairp cl)) (xar-match-adt-in-p (cdr clauses) env stbl))
+        ((xar-pat-is-adt-in-p (car cl) env stbl) t)
+        (t (xar-match-adt-in-p (cdr clauses) env stbl))))))
 
 ;; Top-level wrapper checking whether a `match` clause list matches on ADT variants.
 (def xar-match-adt-p (clauses stbl)
   (xar-match-adt-in-p clauses nil stbl))
+
+(def xar-py-wrap-pat-guard (bnds guard env stbl)
+  (if (null bnds)
+    (xar-render-cond guard env stbl "py")
+    (bind (ps as env2) (xar-py-pat-binds-prep bnds env nil nil)
+      (let ((gstr (xar-render-cond guard env2 stbl "py")))
+        (cat "(lambda " (string-join ps ", ") ": " gstr ")("
+             (string-join as ", ") ")")))))
+
+(def xar-py-match-expr-or-alts (mv alts guard body rem env stbl is-adt prev-conds)
+  (if (null alts)
+    (xar-py-match-expr-loop mv rem env stbl is-adt)
+    (let* ((pat (car alts))
+           (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+           (cond-s (if is-wild "True" (xar-pat-expr-cond-in pat mv env stbl)))
+           (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat mv env stbl "py" nil))))
+           (b-expr (xar-py-wrap-pat-binds bnds body env stbl))
+           (g-expr (xar-py-wrap-pat-guard bnds guard env stbl))
+           (c1 (if (equal cond-s "True") g-expr (cat "(" cond-s " and " g-expr ")")))
+           (full-cond (xar-prepend-prev-negs prev-conds c1 "py")))
+      (cat "(" b-expr " if " full-cond " else "
+        (xar-py-match-expr-or-alts mv (cdr alts) guard body rem env stbl is-adt
+          (cons cond-s prev-conds)) ")"))))
 
 ;; Lower expression-position `(match ...)` in Python into nested ternary expressions with optional
 ;; `:when` guards and pattern bindings.
@@ -3897,24 +4156,26 @@
       (if (not (pairp cl))
         (xar-py-match-expr-loop mv rem env stbl is-adt)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
-          (let* ((body (if (null raw-body) (list nil) raw-body))
-                 (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
-                 (cond-s (if is-wild "True" (xar-pat-expr-cond-in pat mv env stbl)))
-                 (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat mv env stbl "py" nil))))
-                 (b-expr (xar-py-wrap-pat-binds bnds body env stbl))
-                 (g-expr (if has-g
-                           (let ((g0 (xar-py-wrap-pat-binds bnds (list guard) env stbl)))
-                             (if (xar-static-bool-p guard env) g0 (xar-truthy-call g0 "py")))
-                           nil))
-                 (full-cond
-                   (cond
-                     ((not has-g) cond-s)
-                     ((equal cond-s "True") g-expr)
-                     (t (cat "(" cond-s " and " g-expr ")")))))
-            (if (and (not has-g) (equal cond-s "True"))
-              b-expr
-              (cat "(" b-expr " if " full-cond " else "
-                (xar-py-match-expr-loop mv rem env stbl is-adt) ")"))))))))
+          (let ((body (if (null raw-body) (list nil) raw-body)))
+            (if (xar-pat-has-or-binds-in-p pat env stbl)
+              (let ((alts (xar-pat-expand-ors-in pat env stbl)))
+                (if has-g
+                  (xar-py-match-expr-or-alts mv alts guard body rem env stbl is-adt nil)
+                  (xar-py-match-expr-loop mv (xar-or-plain-clauses alts body rem) env stbl is-adt)))
+              (let* ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+                     (cond-s (if is-wild "True" (xar-pat-expr-cond-in pat mv env stbl)))
+                     (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat mv env stbl "py" nil))))
+                     (b-expr (xar-py-wrap-pat-binds bnds body env stbl))
+                     (g-expr (if has-g (xar-py-wrap-pat-guard bnds guard env stbl) nil))
+                     (full-cond
+                       (cond
+                         ((not has-g) cond-s)
+                         ((equal cond-s "True") g-expr)
+                         (t (cat "(" cond-s " and " g-expr ")")))))
+                (if (and (not has-g) (equal cond-s "True"))
+                  b-expr
+                  (cat "(" b-expr " if " full-cond " else "
+                    (xar-py-match-expr-loop mv rem env stbl is-adt) ")"))))))))))
 
 ;; Lower expression-position `(recv-match ...)` in Python using `recv()` or `recv_timeout(...)` with
 ;; an `:after` timeout branch.
@@ -3987,11 +4248,33 @@
     ((xar-py-pat-has-binds-in-p (car ps) env stbl) t)
     (t (xar-py-pats-any-bind-in-p (cdr ps) env stbl))))
 
+;; Flatten nested (cons p1 (cons p2 ... tail)) for Python PEP 634 sequence patterns.
+;; Returns (values heads-list tail-pat ok-p). Valid PEP 634 tails: nil, 'nil, (list ...), _, else, or bare var.
+(def xar-py-cons-flatten (pat env stbl acc)
+  (cond
+    ((and (pairp pat) (symbolp (car pat)) (equal (str (car pat)) "cons")
+          (fx= (xar-proper-list-len (cdr pat)) 2))
+     (xar-py-cons-flatten (cadr (cdr pat)) env stbl (cons (car (cdr pat)) acc)))
+    ((or (null pat) (and (symbolp pat) (equal (str pat) "nil"))
+         (and (pairp pat) (symbolp (car pat)) (eq (car pat) 'quote) (null (cadr pat))))
+     (values (reverse acc) nil t))
+    ((and (pairp pat) (symbolp (car pat)) (equal (str (car pat)) "list")
+          (xar-proper-list-p (cdr pat)))
+     (values (xar-append-fast (reverse acc) (cdr pat)) nil t))
+    ((and (symbolp pat) (xar-str-eq2 (str pat) "_" "else"))
+     (values (reverse acc) '_ t))
+    ((xar-py-pat-is-var-in-p pat env stbl)
+     (values (reverse acc) pat t))
+    (t (values nil nil nil))))
+
+;; Python PEP 634 `case 0:` / `case 1:` / `case 1.0:` uses `==`, conflating bool/int/float.
+;; Reject bare and quoted numeric literals here so Python falls back to the `al_equal` if-chain!
 ;; Check whether a pattern can be compiled directly to a Python 3.10+ `match`/`case` pattern without
 ;; losing semantics or irrefutability rules.
 (def xar-py-pat-can-match-in-p (pat env stbl is-last)
   (cond
-    ((or (null pat) (eq pat t) (numberp pat) (xar-finite-f64-p pat) (stringp pat)) t)
+    ((or (null pat) (eq pat t) (stringp pat)) t)
+    ((or (numberp pat) (f64p pat)) nil)
     ((symbolp pat)
      (let ((nm (str pat)))
        (or (equal nm "_") (equal nm "else") (equal nm "nil") (equal nm "t")
@@ -4000,19 +4283,21 @@
     ((not (pairp pat)) nil)
     ((and (symbolp (car pat)) (eq (car pat) 'quote))
      (or (symbolp (cadr pat)) (null (cadr pat)) (eq (cadr pat) t)
-         (numberp (cadr pat)) (stringp (cadr pat))))
+         (stringp (cadr pat))))
     ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit)) nil)
     ((symbolp (car pat))
      (let* ((hn (str (car pat)))
             (args (cdr pat)))
        (cond
          ((equal hn "or")
-          (and (not (xar-py-pats-any-bind-in-p args env stbl))
+          (and (xar-or-same-vars-in-p args env stbl)
                (xar-py-pats-no-quote-p args)
                (xar-py-pats-can-match-in-p args env stbl is-last)))
          ((equal hn "cons")
-          (and (fx= (xar-proper-list-len args) 2)
-               (xar-py-pats-can-match-in-p args env stbl t)))
+          (if (fx= (xar-proper-list-len args) 2)
+            (bind (heads _tail ok-f) (xar-py-cons-flatten pat env stbl nil)
+              (and ok-f (xar-py-pats-can-match-in-p heads env stbl t)))
+            nil))
          ((xar-str-eq2 hn "list" "vec")
           (xar-py-pats-can-match-in-p args env stbl t))
          ((xar-stbl-has-in-p hn env stbl)
@@ -4067,63 +4352,103 @@
                        (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env))))
         (values cand nenv (fx+ gid 1))))))
 
-;; Compile Python `match` pattern -> (values pat-str guards-rev env gid)
-(def xar-py-compile-pat (pat env stbl guards gid)
+(def xar-str-list-has-p (xs s)
   (cond
-    ((null pat) (values "None" guards env gid))
-    ((eq pat t) (values "True" guards env gid))
-    ((or (numberp pat) (f64p pat)) (values (xar-num-lit pat "py") guards env gid))
-    ((stringp pat) (values (xar-escape-str pat) guards env gid))
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xar-str-list-has-p (cdr xs) s))))
+
+(def xar-py-star-norm-lines (svs lvl acc)
+  (if (null svs)
+    (bytes-concat (reverse acc))
+    (let ((v (car svs)))
+      (xar-py-star-norm-lines (cdr svs) lvl
+        (cons (cat (xar-indent lvl) v " = " v " or None\n") acc)))))
+
+(def xar-py-star-guard-args (svs acc)
+  (if (null svs)
+    (reverse acc)
+    (xar-py-star-guard-args (cdr svs) (cons (cat "(" (car svs) " or None)") acc))))
+
+;; Compile Python `match` pattern -> (values pat-str guards-rev star-vars-rev env gid)
+;; `shared` maps bound symbol names from earlier `or` alternatives to their already-allocated rendered names.
+;; `stars` collects capture variable names bound via `*rest` so empty `[]` is normalized to `None` (Alien `nil`).
+(def xar-py-compile-pat-in (pat env stbl guards stars gid shared)
+  (cond
+    ((null pat) (values "None" guards stars env gid))
+    ((eq pat t) (values "True" guards stars env gid))
+    ((or (numberp pat) (f64p pat)) (values (xar-num-lit pat "py") guards stars env gid))
+    ((stringp pat) (values (xar-escape-str pat) guards stars env gid))
     ((symbolp pat)
      (let ((nm (str pat)))
        (cond
-         ((xar-str-eq2 nm "_" "else") (values "_" guards env gid))
-         ((equal nm "nil") (values "None" guards env gid))
-         ((equal nm "t") (values "True" guards env gid))
+         ((xar-str-eq2 nm "_" "else") (values "_" guards stars env gid))
+         ((equal nm "nil") (values "None" guards stars env gid))
+         ((equal nm "t") (values "True" guards stars env gid))
          ((xar-adt-zero-field-in-p pat env stbl)
-          (values (cat (xar-lookup-pascal-in nm env stbl (xar-stbl-kw stbl "py") "py") "()") guards env gid))
+          (values (cat (xar-lookup-pascal-in nm env stbl (xar-stbl-kw stbl "py") "py") "()") guards stars env gid))
+         ((and (not (null shared)) (has shared nm))
+          (values (get shared nm) guards stars env gid))
          (t
           (bind (vn env2) (xar-env-alloc pat env "py" t)
-            (values vn guards env2 gid))))))
+            (values vn guards stars env2 gid))))))
     ((and (pairp pat) (symbolp (car pat)) (eq (car pat) 'quote))
      (let ((qv (cadr pat)))
        (cond
-         ((null qv) (values "None" guards env gid))
-         ((eq qv t) (values "True" guards env gid))
-         ((or (numberp qv) (f64p qv)) (values (xar-num-lit qv "py") guards env gid))
-         ((stringp qv) (values (xar-escape-str qv) guards env gid))
+         ((null qv) (values "None" guards stars env gid))
+         ((eq qv t) (values "True" guards stars env gid))
+         ((or (numberp qv) (f64p qv)) (values (xar-num-lit qv "py") guards stars env gid))
+         ((stringp qv) (values (xar-escape-str qv) guards stars env gid))
          (t
           (bind (gv env2 gid2) (xar-py-fresh-temp gid env)
             (let ((gcond (cat gv " == " (xar-render-quote qv "py"))))
-              (values gv (cons gcond guards) env2 gid2)))))))
+              (values gv (cons gcond guards) stars env2 gid2)))))))
     ((and (pairp pat) (symbolp (car pat)))
      (let* ((hn (str (car pat)))
             (args (cdr pat)))
        (cond
          ((equal hn "or")
-          (bind (ps g2 env2 gid2) (xar-py-compile-pat-list args env stbl guards gid nil)
-            (values (string-join ps " | ") g2 env2 gid2)))
+          (if (null args)
+            (values "_" guards stars env gid)
+            (bind (p0 g1 s1 env1 gid1) (xar-py-compile-pat-in (car args) env stbl guards stars gid shared)
+              (let* ((v0 (xar-pat-bind-vars-in (car args) env stbl (map)))
+                     (or-sh (xar-shared-add-vars (map-keys v0) (xar-env-rmap env1) (if (null shared) (map) shared))))
+                (bind (ps g2 s2 env2 gid2) (xar-py-compile-pat-list-in (cdr args) env1 stbl g1 s1 gid1 or-sh (list p0))
+                  (values (string-join ps " | ") g2 s2 env2 gid2))))))
          ((equal hn "cons")
-          (bind (p0 g1 env1 gid1) (xar-py-compile-pat (car args) env stbl guards gid)
-            (bind (p1 g2 env2 gid2) (xar-py-compile-pat (cadr args) env1 stbl g1 gid1)
-              (let ((rest-p (if (equal p1 "_") "*_" (cat "*" p1))))
-                (values (cat "[" p0 ", " rest-p "]") g2 env2 gid2)))))
-         ((xar-str-eq2 hn "list" "vec")
-          (bind (ps g2 env2 gid2) (xar-py-compile-pat-list args env stbl guards gid nil)
-            (values (cat "[" (string-join ps ", ") "]") g2 env2 gid2)))
+          (bind (heads tail-pat _ok) (xar-py-cons-flatten pat env stbl nil)
+            (bind (ps g1 s1 env1 gid1) (xar-py-compile-pat-list-in heads env stbl guards stars gid shared nil)
+              (if (null tail-pat)
+                (values (cat "[" (string-join ps ", ") "]") g1 s1 env1 gid1)
+                (bind (tstr g2 s2 env2 gid2) (xar-py-compile-pat-in tail-pat env1 stbl g1 s1 gid1 shared)
+                  (let* ((is-w (equal tstr "_"))
+                         (rest-p (if is-w "*_" (cat "*" tstr)))
+                         (s3 (if (or is-w (xar-str-list-has-p s2 tstr)) s2 (cons tstr s2))))
+                    (values (cat "[" (string-join (xar-append-fast ps (list rest-p)) ", ") "]") g2 s3 env2 gid2)))))))
+         ((equal hn "list")
+          (if (null args)
+            (values "None" guards stars env gid)
+            (bind (ps g2 s2 env2 gid2) (xar-py-compile-pat-list-in args env stbl guards stars gid shared nil)
+              (values (cat "[" (string-join ps ", ") "]") g2 s2 env2 gid2))))
+         ((equal hn "vec")
+          (bind (ps g2 s2 env2 gid2) (xar-py-compile-pat-list-in args env stbl guards stars gid shared nil)
+            (values (cat "[" (string-join ps ", ") "]") g2 s2 env2 gid2)))
          (t
           (let ((sname (xar-lookup-pascal-in hn env stbl (xar-stbl-kw stbl "py") "py")))
-            (bind (ps g2 env2 gid2) (xar-py-compile-pat-list args env stbl guards gid nil)
-              (values (cat sname "(" (string-join ps ", ") ")") g2 env2 gid2)))))))
-    (t (values "_" guards env gid))))
+            (bind (ps g2 s2 env2 gid2) (xar-py-compile-pat-list-in args env stbl guards stars gid shared nil)
+              (values (cat sname "(" (string-join ps ", ") ")") g2 s2 env2 gid2)))))))
+    (t (values "_" guards stars env gid))))
 
 ;; Compile a list of sub-patterns for Python native `match`, threading guard expressions, lexical env,
 ;; and temp IDs.
-(def xar-py-compile-pat-list (pats env stbl guards gid acc)
+(def xar-py-compile-pat-list-in (pats env stbl guards stars gid shared acc)
   (if (null pats)
-    (values (reverse acc) guards env gid)
-    (bind (ps g2 env2 gid2) (xar-py-compile-pat (car pats) env stbl guards gid)
-      (xar-py-compile-pat-list (cdr pats) env2 stbl g2 gid2 (cons ps acc)))))
+    (values (reverse acc) guards stars env gid)
+    (bind (ps g2 s2 env2 gid2) (xar-py-compile-pat-in (car pats) env stbl guards stars gid shared)
+      (xar-py-compile-pat-list-in (cdr pats) env2 stbl g2 s2 gid2 shared (cons ps acc)))))
+
+(def xar-py-compile-pat (pat env stbl guards gid)
+  (xar-py-compile-pat-in pat env stbl guards nil gid nil))
 
 ;; Emit Python 3.10+ `case <pat> [if <guards>]:` blocks for every clause of a native `match`
 ;; statement.
@@ -4136,17 +4461,22 @@
         (xar-render-py-match-clauses rem mode lvl env stbl is-adt acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
           (let ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t)))))
-            (bind (pstr guards0 env2 _gid) (if is-wild
-                                             (values "_" nil env 0)
-                                             (xar-py-compile-pat pat env stbl nil 0))
-              (let* ((guards (if has-g
-                               (cons (xar-render-cond guard env2 stbl "py") guards0)
-                               guards0))
+            (bind (pstr guards0 stars0 env2 _gid) (if is-wild
+                                                   (values "_" nil nil env 0)
+                                                   (xar-py-compile-pat pat env stbl nil 0))
+              (let* ((svs (reverse stars0))
+                     (g0 (if has-g (xar-render-cond guard env2 stbl "py") nil))
+                     (g1 (if (and has-g (not (null svs)))
+                           (cat "(lambda " (string-join svs ", ") ": " g0 ")("
+                                (string-join (xar-py-star-guard-args svs nil) ", ") ")")
+                           g0))
+                     (guards (if has-g (cons g1 guards0) guards0))
                      (pad (xar-indent lvl))
                      (gstr (if (null guards) "" (cat " if " (string-join (reverse guards) " and "))))
                      (hdr (cat pad "case " pstr gstr ":\n"))
+                     (norm-s (xar-py-star-norm-lines svs (fx+ lvl 1) nil))
                      (b1 (if (null raw-body) (list nil) raw-body))
-                     (bstr (xar-render-stmts b1 mode (fx+ lvl 1) env2 stbl "py" nil)))
+                     (bstr (cat norm-s (xar-render-stmts b1 mode (fx+ lvl 1) env2 stbl "py" nil))))
                 (xar-render-py-match-clauses rem mode lvl env stbl is-adt
                   (cons bstr (cons hdr acc)))))))))))
 
@@ -4253,6 +4583,108 @@
         hdr
         (cat "(" (string-join (cons hdr subs) " && ") ")")))))
 
+;; Dedicated Rust predicate renderer for non-ADT `if`-chain match fallback (never emits JS syntax!)
+(def xar-rust-and-parts (parts)
+  (cond
+    ((null parts) "true")
+    ((null (cdr parts)) (car parts))
+    (t (cat "(" (string-join parts " && ") ")"))))
+
+(def xar-rust-keep-nontrivial (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xar-rust-keep-nontrivial (cdr xs)
+      (if (equal (car xs) "true") acc (cons (car xs) acc)))))
+
+(def xar-rust-pat-cond-in (pat scrut env stbl)
+  (cond
+    ((null pat) (cat (xar-wrap-recv scrut) ".is_none()"))
+    ((eq pat t) (cat "(" scrut " == true)"))
+    ((or (numberp pat) (f64p pat))
+     (cat "(" scrut " == " (xar-num-lit pat "rust") ")"))
+    ((stringp pat) (cat "(" scrut " == " (xar-escape-str pat) ")"))
+    ((symbolp pat)
+     (let ((nm (str pat)))
+       (cond
+         ((equal nm "nil") (cat (xar-wrap-recv scrut) ".is_none()"))
+         ((equal nm "t") (cat "(" scrut " == true)"))
+         ((xar-adt-zero-field-in-p pat env stbl)
+          (xar-rust-pat-struct-in nm nil nil scrut env stbl))
+         (t "true"))))
+    ((not (pairp pat)) "true")
+    ((and (symbolp (car pat)) (eq (car pat) 'quote))
+     (cat "(" scrut " == " (xar-render-quote (cadr pat) "rust") ")"))
+    ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
+     (cat "(" scrut " == " (xar-render-quote pat "rust") ")"))
+    ((symbolp (car pat))
+     (let* ((hn (str (car pat)))
+            (args (cdr pat)))
+       (cond
+         ((equal hn "or") (xar-rust-pat-or-in args scrut env stbl nil))
+         ((equal hn "cons")
+          (if (fx= (xar-proper-list-len args) 2)
+            (let* ((c0 (xar-rust-pat-cond-in (car args) (cat "head(" scrut ")") env stbl))
+                   (c1 (xar-rust-pat-cond-in (cadr args) (cat "tail(" scrut ")") env stbl))
+                   (ps (xar-rust-keep-nontrivial (list (cat "is_pair(" scrut ")") c0 c1) nil)))
+              (xar-rust-and-parts ps))
+            "false"))
+         ((equal hn "list") (xar-rust-pat-list-in args scrut env stbl))
+         ((equal hn "vec")
+          (xar-rust-pat-vec-in args 0 (xar-proper-list-len args) scrut env stbl nil))
+         ((xar-stbl-has-in-p hn env stbl)
+          (xar-rust-pat-struct-in hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl))
+         (t "false"))))
+    (t "false")))
+
+(def xar-rust-pat-or-in (pats scrut env stbl acc)
+  (if (null pats)
+    (if (null acc) "false" (cat "(" (string-join (reverse acc) " || ") ")"))
+    (xar-rust-pat-or-in (cdr pats) scrut env stbl
+      (cons (xar-rust-pat-cond-in (car pats) scrut env stbl) acc))))
+
+(def xar-rust-pat-list-in (pats scrut env stbl)
+  (if (null pats)
+    (cat (xar-wrap-recv scrut) ".is_none()")
+    (let* ((c0 (xar-rust-pat-cond-in (car pats) (cat "head(" scrut ")") env stbl))
+           (c1 (xar-rust-pat-list-in (cdr pats) (cat "tail(" scrut ")") env stbl))
+           (ps (xar-rust-keep-nontrivial (list (cat "is_pair(" scrut ")") c0 c1) nil)))
+      (xar-rust-and-parts ps))))
+
+(def xar-rust-pat-vec-in (pats idx n scrut env stbl acc)
+  (if (null pats)
+    (let* ((hdr (cat "is_vec(" scrut ") && " (xar-wrap-recv scrut) ".len() == " (str n)))
+           (subs (xar-rust-keep-nontrivial (reverse acc) nil)))
+      (cat "(" (string-join (cons hdr subs) " && ") ")"))
+    (xar-rust-pat-vec-in (cdr pats) (fx+ idx 1) n scrut env stbl
+      (cons (xar-rust-pat-cond-in (car pats) (cat scrut "[" (str idx) "]") env stbl) acc))))
+
+(def xar-rust-pat-struct-fields-in (fields args scrut env stbl acc)
+  (if (or (null fields) (null args))
+    (reverse acc)
+    (let* ((f (xar-sanitize-ident (str (car fields)) "rust" (xar-stbl-kw stbl "rust")))
+           (sub (xar-rust-pat-cond-in (car args) (cat scrut "." f) env stbl)))
+      (xar-rust-pat-struct-fields-in (cdr fields) (cdr args) scrut env stbl
+        (if (equal sub "true") acc (cons sub acc))))))
+
+(def xar-rust-pat-struct-in (hn fields args scrut env stbl)
+  (bind (adt-key _bk _m tmod) (xar-resolve-adt-var hn env stbl)
+    (let* ((kw (xar-stbl-kw stbl "rust"))
+           (hdr
+             (if (not (null adt-key))
+               (let* ((enum-raw (get stbl adt-key))
+                      (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw)))
+                      (vname (xar-lookup-pascal-in hn env stbl kw "rust"))
+                      (ename (xar-lookup-pascal-in enum-key env stbl kw "rust")))
+                 (if (null fields)
+                   (cat "matches!(" scrut ", " ename "::" vname ")")
+                   (cat "matches!(" scrut ", " ename "::" vname "(..))")))
+               (let ((sname (xar-lookup-pascal-in hn env stbl kw "rust")))
+                 (cat "is_struct(" scrut ", " (xar-escape-str sname) ")"))))
+           (subs (xar-rust-pat-struct-fields-in fields args scrut env stbl nil)))
+      (if (null subs)
+        hdr
+        (cat "(" (string-join (cons hdr subs) " && ") ")")))))
+
 ;; Emit local variable binding statements (`nm = expr` / `const nm = expr` / `let nm = expr`) for a
 ;; matched branch's extracted fields.
 (def xar-emit-pat-binds (bnds lvl env lang acc)
@@ -4297,6 +4729,42 @@
           (t
            (cat "(|" (string-join pnames ", ") "| " gstr ")(" (string-join accs ", ") ")")))))))
 
+(def xar-if-pat-cond (pat scrut env stbl lang is-wild)
+  (cond
+    (is-wild (if (equal lang "py") "True" "true"))
+    ((equal lang "py") (xar-pat-expr-cond-in pat scrut env stbl))
+    ((equal lang "rust") (xar-rust-pat-cond-in pat scrut env stbl))
+    (t (xar-js-pat-cond-in pat scrut env stbl lang))))
+
+(def xar-render-if-match-or-guarded (scrut alts guard body rem mode lvl env stbl lang first is-adt prev-conds acc)
+  (if (null alts)
+    (xar-render-if-match-clauses scrut rem mode lvl env stbl lang first is-adt acc)
+    (let* ((pat (car alts))
+           (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+           (cond-base (xar-if-pat-cond pat scrut env stbl lang is-wild))
+           (base-true (xar-str-eq2 cond-base "True" "true"))
+           (pad (xar-lang-indent lang lvl))
+           (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
+      (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
+        (let* ((gstr (xar-render-guard-with-binds guard bnds env2 stbl lang))
+               (c1 (cond
+                     (base-true gstr)
+                     ((equal lang "py") (cat cond-base " and " gstr))
+                     (t (cat cond-base " && " gstr))))
+               (cond-s (xar-prepend-prev-negs prev-conds c1 lang))
+               (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil))
+               (hdr
+                 (cond
+                   ((equal lang "py")
+                    (cat pad (if first "if " "elif ") cond-s ":\n"))
+                   ((equal lang "rust")
+                    (cat pad (if first "if " "} else if ") cond-s " {\n"))
+                   (t
+                    (cat pad (if first "if (" "} else if (") cond-s ") {\n")))))
+          (xar-render-if-match-or-guarded scrut (cdr alts) guard body rem mode lvl env stbl lang nil is-adt
+            (cons cond-base prev-conds)
+            (cons bstr (cons bnd-s (cons hdr acc)))))))))
+
 ;; Lower a `match` into an `if`/`elif`/`else` (or `if`/`else if`/`else`) statement chain across Python
 ;; fallback, JS/TS, and Rust fallback.
 (def xar-render-if-match-clauses (scrut clauses mode lvl env stbl lang first is-adt acc)
@@ -4327,62 +4795,62 @@
       (if (not (pairp cl))
         (xar-render-if-match-clauses scrut rem mode lvl env stbl lang first is-adt acc)
         (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
-          (let* ((body (if (null raw-body) (list nil) raw-body))
-                 (is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
-                 (cond-base
-                   (cond
-                     (is-wild (if (equal lang "py") "True" "true"))
-                     ((equal lang "py")
-                      (xar-pat-expr-cond-in pat scrut env stbl))
-                     (t (xar-js-pat-cond-in pat scrut env stbl lang))))
-                 (base-true (xar-str-eq2 cond-base "True" "true"))
-                 (is-else (and (not has-g) base-true))
-                 (pad (xar-lang-indent lang lvl))
-                 (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
-            (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
-              (let* ((gstr (if has-g (xar-render-guard-with-binds guard bnds env2 stbl lang) nil))
-                     (cond-s
-                       (cond
-                         ((not has-g) cond-base)
-                         (base-true gstr)
-                         ((equal lang "py") (cat cond-base " and " gstr))
-                         (t (cat cond-base " && " gstr))))
-                     (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil)))
-                (cond
-                  ((equal lang "py")
-                   (let ((hdr
+          (let ((body (if (null raw-body) (list nil) raw-body)))
+            (if (xar-pat-has-or-binds-in-p pat env stbl)
+              (let ((alts (xar-pat-expand-ors-in pat env stbl)))
+                (if has-g
+                  (xar-render-if-match-or-guarded scrut alts guard body rem mode lvl env stbl lang first is-adt nil acc)
+                  (xar-render-if-match-clauses scrut (xar-or-plain-clauses alts body rem) mode lvl env stbl lang first is-adt acc)))
+              (let* ((is-wild (or (eq pat '_) (eq pat 'else) (and is-adt (eq pat t))))
+                     (cond-base (xar-if-pat-cond pat scrut env stbl lang is-wild))
+                     (base-true (xar-str-eq2 cond-base "True" "true"))
+                     (is-else (and (not has-g) base-true))
+                     (pad (xar-lang-indent lang lvl))
+                     (bnds (if is-wild nil (reverse (xar-pat-collect-binds-in pat scrut env stbl lang nil)))))
+                (bind (env2 bnd-s) (xar-emit-pat-binds bnds (fx+ lvl 1) env lang nil)
+                  (let* ((gstr (if has-g (xar-render-guard-with-binds guard bnds env2 stbl lang) nil))
+                         (cond-s
                            (cond
-                             ((and first is-else) nil)
-                             (first (cat pad "if " cond-s ":\n"))
-                             (is-else (cat pad "else:\n"))
-                             (t (cat pad "elif " cond-s ":\n")))))
-                     (cond
-                       ((null hdr)
-                        (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
-                          (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
-                            (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
-                       (is-else
-                        (bytes-concat (reverse (cons bstr (cons bnd-s (cons hdr acc))))))
-                       (t
-                        (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
-                          (cons bstr (cons bnd-s (cons hdr acc))))))))
-                  ((and first is-else)
-                   (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
-                     (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
-                       (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
-                  (t
-                   (let ((hdr
-                           (cond
-                             (first
-                              (cat pad (if (equal lang "rust") "if " "if (") cond-s (if (equal lang "rust") " {\n" ") {\n")))
-                             (is-else (cat pad "} else {\n"))
-                             (t
-                              (cat pad (if (equal lang "rust") "} else if " "} else if (") cond-s (if (equal lang "rust") " {\n" ") {\n"))))))
-                     (if is-else
-                       (let ((endb (cat pad "}\n")))
-                         (bytes-concat (reverse (cons endb (cons bstr (cons bnd-s (cons hdr acc)))))))
-                       (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
-                         (cons bstr (cons bnd-s (cons hdr acc))))))))))))))))
+                             ((not has-g) cond-base)
+                             (base-true gstr)
+                             ((equal lang "py") (cat cond-base " and " gstr))
+                             (t (cat cond-base " && " gstr))))
+                         (bstr (xar-render-stmts body mode (fx+ lvl 1) env2 stbl lang nil)))
+                    (cond
+                      ((equal lang "py")
+                       (let ((hdr
+                               (cond
+                                 ((and first is-else) nil)
+                                 (first (cat pad "if " cond-s ":\n"))
+                                 (is-else (cat pad "else:\n"))
+                                 (t (cat pad "elif " cond-s ":\n")))))
+                         (cond
+                           ((null hdr)
+                            (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
+                              (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
+                                (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                           (is-else
+                            (bytes-concat (reverse (cons bstr (cons bnd-s (cons hdr acc))))))
+                           (t
+                            (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
+                              (cons bstr (cons bnd-s (cons hdr acc))))))))
+                      ((and first is-else)
+                       (bind (_e bs0) (xar-emit-pat-binds bnds lvl env lang nil)
+                         (let ((b0 (xar-render-stmts body mode lvl env2 stbl lang nil)))
+                           (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                      (t
+                       (let ((hdr
+                               (cond
+                                 (first
+                                  (cat pad (if (equal lang "rust") "if " "if (") cond-s (if (equal lang "rust") " {\n" ") {\n")))
+                                 (is-else (cat pad "} else {\n"))
+                                 (t
+                                  (cat pad (if (equal lang "rust") "} else if " "} else if (") cond-s (if (equal lang "rust") " {\n" ") {\n"))))))
+                         (if is-else
+                           (let ((endb (cat pad "}\n")))
+                             (bytes-concat (reverse (cons endb (cons bstr (cons bnd-s (cons hdr acc)))))))
+                           (xar-render-if-match-clauses scrut rem mode lvl env stbl lang nil is-adt
+                             (cons bstr (cons bnd-s (cons hdr acc))))))))))))))))))
 
 ;; Rust native `match` pattern check & compiler
 ;; Check whether a pattern can be lowered to a native Rust `match` arm (literals, wildcards, `or`,
@@ -4402,7 +4870,9 @@
      (let* ((hn (str (car pat)))
             (args (cdr pat)))
        (cond
-         ((equal hn "or") (xar-rust-pats-ok-in-p args env stbl is-last))
+         ((equal hn "or")
+          (and (xar-or-same-vars-in-p args env stbl)
+               (xar-rust-pats-ok-in-p args env stbl is-last)))
          ((xar-stbl-has-in-p hn env stbl)
           (and (fx= (xar-proper-list-len args) (xar-proper-list-len (xar-stbl-get-fields-in hn env stbl)))
                (xar-rust-pats-ok-in-p args env stbl t)))
@@ -4433,7 +4903,7 @@
 
 ;; Compile a pattern into native Rust `match` pattern syntax, qualifying ADT variants with
 ;; `Enum::Variant`.
-(def xar-rust-compile-pat (pat env stbl)
+(def xar-rust-compile-pat-in (pat env stbl shared)
   (cond
     ((null pat) (values "None" env))
     ((eq pat t) (values "true" env))
@@ -4452,6 +4922,8 @@
                    (enum-raw (get stbl ak))
                    (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw))))
               (values (cat (xar-lookup-pascal-in enum-key env stbl kw "rust") "::" sname) env))))
+         ((and (not (null shared)) (has shared nm))
+          (values (get shared nm) env))
          (t
           (bind (vn env2) (xar-env-alloc pat env "rust" t)
             (values vn env2))))))
@@ -4459,8 +4931,13 @@
      (let* ((hn (str (car pat)))
             (args (cdr pat)))
        (if (equal hn "or")
-         (bind (ps env2) (xar-rust-compile-pat-list args env stbl nil)
-           (values (string-join ps " | ") env2))
+         (if (null args)
+           (values "_" env)
+           (bind (p0 env1) (xar-rust-compile-pat-in (car args) env stbl shared)
+             (let* ((v0 (xar-pat-bind-vars-in (car args) env stbl (map)))
+                    (or-sh (xar-shared-add-vars (map-keys v0) (xar-env-rmap env1) (if (null shared) (map) shared))))
+               (bind (ps env2) (xar-rust-compile-pat-list-in (cdr args) env1 stbl or-sh (list p0))
+                 (values (string-join ps " | ") env2)))))
          (bind (ak _bk _m tmod) (xar-resolve-adt-var hn env stbl)
            (let* ((kw (xar-stbl-kw stbl "rust"))
                   (sname (xar-lookup-pascal-in hn env stbl kw "rust"))
@@ -4470,18 +4947,21 @@
                              (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw))))
                         (cat (xar-lookup-pascal-in enum-key env stbl kw "rust") "::" sname))
                       sname)))
-             (bind (ps env2) (xar-rust-compile-pat-list args env stbl nil)
+             (bind (ps env2) (xar-rust-compile-pat-list-in args env stbl shared nil)
                (if (and (not (null ak)) (null ps))
                  (values ctor env2)
                  (values (cat ctor "(" (string-join ps ", ") ")") env2))))))))
     (t (values "_" env))))
 
 ;; Compile a list of sub-patterns for Rust `match`, threading lexical variable allocations.
-(def xar-rust-compile-pat-list (pats env stbl acc)
+(def xar-rust-compile-pat-list-in (pats env stbl shared acc)
   (if (null pats)
     (values (reverse acc) env)
-    (bind (ps env2) (xar-rust-compile-pat (car pats) env stbl)
-      (xar-rust-compile-pat-list (cdr pats) env2 stbl (cons ps acc)))))
+    (bind (ps env2) (xar-rust-compile-pat-in (car pats) env stbl shared)
+      (xar-rust-compile-pat-list-in (cdr pats) env2 stbl shared (cons ps acc)))))
+
+(def xar-rust-compile-pat (pat env stbl)
+  (xar-rust-compile-pat-in pat env stbl nil))
 
 ;; Emit Rust `match` arms with optional `if` guards and an exhaustive `_ => ...` fallback when the
 ;; last arm is guarded.
@@ -4858,8 +5338,10 @@
 (def xar-case-if-cond (kvar keys eq-op or-op lang acc)
   (if (null keys)
     (string-join (reverse acc) or-op)
-    (xar-case-if-cond kvar (cdr keys) eq-op or-op lang
-      (cons (cat kvar eq-op (xar-render-quote (car keys) lang)) acc))))
+    (let ((chk (if (equal lang "py")
+                 (cat "al_equal(" kvar ", " (xar-render-quote (car keys) lang) ")")
+                 (cat kvar eq-op (xar-render-quote (car keys) lang)))))
+      (xar-case-if-cond kvar (cdr keys) eq-op or-op lang (cons chk acc)))))
 
 ;; Emit stacked JS/TS `case <quoted-key>:` labels for a multi-key `case` branch.
 (def xar-js-switch-labels (keys pad lang acc)
@@ -4908,6 +5390,34 @@
                (xar-render-js-switch (if is-else nil rem) mode lvl env stbl lang (or has-def is-else)
                  (cons cls (cons brk (cons bstr (cons open (cons lbls acc))))))))))))))
 
+;; Python PEP 634 `case 0:` / `case 1:` matches bool (`False`/`True`) and floats (`0.0`/`1.0`),
+;; so only use Python `match` for `case` when no numeric literal keys are present; otherwise use al_equal if-chain.
+(def xar-py-case-no-num-key-p (k)
+  (or (null k) (eq k t) (stringp k)))
+
+(def xar-py-case-no-num-keys-p (ks)
+  (cond
+    ((null ks) t)
+    ((and (pairp ks) (xar-py-case-no-num-key-p (car ks))) (xar-py-case-no-num-keys-p (cdr ks)))
+    (t nil)))
+
+(def xar-py-case-match-safe-p (clauses)
+  (if (null clauses)
+    t
+    (let ((cl (car clauses)))
+      (if (not (pairp cl))
+        nil
+        (let ((kpat (car cl)))
+          (cond
+            ((xar-case-default-p kpat) (null (cdr clauses)))
+            ((null kpat) nil)
+            ((pairp kpat)
+             (and (xar-py-case-no-num-keys-p kpat)
+                  (xar-py-case-match-safe-p (cdr clauses))))
+            (t
+             (and (xar-py-case-no-num-key-p kpat)
+                  (xar-py-case-match-safe-p (cdr clauses))))))))))
+
 ;; Dispatch statement-position `(case ...)` to native Python/Rust `match`, JS/TS `switch`, or an
 ;; `if`/`elif` fallback.
 (def xar-render-case-stmt (key clauses mode lvl env stbl lang)
@@ -4915,7 +5425,7 @@
         (pad (xar-lang-indent lang lvl)))
     (cond
       ((equal lang "py")
-       (if (xar-py-case-match-ok-p clauses)
+       (if (xar-py-case-match-safe-p clauses)
          (cat pad "match " kstr ":\n"
            (xar-render-py-case-match clauses mode (fx+ lvl 1) env stbl nil nil))
          (bind (kv env2) (xar-env-alloc '__xar_case_k env "py" t)
@@ -5398,7 +5908,7 @@
 (def xar-jsdoc-contract-tags (exprs tag env stbl lang acc)
   (if (null exprs)
     (reverse acc)
-    (let ((es (xar-sanitize-comment (xar-render-expr (car exprs) env stbl lang) t)))
+    (let ((es (xar-sanitize-comment (xar-render-cond (car exprs) env stbl lang) t)))
       (xar-jsdoc-contract-tags (cdr exprs) tag env stbl lang
         (cons (cat "@" tag " " es) acc)))))
 
@@ -6377,6 +6887,27 @@
 (def xar-compact-ret-rest (rest bound)
   (xar-compact-ret-rest-ctx rest bound nil nil))
 
+;; Quasiquote depth-aware walker for AST compact rewriting (Sol-5):
+;; never rewrites heads or keywords inside quasiquoted data; only rewrites active unquoted code at depth 1.
+(def xar-compact-qq-ctx (expr depth bound stbl mod-ctx)
+  (cond
+    ((not (pairp expr)) expr)
+    ((and (symbolp (car expr)) (xar-proper-list-p expr) (fx= (xar-proper-list-len expr) 2))
+     (let ((hn (str (car expr))))
+       (cond
+         ((equal hn "quasiquote")
+          (list (car expr) (xar-compact-qq-ctx (cadr expr) (fx+ depth 1) bound stbl mod-ctx)))
+         ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+          (if (fx= depth 1)
+            (list (car expr) (xar-compact-expr-ctx (cadr expr) bound stbl mod-ctx))
+            (list (car expr) (xar-compact-qq-ctx (cadr expr) (fx- depth 1) bound stbl mod-ctx))))
+         (t
+          (cons (xar-compact-qq-ctx (car expr) depth bound stbl mod-ctx)
+                (xar-compact-qq-ctx (cdr expr) depth bound stbl mod-ctx))))))
+    (t
+     (cons (xar-compact-qq-ctx (car expr) depth bound stbl mod-ctx)
+           (xar-compact-qq-ctx (cdr expr) depth bound stbl mod-ctx)))))
+
 ;; AST-level compact canonicalizer rewriting exact aliases (`mv-let`->`bind`, 0-arg `make-map`->`map`,
 ;; `string-append`->`cat`, etc.) while respecting lexical shadowing.
 (def xar-compact-expr-ctx (expr bound stbl mod-ctx)
@@ -6390,6 +6921,8 @@
         (let ((hn (str hd)))
           (cond
             ((xar-str-eq2 hn "quote" "__xa_vec_lit") expr)
+            ((and (equal hn "quasiquote") (fx= (xar-proper-list-len args) 1))
+             (list hd (xar-compact-qq-ctx (car args) 1 bound stbl mod-ctx)))
             ((and (xar-str-eq2 hn "mv-let" "bind")
                (pairp args)
                (pairp (cdr args)))
@@ -6442,10 +6975,10 @@
   (xar-compact-expr-ctx expr bound nil nil))
 
 ;; Canonicalize top-level declarations (`defun`->`def`, `defun-local`->`def-`, `defstruct`->`struct`)
-;; and recurse into modules and expressions.
-(def xar-compact-top-form-ctx (f stbl mod-ctx)
+;; with top-level shadow bindings seeded in `top-bound`.
+(def xar-compact-top-form-ctx-b (f top-bound stbl mod-ctx)
   (if (not (and (pairp f) (symbolp (car f)) (xar-proper-list-p f)))
-    (xar-compact-expr-ctx f (map) stbl mod-ctx)
+    (xar-compact-expr-ctx f top-bound stbl mod-ctx)
     (let* ((hn (str (car f)))
            (flen (xar-proper-list-len f)))
       (cond
@@ -6459,10 +6992,15 @@
                 (fname (cadr f))
                 (params (car (cddr f)))
                 (rest (cdr (cddr f)))
-                (bound (xar-compact-bind-params params (map)))
+                (bound (xar-compact-bind-params params top-bound))
                 (params2 (xar-compact-params-list-ctx params bound stbl mod-ctx nil))
                 (rest2 (xar-compact-ret-rest-ctx rest bound stbl mod-ctx)))
            (cons nhd (cons fname (cons params2 rest2)))))
+        ((and (equal hn "defmacro") (fx>= flen 4) (symbolp (cadr f)))
+         (let* ((params (car (cddr f)))
+                (body (cdr (cddr f)))
+                (bound (xar-compact-bind-params params top-bound)))
+           (cons (car f) (cons (cadr f) (cons params (xar-compact-expr-list-ctx body bound stbl mod-ctx nil))))))
         ((and (xar-str-eq2 hn "defstruct" "struct")
            (fx>= flen 2)
            (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
@@ -6474,22 +7012,31 @@
         ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
          (let ((mpfx (string-downcase (str (cadr f)))))
            (cons 'module (cons (cadr f) (xar-compact-forms-ctx (cddr f) stbl (xar-mod-ctx-empty mpfx) nil)))))
-        (t (xar-compact-expr-ctx f (map) stbl mod-ctx))))))
+        (t (xar-compact-expr-ctx f top-bound stbl mod-ctx))))))
+
+;; Canonicalize a top-level declaration without pre-seeded top-level shadow bindings.
+(def xar-compact-top-form-ctx (f stbl mod-ctx)
+  (xar-compact-top-form-ctx-b f (map) stbl mod-ctx))
 
 ;; Convenience wrapper canonicalizing a single top-level form without symbol-table or module context.
 (def xar-compact-top-form (f)
   (xar-compact-top-form-ctx f nil nil))
 
-;; Canonicalize a sequence of top-level forms while propagating `(import ...)` context for
-;; return-refinement disambiguation.
-(def xar-compact-forms-ctx (forms stbl mod-ctx acc)
+;; Inner loop for `xar-compact-forms-ctx` carrying top-level shadow bindings across forms.
+(def xar-compact-forms-ctx-loop (forms top-bound stbl mod-ctx acc)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
            (mctx2 (if (and (pairp f) (symbolp (car f)) (equal (str (car f)) "import"))
                     (xar-mod-ctx-apply-import mod-ctx f stbl)
                     mod-ctx)))
-      (xar-compact-forms-ctx (cdr forms) stbl mctx2 (cons (xar-compact-top-form-ctx f stbl mod-ctx) acc)))))
+      (xar-compact-forms-ctx-loop (cdr forms) top-bound stbl mctx2
+        (cons (xar-compact-top-form-ctx-b f top-bound stbl mod-ctx) acc)))))
+
+;; Canonicalize a sequence of top-level forms while propagating `(import ...)` context and
+;; top-level user definitions (`def`/`defmacro`/`data`/`struct`) for shadow-safe renaming.
+(def xar-compact-forms-ctx (forms stbl mod-ctx acc)
+  (xar-compact-forms-ctx-loop forms (xar-cs-collect-topfns forms) stbl mod-ctx acc))
 
 ;; Convenience wrapper canonicalizing a form list without symbol-table or module context.
 (def xar-compact-forms (forms acc)
@@ -6844,8 +7391,38 @@
     ((equal hn "map-del") "del")
     (t nil)))
 
-;; Collect top-level and inline-module user function names so the source rewriter never renames
-;; shadowed builtins.
+;; Collect ADT variant constructor names from `(data ...)` variant clauses into `acc`.
+(def xar-cs-collect-data-ctors (variants acc)
+  (if (null variants)
+    acc
+    (let* ((v (car variants))
+           (acc2 (cond
+                   ((symbolp v) (put acc (string-downcase (str v)) t))
+                   ((and (pairp v) (symbolp (car v))) (put acc (string-downcase (str (car v))) t))
+                   (t acc))))
+      (xar-cs-collect-data-ctors (cdr variants) acc2))))
+
+;; Collect generated constructor, predicate, accessor, and updater names for a `(struct ...)` form.
+(def xar-cs-collect-struct-fns (sname fields acc)
+  (let* ((a1 (put (put acc (cat "make-" sname) t) (cat sname "?") t)))
+    (xar-cs-collect-struct-fields sname fields a1)))
+
+;; Collect `<struct>-<field>` and `<struct>-with-<field>` names from struct field specs.
+(def xar-cs-collect-struct-fields (sname fields acc)
+  (if (null fields)
+    acc
+    (let* ((fl (car fields))
+           (fnm (cond
+                  ((symbolp fl) (string-downcase (str fl)))
+                  ((and (pairp fl) (symbolp (car fl))) (string-downcase (str (car fl))))
+                  (t nil)))
+           (acc2 (if (null fnm)
+                   acc
+                   (put (put acc (cat sname "-" fnm) t) (cat sname "-with-" fnm) t))))
+      (xar-cs-collect-struct-fields sname (cdr fields) acc2))))
+
+;; Collect top-level and inline-module user function, macro, ADT constructor, and struct helper names
+;; so the compact rewriters never rename shadowed builtins.
 (def xar-cs-collect-topfns-loop (forms acc)
   (if (null forms)
     acc
@@ -6854,9 +7431,20 @@
       (if (and (pairp f) (symbolp (car f)))
         (cond
           ((and (or (eq (car f) 'defun) (eq (car f) 'def)
-                    (eq (car f) 'defun-local) (eq (car f) 'def-))
+                    (eq (car f) 'defun-local) (eq (car f) 'def-)
+                    (eq (car f) 'defmacro))
                 (pairp (cdr f)) (symbolp (cadr f)))
-           (xar-cs-collect-topfns-loop rem (put acc (str (cadr f)) t)))
+           (xar-cs-collect-topfns-loop rem (put acc (string-downcase (str (cadr f))) t)))
+          ((and (eq (car f) 'data) (pairp (cdr f)) (pairp (cddr f)))
+           (xar-cs-collect-topfns-loop rem (xar-cs-collect-data-ctors (cddr f) acc)))
+          ((and (or (eq (car f) 'struct) (eq (car f) 'defstruct)) (pairp (cdr f)))
+           (let* ((hd (cadr f))
+                  (sn (cond
+                        ((symbolp hd) (string-downcase (str hd)))
+                        ((and (pairp hd) (symbolp (car hd))) (string-downcase (str (car hd))))
+                        (t nil))))
+             (xar-cs-collect-topfns-loop rem
+               (if (null sn) acc (xar-cs-collect-struct-fns sn (cddr f) acc)))))
           ((and (eq (car f) 'module) (pairp (cdr f)) (pairp (cddr f)))
            (xar-cs-collect-topfns-loop rem (xar-cs-collect-topfns-loop (cddr f) acc)))
           (t (xar-cs-collect-topfns-loop rem acc)))
@@ -6888,26 +7476,68 @@
           (fx+ q 1)
           (xar-cs-skip-str-esc s bs n))))))
 
+;; Decode a |...| pipe-escaped symbol token using Alien's One Reader rules (\n, \t, \r, \x -> x)
+(def xar-cs-bar-name-loop (s i end acc)
+  (cond
+    ((fx>= i end) (bytes-concat (reverse acc)))
+    ((and (fx= (at s i) 92) (fx< (fx+ i 1) end))
+     (let ((e (at s (fx+ i 1))))
+       (xar-cs-bar-name-loop s (fx+ i 2) end
+         (cons (cond ((fx= e 110) "\n") ((fx= e 116) "\t") ((fx= e 114) "\r") (t (sub s (fx+ i 1) (fx+ i 2)))) acc))))
+    (t (xar-cs-bar-name-loop s (fx+ i 1) end (cons (sub s i (fx+ i 1)) acc)))))
+
+(def xar-cs-bar-tok-p (s i end)
+  (and (fx>= (fx- end i) 2) (fx= (at s i) 124) (fx= (at s (fx- end 1)) 124)))
+
+(def xar-cs-decode-sym (s i end)
+  (if (xar-cs-bar-tok-p s i end)
+    (string-downcase (xar-cs-bar-name-loop s (fx+ i 1) (fx- end 1) nil))
+    (string-downcase (sub s i end))))
+
 ;; Return the lowercased identifier name if a raw token can introduce a lexical binding (rejecting
 ;; numbers, `#`, `.`, `_`, `nil`, `t`).
 (def xar-cs-bindable-sym (s i end)
   (let ((len (fx- end i)))
-    (if (fx<= len 0)
-      nil
-      (let ((c0 (at s i)))
-        (cond
-          ((and (fx>= c0 48) (fx<= c0 57)) nil)
-          ((fx= c0 35) nil)
-          ((and (fx= c0 45) (fx> len 1)
-                (let ((c1 (at s (fx+ i 1))))
-                  (and (fx>= c1 48) (fx<= c1 57))))
-           nil)
-          ((and (fx= len 1) (or (fx= c0 46) (fx= c0 95))) nil)
-          (t
-           (let ((low (string-downcase (sub s i end))))
-             (if (xar-str-eq2 low "nil" "t")
-               nil
-               low))))))))
+    (cond
+      ((fx<= len 0) nil)
+      ((xar-cs-bar-tok-p s i end)
+       (let ((low (string-downcase (xar-cs-bar-name-loop s (fx+ i 1) (fx- end 1) nil))))
+         (cond
+           ((equal low "_") nil)
+           ((equal low "nil") "|nil")
+           (t low))))
+      (t
+       (let ((c0 (at s i)))
+         (cond
+           ((and (fx>= c0 48) (fx<= c0 57)) nil)
+           ((fx= c0 35) nil)
+           ((and (fx= c0 45) (fx> len 1)
+                 (let ((c1 (at s (fx+ i 1))))
+                   (and (fx>= c1 48) (fx<= c1 57))))
+            nil)
+           ((and (fx= len 1) (or (fx= c0 46) (fx= c0 95))) nil)
+           (t
+            (let ((low (string-downcase (sub s i end))))
+              (if (xar-str-eq2 low "nil" "t")
+                nil
+                low)))))))))
+
+;; Apply pending reader prefixes ('q, 'qq, 'uq) in source order to parent (fq, qq) -> (values nfq nqq)
+(def xar-cs-apply-pending-loop (ops fq qq)
+  (if (null ops)
+    (values fq qq)
+    (let ((op (car ops)))
+      (cond
+        ((fx> fq 0) (values 1 qq))
+        ((eq op 'q) (values 1 qq))
+        ((eq op 'qq) (xar-cs-apply-pending-loop (cdr ops) 0 (fx+ qq 1)))
+        ((eq op 'uq) (xar-cs-apply-pending-loop (cdr ops) 0 (if (fx> qq 0) (fx- qq 1) 0)))
+        (t (xar-cs-apply-pending-loop (cdr ops) fq qq))))))
+
+(def xar-cs-apply-pending (pending fq qq)
+  (if (null pending)
+    (values fq qq)
+    (xar-cs-apply-pending-loop (reverse pending) fq qq)))
 
 ;; Increment a parser-stack frame's element index and clear transient `ret-ty` state after consuming
 ;; one form.
@@ -6915,7 +7545,8 @@
   (let ((ctx (at fr 5)))
     (vec (at fr 0) (fx+ (at fr 1) 1) (at fr 2)
          (at fr 3) (at fr 4)
-         (if (eq ctx 'ret-ty) nil ctx))))
+         (if (eq ctx 'ret-ty) nil ctx)
+         (at fr 6))))
 
 ;; Pop a completed S-expression frame in the source rewriter and propagate bound variables (`params`,
 ;; `bnds`, `pat`) into its parent.
@@ -6935,37 +7566,39 @@
                (pbound (at par 3))
                (pextra (at par 4))
                (pctx (if (eq (at par 5) 'ret-ty) nil (at par 5)))
+               (pqq (at par 6))
                (npar (cond
                        ((eq fk 'params)
                         (if (eq pk 'bind)
-                          (vec pk pidx pq pbound fextra pctx)
-                          (vec pk pidx pq fextra pextra pctx)))
+                          (vec pk pidx pq pbound fextra pctx pqq)
+                          (vec pk pidx pq fextra pextra pctx pqq)))
                        ((eq fk 'param-pair)
                         (if (or (eq pk 'params) (eq pk 'bnd))
-                          (vec pk pidx pq pbound fextra pctx)
-                          (vec pk pidx pq pbound pextra pctx)))
+                          (vec pk pidx pq pbound fextra pctx pqq)
+                          (vec pk pidx pq pbound pextra pctx pqq)))
                        ((eq fk 'bnd)
                         (cond
-                          ((eq pk 'bnds) (vec pk pidx pq pbound fextra pctx))
-                          ((eq pk 'bnds-star) (vec pk pidx pq fextra fextra pctx))
-                          (t (vec pk pidx pq pbound pextra pctx))))
+                          ((eq pk 'bnds) (vec pk pidx pq pbound fextra pctx pqq))
+                          ((eq pk 'bnds-star) (vec pk pidx pq fextra fextra pctx pqq))
+                          (t (vec pk pidx pq pbound pextra pctx pqq))))
                        ((or (eq fk 'bnds) (eq fk 'bnds-star))
                         (if (or (eq pk 'let) (eq pk 'par-let) (eq pk 'let*))
-                          (vec pk pidx pq fextra pextra pctx)
-                          (vec pk pidx pq pbound pextra pctx)))
+                          (vec pk pidx pq fextra pextra pctx pqq)
+                          (vec pk pidx pq pbound pextra pctx pqq)))
                        ((eq fk 'pat)
                         (cond
-                          ((eq pk 'match-cl) (vec pk pidx pq fextra pextra pctx))
-                          ((eq pk 'pat) (vec pk pidx pq pbound fextra pctx))
-                          (t (vec pk pidx pq pbound pextra pctx))))
-                       (t (vec pk pidx pq pbound pextra pctx)))))
+                          ((eq pk 'match-cl) (vec pk pidx pq fextra pextra pctx pqq))
+                          ((eq pk 'pat) (vec pk pidx pq pbound fextra pctx pqq))
+                          (t (vec pk pidx pq pbound pextra pctx pqq))))
+                       (t (vec pk pidx pq pbound pextra pctx pqq)))))
           (cons npar (cdr rem)))))))
 
 ;; Push a context-typed frame (`expr`, `params`, `bnds`, `pat`, `raw`, etc.) on `(` to track lexical
 ;; scope and quote nesting.
-(def xar-cs-push-open (stk pending-q)
+(def xar-cs-push-open (stk pending)
   (if (null stk)
-    (cons (vec 'expr 0 (if (fx> pending-q 0) 1 0) (map) nil nil) nil)
+    (bind (nfq nqq) (xar-cs-apply-pending pending 0 0)
+      (cons (vec (if (fx> nfq 0) 'raw 'expr) 0 nfq (map) nil nil nqq) nil))
     (let* ((fr (car stk))
            (fk (at fr 0))
            (fidx (at fr 1))
@@ -6973,38 +7606,42 @@
            (fbound (at fr 3))
            (fextra (at fr 4))
            (fctx (at fr 5))
-           (child (cond
-                    ((fx> pending-q 0) (vec 'raw 0 1 fbound nil nil))
-                    ((eq fk 'params) (vec 'param-pair 0 1 fbound fextra nil))
-                    ((or (eq fk 'bnds) (eq fk 'bnds-star)) (vec 'bnd 0 0 fbound fextra nil))
-                    ((and (eq fk 'bnd) (fx= fidx 0)) (vec 'param-pair 0 1 fbound fextra nil))
-                    ((and (eq fk 'pat) (not (eq fctx 'no-bind)) (fx>= fidx 1))
-                     (vec 'pat 0 1 fbound fextra nil))
-                    ((fx> fq 0) (vec 'raw 0 1 fbound nil nil))
-                    ((or (and (eq fk 'defun) (fx= fidx 2))
-                         (and (eq fk 'lambda) (fx= fidx 1))
-                         (and (eq fk 'bind) (fx= fidx 1)))
-                     (vec 'params 0 1 fbound fbound nil))
-                    ((and (or (eq fk 'defun) (eq fk 'lambda)) (eq fctx 'ret-ty))
-                     (vec 'raw 0 1 fbound nil nil))
-                    ((and (or (eq fk 'let) (eq fk 'par-let)) (fx= fidx 1))
-                     (vec 'bnds 0 1 fbound fbound nil))
-                    ((and (eq fk 'let*) (fx= fidx 1))
-                     (vec 'bnds-star 0 1 fbound fbound nil))
-                    ((and (eq fk 'case) (fx>= fidx 2))
-                     (vec 'case-cl 0 0 fbound nil nil))
-                    ((and (eq fk 'case-cl) (fx= fidx 0))
-                     (vec 'raw 0 1 fbound nil nil))
-                    ((and (eq fk 'match) (fx>= fidx 2))
-                     (vec 'match-cl 0 0 fbound nil nil))
-                    ((and (eq fk 'recv-match) (fx>= fidx 1))
-                     (vec 'match-cl 0 0 fbound nil nil))
-                    ((and (eq fk 'match-cl) (fx= fidx 0))
-                     (vec 'pat 0 1 fbound fbound nil))
-                    (t
-                     (let ((ebound (if (and (eq fk 'bind) (fx>= fidx 3)) fextra fbound)))
-                       (vec 'expr 0 0 ebound nil nil))))))
-      (cons child stk))))
+           (fqq (at fr 6)))
+      (bind (nfq nqq) (xar-cs-apply-pending pending fq fqq)
+        (let ((child
+                (cond
+                  ((and (not (null pending)) (fx> nfq 0)) (vec 'raw 0 1 fbound nil nil 0))
+                  ((and (null pending) (eq fk 'params)) (vec 'param-pair 0 1 fbound fextra nil 0))
+                  ((and (null pending) (or (eq fk 'bnds) (eq fk 'bnds-star))) (vec 'bnd 0 0 fbound fextra nil 0))
+                  ((and (null pending) (eq fk 'bnd) (fx= fidx 0)) (vec 'param-pair 0 1 fbound fextra nil 0))
+                  ((and (null pending) (eq fk 'pat) (not (eq fctx 'no-bind)) (fx>= fidx 1))
+                   (vec 'pat 0 1 fbound fextra nil 0))
+                  ((fx> nfq 0) (vec 'raw 0 1 fbound nil nil 0))
+                  ((fx> nqq 0) (vec 'expr 0 0 fbound nil nil nqq))
+                  ((or (and (eq fk 'defun) (fx= fidx 2))
+                       (and (eq fk 'lambda) (fx= fidx 1))
+                       (and (eq fk 'bind) (fx= fidx 1)))
+                   (vec 'params 0 1 fbound fbound nil 0))
+                  ((and (or (eq fk 'defun) (eq fk 'lambda)) (eq fctx 'ret-ty))
+                   (vec 'raw 0 1 fbound nil nil 0))
+                  ((and (or (eq fk 'let) (eq fk 'par-let)) (fx= fidx 1))
+                   (vec 'bnds 0 1 fbound fbound nil 0))
+                  ((and (eq fk 'let*) (fx= fidx 1))
+                   (vec 'bnds-star 0 1 fbound fbound nil 0))
+                  ((and (eq fk 'case) (fx>= fidx 2))
+                   (vec 'case-cl 0 0 fbound nil nil 0))
+                  ((and (eq fk 'case-cl) (fx= fidx 0))
+                   (vec 'raw 0 1 fbound nil nil 0))
+                  ((and (eq fk 'match) (fx>= fidx 2))
+                   (vec 'match-cl 0 0 fbound nil nil 0))
+                  ((and (eq fk 'recv-match) (fx>= fidx 1))
+                   (vec 'match-cl 0 0 fbound nil nil 0))
+                  ((and (eq fk 'match-cl) (fx= fidx 0))
+                   (vec 'pat 0 1 fbound fbound nil 0))
+                  (t
+                   (let ((ebound (if (and (eq fk 'bind) (fx>= fidx 3)) fextra fbound)))
+                     (vec 'expr 0 0 ebound nil nil 0))))))
+          (cons child stk))))))
 
 ;; Flush the unmodified raw-source slice up to the current token and append its canonical replacement.
 (def xar-cs-emit (src span-start i rep out)
@@ -7013,7 +7650,7 @@
 
 ;; Process one raw atom token: update binding frames, track `->` return types, and rewrite unshadowed
 ;; aliases (`defun`, `mv-let`, `string-append`, etc.).
-(def xar-cs-handle-atom (src i end n topfns stk pending-q span-start out)
+(def xar-cs-handle-atom (src i end n topfns stk pending span-start out)
   (if (null stk)
     (values nil span-start out)
     (let* ((fr (car stk))
@@ -7023,133 +7660,152 @@
            (fq (at fr 2))
            (fbound (at fr 3))
            (fextra (at fr 4))
-           (fctx (at fr 5)))
-      (cond
-        ((fx> pending-q 0)
-         (values (cons (xar-cs-bump fr) rem) span-start out))
-        ((fx> fq 0)
-         (cond
-           ((or (eq fk 'params)
-                (and (eq fk 'param-pair) (fx= fidx 0)))
-            (let ((nm (xar-cs-bindable-sym src i end)))
-              (if (null nm)
-                (values (cons (xar-cs-bump fr) rem) span-start out)
-                (values (cons (vec fk (fx+ fidx 1) fq fbound (put fextra nm t) fctx) rem)
-                        span-start out))))
-           ((or (eq fk 'bnds) (eq fk 'bnds-star))
-            (let ((nm (xar-cs-bindable-sym src i end)))
-              (if (null nm)
-                (values (cons (xar-cs-bump fr) rem) span-start out)
-                (let* ((nextra (put fextra nm t))
-                       (nbound (if (eq fk 'bnds-star) nextra fbound)))
-                  (values (cons (vec fk (fx+ fidx 1) fq nbound nextra fctx) rem)
-                          span-start out)))))
-           ((eq fk 'pat)
-            (cond
-              ((fx= fidx 0)
-               (let* ((hn (string-downcase (sub src i end)))
-                      (nctx (if (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn ":after"))
-                              'no-bind
-                              fctx)))
-                 (values (cons (vec fk 1 fq fbound fextra nctx) rem) span-start out)))
-              ((not (eq fctx 'no-bind))
-               (let ((nm (xar-cs-bindable-sym src i end)))
-                 (if (null nm)
-                   (values (cons (xar-cs-bump fr) rem) span-start out)
-                   (values (cons (vec fk (fx+ fidx 1) fq fbound (put fextra nm t) fctx) rem)
-                           span-start out))))
-              (t (values (cons (xar-cs-bump fr) rem) span-start out))))
-           (t (values (cons (xar-cs-bump fr) rem) span-start out))))
-        ((and (eq fk 'bnd) (fx= fidx 0))
-         (let ((nm (xar-cs-bindable-sym src i end)))
-           (if (null nm)
-             (values (cons (xar-cs-bump fr) rem) span-start out)
-             (values (cons (vec fk 1 0 fbound (put fextra nm t) fctx) rem)
-                     span-start out))))
-        ((and (eq fk 'match-cl) (fx= fidx 0))
-         (let ((nm (xar-cs-bindable-sym src i end)))
-           (if (null nm)
-             (values (cons (xar-cs-bump fr) rem) span-start out)
-             (values (cons (vec fk 1 0 (put fbound nm t) fextra fctx) rem)
-                     span-start out))))
-        ((and (eq fk 'case-cl) (fx= fidx 0))
-         (values (cons (xar-cs-bump fr) rem) span-start out))
-        ((and (or (eq fk 'defun) (eq fk 'lambda)) (eq fctx 'ret-ty))
-         (values (cons (vec fk (fx+ fidx 1) 0 fbound fextra nil) rem) span-start out))
-        ((and (or (eq fk 'defun) (eq fk 'lambda))
-              (fx= fidx (if (eq fk 'defun) 3 2)))
-         (if (and (fx= (fx- end i) 2)
-                  (fx= (at src i) 45)
-                  (fx= (at src (fx+ i 1)) 62))
-           (values (cons (vec fk (fx+ fidx 1) 0 fbound fextra 'ret-ty) rem) span-start out)
-           (values (cons (xar-cs-bump fr) rem) span-start out)))
-        ((and (eq fk 'expr) (fx= fidx 0))
-         (let ((hn (string-downcase (sub src i end))))
+           (fctx (at fr 5))
+           (fqq (at fr 6)))
+      (bind (afq aqq) (xar-cs-apply-pending pending fq fqq)
+        (cond
+          ((not (null pending))
+           (values (cons (xar-cs-bump fr) rem) span-start out))
+          ((fx> afq 0)
            (cond
-             ((or (equal hn "quote") (equal hn "export") (equal hn "import"))
-              (values (cons (vec fk 1 1 fbound fextra nil) rem) span-start out))
-             ((xar-str-eq2 hn "defun" "def")
-              (let ((nfr (vec 'defun 1 0 fbound fextra nil)))
-                (if (equal hn "defun")
-                  (values (cons nfr rem) end (xar-cs-emit src span-start i "def" out))
-                  (values (cons nfr rem) span-start out))))
-             ((xar-str-eq2 hn "defun-local" "def-")
-              (let ((nfr (vec 'defun 1 0 fbound fextra nil)))
-                (if (equal hn "defun-local")
-                  (values (cons nfr rem) end (xar-cs-emit src span-start i "def-" out))
-                  (values (cons nfr rem) span-start out))))
-             ((equal hn "lambda")
-              (values (cons (vec 'lambda 1 0 fbound fextra nil) rem) span-start out))
-             ((equal hn "let")
-              (values (cons (vec 'let 1 0 fbound fextra nil) rem) span-start out))
-             ((equal hn "par-let")
-              (values (cons (vec 'par-let 1 0 fbound fextra nil) rem) span-start out))
-             ((equal hn "let*")
-              (values (cons (vec 'let* 1 0 fbound fextra nil) rem) span-start out))
-             ((xar-str-eq2 hn "mv-let" "bind")
-              (let ((nfr (vec 'bind 1 0 fbound fbound nil)))
-                (if (equal hn "mv-let")
-                  (values (cons nfr rem) end (xar-cs-emit src span-start i "bind" out))
-                  (values (cons nfr rem) span-start out))))
-             ((equal hn "case")
-              (values (cons (vec 'case 1 0 fbound fextra nil) rem) span-start out))
-             ((equal hn "match")
-              (values (cons (vec 'match 1 0 fbound fextra nil) rem) span-start out))
-             ((equal hn "recv-match")
-              (values (cons (vec 'recv-match 1 0 fbound fextra nil) rem) span-start out))
-             ((xar-str-eq2 hn "defstruct" "struct")
-              (let ((nfr (vec 'struct 1 1 fbound fextra nil)))
-                (if (equal hn "defstruct")
-                  (values (cons nfr rem) end (xar-cs-emit src span-start i "struct" out))
-                  (values (cons nfr rem) span-start out))))
-             ((equal hn "data")
-              (values (cons (vec 'struct 1 1 fbound fextra nil) rem) span-start out))
-             ((equal hn "make-map")
-              (let ((nfr (vec 'expr 1 0 fbound fextra nil)))
-                (if (and (not (has fbound "make-map"))
-                         (not (has topfns "make-map"))
-                         (not (has fbound "map"))
-                         (not (has topfns "map"))
-                         (let ((nxt (xar-skip-ws src end n)))
-                           (and (fx< nxt n) (fx= (at src nxt) 41))))
-                  (values (cons nfr rem) end (xar-cs-emit src span-start i "map" out))
-                  (values (cons nfr rem) span-start out))))
-             (t
-              (let ((nfr (vec 'expr 1 0 fbound fextra nil))
-                    (rep (xar-cs-rename-builtin hn)))
-                (if (and (not (null rep))
-                         (not (has fbound hn))
-                         (not (has topfns hn))
-                         (not (has fbound rep))
-                         (not (has topfns rep)))
-                  (values (cons nfr rem) end (xar-cs-emit src span-start i rep out))
-                  (values (cons nfr rem) span-start out)))))))
-        (t
-         (values (cons (xar-cs-bump fr) rem) span-start out))))))
+             ((or (eq fk 'params)
+                  (and (eq fk 'param-pair) (fx= fidx 0)))
+              (let ((nm (xar-cs-bindable-sym src i end)))
+                (if (null nm)
+                  (values (cons (xar-cs-bump fr) rem) span-start out)
+                  (values (cons (vec fk (fx+ fidx 1) fq fbound (put fextra nm t) fctx fqq) rem)
+                          span-start out))))
+             ((or (eq fk 'bnds) (eq fk 'bnds-star))
+              (let ((nm (xar-cs-bindable-sym src i end)))
+                (if (null nm)
+                  (values (cons (xar-cs-bump fr) rem) span-start out)
+                  (let* ((nextra (put fextra nm t))
+                         (nbound (if (eq fk 'bnds-star) nextra fbound)))
+                    (values (cons (vec fk (fx+ fidx 1) fq nbound nextra fctx fqq) rem)
+                            span-start out)))))
+             ((eq fk 'pat)
+              (cond
+                ((fx= fidx 0)
+                 (let* ((hn (xar-cs-decode-sym src i end))
+                        (nctx (if (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn ":after"))
+                                'no-bind
+                                fctx)))
+                   (values (cons (vec fk 1 fq fbound fextra nctx fqq) rem) span-start out)))
+                ((not (eq fctx 'no-bind))
+                 (let ((nm (xar-cs-bindable-sym src i end)))
+                   (if (null nm)
+                     (values (cons (xar-cs-bump fr) rem) span-start out)
+                     (values (cons (vec fk (fx+ fidx 1) fq fbound (put fextra nm t) fctx fqq) rem)
+                             span-start out))))
+                (t (values (cons (xar-cs-bump fr) rem) span-start out))))
+             (t (values (cons (xar-cs-bump fr) rem) span-start out))))
+          ((fx> aqq 0)
+           ;; Inside quasiquote at depth > 0: only adjust depth for explicit (quasiquote / unquote / unquote-splicing) heads
+           (if (and (eq fk 'expr) (fx= fidx 0))
+             (let ((hn (xar-cs-decode-sym src i end)))
+               (cond
+                 ((equal hn "quasiquote")
+                  (values (cons (vec 'qq 1 0 fbound fextra nil (fx+ fqq 1)) rem) span-start out))
+                 ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+                  (values (cons (vec 'uq 1 0 fbound fextra nil (fx- fqq 1)) rem) span-start out))
+                 (t (values (cons (xar-cs-bump fr) rem) span-start out))))
+             (values (cons (xar-cs-bump fr) rem) span-start out)))
+          ((and (eq fk 'bnd) (fx= fidx 0))
+           (let ((nm (xar-cs-bindable-sym src i end)))
+             (if (null nm)
+               (values (cons (xar-cs-bump fr) rem) span-start out)
+               (values (cons (vec fk 1 0 fbound (put fextra nm t) fctx 0) rem)
+                       span-start out))))
+          ((and (eq fk 'match-cl) (fx= fidx 0))
+           (let ((nm (xar-cs-bindable-sym src i end)))
+             (if (null nm)
+               (values (cons (xar-cs-bump fr) rem) span-start out)
+               (values (cons (vec fk 1 0 (put fbound nm t) fextra fctx 0) rem)
+                       span-start out))))
+          ((and (eq fk 'case-cl) (fx= fidx 0))
+           (values (cons (xar-cs-bump fr) rem) span-start out))
+          ((and (or (eq fk 'defun) (eq fk 'lambda)) (eq fctx 'ret-ty))
+           (values (cons (vec fk (fx+ fidx 1) 0 fbound fextra nil 0) rem) span-start out))
+          ((and (or (eq fk 'defun) (eq fk 'lambda))
+                (fx= fidx (if (eq fk 'defun) 3 2)))
+           (if (and (fx= (fx- end i) 2)
+                    (fx= (at src i) 45)
+                    (fx= (at src (fx+ i 1)) 62))
+             (values (cons (vec fk (fx+ fidx 1) 0 fbound fextra 'ret-ty 0) rem) span-start out)
+             (values (cons (xar-cs-bump fr) rem) span-start out)))
+          ((and (eq fk 'expr) (fx= fidx 0))
+           (let ((hn (xar-cs-decode-sym src i end))
+                 (is-bar (xar-cs-bar-tok-p src i end)))
+             (cond
+               ((or (equal hn "quote") (equal hn "export") (equal hn "import"))
+                (values (cons (vec fk 1 1 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "quasiquote")
+                (values (cons (vec 'qq 1 0 fbound fextra nil 1) rem) span-start out))
+               ((xar-str-eq2 hn "defun" "def")
+                (let ((nfr (vec 'defun 1 0 fbound fextra nil 0)))
+                  (if (and (not is-bar) (equal hn "defun"))
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i "def" out))
+                    (values (cons nfr rem) span-start out))))
+               ((xar-str-eq2 hn "defun-local" "def-")
+                (let ((nfr (vec 'defun 1 0 fbound fextra nil 0)))
+                  (if (and (not is-bar) (equal hn "defun-local"))
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i "def-" out))
+                    (values (cons nfr rem) span-start out))))
+               ((equal hn "defmacro")
+                (values (cons (vec 'defun 1 0 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "lambda")
+                (values (cons (vec 'lambda 1 0 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "let")
+                (values (cons (vec 'let 1 0 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "par-let")
+                (values (cons (vec 'par-let 1 0 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "let*")
+                (values (cons (vec 'let* 1 0 fbound fextra nil 0) rem) span-start out))
+               ((xar-str-eq2 hn "mv-let" "bind")
+                (let ((nfr (vec 'bind 1 0 fbound fbound nil 0)))
+                  (if (and (not is-bar) (equal hn "mv-let"))
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i "bind" out))
+                    (values (cons nfr rem) span-start out))))
+               ((equal hn "case")
+                (values (cons (vec 'case 1 0 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "match")
+                (values (cons (vec 'match 1 0 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "recv-match")
+                (values (cons (vec 'recv-match 1 0 fbound fextra nil 0) rem) span-start out))
+               ((xar-str-eq2 hn "defstruct" "struct")
+                (let ((nfr (vec 'struct 1 1 fbound fextra nil 0)))
+                  (if (and (not is-bar) (equal hn "defstruct"))
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i "struct" out))
+                    (values (cons nfr rem) span-start out))))
+               ((equal hn "data")
+                (values (cons (vec 'struct 1 1 fbound fextra nil 0) rem) span-start out))
+               ((equal hn "make-map")
+                (let ((nfr (vec 'expr 1 0 fbound fextra nil 0)))
+                  (if (and (not is-bar)
+                           (not (has fbound "make-map"))
+                           (not (has topfns "make-map"))
+                           (not (has fbound "map"))
+                           (not (has topfns "map"))
+                           (let ((nxt (xar-skip-ws src end n)))
+                             (and (fx< nxt n) (fx= (at src nxt) 41))))
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i "map" out))
+                    (values (cons nfr rem) span-start out))))
+               (t
+                (let ((nfr (vec 'expr 1 0 fbound fextra nil 0))
+                      (rep (if is-bar nil (xar-cs-rename-builtin hn))))
+                  (if (and (not (null rep))
+                           (not (has fbound hn))
+                           (not (has topfns hn))
+                           (not (has fbound rep))
+                           (not (has topfns rep)))
+                    (values (cons nfr rem) end (xar-cs-emit src span-start i rep out))
+                    (values (cons nfr rem) span-start out)))))))
+          (t
+           (values (cons (xar-cs-bump fr) rem) span-start out)))))))
 
 ;; Single-pass streaming source rewriter preserving comments, whitespace, and indentation while
 ;; canonicalizing exact aliases.
-(def xar-cs-loop (src idx n topfns stk pending-q span-start out)
+(def xar-cs-loop (src idx n topfns stk pending span-start out)
   (let ((i (xar-skip-ws src idx n)))
     (if (fx>= i n)
       (let ((final-out (if (fx< span-start n) (cons (sub src span-start n) out) out)))
@@ -7157,28 +7813,33 @@
       (let ((cc (at src i)))
         (cond
           ((fx= cc 39)
-           (xar-cs-loop src (fx+ i 1) n topfns stk (fx+ pending-q 1) span-start out))
+           (xar-cs-loop src (fx+ i 1) n topfns stk (cons 'q pending) span-start out))
+          ((fx= cc 96)
+           (xar-cs-loop src (fx+ i 1) n topfns stk (cons 'qq pending) span-start out))
+          ((fx= cc 44)
+           (let ((nxt (if (and (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 64)) (fx+ i 2) (fx+ i 1))))
+             (xar-cs-loop src nxt n topfns stk (cons 'uq pending) span-start out)))
           ((fx= cc 40)
-           (xar-cs-loop src (fx+ i 1) n topfns (xar-cs-push-open stk pending-q) 0 span-start out))
+           (xar-cs-loop src (fx+ i 1) n topfns (xar-cs-push-open stk pending) nil span-start out))
           ((and (fx= cc 35) (fx< (fx+ i 1) n) (fx= (at src (fx+ i 1)) 40))
            (let ((b (if (null stk) (map) (at (car stk) 3))))
-             (xar-cs-loop src (fx+ i 2) n topfns (cons (vec 'raw 0 1 b nil nil) stk) 0 span-start out)))
+             (xar-cs-loop src (fx+ i 2) n topfns (cons (vec 'raw 0 1 b nil nil 0) stk) nil span-start out)))
           ((fx= cc 41)
-           (xar-cs-loop src (fx+ i 1) n topfns (xar-cs-close-frame stk) 0 span-start out))
+           (xar-cs-loop src (fx+ i 1) n topfns (xar-cs-close-frame stk) nil span-start out))
           ((fx= cc 34)
            (let ((nidx (xar-cs-skip-str src (fx+ i 1) n))
                  (nstk (if (null stk) nil (cons (xar-cs-bump (car stk)) (cdr stk)))))
-             (xar-cs-loop src nidx n topfns nstk 0 span-start out)))
+             (xar-cs-loop src nidx n topfns nstk nil span-start out)))
           (t
            (let ((end (xar-atom-end src i n (fx+ i 1))))
              (bind (nstk nspan nout)
-                 (xar-cs-handle-atom src i end n topfns stk pending-q span-start out)
-               (xar-cs-loop src end n topfns nstk 0 nspan nout)))))))))
+                 (xar-cs-handle-atom src i end n topfns stk pending span-start out)
+               (xar-cs-loop src end n topfns nstk nil nspan nout)))))))))
 
 ;; Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 ;; canonicalization.
 (def xar-compact-src-rewrite (src forms)
-  (xar-cs-loop src 0 (len src) (xar-cs-collect-topfns forms) nil 0 0 nil))
+  (xar-cs-loop src 0 (len src) (xar-cs-collect-topfns forms) nil nil 0 nil))
 
 ;; Render compact Alien by preserving original layout/comments via `xar-compact-src-rewrite` inside a
 ;; temporary arena.
@@ -12266,7 +12927,7 @@
                                  "list[int]" "dict[str, int]" "list[float]" "tuple[int, str]"
                                  "y: object" "class PairBox:"
                                  "def short_ops(s: str, xs: list[int], v: float) -> tuple[int, str]:"
-                                 "al_at(s, 0)" "int(v)" "map_del(m2, \"b\")" "def local_inc(x: int) -> int:"))
+                                 "al_at(s, 0)" "al_int(v)" "map_del(m2, \"b\")" "def local_inc(x: int) -> int:"))
                        (js-chk (xar-has-all js-out
                                  "@param {Point}" "@returns {Point}" "new Map([[\"a\", k], [\"b\", c]])"
                                  "al_at(s, 0n)" "al_int(v)"))
@@ -12647,7 +13308,7 @@
                      (m-js (xar-has-all js "function fooBar(x)" "function foo_bar(x)" "function aP(x)" "function aP_2(x)"))
                      (m-rs (xar-has-all rs "fn foo_bar(x" "fn foo_bar_2(x" "fn a_p_2(x"))
                      ;; 2. floored division / modulo
-                     (d-py (xar-has-all py "(a // b)" "(a % b)" "al_wrap((a // b))"))
+                     (d-py (xar-has-all py "al_div(a, b)" "def al_div(a, b):" "(a % b)" "al_wrap((a // b))"))
                      (d-js (and (xar-has-all js "al_div(a, b)" "al_mod(a, b)" "function al_div(a, b)" "function al_mod(a, b)")
                                 (not (xar-str-contains-p js "(a / b)")) (not (xar-str-contains-p js "(a % b)"))))
                      (d-ts (xar-has-all ts "al_div(a, b)" "function al_mod(a: any, b: any)"))
@@ -12831,7 +13492,7 @@
                  (jr (if (equal nodeb "") (progn (xar-skip "node" "float-literals node execution" jsp) (list 0 "1.5,1e+22,5e-324,0.1,100000,0.25" "")) (sys-exec (list nodeb "-") (cat js "\nconsole.log(plain().join(\",\"));\n"))))
                  (txt-ok (and (xar-str-contains-p py "(3.14159 * (r * r))")
                               (xar-str-contains-p py "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0, [2.5, sym(\"a\")], [1.5, 2]]")
-                              (xar-str-contains-p py "case 1.5:") (xar-str-contains-p py "sym(\"a.b\"), sym(\"1e\"), sym(\"e5\"), sym(\"1.\"), sym(\".5\"), sym(\"1.2.3\"), sym(\"1/2\"), sym(\"0x1f\")")
+                              (xar-str-contains-p py "al_equal(__xar_m, 1.5)") (xar-str-contains-p py "sym(\"a.b\"), sym(\"1e\"), sym(\"e5\"), sym(\"1.\"), sym(\".5\"), sym(\"1.2.3\"), sym(\"1/2\"), sym(\"0x1f\")")
                               (xar-str-contains-p js "(3.14159 * (r * r))")
                               (xar-str-contains-p js "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,")
                               (xar-str-contains-p js "(__xar_m === 1.5)")
@@ -12995,6 +13656,8 @@
                    (rs-chk (xar-has-all rs-out "__th_1" "inc("))
                    (cmp-chk (xar-str-contains-p cmp-out "(->> 5 inc (- 20) inc)"))
                    (bad-chk (and (not (xar-thread-step-ok-p 42))
+                                 (not (xar-thread-step-ok-p t))
+                                 (not (xar-thread-step-ok-p '(t 1)))
                                  (not (xar-thread-step-ok-p '(nil 2)))
                                  (not (xar-thread-step-ok-p '(42 2)))
                                  (not (xar-thread-step-ok-p '(let ((x 1)) x)))))
@@ -13589,6 +14252,209 @@
                              " counts=" (str ok-counts))))))))))))))
 
 ;; Dispatch one numbered self-test case (1..20) in an isolated temp directory for `--st-case` worker subprocesses.
+
+;; R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
+(def xar-st-r4-10-match (td) (!io !fs !exec !try)
+  (let* ((src (cat
+                "(data E (A (x i64) (y i64)) (B (y i64) (x i64)))\n"
+                "(def f ((e E)) -> i64 (match e ((or (A x y) (B y x)) (- x y))))\n"
+                "(def fg ((e E)) -> i64 (match e ((or (A x y) (B y x)) :when (> x y) (- x y)) (_ 0)))\n"
+                "(def fexpr ((e E)) -> i64 (+ 1 (match e ((or (A x y) (B y x)) (- x y)))))\n"
+                "(def g (xs) (match xs ((cons a (cons b rest)) (list a b rest)) ((cons a nil) (list a)) (nil 'empty) (_ 'other)))\n"
+                "(def g2 (xs) (match xs ((cons a (list b c)) (list a b c)) (_ 'nope)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "r4-10-match-or-cons-rust" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (bind (py _a _b _c _d) (xar-render-program forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
+            (bind (ts _a3 _b3 _c3 _d3) (xar-render-program forms "ts" nil)
+              (bind (rs _a4 _b4 _c4 _d4) (xar-render-program forms "rust" nil)
+                (xar-with-py-js-check td "r410" py js py-ok py-err js-ok js-err
+                  (let* ((pyb (xar-which-cached "python3" td))
+                         (nodeb (xar-which-cached "node" td))
+                         (py-want "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope")
+                         (pr (if (equal pyb "")
+                               (progn (xar-skip "python3" "r4-10 python execution" (cat td "/x")) (list 0 py-want ""))
+                               (sys-exec (list pyb "-")
+                                 (cat py
+                                      "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), "
+                                      "fexpr(A(10, 3)), fexpr(B(3, 10)), "
+                                      "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n"))))
+                         (js-want "7,7,7,0,8,8")
+                         (jr (if (equal nodeb "")
+                               (progn (xar-skip "node" "r4-10 node execution" (cat td "/x")) (list 0 js-want ""))
+                               (sys-exec (list nodeb "-")
+                                 (cat js
+                                      "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), "
+                                      "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n"))))
+                         (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
+                         (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
+                         (rs-ok (and (xar-has-all rs "E::A(x, y) | E::B(y, x) =>" "is_pair(__xar_m)" ".is_none()")
+                                     (not (xar-str-contains-p rs "y_2"))
+                                     (not (xar-str-contains-p rs "x_2"))
+                                     (not (xar-str-contains-p rs "==="))
+                                     (not (xar-str-contains-p rs "null"))))
+                         (ts-ok (xar-has-all ts "const x = __xar_m.x;" "const y = __xar_m.y;"))
+                         (py-txt (and (xar-has-all py "case A(x, y) | B(y, x):" "case [a, b, *rest]:")
+                                      (not (xar-str-contains-p py "*["))))
+                         (ok (and py-ok js-ok py-run js-run rs-ok ts-ok py-txt)))
+                    (xar-st-report "r4-10-match-or-cons-rust" ok
+                      (if ok
+                        "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
+                        (cat "py_ok=" (xar-okstr py-ok py-err) " js_ok=" (xar-okstr js-ok js-err)
+                             " py_run=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
+                             " js_run=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
+                             " rs=" (if rs-ok "t" "nil") " ts=" (if ts-ok "t" "nil") " py_txt=" (if py-txt "t" "nil"))))))))))))))
+
+;; R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
+(def xar-st-r4-11-sem (td) (!io !fs !exec !try)
+  (let* ((src (cat
+                "(def f ()\n"
+                "  (list (eq t 1) (equal 1 1.0)\n"
+                "        (null (= 1 2)) (eq (= 1 2) nil) (eq (= 1 2) 0)\n"
+                "        (/ 5.0 2.0) (/ -5.0 2.0) (/ -7 2)\n"
+                "        (fxshl 1 64) (fxshl 1 -1) (fxshr -8 64) (fxshr 8 -1)\n"
+                "        (+ (+) 1) (* (*) 5)\n"
+                "        (not t) (not nil)\n"
+                "        (int \"12abc\") (int \"abc\") (int -3.7)\n"
+                "        (equal (list 1 2) (list 1.0 2.0)) (equal (list (= 1 2)) (list nil))\n"
+                "        (case (= 1 2) ((nil) 1) (0 3) (else 9))\n"
+                "        (case (= 1 1) (1 10) (else 20))\n"
+                "        (case 1.0 (1 10) (else 30))))\n"
+                "(def cstmt (x) (case x ((nil) 1) (0 3) (1 10) (else 9)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "r4-11-sem-parity" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (bind (py _a _b _c _d) (xar-render-program forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
+            (bind (ts _a3 _b3 _c3 _d3) (xar-render-program forms "ts" nil)
+              (xar-with-py-js-check td "r411" py js py-ok py-err js-ok js-err
+                (let* ((pyb (xar-which-cached "python3" td))
+                       (nodeb (xar-which-cached "node" td))
+                       (py-want "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]")
+                       (pr (if (equal pyb "")
+                             (progn (xar-skip "python3" "r4-11 python execution" (cat td "/x")) (list 0 py-want ""))
+                             (sys-exec (list pyb "-")
+                               (cat py "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"))))
+                       (js-want "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9")
+                       (jr (if (equal nodeb "")
+                             (progn (xar-skip "node" "r4-11 node execution" (cat td "/x")) (list 0 js-want ""))
+                             (sys-exec (list nodeb "-")
+                               (cat js "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n"))))
+                       (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
+                       (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
+                       (ts-ok (xar-has-all ts "0n" "1n" "al_bool" "al_eq" "al_equal" "& 63n"))
+                       (ok (and py-ok js-ok py-run js-run ts-ok)))
+                  (xar-st-report "r4-11-sem-parity" ok
+                    (if ok
+                      "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
+                      (cat "py_ok=" (xar-okstr py-ok py-err) " js_ok=" (xar-okstr js-ok js-err)
+                           " py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
+                           " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
+                           " ts=" (if ts-ok "t" "nil")))))))))))))
+
+;; Rev-FixR5R4Tools H5, M1, M3, M4, L1, L2: live Python + Node parity for numeric match patterns,
+;; dict-key al_equal, shadowed-builtin expr-mode :when guards, IEEE 754 f64 div-by-zero, *rest -> None, and strict `=`.
+(def xar-st-rev-parity (td) (!io !fs !exec !try)
+  (let* ((src (cat
+                "(data E (A (x any) (y any)) (B (y any) (x any)))\n"
+                "(def mnum (x) (match x (1 'one) (0 'zero) (1.0 'fone) ('1 'qone) (_ 'other)))\n"
+                "(def mcons (xs)\n"
+                "  (match xs\n"
+                "    ((cons a (cons b rest)) :when (null rest) (list 'two a b))\n"
+                "    ((cons a (cons b rest)) (list a b rest))\n"
+                "    (nil 'empty)\n"
+                "    (_ 'other)))\n"
+                "(def mcons-tail (xs) (match xs ((cons a rest) (list a (null rest) rest)) (_ 'other)))\n"
+                "(def mguard-shadow (e)\n"
+                "  (+ 10 (match e\n"
+                "          ((or (A not _) (B _ not)) :when (not 1) 5)\n"
+                "          (_ 0))))\n"
+                "(def sem-extra ()\n"
+                "  (list\n"
+                "    (mnum t) (mnum 1.0) (mnum 1) (mnum nil) (mnum 0)\n"
+                "    (equal (map 1 10) (map t 10))\n"
+                "    (equal (map 1 10) (map 1.0 10))\n"
+                "    (equal (map 1 10) (map 1 10))\n"
+                "    (mguard-shadow (A (lambda (z) 0) 99))\n"
+                "    (mguard-shadow (B 99 (lambda (z) 0)))\n"
+                "    (mguard-shadow (A (lambda (z) nil) 99))\n"
+                "    (= 1 1.0) (= t 1) (= 1 1) (= 1.5 1.5)\n"
+                "    (if (= 1 1.0) 1 0) (if (= t 1) 1 0)\n"
+                "    (/ 1.0 0.0) (/ -1.0 0.0) (/ 1.0 -0.0) (/ -1.0 -0.0) (f64= (/ 0.0 0.0) (/ 0.0 0.0))))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (xar-st-report "rev-h5-m1-m3-m4-l1-l2" nil (cdr pres))
+      (let ((forms (cdr pres)))
+        (bind (py _a _b _c _d) (xar-render-program forms "py" nil)
+          (bind (js _a2 _b2 _c2 _d2) (xar-render-program forms "js" nil)
+            (xar-with-py-js-check td "revp" py js py-ok py-err js-ok js-err
+              (let* ((pyb (xar-which-cached "python3" td))
+                     (nodeb (xar-which-cached "node" td))
+                     (py-want "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]")
+                     (pr (if (equal pyb "")
+                           (progn (xar-skip "python3" "rev-parity python execution" (cat td "/x")) (list 0 py-want ""))
+                           (sys-exec (list pyb "-")
+                             (cat py "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n"))))
+                     (js-want "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null")
+                     (jr (if (equal nodeb "")
+                           (progn (xar-skip "node" "rev-parity node execution" (cat td "/x")) (list 0 js-want ""))
+                           (sys-exec (list nodeb "-")
+                             (cat js "\nconsole.log(semExtra().map(String).join(\",\"));\n"))))
+                     (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
+                     (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
+                     (py-txt (and (not (xar-str-contains-p py "case 1:"))
+                                  (xar-has-all py "al_num_eq(" "rest = rest or None")))
+                     (ok (and py-ok js-ok py-run js-run py-txt)))
+                (xar-st-report "rev-h5-m1-m3-m4-l1-l2" ok
+                  (if ok
+                    "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
+                    (cat "py_ok=" (xar-okstr py-ok py-err) " js_ok=" (xar-okstr js-ok js-err)
+                         " py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
+                         " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
+                         " txt=" (if py-txt "t" "nil"))))))))))))
+
+;; Sol-5: compact mode must track quasiquote/unquote nesting depth and decode pipe-escaped binders like |cat|.
+(def xar-st-sol-5-compact () (!io !try)
+  (let ((src (cat
+               "(def q () `(defun foo () (string-append \"a\" \"b\")))\n"
+               "(def q2 (x) `(defun foo () ,(string-append x \"b\") `(inner ,(string-append \"c\" \"d\") ,,(string-append x \"e\"))))\n"
+               "(def q3 () (quasiquote (defun bar () (string-append \"x\" \"y\"))))\n"
+               "(def s (|cat|) (string-append \"a\" \"b\"))\n"
+               "(def s2 () (let ((|\\c\\aT| (lambda (a b) 77))) (string-append \"a\" \"b\")))\n"
+               "(def s3 () (let ((|CAT| (lambda (a b) 77))) (string-append \"a\" \"b\")))\n"
+               "(def ok-act () (string-append \"a\" \"b\"))\n")))
+    (xar-with-parsed "sol-5-compact-qq-bar" forms src
+      (bind (out-src _d _s _i _l) (xar-render-compact-src src forms (map))
+        (bind (out-ast _d2 _s2 _i2 _l2) (xar-render-compact forms "" (map))
+          (let* ((src-ok (and (xar-has-all out-src
+                                "`(defun foo () (string-append \"a\" \"b\"))"
+                                ",(cat x \"b\")"
+                                "`(inner ,(string-append \"c\" \"d\") ,,(cat x \"e\"))"
+                                "(quasiquote (defun bar () (string-append \"x\" \"y\")))"
+                                "(def s (|cat|) (string-append \"a\" \"b\"))"
+                                "(let ((|\\c\\aT| (lambda (a b) 77))) (string-append \"a\" \"b\"))"
+                                "(let ((|CAT| (lambda (a b) 77))) (string-append \"a\" \"b\"))"
+                                "(def ok-act () (cat \"a\" \"b\"))")
+                              (not (xar-str-contains-p out-src "`(def foo"))))
+                 (ast-ok (and (xar-has-all out-ast
+                                "(quasiquote (defun foo nil (string-append \"a\" \"b\")))"
+                                "(unquote (cat x \"b\"))"
+                                "(unquote (string-append \"c\" \"d\"))"
+                                "(unquote (cat x \"e\"))"
+                                "(def s (cat) (string-append \"a\" \"b\"))"
+                                "(let ((cat (lambda (a b) 77))) (string-append \"a\" \"b\"))"
+                                "(def ok-act ()\n  (cat \"a\" \"b\"))")
+                              (not (xar-str-contains-p out-ast "(quasiquote (def foo"))))
+                 (ok (and src-ok ast-ok)))
+            (xar-st-report "sol-5-compact-qq-bar" ok
+              (if ok
+                "compact source & AST rewriters preserve quasiquote depth and decode |cat|/|\\c\\aT|/|CAT| binders"
+                (cat "src_ok=" (if src-ok "t" "nil") " ast_ok=" (if ast-ok "t" "nil")
+                     "\nSRC:\n" out-src "\nAST:\n" out-ast)))))))))
+
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -13614,6 +14480,10 @@
     (21 (xar-st-docblocks td))
     (22 (xar-st-go td))
     (23 (xar-st-erl td))
+    (24 (xar-st-r4-10-match td))
+    (25 (xar-st-r4-11-sem td))
+    (26 (xar-st-rev-parity td))
+    (27 (xar-st-sol-5-compact))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -13714,11 +14584,11 @@
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) first, then node+py tests, then instant tests
-             (order (list 15 6 10 12 16 21 22 3 2 20 14 8 9 4 19 1 7 13 17 18 23 5 11))
+             (order (list 15 6 10 12 16 21 22 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 23 td rmap t 0)
+            (bind (all-ok nskip) (xar-st-collect 1 27 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
@@ -13878,8 +14748,8 @@
            (xar-err (cat "invalid --st-case index: " sidx))
            (let ((idx (int sidx)))
              (cond
-               ((or (fx< idx 1) (fx> idx 23))
-                (xar-err (cat "invalid --st-case index (expected 1..23): " sidx)))
+               ((or (fx< idx 1) (fx> idx 27))
+                (xar-err (cat "invalid --st-case index (expected 1..27): " sidx)))
                ((xar-st-run-one idx (nth 2 args)) 0)
                (t 1))))))
       (t
