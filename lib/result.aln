@@ -1,5 +1,6 @@
-;;; lib/result.aln -- Standard Option and Result ADTs, pure combinators,
-;;; safe container Option lookups, and Result wrappers.
+;;; lib/result.aln -- Pure standard Option and Result ADTs, combinators,
+;;; safe container Option lookups, and pure Result wrappers (works under --caps none).
+;;; For effectful !try / !fs / !exec wrappers, see lib/result_io.aln.
 ;;; Usage:
 ;;;   (import result)          ; unqualified: Option, None, Some, Result, Ok, Err, ...
 ;;;   (import result :as res)  ; qualified:   (res/Some 1), (res/Ok 2), ...
@@ -12,8 +13,7 @@
           result-unwrap-or result-map result-map-err result-and-then
           result-to-option option-to-result
           map-get-opt vec-get-opt pvec-get-opt list-head-opt
-          from-try parse-lisp-result
-          try-result try-read-file try-mmap-file try-write-file try-sys-exec)
+          from-try parse-lisp-result)
 
   (data (Option a) (None) (Some (val a)))
   (data (Result ok err) (Ok (val ok)) (Err (err err)))
@@ -79,32 +79,36 @@
       (Some (map-get m key))
       (None)))
 
-  (def vec-get-opt ((v vec) (i i64)) -> (Option any)
-    (let* ((n (vec-len v))
-           (idx (if (< i 0) (+ i n) i)))
-      (if (or (< idx 0) (>= idx n))
-        (None)
-        (Some (vec-ref v idx)))))
-
-  (def pvec-get-opt (pv (i i64)) -> (Option any)
-    (if (null (pvecp pv))
-      (error "pvec-get-opt: expected pvec")
-      (let* ((n (pvec-len pv))
+  (def vec-get-opt ((v vec) i) -> (Option any)
+    (if (null (numberp i))
+      (error "vec-get-opt: expected integer index")
+      (let* ((n (vec-len v))
              (idx (if (< i 0) (+ i n) i)))
         (if (or (< idx 0) (>= idx n))
           (None)
-          (Some (pvec-ref pv idx))))))
+          (Some (vec-ref v idx))))))
 
-  (def list-head-opt ((xs list)) -> (Option any)
+  (def pvec-get-opt (pv i) -> (Option any)
+    (if (null (pvecp pv))
+      (error "pvec-get-opt: expected pvec")
+      (if (null (numberp i))
+        (error "pvec-get-opt: expected integer index")
+        (let* ((n (pvec-len pv))
+               (idx (if (< i 0) (+ i n) i)))
+          (if (or (< idx 0) (>= idx n))
+            (None)
+            (Some (pvec-ref pv idx)))))))
+
+  (def list-head-opt (xs) -> (Option any)
     (if (pairp xs)
       (Some (car xs))
       (if (null xs)
         (None)
         (error "list-head-opt: expected list"))))
 
-  ;; ---- Pure & boundary Result wrappers ----
+  ;; ---- Pure Result wrappers ----
 
-  (def from-try ((r vec)) -> (Result any str)
+  (def from-try (r) -> (Result any str)
     (if (and (vecp r) (= (vec-len r) 2))
       (let ((tag (vec-ref r 0))
             (payload (vec-ref r 1)))
@@ -116,19 +120,4 @@
       (Err "from-try: invalid try result")))
 
   (def parse-lisp-result ((src str)) -> (Result any str)
-    (from-try (try-parse-lisp src)))
-
-  (def try-result (thunk) -> (Result any str) !try
-    (from-try (xa-try thunk)))
-
-  (def try-read-file ((path str)) -> (Result str str) (!fs-ro !try)
-    (from-try (xa-try (lambda () (read-file path)))))
-
-  (def try-mmap-file ((path str)) -> (Result str str) (!fs-ro !try)
-    (from-try (xa-try (lambda () (mmap-file path)))))
-
-  (def try-write-file ((path str) (data str)) -> (Result bool str) (!fs-rw !try)
-    (from-try (xa-try (lambda () (write-file path data)))))
-
-  (def try-sys-exec ((argv list) (stdin-str str)) -> (Result list str) (!exec !try)
-    (from-try (xa-try (lambda () (sys-exec argv stdin-str))))))
+    (from-try (try-parse-lisp src))))
