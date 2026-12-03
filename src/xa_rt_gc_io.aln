@@ -10274,7 +10274,7 @@
     (mov-mr 5 -248 0)
     (ret)))
 
-;; Save caller JIT globals/exports/chain and actor receive stash before entering xa-try.
+;; Save caller JIT globals/exports/chain before entering xa-try (live actor receive stash TLS[65480] is preserved/evacuated on unwind).
 (def xa-rt-emit-try-save-jit-onto (acc)
   (xa-asm acc
     (mov-rgs 8 280)
@@ -10290,9 +10290,7 @@
     (mov-rgs 8 488)
     (mov-mr 5 -128 8)
     (mov-rgs 8 400)
-    (mov-mr 5 -112 8)
-    (mov-rgs 8 65480)
-    (mov-mr 5 -56 8)))
+    (mov-mr 5 -112 8)))
 
 ;; Restore caller JIT pointers and evacuate/unmap any 32 MiB JIT arenas abandoned by an error inside xa-try.
 (def xa-rt-emit-try-catch-jit-onto (acc)
@@ -10316,8 +10314,17 @@
     (mov-rm 9 5 -112)
     (cmp-rr 8 9)
     (jcc "e" "rt_try_nojit")
-    (mov-rm 7 5 -56)
-    (mov-gsr 65480 7)
+    ;; Evacuate live actor selective-receive stash (TLS[65480]) out of the dying JIT arena without clobbering it.
+    (mov-rgs 7 65480)
+    (cmp-ri 7 7)
+    (jcc "e" "rt_try_jit_st_ok")
+    (mov-rr 6 8)
+    (mov-rr 2 8)
+    (add-ri 2 33554432)
+    xa-rt-emit-jev-call-reset-onto
+    (mov-gsr 65480 0)
+    (label "rt_try_jit_st_ok")
+    (mov-rgs 8 400)
     (mov-rm 7 5 -40)
     (mov-rr 6 8)
     (mov-rr 2 8)
@@ -10332,8 +10339,6 @@
     (syscall)
     (jmp "rt_try_jit_loop")
     (label "rt_try_nojit")
-    (mov-rm 8 5 -56)
-    (mov-gsr 65480 8)
     (mov-rm 8 5 -112)
     (mov-gsr 400 8)))
 
