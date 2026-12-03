@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1869 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1870 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2939,15 +2939,36 @@ def xa_mac_struct_rawftypes(fields, acc):
         rt = (nth(1, sp) if (pairp(sp) and pairp(tail(sp))) else 0)
         return xa_mac_struct_rawftypes(tail(fields), cons(rt, acc))
 
+# Validates that every struct/variant field spec is either a bare symbol or a 2-element
+# proper list `(field type)` with a symbol name, rejecting malformed or duplicate fields.
+def xa_mac_validate_fields(fields, pfx, ctx, seen):
+    if (fields is None):
+        return True
+    elif (not pairp(fields)):
+        raise RuntimeError((pfx + (": malformed field list in " + ctx)))
+    else:
+        sp = head(fields)
+        if (not (symbolp(sp) or
+            (pairp(sp) and symbolp(head(sp)) and pairp(tail(sp)) and (tail(tail(sp)) is None)))):
+            raise RuntimeError((pfx + (": invalid field specification in " + ctx)))
+        else:
+            fnm = string_downcase(str((head(sp) if pairp(sp) else sp)))
+            if (not (xa_sb_has_p(fnm, seen) is None)):
+                raise RuntimeError((pfx + (": duplicate field name " + (fnm + (" in " + ctx)))))
+            else:
+                return xa_mac_validate_fields(tail(fields), pfx, ctx, xa_sb_put(fnm, True, seen))
+
 # Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 def xa_mac_data_build_vmeta_in(tname, vars, base, idx, acc, racc, stbl, tpset):
     if (vars is None):
         return cons(reverse(acc), reverse(racc))
+    elif (not pairp(vars)):
+        raise RuntimeError(("Data error: malformed data declaration in " + tname))
     elif (idx >= 64):
         raise RuntimeError(("Data error: too many variants (max 64) in " + tname))
     else:
         v = head(vars)
-        if (not (symbolp(v) or (pairp(v) and symbolp(head(v))))):
+        if (not (symbolp(v) or (pairp(v) and al_truthy(xa_proper_list_p(v)) and symbolp(head(v))))):
             raise RuntimeError(("Data error: invalid variant spec in " + tname))
         else:
             vname = (string_downcase(str(v)) if symbolp(v) else string_downcase(str(head(v))))
@@ -2955,6 +2976,7 @@ def xa_mac_data_build_vmeta_in(tname, vars, base, idx, acc, racc, stbl, tpset):
                 raise RuntimeError(("Data error: reserved variant name " + vname))
             else:
                 fspecs = (None if symbolp(v) else tail(v))
+                _fchk = xa_mac_validate_fields(fspecs, "Data error", (tname + ("/" + vname)), None)
                 fnames = xa_mac_struct_fnames(fspecs, None)
                 ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, None)
                 rawftypes = xa_mac_struct_rawftypes(fspecs, None)
@@ -3049,11 +3071,17 @@ def xa_mac_collect_bodies(forms, stbl):
         if (pairp(f) and symbolp(head(f))):
             hn = str(head(f))
             if (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
+                _pchk = (
+                    True
+                    if (al_truthy(xa_proper_list_p(f)) and pairp(tail(f)))
+                    else raise_err("Struct error: malformed struct form")
+                )
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 nstr = nth(0, hinfo)
                 tparams = nth(2, hinfo)
                 tpset = xa_str_list_to_avl(tparams, None)
                 fields = xa_mac_struct_fields_in_with(f, stbl, tpset)
+                _fchk = xa_mac_validate_fields(fields, "Struct error", nstr, None)
                 _chk = xa_mac_struct_ftypes_in(fields, stbl, tpset, None)
                 tag = string_to_symbol(("__struct_" + nstr))
                 nf = xa_list_len(fields)
@@ -12568,6 +12596,8 @@ def xa_nvl_has_vec_list(xs, rem):
 def xa_nvl_has_vec(stk):
     if (stk is None):
         return None
+    elif (not pairp(stk)):
+        return (vecp(stk) or f64p(stk))
     else:
         x = head(stk)
         rem = tail(stk)

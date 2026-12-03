@@ -1963,6 +1963,21 @@ fn xa_acr_rt_sched_routines() -> Val {
                         ]
                     ]
                 ]
+            ],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym(">="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 8], 0],
+                    vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 192], 2]
+                ],
+                vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 122880]],
+                    0,
+                    0
+                ]
             ]
         ],
         vec![
@@ -3005,6 +3020,15 @@ fn xa_acr_rt_sched_routines() -> Val {
                             vec![sym("and"), vec![sym("!="), sym("rb"), 0], vec![sym(">"), sym("rc"), 0]],
                             vec![sym("sys-void"), sym("munmap"), sym("rb"), vec![sym("shl"), sym("rc"), 3]]
                         ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("=="), sym("is_err"), 0],
+                            vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 192], 2]
+                        ],
+                        vec![sym("set!"), sym("is_err"), 1]
                     ],
                     vec![
                         sym("store"),

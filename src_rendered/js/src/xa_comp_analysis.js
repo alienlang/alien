@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1869 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1870 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3553,15 +3553,42 @@ function xaMacStructRawftypes(fields, acc) {
   }
 }
 
+/**
+ * Validates that every struct/variant field spec is either a bare symbol or a 2-element
+ * proper list `(field type)` with a symbol name, rejecting malformed or duplicate fields.
+ */
+function xaMacValidateFields(fields, pfx, ctx, seen) {
+  if ((fields === null)) {
+    return true;
+  } else if ((!pairp(fields))) {
+    throw new Error((pfx + (": malformed field list in " + ctx)));
+  } else {
+    const sp = head(fields);
+    if ((!(symbolp(sp) ||
+      (pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && (tail(tail(sp)) === null))))) {
+      throw new Error((pfx + (": invalid field specification in " + ctx)));
+    } else {
+      const fnm = stringDowncase(String((pairp(sp) ? head(sp) : sp)));
+      if ((!(xaSbHasP(fnm, seen) === null))) {
+        throw new Error((pfx + (": duplicate field name " + (fnm + (" in " + ctx)))));
+      } else {
+        return xaMacValidateFields(tail(fields), pfx, ctx, xaSbPut(fnm, true, seen));
+      }
+    }
+  }
+}
+
 /** Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata. */
 function xaMacDataBuildVmetaIn(tname, vars, base, idx, acc, racc, stbl, tpset) {
   if ((vars === null)) {
     return cons(reverse(acc), reverse(racc));
+  } else if ((!pairp(vars))) {
+    throw new Error(("Data error: malformed data declaration in " + tname));
   } else if ((idx >= 64n)) {
     throw new Error(("Data error: too many variants (max 64) in " + tname));
   } else {
     const v = head(vars);
-    if ((!(symbolp(v) || (pairp(v) && symbolp(head(v)))))) {
+    if ((!(symbolp(v) || (pairp(v) && al_truthy(xaProperListP(v)) && symbolp(head(v)))))) {
       throw new Error(("Data error: invalid variant spec in " + tname));
     } else {
       const vname = (symbolp(v) ? stringDowncase(String(v)) : stringDowncase(String(head(v))));
@@ -3569,6 +3596,7 @@ function xaMacDataBuildVmetaIn(tname, vars, base, idx, acc, racc, stbl, tpset) {
         throw new Error(("Data error: reserved variant name " + vname));
       } else {
         const fspecs = (symbolp(v) ? null : tail(v));
+        const _fchk = xaMacValidateFields(fspecs, "Data error", (tname + ("/" + vname)), null);
         const fnames = xaMacStructFnames(fspecs, null);
         const ftypes = xaMacStructFtypesIn(fspecs, stbl, tpset, null);
         const rawftypes = xaMacStructRawftypes(fspecs, null);
@@ -3683,11 +3711,17 @@ function xaMacCollectBodies(forms, stbl) {
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = String(head(f));
       if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
+        const _pchk = (
+          (al_truthy(xaProperListP(f)) && pairp(tail(f)))
+            ? true
+            : (() => { throw new Error("Struct error: malformed struct form"); })()
+        );
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
         const nstr = nth(0n, hinfo);
         const tparams = nth(2n, hinfo);
         const tpset = xaStrListToAvl(tparams, null);
         const fields = xaMacStructFieldsInWith(f, stbl, tpset);
+        const _fchk = xaMacValidateFields(fields, "Struct error", nstr, null);
         const _chk = xaMacStructFtypesIn(fields, stbl, tpset, null);
         const tag = stringToSymbol(("__struct_" + nstr));
         const nf = xaListLen(fields);
@@ -14830,6 +14864,8 @@ function xaNvlHasVecList(xs, rem) {
 function xaNvlHasVec(stk) {
   if ((stk === null)) {
     return null;
+  } else if ((!pairp(stk))) {
+    return (vecp(stk) || f64p(stk));
   } else {
     const x = head(stk);
     const rem = tail(stk);

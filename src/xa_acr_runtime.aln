@@ -824,7 +824,10 @@
                  (sched_rsp i64 (load i64 (i64->ptr w) 40))
                  (sched_tc i64 (load i64 (i64->ptr w) 48)))
             (store i64 (i64->ptr (+ tc 122928)) 0 5)
-            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)))))
+            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc))))
+      ;; If a forced exit (act+192 == 2) arrived while parked in ST_WAITING_IO, force immediate check on next poll.
+      (if (and (>= (load i64 (i64->ptr act) 8) 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+        (store i64 (i64->ptr (+ (tc-load base) 122880)) 0 0)))
 
     ;; Race-free dirty-I/O / epoll wake helper: sets act.io_done=1 and wakes ST_WAITING_IO (5) or native main.
     (routine "rt_acr_wake_from_io" ((act i64)) -> ()
@@ -1137,6 +1140,8 @@
             (if (and (!= alt_s 0) (!= alt_s os) (!= alt_s ns) (u> alt_e alt_s))
               (sys-void munmap alt_s (- alt_e alt_s)))
             (if (and (!= rb 0) (> rc 0)) (sys-void munmap rb (shl rc 3))))
+          (if (and (== is_err 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+            (set! is_err 1))
           (store i64 (i64->ptr (+ tc1 122928)) 0 (if (== is_err 0) 3 4))
           (let* ((w1 i64 (load i64 (i64->ptr (+ tc1 122896)) 0))
                  (sched_rsp i64 (load i64 (i64->ptr w1) 40))

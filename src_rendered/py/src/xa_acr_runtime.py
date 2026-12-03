@@ -1784,6 +1784,21 @@ def xa_acr_rt_sched_routines():
                         ]
                     ]
                 ]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("and"),
+                    [sym(">="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 8], 0],
+                    [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 192], 2]
+                ],
+                [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122880]],
+                    0,
+                    0
+                ]
             ]
         ],
         [
@@ -2731,6 +2746,15 @@ def xa_acr_rt_sched_routines():
                             [sym("and"), [sym("!="), sym("rb"), 0], [sym(">"), sym("rc"), 0]],
                             [sym("sys-void"), sym("munmap"), sym("rb"), [sym("shl"), sym("rc"), 3]]
                         ]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("=="), sym("is_err"), 0],
+                            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 192], 2]
+                        ],
+                        [sym("set!"), sym("is_err"), 1]
                     ],
                     [
                         sym("store"),
