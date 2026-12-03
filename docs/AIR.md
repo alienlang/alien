@@ -724,7 +724,7 @@ the front end never thinks about them.
   across allocations on the hot path. The out-of-line
   [`rt_alloc`](../src/xa_air_rt.aln#L3475) slow path saves every caller-saved register
   live across the safepoint into RA-planned save slots
-  ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L2751): counted GC slots for `val`,
+  ([`xa-air-ra-res-save-plan`](../src/xa_air_ra.aln#L3370): counted GC slots for `val`,
   raw slots otherwise), calls `rt_alloc`, reloads those
   registers, and resets GC save slots to `nil` (`7`).
 - **Coalescing** (L pass) merges consecutive constant
@@ -868,10 +868,10 @@ intervals from a backward liveness worklist.
   call, safepoint, or clobber as crossing it (including
   dead holes such as an opposite branch arm), the full
   linear-scan allocator ([`src/xa_air_ra.aln`](../src/xa_air_ra.aln)) computes
-  hole-aware crossed positions ([`xa-air-ra-xp-context`](../src/xa_air_ra.aln#L2139):
+  hole-aware crossed positions ([`xa-air-ra-xp-context`](../src/xa_air_ra.aln#L2506):
   positions where the vreg has a later use in that block
   or is live-out). The post-RA soundness checker
-  ([`xa-air-ra-check-result`](../src/xa_air_ra.aln#L5441)) validates every allocation
+  ([`xa-air-ra-check-result`](../src/xa_air_ra.aln#L6146)) validates every allocation
   against hole-aware crossings and cold-safepoint save
   plans.
 - Before `arena.exit`, RA/frame lowering scrubs every
@@ -1007,14 +1007,14 @@ relaxed, but with no tearing of aligned words).
   2. mailbox push CAS → release; drain xchg → acquire
   3. pool job generation/descriptor reads → `load.acq`
   4. double-checked init (pool init,
-     [`rt_multicore_active`](../src/xa_be_a64.aln#L11529), [`rt_const_frozen`](../src/xa_be_a64.aln#L11521)) → acq/rel
+     [`rt_multicore_active`](../src/xa_be_a64.aln#L3104), [`rt_const_frozen`](../src/xa_be_a64.aln#L3092)) → acq/rel
   5. future/result publish before counter bump or futex
      wake → release; joiner → acquire
   6. refcount decrement → acq_rel before free
   7. `lock` ops used as full fences near futex
      wait/wake → RMW + `fence.sc`
   8. symbol interning: [`rt_int_new`](../src/xa_rt_gc_io.aln#L2059) inserts under
-     [`rt_sym_lock`](../src/xa_be_a64.aln#L11525) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2348) reads
+     [`rt_sym_lock`](../src/xa_be_a64.aln#L3081) while [`rt_int_fast_walk`](../src/xa_rt_gc_io.aln#L2348) reads
      lock-free → `store.rel` publish and `load.acq`
      (`ldar`) reads (never `load.vol`, which does not
      guarantee optimizer dependency preservation)
@@ -1026,7 +1026,7 @@ relaxed, but with no tearing of aligned words).
       executing it
   11. error/sandbox lock release
       ([`xa-rt-emit-sb-unlock-locks-onto`](../src/xa_rt_gc_io.aln#L10466)) unlocks
-      [`rt_perm_lock`](../src/xa_be_a64.aln#L11522), [`rt_sym_lock`](../src/xa_be_a64.aln#L11525) and both pool locks
+      [`rt_perm_lock`](../src/xa_be_a64.aln#L3083), [`rt_sym_lock`](../src/xa_be_a64.aln#L3081) and both pool locks
       (`+40`, `+2176`) with plain stores → `store.rel`;
       also audit [`rt_pool_enter_steal`](../src/xa_rt_actors.aln#L6331) scratch-heap
       publication (`[pool+56]`) during M4
