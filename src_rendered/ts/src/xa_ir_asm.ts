@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 540 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 544 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3907,34 +3907,89 @@ export function xaYmmName(r: bigint): string {
 
 /** Map a condition-code mnemonic string (o/b/e/l/g/...) to its 4-bit x86-64 opcode nibble 0..15. */
 export function xaCcCode(cc: string): bigint {
-  if (al_equal(cc, "o")) {
-    return 0n;
-  } else if (al_equal(cc, "no")) {
-    return 1n;
-  } else if (al_equal(cc, "b")) {
-    return 2n;
-  } else if (al_equal(cc, "ae")) {
-    return 3n;
-  } else if (al_equal(cc, "e")) {
-    return 4n;
-  } else if (al_equal(cc, "ne")) {
-    return 5n;
-  } else if (al_equal(cc, "be")) {
-    return 6n;
-  } else if (al_equal(cc, "a")) {
-    return 7n;
-  } else if (al_equal(cc, "s")) {
-    return 8n;
-  } else if (al_equal(cc, "ns")) {
-    return 9n;
-  } else if (al_equal(cc, "l")) {
-    return 12n;
-  } else if (al_equal(cc, "ge")) {
-    return 13n;
-  } else if (al_equal(cc, "le")) {
-    return 14n;
-  } else {
+  if ((al_len(cc) === 0n)) {
     return 15n;
+  } else {
+    switch (al_at(cc, 0n)) {
+      case 110n:
+      {
+        if (al_equal(cc, "ne")) {
+          return 5n;
+        } else if (al_equal(cc, "no")) {
+          return 1n;
+        } else if (al_equal(cc, "ns")) {
+          return 9n;
+        } else {
+          return 15n;
+        }
+      }
+      case 101n:
+      {
+        if (al_equal(cc, "e")) {
+          return 4n;
+        } else {
+          return 15n;
+        }
+      }
+      case 108n:
+      {
+        if (al_equal(cc, "l")) {
+          return 12n;
+        } else if (al_equal(cc, "le")) {
+          return 14n;
+        } else {
+          return 15n;
+        }
+      }
+      case 103n:
+      {
+        if (al_equal(cc, "ge")) {
+          return 13n;
+        } else {
+          return 15n;
+        }
+      }
+      case 97n:
+      {
+        if (al_equal(cc, "a")) {
+          return 7n;
+        } else if (al_equal(cc, "ae")) {
+          return 3n;
+        } else {
+          return 15n;
+        }
+      }
+      case 98n:
+      {
+        if (al_equal(cc, "b")) {
+          return 2n;
+        } else if (al_equal(cc, "be")) {
+          return 6n;
+        } else {
+          return 15n;
+        }
+      }
+      case 111n:
+      {
+        if (al_equal(cc, "o")) {
+          return 0n;
+        } else {
+          return 15n;
+        }
+      }
+      case 115n:
+      {
+        if (al_equal(cc, "s")) {
+          return 8n;
+        } else {
+          return 15n;
+        }
+      }
+      default:
+      {
+        return 15n;
+      }
+    }
   }
 }
 
@@ -4243,11 +4298,15 @@ export function xaPeepEmit(ins: unknown, acc: unknown): unknown {
           (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
-          const fw = xaPeepFwdStoreload2(ins, acc);
-          if ((fw === null)) {
-            return cons(ins, acc);
+          if ((nth(2n, ins) === 5n)) {
+            const fw = xaPeepFwdStoreload2(ins, acc);
+            if ((fw === null)) {
+              return cons(ins, acc);
+            } else {
+              return fw;
+            }
           } else {
-            return fw;
+            return cons(ins, acc);
           }
         }
       }
@@ -4378,7 +4437,7 @@ export function xaPeepNopP(ins: unknown): unknown {
   }
 }
 
-/** Tail-recursively drive the O1 peephole pass over a normalized IR instruction stream. */
+/** Tail-recursively drive the O1 peephole pass over an IR stream; returns `'xa-need-norm` if symbolic opcodes appear. */
 export function xaPeepLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
@@ -4413,7 +4472,7 @@ export function xaPeepLoop(xs: unknown, acc: unknown): unknown {
       case 32n:
       case 33n:
       {
-        if (al_truthy(xaPeepDeadZeroAluP(i1, xaPeepNextRealIns(r1)))) {
+        if ((al_equal(nth(2n, i1), 0n) && al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(r1))))) {
           return xaPeepLoop(r1, acc);
         } else {
           return xaPeepLoop(r1, cons(i1, acc));
@@ -4421,16 +4480,24 @@ export function xaPeepLoop(xs: unknown, acc: unknown): unknown {
       }
       default:
       {
-        return xaPeepLoop(r1, cons(i1, acc));
+        if (numberp(op)) {
+          return xaPeepLoop(r1, cons(i1, acc));
+        } else {
+          return sym("xa-need-norm");
+        }
       }
     }
   }
 }
 
-/** Run the O1 peephole optimizer over an instruction list, normalizing opcodes first. */
+/** Run the O1 peephole optimizer over an instruction list, normalizing symbolic opcodes lazily on demand. */
 export function xaPeephole(insts: unknown): unknown {
-  const n = xaNormInsts(insts);
-  return xaPeepLoop(n, null);
+  const res = xaPeepLoop(insts, null);
+  if (al_eq(res, sym("xa-need-norm"))) {
+    return xaPeepLoop(xaNormInstsLoop(insts, null), null);
+  } else {
+    return res;
+  }
 }
 
 /** Identify data/alignment pseudo-ops (opcodes 46..51) that must survive dead-code stripping at O2. */
@@ -4480,46 +4547,75 @@ export function xaO2OverwritesRegP(ins: unknown, reg: unknown): unknown {
   }
 }
 
-/** Advance past consecutive label definitions to inspect the first real instruction at that address. */
+/** Advance past consecutive numeric label definitions to inspect the first real instruction at that address. */
 export function xaO2SkipLabels(xs: unknown): unknown {
   if ((xs === null)) {
     return null;
-  } else if ((head(head(xs)) === 0n)) {
+  } else if (al_eq(head(head(xs)), 0n)) {
     return xaO2SkipLabels(tail(xs));
   } else {
     return xs;
   }
 }
 
-/** Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets. */
-export function xaO2BuildFwdLoop(xs: unknown, tbl: unknown): unknown {
+/** Promote a small jump-threading alist to a hash map when more than 8 labels are recorded. */
+export function xaO2FwdAlistToMap(xs: unknown, m: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const e = head(xs);
+    return xaO2FwdAlistToMap(tail(xs), mapPut(m, head(e), tail(e)));
+  }
+}
+
+/** Insert a label -> forward-target entry into the O2 jump-threading table (alist for <=8 entries, hash map above). */
+export function xaO2FwdPut(lbl: unknown, val: unknown, tbl: unknown, cnt: unknown): unknown {
+  if ((cnt < 8n)) {
+    return cons(cons(lbl, val), tbl);
+  } else if ((cnt === 8n)) {
+    return mapPut(xaO2FwdAlistToMap(reverse(tbl), new Map()), lbl, val);
+  } else {
+    return mapPut(tbl, lbl, val);
+  }
+}
+
+/**
+ * Build the O2 jump-threading table mapping labels that land directly on jmp or ret to their targets;
+ * returns `'xa-need-norm` if any symbolic (non-numeric) opcode is encountered.
+ */
+export function xaO2BuildFwdLoop(xs: unknown, tbl: unknown, cnt: unknown): unknown {
   if ((xs === null)) {
     return tbl;
   } else {
     const ins = head(xs);
-    if ((head(ins) === 0n)) {
+    const op = head(ins);
+    if (al_eq(op, 0n)) {
       const nxt = xaO2SkipLabels(tail(xs));
       if ((nxt === null)) {
-        return xaO2BuildFwdLoop(tail(xs), tbl);
+        return xaO2BuildFwdLoop(tail(xs), tbl, cnt);
       } else {
         const lbl = nth(1n, ins);
         const ni = head(nxt);
         const nop = head(ni);
-        if (((nop === 7n) || (nop === 8n))) {
+        if ((!numberp(nop))) {
+          return sym("xa-need-norm");
+        } else if (((nop === 7n) || (nop === 8n))) {
           const dst = nth(1n, ni);
           if ((!(al_equal(lbl, dst)))) {
-            return xaO2BuildFwdLoop(tail(xs), xaLblPut(lbl, cons(1n, dst), tbl));
+            return xaO2BuildFwdLoop(tail(xs), xaO2FwdPut(lbl, cons(1n, dst), tbl, cnt), al_wrap((cnt + 1n)));
           } else {
-            return xaO2BuildFwdLoop(tail(xs), tbl);
+            return xaO2BuildFwdLoop(tail(xs), tbl, cnt);
           }
         } else if ((nop === 21n)) {
-          return xaO2BuildFwdLoop(tail(xs), xaLblPut(lbl, cons(2n, true), tbl));
+          return xaO2BuildFwdLoop(tail(xs), xaO2FwdPut(lbl, cons(2n, true), tbl, cnt), al_wrap((cnt + 1n)));
         } else {
-          return xaO2BuildFwdLoop(tail(xs), tbl);
+          return xaO2BuildFwdLoop(tail(xs), tbl, cnt);
         }
       }
+    } else if (numberp(op)) {
+      return xaO2BuildFwdLoop(tail(xs), tbl, cnt);
     } else {
-      return xaO2BuildFwdLoop(tail(xs), tbl);
+      return sym("xa-need-norm");
     }
   }
 }
@@ -4529,7 +4625,7 @@ export function xaO2ResolveLbl(lbl: unknown, ftbl: unknown, hops: unknown, isjmp
   if ((hops <= 0n)) {
     return cons(1n, lbl);
   } else {
-    const ent = xaSbGetVal(lbl, ftbl);
+    const ent = xaLblGetVal(lbl, ftbl);
     if ((ent === null)) {
       return cons(1n, lbl);
     } else if ((head(ent) === 2n)) {
@@ -4631,10 +4727,10 @@ export function xaPeepFwdDst(x: unknown): unknown {
 }
 
 /**
- * Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
- * [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
- * conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
- * slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+ * Walk back over at most `k` already-emitted instructions looking for a store `mov [rbp+off], S` or prior load
+ * `mov R, [rbp+off]` that a reload of [rbp+off] can be forwarded from; `wmask` accumulates registers written on the
+ * way. Only register-only ops, conditional branches (fall-through path), and 8-byte stores (`mov-mr`/`mov-mi64`) to
+ * OTHER, non-overlapping rbp slots may intervene; anything writing rbp is a blocker. Returns source reg, or nil.
  */
 export function xaPeepFwdFind(xs: unknown, off: unknown, k: unknown, wmask: unknown): unknown {
   if (((xs === null) || (k <= 0n))) {
@@ -4657,7 +4753,26 @@ export function xaPeepFwdFind(xs: unknown, off: unknown, k: unknown, wmask: unkn
       } else {
         return null;
       }
-    } else if ((op === 5n)) {
+    } else if ((op === 142n)) {
+      if (((nth(1n, x) === 5n) &&
+        ((al_wrap((nth(2n, x) - off)) >= 8n) || (al_wrap((off - nth(2n, x))) >= 8n)))) {
+        return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), wmask);
+      } else {
+        return null;
+      }
+    } else if ((op === 2n)) {
+      const xd = nth(1n, x);
+      if ((xd === 5n)) {
+        return null;
+      } else if (((nth(2n, x) === 5n) &&
+        (nth(3n, x) === off) &&
+        (!(xd === 4n)) &&
+        ((wmask & al_wrap((1n << (xd & 63n)))) === 0n))) {
+        return xd;
+      } else {
+        return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), (wmask | al_wrap((1n << (xd & 63n)))));
+      }
+    } else if (((op === 5n) || (op === 6n))) {
       return xaPeepFwdFind(tail(xs), off, al_wrap((k - 1n)), wmask);
     } else {
       const xd = xaPeepFwdDst(x);
@@ -4675,15 +4790,15 @@ export function xaPeepFwdFind(xs: unknown, off: unknown, k: unknown, wmask: unkn
 }
 
 /**
- * Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
- * when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
- * reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+ * Store/load-to-load forwarding: `mov [rbp+off], S` or `mov S, [rbp+off]` followed by `mov D, [rbp+off]` becomes
+ * `mov D, S` (or drops the reload when D = S) when intervening instructions leave S and the slot intact (no GC).
+ * Returns the new accumulator, or nil when the pattern does not apply.
  */
 export function xaPeepFwdStoreload2(ins: unknown, acc: unknown): unknown {
   if (((acc === null) || (!(nth(2n, ins) === 5n)))) {
     return null;
   } else {
-    const sr = xaPeepFwdFind(acc, nth(3n, ins), 6n, 0n);
+    const sr = xaPeepFwdFind(acc, nth(3n, ins), 8n, 0n);
     if ((sr === null)) {
       return null;
     } else if ((sr === nth(1n, ins))) {
@@ -4695,16 +4810,16 @@ export function xaPeepFwdStoreload2(ins: unknown, acc: unknown): unknown {
 }
 
 /** O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32. */
-export function xaPeepO2FoldLea(prev: unknown, ins: unknown, op2: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2FoldLea(prev: unknown, ins: unknown, op2: unknown, acc: unknown, rem: unknown): unknown {
   if ((nth(1n, prev) === nth(1n, ins))) {
     if ((op2 === 4n)) {
-      return xaPeepO2Emit(ins, tail(acc), nextIns);
+      return xaPeepO2Emit(ins, tail(acc), rem);
     } else if (((op2 === 1n) && (!(nth(2n, ins) === nth(1n, ins))))) {
-      return xaPeepO2Emit(ins, tail(acc), nextIns);
+      return xaPeepO2Emit(ins, tail(acc), rem);
     } else if ((((op2 === 2n) || (op2 === 14n)) && (nth(1n, prev) === nth(2n, ins)))) {
       const sum_2 = (nth(3n, prev) + nth(3n, ins));
       if (al_truthy(xaI32Fits(sum_2))) {
-        return xaPeepO2Emit([op2, nth(1n, ins), nth(2n, prev), sum_2], tail(acc), nextIns);
+        return xaPeepO2Emit([op2, nth(1n, ins), nth(2n, prev), sum_2], tail(acc), rem);
       } else {
         return cons(ins, acc);
       }
@@ -4891,12 +5006,71 @@ export function xaPeepEflagsSafeNextP(ins: unknown): unknown {
       case 32n:
       case 33n:
       case 59n:
+      case 163n:
       {
         return true;
       }
       default:
       {
         return null;
+      }
+    }
+  }
+}
+
+/**
+ * Test whether EFLAGS is provably dead across at most `depth` straight-line non-flag-reading instructions before
+ * reaching an instruction that unconditionally kills EFLAGS without reading them.
+ */
+export function xaPeepEflagsDeadP(xs: unknown, depth: unknown): unknown {
+  if (((xs === null) || (depth <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (al_truthy(xaPeepNopP(ins))) {
+      return xaPeepEflagsDeadP(tail(xs), depth);
+    } else if (((op === 50n) || (op === 51n))) {
+      return xaPeepEflagsDeadP(tail(xs), depth);
+    } else if (al_truthy(xaPeepEflagsSafeNextP(ins))) {
+      return true;
+    } else {
+      switch (op) {
+        case 1n:
+        case 2n:
+        case 3n:
+        case 4n:
+        case 14n:
+        case 15n:
+        case 16n:
+        case 17n:
+        case 18n:
+        case 19n:
+        case 34n:
+        case 35n:
+        case 36n:
+        case 38n:
+        case 39n:
+        case 40n:
+        case 41n:
+        case 42n:
+        case 43n:
+        case 44n:
+        case 45n:
+        case 56n:
+        case 70n:
+        case 71n:
+        case 135n:
+        case 136n:
+        case 142n:
+        case 150n:
+        {
+          return xaPeepEflagsDeadP(tail(xs), al_wrap((depth - 1n)));
+        }
+        default:
+        {
+          return null;
+        }
       }
     }
   }
@@ -4923,7 +5097,7 @@ export function xaPeepNextRealIns(xs: unknown): unknown {
     return xaPeepNextRealIns(tail(xs));
   } else if (al_truthy((() => {
     const op = head(head(xs));
-    return (al_bool((op === 50n)) || al_bool((op === 51n)));
+    return (al_eq(op, 50n) || al_eq(op, 51n));
   })())) {
     return xaPeepNextRealIns(tail(xs));
   } else {
@@ -4931,20 +5105,69 @@ export function xaPeepNextRealIns(xs: unknown): unknown {
   }
 }
 
+/**
+ * Drop a dead pure register producer `prev2` sitting immediately behind a non-reading `mov-mr`/`mov-mi64` store
+ * `prev` when `ins` unconditionally overwrites `prev2`'s destination register without reading it.
+ */
+export function xaPeepO2DeadBeforeStore(prev: unknown, ins: unknown, acc: unknown, rem: unknown): unknown {
+  if ((tail(acc) === null)) {
+    return null;
+  } else {
+    const prev2 = head(tail(acc));
+    const op2a = head(prev2);
+    if (((op2a === 1n) || (op2a === 4n) || (op2a === 14n) || ((op2a === 2n) && (nth(2n, prev2) === 5n)))) {
+      const ra = nth(1n, prev2);
+      const op1 = head(prev);
+      if ((al_truthy(xaO2OverwritesRegP(ins, ra)) &&
+        (!(nth(1n, prev) === ra)) &&
+        ((op1 === 142n) || (!(nth(3n, prev) === ra))))) {
+        return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))), rem);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Process mov-rr against immediate previous instruction in O2 peephole pass. */
-export function xaPeepO2EmitMov(prev: unknown, ins: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2EmitMov(prev: unknown, ins: unknown, acc: unknown, rem: unknown): unknown {
   const op1 = head(prev);
   if ((op1 === 1n)) {
-    return xaPeepO2FoldMovmov(prev, ins, acc, nextIns);
+    return xaPeepO2FoldMovmov(prev, ins, acc, rem);
   } else if ((op1 === 14n)) {
-    return xaPeepO2FoldLea(prev, ins, 1n, acc, nextIns);
+    return xaPeepO2FoldLea(prev, ins, 1n, acc, rem);
   } else if (((op1 === 4n) && (nth(1n, prev) === nth(1n, ins)) && (!(nth(2n, ins) === nth(1n, ins))))) {
-    return xaPeepO2Emit(ins, tail(acc), nextIns);
+    return xaPeepO2Emit(ins, tail(acc), rem);
   } else if (((op1 === 2n) &&
     (nth(2n, prev) === 5n) &&
     (nth(1n, prev) === nth(1n, ins)) &&
     (!(nth(2n, ins) === nth(1n, ins))))) {
-    return xaPeepO2Emit(ins, tail(acc), nextIns);
+    return xaPeepO2Emit(ins, tail(acc), rem);
+  } else if (((op1 === 3n) || (op1 === 142n))) {
+    const ds = xaPeepO2DeadBeforeStore(prev, ins, acc, rem);
+    if ((ds === null)) {
+      return cons(ins, acc);
+    } else {
+      return ds;
+    }
+  } else {
+    return cons(ins, acc);
+  }
+}
+
+/**
+ * Fold `mov r, 0` into the shorter zero-latency `xor r64, r64` (`27`) when EFLAGS is provably dead and
+ * the next instruction does not immediately overwrite or copy-fold `r`.
+ */
+export function xaPeepO2ZeroRi(ins: unknown, acc: unknown, rem: unknown): unknown {
+  if ((al_equal(nth(2n, ins), 0n) &&
+    (!(pairp(rem) &&
+      (al_truthy(xaO2OverwritesRegP(head(rem), nth(1n, ins))) ||
+        ((head(head(rem)) === 1n) && (nth(2n, head(rem)) === nth(1n, ins)))))) &&
+    al_truthy(xaPeepEflagsDeadP(rem, 3n)))) {
+    return cons([27n, nth(1n, ins), nth(1n, ins)], acc);
   } else {
     return cons(ins, acc);
   }
@@ -4952,11 +5175,16 @@ export function xaPeepO2EmitMov(prev: unknown, ins: unknown, acc: unknown, nextI
 
 /**
  * Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
- * EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) require a flag-killing next instruction.
+ * EFLAGS-visible rewrites (zero-imm ALU elision, add/sub/shl/sar folds) lazily inspect `rem` for a flag-killing next instruction.
  */
-export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2Emit(ins: unknown, acc: unknown, rem: unknown): unknown {
+  const op2 = head(ins);
   if ((acc === null)) {
-    if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
+    if ((op2 === 4n)) {
+      return xaPeepO2ZeroRi(ins, acc, rem);
+    } else if ((((op2 === 11n) || (op2 === 12n) || (op2 === 32n) || (op2 === 33n)) &&
+      al_equal(nth(2n, ins), 0n) &&
+      al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
       return acc;
     } else {
       return cons(ins, acc);
@@ -4964,11 +5192,10 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
   } else {
     const prev = head(acc);
     const op1 = head(prev);
-    const op2 = head(ins);
     switch (op2) {
       case 0n:
       {
-        return xaPeepO2EmitLbl(ins, acc, nextIns);
+        return xaPeepO2EmitLbl(ins, acc, rem);
       }
       case 1n:
       {
@@ -4985,27 +5212,27 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
             (xaPeepOpModifiesRegP(prev, rb) === null))) {
             return acc;
           } else {
-            return xaPeepO2EmitMov(prev, ins, acc, nextIns);
+            return xaPeepO2EmitMov(prev, ins, acc, rem);
           }
         } else {
-          return xaPeepO2EmitMov(prev, ins, acc, nextIns);
+          return xaPeepO2EmitMov(prev, ins, acc, rem);
         }
       }
       case 2n:
       {
         if ((op1 === 1n)) {
           if (((nth(1n, prev) === nth(1n, ins)) && (nth(1n, prev) === nth(2n, ins)))) {
-            return xaPeepO2Emit([2n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc), nextIns);
+            return xaPeepO2Emit([2n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc), rem);
           } else {
-            return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
+            return xaPeepO2EmitCopy3(prev, ins, acc, rem);
           }
         } else if ((op1 === 14n)) {
-          return xaPeepO2FoldLea(prev, ins, 2n, acc, nextIns);
+          return xaPeepO2FoldLea(prev, ins, 2n, acc, rem);
         } else if (((op1 === 3n) &&
           (nth(1n, prev) === 5n) &&
           (nth(2n, ins) === 5n) &&
           (nth(2n, prev) === nth(3n, ins)))) {
-          return xaPeepO2FoldStoreload(nth(3n, prev), nth(1n, ins), acc, nextIns);
+          return xaPeepO2FoldStoreload(nth(3n, prev), nth(1n, ins), acc, rem);
         } else if (((op1 === 2n) &&
           (nth(1n, prev) === nth(1n, ins)) &&
           (nth(2n, prev) === nth(2n, ins)) &&
@@ -5013,17 +5240,26 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
           (!(nth(1n, prev) === nth(2n, prev))))) {
           return acc;
         } else {
-          const fw = xaPeepFwdStoreload2(ins, acc);
-          if ((fw === null)) {
-            return cons(ins, acc);
+          const ds = (((op1 === 3n) || (op1 === 142n)) ? xaPeepO2DeadBeforeStore(prev, ins, acc, rem) : null);
+          if ((!(ds === null))) {
+            return ds;
+          } else if ((nth(2n, ins) === 5n)) {
+            const fw = xaPeepFwdStoreload2(ins, acc);
+            if ((fw === null)) {
+              return cons(ins, acc);
+            } else {
+              return fw;
+            }
           } else {
-            return fw;
+            return cons(ins, acc);
           }
         }
       }
       case 3n:
       {
-        if (((op1 === 2n) &&
+        if (((op1 === 1n) && (nth(3n, ins) === nth(1n, prev)) && (!(nth(1n, prev) === nth(2n, prev))))) {
+          return cons([3n, nth(1n, ins), nth(2n, ins), nth(2n, prev)], acc);
+        } else if (((op1 === 2n) &&
           (nth(2n, prev) === 5n) &&
           (nth(1n, ins) === 5n) &&
           (nth(1n, prev) === nth(3n, ins)) &&
@@ -5034,7 +5270,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
           (nth(1n, prev) === 5n) &&
           (nth(1n, ins) === 5n) &&
           (nth(2n, prev) === nth(2n, ins)))) {
-          return xaPeepO2Emit(ins, tail(acc), nextIns);
+          return xaPeepO2Emit(ins, tail(acc), rem);
         } else {
           return cons(ins, acc);
         }
@@ -5042,31 +5278,40 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       case 4n:
       {
         if ((op1 === 14n)) {
-          return xaPeepO2FoldLea(prev, ins, 4n, acc, nextIns);
+          return xaPeepO2FoldLea(prev, ins, 4n, acc, rem);
         } else if (((op1 === 4n) && (nth(1n, prev) === nth(1n, ins)))) {
-          return xaPeepO2Emit(ins, tail(acc), nextIns);
+          return xaPeepO2Emit(ins, tail(acc), rem);
         } else if ((op1 === 1n)) {
           if ((nth(1n, prev) === nth(1n, ins))) {
-            return xaPeepO2Emit(ins, tail(acc), nextIns);
+            return xaPeepO2Emit(ins, tail(acc), rem);
           } else {
-            return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
+            return xaPeepO2EmitCopy3(prev, ins, acc, rem);
           }
         } else if (((op1 === 2n) && (nth(2n, prev) === 5n) && (nth(1n, prev) === nth(1n, ins)))) {
-          return xaPeepO2Emit(ins, tail(acc), nextIns);
+          return xaPeepO2Emit(ins, tail(acc), rem);
+        } else if (((op1 === 3n) || (op1 === 142n))) {
+          const ds = xaPeepO2DeadBeforeStore(prev, ins, acc, rem);
+          if ((!(ds === null))) {
+            return ds;
+          } else {
+            return xaPeepO2ZeroRi(ins, acc, rem);
+          }
         } else {
-          return cons(ins, acc);
+          return xaPeepO2ZeroRi(ins, acc, rem);
         }
       }
       case 11n:
       {
-        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
+        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           return acc;
-        } else if (((op1 === 11n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        } else if (((op1 === 11n) &&
+          (nth(1n, prev) === nth(1n, ins)) &&
+          al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
           if (al_equal(sum_2, 0n)) {
             return tail(acc);
           } else if (al_truthy(xaI32Fits(sum_2))) {
-            return xaPeepO2Emit([11n, nth(1n, ins), sum_2], tail(acc), nextIns);
+            return xaPeepO2Emit([11n, nth(1n, ins), sum_2], tail(acc), rem);
           } else {
             return cons(ins, acc);
           }
@@ -5076,14 +5321,16 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       }
       case 12n:
       {
-        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
+        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           return acc;
-        } else if (((op1 === 12n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        } else if (((op1 === 12n) &&
+          (nth(1n, prev) === nth(1n, ins)) &&
+          al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           const sum_2 = (nth(2n, prev) + nth(2n, ins));
           if (al_equal(sum_2, 0n)) {
             return tail(acc);
           } else if (al_truthy(xaI32Fits(sum_2))) {
-            return xaPeepO2Emit([12n, nth(1n, ins), sum_2], tail(acc), nextIns);
+            return xaPeepO2Emit([12n, nth(1n, ins), sum_2], tail(acc), rem);
           } else {
             return cons(ins, acc);
           }
@@ -5095,12 +5342,19 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       {
         if ((op1 === 1n)) {
           if (((nth(1n, prev) === nth(1n, ins)) && (nth(1n, prev) === nth(2n, ins)))) {
-            return xaPeepO2Emit([14n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc), nextIns);
+            return xaPeepO2Emit([14n, nth(1n, ins), nth(2n, prev), nth(3n, ins)], tail(acc), rem);
           } else {
-            return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
+            return xaPeepO2EmitCopy3(prev, ins, acc, rem);
           }
         } else if ((op1 === 14n)) {
-          return xaPeepO2FoldLea(prev, ins, 14n, acc, nextIns);
+          return xaPeepO2FoldLea(prev, ins, 14n, acc, rem);
+        } else if (((op1 === 3n) || (op1 === 142n))) {
+          const ds = xaPeepO2DeadBeforeStore(prev, ins, acc, rem);
+          if ((ds === null)) {
+            return cons(ins, acc);
+          } else {
+            return ds;
+          }
         } else {
           return cons(ins, acc);
         }
@@ -5108,7 +5362,14 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       case 16n:
       {
         if ((op1 === 1n)) {
-          return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
+          return xaPeepO2EmitCopy3(prev, ins, acc, rem);
+        } else if (((op1 === 3n) || (op1 === 142n))) {
+          const ds = xaPeepO2DeadBeforeStore(prev, ins, acc, rem);
+          if ((ds === null)) {
+            return cons(ins, acc);
+          } else {
+            return ds;
+          }
         } else {
           return cons(ins, acc);
         }
@@ -5116,7 +5377,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       case 19n:
       {
         if ((op1 === 18n)) {
-          return xaPeepO2FoldPp(nth(1n, prev), nth(1n, ins), tail(acc), nextIns);
+          return xaPeepO2FoldPp(nth(1n, prev), nth(1n, ins), tail(acc), rem);
         } else {
           return cons(ins, acc);
         }
@@ -5125,7 +5386,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       {
         if (((op1 === 31n) && (nth(1n, prev) === nth(1n, ins)))) {
           const k = (nth(2n, prev) & nth(2n, ins));
-          return xaPeepO2Emit([31n, nth(1n, ins), k], tail(acc), nextIns);
+          return xaPeepO2Emit([31n, nth(1n, ins), k], tail(acc), rem);
         } else {
           return cons(ins, acc);
         }
@@ -5134,12 +5395,14 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
-        } else if (((op1 === 34n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        } else if (((op1 === 34n) &&
+          (nth(1n, prev) === nth(1n, ins)) &&
+          al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           const k1 = nth(2n, prev);
           const k2 = nth(2n, ins);
           const sum_2 = (k1 + k2);
           if (((k1 > 0n) && (k1 < 64n) && (k2 > 0n) && (k2 < 64n) && (sum_2 < 64n))) {
-            return xaPeepO2Emit([34n, nth(1n, ins), sum_2], tail(acc), nextIns);
+            return xaPeepO2Emit([34n, nth(1n, ins), sum_2], tail(acc), rem);
           } else {
             return cons(ins, acc);
           }
@@ -5151,12 +5414,14 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       {
         if (al_equal(nth(2n, ins), 0n)) {
           return acc;
-        } else if (((op1 === 36n) && (nth(1n, prev) === nth(1n, ins)) && al_truthy(xaPeepEflagsSafeNextP(nextIns)))) {
+        } else if (((op1 === 36n) &&
+          (nth(1n, prev) === nth(1n, ins)) &&
+          al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           const k1 = nth(2n, prev);
           const k2 = nth(2n, ins);
           const sum_2 = (k1 + k2);
           if (((k1 > 0n) && (k1 < 64n) && (k2 > 0n) && (k2 < 64n) && (sum_2 < 64n))) {
-            return xaPeepO2Emit([36n, nth(1n, ins), sum_2], tail(acc), nextIns);
+            return xaPeepO2Emit([36n, nth(1n, ins), sum_2], tail(acc), rem);
           } else {
             return cons(ins, acc);
           }
@@ -5175,7 +5440,7 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
       case 32n:
       case 33n:
       {
-        if (al_truthy(xaPeepDeadZeroAluP(ins, nextIns))) {
+        if ((al_equal(nth(2n, ins), 0n) && al_truthy(xaPeepEflagsSafeNextP(xaPeepNextRealIns(rem))))) {
           return acc;
         } else {
           return cons(ins, acc);
@@ -5217,15 +5482,15 @@ export function xaPeepO2Emit(ins: unknown, acc: unknown, nextIns: unknown): unkn
 }
 
 /** Drop redundant jumps/conditional branches immediately preceding their target label (even across align16). */
-export function xaPeepO2EmitLbl(ins: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2EmitLbl(ins: unknown, acc: unknown, rem: unknown): unknown {
   const lbl = nth(1n, ins);
   const prev = head(acc);
   if (al_truthy(xaO2BranchToP(prev, lbl))) {
-    return xaPeepO2Emit(ins, tail(acc), nextIns);
+    return xaPeepO2Emit(ins, tail(acc), rem);
   } else if (((head(prev) === 51n) &&
     (!(tail(acc) === null)) &&
     al_truthy(xaO2BranchToP(head(tail(acc)), lbl)))) {
-    return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))), nextIns);
+    return xaPeepO2Emit(ins, cons(prev, tail(tail(acc))), rem);
   } else {
     return cons(ins, acc);
   }
@@ -5252,8 +5517,31 @@ export function xaPeepO2Copy3Rewrite(prev2: unknown, rc: unknown): unknown {
   }
 }
 
-/** O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC. */
-export function xaPeepO2EmitCopy3(prev: unknown, ins: unknown, acc: unknown, nextIns: unknown): unknown {
+/** Identify register-immediate ALU/shift opcodes eligible for O2 `mov rA,rB; op rA,imm; mov rB,rA; kill rA` folding. */
+export function xaPeepO2AluRiP(op: unknown): unknown {
+  return (
+    al_bool((op === 11n)) ||
+    (
+      al_bool((op === 12n)) ||
+      (
+        al_bool((op === 31n)) ||
+        (
+          al_bool((op === 32n)) ||
+          (
+            al_bool((op === 33n)) ||
+            (al_bool((op === 34n)) || (al_bool((op === 35n)) || al_bool((op === 36n))))
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * O2 3/4-instruction window collapsing `prod rB; mov rC, rB; kill rB` into `prod rC`, and collapsing
+ * `mov rA, rB; alu-ri rA, imm; mov rB, rA; kill rA` directly into `alu-ri rB, imm` (exact same EFLAGS).
+ */
+export function xaPeepO2EmitCopy3(prev: unknown, ins: unknown, acc: unknown, rem: unknown): unknown {
   if (((!(tail(acc) === null)) && (head(prev) === 1n))) {
     const prev2 = head(tail(acc));
     const op2a = head(prev2);
@@ -5263,9 +5551,22 @@ export function xaPeepO2EmitCopy3(prev: unknown, ins: unknown, acc: unknown, nex
       al_truthy(xaO2OverwritesRegP(ins, nth(1n, prev2))))) {
       const rc = nth(1n, prev);
       if (((op2a === 1n) && (rc === nth(2n, prev2)))) {
-        return xaPeepO2Emit(ins, tail(tail(acc)), nextIns);
+        return xaPeepO2Emit(ins, tail(tail(acc)), rem);
       } else {
-        return xaPeepO2Emit(ins, cons(xaPeepO2Copy3Rewrite(prev2, rc), tail(tail(acc))), nextIns);
+        return xaPeepO2Emit(ins, cons(xaPeepO2Copy3Rewrite(prev2, rc), tail(tail(acc))), rem);
+      }
+    } else if ((al_truthy(xaPeepO2AluRiP(op2a)) &&
+      (nth(2n, prev) === nth(1n, prev2)) &&
+      (!(nth(1n, prev) === nth(2n, prev))) &&
+      (!(tail(tail(acc)) === null)) &&
+      al_truthy(xaO2OverwritesRegP(ins, nth(1n, prev2))))) {
+      const prev3 = head(tail(tail(acc)));
+      if (((head(prev3) === 1n) &&
+        (nth(1n, prev3) === nth(1n, prev2)) &&
+        (nth(2n, prev3) === nth(1n, prev)))) {
+        return xaPeepO2Emit(ins, cons([op2a, nth(1n, prev), nth(2n, prev2)], tail(tail(tail(acc)))), rem);
+      } else {
+        return cons(ins, acc);
       }
     } else {
       return cons(ins, acc);
@@ -5276,7 +5577,7 @@ export function xaPeepO2EmitCopy3(prev: unknown, ins: unknown, acc: unknown, nex
 }
 
 /** O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding. */
-export function xaPeepO2FoldMovmov(prev: unknown, ins: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2FoldMovmov(prev: unknown, ins: unknown, acc: unknown, rem: unknown): unknown {
   const p1 = nth(1n, prev);
   const p2 = nth(2n, prev);
   const i1 = nth(1n, ins);
@@ -5287,30 +5588,30 @@ export function xaPeepO2FoldMovmov(prev: unknown, ins: unknown, acc: unknown, ne
     if ((p2 === i2)) {
       return acc;
     } else if ((!(i2 === i1))) {
-      return xaPeepO2Emit(ins, tail(acc), nextIns);
+      return xaPeepO2Emit(ins, tail(acc), rem);
     } else {
       return cons(ins, acc);
     }
   } else {
-    return xaPeepO2EmitCopy3(prev, ins, acc, nextIns);
+    return xaPeepO2EmitCopy3(prev, ins, acc, rem);
   }
 }
 
 /** Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole. */
-export function xaPeepO2FoldPp(src: unknown, dst: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2FoldPp(src: unknown, dst: unknown, acc: unknown, rem: unknown): unknown {
   if ((src === dst)) {
     return acc;
   } else {
-    return xaPeepO2Emit([1n, dst, src], acc, nextIns);
+    return xaPeepO2Emit([1n, dst, src], acc, rem);
   }
 }
 
 /** Forward a stored rbp stack value directly into a subsequent reload during O2 peephole. */
-export function xaPeepO2FoldStoreload(sreg: unknown, dreg: unknown, acc: unknown, nextIns: unknown): unknown {
+export function xaPeepO2FoldStoreload(sreg: unknown, dreg: unknown, acc: unknown, rem: unknown): unknown {
   if ((sreg === dreg)) {
     return acc;
   } else {
-    return xaPeepO2Emit([1n, dreg, sreg], acc, nextIns);
+    return xaPeepO2Emit([1n, dreg, sreg], acc, rem);
   }
 }
 
@@ -5329,52 +5630,144 @@ export function xaPeepO2Loop(xs: unknown, acc: unknown, ftbl: unknown, dead: unk
     return cons(reverse(acc), chg);
   } else {
     const orig = head(xs);
-    const i0 = xaPeepO2NormLea(orig);
     const r1 = tail(xs);
-    const nextIns = xaPeepNextRealIns(r1);
-    const op0 = head(i0);
+    const op0 = head(orig);
     if (al_truthy(dead)) {
       if ((op0 === 0n)) {
-        const a1 = xaPeepO2Emit(i0, acc, nextIns);
+        const a1 = xaPeepO2Emit(orig, acc, r1);
         return xaPeepO2Loop(r1, a1, ftbl, null, (
           al_truthy(chg)
             ? chg
-            : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+            : al_bool((!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
         ));
-      } else if (al_truthy(xaO2PseudoP(op0))) {
-        const a1 = xaPeepO2Emit(i0, acc, nextIns);
-        return xaPeepO2Loop(r1, a1, ftbl, true, (
-          al_truthy(chg)
-            ? chg
-            : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
-        ));
+      } else if (((op0 >= 46n) && (op0 <= 51n))) {
+        return xaPeepO2Loop(r1, cons(orig, acc), ftbl, true, chg);
       } else {
         return xaPeepO2Loop(r1, acc, ftbl, true, true);
       }
-    } else if (al_truthy(xaPeepNopP(i0))) {
-      return xaPeepO2Loop(r1, acc, ftbl, null, true);
     } else {
-      const ti = (
-        ((!(ftbl === null)) && ((op0 === 7n) || (op0 === 8n) || (op0 === 5n) || (op0 === 6n)))
-          ? xaO2ThreadInst(i0, ftbl)
-          : i0
-      );
-      const top = head(ti);
-      const a1 = xaPeepO2Emit(ti, acc, nextIns);
-      const nchg = (
-        al_truthy(chg)
-          ? chg
-          : al_bool((!(al_eq(ti, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
-      );
-      return xaPeepO2Loop(r1, a1, ftbl, xaO2TermP(top), nchg);
+      switch (op0) {
+        case 0n:
+        case 2n:
+        case 3n:
+        case 4n:
+        case 11n:
+        case 12n:
+        case 16n:
+        case 19n:
+        case 31n:
+        case 32n:
+        case 33n:
+        case 79n:
+        case 80n:
+        {
+          const a1 = xaPeepO2Emit(orig, acc, r1);
+          return xaPeepO2Loop(r1, a1, ftbl, null, (
+            al_truthy(chg)
+              ? chg
+              : al_bool((!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+          ));
+        }
+        case 1n:
+        {
+          if ((nth(1n, orig) === nth(2n, orig))) {
+            return xaPeepO2Loop(r1, acc, ftbl, null, true);
+          } else {
+            const a1 = xaPeepO2Emit(orig, acc, r1);
+            return xaPeepO2Loop(r1, a1, ftbl, null, (
+              al_truthy(chg)
+                ? chg
+                : al_bool((!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+            ));
+          }
+        }
+        case 14n:
+        {
+          const i0 = ((nth(3n, orig) === 0n) ? [1n, nth(1n, orig), nth(2n, orig)] : orig);
+          if (((head(i0) === 1n) && (nth(1n, i0) === nth(2n, i0)))) {
+            return xaPeepO2Loop(r1, acc, ftbl, null, true);
+          } else {
+            const a1 = xaPeepO2Emit(i0, acc, r1);
+            return xaPeepO2Loop(r1, a1, ftbl, null, (
+              al_truthy(chg)
+                ? chg
+                : al_bool((!(al_eq(i0, orig) && pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+            ));
+          }
+        }
+        case 34n:
+        case 36n:
+        {
+          if (al_equal(nth(2n, orig), 0n)) {
+            return xaPeepO2Loop(r1, acc, ftbl, null, true);
+          } else {
+            const a1 = xaPeepO2Emit(orig, acc, r1);
+            return xaPeepO2Loop(r1, a1, ftbl, null, (
+              al_truthy(chg)
+                ? chg
+                : al_bool((!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+            ));
+          }
+        }
+        case 35n:
+        {
+          if (al_equal(nth(2n, orig), 0n)) {
+            return xaPeepO2Loop(r1, acc, ftbl, null, true);
+          } else {
+            return xaPeepO2Loop(r1, cons(orig, acc), ftbl, null, chg);
+          }
+        }
+        case 94n:
+        {
+          if ((nth(1n, orig) === nth(2n, orig))) {
+            return xaPeepO2Loop(r1, acc, ftbl, null, true);
+          } else {
+            const a1 = xaPeepO2Emit(orig, acc, r1);
+            return xaPeepO2Loop(r1, a1, ftbl, null, (
+              al_truthy(chg)
+                ? chg
+                : al_bool((!(pairp(a1) && al_eq(head(a1), orig) && al_eq(tail(a1), acc))))
+            ));
+          }
+        }
+        case 7n:
+        case 8n:
+        {
+          const ti = ((ftbl === null) ? orig : xaO2ThreadInst(orig, ftbl));
+          const nchg = (al_truthy(chg) ? chg : al_bool((!(al_eq(ti, orig)))));
+          return xaPeepO2Loop(r1, cons(ti, acc), ftbl, true, nchg);
+        }
+        case 5n:
+        case 6n:
+        {
+          const ti = ((ftbl === null) ? orig : xaO2ThreadInst(orig, ftbl));
+          const nchg = (al_truthy(chg) ? chg : al_bool((!(al_eq(ti, orig)))));
+          return xaPeepO2Loop(r1, cons(ti, acc), ftbl, null, nchg);
+        }
+        case 21n:
+        case 60n:
+        {
+          return xaPeepO2Loop(r1, cons(orig, acc), ftbl, true, chg);
+        }
+        default:
+        {
+          return xaPeepO2Loop(r1, cons(orig, acc), ftbl, null, chg);
+        }
+      }
     }
   }
 }
 
 /** Runs one `-O2` IR peephole/jump-threading/DCE pass and returns `(insts . changed-p)` so `xa-peephole-o2` skips redundant passes. */
 export function xaPeepO2PassChg(insts: unknown): unknown {
-  const ftbl = xaO2BuildFwdLoop(insts, null);
-  return xaPeepO2Loop(insts, null, ftbl, null, null);
+  const ftbl = xaO2BuildFwdLoop(insts, null, 0n);
+  if (al_eq(ftbl, sym("xa-need-norm"))) {
+    const n = xaNormInstsLoop(insts, null);
+    const ftbl2 = xaO2BuildFwdLoop(n, null, 0n);
+    return xaPeepO2Loop(n, null, ftbl2, null, null);
+  } else {
+    return xaPeepO2Loop(insts, null, ftbl, null, null);
+  }
 }
 
 /** Build the jump-threading table and execute one full O2 optimization pass over an IR stream. */
@@ -5384,7 +5777,7 @@ export function xaPeepO2Pass(insts: unknown): unknown {
 
 /** Run two consecutive O2 peephole/threading/DCE passes so secondary simplifications converge. */
 export function xaPeepholeO2(insts: unknown): unknown {
-  const p1 = xaPeepO2PassChg(xaNormInsts(insts));
+  const p1 = xaPeepO2PassChg(insts);
   if (al_truthy(tail(p1))) {
     return xaPeepO2Pass(head(p1));
   } else {
@@ -9033,7 +9426,7 @@ export function xaEncJccsRaw(cc: unknown, lbl: unknown, vaddr: unknown, lbls: un
 export function xaEncRel5Dst(opc: unknown, lbl: unknown, dst: unknown, vaddr: unknown, acc: unknown): unknown {
   const nxt = al_wrap((vaddr + 5n));
   const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
-  return cons(xaPk1U32(opc, rel), acc);
+  return cons((360287970189639680n | (opc | al_wrap(((rel & 4294967295n) << 8n)))), acc);
 }
 
 /** Encode a 5-byte rel32 direct jmp (0xE9) or call (0xE8) relative to the next instruction vaddr. */
@@ -9046,7 +9439,10 @@ export function xaEncJccDst(cc: unknown, lbl: unknown, dst: unknown, vaddr: unkn
   const ccnum = xaCcCode(cc);
   const nxt = al_wrap((vaddr + 6n));
   const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
-  return cons(xaPk2U32(15n, al_wrap((128n + ccnum)), rel), acc);
+  return cons(
+    (432345564227567631n | (al_wrap((al_wrap((128n + ccnum)) << 8n)) | al_wrap(((rel & 4294967295n) << 16n)))),
+    acc
+  );
 }
 
 /** Encode a 6-byte near conditional jump (0x0F 0x80+cc rel32) relative to the next instruction vaddr. */
@@ -9448,7 +9844,10 @@ export function xaEncRipopDst(opc: unknown, r: unknown, lbl: unknown, dst: unkno
   const mrm = xaModrm(0n, xaRegLo(r), 5n);
   const nxt = al_wrap((vaddr + 7n));
   const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
-  return cons(xaPk3U32(rex, opc, mrm, rel), acc);
+  return cons(
+    (504403158265495552n | (rex | (al_wrap((opc << 8n)) | (al_wrap((mrm << 16n)) | al_wrap(((rel & 4294967295n) << 24n)))))),
+    acc
+  );
 }
 
 /** Encode a 7-byte RIP-relative 64-bit lea/load/store (REX.W opc ModRM(0,r,5) rel32). */
@@ -10285,7 +10684,7 @@ export function xaStreamEncJcc(cc: unknown, lbl: unknown, vaddr: unknown, lbls: 
 export function xaStreamPushRipop(opc: unknown, r: unknown, lbl: unknown, vaddr: unknown, acc: unknown): unknown {
   const rex = xaRexW1(xaRegHi(r), 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 5n);
-  const pfx = xaPk3(rex, opc, mrm);
+  const pfx = (216172782113783808n | (rex | (al_wrap((opc << 8n)) | al_wrap((mrm << 16n)))));
   const a1 = cons(pfx, acc);
   const nxt = al_wrap((vaddr + 7n));
   const ref = cons(lbl, nxt);
@@ -10383,12 +10782,13 @@ export function xaCanShortBrPosP(lbl: unknown, pos: unknown, acnt: unknown, tbl:
 }
 
 /**
- * Fused pass-1 scan over one function's numeric IR that sizes instructions and records label, relaxable-branch,
- * and align events; returns `nil` if symbolic opcodes require normalization.
+ * Fused pass-1 scan over one function's numeric IR that sizes instructions and records compact label,
+ * relaxable-branch, and align events in 5 registers (`meta` packs hasbr|acnt<<1|nlbls<<21); returns `nil`
+ * if symbolic opcodes require normalization.
  */
-export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknown, acnt: unknown, run: unknown, evts: unknown, nlbls: unknown, hasbr: unknown): unknown {
+export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, run: unknown, evts: unknown, meta: unknown): unknown {
   if ((insts === null)) {
-    return [pos, run, evts, nlbls, hasbr];
+    return [pos, run, evts, (meta >> 21n), al_bool((!((meta & 1n) === 0n)))];
   } else {
     const ins = head(insts);
     const rest = tail(insts);
@@ -10397,37 +10797,45 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
       case 0n:
       {
         const lbl = head(tail(ins));
-        return xaStreamPass1AlignFn(rest, pos, vbase, acnt, 0n, cons([0n, run, pos, acnt, lbl], evts), al_wrap((nlbls + 1n)), hasbr);
+        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
+        return xaStreamPass1AlignFn(rest, pos, 0n, cons(cons(al_wrap((run << 6n)), cons(pa, lbl)), evts), al_wrap((meta + 2097152n)));
       }
       case 1n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 3n)), vbase, acnt, al_wrap((run + 3n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 3n)), al_wrap((run + 3n)), evts, meta);
       }
       case 2n:
       case 14n:
       {
         const t1 = tail(ins);
         const t2 = tail(t1);
-        const sz = al_wrap((2n + xaMemTailLen(head(t2), head(tail(t2)))));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+        const bl = (head(t2) & 7n);
+        const disp = head(tail(t2));
+        const sib = ((bl === 4n) ? 1n : 0n);
+        const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
       }
       case 3n:
       case 39n:
       {
         const t1 = tail(ins);
-        const sz = al_wrap((2n + xaMemTailLen(head(t1), head(tail(t1)))));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+        const bl = (head(t1) & 7n);
+        const disp = head(tail(t1));
+        const sib = ((bl === 4n) ? 1n : 0n);
+        const sz = (((disp === 0n) && (!(bl === 5n))) ? al_wrap((3n + sib)) : (((disp >= -128n) && (disp <= 127n)) ? al_wrap((4n + sib)) : al_wrap((7n + sib))));
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
       }
       case 4n:
       {
         const t1 = tail(ins);
         const sz = xaMovriSize(head(t1), head(tail(t1)));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
       }
       case 5n:
       {
         const lbl = head(tail(tail(ins)));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 6n)), vbase, acnt, 0n, cons([5n, run, pos, acnt, lbl], evts), nlbls, true);
+        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 6n)), 0n, cons(cons((al_wrap((run << 6n)) | 5n), cons(pa, lbl)), evts), (meta | 1n));
       }
       case 6n:
       case 8n:
@@ -10437,12 +10845,13 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
       case 68n:
       case 75n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 2n)), vbase, acnt, al_wrap((run + 2n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 2n)), al_wrap((run + 2n)), evts, meta);
       }
       case 7n:
       {
         const lbl = head(tail(ins));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 5n)), vbase, acnt, 0n, cons([7n, run, pos, acnt, lbl], evts), nlbls, true);
+        const pa = xaPackPosAcnt(pos, ((meta >> 1n) & 1048575n));
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 5n)), 0n, cons(cons((al_wrap((run << 6n)) | 7n), cons(pa, lbl)), evts), (meta | 1n));
       }
       case 9n:
       case 69n:
@@ -10451,7 +10860,7 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
       case 92n:
       case 93n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 5n)), vbase, acnt, al_wrap((run + 5n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 5n)), al_wrap((run + 5n)), evts, meta);
       }
       case 10n:
       case 11n:
@@ -10462,29 +10871,29 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
       {
         const imm = head(tail(tail(ins)));
         const sz = (((imm >= -128n) && (imm <= 127n)) ? 4n : 7n);
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
       }
       case 13n:
       {
         const t1 = tail(ins);
         const sz = xaTestriSize(head(t1), head(tail(t1)));
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
       }
       case 15n:
       case 16n:
       case 17n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 7n)), vbase, acnt, al_wrap((run + 7n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 7n)), al_wrap((run + 7n)), evts, meta);
       }
       case 18n:
       case 19n:
       {
         const sz = ((head(tail(ins)) >= 8n) ? 2n : 1n);
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
       }
       case 21n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 1n)), vbase, acnt, al_wrap((run + 1n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 1n)), al_wrap((run + 1n)), evts, meta);
       }
       case 22n:
       case 23n:
@@ -10496,7 +10905,7 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
       case 29n:
       case 30n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 3n)), vbase, acnt, al_wrap((run + 3n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 3n)), al_wrap((run + 3n)), evts, meta);
       }
       case 34n:
       case 35n:
@@ -10506,21 +10915,21 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
       case 78n:
       case 139n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + 4n)), vbase, acnt, al_wrap((run + 4n)), evts, nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + 4n)), al_wrap((run + 4n)), evts, meta);
       }
       case 51n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + xaAlign16Pad(pos))), vbase, al_wrap((acnt + 1n)), 0n, cons([51n, run], evts), nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + xaAlign16Pad(pos))), 0n, cons((al_wrap((run << 6n)) | 51n), evts), al_wrap((meta + 2n)));
       }
       case 50n:
       {
-        return xaStreamPass1AlignFn(rest, al_wrap((pos + xaAlign8Pad(pos))), vbase, al_wrap((acnt + 1n)), 0n, cons([50n, run], evts), nlbls, hasbr);
+        return xaStreamPass1AlignFn(rest, al_wrap((pos + xaAlign8Pad(pos))), 0n, cons((al_wrap((run << 6n)) | 50n), evts), al_wrap((meta + 2n)));
       }
       default:
       {
         if (numberp(op)) {
           const sz = xaInstSize(ins, pos);
-          return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), vbase, acnt, al_wrap((run + sz)), evts, nlbls, hasbr);
+          return xaStreamPass1AlignFn(rest, al_wrap((pos + sz)), al_wrap((run + sz)), evts, meta);
         } else {
           return null;
         }
@@ -10529,54 +10938,47 @@ export function xaStreamPass1AlignFn(insts: unknown, pos: unknown, vbase: unknow
   }
 }
 
-/** Populates a hash map of label -> packed `(pos, acnt)` from pass-1 events for branch-relaxation lookup in functions with >8 labels. */
+/** Populates a hash map of label -> packed `(pos, acnt)` from compact pass-1 events for branch-relaxation lookup (>8 labels). */
 export function xaBuildTblaMap(fevts: unknown, tbl: unknown): unknown {
   if ((fevts === null)) {
     return tbl;
   } else {
     const ev = head(fevts);
-    if ((head(ev) === 0n)) {
-      const r2 = tail(tail(ev));
-      const pos = head(r2);
-      const r3 = tail(r2);
-      const acnt = head(r3);
-      const lbl = head(tail(r3));
-      return xaBuildTblaMap(tail(fevts), mapPut(tbl, lbl, xaPackPosAcnt(pos, acnt)));
+    if ((pairp(ev) && ((head(ev) & 63n) === 0n))) {
+      const pl = tail(ev);
+      return xaBuildTblaMap(tail(fevts), mapPut(tbl, tail(pl), head(pl)));
     } else {
       return xaBuildTblaMap(tail(fevts), tbl);
     }
   }
 }
 
-/** Builds an alist of `(lbl . packed (pos, acnt))` from pass-1 events for allocation-light branch relaxation in functions with <=8 labels. */
+/** Builds an alist of `(lbl . packed (pos, acnt))` from compact pass-1 events for branch relaxation (<=8 labels). */
 export function xaBuildTblaAlist(fevts: unknown, tbl: unknown): unknown {
   if ((fevts === null)) {
     return tbl;
   } else {
     const ev = head(fevts);
-    if ((head(ev) === 0n)) {
-      const r2 = tail(tail(ev));
-      const pos = head(r2);
-      const r3 = tail(r2);
-      const acnt = head(r3);
-      const lbl = head(tail(r3));
-      return xaBuildTblaAlist(tail(fevts), cons(cons(lbl, xaPackPosAcnt(pos, acnt)), tbl));
+    if ((pairp(ev) && ((head(ev) & 63n) === 0n))) {
+      const pl = tail(ev);
+      return xaBuildTblaAlist(tail(fevts), cons(cons(tail(pl), head(pl)), tbl));
     } else {
       return xaBuildTblaAlist(tail(fevts), tbl);
     }
   }
 }
 
-/** Commits final global and local label virtual addresses directly from pass-1 events when a function has no relaxable branches. */
+/** Commits final global and local label virtual addresses directly from compact pass-1 events when a function has no relaxable branches. */
 export function xaApplyEvtsNobr(fevts: unknown, vbase: unknown, usemap: unknown, gtbl: unknown, ltbl: unknown): unknown {
   if ((fevts === null)) {
     return cons(gtbl, ltbl);
   } else {
     const ev = head(fevts);
-    if ((head(ev) === 0n)) {
-      const r2 = tail(tail(ev));
-      const pos = head(r2);
-      const lbl = head(tail(tail(r2)));
+    if ((pairp(ev) && ((head(ev) & 63n) === 0n))) {
+      const pl = tail(ev);
+      const pa = head(pl);
+      const lbl = tail(pl);
+      const pos = (pairp(pa) ? head(pa) : (pa >> 20n));
       const addr = al_wrap((vbase + pos));
       if (numberp(lbl)) {
         return xaApplyEvtsNobr(tail(fevts), vbase, usemap, gtbl, (al_truthy(usemap) ? mapPut(ltbl, lbl, addr) : cons(cons(lbl, addr), ltbl)));
@@ -10595,7 +10997,7 @@ export function xaStreamAddIr(insts: unknown, vbase: unknown, sst: unknown): unk
 }
 
 /**
- * Walks pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
+ * Walks compact pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
  * align padding and label addresses, and record per-branch short flags.
  */
 export function xaRelaxFnEvents(evts: unknown, newp: unknown, vbase: unknown, tbla: unknown, usemap: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown): unknown {
@@ -10604,52 +11006,50 @@ export function xaRelaxFnEvents(evts: unknown, newp: unknown, vbase: unknown, tb
   } else {
     const ev = head(evts);
     const rest = tail(evts);
-    const op = head(ev);
-    const r1 = tail(ev);
-    const p0 = al_wrap((newp + head(r1)));
-    switch (op) {
-      case 0n:
-      {
-        const lbl = head(tail(tail(tail(r1))));
-        const addr = al_wrap((vbase + p0));
-        if (numberp(lbl)) {
-          return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, gtbl, (al_truthy(usemap) ? mapPut(ltbl, lbl, addr) : cons(cons(lbl, addr), ltbl)), brflags);
-        } else {
-          return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, mapPut(((gtbl === null) ? new Map() : gtbl), lbl, addr), ltbl, brflags);
+    if (pairp(ev)) {
+      const hdr = head(ev);
+      const op = (hdr & 63n);
+      const p0 = al_wrap((newp + (hdr >> 6n)));
+      const pl = tail(ev);
+      const pa = head(pl);
+      const lbl = tail(pl);
+      switch (op) {
+        case 0n:
+        {
+          const addr = al_wrap((vbase + p0));
+          if (numberp(lbl)) {
+            return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, gtbl, (al_truthy(usemap) ? mapPut(ltbl, lbl, addr) : cons(cons(lbl, addr), ltbl)), brflags);
+          } else {
+            return xaRelaxFnEvents(rest, p0, vbase, tbla, usemap, mapPut(((gtbl === null) ? new Map() : gtbl), lbl, addr), ltbl, brflags);
+          }
+        }
+        case 5n:
+        {
+          const oldp = (pairp(pa) ? head(pa) : (pa >> 20n));
+          const acnt = (pairp(pa) ? tail(pa) : (pa & 1048575n));
+          if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla))) {
+            return xaRelaxFnEvents(rest, al_wrap((p0 + 2n)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags));
+          } else {
+            return xaRelaxFnEvents(rest, al_wrap((p0 + 6n)), vbase, tbla, usemap, gtbl, ltbl, cons(null, brflags));
+          }
+        }
+        default:
+        {
+          const oldp = (pairp(pa) ? head(pa) : (pa >> 20n));
+          const acnt = (pairp(pa) ? tail(pa) : (pa & 1048575n));
+          if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla))) {
+            return xaRelaxFnEvents(rest, al_wrap((p0 + 2n)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags));
+          } else {
+            return xaRelaxFnEvents(rest, al_wrap((p0 + 5n)), vbase, tbla, usemap, gtbl, ltbl, cons(null, brflags));
+          }
         }
       }
-      case 5n:
-      {
-        const r2 = tail(r1);
-        const oldp = head(r2);
-        const r3 = tail(r2);
-        const acnt = head(r3);
-        const lbl = head(tail(r3));
-        if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla))) {
-          return xaRelaxFnEvents(rest, al_wrap((p0 + 2n)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags));
-        } else {
-          return xaRelaxFnEvents(rest, al_wrap((p0 + 6n)), vbase, tbla, usemap, gtbl, ltbl, cons(null, brflags));
-        }
-      }
-      case 7n:
-      {
-        const r2 = tail(r1);
-        const oldp = head(r2);
-        const r3 = tail(r2);
-        const acnt = head(r3);
-        const lbl = head(tail(r3));
-        if (al_truthy(xaCanShortBrPosP(lbl, oldp, acnt, tbla))) {
-          return xaRelaxFnEvents(rest, al_wrap((p0 + 2n)), vbase, tbla, usemap, gtbl, ltbl, cons(true, brflags));
-        } else {
-          return xaRelaxFnEvents(rest, al_wrap((p0 + 5n)), vbase, tbla, usemap, gtbl, ltbl, cons(null, brflags));
-        }
-      }
-      case 51n:
-      {
+    } else {
+      const op = (ev & 63n);
+      const p0 = al_wrap((newp + (ev >> 6n)));
+      if ((op === 51n)) {
         return xaRelaxFnEvents(rest, al_wrap((p0 + xaAlign16Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags);
-      }
-      default:
-      {
+      } else {
         return xaRelaxFnEvents(rest, al_wrap((p0 + xaAlign8Pad(p0))), vbase, tbla, usemap, gtbl, ltbl, brflags);
       }
     }
@@ -10713,93 +11113,10 @@ export function xaStreamFnEncInst(ins: unknown, vaddr: unknown, gtbl: unknown, l
 }
 
 /**
- * Pass-2 fast-path encoder for `[base + disp]` memory ops (handling `rbp`/`r13` zero-disp and `rsp`/`r12` SIB
- * rules) that tail-continues `xa-stream-fn-pass2-loop`.
+ * 6-register direct self-TCO pass-2 encoder for one function's relaxed IR (valid whenever `vbase` is 16-byte aligned).
+ * Inlines the hot `memop`/`movri`/`aluri`/`testri` encoders to eliminate mutual tail-call frame churn.
  */
-export function xaStreamFnP2Memop(w: unknown, opc: unknown, r: unknown, base: unknown, disp: unknown, rest: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
-  const rex = xaRexRb(w, xaRegHi(r), xaRegHi(base));
-  const rl = xaRegLo(r);
-  const bl = xaRegLo(base);
-  const hassib = al_bool((bl === 4n));
-  if (((disp === 0n) && (!(bl === 5n)))) {
-    if (al_truthy(hassib)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, cons(xaPk4(rex, opc, xaModrm(0n, rl, bl), 36n), acc));
-    } else {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 3n)), vbase, gtbl, ltbl, brflags, cons(xaPk3(rex, opc, xaModrm(0n, rl, bl)), acc));
-    }
-  } else if (((disp >= -128n) && (disp <= 127n))) {
-    if (al_truthy(hassib)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, brflags, cons(xaPk5(rex, opc, xaModrm(1n, rl, bl), 36n, disp), acc));
-    } else {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, cons(xaPk4(rex, opc, xaModrm(1n, rl, bl), disp), acc));
-    }
-  } else {
-    const d32 = xaChkI32(disp, "mem32");
-    const mrm = xaModrm(2n, rl, bl);
-    if (al_truthy(hassib)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 8n)), vbase, gtbl, ltbl, brflags, cons(xaPk1U32(36n, d32), cons(xaPk3(rex, opc, mrm), acc)));
-    } else {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, cons(xaPk3U32(rex, opc, mrm, d32), acc));
-    }
-  }
-}
-
-/** Pass-2 fast-path encoder for `mov reg, imm` choosing the shortest `u32`/`i32`/`u64` encoding and tail-continuing `xa-stream-fn-pass2-loop`. */
-export function xaStreamFnP2Movri(dst: unknown, imm: unknown, rest: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
-  const hi = xaRegHi(dst);
-  const dlo = xaRegLo(dst);
-  if (al_truthy(xaU32Fits(imm))) {
-    const opb = al_wrap((184n + dlo));
-    if ((hi === 1n)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 6n)), vbase, gtbl, ltbl, brflags, cons(xaPk2U32(65n, opb, imm), acc));
-    } else {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, brflags, cons(xaPk1U32(opb, imm), acc));
-    }
-  } else {
-    const rex = xaRexB(hi);
-    if (al_truthy(xaI32Fits(imm))) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, cons(xaPk3U32(rex, 199n, xaModrm(3n, 0n, dlo), imm), acc));
-    } else {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 10n)), vbase, gtbl, ltbl, brflags, xaPushU64Raw(imm, cons(xaPk2(rex, al_wrap((184n + dlo))), acc)));
-    }
-  }
-}
-
-/** Pass-2 fast-path encoder for 64-bit register-immediate ALU ops (`0x83` `imm8` vs `0x81` `imm32`) that tail-continues `xa-stream-fn-pass2-loop`. */
-export function xaStreamFnP2Aluri(op: unknown, dst: unknown, imm: unknown, rest: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
-  const rex = xaRexB(xaRegHi(dst));
-  const mrm = xaModrm(3n, xaAluRiExt(op), xaRegLo(dst));
-  if (((imm >= -128n) && (imm <= 127n))) {
-    return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, cons(xaPk4(rex, 131n, mrm, imm), acc));
-  } else {
-    return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, cons(xaPk3U32(rex, 129n, mrm, xaChkI32(imm, "alu-ri")), acc));
-  }
-}
-
-/**
- * Pass-2 fast-path encoder for `test reg, imm` using compact `0xA8`/`0xF6` forms for `[0,127]` or 7-byte `0xF7` `imm32`,
- * tail-continuing `xa-stream-fn-pass2-loop`.
- */
-export function xaStreamFnP2Testri(dst: unknown, imm: unknown, rest: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
-  if (((imm >= 0n) && (imm <= 127n))) {
-    if ((dst === 0n)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, brflags, cons(xaPk2(168n, imm), acc));
-    } else if ((dst <= 3n)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 3n)), vbase, gtbl, ltbl, brflags, cons(xaPk3(246n, xaModrm(3n, 0n, dst), imm), acc));
-    } else if ((dst <= 7n)) {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, cons(xaPk4(64n, 246n, xaModrm(3n, 0n, dst), imm), acc));
-    } else {
-      return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, cons(xaPk4(65n, 246n, xaModrm(3n, 0n, xaRegLo(dst)), imm), acc));
-    }
-  } else {
-    const rex = xaRexB(xaRegHi(dst));
-    const mrm = xaModrm(3n, 0n, xaRegLo(dst));
-    return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, cons(xaPk3U32(rex, 247n, mrm, xaChkI32(imm, "test-ri")), acc));
-  }
-}
-
-/** Tail-recursively encode one function's relaxed IR using separate global and function-local label maps. */
-export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
+export function xaStreamFnPass2Loop(insts: unknown, va: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
   if ((insts === null)) {
     return acc;
   } else {
@@ -10809,29 +11126,117 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
     switch (op) {
       case 0n:
       {
-        return xaStreamFnPass2Loop(rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        return xaStreamFnPass2Loop(rest, va, gtbl, ltbl, brflags, acc);
       }
       case 1n:
       {
         const t1 = tail(ins);
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 3n)), vbase, gtbl, ltbl, brflags, xaEncMovrrRaw(head(t1), head(tail(t1)), acc));
+        const dst = head(t1);
+        const src = head(tail(t1));
+        const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
+        const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113818880n | (rex | al_wrap((mrm << 16n)))), acc));
       }
       case 2n:
+      case 14n:
       {
         const t1 = tail(ins);
         const t2 = tail(t1);
-        return xaStreamFnP2Memop(1n, 139n, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        const r = head(t1);
+        const base = head(t2);
+        const disp = head(tail(t2));
+        const opc8 = ((op === 2n) ? 35584n : 36096n);
+        const hdr = (xaRexW1(xaRegHi(r), xaRegHi(base)) | opc8);
+        const rl = xaRegLo(r);
+        const bl = xaRegLo(base);
+        const hassib = al_bool((bl === 4n));
+        if (((disp === 0n) && (!(bl === 5n)))) {
+          const h3 = (hdr | al_wrap((xaModrm(0n, rl, bl) << 16n)));
+          if (al_truthy(hassib)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376755691520n | h3), acc));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113783808n | h3), acc));
+          }
+        } else if (((disp >= -128n) && (disp <= 127n))) {
+          const h3 = (hdr | al_wrap((xaModrm(1n, rl, bl) << 16n)));
+          if (al_truthy(hassib)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 5n)), gtbl, ltbl, brflags, cons((360287970793619456n | (h3 | al_wrap(((disp & 255n) << 32n)))), acc));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151711744n | (h3 | al_wrap(((disp & 255n) << 24n)))), acc));
+          }
+        } else {
+          const d32 = (xaChkI32(disp, "mem32") & 4294967295n);
+          const h3 = (hdr | al_wrap((xaModrm(2n, rl, bl) << 16n)));
+          if (al_truthy(hassib)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 8n)), gtbl, ltbl, brflags, cons((360287970189639716n | al_wrap((d32 << 8n))), cons((216172782113783808n | h3), acc)));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, cons((504403158265495552n | (h3 | al_wrap((d32 << 24n)))), acc));
+          }
+        }
       }
       case 3n:
+      case 39n:
       {
         const t1 = tail(ins);
         const t2 = tail(t1);
-        return xaStreamFnP2Memop(1n, 137n, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        const base = head(t1);
+        const disp = head(t2);
+        const r = head(tail(t2));
+        const is3 = al_bool((op === 3n));
+        const opc8 = (al_truthy(is3) ? 35072n : 34816n);
+        const hdr = (xaRexRb((al_truthy(is3) ? 1n : 0n), xaRegHi(r), xaRegHi(base)) | opc8);
+        const rl = xaRegLo(r);
+        const bl = xaRegLo(base);
+        const hassib = al_bool((bl === 4n));
+        if (((disp === 0n) && (!(bl === 5n)))) {
+          const h3 = (hdr | al_wrap((xaModrm(0n, rl, bl) << 16n)));
+          if (al_truthy(hassib)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376755691520n | h3), acc));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113783808n | h3), acc));
+          }
+        } else if (((disp >= -128n) && (disp <= 127n))) {
+          const h3 = (hdr | al_wrap((xaModrm(1n, rl, bl) << 16n)));
+          if (al_truthy(hassib)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 5n)), gtbl, ltbl, brflags, cons((360287970793619456n | (h3 | al_wrap(((disp & 255n) << 32n)))), acc));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151711744n | (h3 | al_wrap(((disp & 255n) << 24n)))), acc));
+          }
+        } else {
+          const d32 = (xaChkI32(disp, "mem32") & 4294967295n);
+          const h3 = (hdr | al_wrap((xaModrm(2n, rl, bl) << 16n)));
+          if (al_truthy(hassib)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 8n)), gtbl, ltbl, brflags, cons((360287970189639716n | al_wrap((d32 << 8n))), cons((216172782113783808n | h3), acc)));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, cons((504403158265495552n | (h3 | al_wrap((d32 << 24n)))), acc));
+          }
+        }
       }
       case 4n:
       {
         const t1 = tail(ins);
-        return xaStreamFnP2Movri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        const dst = head(t1);
+        const imm = head(tail(t1));
+        const hi = xaRegHi(dst);
+        const dlo = xaRegLo(dst);
+        if (al_truthy(xaU32Fits(imm))) {
+          const opb = al_wrap((184n + dlo));
+          if ((hi === 1n)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 6n)), gtbl, ltbl, brflags, cons((432345564227567681n | (al_wrap((opb << 8n)) | al_wrap((imm << 16n)))), acc));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 5n)), gtbl, ltbl, brflags, cons((360287970189639680n | (opb | al_wrap((imm << 8n)))), acc));
+          }
+        } else {
+          const rex = xaRexB(hi);
+          if (al_truthy(xaI32Fits(imm))) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, cons(
+              (504403158265546496n | (rex | (al_wrap((xaModrm(3n, 0n, dlo) << 16n)) | al_wrap(((imm & 4294967295n) << 24n))))),
+              acc
+            ));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 10n)), gtbl, ltbl, brflags, xaPushU64Raw(imm, cons(xaPk2(rex, al_wrap((184n + dlo))), acc)));
+          }
+        }
       }
       case 5n:
       {
@@ -10841,9 +11246,9 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
         const issh = (pairp(brflags) ? head(brflags) : null);
         const nbr = (pairp(brflags) ? tail(brflags) : null);
         if (al_truthy(issh)) {
-          return xaStreamFnPass2Loop(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJccsRaw(cc, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, nbr, xaEncJccsRaw(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
         } else {
-          return xaStreamFnPass2Loop(rest, al_wrap((pos + 6n)), vbase, gtbl, ltbl, nbr, xaStreamEncJcc(cc, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 6n)), gtbl, ltbl, nbr, xaStreamEncJcc(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
         }
       }
       case 6n:
@@ -10851,7 +11256,7 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
         const t1 = tail(ins);
         const cc = head(t1);
         const lbl = head(tail(t1));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, brflags, xaEncJccsRaw(cc, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, brflags, xaEncJccsRaw(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
       }
       case 7n:
       {
@@ -10859,20 +11264,20 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
         const issh = (pairp(brflags) ? head(brflags) : null);
         const nbr = (pairp(brflags) ? tail(brflags) : null);
         if (al_truthy(issh)) {
-          return xaStreamFnPass2Loop(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJmpsRawTo(lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, nbr, xaEncJmpsRawTo(lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
         } else {
-          return xaStreamFnPass2Loop(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, nbr, xaStreamEncRel5(233n, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 5n)), gtbl, ltbl, nbr, xaStreamEncRel5(233n, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
         }
       }
       case 8n:
       {
         const lbl = head(tail(ins));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, brflags, xaEncJmpsRawTo(lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, brflags, xaEncJmpsRawTo(lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
       }
       case 9n:
       {
         const lbl = head(tail(ins));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, brflags, xaStreamEncRel5(232n, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 5n)), gtbl, ltbl, brflags, xaStreamEncRel5(232n, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
       }
       case 10n:
       case 11n:
@@ -10882,53 +11287,92 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
       case 33n:
       {
         const t1 = tail(ins);
-        return xaStreamFnP2Aluri(op, head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        const dst = head(t1);
+        const imm = head(tail(t1));
+        const rex = xaRexB(xaRegHi(dst));
+        const mrm = xaModrm(3n, xaAluRiExt(op), xaRegLo(dst));
+        if (((imm >= -128n) && (imm <= 127n))) {
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151745280n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((imm & 255n) << 24n))))), acc));
+        } else {
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, cons(
+            (504403158265528576n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((xaChkI32(imm, "alu-ri") & 4294967295n) << 24n))))),
+            acc
+          ));
+        }
       }
       case 13n:
       {
         const t1 = tail(ins);
-        return xaStreamFnP2Testri(head(t1), head(tail(t1)), rest, pos, vbase, gtbl, ltbl, brflags, acc);
-      }
-      case 14n:
-      {
-        const t1 = tail(ins);
-        const t2 = tail(t1);
-        return xaStreamFnP2Memop(1n, 141n, head(t1), head(t2), head(tail(t2)), rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        const dst = head(t1);
+        const imm = head(tail(t1));
+        if (((imm >= 0n) && (imm <= 127n))) {
+          if ((dst === 0n)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, brflags, cons(xaPk2(168n, imm), acc));
+          } else if ((dst <= 3n)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113784054n | (al_wrap((xaModrm(3n, 0n, dst) << 8n)) | al_wrap((imm << 16n)))), acc));
+          } else if ((dst <= 7n)) {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151774784n | (al_wrap((xaModrm(3n, 0n, dst) << 16n)) | al_wrap((imm << 24n)))), acc));
+          } else {
+            return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons(
+              (288230376151774785n | (al_wrap((xaModrm(3n, 0n, xaRegLo(dst)) << 16n)) | al_wrap((imm << 24n)))),
+              acc
+            ));
+          }
+        } else {
+          const rex = xaRexB(xaRegHi(dst));
+          const mrm = xaModrm(3n, 0n, xaRegLo(dst));
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, cons(
+            (504403158265558784n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((xaChkI32(imm, "test-ri") & 4294967295n) << 24n))))),
+            acc
+          ));
+        }
       }
       case 15n:
       {
         const t1 = tail(ins);
         const r = head(t1);
         const lbl = head(tail(t1));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, xaStreamEncRipop(141n, r, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, xaStreamEncRipop(141n, r, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
       }
       case 16n:
       {
         const t1 = tail(ins);
         const r = head(t1);
         const lbl = head(tail(t1));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, xaStreamEncRipop(139n, r, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, xaStreamEncRipop(139n, r, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
       }
       case 17n:
       {
         const t1 = tail(ins);
         const lbl = head(t1);
         const r = head(tail(t1));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 7n)), vbase, gtbl, ltbl, brflags, xaStreamEncRipop(137n, r, lbl, al_wrap((vbase + pos)), (numberp(lbl) ? ltbl : gtbl), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 7n)), gtbl, ltbl, brflags, xaStreamEncRipop(137n, r, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
       }
       case 18n:
       {
         const r = head(tail(ins));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + al_wrap((1n + xaRegHi(r))))), vbase, gtbl, ltbl, brflags, xaEncPushpopRaw(80n, r, acc));
+        const hi = xaRegHi(r);
+        const opb = al_wrap((80n + xaRegLo(r)));
+        if ((hi === 1n)) {
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, brflags, cons(xaPk2(65n, opb), acc));
+        } else {
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 1n)), gtbl, ltbl, brflags, cons(xaPk1(opb), acc));
+        }
       }
       case 19n:
       {
         const r = head(tail(ins));
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + al_wrap((1n + xaRegHi(r))))), vbase, gtbl, ltbl, brflags, xaEncPushpopRaw(88n, r, acc));
+        const hi = xaRegHi(r);
+        const opb = al_wrap((88n + xaRegLo(r)));
+        if ((hi === 1n)) {
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 2n)), gtbl, ltbl, brflags, cons(xaPk2(65n, opb), acc));
+        } else {
+          return xaStreamFnPass2Loop(rest, al_wrap((va + 1n)), gtbl, ltbl, brflags, cons(xaPk1(opb), acc));
+        }
       }
       case 21n:
       {
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 1n)), vbase, gtbl, ltbl, brflags, cons(xaPk1(195n), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 1n)), gtbl, ltbl, brflags, cons(xaPk1(195n), acc));
       }
       case 22n:
       case 23n:
@@ -10940,34 +11384,106 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
       case 29n:
       case 30n:
       {
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 3n)), vbase, gtbl, ltbl, brflags, xaEncAlurrRaw(ins, op, acc));
+        const t1 = tail(ins);
+        const dst = head(t1);
+        const src = head(tail(t1));
+        const opc = xaAluRrOpcode(op);
+        const rex = xaRexW1(xaRegHi(src), xaRegHi(dst));
+        const mrm = xaModrm(3n, xaRegLo(src), xaRegLo(dst));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 3n)), gtbl, ltbl, brflags, cons((216172782113783808n | (rex | (al_wrap((opc << 8n)) | al_wrap((mrm << 16n))))), acc));
       }
       case 34n:
       case 35n:
       case 36n:
       {
         const t1 = tail(ins);
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, xaEncShiftrRaw(op, head(t1), head(tail(t1)), acc));
+        const dst = head(t1);
+        const cnt = head(tail(t1));
+        const ext = (() => {
+          switch (op) {
+            case 34n:
+            {
+              return 4n;
+            }
+            case 35n:
+            {
+              return 5n;
+            }
+            default:
+            {
+              return 7n;
+            }
+          }
+        })();
+        const rex = xaRexB(xaRegHi(dst));
+        const mrm = xaModrm(3n, ext, xaRegLo(dst));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, cons((288230376151761152n | (rex | (al_wrap((mrm << 16n)) | al_wrap(((cnt & 255n) << 24n))))), acc));
       }
       case 37n:
       {
         const t1 = tail(ins);
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + 4n)), vbase, gtbl, ltbl, brflags, xaEncImulrrRaw(head(t1), head(tail(t1)), acc));
+        return xaStreamFnPass2Loop(rest, al_wrap((va + 4n)), gtbl, ltbl, brflags, xaEncImulrrRaw(head(t1), head(tail(t1)), acc));
       }
-      case 39n:
+      default:
+      {
+        const sz = xaInstSize(ins, va);
+        const nacc = xaStreamFnEncInst(ins, va, gtbl, ltbl, acc);
+        return xaStreamFnPass2Loop(rest, al_wrap((va + sz)), gtbl, ltbl, brflags, nacc);
+      }
+    }
+  }
+}
+
+/** Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`. */
+export function xaStreamFnPass2Unaligned(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const rest = tail(insts);
+    const op = head(ins);
+    const va = al_wrap((vbase + pos));
+    switch (op) {
+      case 5n:
       {
         const t1 = tail(ins);
-        const t2 = tail(t1);
-        return xaStreamFnP2Memop(0n, 136n, head(tail(t2)), head(t1), head(t2), rest, pos, vbase, gtbl, ltbl, brflags, acc);
+        const cc = head(t1);
+        const lbl = head(tail(t1));
+        const issh = (pairp(brflags) ? head(brflags) : null);
+        const nbr = (pairp(brflags) ? tail(brflags) : null);
+        if (al_truthy(issh)) {
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJccsRaw(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+        } else {
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 6n)), vbase, gtbl, ltbl, nbr, xaStreamEncJcc(cc, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+        }
+      }
+      case 7n:
+      {
+        const lbl = head(tail(ins));
+        const issh = (pairp(brflags) ? head(brflags) : null);
+        const nbr = (pairp(brflags) ? tail(brflags) : null);
+        if (al_truthy(issh)) {
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 2n)), vbase, gtbl, ltbl, nbr, xaEncJmpsRawTo(lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+        } else {
+          return xaStreamFnPass2Unaligned(rest, al_wrap((pos + 5n)), vbase, gtbl, ltbl, nbr, xaStreamEncRel5(233n, lbl, va, (numberp(lbl) ? ltbl : gtbl), acc));
+        }
       }
       default:
       {
         const sz = xaInstSize(ins, pos);
-        const va = al_wrap((vbase + pos));
         const nacc = xaStreamFnEncInst(ins, va, gtbl, ltbl, acc);
-        return xaStreamFnPass2Loop(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc);
+        return xaStreamFnPass2Unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc);
       }
     }
+  }
+}
+
+/** Dispatch pass-2 encoding for one function to the 6-register aligned fast path or the unaligned fallback. */
+export function xaStreamFnPass2(insts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, ltbl: unknown, brflags: unknown, acc: unknown): unknown {
+  if (((vbase & 15n) === 0n)) {
+    return xaStreamFnPass2Loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc);
+  } else {
+    return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc);
   }
 }
 
@@ -10976,7 +11492,7 @@ export function xaStreamFnPass2Loop(insts: unknown, pos: unknown, vbase: unknown
  * or relaxed label layout, and encodes pass-2 bytes.
  */
 export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknown, gtbl: unknown, acc: unknown): unknown {
-  const p1 = xaStreamPass1AlignFn(ninsts, pos, vbase, 0n, 0n, null, 0n, null);
+  const p1 = xaStreamPass1AlignFn(ninsts, pos, 0n, null, 0n);
   if ((p1 === null)) {
     return xaStreamAddFnIrNorm(xaNormInstsLoop(ninsts, null), pos, vbase, gtbl, acc);
   } else {
@@ -10986,14 +11502,14 @@ export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknow
     const nlbls = nth(3n, p1);
     const hasbr = nth(4n, p1);
     if ((nlbls === 0n)) {
-      return [endpos, gtbl, xaStreamFnPass2Loop(ninsts, pos, vbase, gtbl, null, null, acc)];
+      return [endpos, gtbl, xaStreamFnPass2(ninsts, pos, vbase, gtbl, null, null, acc)];
     } else if ((hasbr === null)) {
       const fevts = reverse(evts);
       const usemap = al_bool((nlbls > 8n));
       const tp = xaApplyEvtsNobr(fevts, vbase, usemap, gtbl, (al_truthy(usemap) ? new Map() : null));
       const gtbl1 = head(tp);
       const ltbl1 = tail(tp);
-      const nacc = xaStreamFnPass2Loop(ninsts, pos, vbase, gtbl1, ltbl1, null, acc);
+      const nacc = xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, null, acc);
       return [endpos, gtbl1, nacc];
     } else {
       const fevts = reverse(evts);
@@ -11004,7 +11520,7 @@ export function xaStreamAddFnIrNorm(ninsts: unknown, pos: unknown, vbase: unknow
       const gtbl1 = nth(1n, rel);
       const ltbl1 = nth(2n, rel);
       const brflags = nth(3n, rel);
-      const nacc = xaStreamFnPass2Loop(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
+      const nacc = xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc);
       return [newpos, gtbl1, nacc];
     }
   }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 803 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 821 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2013,6 +2013,186 @@ function xaBcePushList(xs, wt, wl) {
   }
 }
 
+/** Record a flow-sensitive fact proving an immutable unboxed local variable is non-nil (`!= 7`). */
+function xaBceAddNonnil(vname, fix, ctx) {
+  const st = xaBceVarStamp(vname, ctx);
+  if ((st === null)) {
+    return fix;
+  } else {
+    return cons(cons(cons(sym("bce_nonnil"), vname), st), fix);
+  }
+}
+
+/** Check whether an expression is a stamped local variable currently proven non-nil (`!= 7`). */
+function xaBceNonnilP(expr, ctx) {
+  const fix = xaFnctxXfcfix(ctx);
+  if (((symbolp(expr) === null) || (fix === null))) {
+    return null;
+  } else {
+    const vn = String(expr);
+    const st = xaLexLookup(cons(sym("bce_nonnil"), vn), fix);
+    return ((!(st === null)) ? xaBceStampOkP(vn, st, ctx) : null);
+  }
+}
+
+/** Record a flow-sensitive fact proving an immutable unboxed local variable is a boxed vector (tag 5, subtag 104). */
+function xaBceAddBvec(vname, fix, ctx) {
+  const st = xaBceVarStamp(vname, ctx);
+  if ((st === null)) {
+    return fix;
+  } else {
+    return cons(cons(cons(sym("bce_bvec"), vname), st), fix);
+  }
+}
+
+/** Check whether an expression is a stamped local variable proven to be a boxed vector (subtag 104) under `-O2`. */
+function xaBceBvecP(expr, ctx, mod) {
+  if (((xaCmodO2P(mod) === null) || (symbolp(expr) === null))) {
+    return null;
+  } else {
+    const fix = xaFnctxXfcfix(ctx);
+    if ((fix === null)) {
+      return null;
+    } else {
+      const vn = String(expr);
+      const st = xaLexLookup(cons(sym("bce_bvec"), vn), fix);
+      return ((!(st === null)) ? xaBceStampOkP(vn, st, ctx) : null);
+    }
+  }
+}
+
+/** Check whether a builtin name is an unshadowed unary car/cdr accessor whose success on a non-nil value proves `pair`. */
+function xaNarrowCarcdrP(hn) {
+  return (
+    al_equal(hn, "car") ||
+    (
+      al_equal(hn, "cdr") ||
+      (
+        al_equal(hn, "caar") ||
+        (al_equal(hn, "cadr") || (al_equal(hn, "cdar") || al_equal(hn, "cddr")))
+      )
+    )
+  );
+}
+
+/** Check whether a builtin name is a unary predicate/accessor whose argument evaluates unconditionally. */
+function xaNarrowUncondUnaryP(hn) {
+  return (
+    al_equal(hn, "not") ||
+    (
+      al_equal(hn, "null") ||
+      (
+        al_equal(hn, "pairp") ||
+        (
+          al_equal(hn, "symbolp") ||
+          (
+            al_equal(hn, "numberp") ||
+            (al_equal(hn, "stringp") || (al_equal(hn, "vecp") || al_equal(hn, "mapp")))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Check whether a builtin name is a binary comparison/arithmetic op whose both operands evaluate unconditionally. */
+function xaNarrowUncondBinP(hn) {
+  return (
+    al_equal(hn, "eq") ||
+    (
+      al_equal(hn, "equal") ||
+      (
+        al_equal(hn, "=") ||
+        (
+          al_equal(hn, "<") ||
+          (
+            al_equal(hn, ">") ||
+            (
+              al_equal(hn, "<=") ||
+              (
+                al_equal(hn, ">=") ||
+                (
+                  al_equal(hn, "fx=") ||
+                  (
+                    al_equal(hn, "fx<") ||
+                    (
+                      al_equal(hn, "fx>") ||
+                      (
+                        al_equal(hn, "fx<=") ||
+                        (
+                          al_equal(hn, "fx>=") ||
+                          (
+                            al_equal(hn, "+") ||
+                            (
+                              al_equal(hn, "-") ||
+                              (al_equal(hn, "*") || (al_equal(hn, "fx+") || (al_equal(hn, "fx-") || al_equal(hn, "fx*"))))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Tail-recursively narrow non-nil locals to `pair` when a test unconditionally evaluates `(car/cdr v)` before branching. */
+function xaNarrowMustCarcdrLoop(wl, fix, ctx, mod) {
+  if ((wl === null)) {
+    return fix;
+  } else {
+    const e = head(wl);
+    const rem = tail(wl);
+    if (((pairp(e) === null) || (symbolp(head(e)) === null))) {
+      return xaNarrowMustCarcdrLoop(rem, fix, ctx, mod);
+    } else {
+      const hn = String(head(e));
+      const args = tail(e);
+      if ((al_truthy(xaNarrowCarcdrP(hn)) &&
+        pairp(args) &&
+        (tail(args) === null) &&
+        al_truthy(xaUnshadowedBuiltinP(hn, ctx, mod)))) {
+        const a0 = head(args);
+        const nfix = (
+          (symbolp(a0) && al_truthy(xaBceNonnilP(a0, ctx)))
+            ? (() => {
+              const vn = String(a0);
+              const cur = xaLexLookup(vn, fix);
+              if (((cur === null) || al_equal(cur, 0n))) {
+                return cons(cons(vn, "pair"), fix);
+              } else {
+                return fix;
+              }
+            })()
+            : fix
+        );
+        return xaNarrowMustCarcdrLoop(cons(a0, rem), nfix, ctx, mod);
+      } else if (((al_equal(hn, "and") || al_equal(hn, "or")) && pairp(args))) {
+        return xaNarrowMustCarcdrLoop(cons(head(args), rem), fix, ctx, mod);
+      } else if ((al_truthy(xaNarrowUncondUnaryP(hn)) &&
+        pairp(args) &&
+        (tail(args) === null) &&
+        al_truthy(xaUnshadowedBuiltinP(hn, ctx, mod)))) {
+        return xaNarrowMustCarcdrLoop(cons(head(args), rem), fix, ctx, mod);
+      } else if ((al_truthy(xaNarrowUncondBinP(hn)) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        (tail(tail(args)) === null) &&
+        al_truthy(xaUnshadowedBuiltinP(hn, ctx, mod)))) {
+        return xaNarrowMustCarcdrLoop(cons(head(args), cons(nth(1n, args), rem)), fix, ctx, mod);
+      } else {
+        return xaNarrowMustCarcdrLoop(rem, fix, ctx, mod);
+      }
+    }
+  }
+}
+
 /** Worklist pass that decomposes `and`/`or`/`not`/`null`, type predicates, and comparisons to narrow types and BCE facts. */
 function xaNarrowFixLoop(wl, fix, ctx, mod) {
   if ((wl === null)) {
@@ -2022,7 +2202,12 @@ function xaNarrowFixLoop(wl, fix, ctx, mod) {
     const rem = tail(wl);
     const e = (pairp(item) ? head(item) : item);
     const wt = (pairp(item) ? tail(item) : true);
-    if (((pairp(e) === null) || (symbolp(head(e)) === null))) {
+    if ((al_truthy(wt) && symbolp(e) && (!(al_eq(e, true))) && (!(e === null)))) {
+      const vn = String(e);
+      const cur = xaLexLookup(vn, fix);
+      const nfix = (((cur === null) || al_equal(cur, 0n)) ? xaBceAddNonnil(vn, fix, ctx) : fix);
+      return xaNarrowFixLoop(rem, nfix, ctx, mod);
+    } else if (((pairp(e) === null) || (symbolp(head(e)) === null))) {
       return xaNarrowFixLoop(rem, fix, ctx, mod);
     } else {
       const hn = String(head(e));
@@ -2069,7 +2254,8 @@ function xaNarrowFixLoop(wl, fix, ctx, mod) {
 /** Derive a narrowed context carrying type and BCE facts implied when a branch test evaluates truthy. */
 function xaNarrowCtxForTest(tst, ctx, mod) {
   const oldfix = xaFnctxXfcfix(ctx);
-  const newfix = xaNarrowFixLoop([cons(tst, true)], oldfix, ctx, mod);
+  const fix1 = xaNarrowFixLoop([cons(tst, true)], oldfix, ctx, mod);
+  const newfix = ((pairp(tst) && (!(oldfix === null))) ? xaNarrowMustCarcdrLoop([tst], fix1, ctx, mod) : fix1);
   if (al_eq(newfix, oldfix)) {
     return ctx;
   } else {
@@ -2080,7 +2266,8 @@ function xaNarrowCtxForTest(tst, ctx, mod) {
 /** Derive a narrowed context carrying BCE facts implied when a branch test evaluates falsy. */
 function xaNarrowCtxForFalse(tst, ctx, mod) {
   const oldfix = xaFnctxXfcfix(ctx);
-  const newfix = xaNarrowFixLoop([cons(tst, null)], oldfix, ctx, mod);
+  const fix1 = xaNarrowFixLoop([cons(tst, null)], oldfix, ctx, mod);
+  const newfix = ((pairp(tst) && (!(oldfix === null))) ? xaNarrowMustCarcdrLoop([tst], fix1, ctx, mod) : fix1);
   if (al_eq(newfix, oldfix)) {
     return ctx;
   } else {
@@ -2535,33 +2722,170 @@ function xaBceInboundsP(vexpr, iexpr, ctx, mod) {
   }
 }
 
+/** Tail-recursively count AST pairs and `vec-len`/`vec-ref`/`at`/`len` uses of `vn` inside `thn` to gate `-O2` `vecp` splitting. */
+function xaCgVecpSplitScan(wl, vn, pairs, uses) {
+  if ((pairs > 200n)) {
+    return null;
+  } else if ((wl === null)) {
+    return al_bool((uses >= 2n));
+  } else {
+    const e = head(wl);
+    const rem = tail(wl);
+    if (pairp(e)) {
+      const hd = head(e);
+      const tl = tail(e);
+      const isvop = (
+        symbolp(hd)
+          ? (
+            pairp(tl)
+              ? (
+                symbolp(head(tl))
+                  ? (
+                    al_equal(String(head(tl)), vn)
+                      ? (() => {
+                        const hn = String(hd);
+                        return (
+                          al_equal(hn, "vec-len") ||
+                          (al_equal(hn, "vec-ref") || (al_equal(hn, "len") || al_equal(hn, "at")))
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return xaCgVecpSplitScan(cons(hd, cons(tl, rem)), vn, (pairs + 1n), (al_truthy(isvop) ? (uses + 1n) : uses));
+    } else {
+      return xaCgVecpSplitScan(rem, vn, pairs, uses);
+    }
+  }
+}
+
+/** Extract immutable unboxed local symbol `v` when `tst` is `(vecp v)` eligible for `-O2` subtag-104 fast-path splitting. */
+function xaCgIfVecpSplitVar(tst, thn, ctx, mod) {
+  if ((al_truthy(xaCmodO2P(mod)) &&
+    (xaLexLookup(sym("__vecp_nosplit"), xaFnctxXfcfix(ctx)) === null) &&
+    pairp(tst) &&
+    symbolp(head(tst)) &&
+    al_equal(String(head(tst)), "vecp") &&
+    pairp(tail(tst)) &&
+    (tail(tail(tst)) === null) &&
+    symbolp(nth(1n, tst)) &&
+    al_truthy(xaUnshadowedBuiltinP("vecp", ctx, mod)))) {
+    const v = nth(1n, tst);
+    if ((al_truthy(xaAtomInP(v, ctx)) &&
+      (xaStaticTag5pFold(104n, v, ctx, mod) === null) &&
+      (!(xaBceVarStamp(String(v), ctx) === null)) &&
+      al_truthy(xaCgVecpSplitScan([thn], String(v), 0n, 0n)))) {
+      return v;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Compile `(if (vecp v) thn els)` with a fall-through subtag-104 boxed-vector fast path and a forward-only 120/152 raw-struct path. */
+function xaCgIfVecpSplit(v, tst, thn, els, intail, ctx, mod) {
+  const saved = xaFnctxXfcslot(ctx);
+  const lp1 = xaCmodLabel(".Le", mod);
+  const lels = head(lp1);
+  const lp2 = xaCmodLabel(".Lvr", tail(lp1));
+  const lraw = head(lp2);
+  const lp3 = xaCmodLabel(".Lvt", tail(lp2));
+  const lrawthn = head(lp3);
+  const m0 = xaEmitAtomInto(v, 0n, ctx, tail(lp3));
+  const m1 = xaEmit(
+    m0,
+    leaRm(1n, 0n, -5n),
+    testRi(1n, 7n),
+    jcc("ne", lels),
+    movRm(1n, 0n, -5n),
+    andRi(1n, 248n),
+    cmpRi(1n, 104n),
+    jcc("ne", lraw)
+  );
+  const ctxThn = xaNarrowCtxForTest(tst, ctx, m1);
+  const fixNs = cons(cons(sym("__vecp_nosplit"), true), xaFnctxXfcfix(ctxThn));
+  const ctxBvec = xaCtxWithFix(ctxThn, xaBceAddBvec(String(v), fixNs, ctxThn));
+  const rthn = xaCgExpr(thn, intail, ctxBvec, m1);
+  const ctx2 = xaCtxWithFix(xaCtxRestoreCar(saved, rthn), xaFnctxXfcfix(ctx));
+  if (al_equal(intail, true)) {
+    const mraw = xaEmit(
+      tail(rthn),
+      label(lraw),
+      cmpRi(1n, 120n),
+      jcc("e", lrawthn),
+      cmpRi(1n, 152n),
+      jcc("ne", lels),
+      label(lrawthn)
+    );
+    const ctxRaw = xaCtxWithFix(ctx2, fixNs);
+    const rraw = xaCgExpr(thn, intail, ctxRaw, mraw);
+    const ctx3 = xaCtxWithFix(xaCtxRestoreCar(saved, rraw), xaFnctxXfcfix(ctx));
+    const ctxEls = xaNarrowCtxForFalse(tst, ctx3, tail(rraw));
+    const rels = xaCgIfTailAlt(els, lels, ctxEls, tail(rraw));
+    return cons(xaCtxWithFix(head(rels), xaFnctxXfcfix(ctx)), tail(rels));
+  } else {
+    const ldp = xaCmodLabel(".Ld", tail(rthn));
+    const ldone = head(ldp);
+    const mraw = xaEmit(
+      tail(ldp),
+      jmp(ldone),
+      label(lraw),
+      cmpRi(1n, 120n),
+      jcc("e", lrawthn),
+      cmpRi(1n, 152n),
+      jcc("ne", lels),
+      label(lrawthn)
+    );
+    const ctxRaw = xaCtxWithFix(ctx2, fixNs);
+    const rraw = xaCgExpr(thn, intail, ctxRaw, mraw);
+    const ctx3 = xaCtxWithFix(xaCtxRestoreCar(saved, rraw), xaFnctxXfcfix(ctx));
+    const m2 = xaEmit(tail(rraw), jmp(ldone), label(lels));
+    const ctxEls = xaNarrowCtxForFalse(tst, ctx3, m2);
+    const rels = xaCgExpr(els, intail, ctxEls, m2);
+    const ctx4 = xaCtxWithFix(xaCtxRestoreCar(saved, rels), xaFnctxXfcfix(ctx));
+    return cons(ctx4, xaEmit(tail(rels), label(ldone)));
+  }
+}
+
 /** Compile `(if ...)` with conditional jump, applying flow-sensitive type/BCE narrowing separately to then and else arms. */
 function xaCgIfBranch(tst, thn, els, intail, ctx, mod) {
-  const saved = xaFnctxXfcslot(ctx);
-  const lepair = xaCmodLabel(".Le", mod);
-  const lels = head(lepair);
-  const mod2 = tail(lepair);
-  const rtst = xaCgBranch(tst, null, lels, ctx, mod2);
-  const ctx1 = xaCtxRestoreCar(saved, rtst);
-  const mod5 = tail(rtst);
-  const ctxThn = xaNarrowCtxForTest(tst, ctx1, mod5);
-  const rthn = xaCgExpr(thn, intail, ctxThn, mod5);
-  const ctx2 = xaCtxWithFix(xaCtxRestoreCar(saved, rthn), xaFnctxXfcfix(ctx1));
-  const mod6 = tail(rthn);
-  const ctxEls = xaNarrowCtxForFalse(tst, ctx2, mod6);
-  if (al_equal(intail, true)) {
-    const res = xaCgIfTailAlt(els, lels, ctxEls, mod6);
-    return cons(xaCtxWithFix(head(res), xaFnctxXfcfix(ctx1)), tail(res));
+  const vsplit = xaCgIfVecpSplitVar(tst, thn, ctx, mod);
+  if ((!(vsplit === null))) {
+    return xaCgIfVecpSplit(vsplit, tst, thn, els, intail, ctx, mod);
   } else {
-    const ldpair = xaCmodLabel(".Ld", mod6);
-    const ldone = head(ldpair);
-    const mod7 = tail(ldpair);
-    const mod8 = xaEmit(mod7, jmp(ldone));
-    const mod9 = xaEmit(mod8, label(lels));
-    const rels = xaCgExpr(els, intail, ctxEls, mod9);
-    const ctx3 = xaCtxWithFix(xaCtxRestoreCar(saved, rels), xaFnctxXfcfix(ctx1));
-    const mod10 = xaEmit(tail(rels), label(ldone));
-    return cons(ctx3, mod10);
+    const saved = xaFnctxXfcslot(ctx);
+    const lepair = xaCmodLabel(".Le", mod);
+    const lels = head(lepair);
+    const mod2 = tail(lepair);
+    const rtst = xaCgBranch(tst, null, lels, ctx, mod2);
+    const ctx1 = xaCtxRestoreCar(saved, rtst);
+    const mod5 = tail(rtst);
+    const ctxThn = xaNarrowCtxForTest(tst, ctx1, mod5);
+    const rthn = xaCgExpr(thn, intail, ctxThn, mod5);
+    const ctx2 = xaCtxWithFix(xaCtxRestoreCar(saved, rthn), xaFnctxXfcfix(ctx1));
+    const mod6 = tail(rthn);
+    const ctxEls = xaNarrowCtxForFalse(tst, ctx2, mod6);
+    if (al_equal(intail, true)) {
+      const res = xaCgIfTailAlt(els, lels, ctxEls, mod6);
+      return cons(xaCtxWithFix(head(res), xaFnctxXfcfix(ctx1)), tail(res));
+    } else {
+      const ldpair = xaCmodLabel(".Ld", mod6);
+      const ldone = head(ldpair);
+      const mod7 = tail(ldpair);
+      const mod8 = xaEmit(mod7, jmp(ldone));
+      const mod9 = xaEmit(mod8, label(lels));
+      const rels = xaCgExpr(els, intail, ctxEls, mod9);
+      const ctx3 = xaCtxWithFix(xaCtxRestoreCar(saved, rels), xaFnctxXfcfix(ctx1));
+      const mod10 = xaEmit(tail(rels), label(ldone));
+      return cons(ctx3, mod10);
+    }
   }
 }
 
@@ -5244,18 +5568,65 @@ function xaCgCondLoop(cls, ldone, intail, ctx, mod) {
   }
 }
 
+/** Compile a `cond` `(vecp v)` clause with a fall-through subtag-104 boxed-vector fast path and a forward-only 120/152 raw-struct path. */
+function xaCgCondVecpSplit(v, tst, body, remcls, lnxt, ldone, intail, ctx, mod) {
+  const saved = xaFnctxXfcslot(ctx);
+  const lp1 = xaCmodLabel(".Lvr", mod);
+  const lraw = head(lp1);
+  const lp2 = xaCmodLabel(".Lvt", tail(lp1));
+  const lrawthn = head(lp2);
+  const m0 = xaEmitAtomInto(v, 0n, ctx, tail(lp2));
+  const m1 = xaEmit(
+    m0,
+    leaRm(1n, 0n, -5n),
+    testRi(1n, 7n),
+    jcc("ne", lnxt),
+    movRm(1n, 0n, -5n),
+    andRi(1n, 248n),
+    cmpRi(1n, 104n),
+    jcc("ne", lraw)
+  );
+  const ctxThn = xaNarrowCtxForTest(tst, ctx, m1);
+  const fixNs = cons(cons(sym("__vecp_nosplit"), true), xaFnctxXfcfix(ctxThn));
+  const ctxBvec = xaCtxWithFix(ctxThn, xaBceAddBvec(String(v), fixNs, ctxThn));
+  const rb = xaCgSeq(body, intail, ctxBvec, m1);
+  const ctx2 = xaCtxWithFix(xaCtxRestoreCar(saved, rb), xaFnctxXfcfix(ctx));
+  const m2 = xaCgCondJmpdone(intail, ldone, tail(rb));
+  const mraw = xaEmit(
+    m2,
+    label(lraw),
+    cmpRi(1n, 120n),
+    jcc("e", lrawthn),
+    cmpRi(1n, 152n),
+    jcc("ne", lnxt),
+    label(lrawthn)
+  );
+  const ctxRaw = xaCtxWithFix(ctx2, fixNs);
+  const rraw = xaCgSeq(body, intail, ctxRaw, mraw);
+  const ctx3 = xaCtxWithFix(xaCtxRestoreCar(saved, rraw), xaFnctxXfcfix(ctx));
+  const m3 = xaCgCondJmpdone(intail, ldone, tail(rraw));
+  const m4 = xaEmit(m3, label(lnxt));
+  const ctxNx = xaNarrowCtxForFalse(tst, ctx3, m4);
+  return xaCgCondLoop(remcls, ldone, intail, ctxNx, m4);
+}
+
 /** Compile a `cond` clause with a body by fusing its test directly into `xa-cg-branch` and narrowing both true and false paths. */
 function xaCgCondFused(tst, body, remcls, lnxt, ldone, intail, ctx, mod) {
-  const saved = xaFnctxXfcslot(ctx);
-  const rtst = xaCgBranch(tst, null, lnxt, ctx, mod);
-  const ctx1 = xaCtxRestoreCar(saved, rtst);
-  const ctxThn = xaNarrowCtxForTest(tst, ctx1, tail(rtst));
-  const rb = xaCgSeq(body, intail, ctxThn, tail(rtst));
-  const ctx2 = xaCtxWithFix(xaCtxRestoreCar(saved, rb), xaFnctxXfcfix(ctx1));
-  const mod6 = xaCgCondJmpdone(intail, ldone, tail(rb));
-  const mod7 = xaEmit(mod6, label(lnxt));
-  const ctxNx = xaNarrowCtxForFalse(tst, ctx2, mod7);
-  return xaCgCondLoop(remcls, ldone, intail, ctxNx, mod7);
+  const vsplit = xaCgIfVecpSplitVar(tst, body, ctx, mod);
+  if ((!(vsplit === null))) {
+    return xaCgCondVecpSplit(vsplit, tst, body, remcls, lnxt, ldone, intail, ctx, mod);
+  } else {
+    const saved = xaFnctxXfcslot(ctx);
+    const rtst = xaCgBranch(tst, null, lnxt, ctx, mod);
+    const ctx1 = xaCtxRestoreCar(saved, rtst);
+    const ctxThn = xaNarrowCtxForTest(tst, ctx1, tail(rtst));
+    const rb = xaCgSeq(body, intail, ctxThn, tail(rtst));
+    const ctx2 = xaCtxWithFix(xaCtxRestoreCar(saved, rb), xaFnctxXfcfix(ctx1));
+    const mod6 = xaCgCondJmpdone(intail, ldone, tail(rb));
+    const mod7 = xaEmit(mod6, label(lnxt));
+    const ctxNx = xaNarrowCtxForFalse(tst, ctx2, mod7);
+    return xaCgCondLoop(remcls, ldone, intail, ctxNx, mod7);
+  }
 }
 
 /** Compile a catch-all `cond` clause, returning `rt_val_t` when the clause has no body expressions. */
@@ -6960,17 +7331,81 @@ function xaCgDefunCall1(flbl, arg0, intail, ctx, mod) {
   }
 }
 
-/** Fast-path direct 2-argument user function call when the second argument is atomic. */
-function xaCgDefunCall2Atom(flbl, a1, a2, intail, ctx, mod) {
-  const pr = xaCgPairArgs(a1, a2, ctx, mod);
-  return xaCgDefunFinish(flbl, intail, head(pr), tail(pr));
+/** Check whether an atomic expression is a local variable living in a specific GPR `reg`. */
+function xaCgAtomReadsRegP(expr, reg, ctx) {
+  if ((symbolp(expr) === null)) {
+    return null;
+  } else {
+    const loc = xaLexLookup(String(expr), xaFnctxXfcenv(ctx));
+    return (al_bool((!(loc === null))) && (al_equal(head(loc), 0n) && al_equal(nth(1n, loc), reg)));
+  }
 }
 
-/** Fast-path direct 3-argument user function call when the second and third arguments are atomic. */
-function xaCgDefunCall3Atom(flbl, a1, a2, a3, intail, ctx, mod) {
-  const pr = xaCgPairArgs(a1, a2, ctx, mod);
-  const m1 = xaEmitAtomInto(a3, 2n, head(pr), tail(pr));
-  return xaCgDefunFinish(flbl, intail, head(pr), m1);
+/** Check whether an atomic expression is pure, immutable, and survives arbitrary subexpression evaluation without clobber. */
+function xaCgAtomCallSafeP(expr, ctx) {
+  if ((al_truthy(xaAtomInP(expr, ctx)) && al_truthy(xaCgAtomPureP(expr, ctx)))) {
+    if (symbolp(expr)) {
+      const loc = xaLexLookup(String(expr), xaFnctxXfcenv(ctx));
+      if (((!(loc === null)) && al_equal(head(loc), 0n))) {
+        return xaCgCalleeSavedP(nth(1n, loc));
+      } else {
+        return true;
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Scan call arguments returning `nil` if all are atomic, the sole non-atomic index `0..argc-1`, or `-1` if 2+ are non-atomic. */
+function xaCgFindNonatomIdx(args, idx, nonidx, ctx) {
+  if ((args === null)) {
+    return nonidx;
+  } else if (al_truthy(xaAtomInP(head(args), ctx))) {
+    return xaCgFindNonatomIdx(tail(args), (idx + 1n), nonidx, ctx);
+  } else if ((nonidx === null)) {
+    return xaCgFindNonatomIdx(tail(args), (idx + 1n), idx, ctx);
+  } else {
+    return -1n;
+  }
+}
+
+/** Verify that every leading argument before index `k` is pure and call-safe so evaluating argument `k` first preserves semantics. */
+function xaCgLeadingCallSafeP(args, idx, k, ctx) {
+  if (((args === null) || (idx >= k))) {
+    return true;
+  } else if ((xaCgAtomCallSafeP(head(args), ctx) === null)) {
+    return null;
+  } else {
+    return xaCgLeadingCallSafeP(tail(args), (idx + 1n), k, ctx);
+  }
+}
+
+/** Load all atomic arguments (skipping index `skipidx` if non-nil) directly into System V argument registers `0..argc-1`. */
+function xaCgLoadFastAtoms(args, idx, skipidx, ctx, mod) {
+  if ((args === null)) {
+    return mod;
+  } else if (((!(skipidx === null)) && al_equal(idx, skipidx))) {
+    return xaCgLoadFastAtoms(tail(args), (idx + 1n), skipidx, ctx, mod);
+  } else {
+    return xaCgLoadFastAtoms(tail(args), (idx + 1n), skipidx, ctx, xaEmitAtomInto(head(args), xaArgReg(idx), ctx, mod));
+  }
+}
+
+/** Zero-spill direct call fast path for `2..6` arguments when at most one argument (at index `0..3`) is non-atomic. */
+function xaCgDefunCallFast(flbl, args, nonidx, intail, ctx, mod) {
+  if ((nonidx === null)) {
+    return xaCgDefunFinish(flbl, intail, ctx, xaCgLoadFastAtoms(args, 0n, null, ctx, mod));
+  } else {
+    const saved = xaFnctxXfcslot(ctx);
+    const rk = xaCgExpr(nth(nonidx, args), null, ctx, mod);
+    const ctx1 = xaCtxRestoreCar(saved, rk);
+    const __th_1 = xaEmit(tail(rk), movRr(xaArgReg(nonidx), 0n));
+    const __th_2 = xaCgLoadFastAtoms(args, 0n, nonidx, ctx1, __th_1);
+    return xaCgDefunFinish(flbl, intail, ctx1, __th_2);
+  }
 }
 
 /** Evaluate arguments for an inlined callee, aliasing immutable local symbols directly and binding expressions to regs/slots. */
@@ -7444,7 +7879,7 @@ function xaCgF64abiCallEmit(flbl, ptypes, args, savecnt, dstxmm, intail, isboxed
   }
 }
 
-/** Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-3 arg paths, or general spill. */
+/** Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-6 arg paths, or general spill. */
 function xaCgDefunCallDirect(hname, flbl, argc, args, intail, ctx, mod) {
   if (al_equal(argc, 0n)) {
     return xaCgDefunCall0(hname, flbl, intail, ctx, mod);
@@ -7468,12 +7903,27 @@ function xaCgDefunCallDirect(hname, flbl, argc, args, intail, ctx, mod) {
       const tailMode = xaCgCallTailMode(hname, intail, ctx, mod);
       if (al_equal(argc, 1n)) {
         return xaCgDefunCall1(tflbl, head(args), tailMode, ctx, mod);
-      } else if ((al_equal(argc, 2n) && al_truthy(xaAtomInP(nth(1n, args), ctx)))) {
-        return xaCgDefunCall2Atom(tflbl, head(args), nth(1n, args), tailMode, ctx, mod);
-      } else if ((al_equal(argc, 3n) &&
-        al_truthy(xaAtomInP(nth(1n, args), ctx)) &&
-        al_truthy(xaAtomInP(nth(2n, args), ctx)))) {
-        return xaCgDefunCall3Atom(tflbl, head(args), nth(1n, args), nth(2n, args), tailMode, ctx, mod);
+      } else if ((argc <= 6n)) {
+        const nonidx = xaCgFindNonatomIdx(args, 0n, null, ctx);
+        if (((!(al_equal(nonidx, -1n))) &&
+          ((argc < 6n) || (xaCgAtomReadsRegP(nth(5n, args), 8n, ctx) === null)) &&
+          ((nonidx === null) ||
+            al_equal(nonidx, 0n) ||
+            ((nonidx <= 3n) && al_truthy(xaCgLeadingCallSafeP(args, 0n, nonidx, ctx)))))) {
+          return xaCgDefunCallFast(tflbl, args, nonidx, tailMode, ctx, mod);
+        } else {
+          const saved = xaFnctxXfcslot(ctx);
+          const sp = xaCtxAllocSlots(argc, ctx);
+          const base = head(sp);
+          const ctx1 = tail(sp);
+          const ev = xaCgEvalArgsToSlots(args, base, ctx1, mod);
+          const ctx2 = xaCtxRestoreCar(saved, ev);
+          const __th_1 = ev;
+          const __th_2 = tail(__th_1);
+          const __th_3 = xaCgSetupExtraArgsFrom(base, argc, __th_2);
+          const __th_4 = xaCgLoadCallRegsFrom(base, argc, 0n, __th_3);
+          return xaCgDefunFinish(tflbl, tailMode, ctx2, __th_4);
+        }
       } else {
         const saved = xaFnctxXfcslot(ctx);
         const sp = xaCtxAllocSlots(argc, ctx);
@@ -8148,7 +8598,7 @@ function xaCgBranchNumpTrueTo(lbl, ctx, mod) {
   );
 }
 
-/** Emit a fused `(eq a b)` conditional branch using an immediate compare when either operand is a small literal. */
+/** Emit a fused `(eq a b)` conditional branch using immediate, register-direct, or single-load compares before falling back to `pair-args`. */
 function xaCgBranchEq(e1, e2, wanttrue, lbl, ctx, mod) {
   const imm2 = xaSmallEqImm(e2, ctx);
   if ((al_bool((imm2 === null)) === null)) {
@@ -8158,11 +8608,33 @@ function xaCgBranchEq(e1, e2, wanttrue, lbl, ctx, mod) {
     if ((al_bool((imm1 === null)) === null)) {
       return xaCgBranchEqImm(e2, tail(imm1), wanttrue, lbl, ctx, mod);
     } else {
-      const pr = xaCgPairArgs(e1, e2, ctx, mod);
-      const m1 = xaEmit(tail(pr), cmpRr(7n, 6n));
+      const r1 = xaCgRegAtom(e1, ctx);
+      const r2 = xaCgRegAtom(e2, ctx);
       const cc = xaPickCc("e", wanttrue);
-      const m2 = xaEmit(m1, jcc(cc, lbl));
-      return cons(head(pr), m2);
+      if (((!(r1 === null)) && (!(r2 === null)))) {
+        return cons(ctx, xaEmit(mod, cmpRr(r1, r2), jcc(cc, lbl)));
+      } else if ((!(r2 === null))) {
+        const saved = xaFnctxXfcslot(ctx);
+        const res1 = xaCgExpr(e1, null, ctx, mod);
+        const ctx1 = xaCtxRestoreCar(saved, res1);
+        return cons(ctx1, xaEmit(tail(res1), cmpRr(0n, r2), jcc(cc, lbl)));
+      } else if (((!(r1 === null)) && al_truthy(xaCgCalleeSavedP(r1)))) {
+        const saved = xaFnctxXfcslot(ctx);
+        const res2 = xaCgExpr(e2, null, ctx, mod);
+        const ctx1 = xaCtxRestoreCar(saved, res2);
+        return cons(ctx1, xaEmit(tail(res2), cmpRr(0n, r1), jcc(cc, lbl)));
+      } else if (al_truthy(xaAtomInP(e2, ctx))) {
+        const saved = xaFnctxXfcslot(ctx);
+        const res1 = xaCgExpr(e1, null, ctx, mod);
+        const ctx1 = xaCtxRestoreCar(saved, res1);
+        const m1 = xaEmitAtomInto(e2, 1n, ctx1, tail(res1));
+        return cons(ctx1, xaEmit(m1, cmpRr(0n, 1n), jcc(cc, lbl)));
+      } else {
+        const pr = xaCgPairArgs(e1, e2, ctx, mod);
+        const m1 = xaEmit(tail(pr), cmpRr(7n, 6n));
+        const m2 = xaEmit(m1, jcc(cc, lbl));
+        return cons(head(pr), m2);
+      }
     }
   }
 }
@@ -9015,14 +9487,14 @@ function xaCgInlineMapGetHas(rawlbl, args, intail, ctx, mod) {
   return cons(ctx1, xaFinishTail(intail, ctx1, mc7));
 }
 
-/** Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, or check tag-5 subtag 104. */
+/** Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, skip tag-5 on `"vec"`, or check tag-5 subtag 104. */
 function xaCgInlineVeclenOn(arg, intail, ctx, mod) {
   const vt = xaExprType(arg, ctx, mod);
   const nf = (stringp(vt) ? xaTypStructNf(vt, mod) : null);
   if ((numberp(nf) && al_truthy(xaRawStructP(vt, mod)) && al_truthy(xaAtomInP(arg, ctx)))) {
     return cons(ctx, xaFinishTail(intail, ctx, xaCgInt((nf + 1n), mod)));
   } else {
-    const isvec = xaBoxedVecTypeP(vt, mod);
+    const isvec = al_or(xaBoxedVecTypeP(vt, mod), () => xaBceBvecP(arg, ctx, mod));
     if (al_truthy(isvec)) {
       const saved = xaFnctxXfcslot(ctx);
       const r1 = xaCgExpr(arg, null, ctx, mod);
@@ -10465,31 +10937,45 @@ function xaCgCarcdrStep(off, slowlbl, mod) {
   );
 }
 
-/** Emit inline `car` or `cdr`, eliding tag checks when the operand is statically proven to be a `pair`. */
+/** Emit one inline `car`/`cdr` dereference step for a value already proven non-nil (omitting the `cmp rax, 7` guard). */
+function xaCgCarcdrStepNonnil(off, slowlbl, mod) {
+  const lp1 = xaCmodLabel(".Ld", mod);
+  const ldone = head(lp1);
+  const lp2 = xaCmodLabel(".Ls", tail(lp1));
+  const lslow = head(lp2);
+  return xaEmit(
+    tail(lp2),
+    leaRm(1n, 0n, -1n),
+    testRi(1n, 7n),
+    jcc("ne", lslow),
+    movRm(0n, 0n, off),
+    label(ldone),
+    xaCmodEmitCold([0n, lslow]),
+    xaCmodEmitCold([1n, 7n, 0n]),
+    xaCmodEmitCold([9n, slowlbl]),
+    xaCmodEmitCold([7n, ldone])
+  );
+}
+
+/** Emit inline `car` or `cdr`, eliding tag checks on proven `pair` and nil checks on proven non-nil locals. */
 function xaCgInlineCarcdr(off, slowlbl, arg, intail, ctx, mod) {
   const ispair = al_equal(xaExprType(arg, ctx, mod), "pair");
+  const isnonnil = (al_truthy(ispair) ? null : xaBceNonnilP(arg, ctx));
   const saved = xaFnctxXfcslot(ctx);
   const r1 = xaCgExpr(arg, null, ctx, mod);
   const ctx1 = xaCtxRestoreCar(saved, r1);
-  const m1 = (
-    al_truthy(ispair)
-      ? xaEmit(tail(r1), movRm(0n, 0n, off))
-      : xaCgCarcdrStep(off, slowlbl, tail(r1))
-  );
+  const m1 = (al_truthy(ispair) ? xaEmit(tail(r1), movRm(0n, 0n, off)) : (al_truthy(isnonnil) ? xaCgCarcdrStepNonnil(off, slowlbl, tail(r1)) : xaCgCarcdrStep(off, slowlbl, tail(r1))));
   return cons(ctx1, xaFinishTail(intail, ctx1, m1));
 }
 
 /** Emit fused two-step inline `caar`/`cadr`/`cdar`/`cddr` dereferences without intermediate function calls. */
 function xaCgInlineCarcdr2(off1, slow1, off2, slow2, arg, intail, ctx, mod) {
   const ispair = al_equal(xaExprType(arg, ctx, mod), "pair");
+  const isnonnil = (al_truthy(ispair) ? null : xaBceNonnilP(arg, ctx));
   const saved = xaFnctxXfcslot(ctx);
   const r1 = xaCgExpr(arg, null, ctx, mod);
   const ctx1 = xaCtxRestoreCar(saved, r1);
-  const __th_1 = (
-    al_truthy(ispair)
-      ? xaEmit(tail(r1), movRm(0n, 0n, off1))
-      : xaCgCarcdrStep(off1, slow1, tail(r1))
-  );
+  const __th_1 = (al_truthy(ispair) ? xaEmit(tail(r1), movRm(0n, 0n, off1)) : (al_truthy(isnonnil) ? xaCgCarcdrStepNonnil(off1, slow1, tail(r1)) : xaCgCarcdrStep(off1, slow1, tail(r1))));
   const __th_2 = xaCgCarcdrStep(off2, slow2, __th_1);
   const __th_3 = xaFinishTail(intail, ctx1, __th_2);
   return cons(ctx1, __th_3);
@@ -11585,7 +12071,7 @@ function xaCgRawI64Ref(args, intail, ctx, mod) {
   }
 }
 
-/** Compile `(eq a b)` inline via immediate compare when possible or register compare + `cmovcc` boolean materialization. */
+/** Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization. */
 function xaCgInlineEqOver(args, intail, ctx, mod) {
   const e1 = head(args);
   const e2 = nth(1n, args);
@@ -11597,10 +12083,32 @@ function xaCgInlineEqOver(args, intail, ctx, mod) {
     if ((al_bool((imm1 === null)) === null)) {
       return xaCgInlineEqImm(e2, tail(imm1), intail, ctx, mod);
     } else {
-      const pr = xaCgPairArgs(e1, e2, ctx, mod);
-      const m3 = xaEmit(tail(pr), cmpRr(7n, 6n));
-      const m4 = xaEmitBoolCmov("e", m3);
-      return cons(head(pr), xaFinishTail(intail, head(pr), m4));
+      const r1 = xaCgRegAtom(e1, ctx);
+      const r2 = xaCgRegAtom(e2, ctx);
+      if (((!(r1 === null)) && (!(r2 === null)))) {
+        return cons(ctx, xaFinishTail(intail, ctx, xaEmitBoolCmov("e", xaEmit(mod, cmpRr(r1, r2)))));
+      } else if ((!(r2 === null))) {
+        const saved = xaFnctxXfcslot(ctx);
+        const res1 = xaCgExpr(e1, null, ctx, mod);
+        const ctx1 = xaCtxRestoreCar(saved, res1);
+        return cons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("e", xaEmit(tail(res1), cmpRr(0n, r2)))));
+      } else if (((!(r1 === null)) && al_truthy(xaCgCalleeSavedP(r1)))) {
+        const saved = xaFnctxXfcslot(ctx);
+        const res2 = xaCgExpr(e2, null, ctx, mod);
+        const ctx1 = xaCtxRestoreCar(saved, res2);
+        return cons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("e", xaEmit(tail(res2), cmpRr(0n, r1)))));
+      } else if (al_truthy(xaAtomInP(e2, ctx))) {
+        const saved = xaFnctxXfcslot(ctx);
+        const res1 = xaCgExpr(e1, null, ctx, mod);
+        const ctx1 = xaCtxRestoreCar(saved, res1);
+        const m1 = xaEmitAtomInto(e2, 1n, ctx1, tail(res1));
+        return cons(ctx1, xaFinishTail(intail, ctx1, xaEmitBoolCmov("e", xaEmit(m1, cmpRr(0n, 1n)))));
+      } else {
+        const pr = xaCgPairArgs(e1, e2, ctx, mod);
+        const m3 = xaEmit(tail(pr), cmpRr(7n, 6n));
+        const m4 = xaEmitBoolCmov("e", m3);
+        return cons(head(pr), xaFinishTail(intail, head(pr), m4));
+      }
     }
   }
 }
@@ -12908,13 +13416,19 @@ function xaCaseScanSym(cls, arm, state, arms, defbody) {
 
 /**
  * Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
- * `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
+ * `-3` second-to-last byte or `0` for 1-byte names, `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`).
  */
 function xaSymcaseByteAt(s, sel) {
   if ((sel >= 0n)) {
     return al_at(s, sel);
   } else if (al_equal(sel, -1n)) {
     return al_at(s, al_wrap((al_len(s) - 1n)));
+  } else if (al_equal(sel, -3n)) {
+    if ((al_len(s) < 2n)) {
+      return 0n;
+    } else {
+      return al_at(s, al_wrap((al_len(s) - 2n)));
+    }
   } else if ((sel <= -100n)) {
     const k = al_wrap((-100n - sel));
     const lst = al_wrap((al_len(s) - 1n));
@@ -13076,12 +13590,21 @@ function xaSymcaseFindSels(syms, minlen, maxlen) {
     if ((al_bool((r12 === null)) === null)) {
       return [head(r12), nth(1n, r12), null, nth(2n, r12)];
     } else {
-      const r3 = xaSymcasePairKeys3(syms, 0n, -2n, -1n, null, null);
-      if ((al_bool((r3 === null)) === null)) {
-        return [0n, -2n, -1n, r3];
+      const r3a = (
+        ((minlen >= 1n) && (maxlen <= 255n))
+          ? xaSymcasePairKeys3(syms, 0n, -3n, -1n, null, null)
+          : null
+      );
+      if ((al_bool((r3a === null)) === null)) {
+        return [0n, -3n, -1n, r3a];
       } else {
-        const tc = xaSymcaseTake(cands, 12n, null);
-        return xaSymcaseFindSels3(syms, tc, tail(tc), (pairp(tail(tc)) ? tail(tail(tc)) : null));
+        const r3 = xaSymcasePairKeys3(syms, 0n, -2n, -1n, null, null);
+        if ((al_bool((r3 === null)) === null)) {
+          return [0n, -2n, -1n, r3];
+        } else {
+          const tc = xaSymcaseTake(cands, 12n, null);
+          return xaSymcaseFindSels3(syms, tc, tail(tc), (pairp(tail(tc)) ? tail(tail(tc)) : null));
+        }
       }
     }
   }
@@ -13231,6 +13754,9 @@ function xaSymcaseEmitLoadByte(sel, mod) {
   } else if (al_equal(sel, -1n)) {
     const m1 = xaEmit(mod, leaRm(2n, 1n, 13n));
     return xaEmit(m1, movzxRx8(2n, 6n, 2n));
+  } else if (al_equal(sel, -3n)) {
+    const m1 = xaEmit(mod, leaRm(2n, 1n, 12n));
+    return xaEmit(m1, movzxRx8(2n, 6n, 2n));
   } else {
     return xaEmit(mod, movRr(2n, 1n), shrRi(2n, 1n), addRi(2n, 14n), movzxRx8(2n, 6n, 2n));
   }
@@ -13304,6 +13830,7 @@ function xaCgCaseSymjtbl(keye, minlen, maxlen, syms, arms, defbody, sol, intail,
   const mult = nth(3n, sol);
   const sh = nth(4n, sol);
   const smap = nth(5n, sol);
+  const issym = al_equal(xaExprType(keye, ctx, mod), "sym");
   const saved = xaFnctxXfcslot(ctx);
   const sip = xaSymcaseInternAll(syms, null, mod);
   const symmap = head(sip);
@@ -13317,10 +13844,11 @@ function xaCgCaseSymjtbl(keye, minlen, maxlen, syms, arms, defbody, sol, intail,
   const ldone = head(ldp);
   const rk = xaCgExpr(keye, null, ctx, tail(ldp));
   const ctx1 = xaCtxRestoreCar(saved, rk);
-  const m1 = xaEmit(tail(rk), movRr(10n, 0n));
-  const m2 = xaEmit(m1, andRi(10n, 7n));
-  const m3 = xaEmit(m2, cmpRi(10n, 3n));
-  const m4 = xaEmit(m3, jcc("ne", dlbl));
+  const m4 = (
+    al_truthy(issym)
+      ? tail(rk)
+      : xaEmit(tail(rk), movRr(10n, 0n), andRi(10n, 7n), cmpRi(10n, 3n), jcc("ne", dlbl))
+  );
   const m5 = xaEmit(m4, movRm(6n, 0n, 5n));
   const m6 = xaEmit(m5, movRm(1n, 6n, 6n));
   const m7 = (
@@ -13562,7 +14090,9 @@ function xaCgInlineTag5len(sub, slowlbl, arg, intail, ctx, mod) {
 
 /** Emit an inline tag-5 length load from a caller-specified payload offset (e.g., `+19` for `slice-len`) with cold fallback. */
 function xaCgInlineTag5lenOff(sub, off, slowlbl, arg, intail, ctx, mod) {
-  const isslice = (al_equal(sub, 200n) && al_equal(xaExprType(arg, ctx, mod), "slice"));
+  const at = xaExprType(arg, ctx, mod);
+  const isslice = (al_equal(sub, 200n) && al_equal(at, "slice"));
+  const istag5 = (al_equal(sub, 104n) && al_equal(at, "vec"));
   const saved = xaFnctxXfcslot(ctx);
   const r1 = xaCgExpr(arg, null, ctx, mod);
   const ctx1 = xaCtxRestoreCar(saved, r1);
@@ -13573,12 +14103,15 @@ function xaCgInlineTag5lenOff(sub, off, slowlbl, arg, intail, ctx, mod) {
     const lslow = head(lp1);
     const lp2 = xaCmodLabel(".Ld", tail(lp1));
     const ldone = head(lp2);
+    const m0 = (
+      al_truthy(istag5)
+        ? tail(lp2)
+        : xaEmit(tail(lp2), leaRm(1n, 0n, -5n), testRi(1n, 7n), jcc("ne", lslow))
+    );
     return cons(
       ctx1,
       xaEmit(
-        xaEmit(tail(lp2), leaRm(1n, 0n, -5n)),
-        testRi(1n, 7n),
-        jcc("ne", lslow),
+        m0,
         movRm(1n, 0n, -5n),
         andRi(1n, 248n),
         cmpRi(1n, sub),
@@ -13606,10 +14139,12 @@ function xaCgVecrefIdxTag(isfix, lslow, mod) {
   }
 }
 
-/** Emit a tag-5 + boxed-vector subtag (104) check on `reg` unless statically proven a boxed vector. */
-function xaCgVecrefTag5Chk(isvec, reg, lslow, mod) {
+/** Emit a tag-5 + boxed-vector subtag (104) check on `reg`, skipping tag-5 when `istag5` (`"vec"`) or all checks when `isvec`. */
+function xaCgVecrefTag5ChkEx(isvec, istag5, reg, lslow, mod) {
   if (al_truthy(isvec)) {
     return mod;
+  } else if (al_truthy(istag5)) {
+    return xaEmit(mod, movRm(1n, reg, -5n), andRi(1n, 248n), cmpRi(1n, 104n), jcc("ne", lslow));
   } else {
     return xaEmit(
       mod,
@@ -13624,6 +14159,11 @@ function xaCgVecrefTag5Chk(isvec, reg, lslow, mod) {
   }
 }
 
+/** Emit a tag-5 + boxed-vector subtag (104) check on `reg` unless statically proven a boxed vector. */
+function xaCgVecrefTag5Chk(isvec, reg, lslow, mod) {
+  return xaCgVecrefTag5ChkEx(isvec, null, reg, lslow, mod);
+}
+
 /** Compile `vec-ref` inline, specializing constant indices and eliding tag/bounds checks when proven by static types and BCE. */
 function xaCgInlineVecrefOver(args, intail, ctx, mod) {
   const vexpr = head(args);
@@ -13632,7 +14172,8 @@ function xaCgInlineVecrefOver(args, intail, ctx, mod) {
     return xaCgInlineVecrefConst(vexpr, iexpr, intail, ctx, mod);
   } else {
     const vt = xaExprType(vexpr, ctx, mod);
-    const isvec = xaBoxedVecTypeP(vt, mod);
+    const isvec = al_or(xaBoxedVecTypeP(vt, mod), () => xaBceBvecP(vexpr, ctx, mod));
+    const istag5 = al_equal(vt, "vec");
     const ifix = xaExprFixnumP(iexpr, ctx, mod);
     const inb = xaBceInboundsP(vexpr, iexpr, ctx, mod);
     const pr = xaCgPairArgs(vexpr, iexpr, ctx, mod);
@@ -13652,7 +14193,7 @@ function xaCgInlineVecrefOver(args, intail, ctx, mod) {
       const lslow = head(lp1);
       const lp2 = xaCmodLabel(".Ld", tail(lp1));
       const ldone = head(lp2);
-      const m7 = xaCgVecrefTag5Chk(isvec, 7n, lslow, tail(lp2));
+      const m7 = xaCgVecrefTag5ChkEx(isvec, istag5, 7n, lslow, tail(lp2));
       const m8 = xaCgVecrefIdxTag(ifix, lslow, m7);
       return cons(
         ctx1,
@@ -13717,11 +14258,15 @@ function xaCgInlineVecrefConst(vexpr, idx, intail, ctx, mod) {
       return cons(ctx1, xaFinishTail(intail, ctx1, m1));
     }
   } else {
-    const isvec = (
-      (israw === null)
-        ? ((isi64raw === null) ? al_or(xaAdtTypeP(vt, mod), () => numberp(nf)) : null)
-        : null
+    const isvec = al_or(
+      xaBceBvecP(vexpr, ctx, mod),
+      () => (
+        (israw === null)
+          ? ((isi64raw === null) ? al_or(xaAdtTypeP(vt, mod), () => numberp(nf)) : null)
+          : null
+      )
     );
+    const istag5 = al_equal(vt, "vec");
     const inb = xaBceInboundsP(vexpr, idx, ctx, mod);
     const saved = xaFnctxXfcslot(ctx);
     const r1 = xaCgExpr(vexpr, null, ctx, mod);
@@ -13735,7 +14280,7 @@ function xaCgInlineVecrefConst(vexpr, idx, intail, ctx, mod) {
       const lslow = head(lp1);
       const lp2 = xaCmodLabel(".Ld", tail(lp1));
       const ldone = head(lp2);
-      const m7 = xaCgVecrefTag5Chk(isvec, 0n, lslow, tail(lp2));
+      const m7 = xaCgVecrefTag5ChkEx(isvec, istag5, 0n, lslow, tail(lp2));
       return cons(
         ctx1,
         xaEmit(
