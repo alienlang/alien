@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k
+;; Positive tests for non-param, parameterized, nested, fn, raw-i64 struct, and module type aliases.
+
+(module mtypes
+  (export MScore MTable make-mrec mrec-v)
+  (type MScore i64)
+  (type (MTable v) (map str v))
+  (type Secret i64)
+  (struct MRec (v Secret)))
+
+(import mtypes :as mt)
+
+(type Score i64)
+(type Env (map str i64))
+(type (Table v) (map str v))
+(type (Predicate a) (fn (a) bool))
+(type (PairList a b) (list (pair a b)))
+(type (Swapped a b) (PairList b a))
+
+(struct Player (s Score))
+
+(def add-score ((p Player) (d Score)) -> (Score (> result 0))
+  (fx+ (player-s p) d))
+
+(def env-lookup ((e Env) (k str)) -> i64
+  (map-get-or e k 0))
+
+(def (tbl-size v) ((t (Table v))) -> i64
+  (map-len t))
+
+(def (check-pred a) ((p (Predicate a)) (x a)) -> bool
+  (p x))
+
+(def sum-swapped ((ps (Swapped str i64))) -> i64
+  (if (null ps) 0 (fx+ (car (car ps)) (sum-swapped (cdr ps)))))
+
+(def mod-table-len ((t (mt/MTable mt/MScore))) -> mt/MScore
+  (map-len t))
+
+(def main ()
+  (let* ((p (make-Player 30))
+         (r1 (add-score p 12))
+         ((e Env) (map "x" 7))
+         (r2 (env-lookup e "x"))
+         ((t (Table str)) (map "a" "hi" "b" "yo"))
+         (r3 (tbl-size t))
+         (r4 (check-pred (lambda (x) (fx> x 5)) 10))
+         (r5 (sum-swapped (list (cons 10 "a") (cons 20 "b"))))
+         (mr (mt/make-mrec 88))
+         (r6 (mt/mrec-v mr))
+         (r7 (mod-table-len (map "k" 1))))
+    (list r1 r2 r3 r4 r5 r6 r7)))
