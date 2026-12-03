@@ -40041,9 +40041,17 @@
     (and-rr 6 1)
     (add-rr 6 7)
     (mov-rr 12 6)
-    (mov-ri 13 1024)
+    (sub-ri 4 32)
+    (mov-ri 1 1024)
+    (mov-mr 4 0 1)
+    (mov-ri 1 262144)
+    (mov-mr 4 8 1)
+    (mov-ri 1 65536)
+    (mov-mr 4 16 1)
+    (mov-rr 13 4)
     (mov-ri 2 0)
     (call "rt_tcp_validate_val")
+    (add-ri 4 32)
     (cmp-ri 0 0)
     (jcc "e" "rt_tcl_bad_pkt")
     (cmp-rr 0 12)
@@ -40063,6 +40071,11 @@
     (label "rt_tcp_validate_val")
     (cmp-rr 7 6)
     (jcc "ae" "rt_tv_err")
+    (mov-rm 0 13 8)
+    (sub-ri 0 1)
+    (cmp-ri 0 0)
+    (jcc "l" "rt_tv_err")
+    (mov-mr 13 8 0)
     (movzx-rm8 0 7 0)
     (add-ri 7 1)
     (cmp-ri 0 0)
@@ -40158,9 +40171,11 @@
     (add-rr 0 8)
     (ret)
     (label "rt_tv_sym")
-    (cmp-ri 13 0)
+    (mov-rm 0 13 0)
+    (cmp-ri 0 0)
     (jcc "le" "rt_tv_err")
-    (sub-ri 13 1)
+    (sub-ri 0 1)
+    (mov-mr 13 0 0)
     (lea-rm 10 7 4)
     (cmp-rr 10 6)
     (jcc "a" "rt_tv_err")
@@ -40233,6 +40248,11 @@
     (movzx-rm8 0 7 0)
     (cmp-ri 0 5)
     (jcc "ne" "rt_tv_ptail")
+    (mov-rm 0 13 8)
+    (sub-ri 0 1)
+    (cmp-ri 0 0)
+    (jcc "l" "rt_tv_pop_err")
+    (mov-mr 13 8 0)
     (add-ri 7 1)
     (mov-rm 2 5 -16)
     (jmp "rt_tv_ploop")
@@ -40262,6 +40282,9 @@
     (sub-rr 1 10)
     (cmp-rr 8 1)
     (jcc "a" "rt_tv_err")
+    (mov-rm 1 13 8)
+    (cmp-rr 8 1)
+    (jcc "a" "rt_tv_err")
     (jmp "rt_tv_seq")
     (label "rt_tv_map")
     (lea-rm 10 7 4)
@@ -40274,7 +40297,15 @@
     (shr-ri 1 1)
     (cmp-rr 8 1)
     (jcc "a" "rt_tv_err")
+    (mov-rm 1 13 16)
+    (sub-rr 1 8)
+    (cmp-ri 1 0)
+    (jcc "l" "rt_tv_err")
+    (mov-mr 13 16 1)
     (shl-ri 8 1)
+    (mov-rm 1 13 8)
+    (cmp-rr 8 1)
+    (jcc "a" "rt_tv_err")
     (label "rt_tv_seq")
     (cmp-ri 2 256)
     (jcc "ae" "rt_tv_err")
@@ -44589,7 +44620,17 @@
     (mov-rx32 2 8 9)
     (cmp-ri 2 1)
     (jcc "l" "rt_iso_p_badrep_cl")
-    (cmp-ri 2 4194304)
+    (mov-rm 9 5 -64)
+    (sar-ri 9 3)
+    (cmp-ri 9 4096)
+    (jcc "ge" "rt_iso_p_rc_lo")
+    (mov-ri 9 4096)
+    (label "rt_iso_p_rc_lo")
+    (cmp-ri 9 4194304)
+    (jcc "be" "rt_iso_p_rc_ok")
+    (mov-ri 9 4194304)
+    (label "rt_iso_p_rc_ok")
+    (cmp-rr 2 9)
     (jcc "a" "rt_iso_p_badrep_cl")
     (mov-mr 5 -120 2)
     (mov-rm 7 5 -176)
@@ -44619,9 +44660,35 @@
     (add-ri 7 24)
     (mov-rm 6 5 -120)
     (add-rr 6 7)
+    (sub-ri 4 32)
+    (mov-ri 1 1024)
+    (mov-mr 4 0 1)
+    (mov-rm 1 5 -64)
+    (sar-ri 1 6)
+    (cmp-ri 1 512)
+    (jcc "ge" "rt_iso_p_nb_lo")
+    (mov-ri 1 512)
+    (label "rt_iso_p_nb_lo")
+    (cmp-ri 1 262144)
+    (jcc "be" "rt_iso_p_nb_ok")
+    (mov-ri 1 262144)
+    (label "rt_iso_p_nb_ok")
+    (mov-mr 4 8 1)
+    (mov-rm 1 5 -64)
+    (sar-ri 1 11)
+    (cmp-ri 1 64)
+    (jcc "ge" "rt_iso_p_mb_lo")
+    (mov-ri 1 64)
+    (label "rt_iso_p_mb_lo")
+    (cmp-ri 1 65536)
+    (jcc "be" "rt_iso_p_mb_ok")
+    (mov-ri 1 65536)
+    (label "rt_iso_p_mb_ok")
+    (mov-mr 4 16 1)
+    (mov-rr 13 4)
     (mov-ri 2 0)
-    (mov-ri 13 1024)
     (call "rt_tcp_validate_val")
+    (add-ri 4 32)
     (mov-rm 13 5 -184)
     (mov-rm 8 5 -112)
     (add-ri 8 24)
@@ -44986,9 +45053,17 @@
     (add-ri 7 24)
     (mov-rm 6 5 -112)
     (add-rr 6 7)
+    (sub-ri 4 32)
+    (mov-ri 1 65536)
+    (mov-mr 4 0 1)
+    (mov-ri 1 262144)
+    (mov-mr 4 8 1)
+    (mov-ri 1 65536)
+    (mov-mr 4 16 1)
+    (mov-rr 13 4)
     (mov-ri 2 0)
-    (mov-ri 13 65536)
     (call "rt_tcp_validate_val")
+    (add-ri 4 32)
     (mov-rm 13 5 -136)
     (mov-rm 8 5 -104)
     (add-ri 8 24)
@@ -45137,15 +45212,26 @@
     (call "rt_b_xa_jit_sandbox")
     (label "rt_sw_enc_reply")
     (mov-mr 5 -40 0)
+    (mov-rm 2 5 -64)
+    (sar-ri 2 3)
+    (cmp-ri 2 4096)
+    (jcc "ge" "rt_sw_rc_lo")
+    (mov-ri 2 4096)
+    (label "rt_sw_rc_lo")
+    (cmp-ri 2 4194304)
+    (jcc "be" "rt_sw_rc_ok")
+    (mov-ri 2 4194304)
+    (label "rt_sw_rc_ok")
+    (mov-mr 5 -112 2)
     (mov-rr 7 0)
     (mov-rm 6 5 -104)
-    (mov-ri 2 4194304)
     (call "rt_iso_encode_into")
     (cmp-ri 2 0)
     (jcc "e" "rt_sw_rep_big")
     (cmp-ri 0 0)
     (jcc "le" "rt_sw_rep_big")
-    (cmp-ri 0 4194304)
+    (mov-rm 8 5 -112)
+    (cmp-rr 0 8)
     (jcc "be" "rt_sw_send")
     (label "rt_sw_rep_big")
     (lea-rip 7 "rt_iso_msg_rep_big")
@@ -45153,7 +45239,7 @@
     (mov-mr 5 -40 0)
     (mov-rr 7 0)
     (mov-rm 6 5 -104)
-    (mov-ri 2 4194304)
+    (mov-ri 2 4096)
     (call "rt_iso_encode_into")
     (cmp-ri 2 0)
     (jcc "e" "rt_sw_fail_1")
@@ -47420,7 +47506,7 @@
     ((equal op "v.broadcast") '("l" "op" 1 2 0 0))
     ((equal op "v.cmpeq")     '("l" "op" 2 2 0 0))
     ((equal op "v.movemask")  '("l" "op" 1 2 0 0))
-    ((equal op "v.reduce")    '("l" "op" 1 2 0 0))
+    ((equal op "v.reduce")    '("l" "op" 1 3 0 0))
     (t nil)))
 
 ;; Operation metadata table for direct, unboxed, closure, and runtime call instructions.
@@ -48087,7 +48173,8 @@
       (equal op "l.sext")
       (equal op "l.trunc")
       (equal op "l.bitcast")
-      (equal op "v.broadcast")))
+      (equal op "v.broadcast")
+      (equal op "v.movemask")))
 
 ;; Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
 (def xa-air-parse-op-args (op raw-args)
@@ -48126,7 +48213,7 @@
               (or (symbolp a0) (stringp a0)
                   (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "sym"))))
          (xa-air-parse-sym0-and-rest a0 rest))
-        ((and (equal op "v.reduce") (equal n 2)
+        ((and (equal op "v.reduce") (or (equal n 2) (equal n 3))
               (or (symbolp a0) (stringp a0)
                   (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "sym"))))
          (xa-air-parse-sym0-and-rest a0 rest))
@@ -49408,6 +49495,18 @@
 (def xa-air-v-type-is-p (ty name)
   (and (not (null ty)) (equal (str ty) name)))
 
+(def xa-air-v-data-kind-val-p (kind)
+  (or (equal kind "string") (equal kind "bytes") (equal kind "symbol")
+      (equal kind "bigint") (equal kind "u8-vec") (equal kind "i32-vec")
+      (equal kind "i64-vec") (equal kind "pair") (equal kind "vec")
+      (equal kind "map")))
+
+(def xa-air-v-op-is-val-p (op valtbl data-map)
+  (if (eq (xa-air-v-op-tag op) 'imm-data)
+    (let ((kind (xa-sb-get-val (xa-air-v-op-arg1 op) data-map)))
+      (xa-air-v-data-kind-val-p kind))
+    (xa-air-v-type-is-p (xa-air-v-op-type op valtbl) "val")))
+
 ;; Tests whether a type is one of the unboxed raw integer types (i8, i16, i32, i64).
 (def xa-air-v-raw-int-type-p (ty)
   (let ((s
@@ -50491,7 +50590,7 @@
            (xa-air-v-val-immutable-p (xa-air-v-op-arg1 op) valtbl blocks))))
 
 ;; Performs per-opcode operand, destination, immutability, and call-signature type checks across AIR instructions.
-(def xa-air-v-check-inst-typing (inst valtbl blocks fn-map fn-name blk-name errs)
+(def xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
   (let* ((opstr (str (xa-air-inst-op inst)))
          (args (xa-air-inst-args inst))
          (dsts (xa-air-inst-dsts inst))
@@ -50549,14 +50648,19 @@
               (rem (if has-ty (cdr args) args))
               (bty (if (pairp rem) (xa-air-v-op-type (car rem) valtbl) nil))
               (oty (if (and (pairp rem) (pairp (cdr rem))) (xa-air-v-op-type (nth 1 rem) valtbl) nil))
-              (vty (if (and (pairp rem) (pairp (cdr (cdr rem)))) (xa-air-v-op-type (nth 2 rem) valtbl) nil))
+              (vop (if (and (pairp rem) (pairp (cdr (cdr rem)))) (nth 2 rem) nil))
+              (vty (xa-air-v-op-type vop valtbl))
               (e1 (if (fx= ndsts 0) errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " cannot have dsts"))))
               (e2 (if (and (not (null bty)) (or (xa-air-v-type-is-p bty "val") (xa-air-v-type-is-p bty "ptr")))
                     e1 (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " base must be val or ptr"))))
               (e3 (if (and (not (null oty)) (xa-air-v-type-is-p oty "i64"))
-                    e2 (xa-air-v-push-err e2 fn-name blk-name src (cat opstr " offset must be i64")))))
-         (if (and (not (null vty)) (or (null mty) (xa-air-type-eq-p vty mty)))
-           e3 (xa-air-v-push-err e3 fn-name blk-name src (cat opstr " stored value mismatches imm-type")))))
+                    e2 (xa-air-v-push-err e2 fn-name blk-name src (cat opstr " offset must be i64"))))
+              (e4 (if (and (not (null vty)) (or (null mty) (xa-air-type-eq-p vty mty)))
+                    e3 (xa-air-v-push-err e3 fn-name blk-name src (cat opstr " stored value mismatches imm-type")))))
+         (if (and (xa-air-v-type-is-p mty "val")
+                  (not (xa-air-v-op-is-val-p vop valtbl data-map)))
+           (xa-air-v-push-err e4 fn-name blk-name src (cat opstr " val store requires tagged val operand"))
+           e4)))
 
       ((equal opstr "l.storex")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -50570,9 +50674,13 @@
               (e2 (if (and (not (null bty)) (or (xa-air-v-type-is-p bty "val") (xa-air-v-type-is-p bty "ptr")))
                     e1 (xa-air-v-push-err e1 fn-name blk-name src "l.storex base must be val or ptr")))
               (e3 (if (and (not (null ity)) (xa-air-v-type-is-p ity "i64"))
-                    e2 (xa-air-v-push-err e2 fn-name blk-name src "l.storex index must be i64"))))
-         (if (and (not (null vty)) (or (null mty) (xa-air-type-eq-p vty mty)))
-           e3 (xa-air-v-push-err e3 fn-name blk-name src "l.storex stored value mismatches imm-type"))))
+                    e2 (xa-air-v-push-err e2 fn-name blk-name src "l.storex index must be i64")))
+              (e4 (if (and (not (null vty)) (or (null mty) (xa-air-type-eq-p vty mty)))
+                    e3 (xa-air-v-push-err e3 fn-name blk-name src "l.storex stored value mismatches imm-type"))))
+         (if (and (xa-air-v-type-is-p mty "val")
+                  (not (xa-air-v-op-is-val-p vop valtbl data-map)))
+           (xa-air-v-push-err e4 fn-name blk-name src "l.storex val store requires tagged val operand")
+           e4)))
 
       ((equal opstr "l.store.wb")
        (let* ((mops (xa-air-v-mem-operands args))
@@ -50582,7 +50690,6 @@
               (val-op (nth 3 mops))
               (bty (xa-air-v-op-type base-op valtbl))
               (oty (xa-air-v-op-type off-op valtbl))
-              (vty (xa-air-v-op-type val-op valtbl))
               (e1 (if (fx= ndsts 0) errs (xa-air-v-push-err errs fn-name blk-name src "l.store.wb cannot have dsts")))
               (e2 (if (or (null mty) (xa-air-v-type-is-p mty "val"))
                     e1 (xa-air-v-push-err e1 fn-name blk-name src "l.store.wb imm-type must be val")))
@@ -50590,8 +50697,8 @@
                     e2 (xa-air-v-push-err e2 fn-name blk-name src "l.store.wb base must be val or ptr")))
               (e4 (if (and (not (null oty)) (xa-air-v-type-is-p oty "i64"))
                     e3 (xa-air-v-push-err e3 fn-name blk-name src "l.store.wb offset must be i64")))
-              (e5 (if (and (not (null vty)) (xa-air-v-type-is-p vty "val"))
-                    e4 (xa-air-v-push-err e4 fn-name blk-name src "l.store.wb value must have type val"))))
+              (e5 (if (xa-air-v-op-is-val-p val-op valtbl data-map)
+                    e4 (xa-air-v-push-err e4 fn-name blk-name src "l.store.wb value must have tagged val type"))))
          (if (or (eq (xa-air-v-op-tag base-op) 'imm-data)
                  (and (eq (xa-air-v-op-tag base-op) 'var)
                       (xa-air-v-val-immutable-p (xa-air-v-op-arg1 base-op) valtbl blocks)))
@@ -50640,8 +50747,8 @@
                     e2 (xa-air-v-push-err e2 fn-name blk-name src (cat opstr " header must be i64")))))
          (if (equal opstr "l.alloc.fill")
            (let ((fty (if (and (pairp args) (pairp (cdr (cdr args)))) (xa-air-v-op-type (nth 2 args) valtbl) nil)))
-             (if (null fty)
-               (xa-air-v-push-err e3 fn-name blk-name src "l.alloc.fill fill operand must be a value")
+             (if (or (null fty) (xa-air-v-vec-type-p fty) (xa-air-v-type-is-p fty "ptr"))
+               (xa-air-v-push-err e3 fn-name blk-name src "l.alloc.fill fill operand must be a non-ptr scalar or val")
                e3))
            e3)))
 
@@ -50821,8 +50928,16 @@
          (xa-air-v-check-all-args-type vargs "val" valtbl fn-name blk-name src opstr e1)))
 
       ((equal opstr "h.const")
-       (if (and (fx= ndsts 1) (xa-air-v-type-is-p d0ty "val"))
-         errs (xa-air-v-push-err errs fn-name blk-name src "h.const must produce 1 val dst")))
+       (let* ((e1 (if (and (fx= ndsts 1) (xa-air-v-type-is-p d0ty "val"))
+                    errs (xa-air-v-push-err errs fn-name blk-name src "h.const must produce 1 val dst")))
+              (a0 (if (pairp args) (car args) nil)))
+         (if (and (null priv-p) (eq (xa-air-v-op-tag a0) 'imm-data))
+           (let ((dk (xa-sb-get-val (xa-air-v-op-arg1 a0) data-map)))
+             (if (or (xa-air-v-data-kind-val-p dk) (equal dk "f64"))
+               e1
+               (xa-air-v-push-err e1 fn-name blk-name src
+                 (cat "h.const cannot load non-val data kind " (str dk)))))
+           e1)))
 
       ((or (equal opstr "h.check") (equal opstr "h.add") (equal opstr "h.sub") (equal opstr "h.mul")
            (equal opstr "h.div") (equal opstr "h.mod")
@@ -50905,19 +51020,45 @@
            e1 (xa-air-v-push-err e1 fn-name blk-name src "v.broadcast arg must match vec element type"))))
 
       ((equal opstr "v.movemask")
-       (let* ((src-op (if (pairp args) (car args) nil))
+       (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
+              (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
+              (rem (if has-ty (cdr args) args))
+              (src-op (if (pairp rem) (car rem) nil))
               (sty (xa-air-v-op-type src-op valtbl))
+              (e0 (if (and (pairp rem) (null (cdr rem)))
+                    errs (xa-air-v-push-err errs fn-name blk-name src "v.movemask expects exactly 1 vector operand")))
               (e1 (if (and (fx= ndsts 1) (xa-air-v-type-is-p d0ty "i64"))
-                    errs (xa-air-v-push-err errs fn-name blk-name src "v.movemask must produce i64 dst"))))
+                    e0 (xa-air-v-push-err e0 fn-name blk-name src "v.movemask must produce i64 dst")))
+              (e2 (if (or (null mty) (null sty) (xa-air-type-eq-p sty mty))
+                    e1 (xa-air-v-push-err e1 fn-name blk-name src "v.movemask arg mismatches imm-type"))))
          (if (xa-air-v-vec-type-p sty)
-           e1 (xa-air-v-push-err e1 fn-name blk-name src "v.movemask arg must be vec"))))
+           e2 (xa-air-v-push-err e2 fn-name blk-name src "v.movemask arg must be vec"))))
 
       ((equal opstr "v.reduce")
-       (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
-              (src-op (if has-ty (if (pairp (cdr args)) (nth 1 args) nil) (car args)))
-              (sty (xa-air-v-op-type src-op valtbl)))
-         (if (and (fx= ndsts 1) (xa-air-v-vec-type-p sty) (xa-air-type-eq-p d0ty (nth 1 sty)))
-           errs (xa-air-v-push-err errs fn-name blk-name src "v.reduce dst must match vec element type"))))
+       (let* ((has-rop (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
+              (rop (if has-rop (string-downcase (xa-air-v-op-arg1 (car args))) "add"))
+              (rem0 (if has-rop (cdr args) args))
+              (has-ty (and (pairp rem0) (eq (xa-air-v-op-tag (car rem0)) 'imm-type)))
+              (mty (if has-ty (xa-air-v-op-arg1 (car rem0)) nil))
+              (rem (if has-ty (cdr rem0) rem0))
+              (src-op (if (pairp rem) (car rem) nil))
+              (sty (xa-air-v-op-type src-op valtbl))
+              (e0 (if (and (pairp rem) (null (cdr rem)))
+                    errs (xa-air-v-push-err errs fn-name blk-name src "v.reduce expects exactly 1 vector operand")))
+              (e1 (if (or (null mty) (null sty) (xa-air-type-eq-p sty mty))
+                    e0 (xa-air-v-push-err e0 fn-name blk-name src "v.reduce arg mismatches imm-type")))
+              (ety (if (xa-air-v-vec-type-p sty) (nth 1 sty) nil))
+              (rop-ok (cond
+                        ((or (equal rop "add") (equal rop "mul") (equal rop "min") (equal rop "max")) t)
+                        ((or (equal rop "and") (equal rop "or") (equal rop "xor"))
+                         (not (xa-air-v-float-type-p ety)))
+                        (t nil)))
+              (e2 (if (or (null ety) rop-ok)
+                    e1
+                    (xa-air-v-push-err e1 fn-name blk-name src
+                      (xa-cat4 "v.reduce invalid reduction op " rop " for element type " (str ety))))))
+         (if (and (fx= ndsts 1) (xa-air-v-vec-type-p sty) (xa-air-type-eq-p d0ty ety))
+           e2 (xa-air-v-push-err e2 fn-name blk-name src "v.reduce dst must match vec element type"))))
 
       ((equal opstr "l.clo.self")
        (if (and (fx= ndsts 1) (xa-air-v-type-is-p d0ty "val"))
@@ -51343,7 +51484,7 @@
           fn-name
           blk-name
           src)
-        (xa-air-v-check-inst-typing inst valtbl blocks fn-map fn-name blk-name)
+        (xa-air-v-check-inst-typing inst valtbl blocks data-map fn-map priv-p fn-name blk-name)
         (xa-air-v-check-insts-struct insts
           (fx+ i 1)
           n
@@ -52885,6 +53026,50 @@
       (= kind 152) (= kind 168) (= kind 176) (= kind 184) (= kind 200) (= kind 216)
       (= kind 232) (= kind 248)))
 
+(def xa-air-v-hdr-kind-has-val-p (kind)
+  (or (= kind 8) (= kind 24) (= kind 32) (= kind 40) (= kind 104)
+      (= kind 120) (= kind 152) (= kind 168) (= kind 176) (= kind 200) (= kind 232)))
+
+(def xa-air-v-hdr-kind-size-ok-p (kind sz)
+  (cond
+    ((= kind 8) (= sz 24))
+    ((or (= kind 40) (= kind 72) (= kind 216)) (= sz 16))
+    ((or (= kind 168) (= kind 176)) (= sz 24))
+    ((or (= kind 24) (= kind 200)) (= sz 32))
+    ((= kind 48) (>= sz 24))
+    ((= kind 32) (>= sz 40))
+    ((or (= kind 16) (= kind 56) (= kind 88) (= kind 104) (= kind 120)
+         (= kind 136) (= kind 152) (= kind 184) (= kind 232) (= kind 248))
+     (>= sz 16))
+    (t nil)))
+
+(def xa-air-v-hdr-kind-priv-alloc-p (kind)
+  (or (= kind 24) (= kind 32) (= kind 168) (= kind 176) (= kind 200) (= kind 232)))
+
+(def xa-air-v-hdr-kind-no-fill-p (kind)
+  (or (xa-air-v-hdr-kind-priv-alloc-p kind) (= kind 120) (= kind 152)))
+
+(def xa-air-v-hdr-range-hits-val-p (kind hsz off width)
+  (let ((end (+ off width)))
+    (cond
+      ((= kind 8) (and (< off 24) (> end 8)))
+      ((or (= kind 24) (= kind 40) (= kind 120) (= kind 152) (= kind 176) (= kind 200))
+       (and (< off 16) (> end 8)))
+      ((= kind 168) (and (< off 24) (> end 16)))
+      ((= kind 32) (and (< off hsz) (> end 32)))
+      ((or (= kind 104) (= kind 232)) (and (< off hsz) (> end 16)))
+      (t nil))))
+
+(def xa-air-v-write-base-op (opstr args)
+  (cond
+    ((or (equal opstr "l.memset") (equal opstr "l.memcpy"))
+     (if (pairp args) (car args) nil))
+    ((or (equal opstr "l.storex") (equal opstr "v.store")
+         (equal opstr "l.cas") (equal opstr "l.xadd") (equal opstr "l.xchg"))
+     (let ((rem (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (cdr args) args)))
+       (if (pairp rem) (car rem) nil)))
+    (t nil)))
+
 ;; Generates an 8-byte-stepped list of field byte offsets up to a size limit for init checking.
 (def xa-air-v-seq-offs (off lim acc)
   (if (fx>= off lim)
@@ -52901,6 +53086,8 @@
         ((= kind 8) (list 8 16))
         ((= kind 24) (list 8))
         ((= kind 40) (list 8))
+        ((= kind 120) (list 8))
+        ((= kind 152) (list 8))
         ((= kind 168) (list 16))
         ((= kind 176) (list 8))
         ((= kind 200) (list 8))
@@ -52944,9 +53131,12 @@
             (xa-cat3 "l.alloc result " (str k) msg-sfx)))))))
 
 ;; Validates constant l.alloc/l.alloc.fill size alignment, header kind validity, and header/size agreement.
-(def xa-air-v-check-alloc-imm-args (opstr args fn-name blk-name src errs)
+(def xa-air-v-check-alloc-imm-args (opstr args valtbl data-map priv-p fn-name blk-name src errs)
   (let* ((a0 (if (pairp args) (nth 0 args) nil))
          (a1 (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+         (a2 (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (nth 2 args) nil))
+         (is-fill (equal opstr "l.alloc.fill"))
+         (fill-val-p (and is-fill (xa-air-v-op-is-val-p a2 valtbl data-map)))
          (has-sz (eq (xa-air-v-op-tag a0) 'imm-i))
          (sz (if has-sz (xa-air-v-op-arg1 a0) nil))
          (e1 (if (and has-sz (or (< sz 8) (not (= (mod sz 8) 0))))
@@ -52956,7 +53146,11 @@
          (has-hdr (eq (xa-air-v-op-tag a1) 'imm-i))
          (hdr (if has-hdr (xa-air-v-op-arg1 a1) nil)))
     (cond
-      ((null has-hdr) e1)
+      ((null has-hdr)
+       (if (null priv-p)
+         (xa-air-v-push-err e1 fn-name blk-name src
+           (cat opstr " requires constant header in unprivileged mode"))
+         e1))
       ((or (< hdr 0) (not (= (mod hdr 8) 0)))
        (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " constant header must be >= 0 and multiple of 8")))
       (t
@@ -52965,14 +53159,99 @@
               (ea (if (xa-air-v-hdr-kind-valid-p kind)
                     e1
                     (xa-air-v-push-err e1 fn-name blk-name src
-                      (cat opstr (cat " unknown header kind " (str kind)))))))
-         (if (and has-sz (not (= hsz sz)))
-           (xa-air-v-push-err ea fn-name blk-name src
-             (xa-cat4 opstr " header size " (str hsz) (cat " does not match alloc size " (str sz))))
-           ea))))))
+                      (cat opstr (cat " unknown header kind " (str kind))))))
+              (ea2 (if (and (xa-air-v-hdr-kind-valid-p kind)
+                            (not (xa-air-v-hdr-kind-size-ok-p kind hsz)))
+                     (xa-air-v-push-err ea fn-name blk-name src
+                       (xa-cat4 opstr " header kind " (str kind) (cat " invalid size " (str hsz))))
+                     ea))
+              (eb (cond
+                    ((and has-sz (not (= hsz sz)))
+                     (xa-air-v-push-err ea2 fn-name blk-name src
+                       (xa-cat4 opstr " header size " (str hsz) (cat " does not match alloc size " (str sz)))))
+                    ((and (null has-sz) (null priv-p))
+                     (xa-air-v-push-err ea2 fn-name blk-name src
+                       (cat opstr " with constant header requires matching constant size")))
+                    (t ea2)))
+              (ec (cond
+                    ((and (null priv-p) (xa-air-v-hdr-kind-priv-alloc-p kind))
+                     (xa-air-v-push-err eb fn-name blk-name src
+                       (xa-cat4 opstr " on header kind " (str kind) " requires privileged module")))
+                    ((and (null priv-p) is-fill (xa-air-v-hdr-kind-no-fill-p kind))
+                     (xa-air-v-push-err eb fn-name blk-name src
+                       (cat "l.alloc.fill not allowed on mixed-layout header kind " (str kind))))
+                    (t eb))))
+         (cond
+           ((and is-fill (not fill-val-p)
+                 (or (xa-air-v-hdr-kind-has-val-p kind)
+                     (not (null (xa-air-v-req-init-offsets hdr)))))
+            (xa-air-v-push-err ec fn-name blk-name src
+              (cat "l.alloc.fill on GC-scanned header kind "
+                (cat (str kind) " requires tagged val fill operand"))))
+           ((and (null priv-p) is-fill fill-val-p
+                 (not (xa-air-v-hdr-kind-has-val-p kind)))
+            (xa-air-v-push-err ec fn-name blk-name src
+              (cat "l.alloc.fill with tagged val fill not allowed on raw header kind " (str kind))))
+           (t ec)))))))
 
-;; Tracks the l.alloc -> init stores -> l.tag lifecycle through a block, checking tag match and pre-safepoint tagging.
-(def xa-air-v-step-alloc-insts (insts i n rstk untagged valtbl fn-map priv-p ordered-vars emit-p fn-name blk-name errs)
+;; Validates writes to an untagged unprivileged allocation before `l.tag`, blocking header/OOB/raw-into-val stores.
+(def xa-air-v-check-untagged-store (opstr args st valtbl data-map priv-p fn-name blk-name src emit-p errs)
+  (let* ((mops (xa-air-v-mem-operands args))
+         (mty (nth 0 mops))
+         (off-op (nth 2 mops))
+         (val-op (nth 3 mops))
+         (vty (xa-air-v-op-type val-op valtbl))
+         (val-store-ok (and (or (equal opstr "l.store.wb") (null mty) (xa-air-v-type-is-p mty "val"))
+                            (xa-air-v-op-is-val-p val-op valtbl data-map)))
+         (hdr (car st))
+         (wmap (nth 1 st))
+         (pref (nth 2 st))
+         (has-hdr (and (numberp hdr) (>= hdr 0) (= (mod hdr 8) 0)))
+         (kind (if has-hdr (mod hdr 256) -1))
+         (hsz (if has-hdr (/ (- hdr kind) 256) 0))
+         (tb (if (not (null mty)) (xa-air-type-bytes mty) (if (not (null vty)) (xa-air-type-bytes vty) 8)))
+         (sw (if (> tb 0) tb 8)))
+    (cond
+      ((not (eq (xa-air-v-op-tag off-op) 'imm-i))
+       (let ((e1 (if (and emit-p (null priv-p))
+                   (xa-air-v-push-err errs fn-name blk-name src
+                     (cat opstr " to untagged l.alloc ptr requires constant offset"))
+                   errs)))
+         (cons st e1)))
+      (t
+       (let ((off (xa-air-v-op-arg1 off-op)))
+         (cond
+           ((and (null priv-p) has-hdr (or (< off 8) (> (+ off sw) hsz)))
+            (let ((e1 (if emit-p
+                        (xa-air-v-push-err errs fn-name blk-name src
+                          (xa-cat4 opstr " to untagged l.alloc ptr offset " (str off) " out of payload bounds"))
+                        errs)))
+              (cons st e1)))
+           ((and has-hdr (xa-air-v-hdr-range-hits-val-p kind hsz off sw))
+            (if (and val-store-ok (= sw 8) (= (mod off 8) 0))
+              (cons (list hdr (xa-sb-put off t wmap) pref) errs)
+              (let ((e1 (if (and emit-p (null priv-p))
+                          (xa-air-v-push-err errs fn-name blk-name src
+                            (xa-cat4 opstr " non-val or unaligned write to GC-scanned offset " (str off) " of untagged l.alloc ptr"))
+                          errs)))
+                (cons (list hdr (xa-air-v-set-del off wmap) pref) e1))))
+           ((and (null priv-p) has-hdr (= kind 104) (< off 16))
+            (if (and (= off 8) (= sw 8) (xa-air-v-type-is-p vty "i64")
+                     (eq (xa-air-v-op-tag val-op) 'imm-i)
+                     (>= (xa-air-v-op-arg1 val-op) 0)
+                     (<= (xa-air-v-op-arg1 val-op) (/ (- hsz 16) 8)))
+              (cons (list hdr (xa-sb-put 'vec-len-ok t wmap) pref) errs)
+              (let ((e1 (if emit-p
+                          (xa-air-v-push-err errs fn-name blk-name src
+                            (cat opstr " to untagged vec length at offset 8 must be constant i64 in 0..(sz-16)/8"))
+                          errs)))
+                (cons (list hdr (xa-air-v-set-del 'vec-len-ok wmap) pref) e1))))
+           (val-store-ok
+            (cons (list hdr (xa-sb-put off t wmap) pref) errs))
+           (t
+            (cons st errs))))))))
+
+(def xa-air-v-step-alloc-insts (insts i n rstk untagged valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name errs)
   (if (fx>= i n)
     (list rstk untagged errs)
     (let* ((inst (xa-air-v-inst-at insts i))
@@ -52985,40 +53264,33 @@
            (sp-p (xa-air-v-is-safepoint-p inst fn-map priv-p)))
       (cond
         ((or (equal opstr "l.alloc") (equal opstr "l.alloc.fill"))
-         (let* ((e0 (if emit-p (xa-air-v-check-alloc-imm-args opstr args fn-name blk-name src errs) errs))
+         (let* ((e0 (if emit-p (xa-air-v-check-alloc-imm-args opstr args valtbl data-map priv-p fn-name blk-name src errs) errs))
                 (e1 (if (and emit-p (fx> (map-len untagged) 0))
                       (xa-air-v-emit-untagged-errs ordered-vars untagged " not tagged with l.tag before safepoint"
                         fn-name blk-name src e0)
                       e0))
                 (u1 (if sp-p (map) untagged))
-                (hdr (if (and (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+                (hdr (if (and (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
                        (xa-air-v-op-arg1 (nth 1 args))
                        nil))
-                (prefilled (equal opstr "l.alloc.fill"))
+                (prefilled (and (equal opstr "l.alloc.fill")
+                                (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
+                                (xa-air-v-op-is-val-p (nth 2 args) valtbl data-map)))
                 (u2 (if (pairp dsts)
                       (xa-sb-put (xa-air-v-dst-name (car dsts)) (list hdr (map) prefilled) u1)
                       u1)))
-           (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u2 valtbl fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))
+           (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u2 valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))
 
-        ((or (equal opstr "l.store") (equal opstr "l.store.wb"))
+        ((or (equal opstr "l.store") (equal opstr "l.store.rel") (equal opstr "l.store.sc") (equal opstr "l.store.wb"))
          (let* ((mops (xa-air-v-mem-operands args))
-                (mty (nth 0 mops))
                 (base-op (nth 1 mops))
-                (off-op (nth 2 mops))
-                (val-op (nth 3 mops))
-                (vty (xa-air-v-op-type val-op valtbl))
-                (val-store-ok (and (or (equal opstr "l.store.wb") (xa-air-v-type-is-p mty "val"))
-                                   (xa-air-v-type-is-p vty "val")))
-                (u1 (if (and val-store-ok
-                             (eq (xa-air-v-op-tag base-op) 'var)
-                             (eq (xa-air-v-op-tag off-op) 'imm-i))
-                      (let* ((bnm (xa-air-v-op-arg1 base-op))
-                             (st (xa-sb-get-val bnm untagged)))
-                        (if (null st)
-                          untagged
-                          (xa-sb-put bnm (list (car st) (xa-sb-put (xa-air-v-op-arg1 off-op) t (nth 1 st)) (nth 2 st)) untagged)))
-                      untagged)))
-           (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u1 valtbl fn-map priv-p ordered-vars emit-p fn-name blk-name errs)))
+                (bnm (if (eq (xa-air-v-op-tag base-op) 'var) (xa-air-v-op-arg1 base-op) nil))
+                (st (if (null bnm) nil (xa-sb-get-val bnm untagged))))
+           (if (null st)
+             (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk untagged valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name errs)
+             (let* ((sr (xa-air-v-check-untagged-store opstr args st valtbl data-map priv-p fn-name blk-name src emit-p errs))
+                    (u1 (xa-sb-put bnm (car sr) untagged)))
+               (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u1 valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name (cdr sr))))))
 
         ((equal opstr "l.tag")
          (let* ((p-op (if (pairp args) (car args) nil))
@@ -53038,13 +53310,26 @@
                                             (xa-cat5 "l.tag tag " (str got-tg) " does not match header kind "
                                               (str kind) (cat " (expected " (cat (str exp-tg) ")"))))))
                                       errs))
+                             (e-vlen (if (and (null priv-p) (numberp hdr) (>= hdr 0) (= (mod hdr 8) 0)
+                                              (= (mod hdr 256) 104)
+                                              (not (xa-sb-has-p 'vec-len-ok (nth 1 st))))
+                                       (xa-air-v-push-err e-tag fn-name blk-name src
+                                         (cat "vec allocation " (cat (str pname) " missing valid i64 length store at offset 8 before l.tag")))
+                                       e-tag))
                              (req (if (nth 2 st) nil (xa-air-v-req-init-offsets hdr))))
-                        (xa-air-v-check-req-offs req (nth 1 st) (nth 2 st) pname fn-name blk-name src e-tag))))
+                        (xa-air-v-check-req-offs req (nth 1 st) (nth 2 st) pname fn-name blk-name src e-vlen))))
                 (u1 (if (null pname) untagged (xa-air-v-set-del pname untagged))))
-           (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u1 valtbl fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))
+           (xa-air-v-step-alloc-insts insts (fx+ i 1) n rstk u1 valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))
 
         (t
-         (let* ((is-ce (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
+         (let* ((wbase (if (and emit-p (null priv-p)) (xa-air-v-write-base-op opstr args) nil))
+                (e0 (if (and (not (null wbase))
+                             (eq (xa-air-v-op-tag wbase) 'var)
+                             (xa-sb-has-p (xa-air-v-op-arg1 wbase) untagged))
+                      (xa-air-v-push-err errs fn-name blk-name src
+                        (xa-cat3 "Illegal " opstr " on untagged l.alloc ptr before l.tag"))
+                      errs))
+                (is-ce (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
                 (in-catch (not (null (xa-air-v-stack-catch-frame rstk))))
                 (is-catch-call (and in-catch (xa-air-v-any-call-op-p opstr)))
                 (e1 (if (and emit-p (or sp-p is-ce is-catch-call) (fx> (map-len untagged) 0))
@@ -53052,8 +53337,8 @@
                         (if (or is-ce is-catch-call)
                           " not tagged with l.tag before catch handler edge"
                           " not tagged with l.tag before safepoint")
-                        fn-name blk-name src errs)
-                      errs))
+                        fn-name blk-name src e0)
+                      e0))
                 (nr (cond
                       (is-ce (cons (list 'catch nil 0 0) rstk))
                       ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
@@ -53064,7 +53349,7 @@
                        (if (and (pairp rstk) (eq (car rstk) 'arena)) (cdr rstk) rstk))
                       (t rstk)))
                 (u1 (if sp-p (map) (xa-air-v-set-del-dsts dsts untagged))))
-           (xa-air-v-step-alloc-insts insts (fx+ i 1) n nr u1 valtbl fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))))))
+           (xa-air-v-step-alloc-insts insts (fx+ i 1) n nr u1 valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name e1)))))))
 
 ;; Intersects two initialized-offset maps so only offsets written on all incoming paths stay proven.
 (def xa-air-v-alloc-merge-wmap-loop (offs w1 w2 acc)
@@ -53169,7 +53454,7 @@
         (xa-sb-put tb new-u uin-m) (car wp) (cdr wp) ordered-vars))))
 
 ;; Forward fixpoint dataflow tracking untagged l.alloc pointers and initialized offsets across blocks.
-(def xa-air-v-alloc-df-loop (wl in-wl blocks blkidx rstack-m uin-m valtbl fn-map priv-p ordered-vars)
+(def xa-air-v-alloc-df-loop (wl in-wl blocks blkidx rstack-m uin-m valtbl data-map fn-map priv-p ordered-vars)
   (if (null wl)
     uin-m
     (let* ((b (car wl))
@@ -53180,12 +53465,12 @@
            (blk (xa-air-v-blk-at blocks b))
            (insts (xa-air-blk-insts blk))
            (ui (let ((h (xa-sb-get b uin-m))) (if (null h) (map) (cdr h))))
-           (sres (xa-air-v-step-alloc-insts insts 0 (xa-air-v-ninsts insts) rstk ui valtbl fn-map priv-p ordered-vars nil nil nil nil))
+           (sres (xa-air-v-step-alloc-insts insts 0 (xa-air-v-ninsts insts) rstk ui valtbl data-map fn-map priv-p ordered-vars nil nil nil nil))
            (uout (nth 1 sres))
            (term (xa-air-blk-term blk))
            (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
            (r1 (xa-air-v-alloc-prop-edges tedges uout blocks uin-m rem-wl rem-iwl ordered-vars)))
-      (xa-air-v-alloc-df-loop (nth 1 r1) (nth 2 r1) blocks blkidx rstack-m (car r1) valtbl fn-map priv-p ordered-vars))))
+      (xa-air-v-alloc-df-loop (nth 1 r1) (nth 2 r1) blocks blkidx rstack-m (car r1) valtbl data-map fn-map priv-p ordered-vars))))
 
 ;; Identifies function-exiting terminators (ret, trap, h.catch-ret, tailcalls) where untagged allocs are forbidden.
 (def xa-air-v-alloc-exit-term-p (top)
@@ -53195,7 +53480,7 @@
       (xa-air-v-tailcall-op-p top)))
 
 ;; Emits final allocation-initialization and untagged-pointer diagnostics across all blocks.
-(def xa-air-v-alloc-emit-blks (blocks b nb rpo-num rstack-m uin-m valtbl fn-map priv-p ordered-vars fn-name errs)
+(def xa-air-v-alloc-emit-blks (blocks b nb rpo-num rstack-m uin-m valtbl data-map fn-map priv-p ordered-vars fn-name errs)
   (if (fx>= b nb)
     errs
     (let* ((blk (xa-air-v-blk-at blocks b))
@@ -53206,18 +53491,18 @@
            (ui (if (not (xa-sb-has-p b rpo-num))
                  (map)
                  (let ((h (xa-sb-get b uin-m))) (if (null h) (map) (cdr h)))))
-           (sres (xa-air-v-step-alloc-insts insts 0 (xa-air-v-ninsts insts) rstk ui valtbl fn-map priv-p ordered-vars t fn-name bname errs))
+           (sres (xa-air-v-step-alloc-insts insts 0 (xa-air-v-ninsts insts) rstk ui valtbl data-map fn-map priv-p ordered-vars t fn-name bname errs))
            (uout (nth 1 sres))
            (e1 (nth 2 sres))
            (term (xa-air-blk-term blk)))
       (if (and (not (null term))
                (xa-air-v-alloc-exit-term-p (str (xa-air-term-op term)))
                (fx> (map-len uout) 0))
-        (xa-air-v-alloc-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m uin-m valtbl fn-map priv-p ordered-vars fn-name
+        (xa-air-v-alloc-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m uin-m valtbl data-map fn-map priv-p ordered-vars fn-name
           (xa-air-v-emit-untagged-errs ordered-vars uout
             (cat " not tagged with l.tag before " (str (xa-air-term-op term)))
             fn-name bname (xa-air-term-src term) e1))
-        (xa-air-v-alloc-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m uin-m valtbl fn-map priv-p ordered-vars fn-name e1)))))
+        (xa-air-v-alloc-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m uin-m valtbl data-map fn-map priv-p ordered-vars fn-name e1)))))
 
 ;; Seeds the entry block's Rule P1 live-pointer set with any ptr-typed function or entry-block parameters.
 (def xa-air-v-seed-ptr-params (params valtbl acc)
@@ -53233,7 +53518,7 @@
       (xa-air-v-seed-ptr-params (cdr params) valtbl nacc))))
 
 ;; Runs Rule P1 safepoint checking and/or l.alloc -> init -> l.tag verification as gated by flags.
-(def xa-air-v-check-p1-and-alloc-ext (fn rpo-num rstack-m fn-map priv-p ordered-vars do-p1 do-alloc errs)
+(def xa-air-v-check-p1-and-alloc-ext (fn rpo-num rstack-m data-map fn-map priv-p ordered-vars do-p1 do-alloc errs)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
          (blkidx (xa-air-fn-blkidx fn))
@@ -53251,12 +53536,12 @@
     (if (null do-alloc)
       e1
       (let ((uin-m (xa-air-v-alloc-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
-                     (xa-sb-put 0 (map) (map)) valtbl fn-map priv-p ordered-vars)))
-        (xa-air-v-alloc-emit-blks blocks 0 nb rpo-num rstack-m uin-m valtbl fn-map priv-p ordered-vars fn-name e1)))))
+                     (xa-sb-put 0 (map) (map)) valtbl data-map fn-map priv-p ordered-vars)))
+        (xa-air-v-alloc-emit-blks blocks 0 nb rpo-num rstack-m uin-m valtbl data-map fn-map priv-p ordered-vars fn-name e1)))))
 
 ;; Runs both Rule P1 and allocation-lifecycle verification unconditionally on a function.
 (def xa-air-v-check-p1-and-alloc (fn rpo-num rstack-m fn-map priv-p ordered-vars errs)
-  (xa-air-v-check-p1-and-alloc-ext fn rpo-num rstack-m fn-map priv-p ordered-vars t t errs))
+  (xa-air-v-check-p1-and-alloc-ext fn rpo-num rstack-m (map) fn-map priv-p ordered-vars t t errs))
 
 ;;; ============================================================================
 ;;; Section 8: Consume-on-Reuse (Unique Required, Same-Inst, Refine Chain, Catch)
@@ -53773,7 +54058,7 @@
              (e9 (if do-young-wb
                    (xa-air-v-check-young-and-wb fn rpo rpo-num succs-m in-edges-m hptrs fn-map priv-p ordered-vars e8)
                    e8))
-             (e10 (xa-air-v-check-p1-and-alloc-ext fn rpo-num rstack-m fn-map priv-p ordered-vars do-p1 do-young-wb e9))
+             (e10 (xa-air-v-check-p1-and-alloc-ext fn rpo-num rstack-m data-map fn-map priv-p ordered-vars do-p1 do-young-wb e9))
              (e11 (if (not (fx= (fxand feat-mask 8) 0))
                     (xa-air-v-check-consume-uses fn rpo-num rstack-m ordered-vars uses-m e10)
                     e10))
@@ -53786,7 +54071,7 @@
   (xa-air-v-verify-fn-opts fn mod-attrs fn-map (map) t))
 
 ;; Builds the module's static data label map while checking for duplicate labels, valid kinds, and valid payloads.
-(def xa-air-v-build-data-map (data-list data-map errs)
+(def xa-air-v-build-data-map-opts (data-list data-map priv-p errs)
   (if (null data-list)
     (cons data-map errs)
     (let* ((d (car data-list))
@@ -53802,8 +54087,14 @@
                  (xa-air-v-push-err e1 "<module>" nil nil (xa-cat4 "Invalid data kind " kind " on " lbl))))
            (e3 (if (or (null has-pl) (xa-air-v-data-payload-ok-p kind payload))
                  e2
-                 (xa-air-v-push-err e2 "<module>" nil nil (xa-cat4 "Invalid " kind " data payload on " lbl)))))
-      (xa-air-v-build-data-map (cdr data-list) (xa-sb-put lbl kind data-map) e3))))
+                 (xa-air-v-push-err e2 "<module>" nil nil (xa-cat4 "Invalid " kind " data payload on " lbl))))
+           (e4 (if (and (null priv-p) (equal kind "raw"))
+                 (xa-air-v-push-err e3 "<module>" nil nil (cat "Raw data section requires privileged module on " lbl))
+                 e3)))
+      (xa-air-v-build-data-map-opts (cdr data-list) (xa-sb-put lbl kind data-map) priv-p e4))))
+
+(def xa-air-v-build-data-map (data-list data-map errs)
+  (xa-air-v-build-data-map-opts data-list data-map t errs))
 
 ;; Builds the module's function lookup table while rejecting duplicate function names.
 (def xa-air-v-build-fn-map (funcs fn-map errs)
@@ -53882,7 +54173,8 @@
          (ep (if (and (null allow-priv-p) (xa-air-v-has-attr-p mod-attrs "privileged"))
                (list (cat "[AIR verify] " (cat (str (xa-air-mod-name mod)) ": Module declares privileged attr without allow-privileged-p")))
                nil))
-         (dm-res (xa-air-v-build-data-map data-list (map) ep))
+         (mod-priv-p (and allow-priv-p (xa-air-v-has-attr-p mod-attrs "privileged")))
+         (dm-res (xa-air-v-build-data-map-opts data-list (map) mod-priv-p ep))
          (data-map (car dm-res))
          (e0 (cdr dm-res))
          (fm-res (xa-air-v-build-fn-map funcs (map) e0))
@@ -53943,6 +54235,21 @@
                      errs
                      (cons (cat tag ": expected reject, got pass") errs))))))
       (xa-air-m4a-check-reject-all (cdr cases) priv-opt e1))))
+
+(def xa-air-m4a-check-pass-all (cases priv-opt errs)
+  (if (null cases)
+    errs
+    (let* ((c (car cases))
+           (tag (car c))
+           (src (nth 1 c))
+           (pr (xa-air-parse-str src))
+           (e1 (if (null (car pr))
+                 (cons (xa-cat3 tag ": parse failed: " (str (cdr pr))) errs)
+                 (let ((vr (xa-air-verify-mod-opts (cdr pr) priv-opt)))
+                   (if (car vr)
+                     errs
+                     (cons (xa-cat3 tag ": expected pass, got " (str (nth 1 vr))) errs))))))
+      (xa-air-m4a-check-pass-all (cdr cases) priv-opt e1))))
 
 ;; Self-test helper asserting that every malformed AIR test case is rejected by the parser.
 (def xa-air-m4a-check-parse-reject (cases errs)
@@ -54234,8 +54541,295 @@
          (ast-bad-data (xa-air-verify-mod (xa-air-mk-mod "m_bad_data" (list (list "b" "bytes" 123)) nil nil)))
          (e3c (if (null (car ast-bad-data)) e3b (cons "ast-bad-data unexpectedly verified" e3b)))
          (bad-entry (xa-air-parse-str "(air-module m (func f () -> () (attrs (entry)) (block entry () (ret))))"))
-         (e4 (if (null (car bad-entry)) e3c (cons "empty (entry) unexpectedly parsed" e3c))))
-    (if (null e4) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e4)))))
+         (e4 (if (null (car bad-entry)) e3c (cons "empty (entry) unexpectedly parsed" e3c)))
+         (r1-neg-unpriv
+           (list
+             (list "r1-3a-fill-raw-pair"
+               "(air-module t_af
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (i 1)))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "r1-3a-fill-raw-vec"
+               "(air-module t_af_vec
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 65536) (i 16777320) (i 1)))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "r1-3b-dyn-sz-const-hdr"
+               "(air-module t_af2
+                  (func f ((n i64)) -> (val)
+                    (attrs (effects write alloc move hp))
+                    (block entry ((n i64))
+                      (= (p ptr) (l.alloc n (i 6152)))
+                      (l.store.wb (type val) p (i 8) nil)
+                      (l.store.wb (type val) p (i 16) nil)
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "r1-3b-fill-dyn-sz-const-hdr"
+               "(air-module t_af2b
+                  (func f ((n i64)) -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ((n i64))
+                      (= (p ptr) (l.alloc.fill n (i 6152) nil))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "r1-3c-dyn-hdr-unpriv"
+               "(air-module t_af3
+                  (func f ((h i64)) -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ((h i64))
+                      (= (p ptr) (l.alloc (i 24) h))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "r1-7-vmovemask-bad-imm-type"
+               "(air-module t_mm_bad
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (m i64) (v.movemask (type (vec i32 4)) v))
+                      (ret m))))")
+             (list "r1-7-vreduce-bad-imm-type"
+               "(air-module t_red_bad
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r i64) (v.reduce (sym min) (type (vec i32 4)) v))
+                      (ret r))))")
+             (list "rev-c1-fill-raw-data"
+               "(air-module e1
+                  (data bad raw 956347510529)
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data bad)))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "rev-c1-fill-f64-data"
+               "(air-module e1f
+                  (data badf f64 1.5000000000000002)
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data badf)))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "rev-c1-store-f64-data"
+               "(air-module e1s
+                  (data badf f64 1.5000000000000002)
+                  (func f () -> (val)
+                    (attrs (effects write alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc (i 24) (i 6152)))
+                      (l.store (type val) p (i 8) (data badf))
+                      (l.store (type val) p (i 16) nil)
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "rev-c2-small-pair"
+               "(air-module e3
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 8) (i 2056) nil))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "rev-c2-small-cell"
+               "(air-module e3c
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 8) (i 2088) nil))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-c3-vec-fill-no-len"
+               "(air-module e4
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (big val) (h.const (i 10000)))
+                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) big))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-c3-vec-fill-oob-len"
+               "(air-module e4b
+                  (func f () -> (val)
+                    (attrs (effects write alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))
+                      (l.store (type i64) p (i 8) (i 3))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-c3-empty-vec-no-len"
+               "(air-module e4c
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc (i 16) (i 4200)))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-c3-clo-fill"
+               "(air-module e5b
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (z val) (h.const (i 0)))
+                      (= (p ptr) (l.alloc.fill (i 40) (i 10272) z))
+                      (= (clo val) (l.tag p (i 4)))
+                      (ret clo))))")
+             (list "rev-c3-rawstruct-fill"
+               "(air-module e5r
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6264) nil))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-c4-raw-store-untagged-pair"
+               "(air-module e8
+                  (func f () -> (val)
+                    (attrs (effects write alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))
+                      (l.store (type i64) p (i 8) (i 956347510529))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "rev-c4-hdr-store-untagged"
+               "(air-module e8h
+                  (func f () -> (val)
+                    (attrs (effects write alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))
+                      (l.store (type i64) p (i 0) (i 0))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "rev-h1-fill-ptr"
+               "(air-module e6
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))
+                      (= (vp val) (l.tag p (i 1)))
+                      (= (xp ptr) (l.addr vp))
+                      (= (q ptr) (l.alloc.fill (i 32) (i 8328) xp))
+                      (= (vq val) (l.tag q (i 5)))
+                      (ret vq))))")
+             (list "rev-h2-vreduce-bogus-op"
+               "(air-module h2a
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r i64) (v.reduce (sym bogus) v))
+                      (ret r))))")
+             (list "rev-h2-vreduce-two-vecs"
+               "(air-module h2b
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v1 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (v2 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r i64) (v.reduce v1 v2))
+                      (ret r))))")
+             (list "rev-h2-vreduce-float-and"
+               "(air-module h2c
+                  (func f ((p ptr)) -> (f64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (vf (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))
+                      (= (r f64) (v.reduce (sym and) vf))
+                      (ret r))))")
+             (list "rev-h3-vmovemask-extra-arg"
+               "(air-module h3a
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (m i64) (v.movemask v (i 999)))
+                      (ret m))))")
+             (list "rev-h3-vreduce-extra-arg"
+               "(air-module h3b
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r i64) (v.reduce (sym min) v (i 999)))
+                      (ret r))))")
+             (list "rev-h3-vreduce-type-extra-arg"
+               "(air-module h3c
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r i64) (v.reduce (type (vec i64 2)) v (i 999)))
+                      (ret r))))")))
+         (e5 (xa-air-m4a-check-reject-all r1-neg-unpriv nil e4))
+         (r1-pos-unpriv
+           (list
+             (list "r1-3-pos-fill-val-pair"
+               "(air-module t_af_ok1
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))
+                      (= (v val) (l.tag p (i 1)))
+                      (ret v))))")
+             (list "r1-3-pos-fill-raw-i64vec"
+               "(air-module t_af_ok2
+                  (func f () -> (val)
+                    (attrs (effects alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 32) (i 8328) (i 0)))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-c3-pos-vec-fill-with-len"
+               "(air-module t_af_vec_ok
+                  (func f () -> (val)
+                    (attrs (effects write alloc move hp))
+                    (block entry ()
+                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))
+                      (l.store (type i64) p (i 8) (i 2))
+                      (= (v val) (l.tag p (i 5)))
+                      (ret v))))")
+             (list "rev-h2-pos-vreduce-upper-min"
+               "(air-module t_red_upper
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r i64) (v.reduce \"MIN\" v))
+                      (ret r))))")
+             (list "r1-7-pos-vreduce-sym"
+               "(air-module t_red
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (r1 i64) (v.reduce (sym min) v))
+                      (= (r2 i64) (v.reduce (sym add) (type (vec i64 2)) v))
+                      (= (r3 i64) (v.reduce (type (vec i64 2)) v))
+                      (= (r4 i64) (v.reduce v))
+                      (= (s1 i64) (l.add r1 r2))
+                      (= (s2 i64) (l.add r3 r4))
+                      (= (s3 i64) (l.add s1 s2))
+                      (ret s3))))")
+             (list "r1-7-pos-vmovemask-type"
+               "(air-module t_mm
+                  (func f ((p ptr)) -> (i64)
+                    (attrs (effects read))
+                    (block entry ((p ptr))
+                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))
+                      (= (m1 i64) (v.movemask (type (vec i64 2)) v))
+                      (= (m2 i64) (v.movemask v))
+                      (= (s i64) (l.add m1 m2))
+                      (ret s))))")))
+         (e6 (xa-air-m4a-check-pass-all r1-pos-unpriv nil e5)))
+    (if (null e6) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e6)))))
 
 ;;; xa_air_lower.aln -- AST -> AIR-H lowering (Stage-0 pure ALIEN Lisp)
 ;;; Pure vanilla Stage-0 ALIEN dialect: def, let, let*, cond, if, ->>
@@ -80790,8 +81384,9 @@
                               (sys-void close p1_rd)
                               (sys-void munmap ipc_buf 4198400)
                               (tailcall "rt_w2s_iso_reap_err" pid))))
-                        (let ((rep_len i64 (zext i64 (load i32 (i64->ptr (+ ipc_buf 20)) 0))))
-                          (if (or (< rep_len 1) (u> rep_len 4194304))
+                        (let ((rep_len i64 (zext i64 (load i32 (i64->ptr (+ ipc_buf 20)) 0)))
+                              (rep_cap i64 (if (< mb 4096) 4096 (if (> mb 4194304) 4194304 mb))))
+                          (if (or (< rep_len 1) (u> rep_len rep_cap))
                             (progn
                               (sys-void close p1_rd)
                               (sys-void kill pid 9)
@@ -80812,6 +81407,21 @@
                                 (tailcall "rt_w2s_iso_reap_err" pid))))
                           (sys-void kill pid 9)
                           (call-void "rt_w2s_iso_wait_reap" pid)
+                          ;; Pre-validate reply wire packet with bounded sym/node/map budgets (R3-4 M1 parity)
+                          (let* ((bgt ptr (alloca 24))
+                                 (nb0 i64 (shr mb 3))
+                                 (nb1 i64 (if (< nb0 512) 512 (if (> nb0 262144) 262144 nb0)))
+                                 (mb0 i64 (shr mb 8))
+                                 (mb1 i64 (if (< mb0 64) 64 (if (> mb0 65536) 65536 mb0)))
+                                 (rbuf i64 (+ ipc_buf 24))
+                                 (rend i64 (+ rbuf rep_len)))
+                            (store i64 bgt 0 1024)
+                            (store i64 bgt 8 nb1)
+                            (store i64 bgt 16 mb1)
+                            (if (!= (call "rt_w2p_validate_wire" rbuf rend 0 (ptr->i64 bgt)) rend)
+                              (progn
+                                (sys-void munmap ipc_buf 4198400)
+                                (tailcall "rt_w2s_iso_mk_err" (data "rt_d_w2s_iso_inv_rep")))))
                           (let* ((tc i64 (tc-load base))
                                  (ok_i i64 (ptr->i64 (alloca 8))))
                             (store i64 (i64->ptr (+ tc 88)) 0 ipc_buf)
@@ -80906,6 +81516,7 @@
                        (fn_name val (load val rp 24))
                        (fn_args val (load val rp 32))
                        (mem_v val (load val rp 40))
+                       (mem_v_orig val mem_v)
                        (steps_v val (load val rp 48))
                        (rep val (nil))
                        (parse_err i64 0))
@@ -80974,11 +81585,14 @@
                       (storex val sba 4 8 0 mem_v)
                       (storex val sba 5 8 0 steps_v)
                       (set! rep (call "rt_w2s_sb_common" 6 sba 0))))
-                  (let ((rep_len i64 (call "rt_w2s_iso_encode_into" rep (+ ipc_buf 24) 4194304)))
-                    (if (or (<= rep_len 0) (u> rep_len 4194304))
+                  (let* ((mw_o i64 (val->i64 mem_v_orig))
+                         (mb_o i64 (if (== (and mw_o 7) 0) (sar mw_o 3) 4194304))
+                         (rep_cap i64 (if (< mb_o 4096) 4096 (if (> mb_o 4194304) 4194304 mb_o)))
+                         (rep_len i64 (call "rt_w2s_iso_encode_into" rep (+ ipc_buf 24) rep_cap)))
+                    (if (or (<= rep_len 0) (u> rep_len rep_cap))
                       (let ((er val (call "rt_w2s_iso_mk_err" (data "rt_d_w2s_iso_rep_big"))))
-                        (set! rep_len (call "rt_w2s_iso_encode_into" er (+ ipc_buf 24) 4194304))
-                        (if (or (<= rep_len 0) (u> rep_len 4194304))
+                        (set! rep_len (call "rt_w2s_iso_encode_into" er (+ ipc_buf 24) 4096))
+                        (if (or (<= rep_len 0) (u> rep_len 4096))
                           (sys-void exit_group 1))))
                     (store i32 (i64->ptr (+ ipc_buf 20)) 0 (trunc i32 rep_len))
                     (call-void "rt_w2s_iso_write_all_chk" 1 (+ ipc_buf 20) (+ rep_len 4))
@@ -98401,7 +99015,7 @@
                     (xa-be-x64-emit (list 3 5 tmp1 11))))
              (st2a (if fill-p
                      (->> st1
-                       (xa-be-x64-load-op-gpr op-fill 11 loc-map vmap fr nil data-map)
+                       (xa-be-x64-load-op-gpr op-fill 11 loc-map vmap fr val-fill-p data-map)
                        (xa-be-x64-emit (list 3 5 fill-slot 11)))
                      st1))
              (st2 (->> st2a
@@ -98470,7 +99084,9 @@
                         (xa-be-x64-emit (list 11 8 8))
                         (xa-be-x64-emit (list 7 lloop))
                         (xa-be-x64-emit (list 0 lfend)))))
-            (if (not val-fill-p)
+            (if (or (not val-fill-p)
+                    (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                         (not (xa-air-v-hdr-kind-has-val-p (mod (xa-air-v-op-arg1 op-hdr) 256)))))
               (xa-be-x64-store-gpr dst-xloc 0 st7)
               ;; When fill is a heap val and obj is old-gen (rt_alloc_large) or in an active arena, record WB slots
               (let* ((lwb-r (xa-be-x64-new-lbl ".Lalwb_" st7))
@@ -98481,6 +99097,10 @@
                      (lwbdn (car lwbdn-r))
                      (lskip-r (xa-be-x64-new-lbl ".Lalwbsk_" (cdr lwbdn-r)))
                      (lskip (car lskip-r))
+                     (wb-start (if (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                                        (= (mod (xa-air-v-op-arg1 op-hdr) 256) 104))
+                                 16
+                                 8))
                      (st8 (->> (cdr lskip-r)
                             (xa-be-x64-emit (list 1 11 2))
                             (xa-be-x64-emit (list 31 11 7))
@@ -98499,7 +99119,7 @@
                             (xa-be-x64-emit (list 7 lskip))
                             (xa-be-x64-emit (list 0 lwb))
                             (xa-be-x64-emit (list 3 5 tmp1 0))
-                            (xa-be-x64-emit (list 14 8 0 8))
+                            (xa-be-x64-emit (list 14 8 0 wb-start))
                             (xa-be-x64-emit (list 3 5 tmp2 8))
                             (xa-be-x64-emit (list 3 5 tmp3 9))
                             (xa-be-x64-emit (list 0 lwbn))
@@ -103503,7 +104123,7 @@
                   (= (c2 i32) (l.trunc (i 2)))
                   (= ((old32 i32) (ok b1)) (l.cas (type i32) p (i 0) c1 c2) (ord sc))
                   (= (cnil val) (h.const nil))
-                  (= (dynp ptr) (l.alloc.fill n (i 6152) cnil))
+                  (= (dynp ptr) (l.alloc.fill (i 24) (i 6152) cnil))
                   (= (dynt val) (l.tag dynp (i 1)))
                   (= (va (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))
                   (= (vb (vec f64 2)) (v.load (type (vec f64 2)) dynp (i 0)))
@@ -109225,7 +109845,7 @@
                     (xa-be-a64-emit-store-off 'x 16 29 tmp1 17)))
              (st2a (if fill-p
                      (->> st1
-                       (xa-be-a64-load-op-gpr op-fill 16 loc-map vmap fr nil data-map)
+                       (xa-be-a64-load-op-gpr op-fill 16 loc-map vmap fr val-fill-p data-map)
                        (xa-be-a64-emit-store-off 'x 16 29 fill-slot 17))
                      st1))
              (st2 (->> st2a
@@ -109291,7 +109911,9 @@
                         (xa-be-a64-emit (list 'add-i 3 3 8))
                         (xa-be-a64-emit (list 'b lloop))
                         (xa-be-a64-emit (list 'lbl lfend)))))
-            (if (not val-fill-p)
+            (if (or (not val-fill-p)
+                    (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                         (not (xa-air-v-hdr-kind-has-val-p (mod (xa-air-v-op-arg1 op-hdr) 256)))))
               (xa-be-a64-store-gpr dst-xloc 0 st7)
               (let* ((lwb-r (xa-be-a64-new-lbl ".Lalwb_" st7))
                      (lwb (car lwb-r))
@@ -109301,6 +109923,10 @@
                      (lwbdn (car lwbdn-r))
                      (lskip-r (xa-be-a64-new-lbl ".Lalwbsk_" (cdr lwbdn-r)))
                      (lskip (car lskip-r))
+                     (wb-start (if (and (eq (xa-air-v-op-tag op-hdr) 'imm-i)
+                                        (= (mod (xa-air-v-op-arg1 op-hdr) 256) 104))
+                                 16
+                                 8))
                      (st8 (->> (cdr lskip-r)
                             (xa-be-a64-emit (list 'tst-bm 2 0 2))
                             (xa-be-a64-emit (list 'bcond "eq" lskip))
@@ -109317,7 +109943,7 @@
                             (xa-be-a64-emit (list 'b lskip))
                             (xa-be-a64-emit (list 'lbl lwb))
                             (xa-be-a64-emit-store-off 'x 0 29 tmp1 17)
-                            (xa-be-a64-emit (list 'add-i 3 0 8))
+                            (xa-be-a64-emit (list 'add-i 3 0 wb-start))
                             (xa-be-a64-emit-store-off 'x 3 29 tmp2 17)
                             (xa-be-a64-emit-store-off 'x 4 29 tmp3 17)
                             (xa-be-a64-emit (list 'lbl lwbn))
@@ -116622,7 +117248,7 @@
         (= (c2 i32) (l.trunc (i 2)))
         (= ((old32 i32) (ok b1)) (l.cas (type i32) p (i 0) c1 c2) (ord sc))
         (= (cnil val) (h.const nil))
-        (= (dynp ptr) (l.alloc.fill n (i 6152) cnil))
+        (= (dynp ptr) (l.alloc.fill (i 24) (i 6152) cnil))
         (= (dynt val) (l.tag dynp (i 1)))
         (= (va (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))
         (= (vb (vec f64 2)) (v.load (type (vec f64 2)) dynp (i 0)))
