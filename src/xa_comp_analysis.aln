@@ -9488,7 +9488,7 @@
       (let* ((arity (if hasret (xa-air-l-ret-count-from-type rawret) nil))
              (updated (xa-sb-put fname arity declared)))
         (xa-cmod-set-cflags mod
-          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf) nil updated))))))
+          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf) nil updated (xa-nth-safe 6 cf)))))))
 
 ;; Scans a `defun`/`defun-local`: enforces sandbox redef bans, parses types/caps/contracts, wraps runtime
 ;; checks, and registers it.
@@ -13858,11 +13858,12 @@
              (funs (xa-cmod-xcmfuns mod))
              (synced (xa-typ-sync-fix-loop names funs ft0 fixp0))
              (ft0s (car synced))
-             (ft1 (xa-typ-infer-round names funs ft0s st0))
-             (ft2 (if (eq ft1 ft0s) ft1 (xa-typ-infer-round names funs ft1 st0)))
-             (ftc (xa-xif-merge-extft ft2 st0))
+             (notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
+             (ft1 (if notc ft0s (xa-typ-infer-round names funs ft0s st0)))
+             (ft2 (if (or notc (eq ft1 ft0s)) ft1 (xa-typ-infer-round names funs ft1 st0)))
+             (ftc (if notc ft2 (xa-xif-merge-extft ft2 st0)))
              (ok
-               (if hasexp
+               (if (and hasexp (null notc))
                  (if (xa-typ-chk-defuns names funs ftc st0)
                    (let* ((tops (xa-cmod-xcmtops mod))
                           (oktop (if (null tops)
@@ -13879,7 +13880,7 @@
                  (mod1 (xa-cmod-with-v mod (put v 17 (cdr synced))))
                  (mod2 (xa-cmod-set-typtbl mod1 (list ft2 st0)))
                  (mod3 (xa-strip-let-ann-mod mod2)))
-            (xa-o2-attach-f64abi mod3))
+            (if notc mod3 (xa-o2-attach-f64abi mod3)))
           mod)))))
 
 ;;; Extern (sibling-module) function types recorded by the linker interface live
@@ -21444,7 +21445,8 @@
 (def xa-o2-transform-mod (mod0)
   (let* ((tt0 (xa-cmod-typtbl mod0))
          (st0 (if (null tt0) nil (car (cdr tt0))))
-         (_gchk (if (and (not (null st0)) (xa-sb-has-p " ?has_gen" st0) (null (xa-sb-has-p " ?o2_transformed" st0)))
+         (notc (not (null (xa-nth-safe 6 (xa-cmod-cflags mod0)))))
+         (_gchk (if (and (null notc) (not (null st0)) (xa-sb-has-p " ?has_gen" st0) (null (xa-sb-has-p " ?o2_transformed" st0)))
                   (xa-infer-types-mod (xa-infer-fixparams mod0))
                   nil))
          (mod (xa-strip-let-ann-mod mod0))
