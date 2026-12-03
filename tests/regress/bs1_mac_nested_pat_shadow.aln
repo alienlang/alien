@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A match pattern variable bound INSIDE a compound pattern (ADT field, cons, list, vec, or-pattern, nested
+;; constructor) shadows a same-named top-level macro in its guard and arm body, exactly like a top-level pattern
+;; variable or a let binder; the sandboxed expander used to skip every nested binder and expand the macro instead.
+(defmacro twice (x) `(+ ,x ,x))
+(data (Option a) (None) (Some (val a)))
+
+;; Scales by 100 so a wrongly expanded `twice` (which only doubles) is visible in the result.
+(def hundred (x) (* x 100))
+
+;; Exercises each nested binder shape, a :when guard, the unchanged top-level binder, and the unshadowed macro.
+(def main ()
+  (list (match (Some hundred) ((Some twice) (twice 3)) (_ 0))
+        (match (list hundred) ((cons twice _) (twice 3)) (_ 0))
+        (match (vec 1 hundred) ((vec _ twice) (twice 3)) (_ 0))
+        (match (list 1 hundred) ((list _ twice) (twice 3)) (_ 0))
+        (match (Some (list hundred)) ((Some (cons twice nil)) (twice 3)) (_ 0))
+        (match (vec hundred) ((or (cons twice nil) (vec twice)) (twice 3)) (_ 0))
+        (match (Some hundred) ((Some twice) :when (> (twice 1) 50) (twice 3)) (_ 0))
+        (match hundred (twice (twice 3)))
+        (twice 3)))

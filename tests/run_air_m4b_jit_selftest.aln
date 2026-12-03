@@ -228,11 +228,15 @@
              (list "air-m4b xa-jit-sandbox-isolated" (list m "--call" "m4b-run-sandbox-iso") 'eq "(#(ok 25) #(ok 89) t t t t t t t)")
              (list "air-m4b defmacro via AIR JIT" (list m "--call" "m4b-run-defmacro") 'eq "(42 nil)")
              (list "air-m4b far-JIT rt_tail_guard/chk preserves r11" (list m "--call" "m4b-run-far-tail-guard") 'eq "(t 42 42 #(ok 42) #(ok 42))")
+             (list "air-m4b JIT lifetime & unwind safety (R3-01)" (list m "--call" "m4b-run-jit-lifetime") 'eq
+                   "(#(ok 1) t 3 t t t 7 49 81 42 t t 100 12 ((2 4 6 8) #(11 12 13 14) 2485) t 42)")
              (list "air-m4b xa-jit-call (GC64K)" (append (cons m g) (list "--call" "m4b-run-jit-call")) 'eq (exp-jit-call))
              (list "air-m4b xa-jit-sandbox (GC64K)" (append (cons m g) (list "--call" "m4b-run-sandbox")) 'eq "(#(ok (81 99 big)) t t t t t t t t t t t t t t t t #(ok 42))")
              (list "air-m4b xa-jit-sandbox-stats (GC64K)" (append (cons m g) (list "--call" "m4b-run-sandbox-stats")) 'eq "(t ok 144 t t t t err t t t err t t)")
              (list "air-m4b xa-jit-sandbox-isolated (GC64K)" (append (cons m g) (list "--call" "m4b-run-sandbox-iso")) 'eq "(#(ok 25) #(ok 89) t t t t t t t)")
-             (list "air-m4b defmacro via AIR JIT (GC64K)" (append (cons m g) (list "--call" "m4b-run-defmacro")) 'eq "(42 nil)"))
+             (list "air-m4b defmacro via AIR JIT (GC64K)" (append (cons m g) (list "--call" "m4b-run-defmacro")) 'eq "(42 nil)")
+             (list "air-m4b JIT lifetime & unwind safety (GC64K)" (append (cons m g) (list "--call" "m4b-run-jit-lifetime")) 'eq
+                   "(#(ok 1) t 3 t t t 7 49 81 42 t t 100 12 ((2 4 6 8) #(11 12 13 14) 2485) t 42)"))
            (fx+ pass 2)))))))
 
 ;; Builds the 40-stage if/else diamond chain used as the hostile sandbox compile-time gate.
@@ -339,6 +343,52 @@
         (list "legacy -O2 JIT bytes-skip-ws sandbox fuel" (append (list a "--compiler" (ctx-comp ctx) "-O2") args) 'eq want)
         (list "AIR JIT bytes-skip-ws sandbox fuel matches legacy exactly" (append (list a "--compiler" (ctx-m4b ctx) "--backend" "air-m4b") args) 'eq want))
       pass)))
+
+;; Runs a single argv check n consecutive times to catch intermittent exit-time munmap races (R3-01).
+(def- repeat-check (label argv kind expected n) !exec
+  (if (fx<= n 0)
+    (cons t nil)
+    (let ((res (run-argv argv nil)))
+      (if (check-res-p kind res expected)
+        (repeat-check label argv kind expected (fx- n 1))
+        (cons nil (cat "FAIL: " label " (remaining=" (str n) ", " (fmt-res res) ")\n  expected " (str kind) ": " (str expected)))))))
+
+;; Section 2f: R3-01 live stress checks across both air-m4b and legacy JIT compilers for unforced futures inside
+;; xa-jit-call, spawn inside xa-jit-call, unforced top-level --jit-aln futures, and unjoined top-level --jit-aln actors.
+(def- sec-2f-jit-lifetime (ctx pass) (!io !fs-ro !fs !exec !try)
+  (let* ((m (ctx-m4b ctx))
+         (c (ctx-comp ctx))
+         (v1 (write-src ctx "r301_v1.aln"
+               "(def main () (!jit !io !try)\n  (print (xa-try (lambda () (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def f () (let ((fu (future (spin 120000000 0)))) 1))) \"f\" nil))))\n  (xa-jit-call '((def g (x) (* x 2))) \"g\" (list 21)))\n"))
+         (v2 (write-src ctx "r301_v2.aln"
+               "(def main () (!jit !io !try !actors)\n  (print (xa-try (lambda () (xa-jit-call '((def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1)))) (def act () !actors (spin 120000000 0)) (def f () !actors (let ((p (spawn act nil))) 1))) \"f\" nil))))\n  (xa-jit-call '((def g (x) (* x 2))) \"g\" (list 21)))\n"))
+         (v3-top (write-src ctx "r301_v3_top.aln"
+                   "(def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1))))\n(def main () !io (let ((fu (future (spin 120000000 0)))) (print 1)))\n(main)\n"))
+         (v3-call (write-src ctx "r301_v3_call.aln"
+                    "(def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1))))\n(def main () !io (let ((fu (future (spin 120000000 0)))) 1))\n"))
+         (v4-act (write-src ctx "r301_v4_act.aln"
+                   "(def spin (n acc) (if (<= n 0) acc (spin (- n 1) (+ acc 1))))\n(def act () !actors (spin 120000000 0))\n(def main () !actors (spawn act nil) (spin 500000 0) 42)\n"))
+         (cases
+           (list
+             (list "R3-01 air-m4b V1 unforced future in xa-jit-call (5x)" (list m "--jit-aln" v1 "--call" "main") 'eq "#(ok 1)\n42")
+             (list "R3-01 legacy V1 unforced future in xa-jit-call (5x)" (list c "--jit-aln" v1 "--call" "main") 'eq "#(ok 1)\n42")
+             (list "R3-01 air-m4b V2 spawn in xa-jit-call (5x)" (list m "--jit-aln" v2 "--call" "main") 'eq "#(err \"spawn is not allowed inside xa-jit-call\")\n42")
+             (list "R3-01 legacy V2 spawn in xa-jit-call (5x)" (list c "--jit-aln" v2 "--call" "main") 'eq "#(err \"spawn is not allowed inside xa-jit-call\")\n42")
+             (list "R3-01 air-m4b V3 top-level unforced future --jit-aln (5x)" (list m "--jit-aln" v3-top) 'eq "1")
+             (list "R3-01 legacy V3 top-level unforced future --jit-aln (5x)" (list c "--jit-aln" v3-call "--call" "main") 'eq "1")
+             (list "R3-01 air-m4b P8 top-level unjoined spawn --jit-aln (5x)" (list m "--jit-aln" v4-act "--call" "main") 'eq "42")
+             (list "R3-01 legacy P8 top-level unjoined spawn --jit-aln (5x)" (list c "--jit-aln" v4-act "--call" "main") 'eq "42"))))
+    (sec-2f-loop cases pass)))
+
+;; Runs each repeated R3-01 check case in order, incrementing pass per case.
+(def- sec-2f-loop (cases pass) !exec
+  (if (null cases)
+    (cons t pass)
+    (let* ((cs (car cases))
+           (r (repeat-check (nth 0 cs) (nth 1 cs) (nth 2 cs) (nth 3 cs) 5)))
+      (if (car r)
+        (sec-2f-loop (cdr cases) (fx+ pass 1))
+        r))))
 
 ;; ============================================================================
 ;; Section 3: CLI --backend air-m4b --jit-aln Wiring & Fail-Closed Checks
@@ -732,6 +782,7 @@
          (st (if (car st) (sec-2c-toplevel-parity ctx (cdr st)) st))
          (st (if (car st) (sec-2d-closure-names ctx (cdr st)) st))
          (st (if (car st) (sec-2e-skip-ws-fuel ctx (cdr st)) st))
+         (st (if (car st) (sec-2f-jit-lifetime ctx (cdr st)) st))
          (st (if (car st) (sec-3-cli ctx (cdr st)) st))
          (st (if (car st) (sec-4-note-spoof ctx (cdr st)) st))
          (st (if (car st) (sec-5-a64 ctx (cdr st)) st))

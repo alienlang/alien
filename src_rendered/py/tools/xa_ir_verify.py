@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 399 fns, 0 structs | 57 effectful]
+# [Alien pure view (python) | 400 fns, 0 structs | 57 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -7529,6 +7529,7 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                             )
                         )
                     )
+                    mv_call = (is_user_call if al_truthy(is_user_call) else al_equal(tgt, "rt_b_funcall"))
                     ret_vk = (
                         2
                         if (al_truthy(is_f64abi_tgt) or al_truthy(is_alloc_call) or al_truthy(xav_rt_i64_unbox_p(tgt)))
@@ -7550,10 +7551,7 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                     naux = xav_amir_pack_aux(0, ((aux1 >> 16) & 49160), 0)
                     nnfx0 = (nfx & ((gset ^ 65535) & 65535))
                     nnfx = xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt))
-                    nfl_call = (
-                        lambda fc:
-                            (xav_flag_set(fc, 16384) if al_truthy(is_user_call) else fc)
-                    )(xav_flag_clr(f4, 31232))
+                    nfl_call = (lambda fc: (xav_flag_set(fc, 16384) if al_truthy(mv_call) else fc))(xav_flag_clr(f4, 31232))
                     return (True, xav_amir_mk_st(rsp, nslots, nfl_call, nam, nb1, vk1, (
                         xav_amir_uninit_below_window(al_wrap((rsp + 8)), -8, nslots, rslots, True)
                         if (al_truthy(is_gc_call) and al_truthy(framed) and al_truthy(xav_flag_p(f4, 1024)))
@@ -8705,13 +8703,18 @@ def xav_run_air_neg_loop(tests: XaiNegCaseList, cnt: int, verbose):
     xav_print_lines(logs)
     return (ok, ncnt, err)
 
-# Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
+# Source fixture shared by the runtime regression corpus and the AIR verifier suites.
+def xav_air_funcall_mv_path() -> str:
+    return "tests/regress/sol1_r5_funcall_mv.aln"
+
+# Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 def xav_air_self_test_targets() -> XaiStrPairList:
     return [
         cons("hello_pure", "examples/hello_pure.aln"),
         cons("multicore_actors", "examples/multicore_actors.aln"),
         cons("verif_targets", "bench/verify/verif_targets.aln"),
-        cons("mini_alien", "bench/mini_alien.aln")
+        cons("mini_alien", "bench/mini_alien.aln"),
+        cons("funcall_mv", xav_air_funcall_mv_path())
     ]
 
 # Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
@@ -8955,11 +8958,11 @@ def xav_air_o2_self_test_targets() -> XaiStrPairList:
     return [
         cons("hello_pure", "examples/hello_pure.aln"),
         cons("multicore_actors", "examples/multicore_actors.aln"),
-        cons("verif_targets", "bench/verify/verif_targets.aln")
+        cons("verif_targets", "bench/verify/verif_targets.aln"),
+        cons("funcall_mv", xav_air_funcall_mv_path())
     ]
 
-# Collect the 4x2 positive AIR results (xav-collect-air-pos) plus the `-O2` AIR target results ("air:<tag>:o2"),
-# totaling verified AIR and MIR counts.
+# Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
 # !caps: !io
 def xav_collect_air_o2(targets: XaiStrPairList, rmap, tot_af: int, tot_mf: int, tot_mi: int, verbose):
     ok_p, af, mf, mi, err_p = xav_collect_air_pos(xav_air_self_test_targets(), rmap, tot_af, tot_mf, tot_mi, verbose)
@@ -9053,6 +9056,9 @@ def xav_run_air_suite_jobs(comp: str, td: str, verbose, jobs: int):
         [sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", None],
         [sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", True],
         [sym("air-o2"), "air:reg_n22:o2", n22_lp, "reg_n22_air_o2"],
+        [sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
+        [sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", True],
+        [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         [sym("neg-air"), "neg:air"]
     ]
     rmap = xav_st_run_pool(air_jobs, comp, td, rt_tbls, verbose, jobs)
@@ -9073,7 +9079,7 @@ def xav_run_air_suite_jobs(comp: str, td: str, verbose, jobs: int):
                 if (al_at(rn, 0) is None):
                     return (None, str(al_at(rn, 4)))
                 else:
-                    return (True, ("air_targets=4x2+3xO2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(al_at(rn, 1)) + "/" + str(al_at(rn, 2))))
+                    return (True, ("air_targets=5x2+4xO2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(al_at(rn, 1)) + "/" + str(al_at(rn, 2))))
 
 # Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
 # --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
@@ -9147,14 +9153,12 @@ def xav_run_gcd_units_rt_loop(cases, comp: str, cnt: int, verbose, logs_rev):
                 else logs_rev
             ))
 
-# Run the complete AIR+MIR verifier self-test suite (4x2 positive targets, 3 `-O2` targets with running GC slot counts,
-# plus all fault-injection negative tests) and return a summary string.
+# Run the complete AIR+MIR verifier self-test suite, including optimized and fault-injection cases.
 # !caps: (!io !fs !exec !actors !try)
 def xav_run_air_suite(comp: str, td: str, verbose):
     return xav_run_air_suite_jobs(comp, td, verbose, 8)
 
-# Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
-# AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
+# Run the legacy, AIR/MIR, GC slot count, and encoder suites plus their regressions in parallel LPT order.
 # !caps: (!io !fs !exec !actors !try)
 def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     rt_tbls = xav_make_rt_tables()
@@ -9206,6 +9210,9 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", None],
         [sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", True],
         [sym("air-o2"), "air:reg_n22:o2", n22_lp, "reg_n22_air_o2"],
+        [sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
+        [sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", True],
+        [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         [sym("gcd"), "gcd"],
         [sym("neg-leg"), "neg:leg"],
         [sym("neg-air"), "neg:air"]
@@ -9265,7 +9272,7 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                                         if (al_at(renc, 0) is None):
                                             return (None, ("encoder cross-check failed: " + al_at(renc, 1)))
                                         else:
-                                            return xav_st_gcd_summary(rmap.get("gcd"), ("targets=4x2 fns=" + str(tot_fns) + " insts=" + str(tot_insts) + " neg_rejected=" + str(al_at(rn_leg, 1)) + "/" + str(al_at(rn_leg, 2))), ("air_targets=4x2+3xO2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " " + al_at(renc, 1)))
+                                            return xav_st_gcd_summary(rmap.get("gcd"), ("targets=4x2 fns=" + str(tot_fns) + " insts=" + str(tot_insts) + " neg_rejected=" + str(al_at(rn_leg, 1)) + "/" + str(al_at(rn_leg, 2))), ("air_targets=5x2+4xO2 air_fns=" + str(af) + " air_mir_fns=" + str(mf) + " air_mir_insts=" + str(mi) + " air_faults=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " " + al_at(renc, 1)))
 
 # Print CLI usage and option descriptions for alien-ir-verify.
 # !caps: !io
@@ -9280,7 +9287,7 @@ def xav_print_help():
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check")
+    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (5x2+4xO2 + 71 neg) & encoder cross-check")
     print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --verbose, -v       Print per-target verification details")

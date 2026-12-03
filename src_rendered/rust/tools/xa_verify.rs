@@ -863,7 +863,13 @@ pub fn xan_impure_op_p(sym_2: Val) -> Val {
     if (!symbolp(sym_2)) {
         None
     } else {
-        let s = string_downcase(sym_2.to_string());
+        let raw = string_downcase(sym_2.to_string());
+        let s = if ((raw.len() > 7) &&
+                ((&raw[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_b_")) {
+            (&raw[7..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            raw
+        };
         if (s == "defvar") {
             true
         } else {

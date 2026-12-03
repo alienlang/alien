@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 631 fns, 0 structs | 165 effectful]
+// [Alien pure view (go) | 633 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 package alien
 
@@ -3784,7 +3784,17 @@ func xalPackImportsLoop(keys XalStrList, selfMods XalStrSet, acc XalStrList) str
 }
 
 // Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
-// 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+// 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+// Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
+func xalSigScannerVer() string {
+	return "xsg8-scan-v2"
+}
+
+// Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
+func xalSigEntryHash(srcHash16 string) string {
+	return xalHash16Multi([]any{xalSigScannerVer(), srcHash16})
+}
+
 // Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
 func xalScanSummary(src string, sz any, mt any, hash16 string) []any {
 	// with-arena
@@ -3805,7 +3815,7 @@ func xalScanSummary(src string, sz any, mt any, hash16 string) []any {
 	cbin := xalPackExtCandsLoop(refKeys, defuns, ldefuns, modRaw, alAt(sig, 10), nil)
 	pbin := xalPackPrunedRefsLoop(refKeys, defuns, ldefuns, modRaw, alAt(sig, 10), nil)
 	ibin := xalPackImportsLoop(xalSortStrList(mapKeys(imports)), selfMods, nil)
-	return []any{sz, mt, hash16, hasStd, tbin, cbin, ibin, dbin, ubin, cbinCaps, pbin}
+	return []any{sz, mt, xalSigEntryHash(hash16), hasStd, tbin, cbin, ibin, dbin, ubin, cbinCaps, pbin}
 }
 
 // Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
@@ -7593,9 +7603,9 @@ func xalManifestKeyLoop(fstats XalVecList, acc XalStrList) string {
 	}
 }
 
-// Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash.
+// Compute the XPL2 manifest-level cache key over the scanner version, compiler key, and every source path and content hash.
 func xalManifestKey(compKey string, fstats XalVecList) string {
-	return xalManifestKeyLoop(fstats, []any{"xpl2", compKey})
+	return xalManifestKeyLoop(fstats, []any{"xpl2", xalSigScannerVer(), compKey})
 }
 
 // Binary Plan Cache (_plan_v2.bin, magic "XPL2")
@@ -7793,11 +7803,12 @@ func xalPrepSources(origPaths XalStrList, fstats XalVecList, sigCache XalVecMap,
 		sz := alAt(fs, 2)
 		mt := alAt(fs, 3)
 		h16 := alAt(fs, 4)
+		sigH16 := xalSigEntryHash(h16)
 		ent := alGet(sigCache, origP)
 		if (alTruthy(ent) &&
 			alEqual(alAt(ent, 0), sz) &&
 			alEqual(alAt(ent, 1), mt) &&
-			alEqual(alAt(ent, 2), h16)) {
+			alEqual(alAt(ent, 2), sigH16)) {
 			return xalPrepSources(alTail(origPaths), alTail(fstats), sigCache, alCons(h16, hashesRev), alCons(sz, sizesRev), alPut(hitsMap, idx, ent), missesRev)
 		} else {
 			return xalPrepSources(alTail(origPaths), alTail(fstats), sigCache, alCons(h16, hashesRev), alCons(sz, sizesRev), hitsMap, alCons([]any{idx, readP, sz, mt, h16, origP}, missesRev))
@@ -12864,13 +12875,36 @@ func xalStHexOkP(h string) bool {
 	return ((alLen(h) == 64) && alEqual(h, stringDowncase(h)))
 }
 
-// Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames.
+// Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, scanner-version sig invalidation, and bumped cache filenames.
 func xalStCacheChecks1() any {
-	fa := []any{[]any{0, "m/a.aln", 1, 0, xalHash16("(def f () 1)")}}
-	fb := []any{[]any{0, "m/a.aln", 1, 0, xalHash16("(def f () 2)")}}
+	srcA := "(def f () 1)"
+	ha := xalHash16(srcA)
+	fa := []any{[]any{0, "m/a.aln", 12, 7, ha}}
+	fb := []any{[]any{0, "m/a.aln", 12, 7, xalHash16("(def f () 2)")}}
 	k1 := xalManifestKey("ck", fa)
 	k2 := xalManifestKey("ck", fb)
 	k3 := xalManifestKey("ck2", fa)
+	eh := xalSigEntryHash(ha)
+	sumCur := xalScanSummary(srcA, 12, 7, ha)
+	sumStale := []any{
+		12,
+		7,
+		ha,
+		alAt(sumCur, 3),
+		alAt(sumCur, 4),
+		alAt(sumCur, 5),
+		alAt(sumCur, 6),
+		alAt(sumCur, 7),
+		alAt(sumCur, 8),
+		alAt(sumCur, 9),
+		alAt(sumCur, 10),
+	}
+	bStale := xalEncSigEntries([]any{"m/a.aln"}, alPut(map[any]any{}, "m/a.aln", sumStale), []any{bytesU32(1), "XSG8"})
+	mStale := xalDecSigEntries(bStale, 8, alLen(bStale), 1, map[any]any{})
+	bCur := xalEncSigEntries([]any{"m/a.aln"}, alPut(map[any]any{}, "m/a.aln", sumCur), []any{bytesU32(1), "XSG8"})
+	mCur := xalDecSigEntries(bCur, 8, alLen(bCur), 1, map[any]any{})
+	pStale := xalPrepSources([]any{"m/a.aln"}, fa, mStale, nil, nil, map[any]any{}, nil)
+	pCur := xalPrepSources([]any{"m/a.aln"}, fa, mCur, nil, nil, map[any]any{}, nil)
 	if (!(alEqual(xalHash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))) {
 		return "cache self-test: xal-hash16 is not SHA-256"
 	} else if (!alTruthy(xalStHexOkP(k1))) {
@@ -12883,6 +12917,12 @@ func xalStCacheChecks1() any {
 		return "cache self-test: source hash ignores a one-byte change"
 	} else if alEqual(xalHash16Multi([]any{"ab", "c"}), xalHash16Multi([]any{"a", "bc"})) {
 		return "cache self-test: multi-key encoding is ambiguous"
+	} else if ((!alTruthy(xalStHexOkP(eh))) || alEqual(eh, ha)) {
+		return "cache self-test: sig entry hash did not mix scanner version"
+	} else if ((!(alLen(alAt(pStale, 2)) == 0)) || (!(xalListLen(alAt(pStale, 3)) == 1))) {
+		return "cache self-test: stale pre-versioning XSG8 entry was not invalidated"
+	} else if ((!(alLen(alAt(pCur, 2)) == 1)) || (!(alAt(pCur, 3) == nil))) {
+		return "cache self-test: current-version XSG8 entry did not hit"
 	} else if alEqual(xalPlanFileName(), "_plan_v1.bin") {
 		return "cache self-test: plan cache format not bumped"
 	} else if alEqual(xalSigFileName(), "_sigs_v5.bin") {

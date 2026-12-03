@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1853 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1869 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5082,7 +5082,9 @@ def xa_mac_pat_dup_loop(stk, seen, alts, allow_adt, stbl, brcnt, orsteps, steps)
                     return xa_mac_pat_dup_loop(rem, seen, alts, allow_adt, stbl, brcnt, orsteps, nsteps)
                 else:
                     hn = string_downcase(str(hd))
-                    if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                    if (xa_proper_list_p(tail(p)) is None):
+                        raise RuntimeError(("match: invalid or pattern" if al_equal(hn, "or") else "match: invalid pattern list"))
+                    elif (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                         return xa_mac_pat_dup_loop(rem, seen, alts, allow_adt, stbl, brcnt, orsteps, nsteps)
                     elif al_equal(hn, "or"):
                         nos = (orsteps + 1)
@@ -6442,8 +6444,19 @@ def xa_chk_bad_val_sym_p(s):
     else:
         return None
 
+# Recognizes unshadowable control/effectful builtins that module macro templates shield via `__xa_b_*`
+# aliases (`error` plus every non-internal capability-bearing builtin in `xa-op-required-cap`).
+def xa_mtp_shielded_bi_p(nm):
+    return (
+        al_equal(nm, "error") or
+        (
+            al_bool((not ((al_len(nm) >= 5) and al_equal(al_sub(nm, 0, 5), "__xa_")))) and
+            al_bool((not (xa_op_required_cap(nm) is None)))
+        )
+    )
+
 # Rejects call-head uses of internal compiler ops or reserved `__xa_` symbols (allowing reader-generated
-# `__xa_vec_lit`, safe hygienic macro builtin aliases, and stash hooks only in trusted evaluator builds).
+# `__xa_vec_lit`, shielded hygienic macro builtin aliases, and stash hooks only in trusted evaluator builds).
 def xa_chk_bad_op_head_opts(s, allow_stash):
     if ((al_len(s) >= 5) and al_num_eq(al_at(s, 0), 95) and al_num_eq(al_at(s, 1), 95)):
         low = string_downcase(s)
@@ -6452,14 +6465,14 @@ def xa_chk_bad_op_head_opts(s, allow_stash):
             return None
         elif al_truthy(xa_internal_op_name_p(low)):
             return True
+        elif al_equal(low, "__xa_vec_lit"):
+            return None
+        elif ((al_len(low) > 7) and
+            al_equal(al_sub(low, 0, 7), "__xa_b_") and
+            al_truthy(xa_mtp_shielded_bi_p(al_sub(low, 7, al_len(low))))):
+            return None
         else:
-            return (
-                al_equal(al_sub(low, 0, 5), "__xa_") and
-                (
-                    al_bool((not al_equal(low, "__xa_vec_lit"))) and
-                    (al_bool((not al_equal(low, "__xa_b_xa-try"))) and al_bool((not al_equal(low, "__xa_b_error"))))
-                )
-            )
+            return al_equal(al_sub(low, 0, 5), "__xa_")
     else:
         return None
 
@@ -8470,7 +8483,8 @@ def xa_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
             else:
                 raise RuntimeError(("Module error: unknown import option " + ks))
 
-# Binds unqualified imported names, rejecting conflicts with module-local definitions, imported macros, or
+# Binds unqualified imported names, rejecting conflicts with module-local definitions, top-level definitions (the
+# import would otherwise silently replace every reference to the user's own definition), imported macros, or
 # other imports.
 def xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, macset):
     if (keys is None):
@@ -8480,13 +8494,7 @@ def xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, macset):
         if ((not (curmod is None)) and (not (xa_sb_has_p(k, localdefs) is None))):
             raise RuntimeError(("Module error: ambiguous import of " + (k + (" conflicts with local definition in " + curmod))))
         else:
-            _mclash = (
-                raise_err(("Module error: local definition of " + (k + (" conflicts with imported macro " + (tname + ("/" + k))))))
-                if ((curmod is None) and
-                    (not (xa_sb_has_p(k, localdefs) is None)) and
-                    (not (xa_sb_has_p(k, macset) is None)))
-                else True
-            )
+            _mclash = (True if ((not (curmod is None)) or (xa_sb_has_p(k, localdefs) is None)) else (raise_err(("Module error: local definition of " + (k + (" conflicts with imported macro " + (tname + ("/" + k)))))) if (not (xa_sb_has_p(k, macset) is None)) else raise_err(("Module error: top-level definition of " + (k + (" conflicts with imported " + (tname + ("/" + k))))))))
             prev = xa_avl_get(k, unqual)
             nq = (tname + ("/" + k))
             if ((not (prev is None)) and (not al_equal(tail(tail(prev)), nq))):
@@ -8720,6 +8728,8 @@ def xa_mod_pat_eval(pat, headp, env, pvars, kstk):
             hn = string_downcase(str(hd))
             if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
                 return xa_mod_pat_cont(pat, pvars, env, kstk)
+            elif (xa_proper_list_p(tail(pat)) is None):
+                raise RuntimeError(("match: invalid or pattern" if al_equal(hn, "or") else "match: invalid pattern list"))
             else:
                 nhd = (
                     hd
@@ -9472,18 +9482,24 @@ def xa_mtp_type_cont(val, tpset, mlex, env, kstk):
 def xa_mtp_type(texpr, tpset, mlex, env):
     return xa_mtp_type_eval(texpr, tpset, mlex, env, None)
 
-# Rewrites parameter type annotations/defaults inside a template binder list and returns `(rewritten-params
-# . extended-scope)`.
-def xa_mtp_params_loop(ps, sc, nsc, mlex, env, tpset, acc):
+# Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
+def xa_mtp_params_scope(ps, sc):
+    if ((pairp(ps) is None) or al_truthy(xa_mtp_hole_p(ps))):
+        return sc
+    else:
+        return xa_mtp_params_scope(tail(ps), xa_mtp_bind(head(ps), sc))
+
+# Rewrites parameter type annotations and refinements using the full parameter scope for predicates.
+def xa_mtp_params_loop(ps, sc, mlex, env, tpset, acc):
     if (ps is None):
-        return cons(reverse(acc), nsc)
+        return reverse(acc)
     elif (pairp(ps) is None):
-        return cons(xa_mtp_rev_onto(acc, ps), nsc)
+        return xa_mtp_rev_onto(acc, ps)
     elif al_truthy(xa_mtp_hole_p(ps)):
-        return cons(xa_mtp_rev_onto(acc, xa_mtp_hole(ps, mlex, env)), nsc)
+        return xa_mtp_rev_onto(acc, xa_mtp_hole(ps, mlex, env))
     else:
         p = head(ps)
-        return xa_mtp_params_loop(tail(ps), sc, xa_mtp_bind(p, nsc), mlex, env, tpset, cons(
+        return xa_mtp_params_loop(tail(ps), sc, mlex, env, tpset, cons(
             (xa_mtp_hole(p, mlex, env) if al_truthy(xa_mtp_hole_p(p)) else ((
                 [head(p), xa_mtp_type(nth(1, p), tpset, mlex, env), xa_mtp_sub(nth(2, p), sc, mlex, env, tpset)]
                 if pairp(tail(tail(p)))
@@ -9492,11 +9508,16 @@ def xa_mtp_params_loop(ps, sc, nsc, mlex, env, tpset, acc):
             acc
         ))
 
+# Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
+def xa_mtp_params(ps, sc, mlex, env, tpset):
+    psc = xa_mtp_params_scope(ps, sc)
+    return cons(xa_mtp_params_loop(ps, psc, mlex, env, tpset, None), psc)
+
 # Rewrites a `(lambda params body...)` form inside a macro template with parameter scoping, falling back to
 # opaque on exotic shapes.
 def xa_mtp_lambda(f, sc, mlex, env, tpset):
     if (pairp(tail(f)) and al_truthy(xa_mtp_params_ok(nth(1, f)))):
-        pr = xa_mtp_params_loop(nth(1, f), sc, sc, mlex, env, tpset, None)
+        pr = xa_mtp_params(nth(1, f), sc, mlex, env, tpset)
         return cons(head(f), cons(head(pr), xa_mtp_list(tail(tail(f)), tail(pr), mlex, env, tpset)))
     else:
         return xa_mtp_opaque(f, mlex, env)
@@ -9651,7 +9672,7 @@ def xa_mtp_def(f, sc, mlex, env, tpset):
     if al_truthy(shape_ok):
         genp = (pairp(hdr) and al_bool((xa_mtp_hole_p(hdr) is None)))
         tpset1 = (xa_str_list_to_avl(xa_mtp_tparam_names(tail(hdr), None), tpset) if al_truthy(genp) else tpset)
-        pr = xa_mtp_params_loop(nth(2, f), sc, sc, mlex, env, tpset1, None)
+        pr = xa_mtp_params(nth(2, f), sc, mlex, env, tpset1)
         bsc = tail(pr)
         nhdr = (xa_mtp_hole(hdr, mlex, env) if al_truthy(xa_mtp_hole_p(hdr)) else (cons(xa_mtp_hole(head(hdr), mlex, env), tail(hdr)) if (al_truthy(genp) and al_truthy(xa_mtp_hole_p(head(hdr)))) else hdr))
         nret = (xa_mtp_ret(nth(1, sig), bsc, mlex, env, tpset1) if al_truthy(nth(0, sig)) else None)
@@ -9737,7 +9758,7 @@ def xa_mtp_let(f, sc, mlex, env, tpset):
 # Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
 def xa_mtp_bind_form(f, sc, mlex, env, tpset):
     if (pairp(tail(f)) and pairp(tail(tail(f))) and al_truthy(xa_mtp_params_ok(nth(1, f)))):
-        pr = xa_mtp_params_loop(nth(1, f), sc, sc, mlex, env, tpset, None)
+        pr = xa_mtp_params(nth(1, f), sc, mlex, env, tpset)
         return cons(
             head(f),
             cons(
@@ -9848,12 +9869,12 @@ def xa_mtp_match_cls(cls, isrecv, sc, mlex, env, tpset, acc):
             acc
         ))
 
-# Qualifies a macro-template call head, rewriting unshadowed `xa-try`/`error` builtins to unshadowable `__xa_b_*` aliases.
+# Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
 def xa_mtp_call_head(s, sc, env):
     r = xa_mtp_sym(s, sc, env)
     if (symbolp(r) and al_eq(r, s) and (not (s is None))):
         nm = string_downcase(str(s))
-        if ((xa_sb_has_p(nm, sc) is None) and (al_equal(nm, "xa-try") or al_equal(nm, "error"))):
+        if ((xa_sb_has_p(nm, sc) is None) and al_truthy(xa_mtp_shielded_bi_p(nm))):
             return string_to_symbol(("__xa_b_" + nm))
         else:
             return r
@@ -10928,13 +10949,113 @@ def xa_mod_build_authcounts(forms, acc):
         else:
             return xa_mod_build_authcounts(tail(forms), acc)
 
+# Collects lowercase symbol names from a top-level import's `:only` list without throwing on malformed input.
+def xa_mod_imp_only_set(syms, acc):
+    if (syms is None):
+        return cons(True, acc)
+    elif (pairp(syms) and symbolp(head(syms)) and (not (head(syms) is None))):
+        return xa_mod_imp_only_set(tail(syms), xa_avl_put(string_downcase(str(head(syms))), True, acc))
+    else:
+        return None
+
+# Parses top-level import options to detect unqualified imports (`:as` absent) and any `:only` filter without throwing.
+def xa_mod_imp_unqual_opts(opts, hasonly, onlyset):
+    if (opts is None):
+        return [True, hasonly, onlyset]
+    elif (symbolp(head(opts)) is None):
+        return None
+    else:
+        ks = string_downcase(str(head(opts)))
+        if al_equal(ks, ":as"):
+            return None
+        elif al_equal(ks, ":only"):
+            if (al_truthy(hasonly) or (pairp(tail(opts)) is None) or (xa_proper_list_p(nth(1, opts)) is None)):
+                return None
+            else:
+                os = xa_mod_imp_only_set(nth(1, opts), None)
+                if (os is None):
+                    return None
+                else:
+                    return xa_mod_imp_unqual_opts(tail(tail(opts)), True, tail(os))
+        else:
+            return None
+
+# Adds unqualified-imported exported type declarations from one module into `stbl` for top-level struct parsing.
+def xa_mod_imp_add_types(ks, expmap, typmap, hasonly, onlyset, stbl):
+    if (ks is None):
+        return stbl
+    else:
+        k = head(ks)
+        if ((not (xa_sb_has_p(k, expmap) is None)) and
+            ((hasonly is None) or (not (xa_sb_has_p(k, onlyset) is None)))):
+            thit = xa_avl_get(k, typmap)
+            ar = (0 if (thit is None) else tail(thit))
+            return xa_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, xa_avl_put(("__typ_decl:" + k), [True, ar, None], stbl))
+        else:
+            return xa_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, stbl)
+
+# Extends `stbl` with exported type declarations brought into scope by an unqualified top-level `(import ...)`.
+def xa_mod_imp_types_step(impform, modmap, stbl):
+    if ((xa_proper_list_p(impform) is None) or
+        (pairp(tail(impform)) is None) or
+        (symbolp(nth(1, impform)) is None)):
+        return stbl
+    else:
+        mhit = xa_avl_get(string_downcase(str(nth(1, impform))), modmap)
+        if (mhit is None):
+            return stbl
+        else:
+            opts = xa_mod_imp_unqual_opts(tail(tail(impform)), None, None)
+            if (opts is None):
+                return stbl
+            else:
+                mrec = tail(mhit)
+                typmap = nth(2, mrec)
+                return xa_mod_imp_add_types(xa_avl_keys_stk([typmap], None), nth(0, mrec), typmap, nth(1, opts), nth(2, opts), stbl)
+
+# Adds the names a top-level `struct`/`data`/`type` declaration defines (type name, constructor, predicate, field
+# accessors and updaters) to the top-level definition set, tracking unqualified imported types in source order so
+# single-field structs referencing imported types parse accurately before collision checks.
+def xa_mod_top_decl_defs(forms, modmap, stbl, defs):
+    if (forms is None):
+        return defs
+    else:
+        f = head(forms)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if al_equal(hn, "import"):
+                return xa_mod_top_decl_defs(tail(forms), modmap, xa_mod_imp_types_step(f, modmap, stbl), defs)
+            elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
+                hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
+                sname = nth(0, hinfo)
+                d0 = xa_avl_put(sname, True, xa_avl_put(("make-" + sname), True, xa_avl_put((sname + "-p"), True, defs)))
+                d1 = (
+                    (
+                        lambda fields:
+                            (xa_mod_add_struct_defs(sname, fields, d0) if al_truthy(xa_proper_list_p(fields)) else d0)
+                    )(xa_mac_struct_fields_in_with(f, stbl, xa_str_list_to_avl(nth(2, hinfo), None)))
+                    if al_truthy(xa_proper_list_p(f))
+                    else d0
+                )
+                return xa_mod_top_decl_defs(tail(forms), modmap, stbl, d1)
+            elif al_equal(hn, "data"):
+                tname = nth(0, xa_parse_type_hdr(nth(1, f), "Data error"))
+                return xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(tname, True, xa_avl_put((tname + "-p"), True, defs)))
+            elif al_equal(hn, "type"):
+                tname = nth(0, xa_parse_type_hdr(nth(1, f), "Type error"))
+                return xa_mod_top_decl_defs(tail(forms), modmap, stbl, xa_avl_put(tname, True, defs))
+            else:
+                return xa_mod_top_decl_defs(tail(forms), modmap, stbl, defs)
+        else:
+            return xa_mod_top_decl_defs(tail(forms), modmap, stbl, defs)
+
 # Main module-system expander: collects interfaces, qualifies module/import forms, and prepends `__xa_mod_priv_meta`.
 def xa_expand_modules(forms):
     col = xa_mod_collect_loop(forms, None, None, None, None)
     modmap = nth(0, col)
-    topdefs = nth(1, col)
     toptypes = nth(2, col)
     topadt = nth(3, col)
+    topdefs = xa_mod_top_decl_defs(forms, modmap, xa_mod_put_tdecls(xa_avl_keys_stk([toptypes], None), toptypes, None), nth(1, col))
     env0 = [None, topdefs, toptypes, topadt, None, None, modmap]
     rws = xa_mod_rw_top_list(forms, env0, None, None)
     if (modmap is None):
@@ -17401,6 +17522,107 @@ def xa_gtyp_het_compat_g_p(h, g, subst):
     else:
         return None
 
+# Recognizes a rigid type parameter proven to be a vector in the current branch.
+def xa_gtyp_vec_tp_p(tp):
+    return (pairp(tp) and (al_equal(head(tp), "tp") and al_equal(xa_nth_safe(2, tp), "vec")))
+
+# Tests if a type requires only the outer vector kind and makes no claim about its elements.
+def xa_gtyp_vec_any_p(tp, subst):
+    return (
+        al_equal(tp, "vec") or
+        (
+            pairp(tp) and
+            (
+                al_equal(head(tp), "g") and
+                (al_equal(nth(1, tp), "vec") and al_bool((xa_gtyp_deref(head(nth(2, tp)), subst) is None)))
+            )
+        )
+    )
+
+# Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")`.
+def xa_gtyp_has_vec_tp_p(stk):
+    if (stk is None):
+        return None
+    else:
+        t0 = head(stk)
+        rem = tail(stk)
+        if (not pairp(t0)):
+            return xa_gtyp_has_vec_tp_p(rem)
+        elif al_truthy(xa_gtyp_vec_tp_p(t0)):
+            return True
+        elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
+            return xa_gtyp_has_vec_tp_p(xa_rev_prepend(nth(2, t0), rem))
+        elif al_equal(head(t0), "fn"):
+            return xa_gtyp_has_vec_tp_p(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)))
+        elif al_equal(head(t0), "u"):
+            return xa_gtyp_has_vec_tp_p(cons(nth(1, t0), cons(nth(2, t0), rem)))
+        else:
+            return xa_gtyp_has_vec_tp_p(rem)
+
+# Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term.
+def xa_gtyp_strip_vec_tp_ev(t0, kstk):
+    if (not pairp(t0)):
+        return xa_gtyp_strip_vec_tp_cont(t0, kstk)
+    elif al_truthy(xa_gtyp_vec_tp_p(t0)):
+        return xa_gtyp_strip_vec_tp_cont(["tp", nth(1, t0)], kstk)
+    elif (al_equal(head(t0), "g") or al_equal(head(t0), "m")):
+        as_ = nth(2, t0)
+        if (as_ is None):
+            return xa_gtyp_strip_vec_tp_cont(t0, kstk)
+        else:
+            return xa_gtyp_strip_vec_tp_ev(head(as_), cons([0, head(t0), nth(1, t0), None, tail(as_)], kstk))
+    elif al_equal(head(t0), "fn"):
+        ps = nth(1, t0)
+        rt = nth(2, t0)
+        if (ps is None):
+            return xa_gtyp_strip_vec_tp_ev(rt, cons([2, None], kstk))
+        else:
+            return xa_gtyp_strip_vec_tp_ev(head(ps), cons([1, None, tail(ps), rt], kstk))
+    elif al_equal(head(t0), "u"):
+        return xa_gtyp_strip_vec_tp_ev(nth(1, t0), cons([3, nth(2, t0)], kstk))
+    else:
+        return xa_gtyp_strip_vec_tp_cont(t0, kstk)
+
+# Continuation dispatcher for `xa-gtyp-strip-vec-tp-ev`.
+def xa_gtyp_strip_vec_tp_cont(val, kstk):
+    if (kstk is None):
+        return val
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        kind = head(fr)
+        if al_equal(kind, 0):
+            ndone = cons(val, nth(3, fr))
+            rest = nth(4, fr)
+            if (rest is None):
+                return xa_gtyp_strip_vec_tp_cont([nth(1, fr), nth(2, fr), reverse(ndone)], rem)
+            else:
+                return xa_gtyp_strip_vec_tp_ev(head(rest), cons([0, nth(1, fr), nth(2, fr), ndone, tail(rest)], rem))
+        elif al_equal(kind, 1):
+            ndone = cons(val, nth(1, fr))
+            rest = nth(2, fr)
+            if (rest is None):
+                return xa_gtyp_strip_vec_tp_ev(nth(3, fr), cons([2, reverse(ndone)], rem))
+            else:
+                return xa_gtyp_strip_vec_tp_ev(head(rest), cons([1, ndone, tail(rest), nth(3, fr)], rem))
+        elif al_equal(kind, 2):
+            return xa_gtyp_strip_vec_tp_cont(["fn", nth(1, fr), val], rem)
+        elif al_equal(kind, 3):
+            return xa_gtyp_strip_vec_tp_ev(nth(1, fr), cons([4, val], rem))
+        else:
+            return xa_gtyp_strip_vec_tp_cont(["u", nth(1, fr), val], rem)
+
+# Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers.
+def xa_gtyp_strip_vec_tp(tp):
+    if (not pairp(tp)):
+        return tp
+    elif al_truthy(xa_gtyp_vec_tp_p(tp)):
+        return ["tp", nth(1, tp)]
+    elif al_truthy(xa_gtyp_has_vec_tp_p([tp])):
+        return xa_gtyp_strip_vec_tp_ev(tp, None)
+    else:
+        return tp
+
 # Explicit-stack Hindley-Milner + gradual unifier supporting `nil` (`any`), `"uv"` vars with occurs check,
 # `"tp"` skolems, structs, `"g"`/`"m"` apps, and `"h"` heterogeneous containers.
 def xa_gtyp_unify_loop(stk, subst):
@@ -17428,14 +17650,14 @@ def xa_gtyp_unify_loop_n(stk, subst, n0):
             elif al_truthy(xa_gtyp_occurs_p(nth(1, t1), [t2], subst)):
                 return cons(None, subst)
             else:
-                return xa_gtyp_unify_loop_n(rem, xa_avl_put(str(nth(1, t1)), t2, subst), n)
+                return xa_gtyp_unify_loop_n(rem, xa_avl_put(str(nth(1, t1)), xa_gtyp_strip_vec_tp(t2), subst), n)
         elif (pairp(t2) and al_equal(head(t2), "uv")):
             if al_equal(t1, "__het__"):
                 return xa_gtyp_unify_loop_n(rem, xa_avl_put(str(nth(1, t2)), None, subst), n)
             elif al_truthy(xa_gtyp_occurs_p(nth(1, t2), [t1], subst)):
                 return cons(None, subst)
             else:
-                return xa_gtyp_unify_loop_n(rem, xa_avl_put(str(nth(1, t2)), t1, subst), n)
+                return xa_gtyp_unify_loop_n(rem, xa_avl_put(str(nth(1, t2)), xa_gtyp_strip_vec_tp(t1), subst), n)
         elif (stringp(t1) and stringp(t2)):
             if al_equal(t1, t2):
                 return xa_gtyp_unify_loop_n(rem, subst, n)
@@ -17533,6 +17755,17 @@ def xa_gtyp_unify_one(t1, t2, dyn):
         res = xa_gtyp_unify_loop([cons(t1, t2)], head(dyn))
         return cons(head(res), cons(tail(res), tail(dyn)))
 
+# Directionally checks that actual type `ta` satisfies expected type `tk`: allows a `vecp`-refined rigid
+# parameter `("tp" a "vec")` to upcast to `"vec"` or `(vec any)` without ever unifying in the reverse direction.
+def xa_gtyp_compat_one(ta, tk, dyn):
+    subst = head(dyn)
+    da = xa_gtyp_deref(ta, subst)
+    dk = xa_gtyp_deref(tk, subst)
+    if (al_truthy(xa_gtyp_vec_tp_p(da)) and al_truthy(xa_gtyp_vec_any_p(dk, subst))):
+        return cons(True, dyn)
+    else:
+        return xa_gtyp_unify_one(ta, tk, dyn)
+
 # Explicit-stack gradual join of two types (bounded by 4x `xa-gtyp-size-lim` visited nodes): widens `(any, T)` to `any`
 # element-wise inside `"g"`/`"fn"` instead of spuriously narrowing `any` to `T`, preserves base-type joins, and unifies `"uv"`s.
 def xa_gtyp_join_eval(t1, t2, kstk, dyn, n):
@@ -17559,6 +17792,11 @@ def xa_gtyp_join_eval(t1, t2, kstk, dyn, n):
         return xa_gtyp_join_cont((s1 if al_equal(s1, s2) else ("list" if ((al_equal(s1, "pair") and al_equal(s2, "list")) or
             (al_equal(s2, "pair") and al_equal(s1, "list"))) else ("vec" if ((al_equal(s1, "vec") and al_truthy(xa_typ_is_struct_p(s2))) or
             (al_equal(s2, "vec") and al_truthy(xa_typ_is_struct_p(s1)))) else None))), kstk, dyn, n1)
+    elif (pairp(d1) and pairp(d2) and al_equal(head(d1), "tp") and al_equal(head(d2), "tp")):
+        return xa_gtyp_join_cont((None if (not al_equal(nth(1, d1), nth(1, d2))) else (d1 if (al_truthy(xa_gtyp_vec_tp_p(d1)) and al_truthy(xa_gtyp_vec_tp_p(d2))) else ["tp", nth(1, d1)])), kstk, dyn, n1)
+    elif ((al_truthy(xa_gtyp_vec_tp_p(d1)) and al_truthy(xa_gtyp_vec_any_p(d2, subst))) or
+        (al_truthy(xa_gtyp_vec_tp_p(d2)) and al_truthy(xa_gtyp_vec_any_p(d1, subst)))):
+        return xa_gtyp_join_cont("vec", kstk, dyn, n1)
     elif (pairp(d1) and
         pairp(d2) and
         al_equal(head(d1), "g") and
@@ -17797,13 +18035,14 @@ def xa_gtyp_fn_arity_pos_p(tp, dyn):
 def xa_gtyp_builtin_head_p(hs, env, state):
     return (al_bool((xa_sb_has_p(hs, head(env)) is None)) and al_bool((xa_sb_has_p(hs, state[1]) is None)))
 
-# Refines a variable proven a vector by `(vecp v)` (the guard of every `match` vec/struct/variant pattern) whose
-# static type can never be a vector (pair/list, scalar, map, fn) to plain `"vec"`: that arm is dead, so its
-# `vec-ref` projections must typecheck (`let-ok`, `(match pair ((vec ..) ..) ((cons ..) ..))`).
+# Refines a `(vecp v)` branch (including `match` vector patterns) without discarding known vector types.
+# Keep a rigid parameter's identity while recording the outer vector kind proven by the guard.
 def xa_gtyp_refine_vecp_var(vnm, env, dyn):
     hit = xa_avl_get(vnm, head(env))
     cur = (None if (hit is None) else xa_gtyp_deref(tail(hit), head(dyn)))
-    if (al_equal(cur, "pair") or
+    if (pairp(cur) and al_equal(head(cur), "tp")):
+        return xa_gtyp_env_put(vnm, ["tp", nth(1, cur), "vec"], env)
+    elif (al_equal(cur, "pair") or
         al_equal(cur, "list") or
         al_equal(cur, "map") or
         al_truthy(xa_gtyp_scalar_str_p(cur)) or
@@ -17892,7 +18131,7 @@ def xa_gtyp_chk_arg_pairs(hn, args, exps, state, dyn):
         if ((ta is None) or (tk is None)):
             return xa_gtyp_chk_arg_pairs(hn, tail(args), tail(exps), state, dyn)
         else:
-            ur = xa_gtyp_unify_one(ta, tk, dyn)
+            ur = xa_gtyp_compat_one(ta, tk, dyn)
             if al_truthy(head(ur)):
                 return xa_gtyp_chk_arg_pairs(hn, tail(args), tail(exps), state, tail(ur))
             else:
@@ -17912,7 +18151,7 @@ def xa_gtyp_chk_bi_args(hn, argc, args, idx, state, dyn):
                 al_equal(xa_gtyp_deref(ta, head(dyn)), "bool"))):
             return xa_gtyp_chk_bi_args(hn, argc, tail(args), (idx + 1), state, dyn)
         else:
-            ur = xa_gtyp_unify_one(ta, tk, dyn)
+            ur = xa_gtyp_compat_one(ta, tk, dyn)
             if al_truthy(head(ur)):
                 return xa_gtyp_chk_bi_args(hn, argc, tail(args), (idx + 1), state, tail(ur))
             else:
@@ -17925,8 +18164,8 @@ def xa_gtyp_join_list_loop(xs, acc, hasany, dyn):
         return cons((None if al_truthy(hasany) else acc), dyn)
     else:
         subst = head(dyn)
-        d1 = xa_gtyp_deref(acc, subst)
-        d2 = xa_gtyp_deref(head(xs), subst)
+        d1 = xa_gtyp_strip_vec_tp(xa_gtyp_deref(acc, subst))
+        d2 = xa_gtyp_strip_vec_tp(xa_gtyp_deref(head(xs), subst))
         if al_equal(d2, "__err__"):
             return xa_gtyp_join_list_loop(tail(xs), d1, hasany, dyn)
         elif al_equal(d1, "__err__"):
@@ -17951,7 +18190,7 @@ def xa_gtyp_join_list(xs, dyn):
     if (xs is None):
         return cons(None, dyn)
     else:
-        d0 = xa_gtyp_deref(head(xs), head(dyn))
+        d0 = xa_gtyp_strip_vec_tp(xa_gtyp_deref(head(xs), head(dyn)))
         hasany = al_bool((d0 is None))
         return xa_gtyp_join_list_loop(tail(xs), d0, hasany, dyn)
 
@@ -18009,7 +18248,7 @@ def xa_gtyp_vec_fields_fit_loop(vals, exps, dyn):
         elif (stringp(dk) and stringp(da) and (not al_equal(dk, da))):
             return cons(None, dyn)
         else:
-            ur = xa_gtyp_unify_one(da, dk, dyn)
+            ur = xa_gtyp_compat_one(da, dk, dyn)
             if al_truthy(head(ur)):
                 return xa_gtyp_vec_fields_fit_loop(tail(vals), tail(exps), tail(ur))
             else:
@@ -18231,7 +18470,7 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
             return cons(None, dyn1)
         else:
             raise RuntimeError(("Type error in " + (state[0] + (": argument to " + (hn + (" expected vec, got " + xa_gtyp_fmt_eval(t0, head(dyn), None)))))))
-    elif al_equal(t0, "vec"):
+    elif (al_equal(t0, "vec") or al_truthy(xa_gtyp_vec_tp_p(t0))):
         dyn1 = xa_gtyp_chk_arg_pairs(hn, [nth(1, arg_vals)], ["i64"], state, dyn)
         return cons(None, dyn1)
     elif (pairp(t0) and al_equal(head(t0), "tp")):
@@ -18269,10 +18508,31 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
     else:
         return xa_gtyp_eval_vecref_prim(t0, dyn)
 
-# Checks and preserves generic or concrete struct types across `vec-set`/`put` updates by unifying the
-# stored value with the slot's field type; an ADT target widens to `"vec"` (its variant, hence field types, is unknown).
-def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
+# Preserves a nominal struct only for a literal, in-bounds data slot and a value compatible with its field.
+# `vec any` carries no nominal type or field information, including for ADTs whose variant is unknown.
+def xa_gtyp_eval_vecset_struct(hn, tp, name, targs, idx, tidx, tval, state, dyn):
     st0 = state[3]
+    tm = xa_sb_get_val((" ?typmeta:" + name), st0)
+    dyn1 = xa_gtyp_chk_arg_pairs(hn, [tidx], ["i64"], state, dyn)
+    wide = ["g", "vec", [None]]
+    if ((not (tm is None)) and
+        (nth(3, tm) is None) and
+        numberp(idx) and
+        al_truthy(xa_fixnum_fits(idx)) and
+        (idx >= 1) and
+        (idx <= xa_list_len(nth(2, tm)))):
+        tmap = xa_gtyp_bind_tmap(nth(1, tm), targs, None)
+        expf = xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), tmap, st0, None)
+        if ((not (xa_gtyp_deref(expf, head(dyn1)) is None)) and (xa_gtyp_deref(tval, head(dyn1)) is None)):
+            return cons(wide, dyn1)
+        else:
+            dyn2 = xa_gtyp_chk_arg_pairs(hn, [tval], [expf], state, dyn1)
+            return cons(xa_gtyp_resolve_eval(tp, head(dyn2), None), dyn2)
+    else:
+        return cons(wide, dyn1)
+
+# Types `vec-set`/`put` updates by collection kind, checking parameterized element types and struct fields.
+def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
     t0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
     idx = nth(1, args_orig)
     t1 = nth(1, arg_vals)
@@ -18285,9 +18545,11 @@ def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
         al_equal(nth(1, t0), "vec")):
         dyn2 = xa_gtyp_chk_arg_pairs(hn, [t1, tval], ["i64", head(nth(2, t0))], state, dyn)
         return cons(xa_gtyp_resolve_eval(t0, head(dyn2), None), dyn2)
-    elif (al_equal(t0, "vec") or (pairp(t0) and al_equal(head(t0), "h") and al_equal(nth(1, t0), "vec"))):
+    elif (al_equal(t0, "vec") or
+        al_truthy(xa_gtyp_vec_tp_p(t0)) or
+        (pairp(t0) and al_equal(head(t0), "h") and al_equal(nth(1, t0), "vec"))):
         dyn2 = xa_gtyp_chk_arg_pairs(hn, [t1], ["i64"], state, dyn)
-        return cons(t0, dyn2)
+        return cons((["g", "vec", [None]] if al_truthy(xa_gtyp_vec_tp_p(t0)) else t0), dyn2)
     elif (pairp(t0) and
         al_equal(head(t0), "m") and
         al_equal(nth(1, t0), "map") and
@@ -18327,40 +18589,9 @@ def xa_gtyp_eval_vecset(hn, args_orig, arg_vals, state, dyn):
         else:
             raise RuntimeError(("Type error in " + (state[0] + (": argument to vec-set expected vec, got " + t0))))
     elif (pairp(t0) and al_equal(head(t0), "g")):
-        tm = xa_sb_get_val((" ?typmeta:" + nth(1, t0)), st0)
-        if ((not (tm is None)) and (not (nth(3, tm) is None))):
-            return cons("vec", dyn)
-        elif ((not (tm is None)) and numberp(idx) and (idx >= 1)):
-            rawfields = nth(2, tm)
-            if (idx <= xa_list_len(rawfields)):
-                tmap = xa_gtyp_bind_tmap(nth(1, tm), nth(2, t0), None)
-                expf = xa_gtyp_raw_eval(nth((idx - 1), rawfields), tmap, st0, None)
-                dyn2 = xa_gtyp_chk_arg_pairs(hn, [tval], [expf], state, dyn)
-                return cons(xa_gtyp_resolve_eval(t0, head(dyn2), None), dyn2)
-            else:
-                return cons("vec", dyn)
-        else:
-            return cons(xa_gtyp_resolve_eval(t0, head(dyn), None), dyn)
-    elif (stringp(t0) and
-        al_truthy(xa_typ_is_struct_p(t0)) and
-        al_truthy((
-            lambda tm0:
-                (al_bool((not (tm0 is None))) and al_bool((not (nth(3, tm0) is None))))
-        )(xa_sb_get_val((" ?typmeta:" + al_sub(t0, 7, al_len(t0))), st0)))):
-        return cons("vec", dyn)
-    elif (stringp(t0) and al_truthy(xa_typ_is_struct_p(t0))):
-        tm = xa_sb_get_val((" ?typmeta:" + al_sub(t0, 7, al_len(t0))), st0)
-        fexp = (
-            xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None)
-            if ((not (tm is None)) and
-                (nth(3, tm) is None) and
-                numberp(idx) and
-                (idx >= 1) and
-                (idx <= xa_list_len(nth(2, tm))))
-            else xa_gtyp_norm_base(xa_typ_st_field(t0, (idx if numberp(idx) else 0), st0))
-        )
-        dyn2 = (dyn if (fexp is None) else xa_gtyp_chk_arg_pairs(hn, [tval], [fexp], state, dyn))
-        return cons(t0, dyn2)
+        return xa_gtyp_eval_vecset_struct(hn, t0, nth(1, t0), nth(2, t0), idx, t1, tval, state, dyn)
+    elif al_truthy(xa_typ_is_struct_p(t0)):
+        return xa_gtyp_eval_vecset_struct(hn, t0, al_sub(t0, 7, al_len(t0)), None, idx, t1, tval, state, dyn)
     else:
         return cons(("vec" if al_equal(hn, "vec-set") else t0), dyn)
 
@@ -18712,7 +18943,8 @@ def xa_gtyp_eval_bi_poly(hn, argc, args_orig, arg_vals, state, dyn):
             else:
                 return cons(["g", "list", [jt]], dyn1)
     elif (al_equal(hn, "cons") and al_equal(argc, 2)):
-        ta = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
+        ta0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
+        ta = xa_gtyp_strip_vec_tp(ta0)
         tb = xa_gtyp_deref(nth(1, arg_vals), head(dyn))
         if al_truthy(xa_gtyp_lit_nil_p(nth(1, args_orig))):
             if ((ta is None) or al_equal(ta, "__err__")):
@@ -18723,7 +18955,7 @@ def xa_gtyp_eval_bi_poly(hn, argc, args_orig, arg_vals, state, dyn):
             al_equal(head(tb), "g") and
             al_equal(nth(1, tb), "list") and
             al_equal(xa_list_len(nth(2, tb)), 1)):
-            ur = xa_gtyp_unify_one(ta, head(nth(2, tb)), dyn)
+            ur = xa_gtyp_compat_one(ta0, head(nth(2, tb)), dyn)
             if al_truthy(head(ur)):
                 dyn1 = tail(ur)
                 return cons(xa_gtyp_resolve_eval(tb, head(dyn1), None), dyn1)
@@ -19394,7 +19626,7 @@ def xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn):
                 if ((tr is None) or al_equal(tr, "__err__") or (fret is None)):
                     return xa_gtyp_refine_lambda_args(hn, tail(args_orig), tail(arg_vals), tail(exps), env, state, dyn1)
                 else:
-                    ur = xa_gtyp_unify_one(tr, fret, dyn1)
+                    ur = xa_gtyp_compat_one(tr, fret, dyn1)
                     if al_truthy(head(ur)):
                         return xa_gtyp_refine_lambda_args(hn, tail(args_orig), tail(arg_vals), tail(exps), env, state, tail(ur))
                     else:
@@ -20382,7 +20614,7 @@ def xa_gtyp_cont_at(val, env, kstk, state, dyn):
             if ((val is None) or al_equal(val, "__err__")):
                 return xa_gtyp_cont(val, oenv, rem, state, dyn)
             else:
-                ur = xa_gtyp_unify_one(val, vexp, dyn)
+                ur = xa_gtyp_compat_one(val, vexp, dyn)
                 if al_truthy(head(ur)):
                     return xa_gtyp_cont(val, oenv, rem, state, tail(ur))
                 else:
@@ -20395,7 +20627,7 @@ def xa_gtyp_cont_at(val, env, kstk, state, dyn):
             elif al_equal(val, "__err__"):
                 return xa_gtyp_cont(declt, oenv, rem, state, dyn)
             else:
-                ur = xa_gtyp_unify_one(val, declt, dyn)
+                ur = xa_gtyp_compat_one(val, declt, dyn)
                 if al_truthy(head(ur)):
                     dyn1 = tail(ur)
                     return xa_gtyp_cont(xa_gtyp_resolve_eval(declt, head(dyn1), None), oenv, rem, state, dyn1)
@@ -20414,7 +20646,7 @@ def xa_gtyp_chk_ret(expr, env, exp, state, dyn):
     if (exp is None):
         return dyn1
     else:
-        ur = xa_gtyp_unify_one(tr, exp, dyn1)
+        ur = xa_gtyp_compat_one(tr, exp, dyn1)
         if al_truthy(head(ur)):
             return tail(ur)
         else:
@@ -33233,9 +33465,10 @@ def xa_fncap_scan_ho(kind, args, bnd, rem, funs, st):
 # plain builtins; also rejects a literal `xa-try` thunk with parameters in every module (it is called with none).
 def xa_fncap_scan_call(hn, args, bnd, rem, funs, st):
     s1 = xa_push_exprs_with(bnd, rem, args)
-    if (al_equal(hn, "xa-try") and
-        (xa_sb_has_p(hn, bnd) is None) and
-        (xa_sb_get_val(hn, funs) is None) and
+    if ((al_equal(hn, "__xa_b_xa-try") or
+            (al_equal(hn, "xa-try") and
+                (xa_sb_has_p(hn, bnd) is None) and
+                (xa_sb_get_val(hn, funs) is None))) and
         pairp(args) and
         (tail(args) is None) and
         al_truthy(xa_fncap_is_inline_lam_p(head(args))) and

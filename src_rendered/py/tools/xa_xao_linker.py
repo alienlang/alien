@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 631 fns, 0 structs | 165 effectful]
+# [Alien pure view (python) | 633 fns, 0 structs | 165 effectful]
 # effects: sys-exec=31, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3240,7 +3240,15 @@ def xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrLis
             return xal_pack_imports_loop(tail(keys), self_mods, cons(k, cons(bytes_u32(al_len(k)), acc)))
 
 # Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
-# 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+# 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+# Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
+def xal_sig_scanner_ver() -> str:
+    return "xsg8-scan-v2"
+
+# Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
+def xal_sig_entry_hash(src_hash16: str) -> str:
+    return xal_hash16_multi([xal_sig_scanner_ver(), src_hash16])
+
 # Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
 def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     # with-arena
@@ -3261,7 +3269,7 @@ def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     cbin = xal_pack_ext_cands_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None)
     pbin = xal_pack_pruned_refs_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None)
     ibin = xal_pack_imports_loop(xal_sort_str_list(map_keys(imports)), self_mods, None)
-    return [sz, mt, hash16, has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps, pbin]
+    return [sz, mt, xal_sig_entry_hash(hash16), has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps, pbin]
 
 # Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
 # Serialize sorted signature cache map entries into the XSG8 binary blob.
@@ -6578,9 +6586,9 @@ def xal_manifest_key_loop(fstats: XalVecList, acc: XalStrList) -> str:
         fs = head(fstats)
         return xal_manifest_key_loop(tail(fstats), cons(al_at(fs, 4), cons(al_at(fs, 1), acc)))
 
-# Compute the XPL2 manifest-level cache key over the compiler key and every source path and content hash.
+# Compute the XPL2 manifest-level cache key over the scanner version, compiler key, and every source path and content hash.
 def xal_manifest_key(comp_key: str, fstats: XalVecList) -> str:
-    return xal_manifest_key_loop(fstats, ["xpl2", comp_key])
+    return xal_manifest_key_loop(fstats, ["xpl2", xal_sig_scanner_ver(), comp_key])
 
 # Binary Plan Cache (_plan_v2.bin, magic "XPL2")
 # Pack a list of strings as u32-length-prefixed binary records for the XPL2 plan file.
@@ -6746,11 +6754,12 @@ def xal_prep_sources(orig_paths: XalStrList, fstats: XalVecList, sig_cache: XalV
         sz = al_at(fs, 2)
         mt = al_at(fs, 3)
         h16 = al_at(fs, 4)
+        sig_h16 = xal_sig_entry_hash(h16)
         ent = sig_cache.get(orig_p)
         if (al_truthy(ent) and
             al_equal(al_at(ent, 0), sz) and
             al_equal(al_at(ent, 1), mt) and
-            al_equal(al_at(ent, 2), h16)):
+            al_equal(al_at(ent, 2), sig_h16)):
             return xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), map_put(hits_map, idx, ent), misses_rev)
         else:
             return xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), hits_map, cons([idx, read_p, sz, mt, h16, orig_p], misses_rev))
@@ -11118,13 +11127,36 @@ def xal_st_name_escape():
 def xal_st_hex_ok_p(h: str) -> bool:
     return (al_bool(al_num_eq(al_len(h), 64)) and al_equal(h, string_downcase(h)))
 
-# Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, and bumped cache filenames.
+# Self-test verifying SHA-256 content keys, manifest key sensitivity, length-prefixed multi-hashing, scanner-version sig invalidation, and bumped cache filenames.
 def xal_st_cache_checks_1():
-    fa = [[0, "m/a.aln", 1, 0, xal_hash16("(def f () 1)")]]
-    fb = [[0, "m/a.aln", 1, 0, xal_hash16("(def f () 2)")]]
+    src_a = "(def f () 1)"
+    ha = xal_hash16(src_a)
+    fa = [[0, "m/a.aln", 12, 7, ha]]
+    fb = [[0, "m/a.aln", 12, 7, xal_hash16("(def f () 2)")]]
     k1 = xal_manifest_key("ck", fa)
     k2 = xal_manifest_key("ck", fb)
     k3 = xal_manifest_key("ck2", fa)
+    eh = xal_sig_entry_hash(ha)
+    sum_cur = xal_scan_summary(src_a, 12, 7, ha)
+    sum_stale = [
+        12,
+        7,
+        ha,
+        al_at(sum_cur, 3),
+        al_at(sum_cur, 4),
+        al_at(sum_cur, 5),
+        al_at(sum_cur, 6),
+        al_at(sum_cur, 7),
+        al_at(sum_cur, 8),
+        al_at(sum_cur, 9),
+        al_at(sum_cur, 10)
+    ]
+    b_stale = xal_enc_sig_entries(["m/a.aln"], map_put({}, "m/a.aln", sum_stale), [bytes_u32(1), "XSG8"])
+    m_stale = xal_dec_sig_entries(b_stale, 8, al_len(b_stale), 1, {})
+    b_cur = xal_enc_sig_entries(["m/a.aln"], map_put({}, "m/a.aln", sum_cur), [bytes_u32(1), "XSG8"])
+    m_cur = xal_dec_sig_entries(b_cur, 8, al_len(b_cur), 1, {})
+    p_stale = xal_prep_sources(["m/a.aln"], fa, m_stale, None, None, {}, None)
+    p_cur = xal_prep_sources(["m/a.aln"], fa, m_cur, None, None, {}, None)
     if (not al_equal(xal_hash16("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")):
         return "cache self-test: xal-hash16 is not SHA-256"
     elif (not al_truthy(xal_st_hex_ok_p(k1))):
@@ -11137,6 +11169,13 @@ def xal_st_cache_checks_1():
         return "cache self-test: source hash ignores a one-byte change"
     elif al_equal(xal_hash16_multi(["ab", "c"]), xal_hash16_multi(["a", "bc"])):
         return "cache self-test: multi-key encoding is ambiguous"
+    elif ((not al_truthy(xal_st_hex_ok_p(eh))) or al_equal(eh, ha)):
+        return "cache self-test: sig entry hash did not mix scanner version"
+    elif ((not al_num_eq(al_len(al_at(p_stale, 2)), 0)) or
+        (not al_num_eq(xal_list_len(al_at(p_stale, 3)), 1))):
+        return "cache self-test: stale pre-versioning XSG8 entry was not invalidated"
+    elif ((not al_num_eq(al_len(al_at(p_cur, 2)), 1)) or (not (al_at(p_cur, 3) is None))):
+        return "cache self-test: current-version XSG8 entry did not hit"
     elif al_equal(xal_plan_file_name(), "_plan_v1.bin"):
         return "cache self-test: plan cache format not bumped"
     elif al_equal(xal_sig_file_name(), "_sigs_v5.bin"):

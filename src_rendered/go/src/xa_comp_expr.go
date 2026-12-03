@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 821 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 822 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5345,14 +5345,12 @@ func xaCgAnd(args any, intail any, ctx any, mod any) any {
 		lp := xaCmodLabel(".Land_d_", mod)
 		ldone := alHead(lp)
 		mod2 := alTail(lp)
-		res := xaCgAndLoop(args, ldone, intail, ctx, mod2)
+		sp := func() any { if alEqual(intail, 2) { return xaCmodLabel(".Land_s_", mod2) }; return alCons(ldone, mod2) }()
+		lshort := alHead(sp)
+		mod2s := alTail(sp)
+		res := xaCgAndLoop(args, lshort, intail, ctx, mod2s)
 		ctxf := xaCtxWithFix(alHead(res), savedfix)
-		if alEqual(intail, true) {
-			return xaCgAndTailEnd(ldone, ctxf, alTail(res))
-		} else {
-			mod3 := xaEmit(alTail(res), label(ldone))
-			return alCons(ctxf, mod3)
-		}
+		return xaCgShortEnd(ldone, lshort, intail, ctxf, alTail(res))
 	}
 }
 
@@ -5360,6 +5358,19 @@ func xaCgAnd(args any, intail any, ctx any, mod any) any {
 func xaCgAndTailEnd(ldone any, ctx any, mod any) any {
 	mod2 := xaEmit(mod, label(ldone))
 	return alCons(ctx, xaFinishTail(true, ctx, mod2))
+}
+
+// Emit the short-circuit exit for `and`/`or`, clearing stale MV state on non-final short-circuits when `intail` is 2.
+func xaCgShortEnd(ldone any, lshort any, intail any, ctx any, mod any) any {
+	if alEqual(intail, true) {
+		return xaCgAndTailEnd(ldone, ctx, mod)
+	} else if alEqual(intail, 2) {
+		m1 := xaEmit(mod, jmp(ldone), label(lshort))
+		m2 := xaClearMvIf2(2, m1)
+		return alCons(ctx, xaEmit(m2, label(ldone)))
+	} else {
+		return alCons(ctx, xaEmit(mod, label(ldone)))
+	}
 }
 
 // Emit sequential short-circuit checks for `(and ...)`, branching out on `nil` (7) and narrowing subsequent operands.
@@ -5388,14 +5399,12 @@ func xaCgOr(args any, intail any, ctx any, mod any) any {
 		lp := xaCmodLabel(".Lor_d_", mod)
 		ldone := alHead(lp)
 		mod2 := alTail(lp)
-		res := xaCgOrLoop(args, ldone, intail, ctx, mod2)
+		sp := func() any { if alEqual(intail, 2) { return xaCmodLabel(".Lor_s_", mod2) }; return alCons(ldone, mod2) }()
+		lshort := alHead(sp)
+		mod2s := alTail(sp)
+		res := xaCgOrLoop(args, lshort, intail, ctx, mod2s)
 		ctxf := xaCtxWithFix(alHead(res), savedfix)
-		if alEqual(intail, true) {
-			return xaCgAndTailEnd(ldone, ctxf, alTail(res))
-		} else {
-			mod3 := xaEmit(alTail(res), label(ldone))
-			return alCons(ctxf, mod3)
-		}
+		return xaCgShortEnd(ldone, lshort, intail, ctxf, alTail(res))
 	}
 }
 

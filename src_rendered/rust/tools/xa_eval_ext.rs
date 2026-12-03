@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 782 fns, 0 structs | 139 effectful]
+// [Alien pure view (rust) | 794 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -246,6 +246,12 @@ pub fn xae_genv_stash(genv: Vec<Val>) -> Vec<Val> {
 /// Reads the unique environment identity used to detect cross-environment closure calls.
 pub fn xae_genv_id(genv: Vec<Val>) -> Val {
     al_at(genv, 7)
+}
+
+/// Returns t iff genv is a sandboxed pure macro-expansion environment where effectful builtins are forbidden.
+pub fn xae_genv_pure_p(genv: Vec<Val>) -> bool {
+    let gid = xae_genv_id(genv);
+    (pairp(gid) && al_eq(head(gid), sym("pure-env")))
 }
 
 /// Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
@@ -2781,7 +2787,11 @@ pub fn xae_pat_check_dups(pat: Val, genv: Val, seen: Val) -> Val {
         if (!symbolp(hd)) {
             xae_raise("match: invalid pattern")
         } else if (al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit"))) {
-            seen
+            if al_truthy(xae_proper_list_p(pargs)) {
+                seen
+            } else {
+                xae_raise("match: invalid pattern list")
+            }
         } else if al_eq(hd, sym("or")) {
             xae_pat_check_dups_or(pargs, genv, seen, seen)
         } else {
@@ -5382,12 +5392,53 @@ pub fn xae_eval_recv_match(clauses: Val, lenv: Val, genv: Val) -> Val {
     xae_eval_recv_match_d(clauses, lenv, genv, xae_genv_depth(genv))
 }
 
+/// Recognizes unshadowable control/effectful builtins that module macro templates shield via __xa_b_* aliases.
+pub fn xae_mtp_shielded_bi_p(nm: String) -> bool {
+    (
+        (string_find(nm, "|", 0) < 0) &&
+        (string_find(
+            "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|",
+            concat("|", concat(nm, "|")),
+            0
+        ) >= 0)
+    )
+}
+
+/// Extracts the canonical builtin name from a shielded __xa_b_* alias string, or nil when not a shielded alias.
+pub fn xae_shielded_bi_alias_name(s: String) -> Val {
+    if ((s.len() > 7) && (al_at(s, 0) == 95) && (al_at(s, 1) == 95)) {
+        let low = string_downcase(s);
+        if ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_b_") {
+            let bn = (&low[7..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if al_truthy(xae_mtp_shielded_bi_p(bn)) {
+                bn
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_call_slow(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
-    let fn_ = xae_env_lookup(hd, lenv, genv);
-    let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
-    xae_apply_tail_d(fn_, arg_vals, ng1, d)
+    let bn = xae_shielded_bi_alias_name(hd.to_string());
+    if al_truthy(bn) {
+        if ((!(bn == "error")) && al_truthy(xae_genv_pure_p(genv))) {
+            xae_raise(concat("Undefined variable: ", hd.to_string()))
+        } else {
+            let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
+            xae_dispatch_builtin_d(string_to_symbol(bn), arg_vals, ng1, d)
+        }
+    } else {
+        let fn_ = xae_env_lookup(hd, lenv, genv);
+        let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
+        xae_apply_tail_d(fn_, arg_vals, ng1, d)
+    }
 }
 
 /// Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
@@ -5959,12 +6010,6 @@ pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
         xae_raise("Module error: import must be at top level")
     } else if __xar_case_k == sym("__xa_vec_lit") {
         (apply(vec, args), genv)
-    } else if __xar_case_k == sym("__xa_b_xa-try") {
-        let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
-        xae_dispatch_builtin_d(sym("xa-try"), arg_vals, ng1, d)
-    } else if __xar_case_k == sym("__xa_b_error") {
-        let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
-        xae_dispatch_builtin_d(sym("error"), arg_vals, ng1, d)
     } else if __xar_case_k == sym("fxshl") || __xar_case_k == sym("fxshr") {
         if (pairp(args) &&
             pairp(tail(args)) &&
@@ -7805,7 +7850,7 @@ pub fn xae_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, on
     }
 }
 
-/// Binds unqualified imported names while rejecting conflicts with local defs, top-level macros, or other imports.
+/// Binds unqualified imported names while rejecting conflicts with local defs, top-level defs, top-level macros, or other imports.
 pub fn xae_mod_bind_unqual_keys(keys: XaeStrList, tname: String, curmod: Val, localdefs: XaeStrSet, unqual: HashMap<String, XaeStrPair>, macset: XaeStrSet) -> HashMap<String, XaeStrPair> {
     if keys.is_none() {
         unqual
@@ -7816,8 +7861,12 @@ pub fn xae_mod_bind_unqual_keys(keys: XaeStrList, tname: String, curmod: Val, lo
         } else {
             let prev = unqual.get(k);
             let nq = concat(tname, "/", k);
-            if (curmod.is_none() && localdefs.contains_key(k) && macset.contains_key(k)) {
-                xae_raise(concat("Module error: local definition of ", k, " conflicts with imported macro ", nq));
+            if (curmod.is_none() && localdefs.contains_key(k)) {
+                if macset.contains_key(k) {
+                    xae_raise(concat("Module error: local definition of ", k, " conflicts with imported macro ", nq));
+                } else {
+                    xae_raise(concat("Module error: top-level definition of ", k, " conflicts with imported ", nq));
+                }
             }
             if ((!prev.is_none()) && (!(tail(prev) == nq))) {
                 xae_raise(concat("Module error: ambiguous unqualified import of ", k, " from ", head(prev), " and ", tname))
@@ -8056,6 +8105,8 @@ pub fn xae_mod_subpat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
             let hn = string_downcase(hd.to_string());
             if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 cons(pat, pvars)
+            } else if (!al_truthy(xae_proper_list_p(tail(pat)))) {
+                xae_raise((if (hn == "or") { "match: invalid or pattern" } else { "match: invalid pattern list" }))
             } else {
                 let nhd = if ((hn == "cons") || (hn == "vec") || (hn == "list") || (hn == "or")) {
                     hd
@@ -9049,17 +9100,26 @@ pub fn xae_mtp_rw_ret(rawret: Val, sc: Val, mlex: Val, env: Val) -> Val {
     }
 }
 
-/// Rewrites template parameter list entries (types, defaults, unquote holes) while extending template binder scope.
-pub fn xae_mtp_params_loop(ps: Val, sc: Val, nsc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+/// Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
+pub fn xae_mtp_params_scope(ps: Val, sc: Val) -> Val {
+    if (pairp(ps).is_none() || al_truthy(xae_mtp_hole_p(ps))) {
+        sc
+    } else {
+        xae_mtp_params_scope(tail(ps), xae_mtp_bind(head(ps), sc))
+    }
+}
+
+/// Rewrites template parameter types, in-scope refinements, and unquote holes.
+pub fn xae_mtp_params_loop(ps: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
     if ps.is_none() {
-        cons(reverse(acc), nsc)
+        reverse(acc)
     } else if pairp(ps).is_none() {
-        cons(xae_mtp_rev_onto(acc, ps), nsc)
+        xae_mtp_rev_onto(acc, ps)
     } else if al_truthy(xae_mtp_hole_p(ps)) {
-        cons(xae_mtp_rev_onto(acc, xae_mtp_hole(ps, mlex, env)), nsc)
+        xae_mtp_rev_onto(acc, xae_mtp_hole(ps, mlex, env))
     } else {
         let p = head(ps);
-        xae_mtp_params_loop(tail(ps), sc, xae_mtp_bind(p, nsc), mlex, env, cons(
+        xae_mtp_params_loop(tail(ps), sc, mlex, env, cons(
             (if al_truthy(xae_mtp_hole_p(p)) { xae_mtp_hole(p, mlex, env) } else { (if pairp(p) { if pairp(tail(tail(p))) {
                 vec![head(p), xae_mtp_rw_type(nth(1, p), mlex, env), xae_mtp_sub(nth(2, p), sc, mlex, env)]
             } else {
@@ -9070,25 +9130,63 @@ pub fn xae_mtp_params_loop(ps: Val, sc: Val, nsc: Val, mlex: Val, env: Val, acc:
     }
 }
 
+/// Returns rewritten template parameters and their scope for the surrounding body and contracts.
+pub fn xae_mtp_params(ps: Val, sc: Val, mlex: Val, env: Val) -> Val {
+    let psc = xae_mtp_params_scope(ps, sc);
+    cons(xae_mtp_params_loop(ps, psc, mlex, env, None), psc)
+}
+
 /// Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes.
 pub fn xae_mtp_lambda(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     if (pairp(tail(f)) && al_truthy(xae_mtp_params_ok(nth(1, f)))) {
-        let pr = xae_mtp_params_loop(nth(1, f), sc, sc, mlex, env, None);
+        let pr = xae_mtp_params(nth(1, f), sc, mlex, env);
         cons(head(f), cons(head(pr), xae_mtp_list(tail(tail(f)), tail(pr), mlex, env)))
     } else {
         xae_mtp_opaque(f, mlex, env)
     }
 }
 
-/// (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope body
+/// Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures.
+pub fn xae_mtp_contracts_body(xs: Val, sc: Val, mlex: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs).is_none() {
+        xae_mtp_rev_onto(acc, xs)
+    } else if al_truthy(xae_mtp_hole_p(xs)) {
+        xae_mtp_rev_onto(acc, xae_mtp_hole(xs, mlex, env))
+    } else {
+        let f = head(xs);
+        if al_truthy(xae_mtp_hole_p(f)) {
+            xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(xae_mtp_hole(f, mlex, env), acc))
+        } else if ((!tail(xs).is_none()) && pairp(f) && symbolp(head(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (hn == "ensures") {
+                xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(cons(head(f), xae_mtp_list(tail(f), map_put(sc, "result", true), mlex, env)), acc))
+            } else if ((hn == "requires") || (hn == "decreases")) {
+                xae_mtp_contracts_body(tail(xs), sc, mlex, env, cons(cons(head(f), xae_mtp_list(tail(f), sc, mlex, env)), acc))
+            } else {
+                xae_mtp_list_loop(xs, sc, mlex, env, acc)
+            }
+        } else {
+            xae_mtp_list_loop(xs, sc, mlex, env, acc)
+        }
+    }
+}
+
+/// (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`).
 pub fn xae_mtp_def(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     let hdr = (if pairp(tail(f)) { nth(1, f) } else { None });
     let after = (if (pairp(tail(f)) && pairp(tail(tail(f)))) { tail(tail(tail(f))) } else { None });
+    let isdm = (string_downcase(head(f).to_string()) == "defmacro");
     if (pairp(tail(f)) &&
         pairp(tail(tail(f))) &&
         al_truthy(xae_mtp_hdr_ok(hdr)) &&
+        (symbolp(hdr) || al_truthy(xae_mtp_hole_p(hdr)) || (!al_truthy(isdm))) &&
         al_truthy(xae_mtp_params_ok(nth(2, f)))) {
-        let hasret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
+        let hasret = (
+            (!al_truthy(isdm)) &&
+            (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")))
+        );
         let retok = ((!al_truthy(hasret)) || (pairp(tail(after)) && pairp(tail(tail(after)))));
         if (!al_truthy(retok)) {
             xae_mtp_opaque(f, mlex, env)
@@ -9099,17 +9197,25 @@ pub fn xae_mtp_def(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
                 HashMap::new()
             };
             let env1 = xae_mod_env_with_tpset(env, tpset);
-            let pr = xae_mtp_params_loop(nth(2, f), sc, map_put(sc, "result", true), mlex, env1, None);
-            let sc1 = tail(pr);
+            let pr = xae_mtp_params(nth(2, f), sc, mlex, env1);
+            let bsc = tail(pr);
             let nhdr = xae_mtp_rw_hdr(hdr, mlex, env);
-            let nret = (if al_truthy(hasret) { xae_mtp_rw_ret(head(tail(after)), sc1, mlex, env1) } else { None });
+            let nret = if al_truthy(hasret) {
+                xae_mtp_rw_ret(head(tail(after)), map_put(bsc, "result", true), mlex, env1)
+            } else {
+                None
+            };
             let after1 = (if al_truthy(hasret) { tail(tail(after)) } else { after });
-            let hascap = if pairp(after1) {
-                if pairp(tail(after1)) {
-                    al_or(
-                        xae_sym_bang_p(head(after1)),
-                        || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })
-                    )
+            let hascap = if (!al_truthy(isdm)) {
+                if pairp(after1) {
+                    if pairp(tail(after1)) {
+                        al_or(
+                            xae_sym_bang_p(head(after1)),
+                            || (if pairp(head(after1)) { xae_sym_bang_p(head(head(after1))) } else { None })
+                        )
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -9117,7 +9223,11 @@ pub fn xae_mtp_def(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
                 None
             };
             let rem = (if al_truthy(hascap) { tail(after1) } else { after1 });
-            let nbody = xae_mtp_list(rem, sc1, mlex, env1);
+            let nbody = if al_truthy(isdm) {
+                xae_mtp_list(rem, bsc, mlex, env1)
+            } else {
+                xae_mtp_contracts_body(rem, bsc, mlex, env1, None)
+            };
             let wcap = (if al_truthy(hascap) { cons(head(after1), nbody) } else { nbody });
             let nrest = (if al_truthy(hasret) { cons(head(after), cons(nret, wcap)) } else { wcap });
             cons(head(f), cons(nhdr, cons(head(pr), nrest)))
@@ -9192,7 +9302,7 @@ pub fn xae_mtp_let(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
 /// Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body.
 pub fn xae_mtp_bind_form(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     if (pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xae_mtp_params_ok(nth(1, f)))) {
-        let pr = xae_mtp_params_loop(nth(1, f), sc, sc, mlex, env, None);
+        let pr = xae_mtp_params(nth(1, f), sc, mlex, env);
         cons(
             head(f),
             cons(
@@ -9314,12 +9424,12 @@ pub fn xae_mtp_match_cls(cls: Val, isrecv: Val, sc: Val, mlex: Val, env: Val, ac
     }
 }
 
-/// Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+/// Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases.
 pub fn xae_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
     let r = xae_mtp_sym(s, sc, env);
     if (symbolp(r) && al_eq(r, s) && (!s.is_none())) {
         let nm = string_downcase(s.to_string());
-        if (sc.contains_key(nm).is_none() && ((nm == "xa-try") || (nm == "error"))) {
+        if (sc.contains_key(nm).is_none() && al_truthy(xae_mtp_shielded_bi_p(nm))) {
             string_to_symbol(concat("__xa_b_", nm))
         } else {
             r
@@ -10210,14 +10320,137 @@ pub fn xae_mod_enforce_privs_loop(forms: Vec<Val>, privmap: XaeStrMap, acc: Vec<
     }
 }
 
+/// Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
+pub fn xae_mod_imp_only_set(syms: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        cons(true, acc)
+    } else if (pairp(syms) && symbolp(head(syms)) && (!head(syms).is_none())) {
+        xae_mod_imp_only_set(tail(syms), map_put(acc, string_downcase(head(syms).to_string()), true))
+    } else {
+        None
+    }
+}
+
+/// Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising.
+pub fn xae_mod_imp_unqual_opts(opts: Val, hasonly: Val, onlyset: Val) -> Val {
+    if opts.is_none() {
+        vec![true, hasonly, onlyset]
+    } else if (!symbolp(head(opts))) {
+        None
+    } else {
+        let ks = string_downcase(head(opts).to_string());
+        if (ks == ":as") {
+            None
+        } else if (ks == ":only") {
+            if (al_truthy(hasonly) ||
+                (!pairp(tail(opts))) ||
+                (!al_truthy(xae_proper_list_p(head(tail(opts)))))) {
+                None
+            } else {
+                let os = xae_mod_imp_only_set(head(tail(opts)), HashMap::new());
+                if os.is_none() {
+                    None
+                } else {
+                    xae_mod_imp_unqual_opts(tail(tail(opts)), true, tail(os))
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing.
+pub fn xae_mod_imp_add_types(ks: Val, expmap: Val, typmap: Val, hasonly: Val, onlyset: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        if (expmap.contains_key(k) && (hasonly.is_none() || onlyset.contains_key(k))) {
+            let ar0 = typmap.get(k);
+            let ar = (if numberp(ar0) { ar0 } else { 0 });
+            xae_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, map_put(acc, k, ar))
+        } else {
+            xae_mod_imp_add_types(tail(ks), expmap, typmap, hasonly, onlyset, acc)
+        }
+    }
+}
+
+/// Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...).
+pub fn xae_mod_imp_types_step(impform: Val, modmap: Val, typs: Val) -> Val {
+    if ((!al_truthy(xae_proper_list_p(impform))) ||
+        (!pairp(tail(impform))) ||
+        (!symbolp(head(tail(impform))))) {
+        typs
+    } else {
+        let mrec = modmap.get(string_downcase(head(tail(impform)).to_string()));
+        if mrec.is_none() {
+            typs
+        } else {
+            let opts = xae_mod_imp_unqual_opts(tail(tail(impform)), None, HashMap::new());
+            if opts.is_none() {
+                typs
+            } else {
+                let typmap = al_at(mrec, 2);
+                xae_mod_imp_add_types(map_keys(typmap), al_at(mrec, 0), typmap, al_at(opts, 1), al_at(opts, 2), typs)
+            }
+        }
+    }
+}
+
+/// Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
+/// updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
+/// structs referencing imported types parse accurately before collision checks.
+pub fn xae_mod_top_decl_defs(forms: Val, modmap: Val, toptypes: Val, defs: Val) -> Val {
+    if forms.is_none() {
+        defs
+    } else {
+        let f = head(forms);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if (hn == "import") {
+                xae_mod_top_decl_defs(tail(forms), modmap, xae_mod_imp_types_step(f, modmap, toptypes), defs)
+            } else if ((hn == "struct") || (hn == "defstruct")) {
+                let hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error");
+                let sname = al_at(hinfo, 0);
+                let d0 = map_put(map_put(map_put(defs, sname, true), concat("make-", sname), true), concat(sname, "-p"), true);
+                let d1 = if al_truthy(xae_proper_list_p(f)) {
+                    {
+                        let fields = xae_mod_raw_struct_fields(tail(tail(f)), xae_tparam_set(al_at(hinfo, 2), HashMap::new()), toptypes);
+                        if al_truthy(xae_proper_list_p(fields)) {
+                            xae_mod_add_struct_defs(sname, fields, d0)
+                        } else {
+                            d0
+                        }
+                    }
+                } else {
+                    d0
+                };
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, d1)
+            } else if (hn == "data") {
+                let tname = al_at(xae_parse_type_hdr(head(tail(f)), "Data error"), 0);
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(map_put(defs, tname, true), concat(tname, "-p"), true))
+            } else if (hn == "type") {
+                let aname = al_at(xae_parse_type_alias_hdr(head(tail(f))), 0);
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, map_put(defs, aname, true))
+            } else {
+                xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
+            }
+        } else {
+            xae_mod_top_decl_defs(tail(forms), modmap, toptypes, defs)
+        }
+    }
+}
+
 /// Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
 pub fn xae_expand_modules_with_privs(forms: Val) -> Val {
     let col = xae_mod_collect_loop(forms, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let modmap = al_at(col, 0);
     let privmap = xae_mod_build_privmap_loop(map_keys(modmap), modmap, HashMap::new());
+    let topdefs = xae_mod_top_decl_defs(forms, modmap, al_at(col, 2), al_at(col, 1));
     let env0 = vec![
         None,
-        al_at(col, 1),
+        topdefs,
         al_at(col, 2),
         al_at(col, 3),
         HashMap::new(),
@@ -10446,7 +10679,7 @@ pub fn xae_pv_bad_val_sym_p(s: Val) -> Val {
     }
 }
 
-/// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
+/// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases).
 pub fn xae_pv_bad_op_head_p(s: Val) -> Val {
     let low = string_downcase(s);
     al_or(
@@ -10454,7 +10687,7 @@ pub fn xae_pv_bad_op_head_p(s: Val) -> Val {
         || al_or(
             xae_mac_xam_pfx_p(low),
             || if al_truthy(xae_pv_xa_pfx_p(low)) {
-                ((!(low == "__xa_vec_lit")) && ((!(low == "__xa_b_xa-try")) && (!(low == "__xa_b_error"))))
+                ((!(low == "__xa_vec_lit")) && xae_shielded_bi_alias_name(low).is_none())
             } else {
                 None
             }
@@ -11843,7 +12076,7 @@ pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: X
             if (symbolp(head(x)) &&
                 al_truthy({
                     let sh = string_downcase(head(x).to_string());
-                    ((sh == "__xa_vec_lit") || ((sh == "__xa_b_xa-try") || (sh == "__xa_b_error")))
+                    ((sh == "__xa_vec_lit") || (!xae_shielded_bi_alias_name(sh).is_none()))
                 })) {
                 xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             } else {
@@ -12188,7 +12421,7 @@ pub fn xae_mac_uses_match_cls(cls: Val, isrecv: Val, lex: Val, stk: Val) -> Val 
                 pairp(tail(pat))) {
                 xae_mac_uses_match_cls(tail(cls), isrecv, lex, cons(cons(head(tail(pat)), lex), xae_mac_push_lex(crem, lex, stk)))
             } else {
-                let nlex = xae_mac_pat_lex(vec![pat], lex);
+                let nlex = xae_mac_clause_pat_lex(pat, lex);
                 xae_mac_uses_match_cls(tail(cls), isrecv, lex, xae_mac_push_lex(crem, nlex, stk))
             }
         }
@@ -12461,7 +12694,8 @@ pub fn xae_mac_push_any(xs: Val, stk: Val) -> Val {
     }
 }
 
-/// Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped.
+/// Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped; a
+/// nested `else` binds like any name (a bare top-level `else` head is handled by `xae-mac-clause-pat-lex`).
 pub fn xae_mac_pat_lex(stk: Val, lex: Val) -> Val {
     if stk.is_none() {
         lex
@@ -12472,7 +12706,7 @@ pub fn xae_mac_pat_lex(stk: Val, lex: Val) -> Val {
             xae_mac_pat_lex(rem, lex)
         } else if symbolp(p) {
             let s = string_downcase(p.to_string());
-            if ((s == "_") || (s == "else")) {
+            if (s == "_") {
                 xae_mac_pat_lex(rem, lex)
             } else {
                 xae_mac_pat_lex(rem, map_put(lex, s, true))
@@ -12486,6 +12720,15 @@ pub fn xae_mac_pat_lex(stk: Val, lex: Val) -> Val {
         } else {
             xae_mac_pat_lex(rem, lex)
         }
+    }
+}
+
+/// Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler.
+pub fn xae_mac_clause_pat_lex(pat: Val, lex: Val) -> Val {
+    if (symbolp(pat) && (!pat.is_none()) && (string_downcase(pat.to_string()) == "else")) {
+        lex
+    } else {
+        xae_mac_pat_lex(vec![pat], lex)
     }
 }
 
@@ -12510,7 +12753,7 @@ pub fn xae_mac_exp_match(cls: Val, isrecv: Val, mmap: Val, lex: Val, mid: Val, t
                 let (nb, m2, t2) = xae_mac_exp_list(crem, mmap, lex, m1, t1, menv, None);
                 xae_mac_exp_match(tail(cls), isrecv, mmap, lex, m2, t2, menv, cons(cons(vec![head(pat), nt], nb), acc))
             } else {
-                let nlex = xae_mac_pat_lex(vec![pat], lex);
+                let nlex = xae_mac_clause_pat_lex(pat, lex);
                 if (symbolp(head(crem)) &&
                     (string_downcase(head(crem).to_string()) == ":when") &&
                     pairp(tail(crem)) &&
@@ -15139,7 +15382,7 @@ pub fn xae_make_pure_env() -> Vec<Val> {
         sym("proc-wait"),
         sym("xa-try")
     ]);
-    xae_genv_with_bindings(env, bm)
+    map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 }
 
 /// Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.

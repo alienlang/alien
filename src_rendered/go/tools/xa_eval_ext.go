@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 782 fns, 0 structs | 139 effectful]
+// [Alien pure view (go) | 794 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -429,6 +429,12 @@ func xaeGenvStash(genv []any) []any {
 // Reads the unique environment identity used to detect cross-environment closure calls.
 func xaeGenvId(genv []any) any {
 	return alAt(genv, 7)
+}
+
+// Returns t iff genv is a sandboxed pure macro-expansion environment where effectful builtins are forbidden.
+func xaeGenvPureP(genv []any) bool {
+	gid := xaeGenvId(genv)
+	return (pairp(gid) && alEq(alHead(gid), alSym("pure-env")))
 }
 
 // Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
@@ -2888,7 +2894,11 @@ func xaePatCheckDups(pat any, genv any, seen any) any {
 		if (!symbolp(hd)) {
 			return xaeRaise("match: invalid pattern")
 		} else if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit"))) {
-			return seen
+			if alTruthy(xaeProperListP(pargs)) {
+				return seen
+			} else {
+				return xaeRaise("match: invalid pattern list")
+			}
 		} else if alEq(hd, alSym("or")) {
 			return xaePatCheckDupsOr(pargs, genv, seen, seen)
 		} else {
@@ -5329,12 +5339,51 @@ func xaeEvalRecvMatch(clauses any, lenv any, genv any) any {
 	return xaeEvalRecvMatchD(clauses, lenv, genv, xaeGenvDepth(genv))
 }
 
+// Recognizes unshadowable control/effectful builtins that module macro templates shield via __xa_b_* aliases.
+func xaeMtpShieldedBiP(nm string) bool {
+	return ((stringFind(nm, "|", 0) < 0) &&
+		(stringFind(
+			"|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|",
+			alCat("|", alCat(nm, "|")),
+			0,
+		) >= 0))
+}
+
+// Extracts the canonical builtin name from a shielded __xa_b_* alias string, or nil when not a shielded alias.
+func xaeShieldedBiAliasName(s string) any {
+	if ((alLen(s) > 7) && (alAt(s, 0) == 95) && (alAt(s, 1) == 95)) {
+		low := stringDowncase(s)
+		if alEqual(alSub(low, 0, 7), "__xa_b_") {
+			bn := alSub(low, 7, alLen(low))
+			if alTruthy(xaeMtpShieldedBiP(bn)) {
+				return bn
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalCallSlow(hd any, args any, lenv any, genv any, d int64) any {
-	fn := xaeEnvLookup(hd, lenv, genv)
-	argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
-	return xaeApplyTailD(fn, argVals, ng1, d)
+	bn := xaeShieldedBiAliasName(alStr(hd))
+	if alTruthy(bn) {
+		if ((!(alEqual(bn, "error"))) && alTruthy(xaeGenvPureP(genv))) {
+			return xaeRaise(alCat("Undefined variable: ", alStr(hd)))
+		} else {
+			argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+			return xaeDispatchBuiltinD(alSym(bn), argVals, ng1, d)
+		}
+	} else {
+		fn := xaeEnvLookup(hd, lenv, genv)
+		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+		return xaeApplyTailD(fn, argVals, ng1, d)
+	}
 }
 
 // Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
@@ -5891,12 +5940,6 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeRaise("Module error: import must be at top level")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
-	case alSym("__xa_b_xa-try"):
-		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
-		return xaeDispatchBuiltinD(alSym("xa-try"), argVals, ng1, d)
-	case alSym("__xa_b_error"):
-		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
-		return xaeDispatchBuiltinD(alSym("error"), argVals, ng1, d)
 	case alSym("fxshl"), alSym("fxshr"):
 		if (pairp(args) &&
 			pairp(alTail(args)) &&
@@ -7799,7 +7842,7 @@ func xaeModParseImpOpts(opts any, tname any, expmap any, alias any, onlyset any,
 	}
 }
 
-// Binds unqualified imported names while rejecting conflicts with local defs, top-level macros, or other imports.
+// Binds unqualified imported names while rejecting conflicts with local defs, top-level defs, top-level macros, or other imports.
 func xaeModBindUnqualKeys(keys XaeStrList, tname string, curmod any, localdefs XaeStrSet, unqual map[string]XaeStrPair, macset XaeStrSet) map[string]XaeStrPair {
 	if (keys == nil) {
 		return unqual
@@ -7810,8 +7853,12 @@ func xaeModBindUnqualKeys(keys XaeStrList, tname string, curmod any, localdefs X
 		} else {
 			prev := alGet(unqual, k)
 			nq := alCat(tname, "/", k)
-			if ((curmod == nil) && alHas(localdefs, k) && alHas(macset, k)) {
-				xaeRaise(alCat("Module error: local definition of ", k, " conflicts with imported macro ", nq))
+			if ((curmod == nil) && alHas(localdefs, k)) {
+				if alHas(macset, k) {
+					xaeRaise(alCat("Module error: local definition of ", k, " conflicts with imported macro ", nq))
+				} else {
+					xaeRaise(alCat("Module error: top-level definition of ", k, " conflicts with imported ", nq))
+				}
 			}
 			if ((!(prev == nil)) && (!(alEqual(alTail(prev), nq)))) {
 				return xaeRaise(alCat("Module error: ambiguous unqualified import of ", k, " from ", alHead(prev), " and ", tname))
@@ -8049,6 +8096,8 @@ func xaeModSubpatEval(pat any, headp any, env any, pvars any) any {
 			hn := stringDowncase(alStr(hd))
 			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 				return alCons(pat, pvars)
+			} else if (!alTruthy(xaeProperListP(alTail(pat)))) {
+				return xaeRaise(func() any { if alEqual(hn, "or") { return "match: invalid or pattern" }; return "match: invalid pattern list" }())
 			} else {
 				nhd := func() any { if (alEqual(hn, "cons") || alEqual(hn, "vec") || alEqual(hn, "list") || alEqual(hn, "or")) { return hd }; return xaeModRwSym(hd, map[any]any{}, nil, env) }()
 				res := xaeModPatList(alTail(pat), env, pvars, nil)
@@ -8986,17 +9035,26 @@ func xaeMtpRwRet(rawret any, sc any, mlex any, env any) any {
 	}
 }
 
-// Rewrites template parameter list entries (types, defaults, unquote holes) while extending template binder scope.
-func xaeMtpParamsLoop(ps any, sc any, nsc any, mlex any, env any, acc any) any {
+// Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
+func xaeMtpParamsScope(ps any, sc any) any {
+	if ((pairp(ps) == nil) || alTruthy(xaeMtpHoleP(ps))) {
+		return sc
+	} else {
+		return xaeMtpParamsScope(alTail(ps), xaeMtpBind(alHead(ps), sc))
+	}
+}
+
+// Rewrites template parameter types, in-scope refinements, and unquote holes.
+func xaeMtpParamsLoop(ps any, sc any, mlex any, env any, acc any) any {
 	if (ps == nil) {
-		return alCons(reverse(acc), nsc)
+		return reverse(acc)
 	} else if (pairp(ps) == nil) {
-		return alCons(xaeMtpRevOnto(acc, ps), nsc)
+		return xaeMtpRevOnto(acc, ps)
 	} else if alTruthy(xaeMtpHoleP(ps)) {
-		return alCons(xaeMtpRevOnto(acc, xaeMtpHole(ps, mlex, env)), nsc)
+		return xaeMtpRevOnto(acc, xaeMtpHole(ps, mlex, env))
 	} else {
 		p := alHead(ps)
-		return xaeMtpParamsLoop(alTail(ps), sc, xaeMtpBind(p, nsc), mlex, env, alCons(func() any {
+		return xaeMtpParamsLoop(alTail(ps), sc, mlex, env, alCons(func() any {
 			if alTruthy(xaeMtpHoleP(p)) {
 				return xaeMtpHole(p, mlex, env)
 			} else if pairp(p) {
@@ -9012,46 +9070,89 @@ func xaeMtpParamsLoop(ps any, sc any, nsc any, mlex any, env any, acc any) any {
 	}
 }
 
+// Returns rewritten template parameters and their scope for the surrounding body and contracts.
+func xaeMtpParams(ps any, sc any, mlex any, env any) any {
+	psc := xaeMtpParamsScope(ps, sc)
+	return alCons(xaeMtpParamsLoop(ps, psc, mlex, env, nil), psc)
+}
+
 // Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes.
 func xaeMtpLambda(f any, sc any, mlex any, env any) any {
 	if (pairp(alTail(f)) && alTruthy(xaeMtpParamsOk(nth(1, f)))) {
-		pr := xaeMtpParamsLoop(nth(1, f), sc, sc, mlex, env, nil)
+		pr := xaeMtpParams(nth(1, f), sc, mlex, env)
 		return alCons(alHead(f), alCons(alHead(pr), xaeMtpList(alTail(alTail(f)), alTail(pr), mlex, env)))
 	} else {
 		return xaeMtpOpaque(f, mlex, env)
 	}
 }
 
-// (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope body
+// Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures.
+func xaeMtpContractsBody(xs any, sc any, mlex any, env any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(xs) == nil) {
+		return xaeMtpRevOnto(acc, xs)
+	} else if alTruthy(xaeMtpHoleP(xs)) {
+		return xaeMtpRevOnto(acc, xaeMtpHole(xs, mlex, env))
+	} else {
+		f := alHead(xs)
+		if alTruthy(xaeMtpHoleP(f)) {
+			return xaeMtpContractsBody(alTail(xs), sc, mlex, env, alCons(xaeMtpHole(f, mlex, env), acc))
+		} else if ((!(alTail(xs) == nil)) && pairp(f) && symbolp(alHead(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if alEqual(hn, "ensures") {
+				return xaeMtpContractsBody(alTail(xs), sc, mlex, env, alCons(alCons(alHead(f), xaeMtpList(alTail(f), alPut(sc, "result", true), mlex, env)), acc))
+			} else if (alEqual(hn, "requires") || alEqual(hn, "decreases")) {
+				return xaeMtpContractsBody(alTail(xs), sc, mlex, env, alCons(alCons(alHead(f), xaeMtpList(alTail(f), sc, mlex, env)), acc))
+			} else {
+				return xaeMtpListLoop(xs, sc, mlex, env, acc)
+			}
+		} else {
+			return xaeMtpListLoop(xs, sc, mlex, env, acc)
+		}
+	}
+}
+
+// (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`).
 func xaeMtpDef(f any, sc any, mlex any, env any) any {
 	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
 	after := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f)))) { return alTail(alTail(alTail(f))) }; return nil }()
+	isdm := alEqual(stringDowncase(alStr(alHead(f))), "defmacro")
 	if (pairp(alTail(f)) &&
 		pairp(alTail(alTail(f))) &&
 		alTruthy(xaeMtpHdrOk(hdr)) &&
+		(symbolp(hdr) || alTruthy(xaeMtpHoleP(hdr)) || (!alTruthy(isdm))) &&
 		alTruthy(xaeMtpParamsOk(nth(2, f)))) {
-		hasret := (pairp(after) && symbolp(alHead(after)) && alEqual(stringDowncase(alStr(alHead(after))), "->"))
+		hasret := ((!alTruthy(isdm)) &&
+			pairp(after) &&
+			symbolp(alHead(after)) &&
+			alEqual(stringDowncase(alStr(alHead(after))), "->"))
 		retok := ((!alTruthy(hasret)) || (pairp(alTail(after)) && pairp(alTail(alTail(after)))))
 		if (!alTruthy(retok)) {
 			return xaeMtpOpaque(f, mlex, env)
 		} else {
 			tpset := func() any { if (pairp(hdr) && (!alTruthy(xaeMtpHoleP(hdr)))) { return xaeMtpHdrTpset(alTail(hdr), map[any]any{}) }; return map[any]any{} }()
 			env1 := xaeModEnvWithTpset(env, tpset)
-			pr := xaeMtpParamsLoop(nth(2, f), sc, alPut(sc, "result", true), mlex, env1, nil)
-			sc1 := alTail(pr)
+			pr := xaeMtpParams(nth(2, f), sc, mlex, env1)
+			bsc := alTail(pr)
 			nhdr := xaeMtpRwHdr(hdr, mlex, env)
-			nret := func() any { if alTruthy(hasret) { return xaeMtpRwRet(alHead(alTail(after)), sc1, mlex, env1) }; return nil }()
+			nret := func() any { if alTruthy(hasret) { return xaeMtpRwRet(alHead(alTail(after)), alPut(bsc, "result", true), mlex, env1) }; return nil }()
 			after1 := func() any { if alTruthy(hasret) { return alTail(alTail(after)) }; return after }()
 			hascap := alAnd(
-				pairp(after1),
+				(!alTruthy(isdm)),
 				func() any {
 					return alAnd(
-						pairp(alTail(after1)),
+						pairp(after1),
 						func() any {
-							return alOr(
-								xaeSymBangP(alHead(after1)),
+							return alAnd(
+								pairp(alTail(after1)),
 								func() any {
-									return alAnd(pairp(alHead(after1)), func() any { return xaeSymBangP(alHead(alHead(after1))) })
+									return alOr(
+										xaeSymBangP(alHead(after1)),
+										func() any {
+											return alAnd(pairp(alHead(after1)), func() any { return xaeSymBangP(alHead(alHead(after1))) })
+										},
+									)
 								},
 							)
 						},
@@ -9059,7 +9160,7 @@ func xaeMtpDef(f any, sc any, mlex any, env any) any {
 				},
 			)
 			rem := func() any { if alTruthy(hascap) { return alTail(after1) }; return after1 }()
-			nbody := xaeMtpList(rem, sc1, mlex, env1)
+			nbody := func() any { if alTruthy(isdm) { return xaeMtpList(rem, bsc, mlex, env1) }; return xaeMtpContractsBody(rem, bsc, mlex, env1, nil) }()
 			wcap := func() any { if alTruthy(hascap) { return alCons(alHead(after1), nbody) }; return nbody }()
 			nrest := func() any { if alTruthy(hasret) { return alCons(alHead(after), alCons(nret, wcap)) }; return wcap }()
 			return alCons(alHead(f), alCons(nhdr, alCons(alHead(pr), nrest)))
@@ -9142,7 +9243,7 @@ func xaeMtpLet(f any, sc any, mlex any, env any) any {
 // Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body.
 func xaeMtpBindForm(f any, sc any, mlex any, env any) any {
 	if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && alTruthy(xaeMtpParamsOk(nth(1, f)))) {
-		pr := xaeMtpParamsLoop(nth(1, f), sc, sc, mlex, env, nil)
+		pr := xaeMtpParams(nth(1, f), sc, mlex, env)
 		return alCons(alHead(f), alCons(alHead(pr), alCons(xaeMtpSub(nth(2, f), sc, mlex, env), xaeMtpList(alTail(alTail(alTail(f))), alTail(pr), mlex, env))))
 	} else {
 		return xaeMtpOpaque(f, mlex, env)
@@ -9254,12 +9355,12 @@ func xaeMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, acc any) any
 	}
 }
 
-// Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+// Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases.
 func xaeMtpCallHead(s any, sc any, env any) any {
 	r := xaeMtpSym(s, sc, env)
 	if (symbolp(r) && alEq(r, s) && (!(s == nil))) {
 		nm := stringDowncase(alStr(s))
-		if ((alHas(sc, nm) == nil) && (alEqual(nm, "xa-try") || alEqual(nm, "error"))) {
+		if ((alHas(sc, nm) == nil) && alTruthy(xaeMtpShieldedBiP(nm))) {
 			return alSym(alCat("__xa_b_", nm))
 		} else {
 			return r
@@ -10142,14 +10243,137 @@ func xaeModEnforcePrivsLoop(forms []any, privmap XaeStrMap, acc []any) []any {
 	}
 }
 
+// Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
+func xaeModImpOnlySet(syms any, acc any) any {
+	if (syms == nil) {
+		return alCons(true, acc)
+	} else if (pairp(syms) && symbolp(alHead(syms)) && (!(alHead(syms) == nil))) {
+		return xaeModImpOnlySet(alTail(syms), alPut(acc, stringDowncase(alStr(alHead(syms))), true))
+	} else {
+		return nil
+	}
+}
+
+// Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising.
+func xaeModImpUnqualOpts(opts any, hasonly any, onlyset any) any {
+	if (opts == nil) {
+		return []any{true, hasonly, onlyset}
+	} else if (!symbolp(alHead(opts))) {
+		return nil
+	} else {
+		ks := stringDowncase(alStr(alHead(opts)))
+		if alEqual(ks, ":as") {
+			return nil
+		} else if alEqual(ks, ":only") {
+			if (alTruthy(hasonly) ||
+				(!pairp(alTail(opts))) ||
+				(!alTruthy(xaeProperListP(alHead(alTail(opts)))))) {
+				return nil
+			} else {
+				os := xaeModImpOnlySet(alHead(alTail(opts)), map[any]any{})
+				if (os == nil) {
+					return nil
+				} else {
+					return xaeModImpUnqualOpts(alTail(alTail(opts)), true, alTail(os))
+				}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing.
+func xaeModImpAddTypes(ks any, expmap any, typmap any, hasonly any, onlyset any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		if (alHas(expmap, k) && ((hasonly == nil) || alHas(onlyset, k))) {
+			ar0 := alGet(typmap, k)
+			ar := func() any { if numberp(ar0) { return ar0 }; return 0 }()
+			return xaeModImpAddTypes(alTail(ks), expmap, typmap, hasonly, onlyset, alPut(acc, k, ar))
+		} else {
+			return xaeModImpAddTypes(alTail(ks), expmap, typmap, hasonly, onlyset, acc)
+		}
+	}
+}
+
+// Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...).
+func xaeModImpTypesStep(impform any, modmap any, typs any) any {
+	if ((!alTruthy(xaeProperListP(impform))) ||
+		(!pairp(alTail(impform))) ||
+		(!symbolp(alHead(alTail(impform))))) {
+		return typs
+	} else {
+		mrec := alGet(modmap, stringDowncase(alStr(alHead(alTail(impform)))))
+		if (mrec == nil) {
+			return typs
+		} else {
+			opts := xaeModImpUnqualOpts(alTail(alTail(impform)), nil, map[any]any{})
+			if (opts == nil) {
+				return typs
+			} else {
+				typmap := alAt(mrec, 2)
+				return xaeModImpAddTypes(mapKeys(typmap), alAt(mrec, 0), typmap, alAt(opts, 1), alAt(opts, 2), typs)
+			}
+		}
+	}
+}
+
+// Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
+// updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
+// structs referencing imported types parse accurately before collision checks.
+func xaeModTopDeclDefs(forms any, modmap any, toptypes any, defs any) any {
+	if (forms == nil) {
+		return defs
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if alEqual(hn, "import") {
+				return xaeModTopDeclDefs(alTail(forms), modmap, xaeModImpTypesStep(f, modmap, toptypes), defs)
+			} else if (alEqual(hn, "struct") || alEqual(hn, "defstruct")) {
+				hinfo := xaeParseTypeHdr(alHead(alTail(f)), "Struct error")
+				sname := alAt(hinfo, 0)
+				d0 := alPut(alPut(alPut(defs, sname, true), alCat("make-", sname), true), alCat(sname, "-p"), true)
+				d1 := func() any {
+					if alTruthy(xaeProperListP(f)) {
+						fields := xaeModRawStructFields(alTail(alTail(f)), xaeTparamSet(alAt(hinfo, 2), map[any]any{}), toptypes)
+						if alTruthy(xaeProperListP(fields)) {
+							return xaeModAddStructDefs(sname, fields, d0)
+						} else {
+							return d0
+						}
+					} else {
+						return d0
+					}
+				}()
+				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, d1)
+			} else if alEqual(hn, "data") {
+				tname := alAt(xaeParseTypeHdr(alHead(alTail(f)), "Data error"), 0)
+				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, alPut(alPut(defs, tname, true), alCat(tname, "-p"), true))
+			} else if alEqual(hn, "type") {
+				aname := alAt(xaeParseTypeAliasHdr(alHead(alTail(f))), 0)
+				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, alPut(defs, aname, true))
+			} else {
+				return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, defs)
+			}
+		} else {
+			return xaeModTopDeclDefs(alTail(forms), modmap, toptypes, defs)
+		}
+	}
+}
+
 // Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
 func xaeExpandModulesWithPrivs(forms any) any {
 	col := xaeModCollectLoop(forms, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{})
 	modmap := alAt(col, 0)
 	privmap := xaeModBuildPrivmapLoop(mapKeys(modmap), modmap, map[any]any{})
+	topdefs := xaeModTopDeclDefs(forms, modmap, alAt(col, 2), alAt(col, 1))
 	env0 := []any{
 		nil,
-		alAt(col, 1),
+		topdefs,
 		alAt(col, 2),
 		alAt(col, 3),
 		map[any]any{},
@@ -10376,7 +10600,7 @@ func xaePvBadValSymP(s any) any {
 	)
 }
 
-// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
+// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases).
 func xaePvBadOpHeadP(s any) any {
 	low := stringDowncase(s)
 	return alOr(
@@ -10388,9 +10612,7 @@ func xaePvBadOpHeadP(s any) any {
 					return alAnd(
 						xaePvXaPfxP(low),
 						func() any {
-							return ((!(alEqual(low, "__xa_vec_lit"))) &&
-								(!(alEqual(low, "__xa_b_xa-try"))) &&
-								(!(alEqual(low, "__xa_b_error"))))
+							return ((!(alEqual(low, "__xa_vec_lit"))) && (xaeShieldedBiAliasName(low) == nil))
 						},
 					)
 				},
@@ -11692,7 +11914,7 @@ func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm 
 			if (symbolp(alHead(x)) &&
 				alTruthy(func() any {
 					sh := stringDowncase(alStr(alHead(x)))
-					return (alEqual(sh, "__xa_vec_lit") || alEqual(sh, "__xa_b_xa-try") || alEqual(sh, "__xa_b_error"))
+					return (alEqual(sh, "__xa_vec_lit") || (!(xaeShieldedBiAliasName(sh) == nil)))
 				}())) {
 				return xaeMacChkOutLoop(alCons(alTail(x), rem), args, mid, am, dids, gm)
 			} else {
@@ -12036,7 +12258,7 @@ func xaeMacUsesMatchCls(cls any, isrecv any, lex any, stk any) any {
 				pairp(alTail(pat))) {
 				return xaeMacUsesMatchCls(alTail(cls), isrecv, lex, alCons(alCons(alHead(alTail(pat)), lex), xaeMacPushLex(crem, lex, stk)))
 			} else {
-				nlex := xaeMacPatLex([]any{pat}, lex)
+				nlex := xaeMacClausePatLex(pat, lex)
 				return xaeMacUsesMatchCls(alTail(cls), isrecv, lex, xaeMacPushLex(crem, nlex, stk))
 			}
 		}
@@ -12319,7 +12541,8 @@ func xaeMacPushAny(xs any, stk any) any {
 	}
 }
 
-// Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped.
+// Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped; a
+// nested `else` binds like any name (a bare top-level `else` head is handled by `xae-mac-clause-pat-lex`).
 func xaeMacPatLex(stk any, lex any) any {
 	if (stk == nil) {
 		return lex
@@ -12330,7 +12553,7 @@ func xaeMacPatLex(stk any, lex any) any {
 			return xaeMacPatLex(rem, lex)
 		} else if symbolp(p) {
 			s := stringDowncase(alStr(p))
-			if (alEqual(s, "_") || alEqual(s, "else")) {
+			if alEqual(s, "_") {
 				return xaeMacPatLex(rem, lex)
 			} else {
 				return xaeMacPatLex(rem, alPut(lex, s, true))
@@ -12345,6 +12568,15 @@ func xaeMacPatLex(stk any, lex any) any {
 		} else {
 			return xaeMacPatLex(rem, lex)
 		}
+	}
+}
+
+// Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler.
+func xaeMacClausePatLex(pat any, lex any) any {
+	if (symbolp(pat) && (!(pat == nil)) && alEqual(stringDowncase(alStr(pat)), "else")) {
+		return lex
+	} else {
+		return xaeMacPatLex([]any{pat}, lex)
 	}
 }
 
@@ -12369,7 +12601,7 @@ func xaeMacExpMatch(cls any, isrecv any, mmap any, lex any, mid any, tot any, me
 				nb, m2, t2 := xaeMacExpList(crem, mmap, lex, m1, t1, menv, nil)
 				return xaeMacExpMatch(alTail(cls), isrecv, mmap, lex, m2, t2, menv, alCons(alCons([]any{alHead(pat), nt}, nb), acc))
 			} else {
-				nlex := xaeMacPatLex([]any{pat}, lex)
+				nlex := xaeMacClausePatLex(pat, lex)
 				if (symbolp(alHead(crem)) &&
 					alEqual(stringDowncase(alStr(alHead(crem))), ":when") &&
 					pairp(alTail(crem)) &&
@@ -15147,7 +15379,7 @@ func xaeMakePureEnv() []any {
 		alSym("proc-wait"),
 		alSym("xa-try"),
 	})
-	return xaeGenvWithBindings(env, bm)
+	return alPut(xaeGenvWithBindings(env, bm), 7, alCons(alSym("pure-env"), nil))
 }
 
 // Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.

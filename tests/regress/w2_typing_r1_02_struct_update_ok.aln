@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,m4b
+(struct (Box a) (val a))
+(struct Row (n i64) (label str))
+
+;; Valid literal writes preserve generic and concrete field types.
+(def update-box ((b (Box i64))) -> (Box i64) (put b 1 42))
+(def update-row ((r Row)) -> Row (vec-set r 2 "updated"))
+
+;; An unchecked slot only gives a plain vector; the original value is unchanged.
+(def rewrite ((b (Box i64)) (i i64)) -> vec (put b i 'changed))
+(def rewrite-row ((r Row) (i i64)) -> vec (vec-set r i "untyped"))
+(def main ()
+  (let* ((b (make-box 1))
+         (r (make-row 2 "original"))
+         (out (rewrite b 0))
+         (out-row (rewrite-row r 1)))
+    (list (box-val (update-box b)) (row-label (update-row r))
+      (vec-ref out 0) (vec-ref out-row 1) (box-val b) (row-n r))))

@@ -2272,10 +2272,10 @@ func xacUxRpcControl(sock string, req string) XacResult[string] {
 	return xacUxRpc(sock, req, "0.5s", "500")
 }
 
-// Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
+// Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons.
 // !caps: !exec
 func xacCompilerFingerprint(compiler string) any {
-	ex := sysExec([]any{"/usr/bin/stat", "-Lc", "%d:%i:%s:%Y:%Z", "--", compiler}, "")
+	ex := sysExec([]any{"/usr/bin/stat", "-Lc", "%d:%i:%s:%Y", "--", compiler}, "")
 	fingerprint := xacTrim(alHead(alTail(ex)))
 	if ((alHead(ex) == 0) && (alLen(fingerprint) > 0)) {
 		return fingerprint

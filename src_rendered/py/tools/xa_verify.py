@@ -829,7 +829,12 @@ def xan_impure_op_p(sym_2):
     if (not symbolp(sym_2)):
         return None
     else:
-        s = string_downcase(str(sym_2))
+        raw = string_downcase(str(sym_2))
+        s = (
+            al_sub(raw, 7, al_len(raw))
+            if ((al_len(raw) > 7) and al_equal(al_sub(raw, 0, 7), "__xa_b_"))
+            else raw
+        )
         return (
             True
             if al_equal(s, "defvar")

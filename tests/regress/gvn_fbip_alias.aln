@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; GVN/CSE vs mutation: in-place FBIP updates of unique vectors, typed vectors and maps must end the
+;; reuse of earlier length/element/key reads; shared (non-unique) originals must keep their old contents.
+(def tr (th) !try (xa-try th))
+
+;; Unique vec: length and element reads before and after an in-place vec-set.
+(def v1 ((v (!vec i64))) -> (list i64)
+  (let* ((n0 (vec-len v)) (a (vec-ref v 0)) (w (vec-set v 0 (+ a 10))) (b (vec-ref w 0)))
+    (list n0 a b (vec-len w) (vec-ref w 0))))
+
+;; Unique i64-vec: in-place set then sum over the updated lanes.
+(def v2 ((v !i64-vec)) -> (list i64)
+  (let* ((a (i64-vec-ref v 1)) (w (i64-vec-set v 1 (* a 3))) (b (i64-vec-ref w 1)))
+    (list a b (i64-vec-len w) (i64-vec-sum w))))
+
+;; Shared f64-vec: the functional update copies, the original keeps 1.5, and -0.0 survives the store.
+(def v3 (v)
+  (let* ((a (f64-vec-ref v 0)) (w (f64-vec-set v 0 -0.0)) (b (f64-vec-ref w 0)))
+    (list a b (f64-vec-ref v 0) (f64-vec-len w) (f64-vec-sum w) (f64->str b))))
+
+;; Shared i32-vec and fresh u8-vec updates.
+(def v4 (v)
+  (let* ((a (i32-vec-ref v 0)) (w (i32-vec-set v 0 (+ a 1))) (x (u8-vec-set (u8-vec-from-list '(1 2 255)) 2 7)))
+    (list a (i32-vec-ref w 0) (i32-vec-ref v 0) (u8-vec-ref x 2) (u8-vec-sum x))))
+
+;; Shared f32-vec update keeps the original lane.
+(def v5 (v)
+  (let* ((a (f32-vec-ref v 1)) (w (f32-vec-set v 1 2.5)))
+    (list a (f32-vec-ref w 1) (f32-vec-ref v 1))))
+
+;; Unique map: get, put, re-get, del and length across in-place updates.
+(def m1 ((m (!map str i64))) -> (list i64)
+  (let* ((a (map-get-or m "k" -1)) (m2 (map-put m "k" (+ a 1))) (b (map-get-or m2 "k" -1)) (m3 (del m2 "k")))
+    (list a b (map-get-or m3 "k" -7) (len m3))))
+
+;; Shared map: the original must still answer the old value after put/del on derived maps.
+(def m2 (m)
+  (let* ((a (get m 'x)) (n (put m 'x 5)) (b (get n 'x)) (c (get m 'x)) (d (del n 'x)))
+    (list a b c (get d 'x) (has m 'x) (has d 'x))))
+
+;; Self-recursive in-place loop over a unique vector, re-reading each element before writing it.
+(def loopset ((v (!vec i64)) (i i64) (n i64)) -> (!vec i64)
+  (if (>= i n) v (loopset (vec-set v i (+ (vec-ref v i) i)) (+ i 1) n)))
+
+;; Shared vector read before and after a functional put on an alias.
+(def alias (v)
+  (let* ((w v) (n (vec-len w)) (u (put w 0 'new)) (a (vec-ref v 0)))
+    (list n a (vec-ref u 0) (vec-len u) (vec-ref w 0))))
+
+;; Entry point; the last probe traps inside the unique update path.
+(def main () !try
+  (list (v1 (vec 1 2 3)) (v2 (i64-vec-from-list '(4 5 6))) (v3 (f64-vec-from-list '(1.5 2.5)))
+        (v4 (i32-vec-from-list '(7 8))) (v5 (f32-vec-from-list '(1.0 1.5)))
+        (m1 (map "k" 1)) (m2 (put (map) 'x 1)) (vec-ref (loopset (vec 1 1 1 1) 0 4) 3)
+        (alias (vec 'old 2)) (tr (lambda () (v1 (vec))))))
