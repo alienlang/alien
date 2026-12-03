@@ -606,9 +606,17 @@
                      (cons (cons (xav-wrap-quotes val q) (car stk)) (cdr stk))
                      (cons 0 (cdr qstk)) symtab2)))))))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xav-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
 ;; Parse an IR dump source string into a list of S-expression forms or an error pair.
 (def xav-parse-sexps (src)
-  (xav-parse-loop src 0 (len src) (list nil) (list 0) (map)))
+  (let ((n (len src)))
+    (xav-parse-loop src (xav-skip-shebang src n) n (list nil) (list 0) (map))))
 
 ;;; ============================================================================
 ;;; Section 3: Runtime Tables, Register Names & Opcode Classification

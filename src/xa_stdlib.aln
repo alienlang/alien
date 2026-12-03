@@ -569,7 +569,15 @@
 
 ;; Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 (def xa-std-parse-lisp (src)
-  (let ((toks (xa-std-tok-loop src 0 (string-length src) nil)))
+  (let* ((n (string-length src))
+         (start
+           (if (and (>= n 2)
+                    (equal (char-code (string-ref src 0)) 35)
+                    (equal (char-code (string-ref src 1)) 33))
+             (let ((nl (xa-std-skip-comment src 2 n)))
+               (if (< nl n) (+ nl 1) n))
+             0))
+         (toks (xa-std-tok-loop src start n nil)))
     (xa-std-parse-loop toks (list nil) (list 0) (list nil))))
 
 ;; ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----

@@ -2022,9 +2022,16 @@
            (t (xaire-check-bal-loop s (fx+ i 1) n (fx- depth 1) nil))))
         (t (xaire-check-bal-loop s (fx+ i 1) n depth nil))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xaire-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (char-code-at s 0) 35) (fx= (char-code-at s 1) 33))
+    (xaire-skip-cmt-bal s 2 n)
+    0))
+
 ;; Runs delimiter balance pre-checking before invoking host parse-lisp, returning a parse result pair.
 (def xaire-safe-parse-lisp (src)
-  (let ((chk (xaire-check-bal-loop src 0 (len src) 0 nil)))
+  (let* ((n (len src))
+         (chk (xaire-check-bal-loop src (xaire-skip-shebang src n) n 0 nil)))
     (if (xaire-err-p chk) chk (xaire-ok (parse-lisp src)))))
 
 ;; Recognizes valid AIR scalar type names (val, i64/i32/i16/i8, f64/f32, ptr, b1).

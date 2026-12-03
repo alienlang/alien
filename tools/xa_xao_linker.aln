@@ -2237,11 +2237,19 @@
                  (t
                   (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))))))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xal-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
 ;; Run the single-pass signature scanner over a source string to produce module/signature metadata.
 (def xal-scan-sigs (src) !try
-  (xal-scan-loop
-    src 0 (len src) 0 nil 0 0 "" 0 (map) (map) nil (map)
-    (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map))))
+  (let ((n (len src)))
+    (xal-scan-loop
+      src (xal-skip-shebang src n) n 0 nil 0 0 "" 0 (map) (map) nil (map)
+      (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map)))))
 
 ;; Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 (def xal-pack-top-ord-loop (xs acc)
@@ -5101,7 +5109,10 @@
 
 ;; Fast prescan deciding whether a source unit may declare a defmacro requiring cross-file macro expansion.
 (def xal-may-have-defmacro-p (s)
-  (if (null s) nil (xal-may-have-defmacro-loop s 0 (len s) t)))
+  (if (null s)
+    nil
+    (let ((n (len s)))
+      (xal-may-have-defmacro-loop s (xal-skip-shebang s n) n t))))
 
 ;; Check all TOCTOU-verified manifest sources to see if any unit contains a defmacro.
 (def xal-any-has-defmacro-loop (fstats) (!fs-ro !try)
@@ -6201,11 +6212,19 @@
                 "sample: string/comment/bar-token text leaked into references")
                (t nil)))
          (cp (xal-rc-corpus-path))
-         (e3 (if (null cp) nil (xal-rc-check-text "corpus" (read-file cp)))))
+         (e3 (if (null cp) nil (xal-rc-check-text "corpus" (read-file cp))))
+         (sb-src "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n")
+         (e4 (xal-rc-check-text "shebang" sb-src))
+         (sb-refs (at (xal-scan-sigs sb-src) 3))
+         (e5 (if (or (has sb-refs "in-shebang") (has sb-refs "alien-run"))
+               "shebang: shebang line text leaked into references"
+               nil)))
     (cond
       ((not (null e1)) e1)
       ((not (null e2)) e2)
       ((not (null e3)) e3)
+      ((not (null e4)) e4)
+      ((not (null e5)) e5)
       (t nil))))
 
 ;; Execute the full XAO1/XAO6/ELF64 linker self-test, linking and running a synthetic x86-64 binary expecting exit code 42.

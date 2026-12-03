@@ -11201,6 +11201,27 @@
     (mov-ri 6 16)
     (call "rt_intern_buf")
     (mov-mr 5 -120 0)
+    (mov-rm 8 5 -40)
+    (lea-rm 8 8 14)
+    (mov-rm 10 5 -144)
+    (cmp-ri 10 2)
+    (jcc "b" "rt_pl_loop")
+    (movzx-rm8 0 8 0)
+    (cmp-ri 0 35)
+    (jcc "ne" "rt_pl_loop")
+    (movzx-rm8 0 8 1)
+    (cmp-ri 0 33)
+    (jcc "ne" "rt_pl_loop")
+    (mov-ri 9 2)
+    (label "rt_pl_shebang")
+    (cmp-rr 9 10)
+    (jcc "ae" "rt_pl_shebang_done")
+    (movzx-rx8 0 8 9)
+    (add-ri 9 1)
+    (cmp-ri 0 10)
+    (jcc "ne" "rt_pl_shebang")
+    (label "rt_pl_shebang_done")
+    (mov-mr 5 -152 9)
     (label "rt_pl_loop")
     (call "rt_sandbox_tick")
     (mov-rm 8 5 -40)
@@ -45892,7 +45913,15 @@
 
 ;; Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
 (def xa-std-parse-lisp (src)
-  (let ((toks (xa-std-tok-loop src 0 (string-length src) nil)))
+  (let* ((n (string-length src))
+         (start
+           (if (and (>= n 2)
+                    (equal (char-code (string-ref src 0)) 35)
+                    (equal (char-code (string-ref src 1)) 33))
+             (let ((nl (xa-std-skip-comment src 2 n)))
+               (if (< nl n) (+ nl 1) n))
+             0))
+         (toks (xa-std-tok-loop src start n nil)))
     (xa-std-parse-loop toks (list nil) (list 0) (list nil))))
 
 ;; ---- Symbol printing: |bars| only when the plain name would not read back as the same symbol ----
@@ -46604,7 +46633,7 @@
     (cons
       "        `let ``atom `xa-std-parse-atom val$$$\n                          `xa-std-attach atom stk kstk qstk rem$$$$$$$$$$$$$$\n\n`defun xa-std-parse-rparen `rem stk kstk qstk$\n  `if `null `cdr stk$$\n    `error \"Unexpected '$'\"$\n    `if `not `null `car qstk$$$\n      `error \"Dangling quote before '$'\"$")
     (cons
-      "\n      `let ``closed `xa-std-close-frame `car kstk$ `car stk$$$$\n        `xa-std-attach closed `cdr stk$ `cdr kstk$ `cdr qstk$ rem$$$$$\n\n`defun xa-std-parse-lisp `src$\n  `let ``toks `xa-std-tok-loop src 0 `string-length src$ nil$$$\n    `xa-std-parse-loop toks `list nil$ `list 0$ `list nil$$$$\n\n\n`defun")
+      "\n      `let ``closed `xa-std-close-frame `car kstk$ `car stk$$$$\n        `xa-std-attach closed `cdr stk$ `cdr kstk$ `cdr qstk$ rem$$$$$\n\n`defun xa-std-parse-lisp `src$\n  `let ``n `string-length src$$$\n    `let ``start `if `and `>= n 2$ `and `equal `char-code `string-ref src 0$$ 35$ `equal `char-code `string-ref src 1$$ 33$$$ `let ``nl `xa-std-skip-comment src 2 n$$$ `if `< nl n$ `+ nl 1$ n$$ 0$$$\n      `let ``toks `xa-std-tok-loop src start n nil$$$\n        `xa-std-parse-loop toks `list nil$ `list 0$ `list nil$$$$$$\n\n\n`defun")
     (cons
       " xa-std-f64v-name-p `s$\n  `if `>= `len s$ 10$ `equal `substring s 0 10$ \"#<f64-vec:\"$ nil$$\n\n`defun xa-std-kr-tail `v$\n  `let ``s `format-sexp v$$$\n    `let ``c `char-code-at s 0$$$\n      `let ``n `len s$$$\n        `if `equal c 34$\n          8\n          `if `equal c 35$\n            `if `xa-std-f64v-name-p s$\n              11\n              `if `and `>= n 10$ `equal `substring s 0 10$ \"#<f32-vec:\"$$\n                12\n                `if `and `>= n 10$ `equal `substring s 0 10$ \"#<i32-vec:\"$$\n                  13\n                  `if `and `>= n 9$ `equal `substring s 0 9$ \"#<u8-vec:\"$$\n                    14\n                    10$$$$\n            1$$$$$$\n\n`defun xa-std-kr `v$\n  `if `number")
     (cons
@@ -78146,6 +78175,17 @@
                (qstk val (nil))
                (cur_q val (nil))
                (idx i64 0))
+          ;; Unix #! shebang line at byte offset 0 only: skip up to and including first '\n' (or EOF)
+          (if (>= slen 2)
+            (let ((sb_p i64 (+ (- (val->i64 src) 2) 16)))
+              (if (and (== (zext i64 (load i8 (i64->ptr sb_p) 0)) 35)
+                       (== (zext i64 (load i8 (i64->ptr sb_p) 1)) 33))
+                (progn
+                  (set! idx 2)
+                  (while (< idx slen)
+                    (let ((ch i64 (zext i64 (load i8 (i64->ptr sb_p) idx))))
+                      (set! idx (+ idx 1))
+                      (if (== ch 10) (break))))))))
           (while (< idx slen)
             (call-void "rt_w1s_sb_tick")
             (let ((base_p i64 (+ (- (val->i64 src) 2) 16)))

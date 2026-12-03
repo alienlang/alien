@@ -3389,9 +3389,19 @@
         (t
          (xac-may-have-defmacro-loop s (fx+ i 1) n nil))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xac-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
 ;; Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 (def xac-may-have-defmacro-p (s)
-  (if (null s) nil (xac-may-have-defmacro-loop s 0 (len s) t)))
+  (if (null s)
+    nil
+    (let ((n (len s)))
+      (xac-may-have-defmacro-loop s (xac-skip-shebang s n) n t))))
 
 ;; Remove the temporary directory created for macro-expanded source.
 (def xac-cleanup-mac (mpair) !exec
@@ -3961,14 +3971,18 @@
                       (cons 'err "output aliases an imported source")
                       (cons 'mods (append mods (list (cons entry-path src)))))))))))))))
 
-;; Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string.
+;; Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
+;; stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
 (def xac-concat-pair-contents-loop (pairs acc)
   (if (null pairs)
     (bytes-concat (reverse acc))
-    (let* ((txt (cdr (car pairs)))
-           (n (len txt))
+    (let* ((raw (cdr (car pairs)))
+           (n (len raw))
+           (sb (xac-skip-shebang raw n))
+           (txt (if (fx> sb 0) (cat "\n" (sub raw sb n)) raw))
+           (tn (len txt))
            (acc1 (cons txt acc))
-           (acc2 (if (and (fx> n 0) (fx= (at txt -1) 10)) acc1 (cons "\n" acc1))))
+           (acc2 (if (and (fx> tn 0) (fx= (at txt -1) 10)) acc1 (cons "\n" acc1))))
       (xac-concat-pair-contents-loop (cdr pairs) acc2))))
 
 ;; Return the entry file directly when self-contained, or materialize a temp bundle combining all resolved imports.
@@ -5554,7 +5568,7 @@
 ;; own reader (builtin parse-lisp) on tests/reader_corpus.aln and the embedded snippets below.
 ;; ---------------------------------------------------------------------------
 
-;; Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test.
+;; Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
 (def xac-rc-snippets ()
   (list "(def f (x) (+ x 1) '|;| (+ x 1000))"
         "(def zz () '|nil)|) (def y () 1)"
@@ -5564,6 +5578,15 @@
         "; only a comment |\n"
         "`(a ,x ,@xs) `(a `(b ,(c ,d)))"
         "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)"
+        "#!/usr/bin/env alien-run\n(+ 1 2)"
+        "#!/bin/sh"
+        "#!/bin/sh\n; comment\n(list 1 2)"
+        "#!/bin/sh (unclosed \"quote\n(+ 3 4)"
+        " #!/bin/sh\n(a)"
+        "(a)\n#!/bin/sh"
+        (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "#!/bin/sh\n(a)")
+        " #!/bin/sh (\n1"
+        "(a)\n#!/bin/sh (\n"
         (cat "(a" (bytes-byte 12) "b" (bytes-byte 11) "c " (bytes-byte 194) (bytes-byte 160) "d " (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "e)")
         (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "(a) (b)")
         (cat "(a) ; c" (bytes-byte 13) "(b)" (bytes-byte 10) "(d)")
@@ -5571,9 +5594,14 @@
         "(a" "\"abc" "(a |b)" ")" "#(a . b)" "'" "(a '(" "|"))
 
 ;; Agreed behaviour (readers review): these must be ACCEPTED by the native reader (agreement alone would also
-;; pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n.
+;; pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n;
+;; `#!` at byte offset 0 skips to `\n` or EOF.
 (def xac-rc-must-parse-p () !try
   (xac-rc-must-parse-loop (list "`(a ,x ,@xs) `(a `(b ,(c ,d)))" "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)"
+                                "#!/usr/bin/env alien-run\n(+ 1 2)"
+                                "#!/bin/sh"
+                                "#!/bin/sh\n; comment\n(list 1 2)"
+                                "#!/bin/sh (unclosed \"quote\n(+ 3 4)"
                                 (cat "(a" (bytes-byte 12) "b" (bytes-byte 11) "c)")
                                 (cat "(" (bytes-byte 194) (bytes-byte 160) "d)")
                                 (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "(a) (b)")
@@ -5586,15 +5614,31 @@
     ((eq (at (xa-try (lambda () (parse-lisp (car items)))) 0) 'ok) (xac-rc-must-parse-loop (cdr items)))
     (t nil)))
 
-;; Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases.
+;; Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases.
 (def xac-rc-form-count-ok-p () !try
   (let ((a (xa-try (lambda () (parse-lisp (cat "(a" (bytes-byte 12) "b)")))))
         (c (xa-try (lambda () (parse-lisp (cat "(a) ; c" (bytes-byte 13) "(b)" (bytes-byte 10) "(d)")))))
-        (q (xa-try (lambda () (parse-lisp "'(a,b)")))))
+        (q (xa-try (lambda () (parse-lisp "'(a,b)"))))
+        (sb1 (xa-try (lambda () (parse-lisp "#!/usr/bin/env alien-run\n(+ 1 2)"))))
+        (sb0 (xa-try (lambda () (parse-lisp "#!/bin/sh"))))
+        (sbs (xa-try (lambda () (parse-lisp " #!/bin/sh\n(a)"))))
+        (sb2 (xa-try (lambda () (parse-lisp "(a)\n#!/bin/sh"))))
+        (sbb (xa-try (lambda () (parse-lisp (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "#!/bin/sh\n(a)")))))
+        (sbe1 (xa-try (lambda () (parse-lisp " #!/bin/sh (\n1"))))
+        (sbe2 (xa-try (lambda () (parse-lisp "(a)\n#!/bin/sh (\n")))))
     (and (eq (at a 0) 'ok) (eq (at c 0) 'ok) (eq (at q 0) 'ok)
+         (eq (at sb1 0) 'ok) (eq (at sb0 0) 'ok)
+         (eq (at sbs 0) 'ok) (eq (at sb2 0) 'ok) (eq (at sbb 0) 'ok)
+         (not (eq (at sbe1 0) 'ok)) (not (eq (at sbe2 0) 'ok))
          (fx= (len (car (at a 1))) 1)
          (fx= (len (at c 1)) 2)
-         (fx= (len (cadr (car (at q 1)))) 2))))
+         (fx= (len (cadr (car (at q 1)))) 2)
+         (fx= (len (at sb1 1)) 1)
+         (equal (car (at sb1 1)) '(+ 1 2))
+         (null (at sb0 1))
+         (fx= (len (at sbs 1)) 2)
+         (fx= (len (at sb2 1)) 2)
+         (fx= (len (at sbb 1)) 2))))
 
 ;; Check that two parsed ASTs are structurally equal and format identically via format-program.
 (def xac-rc-same (a b)
@@ -5637,7 +5681,18 @@
                       (not (xac-may-have-import-p "(def a () 1)"))))
          (cp (xac-rc-corpus-path))
          (e2 (if (null cp) nil (xac-rc-check (read-file cp))))
-         (e3 (if (and (xac-rc-must-parse-p) (xac-rc-form-count-ok-p)) nil "agreed reader syntax or whitespace bytes not accepted")))
+         (e3 (if (and (xac-rc-must-parse-p) (xac-rc-form-count-ok-p)) nil "agreed reader syntax or whitespace bytes not accepted"))
+         (b-ok (let* ((b1 (xac-concat-pair-contents-loop
+                            (list (cons "a.aln" "(module a (export f) (def f () 1))")
+                                  (cons "b.aln" "#!/usr/bin/env alien\n(import a)\n(def main () (a/f))"))
+                            nil))
+                      (p1 (xa-try (lambda () (parse-lisp b1))))
+                      (b2 (xac-concat-pair-contents-loop
+                            (list (cons "a.aln" "#!/bin/sh\n#!/not-a-shebang\n(a)"))
+                            nil))
+                      (p2 (xa-try (lambda () (parse-lisp b2)))))
+                 (and (eq (at p1 0) 'ok) (fx= (len (at p1 1)) 3)
+                      (eq (at p2 0) 'ok) (fx= (len (at p2 1)) 2)))))
     (progn
       (if (null cp)
         (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
@@ -5645,7 +5700,8 @@
       (print (cat (if (null e1) "[PASS] " "[FAIL] ") "reader-snippets" (if (null e1) "" (cat ": " e1))))
       (print (cat (if (null e3) "[PASS] " "[FAIL] ") "reader-agreed-syntax" (if (null e3) "" (cat ": " e3))))
       (print (cat (if imp-ok "[PASS] " "[FAIL] ") "import-prescan sees import after |...| tokens"))
-      (if (and (null e1) (null e2) (null e3) imp-ok) 0 1))))
+      (print (cat (if b-ok "[PASS] " "[FAIL] ") "bundle-concat strips per-file byte-0 shebangs safely"))
+      (if (and (null e1) (null e2) (null e3) imp-ok b-ok) 0 1))))
 
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () (!io !fs !net !exec !try)
