@@ -1773,6 +1773,7 @@ theorem isIntRes_evalAdd (a b : EvalRes) : isIntRes (evalAdd a b) := by
     cases b.primary? with
     | none => trivial
     | some vb =>
+      dsimp only
       cases asInt? va with
       | none => trivial
       | some x =>
@@ -1788,6 +1789,7 @@ theorem isIntRes_evalSub (a b : EvalRes) : isIntRes (evalSub a b) := by
     cases b.primary? with
     | none => trivial
     | some vb =>
+      dsimp only
       cases asInt? va with
       | none => trivial
       | some x =>
@@ -1803,6 +1805,7 @@ theorem isIntRes_evalMul (a b : EvalRes) : isIntRes (evalMul a b) := by
     cases b.primary? with
     | none => trivial
     | some vb =>
+      dsimp only
       cases asInt? va with
       | none => trivial
       | some x =>

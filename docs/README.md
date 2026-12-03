@@ -1,3 +1,5 @@
+<p><img src="assets/alien-logo.svg" alt="Alien logo" width="44"></p>
+
 # Alien Documentation
 
 Start with the [README](../README.md) for highlights, runnable examples, quickstart commands, and headline benchmarks. Use the pages below for guides, API lookups, security/verification contracts, and compiler internals.
@@ -21,4 +23,5 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 - **[Benchmark Methodology](../bench/BENCHMARK.md)** — 4-language Mini-Alien benchmark methodology, optimization history, and full records ([`bench/SPEC.md`](../bench/SPEC.md)).
 - **[Rendered Source Views](../src_rendered/)** — Auto-generated human-readable views of the Alien compiler, tools, stdlib, and examples in Python, JavaScript, TypeScript, Rust, Go, and Erlang (`make render-src`).
 - **[Examples](../examples/)** — Runnable `.aln` demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
+- **[Brand & Logo Assets](assets/alien-logo.svg)** — Scalable SVG marks ([color](assets/alien-logo.svg), [monochrome](assets/alien-logo-mono.svg)), light/dark horizontal lockups ([light](assets/alien-lockup-light.svg), [dark](assets/alien-lockup-dark.svg)), and the 4-size pure-ASCII ladder ([`alien-logo-ascii.txt`](assets/alien-logo-ascii.txt)).
 - **[Bootstrap Guide](../bootstrap/README.md)** — One-time cold Stage-0 C11 bootstrap instructions.
