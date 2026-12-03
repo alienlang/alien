@@ -1,0 +1,291 @@
+;;; src/xa_acr_compile.aln -- Full ACR M:N green-actor compiler pipeline
+;;; Assumes src/xa_compiler_all.aln + driver.aln + x64-switch.aln + acr-runtime.aln + acr-pass.aln are loaded before it.
+;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion, no stock edits).
+
+;;; ============================================================================
+;;; 1. Lowered Handwritten-ASM Call Signature Verifier
+;;; ============================================================================
+
+;; Look up a statically named handwritten ASM root entry (name ptypes rtypes) in roots, or nil.
+(def- xa-acr-c-asm-root (roots name)
+  (cond
+    ((null roots) nil)
+    ((equal name (car (car roots))) (car roots))
+    (t (xa-acr-c-asm-root (cdr roots) name))))
+
+;; Verify lowered SSA argument types match the exact expected native ABI parameter types.
+(def- xa-acr-c-asm-args-match (args types table)
+  (cond
+    ((null args) (null types))
+    ((null types) nil)
+    ((equal (xa-air-v-op-type (car args) table) (car types))
+     (xa-acr-c-asm-args-match (cdr args) (cdr types) table))
+    (t nil)))
+
+;; Check a lowered call or tailcall against declared handwritten ASM root signatures.
+(def- xa-acr-c-asm-sig-ok (args rets table roots)
+  (let ((root (xa-acr-c-asm-root roots (xa-air-v-callee-name args))))
+    (or (null root)
+        (and (equal (nth 2 root) rets)
+             (xa-acr-c-asm-args-match (cdr args) (nth 1 root) table)))))
+
+;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
+(def- xa-acr-c-check-asm-insts (is i n table roots)
+  (if (fx>= i n)
+    t
+    (let* ((ins (xa-air-v-inst-at is i))
+           (op (xa-air-inst-op ins)))
+      (if (and (xa-air-v-any-call-op-p op)
+               (not (xa-acr-c-asm-sig-ok (xa-air-inst-args ins)
+                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots)))
+        (error (cat "acr-compile: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
+        (xa-acr-c-check-asm-insts is (fx+ i 1) n table roots)))))
+
+;; Walk all blocks and tailcall terminators of one AIR-L function to verify ASM root signatures.
+(def- xa-acr-c-check-asm-blocks (bs i n table rets roots)
+  (if (fx>= i n)
+    t
+    (let* ((b (xa-air-v-blk-at bs i))
+           (is (xa-air-blk-insts b))
+           (term (xa-air-blk-term b))
+           (op (xa-air-term-op term)))
+      (xa-acr-c-check-asm-insts is 0 (xa-air-v-ninsts is) table roots)
+      (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
+               (not (xa-acr-c-asm-sig-ok (xa-air-term-args term) rets table roots)))
+        (error (cat "acr-compile: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
+        (xa-acr-c-check-asm-blocks bs (fx+ i 1) n table rets roots)))))
+
+;; Check every lowered optional runtime routine against declared handwritten ASM root signatures.
+(def- xa-acr-c-check-asm-calls (fs roots)
+  (if (null fs)
+    t
+    (let* ((f (car fs))
+           (bs (xa-air-fn-blocks f)))
+      (xa-acr-c-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots)
+      (xa-acr-c-check-asm-calls (cdr fs) roots))))
+
+;;; ============================================================================
+;;; 2. User Codegen with Post-RA Preemption CFG Verification
+;;; ============================================================================
+
+;; Optimize one compiled x86-64 user function IR list using -O2 or module-configured peephole rules.
+(def- xa-acr-c-peephole (ir-list cmod o2-p)
+  (if o2-p
+    (xa-peephole-o2 ir-list)
+    (xa-peephole-for-mod ir-list cmod)))
+
+;; Run post-RA preemption CFG verification on one user function IR list when preempt-p is truthy.
+(def- xa-acr-c-verify-user-ir (fname ir-list preempt-p)
+  (if (null preempt-p)
+    t
+    (let ((vr (xa-acr-verify-post-ra-cfg fname ir-list)))
+      (if (and (pairp vr) (car vr))
+        t
+        (error (cat "acr-compile: post-RA CFG verification failed in " fname))))))
+
+;; Compile non-top user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
+;; peephole-optimize, and stream into sst.
+(def- xa-acr-c-compile-user-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p sst)
+  (if (null funcs)
+    (cons cmod sst)
+    (let* ((afn (car funcs))
+           (fname (xa-air-fn-name afn))
+           (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (opt (xa-acr-c-peephole ir-list new-cmod o2-p)))
+          (xa-acr-c-verify-user-ir fname opt preempt-p)
+          (xa-acr-c-compile-user-fns (cdr funcs) fn-lbl-map data-map
+            (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
+            (xa-stream-add-fn-ir opt 4194304 sst)))))))
+
+;; Compile separated top-init user AIR-L functions through stock xa-be-x64-compile-fn, verify post-RA CFG,
+;; and collect peepholed IR lists while accumulating interned literals in cmod.
+(def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p acc)
+  (if (null funcs)
+    (cons cmod (reverse acc))
+    (let* ((afn (car funcs))
+           (fname (xa-air-fn-name afn))
+           (res (xa-be-x64-compile-fn afn fn-lbl-map data-map cmod nil)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-cmod (nth 1 payload))
+               (opt (xa-acr-c-peephole ir-list new-cmod o2-p)))
+          (xa-acr-c-verify-user-ir fname opt preempt-p)
+          (xa-acr-c-compile-top-fns (cdr funcs) fn-lbl-map data-map
+            (xa-cmod-upd new-cmod :code nil) o2-p preempt-p
+            (cons opt acc)))))))
+
+;;; ============================================================================
+;;; 3. Full ACR Compilation Pipeline (Trusted Bundled Manifest Only)
+;;; ============================================================================
+
+;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
+(def- xa-acr-c-drop-dio-epoll-forms (forms acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (is-ep (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine")
+                       (pairp (cdr f)) (equal (nth 1 f) "rt_acr_epoll_wait_fd"))))
+      (xa-acr-c-drop-dio-epoll-forms (cdr forms) (if is-ep acc (cons f acc))))))
+
+;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
+(def- xa-acr-c-drop-dio-epoll-sigs (sigs acc)
+  (if (null sigs)
+    (reverse acc)
+    (let ((s (car sigs)))
+      (xa-acr-c-drop-dio-epoll-sigs (cdr sigs)
+        (if (equal (car s) "rt_acr_epoll_wait_fd") acc (cons s acc))))))
+
+;; Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
+(def- xa-acr-c-legacy-epoll-wait-asm ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_sys_epoll_wait")
+      (mov-rr 10 1)
+      (mov-ri 0 232)
+      (syscall)
+      (ret))))
+
+;; Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation.
+(def- xa-acr-c-full-manifest ()
+  (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
+         (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
+         (all-forms (xa-append-fast (xa-acr-rt-forms)
+                      (xa-append-fast dio-forms (xa-acr-reactor-forms))))
+         (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
+                     (xa-append-fast dio-sigs (xa-acr-reactor-expected-sigs))))
+         (all-asm (xa-append-fast (xa-acr-rt-asm-ir)
+                    (xa-append-fast (xa-acr-reactor-x64-asm-ir) (xa-acr-c-legacy-epoll-wait-asm))))
+         (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
+                      (xa-append-fast (xa-acr-reactor-asm-roots)
+                        (list (list "rt_acr_sys_epoll_wait"
+                                (list "i64" "i64" "i64" "i64") (list "i64"))))))
+         (all-data (xa-append-fast (xa-acr-rt-data-ir)
+                     (xa-append-fast (xa-acr-dio-data-ir) (xa-acr-reactor-data-ir))))
+         (all-dlbls (xa-append-fast (xa-acr-rt-data-labels)
+                      (xa-append-fast (xa-acr-dio-data-labels) (xa-acr-reactor-data-labels))))
+         (all-relocs (xa-append-fast (xa-acr-rt-reloc-targets)
+                       (xa-append-fast (xa-acr-dio-reloc-targets) (xa-acr-reactor-reloc-targets)))))
+    (xa-acr-mk-manifest "xa_acr_runtime_dio_reactor"
+      all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
+
+;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
+;; Rejects JIT-host programs fail-closed, runs audit/rewrite + preemption poll pass, live-lowers the
+;; validated ACR runtime manifest, tree-shakes stock runtime via merged refs, verifies every user
+;; function post-RA CFG when preempt-p is truthy, and emits extended static .data.
+(def- xa-acr-compile-user-forms (forms o2-p preempt-p) (!jit !io !try)
+  (let* ((s1 (xa-air-m4b-stage1-user forms "all" t t o2-p))
+         (top-fn (nth 0 s1))
+         (fn-lbl-map0 (nth 1 s1))
+         (cmod0b (nth 2 s1))
+         (data-map (nth 3 s1))
+         (lmod0 (nth 4 s1))
+         (uses-jit-p (nth 5 s1))
+         (bclo-refs0 (nth 6 s1)))
+    (if uses-jit-p
+      (error "acr-compile: JIT-host compilation is not supported by the ACR runtime")
+      (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
+             (lmod1 (nth 0 pass-res))
+             (bclo-refs1 (nth 1 pass-res))
+             (fn-lbl-map (xa-acr-reactor-bclo-fn-lbls
+                           (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0))))
+             (man (xa-acr-c-full-manifest))
+             (vr (xa-acr-validate-manifest man)))
+        (cond
+          ((not (xa-acr-ok-p vr))
+           (error (cdr vr)))
+          ((not (null (xa-acr-man-bridge-map man)))
+           (error "acr-compile: unexpected bridge-map in bundled ACR runtime manifest"))
+          (t
+           (let* ((vv (cdr vr))
+                  (opt-data (nth 0 vv))
+                  (opt-rforms (nth 1 vv))
+                  (opt-sigs (nth 2 vv))
+                  (opt-lbls (nth 3 vv))
+                  (asm-norm (nth 4 vv))
+                  (data-norm (nth 5 vv))
+                  ;; Live-lower optional Alien-S v2 runtime routines (never touching x64 templates).
+                  (stock-raw (xa-air-rt-full-raw-and-lbl-map))
+                  (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+                  (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
+                  (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+                  (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+                  (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+                  (ver (xa-air-verify-mod-opts opt-lmod t)))
+             (if (null (nth 0 ver))
+               (error (cat "acr-compile: optional AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
+               (let* ((user-lfuncs (xa-air-mod-funcs lmod1))
+                      ;; Stage 2a: untouched stock runtime shaken from merged user + opt-fns + ASM refs.
+                      (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                      (u-refs1 (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0))
+                      (asm-refs (xa-acr-rt-stock-asm-refs))
+                      (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
+                      (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b nil bclo-refs1 nil nil))
+                      (cmod0d (nth 0 s2))
+                      (sst2 (nth 1 s2))
+                      (bclo-refs (nth 2 s2))
+                      ;; Stage 2b: compile optional ACR runtime routines and stream handwritten ASM IR.
+                      (opt-dm (xa-be-x64-build-data-map-loop opt-data (map)))
+                      (opr (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))
+                      (cmod-opt (xa-cmod-upd (car opr) :code nil))
+                      (sst-opt0 (cdr opr))
+                      (sst-opt (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
+                      ;; Stage 3: compile user functions (split top-init), verify post-RA CFG, emit init & ELF.
+                      (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
+                      (fpr (xa-acr-c-compile-user-fns (car f-sp) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt))
+                      (cmod1 (xa-cmod-upd (car fpr) :code nil))
+                      (sst3 (cdr fpr))
+                      (tpr (xa-acr-c-compile-top-fns (cdr f-sp) fn-lbl-map data-map cmod1 o2-p preempt-p nil))
+                      (ipr (xa-air-m4b-compile-init-program (car tpr) top-fn sst3))
+                      (modf (car ipr))
+                      (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr)))
+                      (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
+                      (rtdata0 (xa-air-m4b-rt-data-opts bclo-refs-f nil))
+                      (rtdata (if (null data-norm)
+                                rtdata0
+                                (xa-append-fast rtdata0 (cons (list (xa-op-id "align8")) data-norm))))
+                      (udata (xa-build-user-data modf)))
+                 (xa-stream-finish-elf-opts sstf rtdata udata 0 nil))))))))))
+
+;;; ============================================================================
+;;; 4. Public Compiler Entrypoints & Aggregated Self-Test
+;;; ============================================================================
+
+;; Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
+(def xa-acr-compile-elf-packed (forms) (!jit !io !try)
+  (xa-acr-compile-user-forms forms nil t))
+
+;; Compile user Alien forms with the preemptive ACR green-actor runtime at -O2 into a packed ELF64.
+(def xa-acr-compile-elf-o2-packed (forms) (!jit !io !try)
+  (xa-acr-compile-user-forms forms t t))
+
+;; Compile user Alien forms with the cooperative (no-preempt ablation) ACR runtime at -O1 into a packed ELF64.
+(def xa-acr-compile-elf-coop-packed (forms) (!jit !io !try)
+  (xa-acr-compile-user-forms forms nil nil))
+
+;; Print one self-test result line cleanly regardless of whether the check returned a string or value.
+(def- xa-acr-c-show-selftest (res) !io
+  (print (if (stringp res) res (str res))))
+
+;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass).
+(def xa-acr-selftest-all () (!jit !io !try)
+  (let* ((r1 (xa-acr-selftest-manifest))
+         (_1 (xa-acr-c-show-selftest r1))
+         (r2 (xa-acr-selftest-asm-signature))
+         (_2 (xa-acr-c-show-selftest r2))
+         (r3 (xa-acr-selftest-runtime))
+         (_3 (xa-acr-c-show-selftest r3))
+         (r4 (xa-acr-selftest-dirty-io))
+         (_4 (xa-acr-c-show-selftest r4))
+         (r5 (xa-acr-selftest-reactor))
+         (_5 (xa-acr-c-show-selftest r5))
+         (r6 (xa-acr-selftest-pass))
+         (_6 (xa-acr-c-show-selftest r6)))
+    "acr-selftest-all ok (6/6)"))

@@ -978,7 +978,7 @@ export function xatFirstErr(errs: unknown): unknown {
   }
 }
 
-/** Return the canonical 23-module concatenation order for assembling `src/xa_compiler_all.aln`. */
+/** Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`. */
 export function xatCompilerModules(): unknown {
   return [
     "xa_ir_asm",
@@ -1003,7 +1003,17 @@ export function xatCompilerModules(): unknown {
     "xa_be_a64",
     "xa_comp_analysis",
     "xa_comp_expr",
-    "xa_comp_mod"
+    "xa_comp_mod",
+    "xa_acr_driver",
+    "xa_acr_x64_switch",
+    "xa_acr_a64_switch",
+    "xa_acr_links",
+    "xa_acr_runtime",
+    "xa_acr_dirty_io",
+    "xa_acr_reactor",
+    "xa_acr_pass",
+    "xa_acr_compile",
+    "xa_acr_compile_a64"
   ];
 }
 
@@ -2601,7 +2611,7 @@ export function xatPhase0Wave12Selfcheck(): unknown {
   }
 }
 
-/** Phase 0: verify 23-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
+/** Phase 0: verify 33-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions. */
 /** @caps (!io !fs-ro !exec) */
 export function xatRunPhase0(cfg: unknown): unknown {
   const t0 = sysTimeNs();
@@ -2612,7 +2622,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
   const assembled = xatReadModsLoop(dir, xatCompilerModules(), null);
   const existing = (al_truthy(xatStatExists(allPath)) ? readFile(allPath) : "");
   if (((!(al_equal(existing, ""))) && (!(al_equal(assembled, existing))))) {
-    return ("Phase 0: 23-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
+    return ("Phase 0: 33-module concat != xa_compiler_all.aln (" + String(al_len(assembled)) + " vs " + String(al_len(existing)) + ")");
   } else {
     const rawForms = xaStdParseLisp(assembled);
     const hasMac = xatFormsHasDefmacro(rawForms);
@@ -2678,7 +2688,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
-            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "23-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
+            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "33-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
             return null;
           }
         }

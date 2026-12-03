@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 441 fns, 0 structs | 174 effectful]
+# [Alien pure view (python) | 448 fns, 0 structs | 175 effectful]
 # effects: sys-exec=62, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1132,7 +1132,7 @@ def xac_print_help() -> int:
     print("Usage: alien [options]")
     print("")
     print("Modes:")
-    print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+    print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln")
     print("  --file <path>             Input .aln source file to compile or extract")
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -1166,6 +1166,11 @@ def xac_print_help() -> int:
     print("Backend & Output:")
     print("  --backend <elf|gas|air|air-m4a|air-m4b>")
     print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
+    print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
+    print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
+    print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
+    print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
+    print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     print("  --target <x86-64-linux|aarch64-linux>")
     print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
     print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
@@ -1282,6 +1287,37 @@ def xac_take_backend(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_parse_args_loop(tail(rest), map_put(map_put(opts, "backend", b), "backend-set", True))
         else:
             return cons(None, ("invalid --backend value: " + b + " (expected elf, gas, air, air-m4a, or air-m4b)"))
+
+# Validate and store a --runtime value ("stock" or "acr") into opts.
+def xac_set_runtime(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if al_equal(val, "acr"):
+        return xac_parse_args_loop(rest, map_put(map_put(opts, "acr", True), "runtime-set", True))
+    elif al_equal(val, "stock"):
+        return xac_parse_args_loop(rest, map_put(map_put(opts, "acr", None), "runtime-set", True))
+    else:
+        return cons(None, ("invalid --runtime value: " + val + " (expected stock or acr)"))
+
+# Consume and validate the --runtime <stock|acr> flag.
+def xac_take_runtime(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, "missing value for --runtime (expected stock or acr)")
+    else:
+        return xac_set_runtime(head(rest), tail(rest), opts)
+
+# Validate and store an --acr-workers integer in 1..64 into opts.
+def xac_set_acr_workers(raw: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    val = xac_parse_uint(raw)
+    if ((val is None) or (val < 1) or (val > 64)):
+        return cons(None, ("invalid --acr-workers value: " + raw + " (expected integer 1..64)"))
+    else:
+        return xac_parse_args_loop(rest, map_put(opts, "acr-workers", str(val)))
+
+# Consume and validate the --acr-workers <1..64> flag.
+def xac_take_acr_workers(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, "missing integer value for --acr-workers (expected 1..64)")
+    else:
+        return xac_set_acr_workers(head(rest), tail(rest), opts)
 
 # Check whether the parsed CLI options target aarch64-linux.
 def xac_a64_target_p(opts: XacOpts) -> bool:
@@ -1526,6 +1562,20 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_caps(rest, opts)
         elif al_equal(a, "--backend"):
             return xac_take_backend(rest, opts)
+        elif al_equal(a, "--acr"):
+            return xac_parse_args_loop(rest, map_put(map_put(opts, "acr", True), "runtime-set", True))
+        elif al_equal(a, "--runtime"):
+            return xac_take_runtime(rest, opts)
+        elif al_truthy(xac_starts_with_p(a, "--runtime=")):
+            return xac_set_runtime(al_sub(a, 10, al_len(a)), rest, opts)
+        elif al_equal(a, "--acr-coop"):
+            return xac_parse_args_loop(rest, map_put(opts, "acr-coop", True))
+        elif al_equal(a, "--acr-workers"):
+            return xac_take_acr_workers(rest, opts)
+        elif al_truthy(xac_starts_with_p(a, "--acr-workers=")):
+            return xac_set_acr_workers(al_sub(a, 14, al_len(a)), rest, opts)
+        elif al_equal(a, "--no-actor-fastpath"):
+            return xac_parse_args_loop(rest, map_put(opts, "no-actor-fastpath", True))
         elif al_equal(a, "--target"):
             return xac_take_target(rest, opts)
         elif (al_equal(a, "--bin") or al_equal(a, "--out-elf")):
@@ -1690,7 +1740,17 @@ def xac_compiler_modules() -> XacStrList:
         "xa_be_a64.aln",
         "xa_comp_analysis.aln",
         "xa_comp_expr.aln",
-        "xa_comp_mod.aln"
+        "xa_comp_mod.aln",
+        "xa_acr_driver.aln",
+        "xa_acr_x64_switch.aln",
+        "xa_acr_a64_switch.aln",
+        "xa_acr_links.aln",
+        "xa_acr_runtime.aln",
+        "xa_acr_dirty_io.aln",
+        "xa_acr_reactor.aln",
+        "xa_acr_pass.aln",
+        "xa_acr_compile.aln",
+        "xa_acr_compile_a64.aln"
     ]
 
 # Read all compiler module files in order, inserting newline separators and verifying each exists.
@@ -3324,6 +3384,15 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
         )
         tail_2 = (append(tail0, ["--no-typecheck"]) if al_truthy(opts.get("no-typecheck")) else tail0)
         cmd = ((
+            lambda coop:
+                (
+                    lambda o2:
+                        (
+                            lambda entry:
+                                append([compiler, "--call", entry], in_flags, tail_2)
+                        )(("xa-acr-compile-a64-elf-coop-packed" if (al_truthy(is_a64) and al_truthy(coop)) else ("xa-acr-compile-a64-elf-o2-packed" if (al_truthy(is_a64) and al_truthy(o2)) else ("xa-acr-compile-a64-elf-packed" if al_truthy(is_a64) else ("xa-acr-compile-elf-coop-packed" if al_truthy(coop) else ("xa-acr-compile-elf-o2-packed" if al_truthy(o2) else "xa-acr-compile-elf-packed"))))))
+                )(opts.get("o2"))
+        )(opts.get("acr-coop")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else ((
             append(
                 [compiler, "--call", "xa-compile-air-a64-to-elf-full-prof"],
                 in_flags,
@@ -3381,7 +3450,7 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
             in_flags,
             ["--args", xac_elf_full_args(opts)],
             tail_2
-        ) if al_truthy(use_full) else append([compiler, "--call", xac_select_elf_entry(opts)], in_flags, tail_2)))))))
+        ) if al_truthy(use_full) else append([compiler, "--call", xac_select_elf_entry(opts)], in_flags, tail_2))))))))
         return sys_exec(cmd, "")
 
 # Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label.
@@ -3609,49 +3678,84 @@ def xac_build_gas(opts: XacOpts, compiler: str, bin_path: str, t0: int, emit_ok:
                 (xac_rm_temp_dir(dir), rc)[-1]
         )(xac_compile_gas(opts, compiler, xac_path_join(dir, "out.s"), bin_path, t0, emit_ok)))
 
-# Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward.
+# Execute the built binary's --run/--call entrypoint (or direct standalone execution for --acr without --bin),
+# applying optional ALIEN_ACR_WORKERS and qemu-aarch64 emulation, and cleaning up temporary executables afterward.
 # !caps: (!io !fs !exec !try)
 def xac_run_built(opts: XacOpts, bin_path: str, tmp_bin: bool, used_backend: str, t0: int) -> int:
     run_fn = opts.get("run")
-    if (run_fn is None):
+    acr_auto_run = (
+        (al_bool((run_fn is None)) if al_truthy(tmp_bin) else None)
+        if al_truthy(opts.get("acr"))
+        else None
+    )
+    if ((run_fn is None) and (not al_truthy(acr_auto_run))):
         if al_truthy(tmp_bin):
             xac_safe_unlink(bin_path)
         return 0
     else:
-        cmd = xac_append_run_flags([xac_explicit_path(bin_path), "--call", run_fn], opts)
-        ex = sys_exec(cmd, "")
-        rc = nth(0, ex)
-        out = nth(1, ex)
-        err = nth(2, ex)
-        nrc = xac_norm_rc(rc)
-        if al_truthy(opts.get("json")):
-            if al_num_eq(rc, 0):
-                print(
-                    bytes_concat(
-                        [
-                            "{\"ok\":true,\"stage\":\"run\",\"bin\":",
-                            xac_json_str(("" if al_truthy(tmp_bin) else bin_path)),
-                            ",\"backend\":",
-                            xac_json_str(used_backend),
-                            ",\"stdout\":",
-                            xac_json_str(out),
-                            ",\"stderr\":",
-                            xac_json_str(err),
-                            ",\"rc\":0,\"ms\":",
-                            xac_format_ms((sys_time_ns() - t0)),
-                            "}"
-                        ]
+        need_qemu = (
+            (al_bool((not al_truthy(xac_jit_host_a64_p()))) if al_truthy(xac_a64_target_p(opts)) else None)
+            if al_truthy(opts.get("acr"))
+            else None
+        )
+        qbin = (xac_jit_find_qemu() if al_truthy(need_qemu) else None)
+        if (al_truthy(need_qemu) and (qbin is None)):
+            if al_truthy(tmp_bin):
+                xac_safe_unlink(bin_path)
+            return xac_err_opts(opts, "run", "--acr --target aarch64-linux execution requires qemu-aarch64 (not found)", 1, t0)
+        else:
+            exe_path = (xac_jit_abs_comp(bin_path) if al_truthy(need_qemu) else xac_explicit_path(bin_path))
+            base_cmd = ([exe_path] if (run_fn is None) else [exe_path, "--call", run_fn])
+            cmd0 = xac_append_run_flags(base_cmd, opts)
+            cmd1 = (cons(qbin, cmd0) if al_truthy(need_qemu) else cmd0)
+            acr_w = opts.get("acr-workers")
+            cmd = (
+                cons(
+                    "/bin/sh",
+                    cons(
+                        "-c",
+                        cons(
+                            "ALIEN_ACR_WORKERS=\"$1\"; shift; export ALIEN_ACR_WORKERS; exec \"$@\"",
+                            cons("alien-acr", cons(acr_w, cmd1))
+                        )
                     )
                 )
+                if (not (acr_w is None))
+                else cmd1
+            )
+            ex = sys_exec(cmd, "")
+            rc = nth(0, ex)
+            out = nth(1, ex)
+            err = nth(2, ex)
+            nrc = xac_norm_rc(rc)
+            if al_truthy(opts.get("json")):
+                if al_num_eq(rc, 0):
+                    print(
+                        bytes_concat(
+                            [
+                                "{\"ok\":true,\"stage\":\"run\",\"bin\":",
+                                xac_json_str(("" if al_truthy(tmp_bin) else bin_path)),
+                                ",\"backend\":",
+                                xac_json_str(used_backend),
+                                ",\"stdout\":",
+                                xac_json_str(out),
+                                ",\"stderr\":",
+                                xac_json_str(err),
+                                ",\"rc\":0,\"ms\":",
+                                xac_format_ms((sys_time_ns() - t0)),
+                                "}"
+                            ]
+                        )
+                    )
+                else:
+                    xac_emit_json_err("run", xac_pick_err_msg(out, err, "program exited with non-zero status"), nrc, t0)
             else:
-                xac_emit_json_err("run", xac_pick_err_msg(out, err, "program exited with non-zero status"), nrc, t0)
-        else:
-            xac_forward_io(out, err)
-        if al_truthy(tmp_bin):
-            xac_safe_unlink(bin_path)
-        return nrc
+                xac_forward_io(out, err)
+            if al_truthy(tmp_bin):
+                xac_safe_unlink(bin_path)
+            return nrc
 
-# Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
+# Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
 # !caps: (!io !fs !net !exec !try)
 def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) -> int:
     destination = opts.get("bin")
@@ -3661,39 +3765,49 @@ def xac_do_compile_with(opts: XacOpts, compiler: str, self_dir: str, t0: int) ->
             (
                 lambda fast_staged:
                     (
-                        lambda emit_ok:
+                        lambda will_run:
                             (
-                                lambda res:
+                                lambda emit_ok:
                                     (
-                                        lambda brc:
+                                        lambda res:
                                             (
-                                                lambda used_backend:
+                                                lambda brc:
                                                     (
-                                                        lambda run_path:
+                                                        lambda used_backend:
                                                             (
-                                                                lambda rc:
-                                                                    (xac_rm_temp_dir(tmp_dir), rc)[-1]
+                                                                lambda run_path:
+                                                                    (
+                                                                        lambda rc:
+                                                                            (xac_rm_temp_dir(tmp_dir), rc)[-1]
+                                                                    )((
+                                                                            xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
+                                                                            if al_num_eq(brc, 0)
+                                                                            else brc
+                                                                        ))
                                                             )((
-                                                                    xac_run_built(opts, run_path, al_bool((destination is None)), used_backend, t0)
-                                                                    if al_num_eq(brc, 0)
-                                                                    else brc
+                                                                    destination
+                                                                    if al_truthy(destination)
+                                                                    else (fast_staged if al_equal(used_backend, "daemon") else staged)
                                                                 ))
-                                                    )((
-                                                            destination
-                                                            if al_truthy(destination)
-                                                            else (fast_staged if al_equal(used_backend, "daemon") else staged)
-                                                        ))
-                                            )(tail(res))
-                                    )(head(res))
-                            )((cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") if al_truthy(opts.get("xao-cache")) else ((cons(
-                                    xac_err_opts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1, t0),
-                                    "air-a64"
-                                ) if al_equal(opts.get("backend"), "gas") else cons(xac_build_elf_as(opts, compiler, staged, "air-a64", t0, emit_ok), "air-a64")) if al_truthy(xac_a64_target_p(opts)) else (cons(xac_build_gas(opts, compiler, staged, t0, emit_ok), "gas") if al_equal(opts.get("backend"), "gas") else (cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") if (al_truthy(xac_fast_eligible_p(opts)) and
-                                    al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) else (
-                                    lambda bname:
-                                        cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
-                                )(opts.get("backend")))))))
-                    )((al_bool((opts.get("json") is None)) or al_bool((opts.get("run") is None))))
+                                                    )(tail(res))
+                                            )(head(res))
+                                    )(((
+                                            lambda bname:
+                                                cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
+                                        )(("acr-a64" if al_truthy(xac_a64_target_p(opts)) else "acr")) if (al_truthy(opts.get("acr")) and (opts.get("acr-fastpath") is None)) else (cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") if al_truthy(opts.get("xao-cache")) else ((cons(
+                                            xac_err_opts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1, t0),
+                                            "air-a64"
+                                        ) if al_equal(opts.get("backend"), "gas") else cons(xac_build_elf_as(opts, compiler, staged, "air-a64", t0, emit_ok), "air-a64")) if al_truthy(xac_a64_target_p(opts)) else (cons(xac_build_gas(opts, compiler, staged, t0, emit_ok), "gas") if al_equal(opts.get("backend"), "gas") else (cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") if (al_truthy(xac_fast_eligible_p(opts)) and
+                                            al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) else (
+                                            lambda bname:
+                                                cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
+                                        )(opts.get("backend"))))))))
+                            )((al_bool((not al_truthy(will_run))) if al_truthy(opts.get("json")) else (None if (al_truthy(opts.get("acr")) and (destination is None)) else True)))
+                    )((
+                            True
+                            if (not (opts.get("run") is None))
+                            else (al_bool((destination is None)) if al_truthy(opts.get("acr")) else None)
+                        ))
             )((xac_path_join(tmp_dir, "out_fast") if al_truthy(tmp_dir) else None))
     )((xao_destination if al_truthy(xao_destination) else xac_path_join(tmp_dir, "out_bin"))))
 
@@ -4059,13 +4173,79 @@ def xac_ensure_bundle_cached(xao_dir: Any, bundle_src: str) -> XacResult[str]:
             else:
                 return cons(None, ("Cannot prepare source bundle in private XAO cache: " + xao_dir))
 
+# Return true iff source text src contains none of the conservative actor/import/socket needles.
+def xac_acr_no_needles_p(src: str, needles: XacStrList) -> bool:
+    if (needles is None):
+        return True
+    elif (string_find(src, head(needles), 0) >= 0):
+        return None
+    else:
+        return xac_acr_no_needles_p(src, tail(needles))
+
+# Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+# !caps: (!fs-ro !try)
+def xac_acr_source_actor_free_p(path: str) -> bool:
+    r = xa_try((lambda : read_file(path)))
+    if (not al_eq(al_at(r, 0), sym("ok"))):
+        return None
+    else:
+        return xac_acr_no_needles_p(al_at(r, 1), [
+            "(import",
+            "(load",
+            "(include",
+            "(require",
+            "spawn",
+            "self",
+            "send",
+            "recv",
+            "receive",
+            "monitor",
+            "!actors",
+            "supervisor",
+            "link",
+            "unlink",
+            "trap-exit",
+            "exit-actor",
+            "epoll",
+            "__acr",
+            "acr-",
+            "unix-",
+            "node-",
+            "future",
+            "pmap",
+            "pfold",
+            "par-run"
+        ])
+
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 # !caps: (!io !fs !net !exec !try)
 def xac_do_compile_file(opts: XacOpts, file_p: str, compiler: str, self_dir: str, t0: int) -> int:
-    eff_opts = (
-        map_put(opts, "xao-cache", xac_path_join(xac_dirname(file_p), ".alien_xao_cache"))
-        if (al_truthy(opts.get("auto-xao")) and (opts.get("xao-cache") is None))
+    acr_fp = (
+        (
+            (
+                (
+                    (xac_acr_source_actor_free_p(file_p) if (not al_truthy(xac_a64_target_p(opts))) else None)
+                    if (opts.get("no-actor-fastpath") is None)
+                    else None
+                )
+                if (opts.get("acr-workers") is None)
+                else None
+            )
+            if (opts.get("acr-coop") is None)
+            else None
+        )
+        if al_truthy(opts.get("acr"))
+        else None
+    )
+    opts0 = (
+        map_put(map_put(opts, "acr-fastpath", True), "backend", "air-m4b")
+        if al_truthy(acr_fp)
         else opts
+    )
+    eff_opts = (
+        map_put(opts0, "xao-cache", xac_path_join(xac_dirname(file_p), ".alien_xao_cache"))
+        if (al_truthy(opts0.get("auto-xao")) and (opts0.get("xao-cache") is None))
+        else opts0
     )
     xao_dir = eff_opts.get("xao-cache")
     use_xao = (al_bool((not (xao_dir is None))) and al_bool((eff_opts.get("opt") is None)))
@@ -8525,6 +8705,50 @@ def xac_reader_self_test() -> int:
     else:
         return 1
 
+# Reject invalid --acr option combinations and ACR-only flags used without --acr.
+def xac_acr_conflict_err(opts: XacOpts) -> Any:
+    if (opts.get("acr") is None):
+        if al_truthy(opts.get("acr-coop")):
+            return cons("cli", "--acr-coop requires --acr (or --runtime acr)")
+        elif (not (opts.get("acr-workers") is None)):
+            return cons("cli", "--acr-workers requires --acr (or --runtime acr)")
+        elif al_truthy(opts.get("no-actor-fastpath")):
+            return cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
+        else:
+            return None
+    elif (al_truthy(opts.get("acr-coop")) and al_truthy(opts.get("o2"))):
+        return cons("compile", "--acr-coop cannot be combined with -O2")
+    elif (not (opts.get("jit-aln") is None)):
+        return cons("cli", "--acr cannot be combined with --jit-aln")
+    elif (al_truthy(opts.get("sandbox")) or al_truthy(opts.get("safe-jit"))):
+        return cons("cli", "--acr cannot be combined with --sandbox or --safe-jit")
+    elif (al_truthy(opts.get("backend-set")) and (not al_equal(opts.get("backend"), "air-m4b"))):
+        return cons("compile", ("--acr does not support --backend " + opts.get("backend")))
+    elif al_truthy(opts.get("fast")):
+        return cons("compile", "--acr cannot be combined with --fast")
+    elif (al_truthy(opts.get("xao-cache")) or al_truthy(opts.get("auto-xao"))):
+        return cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+    elif (not (opts.get("eval-fast") is None)):
+        return cons("cli", "--acr cannot be combined with --eval-fast")
+    elif (al_truthy(opts.get("compile-daemon")) or
+        al_truthy(opts.get("daemon-start")) or
+        al_truthy(opts.get("daemon-stop")) or
+        al_truthy(opts.get("daemon-status"))):
+        return cons("cli", "--acr cannot be combined with daemon modes")
+    elif (al_truthy(opts.get("verify")) or
+        al_truthy(opts.get("verify-native")) or
+        al_truthy(opts.get("lean")) or
+        (not (opts.get("render") is None)) or
+        al_truthy(opts.get("fmt")) or
+        al_truthy(opts.get("expand-macros")) or
+        al_truthy(opts.get("emit-air")) or
+        al_truthy(opts.get("emit-air-l")) or
+        (not (opts.get("setup-git-diff") is None)) or
+        al_truthy(opts.get("reader-self-test"))):
+        return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
+    else:
+        return None
+
 # Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 def xac_no_typecheck_conflict_err(opts: XacOpts) -> Any:
     if (opts.get("no-typecheck") is None):
@@ -8612,7 +8836,7 @@ def xa_cli_main() -> int:
                 lambda ce:
                     (None if (ce is None) else cons("verify-native", ce))
             )(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or
-                (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (xac_no_typecheck_conflict_err(opts0) if (not (xac_no_typecheck_conflict_err(opts0) is None)) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((
+                (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (xac_acr_conflict_err(opts0) if (not (xac_acr_conflict_err(opts0) is None)) else (xac_no_typecheck_conflict_err(opts0) if (not (xac_no_typecheck_conflict_err(opts0) is None)) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((
                 lambda ce:
                     (None if (ce is None) else cons("expand-macros", ce))
             )(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((
@@ -8622,5 +8846,5 @@ def xa_cli_main() -> int:
                         if (ce is None)
                         else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
                     )
-            )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None))))))))))
+            )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None)))))))))))
 

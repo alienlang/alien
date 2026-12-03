@@ -1182,7 +1182,7 @@ pub fn xrt_stage0_vm_selftest(repo_root: Val, cc_cmd: Val, aug_path: Val) -> Val
     }
 }
 
-/// Canonical ordered list of the 23 compiler modules matching Makefile COMPILER_MODULES.
+/// Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
 pub fn xrt_compiler_modules() -> Val {
     vec![
         "src/xa_ir_asm.aln",
@@ -1207,7 +1207,17 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_be_a64.aln",
         "src/xa_comp_analysis.aln",
         "src/xa_comp_expr.aln",
-        "src/xa_comp_mod.aln"
+        "src/xa_comp_mod.aln",
+        "src/xa_acr_driver.aln",
+        "src/xa_acr_x64_switch.aln",
+        "src/xa_acr_a64_switch.aln",
+        "src/xa_acr_links.aln",
+        "src/xa_acr_runtime.aln",
+        "src/xa_acr_dirty_io.aln",
+        "src/xa_acr_reactor.aln",
+        "src/xa_acr_pass.aln",
+        "src/xa_acr_compile.aln",
+        "src/xa_acr_compile_a64.aln"
     ]
 }
 
@@ -1292,7 +1302,7 @@ pub fn xrt_assemble_atomicity_check(repo_root: Val, make_cmd: Val, aug_path: Val
         let alien_bin = sh::path_join(repo_root, "build/alien");
         let out = sh::path_join(d, "src/xa_compiler_all.aln");
         let expected = sh::path_join(d, "expected");
-        let last = sh::path_join(d, "src/xa_comp_mod.aln");
+        let last = sh::path_join(d, "src/xa_acr_compile_a64.aln");
         let last_bak = sh::path_join(d, "last-module");
         let old_link = sh::path_join(d, "old");
         if (!al_truthy(sys_mkdir(src_dir))) {

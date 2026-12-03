@@ -1,0 +1,138 @@
+;;; tests/acr/t11_dirty_io_nonblocking.aln -- Nonblocking dirty I/O pool test under W=1
+;;; Run: ALIEN_ACR_WORKERS=1 /tmp/t11 [-- <io-iters> [<ping-rounds>]]  (defaults: 50, 200)
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t11 FAIL: " label))))
+
+;; Parse optional positive integer positional arg at idx, or return fallback.
+(def- parse-arg-or ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx< (length args) (fx+ idx 1))
+    fallback
+    (let ((v (int (nth idx args))))
+      (if (fx> v 0) v fallback))))
+
+;; Execute one full file I/O round: write, append, stat, read, rename, stat, read, unlink, stat.
+(def- run-io-round ((dir str) (i i64)) -> i64 (!fs)
+  (let* ((f1 (cat dir "/item-" (str i) ".tmp"))
+         (f2 (cat dir "/item-" (str i) ".dat"))
+         (p1 (cat "acr-dirty-io-round-" (str i) ":"))
+         (p2 (cat "payload-" (str (fx* (fx+ i 1) 17)) "-ok\n"))
+         (expected (cat p1 p2))
+         (exp-len (len expected))
+         (_w (write-file f1 p1))
+         (_a (append-file f1 p2))
+         (st1 (sys-stat f1))
+         (_chk-st1 (assert-ok (cat "stat1-round-" (str i))
+                     (and (not (null st1))
+                          (fx= (car st1) exp-len)
+                          (not (nth 3 st1)))))
+         (got1 (read-file f1))
+         (_chk-rd1 (assert-ok (cat "read1-round-" (str i)) (equal got1 expected)))
+         (ren-ok (sys-rename f1 f2))
+         (_chk-ren (assert-ok (cat "rename-round-" (str i)) (not (null ren-ok))))
+         (st2 (sys-stat f2))
+         (_chk-st2 (assert-ok (cat "stat2-round-" (str i))
+                     (and (not (null st2))
+                          (fx= (car st2) exp-len)
+                          (not (nth 3 st2)))))
+         (got2 (read-file f2))
+         (_chk-rd2 (assert-ok (cat "read2-round-" (str i)) (equal got2 expected)))
+         (un-ok (sys-unlink f2))
+         (_chk-un (assert-ok (cat "unlink-round-" (str i)) (not (null un-ok))))
+         (st3 (sys-stat f2))
+         (_chk-st3 (assert-ok (cat "stat3-absent-round-" (str i)) (null st3))))
+    exp-len))
+
+;; Repeat n dirty I/O file lifecycle iterations inside dir, accumulating total verified bytes.
+(def- run-io-loop ((dir str) (i i64) (n i64) (bytes-acc i64)) -> i64 (!fs)
+  (if (fx>= i n)
+    bytes-acc
+    (let ((nb (run-io-round dir i)))
+      (run-io-loop dir (fx+ i 1) n (fx+ bytes-acc nb)))))
+
+;; I/O actor creating a temp directory via sys-mkdir and exercising 50 file lifecycle rounds.
+(def- dirty-io-actor ((parent pid) (dir str) (iters i64)) (!fs !actors)
+  (let* ((_mk (sys-mkdir dir))
+         (dst (sys-stat dir))
+         (_chk-dir (assert-ok "mkdir-stat" (and (not (null dst)) (not (null (nth 3 dst))))))
+         (total-bytes (run-io-loop dir 0 iters 0)))
+    (send parent (list 'io-done iters total-bytes))))
+
+;; Latency monitor pong actor replying immediately to ping probes until 'stop.
+(def- pong-actor () !actors
+  (let ((msg (recv)))
+    (cond
+      ((eq msg 'stop) nil)
+      ((and (pairp msg) (eq (nth 0 msg) 'ping))
+       (send (nth 1 msg) (list 'pong (nth 2 msg)))
+       (pong-actor))
+      (t (pong-actor)))))
+
+;; Execute rounds ping-pong latency probes against pong-pid and return max latency in us.
+(def- ping-monitor-loop ((pong-pid pid) (me pid) (i i64) (rounds i64) (max-us i64)) -> i64 (!io !actors)
+  (if (fx>= i rounds)
+    max-us
+    (let* ((t0 (sys-time-ns))
+           (_s (send pong-pid (list 'ping me i)))
+           (rep (recv-timeout 10000))
+           (t1 (sys-time-ns)))
+      (cond
+        ((null rep)
+         (error (cat "t11 FAIL: ping monitor timed out at round " (str i))))
+        ((not (and (pairp (cdr rep)) (eq (nth 0 (cdr rep)) 'pong) (fx= (nth 1 (cdr rep)) i)))
+         (error (cat "t11 FAIL: bad pong reply at round " (str i) ": " (format-sexp (cdr rep)))))
+        (t
+         (let* ((dt-us (if (> t1 t0) (/ (- t1 t0) 1000) 0))
+                (nxt-max (if (> dt-us max-us) dt-us max-us)))
+           (ping-monitor-loop pong-pid me (fx+ i 1) rounds nxt-max)))))))
+
+;; Green ping monitor actor running concurrently with dirty I/O on the same W=1 scheduler worker.
+(def- ping-monitor-actor ((pong-pid pid) (parent pid) (rounds i64)) (!io !actors)
+  (let* ((me (self))
+         (max-us (ping-monitor-loop pong-pid me 0 rounds 0)))
+    (send pong-pid 'stop)
+    (send parent (list 'ping-done rounds max-us))))
+
+;; Wait for both (io-done ...) and (ping-done ...) completion reports with bounded timeouts.
+(def- await-both ((got-io bool) (io-res (list i64)) (got-ping bool) (ping-res (list i64))) -> (list i64) !actors
+  (if (and got-io got-ping)
+    (list (nth 0 io-res) (nth 1 io-res) (nth 0 ping-res) (nth 1 ping-res))
+    (let ((r (recv-timeout 30000)))
+      (if (null r)
+        (error (cat "t11 FAIL: timed out waiting for completion io=" (if got-io "done" "pending")
+                    " ping=" (if got-ping "done" "pending")))
+        (let ((m (cdr r)))
+          (cond
+            ((and (pairp m) (eq (nth 0 m) 'io-done))
+             (await-both t (list (nth 1 m) (nth 2 m)) got-ping ping-res))
+            ((and (pairp m) (eq (nth 0 m) 'ping-done))
+             (await-both got-io io-res t (list (nth 1 m) (nth 2 m))))
+            (t
+             (error (cat "t11 FAIL: unexpected completion message: " (format-sexp m))))))))))
+
+;; Entry point running 50 dirty file I/O iterations concurrently with a ping-pong latency monitor pair.
+(def xa-cli-main () (!io !fs !actors)
+  (let* ((args (cli-args))
+         (io-iters (parse-arg-or args 0 50))
+         (ping-rounds (parse-arg-or args 1 200))
+         (me (self))
+         (t0 (sys-time-ns))
+         (dir (cat "/tmp/acr-t11-" (str t0)))
+         (pong (spawn pong-actor nil))
+         (_pmon (spawn ping-monitor-actor (list pong me ping-rounds)))
+         (_ioa (spawn dirty-io-actor (list me dir io-iters)))
+         (res (await-both nil (list 0 0) nil (list 0 0)))
+         (t1 (sys-time-ns))
+         (elapsed-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (assert-ok "io-rounds-match" (fx= (nth 0 res) io-iters))
+    (assert-ok "bytes-positive" (fx> (nth 1 res) 0))
+    (assert-ok "ping-rounds-match" (fx= (nth 2 res) ping-rounds))
+    (print (cat "PASS t11_dirty_io_nonblocking: io_rounds=" (str (nth 0 res))
+                " bytes_verified=" (str (nth 1 res))
+                " ping_rounds=" (str (nth 2 res))
+                " ping_max_us=" (str (nth 3 res))
+                " elapsed_ms=" (str elapsed-ms)))
+    0))

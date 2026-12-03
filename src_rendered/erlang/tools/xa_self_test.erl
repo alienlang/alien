@@ -879,7 +879,7 @@ xat_first_err(Errs) ->
         end
     end.
 
-%% Return the canonical 23-module concatenation order for assembling `src/xa_compiler_all.aln`.
+%% Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`.
 xat_compiler_modules() ->
     [
         "xa_ir_asm",
@@ -904,7 +904,17 @@ xat_compiler_modules() ->
         "xa_be_a64",
         "xa_comp_analysis",
         "xa_comp_expr",
-        "xa_comp_mod"
+        "xa_comp_mod",
+        "xa_acr_driver",
+        "xa_acr_x64_switch",
+        "xa_acr_a64_switch",
+        "xa_acr_links",
+        "xa_acr_runtime",
+        "xa_acr_dirty_io",
+        "xa_acr_reactor",
+        "xa_acr_pass",
+        "xa_acr_compile",
+        "xa_acr_compile_a64"
     ].
 
 %% Concatenate all compiler module `.aln` sources in order to verify parity with `xa_compiler_all.aln`.
@@ -2553,7 +2563,7 @@ xat_phase0_wave12_selfcheck() ->
         end
     end.
 
-%% Phase 0: verify 23-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
+%% Phase 0: verify 33-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 % !caps: (!io !fs-ro !exec)
 xat_run_phase0(Cfg) ->
     T0 = sys_time_ns(),
@@ -2567,7 +2577,7 @@ xat_run_phase0(Cfg) ->
         false -> ""
     end,
     case ((not (Existing =:= "")) andalso (not (Assembled =:= Existing))) of
-        true -> ("Phase 0: 23-module concat != xa_compiler_all.aln (" ++ al_str(al_len(Assembled)) ++ " vs " ++ al_str(al_len(Existing)) ++ ")");
+        true -> ("Phase 0: 33-module concat != xa_compiler_all.aln (" ++ al_str(al_len(Assembled)) ++ " vs " ++ al_str(al_len(Existing)) ++ ")");
         false ->
             RawForms = xa_std_parse_lisp(Assembled),
             HasMac = xat_forms_has_defmacro(RawForms),
@@ -2634,7 +2644,7 @@ xat_run_phase0(Cfg) ->
                                                                 true -> xat_check_std_embed_parity(Dir);
                                                                 false -> case (Fcnt < 8) of
                                                                     true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "23-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
+                                                                    false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "33-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
                                                                     nil
                                                                 end
                                                             end

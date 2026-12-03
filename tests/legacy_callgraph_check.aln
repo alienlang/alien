@@ -32,11 +32,12 @@
 (def- shared-files ()
   (list "src/xa_ir_asm.aln" "src/xa_comp_analysis.aln" "src/xa_comp_mod.aln"))
 
-;; True for modules whose every def is a KEEP root (AIR, portable runtime, backends, embedded stdlib).
+;; True for modules whose every def is a KEEP root (AIR, portable runtime, backends, embedded stdlib, ACR).
 (def- portable-file-p (path)
   (or (s/starts-with path "src/xa_air")
       (s/starts-with path "src/xa_be_")
-      (s/starts-with path "src/xa_stdlib")))
+      (s/starts-with path "src/xa_stdlib")
+      (s/starts-with path "src/xa_acr_")))
 
 ;; Compiler entrypoints of the legacy-free toolchain (each must exist): CLI air-m4b / aarch64-linux builds and JITs,
 ;; AIR XAO units for alien-link, AIR text / MIR dumps (alien --emit-air*, alien-ir-verify --air), front-end tooling,
