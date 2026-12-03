@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 389 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 390 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8099,9 +8099,66 @@ func xaBeX64EmitMvFwdEpilogue(fr any, st any) any {
 	return xaBeX64Emit([]any{21}, __th_9)
 }
 
-// Lower tailcall.clo: inline tag-4/arity check + true tail jump for matching closures,
-// falling back to GC-staged rt_call_clo + MV-forwarding epilogue for variadic or mismatched calls.
-func xaBeX64EmitTailcallClo(args any, airFn any, ctx any, st any) any {
+// Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its x86-64 `rt_tail_guard` descriptor code (0..21), or nil.
+func xaBeX64RetguardCode(attrs any) any {
+	a := xaAirVGetAttr(attrs, "ret-guard")
+	if (a == nil) {
+		return nil
+	} else {
+		k := alTail(a)
+		if alEqual(k, "any") {
+			return 0
+		} else if alEqual(k, "fix") {
+			return 1
+		} else if alEqual(k, "f64") {
+			return 2
+		} else if (alEqual(k, "string") || alEqual(k, "str")) {
+			return 3
+		} else if (alEqual(k, "symbol") || alEqual(k, "sym")) {
+			return 4
+		} else if alEqual(k, "pair") {
+			return 5
+		} else if alEqual(k, "list") {
+			return 6
+		} else if alEqual(k, "vec") {
+			return 7
+		} else if alEqual(k, "map") {
+			return 8
+		} else if (alEqual(k, "closure") || alEqual(k, "clo") || alEqual(k, "fn")) {
+			return 9
+		} else if alEqual(k, "slice") {
+			return 10
+		} else if alEqual(k, "pid") {
+			return 11
+		} else if alEqual(k, "i64-vec") {
+			return 12
+		} else if alEqual(k, "f64-vec") {
+			return 13
+		} else if alEqual(k, "f32-vec") {
+			return 14
+		} else if alEqual(k, "i32-vec") {
+			return 15
+		} else if alEqual(k, "u8-vec") {
+			return 16
+		} else if alEqual(k, "number") {
+			return 17
+		} else if alEqual(k, "bigint") {
+			return 18
+		} else if alEqual(k, "future") {
+			return 19
+		} else if alEqual(k, "raw-f64-struct") {
+			return 20
+		} else if alEqual(k, "raw-i64-struct") {
+			return 21
+		} else {
+			return nil
+		}
+	}
+}
+
+// Lower tailcall.clo: inline tag-4/arity check + true tail jump (or rt_tail_guard) for matching closures,
+// falling back to GC-staged rt_call_clo + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
+func xaBeX64EmitTailcallClo(args any, attrs any, airFn any, ctx any, st any) any {
 	opClo := alHead(args)
 	cargs := alTail(args)
 	argc := xaListLen(cargs)
@@ -8110,6 +8167,7 @@ func xaBeX64EmitTailcallClo(args any, airFn any, ctx any, st any) any {
 	vmap := alAt(ctx, 3)
 	dataMap := alAt(ctx, 1)
 	valtbl := xaAirFnValtbl(airFn)
+	tg := xaBeX64RetguardCode(attrs)
 	lslowR := xaBeX64NewLbl(".Ltcslw_", st)
 	lslow := alHead(lslowR)
 	st0 := alTail(lslowR)
@@ -8127,12 +8185,20 @@ func xaBeX64EmitTailcallClo(args any, airFn any, ctx any, st any) any {
 	cloPair := func() any { if alEq(xaAirVOpTag(opClo), alSym("var")) { return []any{alCons("r10", alGet(locMap, alGet(vmap, xaAirVOpArg1(opClo))))} }; return nil }()
 	st2 := xaBeX64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1)
 	st3 := func() any { if alEq(xaAirVOpTag(opClo), alSym("var")) { return st2 }; return xaBeX64LoadOpGpr(opClo, 10, locMap, vmap, fr, nil, dataMap, st2) }()
-	st4 := func() any {
+	st4a := func() any {
 	__th_1 := st3
 	__th_2 := xaBeX64EmitProfExit(fr, __th_1)
 	__th_3 := xaBeX64EmitEpilogue(fr, __th_2)
-	__th_4 := xaBeX64Emit([]any{2, 11, 10, 4}, __th_3)
-	return xaBeX64Emit([]any{60, 11}, __th_4)
+	return xaBeX64Emit([]any{2, 11, 10, 4}, __th_3)
+}()
+	st4 := func() any {
+	if (tg == nil) {
+		return xaBeX64Emit([]any{60, 11}, st4a)
+	} else {
+		__th_1 := st4a
+		__th_2 := xaBeX64Emit([]any{4, 0, tg}, __th_1)
+		return xaBeX64Emit([]any{7, "rt_tail_guard"}, __th_2)
+	}
 }()
 	st5 := func() any {
 	__th_1 := st4
@@ -8146,7 +8212,16 @@ func xaBeX64EmitTailcallClo(args any, airFn any, ctx any, st any) any {
 	__th_9 := xaBeX64Emit([]any{9, "rt_call_clo"}, __th_8)
 	return xaBeX64ScrubStageSlots(argc, fr, __th_9)
 }()
-	return xaBeX64EmitMvFwdEpilogue(fr, st5)
+	if (tg == nil) {
+		return xaBeX64EmitMvFwdEpilogue(fr, st5)
+	} else {
+		__th_1 := st5
+		__th_2 := xaBeX64Emit([]any{4, 11, tg}, __th_1)
+		__th_3 := xaBeX64Emit([]any{9, "rt_tail_guard_chk"}, __th_2)
+		__th_4 := xaBeX64EmitProfExit(fr, __th_3)
+		__th_5 := xaBeX64EmitEpilogue(fr, __th_4)
+		return xaBeX64Emit([]any{21}, __th_5)
+	}
 }
 
 // Lower a sparse `switch` terminator as a linear chain of compare-and-branch arm checks.
@@ -8956,33 +9031,64 @@ func xaBeX64LowerTerm(bid any, term any, nextBid any, airFn any, ctx any, st any
 		} else if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
 			cname := xaAirVCalleeName(args)
 			flbl := xaBeX64FnLbl(cname, fnLblMap)
-			__th_1 := st
-			__th_2 := xaBeX64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
-			__th_3 := xaBeX64EmitProfExit(fr, __th_2)
-			__th_4 := xaBeX64EmitEpilogue(fr, __th_3)
-			return xaBeX64Emit([]any{7, flbl}, __th_4)
+			tg := xaBeX64RetguardCode(xaAirTermAttrs(term))
+			st1 := func() any {
+	__th_1 := st
+	__th_2 := xaBeX64EmitFixedArgsSetup(alTail(args), nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
+	__th_3 := xaBeX64EmitProfExit(fr, __th_2)
+	return xaBeX64EmitEpilogue(fr, __th_3)
+}()
+			if (tg == nil) {
+				return xaBeX64Emit([]any{7, flbl}, st1)
+			} else {
+				__th_1 := st1
+				__th_2 := xaBeX64Emit([]any{15, 11, flbl}, __th_1)
+				__th_3 := xaBeX64Emit([]any{4, 0, tg}, __th_2)
+				return xaBeX64Emit([]any{7, "rt_tail_guard"}, __th_3)
+			}
 		} else if alEqual(opstr, "tailcall.clo") {
-			return xaBeX64EmitTailcallClo(args, airFn, ctx, st)
+			return xaBeX64EmitTailcallClo(args, xaAirTermAttrs(term), airFn, ctx, st)
 		} else if alEqual(opstr, "tailcall.rt") {
 			rtName := xaAirVCalleeName(args)
 			cargs := alTail(args)
 			varP := xaBeX64RtVariadicP(rtName)
+			tg := xaBeX64RetguardCode(xaAirTermAttrs(term))
 			if alTruthy(varP) {
 				argc := xaListLen(cargs)
-				__th_1 := st
-				__th_2 := xaBeX64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
-				__th_3 := xaBeX64Emit([]any{4, 7, argc}, __th_2)
-				__th_4 := xaBeX64Emit(func() any { if (argc == 0) { return []any{4, 6, 0} }; return []any{14, 6, 5, xaBeX64StageArgvOff(fr, argc)} }(), __th_3)
-				__th_5 := xaBeX64Emit([]any{150, 224, 0}, __th_4)
-				__th_6 := xaBeX64Emit([]any{9, rtName}, __th_5)
-				__th_7 := xaBeX64ScrubStageSlots(argc, fr, __th_6)
-				return xaBeX64EmitMvFwdEpilogue(fr, __th_7)
+				st1 := func() any {
+	__th_1 := st
+	__th_2 := xaBeX64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
+	__th_3 := xaBeX64Emit([]any{4, 7, argc}, __th_2)
+	__th_4 := xaBeX64Emit(func() any { if (argc == 0) { return []any{4, 6, 0} }; return []any{14, 6, 5, xaBeX64StageArgvOff(fr, argc)} }(), __th_3)
+	__th_5 := xaBeX64Emit([]any{150, 224, 0}, __th_4)
+	__th_6 := xaBeX64Emit([]any{9, rtName}, __th_5)
+	return xaBeX64ScrubStageSlots(argc, fr, __th_6)
+}()
+				if (tg == nil) {
+					return xaBeX64EmitMvFwdEpilogue(fr, st1)
+				} else {
+					__th_1 := st1
+					__th_2 := xaBeX64Emit([]any{4, 11, tg}, __th_1)
+					__th_3 := xaBeX64Emit([]any{9, "rt_tail_guard_chk"}, __th_2)
+					__th_4 := xaBeX64EmitProfExit(fr, __th_3)
+					__th_5 := xaBeX64EmitEpilogue(fr, __th_4)
+					return xaBeX64Emit([]any{21}, __th_5)
+				}
 			} else {
-				__th_1 := st
-				__th_2 := xaBeX64EmitFixedArgsSetup(cargs, nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
-				__th_3 := xaBeX64EmitProfExit(fr, __th_2)
-				__th_4 := xaBeX64EmitEpilogue(fr, __th_3)
-				return xaBeX64Emit([]any{7, rtName}, __th_4)
+				st1 := func() any {
+	__th_1 := st
+	__th_2 := xaBeX64EmitFixedArgsSetup(cargs, nil, valtbl, locMap, vmap, fr, dataMap, __th_1)
+	__th_3 := xaBeX64EmitProfExit(fr, __th_2)
+	return xaBeX64EmitEpilogue(fr, __th_3)
+}()
+				if (tg == nil) {
+					return xaBeX64Emit([]any{7, rtName}, st1)
+				} else {
+					__th_1 := st1
+					__th_2 := xaBeX64Emit([]any{15, 11, rtName}, __th_1)
+					__th_3 := xaBeX64Emit([]any{4, 0, tg}, __th_2)
+					return xaBeX64Emit([]any{7, "rt_tail_guard"}, __th_3)
+				}
 			}
 		} else if alEqual(opstr, "h.catch-ret") {
 			m := xaListLen(args)

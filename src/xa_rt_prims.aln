@@ -5233,6 +5233,7 @@
     (label "rt_err_arity")
     (lea-rip 7 "rt_msg_arity")
     (jmp "rt_fatal")
+    xa-air-rt-emit-tail-guard-x64-onto
     xa-rt-emit-funcall-apply-unwind-onto))
 
 ;; Increments the rt_apply_list argument counter and diverts to the streaming rt_ap_big path above 1030 args.
@@ -11409,6 +11410,7 @@
     "rt_sandbox_mem_err" "rt_sandbox_tick" "rt_sb_stack_err"
     "rt_sandbox_stack_err" "rt_sb_cap_err" "rt_sb_chk_cap" "rt_cell_set"
     "rt_rem_slot" "rt_memcpy_fast" "rt_alloc_clo" "rt_call_clo"
+    "rt_tail_guard" "rt_tail_guard_chk"
     "rt_unwind_return" "rt_intern_buf" "rt_cstr_to_num" "rt_add2" "rt_sub2"
     "rt_mul2" "rt_div2" "rt_mod2" "rt_neg" "rt_cmp" "rt_cmp_i" "rt_equal_bool"
     "rt_str_append2" "rt_parse_lisp" "rt_parse_lisp_val" "rt_val_to_i64" "rt_val_to_raw_i64"

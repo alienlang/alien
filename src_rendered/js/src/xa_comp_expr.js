@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 804 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 809 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -158,12 +158,86 @@ function xaCgScalarReturnP(ctx, mod) {
   return al_equal(xaCmodDeclaredRetcnt(xaFnctxXfcfn(ctx), mod), 1n);
 }
 
-/** Downgrade tail calls to scalar-tail when a single-return caller invokes a callee that may yield multiple values. */
-function xaCgCallTailMode(callee, intail, ctx, mod) {
-  if ((al_equal(intail, true) && al_truthy(xaCgScalarReturnP(ctx, mod)) && (!(al_truthy(xaO2CalleeSingleRetP(callee, mod)))))) {
-    return sym("scalar-tail");
+/**
+ * Map legacy return-guard + scalar-return flag to rt_tail_guard descriptor code:
+ * nil (plain tail jump), 0..16 (O(1)-stack trampoline), or 'unsupported (struct/ADT guard).
+ */
+function xaCgTailGuardCode(rg, scalarP) {
+  if ((rg === null)) {
+    if (al_truthy(scalarP)) {
+      return 0n;
+    } else {
+      return null;
+    }
+  } else if (al_equal(rg, 1n)) {
+    return 1n;
+  } else if (al_equal(rg, "f64")) {
+    return 2n;
+  } else if (al_equal(rg, "str")) {
+    return 3n;
+  } else if (al_equal(rg, "sym")) {
+    return 4n;
+  } else if (al_equal(rg, "pair")) {
+    return 5n;
+  } else if (al_equal(rg, "list")) {
+    return 6n;
+  } else if (al_equal(rg, "vec")) {
+    return 7n;
+  } else if (al_equal(rg, "map")) {
+    return 8n;
+  } else if (al_equal(rg, "fn")) {
+    return 9n;
+  } else if (al_equal(rg, "slice")) {
+    return 10n;
+  } else if (al_equal(rg, "pid")) {
+    return 11n;
+  } else if (al_equal(rg, "i64-vec")) {
+    return 12n;
+  } else if (al_equal(rg, "f64-vec")) {
+    return 13n;
+  } else if (al_equal(rg, "f32-vec")) {
+    return 14n;
+  } else if (al_equal(rg, "i32-vec")) {
+    return 15n;
+  } else if (al_equal(rg, "u8-vec")) {
+    return 16n;
   } else {
+    return sym("unsupported");
+  }
+}
+
+/** True when a direct callee already enforces caller's return type guard `rg` itself. */
+function xaCgCalleeCoversRetguardP(callee, rg, mod) {
+  if ((rg === null)) {
+    return true;
+  } else {
+    const crt = xaTypFnRet(callee, mod);
+    if ((al_equal(crt, rg) && al_equal(xaCmodDeclaredRetcnt(callee, mod), 1n))) {
+      if (al_equal(rg, 1n)) {
+        const frec = xaSbGetVal(callee, xaCmodXcmfuns(mod));
+        return (al_bool((!(frec === null))) && al_bool((xaBodyIsRawI64RefP(nth(3n, frec)) === null)));
+      } else {
+        return true;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Classify a direct tail call as `'tail-jmp` (covered single-return) or `'scalar-tail` (needs truncation/guard). */
+function xaCgCallTailMode(callee, intail, ctx, mod) {
+  if ((!(al_equal(intail, true)))) {
     return intail;
+  } else {
+    const rg = xaCmodRetguard(mod);
+    const needTrunc = (al_truthy(xaCgScalarReturnP(ctx, mod)) ? al_bool((!(al_truthy(xaO2CalleeSingleRetP(callee, mod))))) : null);
+    const needRg = (al_bool((!(rg === null))) && al_bool((!(al_truthy(xaCgCalleeCoversRetguardP(callee, rg, mod))))));
+    if (((needTrunc === null) && (needRg === null))) {
+      return sym("tail-jmp");
+    } else {
+      return sym("scalar-tail");
+    }
   }
 }
 
@@ -5881,12 +5955,22 @@ function xaCgSelfTcoSpillBody(chg, ctx, mod) {
   }
 }
 
+/** Tear down the callee-saved frame and jump through `rt_tail_guard` with target label `flbl` and guard code `tg`. */
+function xaEmitTailGuardJmpTo(flbl, tg, mod) {
+  return xaEmit(mod, movRm(15n, 5n, -32n), movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n), leaRip(11n, flbl), movRi(0n, tg), jmp("rt_tail_guard"));
+}
+
 /** Emit the final call or tail-call jump (restoring callee-saved frame) to a direct user function label. */
 function xaCgDefunFinish(flbl, intail, ctx, mod) {
-  if ((al_equal(intail, true) && (xaCmodRetguard(mod) === null))) {
+  if ((al_eq(intail, sym("tail-jmp")) || (al_equal(intail, true) && (xaCmodRetguard(mod) === null)))) {
     return cons(ctx, xaEmitTailJmpTo(flbl, xaEmitProfExitIn(ctx, mod)));
   } else if ((al_equal(intail, true) || al_eq(intail, sym("scalar-tail")))) {
-    return cons(ctx, xaFinishTail(true, ctx, xaEmit(mod, call(flbl))));
+    const tg = xaCgTailGuardCode(xaCmodRetguard(mod), xaCgScalarReturnP(ctx, mod));
+    if ((numberp(tg) && (xaFnctxXfcleaf(ctx) === null))) {
+      return cons(ctx, xaEmitTailGuardJmpTo(flbl, tg, xaEmitProfExitIn(ctx, mod)));
+    } else {
+      return cons(ctx, xaFinishTail(true, ctx, xaEmit(mod, call(flbl))));
+    }
   } else {
     const m0 = xaClearMvIf2(intail, mod);
     return cons(ctx, xaEmit(m0, call(flbl)));
@@ -6346,42 +6430,55 @@ function xaEmitTailJmpTo(flbl, mod) {
   return xaEmit(mod, movRm(15n, 5n, -32n), movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n), jmp(flbl));
 }
 
-/** Compile a higher-order closure call, staging the closure and reverse-order args for `rt_call_clo` or fast fixed-arity tail jump. */
+/** Compile a higher-order closure call, lowering unshadowed known-fn tail calls directly and using `rt_tail_guard` for O(1) tail calls. */
 function xaCgIndirectCall(fnexpr, args, intail, ctx, mod) {
-  const argc = xaListLen(args);
-  const saved = xaFnctxXfcslot(ctx);
-  const tot = (argc + 1n);
-  const sp = xaCtxAllocSlots(tot, ctx);
-  const base = head(sp);
-  const ctx1 = tail(sp);
-  const fnslot = (base + argc);
-  const arg0sl = (fnslot - 1n);
-  const rfn = xaCgExpr(fnexpr, null, ctx1, mod);
-  const ctx2 = xaCtxRestoreCar(xaFnctxXfcslot(ctx1), rfn);
-  const m1 = xaEmit(tail(rfn), movMr(5n, xaSlotOff(fnslot), 0n));
-  const ev = xaCgEvalArgsRevSlots(args, arg0sl, ctx2, m1);
-  const ctx3 = xaCtxRestoreCar(saved, ev);
-  const m2 = tail(ev);
-  const m3 = xaEmit(m2, movRm(7n, 5n, xaSlotOff(fnslot)));
-  const m4 = xaEmit(m3, movRi(6n, argc));
-  const aoff = xaSlotOff(arg0sl);
-  const m5 = xaEmit(m4, leaRm(2n, 5n, aoff));
-  if (al_equal(intail, true)) {
-    if (((xaCmodRetguard(m5) === null) && (!(al_truthy(xaCgScalarReturnP(ctx3, m5)))) && (argc <= 1030n))) {
-      return xaCgIndirectTail(argc, fnslot, ctx3, m5);
-    } else {
-      const m6 = xaEmit(m5, call("rt_call_clo"));
-      return cons(ctx3, xaFinishTail(true, ctx3, m6));
-    }
+  if ((al_equal(intail, true) && symbolp(fnexpr) && (!(fnexpr === null)) && (!(al_eq(fnexpr, true))) && al_truthy((() => {
+  const fnm = String(fnexpr);
+  return ((!al_truthy(xaBiAliasP(fnm))) ? ((xaLexLookup(fnm, xaFnctxXfcenv(ctx)) === null) ? (() => {
+  const frec = xaSbGetVal(fnm, xaCmodXcmfuns(mod));
+  return (al_bool((!(frec === null))) && al_equal(xaListLen(args), nth(1n, frec)));
+})() : null) : null);
+})()))) {
+    const fnm = String(fnexpr);
+    return xaCgDefunCall(fnm, xaSbGetVal(fnm, xaCmodXcmfuns(mod)), args, intail, ctx, mod);
   } else {
-    return cons(ctx3, xaEmit(m5, xaClearMvIf2(intail), call("rt_call_clo")));
+    const argc = xaListLen(args);
+    const saved = xaFnctxXfcslot(ctx);
+    const tot = (argc + 1n);
+    const sp = xaCtxAllocSlots(tot, ctx);
+    const base = head(sp);
+    const ctx1 = tail(sp);
+    const fnslot = (base + argc);
+    const arg0sl = (fnslot - 1n);
+    const rfn = xaCgExpr(fnexpr, null, ctx1, mod);
+    const ctx2 = xaCtxRestoreCar(xaFnctxXfcslot(ctx1), rfn);
+    const m1 = xaEmit(tail(rfn), movMr(5n, xaSlotOff(fnslot), 0n));
+    const ev = xaCgEvalArgsRevSlots(args, arg0sl, ctx2, m1);
+    const ctx3 = xaCtxRestoreCar(saved, ev);
+    const m2 = tail(ev);
+    const m3 = xaEmit(m2, movRm(7n, 5n, xaSlotOff(fnslot)));
+    const m4 = xaEmit(m3, movRi(6n, argc));
+    const aoff = xaSlotOff(arg0sl);
+    const m5 = xaEmit(m4, leaRm(2n, 5n, aoff));
+    if (al_equal(intail, true)) {
+      const tg = xaCgTailGuardCode(xaCmodRetguard(m5), xaCgScalarReturnP(ctx3, m5));
+      if (((!(al_eq(tg, sym("unsupported")))) && (argc <= 1030n) && (xaFnctxXfcleaf(ctx3) === null))) {
+        return xaCgIndirectTail(argc, fnslot, tg, ctx3, m5);
+      } else {
+        const m6 = xaEmit(m5, call("rt_call_clo"));
+        return cons(ctx3, xaFinishTail(true, ctx3, m6));
+      }
+    } else {
+      return cons(ctx3, xaEmit(m5, xaClearMvIf2(intail), call("rt_call_clo")));
+    }
   }
 }
 
-/** Emit tail-call dispatch for indirect calls: jump directly to closure code on tag-4 exact-arity match, else call `rt_call_clo`. */
-function xaCgIndirectTail(argc, fnslot, ctx, mod) {
+/** Emit tail-call dispatch for indirect calls: jump directly (or via `rt_tail_guard`) on tag-4 exact-arity match, else call `rt_call_clo`. */
+function xaCgIndirectTail(argc, fnslot, tg, ctx, mod) {
   const lp = xaCmodLabel(".Lit_v_", mod);
   const lvar = head(lp);
+  const m1 = (() => {
   const __th_1 = lp;
   const __th_2 = tail(__th_1);
   const __th_3 = xaCmodEmit([1n, 0n, 7n], __th_2);
@@ -6400,12 +6497,18 @@ function xaCgIndirectTail(argc, fnslot, ctx, mod) {
   const __th_16 = xaCmodEmit([2n, 14n, 5n, -24n], __th_15);
   const __th_17 = xaCmodEmit([2n, 3n, 5n, -16n], __th_16);
   const __th_18 = xaCmodEmit([1n, 4n, 5n], __th_17);
-  const __th_19 = xaCmodEmit([19n, 5n], __th_18);
-  const __th_20 = xaCmodEmit([60n, 11n], __th_19);
-  const __th_21 = xaCmodEmit([0n, lvar], __th_20);
-  const __th_22 = xaCmodEmit([9n, "rt_call_clo"], __th_21);
-  const __th_23 = xaFinishTail(true, ctx, __th_22);
-  return cons(ctx, __th_23);
+  return xaCmodEmit([19n, 5n], __th_18);
+})();
+  const m2 = ((tg === null) ? xaCmodEmit([60n, 11n], m1) : (() => {
+  const __th_1 = m1;
+  const __th_2 = xaCmodEmit([4n, 0n, tg], __th_1);
+  return xaCmodEmit([7n, "rt_tail_guard"], __th_2);
+})());
+  const __th_1 = m2;
+  const __th_2 = xaCmodEmit([0n, lvar], __th_1);
+  const __th_3 = xaCmodEmit([9n, "rt_call_clo"], __th_2);
+  const __th_4 = xaFinishTail(true, ctx, __th_3);
+  return cons(ctx, __th_4);
 }
 
 /** Stage arguments beyond index 5 into `gs:[512+]` for an indirect fixed-arity tail jump. */
@@ -8203,44 +8306,77 @@ function xaCgF64Builtin(hname, binfo, args, argc, intail, ctx, mod) {
   }
 }
 
-/** Compile `(apply fn arg ... list)`, staging reverse-order arguments and using `xa-cg-apply-tail` for constant-stack tail calls. */
-function xaCgApplyBuiltinOver(args, intail, ctx, mod) {
-  const argc = xaListLen(args);
-  const saved = xaFnctxXfcslot(ctx);
-  const sp = xaCtxAllocSlots(argc, ctx);
-  const base = head(sp);
-  const ctx1 = tail(sp);
-  const topsl = ((base + argc) - 1n);
-  const ev = xaCgEvalArgsRevSlots(args, topsl, ctx1, mod);
-  const ctx2 = xaCtxRestoreCar(saved, ev);
-  const m0 = xaClearMvIf2(intail, tail(ev));
-  const m1 = xaEmit(m0, movRi(7n, argc));
-  const m2 = xaEmit(m1, leaRm(6n, 5n, xaSlotOff(topsl)));
-  if ((al_equal(intail, true) && (argc >= 2n) && (xaCmodRetguard(m2) === null) && (!(al_truthy(xaCgScalarReturnP(ctx2, m2)))) && (xaCmodXcmprof(m2) === null))) {
-    return xaCgApplyTail(argc, topsl, ctx2, m2);
+/** Flatten prefix arguments and trailing `(list ...)` elements from an `apply` call into a direct argument list. */
+function xaCgApplySpreadArgs(args, acc) {
+  if ((tail(args) === null)) {
+    return xaAppendFast(reverse(acc), tail(head(args)));
   } else {
-    const m3 = xaEmit(m2, call("rt_b_apply"));
-    if (al_equal(intail, 2n)) {
-      return cons(ctx2, m3);
+    return xaCgApplySpreadArgs(tail(args), cons(head(args), acc));
+  }
+}
+
+/** True when `(apply fn p... (list ...))` targets an unshadowed known user function with matching spread arity. */
+function xaCgApplyDirectFnP(args, ctx, mod) {
+  if ((pairp(args) && pairp(tail(args)) && al_truthy(xaProperListP(args)) && symbolp(head(args)) && (!(head(args) === null)) && (!(al_eq(head(args), true))))) {
+    const fnm = String(head(args));
+    const l = head(reverse(args));
+    return ((!al_truthy(xaBiAliasP(fnm))) ? ((xaLexLookup(fnm, xaFnctxXfcenv(ctx)) === null) ? (pairp(l) ? (al_truthy(xaProperListP(l)) ? (symbolp(head(l)) ? (al_equal(String(head(l)), "list") ? (al_truthy(xaUnshadowedBuiltinP("list", ctx, mod)) ? (() => {
+  const frec = xaSbGetVal(fnm, xaCmodXcmfuns(mod));
+  return (al_bool((!(frec === null))) && al_equal(xaListLen(xaCgApplySpreadArgs(tail(args), null)), nth(1n, frec)));
+})() : null) : null) : null) : null) : null) : null) : null);
+  } else {
+    return null;
+  }
+}
+
+/** Compile `(apply fn arg ... list)`, lowering known-fn `(list ...)` tail calls directly and using `xa-cg-apply-tail` for O(1) tail calls. */
+function xaCgApplyBuiltinOver(args, intail, ctx, mod) {
+  if ((al_equal(intail, true) && al_truthy(xaCgApplyDirectFnP(args, ctx, mod)))) {
+    const fnm = String(head(args));
+    const frec = xaSbGetVal(fnm, xaCmodXcmfuns(mod));
+    const sargs = xaCgApplySpreadArgs(tail(args), null);
+    return xaCgDefunCall(fnm, frec, sargs, intail, ctx, mod);
+  } else {
+    const argc = xaListLen(args);
+    const saved = xaFnctxXfcslot(ctx);
+    const sp = xaCtxAllocSlots(argc, ctx);
+    const base = head(sp);
+    const ctx1 = tail(sp);
+    const topsl = ((base + argc) - 1n);
+    const ev = xaCgEvalArgsRevSlots(args, topsl, ctx1, mod);
+    const ctx2 = xaCtxRestoreCar(saved, ev);
+    const m0 = xaClearMvIf2(intail, tail(ev));
+    const m1 = xaEmit(m0, movRi(7n, argc));
+    const m2 = xaEmit(m1, leaRm(6n, 5n, xaSlotOff(topsl)));
+    const tg = xaCgTailGuardCode(xaCmodRetguard(m2), xaCgScalarReturnP(ctx2, m2));
+    if ((al_equal(intail, true) && (argc >= 2n) && (!(al_eq(tg, sym("unsupported")))) && (xaCmodXcmprof(m2) === null) && (xaFnctxXfcleaf(ctx2) === null))) {
+      return xaCgApplyTail(argc, topsl, tg, ctx2, m2);
     } else {
-      return cons(ctx2, xaFinishTail(intail, ctx2, m3));
+      const m3 = xaEmit(m2, call("rt_b_apply"));
+      if (al_equal(intail, 2n)) {
+        return cons(ctx2, m3);
+      } else {
+        return cons(ctx2, xaFinishTail(intail, ctx2, m3));
+      }
     }
   }
 }
 
 /**
  * Tail-position apply: rt_apply_tp stages a fixed-arity closure call into the argument registers (r10 = closure);
- * the frame is then torn down exactly like xa-cg-indirect-tail and the callee is entered with a jump, so apply in tail
- * position runs in constant stack. Anything it declines (variadic/builtin-variadic target, arity mismatch, improper or
- * long list, non-closure) takes the ordinary rt_b_apply call, which also raises the precise error. Under --profile the
- * ordinary call is always used (the profiler exit sequence would clobber the staged argument registers).
+ * the frame is then torn down and entered with a jump (or via rt_tail_guard when a return-type guard or
+ * single-value truncation applies), keeping tail apply O(1) stack. Anything declined falls back to rt_b_apply.
  */
-function xaCgApplyTail(argc, topsl, ctx, mod) {
+function xaCgApplyTail(argc, topsl, tg, ctx, mod) {
   const lp = xaCmodLabel(".Lap_fb_", mod);
   const lfb = head(lp);
   const lp2 = xaCmodLabel(".Lap_mv_", tail(lp));
   const lmv = head(lp2);
-  return cons(ctx, xaEmit(xaEmit(tail(lp2), call("rt_apply_tp")), cmpRi(0n, 0n), jcc("e", lfb), movRm(11n, 10n, 4n), movRm(15n, 5n, -32n), movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n), jmpR(11n), label(lfb), movRi(7n, argc), leaRm(6n, 5n, xaSlotOff(topsl)), call("rt_b_apply"), movRgs(9n, 224n), cmpRr(9n, 4n), jcc("ne", lmv), leaRm(9n, 5n, 16n), movGsr(224n, 9n), label(lmv), xaFinishTail(true, ctx)));
+  const m1 = xaEmit(xaEmit(tail(lp2), call("rt_apply_tp")), cmpRi(0n, 0n), jcc("e", lfb), movRm(11n, 10n, 4n), movRm(15n, 5n, -32n), movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n));
+  const m2 = ((tg === null) ? xaEmit(m1, jmpR(11n)) : xaEmit(m1, movRi(0n, tg), jmp("rt_tail_guard")));
+  const m3 = xaEmit(m2, label(lfb), movRi(7n, argc), leaRm(6n, 5n, xaSlotOff(topsl)), call("rt_b_apply"));
+  const m4 = ((tg === null) ? xaEmit(m3, movRgs(9n, 224n), cmpRr(9n, 4n), jcc("ne", lmv), leaRm(9n, 5n, 16n), movGsr(224n, 9n), label(lmv)) : m3);
+  return cons(ctx, xaFinishTail(true, ctx, m4));
 }
 
 /** Emit a 0-argument runtime helper call and finalize tail position. */

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1715 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1716 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -31430,15 +31430,15 @@ pub fn xa_o2_exact_mv_p(expr: Val, nvals: Val, mod_: Val, env: Val) -> Val {
 /// leaf of the (transitively inlined) body yields exactly one value. Forms that
 /// may return several values (funcall, apply, nonlocal returns, ...) and
 /// unknown shapes fail closed.
-/// Forms (`funcall`, `apply`, `catch-return`, `return-val`, `with-arena`, `->>`, `bind`) treated as
-/// opaque/multi-value in single-return inference.
+/// Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 pub fn xa_o2_single_ret_opaque_p(hn: Val) -> Val {
-    ((hn == "funcall") || ((hn == "apply") || ((hn == "catch-return") || ((hn == "return-val") || ((hn == "with-arena") || ((hn == "->>") || (hn == "bind")))))))
+    let bn = xa_bi_name(hn);
+    ((bn == "funcall") || ((bn == "apply") || ((bn == "catch-return") || (bn == "return-val"))))
 }
 
-/// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-/// body inspection with cycle guard.
-pub fn xa_o2_single_ret_call(hn: Val, args: Val, stk: Val, seen: Val, tables: Val) -> Val {
+/// Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+/// declared arity or transitive body inspection with cycle guard.
+pub fn xa_o2_single_ret_call_target(hn: Val, check_arity: Val, argc: Val, stk: Val, seen: Val, tables: Val) -> Val {
     let frec = xa_sb_get_val(hn, head(tables));
     let declared = xa_sb_get_val(hn, nth(2, tables));
     if frec.is_none() {
@@ -31451,11 +31451,17 @@ pub fn xa_o2_single_ret_call(hn: Val, args: Val, stk: Val, seen: Val, tables: Va
         }
     } else if (!(xa_sb_has_p(hn, seen)).is_none()) {
         xa_o2_single_ret_loop(stk, seen, tables)
-    } else if ((xa_list_len(args) == nth(1, frec)) && pairp(nth(3, frec))) {
+    } else if ((check_arity.is_none() || (argc == nth(1, frec))) && pairp(nth(3, frec))) {
         xa_o2_single_ret_loop(cons(vec![xa_o2_mv_last_expr(nth(3, frec)), hn, 0, xa_sym_set_add_list(nth(2, frec), None)], stk), xa_avl_put(hn, true, seen), tables)
     } else {
         None
     }
+}
+
+/// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+/// body inspection with cycle guard.
+pub fn xa_o2_single_ret_call(hn: Val, args: Val, stk: Val, seen: Val, tables: Val) -> Val {
+    xa_o2_single_ret_call_target(hn, true, xa_list_len(args), stk, seen, tables)
 }
 
 /// Check every operand that short-circuit evaluation may return.
@@ -31484,6 +31490,7 @@ pub fn xa_o2_single_ret_loop(stk: Val, seen: Val, tables: Val) -> Val {
             None
         } else {
             let hn = head(expr).to_string();
+            let bn = xa_bi_name(hn);
             let args = tail(expr);
             if (!(xa_sb_has_p(hn, shad)).is_none()) {
                 None
@@ -31492,6 +31499,37 @@ pub fn xa_o2_single_ret_loop(stk: Val, seen: Val, tables: Val) -> Val {
             } else if (hn == "values") {
                 if (xa_list_len(args) == 1) {
                     xa_o2_single_ret_loop(rem, seen, tables)
+                } else {
+                    None
+                }
+            } else if (hn == "__xa_uniq") {
+                if pairp(tail(args)) {
+                    xa_o2_single_ret_loop(cons(vec![nth(1, args), curfn, 0, shad], rem), seen, tables)
+                } else {
+                    None
+                }
+            } else if (((bn == "funcall") || (bn == "apply")) && (xa_sb_has_p(hn, head(tables))).is_none()) {
+                if (pairp(args) && symbolp(head(args)) && (!head(args).is_none()) && (!(al_eq(head(args), true)))) {
+                    let tnm = head(args).to_string();
+                    let ta = xa_bi_alias_p(tnm);
+                    let tb = (if al_truthy(ta) { xa_bi_name(tnm) } else { tnm });
+                    if ((tb == "funcall") || (tb == "apply")) {
+                        None
+                    } else if ((!al_truthy(ta)) && (!(xa_sb_has_p(tb, shad)).is_none())) {
+                        None
+                    } else if al_truthy(ta) {
+                        if (!xa_builtin_info(tb).is_none()) {
+                            xa_o2_single_ret_loop(rem, seen, tables)
+                        } else {
+                            None
+                        }
+                    } else if al_truthy(xa_sb_has_p(tb, head(tables))) {
+                        xa_o2_single_ret_call_target(tb, None, 0, rem, seen, tables)
+                    } else if ((!(al_truthy(xa_sb_has_p(string_downcase(tb), nth(1, tables))))) && (!xa_builtin_info(tb).is_none())) {
+                        xa_o2_single_ret_loop(rem, seen, tables)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -31507,7 +31545,7 @@ pub fn xa_o2_single_ret_loop(stk: Val, seen: Val, tables: Val) -> Val {
                 }
             } else if ((hn == "and") || (hn == "or")) {
                 xa_o2_single_ret_loop(xa_o2_single_ret_push(args, curfn, shad, rem), seen, tables)
-            } else if (hn == "progn") {
+            } else if ((hn == "progn") || (hn == "with-arena")) {
                 if pairp(args).is_none() {
                     xa_o2_single_ret_loop(rem, seen, tables)
                 } else {
@@ -31520,7 +31558,7 @@ pub fn xa_o2_single_ret_loop(stk: Val, seen: Val, tables: Val) -> Val {
                     let nshad = xa_sym_set_add_list(xa_o2_let_bnd_names(head(args), None), shad);
                     xa_o2_single_ret_loop(cons(vec![xa_o2_mv_last_expr(tail(args)), curfn, 0, nshad], rem), seen, tables)
                 }
-            } else if (hn == "mv-let") {
+            } else if ((hn == "mv-let") || (hn == "bind")) {
                 if (pairp(args).is_none() || pairp(tail(args)).is_none() || pairp(tail(tail(args))).is_none()) {
                     None
                 } else {
@@ -31543,6 +31581,31 @@ pub fn xa_o2_single_ret_loop(stk: Val, seen: Val, tables: Val) -> Val {
                         None
                     } else {
                         xa_o2_single_ret_loop(tail(res), seen, tables)
+                    }
+                }
+            } else if (hn == "->>") {
+                if pairp(args).is_none() {
+                    None
+                } else if tail(args).is_none() {
+                    xa_o2_single_ret_loop(cons(vec![head(args), curfn, 0, shad], rem), seen, tables)
+                } else {
+                    let ls = xa_o2_mv_last_expr(tail(args));
+                    if symbolp(ls) {
+                        let lhn = ls.to_string();
+                        if ((!(xa_sb_has_p(lhn, shad)).is_none()) || (al_truthy(xa_o2_single_ret_opaque_p(lhn)) && (xa_sb_has_p(lhn, head(tables))).is_none())) {
+                            None
+                        } else {
+                            xa_o2_single_ret_call_target(lhn, None, 0, rem, seen, tables)
+                        }
+                    } else if (pairp(ls) && symbolp(head(ls))) {
+                        let lhn = head(ls).to_string();
+                        if ((!(xa_sb_has_p(lhn, shad)).is_none()) || (al_truthy(xa_o2_single_ret_opaque_p(lhn)) && (xa_sb_has_p(lhn, head(tables))).is_none())) {
+                            None
+                        } else {
+                            xa_o2_single_ret_call_target(lhn, None, 0, rem, seen, tables)
+                        }
+                    } else {
+                        None
                     }
                 }
             } else {

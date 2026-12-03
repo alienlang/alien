@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1715 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1716 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -26211,14 +26211,14 @@ def xa_o2_exact_mv_p(expr, nvals, mod, env):
 # leaf of the (transitively inlined) body yields exactly one value. Forms that
 # may return several values (funcall, apply, nonlocal returns, ...) and
 # unknown shapes fail closed.
-# Forms (`funcall`, `apply`, `catch-return`, `return-val`, `with-arena`, `->>`, `bind`) treated as
-# opaque/multi-value in single-return inference.
+# Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 def xa_o2_single_ret_opaque_p(hn):
-    return (al_equal(hn, "funcall") or (al_equal(hn, "apply") or (al_equal(hn, "catch-return") or (al_equal(hn, "return-val") or (al_equal(hn, "with-arena") or (al_equal(hn, "->>") or al_equal(hn, "bind")))))))
+    bn = xa_bi_name(hn)
+    return (al_equal(bn, "funcall") or (al_equal(bn, "apply") or (al_equal(bn, "catch-return") or al_equal(bn, "return-val"))))
 
-# Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-# body inspection with cycle guard.
-def xa_o2_single_ret_call(hn, args, stk, seen, tables):
+# Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+# declared arity or transitive body inspection with cycle guard.
+def xa_o2_single_ret_call_target(hn, check_arity, argc, stk, seen, tables):
     frec = xa_sb_get_val(hn, head(tables))
     declared = xa_sb_get_val(hn, nth(2, tables))
     if (frec is None):
@@ -26230,10 +26230,15 @@ def xa_o2_single_ret_call(hn, args, stk, seen, tables):
             return None
     elif (not (xa_sb_has_p(hn, seen) is None)):
         return xa_o2_single_ret_loop(stk, seen, tables)
-    elif (al_equal(xa_list_len(args), nth(1, frec)) and pairp(nth(3, frec))):
+    elif (((check_arity is None) or al_equal(argc, nth(1, frec))) and pairp(nth(3, frec))):
         return xa_o2_single_ret_loop(cons([xa_o2_mv_last_expr(nth(3, frec)), hn, 0, xa_sym_set_add_list(nth(2, frec), None)], stk), xa_avl_put(hn, True, seen), tables)
     else:
         return None
+
+# Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+# body inspection with cycle guard.
+def xa_o2_single_ret_call(hn, args, stk, seen, tables):
+    return xa_o2_single_ret_call_target(hn, True, xa_list_len(args), stk, seen, tables)
 
 # Check every operand that short-circuit evaluation may return.
 def xa_o2_single_ret_push(args, curfn, shad, stk):
@@ -26259,6 +26264,7 @@ def xa_o2_single_ret_loop(stk, seen, tables):
             return None
         else:
             hn = str(head(expr))
+            bn = xa_bi_name(hn)
             args = tail(expr)
             if (not (xa_sb_has_p(hn, shad) is None)):
                 return None
@@ -26267,6 +26273,33 @@ def xa_o2_single_ret_loop(stk, seen, tables):
             elif al_equal(hn, "values"):
                 if al_equal(xa_list_len(args), 1):
                     return xa_o2_single_ret_loop(rem, seen, tables)
+                else:
+                    return None
+            elif al_equal(hn, "__xa_uniq"):
+                if pairp(tail(args)):
+                    return xa_o2_single_ret_loop(cons([nth(1, args), curfn, 0, shad], rem), seen, tables)
+                else:
+                    return None
+            elif ((al_equal(bn, "funcall") or al_equal(bn, "apply")) and (xa_sb_has_p(hn, head(tables)) is None)):
+                if (pairp(args) and symbolp(head(args)) and (not (head(args) is None)) and (not al_eq(head(args), True))):
+                    tnm = str(head(args))
+                    ta = xa_bi_alias_p(tnm)
+                    tb = (xa_bi_name(tnm) if al_truthy(ta) else tnm)
+                    if (al_equal(tb, "funcall") or al_equal(tb, "apply")):
+                        return None
+                    elif ((not al_truthy(ta)) and (not (xa_sb_has_p(tb, shad) is None))):
+                        return None
+                    elif al_truthy(ta):
+                        if (not (xa_builtin_info(tb) is None)):
+                            return xa_o2_single_ret_loop(rem, seen, tables)
+                        else:
+                            return None
+                    elif al_truthy(xa_sb_has_p(tb, head(tables))):
+                        return xa_o2_single_ret_call_target(tb, None, 0, rem, seen, tables)
+                    elif ((not al_truthy(xa_sb_has_p(string_downcase(tb), nth(1, tables)))) and (not (xa_builtin_info(tb) is None))):
+                        return xa_o2_single_ret_loop(rem, seen, tables)
+                    else:
+                        return None
                 else:
                     return None
             elif (al_truthy(xa_o2_single_ret_opaque_p(hn)) and (xa_sb_has_p(hn, head(tables)) is None)):
@@ -26280,7 +26313,7 @@ def xa_o2_single_ret_loop(stk, seen, tables):
                     return xa_o2_single_ret_loop(s2, seen, tables)
             elif (al_equal(hn, "and") or al_equal(hn, "or")):
                 return xa_o2_single_ret_loop(xa_o2_single_ret_push(args, curfn, shad, rem), seen, tables)
-            elif al_equal(hn, "progn"):
+            elif (al_equal(hn, "progn") or al_equal(hn, "with-arena")):
                 if (pairp(args) is None):
                     return xa_o2_single_ret_loop(rem, seen, tables)
                 else:
@@ -26291,7 +26324,7 @@ def xa_o2_single_ret_loop(stk, seen, tables):
                 else:
                     nshad = xa_sym_set_add_list(xa_o2_let_bnd_names(head(args), None), shad)
                     return xa_o2_single_ret_loop(cons([xa_o2_mv_last_expr(tail(args)), curfn, 0, nshad], rem), seen, tables)
-            elif al_equal(hn, "mv-let"):
+            elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
                 if ((pairp(args) is None) or (pairp(tail(args)) is None) or (pairp(tail(tail(args))) is None)):
                     return None
                 else:
@@ -26312,6 +26345,27 @@ def xa_o2_single_ret_loop(stk, seen, tables):
                         return None
                     else:
                         return xa_o2_single_ret_loop(tail(res), seen, tables)
+            elif al_equal(hn, "->>"):
+                if (pairp(args) is None):
+                    return None
+                elif (tail(args) is None):
+                    return xa_o2_single_ret_loop(cons([head(args), curfn, 0, shad], rem), seen, tables)
+                else:
+                    ls = xa_o2_mv_last_expr(tail(args))
+                    if symbolp(ls):
+                        lhn = str(ls)
+                        if ((not (xa_sb_has_p(lhn, shad) is None)) or (al_truthy(xa_o2_single_ret_opaque_p(lhn)) and (xa_sb_has_p(lhn, head(tables)) is None))):
+                            return None
+                        else:
+                            return xa_o2_single_ret_call_target(lhn, None, 0, rem, seen, tables)
+                    elif (pairp(ls) and symbolp(head(ls))):
+                        lhn = str(head(ls))
+                        if ((not (xa_sb_has_p(lhn, shad) is None)) or (al_truthy(xa_o2_single_ret_opaque_p(lhn)) and (xa_sb_has_p(lhn, head(tables)) is None))):
+                            return None
+                        else:
+                            return xa_o2_single_ret_call_target(lhn, None, 0, rem, seen, tables)
+                    else:
+                        return None
             else:
                 return xa_o2_single_ret_call(hn, args, rem, seen, tables)
 

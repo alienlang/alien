@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 354 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 360 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2206,9 +2206,9 @@ pub fn xaire_val_is_kind_p(v: Val, kname: String, dead_gens: XaaeGenSet, mem: Xa
         let addr = nth(1, dv);
         let tg = nth(2, dv);
         let hk = xaire_href_hdr_kind(addr, mem);
-        (true, ((!ki.is_none()) && ((tg == nth(1, ki)) && (numberp(hk) && (hk == nth(0, ki))))))
+        (true, (if (kname == "vec") { ((tg == 5) && (numberp(hk) && ((hk == 104) || ((hk == 120) || (hk == 152))))) } else { ((!ki.is_none()) && ((tg == nth(1, ki)) && (numberp(hk) && (hk == nth(0, ki))))) }))
     } else {
-        (true, (if al_truthy(xaire_raw_p(dv)) { None } else { (if (kname == "pair") { (pairp(dv) && (!al_truthy(xaire_special_val_p(dv)))) } else { (if (kname == "string") { stringp(dv) } else { (if (kname == "symbol") { ((!dv.is_none()) && symbolp(dv)) } else { (if (kname == "closure") { xaire_tag_head_p(dv, sym("xaire-clo")) } else { (if (kname == "bigint") { (numberp(dv) && (!al_truthy(xaire_fixnum_p(dv)))) } else { (if (kname == "f64-vec") { f64_vecp(dv) } else { (if (kname == "pid") { pidp(dv) } else { (if (kname == "f32-vec") { f32_vecp(dv) } else { (if (kname == "vec") { (if vecp(dv) { true } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "vec") } else { None }) }) } else { (if (kname == "raw-f64-struct") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "raw-f64-struct") } else { None }) } else { (if (kname == "i64-vec") { i64_vecp(dv) } else { (if (kname == "raw-i64-struct") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "raw-i64-struct") } else { None }) } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { futurep(dv) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "cell") } else { None }) } else { (if (kname == "hnode") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "hnode") } else { None }) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
+        (true, (if al_truthy(xaire_raw_p(dv)) { None } else { (if (kname == "pair") { (pairp(dv) && (!al_truthy(xaire_special_val_p(dv)))) } else { (if (kname == "string") { stringp(dv) } else { (if (kname == "symbol") { ((!dv.is_none()) && symbolp(dv)) } else { (if (kname == "closure") { xaire_tag_head_p(dv, sym("xaire-clo")) } else { (if (kname == "bigint") { (numberp(dv) && (!al_truthy(xaire_fixnum_p(dv)))) } else { (if (kname == "f64-vec") { f64_vecp(dv) } else { (if (kname == "pid") { pidp(dv) } else { (if (kname == "f32-vec") { f32_vecp(dv) } else { (if (kname == "vec") { (if vecp(dv) { true } else { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { ((nth(1, dv) == "vec") || ((nth(1, dv) == "raw-f64-struct") || (nth(1, dv) == "raw-i64-struct"))) } else { None }) }) } else { (if (kname == "raw-f64-struct") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "raw-f64-struct") } else { None }) } else { (if (kname == "i64-vec") { i64_vecp(dv) } else { (if (kname == "raw-i64-struct") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "raw-i64-struct") } else { None }) } else { (if (kname == "map") { mapp(dv) } else { (if (kname == "future") { futurep(dv) } else { (if (kname == "i32-vec") { i32_vecp(dv) } else { (if (kname == "slice") { slicep(dv) } else { (if (kname == "f64") { f64p(dv) } else { (if (kname == "u8-vec") { u8_vecp(dv) } else { (if (kname == "cell") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "cell") } else { None }) } else { (if (kname == "hnode") { (if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) { (nth(1, dv) == "hnode") } else { None }) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }))
     }
 }
 
@@ -6703,7 +6703,95 @@ pub fn xaire_call_fills_results_p(callee_fn: XaaeAnyList, st: XaaeAnyList) -> bo
     let op = nth(2, ins);
     let args = nth(3, ins);
     let rname = (if ((op == "call.rt") && pairp(args)) { nth(1, head(args)) } else { None });
-    (if (op == "call.clo") { true } else { (if (op == "h.mv.call") { true } else { (if (rname == "rt_b_funcall") { true } else { (if (rname == "rt_b_apply") { true } else { xaire_var_results_p(nth(7, callee_fn)) }) }) }) })
+    (if (op == "call.clo") { true } else { (if (op == "h.mv.call") { true } else { (if (rname == "rt_b_funcall") { true } else { (if (rname == "rt_b_apply") { true } else { al_or(xaire_var_results_p(nth(7, callee_fn)), || (xaire_list_len(nth(3, callee_fn)) >= 1)) }) }) }) })
+}
+
+/// Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
+pub fn xaire_rg_remove(k: Val, rgs: Val, acc: Val) -> Val {
+    if rgs.is_none() {
+        reverse(acc)
+    } else if (k == head(rgs)) {
+        xaire_rg_remove(k, tail(rgs), acc)
+    } else {
+        xaire_rg_remove(k, tail(rgs), cons(head(rgs), acc))
+    }
+}
+
+/// Inserts guard kind `k` at the front of the active frame's pending ret-guard list (preserving inner-to-outer order).
+pub fn xaire_rg_add(k: Val, rgs: Val) -> Val {
+    if k.is_none() {
+        rgs
+    } else {
+        cons(k, xaire_rg_remove(k, rgs, None))
+    }
+}
+
+/// Extracts the string kind from a terminator's `(attr ret-guard <kind>)` attribute, or nil when absent.
+pub fn xaire_term_retguard(attrs: Val) -> Val {
+    if attrs.is_none() {
+        None
+    } else if (pairp(head(attrs)) && (xaire_ident_str(head(head(attrs))) == "ret-guard") && pairp(tail(head(attrs)))) {
+        let v = nth(1, head(attrs));
+        if stringp(v) {
+            v
+        } else if symbolp(v) {
+            symbol_to_string(v)
+        } else {
+            None
+        }
+    } else {
+        xaire_term_retguard(tail(attrs))
+    }
+}
+
+/// Records a tailcall's ret-guard kind in O(1) space on the top call-stack frame (or a single `'root-rg` frame).
+pub fn xaire_push_tail_rg(rg: Val, st: Val) -> Val {
+    if rg.is_none() {
+        st
+    } else {
+        let cstk = xaire_st_cstk(st);
+        let ncstk = (if cstk.is_none() { vec![vec![sym("root-rg"), None, None, None, None, -1, None, None, vec![rg]]] } else { (if al_eq(head(head(cstk)), sym("root-rg")) { {
+    let fr = head(cstk);
+    cons(vec![sym("root-rg"), None, None, None, None, -1, None, None, xaire_rg_add(rg, nth(8, fr))], tail(cstk))
+} } else { {
+    let fr = head(cstk);
+    cons(vec![nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr))], tail(cstk))
+} }) });
+        vec![nth(0, st), nth(1, st), nth(2, st), nth(3, st), ncstk, nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+    }
+}
+
+/// Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
+pub fn xaire_check_rgs_loop(rgs: Val, v: Val, dgen: Val, mem: Val) -> Val {
+    if rgs.is_none() {
+        (true, true)
+    } else if (head(rgs) == "any") {
+        xaire_check_rgs_loop(tail(rgs), v, dgen, mem)
+    } else {
+        let (okm, hit) = xaire_val_is_kind_p(v, head(rgs), dgen, mem);
+        if okm.is_none() {
+            (None, hit)
+        } else if hit.is_none() {
+            (None, vec![sym("trap"), "type", concat("ret-guard failed: expected ", head(rgs))])
+        } else {
+            xaire_check_rgs_loop(tail(rgs), v, dgen, mem)
+        }
+    }
+}
+
+/// Truncates multi-value results to one value and runs any pending frame ret-guards before resuming the caller.
+pub fn xaire_apply_frame_rgs(rgs: Val, rvals: Val, dgen: Val, mem: Val) -> Val {
+    if rgs.is_none() {
+        (true, rvals)
+    } else {
+        let v0 = (if pairp(rvals) { head(rvals) } else { None });
+        let (ok, err) = xaire_check_rgs_loop(rgs, v0, dgen, mem);
+        if ok.is_none() {
+            (None, err)
+        } else {
+            (true, vec![v0])
+        }
+    }
 }
 
 /// Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
@@ -6730,7 +6818,7 @@ pub fn xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v:
                 (true, vec![callee_fn, eblk, 0, env2, nth(4, st), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), cfid, nth(20, st), clo_v])
             } else {
                 let nfid = nth(18, st);
-                let ret_frame = vec![xaire_st_fn(st), xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), xaire_st_env(st), dsts, cfid, xaire_st_cur_clo(st), xaire_call_fills_results_p(callee_fn, st)];
+                let ret_frame = vec![xaire_st_fn(st), xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), xaire_st_env(st), dsts, cfid, xaire_st_cur_clo(st), xaire_call_fills_results_p(callee_fn, st), None];
                 (true, vec![callee_fn, eblk, 0, env2, cons(ret_frame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), clo_v])
             }
         }
@@ -6943,21 +7031,29 @@ pub fn xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, 
             (None, cons(sym("done"), xaire_reify_mem_list(rvals, mem, dgen, None)))
         } else {
             let fr = head(cstk);
-            let rfn = nth(0, fr);
-            let rblk = nth(1, fr);
-            let rpc = nth(2, fr);
-            let renv = nth(3, fr);
-            let rdsts = nth(4, fr);
-            let rfid = nth(5, fr);
-            let rclo = nth(6, fr);
-            let nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
-            let rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)));
-            let rfacts = nth(4, rins);
-            let (ok2, nenv) = (if rdsts.is_none() { (true, renv) } else { xaire_bind_dsts_loop(rdsts, (if al_truthy(nth(7, fr)) { xaire_fit_mv_vals(rvals, xaire_list_len(rdsts), None) } else { rvals }), xaire_save_call_result_count(rdsts, rvals, renv), rfacts, chkf, dgen, mem, nth(1, rfn)) });
-            if ok2.is_none() {
-                (None, nenv)
+            let rgs = nth(8, fr);
+            let (okrg, rvals1) = xaire_apply_frame_rgs(rgs, rvals, dgen, mem);
+            if okrg.is_none() {
+                (None, rvals1)
+            } else if al_eq(head(fr), sym("root-rg")) {
+                (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
             } else {
-                (true, vec![rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
+                let rfn = nth(0, fr);
+                let rblk = nth(1, fr);
+                let rpc = nth(2, fr);
+                let renv = nth(3, fr);
+                let rdsts = nth(4, fr);
+                let rfid = nth(5, fr);
+                let rclo = nth(6, fr);
+                let nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
+                let rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)));
+                let rfacts = nth(4, rins);
+                let (ok2, nenv) = (if rdsts.is_none() { (true, renv) } else { xaire_bind_dsts_loop(rdsts, (if al_truthy(nth(7, fr)) { xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) } else { rvals1 }), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, dgen, mem, nth(1, rfn)) });
+                if ok2.is_none() {
+                    (None, nenv)
+                } else {
+                    (true, vec![rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
+                }
             }
         }
     }
@@ -8751,24 +8847,32 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
                 (None, cons(sym("done"), xaire_reify_mem_list(rvals, mem, dgen, None)))
             } else {
                 let fr = head(cstk);
-                let rfn = nth(0, fr);
-                let rblk = nth(1, fr);
-                let rpc = nth(2, fr);
-                let renv = nth(3, fr);
-                let rdsts = nth(4, fr);
-                let rfid = nth(5, fr);
-                let rclo = nth(6, fr);
-                let nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
-                let ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st));
-                let nastk = head(ad);
-                let ndgen = tail(ad);
-                let rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)));
-                let rfacts = nth(4, rins);
-                let (ok2, nenv) = (if rdsts.is_none() { (true, renv) } else { xaire_bind_dsts_loop(rdsts, (if al_truthy(nth(7, fr)) { xaire_fit_mv_vals(rvals, xaire_list_len(rdsts), None) } else { rvals }), xaire_save_call_result_count(rdsts, rvals, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) });
-                if ok2.is_none() {
-                    (None, nenv)
+                let rgs = nth(8, fr);
+                let (okrg, rvals1) = xaire_apply_frame_rgs(rgs, rvals, dgen, mem);
+                if okrg.is_none() {
+                    (None, rvals1)
+                } else if al_eq(head(fr), sym("root-rg")) {
+                    (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
                 } else {
-                    (true, vec![rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
+                    let rfn = nth(0, fr);
+                    let rblk = nth(1, fr);
+                    let rpc = nth(2, fr);
+                    let renv = nth(3, fr);
+                    let rdsts = nth(4, fr);
+                    let rfid = nth(5, fr);
+                    let rclo = nth(6, fr);
+                    let nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid);
+                    let ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st));
+                    let nastk = head(ad);
+                    let ndgen = tail(ad);
+                    let rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)));
+                    let rfacts = nth(4, rins);
+                    let (ok2, nenv) = (if rdsts.is_none() { (true, renv) } else { xaire_bind_dsts_loop(rdsts, (if al_truthy(nth(7, fr)) { xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) } else { rvals1 }), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) });
+                    if ok2.is_none() {
+                        (None, nenv)
+                    } else {
+                        (true, vec![rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
+                    }
                 }
             }
         }
@@ -8778,6 +8882,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
         } else {
             let cname = nth(1, nth(0, args));
             let callee = fmap.get(cname);
+            let rg = xaire_term_retguard(nth(3, term));
             if callee.is_none() {
                 (None, vec![sym("trap"), "user", concat("tailcall unknown fn: ", cname)])
             } else {
@@ -8785,7 +8890,7 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
                 if ok.is_none() {
                     (None, vals)
                 } else {
-                    xaire_exec_call(callee, vals, None, true, st)
+                    xaire_exec_call(callee, vals, None, true, xaire_push_tail_rg(rg, st))
                 }
             }
         }
@@ -8793,11 +8898,12 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
         if (xaire_list_len(args) < 1) {
             (None, vec![sym("trap"), "arity", "tailcall.clo expects closure"])
         } else {
+            let rg = xaire_term_retguard(nth(3, term));
             let (ok, vals) = xaire_eval_ops_loop(args, env, mdata, vt, None);
             if ok.is_none() {
                 (None, vals)
             } else {
-                xaire_exec_clo_call(head(vals), tail(vals), None, true, st)
+                xaire_exec_clo_call(head(vals), tail(vals), None, true, xaire_push_tail_rg(rg, st))
             }
         }
     } else if (op == "tailcall.rt") {
@@ -8807,21 +8913,23 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
             let cfid = xaire_st_cfid(st);
             let kstk = xaire_st_kstk(st);
             let astk = xaire_st_astk(st);
+            let rg = xaire_term_retguard(nth(3, term));
             if ((pairp(kstk) && (nth(0, head(kstk)) == cfid)) || (pairp(astk) && (tail(head(astk)) == cfid))) {
                 (None, vec![sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"])
             } else {
                 let rname = nth(1, nth(0, args));
                 let cfn = fmap.get(nth(1, nth(0, args)));
+                let st1 = xaire_push_tail_rg(rg, st);
                 let (ok, vals) = xaire_eval_ops_loop(tail(args), env, mdata, vt, None);
                 if ok.is_none() {
                     (None, vals)
                 } else if (!cfn.is_none()) {
-                    xaire_exec_call(cfn, vals, None, true, st)
+                    xaire_exec_call(cfn, vals, None, true, st1)
                 } else if (rname == "rt_b_funcall") {
                     if (xaire_list_len(vals) < 1) {
                         (None, vec![sym("trap"), "arity", "rt_b_funcall expects closure"])
                     } else {
-                        xaire_exec_clo_call(head(vals), tail(vals), None, true, st)
+                        xaire_exec_clo_call(head(vals), tail(vals), None, true, st1)
                     }
                 } else if (rname == "rt_b_apply") {
                     if (xaire_list_len(vals) < 2) {
@@ -8831,15 +8939,15 @@ pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
                         if oka.is_none() {
                             (None, fargs)
                         } else {
-                            xaire_exec_clo_call(head(vals), fargs, None, true, st)
+                            xaire_exec_clo_call(head(vals), fargs, None, true, st1)
                         }
                     }
                 } else {
-                    let (okr, rvals) = xaire_call_rt(rname, vals, st);
+                    let (okr, rvals) = xaire_call_rt(rname, vals, st1);
                     if okr.is_none() {
                         (None, rvals)
                     } else {
-                        xaire_return_rvals(rvals, None, true, st)
+                        xaire_return_rvals(rvals, None, true, st1)
                     }
                 }
             }
@@ -8942,7 +9050,7 @@ pub fn xaire_unwind_cstk_to(cstk: XaaeAnyList, target_fid: i64) -> XaaeAnyList {
         None
     } else {
         let fr = head(cstk);
-        if (nth(5, fr) < target_fid) {
+        if (al_eq(head(fr), sym("root-rg")) || (nth(5, fr) < target_fid)) {
             cstk
         } else {
             xaire_unwind_cstk_to(tail(cstk), target_fid)
@@ -9069,7 +9177,14 @@ pub fn xaire_eval_module(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: XaaeAnyL
             if ok2.is_none() {
                 env2
             } else {
-                xaire_step_loop(vec![entry_fn, eblk, 0, env2, None, None, None, 1, HashMap::new(), HashMap::new(), mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, HashMap::new(), None])
+                let res = xaire_step_loop(vec![entry_fn, eblk, 0, env2, None, None, None, 1, HashMap::new(), HashMap::new(), mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, HashMap::new(), None]);
+                let erets = nth(3, entry_fn);
+                let en = xaire_list_len(erets);
+                if (pairp(res) && al_eq(head(res), sym("done")) && (!(al_truthy(xaire_var_results_p(nth(7, entry_fn))))) && (en >= 1) && (xaire_list_len(tail(res)) < en)) {
+                    cons(sym("done"), xaire_fit_mv_vals(tail(res), en, None))
+                } else {
+                    res
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 389 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 390 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7542,11 +7542,68 @@ export function xaBeX64EmitMvFwdEpilogue(fr: unknown, st: unknown): unknown {
   return xaBeX64Emit([21n], __th_9);
 }
 
+/** Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its x86-64 `rt_tail_guard` descriptor code (0..21), or nil. */
+export function xaBeX64RetguardCode(attrs: unknown): unknown {
+  const a = xaAirVGetAttr(attrs, "ret-guard");
+  if ((a === null)) {
+    return null;
+  } else {
+    const k = tail(a);
+    if (al_equal(k, "any")) {
+      return 0n;
+    } else if (al_equal(k, "fix")) {
+      return 1n;
+    } else if (al_equal(k, "f64")) {
+      return 2n;
+    } else if ((al_equal(k, "string") || al_equal(k, "str"))) {
+      return 3n;
+    } else if ((al_equal(k, "symbol") || al_equal(k, "sym"))) {
+      return 4n;
+    } else if (al_equal(k, "pair")) {
+      return 5n;
+    } else if (al_equal(k, "list")) {
+      return 6n;
+    } else if (al_equal(k, "vec")) {
+      return 7n;
+    } else if (al_equal(k, "map")) {
+      return 8n;
+    } else if ((al_equal(k, "closure") || al_equal(k, "clo") || al_equal(k, "fn"))) {
+      return 9n;
+    } else if (al_equal(k, "slice")) {
+      return 10n;
+    } else if (al_equal(k, "pid")) {
+      return 11n;
+    } else if (al_equal(k, "i64-vec")) {
+      return 12n;
+    } else if (al_equal(k, "f64-vec")) {
+      return 13n;
+    } else if (al_equal(k, "f32-vec")) {
+      return 14n;
+    } else if (al_equal(k, "i32-vec")) {
+      return 15n;
+    } else if (al_equal(k, "u8-vec")) {
+      return 16n;
+    } else if (al_equal(k, "number")) {
+      return 17n;
+    } else if (al_equal(k, "bigint")) {
+      return 18n;
+    } else if (al_equal(k, "future")) {
+      return 19n;
+    } else if (al_equal(k, "raw-f64-struct")) {
+      return 20n;
+    } else if (al_equal(k, "raw-i64-struct")) {
+      return 21n;
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
- * Lower tailcall.clo: inline tag-4/arity check + true tail jump for matching closures,
- * falling back to GC-staged rt_call_clo + MV-forwarding epilogue for variadic or mismatched calls.
+ * Lower tailcall.clo: inline tag-4/arity check + true tail jump (or rt_tail_guard) for matching closures,
+ * falling back to GC-staged rt_call_clo + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
  */
-export function xaBeX64EmitTailcallClo(args: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
+export function xaBeX64EmitTailcallClo(args: unknown, attrs: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
   const opClo = head(args);
   const cargs = tail(args);
   const argc = xaListLen(cargs);
@@ -7555,6 +7612,7 @@ export function xaBeX64EmitTailcallClo(args: unknown, airFn: unknown, ctx: unkno
   const vmap = al_at(ctx, 3n);
   const dataMap = al_at(ctx, 1n);
   const valtbl = xaAirFnValtbl(airFn);
+  const tg = xaBeX64RetguardCode(attrs);
   const lslowR = xaBeX64NewLbl(".Ltcslw_", st);
   const lslow = head(lslowR);
   const st0 = tail(lslowR);
@@ -7572,13 +7630,17 @@ export function xaBeX64EmitTailcallClo(args: unknown, airFn: unknown, ctx: unkno
   const cloPair = (al_eq(xaAirVOpTag(opClo), sym("var")) ? [cons("r10", locMap.get(vmap.get(xaAirVOpArg1(opClo))))] : null);
   const st2 = xaBeX64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
   const st3 = (al_eq(xaAirVOpTag(opClo), sym("var")) ? st2 : xaBeX64LoadOpGpr(opClo, 10n, locMap, vmap, fr, null, dataMap, st2));
-  const st4 = (() => {
+  const st4a = (() => {
   const __th_1 = st3;
   const __th_2 = xaBeX64EmitProfExit(fr, __th_1);
   const __th_3 = xaBeX64EmitEpilogue(fr, __th_2);
-  const __th_4 = xaBeX64Emit([2n, 11n, 10n, 4n], __th_3);
-  return xaBeX64Emit([60n, 11n], __th_4);
+  return xaBeX64Emit([2n, 11n, 10n, 4n], __th_3);
 })();
+  const st4 = ((tg === null) ? xaBeX64Emit([60n, 11n], st4a) : (() => {
+  const __th_1 = st4a;
+  const __th_2 = xaBeX64Emit([4n, 0n, tg], __th_1);
+  return xaBeX64Emit([7n, "rt_tail_guard"], __th_2);
+})());
   const st5 = (() => {
   const __th_1 = st4;
   const __th_2 = xaBeX64Emit([0n, lslow], __th_1);
@@ -7591,7 +7653,16 @@ export function xaBeX64EmitTailcallClo(args: unknown, airFn: unknown, ctx: unkno
   const __th_9 = xaBeX64Emit([9n, "rt_call_clo"], __th_8);
   return xaBeX64ScrubStageSlots(argc, fr, __th_9);
 })();
-  return xaBeX64EmitMvFwdEpilogue(fr, st5);
+  if ((tg === null)) {
+    return xaBeX64EmitMvFwdEpilogue(fr, st5);
+  } else {
+    const __th_1 = st5;
+    const __th_2 = xaBeX64Emit([4n, 11n, tg], __th_1);
+    const __th_3 = xaBeX64Emit([9n, "rt_tail_guard_chk"], __th_2);
+    const __th_4 = xaBeX64EmitProfExit(fr, __th_3);
+    const __th_5 = xaBeX64EmitEpilogue(fr, __th_4);
+    return xaBeX64Emit([21n], __th_5);
+  }
 }
 
 /** Lower a sparse `switch` terminator as a linear chain of compare-and-branch arm checks. */
@@ -8347,33 +8418,64 @@ export function xaBeX64LowerTerm(bid: unknown, term: unknown, nextBid: unknown, 
     } else if ((al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) {
       const cname = xaAirVCalleeName(args);
       const flbl = xaBeX64FnLbl(cname, fnLblMap);
-      const __th_1 = st;
-      const __th_2 = xaBeX64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-      const __th_3 = xaBeX64EmitProfExit(fr, __th_2);
-      const __th_4 = xaBeX64EmitEpilogue(fr, __th_3);
-      return xaBeX64Emit([7n, flbl], __th_4);
+      const tg = xaBeX64RetguardCode(xaAirTermAttrs(term));
+      const st1 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeX64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
+  const __th_3 = xaBeX64EmitProfExit(fr, __th_2);
+  return xaBeX64EmitEpilogue(fr, __th_3);
+})();
+      if ((tg === null)) {
+        return xaBeX64Emit([7n, flbl], st1);
+      } else {
+        const __th_1 = st1;
+        const __th_2 = xaBeX64Emit([15n, 11n, flbl], __th_1);
+        const __th_3 = xaBeX64Emit([4n, 0n, tg], __th_2);
+        return xaBeX64Emit([7n, "rt_tail_guard"], __th_3);
+      }
     } else if (al_equal(opstr, "tailcall.clo")) {
-      return xaBeX64EmitTailcallClo(args, airFn, ctx, st);
+      return xaBeX64EmitTailcallClo(args, xaAirTermAttrs(term), airFn, ctx, st);
     } else if (al_equal(opstr, "tailcall.rt")) {
       const rtName = xaAirVCalleeName(args);
       const cargs = tail(args);
       const varP = xaBeX64RtVariadicP(rtName);
+      const tg = xaBeX64RetguardCode(xaAirTermAttrs(term));
       if (al_truthy(varP)) {
         const argc = xaListLen(cargs);
-        const __th_1 = st;
-        const __th_2 = xaBeX64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
-        const __th_3 = xaBeX64Emit([4n, 7n, argc], __th_2);
-        const __th_4 = xaBeX64Emit(((argc === 0n) ? [4n, 6n, 0n] : [14n, 6n, 5n, xaBeX64StageArgvOff(fr, argc)]), __th_3);
-        const __th_5 = xaBeX64Emit([150n, 224n, 0n], __th_4);
-        const __th_6 = xaBeX64Emit([9n, rtName], __th_5);
-        const __th_7 = xaBeX64ScrubStageSlots(argc, fr, __th_6);
-        return xaBeX64EmitMvFwdEpilogue(fr, __th_7);
+        const st1 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeX64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
+  const __th_3 = xaBeX64Emit([4n, 7n, argc], __th_2);
+  const __th_4 = xaBeX64Emit(((argc === 0n) ? [4n, 6n, 0n] : [14n, 6n, 5n, xaBeX64StageArgvOff(fr, argc)]), __th_3);
+  const __th_5 = xaBeX64Emit([150n, 224n, 0n], __th_4);
+  const __th_6 = xaBeX64Emit([9n, rtName], __th_5);
+  return xaBeX64ScrubStageSlots(argc, fr, __th_6);
+})();
+        if ((tg === null)) {
+          return xaBeX64EmitMvFwdEpilogue(fr, st1);
+        } else {
+          const __th_1 = st1;
+          const __th_2 = xaBeX64Emit([4n, 11n, tg], __th_1);
+          const __th_3 = xaBeX64Emit([9n, "rt_tail_guard_chk"], __th_2);
+          const __th_4 = xaBeX64EmitProfExit(fr, __th_3);
+          const __th_5 = xaBeX64EmitEpilogue(fr, __th_4);
+          return xaBeX64Emit([21n], __th_5);
+        }
       } else {
-        const __th_1 = st;
-        const __th_2 = xaBeX64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-        const __th_3 = xaBeX64EmitProfExit(fr, __th_2);
-        const __th_4 = xaBeX64EmitEpilogue(fr, __th_3);
-        return xaBeX64Emit([7n, rtName], __th_4);
+        const st1 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeX64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
+  const __th_3 = xaBeX64EmitProfExit(fr, __th_2);
+  return xaBeX64EmitEpilogue(fr, __th_3);
+})();
+        if ((tg === null)) {
+          return xaBeX64Emit([7n, rtName], st1);
+        } else {
+          const __th_1 = st1;
+          const __th_2 = xaBeX64Emit([15n, 11n, rtName], __th_1);
+          const __th_3 = xaBeX64Emit([4n, 0n, tg], __th_2);
+          return xaBeX64Emit([7n, "rt_tail_guard"], __th_3);
+        }
       }
     } else if (al_equal(opstr, "h.catch-ret")) {
       const m = xaListLen(args);

@@ -6529,9 +6529,40 @@
       (xa-be-x64-emit-epilogue fr)
       (xa-be-x64-emit (list 21)))))
 
-;; Lower tailcall.clo: inline tag-4/arity check + true tail jump for matching closures,
-;; falling back to GC-staged rt_call_clo + MV-forwarding epilogue for variadic or mismatched calls.
-(def xa-be-x64-emit-tailcall-clo (args air-fn ctx st)
+;; Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its x86-64 `rt_tail_guard` descriptor code (0..21), or nil.
+(def xa-be-x64-retguard-code (attrs)
+  (let ((a (xa-air-v-get-attr attrs "ret-guard")))
+    (if (null a)
+      nil
+      (let ((k (cdr a)))
+        (cond
+          ((equal k "any") 0)
+          ((equal k "fix") 1)
+          ((equal k "f64") 2)
+          ((or (equal k "string") (equal k "str")) 3)
+          ((or (equal k "symbol") (equal k "sym")) 4)
+          ((equal k "pair") 5)
+          ((equal k "list") 6)
+          ((equal k "vec") 7)
+          ((equal k "map") 8)
+          ((or (equal k "closure") (equal k "clo") (equal k "fn")) 9)
+          ((equal k "slice") 10)
+          ((equal k "pid") 11)
+          ((equal k "i64-vec") 12)
+          ((equal k "f64-vec") 13)
+          ((equal k "f32-vec") 14)
+          ((equal k "i32-vec") 15)
+          ((equal k "u8-vec") 16)
+          ((equal k "number") 17)
+          ((equal k "bigint") 18)
+          ((equal k "future") 19)
+          ((equal k "raw-f64-struct") 20)
+          ((equal k "raw-i64-struct") 21)
+          (t nil))))))
+
+;; Lower tailcall.clo: inline tag-4/arity check + true tail jump (or rt_tail_guard) for matching closures,
+;; falling back to GC-staged rt_call_clo + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
+(def xa-be-x64-emit-tailcall-clo (args attrs air-fn ctx st)
   (let* ((op-clo (car args))
          (cargs (cdr args))
          (argc (xa-list-len cargs))
@@ -6540,6 +6571,7 @@
          (vmap (at ctx 3))
          (data-map (at ctx 1))
          (valtbl (xa-air-fn-valtbl air-fn))
+         (tg (xa-be-x64-retguard-code attrs))
          (lslow-r (xa-be-x64-new-lbl ".Ltcslw_" st))
          (lslow (car lslow-r))
          (st0 (cdr lslow-r))
@@ -6553,7 +6585,7 @@
                 (xa-be-x64-emit (list 2 11 11 12))
                 (xa-be-x64-emit (list 10 11 argc))
                 (xa-be-x64-emit (list 5 "ne" lslow))))
-         ;; Fast path: parcopy (clo -> r10, a0..a5 -> rdi..r9), load [r10+4], teardown, jmp-r 11
+         ;; Fast path: parcopy (clo -> r10, a0..a5 -> rdi..r9), load [r10+4], teardown, jmp-r 11 (or rt_tail_guard)
          (clo-pair (if (eq (xa-air-v-op-tag op-clo) 'var)
                      (list (cons "r10" (get loc-map (get vmap (xa-air-v-op-arg1 op-clo)))))
                      nil))
@@ -6561,12 +6593,16 @@
          (st3 (if (eq (xa-air-v-op-tag op-clo) 'var)
                 st2
                 (xa-be-x64-load-op-gpr op-clo 10 loc-map vmap fr nil data-map st2)))
-         (st4 (->> st3
-                (xa-be-x64-emit-prof-exit fr)
-                (xa-be-x64-emit-epilogue fr)
-                (xa-be-x64-emit (list 2 11 10 4))
-                (xa-be-x64-emit (list 60 11))))
-         ;; Slow path (variadic closure or error): stage in GC slots, call rt_call_clo, scrub, MV epilogue
+         (st4a (->> st3
+                 (xa-be-x64-emit-prof-exit fr)
+                 (xa-be-x64-emit-epilogue fr)
+                 (xa-be-x64-emit (list 2 11 10 4))))
+         (st4 (if (null tg)
+                (xa-be-x64-emit (list 60 11) st4a)
+                (->> st4a
+                  (xa-be-x64-emit (list 4 0 tg))
+                  (xa-be-x64-emit (list 7 "rt_tail_guard")))))
+         ;; Slow path (variadic closure or error): stage in GC slots, call rt_call_clo, scrub, MV or ret-guard epilogue
          (st5 (->> st4
                 (xa-be-x64-emit (list 0 lslow))
                 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
@@ -6580,7 +6616,14 @@
                 (xa-be-x64-emit (list 71 224 11))
                 (xa-be-x64-emit (list 9 "rt_call_clo"))
                 (xa-be-x64-scrub-stage-slots argc fr))))
-    (xa-be-x64-emit-mv-fwd-epilogue fr st5)))
+    (if (null tg)
+      (xa-be-x64-emit-mv-fwd-epilogue fr st5)
+      (->> st5
+        (xa-be-x64-emit (list 4 11 tg))
+        (xa-be-x64-emit (list 9 "rt_tail_guard_chk"))
+        (xa-be-x64-emit-prof-exit fr)
+        (xa-be-x64-emit-epilogue fr)
+        (xa-be-x64-emit (list 21))))))
 
 ;; Lower a sparse `switch` terminator as a linear chain of compare-and-branch arm checks.
 (def xa-be-x64-emit-switch-arms (src-bid op-scrut scrut-val-p arms def-bref next-bid air-fn ctx st)
@@ -7228,36 +7271,55 @@
          (xa-be-x64-emit-ret args air-fn ctx st))
         ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
          (let* ((cname (xa-air-v-callee-name args))
-                (flbl (xa-be-x64-fn-lbl cname fn-lbl-map)))
-           (->> st
-             (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
-             (xa-be-x64-emit-prof-exit fr)
-             (xa-be-x64-emit-epilogue fr)
-             (xa-be-x64-emit (list 7 flbl)))))
+                (flbl (xa-be-x64-fn-lbl cname fn-lbl-map))
+                (tg (xa-be-x64-retguard-code (xa-air-term-attrs term)))
+                (st1 (->> st
+                       (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                       (xa-be-x64-emit-prof-exit fr)
+                       (xa-be-x64-emit-epilogue fr))))
+           (if (null tg)
+             (xa-be-x64-emit (list 7 flbl) st1)
+             (->> st1
+               (xa-be-x64-emit (list 15 11 flbl))
+               (xa-be-x64-emit (list 4 0 tg))
+               (xa-be-x64-emit (list 7 "rt_tail_guard"))))))
         ((equal opstr "tailcall.clo")
-         (xa-be-x64-emit-tailcall-clo args air-fn ctx st))
+         (xa-be-x64-emit-tailcall-clo args (xa-air-term-attrs term) air-fn ctx st))
         ((equal opstr "tailcall.rt")
          (let* ((rt-name (xa-air-v-callee-name args))
                 (cargs (cdr args))
-                (var-p (xa-be-x64-rt-variadic-p rt-name)))
+                (var-p (xa-be-x64-rt-variadic-p rt-name))
+                (tg (xa-be-x64-retguard-code (xa-air-term-attrs term))))
            (if var-p
-             (let* ((argc (xa-list-len cargs)))
-               (->> st
-                 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
-                 (xa-be-x64-emit (list 4 7 argc))
-                 (xa-be-x64-emit
-                   (if (fx= argc 0)
-                     (list 4 6 0)
-                     (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
-                 (xa-be-x64-emit (list 150 224 0))
-                 (xa-be-x64-emit (list 9 rt-name))
-                 (xa-be-x64-scrub-stage-slots argc fr)
-                 (xa-be-x64-emit-mv-fwd-epilogue fr)))
-             (->> st
-               (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
-               (xa-be-x64-emit-prof-exit fr)
-               (xa-be-x64-emit-epilogue fr)
-               (xa-be-x64-emit (list 7 rt-name))))))
+             (let* ((argc (xa-list-len cargs))
+                    (st1 (->> st
+                           (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map)
+                           (xa-be-x64-emit (list 4 7 argc))
+                           (xa-be-x64-emit
+                             (if (fx= argc 0)
+                               (list 4 6 0)
+                               (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
+                           (xa-be-x64-emit (list 150 224 0))
+                           (xa-be-x64-emit (list 9 rt-name))
+                           (xa-be-x64-scrub-stage-slots argc fr))))
+               (if (null tg)
+                 (xa-be-x64-emit-mv-fwd-epilogue fr st1)
+                 (->> st1
+                   (xa-be-x64-emit (list 4 11 tg))
+                   (xa-be-x64-emit (list 9 "rt_tail_guard_chk"))
+                   (xa-be-x64-emit-prof-exit fr)
+                   (xa-be-x64-emit-epilogue fr)
+                   (xa-be-x64-emit (list 21)))))
+             (let ((st1 (->> st
+                          (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
+                          (xa-be-x64-emit-prof-exit fr)
+                          (xa-be-x64-emit-epilogue fr))))
+               (if (null tg)
+                 (xa-be-x64-emit (list 7 rt-name) st1)
+                 (->> st1
+                   (xa-be-x64-emit (list 15 11 rt-name))
+                   (xa-be-x64-emit (list 4 0 tg))
+                   (xa-be-x64-emit (list 7 "rt_tail_guard"))))))))
         ((equal opstr "h.catch-ret")
          (let ((m (xa-list-len args)))
            (cond

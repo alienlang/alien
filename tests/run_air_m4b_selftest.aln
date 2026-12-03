@@ -3502,6 +3502,33 @@ send_wire_file \"done.bin\" 0
          (_ch7 (sh/chmod 448 noperm)))
     res))
 
+;; Section 17: W3 m4b -O2 & a64 -O2 parity for struct/ADT mutual TCO, raw struct ret guards, and rt_tail_guard O(1) TCO.
+(def- sec-17-w3-air-tco-o2 (ctx pass) (!io !fs-ro !fs !exec)
+  (let* ((s1 "tests/regress/w3_struct_adt_mutual_tco.aln")
+         (e1 (s/trim-right (read-file "tests/regress/w3_struct_adt_mutual_tco.expected")))
+         (s2 "tests/regress/w3_raw_struct_ret_guard.aln")
+         (e2 (s/trim-right (read-file "tests/regress/w3_raw_struct_ret_guard.expected")))
+         (s3 "tests/regress/w3_typed_funcall_apply_tco.aln")
+         (e3 (s/trim-right (read-file "tests/regress/w3_typed_funcall_apply_tco.expected")))
+         (r1 (check-o2audit-case ctx "W3 struct/ADT m4b -O2" "xa-compile-air-m4b-elf-full" s1 e1 "w3_s1_m4b_o2" nil))
+         (r2 (if (car r1)
+               (check-o2audit-case ctx "W3 raw-struct m4b -O2" "xa-compile-air-m4b-elf-full" s2 e2 "w3_s2_m4b_o2" nil)
+               r1))
+         (r3 (if (car r2)
+               (check-o2audit-case ctx "W3 typed-tco m4b -O2" "xa-compile-air-m4b-elf-full" s3 e3 "w3_s3_m4b_o2" nil)
+               r2))
+         (has-q (and (stringp (ctx-qemu ctx)) (fx> (len (ctx-qemu ctx)) 0)))
+         (r4 (if (and (car r3) has-q)
+               (check-o2audit-case ctx "W3 struct/ADT a64 -O2" "xa-compile-air-a64-to-elf-full" s1 e1 "w3_s1_a64_o2" t)
+               r3))
+         (r5 (if (and (car r4) has-q)
+               (check-o2audit-case ctx "W3 raw-struct a64 -O2" "xa-compile-air-a64-to-elf-full" s2 e2 "w3_s2_a64_o2" t)
+               r4))
+         (r6 (if (and (car r5) has-q)
+               (check-o2audit-case ctx "W3 typed-tco a64 -O2" "xa-compile-air-a64-to-elf-full" s3 e3 "w3_s3_a64_o2" t)
+               r5)))
+    (if (car r6) (cons t (fx+ pass 1)) r6)))
+
 ;; ============================================================================
 ;; Modular Suite Driver & CLI Entrypoint
 ;; ============================================================================
@@ -3546,7 +3573,7 @@ send_wire_file \"done.bin\" 0
          (st (if (car st) (sec-11k-r4-mapkeys-det ctx (cdr st)) st)))
     st))
 
-;; Runs Sections 11l through 16, short-circuiting on the first failure.
+;; Runs Sections 11l through 17, short-circuiting on the first failure.
 (def- run-part-4 (ctx pass) (!io !fs-ro !fs !exec)
   (let* ((st (sec-11l-r4-packed-chunk ctx pass))
          (st (if (car st) (sec-11m-r4-perf-reg ctx (cdr st)) st))
@@ -3562,7 +3589,8 @@ send_wire_file \"done.bin\" 0
          (st (if (car st) (sec-15-fbip-arena ctx (cdr st)) st))
          (st (if (car st) (sec-16-o2audit-o2 ctx (cdr st)) st))
          (st (if (car st) (sec-16-arena-growth ctx (cdr st)) st))
-         (st (if (car st) (sec-17-m3-statx-fallback ctx (cdr st)) st)))
+         (st (if (car st) (sec-17-m3-statx-fallback ctx (cdr st)) st))
+         (st (if (car st) (sec-17-w3-air-tco-o2 ctx (cdr st)) st)))
     st))
 
 ;; Resolves optional positional work-dir or creates an owned temp dir, returning #(ok w own-w err).

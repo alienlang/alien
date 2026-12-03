@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 464 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 471 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -931,6 +931,36 @@ def xa_air_l_infer_call_retcnt(hn, env, fn_ret_map):
     else:
         return 1
 
+# Infer the return-value count of a call with arguments, resolving unshadowed known-fn/builtin `funcall`/`apply` targets.
+def xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map):
+    alias_p = (xa_bi_alias_p(hn) if (not (hn is None)) else None)
+    name = (xa_bi_name(hn) if al_truthy(alias_p) else hn)
+    lexical_p = ((xa_sb_has_p(name, env) if (not (name is None)) else None) if (not al_truthy(alias_p)) else None)
+    rc = (None if (al_truthy(alias_p) or al_truthy(lexical_p) or (name is None)) else xa_sb_get_val(name, fn_ret_map))
+    if (not (rc is None)):
+        return rc
+    elif ((not al_truthy(lexical_p)) and (al_equal(name, "funcall") or al_equal(name, "apply"))):
+        if (pairp(args) and symbolp(head(args)) and (not (head(args) is None)) and (not al_eq(head(args), True))):
+            tnm = symbol_to_string(head(args))
+            t_alias = xa_bi_alias_p(tnm)
+            t_base = (xa_bi_name(tnm) if al_truthy(t_alias) else tnm)
+            if (al_equal(t_base, "funcall") or al_equal(t_base, "apply")):
+                return -1
+            elif ((not al_truthy(t_alias)) and al_truthy(xa_sb_has_p(t_base, env))):
+                return -1
+            elif ((not al_truthy(t_alias)) and al_truthy(xa_sb_has_p(t_base, fn_ret_map))):
+                return xa_sb_get_val(t_base, fn_ret_map)
+            elif al_truthy(xa_air_l_builtin_sym_p(t_base)):
+                return 1
+            else:
+                return -1
+        else:
+            return -1
+    elif ((name is None) or al_truthy(lexical_p)):
+        return -1
+    else:
+        return 1
+
 # Worklist-driven analyzer inferring a function body's return arity (1, N, or -1 for callee-forwarded
 # dynamic arity).
 def xa_air_l_infer_retcnt_loop(stk, fn_ret_map, has_mv, max_cnt):
@@ -1089,8 +1119,9 @@ def xa_air_l_infer_retcnt_loop(stk, fn_ret_map, has_mv, max_cnt):
                                 return xa_air_l_infer_retcnt_loop(s3, fn_ret_map, True, (rc if (rc > max_cnt) else max_cnt))
             else:
                 s1 = (xa_air_l_push_all_mode(args, sym("scan-ret"), env, True, rem) if al_truthy(in_catch) else rem)
-                rc = xa_air_l_infer_call_retcnt(hn, env, fn_ret_map)
-                if (al_truthy(in_catch) and ((rc < 0) or al_truthy(xa_sb_has_p(hn, fn_ret_map)))):
+                rc = xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map)
+                bn = (xa_bi_name(hn) if al_truthy(xa_bi_alias_p(hn)) else hn)
+                if (al_truthy(in_catch) and ((rc < 0) or al_truthy(xa_sb_has_p(hn, fn_ret_map)) or al_equal(bn, "funcall") or al_equal(bn, "apply"))):
                     return -1
                 elif (not al_eq(mode, sym("tail"))):
                     return xa_air_l_infer_retcnt_loop(s1, fn_ret_map, has_mv, max_cnt)
@@ -1130,6 +1161,10 @@ def xa_air_l_fnsigs_to_retmap_defs(defs, m):
 # The prefilter must admit every call the fixed-point pass could widen.
 def xa_air_l_call_can_mv_p(hn, env, mv_set, fn_ret_map):
     return (True if (not al_num_eq(xa_air_l_infer_call_retcnt(hn, env, fn_ret_map), 1)) else ((xa_sb_has_p(hn, mv_set) if (not al_truthy(xa_bi_alias_p(hn))) else None) if (not (hn is None)) else None))
+
+# Prefilter helper checking whether a call (including `funcall`/`apply` of a candidate callee) may yield multiple values.
+def xa_air_l_call_can_mv_p_args(hn, args, env, mv_set, fn_ret_map):
+    return (True if (not al_num_eq(xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map), 1)) else al_or(((xa_sb_has_p(hn, mv_set) if (not al_truthy(xa_bi_alias_p(hn))) else None) if (not (hn is None)) else None), lambda: (lambda bn: ((((lambda tnm: (xa_sb_has_p(tnm, mv_set) if (not al_truthy(xa_bi_alias_p(tnm))) else None))(symbol_to_string(head(args))) if symbolp(head(args)) else None) if pairp(args) else None) if (al_equal(bn, "funcall") or al_equal(bn, "apply")) else None))((xa_bi_name(hn) if ((not (hn is None)) and al_truthy(xa_bi_alias_p(hn))) else hn))))
 
 # Fast prefilter worklist checking whether an expression can return multiple values or forward a dynamic
 # multi-value tail call.
@@ -1222,7 +1257,8 @@ def xa_air_l_expr_can_mv_loop(stk, mv_set, fn_ret_map):
                 else:
                     return xa_air_l_expr_can_mv_loop(rem, mv_set, fn_ret_map)
             else:
-                return al_or((xa_air_l_call_can_mv_p(hn, env, mv_set, fn_ret_map) if al_truthy((in_catch if al_truthy(in_catch) else al_eq(mode, sym("tail")))) else None), lambda: al_or((xa_sb_has_p(hn, fn_ret_map) if al_truthy(in_catch) else None), lambda: xa_air_l_expr_can_mv_loop((xa_air_l_push_all_mode(args, sym("scan-ret"), env, True, rem) if al_truthy(in_catch) else rem), mv_set, fn_ret_map)))
+                bn = (xa_bi_name(hn) if al_truthy(xa_bi_alias_p(hn)) else hn)
+                return al_or((xa_air_l_call_can_mv_p_args(hn, args, env, mv_set, fn_ret_map) if al_truthy((in_catch if al_truthy(in_catch) else al_eq(mode, sym("tail")))) else None), lambda: al_or((al_or(xa_sb_has_p(hn, fn_ret_map), lambda: (al_equal(bn, "funcall") or al_equal(bn, "apply"))) if al_truthy(in_catch) else None), lambda: xa_air_l_expr_can_mv_loop((xa_air_l_push_all_mode(args, sym("scan-ret"), env, True, rem) if al_truthy(in_catch) else rem), mv_set, fn_ret_map)))
 
 # Collect top-level functions lacking explicit return annotations as candidates for multi-value arity widening.
 def xa_air_l_build_mv_cand_set(defs, acc):
@@ -1334,7 +1370,7 @@ def xa_air_l_parse_def(form):
                     retcnt = (xa_air_l_ret_count_from_type(rawret) if al_truthy(has_ret) else 1)
                     rguards = (xa_air_l_ret_guards_from_type(rawret) if al_truthy(has_ret) else None)
                     if (retcnt > 8):
-                        return xa_air_err(("air-lower: too many return values (max 8) in " + fname))
+                        return xa_air_err("values: more than 8 return values not supported")
                     else:
                         return xa_air_ok([fname, params, retcnt, tail(cr), body, None, pguards, rguards, has_ret, raw_pnames])
 
@@ -1937,15 +1973,109 @@ def xa_air_l_apply_pguards_loop(vnames, pguards, st, acc):
         r = xa_air_l_emit1("pg", "val", "h.check", [[sym("imm-kind"), head(pguards)], [sym("var"), head(vnames)]], st)
         return xa_air_l_apply_pguards_loop(tail(vnames), tail(pguards), tail(r), cons(head(r), acc))
 
-# Emit `h.check` runtime guards for each non-nil return type guard slot before a function returns.
+# Build a plain conditional `br` terminator without mutable-variable block arguments for local guard checks.
+def xa_air_l_emit_br_plain(cvar, t_blk, f_blk):
+    return xa_air_mk_term("br", [[sym("var"), cvar], [sym("blk-ref"), t_blk, None], [sym("blk-ref"), f_blk, None]], None, None)
+
+# Emit one return-type guard (scalar `h.check`, boxed/raw struct kind+len+tag check, or ADT tag-range check) on `v`.
+def xa_air_l_emit_one_retguard(v, gk, st):
+    if stringp(gk):
+        return xa_air_l_emit1("rg", "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), v]], st)
+    elif (pairp(gk) and al_eq(head(gk), sym("adt"))):
+        base = nth(1, gk)
+        nvars = nth(2, gk)
+        kr = xa_air_l_emit1("agk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st)
+        bl = xa_air_l_fresh_blk("agl_", tail(kr))
+        bt = xa_air_l_fresh_blk("agt_", tail(bl))
+        blo = xa_air_l_fresh_blk("aglo_", tail(bt))
+        bhi = xa_air_l_fresh_blk("aghi_", tail(blo))
+        bok = xa_air_l_fresh_blk("agok_", tail(bhi))
+        btr = xa_air_l_fresh_blk("agtr_", tail(bok))
+        st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr))
+        st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+        vvr = xa_air_l_emit1("agv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2)
+        lnr = xa_air_l_emit1("agln", "val", "h.vec.len", [[sym("var"), head(vvr)]], tail(vvr))
+        c1r = xa_air_l_emit_int(1, tail(lnr))
+        lck = xa_air_l_emit1("aglk", "b1", "h.fx.ge", [[sym("var"), head(lnr)], [sym("var"), head(c1r)]], tail(c1r))
+        st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck))
+        st4 = xa_air_l_open_blk(head(bt), None, None, st3)
+        z0r = xa_air_l_emit_int(0, st4)
+        t0r = xa_air_l_emit1("agtg", "val", "h.vec.ref", [[sym("var"), head(vvr)], [sym("var"), head(z0r)]], tail(z0r))
+        fkr = xa_air_l_emit1("agfk", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(t0r)]], tail(t0r))
+        st5 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(fkr), head(blo), head(btr)), tail(fkr))
+        st6 = xa_air_l_open_blk(head(blo), None, None, st5)
+        tfr = xa_air_l_emit1("agtf", "val", "h.refine", [[sym("var"), head(t0r)], [sym("imm-fact"), "fix"]], st6)
+        cbr = xa_air_l_emit_int(base, tail(tfr))
+        g1r = xa_air_l_emit1("agg1", "b1", "h.fx.ge", [[sym("var"), head(tfr)], [sym("var"), head(cbr)]], tail(cbr))
+        st7 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(g1r), head(bhi), head(btr)), tail(g1r))
+        st8 = xa_air_l_open_blk(head(bhi), None, None, st7)
+        cer = xa_air_l_emit_int(al_wrap((base + nvars)), st8)
+        g2r = xa_air_l_emit1("agg2", "b1", "h.fx.lt", [[sym("var"), head(tfr)], [sym("var"), head(cer)]], tail(cer))
+        __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(g2r), head(bok), head(btr)), tail(g2r))
+        __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
+        __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
+        __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
+        return cons(head(vvr), __th_4)
+    elif (pairp(gk) and (al_eq(head(gk), sym("struct")) or al_eq(head(gk), sym("raw-f64-struct")) or al_eq(head(gk), sym("raw-i64-struct")))):
+        kstr = ("raw-f64-struct" if al_eq(head(gk), sym("raw-f64-struct")) else ("raw-i64-struct" if al_eq(head(gk), sym("raw-i64-struct")) else "vec"))
+        nf = nth(1, gk)
+        tsym_str = nth(2, gk)
+        kr = xa_air_l_emit1("sgk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), v]], st)
+        bl = xa_air_l_fresh_blk("sgl_", tail(kr))
+        bt = xa_air_l_fresh_blk("sgt_", tail(bl))
+        bok = xa_air_l_fresh_blk("sgok_", tail(bt))
+        btr = xa_air_l_fresh_blk("sgtr_", tail(bok))
+        st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr))
+        st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+        lnr = xa_air_l_emit1("sgln", "val", "h.vec.len", [[sym("var"), v]], st2)
+        exr = xa_air_l_emit_int(al_wrap((nf + 1)), tail(lnr))
+        lck = xa_air_l_emit1("sglk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(exr)]], tail(exr))
+        st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck))
+        st4 = xa_air_l_open_blk(head(bt), None, None, st3)
+        z0r = xa_air_l_emit_int(0, st4)
+        t0r = xa_air_l_emit1("sgt0", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(z0r)]], tail(z0r))
+        tgr = xa_air_l_quote_eval(string_to_symbol(tsym_str), tail(t0r))
+        tck = xa_air_l_emit1("sgtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
+        __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bok), head(btr)), tail(tck))
+        __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
+        __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
+        __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
+        return cons(v, __th_4)
+    else:
+        return cons(v, st)
+
+# Emit return type guards for each non-nil guard slot before a function returns.
 def xa_air_l_apply_retguards_loop(rvars, rguards, st, acc):
     if ((rvars is None) or (rguards is None)):
         return cons(xa_rev_prepend(acc, rvars), st)
     elif (head(rguards) is None):
         return xa_air_l_apply_retguards_loop(tail(rvars), tail(rguards), st, cons(head(rvars), acc))
     else:
-        r = xa_air_l_emit1("rg", "val", "h.check", [[sym("imm-kind"), head(rguards)], [sym("var"), head(rvars)]], st)
+        r = xa_air_l_emit_one_retguard(head(rvars), head(rguards), st)
         return xa_air_l_apply_retguards_loop(tail(rvars), tail(rguards), tail(r), cons(head(r), acc))
+
+# Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
+# `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation), or `'unsupported` (struct/ADT/MV).
+def xa_air_l_tail_retguard_kind(st):
+    rcnt = xa_air_l_st_retcnt(st)
+    rguards = xa_air_l_st_retguards(st)
+    if ((rcnt < 0) and (rguards is None)):
+        return None
+    elif al_num_eq(rcnt, 1):
+        if (rguards is None):
+            return "any"
+        elif (tail(rguards) is None):
+            g0 = head(rguards)
+            if (g0 is None):
+                return "any"
+            elif stringp(g0):
+                return g0
+            else:
+                return sym("unsupported")
+        else:
+            return sym("unsupported")
+    else:
+        return sym("unsupported")
 
 # Extract the static or dynamic (`"call"` / join / handler) result-count metadata carried by a lowered
 # value result.
@@ -2326,13 +2456,18 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         rcnt = xa_air_l_st_retcnt(st1)
         eff_mv = (xa_air_l_retcnt_capacity(rcnt) if (al_truthy(in_tail) and (xa_air_l_retcnt_capacity(rcnt) > want_mv)) else want_mv)
         call_args = cons([sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None))
+        tg = xa_air_l_tail_retguard_kind(st1)
+        tg_ok = (al_bool((tg is None)) or stringp(tg))
         if (al_equal(rt_name, "rt_b_funcall") and pairp(vnames) and (xa_list_len(tail(vnames)) > 1030)):
-            return xa_air_l_cont([sym("err"), "air-lower: Too many call arguments (max 1030)"], kstk, st1)
-        elif (al_equal(rt_name, "rt_b_funcall") and pairp(vnames) and al_truthy(in_tail) and (rcnt < 0) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None) and (xa_air_l_st_retguards(st1) is None)):
-            st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", xa_air_l_map_vars(vnames, None), None, ([["pure", True]] if (cap is None) else None)), st1)
+            return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st1)
+        elif (al_equal(rt_name, "rt_b_funcall") and pairp(vnames) and al_truthy(in_tail) and al_truthy(tg_ok) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None)):
+            a0 = ([["pure", True]] if (cap is None) else None)
+            a1 = (cons(["ret-guard", tg], a0) if stringp(tg) else a0)
+            st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", xa_air_l_map_vars(vnames, None), None, a1), st1)
             return xa_air_l_cont([sym("term")], kstk, st2)
-        elif (al_truthy(mv_rt_p) and al_truthy(in_tail) and (rcnt < 0) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None) and (xa_air_l_st_retguards(st1) is None)):
-            st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.rt", call_args, None, attrs), st1)
+        elif (al_truthy(mv_rt_p) and al_truthy(in_tail) and al_truthy(tg_ok) and al_num_eq(xa_air_l_st_adepth(st1), 0) and (xa_air_l_st_cstack(st1) is None)):
+            a1 = (cons(["ret-guard", tg], attrs) if stringp(tg) else attrs)
+            st2 = xa_air_l_close_blk(xa_air_mk_term("tailcall.rt", call_args, None, a1), st1)
             return xa_air_l_cont([sym("term")], kstk, st2)
         elif (al_truthy(mv_rt_p) and (eff_mv > 8)):
             return xa_air_l_cont([sym("err"), "air-lower: call.rt exceeds max 8 return values"], kstk, st1)
@@ -2384,8 +2519,9 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         has_rg = al_bool((not al_truthy(xa_air_l_ret_guards_covered_p(xa_air_l_st_retguards(st0), callee_rg))))
         self_tgt = xa_air_l_st_selftgt(st0)
         vargs = xa_air_l_map_vars(vnames, None)
+        tg = xa_air_l_tail_retguard_kind(st0)
         if (xa_list_len(vnames) > 1030):
-            return xa_air_l_cont([sym("err"), "air-lower: Too many call arguments (max 1030)"], kstk, st0)
+            return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0)
         elif (retcnt > 8):
             return xa_air_l_cont([sym("err"), ("air-lower: call exceeds max 8 return values calling " + fname)], kstk, st0)
         elif (al_truthy(eff_tail) and al_equal(fname, xa_air_l_st_fn(st0)) and al_num_eq(xa_list_len(vnames), xa_air_l_st_arity(st0))):
@@ -2396,8 +2532,11 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
             __th_2 = xa_air_l_st_set_loophdr(__th_1)
             __th_3 = xa_air_l_close_blk(xa_air_mk_term("jump", [[sym("blk-ref"), self_tgt, cvargs]], None, None), __th_2)
             return xa_air_l_cont([sym("term")], kstk, __th_3)
-        elif (al_truthy(eff_tail) and (not al_truthy(has_rg)) and al_num_eq(retcnt, xa_air_l_st_retcnt(st0))):
+        elif (al_truthy(eff_tail) and (not al_truthy(has_rg)) and (al_num_eq(retcnt, xa_air_l_st_retcnt(st0)) or ((retcnt >= 0) and ((xa_air_l_st_retcnt(st0) < 0) or (retcnt <= xa_air_l_st_retcnt(st0)))))):
             st1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", cons([sym("imm-sym"), fname], vargs), None, None), st0)
+            return xa_air_l_cont([sym("term")], kstk, st1)
+        elif (al_truthy(eff_tail) and stringp(tg)):
+            st1 = xa_air_l_close_blk(xa_air_mk_term("tailcall", cons([sym("imm-sym"), fname], vargs), None, [["ret-guard", tg]]), st0)
             return xa_air_l_cont([sym("term")], kstk, st1)
         elif al_num_eq(retcnt, 0):
             st1 = xa_air_l_emit_0("call", cons([sym("imm-sym"), fname], vargs), st0)
@@ -2415,15 +2554,16 @@ def xa_air_l_finish_args(tag, data, vnames, env, kstk, st):
         pure_ok = xa_air_l_pure_clo_ok_p(st)
         st0 = (st if al_truthy(pure_ok) else xa_air_l_st_add_cap(st, 256))
         eff_tail = ((al_bool(al_num_eq(xa_air_l_st_adepth(st0), 0)) and al_bool((xa_air_l_st_cstack(st0) is None))) if al_truthy(in_tail) else None)
-        has_rg = al_bool((not (xa_air_l_st_retguards(st0) is None)))
+        tg = xa_air_l_tail_retguard_kind(st0)
         vargs = xa_air_l_map_vars(vnames, None)
         cattrs = xa_air_l_clo_call_attrs(st0)
         if (pairp(vnames) and (xa_list_len(tail(vnames)) > 1030)):
-            return xa_air_l_cont([sym("err"), "air-lower: Too many call arguments (max 1030)"], kstk, st0)
+            return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0)
         elif (want_mv > 8):
             return xa_air_l_cont([sym("err"), "air-lower: h.mv.call exceeds max 8 return values"], kstk, st0)
-        elif (al_truthy(eff_tail) and (not al_truthy(has_rg)) and (xa_air_l_st_retcnt(st0) < 0)):
-            st1 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", vargs, None, cattrs), st0)
+        elif (al_truthy(eff_tail) and ((tg is None) or stringp(tg))):
+            tattrs = (cons(["ret-guard", tg], cattrs) if stringp(tg) else cattrs)
+            st1 = xa_air_l_close_blk(xa_air_mk_term("tailcall.clo", vargs, None, tattrs), st0)
             return xa_air_l_cont([sym("term")], kstk, st1)
         elif (want_mv > 1):
             r = xa_air_l_emit_mv("r", want_mv, "h.mv.call", vargs, cattrs, st0)
@@ -2466,61 +2606,65 @@ def xa_air_l_pure_callee_sym_p(s, env, fn_sigs):
         else:
             return None
 
+# Format a compile-time call arity mismatch error matching legacy compiler wording.
+def xa_air_l_arity_err(name, lo, hi, argc):
+    return xa_air_err(("Arity mismatch: " + (name + (" expects " + (((number_to_string(lo) + (" argument" if al_num_eq(lo, 1) else " arguments")) if al_num_eq(lo, hi) else (("at least " + (number_to_string(lo) + (" argument" if al_num_eq(lo, 1) else " arguments"))) if (hi < 0) else (number_to_string(lo) + (" to " + (number_to_string(hi) + " arguments"))))) + (", got " + number_to_string(argc)))))))
+
 # Validate arity and select the AIR-H lowering plan (tag + metadata) for a builtin or runtime primitive call.
 def xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok):
     if (al_equal(fn_name, "not") or al_equal(fn_name, "null")):
         if (not al_num_eq(argc, 1)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 1, 1, argc)
         else:
             return xa_air_ok([sym("prim-null"), [in_tail, want_mv]])
     elif (not (xa_air_l_pred_kind(fn_name) is None)):
         if (not al_num_eq(argc, 1)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 1, 1, argc)
         else:
             return xa_air_ok([sym("prim-is"), [xa_air_l_pred_kind(fn_name), in_tail, want_mv]])
     elif (not (xa_air_l_cmp_op(fn_name) is None)):
         if (not al_num_eq(argc, 2)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 2, 2, argc)
         else:
             return xa_air_ok([sym("val-cmp"), [xa_air_l_cmp_op(fn_name), in_tail, want_mv]])
     elif al_equal(fn_name, "+"):
         return xa_air_ok([sym("prim-add"), [in_tail, want_mv]])
     elif al_equal(fn_name, "-"):
         if al_num_eq(argc, 0):
-            return xa_air_err("air-lower: - expects at least 1 arg")
+            return xa_air_l_arity_err(fn_name, 1, -1, argc)
         else:
             return xa_air_ok([sym("prim-sub"), [in_tail, want_mv]])
     elif al_equal(fn_name, "*"):
         return xa_air_ok([sym("prim-mul"), [in_tail, want_mv]])
     elif al_equal(fn_name, "/"):
         if (not al_num_eq(argc, 2)):
-            return xa_air_err("air-lower: / expects 2 args")
+            return xa_air_l_arity_err(fn_name, 2, 2, argc)
         else:
             return xa_air_ok([sym("prim-div"), [in_tail, want_mv]])
     elif al_equal(fn_name, "fx-"):
         if ((argc < 1) or (argc > 2)):
-            return xa_air_err("air-lower: fx- expects 1 or 2 args")
+            return xa_air_l_arity_err(fn_name, 1, 2, argc)
         else:
             return xa_air_ok([sym("prim-fxsub"), [in_tail, want_mv]])
     elif (not (xa_air_l_unary_h_op(fn_name) is None)):
         if (not al_num_eq(argc, 1)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 1, 1, argc)
         else:
             return xa_air_ok([sym("prim-h"), [xa_air_l_unary_h_op(fn_name), in_tail, want_mv]])
     elif (not (xa_air_l_compound_pair_ops(fn_name) is None)):
         if (not al_num_eq(argc, 1)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 1, 1, argc)
         else:
             ops = xa_air_l_compound_pair_ops(fn_name)
             return xa_air_ok([sym("prim-pair2"), [head(ops), tail(ops), in_tail, want_mv]])
     elif (not (xa_air_l_binary_h_op(fn_name) is None)):
         if (not al_num_eq(argc, 2)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 2, 2, argc)
         else:
             return xa_air_ok([sym("prim-h"), [xa_air_l_binary_h_op(fn_name), in_tail, want_mv]])
     elif (not (xa_air_l_ternary_h_op(fn_name) is None)):
         if (not al_num_eq(argc, 3)):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, 3, 3, argc)
         else:
             return xa_air_ok([sym("prim-h"), [xa_air_l_ternary_h_op(fn_name), in_tail, want_mv]])
     elif al_equal(fn_name, "list"):
@@ -2544,9 +2688,9 @@ def xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_
         cap0 = nth(3, bi)
         cap = (None if (al_equal(cap0, "dyn") and (al_truthy(pure_clo_ok) or (pairp(args) and al_truthy(xa_air_l_pure_callee_sym_p(head(args), env, fn_sigs))))) else cap0)
         if ((argc < mn) or ((mx >= 0) and (argc > mx))):
-            return xa_air_err(("air-lower: arity mismatch for " + fn_name))
+            return xa_air_l_arity_err(fn_name, mn, mx, argc)
         elif (al_equal(rtn, "rt_b_funcall") and (al_wrap((argc - 1)) > 1030)):
-            return xa_air_err("air-lower: Too many call arguments (max 1030)")
+            return xa_air_err("Too many call arguments (max 1030)")
         else:
             return xa_air_ok([sym("prim-call-rt"), [rtn, cap, in_tail, want_mv]])
     else:
@@ -2566,7 +2710,7 @@ def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv,
         return xa_air_l_plan_builtin_opts(xa_bi_name(fn_name), argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
     elif al_truthy(xa_sb_has_p(fn_name, env)):
         if (argc > 1030):
-            return xa_air_err("air-lower: Too many call arguments (max 1030)")
+            return xa_air_err("Too many call arguments (max 1030)")
         else:
             return xa_air_ok([sym("call-clo-sym"), [in_tail, want_mv]])
     elif al_truthy(xa_sb_has_p(fn_name, fn_sigs)):
@@ -2575,9 +2719,9 @@ def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv,
         retcnt = nth(1, sig)
         fcaps = nth(2, sig)
         if (not al_num_eq(argc, arity)):
-            return xa_air_err(("air-lower: arity mismatch calling " + fn_name))
+            return xa_air_l_arity_err(fn_name, arity, arity, argc)
         elif (argc > 1030):
-            return xa_air_err("air-lower: Too many call arguments (max 1030)")
+            return xa_air_err("Too many call arguments (max 1030)")
         else:
             return xa_air_ok([sym("call-fn"), [fn_name, retcnt, fcaps, in_tail, want_mv, nth(3, sig)]])
     else:
@@ -2946,7 +3090,7 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                 nlam_id = tail(lnr)
                 retcnt = xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), xa_air_l_fnsigs_to_retmap(fn_sigs0))
                 if (retcnt > 8):
-                    return cons(xa_air_err(("air-lower: too many return values (max 8) in " + lam_name)), st)
+                    return cons(xa_air_err("values: more than 8 return values not supported"), st)
                 else:
                     has_pguards = xa_air_l_has_nonnil_p(pguards)
                     self_tgt = ("body_0" if al_truthy(has_pguards) else "entry")
@@ -3454,7 +3598,7 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                     return xa_air_l_eval(head(args), env, None, 1, cons([sym("or-next"), tail(args), env, in_tail, want_mv, jblk, 0], kstk), st1)
             elif al_equal(hn, "values"):
                 if (argc > 8):
-                    return xa_air_l_cont([sym("err"), "air-lower: values exceeds max 8 return values"], kstk, st)
+                    return xa_air_l_cont([sym("err"), "values: more than 8 return values not supported"], kstk, st)
                 else:
                     return xa_air_l_eval_args(args, env, sym("values"), [in_tail, want_mv], kstk, st)
             elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
@@ -3532,9 +3676,13 @@ def xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st):
                     data = nth(1, plan)
                     if al_eq(tag, sym("call-clo-sym")):
                         return xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
+                    elif (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_funcall") and pairp(args) and symbolp(head(args)) and (not (head(args) is None)) and (not al_eq(head(args), True)) and al_truthy((lambda fnm: (lambda sig: (al_bool((not (sig is None))) and al_bool(al_num_eq(xa_list_len(tail(args)), nth(0, sig)))))((None if (al_truthy(xa_bi_alias_p(fnm)) or al_truthy(xa_sb_has_p(fnm, env))) else xa_sb_get_val(fnm, fn_sigs))))(symbol_to_string(head(args))))):
+                        fnm = symbol_to_string(head(args))
+                        sig = xa_sb_get_val(fnm, fn_sigs)
+                        return xa_air_l_eval_args(tail(args), env, sym("call-fn"), [fnm, nth(1, sig), nth(2, sig), in_tail, want_mv, nth(3, sig)], kstk, st)
                     elif (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_apply") and al_truthy(in_tail) and al_truthy(xa_air_l_apply_spread_p(args, env, fn_sigs))):
                         return xa_air_l_eval(cons(string_to_symbol("__xa_b_funcall"), xa_air_l_apply_spread_args(args, None)), env, in_tail, want_mv, kstk, st)
-                    elif (al_eq(tag, sym("prim-call-rt")) and al_equal(hn, "apply") and al_truthy(in_tail) and pairp(args) and pairp(tail(args)) and al_truthy(xa_air_proper_list_p(args)) and (xa_list_len(args) <= 7) and al_num_eq(xa_air_l_st_adepth(st), 0) and (xa_air_l_st_cstack(st) is None) and (xa_air_l_st_retguards(st) is None) and (xa_air_l_st_retcnt(st) < 0)):
+                    elif (al_eq(tag, sym("prim-call-rt")) and al_equal(hn, "apply") and al_truthy(in_tail) and pairp(args) and pairp(tail(args)) and al_truthy(xa_air_proper_list_p(args)) and (xa_list_len(args) <= 7) and al_num_eq(xa_air_l_st_adepth(st), 0) and (xa_air_l_st_cstack(st) is None) and al_truthy((lambda tg: (al_bool((tg is None)) or stringp(tg)))(xa_air_l_tail_retguard_kind(st)))):
                         return xa_air_l_eval(xa_air_l_apply_dispatch(args, env, fn_sigs), env, in_tail, want_mv, kstk, st)
                     elif (al_eq(tag, sym("prim-call-rt")) and al_equal(nth(0, data), "rt_b_f64") and al_num_eq(argc, 1) and al_truthy((lambda a0: (True if f64p(a0) else (xa_air_l_fixnum_fits(a0) if numberp(a0) else None)))(head(args)))):
                         a0 = head(args)
@@ -3730,7 +3878,7 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
             r = xa_air_l_emit_nil(st)
             return xa_air_l_return([sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
         else:
-            return xa_air_l_cont([sym("err"), ("air-lower: unbound variable " + nm)], kstk, st)
+            return xa_air_l_cont([sym("err"), ("Unbound variable: " + nm)], kstk, st)
     elif pairp(expr):
         return xa_air_l_eval_call(expr, env, in_tail, want_mv, kstk, st)
     else:
@@ -4522,7 +4670,7 @@ def xa_air_l_lower_def(def_item, st):
     if (xa_list_len(params) > 1030):
         return cons(xa_air_err(("air-lower: Too many call arguments (max 1030) in " + fname)), st)
     elif (retcnt > 8):
-        return cons(xa_air_err(("air-lower: too many return values (max 8) in " + fname)), st)
+        return cons(xa_air_err("values: more than 8 return values not supported"), st)
     else:
         has_pguards = xa_air_l_has_nonnil_p(pguards)
         self_tgt = ("body_0" if al_truthy(has_pguards) else "entry")
@@ -4571,10 +4719,12 @@ def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, priv_p, acc_eff, cal
     info = xa_air_op_info(op)
     op_eff = xa_air_v_op_eff(info)
     attr_eff = tail(xa_air_v_attr_eff_mask(attrs, 0, None))
+    rg_attr = xa_air_v_get_attr(attrs, "ret-guard")
+    rg_trap = (32 if ((not (rg_attr is None)) and (not al_equal(tail(rg_attr), "any"))) else 0)
     if al_truthy(xa_air_v_call_op_p(opstr)):
         cname = xa_air_v_callee_name(args)
         is_nontail = (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
-        call_trap = (32 if al_truthy(is_nontail) else 0)
+        call_trap = ((32 if al_truthy(is_nontail) else 0) | rg_trap)
         rec_div = (64 if al_equal(cname, fn_name) else 0)
         ch = (None if (cname is None) else xa_sb_has_p(cname, fn_map))
         if (ch is None):
@@ -4582,14 +4732,14 @@ def xa_air_l_op_local_eff(op, args, attrs, fn_name, fn_map, priv_p, acc_eff, cal
         else:
             return cons((((acc_eff | attr_eff) | call_trap) | rec_div), cons(cname, callees))
     elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
-        call_trap = (32 if al_equal(opstr, "call.rt") else 0)
+        call_trap = ((32 if al_equal(opstr, "call.rt") else 0) | rg_trap)
         ae = xa_air_v_attr_eff_mask(attrs, 0, None)
         use_eff = (tail(ae) if (al_truthy(priv_p) and al_truthy(head(ae))) else (op_eff | tail(ae)))
         return cons(((acc_eff | use_eff) | call_trap), callees)
     elif (al_equal(opstr, "call.clo") or al_equal(opstr, "h.mv.call")):
         return cons((((acc_eff | op_eff) | attr_eff) | 32), callees)
     else:
-        return cons(((acc_eff | op_eff) | attr_eff), callees)
+        return cons((((acc_eff | op_eff) | attr_eff) | rg_trap), callees)
 
 # Scan a block's instruction vector to aggregate local effects and intra-module call targets.
 def xa_air_l_scan_insts_eff(insts, i, n, fn_name, fn_map, priv_p, eff, callees):
@@ -5088,6 +5238,33 @@ def xa_air_l_cmod_caps_mask(dcaps, mask):
         else:
             return xa_air_l_cmod_caps_mask(tail(dcaps), (mask | bit))
 
+# Build a structured return-guard descriptor for a struct (`struct`/`raw-f64-struct`/`raw-i64-struct`),
+# persistent vector (`pvec`), or ADT return type.
+def xa_air_l_cmod_struct_ret_guard(pt, cmod):
+    if (not stringp(pt)):
+        return None
+    elif al_equal(pt, "pvec"):
+        return [sym("struct"), 4, "__pvec"]
+    else:
+        nf = xa_typ_struct_nf(pt, cmod)
+        if numberp(nf):
+            tsym = xa_air_l_cmod_tag_sym_name(pt)
+            if (al_truthy(xa_typ_struct_all_f64_p(pt, cmod)) and (nf >= 1)):
+                return [sym("raw-f64-struct"), nf, tsym]
+            elif (al_truthy(xa_typ_struct_all_i64_p(pt, cmod)) and (nf >= 1)):
+                return [sym("raw-i64-struct"), nf, tsym]
+            else:
+                return [sym("struct"), nf, tsym]
+        elif ((not (xa_typ_data_rec(pt, cmod) is None)) or ((al_len(pt) >= 4) and al_equal(al_sub(pt, 0, 4), "adt:"))):
+            dpt = (("data:" + al_sub(pt, 4, al_len(pt))) if ((al_len(pt) >= 4) and al_equal(al_sub(pt, 0, 4), "adt:")) else pt)
+            drec = xa_typ_data_rec(dpt, cmod)
+            if (drec is None):
+                return None
+            else:
+                return [sym("adt"), head(drec), xa_list_len(nth(1, drec))]
+        else:
+            return None
+
 # Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 # guards, tracing, and caps.
 def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
@@ -5102,13 +5279,13 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
         fthit = (None if (ftypes is None) else xa_sb_get(fname, ftypes))
         ptypes = (None if (fthit is None) else head(tail(fthit)))
         rtype = (0 if (fthit is None) else tail(tail(fthit)))
-        guard_p = al_or(xa_air_l_cmod_has_struct_param_p(ptypes, cmod), lambda: al_bool((not (xa_air_l_cmod_struct_guard_expr(sym("__air_ret"), rtype, cmod) is None))))
+        sguard = xa_air_l_cmod_struct_ret_guard(rtype, cmod)
+        guard_p = xa_air_l_cmod_has_struct_param_p(ptypes, cmod)
         rename_p = (xa_air_l_cmod_any_reserved_param_p(oparams0) if al_truthy(guard_p) else None)
         params0 = (xa_air_l_cmod_guard_fresh_params(oparams0, 0, None) if al_truthy(rename_p) else oparams0)
         body1 = ([cons(sym("let"), cons(xa_trace_param_bnds(oparams0, params0, None), obody1))] if al_truthy(rename_p) else obody1)
-        body2 = xa_air_l_cmod_wrap_ret_guard(body1, rtype, cmod)
         traced_p = (xa_trace_matches_p(tfn, fname) if (not (tfn is None)) else None)
-        tr = (xa_maybe_trace_fn(fname, params0, body2, cmod) if al_truthy(traced_p) else cons(params0, body2))
+        tr = (xa_maybe_trace_fn(fname, params0, body1, cmod) if al_truthy(traced_p) else cons(params0, body1))
         use_params = head(tr)
         body3 = tail(tr)
         body4 = (body3 if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod) is None) else (lambda rp: xa_air_l_cmod_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod))(xa_air_l_cmod_rev_param_types(use_params, ptypes, None, None)))
@@ -5132,9 +5309,9 @@ def xa_air_l_cmod_build_def(fname, frec, cmod, ftypes, fncaps, tfn):
                 return cr
             else:
                 pinfo = xa_air_l_finalize_params_loop(head(tail(pr)), tail(tail(pr)), 0, None, None, None)
-                rsym_str = (None if (al_equal(rtype, 1) and al_truthy(xa_air_l_cmod_raw_i64_ref_p(obody1))) else ("any" if ((al_equal(rtype, 0) or al_equal(rtype, "bool")) and al_equal(xa_cmod_declared_retcnt(fname, cmod), 1)) else xa_air_l_cmod_type_sym_name(rtype, None)))
-                has_ret = al_bool((not (rsym_str is None)))
-                rgk = (xa_air_l_cmod_guard_kind_str(rsym_str) if al_truthy(has_ret) else None)
+                rsym_str = (None if (not (sguard is None)) else (None if (al_equal(rtype, 1) and al_truthy(xa_air_l_cmod_raw_i64_ref_p(obody1))) else ("any" if ((al_equal(rtype, 0) or al_equal(rtype, "bool")) and al_equal(xa_cmod_declared_retcnt(fname, cmod), 1)) else xa_air_l_cmod_type_sym_name(rtype, None))))
+                has_ret = (al_bool((not (sguard is None))) or al_bool((not (rsym_str is None))))
+                rgk = (sguard if (not (sguard is None)) else (xa_air_l_cmod_guard_kind_str(rsym_str) if al_truthy(has_ret) else None))
                 rguards = (None if (rgk is None) else [rgk])
                 fbip_pn = (xa_air_l_cmod_fbip_pnames_loop(fname, nth(2, pinfo), cmod, None, None) if al_truthy(xa_cmod_o2_p(cmod)) else None)
                 return xa_air_ok([fname, nth(0, pinfo), 1, tail(cr), body, None, nth(1, pinfo), rguards, has_ret, nth(2, pinfo), fbip_pn])

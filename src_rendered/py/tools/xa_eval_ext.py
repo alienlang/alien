@@ -3435,21 +3435,23 @@ def xae_check_rets(pend, v, smap, cname):
 def xae_pt_trivial_p(pt) -> bool:
     return (al_bool((pt is None)) or (al_equal(pt, 0) or al_equal(pt, "bool")))
 
-# Tests whether a value is already present (by equal) in a proper list.
-def xae_pt_in[A](pt: A, xs: list[A]) -> bool:
+# Removes existing occurrences of `pt` from a tail frame's pending return-type list for move-to-front dedup.
+def xae_pt_remove(pt, xs: list[Any], acc: list[Any]) -> list[Any]:
     if (xs is None):
-        return None
+        return reverse(acc)
     elif al_equal(pt, head(xs)):
-        return True
+        return xae_pt_remove(pt, tail(xs), acc)
     else:
-        return xae_pt_in(pt, tail(xs))
+        return xae_pt_remove(pt, tail(xs), cons(head(xs), acc))
 
-# Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies.
+# Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies,
+# moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_seq_rt_d(body, lenv, cgenv, rt, cname, d: int):
     cur = xae_genv_chk(cgenv)
     if ((not (cur is None)) and al_num_eq(head(cur), d)):
-        g1 = (cgenv if al_truthy(xae_pt_in(rt, tail(cur))) else xae_genv_with_chk(cgenv, cons(d, cons(rt, tail(cur)))))
+        ps = tail(cur)
+        g1 = (cgenv if (pairp(ps) and al_equal(rt, head(ps))) else xae_genv_with_chk(cgenv, cons(d, cons(rt, xae_pt_remove(rt, ps, None)))))
         return xae_eval_seq_d(body, lenv, g1, d)
     elif (d >= xae_max_depth(cgenv)):
         return xae_raise("Maximum recursion depth exceeded")

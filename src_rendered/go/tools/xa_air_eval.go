@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 354 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 360 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2453,7 +2453,7 @@ func xaireValIsKindP(v any, kname string, deadGens XaaeGenSet, mem XaaeMemMap) a
 		addr := nth(1, dv)
 		tg := nth(2, dv)
 		hk := xaireHrefHdrKind(addr, mem)
-		return alValues(true, ((!(ki == nil)) && (tg == nth(1, ki)) && numberp(hk) && (hk == nth(0, ki))))
+		return alValues(true, func() any { if alEqual(kname, "vec") { return ((tg == 5) && numberp(hk) && ((hk == 104) || (hk == 120) || (hk == 152))) }; return ((!(ki == nil)) && (tg == nth(1, ki)) && numberp(hk) && (hk == nth(0, ki))) }())
 	} else {
 		return alValues(true, func() any {
 	if alTruthy(xaireRawP(dv)) {
@@ -2475,7 +2475,7 @@ func xaireValIsKindP(v any, kname string, deadGens XaaeGenSet, mem XaaeMemMap) a
 	} else if alEqual(kname, "f32-vec") {
 		return f32Vecp(dv)
 	} else if alEqual(kname, "vec") {
-		return alOr(vecp(dv), func() any { return alAnd(xaireTagHeadP(dv, alSym("xaire-struct")), func() any { return alEqual(nth(1, dv), "vec") }) })
+		return alOr(vecp(dv), func() any { return alAnd(xaireTagHeadP(dv, alSym("xaire-struct")), func() any { return (alEqual(nth(1, dv), "vec") || alEqual(nth(1, dv), "raw-f64-struct") || alEqual(nth(1, dv), "raw-i64-struct")) }) })
 	} else if alEqual(kname, "raw-f64-struct") {
 		return alAnd(xaireTagHeadP(dv, alSym("xaire-struct")), func() any { return alEqual(nth(1, dv), "raw-f64-struct") })
 	} else if alEqual(kname, "i64-vec") {
@@ -7276,7 +7276,99 @@ func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeAnyList) bool {
 	op := nth(2, ins)
 	args := nth(3, ins)
 	rname := func() any { if (alEqual(op, "call.rt") && pairp(args)) { return nth(1, alHead(args)) }; return nil }()
-	return alOr(alEqual(op, "call.clo"), func() any { return alOr(alEqual(op, "h.mv.call"), func() any { return alOr(alEqual(rname, "rt_b_funcall"), func() any { return alOr(alEqual(rname, "rt_b_apply"), func() any { return xaireVarResultsP(nth(7, calleeFn)) }) }) }) })
+	return alOr(alEqual(op, "call.clo"), func() any { return alOr(alEqual(op, "h.mv.call"), func() any { return alOr(alEqual(rname, "rt_b_funcall"), func() any { return alOr(alEqual(rname, "rt_b_apply"), func() any { return alOr(xaireVarResultsP(nth(7, calleeFn)), func() any { return (xaireListLen(nth(3, calleeFn)) >= 1) }) }) }) }) })
+}
+
+// Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
+func xaireRgRemove(k any, rgs any, acc any) any {
+	if (rgs == nil) {
+		return reverse(acc)
+	} else if alEqual(k, alHead(rgs)) {
+		return xaireRgRemove(k, alTail(rgs), acc)
+	} else {
+		return xaireRgRemove(k, alTail(rgs), alCons(alHead(rgs), acc))
+	}
+}
+
+// Inserts guard kind `k` at the front of the active frame's pending ret-guard list (preserving inner-to-outer order).
+func xaireRgAdd(k any, rgs any) any {
+	if (k == nil) {
+		return rgs
+	} else {
+		return alCons(k, xaireRgRemove(k, rgs, nil))
+	}
+}
+
+// Extracts the string kind from a terminator's `(attr ret-guard <kind>)` attribute, or nil when absent.
+func xaireTermRetguard(attrs any) any {
+	if (attrs == nil) {
+		return nil
+	} else if (pairp(alHead(attrs)) && alEqual(xaireIdentStr(alHead(alHead(attrs))), "ret-guard") && pairp(alTail(alHead(attrs)))) {
+		v := nth(1, alHead(attrs))
+		if stringp(v) {
+			return v
+		} else if symbolp(v) {
+			return symbolToString(v)
+		} else {
+			return nil
+		}
+	} else {
+		return xaireTermRetguard(alTail(attrs))
+	}
+}
+
+// Records a tailcall's ret-guard kind in O(1) space on the top call-stack frame (or a single `'root-rg` frame).
+func xairePushTailRg(rg any, st any) any {
+	if (rg == nil) {
+		return st
+	} else {
+		cstk := xaireStCstk(st)
+		ncstk := func() any {
+	if (cstk == nil) {
+		return []any{[]any{alSym("root-rg"), nil, nil, nil, nil, -1, nil, nil, []any{rg}}}
+	} else if alEq(alHead(alHead(cstk)), alSym("root-rg")) {
+		fr := alHead(cstk)
+		return alCons([]any{alSym("root-rg"), nil, nil, nil, nil, -1, nil, nil, xaireRgAdd(rg, nth(8, fr))}, alTail(cstk))
+	} else {
+		fr := alHead(cstk)
+		return alCons([]any{nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaireRgAdd(rg, nth(8, fr))}, alTail(cstk))
+	}
+}()
+		return []any{nth(0, st), nth(1, st), nth(2, st), nth(3, st), ncstk, nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)}
+	}
+}
+
+// Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
+func xaireCheckRgsLoop(rgs any, v any, dgen any, mem any) any {
+	if (rgs == nil) {
+		return alValues(true, true)
+	} else if alEqual(alHead(rgs), "any") {
+		return xaireCheckRgsLoop(alTail(rgs), v, dgen, mem)
+	} else {
+		okm, hit := xaireValIsKindP(v, alHead(rgs), dgen, mem)
+		if (okm == nil) {
+			return alValues(nil, hit)
+		} else if (hit == nil) {
+			return alValues(nil, []any{alSym("trap"), "type", alCat("ret-guard failed: expected ", alHead(rgs))})
+		} else {
+			return xaireCheckRgsLoop(alTail(rgs), v, dgen, mem)
+		}
+	}
+}
+
+// Truncates multi-value results to one value and runs any pending frame ret-guards before resuming the caller.
+func xaireApplyFrameRgs(rgs any, rvals any, dgen any, mem any) (any, any) {
+	if (rgs == nil) {
+		return true, rvals
+	} else {
+		v0 := func() any { if pairp(rvals) { return alHead(rvals) }; return nil }()
+		ok, err := xaireCheckRgsLoop(rgs, v0, dgen, mem)
+		if (ok == nil) {
+			return nil, err
+		} else {
+			return true, []any{v0}
+		}
+	}
 }
 
 // Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
@@ -7303,7 +7395,7 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 				return true, []any{calleeFn, eblk, 0, env2, nth(4, st), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), cfid, nth(20, st), cloV}
 			} else {
 				nfid := nth(18, st)
-				retFrame := []any{xaireStFn(st), xaireStBlk(st), alWrap((xaireStPc(st) + 1)), xaireStEnv(st), dsts, cfid, xaireStCurClo(st), xaireCallFillsResultsP(calleeFn, st)}
+				retFrame := []any{xaireStFn(st), xaireStBlk(st), alWrap((xaireStPc(st) + 1)), xaireStEnv(st), dsts, cfid, xaireStCurClo(st), xaireCallFillsResultsP(calleeFn, st), nil}
 				return true, []any{calleeFn, eblk, 0, env2, alCons(retFrame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), cloV}
 			}
 		}
@@ -7546,21 +7638,29 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeA
 			return nil, alCons(alSym("done"), xaireReifyMemList(rvals, mem, dgen, nil))
 		} else {
 			fr := alHead(cstk)
-			rfn := nth(0, fr)
-			rblk := nth(1, fr)
-			rpc := nth(2, fr)
-			renv := nth(3, fr)
-			rdsts := nth(4, fr)
-			rfid := nth(5, fr)
-			rclo := nth(6, fr)
-			nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
-			rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
-			rfacts := nth(4, rins)
-			ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals, xaireListLen(rdsts), nil) }; return rvals }(), xaireSaveCallResultCount(rdsts, rvals, renv), rfacts, chkf, dgen, mem, nth(1, rfn)) }()
-			if (ok2 == nil) {
-				return nil, nenv
+			rgs := nth(8, fr)
+			okrg, rvals1 := xaireApplyFrameRgs(rgs, rvals, dgen, mem)
+			if (okrg == nil) {
+				return nil, rvals1
+			} else if alEq(alHead(fr), alSym("root-rg")) {
+				return nil, alCons(alSym("done"), xaireReifyMemList(rvals1, mem, dgen, nil))
 			} else {
-				return true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1), (xaireStCyc(st) + 1), xaireStData(st), xaireStFmap(st), chkf, nth(18, st), rfid, xaireStAsize(st), rclo}
+				rfn := nth(0, fr)
+				rblk := nth(1, fr)
+				rpc := nth(2, fr)
+				renv := nth(3, fr)
+				rdsts := nth(4, fr)
+				rfid := nth(5, fr)
+				rclo := nth(6, fr)
+				nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
+				rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
+				rfacts := nth(4, rins)
+				ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) }; return rvals1 }(), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, dgen, mem, nth(1, rfn)) }()
+				if (ok2 == nil) {
+					return nil, nenv
+				} else {
+					return true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, xaireStAstk(st), xaireStNgen(st), dgen, xaireStAgen(st), mem, xaireStHp(st), xaireStTc(st), (xaireStFuel(st) - 1), (xaireStCyc(st) + 1), xaireStData(st), xaireStFmap(st), chkf, nth(18, st), rfid, xaireStAsize(st), rclo}
+				}
 			}
 		}
 	}
@@ -9428,24 +9528,32 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 				return alValues(nil, alCons(alSym("done"), xaireReifyMemList(rvals, mem, dgen, nil)))
 			} else {
 				fr := alHead(cstk)
-				rfn := nth(0, fr)
-				rblk := nth(1, fr)
-				rpc := nth(2, fr)
-				renv := nth(3, fr)
-				rdsts := nth(4, fr)
-				rfid := nth(5, fr)
-				rclo := nth(6, fr)
-				nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
-				ad := xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st))
-				nastk := alHead(ad)
-				ndgen := alTail(ad)
-				rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
-				rfacts := nth(4, rins)
-				ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals, xaireListLen(rdsts), nil) }; return rvals }(), xaireSaveCallResultCount(rdsts, rvals, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) }()
-				if (ok2 == nil) {
-					return alValues(nil, nenv)
+				rgs := nth(8, fr)
+				okrg, rvals1 := xaireApplyFrameRgs(rgs, rvals, dgen, mem)
+				if (okrg == nil) {
+					return alValues(nil, rvals1)
+				} else if alEq(alHead(fr), alSym("root-rg")) {
+					return alValues(nil, alCons(alSym("done"), xaireReifyMemList(rvals1, mem, dgen, nil)))
 				} else {
-					return alValues(true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo})
+					rfn := nth(0, fr)
+					rblk := nth(1, fr)
+					rpc := nth(2, fr)
+					renv := nth(3, fr)
+					rdsts := nth(4, fr)
+					rfid := nth(5, fr)
+					rclo := nth(6, fr)
+					nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
+					ad := xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st))
+					nastk := alHead(ad)
+					ndgen := alTail(ad)
+					rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
+					rfacts := nth(4, rins)
+					ok2, nenv := func() any { if (rdsts == nil) { return alValues(true, renv) }; return xaireBindDstsLoop(rdsts, func() any { if alTruthy(nth(7, fr)) { return xaireFitMvVals(rvals1, xaireListLen(rdsts), nil) }; return rvals1 }(), xaireSaveCallResultCount(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)) }()
+					if (ok2 == nil) {
+						return alValues(nil, nenv)
+					} else {
+						return alValues(true, []any{rfn, rblk, rpc, nenv, alTail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo})
+					}
 				}
 			}
 		}
@@ -9455,6 +9563,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 		} else {
 			cname := nth(1, nth(0, args))
 			callee := alGet(fmap, cname)
+			rg := xaireTermRetguard(nth(3, term))
 			if (callee == nil) {
 				return alValues(nil, []any{alSym("trap"), "user", alCat("tailcall unknown fn: ", cname)})
 			} else {
@@ -9462,7 +9571,7 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 				if (ok == nil) {
 					return alValues(nil, vals)
 				} else {
-					return xaireExecCall(callee, vals, nil, true, st)
+					return xaireExecCall(callee, vals, nil, true, xairePushTailRg(rg, st))
 				}
 			}
 		}
@@ -9470,11 +9579,12 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 		if (xaireListLen(args) < 1) {
 			return alValues(nil, []any{alSym("trap"), "arity", "tailcall.clo expects closure"})
 		} else {
+			rg := xaireTermRetguard(nth(3, term))
 			ok, vals := xaireEvalOpsLoop(args, env, mdata, vt, nil)
 			if (ok == nil) {
 				return alValues(nil, vals)
 			} else {
-				return xaireExecCloCall(alHead(vals), alTail(vals), nil, true, st)
+				return xaireExecCloCall(alHead(vals), alTail(vals), nil, true, xairePushTailRg(rg, st))
 			}
 		}
 	} else if alEqual(op, "tailcall.rt") {
@@ -9484,21 +9594,23 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 			cfid := xaireStCfid(st)
 			kstk := xaireStKstk(st)
 			astk := xaireStAstk(st)
+			rg := xaireTermRetguard(nth(3, term))
 			if ((pairp(kstk) && (nth(0, alHead(kstk)) == cfid)) || (pairp(astk) && (alTail(alHead(astk)) == cfid))) {
 				return alValues(nil, []any{alSym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"})
 			} else {
 				rname := nth(1, nth(0, args))
 				cfn := alGet(fmap, nth(1, nth(0, args)))
+				st1 := xairePushTailRg(rg, st)
 				ok, vals := xaireEvalOpsLoop(alTail(args), env, mdata, vt, nil)
 				if (ok == nil) {
 					return alValues(nil, vals)
 				} else if (!(cfn == nil)) {
-					return xaireExecCall(cfn, vals, nil, true, st)
+					return xaireExecCall(cfn, vals, nil, true, st1)
 				} else if alEqual(rname, "rt_b_funcall") {
 					if (xaireListLen(vals) < 1) {
 						return alValues(nil, []any{alSym("trap"), "arity", "rt_b_funcall expects closure"})
 					} else {
-						return xaireExecCloCall(alHead(vals), alTail(vals), nil, true, st)
+						return xaireExecCloCall(alHead(vals), alTail(vals), nil, true, st1)
 					}
 				} else if alEqual(rname, "rt_b_apply") {
 					if (xaireListLen(vals) < 2) {
@@ -9508,15 +9620,15 @@ func xaireExecTerm(term XaaeAnyList, st XaaeAnyList) any {
 						if (oka == nil) {
 							return alValues(nil, fargs)
 						} else {
-							return xaireExecCloCall(alHead(vals), fargs, nil, true, st)
+							return xaireExecCloCall(alHead(vals), fargs, nil, true, st1)
 						}
 					}
 				} else {
-					okr, rvals := xaireCallRt(rname, vals, st)
+					okr, rvals := xaireCallRt(rname, vals, st1)
 					if (okr == nil) {
 						return alValues(nil, rvals)
 					} else {
-						return xaireReturnRvals(rvals, nil, true, st)
+						return xaireReturnRvals(rvals, nil, true, st1)
 					}
 				}
 			}
@@ -9629,7 +9741,7 @@ func xaireUnwindCstkTo(cstk XaaeAnyList, targetFid int64) XaaeAnyList {
 		return nil
 	} else {
 		fr := alHead(cstk)
-		if (nth(5, fr) < targetFid) {
+		if (alEq(alHead(fr), alSym("root-rg")) || (nth(5, fr) < targetFid)) {
 			return cstk
 		} else {
 			return xaireUnwindCstkTo(alTail(cstk), targetFid)
@@ -9782,7 +9894,14 @@ func xaireEvalModule(mod XaaeAnyList, fnNameOpt any, cliArgs XaaeAnyList, fuel a
 			if (ok2 == nil) {
 				return env2
 			} else {
-				return xaireStepLoop([]any{entryFn, eblk, 0, env2, nil, nil, nil, 1, map[any]any{}, map[any]any{}, mem, xaireHpInit(), tc, fuel, 0, mdata, fmap, checkFacts, 1, 0, map[any]any{}, nil})
+				res := xaireStepLoop([]any{entryFn, eblk, 0, env2, nil, nil, nil, 1, map[any]any{}, map[any]any{}, mem, xaireHpInit(), tc, fuel, 0, mdata, fmap, checkFacts, 1, 0, map[any]any{}, nil})
+				erets := nth(3, entryFn)
+				en := xaireListLen(erets)
+				if (pairp(res) && alEq(alHead(res), alSym("done")) && (!(alTruthy(xaireVarResultsP(nth(7, entryFn))))) && (en >= 1) && (xaireListLen(alTail(res)) < en)) {
+					return alCons(alSym("done"), xaireFitMvVals(alTail(res), en, nil))
+				} else {
+					return res
+				}
 			}
 		}
 	}

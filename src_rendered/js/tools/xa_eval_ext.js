@@ -4450,24 +4450,28 @@ function xaePtTrivialP(pt) {
   return (al_bool((pt === null)) || (al_equal(pt, 0n) || al_equal(pt, "bool")));
 }
 
-/** Tests whether a value is already present (by equal) in a proper list. */
-/** @template A @param {A} pt @param {readonly A[]} xs @returns {boolean} */
-function xaePtIn(pt, xs) {
+/** Removes existing occurrences of `pt` from a tail frame's pending return-type list for move-to-front dedup. */
+/** @param {readonly unknown[]} xs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaePtRemove(pt, xs, acc) {
   if ((xs === null)) {
-    return null;
+    return reverse(acc);
   } else if (al_equal(pt, head(xs))) {
-    return true;
+    return xaePtRemove(pt, tail(xs), acc);
   } else {
-    return xaePtIn(pt, tail(xs));
+    return xaePtRemove(pt, tail(xs), cons(head(xs), acc));
   }
 }
 
-/** Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies. */
+/**
+ * Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies,
+ * moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
+ */
 /** @param {bigint} d @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalSeqRtD(body, lenv, cgenv, rt, cname, d) {
   const cur = xaeGenvChk(cgenv);
   if (((!(cur === null)) && (head(cur) === d))) {
-    const g1 = (al_truthy(xaePtIn(rt, tail(cur))) ? cgenv : xaeGenvWithChk(cgenv, cons(d, cons(rt, tail(cur)))));
+    const ps = tail(cur);
+    const g1 = ((pairp(ps) && al_equal(rt, head(ps))) ? cgenv : xaeGenvWithChk(cgenv, cons(d, cons(rt, xaePtRemove(rt, ps, null)))));
     return xaeEvalSeqD(body, lenv, g1, d);
   } else if ((d >= xaeMaxDepth(cgenv))) {
     return xaeRaise("Maximum recursion depth exceeded");

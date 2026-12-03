@@ -4090,23 +4090,25 @@ pub fn xae_pt_trivial_p(pt: Val) -> bool {
     (pt.is_none() || ((pt == 0) || (pt == "bool")))
 }
 
-/// Tests whether a value is already present (by equal) in a proper list.
-pub fn xae_pt_in<A>(pt: A, xs: Vec<A>) -> bool {
+/// Removes existing occurrences of `pt` from a tail frame's pending return-type list for move-to-front dedup.
+pub fn xae_pt_remove(pt: Val, xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if xs.is_none() {
-        None
+        reverse(acc)
     } else if (pt == head(xs)) {
-        true
+        xae_pt_remove(pt, tail(xs), acc)
     } else {
-        xae_pt_in(pt, tail(xs))
+        xae_pt_remove(pt, tail(xs), cons(head(xs), acc))
     }
 }
 
-/// Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies.
+/// Typed return with tail-call preservation using explicit unboxed depth `d` so self-tail loops avoid genv copies,
+/// moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_seq_rt_d(body: Val, lenv: Val, cgenv: Val, rt: Val, cname: Val, d: i64) -> Val {
     let cur = xae_genv_chk(cgenv);
     if ((!cur.is_none()) && (head(cur) == d)) {
-        let g1 = (if al_truthy(xae_pt_in(rt, tail(cur))) { cgenv } else { xae_genv_with_chk(cgenv, cons(d, cons(rt, tail(cur)))) });
+        let ps = tail(cur);
+        let g1 = (if (pairp(ps) && (rt == head(ps))) { cgenv } else { xae_genv_with_chk(cgenv, cons(d, cons(rt, xae_pt_remove(rt, ps, None)))) });
         xae_eval_seq_d(body, lenv, g1, d)
     } else if (d >= xae_max_depth(cgenv)) {
         xae_raise("Maximum recursion depth exceeded")

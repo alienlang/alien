@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 354 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 360 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_deref_mem/3, xaire_reify_map_kvs/6, xaire_reify_list_items/5, xaire_reify_mem_val/4, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_rt_num_binop/4, xaire_rt_num_cmp/3, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_return_rvals/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_eval_module/5, xaire_run_src/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_run_all_self_tests/0, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xa_cli_main/0]).
+-export([xaire_fx_min/0, xaire_fx_max/0, xaire_fx_half/0, xaire_fx_mod/0, xaire_i64_min/0, xaire_i64_max/0, xaire_i64_half/0, xaire_u64_mod/0, xaire_u32_mod/0, xaire_fixnum_p/1, xaire_fx_wrap/1, xaire_i64_wrap/1, xaire_pow2_loop/2, xaire_pow2/1, xaire_type_bits/1, xaire_type_bytes/1, xaire_int_wrap/2, xaire_uwrap/2, xaire_u64_binop/3, xaire_u64_and/2, xaire_u64_or/2, xaire_u64_xor/2, xaire_u64_not/2, xaire_popcnt_loop/2, xaire_popcnt/2, xaire_bitlen_loop/2, xaire_clz64/1, xaire_ctz_loop/2, xaire_ctz64/1, xaire_bswap_loop/3, xaire_bswap/2, xaire_rotr32/3, xaire_trunc_div/2, xaire_trunc_rem/2, xaire_list_len_loop/2, xaire_list_len/1, xaire_proper_list_p/1, xaire_rev_append/2, xaire_append/2, xaire_list_set_loop/5, xaire_list_set/3, xaire_list_every/2, xaire_list_map_loop/3, xaire_join_sp_loop/2, xaire_join_sp/1, xaire_hex_val/1, xaire_parse_hex_loop/4, xaire_parse_hex/1, xaire_all_digits_p/3, xaire_parse_int_str/1, xaire_hex_digit_ch/1, xaire_to_hex_loop/2, xaire_to_hex/1, xaire_ident_str/1, xaire_val_ident_str/1, xaire_list_to_vec/1, xaire_vec_to_list_loop/3, xaire_vec_to_list/1, xaire_f64_two64/0, xaire_f64_neg_zero/0, xaire_f64_nan/0, xaire_f64_inf/0, xaire_f64_ninf/0, xaire_f64_nan_p/1, xaire_f64_neg_zero_p/1, xaire_f64_ldexp/2, xaire_bits_to_f64/1, xaire_f64_scale_step/4, xaire_f64_to_bits/1, xaire_bits32_to_f64/1, xaire_f64_to_bits32/1, xaire_round_f32/1, xaire_cvt_f64_to_i64/1, xaire_round_dyadic_f64/3, xaire_round_dyadic_f32/3, xaire_f64_unpack_fin/1, xaire_fma_core/4, xaire_f64_fma/3, xaire_f32_fma/3, xaire_fcmp/3, xaire_mk_i64/1, xaire_mk_int_typed/2, xaire_mk_f64/1, xaire_mk_ptr/1, xaire_mk_b1/1, xaire_mk_vec/2, xaire_mk_href/2, xaire_mk_clo/2, xaire_mk_struct/2, xaire_mk_aobj/2, xaire_tag_head_p/2, xaire_raw_p/1, xaire_special_val_p/1, xaire_unwrap_int/1, xaire_unwrap_strict_int/1, xaire_unwrap_f64/1, xaire_b1_true_p/1, xaire_deref/2, xaire_wrap_arena/2, xaire_push_all_wl/2, xaire_push_map_wl/3, xaire_check_no_dead_wl/3, xaire_push_zip_wl/3, xaire_push_map_cmp_wl/4, xaire_deref_mem/3, xaire_reify_map_kvs/6, xaire_reify_list_items/5, xaire_reify_mem_val/4, xaire_reify_mem_list/4, xaire_href_raw_payload_eq/6, xaire_href_vec_push_wl/6, xaire_href_raw_vs_vec_eq/7, xaire_deep_equal_wl/3, xaire_list_len_deref/3, xaire_rt_list_length/4, xaire_rev_append_deref/3, xaire_record_alloc_gen/5, xaire_evac_href_step/9, xaire_evac_finish/5, xaire_evac_map_pairs/3, xaire_evac_push/5, xaire_evacuate_list/5, xaire_fmt_f64/1, xaire_fmt_list_join/3, xaire_push_map_fmt_rev/2, xaire_fmt_vec_elems/3, xaire_fmt_loop/2, xaire_collect_pair/2, xaire_push_sep_items_rev/2, xaire_push_sep_items/2, xaire_format_val/1, xaire_kind_info/1, xaire_tc_slot_info/1, xaire_tc_slot_qwords/1, xaire_val_tag/3, xaire_href_hdr_kind/2, xaire_val_is_kind_p/4, xaire_val_len/2, xaire_check_fact/6, xaire_check_facts_list/6, xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_st_fn/1, xaire_st_blk/1, xaire_st_pc/1, xaire_st_env/1, xaire_st_cstk/1, xaire_st_kstk/1, xaire_st_astk/1, xaire_st_ngen/1, xaire_st_dgen/1, xaire_st_agen/1, xaire_st_mem/1, xaire_st_hp/1, xaire_st_tc/1, xaire_st_fuel/1, xaire_st_cyc/1, xaire_st_data/1, xaire_st_fmap/1, xaire_st_chkf/1, xaire_st_nfid/1, xaire_st_cfid/1, xaire_st_asize/1, xaire_st_cur_clo/1, xaire_st_with_pc/5, xaire_st_with_mem/9, xaire_req_int/2, xaire_req_f64/2, xaire_eval_op/4, xaire_eval_ops_loop/5, xaire_op_val_type/2, xaire_bind_params_env/4, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_bind_dsts_loop/8, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_rt_num_binop/4, xaire_rt_num_cmp/3, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_call_rt/3, xaire_all_nums_p/1, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_map2/5, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_match_sw_key_p/2, xaire_match_case_arms/3, xaire_var_results_p/1, xaire_call_fills_results_p/2, xaire_rg_remove/3, xaire_rg_add/2, xaire_term_retguard/1, xaire_push_tail_rg/2, xaire_check_rgs_loop/4, xaire_apply_frame_rgs/4, xaire_exec_call_clo/6, xaire_exec_call/5, xaire_fold_rt_binop/4, xaire_call_builtin_vals/3, xaire_save_result_count/4, xaire_read_result_count/3, xaire_save_call_result_count/3, xaire_return_rvals/4, xaire_exec_clo_call/5, xaire_flatten_apply_tail/4, xaire_flatten_apply_args/4, xaire_exec_inst/2, xaire_fit_mv_vals/3, xaire_drop_arenas_for_frame/3, xaire_result_count_attr/3, xaire_take_result_count/2, xaire_ret_result_count/2, xaire_exec_term/2, xaire_unwind_cstk_to/2, xaire_fmt_vals_list/2, xaire_step_loop/1, xaire_coerce_cli_arg/2, xaire_coerce_cli_args/3, xaire_write_raw_bytes_loop/4, xaire_materialize_raw_data_loop/4, xaire_eval_module/5, xaire_run_src/5, xaire_res_ok_str/1, xaire_st_check/9, xaire_run_all_self_tests/0, xaire_report_self_tests/3, xaire_print_help/0, xaire_default_cfg/0, xaire_parse_cli/2, xaire_parse_cli_args_str/1, xaire_usage_err/1, xa_cli_main/0]).
 -export_type([xaae_str_list/0, xaae_int_list/0, xaae_gen_set/0, xaae_int_map/0, xaae_mem_map/0, xaae_str_map/0, xaae_env_map/0, xaae_arena_stack/0, xaae_fmt_stk/0, xaae_parse_res/0, xaae_pair_list/2, xaae_pred/1, xaae_any_list/0, xaae_any_vec/0]).
 
 %% Homogeneous list of strings (formatted tokens, function order, CLI args).
@@ -2408,7 +2408,10 @@ end};
                         Addr = al_nth(1, Dv),
                         Tg_1 = al_nth(2, Dv),
                         Hk_1 = xaire_href_hdr_kind(Addr, Mem),
-                        {values, true, ((not (Ki =:= nil orelse Ki =:= [])) andalso (Tg_1 == al_nth(1, Ki)) andalso is_number(Hk_1) andalso (Hk_1 == al_nth(0, Ki)))};
+                        {values, true, case (Kname =:= "vec") of
+    true -> ((Tg_1 == 5) andalso is_number(Hk_1) andalso ((Hk_1 == 104) orelse (Hk_1 == 120) orelse (Hk_1 == 152)));
+    false -> ((not (Ki =:= nil orelse Ki =:= [])) andalso (Tg_1 == al_nth(1, Ki)) andalso is_number(Hk_1) andalso (Hk_1 == al_nth(0, Ki)))
+end};
                         false -> {values, true, case al_truthy(xaire_raw_p(Dv)) of
     true -> nil;
     false -> case (Kname =:= "pair") of
@@ -2428,7 +2431,7 @@ end};
                                 false -> case (Kname =:= "f32-vec") of
                                     true -> (is_tuple(Dv) andalso element(1, Dv) =:= al_vec);
                                     false -> case (Kname =:= "vec") of
-                                        true -> case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of true -> (al_nth(1, Dv) =:= "vec"); false -> nil end end;
+                                        true -> case (is_tuple(Dv) andalso element(1, Dv) =:= al_vec) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of true -> ((al_nth(1, Dv) =:= "vec") orelse (al_nth(1, Dv) =:= "raw-f64-struct") orelse (al_nth(1, Dv) =:= "raw-i64-struct")); false -> nil end end;
                                         false -> case (Kname =:= "raw-f64-struct") of
                                             true -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of true -> (al_nth(1, Dv) =:= "raw-f64-struct"); false -> nil end;
                                             false -> case (Kname =:= "i64-vec") of
@@ -7567,7 +7570,92 @@ xaire_call_fills_results_p(CalleeFn, St) ->
         true -> al_nth(1, al_car(Args));
         false -> nil
     end,
-    case (Op =:= "call.clo") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Op =:= "h.mv.call") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Rname =:= "rt_b_funcall") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (Rname =:= "rt_b_apply") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> xaire_var_results_p(al_nth(7, CalleeFn)) end end end end.
+    case (Op =:= "call.clo") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Op =:= "h.mv.call") of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case (Rname =:= "rt_b_funcall") of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case (Rname =:= "rt_b_apply") of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> case xaire_var_results_p(al_nth(7, CalleeFn)) of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> (xaire_list_len(al_nth(3, CalleeFn)) >= 1) end end end end end.
+
+%% Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
+xaire_rg_remove(K, Rgs, Acc) ->
+    case (Rgs =:= nil orelse Rgs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (K =:= al_car(Rgs)) of
+            true -> xaire_rg_remove(K, al_cdr(Rgs), Acc);
+            false -> xaire_rg_remove(K, al_cdr(Rgs), [al_car(Rgs) | Acc])
+        end
+    end.
+
+%% Inserts guard kind `k` at the front of the active frame's pending ret-guard list (preserving inner-to-outer order).
+xaire_rg_add(K, Rgs) ->
+    case (K =:= nil orelse K =:= []) of
+        true -> Rgs;
+        false -> [K | xaire_rg_remove(K, Rgs, nil)]
+    end.
+
+%% Extracts the string kind from a terminator's `(attr ret-guard <kind>)` attribute, or nil when absent.
+xaire_term_retguard(Attrs) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Attrs)) andalso (xaire_ident_str(al_car(al_car(Attrs))) =:= "ret-guard") andalso al_pairp(al_cdr(al_car(Attrs)))) of
+            true -> V = al_nth(1, al_car(Attrs)),
+            case is_list(V) of
+                true -> V;
+                false -> case is_atom(V) of
+                    true -> symbol_to_string(V);
+                    false -> nil
+                end
+            end;
+            false -> xaire_term_retguard(al_cdr(Attrs))
+        end
+    end.
+
+%% Records a tailcall's ret-guard kind in O(1) space on the top call-stack frame (or a single `'root-rg` frame).
+xaire_push_tail_rg(Rg, St) ->
+    case (Rg =:= nil orelse Rg =:= []) of
+        true -> St;
+        false ->
+            Cstk = xaire_st_cstk(St),
+            Ncstk = case (Cstk =:= nil orelse Cstk =:= []) of
+                true -> [['root-rg', nil, nil, nil, nil, -1, nil, nil, [Rg]]];
+                false -> case (al_car(al_car(Cstk)) =:= 'root-rg') of
+                    true -> Fr = al_car(Cstk),
+                    [['root-rg', nil, nil, nil, nil, -1, nil, nil, xaire_rg_add(Rg, al_nth(8, Fr))] | al_cdr(Cstk)];
+                    false -> Fr_1 = al_car(Cstk),
+                    [[al_nth(0, Fr_1), al_nth(1, Fr_1), al_nth(2, Fr_1), al_nth(3, Fr_1), al_nth(4, Fr_1), al_nth(5, Fr_1), al_nth(6, Fr_1), al_nth(7, Fr_1), xaire_rg_add(Rg, al_nth(8, Fr_1))] | al_cdr(Cstk)]
+                end
+            end,
+            [al_nth(0, St), al_nth(1, St), al_nth(2, St), al_nth(3, St), Ncstk, al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), al_nth(13, St), al_nth(14, St), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), al_nth(19, St), al_nth(20, St), al_nth(21, St)]
+    end.
+
+%% Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
+xaire_check_rgs_loop(Rgs, V, Dgen, Mem) ->
+    case (Rgs =:= nil orelse Rgs =:= []) of
+        true -> {values, true, true};
+        false -> case (al_car(Rgs) =:= "any") of
+            true -> xaire_check_rgs_loop(al_cdr(Rgs), V, Dgen, Mem);
+            false -> {values, Okm, Hit} = xaire_val_is_kind_p(V, al_car(Rgs), Dgen, Mem),
+            case (Okm =:= nil orelse Okm =:= []) of
+                true -> {values, nil, Hit};
+                false -> case (Hit =:= nil orelse Hit =:= []) of
+                    true -> {values, nil, [trap, "type", ("ret-guard failed: expected " ++ al_car(Rgs))]};
+                    false -> xaire_check_rgs_loop(al_cdr(Rgs), V, Dgen, Mem)
+                end
+            end
+        end
+    end.
+
+%% Truncates multi-value results to one value and runs any pending frame ret-guards before resuming the caller.
+xaire_apply_frame_rgs(Rgs, Rvals, Dgen, Mem) ->
+    case (Rgs =:= nil orelse Rgs =:= []) of
+        true -> {values, true, Rvals};
+        false ->
+            V0 = case (is_list(Rvals) andalso Rvals =/= []) of
+                true -> al_car(Rvals);
+                false -> nil
+            end,
+            {values, Ok, Err} = xaire_check_rgs_loop(Rgs, V0, Dgen, Mem),
+            case (Ok =:= nil orelse Ok =:= []) of
+                true -> {values, nil, Err};
+                false -> {values, true, [V0]}
+            end
+    end.
 
 %% Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 %% on tail calls and trapping if a tail call occurs inside an active catch or arena region.
@@ -7593,7 +7681,7 @@ xaire_exec_call_clo(CalleeFn, ArgVals, CloV, Dsts, IsTail, St) ->
                         false -> case al_truthy(IsTail) of
                             true -> {values, true, [CalleeFn, Eblk, 0, Env2, al_nth(4, St), Kstk, Astk, al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), al_nth(15, St), al_nth(16, St), al_nth(17, St), al_nth(18, St), Cfid, al_nth(20, St), CloV]};
                             false -> Nfid = al_nth(18, St),
-                            RetFrame = [xaire_st_fn(St), xaire_st_blk(St), al_wrap((xaire_st_pc(St) + 1)), xaire_st_env(St), Dsts, Cfid, xaire_st_cur_clo(St), xaire_call_fills_results_p(CalleeFn, St)],
+                            RetFrame = [xaire_st_fn(St), xaire_st_blk(St), al_wrap((xaire_st_pc(St) + 1)), xaire_st_env(St), Dsts, Cfid, xaire_st_cur_clo(St), xaire_call_fills_results_p(CalleeFn, St), nil],
                             {values, true, [CalleeFn, Eblk, 0, Env2, [RetFrame | al_nth(4, St)], Kstk, Astk, al_nth(7, St), al_nth(8, St), al_nth(9, St), al_nth(10, St), al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), al_nth(15, St), al_nth(16, St), al_nth(17, St), (Nfid + 1), Nfid, al_nth(20, St), CloV]}
                         end
                     end
@@ -7873,27 +7961,35 @@ xaire_return_rvals(Rvals, Dsts, IsTail, St) ->
                 true -> {values, nil, [done | xaire_reify_mem_list(Rvals, Mem, Dgen, nil)]};
                 false ->
                     Fr = al_car(Cstk),
-                    Rfn = al_nth(0, Fr),
-                    Rblk = al_nth(1, Fr),
-                    Rpc = al_nth(2, Fr),
-                    Renv = al_nth(3, Fr),
-                    Rdsts = al_nth(4, Fr),
-                    Rfid = al_nth(5, Fr),
-                    Rclo = al_nth(6, Fr),
-                    Nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(St), Rfid),
-                    Rins = al_at(al_nth(3, Rblk), al_wrap((Rpc - 1))),
-                    Rfacts = al_nth(4, Rins),
-                    {values, Ok2_1, Nenv_1} = case (Rdsts =:= nil orelse Rdsts =:= []) of
-                        true -> {values, true, Renv};
-                        false ->
-                            xaire_bind_dsts_loop(Rdsts, case al_truthy(al_nth(7, Fr)) of
-    true -> xaire_fit_mv_vals(Rvals, xaire_list_len(Rdsts), nil);
-    false -> Rvals
-end, xaire_save_call_result_count(Rdsts, Rvals, Renv), Rfacts, Chkf, Dgen, Mem, al_nth(1, Rfn))
-                    end,
-                    case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
-                        true -> {values, nil, Nenv_1};
-                        false -> {values, true, [Rfn, Rblk, Rpc, Nenv_1, al_cdr(Cstk), Nkstk, xaire_st_astk(St), xaire_st_ngen(St), Dgen, xaire_st_agen(St), Mem, xaire_st_hp(St), xaire_st_tc(St), (xaire_st_fuel(St) - 1), (xaire_st_cyc(St) + 1), xaire_st_data(St), xaire_st_fmap(St), Chkf, al_nth(18, St), Rfid, xaire_st_asize(St), Rclo]}
+                    Rgs = al_nth(8, Fr),
+                    {values, Okrg, Rvals1} = xaire_apply_frame_rgs(Rgs, Rvals, Dgen, Mem),
+                    case (Okrg =:= nil orelse Okrg =:= []) of
+                        true -> {values, nil, Rvals1};
+                        false -> case (al_car(Fr) =:= 'root-rg') of
+                            true -> {values, nil, [done | xaire_reify_mem_list(Rvals1, Mem, Dgen, nil)]};
+                            false -> Rfn = al_nth(0, Fr),
+                            Rblk = al_nth(1, Fr),
+                            Rpc = al_nth(2, Fr),
+                            Renv = al_nth(3, Fr),
+                            Rdsts = al_nth(4, Fr),
+                            Rfid = al_nth(5, Fr),
+                            Rclo = al_nth(6, Fr),
+                            Nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(St), Rfid),
+                            Rins = al_at(al_nth(3, Rblk), al_wrap((Rpc - 1))),
+                            Rfacts = al_nth(4, Rins),
+                            {values, Ok2_1, Nenv_1} = case (Rdsts =:= nil orelse Rdsts =:= []) of
+                                true -> {values, true, Renv};
+                                false ->
+                                    xaire_bind_dsts_loop(Rdsts, case al_truthy(al_nth(7, Fr)) of
+    true -> xaire_fit_mv_vals(Rvals1, xaire_list_len(Rdsts), nil);
+    false -> Rvals1
+end, xaire_save_call_result_count(Rdsts, Rvals1, Renv), Rfacts, Chkf, Dgen, Mem, al_nth(1, Rfn))
+                            end,
+                            case (Ok2_1 =:= nil orelse Ok2_1 =:= []) of
+                                true -> {values, nil, Nenv_1};
+                                false -> {values, true, [Rfn, Rblk, Rpc, Nenv_1, al_cdr(Cstk), Nkstk, xaire_st_astk(St), xaire_st_ngen(St), Dgen, xaire_st_agen(St), Mem, xaire_st_hp(St), xaire_st_tc(St), (xaire_st_fuel(St) - 1), (xaire_st_cyc(St) + 1), xaire_st_data(St), xaire_st_fmap(St), Chkf, al_nth(18, St), Rfid, xaire_st_asize(St), Rclo]}
+                            end
+                        end
                     end
             end
     end.
@@ -9825,30 +9921,38 @@ xaire_exec_term(Term, St) ->
                                 true -> {values, nil, [done | xaire_reify_mem_list(Rvals, Mem, Dgen, nil)]};
                                 false ->
                                     Fr = al_car(Cstk),
-                                    Rfn = al_nth(0, Fr),
-                                    Rblk = al_nth(1, Fr),
-                                    Rpc = al_nth(2, Fr),
-                                    Renv = al_nth(3, Fr),
-                                    Rdsts = al_nth(4, Fr),
-                                    Rfid = al_nth(5, Fr),
-                                    Rclo = al_nth(6, Fr),
-                                    Nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(St), Rfid),
-                                    Ad = xaire_drop_arenas_for_frame(xaire_st_astk(St), Dgen, xaire_st_cfid(St)),
-                                    Nastk = al_car(Ad),
-                                    Ndgen = al_cdr(Ad),
-                                    Rins = al_at(al_nth(3, Rblk), al_wrap((Rpc - 1))),
-                                    Rfacts = al_nth(4, Rins),
-                                    {values, Ok2, Nenv} = case (Rdsts =:= nil orelse Rdsts =:= []) of
-                                        true -> {values, true, Renv};
-                                        false ->
-                                            xaire_bind_dsts_loop(Rdsts, case al_truthy(al_nth(7, Fr)) of
-    true -> xaire_fit_mv_vals(Rvals, xaire_list_len(Rdsts), nil);
-    false -> Rvals
-end, xaire_save_call_result_count(Rdsts, Rvals, Renv), Rfacts, Chkf, Ndgen, Mem, al_nth(1, Rfn))
-                                    end,
-                                    case (Ok2 =:= nil orelse Ok2 =:= []) of
-                                        true -> {values, nil, Nenv};
-                                        false -> {values, true, [Rfn, Rblk, Rpc, Nenv, al_cdr(Cstk), Nkstk, Nastk, al_nth(7, St), Ndgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), Rfid, al_nth(20, St), Rclo]}
+                                    Rgs = al_nth(8, Fr),
+                                    {values, Okrg, Rvals1} = xaire_apply_frame_rgs(Rgs, Rvals, Dgen, Mem),
+                                    case (Okrg =:= nil orelse Okrg =:= []) of
+                                        true -> {values, nil, Rvals1};
+                                        false -> case (al_car(Fr) =:= 'root-rg') of
+                                            true -> {values, nil, [done | xaire_reify_mem_list(Rvals1, Mem, Dgen, nil)]};
+                                            false -> Rfn = al_nth(0, Fr),
+                                            Rblk = al_nth(1, Fr),
+                                            Rpc = al_nth(2, Fr),
+                                            Renv = al_nth(3, Fr),
+                                            Rdsts = al_nth(4, Fr),
+                                            Rfid = al_nth(5, Fr),
+                                            Rclo = al_nth(6, Fr),
+                                            Nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(St), Rfid),
+                                            Ad = xaire_drop_arenas_for_frame(xaire_st_astk(St), Dgen, xaire_st_cfid(St)),
+                                            Nastk = al_car(Ad),
+                                            Ndgen = al_cdr(Ad),
+                                            Rins = al_at(al_nth(3, Rblk), al_wrap((Rpc - 1))),
+                                            Rfacts = al_nth(4, Rins),
+                                            {values, Ok2, Nenv} = case (Rdsts =:= nil orelse Rdsts =:= []) of
+                                                true -> {values, true, Renv};
+                                                false ->
+                                                    xaire_bind_dsts_loop(Rdsts, case al_truthy(al_nth(7, Fr)) of
+    true -> xaire_fit_mv_vals(Rvals1, xaire_list_len(Rdsts), nil);
+    false -> Rvals1
+end, xaire_save_call_result_count(Rdsts, Rvals1, Renv), Rfacts, Chkf, Ndgen, Mem, al_nth(1, Rfn))
+                                            end,
+                                            case (Ok2 =:= nil orelse Ok2 =:= []) of
+                                                true -> {values, nil, Nenv};
+                                                false -> {values, true, [Rfn, Rblk, Rpc, Nenv, al_cdr(Cstk), Nkstk, Nastk, al_nth(7, St), Ndgen, al_nth(9, St), Mem, al_nth(11, St), al_nth(12, St), (al_nth(13, St) - 1), (al_nth(14, St) + 1), Mdata, Fmap, Chkf, al_nth(18, St), Rfid, al_nth(20, St), Rclo]}
+                                            end
+                                        end
                                     end
                             end
                     end;
@@ -9858,13 +9962,14 @@ end, xaire_save_call_result_count(Rdsts, Rvals, Renv), Rfacts, Chkf, Ndgen, Mem,
                             false ->
                                 Cname = al_nth(1, al_nth(0, Args)),
                                 Callee = maps:get(Cname, Fmap, nil),
+                                Rg = xaire_term_retguard(al_nth(3, Term)),
                                 case (Callee =:= nil orelse Callee =:= []) of
                                     true -> {values, nil, [trap, "user", ("tailcall unknown fn: " ++ Cname)]};
                                     false ->
                                         {values, Ok_3, Vals_1} = xaire_eval_ops_loop(al_cdr(Args), Env, Mdata, Vt, nil),
                                         case (Ok_3 =:= nil orelse Ok_3 =:= []) of
                                             true -> {values, nil, Vals_1};
-                                            false -> xaire_exec_call(Callee, Vals_1, nil, true, St)
+                                            false -> xaire_exec_call(Callee, Vals_1, nil, true, xaire_push_tail_rg(Rg, St))
                                         end
                                 end
                         end;
@@ -9872,10 +9977,11 @@ end, xaire_save_call_result_count(Rdsts, Rvals, Renv), Rfacts, Chkf, Ndgen, Mem,
                             true -> case (xaire_list_len(Args) < 1) of
                                 true -> {values, nil, [trap, "arity", "tailcall.clo expects closure"]};
                                 false ->
+                                    Rg_1 = xaire_term_retguard(al_nth(3, Term)),
                                     {values, Ok_4, Vals_2} = xaire_eval_ops_loop(Args, Env, Mdata, Vt, nil),
                                     case (Ok_4 =:= nil orelse Ok_4 =:= []) of
                                         true -> {values, nil, Vals_2};
-                                        false -> xaire_exec_clo_call(al_car(Vals_2), al_cdr(Vals_2), nil, true, St)
+                                        false -> xaire_exec_clo_call(al_car(Vals_2), al_cdr(Vals_2), nil, true, xaire_push_tail_rg(Rg_1, St))
                                     end
                             end;
                             false -> case (Op =:= "tailcall.rt") of
@@ -9885,20 +9991,22 @@ end, xaire_save_call_result_count(Rdsts, Rvals, Renv), Rfacts, Chkf, Ndgen, Mem,
                                         Cfid = xaire_st_cfid(St),
                                         Kstk = xaire_st_kstk(St),
                                         Astk = xaire_st_astk(St),
+                                        Rg_2 = xaire_term_retguard(al_nth(3, Term)),
                                         case (((is_list(Kstk) andalso Kstk =/= []) andalso (al_nth(0, al_car(Kstk)) == Cfid)) orelse ((is_list(Astk) andalso Astk =/= []) andalso (al_cdr(al_car(Astk)) == Cfid))) of
                                             true -> {values, nil, [trap, "user", "tailcall.rt illegal inside active catch or arena region"]};
                                             false ->
                                                 Rname = al_nth(1, al_nth(0, Args)),
                                                 Cfn = maps:get(al_nth(1, al_nth(0, Args)), Fmap, nil),
+                                                St1 = xaire_push_tail_rg(Rg_2, St),
                                                 {values, Ok_5, Vals_3} = xaire_eval_ops_loop(al_cdr(Args), Env, Mdata, Vt, nil),
                                                 case (Ok_5 =:= nil orelse Ok_5 =:= []) of
                                                     true -> {values, nil, Vals_3};
                                                     false -> case (not (Cfn =:= nil orelse Cfn =:= [])) of
-                                                        true -> xaire_exec_call(Cfn, Vals_3, nil, true, St);
+                                                        true -> xaire_exec_call(Cfn, Vals_3, nil, true, St1);
                                                         false -> case (Rname =:= "rt_b_funcall") of
                                                             true -> case (xaire_list_len(Vals_3) < 1) of
                                                                 true -> {values, nil, [trap, "arity", "rt_b_funcall expects closure"]};
-                                                                false -> xaire_exec_clo_call(al_car(Vals_3), al_cdr(Vals_3), nil, true, St)
+                                                                false -> xaire_exec_clo_call(al_car(Vals_3), al_cdr(Vals_3), nil, true, St1)
                                                             end;
                                                             false -> case (Rname =:= "rt_b_apply") of
                                                                 true -> case (xaire_list_len(Vals_3) < 2) of
@@ -9907,13 +10015,13 @@ end, xaire_save_call_result_count(Rdsts, Rvals, Renv), Rfacts, Chkf, Ndgen, Mem,
                                                                         {values, Oka, Fargs} = xaire_flatten_apply_args(al_cdr(Vals_3), Dgen, Mem, nil),
                                                                         case (Oka =:= nil orelse Oka =:= []) of
                                                                             true -> {values, nil, Fargs};
-                                                                            false -> xaire_exec_clo_call(al_car(Vals_3), Fargs, nil, true, St)
+                                                                            false -> xaire_exec_clo_call(al_car(Vals_3), Fargs, nil, true, St1)
                                                                         end
                                                                 end;
-                                                                false -> {values, Okr, Rvals_1} = xaire_call_rt(Rname, Vals_3, St),
+                                                                false -> {values, Okr, Rvals_1} = xaire_call_rt(Rname, Vals_3, St1),
                                                                 case (Okr =:= nil orelse Okr =:= []) of
                                                                     true -> {values, nil, Rvals_1};
-                                                                    false -> xaire_return_rvals(Rvals_1, nil, true, St)
+                                                                    false -> xaire_return_rvals(Rvals_1, nil, true, St1)
                                                                 end
                                                             end
                                                         end
@@ -10050,7 +10158,7 @@ xaire_unwind_cstk_to(Cstk, TargetFid) ->
         true -> nil;
         false ->
             Fr = al_car(Cstk),
-            case (al_nth(5, Fr) < TargetFid) of
+            case ((al_car(Fr) =:= 'root-rg') orelse (al_nth(5, Fr) < TargetFid)) of
                 true -> Cstk;
                 false -> xaire_unwind_cstk_to(al_cdr(Cstk), TargetFid)
             end
@@ -10218,7 +10326,14 @@ xaire_eval_module(Mod, FnNameOpt, CliArgs, Fuel, CheckFacts) ->
                     {values, Ok2, Env2} = xaire_bind_params_loop(al_nth(2, Eblk), Cargs, Env1, CheckFacts, #{}, Mem, (Fname ++ ":entry")),
                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                         true -> Env2;
-                        false -> xaire_step_loop([EntryFn, Eblk, 0, Env2, nil, nil, nil, 1, #{}, #{}, Mem, xaire_hp_init(), Tc, Fuel, 0, Mdata, Fmap, CheckFacts, 1, 0, #{}, nil])
+                        false ->
+                            Res = xaire_step_loop([EntryFn, Eblk, 0, Env2, nil, nil, nil, 1, #{}, #{}, Mem, xaire_hp_init(), Tc, Fuel, 0, Mdata, Fmap, CheckFacts, 1, 0, #{}, nil]),
+                            Erets = al_nth(3, EntryFn),
+                            En = xaire_list_len(Erets),
+                            case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= done) andalso (not al_truthy(xaire_var_results_p(al_nth(7, EntryFn)))) andalso (En >= 1) andalso (xaire_list_len(al_cdr(Res)) < En)) of
+                                true -> [done | xaire_fit_mv_vals(al_cdr(Res), En, nil)];
+                                false -> Res
+                            end
                     end
             end
     end.

@@ -25490,16 +25490,15 @@
 ;; leaf of the (transitively inlined) body yields exactly one value. Forms that
 ;; may return several values (funcall, apply, nonlocal returns, ...) and
 ;; unknown shapes fail closed.
-;; Forms (`funcall`, `apply`, `catch-return`, `return-val`, `with-arena`, `->>`, `bind`) treated as
-;; opaque/multi-value in single-return inference.
+;; Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 (def xa-o2-single-ret-opaque-p (hn)
-  (or (equal hn "funcall") (equal hn "apply") (equal hn "catch-return")
-      (equal hn "return-val") (equal hn "with-arena") (equal hn "->>")
-      (equal hn "bind")))
+  (let ((bn (xa-bi-name hn)))
+    (or (equal bn "funcall") (equal bn "apply") (equal bn "catch-return")
+        (equal bn "return-val"))))
 
-;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-;; body inspection with cycle guard.
-(def xa-o2-single-ret-call (hn args stk seen tables)
+;; Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
+;; declared arity or transitive body inspection with cycle guard.
+(def xa-o2-single-ret-call-target (hn check-arity argc stk seen tables)
   (let ((frec (xa-sb-get-val hn (car tables)))
         (declared (xa-sb-get-val hn (nth 2 tables))))
     (cond
@@ -25510,12 +25509,17 @@
       ((not (null declared))
        (if (equal declared 1) (xa-o2-single-ret-loop stk seen tables) nil))
       ((not (null (xa-sb-has-p hn seen))) (xa-o2-single-ret-loop stk seen tables))
-      ((and (equal (xa-list-len args) (nth 1 frec)) (pairp (nth 3 frec)))
+      ((and (or (null check-arity) (equal argc (nth 1 frec))) (pairp (nth 3 frec)))
        (xa-o2-single-ret-loop
          (cons (list (xa-o2-mv-last-expr (nth 3 frec)) hn 0 (xa-sym-set-add-list (nth 2 frec) nil)) stk)
          (xa-avl-put hn t seen)
          tables))
       (t nil))))
+
+;; Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
+;; body inspection with cycle guard.
+(def xa-o2-single-ret-call (hn args stk seen tables)
+  (xa-o2-single-ret-call-target hn t (xa-list-len args) stk seen tables))
 
 ;; Check every operand that short-circuit evaluation may return.
 (def xa-o2-single-ret-push (args curfn shad stk)
@@ -25538,6 +25542,7 @@
         ((null (symbolp (car expr))) nil)
         (t
          (let* ((hn (str (car expr)))
+                (bn (xa-bi-name hn))
                 (args (cdr expr)))
            (cond
              ((not (null (xa-sb-has-p hn shad))) nil)
@@ -25545,6 +25550,27 @@
               (xa-o2-single-ret-loop rem seen tables))
              ((equal hn "values")
               (if (equal (xa-list-len args) 1) (xa-o2-single-ret-loop rem seen tables) nil))
+             ((equal hn "__xa_uniq")
+              (if (pairp (cdr args))
+                (xa-o2-single-ret-loop (cons (list (nth 1 args) curfn 0 shad) rem) seen tables)
+                nil))
+             ((and (or (equal bn "funcall") (equal bn "apply"))
+                   (null (xa-sb-has-p hn (car tables))))
+              (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
+                (let* ((tnm (str (car args)))
+                       (ta (xa-bi-alias-p tnm))
+                       (tb (if ta (xa-bi-name tnm) tnm)))
+                  (cond
+                    ((or (equal tb "funcall") (equal tb "apply")) nil)
+                    ((and (not ta) (not (null (xa-sb-has-p tb shad)))) nil)
+                    (ta (if (not (null (xa-builtin-info tb))) (xa-o2-single-ret-loop rem seen tables) nil))
+                    ((xa-sb-has-p tb (car tables))
+                     (xa-o2-single-ret-call-target tb nil 0 rem seen tables))
+                    ((and (not (xa-sb-has-p (string-downcase tb) (nth 1 tables)))
+                          (not (null (xa-builtin-info tb))))
+                     (xa-o2-single-ret-loop rem seen tables))
+                    (t nil)))
+                nil))
              ((and (xa-o2-single-ret-opaque-p hn)
                    (null (xa-sb-has-p hn (car tables))))
               nil)
@@ -25558,7 +25584,7 @@
                   (xa-o2-single-ret-loop s2 seen tables))))
              ((or (equal hn "and") (equal hn "or"))
               (xa-o2-single-ret-loop (xa-o2-single-ret-push args curfn shad rem) seen tables))
-             ((equal hn "progn")
+             ((or (equal hn "progn") (equal hn "with-arena"))
               (if (null (pairp args))
                 (xa-o2-single-ret-loop rem seen tables)
                 (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr args) curfn 0 shad) rem) seen tables)))
@@ -25567,7 +25593,7 @@
                 nil
                 (let ((nshad (xa-sym-set-add-list (xa-o2-let-bnd-names (car args) nil) shad)))
                   (xa-o2-single-ret-loop (cons (list (xa-o2-mv-last-expr (cdr args)) curfn 0 nshad) rem) seen tables))))
-             ((equal hn "mv-let")
+             ((or (equal hn "mv-let") (equal hn "bind"))
               (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
                 nil
                 (let ((nshad (xa-sym-set-add-list (car args) shad)))
@@ -25580,6 +25606,27 @@
                 nil
                 (let ((res (xa-o2-mv-push-case (cdr args) nil curfn 0 shad rem)))
                   (if (null res) nil (xa-o2-single-ret-loop (cdr res) seen tables)))))
+             ((equal hn "->>")
+              (cond
+                ((null (pairp args)) nil)
+                ((null (cdr args))
+                 (xa-o2-single-ret-loop (cons (list (car args) curfn 0 shad) rem) seen tables))
+                (t
+                 (let ((ls (xa-o2-mv-last-expr (cdr args))))
+                   (cond
+                     ((symbolp ls)
+                      (let ((lhn (str ls)))
+                        (if (or (not (null (xa-sb-has-p lhn shad)))
+                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
+                          nil
+                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
+                     ((and (pairp ls) (symbolp (car ls)))
+                      (let ((lhn (str (car ls))))
+                        (if (or (not (null (xa-sb-has-p lhn shad)))
+                                (and (xa-o2-single-ret-opaque-p lhn) (null (xa-sb-has-p lhn (car tables)))))
+                          nil
+                          (xa-o2-single-ret-call-target lhn nil 0 rem seen tables))))
+                     (t nil))))))
              (t (xa-o2-single-ret-call hn args rem seen tables)))))))))
 
 ;; Proves a direct call can replace its primary value with a scalar temporary without losing secondary values.

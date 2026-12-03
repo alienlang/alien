@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 556 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 557 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9748,11 +9748,68 @@ function xaBeA64EmitMvFwdEpilogue(fr, st) {
   return xaBeA64Emit([sym("ret")], __th_9);
 }
 
+/** Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its AArch64 `rt_tail_guard` descriptor code (0..21), or nil. */
+function xaBeA64RetguardCode(attrs) {
+  const a = xaAirVGetAttr(attrs, "ret-guard");
+  if ((a === null)) {
+    return null;
+  } else {
+    const k = tail(a);
+    if (al_equal(k, "any")) {
+      return 0n;
+    } else if (al_equal(k, "fix")) {
+      return 1n;
+    } else if (al_equal(k, "f64")) {
+      return 2n;
+    } else if ((al_equal(k, "string") || al_equal(k, "str"))) {
+      return 3n;
+    } else if ((al_equal(k, "symbol") || al_equal(k, "sym"))) {
+      return 4n;
+    } else if (al_equal(k, "pair")) {
+      return 5n;
+    } else if (al_equal(k, "list")) {
+      return 6n;
+    } else if (al_equal(k, "vec")) {
+      return 7n;
+    } else if (al_equal(k, "map")) {
+      return 8n;
+    } else if ((al_equal(k, "closure") || al_equal(k, "clo") || al_equal(k, "fn"))) {
+      return 9n;
+    } else if (al_equal(k, "slice")) {
+      return 10n;
+    } else if (al_equal(k, "pid")) {
+      return 11n;
+    } else if (al_equal(k, "i64-vec")) {
+      return 12n;
+    } else if (al_equal(k, "f64-vec")) {
+      return 13n;
+    } else if (al_equal(k, "f32-vec")) {
+      return 14n;
+    } else if (al_equal(k, "i32-vec")) {
+      return 15n;
+    } else if (al_equal(k, "u8-vec")) {
+      return 16n;
+    } else if (al_equal(k, "number")) {
+      return 17n;
+    } else if (al_equal(k, "bigint")) {
+      return 18n;
+    } else if (al_equal(k, "future")) {
+      return 19n;
+    } else if (al_equal(k, "raw-f64-struct")) {
+      return 20n;
+    } else if (al_equal(k, "raw-i64-struct")) {
+      return 21n;
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
- * Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` for matching closures,
- * falling back to GC-staged `rt_call_clo` + MV-forwarding epilogue for variadic or mismatched calls.
+ * Lower `tailcall.clo`: inline tag-4/arity check + true tail `br x16` (or `rt_tail_guard`) for matching closures,
+ * falling back to GC-staged `rt_call_clo` + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
  */
-function xaBeA64EmitTailcallClo(args, airFn, ctx, st) {
+function xaBeA64EmitTailcallClo(args, attrs, airFn, ctx, st) {
   const opClo = head(args);
   const cargs = tail(args);
   const argc = xaListLen(cargs);
@@ -9761,6 +9818,7 @@ function xaBeA64EmitTailcallClo(args, airFn, ctx, st) {
   const vmap = al_at(ctx, 3n);
   const dataMap = al_at(ctx, 1n);
   const valtbl = xaAirFnValtbl(airFn);
+  const tg = xaBeA64RetguardCode(attrs);
   const lslowR = xaBeA64NewLbl(".Ltcslw_", st);
   const lslow = head(lslowR);
   const st1 = (() => {
@@ -9777,13 +9835,21 @@ function xaBeA64EmitTailcallClo(args, airFn, ctx, st) {
   const cloPair = (al_eq(xaAirVOpTag(opClo), sym("var")) ? [cons("x9", locMap.get(vmap.get(xaAirVOpArg1(opClo))))] : null);
   const st2 = xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
   const st3 = (al_eq(xaAirVOpTag(opClo), sym("var")) ? st2 : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, st2));
-  const st4 = (() => {
+  const st4a = (() => {
   const __th_1 = st3;
   const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
-  const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
-  const __th_4 = xaBeA64Emit([sym("ldur-x"), 16n, 9n, 4n], __th_3);
-  return xaBeA64Emit([sym("br"), 16n], __th_4);
+  return xaBeA64EmitEpilogue(fr, __th_2);
 })();
+  const st4 = ((tg === null) ? (() => {
+  const __th_1 = st4a;
+  const __th_2 = xaBeA64Emit([sym("ldur-x"), 16n, 9n, 4n], __th_1);
+  return xaBeA64Emit([sym("br"), 16n], __th_2);
+})() : (() => {
+  const __th_1 = st4a;
+  const __th_2 = xaBeA64Emit([sym("ldur-x"), 10n, 9n, 4n], __th_1);
+  const __th_3 = xaBeA64Emit([sym("movz"), 11n, tg, 0n], __th_2);
+  return xaBeA64Emit([sym("b"), "rt_tail_guard"], __th_3);
+})());
   const st5 = (() => {
   const __th_1 = st4;
   const __th_2 = xaBeA64Emit([sym("lbl"), lslow], __th_1);
@@ -9795,7 +9861,16 @@ function xaBeA64EmitTailcallClo(args, airFn, ctx, st) {
   const __th_8 = xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_7);
   return xaBeA64ScrubStageSlots(argc, fr, __th_8);
 })();
-  return xaBeA64EmitMvFwdEpilogue(fr, st5);
+  if ((tg === null)) {
+    return xaBeA64EmitMvFwdEpilogue(fr, st5);
+  } else {
+    const __th_1 = st5;
+    const __th_2 = xaBeA64Emit([sym("movz"), 11n, tg, 0n], __th_1);
+    const __th_3 = xaBeA64Emit([sym("bl"), "rt_tail_guard_chk"], __th_2);
+    const __th_4 = xaBeA64EmitProfExit(fr, __th_3);
+    const __th_5 = xaBeA64EmitEpilogue(fr, __th_4);
+    return xaBeA64Emit([sym("ret")], __th_5);
+  }
 }
 
 /** Lower a sparse `switch` terminator as a linear chain of `cmp` + `b.eq` arm checks. */
@@ -10687,33 +10762,64 @@ function xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st) {
     } else if ((al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) {
       const cname = xaAirVCalleeName(args);
       const flbl = xaBeA64FnLbl(cname, fnLblMap);
-      const __th_1 = st;
-      const __th_2 = xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-      const __th_3 = xaBeA64EmitProfExit(fr, __th_2);
-      const __th_4 = xaBeA64EmitEpilogue(fr, __th_3);
-      return xaBeA64Emit([sym("b"), flbl], __th_4);
+      const tg = xaBeA64RetguardCode(xaAirTermAttrs(term));
+      const st1 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitProfExit(fr, __th_2);
+  return xaBeA64EmitEpilogue(fr, __th_3);
+})();
+      if ((tg === null)) {
+        return xaBeA64Emit([sym("b"), flbl], st1);
+      } else {
+        const __th_1 = st1;
+        const __th_2 = xaBeA64Emit([sym("adr-lbl"), 10n, flbl], __th_1);
+        const __th_3 = xaBeA64Emit([sym("movz"), 11n, tg, 0n], __th_2);
+        return xaBeA64Emit([sym("b"), "rt_tail_guard"], __th_3);
+      }
     } else if (al_equal(opstr, "tailcall.clo")) {
-      return xaBeA64EmitTailcallClo(args, airFn, ctx, st);
+      return xaBeA64EmitTailcallClo(args, xaAirTermAttrs(term), airFn, ctx, st);
     } else if (al_equal(opstr, "tailcall.rt")) {
       const rtName = xaAirVCalleeName(args);
       const cargs = tail(args);
       const varP = xaBeA64RtVariadicP(rtName);
+      const tg = xaBeA64RetguardCode(xaAirTermAttrs(term));
       if (al_truthy(varP)) {
         const argc = xaListLen(cargs);
-        const __th_1 = st;
-        const __th_2 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
-        const __th_3 = xaBeA64EmitImm64(0n, argc, __th_2);
-        const __th_4 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_3);
-        const __th_5 = xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], __th_4);
-        const __th_6 = xaBeA64Emit([sym("bl"), rtName], __th_5);
-        const __th_7 = xaBeA64ScrubStageSlots(argc, fr, __th_6);
-        return xaBeA64EmitMvFwdEpilogue(fr, __th_7);
+        const st1 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitImm64(0n, argc, __th_2);
+  const __th_4 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_3);
+  const __th_5 = xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], __th_4);
+  const __th_6 = xaBeA64Emit([sym("bl"), rtName], __th_5);
+  return xaBeA64ScrubStageSlots(argc, fr, __th_6);
+})();
+        if ((tg === null)) {
+          return xaBeA64EmitMvFwdEpilogue(fr, st1);
+        } else {
+          const __th_1 = st1;
+          const __th_2 = xaBeA64Emit([sym("movz"), 11n, tg, 0n], __th_1);
+          const __th_3 = xaBeA64Emit([sym("bl"), "rt_tail_guard_chk"], __th_2);
+          const __th_4 = xaBeA64EmitProfExit(fr, __th_3);
+          const __th_5 = xaBeA64EmitEpilogue(fr, __th_4);
+          return xaBeA64Emit([sym("ret")], __th_5);
+        }
       } else {
-        const __th_1 = st;
-        const __th_2 = xaBeA64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-        const __th_3 = xaBeA64EmitProfExit(fr, __th_2);
-        const __th_4 = xaBeA64EmitEpilogue(fr, __th_3);
-        return xaBeA64Emit([sym("b"), rtName], __th_4);
+        const st1 = (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeA64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
+  const __th_3 = xaBeA64EmitProfExit(fr, __th_2);
+  return xaBeA64EmitEpilogue(fr, __th_3);
+})();
+        if ((tg === null)) {
+          return xaBeA64Emit([sym("b"), rtName], st1);
+        } else {
+          const __th_1 = st1;
+          const __th_2 = xaBeA64Emit([sym("adr-lbl"), 10n, rtName], __th_1);
+          const __th_3 = xaBeA64Emit([sym("movz"), 11n, tg, 0n], __th_2);
+          return xaBeA64Emit([sym("b"), "rt_tail_guard"], __th_3);
+        }
       }
     } else if (al_equal(opstr, "h.catch-ret")) {
       const m = xaListLen(args);
@@ -12354,7 +12460,7 @@ function xaBeA64TrampStartIr() {
  * `rt_call_clo_vec` (fixed tail-jump + variadic counted frame), and `rt_clone_thread` (Linux clone syscall 220).
  */
 function xaBeA64TrampCoreIr() {
-  return [[sym("lbl"), "rt_gc_entry"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-i"), 31n, 31n, 48n], [sym("movz"), 16n, 4n, 0n], [sym("stur-x"), 16n, 29n, -8n], [sym("stur-x"), 19n, 29n, -16n], [sym("stur-x"), 20n, 29n, -24n], [sym("stur-x"), 21n, 29n, -32n], [sym("stur-x"), 22n, 29n, -40n], [sym("bl"), "rt_gc_run"], [sym("ldur-x"), 19n, 29n, -16n], [sym("ldur-x"), 20n, 29n, -24n], [sym("ldur-x"), 21n, 29n, -32n], [sym("ldur-x"), 22n, 29n, -40n], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), "rt_call_clo"], [sym("and-bm"), 16n, 0n, 0n, 2n], [sym("cmp-i"), 16n, 4n], [sym("bcond"), "ne", "rt_err_notfn"], [sym("ldur-x"), 10n, 0n, 4n], [sym("ldur-x"), 11n, 0n, 12n], [sym("cmn-i"), 11n, 1n], [sym("bcond"), "ne", ".La_cclo_fixed"], [sym("mov-rr"), 9n, 0n], [sym("mov-rr"), 0n, 1n], [sym("mov-rr"), 1n, 2n], [sym("br"), 10n], [sym("lbl"), ".La_cclo_fixed"], [sym("cmp-r"), 1n, 11n], [sym("bcond"), "ne", "rt_err_arity_clo"], [sym("mov-rr"), 9n, 0n], [sym("cmp-i"), 1n, 8n], [sym("bcond"), "le", ".La_cclo_regs"], [sym("sub-i"), 12n, 1n, 8n], [sym("cmp-i"), 12n, 1024n], [sym("bcond"), "hi", "rt_err_arity"], [sym("str-x"), 12n, 28n, 200n], [sym("add-i"), 13n, 28n, 512n], [sym("add-i"), 14n, 2n, 64n], [sym("movz"), 15n, 0n, 0n], [sym("lbl"), ".La_cclo_xloop"], [sym("cmp-r"), 15n, 12n], [sym("bcond"), "cs", ".La_cclo_regs"], [sym("add-r-lsl"), 16n, 14n, 15n, 3n], [sym("ldr-x"), 17n, 16n, 0n], [sym("add-r-lsl"), 16n, 13n, 15n, 3n], [sym("str-x"), 17n, 16n, 0n], [sym("add-i"), 15n, 15n, 1n], [sym("b"), ".La_cclo_xloop"], [sym("lbl"), ".La_cclo_regs"], [sym("mov-rr"), 12n, 2n], [sym("mov-rr"), 13n, 1n], [sym("cmp-i"), 13n, 1n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 0n, 12n, 0n], [sym("cmp-i"), 13n, 2n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 1n, 12n, 8n], [sym("cmp-i"), 13n, 3n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 2n, 12n, 16n], [sym("cmp-i"), 13n, 4n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 3n, 12n, 24n], [sym("cmp-i"), 13n, 5n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 4n, 12n, 32n], [sym("cmp-i"), 13n, 6n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 5n, 12n, 40n], [sym("cmp-i"), 13n, 7n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 6n, 12n, 48n], [sym("cmp-i"), 13n, 8n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 7n, 12n, 56n], [sym("lbl"), ".La_cclo_go"], [sym("br"), 10n], [sym("lbl"), "rt_call_clo_vec"], [sym("and-bm"), 16n, 0n, 0n, 2n], [sym("cmp-i"), 16n, 4n], [sym("bcond"), "ne", "rt_err_notfn"], [sym("and-bm"), 16n, 1n, 0n, 2n], [sym("cmp-i"), 16n, 5n], [sym("bcond"), "ne", "rt_err_not_vec"], [sym("ldur-x"), 16n, 1n, -5n], [sym("and-bm"), 16n, 16n, 61n, 4n], [sym("cmp-i"), 16n, 104n], [sym("bcond"), "ne", "rt_err_not_vec"], [sym("ldur-x"), 10n, 0n, 4n], [sym("ldur-x"), 11n, 0n, 12n], [sym("ldur-x"), 12n, 1n, 3n], [sym("add-i"), 13n, 1n, 11n], [sym("cmp-i"), 12n, 1032n], [sym("bcond"), "hi", "rt_err_arity"], [sym("cmn-i"), 11n, 1n], [sym("bcond"), "eq", ".La_ccv_var"], [sym("cmp-r"), 12n, 11n], [sym("bcond"), "ne", ".La_ccv_arerr"], [sym("mov-rr"), 9n, 0n], [sym("cmp-i"), 12n, 8n], [sym("bcond"), "le", ".La_ccv_regs"], [sym("sub-i"), 14n, 12n, 8n], [sym("str-x"), 14n, 28n, 200n], [sym("add-i"), 15n, 28n, 512n], [sym("add-i"), 16n, 13n, 64n], [sym("movz"), 17n, 0n, 0n], [sym("lbl"), ".La_ccv_xlp"], [sym("cmp-r"), 17n, 14n], [sym("bcond"), "cs", ".La_ccv_regs"], [sym("add-r-lsl"), 0n, 16n, 17n, 3n], [sym("ldr-x"), 1n, 0n, 0n], [sym("add-r-lsl"), 0n, 15n, 17n, 3n], [sym("str-x"), 1n, 0n, 0n], [sym("add-i"), 17n, 17n, 1n], [sym("b"), ".La_ccv_xlp"], [sym("lbl"), ".La_ccv_regs"], [sym("cmp-i"), 12n, 1n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 0n, 13n, 0n], [sym("cmp-i"), 12n, 2n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 1n, 13n, 8n], [sym("cmp-i"), 12n, 3n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 2n, 13n, 16n], [sym("cmp-i"), 12n, 4n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 3n, 13n, 24n], [sym("cmp-i"), 12n, 5n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 4n, 13n, 32n], [sym("cmp-i"), 12n, 6n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 5n, 13n, 40n], [sym("cmp-i"), 12n, 7n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 6n, 13n, 48n], [sym("cmp-i"), 12n, 8n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 7n, 13n, 56n], [sym("lbl"), ".La_ccv_go"], [sym("br"), 10n], [sym("lbl"), ".La_ccv_arerr"], [sym("mov-rr"), 1n, 12n], [sym("b"), "rt_err_arity_clo"], [sym("lbl"), ".La_ccv_var"], [sym("orr-bm"), 14n, 12n, 0n, 0n], [sym("add-i"), 15n, 14n, 1n], [sym("movz"), 16n, 3n, 0n], [sym("lslv"), 15n, 15n, 16n], [sym("ldr-x"), 16n, 28n, 504n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "eq", ".La_ccv_stk_ok"], [sym("add-i"), 16n, 16n, 16n], [sym("add-r"), 16n, 16n, 15n], [sym("cmp-sp"), 31n, 16n], [sym("bcond"), "ls", "rt_sb_stack_err"], [sym("lbl"), ".La_ccv_stk_ok"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-ext"), 31n, 31n, 15n], [sym("stur-x"), 14n, 29n, -8n], [sym("movz"), 16n, 7n, 0n], [sym("stur-x"), 16n, 29n, -16n], [sym("movz"), 15n, 0n, 0n], [sym("lbl"), ".La_ccv_vlp"], [sym("cmp-r"), 15n, 12n], [sym("bcond"), "cs", ".La_ccv_vcall"], [sym("add-r-lsl"), 16n, 13n, 15n, 3n], [sym("ldr-x"), 17n, 16n, 0n], [sym("movz"), 16n, 3n, 0n], [sym("lslv"), 16n, 15n, 16n], [sym("add-ext"), 16n, 31n, 16n], [sym("str-x"), 17n, 16n, 0n], [sym("add-i"), 15n, 15n, 1n], [sym("b"), ".La_ccv_vlp"], [sym("lbl"), ".La_ccv_vcall"], [sym("mov-rr"), 9n, 0n], [sym("mov-rr"), 0n, 12n], [sym("mov-rr"), 1n, 31n], [sym("blr"), 10n], [sym("ldr-x"), 16n, 28n, 224n], [sym("cmp-r"), 16n, 29n], [sym("bcond"), "ne", ".La_ccv_nomv"], [sym("ldr-x"), 16n, 29n, 0n], [sym("str-x"), 16n, 28n, 224n], [sym("lbl"), ".La_ccv_nomv"], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), "rt_clone_thread"], [sym("and-bm"), 2n, 2n, 60n, 59n], [sym("sub-i"), 9n, 2n, 32n], [sym("str-x"), 0n, 9n, 0n], [sym("str-x"), 1n, 9n, 8n], [sym("str-x"), 3n, 9n, 16n], [sym("str-x"), 31n, 9n, 24n], [sym("movz"), 0n, 3840n, 0n], [sym("movk"), 0n, 5n, 1n], [sym("mov-rr"), 1n, 9n], [sym("movz"), 2n, 0n, 0n], [sym("movz"), 3n, 0n, 0n], [sym("movz"), 4n, 0n, 0n], [sym("movz"), 8n, 220n, 0n], [sym("svc"), 0n], [sym("cmp-i"), 0n, 0n], [sym("bcond"), "eq", ".La_clone_child"], [sym("ret")], [sym("lbl"), ".La_clone_child"], [sym("ldr-x"), 9n, 31n, 0n], [sym("ldr-x"), 0n, 31n, 8n], [sym("ldr-x"), 28n, 31n, 16n], [sym("add-i"), 31n, 31n, 32n], [sym("msr-tpidr"), 28n], [sym("str-x"), 28n, 28n, 0n], [sym("movz"), 29n, 0n, 0n], [sym("movz"), 19n, 7n, 0n], [sym("movz"), 20n, 7n, 0n], [sym("movz"), 21n, 7n, 0n], [sym("movz"), 22n, 7n, 0n], [sym("ldr-x"), 27n, 28n, 16n], [sym("ldr-x"), 26n, 28n, 24n], [sym("ldr-x"), 16n, 28n, 504n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "ne", ".La_clone_sg_ok"], [sym("sub-i12"), 16n, 31n, 64n], [sym("str-x"), 16n, 28n, 504n], [sym("lbl"), ".La_clone_sg_ok"], [sym("blr"), 9n], [sym("movz"), 0n, 0n, 0n], [sym("movz"), 8n, 93n, 0n], [sym("svc"), 0n]];
+  return [[sym("lbl"), "rt_gc_entry"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-i"), 31n, 31n, 48n], [sym("movz"), 16n, 4n, 0n], [sym("stur-x"), 16n, 29n, -8n], [sym("stur-x"), 19n, 29n, -16n], [sym("stur-x"), 20n, 29n, -24n], [sym("stur-x"), 21n, 29n, -32n], [sym("stur-x"), 22n, 29n, -40n], [sym("bl"), "rt_gc_run"], [sym("ldur-x"), 19n, 29n, -16n], [sym("ldur-x"), 20n, 29n, -24n], [sym("ldur-x"), 21n, 29n, -32n], [sym("ldur-x"), 22n, 29n, -40n], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), "rt_call_clo"], [sym("and-bm"), 16n, 0n, 0n, 2n], [sym("cmp-i"), 16n, 4n], [sym("bcond"), "ne", "rt_err_notfn"], [sym("ldur-x"), 10n, 0n, 4n], [sym("ldur-x"), 11n, 0n, 12n], [sym("cmn-i"), 11n, 1n], [sym("bcond"), "ne", ".La_cclo_fixed"], [sym("mov-rr"), 9n, 0n], [sym("mov-rr"), 0n, 1n], [sym("mov-rr"), 1n, 2n], [sym("br"), 10n], [sym("lbl"), ".La_cclo_fixed"], [sym("cmp-r"), 1n, 11n], [sym("bcond"), "ne", "rt_err_arity_clo"], [sym("mov-rr"), 9n, 0n], [sym("cmp-i"), 1n, 8n], [sym("bcond"), "le", ".La_cclo_regs"], [sym("sub-i"), 12n, 1n, 8n], [sym("cmp-i"), 12n, 1024n], [sym("bcond"), "hi", "rt_err_arity"], [sym("str-x"), 12n, 28n, 200n], [sym("add-i"), 13n, 28n, 512n], [sym("add-i"), 14n, 2n, 64n], [sym("movz"), 15n, 0n, 0n], [sym("lbl"), ".La_cclo_xloop"], [sym("cmp-r"), 15n, 12n], [sym("bcond"), "cs", ".La_cclo_regs"], [sym("add-r-lsl"), 16n, 14n, 15n, 3n], [sym("ldr-x"), 17n, 16n, 0n], [sym("add-r-lsl"), 16n, 13n, 15n, 3n], [sym("str-x"), 17n, 16n, 0n], [sym("add-i"), 15n, 15n, 1n], [sym("b"), ".La_cclo_xloop"], [sym("lbl"), ".La_cclo_regs"], [sym("mov-rr"), 12n, 2n], [sym("mov-rr"), 13n, 1n], [sym("cmp-i"), 13n, 1n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 0n, 12n, 0n], [sym("cmp-i"), 13n, 2n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 1n, 12n, 8n], [sym("cmp-i"), 13n, 3n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 2n, 12n, 16n], [sym("cmp-i"), 13n, 4n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 3n, 12n, 24n], [sym("cmp-i"), 13n, 5n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 4n, 12n, 32n], [sym("cmp-i"), 13n, 6n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 5n, 12n, 40n], [sym("cmp-i"), 13n, 7n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 6n, 12n, 48n], [sym("cmp-i"), 13n, 8n], [sym("bcond"), "lt", ".La_cclo_go"], [sym("ldr-x"), 7n, 12n, 56n], [sym("lbl"), ".La_cclo_go"], [sym("br"), 10n], [sym("lbl"), "rt_tail_guard"], [sym("adr-lbl"), 12n, "rt_tail_guard_ret"], [sym("cmp-r"), 30n, 12n], [sym("bcond"), "ne", ".La_tg_push_new"], [sym("cbz"), 11n, ".La_tg_go"], [sym("cmp-i"), 11n, 1n], [sym("bcond"), "ne", ".La_tg_upd_b"], [sym("ldur-x"), 14n, 29n, -16n], [sym("movz"), 15n, 65532n, 0n], [sym("movk"), 15n, 63n, 1n], [sym("and-r"), 13n, 14n, 15n], [sym("ubfm"), 13n, 13n, 41n, 40n], [sym("ubfm"), 14n, 14n, 22n, 63n], [sym("ubfm"), 14n, 14n, 42n, 41n], [sym("orr-r"), 14n, 14n, 13n], [sym("movz"), 15n, 64n, 1n], [sym("orr-r"), 14n, 14n, 15n], [sym("stur-x"), 14n, 29n, -16n], [sym("b"), ".La_tg_go"], [sym("lbl"), ".La_tg_upd_b"], [sym("movz"), 13n, 1n, 0n], [sym("lslv"), 13n, 13n, 11n], [sym("ldur-x"), 14n, 29n, -16n], [sym("orr-r"), 14n, 14n, 13n], [sym("stur-x"), 14n, 29n, -16n], [sym("lbl"), ".La_tg_go"], [sym("br"), 10n], [sym("lbl"), ".La_tg_push_new"], [sym("cbz"), 11n, ".La_tg_push"], [sym("cmp-i"), 11n, 1n], [sym("bcond"), "ne", ".La_tg_init_b"], [sym("movz"), 11n, 64n, 1n], [sym("b"), ".La_tg_push"], [sym("lbl"), ".La_tg_init_b"], [sym("movz"), 13n, 1n, 0n], [sym("lslv"), 11n, 13n, 11n], [sym("lbl"), ".La_tg_push"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-i"), 31n, 31n, 16n], [sym("movz"), 16n, 0n, 0n], [sym("stur-x"), 16n, 29n, -8n], [sym("stur-x"), 11n, 29n, -16n], [sym("blr"), 10n], [sym("lbl"), "rt_tail_guard_ret"], [sym("ldur-x"), 14n, 29n, -16n], [sym("movz"), 15n, 65532n, 0n], [sym("movk"), 15n, 63n, 1n], [sym("and-r"), 12n, 14n, 15n], [sym("movz"), 11n, 0n, 0n], [sym("lbl"), ".La_tg_p1_lp"], [sym("cbz"), 12n, ".La_tg_p2"], [sym("tbz"), 12n, 0n, ".La_tg_p1_sk"], [sym("bl"), "rt_tail_guard_chk"], [sym("lbl"), ".La_tg_p1_sk"], [sym("ubfm"), 12n, 12n, 1n, 63n], [sym("add-i"), 11n, 11n, 1n], [sym("b"), ".La_tg_p1_lp"], [sym("lbl"), ".La_tg_p2"], [sym("tbz"), 14n, 22n, ".La_tg_p3"], [sym("movz"), 11n, 1n, 0n], [sym("bl"), "rt_tail_guard_chk"], [sym("lbl"), ".La_tg_p3"], [sym("ubfm"), 12n, 14n, 23n, 63n], [sym("movz"), 11n, 0n, 0n], [sym("lbl"), ".La_tg_p3_lp"], [sym("cbz"), 12n, ".La_tg_done"], [sym("tbz"), 12n, 0n, ".La_tg_p3_sk"], [sym("bl"), "rt_tail_guard_chk"], [sym("lbl"), ".La_tg_p3_sk"], [sym("ubfm"), 12n, 12n, 1n, 63n], [sym("add-i"), 11n, 11n, 1n], [sym("b"), ".La_tg_p3_lp"], [sym("lbl"), ".La_tg_done"], [sym("str-x"), 31n, 28n, 224n], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), "rt_tail_guard_chk"], [sym("str-x"), 31n, 28n, 224n], [sym("cbz"), 11n, ".La_tg_ok"], [sym("cmp-i"), 11n, 1n], [sym("bcond"), "ne", ".La_tg_c6"], [sym("and-bm"), 17n, 0n, 0n, 2n], [sym("cbz"), 17n, ".La_tg_ok"], [sym("b"), "rt_err_i64_val"], [sym("lbl"), ".La_tg_c6"], [sym("cmp-i"), 11n, 6n], [sym("bcond"), "ne", ".La_tg_c17"], [sym("cmp-i"), 0n, 7n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("and-bm"), 17n, 0n, 0n, 2n], [sym("cmp-i"), 17n, 1n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_c17"], [sym("cmp-i"), 11n, 17n], [sym("bcond"), "ne", ".La_tg_c7"], [sym("and-bm"), 17n, 0n, 0n, 2n], [sym("cbz"), 17n, ".La_tg_ok"], [sym("cmp-i"), 17n, 6n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("cmp-i"), 17n, 5n], [sym("bcond"), "ne", "rt_err_type"], [sym("ldur-x"), 17n, 0n, -5n], [sym("and-bm"), 17n, 17n, 61n, 4n], [sym("cmp-i"), 17n, 216n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_c7"], [sym("cmp-i"), 11n, 7n], [sym("bcond"), "ne", ".La_tg_tags"], [sym("and-bm"), 17n, 0n, 0n, 2n], [sym("cmp-i"), 17n, 5n], [sym("bcond"), "ne", "rt_err_type"], [sym("ldur-x"), 17n, 0n, -5n], [sym("and-bm"), 17n, 17n, 61n, 4n], [sym("cmp-i"), 17n, 104n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("cmp-i"), 17n, 120n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("cmp-i"), 17n, 152n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_tags"], [sym("and-bm"), 17n, 0n, 0n, 2n], [sym("cmp-i"), 11n, 3n], [sym("bcond"), "ne", ".La_tg_t4"], [sym("cmp-i"), 17n, 2n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_t4"], [sym("cmp-i"), 11n, 4n], [sym("bcond"), "ne", ".La_tg_t5"], [sym("cmp-i"), 17n, 3n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_t5"], [sym("cmp-i"), 11n, 5n], [sym("bcond"), "ne", ".La_tg_t9"], [sym("cmp-i"), 17n, 1n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_t9"], [sym("cmp-i"), 11n, 9n], [sym("bcond"), "ne", ".La_tg_t18"], [sym("cmp-i"), 17n, 4n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_t18"], [sym("cmp-i"), 11n, 18n], [sym("bcond"), "ne", ".La_tg_sub"], [sym("cmp-i"), 17n, 6n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_sub"], [sym("cmp-i"), 17n, 5n], [sym("bcond"), "ne", "rt_err_type"], [sym("ldur-x"), 17n, 0n, -5n], [sym("and-bm"), 17n, 17n, 61n, 4n], [sym("cmp-i"), 11n, 2n], [sym("bcond"), "ne", ".La_tg_s8"], [sym("cmp-i"), 17n, 216n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s8"], [sym("cmp-i"), 11n, 8n], [sym("bcond"), "ne", ".La_tg_s10"], [sym("cmp-i"), 17n, 168n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s10"], [sym("cmp-i"), 11n, 10n], [sym("bcond"), "ne", ".La_tg_s11"], [sym("cmp-i"), 17n, 200n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s11"], [sym("cmp-i"), 11n, 11n], [sym("bcond"), "ne", ".La_tg_s12"], [sym("cmp-i"), 17n, 72n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s12"], [sym("cmp-i"), 11n, 12n], [sym("bcond"), "ne", ".La_tg_s13"], [sym("cmp-i"), 17n, 136n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s13"], [sym("cmp-i"), 11n, 13n], [sym("bcond"), "ne", ".La_tg_s14"], [sym("cmp-i"), 17n, 56n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s14"], [sym("cmp-i"), 11n, 14n], [sym("bcond"), "ne", ".La_tg_s15"], [sym("cmp-i"), 17n, 88n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s15"], [sym("cmp-i"), 11n, 15n], [sym("bcond"), "ne", ".La_tg_s16"], [sym("cmp-i"), 17n, 184n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s16"], [sym("cmp-i"), 11n, 16n], [sym("bcond"), "ne", ".La_tg_s19"], [sym("cmp-i"), 17n, 248n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s19"], [sym("cmp-i"), 11n, 19n], [sym("bcond"), "ne", ".La_tg_s20"], [sym("cmp-i"), 17n, 176n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s20"], [sym("cmp-i"), 11n, 20n], [sym("bcond"), "ne", ".La_tg_s21"], [sym("cmp-i"), 17n, 120n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_s21"], [sym("cmp-i"), 11n, 21n], [sym("bcond"), "ne", "rt_err_type"], [sym("cmp-i"), 17n, 152n], [sym("bcond"), "eq", ".La_tg_ok"], [sym("b"), "rt_err_type"], [sym("lbl"), ".La_tg_ok"], [sym("ret")], [sym("lbl"), "rt_call_clo_vec"], [sym("and-bm"), 16n, 0n, 0n, 2n], [sym("cmp-i"), 16n, 4n], [sym("bcond"), "ne", "rt_err_notfn"], [sym("and-bm"), 16n, 1n, 0n, 2n], [sym("cmp-i"), 16n, 5n], [sym("bcond"), "ne", "rt_err_not_vec"], [sym("ldur-x"), 16n, 1n, -5n], [sym("and-bm"), 16n, 16n, 61n, 4n], [sym("cmp-i"), 16n, 104n], [sym("bcond"), "ne", "rt_err_not_vec"], [sym("ldur-x"), 10n, 0n, 4n], [sym("ldur-x"), 11n, 0n, 12n], [sym("ldur-x"), 12n, 1n, 3n], [sym("add-i"), 13n, 1n, 11n], [sym("cmp-i"), 12n, 1032n], [sym("bcond"), "hi", "rt_err_arity"], [sym("cmn-i"), 11n, 1n], [sym("bcond"), "eq", ".La_ccv_var"], [sym("cmp-r"), 12n, 11n], [sym("bcond"), "ne", ".La_ccv_arerr"], [sym("mov-rr"), 9n, 0n], [sym("cmp-i"), 12n, 8n], [sym("bcond"), "le", ".La_ccv_regs"], [sym("sub-i"), 14n, 12n, 8n], [sym("str-x"), 14n, 28n, 200n], [sym("add-i"), 15n, 28n, 512n], [sym("add-i"), 16n, 13n, 64n], [sym("movz"), 17n, 0n, 0n], [sym("lbl"), ".La_ccv_xlp"], [sym("cmp-r"), 17n, 14n], [sym("bcond"), "cs", ".La_ccv_regs"], [sym("add-r-lsl"), 0n, 16n, 17n, 3n], [sym("ldr-x"), 1n, 0n, 0n], [sym("add-r-lsl"), 0n, 15n, 17n, 3n], [sym("str-x"), 1n, 0n, 0n], [sym("add-i"), 17n, 17n, 1n], [sym("b"), ".La_ccv_xlp"], [sym("lbl"), ".La_ccv_regs"], [sym("cmp-i"), 12n, 1n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 0n, 13n, 0n], [sym("cmp-i"), 12n, 2n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 1n, 13n, 8n], [sym("cmp-i"), 12n, 3n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 2n, 13n, 16n], [sym("cmp-i"), 12n, 4n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 3n, 13n, 24n], [sym("cmp-i"), 12n, 5n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 4n, 13n, 32n], [sym("cmp-i"), 12n, 6n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 5n, 13n, 40n], [sym("cmp-i"), 12n, 7n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 6n, 13n, 48n], [sym("cmp-i"), 12n, 8n], [sym("bcond"), "lt", ".La_ccv_go"], [sym("ldr-x"), 7n, 13n, 56n], [sym("lbl"), ".La_ccv_go"], [sym("br"), 10n], [sym("lbl"), ".La_ccv_arerr"], [sym("mov-rr"), 1n, 12n], [sym("b"), "rt_err_arity_clo"], [sym("lbl"), ".La_ccv_var"], [sym("orr-bm"), 14n, 12n, 0n, 0n], [sym("add-i"), 15n, 14n, 1n], [sym("movz"), 16n, 3n, 0n], [sym("lslv"), 15n, 15n, 16n], [sym("ldr-x"), 16n, 28n, 504n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "eq", ".La_ccv_stk_ok"], [sym("add-i"), 16n, 16n, 16n], [sym("add-r"), 16n, 16n, 15n], [sym("cmp-sp"), 31n, 16n], [sym("bcond"), "ls", "rt_sb_stack_err"], [sym("lbl"), ".La_ccv_stk_ok"], [sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], [sym("sub-ext"), 31n, 31n, 15n], [sym("stur-x"), 14n, 29n, -8n], [sym("movz"), 16n, 7n, 0n], [sym("stur-x"), 16n, 29n, -16n], [sym("movz"), 15n, 0n, 0n], [sym("lbl"), ".La_ccv_vlp"], [sym("cmp-r"), 15n, 12n], [sym("bcond"), "cs", ".La_ccv_vcall"], [sym("add-r-lsl"), 16n, 13n, 15n, 3n], [sym("ldr-x"), 17n, 16n, 0n], [sym("movz"), 16n, 3n, 0n], [sym("lslv"), 16n, 15n, 16n], [sym("add-ext"), 16n, 31n, 16n], [sym("str-x"), 17n, 16n, 0n], [sym("add-i"), 15n, 15n, 1n], [sym("b"), ".La_ccv_vlp"], [sym("lbl"), ".La_ccv_vcall"], [sym("mov-rr"), 9n, 0n], [sym("mov-rr"), 0n, 12n], [sym("mov-rr"), 1n, 31n], [sym("blr"), 10n], [sym("ldr-x"), 16n, 28n, 224n], [sym("cmp-r"), 16n, 29n], [sym("bcond"), "ne", ".La_ccv_nomv"], [sym("ldr-x"), 16n, 29n, 0n], [sym("str-x"), 16n, 28n, 224n], [sym("lbl"), ".La_ccv_nomv"], [sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")], [sym("lbl"), "rt_clone_thread"], [sym("and-bm"), 2n, 2n, 60n, 59n], [sym("sub-i"), 9n, 2n, 32n], [sym("str-x"), 0n, 9n, 0n], [sym("str-x"), 1n, 9n, 8n], [sym("str-x"), 3n, 9n, 16n], [sym("str-x"), 31n, 9n, 24n], [sym("movz"), 0n, 3840n, 0n], [sym("movk"), 0n, 5n, 1n], [sym("mov-rr"), 1n, 9n], [sym("movz"), 2n, 0n, 0n], [sym("movz"), 3n, 0n, 0n], [sym("movz"), 4n, 0n, 0n], [sym("movz"), 8n, 220n, 0n], [sym("svc"), 0n], [sym("cmp-i"), 0n, 0n], [sym("bcond"), "eq", ".La_clone_child"], [sym("ret")], [sym("lbl"), ".La_clone_child"], [sym("ldr-x"), 9n, 31n, 0n], [sym("ldr-x"), 0n, 31n, 8n], [sym("ldr-x"), 28n, 31n, 16n], [sym("add-i"), 31n, 31n, 32n], [sym("msr-tpidr"), 28n], [sym("str-x"), 28n, 28n, 0n], [sym("movz"), 29n, 0n, 0n], [sym("movz"), 19n, 7n, 0n], [sym("movz"), 20n, 7n, 0n], [sym("movz"), 21n, 7n, 0n], [sym("movz"), 22n, 7n, 0n], [sym("ldr-x"), 27n, 28n, 16n], [sym("ldr-x"), 26n, 28n, 24n], [sym("ldr-x"), 16n, 28n, 504n], [sym("cmp-i"), 16n, 0n], [sym("bcond"), "ne", ".La_clone_sg_ok"], [sym("sub-i12"), 16n, 31n, 64n], [sym("str-x"), 16n, 28n, 504n], [sym("lbl"), ".La_clone_sg_ok"], [sym("blr"), 9n], [sym("movz"), 0n, 0n, 0n], [sym("movz"), 8n, 93n, 0n], [sym("svc"), 0n]];
 }
 
 /**
@@ -12926,7 +13032,7 @@ function xaBeA64ShakeRtFns(userLmod, rtMod, extraRoots) {
   const fnM = nth(0n, maps);
   const aliasM = nth(1n, maps);
   const errRoots = nth(2n, maps);
-  const coreRoots = ["rt_alloc_slow", "rt_gc_run", "rt_gc_copy", "rt_gc_scan_obj", "rt_gc_scan_range", "rt_gc_sweep_syms", "rt_gc_grow_for", "rt_intern_buf", "rt_b_string_to_symbol", "rt_str_alloc", "rt_sb_stack_err", "rt_div_zero", "rt_prim_oob", "rt_b_error", "rt_fatal_str", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_catch_depth"];
+  const coreRoots = ["rt_alloc_slow", "rt_gc_run", "rt_gc_copy", "rt_gc_scan_obj", "rt_gc_scan_range", "rt_gc_sweep_syms", "rt_gc_grow_for", "rt_intern_buf", "rt_b_string_to_symbol", "rt_str_alloc", "rt_sb_stack_err", "rt_div_zero", "rt_prim_oob", "rt_b_error", "rt_fatal_str", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_i64_val", "rt_err_catch_depth"];
   const uRefs = xaBeA64ShakeScanModFns(xaAirModFuncs(userLmod), null);
   const wl0 = xaRevPrepend(errRoots, xaRevPrepend(coreRoots, xaRevPrepend(extraRoots, uRefs)));
   const visited = xaBeA64ShakeWorklist(wl0, new Map(), aliasM, fnM);
@@ -12983,7 +13089,7 @@ function xaBeA64CollectLblsInto(forms, tbl) {
 
 /** Assemble the required runtime shaker roots for `_start`/trampolines, builtin closures, quotes/bigints, and optional JIT. */
 function xaBeA64ExtraRoots(cmod0c, bcloFlbls, usesJitP) {
-  const baseRoots = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_catch_depth", "rt_err_not_vec", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_b_string_to_number", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_b_cdr", "rt_apply_list", "rt_sb_stack_err", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"];
+  const baseRoots = ["rt_gc_run", "rt_intern_buf", "rt_err_notfn", "rt_err_arity", "rt_err_arity_clo", "rt_err_type", "rt_err_i64_val", "rt_err_catch_depth", "rt_err_not_vec", "rt_fatal_str", "rt_b_vec", "rt_arena_unwind_to", "rt_arena_unwind_to_depth", "rt_sigaction_ign_pipe", "rt_init_main_stk", "rt_w1s_init_heap", "rt_freeze_const_globals", "rt_find_export", "rt_b_format_sexp", "rt_write_cstr", "rt_b_string_to_number", "rt_w1s_str_from_cstr", "rt_b_cons", "rt_b_reverse", "rt_b_parse_lisp", "rt_cli_args_list", "rt_b_car", "rt_b_cdr", "rt_apply_list", "rt_sb_stack_err", "rt_cli_file_arg", "rt_cli_aln_file_arg", "rt_cli_emit_result"];
   const jitRoots = (al_truthy(usesJitP) ? cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", baseRoots))) : baseRoots);
   const r0 = xaRevPrepend(bcloFlbls, jitRoots);
   const r1 = ((xaCmodXcmbigord(cmod0c) === null) ? r0 : cons("rt_cstr_to_num", r0));
@@ -13781,13 +13887,13 @@ function xaBeA64Selftest() {
   const irFl = nth(1n, m4bIrs);
   const irSy = nth(2n, m4bIrs);
   const trIr = xaBeA64TrampolineIr();
-  const trStubs = [[sym("lbl"), "rt_sigaction_ign_pipe"], [sym("ret")], [sym("lbl"), "rt_init_main_stk"], [sym("ret")], [sym("lbl"), "rt_w1s_init_heap"], [sym("ret")], [sym("lbl"), "rt_intern_buf"], [sym("ret")], [sym("lbl"), "xa_init_program"], [sym("ret")], [sym("lbl"), "rt_freeze_const_globals"], [sym("ret")], [sym("lbl"), "rt_w1s_str_from_cstr"], [sym("ret")], [sym("lbl"), "rt_b_cons"], [sym("ret")], [sym("lbl"), "rt_sandbox_worker_main"], [sym("ret")], [sym("lbl"), "rt_find_export"], [sym("ret")], [sym("lbl"), "rt_b_string_to_number"], [sym("ret")], [sym("lbl"), "rt_b_parse_lisp"], [sym("ret")], [sym("lbl"), "rt_cli_args_list"], [sym("ret")], [sym("lbl"), "rt_b_car"], [sym("ret")], [sym("lbl"), "rt_b_cdr"], [sym("ret")], [sym("lbl"), "rt_b_reverse"], [sym("ret")], [sym("lbl"), "rt_apply_list"], [sym("ret")], [sym("lbl"), "rt_b_format_sexp"], [sym("ret")], [sym("lbl"), "rt_write_cstr"], [sym("ret")], [sym("lbl"), "rt_gc_run"], [sym("ret")], [sym("lbl"), "rt_err_notfn"], [sym("ret")], [sym("lbl"), "rt_err_arity"], [sym("ret")], [sym("lbl"), "rt_err_arity_clo"], [sym("ret")], [sym("lbl"), "rt_err_not_vec"], [sym("ret")], [sym("lbl"), "rt_sb_stack_err"], [sym("ret")], [sym("lbl"), "rt_err_catch_depth"], [sym("ret")], [sym("lbl"), "rt_arena_unwind_to"], [sym("ret")], [sym("lbl"), "rt_arena_unwind_to_depth"], [sym("ret")], [sym("lbl"), "rt_b_vec"], [sym("ret")], [sym("lbl"), "rt_fatal_str"], [sym("ret")], [sym("lbl"), "rt_cli_file_arg"], [sym("ret")], [sym("lbl"), "rt_cli_aln_file_arg"], [sym("ret")], [sym("lbl"), "rt_cli_emit_result"], [sym("ret")], [sym("lbl"), "rt_w2s_jit_cli_exec"], [sym("ret")], [sym("lbl"), "rt_w2s_jit_cli_cleanup"], [sym("ret")]];
+  const trStubs = [[sym("lbl"), "rt_sigaction_ign_pipe"], [sym("ret")], [sym("lbl"), "rt_init_main_stk"], [sym("ret")], [sym("lbl"), "rt_w1s_init_heap"], [sym("ret")], [sym("lbl"), "rt_intern_buf"], [sym("ret")], [sym("lbl"), "xa_init_program"], [sym("ret")], [sym("lbl"), "rt_freeze_const_globals"], [sym("ret")], [sym("lbl"), "rt_w1s_str_from_cstr"], [sym("ret")], [sym("lbl"), "rt_b_cons"], [sym("ret")], [sym("lbl"), "rt_sandbox_worker_main"], [sym("ret")], [sym("lbl"), "rt_find_export"], [sym("ret")], [sym("lbl"), "rt_b_string_to_number"], [sym("ret")], [sym("lbl"), "rt_b_parse_lisp"], [sym("ret")], [sym("lbl"), "rt_cli_args_list"], [sym("ret")], [sym("lbl"), "rt_b_car"], [sym("ret")], [sym("lbl"), "rt_b_cdr"], [sym("ret")], [sym("lbl"), "rt_b_reverse"], [sym("ret")], [sym("lbl"), "rt_apply_list"], [sym("ret")], [sym("lbl"), "rt_b_format_sexp"], [sym("ret")], [sym("lbl"), "rt_write_cstr"], [sym("ret")], [sym("lbl"), "rt_gc_run"], [sym("ret")], [sym("lbl"), "rt_err_notfn"], [sym("ret")], [sym("lbl"), "rt_err_arity"], [sym("ret")], [sym("lbl"), "rt_err_arity_clo"], [sym("ret")], [sym("lbl"), "rt_err_type"], [sym("ret")], [sym("lbl"), "rt_err_i64_val"], [sym("ret")], [sym("lbl"), "rt_err_not_vec"], [sym("ret")], [sym("lbl"), "rt_sb_stack_err"], [sym("ret")], [sym("lbl"), "rt_err_catch_depth"], [sym("ret")], [sym("lbl"), "rt_arena_unwind_to"], [sym("ret")], [sym("lbl"), "rt_arena_unwind_to_depth"], [sym("ret")], [sym("lbl"), "rt_b_vec"], [sym("ret")], [sym("lbl"), "rt_fatal_str"], [sym("ret")], [sym("lbl"), "rt_cli_file_arg"], [sym("ret")], [sym("lbl"), "rt_cli_aln_file_arg"], [sym("ret")], [sym("lbl"), "rt_cli_emit_result"], [sym("ret")], [sym("lbl"), "rt_w2s_jit_cli_exec"], [sym("ret")], [sym("lbl"), "rt_w2s_jit_cli_cleanup"], [sym("ret")]];
   const trElf = xaBeA64EmitElf(xaAppendFast(trIr, trStubs), xaAppendFast(xaBeA64RtDataFor(null), [[sym("lbl"), "xa_exports_table"], [sym("u64"), 0n], [sym("u64"), 0n], [sym("u64"), 0n]]), 0n);
   const shkUPr = xaAirParseStr("(air-module shk_u (func f ((a val) (b val)) -> (val) (attrs (effects read write alloc) (caps)) (block entry ((a val) (b val)) (= (p val) (call.rt (sym rt_b_cons) a b)) (ret p))))");
   const shkU = (al_truthy(head(shkUPr)) ? tail(shkUPr) : (() => { throw new Error("shk_u parse"); })());
   const shkRt = xaBeA64ShakeRtFns(shkU, xaAirRtCoreMod("aarch64"), null);
   const shkFns = xaAirModFuncs(shkRt);
-  const m4bOk = (al_truthy(m4bSysOk) ? (al_truthy(xaBeA64IrHasOpP(irAl, sym("stp-pre"))) ? (al_truthy(xaBeA64IrHasOpP(irAl, sym("sub-i"))) ? (al_truthy(head(xaBeA64CheckIrOpts(irAl, null, 0n, null))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("mrs-ctr-el0"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("dc-cvau"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("dsb-ish"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("ic-ivau"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("isb"))) ? (al_truthy(head(xaBeA64CheckIrOpts(irFl, null, 0n, null))) ? (al_truthy(xaBeA64IrHasOpP(irSy, sym("svc"))) ? (al_truthy(head(xaBeA64CheckIrOpts(irSy, null, 0n, null))) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_call_clo")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_call_clo_vec")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_clone_thread")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_jit_invoke_tramp")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_sb_longjmp")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_b_xa_try")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_try_catch")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_unwind_return")) ? ((head(trElf) > 65536n) ? (al_truthy(nth(3n, xaBeA64RtAbi("rt_b_i64_vec_ref"))) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_call_clo_vec")), 2n) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_clone_thread")), 4n) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_jit_invoke_tramp")), 7n) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_sb_longjmp")), 1n) ? ((!(xaAirRtFindFn(shkFns, "rt_b_cons") === null)) ? ((!(xaAirRtFindFn(shkFns, "rt_gc_run") === null)) ? ((xaAirRtFindFn(shkFns, "rt_b_reverse") === null) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("movz"), 17n, 65520n, 0n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("movk"), 17n, 253n, 1n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("str-x"), 17n, 16n, 4040n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("mov-rr"), 17n, 31n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("cmp-r"), 16n, 17n])) ? ((!(al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("cmp-r"), 16n, 31n])))) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, ".La_ccv_nomv")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, ".La_ccv_stk_ok")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, ".La_cli_chk_raw")) ? (al_truthy(xaBeA64IrHasLblDefP(xaBeA64RtDataFor(null), "rt_opt_sbworker")) ? xaBeA64IrHasExactOpP(tail(xaBeA64InitProgramIr(cmod0, "helper", fmap)), [sym("bcond"), "ne", ".La_skip_top"]) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const m4bOk = (al_truthy(m4bSysOk) ? (al_truthy(xaBeA64IrHasOpP(irAl, sym("stp-pre"))) ? (al_truthy(xaBeA64IrHasOpP(irAl, sym("sub-i"))) ? (al_truthy(head(xaBeA64CheckIrOpts(irAl, null, 0n, null))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("mrs-ctr-el0"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("dc-cvau"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("dsb-ish"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("ic-ivau"))) ? (al_truthy(xaBeA64IrHasOpP(irFl, sym("isb"))) ? (al_truthy(head(xaBeA64CheckIrOpts(irFl, null, 0n, null))) ? (al_truthy(xaBeA64IrHasOpP(irSy, sym("svc"))) ? (al_truthy(head(xaBeA64CheckIrOpts(irSy, null, 0n, null))) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_call_clo")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_tail_guard")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_tail_guard_chk")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_call_clo_vec")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_clone_thread")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_jit_invoke_tramp")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_sb_longjmp")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_b_xa_try")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_try_catch")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, "rt_unwind_return")) ? ((head(trElf) > 65536n) ? (al_truthy(nth(3n, xaBeA64RtAbi("rt_b_i64_vec_ref"))) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_call_clo_vec")), 2n) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_clone_thread")), 4n) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_jit_invoke_tramp")), 7n) ? (al_equal(nth(1n, xaBeA64RtAbi("rt_sb_longjmp")), 1n) ? ((!(xaAirRtFindFn(shkFns, "rt_b_cons") === null)) ? ((!(xaAirRtFindFn(shkFns, "rt_gc_run") === null)) ? ((xaAirRtFindFn(shkFns, "rt_b_reverse") === null) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("movz"), 17n, 65520n, 0n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("movk"), 17n, 253n, 1n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("str-x"), 17n, 16n, 4040n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("mov-rr"), 17n, 31n])) ? (al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("cmp-r"), 16n, 17n])) ? ((!(al_truthy(xaBeA64IrHasExactOpP(trIr, [sym("cmp-r"), 16n, 31n])))) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, ".La_ccv_nomv")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, ".La_ccv_stk_ok")) ? (al_truthy(xaBeA64IrHasLblDefP(trIr, ".La_cli_chk_raw")) ? (al_truthy(xaBeA64IrHasLblDefP(xaBeA64RtDataFor(null), "rt_opt_sbworker")) ? xaBeA64IrHasExactOpP(tail(xaBeA64InitProgramIr(cmod0, "helper", fmap)), [sym("bcond"), "ne", ".La_skip_top"]) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const limOk = (al_truthy(xaBeA64MvOffOkP(11n)) ? ((!al_truthy(xaBeA64MvOffOkP(12n))) ? (al_truthy(xaBeA64FpRetCountOkP(8n)) ? ((!al_truthy(xaBeA64FpRetCountOkP(9n))) ? (al_truthy(xaBeA64ExtraArgSlotOkP(1023n, sym("gpr"))) ? ((!(al_truthy(xaBeA64ExtraArgSlotOkP(1024n, sym("gpr"))))) ? (al_truthy(xaBeA64ExtraArgSlotOkP(1022n, sym("simd"))) ? al_bool((!(al_truthy(xaBeA64ExtraArgSlotOkP(1023n, sym("simd")))))) : null) : null) : null) : null) : null) : null) : null);
   const erNojit = xaBeA64ExtraRoots(cmod0, null, null);
   const erJit = xaBeA64ExtraRoots(cmod0, null, true);

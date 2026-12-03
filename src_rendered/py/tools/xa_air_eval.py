@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 354 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 360 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1901,9 +1901,9 @@ def xaire_val_is_kind_p(v: Any, kname: str, dead_gens: XaaeGenSet, mem: XaaeMemM
         addr = nth(1, dv)
         tg = nth(2, dv)
         hk = xaire_href_hdr_kind(addr, mem)
-        return (True, (al_bool((not (ki is None))) and (al_bool(al_num_eq(tg, nth(1, ki))) and (numberp(hk) and al_bool(al_num_eq(hk, nth(0, ki)))))))
+        return (True, ((al_bool(al_num_eq(tg, 5)) and (numberp(hk) and (al_bool(al_num_eq(hk, 104)) or (al_bool(al_num_eq(hk, 120)) or al_bool(al_num_eq(hk, 152)))))) if al_equal(kname, "vec") else (al_bool((not (ki is None))) and (al_bool(al_num_eq(tg, nth(1, ki))) and (numberp(hk) and al_bool(al_num_eq(hk, nth(0, ki))))))))
     else:
-        return (True, (None if al_truthy(xaire_raw_p(dv)) else ((pairp(dv) and al_bool((not al_truthy(xaire_special_val_p(dv))))) if al_equal(kname, "pair") else (stringp(dv) if al_equal(kname, "string") else ((al_bool((not (dv is None))) and symbolp(dv)) if al_equal(kname, "symbol") else (xaire_tag_head_p(dv, sym("xaire-clo")) if al_equal(kname, "closure") else ((numberp(dv) and al_bool((not al_truthy(xaire_fixnum_p(dv))))) if al_equal(kname, "bigint") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f64-vec") else (pidp(dv) if al_equal(kname, "pid") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f32-vec") else ((True if vecp(dv) else (al_equal(nth(1, dv), "vec") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None)) if al_equal(kname, "vec") else ((al_equal(nth(1, dv), "raw-f64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-f64-struct") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i64-vec") else ((al_equal(nth(1, dv), "raw-i64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-i64-struct") else (mapp(dv) if al_equal(kname, "map") else (futurep(dv) if al_equal(kname, "future") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i32-vec") else (slicep(dv) if al_equal(kname, "slice") else (f64p(dv) if al_equal(kname, "f64") else (al_bool(isinstance(dv, list)) if al_equal(kname, "u8-vec") else ((al_equal(nth(1, dv), "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "cell") else ((al_equal(nth(1, dv), "hnode") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "hnode") else None))))))))))))))))))))))
+        return (True, (None if al_truthy(xaire_raw_p(dv)) else ((pairp(dv) and al_bool((not al_truthy(xaire_special_val_p(dv))))) if al_equal(kname, "pair") else (stringp(dv) if al_equal(kname, "string") else ((al_bool((not (dv is None))) and symbolp(dv)) if al_equal(kname, "symbol") else (xaire_tag_head_p(dv, sym("xaire-clo")) if al_equal(kname, "closure") else ((numberp(dv) and al_bool((not al_truthy(xaire_fixnum_p(dv))))) if al_equal(kname, "bigint") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f64-vec") else (pidp(dv) if al_equal(kname, "pid") else (al_bool(isinstance(dv, list)) if al_equal(kname, "f32-vec") else ((True if vecp(dv) else ((al_equal(nth(1, dv), "vec") or (al_equal(nth(1, dv), "raw-f64-struct") or al_equal(nth(1, dv), "raw-i64-struct"))) if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None)) if al_equal(kname, "vec") else ((al_equal(nth(1, dv), "raw-f64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-f64-struct") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i64-vec") else ((al_equal(nth(1, dv), "raw-i64-struct") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "raw-i64-struct") else (mapp(dv) if al_equal(kname, "map") else (futurep(dv) if al_equal(kname, "future") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i32-vec") else (slicep(dv) if al_equal(kname, "slice") else (f64p(dv) if al_equal(kname, "f64") else (al_bool(isinstance(dv, list)) if al_equal(kname, "u8-vec") else ((al_equal(nth(1, dv), "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "cell") else ((al_equal(nth(1, dv), "hnode") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "hnode") else None))))))))))))))))))))))
 
 # Computes logical length of a collection, string, struct, or list for dynamic (len-of ...) fact verification.
 def xaire_val_len(v: Any, dead_gens: XaaeGenSet):
@@ -5630,7 +5630,74 @@ def xaire_call_fills_results_p(callee_fn: XaaeAnyList, st: XaaeAnyList) -> bool:
     op = nth(2, ins)
     args = nth(3, ins)
     rname = (nth(1, head(args)) if (al_equal(op, "call.rt") and pairp(args)) else None)
-    return (True if al_equal(op, "call.clo") else (True if al_equal(op, "h.mv.call") else (True if al_equal(rname, "rt_b_funcall") else (True if al_equal(rname, "rt_b_apply") else xaire_var_results_p(nth(7, callee_fn))))))
+    return (True if al_equal(op, "call.clo") else (True if al_equal(op, "h.mv.call") else (True if al_equal(rname, "rt_b_funcall") else (True if al_equal(rname, "rt_b_apply") else al_or(xaire_var_results_p(nth(7, callee_fn)), lambda: al_bool((xaire_list_len(nth(3, callee_fn)) >= 1)))))))
+
+# Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
+def xaire_rg_remove(k, rgs, acc):
+    if (rgs is None):
+        return reverse(acc)
+    elif al_equal(k, head(rgs)):
+        return xaire_rg_remove(k, tail(rgs), acc)
+    else:
+        return xaire_rg_remove(k, tail(rgs), cons(head(rgs), acc))
+
+# Inserts guard kind `k` at the front of the active frame's pending ret-guard list (preserving inner-to-outer order).
+def xaire_rg_add(k, rgs):
+    if (k is None):
+        return rgs
+    else:
+        return cons(k, xaire_rg_remove(k, rgs, None))
+
+# Extracts the string kind from a terminator's `(attr ret-guard <kind>)` attribute, or nil when absent.
+def xaire_term_retguard(attrs):
+    if (attrs is None):
+        return None
+    elif (pairp(head(attrs)) and al_equal(xaire_ident_str(head(head(attrs))), "ret-guard") and pairp(tail(head(attrs)))):
+        v = nth(1, head(attrs))
+        if stringp(v):
+            return v
+        elif symbolp(v):
+            return symbol_to_string(v)
+        else:
+            return None
+    else:
+        return xaire_term_retguard(tail(attrs))
+
+# Records a tailcall's ret-guard kind in O(1) space on the top call-stack frame (or a single `'root-rg` frame).
+def xaire_push_tail_rg(rg, st):
+    if (rg is None):
+        return st
+    else:
+        cstk = xaire_st_cstk(st)
+        ncstk = ([[sym("root-rg"), None, None, None, None, -1, None, None, [rg]]] if (cstk is None) else ((lambda fr: cons([sym("root-rg"), None, None, None, None, -1, None, None, xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk)) if al_eq(head(head(cstk)), sym("root-rg")) else (lambda fr: cons([nth(0, fr), nth(1, fr), nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr), nth(7, fr), xaire_rg_add(rg, nth(8, fr))], tail(cstk)))(head(cstk))))
+        return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), ncstk, nth(5, st), nth(6, st), nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), nth(13, st), nth(14, st), nth(15, st), nth(16, st), nth(17, st), nth(18, st), nth(19, st), nth(20, st), nth(21, st)]
+
+# Checks a single return value against a pending list of ret-guard kinds in inner-to-outer order, trapping on mismatch.
+def xaire_check_rgs_loop(rgs, v, dgen, mem):
+    if (rgs is None):
+        return (True, True)
+    elif al_equal(head(rgs), "any"):
+        return xaire_check_rgs_loop(tail(rgs), v, dgen, mem)
+    else:
+        okm, hit = xaire_val_is_kind_p(v, head(rgs), dgen, mem)
+        if (okm is None):
+            return (None, hit)
+        elif (hit is None):
+            return (None, [sym("trap"), "type", ("ret-guard failed: expected " + head(rgs))])
+        else:
+            return xaire_check_rgs_loop(tail(rgs), v, dgen, mem)
+
+# Truncates multi-value results to one value and runs any pending frame ret-guards before resuming the caller.
+def xaire_apply_frame_rgs(rgs, rvals, dgen, mem):
+    if (rgs is None):
+        return (True, rvals)
+    else:
+        v0 = (head(rvals) if pairp(rvals) else None)
+        ok, err = xaire_check_rgs_loop(rgs, v0, dgen, mem)
+        if (ok is None):
+            return (None, err)
+        else:
+            return (True, [v0])
 
 # Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 # on tail calls and trapping if a tail call occurs inside an active catch or arena region.
@@ -5656,7 +5723,7 @@ def xaire_exec_call_clo(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, clo_v: An
                 return (True, [callee_fn, eblk, 0, env2, nth(4, st), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), nth(18, st), cfid, nth(20, st), clo_v])
             else:
                 nfid = nth(18, st)
-                ret_frame = [xaire_st_fn(st), xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), xaire_st_env(st), dsts, cfid, xaire_st_cur_clo(st), xaire_call_fills_results_p(callee_fn, st)]
+                ret_frame = [xaire_st_fn(st), xaire_st_blk(st), al_wrap((xaire_st_pc(st) + 1)), xaire_st_env(st), dsts, cfid, xaire_st_cur_clo(st), xaire_call_fills_results_p(callee_fn, st), None]
                 return (True, [callee_fn, eblk, 0, env2, cons(ret_frame, nth(4, st)), kstk, astk, nth(7, st), nth(8, st), nth(9, st), nth(10, st), nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), nth(15, st), nth(16, st), nth(17, st), (nfid + 1), nfid, nth(20, st), clo_v])
 
 # Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
@@ -5841,21 +5908,28 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
             return (None, cons(sym("done"), xaire_reify_mem_list(rvals, mem, dgen, None)))
         else:
             fr = head(cstk)
-            rfn = nth(0, fr)
-            rblk = nth(1, fr)
-            rpc = nth(2, fr)
-            renv = nth(3, fr)
-            rdsts = nth(4, fr)
-            rfid = nth(5, fr)
-            rclo = nth(6, fr)
-            nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid)
-            rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)))
-            rfacts = nth(4, rins)
-            ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals), xaire_save_call_result_count(rdsts, rvals, renv), rfacts, chkf, dgen, mem, nth(1, rfn)))
-            if (ok2 is None):
-                return (None, nenv)
+            rgs = nth(8, fr)
+            okrg, rvals1 = xaire_apply_frame_rgs(rgs, rvals, dgen, mem)
+            if (okrg is None):
+                return (None, rvals1)
+            elif al_eq(head(fr), sym("root-rg")):
+                return (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
             else:
-                return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
+                rfn = nth(0, fr)
+                rblk = nth(1, fr)
+                rpc = nth(2, fr)
+                renv = nth(3, fr)
+                rdsts = nth(4, fr)
+                rfid = nth(5, fr)
+                rclo = nth(6, fr)
+                nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid)
+                rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)))
+                rfacts = nth(4, rins)
+                ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals1), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, dgen, mem, nth(1, rfn)))
+                if (ok2 is None):
+                    return (None, nenv)
+                else:
+                    return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, xaire_st_astk(st), xaire_st_ngen(st), dgen, xaire_st_agen(st), mem, xaire_st_hp(st), xaire_st_tc(st), (xaire_st_fuel(st) - 1), (xaire_st_cyc(st) + 1), xaire_st_data(st), xaire_st_fmap(st), chkf, nth(18, st), rfid, xaire_st_asize(st), rclo])
 
 # Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 # arity) or to `__xa_b_*` builtin routines.
@@ -7276,30 +7350,38 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
                 return (None, cons(sym("done"), xaire_reify_mem_list(rvals, mem, dgen, None)))
             else:
                 fr = head(cstk)
-                rfn = nth(0, fr)
-                rblk = nth(1, fr)
-                rpc = nth(2, fr)
-                renv = nth(3, fr)
-                rdsts = nth(4, fr)
-                rfid = nth(5, fr)
-                rclo = nth(6, fr)
-                nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid)
-                ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st))
-                nastk = head(ad)
-                ndgen = tail(ad)
-                rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)))
-                rfacts = nth(4, rins)
-                ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals), xaire_save_call_result_count(rdsts, rvals, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)))
-                if (ok2 is None):
-                    return (None, nenv)
+                rgs = nth(8, fr)
+                okrg, rvals1 = xaire_apply_frame_rgs(rgs, rvals, dgen, mem)
+                if (okrg is None):
+                    return (None, rvals1)
+                elif al_eq(head(fr), sym("root-rg")):
+                    return (None, cons(sym("done"), xaire_reify_mem_list(rvals1, mem, dgen, None)))
                 else:
-                    return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
+                    rfn = nth(0, fr)
+                    rblk = nth(1, fr)
+                    rpc = nth(2, fr)
+                    renv = nth(3, fr)
+                    rdsts = nth(4, fr)
+                    rfid = nth(5, fr)
+                    rclo = nth(6, fr)
+                    nkstk = xaire_drop_catches_for_frame(xaire_st_kstk(st), rfid)
+                    ad = xaire_drop_arenas_for_frame(xaire_st_astk(st), dgen, xaire_st_cfid(st))
+                    nastk = head(ad)
+                    ndgen = tail(ad)
+                    rins = al_vec_ref(nth(3, rblk), al_wrap((rpc - 1)))
+                    rfacts = nth(4, rins)
+                    ok2, nenv = ((True, renv) if (rdsts is None) else xaire_bind_dsts_loop(rdsts, (xaire_fit_mv_vals(rvals1, xaire_list_len(rdsts), None) if al_truthy(nth(7, fr)) else rvals1), xaire_save_call_result_count(rdsts, rvals1, renv), rfacts, chkf, ndgen, mem, nth(1, rfn)))
+                    if (ok2 is None):
+                        return (None, nenv)
+                    else:
+                        return (True, [rfn, rblk, rpc, nenv, tail(cstk), nkstk, nastk, nth(7, st), ndgen, nth(9, st), mem, nth(11, st), nth(12, st), (nth(13, st) - 1), (nth(14, st) + 1), mdata, fmap, chkf, nth(18, st), rfid, nth(20, st), rclo])
     elif (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", (op + " expects callee")])
         else:
             cname = nth(1, nth(0, args))
             callee = fmap.get(cname)
+            rg = xaire_term_retguard(nth(3, term))
             if (callee is None):
                 return (None, [sym("trap"), "user", ("tailcall unknown fn: " + cname)])
             else:
@@ -7307,16 +7389,17 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
                 if (ok is None):
                     return (None, vals)
                 else:
-                    return xaire_exec_call(callee, vals, None, True, st)
+                    return xaire_exec_call(callee, vals, None, True, xaire_push_tail_rg(rg, st))
     elif al_equal(op, "tailcall.clo"):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "tailcall.clo expects closure"])
         else:
+            rg = xaire_term_retguard(nth(3, term))
             ok, vals = xaire_eval_ops_loop(args, env, mdata, vt, None)
             if (ok is None):
                 return (None, vals)
             else:
-                return xaire_exec_clo_call(head(vals), tail(vals), None, True, st)
+                return xaire_exec_clo_call(head(vals), tail(vals), None, True, xaire_push_tail_rg(rg, st))
     elif al_equal(op, "tailcall.rt"):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "tailcall.rt expects runtime fn"])
@@ -7324,21 +7407,23 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
             cfid = xaire_st_cfid(st)
             kstk = xaire_st_kstk(st)
             astk = xaire_st_astk(st)
+            rg = xaire_term_retguard(nth(3, term))
             if ((pairp(kstk) and al_num_eq(nth(0, head(kstk)), cfid)) or (pairp(astk) and al_num_eq(tail(head(astk)), cfid))):
                 return (None, [sym("trap"), "user", "tailcall.rt illegal inside active catch or arena region"])
             else:
                 rname = nth(1, nth(0, args))
                 cfn = fmap.get(nth(1, nth(0, args)))
+                st1 = xaire_push_tail_rg(rg, st)
                 ok, vals = xaire_eval_ops_loop(tail(args), env, mdata, vt, None)
                 if (ok is None):
                     return (None, vals)
                 elif (not (cfn is None)):
-                    return xaire_exec_call(cfn, vals, None, True, st)
+                    return xaire_exec_call(cfn, vals, None, True, st1)
                 elif al_equal(rname, "rt_b_funcall"):
                     if (xaire_list_len(vals) < 1):
                         return (None, [sym("trap"), "arity", "rt_b_funcall expects closure"])
                     else:
-                        return xaire_exec_clo_call(head(vals), tail(vals), None, True, st)
+                        return xaire_exec_clo_call(head(vals), tail(vals), None, True, st1)
                 elif al_equal(rname, "rt_b_apply"):
                     if (xaire_list_len(vals) < 2):
                         return (None, [sym("trap"), "arity", "rt_b_apply expects closure and args"])
@@ -7347,13 +7432,13 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList):
                         if (oka is None):
                             return (None, fargs)
                         else:
-                            return xaire_exec_clo_call(head(vals), fargs, None, True, st)
+                            return xaire_exec_clo_call(head(vals), fargs, None, True, st1)
                 else:
-                    okr, rvals = xaire_call_rt(rname, vals, st)
+                    okr, rvals = xaire_call_rt(rname, vals, st1)
                     if (okr is None):
                         return (None, rvals)
                     else:
-                        return xaire_return_rvals(rvals, None, True, st)
+                        return xaire_return_rvals(rvals, None, True, st1)
     elif al_equal(op, "h.catch-ret"):
         if (xaire_st_kstk(st) is None):
             return (None, [sym("trap"), "user", "h.catch-ret with no active catch frame"])
@@ -7440,7 +7525,7 @@ def xaire_unwind_cstk_to(cstk: XaaeAnyList, target_fid: int) -> XaaeAnyList:
         return None
     else:
         fr = head(cstk)
-        if (nth(5, fr) < target_fid):
+        if (al_eq(head(fr), sym("root-rg")) or (nth(5, fr) < target_fid)):
             return cstk
         else:
             return xaire_unwind_cstk_to(tail(cstk), target_fid)
@@ -7549,7 +7634,13 @@ def xaire_eval_module(mod: XaaeAnyList, fn_name_opt: Any, cli_args: XaaeAnyList,
             if (ok2 is None):
                 return env2
             else:
-                return xaire_step_loop([entry_fn, eblk, 0, env2, None, None, None, 1, {}, {}, mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, {}, None])
+                res = xaire_step_loop([entry_fn, eblk, 0, env2, None, None, None, 1, {}, {}, mem, xaire_hp_init(), tc, fuel, 0, mdata, fmap, check_facts, 1, 0, {}, None])
+                erets = nth(3, entry_fn)
+                en = xaire_list_len(erets)
+                if (pairp(res) and al_eq(head(res), sym("done")) and (not al_truthy(xaire_var_results_p(nth(7, entry_fn)))) and (en >= 1) and (xaire_list_len(tail(res)) < en)):
+                    return cons(sym("done"), xaire_fit_mv_vals(tail(res), en, None))
+                else:
+                    return res
 
 # Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
 def xaire_run_src(src: Any, fn_name: Any, args: XaaeAnyList, fuel: Any, check_facts: bool) -> XaaeAnyList:

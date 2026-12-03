@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 804 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 809 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -197,12 +197,84 @@ func xaCgScalarReturnP(ctx any, mod any) any {
 	return alEqual(xaCmodDeclaredRetcnt(xaFnctxXfcfn(ctx), mod), 1)
 }
 
-// Downgrade tail calls to scalar-tail when a single-return caller invokes a callee that may yield multiple values.
-func xaCgCallTailMode(callee any, intail any, ctx any, mod any) any {
-	if (alEqual(intail, true) && alTruthy(xaCgScalarReturnP(ctx, mod)) && (!(alTruthy(xaO2CalleeSingleRetP(callee, mod))))) {
-		return alSym("scalar-tail")
+// Map legacy return-guard + scalar-return flag to rt_tail_guard descriptor code:
+// nil (plain tail jump), 0..16 (O(1)-stack trampoline), or 'unsupported (struct/ADT guard).
+func xaCgTailGuardCode(rg any, scalarP any) any {
+	if (rg == nil) {
+		if alTruthy(scalarP) {
+			return 0
+		} else {
+			return nil
+		}
+	} else if alEqual(rg, 1) {
+		return 1
+	} else if alEqual(rg, "f64") {
+		return 2
+	} else if alEqual(rg, "str") {
+		return 3
+	} else if alEqual(rg, "sym") {
+		return 4
+	} else if alEqual(rg, "pair") {
+		return 5
+	} else if alEqual(rg, "list") {
+		return 6
+	} else if alEqual(rg, "vec") {
+		return 7
+	} else if alEqual(rg, "map") {
+		return 8
+	} else if alEqual(rg, "fn") {
+		return 9
+	} else if alEqual(rg, "slice") {
+		return 10
+	} else if alEqual(rg, "pid") {
+		return 11
+	} else if alEqual(rg, "i64-vec") {
+		return 12
+	} else if alEqual(rg, "f64-vec") {
+		return 13
+	} else if alEqual(rg, "f32-vec") {
+		return 14
+	} else if alEqual(rg, "i32-vec") {
+		return 15
+	} else if alEqual(rg, "u8-vec") {
+		return 16
 	} else {
+		return alSym("unsupported")
+	}
+}
+
+// True when a direct callee already enforces caller's return type guard `rg` itself.
+func xaCgCalleeCoversRetguardP(callee any, rg any, mod any) any {
+	if (rg == nil) {
+		return true
+	} else {
+		crt := xaTypFnRet(callee, mod)
+		if (alEqual(crt, rg) && alEqual(xaCmodDeclaredRetcnt(callee, mod), 1)) {
+			if alEqual(rg, 1) {
+				frec := xaSbGetVal(callee, xaCmodXcmfuns(mod))
+				return ((!(frec == nil)) && (xaBodyIsRawI64RefP(nth(3, frec)) == nil))
+			} else {
+				return true
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Classify a direct tail call as `'tail-jmp` (covered single-return) or `'scalar-tail` (needs truncation/guard).
+func xaCgCallTailMode(callee any, intail any, ctx any, mod any) any {
+	if (!(alEqual(intail, true))) {
 		return intail
+	} else {
+		rg := xaCmodRetguard(mod)
+		needTrunc := alAnd(xaCgScalarReturnP(ctx, mod), func() any { return (!(alTruthy(xaO2CalleeSingleRetP(callee, mod)))) })
+		needRg := ((!(rg == nil)) && (!(alTruthy(xaCgCalleeCoversRetguardP(callee, rg, mod)))))
+		if ((needTrunc == nil) && (needRg == nil)) {
+			return alSym("tail-jmp")
+		} else {
+			return alSym("scalar-tail")
+		}
 	}
 }
 
@@ -5942,12 +6014,22 @@ func xaCgSelfTcoSpillBody(chg any, ctx any, mod any) any {
 	}
 }
 
+// Tear down the callee-saved frame and jump through `rt_tail_guard` with target label `flbl` and guard code `tg`.
+func xaEmitTailGuardJmpTo(flbl any, tg any, mod any) any {
+	return xaEmit(mod, movRm(15, 5, -32), movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5), leaRip(11, flbl), movRi(0, tg), jmp("rt_tail_guard"))
+}
+
 // Emit the final call or tail-call jump (restoring callee-saved frame) to a direct user function label.
 func xaCgDefunFinish(flbl any, intail any, ctx any, mod any) any {
-	if (alEqual(intail, true) && (xaCmodRetguard(mod) == nil)) {
+	if (alEq(intail, alSym("tail-jmp")) || (alEqual(intail, true) && (xaCmodRetguard(mod) == nil))) {
 		return alCons(ctx, xaEmitTailJmpTo(flbl, xaEmitProfExitIn(ctx, mod)))
 	} else if (alEqual(intail, true) || alEq(intail, alSym("scalar-tail"))) {
-		return alCons(ctx, xaFinishTail(true, ctx, xaEmit(mod, call(flbl))))
+		tg := xaCgTailGuardCode(xaCmodRetguard(mod), xaCgScalarReturnP(ctx, mod))
+		if (numberp(tg) && (xaFnctxXfcleaf(ctx) == nil)) {
+			return alCons(ctx, xaEmitTailGuardJmpTo(flbl, tg, xaEmitProfExitIn(ctx, mod)))
+		} else {
+			return alCons(ctx, xaFinishTail(true, ctx, xaEmit(mod, call(flbl))))
+		}
 	} else {
 		m0 := xaClearMvIf2(intail, mod)
 		return alCons(ctx, xaEmit(m0, call(flbl)))
@@ -6411,42 +6493,55 @@ func xaEmitTailJmpTo(flbl any, mod any) any {
 	return xaEmit(mod, movRm(15, 5, -32), movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5), jmp(flbl))
 }
 
-// Compile a higher-order closure call, staging the closure and reverse-order args for `rt_call_clo` or fast fixed-arity tail jump.
+// Compile a higher-order closure call, lowering unshadowed known-fn tail calls directly and using `rt_tail_guard` for O(1) tail calls.
 func xaCgIndirectCall(fnexpr any, args any, intail any, ctx any, mod any) any {
-	argc := xaListLen(args)
-	saved := xaFnctxXfcslot(ctx)
-	tot := (argc + 1)
-	sp := xaCtxAllocSlots(tot, ctx)
-	base := alHead(sp)
-	ctx1 := alTail(sp)
-	fnslot := (base + argc)
-	arg0sl := (fnslot - 1)
-	rfn := xaCgExpr(fnexpr, nil, ctx1, mod)
-	ctx2 := xaCtxRestoreCar(xaFnctxXfcslot(ctx1), rfn)
-	m1 := xaEmit(alTail(rfn), movMr(5, xaSlotOff(fnslot), 0))
-	ev := xaCgEvalArgsRevSlots(args, arg0sl, ctx2, m1)
-	ctx3 := xaCtxRestoreCar(saved, ev)
-	m2 := alTail(ev)
-	m3 := xaEmit(m2, movRm(7, 5, xaSlotOff(fnslot)))
-	m4 := xaEmit(m3, movRi(6, argc))
-	aoff := xaSlotOff(arg0sl)
-	m5 := xaEmit(m4, leaRm(2, 5, aoff))
-	if alEqual(intail, true) {
-		if ((xaCmodRetguard(m5) == nil) && (!(alTruthy(xaCgScalarReturnP(ctx3, m5)))) && (argc <= 1030)) {
-			return xaCgIndirectTail(argc, fnslot, ctx3, m5)
-		} else {
-			m6 := xaEmit(m5, call("rt_call_clo"))
-			return alCons(ctx3, xaFinishTail(true, ctx3, m6))
-		}
+	if (alEqual(intail, true) && symbolp(fnexpr) && (!(fnexpr == nil)) && (!(alEq(fnexpr, true))) && alTruthy(func() any {
+	fnm := alStr(fnexpr)
+	return alAnd((!alTruthy(xaBiAliasP(fnm))), func() any { return alAnd((xaLexLookup(fnm, xaFnctxXfcenv(ctx)) == nil), func() any { return func() any {
+	frec := xaSbGetVal(fnm, xaCmodXcmfuns(mod))
+	return ((!(frec == nil)) && alEqual(xaListLen(args), nth(1, frec)))
+}() }) })
+}())) {
+		fnm := alStr(fnexpr)
+		return xaCgDefunCall(fnm, xaSbGetVal(fnm, xaCmodXcmfuns(mod)), args, intail, ctx, mod)
 	} else {
-		return alCons(ctx3, xaEmit(m5, xaClearMvIf2(intail), call("rt_call_clo")))
+		argc := xaListLen(args)
+		saved := xaFnctxXfcslot(ctx)
+		tot := (argc + 1)
+		sp := xaCtxAllocSlots(tot, ctx)
+		base := alHead(sp)
+		ctx1 := alTail(sp)
+		fnslot := (base + argc)
+		arg0sl := (fnslot - 1)
+		rfn := xaCgExpr(fnexpr, nil, ctx1, mod)
+		ctx2 := xaCtxRestoreCar(xaFnctxXfcslot(ctx1), rfn)
+		m1 := xaEmit(alTail(rfn), movMr(5, xaSlotOff(fnslot), 0))
+		ev := xaCgEvalArgsRevSlots(args, arg0sl, ctx2, m1)
+		ctx3 := xaCtxRestoreCar(saved, ev)
+		m2 := alTail(ev)
+		m3 := xaEmit(m2, movRm(7, 5, xaSlotOff(fnslot)))
+		m4 := xaEmit(m3, movRi(6, argc))
+		aoff := xaSlotOff(arg0sl)
+		m5 := xaEmit(m4, leaRm(2, 5, aoff))
+		if alEqual(intail, true) {
+			tg := xaCgTailGuardCode(xaCmodRetguard(m5), xaCgScalarReturnP(ctx3, m5))
+			if ((!(alEq(tg, alSym("unsupported")))) && (argc <= 1030) && (xaFnctxXfcleaf(ctx3) == nil)) {
+				return xaCgIndirectTail(argc, fnslot, tg, ctx3, m5)
+			} else {
+				m6 := xaEmit(m5, call("rt_call_clo"))
+				return alCons(ctx3, xaFinishTail(true, ctx3, m6))
+			}
+		} else {
+			return alCons(ctx3, xaEmit(m5, xaClearMvIf2(intail), call("rt_call_clo")))
+		}
 	}
 }
 
-// Emit tail-call dispatch for indirect calls: jump directly to closure code on tag-4 exact-arity match, else call `rt_call_clo`.
-func xaCgIndirectTail(argc any, fnslot any, ctx any, mod any) any {
+// Emit tail-call dispatch for indirect calls: jump directly (or via `rt_tail_guard`) on tag-4 exact-arity match, else call `rt_call_clo`.
+func xaCgIndirectTail(argc any, fnslot any, tg any, ctx any, mod any) any {
 	lp := xaCmodLabel(".Lit_v_", mod)
 	lvar := alHead(lp)
+	m1 := func() any {
 	__th_1 := lp
 	__th_2 := alTail(__th_1)
 	__th_3 := xaCmodEmit([]any{1, 0, 7}, __th_2)
@@ -6465,12 +6560,22 @@ func xaCgIndirectTail(argc any, fnslot any, ctx any, mod any) any {
 	__th_16 := xaCmodEmit([]any{2, 14, 5, -24}, __th_15)
 	__th_17 := xaCmodEmit([]any{2, 3, 5, -16}, __th_16)
 	__th_18 := xaCmodEmit([]any{1, 4, 5}, __th_17)
-	__th_19 := xaCmodEmit([]any{19, 5}, __th_18)
-	__th_20 := xaCmodEmit([]any{60, 11}, __th_19)
-	__th_21 := xaCmodEmit([]any{0, lvar}, __th_20)
-	__th_22 := xaCmodEmit([]any{9, "rt_call_clo"}, __th_21)
-	__th_23 := xaFinishTail(true, ctx, __th_22)
-	return alCons(ctx, __th_23)
+	return xaCmodEmit([]any{19, 5}, __th_18)
+}()
+	m2 := func() any {
+	if (tg == nil) {
+		return xaCmodEmit([]any{60, 11}, m1)
+	} else {
+		__th_1 := m1
+		__th_2 := xaCmodEmit([]any{4, 0, tg}, __th_1)
+		return xaCmodEmit([]any{7, "rt_tail_guard"}, __th_2)
+	}
+}()
+	__th_1 := m2
+	__th_2 := xaCmodEmit([]any{0, lvar}, __th_1)
+	__th_3 := xaCmodEmit([]any{9, "rt_call_clo"}, __th_2)
+	__th_4 := xaFinishTail(true, ctx, __th_3)
+	return alCons(ctx, __th_4)
 }
 
 // Stage arguments beyond index 5 into `gs:[512+]` for an indirect fixed-arity tail jump.
@@ -8300,42 +8405,75 @@ func xaCgF64Builtin(hname any, binfo any, args any, argc any, intail any, ctx an
 	}
 }
 
-// Compile `(apply fn arg ... list)`, staging reverse-order arguments and using `xa-cg-apply-tail` for constant-stack tail calls.
-func xaCgApplyBuiltinOver(args any, intail any, ctx any, mod any) any {
-	argc := xaListLen(args)
-	saved := xaFnctxXfcslot(ctx)
-	sp := xaCtxAllocSlots(argc, ctx)
-	base := alHead(sp)
-	ctx1 := alTail(sp)
-	topsl := ((base + argc) - 1)
-	ev := xaCgEvalArgsRevSlots(args, topsl, ctx1, mod)
-	ctx2 := xaCtxRestoreCar(saved, ev)
-	m0 := xaClearMvIf2(intail, alTail(ev))
-	m1 := xaEmit(m0, movRi(7, argc))
-	m2 := xaEmit(m1, leaRm(6, 5, xaSlotOff(topsl)))
-	if (alEqual(intail, true) && (argc >= 2) && (xaCmodRetguard(m2) == nil) && (!(alTruthy(xaCgScalarReturnP(ctx2, m2)))) && (xaCmodXcmprof(m2) == nil)) {
-		return xaCgApplyTail(argc, topsl, ctx2, m2)
+// Flatten prefix arguments and trailing `(list ...)` elements from an `apply` call into a direct argument list.
+func xaCgApplySpreadArgs(args any, acc any) any {
+	if (alTail(args) == nil) {
+		return xaAppendFast(reverse(acc), alTail(alHead(args)))
 	} else {
-		m3 := xaEmit(m2, call("rt_b_apply"))
-		if alEqual(intail, 2) {
-			return alCons(ctx2, m3)
+		return xaCgApplySpreadArgs(alTail(args), alCons(alHead(args), acc))
+	}
+}
+
+// True when `(apply fn p... (list ...))` targets an unshadowed known user function with matching spread arity.
+func xaCgApplyDirectFnP(args any, ctx any, mod any) any {
+	if (pairp(args) && pairp(alTail(args)) && alTruthy(xaProperListP(args)) && symbolp(alHead(args)) && (!(alHead(args) == nil)) && (!(alEq(alHead(args), true)))) {
+		fnm := alStr(alHead(args))
+		l := alHead(reverse(args))
+		return alAnd((!alTruthy(xaBiAliasP(fnm))), func() any { return alAnd((xaLexLookup(fnm, xaFnctxXfcenv(ctx)) == nil), func() any { return alAnd(pairp(l), func() any { return alAnd(xaProperListP(l), func() any { return alAnd(symbolp(alHead(l)), func() any { return alAnd(alEqual(alStr(alHead(l)), "list"), func() any { return alAnd(xaUnshadowedBuiltinP("list", ctx, mod), func() any { return func() any {
+	frec := xaSbGetVal(fnm, xaCmodXcmfuns(mod))
+	return ((!(frec == nil)) && alEqual(xaListLen(xaCgApplySpreadArgs(alTail(args), nil)), nth(1, frec)))
+}() }) }) }) }) }) }) })
+	} else {
+		return nil
+	}
+}
+
+// Compile `(apply fn arg ... list)`, lowering known-fn `(list ...)` tail calls directly and using `xa-cg-apply-tail` for O(1) tail calls.
+func xaCgApplyBuiltinOver(args any, intail any, ctx any, mod any) any {
+	if (alEqual(intail, true) && alTruthy(xaCgApplyDirectFnP(args, ctx, mod))) {
+		fnm := alStr(alHead(args))
+		frec := xaSbGetVal(fnm, xaCmodXcmfuns(mod))
+		sargs := xaCgApplySpreadArgs(alTail(args), nil)
+		return xaCgDefunCall(fnm, frec, sargs, intail, ctx, mod)
+	} else {
+		argc := xaListLen(args)
+		saved := xaFnctxXfcslot(ctx)
+		sp := xaCtxAllocSlots(argc, ctx)
+		base := alHead(sp)
+		ctx1 := alTail(sp)
+		topsl := ((base + argc) - 1)
+		ev := xaCgEvalArgsRevSlots(args, topsl, ctx1, mod)
+		ctx2 := xaCtxRestoreCar(saved, ev)
+		m0 := xaClearMvIf2(intail, alTail(ev))
+		m1 := xaEmit(m0, movRi(7, argc))
+		m2 := xaEmit(m1, leaRm(6, 5, xaSlotOff(topsl)))
+		tg := xaCgTailGuardCode(xaCmodRetguard(m2), xaCgScalarReturnP(ctx2, m2))
+		if (alEqual(intail, true) && (argc >= 2) && (!(alEq(tg, alSym("unsupported")))) && (xaCmodXcmprof(m2) == nil) && (xaFnctxXfcleaf(ctx2) == nil)) {
+			return xaCgApplyTail(argc, topsl, tg, ctx2, m2)
 		} else {
-			return alCons(ctx2, xaFinishTail(intail, ctx2, m3))
+			m3 := xaEmit(m2, call("rt_b_apply"))
+			if alEqual(intail, 2) {
+				return alCons(ctx2, m3)
+			} else {
+				return alCons(ctx2, xaFinishTail(intail, ctx2, m3))
+			}
 		}
 	}
 }
 
 // Tail-position apply: rt_apply_tp stages a fixed-arity closure call into the argument registers (r10 = closure);
-// the frame is then torn down exactly like xa-cg-indirect-tail and the callee is entered with a jump, so apply in tail
-// position runs in constant stack. Anything it declines (variadic/builtin-variadic target, arity mismatch, improper or
-// long list, non-closure) takes the ordinary rt_b_apply call, which also raises the precise error. Under --profile the
-// ordinary call is always used (the profiler exit sequence would clobber the staged argument registers).
-func xaCgApplyTail(argc any, topsl any, ctx any, mod any) any {
+// the frame is then torn down and entered with a jump (or via rt_tail_guard when a return-type guard or
+// single-value truncation applies), keeping tail apply O(1) stack. Anything declined falls back to rt_b_apply.
+func xaCgApplyTail(argc any, topsl any, tg any, ctx any, mod any) any {
 	lp := xaCmodLabel(".Lap_fb_", mod)
 	lfb := alHead(lp)
 	lp2 := xaCmodLabel(".Lap_mv_", alTail(lp))
 	lmv := alHead(lp2)
-	return alCons(ctx, xaEmit(xaEmit(alTail(lp2), call("rt_apply_tp")), cmpRi(0, 0), jcc("e", lfb), movRm(11, 10, 4), movRm(15, 5, -32), movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5), jmpR(11), label(lfb), movRi(7, argc), leaRm(6, 5, xaSlotOff(topsl)), call("rt_b_apply"), movRgs(9, 224), cmpRr(9, 4), jcc("ne", lmv), leaRm(9, 5, 16), movGsr(224, 9), label(lmv), xaFinishTail(true, ctx)))
+	m1 := xaEmit(xaEmit(alTail(lp2), call("rt_apply_tp")), cmpRi(0, 0), jcc("e", lfb), movRm(11, 10, 4), movRm(15, 5, -32), movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5))
+	m2 := func() any { if (tg == nil) { return xaEmit(m1, jmpR(11)) }; return xaEmit(m1, movRi(0, tg), jmp("rt_tail_guard")) }()
+	m3 := xaEmit(m2, label(lfb), movRi(7, argc), leaRm(6, 5, xaSlotOff(topsl)), call("rt_b_apply"))
+	m4 := func() any { if (tg == nil) { return xaEmit(m3, movRgs(9, 224), cmpRr(9, 4), jcc("ne", lmv), leaRm(9, 5, 16), movGsr(224, 9), label(lmv)) }; return m3 }()
+	return alCons(ctx, xaFinishTail(true, ctx, m4))
 }
 
 // Emit a 0-argument runtime helper call and finalize tail position.

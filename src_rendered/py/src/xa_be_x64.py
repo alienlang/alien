@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 389 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 390 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5382,9 +5382,63 @@ def xa_be_x64_emit_mv_fwd_epilogue(fr, st):
     __th_9 = xa_be_x64_emit_epilogue(fr, __th_8)
     return xa_be_x64_emit([21], __th_9)
 
-# Lower tailcall.clo: inline tag-4/arity check + true tail jump for matching closures,
-# falling back to GC-staged rt_call_clo + MV-forwarding epilogue for variadic or mismatched calls.
-def xa_be_x64_emit_tailcall_clo(args, air_fn, ctx, st):
+# Map an AIR tailcall `(attr ret-guard <kind>)` attribute to its x86-64 `rt_tail_guard` descriptor code (0..21), or nil.
+def xa_be_x64_retguard_code(attrs):
+    a = xa_air_v_get_attr(attrs, "ret-guard")
+    if (a is None):
+        return None
+    else:
+        k = tail(a)
+        if al_equal(k, "any"):
+            return 0
+        elif al_equal(k, "fix"):
+            return 1
+        elif al_equal(k, "f64"):
+            return 2
+        elif (al_equal(k, "string") or al_equal(k, "str")):
+            return 3
+        elif (al_equal(k, "symbol") or al_equal(k, "sym")):
+            return 4
+        elif al_equal(k, "pair"):
+            return 5
+        elif al_equal(k, "list"):
+            return 6
+        elif al_equal(k, "vec"):
+            return 7
+        elif al_equal(k, "map"):
+            return 8
+        elif (al_equal(k, "closure") or al_equal(k, "clo") or al_equal(k, "fn")):
+            return 9
+        elif al_equal(k, "slice"):
+            return 10
+        elif al_equal(k, "pid"):
+            return 11
+        elif al_equal(k, "i64-vec"):
+            return 12
+        elif al_equal(k, "f64-vec"):
+            return 13
+        elif al_equal(k, "f32-vec"):
+            return 14
+        elif al_equal(k, "i32-vec"):
+            return 15
+        elif al_equal(k, "u8-vec"):
+            return 16
+        elif al_equal(k, "number"):
+            return 17
+        elif al_equal(k, "bigint"):
+            return 18
+        elif al_equal(k, "future"):
+            return 19
+        elif al_equal(k, "raw-f64-struct"):
+            return 20
+        elif al_equal(k, "raw-i64-struct"):
+            return 21
+        else:
+            return None
+
+# Lower tailcall.clo: inline tag-4/arity check + true tail jump (or rt_tail_guard) for matching closures,
+# falling back to GC-staged rt_call_clo + MV-forwarding or ret-guard epilogue for variadic or mismatched calls.
+def xa_be_x64_emit_tailcall_clo(args, attrs, air_fn, ctx, st):
     op_clo = head(args)
     cargs = tail(args)
     argc = xa_list_len(cargs)
@@ -5393,6 +5447,7 @@ def xa_be_x64_emit_tailcall_clo(args, air_fn, ctx, st):
     vmap = al_at(ctx, 3)
     data_map = al_at(ctx, 1)
     valtbl = xa_air_fn_valtbl(air_fn)
+    tg = xa_be_x64_retguard_code(attrs)
     lslow_r = xa_be_x64_new_lbl(".Ltcslw_", st)
     lslow = head(lslow_r)
     st0 = tail(lslow_r)
@@ -5400,9 +5455,18 @@ def xa_be_x64_emit_tailcall_clo(args, air_fn, ctx, st):
     clo_pair = ([cons("r10", loc_map.get(vmap.get(xa_air_v_op_arg1(op_clo))))] if al_eq(xa_air_v_op_tag(op_clo), sym("var")) else None)
     st2 = xa_be_x64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st1)
     st3 = (st2 if al_eq(xa_air_v_op_tag(op_clo), sym("var")) else xa_be_x64_load_op_gpr(op_clo, 10, loc_map, vmap, fr, None, data_map, st2))
-    st4 = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: xa_be_x64_emit([60, 11], __th_4))(xa_be_x64_emit([2, 11, 10, 4], __th_3)))(xa_be_x64_emit_epilogue(fr, __th_2)))(xa_be_x64_emit_prof_exit(fr, __th_1)))(st3)
+    st4a = (lambda __th_1: (lambda __th_2: (lambda __th_3: xa_be_x64_emit([2, 11, 10, 4], __th_3))(xa_be_x64_emit_epilogue(fr, __th_2)))(xa_be_x64_emit_prof_exit(fr, __th_1)))(st3)
+    st4 = (xa_be_x64_emit([60, 11], st4a) if (tg is None) else (lambda __th_1: (lambda __th_2: xa_be_x64_emit([7, "rt_tail_guard"], __th_2))(xa_be_x64_emit([4, 0, tg], __th_1)))(st4a))
     st5 = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: (lambda __th_5: (lambda __th_6: (lambda __th_7: (lambda __th_8: (lambda __th_9: xa_be_x64_scrub_stage_slots(argc, fr, __th_9))(xa_be_x64_emit([9, "rt_call_clo"], __th_8)))(xa_be_x64_emit([71, 224, 11], __th_7)))(xa_be_x64_emit([4, 11, 0], __th_6)))(xa_be_x64_emit(([4, 2, 0] if al_num_eq(argc, 0) else [14, 2, 5, xa_be_x64_stage_argv_off(fr, argc)]), __th_5)))(xa_be_x64_emit([4, 6, argc], __th_4)))(xa_be_x64_load_op_gpr(op_clo, 7, loc_map, vmap, fr, None, data_map, __th_3)))(xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, __th_2)))(xa_be_x64_emit([0, lslow], __th_1)))(st4)
-    return xa_be_x64_emit_mv_fwd_epilogue(fr, st5)
+    if (tg is None):
+        return xa_be_x64_emit_mv_fwd_epilogue(fr, st5)
+    else:
+        __th_1 = st5
+        __th_2 = xa_be_x64_emit([4, 11, tg], __th_1)
+        __th_3 = xa_be_x64_emit([9, "rt_tail_guard_chk"], __th_2)
+        __th_4 = xa_be_x64_emit_prof_exit(fr, __th_3)
+        __th_5 = xa_be_x64_emit_epilogue(fr, __th_4)
+        return xa_be_x64_emit([21], __th_5)
 
 # Lower a sparse `switch` terminator as a linear chain of compare-and-branch arm checks.
 def xa_be_x64_emit_switch_arms(src_bid, op_scrut, scrut_val_p, arms, def_bref, next_bid, air_fn, ctx, st):
@@ -5947,33 +6011,43 @@ def xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st):
         elif (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
             cname = xa_air_v_callee_name(args)
             flbl = xa_be_x64_fn_lbl(cname, fn_lbl_map)
-            __th_1 = st
-            __th_2 = xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1)
-            __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2)
-            __th_4 = xa_be_x64_emit_epilogue(fr, __th_3)
-            return xa_be_x64_emit([7, flbl], __th_4)
+            tg = xa_be_x64_retguard_code(xa_air_term_attrs(term))
+            st1 = (lambda __th_1: (lambda __th_2: (lambda __th_3: xa_be_x64_emit_epilogue(fr, __th_3))(xa_be_x64_emit_prof_exit(fr, __th_2)))(xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1)))(st)
+            if (tg is None):
+                return xa_be_x64_emit([7, flbl], st1)
+            else:
+                __th_1 = st1
+                __th_2 = xa_be_x64_emit([15, 11, flbl], __th_1)
+                __th_3 = xa_be_x64_emit([4, 0, tg], __th_2)
+                return xa_be_x64_emit([7, "rt_tail_guard"], __th_3)
         elif al_equal(opstr, "tailcall.clo"):
-            return xa_be_x64_emit_tailcall_clo(args, air_fn, ctx, st)
+            return xa_be_x64_emit_tailcall_clo(args, xa_air_term_attrs(term), air_fn, ctx, st)
         elif al_equal(opstr, "tailcall.rt"):
             rt_name = xa_air_v_callee_name(args)
             cargs = tail(args)
             var_p = xa_be_x64_rt_variadic_p(rt_name)
+            tg = xa_be_x64_retguard_code(xa_air_term_attrs(term))
             if al_truthy(var_p):
                 argc = xa_list_len(cargs)
-                __th_1 = st
-                __th_2 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, __th_1)
-                __th_3 = xa_be_x64_emit([4, 7, argc], __th_2)
-                __th_4 = xa_be_x64_emit(([4, 6, 0] if al_num_eq(argc, 0) else [14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)]), __th_3)
-                __th_5 = xa_be_x64_emit([150, 224, 0], __th_4)
-                __th_6 = xa_be_x64_emit([9, rt_name], __th_5)
-                __th_7 = xa_be_x64_scrub_stage_slots(argc, fr, __th_6)
-                return xa_be_x64_emit_mv_fwd_epilogue(fr, __th_7)
+                st1 = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: (lambda __th_5: (lambda __th_6: xa_be_x64_scrub_stage_slots(argc, fr, __th_6))(xa_be_x64_emit([9, rt_name], __th_5)))(xa_be_x64_emit([150, 224, 0], __th_4)))(xa_be_x64_emit(([4, 6, 0] if al_num_eq(argc, 0) else [14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)]), __th_3)))(xa_be_x64_emit([4, 7, argc], __th_2)))(xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, __th_1)))(st)
+                if (tg is None):
+                    return xa_be_x64_emit_mv_fwd_epilogue(fr, st1)
+                else:
+                    __th_1 = st1
+                    __th_2 = xa_be_x64_emit([4, 11, tg], __th_1)
+                    __th_3 = xa_be_x64_emit([9, "rt_tail_guard_chk"], __th_2)
+                    __th_4 = xa_be_x64_emit_prof_exit(fr, __th_3)
+                    __th_5 = xa_be_x64_emit_epilogue(fr, __th_4)
+                    return xa_be_x64_emit([21], __th_5)
             else:
-                __th_1 = st
-                __th_2 = xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1)
-                __th_3 = xa_be_x64_emit_prof_exit(fr, __th_2)
-                __th_4 = xa_be_x64_emit_epilogue(fr, __th_3)
-                return xa_be_x64_emit([7, rt_name], __th_4)
+                st1 = (lambda __th_1: (lambda __th_2: (lambda __th_3: xa_be_x64_emit_epilogue(fr, __th_3))(xa_be_x64_emit_prof_exit(fr, __th_2)))(xa_be_x64_emit_fixed_args_setup(cargs, None, valtbl, loc_map, vmap, fr, data_map, __th_1)))(st)
+                if (tg is None):
+                    return xa_be_x64_emit([7, rt_name], st1)
+                else:
+                    __th_1 = st1
+                    __th_2 = xa_be_x64_emit([15, 11, rt_name], __th_1)
+                    __th_3 = xa_be_x64_emit([4, 0, tg], __th_2)
+                    return xa_be_x64_emit([7, "rt_tail_guard"], __th_3)
         elif al_equal(opstr, "h.catch-ret"):
             m = xa_list_len(args)
             if al_num_eq(m, 0):

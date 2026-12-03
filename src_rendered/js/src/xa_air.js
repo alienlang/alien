@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 491 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 494 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -5985,7 +5989,8 @@ function xaAirVCheckInstsStruct(insts, i, n, b, seenNonRefine, blocks, blkidx, v
     const b8 = (al_truthy(xaAirVIsConsumingP(inst)) ? 8n : 0n);
     const b16 = (al_truthy(xaAirVHasFactP(facts, "unique")) ? 16n : 0n);
     const nmask = (fmask1 | ((b1 | b2) | ((b4 | b8) | b16)));
-    const e4 = xaAirVCheckFactsList(facts, fnName, blkName, src, ("inst " + opstr), e3);
+    const e4a = xaAirVCheckFactsList(facts, fnName, blkName, src, ("inst " + opstr), e3);
+    const e4 = ((xaAirVGetAttr(attrs, "ret-guard") === null) ? e4a : xaAirVPushErr(e4a, fnName, blkName, src, ("ret-guard attribute is only valid on tailcall terminators, not " + opstr)));
     const isCatchEnt = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
     const e5 = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, isCatchEnt, e4);
     const e6 = ((al_equal(opstr, "h.const") || al_equal(opstr, "h.refine") || (al_truthy(xaAirVHasImmDataArgP(args)) && (al_equal(opstr, "l.addr") || al_equal(opstr, "l.tag") || al_equal(opstr, "l.copy")))) ? (() => {
@@ -6012,6 +6017,38 @@ function xaAirVCheckInstsStruct(insts, i, n, b, seenNonRefine, blocks, blkidx, v
   }
 }
 
+/** Returns true when every element of a return/parameter type list is tagged `val`. */
+function xaAirVAllValTypesP(ts) {
+  if ((ts === null)) {
+    return true;
+  } else if (al_truthy(xaAirVTypeIsP(head(ts), "val"))) {
+    return xaAirVAllValTypesP(tail(ts));
+  } else {
+    return null;
+  }
+}
+
+/** Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes. */
+function xaAirVRetGuardKindValidP(k) {
+  return (stringp(k) && (al_equal(k, "any") || (al_equal(k, "fix") || (al_equal(k, "f64") || (al_equal(k, "string") || (al_equal(k, "symbol") || (al_equal(k, "pair") || (al_equal(k, "list") || (al_equal(k, "vec") || (al_equal(k, "map") || (al_equal(k, "closure") || (al_equal(k, "slice") || (al_equal(k, "pid") || (al_equal(k, "i64-vec") || (al_equal(k, "f64-vec") || (al_equal(k, "f32-vec") || (al_equal(k, "i32-vec") || (al_equal(k, "u8-vec") || (al_equal(k, "number") || (al_equal(k, "bigint") || (al_equal(k, "future") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))))))))))))))))))))));
+}
+
+/** Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results. */
+function xaAirVRtReturnsValP(cname, fnMap) {
+  const callee = ((cname === null) ? null : xaSbGetVal(cname, fnMap));
+  if ((!(callee === null))) {
+    return xaAirVAllValTypesP(xaAirFnRets(callee));
+  } else if ((!stringp(cname))) {
+    return null;
+  } else if ((al_equal(cname, "rt_call_clo") || al_equal(cname, "rt_call_clo_vec"))) {
+    return true;
+  } else if (((al_len(cname) >= 5n) && al_equal(al_sub(cname, 0n, 5n), "rt_b_"))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
 /** Verifies a block's terminator opcode, arity, operands, ret/catch-ret ABI limits, br/switch/trap, and tailcall sigs. */
 function xaAirVCheckTermStruct(term, blocks, blkidx, valtbl, dataMap, fnMap, fnRets, fnName, blkName, errs) {
   if ((term === null)) {
@@ -6031,7 +6068,8 @@ function xaAirVCheckTermStruct(term, blocks, blkidx, valtbl, dataMap, fnMap, fnR
   const eb = (((nargs >= minA) && ((maxA === null) || (maxA < 0n) || (nargs <= maxA))) ? ea : xaAirVPushErr(ea, fnName, blkName, src, xaCat5("Terminator arg count mismatch for ", opstr, ": got ", String(nargs), xaCat5(", expected [", String(minA), "..", String(maxA), "]"))));
   return eb;
 })());
-    const e2 = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, null, e1);
+    const e2a = xaAirVCheckOpList(args, blocks, blkidx, valtbl, dataMap, fnName, blkName, src, null, e1);
+    const e2 = (((!al_truthy(xaAirVTailcallOpP(opstr))) && (!(xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard") === null))) ? xaAirVPushErr(e2a, fnName, blkName, src, ("ret-guard attribute is only valid on tailcall terminators, not " + opstr)) : e2a);
     const e3 = (al_equal(opstr, "ret") ? (() => {
   const mvc = xaAirVCountMvOps(args, valtbl, 0n, 0n);
   const ea = xaAirVCheckMvCounts(head(mvc), tail(mvc), "ret", fnName, blkName, src, e2);
@@ -6065,7 +6103,20 @@ function xaAirVCheckTermStruct(term, blocks, blkidx, valtbl, dataMap, fnMap, fnR
 })() : e2) : (al_equal(opstr, "trap") ? xaAirVCheckTrapTerm(args, fnName, blkName, src, e2) : (al_truthy(xaAirVTailcallOpP(opstr)) ? (() => {
   const xargs = (al_equal(opstr, "tailcall.rt") ? ((al_equal(xaAirVCalleeName(args), "rt_b_funcall") && pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null) : (pairp(args) ? tail(args) : null));
   const exqw = ((xargs === null) ? 0n : xaAirVExtraQwordsOps(xargs, valtbl, 0n, 0n, 0n));
-  const ea = xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e2);
+  const ea0 = xaAirVCheckExtraArgs(exqw, opstr, fnName, blkName, src, e2);
+  const rgA = xaAirVGetAttr(xaAirTermAttrs(term), "ret-guard");
+  const ea = ((rgA === null) ? ea0 : (() => {
+  const rk = tail(rgA);
+  const curFn = xaSbGetVal(fnName, fnMap);
+  const vrP = ((curFn === null) ? null : xaAirVHasAttrP(xaAirFnAttrs(curFn), "var-results"));
+  if ((!al_truthy(xaAirVRetGuardKindValidP(rk)))) {
+    return xaAirVPushErr(ea0, fnName, blkName, src, ("Invalid ret-guard kind on " + opstr));
+  } else if ((al_truthy(vrP) || (!(pairp(fnRets) && (tail(fnRets) === null) && al_truthy(xaAirVTypeIsP(head(fnRets), "val")))))) {
+    return xaAirVPushErr(ea0, fnName, blkName, src, (opstr + " ret-guard requires single val return signature"));
+  } else {
+    return ea0;
+  }
+})());
   if ((al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) {
     const cname = xaAirVCalleeName(args);
     const callee = ((cname === null) ? null : xaSbGetVal(cname, fnMap));
@@ -6073,7 +6124,27 @@ function xaAirVCheckTermStruct(term, blocks, blkidx, valtbl, dataMap, fnMap, fnR
       return ea;
     } else {
       const eb = xaAirVCheckCallSigArgs(tail(args), xaAirFnParams(callee), 0n, cname, valtbl, fnName, blkName, src, opstr, ea);
-      return xaAirVCheckTypeListsMatch(xaAirFnRets(callee), fnRets, 0n, cname, fnName, blkName, src, opstr, eb);
+      if ((!(rgA === null))) {
+        if (al_truthy(xaAirVAllValTypesP(xaAirFnRets(callee)))) {
+          return eb;
+        } else {
+          return xaAirVPushErr(eb, fnName, blkName, src, xaCat4(opstr, " to ", cname, " ret-guard callee must return val results"));
+        }
+      } else {
+        const creTs = xaAirFnRets(callee);
+        if ((al_truthy(xaAirVAllValTypesP(creTs)) && al_truthy(xaAirVAllValTypesP(fnRets)) && (xaListLen(creTs) <= xaListLen(fnRets)))) {
+          return eb;
+        } else {
+          return xaAirVCheckTypeListsMatch(creTs, fnRets, 0n, cname, fnName, blkName, src, opstr, eb);
+        }
+      }
+    }
+  } else if ((al_equal(opstr, "tailcall.rt") && (!(rgA === null)))) {
+    const cname = xaAirVCalleeName(args);
+    if (al_truthy(xaAirVRtReturnsValP(cname, fnMap))) {
+      return ea;
+    } else {
+      return xaAirVPushErr(ea, fnName, blkName, src, ("tailcall.rt ret-guard target must return tagged val: " + String(cname)));
     }
   } else {
     return ea;
@@ -8697,10 +8768,12 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
     return ec;
   }
 })());
+  const rgA = xaAirVGetAttr(attrs, "ret-guard");
+  const rgTrap = (((!(rgA === null)) && (!(al_equal(tail(rgA), "any")))) ? 32n : 0n);
   if (al_truthy(xaAirVCallOpP(opstr))) {
     const cname = xaAirVCalleeName(args);
     const isNontail = (al_equal(opstr, "call") || al_equal(opstr, "call.u"));
-    const callTrap = (al_truthy(isNontail) ? 32n : 0n);
+    const callTrap = ((al_truthy(isNontail) ? 32n : 0n) | rgTrap);
     const callee = ((cname === null) ? null : xaSbGetVal(cname, fnMap));
     const recDiv = (al_equal(cname, fnName) ? 64n : 0n);
     if ((callee === null)) {
@@ -8719,13 +8792,13 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
       return cons(u2, e2);
     }
   } else if ((al_equal(opstr, "call.rt") || al_equal(opstr, "tailcall.rt"))) {
-    const callTrap = (al_equal(opstr, "call.rt") ? 32n : 0n);
+    const callTrap = ((al_equal(opstr, "call.rt") ? 32n : 0n) | rgTrap);
     const u1 = ((al_truthy(privP) && al_truthy(hasAttrEff)) ? ((usedEff | attrEff) | callTrap) : (((usedEff | opEff) | attrEff) | callTrap));
     return cons(u1, e1);
   } else if ((al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call"))) {
     return cons((((usedEff | opEff) | attrEff) | 32n), e1);
   } else {
-    return cons(((usedEff | opEff) | attrEff), e1);
+    return cons((((usedEff | opEff) | attrEff) | rgTrap), e1);
   }
 }
 
