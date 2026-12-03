@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1842 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1846 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -5358,6 +5358,19 @@ func xaMacAdtSubOne(fargs any, hasg any, guard any, body any, vsym any, stbl any
 	}
 }
 
+// Bounded AST node counter. Walk each cdr spine directly and queue only nested pair heads.
+func xaMacCountNodesSpine(e any, stk any, cnt any, maxcnt any) any {
+	if (cnt > maxcnt) {
+		return cnt
+	} else if (!pairp(e)) {
+		return xaMacCountNodesLim(stk, (cnt + 1), maxcnt)
+	} else if pairp(alHead(e)) {
+		return xaMacCountNodesSpine(alTail(e), alCons(alHead(e), stk), (cnt + 1), maxcnt)
+	} else {
+		return xaMacCountNodesSpine(alTail(e), stk, (cnt + 2), maxcnt)
+	}
+}
+
 // Bounded explicit-stack AST node counter used to short-circuit sandbox size checks.
 func xaMacCountNodesLim(stk any, cnt any, maxcnt any) any {
 	if (stk == nil) {
@@ -5365,13 +5378,7 @@ func xaMacCountNodesLim(stk any, cnt any, maxcnt any) any {
 	} else if (cnt > maxcnt) {
 		return cnt
 	} else {
-		e := alHead(stk)
-		rem := alTail(stk)
-		if pairp(e) {
-			return xaMacCountNodesLim(alCons(alHead(e), alCons(alTail(e), rem)), (cnt + 1), maxcnt)
-		} else {
-			return xaMacCountNodesLim(rem, (cnt + 1), maxcnt)
-		}
+		return xaMacCountNodesSpine(alHead(stk), alTail(stk), cnt, maxcnt)
 	}
 }
 
@@ -6563,16 +6570,44 @@ func xaMacTypedParams(params any, rebound any, acc any) any {
 	}
 }
 
-// Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
-// `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+// Scopes a definition body's macro table with typed parameters that are never rebound. Untyped definitions
+// cannot contribute an ADT type argument, so they do not need a whole-body binder scan.
 func xaMacDefScopeStbl(params any, body any, stbl any) any {
-	return xaAvlPut(" ?mtparams", xaMacTypedParams(params, xaMacBodyBinders(body, nil), nil), stbl)
+	typed := xaMacTypedParams(params, nil, nil)
+	scoped := func() any {
+	if (typed == nil) {
+		return nil
+	} else {
+		rebound := xaMacBodyBinders(body, nil)
+		if (rebound == nil) {
+			return typed
+		} else {
+			return xaMacTypedParams(params, rebound, nil)
+		}
+	}
+}()
+	return xaAvlPut(" ?mtparams", scoped, stbl)
 }
 
-// Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
-// `defun`/`defun-local`, and expanding bodies.
-func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
-	_sbx := xaMacSbxChk(acc, stbl)
+// Count only the new output spine cells and their forms. Its unchanged suffix is already counted.
+func xaMacTopCountNew(acc any, prev any, cnt any, lim any) any {
+	if (cnt > lim) {
+		panic("Sandbox error: expanded expression too large")
+	} else if alEq(acc, prev) {
+		return cnt
+	} else {
+		return xaMacTopCountNew(alTail(acc), prev, xaMacCountNodesSpine(alHead(acc), nil, (cnt + 1), lim), lim)
+	}
+}
+
+// Check the size of newly emitted forms before expanding the next top-level form.
+func xaMacTopNext(forms any, stbl any, gid any, acc any, prev any, lim any, cnt any) any {
+	n := func() any { if (lim == nil) { return cnt }; return xaMacTopCountNew(acc, prev, cnt, lim) }()
+	return xaMacExpandTopCounted(forms, stbl, gid, acc, lim, n)
+}
+
+// Iterate the top-level expansion, retaining the sandbox node count across steps.
+func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt any) any {
 	if (forms == nil) {
 		return reverse(acc)
 	} else {
@@ -6581,18 +6616,18 @@ func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
 		if (pairp(f) && symbolp(alHead(f))) {
 			hn := alStr(alHead(f))
 			if (alEqual(hn, "defstruct") || alEqual(hn, "struct")) {
-				return xaMacExpandTopLoop(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc))
+				return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt)
 			} else if alEqual(hn, "data") {
-				return xaMacExpandTopLoop(rem, stbl, gid, xaMacExpandData(f, stbl, acc))
+				return xaMacTopNext(rem, stbl, gid, xaMacExpandData(f, stbl, acc), acc, lim, cnt)
 			} else if (alEqual(hn, "export") || alEqual(hn, "__xa_mod_priv_meta")) {
-				return xaMacExpandTopLoop(rem, stbl, gid, alCons(f, acc))
+				return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 			} else if alEqual(hn, "__xa_mod_top") {
 				inner := nth(2, f)
 				if (xaMacHasMatchLoop([]any{inner}) == nil) {
-					return xaMacExpandTopLoop(rem, stbl, gid, alCons(f, acc))
+					return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 				} else {
 					rw := xaMacRwEval(inner, nil, stbl, gid)
-					return xaMacExpandTopLoop(rem, stbl, alTail(rw), alCons([]any{alSym("__xa_mod_top"), nth(1, f), alHead(rw)}, acc))
+					return xaMacTopNext(rem, stbl, alTail(rw), alCons([]any{alSym("__xa_mod_top"), nth(1, f), alHead(rw)}, acc), acc, lim, cnt)
 				}
 			} else if (alEqual(hn, "defun") || alEqual(hn, "defun-local") || alEqual(hn, "def") || alEqual(hn, "def-")) {
 				normhd := func() any { if (alEqual(hn, "def") || alEqual(hn, "defun")) { return alSym("defun") }; return alSym("defun-local") }()
@@ -6614,7 +6649,7 @@ func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
 				bodyNeeds := xaMacHasMatchLoop(body)
 				if ((bodyNeeds == nil) && (xaMacParamsNeedP(nth(2, f)) == nil) && (xaMacRetNeedsP(hasret, rawret) == nil)) {
 					nf := func() any { if (alEqual(hn, "def") || alEqual(hn, "def-")) { return alCons(normhd, alTail(f)) }; return f }()
-					return xaMacExpandTopLoop(rem, stbl, gid, alCons(nf, acc))
+					return xaMacTopNext(rem, stbl, gid, alCons(nf, acc), acc, lim, cnt)
 				} else {
 					rwp := xaMacRwParamPreds(nth(2, f), fnstbl, gid, nil)
 					rwr := xaMacRwRetPred(hasret, rawret, fnstbl, alTail(rwp))
@@ -6622,20 +6657,32 @@ func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
 					withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, alHead(rw)) }; return alHead(rw) }()
 					nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(alHead(rwr), withcap)) }; return withcap }()
 					nf := alCons(normhd, alCons(hdr, alCons(alHead(rwp), nrest)))
-					return xaMacExpandTopLoop(rem, stbl, alTail(rw), alCons(nf, acc))
+					return xaMacTopNext(rem, stbl, alTail(rw), alCons(nf, acc), acc, lim, cnt)
 				}
 			} else if (xaMacHasMatchLoop([]any{f}) == nil) {
-				return xaMacExpandTopLoop(rem, stbl, gid, alCons(f, acc))
+				return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 			} else {
 				rw := xaMacRwEval(f, nil, stbl, gid)
-				return xaMacExpandTopLoop(rem, stbl, alTail(rw), alCons(alHead(rw), acc))
+				return xaMacTopNext(rem, stbl, alTail(rw), alCons(alHead(rw), acc), acc, lim, cnt)
 			}
 		} else if (xaMacHasMatchLoop([]any{f}) == nil) {
-			return xaMacExpandTopLoop(rem, stbl, gid, alCons(f, acc))
+			return xaMacTopNext(rem, stbl, gid, alCons(f, acc), acc, lim, cnt)
 		} else {
 			rw := xaMacRwEval(f, nil, stbl, gid)
-			return xaMacExpandTopLoop(rem, stbl, alTail(rw), alCons(alHead(rw), acc))
+			return xaMacTopNext(rem, stbl, alTail(rw), alCons(alHead(rw), acc), acc, lim, cnt)
 		}
+	}
+}
+
+// Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
+func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
+	hit := xaAvlGet("__sbx_nodelim", stbl)
+	lim := alTail(hit)
+	cnt := func() any { if (hit == nil) { return 0 }; return xaMacCountNodesSpine(acc, nil, 0, lim) }()
+	if (alTruthy(hit) && (cnt > lim)) {
+		panic("Sandbox error: expanded expression too large")
+	} else {
+		return xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt)
 	}
 }
 

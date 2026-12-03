@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1842 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1846 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5447,6 +5447,19 @@ export function xaMacAdtSubOne(fargs: unknown, hasg: unknown, guard: unknown, bo
   }
 }
 
+/** Bounded AST node counter. Walk each cdr spine directly and queue only nested pair heads. */
+export function xaMacCountNodesSpine(e: unknown, stk: unknown, cnt: unknown, maxcnt: unknown): unknown {
+  if ((cnt > maxcnt)) {
+    return cnt;
+  } else if ((!pairp(e))) {
+    return xaMacCountNodesLim(stk, (cnt + 1n), maxcnt);
+  } else if (pairp(head(e))) {
+    return xaMacCountNodesSpine(tail(e), cons(head(e), stk), (cnt + 1n), maxcnt);
+  } else {
+    return xaMacCountNodesSpine(tail(e), stk, (cnt + 2n), maxcnt);
+  }
+}
+
 /** Bounded explicit-stack AST node counter used to short-circuit sandbox size checks. */
 export function xaMacCountNodesLim(stk: unknown, cnt: unknown, maxcnt: unknown): unknown {
   if ((stk === null)) {
@@ -5454,13 +5467,7 @@ export function xaMacCountNodesLim(stk: unknown, cnt: unknown, maxcnt: unknown):
   } else if ((cnt > maxcnt)) {
     return cnt;
   } else {
-    const e = head(stk);
-    const rem = tail(stk);
-    if (pairp(e)) {
-      return xaMacCountNodesLim(cons(head(e), cons(tail(e), rem)), (cnt + 1n), maxcnt);
-    } else {
-      return xaMacCountNodesLim(rem, (cnt + 1n), maxcnt);
-    }
+    return xaMacCountNodesSpine(head(stk), tail(stk), cnt, maxcnt);
   }
 }
 
@@ -6625,19 +6632,41 @@ export function xaMacTypedParams(params: unknown, rebound: unknown, acc: unknown
 }
 
 /**
- * Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
- * `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+ * Scopes a definition body's macro table with typed parameters that are never rebound. Untyped definitions
+ * cannot contribute an ADT type argument, so they do not need a whole-body binder scan.
  */
 export function xaMacDefScopeStbl(params: unknown, body: unknown, stbl: unknown): unknown {
-  return xaAvlPut(" ?mtparams", xaMacTypedParams(params, xaMacBodyBinders(body, null), null), stbl);
+  const typed = xaMacTypedParams(params, null, null);
+  const scoped = ((typed === null) ? null : (() => {
+  const rebound = xaMacBodyBinders(body, null);
+  if ((rebound === null)) {
+    return typed;
+  } else {
+    return xaMacTypedParams(params, rebound, null);
+  }
+})());
+  return xaAvlPut(" ?mtparams", scoped, stbl);
 }
 
-/**
- * Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
- * `defun`/`defun-local`, and expanding bodies.
- */
-export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
-  const _sbx = xaMacSbxChk(acc, stbl);
+/** Count only the new output spine cells and their forms. Its unchanged suffix is already counted. */
+export function xaMacTopCountNew(acc: unknown, prev: unknown, cnt: unknown, lim: unknown): unknown {
+  if ((cnt > lim)) {
+    throw new Error("Sandbox error: expanded expression too large");
+  } else if (al_eq(acc, prev)) {
+    return cnt;
+  } else {
+    return xaMacTopCountNew(tail(acc), prev, xaMacCountNodesSpine(head(acc), null, (cnt + 1n), lim), lim);
+  }
+}
+
+/** Check the size of newly emitted forms before expanding the next top-level form. */
+export function xaMacTopNext(forms: unknown, stbl: unknown, gid: unknown, acc: unknown, prev: unknown, lim: unknown, cnt: unknown): unknown {
+  const n = ((lim === null) ? cnt : xaMacTopCountNew(acc, prev, cnt, lim));
+  return xaMacExpandTopCounted(forms, stbl, gid, acc, lim, n);
+}
+
+/** Iterate the top-level expansion, retaining the sandbox node count across steps. */
+export function xaMacExpandTopCounted(forms: unknown, stbl: unknown, gid: unknown, acc: unknown, lim: unknown, cnt: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -6646,18 +6675,18 @@ export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, 
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = String(head(f));
       if ((al_equal(hn, "defstruct") || al_equal(hn, "struct"))) {
-        return xaMacExpandTopLoop(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc));
+        return xaMacTopNext(rem, stbl, gid, xaMacExpandDefstruct(f, stbl, acc), acc, lim, cnt);
       } else if (al_equal(hn, "data")) {
-        return xaMacExpandTopLoop(rem, stbl, gid, xaMacExpandData(f, stbl, acc));
+        return xaMacTopNext(rem, stbl, gid, xaMacExpandData(f, stbl, acc), acc, lim, cnt);
       } else if ((al_equal(hn, "export") || al_equal(hn, "__xa_mod_priv_meta"))) {
-        return xaMacExpandTopLoop(rem, stbl, gid, cons(f, acc));
+        return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
       } else if (al_equal(hn, "__xa_mod_top")) {
         const inner = nth(2n, f);
         if ((xaMacHasMatchLoop([inner]) === null)) {
-          return xaMacExpandTopLoop(rem, stbl, gid, cons(f, acc));
+          return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
         } else {
           const rw = xaMacRwEval(inner, null, stbl, gid);
-          return xaMacExpandTopLoop(rem, stbl, tail(rw), cons([sym("__xa_mod_top"), nth(1n, f), head(rw)], acc));
+          return xaMacTopNext(rem, stbl, tail(rw), cons([sym("__xa_mod_top"), nth(1n, f), head(rw)], acc), acc, lim, cnt);
         }
       } else if ((al_equal(hn, "defun") || al_equal(hn, "defun-local") || al_equal(hn, "def") || al_equal(hn, "def-"))) {
         const normhd = ((al_equal(hn, "def") || al_equal(hn, "defun")) ? sym("defun") : sym("defun-local"));
@@ -6675,7 +6704,7 @@ export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, 
         const bodyNeeds = xaMacHasMatchLoop(body);
         if (((bodyNeeds === null) && (xaMacParamsNeedP(nth(2n, f)) === null) && (xaMacRetNeedsP(hasret, rawret) === null))) {
           const nf = ((al_equal(hn, "def") || al_equal(hn, "def-")) ? cons(normhd, tail(f)) : f);
-          return xaMacExpandTopLoop(rem, stbl, gid, cons(nf, acc));
+          return xaMacTopNext(rem, stbl, gid, cons(nf, acc), acc, lim, cnt);
         } else {
           const rwp = xaMacRwParamPreds(nth(2n, f), fnstbl, gid, null);
           const rwr = xaMacRwRetPred(hasret, rawret, fnstbl, tail(rwp));
@@ -6683,20 +6712,32 @@ export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, 
           const withcap = (al_truthy(hascap) ? cons(rawcap, head(rw)) : head(rw));
           const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(head(rwr), withcap)) : withcap);
           const nf = cons(normhd, cons(hdr, cons(head(rwp), nrest)));
-          return xaMacExpandTopLoop(rem, stbl, tail(rw), cons(nf, acc));
+          return xaMacTopNext(rem, stbl, tail(rw), cons(nf, acc), acc, lim, cnt);
         }
       } else if ((xaMacHasMatchLoop([f]) === null)) {
-        return xaMacExpandTopLoop(rem, stbl, gid, cons(f, acc));
+        return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
       } else {
         const rw = xaMacRwEval(f, null, stbl, gid);
-        return xaMacExpandTopLoop(rem, stbl, tail(rw), cons(head(rw), acc));
+        return xaMacTopNext(rem, stbl, tail(rw), cons(head(rw), acc), acc, lim, cnt);
       }
     } else if ((xaMacHasMatchLoop([f]) === null)) {
-      return xaMacExpandTopLoop(rem, stbl, gid, cons(f, acc));
+      return xaMacTopNext(rem, stbl, gid, cons(f, acc), acc, lim, cnt);
     } else {
       const rw = xaMacRwEval(f, null, stbl, gid);
-      return xaMacExpandTopLoop(rem, stbl, tail(rw), cons(head(rw), acc));
+      return xaMacTopNext(rem, stbl, tail(rw), cons(head(rw), acc), acc, lim, cnt);
     }
+  }
+}
+
+/** Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output. */
+export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
+  const hit = xaAvlGet("__sbx_nodelim", stbl);
+  const lim = tail(hit);
+  const cnt = ((hit === null) ? 0n : xaMacCountNodesSpine(acc, null, 0n, lim));
+  if ((al_truthy(hit) && (cnt > lim))) {
+    throw new Error("Sandbox error: expanded expression too large");
+  } else {
+    return xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt);
   }
 }
 

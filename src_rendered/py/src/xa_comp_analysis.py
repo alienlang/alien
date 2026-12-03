@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1842 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1846 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4414,6 +4414,17 @@ def xa_mac_adt_sub_one(fargs, hasg, guard, body, vsym, stbl, gid, next_acc):
         vnames = reverse(xa_mac_avl_vals_stk([xa_mac_pat_flat_vars_loop(fargs, True, stbl, None)], None))
         return xa_mac_or_bind_once(fdisjs, vsym, True, vnames, hasg, guard, body, next_acc, stbl, gid, True)
 
+# Bounded AST node counter. Walk each cdr spine directly and queue only nested pair heads.
+def xa_mac_count_nodes_spine(e, stk, cnt, maxcnt):
+    if (cnt > maxcnt):
+        return cnt
+    elif (not pairp(e)):
+        return xa_mac_count_nodes_lim(stk, (cnt + 1), maxcnt)
+    elif pairp(head(e)):
+        return xa_mac_count_nodes_spine(tail(e), cons(head(e), stk), (cnt + 1), maxcnt)
+    else:
+        return xa_mac_count_nodes_spine(tail(e), stk, (cnt + 2), maxcnt)
+
 # Bounded explicit-stack AST node counter used to short-circuit sandbox size checks.
 def xa_mac_count_nodes_lim(stk, cnt, maxcnt):
     if (stk is None):
@@ -4421,12 +4432,7 @@ def xa_mac_count_nodes_lim(stk, cnt, maxcnt):
     elif (cnt > maxcnt):
         return cnt
     else:
-        e = head(stk)
-        rem = tail(stk)
-        if pairp(e):
-            return xa_mac_count_nodes_lim(cons(head(e), cons(tail(e), rem)), (cnt + 1), maxcnt)
-        else:
-            return xa_mac_count_nodes_lim(rem, (cnt + 1), maxcnt)
+        return xa_mac_count_nodes_spine(head(stk), tail(stk), cnt, maxcnt)
 
 # Enforces the sandbox expansion size limit (`__sbx_nodelim`) to block exponential macro-expansion bombs.
 def xa_mac_sbx_chk(expr, stbl):
@@ -5355,15 +5361,29 @@ def xa_mac_typed_params(params, rebound, acc):
         nacc = (xa_avl_put(string_downcase(str(head(p))), nth(1, p), acc) if (pairp(p) and symbolp(head(p)) and (not (head(p) is None)) and pairp(tail(p)) and (xa_sb_has_p(string_downcase(str(head(p))), rebound) is None)) else acc)
         return xa_mac_typed_params(tail(params), rebound, nacc)
 
-# Scopes a definition body's macro table with its typed, never-rebound parameters under " ?mtparams", so a
-# `match` on such a parameter instantiates the ADT's type parameters from the declared (statically checked) type.
+# Scopes a definition body's macro table with typed parameters that are never rebound. Untyped definitions
+# cannot contribute an ADT type argument, so they do not need a whole-body binder scan.
 def xa_mac_def_scope_stbl(params, body, stbl):
-    return xa_avl_put(" ?mtparams", xa_mac_typed_params(params, xa_mac_body_binders(body, None), None), stbl)
+    typed = xa_mac_typed_params(params, None, None)
+    scoped = (None if (typed is None) else (lambda rebound: (typed if (rebound is None) else xa_mac_typed_params(params, rebound, None)))(xa_mac_body_binders(body, None)))
+    return xa_avl_put(" ?mtparams", scoped, stbl)
 
-# Top-level macro expansion pass lowering `defstruct`/`data`, normalizing `def`/`def-` to
-# `defun`/`defun-local`, and expanding bodies.
-def xa_mac_expand_top_loop(forms, stbl, gid, acc):
-    _sbx = xa_mac_sbx_chk(acc, stbl)
+# Count only the new output spine cells and their forms. Its unchanged suffix is already counted.
+def xa_mac_top_count_new(acc, prev, cnt, lim):
+    if (cnt > lim):
+        raise RuntimeError("Sandbox error: expanded expression too large")
+    elif al_eq(acc, prev):
+        return cnt
+    else:
+        return xa_mac_top_count_new(tail(acc), prev, xa_mac_count_nodes_spine(head(acc), None, (cnt + 1), lim), lim)
+
+# Check the size of newly emitted forms before expanding the next top-level form.
+def xa_mac_top_next(forms, stbl, gid, acc, prev, lim, cnt):
+    n = (cnt if (lim is None) else xa_mac_top_count_new(acc, prev, cnt, lim))
+    return xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, n)
+
+# Iterate the top-level expansion, retaining the sandbox node count across steps.
+def xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt):
     if (forms is None):
         return reverse(acc)
     else:
@@ -5372,18 +5392,18 @@ def xa_mac_expand_top_loop(forms, stbl, gid, acc):
         if (pairp(f) and symbolp(head(f))):
             hn = str(head(f))
             if (al_equal(hn, "defstruct") or al_equal(hn, "struct")):
-                return xa_mac_expand_top_loop(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc))
+                return xa_mac_top_next(rem, stbl, gid, xa_mac_expand_defstruct(f, stbl, acc), acc, lim, cnt)
             elif al_equal(hn, "data"):
-                return xa_mac_expand_top_loop(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc))
+                return xa_mac_top_next(rem, stbl, gid, xa_mac_expand_data(f, stbl, acc), acc, lim, cnt)
             elif (al_equal(hn, "export") or al_equal(hn, "__xa_mod_priv_meta")):
-                return xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+                return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             elif al_equal(hn, "__xa_mod_top"):
                 inner = nth(2, f)
                 if (xa_mac_has_match_loop([inner]) is None):
-                    return xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+                    return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
                 else:
                     rw = xa_mac_rw_eval(inner, None, stbl, gid)
-                    return xa_mac_expand_top_loop(rem, stbl, tail(rw), cons([sym("__xa_mod_top"), nth(1, f), head(rw)], acc))
+                    return xa_mac_top_next(rem, stbl, tail(rw), cons([sym("__xa_mod_top"), nth(1, f), head(rw)], acc), acc, lim, cnt)
             elif (al_equal(hn, "defun") or al_equal(hn, "defun-local") or al_equal(hn, "def") or al_equal(hn, "def-")):
                 normhd = (sym("defun") if (al_equal(hn, "def") or al_equal(hn, "defun")) else sym("defun-local"))
                 hdr = nth(1, f)
@@ -5397,7 +5417,7 @@ def xa_mac_expand_top_loop(forms, stbl, gid, acc):
                 body_needs = xa_mac_has_match_loop(body)
                 if ((body_needs is None) and (xa_mac_params_need_p(nth(2, f)) is None) and (xa_mac_ret_needs_p(hasret, rawret) is None)):
                     nf = (cons(normhd, tail(f)) if (al_equal(hn, "def") or al_equal(hn, "def-")) else f)
-                    return xa_mac_expand_top_loop(rem, stbl, gid, cons(nf, acc))
+                    return xa_mac_top_next(rem, stbl, gid, cons(nf, acc), acc, lim, cnt)
                 else:
                     rwp = xa_mac_rw_param_preds(nth(2, f), fnstbl, gid, None)
                     rwr = xa_mac_rw_ret_pred(hasret, rawret, fnstbl, tail(rwp))
@@ -5405,17 +5425,27 @@ def xa_mac_expand_top_loop(forms, stbl, gid, acc):
                     withcap = (cons(rawcap, head(rw)) if al_truthy(hascap) else head(rw))
                     nrest = (cons(sym("->"), cons(head(rwr), withcap)) if al_truthy(hasret) else withcap)
                     nf = cons(normhd, cons(hdr, cons(head(rwp), nrest)))
-                    return xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(nf, acc))
+                    return xa_mac_top_next(rem, stbl, tail(rw), cons(nf, acc), acc, lim, cnt)
             elif (xa_mac_has_match_loop([f]) is None):
-                return xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+                return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
             else:
                 rw = xa_mac_rw_eval(f, None, stbl, gid)
-                return xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(head(rw), acc))
+                return xa_mac_top_next(rem, stbl, tail(rw), cons(head(rw), acc), acc, lim, cnt)
         elif (xa_mac_has_match_loop([f]) is None):
-            return xa_mac_expand_top_loop(rem, stbl, gid, cons(f, acc))
+            return xa_mac_top_next(rem, stbl, gid, cons(f, acc), acc, lim, cnt)
         else:
             rw = xa_mac_rw_eval(f, None, stbl, gid)
-            return xa_mac_expand_top_loop(rem, stbl, tail(rw), cons(head(rw), acc))
+            return xa_mac_top_next(rem, stbl, tail(rw), cons(head(rw), acc), acc, lim, cnt)
+
+# Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
+def xa_mac_expand_top_loop(forms, stbl, gid, acc):
+    hit = xa_avl_get("__sbx_nodelim", stbl)
+    lim = tail(hit)
+    cnt = (0 if (hit is None) else xa_mac_count_nodes_spine(acc, None, 0, lim))
+    if (al_truthy(hit) and (cnt > lim)):
+        raise RuntimeError("Sandbox error: expanded expression too large")
+    else:
+        return xa_mac_expand_top_counted(forms, stbl, gid, acc, lim, cnt)
 
 # Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.
 def xa_internal_op_name_p(hn):
