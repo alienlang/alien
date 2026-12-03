@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 382 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 389 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9057,6 +9057,20 @@ export function xaBeX64CheckIrOpts(x86IrList: unknown, countedP: unknown, nGcSlo
   }
 }
 
+/**
+ * Value of the first push-i of a function's IR (its counted-frame header), or nil. At -O2 a header below n-gc-slots
+ * is the xa-gcd-run prologue (running or floor count); the checker then only requires it to cover the saved roots.
+ */
+export function xaBeX64IrFirstPushi(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((head(head(xs)) === 20n)) {
+    return nth(1n, head(xs));
+  } else {
+    return xaBeX64IrFirstPushi(tail(xs));
+  }
+}
+
 /** Run post-emission x86-64 IR verification with stack guard enforcement enabled. */
 export function xaBeX64CheckIr(x86IrList: unknown, countedP: unknown, nGcSlots: unknown): unknown {
   return xaBeX64CheckIrOpts(x86IrList, countedP, nGcSlots, null);
@@ -9828,8 +9842,152 @@ export function xaBeX64EmitFnBodyEx(airLFn: unknown, raRes: unknown, locMap: unk
   const irRaw = xaAppendFast(reverse(nth(0n, st3)), reverse(nth(1n, st3)));
   const sf = xaBeX64FnHasJtblOrFpP(blks, 0n, xaAirVNblks(blks), null, null);
   const irPeep = xaBeX64Peephole(irRaw, fr, head(sf), tail(sf));
-  const irList = xaBeX64TrimFrame(irPeep, fr);
+  const irList = xaBeX64Gcd(xaBeX64TrimFrame(irPeep, fr), fr, cmod1, nth(2n, st3), xaBeX64GcdLast(nth(1n, st3)));
   return cons(irList, nth(2n, st3));
+}
+
+/**
+ * Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
+ * mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional
+ * sub rsp. Returns (reversed-prefix-with-push-i-of-|ROOTS| raw-sub rest), or nil for any other shape.
+ */
+export function xaBeX64GcdSplit(xs: unknown, nTot: unknown, roots: unknown, k: unknown, phase: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    switch (phase) {
+      case 0n:
+      {
+        if ((head(ins) === 0n)) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 0n, cons(ins, acc));
+        } else if (al_equal(ins, [70n, 11n, 504n])) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 0n, cons(ins, acc));
+        } else if (al_equal(ins, [22n, 4n, 11n])) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 0n, cons(ins, acc));
+        } else if (al_equal(ins, [5n, "be", "rt_sb_stack_err"])) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 0n, cons(ins, acc));
+        } else if (al_equal(ins, [18n, 5n])) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 1n, cons(ins, acc));
+        } else {
+          return null;
+        }
+      }
+      case 1n:
+      {
+        if (al_equal(ins, [1n, 5n, 4n])) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 2n, cons(ins, acc));
+        } else {
+          return null;
+        }
+      }
+      case 2n:
+      {
+        if (al_equal(ins, [20n, nTot])) {
+          return xaBeX64GcdSplit(tail(xs), nTot, roots, k, 3n, cons([20n, k], acc));
+        } else {
+          return null;
+        }
+      }
+      case 3n:
+      {
+        if ((!(roots === null))) {
+          if (al_equal(ins, [18n, xaBeX64GprId(head(roots))])) {
+            return xaBeX64GcdSplit(tail(xs), nTot, tail(roots), k, 3n, cons(ins, acc));
+          } else {
+            return null;
+          }
+        } else {
+          return xaBeX64GcdSkipNils(xs, al_wrap((nTot - k)), acc);
+        }
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** Drop exactly n nil pushes (push-i 7) and an optional following sub rsp (see xa-be-x64-gcd-split). */
+export function xaBeX64GcdSkipNils(xs: unknown, n: unknown, acc: unknown): unknown {
+  if ((n > 0n)) {
+    if (((!(xs === null)) && al_equal(head(xs), [20n, 7n]))) {
+      return xaBeX64GcdSkipNils(tail(xs), al_wrap((n - 1n)), acc);
+    } else {
+      return null;
+    }
+  } else if (((!(xs === null)) && (head(head(xs)) === 12n) && al_equal(nth(1n, head(xs)), 4n) && numberp(nth(2n, head(xs))))) {
+    return [acc, nth(2n, head(xs)), tail(xs)];
+  } else {
+    return [acc, 0n, xs];
+  }
+}
+
+/**
+ * Running GC slot counts for a counted -O2 frame (see xa-gcd-run): the prologue pushes the saved-root count instead
+ * of n-tot and reserves the remaining GC slots without nil-filling them; count stores and nil fills precede the
+ * safepoints that need them. Returns IR unchanged when the prologue has another shape or the pass declines.
+ */
+export function xaBeX64Gcd(ir: unknown, fr: unknown, cmodIn: unknown, cmodOut: unknown, coldFirst: unknown): unknown {
+  if (((!al_truthy(xaBeX64FrCountedP(fr))) || al_truthy(xaBeX64FrFramelessP(fr)) || (!al_truthy(xaCmodO2P(cmodOut))))) {
+    return ir;
+  } else {
+    const nTot = xaBeX64FrNTot(fr);
+    const roots = xaBeX64FrSavedRoots(fr);
+    const k = xaListLen(roots);
+    const sp = ((k < nTot) ? xaBeX64GcdSplit(ir, nTot, roots, k, 0n, null) : null);
+    const dyn = ((sp === null) ? null : xaGcdRun([nth(2n, sp)], nTot, k, xaCmodXcmdata(cmodOut), xaCmodXcmdata(cmodIn), new Map(), xaBeX64GcdColdIdx(nth(2n, sp), coldFirst, 0n)));
+    if ((dyn === null)) {
+      return ir;
+    } else {
+      const sub = al_wrap((al_wrap((8n * al_wrap((nTot - k)))) + nth(1n, sp)));
+      const pre = xaBeX64GcdSetCount(nth(0n, sp), k, nth(2n, dyn), null);
+      const acc = ((sub > 0n) ? cons([12n, 4n, sub], pre) : pre);
+      return reverse(xaGcdRewrite(nth(2n, sp), null, 0n, nth(1n, dyn), xaGcdEmitFills(head(dyn), 0n, acc)));
+    }
+  }
+}
+
+/** Last element of a list (the first instruction of a reversed cold-code accumulator), or nil. */
+export function xaBeX64GcdLast(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((tail(xs) === null)) {
+    return head(xs);
+  } else {
+    return xaBeX64GcdLast(tail(xs));
+  }
+}
+
+/**
+ * Index in XS of the label instruction COLD-FIRST that starts the out-of-line cold code (xa-gcd-run treats safepoints
+ * from there on as slow paths), or a huge index when it is absent or not a label.
+ */
+export function xaBeX64GcdColdIdx(xs: unknown, coldFirst: unknown, i: unknown): unknown {
+  if (((xs === null) || (!pairp(coldFirst)) || (!(al_eq(head(coldFirst), 0n))))) {
+    return 1073741824n;
+  } else if ((al_eq(head(head(xs)), 0n) && al_equal(head(xs), coldFirst))) {
+    return i;
+  } else {
+    return xaBeX64GcdColdIdx(tail(xs), coldFirst, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Replace the prologue header push-i of the split prefix (a reversed list holding exactly one (20 k)) by the count
+ * xa-gcd-run chose (k in running mode, the largest needed count in static mode).
+ */
+export function xaBeX64GcdSetCount(xs: unknown, k: unknown, c: unknown, acc: unknown): unknown {
+  if ((k === c)) {
+    return xs;
+  } else if ((xs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(xs), [20n, k])) {
+    return xaRevPrepend(acc, cons([20n, c], tail(xs)));
+  } else {
+    return xaBeX64GcdSetCount(tail(xs), k, c, cons(head(xs), acc));
+  }
 }
 
 export function xaBeX64EmitFnBody(airLFn: unknown, raRes: unknown, locMap: unknown, vmap: unknown, fr: unknown, fnLblMap: unknown, dataMap: unknown, fnLbl: unknown, entryAliases: unknown, noguardP: unknown, blkLblMap: unknown, bmap: unknown, useCntM: unknown, emitOrd: unknown, target: unknown, cloSelfVids: unknown, cmod1: unknown): unknown {
@@ -9876,7 +10034,9 @@ export function xaBeX64CompileFnWithTgt(airLFn: unknown, fnLblMap: unknown, data
     const nVregs = al_len(xaAirRaMfnVregs(mfn));
     const nGcSlots = xaBeX64FrNTot(fr);
     const totBytes = xaBeX64FrTotBytes(fr);
-    const chk = (al_truthy(checkP) ? xaBeX64CheckIrOpts(irList, xaBeX64FrCountedP(fr), nGcSlots, noguardP) : cons(true, null));
+    const pushi0 = xaBeX64IrFirstPushi(irList);
+    const nGcMin = ((numberp(pushi0) && (pushi0 < nGcSlots) && al_truthy(xaCmodO2P(cmod1))) ? xaListLen(xaBeX64FrSavedRoots(fr)) : nGcSlots);
+    const chk = (al_truthy(checkP) ? xaBeX64CheckIrOpts(irList, xaBeX64FrCountedP(fr), nGcMin, noguardP) : cons(true, null));
     if ((head(chk) === null)) {
       return xaAirErr(("Post-emission IR check failed in " + (fname + (": " + xaBeX64JoinErrs(tail(chk))))));
     } else {

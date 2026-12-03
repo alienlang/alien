@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 364 fns, 0 structs | 49 effectful]
+% [Alien pure view (erlang) | 384 fns, 0 structs | 54 effectful]
 % effects: sys-exec=5, spawn=1
 -module(alien_mod).
--export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_parse_blocks_loop/6, xav_air_check_tgt_list/6, xav_air_collect_inst_blk_refs/2, xav_air_build_cfg_loop/6, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_pack_aux/2, xav_amir_step_aux/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_run_air_suite_jobs/4, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_i64_unbox_p/1, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/5, xav_index_fn/1, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_uninit_range_loop/4, xav_uninit_below_window/5, xav_uninit_read_p/3, xav_hi/1, xav_hi_set/2, xav_rslots_bad_loop/5, xav_rslots_bad_p/4, xav_count_store/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms_rt/2, xav_verify_ir_forms/1, xav_verify_ir_file_rt/2, xav_verify_ir_file/1, xav_verify_lisp_opt_rt/6, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_sizes_only/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_rt_loop/5, xav_print_lines/1, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_write_cmp_i_reg/1, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_parse_blocks_loop/6, xav_air_check_tgt_list/6, xav_air_collect_inst_blk_refs/2, xav_air_build_cfg_loop/6, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_pack_aux/2, xav_amir_step_aux/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form_rt/2, xav_verify_air_form/1, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_rt_loop/5, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_leg_pos/5, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/3, xav_run_air_suite_jobs/4, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_run_air_suite/3, xav_run_self_test/4, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_inst_vec/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -591,9 +591,12 @@ xav_rslots_merge_val(Va, Vb) ->
             true -> alloc;
             false -> case ((Va =:= alloc) orelse (Vb =:= alloc)) of
                 true -> true;
-                false -> case ((Va =:= nfx) orelse (Vb =:= nfx)) of
-                    true -> nfx;
-                    false -> nil
+                false -> case ((Va =:= uninit) orelse (Vb =:= uninit)) of
+                    true -> uninit;
+                    false -> case ((Va =:= nfx) orelse (Vb =:= nfx)) of
+                        true -> nfx;
+                        false -> nil
+                    end
                 end
             end
         end
@@ -1153,8 +1156,8 @@ xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
         false ->
             Op = al_car(Ins),
             Alen = xav_list_len(Ins),
-            case ((not is_number(Op)) orelse (Op < 0) orelse (Op > 139)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": opcode out of range 0..139: " ++ al_str(Op));
+            case ((not is_number(Op)) orelse (Op < 0) orelse ((Op > 139) andalso (not (Op =:= 142)))) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": opcode out of range 0..139 (or 142): " ++ al_str(Op));
                 false ->
                     case Op of
                         0 -> case (not ((Alen =:= 2) andalso al_truthy(xav_lbl_operand_ok_p(al_nth(1, Ins))))) of
@@ -1260,6 +1263,10 @@ xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries) ->
                                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden rsp (reg 4) as SIB index in op " ++ al_str(Op));
                                 false -> nil
                             end
+                        end;
+                        142 -> case ((Alen =:= 4) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(2, Ins))) andalso al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
+                            true -> nil;
+                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-mi64 operand")
                         end;
                         46 -> case ((Alen =:= 2) andalso is_number(al_nth(1, Ins))) of
                             true -> nil;
@@ -1759,10 +1766,10 @@ xav_flag_p(Flags, Bit) ->
 xav_flag_set(Flags, Bit) ->
     (Flags bor Bit).
 
-%% Clear bit(s) in the 13-bit frame/provenance flags word.
+%% Clear bit(s) in the frame/provenance flags word (bits 0..12; bits 16.. carry the running-count HI, kept).
 % -spec xav_flag_clr(integer(), integer()) -> integer().
 xav_flag_clr(Flags, Bit) ->
-    (Flags band (Bit bxor 8191)).
+    (Flags band (Bit bxor -1)).
 
 %% Extract the 2-bit value-kind tag (uninit/tagged/raw/any) for a GPR from the packed 32-bit word.
 % -spec xav_vk_get(integer(), integer()) -> integer().
@@ -1823,7 +1830,8 @@ xav_state_eq_p(S1, S2) ->
     case (al_nth(0, S1) =:= al_nth(0, S2)) of true -> case (al_nth(1, S1) =:= al_nth(1, S2)) of true -> case (al_nth(2, S1) =:= al_nth(2, S2)) of true -> case (al_nth(3, S1) =:= al_nth(3, S2)) of true -> case (al_nth(4, S1) =:= al_nth(4, S2)) of true -> case (al_nth(5, S1) =:= al_nth(5, S2)) of true -> case (al_nth(7, S1) =:= al_nth(7, S2)) of true -> case (al_nth(8, S1) =:= al_nth(8, S2)) of true -> case (al_nth(9, S1) =:= al_nth(9, S2)) of true -> xav_rslots_eq_p(al_nth(6, S1), al_nth(6, S2)); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
 
 %% Merge two abstract states at a CFG join point.
-%% Structural frame bits (0..5, 9 = 575) and nslots MUST match EXACTLY across incoming edges!
+%% Structural frame bits (0..5, 9 = 575) MUST match EXACTLY across incoming edges; counted frames merge to the smaller
+%% running GC slot count (xa-gcd-run stores counts per path), while a noalloc (0) count must match exactly.
 %% Returns (values ok-p merged-or-err)
 % -spec xav_state_merge(list(), list(), string(), integer()) -> any().
 xav_state_merge(Old, New, FnName, Blk) ->
@@ -1837,12 +1845,15 @@ xav_state_merge(Old, New, FnName, Blk) ->
         true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": stack depth mismatch at merge (" ++ al_str(Rsp1) ++ " vs " ++ al_str(Rsp2) ++ ")")};
         false -> case (not ((Fl1 band 575) =:= (Fl2 band 575))) of
             true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": frame structural state mismatch at merge (" ++ al_str((Fl1 band 575)) ++ " vs " ++ al_str((Fl2 band 575)) ++ ")")};
-            false -> case (al_truthy(xav_flag_p(Fl1, 1)) andalso (not (Ns1 =:= Ns2))) of
+            false -> case (al_truthy(xav_flag_p(Fl1, 1)) andalso (not (Ns1 =:= Ns2)) andalso ((Ns1 < 3) orelse (Ns2 < 3))) of
                 true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": frame nslots mismatch at merge (" ++ al_str(Ns1) ++ " vs " ++ al_str(Ns2) ++ ")")};
                 false -> StructFl = (Fl1 band 575),
                 DirtyFl = ((Fl1 bor Fl2) band 448),
                 AndFl = ((Fl1 band Fl2) band 7168),
-                Mfl = (StructFl bor (DirtyFl bor AndFl)),
+                Mfl = ((StructFl bor (DirtyFl bor AndFl)) bor al_wrap((case (xav_hi(Fl1) > xav_hi(Fl2)) of
+    true -> xav_hi(Fl1);
+    false -> xav_hi(Fl2)
+end bsl 16))),
                 Mr12c = (al_nth(3, Old) band al_nth(3, New)),
                 Mr12b = (al_nth(4, Old) band al_nth(4, New)),
                 Mvk = xav_vk_join(al_nth(5, Old), al_nth(5, New)),
@@ -1850,7 +1861,10 @@ xav_state_merge(Old, New, FnName, Blk) ->
                 Mgcl = (al_nth(7, Old) bor al_nth(7, New)),
                 Mxcl = (al_nth(8, Old) bor al_nth(8, New)),
                 Mnfx = (al_nth(9, Old) bor al_nth(9, New)),
-                {values, true, xav_mk_st(Rsp1, Ns1, Mfl, Mr12c, Mr12b, Mvk, Mrslots, Mgcl, Mxcl, Mnfx)}
+                {values, true, xav_mk_st(Rsp1, case (Ns2 < Ns1) of
+    true -> Ns2;
+    false -> Ns1
+end, Mfl, Mr12c, Mr12b, Mvk, Mrslots, Mgcl, Mxcl, Mnfx)}
             end
         end
     end.
@@ -1863,6 +1877,7 @@ xav_inst_rw_masks(Ins) ->
         1 -> {values, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins)), 0, 0};
         AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14; AlCase_2 =:= 38; AlCase_2 =:= 135 -> {values, xav_bit(al_nth(2, Ins)), xav_bit(al_nth(1, Ins)), 0, 0};
         AlCase_3 when AlCase_3 =:= 3; AlCase_3 =:= 39; AlCase_3 =:= 136 -> {values, (xav_bit(al_nth(1, Ins)) bor xav_bit(al_nth(3, Ins))), 0, 0, 0};
+        142 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
         AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 15; AlCase_4 =:= 16; AlCase_4 =:= 70 -> {values, 0, xav_bit(al_nth(1, Ins)), 0, 0};
         9 -> {values, 0, 0, 0, 0};
         AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 13 -> {values, xav_bit(al_nth(1, Ins)), 0, 0, 0};
@@ -1973,6 +1988,118 @@ xav_taint_gc_range(Lo, Hi, GcLo, Rslots) ->
             xav_taint_gc_loop(S0, S1, Rslots)
     end.
 
+%% Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
+%% slots already known to hold raw values stay raw.
+xav_uninit_range_loop(Off, End, Rslots, KeepRaw) ->
+    case (Off < End) of
+        true -> Rslots;
+        false ->
+            xav_uninit_range_loop(al_wrap((Off - 8)), End, case (al_truthy(KeepRaw) andalso (maps:get(Off, Rslots, nil) =:= true)) of
+    true -> Rslots;
+    false -> al_put(Rslots, Off, uninit)
+end, KeepRaw)
+    end.
+
+%% Running GC slot counts (xa-gcd-run in the compiler): the slots of rbp-offset range [lo, hi) that lie below the
+%% active GC window and no deeper than -408 (slot 49, the deepest running-count slot) become 'uninit: freshly reserved
+%% by sub rsp, or left unscanned (possibly stale) across a GC-capable call. A later count store that brings such a
+%% slot into the window before it is rewritten is rejected (see xav-count-store).
+xav_uninit_below_window(Lo, Hi, Nslots, Rslots, KeepRaw) ->
+    Top = case (Nslots > 3) of
+        true -> al_wrap((-8 * al_wrap((Nslots + 1))));
+        false -> -32
+    end,
+    H = case (Hi < Top) of
+        true -> Hi;
+        false -> Top
+    end,
+    L = case (Lo > -408) of
+        true -> Lo;
+        false -> -408
+    end,
+    case (L >= H) of
+        true -> Rslots;
+        false -> xav_uninit_range_loop(xav_align_down_8(al_wrap((H - 1))), (al_wrap((L + 7)) band -8), Rslots, KeepRaw)
+    end.
+
+%% True when the rbp-offset byte range [lo, lo+w) overlaps a frame slot (at or below -40) marked 'uninit: never
+%% written since reserved, or left unscanned across a GC-capable call (see xav-uninit-below-window).
+xav_uninit_read_p(Rslots, Lo, W) ->
+    S = xav_align_down_8(Lo),
+    case (S >= al_wrap((Lo + W))) of
+        true -> nil;
+        false -> case ((S =< -40) andalso (maps:get(S, Rslots, nil) =:= uninit)) of
+            true -> true;
+            false -> xav_uninit_read_p(Rslots, al_wrap((S + 8)), al_wrap((W - al_wrap((al_wrap((S + 8)) - Lo)))))
+        end
+    end.
+
+%% Running GC slot counts: bits 16.. of the frame flags word hold HI, the largest count any path into this point may
+%% have in [rbp-8], while nslots holds the smallest (xav-state-merge keeps both).
+xav_hi(Flags) ->
+    (Flags bsr 16).
+
+%% Replace HI in a frame flags word.
+xav_hi_set(Flags, H) ->
+    ((Flags band 65535) bor al_wrap((H bsl 16))).
+
+%% GC-root window check at a GC call: a raw or nursery-pointer tagged slot below HI (scanned on some path), or an
+%% 'uninit slot below LO (scanned on every path), holds a value the GC must not see.
+xav_rslots_bad_loop(Ks, Rslots, Framed, Lo, Hi) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+    V = maps:get(al_car(Ks), Rslots, nil),
+    case (V =:= nfx) of
+        true -> nil;
+        false -> case (V =:= uninit) of
+            true -> xav_is_gc_slot_p(Framed, Lo, al_car(Ks));
+            false -> xav_is_gc_slot_p(Framed, Hi, al_car(Ks))
+        end
+    end
+end) of
+            true -> true;
+            false -> xav_rslots_bad_loop(al_cdr(Ks), Rslots, Framed, Lo, Hi)
+        end
+    end.
+
+%% True when a GC call would scan a bad slot (see xav-rslots-bad-loop); HI below LO counts as LO.
+xav_rslots_bad_p(Rslots, Framed, Lo, Hi) ->
+    H = case (Hi > Lo) of
+        true -> Hi;
+        false -> Lo
+    end,
+    case ((not al_truthy(Framed)) orelse (H =< 3) orelse (al_len(Rslots) =:= 0)) of
+        true -> nil;
+        false -> xav_rslots_bad_loop(maps:keys(Rslots), Rslots, Framed, Lo, H)
+    end.
+
+%% Running GC slot count store (142 rbp -8 c) emitted by xa-gcd-run: only inside a counted frame after its prologue,
+%% never below the saved callee roots, within the reserved frame, and every slot it brings into the GC window must
+%% already hold a GC-safe value (written or nil-filled since it was last left unscanned).
+xav_count_store(Ins, St, FnName, Idx) ->
+    C = al_nth(3, Ins),
+    Rsp = al_nth(0, St),
+    Nslots = al_nth(1, St),
+    Flags = al_nth(2, St),
+    Framed = xav_flag_p(Flags, 1),
+    case (not (al_truthy(Framed) andalso al_truthy(xav_flag_p(Flags, 2)) andalso (Nslots >= 3))) of
+        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count store outside a counted frame body")};
+        false -> case (C < 3) of
+            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " below the saved callee roots")};
+            false -> case (C > 50) of
+                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " above the running-count limit 50")};
+                false -> case (Rsp > al_wrap((-8 * al_wrap((C + 2))))) of
+                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " exceeds allocated stack rsp_delta=" ++ al_str(Rsp))};
+                    false -> case al_truthy(xav_rslots_has_gc_p(al_nth(6, St), Framed, C)) of
+                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " covers a raw/uninit slot")};
+                        false -> {values, true, xav_mk_st(Rsp, C, xav_hi_set(Flags, C), al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), al_nth(7, St), al_nth(8, St), al_nth(9, St)), nil}
+                    end
+                end
+            end
+        end
+    end.
+
 %% Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
 %%   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
 %%          5=flt/simd-store, 6=sib-load, 7=sib-store
@@ -1994,6 +2121,7 @@ xav_mem_access_info(Ins) ->
         126 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 4};
         127 -> {values, 2, al_nth(2, Ins), al_nth(3, Ins), 32};
         3 -> {values, 3, al_nth(1, Ins), al_nth(2, Ins), 8};
+        142 -> {values, 3, al_nth(1, Ins), al_nth(2, Ins), 8};
         39 -> {values, 4, al_nth(1, Ins), al_nth(2, Ins), 1};
         AlCase_1 when AlCase_1 =:= 72; AlCase_1 =:= 73; AlCase_1 =:= 74 -> {values, 4, al_nth(1, Ins), al_nth(2, Ins), 8};
         96 -> {values, 5, al_nth(1, Ins), al_nth(2, Ins), 8};
@@ -2293,11 +2421,14 @@ xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots,
                         Rtag = maps:get(Roff, Rslots, nil),
                         {values, xav_vk_set(Vk, Dst_7, case (Rtag =:= nfx) of
     true -> 1;
-    false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
-        true -> 2;
-        false -> case al_truthy(xav_is_gc_slot_p(Framed, Nslots, Roff)) of
-            true -> 1;
-            false -> 3
+    false -> case (Rtag =:= uninit) of
+        true -> 3;
+        false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
+            true -> 2;
+            false -> case al_truthy(xav_is_gc_slot_p(Framed, Nslots, Roff)) of
+                true -> 1;
+                false -> 3
+            end
         end
     end
 end), Rslots, xav_nfx_put(Nfx, Dst_7, (Rtag =:= nfx))};
@@ -2333,50 +2464,77 @@ end, Nfx}
                 end;
             false -> {values, Vk, Rslots, Nfx}
         end;
-        AlCase_5 when AlCase_5 =:= 39; AlCase_5 =:= 136 -> Base_3 = al_nth(1, Ins),
+        142 -> Base_3 = al_nth(1, Ins),
         Off_2 = al_nth(2, Ins),
-        Width = case (Op =:= 136) of
-            true -> 4;
-            false -> 1
-        end,
-        case (al_truthy(Framed) andalso (Nslots > 3) andalso ((Base_3 =:= 5) orelse (Base_3 =:= 4))) of
+        Imm_2 = al_nth(3, Ins),
+        case (al_truthy(Framed) andalso ((Base_3 =:= 5) orelse (Base_3 =:= 4))) of
             true ->
                 Roff_2 = case (Base_3 =:= 5) of
                     true -> Off_2;
                     false -> al_wrap((al_wrap((Rsp + 8)) + Off_2))
                 end,
-                {values, Vk, xav_taint_gc_range(Roff_2, al_wrap((Roff_2 + Width)), GcLo, Rslots), Nfx};
+                case (((Roff_2 band 7) =:= 0) andalso (Roff_2 =< -40)) of
+                    true -> {values, Vk, case (Imm_2 =:= 7) of
+    true -> al_put(Rslots, Roff_2, nfx);
+    false -> case ((Imm_2 band 7) =:= 0) of
+        true -> case maps:is_key(Roff_2, Rslots) of
+            true -> maps:remove(Roff_2, Rslots);
+            false -> Rslots
+        end;
+        false -> al_put(Rslots, Roff_2, true)
+    end
+end, Nfx};
+                    false -> case (Nslots > 3) of
+                        true -> {values, Vk, xav_taint_gc_range(Roff_2, al_wrap((Roff_2 + 8)), GcLo, Rslots), Nfx};
+                        false -> {values, Vk, Rslots, Nfx}
+                    end
+                end;
             false -> {values, Vk, Rslots, Nfx}
         end;
-        AlCase_6 when AlCase_6 =:= 72; AlCase_6 =:= 73; AlCase_6 =:= 74 -> Base_4 = al_nth(1, Ins),
+        AlCase_5 when AlCase_5 =:= 39; AlCase_5 =:= 136 -> Base_4 = al_nth(1, Ins),
         Off_3 = al_nth(2, Ins),
-        D_3 = case (Op =:= 74) of
-            true -> 0;
-            false -> al_nth(3, Ins)
+        Width = case (Op =:= 136) of
+            true -> 4;
+            false -> 1
         end,
-        Nrslots = case (al_truthy(Framed) andalso (Nslots > 3) andalso ((Base_4 =:= 5) orelse (Base_4 =:= 4))) of
+        case (al_truthy(Framed) andalso (Nslots > 3) andalso ((Base_4 =:= 5) orelse (Base_4 =:= 4))) of
             true ->
                 Roff_3 = case (Base_4 =:= 5) of
                     true -> Off_3;
                     false -> al_wrap((al_wrap((Rsp + 8)) + Off_3))
                 end,
-                xav_taint_gc_range(Roff_3, al_wrap((Roff_3 + 8)), GcLo, Rslots);
+                {values, Vk, xav_taint_gc_range(Roff_3, al_wrap((Roff_3 + Width)), GcLo, Rslots), Nfx};
+            false -> {values, Vk, Rslots, Nfx}
+        end;
+        AlCase_6 when AlCase_6 =:= 72; AlCase_6 =:= 73; AlCase_6 =:= 74 -> Base_5 = al_nth(1, Ins),
+        Off_4 = al_nth(2, Ins),
+        D_3 = case (Op =:= 74) of
+            true -> 0;
+            false -> al_nth(3, Ins)
+        end,
+        Nrslots = case (al_truthy(Framed) andalso (Nslots > 3) andalso ((Base_5 =:= 5) orelse (Base_5 =:= 4))) of
+            true ->
+                Roff_4 = case (Base_5 =:= 5) of
+                    true -> Off_4;
+                    false -> al_wrap((al_wrap((Rsp + 8)) + Off_4))
+                end,
+                xav_taint_gc_range(Roff_4, al_wrap((Roff_4 + 8)), GcLo, Rslots);
             false -> Rslots
         end,
         {values, xav_vk_set(Vk, D_3, 3), Nrslots, xav_nfx_clr(Nfx, D_3)};
         AlCase_7 when AlCase_7 =:= 11; AlCase_7 =:= 12; AlCase_7 =:= 32; AlCase_7 =:= 33 -> Dst_8 = al_nth(1, Ins),
-        Imm_2 = al_nth(2, Ins),
+        Imm_3 = al_nth(2, Ins),
         Cur_1 = xav_vk_get(Vk, Dst_8),
         Dnfx_1 = xav_nfx_p(Nfx, Dst_8),
-        IsStaticTag = case (Op =:= 11) of true -> case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 15) of true -> case (al_nth(1, PrevIns) =:= Dst_8) of true -> xav_static_data_tag_p(al_nth(2, PrevIns), Imm_2, CodeLbls); false -> nil end; false -> nil end; false -> nil end; false -> nil end,
-        IsAllocTag = case (Op =:= 11) of true -> case (Dst_8 =:= 10) of true -> case al_truthy(R10Alloc) of true -> ((Imm_2 >= 1) andalso (Imm_2 =< 6)); false -> nil end; false -> nil end; false -> nil end,
+        IsStaticTag = case (Op =:= 11) of true -> case (not (PrevIns =:= nil orelse PrevIns =:= [])) of true -> case (al_car(PrevIns) =:= 15) of true -> case (al_nth(1, PrevIns) =:= Dst_8) of true -> xav_static_data_tag_p(al_nth(2, PrevIns), Imm_3, CodeLbls); false -> nil end; false -> nil end; false -> nil end; false -> nil end,
+        IsAllocTag = case (Op =:= 11) of true -> case (Dst_8 =:= 10) of true -> case al_truthy(R10Alloc) of true -> ((Imm_3 >= 1) andalso (Imm_3 =< 6)); false -> nil end; false -> nil end; false -> nil end,
         K_4 = case (al_truthy(IsStaticTag) orelse al_truthy(IsAllocTag)) of
             true -> 1;
             false -> case (Cur_1 =:= 2) of
                 true -> 2;
-                false -> case (not ((Imm_2 band 7) =:= 0)) of
+                false -> case (not ((Imm_3 band 7) =:= 0)) of
                     true -> 2;
-                    false -> case (al_truthy(Dnfx_1) andalso (not (Imm_2 =:= 0))) of
+                    false -> case (al_truthy(Dnfx_1) andalso (not (Imm_3 =:= 0))) of
                         true -> 2;
                         false -> Cur_1
                     end
@@ -2385,15 +2543,15 @@ end, Nfx}
         end,
         Nnfx_1 = case (al_truthy(IsStaticTag) orelse al_truthy(IsAllocTag)) of
             true -> xav_nfx_set(Nfx, Dst_8);
-            false -> case (al_truthy(Dnfx_1) andalso (Imm_2 =:= 0) andalso (not (K_4 =:= 2))) of
+            false -> case (al_truthy(Dnfx_1) andalso (Imm_3 =:= 0) andalso (not (K_4 =:= 2))) of
                 true -> Nfx;
                 false -> xav_nfx_clr(Nfx, Dst_8)
             end
         end,
         {values, xav_vk_set(Vk, Dst_8, K_4), Rslots, Nnfx_1};
         31 -> Dst_9 = al_nth(1, Ins),
-        Imm_3 = al_nth(2, Ins),
-        K_5 = case ((Imm_3 band 7) =:= 0) of
+        Imm_4 = al_nth(2, Ins),
+        K_5 = case ((Imm_4 band 7) =:= 0) of
             true -> 1;
             false -> 2
         end,
@@ -2469,8 +2627,8 @@ end), Rslots, xav_nfx_clr(Nfx, D_8)};
         19 -> D_12 = al_nth(1, Ins),
         {values, xav_vk_set(Vk, D_12, 3), Rslots, xav_nfx_clr(Nfx, D_12)};
         70 -> Dst_10 = al_nth(1, Ins),
-        Off_4 = al_nth(2, Ins),
-        {values, xav_vk_set(Vk, Dst_10, case ((Off_4 >= 232) andalso (Off_4 =< 256)) of
+        Off_5 = al_nth(2, Ins),
+        {values, xav_vk_set(Vk, Dst_10, case ((Off_5 >= 232) andalso (Off_5 =< 256)) of
     true -> 1;
     false -> 3
 end), Rslots, xav_nfx_clr(Nfx, Dst_10)};
@@ -2527,323 +2685,348 @@ xav_step_inst(Ins, PrevIns, PrevVk, PrevNfx, St, FnName, Idx, IsJtblLast, L2b, R
         true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": read of caller-saved GPR " ++ xav_reg_name(xav_first_bit_loop(BadGpr, 0)) ++ " clobbered by prior call")};
         false -> case (not (BadXmm =:= 0)) of
             true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": read of caller-saved xmm" ++ al_str(xav_first_bit_loop(BadXmm, 0)) ++ " clobbered by prior call")};
-            false -> {values, Mkind, Base, Disp, Width} = xav_mem_access_info(Ins),
-            IsWr = ((Mkind =:= 3) orelse (Mkind =:= 4) orelse (Mkind =:= 5)),
-            IsFlt = (Mkind =:= 5),
-            IsSibWr = (Mkind =:= 7),
-            IsBd = ((Mkind >= 1) andalso (Mkind =< 5)),
-            RbpOff = case (Base =:= 5) of
-                true -> Disp;
-                false -> al_wrap((al_wrap((Rsp + 8)) + Disp))
-            end,
-            RbpEnd = al_wrap((RbpOff + Width)),
-            GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
-            case (al_truthy(IsSibWr) andalso ((Base =:= 5) orelse (Base =:= 4))) of
-                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store with stack/frame pointer base " ++ xav_reg_name(Base))};
-                false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso (Base =:= 4) andalso (Disp < 0)) of
-                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed stack access [rsp+" ++ al_str(Disp) ++ "] below rsp")};
-                    false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 4) andalso al_truthy(case al_truthy(RbpSaved) of
+            false -> case ((Op =:= 142) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= -8)) of
+                true -> xav_count_store(Ins, St, FnName, Idx);
+                false -> {values, Mkind, Base, Disp, Width} = xav_mem_access_info(Ins),
+                IsWr = ((Mkind =:= 3) orelse (Mkind =:= 4) orelse (Mkind =:= 5)),
+                IsFlt = (Mkind =:= 5),
+                IsSibWr = (Mkind =:= 7),
+                IsBd = ((Mkind >= 1) andalso (Mkind =< 5)),
+                RbpOff = case (Base =:= 5) of
+                    true -> Disp;
+                    false -> al_wrap((al_wrap((Rsp + 8)) + Disp))
+                end,
+                RbpEnd = al_wrap((RbpOff + Width)),
+                GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
+                Nhi = case (xav_hi(Flags) > Nslots) of
+                    true -> xav_hi(Flags);
+                    false -> Nslots
+                end,
+                GcHi = al_wrap((-8 * al_wrap((Nhi + 1)))),
+                case (al_truthy(IsSibWr) andalso ((Base =:= 5) orelse (Base =:= 4))) of
+                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store with stack/frame pointer base " ++ xav_reg_name(Base))};
+                    false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso (Base =:= 4) andalso (Disp < 0)) of
+                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed stack access [rsp+" ++ al_str(Disp) ++ "] below rsp")};
+                        false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 4) andalso al_truthy(case al_truthy(RbpSaved) of
     true -> (al_wrap((al_wrap((Rsp + Disp)) + Width)) > -8);
     false -> (al_wrap((al_wrap((Rsp + Disp)) + Width)) > 0)
 end)) of
-                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write [rsp+" ++ al_str(Disp) ++ "] overlaps saved rbp or caller return address/frame")};
-                        false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 5)) of
-                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write through caller frame pointer [rbp+" ++ al_str(Disp) ++ "]")};
-                            false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpOff < al_wrap((Rsp + 8)))) of
-                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame/stack access [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] (rbp" ++ al_str(RbpOff) ++ ") below current rsp (min " ++ al_str(al_wrap((Rsp + 8))) ++ ")")};
-                                false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsWr) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpEnd > -32)) of
-                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": write [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] (width=" ++ al_str(Width) ++ ", rbp" ++ al_str(RbpOff) ++ ".." ++ al_str(RbpEnd) ++ ") overlaps protected frame slot [rbp-32..+inf)")};
-                                    false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsFlt) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (Nslots > 3) andalso (RbpOff < -32) andalso (RbpEnd > GcLo)) of
-                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unboxed float/SIMD write [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] (width=" ++ al_str(Width) ++ ") overlaps GC-root slots")};
-                                        false -> {values, WOk, FlW, R12cW, R12bW, WErr} = xav_check_reg_writes(Ins, Wmask, Rsp, Framed, RbpSaved, Flags, R12c, R12b, FnName, Idx),
-                                        case (WOk =:= nil orelse WOk =:= []) of
-                                            true -> {values, nil, St, WErr};
-                                            false ->
-                                                Gcl1 = (Gcl band ((Wmask bxor 65535) band 65535)),
-                                                Xcl1 = (Xcl band ((Xwmask bxor 65535) band 65535)),
-                                                case (Op =:= 18) of
-                                                    true -> R = al_nth(1, Ins),
-                                                    Nrsp = al_wrap((Rsp - 8)),
-                                                    Poff = al_wrap((Nrsp + 8)),
-                                                    case ((R =:= 5) andalso (al_truthy(Framed) orelse (not (Rsp =:= 0)) orelse al_truthy(RbpSaved))) of
-                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push rbp (must occur unframed at rsp_delta=0)")};
-                                                        false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (Rsp =:= -8)) of
-                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": framed prologue must initialize [rbp-8] nslots via push-i")};
-                                                            false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (not (((R =:= 3) andalso (Rsp =:= -16)) orelse ((R =:= 14) andalso (Rsp =:= -24) andalso al_truthy(xav_flag_p(FlW, 8))) orelse ((R =:= 15) andalso (Rsp =:= -32) andalso al_truthy(xav_flag_p(FlW, 8)) andalso al_truthy(xav_flag_p(FlW, 16)))))) of
-                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push inside incomplete framed prologue (rsp_delta=" ++ al_str(Rsp) ++ ")")};
-                                                                false -> case (al_truthy(Framed) andalso al_truthy(ProDone) andalso (Poff > -40)) of
-                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": push overwrites protected frame slot [rbp-32..+inf) (poff=" ++ al_str(Poff) ++ ")")};
-                                                                    false -> Nfl = case ((R =:= 5) andalso (not al_truthy(Framed)) andalso (Rsp =:= 0) andalso (not al_truthy(RbpSaved))) of
-                                                                        true -> xav_flag_set(FlW, 4);
-                                                                        false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (R =:= 3) andalso (Rsp =:= -16)) of
-                                                                            true -> xav_flag_set(FlW, 8);
-                                                                            false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (R =:= 14) andalso (Rsp =:= -24) andalso al_truthy(xav_flag_p(FlW, 8))) of
-                                                                                true -> xav_flag_set(FlW, 16);
-                                                                                false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (R =:= 15) andalso (Rsp =:= -32) andalso al_truthy(xav_flag_p(FlW, 8)) andalso al_truthy(xav_flag_p(FlW, 16))) of
-                                                                                    true -> xav_flag_set(xav_flag_set(FlW, 32), 2);
-                                                                                    false -> FlW
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end,
-                                                                    Nrslots = case (al_truthy(Framed) andalso (Poff =< -40)) of
-                                                                        true ->
-                                                                            Rk = xav_vk_get(Vk, R),
-                                                                            case ((R =:= 10) andalso al_truthy(xav_flag_p(FlW, 2048))) of
-                                                                                true -> al_put(Rslots, Poff, alloc);
-                                                                                false -> case ((Rk =:= 2) orelse (Rk =:= 0)) of
-                                                                                    true -> al_put(Rslots, Poff, true);
-                                                                                    false -> case al_truthy(xav_nfx_p(Nfx, R)) of
-                                                                                        true -> al_put(Rslots, Poff, nfx);
-                                                                                        false -> case maps:is_key(Poff, Rslots) of
-                                                                                            true -> maps:remove(Poff, Rslots);
-                                                                                            false -> Rslots
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end;
-                                                                        false -> Rslots
-                                                                    end,
-                                                                    {values, true, xav_mk_st(Nrsp, Nslots, Nfl, R12cW, R12bW, Vk, Nrslots, Gcl1, Xcl1, Nfx), nil}
-                                                                end
-                                                            end
-                                                        end
-                                                    end;
-                                                    false -> case (Op =:= 20) of
-                                                        true -> Imm = al_nth(1, Ins),
-                                                        Nrsp_1 = al_wrap((Rsp - 8)),
-                                                        Poff_1 = al_wrap((Nrsp_1 + 8)),
-                                                        case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (Rsp =:= -8)) of
-                                                            true -> case (Imm < 0) of
-                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": negative prologue nslots " ++ al_str(Imm))};
-                                                                false ->
-                                                                    Nfl_1 = case (Imm =:= 0) of
-                                                                        true -> xav_flag_set(FlW, 512);
-                                                                        false -> FlW
-                                                                    end,
-                                                                    {values, true, xav_mk_st(Nrsp_1, Imm, Nfl_1, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
-                                                            end;
-                                                            false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone))) of
-                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push-i inside incomplete framed prologue (rsp_delta=" ++ al_str(Rsp) ++ ")")};
-                                                                false -> case (al_truthy(Framed) andalso al_truthy(ProDone) andalso (Poff_1 > -40)) of
-                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": push-i overwrites protected frame slot [rbp-32..+inf) (poff=" ++ al_str(Poff_1) ++ ")")};
-                                                                    false -> Nrslots_1 = case (al_truthy(Framed) andalso (Poff_1 =< -40)) of
-                                                                        true ->
-                                                                            case (Imm =:= 7) of
-                                                                                true -> al_put(Rslots, Poff_1, nfx);
-                                                                                false -> case (al_mod(Imm, 8) =:= 0) of
-                                                                                    true -> case maps:is_key(Poff_1, Rslots) of
-                                                                                        true -> maps:remove(Poff_1, Rslots);
-                                                                                        false -> Rslots
-                                                                                    end;
-                                                                                    false -> al_put(Rslots, Poff_1, true)
-                                                                                end
-                                                                            end;
-                                                                        false -> Rslots
-                                                                    end,
-                                                                    {values, true, xav_mk_st(Nrsp_1, Nslots, FlW, R12cW, R12bW, Vk, Nrslots_1, Gcl1, Xcl1, Nfx), nil}
-                                                                end
-                                                            end
-                                                        end;
-                                                        false -> case (Op =:= 19) of
-                                                            true -> R_1 = al_nth(1, Ins),
-                                                            Nrsp_2 = al_wrap((Rsp + 8)),
-                                                            case (R_1 =:= 4) of
-                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden pop into rsp")};
-                                                                false -> case (Nrsp_2 > 0) of
-                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop underflow (rsp_delta > 0)")};
-                                                                    false -> case ((R_1 =:= 5) andalso ((not al_truthy(RbpSaved)) orelse (not (Rsp =:= -8)))) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical pop rbp")};
-                                                                        false -> case (al_truthy(Framed) andalso (Nrsp_2 > -40)) of
-                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop rises into protected frame [rbp-32..+inf)")};
-                                                                            false -> case (al_truthy(RbpSaved) andalso (not (R_1 =:= 5)) andalso (Nrsp_2 > -8)) of
-                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop rises above saved rbp slot")};
-                                                                                false -> Poff_2 = al_wrap((Rsp + 8)),
-                                                                                Rtag = case (al_truthy(Framed) andalso (Poff_2 =< -40)) of
-                                                                                    true -> maps:get(Poff_2, Rslots, nil);
-                                                                                    false -> nil
-                                                                                end,
-                                                                                Nfl0 = case (R_1 =:= 5) of
-                                                                                    true -> xav_flag_clr(FlW, 63);
-                                                                                    false -> FlW
-                                                                                end,
-                                                                                Nfl_2 = case ((R_1 =:= 10) andalso (Rtag =:= alloc)) of
-                                                                                    true -> xav_flag_set(Nfl0, 2048);
-                                                                                    false -> Nfl0
-                                                                                end,
-                                                                                PopVk = case (Rtag =:= nfx) of
-                                                                                    true -> 1;
-                                                                                    false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
-                                                                                        true -> 2;
-                                                                                        false -> 3
-                                                                                    end
-                                                                                end,
-                                                                                Nnfx = xav_nfx_put(Nfx, R_1, (Rtag =:= nfx)),
-                                                                                Nrslots_2 = case (al_truthy(Framed) andalso maps:is_key(Poff_2, Rslots)) of
-                                                                                    true -> maps:remove(Poff_2, Rslots);
-                                                                                    false -> Rslots
-                                                                                end,
-                                                                                Nvk = xav_vk_set(Vk, R_1, PopVk),
-                                                                                {values, true, xav_mk_st(Nrsp_2, Nslots, Nfl_2, R12cW, R12bW, Nvk, Nrslots_2, Gcl1, Xcl1, Nnfx), nil}
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end;
-                                                            false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
-                                                                true -> {values, true, xav_mk_st(Rsp, Nslots, xav_flag_set(FlW, 1), R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil};
-                                                                false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) =:= 5)) of
-                                                                    true -> case (not (al_truthy(Framed) andalso al_truthy(RbpSaved))) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": illegal mov rsp, rbp (requires framed & rbp-saved)")};
-                                                                        false ->
-                                                                            Nfl_3 = xav_flag_clr(FlW, 59),
-                                                                            {values, true, xav_mk_st(-8, Nslots, Nfl_3, R12cW, R12bW, Vk, #{}, Gcl1, Xcl1, Nfx), nil}
-                                                                    end;
-                                                                    false -> case ((Op =:= 12) andalso (al_nth(1, Ins) =:= 4)) of
-                                                                        true -> K = al_nth(2, Ins),
-                                                                        case (al_truthy(Framed) andalso (not al_truthy(ProDone))) of
-                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": sub rsp inside incomplete framed prologue (rsp_delta=" ++ al_str(Rsp) ++ ")")};
-                                                                            false -> case ((K < 0) orelse (not ((K band 7) =:= 0))) of
-                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid sub rsp, " ++ al_str(K))};
-                                                                                false -> Nrsp_3 = al_wrap((Rsp - K)),
-                                                                                Nrslots_3 = case (al_truthy(Framed) andalso (Nslots > 3)) of
-                                                                                    true -> xav_taint_gc_range(al_wrap((Nrsp_3 + 8)), al_wrap((Rsp + 8)), GcLo, Rslots);
-                                                                                    false -> Rslots
-                                                                                end,
-                                                                                {values, true, xav_mk_st(Nrsp_3, Nslots, FlW, R12cW, R12bW, Vk, Nrslots_3, Gcl1, Xcl1, Nfx), nil}
-                                                                            end
-                                                                        end;
-                                                                        false -> case ((Op =:= 11) andalso (al_nth(1, Ins) =:= 4)) of
-                                                                            true -> K_1 = al_nth(2, Ins),
-                                                                            Nrsp_4 = al_wrap((Rsp + K_1)),
-                                                                            case ((K_1 < 0) orelse (not ((K_1 band 7) =:= 0)) orelse (Nrsp_4 > 0) orelse (al_truthy(Framed) andalso (Nrsp_4 > -40)) orelse (al_truthy(RbpSaved) andalso (Nrsp_4 > -8))) of
-                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid add rsp, " ++ al_str(K_1))};
-                                                                                false -> {values, true, xav_mk_st(Nrsp_4, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
-                                                                            end;
-                                                                            false -> case ((Op =:= 9) orelse (Op =:= 59)) of
-                                                                                true -> Tgt = case (Op =:= 9) of
-                                                                                    true -> al_nth(1, Ins);
-                                                                                    false -> nil
-                                                                                end,
-                                                                                case ((Rsp > 0) orelse (not ((Rsp band 7) =:= 0))) of
-                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned/positive rsp_delta=" ++ al_str(Rsp) ++ " at call")};
-                                                                                    false -> case ((not (Tgt =:= nil orelse Tgt =:= [])) andalso al_truthy(xav_trap_label_p(Tgt))) of
-                                                                                        true -> {values, true, St, nil};
-                                                                                        false -> case ((al_truthy(Framed) orelse al_truthy(RbpSaved)) andalso (not al_truthy(ProDone))) of
-                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": call inside incomplete/torn-down frame prologue")};
-                                                                                            false -> IsF64abiTgt = case (not (Tgt =:= nil orelse Tgt =:= [])) of true -> xav_str_ends_with_p(Tgt, "$f64"); false -> nil end,
-                                                                                            IsGcCall = ((not al_truthy(IsF64abiTgt)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (not maps:is_key(Tgt, StrictNoalloc)))),
-                                                                                            case (al_truthy(IsGcCall) andalso (not al_truthy(Framed))) of
-                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC-capable call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end ++ " inside unframed function")};
-                                                                                                false -> case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots > 0) andalso ((Nslots < 3) orelse (Rsp > al_wrap((-8 * al_wrap((Nslots + 2))))))) of
-                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame nslots=" ++ al_str(Nslots) ++ " exceeds allocated stack rsp_delta=" ++ al_str(Rsp) ++ " at GC call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end)};
-                                                                                                    false -> case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots > 0) andalso al_truthy(xav_rslots_has_gc_p(Rslots, Framed, Nslots))) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": raw/uninit value live in GC-root slot at GC call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end)};
-                                                                                                        false -> case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots > 0) andalso ((xav_vk_get(Vk, 3) =:= 2) orelse (xav_vk_get(Vk, 14) =:= 2) orelse (xav_vk_get(Vk, 15) =:= 2))) of
-                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": raw unboxed value live in callee-saved GC root at GC call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end)};
-                                                                                                            false -> {values, Gset, Gclr, Xset, Xclr} = xav_call_clobber_masks(Tgt, RtTbls, FnMvMin),
-                                                                                                            Ngcl = ((Gcl1 bor Gset) band ((Gclr bxor 65535) band 65535)),
-                                                                                                            Nxcl = ((Xcl1 bor Xset) band ((Xclr bxor 65535) band 65535)),
-                                                                                                            Nfl0_1 = xav_flag_clr(FlW, 7168),
-                                                                                                            Nfl_4 = case (Tgt =:= "rt_alloc") of
-                                                                                                                true -> xav_flag_set(Nfl0_1, 4096);
-                                                                                                                false -> Nfl0_1
-                                                                                                            end,
-                                                                                                            RetVk = case (al_truthy(IsF64abiTgt) orelse al_truthy(xav_rt_i64_unbox_p(Tgt)) orelse (Tgt =:= "rt_alloc")) of
-                                                                                                                true -> 2;
-                                                                                                                false -> 1
-                                                                                                            end,
-                                                                                                            Vk1 = xav_vk_set(Vk, 0, RetVk),
-                                                                                                            IsUserCall = ((not al_truthy(IsF64abiTgt)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_apply") orelse (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))))),
-                                                                                                            Vk2 = case al_truthy(IsUserCall) of
-                                                                                                                true -> xav_vk_set(xav_vk_set(xav_vk_set(Vk1, 2, 1), 1, 1), 8, 1);
-                                                                                                                false -> Vk1
-                                                                                                            end,
-                                                                                                            Nr12c = case al_truthy(IsGcCall) of
-                                                                                                                true -> 4096;
-                                                                                                                false -> ((R12cW band 53256) bor 4096)
-                                                                                                            end,
-                                                                                                            Nr12b = case al_truthy(IsGcCall) of
-                                                                                                                true -> 0;
-                                                                                                                false -> (R12bW band 53256)
-                                                                                                            end,
-                                                                                                            Nrslots_4 = case al_truthy(IsGcCall) of
-                                                                                                                true -> xav_rslots_clear_alloc(Rslots);
-                                                                                                                false -> Rslots
-                                                                                                            end,
-                                                                                                            Nnfx0 = (Nfx band ((Gset bxor 65535) band 65535)),
-                                                                                                            Nnfx_1 = xav_nfx_put(Nnfx0, 0, xav_rt_nonfx_ret_p(Tgt)),
-                                                                                                            {values, true, xav_mk_st(Rsp, Nslots, Nfl_4, Nr12c, Nr12b, Vk2, Nrslots_4, Ngcl, Nxcl, Nnfx_1), nil}
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
+                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write [rsp+" ++ al_str(Disp) ++ "] overlaps saved rbp or caller return address/frame")};
+                            false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 5)) of
+                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write through caller frame pointer [rbp+" ++ al_str(Disp) ++ "]")};
+                                false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpOff < al_wrap((Rsp + 8)))) of
+                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame/stack access [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] (rbp" ++ al_str(RbpOff) ++ ") below current rsp (min " ++ al_str(al_wrap((Rsp + 8))) ++ ")")};
+                                    false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsWr) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpEnd > -32)) of
+                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": write [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] (width=" ++ al_str(Width) ++ ", rbp" ++ al_str(RbpOff) ++ ".." ++ al_str(RbpEnd) ++ ") overlaps protected frame slot [rbp-32..+inf)")};
+                                        false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsFlt) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (Nhi > 3) andalso (RbpOff < -32) andalso (RbpEnd > GcHi)) of
+                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unboxed float/SIMD write [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] (width=" ++ al_str(Width) ++ ") overlaps GC-root slots")};
+                                            false -> case (al_truthy(Framed) andalso (Op =:= 14) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(3, Ins) =< -40) andalso (al_nth(3, Ins) < GcLo)) of
+                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": address of frame slot [rbp" ++ al_str(al_nth(3, Ins)) ++ "] escapes outside the counted GC window (nslots=" ++ al_str(Nslots) ++ ")")};
+                                                false -> case (al_truthy(Framed) andalso ((Mkind =:= 1) orelse (Mkind =:= 2)) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso al_truthy(xav_uninit_read_p(Rslots, RbpOff, Width))) of
+                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": read [" ++ xav_reg_name(Base) ++ "+" ++ al_str(Disp) ++ "] of a frame slot never written or left unscanned across a GC call")};
+                                                    false -> {values, WOk, FlW, R12cW, R12bW, WErr} = xav_check_reg_writes(Ins, Wmask, Rsp, Framed, RbpSaved, Flags, R12c, R12b, FnName, Idx),
+                                                    case (WOk =:= nil orelse WOk =:= []) of
+                                                        true -> {values, nil, St, WErr};
+                                                        false ->
+                                                            Gcl1 = (Gcl band ((Wmask bxor 65535) band 65535)),
+                                                            Xcl1 = (Xcl band ((Xwmask bxor 65535) band 65535)),
+                                                            case (Op =:= 18) of
+                                                                true -> R = al_nth(1, Ins),
+                                                                Nrsp = al_wrap((Rsp - 8)),
+                                                                Poff = al_wrap((Nrsp + 8)),
+                                                                case ((R =:= 5) andalso (al_truthy(Framed) orelse (not (Rsp =:= 0)) orelse al_truthy(RbpSaved))) of
+                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push rbp (must occur unframed at rsp_delta=0)")};
+                                                                    false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (Rsp =:= -8)) of
+                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": framed prologue must initialize [rbp-8] nslots via push-i")};
+                                                                        false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (not (((R =:= 3) andalso (Rsp =:= -16)) orelse ((R =:= 14) andalso (Rsp =:= -24) andalso al_truthy(xav_flag_p(FlW, 8))) orelse ((R =:= 15) andalso (Rsp =:= -32) andalso al_truthy(xav_flag_p(FlW, 8)) andalso al_truthy(xav_flag_p(FlW, 16)))))) of
+                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push inside incomplete framed prologue (rsp_delta=" ++ al_str(Rsp) ++ ")")};
+                                                                            false -> case (al_truthy(Framed) andalso al_truthy(ProDone) andalso (Poff > -40)) of
+                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": push overwrites protected frame slot [rbp-32..+inf) (poff=" ++ al_str(Poff) ++ ")")};
+                                                                                false -> Nfl = case ((R =:= 5) andalso (not al_truthy(Framed)) andalso (Rsp =:= 0) andalso (not al_truthy(RbpSaved))) of
+                                                                                    true -> xav_flag_set(FlW, 4);
+                                                                                    false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (R =:= 3) andalso (Rsp =:= -16)) of
+                                                                                        true -> xav_flag_set(FlW, 8);
+                                                                                        false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (R =:= 14) andalso (Rsp =:= -24) andalso al_truthy(xav_flag_p(FlW, 8))) of
+                                                                                            true -> xav_flag_set(FlW, 16);
+                                                                                            false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (R =:= 15) andalso (Rsp =:= -32) andalso al_truthy(xav_flag_p(FlW, 8)) andalso al_truthy(xav_flag_p(FlW, 16))) of
+                                                                                                true -> xav_flag_set(xav_flag_set(FlW, 32), 2);
+                                                                                                false -> FlW
                                                                                             end
                                                                                         end
                                                                                     end
-                                                                                end;
-                                                                                false -> case (Op =:= 21) of
-                                                                                    true -> case (not (Rsp =:= 0)) of
-                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with non-zero rsp_delta=" ++ al_str(Rsp))};
-                                                                                        false -> case al_truthy(xav_flag_p(FlW, 4)) of
-                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with saved rbp not popped")};
-                                                                                            false -> case (not ((FlW band 448) =:= 0)) of
-                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with dirty callee-saved reg not restored")};
-                                                                                                false -> case (al_truthy(xav_str_ends_with_p(FnName, "$f64")) andalso (not ((Xcl1 band 1) =:= 0))) of
-                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret from $f64 with clobbered xmm0")};
-                                                                                                    false -> case ((not al_truthy(xav_str_ends_with_p(FnName, "$f64"))) andalso (not ((Gcl1 band 1) =:= 0))) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with clobbered rax")};
-                                                                                                        false -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end;
-                                                                                    false -> case ((Op =:= 7) orelse (Op =:= 8)) of
-                                                                                        true -> Tgt_1 = al_nth(1, Ins),
-                                                                                        case (maps:is_key(xav_lbl_key(Tgt_1), L2b) orelse al_truthy(xav_trap_label_p(Tgt_1))) of
-                                                                                            true -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil};
-                                                                                            false -> case (not (Rsp =:= 0)) of
-                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": tail jmp to " ++ al_str(Tgt_1) ++ " with non-zero rsp_delta=" ++ al_str(Rsp))};
-                                                                                                false -> case al_truthy(xav_flag_p(FlW, 4)) of
-                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": tail jmp to " ++ al_str(Tgt_1) ++ " with saved rbp not popped")};
-                                                                                                    false -> case (not ((FlW band 448) =:= 0)) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": tail jmp to " ++ al_str(Tgt_1) ++ " with dirty callee-saved reg not restored")};
-                                                                                                        false -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                                end,
+                                                                                Nrslots = case (al_truthy(Framed) andalso (Poff =< -40)) of
+                                                                                    true ->
+                                                                                        Rk = xav_vk_get(Vk, R),
+                                                                                        case ((R =:= 10) andalso al_truthy(xav_flag_p(FlW, 2048))) of
+                                                                                            true -> al_put(Rslots, Poff, alloc);
+                                                                                            false -> case ((Rk =:= 2) orelse (Rk =:= 0)) of
+                                                                                                true -> al_put(Rslots, Poff, true);
+                                                                                                false -> case al_truthy(xav_nfx_p(Nfx, R)) of
+                                                                                                    true -> al_put(Rslots, Poff, nfx);
+                                                                                                    false -> case maps:is_key(Poff, Rslots) of
+                                                                                                        true -> maps:remove(Poff, Rslots);
+                                                                                                        false -> Rslots
                                                                                                     end
                                                                                                 end
                                                                                             end
                                                                                         end;
-                                                                                        false -> case (Op =:= 60) of
-                                                                                            true -> case al_truthy(IsJtblLast) of
-                                                                                                true -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil};
-                                                                                                false -> case (not (Rsp =:= 0)) of
-                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": indirect tail jmp-r with non-zero rsp_delta=" ++ al_str(Rsp))};
-                                                                                                    false -> case al_truthy(xav_flag_p(FlW, 4)) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": indirect tail jmp-r with saved rbp not popped")};
-                                                                                                        false -> case (not ((FlW band 448) =:= 0)) of
-                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": indirect tail jmp-r with dirty callee-saved reg not restored")};
-                                                                                                            false -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                                    false -> Rslots
+                                                                                end,
+                                                                                {values, true, xav_mk_st(Nrsp, Nslots, Nfl, R12cW, R12bW, Vk, Nrslots, Gcl1, Xcl1, Nfx), nil}
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end;
+                                                                false -> case (Op =:= 20) of
+                                                                    true -> Imm = al_nth(1, Ins),
+                                                                    Nrsp_1 = al_wrap((Rsp - 8)),
+                                                                    Poff_1 = al_wrap((Nrsp_1 + 8)),
+                                                                    case (al_truthy(Framed) andalso (not al_truthy(ProDone)) andalso (Rsp =:= -8)) of
+                                                                        true -> case (Imm < 0) of
+                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": negative prologue nslots " ++ al_str(Imm))};
+                                                                            false ->
+                                                                                Nfl_1 = case (Imm =:= 0) of
+                                                                                    true -> xav_flag_set(FlW, 512);
+                                                                                    false -> FlW
+                                                                                end,
+                                                                                {values, true, xav_mk_st(Nrsp_1, Imm, xav_hi_set(Nfl_1, Imm), R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                        end;
+                                                                        false -> case (al_truthy(Framed) andalso (not al_truthy(ProDone))) of
+                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push-i inside incomplete framed prologue (rsp_delta=" ++ al_str(Rsp) ++ ")")};
+                                                                            false -> case (al_truthy(Framed) andalso al_truthy(ProDone) andalso (Poff_1 > -40)) of
+                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": push-i overwrites protected frame slot [rbp-32..+inf) (poff=" ++ al_str(Poff_1) ++ ")")};
+                                                                                false -> Nrslots_1 = case (al_truthy(Framed) andalso (Poff_1 =< -40)) of
+                                                                                    true ->
+                                                                                        case (Imm =:= 7) of
+                                                                                            true -> al_put(Rslots, Poff_1, nfx);
+                                                                                            false -> case (al_mod(Imm, 8) =:= 0) of
+                                                                                                true -> case maps:is_key(Poff_1, Rslots) of
+                                                                                                    true -> maps:remove(Poff_1, Rslots);
+                                                                                                    false -> Rslots
+                                                                                                end;
+                                                                                                false -> al_put(Rslots, Poff_1, true)
+                                                                                            end
+                                                                                        end;
+                                                                                    false -> Rslots
+                                                                                end,
+                                                                                {values, true, xav_mk_st(Nrsp_1, Nslots, FlW, R12cW, R12bW, Vk, Nrslots_1, Gcl1, Xcl1, Nfx), nil}
+                                                                            end
+                                                                        end
+                                                                    end;
+                                                                    false -> case (Op =:= 19) of
+                                                                        true -> R_1 = al_nth(1, Ins),
+                                                                        Nrsp_2 = al_wrap((Rsp + 8)),
+                                                                        case (R_1 =:= 4) of
+                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden pop into rsp")};
+                                                                            false -> case (Nrsp_2 > 0) of
+                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop underflow (rsp_delta > 0)")};
+                                                                                false -> case ((R_1 =:= 5) andalso ((not al_truthy(RbpSaved)) orelse (not (Rsp =:= -8)))) of
+                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical pop rbp")};
+                                                                                    false -> case (al_truthy(Framed) andalso (Nrsp_2 > -40)) of
+                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop rises into protected frame [rbp-32..+inf)")};
+                                                                                        false -> case (al_truthy(RbpSaved) andalso (not (R_1 =:= 5)) andalso (Nrsp_2 > -8)) of
+                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop rises above saved rbp slot")};
+                                                                                            false -> Poff_2 = al_wrap((Rsp + 8)),
+                                                                                            Rtag = case (al_truthy(Framed) andalso (Poff_2 =< -40)) of
+                                                                                                true -> maps:get(Poff_2, Rslots, nil);
+                                                                                                false -> nil
+                                                                                            end,
+                                                                                            Nfl0 = case (R_1 =:= 5) of
+                                                                                                true -> xav_flag_clr(FlW, 63);
+                                                                                                false -> FlW
+                                                                                            end,
+                                                                                            Nfl_2 = case ((R_1 =:= 10) andalso (Rtag =:= alloc)) of
+                                                                                                true -> xav_flag_set(Nfl0, 2048);
+                                                                                                false -> Nfl0
+                                                                                            end,
+                                                                                            PopVk = case (Rtag =:= nfx) of
+                                                                                                true -> 1;
+                                                                                                false -> case (Rtag =:= uninit) of
+                                                                                                    true -> 3;
+                                                                                                    false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
+                                                                                                        true -> 2;
+                                                                                                        false -> 3
+                                                                                                    end
+                                                                                                end
+                                                                                            end,
+                                                                                            Nnfx = xav_nfx_put(Nfx, R_1, (Rtag =:= nfx)),
+                                                                                            Nrslots_2 = case (al_truthy(Framed) andalso maps:is_key(Poff_2, Rslots)) of
+                                                                                                true -> maps:remove(Poff_2, Rslots);
+                                                                                                false -> Rslots
+                                                                                            end,
+                                                                                            Nvk = xav_vk_set(Vk, R_1, PopVk),
+                                                                                            {values, true, xav_mk_st(Nrsp_2, Nslots, Nfl_2, R12cW, R12bW, Nvk, Nrslots_2, Gcl1, Xcl1, Nnfx), nil}
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end;
+                                                                        false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
+                                                                            true -> {values, true, xav_mk_st(Rsp, Nslots, xav_flag_set(FlW, 1), R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil};
+                                                                            false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) =:= 5)) of
+                                                                                true -> case (not (al_truthy(Framed) andalso al_truthy(RbpSaved))) of
+                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": illegal mov rsp, rbp (requires framed & rbp-saved)")};
+                                                                                    false ->
+                                                                                        Nfl_3 = xav_flag_clr(FlW, 59),
+                                                                                        {values, true, xav_mk_st(-8, Nslots, Nfl_3, R12cW, R12bW, Vk, #{}, Gcl1, Xcl1, Nfx), nil}
+                                                                                end;
+                                                                                false -> case ((Op =:= 12) andalso (al_nth(1, Ins) =:= 4)) of
+                                                                                    true -> K = al_nth(2, Ins),
+                                                                                    case (al_truthy(Framed) andalso (not al_truthy(ProDone))) of
+                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": sub rsp inside incomplete framed prologue (rsp_delta=" ++ al_str(Rsp) ++ ")")};
+                                                                                        false -> case ((K < 0) orelse (not ((K band 7) =:= 0))) of
+                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid sub rsp, " ++ al_str(K))};
+                                                                                            false -> Nrsp_3 = al_wrap((Rsp - K)),
+                                                                                            Nrslots0 = case (al_truthy(Framed) andalso (Nslots > 3)) of
+                                                                                                true -> xav_taint_gc_range(al_wrap((Nrsp_3 + 8)), al_wrap((Rsp + 8)), GcLo, Rslots);
+                                                                                                false -> Rslots
+                                                                                            end,
+                                                                                            Nrslots_3 = case al_truthy(Framed) of
+                                                                                                true -> xav_uninit_below_window(al_wrap((Nrsp_3 + 8)), al_wrap((Rsp + 8)), Nslots, Nrslots0, nil);
+                                                                                                false -> Nrslots0
+                                                                                            end,
+                                                                                            {values, true, xav_mk_st(Nrsp_3, Nslots, FlW, R12cW, R12bW, Vk, Nrslots_3, Gcl1, Xcl1, Nfx), nil}
+                                                                                        end
+                                                                                    end;
+                                                                                    false -> case ((Op =:= 11) andalso (al_nth(1, Ins) =:= 4)) of
+                                                                                        true -> K_1 = al_nth(2, Ins),
+                                                                                        Nrsp_4 = al_wrap((Rsp + K_1)),
+                                                                                        case ((K_1 < 0) orelse (not ((K_1 band 7) =:= 0)) orelse (Nrsp_4 > 0) orelse (al_truthy(Framed) andalso (Nrsp_4 > -40)) orelse (al_truthy(RbpSaved) andalso (Nrsp_4 > -8))) of
+                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid add rsp, " ++ al_str(K_1))};
+                                                                                            false -> {values, true, xav_mk_st(Nrsp_4, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                                        end;
+                                                                                        false -> case ((Op =:= 9) orelse (Op =:= 59)) of
+                                                                                            true -> Tgt = case (Op =:= 9) of
+                                                                                                true -> al_nth(1, Ins);
+                                                                                                false -> nil
+                                                                                            end,
+                                                                                            case ((Rsp > 0) orelse (not ((Rsp band 7) =:= 0))) of
+                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned/positive rsp_delta=" ++ al_str(Rsp) ++ " at call")};
+                                                                                                false -> case ((not (Tgt =:= nil orelse Tgt =:= [])) andalso al_truthy(xav_trap_label_p(Tgt))) of
+                                                                                                    true -> {values, true, St, nil};
+                                                                                                    false -> case ((al_truthy(Framed) orelse al_truthy(RbpSaved)) andalso (not al_truthy(ProDone))) of
+                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": call inside incomplete/torn-down frame prologue")};
+                                                                                                        false -> IsF64abiTgt = case (not (Tgt =:= nil orelse Tgt =:= [])) of true -> xav_str_ends_with_p(Tgt, "$f64"); false -> nil end,
+                                                                                                        IsGcCall = ((not al_truthy(IsF64abiTgt)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (not maps:is_key(Tgt, StrictNoalloc)))),
+                                                                                                        case (al_truthy(IsGcCall) andalso (not al_truthy(Framed))) of
+                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC-capable call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end ++ " inside unframed function")};
+                                                                                                            false -> case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots > 0) andalso ((Nslots < 3) orelse (Rsp > al_wrap((-8 * al_wrap((Nslots + 2))))))) of
+                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame nslots=" ++ al_str(Nslots) ++ " exceeds allocated stack rsp_delta=" ++ al_str(Rsp) ++ " at GC call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end)};
+                                                                                                                false -> case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots > 0) andalso al_truthy(xav_rslots_bad_p(Rslots, Framed, Nslots, Nhi))) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": raw/uninit value live in GC-root slot at GC call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end)};
+                                                                                                                    false -> case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots > 0) andalso ((xav_vk_get(Vk, 3) =:= 2) orelse (xav_vk_get(Vk, 14) =:= 2) orelse (xav_vk_get(Vk, 15) =:= 2))) of
+                                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": raw unboxed value live in callee-saved GC root at GC call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end)};
+                                                                                                                        false -> {values, Gset, Gclr, Xset, Xclr} = xav_call_clobber_masks(Tgt, RtTbls, FnMvMin),
+                                                                                                                        Ngcl = ((Gcl1 bor Gset) band ((Gclr bxor 65535) band 65535)),
+                                                                                                                        Nxcl = ((Xcl1 bor Xset) band ((Xclr bxor 65535) band 65535)),
+                                                                                                                        Nfl0_1 = xav_flag_clr(FlW, 7168),
+                                                                                                                        Nfl_4 = case (Tgt =:= "rt_alloc") of
+                                                                                                                            true -> xav_flag_set(Nfl0_1, 4096);
+                                                                                                                            false -> Nfl0_1
+                                                                                                                        end,
+                                                                                                                        RetVk = case (al_truthy(IsF64abiTgt) orelse al_truthy(xav_rt_i64_unbox_p(Tgt)) orelse (Tgt =:= "rt_alloc")) of
+                                                                                                                            true -> 2;
+                                                                                                                            false -> 1
+                                                                                                                        end,
+                                                                                                                        Vk1 = xav_vk_set(Vk, 0, RetVk),
+                                                                                                                        IsUserCall = ((not al_truthy(IsF64abiTgt)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_apply") orelse (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))))),
+                                                                                                                        Vk2 = case al_truthy(IsUserCall) of
+                                                                                                                            true -> xav_vk_set(xav_vk_set(xav_vk_set(Vk1, 2, 1), 1, 1), 8, 1);
+                                                                                                                            false -> Vk1
+                                                                                                                        end,
+                                                                                                                        Nr12c = case al_truthy(IsGcCall) of
+                                                                                                                            true -> 4096;
+                                                                                                                            false -> ((R12cW band 53256) bor 4096)
+                                                                                                                        end,
+                                                                                                                        Nr12b = case al_truthy(IsGcCall) of
+                                                                                                                            true -> 0;
+                                                                                                                            false -> (R12bW band 53256)
+                                                                                                                        end,
+                                                                                                                        Nrslots0_1 = case al_truthy(IsGcCall) of
+                                                                                                                            true -> xav_rslots_clear_alloc(Rslots);
+                                                                                                                            false -> Rslots
+                                                                                                                        end,
+                                                                                                                        Nrslots_4 = case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso (Nslots >= 3)) of
+                                                                                                                            true -> xav_uninit_below_window(al_wrap((Rsp + 8)), -32, Nslots, Nrslots0_1, true);
+                                                                                                                            false -> Nrslots0_1
+                                                                                                                        end,
+                                                                                                                        Nnfx0 = (Nfx band ((Gset bxor 65535) band 65535)),
+                                                                                                                        Nnfx_1 = xav_nfx_put(Nnfx0, 0, xav_rt_nonfx_ret_p(Tgt)),
+                                                                                                                        {values, true, xav_mk_st(Rsp, Nslots, Nfl_4, Nr12c, Nr12b, Vk2, Nrslots_4, Ngcl, Nxcl, Nnfx_1), nil}
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end
                                                                                             end;
-                                                                                            false -> case (not ((Wmask band 16) =:= 0)) of
-                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to stack pointer rsp")};
-                                                                                                false ->
-                                                                                                    {values, Nvk_1, Nrslots_5, Nnfx_2} = xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, xav_flag_p(FlW, 2048), Nfx, CodeLbls),
-                                                                                                    {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Nvk_1, Nrslots_5, Gcl1, Xcl1, Nnfx_2), nil}
+                                                                                            false -> case (Op =:= 21) of
+                                                                                                true -> case (not (Rsp =:= 0)) of
+                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with non-zero rsp_delta=" ++ al_str(Rsp))};
+                                                                                                    false -> case al_truthy(xav_flag_p(FlW, 4)) of
+                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with saved rbp not popped")};
+                                                                                                        false -> case (not ((FlW band 448) =:= 0)) of
+                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with dirty callee-saved reg not restored")};
+                                                                                                            false -> case (al_truthy(xav_str_ends_with_p(FnName, "$f64")) andalso (not ((Xcl1 band 1) =:= 0))) of
+                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret from $f64 with clobbered xmm0")};
+                                                                                                                false -> case ((not al_truthy(xav_str_ends_with_p(FnName, "$f64"))) andalso (not ((Gcl1 band 1) =:= 0))) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": ret with clobbered rax")};
+                                                                                                                    false -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end
+                                                                                                end;
+                                                                                                false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                                                                                                    true -> Tgt_1 = al_nth(1, Ins),
+                                                                                                    case (maps:is_key(xav_lbl_key(Tgt_1), L2b) orelse al_truthy(xav_trap_label_p(Tgt_1))) of
+                                                                                                        true -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil};
+                                                                                                        false -> case (not (Rsp =:= 0)) of
+                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": tail jmp to " ++ al_str(Tgt_1) ++ " with non-zero rsp_delta=" ++ al_str(Rsp))};
+                                                                                                            false -> case al_truthy(xav_flag_p(FlW, 4)) of
+                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": tail jmp to " ++ al_str(Tgt_1) ++ " with saved rbp not popped")};
+                                                                                                                false -> case (not ((FlW band 448) =:= 0)) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": tail jmp to " ++ al_str(Tgt_1) ++ " with dirty callee-saved reg not restored")};
+                                                                                                                    false -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end;
+                                                                                                    false -> case (Op =:= 60) of
+                                                                                                        true -> case al_truthy(IsJtblLast) of
+                                                                                                            true -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil};
+                                                                                                            false -> case (not (Rsp =:= 0)) of
+                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": indirect tail jmp-r with non-zero rsp_delta=" ++ al_str(Rsp))};
+                                                                                                                false -> case al_truthy(xav_flag_p(FlW, 4)) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": indirect tail jmp-r with saved rbp not popped")};
+                                                                                                                    false -> case (not ((FlW band 448) =:= 0)) of
+                                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": indirect tail jmp-r with dirty callee-saved reg not restored")};
+                                                                                                                        false -> {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Vk, Rslots, Gcl1, Xcl1, Nfx), nil}
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end;
+                                                                                                        false -> case (not ((Wmask band 16) =:= 0)) of
+                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to stack pointer rsp")};
+                                                                                                            false ->
+                                                                                                                {values, Nvk_1, Nrslots_5, Nnfx_2} = xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nhi, Vk, Rslots, xav_flag_p(FlW, 2048), Nfx, CodeLbls),
+                                                                                                                {values, true, xav_mk_st(Rsp, Nslots, FlW, R12cW, R12bW, Nvk_1, Nrslots_5, Gcl1, Xcl1, Nnfx_2), nil}
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -2853,9 +3036,9 @@ end)};
                                                                     end
                                                                 end
                                                             end
-                                                        end
                                                     end
                                                 end
+                                            end
                                         end
                                     end
                                 end
@@ -4176,7 +4359,7 @@ xav_run_check_encoder(Comp, Td) ->
 
 %% Return the built-in suite of fault-injection IR cases that the CFG/GC/clobber verifier must reject.
 xav_negative_tests() ->
-    [xav_neg_case("neg-stack-unbalanced", nil, [0, "xfn_neg1"], [10, 7, 0], [5, "e", ".L1"], [18, 0], [0, ".L1"], [21]), xav_neg_case("neg-stack-ret-non0", nil, [0, "xfn_neg2"], [18, 0], [21]), xav_neg_case("neg-leaf-clobber-rbx", nil, [0, "xfn_neg3"], [4, 3, 8], [21]), xav_neg_case("neg-framed-missing-r14-restore", nil, [0, "xfn_neg4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 14, 16], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [20, 7], [92, 0, 7], [96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, [20, 7], [92, 0, 7], [93, 0, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, [20, 7], [135, 0, 7, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, [20, 7], [4, 0, 8], [137, 0, 3], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, [20, 7], [4, 0, 8], [138, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, [20, 7], [4, 0, 8], [3, 5, -40, 0], [136, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg8"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 8], [9, "xfn_foo"], [23, 0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-caller-saved-xmm12-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg9"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [92, 12, 7], [9, "xfn_foo"], [92, 0, 0], [86, 0, 12], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-sib-idx-rsp", nil, [0, "xfn_neg10"], [44, 0, 3, 4], [21]), xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [4, 0, 0], [3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, [9, "rt_sandbox_tick"], [4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [0, "xfn_neg13"], [4, 5, 8], [21]), xav_neg_case("neg-c2-unsaved-rbx-restore", nil, [0, "xfn_neg14"], [18, 5], [1, 5, 4], [20, 3], [18, 0], [18, 14], [18, 15], [4, 3, 16], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c2-push-before-rbp", nil, [0, "xfn_neg15"], [18, 0], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c3-pre-prodone-retaddr", nil, [0, "xfn_neg16"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [4, 0, 0], [3, 5, 8, 0], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [4, 1, 1], [4, 0, 0], [45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [4, 0, 0], [3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, [12, 4, 8], [113, 0, 0, 0], [107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, [92, 0, 7], [93, 0, 0], [18, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, [20, 7], [92, 0, 7], [93, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, [0, "xfn_neg23"], [18, 5], [1, 5, 4], [4, 0, 0], [20, 0], [18, 3], [18, 14], [18, 15], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c6-fallthrough-eof", nil, [0, "xfn_neg24"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", nil, [0, "xfn_victim"], [4, 0, 8], [21], [0, ".Lsecret"], [4, 13, 0], [21], [0, "xfn_neg25"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [9, ".Lsecret"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, [92, 8, 7], [9, "rt_b_f64_vec_axpy"], [92, 0, 0], [86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg27"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 2, 16], [9, "xfn_foo"], [23, 0, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-h3-r12-rewind", nil, [0, "xfn_neg28"], [12, 12, 65536], [21]), xav_neg_framed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, [1, 3, 12], [11, 3, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", nil, [0, "xfn_neg30"], [12, 4, 8], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_neg_case("neg-f1-f64-at-call", true, [0, "xfn_neg31$f64"], [12, 4, 8], [9, "rt_b_at"], [11, 4, 8], [21]), xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [92, 0, 7], [9, "rt_b_at"], [86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, [20, 7], [4, 0, 5], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, [20, 7], [36, 3, 1], [18, 3], [19, 3], [9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, [20, 7], [4, 0, 24], [53], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", nil, [0, "xfn_neg36"], [4, 0, 8], [21], [0, "rt_evil"], [4, 13, 0], [21]), xav_neg_case("neg-f4-empty-jtbl-spoof", nil, [0, "xfn_neg37"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 10, "xfn_other.Lctbl_0"], [44, 0, 10, 1], [60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, [20, 7], [36, 10, 3], [14, 3, 10, 1], [9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, [20, 7], [4, 0, 13], [4, 1, 5], [36, 0, 3], [37, 0, 1], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, [92, 0, 7], [9, "rt_b_map_keys"], [86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", nil, [0, "xfn_clobber_r15_via_push"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [11, 4, 8], [4, 0, 7992], [18, 0], [4, 15, 0], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-8-nslots-smash", nil, [0, "xfn_smash_nslots"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [11, 4, 40], [20, 999999], [12, 4, 24], [20, 7], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [19, 0], [18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, [20, 7], [4, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", nil, [0, "xfn_other"], [4, 0, 0], [21], [0, "xfn_codeptr_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", nil, [0, "xfn_other2"], [4, 0, 0], [21], [0, "xfn_codeptr_add4_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other2"], [11, 0, 4], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, [20, 7], [4, 0, 0], [14, 0, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", nil, [0, "xfn_rev_h1a"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [4, 0, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", nil, [0, "xfn_rev_h1b"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", nil, [0, "xfn_rev_h2a"], [18, 5], [1, 5, 4], [20, 3], [20, 1], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", nil, [0, "xfn_rev_h2b"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 0], [18, 15], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, [20, 7], [4, 0, 7], [31, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, [20, 7], [4, 0, 8], [62, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, [20, 7], [4, 0, 7], [61, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, [20, 7], [4, 0, 8], [4, 1, 7], [24, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", nil, [0, "xstr_fake_code"], [4, 0, 0], [21], [0, "xfn_rev_m2a"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xstr_fake_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, [20, 7], [0, "xstr_local_code"], [15, 0, "xstr_local_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"])].
+    [xav_neg_case("neg-stack-unbalanced", nil, [0, "xfn_neg1"], [10, 7, 0], [5, "e", ".L1"], [18, 0], [0, ".L1"], [21]), xav_neg_case("neg-stack-ret-non0", nil, [0, "xfn_neg2"], [18, 0], [21]), xav_neg_case("neg-leaf-clobber-rbx", nil, [0, "xfn_neg3"], [4, 3, 8], [21]), xav_neg_case("neg-framed-missing-r14-restore", nil, [0, "xfn_neg4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 14, 16], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-float-in-gc-slot", nil, "xfn_neg5", 4, [20, 7], [92, 0, 7], [96, 5, -40, 0]), xav_neg_framed("neg-raw-gpr-in-gc-slot-at-call", nil, "xfn_neg6", 4, [20, 7], [92, 0, 7], [93, 0, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-load32-raw-in-gc-slot-at-call", nil, "xfn_neg6b", 4, [20, 7], [135, 0, 7, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-ror32-raw-in-gc-slot-at-call", nil, "xfn_neg6c", 4, [20, 7], [4, 0, 8], [137, 0, 3], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-bswap32-raw-in-gc-slot-at-call", nil, "xfn_neg6d", 4, [20, 7], [4, 0, 8], [138, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-store32-taints-gc-slot-at-call", nil, "xfn_neg6e", 4, [20, 7], [4, 0, 8], [3, 5, -40, 0], [136, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-noalloc-calls-alloc", true, "xfn_neg7", 0, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-caller-saved-r9-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg8"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 9, 8], [9, "xfn_foo"], [23, 0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-caller-saved-xmm12-clobber", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg9"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [92, 12, 7], [9, "xfn_foo"], [92, 0, 0], [86, 0, 12], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-sib-idx-rsp", nil, [0, "xfn_neg10"], [44, 0, 3, 4], [21]), xav_neg_framed("neg-write-retaddr", nil, "xfn_neg11", 3, [4, 0, 0], [3, 5, 8, 0]), xav_neg_framed("neg-c1-sandbox-tick-dead", nil, "xfn_neg12", 3, [9, "rt_sandbox_tick"], [4, 13, 0]), xav_neg_case("neg-c2-leaf-rbp-clobber", nil, [0, "xfn_neg13"], [4, 5, 8], [21]), xav_neg_case("neg-c2-unsaved-rbx-restore", nil, [0, "xfn_neg14"], [18, 5], [1, 5, 4], [20, 3], [18, 0], [18, 14], [18, 15], [4, 3, 16], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c2-push-before-rbp", nil, [0, "xfn_neg15"], [18, 0], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c3-pre-prodone-retaddr", nil, [0, "xfn_neg16"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [4, 0, 0], [3, 5, 8, 0], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-c3-sib-retaddr", nil, "xfn_neg17", 3, [4, 1, 1], [4, 0, 0], [45, 5, 1, 0]), xav_neg_framed("neg-c3-rsp-retaddr", nil, "xfn_neg18", 3, [4, 0, 0], [3, 4, 40, 0]), xav_neg_framed("neg-c3-32b-overflow", nil, "xfn_neg19", 3, [12, 4, 8], [113, 0, 0, 0], [107, 5, -40, 0]), xav_neg_framed("neg-c4-nslots-too-big", nil, "xfn_neg20", 100, [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-push-raw-gc", nil, "xfn_neg21", 4, [92, 0, 7], [93, 0, 0], [18, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-c4-launder-raw-add", nil, "xfn_neg22", 4, [20, 7], [92, 0, 7], [93, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-c5-noalloc-gap", true, [0, "xfn_neg23"], [18, 5], [1, 5, 4], [4, 0, 0], [20, 0], [18, 3], [18, 14], [18, 15], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-c6-fallthrough-eof", nil, [0, "xfn_neg24"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 0, 8]), xav_neg_case("neg-c6-call-dead-label", nil, [0, "xfn_victim"], [4, 0, 8], [21], [0, ".Lsecret"], [4, 13, 0], [21], [0, "xfn_neg25"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [9, ".Lsecret"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-h1-axpy-xmm8", nil, "xfn_neg26", 3, [92, 8, 7], [9, "rt_b_f64_vec_axpy"], [92, 0, 0], [86, 0, 8]), xav_neg_case("neg-h2-user-call-rdx", nil, [0, "xfn_foo"], [4, 0, 8], [21], [0, "xfn_neg27"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [4, 2, 16], [9, "xfn_foo"], [23, 0, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-h3-r12-rewind", nil, [0, "xfn_neg28"], [12, 12, 65536], [21]), xav_neg_framed("neg-h3-r12-stale-gc", nil, "xfn_neg29", 3, [1, 3, 12], [11, 3, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [1, 12, 3]), xav_neg_case("neg-f1-unframed-gc-call", nil, [0, "xfn_neg30"], [12, 4, 8], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_neg_case("neg-f1-f64-at-call", true, [0, "xfn_neg31$f64"], [12, 4, 8], [9, "rt_b_at"], [11, 4, 8], [21]), xav_neg_framed("neg-f2-rt-at-xmm0", nil, "xfn_neg32", 3, [92, 0, 7], [9, "rt_b_at"], [86, 0, 0]), xav_neg_framed("neg-f3-raw-imm-gc-slot", nil, "xfn_neg33", 4, [20, 7], [4, 0, 5], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-f3-push-pop-raw-rbx", nil, "xfn_neg34", 4, [20, 7], [36, 3, 1], [18, 3], [19, 3], [9, "rt_gc"]), xav_neg_framed("neg-f3-syscall-raw-gc", nil, "xfn_neg35", 4, [20, 7], [4, 0, 24], [53], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_case("neg-f4-rt-gadget-lbl", nil, [0, "xfn_neg36"], [4, 0, 8], [21], [0, "rt_evil"], [4, 13, 0], [21]), xav_neg_case("neg-f4-empty-jtbl-spoof", nil, [0, "xfn_neg37"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [15, 10, "xfn_other.Lctbl_0"], [44, 0, 10, 1], [60, 0]), xav_neg_framed("neg-f3-lea-r10-raw", nil, "xfn_neg38", 4, [20, 7], [36, 10, 3], [14, 3, 10, 1], [9, "rt_gc"]), xav_neg_framed("neg-f3-imul-raw-imm", nil, "xfn_neg39", 4, [20, 7], [4, 0, 13], [4, 1, 5], [36, 0, 3], [37, 0, 1], [3, 5, -40, 0], [9, "rt_gc"]), xav_neg_framed("neg-map-keys-xmm-clobber", nil, "xfn_neg40", 3, [92, 0, 7], [9, "rt_b_map_keys"], [86, 0, 0]), xav_neg_case("neg-r5-8-push-r15", nil, [0, "xfn_clobber_r15_via_push"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [11, 4, 8], [4, 0, 7992], [18, 0], [4, 15, 0], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-8-nslots-smash", nil, [0, "xfn_smash_nslots"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [11, 4, 40], [20, 999999], [12, 4, 24], [20, 7], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-8-pop-protected", nil, "xfn_pop_prot", 3, [19, 0], [18, 0]), xav_neg_framed("neg-r5-9-corrupt-gc-ptr", nil, "xfn_corrupt_gc_ptr", 4, [20, 7], [4, 0, 0], [11, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-r5-9-codeptr-gc", nil, [0, "xfn_other"], [4, 0, 0], [21], [0, "xfn_codeptr_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-r5-9-codeptr-add4-gc", nil, [0, "xfn_other2"], [4, 0, 0], [21], [0, "xfn_codeptr_add4_gc"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xfn_other2"], [11, 0, 4], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-r5-9-lea-rm-forge-gc", nil, "xfn_lea_rm_forge", 4, [20, 7], [4, 0, 0], [14, 0, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-h1-epilogue-add-rsp-rbp", nil, [0, "xfn_rev_h1a"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [4, 0, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h1-preframe-pop-rbp", nil, [0, "xfn_rev_h1b"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-pushi", nil, [0, "xfn_rev_h2a"], [18, 5], [1, 5, 4], [20, 3], [20, 1], [18, 14], [18, 15], [2, 15, 5, -32], [2, 14, 5, -24], [1, 4, 5], [19, 5], [21]), xav_neg_case("neg-rev-h2-incomplete-pro-raw-push", nil, [0, "xfn_rev_h2b"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 0], [18, 15], [2, 15, 5, -32], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-h3-and-ri-tag-forge", nil, "xfn_rev_h3a", 4, [20, 7], [4, 0, 7], [31, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-not-r-tag-forge", nil, "xfn_rev_h3b", 4, [20, 7], [4, 0, 8], [62, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-neg-nil-tag-forge", nil, "xfn_rev_h3c", 4, [20, 7], [4, 0, 7], [61, 0], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-rev-h3-sub-rr-nil-tag-forge", nil, "xfn_rev_h3d", 4, [20, 7], [4, 0, 8], [4, 1, 7], [24, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_case("neg-rev-m2-xstr-code-fn", nil, [0, "xstr_fake_code"], [4, 0, 0], [21], [0, "xfn_rev_m2a"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [15, 0, "xstr_fake_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_neg_framed("neg-rev-m2-xstr-local-lbl", nil, "xfn_rev_m2b", 4, [20, 7], [0, "xstr_local_code"], [15, 0, "xstr_local_code"], [11, 0, 2], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-covers-uninit", nil, "xfn_neggcd1", 3, [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-covers-stale", nil, "xfn_neggcd2", 3, [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-count-below-roots", nil, "xfn_neggcd3", 3, [12, 4, 16], [142, 5, -8, 2]), xav_neg_framed("neg-gcd-count-exceeds-frame", nil, "xfn_neggcd4", 3, [142, 5, -8, 4]), xav_neg_framed("neg-gcd-live-slot-uncounted", nil, "xfn_neggcd5", 3, [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-read-never-written", nil, "xfn_neggcd6", 3, [12, 4, 16], [2, 0, 5, -40]), xav_neg_framed("neg-gcd-merge-raw-in-scanned-slot", nil, "xfn_neggcd7", 3, [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", ".Lgcd7"], [142, 5, -8, 4], [0, ".Lgcd7"], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"]), xav_neg_framed("neg-gcd-staged-outside-window", nil, "xfn_neggcd8", 3, [12, 4, 16], [142, 5, -40, 7], [142, 5, -48, 7], [14, 6, 5, -48], [4, 7, 2], [9, "rt_b_list"]), xav_neg_framed("neg-gcd-count-above-limit", nil, "xfn_neggcd9", 3, [12, 4, 512], [142, 5, -8, 55])].
 
 %% Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 % !caps: !io
@@ -5743,7 +5926,8 @@ xav_amir_mem_info(Ins) ->
 %%   0: rsp           (int <= 0, multiple of 8)
 %%   1: nslots        (int >= 0 from prologue push-i)
 %%   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
-%%                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro)
+%%                     6=rbx-dirty, 7=r14-dirty, 8=r15-dirty, 9=in-gc-pro, 10=running-count frame: prologue
+%%                     header below meta-ngc, count stores (142 rbp -8 c) before safepoints, see xa-be-x64-gcd)
 %%   3: alloc-mask    (16-bit mask of GPRs holding fresh heap ptrs from r12/rt_alloc or r12+8k)
 %%   4: r12-bump      (16-bit mask of GPRs holding r12+8k / alloc+8k)
 %%   5: vk            (32-bit packed value-kind: 0=uninit, 1=tagged, 2=raw, 3=any)
@@ -5916,17 +6100,114 @@ xav_amir_st_merge(Old, New, FnName, Blk) ->
     Fl2 = al_nth(2, New),
     case (not (Rsp1 =:= Rsp2)) of
         true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR stack depth mismatch at merge (" ++ al_str(Rsp1) ++ " vs " ++ al_str(Rsp2) ++ ")")};
-        false -> case (not ((Fl1 band 63) =:= (Fl2 band 63))) of
-            true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR frame state mismatch at merge (" ++ al_str((Fl1 band 63)) ++ " vs " ++ al_str((Fl2 band 63)) ++ ")")};
-            false -> case (al_truthy(xav_flag_p(Fl1, 2)) andalso (not (Ns1 =:= Ns2))) of
+        false -> case (not ((Fl1 band 1087) =:= (Fl2 band 1087))) of
+            true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR frame state mismatch at merge (" ++ al_str((Fl1 band 1087)) ++ " vs " ++ al_str((Fl2 band 1087)) ++ ")")};
+            false -> case (al_truthy(xav_flag_p(Fl1, 2)) andalso (not (Ns1 =:= Ns2)) andalso (not al_truthy(xav_flag_p(Fl1, 1024)))) of
                 true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR nslots mismatch at merge (" ++ al_str(Ns1) ++ " vs " ++ al_str(Ns2) ++ ")")};
                 false -> case (not al_truthy(xav_amir_soffs_eq_p(al_nth(7, Old), al_nth(7, New)))) of
                     true -> {values, nil, (FnName ++ " blk#" ++ al_str(Blk) ++ ": MIR saved-root slot offsets mismatch at merge")};
-                    false -> StructFl = (Fl1 band 63),
+                    false -> StructFl = (Fl1 band 1087),
                     DirtyFl = ((Fl1 bor Fl2) band 448),
                     ProFl = ((Fl1 band Fl2) band 512),
-                    Mfl = (StructFl bor (DirtyFl bor ProFl)),
-                    {values, true, xav_amir_mk_st(Rsp1, Ns1, Mfl, (al_nth(3, Old) band al_nth(3, New)), (al_nth(4, Old) band al_nth(4, New)), xav_vk_join(al_nth(5, Old), al_nth(5, New)), xav_rslots_merge(al_nth(6, Old), al_nth(6, New)), al_nth(7, Old), (al_nth(8, Old) band al_nth(8, New)), (al_nth(9, Old) bor al_nth(9, New)))}
+                    Mfl = ((StructFl bor (DirtyFl bor ProFl)) bor al_wrap((case (xav_hi(Fl1) > xav_hi(Fl2)) of
+    true -> xav_hi(Fl1);
+    false -> xav_hi(Fl2)
+end bsl 16))),
+                    {values, true, xav_amir_mk_st(Rsp1, case (Ns2 < Ns1) of
+    true -> Ns2;
+    false -> Ns1
+end, Mfl, (al_nth(3, Old) band al_nth(3, New)), (al_nth(4, Old) band al_nth(4, New)), xav_vk_join(al_nth(5, Old), al_nth(5, New)), xav_rslots_merge(al_nth(6, Old), al_nth(6, New)), al_nth(7, Old), (al_nth(8, Old) band al_nth(8, New)), (al_nth(9, Old) bor al_nth(9, New)))}
+                end
+            end
+        end
+    end.
+
+%% Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
+%% active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
+%% a GC-capable call; with KEEP-RAW, slots known raw stay raw.
+xav_amir_uninit_below_window(Lo, Hi, Nslots, Rslots, KeepRaw) ->
+    Top = case (Nslots > 0) of
+        true -> al_wrap((-8 * al_wrap((Nslots + 1))));
+        false -> -8
+    end,
+    H = case (Hi < Top) of
+        true -> Hi;
+        false -> Top
+    end,
+    L = case (Lo > -408) of
+        true -> Lo;
+        false -> -408
+    end,
+    case (L >= H) of
+        true -> Rslots;
+        false -> xav_uninit_range_loop(xav_align_down_8(al_wrap((H - 1))), (al_wrap((L + 7)) band -8), Rslots, KeepRaw)
+    end.
+
+%% True when the rbp-offset byte range [lo, lo+w) overlaps a GC slot of an n-slot AIR frame (slot i at -16-8i)
+%% marked 'uninit: never written since reserved, or left unscanned across a GC-capable call.
+xav_amir_uninit_gc_read_p(Rslots, Lo, W, N) ->
+    S = xav_align_down_8(Lo),
+    case (S >= al_wrap((Lo + W))) of
+        true -> nil;
+        false -> case ((S =< -16) andalso (S >= al_wrap((-8 * al_wrap((N + 1))))) andalso (maps:get(S, Rslots, nil) =:= uninit)) of
+            true -> true;
+            false -> xav_amir_uninit_gc_read_p(Rslots, al_wrap((S + 8)), al_wrap((W - al_wrap((al_wrap((S + 8)) - Lo)))), N)
+        end
+    end.
+
+%% AIR GC-root window check at a GC call: a raw-tagged slot below HI (scanned on some path) or an 'uninit slot below
+%% LO (scanned on every path) holds a value the GC must not see.
+xav_amir_rslots_bad_loop(Ks, Rslots, Framed, HasPushi, Lo, Hi) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+    V = maps:get(al_car(Ks), Rslots, nil),
+    case (V =:= nfx) of
+        true -> nil;
+        false -> case (V =:= uninit) of
+            true -> xav_amir_is_gc_slot_p(Framed, HasPushi, Lo, al_car(Ks));
+            false -> xav_amir_is_gc_slot_p(Framed, HasPushi, Hi, al_car(Ks))
+        end
+    end
+end) of
+            true -> true;
+            false -> xav_amir_rslots_bad_loop(al_cdr(Ks), Rslots, Framed, HasPushi, Lo, Hi)
+        end
+    end.
+
+%% True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+xav_amir_rslots_bad_p(Rslots, Framed, HasPushi, Lo, Hi) ->
+    H = case (Hi > Lo) of
+        true -> Hi;
+        false -> Lo
+    end,
+    case ((not al_truthy(Framed)) orelse (not al_truthy(HasPushi)) orelse (H =< 0) orelse (al_len(Rslots) =:= 0)) of
+        true -> nil;
+        false -> xav_amir_rslots_bad_loop(maps:keys(Rslots), Rslots, Framed, HasPushi, Lo, H)
+    end.
+
+%% AIR running GC slot count store (142 rbp -8 c): only in a running-count frame body (bit 1024, prologue done), never
+%% below its saved callee roots, within the allocated stack, and never covering a raw/uninit slot (all slots below the
+%% new count must hold GC-safe values).
+xav_amir_count_store(Ins, St, FnName, Idx) ->
+    C = al_nth(3, Ins),
+    Rsp = al_nth(0, St),
+    Flags = al_nth(2, St),
+    Soffs = al_nth(7, St),
+    Framed = xav_flag_p(Flags, 1),
+    HasPushi = xav_flag_p(Flags, 2),
+    case (not (al_truthy(Framed) andalso al_truthy(HasPushi) andalso al_truthy(xav_flag_p(Flags, 1024)) andalso (not al_truthy(xav_flag_p(Flags, 512))))) of
+        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count store outside a running-count frame body")};
+        false -> case (C < al_len(Soffs)) of
+            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " below the saved callee roots")};
+            false -> case (C > 50) of
+                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " above the running-count limit 50")};
+                false -> case (Rsp > al_wrap((-8 * al_wrap((C + 2))))) of
+                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " exceeds allocated stack rsp=" ++ al_str(Rsp))};
+                    false -> case al_truthy(xav_amir_rslots_has_gc_p(al_nth(6, St), Framed, HasPushi, C)) of
+                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": GC slot count " ++ al_str(C) ++ " covers a raw/uninit slot")};
+                        false -> {values, true, xav_amir_mk_st(Rsp, C, xav_hi_set(Flags, C), al_nth(3, St), al_nth(4, St), al_nth(5, St), al_nth(6, St), Soffs, al_nth(8, St), al_nth(9, St)), nil}
+                    end
                 end
             end
         end
@@ -6040,11 +6321,14 @@ end, Nfx};
                         Rtag = maps:get(Roff_2, Rslots, nil),
                         {values, xav_vk_set(Vk, Dst_4, case (Rtag =:= nfx) of
     true -> 1;
-    false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
-        true -> 2;
-        false -> case al_truthy(xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, Roff_2)) of
-            true -> 1;
-            false -> 3
+    false -> case (Rtag =:= uninit) of
+        true -> 3;
+        false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
+            true -> 2;
+            false -> case al_truthy(xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, Roff_2)) of
+                true -> 1;
+                false -> 3
+            end
         end
     end
 end), Rslots, xav_nfx_put(Nfx, Dst_4, (Rtag =:= nfx))};
@@ -6145,34 +6429,45 @@ xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
     end,
     RbpEnd = al_wrap((RbpOff + Width)),
     GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
+    Nhi = case (xav_hi(Flags) > Nslots) of
+        true -> xav_hi(Flags);
+        false -> Nslots
+    end,
+    GcHi = al_wrap((-8 * al_wrap((Nhi + 1)))),
     IsUncountedCsSave = case al_truthy(Framed) of true -> case al_truthy(HasPushi) of true -> ((Nslots =:= 0) andalso (Op =:= 3) andalso (Base =:= 5) andalso (not (xav_amir_cs_saved_bit(al_nth(3, Ins)) =:= 0)) andalso (not al_truthy(xav_flag_p(Flags, xav_amir_cs_saved_bit(al_nth(3, Ins))))) andalso (not al_truthy(xav_flag_p(Flags, xav_amir_cs_dirty_bit(al_nth(3, Ins)))))); false -> nil end; false -> nil end,
-    case (al_truthy(IsSibWr) andalso ((Base =:= 5) orelse (Base =:= 4))) of
-        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store via " ++ xav_reg_name(Base))};
-        false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso (Base =:= 4) andalso (Disp < 0)) of
-            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed access [rsp+" ++ al_str(Disp) ++ "] below rsp")};
-            false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 4) andalso al_truthy(case al_truthy(RbpSaved) of
+    case ((Op =:= 142) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= -8)) of
+        true -> xav_amir_count_store(Ins, St, FnName, Idx);
+        false -> case (al_truthy(xav_flag_p(Flags, 1024)) andalso al_truthy(Framed) andalso ((Mkind =:= 1) orelse (Mkind =:= 2)) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (MetaNgc > 0) andalso al_truthy(xav_amir_uninit_gc_read_p(Rslots, RbpOff, Width, MetaNgc))) of
+            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": read of a GC slot never written or left unscanned across a GC call")};
+            false -> case (al_truthy(xav_flag_p(Flags, 1024)) andalso al_truthy(Framed) andalso (Op =:= 14) andalso (al_nth(2, Ins) =:= 5) andalso (MetaNgc > 0) andalso (al_nth(3, Ins) =< -16) andalso (al_nth(3, Ins) >= al_wrap((-8 * al_wrap((MetaNgc + 1))))) andalso (al_nth(3, Ins) < GcLo)) of
+                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": address of GC slot [rbp" ++ al_str(al_nth(3, Ins)) ++ "] escapes outside the counted window (nslots=" ++ al_str(Nslots) ++ ")")};
+                false -> case (al_truthy(IsSibWr) andalso ((Base =:= 5) orelse (Base =:= 4))) of
+                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden SIB store via " ++ xav_reg_name(Base))};
+                    false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso (Base =:= 4) andalso (Disp < 0)) of
+                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed access [rsp+" ++ al_str(Disp) ++ "] below rsp")};
+                        false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 4) andalso al_truthy(case al_truthy(RbpSaved) of
     true -> (al_wrap((al_wrap((Rsp + Disp)) + Width)) > -8);
     false -> (al_wrap((al_wrap((Rsp + Disp)) + Width)) > 0)
 end)) of
-                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write overlaps saved rbp/caller frame")};
-                false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 5)) of
-                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write through caller [rbp+" ++ al_str(Disp) ++ "]")};
-                    false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpOff < al_wrap((Rsp + 8)))) of
-                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame access below current rsp")};
-                        false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsWr) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpEnd > -8)) of
-                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)")};
-                            false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsWr) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (not al_truthy(IsUncountedCsSave)) andalso al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs), Soffs, RbpOff, RbpEnd))) of
-                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overwrites saved callee-saved register slot")};
-                                false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(HasPushi) andalso al_truthy(IsFlt) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (Nslots > 0) andalso (RbpOff < -8) andalso (RbpEnd > GcLo)) of
-                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")};
-                                    false -> case (not ((Wmask band 8192) =:= 0)) of
-                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to nursery limit reg r13")};
-                                        false -> case ((not ((Wmask band 4096) =:= 0)) andalso (not (((Op =:= 11) andalso (al_nth(1, Ins) =:= 12) andalso (al_nth(2, Ins) > 0) andalso ((al_nth(2, Ins) band 7) =:= 0)) orelse ((Op =:= 14) andalso (al_nth(1, Ins) =:= 12) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0)) andalso (al_nth(3, Ins) > 0) andalso ((al_nth(3, Ins) band 7) =:= 0)) orelse ((Op =:= 1) andalso (al_nth(1, Ins) =:= 12) andalso (not ((R12b band xav_bit(al_nth(2, Ins))) =:= 0)))))) of
-                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to nursery pointer r12")};
-                                            false -> case ((not ((Wmask band 32) =:= 0)) andalso (not (((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4) andalso (not al_truthy(Framed)) andalso (Rsp =:= -8) andalso al_truthy(RbpSaved)) orelse ((Op =:= 19) andalso (al_nth(1, Ins) =:= 5) andalso al_truthy(RbpSaved) andalso (Rsp =:= -8))))) of
-                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to frame pointer rbp")};
-                                                false -> WCs = (Wmask band 49160),
-                                                SavedCsRegs = (case al_truthy(xav_flag_p(Flags, 8)) of
+                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write overlaps saved rbp/caller frame")};
+                            false -> case (al_truthy(IsBd) andalso (not al_truthy(Framed)) andalso al_truthy(IsWr) andalso (Base =:= 5)) of
+                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unframed write through caller [rbp+" ++ al_str(Disp) ++ "]")};
+                                false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpOff < al_wrap((Rsp + 8)))) of
+                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame access below current rsp")};
+                                    false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsWr) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (RbpEnd > -8)) of
+                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overlaps protected frame header/retaddr [rbp-8..+inf)")};
+                                        false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(IsWr) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (not al_truthy(IsUncountedCsSave)) andalso al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs), Soffs, RbpOff, RbpEnd))) of
+                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 write overwrites saved callee-saved register slot")};
+                                            false -> case (al_truthy(IsBd) andalso al_truthy(Framed) andalso al_truthy(HasPushi) andalso al_truthy(IsFlt) andalso ((Base =:= 5) orelse (Base =:= 4)) andalso (Nhi > 0) andalso (RbpOff < -8) andalso (RbpEnd > GcHi)) of
+                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")};
+                                                false -> case (not ((Wmask band 8192) =:= 0)) of
+                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to nursery limit reg r13")};
+                                                    false -> case ((not ((Wmask band 4096) =:= 0)) andalso (not (((Op =:= 11) andalso (al_nth(1, Ins) =:= 12) andalso (al_nth(2, Ins) > 0) andalso ((al_nth(2, Ins) band 7) =:= 0)) orelse ((Op =:= 14) andalso (al_nth(1, Ins) =:= 12) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0)) andalso (al_nth(3, Ins) > 0) andalso ((al_nth(3, Ins) band 7) =:= 0)) orelse ((Op =:= 1) andalso (al_nth(1, Ins) =:= 12) andalso (not ((R12b band xav_bit(al_nth(2, Ins))) =:= 0)))))) of
+                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to nursery pointer r12")};
+                                                        false -> case ((not ((Wmask band 32) =:= 0)) andalso (not (((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4) andalso (not al_truthy(Framed)) andalso (Rsp =:= -8) andalso al_truthy(RbpSaved)) orelse ((Op =:= 19) andalso (al_nth(1, Ins) =:= 5) andalso al_truthy(RbpSaved) andalso (Rsp =:= -8))))) of
+                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to frame pointer rbp")};
+                                                            false -> WCs = (Wmask band 49160),
+                                                            SavedCsRegs = (case al_truthy(xav_flag_p(Flags, 8)) of
     true -> 8;
     false -> 0
 end bor (case al_truthy(xav_flag_p(Flags, 16)) of
@@ -6182,328 +6477,346 @@ end bor case al_truthy(xav_flag_p(Flags, 32)) of
     true -> 32768;
     false -> 0
 end)),
-                                                UnsavedW = (WCs band (SavedCsRegs bxor 65535)),
-                                                case (not (UnsavedW =:= 0)) of
-                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: write to unsaved callee-saved reg " ++ xav_reg_name(xav_first_bit_loop(UnsavedW, 0)))};
-                                                    false ->
-                                                        IsRest3 = ((Op =:= 2) andalso (al_nth(1, Ins) =:= 3) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(3, Soffs) andalso (al_nth(3, Ins) =:= maps:get(3, Soffs, nil))),
-                                                        IsRest14 = ((Op =:= 2) andalso (al_nth(1, Ins) =:= 14) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(14, Soffs) andalso (al_nth(3, Ins) =:= maps:get(14, Soffs, nil))),
-                                                        IsRest15 = ((Op =:= 2) andalso (al_nth(1, Ins) =:= 15) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(15, Soffs) andalso (al_nth(3, Ins) =:= maps:get(15, Soffs, nil))),
-                                                        F1 = case al_truthy(IsRest3) of
-                                                            true -> xav_flag_clr(Flags, 64);
-                                                            false -> case (not ((Wmask band 8) =:= 0)) of
-                                                                true -> xav_flag_set(Flags, 64);
-                                                                false -> Flags
-                                                            end
-                                                        end,
-                                                        F2 = case al_truthy(IsRest14) of
-                                                            true -> xav_flag_clr(F1, 128);
-                                                            false -> case (not ((Wmask band 16384) =:= 0)) of
-                                                                true -> xav_flag_set(F1, 128);
-                                                                false -> F1
-                                                            end
-                                                        end,
-                                                        F3 = case al_truthy(IsRest15) of
-                                                            true -> xav_flag_clr(F2, 256);
-                                                            false -> case (not ((Wmask band 32768) =:= 0)) of
-                                                                true -> xav_flag_set(F2, 256);
-                                                                false -> F2
-                                                            end
-                                                        end,
-                                                        F4 = case al_truthy(IsUncountedCsSave) of
-                                                            true -> xav_flag_set(F3, xav_amir_cs_saved_bit(al_nth(3, Ins)));
-                                                            false -> F3
-                                                        end,
-                                                        Soffs1 = case al_truthy(IsUncountedCsSave) of
-                                                            true -> al_put(Soffs, al_nth(3, Ins), Disp);
-                                                            false -> Soffs
-                                                        end,
-                                                        W12 = (not ((Wmask band 4096) =:= 0)),
-                                                        Notw = ((Wmask bxor 65535) band 65535),
-                                                        Am1 = begin
-                                                            A0 = ((Amask band Notw) bor 4096),
-                                                            case ((Op =:= 1) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0))) of
-                                                                true -> (A0 bor xav_bit(al_nth(1, Ins)));
-                                                                false -> case ((Op =:= 14) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0)) andalso (al_nth(3, Ins) >= 0) andalso ((al_nth(3, Ins) band 7) =:= 0)) of
-                                                                    true -> (A0 bor xav_bit(al_nth(1, Ins)));
-                                                                    false -> A0
-                                                                end
-                                                            end
-                                                        end,
-                                                        B1 = case al_truthy(W12) of
-                                                            true -> 0;
-                                                            false ->
-                                                                B0 = (R12b band Notw),
-                                                                case ((Op =:= 14) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0)) andalso (al_nth(3, Ins) > 0) andalso ((al_nth(3, Ins) band 7) =:= 0)) of
-                                                                    true -> (B0 bor xav_bit(al_nth(1, Ins)));
-                                                                    false -> case ((Op =:= 11) andalso (al_nth(2, Ins) > 0) andalso ((al_nth(2, Ins) band 7) =:= 0) andalso ((not ((Amask band xav_bit(al_nth(1, Ins))) =:= 0)) orelse (not ((R12b band xav_bit(al_nth(1, Ins))) =:= 0)))) of
-                                                                        true -> (B0 bor xav_bit(al_nth(1, Ins)));
-                                                                        false -> B0
-                                                                    end
-                                                                end
-                                                        end,
-                                                        Aux1 = xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Wmask),
-                                                        case (Op =:= 18) of
-                                                            true -> R = al_nth(1, Ins),
-                                                            Nrsp = al_wrap((Rsp - 8)),
-                                                            Poff = al_wrap((Nrsp + 8)),
-                                                            case ((R =:= 5) andalso (al_truthy(Framed) orelse (not (Rsp =:= 0)) orelse al_truthy(RbpSaved))) of
-                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push rbp")};
-                                                                false -> case (al_truthy(Framed) andalso (not al_truthy(HasPushi)) andalso (Rsp =:= -8)) of
-                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: framed prologue must start with push-i nslots")};
-                                                                    false -> case (al_truthy(Framed) andalso al_truthy(HasPushi) andalso ((Poff > -16) orelse al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs1), Soffs1, Poff, al_wrap((Poff + 8)))))) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: push overwrites protected frame slot")};
-                                                                        false -> Csb = xav_amir_cs_saved_bit(R),
-                                                                        IsProSave = case al_truthy(Framed) of true -> case al_truthy(HasPushi) of true -> case al_truthy(InGcPro) of true -> case (Nslots > 0) of true -> case (not (Csb =:= 0)) of true -> case (not al_truthy(xav_flag_p(F4, Csb))) of true -> xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, Poff); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
-                                                                        Nfl = case ((R =:= 5) andalso (not al_truthy(Framed)) andalso (Rsp =:= 0) andalso (not al_truthy(RbpSaved))) of
-                                                                            true -> xav_flag_set(F4, 4);
-                                                                            false -> case al_truthy(IsProSave) of
-                                                                                true -> xav_flag_set(F4, Csb);
-                                                                                false -> xav_flag_clr(F4, 512)
-                                                                            end
-                                                                        end,
-                                                                        Soffs2 = case al_truthy(IsProSave) of
-                                                                            true -> al_put(Soffs1, R, Poff);
-                                                                            false -> Soffs1
-                                                                        end,
-                                                                        Nrslots = case (al_truthy(Framed) andalso (not al_truthy(IsProSave)) andalso (Poff =< -16)) of
-                                                                            true ->
-                                                                                Rk = xav_vk_get(Vk, R),
-                                                                                case ((Rk =:= 2) orelse (Rk =:= 0)) of
-                                                                                    true -> al_put(Rslots, Poff, true);
-                                                                                    false -> case al_truthy(xav_nfx_p(Nfx, R)) of
-                                                                                        true -> al_put(Rslots, Poff, nfx);
-                                                                                        false -> case maps:is_key(Poff, Rslots) of
-                                                                                            true -> maps:remove(Poff, Rslots);
-                                                                                            false -> Rslots
-                                                                                        end
-                                                                                    end
-                                                                                end;
-                                                                            false -> Rslots
-                                                                        end,
-                                                                        {values, true, xav_amir_mk_st(Nrsp, Nslots, Nfl, Am1, B1, Vk, Nrslots, Soffs2, Aux1, Nfx), nil}
-                                                                    end
-                                                                end
-                                                            end;
-                                                            false -> case (Op =:= 20) of
-                                                                true -> Imm = al_nth(1, Ins),
-                                                                Nrsp_1 = al_wrap((Rsp - 8)),
-                                                                Poff_1 = al_wrap((Nrsp_1 + 8)),
-                                                                case (al_truthy(Framed) andalso (not al_truthy(HasPushi)) andalso (Rsp =:= -8)) of
-                                                                    true -> case (Imm < 0) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": negative prologue nslots " ++ al_str(Imm))};
-                                                                        false -> {values, true, xav_amir_mk_st(Nrsp_1, Imm, xav_flag_set(xav_flag_set(F4, 2), 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
-                                                                    end;
-                                                                    false -> case (al_truthy(Framed) andalso al_truthy(HasPushi) andalso ((Poff_1 > -16) orelse al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs1), Soffs1, Poff_1, al_wrap((Poff_1 + 8)))))) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: push-i overwrites protected frame slot")};
-                                                                        false -> Nfl_1 = xav_flag_clr(F4, 512),
-                                                                        Nrslots_1 = case (al_truthy(Framed) andalso (Poff_1 =< -16)) of
-                                                                            true ->
-                                                                                case (Imm =:= 7) of
-                                                                                    true -> al_put(Rslots, Poff_1, nfx);
-                                                                                    false -> case (al_mod(Imm, 8) =:= 0) of
-                                                                                        true -> case maps:is_key(Poff_1, Rslots) of
-                                                                                            true -> maps:remove(Poff_1, Rslots);
-                                                                                            false -> Rslots
-                                                                                        end;
-                                                                                        false -> al_put(Rslots, Poff_1, true)
-                                                                                    end
-                                                                                end;
-                                                                            false -> Rslots
-                                                                        end,
-                                                                        {values, true, xav_amir_mk_st(Nrsp_1, Nslots, Nfl_1, Am1, B1, Vk, Nrslots_1, Soffs1, Aux1, Nfx), nil}
-                                                                    end
-                                                                end;
-                                                                false -> case (Op =:= 19) of
-                                                                    true -> R_1 = al_nth(1, Ins),
-                                                                    Nrsp_2 = al_wrap((Rsp + 8)),
-                                                                    case (R_1 =:= 4) of
-                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden pop rsp")};
-                                                                        false -> case (Nrsp_2 > 0) of
-                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop underflow (rsp > 0)")};
-                                                                            false -> case ((R_1 =:= 5) andalso ((not al_truthy(RbpSaved)) orelse (not (Rsp =:= -8)))) of
-                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical pop rbp")};
-                                                                                false -> case (al_truthy(Framed) andalso al_truthy(case al_truthy(HasPushi) of
-    true -> case (Nrsp_2 > -16) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xav_amir_soffs_popped_p(maps:keys(Soffs1), Soffs1, al_wrap((Nrsp_2 + 8))) end;
-    false -> (Nrsp_2 > -8)
-end)) of
-                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: pop rises into protected frame slot")};
-                                                                                    false -> case (al_truthy(RbpSaved) andalso (not (R_1 =:= 5)) andalso (Nrsp_2 > -8)) of
-                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: pop rises above saved rbp slot")};
-                                                                                        false -> Poff_2 = al_wrap((Rsp + 8)),
-                                                                                        Rtag = case (al_truthy(Framed) andalso (Poff_2 =< -16)) of
-                                                                                            true -> maps:get(Poff_2, Rslots, nil);
-                                                                                            false -> nil
-                                                                                        end,
-                                                                                        Nfl_2 = case (R_1 =:= 5) of
-                                                                                            true -> xav_flag_clr(F4, 575);
-                                                                                            false -> xav_flag_clr(F4, 512)
-                                                                                        end,
-                                                                                        Nsoffs = case (R_1 =:= 5) of
-                                                                                            true -> #{};
-                                                                                            false -> Soffs1
-                                                                                        end,
-                                                                                        Nrslots_2 = case (al_truthy(Framed) andalso maps:is_key(Poff_2, Rslots)) of
-                                                                                            true -> maps:remove(Poff_2, Rslots);
-                                                                                            false -> Rslots
-                                                                                        end,
-                                                                                        PopVk = case (Rtag =:= nfx) of
-                                                                                            true -> 1;
-                                                                                            false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
-                                                                                                true -> 2;
-                                                                                                false -> 3
-                                                                                            end
-                                                                                        end,
-                                                                                        Nnfx = xav_nfx_put(Nfx, R_1, (Rtag =:= nfx)),
-                                                                                        {values, true, xav_amir_mk_st(Nrsp_2, Nslots, Nfl_2, Am1, B1, xav_vk_set(Vk, R_1, PopVk), Nrslots_2, Nsoffs, Aux1, Nnfx), nil}
-                                                                                    end
-                                                                                end
+                                                            UnsavedW = (WCs band (SavedCsRegs bxor 65535)),
+                                                            case (not (UnsavedW =:= 0)) of
+                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: write to unsaved callee-saved reg " ++ xav_reg_name(xav_first_bit_loop(UnsavedW, 0)))};
+                                                                false ->
+                                                                    IsRest3 = ((Op =:= 2) andalso (al_nth(1, Ins) =:= 3) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(3, Soffs) andalso (al_nth(3, Ins) =:= maps:get(3, Soffs, nil))),
+                                                                    IsRest14 = ((Op =:= 2) andalso (al_nth(1, Ins) =:= 14) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(14, Soffs) andalso (al_nth(3, Ins) =:= maps:get(14, Soffs, nil))),
+                                                                    IsRest15 = ((Op =:= 2) andalso (al_nth(1, Ins) =:= 15) andalso (al_nth(2, Ins) =:= 5) andalso maps:is_key(15, Soffs) andalso (al_nth(3, Ins) =:= maps:get(15, Soffs, nil))),
+                                                                    F1 = case al_truthy(IsRest3) of
+                                                                        true -> xav_flag_clr(Flags, 64);
+                                                                        false -> case (not ((Wmask band 8) =:= 0)) of
+                                                                            true -> xav_flag_set(Flags, 64);
+                                                                            false -> Flags
+                                                                        end
+                                                                    end,
+                                                                    F2 = case al_truthy(IsRest14) of
+                                                                        true -> xav_flag_clr(F1, 128);
+                                                                        false -> case (not ((Wmask band 16384) =:= 0)) of
+                                                                            true -> xav_flag_set(F1, 128);
+                                                                            false -> F1
+                                                                        end
+                                                                    end,
+                                                                    F3 = case al_truthy(IsRest15) of
+                                                                        true -> xav_flag_clr(F2, 256);
+                                                                        false -> case (not ((Wmask band 32768) =:= 0)) of
+                                                                            true -> xav_flag_set(F2, 256);
+                                                                            false -> F2
+                                                                        end
+                                                                    end,
+                                                                    F4 = case al_truthy(IsUncountedCsSave) of
+                                                                        true -> xav_flag_set(F3, xav_amir_cs_saved_bit(al_nth(3, Ins)));
+                                                                        false -> F3
+                                                                    end,
+                                                                    Soffs1 = case al_truthy(IsUncountedCsSave) of
+                                                                        true -> al_put(Soffs, al_nth(3, Ins), Disp);
+                                                                        false -> Soffs
+                                                                    end,
+                                                                    W12 = (not ((Wmask band 4096) =:= 0)),
+                                                                    Notw = ((Wmask bxor 65535) band 65535),
+                                                                    Am1 = begin
+                                                                        A0 = ((Amask band Notw) bor 4096),
+                                                                        case ((Op =:= 1) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0))) of
+                                                                            true -> (A0 bor xav_bit(al_nth(1, Ins)));
+                                                                            false -> case ((Op =:= 14) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0)) andalso (al_nth(3, Ins) >= 0) andalso ((al_nth(3, Ins) band 7) =:= 0)) of
+                                                                                true -> (A0 bor xav_bit(al_nth(1, Ins)));
+                                                                                false -> A0
                                                                             end
                                                                         end
-                                                                    end;
-                                                                    false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
-                                                                        true -> {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_set(F4, 1), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil};
-                                                                        false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) =:= 5)) of
-                                                                            true -> case (not (al_truthy(Framed) andalso al_truthy(RbpSaved))) of
-                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": illegal mov rsp, rbp")};
-                                                                                false -> {values, true, xav_amir_mk_st(-8, Nslots, xav_flag_clr(F4, 571), Am1, B1, Vk, #{}, #{}, Aux1, Nfx), nil}
-                                                                            end;
-                                                                            false -> case ((Op =:= 12) andalso (al_nth(1, Ins) =:= 4)) of
-                                                                                true -> K = al_nth(2, Ins),
-                                                                                case (al_truthy(Framed) andalso (not al_truthy(HasPushi)) andalso (Rsp =:= -8)) of
-                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: framed prologue missing push-i nslots")};
-                                                                                    false -> case ((K < 0) orelse (not ((K band 7) =:= 0))) of
-                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid sub rsp, " ++ al_str(K))};
-                                                                                        false -> Nrsp_3 = al_wrap((Rsp - K)),
-                                                                                        Nrslots_3 = case (al_truthy(Framed) andalso al_truthy(HasPushi) andalso (Nslots > 0)) of
-                                                                                            true -> xav_amir_taint_gc_range(al_wrap((Nrsp_3 + 8)), al_wrap((Rsp + 8)), GcLo, Rslots);
-                                                                                            false -> Rslots
-                                                                                        end,
-                                                                                        {values, true, xav_amir_mk_st(Nrsp_3, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Nrslots_3, Soffs1, Aux1, Nfx), nil}
-                                                                                    end
-                                                                                end;
-                                                                                false -> case ((Op =:= 11) andalso (al_nth(1, Ins) =:= 4)) of
-                                                                                    true -> K_1 = al_nth(2, Ins),
-                                                                                    Nrsp_4 = al_wrap((Rsp + K_1)),
-                                                                                    case ((K_1 < 0) orelse (not ((K_1 band 7) =:= 0)) orelse (Nrsp_4 > 0) orelse (al_truthy(RbpSaved) andalso (Nrsp_4 > -8)) orelse (al_truthy(Framed) andalso al_truthy(case al_truthy(HasPushi) of
-    true -> case (Nrsp_4 > -16) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xav_amir_soffs_popped_p(maps:keys(Soffs1), Soffs1, al_wrap((Nrsp_4 + 8))) end;
-    false -> (Nrsp_4 > -8)
-end))) of
-                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid add rsp, " ++ al_str(K_1))};
-                                                                                        false -> {values, true, xav_amir_mk_st(Nrsp_4, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
-                                                                                    end;
-                                                                                    false -> case ((Op =:= 9) orelse (Op =:= 59)) of
-                                                                                        true -> Tgt = case (Op =:= 9) of
-                                                                                            true -> al_nth(1, Ins);
-                                                                                            false -> nil
-                                                                                        end,
-                                                                                        IsTrap = case (not (Tgt =:= nil orelse Tgt =:= [])) of true -> xav_trap_label_p(Tgt); false -> nil end,
-                                                                                        IsGcCall = ((not al_truthy(IsTrap)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (not maps:is_key(Tgt, StrictNoalloc)))),
-                                                                                        case ((Rsp > 0) orelse (not ((Rsp band 7) =:= 0))) of
-                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned/positive rsp=" ++ al_str(Rsp) ++ " at call")};
-                                                                                            false -> case al_truthy(IsTrap) of
-                                                                                                true -> {values, true, St, nil};
-                                                                                                false -> case (al_truthy(IsGcCall) andalso (not (al_truthy(Framed) andalso al_truthy(HasPushi)))) of
-                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC-capable call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end ++ " without counted frame header")};
-                                                                                                    false -> case (al_truthy(IsGcCall) andalso (MetaNgc > 0) andalso (Nslots < MetaNgc)) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: push-i nslots=" ++ al_str(Nslots) ++ " smaller than required GC slots " ++ al_str(MetaNgc))};
-                                                                                                        false -> case (al_truthy(IsGcCall) andalso (Nslots > 0) andalso (Rsp > al_wrap((-8 * al_wrap((Nslots + 2)))))) of
-                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: nslots=" ++ al_str(Nslots) ++ " exceeds allocated stack rsp=" ++ al_str(Rsp))};
-                                                                                                            false -> case (al_truthy(IsGcCall) andalso (Nslots > 0) andalso al_truthy(xav_amir_rslots_has_gc_p(Rslots, Framed, HasPushi, Nslots))) of
-                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw/uninit value live in GC-root slot at call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end)};
-                                                                                                                false -> case (al_truthy(IsGcCall) andalso (Nslots > 0) andalso ((al_truthy(xav_flag_p(F4, 8)) andalso (xav_vk_get(Vk, 3) =:= 2)) orelse (al_truthy(xav_flag_p(F4, 16)) andalso (xav_vk_get(Vk, 14) =:= 2)) orelse (al_truthy(xav_flag_p(F4, 32)) andalso (xav_vk_get(Vk, 15) =:= 2)))) of
-                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw unboxed value in callee-saved GC root reg at call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
-    true -> "<indirect>";
-    false -> Tgt
-end)};
-                                                                                                                    false -> {values, Gset, _Gclr, _Xset, _Xclr} = xav_call_clobber_masks(Tgt, RtTbls, #{}),
-                                                                                                                    IsAllocCall = ((Tgt =:= "rt_alloc") orelse (Tgt =:= "rt_alloc_slow")),
-                                                                                                                    IsF64abiTgt = case is_list(Tgt) of true -> xav_str_ends_with_p(Tgt, "$f64"); false -> nil end,
-                                                                                                                    IsUserCall = ((not al_truthy(IsF64abiTgt)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_apply") orelse (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))))),
-                                                                                                                    RetVk = case (al_truthy(IsF64abiTgt) orelse al_truthy(IsAllocCall) orelse al_truthy(xav_rt_i64_unbox_p(Tgt))) of
-                                                                                                                        true -> 2;
-                                                                                                                        false -> 1
-                                                                                                                    end,
-                                                                                                                    Vk0 = xav_vk_clobber_mask_loop(Vk, Gset, 0),
-                                                                                                                    Vk1a = xav_vk_set(Vk0, 0, RetVk),
-                                                                                                                    Vk1 = case al_truthy(IsUserCall) of
-                                                                                                                        true -> xav_vk_set(xav_vk_set(xav_vk_set(Vk1a, 2, 1), 1, 1), 8, 1);
-                                                                                                                        false -> Vk1a
-                                                                                                                    end,
-                                                                                                                    Nam = case al_truthy(IsGcCall) of
-                                                                                                                        true ->
-                                                                                                                            case al_truthy(IsAllocCall) of
-                                                                                                                                true -> 4097;
-                                                                                                                                false -> 4096
-                                                                                                                            end;
-                                                                                                                        false -> ((Am1 band 53256) bor 4096)
-                                                                                                                    end,
-                                                                                                                    Nb1 = case al_truthy(IsGcCall) of
-                                                                                                                        true -> 0;
-                                                                                                                        false -> (B1 band 53256)
-                                                                                                                    end,
-                                                                                                                    Naux = xav_amir_pack_aux(0, ((Aux1 bsr 16) band 49160)),
-                                                                                                                    Nnfx0 = (Nfx band ((Gset bxor 65535) band 65535)),
-                                                                                                                    Nnfx_1 = xav_nfx_put(Nnfx0, 0, xav_rt_nonfx_ret_p(Tgt)),
-                                                                                                                    {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Nam, Nb1, Vk1, Rslots, Soffs1, Naux, Nnfx_1), nil}
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end;
-                                                                                        false -> case (Op =:= 21) of
-                                                                                            true -> case (not (Rsp =:= 0)) of
-                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: ret with non-zero rsp=" ++ al_str(Rsp))};
-                                                                                                false -> case (al_truthy(Framed) orelse al_truthy(RbpSaved)) of
-                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: ret with unpopped frame")};
-                                                                                                    false -> case (not ((F4 band 448) =:= 0)) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: ret with unrestored callee-saved reg")};
-                                                                                                        false -> {values, true, xav_amir_mk_st(Rsp, Nslots, F4, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                    end,
+                                                                    B1 = case al_truthy(W12) of
+                                                                        true -> 0;
+                                                                        false ->
+                                                                            B0 = (R12b band Notw),
+                                                                            case ((Op =:= 14) andalso (not ((Amask band xav_bit(al_nth(2, Ins))) =:= 0)) andalso (al_nth(3, Ins) > 0) andalso ((al_nth(3, Ins) band 7) =:= 0)) of
+                                                                                true -> (B0 bor xav_bit(al_nth(1, Ins)));
+                                                                                false -> case ((Op =:= 11) andalso (al_nth(2, Ins) > 0) andalso ((al_nth(2, Ins) band 7) =:= 0) andalso ((not ((Amask band xav_bit(al_nth(1, Ins))) =:= 0)) orelse (not ((R12b band xav_bit(al_nth(1, Ins))) =:= 0)))) of
+                                                                                    true -> (B0 bor xav_bit(al_nth(1, Ins)));
+                                                                                    false -> B0
+                                                                                end
+                                                                            end
+                                                                    end,
+                                                                    Aux1 = xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Wmask),
+                                                                    case (Op =:= 18) of
+                                                                        true -> R = al_nth(1, Ins),
+                                                                        Nrsp = al_wrap((Rsp - 8)),
+                                                                        Poff = al_wrap((Nrsp + 8)),
+                                                                        case ((R =:= 5) andalso (al_truthy(Framed) orelse (not (Rsp =:= 0)) orelse al_truthy(RbpSaved))) of
+                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical push rbp")};
+                                                                            false -> case (al_truthy(Framed) andalso (not al_truthy(HasPushi)) andalso (Rsp =:= -8)) of
+                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: framed prologue must start with push-i nslots")};
+                                                                                false -> case (al_truthy(Framed) andalso al_truthy(HasPushi) andalso ((Poff > -16) orelse al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs1), Soffs1, Poff, al_wrap((Poff + 8)))))) of
+                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: push overwrites protected frame slot")};
+                                                                                    false -> Csb = xav_amir_cs_saved_bit(R),
+                                                                                    IsProSave = case al_truthy(Framed) of true -> case al_truthy(HasPushi) of true -> case al_truthy(InGcPro) of true -> case (Nslots > 0) of true -> case (not (Csb =:= 0)) of true -> case (not al_truthy(xav_flag_p(F4, Csb))) of true -> xav_amir_is_gc_slot_p(Framed, HasPushi, Nslots, Poff); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end,
+                                                                                    Nfl = case ((R =:= 5) andalso (not al_truthy(Framed)) andalso (Rsp =:= 0) andalso (not al_truthy(RbpSaved))) of
+                                                                                        true -> xav_flag_set(F4, 4);
+                                                                                        false -> case al_truthy(IsProSave) of
+                                                                                            true -> xav_flag_set(F4, Csb);
+                                                                                            false -> xav_flag_clr(F4, 512)
+                                                                                        end
+                                                                                    end,
+                                                                                    Soffs2 = case al_truthy(IsProSave) of
+                                                                                        true -> al_put(Soffs1, R, Poff);
+                                                                                        false -> Soffs1
+                                                                                    end,
+                                                                                    Nrslots = case (al_truthy(Framed) andalso (not al_truthy(IsProSave)) andalso (Poff =< -16)) of
+                                                                                        true ->
+                                                                                            Rk = xav_vk_get(Vk, R),
+                                                                                            case ((Rk =:= 2) orelse (Rk =:= 0)) of
+                                                                                                true -> al_put(Rslots, Poff, true);
+                                                                                                false -> case al_truthy(xav_nfx_p(Nfx, R)) of
+                                                                                                    true -> al_put(Rslots, Poff, nfx);
+                                                                                                    false -> case maps:is_key(Poff, Rslots) of
+                                                                                                        true -> maps:remove(Poff, Rslots);
+                                                                                                        false -> Rslots
                                                                                                     end
                                                                                                 end
                                                                                             end;
-                                                                                            false -> case ((Op =:= 7) orelse (Op =:= 8)) of
-                                                                                                true -> Tgt_1 = al_nth(1, Ins),
-                                                                                                case (maps:is_key(xav_lbl_key(Tgt_1), L2b) orelse al_truthy(xav_trap_label_p(Tgt_1))) of
-                                                                                                    true -> {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil};
-                                                                                                    false -> case (not (Rsp =:= 0)) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: tail jmp to " ++ al_str(Tgt_1) ++ " with rsp=" ++ al_str(Rsp))};
-                                                                                                        false -> case (al_truthy(Framed) orelse al_truthy(RbpSaved)) of
-                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: tail jmp to " ++ al_str(Tgt_1) ++ " with unpopped frame")};
-                                                                                                            false -> case (not ((F4 band 448) =:= 0)) of
-                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: tail jmp to " ++ al_str(Tgt_1) ++ " with dirty callee-saved reg")};
-                                                                                                                false -> {values, true, xav_amir_mk_st(Rsp, Nslots, F4, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                                        false -> Rslots
+                                                                                    end,
+                                                                                    {values, true, xav_amir_mk_st(Nrsp, Nslots, Nfl, Am1, B1, Vk, Nrslots, Soffs2, Aux1, Nfx), nil}
+                                                                                end
+                                                                            end
+                                                                        end;
+                                                                        false -> case (Op =:= 20) of
+                                                                            true -> Imm = al_nth(1, Ins),
+                                                                            Nrsp_1 = al_wrap((Rsp - 8)),
+                                                                            Poff_1 = al_wrap((Nrsp_1 + 8)),
+                                                                            case (al_truthy(Framed) andalso (not al_truthy(HasPushi)) andalso (Rsp =:= -8)) of
+                                                                                true -> case (Imm < 0) of
+                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": negative prologue nslots " ++ al_str(Imm))};
+                                                                                    false ->
+                                                                                        Pfl = xav_hi_set(xav_flag_set(xav_flag_set(F4, 2), 512), Imm),
+                                                                                        {values, true, xav_amir_mk_st(Nrsp_1, Imm, case ((MetaNgc > 0) andalso (Imm < MetaNgc)) of
+    true -> xav_flag_set(Pfl, 1024);
+    false -> Pfl
+end, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                                end;
+                                                                                false -> case (al_truthy(Framed) andalso al_truthy(HasPushi) andalso ((Poff_1 > -16) orelse al_truthy(xav_amir_soffs_overlap_p(maps:keys(Soffs1), Soffs1, Poff_1, al_wrap((Poff_1 + 8)))))) of
+                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: push-i overwrites protected frame slot")};
+                                                                                    false -> Nfl_1 = xav_flag_clr(F4, 512),
+                                                                                    Nrslots_1 = case (al_truthy(Framed) andalso (Poff_1 =< -16)) of
+                                                                                        true ->
+                                                                                            case (Imm =:= 7) of
+                                                                                                true -> al_put(Rslots, Poff_1, nfx);
+                                                                                                false -> case (al_mod(Imm, 8) =:= 0) of
+                                                                                                    true -> case maps:is_key(Poff_1, Rslots) of
+                                                                                                        true -> maps:remove(Poff_1, Rslots);
+                                                                                                        false -> Rslots
+                                                                                                    end;
+                                                                                                    false -> al_put(Rslots, Poff_1, true)
+                                                                                                end
+                                                                                            end;
+                                                                                        false -> Rslots
+                                                                                    end,
+                                                                                    {values, true, xav_amir_mk_st(Nrsp_1, Nslots, Nfl_1, Am1, B1, Vk, Nrslots_1, Soffs1, Aux1, Nfx), nil}
+                                                                                end
+                                                                            end;
+                                                                            false -> case (Op =:= 19) of
+                                                                                true -> R_1 = al_nth(1, Ins),
+                                                                                Nrsp_2 = al_wrap((Rsp + 8)),
+                                                                                case (R_1 =:= 4) of
+                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden pop rsp")};
+                                                                                    false -> case (Nrsp_2 > 0) of
+                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": pop underflow (rsp > 0)")};
+                                                                                        false -> case ((R_1 =:= 5) andalso ((not al_truthy(RbpSaved)) orelse (not (Rsp =:= -8)))) of
+                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": non-canonical pop rbp")};
+                                                                                            false -> case (al_truthy(Framed) andalso al_truthy(case al_truthy(HasPushi) of
+    true -> case (Nrsp_2 > -16) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xav_amir_soffs_popped_p(maps:keys(Soffs1), Soffs1, al_wrap((Nrsp_2 + 8))) end;
+    false -> (Nrsp_2 > -8)
+end)) of
+                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: pop rises into protected frame slot")};
+                                                                                                false -> case (al_truthy(RbpSaved) andalso (not (R_1 =:= 5)) andalso (Nrsp_2 > -8)) of
+                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3/R4 violation: pop rises above saved rbp slot")};
+                                                                                                    false -> Poff_2 = al_wrap((Rsp + 8)),
+                                                                                                    Rtag = case (al_truthy(Framed) andalso (Poff_2 =< -16)) of
+                                                                                                        true -> maps:get(Poff_2, Rslots, nil);
+                                                                                                        false -> nil
+                                                                                                    end,
+                                                                                                    Nfl_2 = case (R_1 =:= 5) of
+                                                                                                        true -> xav_flag_clr(F4, 575);
+                                                                                                        false -> xav_flag_clr(F4, 512)
+                                                                                                    end,
+                                                                                                    Nsoffs = case (R_1 =:= 5) of
+                                                                                                        true -> #{};
+                                                                                                        false -> Soffs1
+                                                                                                    end,
+                                                                                                    Nrslots_2 = case (al_truthy(Framed) andalso maps:is_key(Poff_2, Rslots)) of
+                                                                                                        true -> maps:remove(Poff_2, Rslots);
+                                                                                                        false -> Rslots
+                                                                                                    end,
+                                                                                                    PopVk = case (Rtag =:= nfx) of
+                                                                                                        true -> 1;
+                                                                                                        false -> case (Rtag =:= uninit) of
+                                                                                                            true -> 3;
+                                                                                                            false -> case (not (Rtag =:= nil orelse Rtag =:= [])) of
+                                                                                                                true -> 2;
+                                                                                                                false -> 3
                                                                                                             end
                                                                                                         end
-                                                                                                    end
+                                                                                                    end,
+                                                                                                    Nnfx = xav_nfx_put(Nfx, R_1, (Rtag =:= nfx)),
+                                                                                                    {values, true, xav_amir_mk_st(Nrsp_2, Nslots, Nfl_2, Am1, B1, xav_vk_set(Vk, R_1, PopVk), Nrslots_2, Nsoffs, Aux1, Nnfx), nil}
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end;
+                                                                                false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 5) andalso (al_nth(2, Ins) =:= 4)) of
+                                                                                    true -> {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_set(F4, 1), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil};
+                                                                                    false -> case ((Op =:= 1) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(2, Ins) =:= 5)) of
+                                                                                        true -> case (not (al_truthy(Framed) andalso al_truthy(RbpSaved))) of
+                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": illegal mov rsp, rbp")};
+                                                                                            false -> {values, true, xav_amir_mk_st(-8, Nslots, xav_flag_clr(F4, 571), Am1, B1, Vk, #{}, #{}, Aux1, Nfx), nil}
+                                                                                        end;
+                                                                                        false -> case ((Op =:= 12) andalso (al_nth(1, Ins) =:= 4)) of
+                                                                                            true -> K = al_nth(2, Ins),
+                                                                                            case (al_truthy(Framed) andalso (not al_truthy(HasPushi)) andalso (Rsp =:= -8)) of
+                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: framed prologue missing push-i nslots")};
+                                                                                                false -> case ((K < 0) orelse (not ((K band 7) =:= 0))) of
+                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid sub rsp, " ++ al_str(K))};
+                                                                                                    false -> Nrsp_3 = al_wrap((Rsp - K)),
+                                                                                                    Nrslots0 = case (al_truthy(Framed) andalso al_truthy(HasPushi) andalso (Nslots > 0)) of
+                                                                                                        true -> xav_amir_taint_gc_range(al_wrap((Nrsp_3 + 8)), al_wrap((Rsp + 8)), GcLo, Rslots);
+                                                                                                        false -> Rslots
+                                                                                                    end,
+                                                                                                    Nrslots_3 = case (al_truthy(Framed) andalso al_truthy(xav_flag_p(F4, 1024))) of
+                                                                                                        true -> xav_amir_uninit_below_window(al_wrap((Nrsp_3 + 8)), al_wrap((Rsp + 8)), Nslots, Nrslots0, nil);
+                                                                                                        false -> Nrslots0
+                                                                                                    end,
+                                                                                                    {values, true, xav_amir_mk_st(Nrsp_3, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Nrslots_3, Soffs1, Aux1, Nfx), nil}
+                                                                                                end
+                                                                                            end;
+                                                                                            false -> case ((Op =:= 11) andalso (al_nth(1, Ins) =:= 4)) of
+                                                                                                true -> K_1 = al_nth(2, Ins),
+                                                                                                Nrsp_4 = al_wrap((Rsp + K_1)),
+                                                                                                case ((K_1 < 0) orelse (not ((K_1 band 7) =:= 0)) orelse (Nrsp_4 > 0) orelse (al_truthy(RbpSaved) andalso (Nrsp_4 > -8)) orelse (al_truthy(Framed) andalso al_truthy(case al_truthy(HasPushi) of
+    true -> case (Nrsp_4 > -16) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xav_amir_soffs_popped_p(maps:keys(Soffs1), Soffs1, al_wrap((Nrsp_4 + 8))) end;
+    false -> (Nrsp_4 > -8)
+end))) of
+                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": invalid add rsp, " ++ al_str(K_1))};
+                                                                                                    false -> {values, true, xav_amir_mk_st(Nrsp_4, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
                                                                                                 end;
-                                                                                                false -> case (Op =:= 60) of
-                                                                                                    true -> case al_truthy(IsJtblLast) of
-                                                                                                        true -> {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil};
-                                                                                                        false -> case (not (Rsp =:= 0)) of
-                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: indirect tail jmp-r with rsp=" ++ al_str(Rsp))};
-                                                                                                            false -> case (al_truthy(Framed) orelse al_truthy(RbpSaved)) of
-                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: indirect tail jmp-r with unpopped frame")};
-                                                                                                                false -> case (not ((F4 band 448) =:= 0)) of
-                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: indirect tail jmp-r with dirty callee-saved reg")};
-                                                                                                                    false -> {values, true, xav_amir_mk_st(Rsp, Nslots, F4, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                                                false -> case ((Op =:= 9) orelse (Op =:= 59)) of
+                                                                                                    true -> Tgt = case (Op =:= 9) of
+                                                                                                        true -> al_nth(1, Ins);
+                                                                                                        false -> nil
+                                                                                                    end,
+                                                                                                    IsTrap = case (not (Tgt =:= nil orelse Tgt =:= [])) of true -> xav_trap_label_p(Tgt); false -> nil end,
+                                                                                                    IsGcCall = ((not al_truthy(IsTrap)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (not maps:is_key(Tgt, StrictNoalloc)))),
+                                                                                                    case ((Rsp > 0) orelse (not ((Rsp band 7) =:= 0))) of
+                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned/positive rsp=" ++ al_str(Rsp) ++ " at call")};
+                                                                                                        false -> case al_truthy(IsTrap) of
+                                                                                                            true -> {values, true, St, nil};
+                                                                                                            false -> case (al_truthy(IsGcCall) andalso (not (al_truthy(Framed) andalso al_truthy(HasPushi)))) of
+                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: GC-capable call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end ++ " without counted frame header")};
+                                                                                                                false -> case (al_truthy(IsGcCall) andalso (MetaNgc > 0) andalso (Nslots < MetaNgc) andalso (not al_truthy(xav_flag_p(F4, 1024)))) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: push-i nslots=" ++ al_str(Nslots) ++ " smaller than required GC slots " ++ al_str(MetaNgc))};
+                                                                                                                    false -> case (al_truthy(IsGcCall) andalso (Nslots > 0) andalso (Rsp > al_wrap((-8 * al_wrap((Nslots + 2)))))) of
+                                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: nslots=" ++ al_str(Nslots) ++ " exceeds allocated stack rsp=" ++ al_str(Rsp))};
+                                                                                                                        false -> case (al_truthy(IsGcCall) andalso (Nhi > 0) andalso al_truthy(xav_amir_rslots_bad_p(Rslots, Framed, HasPushi, Nslots, Nhi))) of
+                                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw/uninit value live in GC-root slot at call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end)};
+                                                                                                                            false -> case (al_truthy(IsGcCall) andalso (Nslots > 0) andalso ((al_truthy(xav_flag_p(F4, 8)) andalso (xav_vk_get(Vk, 3) =:= 2)) orelse (al_truthy(xav_flag_p(F4, 16)) andalso (xav_vk_get(Vk, 14) =:= 2)) orelse (al_truthy(xav_flag_p(F4, 32)) andalso (xav_vk_get(Vk, 15) =:= 2)))) of
+                                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R1 violation: raw unboxed value in callee-saved GC root reg at call " ++ case (Tgt =:= nil orelse Tgt =:= []) of
+    true -> "<indirect>";
+    false -> Tgt
+end)};
+                                                                                                                                false -> {values, Gset, _Gclr, _Xset, _Xclr} = xav_call_clobber_masks(Tgt, RtTbls, #{}),
+                                                                                                                                IsAllocCall = ((Tgt =:= "rt_alloc") orelse (Tgt =:= "rt_alloc_slow")),
+                                                                                                                                IsF64abiTgt = case is_list(Tgt) of true -> xav_str_ends_with_p(Tgt, "$f64"); false -> nil end,
+                                                                                                                                IsUserCall = ((not al_truthy(IsF64abiTgt)) andalso ((Tgt =:= nil orelse Tgt =:= []) orelse (Tgt =:= "rt_call_clo") orelse (Tgt =:= "rt_b_apply") orelse (not al_truthy(xav_str_starts_with_p(Tgt, "rt_"))))),
+                                                                                                                                RetVk = case (al_truthy(IsF64abiTgt) orelse al_truthy(IsAllocCall) orelse al_truthy(xav_rt_i64_unbox_p(Tgt))) of
+                                                                                                                                    true -> 2;
+                                                                                                                                    false -> 1
+                                                                                                                                end,
+                                                                                                                                Vk0 = xav_vk_clobber_mask_loop(Vk, Gset, 0),
+                                                                                                                                Vk1a = xav_vk_set(Vk0, 0, RetVk),
+                                                                                                                                Vk1 = case al_truthy(IsUserCall) of
+                                                                                                                                    true -> xav_vk_set(xav_vk_set(xav_vk_set(Vk1a, 2, 1), 1, 1), 8, 1);
+                                                                                                                                    false -> Vk1a
+                                                                                                                                end,
+                                                                                                                                Nam = case al_truthy(IsGcCall) of
+                                                                                                                                    true ->
+                                                                                                                                        case al_truthy(IsAllocCall) of
+                                                                                                                                            true -> 4097;
+                                                                                                                                            false -> 4096
+                                                                                                                                        end;
+                                                                                                                                    false -> ((Am1 band 53256) bor 4096)
+                                                                                                                                end,
+                                                                                                                                Nb1 = case al_truthy(IsGcCall) of
+                                                                                                                                    true -> 0;
+                                                                                                                                    false -> (B1 band 53256)
+                                                                                                                                end,
+                                                                                                                                Naux = xav_amir_pack_aux(0, ((Aux1 bsr 16) band 49160)),
+                                                                                                                                Nnfx0 = (Nfx band ((Gset bxor 65535) band 65535)),
+                                                                                                                                Nnfx_1 = xav_nfx_put(Nnfx0, 0, xav_rt_nonfx_ret_p(Tgt)),
+                                                                                                                                {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Nam, Nb1, Vk1, case (al_truthy(IsGcCall) andalso al_truthy(Framed) andalso al_truthy(xav_flag_p(F4, 1024))) of
+    true -> xav_amir_uninit_below_window(al_wrap((Rsp + 8)), -8, Nslots, Rslots, true);
+    false -> Rslots
+end, Soffs1, Naux, Nnfx_1), nil}
+                                                                                                                            end
+                                                                                                                        end
+                                                                                                                    end
                                                                                                                 end
                                                                                                             end
                                                                                                         end
                                                                                                     end;
-                                                                                                    false -> case (not ((Wmask band 16) =:= 0)) of
-                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to rsp")};
-                                                                                                        false ->
-                                                                                                            {values, Nvk, Nrslots_4, Nnfx_2} = xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPushi, Nslots, Amask, Aux, Vk, Rslots, Nfx, CodeLbls),
-                                                                                                            {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Nvk, Nrslots_4, Soffs1, Aux1, Nnfx_2), nil}
+                                                                                                    false -> case (Op =:= 21) of
+                                                                                                        true -> case (not (Rsp =:= 0)) of
+                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: ret with non-zero rsp=" ++ al_str(Rsp))};
+                                                                                                            false -> case (al_truthy(Framed) orelse al_truthy(RbpSaved)) of
+                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: ret with unpopped frame")};
+                                                                                                                false -> case (not ((F4 band 448) =:= 0)) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: ret with unrestored callee-saved reg")};
+                                                                                                                    false -> {values, true, xav_amir_mk_st(Rsp, Nslots, F4, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end;
+                                                                                                        false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                                                                                                            true -> Tgt_1 = al_nth(1, Ins),
+                                                                                                            case (maps:is_key(xav_lbl_key(Tgt_1), L2b) orelse al_truthy(xav_trap_label_p(Tgt_1))) of
+                                                                                                                true -> {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil};
+                                                                                                                false -> case (not (Rsp =:= 0)) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: tail jmp to " ++ al_str(Tgt_1) ++ " with rsp=" ++ al_str(Rsp))};
+                                                                                                                    false -> case (al_truthy(Framed) orelse al_truthy(RbpSaved)) of
+                                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: tail jmp to " ++ al_str(Tgt_1) ++ " with unpopped frame")};
+                                                                                                                        false -> case (not ((F4 band 448) =:= 0)) of
+                                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: tail jmp to " ++ al_str(Tgt_1) ++ " with dirty callee-saved reg")};
+                                                                                                                            false -> {values, true, xav_amir_mk_st(Rsp, Nslots, F4, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end
+                                                                                                            end;
+                                                                                                            false -> case (Op =:= 60) of
+                                                                                                                true -> case al_truthy(IsJtblLast) of
+                                                                                                                    true -> {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil};
+                                                                                                                    false -> case (not (Rsp =:= 0)) of
+                                                                                                                        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: indirect tail jmp-r with rsp=" ++ al_str(Rsp))};
+                                                                                                                        false -> case (al_truthy(Framed) orelse al_truthy(RbpSaved)) of
+                                                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: indirect tail jmp-r with unpopped frame")};
+                                                                                                                            false -> case (not ((F4 band 448) =:= 0)) of
+                                                                                                                                true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R3 violation: indirect tail jmp-r with dirty callee-saved reg")};
+                                                                                                                                false -> {values, true, xav_amir_mk_st(Rsp, Nslots, F4, Am1, B1, Vk, Rslots, Soffs1, Aux1, Nfx), nil}
+                                                                                                                            end
+                                                                                                                        end
+                                                                                                                    end
+                                                                                                                end;
+                                                                                                                false -> case (not ((Wmask band 16) =:= 0)) of
+                                                                                                                    true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to rsp")};
+                                                                                                                    false ->
+                                                                                                                        {values, Nvk, Nrslots_4, Nnfx_2} = xav_amir_update_vkind(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, Rsp, Framed, HasPushi, Nhi, Amask, Aux, Vk, Rslots, Nfx, CodeLbls),
+                                                                                                                        {values, true, xav_amir_mk_st(Rsp, Nslots, xav_flag_clr(F4, 512), Am1, B1, Nvk, Nrslots_4, Soffs1, Aux1, Nnfx_2), nil}
+                                                                                                                end
+                                                                                                            end
+                                                                                                        end
                                                                                                     end
                                                                                                 end
                                                                                             end
@@ -6513,9 +6826,9 @@ end)};
                                                                             end
                                                                         end
                                                                     end
-                                                                end
                                                             end
                                                         end
+                                                    end
                                                 end
                                             end
                                         end
@@ -6942,6 +7255,18 @@ xav_verify_air_file_rt(AirPath, RtTbls) ->
 xav_verify_air_file(AirPath) ->
     xav_verify_air_file_rt(AirPath, xav_make_rt_tables()).
 
+%% Dump `-O2` AIR-H/AIR-L/MIR (running GC slot counts, xa-be-x64-gcd) for one source and verify it with pre-built
+%% runtime tables, like xav-verify-lisp-air-rt.
+% !caps: (!fs-ro !exec !try)
+% -spec xav_verify_lisp_air_o2_rt(string(), string(), string(), string(), list()) -> any().
+xav_verify_lisp_air_o2_rt(Comp, LispPath, Td, Tag, RtTbls) ->
+    Ap = xav_path_join(Td, (Tag ++ ".airdump")),
+    {values, OkD, MsgD} = xav_run_cmd([Comp, "--call", "xa-dump-air-mir-o2-to", "--aln-file-arg", LispPath, "--arg", Ap], ("dump-air-o2 " ++ Tag)),
+    case (OkD =:= nil orelse OkD =:= []) of
+        true -> {values, nil, MsgD, 0, 0, 0};
+        false -> xav_verify_air_file_rt(Ap, RtTbls)
+    end.
+
 %% Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 % !caps: (!fs-ro !exec !try)
 % -spec xav_verify_lisp_air_rt(string(), string(), string(), string(), boolean(), list()) -> any().
@@ -6970,7 +7295,7 @@ xav_amir_neg(Name, FnLbl, MetaNgc, Noguard, Insts) ->
 
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 xav_air_negative_tests() ->
-    [["air-neg-missing-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]]]]]], ["air-neg-mid-block-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [ret, x], ['=', [v0, i64], ['l.val.bits', x]], [ret, x]]]]], ["air-neg-bad-jump-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, nonexistent_blk]]]]], ["air-neg-bad-br-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, ok_blk, missing_else]], [block, ok_blk, nil, [ret, x]]]]], ["air-neg-bad-block-arity" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, join, x, x]], [block, join, [[y, val]], [ret, y]]]]], ["air-neg-dup-ssa-def" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]], ['=', [v0, i64], ['l.add', v0, [i, 1]]], [ret, x]]]]], ["air-neg-undef-ssa-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.add', ghost_var, [i, 1]]], [ret, x]]]]], ["air-neg-non-dom-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, left, right]], [block, left, nil, ['=', [lv, i64], ['l.val.bits', x]], [jump, merge]], [block, right, nil, [jump, merge]], [block, merge, nil, ['=', [bad, i64], ['l.add', lv, [i, 1]]], [ret, x]]]]], ["air-neg-p1-ptr-across-safepoint" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], ["air-neg-p1-untagged-alloc" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.alloc', [i, 24], [i, 0]]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], [ret, r]]]]], ["air-neg-p1-ptr-passed-to-call" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_print], p]], [ret, r]]]]], ["air-neg-p1-ptr-tailcall" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['tailcall.rt', [sym, rt_b_print], p]]]]], ["air-neg-p1-lying-callee-attrs" | ['air-module', m, [func, g, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, val], ['h.cons', x, x]], [ret, c]]], [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], [call, [sym, g], x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [0, "xfn_aneg12"], [4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, [0, "xfn_aneg13"], [7, 9999], [21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, [0, "xfn_aneg14"], [4, 0, 8], [21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, [0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, [0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, [0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, [0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, [0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, [0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, [0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, [0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, [0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, [0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, [0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, [0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, [0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, [0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, [0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, [0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, [0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, [0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, [0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, [0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, [0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, [0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])].
+    [["air-neg-missing-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]]]]]], ["air-neg-mid-block-term" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [ret, x], ['=', [v0, i64], ['l.val.bits', x]], [ret, x]]]]], ["air-neg-bad-jump-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, nonexistent_blk]]]]], ["air-neg-bad-br-target" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, ok_blk, missing_else]], [block, ok_blk, nil, [ret, x]]]]], ["air-neg-bad-block-arity" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], [jump, join, x, x]], [block, join, [[y, val]], [ret, y]]]]], ["air-neg-dup-ssa-def" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.val.bits', x]], ['=', [v0, i64], ['l.add', v0, [i, 1]]], [ret, x]]]]], ["air-neg-undef-ssa-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [v0, i64], ['l.add', ghost_var, [i, 1]]], [ret, x]]]]], ["air-neg-non-dom-use" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, b1], ['l.eq', [i, 1], [i, 1]]], [br, c, left, right]], [block, left, nil, ['=', [lv, i64], ['l.val.bits', x]], [jump, merge]], [block, right, nil, [jump, merge]], [block, merge, nil, ['=', [bad, i64], ['l.add', lv, [i, 1]]], [ret, x]]]]], ["air-neg-p1-ptr-across-safepoint" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], ["air-neg-p1-untagged-alloc" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.alloc', [i, 24], [i, 0]]], ['=', [r, val], ['call.rt', [sym, rt_b_cons], x, x]], [ret, r]]]]], ["air-neg-p1-ptr-passed-to-call" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], ['call.rt', [sym, rt_b_print], p]], [ret, r]]]]], ["air-neg-p1-ptr-tailcall" | ['air-module', m, [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['tailcall.rt', [sym, rt_b_print], p]]]]], ["air-neg-p1-lying-callee-attrs" | ['air-module', m, [func, g, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [c, val], ['h.cons', x, x]], [ret, c]]], [func, f, [[x, val]], '->', [val], [block, entry, [[x, val]], ['=', [p, ptr], ['l.addr', x]], ['=', [r, val], [call, [sym, g], x]], ['=', [w, i64], ['l.load', [type, i64], p, [i, 0]]], [ret, r]]]]], xav_amir_neg("air-mir-neg-fallthrough-eof", "xfn_aneg12", 0, true, [0, "xfn_aneg12"], [4, 0, 8]), xav_amir_neg("air-mir-neg-bad-jmp-target", "xfn_aneg13", 0, true, [0, "xfn_aneg13"], [7, 9999], [21]), xav_amir_neg("air-mir-neg-missing-guard", "xfn_aneg14", 0, nil, [0, "xfn_aneg14"], [4, 0, 8], [21]), xav_amir_neg("air-mir-neg-stack-merge", "xfn_aneg15", 0, true, [0, "xfn_aneg15"], [10, 7, 0], [5, "e", 1], [18, 0], [0, 1], [21]), xav_amir_neg("air-mir-neg-r1-raw-gc-slot", "xfn_aneg16", 2, true, [0, "xfn_aneg16"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [93, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-raw-root-reg", "xfn_aneg17", 1, true, [0, "xfn_aneg17"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [140, "e", 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r2-float-in-gc", "xfn_aneg18", 2, true, [0, "xfn_aneg18"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [92, 0, 7], [96, 5, -24, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-dirty-rbx", "xfn_aneg19", 1, true, [0, "xfn_aneg19"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 3, 16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r3-write-retaddr", "xfn_aneg20", 1, true, [0, "xfn_aneg20"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [4, 0, 0], [3, 5, 8, 0], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r4-unframed-gc", "xfn_aneg21", 0, true, [0, "xfn_aneg21"], [12, 4, 8], [9, "rt_b_cons"], [11, 4, 8], [21]), xav_amir_neg("air-mir-neg-r4-nslots-oob", "xfn_aneg22", 40, true, [0, "xfn_aneg22"], [18, 5], [1, 5, 4], [20, 40], [18, 3], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-shr8-sub8", "xfn_aneg23", 2, true, [0, "xfn_aneg23"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 7, 0], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-launder-nil-imul", "xfn_aneg24", 2, true, [0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25", 1, true, [0, "xfn_aneg25"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [15, 11, "xjtbl_0"], [44, 11, 11, 0], [4, 11, 12345], [60, 11], [0, "xjta_0"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26", 2, true, [0, "xfn_aneg26"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [1, 11, 0], [31, 11, 7], [28, 11, 11], [5, "ne", 1], [0, 1], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27", 2, true, [0, "xfn_aneg27"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1], [72, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28", 2, true, [0, "xfn_aneg28"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -1], [35, 0, 8], [12, 0, 8], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29", 2, true, [0, "xfn_aneg29"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, 16], [9, "rt_b_equal"], [1, 12, 10], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30", 2, true, [0, "xfn_aneg30"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 10, 12], [9, "rt_b_equal"], [11, 10, 1], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31", 2, true, [0, "xfn_aneg31"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [9, "rt_b_cons"], [3, 5, -24, 1], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-lea-neg-r12-rewind", "xfn_aneg32", 2, true, [0, "xfn_aneg32"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [14, 10, 12, -4096], [14, 12, 10, 8], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-8-add-rsp-smash", "xfn_aneg33", 2, true, [0, "xfn_aneg33"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [11, 4, 88], [20, 999999], [12, 4, 80], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-corrupt-gc-ptr", "xfn_aneg34", 2, true, [0, "xfn_aneg34"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [11, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-r5-9-codeptr-gc", "xfn_aneg35", 2, true, [0, "xfn_aneg35"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 0, "xfn_aneg35"], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-epilogue-add-rsp-rbp", "xfn_aneg36", 1, true, [0, "xfn_aneg36"], [18, 5], [1, 5, 4], [20, 1], [18, 3], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [11, 4, 8], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h1-preframe-pop-rbp", "xfn_aneg37", 0, true, [0, "xfn_aneg37"], [18, 5], [19, 0], [18, 0], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-and-ri-tag-forge", "xfn_aneg38", 2, true, [0, "xfn_aneg38"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [31, 0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-not-r-tag-forge", "xfn_aneg39", 2, true, [0, "xfn_aneg39"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [62, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-neg-nil-tag-forge", "xfn_aneg40", 2, true, [0, "xfn_aneg40"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [61, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-h3-lea-sib-nil-forge", "xfn_aneg41", 2, true, [0, "xfn_aneg41"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [148, 0, 0, 0, 0, 0], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-rev-m2-xstr-code-lbl", "xfn_aneg42", 2, true, [0, "xfn_aneg42"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [0, "xstr_mir_code"], [15, 0, "xstr_mir_code"], [11, 0, 2], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-covers-uninit", "xfn_aneg43", 4, true, [0, "xfn_aneg43"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 4], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-covers-stale", "xfn_aneg44", 4, true, [0, "xfn_aneg44"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 0, 8], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [142, 5, -8, 4], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-below-roots", "xfn_aneg45", 4, true, [0, "xfn_aneg45"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -8, 2], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-live-slot-uncounted", "xfn_aneg46", 4, true, [0, "xfn_aneg46"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-read-never-written", "xfn_aneg47", 4, true, [0, "xfn_aneg47"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [2, 0, 5, -40], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-merge-raw-in-scanned-slot", "xfn_aneg48", 4, true, [0, "xfn_aneg48"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [10, 7, 0], [5, "e", 1], [142, 5, -8, 4], [0, 1], [4, 0, 1], [3, 5, -40, 0], [4, 7, 8], [4, 6, 7], [9, "rt_b_cons"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-staged-outside-window", "xfn_aneg49", 4, true, [0, "xfn_aneg49"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 16], [142, 5, -40, 7], [14, 6, 5, -40], [4, 7, 1], [9, "rt_b_list"], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]), xav_amir_neg("air-mir-neg-gcd-count-above-limit", "xfn_aneg50", 60, true, [0, "xfn_aneg50"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 512], [142, 5, -8, 55], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])].
 
 %% Run every AIR/MIR negative fault-injection test via the shared checked negative-case runner.
 %% Run AIR-H/AIR-L/MIR negative fault-injection tests using shared runtime tables, buffering verbose lines for worker safety.
@@ -7010,7 +7335,7 @@ xav_air_self_test_targets() ->
 %% Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 % -spec xav_st_crash_res(any(), string()) -> any().
 xav_st_crash_res(Kind, Msg) ->
-    case ((Kind =:= 'neg-leg') orelse (Kind =:= 'neg-air')) of
+    case ((Kind =:= 'neg-leg') orelse (Kind =:= 'neg-air') orelse (Kind =:= gcd)) of
         true -> al_vec([nil, 0, 0, nil, Msg]);
         false -> case (Kind =:= enc) of
             true -> al_vec([nil, Msg, nil]);
@@ -7018,7 +7343,8 @@ xav_st_crash_res(Kind, Msg) ->
         end
     end.
 
-%% Execute one parallel self-test work unit (`'leg`, `'air`, `'enc`, `'neg-leg`, or `'neg-air`) using shared runtime tables.
+%% Execute one parallel self-test work unit (`'leg`, `'air`, `'air-o2`, `'gcd`, `'enc`, `'neg-leg`, or `'neg-air`) using
+%% shared runtime tables.
 % !caps: (!fs !exec !try)
 % -spec xav_st_run_one_raw(any(), string(), string(), list(), any()) -> any().
 xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
@@ -7043,18 +7369,33 @@ xav_st_run_one_raw(Job, Comp, Td, RtTbls, Verbose) ->
                     {values, Ok_1, Msg_1, Af, Mf, Mi} = xav_verify_lisp_air_rt(Comp, Path_1, Td, Tag_1, M4bP, RtTbls),
                     al_vec([Ok_1, Msg_1, Af, Mf, Mi])
             end;
-            false -> case (Kind =:= enc) of
-                true -> {values, Ok_2, Msg_2, SkipMsg} = xav_run_check_encoder_quiet(Comp, Td),
-                al_vec([Ok_2, Msg_2, SkipMsg]);
-                false -> case (Kind =:= 'neg-leg') of
-                    true -> Negs = xav_negative_tests(),
-                    {values, Ok_3, Ncnt, Logs, Err} = xav_run_neg_tests_rt_loop(Negs, RtTbls, 0, Verbose, nil),
-                    al_vec([Ok_3, Ncnt, xav_list_len(Negs), Logs, Err]);
-                    false -> case (Kind =:= 'neg-air') of
-                        true -> Negs_1 = xav_air_negative_tests(),
-                        {values, Ok_4, Ncnt_1, Logs_1, Err_1} = xav_run_air_neg_rt_loop(Negs_1, RtTbls, 0, Verbose, nil),
-                        al_vec([Ok_4, Ncnt_1, xav_list_len(Negs_1), Logs_1, Err_1]);
-                        false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+            false -> case (Kind =:= 'air-o2') of
+                true -> Path_2 = al_at(Job, 2),
+                Tag_2 = al_at(Job, 3),
+                case (not al_truthy(xav_file_exists_p(Path_2))) of
+                    true -> al_vec([nil, ("AIR -O2 self-test target missing: " ++ Path_2), 0, 0, 0]);
+                    false ->
+                        {values, Ok_2, Msg_2, Af_1, Mf_1, Mi_1} = xav_verify_lisp_air_o2_rt(Comp, Path_2, Td, Tag_2, RtTbls),
+                        al_vec([Ok_2, Msg_2, Af_1, Mf_1, Mi_1])
+                end;
+                false -> case (Kind =:= gcd) of
+                    true -> Cases = xav_gcd_unit_cases(),
+                    {values, Ok_3, Ncnt, Logs, Err} = xav_run_gcd_units_rt_loop(Cases, Comp, 0, Verbose, nil),
+                    al_vec([Ok_3, Ncnt, xav_list_len(Cases), Logs, Err]);
+                    false -> case (Kind =:= enc) of
+                        true -> {values, Ok_4, Msg_3, SkipMsg} = xav_run_check_encoder_quiet(Comp, Td),
+                        al_vec([Ok_4, Msg_3, SkipMsg]);
+                        false -> case (Kind =:= 'neg-leg') of
+                            true -> Negs = xav_negative_tests(),
+                            {values, Ok_5, Ncnt_1, Logs_1, Err_1} = xav_run_neg_tests_rt_loop(Negs, RtTbls, 0, Verbose, nil),
+                            al_vec([Ok_5, Ncnt_1, xav_list_len(Negs), Logs_1, Err_1]);
+                            false -> case (Kind =:= 'neg-air') of
+                                true -> Negs_1 = xav_air_negative_tests(),
+                                {values, Ok_6, Ncnt_2, Logs_2, Err_2} = xav_run_air_neg_rt_loop(Negs_1, RtTbls, 0, Verbose, nil),
+                                al_vec([Ok_6, Ncnt_2, xav_list_len(Negs_1), Logs_2, Err_2]);
+                                false -> al_vec([nil, ("unknown self-test job kind: " ++ al_str(Kind))])
+                            end
+                        end
                     end
                 end
             end
@@ -7287,14 +7628,72 @@ end)};
             end
     end.
 
+%% The positive AIR targets whose `-O2` MIR (running GC slot counts) is within the verifier's model
+%% (bench/mini_alien.aln's `-O2` MIR has cross-function conditional tail jumps the MIR verifier does not model).
+% -spec xav_air_o2_self_test_targets() -> xai_str_pair_list().
+xav_air_o2_self_test_targets() ->
+    [["hello_pure" | "examples/hello_pure.aln"], ["multicore_actors" | "examples/multicore_actors.aln"], ["verif_targets" | "bench/verify/verif_targets.aln"]].
+
+%% Collect the 4x2 positive AIR results (xav-collect-air-pos) plus the `-O2` AIR target results ("air:<tag>:o2"),
+%% totaling verified AIR and MIR counts.
+% !caps: !io
+% -spec xav_collect_air_o2(xai_str_pair_list(), any(), integer(), integer(), integer(), any()) -> any().
+xav_collect_air_o2(Targets, Rmap, TotAf, TotMf, TotMi, Verbose) ->
+    {values, OkP, Af, Mf, Mi, ErrP} = xav_collect_air_pos(xav_air_self_test_targets(), Rmap, TotAf, TotMf, TotMi, Verbose),
+    case (OkP =:= nil orelse OkP =:= []) of
+        true -> {values, nil, Af, Mf, Mi, ErrP};
+        false -> xav_collect_air_o2_loop(Targets, Rmap, Af, Mf, Mi, Verbose)
+    end.
+
+%% Fold the `-O2` AIR target results into the running totals, failing on the first missing or failed result.
+% !caps: !io
+% -spec xav_collect_air_o2_loop(xai_str_pair_list(), any(), integer(), integer(), integer(), any()) -> any().
+xav_collect_air_o2_loop(Targets, Rmap, TotAf, TotMf, TotMi, Verbose) ->
+    case (Targets =:= nil orelse Targets =:= []) of
+        true -> {values, true, TotAf, TotMf, TotMi, nil};
+        false ->
+            Ent = al_car(Targets),
+            R = maps:get(("air:" ++ al_car(Ent) ++ ":o2"), Rmap, nil),
+            case ((R =:= nil orelse R =:= []) orelse al_null(al_at(R, 0))) of
+                true ->
+                    {values, nil, TotAf, TotMf, TotMi, (al_cdr(Ent) ++ " (--backend air -O2): " ++ case (R =:= nil orelse R =:= []) of
+    true -> "missing worker result";
+    false -> al_at(R, 1)
+end)};
+                false ->
+                    case al_truthy(Verbose) of
+                        true -> print(("  [OK] " ++ al_cdr(Ent) ++ " --backend air -O2: air_fns=" ++ al_str(al_at(R, 2)) ++ " mir_fns=" ++ al_str(al_at(R, 3)) ++ " mir_insts=" ++ al_str(al_at(R, 4))));
+                        false -> nil
+                    end,
+                    xav_collect_air_o2_loop(al_cdr(Targets), Rmap, al_wrap((TotAf + al_at(R, 2))), al_wrap((TotMf + al_at(R, 3))), al_wrap((TotMi + al_at(R, 4))), Verbose)
+            end
+    end.
+
+%% Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
+%% legacy part LEG, the gcd unit count and the AIR/encoder part REST.
+% !caps: !io
+% -spec xav_st_gcd_summary(any(), string(), string()) -> any().
+xav_st_gcd_summary(Rg, Leg, Rest) ->
+    case (Rg =:= nil orelse Rg =:= []) of
+        true -> {values, nil, "xa-gcd-run unit checks: missing worker result"};
+        false -> case al_pairp(al_at(Rg, 3)) of
+            true -> xav_print_lines(al_at(Rg, 3));
+            false -> nil
+        end,
+        case al_null(al_at(Rg, 0)) of
+            true -> {values, nil, al_str(al_at(Rg, 4))};
+            false -> {values, true, (Leg ++ " gcd_units=" ++ al_str(al_at(Rg, 1)) ++ "/" ++ al_str(al_at(Rg, 2)) ++ " " ++ Rest)}
+        end
+    end.
+
 %% Run the complete AIR+MIR verifier self-test suite in parallel across `jobs` workers and return a summary string.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_air_suite_jobs(string(), string(), any(), integer()) -> any().
 xav_run_air_suite_jobs(Comp, Td, Verbose, Jobs) ->
     RtTbls = xav_make_rt_tables(),
-    AirJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec(['neg-air', "neg:air"])],
+    AirJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec(['air-o2', "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"]), al_vec(['air-o2', "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"]), al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]), al_vec(['neg-air', "neg:air"])],
     Rmap = xav_st_run_pool(AirJobs, Comp, Td, RtTbls, Verbose, Jobs),
-    {values, OkP, Af, Mf, Mi, ErrP} = xav_collect_air_pos(xav_air_self_test_targets(), Rmap, 0, 0, 0, Verbose),
+    {values, OkP, Af, Mf, Mi, ErrP} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
     case (OkP =:= nil orelse OkP =:= []) of
         true -> {values, nil, ErrP};
         false ->
@@ -7308,24 +7707,54 @@ xav_run_air_suite_jobs(Comp, Td, Verbose, Jobs) ->
                     end,
                     case al_null(al_at(Rn, 0)) of
                         true -> {values, nil, al_str(al_at(Rn, 4))};
-                        false -> {values, true, ("air_targets=4x2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(Rn, 1)) ++ "/" ++ al_str(al_at(Rn, 2)))}
+                        false -> {values, true, ("air_targets=4x2+3xO2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(Rn, 1)) ++ "/" ++ al_str(al_at(Rn, 2)))}
                     end
             end
     end.
 
-%% Run the complete AIR+MIR verifier self-test suite (4x2 positive targets plus all fault-injection negative tests) and return a summary string.
+%% Direct unit checks of the compiler's running GC slot count pass (xa-gcd-run): (name args expected), ARGS the
+%% --args list (chunks ns base dnew dold nogc cold) and EXPECTED its printed (initmask plan count) result.
+xav_gcd_unit_cases() ->
+    [["gcd-jt-unrelated-jmpr", "((((3 5 -40 0) (9 \"rt_b_cons\") (15 10 \"jtbl\") (0 \"L_ind\") (60 11) (0 \"L_a\") (4 0 8) (7 \"L_end\") (0 \"L_b\") (2 0 5 -40) (0 \"L_end\") (2 15 5 -32) (1 4 5) (19 5) (21))) 5 3 ((0 \"jtbl\") (47 \"L_a\")) nil nil 1000)", "(0 ((1 0 4)) 3)"], ["gcd-jt-exact", "((((4 0 8) (9 \"rt_b_cons\") (15 1 \"jtbl\") (44 2 1 0) (60 2) (0 \"L_a\") (2 0 5 -40) (1 4 5) (19 5) (21) (0 \"L_b\") (3 5 -40 0) (9 \"rt_b_cons\") (2 0 5 -40) (1 4 5) (19 5) (21))) 5 3 ((0 \"jtbl\") (47 \"L_a\") (47 \"L_b\")) nil nil 1000)", "(8 ((1 0 4) (12 0 4)) 3)"], ["gcd-simd-store-width", "((((98 5 -48 0) (9 \"rt_b_cons\") (1 4 5) (19 5) (21))) 4 3 nil nil nil 1000)", "nil"], ["gcd-raw-immediate-store", "((((142 5 -40 1) (9 \"rt_b_cons\") (2 0 5 -40) (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)", "nil"], ["gcd-staged-window", "((((3 5 -48 0) (3 5 -40 0) (4 7 2) (14 6 5 -48) (9 \"rt_b_list\") (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)", "(0 ((3 0 5)) 3)"], ["gcd-loop-floor", "((((0 \"L\") (3 5 -40 0) (9 \"rt_b_cons\") (2 0 5 -40) (5 \"ne\" \"L\") (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)", "(8 nil 4)"], ["gcd-cold-path-store", "((((0 \"L\") (3 5 -40 0) (5 \"ne\" \"C\") (0 \"K\") (2 0 5 -40) (5 \"ne\" \"L\") (1 4 5) (19 5) (21) (0 \"C\") (9 \"rt_b_cons\") (7 \"K\"))) 5 3 nil nil nil 9)", "(0 ((10 0 4)) 3)"], ["gcd-staged-window-gc-rw", "((((3 5 -56 10) (14 7 5 -40) (2 9 5 -56) (3 5 -64 9) (9 \"rt_b_list\") (2 0 5 -64) (1 4 5) (19 5) (21))) 7 3 nil nil nil 1000)", "nil"], ["gcd-active-lea-rsp", "((((3 5 -40 0) (14 6 4 8) (9 \"rt_b_cons\") (2 0 5 -40) (1 4 5) (19 5) (21))) 5 3 nil nil nil 1000)", "nil"]].
+
+%% Run every xa-gcd-run unit check against the compiler, collecting log lines instead of printing (worker-safe):
+%% (values ok-p passed logs err), failing on the first mismatch.
+% !caps: !exec
+% -spec xav_run_gcd_units_rt_loop(any(), string(), integer(), any(), any()) -> any().
+xav_run_gcd_units_rt_loop(Cases, Comp, Cnt, Verbose, LogsRev) ->
+    case (Cases =:= nil orelse Cases =:= []) of
+        true -> {values, true, Cnt, lists:reverse(LogsRev), nil};
+        false ->
+            C = al_car(Cases),
+            Name = al_nth(0, C),
+            {values, Ok, Out} = xav_run_cmd([Comp, "--call", "xa-gcd-run", "--args", al_nth(1, C)], Name),
+            case (Ok =:= nil orelse Ok =:= []) of
+                true -> {values, nil, Cnt, lists:reverse(LogsRev), ("gcd unit check " ++ Name ++ ": " ++ Out)};
+                false -> case (not (xav_trim(Out) =:= al_nth(2, C))) of
+                    true -> {values, nil, Cnt, lists:reverse(LogsRev), ("gcd unit check " ++ Name ++ ": expected " ++ al_nth(2, C) ++ " got " ++ xav_trim(Out))};
+                    false -> xav_run_gcd_units_rt_loop(al_cdr(Cases), Comp, al_wrap((Cnt + 1)), Verbose, case al_truthy(Verbose) of
+    true -> [("  [OK] " ++ Name ++ " -> " ++ xav_trim(Out)) | LogsRev];
+    false -> LogsRev
+end)
+                end
+            end
+    end.
+
+%% Run the complete AIR+MIR verifier self-test suite (4x2 positive targets, 3 `-O2` targets with running GC slot counts,
+%% plus all fault-injection negative tests) and return a summary string.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_air_suite(string(), string(), any()) -> any().
 xav_run_air_suite(Comp, Td, Verbose) ->
     xav_run_air_suite_jobs(Comp, Td, Verbose, 8).
 
-%% Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, AIR/MIR suite, and encoder cross-check in parallel LPT order.
+%% Part C driver: run positive 4x2 targets, rt_cmp_i regression, all negative fault tests, xa-gcd-run unit checks,
+%% AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
 % !caps: (!io !fs !exec !actors !try)
 % -spec xav_run_self_test(string(), string(), any(), integer()) -> any().
 xav_run_self_test(Comp, Td, Verbose, Jobs) ->
     RtTbls = xav_make_rt_tables(),
     CiLp = xav_write_cmp_i_reg(Td),
-    AllJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([enc, "enc"]), al_vec([leg, "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true]), al_vec([leg, "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([leg, "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil]), al_vec([leg, "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil]), al_vec([leg, "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true]), al_vec([leg, "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true]), al_vec([leg, "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil]), al_vec([leg, "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec([leg, "leg:reg_cmp_i:o2", CiLp, "reg_cmp_i_o2", true]), al_vec([leg, "leg:reg_cmp_i:o1", CiLp, "reg_cmp_i_o1", nil]), al_vec(['neg-leg', "neg:leg"]), al_vec(['neg-air', "neg:air"])],
+    AllJobs = [al_vec([air, "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil]), al_vec([air, "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true]), al_vec([enc, "enc"]), al_vec([leg, "leg:xa_fuzz:o2", "tools/xa_fuzz.aln", "xa_fuzz_o2", true]), al_vec([leg, "leg:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_o2", true]), al_vec([air, "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", nil]), al_vec([air, "air:multicore_actors:air", "examples/multicore_actors.aln", "multicore_actors_air", nil]), al_vec([air, "air:verif_targets:air", "bench/verify/verif_targets.aln", "verif_targets_air", nil]), al_vec([leg, "leg:xa_fuzz:o1", "tools/xa_fuzz.aln", "xa_fuzz_o1", nil]), al_vec([leg, "leg:mini_alien:o1", "bench/mini_alien.aln", "mini_alien_o1", nil]), al_vec([leg, "leg:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_o2", true]), al_vec([leg, "leg:xa_stdlib:o2", "src/xa_stdlib.aln", "xa_stdlib_o2", true]), al_vec([leg, "leg:verif_targets:o1", "bench/verify/verif_targets.aln", "verif_targets_o1", nil]), al_vec([leg, "leg:xa_stdlib:o1", "src/xa_stdlib.aln", "xa_stdlib_o1", nil]), al_vec([air, "air:hello_pure:m4b", "examples/hello_pure.aln", "hello_pure_m4b", true]), al_vec([air, "air:multicore_actors:m4b", "examples/multicore_actors.aln", "multicore_actors_m4b", true]), al_vec([air, "air:verif_targets:m4b", "bench/verify/verif_targets.aln", "verif_targets_m4b", true]), al_vec([leg, "leg:reg_cmp_i:o2", CiLp, "reg_cmp_i_o2", true]), al_vec([leg, "leg:reg_cmp_i:o1", CiLp, "reg_cmp_i_o1", nil]), al_vec(['air-o2', "air:hello_pure:o2", "examples/hello_pure.aln", "hello_pure_air_o2"]), al_vec(['air-o2', "air:multicore_actors:o2", "examples/multicore_actors.aln", "multicore_actors_air_o2"]), al_vec(['air-o2', "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"]), al_vec([gcd, "gcd"]), al_vec(['neg-leg', "neg:leg"]), al_vec(['neg-air', "neg:air"])],
     Rmap = xav_st_run_pool(AllJobs, Comp, Td, RtTbls, Verbose, Jobs),
     {values, OkPos, TotFns0, TotInsts0, ErrPos} = xav_collect_leg_pos(xav_self_test_targets(), Rmap, 0, 0, Verbose),
     case (OkPos =:= nil orelse OkPos =:= []) of
@@ -7356,7 +7785,7 @@ end)};
                             case al_null(al_at(RnLeg, 0)) of
                                 true -> {values, nil, al_str(al_at(RnLeg, 4))};
                                 false ->
-                                    {values, OkAp, Af, Mf, Mi, ErrAp} = xav_collect_air_pos(xav_air_self_test_targets(), Rmap, 0, 0, 0, Verbose),
+                                    {values, OkAp, Af, Mf, Mi, ErrAp} = xav_collect_air_o2(xav_air_o2_self_test_targets(), Rmap, 0, 0, 0, Verbose),
                                     case (OkAp =:= nil orelse OkAp =:= []) of
                                         true -> {values, nil, ("AIR verification failed: " ++ ErrAp)};
                                         false ->
@@ -7381,7 +7810,7 @@ end)};
                                                                     end,
                                                                     case al_null(al_at(Renc, 0)) of
                                                                         true -> {values, nil, ("encoder cross-check failed: " ++ al_at(Renc, 1))};
-                                                                        false -> {values, true, ("targets=4x2 fns=" ++ al_str(TotFns) ++ " insts=" ++ al_str(TotInsts) ++ " neg_rejected=" ++ al_str(al_at(RnLeg, 1)) ++ "/" ++ al_str(al_at(RnLeg, 2)) ++ " " ++ "air_targets=4x2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " " ++ al_at(Renc, 1))}
+                                                                        false -> xav_st_gcd_summary(maps:get("gcd", Rmap, nil), ("targets=4x2 fns=" ++ al_str(TotFns) ++ " insts=" ++ al_str(TotInsts) ++ " neg_rejected=" ++ al_str(al_at(RnLeg, 1)) ++ "/" ++ al_str(al_at(RnLeg, 2))), ("air_targets=4x2+3xO2 air_fns=" ++ al_str(Af) ++ " air_mir_fns=" ++ al_str(Mf) ++ " air_mir_insts=" ++ al_str(Mi) ++ " air_faults=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " " ++ al_at(Renc, 1)))
                                                                     end
                                                             end
                                                     end

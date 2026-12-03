@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 485 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 525 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3738,6 +3738,636 @@ def xa_peephole_o2(insts):
         return xa_peep_o2_pass(head(p1))
     else:
         return head(p1)
+
+# Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
+def xa_gcd_lowmask(k):
+    if (k <= 0):
+        return 0
+    else:
+        return al_wrap((al_wrap((1 << (k & 63))) - 1))
+
+# Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
+def xa_gcd_hibit(m, i):
+    if al_num_eq(m, 0):
+        return i
+    else:
+        return xa_gcd_hibit((m >> 1), al_wrap((i + 1)))
+
+# Memory operand of an IR instruction as (base disp width kind): kind 0 load, 1 validating 8-byte store,
+# 2 other store, 3 read-modify-write, 4 lea, 5 indexed (disp/width unknown); nil when it has none.
+def xa_gcd_memop(ins):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 38):
+        return [nth(2, ins), nth(3, ins), (lambda __xar_k: (8 if al_equal(__xar_k, 2) else (4 if al_equal(__xar_k, 135) else (2 if al_equal(__xar_k, 143) else 1))))(op), 0]
+    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134):
+        return [nth(2, ins), nth(3, ins), (lambda __xar_k: (32 if al_equal(__xar_k, 106) or al_equal(__xar_k, 121) or al_equal(__xar_k, 127) else (16 if al_equal(__xar_k, 81) or al_equal(__xar_k, 97) or al_equal(__xar_k, 134) else (4 if al_equal(__xar_k, 114) or al_equal(__xar_k, 126) else 8))))(op), 0]
+    elif al_equal(__xar_case_k, 3):
+        return [nth(1, ins), nth(2, ins), 8, 1]
+    elif al_equal(__xar_case_k, 142):
+        return [nth(1, ins), nth(2, ins), 8, (1 if (al_equal(nth(3, ins), 7) or al_num_eq((nth(3, ins) & 7), 0)) else 2)]
+    elif al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 151):
+        return [nth(1, ins), nth(2, ins), (lambda __xar_k: (1 if al_equal(__xar_k, 39) else (2 if al_equal(__xar_k, 144) else (4 if al_equal(__xar_k, 136) or al_equal(__xar_k, 115) else (8 if al_equal(__xar_k, 96) else (16 if al_equal(__xar_k, 98) or al_equal(__xar_k, 151) else 32))))))(op), 2]
+    elif al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74):
+        return [nth(1, ins), nth(2, ins), 8, 3]
+    elif al_equal(__xar_case_k, 14):
+        return [nth(2, ins), nth(3, ins), 0, 4]
+    elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 148):
+        return [nth(2, ins), None, None, 5]
+    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+        return [nth(1, ins), None, None, 5]
+    else:
+        return None
+
+# Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
+def xa_gcd_regpos(op):
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 150):
+        return None
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 163):
+        return [1, 2]
+    elif al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 141):
+        return [1]
+    elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
+        return [1]
+    elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74):
+        return [3]
+    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 140):
+        return [2]
+    elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 148):
+        return [1, 3]
+    elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+        return [2, 3]
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 145):
+        return [2, 3]
+    elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 151) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
+        return None
+    else:
+        return sym("unk")
+
+# True when register r occupies one of the given operand positions of ins.
+def xa_gcd_reg_at_p(ins, poss, r):
+    if (poss is None):
+        return None
+    elif al_equal(nth(head(poss), ins), r):
+        return True
+    else:
+        return xa_gcd_reg_at_p(ins, tail(poss), r)
+
+# Slot mask of the rbp-relative byte range [lo, lo+w) inside the GC area of an n-slot frame, or -1 when the range
+# touches the count header or straddles the GC area boundary (0 when it lies wholly outside the area).
+def xa_gcd_range_mask(lo, w, n):
+    hi = al_wrap((lo + al_wrap(((1 if (w < 1) else w) - 1))))
+    gclo = al_wrap((-8 - al_wrap((8 * n))))
+    if (lo >= 0):
+        return 0
+    elif (hi < gclo):
+        return 0
+    elif (hi >= -8):
+        return -1
+    elif (lo < gclo):
+        return -1
+    else:
+        ihi = (al_wrap((-9 - lo)) >> 3)
+        ilo = (al_wrap((-9 - hi)) >> 3)
+        return (xa_gcd_lowmask(al_wrap((ihi + 1))) & (xa_gcd_lowmask(ilo) ^ -1))
+
+# True when ins may sit between a slot-address lea and the call that consumes it: a simple move/lea/store that
+# neither reads nor overwrites any pending staged-pointer register.
+def xa_gcd_window_ok_p(ins, regs):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 70):
+        return al_bool((not al_truthy(xa_sys_memq(nth(1, ins), regs))))
+    elif al_equal(__xar_case_k, 1):
+        return (al_bool((not al_truthy(xa_sys_memq(nth(1, ins), regs)))) and al_bool((not al_truthy(xa_sys_memq(nth(2, ins), regs)))))
+    elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
+        return (al_bool((not al_truthy(xa_sys_memq(nth(1, ins), regs)))) and al_bool((not al_truthy(xa_sys_memq(nth(2, ins), regs)))))
+    elif al_equal(__xar_case_k, 3):
+        return (al_bool((not al_truthy(xa_sys_memq(nth(1, ins), regs)))) and al_bool((not al_truthy(xa_sys_memq(nth(3, ins), regs)))))
+    elif al_equal(__xar_case_k, 142):
+        return al_bool((not al_truthy(xa_sys_memq(nth(1, ins), regs))))
+    else:
+        return None
+
+# Caller-saved registers that may carry a staged-argument slot pointer into the call that consumes it.
+def xa_gcd_scratch_reg_p(r):
+    return xa_sys_memq(r, [0, 1, 2, 6, 7, 8, 9, 10, 11])
+
+# Jump tables emitted to the data section, as label -> list of target labels (data entries in forward order).
+def xa_gcd_jtables(ds, cur, acc):
+    if (ds is None):
+        return acc
+    elif al_num_eq(head(head(ds)), 0):
+        return xa_gcd_jtables(tail(ds), nth(1, head(ds)), acc)
+    elif (al_num_eq(head(head(ds)), 47) and (not (cur is None))):
+        return xa_gcd_jtables(tail(ds), cur, map_put(acc, cur, cons(nth(1, head(ds)), (acc.get(cur) if (cur in acc) else None))))
+    else:
+        return xa_gcd_jtables(tail(ds), None, acc)
+
+# Data entries a function added to the module data accumulator: the prefix of CUR before OLD, in forward order.
+def xa_gcd_new_data(cur, old, acc):
+    if ((cur is None) or al_eq(cur, old)):
+        return acc
+    else:
+        return xa_gcd_new_data(tail(cur), old, cons(head(cur), acc))
+
+# Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
+# ... in order (map label -> id), LEAS the labels materialized by lea-rip, JMPR-P whether it has an indirect jump,
+# COUNT the number of label definitions (more than the size of IDS only if a label is defined twice).
+def xa_gcd_label_ids(xs, chunks, k, ids, leas, jr):
+    if (xs is None):
+        if (chunks is None):
+            return [ids, leas, jr, k]
+        else:
+            return xa_gcd_label_ids(head(chunks), tail(chunks), k, ids, leas, jr)
+    elif al_eq(head(head(xs)), 0):
+        return xa_gcd_label_ids(tail(xs), chunks, al_wrap((k + 1)), map_put(ids, head(tail(head(xs))), k), leas, jr)
+    elif al_eq(head(head(xs)), 15):
+        return xa_gcd_label_ids(tail(xs), chunks, k, ids, cons(head(tail(tail(head(xs)))), leas), jr)
+    elif al_eq(head(head(xs)), 60):
+        return xa_gcd_label_ids(tail(xs), chunks, k, ids, leas, True)
+    else:
+        return xa_gcd_label_ids(tail(xs), chunks, k, ids, leas, jr)
+
+# Ids of the labels of a list that the function defines (address-taken code labels = possible landing pads).
+def xa_gcd_local_ids(ls, ids, acc):
+    if (ls is None):
+        return acc
+    elif ((head(ls) in ids) and (not al_truthy(xa_sys_memq(ids.get(head(ls)), acc)))):
+        return xa_gcd_local_ids(tail(ls), ids, cons(ids.get(head(ls)), acc))
+    else:
+        return xa_gcd_local_ids(tail(ls), ids, acc)
+
+# True when ins may disturb a jump-table dispatch register rb between its table load and the jmp-r: control flow,
+# an opcode the pass does not model, or any use of rb as a register operand or memory base.
+def xa_gcd_jt_touch_p(ins, rb):
+    op = head(ins)
+    rp = xa_gcd_regpos(op)
+    mo = xa_gcd_memop(ins)
+    return al_or(xa_sys_memq(op, [0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]), lambda: (True if al_eq(rp, sym("unk")) else al_or(xa_gcd_reg_at_p(ins, rp, rb), lambda: (al_bool((not (mo is None))) and al_equal(head(mo), rb)))))
+
+# True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
+def xa_gcd_jt_gap_ok_p(xs, jins, rb, k):
+    if (xs is None):
+        return None
+    elif al_eq(head(xs), jins):
+        return True
+    elif ((k <= 0) or al_truthy(xa_gcd_jt_touch_p(head(xs), rb))):
+        return None
+    else:
+        return xa_gcd_jt_gap_ok_p(tail(xs), jins, rb, al_wrap((k - 1)))
+
+# True when TAIL (the instruction list from a lea-rip of a jump table) is exactly a dispatch through it ending at the
+# jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
+def xa_gcd_jt_match_p(tail_2, jins):
+    lea = head(tail_2)
+    ld = (head(tail(tail_2)) if pairp(tail(tail_2)) else None)
+    return (((((xa_gcd_jt_gap_ok_p(tail(tail(tail_2)), jins, nth(1, jins), 2) if al_equal(nth(1, ld), nth(1, jins)) else None) if al_equal(nth(2, ld), nth(1, lea)) else None) if al_eq(head(ld), 44) else None) if al_eq(head(lea), 15) else None) if pairp(ld) else None)
+
+# Ids of a jump table's targets, or 'all when a target is not a label of this function.
+def xa_gcd_table_ids(ls, ids, acc):
+    if (ls is None):
+        return acc
+    elif (head(ls) in ids):
+        return xa_gcd_table_ids(tail(ls), ids, cons(ids.get(head(ls)), acc))
+    else:
+        return sym("all")
+
+# Copy the forward state with field k replaced.
+def xa_gcd_st(st, k, v):
+    return map_put(st, k, v)
+
+# Flush the pending GC slot effects as an event.
+def xa_gcd_flush(gen, kill, evs):
+    if (al_num_eq(gen, 0) and al_num_eq(kill, 0)):
+        return evs
+    else:
+        return cons([0, gen, kill], evs)
+
+# Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
+def xa_gcd_fwd_rbp(ins, i, mo, gen, kill, st):
+    m = xa_gcd_range_mask(nth(1, mo), nth(2, mo), st[2])
+    knd = nth(3, mo)
+    pregs = st[5]
+    if al_truthy(st[4]):
+        return sym("bail")
+    elif al_num_eq(knd, 5):
+        return sym("bail")
+    elif (m < 0):
+        return sym("bail")
+    elif al_num_eq(m, 0):
+        return [gen, kill, st]
+    elif ((not (pregs is None)) and (not al_num_eq(knd, 4))):
+        return sym("bail")
+    elif al_num_eq(knd, 0):
+        return [(gen | (m & (kill ^ -1))), kill, st]
+    elif (al_num_eq(knd, 1) and al_num_eq((nth(1, mo) & 7), 0) and al_num_eq(m, (m & al_wrap((0 - m))))):
+        return [gen, (kill | m), st]
+    elif (al_num_eq(knd, 4) and al_truthy(xa_gcd_scratch_reg_p(nth(1, ins))) and (not al_truthy(xa_sys_memq(nth(1, ins), pregs)))):
+        return [gen, kill, map_put(map_put((map_put(st, 11, i) if (pregs is None) else st), 5, cons(nth(1, ins), pregs)), 6, (st[6] | xa_gcd_lowmask(xa_gcd_hibit(m, 0))))]
+    else:
+        return sym("bail")
+
+# Effect of any other instruction (register operands, memory operands, lea-rip) or 'bail: (gen kill st).
+def xa_gcd_fwd_mem(ins, i, gen, kill, st):
+    rp = xa_gcd_regpos(head(ins))
+    pregs = st[5]
+    if al_eq(rp, sym("unk")):
+        return sym("bail")
+    elif al_truthy(xa_gcd_reg_at_p(ins, rp, 5)):
+        return sym("bail")
+    elif ((not (pregs is None)) and (not al_truthy(xa_gcd_window_ok_p(ins, pregs)))):
+        return sym("bail")
+    elif al_eq(head(ins), 15):
+        return [gen, kill, map_put(st, 7, nth(2, ins))]
+    else:
+        mo = xa_gcd_memop(ins)
+        if (mo is None):
+            return [gen, kill, st]
+        elif al_eq(head(mo), 4):
+            if (al_num_eq(nth(3, mo), 4) and al_truthy(st[4])):
+                return [gen, kill, st]
+            else:
+                return sym("bail")
+        elif al_eq(head(mo), 5):
+            return xa_gcd_fwd_rbp(ins, i, mo, gen, kill, st)
+        else:
+            return [gen, kill, st]
+
+# Generic forward step through xa-gcd-fwd-mem.
+def xa_gcd_fwd_gen(xs, i, gen, kill, evs, st):
+    r = xa_gcd_fwd_mem(head(xs), i, gen, kill, st)
+    if al_eq(r, sym("bail")):
+        return sym("bail")
+    elif al_eq(head(head(xs)), 15):
+        return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), nth(0, r), nth(1, r), evs, map_put(nth(2, r), 8, xs))
+    else:
+        return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), nth(0, r), nth(1, r), evs, nth(2, r))
+
+# Close a block at an exit: flush, emit the exit event and leave frame-dead mode (no staged pointer may be pending).
+def xa_gcd_fwd_exit(xs, i, gen, kill, evs, st):
+    if (not (st[5] is None)):
+        return sym("bail")
+    else:
+        return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([4], xa_gcd_flush(gen, kill, evs)), (map_put(st, 4, None) if al_truthy(st[4]) else st))
+
+# Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
+# branches, calls and exits as reversed events. Returns (events . instruction-count) or 'bail. Code after the
+# epilogue's mov rsp, rbp may only pop rbp, use non-rbp operands and leave the function.
+def xa_gcd_fwd(xs, i, gen, kill, evs, st):
+    if (xs is None):
+        more = st[9]
+        if (not (more is None)):
+            return xa_gcd_fwd(head(more), i, gen, kill, evs, map_put(st, 9, tail(more)))
+        elif ((not (st[5] is None)) or al_truthy(st[4])):
+            return sym("bail")
+        else:
+            return cons(xa_gcd_flush(gen, kill, evs), i)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138):
+            if (al_eq(head(tail(ins)), 5) or (not (st[5] is None))):
+                return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 163):
+            if (al_eq(head(tail(ins)), 5) or al_eq(head(tail(tail(ins))), 5) or (not (st[5] is None))):
+                return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 2):
+            b = head(tail(tail(ins)))
+            if (al_eq(b, 5) and (st[5] is None) and (not al_truthy(st[4])) and (not al_eq(head(tail(ins)), 5))):
+                m = xa_gcd_range_mask(nth(3, ins), 8, st[2])
+                if al_num_eq(m, 0):
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                elif (m > 0):
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), (gen | (m & (kill ^ -1))), kill, evs, st)
+                else:
+                    return sym("bail")
+            elif (al_eq(b, 5) or al_eq(b, 4) or al_eq(head(tail(ins)), 5) or (not (st[5] is None))):
+                return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 3):
+            b = head(tail(ins))
+            if (al_eq(b, 5) and (st[5] is None) and (not al_truthy(st[4])) and (not al_eq(nth(3, ins), 5))):
+                m = xa_gcd_range_mask(nth(2, ins), 8, st[2])
+                if al_num_eq(m, 0):
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                elif ((m > 0) and al_num_eq((nth(2, ins) & 7), 0)):
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, (kill | m), evs, st)
+                else:
+                    return sym("bail")
+            elif (al_eq(b, 5) or al_eq(b, 4) or al_eq(nth(3, ins), 5) or (not (st[5] is None))):
+                return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 0):
+            if (al_truthy(st[4]) or (not (st[5] is None))):
+                return sym("bail")
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([1, st[0].get(head(tail(ins))), i], xa_gcd_flush(gen, kill, evs)), st)
+        elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
+            id = st[0].get(nth(2, ins))
+            if (al_truthy(st[4]) or (not (st[5] is None))):
+                return sym("bail")
+            elif (not (id is None)):
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([2, id, i], xa_gcd_flush(gen, kill, evs)), st)
+            elif al_truthy(st[1]):
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([7, i, 0], xa_gcd_flush(gen, kill, evs)), st)
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
+            id = st[0].get(head(tail(ins)))
+            if (not (st[5] is None)):
+                return sym("bail")
+            elif (not (id is None)):
+                if al_truthy(st[4]):
+                    return sym("bail")
+                else:
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([3, id, i], xa_gcd_flush(gen, kill, evs)), st)
+            elif (al_truthy(st[1]) and (not al_truthy(st[4]))):
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([4], cons([7, i, 1], xa_gcd_flush(gen, kill, evs))), st)
+            else:
+                return xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 60):
+            if ((not (st[5] is None)) or al_eq(head(tail(ins)), 5)):
+                return sym("bail")
+            elif al_truthy(st[4]):
+                return xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+            else:
+                tl = st[7]
+                jt = st[10]
+                tids = (xa_gcd_table_ids(jt.get(tl), st[0], None) if ((not (tl is None)) and pairp(st[8]) and (tl in jt) and al_truthy(xa_gcd_jt_match_p(st[8], ins))) else sym("all"))
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([5, tids, i], xa_gcd_flush(gen, kill, evs)), st)
+        elif al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 59):
+            if al_truthy(st[4]):
+                return sym("bail")
+            elif (al_eq(op, 59) and al_eq(head(tail(ins)), 5)):
+                return sym("bail")
+            else:
+                sp = (2 if (al_eq(op, 9) and (head(tail(ins)) in st[3])) else 1)
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([6, i, st[6], sp, (i if (st[5] is None) else st[11])], xa_gcd_flush(gen, kill, evs)), (st if (st[5] is None) else map_put(map_put(st, 5, None), 6, 0)))
+        elif al_equal(__xar_case_k, 21):
+            if al_truthy(st[4]):
+                return xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+            else:
+                return sym("bail")
+        elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49):
+            if al_truthy(st[4]):
+                return sym("bail")
+            else:
+                return xa_gcd_fwd_exit(xs, i, gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 1):
+            if (al_eq(head(tail(ins)), 4) and al_eq(head(tail(tail(ins))), 5)):
+                if (al_truthy(st[4]) or (not (st[5] is None))):
+                    return sym("bail")
+                else:
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([4], xa_gcd_flush(gen, kill, evs)), map_put(st, 4, True))
+            elif (al_eq(head(tail(ins)), 5) or al_eq(head(tail(tail(ins))), 5) or (not (st[5] is None))):
+                return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+            else:
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+        elif al_equal(__xar_case_k, 19):
+            if al_eq(head(tail(ins)), 5):
+                if al_truthy(st[4]):
+                    return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                else:
+                    return sym("bail")
+            else:
+                return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+        else:
+            return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
+
+# Live-in of label id t while walking backward: this pass's value when the label was already visited and is
+# near (CUR lists the visited labels k, k+1, ... in order), else -1 - (the previous pass's value), flagging staleness.
+def xa_gcd_lv(t1, k, cur, old):
+    d = al_wrap((t1 - k))
+    if ((d >= 0) and (d < 48)):
+        return nth(d, cur)
+    else:
+        return al_wrap((-1 - al_vec_ref(old, t1)))
+
+# Union of the live-ins of a list of label ids as (mask . stale-p).
+def xa_gcd_lv_union(ts, k, cur, old, acc, stale):
+    if (ts is None):
+        return cons(acc, stale)
+    else:
+        v = xa_gcd_lv(head(ts), k, cur, old)
+        if (v < 0):
+            return xa_gcd_lv_union(tail(ts), k, cur, old, (acc | al_wrap((-1 - v))), True)
+        else:
+            return xa_gcd_lv_union(tail(ts), k, cur, old, (acc | v), stale)
+
+# List of label ids 0..n-1.
+def xa_gcd_iota(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_gcd_iota(al_wrap((n - 1)), cons(al_wrap((n - 1)), acc))
+
+# Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
+# One backward liveness pass over the reversed events. LIVE is the GC slot set live at the current point, K the id
+# of the nearest following label (its block region), CUR this pass's label values. Records every GC safepoint as
+# (vec idx live-after region ins) in program order, INS the index its count store goes before. Returns (vec cur entry-live records changed-p stale-p).
+def xa_gcd_bwd(evs, live, k, cur, recs, bs):
+    if (evs is None):
+        return [cur, live, recs, bs[3], bs[4]]
+    else:
+        e = head(evs)
+        tag = e[0]
+        __xar_case_k = tag
+        if al_equal(__xar_case_k, 0):
+            return xa_gcd_bwd(tail(evs), (e[1] | (live & (e[2] ^ -1))), k, cur, recs, bs)
+        elif al_equal(__xar_case_k, 1):
+            id = e[1]
+            return xa_gcd_bwd(tail(evs), live, id, cons(live, cur), recs, (bs if (al_truthy(bs[3]) or al_num_eq(live, al_vec_ref(bs[0], id))) else map_put(bs, 3, True)))
+        elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3):
+            v = xa_gcd_lv(e[1], k, cur, bs[0])
+            return xa_gcd_bwd(tail(evs), ((live if al_num_eq(tag, 2) else 0) | (al_wrap((-1 - v)) if (v < 0) else v)), k, cur, recs, (map_put(bs, 4, True) if ((v < 0) and (not al_truthy(bs[4]))) else bs))
+        elif al_equal(__xar_case_k, 4):
+            return xa_gcd_bwd(tail(evs), 0, k, cur, recs, bs)
+        elif al_equal(__xar_case_k, 5):
+            u = xa_gcd_lv_union((xa_gcd_iota(bs[2], None) if al_eq(e[1], sym("all")) else e[1]), k, cur, bs[0], 0, None)
+            return xa_gcd_bwd(tail(evs), head(u), k, cur, recs, (map_put(bs, 4, True) if (al_truthy(tail(u)) and (not al_truthy(bs[4]))) else bs))
+        elif al_equal(__xar_case_k, 6):
+            hu = (cons(0, None) if (bs[1] is None) else xa_gcd_lv_union(bs[1], k, cur, bs[0], 0, None))
+            la = ((live | e[2]) | head(hu))
+            bs1 = (map_put(bs, 4, True) if (al_truthy(tail(hu)) and (not al_truthy(bs[4]))) else bs)
+            return xa_gcd_bwd(tail(evs), la, k, cur, (cons([e[1], la, k, e[4]], recs) if al_eq(e[3], 1) else recs), bs1)
+        elif al_equal(__xar_case_k, 7):
+            hu = xa_gcd_lv_union(bs[1], k, cur, bs[0], 0, None)
+            la = ((live if al_eq(e[2], 0) else 0) | head(hu))
+            bs1 = (map_put(bs, 4, True) if (al_truthy(tail(hu)) and (not al_truthy(bs[4]))) else bs)
+            return xa_gcd_bwd(tail(evs), la, k, cur, cons([e[1], la, k, e[1]], recs), bs1)
+        else:
+            return xa_gcd_bwd(tail(evs), live, k, cur, recs, bs)
+
+# Iterate backward passes to a fixed point; returns (entry-live . records) or nil after 40 passes.
+def xa_gcd_solve(evs, nl, hids, old, n):
+    if (n > 40):
+        return None
+    else:
+        r = xa_gcd_bwd(evs, 0, nl, None, None, [old, hids, nl, None, None])
+        if (al_truthy(r[3]) and al_truthy(r[4])):
+            return xa_gcd_solve(evs, nl, hids, vec(*r[0]), al_wrap((n + 1)))
+        else:
+            return cons(r[1], r[2])
+
+# List of k zeros.
+def xa_gcd_zeros(k, acc):
+    if (k <= 0):
+        return acc
+    else:
+        return xa_gcd_zeros(al_wrap((k - 1)), cons(0, acc))
+
+# Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
+# count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
+# count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
+# safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
+# every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+def xa_gcd_decide(recs, l, rg, base, acc):
+    if (recs is None):
+        return reverse(acc)
+    else:
+        rc = head(recs)
+        l1 = (l if al_eq(rc[2], rg) else base)
+        le = rc[1]
+        h = xa_gcd_hibit(le, 0)
+        nd = (h if (h > base) else base)
+        if (l1 >= nd):
+            return xa_gcd_decide(tail(recs), l1, rc[2], base, acc)
+        else:
+            return xa_gcd_decide(tail(recs), nd, rc[2], base, cons([rc[3], (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(base)) ^ -1)), nd], acc))
+
+# Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
+def xa_gcd_emit_fills(m, i, acc):
+    if al_num_eq(m, 0):
+        return acc
+    elif al_num_eq((m & 1), 1):
+        return xa_gcd_emit_fills((m >> 1), al_wrap((i + 1)), cons([142, 5, al_wrap((-16 - al_wrap((8 * i)))), 7], acc))
+    else:
+        return xa_gcd_emit_fills((m >> 1), al_wrap((i + 1)), acc)
+
+# Instruction indices of the labels, in id order (label events arrive in reverse program order, highest id first).
+def xa_gcd_label_pos(evs, acc):
+    if (evs is None):
+        return acc
+    elif al_eq(head(evs)[0], 1):
+        return xa_gcd_label_pos(tail(evs), cons(head(evs)[2], acc))
+    else:
+        return xa_gcd_label_pos(tail(evs), acc)
+
+# Smallest index among label ids TS whose position is at or before instruction i, or -1.
+def xa_gcd_min_back(ts, pos, i, acc):
+    if (ts is None):
+        return acc
+    else:
+        q = al_vec_ref(pos, head(ts))
+        return xa_gcd_min_back(tail(ts), pos, i, (q if ((q <= i) and ((acc < 0) or (q < acc))) else acc))
+
+# Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
+# landing pads HIDS, a safepoint that may reach a label at or before it closes a possible cycle [start, end].
+def xa_gcd_back_edges(evs, pos, hids, all, acc):
+    if (evs is None):
+        return acc
+    else:
+        e = head(evs)
+        tag = e[0]
+        b = (lambda __xar_k: ((al_vec_ref(pos, e[1]) if (al_vec_ref(pos, e[1]) <= e[2]) else -1) if al_equal(__xar_k, 2) or al_equal(__xar_k, 3) else (xa_gcd_min_back((all if al_eq(e[1], sym("all")) else e[1]), pos, e[2], -1) if al_equal(__xar_k, 5) else ((-1 if (hids is None) else xa_gcd_min_back(hids, pos, e[1], -1)) if al_equal(__xar_k, 6) or al_equal(__xar_k, 7) else -1))))(tag)
+        return xa_gcd_back_edges(tail(evs), pos, hids, all, (acc if (b < 0) else cons(cons(b, (e[1] if (tag >= 6) else e[2])), acc)))
+
+# True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
+# from the out-of-line slow paths back into the body are returns from rare paths, not loops.
+def xa_gcd_loop_head_p(q, ivs, cold):
+    if (ivs is None):
+        return None
+    elif (al_num_eq(head(head(ivs)), q) and (tail(head(ivs)) < cold)):
+        return True
+    else:
+        return xa_gcd_loop_head_p(q, tail(ivs), cold)
+
+# Largest count needed by a hot GC safepoint record (before instruction COLD) in a loop head's block region (the
+# label opening its region is a back-edge target, so it runs on every iteration that passes the head), at least M.
+# Those needs become the count floor set once by the prologue instead of count stores repeated per iteration;
+# safepoints elsewhere in a loop (one arm of a dispatch, slow paths) keep count stores on their own paths.
+def xa_gcd_loop_floor(recs, cold, ivs, pos, m):
+    if (recs is None):
+        return m
+    else:
+        rc = head(recs)
+        h = xa_gcd_hibit(rc[1], 0)
+        k = rc[2]
+        return xa_gcd_loop_floor(tail(recs), cold, ivs, pos, (h if ((h > m) and (rc[0] < cold) and (k > 0) and al_truthy(xa_gcd_loop_head_p(al_vec_ref(pos, al_wrap((k - 1))), ivs, cold))) else m))
+
+# True when some GC safepoint record needs more than M slots.
+def xa_gcd_needs_above_p(recs, m):
+    if (recs is None):
+        return None
+    elif (xa_gcd_hibit(head(recs)[1], 0) > m):
+        return True
+    else:
+        return xa_gcd_needs_above_p(tail(recs), m)
+
+# Push the instruction chunks onto the reversed accumulator ACC (the caller's code buffer), each planned
+# safepoint preceded by its nil fills and its count store.
+def xa_gcd_rewrite(xs, chunks, i, plan, acc):
+    if (xs is None):
+        if (chunks is None):
+            return acc
+        else:
+            return xa_gcd_rewrite(head(chunks), tail(chunks), i, plan, acc)
+    elif (plan is None):
+        return xa_gcd_rewrite(None, chunks, i, plan, xa_rev_prepend(xs, acc))
+    elif al_num_eq(i, head(head(plan))):
+        p = head(plan)
+        return xa_gcd_rewrite(tail(xs), chunks, al_wrap((i + 1)), tail(plan), cons(head(xs), cons([142, 5, -8, nth(2, p)], xa_gcd_emit_fills(nth(1, p), 0, acc))))
+    else:
+        return xa_gcd_rewrite(tail(xs), chunks, al_wrap((i + 1)), plan, cons(head(xs), acc))
+
+# Push instruction chunks unchanged onto a reversed accumulator.
+def xa_gcd_push_chunks(chunks, acc):
+    if (chunks is None):
+        return acc
+    else:
+        return xa_gcd_push_chunks(tail(chunks), xa_rev_prepend(head(chunks), acc))
+
+# Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
+# (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
+# slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
+# before the function was compiled (its jump tables are the data entries in between, read only when it has an
+# indirect jump); NOGC: call targets that can neither collect nor unwind (map label -> t, nil = none); COLD: index of the first
+# instruction of the out-of-line cold code (slow paths), or a huge number. Returns (initmask plan count) for
+# xa-gcd-rewrite, or nil when the pass does not apply (keep the full nil-filling prologue). COUNT, the count the
+# prologue pushes, is the floor F: the largest need of the hot-code safepoints that may repeat inside a loop (BASE
+# when none). INITMASK = every non-base slot below F plus the slots read before written; PLAN = the count stores
+# raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
+# materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
+# enter every such label.
+def xa_gcd_run(chunks, ns, base, dnew, dold, nogc, cold):
+    if ((ns <= base) or (ns > 50) or (chunks is None)):
+        return None
+    else:
+        lp = xa_gcd_label_ids(head(chunks), tail(chunks), 0, {}, None, None)
+        ids = head(lp)
+        hids = xa_gcd_local_ids(nth(1, lp), ids, None)
+        jt = (xa_gcd_jtables(xa_gcd_new_data(dnew, dold, None), None, {}) if al_truthy(nth(2, lp)) else {})
+        st0 = [ids, al_bool((not (hids is None))), ns, ({} if (nogc is None) else nogc), None, None, 0, None, None, tail(chunks), jt, 0]
+        fw = xa_gcd_fwd(head(chunks), 0, 0, 0, None, st0)
+        if (al_eq(fw, sym("bail")) or (not al_num_eq(nth(3, lp), al_len(ids)))):
+            return None
+        else:
+            nl = al_len(ids)
+            sol = xa_gcd_solve(head(fw), nl, hids, vec(*(xa_gcd_zeros(nl, None))), 0)
+            fl = (ns if (sol is None) else (base if (not al_truthy(xa_gcd_needs_above_p(tail(sol), base))) else (lambda pos: xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base))(vec(*(xa_gcd_label_pos(head(fw), None))))))
+            if (fl >= ns):
+                return None
+            else:
+                return [((xa_gcd_lowmask(fl) | head(sol)) & (xa_gcd_lowmask(base) ^ -1)), xa_gcd_decide(tail(sol), fl, -1, fl, None), fl]
 
 # Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
 def xa_gas_mem(base: int, disp: int) -> str:

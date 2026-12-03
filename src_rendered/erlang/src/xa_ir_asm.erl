@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 485 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 525 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_slot_cframe/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_build_fwd_loop/2, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_next_real_ins/1, xa_peep_o2_emit_mov/4, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_raw/2, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/8, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_p2_memop/12, xa_stream_fn_p2_movri/9, xa_stream_fn_p2_aluri/10, xa_stream_fn_p2_testri/9, xa_stream_fn_pass2_loop/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/2, xa_stream_resolve_loop/3, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
+-export([make_xa_elfres/5, xa_elfres_xaerhex/1, xa_elfres_xaerbytes/1, xa_elfres_xaercode/1, xa_elfres_xaerdata/1, xa_elfres_xaerlabels/1, xa_cat2/2, xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len_loop/2, xa_list_len/1, xa_op_id_bad/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_reg_num/1, xa_sys_sym_name/1, xa_sys_int_p/1, xa_sys_i32_p/1, xa_sys_shift_p/1, xa_sys_reg_p/1, xa_sys_i64_p/1, xa_sys_prefix_p/2, xa_sys_contains_loop/3, xa_sys_digits_p/2, xa_sys_gen_name_p/2, xa_sys_env_find/2, xa_sys_reg_of/2, xa_sys_memq/2, xa_sys_revapp/2, xa_sys_slot_falls/0, xa_sys_slot_ldepth/0, xa_sys_slot_rbpuse/0, xa_sys_slot_cframe/0, xa_sys_state_size/0, xa_sys_st_set_loop/5, xa_sys_st_set/3, xa_sys_err/2, xa_sys_emit/2, xa_sys_op0/1, xa_sys_op1/2, xa_sys_op2/3, xa_sys_op3/4, xa_sys_proper_p/1, xa_sys_head/1, xa_sys_lbl_op/1, xa_sys_gen_label/2, xa_sys_abi_gc_names/0, xa_sys_abi_nogc_names/0, xa_sys_abi_fatal_roots/0, xa_sys_abi_fatal_helpers/0, xa_sys_gc_by_name_p/1, xa_sys_abi_static/1, xa_sys_abi_extern/2, xa_sys_abi_of/2, xa_sys_check_gc/3, xa_sys_local_p/2, xa_sys_target_st/2, xa_sys_target_op/1, xa_sys_cc/1, xa_sys_cc_inv/1, xa_sys_cc_raw_p/1, xa_sys_spec/1, xa_sys_spec2/1, xa_sys_arg_bad/2, xa_sys_args_bad_at/3, xa_sys_first_write_ops/0, xa_sys_writes/2, xa_sys_written_all/2, xa_sys_written/2, xa_sys_memrole/1, xa_sys_mem_err/4, xa_sys_note_rbp/3, xa_sys_dest_idx/1, xa_sys_compare_op_p/1, xa_sys_copy_scan/5, xa_sys_copy_err/4, xa_sys_depth_st/2, xa_sys_emit_op/4, xa_sys_need_depth0/2, xa_sys_r/2, xa_sys_h_set_mem/4, xa_sys_h_set_idx/4, xa_sys_h_set_lbl/4, xa_sys_h_set_pair/3, xa_sys_h_set_expr/3, xa_sys_h_set/2, xa_sys_h_store/3, xa_sys_h_store_idx/3, xa_sys_h_tls_store/2, xa_sys_h_arith/5, xa_sys_h_shift/3, xa_sys_h_ror32/2, xa_sys_h_mul/2, xa_sys_h_mul3/2, xa_sys_h_reg1/3, xa_sys_h_reg0/3, xa_sys_h_reg2/3, xa_sys_h_cmov/2, xa_sys_h_pushpop/3, xa_sys_flag_nogc_p/2, xa_sys_flag_fatal_p/1, xa_sys_h_indirect/3, xa_sys_leaves_frame_p/2, xa_sys_dead/1, xa_sys_h_call/3, xa_sys_h_tail_call/2, xa_sys_jcc/1, xa_sys_h_jump_if/2, xa_sys_h_ret/2, xa_sys_h_epilogue/2, xa_sys_h_epilogue_tail/2, xa_sys_label_live/1, xa_sys_ld_find/2, xa_sys_jump_depth/3, xa_sys_label_depth/2, xa_sys_h_label/2, xa_sys_h_entry/2, xa_sys_step_names_local_p/2, xa_sys_local_jump_before_p/2, xa_sys_h_prologue/2, xa_sys_h_frame_enter/2, xa_sys_h_frame_leave/2, xa_sys_h_alloca/2, xa_sys_h_falls_into/2, xa_sys_h_reg/2, xa_sys_h_extern/2, xa_sys_h_raw/2, xa_sys_jmp_to/2, xa_sys_lbl_at/2, xa_sys_jcc_inv/3, xa_sys_cond_ok_p/1, xa_sys_emit_cond/2, xa_sys_if_shape_ok_p/1, xa_sys_if_merge/6, xa_sys_arm/2, xa_sys_h_if/2, xa_sys_push_loop/4, xa_sys_loop_upd_loop/5, xa_sys_loop_upd/3, xa_sys_pop_loop/2, xa_sys_h_while/2, xa_sys_h_loop/2, xa_sys_note_exit/2, xa_sys_h_break/3, xa_sys_h_break_if/2, xa_sys_form_a/3, xa_sys_form_b/3, xa_sys_form_c/3, xa_sys_form_d/3, xa_sys_form/2, xa_sys_forms/2, xa_sys_params_reg_used/2, xa_sys_params/2, xa_sys_reg_list/2, xa_sys_callee_saved_p/1, xa_sys_caller_saved_any/1, xa_sys_attrs/2, xa_sys_clobber_bad/2, xa_sys_undef_target/2, xa_sys_finish/1, xa_sys_run/2, xa_sys_name_bad_p/1, xa_sys_st0/2, xa_sys_compile/3, xa_sys_apply_one/2, xa_sys_apply/2, xa_sys_acc_dup/2, xa_sys_step_labels/2, xa_sys_emit_routine/4, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_get/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_u16/1, xa_hex_u32/1, xa_hex_u64/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_chk_i32_lbl/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_pseudo_p/1, xa_o2_term_p/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_build_fwd_loop/2, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_next_real_ins/1, xa_peep_o2_emit_mov/4, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_norm_lea/1, xa_peep_o2_loop/5, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_st/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_push_chunks/2, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_idxmem/3, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xr_disp/6, xa_gas_rx/6, xa_gas_xr/5, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3, xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_idx_tail_len/1, xa_align8_pad/1, xa_align16_pad/1, xa_inst_size/2, xa_sz_plus1/1, xa_sz_plus2/1, xa_sz_plus3/1, xa_sz_plus4/1, xa_pushi_size/1, xa_op_is_xr/1, xa_idx_size_pick/2, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_aluri_size/1, xa_inst_size_clean/2, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_movrr_raw/3, xa_enc_inst_raw/4, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_bswap32_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_movsdmem_raw/5, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movri_raw/3, xa_enc_movri_zero/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movzx_mem_raw/4, xa_enc_mz0_raw/4, xa_enc_mz8_raw/5, xa_enc_mz32_raw/5, xa_enc_movzx_idx_disp_raw/5, xa_enc_movzx_idx_raw/4, xa_enc_idxop_disp_raw/8, xa_enc_idxop_raw/7, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_movsx_rm16_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_raw/2, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/4, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_pfx/4, xa_emit_elf_packed/3, xa_build_sym_tbl_loop/2, xa_emit_jit_packed/4, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_inst/4, xa_stream_pass2_loop/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/4, xa_stream_pass1_align_fn/8, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_p2_memop/12, xa_stream_fn_p2_movri/9, xa_stream_fn_p2_aluri/10, xa_stream_fn_p2_testri/9, xa_stream_fn_pass2_loop/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/2, xa_stream_resolve_loop/3, xa_stream_finish_elf/4, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_emit_elf_hex/3]).
 -export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
 
 %% List of string chunks, label names, or mnemonics used across IR and assembler passes.
@@ -4256,6 +4256,775 @@ xa_peephole_o2(Insts) ->
     case al_truthy(al_cdr(P1)) of
         true -> xa_peep_o2_pass(al_car(P1));
         false -> al_car(P1)
+    end.
+
+%% Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
+xa_gcd_lowmask(K) ->
+    case (K =< 0) of
+        true -> 0;
+        false -> al_wrap((al_wrap((1 bsl K)) - 1))
+    end.
+
+%% Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
+xa_gcd_hibit(M, I) ->
+    case (M =:= 0) of
+        true -> I;
+        false -> xa_gcd_hibit((M bsr 1), al_wrap((I + 1)))
+    end.
+
+%% Memory operand of an IR instruction as (base disp width kind): kind 0 load, 1 validating 8-byte store,
+%% 2 other store, 3 read-modify-write, 4 lea, 5 indexed (disp/width unknown); nil when it has none.
+xa_gcd_memop(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 38 -> [al_nth(2, Ins), al_nth(3, Ins), case Op of
+    2 -> 8;
+    135 -> 4;
+    143 -> 2;
+    _ -> 1
+end, 0];
+        AlCase_2 when AlCase_2 =:= 81; AlCase_2 =:= 95; AlCase_2 =:= 97; AlCase_2 =:= 106; AlCase_2 =:= 111; AlCase_2 =:= 114; AlCase_2 =:= 121; AlCase_2 =:= 126; AlCase_2 =:= 127; AlCase_2 =:= 134 -> [al_nth(2, Ins), al_nth(3, Ins), case Op of
+    AlCase_3 when AlCase_3 =:= 106; AlCase_3 =:= 121; AlCase_3 =:= 127 -> 32;
+    AlCase_4 when AlCase_4 =:= 81; AlCase_4 =:= 97; AlCase_4 =:= 134 -> 16;
+    AlCase_5 when AlCase_5 =:= 114; AlCase_5 =:= 126 -> 4;
+    _ -> 8
+end, 0];
+        3 -> [al_nth(1, Ins), al_nth(2, Ins), 8, 1];
+        142 -> [al_nth(1, Ins), al_nth(2, Ins), 8, case ((al_nth(3, Ins) =:= 7) orelse ((al_nth(3, Ins) band 7) =:= 0)) of
+    true -> 1;
+    false -> 2
+end];
+        AlCase_6 when AlCase_6 =:= 39; AlCase_6 =:= 136; AlCase_6 =:= 144; AlCase_6 =:= 96; AlCase_6 =:= 98; AlCase_6 =:= 107; AlCase_6 =:= 115; AlCase_6 =:= 122; AlCase_6 =:= 128; AlCase_6 =:= 151 -> [al_nth(1, Ins), al_nth(2, Ins), case Op of
+    39 -> 1;
+    144 -> 2;
+    AlCase_7 when AlCase_7 =:= 136; AlCase_7 =:= 115 -> 4;
+    96 -> 8;
+    AlCase_8 when AlCase_8 =:= 98; AlCase_8 =:= 151 -> 16;
+    _ -> 32
+end, 2];
+        AlCase_9 when AlCase_9 =:= 72; AlCase_9 =:= 73; AlCase_9 =:= 74 -> [al_nth(1, Ins), al_nth(2, Ins), 8, 3];
+        14 -> [al_nth(2, Ins), al_nth(3, Ins), 0, 4];
+        AlCase_10 when AlCase_10 =:= 40; AlCase_10 =:= 42; AlCase_10 =:= 44; AlCase_10 =:= 120; AlCase_10 =:= 148 -> [al_nth(2, Ins), nil, nil, 5];
+        AlCase_11 when AlCase_11 =:= 41; AlCase_11 =:= 43; AlCase_11 =:= 45 -> [al_nth(1, Ins), nil, nil, 5];
+        _ -> nil
+    end.
+
+%% Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
+xa_gcd_regpos(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 53; AlCase_1 =:= 54; AlCase_1 =:= 55; AlCase_1 =:= 68; AlCase_1 =:= 75; AlCase_1 =:= 103; AlCase_1 =:= 104; AlCase_1 =:= 105; AlCase_1 =:= 142; AlCase_1 =:= 150 -> nil;
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 163 -> [1, 2];
+        AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 10; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 13; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 70; AlCase_3 =:= 80; AlCase_3 =:= 84; AlCase_3 =:= 93; AlCase_3 =:= 132; AlCase_3 =:= 137; AlCase_3 =:= 138; AlCase_3 =:= 141 -> [1];
+        AlCase_4 when AlCase_4 =:= 2; AlCase_4 =:= 14; AlCase_4 =:= 38; AlCase_4 =:= 135; AlCase_4 =:= 143 -> [1];
+        AlCase_5 when AlCase_5 =:= 3; AlCase_5 =:= 39; AlCase_5 =:= 136; AlCase_5 =:= 144; AlCase_5 =:= 72; AlCase_5 =:= 73; AlCase_5 =:= 74 -> [3];
+        AlCase_6 when AlCase_6 =:= 17; AlCase_6 =:= 71; AlCase_6 =:= 79; AlCase_6 =:= 92; AlCase_6 =:= 140 -> [2];
+        AlCase_7 when AlCase_7 =:= 40; AlCase_7 =:= 42; AlCase_7 =:= 44; AlCase_7 =:= 120; AlCase_7 =:= 148 -> [1, 3];
+        AlCase_8 when AlCase_8 =:= 41; AlCase_8 =:= 43; AlCase_8 =:= 45 -> [2, 3];
+        AlCase_9 when AlCase_9 =:= 76; AlCase_9 =:= 145 -> [2, 3];
+        AlCase_10 when AlCase_10 =:= 81; AlCase_10 =:= 82; AlCase_10 =:= 83; AlCase_10 =:= 85; AlCase_10 =:= 86; AlCase_10 =:= 87; AlCase_10 =:= 88; AlCase_10 =:= 89; AlCase_10 =:= 90; AlCase_10 =:= 91; AlCase_10 =:= 94; AlCase_10 =:= 95; AlCase_10 =:= 96; AlCase_10 =:= 97; AlCase_10 =:= 98; AlCase_10 =:= 99; AlCase_10 =:= 100; AlCase_10 =:= 101; AlCase_10 =:= 102; AlCase_10 =:= 106; AlCase_10 =:= 107; AlCase_10 =:= 108; AlCase_10 =:= 109; AlCase_10 =:= 110; AlCase_10 =:= 111; AlCase_10 =:= 112; AlCase_10 =:= 113; AlCase_10 =:= 114; AlCase_10 =:= 115; AlCase_10 =:= 116; AlCase_10 =:= 117; AlCase_10 =:= 118; AlCase_10 =:= 119; AlCase_10 =:= 121; AlCase_10 =:= 122; AlCase_10 =:= 123; AlCase_10 =:= 124; AlCase_10 =:= 125; AlCase_10 =:= 126; AlCase_10 =:= 127; AlCase_10 =:= 128; AlCase_10 =:= 129; AlCase_10 =:= 130; AlCase_10 =:= 131; AlCase_10 =:= 133; AlCase_10 =:= 134; AlCase_10 =:= 151; AlCase_10 =:= 152; AlCase_10 =:= 153; AlCase_10 =:= 154; AlCase_10 =:= 155; AlCase_10 =:= 156; AlCase_10 =:= 157; AlCase_10 =:= 158; AlCase_10 =:= 159; AlCase_10 =:= 160; AlCase_10 =:= 161; AlCase_10 =:= 162 -> nil;
+        _ -> unk
+    end.
+
+%% True when register r occupies one of the given operand positions of ins.
+xa_gcd_reg_at_p(Ins, Poss, R) ->
+    case (Poss =:= nil orelse Poss =:= []) of
+        true -> nil;
+        false -> case (al_nth(al_car(Poss), Ins) =:= R) of
+            true -> true;
+            false -> xa_gcd_reg_at_p(Ins, al_cdr(Poss), R)
+        end
+    end.
+
+%% Slot mask of the rbp-relative byte range [lo, lo+w) inside the GC area of an n-slot frame, or -1 when the range
+%% touches the count header or straddles the GC area boundary (0 when it lies wholly outside the area).
+xa_gcd_range_mask(Lo, W, N) ->
+    Hi = al_wrap((Lo + al_wrap((case (W < 1) of
+    true -> 1;
+    false -> W
+end - 1)))),
+    Gclo = al_wrap((-8 - al_wrap((8 * N)))),
+    case (Lo >= 0) of
+        true -> 0;
+        false -> case (Hi < Gclo) of
+            true -> 0;
+            false -> case (Hi >= -8) of
+                true -> -1;
+                false -> case (Lo < Gclo) of
+                    true -> -1;
+                    false -> Ihi = (al_wrap((-9 - Lo)) bsr 3),
+                    Ilo = (al_wrap((-9 - Hi)) bsr 3),
+                    (xa_gcd_lowmask(al_wrap((Ihi + 1))) band (xa_gcd_lowmask(Ilo) bxor -1))
+                end
+            end
+        end
+    end.
+
+%% True when ins may sit between a slot-address lea and the call that consumes it: a simple move/lea/store that
+%% neither reads nor overwrites any pending staged-pointer register.
+xa_gcd_window_ok_p(Ins, Regs) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 4; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 70 -> (not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs)));
+        1 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso (not al_truthy(xa_sys_memq(al_nth(2, Ins), Regs))));
+        AlCase_2 when AlCase_2 =:= 2; AlCase_2 =:= 14 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso (not al_truthy(xa_sys_memq(al_nth(2, Ins), Regs))));
+        3 -> ((not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs))) andalso (not al_truthy(xa_sys_memq(al_nth(3, Ins), Regs))));
+        142 -> (not al_truthy(xa_sys_memq(al_nth(1, Ins), Regs)));
+        _ -> nil
+    end.
+
+%% Caller-saved registers that may carry a staged-argument slot pointer into the call that consumes it.
+xa_gcd_scratch_reg_p(R) ->
+    xa_sys_memq(R, [0, 1, 2, 6, 7, 8, 9, 10, 11]).
+
+%% Jump tables emitted to the data section, as label -> list of target labels (data entries in forward order).
+xa_gcd_jtables(Ds, Cur, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> Acc;
+        false -> case (al_car(al_car(Ds)) =:= 0) of
+            true -> xa_gcd_jtables(al_cdr(Ds), al_nth(1, al_car(Ds)), Acc);
+            false -> case ((al_car(al_car(Ds)) =:= 47) andalso (not (Cur =:= nil orelse Cur =:= []))) of
+                true -> xa_gcd_jtables(al_cdr(Ds), Cur, al_put(Acc, Cur, [al_nth(1, al_car(Ds)) | case maps:is_key(Cur, Acc) of
+    true -> maps:get(Cur, Acc, nil);
+    false -> nil
+end]));
+                false -> xa_gcd_jtables(al_cdr(Ds), nil, Acc)
+            end
+        end
+    end.
+
+%% Data entries a function added to the module data accumulator: the prefix of CUR before OLD, in forward order.
+xa_gcd_new_data(Cur, Old, Acc) ->
+    case ((Cur =:= nil orelse Cur =:= []) orelse (Cur =:= Old)) of
+        true -> Acc;
+        false -> xa_gcd_new_data(al_cdr(Cur), Old, [al_car(Cur) | Acc])
+    end.
+
+%% Label pre-pass over the instruction chunks: (ids leas jmpr-p count), IDS numbering the function's labels 0, 1,
+%% ... in order (map label -> id), LEAS the labels materialized by lea-rip, JMPR-P whether it has an indirect jump,
+%% COUNT the number of label definitions (more than the size of IDS only if a label is defined twice).
+xa_gcd_label_ids(Xs, Chunks, K, Ids, Leas, Jr) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> case (Chunks =:= nil orelse Chunks =:= []) of
+            true -> [Ids, Leas, Jr, K];
+            false -> xa_gcd_label_ids(al_car(Chunks), al_cdr(Chunks), K, Ids, Leas, Jr)
+        end;
+        false -> case (al_car(al_car(Xs)) =:= 0) of
+            true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, al_wrap((K + 1)), al_put(Ids, al_car(al_cdr(al_car(Xs))), K), Leas, Jr);
+            false -> case (al_car(al_car(Xs)) =:= 15) of
+                true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, [al_car(al_cdr(al_cdr(al_car(Xs)))) | Leas], Jr);
+                false -> case (al_car(al_car(Xs)) =:= 60) of
+                    true -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, Leas, true);
+                    false -> xa_gcd_label_ids(al_cdr(Xs), Chunks, K, Ids, Leas, Jr)
+                end
+            end
+        end
+    end.
+
+%% Ids of the labels of a list that the function defines (address-taken code labels = possible landing pads).
+xa_gcd_local_ids(Ls, Ids, Acc) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> Acc;
+        false -> case (maps:is_key(al_car(Ls), Ids) andalso (not al_truthy(xa_sys_memq(maps:get(al_car(Ls), Ids, nil), Acc)))) of
+            true -> xa_gcd_local_ids(al_cdr(Ls), Ids, [maps:get(al_car(Ls), Ids, nil) | Acc]);
+            false -> xa_gcd_local_ids(al_cdr(Ls), Ids, Acc)
+        end
+    end.
+
+%% True when ins may disturb a jump-table dispatch register rb between its table load and the jmp-r: control flow,
+%% an opcode the pass does not model, or any use of rb as a register operand or memory base.
+xa_gcd_jt_touch_p(Ins, Rb) ->
+    Op = al_car(Ins),
+    Rp = xa_gcd_regpos(Op),
+    Mo = xa_gcd_memop(Ins),
+    case xa_sys_memq(Op, [0, 5, 6, 7, 8, 9, 21, 46, 47, 48, 49, 59, 60]) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case (Rp =:= unk) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xa_gcd_reg_at_p(Ins, Rp, Rb) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> ((not (Mo =:= nil orelse Mo =:= [])) andalso (al_car(Mo) =:= Rb)) end end end.
+
+%% True when the instructions after a table load, up to K of them, reach the jmp-r JINS itself without disturbing rb.
+xa_gcd_jt_gap_ok_p(Xs, Jins, Rb, K) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= Jins) of
+            true -> true;
+            false -> case ((K =< 0) orelse al_truthy(xa_gcd_jt_touch_p(al_car(Xs), Rb))) of
+                true -> nil;
+                false -> xa_gcd_jt_gap_ok_p(al_cdr(Xs), Jins, Rb, al_wrap((K - 1)))
+            end
+        end
+    end.
+
+%% True when TAIL (the instruction list from a lea-rip of a jump table) is exactly a dispatch through it ending at the
+%% jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
+xa_gcd_jt_match_p(Tail, Jins) ->
+    Lea = al_car(Tail),
+    Ld = case al_pairp(al_cdr(Tail)) of
+        true -> al_car(al_cdr(Tail));
+        false -> nil
+    end,
+    case (is_list(Ld) andalso Ld =/= []) of true -> case (al_car(Lea) =:= 15) of true -> case (al_car(Ld) =:= 44) of true -> case (al_nth(2, Ld) =:= al_nth(1, Lea)) of true -> case (al_nth(1, Ld) =:= al_nth(1, Jins)) of true -> xa_gcd_jt_gap_ok_p(al_cdr(al_cdr(Tail)), Jins, al_nth(1, Jins), 2); false -> nil end; false -> nil end; false -> nil end; false -> nil end; false -> nil end.
+
+%% Ids of a jump table's targets, or 'all when a target is not a label of this function.
+xa_gcd_table_ids(Ls, Ids, Acc) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> Acc;
+        false -> case maps:is_key(al_car(Ls), Ids) of
+            true -> xa_gcd_table_ids(al_cdr(Ls), Ids, [maps:get(al_car(Ls), Ids, nil) | Acc]);
+            false -> all
+        end
+    end.
+
+%% Copy the forward state with field k replaced.
+xa_gcd_st(St, K, V) ->
+    al_put(St, K, V).
+
+%% Flush the pending GC slot effects as an event.
+xa_gcd_flush(Gen, Kill, Evs) ->
+    case ((Gen =:= 0) andalso (Kill =:= 0)) of
+        true -> Evs;
+        false -> [al_vec([0, Gen, Kill]) | Evs]
+    end.
+
+%% Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
+xa_gcd_fwd_rbp(Ins, I, Mo, Gen, Kill, St) ->
+    M = xa_gcd_range_mask(al_nth(1, Mo), al_nth(2, Mo), al_at(St, 2)),
+    Knd = al_nth(3, Mo),
+    Pregs = al_at(St, 5),
+    case al_truthy(al_at(St, 4)) of
+        true -> bail;
+        false -> case (Knd =:= 5) of
+            true -> bail;
+            false -> case (M < 0) of
+                true -> bail;
+                false -> case (M =:= 0) of
+                    true -> [Gen, Kill, St];
+                    false -> case ((not (Pregs =:= nil orelse Pregs =:= [])) andalso (not (Knd =:= 4))) of
+                        true -> bail;
+                        false -> case (Knd =:= 0) of
+                            true -> [(Gen bor (M band (Kill bxor -1))), Kill, St];
+                            false -> case ((Knd =:= 1) andalso ((al_nth(1, Mo) band 7) =:= 0) andalso (M =:= (M band al_wrap((0 - M))))) of
+                                true -> [Gen, (Kill bor M), St];
+                                false -> case ((Knd =:= 4) andalso al_truthy(xa_gcd_scratch_reg_p(al_nth(1, Ins))) andalso (not al_truthy(xa_sys_memq(al_nth(1, Ins), Pregs)))) of
+                                    true -> [Gen, Kill, al_put(al_put(case (Pregs =:= nil orelse Pregs =:= []) of
+    true -> al_put(St, 11, I);
+    false -> St
+end, 5, [al_nth(1, Ins) | Pregs]), 6, (al_at(St, 6) bor xa_gcd_lowmask(xa_gcd_hibit(M, 0))))];
+                                    false -> bail
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Effect of any other instruction (register operands, memory operands, lea-rip) or 'bail: (gen kill st).
+xa_gcd_fwd_mem(Ins, I, Gen, Kill, St) ->
+    Rp = xa_gcd_regpos(al_car(Ins)),
+    Pregs = al_at(St, 5),
+    case (Rp =:= unk) of
+        true -> bail;
+        false -> case al_truthy(xa_gcd_reg_at_p(Ins, Rp, 5)) of
+            true -> bail;
+            false -> case ((not (Pregs =:= nil orelse Pregs =:= [])) andalso (not al_truthy(xa_gcd_window_ok_p(Ins, Pregs)))) of
+                true -> bail;
+                false -> case (al_car(Ins) =:= 15) of
+                    true -> [Gen, Kill, al_put(St, 7, al_nth(2, Ins))];
+                    false -> Mo = xa_gcd_memop(Ins),
+                    case (Mo =:= nil orelse Mo =:= []) of
+                        true -> [Gen, Kill, St];
+                        false -> case (al_car(Mo) =:= 4) of
+                            true -> case ((al_nth(3, Mo) =:= 4) andalso al_truthy(al_at(St, 4))) of
+                                true -> [Gen, Kill, St];
+                                false -> bail
+                            end;
+                            false -> case (al_car(Mo) =:= 5) of
+                                true -> xa_gcd_fwd_rbp(Ins, I, Mo, Gen, Kill, St);
+                                false -> [Gen, Kill, St]
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Generic forward step through xa-gcd-fwd-mem.
+xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St) ->
+    R = xa_gcd_fwd_mem(al_car(Xs), I, Gen, Kill, St),
+    case (R =:= bail) of
+        true -> bail;
+        false -> case (al_car(al_car(Xs)) =:= 15) of
+            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), al_nth(0, R), al_nth(1, R), Evs, al_put(al_nth(2, R), 8, Xs));
+            false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), al_nth(0, R), al_nth(1, R), Evs, al_nth(2, R))
+        end
+    end.
+
+%% Close a block at an exit: flush, emit the exit event and leave frame-dead mode (no staged pointer may be pending).
+xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St) ->
+    case (not al_null(al_at(St, 5))) of
+        true -> bail;
+        false ->
+            xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)], case al_truthy(al_at(St, 4)) of
+    true -> al_put(St, 4, nil);
+    false -> St
+end)
+    end.
+
+%% Forward validation pass over the instruction chunks: checks every rbp use, records GC slot effects, labels,
+%% branches, calls and exits as reversed events. Returns (events . instruction-count) or 'bail. Code after the
+%% epilogue's mov rsp, rbp may only pop rbp, use non-rbp operands and leave the function.
+xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true ->
+            More = al_at(St, 9),
+            case (not (More =:= nil orelse More =:= [])) of
+                true -> xa_gcd_fwd(al_car(More), I, Gen, Kill, Evs, al_put(St, 9, al_cdr(More)));
+                false -> case ((not al_null(al_at(St, 5))) orelse al_truthy(al_at(St, 4))) of
+                    true -> bail;
+                    false -> [xa_gcd_flush(Gen, Kill, Evs) | I]
+                end
+            end;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case Op of
+                AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 4; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 67; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 70; AlCase_1 =:= 137; AlCase_1 =:= 138 -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                    true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
+                    false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                end;
+                AlCase_2 when AlCase_2 =:= 22; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 28; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 37; AlCase_2 =:= 56; AlCase_2 =:= 69; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 139; AlCase_2 =:= 163 -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (al_car(al_cdr(al_cdr(Ins))) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                    true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
+                    false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                end;
+                2 -> B = al_car(al_cdr(al_cdr(Ins))),
+                case ((B =:= 5) andalso al_null(al_at(St, 5)) andalso (not al_truthy(al_at(St, 4))) andalso (not (al_car(al_cdr(Ins)) =:= 5))) of
+                    true -> M = xa_gcd_range_mask(al_nth(3, Ins), 8, al_at(St, 2)),
+                    case (M =:= 0) of
+                        true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St);
+                        false -> case (M > 0) of
+                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), (Gen bor (M band (Kill bxor -1))), Kill, Evs, St);
+                            false -> bail
+                        end
+                    end;
+                    false -> case ((B =:= 5) orelse (B =:= 4) orelse (al_car(al_cdr(Ins)) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                        true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
+                        false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                    end
+                end;
+                3 -> B_1 = al_car(al_cdr(Ins)),
+                case ((B_1 =:= 5) andalso al_null(al_at(St, 5)) andalso (not al_truthy(al_at(St, 4))) andalso (not (al_nth(3, Ins) =:= 5))) of
+                    true -> M_1 = xa_gcd_range_mask(al_nth(2, Ins), 8, al_at(St, 2)),
+                    case (M_1 =:= 0) of
+                        true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St);
+                        false -> case ((M_1 > 0) andalso ((al_nth(2, Ins) band 7) =:= 0)) of
+                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, (Kill bor M_1), Evs, St);
+                            false -> bail
+                        end
+                    end;
+                    false -> case ((B_1 =:= 5) orelse (B_1 =:= 4) orelse (al_nth(3, Ins) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                        true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
+                        false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                    end
+                end;
+                0 -> case (al_truthy(al_at(St, 4)) orelse (not al_null(al_at(St, 5)))) of
+                    true -> bail;
+                    false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([1, maps:get(al_car(al_cdr(Ins)), al_at(St, 0), nil), I]) | xa_gcd_flush(Gen, Kill, Evs)], St)
+                end;
+                AlCase_3 when AlCase_3 =:= 5; AlCase_3 =:= 6 -> Id = maps:get(al_nth(2, Ins), al_at(St, 0), nil),
+                case (al_truthy(al_at(St, 4)) orelse (not al_null(al_at(St, 5)))) of
+                    true -> bail;
+                    false -> case (not (Id =:= nil orelse Id =:= [])) of
+                        true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([2, Id, I]) | xa_gcd_flush(Gen, Kill, Evs)], St);
+                        false -> case al_truthy(al_at(St, 1)) of
+                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([7, I, 0]) | xa_gcd_flush(Gen, Kill, Evs)], St);
+                            false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                        end
+                    end
+                end;
+                AlCase_4 when AlCase_4 =:= 7; AlCase_4 =:= 8 -> Id_1 = maps:get(al_car(al_cdr(Ins)), al_at(St, 0), nil),
+                case (not al_null(al_at(St, 5))) of
+                    true -> bail;
+                    false -> case (not (Id_1 =:= nil orelse Id_1 =:= [])) of
+                        true -> case al_truthy(al_at(St, 4)) of
+                            true -> bail;
+                            false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([3, Id_1, I]) | xa_gcd_flush(Gen, Kill, Evs)], St)
+                        end;
+                        false -> case (al_truthy(al_at(St, 1)) andalso (not al_truthy(al_at(St, 4)))) of
+                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([4]) | [al_vec([7, I, 1]) | xa_gcd_flush(Gen, Kill, Evs)]], St);
+                            false -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St)
+                        end
+                    end
+                end;
+                60 -> case ((not al_null(al_at(St, 5))) orelse (al_car(al_cdr(Ins)) =:= 5)) of
+                    true -> bail;
+                    false -> case al_truthy(al_at(St, 4)) of
+                        true -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St);
+                        false -> Tl = al_at(St, 7),
+                        Jt = al_at(St, 10),
+                        Tids = case ((not (Tl =:= nil orelse Tl =:= [])) andalso al_pairp(al_at(St, 8)) andalso maps:is_key(Tl, Jt) andalso al_truthy(xa_gcd_jt_match_p(al_at(St, 8), Ins))) of
+                            true -> xa_gcd_table_ids(maps:get(Tl, Jt, nil), al_at(St, 0), nil);
+                            false -> all
+                        end,
+                        xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([5, Tids, I]) | xa_gcd_flush(Gen, Kill, Evs)], St)
+                    end
+                end;
+                AlCase_5 when AlCase_5 =:= 9; AlCase_5 =:= 59 -> case al_truthy(al_at(St, 4)) of
+                    true -> bail;
+                    false -> case ((Op =:= 59) andalso (al_car(al_cdr(Ins)) =:= 5)) of
+                        true -> bail;
+                        false -> Sp = case ((Op =:= 9) andalso maps:is_key(al_car(al_cdr(Ins)), al_at(St, 3))) of
+                            true -> 2;
+                            false -> 1
+                        end,
+                        xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([6, I, al_at(St, 6), Sp, case al_null(al_at(St, 5)) of
+    true -> I;
+    false -> al_at(St, 11)
+end]) | xa_gcd_flush(Gen, Kill, Evs)], case al_null(al_at(St, 5)) of
+    true -> St;
+    false -> al_put(al_put(St, 5, nil), 6, 0)
+end)
+                    end
+                end;
+                21 -> case al_truthy(al_at(St, 4)) of
+                    true -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St);
+                    false -> bail
+                end;
+                AlCase_6 when AlCase_6 =:= 46; AlCase_6 =:= 47; AlCase_6 =:= 48; AlCase_6 =:= 49 -> case al_truthy(al_at(St, 4)) of
+                    true -> bail;
+                    false -> xa_gcd_fwd_exit(Xs, I, Gen, Kill, Evs, St)
+                end;
+                1 -> case ((al_car(al_cdr(Ins)) =:= 4) andalso (al_car(al_cdr(al_cdr(Ins))) =:= 5)) of
+                    true -> case (al_truthy(al_at(St, 4)) orelse (not al_null(al_at(St, 5)))) of
+                        true -> bail;
+                        false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), 0, 0, [al_vec([4]) | xa_gcd_flush(Gen, Kill, Evs)], al_put(St, 4, true))
+                    end;
+                    false -> case ((al_car(al_cdr(Ins)) =:= 5) orelse (al_car(al_cdr(al_cdr(Ins))) =:= 5) orelse (not al_null(al_at(St, 5)))) of
+                        true -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St);
+                        false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                    end
+                end;
+                19 -> case (al_car(al_cdr(Ins)) =:= 5) of
+                    true ->
+                        case al_truthy(al_at(St, 4)) of
+                            true -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St);
+                            false -> bail
+                        end;
+                    false -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St)
+                end;
+                _ -> xa_gcd_fwd_gen(Xs, I, Gen, Kill, Evs, St)
+            end
+    end.
+
+%% Live-in of label id t while walking backward: this pass's value when the label was already visited and is
+%% near (CUR lists the visited labels k, k+1, ... in order), else -1 - (the previous pass's value), flagging staleness.
+xa_gcd_lv(T1, K, Cur, Old) ->
+    D = al_wrap((T1 - K)),
+    case ((D >= 0) andalso (D < 48)) of
+        true -> al_nth(D, Cur);
+        false -> al_wrap((-1 - al_at(Old, T1)))
+    end.
+
+%% Union of the live-ins of a list of label ids as (mask . stale-p).
+xa_gcd_lv_union(Ts, K, Cur, Old, Acc, Stale) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> [Acc | Stale];
+        false ->
+            V = xa_gcd_lv(al_car(Ts), K, Cur, Old),
+            case (V < 0) of
+                true -> xa_gcd_lv_union(al_cdr(Ts), K, Cur, Old, (Acc bor al_wrap((-1 - V))), true);
+                false -> xa_gcd_lv_union(al_cdr(Ts), K, Cur, Old, (Acc bor V), Stale)
+            end
+    end.
+
+%% List of label ids 0..n-1.
+xa_gcd_iota(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_gcd_iota(al_wrap((N - 1)), [al_wrap((N - 1)) | Acc])
+    end.
+
+%% Backward state vector: 0 old (previous pass values), 1 handler ids, 2 n labels, 3 changed-p, 4 stale-p.
+%% One backward liveness pass over the reversed events. LIVE is the GC slot set live at the current point, K the id
+%% of the nearest following label (its block region), CUR this pass's label values. Records every GC safepoint as
+%% (vec idx live-after region ins) in program order, INS the index its count store goes before. Returns (vec cur entry-live records changed-p stale-p).
+xa_gcd_bwd(Evs, Live, K, Cur, Recs, Bs) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> al_vec([Cur, Live, Recs, al_at(Bs, 3), al_at(Bs, 4)]);
+        false ->
+            E = al_car(Evs),
+            Tag = al_at(E, 0),
+            case Tag of
+                0 -> xa_gcd_bwd(al_cdr(Evs), (al_at(E, 1) bor (Live band (al_at(E, 2) bxor -1))), K, Cur, Recs, Bs);
+                1 -> Id = al_at(E, 1),
+                xa_gcd_bwd(al_cdr(Evs), Live, Id, [Live | Cur], Recs, case (al_truthy(al_at(Bs, 3)) orelse (Live =:= al_at(al_at(Bs, 0), Id))) of
+    true -> Bs;
+    false -> al_put(Bs, 3, true)
+end);
+                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 3 -> V = xa_gcd_lv(al_at(E, 1), K, Cur, al_at(Bs, 0)),
+                xa_gcd_bwd(al_cdr(Evs), (case (Tag =:= 2) of
+    true -> Live;
+    false -> 0
+end bor case (V < 0) of
+    true -> al_wrap((-1 - V));
+    false -> V
+end), K, Cur, Recs, case ((V < 0) andalso (not al_truthy(al_at(Bs, 4)))) of
+    true -> al_put(Bs, 4, true);
+    false -> Bs
+end);
+                4 -> xa_gcd_bwd(al_cdr(Evs), 0, K, Cur, Recs, Bs);
+                5 -> U = xa_gcd_lv_union(case (al_at(E, 1) =:= all) of
+    true -> xa_gcd_iota(al_at(Bs, 2), nil);
+    false -> al_at(E, 1)
+end, K, Cur, al_at(Bs, 0), 0, nil),
+                xa_gcd_bwd(al_cdr(Evs), al_car(U), K, Cur, Recs, case (al_truthy(al_cdr(U)) andalso (not al_truthy(al_at(Bs, 4)))) of
+    true -> al_put(Bs, 4, true);
+    false -> Bs
+end);
+                6 -> Hu = case al_null(al_at(Bs, 1)) of
+                    true -> [0];
+                    false -> xa_gcd_lv_union(al_at(Bs, 1), K, Cur, al_at(Bs, 0), 0, nil)
+                end,
+                La = ((Live bor al_at(E, 2)) bor al_car(Hu)),
+                Bs1 = case (al_truthy(al_cdr(Hu)) andalso (not al_truthy(al_at(Bs, 4)))) of
+                    true -> al_put(Bs, 4, true);
+                    false -> Bs
+                end,
+                xa_gcd_bwd(al_cdr(Evs), La, K, Cur, case (al_at(E, 3) =:= 1) of
+    true -> [al_vec([al_at(E, 1), La, K, al_at(E, 4)]) | Recs];
+    false -> Recs
+end, Bs1);
+                7 -> Hu_1 = xa_gcd_lv_union(al_at(Bs, 1), K, Cur, al_at(Bs, 0), 0, nil),
+                La_1 = (case (al_at(E, 2) =:= 0) of
+    true -> Live;
+    false -> 0
+end bor al_car(Hu_1)),
+                Bs1_1 = case (al_truthy(al_cdr(Hu_1)) andalso (not al_truthy(al_at(Bs, 4)))) of
+                    true -> al_put(Bs, 4, true);
+                    false -> Bs
+                end,
+                xa_gcd_bwd(al_cdr(Evs), La_1, K, Cur, [al_vec([al_at(E, 1), La_1, K, al_at(E, 1)]) | Recs], Bs1_1);
+                _ -> xa_gcd_bwd(al_cdr(Evs), Live, K, Cur, Recs, Bs)
+            end
+    end.
+
+%% Iterate backward passes to a fixed point; returns (entry-live . records) or nil after 40 passes.
+xa_gcd_solve(Evs, Nl, Hids, Old, N) ->
+    case (N > 40) of
+        true -> nil;
+        false ->
+            R = xa_gcd_bwd(Evs, 0, Nl, nil, nil, al_vec([Old, Hids, Nl, nil, nil])),
+            case (al_truthy(al_at(R, 3)) andalso al_truthy(al_at(R, 4))) of
+                true -> xa_gcd_solve(Evs, Nl, Hids, al_apply(vec, al_at(R, 0)), al_wrap((N + 1)));
+                false -> [al_at(R, 1) | al_at(R, 2)]
+            end
+    end.
+
+%% List of k zeros.
+xa_gcd_zeros(K, Acc) ->
+    case (K =< 0) of
+        true -> Acc;
+        false -> xa_gcd_zeros(al_wrap((K - 1)), [0 | Acc])
+    end.
+
+%% Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
+%% count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
+%% count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
+%% safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
+%% every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+xa_gcd_decide(Recs, L, Rg, Base, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Rc = al_car(Recs),
+            L1 = case (al_at(Rc, 2) =:= Rg) of
+                true -> L;
+                false -> Base
+            end,
+            Le = al_at(Rc, 1),
+            H = xa_gcd_hibit(Le, 0),
+            Nd = case (H > Base) of
+                true -> H;
+                false -> Base
+            end,
+            case (L1 >= Nd) of
+                true -> xa_gcd_decide(al_cdr(Recs), L1, al_at(Rc, 2), Base, Acc);
+                false -> xa_gcd_decide(al_cdr(Recs), Nd, al_at(Rc, 2), Base, [[al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(Base)) bxor -1)), Nd] | Acc])
+            end
+    end.
+
+%% Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
+xa_gcd_emit_fills(M, I, Acc) ->
+    case (M =:= 0) of
+        true -> Acc;
+        false -> case ((M band 1) =:= 1) of
+            true -> xa_gcd_emit_fills((M bsr 1), al_wrap((I + 1)), [[142, 5, al_wrap((-16 - al_wrap((8 * I)))), 7] | Acc]);
+            false -> xa_gcd_emit_fills((M bsr 1), al_wrap((I + 1)), Acc)
+        end
+    end.
+
+%% Instruction indices of the labels, in id order (label events arrive in reverse program order, highest id first).
+xa_gcd_label_pos(Evs, Acc) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> Acc;
+        false -> case (al_at(al_car(Evs), 0) =:= 1) of
+            true -> xa_gcd_label_pos(al_cdr(Evs), [al_at(al_car(Evs), 2) | Acc]);
+            false -> xa_gcd_label_pos(al_cdr(Evs), Acc)
+        end
+    end.
+
+%% Smallest index among label ids TS whose position is at or before instruction i, or -1.
+xa_gcd_min_back(Ts, Pos, I, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false ->
+            Q = al_at(Pos, al_car(Ts)),
+            xa_gcd_min_back(al_cdr(Ts), Pos, I, case ((Q =< I) andalso ((Acc < 0) orelse (Q < Acc))) of
+    true -> Q;
+    false -> Acc
+end)
+    end.
+
+%% Back-edge intervals (start . end) of the event CFG: a local jump, jump-table jump (any label for 'all) or, with
+%% landing pads HIDS, a safepoint that may reach a label at or before it closes a possible cycle [start, end].
+xa_gcd_back_edges(Evs, Pos, Hids, All, Acc) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> Acc;
+        false ->
+            E = al_car(Evs),
+            Tag = al_at(E, 0),
+            B = case Tag of
+                AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 3 -> case (al_at(Pos, al_at(E, 1)) =< al_at(E, 2)) of
+                    true -> al_at(Pos, al_at(E, 1));
+                    false -> -1
+                end;
+                5 -> xa_gcd_min_back(case (al_at(E, 1) =:= all) of
+    true -> All;
+    false -> al_at(E, 1)
+end, Pos, al_at(E, 2), -1);
+                AlCase_2 when AlCase_2 =:= 6; AlCase_2 =:= 7 -> case (Hids =:= nil orelse Hids =:= []) of
+                    true -> -1;
+                    false -> xa_gcd_min_back(Hids, Pos, al_at(E, 1), -1)
+                end;
+                _ -> -1
+            end,
+            xa_gcd_back_edges(al_cdr(Evs), Pos, Hids, All, case (B < 0) of
+    true -> Acc;
+    false ->
+        [[B | case (Tag >= 6) of
+    true -> al_at(E, 1);
+    false -> al_at(E, 2)
+end] | Acc]
+end)
+    end.
+
+%% True when position q starts a back-edge interval closed from hot code (before COLD): a loop head label. Jumps
+%% from the out-of-line slow paths back into the body are returns from rare paths, not loops.
+xa_gcd_loop_head_p(Q, Ivs, Cold) ->
+    case (Ivs =:= nil orelse Ivs =:= []) of
+        true -> nil;
+        false -> case ((al_car(al_car(Ivs)) =:= Q) andalso (al_cdr(al_car(Ivs)) < Cold)) of
+            true -> true;
+            false -> xa_gcd_loop_head_p(Q, al_cdr(Ivs), Cold)
+        end
+    end.
+
+%% Largest count needed by a hot GC safepoint record (before instruction COLD) in a loop head's block region (the
+%% label opening its region is a back-edge target, so it runs on every iteration that passes the head), at least M.
+%% Those needs become the count floor set once by the prologue instead of count stores repeated per iteration;
+%% safepoints elsewhere in a loop (one arm of a dispatch, slow paths) keep count stores on their own paths.
+xa_gcd_loop_floor(Recs, Cold, Ivs, Pos, M) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> M;
+        false ->
+            Rc = al_car(Recs),
+            H = xa_gcd_hibit(al_at(Rc, 1), 0),
+            K = al_at(Rc, 2),
+            xa_gcd_loop_floor(al_cdr(Recs), Cold, Ivs, Pos, case ((H > M) andalso (al_at(Rc, 0) < Cold) andalso (K > 0) andalso al_truthy(xa_gcd_loop_head_p(al_at(Pos, al_wrap((K - 1))), Ivs, Cold))) of
+    true -> H;
+    false -> M
+end)
+    end.
+
+%% True when some GC safepoint record needs more than M slots.
+xa_gcd_needs_above_p(Recs, M) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> nil;
+        false -> case (xa_gcd_hibit(al_at(al_car(Recs), 1), 0) > M) of
+            true -> true;
+            false -> xa_gcd_needs_above_p(al_cdr(Recs), M)
+        end
+    end.
+
+%% Push the instruction chunks onto the reversed accumulator ACC (the caller's code buffer), each planned
+%% safepoint preceded by its nil fills and its count store.
+xa_gcd_rewrite(Xs, Chunks, I, Plan, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> case (Chunks =:= nil orelse Chunks =:= []) of
+            true -> Acc;
+            false -> xa_gcd_rewrite(al_car(Chunks), al_cdr(Chunks), I, Plan, Acc)
+        end;
+        false -> case (Plan =:= nil orelse Plan =:= []) of
+            true -> xa_gcd_rewrite(nil, Chunks, I, Plan, xa_rev_prepend(Xs, Acc));
+            false -> case (I =:= al_car(al_car(Plan))) of
+                true -> P = al_car(Plan),
+                xa_gcd_rewrite(al_cdr(Xs), Chunks, al_wrap((I + 1)), al_cdr(Plan), [al_car(Xs) | [[142, 5, -8, al_nth(2, P)] | xa_gcd_emit_fills(al_nth(1, P), 0, Acc)]]);
+                false -> xa_gcd_rewrite(al_cdr(Xs), Chunks, al_wrap((I + 1)), Plan, [al_car(Xs) | Acc])
+            end
+        end
+    end.
+
+%% Push instruction chunks unchanged onto a reversed accumulator.
+xa_gcd_push_chunks(Chunks, Acc) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> Acc;
+        false -> xa_gcd_push_chunks(al_cdr(Chunks), xa_rev_prepend(al_car(Chunks), Acc))
+    end.
+
+%% Entry point. CHUNKS: a counted function's instructions after its prologue, as a list of forward instruction lists
+%% (numeric opcodes; anything else makes the pass decline); NS: its GC slot count (slot i at [rbp-16-8i]); BASE:
+%% slots 0..BASE-1 the prologue always fills (saved callee roots); DNEW/DOLD: the module data accumulator after and
+%% before the function was compiled (its jump tables are the data entries in between, read only when it has an
+%% indirect jump); NOGC: call targets that can neither collect nor unwind (map label -> t, nil = none); COLD: index of the first
+%% instruction of the out-of-line cold code (slow paths), or a huge number. Returns (initmask plan count) for
+%% xa-gcd-rewrite, or nil when the pass does not apply (keep the full nil-filling prologue). COUNT, the count the
+%% prologue pushes, is the floor F: the largest need of the hot-code safepoints that may repeat inside a loop (BASE
+%% when none). INITMASK = every non-base slot below F plus the slots read before written; PLAN = the count stores
+%% raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
+%% materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
+%% enter every such label.
+xa_gcd_run(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold) ->
+    case ((Ns =< Base) orelse (Ns > 50) orelse (Chunks =:= nil orelse Chunks =:= [])) of
+        true -> nil;
+        false ->
+            Lp = xa_gcd_label_ids(al_car(Chunks), al_cdr(Chunks), 0, #{}, nil, nil),
+            Ids = al_car(Lp),
+            Hids = xa_gcd_local_ids(al_nth(1, Lp), Ids, nil),
+            Jt = case al_truthy(al_nth(2, Lp)) of
+                true -> xa_gcd_jtables(xa_gcd_new_data(Dnew, Dold, nil), nil, #{});
+                false -> #{}
+            end,
+            St0 = al_vec([Ids, (not (Hids =:= nil orelse Hids =:= [])), Ns, case (Nogc =:= nil orelse Nogc =:= []) of
+    true -> #{};
+    false -> Nogc
+end, nil, nil, 0, nil, nil, al_cdr(Chunks), Jt, 0]),
+            Fw = xa_gcd_fwd(al_car(Chunks), 0, 0, 0, nil, St0),
+            case ((Fw =:= bail) orelse (not (al_nth(3, Lp) =:= al_len(Ids)))) of
+                true -> nil;
+                false ->
+                    Nl = al_len(Ids),
+                    Sol = xa_gcd_solve(al_car(Fw), Nl, Hids, al_apply(vec, xa_gcd_zeros(Nl, nil)), 0),
+                    Fl = case (Sol =:= nil orelse Sol =:= []) of
+                        true -> Ns;
+                        false -> case (not al_truthy(xa_gcd_needs_above_p(al_cdr(Sol), Base))) of
+                            true -> Base;
+                            false -> Pos = al_apply(vec, xa_gcd_label_pos(al_car(Fw), nil)),
+                            xa_gcd_loop_floor(al_cdr(Sol), Cold, xa_gcd_back_edges(al_car(Fw), Pos, Hids, xa_gcd_iota(Nl, nil), nil), Pos, Base)
+                        end
+                    end,
+                    case (Fl >= Ns) of
+                        true -> nil;
+                        false -> [((xa_gcd_lowmask(Fl) bor al_car(Sol)) band (xa_gcd_lowmask(Base) bxor -1)), xa_gcd_decide(al_cdr(Sol), Fl, -1, Fl, nil), Fl]
+                    end
+            end
     end.
 
 %% Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
