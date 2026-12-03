@@ -809,6 +809,9 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
 - **Per-actor heaps & stacks**: Each actor runs on its own OS thread with a lean `256 KB` private `gs:` TLS nursery (zero global stop-the-world GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` with backtrace and exit code 1 rather than SIGSEGV; the main thread's stack limit comes from `RLIMIT_STACK`, capped at `1 GiB`).
 - **Lock-free MPSC mailboxes**: `send` enqueues into the target's lock-free MPSC mailbox (`lock cmpxchg`/`xchg`); `recv` and `(recv-timeout ms)` block via `futex`.
 - **Selective `recv-match`**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
+
+  **Alien:**
+
   ```lisp
   (def- collect-results ((k i64) (acc i64)) -> i64 !actors
     (if (<= k 0)
@@ -819,6 +822,26 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
         ((:after 5000)
          (error "Timed out waiting for actor worker result")))))
   ```
+
+  **Rendered Erlang (`build/alien --render erl`):**
+
+  ```erlang
+  % local
+  % !caps: !actors
+  % -spec collect_results(integer(), integer()) -> integer().
+  collect_results(K, Acc) ->
+      case (K =< 0) of
+          true -> Acc;
+          false ->
+              receive
+                  {workresult, Id, Val} when (Id > 0) -> collect_results((K - 1), (Acc + Val))
+              after 5000 ->
+                  error("Timed out waiting for actor worker result")
+              end
+      end.
+  ```
+
+  See full rendered Erlang views of the runnable actor demos in [`src_rendered/erlang/examples/multicore_actors.erl`](../src_rendered/erlang/examples/multicore_actors.erl) and [`src_rendered/erlang/examples/tcp_actors.erl`](../src_rendered/erlang/examples/tcp_actors.erl).
 - **Monitoring**: `(monitor pid)` notifies the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across OS threads with zero copies (`eq` preserves pointer identity across fan-out).
 - **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
