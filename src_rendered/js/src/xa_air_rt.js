@@ -2909,7 +2909,7 @@ function xaAirRtShakeFnRefsInst(ins, acc) {
     return cons("rt_call_clo", acc);
   } else if ((al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
     return cons("rt_alloc", cons("rt_alloc_slow", cons("rt_rem_slot", acc)));
-  } else if (al_equal(op, "l.gc.wb")) {
+  } else if (al_equal(op, "l.store.wb")) {
     return cons("rt_rem_slot", acc);
   } else if ((al_equal(op, "l.sdiv") || al_equal(op, "l.udiv") || al_equal(op, "l.srem") || al_equal(op, "l.urem"))) {
     return cons("rt_div_zero", acc);

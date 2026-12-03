@@ -2157,6 +2157,8 @@ def xa_air_l_step_cond_clause(cls, env, in_tail, want_mv, jblk, jcnt, kstk, st):
                     return xa_air_l_return([sym("ok"), head(tr)], in_tail, want_mv, cons([sym("cond-def-end"), in_tail, want_mv, jblk, jcnt], kstk), tail(tr))
                 else:
                     return xa_air_l_eval_seq(body, env, in_tail, want_mv, cons([sym("cond-def-end"), in_tail, want_mv, jblk, jcnt], kstk), st)
+            elif ((not (body is None)) and (numberp(tst) or stringp(tst))):
+                return xa_air_l_eval_seq(body, env, in_tail, want_mv, cons([sym("cond-def-end"), in_tail, want_mv, jblk, jcnt], kstk), st)
             elif (body is None):
                 return xa_air_l_eval(tst, env, None, 1, cons([sym("cond-1test"), rem, env, in_tail, want_mv, jblk, jcnt], kstk), st)
             else:
@@ -3549,7 +3551,7 @@ def xa_air_l_apply_dispatch(args, env, fn_sigs):
     lv = string_to_symbol("__xa_ap_l")
     binds = append((None if al_truthy(direct) else [[fsym, f]]), append(xa_air_l_ap_binds(pnames, ps, None), [[lv, lexpr]]))
     clauses = xa_air_l_ap_clauses(fv, pnames, lv, 0, al_wrap((6 - k)), None)
-    fallback = [True, cons(string_to_symbol("__xa_b_apply"), cons(fv, append(pnames, [lv])))]
+    fallback = [1, cons(string_to_symbol("__xa_b_apply"), cons(fv, append(pnames, [lv])))]
     return [string_to_symbol("let*"), binds, cons(string_to_symbol("cond"), append(clauses, [fallback]))]
 
 # (apply f p... (list e...)) whose last argument is a literal (list ...) call of the builtin list
@@ -4812,7 +4814,7 @@ def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
             elif (al_truthy(xa_typ_struct_all_i64_p(pt, cmod)) and (nf >= 1)):
                 return [sym("__xa_raw_i64_struct_p"), var_sym, nf, [sym("quote"), tsym]]
             else:
-                return [sym("and"), [sym("vecp"), var_sym], [sym("fx="), [sym("vec-len"), var_sym], (nf + 1)], [sym("eq"), [sym("vec-ref"), var_sym, 0], [sym("quote"), tsym]]]
+                return [sym("and"), [sym("__xa_b_vecp"), var_sym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], (nf + 1)], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), var_sym, 0], [sym("quote"), tsym]]]
         elif ((not (xa_typ_data_rec(pt, cmod) is None)) or ((al_len(pt) >= 4) and al_equal(al_sub(pt, 0, 4), "adt:"))):
             dpt = (("data:" + al_sub(pt, 4, al_len(pt))) if ((al_len(pt) >= 4) and al_equal(al_sub(pt, 0, 4), "adt:")) else pt)
             drec = xa_typ_data_rec(dpt, cmod)
@@ -4821,7 +4823,7 @@ def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
             else:
                 base = head(drec)
                 nvars = xa_list_len(nth(1, drec))
-                return [sym("and"), [sym("vecp"), var_sym], [sym("fx>="), [sym("vec-len"), var_sym], 1], [sym("let"), [[sym("__air_tag"), [sym("vec-ref"), var_sym, 0]]], [sym("and"), [sym("numberp"), sym("__air_tag")], [sym(">="), sym("__air_tag"), base], [sym("<"), sym("__air_tag"), (base + nvars)]]]]
+                return [sym("and"), [sym("__xa_b_vecp"), var_sym], [sym("__xa_b_fx>="), [sym("__xa_b_vec-len"), var_sym], 1], [sym("let"), [[sym("__air_tag"), [sym("__xa_b_vec-ref"), var_sym, 0]]], [sym("and"), [sym("__xa_b_numberp"), sym("__air_tag")], [sym("__xa_b_>="), sym("__air_tag"), base], [sym("__xa_b_<"), sym("__air_tag"), (base + nvars)]]]]
         else:
             return None
 
@@ -4831,7 +4833,7 @@ def xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod):
     if (g is None):
         return body
     else:
-        return [[sym("let"), [[sym("__air_ret"), xa_air_l_cmod_body_expr(body)]], [sym("if"), g, sym("__air_ret"), [sym("error"), "Runtime type error\n"]]]]
+        return [[sym("let"), [[sym("__air_ret"), xa_air_l_cmod_body_expr(body)]], [sym("if"), g, sym("__air_ret"), [sym("__xa_b_error"), "Runtime type error\n"]]]]
 
 # Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
 # runtime guard.
@@ -4862,13 +4864,14 @@ def xa_air_l_cmod_wrap_param_guards_rev(rparams, rptypes, body, cmod):
         p = head(rparams)
         pt = head(rptypes)
         g = xa_air_l_cmod_struct_guard_expr(p, pt, cmod)
-        nbody = (body if (g is None) else [[sym("if"), g, xa_air_l_cmod_body_expr(body), [sym("error"), "Runtime type error\n"]]])
+        nbody = (body if (g is None) else [[sym("if"), g, xa_air_l_cmod_body_expr(body), [sym("__xa_b_error"), "Runtime type error\n"]]])
         return xa_air_l_cmod_wrap_param_guards_rev(tail(rparams), tail(rptypes), nbody, cmod)
 
-# The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
-# A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+# The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+# `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+# are alpha-renamed first.
 def xa_air_l_cmod_guard_reserved_names():
-    return ["vecp", "vec-len", "vec-ref", "eq", "fx=", "fx>=", "numberp", ">=", "<", "and", "or", "if", "let", "quote", "error", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
+    return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
 
 # Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 # struct/ADT guards.

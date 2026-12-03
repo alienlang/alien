@@ -2626,6 +2626,8 @@ export function xaAirLStepCondClause(cls: unknown, env: unknown, inTail: unknown
         } else {
           return xaAirLEvalSeq(body, env, inTail, wantMv, cons([sym("cond-def-end"), inTail, wantMv, jblk, jcnt], kstk), st);
         }
+      } else if (((!(body === null)) && (numberp(tst) || stringp(tst)))) {
+        return xaAirLEvalSeq(body, env, inTail, wantMv, cons([sym("cond-def-end"), inTail, wantMv, jblk, jcnt], kstk), st);
       } else if ((body === null)) {
         return xaAirLEval(tst, env, null, 1n, cons([sym("cond-1test"), rem, env, inTail, wantMv, jblk, jcnt], kstk), st);
       } else {
@@ -4324,7 +4326,7 @@ export function xaAirLApplyDispatch(args: unknown, env: unknown, fnSigs: unknown
   const lv = stringToSymbol("__xa_ap_l");
   const binds = append((al_truthy(direct) ? null : [[fsym, f]]), append(xaAirLApBinds(pnames, ps, null), [[lv, lexpr]]));
   const clauses = xaAirLApClauses(fv, pnames, lv, 0n, al_wrap((6n - k)), null);
-  const fallback = [true, cons(stringToSymbol("__xa_b_apply"), cons(fv, append(pnames, [lv])))];
+  const fallback = [1n, cons(stringToSymbol("__xa_b_apply"), cons(fv, append(pnames, [lv])))];
   return [stringToSymbol("let*"), binds, cons(stringToSymbol("cond"), append(clauses, [fallback]))];
 }
 
@@ -5822,7 +5824,7 @@ export function xaAirLCmodStructGuardExpr(varSym: unknown, pt: unknown, cmod: un
       } else if ((al_truthy(xaTypStructAllI64P(pt, cmod)) && (nf >= 1n))) {
         return [sym("__xa_raw_i64_struct_p"), varSym, nf, [sym("quote"), tsym]];
       } else {
-        return [sym("and"), [sym("vecp"), varSym], [sym("fx="), [sym("vec-len"), varSym], (nf + 1n)], [sym("eq"), [sym("vec-ref"), varSym, 0n], [sym("quote"), tsym]]];
+        return [sym("and"), [sym("__xa_b_vecp"), varSym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), varSym], (nf + 1n)], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), varSym, 0n], [sym("quote"), tsym]]];
       }
     } else if (((!(xaTypDataRec(pt, cmod) === null)) || ((al_len(pt) >= 4n) && al_equal(al_sub(pt, 0n, 4n), "adt:")))) {
       const dpt = (((al_len(pt) >= 4n) && al_equal(al_sub(pt, 0n, 4n), "adt:")) ? ("data:" + al_sub(pt, 4n, al_len(pt))) : pt);
@@ -5832,7 +5834,7 @@ export function xaAirLCmodStructGuardExpr(varSym: unknown, pt: unknown, cmod: un
       } else {
         const base = head(drec);
         const nvars = xaListLen(nth(1n, drec));
-        return [sym("and"), [sym("vecp"), varSym], [sym("fx>="), [sym("vec-len"), varSym], 1n], [sym("let"), [[sym("__air_tag"), [sym("vec-ref"), varSym, 0n]]], [sym("and"), [sym("numberp"), sym("__air_tag")], [sym(">="), sym("__air_tag"), base], [sym("<"), sym("__air_tag"), (base + nvars)]]]];
+        return [sym("and"), [sym("__xa_b_vecp"), varSym], [sym("__xa_b_fx>="), [sym("__xa_b_vec-len"), varSym], 1n], [sym("let"), [[sym("__air_tag"), [sym("__xa_b_vec-ref"), varSym, 0n]]], [sym("and"), [sym("__xa_b_numberp"), sym("__air_tag")], [sym("__xa_b_>="), sym("__air_tag"), base], [sym("__xa_b_<"), sym("__air_tag"), (base + nvars)]]]];
       }
     } else {
       return null;
@@ -5846,7 +5848,7 @@ export function xaAirLCmodWrapRetGuard(body: unknown, rtype: unknown, cmod: unkn
   if ((g === null)) {
     return body;
   } else {
-    return [[sym("let"), [[sym("__air_ret"), xaAirLCmodBodyExpr(body)]], [sym("if"), g, sym("__air_ret"), [sym("error"), "Runtime type error\n"]]]];
+    return [[sym("let"), [[sym("__air_ret"), xaAirLCmodBodyExpr(body)]], [sym("if"), g, sym("__air_ret"), [sym("__xa_b_error"), "Runtime type error\n"]]]];
   }
 }
 
@@ -5886,17 +5888,18 @@ export function xaAirLCmodWrapParamGuardsRev(rparams: unknown, rptypes: unknown,
     const p = head(rparams);
     const pt = head(rptypes);
     const g = xaAirLCmodStructGuardExpr(p, pt, cmod);
-    const nbody = ((g === null) ? body : [[sym("if"), g, xaAirLCmodBodyExpr(body), [sym("error"), "Runtime type error\n"]]]);
+    const nbody = ((g === null) ? body : [[sym("if"), g, xaAirLCmodBodyExpr(body), [sym("__xa_b_error"), "Runtime type error\n"]]]);
     return xaAirLCmodWrapParamGuardsRev(tail(rparams), tail(rptypes), nbody, cmod);
   }
 }
 
 /**
- * The struct/ADT guards are emitted as source calls to these builtins/forms (and bind __air_ret/__air_tag).
- * A user parameter with one of these names would capture them, so such params are alpha-renamed first.
+ * The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
+ * `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+ * are alpha-renamed first.
  */
 export function xaAirLCmodGuardReservedNames(): unknown {
-  return ["vecp", "vec-len", "vec-ref", "eq", "fx=", "fx>=", "numberp", ">=", "<", "and", "or", "if", "let", "quote", "error", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"];
+  return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"];
 }
 
 /**

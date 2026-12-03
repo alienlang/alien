@@ -2946,7 +2946,7 @@ func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 		return alCons("rt_call_clo", acc)
 	} else if (alEqual(op, "l.alloc") || alEqual(op, "l.alloc.fill")) {
 		return alCons("rt_alloc", alCons("rt_alloc_slow", alCons("rt_rem_slot", acc)))
-	} else if alEqual(op, "l.gc.wb") {
+	} else if alEqual(op, "l.store.wb") {
 		return alCons("rt_rem_slot", acc)
 	} else if (alEqual(op, "l.sdiv") || alEqual(op, "l.udiv") || alEqual(op, "l.srem") || alEqual(op, "l.urem")) {
 		return alCons("rt_div_zero", acc)

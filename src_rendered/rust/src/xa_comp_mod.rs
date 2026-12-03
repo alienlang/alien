@@ -9467,78 +9467,27 @@ pub fn xa_air_in_str_list_p(s: Val, xs: Val) -> Val {
 
 /// Synthesize an explicit S-expression runtime type-check predicate for a struct or ADT annotation lowered to AIR.
 pub fn xa_air_struct_guard_expr(var_sym: Val, pt: Val, cmod: Val) -> Val {
-    if (!stringp(pt)) {
-        None
-    } else {
-        let nf = xa_typ_struct_nf(pt, cmod);
-        if numberp(nf) {
-            let tsym = string_to_symbol(xa_struct_tag_sym_name(pt));
-            if (al_truthy(xa_raw_f64_struct_p(pt, cmod)) && (nf >= 1)) {
-                vec![sym("__xa_raw_f64_struct_p"), var_sym, nf, vec![sym("quote"), tsym]]
-            } else if (al_truthy(xa_raw_i64_struct_p(pt, cmod)) && (nf >= 1)) {
-                vec![sym("__xa_raw_i64_struct_p"), var_sym, nf, vec![sym("quote"), tsym]]
-            } else {
-                vec![sym("and"), vec![sym("vecp"), var_sym], vec![sym("fx="), vec![sym("vec-len"), var_sym], (nf + 1)], vec![sym("eq"), vec![sym("vec-ref"), var_sym, 0], vec![sym("quote"), tsym]]]
-            }
-        } else if (al_truthy(xa_adt_type_p(pt, cmod)) || ((pt.len() >= 4) && ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:"))) {
-            let dpt = (if ((pt.len() >= 4) && ((&pt[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "adt:")) { concat("data:", (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { pt });
-            let drec = xa_typ_data_rec(dpt, cmod);
-            if drec.is_none() {
-                None
-            } else {
-                let base = head(drec);
-                let nvars = xa_list_len(nth(1, drec));
-                vec![sym("and"), vec![sym("vecp"), var_sym], vec![sym("fx>="), vec![sym("vec-len"), var_sym], 1], vec![sym("let"), vec![vec![sym("__air_tag"), vec![sym("vec-ref"), var_sym, 0]]], vec![sym("and"), vec![sym("numberp"), sym("__air_tag")], vec![sym(">="), sym("__air_tag"), base], vec![sym("<"), sym("__air_tag"), (base + nvars)]]]]
-            }
-        } else {
-            None
-        }
-    }
+    xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod)
 }
 
 /// Wrap a multi-expression function body list in `(progn ...)` (or return its single expression / `nil`).
 pub fn xa_air_body_expr(body: Val) -> Val {
-    if body.is_none() {
-        None
-    } else if tail(body).is_none() {
-        head(body)
-    } else {
-        cons(sym("progn"), body)
-    }
+    xa_air_l_cmod_body_expr(body)
 }
 
 /// Wrap a function body with an explicit runtime struct/ADT return-type check when lowering to AIR.
 pub fn xa_air_wrap_ret_guard(body: Val, rtype: Val, cmod: Val) -> Val {
-    let g = xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod);
-    if g.is_none() {
-        body
-    } else {
-        vec![vec![sym("let"), vec![vec![sym("__air_ret"), xa_air_body_expr(body)]], vec![sym("if"), g, sym("__air_ret"), vec![sym("error"), "Runtime type error\n"]]]]
-    }
+    xa_air_l_cmod_wrap_ret_guard(body, rtype, cmod)
 }
 
 /// Pair and reverse parameter names with their declared types for nested guard wrapping.
 pub fn xa_air_rev_param_types(params: Val, ptypes: Val, pacc: Val, tacc: Val) -> Val {
-    if params.is_none() {
-        cons(pacc, tacc)
-    } else {
-        let pt = (if pairp(ptypes) { head(ptypes) } else { 0 });
-        let npt = (if pairp(ptypes) { tail(ptypes) } else { None });
-        xa_air_rev_param_types(tail(params), npt, cons(head(params), pacc), cons(pt, tacc))
-    }
+    xa_air_l_cmod_rev_param_types(params, ptypes, pacc, tacc)
 }
 
-/// Wrap a function body in nested `(if guard ... (error ...))` checks for struct/ADT parameter annotations in AIR.
+/// Wrap a function body in nested `(if guard ... (__xa_b_error ...))` checks for struct/ADT parameter annotations in AIR.
 pub fn xa_air_wrap_param_guards_rev(rparams: Val, rptypes: Val, body: Val, cmod: Val) -> Val {
-    if (rparams.is_none() || rptypes.is_none()) {
-        body
-    } else {
-        let p = head(rparams);
-        let pt = head(rptypes);
-        let g = xa_air_struct_guard_expr(p, pt, cmod);
-        let nbody = (if g.is_none() { body } else { vec![vec![sym("if"), g, xa_air_body_expr(body), vec![sym("error"), "Runtime type error\n"]]] });
-        xa_air_wrap_param_guards_rev(tail(rparams), tail(rptypes), nbody, cmod)
-    }
+    xa_air_l_cmod_wrap_param_guards_rev(rparams, rptypes, body, cmod)
 }
 
 /// Pick a collision-free synthetic top-level init function name (`__air_top_init[_N]`) not present in `funs`.
@@ -9586,25 +9535,31 @@ pub fn xa_air_reconstruct_def(fname: Val, frec: Val, cmod: Val) -> Val {
     } else if (fname == "xa-std-rparen") {
         vec![sym("def"), string_to_symbol(fname), None, xa_std_rparen()]
     } else {
-        let params = nth(2, frec);
+        let oparams0 = nth(2, frec);
         let body0 = nth(3, frec);
-        let body1 = (if body0.is_none() { vec![None] } else { body0 });
+        let obody1 = (if body0.is_none() { vec![None] } else { body0 });
         let tt = xa_cmod_typtbl(cmod);
         let ftypes = (if tt.is_none() { None } else { head(tt) });
         let fthit = (if ftypes.is_none() { None } else { xa_sb_get(fname, ftypes) });
         let ptypes = (if fthit.is_none() { None } else { head(tail(fthit)) });
         let rtype = (if fthit.is_none() { 0 } else { tail(tail(fthit)) });
+        let guard_p = al_or(xa_air_l_cmod_has_struct_param_p(ptypes, cmod), || (!(xa_air_struct_guard_expr(sym("__air_ret"), rtype, cmod)).is_none()));
+        let rename_p = (if al_truthy(guard_p) { xa_air_l_cmod_any_reserved_param_p(oparams0) } else { None });
+        let params0 = (if al_truthy(rename_p) { xa_air_l_cmod_guard_fresh_params(oparams0, 0, None) } else { oparams0 });
+        let body1 = (if al_truthy(rename_p) { vec![cons(sym("let"), cons(xa_trace_param_bnds(oparams0, params0, None), obody1))] } else { obody1 });
         let body2 = xa_air_wrap_ret_guard(body1, rtype, cmod);
         let tfn = xa_cmod_trace_fn(cmod);
         let traced_p = xa_trace_matches_p(tfn, fname);
-        let tr = (if al_truthy(traced_p) { xa_maybe_trace_fn(fname, params, body2, cmod) } else { cons(params, body2) });
+        let tr = (if al_truthy(traced_p) { xa_maybe_trace_fn(fname, params0, body2, cmod) } else { cons(params0, body2) });
         let use_params = head(tr);
         let body3 = tail(tr);
-        let rp = xa_air_rev_param_types(use_params, ptypes, None, None);
-        let body = xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod);
-        let allowbig = xa_body_is_raw_i64_ctor_p(fname, body1, cmod);
+        let body = (if (xa_air_l_cmod_has_struct_param_p(ptypes, cmod)).is_none() { body3 } else { {
+    let rp = xa_air_rev_param_types(use_params, ptypes, None, None);
+    xa_air_wrap_param_guards_rev(head(rp), tail(rp), body3, cmod)
+} });
+        let allowbig = xa_body_is_raw_i64_ctor_p(fname, obody1, cmod);
         let tparams = xa_air_rebuild_params(use_params, ptypes, allowbig, None);
-        let rsym = (if ((rtype == 1) && al_truthy(xa_body_is_raw_i64_ref_p(body1))) { None } else { (if ((rtype == 0) && (xa_cmod_declared_retcnt(fname, cmod) == 1)) { sym("any") } else { xa_air_type_code_to_sym(rtype) }) });
+        let rsym = (if ((rtype == 1) && al_truthy(xa_body_is_raw_i64_ref_p(obody1))) { None } else { (if ((rtype == 0) && (xa_cmod_declared_retcnt(fname, cmod) == 1)) { sym("any") } else { xa_air_type_code_to_sym(rtype) }) });
         let fncaps = xa_cmod_fncaps(cmod);
         let chit = (if fncaps.is_none() { None } else { xa_sb_get(fname, fncaps) });
         let cspec = (if (chit.is_none() || tail(chit).is_none()) { None } else { tail(chit) });
