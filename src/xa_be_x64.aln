@@ -597,6 +597,32 @@
       (xa-air-v-has-attr-p attrs key)
       (not (null (cdr h))))))
 
+;; True when operand `op` is a vreg defined by `l.shl x k` with a constant 3 <= k < 64: its low three bits are
+;; already zero, so an `l.fix.word` tag mask on it is a no-op.
+(def xa-be-x64-op-shl3-p (op air-fn)
+  (if (not (eq (xa-air-v-op-tag op) 'var))
+    nil
+    (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) (xa-air-fn-valtbl air-fn))))
+      (if (or (null ve) (not (equal (str (nth 5 ve)) "l.shl"))
+              (not (numberp (nth 3 ve))) (not (numberp (nth 4 ve))) (fx< (nth 3 ve) 0) (fx< (nth 4 ve) 0)
+              (fx>= (nth 3 ve) (xa-air-v-nblks (xa-air-fn-blocks air-fn))))
+        nil
+        (let* ((blk (xa-air-v-blk-at (xa-air-fn-blocks air-fn) (nth 3 ve)))
+               (insts (xa-air-blk-insts blk))
+               (dins (if (fx< (nth 4 ve) (xa-air-v-ninsts insts)) (xa-air-v-inst-at insts (nth 4 ve)) nil))
+               (dds (if (null dins) nil (xa-air-inst-dsts dins)))
+               (a (if (null dins) nil (xa-air-inst-args dins))))
+          (and (not (null dins))
+               (equal (str (xa-air-inst-op dins)) "l.shl")
+               (pairp dds) (null (cdr dds))
+               (equal (xa-air-v-dst-name (car dds)) (xa-air-v-op-arg1 op))
+               (equal (str (xa-air-v-dst-type (car dds))) "i64")
+               (pairp a) (pairp (cdr a))
+               (eq (xa-air-v-op-tag (nth 1 a)) 'imm-i)
+               (numberp (xa-air-v-op-arg1 (nth 1 a)))
+               (>= (xa-air-v-op-arg1 (nth 1 a)) 3)
+               (< (xa-air-v-op-arg1 (nth 1 a)) 64)))))))
+
 ;; Verify all switch arm keys are fixnum-sized integers and find their [min, max] bounds.
 (def xa-be-x64-switch-jtbl-scan (arms scrut-val-p mn mx n)
   (if (null arms)
@@ -2012,6 +2038,27 @@
         (cons mi acc)
         (fxor fmask (xa-air-ra-minst-flags mi))))))
 
+;; Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
+;; layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
+(def xa-be-x64-noreturn-rt-p (nm)
+  (and (stringp nm)
+       (or (and (fx> (len nm) 7) (equal (sub nm 0 7) "rt_err_"))
+           (equal nm "rt_prim_oob") (equal nm "rt_prim_oob_val") (equal nm "rt_div_zero")
+           (equal nm "rt_fatal_str") (equal nm "rt_gc_oom") (equal nm "rt_sb_stack_err")
+           (equal nm "rt_b_error") (equal nm "rt_sandbox_fuel_err"))))
+
+;; True when an AIR block calls a never-returning runtime routine (so the RA lays it out and weighs it as cold).
+(def xa-be-x64-blk-noreturn-call-p (insts i n)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0))))
+      (if (and (or (equal op "call.rt") (equal op "call") (equal op "call.u"))
+               (xa-be-x64-noreturn-rt-p (xa-air-v-callee-name (xa-air-inst-args ins))))
+        t
+        (xa-be-x64-blk-noreturn-call-p insts (fx+ i 1) n)))))
+
 ;; Lower every AIR block and terminator into RA MIR blocks, marking frame-retaining
 ;; tailcalls (tailcall.clo, variadic tailcall.rt) as safepoint calls and wiring abnormal catch edges.
 (def xa-be-x64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids blk-acc sp-p catch-p)
@@ -2020,14 +2067,15 @@
     (let* ((blk (xa-air-v-blk-at blocks i))
            (bname (xa-air-blk-name blk))
            (battrs (xa-air-blk-attrs blk))
-           (cold-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "cold")))
+           (insts (xa-air-blk-insts blk))
+           (ni (xa-air-v-ninsts insts))
+           (cold-p (or (and (pairp battrs) (xa-air-v-has-attr-p battrs "cold"))
+                       (and (fx> i 0) (xa-be-x64-blk-noreturn-call-p insts 0 ni))))
            (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))
            (params0 (vec-ref bpvids i))
            (params (if (and (fx= i 0) (pairp clo-self-vids))
                      (xa-append-fast params0 clo-self-vids)
                      params0))
-           (insts (xa-air-blk-insts blk))
-           (ni (xa-air-v-ninsts insts))
            (mi-res (xa-be-x64-mir-insts-rev insts 0 ni vmap vrep-m target all-caller-clobs nil 0))
            (minsts-rev (car mi-res))
            (body-fmask (cdr mi-res))
@@ -4157,6 +4205,67 @@
         ((fx= ng 1) (if (car gpr-live) (xa-be-x64-store-gpr (car gpr-xl) 0 st1) st1))
         (t (xa-be-x64-emit-mv-gpr-recv-core gpr-ra gpr-xl gpr-live fr nil st1))))))
 
+;; True when no destination in `dsts` has a use (operand of any instruction, terminator or edge copy).
+(def xa-be-x64-dsts-unused-p (dsts use-cnt-m)
+  (cond
+    ((null dsts) t)
+    ((not (null (get use-cnt-m (xa-air-v-dst-name (car dsts))))) nil)
+    (t (xa-be-x64-dsts-unused-p (cdr dsts) use-cnt-m))))
+
+;; Destinations a call must receive: a multi-result call whose results after the first are never used receives only
+;; its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
+(def xa-be-x64-mv-live-dsts (dsts use-cnt-m)
+  (if (and (pairp dsts) (pairp (cdr dsts)) (xa-be-x64-dsts-unused-p (cdr dsts) use-cnt-m))
+    (list (car dsts))
+    dsts))
+
+;; After a call whose unused extra results were dropped, clear gs:[224] so no MV marker the callee published
+;; outlives the call site (the same final marker state as the full MV receive sequence).
+(def xa-be-x64-mv-post-clear (dsts rdsts st)
+  (if (fx> (xa-list-len dsts) (xa-list-len rdsts))
+    (xa-be-x64-emit (list 150 224 0) st)
+    st))
+
+;; Receive an `mv-exact` call's results (xa-air-l-exact-mv-loop): rax/rdx/rcx/r8 by one parallel copy, 4..7 from
+;; gs:[232..256], no marker/count check or nil fill; then clear the marker as after any MV receive.
+(def xa-be-x64-emit-recv-exact (dsts loc-map vmap fr st)
+  (let* ((sp (xa-be-x64-split-recv-dsts dsts loc-map vmap fr 0 nil nil nil nil))
+         (gpr-ra (nth 0 sp))
+         (gpr-xl (nth 1 sp))
+         (gpr-live (nth 2 sp))
+         (fp-pairs (nth 3 sp))
+         (fp-movs (if (null fp-pairs) nil (xa-air-ra-resolve-parcopy fp-pairs "r11")))
+         (st1 (if (and (pairp fp-movs) (eq (car fp-movs) 'err))
+                (error (cat "Recv FP parcopy error: " (nth 1 fp-movs)))
+                (xa-be-x64-emit-parcopy-movs fp-movs fr st)))
+         (pairs (xa-be-x64-mv-build-parcopy-123 gpr-ra gpr-live 0 nil))
+         (movs (if (null pairs) nil (xa-air-ra-resolve-parcopy pairs "r11"))))
+    (->>
+      (if (and (pairp movs) (eq (car movs) 'err))
+        (error (cat "MV exact recv parcopy error: " (nth 1 movs)))
+        (xa-be-x64-emit-parcopy-movs movs fr st1))
+      (xa-be-x64-emit-recv-exact-4plus (xa-be-x64-drop-first-n gpr-xl 4)
+        (xa-be-x64-drop-first-n gpr-live 4)
+        4)
+      (xa-be-x64-emit (list 150 224 0)))))
+
+;; Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations.
+(def xa-be-x64-emit-recv-exact-4plus (xlocs lives idx st)
+  (cond
+    ((or (null xlocs) (null lives)) st)
+    ((not (xa-be-x64-mv-off-ok-p idx))
+     (error (cat "x64 MV recv overflow: mv-roots max 4 qwords (TC 232..263), got idx " (str idx))))
+    ((not (car lives)) (xa-be-x64-emit-recv-exact-4plus (cdr xlocs) (cdr lives) (fx+ idx 1) st))
+    (t
+     (let* ((xloc (car xlocs))
+            (gs-off (fx+ 232 (fx* 8 (fx- idx 4))))
+            (st1 (if (eq (car xloc) 'gpr)
+                   (xa-be-x64-emit (list 70 (cdr xloc) gs-off) st)
+                   (->> st
+                     (xa-be-x64-emit (list 70 11 gs-off))
+                     (xa-be-x64-store-gpr xloc 11)))))
+       (xa-be-x64-emit-recv-exact-4plus (cdr xlocs) (cdr lives) (fx+ idx 1) st1)))))
+
 ;; Return true when all closure-call arguments are GPR/val (eligible for the inline direct-call fast path).
 (def xa-be-x64-args-all-gpr-p (args valtbl)
   (if (null args)
@@ -5999,22 +6108,29 @@
          (d0-xloc (if has-d0 (xa-be-x64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr) nil)))
     (cond
       ((fx= c0 99) ;; 'c': call, call.u, call.clo, call.rt
-       (cond
-         ((or (equal opstr "call") (equal opstr "call.u"))
-          (let* ((cname (xa-air-v-callee-name args))
-                 (flbl (xa-be-x64-fn-lbl cname fn-lbl-map))
-                 (st0 (if (fx> (xa-list-len dsts) 1)
-                        (xa-be-x64-emit (list 150 224 0) st)
-                        st))
-                 (st1 (->> st0
-                        (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
-                        (xa-be-x64-emit (list 9 flbl)))))
-            (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1)))
-         ((equal opstr "call.rt")
-          (xa-be-x64-emit-call-rt dsts args loc-map vmap fr valtbl data-map st))
-         ((equal opstr "call.clo")
-          (xa-be-x64-emit-call-clo dsts args loc-map vmap fr valtbl data-map st))
-         (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
+       (let ((rdsts (xa-be-x64-mv-live-dsts dsts (at ctx 8))))
+         (cond
+           ((or (equal opstr "call") (equal opstr "call.u"))
+            (let* ((cname (xa-air-v-callee-name args))
+                   (flbl (xa-be-x64-fn-lbl cname fn-lbl-map))
+                   (exact-p (and (fx> (xa-list-len rdsts) 1)
+                                 (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "mv-exact")))))
+                   (st0 (if (and (fx> (xa-list-len rdsts) 1) (not exact-p))
+                          (xa-be-x64-emit (list 150 224 0) st)
+                          st))
+                   (st1 (->> st0
+                          (xa-be-x64-emit-fixed-args-setup (cdr args) nil valtbl loc-map vmap fr data-map)
+                          (xa-be-x64-emit (list 9 flbl)))))
+              (if exact-p
+                (xa-be-x64-emit-recv-exact rdsts loc-map vmap fr st1)
+                (xa-be-x64-mv-post-clear dsts rdsts (xa-be-x64-emit-recv-results rdsts loc-map vmap fr st1)))))
+           ((equal opstr "call.rt")
+            (xa-be-x64-mv-post-clear dsts rdsts
+              (xa-be-x64-emit-call-rt rdsts args loc-map vmap fr valtbl data-map st)))
+           ((equal opstr "call.clo")
+            (xa-be-x64-mv-post-clear dsts rdsts
+              (xa-be-x64-emit-call-clo rdsts args loc-map vmap fr valtbl data-map st)))
+           (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))))
       ((fx= c0 104) ;; 'h': h.const, h.refine, h.clo.new, h.mv.call, h.arena.*, h.catch.*
        (cond
          ((equal opstr "h.const")
@@ -6153,7 +6269,8 @@
            (xa-be-x64-emit (list 15 r-d lbl))
            (xa-be-x64-store-gpr d0-xloc r-d))))
       ((equal opstr "l.fix.word")
-       (if (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "tag0")
+       (if (or (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "tag0")
+               (xa-be-x64-op-shl3-p (car args) air-fn))
          (xa-be-x64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st)
          (let ((r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11)))
            (->> st

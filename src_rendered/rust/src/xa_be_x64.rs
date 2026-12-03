@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 456 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 464 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -623,6 +623,26 @@ pub fn xa_be_x64_attr_flag_p(attrs: Val, key: Val) -> Val {
         xa_air_v_has_attr_p(attrs, key)
     } else {
         (!tail(h).is_none())
+    }
+}
+
+/// True when operand `op` is a vreg defined by `l.shl x k` with a constant 3 <= k < 64: its low three bits are
+/// already zero, so an `l.fix.word` tag mask on it is a no-op.
+pub fn xa_be_x64_op_shl3_p(op: Val, air_fn: Val) -> Val {
+    if (!(al_eq(xa_air_v_op_tag(op), sym("var")))) {
+        None
+    } else {
+        let ve = xa_air_v_val_entry(xa_air_v_op_arg1(op), xa_air_fn_valtbl(air_fn));
+        if (ve.is_none() || (!((nth(5, ve)).to_string() == "l.shl")) || (!(numberp(nth(3, ve)))) || (!(numberp(nth(4, ve)))) || (nth(3, ve) < 0) || (nth(4, ve) < 0) || (nth(3, ve) >= xa_air_v_nblks(xa_air_fn_blocks(air_fn)))) {
+            None
+        } else {
+            let blk = xa_air_v_blk_at(xa_air_fn_blocks(air_fn), nth(3, ve));
+            let insts = xa_air_blk_insts(blk);
+            let dins = (if (nth(4, ve) < xa_air_v_ninsts(insts)) { xa_air_v_inst_at(insts, nth(4, ve)) } else { None });
+            let dds = (if dins.is_none() { None } else { xa_air_inst_dsts(dins) });
+            let a = (if dins.is_none() { None } else { xa_air_inst_args(dins) });
+            ((!dins.is_none()) && ((xa_air_inst_op(dins).to_string() == "l.shl") && (pairp(dds) && (tail(dds).is_none() && ((xa_air_v_dst_name(head(dds)) == xa_air_v_op_arg1(op)) && ((xa_air_v_dst_type(head(dds)).to_string() == "i64") && (pairp(a) && (pairp(tail(a)) && (al_eq(xa_air_v_op_tag(nth(1, a)), sym("imm-i")) && (numberp(xa_air_v_op_arg1(nth(1, a))) && ((xa_air_v_op_arg1(nth(1, a)) >= 3) && (xa_air_v_op_arg1(nth(1, a)) < 64))))))))))))
+        }
     }
 }
 
@@ -2297,6 +2317,28 @@ pub fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Va
     }
 }
 
+/// Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
+/// layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
+pub fn xa_be_x64_noreturn_rt_p(nm: Val) -> Val {
+    (stringp(nm) && (((nm.len() > 7) && ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_err_")) || ((nm == "rt_prim_oob") || ((nm == "rt_prim_oob_val") || ((nm == "rt_div_zero") || ((nm == "rt_fatal_str") || ((nm == "rt_gc_oom") || ((nm == "rt_sb_stack_err") || ((nm == "rt_b_error") || (nm == "rt_sandbox_fuel_err"))))))))))
+}
+
+/// True when an AIR block calls a never-returning runtime routine (so the RA lays it out and weighs it as cold).
+pub fn xa_be_x64_blk_noreturn_call_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        if (((op == "call.rt") || (op == "call") || (op == "call.u")) && al_truthy(xa_be_x64_noreturn_rt_p(xa_air_v_callee_name(xa_air_inst_args(ins))))) {
+            true
+        } else {
+            xa_be_x64_blk_noreturn_call_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
 /// Lower every AIR block and terminator into RA MIR blocks, marking frame-retaining
 /// tailcalls (tailcall.clo, variadic tailcall.rt) as safepoint calls and wiring abnormal catch edges.
 pub fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids: Val, vmap: Val, vrep_m: Val, abn_edges_m: Val, target: Val, all_caller_clobs: Val, clo_self_vids: Val, blk_acc: Val, sp_p: Val, catch_p: Val) -> Val {
@@ -2306,12 +2348,12 @@ pub fn xa_be_x64_mir_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvids:
         let blk = xa_air_v_blk_at(blocks, i);
         let bname = xa_air_blk_name(blk);
         let battrs = xa_air_blk_attrs(blk);
-        let cold_p = (if pairp(battrs) { xa_air_v_has_attr_p(battrs, "cold") } else { None });
+        let insts = xa_air_blk_insts(blk);
+        let ni = xa_air_v_ninsts(insts);
+        let cold_p = al_or((if pairp(battrs) { xa_air_v_has_attr_p(battrs, "cold") } else { None }), || (if (i > 0) { xa_be_x64_blk_noreturn_call_p(insts, 0, ni) } else { None }));
         let handler_p = (if pairp(battrs) { xa_air_v_has_attr_p(battrs, "handler") } else { None });
         let params0 = al_vec_ref(bpvids, i);
         let params = (if ((i == 0) && pairp(clo_self_vids)) { xa_append_fast(params0, clo_self_vids) } else { params0 });
-        let insts = xa_air_blk_insts(blk);
-        let ni = xa_air_v_ninsts(insts);
         let mi_res = xa_be_x64_mir_insts_rev(insts, 0, ni, vmap, vrep_m, target, all_caller_clobs, None, 0);
         let minsts_rev = head(mi_res);
         let body_fmask = tail(mi_res);
@@ -4631,6 +4673,74 @@ pub fn xa_be_x64_emit_recv_results(dsts: Val, loc_map: Val, vmap: Val, fr: Val, 
     }
 }
 
+/// True when no destination in `dsts` has a use (operand of any instruction, terminator or edge copy).
+pub fn xa_be_x64_dsts_unused_p(dsts: Val, use_cnt_m: Val) -> Val {
+    if dsts.is_none() {
+        true
+    } else if (!use_cnt_m.get(xa_air_v_dst_name(head(dsts))).is_none()) {
+        None
+    } else {
+        xa_be_x64_dsts_unused_p(tail(dsts), use_cnt_m)
+    }
+}
+
+/// Destinations a call must receive: a multi-result call whose results after the first are never used receives only
+/// its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
+pub fn xa_be_x64_mv_live_dsts(dsts: Val, use_cnt_m: Val) -> Val {
+    if (pairp(dsts) && pairp(tail(dsts)) && al_truthy(xa_be_x64_dsts_unused_p(tail(dsts), use_cnt_m))) {
+        vec![head(dsts)]
+    } else {
+        dsts
+    }
+}
+
+/// After a call whose unused extra results were dropped, clear gs:[224] so no MV marker the callee published
+/// outlives the call site (the same final marker state as the full MV receive sequence).
+pub fn xa_be_x64_mv_post_clear(dsts: Val, rdsts: Val, st: Val) -> Val {
+    if (xa_list_len(dsts) > xa_list_len(rdsts)) {
+        xa_be_x64_emit(vec![150, 224, 0], st)
+    } else {
+        st
+    }
+}
+
+/// Receive an `mv-exact` call's results (xa-air-l-exact-mv-loop): rax/rdx/rcx/r8 by one parallel copy, 4..7 from
+/// gs:[232..256], no marker/count check or nil fill; then clear the marker as after any MV receive.
+pub fn xa_be_x64_emit_recv_exact(dsts: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let sp = xa_be_x64_split_recv_dsts(dsts, loc_map, vmap, fr, 0, None, None, None, None);
+    let gpr_ra = nth(0, sp);
+    let gpr_xl = nth(1, sp);
+    let gpr_live = nth(2, sp);
+    let fp_pairs = nth(3, sp);
+    let fp_movs = (if fp_pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(fp_pairs, "r11") });
+    let st1 = (if (pairp(fp_movs) && al_eq(head(fp_movs), sym("err"))) { panic!("{}", concat("Recv FP parcopy error: ", nth(1, fp_movs))) } else { xa_be_x64_emit_parcopy_movs(fp_movs, fr, st) });
+    let pairs = xa_be_x64_mv_build_parcopy_123(gpr_ra, gpr_live, 0, None);
+    let movs = (if pairs.is_none() { None } else { xa_air_ra_resolve_parcopy(pairs, "r11") });
+    let __th_1 = (if (pairp(movs) && al_eq(head(movs), sym("err"))) { panic!("{}", concat("MV exact recv parcopy error: ", nth(1, movs))) } else { xa_be_x64_emit_parcopy_movs(movs, fr, st1) });
+    let __th_2 = xa_be_x64_emit_recv_exact_4plus(xa_be_x64_drop_first_n(gpr_xl, 4), xa_be_x64_drop_first_n(gpr_live, 4), 4, __th_1);
+    xa_be_x64_emit(vec![150, 224, 0], __th_2)
+}
+
+/// Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations.
+pub fn xa_be_x64_emit_recv_exact_4plus(xlocs: Val, lives: Val, idx: Val, st: Val) -> Val {
+    if (xlocs.is_none() || lives.is_none()) {
+        st
+    } else if (!al_truthy(xa_be_x64_mv_off_ok_p(idx))) {
+        panic!("{}", concat("x64 MV recv overflow: mv-roots max 4 qwords (TC 232..263), got idx ", idx.to_string()));
+    } else if (!al_truthy(head(lives))) {
+        xa_be_x64_emit_recv_exact_4plus(tail(xlocs), tail(lives), al_wrap((idx + 1)), st)
+    } else {
+        let xloc = head(xlocs);
+        let gs_off = al_wrap((232 + al_wrap((8 * al_wrap((idx - 4))))));
+        let st1 = (if al_eq(head(xloc), sym("gpr")) { xa_be_x64_emit(vec![70, tail(xloc), gs_off], st) } else { {
+    let __th_1 = st;
+    let __th_2 = xa_be_x64_emit(vec![70, 11, gs_off], __th_1);
+    xa_be_x64_store_gpr(xloc, 11, __th_2)
+} });
+        xa_be_x64_emit_recv_exact_4plus(tail(xlocs), tail(lives), al_wrap((idx + 1)), st1)
+    }
+}
+
 /// Return true when all closure-call arguments are GPR/val (eligible for the inline direct-call fast path).
 pub fn xa_be_x64_args_all_gpr_p(args: Val, valtbl: Val) -> Val {
     if args.is_none() {
@@ -6847,20 +6957,26 @@ pub fn xa_be_x64_lower_inst(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val)
     let d0_ty = (if al_truthy(has_d0) { xa_air_v_dst_type(d0) } else { "val" });
     let d0_xloc = (if al_truthy(has_d0) { xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), loc_map, vmap, fr) } else { None });
     if (c0 == 99) {
+        let rdsts = xa_be_x64_mv_live_dsts(dsts, al_at(ctx, 8));
         if ((opstr == "call") || (opstr == "call.u")) {
             let cname = xa_air_v_callee_name(args);
             let flbl = xa_be_x64_fn_lbl(cname, fn_lbl_map);
-            let st0 = (if (xa_list_len(dsts) > 1) { xa_be_x64_emit(vec![150, 224, 0], st) } else { st });
+            let exact_p = ((xa_list_len(rdsts) > 1) && (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "mv-exact")).is_none()));
+            let st0 = (if ((xa_list_len(rdsts) > 1) && (!al_truthy(exact_p))) { xa_be_x64_emit(vec![150, 224, 0], st) } else { st });
             let st1 = {
     let __th_1 = st0;
     let __th_2 = xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1);
     xa_be_x64_emit(vec![9, flbl], __th_2)
 };
-            xa_be_x64_emit_recv_results(dsts, loc_map, vmap, fr, st1)
+            if al_truthy(exact_p) {
+                xa_be_x64_emit_recv_exact(rdsts, loc_map, vmap, fr, st1)
+            } else {
+                xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_recv_results(rdsts, loc_map, vmap, fr, st1))
+            }
         } else if (opstr == "call.rt") {
-            xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_call_rt(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st))
         } else if (opstr == "call.clo") {
-            xa_be_x64_emit_call_clo(dsts, args, loc_map, vmap, fr, valtbl, data_map, st)
+            xa_be_x64_mv_post_clear(dsts, rdsts, xa_be_x64_emit_call_clo(rdsts, args, loc_map, vmap, fr, valtbl, data_map, st))
         } else {
             panic!("{}", concat("Unsupported AIR-L instruction in xa_be_x64: ", opstr));
         }
@@ -7007,7 +7123,7 @@ pub fn xa_be_x64_lower_inst(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val)
         let __th_2 = xa_be_x64_emit(vec![15, r_d, lbl], __th_1);
         xa_be_x64_store_gpr(d0_xloc, r_d, __th_2)
     } else if (opstr == "l.fix.word") {
-        if al_truthy(xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")) {
+        if (al_truthy(xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")) || al_truthy(xa_be_x64_op_shl3_p(head(args), air_fn))) {
             xa_be_x64_move_op_to_xloc(d0_xloc, head(args), loc_map, vmap, fr, None, data_map, st)
         } else {
             let r_d = (if (xa_be_x64_op_gpr_id(d0_xloc) >= 0) { xa_be_x64_op_gpr_id(d0_xloc) } else { 11 });

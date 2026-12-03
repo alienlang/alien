@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 456 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 464 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -721,6 +721,28 @@ export function xaBeX64AttrFlagP(attrs: unknown, key: unknown): unknown {
     return xaAirVHasAttrP(attrs, key);
   } else {
     return al_bool((!(tail(h) === null)));
+  }
+}
+
+/**
+ * True when operand `op` is a vreg defined by `l.shl x k` with a constant 3 <= k < 64: its low three bits are
+ * already zero, so an `l.fix.word` tag mask on it is a no-op.
+ */
+export function xaBeX64OpShl3P(op: unknown, airFn: unknown): unknown {
+  if ((!(al_eq(xaAirVOpTag(op), sym("var"))))) {
+    return null;
+  } else {
+    const ve = xaAirVValEntry(xaAirVOpArg1(op), xaAirFnValtbl(airFn));
+    if (((ve === null) || (!(al_equal(String(nth(5n, ve)), "l.shl"))) || (!(numberp(nth(3n, ve)))) || (!(numberp(nth(4n, ve)))) || (nth(3n, ve) < 0n) || (nth(4n, ve) < 0n) || (nth(3n, ve) >= xaAirVNblks(xaAirFnBlocks(airFn))))) {
+      return null;
+    } else {
+      const blk = xaAirVBlkAt(xaAirFnBlocks(airFn), nth(3n, ve));
+      const insts = xaAirBlkInsts(blk);
+      const dins = ((nth(4n, ve) < xaAirVNinsts(insts)) ? xaAirVInstAt(insts, nth(4n, ve)) : null);
+      const dds = ((dins === null) ? null : xaAirInstDsts(dins));
+      const a = ((dins === null) ? null : xaAirInstArgs(dins));
+      return (al_bool((!(dins === null))) && (al_equal(String(xaAirInstOp(dins)), "l.shl") && (pairp(dds) && (al_bool((tail(dds) === null)) && (al_equal(xaAirVDstName(head(dds)), xaAirVOpArg1(op)) && (al_equal(String(xaAirVDstType(head(dds))), "i64") && (pairp(a) && (pairp(tail(a)) && (al_eq(xaAirVOpTag(nth(1n, a)), sym("imm-i")) && (numberp(xaAirVOpArg1(nth(1n, a))) && (al_bool((xaAirVOpArg1(nth(1n, a)) >= 3n)) && al_bool((xaAirVOpArg1(nth(1n, a)) < 64n)))))))))))));
+    }
   }
 }
 
@@ -2453,6 +2475,30 @@ export function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap:
 }
 
 /**
+ * Runtime error routines (rt_err_* and fatal/OOB diagnostics) that mark a calling block as an error path; only a
+ * layout/spill-weight hint, so a wrong or missing name costs speed, never correctness.
+ */
+export function xaBeX64NoreturnRtP(nm: unknown): unknown {
+  return (stringp(nm) && ((al_bool((al_len(nm) > 7n)) && al_equal(al_sub(nm, 0n, 7n), "rt_err_")) || (al_equal(nm, "rt_prim_oob") || (al_equal(nm, "rt_prim_oob_val") || (al_equal(nm, "rt_div_zero") || (al_equal(nm, "rt_fatal_str") || (al_equal(nm, "rt_gc_oom") || (al_equal(nm, "rt_sb_stack_err") || (al_equal(nm, "rt_b_error") || al_equal(nm, "rt_sandbox_fuel_err"))))))))));
+}
+
+/** True when an AIR block calls a never-returning runtime routine (so the RA lays it out and weighs it as cold). */
+export function xaBeX64BlkNoreturnCallP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : String(op0));
+    if (((al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) && al_truthy(xaBeX64NoreturnRtP(xaAirVCalleeName(xaAirInstArgs(ins)))))) {
+      return true;
+    } else {
+      return xaBeX64BlkNoreturnCallP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/**
  * Lower every AIR block and terminator into RA MIR blocks, marking frame-retaining
  * tailcalls (tailcall.clo, variadic tailcall.rt) as safepoint calls and wiring abnormal catch edges.
  */
@@ -2463,12 +2509,12 @@ export function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bm
     const blk = xaAirVBlkAt(blocks, i);
     const bname = xaAirBlkName(blk);
     const battrs = xaAirBlkAttrs(blk);
-    const coldP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "cold") : null);
+    const insts = xaAirBlkInsts(blk);
+    const ni = xaAirVNinsts(insts);
+    const coldP = al_or((pairp(battrs) ? xaAirVHasAttrP(battrs, "cold") : null), () => ((i > 0n) ? xaBeX64BlkNoreturnCallP(insts, 0n, ni) : null));
     const handlerP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "handler") : null);
     const params0 = al_vec_ref(bpvids, i);
     const params = (((i === 0n) && pairp(cloSelfVids)) ? xaAppendFast(params0, cloSelfVids) : params0);
-    const insts = xaAirBlkInsts(blk);
-    const ni = xaAirVNinsts(insts);
     const miRes = xaBeX64MirInstsRev(insts, 0n, ni, vmap, vrepM, target, allCallerClobs, null, 0n);
     const minstsRev = head(miRes);
     const bodyFmask = tail(miRes);
@@ -4827,6 +4873,80 @@ export function xaBeX64EmitRecvResults(dsts: unknown, locMap: unknown, vmap: unk
   }
 }
 
+/** True when no destination in `dsts` has a use (operand of any instruction, terminator or edge copy). */
+export function xaBeX64DstsUnusedP(dsts: unknown, useCntM: unknown): unknown {
+  if ((dsts === null)) {
+    return true;
+  } else if ((!(useCntM.get(xaAirVDstName(head(dsts))) === null))) {
+    return null;
+  } else {
+    return xaBeX64DstsUnusedP(tail(dsts), useCntM);
+  }
+}
+
+/**
+ * Destinations a call must receive: a multi-result call whose results after the first are never used receives only
+ * its first result (no MV-marker pre-clear, check or nil fill); `xa-be-x64-mv-post-clear` then clears the marker.
+ */
+export function xaBeX64MvLiveDsts(dsts: unknown, useCntM: unknown): unknown {
+  if ((pairp(dsts) && pairp(tail(dsts)) && al_truthy(xaBeX64DstsUnusedP(tail(dsts), useCntM)))) {
+    return [head(dsts)];
+  } else {
+    return dsts;
+  }
+}
+
+/**
+ * After a call whose unused extra results were dropped, clear gs:[224] so no MV marker the callee published
+ * outlives the call site (the same final marker state as the full MV receive sequence).
+ */
+export function xaBeX64MvPostClear(dsts: unknown, rdsts: unknown, st: unknown): unknown {
+  if ((xaListLen(dsts) > xaListLen(rdsts))) {
+    return xaBeX64Emit([150n, 224n, 0n], st);
+  } else {
+    return st;
+  }
+}
+
+/**
+ * Receive an `mv-exact` call's results (xa-air-l-exact-mv-loop): rax/rdx/rcx/r8 by one parallel copy, 4..7 from
+ * gs:[232..256], no marker/count check or nil fill; then clear the marker as after any MV receive.
+ */
+export function xaBeX64EmitRecvExact(dsts: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
+  const sp = xaBeX64SplitRecvDsts(dsts, locMap, vmap, fr, 0n, null, null, null, null);
+  const gprRa = nth(0n, sp);
+  const gprXl = nth(1n, sp);
+  const gprLive = nth(2n, sp);
+  const fpPairs = nth(3n, sp);
+  const fpMovs = ((fpPairs === null) ? null : xaAirRaResolveParcopy(fpPairs, "r11"));
+  const st1 = ((pairp(fpMovs) && al_eq(head(fpMovs), sym("err"))) ? (() => { throw new Error(("Recv FP parcopy error: " + nth(1n, fpMovs))); })() : xaBeX64EmitParcopyMovs(fpMovs, fr, st));
+  const pairs = xaBeX64MvBuildParcopy123(gprRa, gprLive, 0n, null);
+  const movs = ((pairs === null) ? null : xaAirRaResolveParcopy(pairs, "r11"));
+  const __th_1 = ((pairp(movs) && al_eq(head(movs), sym("err"))) ? (() => { throw new Error(("MV exact recv parcopy error: " + nth(1n, movs))); })() : xaBeX64EmitParcopyMovs(movs, fr, st1));
+  const __th_2 = xaBeX64EmitRecvExact4plus(xaBeX64DropFirstN(gprXl, 4n), xaBeX64DropFirstN(gprLive, 4n), 4n, __th_1);
+  return xaBeX64Emit([150n, 224n, 0n], __th_2);
+}
+
+/** Load exact-MV results 4..7 from the thread-context mv-roots area gs:[232..256] into their live destinations. */
+export function xaBeX64EmitRecvExact4plus(xlocs: unknown, lives: unknown, idx: unknown, st: unknown): unknown {
+  if (((xlocs === null) || (lives === null))) {
+    return st;
+  } else if ((!al_truthy(xaBeX64MvOffOkP(idx)))) {
+    throw new Error(("x64 MV recv overflow: mv-roots max 4 qwords (TC 232..263), got idx " + String(idx)));
+  } else if ((!al_truthy(head(lives)))) {
+    return xaBeX64EmitRecvExact4plus(tail(xlocs), tail(lives), al_wrap((idx + 1n)), st);
+  } else {
+    const xloc = head(xlocs);
+    const gsOff = al_wrap((232n + al_wrap((8n * al_wrap((idx - 4n))))));
+    const st1 = (al_eq(head(xloc), sym("gpr")) ? xaBeX64Emit([70n, tail(xloc), gsOff], st) : (() => {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([70n, 11n, gsOff], __th_1);
+  return xaBeX64StoreGpr(xloc, 11n, __th_2);
+})());
+    return xaBeX64EmitRecvExact4plus(tail(xlocs), tail(lives), al_wrap((idx + 1n)), st1);
+  }
+}
+
 /** Return true when all closure-call arguments are GPR/val (eligible for the inline direct-call fast path). */
 export function xaBeX64ArgsAllGprP(args: unknown, valtbl: unknown): unknown {
   if ((args === null)) {
@@ -7081,20 +7201,26 @@ export function xaBeX64LowerInst(ins: unknown, ipos: unknown, airFn: unknown, ct
   const d0Ty = (al_truthy(hasD0) ? xaAirVDstType(d0) : "val");
   const d0Xloc = (al_truthy(hasD0) ? xaBeX64VregLoc(xaAirVDstName(d0), locMap, vmap, fr) : null);
   if ((c0 === 99n)) {
+    const rdsts = xaBeX64MvLiveDsts(dsts, al_at(ctx, 8n));
     if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
       const cname = xaAirVCalleeName(args);
       const flbl = xaBeX64FnLbl(cname, fnLblMap);
-      const st0 = ((xaListLen(dsts) > 1n) ? xaBeX64Emit([150n, 224n, 0n], st) : st);
+      const exactP = (al_bool((xaListLen(rdsts) > 1n)) && al_bool((!(xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact") === null))));
+      const st0 = (((xaListLen(rdsts) > 1n) && (!al_truthy(exactP))) ? xaBeX64Emit([150n, 224n, 0n], st) : st);
       const st1 = (() => {
   const __th_1 = st0;
   const __th_2 = xaBeX64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
   return xaBeX64Emit([9n, flbl], __th_2);
 })();
-      return xaBeX64EmitRecvResults(dsts, locMap, vmap, fr, st1);
+      if (al_truthy(exactP)) {
+        return xaBeX64EmitRecvExact(rdsts, locMap, vmap, fr, st1);
+      } else {
+        return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitRecvResults(rdsts, locMap, vmap, fr, st1));
+      }
     } else if (al_equal(opstr, "call.rt")) {
-      return xaBeX64EmitCallRt(dsts, args, locMap, vmap, fr, valtbl, dataMap, st);
+      return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitCallRt(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st));
     } else if (al_equal(opstr, "call.clo")) {
-      return xaBeX64EmitCallClo(dsts, args, locMap, vmap, fr, valtbl, dataMap, st);
+      return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitCallClo(rdsts, args, locMap, vmap, fr, valtbl, dataMap, st));
     } else {
       throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));
     }
@@ -7241,7 +7367,7 @@ export function xaBeX64LowerInst(ins: unknown, ipos: unknown, airFn: unknown, ct
     const __th_2 = xaBeX64Emit([15n, rD, lbl], __th_1);
     return xaBeX64StoreGpr(d0Xloc, rD, __th_2);
   } else if (al_equal(opstr, "l.fix.word")) {
-    if (al_truthy(xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0"))) {
+    if ((al_truthy(xaBeX64AttrFlagP(xaAirInstAttrs(ins), "tag0")) || al_truthy(xaBeX64OpShl3P(head(args), airFn)))) {
       return xaBeX64MoveOpToXloc(d0Xloc, head(args), locMap, vmap, fr, null, dataMap, st);
     } else {
       const rD = ((xaBeX64OpGprId(d0Xloc) >= 0n) ? xaBeX64OpGprId(d0Xloc) : 11n);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 364 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 365 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5360,6 +5360,8 @@ pub fn xaire_host_load_shortcut(op: String, mty: Val, base: Val, off: Val, dgen:
             } else {
                 (None, None)
             }
+        } else if (stringp(dv) && (mty == "i64") && (off >= 14) && ((off - 14) < dv.len())) {
+            (true, xaire_mk_i64(xaire_str_word(dv, (off - 14), 0, 1, 0)))
         } else if (mapp(dv) && (off == 3)) {
             (true, xaire_mk_i64(dv.len()))
         } else if (mapp(dv) && (off == 11)) {
@@ -9497,7 +9499,19 @@ pub fn xaire_run_all_self_tests() -> XaaeAnyList {
     let acc_71 = xaire_st_check("46.data_raw_bytes", m46, "xa_main", None, 1000, None, sym("done"), "40", acc_70);
     let m47 = "(air-module m47\n                 (attrs privileged)\n                 (func xa_main () -> (i64 i64 i64 i64 b1)\n                   (attrs (effects read write sync) (caps))\n                   (block entry ()\n                     (= (buf ptr) (l.alloca (i 24)))\n                     (= (z0 i64) (l.load i64 buf (i 0)))\n                     (= (z1 i64) (l.load i64 buf (i 16)))\n                     (l.store i64 buf (i 0) (i 12345))\n                     (l.store i64 buf (i 8) (i 67890))\n                     (= (v0 i64) (l.load i64 buf (i 0)))\n                     (= (v1 i64) (l.load i64 buf (i 8)))\n                     (= (addr i64) (l.ptr.to.i64 buf))\n                     (= (rem i64) (l.urem addr (i 16)))\n                     (= (aligned b1) (l.eq rem (i 0)))\n                     (l.icache.flush addr (i 32))\n                     (ret z0 z1 v0 v1 aligned))))";
     let acc_72 = xaire_st_check("47.m4b_alloca_icache", m47, "xa_main", None, 1000, None, sym("done"), "(values 0 0 12345 67890 t)", acc_71);
-    reverse(acc_72)
+    let m48 = "(air-module m48\n                 (data s1 string \"abcdefghij\")\n                 (func xa_main () -> (i64 i64 b1)\n                   (block entry ()\n                     (= x (h.const (data s1)))\n                     (= (w0 i64) (l.load i64 x (i 14)))\n                     (= (w1 i64) (l.load i64 x (i 22)))\n                     (= (m1 i64) (l.and w1 (i 65535)))\n                     (= (e b1) (l.eq m1 (i 27241)))\n                     (ret w0 w1 e))))";
+    let acc_73 = xaire_st_check("48.str_word_load", m48, "xa_main", None, 1000, None, sym("done"), "(values 7523094288207667809 27241 t)", acc_72);
+    reverse(acc_73)
+}
+
+/// Little-endian 8-byte word of a host string's data from byte `idx` (bytes past the end read as the NUL terminator and
+/// zero padding of the 8-byte-rounded data area), modelling an i64 `l.load` at `14 + idx` on a string.
+pub fn xaire_str_word(s: String, idx: i64, k: i64, mul: Val, acc: Val) -> Val {
+    if (k >= 8) {
+        acc
+    } else {
+        xaire_str_word(s, idx, al_wrap((k + 1)), (mul * 256), (if ((idx + k) < s.len()) { (acc + (al_at(s, (idx + k)) * mul)) } else { acc }))
+    }
 }
 
 /// Prints failing self-test diagnostics to stderr, prints the pass/total summary, and returns exit code 0 or 1.
