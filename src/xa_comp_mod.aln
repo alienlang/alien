@@ -1557,13 +1557,53 @@
          (seed (xa-air-l-fnsigs-to-retmap-defs defs (map))))
     (xa-air-l-retcnt-fp-loop defs seed (fx+ (xa-list-len defs) 2))))
 
+;; Scan an argv list before `--` to detect whether `--no-typecheck` was supplied.
+(def xa-cli-no-typecheck-loop (argv)
+  (if (null (pairp argv))
+    nil
+    (let ((a (car argv)))
+      (cond
+        ((equal a "--") nil)
+        ((equal a "--no-typecheck") t)
+        (t (xa-cli-no-typecheck-loop (cdr argv)))))))
+
+;; Check the live compiler process argv for `--no-typecheck` directly (safe inside sandbox compile mode 1).
+(def xa-cli-no-typecheck-direct-p () !io
+  (xa-cli-no-typecheck-loop (sys-argv)))
+
+;; Check the compiler process argv for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
+(def xa-cli-no-typecheck-p () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (eq (vec-ref r 0) 'ok)
+      (xa-cli-no-typecheck-loop (vec-ref r 1))
+      nil)))
+
+;; Return `cflags` with slot 6 (`no-tc`) set to `t` when `no-tc` is truthy, preserving slots 0..5.
+(def xa-cflags-with-no-tc (cflags no-tc)
+  (if (null no-tc)
+    cflags
+    (list (xa-nth-safe 0 cflags)
+          (xa-nth-safe 1 cflags)
+          (xa-nth-safe 2 cflags)
+          (xa-nth-safe 3 cflags)
+          (xa-nth-safe 4 cflags)
+          (xa-nth-safe 5 cflags)
+          t)))
+
+;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
+(def xa-cmod-no-typecheck-p (mod)
+  (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
+
 ;; Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 (def xa-trace-cache-retcounts (mod)
   (if (null (xa-cmod-trace-fn mod))
     mod
     (let ((cf (xa-cmod-cflags mod)))
-      (xa-cmod-set-cflags mod (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
-                               (xa-trace-retcounts mod) (xa-nth-safe 5 cf))))))
+      (xa-cmod-set-cflags mod
+        (xa-cflags-with-no-tc
+          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
+                (xa-trace-retcounts mod) (xa-nth-safe 5 cf))
+          (xa-nth-safe 6 cf))))))
 
 ;; Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
 (def xa-trace-retcnt (name params body mod)
@@ -2190,13 +2230,15 @@
       (xa-build-inline-tbl-loop names (xa-cmod-xcmfuns mod) nil))))
 
 ;; Compile user S-expression forms into `(code-ir . data-ir)` without tree-shaking.
-(def xa-build-user-ir (forms) !jit (xa-build-user-ir-shk forms nil))
+(def xa-build-user-ir (forms) (!jit !io !try) (xa-build-user-ir-shk forms nil))
 
 ;; Full non-streaming frontend+codegen pipeline compiling user forms (with optional tree-shaking) into `(code-ir . data-ir)`.
-(def xa-build-user-ir-shk (forms shk) !jit
+(def xa-build-user-ir-shk (forms shk) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (pforms (xa-prep-forms uforms))
-         (mod0 (xa-cmod-new))
+         (no-tc (xa-cli-no-typecheck-p))
+         (mod0a (xa-cmod-new))
+         (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
          (mod1 (xa-scan-top-loop-pre pforms mod0))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)) shk))
          (mod1f (xa-infer-fixparams mod1s))
@@ -2212,7 +2254,7 @@
     (cons optuser udata)))
 
 ;; Combine user-compiled IR with the full runtime code and data IR into a standalone `(fullcode . fulldata)` pair.
-(def xa-build-module-ir (forms) !jit
+(def xa-build-module-ir (forms) (!jit !io !try)
   (let* ((uir (xa-build-user-ir forms))
          (rtcode (xa-rt-emit-all-code-onto nil))
          (fullcode (xa-rev-prepend rtcode (car uir)))
@@ -2657,8 +2699,9 @@
         (cons smod3 sst2)))))
 
 ;; Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
-(def xa-compile-stream-opts3 (forms pfx shk prof pure o2 cflags) !jit
-  (xa-compile-stream-opts3-core (xa-expand-user-macros forms) pfx shk prof pure o2 cflags))
+(def xa-compile-stream-opts3 (forms pfx shk prof pure o2 cflags) (!jit !io !try)
+  (let ((cf (xa-cflags-with-no-tc cflags (or (xa-nth-safe 6 cflags) (xa-cli-no-typecheck-p)))))
+    (xa-compile-stream-opts3-core (xa-expand-user-macros forms) pfx shk prof pure o2 cf)))
 
 ;; Compile pre-macro-expanded forms into a streaming ELF/JIT image with full option flags.
 (def xa-compile-stream-opts3-pre (forms pfx shk prof pure o2 cflags)
@@ -2668,7 +2711,7 @@
 (def xa-o2-precheck-types (mod)
   ;; Check declared types before rewriting can erase expressions. Inferred types
   ;; for code generation are computed separately on the rewritten module.
-  (if (xa-typ-table-empty-p (xa-cmod-typtbl mod))
+  (if (or (xa-cmod-no-typecheck-p mod) (xa-typ-table-empty-p (xa-cmod-typtbl mod)))
     nil
     (xa-infer-types-mod (xa-infer-fixparams mod))))
 
@@ -2707,68 +2750,68 @@
     (xa-stream-finish-elf sstf rtdata udata 180224)))
 
 ;; Compile forms into a streaming ELF image with optional shaking, profiling, purity, and `-O2` (no extra `cflags`).
-(def xa-compile-stream-opts2 (forms pfx shk prof pure o2) !jit
+(def xa-compile-stream-opts2 (forms pfx shk prof pure o2) (!jit !io !try)
   (xa-compile-stream-opts3 forms pfx shk prof pure o2 nil))
 
 ;; Compile forms into a streaming ELF image at `-O1` with shaking, profiling, and purity options.
-(def xa-compile-stream-opts (forms pfx shk prof pure) !jit
+(def xa-compile-stream-opts (forms pfx shk prof pure) (!jit !io !try)
   (xa-compile-stream-opts2 forms pfx shk prof pure nil))
 
 ;; Compile forms into a pure streaming ELF image at `-O1` using a pre-built runtime stream prefix.
-(def xa-compile-stream-core (forms pfx shk prof) !jit
+(def xa-compile-stream-core (forms pfx shk prof) (!jit !io !try)
   (xa-compile-stream-opts forms pfx shk prof t))
 
 ;; Compile forms at `-O1` without shaking or profiling against a pre-built runtime stream prefix.
-(def xa-stream-compile-pfx (forms pfx) !jit (xa-compile-stream-core forms pfx nil nil))
+(def xa-stream-compile-pfx (forms pfx) (!jit !io !try) (xa-compile-stream-core forms pfx nil nil))
 
 ;; Compile forms into GNU assembler (`.s`) text using the non-streaming full module IR builder.
-(def xa-compile-to-gas (forms) !jit
+(def xa-compile-to-gas (forms) (!jit !io !try)
   (let* ((ir (xa-build-module-ir forms))
          (code (car ir))
          (data (cdr ir)))
     (xa-emit-gas code data 180224)))
 
 ;; Compile forms into a hex-encoded ELF64 binary string via the non-streaming module IR path.
-(def xa-compile-to-elf-res (forms) !jit
+(def xa-compile-to-elf-res (forms) (!jit !io !try)
   (let* ((ir (xa-build-module-ir forms))
          (code (car ir))
          (data (cdr ir)))
     (xa-emit-elf-hex code data 180224)))
 
 ;; Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix.
-(def xa-compile-to-elf-packed (forms) !jit
+(def xa-compile-to-elf-packed (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-core forms pfx nil nil)))
 
 ;; Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
-(def xa-compile-to-elf-shaken (forms) !jit
+(def xa-compile-to-elf-shaken (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-core forms pfx t nil)))
 
 ;; Compile forms at `-O2` without tree-shaking into a packed ELF64 image.
-(def xa-compile-to-elf-o2 (forms) !jit
+(def xa-compile-to-elf-o2 (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-opts2 forms pfx nil nil nil t)))
 
 ;; Compile forms at `-O2` with tree-shaking enabled into a packed ELF64 image.
-(def xa-compile-to-elf-shaken-o2 (forms) !jit
+(def xa-compile-to-elf-shaken-o2 (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-opts2 forms pfx t nil nil t)))
 
 ;; Compile forms at `-O1` with `--profile` RDTSC instrumentation into a packed ELF64 image.
-(def xa-compile-to-elf-profiled (forms) !jit
+(def xa-compile-to-elf-profiled (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-core forms pfx nil t)))
 
 ;; Compile forms at `-O1` with both tree-shaking and `--profile` enabled into a packed ELF64 image.
-(def xa-compile-to-elf-shaken-profiled (forms) !jit
+(def xa-compile-to-elf-shaken-profiled (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-core forms pfx t t)))
 
 ;; Compile forms at `-O1` with runtime `requires`/`ensures` contract checks enabled.
-(def xa-compile-to-elf-contracts (forms) !jit
+(def xa-compile-to-elf-contracts (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-opts3 forms pfx nil nil nil nil (list t nil nil))))
 
 ;; Compile forms at `-O2` with runtime `requires`/`ensures` contract checks enabled.
-(def xa-compile-to-elf-contracts-o2 (forms) !jit
+(def xa-compile-to-elf-contracts-o2 (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-opts3 forms pfx nil nil nil t (list t nil nil))))
 
 ;; Full-featured ELF64 entrypoint accepting capability specs, shaking, profiling, purity, `-O2`, contracts, and `--trace`.
-(def xa-compile-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) !jit
+(def xa-compile-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
          (cflags
@@ -2779,38 +2822,40 @@
     (xa-compile-stream-opts3 forms pfx shk prof pure o2 cflags)))
 
 ;; ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, contracts, and `--trace` flags (profiling off).
-(def xa-compile-to-elf-full (forms caps-str shk pure o2 contracts trace-fn) !jit
+(def xa-compile-to-elf-full (forms caps-str shk pure o2 contracts trace-fn) (!jit !io !try)
   (xa-compile-to-elf-full-prof forms caps-str shk nil pure o2 contracts trace-fn))
 
 ;; ELF64 compilation entrypoint with capability, shaking, purity, `-O2`, and contracts flags (profiling and tracing off).
-(def xa-compile-to-elf-caps (forms caps-str shk pure o2 contracts) !jit
+(def xa-compile-to-elf-caps (forms caps-str shk pure o2 contracts) (!jit !io !try)
   (xa-compile-to-elf-full forms caps-str shk pure o2 contracts nil))
 
 ;; Compile forms at `-O1` and serialize the resulting ELF64 image to a lowercase hex string.
-(def xa-compile-to-elf-hex-str (forms) !jit
+(def xa-compile-to-elf-hex-str (forms) (!jit !io !try)
   (let ((packed (xa-compile-to-elf-packed forms)))
     (xa-chunks-to-hex-loop (cdr packed) nil)))
 
 ;; Compile forms via non-streaming user IR against a pre-relaxed runtime prefix into an ELF64 image.
-(def xa-compile-pfx (forms pfx) !jit
+(def xa-compile-pfx (forms pfx) (!jit !io !try)
   (let ((uir (xa-build-user-ir forms))) (xa-emit-elf-pfx pfx (car uir) (cdr uir) 180224)))
 
 ;; Dispatch AArch64 W^X JIT compilation to the AIR AArch64 backend.
-(def xa-compile-air-a64-to-jit (forms symalist jitvbase) !jit
+(def xa-compile-air-a64-to-jit (forms symalist jitvbase) (!jit !io !try)
   (xa-be-a64-compile-jit forms symalist jitvbase))
 
 ;; Dispatch sandboxed AArch64 W^X JIT compilation to the AIR AArch64 backend.
-(def xa-compile-air-a64-to-jit-sandbox (forms0 symalist jitvbase caps)
+(def xa-compile-air-a64-to-jit-sandbox (forms0 symalist jitvbase caps) !io
   (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps))
 
 ;; Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
-(def xa-jit-compile (forms symalist jitvbase) !jit
+(def xa-jit-compile (forms symalist jitvbase) (!jit !io !try)
   (let ((seedtbl (xa-build-sym-tbl-loop symalist nil)))
     (if (not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
       (xa-be-a64-compile-jit forms symalist jitvbase)
       (let* ((uforms (xa-expand-user-macros forms))
              (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
-             (mod0 (xa-cmod-new))
+             (no-tc (xa-cli-no-typecheck-p))
+             (mod0a (xa-cmod-new))
+             (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
              (mod1 (xa-scan-top-loop-pre mforms mod0))
              (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
              (mod1f (xa-infer-fixparams mod1s))
@@ -2906,7 +2951,7 @@
     (if (stringp r) (error r) t)))
 
 ;; Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
-(def xa-jit-compile-sandbox (forms0 symalist jitvbase caps)
+(def xa-jit-compile-sandbox (forms0 symalist jitvbase caps) !io
   (let ((seedtbl (xa-build-sym-tbl-loop symalist nil)))
     (if (not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
       (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps)
@@ -2925,8 +2970,9 @@
              (_nstd (xa-sb-check-no-std-redef expanded))
              (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
              (cspec (xa-sandbox-caps-spec caps))
+             (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
              (mod0a (xa-cmod-new))
-             (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil (list nil cspec t))))
+             (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
              (mod1 (xa-scan-top-loop pforms mod0))
              (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
              (mod1s (xa-shake-mod mod1u nil))
@@ -3804,11 +3850,13 @@
         objid init-s tb gb mb cb td-bin gd-bin md-bin cd-bin tr-bin cr-bin rs-bin ex-bin xc-bin ue-bin uc-bin ce-bin cc-bin))))
 
 ;; Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO6` binary.
-(def xa-compile-xao-core-fmt (forms0 objid extalist forcehooks ifitems xao6-p) !jit
+(def xa-compile-xao-core-fmt (forms0 objid extalist forcehooks ifitems xao6-p) (!jit !io !try)
   (let* ((mforms (xa-expand-program forms0))
          (_pchk (xa-check-pure-syntax mforms))
+         (no-tc (xa-cli-no-typecheck-p))
          (mod0a (xa-cmod-new))
-         (mod0 (xa-cmod-upd mod0a :objpfx objid))
+         (mod0b (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+         (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (ifm (xa-xif-pick-item-metas ifitems nil))
          (mod0m (xa-xif-apply-sigs ifitems (xa-scan-pre-metas ifm mod0e)))
@@ -3847,11 +3895,11 @@
       (xa-xao-format objid initlbl tres gres mres cres expnames mod5))))
 
 ;; Compile one x86-64 module into text-format `XAO1` object representation.
-(def xa-compile-xao-core (forms0 objid extalist forcehooks ifitems) !jit
+(def xa-compile-xao-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-core-fmt forms0 objid extalist forcehooks ifitems nil))
 
 ;; Compile one x86-64 module into compact binary `XAO6` object representation.
-(def xa-compile-xao6-core (forms0 objid extalist forcehooks ifitems) !jit
+(def xa-compile-xao6-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-core-fmt forms0 objid extalist forcehooks ifitems t))
 
 ;; Compile the standalone x86-64 runtime into a linkable `_runtime` `XAO1` text object.
@@ -3875,22 +3923,22 @@
     (xa-xao6-format "_runtime" nil t tres gres mres cres nil (xa-cmod-new) nil)))
 
 ;; Compile the embedded standard library into a linkable `std_` `XAO1` text object with stdlib hooks enabled.
-(def xa-compile-stdlib-xao () !jit
+(def xa-compile-stdlib-xao () (!jit !io !try)
   (xa-compile-xao-core (xa-std-embedded-forms) "std_" nil t nil))
 
 ;; Compile the embedded standard library into a linkable `std_` `XAO6` binary object with stdlib hooks enabled.
-(def xa-compile-stdlib-xao6 () !jit
+(def xa-compile-stdlib-xao6 () (!jit !io !try)
   (xa-compile-xao6-core (xa-std-embedded-forms) "std_" nil t nil))
 
 ;;; extforms: (externs-alist [interface-items]). interface-items are the sibling
 ;;; modules' struct/data metas and extern signatures (see xa-xao-iface).
-(def xa-compile-xao (forms objid extforms) !jit
+(def xa-compile-xao (forms objid extforms) (!jit !io !try)
   (if (null extforms)
     (xa-compile-xao-core forms objid nil nil nil)
     (xa-compile-xao-core forms objid (car extforms) nil (if (pairp (cdr extforms)) (car (cdr extforms)) nil))))
 
 ;; Public entrypoint compiling user forms and optional `(externs-alist [interface-items])` into an x86-64 `XAO6` binary object.
-(def xa-compile-xao6 (forms objid extforms) !jit
+(def xa-compile-xao6 (forms objid extforms) (!jit !io !try)
   (if (null extforms)
     (xa-compile-xao6-core forms objid nil nil nil)
     (xa-compile-xao6-core forms objid (car extforms) nil (if (pairp (cdr extforms)) (car (cdr extforms)) nil))))
@@ -4007,11 +4055,13 @@
       (list 'lbl "xfn___xa_f64_parse") (list 'b "xfn:xa-std-f64-parse"))))
 
 ;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO6`.
-(def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao6-p) !jit
+(def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao6-p) (!jit !io !try)
   (let* ((mforms (xa-expand-program forms0))
          (_pchk (xa-check-pure-syntax mforms))
+         (no-tc (xa-cli-no-typecheck-p))
          (mod0a (xa-cmod-new))
-         (mod0 (xa-cmod-upd mod0a :objpfx objid))
+         (mod0b (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+         (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (ifm (xa-xif-pick-item-metas ifitems nil))
          (mod0m (xa-xif-apply-sigs ifitems (xa-scan-pre-metas ifm mod0e)))
@@ -4077,11 +4127,11 @@
       (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5))))
 
 ;; Compile one AArch64 module into `XAO1` text format.
-(def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) !jit
+(def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems nil))
 
 ;; Compile one AArch64 module into `XAO6` binary format.
-(def xa-compile-xao6-a64-core (forms0 objid extalist forcehooks ifitems) !jit
+(def xa-compile-xao6-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems t))
 
 ;; Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO6`.
@@ -4127,21 +4177,21 @@
   (xa-compile-rt-xao-a64-fmt t))
 
 ;; Compile the embedded standard library for AArch64 into a `std_` `XAO1` object.
-(def xa-compile-stdlib-xao-a64 () !jit
+(def xa-compile-stdlib-xao-a64 () (!jit !io !try)
   (xa-compile-xao-a64-core (xa-std-embedded-forms) "std_" nil t nil))
 
 ;; Compile the embedded standard library for AArch64 into a `std_` `XAO6` object.
-(def xa-compile-stdlib-xao6-a64 () !jit
+(def xa-compile-stdlib-xao6-a64 () (!jit !io !try)
   (xa-compile-xao6-a64-core (xa-std-embedded-forms) "std_" nil t nil))
 
 ;; Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO1` object.
-(def xa-compile-xao-a64 (forms objid extforms) !jit
+(def xa-compile-xao-a64 (forms objid extforms) (!jit !io !try)
   (if (null extforms)
     (xa-compile-xao-a64-core forms objid nil nil nil)
     (xa-compile-xao-a64-core forms objid (car extforms) nil (if (pairp (cdr extforms)) (car (cdr extforms)) nil))))
 
 ;; Public entrypoint compiling user forms and optional extern/interface metadata into an AArch64 `XAO6` object.
-(def xa-compile-xao6-a64 (forms objid extforms) !jit
+(def xa-compile-xao6-a64 (forms objid extforms) (!jit !io !try)
   (if (null extforms)
     (xa-compile-xao6-a64-core forms objid nil nil nil)
     (xa-compile-xao6-a64-core forms objid (car extforms) nil (if (pairp (cdr extforms)) (car (cdr extforms)) nil))))
@@ -4528,10 +4578,10 @@
 (def xa-uxd-absolute-path-p (path)
   (and (stringp path) (> (len path) 0) (equal (char-code-at path 0) 47)))
 
-;; Validate a 13-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
+;; Validate a 13- or 14-element `compile-v2` daemon request, check compiler binary fingerprint, and read/parse its source or manifest.
 (def xa-uxd-read-compile-req (req fingerprint) !fs
   (let ((rlen (xa-list-len req)))
-    (if (or (not (equal rlen 13)) (not (equal (nth 11 req) fingerprint)))
+    (if (or (and (not (equal rlen 13)) (not (equal rlen 14))) (not (equal (nth 11 req) fingerprint)))
       (cons nil "bad compile request or compiler identity mismatch")
       (let* ((src-path (nth 1 req))
              (out-path (nth 2 req))
@@ -4556,12 +4606,14 @@
          (contracts (nth 7 req))
          (trace-fn (nth 8 req))
          (prof (nth 10 req))
+         (no-tc (not (null (xa-nth-safe 13 req))))
          (cspec (if (null caps) nil (xa-parse-caps-spec caps)))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
-         (cflags
+         (cflags0
            (if (or contracts (not (null cspec)) (not (null tfn)))
              (list contracts cspec nil tfn)
              nil))
+         (cflags (xa-cflags-with-no-tc cflags0 no-tc))
          (packed (xa-compile-stream-opts3-pre forms pfx shk prof pure o2 cflags))
          (_ (xa-write-elf-raw out-path packed)))
     (cat "OK " (cat (str (car packed)) "\n"))))
@@ -4584,30 +4636,32 @@
                   (let ((emsg (if (stringp (at res 1)) (at res 1) (format-sexp (at res 1)))))
                     (xa-uxd-reply-close cfd (cat "ERR " (cat (xa-uxd-one-line emsg) "\n")))))))))))))
 
-;; Parse and clamp a daemon `(eval ...)` request (checking capability safety, 64 MiB mem cap, and 10M step cap).
+;; Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional `no-tc`).
 (def xa-uxd-eval-parse (req)
-  (if (< (xa-list-len req) 7)
-    (cons nil "bad eval request")
-    (let* ((forms-raw (nth 1 req))
-           (fn-name (nth 2 req))
-           (args-raw (nth 3 req))
-           (caps (nth 4 req))
-           (mb-raw (nth 5 req))
-           (ms-raw (nth 6 req)))
-      (cond
-        ((null (stringp fn-name)) (cons nil "bad eval fn name"))
-        ((null (xa-uxd-eval-caps-ok-p caps))
-         (cons nil "eval daemon forbids requested capability"))
-        (t
-         (let* ((max-bytes (if (and (numberp mb-raw) (> mb-raw 0)) (if (> mb-raw 67108864) 67108864 mb-raw) 1048576))
-                (max-steps (if (and (numberp ms-raw) (> ms-raw 0)) (if (> ms-raw 10000000) 10000000 ms-raw) 1000000))
-                (forms (if (stringp forms-raw) (xa-std-parse-lisp forms-raw) forms-raw))
-                (args (if (stringp args-raw)
-                        (if (or (equal args-raw "") (equal args-raw "()"))
-                          nil
-                          (let ((ap (xa-std-parse-lisp args-raw))) (if (null ap) nil (car ap))))
-                        args-raw)))
-           (cons t (list forms fn-name args (if (null caps) "none" caps) max-bytes max-steps))))))))
+  (let ((rlen (xa-list-len req)))
+    (if (and (not (equal rlen 7)) (not (equal rlen 8)))
+      (cons nil "bad eval request")
+      (let* ((forms-raw (nth 1 req))
+             (fn-name (nth 2 req))
+             (args-raw (nth 3 req))
+             (caps (nth 4 req))
+             (mb-raw (nth 5 req))
+             (ms-raw (nth 6 req))
+             (no-tc (not (null (xa-nth-safe 7 req)))))
+        (cond
+          ((null (stringp fn-name)) (cons nil "bad eval fn name"))
+          ((null (xa-uxd-eval-caps-ok-p caps))
+           (cons nil "eval daemon forbids requested capability"))
+          (t
+           (let* ((max-bytes (if (and (numberp mb-raw) (> mb-raw 0)) (if (> mb-raw 67108864) 67108864 mb-raw) 1048576))
+                  (max-steps (if (and (numberp ms-raw) (> ms-raw 0)) (if (> ms-raw 10000000) 10000000 ms-raw) 1000000))
+                  (forms (if (stringp forms-raw) (xa-std-parse-lisp forms-raw) forms-raw))
+                  (args (if (stringp args-raw)
+                          (if (or (equal args-raw "") (equal args-raw "()"))
+                            nil
+                            (let ((ap (xa-std-parse-lisp args-raw))) (if (null ap) nil (car ap))))
+                          args-raw)))
+             (cons t (list forms fn-name args (if (null caps) "none" caps) max-bytes max-steps no-tc)))))))))
 
 ;; Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
 (def xa-uxd-run-eval (line) !jit
@@ -4630,12 +4684,22 @@
 (def xa-uxd-eval-worker () (!io !jit)
   (xa-uxd-run-eval (read-line)))
 
+;; Inspect a raw daemon `(eval ...)` wire line inside `xa-try` to check whether its optional 8th element requests `--no-typecheck`.
+(def xa-uxd-eval-no-tc-p (line) !try
+  (let ((pres (xa-try (lambda () (xa-std-parse-lisp line)))))
+    (if (not (eq (at pres 0) 'ok))
+      nil
+      (let ((parsed (at pres 1)))
+        (if (and (pairp (car parsed)) (null (cdr parsed)) (eq (car (car parsed)) 'eval))
+          (not (null (xa-nth-safe 7 (car parsed))))
+          nil)))))
+
 ;; Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
-(def xa-uxd-handle-eval (cfd line) (!exec !net)
-  (let* ((res (sys-exec
-                (list "/bin/sh" "-c"
-                  "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker")
-                (cat line "\n")))
+(def xa-uxd-handle-eval (cfd line) (!exec !net !try)
+  (let* ((cmd (if (xa-uxd-eval-no-tc-p line)
+                "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker"
+                "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker"))
+         (res (sys-exec (list "/bin/sh" "-c" cmd) (cat line "\n")))
          (out (cadr res)))
     (if (and (equal (car res) 0) (> (len out) 0) (<= (len out) 262144))
       (xa-uxd-reply-close cfd (cat (xa-uxd-one-line out) "\n"))
@@ -4890,11 +4954,13 @@
     (xa-cat3 hdr body ftr)))
 
 ;; Compile forms separating stdlib (`optstd`) and user (`optuser`) IR + `udata` for Lean 4 live-IR verification.
-(def xa-build-user-ir-for-lean (forms o2) !jit
+(def xa-build-user-ir-for-lean (forms o2) (!jit !io !try)
   (let* ((uforms (xa-expand-user-macros forms))
          (pforms (xa-prep-forms uforms))
+         (no-tc (xa-cli-no-typecheck-p))
+         (cflags (xa-cflags-with-no-tc nil no-tc))
          (mod0a (xa-cmod-new))
-         (xcmo2 (if o2 (list t nil nil nil) nil))
+         (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
          (mod0 (xa-cmod-upd mod0a :o2 xcmo2))
          (mod1 (xa-scan-top-loop-pre pforms mod0))
          (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)) nil))
@@ -4924,7 +4990,7 @@
     (list optstd optuser udata)))
 
 ;; Relax full runtime, stdlib, user code, and data sections to compute exact VAs and emit a Lean 4 verification file.
-(def xa-dump-ir-lean-core (forms o2) !jit
+(def xa-dump-ir-lean-core (forms o2) (!jit !io !try)
   (let* ((pfx (xa-rt-build-prefix))
          (rtrcode (car pfx))
          (rtend (nth 1 pfx))
@@ -4961,21 +5027,21 @@
       xa-lean-format-live-ir)))
 
 ;; Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O1`.
-(def xa-dump-ir-lean (forms) !jit
+(def xa-dump-ir-lean (forms) (!jit !io !try)
   (xa-dump-ir-lean-core forms nil))
 
 ;; Generate a Lean 4 live-IR encoding proof module for forms compiled at `-O2`.
-(def xa-dump-ir-lean-o2 (forms) !jit
+(def xa-dump-ir-lean-o2 (forms) (!jit !io !try)
   (xa-dump-ir-lean-core forms t))
 
 ;; Compile forms at `-O1` and write the generated Lean 4 live-IR verification module to `out-path`.
-(def xa-dump-ir-lean-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-ir-lean-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-ir-lean-core forms nil))
          (_ (write-file out-path src)))
     "OK"))
 
 ;; Compile forms at `-O2` and write the generated Lean 4 live-IR verification module to `out-path`.
-(def xa-dump-ir-lean-o2-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-ir-lean-o2-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-ir-lean-core forms t))
          (_ (write-file out-path src)))
     "OK"))
@@ -5064,7 +5130,7 @@
     (xa-ir-sexp-list-loop insts (cons "(\n" nil))))
 
 ;; Build `(xa-ir-dump <o2?> <std-ir> <user-ir>)` S-expression text for differential and encoder tooling.
-(def xa-dump-ir-sexp-core (forms o2) !jit
+(def xa-dump-ir-sexp-core (forms o2) (!jit !io !try)
   (let* ((uir (xa-build-user-ir-for-lean forms o2))
          (optstd (xa-norm-insts (car uir)))
          (optuser (xa-norm-insts (nth 1 uir)))
@@ -5074,13 +5140,13 @@
     (xa-cat5 (xa-cat3 "(xa-ir-dump " flag "\n") sstd "\n" susr ")\n")))
 
 ;; Dump `-O1` compiled IR as S-expressions to `out-path`.
-(def xa-dump-ir-sexp-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-ir-sexp-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-ir-sexp-core forms nil))
          (_ (write-file out-path src)))
     "OK"))
 
 ;; Dump `-O2` compiled IR as S-expressions to `out-path`.
-(def xa-dump-ir-sexp-o2-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-ir-sexp-o2-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-ir-sexp-core forms t))
          (_ (write-file out-path src)))
     "OK"))
@@ -7962,13 +8028,15 @@
         (t (xa-shake-mod-finish mod exps r0))))))
 
 ;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
-(def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) !jit
+(def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (tfn (if (and (stringp trace-fn) (> (len trace-fn) 0)) trace-fn nil))
-         (cflags
+         (no-tc (xa-cli-no-typecheck-p))
+         (cflags0
            (if (or contracts (not (null cspec)) (not (null tfn)))
              (list contracts cspec nil tfn)
              nil))
+         (cflags (xa-cflags-with-no-tc cflags0 no-tc))
          (uforms (xa-expand-user-macros forms))
          (hmask (xa-air-hook-mask (list uforms) 0))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
@@ -7994,7 +8062,7 @@
     (xa-trace-cache-retcounts (xa-infer-types-mod mod1t))))
 
 ;; Standard AIR frontend preparation wrapper with stdlib hooks enabled.
-(def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) !jit
+(def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn nil))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
@@ -8158,7 +8226,7 @@
         (t (xa-air-preintern-data-loop (cdr items) mod))))))
 
 ;; Compile forms through the AIR frontend, verify AIR-H, and print the textual AIR-H module (`--emit-air`).
-(def xa-emit-air-text (forms caps-str shk o2) !jit
+(def xa-emit-air-text (forms caps-str shk o2) (!jit !io !try)
   (let* ((cmod (xa-air-prep-cmod forms caps-str shk nil t o2 nil nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))))
@@ -8171,7 +8239,7 @@
           (xa-air-print-mod hmod))))))
 
 ;; Compile forms through AIR-H, H-to-L lowering, optimization, and verification, printing textual AIR-L (`--emit-air-l`).
-(def xa-emit-air-l-text (forms caps-str shk o2) !jit
+(def xa-emit-air-l-text (forms caps-str shk o2) (!jit !io !try)
   (let* ((cmod (xa-air-prep-cmod forms caps-str shk nil t o2 nil nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (rforms (xa-air-reconstruct-forms cmod))
@@ -8236,7 +8304,7 @@
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and x86-64 MIR, serializing all three
 ;; stages into one `(xa-air-mir-dump ...)` S-expression for the IR verifier.
-(def xa-dump-air-mir-sexp-core (forms m4b-p o2) !jit
+(def xa-dump-air-mir-sexp-core (forms m4b-p o2) (!jit !io !try)
   (let* ((cmod0 (if m4b-p
                   (xa-air-prep-cmod-opts forms "all" t nil t o2 nil nil t)
                   (xa-air-prep-cmod forms "all" nil nil t o2 nil nil)))
@@ -8266,19 +8334,19 @@
       (cat smir ")\n"))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
-(def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-mir-sexp-core forms nil nil))
          (_ (write-file out-path src)))
     "OK"))
 
 ;; Dump `-O2` AIR-H/AIR-L/MIR verification S-expressions to `out-path` for independent `-O2` auditing.
-(def xa-dump-air-mir-o2-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-air-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-mir-sexp-core forms nil t))
          (_ (write-file out-path src)))
     "OK"))
 
 ;; Dump M4b-enabled AIR-H/AIR-L/MIR verification S-expressions to `out-path` for M4b backend checks.
-(def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit)
+(def xa-dump-air-m4b-mir-to (forms out-path) (!fs-rw !jit !io !try)
   (let* ((src (xa-dump-air-mir-sexp-core forms t nil))
          (_ (write-file out-path src)))
     "OK"))
@@ -8756,7 +8824,7 @@
     (list (fx+ pos0a cpos) gtbl1 acc1)))
 
 ;; Full x86-64 AIR-to-ELF64 compiler choosing fused parallel, split parallel-verified, or sequential pipelines with full flags.
-(def xa-compile-air-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) !jit
+(def xa-compile-air-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod forms caps-str shk prof pure o2 contracts trace-fn))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -8903,15 +8971,15 @@
     (xa-stream-finish-elf sstf rtdata udata 180224)))
 
 ;; x86-64 AIR-to-ELF64 entrypoint with caps, shaking, purity, `-O2`, contracts, and `--trace` (profiling off).
-(def xa-compile-air-to-elf-full (forms caps-str shk pure o2 contracts trace-fn) !jit
+(def xa-compile-air-to-elf-full (forms caps-str shk pure o2 contracts trace-fn) (!jit !io !try)
   (xa-compile-air-to-elf-full-prof forms caps-str shk nil pure o2 contracts trace-fn))
 
 ;; Default x86-64 AIR-to-ELF64 packed-binary entrypoint (`--caps all`, pure, `-O1`).
-(def xa-compile-air-to-elf-packed (forms) !jit
+(def xa-compile-air-to-elf-packed (forms) (!jit !io !try)
   (xa-compile-air-to-elf-full forms "all" nil t nil nil nil))
 
 ;; Frontend preparation for Milestone 4a minimal AIR-runtime builds (with stdlib hooks disabled).
-(def xa-air-m4a-prep-cmod (forms caps-str shk pure o2) !jit
+(def xa-air-m4a-prep-cmod (forms caps-str shk pure o2) (!jit !io !try)
   (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t))
 
 ;; Emit minimal static runtime `.data` symbols (`rt_str_empty`, `rt_val_empty_str`, `rt_val_t`) for M4a ELF binaries.
@@ -9138,7 +9206,7 @@
     (cons smod3 sst2)))
 
 ;; Compile forms into a self-contained M4a x86-64 ELF64 binary backed by the minimal AIR core runtime.
-(def xa-compile-air-m4a-elf-full (forms caps-str shk pure o2) !jit
+(def xa-compile-air-m4a-elf-full (forms caps-str shk pure o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-m4a-prep-cmod forms caps-str shk pure o2))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (rforms (xa-air-reconstruct-forms cmod0))
@@ -9175,24 +9243,24 @@
     (xa-stream-finish-elf sstf rtdata udata 0)))
 
 ;; Compile forms into a packed shaken M4a AIR-runtime ELF64 binary.
-(def xa-compile-air-m4a-elf-packed (forms) !jit
+(def xa-compile-air-m4a-elf-packed (forms) (!jit !io !try)
   (xa-compile-air-m4a-elf-full forms "all" t t nil))
 
 ;; Compile forms into a hex-encoded M4a AIR-runtime ELF64 binary.
-(def xa-compile-air-m4a-elf (forms) !jit
+(def xa-compile-air-m4a-elf (forms) (!jit !io !try)
   (let ((packed (xa-compile-air-m4a-elf-packed forms)))
     (xa-chunks-to-hex-loop (cdr packed) nil)))
 
 ;; Compile forms through the AIR AArch64 backend into an AArch64 ELF64 binary with full option flags.
-(def xa-compile-air-a64-to-elf-full (forms caps-str shk pure o2) !jit
+(def xa-compile-air-a64-to-elf-full (forms caps-str shk pure o2) (!jit !io !try)
   (xa-be-a64-build-elf-from-air forms caps-str shk pure o2))
 
 ;; Compile forms through the AIR AArch64 backend into a packed AArch64 ELF64 binary.
-(def xa-compile-air-a64-to-elf-packed (forms) !jit
+(def xa-compile-air-a64-to-elf-packed (forms) (!jit !io !try)
   (xa-be-a64-compile-elf-packed forms))
 
 ;; Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex.
-(def xa-compile-air-a64-to-elf (forms) !jit
+(def xa-compile-air-a64-to-elf (forms) (!jit !io !try)
   (let ((packed (xa-compile-air-a64-to-elf-packed forms)))
     (xa-chunks-to-hex-loop (cdr packed) nil)))
 
@@ -11360,7 +11428,7 @@
         (xa-air-ok (cons lfuncs chunk-data))))))
 
 ;; M4b Stage 1: prepare user module, lower & optimize user functions to AIR-L (parallel when large), and detect JIT/bclo usage.
-(def xa-air-m4b-stage1-user (forms caps-str shk pure o2) !jit
+(def xa-air-m4b-stage1-user (forms caps-str shk pure o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -11426,7 +11494,7 @@
     (cons modf sstf)))
 
 ;; Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime.
-(def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) !jit
+(def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) (!jit !io !try)
   (let* ((cmod0 (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -11532,10 +11600,10 @@
         (xa-stream-finish-elf sstf rtdata udata 0)))))
 
 ;; Compile forms into a packed shaken M4b AIR-runtime ELF64 binary.
-(def xa-compile-air-m4b-elf-packed (forms) !jit
+(def xa-compile-air-m4b-elf-packed (forms) (!jit !io !try)
   (xa-compile-air-m4b-elf-full forms "all" t t nil))
 
 ;; Compile forms into a hex-encoded M4b AIR-runtime ELF64 binary.
-(def xa-compile-air-m4b-elf (forms) !jit
+(def xa-compile-air-m4b-elf (forms) (!jit !io !try)
   (let ((packed (xa-compile-air-m4b-elf-packed forms)))
     (xa-chunks-to-hex-loop (cdr packed) nil)))
