@@ -279,11 +279,109 @@
     ((null (cdr runs)) (car runs))
     (t (xa-air-ra-msort-outer-by (xa-air-ra-msort-pass-by runs lt nil) lt))))
 
-;; Stable, polymorphic tail-recursive bottom-up merge sort parameterized by a checked comparator.
+;; Collects an ascending run (no element less than its predecessor) from `xs` after `prev`, reversed in `acc`;
+;; returns `(reversed-run . rest)`.
+(def (xa-air-ra-nat-asc a) ((xs (list a)) (lt (xa-air-ra-cmp a)) prev (acc (list a))) -> pair
+  (if (or (null xs) (funcall lt (car xs) prev))
+    (cons acc xs)
+    (xa-air-ra-nat-asc (cdr xs) lt (car xs) (cons (car xs) acc))))
+
+;; Collects a strictly descending run from `xs` after `prev` (accumulating it in ascending order); returns
+;; `(ascending-run . rest)`.
+(def (xa-air-ra-nat-desc a) ((xs (list a)) (lt (xa-air-ra-cmp a)) prev (acc (list a))) -> pair
+  (if (and (pairp xs) (funcall lt (car xs) prev))
+    (xa-air-ra-nat-desc (cdr xs) lt (car xs) (cons (car xs) acc))
+    (cons acc xs)))
+
+;; Splits `xs` into its maximal natural runs, each ascending (strictly descending runs are reversed, so equal elements
+;; keep their order), returned in order: nearly sorted input (intervals by start, mostly ascending vreg lists) yields a
+;; few long runs instead of one singleton run per element.
+(def (xa-air-ra-nat-runs a) ((xs (list a)) (lt (xa-air-ra-cmp a)) (acc (list (list a)))) -> (list (list a))
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (cdr xs)) (funcall lt (car (cdr xs)) (car xs)))
+     (let ((r (xa-air-ra-nat-desc (cdr xs) lt (car xs) (list (car xs)))))
+       (xa-air-ra-nat-runs (cdr r) lt (cons (car r) acc))))
+    (t
+     (let ((r (xa-air-ra-nat-asc (cdr xs) lt (car xs) (list (car xs)))))
+       (xa-air-ra-nat-runs (cdr r) lt (cons (reverse (car r)) acc))))))
+
+;; Collects an ascending run of pairs by integer `car` from `xs` after car `prev`, reversed in `acc`;
+;; returns `(reversed-run . rest)`.
+(def xa-air-ra-csort-asc (xs prev acc)
+  (if (or (null xs) (fx< (car (car xs)) prev))
+    (cons acc xs)
+    (xa-air-ra-csort-asc (cdr xs) (car (car xs)) (cons (car xs) acc))))
+
+;; Collects a strictly descending run of pairs by integer `car` (accumulated ascending); returns `(run . rest)`.
+(def xa-air-ra-csort-desc (xs prev acc)
+  (if (and (pairp xs) (fx< (car (car xs)) prev))
+    (xa-air-ra-csort-desc (cdr xs) (car (car xs)) (cons (car xs) acc))
+    (cons acc xs)))
+
+;; Natural runs of a pair list by integer `car`, each ascending, in order.
+(def xa-air-ra-csort-runs (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (cdr xs)) (fx< (car (car (cdr xs))) (car (car xs))))
+     (let ((r (xa-air-ra-csort-desc (cdr xs) (car (car xs)) (list (car xs)))))
+       (xa-air-ra-csort-runs (cdr r) (cons (car r) acc))))
+    (t
+     (let ((r (xa-air-ra-csort-asc (cdr xs) (car (car xs)) (list (car xs)))))
+       (xa-air-ra-csort-runs (cdr r) (cons (reverse (car r)) acc))))))
+
+;; Stable merge of two pair lists ascending by integer `car` (ties keep `a` first).
+(def xa-air-ra-csort-merge (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx< (car (car b)) (car (car a))) (xa-air-ra-csort-merge a (cdr b) (cons (car b) acc)))
+    (t (xa-air-ra-csort-merge (cdr a) b (cons (car a) acc)))))
+
+;; One pairwise merge pass over the runs.
+(def xa-air-ra-csort-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-air-ra-csort-pass (cdr (cdr runs)) (cons (xa-air-ra-csort-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Merges the runs until one remains.
+(def xa-air-ra-csort-outer (runs)
+  (if (null (cdr runs)) (car runs) (xa-air-ra-csort-outer (xa-air-ra-csort-pass runs nil))))
+
+;; Stable natural merge sort of pairs by integer `car`, specialized (no comparator call) for the interval walk's
+;; vid-keyed hint events.
+(def xa-air-ra-sort-car (xs)
+  (if (or (null xs) (null (cdr xs))) xs (xa-air-ra-csort-outer (xa-air-ra-csort-runs xs nil))))
+
+;; Drops the leading events of `vid`.
+(def xa-air-ra-ev-drop-eq (evs vid)
+  (if (and (pairp evs) (fx= (car (car evs)) vid)) (xa-air-ra-ev-drop-eq (cdr evs) vid) evs))
+
+;; Value of the first leading event of `vid`, or nil.
+(def xa-air-ra-ev-first (evs vid)
+  (if (and (pairp evs) (fx= (car (car evs)) vid)) (cdr (car evs)) nil))
+
+;; Folds the leading tied-hint events of `vid` in program order: `(vid . src)` (a tied def) sets the hint, `(vid src)`
+;; (a pure copy) sets it only while unset.
+(def xa-air-ra-ev-tied (evs vid acc)
+  (if (and (pairp evs) (fx= (car (car evs)) vid))
+    (let ((x (cdr (car evs))))
+      (xa-air-ra-ev-tied (cdr evs) vid (if (pairp x) (if (null acc) (car x) acc) x)))
+    acc))
+
+;; Folds the leading partner events of `vid` in program order into a list of distinct partners (newest first).
+(def xa-air-ra-ev-uniq (evs vid acc)
+  (if (and (pairp evs) (fx= (car (car evs)) vid))
+    (xa-air-ra-ev-uniq (cdr evs) vid (xa-air-ra-add-unique (cdr (car evs)) acc))
+    acc))
+
+;; Stable, polymorphic tail-recursive natural merge sort parameterized by a checked comparator (adjacent natural runs
+;; merge pairwise until one remains).
 (def (xa-air-ra-sort-by a) ((xs (list a)) (lt (xa-air-ra-cmp a))) -> (list a)
   (if (or (null xs) (null (cdr xs)))
     xs
-    (xa-air-ra-msort-outer-by (xa-air-ra-msort-wrap xs nil) lt)))
+    (xa-air-ra-msort-outer-by (xa-air-ra-nat-runs xs lt nil) lt)))
 
 ;; Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
 (def xa-air-ra-msort-pass ((runs list) cmp-kind (acc list)) -> list
@@ -322,11 +420,58 @@
         (xa-air-ra-dedup-sorted-int-loop (cdr xs) prev has-prev acc)
         (xa-air-ra-dedup-sorted-int-loop (cdr xs) x t (cons x acc))))))
 
+;; Collects an ascending (non-decreasing) integer run from `xs` after `prev`, reversed in `acc`; returns
+;; `(reversed-run . rest)`.
+(def xa-air-ra-isort-asc (xs prev acc)
+  (if (or (null xs) (fx< (car xs) prev))
+    (cons acc xs)
+    (xa-air-ra-isort-asc (cdr xs) (car xs) (cons (car xs) acc))))
+
+;; Collects a strictly descending integer run (accumulated ascending); returns `(run . rest)`.
+(def xa-air-ra-isort-desc (xs prev acc)
+  (if (and (pairp xs) (fx< (car xs) prev))
+    (xa-air-ra-isort-desc (cdr xs) (car xs) (cons (car xs) acc))
+    (cons acc xs)))
+
+;; Natural ascending runs of an integer list, in order.
+(def xa-air-ra-isort-runs (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (cdr xs)) (fx< (car (cdr xs)) (car xs)))
+     (let ((r (xa-air-ra-isort-desc (cdr xs) (car xs) (list (car xs)))))
+       (xa-air-ra-isort-runs (cdr r) (cons (car r) acc))))
+    (t
+     (let ((r (xa-air-ra-isort-asc (cdr xs) (car xs) (list (car xs)))))
+       (xa-air-ra-isort-runs (cdr r) (cons (reverse (car r)) acc))))))
+
+;; Merge of two ascending integer lists.
+(def xa-air-ra-isort-merge (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx< (car b) (car a)) (xa-air-ra-isort-merge a (cdr b) (cons (car b) acc)))
+    (t (xa-air-ra-isort-merge (cdr a) b (cons (car a) acc)))))
+
+;; One pairwise merge pass over integer runs.
+(def xa-air-ra-isort-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-air-ra-isort-pass (cdr (cdr runs)) (cons (xa-air-ra-isort-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+;; Merges integer runs until one remains.
+(def xa-air-ra-isort-outer (runs)
+  (if (null (cdr runs)) (car runs) (xa-air-ra-isort-outer (xa-air-ra-isort-pass runs nil))))
+
+;; Ascending natural merge sort of an integer list, specialized (no comparator call) for vreg sets.
+(def xa-air-ra-isort (xs)
+  (if (or (null xs) (null (cdr xs))) xs (xa-air-ra-isort-outer (xa-air-ra-isort-runs xs nil))))
+
 ;; Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
 (def xa-air-ra-iset-from-list ((xs xa-air-ra-iset)) -> xa-air-ra-iset
   (if (null xs)
     nil
-    (xa-air-ra-dedup-sorted-int-loop (xa-air-ra-sort-by xs xa-air-ra-cmp-int-lt) 0 nil nil)))
+    (xa-air-ra-dedup-sorted-int-loop (xa-air-ra-isort xs) 0 nil nil)))
 
 ;; Iterative tail-recursive skew min-heap: node = (vec key val left right)
 ;; Min-heap ordering comparator breaking key ties deterministically on numeric values.
@@ -415,31 +560,81 @@
 ;;; 1. Target Register Descriptors (docs/AIR.md §7.5)
 ;;; ============================================================================
 
-;; Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
+;; Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools, plus the
+;; register numbering the linear scan works in (slots 23..27: index -> name vector, name -> index map, caller-saved
+;; mask, and the nine candidate pools as index lists with their masks, see xa-air-ra-lx-cand-code).
 (def xa-air-ra-mk-target ((name str) (root xa-air-ra-reg-list) (rawsave xa-air-ra-reg-list) (scratch xa-air-ra-reg-list) (fp xa-air-ra-reg-list) (fpsave xa-air-ra-reg-list) (pinned xa-air-ra-reg-list) (reserved xa-air-ra-reg-list) (stack-align i64) (args xa-air-ra-reg-list) (rets xa-air-ra-reg-list)) -> vec
-  (vec 'ra-target
-    name
-    root
-    rawsave
-    scratch
-    fp
-    fpsave
-    pinned
-    reserved
-    stack-align
-    args
-    rets
-    (xa-air-ra-map-from-list root)
-    (xa-air-ra-map-from-list rawsave)
-    (xa-air-ra-map-from-list scratch)
-    (xa-air-ra-map-from-list fp)
-    (xa-air-ra-map-from-list fpsave)
-    (xa-air-ra-map-from-list pinned)
-    (xa-air-ra-map-from-list reserved)
-    (xa-append-fast scratch root)
-    (xa-append-fast scratch rawsave)
-    (xa-append-fast fp fpsave)
-    (xa-append-fast scratch fp)))
+  (let* ((names (xa-append-fast root (xa-append-fast rawsave (xa-append-fast scratch (xa-append-fast fp fpsave)))))
+         (_lim (if (fx> (xa-list-len names) 60) (error (cat "air-ra: more than 60 allocatable registers on " name)) nil))
+         (idx-m (xa-air-ra-map-from-list names))
+         (pools (list root
+                      (xa-append-fast scratch root)
+                      rawsave
+                      (xa-append-fast rawsave root)
+                      (xa-append-fast scratch rawsave)
+                      (xa-append-fast (xa-append-fast scratch rawsave) root)
+                      fpsave
+                      (xa-append-fast fp fpsave)
+                      fp))
+         (ipools (xa-air-ra-tgt-idx-pools pools idx-m nil)))
+    (vec 'ra-target
+      name
+      root
+      rawsave
+      scratch
+      fp
+      fpsave
+      pinned
+      reserved
+      stack-align
+      args
+      rets
+      (xa-air-ra-map-from-list root)
+      (xa-air-ra-map-from-list rawsave)
+      (xa-air-ra-map-from-list scratch)
+      (xa-air-ra-map-from-list fp)
+      (xa-air-ra-map-from-list fpsave)
+      (xa-air-ra-map-from-list pinned)
+      (xa-air-ra-map-from-list reserved)
+      (xa-append-fast scratch root)
+      (xa-append-fast scratch rawsave)
+      (xa-append-fast fp fpsave)
+      (xa-append-fast scratch fp)
+      (xa-air-list-to-vec names)
+      idx-m
+      (xa-air-ra-tgt-idx-mask (xa-append-fast scratch fp) idx-m 0)
+      (xa-air-list-to-vec ipools)
+      (xa-air-list-to-vec (xa-air-ra-tgt-pool-masks ipools nil)))))
+
+;; Register indices of every name list in `pools`, in order (names outside the numbering are dropped).
+(def xa-air-ra-tgt-idx-pools (pools idx-m acc)
+  (if (null pools)
+    (reverse acc)
+    (xa-air-ra-tgt-idx-pools (cdr pools) idx-m (cons (xa-air-ra-tgt-idx-list (car pools) idx-m nil) acc))))
+
+;; Register indices of a name list, in order.
+(def xa-air-ra-tgt-idx-list (regs idx-m acc)
+  (if (null regs)
+    (reverse acc)
+    (let ((i (get idx-m (car regs))))
+      (xa-air-ra-tgt-idx-list (cdr regs) idx-m (if (null i) acc (cons i acc))))))
+
+;; Fixnum register mask of a name list.
+(def xa-air-ra-tgt-idx-mask (regs idx-m acc)
+  (if (null regs)
+    acc
+    (let ((i (get idx-m (car regs))))
+      (xa-air-ra-tgt-idx-mask (cdr regs) idx-m (if (null i) acc (fxor acc (fxshl 1 i)))))))
+
+;; Fixnum masks of index lists.
+(def xa-air-ra-tgt-pool-masks (ipools acc)
+  (if (null ipools)
+    (reverse acc)
+    (xa-air-ra-tgt-pool-masks (cdr ipools) (cons (xa-air-ra-idx-list-mask (car ipools) 0) acc))))
+
+;; Fixnum mask of a register index list.
+(def xa-air-ra-idx-list-mask (xs acc)
+  (if (null xs) acc (xa-air-ra-idx-list-mask (cdr xs) (fxor acc (fxshl 1 (car xs))))))
 
 ;; Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
 (def xa-air-ra-tgt-name ((tgt vec)) -> str (vec-ref tgt 1))
@@ -471,6 +666,16 @@
 (def xa-air-ra-tgt-fp-unprot ((tgt vec)) -> xa-air-ra-reg-list (vec-ref tgt 21))
 ;; Accessor for the pre-concatenated `scratch + fp` caller-saved register clobber list.
 (def xa-air-ra-tgt-all-caller ((tgt vec)) -> xa-air-ra-reg-list (vec-ref tgt 22))
+;; Accessor for the allocatable register names by linear-scan register index (root, rawsave, scratch, fp, fpsave).
+(def xa-air-ra-tgt-reg-names ((tgt vec)) -> vec (vec-ref tgt 23))
+;; Accessor for the register name -> linear-scan index map.
+(def xa-air-ra-tgt-reg-idx-map ((tgt vec)) (vec-ref tgt 24))
+;; Accessor for the fixnum mask of the caller-saved registers (scratch and fp) a call or default safepoint clobbers.
+(def xa-air-ra-tgt-caller-mask ((tgt vec)) -> i64 (vec-ref tgt 25))
+;; Accessor for the nine candidate pools as register index lists (see xa-air-ra-lx-cand-code for the numbering).
+(def xa-air-ra-tgt-idx-pools-vec ((tgt vec)) -> vec (vec-ref tgt 26))
+;; Accessor for the fixnum masks of the nine candidate pools.
+(def xa-air-ra-tgt-pool-mask-vec ((tgt vec)) -> vec (vec-ref tgt 27))
 
 ;; O(1) predicate testing whether a physical register belongs to the target's GC root class.
 (def xa-air-ra-tgt-is-root-p ((tgt vec) r) -> bool (has (vec-ref tgt 12) r))
@@ -676,7 +881,7 @@
         (fx+ vid 1)
         (put vmap nm vid)
         (put vrep-m vid rep)
-        (cons (xa-air-ra-mk-vreg vid nm rep) acc)))))
+        (cons (vec vid nm rep) acc)))))
 
 ;; Maps every AIR block label name to its dense integer block ID.
 (def xa-air-ra-bridge-blk-map-loop (blocks i n bmap)
@@ -1158,6 +1363,22 @@
         (xa-air-ra-rpo-split-succs (cdr succs) cold-v hot-acc (cons s cold-acc))
         (xa-air-ra-rpo-split-succs (cdr succs) cold-v (cons s hot-acc) cold-acc)))))
 
+;; Block-id sets for the DFS walks: a fixnum bitmask when the function has at most 60 blocks, else a map.
+(def xa-air-ra-bset-new (nblks)
+  (if (fx<= nblks 60) 0 (map)))
+
+;; True when block `b` is in block set `bs`.
+(def xa-air-ra-bset-has (bs b)
+  (if (numberp bs) (not (fx= (fxand bs (fxshl 1 b)) 0)) (not (null (get bs b)))))
+
+;; Block set `bs` with `b` added.
+(def xa-air-ra-bset-add (bs b)
+  (if (numberp bs) (fxor bs (fxshl 1 b)) (put bs b t)))
+
+;; Block set `bs` with `b` removed.
+(def xa-air-ra-bset-del (bs b)
+  (if (numberp bs) (xa-air-ra-bm-andnot bs (fxshl 1 b)) (put bs b nil)))
+
 ;; Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
 ;; frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
 (def xa-air-ra-rpo-path-child (frames hd)
@@ -1177,19 +1398,19 @@
            (bid (car top))
            (rem-succs (cdr top)))
       (if (null rem-succs)
-        (xa-air-ra-rpo-heads-loop rem-stk blks nblks vis (put onstk bid nil) heads)
+        (xa-air-ra-rpo-heads-loop rem-stk blks nblks vis (xa-air-ra-bset-del onstk bid) heads)
         (let* ((s (car rem-succs))
                (nstk (cons (cons bid (cdr rem-succs)) rem-stk)))
           (cond
             ((or (fx< s 0) (fx>= s nblks)) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
-            ((not (null (get onstk s)))
+            ((xa-air-ra-bset-has onstk s)
              (let* ((child (xa-air-ra-rpo-path-child nstk s))
                     (cur (get heads s)))
                (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk
                  (put heads s (if (null child) cur (cons child cur))))))
-            ((has vis s) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
+            ((xa-air-ra-bset-has vis s) (xa-air-ra-rpo-heads-loop nstk blks nblks vis onstk heads))
             (t (xa-air-ra-rpo-heads-loop (cons (cons s (xa-air-ra-mblk-succs (vec-ref blks s))) nstk) blks nblks
-                 (put vis s t) (put onstk s t) heads))))))))
+                 (xa-air-ra-bset-add vis s) (xa-air-ra-bset-add onstk s) heads))))))))
 
 ;; Membership test of a block id in a small id list.
 (def xa-air-ra-rpo-mem-p (x xs)
@@ -1228,18 +1449,18 @@
         (xa-air-ra-rpo-dfs-loop rem-stk blks cold-v heads nblks vis (cons bid rpo))
         (let* ((s (car rem-succs))
                (nstk (cons (cons bid (cdr rem-succs)) rem-stk)))
-          (if (and (fx>= s 0) (fx< s nblks) (not (has vis s)))
+          (if (and (fx>= s 0) (fx< s nblks) (not (xa-air-ra-bset-has vis s)))
             (let ((ssuccs (xa-air-ra-rpo-order-succs s blks cold-v heads nblks)))
-              (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks cold-v heads nblks (put vis s t) rpo))
+              (xa-air-ra-rpo-dfs-loop (cons (cons s ssuccs) nstk) blks cold-v heads nblks (xa-air-ra-bset-add vis s) rpo))
             (xa-air-ra-rpo-dfs-loop nstk blks cold-v heads nblks vis rpo)))))))
 
 ;; Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
 (def xa-air-ra-rpo-unreached-loop (i nblks blks cold-v heads vis acc)
   (cond
     ((fx>= i nblks) acc)
-    ((not (has vis i))
+    ((not (xa-air-ra-bset-has vis i))
      (let* ((ssuccs (xa-air-ra-rpo-order-succs i blks cold-v heads nblks))
-            (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks cold-v heads nblks (put vis i t) nil)))
+            (res (xa-air-ra-rpo-dfs-loop (list (cons i ssuccs)) blks cold-v heads nblks (xa-air-ra-bset-add vis i) nil)))
        (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads (car res) (xa-append-fast acc (cdr res)))))
     (t (xa-air-ra-rpo-unreached-loop (fx+ i 1) nblks blks cold-v heads vis acc))))
 
@@ -1255,15 +1476,20 @@
 
 ;; Computes the linear block order for interval numbering with entry block 0 first and cold/unreachable blocks last.
 (def xa-air-ra-rpo-order (mfn)
+  (let ((blks (xa-air-ra-mfn-blks mfn)))
+    (xa-air-ra-rpo-order-cv mfn (xa-air-ra-rpo-cold-vec-loop blks 0 (vec-len blks) nil))))
+
+;; xa-air-ra-rpo-order with the per-block cold predicates `cold-v` already computed.
+(def xa-air-ra-rpo-order-cv (mfn cold-v)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (nblks (vec-len blks)))
     (if (fx= nblks 0)
       nil
-      (let* ((cold-v (xa-air-ra-rpo-cold-vec-loop blks 0 nblks nil))
+      (let* ((s00 (xa-air-ra-bset-add (xa-air-ra-bset-new nblks) 0))
              (heads (xa-air-ra-rpo-heads-loop (list (cons 0 (xa-air-ra-mblk-succs (vec-ref blks 0)))) blks nblks
-                      (put (map) 0 t) (put (map) 0 t) (map)))
+                      s00 s00 (map)))
              (s0 (xa-air-ra-rpo-order-succs 0 blks cold-v heads nblks))
-             (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v heads nblks (put (map) 0 t) nil))
+             (res0 (xa-air-ra-rpo-dfs-loop (list (cons 0 s0)) blks cold-v heads nblks s00 nil))
              (reach-rpo (cdr res0))
              (all-rpo (xa-air-ra-rpo-unreached-loop 1 nblks blks cold-v heads (car res0) reach-rpo)))
         all-rpo))))
@@ -1323,32 +1549,84 @@
            (r2 (xa-air-ra-liv-scan-def-opnds (xa-air-ra-minst-defs mi) def-m def-acc)))
       (xa-air-ra-liv-blk-ud-insts minsts (fx+ i 1) n (car r1) (car r2) (cdr r1) (cdr r2)))))
 
+;; True when integer `x` occurs in list `xs`.
+(def xa-air-ra-memq-int (x xs)
+  (cond
+    ((null xs) nil)
+    ((fx= (car xs) x) t)
+    (t (xa-air-ra-memq-int x (cdr xs)))))
+
+;; Prepends the use operands of `opnds` not defined earlier in the block (`defs`, a plain list) to `acc`.
+(def xa-air-ra-liv-small-uses (opnds defs acc)
+  (if (null opnds)
+    acc
+    (let ((v (xa-air-ra-opnd-vid (car opnds))))
+      (xa-air-ra-liv-small-uses (cdr opnds) defs (if (xa-air-ra-memq-int v defs) acc (cons v acc))))))
+
+;; Prepends the def operands of `opnds` to `acc`.
+(def xa-air-ra-liv-small-defs (opnds acc)
+  (if (null opnds) acc (xa-air-ra-liv-small-defs (cdr opnds) (cons (xa-air-ra-opnd-vid (car opnds)) acc))))
+
+;; Small-block form of xa-air-ra-liv-blk-ud-insts with plain lists for the def set (a short block's linear membership
+;; test beats map updates); the final sorted sets are identical.
+(def xa-air-ra-liv-small-ud-insts (minsts i n use-acc def-acc)
+  (if (fx>= i n)
+    (cons (xa-air-ra-iset-from-list use-acc) (xa-air-ra-iset-from-list def-acc))
+    (let ((mi (vec-ref minsts i)))
+      (xa-air-ra-liv-small-ud-insts minsts (fx+ i 1) n
+        (xa-air-ra-liv-small-uses (xa-air-ra-minst-uses mi) def-acc use-acc)
+        (xa-air-ra-liv-small-defs (xa-air-ra-minst-defs mi) def-acc)))))
+
+;; A block's sorted `(use-set . def-set)`: lists for blocks of at most 12 instructions, maps beyond.
+(def xa-air-ra-liv-blk-ud (minsts)
+  (let ((n (vec-len minsts)))
+    (if (fx<= n 12)
+      (xa-air-ra-liv-small-ud-insts minsts 0 n nil nil)
+      (xa-air-ra-liv-blk-ud-insts minsts 0 n (map) (map) nil nil))))
+
 ;; Collects source vreg IDs read by outgoing SSA edge copies on a single CFG edge.
 (def xa-air-ra-liv-ec-srcs (pairs acc)
   (if (null pairs)
     acc
     (xa-air-ra-liv-ec-srcs (cdr pairs) (cons (cdr (car pairs)) acc))))
 
-;; Builds a per-successor map of sorted edge-copy source vreg sets for a block.
+;; Value of integer key `k` in association list `al`, or nil.
+(def xa-air-ra-alist-get-int (k al)
+  (cond
+    ((null al) nil)
+    ((fx= (car (car al)) k) (cdr (car al)))
+    (t (xa-air-ra-alist-get-int k (cdr al)))))
+
+;; Association list `al` with integer key `k` bound to `v` (an existing binding is replaced where it stands).
+(def xa-air-ra-alist-put-int (k v al acc)
+  (cond
+    ((null al) (cons (cons k v) (reverse acc)))
+    ((fx= (car (car al)) k) (xa-rev-prepend acc (cons (cons k v) (cdr al))))
+    (t (xa-air-ra-alist-put-int k v (cdr al) (cons (car al) acc)))))
+
+;; Builds a per-successor association list of sorted edge-copy source vreg sets for a block (a block has few
+;; successors, so a list beats a map).
 (def xa-air-ra-liv-ec-map-loop (ecs ec-map)
   (if (null ecs)
     ec-map
     (let* ((e (car ecs))
            (sbid (nth 0 e))
            (srcs (xa-air-ra-iset-from-list (xa-air-ra-liv-ec-srcs (nth 1 e) nil)))
-           (prev (get ec-map sbid))
+           (prev (xa-air-ra-alist-get-int sbid ec-map))
            (merged (if (null prev) srcs (xa-air-ra-iset-union prev srcs))))
-      (xa-air-ra-liv-ec-map-loop (cdr ecs) (put ec-map sbid merged)))))
+      (xa-air-ra-liv-ec-map-loop (cdr ecs) (xa-air-ra-alist-put-int sbid merged ec-map nil)))))
 
-;; Populates reverse CFG predecessor lists so liveness changes propagate backward to predecessors.
+;; Populates reverse CFG predecessor lists so liveness changes propagate backward to predecessors. Blocks are added in
+;; ascending order, so a repeated predecessor can only be the head of the list (an O(1) duplicate test).
 (def xa-air-ra-liv-add-preds (succs bid nblks preds-map)
   (if (null succs)
     preds-map
     (let ((s (car succs)))
       (if (and (fx>= s 0) (fx< s nblks))
-        (let* ((cur (get preds-map s))
-               (upd (if (xa-air-ra-in-list-p bid cur) cur (cons bid cur))))
-          (xa-air-ra-liv-add-preds (cdr succs) bid nblks (put preds-map s upd)))
+        (let ((cur (get preds-map s)))
+          (if (and (pairp cur) (fx= (car cur) bid))
+            (xa-air-ra-liv-add-preds (cdr succs) bid nblks preds-map)
+            (xa-air-ra-liv-add-preds (cdr succs) bid nblks (put preds-map s (cons bid cur)))))
         (xa-air-ra-liv-add-preds (cdr succs) bid nblks preds-map)))))
 
 ;; Precomputes per-block use, def, param, edge-copy, and predecessor tables before the general liveness worklist.
@@ -1362,9 +1640,9 @@
       preds-map)
     (let* ((blk (vec-ref blks i))
            (minsts (xa-air-ra-mblk-minsts blk))
-           (ud (xa-air-ra-liv-blk-ud-insts minsts 0 (vec-len minsts) (map) (map) nil nil))
+           (ud (xa-air-ra-liv-blk-ud minsts))
            (p-iset (xa-air-ra-iset-from-list (xa-air-ra-mblk-params blk)))
-           (ec-map (xa-air-ra-liv-ec-map-loop (xa-air-ra-mblk-edge-copies blk) (map)))
+           (ec-map (xa-air-ra-liv-ec-map-loop (xa-air-ra-mblk-edge-copies blk) nil))
            (pm1 (xa-air-ra-liv-add-preds (xa-air-ra-mblk-succs blk) i nblks preds-map)))
       (xa-air-ra-liv-precompute-loop
         blks (fx+ i 1) nblks
@@ -1383,13 +1661,29 @@
         (fx+ i 1) nblks preds-map
         (cons (if (null cur) nil (reverse cur)) acc)))))
 
+;; Worklist membership sets of the general liveness solver: a fixnum bitmask for at most 60 blocks, else a map.
+(def xa-air-ra-wl-has (in-wl b)
+  (if (numberp in-wl) (not (fx= (fxand in-wl (fxshl 1 b)) 0)) (has in-wl b)))
+
+;; Worklist set `in-wl` with block `b` added.
+(def xa-air-ra-wl-add (in-wl b)
+  (if (numberp in-wl) (fxor in-wl (fxshl 1 b)) (put in-wl b t)))
+
+;; Worklist set `in-wl` with block `b` removed.
+(def xa-air-ra-wl-del (in-wl b)
+  (if (numberp in-wl) (xa-air-ra-bm-andnot in-wl (fxshl 1 b)) (del in-wl b)))
+
+;; Initial worklist set holding the blocks of `bs`.
+(def xa-air-ra-wl-init (bs nblks)
+  (if (fx<= nblks 60) (xa-air-ra-bm-from-list-loop bs 0) (xa-air-ra-wl-set-loop bs (map))))
+
 ;; Enqueues predecessor blocks onto the liveness FIFO queue while deduplicating via `in-wl`.
 (def xa-air-ra-liv-q-push (bs q in-wl)
   (if (null bs)
     (cons q in-wl)
     (let ((b (car bs)))
-      (if (not (has in-wl b))
-        (xa-air-ra-liv-q-push (cdr bs) (xa-air-ra-q-push b q) (put in-wl b t))
+      (if (not (xa-air-ra-wl-has in-wl b))
+        (xa-air-ra-liv-q-push (cdr bs) (xa-air-ra-q-push b q) (xa-air-ra-wl-add in-wl b))
         (xa-air-ra-liv-q-push (cdr bs) q in-wl)))))
 
 ;; Evaluates `live-out(B) = U_{S in succs(B)} ((live-in(S) \ params(S)) U ec-srcs(B->S))` on sorted integer sets.
@@ -1400,7 +1694,7 @@
       (if (and (fx>= s 0) (fx< s nblks))
         (let* ((s-in (get live-in s))
                (s-params (vec-ref param-vec s))
-               (ec-srcs (get ec-map s))
+               (ec-srcs (xa-air-ra-alist-get-int s ec-map))
                (edge-live (xa-air-ra-iset-union (xa-air-ra-iset-diff s-in s-params) ec-srcs)))
           (xa-air-ra-liv-compute-out (cdr succs) nblks live-in param-vec ec-map
             (xa-air-ra-iset-union acc edge-live)))
@@ -1416,7 +1710,7 @@
      (let* ((pop (xa-air-ra-q-pop q))
             (bid (car pop))
             (q1 (cdr pop))
-            (in-wl1 (del in-wl bid))
+            (in-wl1 (xa-air-ra-wl-del in-wl bid))
             (blk (vec-ref blks bid))
             (succs (xa-air-ra-mblk-succs blk))
             (ec-map (vec-ref ec-vec bid))
@@ -1495,18 +1789,19 @@
         -1
         (xa-air-ra-liv-bm-ec-srcs (cdr pairs) (fxor acc (fxshl 1 v)))))))
 
-;; Builds a per-successor map of edge-copy source bitmasks, returning `nil` if fallback to general sets is needed.
+;; Builds a per-successor association list of edge-copy source bitmasks (`(vec)` when the block has no edge copies),
+;; returning `nil` if fallback to general sets is needed.
 (def xa-air-ra-liv-bm-ec-map-loop (ecs ec-map)
   (if (null ecs)
-    ec-map
+    (if (null ec-map) (vec) ec-map)
     (let* ((e (car ecs))
            (sbid (nth 0 e))
            (srcs (xa-air-ra-liv-bm-ec-srcs (nth 1 e) 0)))
       (if (fx< srcs 0)
         nil
-        (let* ((prev (get ec-map sbid))
+        (let* ((prev (if (vecp ec-map) nil (xa-air-ra-alist-get-int sbid ec-map)))
                (merged (if (null prev) srcs (fxor prev srcs))))
-          (xa-air-ra-liv-bm-ec-map-loop (cdr ecs) (put ec-map sbid merged)))))))
+          (xa-air-ra-liv-bm-ec-map-loop (cdr ecs) (xa-air-ra-alist-put-int sbid merged (if (vecp ec-map) nil ec-map) nil)))))))
 
 ;; Precomputes bitmask use/def/param/edge-copy tables and predecessor lists for small-vreg functions.
 (def xa-air-ra-liv-bm-precompute-loop (blks i nblks use-acc def-acc param-acc ec-acc preds-map)
@@ -1525,7 +1820,7 @@
         (let ((p-bm (xa-air-ra-bm-from-list-loop (xa-air-ra-mblk-params blk) 0)))
           (if (fx< p-bm 0)
             nil
-            (let ((ec-map (xa-air-ra-liv-bm-ec-map-loop (xa-air-ra-mblk-edge-copies blk) (map))))
+            (let ((ec-map (xa-air-ra-liv-bm-ec-map-loop (xa-air-ra-mblk-edge-copies blk) nil)))
               (if (null ec-map)
                 nil
                 (let ((pm1 (xa-air-ra-liv-add-preds (xa-air-ra-mblk-succs blk) i nblks preds-map)))
@@ -1546,7 +1841,7 @@
         (let* ((s-in0 (get live-in s))
                (s-in (if (null s-in0) 0 s-in0))
                (s-params (vec-ref param-vec s))
-               (ec0 (get ec-map s))
+               (ec0 (if (vecp ec-map) nil (xa-air-ra-alist-get-int s ec-map)))
                (ec-srcs (if (null ec0) 0 ec0))
                (edge-live (fxor (xa-air-ra-bm-andnot s-in s-params) ec-srcs)))
           (xa-air-ra-liv-bm-compute-out (cdr succs) nblks live-in param-vec ec-map (fxor acc edge-live)))
@@ -1616,7 +1911,7 @@
          (preds-vec (xa-air-ra-liv-preds-vec-loop 0 nblks (nth 4 pre) nil))
          (init-front (reverse order))
          (init-q (cons init-front nil))
-         (init-in-wl (xa-air-ra-wl-set-loop init-front (map)))
+         (init-in-wl (xa-air-ra-wl-init init-front nblks))
          (eff-max (if (and (numberp max-iters) (fx> max-iters 0)) max-iters (fx* nblks 32)))
          (res (xa-air-ra-liv-wl-loop
                 init-q init-in-wl blks nblks
@@ -1713,6 +2008,9 @@
     (if (null rs) (list (cons (vec-ref iv 2) (vec-ref iv 3))) rs)))
 ;; Accessor for the copy-class root: the single-def vreg whose bits this pure re-typing copy holds, or nil.
 (def xa-air-ra-iv-croot (iv) (if (fx> (vec-len iv) 15) (vec-ref iv 15) nil))
+;; Secondary tie of an interval (x86-64 commutative ops): the second operand, whose register the destination takes
+;; when the first operand's is busy (the backend then operates on it in place), or nil.
+(def xa-air-ra-iv-tied2 (iv) (if (fx> (vec-len iv) 17) (vec-ref iv 17) nil))
 ;; Copy-class identity of an interval: its class root when it is a pure copy, else its own vreg ID.
 (def xa-air-ra-iv-class (iv)
   (let ((r (xa-air-ra-iv-croot iv))) (if (null r) (xa-air-ra-iv-vid iv) r)))
@@ -1737,6 +2035,12 @@
 (def xa-air-ra-ivinfo-flag-clobs (info) (vec-ref info 9))
 ;; Accessor for the ascending cold-safepoint positions (nil for bundles built before the full interval walk).
 (def xa-air-ra-ivinfo-csps (info) (if (fx> (vec-len info) 10) (vec-ref info 10) nil))
+;; Accessor for the soft fixed-operand uses `(reg pos . vid)` of non-call instructions, latest first (nil for bundles
+;; built without the interval walk).
+(def xa-air-ra-ivinfo-soft (info) (if (fx> (vec-len info) 11) (vec-ref info 11) nil))
+;; Accessor for the clobber structure built with the intervals for a target (records in compact crossing form with
+;; clobber masks), or nil for the checker's bundles.
+(def xa-air-ra-ivinfo-clob-map (info) (if (fx> (vec-len info) 12) (vec-ref info 12) nil))
 
 ;; Assign unique deterministic integer region IDs (1, 2, ...) to each arena-enter site (bid . idx)
 ;; Packs a `(bid, inst-idx)` arena-enter coordinate into a unique integer map key.
@@ -1859,24 +2163,23 @@
     starts
     (xa-air-ra-iv-note-start-vids (cdr vids) pos (xa-air-ra-iv-note-start (car vids) pos starts))))
 
-;; Records span starts (when `st-p`) for an instruction's use operands at `ipos` and first fixed-register preferences.
-(def xa-air-ra-iv-extend-uses (uses ipos st-p spans fixed-m)
+;; Records span starts (when `st-p`) for an instruction's use operands at `ipos` and prepends a `(vid . reg)` event
+;; to `fixed-ev` per fixed-register use (the first one per vreg in program order becomes its preference).
+(def xa-air-ra-iv-extend-uses (uses ipos st-p spans fixed-ev)
   (if (null uses)
-    (cons spans fixed-m)
+    (cons spans fixed-ev)
     (let* ((u (car uses))
            (vid (xa-air-ra-opnd-vid u))
            (con (xa-air-ra-opnd-con u))
            (sp1 (if st-p (xa-air-ra-iv-note-start vid ipos spans) spans))
-           (fm1 (if (and (pairp con) (eq (car con) 'fixed) (not (has fixed-m vid)))
-                  (put fixed-m vid (nth 1 con))
-                  fixed-m)))
-      (xa-air-ra-iv-extend-uses (cdr uses) ipos st-p sp1 fm1))))
+           (fe1 (if (and (pairp con) (eq (car con) 'fixed)) (cons (cons vid (nth 1 con)) fixed-ev) fixed-ev)))
+      (xa-air-ra-iv-extend-uses (cdr uses) ipos st-p sp1 fe1))))
 
-;; Records span starts (when `st-p`) for def operands (at `ipos` for early-clobber, `ipos+1` otherwise) plus fixed,
-;; tied, and arena metadata.
-(def xa-air-ra-iv-extend-defs (defs uses ipos cur-rid st-p spans fixed-m tied-m arena-m)
+;; Records span starts (when `st-p`) for def operands (at `ipos` for early-clobber, `ipos+1` otherwise), fixed and
+;; tied hint events (`(vid . reg)`, `(vid . src)`), and arena metadata.
+(def xa-air-ra-iv-extend-defs (defs uses ipos cur-rid st-p spans fixed-ev tied-ev arena-m)
   (if (null defs)
-    (vec spans fixed-m tied-m arena-m)
+    (vec spans fixed-ev tied-ev arena-m)
     (let* ((d (car defs))
            (vid (xa-air-ra-opnd-vid d))
            (con (xa-air-ra-opnd-con d))
@@ -1885,15 +2188,13 @@
                   ((not st-p) spans)
                   ((eq con 'early) (xa-air-ra-iv-note-start-min vid dpos spans))
                   (t (xa-air-ra-iv-note-start vid dpos spans))))
-           (fm1 (if (and (pairp con) (eq (car con) 'fixed) (not (has fixed-m vid)))
-                  (put fixed-m vid (nth 1 con))
-                  fixed-m))
+           (fm1 (if (and (pairp con) (eq (car con) 'fixed)) (cons (cons vid (nth 1 con)) fixed-ev) fixed-ev))
            (tm1 (if (and (pairp con) (eq (car con) 'tied) (pairp (cdr con)))
                   (let ((uidx (nth 1 con)))
                     (if (and (numberp uidx) (fx>= uidx 0) (fx< uidx (xa-list-len uses)))
-                      (put tied-m vid (xa-air-ra-opnd-vid (nth uidx uses)))
-                      tied-m))
-                  tied-m))
+                      (cons (cons vid (xa-air-ra-opnd-vid (nth uidx uses))) tied-ev)
+                      tied-ev))
+                  tied-ev))
            (am1 (if (not (null cur-rid)) (put arena-m vid cur-rid) arena-m)))
       (xa-air-ra-iv-extend-defs (cdr defs) uses ipos cur-rid st-p sp1 fm1 tm1 am1))))
 
@@ -1903,13 +2204,37 @@
     arena-m
     (xa-air-ra-iv-mark-vids-arena (cdr vids) rid (put arena-m (car vids) rid))))
 
-;; Linearly numbers one block's instructions (2 slots per inst) while tracking spans, flag ranges/clobbers, safepoints, calls, and arena exits.
-(def xa-air-ra-iv-walk-insts (minsts i n blk-start bid id-map astk st-p spans fixed-m tied-m arena-m cand
-                              flag-open fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc)
+;; True when no operand of `opnds` carries a pair constraint (`(fixed r)` / `(tied k)`), so the interval walk has no
+;; hint to record for them.
+(def xa-air-ra-opnds-plain-p (opnds)
+  (cond
+    ((null opnds) t)
+    ((pairp (xa-air-ra-opnd-con (car opnds))) nil)
+    (t (xa-air-ra-opnds-plain-p (cdr opnds)))))
+
+;; Prepends `(reg pos . vid)` for every fixed-register use among `uses` at `ipos` (soft fixed-operand clobbers of a
+;; non-call instruction, see xa-air-ra-clob-map-with-soft).
+(def xa-air-ra-walk-soft-uses (uses ipos acc)
+  (if (null uses)
+    acc
+    (let* ((u (car uses))
+           (con (xa-air-ra-opnd-con u)))
+      (xa-air-ra-walk-soft-uses (cdr uses) ipos
+        (if (and (pairp con) (eq (car con) 'fixed))
+          (cons (cons (nth 1 con) (cons ipos (xa-air-ra-opnd-vid u))) acc)
+          acc)))))
+
+;; Linearly numbers one block's instructions (2 slots per inst) while tracking spans, fixed/tied hint events (newest
+;; first), flag ranges/clobbers, safepoints, calls, arena exits, and (fused into the same pass) cold-safepoint positions
+;; `csp-acc`, soft fixed-operand uses `soft-acc`, defined vregs `dlist` and the candidate pure copies `cand-l`.
+(def xa-air-ra-iv-walk-insts (minsts i n blk-start bid id-map astk st-p spans fixed-ev tied-ev arena-m cand
+                              flag-open fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc csp-acc soft-acc dlist cand-l
+                              x64-p tied2-ev)
   (if (fx>= i n)
     (let* ((blk-end (fx+ blk-start (fx* 2 (fx+ n 1))))
            (fr-acc1 (if (null flag-open) fr-acc (cons (cons flag-open blk-end) fr-acc))))
-      (vec blk-end spans fixed-m tied-m arena-m fr-acc1 sp-acc call-acc clob-acc ae-acc fclob-acc cand))
+      (vec blk-end spans fixed-ev tied-ev arena-m fr-acc1 sp-acc call-acc clob-acc ae-acc fclob-acc cand
+           csp-acc soft-acc dlist cand-l tied2-ev))
     (let* ((ipos (fx+ blk-start (fx* 2 (fx+ i 1))))
            (mi (vec-ref minsts i))
            (uses (xa-air-ra-minst-uses mi))
@@ -1941,23 +2266,38 @@
            (astk-after-exit (if (and aexit-p (pairp astk)) (cdr astk) astk))
            ;; Defs of h.arena.exit belong to the OUTER region (astk-after-exit), not closing-rid!
            (def-rid (if (pairp astk-after-exit) (car astk-after-exit) nil))
-           (ur (if (null uses) nil (xa-air-ra-iv-extend-uses uses ipos st-p spans fixed-m)))
-           (sp1 (if (null uses) spans (car ur)))
-           (fm1 (if (null uses) fixed-m (cdr ur)))
-           (dr (if (null defs) nil (xa-air-ra-iv-extend-defs defs uses ipos def-rid st-p sp1 fm1 tied-m arena-m)))
+           (ur (if (or (null uses) (and (not st-p) (xa-air-ra-opnds-plain-p uses)))
+                 nil
+                 (xa-air-ra-iv-extend-uses uses ipos st-p spans fixed-ev)))
+           (sp1 (if (null ur) spans (car ur)))
+           (fm1 (if (null ur) fixed-ev (cdr ur)))
+           (dr (if (or (null defs) (and (not st-p) (null def-rid) (xa-air-ra-opnds-plain-p defs)))
+                 nil
+                 (xa-air-ra-iv-extend-defs defs uses ipos def-rid st-p sp1 fm1 tied-ev arena-m)))
            (copy-p (and (pairp defs) (null (cdr defs)) (pairp uses) (null (cdr uses))
                         (xa-air-ra-copy-op-p (xa-air-ra-minst-op mi))))
-           (sp2 (if (null defs) sp1 (vec-ref dr 0)))
-           (fm2 (if (null defs) fm1 (vec-ref dr 1)))
-           (tm2
-             (cond
-               (copy-p (xa-air-ra-iv-copy-hint uses defs (vec-ref dr 2)))
-               ((null defs) tied-m)
-               (t (vec-ref dr 2))))
-           (cand1 (if (and copy-p (not (fx= (xa-air-ra-opnd-vid (car defs)) (xa-air-ra-opnd-vid (car uses)))))
-                    (put cand (xa-air-ra-opnd-vid (car defs)) (xa-air-ra-opnd-vid (car uses)))
-                    cand))
-           (am2 (if (null defs) arena-m (vec-ref dr 3)))
+           ;; x86-64 two-address hints: a soft tie to operand 0 (applied while the def has no tie) and a commutative
+           ;; fallback tie to operand 1.
+           (hk0 (if (and x64-p (pairp defs) (null (cdr defs)) (pairp uses) (not copy-p))
+                  (xa-air-ra-x64-hint-kind (xa-air-ra-minst-op mi))
+                  0))
+           ;; A def already tied (or fixed) by the MIR keeps only the commutative fallback.
+           (hk (cond
+                 ((fx= hk0 0) 0)
+                 ((not (pairp (xa-air-ra-opnd-con (car defs)))) hk0)
+                 ((and (fx= hk0 2) (pairp (cdr uses))) 2)
+                 (t 0)))
+           (sp2 (if (null dr) sp1 (vec-ref dr 0)))
+           (fm2 (if (null dr) fm1 (vec-ref dr 1)))
+           (tm1 (if (null dr) tied-ev (vec-ref dr 2)))
+           (tm2 (if (or copy-p (fx= hk 1) (fx= hk 3)) (xa-air-ra-iv-copy-hint uses defs tm1) tm1))
+           (t2e (if (and (fx>= hk 2) (pairp (cdr uses))
+                         (not (fx= (xa-air-ra-opnd-vid (car uses)) (xa-air-ra-opnd-vid (car (cdr uses))))))
+                  (cons (cons (xa-air-ra-opnd-vid (car defs)) (xa-air-ra-opnd-vid (car (cdr uses)))) tied2-ev)
+                  tied2-ev))
+           (cand-new-p (and copy-p (not (fx= (xa-air-ra-opnd-vid (car defs)) (xa-air-ra-opnd-vid (car uses))))))
+           (cand1 (if cand-new-p (put cand (xa-air-ra-opnd-vid (car defs)) (xa-air-ra-opnd-vid (car uses))) cand))
+           (am2 (if (null dr) arena-m (vec-ref dr 3)))
            (astk-next (if aenter-p
                         (let* ((rid0 (get id-map (xa-air-ra-arena-id-key bid i)))
                                (rid (if (null rid0) 1 rid0)))
@@ -1968,10 +2308,31 @@
            (clob-acc1 (if (null clobs) clob-acc (cons (cons ipos clobs) clob-acc)))
            (ae-acc1 (if aexit-p
                       (cons (list ipos (xa-air-ra-liv-opnds-vids defs nil) closing-rid) ae-acc)
-                      ae-acc)))
+                      ae-acc))
+           (csp-acc1 (if (fx= (fxand fl 256) 0) csp-acc (cons ipos csp-acc)))
+           (soft-acc1 (if (or (not (fx= (fxand fl 2) 0)) (null ur)) soft-acc (xa-air-ra-walk-soft-uses uses ipos soft-acc))))
       (xa-air-ra-iv-walk-insts
         minsts (fx+ i 1) n blk-start bid id-map astk-next
-        st-p sp2 fm2 tm2 am2 cand1 flag-open1 fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1))))
+        st-p sp2 fm2 tm2 am2 cand1 flag-open1 fr-acc1 sp-acc1 call-acc1 clob-acc1 ae-acc1 fclob-acc1
+        csp-acc1 soft-acc1 (xa-air-ra-liv-small-defs defs dlist)
+        (if cand-new-p (cons (xa-air-ra-opnd-vid (car defs)) cand-l) cand-l)
+        x64-p t2e))))
+
+;; x86-64 two-address hint kind of an AIR-L op: 1 when the backend copies operand 0 into the destination before an
+;; in-place unary op (`l.not`, `l.neg`, `l.bswap`), 2 for commutative ALU ops it can also apply in place to operand 1
+;; (`l.add`, `l.and`, `l.or`, `l.xor`, already tied to operand 0), 3 for `l.mul` (both), else 0.
+(def xa-air-ra-x64-hint-kind (op)
+  (if (or (fx< (len op) 4) (not (fx= (char-code-at op 0) 108)) (not (fx= (char-code-at op 1) 46)))
+    0
+    (let ((c (char-code-at op 2)))
+      (cond
+        ((fx= c 97) (if (or (equal op "l.add") (equal op "l.and")) 2 0))
+        ((fx= c 111) (if (equal op "l.or") 2 0))
+        ((fx= c 120) (if (equal op "l.xor") 2 0))
+        ((fx= c 109) (if (equal op "l.mul") 3 0))
+        ((fx= c 110) (if (or (equal op "l.not") (equal op "l.neg")) 1 0))
+        ((fx= c 98) (if (equal op "l.bswap") 1 0))
+        (t 0)))))
 
 ;; Returns true for AIR-L ops that only re-type a register (the backend lowers them to a move or nothing).
 (def xa-air-ra-copy-op-p (op)
@@ -1980,45 +2341,51 @@
        (or (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits") (equal op "l.val.from.i64"))))
 
 ;; Records a coalescing preference for a re-typing op with one def and one use: the def prefers the source's
-;; register, which linear scan can reuse when the source's interval ends at this instruction (no move).
-(def xa-air-ra-iv-copy-hint (uses defs tied-m)
+;; register, which linear scan can reuse when the source's interval ends at this instruction (no move). Prepends a
+;; `(dv uv)` event, which applies only while the def has no tied hint yet (see xa-air-ra-ev-tied).
+(def xa-air-ra-iv-copy-hint (uses defs tied-ev)
   (let ((dv (xa-air-ra-opnd-vid (car defs)))
         (uv (xa-air-ra-opnd-vid (car uses))))
-    (if (and (numberp dv) (numberp uv) (fx>= uv 0) (not (has tied-m dv)))
-      (put tied-m dv uv)
-      tied-m)))
+    (if (and (numberp dv) (numberp uv) (fx>= uv 0))
+      (cons (cons dv (list uv)) tied-ev)
+      tied-ev)))
 
 ;; Walks blocks in RPO order to assign linear positions and accumulate span starts (when `st-p`), instruction
-;; metadata and the candidate pure copies `cand` (`d -> u`, see xa-air-ra-cc-roots).
-(def xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos st-p spans fixed-m tied-m arena-m cand
-                             fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans)
+;; metadata, the candidate pure copies `cand` (`d -> u`, see xa-air-ra-cc-roots; `cand-l` lists their defs), cold
+;; safepoints, soft fixed-operand uses, the defined vregs (parameters included) for copy-class def counting and, for
+;; x86-64 (`x64-p`), two-address hints (secondary ties in `tied2-ev`).
+(def xa-air-ra-iv-walk-blks (ord blks live-in live-out id-map arena-in cur-pos st-p spans fixed-ev tied-ev arena-m cand
+                             fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc blk-spans csp-acc soft-acc dlist cand-l
+                             x64-p tied2-ev)
   (if (null ord)
-    (vec spans fixed-m tied-m arena-m
+    (vec spans fixed-ev tied-ev arena-m
       (reverse fr-acc) (reverse sp-acc) (reverse call-acc) (reverse clob-acc)
-      (reverse ae-acc) (reverse fclob-acc) blk-spans cand)
+      (reverse ae-acc) (reverse fclob-acc) blk-spans cand
+      (reverse csp-acc) soft-acc dlist cand-l cur-pos tied2-ev)
     (let* ((bid (car ord))
            (blk (vec-ref blks bid))
            (blk-start cur-pos)
-           (in-vids (vec-ref live-in bid))
-           (out-vids (vec-ref live-out bid))
            (params (xa-air-ra-mblk-params blk))
            (minsts (xa-air-ra-mblk-minsts blk))
            (astk (if (fx= (map-len arena-in) 0) nil (get arena-in bid)))
            (in-rid (if (pairp astk) (car astk) nil))
            (sp1 (if st-p
-                  (xa-air-ra-iv-note-start-vids params blk-start (xa-air-ra-iv-note-start-vids in-vids blk-start spans))
+                  (xa-air-ra-iv-note-start-vids params blk-start
+                    (xa-air-ra-iv-note-start-vids (vec-ref live-in bid) blk-start spans))
                   spans))
            (am0 (xa-air-ra-iv-mark-vids-arena params in-rid arena-m))
            (wres (xa-air-ra-iv-walk-insts
                    minsts 0 (vec-len minsts) blk-start bid id-map astk
-                   st-p sp1 fixed-m tied-m am0 cand nil fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc))
+                   st-p sp1 fixed-ev tied-ev am0 cand nil fr-acc sp-acc call-acc clob-acc ae-acc fclob-acc
+                   csp-acc soft-acc (xa-rev-prepend params dlist) cand-l x64-p tied2-ev))
            (blk-end (vec-ref wres 0))
-           (sp2 (if st-p (xa-air-ra-iv-note-start-vids out-vids blk-end (vec-ref wres 1)) (vec-ref wres 1)))
+           (sp2 (if st-p (xa-air-ra-iv-note-start-vids (vec-ref live-out bid) blk-end (vec-ref wres 1)) (vec-ref wres 1)))
            (bs1 (put blk-spans bid (cons blk-start blk-end))))
       (xa-air-ra-iv-walk-blks
         (cdr ord) blks live-in live-out id-map arena-in blk-end
         st-p sp2 (vec-ref wres 2) (vec-ref wres 3) (vec-ref wres 4) (vec-ref wres 11)
-        (vec-ref wres 5) (vec-ref wres 6) (vec-ref wres 7) (vec-ref wres 8) (vec-ref wres 9) (vec-ref wres 10) bs1))))
+        (vec-ref wres 5) (vec-ref wres 6) (vec-ref wres 7) (vec-ref wres 8) (vec-ref wres 9) (vec-ref wres 10) bs1
+        (vec-ref wres 12) (vec-ref wres 13) (vec-ref wres 14) (vec-ref wres 15) x64-p (vec-ref wres 16)))))
 
 ;; Records a vreg's final `(start . end)` span at its first sighting in the reverse walk (= its last forward position).
 (def xa-air-ra-iv-note-end (vid pos starts spans)
@@ -2165,31 +2532,31 @@
         acc
         (cons (fx+ blk-start (fx* 2 (fx+ i 1))) acc)))))
 
-;; Records one edge copy `dst <- src` in the partner maps `(ein-m . eout-m)` (self-copies skipped).
-(def xa-air-ra-ec-partner-pairs (pairs ein-m eout-m)
+;; Prepends the partner events of one edge-copy list (`(dst . src)` to `ein`, `(src . dst)` to `eout`; self-copies
+;; skipped).
+(def xa-air-ra-ec-partner-pairs (pairs ein eout)
   (if (null pairs)
-    (cons ein-m eout-m)
+    (cons ein eout)
     (let ((d (car (car pairs)))
           (sv (cdr (car pairs))))
       (if (fx= d sv)
-        (xa-air-ra-ec-partner-pairs (cdr pairs) ein-m eout-m)
-        (xa-air-ra-ec-partner-pairs (cdr pairs)
-          (put ein-m d (xa-air-ra-add-unique sv (get ein-m d)))
-          (put eout-m sv (xa-air-ra-add-unique d (get eout-m sv))))))))
+        (xa-air-ra-ec-partner-pairs (cdr pairs) ein eout)
+        (xa-air-ra-ec-partner-pairs (cdr pairs) (cons (cons d sv) ein) (cons (cons sv d) eout))))))
 
-;; Records every pair of one block's outgoing edge-copy lists in the partner maps.
-(def xa-air-ra-ec-partner-ecs (ecs ein-m eout-m)
+;; Prepends the partner events of every pair of one block's outgoing edge-copy lists.
+(def xa-air-ra-ec-partner-ecs (ecs ein eout)
   (if (null ecs)
-    (cons ein-m eout-m)
-    (let ((r (xa-air-ra-ec-partner-pairs (nth 1 (car ecs)) ein-m eout-m)))
+    (cons ein eout)
+    (let ((r (xa-air-ra-ec-partner-pairs (nth 1 (car ecs)) ein eout)))
       (xa-air-ra-ec-partner-ecs (cdr ecs) (car r) (cdr r)))))
 
-;; Edge-copy partner maps over the block order: `(ein-m . eout-m)` with ein-m = block parameter vid -> the vregs copied
-;; into it and eout-m = vreg -> the block parameters it is copied into (copy-coalescing hints for linear scan).
-(def xa-air-ra-ec-partner-maps (ord blks ein-m eout-m)
+;; Edge-copy partner events over the block order, each list sorted by vid (program order kept per vid): `(ein . eout)`
+;; with `(param . vreg copied into it)` and `(vreg . param it is copied into)` events (copy-coalescing hints for linear
+;; scan, folded per vreg by xa-air-ra-ev-uniq).
+(def xa-air-ra-ec-partner-maps (ord blks ein eout)
   (if (null ord)
-    (cons ein-m eout-m)
-    (let ((r (xa-air-ra-ec-partner-ecs (xa-air-ra-mblk-edge-copies (vec-ref blks (car ord))) ein-m eout-m)))
+    (cons (xa-air-ra-sort-car (reverse ein)) (xa-air-ra-sort-car (reverse eout)))
+    (let ((r (xa-air-ra-ec-partner-ecs (xa-air-ra-mblk-edge-copies (vec-ref blks (car ord))) ein eout)))
       (xa-air-ra-ec-partner-maps (cdr ord) blks (car r) (cdr r)))))
 
 ;; ---------------------------------------------------------------------------
@@ -2205,6 +2572,9 @@
 ;; A run live across a block boundary stays open, so values that only flow through blocks cost a sorted-set merge, not
 ;; a map write. `rng` maps vid -> (vec open hi rest emax): an open run [?, hi], the closed ranges `rest` ascending (all
 ;; after the run), and the vreg's last position `emax`. A run still open after the entry block closes at position 0.
+;; A run opened inside a block and not live into it (a block-local value) never touches `rng`: the block's local map
+;; `lm` (vid -> the position the run opened at) holds it, and closing it emits a `(vid lo . hi)` segment. Segments are
+;; sorted by vid and joined to the vreg's `rng` ranges when the interval records are built.
 ;; ---------------------------------------------------------------------------
 
 ;; Prepends range [lo, hi] to the ascending ranges `rest` (all after it), merging when the first one starts at hi+1.
@@ -2230,72 +2600,173 @@
       ((and (pairp (vec-ref ent 2)) (fx<= (car (car (vec-ref ent 2))) lo) (fx<= hi0 (cdr (car (vec-ref ent 2))))) rng)
       (t (put rng vid (vec nil 0 (xa-air-ra-rng-add lo hi0 (vec-ref ent 2)) (vec-ref ent 3)))))))
 
-;; Notes a use of `vid` at `pos`: opens its run there unless one is open.
-(def xa-air-ra-rng-use (vid pos rng)
+;; Backward walk over one block's instructions from minsts[i] (`phase` 0: the def operands `ops` of minsts[i] at `ipos`,
+;; 1: its use operands) with the block-local runs `lm` and segments `lout`: a def closes its local run (emitting a
+;; segment) or its `rng` run; a use not inside a run opens a local one. Returns `(vec rng lm lout)`.
+(def xa-air-ra-rngl-insts (minsts i bs phase ops ipos rng lm lout)
+  (cond
+    ((pairp ops)
+     (if (fx= phase 0)
+       (let* ((d (car ops))
+              (vid (xa-air-ra-opnd-vid d))
+              (p (if (eq (xa-air-ra-opnd-con d) 'early) ipos (fx+ ipos 1)))
+              (h (get lm vid)))
+         (if (null h)
+           (xa-air-ra-rngl-insts minsts i bs 0 (cdr ops) ipos (xa-air-ra-rng-close vid p p rng) lm lout)
+           (xa-air-ra-rngl-insts minsts i bs 0 (cdr ops) ipos rng (del lm vid) (cons (cons vid (cons p h)) lout))))
+       (let ((vid (xa-air-ra-opnd-vid (car ops))))
+         (if (not (null (get lm vid)))
+           (xa-air-ra-rngl-insts minsts i bs 1 (cdr ops) ipos rng lm lout)
+           (let ((ent (get rng vid)))
+             (if (and (not (null ent)) (vec-ref ent 0))
+               (xa-air-ra-rngl-insts minsts i bs 1 (cdr ops) ipos rng lm lout)
+               (xa-air-ra-rngl-insts minsts i bs 1 (cdr ops) ipos rng (put lm vid ipos) lout)))))))
+    ((fx= phase 0) (xa-air-ra-rngl-insts minsts i bs 1 (xa-air-ra-minst-uses (vec-ref minsts i)) ipos rng lm lout))
+    ((fx<= i 0) (vec rng lm lout))
+    (t
+     (let ((j (fx- i 1)))
+       (xa-air-ra-rngl-insts minsts j bs 0 (xa-air-ra-minst-defs (vec-ref minsts j)) (fx+ bs (fx* 2 (fx+ j 1)))
+         rng lm lout)))))
+
+;; Closes the runs of the block parameters `ps` at block start `bs` (a never-sighted one covers [bs, bs+1]); returns
+;; `(vec rng lm lout)`.
+(def xa-air-ra-rngl-params (ps bs rng lm lout)
+  (if (null ps)
+    (vec rng lm lout)
+    (let* ((v (car ps))
+           (h (get lm v)))
+      (if (null h)
+        (xa-air-ra-rngl-params (cdr ps) bs (xa-air-ra-rng-close v bs (fx+ bs 1) rng) lm lout)
+        (xa-air-ra-rngl-params (cdr ps) bs rng (del lm v) (cons (cons v (cons bs h)) lout))))))
+
+;; Moves the local run of `vid` opened at `h` into `rng` (it continues into the previous block).
+(def xa-air-ra-rngl-transfer (vid h rng)
   (let ((ent (get rng vid)))
-    (if (and (not (null ent)) (vec-ref ent 0)) rng (xa-air-ra-rng-open vid pos rng))))
+    (if (null ent)
+      (put rng vid (vec t h nil h))
+      (put rng vid (vec t h (vec-ref ent 2) (vec-ref ent 3))))))
 
-;; Notes an instruction's use operands at `ipos`.
-(def xa-air-ra-rng-uses (uses ipos rng)
-  (if (null uses) rng (xa-air-ra-rng-uses (cdr uses) ipos (xa-air-ra-rng-use (xa-air-ra-opnd-vid (car uses)) ipos rng))))
-
-;; Notes an instruction's defs (`ipos` for early-clobber, `ipos+1` otherwise): each closes its vreg's run.
-(def xa-air-ra-rng-defs (defs ipos rng)
-  (if (null defs)
-    rng
-    (let* ((d (car defs))
-           (p (if (eq (xa-air-ra-opnd-con d) 'early) ipos (fx+ ipos 1))))
-      (xa-air-ra-rng-defs (cdr defs) ipos (xa-air-ra-rng-close (xa-air-ra-opnd-vid d) p p rng)))))
-
-;; Notes minsts[i] down to minsts[0] (block start `bs`), defs before uses of each instruction.
-(def xa-air-ra-rng-insts (minsts i bs rng)
-  (if (fx< i 0)
-    rng
-    (let* ((mi (vec-ref minsts i))
-           (ipos (fx+ bs (fx* 2 (fx+ i 1)))))
-      (xa-air-ra-rng-insts minsts (fx- i 1) bs
-        (xa-air-ra-rng-uses (xa-air-ra-minst-uses mi) ipos (xa-air-ra-rng-defs (xa-air-ra-minst-defs mi) ipos rng))))))
+;; Closes at `bs` the runs of the live-in vregs `a` that are not live out of the previous block (local runs emit a
+;; segment; parameters are already closed); returns `(vec rng lout nloc)`, `nloc` counting the local runs closed.
+(def xa-air-ra-rngl-close-ins (a bs params rng lm lout nloc)
+  (if (null a)
+    (vec rng lout nloc)
+    (let* ((v (car a))
+           (h (get lm v)))
+      (cond
+        ((not (null h)) (xa-air-ra-rngl-close-ins (cdr a) bs params rng lm (cons (cons v (cons bs h)) lout) (fx+ nloc 1)))
+        ((xa-air-ra-memq-int v params) (xa-air-ra-rngl-close-ins (cdr a) bs params rng lm lout nloc))
+        (t (xa-air-ra-rngl-close-ins (cdr a) bs params (xa-air-ra-rng-close v bs bs rng) lm lout nloc))))))
 
 ;; Opens runs for every vreg of `vids` at `hi`.
 (def xa-air-ra-rng-open-vids (vids hi rng)
   (if (null vids) rng (xa-air-ra-rng-open-vids (cdr vids) hi (xa-air-ra-rng-open (car vids) hi rng))))
 
-;; Closes the runs of every vreg of `vids` at block start `bs` (a never-sighted one covers [bs, hi0]).
-(def xa-air-ra-rng-close-vids (vids bs hi0 rng)
-  (if (null vids) rng (xa-air-ra-rng-close-vids (cdr vids) bs hi0 (xa-air-ra-rng-close (car vids) bs hi0 rng))))
-
-;; Block boundary at `bs`: merges the sorted live-in set `a` of the block starting there with the sorted live-out set
-;; `b` of the block before it (ending at `hi` + 1). A run in both stays open; one only live-in closes at `bs`; a vreg
-;; only live-out opens a run at `hi`.
-(def xa-air-ra-rng-boundary (a b bs hi rng)
+;; Block boundary at `bs`: merges the sorted live-in set `a` of the block starting there (local runs `lm`) with the
+;; sorted live-out set `b` of the block before it (ending at `hi` + 1). A run in both stays open (a local one moves into
+;; `rng`), one only live-in closes at `bs`, a vreg only live-out opens a run at `hi`. Returns `(vec rng lout nloc)`.
+(def xa-air-ra-rngl-boundary (a b bs hi params rng lm lout nloc)
   (cond
-    ((null a) (xa-air-ra-rng-open-vids b hi rng))
-    ((null b) (xa-air-ra-rng-close-vids a bs bs rng))
-    ((fx= (car a) (car b)) (xa-air-ra-rng-boundary (cdr a) (cdr b) bs hi (xa-air-ra-rng-open (car a) hi rng)))
-    ((fx< (car a) (car b)) (xa-air-ra-rng-boundary (cdr a) b bs hi (xa-air-ra-rng-close (car a) bs bs rng)))
-    (t (xa-air-ra-rng-boundary a (cdr b) bs hi (xa-air-ra-rng-open (car b) hi rng)))))
+    ((null a) (vec (xa-air-ra-rng-open-vids b hi rng) lout nloc))
+    ((null b) (xa-air-ra-rngl-close-ins a bs params rng lm lout nloc))
+    ((fx= (car a) (car b))
+     (let* ((v (car a))
+            (h (get lm v)))
+       (cond
+         ((not (null h))
+          (xa-air-ra-rngl-boundary (cdr a) (cdr b) bs hi params (xa-air-ra-rngl-transfer v h rng) lm lout (fx+ nloc 1)))
+         ((xa-air-ra-memq-int v params)
+          (xa-air-ra-rngl-boundary (cdr a) (cdr b) bs hi params (xa-air-ra-rng-open v hi rng) lm lout nloc))
+         (t (xa-air-ra-rngl-boundary (cdr a) (cdr b) bs hi params rng lm lout nloc)))))
+    ((fx< (car a) (car b))
+     (let* ((v (car a))
+            (h (get lm v)))
+       (cond
+         ((not (null h))
+          (xa-air-ra-rngl-boundary (cdr a) b bs hi params rng lm (cons (cons v (cons bs h)) lout) (fx+ nloc 1)))
+         ((xa-air-ra-memq-int v params) (xa-air-ra-rngl-boundary (cdr a) b bs hi params rng lm lout nloc))
+         (t (xa-air-ra-rngl-boundary (cdr a) b bs hi params (xa-air-ra-rng-close v bs bs rng) lm lout nloc)))))
+    (t (xa-air-ra-rngl-boundary a (cdr b) bs hi params (xa-air-ra-rng-open (car b) hi rng) lm lout nloc))))
 
-;; Walks `rord`, the reversed linear block order (instructions, parameters, then the boundary with the block before).
-(def xa-air-ra-rng-blks (rord blks live-in live-out blk-spans rng)
+;; Local runs of `ks` (keys of `lm`) not in the sorted live-in set `ins` (only with inconsistent liveness): they stay
+;; open into the previous block (moved into `rng`), or close at position 0 after the entry block (`entry-p`, segments).
+(def xa-air-ra-rngl-leftovers (ks ins lm entry-p rng lout)
+  (cond
+    ((null ks) (cons rng lout))
+    ((xa-air-ra-memq-int (car ks) ins) (xa-air-ra-rngl-leftovers (cdr ks) ins lm entry-p rng lout))
+    (entry-p
+     (xa-air-ra-rngl-leftovers (cdr ks) ins lm entry-p rng (cons (cons (car ks) (cons 0 (get lm (car ks)))) lout)))
+    (t (xa-air-ra-rngl-leftovers (cdr ks) ins lm entry-p (xa-air-ra-rngl-transfer (car ks) (get lm (car ks)) rng) lout))))
+
+;; Walks `rord`, the reversed linear block order (instructions, parameters, then the boundary with the block before),
+;; threading the range map `rng` and the local segments `lout`; returns `(rng . lout)`.
+(def xa-air-ra-rng-blks (rord blks live-in live-out blk-spans rng lout)
   (if (null rord)
-    rng
+    (cons rng lout)
     (let* ((bid (car rord))
            (bs (car (get blk-spans bid)))
            (blk (vec-ref blks bid))
            (minsts (xa-air-ra-mblk-minsts blk))
-           (rng1 (xa-air-ra-rng-close-vids (xa-air-ra-mblk-params blk) bs (fx+ bs 1)
-                   (xa-air-ra-rng-insts minsts (fx- (vec-len minsts) 1) bs rng)))
-           (nxt (cdr rord)))
-      (xa-air-ra-rng-blks nxt blks live-in live-out blk-spans
-        (if (null nxt)
-          (xa-air-ra-rng-close-vids (vec-ref live-in bid) bs bs rng1)
-          (xa-air-ra-rng-boundary (vec-ref live-in bid) (vec-ref live-out (car nxt)) bs (fx- bs 1) rng1))))))
+           (n (vec-len minsts))
+           (params (xa-air-ra-mblk-params blk))
+           (r1 (if (fx= n 0)
+                 (vec rng (map) lout)
+                 (xa-air-ra-rngl-insts minsts (fx- n 1) bs 0 (xa-air-ra-minst-defs (vec-ref minsts (fx- n 1)))
+                   (fx+ bs (fx* 2 n)) rng (map) lout)))
+           (r2 (xa-air-ra-rngl-params params bs (vec-ref r1 0) (vec-ref r1 1) (vec-ref r1 2)))
+           (lm (vec-ref r2 1))
+           (ins (vec-ref live-in bid))
+           (nxt (cdr rord))
+           (r3 (if (null nxt)
+                 (xa-air-ra-rngl-close-ins ins bs params (vec-ref r2 0) lm (vec-ref r2 2) 0)
+                 (xa-air-ra-rngl-boundary ins (vec-ref live-out (car nxt)) bs (fx- bs 1) params
+                   (vec-ref r2 0) lm (vec-ref r2 2) 0)))
+           (r4 (if (fx< (vec-ref r3 2) (map-len lm))
+                 (xa-air-ra-rngl-leftovers (map-keys lm) ins lm (null nxt) (vec-ref r3 0) (vec-ref r3 1))
+                 (cons (vec-ref r3 0) (vec-ref r3 1)))))
+      (xa-air-ra-rng-blks nxt blks live-in live-out blk-spans (car r4) (cdr r4)))))
 
-;; Live range map of a multi-block function (see the section comment).
+;; Live ranges of a multi-block function (see the section comment): `(rng . segs)`, the range map of the runs crossing
+;; a block boundary and the block-local segments `(vid lo . hi)` sorted by vid (ascending positions per vid).
 (def xa-air-ra-rng-build (rord blks live-in live-out blk-spans)
-  (let ((b0 (car rord)))
-    (xa-air-ra-rng-blks rord blks live-in live-out blk-spans
-      (xa-air-ra-rng-open-vids (vec-ref live-out b0) (fx- (cdr (get blk-spans b0)) 1) (map)))))
+  (let* ((b0 (car rord))
+         (r (xa-air-ra-rng-blks rord blks live-in live-out blk-spans
+              (xa-air-ra-rng-open-vids (vec-ref live-out b0) (fx- (cdr (get blk-spans b0)) 1) (map)) nil)))
+    (cons (car r) (xa-air-ra-sort-car (cdr r)))))
+
+;; Union of two ascending range lists, merging overlapping or adjacent (hi + 1 >= lo) ranges.
+(def xa-air-ra-rng-union (a b acc)
+  (if (and (null a) (null b))
+    (reverse acc)
+    (let* ((take-a (or (null b) (and (pairp a) (fx<= (car (car a)) (car (car b))))))
+           (r (if take-a (car a) (car b))))
+      (xa-air-ra-rng-union (if take-a (cdr a) a) (if take-a b (cdr b))
+        (if (and (pairp acc) (fx>= (fx+ (cdr (car acc)) 1) (car r)))
+          (cons (cons (car (car acc)) (xa-air-ra-max2 (cdr (car acc)) (cdr r))) (cdr acc))
+          (cons r acc))))))
+
+;; The leading local segments of `vid` in `segs` as an ascending range list (in reverse in `acc` until done).
+(def xa-air-ra-lseg-take (segs vid acc)
+  (if (and (pairp segs) (fx= (car (car segs)) vid))
+    (xa-air-ra-lseg-take (cdr segs) vid (cons (cdr (car segs)) acc))
+    (reverse acc)))
+
+;; Largest end of the ranges `rs`, at least `m`.
+(def xa-air-ra-ranges-max-hi (rs m)
+  (if (null rs) m (xa-air-ra-ranges-max-hi (cdr rs) (xa-air-ra-max2 m (cdr (car rs))))))
+
+;; Ranges and last position `(rs . emax)` of a vreg from its range map entry `rent` (or nil) and its block-local
+;; segments `locs` (an ascending range list, or nil).
+(def xa-air-ra-rng-join (rent locs)
+  (cond
+    ((null locs) (if (null rent) nil (cons (xa-air-ra-rng-final rent) (vec-ref rent 3))))
+    ((null rent)
+     (if (null (cdr locs))
+       (cons locs (cdr (car locs)))
+       (let ((u (xa-air-ra-rng-union locs nil nil))) (cons u (xa-air-ra-ranges-max-hi u -1)))))
+    (t
+     (cons (xa-air-ra-rng-union (xa-air-ra-rng-final rent) locs nil)
+           (xa-air-ra-ranges-max-hi locs (vec-ref rent 3))))))
 
 ;; Final ascending ranges of a range map entry (a still-open run closes at position 0).
 (def xa-air-ra-rng-final (ent)
@@ -2320,105 +2791,236 @@
 (def xa-air-ra-cc-want (ds cand m)
   (if (null ds) m (xa-air-ra-cc-want (cdr ds) cand (put (put m (car ds) t) (get cand (car ds)) t))))
 
-;; Adds one definition to the count of every vreg of `vids` that is in `want`.
-(def xa-air-ra-cc-icount-vids (vids want m)
+;; Definition counts of the `want` vregs among the defined vregs `dlist` (every instruction def and block parameter of
+;; the interval walk, in any order).
+(def xa-air-ra-cc-count-list (dlist want m)
   (cond
-    ((null vids) m)
-    ((has want (car vids))
-     (let ((c (get m (car vids))))
-       (xa-air-ra-cc-icount-vids (cdr vids) want (put m (car vids) (if (null c) 1 (fx+ c 1))))))
-    (t (xa-air-ra-cc-icount-vids (cdr vids) want m))))
-
-;; Adds one definition to the count of every operand vreg of `opnds` that is in `want`.
-(def xa-air-ra-cc-icount-opnds (opnds want m)
-  (if (null opnds)
-    m
-    (let ((v (xa-air-ra-opnd-vid (car opnds))))
-      (xa-air-ra-cc-icount-opnds (cdr opnds) want
-        (if (has want v) (let ((c (get m v))) (put m v (if (null c) 1 (fx+ c 1)))) m)))))
-
-;; Definition counts of the `want` vregs among minsts[i..n).
-(def xa-air-ra-cc-icount-insts (minsts i n want m)
-  (if (fx>= i n)
-    m
-    (xa-air-ra-cc-icount-insts minsts (fx+ i 1) n want
-      (xa-air-ra-cc-icount-opnds (xa-air-ra-minst-defs (vec-ref minsts i)) want m))))
-
-;; Definition counts (parameters and instruction defs) of the `want` vregs over the block order.
-(def xa-air-ra-cc-icount-blks (ord blks want m)
-  (if (null ord)
-    m
-    (let* ((blk (vec-ref blks (car ord)))
-           (minsts (xa-air-ra-mblk-minsts blk)))
-      (xa-air-ra-cc-icount-blks (cdr ord) blks want
-        (xa-air-ra-cc-icount-insts minsts 0 (vec-len minsts) want
-          (xa-air-ra-cc-icount-vids (xa-air-ra-mblk-params blk) want m))))))
+    ((null dlist) m)
+    ((has want (car dlist))
+     (let ((c (get m (car dlist))))
+       (xa-air-ra-cc-count-list (cdr dlist) want (put m (car dlist) (if (null c) 1 (fx+ c 1))))))
+    (t (xa-air-ra-cc-count-list (cdr dlist) want m))))
 
 ;; True when candidate `d` is a qualifying pure copy: it and its source are each defined exactly once.
 (def xa-air-ra-cc-valid-p (d cand cnt)
   (let ((u (get cand d)))
     (and (not (null u)) (equal (get cnt d) 1) (equal (get cnt u) 1))))
 
-;; Class root reached from `v` through qualifying copies in at most `k` hops, or nil when the chain is deeper (that copy
-;; then forms its own class). The checker's xa-air-ra-chk-cc-follow applies the same limit, so both agree on every class.
+;; Class root of qualifying copy `v`: follows copy sources while they qualify, at most `k` hops (the checker's
+;; xa-air-ra-chk-cc-follow bound); nil when the chain is longer, which leaves the copy a class of its own.
 (def xa-air-ra-cc-follow (v cand cnt k)
   (cond
     ((not (xa-air-ra-cc-valid-p v cand cnt)) v)
     ((fx<= k 0) nil)
     (t (xa-air-ra-cc-follow (get cand v) cand cnt (fx- k 1)))))
 
-;; Root map entries for the qualifying copies among `ds` (none for a copy more than 64 hops from its root).
-(def xa-air-ra-cc-roots-loop (ds cand cnt m)
-  (if (null ds)
+;; Prepends root events `(d . root)` for the qualifying copies among `ds` (copies whose root lies more than 64 hops away
+;; get none).
+(def xa-air-ra-cc-roots-loop (ds cand cnt acc)
+  (cond
+    ((null ds) acc)
+    ((xa-air-ra-cc-valid-p (car ds) cand cnt)
+     (let ((r (xa-air-ra-cc-follow (car ds) cand cnt 64)))
+       (xa-air-ra-cc-roots-loop (cdr ds) cand cnt (if (null r) acc (cons (cons (car ds) r) acc)))))
+    (t (xa-air-ra-cc-roots-loop (cdr ds) cand cnt acc))))
+
+;; Copy-class roots as vid-sorted `(vid . root)` events from the candidate copies `cand` (`d -> u`: a copy op with one
+;; def and one use, collected by the interval walk with their defs in `cand-l`); definitions are counted (over the
+;; walk's `dlist`) only for vregs that take part in a candidate.
+(def xa-air-ra-cc-roots (cand cand-l dlist)
+  (if (null cand-l)
+    nil
+    (xa-air-ra-sort-car
+      (xa-air-ra-cc-roots-loop cand-l cand (xa-air-ra-cc-count-list dlist (xa-air-ra-cc-want cand-l cand (map)) (map)) nil))))
+
+;; ---------------------------------------------------------------------------
+;; Compact crossing scan (allocator path). Per live range, the kind bits and register clobber masks of the interesting
+;; positions strictly inside it are OR-ed with O(1) range queries on sparse tables, so a long-lived value costs
+;; O(#ranges) instead of materializing every crossed position (quadratic in call-heavy functions). Records built this
+;; way hold `(vec any-p csp-p)` as crossed positions (live across anything at all; across some cold safepoint, whose
+;; positions the save plan recomputes from the ranges only for values left in caller-saved registers) and their clobber
+;; mask in slot 16; the checker's records keep the explicit position lists.
+;; ---------------------------------------------------------------------------
+
+;; Next sparse-table level from `v`: `w[i] = v[i] | v[i + half]` for i in [0, n - half).
+(def xa-air-ra-st-level (v half i n acc)
+  (if (fx>= (fx+ i half) n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-ra-st-level v half (fx+ i 1) n (cons (fxor (vec-ref v i) (vec-ref v (fx+ i half))) acc))))
+
+;; Remaining levels from `prev` (level j-1, `half` = 2^(j-1)) while the next one is non-empty.
+(def xa-air-ra-st-build-loop (prev half acc)
+  (if (fx>= half (vec-len prev))
+    (reverse acc)
+    (let ((w (xa-air-ra-st-level prev half 0 (vec-len prev) nil)))
+      (xa-air-ra-st-build-loop w (fx* half 2) (cons w acc)))))
+
+;; Range-OR sparse table of fixnum vector `v`: a vector of levels, level j holding the OR of each window of 2^j elements.
+(def xa-air-ra-st-build (v)
+  (xa-air-list-to-vec (xa-air-ra-st-build-loop v 1 (list v))))
+
+;; floor(log2 n) for n >= 1.
+(def xa-air-ra-ilog2 (n acc)
+  (if (fx<= n 1) acc (xa-air-ra-ilog2 (fxshr n 1) (fx+ acc 1))))
+
+;; OR of the table's base elements [lo, hi) (lo < hi) from two overlapping power-of-two windows.
+(def xa-air-ra-st-query (st lo hi)
+  (let* ((j (xa-air-ra-ilog2 (fx- hi lo) 0))
+         (lv (vec-ref st j)))
+    (fxor (vec-ref lv lo) (vec-ref lv (fx- hi (fxshl 1 j))))))
+
+;; Clobber masks of the interesting positions `ipv[k..n)`: every caller-saved register at a call or default safepoint
+;; (`csp-v`), plus the registers explicitly clobbered there (`pos-mask`, nil when none).
+(def xa-air-ra-xq-pos-masks (ipv k n csp-v pos-mask caller acc)
+  (if (fx>= k n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((p (vec-ref ipv k))
+           (m0 (if (xa-air-ra-vec-has-p csp-v p) caller 0))
+           (pm (if (null pos-mask) nil (get pos-mask p))))
+      (xa-air-ra-xq-pos-masks ipv (fx+ k 1) n csp-v pos-mask caller (cons (if (null pm) m0 (fxor m0 pm)) acc)))))
+
+;; Next-position table for positions `p..maxp`: the index of the first interesting position of `ipv` above each one.
+(def xa-air-ra-xq-next-loop (ipv n k p maxp acc)
+  (cond
+    ((fx> p maxp) (xa-air-list-to-vec (reverse acc)))
+    ((and (fx< k n) (fx<= (vec-ref ipv k) p)) (xa-air-ra-xq-next-loop ipv n (fx+ k 1) p maxp acc))
+    (t (xa-air-ra-xq-next-loop ipv n k (fx+ p 1) maxp (cons k acc)))))
+
+;; Compact crossing context `(vec ipv n kind-table mask-table nil next-v)` from the crossing context `xpc` (non-nil),
+;; the clobber structure `clob-map` of `target` and the function's last position `maxp` (`next-v[p]` = index of the
+;; first interesting position above p).
+(def xa-air-ra-xq-context (xpc clob-map target maxp)
+  (let* ((ipv (vec-ref xpc 0))
+         (n (vec-len ipv))
+         (exp-m (vec-ref clob-map 2))
+         (pos-mask (if (fx= (map-len exp-m) 0)
+                     nil
+                     (xa-air-ra-lx-pos-masks (map-keys exp-m) exp-m (xa-air-ra-tgt-reg-idx-map target) (map)))))
+    (vec ipv n (xa-air-ra-st-build (vec-ref xpc 1))
+         (xa-air-ra-st-build (xa-air-ra-xq-pos-masks ipv 0 n (vec-ref clob-map 1) pos-mask (xa-air-ra-tgt-caller-mask target) nil))
+         nil
+         (xa-air-ra-xq-next-loop ipv n 0 0 maxp nil))))
+
+;; Crossing scan of ascending live ranges `rs` against the compact context (`nv` its next-position table, `n` the number
+;; of interesting positions): `(vec kind-bits any-p clobber-mask)`. A range [lo, hi] crosses the positions with indices
+;; [next(lo), next(hi - 1)).
+(def xa-air-ra-xq-ranges (rs nv n kt mt bits any mask)
+  (if (null rs)
+    (vec bits any mask)
+    (let ((lo (car (car rs)))
+          (hi (cdr (car rs))))
+      (if (fx< (fx- hi lo) 2)
+        (xa-air-ra-xq-ranges (cdr rs) nv n kt mt bits any mask)
+        (let ((k0 (vec-ref nv lo))
+              (k1 (vec-ref nv (fx- hi 1))))
+          (if (fx< k0 k1)
+            (xa-air-ra-xq-ranges (cdr rs) nv n kt mt (fxor bits (xa-air-ra-st-query kt k0 k1)) t
+              (fxor mask (xa-air-ra-st-query mt k0 k1)))
+            (xa-air-ra-xq-ranges (cdr rs) nv n kt mt bits any mask)))))))
+
+;; Cold-safepoint positions of the sorted vector `cv` strictly inside the ascending ranges `rs`, ascending.
+(def xa-air-ra-xq-csps (rs cv acc)
+  (if (null rs)
+    (reverse acc)
+    (xa-air-ra-xq-csps (cdr rs) cv
+      (xa-air-ra-xq-csps-scan cv (xa-air-ra-vec-first-gt cv (car (car rs)) 0 (vec-len cv)) (cdr (car rs)) acc))))
+
+;; Prepends the positions `cv[k..]` below `hi`.
+(def xa-air-ra-xq-csps-scan (cv k hi acc)
+  (if (or (fx>= k (vec-len cv)) (fx>= (vec-ref cv k) hi))
+    acc
+    (xa-air-ra-xq-csps-scan cv (fx+ k 1) hi (cons (vec-ref cv k) acc))))
+
+;; True when the interval is live across some call, safepoint or clobbering instruction (compact, list or span form).
+(def xa-air-ra-iv-crosses-any-p (iv)
+  (let ((xp (xa-air-ra-iv-xp iv)))
+    (if (vecp xp) (vec-ref xp 0) (not (null xp)))))
+
+;; Folds vid-sorted hint events into a map `vid -> hint` (`kind`: 'first, 'tied, 'uniq or 'segs; the fallback for vregs
+;; whose ids are not their indices).
+(def xa-air-ra-ev-to-map (evs kind m)
+  (if (null evs)
     m
-    (let ((r (if (xa-air-ra-cc-valid-p (car ds) cand cnt) (xa-air-ra-cc-follow (car ds) cand cnt 64) nil)))
-      (xa-air-ra-cc-roots-loop (cdr ds) cand cnt (if (null r) m (put m (car ds) r))))))
+    (let* ((vid (car (car evs)))
+           (v (cond
+                ((eq kind 'tied) (xa-air-ra-ev-tied evs vid nil))
+                ((eq kind 'uniq) (xa-air-ra-ev-uniq evs vid nil))
+                ((eq kind 'segs) (xa-air-ra-lseg-take evs vid nil))
+                (t (xa-air-ra-ev-first evs vid)))))
+      (xa-air-ra-ev-to-map (xa-air-ra-ev-drop-eq evs vid) kind (if (null v) m (put m vid v))))))
 
-;; Copy-class root map `vid -> root` from the candidate copies `cand` (`d -> u`: a copy op with one def and one use,
-;; collected by the interval walk); definitions are counted only for vregs that take part in a candidate.
-(def xa-air-ra-cc-roots (ord blks cand)
-  (let ((ds (map-keys cand)))
-    (if (null ds)
-      cand
-      (xa-air-ra-cc-roots-loop ds cand
-        (xa-air-ra-cc-icount-blks ord blks (xa-air-ra-cc-want ds cand (map)) (map))
-        (map)))))
-
-;; Materializes the final list of interval records with hole-aware safepoint/call crossing flags and crossed positions.
-(def xa-air-ra-iv-build-list-loop (vregs i n spans fixed-m tied-m arena-m must-spill-m xpc ecp rng croots
-                                   has-fixed has-tied has-arena has-ms acc)
+;; Materializes the final list of interval records with hole-aware safepoint/call crossing flags and crossed positions
+;; (compact form with a clobber mask when `xq-mode` is set: `xq` the compact context, or nil without interesting
+;; positions; such records also carry the secondary tie in slot 17). The fixed/tied/edge-copy/copy-root/secondary-tie
+;; hints `fe te ie oe ce t2e` and the local range segments `le` are vid-sorted event lists zipped in vreg order while
+;; `zip-p` (returning 'restart at the first vreg whose id is not its index), else maps of the folded hints.
+(def xa-air-ra-iv-build-list-loop (vregs i n spans arena-m must-spill-m xpc rng has-arena has-ms xq-mode xq zip-p
+                                   fe te ie oe ce le t2e acc)
   (if (fx>= i n)
     (reverse acc)
     (let* ((vr (vec-ref vregs i))
            (vid (xa-air-ra-vreg-id vr))
            (rep (xa-air-ra-vreg-rep vr))
            (rent (if (null rng) nil (get rng vid)))
-           (rr (if (null rent) nil (xa-air-ra-rng-final rent)))
+           (l-p (and zip-p (pairp le) (fx= (car (car le)) vid)))
+           (locs (cond (l-p (xa-air-ra-lseg-take le vid nil)) (zip-p nil) (t (get le vid))))
+           (rj (if (null rng) nil (xa-air-ra-rng-join rent locs)))
+           (rr (if (null rj) nil (car rj)))
            (sph (if (null rng) (get spans vid) nil))
            (s (cond ((pairp rr) (car (car rr))) ((null sph) -1) (t (car sph))))
-           (e (cond ((pairp rr) (vec-ref rent 3)) ((null sph) -1) (t (cdr sph))))
-           (xr (if (or (null xpc) (fx< s 0))
-                 (cons 0 nil)
-                 (let ((ipv (vec-ref xpc 0)))
-                   (xa-air-ra-xp-ranges (if (pairp rr) rr (list (cons s e))) ipv (vec-ref xpc 1) (vec-len ipv) 0 nil))))
-           (cross-sp (not (fx= (fxand (car xr) 1) 0)))
-           (cross-call (or (not (fx= (fxand (car xr) 2) 0))
-                           (and (not (fx= (fxand (car xr) 4) 0)) (eq (xa-air-ra-rep-kind rep) 'simd))))
-           (fh (if has-fixed (get fixed-m vid) nil))
-           (th (if has-tied (get tied-m vid) nil))
+           (e (cond ((pairp rr) (cdr rj)) ((null sph) -1) (t (cdr sph))))
+           (rs (cond ((pairp rr) rr) ((fx< s 0) nil) (t (list (cons s e)))))
+           (xr (cond
+                 (xq-mode
+                  (if (or (null xq) (fx< s 0))
+                    (vec 0 nil 0)
+                    (xa-air-ra-xq-ranges rs (vec-ref xq 5) (vec-ref xq 1) (vec-ref xq 2) (vec-ref xq 3) 0 nil 0)))
+                 ((or (null xpc) (fx< s 0)) (cons 0 nil))
+                 (t
+                  (let ((ipv (vec-ref xpc 0)))
+                    (xa-air-ra-xp-ranges rs ipv (vec-ref xpc 1) (vec-len ipv) 0 nil)))))
+           (kbits (if xq-mode (vec-ref xr 0) (car xr)))
+           (cross-sp (not (fx= (fxand kbits 1) 0)))
+           (cross-call (or (not (fx= (fxand kbits 2) 0))
+                           (and (not (fx= (fxand kbits 4) 0)) (eq (xa-air-ra-rep-kind rep) 'simd))))
+           (xp (if xq-mode (vec (vec-ref xr 1) (not (fx= (fxand kbits 4) 0))) (cdr xr)))
+           (f-p (and zip-p (pairp fe) (fx= (car (car fe)) vid)))
+           (t-p (and zip-p (pairp te) (fx= (car (car te)) vid)))
+           (i-p (and zip-p (pairp ie) (fx= (car (car ie)) vid)))
+           (o-p (and zip-p (pairp oe) (fx= (car (car oe)) vid)))
+           (c-p (and zip-p (pairp ce) (fx= (car (car ce)) vid)))
+           (fh (cond (f-p (cdr (car fe))) (zip-p nil) (t (get fe vid))))
+           (th (cond (t-p (xa-air-ra-ev-tied te vid nil)) (zip-p nil) (t (get te vid))))
            (ah (if has-arena (get arena-m vid) nil))
-           (msh (if has-ms (has must-spill-m vid) nil)))
-      (xa-air-ra-iv-build-list-loop
-        vregs (fx+ i 1) n spans fixed-m tied-m arena-m must-spill-m xpc ecp rng croots
-        has-fixed has-tied has-arena has-ms
-        (cons (vec vid rep s e cross-sp cross-call fh th ah msh nil (cdr xr)
-                (if (null ecp) nil (get (car ecp) vid)) (if (null ecp) nil (get (cdr ecp) vid))
-                rr
-                (get croots vid))
-              acc)))))
+           (msh (if has-ms (has must-spill-m vid) nil))
+           (ein (cond (i-p (xa-air-ra-ev-uniq ie vid nil)) (zip-p nil) (t (get ie vid))))
+           (eout (cond (o-p (xa-air-ra-ev-uniq oe vid nil)) (zip-p nil) (t (get oe vid))))
+           (cr (cond (c-p (cdr (car ce))) (zip-p nil) (t (get ce vid))))
+           (t2-p (and zip-p (pairp t2e) (fx= (car (car t2e)) vid)))
+           (t2 (cond (t2-p (cdr (car t2e))) (zip-p nil) (t (get t2e vid)))))
+      (if (and zip-p (not (fx= vid i)))
+        'restart
+        (xa-air-ra-iv-build-list-loop
+          vregs (fx+ i 1) n spans arena-m must-spill-m xpc rng has-arena has-ms xq-mode xq zip-p
+          (if f-p (xa-air-ra-ev-drop-eq (cdr fe) vid) fe)
+          (if t-p (xa-air-ra-ev-drop-eq (cdr te) vid) te)
+          (if i-p (xa-air-ra-ev-drop-eq (cdr ie) vid) ie)
+          (if o-p (xa-air-ra-ev-drop-eq (cdr oe) vid) oe)
+          (if c-p (xa-air-ra-ev-drop-eq (cdr ce) vid) ce)
+          (if l-p (xa-air-ra-ev-drop-eq (cdr le) vid) le)
+          (if t2-p (xa-air-ra-ev-drop-eq (cdr t2e) vid) t2e)
+          (cons (if xq-mode
+                  (vec vid rep s e cross-sp cross-call fh th ah msh nil xp ein eout rs cr (vec-ref xr 2) t2)
+                  (vec vid rep s e cross-sp cross-call fh th ah msh nil xp ein eout rs cr))
+                acc))))))
 
 ;; Builds full `ra-ivinfo` (intervals, flag ranges, safepoints, calls, clobbers, arena exits), with a fast single-block bypass.
 (def xa-air-ra-build-intervals-core (mfn order live-in live-out single-blk-p)
+  (xa-air-ra-build-intervals-tgt mfn order live-in live-out single-blk-p nil))
+
+;; xa-air-ra-build-intervals-core for the allocator of `target` (nil: the checker's explicit records): the records get
+;; the compact crossing form with clobber masks and the bundle carries the clobber structure (slot 12).
+(def xa-air-ra-build-intervals-tgt (mfn order live-in live-out single-blk-p target)
   (let* ((vregs (xa-air-ra-mfn-vregs mfn))
          (blks (xa-air-ra-mfn-blks mfn))
          (acfg (if single-blk-p
@@ -2431,11 +3033,10 @@
          (must-spill-m (if (or single-blk-p (null (xa-air-ra-mfn-has-catch mfn)))
                          (map)
                          (xa-air-ra-compute-must-spill-loop blks order live-in (map))))
+         (x64-p (and (not (null target)) (equal (xa-air-ra-tgt-name target) "x86-64")))
          (wres (xa-air-ra-iv-walk-blks
                  order blks live-in live-out id-map arena-in 0 single-blk-p
-                 (map) (map) (map) (map) (map) nil nil nil nil nil nil (map)))
-         (fixed-m (vec-ref wres 1))
-         (tied-m (vec-ref wres 2))
+                 (map) nil nil (map) (map) nil nil nil nil nil nil (map) nil nil nil nil x64-p nil))
          (arena-m (vec-ref wres 3))
          (fr-list (vec-ref wres 4))
          (sp-list (vec-ref wres 5))
@@ -2446,20 +3047,38 @@
          (blk-spans (vec-ref wres 10))
          ;; Multi-block spans are the hulls of the exact live ranges (xa-air-ra-rng-build), single-block ones come from the
          ;; reverse walk.
-         (rng (if single-blk-p nil (xa-air-ra-rng-build (reverse order) blks live-in live-out blk-spans)))
+         (rngs (if single-blk-p nil (xa-air-ra-rng-build (reverse order) blks live-in live-out blk-spans)))
+         (rng (if single-blk-p nil (car rngs)))
+         (segs (if single-blk-p nil (cdr rngs)))
          (spans1 (if single-blk-p
                    (xa-air-ra-iv-rev-blks (reverse order) blks live-in live-out blk-spans (vec-ref wres 0) (map))
                    nil))
-         (csp-list (xa-air-ra-csp-positions order blks blk-spans nil))
+         (csp-list (vec-ref wres 12))
          (xpc (xa-air-ra-xp-context sp-list call-list clob-list csp-list))
-         (ecp (if single-blk-p nil (xa-air-ra-ec-partner-maps order blks (map) (map))))
-         (croots (xa-air-ra-cc-roots order blks (vec-ref wres 11)))
-         (ivs (xa-air-ra-iv-build-list-loop
-                vregs 0 (vec-len vregs) spans1 fixed-m tied-m arena-m must-spill-m xpc ecp rng croots
-                (fx> (map-len fixed-m) 0) (fx> (map-len tied-m) 0)
-                (fx> (map-len arena-m) 0) (fx> (map-len must-spill-m) 0)
-                nil)))
-    (vec 'ra-ivinfo ivs fr-list sp-list call-list clob-list ae-list blk-spans must-spill-m fclob-list csp-list)))
+         (clob-map (if (null target) nil (xa-air-ra-build-clob-map target sp-list call-list clob-list)))
+         (xq (if (or (null target) (null xpc)) nil (xa-air-ra-xq-context xpc clob-map target (vec-ref wres 16))))
+         (ecp (if single-blk-p (cons nil nil) (xa-air-ra-ec-partner-maps order blks nil nil)))
+         (fixed-ev (xa-air-ra-sort-car (reverse (vec-ref wres 1))))
+         (tied-ev (xa-air-ra-sort-car (reverse (vec-ref wres 2))))
+         (tied2-ev (xa-air-ra-sort-car (reverse (vec-ref wres 17))))
+         (croots (xa-air-ra-cc-roots (vec-ref wres 11) (vec-ref wres 15) (vec-ref wres 14)))
+         (nv (vec-len vregs))
+         (has-arena (fx> (map-len arena-m) 0))
+         (has-ms (fx> (map-len must-spill-m) 0))
+         (ivs0 (xa-air-ra-iv-build-list-loop
+                 vregs 0 nv spans1 arena-m must-spill-m xpc rng has-arena has-ms (not (null target)) xq t
+                 fixed-ev tied-ev (car ecp) (cdr ecp) croots segs tied2-ev nil))
+         ;; Vreg ids not equal to their indices: look the folded hints up in maps instead.
+         (ivs (if (eq ivs0 'restart)
+                (xa-air-ra-iv-build-list-loop
+                  vregs 0 nv spans1 arena-m must-spill-m xpc rng has-arena has-ms (not (null target)) xq nil
+                  (xa-air-ra-ev-to-map fixed-ev 'first (map)) (xa-air-ra-ev-to-map tied-ev 'tied (map))
+                  (xa-air-ra-ev-to-map (car ecp) 'uniq (map)) (xa-air-ra-ev-to-map (cdr ecp) 'uniq (map))
+                  (xa-air-ra-ev-to-map croots 'first (map)) (xa-air-ra-ev-to-map segs 'segs (map))
+                  (xa-air-ra-ev-to-map tied2-ev 'first (map)) nil)
+                ivs0)))
+    (vec 'ra-ivinfo ivs fr-list sp-list call-list clob-list ae-list blk-spans must-spill-m fclob-list csp-list
+         (vec-ref wres 13) clob-map)))
 
 ;; Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 (def xa-air-ra-build-intervals (mfn order live-in live-out)
@@ -2895,47 +3514,21 @@
 ;; variable shift count in rcx). The backend saves and restores that register around the instruction when another live
 ;; value occupies it, so linear scan avoids handing it to intervals live across such positions when another fits.
 
-;; Prepends `(ipos . vid)` under the register of every fixed-register use among `uses`.
-(def xa-air-ra-soft-uses (uses ipos m)
-  (if (null uses)
+;; Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
+;; position order.
+(def xa-air-ra-soft-group (evs m)
+  (if (null evs)
     m
-    (let* ((u (car uses))
-           (con (xa-air-ra-opnd-con u)))
-      (xa-air-ra-soft-uses (cdr uses) ipos
-        (if (and (pairp con) (eq (car con) 'fixed))
-          (put m (nth 1 con) (cons (cons ipos (xa-air-ra-opnd-vid u)) (get m (nth 1 con))))
-          m)))))
+    (let* ((ev (car evs))
+           (r (car ev)))
+      (xa-air-ra-soft-group (cdr evs) (put m r (cons (cdr ev) (get m r)))))))
 
-;; Collects the fixed-register uses of one block's non-call instructions (block start `bs`).
-(def xa-air-ra-soft-insts (minsts i n bs m)
-  (if (fx>= i n)
-    m
-    (let ((mi (vec-ref minsts i)))
-      (xa-air-ra-soft-insts minsts (fx+ i 1) n bs
-        (if (fx= (fxand (xa-air-ra-minst-flags mi) 2) 0)
-          (xa-air-ra-soft-uses (xa-air-ra-minst-uses mi) (fx+ bs (fx* 2 (fx+ i 1))) m)
-          m)))))
-
-;; Collects fixed-register uses over the linear block order (latest first per register).
-(def xa-air-ra-soft-blks (ord blks blk-spans m)
-  (if (null ord)
-    m
-    (let* ((bid (car ord))
-           (bsp (get blk-spans bid))
-           (minsts (xa-air-ra-mblk-minsts (vec-ref blks bid))))
-      (xa-air-ra-soft-blks (cdr ord) blks blk-spans
-        (if (null bsp) m (xa-air-ra-soft-insts minsts 0 (vec-len minsts) (car bsp) m))))))
-
-;; Reverses every register's `(pos . vid)` list into ascending position order.
-(def xa-air-ra-soft-asc (regs m out)
-  (if (null regs) out (xa-air-ra-soft-asc (cdr regs) m (put out (car regs) (reverse (get m (car regs)))))))
-
-;; Extends a clobber structure with the soft fixed-operand map of `mfn` (element 3; unchanged when there is none).
-(def xa-air-ra-clob-map-with-soft (clob-map mfn order blk-spans)
-  (let ((m (xa-air-ra-soft-blks order (xa-air-ra-mfn-blks mfn) blk-spans (map))))
-    (if (fx= (map-len m) 0)
-      clob-map
-      (vec (vec-ref clob-map 0) (vec-ref clob-map 1) (vec-ref clob-map 2) (xa-air-ra-soft-asc (map-keys m) m (map))))))
+;; Extends a clobber structure with the soft fixed-operand map built from the interval walk's soft uses `soft-l`
+;; (element 3; unchanged when there is none).
+(def xa-air-ra-clob-map-with-soft (clob-map soft-l)
+  (if (null soft-l)
+    clob-map
+    (vec (vec-ref clob-map 0) (vec-ref clob-map 1) (vec-ref clob-map 2) (xa-air-ra-soft-group soft-l (map)))))
 
 ;; Tests via binary search whether physical register `preg` is clobbered strictly inside live interval `(s, e)`.
 (def xa-air-ra-reg-clobbered-p (preg s e clob-map)
@@ -2984,46 +3577,13 @@
       (xa-air-ra-reg-clobbered-p preg (xa-air-ra-iv-start iv) (xa-air-ra-iv-end iv) clob-map)
       (xa-air-ra-reg-clobbered-at-p preg xp clob-map))))
 
-;; Allowed candidate register list for an interval (never pinned, never reserved)
-;; Raw values crossing EITHER safepoint OR call cannot live in scratch / fp!
-;; When allow-raw-root-p is true (zero safepoints & max-stage==0 guaranteed),
-;; tgt-root (rbx/r14/r15 on x64) are saved/restored in raw area and unlocked for raw-int/ptr.
-(def xa-air-ra-cand-regs-opt (iv target allow-raw-root-p)
-  (let ((rk (xa-air-ra-rep-kind (xa-air-ra-iv-rep iv)))
-        (sp-p (xa-air-ra-iv-crosses-sp iv))
-        (call-p (xa-air-ra-iv-crosses-call iv))
-        (must-spill (xa-air-ra-iv-must-spill iv)))
-    (if must-spill
-      nil
-      (let ((protected-p (or sp-p call-p)))
-        (cond
-          ((eq rk 'val)
-           (if protected-p
-             (xa-air-ra-tgt-root target)
-             (xa-air-ra-tgt-val-unprot target)))
-          ((eq rk 'raw-int)
-           (cond
-             (protected-p
-              (if allow-raw-root-p
-                (xa-append-fast (xa-air-ra-tgt-rawsave target) (xa-air-ra-tgt-root target))
-                (xa-air-ra-tgt-rawsave target)))
-             (allow-raw-root-p
-              (xa-append-fast (xa-air-ra-tgt-raw-unprot target) (xa-air-ra-tgt-root target)))
-             (t (xa-air-ra-tgt-raw-unprot target))))
-          ((eq rk 'fp)
-           (if protected-p
-             (xa-air-ra-tgt-fpsave target)
-             (xa-air-ra-tgt-fp-unprot target)))
-          ((eq rk 'simd)
-           (if protected-p nil (xa-air-ra-tgt-fp target)))
-          (t nil))))))
-
-;; Returns candidate registers for an interval under default policy (root registers withheld from raw ints).
-(def xa-air-ra-cand-regs (iv target)
-  (xa-air-ra-cand-regs-opt iv target nil))
-
-;; Register occupancy: `active-regs` maps a physical register to its `(span-end . iv)` occupants. An occupant whose span
-;; ended before the current start `s` is expired; two intervals share a register when their live ranges are disjoint.
+;; ---------------------------------------------------------------------------
+;; Linear-scan core over register indices. A target numbers its allocatable registers (xa-air-ra-tgt-reg-names), so the
+;; scan keeps one occupancy list per register in a vector and decides clobbers with fixnum register masks: a candidate
+;; test is a vector read plus a bit test instead of string-keyed map lookups and per-position clobber searches. An
+;; occupancy entry is `(end rs . iv)` (span end, live ranges, interval). An entry whose end lies before the current
+;; start `s` is expired; two intervals share a register when their live ranges are disjoint.
+;; ---------------------------------------------------------------------------
 
 ;; True when two ascending closed range lists `((lo . hi) ...)` share a position.
 (def xa-air-ra-ranges-meet-p (a b)
@@ -3034,59 +3594,51 @@
     (t t)))
 
 ;; True when no unexpired occupant in `occ` has a live range meeting the ranges `rs` of an interval starting at `s`.
-(def xa-air-ra-occ-fits-p (occ rs s)
+(def xa-air-ra-lx-fits-p (occ rs s)
   (cond
     ((null occ) t)
-    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (xa-air-ra-iv-ranges (cdr (car occ))) rs)) nil)
-    (t (xa-air-ra-occ-fits-p (cdr occ) rs s))))
-
-;; True when interval `iv` (starting at `s`) can share physical register `preg` with all of its current occupants.
-(def xa-air-ra-reg-fits-p (preg iv s active-regs)
-  (xa-air-ra-occ-fits-p (get active-regs preg) (xa-air-ra-iv-ranges iv) s))
+    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs)) nil)
+    (t (xa-air-ra-lx-fits-p (cdr occ) rs s))))
 
 ;; True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
-(def xa-air-ra-occ-fits-class-p (occ rs s cls)
+(def xa-air-ra-lx-fits-class-p (occ rs s cls)
   (cond
     ((null occ) t)
     ((and (fx>= (car (car occ)) s)
-          (not (fx= (xa-air-ra-iv-class (cdr (car occ))) cls))
-          (xa-air-ra-ranges-meet-p (xa-air-ra-iv-ranges (cdr (car occ))) rs))
+          (not (fx= (xa-air-ra-iv-class (cdr (cdr (car occ)))) cls))
+          (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
      nil)
-    (t (xa-air-ra-occ-fits-class-p (cdr occ) rs s cls))))
+    (t (xa-air-ra-lx-fits-class-p (cdr occ) rs s cls))))
 
-;; True when pure copy `iv` may take its source's register `preg`: it is live across no call, safepoint or clobber (so
-;; no save plan or scrub ever sees two co-located copies) and conflicts only with members of its own copy class.
-(def xa-air-ra-copy-fits-p (preg iv s active-regs)
+;; True when pure copy `iv` may take its source's register (occupancy `occ`): it is live across no call, safepoint or
+;; clobber (so no save plan or scrub ever sees two co-located copies) and conflicts only with members of its copy class.
+(def xa-air-ra-lx-copy-fits-p (occ iv rs s)
   (let ((r (xa-air-ra-iv-croot iv)))
     (and (not (null r))
-         (null (xa-air-ra-iv-xp iv))
-         (xa-air-ra-occ-fits-class-p (get active-regs preg) (xa-air-ra-iv-ranges iv) s r))))
+         (not (xa-air-ra-iv-crosses-any-p iv))
+         (xa-air-ra-lx-fits-class-p occ rs s r))))
 
-;; Unexpired occupants (span end at or after `s`) of an occupancy list.
+;; Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
 (def xa-air-ra-occ-live (occ s acc)
   (cond
     ((null occ) acc)
     ((fx< (car (car occ)) s) (xa-air-ra-occ-live (cdr occ) s acc))
     (t (xa-air-ra-occ-live (cdr occ) s (cons (car occ) acc)))))
 
-;; Unexpired occupants whose live ranges meet `rs` (those a new interval starting at `s` conflicts with).
-(def xa-air-ra-occ-conflicts (occ rs s acc)
+;; Unexpired occupants whose live ranges meet `rs` (those a new interval starting at `s` conflicts with), reversed.
+(def xa-air-ra-lx-conflicts (occ rs s acc)
   (cond
     ((null occ) acc)
-    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (xa-air-ra-iv-ranges (cdr (car occ))) rs))
-     (xa-air-ra-occ-conflicts (cdr occ) rs s (cons (car occ) acc)))
-    (t (xa-air-ra-occ-conflicts (cdr occ) rs s acc))))
+    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
+     (xa-air-ra-lx-conflicts (cdr occ) rs s (cons (car occ) acc)))
+    (t (xa-air-ra-lx-conflicts (cdr occ) rs s acc))))
 
-;; Occupancy list without the entry `ent` (identity).
+;; Occupancy list without the entry `ent` (identity), reversed.
 (def xa-air-ra-occ-drop (occ ent acc)
   (cond
     ((null occ) acc)
     ((eq (car occ) ent) (xa-air-ra-occ-drop (cdr occ) ent acc))
     (t (xa-air-ra-occ-drop (cdr occ) ent (cons (car occ) acc)))))
-
-;; True when the clobber structure carries any soft fixed-operand positions (see xa-air-ra-soft-clob-p).
-(def xa-air-ra-has-soft-p (clob-map)
-  (and (fx> (vec-len clob-map) 3) (fx> (map-len (vec-ref clob-map 3)) 0)))
 
 ;; True when an ascending `(pos . vid)` list holds a position strictly inside a range of `rs` that belongs to another vreg.
 (def xa-air-ra-soft-hit-p (ps vid rs)
@@ -3097,32 +3649,27 @@
     ((fx= (cdr (car ps)) vid) (xa-air-ra-soft-hit-p (cdr ps) vid rs))
     (t t)))
 
-;; True when `preg` is a fixed operand register of another vreg at a non-call instruction `iv` is live across (e.g. a
-;; variable shift count in rcx): the backend would save and restore it around that instruction, so it is a soft clobber.
-(def xa-air-ra-soft-clob-p (preg iv clob-map)
-  (if (not (xa-air-ra-has-soft-p clob-map))
-    nil
-    (let ((ps (get (vec-ref clob-map 3) preg)))
-      (if (null ps) nil (xa-air-ra-soft-hit-p ps (xa-air-ra-iv-vid iv) (xa-air-ra-iv-ranges iv))))))
-
-;; First candidate register `iv` fits in and is unclobbered wherever it is live across (skipping soft clobbers when
-;; `soft-p`).
-(def xa-air-ra-pick-free-pass (cands iv s active-regs clob-map soft-p)
+;; First register of index list `cands` that interval `vid` (ranges `rs`, start `s`, clobber mask `cm`) fits in and is
+;; unclobbered at, skipping soft fixed-operand clobbers (a variable shift count in rcx: the backend saves and restores
+;; that register around the instruction) when `softv` (index -> ascending `(pos . vid)` list) is given; -1 if none.
+(def xa-air-ra-lx-free-pass (cands active rs s cm softv vid)
   (if (null cands)
-    nil
-    (let ((r (car cands)))
-      (if (and (xa-air-ra-reg-fits-p r iv s active-regs)
-               (not (xa-air-ra-iv-clobbered-p r iv clob-map))
-               (or (not soft-p) (not (xa-air-ra-soft-clob-p r iv clob-map))))
-        r
-        (xa-air-ra-pick-free-pass (cdr cands) iv s active-regs clob-map soft-p)))))
+    -1
+    (let ((i (car cands)))
+      (if (and (fx= (fxand cm (fxshl 1 i)) 0)
+               (xa-air-ra-lx-fits-p (vec-ref active i) rs s)
+               (or (null softv)
+                   (let ((ps (vec-ref softv i)))
+                     (or (null ps) (not (xa-air-ra-soft-hit-p ps vid rs))))))
+        i
+        (xa-air-ra-lx-free-pass (cdr cands) active rs s cm softv vid)))))
 
-;; Selects a free candidate register for `iv`, preferring one without soft fixed-operand clobbers.
-(def xa-air-ra-pick-free-reg (cands iv s active-regs clob-map)
-  (if (xa-air-ra-has-soft-p clob-map)
-    (let ((r (xa-air-ra-pick-free-pass cands iv s active-regs clob-map t)))
-      (if (null r) (xa-air-ra-pick-free-pass cands iv s active-regs clob-map nil) r))
-    (xa-air-ra-pick-free-pass cands iv s active-regs clob-map nil)))
+;; Free candidate register index for an interval, preferring one without soft fixed-operand clobbers; -1 if none.
+(def xa-air-ra-lx-pick-free (cands active rs s cm softv vid)
+  (if (null softv)
+    (xa-air-ra-lx-free-pass cands active rs s cm nil vid)
+    (let ((i (xa-air-ra-lx-free-pass cands active rs s cm softv vid)))
+      (if (fx< i 0) (xa-air-ra-lx-free-pass cands active rs s cm nil vid) i))))
 
 ;; Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
 (def xa-air-ra-expire-slots (act-heap free-heap s)
@@ -3148,10 +3695,11 @@
         (list next-idx act2 free1 (fx+ next-idx 1))))))
 
 ;; State for linear scan:
-;; (vec loc-map active-regs gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes)
-;; Note: 16-byte SIMD raw slots are tracked separately in raw-sizes (sz=16) vs scalar (sz=8),
-;; and we never share a 16-byte raw slot with an 8-byte slot unless sized >= 16; even cleaner:
-;; separate raw-free / raw-simd or track max size in raw-sizes!
+;; (vec loc-map active gc-act gc-free gc-next raw-act raw-free raw-next raw-sizes wst used)
+;; `active` is the vector of occupancy lists by register index; `wst` holds the spill weights (nil: none,
+;; `(vec 'lazy order blks)` until the first eviction needs them, then the weight map; see xa-air-ra-lx-weights);
+;; `used` is the fixnum mask of the registers assigned to some vreg.
+;; 16-byte SIMD raw slots are tracked separately in raw-sizes (sz=16) vs scalar (sz=8).
 ;; Assigns a GC or raw spill slot (tracking 16-byte SIMD slot sizes) to an interval in the linear-scan state.
 (def xa-air-ra-ls-spill-iv (iv allow-gc-p st)
   (let* ((vid (xa-air-ra-iv-vid iv))
@@ -3159,7 +3707,7 @@
          (s (xa-air-ra-iv-start iv))
          (e (xa-air-ra-iv-end iv))
          (loc-map (vec-ref st 0))
-         (active-regs (vec-ref st 1))
+         (active (vec-ref st 1))
          (gc-act (vec-ref st 2))
          (gc-free (vec-ref st 3))
          (gc-next (vec-ref st 4))
@@ -3171,9 +3719,9 @@
       (let* ((ar (xa-air-ra-alloc-slot gc-act gc-free gc-next s e))
              (slot (nth 0 ar))
              (loc (list 'gc-slot slot)))
-        (vec (put loc-map vid loc) active-regs
+        (vec (put loc-map vid loc) active
              (nth 1 ar) (nth 2 ar) (nth 3 ar)
-             raw-act raw-free raw-next raw-sizes))
+             raw-act raw-free raw-next raw-sizes (vec-ref st 9) (vec-ref st 10)))
       (let* ((ar (xa-air-ra-alloc-slot raw-act raw-free raw-next s e))
              (slot (nth 0 ar))
              (loc (list 'raw-slot slot))
@@ -3181,51 +3729,42 @@
              (prev-sz0 (get raw-sizes slot))
              (prev-sz (if (null prev-sz0) 0 prev-sz0))
              (rs1 (if (fx> sz prev-sz) (put raw-sizes slot sz) raw-sizes)))
-        (vec (put loc-map vid loc) active-regs
+        (vec (put loc-map vid loc) active
              gc-act gc-free gc-next
-             (nth 1 ar) (nth 2 ar) (nth 3 ar) rs1)))))
+             (nth 1 ar) (nth 2 ar) (nth 3 ar) rs1 (vec-ref st 9) (vec-ref st 10))))))
 
-;; Evicts the one non-fixed occupant of `preg` whose live ranges meet `iv`'s to a fresh spill slot and assigns `preg`
-;; to `iv` (occupants in `iv`'s holes keep the register); nil when that conflict set is not exactly one evictable interval.
-(def xa-air-ra-ls-evict-and-take (iv preg allow-gc-p st)
+;; Evicts the one non-fixed occupant of register index `i` whose live ranges meet the interval's (`rs`) to a fresh
+;; spill slot and assigns `i` (name `nm`) to `iv` (occupants in `iv`'s holes keep the register); nil when that conflict
+;; set is not exactly one evictable interval.
+(def xa-air-ra-lx-evict-and-take (iv rs i nm allow-gc-p st)
   (let* ((vid (xa-air-ra-iv-vid iv))
          (s (xa-air-ra-iv-start iv))
          (e (xa-air-ra-iv-end iv))
-         (loc-map (vec-ref st 0))
-         (active-regs (vec-ref st 1))
-         (gc-act (vec-ref st 2))
-         (gc-free (vec-ref st 3))
-         (gc-next (vec-ref st 4))
-         (raw-act (vec-ref st 5))
-         (raw-free (vec-ref st 6))
-         (raw-next (vec-ref st 7))
-         (raw-sizes (vec-ref st 8))
-         (occ (xa-air-ra-occ-live (get active-regs preg) s nil))
-         (conf (xa-air-ra-occ-conflicts occ (xa-air-ra-iv-ranges iv) s nil)))
+         (active (vec-ref st 1))
+         (occ (xa-air-ra-occ-live (vec-ref active i) s nil))
+         (conf (xa-air-ra-lx-conflicts occ rs s nil)))
     (cond
-      ((null conf) (xa-air-ra-ls-assign-reg iv preg st))
+      ((null conf) (xa-air-ra-lx-assign iv rs i nm st))
       ((not (null (cdr conf))) nil)
-      ((not (null (xa-air-ra-iv-fixed (cdr (car conf))))) nil)
+      ((not (null (xa-air-ra-iv-fixed (cdr (cdr (car conf)))))) nil)
       (t
        (let* ((ah (car conf))
               (other-end (car ah))
-              (other-iv (cdr ah))
+              (other-iv (cdr (cdr ah)))
               (other-vid (xa-air-ra-iv-vid other-iv))
               (other-rk (xa-air-ra-rep-kind (xa-air-ra-iv-rep other-iv)))
-              (ar1 (put active-regs preg (cons (cons e iv) (xa-air-ra-occ-drop occ ah nil)))))
+              (ar1 (put active i (cons (cons e (cons rs iv)) (xa-air-ra-occ-drop occ ah nil))))
+              (loc-map (vec-ref st 0)))
          (if (and allow-gc-p (eq other-rk 'val))
-           (let* ((slot gc-next)
-                  (oloc (list 'gc-slot slot))
-                  (gc-act1 (xa-air-ra-heap-push gc-act other-end slot))
-                  (lm1 (put (put loc-map vid preg) other-vid oloc)))
-             (vec lm1 ar1 gc-act1 gc-free (fx+ gc-next 1) raw-act raw-free raw-next raw-sizes))
-           (let* ((slot raw-next)
-                  (oloc (list 'raw-slot slot))
-                  (sz (if (eq other-rk 'simd) 16 8))
-                  (rs1 (put raw-sizes slot sz))
-                  (raw-act1 (xa-air-ra-heap-push raw-act other-end slot))
-                  (lm1 (put (put loc-map vid preg) other-vid oloc)))
-             (vec lm1 ar1 gc-act gc-free gc-next raw-act1 raw-free (fx+ raw-next 1) rs1))))))))
+           (let ((slot (vec-ref st 4)))
+             (vec (put (put loc-map vid nm) other-vid (list 'gc-slot slot)) ar1
+                  (xa-air-ra-heap-push (vec-ref st 2) other-end slot) (vec-ref st 3) (fx+ slot 1)
+                  (vec-ref st 5) (vec-ref st 6) (vec-ref st 7) (vec-ref st 8) (vec-ref st 9) (vec-ref st 10)))
+           (let ((slot (vec-ref st 7)))
+             (vec (put (put loc-map vid nm) other-vid (list 'raw-slot slot)) ar1
+                  (vec-ref st 2) (vec-ref st 3) (vec-ref st 4)
+                  (xa-air-ra-heap-push (vec-ref st 5) other-end slot) (vec-ref st 6) (fx+ slot 1)
+                  (put (vec-ref st 8) slot (if (eq other-rk 'simd) 16 8)) (vec-ref st 9) (vec-ref st 10)))))))))
 
 ;; Builds a map from block ID to RPO position index for back-edge detection.
 (def xa-air-ra-ord-pos-loop (ord idx m)
@@ -3355,43 +3894,55 @@
                (span (if (fx> e s) (fx+ 16 (fx- e s)) 16)))
           (fx/ (fx* w 1024) span))))))
 
-;; Binds `iv` to physical register `preg` in `loc-map` and adds it to the register's occupants (expired ones dropped;
-;; an unreferenced interval occupies nothing).
-(def xa-air-ra-ls-assign-reg (iv preg st)
-  (let* ((vid (xa-air-ra-iv-vid iv))
-         (s (xa-air-ra-iv-start iv))
-         (e (xa-air-ra-iv-end iv))
-         (lm1 (put (vec-ref st 0) vid preg))
-         (ar (vec-ref st 1))
-         (ar1 (if (fx< s 0) ar (put ar preg (cons (cons e iv) (xa-air-ra-occ-live (get ar preg) s nil))))))
-    (vec lm1 ar1 (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5) (vec-ref st 6) (vec-ref st 7) (vec-ref st 8))))
+;; Binds `iv` to register index `i` (name `nm`) in `loc-map` and adds it, with its live ranges `rs`, to the register's
+;; occupants (expired ones dropped; an unreferenced interval occupies nothing).
+(def xa-air-ra-lx-assign (iv rs i nm st)
+  (let* ((s (xa-air-ra-iv-start iv))
+         (active (vec-ref st 1))
+         (ar1 (if (fx< s 0)
+                active
+                (put active i (cons (cons (xa-air-ra-iv-end iv) (cons rs iv))
+                                    (xa-air-ra-occ-live (vec-ref active i) s nil))))))
+    (vec (put (vec-ref st 0) (xa-air-ra-iv-vid iv) nm) ar1 (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5)
+         (vec-ref st 6) (vec-ref st 7) (vec-ref st 8) (vec-ref st 9) (fxor (vec-ref st 10) (fxshl 1 i)))))
 
 ;; Density of the single non-fixed occupant in conflict set `conf` when evicting it for an interval of end `e` and
 ;; density `iv-w` is worthwhile (`(oend > e && ow <= iv-w)` or `2 * ow < iv-w`), else -1.
 (def xa-air-ra-evict-one-w (conf e iv-w weight-m)
-  (if (or (null conf) (not (null (cdr conf))) (not (null (xa-air-ra-iv-fixed (cdr (car conf))))))
+  (if (or (null conf) (not (null (cdr conf))) (not (null (xa-air-ra-iv-fixed (cdr (cdr (car conf)))))))
     -1
     (let* ((oend (car (car conf)))
-           (ow (xa-air-ra-iv-density (cdr (car conf)) weight-m)))
+           (ow (xa-air-ra-iv-density (cdr (cdr (car conf))) weight-m)))
       (if (or (and (fx> oend e) (fx<= ow iv-w)) (fx< (fx* ow 2) iv-w)) ow -1))))
 
-;; Spill-density eviction heuristic: among unclobbered candidate registers where `iv` conflicts with exactly one
-;; non-fixed occupant worth evicting (xa-air-ra-evict-one-w), the lowest occupant density (farthest end on ties).
-(def xa-air-ra-ls-find-evict-cand (cands iv e iv-w active-regs clob-map weight-m loc-map best-preg best-w best-end)
+;; Spill-density eviction heuristic: among unclobbered candidate registers where the interval conflicts with exactly one
+;; non-fixed occupant worth evicting (xa-air-ra-evict-one-w), the lowest occupant density (farthest end on ties); -1
+;; when none qualifies.
+(def xa-air-ra-lx-find-evict (cands active rs s cm e iv-w weight-m best best-w best-end)
   (if (null cands)
-    best-preg
-    (let* ((r (car cands))
-           (conf (if (xa-air-ra-iv-clobbered-p r iv clob-map)
-                   nil
-                   (xa-air-ra-occ-conflicts (get active-regs r) (xa-air-ra-iv-ranges iv) (xa-air-ra-iv-start iv) nil)))
+    best
+    (let* ((i (car cands))
+           (conf (if (fx= (fxand cm (fxshl 1 i)) 0) (xa-air-ra-lx-conflicts (vec-ref active i) rs s nil) nil))
            (ow (xa-air-ra-evict-one-w conf e iv-w weight-m)))
       (if (and (fx>= ow 0)
-               (or (null best-preg)
+               (or (fx< best 0)
                    (fx< ow best-w)
                    (and (fx= ow best-w) (fx> (car (car conf)) best-end))))
-        (xa-air-ra-ls-find-evict-cand (cdr cands) iv e iv-w active-regs clob-map weight-m loc-map r ow (car (car conf)))
-        (xa-air-ra-ls-find-evict-cand (cdr cands) iv e iv-w active-regs clob-map weight-m loc-map
-          best-preg best-w best-end)))))
+        (xa-air-ra-lx-find-evict (cdr cands) active rs s cm e iv-w weight-m i ow (car (car conf)))
+        (xa-air-ra-lx-find-evict (cdr cands) active rs s cm e iv-w weight-m best best-w best-end)))))
+
+;; Spill weight map of a linear-scan state, computed on first use from its lazy `(vec 'lazy order blks)` marker (most
+;; functions never evict, so they never pay for the weights); nil when the state carries no weights.
+(def xa-air-ra-lx-weights (st)
+  (let ((w (vec-ref st 9)))
+    (if (vecp w) (xa-air-ra-compute-weights (vec-ref w 1) (vec-ref w 2)) w)))
+
+;; The state with its weight slot holding the materialized weight map `wm`.
+(def xa-air-ra-lx-with-weights (st wm)
+  (if (eq wm (vec-ref st 9))
+    st
+    (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5) (vec-ref st 6)
+         (vec-ref st 7) (vec-ref st 8) wm (vec-ref st 10))))
 
 ;; Accessor for an interval's soft register preference (an entry parameter's incoming ABI register), or `nil`.
 (def xa-air-ra-iv-pref (iv) (vec-ref iv 10))
@@ -3432,12 +3983,7 @@
            (p (get pref-m (xa-air-ra-iv-vid iv))))
       (if (null p)
         (xa-air-ra-add-prefs (cdr ivs) pref-m left (cons iv acc))
-        (xa-air-ra-add-prefs (cdr ivs) pref-m (fx- left 1)
-          (cons (vec (vec-ref iv 0) (vec-ref iv 1) (vec-ref iv 2) (vec-ref iv 3)
-                     (vec-ref iv 4) (vec-ref iv 5) (vec-ref iv 6) (vec-ref iv 7)
-                     (vec-ref iv 8) (vec-ref iv 9) p (xa-air-ra-iv-xp iv) (xa-air-ra-iv-ein iv) (xa-air-ra-iv-eout iv)
-                     (if (fx> (vec-len iv) 14) (vec-ref iv 14) nil) (xa-air-ra-iv-croot iv))
-                acc))))))
+        (xa-air-ra-add-prefs (cdr ivs) pref-m (fx- left 1) (cons (put iv 10 p) acc))))))
 
 ;; Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
 (def xa-air-ra-prefer-entry-params (ivs mfn target)
@@ -3447,129 +3993,249 @@
                    (xa-air-ra-param-prefs params (xa-air-ra-mfn-vregs mfn) target 0 0 (map)))))
     (if (or (null pref-m) (fx= (map-len pref-m) 0)) ivs (xa-air-ra-add-prefs ivs pref-m (map-len pref-m) nil))))
 
-;; Copy-coalescing register hint for `iv`: among the registers of its edge-copy partners (the sources copied into this
-;; block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most partners (each
-;; partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1 never meets the
-;; parameter's ranges); nil when none qualifies.
-(def xa-air-ra-pick-partner-reg (iv cands s active-regs loc-map clob-map)
-  (let ((locs (xa-air-ra-partner-locs (xa-air-ra-iv-eout iv) loc-map
-                (xa-air-ra-partner-locs (xa-air-ra-iv-ein iv) loc-map nil))))
+;; Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
+;; into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
+;; partners (each partner sharing it turns one edge copy into a self-move; a source live only up to its block's end-1
+;; never meets the parameter's ranges); -1 when none qualifies.
+(def xa-air-ra-lx-partner (iv cmask active rs s cm loc-map idx-m)
+  (let ((locs (xa-air-ra-lx-partner-idxs (xa-air-ra-iv-eout iv) loc-map idx-m
+                (xa-air-ra-lx-partner-idxs (xa-air-ra-iv-ein iv) loc-map idx-m nil))))
     (if (null locs)
-      nil
-      (xa-air-ra-pick-partner-best (reverse locs) locs iv cands s active-regs clob-map nil 0))))
+      -1
+      (xa-air-ra-lx-partner-best (reverse locs) locs cmask active rs s cm -1 0))))
 
-;; Prepends the register locations of the partners `ps` to `acc`.
-(def xa-air-ra-partner-locs (ps loc-map acc)
+;; Prepends the register indices of the partners `ps` held in registers to `acc`.
+(def xa-air-ra-lx-partner-idxs (ps loc-map idx-m acc)
   (if (null ps)
     acc
-    (let ((l (get loc-map (car ps))))
-      (xa-air-ra-partner-locs (cdr ps) loc-map (if (stringp l) (cons l acc) acc)))))
+    (let* ((l (get loc-map (car ps)))
+           (i (if (stringp l) (get idx-m l) nil)))
+      (xa-air-ra-lx-partner-idxs (cdr ps) loc-map idx-m (if (null i) acc (cons i acc))))))
 
-;; Number of occurrences of `x` in `xs`.
-(def xa-air-ra-count-eq (x xs k)
+;; Number of occurrences of register index `x` in `xs`.
+(def xa-air-ra-lx-count-eq (x xs k)
   (cond
     ((null xs) k)
-    ((equal x (car xs)) (xa-air-ra-count-eq x (cdr xs) (fx+ k 1)))
-    (t (xa-air-ra-count-eq x (cdr xs) k))))
+    ((fx= x (car xs)) (xa-air-ra-lx-count-eq x (cdr xs) (fx+ k 1)))
+    (t (xa-air-ra-lx-count-eq x (cdr xs) k))))
 
-;; Scans partner registers `ps` (first-listed first) for the legal, fitting, unclobbered one with the highest partner
-;; count over `all`.
-(def xa-air-ra-pick-partner-best (ps all iv cands s active-regs clob-map best best-k)
+;; Scans partner registers `ps` (first-listed first) for the candidate (mask `cmask`), unclobbered (mask `cm`), fitting
+;; one with the highest partner count over `all`.
+(def xa-air-ra-lx-partner-best (ps all cmask active rs s cm best best-k)
   (if (null ps)
     best
-    (let* ((r (car ps))
-           (k (xa-air-ra-count-eq r all 0)))
+    (let* ((i (car ps))
+           (k (xa-air-ra-lx-count-eq i all 0)))
       (if (and (fx> k best-k)
-               (xa-air-ra-in-list-p r cands)
-               (xa-air-ra-reg-fits-p r iv s active-regs)
-               (not (xa-air-ra-iv-clobbered-p r iv clob-map)))
-        (xa-air-ra-pick-partner-best (cdr ps) all iv cands s active-regs clob-map r k)
-        (xa-air-ra-pick-partner-best (cdr ps) all iv cands s active-regs clob-map best best-k)))))
+               (not (fx= (fxand cmask (fxshl 1 i)) 0))
+               (fx= (fxand cm (fxshl 1 i)) 0)
+               (xa-air-ra-lx-fits-p (vec-ref active i) rs s))
+        (xa-air-ra-lx-partner-best (cdr ps) all cmask active rs s cm i k)
+        (xa-air-ra-lx-partner-best (cdr ps) all cmask active rs s cm best best-k)))))
 
-;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, entry-parameter preferences,
-;; free regs, and density eviction.
-(def xa-air-ra-ls-step (iv target clob-map allow-gc-p allow-raw-root-p weight-m st)
-  (let* ((s (xa-air-ra-iv-start iv))
-         (e (xa-air-ra-iv-end iv))
-         (cands (xa-air-ra-cand-regs-opt iv target allow-raw-root-p))
-         (fixed (xa-air-ra-iv-fixed iv))
-         (tied (xa-air-ra-iv-tied iv))
-         (must-spill (xa-air-ra-iv-must-spill iv))
-         (active-regs (vec-ref st 1))
-         (loc-map (vec-ref st 0))
-         (tloc (if (null tied) nil (get loc-map tied)))
-         (pref (xa-air-ra-iv-pref iv))
-         (ppick (if (or must-spill (null cands) (fx< s 0))
-                  nil
-                  (xa-air-ra-pick-partner-reg iv cands s active-regs loc-map clob-map))))
+;; Linear-scan context `(vec target clob-map allow-gc-p allow-raw-root-p names idx-map pools pool-masks csp-v pos-mask
+;; caller-mask softv)`: the register numbering of `target`, the clobber structure's call/default-safepoint vector, its
+;; explicit clobbers as position -> register mask (nil when none, or when `masks-p`: every record carries its clobber
+;; mask) and its soft fixed-operand uses by register index (nil when none).
+(def xa-air-ra-lx-context (target clob-map allow-gc-p allow-raw-root-p masks-p)
+  (let* ((names (xa-air-ra-tgt-reg-names target))
+         (idx-m (xa-air-ra-tgt-reg-idx-map target))
+         (exp-m (vec-ref clob-map 2))
+         (soft-m (if (fx> (vec-len clob-map) 3) (vec-ref clob-map 3) nil)))
+    (vec target clob-map allow-gc-p allow-raw-root-p names idx-m
+         (xa-air-ra-tgt-idx-pools-vec target) (xa-air-ra-tgt-pool-mask-vec target)
+         (vec-ref clob-map 1)
+         (if (or masks-p (fx= (map-len exp-m) 0)) nil (xa-air-ra-lx-pos-masks (map-keys exp-m) exp-m idx-m (map)))
+         (xa-air-ra-tgt-caller-mask target)
+         (if (or (null soft-m) (fx= (map-len soft-m) 0))
+           nil
+           (xa-air-ra-lx-soft-vec 0 (vec-len names) names soft-m nil)))))
+
+;; Adds the register bit of every numbered register in `regs` at each of its explicit clobber positions (`exp-m`:
+;; register -> ascending position vector) to the position -> register mask map `m`.
+(def xa-air-ra-lx-pos-masks (regs exp-m idx-m m)
+  (if (null regs)
+    m
+    (let ((i (get idx-m (car regs))))
+      (xa-air-ra-lx-pos-masks (cdr regs) exp-m idx-m
+        (if (null i) m (xa-air-ra-lx-pos-masks-v (get exp-m (car regs)) 0 (fxshl 1 i) m))))))
+
+;; Adds register bit `bit` at every position of vector `v` from index `k`.
+(def xa-air-ra-lx-pos-masks-v (v k bit m)
+  (if (fx>= k (vec-len v))
+    m
+    (let* ((p (vec-ref v k))
+           (c (get m p)))
+      (xa-air-ra-lx-pos-masks-v v (fx+ k 1) bit (put m p (if (null c) bit (fxor c bit)))))))
+
+;; Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`).
+(def xa-air-ra-lx-soft-vec (i n names soft-m acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-ra-lx-soft-vec (fx+ i 1) n names soft-m (cons (get soft-m (vec-ref names i)) acc))))
+
+;; Fixnum mask of the registers clobbered where `iv` is live across an instruction: its hole-aware crossed positions
+;; against the calls and default safepoints (every caller-saved register) and the explicit per-position clobbers; a
+;; span-only record (xp = `span`) falls back to the per-register span test.
+(def xa-air-ra-lx-clob-mask (iv cx)
+  (let ((xp (xa-air-ra-iv-xp iv)))
     (cond
-      ;; Handler live-ins or unreferenced/empty cand list: spill directly
-      ((or must-spill (null cands))
-       (xa-air-ra-ls-spill-iv iv allow-gc-p st))
-      ((fx< s 0)
-       (xa-air-ra-ls-assign-reg iv (car cands) st))
-      ;; 1. Fixed preference hint if legal in cands and not clobbered
-      ((and (not (null fixed))
-            (xa-air-ra-in-list-p fixed cands)
-            (not (xa-air-ra-iv-clobbered-p fixed iv clob-map)))
-       (if (xa-air-ra-reg-fits-p fixed iv s active-regs)
-         (xa-air-ra-ls-assign-reg iv fixed st)
-         (let ((alt (xa-air-ra-pick-free-reg cands iv s active-regs clob-map)))
-           (if (not (null alt))
-             (xa-air-ra-ls-assign-reg iv alt st)
-             (let* ((iv-w (xa-air-ra-iv-density iv weight-m))
-                    (fconf (xa-air-ra-occ-conflicts (get active-regs fixed) (xa-air-ra-iv-ranges iv) s nil))
-                    (ev-reg (if (fx>= (xa-air-ra-evict-one-w fconf e iv-w weight-m) 0)
-                              fixed
-                              (xa-air-ra-ls-find-evict-cand cands iv e iv-w active-regs clob-map weight-m loc-map nil 0 -1))))
-               (if (not (null ev-reg))
-                 (let ((ev (xa-air-ra-ls-evict-and-take iv ev-reg allow-gc-p st)))
-                   (if (not (null ev))
-                     ev
-                     (xa-air-ra-ls-spill-iv iv allow-gc-p st)))
-                 (xa-air-ra-ls-spill-iv iv allow-gc-p st)))))))
-      ;; 2. Tied-to preference hint if legal and free (a pure copy may also share its source's register)
-      ((and (stringp tloc)
-            (xa-air-ra-in-list-p tloc cands)
-            (or (xa-air-ra-reg-fits-p tloc iv s active-regs)
-                (xa-air-ra-copy-fits-p tloc iv s active-regs))
-            (not (xa-air-ra-iv-clobbered-p tloc iv clob-map)))
-       (xa-air-ra-ls-assign-reg iv tloc st))
-      ;; 2b. Edge-copy partner's register (coalesces the block-parameter copy into a self-move)
-      ((not (null ppick))
-       (xa-air-ra-ls-assign-reg iv ppick st))
-      ;; 3. Entry-parameter preference (its incoming register) if legal and free
-      ((and (not (null pref))
-            (xa-air-ra-in-list-p pref cands)
-            (xa-air-ra-reg-fits-p pref iv s active-regs)
-            (not (xa-air-ra-iv-clobbered-p pref iv clob-map)))
-       (xa-air-ra-ls-assign-reg iv pref st))
-      ;; 4. Normal free reg from cands
-      (t
-       (let ((reg (xa-air-ra-pick-free-reg cands iv s active-regs clob-map)))
-         (if (not (null reg))
-           (xa-air-ra-ls-assign-reg iv reg st)
-           (let* ((iv-w (xa-air-ra-iv-density iv weight-m))
-                  (ev-reg (xa-air-ra-ls-find-evict-cand cands iv e iv-w active-regs clob-map weight-m loc-map nil 0 -1)))
-             (if (not (null ev-reg))
-               (let ((ev (xa-air-ra-ls-evict-and-take iv ev-reg allow-gc-p st)))
-                 (if (not (null ev))
-                   ev
-                   (xa-air-ra-ls-spill-iv iv allow-gc-p st)))
-               (xa-air-ra-ls-spill-iv iv allow-gc-p st)))))))))
+      ((fx> (vec-len iv) 16) (vec-ref iv 16))
+      ((null xp) 0)
+      ((eq xp 'span) (xa-air-ra-lx-span-mask iv (vec-ref cx 1) (vec-ref cx 4) 0 0))
+      (t (xa-air-ra-lx-xp-mask xp (vec-ref cx 8) (vec-ref cx 9) (vec-ref cx 10) 0)))))
+
+;; Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
+;; mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
+(def xa-air-ra-lx-xp-mask (xp csp-v pos-mask caller acc)
+  (if (null xp)
+    acc
+    (let* ((p (car xp))
+           (a1 (if (xa-air-ra-vec-has-p csp-v p) (fxor acc caller) acc))
+           (pm (if (null pos-mask) nil (get pos-mask p))))
+      (xa-air-ra-lx-xp-mask (cdr xp) csp-v pos-mask caller (if (null pm) a1 (fxor a1 pm))))))
+
+;; Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span.
+(def xa-air-ra-lx-span-mask (iv clob-map names i acc)
+  (if (fx>= i (vec-len names))
+    acc
+    (xa-air-ra-lx-span-mask iv clob-map names (fx+ i 1)
+      (if (xa-air-ra-reg-clobbered-p (vec-ref names i) (xa-air-ra-iv-start iv) (xa-air-ra-iv-end iv) clob-map)
+        (fxor acc (fxshl 1 i))
+        acc))))
+
+;; Candidate pool number of an interval (nil: spill), indexing the target's pool vectors: 0 val crossing, 1 val, 2/3
+;; raw crossing (without/with the root registers), 4/5 raw (without/with the root registers), 6 fp crossing, 7 fp,
+;; 8 simd; must-spill intervals and SIMD values crossing a call or safepoint get none. Raw values crossing a call or
+;; safepoint never use scratch or fp; `allow-raw-root-p` (no safepoints, no staging) unlocks the root registers.
+(def xa-air-ra-lx-cand-code (iv allow-raw-root-p)
+  (if (xa-air-ra-iv-must-spill iv)
+    nil
+    (let ((rk (xa-air-ra-rep-kind (xa-air-ra-iv-rep iv)))
+          (protected-p (or (xa-air-ra-iv-crosses-sp iv) (xa-air-ra-iv-crosses-call iv))))
+      (cond
+        ((eq rk 'val) (if protected-p 0 1))
+        ((eq rk 'raw-int)
+         (cond
+           (protected-p (if allow-raw-root-p 3 2))
+           (allow-raw-root-p 5)
+           (t 4)))
+        ((eq rk 'fp) (if protected-p 6 7))
+        ((eq rk 'simd) (if protected-p nil 8))
+        (t nil)))))
+
+;; Register index of name `r` when it is a candidate (mask `cmask`), else -1.
+(def xa-air-ra-lx-cand-idx (r idx-m cmask)
+  (if (null r)
+    -1
+    (let ((i (get idx-m r)))
+      (if (and (not (null i)) (not (fx= (fxand cmask (fxshl 1 i)) 0))) i -1))))
+
+;; Evicts for `iv` into register index `ev` (xa-air-ra-lx-evict-and-take), spilling `iv` when `ev` is -1 or the eviction
+;; is refused.
+(def xa-air-ra-lx-evict-or-spill (iv rs ev cx st)
+  (if (fx< ev 0)
+    (xa-air-ra-ls-spill-iv iv (vec-ref cx 2) st)
+    (let ((r (xa-air-ra-lx-evict-and-take iv rs ev (vec-ref (vec-ref cx 4) ev) (vec-ref cx 2) st)))
+      (if (null r) (xa-air-ra-ls-spill-iv iv (vec-ref cx 2) st) r))))
+
+;; Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, edge-copy partners, entry-parameter
+;; preferences, free registers and density eviction, in that order.
+(def xa-air-ra-ls-step (iv cx st)
+  (let* ((s (xa-air-ra-iv-start iv))
+         (code (xa-air-ra-lx-cand-code iv (vec-ref cx 3)))
+         (cands (if (null code) nil (vec-ref (vec-ref cx 6) code))))
+    (cond
+      ;; Handler live-ins or an empty candidate pool: spill directly
+      ((null cands) (xa-air-ra-ls-spill-iv iv (vec-ref cx 2) st))
+      ((fx< s 0) (xa-air-ra-lx-assign iv nil (car cands) (vec-ref (vec-ref cx 4) (car cands)) st))
+      (t (xa-air-ra-lx-step-live iv s cands (vec-ref (vec-ref cx 7) code) cx st)))))
+
+;; ls-step for a referenced interval with candidate index list `cands` (mask `cmask`): the fixed hint first.
+(def xa-air-ra-lx-step-live (iv s cands cmask cx st)
+  (let* ((e (xa-air-ra-iv-end iv))
+         (rs (xa-air-ra-iv-ranges iv))
+         (cm (xa-air-ra-lx-clob-mask iv cx))
+         (active (vec-ref st 1))
+         (names (vec-ref cx 4))
+         (fi (xa-air-ra-lx-cand-idx (xa-air-ra-iv-fixed iv) (vec-ref cx 5) cmask)))
+    (if (and (fx>= fi 0) (fx= (fxand cm (fxshl 1 fi)) 0))
+      (if (xa-air-ra-lx-fits-p (vec-ref active fi) rs s)
+        (xa-air-ra-lx-assign iv rs fi (vec-ref names fi) st)
+        (let ((alt (xa-air-ra-lx-pick-free cands active rs s cm (vec-ref cx 11) (xa-air-ra-iv-vid iv))))
+          (if (fx>= alt 0)
+            (xa-air-ra-lx-assign iv rs alt (vec-ref names alt) st)
+            (let* ((wm (xa-air-ra-lx-weights st))
+                   (st1 (xa-air-ra-lx-with-weights st wm))
+                   (iv-w (xa-air-ra-iv-density iv wm))
+                   (fconf (xa-air-ra-lx-conflicts (vec-ref active fi) rs s nil))
+                   (ev (if (fx>= (xa-air-ra-evict-one-w fconf e iv-w wm) 0)
+                         fi
+                         (xa-air-ra-lx-find-evict cands active rs s cm e iv-w wm -1 0 -1))))
+              (xa-air-ra-lx-evict-or-spill iv rs ev cx st1)))))
+      (xa-air-ra-lx-step-hints iv s e rs cm cands cmask cx st))))
+
+;; Hint tiers after the fixed hint: the tied source's register (a pure copy may also share it), then the secondary tie's
+;; (x86-64 commutative ops), then xa-air-ra-lx-step-rest.
+(def xa-air-ra-lx-step-hints (iv s e rs cm cands cmask cx st)
+  (let* ((active (vec-ref st 1))
+         (loc-map (vec-ref st 0))
+         (names (vec-ref cx 4))
+         (idx-m (vec-ref cx 5))
+         (tied (xa-air-ra-iv-tied iv))
+         (tloc (if (null tied) nil (get loc-map tied)))
+         (ti (if (stringp tloc) (xa-air-ra-lx-cand-idx tloc idx-m cmask) -1)))
+    (if (and (fx>= ti 0)
+             (fx= (fxand cm (fxshl 1 ti)) 0)
+             (or (xa-air-ra-lx-fits-p (vec-ref active ti) rs s)
+                 (xa-air-ra-lx-copy-fits-p (vec-ref active ti) iv rs s)))
+      (xa-air-ra-lx-assign iv rs ti (vec-ref names ti) st)
+      (let* ((t2 (xa-air-ra-iv-tied2 iv))
+             (t2loc (if (null t2) nil (get loc-map t2)))
+             (t2i (if (stringp t2loc) (xa-air-ra-lx-cand-idx t2loc idx-m cmask) -1)))
+        (if (and (fx>= t2i 0)
+                 (fx= (fxand cm (fxshl 1 t2i)) 0)
+                 (xa-air-ra-lx-fits-p (vec-ref active t2i) rs s))
+          (xa-air-ra-lx-assign iv rs t2i (vec-ref names t2i) st)
+          (xa-air-ra-lx-step-rest iv s e rs cm cands cmask cx st))))))
+
+;; Hint tiers after the ties: an edge-copy partner's register, the entry-parameter preference, then a free candidate,
+;; else density eviction or a spill.
+(def xa-air-ra-lx-step-rest (iv s e rs cm cands cmask cx st)
+  (let* ((active (vec-ref st 1))
+         (names (vec-ref cx 4))
+         (idx-m (vec-ref cx 5))
+         (pp (xa-air-ra-lx-partner iv cmask active rs s cm (vec-ref st 0) idx-m)))
+    (if (fx>= pp 0)
+      (xa-air-ra-lx-assign iv rs pp (vec-ref names pp) st)
+      (let ((pf (xa-air-ra-lx-cand-idx (xa-air-ra-iv-pref iv) idx-m cmask)))
+        (if (and (fx>= pf 0)
+                 (fx= (fxand cm (fxshl 1 pf)) 0)
+                 (xa-air-ra-lx-fits-p (vec-ref active pf) rs s))
+          (xa-air-ra-lx-assign iv rs pf (vec-ref names pf) st)
+          (let ((r (xa-air-ra-lx-pick-free cands active rs s cm (vec-ref cx 11) (xa-air-ra-iv-vid iv))))
+            (if (fx>= r 0)
+              (xa-air-ra-lx-assign iv rs r (vec-ref names r) st)
+              (let* ((wm (xa-air-ra-lx-weights st))
+                     (st1 (xa-air-ra-lx-with-weights st wm))
+                     (iv-w (xa-air-ra-iv-density iv wm))
+                     (ev (xa-air-ra-lx-find-evict cands active rs s cm e iv-w wm -1 0 -1)))
+                (xa-air-ra-lx-evict-or-spill iv rs ev cx st1)))))))))
 
 ;; Drives the linear-scan allocator across all intervals sorted by start position.
-(def xa-air-ra-ls-loop (sorted-ivs target clob-map allow-gc-p allow-raw-root-p weight-m st)
+(def xa-air-ra-ls-loop (sorted-ivs cx st)
   (if (null sorted-ivs)
     st
-    (xa-air-ra-ls-loop
-      (cdr sorted-ivs)
-      target
-      clob-map
-      allow-gc-p
-      allow-raw-root-p
-      weight-m
-      (xa-air-ra-ls-step (car sorted-ivs) target clob-map allow-gc-p allow-raw-root-p weight-m st))))
+    (xa-air-ra-ls-loop (cdr sorted-ivs) cx (xa-air-ra-ls-step (car sorted-ivs) cx st))))
+
+;; Initial linear-scan state for `target` (one empty occupancy list per numbered register) with weight slot `wst`.
+(def xa-air-ra-lx-init-st (target wst)
+  (vec (map) (xa-air-list-to-vec (xa-air-ra-lx-nils (vec-len (xa-air-ra-tgt-reg-names target)) nil))
+       nil nil 0 nil nil 0 (map) wst 0))
+
+;; A list of `n` nils.
+(def xa-air-ra-lx-nils (n acc)
+  (if (fx<= n 0) acc (xa-air-ra-lx-nils (fx- n 1) (cons nil acc))))
 
 ;; Collects the set of all physical registers actually assigned to at least one vreg.
 (def xa-air-ra-collect-used-regs-map ((vregs vec) (i i64) (n i64) (loc-map map) (used-m xa-air-ra-str-set)) -> xa-air-ra-str-set
@@ -3874,18 +4540,22 @@
   (if (null ivs)
     m
     (let* ((iv (car ivs))
+           (xp0 (xa-air-ra-iv-xp iv))
+           (xp (cond ((not (vecp xp0)) xp0) ((vec-ref xp0 1) 'csp) (t nil)))
            (vid (xa-air-ra-iv-vid iv))
-           (loc (get loc-map vid)))
+           (loc (if (null xp) nil (get loc-map vid))))
       (if (and (stringp loc) (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc)))
-        (let ((xp (xa-air-ra-iv-xp iv)))
-          (xa-air-ra-save-group (cdr ivs) csp-m csp-v loc-map target
-            (xa-air-ra-save-add
-              (xa-air-ra-ranges-keep-across
-                (if (eq xp 'span) (xa-air-ra-span-csps csp-v (xa-air-ra-iv-start iv) (xa-air-ra-iv-end iv)) xp)
-                (xa-air-ra-iv-ranges iv) nil)
-              csp-m
-              (list vid loc (xa-air-ra-rep-kind (xa-air-ra-iv-rep iv)))
-              m)))
+        (xa-air-ra-save-group (cdr ivs) csp-m csp-v loc-map target
+          (xa-air-ra-save-add
+            (xa-air-ra-ranges-keep-across
+              (cond
+                ((eq xp 'span) (xa-air-ra-span-csps csp-v (xa-air-ra-iv-start iv) (xa-air-ra-iv-end iv)))
+                ((eq xp 'csp) (xa-air-ra-xq-csps (xa-air-ra-iv-ranges iv) csp-v nil))
+                (t xp))
+              (xa-air-ra-iv-ranges iv) nil)
+            csp-m
+            (list vid loc (xa-air-ra-rep-kind (xa-air-ra-iv-rep iv)))
+            m))
         (xa-air-ra-save-group (cdr ivs) csp-m csp-v loc-map target m)))))
 
 ;; The positions of ascending `ps` lying strictly inside some range of `rs`, in order.
@@ -3938,8 +4608,22 @@
         (list nil 0 0)
         (xa-air-ra-save-plan-loop csps grp gc-base raw-base 0 0 nil)))))
 
+;; Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
+(def xa-air-ra-filter-mask-used (regs idx-m mask acc)
+  (if (null regs)
+    (reverse acc)
+    (let ((i (get idx-m (car regs))))
+      (xa-air-ra-filter-mask-used (cdr regs) idx-m mask
+        (if (and (not (null i)) (not (fx= (fxand mask (fxshl 1 i)) 0))) (cons (car regs) acc) acc)))))
+
 ;; Computes final GC/raw frame layout, shifts GC slots past saved roots, lowers constraints, and builds scrub/parcopy plans.
 (def xa-air-ra-finalize-frame-and-res-opts (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p need-moves-p)
+  (xa-air-ra-finalize-frame-and-res-used mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p
+    need-moves-p nil))
+
+;; xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
+;; registers from `loc-map`).
+(def xa-air-ra-finalize-frame-and-res-used (mode mfn target order ivinfo ivs loc-map gc-next raw-next raw-sizes skip-parcopy-p need-moves-p used-mask)
   (let* ((vregs (xa-air-ra-mfn-vregs mfn))
          (nv (vec-len vregs))
          (blks (xa-air-ra-mfn-blks mfn))
@@ -3949,19 +4633,23 @@
                      (not (null (xa-air-ra-ivinfo-csps ivinfo)))
                      has-catch
                      (fx> gc-next 0)))
-         (used-m (xa-air-ra-collect-used-regs-map vregs 0 nv loc-map (map)))
+         (used-m (if (or has-catch (numberp used-mask)) nil (xa-air-ra-collect-used-regs-map vregs 0 nv loc-map (map))))
+         (idx-m (xa-air-ra-tgt-reg-idx-map target))
          (saved-root-names
-           (if has-catch
-             (xa-air-ra-tgt-root target)
-             (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-root target) used-m nil)))
+           (cond
+             (has-catch (xa-air-ra-tgt-root target))
+             ((numberp used-mask) (xa-air-ra-filter-mask-used (xa-air-ra-tgt-root target) idx-m used-mask nil))
+             (t (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-root target) used-m nil))))
          (saved-rawsave
-           (if has-catch
-             (xa-air-ra-tgt-rawsave target)
-             (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-rawsave target) used-m nil)))
+           (cond
+             (has-catch (xa-air-ra-tgt-rawsave target))
+             ((numberp used-mask) (xa-air-ra-filter-mask-used (xa-air-ra-tgt-rawsave target) idx-m used-mask nil))
+             (t (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-rawsave target) used-m nil))))
          (saved-fpsave
-           (if has-catch
-             (xa-air-ra-tgt-fpsave target)
-             (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-fpsave target) used-m nil)))
+           (cond
+             (has-catch (xa-air-ra-tgt-fpsave target))
+             ((numberp used-mask) (xa-air-ra-filter-mask-used (xa-air-ra-tgt-fpsave target) idx-m used-mask nil))
+             (t (xa-air-ra-filter-ordered-used (xa-air-ra-tgt-fpsave target) used-m nil))))
          (k-roots (xa-list-len saved-root-names))
          (counted-p (not (null has-sp)))
          (k-shift (if counted-p k-roots 0))
@@ -4152,56 +4840,85 @@
 
 ;; A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
 ;; never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
-(def xa-air-ra-sinkable-exit-p (blk bid)
+(def xa-air-ra-sinkable-exit-p (blk bid cold-v)
   (and (not (fx= bid 0))
        (null (xa-air-ra-mblk-succs blk))
        (null (xa-air-ra-mblk-params blk))
        (not (xa-air-ra-mblk-handler-p blk))
-       (xa-air-ra-rpo-cold-blk-p blk)
+       (vec-ref cold-v bid)
        (let ((minsts (xa-air-ra-mblk-minsts blk)))
          (xa-air-ra-minsts-no-live-in-p minsts 0 (vec-len minsts) (map)))))
 
 ;; Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
-(def xa-air-ra-sink-exits-loop (ord blks keep sink)
+(def xa-air-ra-sink-exits-loop (ord blks cold-v keep sink)
   (if (null ord)
     (if (null sink) (reverse keep) (xa-append-fast (reverse keep) (reverse sink)))
     (let ((bid (car ord)))
-      (if (xa-air-ra-sinkable-exit-p (vec-ref blks bid) bid)
-        (xa-air-ra-sink-exits-loop (cdr ord) blks keep (cons bid sink))
-        (xa-air-ra-sink-exits-loop (cdr ord) blks (cons bid keep) sink)))))
+      (if (xa-air-ra-sinkable-exit-p (vec-ref blks bid) bid cold-v)
+        (xa-air-ra-sink-exits-loop (cdr ord) blks cold-v keep (cons bid sink))
+        (xa-air-ra-sink-exits-loop (cdr ord) blks cold-v (cons bid keep) sink)))))
 
 ;; RA/emission block order: reverse postorder with use-free cold exits last (their calls leave hot intervals) and cold
 ;; traps reading live values right after their only predecessor (e.g. a failed parameter guard ends its live range).
 (def xa-air-ra-lin-order (mfn)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
-         (ord0 (xa-air-ra-sink-exits-loop (xa-air-ra-rpo-order mfn) blks nil nil))
-         (preds (xa-air-ra-unique-preds-loop blks 0 (vec-len blks) (map)))
-         (hm (xa-air-ra-trap-hoist-map ord0 blks preds (map) (map))))
-    (if (fx= (map-len (car hm)) 0)
+         (cold-v (xa-air-ra-rpo-cold-vec-loop blks 0 (vec-len blks) nil))
+         (ord0 (xa-air-ra-sink-exits-loop (xa-air-ra-rpo-order-cv mfn cold-v) blks cold-v nil nil))
+         (cands (xa-air-ra-trap-cands ord0 blks cold-v (map))))
+    (if (fx= (map-len cands) 0)
       ord0
-      (xa-air-ra-hoist-traps-loop ord0 (car hm) (cdr hm) nil))))
+      (let* ((preds (xa-air-ra-unique-preds-loop blks 0 (vec-len blks) cands (map)))
+             (hm (xa-air-ra-trap-hoist-map ord0 blks preds cold-v (map) (map))))
+        (if (fx= (map-len (car hm)) 0)
+          ord0
+          (xa-air-ra-hoist-traps-loop ord0 (car hm) (cdr hm) nil))))))
 
-;; Maps each block id to its only predecessor, or -1 when it has several (from every block's successor list).
-(def xa-air-ra-unique-preds-loop (blks i n m)
+;; Maps each block id of the set `want` (nil: every block) to its only predecessor, or -1 when it has several (from every
+;; block's successor list).
+(def xa-air-ra-unique-preds-loop (blks i n want m)
   (if (fx>= i n)
     m
-    (xa-air-ra-unique-preds-loop blks (fx+ i 1) n (xa-air-ra-unique-preds-succs (xa-air-ra-mblk-succs (vec-ref blks i)) i m))))
+    (xa-air-ra-unique-preds-loop blks (fx+ i 1) n want
+      (xa-air-ra-unique-preds-succs (xa-air-ra-mblk-succs (vec-ref blks i)) i want m))))
 
-;; Records predecessor `p` for each successor in `succs` (a second distinct predecessor turns the entry into -1).
-(def xa-air-ra-unique-preds-succs (succs p m)
+;; Records predecessor `p` for each successor in `succs` that is in `want` (nil: all; a second distinct predecessor turns
+;; the entry into -1).
+(def xa-air-ra-unique-preds-succs (succs p want m)
   (if (null succs)
     m
-    (let* ((s (car succs))
-           (cur (get m s)))
-      (xa-air-ra-unique-preds-succs (cdr succs) p
-        (cond
-          ((null cur) (put m s p))
-          ((fx= cur p) m)
-          (t (put m s -1)))))))
+    (let ((s (car succs)))
+      (if (and (not (null want)) (not (has want s)))
+        (xa-air-ra-unique-preds-succs (cdr succs) p want m)
+        (let ((cur (get m s)))
+          (xa-air-ra-unique-preds-succs (cdr succs) p want
+            (cond
+              ((null cur) (put m s p))
+              ((fx= cur p) m)
+              (t (put m s -1)))))))))
+
+;; Set of the blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap`
+;; exits without successors, parameters or handler role).
+(def xa-air-ra-trap-cands (ord blks cold-v m)
+  (if (null ord)
+    m
+    (let* ((bid (car ord))
+           (blk (vec-ref blks bid))
+           (minsts (xa-air-ra-mblk-minsts blk))
+           (nm (vec-len minsts)))
+      (xa-air-ra-trap-cands (cdr ord) blks cold-v
+        (if (and (not (fx= bid 0))
+                 (fx> nm 0)
+                 (vec-ref cold-v bid)
+                 (null (xa-air-ra-mblk-succs blk))
+                 (null (xa-air-ra-mblk-params blk))
+                 (not (xa-air-ra-mblk-handler-p blk))
+                 (equal (xa-air-ra-minst-op (vec-ref minsts (fx- nm 1))) "trap"))
+          (put m bid t)
+          m)))))
 
 ;; A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 ;; no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
-(def xa-air-ra-hoistable-trap-p (blk bid preds)
+(def xa-air-ra-hoistable-trap-p (blk bid preds cold-v)
   (let* ((minsts (xa-air-ra-mblk-minsts blk))
          (nm (vec-len minsts))
          (tm (if (fx> nm 0) (vec-ref minsts (fx- nm 1)) nil))
@@ -4212,7 +4929,7 @@
          (null (xa-air-ra-mblk-succs blk))
          (null (xa-air-ra-mblk-params blk))
          (not (xa-air-ra-mblk-handler-p blk))
-         (xa-air-ra-rpo-cold-blk-p blk)
+         (vec-ref cold-v bid)
          (numberp p)
          (fx>= p 0)
          (not (xa-air-ra-minsts-flag-p minsts 0 nm 243))
@@ -4226,14 +4943,14 @@
     (t (xa-air-ra-minsts-flag-p minsts (fx+ i 1) n mask))))
 
 ;; Collects (hoisted-set . pred -> reversed list of hoisted trap blocks) over a block order.
-(def xa-air-ra-trap-hoist-map (ord blks preds hset pm)
+(def xa-air-ra-trap-hoist-map (ord blks preds cold-v hset pm)
   (if (null ord)
     (cons hset pm)
     (let ((bid (car ord)))
-      (if (xa-air-ra-hoistable-trap-p (vec-ref blks bid) bid preds)
+      (if (xa-air-ra-hoistable-trap-p (vec-ref blks bid) bid preds cold-v)
         (let ((p (get preds bid)))
-          (xa-air-ra-trap-hoist-map (cdr ord) blks preds (put hset bid t) (put pm p (cons bid (get pm p)))))
-        (xa-air-ra-trap-hoist-map (cdr ord) blks preds hset pm)))))
+          (xa-air-ra-trap-hoist-map (cdr ord) blks preds cold-v (put hset bid t) (put pm p (cons bid (get pm p)))))
+        (xa-air-ra-trap-hoist-map (cdr ord) blks preds cold-v hset pm)))))
 
 ;; Rebuilds a block order placing each hoisted trap block right after its predecessor (in original relative order).
 (def xa-air-ra-hoist-traps-loop (ord hset pm acc)
@@ -4251,25 +4968,19 @@
   (if (xa-air-ra-single-blk-p mfn)
     (let* ((order (list 0))
            (empty-v (xa-air-list-to-vec (list nil)))
-           (ivinfo (xa-air-ra-build-intervals-core mfn order empty-v empty-v t))
+           (ivinfo (xa-air-ra-build-intervals-tgt mfn order empty-v empty-v t target))
            (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
            (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
-           (clob-map (xa-air-ra-clob-map-with-soft
-                       (xa-air-ra-build-clob-map
-                         target
-                         (xa-air-ra-ivinfo-safepoints ivinfo)
-                         (xa-air-ra-ivinfo-calls ivinfo)
-                         (xa-air-ra-ivinfo-clobbers ivinfo))
-                       mfn order (xa-air-ra-ivinfo-blk-spans ivinfo)))
+           (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
            (allow-gc-p (or (not (null (xa-air-ra-mfn-has-safepoint mfn)))
                            (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
                            (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
            (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
-           (init-st (vec (map) (map) nil nil 0 nil nil 0 (map)))
-           (st (xa-air-ra-ls-loop sorted-ivs target clob-map allow-gc-p allow-raw-root-p nil init-st)))
-      (xa-air-ra-finalize-frame-and-res-opts
+           (st (xa-air-ra-ls-loop sorted-ivs (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t)
+                 (xa-air-ra-lx-init-st target nil))))
+      (xa-air-ra-finalize-frame-and-res-used
         'full mfn target order ivinfo ivs
-        (vec-ref st 0) (vec-ref st 4) (vec-ref st 7) (vec-ref st 8) t need-moves-p))
+        (vec-ref st 0) (vec-ref st 4) (vec-ref st 7) (vec-ref st 8) t need-moves-p (vec-ref st 10)))
     (let* ((order (xa-air-ra-lin-order mfn))
            (liv (xa-air-ra-liveness mfn order 0)))
       (if (not (null (nth 3 liv)))
@@ -4277,27 +4988,20 @@
         (xa-air-ra-allocate-fast-opts mfn target need-moves-p)
         (let* ((live-in (nth 0 liv))
                (live-out (nth 1 liv))
-               (ivinfo (xa-air-ra-build-intervals-core mfn order live-in live-out nil))
+               (ivinfo (xa-air-ra-build-intervals-tgt mfn order live-in live-out nil target))
                (ivs (xa-air-ra-prefer-entry-params (xa-air-ra-ivinfo-ivs ivinfo) mfn target))
                (sorted-ivs (xa-air-ra-sort ivs 'iv-start))
-               (clob-map (xa-air-ra-clob-map-with-soft
-                           (xa-air-ra-build-clob-map
-                             target
-                             (xa-air-ra-ivinfo-safepoints ivinfo)
-                             (xa-air-ra-ivinfo-calls ivinfo)
-                             (xa-air-ra-ivinfo-clobbers ivinfo))
-                           mfn order (xa-air-ra-ivinfo-blk-spans ivinfo)))
+               (clob-map (xa-air-ra-clob-map-with-soft (xa-air-ra-ivinfo-clob-map ivinfo) (xa-air-ra-ivinfo-soft ivinfo)))
                (allow-gc-p (or (not (null (xa-air-ra-mfn-has-safepoint mfn)))
                                (not (null (xa-air-ra-mfn-has-catch mfn)))
                                (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
                                (not (null (xa-air-ra-ivinfo-csps ivinfo)))))
                (allow-raw-root-p (and (not allow-gc-p) (not (xa-air-ra-mfn-may-stage-p mfn))))
-               (weight-m (xa-air-ra-compute-weights order (xa-air-ra-mfn-blks mfn)))
-               (init-st (vec (map) (map) nil nil 0 nil nil 0 (map)))
-               (st (xa-air-ra-ls-loop sorted-ivs target clob-map allow-gc-p allow-raw-root-p weight-m init-st)))
-          (xa-air-ra-finalize-frame-and-res-opts
+               (st (xa-air-ra-ls-loop sorted-ivs (xa-air-ra-lx-context target clob-map allow-gc-p allow-raw-root-p t)
+                     (xa-air-ra-lx-init-st target (vec 'lazy order (xa-air-ra-mfn-blks mfn))))))
+          (xa-air-ra-finalize-frame-and-res-used
             'full mfn target order ivinfo ivs
-            (vec-ref st 0) (vec-ref st 4) (vec-ref st 7) (vec-ref st 8) nil need-moves-p))))))
+            (vec-ref st 0) (vec-ref st 4) (vec-ref st 7) (vec-ref st 8) nil need-moves-p (vec-ref st 10)))))))
 
 ;; Full linear-scan register allocator entry point with move-list generation enabled.
 (def xa-air-ra-allocate (mfn target)
@@ -5085,7 +5789,8 @@
     (xa-air-ra-chk-cc-count-insts minsts (fx+ i 1) n
       (xa-air-ra-chk-cc-count-opnds (xa-air-ra-minst-defs (vec-ref minsts i)) m))))
 
-;; Checker copy classes, computed independently of the allocator from the same linear block order: definition counts.
+;; Checker copy classes, computed independently of the allocator: definition counts over the blocks of the linear
+;; order `ord` (the blocks the allocator numbers).
 (def xa-air-ra-chk-cc-count (ord blks m)
   (if (null ord)
     m
@@ -5109,7 +5814,7 @@
           (put m d u)
           m)))))
 
-;; Direct copy sources over the block order.
+;; Direct copy sources over the blocks of `ord`.
 (def xa-air-ra-chk-cc-src (ord blks cnt m)
   (if (null ord)
     m
@@ -5130,7 +5835,7 @@
     m
     (xa-air-ra-chk-cc-roots-loop (cdr ds) src (put m (car ds) (xa-air-ra-chk-cc-follow (car ds) (car ds) src 64)))))
 
-;; The checker's copy-class root map of `mfn` over the linear block order `ord` (64-hop limit, as in the allocator).
+;; The checker's copy-class root map of `mfn` over its linear block order `ord`.
 (def xa-air-ra-chk-cc-roots (mfn ord)
   (let* ((blks (xa-air-ra-mfn-blks mfn))
          (src (xa-air-ra-chk-cc-src ord blks (xa-air-ra-chk-cc-count ord blks (map)) (map))))
@@ -5758,6 +6463,42 @@
     acc
     (xa-air-ra-count-parcopy-movs (cdr pcs) (fx+ acc (xa-list-len (nth 2 (car pcs)))))))
 
+;; `v[i] = l.val.bits v[i-1]` for i in [i, n] (the copy chain of xa-air-ra-cc-chain-mfn), in order.
+(def xa-air-ra-cc-chain-insts (i n acc)
+  (if (fx> i n)
+    (reverse acc)
+    (xa-air-ra-cc-chain-insts (fx+ i 1) n
+      (cons (xa-air-ra-mk-minst "l.val.bits" (list (xa-air-ra-mk-use (fx- i 1) 'any)) (list (xa-air-ra-mk-def i 'any)) nil 0)
+            acc))))
+
+;; Vregs `0..n` of the copy-chain test function.
+(def xa-air-ra-cc-chain-vregs (i n acc)
+  (if (fx> i n)
+    (reverse acc)
+    (xa-air-ra-cc-chain-vregs (fx+ i 1) n (cons (xa-air-ra-mk-vreg i (cat "c" (number-to-string i)) "i64") acc))))
+
+;; Two-block function whose entry chains `n` pure copies off parameter 0 (each copy's class root lies one hop further
+;; away), the exit returning the last copy and the parameter: copy classes deeper than 64 hops must fall back to
+;; singletons in both the allocator and the checker.
+(def xa-air-ra-cc-chain-mfn (n)
+  (xa-air-ra-mk-mfn "cc_chain"
+    (xa-air-list-to-vec (xa-air-ra-cc-chain-vregs 0 n nil))
+    (xa-air-list-to-vec
+      (list (xa-air-ra-mk-mblk 0 "entry" nil (list 0)
+              (xa-air-list-to-vec (xa-append-fast (xa-air-ra-cc-chain-insts 1 n nil)
+                                    (list (xa-air-ra-mk-minst "jump" nil nil nil 0))))
+              (list 1) nil)
+            (xa-air-ra-mk-mblk 1 "exit" nil nil
+              (xa-air-list-to-vec
+                (list (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use n 'any) (xa-air-ra-mk-use 0 'any)) nil nil 0)))
+              nil nil)))
+    nil nil nil))
+
+;; True when the full allocation of the `n`-copy chain passes the checker on `target`.
+(def xa-air-ra-cc-chain-ok-p (n target)
+  (let ((mfn (xa-air-ra-cc-chain-mfn n)))
+    (not (null (nth 0 (xa-air-ra-check-result mfn target (xa-air-ra-allocate mfn target)))))))
+
 ;; Runs and verifies both `allocate` and `allocate-fast` on a MIR function and returns pass flags and frame metrics.
 (def xa-air-ra-bench-run (mfn target)
   (let* ((r-full (xa-air-ra-allocate mfn target))
@@ -6177,15 +6918,15 @@
                       (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-res))
                       (xa-air-ra-res-counted-p bs-res)
                       (null (nth 0 (xa-air-ra-check-result bs-mfn tx64 bs-bad)))))
-         ;; 14. Pure-copy chains of 64, 65 and 66 links: allocator and checker apply the same 64-hop class limit
-         (chain-ok (and (xa-air-ra-chain-check 64 tx64) (xa-air-ra-chain-check 65 tx64) (xa-air-ra-chain-check 66 tx64)
-                        (xa-air-ra-chain-check 64 ta64) (xa-air-ra-chain-check 65 ta64) (xa-air-ra-chain-check 66 ta64))))
+         ;; 64- and 65-deep pure-copy chains: allocator and checker agree on the 64-hop copy-class limit.
+         (cc-chain-ok (and (xa-air-ra-cc-chain-ok-p 64 tx64) (xa-air-ra-cc-chain-ok-p 65 tx64)
+                           (xa-air-ra-cc-chain-ok-p 64 ta64) (xa-air-ra-cc-chain-ok-p 65 ta64))))
     (list
       (and pc1 pc2 pc3 pc-a64-simd-fp-ok pc-err-tmp pc-err-dup
            (nth 0 b-air-x64) (nth 1 b-air-x64)
            (nth 0 b-air-a64) (nth 1 b-air-a64)
            arena-nested-ok catch-ok raw-sp-ok rpo-ok
-           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok chain-ok
+           alloca-ok tc-ok raw-root-ok liv-eq-ok csp-ok cc-chain-ok
            (null (nth 0 neg-chk))
            (nth 0 b-stress-x64) (nth 1 b-stress-x64)
            (nth 0 b-stress-a64) (nth 1 b-stress-a64))
@@ -6200,7 +6941,7 @@
       (list 'tailcall-rpo tc-ok)
       (list 'raw-root raw-root-ok)
       (list 'liv-bm-eq liv-eq-ok)
+      (list 'cc-chain cc-chain-ok)
       (list 'neg-caught (null (nth 0 neg-chk)))
-      (list 'copy-chain chain-ok)
       (list 'stress-x64 b-stress-x64)
       (list 'stress-a64 b-stress-a64))))

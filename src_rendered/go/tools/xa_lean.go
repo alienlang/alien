@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 827 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 831 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 package alien
 
@@ -6358,30 +6358,6 @@ func xalMatchExpandOrClausesRev(ralts any, restCl any, rest any) any {
 	}
 }
 
-// Expands the reversed alternatives of a GUARDED `(or ...)` clause into tagged items carrying the group marker `grp`
-// (`(cons 'grp R)`, R = the clauses after the whole `or` clause), so a failed guard skips every sibling alternative.
-func xalMatchExpandOrGroupRev(ralts any, restCl any, grp any, rest any) any {
-	if (ralts == nil) {
-		return rest
-	} else {
-		return xalMatchExpandOrGroupRev(
-			alTail(ralts),
-			restCl,
-			grp,
-			alCons([]any{alCons(alHead(ralts), restCl), true, grp}, rest),
-		)
-	}
-}
-
-// Group marker of a tagged match item (see xal-match-expand-or-group-rev), or nil for an ordinary clause.
-func xalMatchItemGrp(item any) any {
-	if (vecp(item) && (alLen(item) > 2)) {
-		return alAt(item, 2)
-	} else {
-		return nil
-	}
-}
-
 // Flattens nested top-level `(or ...)` alternatives in order, as the runtime does: `(or (or a b) c)` = `(or a b c)`.
 func xalOrPatFlatAlts(pats any, acc any) any {
 	if (pats == nil) {
@@ -6409,9 +6385,10 @@ func xalEmitOrGuardAlts(alts any, guard any, body any, nf any, intVars any, tenv
 		conds := func() any { if alTruthy(isWild) { return nil }; return reverse(xalAvalPatConds(pat, "__xal_m", vmap, smap, nil)) }()
 		bres := func() any { if alTruthy(isWild) { return alCons(nil, nil) }; return xalAvalPatBinds(pat, "__xal_m", vmap, smap, nil, nil) }()
 		newBvs := xalAppendFast(alTail(bres), bvars)
+		iv2 := xalRemoveSyms(alTail(bres), intVars)
 		arm := xalAvalWrapBindsRev(
 			alHead(bres),
-			alCat("(if aTruth ", xalEmitExpr(guard, nf, intVars, tenv, newBvs), " then ", xalEmitProgn(body, nf, intVars, tenv, newBvs), " else __xal_ofall ())"),
+			alCat("(if aTruth ", xalEmitExpr(guard, nf, iv2, tenv, newBvs), " then ", xalEmitProgn(body, nf, iv2, tenv, newBvs), " else __xal_ofall ())"),
 		)
 		if (conds == nil) {
 			return arm
@@ -6471,21 +6448,16 @@ func xalEmitMatchClauses(clauses any, nf any, intVars any, tenv any, bvars any, 
 				bres := func() any { if alTruthy(isWild) { return alCons(nil, nil) }; return xalAvalPatBinds(pat, "__xal_m", vmap, smap, nil, nil) }()
 				rbnds := alHead(bres)
 				newBvs := xalAppendFast(alTail(bres), bvars)
-				rawBstr := xalEmitProgn(body, nf, intVars, tenv, newBvs)
+				iv2 := xalRemoveSyms(alTail(bres), intVars)
+				rawBstr := xalEmitProgn(body, nf, iv2, tenv, newBvs)
 				if alTruthy(hasg) {
-					gstr := xalEmitExpr(guard, nf, intVars, tenv, newBvs)
+					gstr := xalEmitExpr(guard, nf, iv2, tenv, newBvs)
 					nextStr := xalEmitMatchClauses(alTail(clauses), nf, intVars, tenv, bvars, isAdt)
-					if (conds == nil) {
-						return xalAvalWrapBindsRev(
-							rbnds,
-							alCat("(if aTruth ", gstr, " then ", rawBstr, " else ", nextStr, ")"),
-						)
-					} else {
-						return alCat("(let __xal_fall := fun (_ : Unit) => ", nextStr, "; ", "if (", xalJoin(conds, " && "), ") then ", xalAvalWrapBindsRev(
-							rbnds,
-							alCat("(if aTruth ", gstr, " then ", rawBstr, " else __xal_fall ())"),
-						), " else __xal_fall ())")
-					}
+					gbody := xalAvalWrapBindsRev(
+						rbnds,
+						alCat("(if aTruth ", gstr, " then ", rawBstr, " else __xal_fall ())"),
+					)
+					return alCat("(let __xal_fall := fun (_ : Unit) => ", nextStr, "; ", func() any { if (conds == nil) { return gbody }; return alCat("if (", xalJoin(conds, " && "), ") then ", gbody, " else __xal_fall ()") }(), ")")
 				} else {
 					bstr := xalAvalWrapBindsRev(rbnds, rawBstr)
 					if (conds == nil) {
@@ -10867,7 +10839,7 @@ func xalEtaFlatBinders(args any, idx any, vmap any, acc any) any {
 // When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
 // / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
 // constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
-func xalTypedMatchCtorEta(pat any, body any, scrutStr any, bk any, retK any, tenv any) any {
+func xalTypedMatchCtorEta(pat any, body any, origScrut any, bk any, retK any, tenv any) any {
 	if (!(pairp(bk) &&
 		alTruthy(xalnTagP(bk, alSym("data"))) &&
 		pairp(retK) &&
@@ -10877,7 +10849,9 @@ func xalTypedMatchCtorEta(pat any, body any, scrutStr any, bk any, retK any, ten
 		pairp(body) &&
 		(alTail(body) == nil) &&
 		symbolp(alHead(body)) &&
-		alEqual(xalLeanVar(alHead(body)), scrutStr))) {
+		symbolp(origScrut) &&
+		alEq(alHead(body), origScrut) &&
+		(member(origScrut, xalCollectPatVars(pat, xalTenvVmap(tenv), nil)) == nil))) {
 		return nil
 	} else {
 		vmap := xalTenvVmap(tenv)
@@ -10928,10 +10902,161 @@ func xalTypedMatchCtorEta(pat any, body any, scrutStr any, bk any, retK any, ten
 	}
 }
 
-// Lowers the clauses a failed guarded arm continues with into the arms of a nested exhaustive Lean `match`; for an
-// ADT scrutinee without a fallback, earlier unguarded constructor arms they miss are re-added (unreachable at
-// runtime, they keep the nested match exhaustive). -> (cons kind arms) | (cons nil nil)
-func xalTypedMatchRemArms(rem0 any, bk any, seenUng any, scrutStr any, sk any, vt any, tsigs any, tenv any, rk any) any {
+// Inserts every symbol in a list into a map for O(1) binder-shadowing checks.
+func xalSymsToMap(syms any, acc any) any {
+	if (syms == nil) {
+		return acc
+	} else {
+		return xalSymsToMap(alTail(syms), alPut(acc, alHead(syms), true))
+	}
+}
+
+// Iteratively tests whether any expression in a worklist mentions a symbol present in `sym-set`.
+func xalExprMentionsAnySymWork(work any, symSet any) any {
+	if (work == nil) {
+		return nil
+	} else {
+		cur := alHead(work)
+		rem := alTail(work)
+		if symbolp(cur) {
+			if alHas(symSet, cur) {
+				return true
+			} else {
+				return xalExprMentionsAnySymWork(rem, symSet)
+			}
+		} else if pairp(cur) {
+			return xalExprMentionsAnySymWork(alCons(alHead(cur), alCons(alTail(cur), rem)), symSet)
+		} else {
+			return xalExprMentionsAnySymWork(rem, symSet)
+		}
+	}
+}
+
+// Tests whether any clause in a tagged `match` clause list carries a `:when` guard.
+func xalMatchClausesHaveGuardP(clauses any) any {
+	if (clauses == nil) {
+		return nil
+	} else {
+		item := alHead(clauses)
+		cl := func() any { if vecp(item) { return alAt(item, 0) }; return item }()
+		sr := xalSplitMatchClause(cl)
+		if ((!(alAt(sr, 0) == nil)) && (!(alAt(sr, 2) == nil))) {
+			return true
+		} else {
+			return xalMatchClausesHaveGuardP(alTail(clauses))
+		}
+	}
+}
+
+// Tests whether any clause pattern in a tagged `match` clause list binds `sym` (shadowing a symbol scrutinee).
+func xalMatchClausesBindSymP(clauses any, sym any, vmap any) any {
+	if (clauses == nil) {
+		return nil
+	} else {
+		item := alHead(clauses)
+		cl := func() any { if vecp(item) { return alAt(item, 0) }; return item }()
+		sr := xalSplitMatchClause(cl)
+		if ((!(alAt(sr, 0) == nil)) && (!(member(sym, xalCollectPatVars(alAt(sr, 1), vmap, nil)) == nil))) {
+			return true
+		} else {
+			return xalMatchClausesBindSymP(alTail(clauses), sym, vmap)
+		}
+	}
+}
+
+// Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
+// already covers every value of `bk`.
+func xalTypedMatchWrapAcc(acc any, scrutStr any, bk any, synCtors any, synWild any, tenv any, gexpr any) any {
+	if (acc == nil) {
+		return gexpr
+	} else if alTruthy(xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) {
+		return alCat("(match ", scrutStr, " with ", xalJoin(reverse(acc), " "), ")")
+	} else {
+		return alCat("(match ", scrutStr, " with ", xalJoin(reverse(alCons(alCat("| _ => ", gexpr), acc)), " "), ")")
+	}
+}
+
+// Lowers the pattern alternatives of a guarded `(or ...)` clause into nested Lean `match` arms whose guard-failure
+// and pattern-exhaustion paths both invoke hoisted `__xal_fall ()`.
+func xalTypedMatchGuardAlts(alts any, fromOr any, guard any, body any, scrutStr any, sk any, bk any, vt any, tsigs any, tenv any, retK any) any {
+	if (alts == nil) {
+		if (retK == nil) {
+			return alCons(nil, nil)
+		} else {
+			return alCons(retK, "__xal_fall ()")
+		}
+	} else {
+		pat := alHead(alts)
+		isOrTElse := alAnd(fromOr, func() any { return xalPatOrLitTP(pat) })
+		if ((alTruthy(isOrTElse) && pairp(bk) && alTruthy(xalnTagP(bk, alSym("data")))) ||
+			(alTruthy(xalUtdP(sk)) &&
+				pairp(bk) &&
+				(alTruthy(xalnTagP(bk, alSym("data"))) || alTruthy(xalnTagP(bk, alSym("struct")))) &&
+				alTruthy(xalPatCatchAllLikeP(pat, tenv)))) {
+			return alCons(nil, nil)
+		} else {
+			return xalLetOkOr(
+				xalFailCons,
+				(pinfo(xalTypedMatchPat(pat, sk, vt, tenv, (!alTruthy(fromOr)), nil)))(),
+				func() any {
+					pstr := alAt(pinfo, 0)
+					vt1 := alAt(pinfo, 1)
+					irref := func() any { if alTruthy(isOrTElse) { return nil }; return xalPatIrrefutableP(pat, tenv) }()
+					gr := xalTypedExpr(guard, vt1, tsigs, tenv, true, alSym("bool"))
+					vtBody := xalVtAddNzFromPred(guard, vt1)
+					br := xalTypedProgn(body, vtBody, tsigs, tenv, retK)
+					jk := func() any {
+						if (br == nil) {
+							return nil
+						} else if (retK == nil) {
+							return alHead(br)
+						} else {
+							return xalKindJoin(retK, alHead(br))
+						}
+					}()
+					if ((!alTruthy(xalBoolishP(gr))) || (jk == nil)) {
+						return alCons(nil, nil)
+					} else {
+						cv := func() any {
+							if alEq(bk, alSym("bool")) {
+								return xalPatBoolLit(pat)
+							} else if (alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data"))) {
+								return nil
+							} else {
+								return xalPatTopCtorCovered(pat, tenv)
+							}
+						}()
+						isWildSyn := alOr(
+							irref,
+							func() any {
+								return ((!alTruthy(fromOr)) && alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data")))
+							},
+						)
+						singleCov := xalMatchCovCompleteP(
+							bk,
+							func() any { if (cv == nil) { return map[any]any{} }; return alPut(map[any]any{}, cv, true) }(),
+							isWildSyn,
+							tenv,
+						)
+						garm := alCat("| ", pstr, " => (if _h_wg : ", alTail(gr), " then ", alTail(br), " else __xal_fall ())")
+						restR := xalTypedMatchGuardAlts(alTail(alts), fromOr, guard, body, scrutStr, sk, bk, vt, tsigs, tenv, jk)
+						if (alHead(restR) == nil) {
+							return alCons(nil, nil)
+						} else if alTruthy(singleCov) {
+							return alCons(alHead(restR), alCat("(match ", scrutStr, " with ", garm, ")"))
+						} else {
+							return alCons(alHead(restR), alCat("(match ", scrutStr, " with ", garm, " | _ => ", alTail(restR), ")"))
+						}
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// Lowers the clauses a failed guarded arm continues with into an exhaustive Lean expression; for an ADT scrutinee
+// without a fallback, earlier unguarded constructor arms they miss are re-added so the nested match stays exhaustive.
+func xalTypedMatchRemExpr(rem0 any, bk any, seenUng any, scrutStr any, origScrut any, sk any, vt any, tsigs any, tenv any, rk any) any {
 	remCls := func() any {
 		if (pairp(bk) &&
 			alEq(alHead(bk), alSym("data")) &&
@@ -10945,6 +11070,7 @@ func xalTypedMatchRemArms(rem0 any, bk any, seenUng any, scrutStr any, sk any, v
 	return xalTypedMatchClausesWith(
 		remCls,
 		scrutStr,
+		origScrut,
 		sk,
 		vt,
 		tsigs,
@@ -10959,14 +11085,15 @@ func xalTypedMatchRemArms(rem0 any, bk any, seenUng any, scrutStr any, sk any, v
 	)
 }
 
-// Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
-func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs any, tenv any, retK any, acc any, seenCtors any, seenUng any, covWild any, synCtors any, synWild any) any {
+// Lowers typed `match` clauses (including `:when` guards and `or` patterns) into an exhaustive Lean expression,
+// hoisting guarded-arm continuations outside pattern binders so failed guards never read shadowed variables.
+func xalTypedMatchClausesWith(clauses any, scrutStr any, origScrut any, sk any, vt any, tsigs any, tenv any, retK any, acc any, seenCtors any, seenUng any, covWild any, synCtors any, synWild any) any {
 	bk := xalStripUtd(sk)
 	if (clauses == nil) {
 		if ((retK == nil) || (!(alTruthy(xalMatchCovCompleteP(bk, seenCtors, covWild, tenv))))) {
 			return alCons(nil, nil)
 		} else {
-			return alCons(retK, reverse(acc))
+			return alCons(retK, alCat("(match ", scrutStr, " with ", xalJoin(reverse(acc), " "), ")"))
 		}
 	} else {
 		item := alHead(clauses)
@@ -10981,31 +11108,20 @@ func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs a
 			hasg := alAt(sr, 2)
 			guard := alAt(sr, 3)
 			body := alAt(sr, 4)
-			if (pairp(pat) && alTruthy(xalProperListP(pat)) && alTruthy(xalnTagP(pat, alSym("or")))) {
+			isOrPat := alAnd(
+				pairp(pat),
+				func() any {
+					return alAnd(xalProperListP(pat), func() any { return xalnTagP(pat, alSym("or")) })
+				},
+			)
+			if (alTruthy(isOrPat) && (hasg == nil)) {
 				if (alTail(pat) == nil) {
 					return alCons(nil, nil)
 				} else {
 					return xalTypedMatchClausesWith(
-						func() any {
-							if alTruthy(hasg) {
-								return xalMatchExpandOrGroupRev(
-									reverse(alTail(pat)),
-									alTail(cl),
-									func() any {
-										g0 := xalMatchItemGrp(item)
-										if (g0 == nil) {
-											return alCons(alSym("grp"), alTail(clauses))
-										} else {
-											return g0
-										}
-									}(),
-									alTail(clauses),
-								)
-							} else {
-								return xalMatchExpandOrTaggedRev(reverse(alTail(pat)), alTail(cl), alTail(clauses))
-							}
-						}(),
+						xalMatchExpandOrTaggedRev(reverse(alTail(pat)), alTail(cl), alTail(clauses)),
 						scrutStr,
+						origScrut,
 						sk,
 						vt,
 						tsigs,
@@ -11017,6 +11133,117 @@ func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs a
 						covWild,
 						synCtors,
 						synWild,
+					)
+				}
+			} else if (alTruthy(isOrPat) && (!(hasg == nil))) {
+				alts := xalOrPatFlatAlts(alTail(pat), nil)
+				rem0 := alTail(clauses)
+				if ((alts == nil) || (rem0 == nil)) {
+					return alCons(nil, nil)
+				} else {
+					grRes := xalTypedMatchGuardAlts(alts, true, guard, body, scrutStr, sk, bk, vt, tsigs, tenv, retK)
+					if (alHead(grRes) == nil) {
+						return alCons(nil, nil)
+					} else {
+						gk := alHead(grRes)
+						rr := xalTypedMatchRemExpr(rem0, bk, seenUng, scrutStr, origScrut, sk, vt, tsigs, tenv, gk)
+						if (alHead(rr) == nil) {
+							return alCons(nil, nil)
+						} else {
+							kres := xalKindJoin(gk, alHead(rr))
+							if (kres == nil) {
+								return alCons(nil, nil)
+							} else {
+								fallTy := xalKindLeanType(xalStripUtd(kres))
+								gexpr := alCat("(let __xal_fall : Unit → ", fallTy, " := fun (_ : Unit) => ", alTail(rr), "; ", alTail(grRes), ")")
+								return alCons(kres, xalTypedMatchWrapAcc(acc, scrutStr, bk, synCtors, synWild, tenv, gexpr))
+							}
+						}
+					}
+				}
+			} else if (!(hasg == nil)) {
+				isOrTElse := alAnd(fromOr, func() any { return xalPatOrLitTP(pat) })
+				rem0 := alTail(clauses)
+				if ((rem0 == nil) ||
+					(alTruthy(isOrTElse) && pairp(bk) && alTruthy(xalnTagP(bk, alSym("data")))) ||
+					(alTruthy(xalUtdP(sk)) &&
+						pairp(bk) &&
+						(alTruthy(xalnTagP(bk, alSym("data"))) || alTruthy(xalnTagP(bk, alSym("struct")))) &&
+						alTruthy(xalPatCatchAllLikeP(pat, tenv)))) {
+					return alCons(nil, nil)
+				} else {
+					return xalLetOkOr(
+						xalFailCons,
+						(pinfo(xalTypedMatchPat(pat, sk, vt, tenv, (!alTruthy(fromOr)), nil)))(),
+						func() any {
+							pstr := alAt(pinfo, 0)
+							vt1 := alAt(pinfo, 1)
+							irref := func() any { if alTruthy(isOrTElse) { return nil }; return xalPatIrrefutableP(pat, tenv) }()
+							gr := xalTypedExpr(guard, vt1, tsigs, tenv, true, alSym("bool"))
+							vtBody := xalVtAddNzFromPred(guard, vt1)
+							br := xalTypedProgn(body, vtBody, tsigs, tenv, retK)
+							jk := func() any {
+								if (br == nil) {
+									return nil
+								} else if (retK == nil) {
+									return alHead(br)
+								} else {
+									return xalKindJoin(retK, alHead(br))
+								}
+							}()
+							if ((!alTruthy(xalBoolishP(gr))) || (jk == nil)) {
+								return alCons(nil, nil)
+							} else {
+								pvars := func() any { if alTruthy(irref) { return xalCollectPatVars(pat, xalTenvVmap(tenv), nil) }; return nil }()
+								safeVtRem := alAnd(
+									irref,
+									func() any {
+										return ((pvars == nil) ||
+											(!(alTruthy(xalExprMentionsAnySymWork([]any{guard}, xalSymsToMap(pvars, map[any]any{}))))))
+									},
+								)
+								vtRem := func() any { if alTruthy(safeVtRem) { return xalVtAddNzFromPred([]any{alSym("not"), guard}, vt) }; return vt }()
+								rr := xalTypedMatchRemExpr(rem0, bk, seenUng, scrutStr, origScrut, sk, vtRem, tsigs, tenv, jk)
+								if (alHead(rr) == nil) {
+									return alCons(nil, nil)
+								} else {
+									kres := xalKindJoin(jk, alHead(rr))
+									if (kres == nil) {
+										return alCons(nil, nil)
+									} else {
+										fallTy := xalKindLeanType(xalStripUtd(kres))
+										garm := alCat("| ", pstr, " => (if _h_wg : ", alTail(gr), " then ", alTail(br), " else __xal_fall ())")
+										cv := func() any {
+											if alEq(bk, alSym("bool")) {
+												return xalPatBoolLit(pat)
+											} else if (alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data"))) {
+												return nil
+											} else {
+												return xalPatTopCtorCovered(pat, tenv)
+											}
+										}()
+										isWildSyn := alOr(
+											irref,
+											func() any {
+												return ((!alTruthy(fromOr)) && alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data")))
+											},
+										)
+										prevAllSyn := alAnd((!(acc == nil)), func() any { return xalMatchCovCompleteP(bk, synCtors, synWild, tenv) })
+										if alTruthy(prevAllSyn) {
+											return alCons(kres, alCat("(match ", scrutStr, " with ", xalJoin(reverse(acc), " "), ")"))
+										} else if ((!(cv == nil)) && alHas(synCtors, cv)) {
+											inner := alCat("(let __xal_fall : Unit → ", fallTy, " := fun (_ : Unit) => ", alTail(rr), "; (match ", scrutStr, " with ", garm, " | _ => __xal_fall ()))")
+											return alCons(kres, xalTypedMatchWrapAcc(acc, scrutStr, bk, synCtors, synWild, tenv, inner))
+										} else {
+											syc2 := func() any { if (cv == nil) { return synCtors }; return alPut(synCtors, cv, true) }()
+											allSyn := xalMatchCovCompleteP(bk, syc2, alOr(synWild, func() any { return isWildSyn }), tenv)
+											arms := func() any { if alTruthy(allSyn) { return reverse(alCons(garm, acc)) }; return reverse(alCons("| _ => __xal_fall ()", alCons(garm, acc))) }()
+											return alCons(kres, alCat("(let __xal_fall : Unit → ", fallTy, " := fun (_ : Unit) => ", alTail(rr), "; (match ", scrutStr, " with ", xalJoin(arms, " "), "))"))
+										}
+									}
+								}
+							}
+						}(),
 					)
 				}
 			} else {
@@ -11035,118 +11262,57 @@ func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs a
 							pstr := alAt(pinfo, 0)
 							vt1 := alAt(pinfo, 1)
 							irref := func() any { if alTruthy(isOrTElse) { return nil }; return xalPatIrrefutableP(pat, tenv) }()
-							if (hasg == nil) {
-								eta := xalTypedMatchCtorEta(pat, body, scrutStr, bk, retK, tenv)
-								pstrUse := func() any { if (eta == nil) { return pstr }; return alHead(eta) }()
-								br := func() any { if (eta == nil) { return xalTypedProgn(body, vt1, tsigs, tenv, retK) }; return alCons(retK, alTail(eta)) }()
-								jk := func() any {
-									if (br == nil) {
-										return nil
-									} else if (retK == nil) {
-										return alHead(br)
-									} else {
-										return xalKindJoin(retK, alHead(br))
-									}
-								}()
-								if (jk == nil) {
-									return alCons(nil, nil)
+							eta := xalTypedMatchCtorEta(pat, body, origScrut, bk, retK, tenv)
+							pstrUse := func() any { if (eta == nil) { return pstr }; return alHead(eta) }()
+							br := func() any { if (eta == nil) { return xalTypedProgn(body, vt1, tsigs, tenv, retK) }; return alCons(retK, alTail(eta)) }()
+							jk := func() any {
+								if (br == nil) {
+									return nil
+								} else if (retK == nil) {
+									return alHead(br)
 								} else {
-									rk := jk
-									arm := alCat("| ", pstrUse, " => ", alTail(br))
-									isWildCov := alOr(
-										irref,
-										func() any {
-											return ((!alTruthy(fromOr)) && alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data")))
-										},
-									)
-									cv := func() any {
-										if alEq(bk, alSym("bool")) {
-											return xalPatBoolLit(pat)
-										} else if (alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data"))) {
-											return nil
-										} else {
-											return xalPatTopCtorCovered(pat, tenv)
-										}
-									}()
-									sc2 := func() any { if (cv == nil) { return seenCtors }; return alPut(seenCtors, cv, true) }()
-									syc2 := func() any { if (cv == nil) { return synCtors }; return alPut(synCtors, cv, true) }()
-									su2 := func() any { if (cv == nil) { return seenUng }; return alCons(alCons(cv, item), seenUng) }()
-									return xalTypedMatchClausesWith(
-										alTail(clauses),
-										scrutStr,
-										sk,
-										vt,
-										tsigs,
-										tenv,
-										rk,
-										alCons(arm, acc),
-										sc2,
-										su2,
-										alOr(covWild, func() any { return isWildCov }),
-										syc2,
-										alOr(synWild, func() any { return isWildCov }),
-									)
+									return xalKindJoin(retK, alHead(br))
 								}
+							}()
+							if (jk == nil) {
+								return alCons(nil, nil)
 							} else {
-								gr := xalTypedExpr(guard, vt1, tsigs, tenv, true, alSym("bool"))
-								vtBody := xalVtAddNzFromPred(guard, vt1)
-								br := xalTypedProgn(body, vtBody, tsigs, tenv, retK)
-								jk := func() any {
-									if (br == nil) {
+								rk := jk
+								arm := alCat("| ", pstrUse, " => ", alTail(br))
+								isWildCov := alOr(
+									irref,
+									func() any {
+										return ((!alTruthy(fromOr)) && alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data")))
+									},
+								)
+								cv := func() any {
+									if alEq(bk, alSym("bool")) {
+										return xalPatBoolLit(pat)
+									} else if (alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data"))) {
 										return nil
-									} else if (retK == nil) {
-										return alHead(br)
 									} else {
-										return xalKindJoin(retK, alHead(br))
+										return xalPatTopCtorCovered(pat, tenv)
 									}
 								}()
-								if ((!alTruthy(xalBoolishP(gr))) || (jk == nil)) {
-									return alCons(nil, nil)
-								} else {
-									rk := jk
-									grp := xalMatchItemGrp(item)
-									rem0 := func() any { if (grp == nil) { return alTail(clauses) }; return alTail(grp) }()
-									if (rem0 == nil) {
-										return alCons(nil, nil)
-									} else {
-										vtRem := func() any { if alTruthy(irref) { return xalVtAddNzFromPred([]any{alSym("not"), guard}, vt) }; return vt }()
-										rcr0 := xalTypedMatchRemArms(rem0, bk, seenUng, scrutStr, sk, vtRem, tsigs, tenv, rk)
-										if (alHead(rcr0) == nil) {
-											return alCons(nil, nil)
-										} else {
-											rcr := alTail(rcr0)
-											remStr := alCat("(match ", scrutStr, " with ", xalJoin(rcr, " "), ")")
-											garm := alCat("| ", pstr, " => (if _h_wg : ", alTail(gr), " then ", alTail(br), " else ", remStr, ")")
-											cv := func() any {
-												if alEq(bk, alSym("bool")) {
-													return xalPatBoolLit(pat)
-												} else if (alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data"))) {
-													return nil
-												} else {
-													return xalPatTopCtorCovered(pat, tenv)
-												}
-											}()
-											syc2 := func() any { if (cv == nil) { return synCtors }; return alPut(synCtors, cv, true) }()
-											isWildSyn := alOr(
-												irref,
-												func() any {
-													return ((!alTruthy(fromOr)) && alEq(pat, true) && pairp(bk) && alEq(alHead(bk), alSym("data")))
-												},
-											)
-											allSyn := xalMatchCovCompleteP(bk, syc2, alOr(synWild, func() any { return isWildSyn }), tenv)
-											pcr0 := func() any { if (alTruthy(allSyn) || (grp == nil)) { return rcr0 }; return xalTypedMatchRemArms(alTail(clauses), bk, seenUng, scrutStr, sk, vt, tsigs, tenv, alHead(rcr0)) }()
-											kres := func() any { if (alHead(pcr0) == nil) { return nil }; return xalKindJoin(alHead(rcr0), alHead(pcr0)) }()
-											if (kres == nil) {
-												return alCons(nil, nil)
-											} else if alTruthy(allSyn) {
-												return alCons(kres, reverse(alCons(garm, acc)))
-											} else {
-												patStr := func() any { if (grp == nil) { return remStr }; return alCat("(match ", scrutStr, " with ", xalJoin(alTail(pcr0), " "), ")") }()
-												return alCons(kres, reverse(alCons(alCat("| _ => ", patStr), alCons(garm, acc))))
-											}
-										}
-									}
-								}
+								sc2 := func() any { if (cv == nil) { return seenCtors }; return alPut(seenCtors, cv, true) }()
+								syc2 := func() any { if (cv == nil) { return synCtors }; return alPut(synCtors, cv, true) }()
+								su2 := func() any { if (cv == nil) { return seenUng }; return alCons(alCons(cv, item), seenUng) }()
+								return xalTypedMatchClausesWith(
+									alTail(clauses),
+									scrutStr,
+									origScrut,
+									sk,
+									vt,
+									tsigs,
+									tenv,
+									rk,
+									alCons(arm, acc),
+									sc2,
+									su2,
+									alOr(covWild, func() any { return isWildCov }),
+									syc2,
+									alOr(synWild, func() any { return isWildCov }),
+								)
 							}
 						}(),
 					)
@@ -11156,7 +11322,7 @@ func xalTypedMatchClausesWith(clauses any, scrutStr any, sk any, vt any, tsigs a
 	}
 }
 
-// Translates a typed `match` expression into Lean `match`, binding non-symbol scrutinees once in `__xal_tm`.
+// Translates a typed `match` expression into Lean `match`, binding non-symbol or shadowed guarded scrutinees in `__xal_tm`.
 func xalTypedMatch(scrut any, clauses any, vt any, tsigs any, tenv any, expectedK any) any {
 	if (clauses == nil) {
 		return nil
@@ -11166,9 +11332,19 @@ func xalTypedMatch(scrut any, clauses any, vt any, tsigs any, tenv any, expected
 			return nil
 		} else {
 			sstr := alTail(rs)
-			useLet := (!symbolp(scrut))
-			scId := func() any { if alTruthy(useLet) { return "__xal_tm" }; return sstr }()
 			tcls := xalTagMatchClauses(clauses, nil, nil)
+			useLet := alOr(
+				(!symbolp(scrut)),
+				func() any {
+					return alAnd(
+						xalMatchClausesHaveGuardP(tcls),
+						func() any {
+							return xalMatchClausesBindSymP(tcls, scrut, xalTenvVmap(tenv))
+						},
+					)
+				},
+			)
+			scId := func() any { if alTruthy(useLet) { return "__xal_tm" }; return sstr }()
 			cr := func() any {
 				if alTruthy(xalMatchHasUnsafeNestedCatchallP(tcls, tenv, map[any]any{})) {
 					return alCons(nil, nil)
@@ -11176,6 +11352,7 @@ func xalTypedMatch(scrut any, clauses any, vt any, tsigs any, tenv any, expected
 					return xalTypedMatchClausesWith(
 						tcls,
 						scId,
+						scrut,
 						alHead(rs),
 						vt,
 						tsigs,
@@ -11193,9 +11370,9 @@ func xalTypedMatch(scrut any, clauses any, vt any, tsigs any, tenv any, expected
 			if (alHead(cr) == nil) {
 				return nil
 			} else if alTruthy(useLet) {
-				return alCons(alHead(cr), alCat("(let __xal_tm := ", sstr, "; (match __xal_tm with ", xalJoin(alTail(cr), " "), "))"))
+				return alCons(alHead(cr), alCat("(let __xal_tm : ", xalKindLeanType(alHead(rs)), " := ", sstr, "; ", alTail(cr), ")"))
 			} else {
-				return alCons(alHead(cr), alCat("(match ", sstr, " with ", xalJoin(alTail(cr), " "), ")"))
+				return cr
 			}
 		}
 	}
@@ -13613,7 +13790,7 @@ func xalTryEmitSpecTheorem(lname any, nm any, params any, pkinds any, reqs any, 
 						)
 					}
 				}()
-				proofTac := func() any { if alTruthy(isRec) { return alCat("  fun_induction ", callRhs, " <;> (try simp_all) <;>\n", "    repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") }; return alCat("  dsimp only [", xalJoin(unfoldCallees, ", "), "]; repeat (first | rfl | split | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") }()
+				proofTac := func() any { if alTruthy(isRec) { return alCat("  fun_induction ", callRhs, " <;> (try simp_all +zetaDelta) <;>\n", "    repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all +zetaDelta | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") }; return alCat("  dsimp only [", xalJoin(unfoldCallees, ", "), "]; repeat (first | rfl | (split <;> try dsimp only) | apply And.intro | omega | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | simp_all | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega))\n") }()
 				return alCat("set_option linter.unusedSimpArgs false in\n", "theorem ", lname, "_spec", sigBinders, " :\n", "    let ", letBinder, " := ", callRhs, "\n", "    ", ensProp, " := by\n", proofTac, "#print axioms ", lname, "_spec\n\n")
 			}
 		}
@@ -21299,7 +21476,7 @@ func xalStFinishWave2(leanBin any, tmpDir any, prep any, resMap any, usePre any)
 // Types-audit (V-01..V-10) sound positives: payload/field arithmetic with validated ints, guarded boundaries, bool
 // truthiness, explicit-ctor matches, non-negative decreases, inductive binder capture, double-paren structs.
 func xalStTaPosSrc() any {
-	return alCat("(data (Opt a) (ONone) (OSome (val a)))\n", "(struct (Bx a) (val a))\n", "(data Lst (Empty) (Link (h i64) (tl Lst)))\n", "(data Tk (TNum (n i64)) (TStr (s str)))\n", "(data (Res ok err) (ROk (val ok)) (RErr (err err)))\n", "(struct Pt2 ((x i64) (y i64)))\n", "(type (Wrap a) (list a))\n", "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n", "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n", "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n", "(def opt-add ((o (Opt i64)) (k i64 (and (>= k 0) (< k 10)))) -> (i64 (>= result 0))\n", "  (match o ((ONone) k) ((OSome n) (if (< n 0) k (+ n k)))))\n", "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (Bx-val b))) (if (< x 1) 1 x)))\n", "(def str-len-ok2 ((s str)) -> (i64 (>= result 0)) (len s))\n", "(def bx-str-len ((b (Bx str))) -> (i64 (>= result 0)) (str-len-ok2 (Bx-val b)))\n", "(def b-truth ((b bool) (x i64 (and (>= x 0) (< x 1000)))) -> (i64 (>= result 0)) (if b x (+ x 1)))\n", "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (+ 1 (lst-len tl)))))\n", "(def tk-ctor ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr _) 2)))\n", "(def res-or ((r (Res i64 str))) -> (i64 (>= result 0)) (match r ((ROk v) (if (< v 0) 0 v)) ((RErr _) 0)))\n", "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n", "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n", "(def pt2-x0 ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0)) (pt2-x p))\n", "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n", "(data P2or (Pr2 (a i64) (b i64)))\n", "(data Qor (QA (x i64) (y i64)) (QC))\n", "(def or-guard-twin () -> (i64 (= result 2)) (match (Pr2 1 9) ((or (Pr2 x _) (Pr2 _ x)) :when (> x 5) 1) (_ 2)))\n", "(def or-guard-multi () -> (i64 (= result 2))\n", "  (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))\n", "(def or-guard-g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0)))\n", "(law or-guard-g-59 () (or-guard-g (list 5 9)) 0)\n", "(def opt-diff ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome a) (let ((d (- a a))) (if (< d 0) 0 d)))))\n")
+	return alCat("(data (Opt a) (ONone) (OSome (val a)))\n", "(struct (Bx a) (val a))\n", "(data Lst (Empty) (Link (h i64) (tl Lst)))\n", "(data Tk (TNum (n i64)) (TStr (s str)))\n", "(data (Res ok err) (ROk (val ok)) (RErr (err err)))\n", "(struct Pt2 ((x i64) (y i64)))\n", "(type (Wrap a) (list a))\n", "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n", "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n", "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n", "(def opt-add ((o (Opt i64)) (k i64 (and (>= k 0) (< k 10)))) -> (i64 (>= result 0))\n", "  (match o ((ONone) k) ((OSome n) (if (< n 0) k (+ n k)))))\n", "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (Bx-val b))) (if (< x 1) 1 x)))\n", "(def str-len-ok2 ((s str)) -> (i64 (>= result 0)) (len s))\n", "(def bx-str-len ((b (Bx str))) -> (i64 (>= result 0)) (str-len-ok2 (Bx-val b)))\n", "(def b-truth ((b bool) (x i64 (and (>= x 0) (< x 1000)))) -> (i64 (>= result 0)) (if b x (+ x 1)))\n", "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (+ 1 (lst-len tl)))))\n", "(def tk-ctor ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr _) 2)))\n", "(def res-or ((r (Res i64 str))) -> (i64 (>= result 0)) (match r ((ROk v) (if (< v 0) 0 v)) ((RErr _) 0)))\n", "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n", "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n", "(def pt2-x0 ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0)) (pt2-x p))\n", "(def wrap-id ((xs (Wrap i64))) -> (Wrap i64) xs)\n", "(data P2or (Pr2 (a i64) (b i64)))\n", "(data Qor (QA (x i64) (y i64)) (QC))\n", "(def or-guard-twin () -> (i64 (= result 2)) (match (Pr2 1 9) ((or (Pr2 x _) (Pr2 _ x)) :when (> x 5) 1) (_ 2)))\n", "(def or-guard-multi () -> (i64 (= result 2))\n", "  (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))\n", "(def or-guard-g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0)))\n", "(law or-guard-g-59 () (or-guard-g (list 5 9)) 0)\n", "(def opt-diff ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome a) (let ((d (- a a))) (if (< d 0) 0 d)))))\n", "(data T2g (A2g (h i64) (tt T2g)) (B2g (h i64) (tt T2g)) (E2g))\n", "(def guard-shadow-pick ((o (Opt i64)) (n i64)) -> (i64 (or (= result 0) (= result n)))\n", "  (requires (and (>= n 2000) (< n 3000)))\n", "  (match o ((OSome n) :when (> n 1000) 0) ((OSome _) n) ((ONone) 0)))\n", "(def guard-shadow-ung-first ((o (Opt i64)) (n i64)) -> (i64 (or (= result 0) (= result n)))\n", "  (requires (and (>= n 2000) (< n 3000)))\n", "  (match o ((ONone) 0) ((OSome n) :when (> n 1000) 0) ((OSome _) n)))\n", "(def guard-shadow-scrut () -> (i64 (= result 3))\n", "  (let ((l (Link 5 (Link 6 (Empty)))))\n", "    (match l ((Link h l) :when (> h 100) 1) ((Link h l2) :when (> h 5) 2) (_ 3))))\n", "(def guard-shadow-or () -> (i64 (= result 3))\n", "  (let ((l (A2g 5 (B2g 6 (E2g)))))\n", "    (match l ((or (A2g h l) (B2g h l)) :when (> h 100) 1) ((or (A2g h l2) (B2g h l2)) :when (> h 5) 2) (_ 3))))\n", "(def guard-shadow-irref ((o i64) (n i64)) -> (i64 (or (= result 0) (= result n)))\n", "  (requires (and (>= n 2000) (< n 3000)))\n", "  (match o (n :when (> n 1000) 0) (_ n)))\n", "(def guard-shadow-struct ((p Pt2) (x i64)) -> (i64 (or (= result 0) (= result x)))\n", "  (requires (and (>= x 2000) (< x 3000)))\n", "  (match p ((Pt2 x y) :when (> x 1000) 0) (_ x)))\n", "(def guard-shadow-nested ((a (Opt i64)) (b (Opt i64)) (n i64)) -> (i64 (or (= result 0) (= result n)))\n", "  (requires (and (>= n 2000) (< n 3000)))\n", "  (match a ((OSome n) :when (match b ((OSome n) :when (> n 1000) t) (_ nil)) 0) ((OSome _) n) ((ONone) 0)))\n", "(def guard-shadow-aval (o n) (match o (n :when (> n 1000) 0) (_ n)))\n", "(law guard-shadow-aval-fall () (guard-shadow-aval 7 2500) 2500)\n", "(law guard-shadow-aval-hit () (guard-shadow-aval 1500 2500) 0)\n", "(def guard-shadow-aval-or (o n) (match o ((or (cons n _) (vec n _)) :when (> n 1000) 0) (_ n)))\n", "(law guard-shadow-aval-or-fall () (guard-shadow-aval-or (cons 7 9) 2500) 2500)\n", "(law guard-shadow-aval-or-hit () (guard-shadow-aval-or (cons 1500 9) 2500) 0)\n", "(def guard-let-rhs ((x i64)) -> (i64 (>= result 20))\n", "  (let ((v (match x (a :when (> a 100) 1) (_ 2)))) (if (= v 2) 20 30)))\n", "(def guard-outer-scrut ((x i64)) -> (i64 (>= result 10))\n", "  (match (match x (a :when (> a 100) 1) (_ 2)) (1 10) (_ 20)))\n", "(def guard-take-pos ((xs Lst)) -> (i64 (>= result 0))\n", "  (match xs ((Empty) 0) ((Link h tl) :when (> h 0) (+ 1 (guard-take-pos tl))) ((Link _ _) 0)))\n", "(def guard-take-pos-rec ((xs Lst)) -> i64\n", "  (match xs ((Empty) 0) ((Link h tl) :when (> h 0) (+ h (guard-take-pos-rec tl))) ((Link _ tl) (guard-take-pos-rec tl))))\n", "(data Tree3g (Leaf3g) (NodeAg (v i64) (s Tree3g)) (NodeBg (s Tree3g)))\n", "(def guard-count-a ((tr Tree3g)) -> (i64 (>= result 0))\n", "  (match tr ((Leaf3g) 0) ((NodeAg v s) :when (> v 0) (+ 1 (guard-count-a s))) ((NodeAg _ _) 0) ((NodeBg _) 0)))\n", "(def guard-count-a-rec ((tr Tree3g)) -> i64\n", "  (match tr ((Leaf3g) 0) ((NodeAg v s) :when (> v 0) (+ 1 (guard-count-a-rec s))) ((NodeAg _ s) (guard-count-a-rec s)) ((NodeBg s) (guard-count-a-rec s))))\n", "(def guard-cd ((m i64) (n i64)) -> (i64 (= result 0))\n", "  (requires (>= n 0))\n", "  (decreases n)\n", "  (match m (k :when (> k 100) 0) (_ (if (> n 0) (guard-cd m (- n 1)) 0))))\n")
 }
 
 // Types-audit negatives refused at extraction: equal/eq and two-unvalidated arithmetic on payloads/fields/bools,
@@ -21338,17 +21515,29 @@ func xalStTaExtractNegs() any {
 		"(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)",
 		"(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)",
 		"(data (Result o e) (Ok (v o)) (Err (e e))) (data (Opt a) (ONone) (OSome (val a))) (def f ((x i64)) -> (Opt (Result i64 str)) (ONone))",
+		"(def boom ((m i64) (n i64)) -> (i64 (= result result)) (match m (n :when (= n 0) 0) (_ (/ 10 n))))",
+		"(struct Pt (x i64) (y i64)) (def boom2 ((p Pt) (x i64)) -> (i64 (= result result)) (match p ((Pt x y) :when (= x 0) 0) (_ (/ 10 x))))",
 	}
 }
 
 // Negatives that extract but whose spec theorem the Lean kernel must refute: no fix61 range on payloads or generic
 // fields (V-02/V-05), decreases measures that are not provably non-negative on entry (V-06), a guarded `or` clause
-// retried per alternative (F2, typed and AVal/law models), and no integer identity on two unvalidated ints (F1).
+// retried per alternative (F2, typed and AVal/law models), no integer identity on two unvalidated ints (F1), and
+// shadowed `:when` guard continuations in typed and AVal models (single arm, unguarded-first, irrefutable var/struct,
+// scrutinee shadowing, and guarded `(or ...)` groups).
 func xalStTaKernelNegs() any {
 	return []any{
 		"(data P (Pr (a i64) (b i64))) (def f () -> (i64 (= result 1)) (match (Pr 1 9) ((or (Pr x _) (Pr _ x)) :when (> x 5) 1) (_ 2)))",
 		"(data Q (QA (x i64) (y i64)) (QC)) (def f () -> (i64 (= result 1)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))",
 		"(def g (l) (match l ((or (cons x _) (cons _ (cons x _))) :when (> x 6) x) (_ 0))) (law g-59 () (g (list 5 9)) 9)",
+		"(data (Opt a) (ONone) (OSome (val a))) (def pick ((o (Opt i64)) (n i64)) -> (i64 (<= result 1000)) (requires (and (>= n 2000) (< n 3000))) (match o ((OSome n) :when (> n 1000) 0) ((OSome _) n) ((ONone) 0)))",
+		"(data (Opt a) (ONone) (OSome (val a))) (def pick2 ((o (Opt i64)) (n i64)) -> (i64 (<= result 1000)) (requires (and (>= n 2000) (< n 3000))) (match o ((ONone) 0) ((OSome n) :when (> n 1000) 0) ((OSome _) n)))",
+		"(data Lst (Nl) (Cns (h i64) (tl Lst))) (def f () -> (i64 (= result 2)) (let ((l (Cns 5 (Cns 6 (Nl))))) (match l ((Cns h l) :when (> h 100) 1) ((Cns h l2) :when (> h 5) 2) (_ 3))))",
+		"(data T2 (A2 (h i64) (tt T2)) (B2 (h i64) (tt T2)) (E2)) (def k () -> (i64 (= result 2)) (let ((l (A2 5 (B2 6 (E2))))) (match l ((or (A2 h l) (B2 h l)) :when (> h 100) 1) ((or (A2 h l2) (B2 h l2)) :when (> h 5) 2) (_ 3))))",
+		"(def f ((o i64) (n i64)) -> (i64 (<= result 1000)) (requires (and (>= n 2000) (< n 3000))) (match o (n :when (> n 1000) 0) (_ n)))",
+		"(struct Pt (x i64) (y i64)) (def spick ((p Pt) (x i64)) -> (i64 (<= result 1000)) (requires (and (>= x 2000) (< x 3000))) (match p ((Pt x y) :when (> x 1000) 0) (_ x)))",
+		"(def k (o n) (match o (n :when (> n 1000) 0) (_ n))) (law k-capture () (k 7 2500) 7)",
+		"(def ko (o n) (match o ((or (cons n _) (vec n _)) :when (> n 1000) 0) (_ n))) (law ko-capture () (ko (cons 7 9) 2500) 7)",
 		"(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 0)) (match b ((Bx v) (- v v))))",
 		"(data (Opt a) (ONone) (OSome (val a))) (def f ((o (Opt i64))) -> (i64 (= result 0)) (match o ((ONone) 0) ((OSome n) (if (> n 1152921504606846975) 1 0))))",
 		"(struct (Bx a) (val a)) (def f ((b (Bx i64))) -> (i64 (= result 0)) (if (> (Bx-val b) 1152921504606846975) 1 0))",
@@ -21461,7 +21650,97 @@ func xalStPrepTypesAudit(leanBin any, tmpDir any, usePre any) any {
 																		return alAnd(
 																			xalStrContainsP(leanCode, "theorem law_or_guard_g_59"),
 																			func() any {
-																				return xalStrContainsP(leanCode, "theorem opt_diff_spec")
+																				return alAnd(
+																					xalStrContainsP(leanCode, "theorem opt_diff_spec"),
+																					func() any {
+																						return alAnd(
+																							xalStrContainsP(leanCode, "theorem guard_shadow_pick_spec"),
+																							func() any {
+																								return alAnd(
+																									xalStrContainsP(leanCode, "theorem guard_shadow_ung_first_spec"),
+																									func() any {
+																										return alAnd(
+																											xalStrContainsP(leanCode, "theorem guard_shadow_scrut_spec"),
+																											func() any {
+																												return alAnd(
+																													xalStrContainsP(leanCode, "theorem guard_shadow_or_spec"),
+																													func() any {
+																														return alAnd(
+																															xalStrContainsP(leanCode, "theorem guard_shadow_irref_spec"),
+																															func() any {
+																																return alAnd(
+																																	xalStrContainsP(leanCode, "theorem guard_shadow_struct_spec"),
+																																	func() any {
+																																		return alAnd(
+																																			xalStrContainsP(leanCode, "theorem guard_shadow_nested_spec"),
+																																			func() any {
+																																				return alAnd(
+																																					xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_fall"),
+																																					func() any {
+																																						return alAnd(
+																																							xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_hit"),
+																																							func() any {
+																																								return alAnd(
+																																									xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_fall"),
+																																									func() any {
+																																										return alAnd(
+																																											xalStrContainsP(leanCode, "theorem law_guard_shadow_aval_or_hit"),
+																																											func() any {
+																																												return alAnd(
+																																													xalStrContainsP(leanCode, "theorem guard_let_rhs_spec"),
+																																													func() any {
+																																														return alAnd(
+																																															xalStrContainsP(leanCode, "theorem guard_outer_scrut_spec"),
+																																															func() any {
+																																																return alAnd(
+																																																	xalStrContainsP(leanCode, "theorem guard_take_pos_spec"),
+																																																	func() any {
+																																																		return alAnd(
+																																																			xalStrContainsP(leanCode, "def guard_take_pos_rec_typed"),
+																																																			func() any {
+																																																				return alAnd(
+																																																					xalStrContainsP(leanCode, "theorem guard_count_a_spec"),
+																																																					func() any {
+																																																						return alAnd(
+																																																							xalStrContainsP(leanCode, "def guard_count_a_rec_typed"),
+																																																							func() any {
+																																																								return xalStrContainsP(leanCode, "theorem guard_cd_spec")
+																																																							},
+																																																						)
+																																																					},
+																																																				)
+																																																			},
+																																																		)
+																																																	},
+																																																)
+																																															},
+																																														)
+																																													},
+																																												)
+																																											},
+																																										)
+																																									},
+																																								)
+																																							},
+																																						)
+																																					},
+																																				)
+																																			},
+																																		)
+																																	},
+																																)
+																															},
+																														)
+																													},
+																												)
+																											},
+																										)
+																									},
+																								)
+																							},
+																						)
+																					},
+																				)
 																			},
 																		)
 																	},
