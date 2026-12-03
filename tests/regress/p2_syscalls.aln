@@ -3,11 +3,43 @@
 ;; sys-lstat, sys-readlink, sys-getcwd, append-file
 ;; Validates parity across -O1, -O2, GC64K, alien-eval, air, air-m4b, and aarch64.
 
+;; Check whether a thunk raises an error caught cleanly by xa-try.
 (def p2-is-err (th)
   (!try !dyn)
   (let ((r (xa-try th)))
     (and (vecp r) (eq (at r 0) 'err))))
 
+;; Construct a reproducible 4095-byte string for readlink buffer boundary testing.
+(def p2-make-4095-str ()
+  (let* ((s16 "0123456789abcdef")
+         (s32 (cat s16 s16))
+         (s64 (cat s32 s32))
+         (s128 (cat s64 s64))
+         (s256 (cat s128 s128))
+         (s512 (cat s256 s256))
+         (s1024 (cat s512 s512))
+         (s2048 (cat s1024 s1024))
+         (s4096 (cat s2048 s2048)))
+    (sub s4096 0 4095)))
+
+;; Probe sys-getcwd inside a deleted working directory under xa-try.
+(def p2-probe-deleted-cwd ()
+  (!io !fs-ro !try !dyn)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (vecp r) (eq (at r 0) 'err))
+      "ok-deleted-cwd"
+      (str r))))
+
+;; Execute self in a deleted CWD and verify clean #(err ...) catch without SIGSEGV.
+(def p2-test-deleted-cwd (td)
+  (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd "bin=$(realpath \"$1\" 2>/dev/null || echo \"$PWD/$1\"); d=\"$2\"; lp=$(realpath tests/regress/p2_syscalls.aln 2>/dev/null || echo \"$PWD/tests/regress/p2_syscalls.aln\"); mkdir -p \"$d\"; (cd \"$d\" && rmdir \"$d\" && if [ \"${bin##*alien-eval*}\" = \"\" ]; then exec \"$bin\" --eval-file \"$lp\" --call p2-probe-deleted-cwd; elif [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" 2>/dev/null | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call p2-probe-deleted-cwd; else exec \"$bin\" --call p2-probe-deleted-cwd; fi)")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin td) "")))
+    (and (equal (car r) 0)
+         (>= (string-find (cadr r) "ok-deleted-cwd" 0) 0))))
+
+;; Run all Phase 2 syscall regression checks within temporary directory dir.
 (def p2-test-main (dir)
   (!io !fs-ro !fs-rw !exec !try !dyn)
   (let* ((cwd (sys-getcwd))
@@ -52,8 +84,16 @@
          (err-rl-type (p2-is-err (lambda () (sys-readlink 42))))
          (err-app-path-type (p2-is-err (lambda () (append-file 42 "x"))))
          (err-app-cnt-type (p2-is-err (lambda () (append-file app1 42))))
+         (s4095 (p2-make-4095-str))
+         (sym-long (cat dir "/sym_4095.txt"))
+         (_ln-long (sys-exec (list "/bin/ln" "-s" s4095 sym-long) ""))
+         (rl-long (sys-readlink sym-long))
+         (rl-long-len (if (stringp rl-long) (string-length rl-long) -1))
+         (rl-long-eq (equal rl-long s4095))
+         (del-cwd-res (p2-test-deleted-cwd (cat dir "/deleted_cwd_test")))
          (_u1 (sys-unlink sym1))
          (_u2 (sys-unlink dang))
+         (_u-long (sys-unlink sym-long))
          (_u3 (sys-unlink f1))
          (_u4 (sys-unlink app1))
          (_rm-sub (sys-exec (list "/bin/rmdir" sub) ""))
@@ -81,8 +121,13 @@
           ;; symlink refusal + target preservation
           err-sym (equal target-after "hello")
           ;; type error checks
-          err-stat-type err-rl-type err-app-path-type err-app-cnt-type)))
+          err-stat-type err-rl-type err-app-path-type err-app-cnt-type
+          ;; 4095-byte readlink boundary check
+          rl-long-len rl-long-eq
+          ;; deleted CWD check
+          del-cwd-res)))
 
+;; Phase 2 syscalls regression test entry point.
 (def main ()
   (!io !fs-ro !fs-rw !exec !try !dyn)
   (p2-test-main (cat "/tmp/alien_p2_regress_" (str (sys-time-ns)))))

@@ -969,7 +969,7 @@ function xatStage0VmNames() {
 
 /** Natively provided, never evaluated by the Stage-0 VM (daemon / JIT / sockets / fs / binary XAO6); must NOT be in the VM list. */
 function xatStage0NativeOnlyNames() {
-  return ["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-stat", "sys-unlink", "sys-exec"];
+  return ["xa-jit-sandbox-isolated", "xa-write-elf-raw", "bytes-byte", "bytes-u32", "bytes-u64", "bytes-concat", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-read-line-bounded", "unix-write", "unix-write-bounded", "unix-close", "sys-stat", "sys-lstat", "sys-readlink", "sys-getcwd", "sys-unlink", "sys-exec", "append-file"];
 }
 
 /** Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins. */

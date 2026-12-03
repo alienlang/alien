@@ -8360,15 +8360,14 @@
     (xa-rt-pro-with 3 192)
     (mov-mr 5 -40 6)
     (mov-mr 5 -48 2)
-    (mov-mr 5 -64 1)
     (mov-rr 2 1)
     (and-ri 2 4095)
-    (mov-ri 6 132161)
+    (mov-ri 6 656449)
     (mov-rgs 1 320)
     (cmp-ri 1 2)
-    (jcc "ne" "rt_anbf_132161")
+    (jcc "ne" "rt_anbf_656449")
     (or-ri 6 2048)
-    (label "rt_anbf_132161")
+    (label "rt_anbf_656449")
     (mov-ri 0 2)
     (syscall)
     (cmp-ri 0 0)
@@ -15950,7 +15949,6 @@
     (call "rt_str_from_buf")
     xa-rt-epi-onto
     (label "rt_b_sys_getcwd_err")
-    xa-rt-epi-onto
     (jmp "rt_io_err")))
 
 ;; Assemble OS builtins (Alien-S os-cold group: env/clock/exec/fs) and Unix-domain socket primitives.
@@ -76392,9 +76390,9 @@
       (if (!= (and (val->i64 content) 7) 2)
         (progn (call-void "rt_err_not_str") (ret (nil))))
       (let* ((sb i64 (tc-load sandbox))
-             ;; x86-64: O_WRONLY(1) | O_CREAT(0x40) | O_APPEND(0x400) | O_NOFOLLOW(0x20000) = 0x20441 (132161)
-             ;; aarch64: O_WRONLY(1) | O_CREAT(0x40) | O_APPEND(0x400) | O_NOFOLLOW(0x8000) = 0x8441 (33857)
-             (base_flags i64 (if (== (arch-id) 0) 132161 33857))
+             ;; x86-64: O_WRONLY(1) | O_CREAT(0x40) | O_APPEND(0x400) | O_NOFOLLOW(0x20000) | O_CLOEXEC(0x80000) = 0xA0441 (656449)
+             ;; aarch64: O_WRONLY(1) | O_CREAT(0x40) | O_APPEND(0x400) | O_NOFOLLOW(0x8000) | O_CLOEXEC(0x80000) = 0x88441 (558145)
+             (base_flags i64 (if (== (arch-id) 0) 656449 558145))
              (oflags i64 (+ base_flags (if (== sb 2) 2048 0)))
              (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 420)))
         (if (< fd 0)
@@ -76658,7 +76656,7 @@
              (rc i64 (sys readlinkat -100 (+ (- (val->i64 path) 2) 16) buf_i 4096)))
         (if (or (< rc 0) (>= rc 4096))
           (ret (nil)))
-        (tailcall "rt_w1s_str_from_buf" buf_i rc)))
+        (ret (call "rt_w1s_str_from_buf" buf_i rc))))
 
     (routine "rt_b_sys_getcwd" () -> (val)
       (call-void "rt_w1s_chk_cap" 2)
@@ -76667,7 +76665,7 @@
              (rc i64 (sys getcwd buf_i 4096)))
         (if (<= rc 0)
           (progn (call-void "rt_w1s_io_err") (ret (nil))))
-        (tailcall "rt_w1s_str_from_buf" buf_i (- rc 1))))
+        (ret (call "rt_w1s_str_from_buf" buf_i (- rc 1)))))
 
     (routine "rt_b_sys_mkdir" ((path val)) -> (val)
       (call-void "rt_w1s_chk_cap" 4)

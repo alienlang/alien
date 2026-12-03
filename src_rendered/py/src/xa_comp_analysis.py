@@ -532,6 +532,8 @@ def xa_builtin_info_a(name):
         return [2, "rt_b_at", "rt_clo_at"]
     elif (name == "append"):
         return [-1, "rt_b_append", "rt_clo_append"]
+    elif (name == "append-file"):
+        return [2, "rt_b_append_file", "rt_clo_append_file"]
     elif (name == "assoc"):
         return [2, "rt_b_assoc", "rt_clo_assoc"]
     elif (name == "apply"):
@@ -885,6 +887,12 @@ def xa_builtin_info_sy(name):
         return [0, "rt_b_sys_argv", "rt_clo_sys_argv"]
     elif (name == "sys-stat"):
         return [1, "rt_b_sys_stat", "rt_clo_sys_stat"]
+    elif (name == "sys-lstat"):
+        return [1, "rt_b_sys_lstat", "rt_clo_sys_lstat"]
+    elif (name == "sys-readlink"):
+        return [1, "rt_b_sys_readlink", "rt_clo_sys_readlink"]
+    elif (name == "sys-getcwd"):
+        return [0, "rt_b_sys_getcwd", "rt_clo_sys_getcwd"]
     elif (name == "sys-mkdir"):
         return [1, "rt_b_sys_mkdir", "rt_clo_sys_mkdir"]
     elif (name == "sys-rename"):
@@ -10395,6 +10403,11 @@ def xa_op_required_cap(hname0):
                     return "actors"
                 else:
                     return None
+            case 97:
+                if (nm == "append-file"):
+                    return "fs-rw"
+                else:
+                    return None
             case 98:
                 if (nm == "bytes-write-file"):
                     return "fs-rw"
@@ -10438,7 +10451,7 @@ def xa_op_required_cap(hname0):
             case 115:
                 if ((nm == "sys-argv") or (nm == "sys-time-ns")):
                     return "io"
-                elif ((nm == "sys-stat") or (nm == "sys-readdir")):
+                elif ((nm == "sys-stat") or (nm == "sys-readdir") or (nm == "sys-lstat") or (nm == "sys-readlink") or (nm == "sys-getcwd")):
                     return "fs-ro"
                 elif ((nm == "sys-mkdir") or (nm == "sys-rename") or (nm == "sys-unlink")):
                     return "fs-rw"

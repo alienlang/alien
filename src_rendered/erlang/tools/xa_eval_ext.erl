@@ -9979,6 +9979,7 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         'read-file' -> {values, xae_b_read_file(ArgVals, Genv), Genv};
         'mmap-file' -> {values, xae_b_read_file(ArgVals, Genv), Genv};
         'write-file' -> {values, xae_b_write_file(ArgVals, Genv), Genv};
+        'append-file' -> {values, xae_b_append_file(ArgVals, Genv), Genv};
         'read-line' -> {values, xae_b_read_line(ArgVals, Genv), Genv};
         'cli-args' -> {values, xae_b_cli_args(ArgVals, Genv), Genv};
         print -> {values, xae_b_print(ArgVals, Genv), Genv};
@@ -9996,6 +9997,9 @@ xae_dispatch_builtin(Bname, ArgVals, Genv) ->
         'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), Genv};
         'sys-argv' -> {values, xae_b_sys_argv(ArgVals, Genv), Genv};
         'sys-stat' -> {values, xae_b_sys_stat(ArgVals, Genv), Genv};
+        'sys-lstat' -> {values, xae_b_sys_lstat(ArgVals, Genv), Genv};
+        'sys-readlink' -> {values, xae_b_sys_readlink(ArgVals, Genv), Genv};
+        'sys-getcwd' -> {values, xae_b_sys_getcwd(ArgVals, Genv), Genv};
         'sys-mkdir' -> {values, xae_b_sys_mkdir(ArgVals, Genv), Genv};
         'sys-rename' -> {values, xae_b_sys_rename(ArgVals, Genv), Genv};
         'sys-unlink' -> {values, xae_b_sys_unlink(ArgVals, Genv), Genv};
@@ -10022,8 +10026,8 @@ xae_reg_builtins(M, Specs) ->
 %% Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
 xae_make_env_ex(IsChild) ->
     M0 = #{},
-    M1 = xae_reg_builtins(M0, [cons, car, cdr, cadr, cddr, caar, cdar, list, null, 'not', pairp, symbolp, stringp, numberp, functionp, eq, equal, append, reverse, length, nth, elt, assoc, member, '+', '-', '*', '/', mod, '<', '>', '<=', '>=', '=', 'string-length', 'string-ref', substring, 'string-append', 'string-downcase', sha256, 'hmac-sha256', 'char-code', 'string-to-symbol', 'symbol-to-string', 'string-to-number', 'number-to-string', funcall, apply, 'read-file', 'mmap-file', 'write-file', 'read-line', 'cli-args', 'format-sexp', 'format-program', 'parse-lisp', print, 'print-err', error]),
-    M2 = xae_reg_builtins(M1, [vec, 'vec-ref', 'vec-set', 'vec-len', vecp, 'make-map', 'map-get', 'map-put', 'map-del', 'map-has', 'map-len', 'map-keys', mapp, 'bytes-byte', 'bytes-u32', 'bytes-u64', 'bytes-concat', 'bytes-patch-u32', 'bytes-write-file', 'bytes-u32-at', 'bytes-u64-at', 'char-code-at', 'string-eq-at', 'string-find', 'string-join', 'fx+', 'fx-', 'fx*', 'fx/', fxmod, 'fx<', 'fx>', 'fx<=', 'fx>=', 'fx=', fxand, fxor, fxxor, fxshl, fxshr, spawn, self, pidp, 'make-pid', send, recv, 'recv-timeout', monitor, 'node-listen', 'node-connect', 'xa-jit-call', 'sys-argv', 'sys-stat', 'sys-mkdir', 'sys-rename', 'sys-unlink', 'sys-time-ns', 'sys-readdir', 'sys-exec', pmap, 'pmap-vec', pfold, force, futurep, 'bytes-skip-ws', 'bytes-scan-atom', 'bytes-find-byte', 'bytes-i64-at', slice, slicep, 'slice-len', 'slice-ref', 'slice-to-string', 'slice-to-symbol', 'slice-eq', 'map-from-pairs', 'map-merge', 'f64-vec-from-list', 'f64-vec-len', 'f64-vec-ref', 'f64-vec-set', 'f64-vec-dot', 'f64-vec-add', 'f64-vec-mul', 'f64-vec-scale', 'f64-vec-sum', 'f64-vecp', 'f64-vec-axpy', 'i64-vec-make', 'i64-vec-from-list', 'i64-vec-len', 'i64-vec-ref', 'i64-vec-set', 'i64-vec-sum', 'i64-vecp', 'f32-vec-make', 'f32-vec-from-list', 'f32-vecp', 'f32-vec-len', 'f32-vec-ref', 'f32-vec-set', 'f32-vec-dot', 'f32-vec-add', 'f32-vec-scale', 'f32-vec-sum', 'i32-vec-make', 'i32-vec-from-list', 'i32-vecp', 'i32-vec-len', 'i32-vec-ref', 'i32-vec-set', 'i32-vec-add', 'i32-vec-dot', 'i32-vec-sum', 'u8-vec-make', 'u8-vec-from-list', 'u8-vecp', 'u8-vec-len', 'u8-vec-ref', 'u8-vec-set', 'u8-vec-find', 'u8-vec-sum', f64, 'f64->int', 'f64->str', f64p, 'f64+', 'f64-', 'f64*', 'f64/', f64sqrt, 'f64<', 'f64>', 'f64=', 'pvec-empty', pvecp, 'pvec-len', 'pvec-ref', 'pvec-set', 'pvec-push', map, len, at, put, str, sym, int, cat, sub, byte, 'xa-try', get, has, del]),
+    M1 = xae_reg_builtins(M0, [cons, car, cdr, cadr, cddr, caar, cdar, list, null, 'not', pairp, symbolp, stringp, numberp, functionp, eq, equal, append, reverse, length, nth, elt, assoc, member, '+', '-', '*', '/', mod, '<', '>', '<=', '>=', '=', 'string-length', 'string-ref', substring, 'string-append', 'string-downcase', sha256, 'hmac-sha256', 'char-code', 'string-to-symbol', 'symbol-to-string', 'string-to-number', 'number-to-string', funcall, apply, 'read-file', 'mmap-file', 'write-file', 'append-file', 'read-line', 'cli-args', 'format-sexp', 'format-program', 'parse-lisp', print, 'print-err', error]),
+    M2 = xae_reg_builtins(M1, [vec, 'vec-ref', 'vec-set', 'vec-len', vecp, 'make-map', 'map-get', 'map-put', 'map-del', 'map-has', 'map-len', 'map-keys', mapp, 'bytes-byte', 'bytes-u32', 'bytes-u64', 'bytes-concat', 'bytes-patch-u32', 'bytes-write-file', 'bytes-u32-at', 'bytes-u64-at', 'char-code-at', 'string-eq-at', 'string-find', 'string-join', 'fx+', 'fx-', 'fx*', 'fx/', fxmod, 'fx<', 'fx>', 'fx<=', 'fx>=', 'fx=', fxand, fxor, fxxor, fxshl, fxshr, spawn, self, pidp, 'make-pid', send, recv, 'recv-timeout', monitor, 'node-listen', 'node-connect', 'xa-jit-call', 'sys-argv', 'sys-stat', 'sys-lstat', 'sys-readlink', 'sys-getcwd', 'sys-mkdir', 'sys-rename', 'sys-unlink', 'sys-time-ns', 'sys-readdir', 'sys-exec', pmap, 'pmap-vec', pfold, force, futurep, 'bytes-skip-ws', 'bytes-scan-atom', 'bytes-find-byte', 'bytes-i64-at', slice, slicep, 'slice-len', 'slice-ref', 'slice-to-string', 'slice-to-symbol', 'slice-eq', 'map-from-pairs', 'map-merge', 'f64-vec-from-list', 'f64-vec-len', 'f64-vec-ref', 'f64-vec-set', 'f64-vec-dot', 'f64-vec-add', 'f64-vec-mul', 'f64-vec-scale', 'f64-vec-sum', 'f64-vecp', 'f64-vec-axpy', 'i64-vec-make', 'i64-vec-from-list', 'i64-vec-len', 'i64-vec-ref', 'i64-vec-set', 'i64-vec-sum', 'i64-vecp', 'f32-vec-make', 'f32-vec-from-list', 'f32-vecp', 'f32-vec-len', 'f32-vec-ref', 'f32-vec-set', 'f32-vec-dot', 'f32-vec-add', 'f32-vec-scale', 'f32-vec-sum', 'i32-vec-make', 'i32-vec-from-list', 'i32-vecp', 'i32-vec-len', 'i32-vec-ref', 'i32-vec-set', 'i32-vec-add', 'i32-vec-dot', 'i32-vec-sum', 'u8-vec-make', 'u8-vec-from-list', 'u8-vecp', 'u8-vec-len', 'u8-vec-ref', 'u8-vec-set', 'u8-vec-find', 'u8-vec-sum', f64, 'f64->int', 'f64->str', f64p, 'f64+', 'f64-', 'f64*', 'f64/', f64sqrt, 'f64<', 'f64>', 'f64=', 'pvec-empty', pvecp, 'pvec-len', 'pvec-ref', 'pvec-set', 'pvec-push', map, len, at, put, str, sym, int, cat, sub, byte, 'xa-try', get, has, del]),
     al_vec([M2, 0, #{}, #{}, IsChild, #{}, nil, ['env-id' | IsChild], 0, nil, nil, [0 | #{}], nil]).
 
 %% Removes a list of symbol keys from a binding map (used to strip impure builtins from macro environments).
@@ -10036,7 +10040,7 @@ xae_del_syms(M, Syms) ->
 %% Constructs a sandboxed pure evaluator environment for macro expansion by stripping all IO/FS/net/actor/JIT builtins.
 xae_make_pure_env() ->
     Env = xae_make_env_ex(nil),
-    Bm = xae_del_syms(xae_genv_bindings(Env), ['read-file', 'mmap-file', 'write-file', 'read-line', 'cli-args', print, 'print-err', 'bytes-write-file', spawn, self, 'make-pid', send, recv, 'recv-timeout', monitor, 'node-listen', 'node-connect', 'xa-jit-call', 'sys-argv', 'sys-stat', 'sys-mkdir', 'sys-rename', 'sys-unlink', 'sys-time-ns', 'sys-readdir', 'sys-exec', 'xa-try']),
+    Bm = xae_del_syms(xae_genv_bindings(Env), ['read-file', 'mmap-file', 'write-file', 'append-file', 'read-line', 'cli-args', print, 'print-err', 'bytes-write-file', spawn, self, 'make-pid', send, recv, 'recv-timeout', monitor, 'node-listen', 'node-connect', 'xa-jit-call', 'sys-argv', 'sys-stat', 'sys-lstat', 'sys-readlink', 'sys-getcwd', 'sys-mkdir', 'sys-rename', 'sys-unlink', 'sys-time-ns', 'sys-readdir', 'sys-exec', 'xa-try']),
     xae_genv_with_bindings(Env, Bm).
 
 %% Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
@@ -10621,6 +10625,7 @@ al_toplevel() ->
     xae_def_b('xae-b-number-to-string', "number-to-string", str, int),
     xae_def_b_ref('xae-b-char-code-at', "char-code-at", str, int, len, at),
     xae_def_b_cap('xae-b-write-file', "write-file", '!fs', 'write-file', str, str),
+    xae_def_b_cap('xae-b-append-file', "append-file", '!fs', 'append-file', str, str),
     xae_def_b_cap('xae-b-read-line', "read-line", '!io', 'read-line'),
     xae_def_b_cap('xae-b-cli-args', "cli-args", '!io', 'cli-args'),
     xae_def_b('xae-b-format-sexp', "format-sexp", fun xae_format_sexp/1, any),
@@ -10660,6 +10665,9 @@ al_toplevel() ->
     xae_def_b_cap('xae-b-monitor', "monitor", '!actors', monitor, pid),
     xae_def_b_cap('xae-b-sys-argv', "sys-argv", '!io', 'sys-argv'),
     xae_def_b_cap('xae-b-sys-stat', "sys-stat", '!fs-ro', 'sys-stat', str),
+    xae_def_b_cap('xae-b-sys-lstat', "sys-lstat", '!fs-ro', 'sys-lstat', str),
+    xae_def_b_cap('xae-b-sys-readlink', "sys-readlink", '!fs-ro', 'sys-readlink', str),
+    xae_def_b_cap('xae-b-sys-getcwd', "sys-getcwd", '!fs-ro', 'sys-getcwd'),
     xae_def_b_cap('xae-b-sys-mkdir', "sys-mkdir", '!fs', 'sys-mkdir', str),
     xae_def_b_cap('xae-b-sys-rename', "sys-rename", '!fs', 'sys-rename', str, str),
     xae_def_b_cap('xae-b-sys-unlink', "sys-unlink", '!fs', 'sys-unlink', str),

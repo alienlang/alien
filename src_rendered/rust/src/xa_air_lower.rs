@@ -1910,6 +1910,8 @@ pub fn xa_air_l_rt_builtin(hn: Val) -> Val {
         vec![1, 1, "rt_b_read_file", "fs-ro"]
     } else if (hn == "write-file") {
         vec![2, 2, "rt_b_write_file", "fs-rw"]
+    } else if (hn == "append-file") {
+        vec![2, 2, "rt_b_append_file", "fs-rw"]
     } else if (hn == "xa-try") {
         vec![1, 1, "rt_b_xa_try", "try"]
     } else if (hn == "__xa_b_f64") {

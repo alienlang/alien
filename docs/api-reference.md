@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's **218 public runtime builtins**, **6 embedded stdlib `pvec-*` operations**, and **12 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln). All builtins and public stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*`, which are never permitted inside a sandbox).
+Complete reference for Alien's **222 public runtime builtins**, **6 embedded stdlib `pvec-*` operations**, and **12 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln). All builtins and public stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -26,7 +26,7 @@ Complete reference for Alien's **218 public runtime builtins**, **6 embedded std
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)](#7-unchecked-61-bit-fixnum--bitwise-operations-15)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
-- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`17` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-17--xa-write-elf-raw)
+- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-17--xa-write-elf-raw)
 - [11. Standard Pure Macro Library (`lib/macros.aln` — `12` Macros)](#11-standard-pure-macro-library-libmacrosaln--12-macros)
 
 ---
@@ -155,7 +155,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `format-program` | `(format-program forms)` | `pure` | Pretty-print a list of top-level S-expression forms into formatted Alien source. |
 | `read-file` | `(read-file path)` | `!fs-ro` | Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`). |
 | `write-file` | `(write-file path str)` | `!fs` | Write string `str` to `path` (creates/truncates file). |
-| `append-file` | `(append-file path str)` | `!fs` | Append string `str` to `path` (`O_WRONLY \| O_CREAT \| O_APPEND \| O_NOFOLLOW`, mode `0644`), returning `t` or raising `LispError`. |
+| `append-file` | `(append-file path str)` | `!fs` | Append string `str` to `path` (`O_WRONLY \| O_CREAT \| O_APPEND \| O_NOFOLLOW \| O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`. |
 | `read-line` | `(read-line)` | `!io` | Read one line from stdin (or `nil` on EOF). |
 | `print` | `(print x ...)` | `!io` | Print formatted value(s) to stdout. |
 | `print-err` | `(print-err x ...)` | `!io` | Print formatted value(s) to stderr. |
@@ -438,7 +438,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 ---
 
-## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`17` + `xa-write-elf-raw`)
+## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)
 
 ### OS, Filesystem & Process Syscalls
 
