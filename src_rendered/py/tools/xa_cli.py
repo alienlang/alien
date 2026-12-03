@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 433 fns, 0 structs | 169 effectful]
+# [Alien pure view (python) | 436 fns, 0 structs | 170 effectful]
 # effects: sys-exec=60, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1004,6 +1004,7 @@ def xac_print_help() -> int:
     print("  --compile-daemon          Invoke native compiler --compile-daemon")
     print("  --daemon-input <file>     Batch stdin file for --compile-daemon")
     print("  --daemon-start            Start persistent background compile daemon in --daemon-dir")
+    print("                            (with --backend air-m4b: the portable daemon, serving air-m4b builds only)")
     print("  --daemon-stop             Stop persistent background compile daemon")
     print("  --daemon-status           Report persistent compile daemon status")
     print("  --daemon-dir <dir>        Daemon socket/PID directory (default: private per-user 0700 dir)")
@@ -1037,7 +1038,8 @@ def xac_print_help() -> int:
     print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
     print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
     print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
-    print("  --fast                    Use warm background compile daemon when eligible (falls back to cold)")
+    print("  --fast                    Use warm background compile daemon when eligible (--backend elf or air-m4b;")
+    print("                            falls back to cold)")
     print("  --json                    Emit machine-readable single-line JSON output and diagnostics")
     print("  --dry-run                 Preview --setup-git-diff changes without writing config or files")
     print("  --opt                     Run proof-carrying E-Graph AST optimizer (alien-opt) before compile")
@@ -1643,11 +1645,35 @@ def xac_release_start_lock(lockdir: str):
     _ = sys_exec(["/bin/rmdir", lockdir], "")
     return None
 
-# Start xa-unix-daemon-serve detached in the background, record its PID, and await identity readiness.
+# Daemon entry `--daemon-start` launches: the portable `xa-unix-daemon-serve-air` for `--backend air-m4b`, else the
+# legacy `xa-unix-daemon-serve` (which also serves air-m4b requests).
+def xac_daemon_entry(opts: XacOpts) -> str:
+    if al_equal(opts.get("backend"), "air-m4b"):
+        return "xa-unix-daemon-serve-air"
+    else:
+        return "xa-unix-daemon-serve"
+
+# Backend flavour a daemon entry compiles (the `(flavor)` reply): "air-m4b" for the portable entry, else "elf".
+def xac_entry_flavor(entry: str) -> str:
+    if al_equal(entry, "xa-unix-daemon-serve-air"):
+        return "air-m4b"
+    else:
+        return "elf"
+
+# Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
+# !caps: !exec
+def xac_daemon_flavor(sock: str) -> str:
+    r = xac_ux_rpc_control(sock, "(flavor)")
+    if (al_truthy(head(r)) and al_truthy(xac_starts_with_p(tail(r), "FLAVOR "))):
+        return al_sub(tail(r), 7, al_len(tail(r)))
+    else:
+        return "elf"
+
+# Start the daemon `entry` (see `xac-daemon-entry`) detached in the background, record its PID, and await identity readiness.
 # !caps: (!fs !exec)
-def xac_launch_daemon(ddir: str, sock: str, pidfile: str, compiler: str, fingerprint: str) -> XacResult[Any]:
-    sh_cmd = "\"$1\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\""
-    ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", compiler, sock, pidfile], "")
+def xac_launch_daemon(ddir: str, sock: str, pidfile: str, compiler: str, fingerprint: str, entry: str) -> XacResult[Any]:
+    sh_cmd = "\"$1\" --call \"$4\" --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\""
+    ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", compiler, sock, pidfile, entry], "")
     if (not al_num_eq(head(ex), 0)):
         return cons(None, xac_pick_err_msg(head(tail(ex)), nth(2, ex), "failed to launch compile daemon"))
     elif al_truthy(xac_wait_daemon_loop(ddir, sock, fingerprint, 40)):
@@ -1655,29 +1681,33 @@ def xac_launch_daemon(ddir: str, sock: str, pidfile: str, compiler: str, fingerp
     else:
         return cons(None, "compile daemon failed to report its compiler identity")
 
-# Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh one.
+# Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
 # !caps: (!fs !exec)
-def xac_daemon_start_locked(ddir: str, sock: str, pidfile: str, compiler: str, fingerprint: str) -> XacResult[Any]:
+def xac_daemon_start_locked(ddir: str, sock: str, pidfile: str, compiler: str, fingerprint: str, entry: str) -> XacResult[Any]:
     sock_st = xac_check_daemon_sock(ddir, sock)
     if al_equal(sock_st, "untrusted"):
         return cons(None, "untrusted daemon socket ownership or symlink")
     elif al_equal(sock_st, "missing"):
-        return xac_launch_daemon(ddir, sock, pidfile, compiler, fingerprint)
+        return xac_launch_daemon(ddir, sock, pidfile, compiler, fingerprint, entry)
     elif al_truthy(xac_daemon_matches_p(sock, fingerprint)):
-        return cons(True, None)
+        fl = xac_daemon_flavor(sock)
+        if al_equal(fl, xac_entry_flavor(entry)):
+            return cons(True, None)
+        else:
+            return cons(None, ("running daemon serves --backend " + fl + "; use --daemon-stop before starting a --backend " + xac_entry_flavor(entry) + " daemon"))
     else:
         return cons(None, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
 
 # Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
 # !caps: (!io !fs !exec !try)
 def xac_do_daemon_start(opts: XacOpts, self_dir: str, t0: int) -> int:
-    return xac_let_ok_with(e(xac_err_opts(opts, "daemon-start", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(ddir(xac_resolve_daemon_dir(opts, True))), (lambda fingerprint: (lambda sock: (lambda pidfile: (lambda lockdir: (xac_err_opts(opts, "daemon-start", ("daemon socket path is " + str(al_len(sock)) + " bytes, over the 107-byte AF_UNIX sun_path limit: " + sock + " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR"), 1, t0) if (al_len(sock) > 107) else (xac_err_opts(opts, "daemon-start", "could not fingerprint compiler", 1, t0) if (fingerprint is None) else (xac_err_opts(opts, "daemon-start", "timeout waiting for daemon start lock", 1, t0) if (not al_truthy(xac_acquire_start_lock(lockdir, 100))) else (lambda res: (xac_release_start_lock(lockdir), (xac_emit_daemon_start_ok(opts, xac_read_trusted_pid(pidfile), sock, ddir, t0) if al_truthy(head(res)) else xac_err_opts(opts, "daemon-start", tail(res), 1, t0)))[-1])(xac_daemon_start_locked(ddir, sock, pidfile, compiler, fingerprint))))))(xac_path_join(ddir, "start.lock")))(xac_path_join(ddir, "daemon.pid")))(xac_path_join(ddir, "alien.sock")))(xac_compiler_fingerprint(compiler)))
+    return xac_let_ok_with(e(xac_err_opts(opts, "daemon-start", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(ddir(xac_resolve_daemon_dir(opts, True))), (lambda fingerprint: (lambda sock: (lambda pidfile: (lambda lockdir: (xac_err_opts(opts, "daemon-start", ("daemon socket path is " + str(al_len(sock)) + " bytes, over the 107-byte AF_UNIX sun_path limit: " + sock + " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR"), 1, t0) if (al_len(sock) > 107) else (xac_err_opts(opts, "daemon-start", "could not fingerprint compiler", 1, t0) if (fingerprint is None) else (xac_err_opts(opts, "daemon-start", "timeout waiting for daemon start lock", 1, t0) if (not al_truthy(xac_acquire_start_lock(lockdir, 100))) else (lambda res: (xac_release_start_lock(lockdir), (xac_emit_daemon_start_ok(opts, xac_read_trusted_pid(pidfile), sock, ddir, t0) if al_truthy(head(res)) else xac_err_opts(opts, "daemon-start", tail(res), 1, t0)))[-1])(xac_daemon_start_locked(ddir, sock, pidfile, compiler, fingerprint, xac_daemon_entry(opts)))))))(xac_path_join(ddir, "start.lock")))(xac_path_join(ddir, "daemon.pid")))(xac_path_join(ddir, "alien.sock")))(xac_compiler_fingerprint(compiler)))
 
-# Confirm /proc/<pid>/cmdline matches this daemon's socket before waiting for exit or sending SIGTERM.
+# Confirm /proc/<pid>/cmdline is a managed daemon (either entry) on this socket before waiting for exit or sending SIGTERM.
 # !caps: !exec
 def xac_stop_managed_daemon(pid_str: str, sock: str) -> bool:
     pid = xac_parse_uint(pid_str)
-    return (((lambda sh_cmd: (lambda ex: al_bool(al_num_eq(head(ex), 0)))(sys_exec(["/bin/sh", "-c", sh_cmd, "_", pid_str, sock], "")))(("PATH=/usr/bin:/bin; " + "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} " + "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} " + "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; " + "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do " + "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; " + "is_daemon \"$1\" \"$2\" || exit 1; " + "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }")) if (pid > 1) else None) if al_truthy(pid) else None)
+    return (((lambda sh_cmd: (lambda ex: al_bool(al_num_eq(head(ex), 0)))(sys_exec(["/bin/sh", "-c", sh_cmd, "_", pid_str, sock], "")))(("PATH=/usr/bin:/bin; " + "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} " + "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} " + "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; " + "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do " + "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; " + "is_daemon \"$1\" \"$2\" || exit 1; " + "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }")) if (pid > 1) else None) if al_truthy(pid) else None)
 
 # Under the start lock, send (quit), stop any managed daemon process, and unlink pidfile and socket.
 # !caps: (!fs !exec)
@@ -1704,7 +1734,7 @@ def xac_do_daemon_stop(opts: XacOpts, t0: int) -> int:
 # Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status.
 # !caps: (!io !fs !net !exec !try)
 def xac_do_daemon_status(opts: XacOpts, t0: int) -> int:
-    return xac_let_ok_with(e(xac_err_opts(opts, "daemon-status", e, 1, t0)), (ddir(xac_resolve_daemon_dir(opts, None)))(), (lambda sock: (lambda sock_st: (xac_err_opts(opts, "daemon-status", "untrusted daemon socket ownership or symlink", 1, t0) if al_equal(sock_st, "untrusted") else (lambda r: (lambda running: ((print(bytes_concat(["{\"ok\":true,\"stage\":\"daemon-status\",\"running\":", ("true" if al_truthy(running) else "false"), ",\"sock\":", xac_json_str(sock), ",\"dir\":", xac_json_str(ddir), "}"])) if al_truthy(opts.get("json")) else (print(("Daemon running (sock=" + sock + ", dir=" + ddir + ")")) if al_truthy(running) else print(("Daemon stopped (dir=" + ddir + ")")))), 0)[-1])((al_equal(tail(r), "PONG") if al_truthy(head(r)) else None)))((xac_ux_rpc_control(sock, "(ping)") if al_equal(sock_st, "ok") else cons(None, "missing")))))(xac_check_daemon_sock(ddir, sock)))(xac_path_join(ddir, "alien.sock")))
+    return xac_let_ok_with(e(xac_err_opts(opts, "daemon-status", e, 1, t0)), (ddir(xac_resolve_daemon_dir(opts, None)))(), (lambda sock: (lambda sock_st: (xac_err_opts(opts, "daemon-status", "untrusted daemon socket ownership or symlink", 1, t0) if al_equal(sock_st, "untrusted") else (lambda r: (lambda running: ((print(bytes_concat(["{\"ok\":true,\"stage\":\"daemon-status\",\"running\":", ("true" if al_truthy(running) else "false"), ",\"sock\":", xac_json_str(sock), ",\"dir\":", xac_json_str(ddir), ((",\"backend\":" + xac_json_str(xac_daemon_flavor(sock))) if al_truthy(running) else ""), "}"])) if al_truthy(opts.get("json")) else (print(("Daemon running (sock=" + sock + ", dir=" + ddir + ")")) if al_truthy(running) else print(("Daemon stopped (dir=" + ddir + ")")))), 0)[-1])((al_equal(tail(r), "PONG") if al_truthy(head(r)) else None)))((xac_ux_rpc_control(sock, "(ping)") if al_equal(sock_st, "ok") else cons(None, "missing")))))(xac_check_daemon_sock(ddir, sock)))(xac_path_join(ddir, "alien.sock")))
 
 # True when .gitattributes exists via lstat but is a symlink or not a regular file.
 # !caps: !fs-ro
@@ -2263,9 +2293,10 @@ def xac_build_elf_as(opts: XacOpts, compiler: str, bin_path: str, bname: str, t0
 def xac_build_elf(opts: XacOpts, compiler: str, bin_path: str, t0: int, emit_ok: bool) -> int:
     return xac_build_elf_as(opts, compiler, bin_path, "elf", t0, emit_ok)
 
-# Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon.
+# Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
+# (x86-64 `--backend elf` or `--backend air-m4b`, without XAO, `--gc-size` or profiling).
 def xac_fast_eligible_p(opts: XacOpts) -> bool:
-    return (al_bool((not (opts.get("fast") is None))) and (al_bool((not al_truthy(xac_a64_target_p(opts)))) and (al_equal(opts.get("backend"), "elf") and (al_bool((opts.get("emit-air") is None)) and (al_bool((opts.get("emit-air-l") is None)) and (al_bool((opts.get("xao-cache") is None)) and (al_bool((opts.get("gc-size") is None)) and al_bool((opts.get("profile") is None)))))))))
+    return (al_bool((not (opts.get("fast") is None))) and (al_bool((not al_truthy(xac_a64_target_p(opts)))) and ((al_equal(opts.get("backend"), "elf") or al_equal(opts.get("backend"), "air-m4b")) and (al_bool((opts.get("emit-air") is None)) and (al_bool((opts.get("emit-air-l") is None)) and (al_bool((opts.get("xao-cache") is None)) and (al_bool((opts.get("gc-size") is None)) and al_bool((opts.get("profile") is None)))))))))
 
 # Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
 # !caps: (!fs-ro !try)
@@ -2284,6 +2315,8 @@ def xac_caller_path(cwd: Any, path: str) -> str:
         return xac_path_join(cwd, path)
 
 # Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
+# `--backend air-m4b` requests carry the explicit `--no-typecheck` slot plus a 15th "air-m4b" backend element, and their
+# shake slot follows the air-m4b default (on unless `--no-shake`), mirroring the cold `xa-compile-air-m4b-*` entries.
 # !caps: (!fs !exec !try)
 def xac_try_build_fast(opts: XacOpts, compiler: str, bin_path: str) -> bool:
     man = opts.get("manifest")
@@ -2304,8 +2337,10 @@ def xac_try_build_fast(opts: XacOpts, compiler: str, bin_path: str) -> bool:
             if ((fingerprint is None) or (not al_equal(xac_check_daemon_sock(ddir, sock), "ok")) or (not al_truthy(xac_daemon_matches_p(sock, fingerprint)))):
                 return None
             else:
-                no_tc_part = (" t" if al_truthy(opts.get("no-typecheck")) else "")
-                req = bytes_concat(["(compile-v2 ", xac_lisp_str(xac_caller_path(cwd, src)), " ", xac_lisp_str(xac_caller_path(cwd, bin_path)), " ", xac_lisp_str(caps), " ", ("t" if al_truthy(opts.get("shake")) else "nil"), " t ", ("t" if al_truthy(opts.get("o2")) else "nil"), " ", ("t" if al_truthy(opts.get("check-contracts")) else "nil"), " ", (xac_lisp_str(trace) if al_truthy(trace) else "nil"), " ", ("t" if al_truthy(man) else "nil"), " nil ", xac_lisp_str(fingerprint), " ", xac_lisp_str(cwd), no_tc_part, ")"])
+                m4b = al_equal(opts.get("backend"), "air-m4b")
+                no_tc_part = (" t" if al_truthy(opts.get("no-typecheck")) else (" nil" if al_truthy(m4b) else ""))
+                shk = (al_bool((opts.get("no-shake") is None)) if al_truthy(m4b) else opts.get("shake"))
+                req = bytes_concat(["(compile-v2 ", xac_lisp_str(xac_caller_path(cwd, src)), " ", xac_lisp_str(xac_caller_path(cwd, bin_path)), " ", xac_lisp_str(caps), " ", ("t" if al_truthy(shk) else "nil"), " t ", ("t" if al_truthy(opts.get("o2")) else "nil"), " ", ("t" if al_truthy(opts.get("check-contracts")) else "nil"), " ", (xac_lisp_str(trace) if al_truthy(trace) else "nil"), " ", ("t" if al_truthy(man) else "nil"), " nil ", xac_lisp_str(fingerprint), " ", xac_lisp_str(cwd), no_tc_part, (" \"air-m4b\"" if al_truthy(m4b) else ""), ")"])
                 res = xac_ux_rpc(sock, req, "30s", "30000")
                 return ((xac_regular_file_p(bin_path) if al_truthy(xac_starts_with_p(tail(res), "OK ")) else None) if al_truthy(head(res)) else None)
 

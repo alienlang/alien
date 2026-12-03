@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 433 fns, 0 structs | 169 effectful]
+// [Alien pure view (go) | 436 fns, 0 structs | 170 effectful]
 // effects: sys-exec=60, io=3
 package alien
 
@@ -1343,6 +1343,7 @@ func xacPrintHelp() int64 {
 	print("  --compile-daemon          Invoke native compiler --compile-daemon")
 	print("  --daemon-input <file>     Batch stdin file for --compile-daemon")
 	print("  --daemon-start            Start persistent background compile daemon in --daemon-dir")
+	print("                            (with --backend air-m4b: the portable daemon, serving air-m4b builds only)")
 	print("  --daemon-stop             Stop persistent background compile daemon")
 	print("  --daemon-status           Report persistent compile daemon status")
 	print("  --daemon-dir <dir>        Daemon socket/PID directory (default: private per-user 0700 dir)")
@@ -1376,7 +1377,8 @@ func xacPrintHelp() int64 {
 	print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
 	print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
 	print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
-	print("  --fast                    Use warm background compile daemon when eligible (falls back to cold)")
+	print("  --fast                    Use warm background compile daemon when eligible (--backend elf or air-m4b;")
+	print("                            falls back to cold)")
 	print("  --json                    Emit machine-readable single-line JSON output and diagnostics")
 	print("  --dry-run                 Preview --setup-git-diff changes without writing config or files")
 	print("  --opt                     Run proof-carrying E-Graph AST optimizer (alien-opt) before compile")
@@ -2122,11 +2124,41 @@ func xacReleaseStartLock(lockdir string) any {
 	return nil
 }
 
-// Start xa-unix-daemon-serve detached in the background, record its PID, and await identity readiness.
+// Daemon entry `--daemon-start` launches: the portable `xa-unix-daemon-serve-air` for `--backend air-m4b`, else the
+// legacy `xa-unix-daemon-serve` (which also serves air-m4b requests).
+func xacDaemonEntry(opts XacOpts) string {
+	if alEqual(alGet(opts, "backend"), "air-m4b") {
+		return "xa-unix-daemon-serve-air"
+	} else {
+		return "xa-unix-daemon-serve"
+	}
+}
+
+// Backend flavour a daemon entry compiles (the `(flavor)` reply): "air-m4b" for the portable entry, else "elf".
+func xacEntryFlavor(entry string) string {
+	if alEqual(entry, "xa-unix-daemon-serve-air") {
+		return "air-m4b"
+	} else {
+		return "elf"
+	}
+}
+
+// Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
+// !caps: !exec
+func xacDaemonFlavor(sock string) string {
+	r := xacUxRpcControl(sock, "(flavor)")
+	if (alTruthy(alHead(r)) && alTruthy(xacStartsWithP(alTail(r), "FLAVOR "))) {
+		return alSub(alTail(r), 7, alLen(alTail(r)))
+	} else {
+		return "elf"
+	}
+}
+
+// Start the daemon `entry` (see `xac-daemon-entry`) detached in the background, record its PID, and await identity readiness.
 // !caps: (!fs !exec)
-func xacLaunchDaemon(ddir string, sock string, pidfile string, compiler string, fingerprint string) XacResult[any] {
-	shCmd := "\"$1\" --call xa-unix-daemon-serve --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\""
-	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", compiler, sock, pidfile}, "")
+func xacLaunchDaemon(ddir string, sock string, pidfile string, compiler string, fingerprint string, entry string) XacResult[any] {
+	shCmd := "\"$1\" --call \"$4\" --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\""
+	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", compiler, sock, pidfile, entry}, "")
 	if (!(alHead(ex) == 0)) {
 		return alCons(nil, xacPickErrMsg(alHead(alTail(ex)), nth(2, ex), "failed to launch compile daemon"))
 	} else if alTruthy(xacWaitDaemonLoop(ddir, sock, fingerprint, 40)) {
@@ -2136,16 +2168,21 @@ func xacLaunchDaemon(ddir string, sock string, pidfile string, compiler string, 
 	}
 }
 
-// Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh one.
+// Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
 // !caps: (!fs !exec)
-func xacDaemonStartLocked(ddir string, sock string, pidfile string, compiler string, fingerprint string) XacResult[any] {
+func xacDaemonStartLocked(ddir string, sock string, pidfile string, compiler string, fingerprint string, entry string) XacResult[any] {
 	sockSt := xacCheckDaemonSock(ddir, sock)
 	if alEqual(sockSt, "untrusted") {
 		return alCons(nil, "untrusted daemon socket ownership or symlink")
 	} else if alEqual(sockSt, "missing") {
-		return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint)
+		return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry)
 	} else if alTruthy(xacDaemonMatchesP(sock, fingerprint)) {
-		return alCons(true, nil)
+		fl := xacDaemonFlavor(sock)
+		if alEqual(fl, xacEntryFlavor(entry)) {
+			return alCons(true, nil)
+		} else {
+			return alCons(nil, alCat("running daemon serves --backend ", fl, "; use --daemon-stop before starting a --backend ", xacEntryFlavor(entry), " daemon"))
+		}
 	} else {
 		return alCons(nil, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")
 	}
@@ -2166,7 +2203,7 @@ func xacDoDaemonStart(opts XacOpts, selfDir string, t0 int64) int64 {
 	} else if (!(alTruthy(xacAcquireStartLock(lockdir, 100)))) {
 		return xacErrOpts(opts, "daemon-start", "timeout waiting for daemon start lock", 1, t0)
 	} else {
-		res := xacDaemonStartLocked(ddir, sock, pidfile, compiler, fingerprint)
+		res := xacDaemonStartLocked(ddir, sock, pidfile, compiler, fingerprint, xacDaemonEntry(opts))
 		xacReleaseStartLock(lockdir)
 		if alTruthy(alHead(res)) {
 			return xacEmitDaemonStartOk(opts, xacReadTrustedPid(pidfile), sock, ddir, t0)
@@ -2177,12 +2214,12 @@ func xacDoDaemonStart(opts XacOpts, selfDir string, t0 int64) int64 {
 }())
 }
 
-// Confirm /proc/<pid>/cmdline matches this daemon's socket before waiting for exit or sending SIGTERM.
+// Confirm /proc/<pid>/cmdline is a managed daemon (either entry) on this socket before waiting for exit or sending SIGTERM.
 // !caps: !exec
 func xacStopManagedDaemon(pidStr string, sock string) bool {
 	pid := xacParseUint(pidStr)
 	return alAnd(pid, func() any { return alAnd((pid > 1), func() any { return func() any {
-	shCmd := alCat("PATH=/usr/bin:/bin; ", "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} ", "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} ", "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; ", "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do ", "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; ", "is_daemon \"$1\" \"$2\" || exit 1; ", "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }")
+	shCmd := alCat("PATH=/usr/bin:/bin; ", "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} ", "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} ", "END {exit !(NR==5 && a==\"--call\" && (b==\"xa-unix-daemon-serve\" || b==\"xa-unix-daemon-serve-air\") && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; ", "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do ", "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; ", "is_daemon \"$1\" \"$2\" || exit 1; ", "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }")
 	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", pidStr, sock}, "")
 	return (alHead(ex) == 0)
 }() }) })
@@ -2254,7 +2291,7 @@ func xacDoDaemonStatus(opts XacOpts, t0 int64) int64 {
 		r := func() any { if alEqual(sockSt, "ok") { return xacUxRpcControl(sock, "(ping)") }; return alCons(nil, "missing") }()
 		running := alAnd(alHead(r), func() any { return alEqual(alTail(r), "PONG") })
 		if alTruthy(alGet(opts, "json")) {
-			print(bytesConcat([]any{"{\"ok\":true,\"stage\":\"daemon-status\",\"running\":", func() any { if alTruthy(running) { return "true" }; return "false" }(), ",\"sock\":", xacJsonStr(sock), ",\"dir\":", xacJsonStr(ddir), "}"}))
+			print(bytesConcat([]any{"{\"ok\":true,\"stage\":\"daemon-status\",\"running\":", func() any { if alTruthy(running) { return "true" }; return "false" }(), ",\"sock\":", xacJsonStr(sock), ",\"dir\":", xacJsonStr(ddir), func() any { if alTruthy(running) { return alCat(",\"backend\":", xacJsonStr(xacDaemonFlavor(sock))) }; return "" }(), "}"}))
 		} else if alTruthy(running) {
 			print(alCat("Daemon running (sock=", sock, ", dir=", ddir, ")"))
 		} else {
@@ -3143,9 +3180,10 @@ func xacBuildElf(opts XacOpts, compiler string, binPath string, t0 int64, emitOk
 	return xacBuildElfAs(opts, compiler, binPath, "elf", t0, emitOk)
 }
 
-// Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon.
+// Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
+// (x86-64 `--backend elf` or `--backend air-m4b`, without XAO, `--gc-size` or profiling).
 func xacFastEligibleP(opts XacOpts) bool {
-	return ((!(alGet(opts, "fast") == nil)) && (!alTruthy(xacA64TargetP(opts))) && alEqual(alGet(opts, "backend"), "elf") && (alGet(opts, "emit-air") == nil) && (alGet(opts, "emit-air-l") == nil) && (alGet(opts, "xao-cache") == nil) && (alGet(opts, "gc-size") == nil) && (alGet(opts, "profile") == nil))
+	return ((!(alGet(opts, "fast") == nil)) && (!alTruthy(xacA64TargetP(opts))) && (alEqual(alGet(opts, "backend"), "elf") || alEqual(alGet(opts, "backend"), "air-m4b")) && (alGet(opts, "emit-air") == nil) && (alGet(opts, "emit-air-l") == nil) && (alGet(opts, "xao-cache") == nil) && (alGet(opts, "gc-size") == nil) && (alGet(opts, "profile") == nil))
 }
 
 // Resolve the caller's physical working directory via getcwd(2) under xa-try, returning nil on failure.
@@ -3171,6 +3209,8 @@ func xacCallerPath(cwd any, path string) string {
 }
 
 // Attempt a warm AF_UNIX compile-v2 RPC against a fingerprint-verified daemon, returning nil to fall back to cold compile.
+// `--backend air-m4b` requests carry the explicit `--no-typecheck` slot plus a 15th "air-m4b" backend element, and their
+// shake slot follows the air-m4b default (on unless `--no-shake`), mirroring the cold `xa-compile-air-m4b-*` entries.
 // !caps: (!fs !exec !try)
 func xacTryBuildFast(opts XacOpts, compiler string, binPath string) bool {
 	man := alGet(opts, "manifest")
@@ -3191,8 +3231,18 @@ func xacTryBuildFast(opts XacOpts, compiler string, binPath string) bool {
 			if ((fingerprint == nil) || (!(alEqual(xacCheckDaemonSock(ddir, sock), "ok"))) || (!(alTruthy(xacDaemonMatchesP(sock, fingerprint))))) {
 				return nil
 			} else {
-				noTcPart := func() any { if alTruthy(alGet(opts, "no-typecheck")) { return " t" }; return "" }()
-				req := bytesConcat([]any{"(compile-v2 ", xacLispStr(xacCallerPath(cwd, src)), " ", xacLispStr(xacCallerPath(cwd, binPath)), " ", xacLispStr(caps), " ", func() any { if alTruthy(alGet(opts, "shake")) { return "t" }; return "nil" }(), " t ", func() any { if alTruthy(alGet(opts, "o2")) { return "t" }; return "nil" }(), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t" }; return "nil" }(), " ", func() any { if alTruthy(trace) { return xacLispStr(trace) }; return "nil" }(), " ", func() any { if alTruthy(man) { return "t" }; return "nil" }(), " nil ", xacLispStr(fingerprint), " ", xacLispStr(cwd), noTcPart, ")"})
+				m4b := alEqual(alGet(opts, "backend"), "air-m4b")
+				noTcPart := func() any {
+	if alTruthy(alGet(opts, "no-typecheck")) {
+		return " t"
+	} else if alTruthy(m4b) {
+		return " nil"
+	} else {
+		return ""
+	}
+}()
+				shk := func() any { if alTruthy(m4b) { return (alGet(opts, "no-shake") == nil) }; return alGet(opts, "shake") }()
+				req := bytesConcat([]any{"(compile-v2 ", xacLispStr(xacCallerPath(cwd, src)), " ", xacLispStr(xacCallerPath(cwd, binPath)), " ", xacLispStr(caps), " ", func() any { if alTruthy(shk) { return "t" }; return "nil" }(), " t ", func() any { if alTruthy(alGet(opts, "o2")) { return "t" }; return "nil" }(), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t" }; return "nil" }(), " ", func() any { if alTruthy(trace) { return xacLispStr(trace) }; return "nil" }(), " ", func() any { if alTruthy(man) { return "t" }; return "nil" }(), " nil ", xacLispStr(fingerprint), " ", xacLispStr(cwd), noTcPart, func() any { if alTruthy(m4b) { return " \"air-m4b\"" }; return "" }(), ")"})
 				res := xacUxRpc(sock, req, "30s", "30000")
 				return alAnd(alHead(res), func() any { return alAnd(xacStartsWithP(alTail(res), "OK "), func() any { return xacRegularFileP(binPath) }) })
 			}

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 817 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 802 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,29 +14,6 @@ pub type XaCompExprRegList = Vec<i64>;
 pub type XaCompExprStrList = Vec<String>;
 
 pub type XaCompExprPairList<A, B> = Vec<(A, B)>;
-
-/// Reserve one stack spill slot in the function context and advance the high-water max-slot watermark.
-pub fn xa_ctx_alloc_slot(ctx: Val) -> Val {
-    let s = xa_fnctx_xfcslot(ctx);
-    let ns = (s + 1);
-    let mx = xa_max2(xa_fnctx_xfcmaxslot(ctx), ns);
-    let nctx = xa_fnctx_upd(ctx, _slot, ns, _maxslot, mx);
-    cons(s, nctx)
-}
-
-/// Reserve a contiguous run of stack spill slots in the function context and update the max-slot watermark.
-pub fn xa_ctx_alloc_slots(cnt: Val, ctx: Val) -> Val {
-    let s = xa_fnctx_xfcslot(ctx);
-    let ns = (s + cnt);
-    let mx = xa_max2(xa_fnctx_xfcmaxslot(ctx), ns);
-    let nctx = xa_fnctx_upd(ctx, _slot, ns, _maxslot, mx);
-    cons(s, nctx)
-}
-
-/// Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-pub fn xa_ctx_restore_slot(saved: Val, ctx: Val) -> Val {
-    xa_fnctx_upd(ctx, _slot, saved)
-}
 
 /// Discovered pure macro (via alien-fmt --discover-macros)
 /// Convenience macro that rewinds the slot cursor on the context returned in the car of a codegen result pair.
@@ -245,50 +222,6 @@ pub fn xa_emit_store_loc(loc: Val, reg: Val, mod_: Val) -> Val {
     }
 }
 
-/// Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
-pub fn xa_obj_sym(pfx: Val, id: Val, mod_: Val) -> Val {
-    let op = xa_cmod_xcmobjpfx(mod_);
-    if (op.len() == 0) {
-        concat(pfx, id.to_string())
-    } else {
-        xa_cat3(op, pfx, id.to_string())
-    }
-}
-
-/// Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
-pub fn xa_is_local_fn_p(fname: Val, mod_: Val) -> Val {
-    let hit = xa_sb_get(fname, xa_cmod_xcmlocals(mod_));
-    if hit.is_none() {
-        None
-    } else {
-        tail(hit)
-    }
-}
-
-/// Resolve the assembly/link label for a function entry point in standalone or XAO object-module mode.
-pub fn xa_fn_lbl_of(fid: Val, fname: Val, mod_: Val) -> Val {
-    let op = xa_cmod_xcmobjpfx(mod_);
-    if (op.len() == 0) {
-        concat("xfn_", fid.to_string())
-    } else if al_truthy(xa_is_local_fn_p(fname, mod_)) {
-        xa_cat3(op, "xfn:", fname)
-    } else {
-        concat("xfn:", fname)
-    }
-}
-
-/// Resolve the static closure-object label for a top-level function in standalone or XAO object-module mode.
-pub fn xa_clo_lbl_of(fid: Val, fname: Val, mod_: Val) -> Val {
-    let op = xa_cmod_xcmobjpfx(mod_);
-    if (op.len() == 0) {
-        concat("xclo_", fid.to_string())
-    } else if al_truthy(xa_is_local_fn_p(fname, mod_)) {
-        xa_cat3(op, "xclo:", fname)
-    } else {
-        concat("xclo:", fname)
-    }
-}
-
 /// Resolve the data label for a top-level global variable slot in standalone or XAO mode.
 pub fn xa_glob_lbl_of(gid: Val, gname: Val, mod_: Val) -> Val {
     if (xa_cmod_xcmobjpfx(mod_).len() == 0) {
@@ -296,68 +229,6 @@ pub fn xa_glob_lbl_of(gid: Val, gname: Val, mod_: Val) -> Val {
     } else {
         concat("xg:", gname)
     }
-}
-
-/// Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
-pub fn xa_cg_int_into(n: Val, reg: Val, mod_: Val) -> Val {
-    if al_truthy(xa_fixnum_fits(n)) {
-        xa_cg_int_fix_into(n, reg, mod_)
-    } else {
-        let pair = xa_cmod_intern_big(n.to_string(), mod_);
-        let bid = head(pair);
-        let mod2 = tail(pair);
-        let lbl = xa_obj_sym("xbig_", bid, mod2);
-        xa_emit(mod2, mov_rrip(reg, lbl))
-    }
-}
-
-/// Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-pub fn xa_cg_int_fix_into(n: Val, reg: Val, mod_: Val) -> Val {
-    let n8 = (n * 8);
-    xa_emit(mod_, mov_ri(reg, n8))
-}
-
-/// Materialize an integer literal into the primary result register rax.
-pub fn xa_cg_int(n: Val, mod_: Val) -> Val {
-    xa_cg_int_into(n, 0, mod_)
-}
-
-/// Materialize a string literal into a register, loading the static empty-string singleton or an interned tagged string pointer.
-pub fn xa_cg_str_into(s: Val, reg: Val, mod_: Val) -> Val {
-    if (s.len() == 0) {
-        xa_emit(mod_, mov_rrip(reg, "rt_val_empty_str"))
-    } else {
-        let pair = xa_cmod_intern_str(s, mod_);
-        let sid = head(pair);
-        let mod2 = tail(pair);
-        let lbl = xa_obj_sym("xstr_", sid, mod2);
-        let mod3 = xa_emit(mod2, lea_rip(reg, lbl));
-        xa_emit(mod3, add_ri(reg, 2))
-    }
-}
-
-/// Materialize a string literal into rax.
-pub fn xa_cg_str(s: Val, mod_: Val) -> Val {
-    xa_cg_str_into(s, 0, mod_)
-}
-
-/// Materialize a case-folded symbol literal into a register from the interned symbol table or rt_val_t.
-pub fn xa_cg_sym_lit_into(sname: Val, reg: Val, mod_: Val) -> Val {
-    let low = string_downcase(sname);
-    if (low == "t") {
-        xa_emit(mod_, mov_rrip(reg, "rt_val_t"))
-    } else {
-        let pair = xa_cmod_intern_sym(low, mod_);
-        let sid = head(pair);
-        let mod2 = tail(pair);
-        let lbl = xa_obj_sym("xsym_", sid, mod2);
-        xa_emit(mod2, mov_rrip(reg, lbl))
-    }
-}
-
-/// Materialize a symbol literal into rax.
-pub fn xa_cg_sym_lit(sname: Val, mod_: Val) -> Val {
-    xa_cg_sym_lit_into(sname, 0, mod_)
 }
 
 /// Materialize any quoted datum into a register, using immediate encodings for atoms and interned quote slots for aggregates.
@@ -933,11 +804,6 @@ pub fn xa_cg_arena_depth(ctx: Val) -> Val {
     } else {
         0
     }
-}
-
-/// Recognize a compiler-internal `(__xa_uniq ...)` wrapper marking a uniquely owned FBIP value.
-pub fn xa_uq_wrap_p(expr: Val) -> Val {
-    (pairp(expr) && (symbolp(head(expr)) && ((head(expr).to_string() == "__xa_uniq") && (pairp(tail(expr)) && pairp(tail(tail(expr)))))))
 }
 
 /// Record or clear FBIP unique-ownership metadata (tagged with arena depth) for a newly bound variable.
