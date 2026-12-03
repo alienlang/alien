@@ -40,7 +40,7 @@
 
 ;; Concise law builder: quotes name, vars, lhs, rhs, fwd-pure, bwd-pure.
 (defmacro xao-def-law (name is-bidi vars lhs rhs &rest opts)
-  (let ((fp (if (pairp opts) (car opts) nil))
+  (let ((fp (list-head-or opts nil))
         (bp (if (and (pairp opts) (pairp (cdr opts))) (cadr opts) nil))
         (fr (if (and (pairp opts) (pairp (cdr opts)) (pairp (cddr opts))) (nth 2 opts) nil))
         (br (if (and (pairp opts) (pairp (cdr opts)) (pairp (cddr opts)) (pairp (cdr (cddr opts)))) (nth 3 opts) nil)))
@@ -66,8 +66,85 @@
 (defmacro xao-list-len-eq (xs n)
   `(fx= (xao-proper-list-len ,xs) ,n))
 
+;;; ============================================================================
+;;; Section 1b: Core Container & Domain Type Aliases
+;;; ============================================================================
+
+;; List of strings.
+(type xao-str-list (list str))
+;; List of symbols.
+(type xao-sym-list (list sym))
+;; List of integer e-node / e-class IDs.
+(type xao-int-list (list i64))
+;; List of rewrite guard requirements ((var . kind) pairs).
+(type xao-req-list (list (pair sym sym)))
+;; Set of string keys (type parameter scopes, seen theorem/binder names, visited module paths).
+(type xao-str-set (map str bool))
+;; Unique linear builder for string sets.
+(type xao-uniq-str-set (!map str bool))
+;; Set of symbol keys (built-in law names, relevant ops, impure functions, macro names).
+(type xao-sym-set (map sym bool))
+;; Unique linear builder for symbol sets.
+(type xao-uniq-sym-set (!map sym bool))
+;; Lexical/top-level shadow set holding symbols including `t` (statically `bool`).
+(type xao-shadow-set (map any bool))
+;; Unique linear builder for lexical/top-level shadow sets.
+(type xao-uniq-shadow-set (!map any bool))
+;; Set of integer node/class IDs (reduced markers, visited extraction classes).
+(type xao-int-set (map i64 bool))
+;; Unique linear builder for integer ID sets.
+(type xao-uniq-int-set (!map i64 bool))
+;; Union-find parent table mapping e-node/e-class IDs to parent IDs.
+(type xao-int-map (map i64 i64))
+;; Unique linear builder for union-find parent tables.
+(type xao-uniq-int-map (!map i64 i64))
+;; Substitution environment mapping pattern variable symbols to e-class/e-node IDs.
+(type xao-sym-int-map (map sym i64))
+;; Unique linear builder for pattern-variable-to-ID environments.
+(type xao-uniq-sym-int-map (!map sym i64))
+;; Symbol-keyed map to strings (Lean 4 certificate variable-to-term environment).
+(type xao-sym-str-map (map sym str))
+;; Symbol-keyed map to arbitrary values (known int/fix/list var info, sexp substitution envs, pred envs).
+(type xao-sym-any-map (map sym any))
+;; Name-indexed map of compiled rewrite law vectors.
+(type xao-law-map (map sym vec))
+;; Unique linear builder for name-indexed law maps.
+(type xao-uniq-law-map (!map sym vec))
+;; E-graph raw node table mapping e-node IDs to node-data vectors.
+(type xao-raw-table (map i64 vec))
+;; E-graph hash-cons table mapping canonical e-nodes to canonical e-node IDs.
+(type xao-hcons-map (map any i64))
+;; Unique linear builder for e-graph hash-cons tables.
+(type xao-uniq-hcons-map (!map any i64))
+;; E-graph class membership table mapping root class IDs to member node ID lists.
+(type xao-class-map (map i64 xao-int-list))
+;; Unique linear builder for e-graph class membership tables.
+(type xao-uniq-class-map (!map i64 xao-int-list))
+;; Operator index mapping operator symbols to lists of canonical e-node IDs.
+(type xao-opnids-map (map sym xao-int-list))
+;; Unique linear builder for operator-to-node-ID indices.
+(type xao-uniq-opnids-map (!map sym xao-int-list))
+;; Operator index mapping operator symbols to lists of directed rewrite rule vectors.
+(type xao-op-rules-map (map sym (list vec)))
+;; Bellman-Ford extraction cost table mapping root class IDs to (cost . best-nid) pairs.
+(type xao-cost-map (map i64 (pair i64 i64)))
+;; Unique linear builder for extraction cost tables.
+(type xao-uniq-cost-map (!map i64 (pair i64 i64)))
+;; Proof-graph adjacency table mapping e-node IDs to incident edge records.
+(type xao-adj-map (map i64 (list vec)))
+;; Unique linear builder for proof-graph adjacency tables.
+(type xao-uniq-adj-map (!map i64 (list vec)))
+;; BFS parent table mapping visited e-node IDs to (parent-nid . (fwd-p . edge)) records.
+(type xao-bfs-par-map (map i64 (pair i64 (pair bool vec))))
+;; Unique linear builder for BFS parent tables.
+(type xao-uniq-bfs-par-map (!map i64 (pair i64 (pair bool vec))))
+;; Module export table mapping lowercased module names to exported shadow symbol sets.
+(type xao-mod-exports (map str xao-shadow-set))
+;; CLI options map keyed by option name strings.
+(type xao-opts-map (map str any))
+
 ;; Write text to stdout without duplicating a trailing newline.
-(def xao-write-stdout (s) !io
+(def xao-write-stdout ((s str)) !io
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -75,7 +152,7 @@
       (t (print s)))))
 
 ;; Write text to stderr, falling back to stdout if /dev/stderr is absent.
-(def xao-write-stderr (s) (!io !fs)
+(def xao-write-stderr ((s str)) (!io !fs)
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -86,46 +163,51 @@
       (t (xao-write-stdout s)))))
 
 ;; Report a fatal xa_opt CLI error to stderr and return exit code 1.
-(def xao-err (msg) (!io !fs)
+(def xao-err ((msg str)) -> i64 (!io !fs)
   (progn
     (xao-write-stderr (cat "xa_opt: error: " msg "\n"))
     1))
 
-;; Tail-recursively prepend reversed list elements onto a tail without stack growth.
+;; Tail-recursively prepend reversed list elements onto a tail (proper list or dotted atom) without stack growth.
 (def xao-rev-append (rxs tail)
   (if (null rxs)
     tail
     (xao-rev-append (cdr rxs) (cons (car rxs) tail))))
 
-;; Concatenate two lists in O(n) via tail-recursive reverse-append.
-(def xao-append-fast (a b)
-  (xao-rev-append (reverse a) b))
+;; Concatenate two proper lists in O(n) via tail-recursive reverse-append.
+(def (xao-append-fast a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xao-rev-append (reverse xs) ys))
+
+;; Check that a value is a proper list whose every element satisfies a checked predicate.
+(def xao-proper-list-all-p (xs (pred (fn (any) bool))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (funcall pred (car xs)))
+     (xao-proper-list-all-p (cdr xs) pred))
+    (t nil)))
 
 ;; Tail-recursive proper-list length counter returning -1 on dotted lists.
-(def xao-proper-list-len-loop (xs acc)
+(def xao-proper-list-len-loop (xs (acc i64)) -> i64
   (cond
     ((null xs) acc)
     ((pairp xs) (xao-proper-list-len-loop (cdr xs) (fx+ acc 1)))
     (t -1)))
 
 ;; Return the length of a proper list, or -1 if the value is improper/dotted.
-(def xao-proper-list-len (xs)
+(def xao-proper-list-len (xs) -> i64
   (xao-proper-list-len-loop xs 0))
 
+;; Return true if a value is a non-nil symbol.
+(def xao-non-nil-sym-p (x) -> bool
+  (and (symbolp x) (not (null x))))
+
 ;; Verify that every element of a proper list is a symbol (used for law variable lists).
-(def xao-all-symbols-p (xs)
-  (cond
-    ((null xs) t)
-    ((and (pairp xs) (symbolp (car xs))) (xao-all-symbols-p (cdr xs)))
-    (t nil)))
+(def xao-all-symbols-p (xs) -> bool
+  (xao-proper-list-all-p xs symbolp))
 
 ;; Verify that every element of a proper list is a non-nil symbol (for function and type parameter headers).
-(def xao-all-non-nil-syms-p (xs)
-  (cond
-    ((null xs) t)
-    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))))
-     (xao-all-non-nil-syms-p (cdr xs)))
-    (t nil)))
+(def xao-all-non-nil-syms-p (xs) -> bool
+  (xao-proper-list-all-p xs xao-non-nil-sym-p))
 
 ;; Validate a def/def-/defun/defun-local header: a non-nil symbol or a proper list (name tp1 ...) of non-nil symbols.
 (def xao-fn-hdr-valid-p (hdr)
@@ -155,9 +237,13 @@
     (cdr hdr)
     nil))
 
+;; Prepend an element onto a list only if not already present (preserving membership uniqueness).
+(def (xao-add-uniq-elem a) ((x a) (xs (list a))) -> (list a)
+  (if (member x xs) xs (cons x xs)))
+
 ;; Prepend a symbol onto a list only if not already present.
-(def xao-add-uniq-sym (sym xs)
-  (if (member sym xs) xs (cons sym xs)))
+(def xao-add-uniq-sym ((s sym) (xs xao-sym-list)) -> xao-sym-list
+  (xao-add-uniq-elem s xs))
 
 ;; Check whether an integer falls within Alien's signed 61-bit tagged fixnum range.
 (def xao-fixnum-fits (n)
@@ -232,7 +318,7 @@
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Push vector elements in reverse index order onto an explicit traversal stack.
-(def xao-push-vec-elems (v idx stk)
+(def (xao-push-vec-elems a) ((v (vec a)) (idx i64) (stk (list a))) -> (list a)
   (if (fx< idx 0)
     stk
     (xao-push-vec-elems v (fx- idx 1) (cons (at v idx) stk))))
@@ -380,7 +466,8 @@
       (fx= c 40) (fx= c 41) (fx= c 59) (fx= c 34)
       (fx= c 39) (fx= c 44) (fx= c 96)))
 
-(def xao-skip-comment (s i n)
+;; Advance past a line comment up to the terminating newline or end of text.
+(def xao-skip-comment ((s str) (i i64) (n i64)) -> i64
   (cond ((fx>= i n) n)
         ((fx= (at s i) 10) i)
         (t (xao-skip-comment s (fx+ i 1) n))))
@@ -547,15 +634,15 @@
     (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
     msg))
 
-;; Parse Alien source via builtin parse-lisp under xa-try and encode f64 leaves for the e-graph.
-(def xao-parse-lisp (src) !try
-  (let ((r (xa-try (lambda () (parse-lisp src)))))
+;; Parse Alien source via pure builtin try-parse-lisp and encode f64 leaves for the e-graph.
+(def xao-parse-lisp ((src str)) -> (pair bool any)
+  (let ((r (try-parse-lisp src)))
     (if (eq (at r 0) 'ok)
       (cons t (xao-enc-with-hint (at r 1) (fx>= (bytes-find-byte src 0 37) 0)))
       (cons nil (xao-lc-first (at r 1))))))
 
 ;; Thread-last (->>) shape validation matching alien-compiler / alien-lean / alien-verify (One Reader parity).
-(def xao-thread-bad-head-p (hn)
+(def xao-thread-bad-head-p ((hn str)) -> bool
   (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "if") (equal hn "cond")
       (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
@@ -568,25 +655,29 @@
       (equal hn "map") (equal hn "->>") (equal hn "quasiquote") (equal hn "unquote")
       (equal hn "unquote-splicing") (equal hn "defmacro") (equal hn "nil") (equal hn "t")))
 
+;; Validate ->> steps across a list of expressions, returning the first error string or nil.
 (def xao-check-thread-list (xs)
   (if (null xs)
     nil
     (let ((err (xao-check-thread-expr (car xs))))
       (if (null err) (xao-check-thread-list (cdr xs)) err))))
 
-(def xao-check-thread-qq-vec (v i n depth)
+;; Validate ->> steps inside unquoted expressions nested within a quasiquoted vector literal.
+(def xao-check-thread-qq-vec (v (i i64) (n i64) (depth i64))
   (if (fx>= i n)
     nil
     (let ((err (xao-check-thread-qq (at v i) depth)))
       (if (null err) (xao-check-thread-qq-vec v (fx+ i 1) n depth) err))))
 
-(def xao-check-thread-qq-list (xs depth)
+;; Validate ->> steps inside unquoted expressions nested within a quasiquoted list.
+(def xao-check-thread-qq-list (xs (depth i64))
   (if (null xs)
     nil
     (let ((err (xao-check-thread-qq (car xs) depth)))
       (if (null err) (xao-check-thread-qq-list (cdr xs) depth) err))))
 
-(def xao-check-thread-qq (e depth)
+;; Track quasiquote nesting depth and validate ->> forms only when unquoted back to depth 0.
+(def xao-check-thread-qq (e (depth i64))
   (cond
     ((vecp e)
      (xao-check-thread-qq-vec e 0 (len e) depth))
@@ -606,6 +697,7 @@
      (let ((err (xao-check-thread-qq (car e) depth)))
        (if (null err) (xao-check-thread-qq (cdr e) depth) err)))))
 
+;; Validate every pipeline step of a ->> form against forbidden heads and malformed step shapes.
 (def xao-check-thread-steps (steps)
   (if (null steps)
     nil
@@ -625,6 +717,7 @@
              (cat "Invalid ->> step: " (format-sexp (xao-fl-dec st))))))
         (t (cat "Invalid ->> step: " (format-sexp (xao-fl-dec st))))))))
 
+;; Validate ->> steps in the RHS expressions of let/let*/par-let bindings.
 (def xao-check-thread-bnds (bnds)
   (if (null bnds)
     nil
@@ -634,6 +727,7 @@
           (if (null err) (xao-check-thread-bnds (cdr bnds)) err))
         (xao-check-thread-bnds (cdr bnds))))))
 
+;; Validate ->> steps across all clauses of a cond form.
 (def xao-check-thread-cond (cls)
   (if (null cls)
     nil
@@ -643,6 +737,7 @@
           (if (null err) (xao-check-thread-cond (cdr cls)) err))
         (xao-check-thread-cond (cdr cls))))))
 
+;; Validate ->> steps across case branch bodies while skipping match key lists.
 (def xao-check-thread-case (cls)
   (if (null cls)
     nil
@@ -652,6 +747,7 @@
           (if (null err) (xao-check-thread-case (cdr cls)) err))
         (xao-check-thread-case (cdr cls))))))
 
+;; Validate ->> steps across match :when guards and clause bodies while skipping patterns.
 (def xao-check-thread-match (cls)
   (if (null cls)
     nil
@@ -669,6 +765,7 @@
               (if (null err) (xao-check-thread-match (cdr cls)) err))))
         (xao-check-thread-match (cdr cls))))))
 
+;; Validate ->> steps across recv-match timeout expressions, :when guards, and branch bodies.
 (def xao-check-thread-recv (cls)
   (if (null cls)
     nil
@@ -688,6 +785,7 @@
          (let ((err (xao-check-thread-match (list cl))))
            (if (null err) (xao-check-thread-recv (cdr cls)) err)))))))
 
+;; Validate ->> forms recursively within an expression, respecting quoting and special binding forms.
 (def xao-check-thread-expr (expr)
   (cond
     ((not (pairp expr)) nil)
@@ -730,6 +828,7 @@
               (xao-check-thread-recv args))
              (t (xao-check-thread-list args)))))))))
 
+;; Validate ->> steps inside inline parameter refinement predicates.
 (def xao-check-thread-params (ps)
   (if (null ps)
     nil
@@ -763,6 +862,7 @@
 (def xao-check-thread-def-rest (rest)
   (xao-check-thread-def-rest-with rest nil))
 
+;; Validate ->> steps across all top-level and module forms, skipping type/struct/data/import/export declarations.
 (def xao-check-thread-top (forms)
   (if (null forms)
     nil
@@ -797,7 +897,7 @@
       (if (null err) (xao-check-thread-top (cdr forms)) err))))
 
 ;; Program reader for the CLI: like xao-parse-lisp, but unquoted dotted code and malformed ->> are clean errors.
-(def xao-parse-program (src) !try
+(def xao-parse-program ((src str)) -> (pair bool any)
   (let ((r (xao-parse-lisp src)))
     (if (null (car r))
       r
@@ -960,7 +1060,7 @@
     nil))
 
 ;; Record all parameter names from a parameter list into the lexical shadow map.
-(def xao-shadow-add-params (params shadow)
+(def xao-shadow-add-params ((params (list any)) (shadow xao-shadow-set)) -> xao-shadow-set
   (if (null params)
     shadow
     (let ((ps (xao-param-sym (car params))))
@@ -969,7 +1069,7 @@
         (xao-shadow-add-params (cdr params) (put shadow ps t))))))
 
 ;; Record a list of bound variable symbols (including nil sentinel) into the lexical shadow map.
-(def xao-shadow-add-syms (syms shadow)
+(def xao-shadow-add-syms ((syms (list any)) (shadow xao-shadow-set)) -> xao-shadow-set
   (if (null syms)
     shadow
     (let ((s (car syms)))
@@ -979,7 +1079,7 @@
         (t (xao-shadow-add-syms (cdr syms) shadow))))))
 
 ;; Remove shadowed or setq-mutated symbols from the known integer/list type environment.
-(def xao-intvars-del-syms (syms iv)
+(def xao-intvars-del-syms ((syms (list any)) (iv xao-sym-any-map)) -> xao-sym-any-map
   (if (null syms)
     iv
     (let ((s (car syms)))
@@ -988,7 +1088,7 @@
         (xao-intvars-del-syms (cdr syms) iv)))))
 
 ;; Remove parameter names from the known integer/list type environment on inner binder entry.
-(def xao-intvars-del-params (params iv)
+(def xao-intvars-del-params ((params (list any)) (iv xao-sym-any-map)) -> xao-sym-any-map
   (if (null params)
     iv
     (let ((ps (xao-param-sym (car params))))
@@ -1080,7 +1180,7 @@
       (equal s "values") (equal s "fn") (equal s "struct")))
 
 ;; Push type arguments onto an explicit validation worklist tagged with inner-argument context.
-(def xao-push-targs-tag (xs tag stk)
+(def (xao-push-targs-tag a b) ((xs (list a)) (tag b) (stk (list (pair a b)))) -> (list (pair a b))
   (if (null xs)
     stk
     (xao-push-targs-tag (cdr xs) tag (cons (cons (car xs) tag) stk))))
@@ -1316,19 +1416,15 @@
       (equal low "try") (equal low "dyn")))
 
 ;; Validate a single capability symbol such as !io, !fs-ro, or !dyn.
-(def xao-valid-cap-sym-p (sym)
+(def xao-valid-cap-sym-p (sym) -> bool
   (and (xao-sym-bang-p sym)
        (let* ((raw (str sym))
               (low (string-downcase (sub raw 1 (len raw)))))
          (xao-cap-name-valid-p low))))
 
 ;; Validate that every element in a parenthesized capability list is a valid capability symbol.
-(def xao-valid-cap-list-p (xs)
-  (cond
-    ((null xs) t)
-    ((and (pairp xs) (xao-valid-cap-sym-p (car xs)))
-     (xao-valid-cap-list-p (cdr xs)))
-    (t nil)))
+(def xao-valid-cap-list-p (xs) -> bool
+  (xao-proper-list-all-p xs xao-valid-cap-sym-p))
 
 ;; Recognize a valid single capability symbol or list of capability symbols in a def header.
 (def xao-valid-cap-spec-p (c0)
@@ -1381,7 +1477,7 @@
       (xao-push-letstar-sh (cdr binds) sh1 body stk1))))
 
 ;; Push a list of expressions paired with a shared shadow map onto the purity worklist.
-(def xao-push-exprs-sh (exprs sh stk)
+(def (xao-push-exprs-sh a b) ((exprs (list a)) (sh b) (stk (list (pair a b)))) -> (list (pair a b))
   (if (null exprs)
     stk
     (xao-push-exprs-sh (cdr exprs) sh (cons (cons (car exprs) sh) stk))))
@@ -1575,7 +1671,7 @@
   (xao-pure-expr-loop (list (cons expr (map))) nil))
 
 ;; Inter-procedural impurity fixpoint across top-level def/defun forms in a program
-(def xao-scan-defuns-impure-pass-mod (forms mod-pfx imp chg)
+(def xao-scan-defuns-impure-pass-mod ((forms (list any)) mod-pfx (imp xao-sym-set) (chg bool)) -> (pair bool xao-sym-set)
   (if (null forms)
     (cons chg imp)
     (let ((f (car forms)))
@@ -1604,11 +1700,11 @@
         (t (xao-scan-defuns-impure-pass-mod (cdr forms) mod-pfx imp chg))))))
 
 ;; Run one top-level pass marking functions with impure bodies in the interprocedural impurity map.
-(def xao-scan-defuns-impure-pass (forms imp chg)
+(def xao-scan-defuns-impure-pass ((forms (list any)) (imp xao-sym-set) (chg bool)) -> (pair bool xao-sym-set)
   (xao-scan-defuns-impure-pass-mod forms nil imp chg))
 
 ;; Iterate the interprocedural impurity scan until fixed point or pass cap.
-(def xao-find-impure-defuns-loop (forms imp lim)
+(def xao-find-impure-defuns-loop ((forms (list any)) (imp xao-sym-set) (lim i64)) -> xao-sym-set
   (if (fx<= lim 0)
     imp
     (let ((res (xao-scan-defuns-impure-pass forms imp nil)))
@@ -1617,7 +1713,7 @@
         (xao-find-impure-defuns-loop forms (cdr res) (fx- lim 1))))))
 
 ;; Compute the set of top-level and module-qualified functions that may have side effects.
-(def xao-find-impure-defuns (forms)
+(def xao-find-impure-defuns ((forms (list any))) -> xao-sym-set
   (xao-find-impure-defuns-loop forms (map) 16))
 
 ;;; ============================================================================
@@ -1697,20 +1793,20 @@
   (xao-pat-size-loop (list pat) 0))
 
 ;; Deduplicate a list of symbols while preserving first-occurrence order.
-(def xao-uniq-syms-loop (xs acc)
+(def xao-uniq-syms-loop ((xs xao-sym-list) (acc xao-sym-list)) -> xao-sym-list
   (if (null xs)
     (reverse acc)
     (xao-uniq-syms-loop (cdr xs) (xao-add-uniq-sym (car xs) acc))))
 
-;; Check that every required symbol appears in a list of bound symbols.
-(def xao-all-in-list-p (need have)
+;; Check that every required element appears in a list of available elements.
+(def (xao-all-in-list-p a) ((need (list a)) (have (list a))) -> bool
   (cond
     ((null need) t)
     ((member (car need) have) (xao-all-in-list-p (cdr need) have))
     (t nil)))
 
 ;; Construct a compiled 11-slot rewrite law vector with explicit purity and type/totality guards.
-(def xao-make-law-ex (name is-bidi vars lhs-sexp rhs-sexp fpure bpure fwd-reqs bwd-reqs)
+(def xao-make-law-ex ((name sym) (is-bidi bool) (vars xao-sym-list) lhs-sexp rhs-sexp (fpure xao-sym-list) (bpure xao-sym-list) (fwd-reqs xao-req-list) (bwd-reqs xao-req-list)) -> vec
   (let* ((plhs (xao-compile-pat lhs-sexp vars))
          (prhs (xao-compile-pat rhs-sexp vars))
          (lseq (xao-pat-var-seq plhs))
@@ -1723,13 +1819,13 @@
     (vec name is-bidi allv plhs prhs fpure bpure lsz rsz fwd-reqs bwd-reqs)))
 
 ;; Build (var . total) guard requirements for every variable in `vars`.
-(def xao-total-reqs-for-vars (vars acc)
+(def xao-total-reqs-for-vars ((vars xao-sym-list) (acc xao-req-list)) -> xao-req-list
   (if (null vars)
     (reverse acc)
     (xao-total-reqs-for-vars (cdr vars) (cons (cons (car vars) 'total) acc))))
 
 ;; Construct a custom rewrite law vector, requiring purity and totality for any variable reordered, dropped, or duplicated.
-(def xao-make-law (name is-bidi vars lhs-sexp rhs-sexp)
+(def xao-make-law ((name sym) (is-bidi bool) (vars xao-sym-list) lhs-sexp rhs-sexp) -> vec
   (let* ((plhs (xao-compile-pat lhs-sexp vars))
          (prhs (xao-compile-pat rhs-sexp vars))
          (lseq (xao-pat-var-seq plhs))
@@ -1746,30 +1842,30 @@
     (vec name is-bidi allv plhs prhs fpure bpure lsz rsz treqs treqs)))
 
 ;; Return the symbol name of a compiled rewrite law.
-(def xao-law-name (law) (at law 0))
+(def xao-law-name ((law vec)) -> sym (at law 0))
 ;; Return true if a compiled rewrite law is bidirectional.
-(def xao-law-bidi (law) (at law 1))
+(def xao-law-bidi ((law vec)) -> bool (at law 1))
 ;; Return the deduplicated pattern variable list of a compiled law.
-(def xao-law-vars (law) (at law 2))
+(def xao-law-vars ((law vec)) -> xao-sym-list (at law 2))
 ;; Return the compiled LHS pattern of a rewrite law.
-(def xao-law-lhs (law) (at law 3))
+(def xao-law-lhs ((law vec)) (at law 3))
 ;; Return the compiled RHS pattern of a rewrite law.
-(def xao-law-rhs (law) (at law 4))
+(def xao-law-rhs ((law vec)) (at law 4))
 ;; Return the list of pattern variables that must be pure for forward (LHS->RHS) application.
-(def xao-law-fwd-pure (law) (at law 5))
+(def xao-law-fwd-pure ((law vec)) -> xao-sym-list (at law 5))
 ;; Return the list of pattern variables that must be pure for backward (RHS->LHS) application.
-(def xao-law-bwd-pure (law) (at law 6))
+(def xao-law-bwd-pure ((law vec)) -> xao-sym-list (at law 6))
 ;; Return the compiled LHS pattern node size.
-(def xao-law-lhs-sz (law) (at law 7))
+(def xao-law-lhs-sz ((law vec)) -> i64 (at law 7))
 ;; Return the compiled RHS pattern node size.
-(def xao-law-rhs-sz (law) (at law 8))
+(def xao-law-rhs-sz ((law vec)) -> i64 (at law 8))
 ;; Return type/totality guard requirements for forward (LHS->RHS) law application.
-(def xao-law-fwd-reqs (law) (if (fx>= (len law) 11) (at law 9) nil))
+(def xao-law-fwd-reqs ((law vec)) -> xao-req-list (if (fx>= (len law) 11) (at law 9) nil))
 ;; Return type/totality guard requirements for backward (RHS->LHS) law application.
-(def xao-law-bwd-reqs (law) (if (fx>= (len law) 11) (at law 10) nil))
+(def xao-law-bwd-reqs ((law vec)) -> xao-req-list (vec-get-or law 10 nil))
 
 ;; Reject unsafe rewrite directions with bare-variable LHS or unbound RHS variables.
-(def xao-dir-safe-p (pat repl)
+(def xao-dir-safe-p (pat repl) -> bool
   (if (eq (car pat) 'pvar)
     nil
     (let ((lv (xao-pat-var-seq pat))
@@ -1777,14 +1873,14 @@
       (xao-all-in-list-p rv lv))))
 
 ;; Insert compiled laws into a linear HAMT map keyed by law name.
-(def xao-build-law-map-loop (laws (m !map)) -> !map
+(def xao-build-law-map-loop ((laws (list vec)) (m xao-uniq-law-map)) -> xao-uniq-law-map
   (if (null laws)
     m
     (let ((law (car laws)))
       (xao-build-law-map-loop (cdr laws) (put m (xao-law-name law) law)))))
 
 ;; Build a name-indexed lookup map of compiled rewrite laws for the proof verifier and cert emitter.
-(def xao-build-law-map (laws)
+(def xao-build-law-map ((laws (list vec))) -> xao-law-map
   (xao-build-law-map-loop laws (map)))
 
 ;; Parse and structurally validate one custom (law ...) or (bidi-law ...) S-expression.
@@ -1986,7 +2082,7 @@
       (xao-write-stderr (cat "custom law " (str (xao-law-name law)) ": not checked (uses unsupported operator " u "); trusted\n")))))
 
 ;; Parse custom law forms, rejecting built-in name collisions and laws failing the differential sanity check.
-(def xao-parse-law-forms-loop (forms bmap acc)
+(def xao-parse-law-forms-loop ((forms (list any)) (bmap xao-sym-set) (acc (list vec))) -> (pair bool any)
   (if (null forms)
     (cons t (reverse acc))
     (xao-let-ok ((law (xao-parse-law-form (car forms))))
@@ -1999,11 +2095,11 @@
               (cons nil bad))))))))
 
 ;; Parse and sanity-check a list of custom law forms against the built-in law name table.
-(def xao-parse-law-forms (forms)
+(def xao-parse-law-forms ((forms (list any))) -> (pair bool any)
   (xao-parse-law-forms-loop forms (xao-builtin-law-names-map) nil))
 
 ;; Read, parse, and sanity-check a custom --laws file.
-(def xao-load-laws-file (path) (!fs-ro !try)
+(def xao-load-laws-file ((path str)) -> (pair bool any) !fs-ro
   (if (not (xao-regular-file-p path))
     (cons nil (cat "laws file not found: " path))
     (let ((pres (xao-parse-lisp (read-file path))))
@@ -2177,21 +2273,21 @@
   (and (numberp expr) (not (f64p expr))))
 
 ;; Return true if a variable is statically known to hold a 61-bit fixnum.
-(def xao-var-is-fix-p (sym int-vars)
-  (let ((k (get int-vars sym)))
+(def xao-var-is-fix-p ((s sym) (int-vars xao-sym-any-map)) -> bool
+  (let ((k (get-or int-vars s nil)))
     (or (eq k 'fix) (eq k t))))
 
 ;; Return true if a variable is statically known to hold an exact integer (fixnum or BigInt).
-(def xao-var-is-int-p (sym int-vars)
-  (let ((k (get int-vars sym)))
+(def xao-var-is-int-p ((s sym) (int-vars xao-sym-any-map)) -> bool
+  (let ((k (get-or int-vars s nil)))
     (or (eq k 'int) (eq k 'fix) (eq k t))))
 
 ;; Return true if a variable is statically known to hold a proper list.
-(def xao-var-is-list-p (sym int-vars)
-  (eq (get int-vars sym) 'list))
+(def xao-var-is-list-p ((s sym) (int-vars xao-sym-any-map)) -> bool
+  (eq (get-or int-vars s nil) 'list))
 
 ;; Return the final element of a non-empty proper list.
-(def xao-last-elem (xs)
+(def (xao-last-elem a) ((xs (list a))) -> a
   (if (null (cdr xs))
     (car xs)
     (xao-last-elem (cdr xs))))
@@ -2981,40 +3077,40 @@
   (vec 0 (map) (map) (map) (map) nil (map) (map)))
 
 ;; Return the next fresh e-node ID counter from an e-graph.
-(def xao-eg-next (eg) (at eg 0))
+(def xao-eg-next ((eg vec)) -> i64 (at eg 0))
 ;; Return the union-find parent HAMT from an e-graph.
-(def xao-eg-uf (eg) (at eg 1))
+(def xao-eg-uf ((eg vec)) -> xao-int-map (at eg 1))
 ;; Return the node-ID to node-data HAMT from an e-graph.
-(def xao-eg-raw (eg) (at eg 2))
+(def xao-eg-raw ((eg vec)) -> xao-raw-table (at eg 2))
 ;; Return the canonical e-node hash-consing HAMT from an e-graph.
-(def xao-eg-hcons (eg) (at eg 3))
+(def xao-eg-hcons ((eg vec)) -> xao-hcons-map (at eg 3))
 ;; Return the root class-ID to member node-ID list HAMT from an e-graph.
-(def xao-eg-classes (eg) (at eg 4))
+(def xao-eg-classes ((eg vec)) -> xao-class-map (at eg 4))
 ;; Return the accumulated proof-edge list recording every union and congruence merge.
-(def xao-eg-pedges (eg) (at eg 5))
+(def xao-eg-pedges ((eg vec)) -> (list vec) (at eg 5))
 ;; Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-(def xao-eg-reduced (eg) (at eg 6))
+(def xao-eg-reduced ((eg vec)) -> xao-int-set (at eg 6))
 ;; Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
-(def xao-eg-opnids (eg) (at eg 7))
+(def xao-eg-opnids ((eg vec)) -> xao-opnids-map (at eg 7))
 
 ;; Return the (leaf ...) or (app op args) e-node shape from a node-data record.
-(def xao-nd-enode (nd) (at nd 0))
+(def xao-nd-enode ((nd vec)) (at nd 0))
 ;; Return the concrete representative S-expression stored in a node-data record.
-(def xao-nd-expr (nd) (at nd 1))
+(def xao-nd-expr ((nd vec)) (at nd 1))
 ;; Return the cached AST size stored in a node-data record.
-(def xao-nd-size (nd) (at nd 2))
+(def xao-nd-size ((nd vec)) -> i64 (at nd 2))
 ;; Return the cached purity flag stored in a node-data record.
-(def xao-nd-pure (nd) (at nd 3))
+(def xao-nd-pure ((nd vec)) (at nd 3))
 
 ;; Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-(def xao-find (cid uf)
-  (let ((par (get uf cid)))
-    (if (null par)
+(def xao-find ((cid i64) (uf xao-int-map)) -> i64
+  (let ((par (get-or uf cid -1)))
+    (if (fx< par 0)
       cid
       (xao-find par uf))))
 
 ;; Inline fast-path exact list-length check for arities 0..3 (falling back to `xao-list-len-eq`) used heavily during e-matching.
-(def xao-list-len-eq-fast (xs n)
+(def xao-list-len-eq-fast (xs (n i64)) -> bool
   (cond
     ((fx= n 2) (and (pairp xs) (pairp (cdr xs)) (null (cddr xs))))
     ((fx= n 1) (and (pairp xs) (null (cdr xs))))
@@ -3023,20 +3119,20 @@
     (t (xao-list-len-eq xs n))))
 
 ;; Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-(def xao-canon-args-same-p (args uf)
+(def xao-canon-args-same-p ((args xao-int-list) (uf xao-int-map)) -> bool
   (cond
     ((null args) t)
-    ((null (get uf (car args))) (xao-canon-args-same-p (cdr args) uf))
+    ((not (has uf (car args))) (xao-canon-args-same-p (cdr args) uf))
     (t nil)))
 
 ;; Canonicalize a list of child e-node IDs via union-find lookup.
-(def xao-canon-args-loop (args uf acc)
+(def xao-canon-args-loop ((args xao-int-list) (uf xao-int-map) (acc xao-int-list)) -> xao-int-list
   (if (null args)
     (reverse acc)
     (xao-canon-args-loop (cdr args) uf (cons (xao-find (car args) uf) acc))))
 
 ;; Canonicalize an e-node's child IDs for hash-cons lookup.
-(def xao-canon-enode (enode uf)
+(def xao-canon-enode (enode (uf xao-int-map))
   (if (eq (car enode) 'leaf)
     enode
     (let ((args (nth 2 enode)))
@@ -3045,7 +3141,7 @@
         (list 'app (nth 1 enode) (xao-canon-args-loop args uf nil))))))
 
 ;; Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-(def xao-build-expr-args (cids rawtbl acc-exprs acc-sz all-pure)
+(def xao-build-expr-args ((cids xao-int-list) (rawtbl xao-raw-table) (acc-exprs (list any)) (acc-sz i64) all-pure) -> (values (list any) i64 any)
   (if (null cids)
     (values (reverse acc-exprs) acc-sz all-pure)
     (let* ((nd (get rawtbl (car cids)))
@@ -3061,7 +3157,7 @@
         next-sz next-p))))
 
 ;; Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-(def xao-enode-to-ndata (enode rawtbl impure-fns shadow)
+(def xao-enode-to-ndata (enode (rawtbl xao-raw-table) impure-fns (shadow xao-shadow-set)) -> vec
   (if (eq (car enode) 'leaf)
     (let ((v (cdr enode)))
       (if (not (pairp v))
@@ -3083,17 +3179,17 @@
           (vec enode expr asz pure))))))
 
 ;; Register a newly interned operator application node ID in the op-indexed HAMT.
-(def xao-add-opnid (op nid op-nids)
-  (let ((old (get op-nids op)))
+(def xao-add-opnid ((op sym) (nid i64) (op-nids xao-opnids-map)) -> xao-opnids-map
+  (let ((old (get-or op-nids op nil)))
     (put op-nids op (cons nid old))))
 
 ;; Linear-map variant registering an operator node ID during congruence-closure rebuild.
-(def xao-add-opnid-lin (op nid (op-nids !map)) -> !map
-  (let ((old (get op-nids op)))
+(def xao-add-opnid-lin ((op sym) (nid i64) (op-nids xao-uniq-opnids-map)) -> xao-uniq-opnids-map
+  (let ((old (get-or op-nids op nil)))
     (put op-nids op (cons nid old))))
 
 ;; Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
-(def xao-intern-fresh (enode cn eg impure-fns shadow)
+(def xao-intern-fresh (enode cn (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (let* ((nid (xao-eg-next eg))
          (nd (xao-enode-to-ndata enode (xao-eg-raw eg) impure-fns shadow))
          (nraw (put (xao-eg-raw eg) nid nd))
@@ -3107,7 +3203,7 @@
     (values nid neg)))
 
 ;; Reuse an existing hash-consed node ID, or link a congruent concrete term with a 'cong proof edge.
-(def xao-intern-existing (enode oldnid eg impure-fns shadow)
+(def xao-intern-existing (enode (oldnid i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (if (eq (car enode) 'leaf)
     (values oldnid eg)
     (let* ((rawtbl (xao-eg-raw eg))
@@ -3130,10 +3226,10 @@
               (values nid neg))))))))
 
 ;; Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
-(def xao-intern-raw (enode eg impure-fns shadow)
+(def xao-intern-raw (enode (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (let* ((cn (xao-canon-enode enode (xao-eg-uf eg)))
-         (hit (get (xao-eg-hcons eg) cn)))
-    (if (not (null hit))
+         (hit (get-or (xao-eg-hcons eg) cn -1)))
+    (if (fx>= hit 0)
       (xao-intern-existing enode hit eg impure-fns shadow)
       (xao-intern-fresh enode cn eg impure-fns shadow))))
 
@@ -3201,7 +3297,7 @@
 
 ;; Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
 ;; Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-(def xao-flatten-uf-loop (keys uf (acc !map)) -> !map
+(def xao-flatten-uf-loop ((keys xao-int-list) (uf xao-int-map) (acc xao-uniq-int-map)) -> xao-uniq-int-map
   (if (null keys)
     acc
     (let* ((k (car keys))
@@ -3211,13 +3307,13 @@
         (xao-flatten-uf-loop (cdr keys) uf (put acc k r))))))
 
 ;; Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-(def xao-maybe-queue-merge (kept dup uf merges)
+(def xao-maybe-queue-merge ((kept i64) (dup i64) (uf xao-int-map) (merges (list (pair i64 i64)))) -> (list (pair i64 i64))
   (let ((r1 (xao-find kept uf))
         (r2 (xao-find dup uf)))
     (if (fx= r1 r2) merges (cons (cons kept dup) merges))))
 
 ;; Re-canonicalize hash-cons entries, propagating reduced flags and collecting congruence collisions.
-(def xao-rebuild-scan-loop (keys oldhc uf rawtbl (newhc !map) merges red)
+(def xao-rebuild-scan-loop ((keys (list any)) (oldhc xao-hcons-map) (uf xao-int-map) (rawtbl xao-raw-table) (newhc xao-uniq-hcons-map) (merges (list (pair i64 i64))) (red xao-int-set)) -> (values xao-hcons-map (list (pair i64 i64)) xao-int-set)
   (if (null keys)
     (values newhc merges red)
     (let* ((k (car keys))
@@ -3225,13 +3321,13 @@
            (nd (get rawtbl nid))
            (en (xao-nd-enode nd))
            (cn (if (eq (car en) 'leaf) en (xao-canon-enode en uf)))
-           (hit (get newhc cn)))
+           (hit (get-or newhc cn -1)))
       (cond
-        ((null hit)
+        ((fx< hit 0)
          (xao-rebuild-scan-loop (cdr keys) oldhc uf rawtbl
                                 (put newhc cn nid) merges red))
         ((fx< nid hit)
-         (let* (((newhc2 !map) (put newhc cn nid))
+         (let* (((newhc2 xao-uniq-hcons-map) (put newhc cn nid))
                 (nred (if (has red hit) (put red nid t) red))
                 (nmerges (xao-maybe-queue-merge nid hit uf merges)))
            (xao-rebuild-scan-loop (cdr keys) oldhc uf rawtbl newhc2 nmerges nred)))
@@ -3241,7 +3337,7 @@
            (xao-rebuild-scan-loop (cdr keys) oldhc uf rawtbl newhc nmerges nred)))))))
 
 ;; Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-(def xao-apply-cong-merges (merges eg)
+(def xao-apply-cong-merges ((merges (list (pair i64 i64))) (eg vec)) -> vec
   (if (null merges)
     eg
     (let* ((mp (car merges))
@@ -3252,22 +3348,22 @@
       (xao-apply-cong-merges (cdr merges) eg1))))
 
 ;; Rebuild the root-to-members class table and operator index from the deduplicated hash-cons map.
-(def xao-build-classes-loop (keys hc uf rawtbl (cls !map) (opnids !map))
+(def xao-build-classes-loop ((keys (list any)) (hc xao-hcons-map) (uf xao-int-map) (rawtbl xao-raw-table) (cls xao-uniq-class-map) (opnids xao-uniq-opnids-map)) -> (values xao-class-map xao-opnids-map)
   (if (null keys)
     (values cls opnids)
     (let* ((k (car keys))
            (nid (get hc k))
            (cid (xao-find nid uf))
-           (old-c (get cls cid))
-           ((ncls !map) (put cls cid (cons nid old-c)))
+           (old-c (get-or cls cid nil))
+           ((ncls xao-uniq-class-map) (put cls cid (cons nid old-c)))
            (enode (xao-nd-enode (get rawtbl nid)))
-           ((nop !map) (if (eq (car enode) 'app)
-                         (xao-add-opnid-lin (nth 1 enode) nid opnids)
-                         opnids)))
+           ((nop xao-uniq-opnids-map) (if (eq (car enode) 'app)
+                                        (xao-add-opnid-lin (nth 1 enode) nid opnids)
+                                        opnids)))
       (xao-build-classes-loop (cdr keys) hc uf rawtbl ncls nop))))
 
 ;; Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
-(def xao-rebuild (eg)
+(def xao-rebuild ((eg vec)) -> vec
   (let* ((uf (xao-eg-uf eg))
          (hc (xao-eg-hcons eg))
          (rawtbl (xao-eg-raw eg)))
@@ -3285,30 +3381,30 @@
 
 ;; E-matching (op-indexed via HAMT op-nids!)
 ;; Bind or unify a pattern variable against an e-class ID during e-matching.
-(def xao-ematch-pvar (v cid env)
-  (let ((hit (get env v)))
+(def xao-ematch-pvar ((v sym) (cid i64) (env xao-sym-int-map)) -> (list xao-sym-int-map)
+  (let ((hit (get-or env v -1)))
     (cond
-      ((null hit) (list (put env v cid)))
+      ((fx< hit 0) (list (put env v cid)))
       ((fx= hit cid) (list env))
       (t nil))))
 
 ;; Match a literal leaf pattern against an e-class via hash-cons lookup.
-(def xao-ematch-plit (val cid env eg)
-  (let ((hit (get (xao-eg-hcons eg) (cons 'leaf val))))
+(def xao-ematch-plit (val (cid i64) (env xao-sym-int-map) (eg vec)) -> (list xao-sym-int-map)
+  (let ((hit (get-or (xao-eg-hcons eg) (cons 'leaf val) -1)))
     (cond
-      ((null hit) nil)
+      ((fx< hit 0) nil)
       ((fx= (xao-find hit (xao-eg-uf eg)) cid) (list env))
       (t nil))))
 
 ;; Extend a list of partial match environments against one argument pattern and child e-class.
-(def xao-ematch-arg-envs (pat cid envs eg acc)
+(def xao-ematch-arg-envs (pat (cid i64) (envs (list xao-sym-int-map)) (eg vec) (acc (list xao-sym-int-map))) -> (list xao-sym-int-map)
   (if (null envs)
     acc
     (let ((hits (xao-ematch-pat pat cid (car envs) eg)))
       (xao-ematch-arg-envs pat cid (cdr envs) eg (xao-rev-append hits acc)))))
 
 ;; E-match a sequence of argument patterns against an e-node's child e-classes.
-(def xao-ematch-args (pats cids envs eg)
+(def xao-ematch-args ((pats (list any)) (cids xao-int-list) (envs (list xao-sym-int-map)) (eg vec)) -> (list xao-sym-int-map)
   (cond
     ((and (null pats) (null cids)) envs)
     ((or (null pats) (null cids) (null envs)) nil)
@@ -3321,16 +3417,16 @@
        (cond
          ((eq tag 'pvar)
           (let* ((v (cdr pat))
-                 (hit (get env v)))
+                 (hit (get-or env v -1)))
             (cond
-              ((null hit)
+              ((fx< hit 0)
                (xao-ematch-args (cdr pats) (cdr cids) (list (put env v rc)) eg))
               ((fx= hit rc)
                (xao-ematch-args (cdr pats) (cdr cids) envs eg))
               (t nil))))
          ((eq tag 'plit)
-          (let ((hit (get (xao-eg-hcons eg) (cons 'leaf (cdr pat)))))
-            (if (and (not (null hit)) (fx= (xao-find hit uf) rc))
+          (let ((hit (get-or (xao-eg-hcons eg) (cons 'leaf (cdr pat)) -1)))
+            (if (and (fx>= hit 0) (fx= (xao-find hit uf) rc))
               (xao-ematch-args (cdr pats) (cdr cids) envs eg)
               nil)))
          (t
@@ -3342,7 +3438,7 @@
        (xao-ematch-args (cdr pats) (cdr cids) nenvs eg)))))
 
 ;; Scan member e-nodes of an e-class matching a nested operator application pattern.
-(def xao-ematch-app-nids (op pargs parglen nids env eg acc)
+(def xao-ematch-app-nids ((op sym) (pargs (list any)) (parglen i64) (nids xao-int-list) (env xao-sym-int-map) (eg vec) (acc (list xao-sym-int-map))) -> (list xao-sym-int-map)
   (if (null nids)
     acc
     (let* ((nid (car nids))
@@ -3356,7 +3452,7 @@
         (xao-ematch-app-nids op pargs parglen (cdr nids) env eg acc)))))
 
 ;; E-match a compiled pattern node against an e-class, returning all consistent variable bindings.
-(def xao-ematch-pat (pat cid env eg)
+(def xao-ematch-pat (pat (cid i64) (env xao-sym-int-map) (eg vec)) -> (list xao-sym-int-map)
   (let ((tag (car pat)))
     (cond
       ((eq tag 'pvar) (xao-ematch-pvar (cdr pat) cid env))
@@ -3364,12 +3460,12 @@
       ((eq tag 'papp)
        (let* ((op (nth 1 pat))
               (pargs (nth 2 pat))
-              (nids (get (xao-eg-classes eg) cid)))
+              (nids (get-or (xao-eg-classes eg) cid nil)))
          (xao-ematch-app-nids op pargs (xao-proper-list-len pargs) nids env eg nil)))
       (t nil))))
 
 ;; Look up existing canonical e-class IDs for every argument of a candidate RHS pattern.
-(def xao-rhs-resolve-args (pats env eg acc)
+(def xao-rhs-resolve-args ((pats (list any)) (env xao-sym-int-map) (eg vec) (acc xao-int-list)) -> (pair bool xao-int-list)
   (if (null pats)
     (cons t (reverse acc))
     (let ((rc (xao-rhs-resolve (car pats) env eg)))
@@ -3378,21 +3474,21 @@
         (xao-rhs-resolve-args (cdr pats) env eg (cons rc acc))))))
 
 ;; Check whether a matched rewrite's RHS already exists in the e-graph so redundant matches are skipped.
-(def xao-rhs-resolve (repl env eg)
+(def xao-rhs-resolve (repl (env xao-sym-int-map) (eg vec))
   (let ((tag (car repl)))
     (cond
       ((eq tag 'pvar)
-       (let ((c (get env (cdr repl))))
-         (if (null c) nil (xao-find c (xao-eg-uf eg)))))
+       (let ((c (get-or env (cdr repl) -1)))
+         (if (fx< c 0) nil (xao-find c (xao-eg-uf eg)))))
       ((eq tag 'plit)
-       (let ((hit (get (xao-eg-hcons eg) (cons 'leaf (cdr repl)))))
-         (if (null hit) nil (xao-find hit (xao-eg-uf eg)))))
+       (let ((hit (get-or (xao-eg-hcons eg) (cons 'leaf (cdr repl)) -1)))
+         (if (fx< hit 0) nil (xao-find hit (xao-eg-uf eg)))))
       ((eq tag 'papp)
        (let ((ra (xao-rhs-resolve-args (nth 2 repl) env eg nil)))
          (if (null (car ra))
            nil
-           (let ((hit (get (xao-eg-hcons eg) (list 'app (nth 1 repl) (cdr ra)))))
-             (if (null hit) nil (xao-find hit (xao-eg-uf eg)))))))
+           (let ((hit (get-or (xao-eg-hcons eg) (list 'app (nth 1 repl) (cdr ra)) -1)))
+             (if (fx< hit 0) nil (xao-find hit (xao-eg-uf eg)))))))
       (t nil))))
 
 ;; Match record: (vec cid env pat repl rname dir is-bidi pure-vars int-reqs)
@@ -3420,27 +3516,27 @@
         (xao-ematch-root-nids (cdr nids) pargs parglen pat repl rname dir is-bidi pure-vars reqs empty-env eg acc)))))
 
 ;; Collect all non-redundant e-graph matches for one direction of a law, respecting lexical shadowing.
-(def xao-ematch-rule-dir (pat repl rname dir is-bidi pure-vars reqs parglen empty-env eg shadow)
+(def xao-ematch-rule-dir (pat repl (rname sym) (dir sym) (is-bidi bool) (pure-vars xao-sym-list) (reqs xao-req-list) (parglen i64) (empty-env xao-sym-int-map) (eg vec) (shadow xao-shadow-set)) -> (list vec)
   (let ((tag (car pat)))
     (cond
       ((eq tag 'papp)
        (let* ((op (nth 1 pat))
-              (nids (get (xao-eg-opnids eg) op)))
+              (nids (get-or (xao-eg-opnids eg) op nil)))
          (if (or (null nids) (xao-pat-uses-shadow-p pat shadow) (xao-pat-uses-shadow-p repl shadow))
            nil
            (let ((pargs (nth 2 pat)))
              (xao-ematch-root-nids nids pargs parglen
                                    pat repl rname dir is-bidi pure-vars reqs empty-env eg nil)))))
       ((eq tag 'plit)
-       (let ((hit (get (xao-eg-hcons eg) (cons 'leaf (cdr pat)))))
-         (if (or (null hit) (xao-pat-uses-shadow-p pat shadow) (xao-pat-uses-shadow-p repl shadow))
+       (let ((hit (get-or (xao-eg-hcons eg) (cons 'leaf (cdr pat)) -1)))
+         (if (or (fx< hit 0) (xao-pat-uses-shadow-p pat shadow) (xao-pat-uses-shadow-p repl shadow))
            nil
            (let ((cid (xao-find hit (xao-eg-uf eg))))
              (xao-queue-envs (list empty-env) cid pat repl rname dir is-bidi pure-vars reqs eg nil)))))
       (t nil))))
 
 ;; Detect symmetric binary commutativity laws (op x y) <-> (op y x) to avoid redundant backward matching.
-(def xao-comm-swap-p (lhs rhs)
+(def xao-comm-swap-p (lhs rhs) -> bool
   (if (not (and (eq (car lhs) 'papp) (eq (car rhs) 'papp)
                 (eq (nth 1 lhs) (nth 1 rhs))))
     nil
@@ -3455,25 +3551,25 @@
 
 ;; Pre-indexed law bundle (vec 'law-idx op-rules lit-rules rel-ops law-map empty-map):
 ;; eliminates O(|laws|) scans per saturation iteration while preserving exact rule order.
-(def xao-rule-tier (is-bidi lsz rsz)
+(def xao-rule-tier ((is-bidi bool) (lsz i64) (rsz i64)) -> i64
   (cond
     ((not is-bidi) 1)
     ((fx<= rsz lsz) 2)
     (t 3)))
 
 ;; Pack one directed rewrite rule with its priority tier, precomputed pattern arity, purity constraints, and preconditions into a rule vector.
-(def xao-make-dir-rule (ridx tier pat repl rname dir is-bidi pure-vars reqs)
+(def xao-make-dir-rule ((ridx i64) (tier i64) pat repl (rname sym) (dir sym) (is-bidi bool) (pure-vars xao-sym-list) (reqs xao-req-list)) -> vec
   (let ((parglen (if (eq (car pat) 'papp) (xao-proper-list-len (nth 2 pat)) 0)))
     (vec ridx tier pat repl rname dir is-bidi pure-vars reqs parglen)))
 
 ;; Insert a directed rule into the operator-keyed map (for `'papp` patterns) or literal-rule list (for `'plit` patterns) and mark its head op relevant.
-(def xao-index-add-dr (dr op-rules lit-rules rel-ops)
+(def xao-index-add-dr ((dr vec) (op-rules xao-op-rules-map) (lit-rules (list vec)) (rel-ops xao-sym-set)) -> (values xao-op-rules-map (list vec) xao-sym-set)
   (let* ((pat (at dr 2))
          (tag (car pat)))
     (cond
       ((eq tag 'papp)
        (let* ((op (nth 1 pat))
-              (old (get op-rules op)))
+              (old (get-or op-rules op nil)))
          (values (put op-rules op (cons dr old)) lit-rules (put rel-ops op t))))
       ((eq tag 'plit)
        (values op-rules (cons dr lit-rules) rel-ops))
@@ -3481,18 +3577,18 @@
        (values op-rules lit-rules rel-ops)))))
 
 ;; Reverse every bucket list in `src` into `dst` so indexed rules stay in original declaration order.
-(def xao-reverse-map-lists (ks src (dst !map)) -> !map
+(def (xao-reverse-map-lists k v) ((ks (list k)) (src (map k (list v))) (dst (!map k (list v)))) -> (!map k (list v))
   (if (null ks)
     dst
-    (let ((k (car ks)))
-      (xao-reverse-map-lists (cdr ks) src (put dst k (reverse (get src k)))))))
+    (let ((key (car ks)))
+      (xao-reverse-map-lists (cdr ks) src (put dst key (reverse (get-or src key nil)))))))
 
 ;; Seed the relevant-operator map with constant-foldable arithmetic ops (`+`, `-`, `*`, `fx+`, `fx-`, `fx*`) so pure arithmetic expressions always enter the e-graph.
-(def xao-add-cf-ops (m)
+(def xao-add-cf-ops ((m xao-sym-set)) -> xao-sym-set
   (put (put (put (put (put (put m '+ t) '- t) '* t) 'fx+ t) 'fx- t) 'fx* t))
 
 ;; Compile parsed laws into forward and (for non-swap bidirectional laws) backward directed rules indexed by head operator and law name.
-(def xao-build-law-index-loop (laws ridx op-rules lit-rules rel-ops (law-map !map))
+(def xao-build-law-index-loop ((laws (list vec)) (ridx i64) (op-rules xao-op-rules-map) (lit-rules (list vec)) (rel-ops xao-sym-set) (law-map xao-uniq-law-map)) -> vec
   (if (null laws)
     (let ((rev-op (xao-reverse-map-lists (map-keys op-rules) op-rules (map))))
       (vec 'law-idx rev-op (reverse lit-rules) (xao-add-cf-ops rel-ops) law-map (map)))
@@ -3503,7 +3599,7 @@
            (rhs (xao-law-rhs law))
            (lsz (xao-law-lhs-sz law))
            (rsz (xao-law-rhs-sz law))
-           ((lm1 !map) (put law-map rname law))
+           ((lm1 xao-uniq-law-map) (put law-map rname law))
            (dr-fwd (xao-make-dir-rule ridx (xao-rule-tier is-bidi lsz rsz)
                      lhs rhs rname 'fwd is-bidi (xao-law-fwd-pure law) (xao-law-fwd-reqs law))))
       (bind (or1 lr1 ro1) (xao-index-add-dr dr-fwd op-rules lit-rules rel-ops)
@@ -3515,17 +3611,17 @@
           (xao-build-law-index-loop (cdr laws) (fx+ ridx 2) or1 lr1 ro1 lm1))))))
 
 ;; Build the `'law-idx` dispatch structure indexing all active laws by head operator, literal patterns, relevant ops, and name.
-(def xao-build-law-index (laws)
+(def xao-build-law-index ((laws (list vec))) -> vec
   (xao-build-law-index-loop laws 0 (map) nil (map) (map)))
 
 ;; Return `laws` unchanged if already indexed as a `'law-idx` vector, otherwise build the index on demand.
-(def xao-ensure-law-index (laws)
+(def xao-ensure-law-index (laws) -> vec
   (if (and (vecp laws) (eq (at laws 0) 'law-idx))
     laws
     (xao-build-law-index laws)))
 
 ;; Merge two rule-index-sorted directed-rule lists while preserving deterministic declaration order across operators.
-(def xao-merge-two-dr (a b acc)
+(def xao-merge-two-dr ((a (list vec)) (b (list vec)) (acc (list vec))) -> (list vec)
   (cond
     ((null a) (xao-rev-append acc b))
     ((null b) (xao-rev-append acc a))
@@ -3535,19 +3631,19 @@
      (xao-merge-two-dr a (cdr b) (cons (car b) acc)))))
 
 ;; K-way fold that merges active per-operator directed-rule lists into one index-ordered stream.
-(def xao-merge-dr-lists (lists acc)
+(def xao-merge-dr-lists ((lists (list (list vec))) (acc (list vec))) -> (list vec)
   (if (null lists)
     acc
     (xao-merge-dr-lists (cdr lists) (xao-merge-two-dr acc (car lists) nil))))
 
 ;; Gather directed-rule buckets for unshadowed operators actually present in the current e-graph.
-(def xao-collect-active-dr-lists (ops op-rules shadow acc)
+(def xao-collect-active-dr-lists ((ops xao-sym-list) (op-rules xao-op-rules-map) (shadow xao-shadow-set) (acc (list (list vec)))) -> (list (list vec))
   (if (null ops)
     acc
     (let ((op (car ops)))
       (if (has shadow op)
         (xao-collect-active-dr-lists (cdr ops) op-rules shadow acc)
-        (let ((rs (get op-rules op)))
+        (let ((rs (get-or op-rules op nil)))
           (if (null rs)
             (xao-collect-active-dr-lists (cdr ops) op-rules shadow acc)
             (xao-collect-active-dr-lists (cdr ops) op-rules shadow (cons rs acc))))))))
@@ -3590,7 +3686,7 @@
     (if (fx>= sz 0) sz (xao-ast-size (xao-nd-expr nd)))))
 
 ;; Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-(def xao-scan-min-nid (nids bnid bsz rawtbl)
+(def xao-scan-min-nid ((nids xao-int-list) (bnid i64) (bsz i64) (rawtbl xao-raw-table)) -> i64
   (if (null nids)
     bnid
     (let* ((n (car nids))
@@ -3600,9 +3696,9 @@
         (xao-scan-min-nid (cdr nids) bnid bsz rawtbl)))))
 
 ;; Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
-(def xao-pick-min-nid (cid eg)
+(def xao-pick-min-nid ((cid i64) (eg vec)) -> i64
   (let* ((rcid (xao-find cid (xao-eg-uf eg)))
-         (nids (get (xao-eg-classes eg) rcid)))
+         (nids (get-or (xao-eg-classes eg) rcid nil)))
     (cond
       ((null nids) rcid)
       ((null (cdr nids)) (car nids))
@@ -3612,7 +3708,7 @@
          (xao-scan-min-nid (cdr nids) n0 (xao-nd-size-eval (get rawtbl n0)) rawtbl))))))
 
 ;; Map every matched pattern variable from its e-class ID to a minimal concrete node ID.
-(def xao-concretize-env-loop (keys env eg (acc !map)) -> !map
+(def xao-concretize-env-loop ((keys xao-sym-list) (env xao-sym-int-map) (eg vec) (acc xao-uniq-sym-int-map)) -> xao-uniq-sym-int-map
   (if (null keys)
     acc
     (let* ((v (car keys))
@@ -3621,12 +3717,12 @@
       (xao-concretize-env-loop (cdr keys) env eg (put acc v nid)))))
 
 ;; Verify cached purity of all concretized pattern variables required pure by a rewrite rule.
-(def xao-check-cenv-pure (pvars cenv rawtbl shadow impure-fns)
+(def xao-check-cenv-pure ((pvars xao-sym-list) (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) impure-fns) -> bool
   (if (null pvars)
     t
     (let* ((v (car pvars))
-           (nid (get cenv v)))
-      (if (null nid)
+           (nid (get-or cenv v -1)))
+      (if (fx< nid 0)
         nil
         (let* ((nd (get rawtbl nid))
                (p (xao-nd-pure nd)))
@@ -3638,14 +3734,14 @@
             (t nil)))))))
 
 ;; Verify type and totality guards on the concrete expressions chosen for a matched rewrite.
-(def xao-check-cenv-reqs (reqs cenv rawtbl shadow int-vars)
+(def xao-check-cenv-reqs ((reqs xao-req-list) (cenv xao-sym-int-map) (rawtbl xao-raw-table) (shadow xao-shadow-set) (int-vars xao-sym-any-map)) -> bool
   (if (null reqs)
     t
     (let* ((rq (car reqs))
            (v (car rq))
            (kind (cdr rq))
-           (nid (get cenv v)))
-      (if (null nid)
+           (nid (get-or cenv v -1)))
+      (if (fx< nid 0)
         nil
         (let ((nd (get rawtbl nid)))
           (cond
@@ -3655,14 +3751,14 @@
             (t nil)))))))
 
 ;; Recursively intern substituted argument patterns into the e-graph.
-(def xao-intern-subst-list (pats cenv eg impure-fns shadow acc)
+(def xao-intern-subst-list ((pats (list any)) (cenv xao-sym-int-map) (eg vec) impure-fns (shadow xao-shadow-set) (acc xao-int-list)) -> (values xao-int-list vec)
   (if (null pats)
     (values (reverse acc) eg)
     (bind (cid eg1) (xao-intern-subst (car pats) cenv eg impure-fns shadow)
       (xao-intern-subst-list (cdr pats) cenv eg1 impure-fns shadow (cons cid acc)))))
 
 ;; Instantiate and intern a compiled pattern under a concrete node-ID substitution.
-(def xao-intern-subst (pat cenv eg impure-fns shadow)
+(def xao-intern-subst (pat (cenv xao-sym-int-map) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (let ((tag (car pat)))
     (cond
       ((eq tag 'pvar) (values (get cenv (cdr pat)) eg))
@@ -3673,11 +3769,10 @@
       (t (values 0 eg)))))
 
 ;; Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
-(def xao-mark-reduced (nid eg)
+(def xao-mark-reduced ((nid i64) (eg vec)) -> vec
   (let* ((nd (get (xao-eg-raw eg) nid))
          (cn (xao-canon-enode (xao-nd-enode nd) (xao-eg-uf eg)))
-         (hit (get (xao-eg-hcons eg) cn))
-         (target (if (null hit) nid hit)))
+         (target (get-or (xao-eg-hcons eg) cn nid)))
     (vec (xao-eg-next eg) (xao-eg-uf eg) (xao-eg-raw eg) (xao-eg-hcons eg)
          (xao-eg-classes eg) (xao-eg-pedges eg)
          (put (xao-eg-reduced eg) target t) (xao-eg-opnids eg))))
@@ -3726,7 +3821,7 @@
 
 ;; Safe constant folding pass inside e-graph saturation
 ;; Find an exact integer literal leaf node inside an e-class for constant folding.
-(def xao-find-num-nid (nids rawtbl)
+(def xao-find-num-nid ((nids xao-int-list) (rawtbl xao-raw-table))
   (if (null nids)
     nil
     (let* ((nid (car nids))
@@ -3736,7 +3831,7 @@
         (xao-find-num-nid (cdr nids) rawtbl)))))
 
 ;; Constant-fold a binary arithmetic e-node when both child classes contain exact integer literals.
-(def xao-try-fold-nid (op nid node-cap eg impure-fns shadow)
+(def xao-try-fold-nid ((op sym) (nid i64) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values bool vec)
   (if (or (fx<= node-cap 0)
           (has shadow op)
           (fx>= (xao-eg-next eg) (fx* node-cap 4)))
@@ -3750,8 +3845,8 @@
                (rawtbl (xao-eg-raw eg))
                (c1 (xao-find (nth 0 args) uf))
                (c2 (xao-find (nth 1 args) uf))
-               (n1 (xao-find-num-nid (get cls c1) rawtbl))
-               (n2 (xao-find-num-nid (get cls c2) rawtbl)))
+               (n1 (xao-find-num-nid (get-or cls c1 nil) rawtbl))
+               (n2 (xao-find-num-nid (get-or cls c2 nil) rawtbl)))
           (if (or (null n1) (null n2))
             (values nil eg)
             (let* ((v1 (xao-nd-expr (get rawtbl n1)))
@@ -3761,11 +3856,11 @@
                 (values nil eg)
                 (let* ((res (cdr ev))
                        (rcid (xao-find nid uf))
-                       (hit (get (xao-eg-hcons eg) (cons 'leaf res))))
+                       (hit (get-or (xao-eg-hcons eg) (cons 'leaf res) -1)))
                   (cond
-                    ((and (not (null hit)) (fx= (xao-find hit uf) rcid))
+                    ((and (fx>= hit 0) (fx= (xao-find hit uf) rcid))
                      (values nil eg))
-                    ((and (null hit) (fx>= (len (xao-eg-hcons eg)) node-cap))
+                    ((and (fx< hit 0) (fx>= (len (xao-eg-hcons eg)) node-cap))
                      (values nil eg))
                     (t
                      (bind (nidl eg1) (xao-intern-raw (list 'app op (list n1 n2)) eg impure-fns shadow)
@@ -3779,29 +3874,29 @@
                                (values t (xao-union nidl nidr edge eg3))))))))))))))))))
 
 ;; Attempt constant folding across all e-nodes indexed under one arithmetic operator.
-(def xao-fold-op-nids (op nids node-cap eg impure-fns shadow chg)
+(def xao-fold-op-nids ((op sym) (nids xao-int-list) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set) (chg bool)) -> (values bool vec)
   (if (null nids)
     (values chg eg)
     (bind (schg eg1) (xao-try-fold-nid op (car nids) node-cap eg impure-fns shadow)
       (xao-fold-op-nids op (cdr nids) node-cap eg1 impure-fns shadow (or chg schg)))))
 
 ;; Run constant folding across all foldable unshadowed arithmetic operators.
-(def xao-const-fold-ops-loop (ops node-cap eg impure-fns shadow chg)
+(def xao-const-fold-ops-loop ((ops xao-sym-list) (node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set) (chg bool)) -> (values bool vec)
   (if (null ops)
     (values chg eg)
     (let* ((op (car ops))
-           (nids (if (has shadow op) nil (get (xao-eg-opnids eg) op))))
+           (nids (if (has shadow op) nil (get-or (xao-eg-opnids eg) op nil))))
       (if (null nids)
         (xao-const-fold-ops-loop (cdr ops) node-cap eg impure-fns shadow chg)
         (bind (schg eg1) (xao-fold-op-nids op nids node-cap eg impure-fns shadow nil)
           (xao-const-fold-ops-loop (cdr ops) node-cap eg1 impure-fns shadow (or chg schg)))))))
 
 ;; Execute one saturation constant-folding pass over +, -, *, fx+, fx-, and fx*.
-(def xao-const-fold-pass (node-cap eg impure-fns shadow)
+(def xao-const-fold-pass ((node-cap i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values bool vec)
   (xao-const-fold-ops-loop '(+ - * fx+ fx- fx*) node-cap eg impure-fns shadow nil))
 
 ;; Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-(def xao-root-const-opt-loop (nids rawtbl red)
+(def xao-root-const-opt-loop ((nids xao-int-list) (rawtbl xao-raw-table) (red xao-int-set)) -> bool
   (if (null nids)
     nil
     (let* ((nid (car nids))
@@ -3811,9 +3906,9 @@
         (xao-root-const-opt-loop (cdr nids) rawtbl red)))))
 
 ;; Short-circuit saturation early once the root e-class contains an irreducible leaf.
-(def xao-root-optimal-p (root-nid eg)
+(def xao-root-optimal-p ((root-nid i64) (eg vec)) -> bool
   (let* ((rcid (xao-find root-nid (xao-eg-uf eg)))
-         (nids (get (xao-eg-classes eg) rcid)))
+         (nids (get-or (xao-eg-classes eg) rcid nil)))
     (xao-root-const-opt-loop nids (xao-eg-raw eg) (xao-eg-reduced eg))))
 
 ;; Drive equality saturation (e-match, constant fold, apply, rebuild) until fixed point, leaf optimality, or cap.
@@ -3866,7 +3961,7 @@
     (else 30)))
 
 ;; Sum the current Bellman-Ford extraction costs of an e-node's child e-classes.
-(def xao-sum-child-costs (args costs uf acc)
+(def xao-sum-child-costs ((args xao-int-list) (costs xao-cost-map) (uf xao-int-map) (acc i64))
   (if (null args)
     acc
     (let* ((rc (xao-find (car args) uf))
@@ -3876,7 +3971,7 @@
         (xao-sum-child-costs (cdr args) costs uf (fx+ acc (car entry)))))))
 
 ;; Compute one e-node's total cost (operator cost + reduced tie-break penalty + child costs).
-(def xao-node-cost (nid costs uf rawtbl red)
+(def xao-node-cost ((nid i64) (costs xao-cost-map) (uf xao-int-map) (rawtbl xao-raw-table) (red xao-int-set))
   (let* ((enode (xao-nd-enode (get rawtbl nid)))
          (pen (if (has red nid) 1 0)))
     (if (eq (car enode) 'leaf)
@@ -3886,7 +3981,7 @@
         tot))))
 
 ;; Single tail-recursive Bellman-Ford relaxation loop that computes minimum-cost e-node choices per e-class with deterministic lowest-node-ID tie-breaking.
-(def xao-cost-relax-all (all-ckeys ckeys nids cid cur-nid cur-args cur-acc cls (costs !map) uf rawtbl red chg lim) -> !map
+(def xao-cost-relax-all ((all-ckeys xao-int-list) (ckeys xao-int-list) (nids xao-int-list) (cid i64) (cur-nid i64) (cur-args xao-int-list) (cur-acc i64) (cls xao-class-map) (costs xao-uniq-cost-map) (uf xao-int-map) (rawtbl xao-raw-table) (red xao-int-set) (chg bool) (lim i64)) -> xao-uniq-cost-map
   (cond
     ((not (null cur-args))
      (let* ((rc (xao-find (car cur-args) uf))
@@ -3913,14 +4008,14 @@
            (xao-cost-relax-all all-ckeys ckeys (cdr nids) cid nid (nth 2 enode) base cls costs uf rawtbl red chg lim)))))
     ((not (null ckeys))
      (let ((ncid (car ckeys)))
-       (xao-cost-relax-all all-ckeys (cdr ckeys) (get cls ncid) ncid 0 nil -1 cls costs uf rawtbl red chg lim)))
+       (xao-cost-relax-all all-ckeys (cdr ckeys) (get-or cls ncid nil) ncid 0 nil -1 cls costs uf rawtbl red chg lim)))
     ((or (null chg) (fx<= lim 1))
      costs)
     (t
      (xao-cost-relax-all all-ckeys all-ckeys nil 0 0 nil -1 cls costs uf rawtbl red nil (fx- lim 1)))))
 
 ;; Compute minimum extraction cost and optimal e-node for every e-class in a saturated e-graph.
-(def xao-compute-costs (eg)
+(def xao-compute-costs ((eg vec)) -> xao-cost-map
   (let* ((cls (xao-eg-classes eg))
          (ckeys (map-keys cls))
          (lim (fx+ (len cls) 2)))
@@ -3931,14 +4026,14 @@
 
 ;; Cycle-safe recursive extraction (interns best concrete node into eg for explanation)
 ;; Recursively extract optimal concrete child node IDs for an extracted operator application.
-(def xao-extract-args-loop (args costs eg vis impure-fns shadow acc)
+(def xao-extract-args-loop ((args xao-int-list) (costs xao-cost-map) (eg vec) (vis xao-int-set) impure-fns (shadow xao-shadow-set) (acc xao-int-list)) -> (values xao-int-list vec)
   (if (null args)
     (values (reverse acc) eg)
     (bind (bcid eg1) (xao-extract-best (car args) costs eg vis impure-fns shadow)
       (xao-extract-args-loop (cdr args) costs eg1 vis impure-fns shadow (cons bcid acc)))))
 
 ;; Extract a cycle-safe minimum-cost concrete node from an e-class and intern it for proof explanation.
-(def xao-extract-best (cid costs eg vis impure-fns shadow)
+(def xao-extract-best ((cid i64) (costs xao-cost-map) (eg vec) (vis xao-int-set) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (let* ((rcid (xao-find cid (xao-eg-uf eg)))
          (best (get costs rcid)))
     (if (or (null best) (has vis rcid))
@@ -3957,65 +4052,65 @@
 
 ;; Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
 ;; Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
-(def xao-flip-dir (dir)
+(def xao-flip-dir ((dir sym)) -> sym
   (if (eq dir 'fwd) 'bwd 'fwd))
 
 ;; Add a directed edge entry to the proof-graph adjacency map.
-(def xao-add-adj (u v fwd-p edge adj)
-  (let ((old (get adj u)))
+(def xao-add-adj ((u i64) (v i64) (fwd-p bool) (edge vec) (adj xao-adj-map)) -> xao-adj-map
+  (let ((old (get-or adj u nil)))
     (put adj u (cons (vec v fwd-p edge) old))))
 
 ;; Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-(def xao-add-adj-lin (u v fwd-p edge (adj !map)) -> !map
-  (let ((old (get adj u)))
+(def xao-add-adj-lin ((u i64) (v i64) (fwd-p bool) (edge vec) (adj xao-uniq-adj-map)) -> xao-uniq-adj-map
+  (let ((old (get-or adj u nil)))
     (put adj u (cons (vec v fwd-p edge) old))))
 
 ;; Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-(def xao-build-adj-loop (pf (adj !map)) -> !map
+(def xao-build-adj-loop ((pf (list vec)) (adj xao-uniq-adj-map)) -> xao-uniq-adj-map
   (if (null pf)
     adj
     (let* ((edge (car pf))
            (u (at edge 0))
            (v (at edge 1))
-           ((adj1 !map) (xao-add-adj-lin u v t edge adj))
-           ((adj2 !map) (xao-add-adj-lin v u nil edge adj1)))
+           ((adj1 xao-uniq-adj-map) (xao-add-adj-lin u v t edge adj))
+           ((adj2 xao-uniq-adj-map) (xao-add-adj-lin v u nil edge adj1)))
       (xao-build-adj-loop (cdr pf) adj2))))
 
 ;; Reconstruct the shortest proof-edge path from BFS parent pointers.
-(def xao-trace-bfs (node par acc)
+(def xao-trace-bfs ((node i64) (par xao-bfs-par-map) (acc (list (pair bool vec)))) -> (list (pair bool vec))
   (let ((hit (get par node)))
     (if (null hit)
       acc
       (xao-trace-bfs (car hit) par (cons (cdr hit) acc)))))
 
 ;; Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-(def xao-bfs-step (nbrs cur qfront qback dst adj (vis !map) (par !map))
+(def xao-bfs-step ((nbrs (list vec)) (cur i64) (qfront xao-int-list) (qback xao-int-list) (dst i64) (adj xao-adj-map) (vis xao-uniq-int-set) (par xao-uniq-bfs-par-map)) -> (list (pair bool vec))
   (cond
     ((not (null nbrs))
      (let* ((rec (car nbrs))
             (nb (at rec 0)))
        (if (has vis nb)
          (xao-bfs-step (cdr nbrs) cur qfront qback dst adj vis par)
-         (let* (((nvis !map) (put vis nb t))
+         (let* (((nvis xao-uniq-int-set) (put vis nb t))
                 (steprec (cons cur (cons (at rec 1) (at rec 2))))
-                ((npar !map) (put par nb steprec)))
+                ((npar xao-uniq-bfs-par-map) (put par nb steprec)))
            (if (fx= nb dst)
              (xao-trace-bfs dst npar nil)
              (xao-bfs-step (cdr nbrs) cur qfront (cons nb qback) dst adj nvis npar))))))
     ((not (null qfront))
      (let ((ncur (car qfront)))
-       (xao-bfs-step (get adj ncur) ncur (cdr qfront) qback dst adj vis par)))
+       (xao-bfs-step (get-or adj ncur nil) ncur (cdr qfront) qback dst adj vis par)))
     ((not (null qback))
      (let ((nf (reverse qback)))
-       (xao-bfs-step (get adj (car nf)) (car nf) (cdr nf) nil dst adj vis par)))
+       (xao-bfs-step (get-or adj (car nf) nil) (car nf) (cdr nf) nil dst adj vis par)))
     (t nil)))
 
 ;; Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-(def xao-bfs-path (src dst adj)
+(def xao-bfs-path ((src i64) (dst i64) (adj xao-adj-map)) -> (list (pair bool vec))
   (if (fx= src dst)
     nil
-    (let (((v0 !map) (put (map) src t)))
-      (xao-bfs-step (get adj src) src nil nil dst adj v0 (map)))))
+    (let (((v0 xao-uniq-int-set) (put (map) src t)))
+      (xao-bfs-step (get-or adj src nil) src nil nil dst adj v0 (map)))))
 
 ;; Resolve a list of e-node IDs to their concrete S-expressions for congruence step lifting.
 (def xao-exprs-of-nids (nids rawtbl acc)
@@ -4596,7 +4691,7 @@
       (values opt steps ok))))
 
 ;; Insert both a symbol and its lowercased form into a linear top-level shadow map.
-(def xao-put-sym-both ((acc !map) s) -> !map
+(def xao-put-sym-both ((acc xao-uniq-shadow-set) s) -> xao-uniq-shadow-set
   (if (not (symbolp s))
     acc
     (let* ((st (str s))
@@ -4604,7 +4699,7 @@
       (put (put acc s t) (sym low) t))))
 
 ;; Add auto-generated struct accessor (S-field) and updater (S-with-field) names to the top-level shadow map.
-(def xao-shadow-struct-fields (sn fields (acc !map)) -> !map
+(def xao-shadow-struct-fields ((sn str) (fields (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null fields)
     acc
     (let* ((fld (car fields))
@@ -4612,12 +4707,12 @@
       (if (not (symbolp fsym))
         (xao-shadow-struct-fields sn (cdr fields) acc)
         (let* ((fstr (str fsym))
-               ((m1 !map) (xao-put-sym-both acc (sym (cat sn "-" fstr))))
-               ((m2 !map) (xao-put-sym-both m1 (sym (cat sn "-with-" fstr)))))
+               ((m1 xao-uniq-shadow-set) (xao-put-sym-both acc (sym (cat sn "-" fstr))))
+               ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat sn "-with-" fstr)))))
           (xao-shadow-struct-fields sn (cdr fields) m2))))))
 
 ;; Add auto-generated ADT variant field accessor (V-field) names to the top-level shadow map.
-(def xao-shadow-data-var-fields (vn fields (acc !map)) -> !map
+(def xao-shadow-data-var-fields ((vn str) (fields (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null fields)
     acc
     (let* ((fld (car fields))
@@ -4628,28 +4723,28 @@
           (xao-put-sym-both acc (sym (cat vn "-" (str fsym)))))))))
 
 ;; Add ADT variant constructors, predicates (V-p), and field accessors to the top-level shadow map.
-(def xao-shadow-data-variants (vs (acc !map)) -> !map
+(def xao-shadow-data-variants ((vs (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null vs)
     acc
     (let ((v (car vs)))
       (cond
         ((symbolp v)
          (let* ((vstr (str v))
-                ((m1 !map) (xao-put-sym-both acc v))
-                ((m2 !map) (xao-put-sym-both m1 (sym (cat vstr "-p")))))
+                ((m1 xao-uniq-shadow-set) (xao-put-sym-both acc v))
+                ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat vstr "-p")))))
            (xao-shadow-data-variants (cdr vs) m2)))
         ((and (pairp v) (symbolp (car v)))
          (let* ((vstr (str (car v)))
-                ((m1 !map) (xao-put-sym-both acc (car v)))
-                ((m2 !map) (xao-put-sym-both m1 (sym (cat vstr "-p"))))
-                ((m3 !map) (if (xao-proper-list-p (cdr v))
-                             (xao-shadow-data-var-fields vstr (cdr v) m2)
-                             m2)))
+                ((m1 xao-uniq-shadow-set) (xao-put-sym-both acc (car v)))
+                ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat vstr "-p"))))
+                ((m3 xao-uniq-shadow-set) (if (xao-proper-list-p (cdr v))
+                                            (xao-shadow-data-var-fields vstr (cdr v) m2)
+                                            m2)))
            (xao-shadow-data-variants (cdr vs) m3)))
         (t (xao-shadow-data-variants (cdr vs) acc))))))
 
 ;; Recognize built-in field type annotations to disambiguate single-field vs parenthesized struct definitions.
-(def xao-known-field-type-p (x)
+(def xao-known-field-type-p (x) -> bool
   (or (xao-int-type-p x)
       (xao-list-type-p x)
       (xao-sym-bang-p x)
@@ -4666,7 +4761,7 @@
       (and (pairp x) (xao-proper-list-p x) (symbolp (car x)) (not (null (car x))))))
 
 ;; Collect generic struct type parameter names into a lowercase set for field-list disambiguation.
-(def xao-tparams-set (tps (acc !map)) -> !map
+(def xao-tparams-set ((tps (list any)) (acc xao-uniq-str-set)) -> xao-uniq-str-set
   (cond
     ((null tps) acc)
     ((symbolp (car tps))
@@ -4674,7 +4769,7 @@
     (t (xao-tparams-set (cdr tps) acc))))
 
 ;; Extract the field specification list from either flat or parenthesized struct/defstruct syntax.
-(def xao-extract-struct-fields-with (r2 tpset)
+(def xao-extract-struct-fields-with (r2 (tpset xao-str-set))
   (cond
     ((null r2) nil)
     ((and (null (cdr r2)) (pairp (car r2)))
@@ -4694,7 +4789,7 @@
   (xao-extract-struct-fields-with r2 (map)))
 
 ;; Collect all top-level definitions (defuns, defvars, structs, ADTs, and module-qualified names) that shadow builtins.
-(def xao-collect-top-shadow (forms (acc !map)) -> !map
+(def xao-collect-top-shadow ((forms (list any)) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null forms)
     acc
     (let ((f (car forms)))
@@ -4713,45 +4808,45 @@
                  (let* ((sn (str sn-sym))
                         (tpset (xao-tparams-set (xao-type-hdr-tparams (cadr f)) (map)))
                         (fields (xao-extract-struct-fields-with (cddr f) tpset))
-                        ((m1 !map) (xao-put-sym-both acc sn-sym))
-                        ((m2 !map) (xao-put-sym-both m1 (sym (cat "make-" sn))))
-                        ((m3 !map) (xao-put-sym-both m2 (sym (cat sn "-p"))))
-                        ((m4 !map) (xao-shadow-struct-fields sn fields m3)))
+                        ((m1 xao-uniq-shadow-set) (xao-put-sym-both acc sn-sym))
+                        ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat "make-" sn))))
+                        ((m3 xao-uniq-shadow-set) (xao-put-sym-both m2 (sym (cat sn "-p"))))
+                        ((m4 xao-uniq-shadow-set) (xao-shadow-struct-fields sn fields m3)))
                    (xao-collect-top-shadow (cdr forms) m4)))))
             ((eq hd 'data)
              (let ((tn-sym (xao-type-hdr-name (cadr f))))
                (if (null tn-sym)
                  (xao-collect-top-shadow (cdr forms) acc)
                  (let* ((tn (str tn-sym))
-                        ((m1 !map) (xao-put-sym-both acc tn-sym))
-                        ((m2 !map) (xao-put-sym-both m1 (sym (cat tn "-p"))))
-                        ((m3 !map) (if (xao-proper-list-p (cddr f))
-                                     (xao-shadow-data-variants (cddr f) m2)
-                                     m2)))
+                        ((m1 xao-uniq-shadow-set) (xao-put-sym-both acc tn-sym))
+                        ((m2 xao-uniq-shadow-set) (xao-put-sym-both m1 (sym (cat tn "-p"))))
+                        ((m3 xao-uniq-shadow-set) (if (xao-proper-list-p (cddr f))
+                                                    (xao-shadow-data-variants (cddr f) m2)
+                                                    m2)))
                    (xao-collect-top-shadow (cdr forms) m3)))))
             ((and (eq hd 'module) (symbolp (cadr f)))
              (let* ((mpfx (string-downcase (str (cadr f))))
                     (sub (xao-collect-top-shadow (cddr f) (map)))
-                    ((acc1 !map) (xao-shadow-prefix-all (map-keys sub) mpfx acc)))
+                    ((acc1 xao-uniq-shadow-set) (xao-shadow-prefix-all (map-keys sub) mpfx acc)))
                (xao-collect-top-shadow (cdr forms) acc1)))
             (t (xao-collect-top-shadow (cdr forms) acc))))))))
 
 ;; Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-(def xao-shadow-prefix-all (ks mpfx (acc !map)) -> !map
+(def xao-shadow-prefix-all ((ks (list any)) (mpfx str) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null ks)
     acc
     (let* ((s (car ks))
            (q (sym (cat mpfx "/" (string-downcase (str s))))))
       (xao-shadow-prefix-all (cdr ks) mpfx (put acc q t)))))
 
-;; Copy all entries from one shadow map into another.
-(def xao-shadow-merge-loop (ks src dst)
+;; Copy all entries from one map into another over an explicit key list.
+(def (xao-shadow-merge-loop k v) ((ks (list k)) (src (map k v)) (dst (map k v))) -> (map k v)
   (if (null ks)
     dst
     (xao-shadow-merge-loop (cdr ks) src (put dst (car ks) (get src (car ks))))))
 
-;; Merge two lexical/module shadow maps without mutating either input.
-(def xao-shadow-merge (a b)
+;; Merge two maps without mutating either input (entries in `b` override `a`).
+(def (xao-shadow-merge k v) ((a (map k v)) (b (map k v))) -> (map k v)
   (xao-shadow-merge-loop (map-keys b) b a))
 
 ;; Check whether a rewritten defun can emit a complete Lean 4 soundness theorem
@@ -4773,7 +4868,7 @@
                (xao-cert-pcert-ok-p e-orig e-opt pc vmap psh bmap)))))))
 
 ;; Gather explicitly exported symbol names from (export ...) forms inside a module body.
-(def xao-collect-mod-body-exps (body exps has-exp)
+(def xao-collect-mod-body-exps ((body (list any)) (exps xao-shadow-set) (has-exp bool)) -> (pair bool xao-shadow-set)
   (if (null body)
     (cons has-exp exps)
     (let ((f (car body)))
@@ -4782,7 +4877,7 @@
         (xao-collect-mod-body-exps (cdr body) exps has-exp)))))
 
 ;; Shared-map variant inserting both a symbol and its lowercased spelling into a shadow/export map.
-(def xao-put-sym-both-shared (acc s)
+(def xao-put-sym-both-shared ((acc xao-shadow-set) s) -> xao-shadow-set
   (if (not (symbolp s))
     acc
     (let* ((st (str s))
@@ -4790,14 +4885,15 @@
       (put (put acc s t) (sym low) t))))
 
 ;; Insert a list of symbol names (both exact and lowercased) into a shared shadow/export map.
-(def xao-append-syms-to-map (xs acc)
+(def xao-append-syms-to-map ((xs (list any)) (acc xao-shadow-set)) -> xao-shadow-set
   (cond
     ((null xs) acc)
     ((symbolp (car xs))
      (xao-append-syms-to-map (cdr xs) (xao-put-sym-both-shared acc (car xs))))
     (t (xao-append-syms-to-map (cdr xs) acc))))
 
-(def xao-collect-mod-exports-with-imps (forms acc)
+;; Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+(def xao-collect-mod-exports-with-imps ((forms (list any)) (acc xao-mod-exports)) -> xao-mod-exports
   (if (null forms)
     acc
     (let ((f (car forms)))
@@ -4810,7 +4906,8 @@
           (xao-collect-mod-exports-with-imps (cdr forms) (put acc mname emap)))
         (xao-collect-mod-exports-with-imps (cdr forms) acc)))))
 
-(def xao-has-top-module-p (forms mname)
+;; Return true if `forms` contains a top-level `(module <mname> ...)` matching `mname` case-insensitively.
+(def xao-has-top-module-p ((forms (list any)) (mname str)) -> bool
   (cond
     ((null forms) nil)
     ((and (pairp (car forms)) (eq (car (car forms)) 'module)
@@ -4819,7 +4916,8 @@
      t)
     (t (xao-has-top-module-p (cdr forms) mname))))
 
-(def xao-collect-ext-mod-exports (ext-forms mname mod-exps)
+;; Merge exported symbol tables from an externally imported module file (wrapped or bare) into `mod-exps`.
+(def xao-collect-ext-mod-exports ((ext-forms (list any)) (mname str) (mod-exps xao-mod-exports)) -> xao-mod-exports
   (let ((me1 (xao-collect-mod-exports-with-imps ext-forms mod-exps)))
     (if (xao-has-top-module-p ext-forms mname)
       me1
@@ -4830,7 +4928,7 @@
         (put me1 mname emap)))))
 
 ;; Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
-(def xao-collect-mod-exports (forms acc)
+(def xao-collect-mod-exports ((forms (list any)) (acc xao-mod-exports)) -> xao-mod-exports
   (if (null forms)
     acc
     (let ((f (car forms)))
@@ -4842,7 +4940,7 @@
         (xao-collect-mod-exports (cdr forms) acc)))))
 
 ;; Parse :as and :only options from an (import ...) form to determine which unqualified names enter scope.
-(def xao-parse-import-opts (opts has-as only-list)
+(def xao-parse-import-opts ((opts (list any)) (has-as bool) (only-list (list any))) -> (pair bool (list any))
   (if (null opts)
     (cons has-as only-list)
     (let ((k (car opts)))
@@ -4857,7 +4955,7 @@
         (xao-parse-import-opts (cdr opts) has-as only-list)))))
 
 ;; Extend the lexical shadow map with any unqualified names brought into scope by an (import ...) form.
-(def xao-apply-import-shadow (imp-form mod-exps shadow)
+(def xao-apply-import-shadow (imp-form (mod-exps xao-mod-exports) (shadow xao-shadow-set)) -> xao-shadow-set
   (if (not (and (pairp imp-form) (eq (car imp-form) 'import) (pairp (cdr imp-form)) (symbolp (cadr imp-form))))
     shadow
     (let* ((mname (string-downcase (str (cadr imp-form))))
@@ -4872,7 +4970,7 @@
            (if (null emap) shadow (xao-shadow-merge shadow emap))))))))
 
 ;; Apply all (import ...) forms inside a module body to build its effective shadow map.
-(def xao-apply-imports-in-body (body mod-exps shadow)
+(def xao-apply-imports-in-body ((body (list any)) (mod-exps xao-mod-exports) (shadow xao-shadow-set)) -> xao-shadow-set
   (if (null body)
     shadow
     (let ((f (car body)))
@@ -4882,28 +4980,28 @@
 
 ;; True when some used step names a law that is not a built-in (user-supplied, unchecked).
 ;; Verified counts carry custom-law defuns as 1000000 each; decoded in xao-optimize-program-cert-ex.
-(def xao-any-custom-name-p (names bmap)
+(def xao-any-custom-name-p ((names xao-str-list) (bmap xao-sym-set)) -> bool
   (cond
     ((null names) nil)
     ((not (has bmap (sym (car names)))) t)
     (t (xao-any-custom-name-p (cdr names) bmap))))
 
 ;; Return true if any proof certificate in a function's body used a non-built-in custom law.
-(def xao-certs-use-custom-p (certs bmap)
+(def xao-certs-use-custom-p ((certs (list any)) (bmap xao-sym-set)) -> bool
   (bind (lnames _snames) (xao-pcert-list-collect-rules certs nil nil)
     (xao-any-custom-name-p lnames bmap)))
 
 ;; Filter a shadow map to ONLY symbols that Lean cert validation/proof emission can ever consult
 ;; (the 34 ops in xao-cert-op-info plus list/let/let*/t/__xa_nil_sym and any builtin/law ops).
 ;; Avoids copying O(N_defuns) top-shadow entries inside every cert record across pmap-vec workers!
-(def xao-cert-shadow-keys ()
+(def xao-cert-shadow-keys () -> (list any)
   '(+ - * fx+ fx- fx* fxand fxor fxxor fxshl fxshr fx< fx> fx<= fx>= fx=
     < > <= >= = equal not null pairp numberp car cdr reverse cons append and or if
     list let let* t __xa_nil_sym / mod eq stringp symbolp vecp mapp f64p f32-vecp f64-vecp
     i32-vecp u8-vecp len length string-length vec-len map-len char-code vec quote lambda progn))
 
 ;; Retain only keys from `ks` that appear in shadow map `sh` when building a minimal certificate shadow map.
-(def xao-narrow-cert-shadow-loop (ks sh (acc !map)) -> !map
+(def xao-narrow-cert-shadow-loop ((ks (list any)) (sh xao-shadow-set) (acc xao-uniq-shadow-set)) -> xao-uniq-shadow-set
   (if (null ks)
     acc
     (let ((k (car ks)))
@@ -4912,7 +5010,7 @@
         (xao-narrow-cert-shadow-loop (cdr ks) sh acc)))))
 
 ;; Project a scope's shadow map onto the fixed set of certificate-relevant operator names so Lean proof certificates stay compact.
-(def xao-narrow-cert-shadow (sh)
+(def xao-narrow-cert-shadow (sh) -> xao-shadow-set
   (if (or (null sh) (fx= (len sh) 0))
     (map)
     (xao-narrow-cert-shadow-loop (xao-cert-shadow-keys) sh (map))))
@@ -5037,28 +5135,28 @@
 
 ;; AST-weighted 4-chunk deterministic splitter for balanced 4-core pmap-vec dispatch
 ;; Estimate optimization work weight for a top-level form using its AST size (defuns and modules weighted, others 1).
-(def xao-form-opt-weight (f)
+(def xao-form-opt-weight (f) -> i64
   (if (and (pairp f)
            (or (xao-defun-head-p (car f)) (eq (car f) 'module)))
     (fx+ (xao-ast-size f) 1)
     1))
 
-;; Annotate each shadow-tagged top-level form with its AST optimization weight and compute total weight.
-(def xao-weigh-forms-loop (pforms tot acc)
-  (if (null pforms)
+;; Annotate each item with its integer optimization weight using a checked weight function and sum the total weight.
+(def (xao-weigh-items-loop a) ((items (list a)) (weight-fn (fn (a) i64)) (tot i64) (acc (list (pair i64 a)))) -> (values i64 (list (pair i64 a)))
+  (if (null items)
     (values tot (reverse acc))
-    (let* ((pf (car pforms))
-           (w (xao-form-opt-weight (cdr pf))))
-      (xao-weigh-forms-loop (cdr pforms) (fx+ tot w) (cons (cons w pf) acc)))))
+    (let* ((it (car items))
+           (w (funcall weight-fn it)))
+      (xao-weigh-items-loop (cdr items) weight-fn (fx+ tot w) (cons (cons w it) acc)))))
 
-;; Strip weight prefixes from the final chunk of weighted top-level forms.
-(def xao-unwrap-wforms-loop (wforms acc)
+;; Strip weight prefixes from a list of weighted items.
+(def (xao-unwrap-wforms-loop a b) ((wforms (list (pair a b))) (acc (list b))) -> (list b)
   (if (null wforms)
     (reverse acc)
     (xao-unwrap-wforms-loop (cdr wforms) (cons (cdr (car wforms)) acc))))
 
-;; Greedily slice a prefix of weighted forms closest to a target weight budget.
-(def xao-take-weight-chunk (wforms target cur-w acc)
+;; Greedily slice a prefix of weighted items closest to a target weight budget.
+(def (xao-take-weight-chunk a) ((wforms (list (pair i64 a))) (target i64) (cur-w i64) (acc (list a))) -> (values (list a) (list (pair i64 a)) i64)
   (if (null wforms)
     (values (reverse acc) nil cur-w)
     (let* ((item (car wforms))
@@ -5071,9 +5169,9 @@
         (values (reverse acc) wforms cur-w)
         (xao-take-weight-chunk (cdr wforms) target nw (cons f acc))))))
 
-;; Partition top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
-(def xao-split-4-chunks (pforms)
-  (bind (tot wforms0) (xao-weigh-forms-loop pforms 0 nil)
+;; Partition items into 4 weight-balanced deterministic chunks using a checked weight function.
+(def (xao-split-4-chunks-by a) ((items (list a)) (weight-fn (fn (a) i64))) -> (vec (list a))
+  (bind (tot wforms0) (xao-weigh-items-loop items weight-fn 0 nil)
     (let ((t0 (/ tot 4)))
       (bind (ch0 rem1 w0) (xao-take-weight-chunk wforms0 t0 0 nil)
         (let* ((remw1 (fx- tot w0))
@@ -5085,8 +5183,16 @@
                 (let ((ch3 (xao-unwrap-wforms-loop rem3 nil)))
                   (vec ch0 ch1 ch2 ch3))))))))))
 
+;; Partition shadow-tagged top-level forms into 4 AST-balanced deterministic chunks for 4-core pmap-vec optimization.
+(def xao-split-4-chunks ((pforms (list (pair xao-shadow-set any)))) -> (vec (list (pair xao-shadow-set any)))
+  (xao-split-4-chunks-by pforms (lambda (pf) (xao-form-opt-weight (cdr pf)))))
+
+;; Run a checked worker function across a vector of work chunks in parallel via pmap-vec.
+(def (xao-pmap-chunks a b) ((worker (fn (a) b)) (chunks (vec a))) -> (vec b)
+  (pmap-vec worker chunks))
+
 ;; Reassemble optimized forms, rewrite/verification counts, and Lean cert records from 4 parallel chunks in exact order.
-(def xao-merge-chunk-results (res)
+(def xao-merge-chunk-results ((res (vec vec))) -> (values (list any) vec (list vec))
   (let* ((r0 (at res 0))
          (r1 (at res 1))
          (r2 (at res 2))
@@ -5107,43 +5213,25 @@
     (values oforms (vec dcnt rcnt vcnt) crecs)))
 
 ;; Detect whether a program contains any top-level `import` form so parallel chunking knows whether per-form import shadowing must be precomputed.
-(def xao-has-top-import-p (forms)
+(def xao-has-top-import-p ((forms (list any))) -> bool
   (cond
     ((null forms) nil)
     ((and (pairp (car forms)) (eq (car (car forms)) 'import)) t)
     (t (xao-has-top-import-p (cdr forms)))))
 
 ;; Optimize one chunk of top-level forms sharing a uniform `top-shadow` map (used when no top-level `import` alters shadowing mid-file).
-(def xao-opt-forms-chunk-uniform (forms laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap)
+(def xao-opt-forms-chunk-uniform ((forms (list any)) laws (max-iters i64) (node-cap i64) impure-fns (top-shadow xao-shadow-set) (mod-exps xao-mod-exports) (require-lean-cert bool) (bmap xao-sym-set)) -> vec
   (bind (oforms cnts crecs)
     (xao-opt-program-seq-loop-m forms laws max-iters node-cap impure-fns top-shadow mod-exps
                                 require-lean-cert bmap nil nil nil 0 0 0)
     (vec oforms cnts crecs)))
 
-;; Compute each top-level form's AST optimization weight and total weight to balance parallel work chunks.
-(def xao-weigh-plain-forms-loop (forms tot acc)
-  (if (null forms)
-    (values tot (reverse acc))
-    (let* ((f (car forms))
-           (w (xao-form-opt-weight f)))
-      (xao-weigh-plain-forms-loop (cdr forms) (fx+ tot w) (cons (cons w f) acc)))))
-
 ;; Partition plain top-level forms into 4 weight-balanced chunks for parallel optimization via `pmap-vec`.
-(def xao-split-4-chunks-plain (forms)
-  (bind (tot wforms0) (xao-weigh-plain-forms-loop forms 0 nil)
-    (let ((t0 (/ tot 4)))
-      (bind (ch0 rem1 w0) (xao-take-weight-chunk wforms0 t0 0 nil)
-        (let* ((remw1 (fx- tot w0))
-               (t1 (/ remw1 3)))
-          (bind (ch1 rem2 w1) (xao-take-weight-chunk rem1 t1 0 nil)
-            (let* ((remw2 (fx- remw1 w1))
-                   (t2 (/ remw2 2)))
-              (bind (ch2 rem3 _w2) (xao-take-weight-chunk rem2 t2 0 nil)
-                (let ((ch3 (xao-unwrap-wforms-loop rem3 nil)))
-                  (vec ch0 ch1 ch2 ch3))))))))))
+(def xao-split-4-chunks-plain ((forms (list any))) -> (vec (list any))
+  (xao-split-4-chunks-by forms xao-form-opt-weight))
 
 ;; Whole-program optimizer returning (values opt-forms (vec dcnt rcnt vcnt) cert-recs)
-(def xao-opt-program-loop-ex (forms laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap allow-par)
+(def xao-opt-program-loop-ex ((forms (list any)) laws (max-iters i64) (node-cap i64) impure-fns (top-shadow xao-shadow-set) (mod-exps xao-mod-exports) (require-lean-cert bool) (bmap xao-sym-set) (allow-par bool))
   (cond
     ((or (null allow-par) (fx< (xao-proper-list-len forms) 8))
      (xao-opt-program-seq-loop-m forms laws max-iters node-cap impure-fns top-shadow mod-exps
@@ -5152,25 +5240,25 @@
      (->> nil
        (xao-pair-forms-with-shadow forms top-shadow mod-exps)
        xao-split-4-chunks
-       (pmap-vec
+       (xao-pmap-chunks
          (lambda (ch)
            (xao-opt-program-chunk ch laws max-iters node-cap impure-fns mod-exps require-lean-cert bmap)))
        xao-merge-chunk-results))
     (t
      (->> forms
        xao-split-4-chunks-plain
-       (pmap-vec
+       (xao-pmap-chunks
          (lambda (ch)
            (xao-opt-forms-chunk-uniform ch laws max-iters node-cap impure-fns top-shadow mod-exps require-lean-cert bmap)))
        xao-merge-chunk-results))))
 
 ;; Top-level program optimization loop with module-export resolution and parallel dispatch enabled.
-(def xao-opt-program-loop (forms laws max-iters node-cap impure-fns top-shadow require-lean-cert bmap)
+(def xao-opt-program-loop ((forms (list any)) laws (max-iters i64) (node-cap i64) impure-fns (top-shadow xao-shadow-set) (require-lean-cert bool) (bmap xao-sym-set))
   (xao-opt-program-loop-ex forms laws max-iters node-cap impure-fns top-shadow
                            (xao-collect-mod-exports forms (map)) require-lean-cert bmap t))
 
 ;; Optimize a whole program under an initial `top-shadow` map and return rewritten forms, node/rewrite statistics, and Lean certificate records.
-(def xao-optimize-program-cert-with-shadow-ex (forms laws max-iters node-cap require-lean-cert top-shadow mod-exps)
+(def xao-optimize-program-cert-with-shadow-ex ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (top-shadow xao-shadow-set) (mod-exps xao-mod-exports))
   (let* ((orig-nodes (xao-prog-ast-size forms))
          (impure-fns (xao-find-impure-defuns forms))
          (law-idx (xao-ensure-law-index laws))
@@ -5184,7 +5272,8 @@
                      (/ (at cnts 2) 1000000))
                 crecs)))))
 
-(def xao-optimize-program-cert-with-shadow (forms laws max-iters node-cap require-lean-cert top-shadow)
+;; Optimize a whole program under a given `top-shadow` map while computing in-file module exports on demand.
+(def xao-optimize-program-cert-with-shadow ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (top-shadow xao-shadow-set))
   (xao-optimize-program-cert-with-shadow-ex forms laws max-iters node-cap require-lean-cert top-shadow
                                             (xao-collect-mod-exports forms (map))))
 
@@ -5239,14 +5328,14 @@
       (xao-match-at-loop s 0 pfx 0 plen))))
 
 ;; Accumulate strings interleaved with a separator into a byte buffer.
-(def xao-join-loop (items sep first acc)
+(def xao-join-loop ((items xao-str-list) (sep str) (first bool) (acc xao-str-list)) -> str
   (if (null items)
     (bytes-concat (reverse acc))
     (let ((acc1 (if first acc (cons sep acc))))
       (xao-join-loop (cdr items) sep nil (cons (car items) acc1)))))
 
 ;; Concatenate a list of strings with a separator.
-(def xao-join (items sep)
+(def xao-join ((items xao-str-list) (sep str)) -> str
   (if (null items)
     ""
     (xao-join-loop items sep t nil)))
@@ -5356,8 +5445,8 @@
   (cat "\"" (xao-lean-esc-loop s 0 (len s) 0 nil) "\""))
 
 ;; Prepend a string to a list only if not already present (preserving manifest uniqueness).
-(def xao-add-uniq-str (s xs)
-  (if (member s xs) xs (cons s xs)))
+(def xao-add-uniq-str ((s str) (xs xao-str-list)) -> xao-str-list
+  (xao-add-uniq-elem s xs))
 
 ;; Collect distinct law names and step rule names referenced in a rewrite step chain.
 (def xao-collect-steps-rules (steps laws-acc steps-acc)
@@ -5414,13 +5503,13 @@
         (xao-collect-crecs-rules (cdr crecs) l1 s1)))))
 
 ;; Insert built-in law names into a linear lookup map.
-(def xao-builtin-law-names-map-loop (laws (m !map)) -> !map
+(def xao-builtin-law-names-map-loop ((laws (list vec)) (m xao-uniq-sym-set)) -> xao-uniq-sym-set
   (if (null laws)
     m
     (xao-builtin-law-names-map-loop (cdr laws) (put m (xao-law-name (car laws)) t))))
 
 ;; Build the membership map of kernel-certified built-in law names.
-(def xao-builtin-law-names-map ()
+(def xao-builtin-law-names-map () -> xao-sym-set
   (xao-builtin-law-names-map-loop (xao-builtin-laws) (map)))
 
 ;; Map each Alien operator supported by AlienOptRules to its arity and Lean 4 evaluator function name.
@@ -5623,12 +5712,12 @@
     (t nil)))
 
 ;; Infer the strongest AlienOptRules result predicate (tfix/fix/tint/int/tlist/list/total) for let-binding proof hygiene.
-(def xao-cert-infer-pred (expr pmap shadow)
+(def xao-cert-infer-pred (expr (pmap xao-sym-any-map) (shadow xao-shadow-set))
   (cond
     ((null expr) (if (has shadow '__xa_nil_sym) nil 'tlist))
     ((eq expr t) (if (has shadow t) nil 'total))
     ((xao-int-lit-p expr) (if (xao-fixnum-fits expr) 'tfix 'tint))
-    ((symbolp expr) (get pmap expr))
+    ((symbolp expr) (get-or pmap expr nil))
     ((not (and (pairp expr) (xao-proper-list-p expr) (symbolp (car expr)))) nil)
     (t
      (let ((op (car expr))
@@ -5709,14 +5798,14 @@
     (else nil)))
 
 ;; Emit Lean 4 AlienOptRules evaluation terms for a list of call arguments.
-(def xao-emit-cert-args (args vmap ctr acc)
+(def xao-emit-cert-args ((args (list any)) (vmap xao-sym-str-map) (ctr i64) (acc xao-str-list)) -> (values xao-str-list i64)
   (if (null args)
     (values (reverse acc) ctr)
     (bind (s c1) (xao-emit-cert-expr (car args) vmap ctr)
       (xao-emit-cert-args (cdr args) vmap c1 (cons s acc)))))
 
 ;; Emit nested evalCons / (.ok .nil) Lean 4 terms for a (list ...) expression.
-(def xao-emit-cert-list-elems (elems vmap ctr)
+(def xao-emit-cert-list-elems ((elems (list any)) (vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
   (if (null elems)
     (values "(.ok .nil)" ctr)
     (bind (sh c1) (xao-emit-cert-expr (car elems) vmap ctr)
@@ -5724,7 +5813,7 @@
         (values (cat "(evalCons " sh " " st ")") c2)))))
 
 ;; Emit nested evalLet Lean 4 terms for sequential let* bindings with fresh _lv_ binders.
-(def xao-emit-cert-letstar (binds body vmap ctr)
+(def xao-emit-cert-letstar ((binds (list any)) body (vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
   (if (null binds)
     (xao-emit-cert-expr body vmap ctr)
     (let* ((b (car binds))
@@ -5735,7 +5824,7 @@
           (values (cat "(evalLet " rs " (fun " lid " => " bs "))") c2))))))
 
 ;; Emit nested evalLet Lean 4 terms for parallel let bindings evaluating all RHSes in the outer env.
-(def xao-emit-cert-let (binds body eval-vmap body-vmap ctr)
+(def xao-emit-cert-let ((binds (list any)) body (eval-vmap xao-sym-str-map) (body-vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
   (if (null binds)
     (xao-emit-cert-expr body body-vmap ctr)
     (let* ((b (car binds))
@@ -5746,7 +5835,7 @@
           (values (cat "(evalLet " rs " (fun " lid " => " bs "))") c2))))))
 
 ;; Translate a certificateable Alien expression into its AlienOptRules Lean 4 evaluation term.
-(def xao-emit-cert-expr (expr vmap ctr)
+(def xao-emit-cert-expr (expr (vmap xao-sym-str-map) (ctr i64)) -> (values str i64)
   (cond
     ((null expr) (values "(.ok .nil)" ctr))
     ((eq expr t) (values "(.ok .tVal)" ctr))
@@ -5773,7 +5862,7 @@
     (t (values "(.ok .nil)" ctr))))
 
 ;; Emit the Lean 4 tactic proving one root rewrite step (decide for const-fold, or apply law_*_sound).
-(def xao-emit-cert-root-step (srule sdir law-map)
+(def xao-emit-cert-root-step ((srule sym) (sdir sym) (law-map xao-law-map)) -> str
   (if (eq srule 'const-fold)
     "decide"
     (let* ((law (get law-map srule))
@@ -5784,8 +5873,8 @@
         (cat pfx thm)
         (cat pfx thm " <;> opt_guard")))))
 
-;; Return the 0-based index of the first differing argument between two call lists, or -1 if identical.
-(def xao-find-diff-idx-loop (xs ys idx)
+;; Return the 0-based index of the first differing element between two lists, or -1 if identical.
+(def (xao-find-diff-idx-loop a) ((xs (list a)) (ys (list a)) (idx i64)) -> i64
   (cond
     ((or (null xs) (null ys)) -1)
     ((equal (car xs) (car ys))
@@ -5858,7 +5947,7 @@
              (values (cat "exact Eq.trans (b := " mid-s ") (by " t1 ") (by " trest ")") c3))))))))
 
 ;; Replace the nth element of a list (used to step arguments one by one during app congruence proof emission).
-(def xao-replace-nth-loop (xs idx val cur acc)
+(def (xao-replace-nth-loop a) ((xs (list a)) (idx i64) (val a) (cur i64) (acc (list a))) -> (list a)
   (if (null xs)
     (reverse acc)
     (xao-replace-nth-loop (cdr xs) idx val (fx+ cur 1)
@@ -5973,7 +6062,7 @@
         (t (values "rfl" ctr))))))
 
 ;; Build Lean 4 theorem parameter binders, value mappings, and initial semantic predicates for a defun.
-(def xao-build-param-cert-envs (params allow-big seen-lids binders vmap pmap)
+(def xao-build-param-cert-envs ((params (list any)) (allow-big bool) (seen-lids xao-str-set) (binders xao-str-list) (vmap xao-sym-str-map) (pmap xao-sym-any-map)) -> (values bool xao-str-list xao-sym-str-map xao-sym-any-map)
   (if (null params)
     (values t (reverse binders) vmap pmap)
     (let* ((p (car params))
@@ -6001,14 +6090,14 @@
                 (cons bstr binders) (put vmap ps vexpr) (put pmap ps pk)))))))))
 
 ;; Disambiguate colliding Lean 4 theorem names by appending a numeric suffix.
-(def xao-pick-unique-thm-name-loop (base idx seen)
+(def xao-pick-unique-thm-name-loop ((base str) (idx i64) (seen xao-str-set)) -> str
   (let ((cand (if (fx= idx 0) base (cat base "_" (str idx)))))
     (if (has seen cand)
       (xao-pick-unique-thm-name-loop base (fx+ idx 1) seen)
       cand)))
 
 ;; Emit one Lean 4 equivalence theorem and `#print axioms` check inside a scratch arena so temporary string/proof allocations stay bounded.
-(def xao-emit-defun-cert-body (tname bstr e-orig e-opt pc vmap pmap psh piv law-map)
+(def xao-emit-defun-cert-body ((tname str) (bstr str) e-orig e-opt pc (vmap xao-sym-str-map) (pmap xao-sym-any-map) (psh xao-shadow-set) (piv xao-sym-any-map) (law-map xao-law-map)) -> str
   (with-arena
     (bind (s-orig _c1) (xao-emit-cert-expr e-orig vmap 0)
       (bind (s-opt _c2) (xao-emit-cert-expr e-opt vmap 0)
@@ -6020,7 +6109,7 @@
                "#print axioms " tname "\n\n"))))))
 
 ;; Emit one complete Lean 4 soundness theorem and #print axioms check for a rewritten defun.
-(def xao-emit-defun-cert (rec law-map bmap seen-thms)
+(def xao-emit-defun-cert ((rec vec) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set)) -> (values str xao-str-set)
   (let ((fname (at rec 0))
         (params (at rec 1))
         (allow-big (at rec 2))
@@ -6054,7 +6143,7 @@
                   (put seen-thms tname t))))))))))
 
 ;; Emit Lean 4 soundness theorems for all certified defun records in a program.
-(def xao-emit-defun-certs-loop (crecs law-map bmap seen-thms acc)
+(def xao-emit-defun-certs-loop ((crecs (list vec)) (law-map xao-law-map) (bmap xao-sym-set) (seen-thms xao-str-set) (acc xao-str-list)) -> str
   (if (null crecs)
     (bytes-concat (reverse acc))
     (bind (txt seen2) (xao-emit-defun-cert (car crecs) law-map bmap seen-thms)
@@ -6062,7 +6151,7 @@
         (if (fx= (len txt) 0) acc (cons txt acc))))))
 
 ;; Format a list of strings as a Lean 4 list literal for the usedLaws / usedSteps manifest.
-(def xao-lean-str-list (xs acc)
+(def xao-lean-str-list ((xs xao-str-list) (acc xao-str-list)) -> str
   (if (null xs)
     (cat "[" (xao-join (reverse acc) ", ") "]")
     (xao-lean-str-list (cdr xs) (cons (xao-lean-str (car xs)) acc))))
@@ -6120,7 +6209,7 @@
                        ", verified=" (if ok "t" "nil") ")")))))
 
 ;; Self-test custom --laws file loading, directional/bidi rewrites, and built-in name collision rejection.
-(def xao-st-test-custom-laws (base-laws tmp-dir) (!io !fs !try)
+(def xao-st-test-custom-laws (base-laws tmp-dir) (!io !fs)
   (let* ((lpath (xao-path-join tmp-dir "custom-laws.aln"))
          (lsrc (cat
                  "(law double-sq (x) (+ (sq x) (sq x)) (fxshl (sq x) 1))\n"
@@ -6176,7 +6265,7 @@
       (t nil))))
 
 ;; Compile and execute original vs optimized programs with alien-compiler to confirm exact runtime and BigInt eq parity.
-(def xao-st-e2e-parity (laws tmp-dir) (!io !fs !exec !try)
+(def xao-st-e2e-parity (laws tmp-dir) (!io !fs !exec)
   (let ((comp (xao-resolve-compiler)))
     (if (null comp)
       (xao-st-report "e2e-compile-parity" nil "alien-compiler binary not found")
@@ -6247,7 +6336,7 @@
                                            " parity=" (if (equal out1 out2) "EXACT" "MISMATCH"))))))))))))))))
 
 ;; Self-test assertion checking whole-program AST optimization equality and 100% proof verification.
-(def xao-st-check-prog (name src expected-forms laws) (!io !try)
+(def xao-st-check-prog (name src expected-forms laws) !io
   (let ((pres (xao-parse-lisp src)))
     (if (null (car pres))
       (xao-st-report name nil (cdr pres))
@@ -6258,7 +6347,7 @@
             (cat (format-program oforms) " (expected " (format-program expected-forms) ")")))))))
 
 ;; Self-test assertion checking whole-program optimization and print-back text formatting.
-(def xao-st-check-text (name src expected-text laws) (!io !try)
+(def xao-st-check-text (name src expected-text laws) !io
   (let ((pres (xao-parse-lisp src)))
     (if (null (car pres))
       (xao-st-report name nil (cdr pres))
@@ -6270,7 +6359,7 @@
 
 ;; f64 literals: every arithmetic law needs a proven fixnum/integer operand, so none may fire on a float operand;
 ;; 0.0 / -0.0 must stay distinct leaves; NaN-producing / sign-sensitive shapes must survive untouched.
-(def xao-st-test-float-literals (laws) (!io !try)
+(def xao-st-test-float-literals (laws) !io
   (let* ((f1 (xao-st-check-text "float-add-zero-kept" "(def f (u) (+ 1.5 0))" "(def f (u) (+ 1.5 0))\n" laws))
          (f2 (xao-st-check-text "float-add-zero-neg0-kept" "(def f (u) (+ -0.0 0))" "(def f (u) (+ -0.0 0))\n" laws))
          (f3 (xao-st-check-text "float-mul-zero-kept" "(def f (u) (* 1.5 0))" "(def f (u) (* 1.5 0))\n" laws))
@@ -6290,7 +6379,7 @@
     (and f1 f2 f3 f4 f5 f6 f7 f8)))
 
 ;; Comprehensive soundness regression suite covering typing, shadowing, trap-order, identity, and binder edge cases.
-(def xao-st-test-soundness (laws) (!io !try)
+(def xao-st-test-soundness (laws) !io
   (xao-all-pass
     (xao-st-kept "unsound-not-not-kept" '(not (not x)) laws)
     (xao-st-kept "unsound-and-x-t-kept" '(and x t) laws)
@@ -6407,7 +6496,7 @@
       '((def f (nil) (append nil (list 1)))) laws)))
 
 ;; t1: macro-call guard, custom-law honesty
-(def xao-st-test-macro-guard-and-laws (laws) (!io !fs-ro !try)
+(def xao-st-test-macro-guard-and-laws (laws) (!io !fs-ro)
   (let* ((src1 (cat "(defmacro nm (x) (if (pairp x) (len x) -1))"
                     "(defmacro qq (x) (quasiquote (quote (unquote x))))"
                     "(def f ((x int)) (list (nm (+ 1 2)) (qq (+ x 0)) (+ x 0)))"
@@ -6465,7 +6554,7 @@
            '((def f ((x int)) (list (quasiquote (a (unquote (+ x 0)) (+ 1 2))) x))) laws))))
 
 ;; Self-test verifying Lean 4 certificate emission, strict evalLet, hygiene, zero sorry/axiom, and uncertifiable cond revert.
-(def xao-st-test-emit-lean-proof (laws) (!io !try)
+(def xao-st-test-emit-lean-proof (laws) !io
   (let* ((src
            (cat
              "(def calc ((a i64) (b i64) (c i64)) -> i64\n"
@@ -6517,7 +6606,7 @@
                   "FAILED Lean 4 certificate generation checks")))))))))
 
 ;; Self-test covering packed typed vectors, with-arena, refinements, match :when, recv-match :after, and module/import shadows.
-(def xao-st-test-sprint234 (laws) (!io !try)
+(def xao-st-test-sprint234 (laws) !io
   (let* ((vec-ops-ok
            (and (xao-pure-op-p 'f32-vec-make) (xao-pure-op-p 'f32-vec-from-list)
                 (xao-pure-op-p 'f32-vecp) (xao-pure-op-p 'f32-vec-len)
@@ -6632,7 +6721,7 @@
     (and t1 t2 t3 t4 t5 t6 t6b t7)))
 
 ;; Verify 4-core pmap-vec optimization produces bit-identical ASTs, stats, and Lean 4 certs to sequential execution.
-(def xao-st-test-parallel-parity (laws) (!io !try)
+(def xao-st-test-parallel-parity (laws) !io
   (let* ((top-src
            (cat
              "(struct (Pair2 a) (fst a) (snd a))\n"
@@ -6716,7 +6805,7 @@
 
 ;; Encoding robustness: user data that looks like the internal float encoding must survive untouched, dotted tails and
 ;; vectors round-trip exactly, +-inf print back as readable literals, and unquoted dotted code is a clean error.
-(def xao-st-test-encoding (laws) (!io !try !fs !exec)
+(def xao-st-test-encoding (laws) (!io !fs !exec)
   (let* ((e1 (xao-st-check-text "enc-user-f64-form-quoted"
                "(def m (u) (print '(%f64 \"1.5\")) (print '(a (%f64 \"x\") b)) 0)"
                "(def m (u) (print '(%f64 \"1.5\")) (print '(a (%f64 \"x\") b)) 0)\n" laws))
@@ -6821,7 +6910,8 @@
       (print (cat (if (null e1) "[PASS] " "[FAIL] ") "reader-snippets" (if (null e1) "" (cat ": " e1))))
       (and ok r1 r2))))
 
-(def xao-st-test-r5-r4-soundness (laws tmp-dir) (!io !fs !try)
+;; Self-test R5/R4 soundness regressions: multi-value truncation, inline module macros, external import shadows, and ->> parity.
+(def xao-st-test-r5-r4-soundness (laws tmp-dir) (!io !fs)
   (let* (;; R5-5: append-nil-l, car-cons, cdr-cons must NOT break multi-value truncation
          (mv-src
            (cat
@@ -6936,7 +7026,7 @@
     (and r5-5 r5-6 r5-7 r4-5 r4-13)))
 
 ;; Self-test Wave 2C: (type ...) decls, (def (f a b) ...) headers, parameterized/unique containers, and 6 pure stdlib helpers.
-(def xao-st-test-w2c (laws tmp-dir) (!io !fs !try)
+(def xao-st-test-w2c (laws tmp-dir) (!io !fs)
   (let* (;; 1. Top-level and module-level (type ...) declarations passed through without triggering macro-guard strict mode
          (type-src
            (cat
@@ -7232,14 +7322,14 @@
 ;; --self-test-in is a hidden entry for the --self-test parent but is reachable by users, and the suite writes fixed file
 ;; names into <dir>. Refuse unless <dir> is a real directory (not a symlink, no trailing-slash trick), owned by the
 ;; invoking user, mode 0700 and empty; fail closed if the checking tools are unavailable. Contents are removed afterwards.
-(def xao-self-test-dir-ok-p (dir) (!io !fs !exec !try)
+(def xao-self-test-dir-ok-p ((dir str)) -> bool !exec
   (and (stringp dir) (fx> (len dir) 0)
        (fx= (car (sys-exec (list "/bin/sh" "-c"
          "d=$1; case $d in */) exit 1;; esac; [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ \"$(/usr/bin/stat -c '%u %a' -- \"$d\")\" = \"$(/usr/bin/id -u) 700\" ] && [ -z \"$(/bin/ls -A -- \"$d\")\" ]"
          "_" dir) "")) 0)))
 
 ;; Validate the scratch directory passed to --self-test-in, run the suite, and delete all scratch contents.
-(def xao-run-self-test-in-guarded (dir) (!io !fs !exec !try)
+(def xao-run-self-test-in-guarded ((dir str)) -> i64 (!io !fs !exec !try)
   (if (xao-self-test-dir-ok-p dir)
     (let* ((rc (xao-run-self-test-in dir))
            (cl (sys-exec (list "/usr/bin/find" dir "-mindepth" "1" "-delete") "")))
@@ -7247,7 +7337,7 @@
     (xao-err "--self-test-in requires a fresh empty directory owned by you with mode 0700 (and not a symlink); use --self-test")))
 
 ;; Spawn an isolated child --self-test-in process with a private mktemp -d directory and always clean up.
-(def xao-run-self-test () (!io !fs !exec !try)
+(def xao-run-self-test () -> i64 (!io !fs !exec)
   (let* ((ex (sys-exec (list "/bin/sh" "-c" "umask 077 && exec /usr/bin/mktemp -d \"$1\""
                "_" "/tmp/alien-opt-test.XXXXXXXX") ""))
          (out (nth 1 ex)))
@@ -7313,17 +7403,17 @@
   (xao-print-builtin-laws-loop (xao-builtin-laws) definitions))
 
 ;; Construct the default CLI options map (iters=4, node-cap=250).
-(def xao-default-opts ()
+(def xao-default-opts () -> xao-opts-map
   (put (put (map) "iters" 4) "node-cap" 250))
 
 ;; Consume a required string option value during CLI argument parsing.
-(def xao-take-str (flag rest opts key)
+(def xao-take-str ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (xao-parse-args-loop (cdr rest) (put opts key (car rest)))))
 
 ;; Consume and parse a required non-negative integer option value during CLI argument parsing.
-(def xao-take-uint (flag rest opts key)
+(def xao-take-uint ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
   (if (null rest)
     (cons nil (cat "missing integer value for " flag))
     (let ((val (xao-parse-uint (car rest))))
@@ -7332,7 +7422,7 @@
         (xao-parse-args-loop (cdr rest) (put opts key val))))))
 
 ;; Parse alien-opt CLI flags and option arguments into an options map.
-(def xao-parse-args-loop (args opts)
+(def xao-parse-args-loop ((args xao-str-list) (opts xao-opts-map)) -> (pair bool any)
   (if (null args)
     (cons t opts)
     (let ((a (car args))
@@ -7378,13 +7468,13 @@
 ;;; ============================================================================
 
 ;; Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
-(def xao-mg-add-macro (name mname alias m)
+(def xao-mg-add-macro ((name sym) mname alias (m xao-sym-set)) -> xao-sym-set
   (let* ((m1 (put m name t))
          (m2 (if (null mname) m1 (put m1 (sym (cat mname "/" (str name))) t))))
     (if (null alias) m2 (put m2 (sym (cat alias "/" (str name))) t))))
 
 ;; Collect all defmacro names defined directly or inside nested (module ...) forms.
-(def xao-mg-collect (forms mname alias m)
+(def xao-mg-collect ((forms (list any)) mname alias (m xao-sym-set)) -> xao-sym-set
   (if (null forms)
     m
     (let ((f (car forms)))
@@ -7399,7 +7489,8 @@
            (xao-mg-collect (cdr forms) mname alias (xao-mg-collect (cddr f) subm sub-al m))))
         (t (xao-mg-collect (cdr forms) mname alias m))))))
 
-(def xao-mg-collect-in-file-mod (forms target-mname alias m)
+;; Collect defmacro names from an in-file `(module <target-mname> ...)` definition under both module and `:as` alias prefixes.
+(def xao-mg-collect-in-file-mod ((forms (list any)) (target-mname str) alias (m xao-sym-set)) -> xao-sym-set
   (if (null forms)
     m
     (let ((f (car forms)))
@@ -7413,7 +7504,7 @@
         (xao-mg-collect-in-file-mod (cdr forms) target-mname alias m)))))
 
 ;; all (import ...) forms, recursing into (module ...) bodies
-(def xao-mg-imports (forms acc)
+(def xao-mg-imports ((forms (list any)) (acc (list any))) -> (list any)
   (if (null forms)
     acc
     (let ((f (car forms)))
@@ -7424,7 +7515,7 @@
         (t (xao-mg-imports (cdr forms) acc))))))
 
 ;; Check whether an imported module name is already defined inside the current source file.
-(def xao-mg-in-file-module-p (forms mname)
+(def xao-mg-in-file-module-p ((forms (list any)) (mname str)) -> bool
   (if (null forms)
     nil
     (let ((f (car forms)))
@@ -7445,28 +7536,28 @@
     (t (xao-mg-alias (cdr opts)))))
 
 ;; Reject path-traversal module names (slashes, '.', '..') before probing disk for imported .aln files.
-(def xao-mg-safe-name-p (s)
+(def xao-mg-safe-name-p ((s str)) -> bool
   (and (fx> (len s) 0)
        (not (xao-str-has-slash s))
        (not (equal s ".")) (not (equal s ".."))))
 
 ;; Return true if a string contains a '/' separator byte.
-(def xao-str-has-slash (s)
+(def xao-str-has-slash ((s str)) -> bool
   (xao-str-has-slash-loop s 0))
 ;; Byte-scan loop testing whether a string contains '/'.
-(def xao-str-has-slash-loop (s i)
+(def xao-str-has-slash-loop ((s str) (i i64)) -> bool
   (cond ((fx>= i (len s)) nil)
         ((fx= (at s i) 47) t)
         (t (xao-str-has-slash-loop s (fx+ i 1)))))
 
 ;; Return the first existing regular file path from a candidate module search list.
-(def xao-mg-first-readable (cands) !fs-ro
+(def xao-mg-first-readable ((cands xao-str-list)) !fs-ro
   (cond ((null cands) nil)
         ((xao-regular-file-p (car cands)) (car cands))
         (t (xao-mg-first-readable (cdr cands)))))
 
 ;; Returns (values macro-map unresolved-p mod-exps visited)
-(def xao-mg-import-loop (imps forms dir root-dir m unres mod-exps visited) (!fs-ro !try)
+(def xao-mg-import-loop ((imps (list any)) (forms (list any)) (dir str) (root-dir str) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (visited xao-str-set)) -> (values xao-sym-set bool xao-mod-exports xao-str-set) !fs-ro
   (if (null imps)
     (values m unres mod-exps visited)
     (let* ((imp (car imps))
@@ -7510,14 +7601,14 @@
 ;; stack walk: does any expression contain a macro call (or, in strict mode, a
 ;; call whose head is not provably a known operator)?
 ;; Return true if a call head is provably a built-in pure/special op or locally defined symbol (not an unknown macro).
-(def xao-mg-known-head-p (hd shadow)
+(def xao-mg-known-head-p ((hd sym) (shadow xao-shadow-set)) -> bool
   (or (xao-pure-op-p hd)
       (xao-special-opaque-head-p hd)
       (eq hd 'if) (eq hd 'and) (eq hd 'or)
       (has shadow hd)))
 
 ;; Stack-walk an expression to detect calls to known macros or, in strict mode, any unknown call head.
-(def xao-mg-walk (stk macros strict shadow)
+(def xao-mg-walk ((stk (list any)) (macros xao-sym-set) (strict bool) (shadow xao-shadow-set)) -> bool
   (if (null stk)
     nil
     (let ((e (car stk)))
@@ -7529,16 +7620,16 @@
         (t (xao-mg-walk (xao-mg-push-elems e (cdr stk)) macros strict shadow))))))
 
 ;; Push proper list elements onto the macro-guard traversal stack.
-(def xao-mg-push-elems (l stk)
+(def xao-mg-push-elems (l (stk (list any))) -> (list any)
   (if (pairp l)
     (xao-mg-push-elems (cdr l) (cons (car l) stk))
     stk))
 
 ;; Return the internal placeholder symbol (__xao-kept) substituted for macro-calling defun bodies.
-(def xao-mg-keep-sym () '__xao-kept)
+(def xao-mg-keep-sym () -> sym '__xao-kept)
 
 ;; replace guarded defuns' bodies by (__xao-kept N); returns (values forms origs-rev n)
-(def xao-mg-protect-loop (forms macros strict shadow acc origs n)
+(def xao-mg-protect-loop ((forms (list any)) (macros xao-sym-set) (strict bool) (shadow xao-shadow-set) (acc (list any)) (origs (list any)) (n i64)) -> (values (list any) (list any) i64)
   (if (null forms)
     (values (reverse acc) origs n)
     (let ((f (car forms)))
@@ -7567,7 +7658,7 @@
     nil))
 
 ;; Restore verbatim original defun forms in place of (__xao-kept N) placeholders after optimization.
-(def xao-mg-restore-loop (forms origv acc)
+(def xao-mg-restore-loop ((forms (list any)) (origv (list any)) (acc (list any))) -> (list any)
   (if (null forms)
     (reverse acc)
     (let* ((f (car forms))
@@ -7582,12 +7673,12 @@
 ;; Top-level forms that can only define/declare something by themselves.  ANY other top-level form is a
 ;; macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
 ;; then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
-(def xao-mg-decl-head-p (hd)
+(def xao-mg-decl-head-p ((hd sym)) -> bool
   (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data)
       (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)))
 
 ;; Test whether a form mentions a given symbol anywhere in its tree (used to spot macro-generating macros).
-(def xao-mg-mentions-p (stk sym)
+(def xao-mg-mentions-p ((stk (list any)) (sym sym)) -> bool
   (if (null stk)
     nil
     (let ((e (car stk)))
@@ -7597,7 +7688,7 @@
         (t (xao-mg-mentions-p (cdr stk) sym))))))
 
 ;; every symbol atom under e is a possible generated macro name
-(def xao-mg-add-atoms (stk m)
+(def xao-mg-add-atoms ((stk (list any)) (m xao-sym-set)) -> xao-sym-set
   (if (null stk)
     m
     (let ((e (car stk)))
@@ -7607,7 +7698,7 @@
         (t (xao-mg-add-atoms (cdr stk) m))))))
 
 ;; returns (cons strict-p macro-map)
-(def xao-mg-scan-toplevel (forms strict m)
+(def xao-mg-scan-toplevel ((forms (list any)) (strict bool) (m xao-sym-set)) -> (pair bool xao-sym-set)
   (if (null forms)
     (cons strict m)
     (let ((f (car forms)))
@@ -7623,7 +7714,7 @@
         (t (xao-mg-scan-toplevel (cdr forms) t (xao-mg-add-atoms (list f) m)))))))
 
 ;; protect + optimise + restore.  dir = directory used to find imported modules.
-(def xao-optimize-program-guarded (forms laws max-iters node-cap require-lean-cert dir) (!fs-ro !try)
+(def xao-optimize-program-guarded ((forms (list any)) laws (max-iters i64) (node-cap i64) (require-lean-cert bool) (dir str)) !fs-ro
   (let ((m0 (xao-mg-collect forms nil nil (map)))
         (me0 (xao-collect-mod-exports forms (map))))
     (bind (m1 unres mod-exps _vis) (xao-mg-import-loop (xao-mg-imports forms nil) forms dir dir m0 nil me0 (map))
@@ -7640,7 +7731,7 @@
                 (values (xao-mg-restore-loop oforms (reverse origs-rev) nil) sv crecs)))))))))
 
 ;; one stderr note per custom law (not a built-in) that the differential check cannot evaluate
-(def xao-law-notes-loop (laws bmap) (!io !fs)
+(def xao-law-notes-loop ((laws (list vec)) (bmap xao-sym-set)) (!io !fs)
   (if (null laws)
     nil
     (progn
@@ -7648,7 +7739,7 @@
       (xao-law-notes-loop (cdr laws) bmap))))
 
 ;; Format the single-line OPT summary showing defun, rewrite, verified, custom, AST-node, and timing stats.
-(def xao-format-stats (dcnt rcnt vcnt ucnt custom onodes nnodes ms)
+(def xao-format-stats ((dcnt i64) (rcnt i64) (vcnt i64) (ucnt i64) (custom bool) (onodes i64) (nnodes i64) (ms i64)) -> str
   (cat
     "OPT defuns=" (str dcnt)
     " rewritten=" (str rcnt)
@@ -7659,7 +7750,7 @@
     " ms=" (str ms)))
 
 ;; Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
-(def xao-run-optimize-file (opts) (!io !fs !try)
+(def xao-run-optimize-file ((opts xao-opts-map)) -> i64 (!io !fs)
   (let ((in-path (get opts "file"))
         (laws-path (get opts "laws"))
         (lean-proof-path (get opts "emit-lean-proof")))
