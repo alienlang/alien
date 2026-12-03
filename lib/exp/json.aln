@@ -9,6 +9,8 @@
 ;;;   array   -> vec (flat vector of JSON values)
 ;;;   object  -> map (persistent HAMT: str -> JSON value)
 ;;; Result of parse: (cons t val) | (cons nil err-msg)
+;;; Limits: containers nest at most 128 levels (parse and stringify), integer literals have at most 4300 digits
+;;; (BigInt conversion is quadratic), strings must be valid UTF-8 (overlongs and CESU-8 surrogates rejected).
 
 (module exp.json
   (export parse json-parse
@@ -71,18 +73,51 @@
                            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
                            (bytes-byte (fxor 128 (fxand cp 63))))))))
 
+  ;; Checks that s[i] exists and lies in the UTF-8 continuation range [lo, hi].
+  (def- cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (fx>= (char-code-at s i) lo) (fx<= (char-code-at s i) hi)))
+
+  ;; Returns the byte length (2..4) of a strictly valid RFC 3629 UTF-8 sequence at i, or 0 when invalid
+  ;; (overlong forms, UTF-16 surrogates encoded as CESU-8, code points above U+10FFFF, truncation).
+  (def- utf8-len ((s str) (i i64) (n i64)) -> i64
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx>= c 194) (fx<= c 223)) (if (cont-at-p s (fx+ i 1) n 128 191) 2 0))
+        ((fx= c 224)
+         (if (and (cont-at-p s (fx+ i 1) n 160 191) (cont-at-p s (fx+ i 2) n 128 191)) 3 0))
+        ((fx= c 237)
+         (if (and (cont-at-p s (fx+ i 1) n 128 159) (cont-at-p s (fx+ i 2) n 128 191)) 3 0))
+        ((and (fx>= c 225) (fx<= c 239))
+         (if (and (cont-at-p s (fx+ i 1) n 128 191) (cont-at-p s (fx+ i 2) n 128 191)) 3 0))
+        ((fx= c 240)
+         (if (and (cont-at-p s (fx+ i 1) n 144 191) (cont-at-p s (fx+ i 2) n 128 191) (cont-at-p s (fx+ i 3) n 128 191))
+           4
+           0))
+        ((and (fx>= c 241) (fx<= c 243))
+         (if (and (cont-at-p s (fx+ i 1) n 128 191) (cont-at-p s (fx+ i 2) n 128 191) (cont-at-p s (fx+ i 3) n 128 191))
+           4
+           0))
+        ((fx= c 244)
+         (if (and (cont-at-p s (fx+ i 1) n 128 143) (cont-at-p s (fx+ i 2) n 128 191) (cont-at-p s (fx+ i 3) n 128 191))
+           4
+           0))
+        (t 0))))
+
   ;; ---------------------------------------------------------------------------
   ;; String parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Finds next delimiter, escape slash, or unescaped control character in JSON string input.
+  ;; Finds the next quote, backslash, control character, or invalid UTF-8 byte (valid multi-byte runs are skipped).
   (def- scan-plain ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
       (let ((b (char-code-at s i)))
-        (if (or (fx= b 34) (fx= b 92) (fx< b 32))
-          i
-          (scan-plain s (fx+ i 1) n)))))
+        (cond
+          ((or (fx= b 34) (fx= b 92) (fx< b 32)) i)
+          ((fx< b 128) (scan-plain s (fx+ i 1) n))
+          (t
+           (let ((ul (utf8-len s i n)))
+             (if (fx= ul 0) i (scan-plain s (fx+ i ul) n))))))))
 
   ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error.
   (def- parse-str-loop ((s str) (i i64) (n i64) (acc list))
@@ -96,6 +131,8 @@
              (values t (string-join (reverse acc1) "") (fx+ j 1)))
             ((fx< b 32)
              (values nil "unescaped control character in JSON string" j))
+            ((fx>= b 128)
+             (values nil "invalid UTF-8 in JSON string" j))
             ((fx>= (fx+ j 1) n)
              (values nil "unterminated escape in JSON string" j))
             (t
@@ -155,7 +192,8 @@
     (let ((s (f64->str x)))
       (not (or (equal s "inf") (equal s "-inf") (equal s "nan")))))
 
-  ;; Parses an RFC 8259 strict numeric token, rejecting leading zeros and non-finite floats.
+  ;; Parses an RFC 8259 strict numeric token, rejecting leading zeros, non-finite floats, and integer literals over
+  ;; 4300 digits (the BigInt conversion is quadratic; the cap keeps parse linear in the input size).
   (def- parse-number ((s str) (i i64) (n i64))
     (let* ((start i)
            (i1 (if (and (fx< i n) (fx= (char-code-at s i) 45)) (fx+ i 1) i))
@@ -187,12 +225,15 @@
                (if (and has-exp (fx= i4 exp-digits-start))
                  (values nil "invalid exponent in JSON number" i3)
                  (let ((tok (sub s start i4)))
-                   (if (or has-frac has-exp)
-                     (let ((fv (f64 tok)))
-                       (if (f64-finite-p fv)
-                         (values t fv i4)
-                         (values nil "JSON float overflow (non-finite)" start)))
-                     (values t (int tok) i4)))))))))))
+                   (cond
+                     ((or has-frac has-exp)
+                      (let ((fv (f64 tok)))
+                        (if (f64-finite-p fv)
+                          (values t fv i4)
+                          (values nil "JSON float overflow (non-finite)" start))))
+                     ((fx> (fx- i2 i1) 4300)
+                      (values nil "JSON integer literal exceeds 4300 digits" start))
+                     (t (values t (int tok) i4))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Array & Object parser
@@ -246,16 +287,17 @@
   ;; Value dispatcher
   ;; ---------------------------------------------------------------------------
 
-  ;; Dispatches parsing of any JSON value at string position i, enforcing nesting limit 128.
+  ;; Dispatches parsing of any JSON value at string position i; depth counts enclosing containers, so at most 128
+  ;; nested arrays/objects are accepted whether or not the innermost one is empty.
   (def- parse-value ((s str) (i i64) (n i64) (depth i64))
-    (if (fx>= depth 128)
-      (values nil "JSON nesting depth exceeded" i)
-      (let ((p (skip-ws s i n)))
+    (let ((p (skip-ws s i n)))
         (if (fx>= p n)
           (values nil "unexpected end of JSON input" p)
           (let ((b (char-code-at s p)))
             (cond
               ((fx= b 34) (parse-string s p n))
+              ((and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
+               (values nil "JSON nesting depth exceeded" p))
               ((fx= b 123)
                (let ((p1 (skip-ws s (fx+ p 1) n)))
                  (if (and (fx< p1 n) (fx= (char-code-at s p1) 125))
@@ -276,7 +318,7 @@
               ((or (fx= b 45) (digit-p b))
                (parse-number s p n))
               (t
-               (values nil (cat "unexpected character at offset " (str p)) p))))))))
+               (values nil (cat "unexpected character at offset " (str p)) p)))))))
 
   ;; Parses a full JSON document string, returning (cons t val) or (cons nil error-message).
   (def parse ((s str))
@@ -315,14 +357,18 @@
             (hex-nibble (fxand (fxshr b 4) 15))
             (hex-nibble (fxand b 15))))))
 
-  ;; Finds next byte needing escape (quotes, backslashes, or control characters) in raw string.
+  ;; Finds the next byte needing an escape: quote, backslash, control character, or a byte that does not start a
+  ;; valid UTF-8 sequence (valid multi-byte runs are copied verbatim).
   (def- scan-raw ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
       (let ((b (char-code-at s i)))
-        (if (or (fx= b 34) (fx= b 92) (fx< b 32))
-          i
-          (scan-raw s (fx+ i 1) n)))))
+        (cond
+          ((or (fx= b 34) (fx= b 92) (fx< b 32)) i)
+          ((fx< b 128) (scan-raw s (fx+ i 1) n))
+          (t
+           (let ((ul (utf8-len s i n)))
+             (if (fx= ul 0) i (scan-raw s (fx+ i ul) n))))))))
 
   ;; Scans string for characters requiring escapes and builds properly escaped UTF-8 output.
   (def- escape-loop ((s str) (i i64) (n i64) (acc list)) -> str
@@ -334,30 +380,47 @@
               (esc (esc-byte (char-code-at s j))))
           (escape-loop s (fx+ j 1) n (cons esc acc1))))))
 
-  ;; Serializes a raw string into double-quoted JSON string literal with proper escape sequences.
+  ;; Serializes a raw string into a double-quoted JSON string literal; bytes that are not valid UTF-8 are escaped as
+  ;; \u00XX (lossy, Latin-1 reading) so the output is always valid JSON text.
   (def quote-str ((s str)) -> str
     (cat "\"" (escape-loop s 0 (len s) nil) "\""))
 
   ;; Serializes a raw string into double-quoted JSON string literal (alias for quote-str).
   (def json-quote-str ((s str)) -> str (quote-str s))
 
-  ;; Serializes vector elements recursively into comma-separated bracketed JSON array string.
-  (def- stringify-vec-loop ((v vec) (i i64) (n i64) (acc list)) -> str
+  ;; Serializes vector elements into a comma-separated bracketed JSON array string at nesting depth depth.
+  (def- stringify-vec-loop ((v vec) (i i64) (n i64) (acc list) (depth i64)) -> str
     (if (fx>= i n)
       (cat "[" (string-join (reverse acc) ",") "]")
-      (stringify-vec-loop v (fx+ i 1) n (cons (stringify (at v i)) acc))))
+      (stringify-vec-loop v (fx+ i 1) n (cons (stringify-d (at v i) depth) acc) depth)))
 
-  ;; Serializes key-value map entries recursively into comma-separated braced JSON object string.
-  (def- stringify-map-loop ((m map) (keys list) (acc list)) -> str
+  ;; Builds the set of string keys of a map, which take precedence over colliding coerced non-string keys.
+  (def- string-key-set ((keys list) seen)
+    (cond
+      ((null keys) seen)
+      ((stringp (car keys)) (string-key-set (cdr keys) (put seen (car keys) t)))
+      (t (string-key-set (cdr keys) seen))))
+
+  ;; Serializes map entries in canonical key order; a non-string key is coerced with str and dropped when that name
+  ;; is already taken by a string key or an earlier coerced key, so the output never repeats a member name.
+  (def- stringify-map-loop ((m map) (keys list) (acc list) strs coerced (depth i64)) -> str
     (if (null keys)
       (cat "{" (string-join (reverse acc) ",") "}")
-      (let* ((k (car keys))
-             (ks (if (stringp k) k (str k)))
-             (entry (cat (quote-str ks) ":" (stringify (get m k)))))
-        (stringify-map-loop m (cdr keys) (cons entry acc)))))
+      (let ((k (car keys)))
+        (if (stringp k)
+          (stringify-map-loop m (cdr keys) (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc) strs coerced depth)
+          (let ((ks (str k)))
+            (if (or (has strs ks) (has coerced ks))
+              (stringify-map-loop m (cdr keys) acc strs coerced depth)
+              (stringify-map-loop m
+                                  (cdr keys)
+                                  (cons (cat (quote-str ks) ":" (stringify-d (get m k) depth)) acc)
+                                  strs
+                                  (put coerced ks t)
+                                  depth)))))))
 
-  ;; Serializes any Alien data structure to RFC 8259 JSON, mapping non-finite floats to null.
-  (def stringify (val) -> str
+  ;; Serializes one value at container depth depth (enclosing arrays/objects), raising past 128 levels like parse.
+  (def- stringify-d (val (depth i64)) -> str
     (cond
       ((eq val 'json-null) "null")
       ((eq val 'json-true) "true")
@@ -367,10 +430,19 @@
       ((stringp val) (quote-str val))
       ((f64p val) (if (f64-finite-p val) (f64->str val) "null"))
       ((numberp val) (str val))
-      ((vecp val) (stringify-vec-loop val 0 (len val) nil))
-      ((mapp val) (stringify-map-loop val (map-keys val) nil))
+      ((and (or (vecp val) (mapp val)) (fx>= depth 128))
+       (error "exp.json/stringify: nesting depth exceeds 128"))
+      ((vecp val) (stringify-vec-loop val 0 (len val) nil (fx+ depth 1)))
+      ((mapp val)
+       (let ((keys (map-keys val)))
+         (stringify-map-loop val keys nil (string-key-set keys (map)) (map) (fx+ depth 1))))
       ((symbolp val) (quote-str (str val)))
       (t (quote-str (format-sexp val)))))
+
+  ;; Serializes any Alien value to RFC 8259 JSON: non-finite floats become null, symbols and other values become
+  ;; strings, non-string map keys are coerced without ever duplicating a member name, nesting is capped at 128.
+  (def stringify (val) -> str
+    (stringify-d val 0))
 
   ;; Serializes any Alien data structure to RFC 8259 JSON (alias for stringify).
   (def json-stringify (val) -> str (stringify val))
@@ -379,19 +451,21 @@
   ;; Safe getters & value helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Retrieves string value at key from map, returning fallback if key is missing or not a string.
-  (def get-str ((m map) (k str) (fallback str)) -> str
-    (if (has m k)
+  ;; Retrieves the string at key k of a parsed JSON object, or fallback when the document is not an object (any
+  ;; parsed value is accepted, so untrusted input can never crash the caller), the key is missing, or not a string.
+  (def get-str (m (k str) (fallback str)) -> str
+    (if (and (mapp m) (has m k))
       (let ((v (get m k)))
         (if (stringp v) v fallback))
       fallback))
 
-  ;; Retrieves string value at key from map (convenience alias for get-str).
-  (def json-get-str ((m map) (k str) (fallback str)) -> str (get-str m k fallback))
+  ;; Retrieves string value at key from a parsed JSON value (convenience alias for get-str).
+  (def json-get-str (m (k str) (fallback str)) -> str (get-str m k fallback))
 
-  ;; Retrieves integer value at key from map, guarding 61-bit fixnum bounds to prevent overflow.
-  (def get-int ((m map) (k str) (fallback i64)) -> i64
-    (if (has m k)
+  ;; Retrieves an exact integer within the 61-bit fixnum range at key k, or fallback for non-objects, missing keys,
+  ;; floats, and bignums (so `-> i64` callers never overflow).
+  (def get-int (m (k str) (fallback i64)) -> i64
+    (if (and (mapp m) (has m k))
       (let ((v (get m k)))
         (if (and (numberp v) (not (f64p v))
                  (>= v -1152921504606846976)
@@ -400,12 +474,13 @@
           fallback))
       fallback))
 
-  ;; Retrieves integer value at key from map with fixnum bounds protection (alias for get-int).
-  (def json-get-int ((m map) (k str) (fallback i64)) -> i64 (get-int m k fallback))
+  ;; Retrieves integer value at key with fixnum bounds protection (alias for get-int).
+  (def json-get-int (m (k str) (fallback i64)) -> i64 (get-int m k fallback))
 
-  ;; Retrieves boolean value at key from map, mapping truthy/falsy JSON symbols to native booleans.
-  (def get-bool ((m map) (k str) (fallback bool)) -> bool
-    (if (has m k)
+  ;; Retrieves a boolean at key k ('json-true/t -> t, 'json-false/nil -> nil), or fallback for non-objects, missing
+  ;; keys, and non-boolean values.
+  (def get-bool (m (k str) (fallback bool)) -> bool
+    (if (and (mapp m) (has m k))
       (let ((v (get m k)))
         (cond
           ((or (eq v 'json-true) (eq v t)) t)
@@ -413,8 +488,8 @@
           (t fallback)))
       fallback))
 
-  ;; Retrieves boolean value at key from map (convenience alias for get-bool).
-  (def json-get-bool ((m map) (k str) (fallback bool)) -> bool (get-bool m k fallback))
+  ;; Retrieves boolean value at key from a parsed JSON value (convenience alias for get-bool).
+  (def json-get-bool (m (k str) (fallback bool)) -> bool (get-bool m k fallback))
 
   ;; Constructs the canonical representation for JSON null ('json-null).
   (def json-null () 'json-null)

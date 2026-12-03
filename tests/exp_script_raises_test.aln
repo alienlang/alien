@@ -1,0 +1,55 @@
+;;; tests/exp_script_raises_test.aln -- Wave-1 regressions for pure lib/exp modules that report errors by raising
+;;; Needs !try (so it cannot run under --caps none like tests/exp_script_pure_test.aln):
+;;;   build/alien --lib-dir lib --file tests/exp_script_raises_test.aln --run main
+;;; Covers strict exp.sjson encoding (LOW 16/19), the exp.json stringify depth cap (LOW 10), and exp.str
+;;; join-nonempty on non-strings (LOW 23).
+
+(import exp.sjson :as j)
+(import exp.json :as json)
+(import exp.str :as s)
+
+;; Raises a descriptive error unless cond-val is truthy.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Raises a descriptive error unless actual equals expected.
+(def assert-equal (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+
+;; Returns the error message of a raising thunk, or nil when it returns normally.
+(def raise-msg (thunk) (!try !dyn)
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'err) (str (at r 1)) nil)))
+
+;; Tests that a thunk raises with a message containing needle.
+(def raises-with-p (thunk needle) (!try !dyn)
+  (let ((m (raise-msg thunk)))
+    (and (stringp m) (fx>= (string-find m needle 0) 0))))
+
+;; Wraps acc in n more single-element vectors (tail-recursive, so 120k levels can be built).
+(def nest-vec-loop (n acc)
+  (if (fx<= n 0) acc (nest-vec-loop (fx- n 1) (vec acc))))
+
+;; Runs every raising-path regression check, failing fast with the first mismatch.
+(def run-all () (!try !dyn)
+  (let ((bad (cat "a" (bytes-byte 255) "b")))
+    (assert-true "LOW16 sjson encode rejects invalid UTF-8 values" (raises-with-p (lambda () (j/encode bad)) "not valid UTF-8"))
+    (assert-true "LOW16 sjson encode rejects invalid UTF-8 keys" (raises-with-p (lambda () (j/encode (map bad 1))) "not valid UTF-8"))
+    (assert-equal "LOW16 json-escape stays lossy-but-total" "\\u00ff" (j/json-escape (bytes-byte 255)))
+    (assert-true "LOW19 sjson encode explains lists" (raises-with-p (lambda () (j/encode (list 1 2))) "use vec"))
+    (assert-equal "LOW19 sjson nil is null" "{\"items\":null}" (j/encode (map "items" nil)))
+    (assert-equal "LOW10 json stringify 128 levels ok" 257 (len (json/stringify (nest-vec-loop 128 1))))
+    (assert-true "LOW10 json stringify rejects 129 levels" (raises-with-p (lambda () (json/stringify (nest-vec-loop 129 1))) "nesting depth"))
+    (assert-true "LOW10 json stringify rejects 120k levels cleanly"
+                 (raises-with-p (lambda () (json/stringify (nest-vec-loop 120000 1))) "nesting depth"))
+    (assert-true "LOW23 join-nonempty rejects non-strings" (raises-with-p (lambda () (s/join-nonempty (list "count:" 5) " ")) "strings or nil"))
+    (assert-equal "LOW23 join-nonempty still skips nil and empty" "a,b" (s/join-nonempty (list "a" nil "" "b") ","))
+    "ALL_TESTS_PASSED"))
+
+;; Entry point for the raising-path regression suite.
+(def main () (!try !dyn)
+  (run-all))

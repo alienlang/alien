@@ -1,4 +1,5 @@
-;;; tests/exp_script_os_test.aln -- Live test suite for exp.sh, exp.bench, and exp.testkit
+;;; tests/exp_script_os_test.aln -- Live test suite for exp.sh, exp.bench, and exp.testkit (incl. wave-1 M1/M2/M6/M9/M18,
+;;; LOW 28-34 regressions; checks whose optional tool is missing print [SKIP] and are never counted as passes)
 ;;; Compile & run:
 ;;;   build/alien --lib-dir lib --file tests/exp_script_os_test.aln --out-elf /tmp/w1fix_os && /tmp/w1fix_os --call main
 
@@ -78,6 +79,15 @@
 ;; Assert command exit status via tk/expect-rc and fold into the running tally.
 (def check-rc (label res expected-rc acc) !io
   (record-check (tk/expect-rc label res expected-rc) acc))
+
+;; Runs a check only when its optional tool is present; otherwise prints "[SKIP] <label>: <tool> not found" and
+;; leaves the tally unchanged (a missing tool is never counted as a pass).
+(def check-if-tool (tool-path tool label cond-val acc) !io
+  (if (null tool-path)
+    (progn
+      (print (cat "[SKIP] " label ": " tool " not found"))
+      acc)
+    (check-true label cond-val acc)))
 
 ;; Exercise exp.sh environment lookups: getenv, getenv-or, and single-fork getenv-many.
 (def test-sh-env (acc) (!io !exec)
@@ -422,9 +432,9 @@
          (a5e (check-eq "which accepts safe 0755 tool on PATH" (at p-which-ok 1) (cat "\"" ok-tool "\"\n") a5d))
          (a5f (check-eq "find-lean rejects world-writable lean under $HOME on PATH" (at p-lean-ww 1) "\"NIL\"\n" a5e))
          (a6 (check-true "nproc >= 1" (and (numberp nc) (>= nc 1)) a5f))
-         (a7 (check-true "find-qemu-aarch64 nil or exec" (or (null qemu) (sh/exec-p qemu)) a6))
-         (a8 (check-true "find-lean nil or exec" (or (null lean) (sh/exec-p lean)) a7))
-         (a9 (check-true "find-gnu-time nil or /usr/bin/time" (or (null gtime) (equal gtime "/usr/bin/time")) a8))
+         (a7 (check-if-tool qemu "qemu-aarch64" "find-qemu-aarch64 returns an executable" (sh/exec-p qemu) a6))
+         (a8 (check-if-tool lean "lean" "find-lean returns an executable" (sh/exec-p lean) a7))
+         (a9 (check-if-tool gtime "time" "find-gnu-time returns /usr/bin/time" (equal gtime "/usr/bin/time") a8))
          (a10 (check-eq "rand-hex 0 -> empty" r0 "" a9))
          (a10b (check-eq "rand-hex negative BigInt -> empty" r-bigneg "" a10))
          (a10c (check-eq "rand-hex >1MiB raises error" (at r-over 0) 'err a10b))
@@ -433,6 +443,337 @@
          (a12 (check-true "rand-hex 48 multi-block len=96" (valid-hex-len-p r48 96) a11))
          (a13 (check-true "rand-hex consecutive calls unique" (not (equal r16a r16b)) a12)))
     a13))
+
+;; Subprocess helper (run with a fake HOME/TMPDIR inside a scratch cwd) returning rm-rf verdicts for $HOME, its
+;; ancestors, a symlinked path to $HOME, $TMPDIR (via a mktemp file), and the cwd plus whether they survived (M1).
+(def helper-rm-rf-guards (link) (!io !fs-ro !exec)
+  (let* ((home (sh/getenv "HOME"))
+         (here (sh/cwd))
+         (tmpf (sh/mktemp-file nil "w1rm"))
+         (tdir (sh/dirname tmpf))
+         (r (list (sh/rm-rf home)
+                  (sh/rm-rf (cat home "/.."))
+                  (sh/rm-rf (sh/dirname home))
+                  (sh/rm-rf (sh/dirname (sh/dirname home)))
+                  (sh/rm-rf (cat link "/me"))
+                  (sh/rm-rf tdir)
+                  (sh/rm-rf here)
+                  (sh/rm-rf (sh/dirname here))
+                  (sh/rm-rf link)))
+         (_rmf (sh/rm-rf tmpf)))
+    (list r (sh/dir-p home) (sh/dir-p tdir) (sh/dir-p here) (sh/exists-p link))))
+
+;; Subprocess helper (HOME is a symlink reached through another symlink, TMPDIR is a symlink) returning rm-rf
+;; verdicts for those links and their aliases, plus deletions inside HOME that must stay allowed (Neon M5).
+(def helper-rm-rf-links (td) (!io !fs-ro !exec)
+  (let* ((home (sh/getenv "HOME"))
+         (tmpd (sh/getenv "TMPDIR")))
+    (list (sh/rm-rf home)
+          (sh/rm-rf (cat (sh/dirname home) "/./" (sh/basename home)))
+          (sh/rm-rf "../../il/homelink")
+          (sh/rm-rf (cat td "/il"))
+          (sh/rm-rf (cat td "/ilreal"))
+          (sh/rm-rf (cat td "/ilreal/homelink"))
+          (sh/rm-rf tmpd)
+          (sh/rm-rf (cat (sh/dirname tmpd) "/./" (sh/basename tmpd)))
+          (sh/rm-rf (cat home "/junk"))
+          (sh/rm-rf (cat td "/ilreal/other.txt"))
+          (sh/dir-p home)
+          (sh/dir-p tmpd))))
+
+;; Subprocess helper (run in a dir holding a planted `true`, with an empty PATH entry) probing find-gnu-time (Neon H2).
+(def helper-gnu-time () (!fs-ro !exec)
+  (let ((g (sh/find-gnu-time)))
+    (if (null g) "NIL" g)))
+
+;; Subprocess helper (run with a poisoned PATH and a planted `true` in its cwd) returning the stdout of every exec
+;; wrapper for a bare "true", which must always be /usr/bin/true (empty output) (M2).
+(def helper-m2-wrappers () (!io !fs !exec !try)
+  (list (at (sh/exec-env (list (cons "W1X" "1")) (list "true") "") 1)
+        (at (sh/exec-in-dir "." nil (list "true") "") 1)
+        (at (sh/exec-timeout 5 nil (list "true") "") 1)
+        (at (sh/exec-ulimit-v 4000000 (list "true") "") 1)
+        (at (sh/exec-timed-rss nil nil (list "true") "") 1)
+        (at (sh/exec-cmd (list "true") "") 1)))
+
+;; Subprocess helper (run under env -i) returning getenv/getenv-many results for the real process environment (M9).
+(def helper-getenv () (!io !fs-ro !exec)
+  (let ((m (sh/getenv-many (list "k" "RANDOM" "PATH" "SHLVL" "BAD=NAME"))))
+    (list (sh/getenv "SHLVL") (sh/getenv "PWD") (sh/getenv "PATH") (sh/getenv "RANDOM") (sh/getenv "IFS")
+          (sh/getenv "k") (get m "k") (get m "SHLVL") (has m "RANDOM") (has m "PATH") (map-len m))))
+
+;; Subprocess helper (run with every trusted timeout binary masked) timing exec-timeout, which must fail closed (M6).
+(def helper-timeout-missing () (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (sh/exec-timeout 1 nil (list "sleep" "3") ""))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (list (at r 0) (fx>= (string-find (at r 2) "timeout not found" 0) 0) (< ms 2500))))
+
+;; Subprocess helper (run under `ulimit -f 8` with SIGXFSZ ignored) attempting an oversized atomic write (LOW 29).
+(def helper-write-atomic-big (dir) (!io !fs !exec !try)
+  (sh/write-atomic (sh/path-join dir "target.txt") (big-str "x" 65536) 420))
+
+;; Builds a string of exactly n copies of 1-byte chunk by doubling.
+(def big-str (chunk n)
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) chunk)
+    ((fx= (fxand n 1) 1) (cat chunk (big-str chunk (fx- n 1))))
+    (t (let ((h (big-str chunk (fxshr n 1)))) (cat h h)))))
+
+;; Subprocess helper returning (sh/cwd) so a CR-terminated working directory can be checked (LOW 31).
+(def helper-cwd () !fs-ro
+  (sh/cwd))
+
+;; Formats a helper's expected return value the way `--call` prints it (format-sexp plus newline).
+(def call-out (v)
+  (cat (format-sexp v) "\n"))
+
+;; Wave-1 regressions for exp.sh / exp.bench / exp.testkit: rm-rf guards (M1), argv[0] resolution (M2), enforced
+;; and fail-closed timeouts (M6), real-environment getenv (M9), cap-free A/B samples (M18), and LOW 29-34.
+(def test-wave1-os (acc) (!io !fs !exec !actors !try !dyn)
+  (let* ((td (sh/mktemp-dir "w1-wave1"))
+         (td-real (sh/realpath td))
+         (self-bin (car (sys-argv)))
+         ;; M1: fake HOME tree, fake TMPDIR, scratch cwd, and a symlink to HOME's parent (all inside td)
+         (fh-home (sh/path-join td "fh/users/me"))
+         (_m1 (sh/mkdir-p (sh/path-join fh-home "precious")))
+         (_w1 (write-file (sh/path-join fh-home "precious/data") "keep"))
+         (fake-tmp (sh/path-join td "tmpx"))
+         (_m2 (sh/mkdir-p fake-tmp))
+         (box (sh/path-join td "cwdbox/inner"))
+         (_m3 (sh/mkdir-p box))
+         (hl (sh/path-join td "hl"))
+         (_l1 (sys-exec (list "/bin/ln" "-s" (sh/path-join td "fh/users") hl) ""))
+         (r-guard (sh/exec-in-dir box (list (cons "HOME" fh-home) (cons "TMPDIR" fake-tmp))
+                                  (list self-bin "--call" "helper-rm-rf-guards" "--args" (cat "(\"" hl "\")")) ""))
+         (a1 (check-eq "M1 rm-rf refuses $HOME, its ancestors, a symlinked path to it, $TMPDIR and the cwd; unlinks bare link"
+                       (at r-guard 1)
+                       (call-out (list (list nil nil nil nil nil nil nil nil t) t t t nil))
+                       acc))
+         (a2 (check-true "M1 fake $HOME contents survived" (sh/file-p (sh/path-join fh-home "precious/data")) a1))
+         ;; M2: planted `true` in the target dir and on PATH must never run
+         (untrusted (sh/path-join td "untrusted"))
+         (evilbin (sh/path-join td "evilbin"))
+         (_m4 (sh/mkdir-p untrusted))
+         (_m5 (sh/mkdir-p evilbin))
+         (_w2 (sh/write-atomic (sh/path-join untrusted "true") "#!/bin/sh\necho PLANTED-$0\n" 493))
+         (_w3 (sh/write-atomic (sh/path-join evilbin "true") "#!/bin/sh\necho EVIL-$0\n" 493))
+         (r-m2-empty (sh/exec-in-dir untrusted (list (cons "PATH" ":/usr/bin:/bin"))
+                                     (list self-bin "--call" "helper-m2-wrappers") ""))
+         (r-m2-evil (sh/exec-env (list (cons "PATH" (cat evilbin ":/usr/bin:/bin")))
+                                 (list self-bin "--call" "helper-m2-wrappers") ""))
+         (all-empty (call-out (list "" "" "" "" "" "")))
+         (a3 (check-eq "M2 empty PATH entry never selects a planted binary (all wrappers)" (at r-m2-empty 1) all-empty a2))
+         (a4 (check-eq "M2 hostile PATH never selects an attacker binary (all wrappers)" (at r-m2-evil 1) all-empty a3))
+         (r-par (sh/run-parallel 1 (list (vec "j" (list "true") (list (cons "PATH" ":/usr/bin:/bin")) untrusted nil))))
+         (a5 (check-eq "M2 run-parallel cwd job runs /usr/bin/true" (list (at (car r-par) 1) (at (car r-par) 2)) (list 0 "") a4))
+         (r-dash (sh/exec-env (list (cons "FOO" nil)) (list "-" "/usr/bin/env") ""))
+         (a6 (check-true "LOW33 exec-env argv[0] \"-\" is not read as env -i" (fx= (at r-dash 0) 127) a5))
+         (r-missing (sh/exec-in-dir td nil (list "definitely-no-such-cmd-w1-999") ""))
+         (a7 (check-true "M2 unresolvable bare argv[0] -> 127 with message"
+                         (and (fx= (at r-missing 0) 127) (fx>= (string-find (at r-missing 2) "command not found" 0) 0)) a6))
+         ;; M6: TERM-ignoring child is killed after the grace period; missing timeout fails closed
+         (tbin (sh/sys-which "timeout"))
+         (t0 (sys-time-ns))
+         (r-term (if (null tbin) nil (sh/exec-timeout 1 nil (list "/bin/sh" "-c" "trap '' TERM; sleep 8; echo FINISHED") "")))
+         (term-ms (/ (- (sys-time-ns) t0) 1000000))
+         (a8 (check-if-tool tbin "timeout" "M6 exec-timeout kills a TERM-ignoring child (-k)"
+                            (and (not (null r-term))
+                                 (or (fx= (at r-term 0) 124) (fx= (at r-term 0) 137))
+                                 (fx< (string-find (at r-term 1) "FINISHED" 0) 0)
+                                 (< term-ms 6000))
+                            a7))
+         (ush (sh/sys-which "unshare"))
+         (ush-ok (and (not (null ush)) (fx= (at (sh/exec-cmd (list ush "-rm" "true") "") 0) 0)))
+         (r-nt (if ush-ok
+                 (sh/exec-env (list (cons "HOME" td))
+                              (list ush "-rm" "/bin/sh" "-c"
+                                    "for f in /usr/bin/timeout /bin/timeout /usr/local/bin/timeout; do [ -e \"$f\" ] && mount --bind /dev/null \"$f\" 2>/dev/null; done; exec \"$0\" --call helper-timeout-missing"
+                                    self-bin)
+                              "")
+                 nil))
+         (a9 (if ush-ok
+               (check-eq "M6 exec-timeout fails closed (127) when timeout is missing" (at r-nt 1) (call-out (list 127 t t)) a8)
+               (progn
+                 (print "[SKIP] M6 exec-timeout fails closed without timeout: unshare not found")
+                 a8)))
+         ;; M9: getenv reads the real process environment, never shell variables
+         (r-env (sh/exec-cmd (list "/usr/bin/env" "-i" "SHLVL=5" "PWD=/fake" "k=REALVALUE" self-bin "--call" "helper-getenv") ""))
+         (a10 (check-eq "M9 getenv/getenv-many read the real environment"
+                        (at r-env 1)
+                        (call-out (list "5" "/fake" nil nil nil "REALVALUE" "REALVALUE" "5" nil nil 2))
+                        a9))
+         ;; M18: the cap wrapper is applied to compiles and warmups only, never to timed samples
+         (ab (sh/path-join td "ab"))
+         (_m6 (sh/mkdir-p ab))
+         (comp-body "#!/bin/sh\nout=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out-elf\" ]; then out=\"$2\"; fi; shift; done\nprintf '#!/bin/sh\\nsleep %s\\necho 42\\n' \"$W1_SLEEP\" > \"$out\"; chmod 755 \"$out\"\n")
+         (_w4 (sh/write-atomic (sh/path-join ab "oldcomp") (cat "#!/bin/sh\nW1_SLEEP=0.02 exec /bin/sh " ab "/comp \"$@\"\n") 493))
+         (_w5 (sh/write-atomic (sh/path-join ab "newcomp") (cat "#!/bin/sh\nW1_SLEEP=0.08 exec /bin/sh " ab "/comp \"$@\"\n") 493))
+         (_w6 (sh/write-atomic (sh/path-join ab "comp") comp-body 493))
+         (_w7 (sh/write-atomic (sh/path-join ab "capw") (cat "#!/bin/sh\necho cap >> " ab "/cap.log\nsleep 0.3\nexec \"$@\"\n") 493))
+         (_w8 (write-file (sh/path-join ab "src.aln") "(def b1 () 42)\n"))
+         (r-ab (bench/run-ab-bench (sh/path-join ab "oldcomp") (sh/path-join ab "newcomp") (sh/path-join ab "src.aln")
+                                   (list "b1") 5 nil (sh/path-join ab "w") (list (sh/path-join ab "capw"))))
+         (ab-e (if (at r-ab 0) (car (at r-ab 1)) nil))
+         (cap-lines (len (s-lines (sh/read-file-or (sh/path-join ab "cap.log") ""))))
+         (a11 (check-true "M18 run-ab-bench ok with cap wrapper" (at r-ab 0) a10))
+         (a12 (check-true "M18 3x regression still exceeds a 2.0x gate under a cap wrapper"
+                          (and ab-e (bench/exceeds-limit-p (at ab-e 4) (at ab-e 2) 2.0)) a11))
+         (a13 (check-eq "M18 cap wrapper ran only for 2 compiles + 2 warmups" cap-lines 4 a12))
+         ;; LOW 29: a failed atomic write leaves no partial temp file
+         (wa (sh/path-join td "wa"))
+         (_m7 (sh/mkdir-p wa))
+         (_w9 (write-file (sh/path-join wa "target.txt") "seventeen bytes!\n"))
+         (r-wa (sh/exec-cmd (list "/bin/sh" "-c" "trap '' XFSZ; ulimit -f 8; exec \"$0\" --call helper-write-atomic-big --args \"$1\""
+                                  self-bin (cat "(\"" wa "\")"))
+                            ""))
+         (a14 (check-eq "LOW29 oversized write-atomic fails" (at r-wa 1) "nil\n" a13))
+         (a15 (check-eq "LOW29 no partial .tmp file left behind" (sys-readdir wa) (list "target.txt") a14))
+         (a16 (check-eq "LOW29 original target intact" (read-file (sh/path-join wa "target.txt")) "seventeen bytes!\n" a15))
+         ;; LOW 30: with-temp-dir removes a dir with locked contents (or raises)
+         (wt-dir (sh/with-temp-dir "w1-lock"
+                                   (lambda (d)
+                                     (progn
+                                       (sys-mkdir (sh/path-join d "locked"))
+                                       (write-file (sh/path-join d "locked/f") "x")
+                                       (sh/chmod "000" (sh/path-join d "locked"))
+                                       d))))
+         (a17 (check-eq "LOW30 with-temp-dir removes locked subdirectories" (sh/exists-p wt-dir) nil a16))
+         ;; LOW 31: a trailing CR in a real path is preserved
+         (crdir (cat td "/cr/dir" (bytes-byte 13)))
+         (_m8 (sh/mkdir-p crdir))
+         (_m9 (sh/mkdir-p (cat td "/cr/dir")))
+         (a18 (check-eq "LOW31 realpath keeps trailing CR" (sh/realpath crdir) (cat td-real "/cr/dir" (bytes-byte 13)) a17))
+         (r-crcwd (sh/exec-in-dir crdir nil (list self-bin "--call" "helper-cwd") ""))
+         (a19 (check-eq "LOW31 cwd keeps trailing CR" (at r-crcwd 1) (call-out (cat td-real "/cr/dir" (bytes-byte 13))) a18))
+         ;; LOW 32: tool trust checks reject symlink targets in world-writable dirs and world-writable ancestors
+         (h2 (sh/path-join td "h2"))
+         (wwns (sh/path-join td "wwns"))
+         (_m10 (sh/mkdir-p (sh/path-join h2 ".local/bin")))
+         (_m11 (sh/mkdir-p wwns))
+         (_w10 (sh/write-atomic (sh/path-join wwns "w1tool") "#!/bin/sh\necho hi\n" 493))
+         (_l2 (sys-exec (list "/bin/ln" "-s" (sh/path-join wwns "w1tool") (sh/path-join h2 ".local/bin/w1tool")) ""))
+         (_c1 (sh/chmod "777" wwns))
+         (p-sw-link (sh/exec-env (list (cons "HOME" h2) (cons "PATH" "/usr/bin:/bin"))
+                                 (list self-bin "--call" "helper-probe-tool" "--args" "(\"sys-which\" \"w1tool\")") ""))
+         (p-w-link (sh/exec-env (list (cons "HOME" h2) (cons "PATH" "/usr/bin:/bin"))
+                                (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"w1tool\")") ""))
+         (wwns2 (sh/path-join td "wwns2"))
+         (_m12 (sh/mkdir-p (sh/path-join wwns2 "bin")))
+         (_w11 (sh/write-atomic (sh/path-join wwns2 "bin/w1tool2") "#!/bin/sh\necho hi\n" 493))
+         (_c2 (sh/chmod "777" wwns2))
+         (p-w-anc (sh/exec-env (list (cons "HOME" h2) (cons "PATH" (cat wwns2 "/bin:/usr/bin:/bin")))
+                               (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"w1tool2\")") ""))
+         (h4 (sh/path-join td "h4"))
+         (_m13 (sh/mkdir-p (sh/path-join h4 ".local/bin")))
+         (_w12 (sh/write-atomic (sh/path-join h4 ".local/bin/oktool2") "#!/bin/sh\necho hi\n" 493))
+         (p-sw-ok (sh/exec-env (list (cons "HOME" h4) (cons "PATH" "/usr/bin:/bin"))
+                               (list self-bin "--call" "helper-probe-tool" "--args" "(\"sys-which\" \"oktool2\")") ""))
+         (_c3 (sh/chmod "755" wwns))
+         (_c4 (sh/chmod "755" wwns2))
+         (a20 (check-eq "LOW32 sys-which rejects a symlink into a world-writable dir" (at p-sw-link 1) "\"NIL\"\n" a19))
+         (a21 (check-eq "LOW32 which rejects a symlink into a world-writable dir" (at p-w-link 1) "\"NIL\"\n" a20))
+         (a22 (check-eq "LOW32 which rejects a PATH dir under a world-writable ancestor" (at p-w-anc 1) "\"NIL\"\n" a21))
+         (a23 (check-eq "LOW32 sys-which still accepts a clean ~/.local/bin tool" (at p-sw-ok 1)
+                        (call-out (sh/path-join h4 ".local/bin/oktool2")) a22))
+         (gn (s-chomp (at (sh/exec-cmd (list "id" "-gn") "") 1)))
+         (un (s-chomp (at (sh/exec-cmd (list "id" "-un") "") 1)))
+         (h3 (sh/path-join td "h3"))
+         (_m14 (sh/mkdir-p (sh/path-join h3 ".local/bin")))
+         (_w13 (sh/write-atomic (sh/path-join h3 ".local/bin/gwtool") "#!/bin/sh\necho hi\n" 493))
+         (_c5 (sh/chmod "775" (sh/path-join h3 ".local/bin")))
+         (_c6 (sh/chmod "775" (sh/path-join h3 ".local/bin/gwtool")))
+         (p-sw-gw (sh/exec-env (list (cons "HOME" h3) (cons "PATH" "/usr/bin:/bin"))
+                               (list self-bin "--call" "helper-probe-tool" "--args" "(\"sys-which\" \"gwtool\")") ""))
+         (a24 (if (equal gn un)
+                (progn
+                  (print "[SKIP] LOW32 group-writable shared-group rejection: shared primary group not found (user private group)")
+                  a23)
+                (check-eq "LOW32 sys-which rejects group-writable tool on a shared primary group" (at p-sw-gw 1) "\"NIL\"\n" a23)))
+         ;; Neon M5: a symlinked $HOME (reached through another symlink) and a symlinked $TMPDIR are protected
+         (_m15 (sh/mkdir-p (sh/path-join td "fh2/real/junk")))
+         (_m16 (sh/mkdir-p (sh/path-join td "ilreal")))
+         (_m17 (sh/mkdir-p (sh/path-join td "tmpx2")))
+         (_w14 (write-file (sh/path-join td "ilreal/other.txt") "x"))
+         (_l3 (sys-exec (list "/bin/ln" "-s" (sh/path-join td "fh2/real") (sh/path-join td "ilreal/homelink")) ""))
+         (_l4 (sys-exec (list "/bin/ln" "-s" "ilreal" (sh/path-join td "il")) ""))
+         (_l5 (sys-exec (list "/bin/ln" "-s" "tmpx2" (sh/path-join td "tmplink")) ""))
+         (r-links (sh/exec-in-dir box
+                                  (list (cons "HOME" (sh/path-join td "il/homelink")) (cons "TMPDIR" (sh/path-join td "tmplink")))
+                                  (list self-bin "--call" "helper-rm-rf-links" "--args" (cat "(\"" td "\")"))
+                                  ""))
+         (a24b (check-eq "M5 rm-rf refuses symlinked $HOME/$TMPDIR, their aliases and the links they resolve through"
+                         (at r-links 1)
+                         (call-out (list nil nil nil nil nil nil nil nil t t t t))
+                         a24))
+         ;; Neon H2: find-gnu-time never runs a CWD `true` through an empty PATH entry
+         (gtd (sh/path-join td "gt"))
+         (_m18 (sh/mkdir-p gtd))
+         (gt-marker (sh/path-join td "gt-marker"))
+         (_w15 (sh/write-atomic (sh/path-join gtd "true") (cat "#!/bin/sh\necho PLANTED >> " gt-marker "\nexit 0\n") 493))
+         (r-gt (sh/exec-in-dir gtd (list (cons "PATH" ":/usr/bin:/bin")) (list self-bin "--call" "helper-gnu-time") ""))
+         (a24c (check-true "H2 find-gnu-time never runs ./true" (and (fx= (at r-gt 0) 0) (not (sh/exists-p gt-marker))) a24b))
+         (a24d (check-if-tool (sh/find-gnu-time) "time" "H2 find-gnu-time still finds /usr/bin/time" (equal (at r-gt 1) (call-out "/usr/bin/time")) a24c))
+         ;; Neon H3: which/find-lean never select a CWD binary through an empty, "." or relative PATH entry
+         (cwt (sh/path-join td "cwt"))
+         (_m19 (sh/mkdir-p (sh/path-join cwt "rel")))
+         (h-empty (sh/path-join td "h-empty"))
+         (_m20 (sh/mkdir-p h-empty))
+         (_w16 (sh/write-atomic (sh/path-join cwt "w1cwdtool") "#!/bin/sh\necho hi\n" 493))
+         (_w17 (sh/write-atomic (sh/path-join cwt "rel/w1reltool") "#!/bin/sh\necho hi\n" 493))
+         (_w18 (sh/write-atomic (sh/path-join cwt "lean") "#!/bin/sh\necho lean\n" 493))
+         (p-cw-empty (sh/exec-in-dir cwt (list (cons "HOME" h-empty) (cons "PATH" ":/usr/bin:/bin"))
+                                     (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"w1cwdtool\")") ""))
+         (p-cw-dot (sh/exec-in-dir cwt (list (cons "HOME" h-empty) (cons "PATH" ".:/usr/bin:/bin"))
+                                   (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"w1cwdtool\")") ""))
+         (p-cw-rel (sh/exec-in-dir cwt (list (cons "HOME" h-empty) (cons "PATH" "rel:/usr/bin:/bin"))
+                                   (list self-bin "--call" "helper-probe-tool" "--args" "(\"which\" \"w1reltool\")") ""))
+         (p-cw-lean (sh/exec-in-dir cwt (list (cons "HOME" h-empty) (cons "PATH" ":/usr/bin:/bin"))
+                                    (list self-bin "--call" "helper-probe-tool" "--args" "(\"find-lean\" \"lean\")") ""))
+         (a24e (check-eq "H3 which ignores an empty PATH entry (no CWD binary)" (at p-cw-empty 1) "\"NIL\"\n" a24d))
+         (a24f (check-eq "H3 which ignores a \".\" PATH entry" (at p-cw-dot 1) "\"NIL\"\n" a24e))
+         (a24g (check-eq "H3 which ignores a relative PATH entry" (at p-cw-rel 1) "\"NIL\"\n" a24f))
+         (a24h (check-true "H3 find-lean never selects ./lean"
+                           (and (fx= (at p-cw-lean 0) 0)
+                                (fx< (string-find (at p-cw-lean 1) cwt 0) 0)
+                                (fx< (string-find (at p-cw-lean 1) "/./" 0) 0))
+                           a24g))
+         ;; Neon LOW: taskset pinning puts "--" before the CPU list, so pinned runs still execute the command
+         (tset (sh/sys-which "taskset"))
+         (r-pin (sh/exec-timed-rss nil 0 (list "/bin/sh" "-c" "echo pinned") ""))
+         (a24i (check-if-tool tset "taskset" "LOW exec-timed-rss pinned run executes the command"
+                              (and (fx= (at r-pin 0) 0) (equal (at r-pin 1) "pinned\n")) a24h))
+         (r-ab-pin (bench/run-ab-bench (sh/path-join ab "oldcomp") (sh/path-join ab "newcomp") (sh/path-join ab "src.aln")
+                                       (list "b1") 1 0 (sh/path-join ab "wpin") nil))
+         (a24j (check-if-tool tset "taskset" "LOW run-ab-bench pinned samples execute" (at r-ab-pin 0) a24i))
+         ;; LOW 34: testkit helpers fail on bad input
+         (a25 (check-eq "LOW34 expect-contains fails on an empty needle" (at (tk/expect-contains "e" "abc" "") 0) nil a24j))
+         (a26 (check-eq "LOW34 skip-scan raises on a non-string" (at (xa-try (lambda () (tk/skip-scan (vec 0 "" "")))) 0) 'err a25))
+         (_rm (sh/rm-rf td))
+         (a27 (check-true "wave1 scratch dir removed" (not (sh/exists-p td)) a26)))
+    a27))
+
+;; Splits text into lines on LF (dropping a final empty field) for small log checks.
+(def s-lines (text)
+  (if (fx= (len text) 0)
+    nil
+    (s-lines-loop text 0 (len text) nil)))
+
+;; Collects LF-separated lines of text[pos..n) into a list.
+(def s-lines-loop (text pos n acc)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let ((nl (bytes-find-byte text pos 10)))
+      (if (fx< nl 0)
+        (reverse (cons (sub text pos n) acc))
+        (s-lines-loop text (fx+ nl 1) n (cons (sub text pos nl) acc))))))
+
+;; Strips one trailing LF from command output.
+(def s-chomp (text)
+  (if (and (fx> (len text) 0) (fx= (at text (fx- (len text) 1)) 10))
+    (sub text 0 (fx- (len text) 1))
+    text))
 
 ;; Exercise process execution wrappers: norm-rc, exec-cmd, exec-env, exec-in-dir, exec-timeout, exec-timed*, exec-ulimit-v.
 (def test-sh-exec (acc) (!io !fs !exec !try)
@@ -458,7 +799,11 @@
          (_mdbd (sh/mkdir-p dash-bin-dir))
          (_wdash (sh/write-atomic (sh/path-join dash-bin-dir "-dashcmd") "#!/bin/sh\nprintf 'dashcmd-ok'\n" 493))
          (dash-path (cat dash-bin-dir ":/usr/bin:/bin"))
-         (r-dir-opt (sh/exec-in-dir td (list (cons "PATH" dash-path)) (list "-dashcmd") ""))
+         (r-dir-opt (sh/exec-in-dir td (list (cons "PATH" dash-path)) (list (sh/path-join dash-bin-dir "-dashcmd")) ""))
+         (r-dir-bare (sh/exec-in-dir td (list (cons "PATH" dash-path)) (list "-dashcmd") ""))
+         (r-dir-empty (sh/exec-in-dir dash-bin-dir (list (cons "PATH" ":/usr/bin:/bin")) (list "-dashcmd") ""))
+         (r-dir-dot (sh/exec-in-dir dash-bin-dir (list (cons "PATH" ".:/usr/bin:/bin")) (list "-dashcmd") ""))
+         (r-env-rel (sh/exec-in-dir td (list (cons "PATH" "dbin:/usr/bin:/bin")) (list "-dashcmd") ""))
          (r-ul-opt (sh/exec-env (list (cons "PATH" dash-path))
                                 (list "/bin/sh" "-c" "ulimit -v \"$1\" && shift && exec -- \"$@\"" "_" "1048576" "-dashcmd")
                                 ""))
@@ -506,9 +851,16 @@
                            (and (not (fx= (at r-env-eq-missing 0) 0)) (equal (at r-env-eq-missing 1) "")) a11b))
          (a11d (check-true "exec-in-dir handles leading-dash argv[0]"
                            (and (fx= (at r-dir-opt 0) 0) (equal (at r-dir-opt 1) "dashcmd-ok")) a11c))
+         (a11d2 (check-true "exec-in-dir resolves a bare argv[0] via an absolute PATH entry"
+                            (and (fx= (at r-dir-bare 0) 0) (equal (at r-dir-bare 1) "dashcmd-ok")) a11d))
+         (a11d3 (check-true "M2 exec-in-dir never runs a target-dir binary via an empty, \".\" or relative PATH entry"
+                            (and (fx= (at r-dir-empty 0) 127) (equal (at r-dir-empty 1) "")
+                                 (fx= (at r-dir-dot 0) 127) (equal (at r-dir-dot 1) "")
+                                 (fx= (at r-env-rel 0) 127) (equal (at r-env-rel 1) ""))
+                            a11d2))
          (a11e (check-true "exec-ulimit-v handles leading-dash argv[0]"
                            (and (fx= (at r-ul-opt 0) 0) (equal (at r-ul-opt 1) "dashcmd-ok")
-                                (fx= (at r-ul-opt2 0) 0) (equal (at r-ul-opt2 1) "dashcmd-ok")) a11d))
+                                (fx= (at r-ul-opt2 0) 0) (equal (at r-ul-opt2 1) "dashcmd-ok")) a11d3))
          (a11f (check-true "exec-in-dir clears CDPATH" (not (fx= (at r-cdpath 0) 0)) a11e))
          (a11g (check-true "exec-in-dir handles literal '-' directory"
                            (and (fx= (at r-dashdir 0) 0)
@@ -518,19 +870,16 @@
          (a13 (check-eq "exec-in-dir cwd+env" (at r-dir 1) (cat td-real "|okdir") a12))
          (a14 (check-rc "exec-timeout fast rc=0" r-to-ok 0 a13))
          (a15 (check-eq "exec-timeout env passthrough" (at r-to-ok 1) "yes" a14))
-         (a16 (check-true "exec-timeout expires (rc=124 when timeout installed)"
-                          (if (null (sh/sys-which "timeout")) (fx= (at r-to-exp 0) 0) (fx= (at r-to-exp 0) 124)) a15))
+         (a16 (check-if-tool (sh/sys-which "timeout") "timeout" "exec-timeout expires with rc=124" (fx= (at r-to-exp 0) 124) a15))
          (a17 (check-true "exec-timed 4-vec ms>=0" (and (fx= (at r-timed 0) 0) (>= (at r-timed 3) 0)) a16))
          (a18 (check-true "exec-timed-rss no-time -> rss nil"
                           (and (fx= (at r-rss-no 0) 0) (null (at r-rss-no 4))) a17))
-         (a19 (check-true "exec-timed-rss with time+pin"
-                          (and (fx= (at r-rss-yes 0) 0)
-                               (if (null gtime) (null (at r-rss-yes 4)) (and (numberp (at r-rss-yes 4)) (>= (at r-rss-yes 4) 0))))
-                          a18))
-         (a19b (check-true "exec-timed-rss captures numeric rss on non-zero exit (-q)"
-                           (and (fx= (at r-rss-nz 0) 7)
-                                (if (null gtime) (null (at r-rss-nz 4)) (and (numberp (at r-rss-nz 4)) (>= (at r-rss-nz 4) 0))))
-                           a19))
+         (a19 (check-if-tool gtime "time" "exec-timed-rss with time+pin reports numeric rss"
+                             (and (fx= (at r-rss-yes 0) 0) (numberp (at r-rss-yes 4)) (>= (at r-rss-yes 4) 0))
+                             a18))
+         (a19b (check-if-tool gtime "time" "exec-timed-rss captures numeric rss on non-zero exit (-q)"
+                              (and (fx= (at r-rss-nz 0) 7) (numberp (at r-rss-nz 4)) (>= (at r-rss-nz 4) 0))
+                              a19))
          (a19c (check-true "exec-timed-rss rejects negative/invalid pin-cpu"
                            (and (fx= (at r-rss-badpin1 0) 127)
                                 (fx>= (string-find (at r-rss-badpin1 2) "pin-cpu" 0) 0)
@@ -786,8 +1135,9 @@
          (a6 (test-sh-parallel a5))
          (a7 (test-bench a6))
          (a8 (test-testkit a7))
-         (passed (car a8))
-         (failed (cdr a8)))
+         (a9 (test-wave1-os a8))
+         (passed (car a9))
+         (failed (cdr a9)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))

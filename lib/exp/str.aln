@@ -44,11 +44,11 @@
           (np (len suffix)))
       (and (fx<= np ns) (string-eq-at s (fx- ns np) suffix))))
 
-  ;; Returns t iff needle appears anywhere inside s.
+  ;; Returns t iff needle appears anywhere inside s (runtime string-find: O(n*m) worst case for adversarial needles).
   (def contains (s needle)
     (fx>= (string-find s needle 0) 0))
 
-  ;; Returns the byte offset of the first occurrence of needle in s, or -1 if absent.
+  ;; Returns the byte offset of the first occurrence of needle in s, or -1 if absent (O(n*m) worst case).
   (def index-of (s needle)
     (string-find s needle 0))
 
@@ -203,14 +203,16 @@
         (reverse (cons (sub s pos n) acc))
         (split-str-loop s (fx+ hit nsep) n sep nsep (cons (sub s pos hit) acc)))))
 
-  ;; Splits s on every non-overlapping occurrence of non-empty delimiter sep, raising an error if sep is empty.
+  ;; Splits s on every non-overlapping occurrence of non-empty delimiter sep, raising an error if sep is empty
+  ;; (O(n*m) worst case, like string-find).
   (def split-str (s sep)
     (let ((nsep (len sep)))
       (if (fx= nsep 0)
         (error "exp.str/split-str: separator must be non-empty")
         (split-str-loop s 0 (len s) sep nsep nil))))
 
-  ;; Accumulates unchanged slices and replacement strings for replace-all in O(n) total work.
+  ;; Accumulates unchanged slices and replacement strings for replace-all (linear copying; the string-find
+  ;; searches are O(n*m) worst case for adversarial patterns).
   (def- replace-all-loop (s pos n old nold new acc)
     (let ((hit (string-find s old pos)))
       (if (fx< hit 0)
@@ -227,16 +229,19 @@
         s
         (replace-all-loop s 0 (len s) old nold new nil))))
 
-  ;; Filters out nil and empty strings from xs while preserving order.
+  ;; Filters out nil and empty strings from xs while preserving order, raising on any other non-string element
+  ;; (silently dropping a number or symbol would lose data).
   (def- filter-nonempty (xs acc)
     (if (null xs)
       (reverse acc)
       (let ((x (car xs)))
-        (if (and (stringp x) (fx> (len x) 0))
-          (filter-nonempty (cdr xs) (cons x acc))
-          (filter-nonempty (cdr xs) acc)))))
+        (cond
+          ((null x) (filter-nonempty (cdr xs) acc))
+          ((not (stringp x)) (error "exp.str/join-nonempty: elements must be strings or nil"))
+          ((fx> (len x) 0) (filter-nonempty (cdr xs) (cons x acc)))
+          (t (filter-nonempty (cdr xs) acc))))))
 
-  ;; Joins all non-empty string elements of xs using separator sep.
+  ;; Joins the non-empty string elements of xs with separator sep (nil and "" are skipped; other values raise).
   (def join-nonempty (xs sep)
     (string-join (filter-nonempty xs nil) sep))
 
@@ -258,7 +263,19 @@
       ((> n 1073741824) (error "exp.str/repeat: repeat count exceeds maximum"))
       (t (repeat-loop s n nil))))
 
-  ;; Builds a padding prefix/suffix of exact byte length need from fill (defaults to space if fill is empty).
+  ;; Backs a cut offset i in s off UTF-8 continuation bytes (at most 3) so a slice never splits a code point.
+  (def- utf8-cut (s i)
+    (let ((lo (if (fx> i 3) (fx- i 3) 0)))
+      (utf8-cut-loop s i lo)))
+
+  ;; Walks offset i back toward lo while s[i] is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cut-loop (s i lo)
+    (if (and (fx> i lo) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128))
+      (utf8-cut-loop s (fx- i 1) lo)
+      i))
+
+  ;; Builds a padding prefix/suffix of at most need bytes from fill (space if fill is empty), cutting only at a
+  ;; UTF-8 boundary, so a multi-byte fill may leave the result up to 3 bytes short of the requested width.
   (def- make-pad (need fill)
     (let* ((f (if (fx= (len fill) 0) " " fill))
            (nf (len f)))
@@ -266,9 +283,9 @@
         (repeat f need)
         (let* ((reps (fx+ (fx/ (fx- need 1) nf) 1))
                (full (repeat f reps)))
-          (sub full 0 need)))))
+          (sub full 0 (utf8-cut full need))))))
 
-  ;; Pads s on the left to at least width bytes using fill (BigInt-safe for negative or oversized widths).
+  ;; Pads s on the left toward width bytes using fill (BigInt-safe; never splits a multi-byte fill code point).
   (def pad-left (s width fill)
     (let ((ns (len s)))
       (if (>= ns width)
@@ -278,7 +295,7 @@
             (error "exp.str/pad-left: padding width exceeds maximum")
             (cat (make-pad need fill) s))))))
 
-  ;; Pads s on the right to at least width bytes using fill (BigInt-safe for negative or oversized widths).
+  ;; Pads s on the right toward width bytes using fill (BigInt-safe; never splits a multi-byte fill code point).
   (def pad-right (s width fill)
     (let ((ns (len s)))
       (if (>= ns width)
@@ -288,15 +305,16 @@
             (error "exp.str/pad-right: padding width exceeds maximum")
             (cat s (make-pad need fill)))))))
 
-  ;; Truncates s to at most max-len bytes, appending suffix when truncation occurs and suffix fits.
+  ;; Truncates s to at most max-len bytes, appending suffix when truncation occurs and suffix fits; the cut backs
+  ;; off to a UTF-8 code point boundary so the result never ends in a partial character.
   (def trunc (s max-len suffix)
     (let ((ns (len s))
           (nsuf (len suffix)))
       (cond
         ((<= max-len 0) "")
         ((<= ns max-len) s)
-        ((<= nsuf max-len) (cat (sub s 0 (fx- max-len nsuf)) suffix))
-        (t (sub s 0 max-len)))))
+        ((<= nsuf max-len) (cat (sub s 0 (utf8-cut s (fx- max-len nsuf))) suffix))
+        (t (sub s 0 (utf8-cut s max-len))))))
 
   ;; Groups an unsigned digit string into 3-digit comma chunks from right to left.
   (def- comma-groups (d end acc)
@@ -314,60 +332,69 @@
              (grouped (string-join (comma-groups digits (len digits) nil) ",")))
         (if neg (cat "-" grouped) grouped))))
 
-  ;; Rounds a non-negative finite f64 to places (1 or 2) decimal digits directly from its exact Ryu string.
-  (def- fmt-f64-fixed (x places)
-    (let ((v (if (numberp x) (f64 x) x))
-          (zero-out (if (fx= places 1) "0.0" "0.00")))
-      (cond
-        ((not (f64= v v)) "nan")
-        ((f64= v (f64 "inf")) "inf")
-        ((f64= v (f64 "-inf")) "-inf")
-        ((f64= v 0.0) zero-out)
-        (t
-         (let* ((neg (f64< v 0.0))
-                (av (if neg (f64* v -1.0) v))
-                (raw (f64->str av)))
-           (cond
-             ((or (contains raw "e") (contains raw "E"))
-              (if (f64< av 1.0) zero-out (f64->str v)))
-             (t
-              (let ((dot (index-of raw ".")))
-                (if (fx< dot 0)
-                  (cat (if (and neg (not (equal raw "0"))) "-" "")
-                       raw
-                       "."
-                       (repeat "0" places))
-                  (let* ((wstr (sub raw 0 dot))
-                         (fstr (sub raw (fx+ dot 1) (len raw)))
-                         (flen (len fstr)))
-                    (if (fx<= flen places)
-                      (let* ((padded (pad-right fstr places "0"))
-                             (is-zero (and (equal wstr "0")
-                                           (equal padded (repeat "0" places)))))
-                        (cat (if (and neg (not is-zero)) "-" "")
-                             wstr
-                             "."
-                             padded))
-                      (let* ((keep (sub fstr 0 places))
-                             (round-up (fx>= (byte fstr places) 53))
-                             (base (string-to-number (cat wstr keep)))
-                             (rounded (if round-up (+ base 1) base))
-                             (scale (if (fx= places 1) 10 100))
-                             (out-w (/ rounded scale))
-                             (out-f (mod rounded scale))
-                             (out-fstr (if (and (fx= places 2) (< out-f 10))
-                                         (cat "0" (str out-f))
-                                         (str out-f))))
-                        (cat (if (and neg (> rounded 0)) "-" "")
-                             (str out-w)
-                             "."
-                             out-fstr)))))))))))))
+  ;; Returns acc * 10^p for a small non-negative digit count p.
+  (def- pow10-loop (p acc)
+    (if (fx<= p 0)
+      acc
+      (pow10-loop (fx- p 1) (* acc 10))))
 
-  ;; Formats a numeric value (f64 or int) rounded to 1 decimal place from its exact decimal representation.
+  ;; Extracts the exact binary expansion of an f64 fraction 0 <= f < 1 as (num . den) with den = 2^k; doubling and
+  ;; subtracting 1.0 are exact in IEEE-754, so this terminates after at most 1074 steps.
+  (def- frac-bits (f num den)
+    (if (f64= f 0.0)
+      (cons num den)
+      (let ((f2 (f64* f 2.0)))
+        (if (f64< f2 1.0)
+          (frac-bits f2 (* num 2) (* den 2))
+          (frac-bits (f64- f2 1.0) (+ (* num 2) 1) (* den 2))))))
+
+  ;; Returns the exact integer part of a finite non-negative f64 times mult; values >= 2^62 (always integers) are
+  ;; halved exactly below f64->int's 64-bit range and scaled back with exact BigInt doubling.
+  (def- f64-int-part (av mult)
+    (if (f64< av 4611686018427387904.0)
+      (* (f64->int av) mult)
+      (f64-int-part (f64* av 0.5) (* mult 2))))
+
+  ;; Renders the exact value ipart + num/den with places decimals, rounding half away from zero at exact ties.
+  (def- fixed-digits (ipart num den places)
+    (let* ((scale (pow10-loop places 1))
+           (scaled (* num scale))
+           (q (/ scaled den))
+           (r (- scaled (* q den)))
+           (q2 (if (>= (* r 2) den) (+ q 1) q))
+           (carry (>= q2 scale))
+           (iout (if carry (+ ipart 1) ipart))
+           (fout (if carry 0 q2)))
+      (cat (str iout) "." (pad-left (str fout) places "0"))))
+
+  ;; Formats x with places decimals, never in exponent form: exact integers (fixnum or BigInt) keep every digit,
+  ;; finite f64 values are rounded once from their exact binary value (half away from zero at exact ties, so
+  ;; 1.25 -> "1.3" while 2.675, stored as 2.67499..., -> "2.67"); NaN/inf print as "nan"/"inf"/"-inf" and a
+  ;; result that rounds to zero carries no minus sign.
+  (def- fmt-f64-fixed (x places)
+    (cond
+      ((numberp x) (cat (str x) "." (repeat "0" places)))
+      ((not (f64p x)) (error "exp.str/fmt-f64: expected an exact integer or f64"))
+      ((not (f64= x x)) "nan")
+      ((f64= x (f64 "inf")) "inf")
+      ((f64= x (f64 "-inf")) "-inf")
+      (t
+       (let* ((neg (f64< x 0.0))
+              (av (if neg (f64- 0.0 x) x))
+              (ipart (f64-int-part av 1))
+              (fr (if (f64< av 4611686018427387904.0)
+                    (frac-bits (f64- av (f64 ipart)) 0 1)
+                    (cons 0 1)))
+              (body (fixed-digits ipart (car fr) (cdr fr) places)))
+         (if (and neg (not (equal body (cat "0." (repeat "0" places)))))
+           (cat "-" body)
+           body)))))
+
+  ;; Formats an exact integer or f64 with exactly 1 decimal place (see fmt-f64-fixed: exact, no exponent form).
   (def fmt-f64-1 (x)
     (fmt-f64-fixed x 1))
 
-  ;; Formats a numeric value (f64 or int) rounded to 2 decimal places from its exact decimal representation.
+  ;; Formats an exact integer or f64 with exactly 2 decimal places (see fmt-f64-fixed: exact, no exponent form).
   (def fmt-f64-2 (x)
     (fmt-f64-fixed x 2))
 
@@ -426,13 +453,26 @@
       (string-join (reverse acc) "  ")
       (fmt-table-sep (cdr widths) (cons (repeat "-" (car widths)) acc))))
 
+  ;; Finds one past the last non-space byte of s (only ASCII 0x20 is trimmed).
+  (def- rtrim-space-idx (s hi)
+    (if (and (fx> hi 0) (fx= (byte s (fx- hi 1)) 32))
+      (rtrim-space-idx s (fx- hi 1))
+      hi))
+
+  ;; Formats one table row and drops trailing spaces, so ragged rows and empty last cells end cleanly.
+  (def- fmt-table-line (row widths)
+    (let* ((line (fmt-table-row row widths nil))
+           (hi (rtrim-space-idx line (len line))))
+      (if (fx= hi (len line)) line (sub line 0 hi))))
+
   ;; Formats every data row in rows against computed column widths.
   (def- fmt-table-rows (rows widths acc)
     (if (null rows)
       (reverse acc)
-      (fmt-table-rows (cdr rows) widths (cons (fmt-table-row (car rows) widths nil) acc))))
+      (fmt-table-rows (cdr rows) widths (cons (fmt-table-line (car rows) widths) acc))))
 
-  ;; Formats headers and rows into an aligned ASCII table with a dashed separator under headers.
+  ;; Formats headers and rows into an aligned ASCII table with a dashed separator under headers; no line ends in
+  ;; spaces, even for ragged rows.
   (def fmt-table (headers rows)
     (if (and (null headers) (null rows))
       ""
@@ -441,15 +481,16 @@
              (body-lines (fmt-table-rows rows widths nil)))
         (if (null headers)
           (string-join body-lines "\n")
-          (string-join (cons (fmt-table-row headers widths nil)
+          (string-join (cons (fmt-table-line headers widths)
                              (cons (fmt-table-sep widths nil) body-lines))
                        "\n")))))
 
   ;; ---- Strict integer parsing ----
 
-  ;; Parses an unsigned base-10 integer (ASCII digits only, supports BigInt), returning nil on invalid input.
+  ;; Parses an unsigned base-10 integer (ASCII digits only, supports BigInt up to 4300 digits so the quadratic
+  ;; BigInt conversion stays bounded), returning nil on invalid or over-long input.
   (def parse-uint (s)
-    (if (and (stringp s) (digits-p s))
+    (if (and (stringp s) (fx<= (len s) 4300) (digits-p s))
       (string-to-number s)
       nil))
 
@@ -458,13 +499,16 @@
     (let ((v (parse-uint s)))
       (if (and v (>= v 1)) v nil)))
 
-  ;; Parses a base-10 integer with optional leading '-' and ASCII digits only (supports BigInt), returning nil if invalid.
+  ;; Parses a base-10 integer with optional leading '-' and ASCII digits only (BigInt up to 4300 digits), returning
+  ;; nil if invalid or over-long.
   (def parse-int-strict (s)
     (if (not (stringp s))
       nil
       (let ((n (len s)))
         (cond
           ((fx= n 0) nil)
+          ((fx> n 4301) nil)
+          ((and (fx= n 4301) (not (fx= (byte s 0) 45))) nil)
           ((fx= (byte s 0) 45)
            (if (and (fx> n 1) (digits-loop s 1 n))
              (string-to-number s)

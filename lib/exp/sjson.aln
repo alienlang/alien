@@ -2,19 +2,49 @@
 ;;; Usage:
 ;;;   (import exp.sjson :as j)
 ;;;   Compile with: build/alien --lib-dir lib --caps none --file app.aln ...
+;;;
+;;; Representation: object -> map (string keys), array -> vec, string -> str, number -> exact int | finite f64,
+;;; true/false/null -> the reserved symbols '__sjson_true / '__sjson_false / '__sjson_null. decode never
+;;; produces symbols, so no JSON document can forge a sentinel (a decoded array such as [3595241] is always a
+;;; vector). encode also accepts Alien t (true) and nil (null); it cannot tell ADT/struct values from plain
+;;; vectors (both are flat vectors at runtime), so convert those explicitly before encoding.
 
 (module exp.sjson
-  (export SJsonAtom SJNull SJTrue SJFalse sjsonatom-p sjnull-p sjtrue-p sjfalse-p
+  (export SJNull SJTrue SJFalse sjsonatom-p sjnull-p sjtrue-p sjfalse-p
           json-null json-true json-false
           json-null-p json-true-p json-false-p json-bool-p json-bool
           json-escape encode encode-pretty decode
           jget-str jget-int jget-f64 jget-bool jget-map jget-vec)
 
-  ;; Algebraic sentinel type so JSON null/true/false never collide with Alien nil, t, or symbols.
-  (data SJsonAtom
-    (SJNull)
-    (SJTrue)
-    (SJFalse))
+  ;; ---- Sentinels (reserved symbols: never constructible from JSON input) ----
+
+  ;; Returns the JSON null sentinel (the reserved symbol '__sjson_null; kept under its former ADT name).
+  (def SJNull ()
+    '__sjson_null)
+
+  ;; Returns the JSON true sentinel (the reserved symbol '__sjson_true; kept under its former ADT name).
+  (def SJTrue ()
+    '__sjson_true)
+
+  ;; Returns the JSON false sentinel (the reserved symbol '__sjson_false; kept under its former ADT name).
+  (def SJFalse ()
+    '__sjson_false)
+
+  ;; Returns t iff x is the JSON null sentinel symbol.
+  (def sjnull-p (x)
+    (eq x '__sjson_null))
+
+  ;; Returns t iff x is the JSON true sentinel symbol.
+  (def sjtrue-p (x)
+    (eq x '__sjson_true))
+
+  ;; Returns t iff x is the JSON false sentinel symbol.
+  (def sjfalse-p (x)
+    (eq x '__sjson_false))
+
+  ;; Returns t iff x is any of the three JSON sentinels (null, true, false).
+  (def sjsonatom-p (x)
+    (or (sjnull-p x) (sjtrue-p x) (sjfalse-p x)))
 
   ;; ---- Value constructors & predicates ----
 
@@ -46,9 +76,12 @@
   (def json-bool-p (x)
     (or (sjtrue-p x) (sjfalse-p x)))
 
-  ;; Converts an Alien truthy/falsy value to the canonical JSON true or false sentinel.
+  ;; Converts an Alien truthiness to JSON true/false: nil and the JSON false/null sentinels map to false (so it is
+  ;; idempotent on JSON booleans), every other value to true.
   (def json-bool (x)
-    (if x (SJTrue) (SJFalse)))
+    (if (or (null x) (sjfalse-p x) (sjnull-p x))
+      (SJFalse)
+      (SJTrue)))
 
   ;; ---- UTF-8 & escaping helpers ----
 
@@ -144,12 +177,30 @@
               (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
                 (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) acc2)))))))))
 
-  ;; Escapes string s for safe inclusion inside a JSON string literal (without outer quotes).
+  ;; Escapes string s for inclusion inside a JSON string literal (without outer quotes). Lossy on invalid UTF-8:
+  ;; each invalid byte becomes \u00XX (encode rejects such strings instead).
   (def json-escape (s)
     (let ((n (len s)))
       (if (fx= n 0)
         ""
         (json-escape-loop s 0 n 0 nil))))
+
+  ;; Tests whether s[i..n) is strictly valid RFC 3629 UTF-8 (no overlongs, surrogates, or code points > U+10FFFF).
+  (def- utf8-valid-loop (s i n)
+    (cond
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (utf8-valid-loop s (fx+ i 1) n))
+      (t
+       (let ((ul (utf8-len s i n)))
+         (if (fx= ul 0)
+           nil
+           (utf8-valid-loop s (fx+ i ul) n))))))
+
+  ;; Escapes a string for encode, raising on invalid UTF-8 so encoding never silently rewrites bytes.
+  (def- encode-str (s)
+    (if (utf8-valid-loop s 0 (len s))
+      (json-escape s)
+      (error "exp.sjson/encode: string is not valid UTF-8")))
 
   ;; ---- JSON encoding ----
 
@@ -195,17 +246,18 @@
                  (c2 (if pretty (cons (make-spaces indent) c1) c1)))
             (->>
               (cons (if pretty "\": " "\":")
-                    (cons (json-escape k) (cons "\"" c2)))
+                    (cons (encode-str k) (cons "\"" c2)))
               (encode-chunks (get m k) pretty indent depth)
               (encode-map-items m (cdr ks) nil pretty indent depth)))))))
 
-  ;; Appends RFC 8259 JSON text fragments for value v onto the reversed chunk accumulator (depth <= 128).
+  ;; Appends RFC 8259 JSON text fragments for value v onto the reversed chunk accumulator (depth <= 128). nil is
+  ;; JSON null; non-empty lists, other symbols, pairs and invalid UTF-8 strings raise errors.
   (def- encode-chunks (v pretty indent depth chunks)
     (cond
       ((or (sjnull-p v) (null v)) (cons "null" chunks))
       ((or (sjtrue-p v) (eq v t)) (cons "true" chunks))
       ((sjfalse-p v) (cons "false" chunks))
-      ((stringp v) (cons "\"" (cons (json-escape v) (cons "\"" chunks))))
+      ((stringp v) (cons "\"" (cons (encode-str v) (cons "\"" chunks))))
       ((numberp v) (cons (str v) chunks))
       ((f64p v)
        (if (f64-finite-p v)
@@ -235,6 +287,7 @@
                (if pretty
                  (cons "}" (cons (make-spaces indent) (cons "\n" c2)))
                  (cons "}" c2)))))))
+      ((pairp v) (error "exp.sjson/encode: lists are not JSON values (use vec for arrays)"))
       (t (error "exp.sjson/encode: unsupported value type for JSON encoding"))))
 
   ;; Encodes an Alien value into compact RFC 8259 JSON with sorted object keys.
@@ -364,7 +417,8 @@
   (def- parse-string (s i n)
     (parse-str-loop s i n i nil))
 
-  ;; Parses optional exponent and finalizes an exact integer or finite f64 for a validated JSON number.
+  ;; Parses optional exponent and finalizes an exact integer or finite f64 for a validated JSON number; integer
+  ;; literals over 4300 digits are rejected (the BigInt conversion is quadratic, so this keeps decode linear).
   (def- parse-num-exp (s start p3 n is-float)
     (if (and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))
       (let* ((pe1 (fx+ p3 1))
@@ -385,7 +439,10 @@
             (if (f64-finite-p fv)
               (cons 'ok (cons fv p3))
               (cons 'err (cat "sjson: number overflows f64 range at offset " (str start)))))
-          (cons 'ok (cons (string-to-number tok) p3))))))
+          (let ((ndig (if (fx= (byte tok 0) 45) (fx- (len tok) 1) (len tok))))
+            (if (fx> ndig 4300)
+              (cons 'err (cat "sjson: integer literal exceeds 4300 digits at offset " (str start)))
+              (cons 'ok (cons (string-to-number tok) p3))))))))
 
   ;; Parses optional fractional part after the validated integer digits of a JSON number.
   (def- parse-num-frac (s start p2 n)
@@ -439,7 +496,8 @@
         ((fx= (byte s p0) 93) (cons 'ok (cons (vec) (fx+ p0 1))))
         (t (parse-array-loop s p0 n depth nil)))))
 
-  ;; Tail-recursively parses comma-separated JSON object string-key/value pairs into a HAMT map.
+  ;; Tail-recursively parses comma-separated JSON object string-key/value pairs into a HAMT map, rejecting duplicate
+  ;; keys (I-JSON, RFC 7493) so parsers cannot disagree about which value wins.
   (def- parse-object-loop (s i n depth m)
     (if (or (fx>= i n) (not (fx= (byte s i) 34)))
       (cons 'err (cat "sjson: expected string key in object at offset " (str i)))
@@ -452,19 +510,21 @@
               (cons 'err (cat "sjson: expected ':' after object key at offset " (str p1)))
               (let* ((p2 (skip-ws s (fx+ p1 1) n))
                      (vr (parse-value s p2 n depth)))
-                (if (not (eq (car vr) 'ok))
-                  vr
-                  (let* ((m2 (put m k (car (cdr vr))))
-                         (p3 (skip-ws s (cdr (cdr vr)) n)))
-                    (cond
-                      ((fx>= p3 n) (cons 'err "sjson: unterminated object"))
-                      ((fx= (byte s p3) 125) (cons 'ok (cons m2 (fx+ p3 1))))
-                      ((fx= (byte s p3) 44)
-                       (let ((p4 (skip-ws s (fx+ p3 1) n)))
-                         (if (or (fx>= p4 n) (fx= (byte s p4) 125))
-                           (cons 'err (cat "sjson: trailing comma or unexpected end in object at offset " (str p3)))
-                           (parse-object-loop s p4 n depth m2))))
-                      (t (cons 'err (cat "sjson: expected ',' or '}' in object at offset " (str p3))))))))))))))
+                (cond
+                  ((not (eq (car vr) 'ok)) vr)
+                  ((has m k) (cons 'err (cat "sjson: duplicate object key at offset " (str i))))
+                  (t
+                   (let* ((m2 (put m k (car (cdr vr))))
+                          (p3 (skip-ws s (cdr (cdr vr)) n)))
+                     (cond
+                       ((fx>= p3 n) (cons 'err "sjson: unterminated object"))
+                       ((fx= (byte s p3) 125) (cons 'ok (cons m2 (fx+ p3 1))))
+                       ((fx= (byte s p3) 44)
+                        (let ((p4 (skip-ws s (fx+ p3 1) n)))
+                          (if (or (fx>= p4 n) (fx= (byte s p4) 125))
+                            (cons 'err (cat "sjson: trailing comma or unexpected end in object at offset " (str p3)))
+                            (parse-object-loop s p4 n depth m2))))
+                       (t (cons 'err (cat "sjson: expected ',' or '}' in object at offset " (str p3)))))))))))))))
 
   ;; Parses a JSON object starting immediately after '{' at incremented nesting depth.
   (def- parse-object (s i n depth)

@@ -146,6 +146,29 @@
        (ok (cat "-" short)))
       (t (err (cat "invalid short flag for --" name ": " short)))))
 
+  ;; Validates an option default against its kind, returning (ok . normalized) or (err . msg): flags take nil/t,
+  ;; str a string, multi-str a list of strings, and int/pos-int/f64 a value of that kind or a string its parser
+  ;; accepts (an exact-integer f64 default is widened to f64); nil is always allowed.
+  (def- check-default (name kind default)
+    (let ((bad (err (cat "invalid default for --" name ": " (format-sexp default)))))
+      (cond
+        ((null default) (ok nil))
+        ((eq kind 'flag) (if (eq default t) (ok t) bad))
+        ((eq kind 'str) (if (stringp default) (ok default) bad))
+        ((eq kind 'multi-str) (if (validate-args-strings default) (ok default) bad))
+        ((stringp default)
+         (let ((pr (parse-typed-val (cat "--" name " default") kind default)))
+           (if (ok-p pr) pr bad)))
+        ((eq kind 'int) (if (numberp default) (ok default) bad))
+        ((eq kind 'pos-int) (if (and (numberp default) (>= default 1)) (ok default) bad))
+        ((eq kind 'f64)
+         (let ((v (cond
+                    ((f64p default) default)
+                    ((numberp default) (f64 default))
+                    (t nil))))
+           (if (and v (f64= (f64- v v) (f64- v v))) (ok v) bad)))
+        (t bad))))
+
   ;; Validates and indexes option specs into (by-long by-short init-vals) maps.
   (def- index-specs-loop (specs by-long by-short vals)
     (cond
@@ -173,14 +196,17 @@
                 (let ((sr (normalize-short short-raw name)))
                   (if (not (ok-p sr))
                     sr
-                    (let ((sh (cdr sr)))
-                      (if (and sh (has by-short sh))
-                        (err (cat "duplicate short flag: " sh))
-                        (let* ((entry (vec name kind sh default))
-                               (bl2 (put by-long name entry))
-                               (bs2 (if sh (put by-short sh entry) by-short))
-                               (v2 (put vals name default)))
-                          (index-specs-loop (cdr specs) bl2 bs2 v2))))))))))))))
+                    (let ((sh (cdr sr))
+                          (dr (check-default name kind default)))
+                      (cond
+                        ((and sh (has by-short sh)) (err (cat "duplicate short flag: " sh)))
+                        ((not (ok-p dr)) dr)
+                        (t
+                         (let* ((entry (vec name kind sh (cdr dr)))
+                                (bl2 (put by-long name entry))
+                                (bs2 (if sh (put by-short sh entry) by-short))
+                                (v2 (put vals name (cdr dr))))
+                           (index-specs-loop (cdr specs) bl2 bs2 v2)))))))))))))))
 
   ;; ---- Value parsing & option application ----
 
@@ -238,6 +264,25 @@
       ((and (equal sh "-h") (not (has by-long "help"))) (vec "help" 'flag "-h" nil))
       (t nil)))
 
+  ;; Tests whether base names a declared flag, so --no-<base> can turn it off (needed for flags defaulting to t).
+  (def- negatable-flag-p (base by-long)
+    (and (has by-long base) (eq (at (get by-long base) 1) 'flag)))
+
+  ;; Tests whether tok is "--" or names a known option (declared or built-in --long[=v], --no-<flag>, or -x[...]),
+  ;; so a value-taking option never swallows the next option as its separate-token value.
+  (def- option-token-p (tok by-long by-short)
+    (let ((nt (len tok)))
+      (cond
+        ((equal tok "--") t)
+        ((and (fx> nt 2) (s/starts-with tok "--"))
+         (let* ((eq-i (s/index-of tok "="))
+                (name (sub tok 2 (if (fx>= eq-i 0) eq-i nt))))
+           (or (not (null (lookup-long name by-long)))
+               (and (s/starts-with name "no-") (negatable-flag-p (sub name 3 (len name)) by-long)))))
+        ((and (fx>= nt 2) (fx= (byte tok 0) 45) (not (fx= (byte tok 1) 45)))
+         (not (null (lookup-short (sub tok 0 2) by-short by-long))))
+        (t nil))))
+
   ;; Main tail-recursive argument scanner handling long, short, attached, '=', '--', and positional tokens.
   (def- parse-args-loop (args by-long by-short vals multi-rev pos-rev)
     (if (null args)
@@ -258,6 +303,8 @@
                       (raw (sub tok (fx+ eq-i 1) nt))
                       (entry (lookup-long name by-long)))
                  (cond
+                   ((and (null entry) (s/starts-with name "no-") (negatable-flag-p (sub name 3 (len name)) by-long))
+                    (err (cat "flag --" name " does not take a value")))
                    ((null entry) (err (cat "unknown option: --" name)))
                    ((eq (at entry 1) 'flag)
                     (err (cat "flag --" name " does not take a value")))
@@ -271,10 +318,12 @@
                (let* ((name (sub tok 2 nt))
                       (entry (lookup-long name by-long)))
                  (cond
+                   ((and (null entry) (s/starts-with name "no-") (negatable-flag-p (sub name 3 (len name)) by-long))
+                    (parse-args-loop rest by-long by-short (put vals (sub name 3 (len name)) nil) multi-rev pos-rev))
                    ((null entry) (err (cat "unknown option: --" name)))
                    ((eq (at entry 1) 'flag)
                     (parse-args-loop rest by-long by-short (put vals name t) multi-rev pos-rev))
-                   ((null rest)
+                   ((or (null rest) (option-token-p (car rest) by-long by-short))
                     (err (cat "missing value for option --" name)))
                    (t
                     (let ((ar (apply-opt-val name (at entry 1) (cat "--" name) (car rest) vals multi-rev)))
@@ -290,7 +339,8 @@
                 (cond
                   ((eq (at entry 1) 'flag)
                    (parse-args-loop rest by-long by-short (put vals (at entry 0) t) multi-rev pos-rev))
-                  ((null rest) (err (cat "missing value for option " sh)))
+                  ((or (null rest) (option-token-p (car rest) by-long by-short))
+                   (err (cat "missing value for option " sh)))
                   (t
                    (let ((ar (apply-opt-val (at entry 0) (at entry 1) sh (car rest) vals multi-rev)))
                      (if (not (ok-p ar))
@@ -298,8 +348,11 @@
                        (parse-args-loop (cdr rest) by-long by-short (car (cdr ar)) (cdr (cdr ar)) pos-rev))))))
                ((eq (at entry 1) 'flag)
                 (err (cat "flag " sh " does not take a value: " tok)))
+               ((equal tok (cat sh "="))
+                (err (cat "empty value for option " sh "=")))
                (t
-                (let* ((raw (sub tok 2 nt))
+                (let* ((raw0 (sub tok 2 nt))
+                       (raw (if (fx= (byte raw0 0) 61) (sub raw0 1 (len raw0)) raw0))
                        (ar (apply-opt-val (at entry 0) (at entry 1) sh raw vals multi-rev)))
                   (if (not (ok-p ar))
                     ar
@@ -307,7 +360,9 @@
           (t
            (parse-args-loop rest by-long by-short vals multi-rev (cons tok pos-rev)))))))
 
-  ;; Parses CLI string args per specs into (ok . map) with "_pos"/"help" or (err . msg); rejects empty --opt= while allowing --opt "".
+  ;; Parses CLI string args per specs into (ok . map) with "_pos"/"help" or (err . msg); rejects empty --opt= while
+  ;; allowing --opt "". A separate-token value may not be "--" or a known option (use --opt=VALUE for such values),
+  ;; -o=VALUE strips the '=', --no-<flag> clears a flag, and defaults are validated against their kinds.
   (def parse-args (args specs)
     (if (not (validate-args-strings args))
       (err "exp.cli/parse-args: args must be a proper list of strings")
@@ -345,10 +400,10 @@
         (cat "  " sh-norm ", --" name meta)
         (cat "      --" name meta))))
 
-  ;; Formats the right description/default column for one option spec.
-  (def- fmt-opt-rhs (kind default opt-desc)
+  ;; Formats the right description/default column for one option spec (flags defaulting to t name --no-<flag>).
+  (def- fmt-opt-rhs (name kind default opt-desc)
     (let* ((def-str (cond
-                      ((eq kind 'flag) (if default "(default: true)" ""))
+                      ((eq kind 'flag) (if default (cat "(default: true; --no-" name " disables)") ""))
                       ((null default) "")
                       ((stringp default) (cat "(default: \"" default "\")"))
                       (t (cat "(default: " (str default) ")"))))
@@ -376,7 +431,7 @@
              (default (nth 3 sp))
              (opt-desc (if (fx>= (length sp) 5) (nth 4 sp) nil))
              (row (cons (fmt-opt-lhs name kind sh-norm)
-                        (fmt-opt-rhs kind default opt-desc))))
+                        (fmt-opt-rhs name kind default opt-desc))))
         (build-usage-rows (cdr specs)
           (or has-help (equal name "help"))
           (or has-short-h (and sh-norm (equal sh-norm "-h")))
