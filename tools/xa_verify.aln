@@ -1273,6 +1273,8 @@
       (equal hn "setq") (equal hn "defvar") (equal hn "while") (equal hn "with-arena")
       (equal hn "catch-return") (equal hn "return-val") (equal hn "values")
       (equal hn "future") (equal hn "map") (equal hn "->>")
+      (equal hn "quasiquote") (equal hn "unquote") (equal hn "unquote-splicing")
+      (equal hn "defmacro")
       (equal hn "requires") (equal hn "ensures") (equal hn "decreases")
       (equal hn "law") (equal hn "bidi-law") (equal hn "verify-theorem")
       (equal hn "nil") (equal hn "t")))
@@ -6475,6 +6477,54 @@
          (s2 (xan-st-add-eq-int (cdr lr) (xan-lin-add (xan-lin-var (car lr)) (xan-lin-const (- 0 n))))))
     (cons t (list (vec vid 'vec s2)))))
 
+(def xan-vc-eval-or-split-brs (brs tbr-acc fst-acc)
+  (if (null brs)
+    (cons t (cons (reverse tbr-acc) (reverse fst-acc)))
+    (let* ((b (car brs))
+           (vid (at b 0))
+           (k (at b 1))
+           (s1 (at b 2)))
+      (if (not (eq k 'bool))
+        (xan-err-cat "Expected bool operand in value-position 'or', got " (str k))
+        (xan-let-ok ((t-pr (xan-vc-prune-states (list (xan-st-add-tne s1 vid (xan-st-false-id))) nil))
+                     (f-pr (xan-vc-prune-states (list (xan-st-add-teq s1 vid (xan-st-false-id))) nil)))
+          (let ((tbrs (xan-vc-sts-to-brs t-pr vid 'bool nil)))
+            (xan-vc-eval-or-split-brs (cdr brs)
+              (xan-rev-append tbrs tbr-acc)
+              (xan-rev-append f-pr fst-acc))))))))
+
+(def xan-vc-eval-or-on-sts (args env sts genv exp-k acc)
+  (if (null sts)
+    (cons t (reverse acc))
+    (xan-let-ok ((r (xan-vc-eval-or args env (car sts) genv exp-k)))
+      (xan-vc-eval-or-on-sts args env (cdr sts) genv exp-k (xan-rev-append r acc)))))
+
+(def xan-vc-eval-or (args env st genv exp-k)
+  (cond
+    ((null args) (cons t (list (vec (xan-st-false-id) 'bool st))))
+    ((null (cdr args)) (xan-vc-eval (car args) env st genv exp-k))
+    (t
+     (xan-let-ok ((er (xan-vc-eval (car args) env st genv nil))
+                  (sp (xan-vc-eval-or-split-brs er nil nil))
+                  (fbrs (xan-vc-eval-or-on-sts (cdr args) env (cdr sp) genv exp-k nil)))
+       (cons t (xan-append-fast (car sp) fbrs))))))
+
+(def xan-vc-eval-and-on-sts (args env sts genv exp-k acc)
+  (if (null sts)
+    (cons t (reverse acc))
+    (xan-let-ok ((r (xan-vc-eval-and args env (car sts) genv exp-k)))
+      (xan-vc-eval-and-on-sts args env (cdr sts) genv exp-k (xan-rev-append r acc)))))
+
+(def xan-vc-eval-and (args env st genv exp-k)
+  (cond
+    ((null args) (cons t (list (vec (xan-st-true-id) 'bool st))))
+    ((null (cdr args)) (xan-vc-eval (car args) env st genv exp-k))
+    (t
+     (xan-let-ok ((cr (xan-vc-eval-cond (car args) env st genv))
+                  (tbrs (xan-vc-eval-and-on-sts (cdr args) env (car cr) genv exp-k nil))
+                  (fbrs (xan-vc-eval-on-sts nil env (cdr cr) genv exp-k nil)))
+       (cons t (xan-append-fast tbrs fbrs))))))
+
 ;; Main Symbolic Expression Evaluator -> (cons t (list (vec val-id kind st))) | (cons nil err)
 (def xan-vc-eval (expr env st genv exp-k)
   (cond
@@ -6531,21 +6581,15 @@
          ((eq hd '__xa_vec_lit)
           (xan-vc-eval-vec-lit st alen))
          ;; and/or as VALUES return an operand (runtime: first falsy / first truthy operand),
-         ;; not t/nil; a bool-kind operand may hold any truthy value, so desugar to if.
-         ((and (eq hd 'and) (fx= alen 0)) (cons t (list (vec (xan-st-true-id) 'bool st))))
-         ((and (eq hd 'or) (fx= alen 0)) (cons t (list (vec (xan-st-false-id) 'bool st))))
-         ((and (or (eq hd 'and) (eq hd 'or)) (fx= alen 1))
-          (xan-vc-eval (car args) env st genv exp-k))
+         ;; not t/nil; evaluate directly on term IDs with no synthetic AST bindings (hygienic).
          ((eq hd 'and)
-          (xan-vc-eval (list 'if (car args) (cons 'and (cdr args)) nil) env st genv exp-k))
+          (xan-vc-eval-and args env st genv exp-k))
          ((eq hd 'or)
-          (xan-vc-eval (list 'let (list (list '__xan_or (car args)))
-                             (list 'if '__xan_or '__xan_or (cons 'or (cdr args))))
-                       env st genv exp-k))
+          (xan-vc-eval-or args env st genv exp-k))
          ;; Condition-producing ops materialized as bool value
          ((or (eq hd '<) (eq hd '<=) (eq hd '>) (eq hd '>=) (eq hd '=)
               (eq hd 'fx<) (eq hd 'fx<=) (eq hd 'fx>) (eq hd 'fx>=) (eq hd 'fx=)
-              (eq hd 'equal) (eq hd 'eq) (eq hd 'not) (eq hd 'and) (eq hd 'or)
+              (eq hd 'equal) (eq hd 'eq) (eq hd 'not)
               (eq hd 'null) (eq hd 'pairp))
           (xan-let-ok ((cr (xan-vc-eval-cond expr env st genv)))
             (let ((tbrs (xan-vc-sts-to-brs (car cr) (xan-st-true-id) 'bool nil))
@@ -8710,6 +8754,36 @@
         (xan-st-all-rejected-not (cdr srcs) (fx+ idx 1))
         (cons nil (cat "case #" (str idx) " unexpectedly FAILED (" (str (cdr r)) "): " (car srcs)))))))
 
+(def xan-st-r5-or-hygiene () (!io !try)
+  (let* ((ok-src
+           (cat
+             "(def hygiene-or-false ((__xan_or bool)) -> i64\n"
+             "  (requires (not __xan_or))\n"
+             "  (ensures (= result 0))\n"
+             "  (let ((r (or nil __xan_or))) (if r 1 0)))\n"
+             "(def hygiene-or-true ((__xan_or bool)) -> i64\n"
+             "  (requires __xan_or)\n"
+             "  (ensures (= result 1))\n"
+             "  (let ((r (or nil __xan_or))) (if r 1 0)))\n"
+             "(def hygiene-or-3 ((__xan_or bool) (b bool)) -> i64\n"
+             "  (requires __xan_or)\n"
+             "  (ensures (= result 1))\n"
+             "  (let ((r (or nil b __xan_or))) (if r 1 0)))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             "(def capture-or ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil __xan_or))) (if r 1 0)))"
+             "(def oob-via-or ((__xan_or bool)) -> i64 (let ((v (i64-vec-make 1 42)) (r (or nil __xan_or))) (if r (i64-vec-ref v 99) 0)))"
+             "(def capture-or-nested ((__xan_or bool)) -> i64 (ensures (= result 0)) (let ((r (or nil (or nil __xan_or)))) (if r 1 0)))"
+             "(def bad-thread-dm ((x i64)) -> i64 (->> x (defmacro a)))"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         (ok (and (car ok-r) (car bad-r))))
+    (xan-st-report "r5-or-hygiene-fail-closed" ok
+      (cond
+        (ok "R5-4 hygienic value-position or: capture-or & oob-via-or fail closed, valid __xan_or specs pass")
+        ((null (car ok-r)) (cat "valid hygiene-or failed: " (cdr ok-r)))
+        (t (cdr bad-r))))))
+
 ;; Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
@@ -8722,7 +8796,8 @@
          (p7 (xan-st-opt-equiv))
          (p8 (xan-st-reader))
          (p9 (xan-st-call-graph))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9))
+         (p10 (xan-st-r5-or-hygiene))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))
