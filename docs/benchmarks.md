@@ -20,7 +20,7 @@ Head-to-head benchmark charts and auto-updated tables comparing **6 languages** 
 
 ## 1. Overview & Methodology
 
-All 5 charts and all tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.py`](../scripts/update-bench-docs.py).
+All 5 charts and all tables in Sections 2–5 are generated automatically from [`bench/results.json`](../bench/results.json) and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json) by [`scripts/update-bench-docs.aln`](../scripts/update-bench-docs.aln) (pure Alien, zero Python).
 
 - **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
 - **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, `pmap`, scoped `with-arena`, and static zero-libc ELF64 emission.
@@ -184,16 +184,16 @@ Extended measurements covering AVX2+FMA3 SIMD kernels, affine FBIP mutation, per
 Running `make bench` or `make verify` automatically refreshes the SVG charts and delimited Markdown tables whenever full results are written:
 
 ```bash
-make all                  # Build self-hosted compiler + all 12 native tools
+make all                  # Build self-hosted compiler + all 14 native tools
 make bench                # Workloads 1-4 (writes bench/results.json + updates charts/docs)
 make verify               # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
 make update-bench-docs    # Regenerate docs/assets/bench-*.svg + README.md + docs/benchmarks.md
 ```
 
-Check whether committed charts and tables match the latest JSON data (zero external dependencies; stdlib-only Python 3):
+Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
 
 ```bash
-python3 scripts/update-bench-docs.py --check
+./scripts/update-bench-docs.aln --check
 ```
 
-To run `bench/run_bench.sh` or `bench/verify/run_verify.sh` without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.
+To run `./bench/run_bench.aln` or `./bench/verify/run_verify.aln` without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.

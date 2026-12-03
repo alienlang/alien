@@ -1,7 +1,7 @@
 # (\ /) Alien -- Agent Language: Immutable, Effect-safe, Native
-# Day-to-day toolchain (compile, link, test, fmt, render, eval, native verifier): zero gcc, zero as/ld, zero libc,
-# zero Python. Two stated exceptions: the one-time cold `make bootstrap` needs a C11 compiler + libm, and
-# `make verify` needs python3 + lean (it fails closed without them).
+# Day-to-day toolchain (compile, link, test, fmt, render, eval, native verifier, script runner): zero gcc, zero as/ld,
+# zero libc, zero Python. Two stated exceptions: the one-time cold `make bootstrap` needs a C11 compiler + libm, and
+# `make verify` needs lean (it fails closed without it; zero python3).
 
 CC ?= cc
 COMPILER ?= build/alien-compiler
@@ -27,14 +27,45 @@ cache_store() { ctmp=$$(mktemp "$$cache_dir/.tmp.XXXXXX") || return 1; stmp=$$(m
 cache_fetch() { tmp=$$(mktemp "$$3"); if cp -P -- "$$1" "$$tmp" 2>/dev/null && [ -f "$$1.sha256" ] && [ ! -L "$$1.sha256" ] && [ "$$(cat -- "$$1.sha256" 2>/dev/null)" = "$$(sha256sum -- "$$tmp" | cut -d' ' -f1)" ] && chmod 755 -- "$$tmp" && mv -f -- "$$tmp" "$$2"; then tmp=""; return 0; fi; rm -f -- "$$tmp"; tmp=""; echo "[CACHE] entry $$1 failed its sha256 check (missing/corrupt sidecar); rebuilding" >&2; return 1; }; \
 comp_sha() { _cid=$$(stat -Lc '%d.%i.%s.%y.%z' -- "$$1" 2>/dev/null | tr ' :+/' '____'); _cf="$$2/.comp-sha.$$_cid"; if [ -n "$$_cid" ] && [ -f "$$_cf" ] && [ ! -L "$$_cf" ]; then _cs=$$(cat -- "$$_cf" 2>/dev/null || true); case "$$_cs" in *[!0-9a-f]*) ;; *) if [ "$${\#_cs}" = 64 ]; then printf '%s' "$$_cs"; return 0; fi ;; esac; fi; _cs=$$(sha256sum -- "$$1" | cut -d' ' -f1); if [ -n "$$_cid" ]; then _ct=$$(mktemp "$$2/.tmp.cs.XXXXXX" 2>/dev/null || true); if [ -n "$$_ct" ]; then if printf '%s\n' "$$_cs" > "$$_ct" && chmod 600 -- "$$_ct" && mv -f -- "$$_ct" "$$_cf" 2>/dev/null; then _ct=""; else rm -f -- "$$_ct"; _ct=""; fi; fi; fi; printf '%s' "$$_cs"; }
 
+TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH
+
+SCRIPT_CACHE_SH = cache_dir="$(BUILD_CACHE_DIR)"; \
+if [ "$(NO_CACHE)" = "1" ]; then \
+	export ALIEN_SCRIPT_NO_CACHE=1; \
+elif [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
+	$(CACHE_SH); \
+	uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+	if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
+	   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+	   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
+		cache_mark "$$cache_dir" "$$fresh"; \
+		case "$$cache_dir" in /*) ALIEN_SCRIPT_CACHE="$$cache_dir/scripts" ;; *) ALIEN_SCRIPT_CACHE="$(CURDIR)/$$cache_dir/scripts" ;; esac; \
+		export ALIEN_SCRIPT_CACHE; \
+	else \
+		export ALIEN_SCRIPT_NO_CACHE=1; \
+	fi; \
+else \
+	export ALIEN_SCRIPT_NO_CACHE=1; \
+fi
+
+define run-render-src
+set -eu; $(SCRIPT_CACHE_SH); \
+if [ "$(NO_CACHE)" = "0" ]; then \
+	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" ./scripts/render-src.aln -j "$(RENDER_JOBS)"; \
+else \
+	rst=$$(mktemp -d); trap 'rm -rf -- "$$rst"' EXIT; trap 'exit 1' HUP INT TERM; chmod 700 -- "$$rst"; \
+	PATH="$(TOOL_PATH)" RENDER_BIN=build/alien-render STAMP_DIR="$$rst" ./scripts/render-src.aln --force -j "$(RENDER_JOBS)"; \
+fi
+endef
+
 .PHONY: all check deps compiler compiler-fast tools render-src test fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m5a-selftest air-m5b-selftest check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
-	@if [ "$(NO_RENDER)" = "0" ]; then RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" sh scripts/render-src.sh -j "$(RENDER_JOBS)"; fi
+	@if [ "$(NO_RENDER)" = "0" ]; then $(run-render-src); fi
 
 # Incrementally render all modular .aln sources to py/js/ts/rust/go/erlang under src_rendered/
-render-src: build/alien-render
-	@RENDER_BIN=build/alien-render STAMP_DIR="$(BUILD_CACHE_DIR)/render-stamps" sh scripts/render-src.sh -j "$(RENDER_JOBS)"
+render-src: build/alien-compiler build/alien build/alien-render build/alien-run
+	@$(run-render-src)
 
 build:
 	@mkdir -p build
@@ -145,8 +176,8 @@ if [ "$$hit" = "0" ]; then \
 fi
 endef
 
-# Build all 13 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
-tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run
+# Build all 14 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
+tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
 
 build/alien: tools/xa_cli.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
@@ -187,6 +218,39 @@ build/alien-fmt: tools/xa_fmt.aln $(COMPILER) | build
 build/alien-run: tools/xa_run.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
+RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
+build/alien-runner: $(RUNNER_SRCS) build/alien $(COMPILER) | build
+	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
+	tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; staging=""; uid=""; $(CACHE_SH); \
+	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	if [ "$(NO_CACHE)" = "0" ] && [ -n "$$cache_dir" ] && [ ! -L "$$cache_dir" ]; then \
+		uid=$$(id -u); fresh=0; [ -e "$$cache_dir" ] || fresh=1; \
+		if mkdir -p -m 700 -- "$$cache_dir" 2>/dev/null && \
+		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
+			cache_ok=1; cache_mark "$$cache_dir" "$$fresh"; \
+			c_sha=$$(comp_sha "$(COMPILER)" "$$cache_dir"); \
+			a_sha=$$(comp_sha "build/alien" "$$cache_dir"); \
+			s_sha=$$(sha256sum -- $(RUNNER_SRCS) | sha256sum | cut -d' ' -f1); \
+			ckey=$$(printf 'tool-v1\n%s\n%s\nalien-runner\n%s\n' "$$c_sha" "$$a_sha" "$$s_sha" | sha256sum | cut -d' ' -f1); \
+			cpath="$$cache_dir/tool-$$ckey"; \
+			if [ -f "$$cpath" ] && [ ! -L "$$cpath" ] && [ -x "$$cpath" ] && [ "$$(stat -c %u -- "$$cpath" 2>/dev/null)" = "$$uid" ]; then \
+				if cache_fetch "$$cpath" "$@" build/.toolc.XXXXXX; then hit=1; fi; \
+			fi; \
+		fi; \
+	fi; \
+	if [ "$$hit" = "0" ]; then \
+		staging=$$(mktemp -d build/.tool.XXXXXX); \
+		build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool"; \
+		if [ "$$cache_ok" = "1" ] && [ -n "$$cpath" ] && \
+		   [ -d "$$cache_dir" ] && [ ! -L "$$cache_dir" ] && \
+		   [ "$$(stat -c '%u:%a' -- "$$cache_dir" 2>/dev/null)" = "$$uid:700" ]; then \
+			cache_store "$$staging/tool" "$$cpath" || true; \
+		fi; \
+		mv -- "$$staging/tool" "$@"; \
+	fi
+
 # Keep the generation rule available to native and cold bootstrap builds.
 # An explicit assembly request also checks a newer, independently edited aggregate.
 ifneq ($(filter assemble,$(MAKECMDGOALS)),)
@@ -208,7 +272,7 @@ src/xa_compiler_all.aln: $(COMPILER_MODULES) Makefile
 assemble: src/xa_compiler_all.aln
 
 # Regenerate the pre-lowered Alien-S artifact (generated region at the end of src/xa_rt_prims.aln) from the registry with the
-# LIVE frontend, then re-assemble. Run it after any change to the Alien-S registry or frontend; tests/alien_s_selftest.sh
+# LIVE frontend, then re-assemble. Run it after any change to the Alien-S registry or frontend; tests/run_alien_s_selftest.aln
 # fails if the committed artifact is stale. Needs a working $(COMPILER) (the cold bootstrap does not: it reads the committed text).
 .PHONY: lowered
 lowered: | build
@@ -227,69 +291,64 @@ lowered-check:
 
 # Dependency preflight: compiled programs and the compiler need only the Linux kernel; the dev tooling (XAO cache, test
 # runner) also assumes a POSIX sh + coreutils/findutils (sh, find, stat, mkdir, touch, mktemp, timeout, sha256sum, realpath,
-# id, getent, cat/grep/sed/awk/sort). Exceptions: cold bootstrap needs cc; make verify needs python3 + lean. as/ld/objdump, python3, node,
-# gcc, rustc/cargo, lean and make are OPTIONAL; checks needing a missing tool print
+# id, getent, cat/grep/sed/awk/sort). Exceptions: cold bootstrap needs cc; make verify needs lean (zero python3). as/ld/objdump,
+# python3, node, gcc, rustc/cargo, lean and make are OPTIONAL; checks needing a missing tool print
 # "[SKIP] <check>: <tool> not found" (never PASS). `make` itself is optional too: on hosts
-# without it run `sh tools/run_tests.sh [-j N] [deps|test|examples|verify|all|fuzz]` (POSIX sh, no python for deps|test|examples|fuzz).
-deps:
-	@sh tools/run_tests.sh deps
+# without it run `build/alien-runner [-j N] [deps|test|examples|verify|all|fuzz]` (zero-libc native Alien).
+deps: build/alien-runner
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 
 # Run the full verification suite + proof-carrying E-Graph, renderer, fuzzer & Lean 4 self-test
 # (the Lean self-test always runs; its live-kernel checks print [SKIP] when lean is missing)
-# deps preflight runs inside run_tests.sh after `all` (no `make -j` race between deps and all)
+# deps preflight runs inside alien-runner after `all` (no `make -j` race between deps and all)
 test: all
-	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" CC="$(CC)" MAKE="$(MAKE)" sh tools/run_tests.sh test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner test
 
-air-m2-selftest: build/alien-compiler build/alien build/alien-air-eval
-	@sh tests/air_m2_selftest.sh
+air-m2-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m2_selftest.aln
 
-air-m3-selftest: build/alien-compiler build/alien build/alien-air-eval
-	@sh tests/air_m3_selftest.sh
+air-m3-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m3_selftest.aln
 
-air-m4a-selftest: build/alien-compiler build/alien build/alien-air-eval
-	@sh tests/air_m4a_selftest.sh
+air-m4a-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4a_selftest.aln
 
-air-m4b-selftest: build/alien-compiler build/alien
-	@PATH="$$HOME/.local/bin:$$PATH" sh tests/air_m4b_selftest.sh
+air-m4b-selftest: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m4b_selftest.aln
 
-air-m5a-selftest: build/alien-compiler build/alien
-	@PATH="$$HOME/.local/bin:$$PATH" sh tests/air_m5a_selftest.sh
+air-m5a-selftest: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5a_selftest.aln
 
-air-m5b-selftest: build/alien-compiler build/alien build/alien-link
-	@PATH="$$HOME/.local/bin:$$PATH" sh tests/air_m5b_selftest.sh
+air-m5b-selftest: build/alien-compiler build/alien build/alien-link build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m5b_selftest.aln
 
 # Run the consolidated full verification gate (test + examples + verify, zero duplicate runs)
 check: all
-	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" CC="$(CC)" MAKE="$(MAKE)" sh tools/run_tests.sh all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
-	@PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" sh tools/run_tests.sh fuzz
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner fuzz
 
-# Regenerate benchmark SVG charts (docs/assets/bench-*.svg) and auto-updated tables in README.md + docs/benchmarks.md
-update-bench-docs:
-	@export PATH="$$HOME/.local/bin:$$PATH"; \
-	if command -v python3 >/dev/null 2>&1; then \
-		python3 scripts/update-bench-docs.py; \
-	else \
-		echo "[SKIP] update-bench-docs: python3 not found"; \
-	fi
+# Regenerate benchmark SVG charts (docs/assets/bench-*.svg) and auto-updated tables in README.md + docs/benchmarks.md (pure Alien, zero python3)
+update-bench-docs: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./scripts/update-bench-docs.aln
 
-# Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean OR python3 is missing: the proof stages are the point of this target; the proof harness is embedded Python)
+# Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
 verify: all
-	@sh tools/run_tests.sh deps
-	PATH="$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$PATH" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.sh
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi
 
-# Run 4-language head-to-head benchmark (Alien vs Python vs C vs Rust)
-# bench/run_bench.sh gates update-bench-docs on full GCC+Rust arms and honors UPDATE_BENCH_DOCS=0.
+# Run 6-language head-to-head benchmark (Alien vs Python vs C vs Rust vs Go vs Erlang)
+# bench/run_bench.aln gates update-bench-docs on full GCC+Rust arms and honors UPDATE_BENCH_DOCS=0.
 bench: all
-	@sh tools/run_tests.sh deps
-	./bench/run_bench.sh
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/run_bench.aln
 
 # Build and run all pure-Lisp showcase examples
 examples: all
-	@sh tools/run_tests.sh examples
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner examples
 
 # Cold first-time Stage-0 bootstrap on a fresh Linux x86-64 host. EXCEPTION to the kernel-only rule for the compiler: it needs a C11
 # compiler ($(CC)) + libm once to build bootstrap/stage0_vm.c; after Stage-1 no gcc/as/ld/libc/Python is ever used.

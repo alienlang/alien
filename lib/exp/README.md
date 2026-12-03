@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** for Alien projects (starting with `muse-alien`).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (12 modules total: 6 data/protocol/confinement modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)).
 
 ## Core Invariants
 
@@ -83,3 +83,16 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, and single-line encoder (reus
   - `parse-frame`: `(parse-frame line) -> (cons t frame-map) | (cons nil err-map)` — validates `"jsonrpc": "2.0"` envelope, classifies `'request`, `'notification`, or `'response` (result/error), or returns structured protocol error (`-32700` / `-32600`) with extracted safe `id` (or `'json-null`).
 - **Single-Line Encoders**:
   - `encode-request`, `encode-notification`, `encode-result`, `encode-error`, `encode-error-data` — emit clean single-line JSON-RPC 2.0 frames with zero unescaped newlines.
+
+## Scripting Extensions (`SCRIPTING.md`)
+
+Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alien-run`), test harnesses, benchmarks, and developer tooling without growing the embedded stdlib. See [`SCRIPTING.md`](SCRIPTING.md) for the full `build/alien-run` CLI reference, examples, and exact per-function capability tiers.
+
+| Module | File | Capabilities (max) | Role |
+|---|---|---|---|
+| `exp.str` | [`str.aln`](str.aln) | `pure` (`--caps none`) | String predicates, search, trimming, splitting, formatting, strict int parsing, sorting/stats, and hex encoding/decoding |
+| `exp.sjson` | [`sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON sentinels (`SJsonAtom`), `encode`/`encode-pretty`/`decode`, and typed `jget-*` accessors |
+| `exp.cli` | [`cli.aln`](cli.aln) | `pure` (`--caps none`) | Result helpers (`ok`/`err`/`ok-p`/`unwrap-or`), declarative typed `parse-args`, and `format-usage` |
+| `exp.sh` | [`sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`) |
+| `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, Ryu-backed formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
+| `exp.testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), and `expect-*` assertions |

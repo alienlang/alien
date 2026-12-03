@@ -1,0 +1,2156 @@
+// [Alien pure view (ts) | 132 fns, 0 structs | 74 effectful]
+// effects: spawn=1
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+import * as s from "./exp/str";
+
+import * as cli from "./exp/cli";
+
+import * as sh from "./exp/sh";
+
+import * as tk from "./exp/testkit";
+
+/** Write non-empty text to stdout without adding a duplicate trailing newline. */
+/** @caps !io */
+export function xrtWriteStdout(text: unknown): unknown {
+  const n = al_len(text);
+  if ((n === 0n)) {
+    return null;
+  } else if ((al_at(text, al_wrap((n - 1n))) === 10n)) {
+    return print(al_sub(text, 0n, al_wrap((n - 1n))));
+  } else {
+    return print(text);
+  }
+}
+
+/** Write non-empty text to stderr via print-err without adding a duplicate trailing newline. */
+/** @caps !io */
+export function xrtWriteStderr(text: unknown): unknown {
+  const n = al_len(text);
+  if ((n === 0n)) {
+    return null;
+  } else if ((al_at(text, al_wrap((n - 1n))) === 10n)) {
+    return printErr(al_sub(text, 0n, al_wrap((n - 1n))));
+  } else {
+    return printErr(text);
+  }
+}
+
+/** Combine captured stdout and stderr strings without gluing adjacent lines when stdout lacks a trailing LF. */
+export function xrtCombineOutput(out: unknown, err: unknown): unknown {
+  if ((al_len(err) === 0n)) {
+    return out;
+  } else if ((al_len(out) === 0n)) {
+    return err;
+  } else if ((al_at(out, al_wrap((al_len(out) - 1n))) === 10n)) {
+    return (out + err);
+  } else {
+    return (out + "\n" + err);
+  }
+}
+
+/** Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments. */
+export function xrtSafeHomeP(home: unknown): unknown {
+  return (stringp(home) && (al_bool((al_len(home) > 0n)) && (al_bool((al_at(home, 0n) === 47n)) && (al_bool((bytesFindByte(home, 0n, 0n) < 0n)) && (al_bool((bytesFindByte(home, 0n, 10n) < 0n)) && (al_bool((bytesFindByte(home, 0n, 13n) < 0n)) && (al_bool((!(al_truthy(s.endsWith(home, "/.."))))) && al_bool((!(al_truthy(s.contains(home, "/../"))))))))))));
+}
+
+/** Build the augmented PATH including rootless user tool directories. */
+export function xrtAugmentPath(home: unknown, basePath: unknown): unknown {
+  const base = (stringp(basePath) ? basePath : "/usr/bin:/bin");
+  if ((!al_truthy(xrtSafeHomeP(home)))) {
+    return base;
+  } else {
+    return s.joinNonempty([(home + "/.local/bin"), (home + "/.local/lean4/bin"), (home + "/.elan/bin"), (home + "/.cargo/bin"), base], ":");
+  }
+}
+
+/** Test whether dir looks like an Alien repository root containing compiler sources and CLI tool. */
+/** @caps !fs-ro */
+export function xrtRepoRootP(dir: unknown): unknown {
+  return (stringp(dir) ? ((al_len(dir) > 0n) ? (al_truthy(sh.fileP(sh.pathJoin(dir, "src/xa_ir_asm.aln"))) ? sh.fileP(sh.pathJoin(dir, "tools/xa_cli.aln")) : null) : null) : null);
+}
+
+/** Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil. */
+/** @caps !fs-ro */
+export function xrtWalkUpRepo(dir: unknown, depth: unknown): unknown {
+  if (((dir === null) || (depth <= 0n))) {
+    return null;
+  } else if (al_truthy(xrtRepoRootP(dir))) {
+    return dir;
+  } else {
+    const parent = sh.dirname(dir);
+    if (al_equal(parent, dir)) {
+      return null;
+    } else {
+      return xrtWalkUpRepo(parent, al_wrap((depth - 1n)));
+    }
+  }
+}
+
+/** Scan colon-separated absolute PATH directories in order for an executable regular file matching name. */
+/** @caps !fs-ro */
+export function xrtWhichInDirs(name: unknown, dirs: unknown): unknown {
+  if ((dirs === null)) {
+    return null;
+  } else {
+    const d = head(dirs);
+    if (((al_len(d) === 0n) || (!(al_at(d, 0n) === 47n)))) {
+      return xrtWhichInDirs(name, tail(dirs));
+    } else {
+      const p = sh.pathJoin(d, name);
+      if ((al_truthy(sh.fileP(p)) && al_truthy(sh.execP(p)))) {
+        return p;
+      } else {
+        return xrtWhichInDirs(name, tail(dirs));
+      }
+    }
+  }
+}
+
+/** Locate a bare executable strictly along search-path in PATH precedence order with zero forks. */
+/** @caps !fs-ro */
+export function xrtWhichInPath(name: unknown, searchPath: unknown): unknown {
+  if (((!stringp(name)) || (al_len(name) === 0n) || al_equal(name, ".") || al_equal(name, "..") || al_truthy(s.contains(name, "/")))) {
+    return null;
+  } else if (((!stringp(searchPath)) || (al_len(searchPath) === 0n))) {
+    return null;
+  } else {
+    return xrtWhichInDirs(name, s.splitChar(searchPath, ":"));
+  }
+}
+
+/** Resolve the canonical path of the running executable via /proc/self/exe with PATH/slash-safe argv0 fallback. */
+/** @caps (!fs-ro !exec) */
+export function xrtSelfExe(argv0: unknown, basePath: unknown): unknown {
+  const lnk = sysReadlink("/proc/self/exe");
+  if ((stringp(lnk) && (al_len(lnk) > 1n) && (al_at(lnk, 0n) === 47n) && al_truthy(sh.fileP(lnk)))) {
+    return lnk;
+  } else if ((stringp(argv0) && (al_len(argv0) > 0n) && al_truthy(s.contains(argv0, "/")))) {
+    const rp = sh.realpath(argv0);
+    if ((stringp(rp) && al_truthy(sh.fileP(rp)))) {
+      return rp;
+    } else {
+      return "";
+    }
+  } else if ((stringp(argv0) && (al_len(argv0) > 0n))) {
+    const hit = xrtWhichInPath(argv0, basePath);
+    if (stringp(hit)) {
+      return hit;
+    } else {
+      return "";
+    }
+  } else {
+    return "";
+  }
+}
+
+/** Detect the Alien repository root from ALIEN_REPO_ROOT, CWD, ALIEN_SCRIPT_PATH ancestors, executable ancestors, or CWD ancestors. */
+/** @caps !fs-ro */
+export function xrtDetectRepoRoot(envRepo: unknown, curDir: unknown, selfExe: unknown, envScript: unknown): unknown {
+  const dSp = ((stringp(envScript) && (al_len(envScript) > 0n)) ? sh.dirname(envScript) : "");
+  const d1 = ((stringp(selfExe) && (al_len(selfExe) > 0n)) ? sh.dirname(selfExe) : "");
+  if ((stringp(envRepo) && (al_len(envRepo) > 0n) && al_truthy(xrtRepoRootP(envRepo)))) {
+    return envRepo;
+  } else if (al_truthy(xrtRepoRootP(curDir))) {
+    return curDir;
+  } else {
+    const fromSp = ((al_len(dSp) > 0n) ? xrtWalkUpRepo(dSp, 16n) : null);
+    if (stringp(fromSp)) {
+      return fromSp;
+    } else {
+      const fromExe = ((al_len(d1) > 0n) ? xrtWalkUpRepo(d1, 16n) : null);
+      if (stringp(fromExe)) {
+        return fromExe;
+      } else {
+        const up = xrtWalkUpRepo(curDir, 16n);
+        if (stringp(up)) {
+          return up;
+        } else {
+          return curDir;
+        }
+      }
+    }
+  }
+}
+
+/** Test whether path is a non-symlink regular file with at least one read permission bit via sys-lstat. */
+/** @caps !fs-ro */
+export function xrtPlainRegFileP(path: unknown): unknown {
+  if (((!stringp(path)) || (al_len(path) === 0n))) {
+    return null;
+  } else {
+    const st = sysLstat(path);
+    return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && (al_bool(((nth(2n, st) & 61440n) === 32768n)) && al_bool((!((nth(2n, st) & 292n) === 0n))))));
+  }
+}
+
+/** Filter sys-readdir entries (excluding hidden dotfiles) by prefix, suffix, exclusion, and regular-file status. */
+/** @caps !fs-ro */
+export function xrtFilterDirFiles(absDir: unknown, relDir: unknown, entries: unknown, pfx: unknown, sfx: unknown, excl: unknown, acc: unknown): unknown {
+  if ((entries === null)) {
+    return s.sortStrings(acc);
+  } else {
+    const nm = head(entries);
+    if (((al_len(nm) > 0n) && (!(al_at(nm, 0n) === 46n)) && ((al_len(pfx) === 0n) || al_truthy(s.startsWith(nm, pfx))) && ((al_len(sfx) === 0n) || al_truthy(s.endsWith(nm, sfx))) && ((excl === null) || (!(al_equal(nm, excl)))) && al_truthy(sh.fileP(sh.pathJoin(absDir, nm))))) {
+      return xrtFilterDirFiles(absDir, relDir, tail(entries), pfx, sfx, excl, cons(sh.pathJoin(relDir, nm), acc));
+    } else {
+      return xrtFilterDirFiles(absDir, relDir, tail(entries), pfx, sfx, excl, acc);
+    }
+  }
+}
+
+/** List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion. */
+/** @caps !fs-ro */
+export function xrtListMatchingFiles(repoRoot: unknown, relDir: unknown, pfx: unknown, sfx: unknown, excl: unknown): unknown {
+  const absDir = sh.pathJoin(repoRoot, relDir);
+  if ((!al_truthy(sh.dirP(absDir)))) {
+    return null;
+  } else {
+    return xrtFilterDirFiles(absDir, relDir, sysReaddir(absDir), pfx, sfx, excl, null);
+  }
+}
+
+/** Load runner environment variables in a single subprocess call and construct the immutable config map. */
+/** @caps (!fs-ro !exec) */
+export function xrtBuildConfig(argv0: unknown): unknown {
+  const envm = sh.getenvMany(["HOME", "PATH", "ALIEN_TEST_JOBS", "ALIEN_DEPS_DONE", "CC", "MAKE", "FULL_A64_COMPILER", "ALIEN_REPO_ROOT", "ALIEN_SCRIPT_PATH"]);
+  const cur = sysGetcwd();
+  const home = (envm.has("HOME") ? envm.get("HOME") : "");
+  const basePath = (envm.has("PATH") ? envm.get("PATH") : "/usr/bin:/bin");
+  const augPath = xrtAugmentPath(home, basePath);
+  const selfExe = xrtSelfExe(argv0, augPath);
+  const envRepo = (envm.has("ALIEN_REPO_ROOT") ? envm.get("ALIEN_REPO_ROOT") : null);
+  const envScript = (envm.has("ALIEN_SCRIPT_PATH") ? envm.get("ALIEN_SCRIPT_PATH") : null);
+  const repo = xrtDetectRepoRoot(envRepo, cur, selfExe, envScript);
+  const scriptPath = s.joinNonempty([sh.pathJoin(repo, "build"), augPath], ":");
+  const ccVal = (envm.has("CC") ? envm.get("CC") : "cc");
+  const makeVal = (envm.has("MAKE") ? envm.get("MAKE") : "make");
+  const fullA64 = ((envm.has("FULL_A64_COMPILER") && (al_len(envm.get("FULL_A64_COMPILER")) > 0n)) ? envm.get("FULL_A64_COMPILER") : "1");
+  const depsDone = (al_bool(envm.has("ALIEN_DEPS_DONE")) && al_bool((al_len(envm.get("ALIEN_DEPS_DONE")) > 0n)));
+  const hasEnvJobs = al_bool(envm.has("ALIEN_TEST_JOBS"));
+  const envJobs = (al_truthy(hasEnvJobs) ? envm.get("ALIEN_TEST_JOBS") : null);
+  const needCd = al_bool((!(al_equal(cur, repo))));
+  return new Map([["repo", repo], ["cwd", cur], ["need-cd", needCd], ["self-exe", selfExe], ["home", home], ["aug-path", augPath], ["script-path", scriptPath], ["cc", ccVal], ["make", makeVal], ["full-a64", fullA64], ["deps-done", depsDone], ["has-env-jobs", hasEnvJobs], ["env-jobs", envJobs]]);
+}
+
+/** Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation). */
+export function xrtCliSpecs(): unknown {
+  return [["jobs", sym("str"), "-j", null, "Max parallel jobs (1..9999; default auto 1..8)"], ["gc-size", sym("str"), null, null, "Runtime GC nursery size in bytes (ELF _start flag)"], ["gc-thresh", sym("str"), null, null, "Runtime GC threshold in bytes (ELF _start flag)"]];
+}
+
+/** Format the concise usage string plus exp.cli option details. */
+export function xrtUsageText(prog: unknown): unknown {
+  const p = ((stringp(prog) && (al_len(prog) > 0n)) ? prog : "alien-runner");
+  return ("usage: " + p + " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n" + cli.formatUsage(p, "Native Alien test, examples, and verification runner.", xrtCliSpecs()));
+}
+
+/** Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit. */
+export function xrtSkipZeros(raw: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return n;
+  } else if ((al_at(raw, i) === 48n)) {
+    return xrtSkipZeros(raw, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Strictly validate a jobs string (digits only, 1..9999 after stripping leading zeros) without huge-int noise. */
+export function xrtValidateJobs(raw: unknown): unknown {
+  if (((!stringp(raw)) || (!al_truthy(s.digitsP(raw))))) {
+    return cli.err(("ERROR: invalid jobs value '" + (stringp(raw) ? raw : "") + "' (expected positive integer >= 1)"));
+  } else {
+    const n = al_len(raw);
+    const nz = xrtSkipZeros(raw, 0n, n);
+    const norm = al_sub(raw, nz, n);
+    const nl = al_len(norm);
+    if ((nl > 4n)) {
+      return cli.err(("ERROR: invalid jobs value '" + raw + "' (expected positive integer 1..9999)"));
+    } else if ((nl === 0n)) {
+      return cli.err(("ERROR: invalid jobs value '" + raw + "' (expected positive integer >= 1)"));
+    } else {
+      const v = stringToNumber(norm);
+      if ((v < 1n)) {
+        return cli.err(("ERROR: invalid jobs value '" + raw + "' (expected positive integer >= 1)"));
+      } else {
+        return cli.ok(v);
+      }
+    }
+  }
+}
+
+/** Strictly validate a --gc-size or --gc-thresh value (unsigned decimal integer 0..4294967296). */
+export function xrtValidateGcOpt(flag: unknown, raw: unknown): unknown {
+  if ((raw === null)) {
+    return cli.ok(null);
+  } else if (((!stringp(raw)) || (!al_truthy(s.digitsP(raw))))) {
+    return cli.err(("ERROR: invalid value '" + (stringp(raw) ? raw : "") + "' for '" + flag + "' (expected integer 0..4294967296)"));
+  } else {
+    const n = al_len(raw);
+    const nz = xrtSkipZeros(raw, 0n, n);
+    const norm = al_sub(raw, nz, n);
+    if ((al_len(norm) === 0n)) {
+      return cli.ok(0n);
+    } else if ((al_len(norm) > 10n)) {
+      return cli.err(("ERROR: invalid value '" + raw + "' for '" + flag + "' (expected integer 0..4294967296)"));
+    } else {
+      const v = stringToNumber(norm);
+      if ((v > 4294967296n)) {
+        return cli.err(("ERROR: invalid value '" + raw + "' for '" + flag + "' (expected integer 0..4294967296)"));
+      } else {
+        return cli.ok(v);
+      }
+    }
+  }
+}
+
+/** Reject `--gc-size=...` or `--gc-thresh=...` forms before `--` because ELF `_start` only accepts space-separated values. */
+export function xrtCheckRawGcEq(args: unknown): unknown {
+  if ((args === null)) {
+    return cli.ok(true);
+  } else if (al_equal(head(args), "--")) {
+    return cli.ok(true);
+  } else if ((al_truthy(s.startsWith(head(args), "--gc-size=")) || al_truthy(s.startsWith(head(args), "--gc-thresh=")))) {
+    return cli.err(("ERROR: unsupported syntax '" + head(args) + "' (use space-separated --gc-size N / --gc-thresh N)"));
+  } else {
+    return xrtCheckRawGcEq(tail(args));
+  }
+}
+
+/** Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8. */
+/** @caps (!fs-ro !exec) */
+export function xrtDetectJobs(): unknown {
+  const n = sh.nproc();
+  if ((n < 1n)) {
+    return 4n;
+  } else if ((n > 8n)) {
+    return 8n;
+  } else {
+    return n;
+  }
+}
+
+/** Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags. */
+export function xrtCap16(n: unknown): unknown {
+  if ((n > 16n)) {
+    return 16n;
+  } else if ((n < 1n)) {
+    return 1n;
+  } else {
+    return n;
+  }
+}
+
+/** Test whether cmd is one of the seven supported subcommands. */
+export function xrtValidCmdP(cmd: unknown): unknown {
+  return (al_equal(cmd, "deps") || (al_equal(cmd, "test") || (al_equal(cmd, "examples") || (al_equal(cmd, "verify") || (al_equal(cmd, "all") || (al_equal(cmd, "fuzz") || al_equal(cmd, "summary-selftest")))))));
+}
+
+/** System-path optional tools probed strictly via exp.sh/sys-which. */
+export function xrtSysTools(): unknown {
+  return ["as", "ld", "objdump", "ldd", "python3", "node", "gcc"];
+}
+
+/** PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64). */
+export function xrtPathTools(): unknown {
+  return ["rustc", "cargo", "lean", "make", "timeout", "qemu-aarch64", "go", "erlc", "erl"];
+}
+
+/** Required native binaries under build/ that must exist and be executable for any gate to run. */
+export function xrtRequiredBins(): unknown {
+  return ["alien-compiler", "alien", "alien-link", "alien-eval", "alien-air-eval", "alien-opt", "alien-test", "alien-lean", "alien-verify", "alien-render", "alien-fuzz", "alien-ir-verify", "alien-fmt", "alien-run", "alien-runner"];
+}
+
+/** Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64). */
+/** @caps !fs-ro */
+export function xrtProbePathTool(name: unknown, augPath: unknown): unknown {
+  const hit = xrtWhichInPath(name, augPath);
+  if (stringp(hit)) {
+    return hit;
+  } else if (al_equal(name, "qemu-aarch64")) {
+    return xrtWhichInPath("qemu-aarch64-static", augPath);
+  } else {
+    return null;
+  }
+}
+
+/** Probe and print status lines for system-path optional host tools. */
+/** @caps (!io !fs-ro !exec) */
+export function xrtDepsSysLoop(tools: unknown): unknown {
+  if ((tools === null)) {
+    return null;
+  } else {
+    const tname = head(tools);
+    const hit = sh.sysWhich(tname);
+    if (stringp(hit)) {
+      print(("  found    " + tname + ": " + hit));
+    } else {
+      print(("  MISSING  " + tname + " (dependent checks will [SKIP]; checked /usr/bin, /bin, /usr/local/bin, ~/.local/bin)"));
+    }
+    return xrtDepsSysLoop(tail(tools));
+  }
+}
+
+/** Probe and print status lines for PATH/user-dir optional host tools in PATH precedence order. */
+/** @caps (!io !fs-ro) */
+export function xrtDepsPathLoop(tools: unknown, augPath: unknown): unknown {
+  if ((tools === null)) {
+    return null;
+  } else {
+    const tname = head(tools);
+    const hit = xrtProbePathTool(tname, augPath);
+    if (stringp(hit)) {
+      print(("  found    " + tname + ": " + hit));
+    } else {
+      print(("  MISSING  " + tname + " (dependent checks will [SKIP])"));
+    }
+    return xrtDepsPathLoop(tail(tools), augPath);
+  }
+}
+
+/** Check that every required build/<bin> artifact exists and is executable, returning missing names. */
+/** @caps (!io !fs-ro) */
+export function xrtDepsBinsLoop(repoRoot: unknown, bins: unknown, missingRev: unknown): unknown {
+  if ((bins === null)) {
+    return reverse(missingRev);
+  } else {
+    const b = head(bins);
+    const p = sh.pathJoin(repoRoot, ("build/" + b));
+    if ((al_truthy(sh.fileP(p)) && al_truthy(sh.execP(p)))) {
+      return xrtDepsBinsLoop(repoRoot, tail(bins), missingRev);
+    } else {
+      print(("  MISSING  build/" + b + " (REQUIRED: build it first, see Makefile)"));
+      return xrtDepsBinsLoop(repoRoot, tail(bins), cons(b, missingRev));
+    }
+  }
+}
+
+/** Run the full dependency preflight; fail closed (exit 1) if any required build/ binary is missing. */
+/** @caps (!io !fs-ro !exec) */
+export function xrtRunDeps(repoRoot: unknown, augPath: unknown): unknown {
+  print("--- dependency preflight (kernel-only core; everything below is OPTIONAL) ---");
+  xrtDepsSysLoop(xrtSysTools());
+  xrtDepsPathLoop(xrtPathTools(), augPath);
+  const missing = xrtDepsBinsLoop(repoRoot, xrtRequiredBins(), null);
+  print("--- end preflight ---");
+  if ((missing === null)) {
+    return 0n;
+  } else {
+    printErr(("FATAL: required build artifacts missing: " + stringJoin(missing, " ") + " (not optional tools; nothing was verified)"));
+    return 1n;
+  }
+}
+
+/** Construct a fresh immutable runner state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev). */
+export function xrtNewState(captureP: unknown): unknown {
+  return [null, null, null, captureP, null];
+}
+
+/** Emit one line either directly to stdout (normal mode) or into the state capture buffer (selftest mode). */
+/** @caps !io */
+export function xrtEmitLine(st: unknown, line: unknown): unknown {
+  if (al_truthy(al_at(st, 3n))) {
+    return [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), true, cons(line, al_at(st, 4n))];
+  } else {
+    print(line);
+    return st;
+  }
+}
+
+/** Emit captured multi-line step output directly to stdout or append its lines to the state capture buffer. */
+export function xrtEmitOutputLines(lines: unknown, capRev: unknown): unknown {
+  if ((lines === null)) {
+    return capRev;
+  } else {
+    return xrtEmitOutputLines(tail(lines), cons(head(lines), capRev));
+  }
+}
+
+/** Emit a step's combined output string to stdout or into the selftest capture buffer without extra blank lines. */
+/** @caps !io */
+export function xrtEmitOutput(st: unknown, text: unknown): unknown {
+  if ((al_len(text) === 0n)) {
+    return st;
+  } else if (al_truthy(al_at(st, 3n))) {
+    return [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), true, xrtEmitOutputLines(s.splitLines(text), al_at(st, 4n))];
+  } else {
+    xrtWriteStdout(text);
+    return st;
+  }
+}
+
+/** Return the full newline-joined text captured in a selftest state. */
+export function xrtCapturedText(st: unknown): unknown {
+  return stringJoin(reverse(al_at(st, 4n)), "\n");
+}
+
+/** Prepend formatted "  (<label>) <skip-line>" entries onto skiplines-rev in submission order. */
+export function xrtAppendSkiplines(label: unknown, skips: unknown, skiplinesRev: unknown): unknown {
+  if ((skips === null)) {
+    return skiplinesRev;
+  } else {
+    return xrtAppendSkiplines(label, tail(skips), cons(("  (" + label + ") " + head(skips)), skiplinesRev));
+  }
+}
+
+/** Test whether path is a symbolic link without following it via sys-lstat (zero forks). */
+/** @caps !fs-ro */
+export function xrtSymlinkP(path: unknown): unknown {
+  if (((!stringp(path)) || (al_len(path) === 0n))) {
+    return null;
+  } else {
+    const st = sysLstat(path);
+    return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 40960n)));
+  }
+}
+
+/** Save step output and exit code sidecar (<path> and <path>.rc) safely, refusing symlinks and catching I/O errors. */
+/** @caps (!io !fs !try) */
+export function xrtSaveLog(logSave: unknown, text: unknown, rc: unknown): unknown {
+  if ((stringp(logSave) && (al_len(logSave) > 0n))) {
+    const rcPath = (logSave + ".rc");
+    if ((al_truthy(xrtSymlinkP(logSave)) || al_truthy(xrtSymlinkP(rcPath)))) {
+      printErr(("WARNING: refusing to write log through symlink: " + logSave));
+      return null;
+    } else {
+      const tr = xaTry((() => {
+  writeFile(logSave, text);
+  writeFile(rcPath, (String(rc) + "\n"));
+  return true;
+}));
+      if (al_eq(al_at(tr, 0n), sym("ok"))) {
+        return null;
+      } else {
+        printErr(("WARNING: failed to save log " + logSave + ": " + String(al_at(tr, 1n))));
+        return null;
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[FAIL] verdict, updating runner state. */
+/** @caps (!io !fs !try) */
+export function xrtRecordStep(st: unknown, label: unknown, combined: unknown, rc: unknown, durStr: unknown, logSave: unknown): unknown {
+  const _sv = xrtSaveLog(logSave, combined, rc);
+  const st1 = xrtEmitLine(st, (">>> " + label));
+  const st2 = xrtEmitOutput(st1, combined);
+  const skips = tk.skipScan(combined);
+  const nsk = al_len(skips);
+  const durSfx = ((stringp(durStr) && (al_len(durStr) > 0n)) ? (" (" + durStr + ")") : "");
+  if ((!(rc === 0n))) {
+    const st3 = xrtEmitLine(st2, ("[FAIL] " + label + " (rc=" + String(rc) + ")"));
+    return [cons(label, al_at(st3, 0n)), al_at(st3, 1n), al_at(st3, 2n), al_at(st3, 3n), al_at(st3, 4n)];
+  } else if ((nsk > 0n)) {
+    const tools = tk.skipTools(skips);
+    const toolsDisp = ((al_len(tools) > 0n) ? tools : "see [SKIP] lines");
+    const toolsSum = ((al_len(tools) > 0n) ? tools : "unspecified");
+    const verdict = ("[PASS-WITH-SKIPS] " + label + " (" + String(nsk) + " skipped: " + toolsDisp + "; skipped checks are NOT verified)" + durSfx);
+    const stepRec = ("  " + label + ": " + String(nsk) + " skipped (" + toolsSum + ")");
+    const st3 = xrtEmitLine(st2, verdict);
+    return [al_at(st3, 0n), cons(stepRec, al_at(st3, 1n)), xrtAppendSkiplines(label, skips, al_at(st3, 2n)), al_at(st3, 3n), al_at(st3, 4n)];
+  } else {
+    return xrtEmitLine(st2, ("[PASS] " + label + durSfx));
+  }
+}
+
+/** Emit every string in xs sequentially through xrt-emit-line. */
+/** @caps !io */
+export function xrtEmitList(st: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return st;
+  } else {
+    return xrtEmitList(xrtEmitLine(st, head(xs)), tail(xs));
+  }
+}
+
+/** Emit failure labels prefixed with two spaces through xrt-emit-line. */
+/** @caps !io */
+export function xrtEmitFails(st: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return st;
+  } else {
+    return xrtEmitFails(xrtEmitLine(st, ("  " + head(xs))), tail(xs));
+  }
+}
+
+/** Print the honest final runner summary and return (cons rc final-state); skips never yield plain all-passed. */
+/** @caps !io */
+export function xrtSummary(st: unknown): unknown {
+  const fails = reverse(al_at(st, 0n));
+  const skipped = reverse(al_at(st, 1n));
+  const skiplines = reverse(al_at(st, 2n));
+  const nsteps = al_len(skipped);
+  const nskips = al_len(skiplines);
+  const st1 = xrtEmitLine(st, "=== alien-runner summary ===");
+  const st2 = ((nsteps > 0n) ? (() => {
+  const sa = xrtEmitLine(st1, ("SKIPPED: " + String(nskips) + " skipped check(s) in " + String(nsteps) + " step(s) (optional tools missing; NOT verified):"));
+  const sb = xrtEmitList(sa, skipped);
+  return xrtEmitList(sb, skiplines);
+})() : st1);
+  if ((!(fails === null))) {
+    const st3 = xrtEmitLine(st2, "FAILED steps:");
+    const st4 = xrtEmitFails(st3, fails);
+    return cons(1n, st4);
+  } else if ((nsteps > 0n)) {
+    const st3 = xrtEmitLine(st2, ("PASSED-WITH-SKIPS: all executed steps passed, but " + String(nskips) + " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"));
+    return cons(0n, st3);
+  } else {
+    const st3 = xrtEmitLine(st2, "all steps passed (0 checks skipped)");
+    return cons(0n, st3);
+  }
+}
+
+/** Whitelist of intentionally allowed duplicate top-level definitions (currently empty). */
+export function xrtDupDefsAllow(): unknown {
+  return null;
+}
+
+/** Test whether byte c is ASCII horizontal/vertical whitespace (space, tab, VT, FF, CR). */
+export function xrtHwsByteP(c: unknown): unknown {
+  return (al_bool((c === 32n)) || (al_bool((c === 9n)) || (al_bool((c === 11n)) || (al_bool((c === 12n)) || al_bool((c === 13n))))));
+}
+
+/** Test whether byte c belongs to [a-z0-9-] for matching def-* definition form keywords. */
+export function xrtDefDashByteP(c: unknown): unknown {
+  return ((al_bool((c >= 97n)) && al_bool((c <= 122n))) || ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 45n))));
+}
+
+/** Verify every byte in kw[i..n) is in [a-z0-9-]. */
+export function xrtAllDefDashP(kw: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xrtDefDashByteP(al_at(kw, i)))) {
+    return xrtAllDefDashP(kw, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*. */
+export function xrtDefKeywordP(kw: unknown): unknown {
+  return (al_equal(kw, "def") ? true : (al_equal(kw, "defun") ? true : (al_equal(kw, "defmacro") ? true : (al_equal(kw, "defvar") ? true : (al_equal(kw, "defconst") ? true : (al_equal(kw, "defstruct") ? true : (al_equal(kw, "defn") ? true : ((al_len(kw) >= 4n) ? (al_truthy(s.startsWith(kw, "def-")) ? xrtAllDefDashP(kw, 4n, al_len(kw)) : null) : null))))))));
+}
+
+/** Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()). */
+export function xrtNameDelimP(c: unknown): unknown {
+  return al_or(xrtHwsByteP(c), () => (al_bool((c === 10n)) || (al_bool((c === 40n)) || (al_bool((c === 41n)) || (al_bool((c === 91n)) || al_bool((c === 93n)))))));
+}
+
+/** Scan forward over non-whitespace bytes to find the end of a column-0 form keyword. */
+export function xrtScanKwEnd(ln: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (!(al_truthy(xrtHwsByteP(al_at(ln, i))))) && (!(al_at(ln, i) === 40n)) && (!(al_at(ln, i) === 41n)) && (!(al_at(ln, i) === 91n)) && (!(al_at(ln, i) === 93n)))) {
+    return xrtScanKwEnd(ln, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Scan forward past horizontal whitespace bytes. */
+export function xrtSkipHws(ln: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && al_truthy(xrtHwsByteP(al_at(ln, i))))) {
+    return xrtSkipHws(ln, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Scan forward over name token bytes (anything except whitespace, '[', ']', '(', ')'). */
+export function xrtScanNameEnd(ln: unknown, i: unknown, n: unknown): unknown {
+  if (((i < n) && (!(al_truthy(xrtNameDelimP(al_at(ln, i))))))) {
+    return xrtScanNameEnd(ln, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition. */
+export function xrtExtractDefName(ln: unknown): unknown {
+  const n = al_len(ln);
+  if (((n < 5n) || (!(al_at(ln, 0n) === 40n)))) {
+    return null;
+  } else {
+    const kwEnd = xrtScanKwEnd(ln, 1n, n);
+    const kw = al_sub(ln, 1n, kwEnd);
+    if (((!al_truthy(xrtDefKeywordP(kw))) || (kwEnd >= n) || (!(al_truthy(xrtHwsByteP(al_at(ln, kwEnd))))))) {
+      return null;
+    } else {
+      const nmStart = xrtSkipHws(ln, kwEnd, n);
+      const nmEnd = xrtScanNameEnd(ln, nmStart, n);
+      if ((nmEnd > nmStart)) {
+        return al_sub(ln, nmStart, nmEnd);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Collect all column-0 top-level definition names from a list of source lines into acc. */
+export function xrtCollectDefNamesLines(lines: unknown, acc: unknown): unknown {
+  if ((lines === null)) {
+    return acc;
+  } else {
+    const nm = xrtExtractDefName(head(lines));
+    return xrtCollectDefNamesLines(tail(lines), ((nm === null) ? acc : cons(nm, acc)));
+  }
+}
+
+/** Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file. */
+/** @caps !fs-ro */
+export function xrtCollectDefNamesFiles(rootDir: unknown, relFiles: unknown, acc: unknown): unknown {
+  if ((relFiles === null)) {
+    return acc;
+  } else {
+    const full = sh.pathJoin(rootDir, head(relFiles));
+    const src = (al_truthy(sh.fileP(full)) ? readFile(full) : "");
+    const acc2 = xrtCollectDefNamesLines(s.splitLines(src), acc);
+    return xrtCollectDefNamesFiles(rootDir, tail(relFiles), acc2);
+  }
+}
+
+/** Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist). */
+export function xrtFindSortedDups(xs: unknown, prev: unknown, prevDup: unknown, allow: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const cur = head(xs);
+    if ((stringp(prev) && al_equal(cur, prev))) {
+      if ((al_truthy(prevDup) || (!(member(cur, allow) === null)))) {
+        return xrtFindSortedDups(tail(xs), cur, true, allow, acc);
+      } else {
+        return xrtFindSortedDups(tail(xs), cur, true, allow, cons(cur, acc));
+      }
+    } else {
+      return xrtFindSortedDups(tail(xs), cur, null, allow, acc);
+    }
+  }
+}
+
+/** Compute sorted unique duplicate definition names from an unsorted list of extracted names. */
+export function xrtDupNamesOnly(names: unknown): unknown {
+  return xrtFindSortedDups(s.sortStrings(names), null, null, xrtDupDefsAllow(), null);
+}
+
+/** Check each tools/*.aln file individually for duplicate top-level definitions. */
+/** @caps !fs-ro */
+export function xrtDupDefsToolsLoop(rootDir: unknown, files: unknown, outRev: unknown, failP: unknown): unknown {
+  if ((files === null)) {
+    return cons(failP, outRev);
+  } else {
+    const rel = head(files);
+    const names = xrtCollectDefNamesFiles(rootDir, [rel], null);
+    const dups = xrtDupNamesOnly(names);
+    if ((dups === null)) {
+      return xrtDupDefsToolsLoop(rootDir, tail(files), outRev, failP);
+    } else {
+      const msg = ("duplicate top-level definition in " + rel + ":\n" + stringJoin(dups, "\n") + "\n");
+      return xrtDupDefsToolsLoop(rootDir, tail(files), cons(msg, outRev), true);
+    }
+  }
+}
+
+/** Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs. */
+/** @caps !fs-ro */
+export function xrtDupDefsCheck(rootDir: unknown): unknown {
+  const toolFiles = xrtListMatchingFiles(rootDir, "tools", "", ".aln", null);
+  const srcFiles = xrtListMatchingFiles(rootDir, "src", "xa_", ".aln", "xa_compiler_all.aln");
+  const tRes = xrtDupDefsToolsLoop(rootDir, toolFiles, null, null);
+  const fail1 = head(tRes);
+  const out1 = tail(tRes);
+  const srcNames = xrtCollectDefNamesFiles(rootDir, srcFiles, null);
+  const srcDups = xrtDupNamesOnly(srcNames);
+  const fail2 = (al_truthy(fail1) ? fail1 : al_bool((!(srcDups === null))));
+  const out2 = ((srcDups === null) ? out1 : cons(("duplicate top-level definition across src/xa_*.aln:\n" + stringJoin(srcDups, "\n") + "\n"), out1));
+  return [(al_truthy(fail2) ? 1n : 0n), bytesConcat(reverse(out2)), ""];
+}
+
+/** Scan one line of bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration. */
+export function xrtScanVmBuiltinsLine(ln: unknown, pos: unknown, n: unknown, have: unknown): unknown {
+  const hit = stringFind(ln, "reg_builtin(vm,", pos);
+  if ((hit < 0n)) {
+    return have;
+  } else {
+    const p1 = xrtSkipHws(ln, al_wrap((hit + 15n)), n);
+    if (((p1 < n) && (al_at(ln, p1) === 34n))) {
+      const q2 = bytesFindByte(ln, al_wrap((p1 + 1n)), 34n);
+      if ((q2 < 0n)) {
+        return have;
+      } else if ((q2 > al_wrap((p1 + 1n)))) {
+        const nm = al_sub(ln, al_wrap((p1 + 1n)), q2);
+        return xrtScanVmBuiltinsLine(ln, al_wrap((q2 + 1n)), n, mapPut(have, nm, true));
+      } else {
+        return xrtScanVmBuiltinsLine(ln, al_wrap((q2 + 1n)), n, have);
+      }
+    } else {
+      return xrtScanVmBuiltinsLine(ln, al_wrap((hit + 15n)), n, have);
+    }
+  }
+}
+
+/** Scan bootstrap/stage0_vm.c line-by-line for every `reg_builtin(vm, "<name>"` registration and return a HAMT set. */
+export function xrtScanVmBuiltinsLines(lines: unknown, have: unknown): unknown {
+  if ((lines === null)) {
+    return have;
+  } else {
+    const ln = head(lines);
+    return xrtScanVmBuiltinsLines(tail(lines), xrtScanVmBuiltinsLine(ln, 0n, al_len(ln), have));
+  }
+}
+
+/** Find the byte offset of the first unquoted ';' comment character on a Lisp line, or n if absent. */
+export function xrtLispCommentCut(ln: unknown, i: unknown, n: unknown, inStr: unknown, esc: unknown): unknown {
+  if ((i >= n)) {
+    return n;
+  } else {
+    const c = al_at(ln, i);
+    if (al_truthy(inStr)) {
+      if (al_truthy(esc)) {
+        return xrtLispCommentCut(ln, al_wrap((i + 1n)), n, true, null);
+      } else if ((c === 92n)) {
+        return xrtLispCommentCut(ln, al_wrap((i + 1n)), n, true, true);
+      } else if ((c === 34n)) {
+        return xrtLispCommentCut(ln, al_wrap((i + 1n)), n, null, null);
+      } else {
+        return xrtLispCommentCut(ln, al_wrap((i + 1n)), n, true, null);
+      }
+    } else if ((c === 34n)) {
+      return xrtLispCommentCut(ln, al_wrap((i + 1n)), n, true, null);
+    } else if ((c === 59n)) {
+      return i;
+    } else {
+      return xrtLispCommentCut(ln, al_wrap((i + 1n)), n, null, null);
+    }
+  }
+}
+
+/** Extract every double-quoted string literal on a comment-stripped line, deduplicating via seen map. */
+export function xrtExtractQuotedLoop(ln: unknown, pos: unknown, n: unknown, seen: unknown, accRev: unknown): unknown {
+  const q1 = bytesFindByte(ln, pos, 34n);
+  if (((q1 < 0n) || (al_wrap((q1 + 1n)) >= n))) {
+    return cons(seen, accRev);
+  } else {
+    const q2 = bytesFindByte(ln, al_wrap((q1 + 1n)), 34n);
+    if ((q2 < 0n)) {
+      return cons(seen, accRev);
+    } else {
+      const nm = al_sub(ln, al_wrap((q1 + 1n)), q2);
+      if (((al_len(nm) > 0n) && (!seen.has(nm)))) {
+        return xrtExtractQuotedLoop(ln, al_wrap((q2 + 1n)), n, mapPut(seen, nm, true), cons(nm, accRev));
+      } else {
+        return xrtExtractQuotedLoop(ln, al_wrap((q2 + 1n)), n, seen, accRev);
+      }
+    }
+  }
+}
+
+/** Parse xat-stage0-vm-names and xat-stage0-native-only-names from tools/xa_self_test.aln lines. */
+export function xrtParseStage0Lists(lines: unknown, sec: unknown, seenV: unknown, vmnRev: unknown, seenN: unknown, natRev: unknown): unknown {
+  if ((lines === null)) {
+    return cons(reverse(vmnRev), reverse(natRev));
+  } else {
+    const ln = head(lines);
+    const sec2 = (al_truthy(s.contains(ln, "(def xat-stage0-vm-names")) ? 1n : (al_truthy(s.contains(ln, "(def xat-stage0-native-only-names")) ? 2n : (al_truthy(s.contains(ln, "(def xat-stage0-builtins-map")) ? 0n : sec)));
+    if (((sec2 === 1n) || (sec2 === 2n))) {
+      const n = al_len(ln);
+      const cut = xrtLispCommentCut(ln, 0n, n, null, null);
+      const clean = ((cut < n) ? al_sub(ln, 0n, cut) : ln);
+      if ((sec2 === 1n)) {
+        const r = xrtExtractQuotedLoop(clean, 0n, al_len(clean), seenV, vmnRev);
+        return xrtParseStage0Lists(tail(lines), sec2, head(r), tail(r), seenN, natRev);
+      } else {
+        const r = xrtExtractQuotedLoop(clean, 0n, al_len(clean), seenN, natRev);
+        return xrtParseStage0Lists(tail(lines), sec2, seenV, vmnRev, head(r), tail(r));
+      }
+    } else {
+      return xrtParseStage0Lists(tail(lines), sec2, seenV, vmnRev, seenN, natRev);
+    }
+  }
+}
+
+/** Partition names into those missing from have (want-present = nil) or unexpectedly present (want-present = t). */
+export function xrtFilterHave(names: unknown, have: unknown, wantPresent: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const nm = head(names);
+    const inH = al_bool(have.has(nm));
+    if (al_truthy((al_truthy(wantPresent) ? inH : al_bool((!al_truthy(inH)))))) {
+      return xrtFilterHave(tail(names), have, wantPresent, cons(nm, acc));
+    } else {
+      return xrtFilterHave(tail(names), have, wantPresent, acc);
+    }
+  }
+}
+
+/** Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs bootstrap/stage0_vm.c builtins. */
+/** @caps !fs-ro */
+export function xrtStage0MapCheck(repoRoot: unknown): unknown {
+  const vmPath = sh.pathJoin(repoRoot, "bootstrap/stage0_vm.c");
+  const stPath = sh.pathJoin(repoRoot, "tools/xa_self_test.aln");
+  if ((!al_truthy(sh.fileP(vmPath)))) {
+    return [1n, "", ("missing " + vmPath + "\n")];
+  } else if ((!al_truthy(sh.fileP(stPath)))) {
+    return [1n, "", ("missing " + stPath + "\n")];
+  } else {
+    const vmSrc = readFile(vmPath);
+    const have = xrtScanVmBuiltinsLines(s.splitLines(vmSrc), new Map());
+    const stSrc = readFile(stPath);
+    const parsed = xrtParseStage0Lists(s.splitLines(stSrc), 0n, new Map(), null, new Map(), null);
+    const vmn = head(parsed);
+    const nat = tail(parsed);
+    const miss = xrtFilterHave(vmn, have, null, null);
+    const both = xrtFilterHave(nat, have, true, null);
+    const m1 = ((miss === null) ? null : [("names in xat-stage0-vm-names missing from stage0_vm.c: " + stringJoin(miss, " "))]);
+    const m2 = ((both === null) ? m1 : append(m1, [("names in xat-stage0-native-only-names that stage0_vm.c provides (move them): " + stringJoin(both, " "))]));
+    const m3 = (((vmn === null) || (nat === null)) ? append(m2, ["could not parse the stage0 name lists"]) : m2);
+    if ((m3 === null)) {
+      return [0n, "", ""];
+    } else {
+      return [1n, (stringJoin(m3, "\n") + "\n"), ""];
+    }
+  }
+}
+
+/** Resolve an executable command token (slash path or strict PATH-order lookup along search-path). */
+/** @caps !fs-ro */
+export function xrtResolveBinInPath(bin: unknown, searchPath: unknown): unknown {
+  if (((!stringp(bin)) || (al_len(bin) === 0n))) {
+    return null;
+  } else if (al_truthy(s.contains(bin, "/"))) {
+    if ((al_truthy(sh.fileP(bin)) && al_truthy(sh.execP(bin)))) {
+      return bin;
+    } else {
+      return null;
+    }
+  } else {
+    return xrtWhichInPath(bin, searchPath);
+  }
+}
+
+/** Compile bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent). */
+/** @caps (!fs !exec) */
+export function xrtStage0VmSelftest(repoRoot: unknown, ccCmd: unknown, augPath: unknown): unknown {
+  const parts0 = s.splitWs((stringp(ccCmd) ? ccCmd : ""));
+  const parts = ((parts0 === null) ? ["cc"] : parts0);
+  const ccBin = head(parts);
+  const resolved = xrtResolveBinInPath(ccBin, augPath);
+  if ((resolved === null)) {
+    return [0n, ("[SKIP] stage0_vm --self-test: " + ccBin + " not found\n"), ""];
+  } else {
+    const s0d = sh.mktempDir("alien-s0vm");
+    if ((s0d === null)) {
+      return [1n, "", "stage0_vm_selftest: failed to create temp dir\n"];
+    } else {
+      const outBin = sh.pathJoin(s0d, "stage0_vm");
+      const srcC = sh.pathJoin(repoRoot, "bootstrap/stage0_vm.c");
+      const envp = [cons("PATH", augPath)];
+      const compileArgv = append(cons(resolved, tail(parts)), ["-O2", "-std=c11", "-Wall", "-Wextra", "-o", outBin, srcC, "-lm"]);
+      const cr = sh.execEnv(envp, compileArgv, "");
+      if ((!(al_at(cr, 0n) === 0n))) {
+        sh.rmRf(s0d);
+        return cr;
+      } else {
+        const rr = sh.execEnv(envp, [outBin, "--self-test"], "");
+        sh.rmRf(s0d);
+        return [al_at(rr, 0n), xrtCombineOutput(xrtCombineOutput(al_at(cr, 1n), al_at(cr, 2n)), al_at(rr, 1n)), al_at(rr, 2n)];
+      }
+    }
+  }
+}
+
+/** Canonical ordered list of the 22 compiler modules matching Makefile COMPILER_MODULES. */
+export function xrtCompilerModules(): unknown {
+  return ["src/xa_ir_asm.aln", "src/xa_rt_gc_io.aln", "src/xa_rt_num.aln", "src/xa_rt_prims.aln", "src/xa_rt_actors.aln", "src/xa_stdlib.aln", "src/xa_stdlib_embed.aln", "src/xa_air.aln", "src/xa_air_lower.aln", "src/xa_air_rt.aln", "src/xa_air_rt_w1_num.aln", "src/xa_air_rt_w1_data.aln", "src/xa_air_rt_w1_sys.aln", "src/xa_air_rt_w2_sb.aln", "src/xa_air_rt_w2_par.aln", "src/xa_air_opt.aln", "src/xa_air_ra.aln", "src/xa_be_x64.aln", "src/xa_be_a64.aln", "src/xa_comp_analysis.aln", "src/xa_comp_expr.aln", "src/xa_comp_mod.aln"];
+}
+
+/** Populate stub compiler module files under temp-dir/src for assemble atomicity verification. */
+/** @caps !fs */
+export function xrtWriteStubModules(dir: unknown, mods: unknown): unknown {
+  if ((mods === null)) {
+    return null;
+  } else {
+    const m = head(mods);
+    writeFile(sh.pathJoin(dir, m), (";; " + m + "\n"));
+    return xrtWriteStubModules(dir, tail(mods));
+  }
+}
+
+/** Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary). */
+/** @caps !fs-ro */
+export function xrtFilesEqRaw(p1: unknown, p2: unknown): unknown {
+  return (al_truthy(sh.fileP(p1)) ? (al_truthy(sh.fileP(p2)) ? al_equal(readFile(p1), readFile(p2)) : null) : null);
+}
+
+/** Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks. */
+/** @caps (!fs !exec) */
+export function xrtAssembleMakeChecks(repoRoot: unknown, d: unknown, out: unknown, expected: unknown, last: unknown, makeParts: unknown, makeResolved: unknown, toResolved: unknown, augPath: unknown): unknown {
+  const envp = [cons("PATH", augPath), cons("MAKEFLAGS", null), cons("MFLAGS", null), cons("MAKELEVEL", null)];
+  const mkArgv = append(cons(makeResolved, tail(makeParts)), ["--no-print-directory", "-s", "-C", d, "assemble"]);
+  const cpOk = sh.cpFile(sh.pathJoin(repoRoot, "Makefile"), sh.pathJoin(d, "Makefile"));
+  if ((!al_truthy(cpOk))) {
+    return [1n, "", "assemble-atomicity: failed to copy Makefile\n"];
+  } else {
+    const r1 = sh.execEnv(envp, mkArgv, "");
+    if ((!(al_at(r1, 0n) === 0n))) {
+      return r1;
+    } else if ((!(al_truthy(xrtFilesEqRaw(out, expected))))) {
+      return [1n, "", "assemble-atomicity: make assemble output mismatch\n"];
+    } else {
+      writeFile(out, "stale\n");
+      const r2 = sh.execEnv(envp, mkArgv, "");
+      if ((!(al_at(r2, 0n) === 0n))) {
+        return r2;
+      } else if ((!(al_truthy(xrtFilesEqRaw(out, expected))))) {
+        return [1n, "", "assemble-atomicity: make assemble failed to rebuild stale output\n"];
+      } else {
+        const lastBak = sh.pathJoin(d, "last-module");
+        if ((!(al_truthy(sysRename(last, lastBak)) && al_truthy(sysMkdir(last))))) {
+          return [1n, "", "assemble-atomicity: failed to replace last module with directory\n"];
+        } else {
+          const r3 = sh.execEnv(envp, mkArgv, "");
+          if ((al_at(r3, 0n) === 0n)) {
+            return [1n, "", "make assemble unexpectedly succeeded on directory module\n"];
+          } else if ((!(al_truthy(xrtFilesEqRaw(out, expected))))) {
+            return [1n, "", "assemble-atomicity: make assemble clobbered output on error\n"];
+          } else {
+            sh.rmRf(last);
+            const sigSh = ("set -eu; d=\"$1\"; last=\"$2\"; out=\"$3\"; exp=\"$4\"; to_bin=\"$5\"; shift 5; " + "writer=\"\"; cleanup_sig() { [ -z \"$writer\" ] || { kill -TERM \"$writer\" 2>/dev/null || true; wait \"$writer\" 2>/dev/null || true; }; rm -f -- \"$last\"; }; " + "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; " + "mkfifo \"$last\"; " + "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; " + "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; " + "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; " + "sleep 0.05 2>/dev/null || sleep 1; done; " + "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; " + "rm -f -- \"$last\"; cmp \"$out\" \"$exp\"");
+            const sigArgv = append(["/bin/sh", "-c", sigSh, "_", d, last, out, expected, toResolved], mkArgv);
+            const r4 = sh.execEnv(envp, sigArgv, "");
+            sysRename(lastBak, last);
+            return r4;
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks. */
+/** @caps (!fs !exec) */
+export function xrtAssembleAtomicityCheck(repoRoot: unknown, makeCmd: unknown, augPath: unknown): unknown {
+  const d = sh.mktempDir("alien-asm");
+  if ((d === null)) {
+    return [1n, "", "assemble-atomicity: failed to create temp dir\n"];
+  } else {
+    const srcDir = sh.pathJoin(d, "src");
+    const alienBin = sh.pathJoin(repoRoot, "build/alien");
+    const out = sh.pathJoin(d, "src/xa_compiler_all.aln");
+    const expected = sh.pathJoin(d, "expected");
+    const last = sh.pathJoin(d, "src/xa_comp_mod.aln");
+    const lastBak = sh.pathJoin(d, "last-module");
+    const oldLink = sh.pathJoin(d, "old");
+    if ((!al_truthy(sysMkdir(srcDir)))) {
+      sh.rmRf(d);
+      return [1n, "", "assemble-atomicity: failed to create src dir\n"];
+    } else {
+      xrtWriteStubModules(d, xrtCompilerModules());
+      const r0 = sh.execCmd([alienBin, "--assemble", srcDir], "");
+      if ((!(al_at(r0, 0n) === 0n))) {
+        sh.rmRf(d);
+        return r0;
+      } else if ((!al_truthy(sh.fileP(out)))) {
+        sh.rmRf(d);
+        return [1n, "", "assemble-atomicity: build/alien --assemble produced no output\n"];
+      } else {
+        writeFile(expected, readFile(out));
+        if ((!(al_truthy(sysRename(last, lastBak)) && al_truthy(sysMkdir(last))))) {
+          sh.rmRf(d);
+          return [1n, "", "assemble-atomicity: failed to stage directory module\n"];
+        } else {
+          const r1 = sh.execCmd([alienBin, "--assemble", srcDir], "");
+          if ((al_at(r1, 0n) === 0n)) {
+            sh.rmRf(d);
+            return [1n, "", "build/alien --assemble unexpectedly succeeded on directory module\n"];
+          } else if ((!(al_truthy(xrtFilesEqRaw(out, expected))))) {
+            sh.rmRf(d);
+            return [1n, "", "assemble-atomicity: build/alien --assemble clobbered output on error\n"];
+          } else {
+            sh.rmRf(last);
+            if ((!(al_truthy(sysRename(lastBak, last))))) {
+              sh.rmRf(d);
+              return [1n, "", "assemble-atomicity: failed to restore last module\n"];
+            } else {
+              writeFile(out, "previous\n");
+              const hlOk = sh.hardlink(out, oldLink);
+              const r2 = (al_truthy(hlOk) ? sh.execCmd([alienBin, "--assemble", srcDir], "") : [1n, "", "assemble-atomicity: hardlink failed\n"]);
+              if ((!(al_at(r2, 0n) === 0n))) {
+                sh.rmRf(d);
+                return r2;
+              } else if (((!al_truthy(sh.fileP(oldLink))) || (!(al_equal(readFile(oldLink), "previous\n"))))) {
+                sh.rmRf(d);
+                return [1n, "", "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n"];
+              } else if ((!(al_truthy(xrtFilesEqRaw(out, expected))))) {
+                sh.rmRf(d);
+                return [1n, "", "assemble-atomicity: hardlink replacement output mismatch\n"];
+              } else {
+                const mp0 = s.splitWs((stringp(makeCmd) ? makeCmd : ""));
+                const mp = ((mp0 === null) ? ["make"] : mp0);
+                const mbin = head(mp);
+                const mres = xrtResolveBinInPath(mbin, augPath);
+                const tres = xrtWhichInPath("timeout", augPath);
+                if ((stringp(mres) && stringp(tres))) {
+                  const rm = xrtAssembleMakeChecks(repoRoot, d, out, expected, last, mp, mres, tres, augPath);
+                  sh.rmRf(d);
+                  return rm;
+                } else {
+                  const sk = (((mres === null) ? ("[SKIP] assemble-atomicity (make assemble checks): " + mbin + " not found\n") : "") + ((tres === null) ? "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" : ""));
+                  sh.rmRf(d);
+                  return [0n, sk, ""];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Build argv invoking a ported executable Alien script through build/alien-run. */
+export function xrtAlnScript(repoRoot: unknown, alnRel: unknown, extraArgs: unknown): unknown {
+  return cons(sh.pathJoin(repoRoot, "build/alien-run"), cons(alnRel, extraArgs));
+}
+
+/** Build argv invoking one of the kept POSIX shell scripts through /bin/sh. */
+export function xrtShScript(shRel: unknown, extraArgs: unknown): unknown {
+  return cons("/bin/sh", cons(shRel, extraArgs));
+}
+
+/** Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root. */
+/** @caps !exec */
+export function xrtExecInRepo(repoRoot: unknown, needCd: unknown, envPairs: unknown, argv: unknown): unknown {
+  if (al_truthy(needCd)) {
+    return sh.execInDir(repoRoot, envPairs, argv, "");
+  } else {
+    return sh.execEnv(envPairs, argv, "");
+  }
+}
+
+/** Run bench/verify/run_verify.aln --summary-selftest directly via build/alien-run (zero bash dependency). */
+/** @caps (!fs-ro !exec) */
+export function xrtVerifySummarySelftest(repoRoot: unknown, needCd: unknown, scriptPath: unknown): unknown {
+  const alnAbs = sh.pathJoin(repoRoot, "bench/verify/run_verify.aln");
+  const envp = [cons("PATH", scriptPath)];
+  if ((!al_truthy(sh.fileP(alnAbs)))) {
+    return [1n, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"];
+  } else {
+    return xrtExecInRepo(repoRoot, needCd, envp, xrtAlnScript(repoRoot, "bench/verify/run_verify.aln", ["--summary-selftest"]));
+  }
+}
+
+/** Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing). */
+/** @caps (!fs-ro !exec) */
+export function xrtRunVerifyCmd(repoRoot: unknown, needCd: unknown, scriptPath: unknown, extraArgs: unknown): unknown {
+  const alnAbs = sh.pathJoin(repoRoot, "bench/verify/run_verify.aln");
+  const envp = [cons("PATH", scriptPath)];
+  if ((!al_truthy(sh.fileP(alnAbs)))) {
+    return [1n, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"];
+  } else {
+    return xrtExecInRepo(repoRoot, needCd, envp, xrtAlnScript(repoRoot, "bench/verify/run_verify.aln", extraArgs));
+  }
+}
+
+/** Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing). */
+/** @caps (!fs-ro !exec) */
+export function xrtTcpCheck(repoRoot: unknown, needCd: unknown, scriptPath: unknown, kind: unknown, be: unknown): unknown {
+  const isWire = al_equal(kind, "wire");
+  const labelBase = (al_truthy(isWire) ? "tcp-wire-and-mailbox-cap" : "tcp-handshake-negative-auth");
+  const shRel = (al_truthy(isWire) ? "tests/act_tcp_check.sh" : "tests/act_auth_check.sh");
+  const pfx = (al_truthy(isWire) ? "acttcp" : "actauth");
+  if (((!(al_equal(be, "aarch64"))) && (xrtWhichInPath("python3", scriptPath) === null))) {
+    return [0n, ("[SKIP] " + labelBase + " (" + be + "): python3 not found\n"), ""];
+  } else {
+    const td = sh.mktempDir(pfx);
+    if ((td === null)) {
+      return [1n, "", (labelBase + ": failed to create temp dir\n")];
+    } else {
+      const res = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("BACKEND", be)], xrtShScript(shRel, [td]));
+      sh.rmRf(td);
+      return res;
+    }
+  }
+}
+
+/** Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward. */
+/** @caps (!fs-ro !exec) */
+export function xrtTempCmd(repoRoot: unknown, needCd: unknown, pfx: unknown, argvPrefix: unknown, envPairs: unknown): unknown {
+  const td = sh.mktempDir(pfx);
+  if ((td === null)) {
+    return [1n, "", (pfx + ": failed to create temp dir\n")];
+  } else {
+    const res = xrtExecInRepo(repoRoot, needCd, envPairs, append(argvPrefix, [td]));
+    sh.rmRf(td);
+    return res;
+  }
+}
+
+/** Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie. */
+/** @caps (!fs-ro !exec) */
+export function xrtExRemoteJit(repoRoot: unknown, needCd: unknown, scriptPath: unknown): unknown {
+  const env0 = [cons("PATH", scriptPath)];
+  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit"]);
+  if ((!(al_at(r1, 0n) === 0n))) {
+    return r1;
+  } else {
+    const ck = sh.randHex(24n);
+    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", ck)], ["build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+    return [al_at(r2, 0n), xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)), xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n))];
+  }
+}
+
+/** Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check. */
+/** @caps (!fs-ro !exec) */
+export function xrtExRemoteJitM4b(repoRoot: unknown, needCd: unknown, scriptPath: unknown): unknown {
+  const want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))";
+  const env0 = [cons("PATH", scriptPath)];
+  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--backend", "air-m4b", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit_m4b"]);
+  if ((!(al_at(r1, 0n) === 0n))) {
+    return r1;
+  } else {
+    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], ["build/ex_remote_jit_m4b", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+    const out2 = s.rstripNl(al_at(r2, 1n));
+    const baseOut = xrtCombineOutput(al_at(r1, 1n), (out2 + "\n"));
+    const baseErr = xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n));
+    if ((!(al_at(r2, 0n) === 0n))) {
+      return [al_at(r2, 0n), xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)), baseErr];
+    } else if ((!(al_equal(out2, want)))) {
+      return [1n, (baseOut + "FAIL: remote_jit_tcp air-m4b unexpected output: " + out2 + "\n"), baseErr];
+    } else {
+      const cmPath = sh.pathJoin(repoRoot, "src/xa_comp_mod.aln");
+      const hasJit = (al_truthy(sh.fileP(cmPath)) ? s.contains(readFile(cmPath), "(def xa-compile-air-x64-to-jit ") : null);
+      if ((!al_truthy(hasJit))) {
+        return [0n, (baseOut + "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n"), baseErr];
+      } else {
+        const rjd = sh.mktempDir("rjitm4b");
+        if ((rjd === null)) {
+          return [1n, baseOut, xrtCombineOutput(baseErr, "remote_jit_tcp air-m4b: failed to create temp dir\n")];
+        } else {
+          const m4bComp = sh.pathJoin(rjd, "air_comp_m4b");
+          const r3 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--backend", "air-m4b", "--file", "src/xa_compiler_all.aln", "--out-elf", m4bComp]);
+          if ((!(al_at(r3, 0n) === 0n))) {
+            sh.rmRf(rjd);
+            return [al_at(r3, 0n), xrtCombineOutput(baseOut, al_at(r3, 1n)), xrtCombineOutput(baseErr, al_at(r3, 2n))];
+          } else {
+            const r4 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], ["build/ex_remote_jit_m4b", "--call", "demo", "--args", ("(\"" + m4bComp + "\")")]);
+            const out4 = s.rstripNl(al_at(r4, 1n));
+            const err4 = xrtCombineOutput(xrtCombineOutput(baseErr, al_at(r3, 2n)), al_at(r4, 2n));
+            sh.rmRf(rjd);
+            if ((!(al_at(r4, 0n) === 0n))) {
+              return [al_at(r4, 0n), xrtCombineOutput(baseOut, al_at(r4, 1n)), err4];
+            } else if ((!(al_equal(out4, want)))) {
+              return [1n, (baseOut + "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: " + out4 + "\n"), err4];
+            } else {
+              return [0n, baseOut, err4];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie. */
+/** @caps (!fs-ro !exec) */
+export function xrtExTcpActors(repoRoot: unknown, needCd: unknown, scriptPath: unknown): unknown {
+  const env0 = [cons("PATH", scriptPath)];
+  const r1 = xrtExecInRepo(repoRoot, needCd, env0, ["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", "build/ex_tcp_actors"]);
+  if ((!(al_at(r1, 0n) === 0n))) {
+    return r1;
+  } else {
+    const r2 = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))], ["build/ex_tcp_actors", "--call", "demo"]);
+    return [al_at(r2, 0n), xrtCombineOutput(al_at(r1, 1n), al_at(r2, 1n)), xrtCombineOutput(al_at(r1, 2n), al_at(r2, 2n))];
+  }
+}
+
+/** Construct a tagged job spec vector #(kind label log-save payload). */
+export function xrtMkJob(kind: unknown, label: unknown, logSave: unknown, payload: unknown): unknown {
+  return [kind, label, logSave, payload];
+}
+
+/** Construct a plain external command job spec #(cmd label log-save #(argv env-pairs cwd timeout-secs)). */
+export function xrtCmdJob(label: unknown, logSave: unknown, argv: unknown, envPairs: unknown, cwd: unknown, timeoutSecs: unknown): unknown {
+  return xrtMkJob(sym("cmd"), label, logSave, [argv, envPairs, cwd, timeoutSecs]);
+}
+
+/** Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker). */
+/** @caps (!io !fs !exec) */
+export function xrtExecJob(job: unknown): unknown {
+  const kind = al_at(job, 0n);
+  const pay = al_at(job, 3n);
+  const t0 = sysTimeNs();
+  const res = (al_eq(kind, sym("cmd")) ? (() => {
+  const argv = al_at(pay, 0n);
+  const envp = al_at(pay, 1n);
+  const dir = al_at(pay, 2n);
+  const tsecs = al_at(pay, 3n);
+  if (((dir === null) && (tsecs === null))) {
+    return sh.execEnv(envp, argv, "");
+  } else if ((dir === null)) {
+    return sh.execTimeout(tsecs, envp, argv, "");
+  } else if ((tsecs === null)) {
+    return sh.execInDir(dir, envp, argv, "");
+  } else {
+    const shArgv = cons("/bin/sh", cons("-c", cons("CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\"", cons("_", cons(dir, argv)))));
+    return sh.execTimeout(tsecs, envp, shArgv, "");
+  }
+})() : (al_eq(kind, sym("temp-cmd")) ? xrtTempCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("dup-defs")) ? xrtDupDefsCheck(pay) : (al_eq(kind, sym("stage0-map")) ? xrtStage0MapCheck(pay) : (al_eq(kind, sym("stage0-vm")) ? xrtStage0VmSelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("assemble-atomicity")) ? xrtAssembleAtomicityCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-selftest")) ? xrtVerifySummarySelftest(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("verify-cmd")) ? xrtRunVerifyCmd(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)) : (al_eq(kind, sym("tcp-check")) ? xrtTcpCheck(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n), al_at(pay, 4n)) : (al_eq(kind, sym("ex-remote-jit")) ? xrtExRemoteJit(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("ex-remote-jit-m4b")) ? xrtExRemoteJitM4b(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : (al_eq(kind, sym("ex-tcp-actors")) ? xrtExTcpActors(al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n)) : [1n, "", ("alien-runner: unknown job kind: " + String(kind))]))))))))))));
+  const t1 = sysTimeNs();
+  const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
+  return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n), ms];
+}
+
+/** Execute one job spec guarded by a single-depth xa-try boundary, returning #(rc out err elapsed-ms). */
+/** @caps (!io !fs !exec !try) */
+export function xrtExecJobSafe(job: unknown): unknown {
+  const t0 = sysTimeNs();
+  const tr = xaTry((() => {
+  return xrtExecJob(job);
+}));
+  if (al_eq(al_at(tr, 0n), sym("ok"))) {
+    return al_at(tr, 1n);
+  } else {
+    const t1 = sysTimeNs();
+    const ms = ((t1 > t0) ? al_div((t1 - t0), 1000000n) : 0n);
+    return [1n, "", ("alien-runner: unhandled step error: " + String(al_at(tr, 1n)) + "\n"), ms];
+  }
+}
+
+/** Run one job serially and record its output and verdict in runner state (no duration suffix on serial runs). */
+/** @caps (!io !fs !exec !try) */
+export function xrtRunSerialStep(st: unknown, job: unknown): unknown {
+  const res = xrtExecJobSafe(job);
+  const comb = xrtCombineOutput(al_at(res, 1n), al_at(res, 2n));
+  return xrtRecordStep(st, al_at(job, 1n), comb, al_at(res, 0n), "", al_at(job, 2n));
+}
+
+/** Run a list of jobs serially in order, threading runner state. */
+/** @caps (!io !fs !exec !try) */
+export function xrtRunSerialList(st: unknown, jobs: unknown): unknown {
+  if ((jobs === null)) {
+    return st;
+  } else {
+    return xrtRunSerialList(xrtRunSerialStep(st, head(jobs)), tail(jobs));
+  }
+}
+
+/** Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel. */
+export function xrtAllCmdJobsP(jobs: unknown): unknown {
+  if ((jobs === null)) {
+    return true;
+  } else if (al_eq(al_at(head(jobs), 0n), sym("cmd"))) {
+    return xrtAllCmdJobsP(tail(jobs));
+  } else {
+    return null;
+  }
+}
+
+/** Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs). */
+export function xrtJobsToShSpecs(jobs: unknown, acc: unknown): unknown {
+  if ((jobs === null)) {
+    return reverse(acc);
+  } else {
+    const j = head(jobs);
+    const pay = al_at(j, 3n);
+    return xrtJobsToShSpecs(tail(jobs), cons([al_at(j, 1n), al_at(pay, 0n), al_at(pay, 1n), al_at(pay, 2n), al_at(pay, 3n)], acc));
+  }
+}
+
+/** Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state. */
+/** @caps (!io !fs !try) */
+export function xrtRecordShResults(st: unknown, jobs: unknown, results: unknown): unknown {
+  if (((jobs === null) || (results === null))) {
+    return st;
+  } else {
+    const j = head(jobs);
+    const r = head(results);
+    const comb = xrtCombineOutput(al_at(r, 2n), al_at(r, 3n));
+    const secStr = (String(al_div(al_at(r, 4n), 1000n)) + "s");
+    const st2 = xrtRecordStep(st, al_at(j, 1n), comb, al_at(r, 1n), secStr, al_at(j, 2n));
+    return xrtRecordShResults(st2, tail(jobs), tail(results));
+  }
+}
+
+/** OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtWaveWorkerLoop(parent: unknown): unknown {
+  const msg = recv();
+  if ((msg === null)) {
+    return null;
+  } else {
+    const idx = al_at(msg, 0n);
+    const job = al_at(msg, 1n);
+    const res = xrtExecJobSafe(job);
+    send(parent, [sym("xrt-done"), self(), idx, res]);
+    return xrtWaveWorkerLoop(parent);
+  }
+}
+
+/** Tag each job with its 0-based submission index, returning (cons total indexed-items). */
+export function xrtIndexJobs(jobs: unknown, idx: unknown, acc: unknown): unknown {
+  if ((jobs === null)) {
+    return cons(idx, reverse(acc));
+  } else {
+    return xrtIndexJobs(tail(jobs), al_wrap((idx + 1n)), cons([idx, head(jobs)], acc));
+  }
+}
+
+/** Spawn and monitor nw bounded OS-thread worker actors reporting back to parent. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtSpawnWorkers(parent: unknown, nw: unknown, acc: unknown): unknown {
+  if ((nw <= 0n)) {
+    return acc;
+  } else {
+    const pid = spawn(xrtWaveWorkerLoop, [parent]);
+    monitor(pid);
+    return xrtSpawnWorkers(parent, al_wrap((nw - 1n)), cons(pid, acc));
+  }
+}
+
+/** Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained. */
+export function xrtInitLive(pids: unknown, acc: unknown): unknown {
+  if ((pids === null)) {
+    return acc;
+  } else {
+    return xrtInitLive(tail(pids), mapPut(acc, head(pids), true));
+  }
+}
+
+/** Dispatch one initial job to each worker actor and return #(rem-jobs pending active-map). */
+/** @caps !actors */
+export function xrtDispatchInit(pids: unknown, items: unknown, pending: unknown, active: unknown): unknown {
+  if (((pids === null) || (items === null))) {
+    return [items, pending, active];
+  } else {
+    const wpid = head(pids);
+    const item = head(items);
+    send(wpid, item);
+    return xrtDispatchInit(tail(pids), tail(items), al_wrap((pending + 1n)), mapPut(active, wpid, item));
+  }
+}
+
+/** Synthesize failure results for queued items if every monitored worker crashes unexpectedly. */
+export function xrtFailRemaining(remItems: unknown, reason: unknown, results: unknown): unknown {
+  if ((remItems === null)) {
+    return results;
+  } else {
+    const item = head(remItems);
+    const idx = al_at(item, 0n);
+    const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + String(reason) + "\n"), 0n];
+    return xrtFailRemaining(tail(remItems), reason, mapPut(results, idx, errRes));
+  }
+}
+
+/** Coordinator loop collecting OS-thread worker results and monitor DOWN notices while feeding queued jobs. */
+/** @caps !actors */
+export function xrtWaveCoordLoop(remItems: unknown, pending: unknown, results: unknown, active: unknown, live: unknown): unknown {
+  if ((pending <= 0n)) {
+    return cons(results, live);
+  } else {
+    const ev = (() => {
+  const __xar_msg = recv(); // recv-match
+  if ((Array.isArray(__xar_msg) && __xar_msg.length === 4 && (__xar_msg[0] === sym("xrt-done")) && true && true && true) && ((wpid, idx, res) => live.has(wpid))(__xar_msg[1], __xar_msg[2], __xar_msg[3])) {
+    const wpid = __xar_msg[1];
+    const idx = __xar_msg[2];
+    const res = __xar_msg[3];
+    return [sym("done"), wpid, idx, res];
+  } else if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null)))) && ((wpid, reason) => live.has(wpid))(head(tail(__xar_msg)), head(tail(tail(__xar_msg))))) {
+    const wpid = head(tail(__xar_msg));
+    const reason = head(tail(tail(__xar_msg)));
+    return [sym("down"), wpid, reason];
+  } else {
+    return null;
+  }
+})();
+    if (al_eq(al_at(ev, 0n), sym("done"))) {
+      const wpid = al_at(ev, 1n);
+      const idx = al_at(ev, 2n);
+      const res = al_at(ev, 3n);
+      const results1 = mapPut(results, idx, res);
+      const active1 = (active.has(wpid) ? mapDel(active, wpid) : active);
+      if ((remItems === null)) {
+        send(wpid, null);
+        return xrtWaveCoordLoop(null, al_wrap((pending - 1n)), results1, active1, live);
+      } else {
+        const nxt = head(remItems);
+        send(wpid, nxt);
+        return xrtWaveCoordLoop(tail(remItems), pending, results1, mapPut(active1, wpid, nxt), live);
+      }
+    } else {
+      const wpid = al_at(ev, 1n);
+      const reason = al_at(ev, 2n);
+      const live1 = mapDel(live, wpid);
+      if ((!active.has(wpid))) {
+        return xrtWaveCoordLoop(remItems, pending, results, active, live1);
+      } else {
+        const item = active.get(wpid);
+        const idx = al_at(item, 0n);
+        const errRes = [1n, "", ("[FAIL] wave job wrapper died without reporting a result: " + String(reason) + "\n"), 0n];
+        const results1 = mapPut(results, idx, errRes);
+        const active1 = mapDel(active, wpid);
+        const pending1 = al_wrap((pending - 1n));
+        if (((pending1 <= 0n) && pairp(remItems))) {
+          return cons(xrtFailRemaining(remItems, reason, results1), live1);
+        } else {
+          return xrtWaveCoordLoop(remItems, pending1, results1, active1, live1);
+        }
+      }
+    }
+  }
+}
+
+/** Drain remaining worker monitor DOWN notices so none leak into subsequent wave calls. */
+/** @caps !actors */
+export function xrtDrainDowns(live: unknown): unknown {
+  if ((al_len(live) <= 0n)) {
+    return null;
+  } else {
+    const wpid = (() => {
+  const __xar_msg = recv(); // recv-match
+  if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null)))) && ((p) => live.has(p))(head(tail(__xar_msg)))) {
+    const p = head(tail(__xar_msg));
+    return p;
+  } else {
+    return null;
+  }
+})();
+    return xrtDrainDowns(mapDel(live, wpid));
+  }
+}
+
+/** Replay indexed actor-pool results 0..total-1 in deterministic submission order into runner state. */
+/** @caps (!io !fs !try) */
+export function xrtRecordActorResults(st: unknown, jobs: unknown, idx: unknown, results: unknown): unknown {
+  if ((jobs === null)) {
+    return st;
+  } else {
+    const j = head(jobs);
+    const raw = (results.has(idx) ? results.get(idx) : null);
+    const r = ((vecp(raw) && (al_len(raw) >= 4n)) ? raw : [1n, "", "[FAIL] wave job produced no result\n", 0n]);
+    const comb = xrtCombineOutput(al_at(r, 1n), al_at(r, 2n));
+    const secStr = (String(al_div(al_at(r, 3n), 1000n)) + "s");
+    const st2 = xrtRecordStep(st, al_at(j, 1n), comb, al_at(r, 0n), secStr, al_at(j, 2n));
+    return xrtRecordActorResults(st2, tail(jobs), al_wrap((idx + 1n)), results);
+  }
+}
+
+/** Clamp a wave worker count to 1..64 so high -j values are not artificially capped to 16 on Wave 1. */
+export function xrtClampWaveJobs(n: unknown): unknown {
+  if ((!numberp(n))) {
+    return 1n;
+  } else if ((n < 1n)) {
+    return 1n;
+  } else if ((n > 64n)) {
+    return 64n;
+  } else {
+    return n;
+  }
+}
+
+/** Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtRunWaveActors(st: unknown, maxJobs: unknown, jobs: unknown): unknown {
+  if ((jobs === null)) {
+    return st;
+  } else {
+    const mj = xrtClampWaveJobs(maxJobs);
+    const indexed = xrtIndexJobs(jobs, 0n, null);
+    const total = head(indexed);
+    const items = tail(indexed);
+    const nw = ((mj < total) ? mj : total);
+    const pids = xrtSpawnWorkers(self(), nw, null);
+    const live0 = xrtInitLive(pids, new Map());
+    const init = xrtDispatchInit(pids, items, 0n, new Map());
+    const done = xrtWaveCoordLoop(al_at(init, 0n), al_at(init, 1n), new Map(), al_at(init, 2n), live0);
+    const _drain = xrtDrainDowns(tail(done));
+    return xrtRecordActorResults(st, jobs, 0n, head(done));
+  }
+}
+
+/** Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel). */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtRunWave(st: unknown, maxJobs: unknown, jobs: unknown): unknown {
+  if ((jobs === null)) {
+    return st;
+  } else if (al_truthy(xrtAllCmdJobsP(jobs))) {
+    const mj = xrtCap16((numberp(maxJobs) ? maxJobs : 1n));
+    const specs = xrtJobsToShSpecs(jobs, null);
+    const results = sh.runParallel(mj, specs);
+    return xrtRecordShResults(st, jobs, results);
+  } else {
+    return xrtRunWaveActors(st, maxJobs, jobs);
+  }
+}
+
+/** Collect all source files checked by alien-fmt --check (excluding generated src/xa_compiler_all.aln and unrelated unformatted exp modules). */
+/** @caps !fs-ro */
+export function xrtFmtCheckFiles(repoRoot: unknown): unknown {
+  const srcFs = xrtListMatchingFiles(repoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln");
+  const toolFs = xrtListMatchingFiles(repoRoot, "tools", "xa_", ".aln", null);
+  const libFs = xrtListMatchingFiles(repoRoot, "lib", "", ".aln", null);
+  const expFs = ["lib/exp/str.aln", "lib/exp/sjson.aln", "lib/exp/cli.aln", "lib/exp/sh.aln", "lib/exp/bench.aln", "lib/exp/testkit.aln", "lib/exp/json.aln", "lib/exp/jsonl.aln", "lib/exp/sse.aln", "lib/exp/jsonrpc.aln"];
+  const exFs = xrtListMatchingFiles(repoRoot, "examples", "", ".aln", null);
+  const benchFs = ["bench/mini_alien.aln", "bench/workload_eval.aln", "bench/f64_bench_run.aln", "bench/hmac_bench_run.aln", "bench/air_perf_gate.aln", "bench/run_bench.aln", "bench/verify/verif_targets.aln", "bench/verify/opt_law_obligations.aln", "bench/verify/audit_verif.aln", "bench/verify/run_verify.aln"];
+  const scriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"];
+  const testFs = ["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln"];
+  return append(srcFs, append(toolFs, append(libFs, append(expFs, append(exFs, append(benchFs, append(scriptFs, testFs)))))));
+}
+
+/** Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites. */
+/** @caps !fs-ro */
+export function xrtWave1Jobs(cfg: unknown, irvLog: unknown): unknown {
+  const repo = cfg.get("repo");
+  const needCd = cfg.get("need-cd");
+  const wd = (al_truthy(needCd) ? repo : null);
+  const selfExe = cfg.get("self-exe");
+  const augPath = cfg.get("aug-path");
+  const scriptPath = cfg.get("script-path");
+  const envS = [cons("PATH", scriptPath)];
+  const envM5b = [cons("PATH", scriptPath), cons("FULL_A64_COMPILER", cfg.get("full-a64"))];
+  const fmtFiles = xrtFmtCheckFiles(repo);
+  return [xrtCmdJob("alien-runner summary-selftest", "", [selfExe, "summary-selftest"], [cons("PATH", scriptPath), cons("ALIEN_TEST_JOBS", null)], wd, null), xrtMkJob(sym("verify-selftest"), "run_verify --summary-selftest", "", [repo, needCd, scriptPath]), xrtMkJob(sym("dup-defs"), "no-duplicate-toplevel-defs", "", repo), xrtCmdJob("cli-flag-handling", "", xrtAlnScript(repo, "tests/t2_cli_flags.aln", null), envS, wd, null), xrtMkJob(sym("tcp-check"), "tcp-wire-and-mailbox-cap", "", [repo, needCd, scriptPath, "wire", "elf"]), xrtMkJob(sym("tcp-check"), "tcp-wire-and-mailbox-cap (air-m4b)", "", [repo, needCd, scriptPath, "wire", "air-m4b"]), xrtMkJob(sym("tcp-check"), "tcp-wire-and-mailbox-cap (aarch64)", "", [repo, needCd, scriptPath, "wire", "aarch64"]), xrtMkJob(sym("tcp-check"), "tcp-handshake-negative-auth", "", [repo, needCd, scriptPath, "auth", "elf"]), xrtMkJob(sym("tcp-check"), "tcp-handshake-negative-auth (air-m4b)", "", [repo, needCd, scriptPath, "auth", "air-m4b"]), xrtMkJob(sym("tcp-check"), "tcp-handshake-negative-auth (aarch64)", "", [repo, needCd, scriptPath, "auth", "aarch64"]), xrtMkJob(sym("temp-cmd"), "actor-oom-isolation", "", [repo, needCd, "actoom", xrtAlnScript(repo, "tests/act2_oom_check.aln", null), [cons("PATH", scriptPath), cons("BACKEND", "elf")]]), xrtMkJob(sym("temp-cmd"), "actor-oom-isolation (air-m4b)", "", [repo, needCd, "actoom", xrtAlnScript(repo, "tests/act2_oom_check.aln", null), [cons("PATH", scriptPath), cons("BACKEND", "air-m4b")]]), xrtMkJob(sym("temp-cmd"), "actor-oom-isolation (aarch64)", "", [repo, needCd, "actoom", xrtAlnScript(repo, "tests/act2_oom_check.aln", null), [cons("PATH", scriptPath), cons("BACKEND", "aarch64")]]), xrtMkJob(sym("temp-cmd"), "tls-layout-sandbox", "", [repo, needCd, "tlschk", xrtAlnScript(repo, "tests/rt3_tls_check.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "alien-s-selftest", "", [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", null), envS]), xrtCmdJob("alien-s-num-selftest", "", xrtAlnScript(repo, "tests/run_alien_s_num_selftest.aln", ["--use-compiler", "build/alien-compiler"]), envS, wd, null), xrtMkJob(sym("temp-cmd"), "air-selftest", "", [repo, needCd, "air-st", xrtAlnScript(repo, "tests/run_air_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m1-selftest", "", [repo, needCd, "air-m1", xrtAlnScript(repo, "tests/run_air_m1_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m2-selftest", "", [repo, needCd, "air-m2", xrtAlnScript(repo, "tests/run_air_m2_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m3-selftest", "", [repo, needCd, "air-m3", xrtAlnScript(repo, "tests/run_air_m3_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m4a-selftest", "", [repo, needCd, "air-m4a", xrtAlnScript(repo, "tests/run_air_m4a_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m4b-selftest", "", [repo, needCd, "air-m4b", xrtAlnScript(repo, "tests/run_air_m4b_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m5a-selftest", "", [repo, needCd, "air-m5a", xrtAlnScript(repo, "tests/run_air_m5a_selftest.aln", null), envS]), xrtMkJob(sym("temp-cmd"), "air-m5b-selftest", "", [repo, needCd, "air-m5b", xrtAlnScript(repo, "tests/run_air_m5b_selftest.aln", null), envM5b]), xrtCmdJob("exp-pkg-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", null), envS, wd, null), xrtCmdJob("exp-fs-safe-test", "", xrtAlnScript(repo, "tests/run_exp_fs_safe_test.aln", null), envS, wd, null), xrtCmdJob("exp-script-pure-test", "", ["build/alien", "--lib-dir", "lib", "--caps", "none", "--file", "tests/exp_script_pure_test.aln", "--run", "main"], envS, wd, null), xrtCmdJob("exp-script-os-test", "", ["build/alien", "--lib-dir", "lib", "--file", "tests/exp_script_os_test.aln", "--run", "main"], envS, wd, null), xrtCmdJob("alien-run --self-test", "", ["build/alien-run", "--self-test"], envS, wd, null), xrtCmdJob("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], envS, wd, null), xrtCmdJob("alien-s-lowered-native-vs-vm", "", xrtShScript("tests/alien_s_gen_lowered.sh", ["--check"]), envS, wd, null), xrtCmdJob("alien-s-gen-fresh-after-one-run", "", xrtAlnScript(repo, "tests/alien_s_gen_fresh.aln", null), envS, wd, null), xrtMkJob(sym("temp-cmd"), "node-auth-negative", "", [repo, needCd, "nodeauth", xrtShScript("tests/node_auth_check.sh", null), [cons("PATH", scriptPath), cons("BACKEND", "elf")]]), xrtMkJob(sym("temp-cmd"), "node-auth-negative (air-m4b)", "", [repo, needCd, "nodeauth", xrtShScript("tests/node_auth_check.sh", null), [cons("PATH", scriptPath), cons("BACKEND", "air-m4b")]]), xrtMkJob(sym("temp-cmd"), "node-auth-negative (aarch64)", "", [repo, needCd, "nodeauth", xrtShScript("tests/node_auth_check.sh", null), [cons("PATH", scriptPath), cons("BACKEND", "aarch64")]]), xrtMkJob(sym("assemble-atomicity"), "assemble-atomicity", "", [repo, cfg.get("make"), augPath]), xrtMkJob(sym("stage0-map"), "stage0-map-vs-vm", "", repo), xrtMkJob(sym("stage0-vm"), "stage0_vm --self-test", "", [repo, cfg.get("cc"), augPath]), xrtCmdJob("alien-opt --self-test", "", ["build/alien-opt", "--self-test"], envS, wd, null), xrtCmdJob("alien-render --self-test", "", ["build/alien-render", "--self-test"], envS, wd, null), xrtCmdJob("alien --reader-self-test", "", ["build/alien", "--reader-self-test"], envS, wd, null), xrtCmdJob("alien-ir-verify --self-test", irvLog, ["build/alien-ir-verify", "--self-test"], envS, wd, null), xrtCmdJob("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], envS, wd, null), xrtCmdJob("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], envS, wd, null), xrtCmdJob("alien-fmt --check", "", cons("build/alien-fmt", cons("--check", fmtFiles)), envS, wd, null)];
+}
+
+/** Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie. */
+/** @caps !fs-ro */
+export function xrtWave2Jobs(cfg: unknown, testConfig: unknown, subJobs: unknown, leanLog: unknown): unknown {
+  const repo = cfg.get("repo");
+  const wd = (al_truthy(cfg.get("need-cd")) ? repo : null);
+  const scriptPath = cfg.get("script-path");
+  const sjStr = String(xrtCap16(subJobs));
+  const envS = [cons("PATH", scriptPath)];
+  const envTest = [cons("PATH", scriptPath), cons("XDG_CONFIG_HOME", testConfig), cons("ALIEN_XAO_KEY_FILE", ""), cons("ALIEN_NODE_COOKIE", sh.randHex(24n))];
+  return [xrtCmdJob("alien-test", "", ["build/alien-test", "--jobs", sjStr, "--dir", "src", "--compiler", "build/alien-compiler", "--eval", "build/alien-eval", "--linker", "build/alien-link", "--cli", "build/alien"], envTest, wd, null), xrtCmdJob("alien-lean --self-test", leanLog, ["build/alien-lean", "--self-test", "--jobs", sjStr], envS, wd, null), xrtCmdJob("alien-fuzz --self-test --ir-verify", "", ["build/alien-fuzz", "--self-test", "--ir-verify", "--jobs", sjStr], envS, wd, null)];
+}
+
+/** Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtDoTestBody(st: unknown, cfg: unknown, jobs: unknown, leanLog: unknown, irvLog: unknown): unknown {
+  const testConfig = sh.mktempDir("alien-tcfg");
+  if ((testConfig === null)) {
+    return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1n, "", "");
+  } else {
+    const w1 = xrtWave1Jobs(cfg, irvLog);
+    const st1 = ((jobs > 1n) ? xrtRunWave(st, jobs, w1) : xrtRunSerialList(st, w1));
+    const st2 = ((jobs >= 4n) ? xrtRunWave(st1, 2n, xrtWave2Jobs(cfg, testConfig, al_div(jobs, 2n), leanLog)) : ((jobs >= 2n) ? xrtRunWave(st1, 1n, xrtWave2Jobs(cfg, testConfig, jobs, leanLog)) : xrtRunSerialList(st1, xrtWave2Jobs(cfg, testConfig, 1n, leanLog))));
+    sh.rmRf(testConfig);
+    return st2;
+  }
+}
+
+/** Run all six showcase examples serially, returning updated runner state. */
+/** @caps (!io !fs !exec !try) */
+export function xrtDoExamplesBody(st: unknown, cfg: unknown): unknown {
+  const repo = cfg.get("repo");
+  const needCd = cfg.get("need-cd");
+  const wd = (al_truthy(needCd) ? repo : null);
+  const scriptPath = cfg.get("script-path");
+  const envS = [cons("PATH", scriptPath)];
+  const jobs = [xrtCmdJob("example: hello_pure.aln", "", ["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], envS, wd, null), xrtCmdJob("example: macros_demo.aln", "", ["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], envS, wd, null), xrtCmdJob("example: multicore_actors.aln", "", ["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], envS, wd, null), xrtMkJob(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", [repo, needCd, scriptPath]), xrtMkJob(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", [repo, needCd, scriptPath]), xrtMkJob(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", [repo, needCd, scriptPath])];
+  return xrtRunSerialList(st, jobs);
+}
+
+/** Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$. */
+export function xrtDecNumStrP(txt: unknown): unknown {
+  const dot = s.indexOf(txt, ".");
+  if ((dot < 0n)) {
+    return s.digitsP(txt);
+  } else {
+    return (al_truthy(s.digitsP(al_sub(txt, 0n, dot))) ? s.digitsP(al_sub(txt, al_wrap((dot + 1n)), al_len(txt))) : null);
+  }
+}
+
+/** Match anchored `^SELF-TEST ALL PASSED in [0-9]+(\.[0-9]+)? ms$` in an alien-lean log. */
+export function xrtLeanAllPassedLineP(ln: unknown): unknown {
+  const pfx = "SELF-TEST ALL PASSED in ";
+  const sfx = " ms";
+  return (al_truthy(s.startsWith(ln, pfx)) ? (al_truthy(s.endsWith(ln, sfx)) ? (() => {
+  const start = al_len(pfx);
+  const end = al_wrap((al_len(ln) - al_len(sfx)));
+  return ((end > start) ? xrtDecNumStrP(al_sub(ln, start, end)) : null);
+})() : null) : null);
+}
+
+/** Scan lines to check whether any line satisfies xrt-lean-all-passed-line-p. */
+export function xrtAnyLeanAllPassedP(lines: unknown): unknown {
+  if ((lines === null)) {
+    return null;
+  } else if (al_truthy(xrtLeanAllPassedLineP(head(lines)))) {
+    return true;
+  } else {
+    return xrtAnyLeanAllPassedP(tail(lines));
+  }
+}
+
+/** Verify that a saved alien-lean log represents a complete, skip-free, passing run eligible for reuse in `all`. */
+/** @caps (!fs-ro !try) */
+export function xrtLeanLogReusableP(logPath: unknown): unknown {
+  const rcPath = (logPath + ".rc");
+  if ((!(al_truthy(xrtPlainRegFileP(logPath)) && al_truthy(xrtPlainRegFileP(rcPath))))) {
+    return null;
+  } else {
+    const rcRaw = sh.readFileOr(rcPath, null);
+    if (((rcRaw === null) || (!(al_equal(s.trim(rcRaw), "0"))))) {
+      return null;
+    } else {
+      const body = sh.readFileOr(logPath, null);
+      return (stringp(body) ? (al_truthy(xrtAnyLeanAllPassedP(s.splitLines(body))) ? (al_bool((!(al_truthy(s.contains(body, "[SKIP]"))))) && (al_bool((!(al_truthy(s.contains(body, "[FAIL]"))))) && (al_bool((!(al_truthy(s.contains(body, "SELF-TEST FAILED"))))) && al_bool((!(al_truthy(s.contains(body, "SKIPPED CHECKS")))))))) : null) : null);
+    }
+  }
+}
+
+/** Verify that a saved alien-ir-verify log represents a clean passing run eligible for reuse in `all`. */
+/** @caps (!fs-ro !try) */
+export function xrtIrvLogReusableP(logPath: unknown): unknown {
+  const rcPath = (logPath + ".rc");
+  if ((!(al_truthy(xrtPlainRegFileP(logPath)) && al_truthy(xrtPlainRegFileP(rcPath))))) {
+    return null;
+  } else {
+    const rcRaw = sh.readFileOr(rcPath, null);
+    if (((rcRaw === null) || (!(al_equal(s.trim(rcRaw), "0"))))) {
+      return null;
+    } else {
+      const body = sh.readFileOr(logPath, null);
+      return (stringp(body) && (al_bool((!(al_truthy(s.contains(body, "IR-VERIFY FAIL"))))) && al_bool((!(al_truthy(s.contains(body, "[FAIL]")))))));
+    }
+  }
+}
+
+/** Run deps preflight unless ALIEN_DEPS_DONE is set, returning 0 on success or 1 on fatal missing binaries. */
+/** @caps (!io !fs-ro !exec) */
+export function xrtEnsureDeps(cfg: unknown): unknown {
+  if (al_truthy(cfg.get("deps-done"))) {
+    return 0n;
+  } else {
+    return xrtRunDeps(cfg.get("repo"), cfg.get("aug-path"));
+  }
+}
+
+/** Run the `test` command: deps preflight, Wave 1 + Wave 2 test suites, and summary. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtCmdTest(cfg: unknown, jobs: unknown): unknown {
+  const drc = xrtEnsureDeps(cfg);
+  if ((!(drc === 0n))) {
+    return drc;
+  } else {
+    const st = xrtDoTestBody(xrtNewState(null), cfg, jobs, "", "");
+    return head(xrtSummary(st));
+  }
+}
+
+/** Run the `examples` command: deps preflight, all 6 examples, and summary. */
+/** @caps (!io !fs !exec !try) */
+export function xrtCmdExamples(cfg: unknown): unknown {
+  const drc = xrtEnsureDeps(cfg);
+  if ((!(drc === 0n))) {
+    return drc;
+  } else {
+    const st = xrtDoExamplesBody(xrtNewState(null), cfg);
+    return head(xrtSummary(st));
+  }
+}
+
+/** Run the `verify` command: deps preflight, bench/verify/run_verify, and summary. */
+/** @caps (!io !fs !exec !try) */
+export function xrtCmdVerify(cfg: unknown): unknown {
+  const drc = xrtEnsureDeps(cfg);
+  if ((!(drc === 0n))) {
+    return drc;
+  } else {
+    const job = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), null]);
+    const st = xrtRunSerialStep(xrtNewState(null), job);
+    return head(xrtSummary(st));
+  }
+}
+
+/** Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtCmdAll(cfg: unknown, jobs: unknown): unknown {
+  const drc = xrtEnsureDeps(cfg);
+  if ((!(drc === 0n))) {
+    return drc;
+  } else {
+    const vdir = sh.mktempDir("alien-vlogs");
+    if ((vdir === null)) {
+      printErr("FATAL: failed to create verify logs temp dir");
+      return 1n;
+    } else {
+      const leanLog = sh.pathJoin(vdir, "alien_lean_selftest.log");
+      const irvLog = sh.pathJoin(vdir, "alien_ir_verify_selftest.log");
+      const st1 = xrtDoTestBody(xrtNewState(null), cfg, jobs, leanLog, irvLog);
+      const st2 = xrtDoExamplesBody(st1, cfg);
+      const vargs1 = (al_truthy(xrtLeanLogReusableP(leanLog)) ? ["--lean-selftest-log", leanLog] : null);
+      const vargs2 = (al_truthy(xrtIrvLogReusableP(irvLog)) ? append(vargs1, ["--ir-verify-log", irvLog]) : vargs1);
+      const vjob = xrtMkJob(sym("verify-cmd"), "bench/verify/run_verify", "", [cfg.get("repo"), cfg.get("need-cd"), cfg.get("script-path"), vargs2]);
+      const st3 = xrtRunSerialStep(st2, vjob);
+      sh.rmRf(vdir);
+      return head(xrtSummary(st3));
+    }
+  }
+}
+
+/** Run the `fuzz` command: deps preflight, alien-fuzz --self-test --lean-oracle --ir-verify, and summary. */
+/** @caps (!io !fs !exec !try) */
+export function xrtCmdFuzz(cfg: unknown, jobs: unknown): unknown {
+  const drc = xrtEnsureDeps(cfg);
+  if ((!(drc === 0n))) {
+    return drc;
+  } else {
+    const wd = (al_truthy(cfg.get("need-cd")) ? cfg.get("repo") : null);
+    const envS = [cons("PATH", cfg.get("script-path"))];
+    const job = xrtCmdJob("alien-fuzz --self-test --lean-oracle --ir-verify", "", ["build/alien-fuzz", "--self-test", "--lean-oracle", "--ir-verify", "--jobs", String(xrtCap16(jobs))], envS, wd, null);
+    const st = xrtRunSerialStep(xrtNewState(null), job);
+    return head(xrtSummary(st));
+  }
+}
+
+/** Scan lines to test whether any line equals exact-str. */
+export function xrtHasExactLineP(lines: unknown, exactStr: unknown): unknown {
+  if ((lines === null)) {
+    return null;
+  } else if (al_equal(head(lines), exactStr)) {
+    return true;
+  } else {
+    return xrtHasExactLineP(tail(lines), exactStr);
+  }
+}
+
+/** Scan lines to test whether any line starts with pfx. */
+export function xrtHasPrefixLineP(lines: unknown, pfx: unknown): unknown {
+  if ((lines === null)) {
+    return null;
+  } else if (al_truthy(s.startsWith(head(lines), pfx))) {
+    return true;
+  } else {
+    return xrtHasPrefixLineP(tail(lines), pfx);
+  }
+}
+
+/** Test whether line matches `[PASS] <label> (<digits>s)`. */
+export function xrtPassDurLineP(ln: unknown, label: unknown): unknown {
+  const pfx = ("[PASS] " + label + " (");
+  return (al_truthy(s.startsWith(ln, pfx)) ? (al_truthy(s.endsWith(ln, "s)")) ? (() => {
+  const mid = al_sub(ln, al_len(pfx), al_wrap((al_len(ln) - 2n)));
+  return s.digitsP(mid);
+})() : null) : null);
+}
+
+/** Scan lines to test whether any line matches `[PASS] <label> (<digits>s)`. */
+export function xrtHasPassDurLineP(lines: unknown, label: unknown): unknown {
+  if ((lines === null)) {
+    return null;
+  } else if (al_truthy(xrtPassDurLineP(head(lines), label))) {
+    return true;
+  } else {
+    return xrtHasPassDurLineP(tail(lines), label);
+  }
+}
+
+/** Test whether line matches `[FAIL] <label> (rc=<positive-int>)`. */
+export function xrtFailPosRcLineP(ln: unknown, label: unknown): unknown {
+  const pfx = ("[FAIL] " + label + " (rc=");
+  return (al_truthy(s.startsWith(ln, pfx)) ? (al_truthy(s.endsWith(ln, ")")) ? (() => {
+  const mid = al_sub(ln, al_len(pfx), al_wrap((al_len(ln) - 1n)));
+  const v = s.parsePosInt(mid);
+  return al_bool((!(v === null)));
+})() : null) : null);
+}
+
+/** Scan lines to test whether any line matches `[FAIL] <label> (rc=<positive-int>)`. */
+export function xrtHasFailPosRcLineP(lines: unknown, label: unknown): unknown {
+  if ((lines === null)) {
+    return null;
+  } else if (al_truthy(xrtFailPosRcLineP(head(lines), label))) {
+    return true;
+  } else {
+    return xrtHasFailPosRcLineP(tail(lines), label);
+  }
+}
+
+/** Return the 0-based line index of exact-str in lines, or -1 if not found. */
+export function xrtLineIndex(lines: unknown, exactStr: unknown, idx: unknown): unknown {
+  if ((lines === null)) {
+    return -1n;
+  } else if (al_equal(head(lines), exactStr)) {
+    return idx;
+  } else {
+    return xrtLineIndex(tail(lines), exactStr, al_wrap((idx + 1n)));
+  }
+}
+
+/** Assert condition ok in summary-selftest, printing a [FAIL] line on mismatch and returning updated fail count. */
+/** @caps !io */
+export function xrtStCheck(ok: unknown, desc: unknown, fail: unknown): unknown {
+  if (al_truthy(ok)) {
+    return fail;
+  } else {
+    print(("[FAIL] summary-selftest: " + desc));
+    return al_wrap((fail + 1n));
+  }
+}
+
+/** Run all invalid CLI flag tests against self-exe, verifying exit code 2 and zero arithmetic noise. */
+/** @caps (!io !exec) */
+export function xrtStBadCliLoop(selfExe: unknown, cases: unknown, fail: unknown): unknown {
+  if ((cases === null)) {
+    return fail;
+  } else {
+    const c = head(cases);
+    const desc = head(c);
+    const argv = cons(selfExe, tail(c));
+    const res = sh.execCmd(argv, "");
+    const rc = al_at(res, 0n);
+    const comb = xrtCombineOutput(al_at(res, 1n), al_at(res, 2n));
+    const __th_1 = fail;
+    const __th_2 = xrtStCheck(al_bool((rc === 2n)), ("'" + desc + "' must exit 2 (got " + String(rc) + ")"), __th_1);
+    const __th_3 = xrtStCheck((al_bool((!(al_truthy(s.contains(comb, "Illegal number"))))) && al_bool((!(al_truthy(s.contains(comb, "integer expression")))))), ("no arithmetic noise for '" + desc + "'"), __th_2);
+    return xrtStBadCliLoop(selfExe, tail(cases), __th_3);
+  }
+}
+
+/** Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xrtCmdSummarySelftest(cfg: unknown): unknown {
+  const tdir = sh.mktempDir("alien-sst");
+  if ((tdir === null)) {
+    print("[FAIL] summary-selftest: failed to create temp dir");
+    return 1n;
+  } else {
+    const selfExe = cfg.get("self-exe");
+    const s1a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-clean", "", ["/bin/sh", "-c", "echo ok"], null, null, null));
+    const r1 = xrtSummary(s1a);
+    const l1 = s.splitLines(xrtCapturedText(tail(r1)));
+    const f0 = xrtStCheck(xrtHasExactLineP(l1, "[PASS] fake-clean"), "case1 clean PASS", 0n);
+    const f1 = xrtStCheck(xrtHasExactLineP(l1, "all steps passed (0 checks skipped)"), "case1 clean headline", f0);
+    const f2 = xrtStCheck(al_bool((head(r1) === 0n)), "case1 clean rc", f1);
+    const s2a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-ir", "", ["/bin/sh", "-c", "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], null, null, null));
+    const s2b = xrtRunSerialStep(s2a, xrtCmdJob("fake-skip", "", ["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], null, null, null));
+    const r2 = xrtSummary(s2b);
+    const l2 = s.splitLines(xrtCapturedText(tail(r2)));
+    const f3 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump"), "case2 ir skip not PASS", f2);
+    const f4 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "[PASS] fake-ir"))))), "case2 ir plain PASS absent", f3);
+    const f5 = xrtStCheck(xrtHasPrefixLineP(l2, "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node"), "case2 count and tools", f4);
+    const f6 = xrtStCheck(xrtHasPrefixLineP(l2, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case2 SKIPPED list", f5);
+    const f7 = xrtStCheck(xrtHasPrefixLineP(l2, "PASSED-WITH-SKIPS: "), "case2 final headline", f6);
+    const f8 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l2, "all steps passed"))))), "case2 no plain all-passed", f7);
+    const f9 = xrtStCheck(al_bool((head(r2) === 0n)), "case2 skip rc must stay 0", f8);
+    const s3a = xrtRunSerialStep(xrtNewState(true), xrtCmdJob("fake-bad", "", ["/bin/sh", "-c", "exit 3"], null, null, null));
+    const r3 = xrtSummary(s3a);
+    const l3 = s.splitLines(xrtCapturedText(tail(r3)));
+    const f10 = xrtStCheck(xrtHasExactLineP(l3, "[FAIL] fake-bad (rc=3)"), "case3 fail line", f9);
+    const f11 = xrtStCheck(al_bool((head(r3) === 1n)), "case3 fail rc", f10);
+    const ddRoot = sh.pathJoin(tdir, "dd");
+    const ddTools = sh.pathJoin(ddRoot, "tools");
+    const ddSrc = sh.pathJoin(ddRoot, "src");
+    const _m1 = sh.mkdirP(ddTools);
+    const _m2 = sh.mkdirP(ddSrc);
+    const _w1 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n");
+    const _w2 = writeFile(sh.pathJoin(ddSrc, "xa_a.aln"), "(def q () 1)\n");
+    const _w3 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
+    const _w4 = writeFile(sh.pathJoin(ddSrc, "xa_compiler_all.aln"), "(def q () 1)\n(def r () 2)\n");
+    const dd1 = xrtDupDefsCheck(ddRoot);
+    const f12 = xrtStCheck(al_bool((al_at(dd1, 0n) === 0n)), "case3b dup_defs_check rejected a clean tree", f11);
+    const _w5 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n");
+    const dd2 = xrtDupDefsCheck(ddRoot);
+    const f13 = xrtStCheck(al_bool((!(al_at(dd2, 0n) === 0n))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12);
+    const _w6 = writeFile(sh.pathJoin(ddTools, "t.aln"), "(def a (x) 1)\n");
+    const _w7 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n");
+    const dd3 = xrtDupDefsCheck(ddRoot);
+    const f14 = xrtStCheck(al_bool((!(al_at(dd3, 0n) === 0n))), "case3b dup_defs_check missed a cross-module repeat in src/", f13);
+    const p4Log = sh.pathJoin(tdir, "p4.log");
+    const s4a = xrtRunWave(xrtNewState(true), 2n, [xrtCmdJob("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], null, null, null), xrtCmdJob("fake-p2", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], null, null, null), xrtCmdJob("fake-p3", "", ["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], null, null, null), xrtCmdJob("fake-p4", p4Log, ["/bin/sh", "-c", "echo saved-line; exit 0"], null, null, null)]);
+    const r4 = xrtSummary(s4a);
+    const l4 = s.splitLines(xrtCapturedText(tail(r4)));
+    const i4a = xrtLineIndex(l4, ">>> fake-p1", 0n);
+    const i4b = xrtLineIndex(l4, ">>> fake-p2", 0n);
+    const i4c = xrtLineIndex(l4, ">>> fake-p3", 0n);
+    const i4d = xrtLineIndex(l4, ">>> fake-p4", 0n);
+    const f15 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p1"), "case4 wave clean PASS", f14);
+    const f16 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump"), "case4 wave ir skip", f15);
+    const f17 = xrtStCheck(xrtHasPrefixLineP(l4, "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node"), "case4 wave two skips", f16);
+    const f18 = xrtStCheck(xrtHasPassDurLineP(l4, "fake-p4"), "case4 wave throttled 4th job", f17);
+    const f19 = xrtStCheck(xrtHasPrefixLineP(l4, "SKIPPED: 3 skipped check(s) in 2 step(s)"), "case4 wave SKIPPED list", f18);
+    const f20 = xrtStCheck(xrtHasPrefixLineP(l4, "PASSED-WITH-SKIPS: "), "case4 wave final headline", f19);
+    const f21 = xrtStCheck(al_bool((!(al_truthy(xrtHasPrefixLineP(l4, "all steps passed"))))), "case4 wave no plain all-passed", f20);
+    const f22 = xrtStCheck(al_bool((head(r4) === 0n)), "case4 wave skip rc must stay 0", f21);
+    const f23 = xrtStCheck((al_bool((i4a >= 0n)) && (al_bool((i4b > i4a)) && (al_bool((i4c > i4b)) && al_bool((i4d > i4c))))), "case4 wave ordering broken", f22);
+    const p4Body = sh.readFileOr(p4Log, null);
+    const p4Rc = sh.readFileOr((p4Log + ".rc"), null);
+    const p4Ok = (stringp(p4Body) ? (stringp(p4Rc) ? (al_truthy(xrtHasExactLineP(s.splitLines(p4Body), "saved-line")) ? al_equal(s.trim(p4Rc), "0") : null) : null) : null);
+    const f24 = xrtStCheck(p4Ok, "case4 wave LOG_SAVE_PATH not captured", f23);
+    const s5a = xrtRunWave(xrtNewState(true), 3n, [xrtCmdJob("fake-ok1", "", ["/bin/sh", "-c", "sleep 0.2 2>/dev/null || true; echo ok1"], null, null, null), xrtCmdJob("fake-bad2", "", ["/bin/sh", "-c", "sleep 0.05 2>/dev/null || true; echo boom; exit 3"], null, null, null), xrtCmdJob("fake-ok3", "", ["/bin/sh", "-c", "echo ok3"], null, null, null)]);
+    const r5 = xrtSummary(s5a);
+    const l5 = s.splitLines(xrtCapturedText(tail(r5)));
+    const i5a = xrtLineIndex(l5, ">>> fake-ok1", 0n);
+    const i5b = xrtLineIndex(l5, ">>> fake-bad2", 0n);
+    const i5c = xrtLineIndex(l5, ">>> fake-ok3", 0n);
+    const f25 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok1"), "case5 ok1", f24);
+    const f26 = xrtStCheck(xrtHasExactLineP(l5, "[FAIL] fake-bad2 (rc=3)"), "case5 bad2", f25);
+    const f27 = xrtStCheck(xrtHasPassDurLineP(l5, "fake-ok3"), "case5 ok3", f26);
+    const f28 = xrtStCheck(xrtHasExactLineP(l5, "FAILED steps:"), "case5 failed headline", f27);
+    const f29 = xrtStCheck(al_bool((head(r5) === 1n)), "case5 wave fail rc must be 1", f28);
+    const f30 = xrtStCheck((al_bool((i5a >= 0n)) && (al_bool((i5b > i5a)) && al_bool((i5c > i5b)))), "case5 wave ordering broken", f29);
+    const s6a = xrtRunWave(xrtNewState(true), 0n, [xrtCmdJob("fake-killed", "", ["/bin/sh", "-c", "kill -9 $$"], null, null, null), xrtCmdJob("fake-ok6", "", ["/bin/sh", "-c", "echo ok6"], null, null, null)]);
+    const r6 = xrtSummary(s6a);
+    const l6 = s.splitLines(xrtCapturedText(tail(r6)));
+    const f31 = xrtStCheck(xrtHasFailPosRcLineP(l6, "fake-killed"), "case6 killed FAIL", f30);
+    const f32 = xrtStCheck(xrtHasPassDurLineP(l6, "fake-ok6"), "case6 ok PASS", f31);
+    const f33 = xrtStCheck(al_bool((head(r6) === 1n)), "case6 SIGKILLed job rc must be 1", f32);
+    const _w8 = writeFile(sh.pathJoin(ddSrc, "xa_b.aln"), "(def r () 2)\n");
+    const s6b = xrtRunWave(xrtNewState(true), 2n, [xrtCmdJob("actor-cmd1", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo a1"], null, null, null), xrtMkJob(sym("dup-defs"), "actor-dup-clean", "", ddRoot), xrtCmdJob("actor-cmd2", "", ["/bin/sh", "-c", "echo a2"], null, null, null)]);
+    const r6b = xrtSummary(s6b);
+    const l6b = s.splitLines(xrtCapturedText(tail(r6b)));
+    const i6a = xrtLineIndex(l6b, ">>> actor-cmd1", 0n);
+    const i6b = xrtLineIndex(l6b, ">>> actor-dup-clean", 0n);
+    const i6c = xrtLineIndex(l6b, ">>> actor-cmd2", 0n);
+    const f34 = xrtStCheck(((head(r6b) === 0n) ? (al_truthy(xrtHasPassDurLineP(l6b, "actor-dup-clean")) ? (al_bool((i6a >= 0n)) && (al_bool((i6b > i6a)) && al_bool((i6c > i6b)))) : null) : null), "case6b heterogeneous actor wave", f33);
+    const badCases = [cons("-j ''", ["-j", "", "deps"]), cons("--jobs ''", ["--jobs", "", "deps"]), cons("-j 0", ["-j", "0", "deps"]), cons("-j0", ["-j0", "deps"]), cons("-j abc", ["-j", "abc", "deps"]), cons("-j huge", ["-j", "100000000000000000000", "deps"]), cons("--jobs=", ["--jobs=", "deps"]), cons("--jobs 10000", ["--jobs", "10000", "deps"]), cons("-j missing", ["-j"]), cons("--jobs missing", ["--jobs"]), cons("--gc-size abc", ["--gc-size", "abc", "deps"]), cons("--gc-thresh -1", ["--gc-thresh", "-1", "deps"]), cons("--gc-size=65536", ["--gc-size=65536", "deps"])];
+    const f35 = xrtStBadCliLoop(selfExe, badCases, f34);
+    const r7Env = sh.execEnv([cons("ALIEN_TEST_JOBS", "")], [selfExe, "deps"], "");
+    const f36 = xrtStCheck(al_bool((al_at(r7Env, 0n) === 2n)), ("case7 empty ALIEN_TEST_JOBS must exit 2 (got " + String(al_at(r7Env, 0n)) + ")"), f35);
+    const f37 = xrtStCheck((al_bool((xrtCap16(34n) === 16n)) && (al_bool((xrtCap16(3n) === 3n)) && (al_bool((xrtCap16(0n) === 1n)) && al_bool((xrtCap16(-5n) === 1n))))), "case7 cap16 broken", f36);
+    sh.rmRf(tdir);
+    if ((f37 === 0n)) {
+      print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)");
+      return 0n;
+    } else {
+      return 1n;
+    }
+  }
+}
+
+/** Standalone entrypoint supporting both build/alien-run invocation and native ELF64 compilation. */
+/** @caps (!io !fs !exec !actors !try) */
+export function xaCliMain(): unknown {
+  const argv = sysArgv();
+  const prog = ((argv === null) ? "alien-runner" : head(argv));
+  const args = ((argv === null) ? null : tail(argv));
+  const gcEqRes = xrtCheckRawGcEq(args);
+  if ((!al_truthy(cli.okP(gcEqRes)))) {
+    printErr(tail(gcEqRes));
+    printErr(xrtUsageText(prog));
+    return 2n;
+  } else {
+    const parsed = cli.parseArgs(args, xrtCliSpecs());
+    if ((!al_truthy(cli.okP(parsed)))) {
+      printErr(("ERROR: " + tail(parsed)));
+      printErr(xrtUsageText(prog));
+      return 2n;
+    } else {
+      const opts = tail(parsed);
+      if (al_truthy(opts.get("help"))) {
+        print(xrtUsageText(prog));
+        return 0n;
+      } else {
+        const gcSzRes = xrtValidateGcOpt("--gc-size", opts.get("gc-size"));
+        const gcThRes = xrtValidateGcOpt("--gc-thresh", opts.get("gc-thresh"));
+        if ((!al_truthy(cli.okP(gcSzRes)))) {
+          printErr(tail(gcSzRes));
+          return 2n;
+        } else if ((!al_truthy(cli.okP(gcThRes)))) {
+          printErr(tail(gcThRes));
+          return 2n;
+        } else {
+          const pos = opts.get("_pos");
+          if ((pairp(pos) && (!(tail(pos) === null)))) {
+            printErr(("ERROR: unexpected extra argument '" + head(tail(pos)) + "'"));
+            printErr(xrtUsageText(prog));
+            return 2n;
+          } else {
+            const cmd = ((pos === null) ? "test" : head(pos));
+            if ((!al_truthy(xrtValidCmdP(cmd)))) {
+              printErr(("ERROR: unknown command '" + cmd + "'"));
+              printErr(xrtUsageText(prog));
+              return 2n;
+            } else {
+              const cfg = xrtBuildConfig(prog);
+              const cliJobs = opts.get("jobs");
+              const jobsRes = ((!(cliJobs === null)) ? xrtValidateJobs(cliJobs) : (al_truthy(cfg.get("has-env-jobs")) ? xrtValidateJobs(cfg.get("env-jobs")) : cli.ok(xrtDetectJobs())));
+              if ((!al_truthy(cli.okP(jobsRes)))) {
+                printErr(tail(jobsRes));
+                return 2n;
+              } else {
+                const jobs = tail(jobsRes);
+                if (al_equal(cmd, "deps")) {
+                  return xrtRunDeps(cfg.get("repo"), cfg.get("aug-path"));
+                } else if (al_equal(cmd, "summary-selftest")) {
+                  return xrtCmdSummarySelftest(cfg);
+                } else if (al_equal(cmd, "test")) {
+                  return xrtCmdTest(cfg, jobs);
+                } else if (al_equal(cmd, "examples")) {
+                  return xrtCmdExamples(cfg);
+                } else if (al_equal(cmd, "verify")) {
+                  return xrtCmdVerify(cfg);
+                } else if (al_equal(cmd, "all")) {
+                  return xrtCmdAll(cfg, jobs);
+                } else if (al_equal(cmd, "fuzz")) {
+                  return xrtCmdFuzz(cfg, jobs);
+                } else {
+                  printErr(xrtUsageText(prog));
+                  return 2n;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+

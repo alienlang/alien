@@ -1,0 +1,2544 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/run_verify.aln -- Pure Alien Workload 5 Formal Verifiability & Security Proof Harness
+;;; Ports bench/verify/run_verify.sh completely with zero python3 dependency.
+;;; Supports --summary-selftest, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
+
+(import macros)
+(import exp.sh :as sh)
+(import exp.str :as s)
+(import exp.sjson :as j)
+(import exp.cli :as cli)
+(import exp.testkit :as tk)
+(import opt_law_obligations :as olo)
+
+;; ===========================================================================
+;; Basic Character, String, List & Number Helpers
+;; ===========================================================================
+
+;; Return t iff byte c is an ASCII decimal digit '0'..'9'.
+(def rv-digit-p (c)
+  (and (fx>= c 48) (fx<= c 57)))
+
+;; Return t iff byte c is an ASCII hexadecimal digit [0-9a-fA-F].
+(def rv-hex-p (c)
+  (or (rv-digit-p c)
+      (and (fx>= c 65) (fx<= c 70))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; Return t iff byte c is an ASCII word character [A-Za-z0-9_].
+(def rv-word-p (c)
+  (or (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (rv-digit-p c)
+      (fx= c 95)))
+
+;; Return t iff byte c is a Lean identifier-continuation byte (alnum, '_', '\'', or UTF-8 >= 128).
+(def rv-lean-prev-ident-p (c)
+  (or (rv-word-p c) (fx= c 39) (fx>= c 128)))
+
+;; Return t iff byte c is ASCII horizontal whitespace (space or tab).
+(def rv-htab-sp-p (c)
+  (or (fx= c 32) (fx= c 9)))
+
+;; Return t iff byte c is ASCII whitespace (space, tab, LF, VT, FF, CR).
+(def rv-ws-p (c)
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+;; Advance i past zero or more ASCII whitespace bytes in str[i..n).
+(def rv-skip-ws (str i n)
+  (if (and (fx< i n) (rv-ws-p (byte str i)))
+    (rv-skip-ws str (fx+ i 1) n)
+    i))
+
+;; Advance i past zero or more horizontal whitespace bytes (' ' or '\t') in str[i..n).
+(def rv-skip-htab (str i n)
+  (if (and (fx< i n) (rv-htab-sp-p (byte str i)))
+    (rv-skip-htab str (fx+ i 1) n)
+    i))
+
+;; Advance i past zero or more ASCII decimal digits in str[i..n).
+(def rv-scan-digits (str i n)
+  (if (and (fx< i n) (rv-digit-p (byte str i)))
+    (rv-scan-digits str (fx+ i 1) n)
+    i))
+
+;; Advance i past zero or more ASCII word bytes [A-Za-z0-9_] in str[i..n).
+(def rv-scan-word (str i n)
+  (if (and (fx< i n) (rv-word-p (byte str i)))
+    (rv-scan-word str (fx+ i 1) n)
+    i))
+
+;; Test word-boundary start at index i in str.
+(def rv-word-start-p (str i)
+  (or (fx<= i 0) (not (rv-word-p (byte str (fx- i 1))))))
+
+;; Test word-boundary end at exclusive index end in str of length n.
+(def rv-word-end-p (str end n)
+  (or (fx>= end n) (not (rv-word-p (byte str end)))))
+
+;; Count occurrences of LF (byte 10) in str[i..end).
+(def rv-count-lf (str i end acc)
+  (if (fx>= i end)
+    acc
+    (let ((hit (bytes-find-byte str i 10)))
+      (if (or (fx< hit 0) (fx>= hit end))
+        acc
+        (rv-count-lf str (fx+ hit 1) end (fx+ acc 1))))))
+
+;; Push n newline characters (when n > 0) onto reversed chunk accumulator acc.
+(def rv-push-nl (n acc)
+  (if (fx> n 0) (cons (s/repeat "\n" n) acc) acc))
+
+;; Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
+(def rv-hex-digit (c)
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Parse an unsigned hexadecimal integer from str[i..n), returning value or nil on invalid char.
+(def rv-parse-hex-loop (str i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((d (rv-hex-digit (byte str i))))
+      (if (fx< d 0)
+        nil
+        (rv-parse-hex-loop str (fx+ i 1) n (+ (* acc 16) d))))))
+
+;; Parse either a 0x-prefixed hex integer or unsigned decimal integer, returning nil on invalid syntax.
+(def rv-parse-nat-auto (tok)
+  (let ((n (len tok)))
+    (cond
+      ((fx= n 0) nil)
+      ((and (fx> n 2)
+            (fx= (byte tok 0) 48)
+            (or (fx= (byte tok 1) 120) (fx= (byte tok 1) 88)))
+       (rv-parse-hex-loop tok 2 n 0))
+      (t (s/parse-uint tok)))))
+
+;; Convert a list of strings to a flat vector for exp.sjson array encoding.
+(def rv-list-to-vec (xs)
+  (if (null xs) (vec) (apply vec xs)))
+
+;; Round an f64 millisecond measurement to 2 decimal places as an f64 value.
+(def rv-round-ms-2 (ms-f64)
+  (f64 (s/fmt-f64-2 ms-f64)))
+
+;; Filter a list of strings keeping only non-blank lines.
+(def rv-filter-nonblank (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (rv-filter-nonblank (cdr lines) (if (s/blank-p ln) acc (cons ln acc))))))
+
+;; Filter a list of strings keeping only non-empty lines (matching `grep -c .`).
+(def rv-filter-nonempty (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (rv-filter-nonempty (cdr lines) (if (fx> (len ln) 0) (cons ln acc) acc)))))
+
+;; Print non-empty text to stdout without duplicating a trailing newline.
+(def rv-write-stdout (txt) !io
+  (let ((n (len txt)))
+    (cond
+      ((fx= n 0) nil)
+      ((fx= (byte txt (fx- n 1)) 10) (print (sub txt 0 (fx- n 1))))
+      (t (print txt)))))
+
+;; Print non-empty text to stderr without duplicating a trailing newline.
+(def rv-write-stderr (txt) !io
+  (let ((n (len txt)))
+    (cond
+      ((fx= n 0) nil)
+      ((fx= (byte txt (fx- n 1)) 10) (print-err (sub txt 0 (fx- n 1))))
+      (t (print-err txt)))))
+
+;; Safely read a regular file under xa-try, returning (t . text) or (nil . err).
+(def rv-try-read-file (path) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (at r 0) 'ok)
+      (cons t (at r 1))
+      (cons nil (str (at r 1))))))
+
+;; Safely write a file under xa-try, returning (t . nil) or (nil . err) so callers can clean up temp dirs.
+(def rv-try-write-file (path content) (!fs !try)
+  (let ((r (xa-try (lambda () (write-file path content)))))
+    (if (eq (at r 0) 'ok)
+      (cons t nil)
+      (cons nil (str (at r 1))))))
+
+;; Write a list of (path . content) pairs via rv-try-write-file, stopping on first error.
+(def rv-try-write-all (pairs) (!fs !try)
+  (if (null pairs)
+    (cons 'ok t)
+    (let* ((p (car pairs))
+           (wr (rv-try-write-file (car p) (cdr p))))
+      (if (car wr)
+        (rv-try-write-all (cdr pairs))
+        (cons 'err (cat "failed to write " (car p) ": " (cdr wr)))))))
+
+;; Check that path is an existing, non-symlink, readable regular file and return (t . contents) or (nil . reason).
+(def rv-read-nonlink-file (path) (!fs-ro !exec !try)
+  (cond
+    ((or (not (stringp path)) (fx= (len path) 0)) (cons nil "empty path"))
+    ((sh/symlink-p path) (cons nil "symlink"))
+    ((not (sh/file-p path)) (cons nil "missing or not a regular file"))
+    (t (rv-try-read-file path))))
+
+;; Find the Alien repository root by walking upward from dir looking for bench/verify/verif_targets.aln.
+(def rv-find-root-up (dir depth) !fs-ro
+  (cond
+    ((or (null dir) (fx= (len dir) 0) (fx> depth 12)) nil)
+    ((sh/file-p (sh/path-join dir "bench/verify/verif_targets.aln")) dir)
+    (t
+     (let ((parent (sh/dirname dir)))
+       (if (equal parent dir)
+         nil
+         (rv-find-root-up parent (fx+ depth 1)))))))
+
+;; Resolve the canonical executable path of the parent process (e.g. <repo>/build/alien-run), or nil if unavailable.
+(def rv-parent-exe () !exec
+  (let* ((script (cat "PATH=/usr/bin:/bin; "
+                      "st=$(cat \"/proc/$PPID/stat\" 2>/dev/null) || exit 1; "
+                      "rest=${st##*) }; set -- $rest; gp=\"$2\"; "
+                      "[ -n \"$gp\" ] && readlink -f -- \"/proc/$gp/exe\" 2>/dev/null"))
+         (ex (sh/exec-cmd (list "/bin/sh" "-c" script) ""))
+         (out (s/rstrip-nl (at ex 1))))
+    (if (and (fx= (at ex 0) 0) (fx> (len out) 1) (fx= (byte out 0) 47))
+      out
+      nil)))
+
+;; Locate the repository root from CWD, ALIEN_SCRIPT_PATH, argv0 path, parent alien-run executable path, or ALIEN_ROOT env var.
+(def rv-detect-repo-root (argv0 env-map) (!fs-ro !exec)
+  (let* ((cwd-d (sh/cwd))
+         (hit1 (if (null cwd-d) nil (rv-find-root-up cwd-d 0))))
+    (if (not (null hit1))
+      hit1
+      (let* ((sp (if (has env-map "ALIEN_SCRIPT_PATH") (get env-map "ALIEN_SCRIPT_PATH") nil))
+             (sp-rp (if (and (stringp sp) (fx> (len sp) 0)) (sh/realpath sp) nil))
+             (sp-dir (cond
+                       ((not (null sp-rp)) (sh/dirname sp-rp))
+                       ((and (stringp sp) (fx> (len sp) 0)) (sh/dirname sp))
+                       (t nil)))
+             (hit-sp (if (null sp-dir) nil (rv-find-root-up sp-dir 0))))
+        (if (not (null hit-sp))
+          hit-sp
+          (let* ((exe-rp (if (and (stringp argv0) (fx> (len argv0) 0)) (sh/realpath argv0) nil))
+                 (hit2 (if (null exe-rp) nil (rv-find-root-up (sh/dirname exe-rp) 0))))
+            (if (not (null hit2))
+              hit2
+              (let* ((pexe (rv-parent-exe))
+                     (hit3 (if (null pexe) nil (rv-find-root-up (sh/dirname pexe) 0))))
+                (if (not (null hit3))
+                  hit3
+                  (let ((er (if (has env-map "ALIEN_ROOT") (get env-map "ALIEN_ROOT") nil)))
+                    (if (and (not (null er)) (sh/file-p (sh/path-join er "bench/verify/verif_targets.aln")))
+                      er
+                      nil)))))))))))
+
+;; Detect bounded parallel worker count from VERIFY_JOBS (1..16) or nproc (1..8, fallback 4).
+(def rv-detect-verify-jobs (env-map) (!fs-ro !exec)
+  (let* ((raw (if (has env-map "VERIFY_JOBS") (get env-map "VERIFY_JOBS") nil))
+         (v (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-pos-int raw) nil)))
+    (if (not (null v))
+      (if (> v 16) 16 v)
+      (let ((nc (sh/nproc)))
+        (cond
+          ((< nc 1) 4)
+          ((> nc 8) 8)
+          (t nc))))))
+
+;; Detect positive step timeout in seconds from VERIFY_STEP_TIMEOUT (default 3600).
+(def rv-detect-step-timeout (env-map)
+  (let* ((raw (if (has env-map "VERIFY_STEP_TIMEOUT") (get env-map "VERIFY_STEP_TIMEOUT") nil))
+         (v (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-pos-int raw) nil)))
+    (if (null v) 3600 v)))
+
+;; ===========================================================================
+;; Honest Final Headline & Skip-Tool Accounting
+;; ===========================================================================
+
+;; Test whether byte c belongs to the skip tool-name character class [A-Za-z0-9_/.-].
+(def rv-tool-char-p (c)
+  (or (rv-word-p c) (fx= c 47) (fx= c 46) (fx= c 45)))
+
+;; Walk backwards from idx over [A-Za-z0-9_/.-] bytes to locate the start of a tool name.
+(def rv-scan-tool-start (ln idx)
+  (if (and (fx> idx 0) (rv-tool-char-p (byte ln (fx- idx 1))))
+    (rv-scan-tool-start ln (fx- idx 1))
+    idx))
+
+;; Scan ln for all `[: (](<tool>) not found` occurrences, returning the rightmost matching tool name or nil.
+(def rv-extract-skip-tool-line (ln pos last-hit)
+  (let ((hit (string-find ln " not found" pos)))
+    (if (fx< hit 0)
+      last-hit
+      (let* ((ts (rv-scan-tool-start ln hit))
+             (ok (and (fx< ts hit)
+                      (fx> ts 0)
+                      (let ((d (byte ln (fx- ts 1))))
+                        (or (fx= d 58) (fx= d 32) (fx= d 40)))))
+             (nxt (if ok (sub ln ts hit) last-hit)))
+        (rv-extract-skip-tool-line ln (fx+ hit 10) nxt)))))
+
+;; Collect tool names from skip log lines into a sorted unique comma-space joined string.
+(def rv-skip-tools-loop (lines acc)
+  (if (null lines)
+    (let ((uniq (s/uniq-sorted (s/sort-strings acc))))
+      (if (null uniq) "" (string-join uniq ", ")))
+    (let ((hit (rv-extract-skip-tool-line (car lines) 0 nil)))
+      (rv-skip-tools-loop (cdr lines) (if (null hit) acc (cons hit acc))))))
+
+;; Prefix every line in lines with "  " for the SKIPPED: summary section.
+(def rv-indent-lines (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (rv-indent-lines (cdr lines) (cons (cat "  " (car lines)) acc))))
+
+;; Produce the honest final headline for KIND ("COMPLETE" or "PARTIAL") and skip-log path, failing closed.
+;; Returns (cons rc text-to-print).
+(def rv-final-headline (kind skip-file) (!fs-ro !try)
+  (cond
+    ((not (or (equal kind "COMPLETE") (equal kind "PARTIAL")))
+     (cons 1 (cat "[FAIL] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK: unknown summary kind '"
+                  kind "' (cannot classify run)")))
+    ((not (sh/file-p skip-file))
+     (cons 1 (cat "[FAIL] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK: skip log '"
+                  skip-file "' unreadable (cannot count skipped checks)")))
+    (t
+     (let ((rd (rv-try-read-file skip-file)))
+       (if (not (car rd))
+         (cons 1 (cat "[FAIL] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK: skip log '"
+                      skip-file "' unreadable (cannot count skipped checks)"))
+         (let* ((lines (rv-filter-nonempty (s/split-lines (cdr rd)) nil))
+                (n (length lines)))
+           (cond
+             ((fx> n 0)
+              (let* ((tools-raw (rv-skip-tools-loop lines nil))
+                     (tools (if (fx> (len tools-raw) 0) tools-raw "see above"))
+                     (body (string-join (cons "SKIPPED:" (rv-indent-lines lines nil)) "\n"))
+                     (tail (if (equal kind "PARTIAL")
+                             (cat "[PARTIAL] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK: PARTIAL -- "
+                                  (str n) " skipped (" tools "); NOT a full pass, verif_results.json left untouched")
+                             (cat "[PASS-WITH-SKIPS] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK COMPLETE (0 sorry, 0 sorryAx) -- "
+                                  (str n) " skipped check(s): " tools "; skipped checks are NOT verified"))))
+                (cons 0 (cat body "\n" tail))))
+             ((equal kind "COMPLETE")
+              (cons 0 "[PASS] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK COMPLETE (0 sorry, 0 sorryAx; 0 checks skipped)"))
+             (t
+              (cons 0 "[PARTIAL] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK: PARTIAL -- proof stages did not run; NOT a full pass, verif_results.json left untouched")))))))))
+
+;; ===========================================================================
+;; Fail-Closed Reused-Log Validators (--lean-selftest-log / --ir-verify-log)
+;; ===========================================================================
+
+;; Check whether line ln matches `^SELF-TEST ALL PASSED in [0-9]+(\.[0-9]+)? ms$` exactly.
+(def rv-lean-selftest-pass-line-p (ln)
+  (let ((n (len ln)))
+    (if (not (and (s/starts-with ln "SELF-TEST ALL PASSED in ") (s/ends-with ln " ms")))
+      nil
+      (let* ((mid (sub ln 24 (fx- n 3)))
+             (mn (len mid))
+             (d1 (rv-scan-digits mid 0 mn)))
+        (cond
+          ((fx= d1 0) nil)
+          ((fx= d1 mn) t)
+          ((fx= (byte mid d1) 46)
+           (let ((d2 (rv-scan-digits mid (fx+ d1 1) mn)))
+             (and (fx> d2 (fx+ d1 1)) (fx= d2 mn))))
+          (t nil))))))
+
+;; Scan lines of an alien-lean --self-test log, returning #(has-pass-line pass-count has-bad).
+(def rv-scan-lean-st-lines (lines has-pass pass-cnt has-bad)
+  (if (null lines)
+    (vec has-pass pass-cnt has-bad)
+    (let* ((ln (car lines))
+           (bad (or has-bad
+                    (s/contains ln "[FAIL]")
+                    (s/contains ln "SELF-TEST FAILED")
+                    (s/contains ln "[SKIP]")
+                    (s/contains ln "SKIPPED CHECKS")))
+           (hp (or has-pass (rv-lean-selftest-pass-line-p ln)))
+           (pc (if (s/starts-with ln "[PASS] ") (fx+ pass-cnt 1) pass-cnt)))
+      (rv-scan-lean-st-lines (cdr lines) hp pc bad))))
+
+;; Fail-closed structural validation of a reused --lean-selftest-log file; returns (t . text) or (nil . err).
+(def rv-validate-lean-selftest-log (path) (!fs-ro !exec !try)
+  (let ((rd (rv-read-nonlink-file path)))
+    (if (not (car rd))
+      (cons nil (cat "[FAIL] --lean-selftest-log '" path "' is missing, a symlink, or unreadable"))
+      (let* ((txt (cdr rd))
+             (st (rv-scan-lean-st-lines (s/split-lines txt) nil 0 nil))
+             (has-pass (at st 0))
+             (pass-cnt (at st 1))
+             (has-bad (at st 2)))
+        (cond
+          ((not has-pass)
+           (cons nil (cat "[FAIL] --lean-selftest-log '" path "' missing an anchored 'SELF-TEST ALL PASSED in N ms' line")))
+          (has-bad
+           (cons nil (cat "[FAIL] --lean-selftest-log '" path "' contains [FAIL]/[SKIP]/FAILED markers (only a complete, skip-free pass can be reused)")))
+          ((fx< pass-cnt 13)
+           (cons nil (cat "[FAIL] --lean-selftest-log '" path "' has " (str pass-cnt) " [PASS] checks (expected >= 13: truncated or partial log)")))
+          (t (cons t txt)))))))
+
+;; Check whether line ln matches `^[[:space:]]*IR-VERIFY PASS \([0-9]+ ms\): `.
+(def rv-ir-pass-prefix-p (ln)
+  (let* ((tr (s/trim-left ln))
+         (n (len tr)))
+    (if (not (s/starts-with tr "IR-VERIFY PASS ("))
+      nil
+      (let ((d (rv-scan-digits tr 16 n)))
+        (and (fx> d 16)
+             (fx<= (fx+ d 6) n)
+             (string-eq-at tr d " ms): "))))))
+
+;; Scan lines of an alien-ir-verify --self-test log for structural integrity.
+(def rv-scan-ir-log-lines (lines has-fail pass-cnt any-cnt has-skip has-gas-skip)
+  (if (null lines)
+    (vec has-fail pass-cnt any-cnt has-skip has-gas-skip)
+    (let* ((ln (car lines))
+           (hf (or has-fail (s/contains ln "IR-VERIFY FAIL") (s/contains ln "[FAIL]")))
+           (pc (if (rv-ir-pass-prefix-p ln) (fx+ pass-cnt 1) pass-cnt))
+           (ac (if (s/contains ln "IR-VERIFY") (fx+ any-cnt 1) any-cnt))
+           (hs (or has-skip (s/contains ln "[SKIP]")))
+           (hgs (or has-gas-skip (s/contains ln "elf_vs_gas=SKIPPED("))))
+      (rv-scan-ir-log-lines (cdr lines) hf pc ac hs hgs))))
+
+;; Fail-closed structural validation of a reused --ir-verify-log file; returns (t . text) or (nil . err).
+(def rv-validate-ir-verify-log (path) (!fs-ro !exec !try)
+  (let ((rd (rv-read-nonlink-file path)))
+    (if (not (car rd))
+      (cons nil (cat "[FAIL] --ir-verify-log '" path "' is missing, a symlink, or unreadable"))
+      (let* ((txt (cdr rd))
+             (st (rv-scan-ir-log-lines (s/split-lines txt) nil 0 0 nil nil))
+             (has-fail (at st 0))
+             (pass-cnt (at st 1))
+             (any-cnt (at st 2))
+             (has-skip (at st 3))
+             (has-gas-skip (at st 4)))
+        (cond
+          (has-fail
+           (cons nil (cat "[FAIL] --ir-verify-log '" path "' contains failure markers")))
+          ((or (not (fx= pass-cnt 1)) (not (fx= any-cnt 1)))
+           (cons nil (cat "[FAIL] --ir-verify-log '" path "' must contain exactly one IR-VERIFY PASS summary (found pass="
+                          (str pass-cnt) " any=" (str any-cnt) ")")))
+          ((not (equal has-skip has-gas-skip))
+           (cons nil (cat "[FAIL] --ir-verify-log '" path "' has inconsistent [SKIP] lines vs elf_vs_gas summary")))
+          (t (cons t txt)))))))
+
+;; ===========================================================================
+;; Complete Lean 4 Comment/String/Char/Raw/Interpolated Stripper & Audits
+;; ===========================================================================
+
+;; Return t iff str[i] is in bounds and within the UTF-8 continuation byte range [lo..hi].
+(def rv-utf8-cont-p (str i n lo hi)
+  (and (fx< i n) (fx>= (byte str i) lo) (fx<= (byte str i) hi)))
+
+;; Return the RFC 3629 UTF-8 byte length (1..4) of the codepoint at str[i..n), or 0 if invalid.
+(def rv-utf8-char-len (str i n)
+  (if (fx>= i n)
+    0
+    (let ((c (byte str i)))
+      (cond
+        ((fx< c 128) 1)
+        ((and (fx>= c 194) (fx<= c 223))
+         (if (rv-utf8-cont-p str (fx+ i 1) n 128 191) 2 0))
+        ((fx= c 224)
+         (if (and (rv-utf8-cont-p str (fx+ i 1) n 160 191)
+                  (rv-utf8-cont-p str (fx+ i 2) n 128 191)) 3 0))
+        ((fx= c 237)
+         (if (and (rv-utf8-cont-p str (fx+ i 1) n 128 159)
+                  (rv-utf8-cont-p str (fx+ i 2) n 128 191)) 3 0))
+        ((and (fx>= c 225) (fx<= c 239))
+         (if (and (rv-utf8-cont-p str (fx+ i 1) n 128 191)
+                  (rv-utf8-cont-p str (fx+ i 2) n 128 191)) 3 0))
+        ((fx= c 240)
+         (if (and (rv-utf8-cont-p str (fx+ i 1) n 144 191)
+                  (rv-utf8-cont-p str (fx+ i 2) n 128 191)
+                  (rv-utf8-cont-p str (fx+ i 3) n 128 191)) 4 0))
+        ((fx= c 244)
+         (if (and (rv-utf8-cont-p str (fx+ i 1) n 128 143)
+                  (rv-utf8-cont-p str (fx+ i 2) n 128 191)
+                  (rv-utf8-cont-p str (fx+ i 3) n 128 191)) 4 0))
+        ((and (fx>= c 241) (fx<= c 243))
+         (if (and (rv-utf8-cont-p str (fx+ i 1) n 128 191)
+                  (rv-utf8-cont-p str (fx+ i 2) n 128 191)
+                  (rv-utf8-cont-p str (fx+ i 3) n 128 191)) 4 0))
+        (t 0)))))
+
+;; Match a Lean 4 char literal `'(?:\xHH|\uHHHH|\.|[^'\\\n])'` (including multi-byte UTF-8 chars) at s[pos..n).
+(def rv-match-lean-char-lit (str pos n)
+  (let ((p1 (fx+ pos 1)))
+    (if (fx>= p1 n)
+      -1
+      (let ((c1 (byte str p1)))
+        (cond
+          ((fx= c1 92)
+           (if (fx>= (fx+ p1 1) n)
+             -1
+             (let ((c2 (byte str (fx+ p1 1))))
+               (cond
+                 ((and (fx= c2 120) (fx<= (fx+ p1 5) n)
+                       (rv-hex-p (byte str (fx+ p1 2)))
+                       (rv-hex-p (byte str (fx+ p1 3)))
+                       (fx= (byte str (fx+ p1 4)) 39))
+                  (fx+ p1 5))
+                 ((and (fx= c2 117) (fx<= (fx+ p1 7) n)
+                       (rv-hex-p (byte str (fx+ p1 2)))
+                       (rv-hex-p (byte str (fx+ p1 3)))
+                       (rv-hex-p (byte str (fx+ p1 4)))
+                       (rv-hex-p (byte str (fx+ p1 5)))
+                       (fx= (byte str (fx+ p1 6)) 39))
+                  (fx+ p1 7))
+                 (t
+                  (let ((ul (rv-utf8-char-len str (fx+ p1 1) n)))
+                    (if (and (fx> ul 0)
+                             (fx< (fx+ p1 (fx+ 1 ul)) n)
+                             (fx= (byte str (fx+ p1 (fx+ 1 ul))) 39))
+                      (fx+ p1 (fx+ 2 ul))
+                      -1)))))))
+          ((or (fx= c1 39) (fx= c1 10)) -1)
+          (t
+           (let ((ul (rv-utf8-char-len str p1 n)))
+             (if (and (fx> ul 0)
+                      (fx< (fx+ p1 ul) n)
+                      (fx= (byte str (fx+ p1 ul)) 39))
+               (fx+ p1 (fx+ ul 1))
+               -1))))))))
+
+;; Count consecutive '#' bytes starting at str[j..n) for Lean 4 raw strings r#"..."#.
+(def rv-scan-hashes (str j n)
+  (if (and (fx< j n) (fx= (byte str j) 35))
+    (rv-scan-hashes str (fx+ j 1) n)
+    j))
+
+;; Strip nested /- -/ & -- comments, regular/raw/interpolated strings, char literals, and unwrap «...» idents.
+(def rv-strip-lean-loop (str i n seg bdepth in-str in-istr istk acc)
+  (cond
+    ((fx>= i n)
+     (let ((acc2 (if (and (fx= bdepth 0) (not in-str) (not in-istr) (fx> i seg))
+                   (cons (sub str seg i) acc)
+                   acc)))
+       (bytes-concat (reverse acc2))))
+    ((fx> bdepth 0)
+     (let ((c (byte str i)))
+       (cond
+         ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
+          (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx+ bdepth 1) nil nil istk acc))
+         ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 47))
+          (let ((acc2 (if (fx= bdepth 1) (cons " " acc) acc)))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) (fx- bdepth 1) nil nil istk acc2)))
+         ((fx= c 10)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk (cons "\n" acc)))
+         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) bdepth nil nil istk acc)))))
+    (in-str
+     (let ((c (byte str i)))
+       (cond
+         ((fx= c 92)
+          (if (fx< (fx+ i 1) n)
+            (let ((acc1 (if (fx= (byte str (fx+ i 1)) 10) (cons "\n" acc) acc)))
+              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 t nil istk acc1))
+            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc)))
+         ((fx= c 34)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk acc))
+         ((fx= c 10)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons "\n" acc)))
+         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk acc)))))
+    (in-istr
+     (let ((c (byte str i)))
+       (cond
+         ((fx= c 92)
+          (if (fx< (fx+ i 1) n)
+            (let ((acc1 (if (fx= (byte str (fx+ i 1)) 10) (cons "\n" acc) acc)))
+              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk acc1))
+            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc)))
+         ((fx= c 34)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil istk (cons " " acc)))
+         ((fx= c 123)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil nil (cons 0 istk) (cons " " acc)))
+         ((fx= c 10)
+          (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk (cons "\n" acc)))
+         (t (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t istk acc)))))
+    (t
+     (let ((c (byte str i)))
+       (cond
+         ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
+          (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 1 nil nil istk acc1)))
+         ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 45))
+          (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
+                 (nl (bytes-find-byte str (fx+ i 2) 10))
+                 (nxt (if (fx< nl 0) n nl)))
+            (rv-strip-lean-loop str nxt n nxt 0 nil nil istk acc1)))
+         ((fx= c 123)
+          (let ((istk2 (if (null istk) nil (cons (fx+ (car istk) 1) (cdr istk)))))
+            (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk2 acc)))
+         ((fx= c 125)
+          (cond
+            ((null istk)
+             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil nil acc))
+            ((fx= (car istk) 0)
+             (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+               (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 nil t (cdr istk) (cons " " acc1))))
+            (t
+             (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil (cons (fx- (car istk) 1) (cdr istk)) acc))))
+         ((and (fx= c 194) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 171))
+          (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
+                 (cl (string-find str "»" (fx+ i 2))))
+            (if (and (fx>= cl 0) (fx= (rv-count-lf str i cl 0) 0))
+              (let ((acc2 (cons " " (cons (sub str (fx+ i 2) cl) (cons " " acc1)))))
+                (rv-strip-lean-loop str (fx+ cl 2) n (fx+ cl 2) 0 nil nil istk acc2))
+              (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons " " acc1)))))
+         ((and (fx= c 194) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 187))
+          (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+            (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil nil istk (cons " " acc1))))
+         ((fx= c 39)
+          (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
+            (if (not prev-ident)
+              (let ((ce (rv-match-lean-char-lit str i n)))
+                (if (fx> ce 0)
+                  (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+                    (rv-strip-lean-loop str ce n ce 0 nil nil istk (cons " " acc1)))
+                  (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
+              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
+         ((and (fx= c 33) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 34))
+          (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
+            (if prev-ident
+              (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+                (rv-strip-lean-loop str (fx+ i 2) n (fx+ i 2) 0 nil t istk (cons " " acc1)))
+              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
+         ((and (fx= c 114) (fx< (fx+ i 1) n) (fx= (byte str (fx+ i 1)) 35))
+          (let ((prev-ident (and (fx> i 0) (rv-lean-prev-ident-p (byte str (fx- i 1))))))
+            (if (not prev-ident)
+              (let ((j (rv-scan-hashes str (fx+ i 1) n)))
+                (if (and (fx< j n) (fx= (byte str j) 34))
+                  (let* ((hashes (fx- j (fx+ i 1)))
+                         (close-tok (cat "\"" (s/repeat "#" hashes)))
+                         (k (string-find str close-tok (fx+ j 1))))
+                    (if (fx>= k 0)
+                      (let* ((ed (fx+ k (len close-tok)))
+                             (nl-cnt (rv-count-lf str i ed 0))
+                             (acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
+                             (acc2 (cons " " (rv-push-nl nl-cnt acc1))))
+                        (rv-strip-lean-loop str ed n ed 0 nil nil istk acc2))
+                      (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
+                  (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))
+              (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc))))
+         ((fx= c 34)
+          (let ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+            (rv-strip-lean-loop str (fx+ i 1) n (fx+ i 1) 0 t nil istk (cons " " acc1))))
+         (t (rv-strip-lean-loop str (fx+ i 1) n seg 0 nil nil istk acc)))))))
+
+;; Strip Lean 4 comments, strings, raw strings, interpolated strings, and char literals while preserving newlines.
+(def rv-strip-lean-comments-and-strings (txt)
+  (rv-strip-lean-loop txt 0 (len txt) 0 0 nil nil nil nil))
+
+;; Test whether a stripped Lean line matches the single permitted `opaque aUnmodelled (tag : String) (v : AVal) : AVal` signature.
+(def rv-extracted-aunmodelled-line-p (ln)
+  (let* ((n (len ln))
+         (p0 (rv-skip-htab ln 0 n)))
+    (if (not (and (fx<= (fx+ p0 6) n) (string-eq-at ln p0 "opaque") (fx< (fx+ p0 6) n) (rv-htab-sp-p (byte ln (fx+ p0 6)))))
+      nil
+      (let ((p1 (rv-skip-htab ln (fx+ p0 6) n)))
+        (if (not (and (fx<= (fx+ p1 11) n) (string-eq-at ln p1 "aUnmodelled") (fx< (fx+ p1 11) n) (rv-htab-sp-p (byte ln (fx+ p1 11)))))
+          nil
+          (let ((p2 (rv-skip-htab ln (fx+ p1 11) n)))
+            (if (not (and (fx<= (fx+ p2 4) n) (string-eq-at ln p2 "(tag")))
+              nil
+              (let ((p3 (rv-skip-htab ln (fx+ p2 4) n)))
+                (if (not (and (fx< p3 n) (fx= (byte ln p3) 58)))
+                  nil
+                  (let ((p4 (rv-skip-htab ln (fx+ p3 1) n)))
+                    (if (not (and (fx<= (fx+ p4 7) n) (string-eq-at ln p4 "String)") (fx< (fx+ p4 7) n) (rv-htab-sp-p (byte ln (fx+ p4 7)))))
+                      nil
+                      (let ((p5 (rv-skip-htab ln (fx+ p4 7) n)))
+                        (if (not (and (fx<= (fx+ p5 2) n) (string-eq-at ln p5 "(v")))
+                          nil
+                          (let ((p6 (rv-skip-htab ln (fx+ p5 2) n)))
+                            (if (not (and (fx< p6 n) (fx= (byte ln p6) 58)))
+                              nil
+                              (let ((p7 (rv-skip-htab ln (fx+ p6 1) n)))
+                                (if (not (and (fx<= (fx+ p7 5) n) (string-eq-at ln p7 "AVal)")))
+                                  nil
+                                  (let ((p8 (rv-skip-htab ln (fx+ p7 5) n)))
+                                    (if (not (and (fx< p8 n) (fx= (byte ln p8) 58)))
+                                      nil
+                                      (let ((p9 (rv-skip-htab ln (fx+ p8 1) n)))
+                                        (if (not (and (fx<= (fx+ p9 4) n) (string-eq-at ln p9 "AVal")))
+                                          nil
+                                          (fx= (rv-skip-htab ln (fx+ p9 4) n) n))))))))))))))))))))))
+
+;; Remove at most one matching `opaque aUnmodelled` line from stripped alien_extracted.lean text.
+(def rv-remove-one-aunmodelled (lines removed acc)
+  (if (null lines)
+    (string-join (reverse acc) "\n")
+    (let ((ln (car lines)))
+      (if (and (not removed) (rv-extracted-aunmodelled-line-p ln))
+        (rv-remove-one-aunmodelled (cdr lines) t (cons "" acc))
+        (rv-remove-one-aunmodelled (cdr lines) removed (cons ln acc))))))
+
+;; Test whether word tok is one of the forbidden Lean 4 escape-hatch tokens.
+(def rv-forbidden-word-p (tok)
+  (or (equal tok "sorry")
+      (equal tok "admit")
+      (equal tok "sorryAx")
+      (equal tok "axiom")
+      (equal tok "opaque")
+      (equal tok "partial")
+      (equal tok "unsafe")
+      (equal tok "native_decide")
+      (equal tok "implemented_by")
+      (equal tok "extern")
+      (equal tok "csimp")))
+
+;; Collect all forbidden escape-hatch tokens (`\b(...)\b` or `#eval\b`) in stripped Lean code.
+(def rv-find-forbidden-loop (code i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((c (byte code i)))
+      (cond
+        ((and (fx= c 35)
+              (fx<= (fx+ i 5) n)
+              (string-eq-at code i "#eval")
+              (rv-word-end-p code (fx+ i 5) n))
+         (rv-find-forbidden-loop code (fx+ i 5) n (cons "#eval" acc)))
+        ((rv-word-p c)
+         (let* ((ed (rv-scan-word code (fx+ i 1) n))
+                (tok (sub code i ed)))
+           (if (rv-forbidden-word-p tok)
+             (rv-find-forbidden-loop code ed n (cons tok acc))
+             (rv-find-forbidden-loop code ed n acc))))
+        (t (rv-find-forbidden-loop code (fx+ i 1) n acc))))))
+
+;; Find all forbidden tokens in stripped Lean source (allowing the single extracted `opaque aUnmodelled` when requested).
+(def rv-find-forbidden-tokens (stripped allow-aunmodelled)
+  (let ((code (if allow-aunmodelled
+                (rv-remove-one-aunmodelled (s/split-lines stripped) nil nil)
+                stripped)))
+    (rv-find-forbidden-loop code 0 (len code) nil)))
+
+;; Skip zero or more Lean 4 `@[...]` attribute blocks and trailing `[ \t\r\n]*` starting at index i.
+(def rv-skip-lean-attrs (code i n)
+  (if (and (fx<= (fx+ i 2) n) (string-eq-at code i "@["))
+    (let ((rb (bytes-find-byte code (fx+ i 2) 93)))
+      (if (fx< rb 0)
+        i
+        (rv-skip-lean-attrs code (rv-skip-ws code (fx+ rb 1) n) n)))
+    i))
+
+;; Skip zero or more Lean 4 theorem visibility modifiers (`protected`, `scoped`, `noncomputable`) followed by whitespace.
+(def rv-skip-lean-mods (code i n)
+  (cond
+    ((and (fx<= (fx+ i 10) n) (string-eq-at code i "protected") (rv-ws-p (byte code (fx+ i 9))))
+     (rv-skip-lean-mods code (rv-skip-ws code (fx+ i 10) n) n))
+    ((and (fx<= (fx+ i 7) n) (string-eq-at code i "scoped") (rv-ws-p (byte code (fx+ i 6))))
+     (rv-skip-lean-mods code (rv-skip-ws code (fx+ i 7) n) n))
+    ((and (fx<= (fx+ i 14) n) (string-eq-at code i "noncomputable") (rv-ws-p (byte code (fx+ i 13))))
+     (rv-skip-lean-mods code (rv-skip-ws code (fx+ i 14) n) n))
+    (t i)))
+
+;; Scan a Lean theorem identifier until whitespace, '(', ':', or '{'.
+(def rv-scan-thm-name (code i n)
+  (if (fx>= i n)
+    n
+    (let ((c (byte code i)))
+      (if (or (rv-ws-p c) (fx= c 40) (fx= c 58) (fx= c 123))
+        i
+        (rv-scan-thm-name code (fx+ i 1) n)))))
+
+;; Extract all public theorem names from stripped Lean 4 code (including multi-line modifiers and `theorem\n  name`).
+(def rv-list-public-theorems-loop (code i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((p0 (rv-skip-htab code i n))
+           (p1 (rv-skip-lean-attrs code p0 n))
+           (p2 (rv-skip-lean-mods code p1 n)))
+      (if (and (fx<= (fx+ p2 8) n)
+               (string-eq-at code p2 "theorem")
+               (rv-ws-p (byte code (fx+ p2 7))))
+        (let* ((ns (rv-skip-ws code (fx+ p2 8) n))
+               (ne (rv-scan-thm-name code ns n)))
+          (if (fx> ne ns)
+            (let* ((nl (bytes-find-byte code ne 10))
+                   (nxt (if (fx< nl 0) n (fx+ nl 1))))
+              (rv-list-public-theorems-loop code nxt n (cons (sub code ns ne) acc)))
+            (let ((nl (bytes-find-byte code p2 10)))
+              (if (fx< nl 0) (reverse acc) (rv-list-public-theorems-loop code (fx+ nl 1) n acc)))))
+        (let ((nl (bytes-find-byte code i 10)))
+          (if (fx< nl 0) (reverse acc) (rv-list-public-theorems-loop code (fx+ nl 1) n acc)))))))
+
+;; Return the ordered list of all public theorem names declared in stripped Lean 4 source.
+(def rv-list-public-theorems (stripped)
+  (rv-list-public-theorems-loop stripped 0 (len stripped) nil))
+
+;; ===========================================================================
+;; Lean 4 Axiom Allowlist & Proof Completeness Verification
+;; ===========================================================================
+
+;; Test whether axiom name a is one of the 3 allowed standard Lean 4 kernel axioms.
+(def rv-allowed-axiom-p (a)
+  (or (equal a "propext")
+      (equal a "Classical.choice")
+      (equal a "Quot.sound")))
+
+;; Walk backwards from idx skipping ASCII whitespace to locate the character immediately preceding a phrase.
+(def rv-skip-ws-back (out idx)
+  (if (and (fx>= idx 0) (rv-ws-p (byte out idx)))
+    (rv-skip-ws-back out (fx- idx 1))
+    idx))
+
+;; Walk backwards from idx to the start of the current line (index 0 or byte immediately after '\n').
+(def rv-line-start-back (out idx)
+  (cond
+    ((fx<= idx 0) 0)
+    ((fx= (byte out (fx- idx 1)) 10) idx)
+    (t (rv-line-start-back out (fx- idx 1)))))
+
+;; Extract quoted theorem name immediately before a `depends on axioms:` / `does not depend on any axioms` phrase (supports primes like `foo'`).
+(def rv-extract-quoted-thm-before (out phrase-pos)
+  (let ((q1 (rv-skip-ws-back out (fx- phrase-pos 1))))
+    (if (not (and (fx> q1 0)
+                  (fx< q1 (fx- phrase-pos 1))
+                  (fx= (byte out q1) 39)))
+      nil
+      (let* ((bol (rv-line-start-back out q1))
+             (q0 (bytes-find-byte out bol 39)))
+        (if (and (fx>= q0 bol) (fx< (fx+ q0 1) q1))
+          (sub out (fx+ q0 1) q1)
+          nil)))))
+
+;; Parse multiline `'<thm>' depends on axioms: [<axs>]` and `'<thm>' does not depend on any axioms` (supporting primed names).
+(def rv-parse-axiom-scan (out i n ax-entries no-ax-names)
+  (let* ((d-hit (string-find out "depends on axioms:" i))
+         (n-hit (string-find out "does not depend on any axioms" i))
+         (pick (cond
+                 ((and (fx< d-hit 0) (fx< n-hit 0)) -1)
+                 ((fx< d-hit 0) 2)
+                 ((fx< n-hit 0) 1)
+                 ((fx< d-hit n-hit) 1)
+                 (t 2))))
+    (cond
+      ((fx< pick 0)
+       (cons (reverse ax-entries) (reverse no-ax-names)))
+      ((fx= pick 1)
+       (let ((thm (rv-extract-quoted-thm-before out d-hit))
+             (p2 (rv-skip-ws out (fx+ d-hit 18) n)))
+         (if (and (not (null thm)) (fx< p2 n) (fx= (byte out p2) 91))
+           (let ((rb (bytes-find-byte out (fx+ p2 1) 93)))
+             (if (fx>= rb 0)
+               (rv-parse-axiom-scan out (fx+ rb 1) n
+                 (cons (cons thm (sub out (fx+ p2 1) rb)) ax-entries) no-ax-names)
+               (rv-parse-axiom-scan out (fx+ d-hit 18) n ax-entries no-ax-names)))
+           (rv-parse-axiom-scan out (fx+ d-hit 18) n ax-entries no-ax-names))))
+      (t
+       (let ((thm (rv-extract-quoted-thm-before out n-hit)))
+         (if (not (null thm))
+           (rv-parse-axiom-scan out (fx+ n-hit 29) n ax-entries (cons thm no-ax-names))
+           (rv-parse-axiom-scan out (fx+ n-hit 29) n ax-entries no-ax-names)))))))
+
+;; Insert all theorem names from ax-entries and no-ax-names into a proved-names HAMT set.
+(def rv-collect-proved-names (ax-entries no-ax-names pmap)
+  (cond
+    ((not (null ax-entries))
+     (rv-collect-proved-names (cdr ax-entries) no-ax-names (put pmap (car (car ax-entries)) t)))
+    ((not (null no-ax-names))
+     (rv-collect-proved-names nil (cdr no-ax-names) (put pmap (car no-ax-names) t)))
+    (t pmap)))
+
+;; Test whether theorem name thm is covered by proved-keys (exact match or ".<thm>" suffix).
+(def rv-theorem-covered-p (thm proved-keys)
+  (cond
+    ((null proved-keys) nil)
+    ((or (equal (car proved-keys) thm)
+         (s/ends-with (car proved-keys) (cat "." thm)))
+     t)
+    (t (rv-theorem-covered-p thm (cdr proved-keys)))))
+
+;; Collect any expected public theorems missing from proved-keys.
+(def rv-find-missing-theorems (expected proved-keys acc)
+  (if (null expected)
+    (reverse acc)
+    (let ((thm (car expected)))
+      (rv-find-missing-theorems (cdr expected) proved-keys
+        (if (rv-theorem-covered-p thm proved-keys) acc (cons thm acc))))))
+
+;; Check one theorem's comma-separated axiom list against ALLOWED_AXIOMS, updating axiom set and sorryAx count.
+(def rv-check-ax-list (thm axs label ax-map sax-cnt)
+  (if (null axs)
+    (cons 'ok (cons ax-map sax-cnt))
+    (let ((a (s/trim (car axs))))
+      (if (fx= (len a) 0)
+        (rv-check-ax-list thm (cdr axs) label ax-map sax-cnt)
+        (let ((sax2 (if (equal a "sorryAx") (fx+ sax-cnt 1) sax-cnt)))
+          (if (not (rv-allowed-axiom-p a))
+            (cons 'err (cat label ": forbidden axiom '" a "' in theorem " thm "!"))
+            (rv-check-ax-list thm (cdr axs) label (put ax-map a t) sax2)))))))
+
+;; Validate all axiom entries against ALLOWED_AXIOMS.
+(def rv-check-all-ax-entries (entries label ax-map sax-cnt)
+  (if (null entries)
+    (cons 'ok (cons ax-map sax-cnt))
+    (let* ((ent (car entries))
+           (r (rv-check-ax-list (car ent) (s/split-char (cdr ent) ",") label ax-map sax-cnt)))
+      (if (not (eq (car r) 'ok))
+        r
+        (rv-check-all-ax-entries (cdr entries) label (car (cdr r)) (cdr (cdr r)))))))
+
+;; Strictly verify Lean #print axioms output (minimum reports, public theorem coverage, allowlist, zero warnings/sorry).
+;; Returns (ok . #(sorted-axioms-list sorry-ax-cnt proved-names-map)) or (err . msg).
+(def rv-parse-and-verify-axioms (output expected-min label expected-theorems)
+  (let* ((parsed (rv-parse-axiom-scan output 0 (len output) nil nil))
+         (ax-entries (car parsed))
+         (no-ax-names (cdr parsed))
+         (proved (rv-collect-proved-names ax-entries no-ax-names (map)))
+         (total-reports (fx+ (length ax-entries) (length no-ax-names))))
+    (cond
+      ((fx< total-reports expected-min)
+       (cons 'err (cat label ": expected >= " (str expected-min) " axiom reports, got " (str total-reports))))
+      ((and (not (null expected-theorems)) (fx< total-reports (length expected-theorems)))
+       (cons 'err (cat label ": #print axioms count (" (str total-reports) ") < public theorem count ("
+                       (str (length expected-theorems)) ")!")))
+      ((and (not (null expected-theorems)) (fx< (map-len proved) (length expected-theorems)))
+       (cons 'err (cat label ": unique axiom-audited theorems (" (str (map-len proved)) ") < public theorem count ("
+                       (str (length expected-theorems)) ")!")))
+      (t
+       (let ((missing (if (null expected-theorems)
+                        nil
+                        (rv-find-missing-theorems expected-theorems (map-keys proved) nil))))
+         (if (not (null missing))
+           (cons 'err (cat label ": public theorem(s) missing #print axioms report: " (string-join missing ", ")))
+           (let ((chk (rv-check-all-ax-entries ax-entries label (map) 0)))
+             (cond
+               ((not (eq (car chk) 'ok)) chk)
+               ((s/contains output "sorryAx")
+                (cons 'err (cat label ": sorryAx appeared in Lean output!")))
+               ((or (s/contains output "uses 'sorry'") (s/contains output "uses `sorry`"))
+                (cons 'err (cat label ": sorry warning appeared in Lean output!")))
+               ((s/contains (string-downcase output) "warning:")
+                (cons 'err (cat label ": Lean emitted warnings:\n" output)))
+               (t
+                (let* ((ax-map (car (cdr chk)))
+                       (sax-cnt (cdr (cdr chk)))
+                       (sorted-axs (s/sort-strings (map-keys ax-map))))
+                  (cons 'ok (vec sorted-axs sax-cnt proved))))))))))))
+
+;; ===========================================================================
+;; Live Gate Helpers: RawEncCheck, Seccomp-BPF Parity, Macro Parity, IR Verifier
+;; ===========================================================================
+
+;; Count RawEncCheck constructor tags in live-ir Lean file matching ir_check_re.
+(def rv-count-raw-enc-checks-loop (txt i n tags acc)
+  (let ((dot (bytes-find-byte txt i 46)))
+    (if (fx< dot 0)
+      acc
+      (let* ((p (fx+ dot 1))
+             (ed (rv-scan-word txt p n))
+             (tok (if (fx> ed p) (sub txt p ed) "")))
+        (if (has tags tok)
+          (rv-count-raw-enc-checks-loop txt ed n tags (fx+ acc 1))
+          (rv-count-raw-enc-checks-loop txt p n tags acc))))))
+
+;; Count all RawEncCheck entries emitted into a live IR Lean verification file.
+(def rv-count-raw-enc-checks (txt)
+  (let ((tags (-> (map)
+                (put "movImm64" t)
+                (put "shiftImm" t)
+                (put "aluImm32" t)
+                (put "regReg" t)
+                (put "regMem" t)
+                (put "sibOp" t)
+                (put "vexOp" t)
+                (put "vexImm" t)
+                (put "branchRel8" t)
+                (put "branchRel" t)
+                (put "invalidOp" t))))
+    (rv-count-raw-enc-checks-loop txt 0 (len txt) tags 0)))
+
+;; Strip Lisp `;` line comments while preserving string literals verbatim (matching _strip_lisp_line_comments).
+(def rv-strip-lisp-comments-loop (str i n seg acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (if (fx> i seg) (cons (sub str seg i) acc) acc)))
+    (let ((c (byte str i)))
+      (cond
+        ((fx= c 59)
+         (let* ((acc1 (if (fx> i seg) (cons (sub str seg i) acc) acc))
+                (nl (bytes-find-byte str (fx+ i 1) 10))
+                (nxt (if (fx< nl 0) n nl)))
+           (rv-strip-lisp-comments-loop str nxt n nxt acc1)))
+        ((fx= c 34)
+         (let ((nxt (rv-skip-dquote str (fx+ i 1) n)))
+           (rv-strip-lisp-comments-loop str nxt n seg acc)))
+        (t (rv-strip-lisp-comments-loop str (fx+ i 1) n seg acc))))))
+
+;; Advance past a double-quoted Lisp string literal starting after its opening '"'.
+(def rv-skip-dquote (str i n)
+  (if (fx>= i n)
+    n
+    (let ((c (byte str i)))
+      (cond
+        ((fx= c 34) (fx+ i 1))
+        ((fx= c 92) (if (fx< (fx+ i 1) n) (rv-skip-dquote str (fx+ i 2) n) n))
+        (t (rv-skip-dquote str (fx+ i 1) n))))))
+
+;; Strip Lisp line comments preserving double-quoted strings intact.
+(def rv-strip-lisp-line-comments (txt)
+  (rv-strip-lisp-comments-loop txt 0 (len txt) 0 nil))
+
+;; Read one decimal or 0x-hex token at str[i..n) followed by a word boundary, returning (val . end) or nil.
+(def rv-read-nat-tok (str i n)
+  (let ((ed (rv-scan-word str i n)))
+    (if (fx<= ed i)
+      nil
+      (let ((v (rv-parse-nat-auto (sub str i ed))))
+        (if (null v) nil (cons v ed))))))
+
+;; Extract all `(xa-rt-act-emit-iso-bpf-ins c jt jf k ...)` 4-tuples from comment-stripped src/xa_rt_actors.aln.
+(def rv-extract-rt-bpf-loop (code i n acc)
+  (let ((lp (bytes-find-byte code i 40)))
+    (if (fx< lp 0)
+      (reverse acc)
+      (let ((p0 (rv-skip-ws code (fx+ lp 1) n)))
+        (if (and (fx<= (fx+ p0 27) n)
+                 (string-eq-at code p0 "xa-rt-act-emit-iso-bpf-ins")
+                 (fx< (fx+ p0 26) n)
+                 (rv-ws-p (byte code (fx+ p0 26))))
+          (let* ((p1 (rv-skip-ws code (fx+ p0 26) n))
+                 (r1 (rv-read-nat-tok code p1 n)))
+            (if (null r1)
+              (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
+              (let* ((p2 (rv-skip-ws code (cdr r1) n))
+                     (r2 (if (fx> p2 (cdr r1)) (rv-read-nat-tok code p2 n) nil)))
+                (if (null r2)
+                  (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
+                  (let* ((p3 (rv-skip-ws code (cdr r2) n))
+                         (r3 (if (fx> p3 (cdr r2)) (rv-read-nat-tok code p3 n) nil)))
+                    (if (null r3)
+                      (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
+                      (let* ((p4 (rv-skip-ws code (cdr r3) n))
+                             (r4 (if (fx> p4 (cdr r3)) (rv-read-nat-tok code p4 n) nil)))
+                        (if (null r4)
+                          (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc)
+                          (rv-extract-rt-bpf-loop code (cdr r4) n
+                            (cons (vec (car r1) (car r2) (car r3) (car r4)) acc))))))))))
+          (rv-extract-rt-bpf-loop code (fx+ lp 1) n acc))))))
+
+;; Parse `abbrev <Name> : Nat := <val>` constants from stripped alien_security_invariants.lean lines.
+(def rv-extract-lean-nat-consts (lines cmap)
+  (if (null lines)
+    cmap
+    (let* ((tr (s/trim (car lines)))
+           (n (len tr)))
+      (if (and (s/starts-with tr "abbrev ") (fx> n 7))
+        (let* ((ns (rv-skip-ws tr 7 n))
+               (ne (rv-scan-word tr ns n))
+               (cname (sub tr ns ne))
+               (p1 (rv-skip-ws tr ne n)))
+          (if (and (fx> ne ns) (fx< p1 n) (fx= (byte tr p1) 58))
+            (let ((p2 (rv-skip-ws tr (fx+ p1 1) n)))
+              (if (and (fx<= (fx+ p2 3) n) (string-eq-at tr p2 "Nat"))
+                (let ((p3 (rv-skip-ws tr (fx+ p2 3) n)))
+                  (if (and (fx<= (fx+ p3 2) n) (string-eq-at tr p3 ":="))
+                    (let* ((p4 (rv-skip-ws tr (fx+ p3 2) n))
+                           (rv (rv-read-nat-tok tr p4 n)))
+                      (if (not (null rv))
+                        (rv-extract-lean-nat-consts (cdr lines) (put cmap cname (car rv)))
+                        (rv-extract-lean-nat-consts (cdr lines) cmap)))
+                    (rv-extract-lean-nat-consts (cdr lines) cmap)))
+                (rv-extract-lean-nat-consts (cdr lines) cmap)))
+            (rv-extract-lean-nat-consts (cdr lines) cmap)))
+        (rv-extract-lean-nat-consts (cdr lines) cmap)))))
+
+;; Resolve a Lean Nat token either from lean-nat-consts or as a numeric literal.
+(def rv-resolve-lean-nat (tok cmap)
+  (if (has cmap tok)
+    (get cmap tok)
+    (rv-parse-nat-auto tok)))
+
+;; Match `\bdef\s+alienSeccompBpf\s*:\s*List\s+BpfInsn\s*:=\s*\[` starting from pos in stripped Lean code, returning bracket body or nil.
+(def rv-extract-lean-bpf-body-loop (code pos n)
+  (let ((hit (string-find code "def" pos)))
+    (cond
+      ((fx< hit 0) nil)
+      ((and (rv-word-start-p code hit) (fx< (fx+ hit 3) n) (rv-ws-p (byte code (fx+ hit 3))))
+       (let ((p1 (rv-skip-ws code (fx+ hit 3) n)))
+         (if (and (fx<= (fx+ p1 15) n)
+                  (string-eq-at code p1 "alienSeccompBpf")
+                  (rv-word-end-p code (fx+ p1 15) n))
+           (let ((p2 (rv-skip-ws code (fx+ p1 15) n)))
+             (if (and (fx< p2 n) (fx= (byte code p2) 58))
+               (let ((p3 (rv-skip-ws code (fx+ p2 1) n)))
+                 (if (and (fx<= (fx+ p3 4) n) (string-eq-at code p3 "List")
+                          (fx< (fx+ p3 4) n) (rv-ws-p (byte code (fx+ p3 4))))
+                   (let ((p4 (rv-skip-ws code (fx+ p3 4) n)))
+                     (if (and (fx<= (fx+ p4 7) n) (string-eq-at code p4 "BpfInsn")
+                              (rv-word-end-p code (fx+ p4 7) n))
+                       (let ((p5 (rv-skip-ws code (fx+ p4 7) n)))
+                         (if (and (fx<= (fx+ p5 2) n) (string-eq-at code p5 ":="))
+                           (let ((p6 (rv-skip-ws code (fx+ p5 2) n)))
+                             (if (and (fx< p6 n) (fx= (byte code p6) 91))
+                               (let ((rb (bytes-find-byte code (fx+ p6 1) 93)))
+                                 (if (fx< rb 0) nil (sub code (fx+ p6 1) rb)))
+                               (rv-extract-lean-bpf-body-loop code (fx+ hit 3) n)))
+                           (rv-extract-lean-bpf-body-loop code (fx+ hit 3) n)))
+                       (rv-extract-lean-bpf-body-loop code (fx+ hit 3) n)))
+                   (rv-extract-lean-bpf-body-loop code (fx+ hit 3) n)))
+               (rv-extract-lean-bpf-body-loop code (fx+ hit 3) n)))
+           (rv-extract-lean-bpf-body-loop code (fx+ hit 3) n))))
+      (t (rv-extract-lean-bpf-body-loop code (fx+ hit 1) n)))))
+
+;; Locate `def alienSeccompBpf : List BpfInsn := [...]` strictly inside stripped Lean code and return its bracket body or nil.
+(def rv-extract-lean-bpf-body (code)
+  (rv-extract-lean-bpf-body-loop code 0 (len code)))
+
+;; Parse comma-separated Lean BpfInsn entries into 4-element vectors #(code jt jf k), failing on unknown ops.
+(def rv-parse-lean-bpf-entries (entries cmap acc)
+  (if (null entries)
+    (cons 'ok (reverse acc))
+    (let ((tr (s/trim (car entries))))
+      (if (fx= (len tr) 0)
+        (rv-parse-lean-bpf-entries (cdr entries) cmap acc)
+        (let* ((toks (s/split-ws tr))
+               (op (car toks))
+               (nt (length toks)))
+          (cond
+            ((and (equal op ".ldW") (fx= nt 2))
+             (let ((k (rv-resolve-lean-nat (nth 1 toks) cmap)))
+               (if (null k)
+                 (cons 'err (cat "Live seccomp-bpf parity gate: bad .ldW operand: " tr))
+                 (rv-parse-lean-bpf-entries (cdr entries) cmap (cons (vec 32 0 0 k) acc)))))
+            ((and (equal op ".jeqK") (fx= nt 4))
+             (let ((k (rv-resolve-lean-nat (nth 1 toks) cmap))
+                   (jt (rv-resolve-lean-nat (nth 2 toks) cmap))
+                   (jf (rv-resolve-lean-nat (nth 3 toks) cmap)))
+               (if (or (null k) (null jt) (null jf))
+                 (cons 'err (cat "Live seccomp-bpf parity gate: bad .jeqK operand: " tr))
+                 (rv-parse-lean-bpf-entries (cdr entries) cmap (cons (vec 21 jt jf k) acc)))))
+            ((and (equal op ".jsetK") (fx= nt 4))
+             (let ((k (rv-resolve-lean-nat (nth 1 toks) cmap))
+                   (jt (rv-resolve-lean-nat (nth 2 toks) cmap))
+                   (jf (rv-resolve-lean-nat (nth 3 toks) cmap)))
+               (if (or (null k) (null jt) (null jf))
+                 (cons 'err (cat "Live seccomp-bpf parity gate: bad .jsetK operand: " tr))
+                 (rv-parse-lean-bpf-entries (cdr entries) cmap (cons (vec 69 jt jf k) acc)))))
+            ((and (equal op ".retK") (fx= nt 2))
+             (let ((k (rv-resolve-lean-nat (nth 1 toks) cmap)))
+               (if (null k)
+                 (cons 'err (cat "Live seccomp-bpf parity gate: bad .retK operand: " tr))
+                 (rv-parse-lean-bpf-entries (cdr entries) cmap (cons (vec 6 0 0 k) acc)))))
+            (t (cons 'err (cat "Live seccomp-bpf parity gate: unrecognized BpfInsn entry in Lean: " tr)))))))))
+
+;; Compare runtime and Lean BPF instruction lists index-by-index and format mismatches.
+(def rv-diff-bpf-lists (rt ln idx acc)
+  (if (or (null rt) (null ln))
+    (reverse acc)
+    (let ((r (car rt))
+          (l (car ln)))
+      (rv-diff-bpf-lists (cdr rt) (cdr ln) (fx+ idx 1)
+        (if (equal r l)
+          acc
+          (cons (cat "  [" (str idx) "] runtime=" (format-sexp r) " != lean=" (format-sexp l)) acc))))))
+
+;; Run the automated seccomp-bpf bytecode parity gate between src/xa_rt_actors.aln and alien_security_invariants.lean.
+(def rv-check-seccomp-bpf-parity (root sec-inv-stripped) (!fs-ro !try)
+  (let ((rt-rd (rv-try-read-file (sh/path-join root "src/xa_rt_actors.aln"))))
+    (if (not (car rt-rd))
+      (cons 'err (cat "Live seccomp-bpf parity gate: cannot read src/xa_rt_actors.aln: " (cdr rt-rd)))
+      (let* ((rt-code (rv-strip-lisp-line-comments (cdr rt-rd)))
+             (rt-bpf (rv-extract-rt-bpf-loop rt-code 0 (len rt-code) nil))
+             (cmap (rv-extract-lean-nat-consts (s/split-lines sec-inv-stripped) (map)))
+             (body (rv-extract-lean-bpf-body sec-inv-stripped)))
+        (if (null body)
+          (cons 'err "Live seccomp-bpf parity gate: missing alienSeccompBpf definition in alien_security_invariants.lean!")
+          (let ((pr (rv-parse-lean-bpf-entries (s/split-char body ",") cmap nil)))
+            (if (not (eq (car pr) 'ok))
+              pr
+              (let ((lean-bpf (cdr pr)))
+                (cond
+                  ((or (not (fx= (length rt-bpf) 35)) (not (fx= (length lean-bpf) 35)))
+                   (cons 'err (cat "Live seccomp-bpf parity gate: expected 35 instructions in both runtime and Lean, got runtime="
+                                   (str (length rt-bpf)) ", lean=" (str (length lean-bpf)))))
+                  ((not (equal rt-bpf lean-bpf))
+                   (cons 'err (cat "Live seccomp-bpf parity gate MISMATCH:\n"
+                                   (string-join (rv-diff-bpf-lists rt-bpf lean-bpf 0 nil) "\n"))))
+                  (t (cons 'ok (cons (length lean-bpf) (length rt-bpf)))))))))))))
+
+;; Find `(def <fn-name><ws>` starting at or after pos, requiring whitespace after fn-name so prefix names never shadow.
+(def rv-find-def-header (code pos n needle nl)
+  (let ((hit (string-find code needle pos)))
+    (if (fx< hit 0)
+      -1
+      (let ((after (fx+ hit nl)))
+        (if (and (fx< after n) (rv-ws-p (byte code after)))
+          hit
+          (rv-find-def-header code (fx+ hit 1) n needle nl))))))
+
+;; Extract a `(def <fn-name> ...)` block up to the next `\n(def ` boundary, or nil if absent.
+(def rv-extract-def-block (code fn-name)
+  (let* ((needle (cat "(def " fn-name))
+         (st (rv-find-def-header code 0 (len code) needle (len needle))))
+    (if (fx< st 0)
+      nil
+      (let ((nx (string-find code "\n(def " (fx+ st (len needle)))))
+        (if (fx< nx 0) (sub code st (len code)) (sub code st nx))))))
+
+;; Extract the single line containing `(def <fn-name><ws>`, or nil if absent.
+(def rv-extract-def-line (code fn-name)
+  (let* ((needle (cat "(def " fn-name))
+         (st (rv-find-def-header code 0 (len code) needle (len needle))))
+    (if (fx< st 0)
+      nil
+      (let ((nl (bytes-find-byte code st 10)))
+        (if (fx< nl 0) (sub code st (len code)) (sub code st nl))))))
+
+;; Verify that every required substring in reqs occurs inside code, returning nil on success or first missing token.
+(def rv-first-missing-substr (code reqs)
+  (cond
+    ((null reqs) nil)
+    ((not (s/contains code (car reqs))) (car reqs))
+    (t (rv-first-missing-substr code (cdr reqs)))))
+
+;; Verify all static macro & XAO cache parity invariants between src/xa_comp_mod.aln, tools/xa_xao_linker.aln, and alien_macro_proofs.lean.
+(def rv-check-macro-static-parity (root macro-proofs-stripped) (!fs-ro !try)
+  (let ((cm-rd (rv-try-read-file (sh/path-join root "src/xa_comp_mod.aln")))
+        (lk-rd (rv-try-read-file (sh/path-join root "tools/xa_xao_linker.aln"))))
+    (cond
+      ((not (car cm-rd))
+       (cons 'err (cat "Live macro parity gate: cannot read src/xa_comp_mod.aln: " (cdr cm-rd))))
+      ((not (car lk-rd))
+       (cons 'err (cat "Live macro parity gate: cannot read tools/xa_xao_linker.aln: " (cdr lk-rd))))
+      (t
+       (let* ((comp-mod-code (rv-strip-lisp-line-comments (cdr cm-rd)))
+              (linker-code (rv-strip-lisp-line-comments (cdr lk-rd)))
+              (cmap (rv-extract-lean-nat-consts (s/split-lines macro-proofs-stripped) (map)))
+              (parse-mg (rv-extract-def-block comp-mod-code "xa-umac-parse-mg-id-loop"))
+              (max-mg (rv-extract-def-block comp-mod-code "xa-umac-max-mg-loop"))
+              (chk-out (rv-extract-def-line comp-mod-code "__xam_chk_out_l"))
+              (miss-cm (rv-first-missing-substr comp-mod-code
+                         (list "(def xa-umac-xam-pre-digits-p "
+                               "(def xa-xao-macro-prelude-srcs "
+                               "(def xa-umac-def-has-spec-p "
+                               "(def xa-xao-collect-mg-pub-syms "
+                               "(def xa-xao-collect-mg-priv-syms ")))
+              (miss-lk (rv-first-missing-substr linker-code
+                         (list "(def xal-sha256-multi-hex "
+                               "\"alien-xao-cache-v1\\n\""
+                               "\"xmac2\""
+                               "\"xme2\""))))
+         (cond
+           ((not (and (has cmap "MAX_MACRO_WAVES") (= (get cmap "MAX_MACRO_WAVES") 16)))
+            (cons 'err "Live macro parity gate: MAX_MACRO_WAVES != 16 in alien_macro_proofs.lean!"))
+           ((not (and (has cmap "MAX_MACRO_EXPANSIONS") (= (get cmap "MAX_MACRO_EXPANSIONS") 200000)))
+            (cons 'err "Live macro parity gate: MAX_MACRO_EXPANSIONS != 200000 in alien_macro_proofs.lean!"))
+           ((not (s/contains comp-mod-code "(>= pass-num 16)"))
+            (cons 'err "Live macro parity gate: missing (>= pass-num 16) wave cap in src/xa_comp_mod.aln!"))
+           ((not (or (s/contains comp-mod-code "(fx>= tot 200000)")
+                     (s/contains comp-mod-code "(fx>= (car tot) 200000)")))
+            (cons 'err "Live macro parity gate: missing (fx>= (car tot) 200000) expansion cap in src/xa_comp_mod.aln!"))
+           ((or (null parse-mg) (s/contains parse-mg "100000000000000"))
+            (cons 'err "Live macro parity gate: xa-umac-parse-mg-id-loop still has 10^14 cutoff (diverges from Lean unbounded Nat)!"))
+           ((or (null max-mg) (not (s/contains max-mg "(vecp x)")))
+            (cons 'err "Live macro parity gate: xa-umac-max-mg-loop missing (vecp x) scanning!"))
+           ((or (null chk-out) (not (s/contains chk-out "(vecp x)")) (not (s/contains chk-out "__xam_push_vec")))
+            (cons 'err "Live macro parity gate: __xam_chk_out_l missing (vecp x) / __xam_push_vec scanning!"))
+           ((not (null miss-cm))
+            (cons 'err (cat "Live macro parity gate (Part 5): missing " (s/trim miss-cm) " in src/xa_comp_mod.aln!")))
+           ((s/contains comp-mod-code "\"$t:\"")
+            (cons 'err "Live macro parity gate (Part 5): forbidden \"$t:\" namespace prefix hack found in src/xa_comp_mod.aln!"))
+           ((s/contains comp-mod-code "raw-hmap")
+            (cons 'err "Live macro parity gate (Part 5): forbidden unified raw-hmap found in src/xa_comp_mod.aln!"))
+           ((not (null miss-lk))
+            (cons 'err (cat "Live macro parity gate (Part 5): missing " miss-lk " in tools/xa_xao_linker.aln!")))
+           (t (cons 'ok t))))))))
+
+;; Stage all 11 live macro/XAO parity probe source files safely in tmp-dir; returns (ok . specs) or (err . msg).
+(def rv-prepare-macro-probe-specs (tmp-dir compiler timeout-s) (!fs !try)
+  (let* ((p-big (sh/path-join tmp-dir "macro_parity_big_id.aln"))
+         (p-huge (sh/path-join tmp-dir "macro_parity_huge_id.aln"))
+         (p-mtop (sh/path-join tmp-dir "macro_parity_vec_mtop.aln"))
+         (p-vlit (sh/path-join tmp-dir "macro_parity_vec_vlit.aln"))
+         (p-dag2 (sh/path-join tmp-dir "macro_parity_dag2.aln"))
+         (p-cyc2 (sh/path-join tmp-dir "macro_parity_cyc2.aln"))
+         (p-u5 (sh/path-join tmp-dir "macro_parity_p5_unit.aln"))
+         (p-pre5 (sh/path-join tmp-dir "macro_parity_p5_pre.aln"))
+         (p-p6a (sh/path-join tmp-dir "macro_parity_p6a_srcs.aln"))
+         (p-p6b (sh/path-join tmp-dir "macro_parity_p6b_srcs.aln"))
+         (p-p7 (sh/path-join tmp-dir "macro_parity_p7_srcs.aln"))
+         (p-p8 (sh/path-join tmp-dir "macro_parity_p8_val_type_sep.aln"))
+         (wr (rv-try-write-all
+               (list
+                 (cons p-big
+                       (cat "(defmacro mk-inc (x) `(let ((a# ,x)) (+ a# 1)))\n"
+                            "(def big-hygiene-test (__mg_999999999999999_a __mg_1000000000000000_a)\n"
+                            "  (+ __mg_999999999999999_a (+ __mg_1000000000000000_a (mk-inc __mg_1000000000000000_a))))\n"))
+                 (cons p-huge
+                       (cat "(defmacro mk-inc (x) `(let ((a# ,x)) (+ a# 1)))\n"
+                            "(def huge-hygiene-test (__mg_1234567890123456789012345_a)\n"
+                            "  (+ __mg_1234567890123456789012345_a (mk-inc __mg_1234567890123456789012345_a)))\n"))
+                 (cons p-mtop
+                       (cat "(defmacro bad-vec-mtop () (vec (sym \"__xa_mod_top\")))\n"
+                            "(def f () (bad-vec-mtop))\n"))
+                 (cons p-vlit
+                       (cat "(defmacro bad-vec-vlit () (vec (sym \"__xa_vec_lit\")))\n"
+                            "(def f () (bad-vec-vlit))\n"))
+                 (cons p-dag2
+                       (cat "(defmacro m-base (e) `(list '+ ,e 1))\n"
+                            "(defmacro m-top (x) `(let ((v# ,(m-base x))) (* v# 2)))\n"
+                            "(def f (n) (m-top n))\n"))
+                 (cons p-cyc2
+                       (cat "(defmacro cyc-a (x) (cyc-b x))\n"
+                            "(defmacro cyc-b (x) (cyc-a x))\n"
+                            "(def f (n) (cyc-a n))\n"))
+                 (cons p-u5 "(def f (x) x)\n")
+                 (cons p-pre5 "(xao-pre-item \"0\" (def __xam_push_vec (x) x))\n")
+                 (cons p-p6a
+                       (cat "\"(def- helper () 10)\\n(defmacro mg0 (nm) (list 'defmacro nm '(x) (list 'list ''+ (list 'helper) 'x)))\\n\"\n"
+                            "\"(def helper () 20)\\n\"\n"))
+                 (cons p-p6b
+                       (cat "\"(def- secret () 42)\\n\"\n"
+                            "\"(defmacro mg1 (nm) (list 'defmacro nm '(x) (list 'list ''+ (list '0:secret) 'x)))\\n\"\n"))
+                 (cons p-p7
+                       (cat "\"(def- shared () 10)\\n(defmacro mg0 (nm) (list 'defmacro nm '(x) (list 'list ''+ (list 'shared) 'x)))\\n\"\n"
+                            "\"(def- shared () 20)\\n(defmacro mg1 (nm) (list 'defmacro nm '(x) (list 'list ''+ (list 'shared) 'x)))\\n\"\n"))
+                 (cons p-p8
+                       (cat "(def $t:foo (x) (+ x 99))\n"
+                            "(struct foo (a i64))\n"
+                            "(def h ((p foo)) -> i64 (foo-a p))\n"
+                            "(defmacro use-h (n) (h (make-foo n)))\n"
+                            "(def main () (use-h 7))\n"))))))
+    (if (not (eq (car wr) 'ok))
+      wr
+      (cons 'ok
+            (list
+              (vec "mac:big_id" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-big) nil nil timeout-s)
+              (vec "mac:huge_id" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-huge) nil nil timeout-s)
+              (vec "mac:vec_mtop" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-mtop) nil nil timeout-s)
+              (vec "mac:vec_vlit" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-vlit) nil nil timeout-s)
+              (vec "mac:dag2" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-dag2) nil nil timeout-s)
+              (vec "mac:cyc2" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-cyc2) nil nil timeout-s)
+              (vec "mac:p5" (list compiler "--call" "xa-xao-expand-unit" "--aln-file-arg" p-u5 "--aln-file-arg" p-pre5 "--arg" "0") nil nil timeout-s)
+              (vec "mac:p6a" (list compiler "--call" "xa-xao-macro-prelude-srcs" "--aln-file-arg" p-p6a) nil nil timeout-s)
+              (vec "mac:p6b" (list compiler "--call" "xa-xao-macro-prelude-srcs" "--aln-file-arg" p-p6b) nil nil timeout-s)
+              (vec "mac:p7" (list compiler "--call" "xa-xao-macro-prelude-srcs" "--aln-file-arg" p-p7) nil nil timeout-s)
+              (vec "mac:p8" (list compiler "--call" "xa-expand-program" "--aln-file-arg" p-p8) nil nil timeout-s))))))
+
+;; Compute the maximum elapsed ms across a list of parallel job ids in rmap.
+(def rv-max-probe-ms (ids rmap best)
+  (if (null ids)
+    best
+    (let* ((r (get rmap (car ids)))
+           (ms (at r 4)))
+      (rv-max-probe-ms (cdr ids) rmap (if (> ms best) ms best)))))
+
+;; Validate the results of all 11 live macro/XAO compiler probes from the Wave-1 result map.
+(def rv-verify-macro-probes (rmap)
+  (let* ((r-big (get rmap "mac:big_id"))
+         (r-huge (get rmap "mac:huge_id"))
+         (r-mtop (get rmap "mac:vec_mtop"))
+         (r-vlit (get rmap "mac:vec_vlit"))
+         (r-dag2 (get rmap "mac:dag2"))
+         (r-cyc2 (get rmap "mac:cyc2"))
+         (r-p5 (get rmap "mac:p5"))
+         (r-p6a (get rmap "mac:p6a"))
+         (r-p6b (get rmap "mac:p6b"))
+         (r-p7 (get rmap "mac:p7"))
+         (r-p8 (get rmap "mac:p8")))
+    (cond
+      ((or (not (fx= (at r-big 1) 0))
+           (not (s/contains (at r-big 2) "__mg_1000000000000001_a"))
+           (s/contains (at r-big 2) "((__mg_1000000000000000_a "))
+       (cons 'err (cat "Live macro parity gate: 10^15 cutoff-boundary alpha-hygiene probe FAILED (exit="
+                       (str (at r-big 1)) "):\n" (at r-big 2) (at r-big 3))))
+      ((or (not (fx= (at r-huge 1) 0))
+           (not (s/contains (at r-huge 2) "__mg_1234567890123456789012346_a"))
+           (s/contains (at r-huge 2) "((__mg_1234567890123456789012345_a "))
+       (cons 'err (cat "Live macro parity gate: >64-bit BigInt alpha-hygiene probe FAILED (exit="
+                       (str (at r-huge 1)) "):\n" (at r-huge 2) (at r-huge 3))))
+      ((fx= (at r-mtop 1) 0)
+       (cons 'err (cat "Live macro parity gate: runtime vector __xa_mod_top forgery was NOT rejected!\n" (at r-mtop 2))))
+      ((fx= (at r-vlit 1) 0)
+       (cons 'err (cat "Live macro parity gate: runtime vector __xa_vec_lit forgery was NOT rejected!\n" (at r-vlit 2))))
+      ((or (not (fx= (at r-dag2 1) 0))
+           (not (s/contains (at r-dag2 2) "__mg_2_v"))
+           (not (s/contains (at r-dag2 2) "(+ n 1)")))
+       (cons 'err (cat "Live macro parity gate: 2-wave DAG probe FAILED (exit="
+                       (str (at r-dag2 1)) "):\n" (at r-dag2 2) (at r-dag2 3))))
+      ((or (fx= (at r-cyc2 1) 0)
+           (not (s/contains (cat (at r-cyc2 2) (at r-cyc2 3)) "Macro dependency cycle")))
+       (cons 'err (cat "Live macro parity gate: 2-macro cycle probe was NOT rejected cleanly (exit="
+                       (str (at r-cyc2 1)) "):\n" (at r-cyc2 2) (at r-cyc2 3))))
+      ((or (fx= (at r-p5 1) 0)
+           (not (s/contains (cat (at r-p5 2) (at r-p5 3)) "__xam_push_vec")))
+       (cons 'err (cat "Live macro parity gate (Part 5): __xam_push_vec walker-confinement probe was NOT rejected (exit="
+                       (str (at r-p5 1)) "):\n" (at r-p5 2) (at r-p5 3))))
+      ((or (not (fx= (at r-p6a 1) 0))
+           (not (s/contains (at r-p6a 2) "(xao-pre-alias 1 \"helper\" (def helper nil (__xam_p1_helper)))"))
+           (s/contains (at r-p6a 2) "__xam_p0_helper"))
+       (cons 'err (cat "Live macro parity gate (Part 5): public-beats-private macro-gen alias probe FAILED (exit="
+                       (str (at r-p6a 1)) "):\n" (at r-p6a 2) (at r-p6a 3))))
+      ((or (not (fx= (at r-p6b 1) 0))
+           (s/contains (at r-p6b 2) "__xam_p0_secret")
+           (s/contains (at r-p6b 2) "xao-pre-alias"))
+       (cons 'err (cat "Live macro parity gate (Part 5): colon-injection isolation probe FAILED (exit="
+                       (str (at r-p6b 1)) "):\n" (at r-p6b 2) (at r-p6b 3))))
+      ((or (fx= (at r-p7 1) 0)
+           (not (s/contains (cat (at r-p7 2) (at r-p7 3)) "Ambiguous cross-unit private macro-generator helper")))
+       (cons 'err (cat "Live macro parity gate (Part 5): ambiguous cross-unit private macro-gen probe was NOT rejected (exit="
+                       (str (at r-p7 1)) "):\n" (at r-p7 2) (at r-p7 3))))
+      ((or (not (fx= (at r-p8 1) 0))
+           (not (s/contains (at r-p8 2) "(def main nil 7)"))
+           (not (s/contains (at r-p8 2) "(def $t:foo (x) (+ x 99))")))
+       (cons 'err (cat "Live macro parity gate (Part 5): separate vmap/tmap $t:foo probe FAILED (exit="
+                       (str (at r-p8 1)) "):\n" (at r-p8 2) (at r-p8 3))))
+      (t (cons 'ok t)))))
+
+;; Parse a strict IR-VERIFY PASS summary line matching IR_VERIFY_RE.
+;; Returns #(summary neg-pass neg-tot sz-cnt skipped-p eg-pass eg-tot skip-reason) or nil.
+(def rv-parse-ir-verify-line (ln)
+  (let* ((tr (s/trim ln))
+         (n (len tr)))
+    (if (not (s/starts-with tr "IR-VERIFY PASS ("))
+      nil
+      (let ((d0 (rv-scan-digits tr 16 n)))
+        (if (not (and (fx> d0 16) (fx<= (fx+ d0 6) n) (string-eq-at tr d0 " ms): ")))
+          nil
+          (let ((t-hit (string-find tr "targets=4x2 " (fx+ d0 6))))
+            (if (fx< t-hit 0)
+              nil
+              (let ((nr-hit (string-find tr "neg_rejected=" (fx+ t-hit 12))))
+                (if (fx< nr-hit 0)
+                  nil
+                  (let* ((ns1 (fx+ nr-hit 13))
+                         (ne1 (rv-scan-digits tr ns1 n)))
+                    (if (not (and (fx> ne1 ns1) (fx< ne1 n) (fx= (byte tr ne1) 47)))
+                      nil
+                      (let* ((ns2 (fx+ ne1 1))
+                             (ne2 (rv-scan-digits tr ns2 n)))
+                        (if (not (and (fx> ne2 ns2) (fx< ne2 n) (fx= (byte tr ne2) 32)))
+                          nil
+                          (let ((sz-hit (string-find tr "sizes=\"OK:" (fx+ ne2 1))))
+                            (if (fx< sz-hit 0)
+                              nil
+                              (let* ((szs (fx+ sz-hit 10))
+                                     (sze (rv-scan-digits tr szs n)))
+                                (if (not (and (fx> sze szs) (fx< sze n) (fx= (byte tr sze) 34)))
+                                  nil
+                                  (let ((eg-hit (string-find tr " elf_vs_gas=" (fx+ sze 1))))
+                                    (if (fx< eg-hit 0)
+                                      nil
+                                      (let* ((neg-p (s/parse-uint (sub tr ns1 ne1)))
+                                             (neg-t (s/parse-uint (sub tr ns2 ne2)))
+                                             (sz-c (s/parse-uint (sub tr szs sze)))
+                                             (es (fx+ eg-hit 12))
+                                             (tail (sub tr es n)))
+                                        (cond
+                                          ((and (s/starts-with tail "SKIPPED(")
+                                                (s/ends-with tail ")")
+                                                (fx> (len tail) 9))
+                                           (vec tr neg-p neg-t sz-c t 0 0 (sub tail 8 (fx- (len tail) 1))))
+                                          (t
+                                           (let* ((tn (len tail))
+                                                  (e1 (rv-scan-digits tail 0 tn)))
+                                             (if (not (and (fx> e1 0) (fx< e1 tn) (fx= (byte tail e1) 47)))
+                                               nil
+                                               (let ((e2 (rv-scan-digits tail (fx+ e1 1) tn)))
+                                                 (if (and (fx> e2 (fx+ e1 1))
+                                                          (equal (sub tail e2 tn) " exact_match=100%"))
+                                                   (vec tr neg-p neg-t sz-c nil
+                                                        (s/parse-uint (sub tail 0 e1))
+                                                        (s/parse-uint (sub tail (fx+ e1 1) e2))
+                                                        nil)
+                                                   nil))))))))))))))))))))))))))
+
+;; Collect all lines in cfg-stdout matching strict IR_VERIFY_RE.
+(def rv-collect-ir-matches (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((m (rv-parse-ir-verify-line (car lines))))
+      (rv-collect-ir-matches (cdr lines) (if (null m) acc (cons m acc))))))
+
+;; Extract `[SKIP] IR verifier elf_vs_gas cross-check: <reason>` lines from PARTIAL IR verifier output.
+(def rv-extract-partial-ir-skips (txt pos acc)
+  (let ((hit (string-find txt "elf_vs_gas=SKIPPED(" pos)))
+    (if (fx< hit 0)
+      (reverse acc)
+      (let* ((st (fx+ hit 19))
+             (cl (bytes-find-byte txt st 41)))
+        (if (fx< cl 0)
+          (reverse acc)
+          (rv-extract-partial-ir-skips txt (fx+ cl 1)
+            (cons (cat "[SKIP] IR verifier elf_vs_gas cross-check: " (sub txt st cl)) acc)))))))
+
+;; ===========================================================================
+;; Builtin Law Definitions Inventory Extraction
+;; ===========================================================================
+
+;; Extract exact text between `BEGIN BUILTIN LAW DEFINITIONS` and `END BUILTIN LAW DEFINITIONS` lines, or nil.
+(def rv-extract-builtin-law-block (src)
+  (let* ((lines (s/split-lines src))
+         (res (rv-extract-law-block-loop lines nil nil)))
+    (if (car res)
+      (cat (string-join (cdr res) "\n") "\n")
+      nil)))
+
+;; State-machine line scanner collecting lines strictly between BEGIN and END BUILTIN LAW DEFINITIONS markers.
+(def rv-extract-law-block-loop (lines inside acc)
+  (if (null lines)
+    (cons nil nil)
+    (let ((ln (car lines)))
+      (cond
+        ((not inside)
+         (if (equal ln "BEGIN BUILTIN LAW DEFINITIONS")
+           (rv-extract-law-block-loop (cdr lines) t nil)
+           (rv-extract-law-block-loop (cdr lines) nil nil)))
+        ((equal ln "END BUILTIN LAW DEFINITIONS")
+         (cons t (reverse acc)))
+        (t (rv-extract-law-block-loop (cdr lines) t (cons ln acc)))))))
+
+;; Verify every builtin law in builtin-laws has its corresponding `AlienOptRules.law_<name>_sound` in opt-proved.
+(def rv-find-missing-opt-laws (laws opt-proved acc)
+  (if (null laws)
+    (reverse acc)
+    (let* ((law (car laws))
+           (thm (cat "AlienOptRules.law_" (s/replace-all law "-" "_") "_sound")))
+      (rv-find-missing-opt-laws (cdr laws) opt-proved
+        (if (has opt-proved thm) acc (cons (cat law " -> " thm) acc))))))
+
+;; Check whether a list of strings contains only unique entries.
+(def rv-all-unique-p (xs seen)
+  (cond
+    ((null xs) t)
+    ((has seen (car xs)) nil)
+    (t (rv-all-unique-p (cdr xs) (put seen (car xs) t)))))
+
+;; ===========================================================================
+;; --summary-selftest (Complete Fail-Closed Regression Suite)
+;; ===========================================================================
+
+;; Check one boolean selftest assertion, printing [FAIL] on failure and returning updated ok flag.
+(def rv-st-check (ok cond-val msg) !io
+  (if cond-val
+    ok
+    (progn
+      (print (cat "[FAIL] selftest: " msg))
+      nil)))
+
+;; Build 13 `[PASS] check-<i> -- ok\n` lines for --lean-selftest-log fixture tests.
+(def rv-make-p13 (i acc)
+  (if (fx> i 13)
+    (bytes-concat (reverse acc))
+    (rv-make-p13 (fx+ i 1) (cons (cat "[PASS] check-" (str i) " -- ok\n") acc))))
+
+;; Verify every bad --lean-selftest-log fixture is rejected.
+(def rv-st-check-bad-lean-logs (tdir names ok) (!io !fs-ro !exec !try)
+  (if (null names)
+    ok
+    (let* ((nm (car names))
+           (r (rv-validate-lean-selftest-log (sh/path-join tdir nm)))
+           (ok2 (rv-st-check ok (not (car r)) (cat "--lean-selftest-log '" nm "' must be rejected"))))
+      (rv-st-check-bad-lean-logs tdir (cdr names) ok2))))
+
+;; Verify every bad --ir-verify-log fixture is rejected.
+(def rv-st-check-bad-ir-logs (tdir names ok) (!io !fs-ro !exec !try)
+  (if (null names)
+    ok
+    (let* ((nm (car names))
+           (r (rv-validate-ir-verify-log (sh/path-join tdir nm)))
+           (ok2 (rv-st-check ok (not (car r)) (cat "--ir-verify-log '" nm "' must be rejected"))))
+      (rv-st-check-bad-ir-logs tdir (cdr names) ok2))))
+
+;; Verify every valid --ir-verify-log fixture passes.
+(def rv-st-check-good-ir-logs (tdir names ok) (!io !fs-ro !exec !try)
+  (if (null names)
+    ok
+    (let* ((nm (car names))
+           (r (rv-validate-ir-verify-log (sh/path-join tdir nm)))
+           (ok2 (rv-st-check ok (car r) (cat "valid --ir-verify-log '" nm "' must pass"))))
+      (rv-st-check-good-ir-logs tdir (cdr names) ok2))))
+
+;; Verify every bad CLI flag combination exits with code 2 when re-invoking self-exe.
+(def rv-st-check-cli-exit2 (self-exe cases ok) (!io !exec)
+  (if (null cases)
+    ok
+    (let* ((c (car cases))
+           (label (car c))
+           (args (cdr c))
+           (res (sh/exec-cmd (cons self-exe args) ""))
+           (rc (at res 0))
+           (ok2 (rv-st-check ok (fx= rc 2) (cat "'" label "' must exit 2 (got " (str rc) ")"))))
+      (rv-st-check-cli-exit2 self-exe (cdr cases) ok2))))
+
+;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
+(def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "verify-selftest")))
+    (if (null tdir)
+      (progn (print-err "[FAIL] selftest: failed to create temporary directory") 1)
+      (let* ((f-none (sh/path-join tdir "none"))
+             (f-one (sh/path-join tdir "one"))
+             (f-lean (sh/path-join tdir "lean"))
+             (f-zero (sh/path-join tdir "zero"))
+             (f-miss (sh/path-join tdir "missing-log"))
+             (_ (rv-try-write-file f-none ""))
+             (_ (rv-try-write-file f-one "[SKIP] Live IR Verifier encoder ELF64-vs-GAS cross-check: objdump not found\n"))
+             (_ (rv-try-write-file f-lean "[SKIP] Lean 4 proof stages: lean not found\n"))
+             (_ (rv-try-write-file f-zero ""))
+             (h1 (rv-final-headline "COMPLETE" f-none))
+             (h2 (rv-final-headline "COMPLETE" f-one))
+             (h3 (rv-final-headline "PARTIAL" f-lean))
+             (h4 (rv-final-headline "PARTIAL" f-zero))
+             (h5 (rv-final-headline "COMPLETE" f-miss))
+             (h6 (rv-final-headline "BOGUS" f-none))
+             (o1 (cdr h1))
+             (o2 (cdr h2))
+             (o3 (cdr h3))
+             (o4 (cdr h4))
+             (o5 (cdr h5))
+             (o6 (cdr h6))
+             (ok t)
+             (ok (rv-st-check ok (and (fx= (car h1) 0) (s/starts-with o1 "[PASS] WORKLOAD 5 ") (s/contains o1 "0 checks skipped"))
+                   "clean run must be plain PASS"))
+             (ok (rv-st-check ok (and (fx= (car h2) 0) (s/contains o2 "[PASS-WITH-SKIPS]") (s/contains o2 "1 skipped check(s): objdump"))
+                   "skipped elf_vs_gas must be PASS-WITH-SKIPS"))
+             (ok (rv-st-check ok (not (s/contains o2 "[PASS] "))
+                   "skipped run printed plain PASS"))
+             (ok (rv-st-check ok (s/starts-with o2 "SKIPPED:")
+                   "missing SKIPPED list"))
+             (ok (rv-st-check ok (and (fx= (car h3) 0) (s/contains o3 "[PARTIAL]") (s/contains o3 "lean"))
+                   "lean-missing must be PARTIAL"))
+             (ok (rv-st-check ok (and (fx= (car h4) 0) (not (s/contains o4 "[PASS]")) (s/starts-with o4 "[PARTIAL]"))
+                   "PARTIAL with 0 skips must print PARTIAL and never PASS"))
+             (ok (rv-st-check ok (and (not (fx= (car h5) 0)) (not (s/contains o5 "[PASS")))
+                   "unreadable skip log must fail closed without PASS"))
+             (ok (rv-st-check ok (and (not (fx= (car h6) 0)) (not (s/contains o6 "[PASS")))
+                   "unknown kind must fail closed without PASS"))
+             (p13 (rv-make-p13 1 nil))
+             (esc (bytes-byte 27))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_nopass") "all checks ok\n"))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_skip") (cat p13 "  [SKIP] lean kernel: lean not found\nSELF-TEST ALL PASSED in 1.0 ms\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_ansi") (cat p13 esc "[33m[SKIP]" esc "[0m x: lean not found\nSELF-TEST ALL PASSED in 1.0 ms\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_fail") (cat p13 "[FAIL] live-lean4 -- boom\nSELF-TEST ALL PASSED in 1.0 ms\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_trunc") "SELF-TEST ALL PASSED in 1.0 ms\n"))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_unanch") (cat p13 "note: expected SELF-TEST ALL PASSED here\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "lean_ok") (cat p13 "SELF-TEST ALL PASSED in 12.3 ms\n")))
+             (_ (sh/exec-cmd (list "ln" "-s" (sh/path-join tdir "lean_ok") (sh/path-join tdir "lean_link")) ""))
+             (ok (rv-st-check-bad-lean-logs tdir
+                   (list "missing-lean-log" "lean_nopass" "lean_skip" "lean_ansi" "lean_fail" "lean_trunc" "lean_unanch" "lean_link")
+                   ok))
+             (ok (rv-st-check ok (car (rv-validate-lean-selftest-log (sh/path-join tdir "lean_ok")))
+                   "valid --lean-selftest-log must pass"))
+             (irp "IR-VERIFY PASS (5 ms): targets=4x2 fns=1 insts=1 neg_rejected=40/40 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100%")
+             (irs "IR-VERIFY PASS (5 ms): targets=4x2 fns=1 insts=1 neg_rejected=40/40 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
+             (_ (rv-try-write-file (sh/path-join tdir "ir_ok") (cat irp "\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "ir_skip_ok") (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found\n" irs "\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "ir_fail") (cat "IR-VERIFY FAIL (10 ms): boom\n" irp "\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "ir_dup") (cat irp "\n" irp "\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "ir_dup_skip") (cat irs "\n" irp "\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "ir_skip_bad") (cat "[SKIP] encoder ELF64-vs-GAS cross-check: as not found\n" irp "\n")))
+             (_ (rv-try-write-file (sh/path-join tdir "ir_none") "no summary\n"))
+             (_ (sh/exec-cmd (list "ln" "-s" (sh/path-join tdir "ir_ok") (sh/path-join tdir "ir_link")) ""))
+             (ok (rv-st-check-bad-ir-logs tdir
+                   (list "missing-ir-log" "ir_fail" "ir_dup" "ir_dup_skip" "ir_skip_bad" "ir_none" "ir_link")
+                   ok))
+             (ok (rv-st-check-good-ir-logs tdir (list "ir_ok" "ir_skip_ok") ok))
+             (ok (rv-st-check-cli-exit2 self-exe
+                   (list (cons "--bogus-flag" (list "--bogus-flag"))
+                         (cons "--lean-selftest-log" (list "--lean-selftest-log"))
+                         (cons "--ir-verify-log" (list "--ir-verify-log"))
+                         (cons "--lean-selftest-log=" (list "--lean-selftest-log="))
+                         (cons "--ir-verify-log=" (list "--ir-verify-log="))
+                         (cons "--lean-selftest-log ''" (list "--lean-selftest-log" ""))
+                         (cons "--ir-verify-log ''" (list "--ir-verify-log" "")))
+                   ok))
+             ;; Adversarial Lean stripper & axiom scanner regressions (C1, C2, H1)
+             (c1-src (cat "def c : Char := '«' def s := \"»\"\n"
+                          "axiom forged_ax : False\n"
+                          "theorem forged_thm : False := forged_ax\n"
+                          "-- \"\n"
+                          "theorem legit : True := trivial\n"))
+             (c1-st (rv-strip-lean-comments-and-strings c1-src))
+             (c1-bad (rv-find-forbidden-tokens c1-st nil))
+             (c1-thms (rv-list-public-theorems c1-st))
+             (ok (rv-st-check ok (and (not (null c1-bad)) (equal c1-thms (list "forged_thm" "legit")))
+                   "UTF-8 char literal '«' must not desync string/comment stripping"))
+             (c2-src (cat "private/-x-/axiom forged_ax : False\n"
+                          "theorem\n  forged_thm : False := forged_ax\n"
+                          "theorem legit : True := trivial\n"))
+             (c2-st (rv-strip-lean-comments-and-strings c2-src))
+             (c2-bad (rv-find-forbidden-tokens c2-st nil))
+             (c2-thms (rv-list-public-theorems c2-st))
+             (ok (rv-st-check ok (and (not (null c2-bad)) (equal c2-thms (list "forged_thm" "legit")))
+                   "block comment /-x-/ and newline-split theorem must not bypass audits"))
+             (h1-bad (rv-parse-and-verify-axioms "'foo'' depends on axioms: [evilAx]\n" 1 "h1-bad" nil))
+             (h1-ok (rv-parse-and-verify-axioms "'foo'' does not depend on any axioms\n" 1 "h1-ok" (list "foo'")))
+             (ok (rv-st-check ok (and (eq (car h1-bad) 'err) (eq (car h1-ok) 'ok))
+                   "primed theorem names like foo' must be audited by rv-parse-and-verify-axioms"))
+             (_rm (sh/rm-rf tdir)))
+        (if ok
+          (progn (print "[PASS] run_verify.aln summary-selftest") 0)
+          1)))))
+
+;; ===========================================================================
+;; Parallel Wave Orchestration & Full Verification Pipeline
+;; ===========================================================================
+
+;; Index a list of exp.sh/run-parallel result vectors #(id rc out err ms) into a HAMT map keyed by id.
+(def rv-index-par-results (results acc)
+  (if (null results)
+    acc
+    (let ((r (car results)))
+      (rv-index-par-results (cdr results) (put acc (at r 0) r)))))
+
+;; Combine stdout and stderr of a subprocess result vector #(id rc out err ms) like Python's `(out + "\n" + err).strip()`.
+(def rv-combine-out-err (r)
+  (s/trim (cat (at r 2) "\n" (at r 3))))
+
+;; Run timed median-of-5 extraction of verif_targets.aln via alien-lean; returns (ok . #(med-ms stats)) or (err . msg).
+(def rv-time-extraction-loop (alien-lean verif-targets extracted-lean timeout-s rem times last-stats) (!io !fs-ro !exec)
+  (if (fx<= rem 0)
+    (cons 'ok (vec (rv-round-ms-2 (s/median-f64 times)) last-stats))
+    (let* ((t0 (sys-time-ns))
+           (res (sh/exec-timeout timeout-s nil
+                  (list alien-lean "--file" verif-targets "--out" extracted-lean "--module" "AlienExtracted" "--stats")
+                  ""))
+           (t1 (sys-time-ns))
+           (rc (at res 0)))
+      (if (not (fx= rc 0))
+        (cons 'err (cat "alien-lean extraction failed (exit " (str rc) "):\n" (at res 1) (at res 2)))
+        (let ((ms (if (> t1 t0) (f64/ (f64 (- t1 t0)) 1000000.0) 0.0)))
+          (rv-time-extraction-loop alien-lean verif-targets extracted-lean timeout-s
+            (fx- rem 1) (cons ms times) (s/trim (at res 1))))))))
+
+;; Read and strip each Lean file in paths-specs `(name path allow-aunmodelled)`, caching (raw . stripped) and failing on forbidden tokens.
+(def rv-audit-lean-files-loop (specs raw-map strip-map) (!fs-ro !try)
+  (if (null specs)
+    (cons 'ok (cons raw-map strip-map))
+    (let* ((sp (car specs))
+           (key (at sp 0))
+           (path (at sp 1))
+           (allow-au (at sp 2))
+           (rd (rv-try-read-file path)))
+      (if (not (car rd))
+        (cons 'err (cat "Failed to read " path ": " (cdr rd)))
+        (let* ((raw (cdr rd))
+               (stripped (rv-strip-lean-comments-and-strings raw))
+               (bad (rv-find-forbidden-tokens stripped allow-au)))
+          (if (not (null bad))
+            (cons 'err (cat "Found forbidden tokens ["
+                            (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
+                            "] in " (sh/basename path) "!"))
+            (rv-audit-lean-files-loop (cdr specs)
+              (put raw-map key raw)
+              (put strip-map key stripped))))))))
+
+;; Validate all Wave-1 Lean suite exit codes, reporting the first failure with output.
+(def rv-check-wave1-suites-rc (suites rmap)
+  (if (null suites)
+    (cons 'ok t)
+    (let* ((sp (car suites))
+           (sname (at sp 0))
+           (spath (at sp 1))
+           (r (get rmap (cat "suite:" sname))))
+      (if (not (fx= (at r 1) 0))
+        (cons 'err (cat "Lean failed on " (sh/basename spath) " (exit " (str (at r 1)) ")\n" (at r 2) (at r 3)))
+        (rv-check-wave1-suites-rc (cdr suites) rmap)))))
+
+;; Verify all 6 security suites' axiom reports, public theorem counts, and minimum theorem thresholds.
+;; Returns (ok . #(summary-map total-theorems opt-proved-map)) or (err . msg).
+(def rv-verify-security-suites (suites rmap raw-map strip-map sum-map total-thms opt-proved) !io
+  (if (null suites)
+    (cons 'ok (vec sum-map total-thms opt-proved))
+    (let* ((sp (car suites))
+           (sname (at sp 0))
+           (spath (at sp 1))
+           (min-cnt (at sp 2))
+           (r (get rmap (cat "suite:" sname)))
+           (sout (rv-combine-out-err r))
+           (sms (at r 4))
+           (raw (get raw-map sname))
+           (stripped (get strip-map sname))
+           (pub-thms (rv-list-public-theorems stripped))
+           (axr (rv-parse-and-verify-axioms sout min-cnt (sh/basename spath) pub-thms)))
+      (if (not (eq (car axr) 'ok))
+        axr
+        (let* ((av (cdr axr))
+               (s-axs (at av 0))
+               (s-sax (at av 1))
+               (s-names (at av 2))
+               (nt (map-len s-names))
+               (entry (-> (map)
+                        (put "file" (sh/basename spath))
+                        (put "loc" (length (s/split-lines raw)))
+                        (put "theorems_verified" nt)
+                        (put "sorry_count" 0)
+                        (put "sorry_axiom_count" s-sax)
+                        (put "axioms_observed" (rv-list-to-vec s-axs))
+                        (put "lean_check_ms" sms)))
+               (op2 (if (equal sname "opt_rules") s-names opt-proved)))
+          (progn
+            (print (cat "  Lean 4 kernel check (" (sh/basename spath) "): " (str sms)
+                        " ms | theorems=" (str nt) " | sorry=0 | sorryAx=0 | exit=0"))
+            (rv-verify-security-suites (cdr suites) rmap raw-map strip-map
+              (put sum-map sname entry) (fx+ total-thms nt) op2)))))))
+
+;; Print every axiom report line from alien_proofs.lean output.
+(def rv-print-axiom-lines (lines) !io
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (progn
+        (if (or (s/contains ln "depends on axioms:") (s/contains ln "does not depend on any axioms"))
+          (print (cat "    " ln))
+          nil)
+        (rv-print-axiom-lines (cdr lines))))))
+
+;; Verify every required theorem name in reqs is present in proved-map, returning nil or first missing name.
+(def rv-first-missing-proved (reqs proved-map)
+  (cond
+    ((null reqs) nil)
+    ((not (has proved-map (car reqs))) (car reqs))
+    (t (rv-first-missing-proved (cdr reqs) proved-map))))
+
+;; Validate a prepped Live IR Lean file (exists, non-empty, 0 forbidden tokens, >0 RawEncCheck entries).
+(def rv-validate-live-ir-prep (ir-path dump-fn) (!fs-ro !try)
+  (if (not (and (sh/file-p ir-path) (> (sh/file-size ir-path) 0)))
+    (cons 'err (cat dump-fn " produced empty output!"))
+    (let ((rd (rv-try-read-file ir-path)))
+      (if (not (car rd))
+        (cons 'err (cat "Failed to read " ir-path ": " (cdr rd)))
+        (let* ((raw (cdr rd))
+               (stripped (rv-strip-lean-comments-and-strings raw))
+               (bad (rv-find-forbidden-tokens stripped nil)))
+          (if (not (null bad))
+            (cons 'err (cat "Found forbidden tokens ["
+                            (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
+                            "] in " (sh/basename ir-path) "!"))
+            (let ((cnt (rv-count-raw-enc-checks raw)))
+              (if (fx<= cnt 0)
+                (cons 'err (cat (sh/basename ir-path) " contained 0 RawEncCheck entries!"))
+                (cons 'ok (vec cnt stripped))))))))))
+
+;; Validate a prepped opt-cert Lean file (exists, non-empty, 0 forbidden tokens) and return stripped code.
+(def rv-validate-opt-cert-prep (oc-path) (!fs-ro !try)
+  (if (not (and (sh/file-p oc-path) (> (sh/file-size oc-path) 0)))
+    (cons 'err "alien-opt --emit-lean-proof produced empty output!")
+    (let ((rd (rv-try-read-file oc-path)))
+      (if (not (car rd))
+        (cons 'err (cat "Failed to read " oc-path ": " (cdr rd)))
+        (let* ((raw (cdr rd))
+               (stripped (rv-strip-lean-comments-and-strings raw))
+               (bad (rv-find-forbidden-tokens stripped nil)))
+          (if (not (null bad))
+            (cons 'err (cat "Found forbidden tokens ["
+                            (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
+                            "] in xa_opt_cert.lean!"))
+            (cons 'ok stripped)))))))
+
+;; Verify one Wave-2 Live IR Lean kernel check result and required AlienLiveIR.live_ir_encoding_valid theorem.
+(def rv-verify-live-ir-wave2 (label ir-path stripped prep-ms r)
+  (if (not (fx= (at r 1) 0))
+    (cons 'err (cat "Lean failed on " (sh/basename ir-path) " (exit " (str (at r 1)) ")\n" (at r 2) (at r 3)))
+    (let* ((out (rv-combine-out-err r))
+           (pub (rv-list-public-theorems stripped))
+           (axr (rv-parse-and-verify-axioms out 1 (sh/basename ir-path) pub)))
+      (if (not (eq (car axr) 'ok))
+        axr
+        (let* ((av (cdr axr))
+               (axs (at av 0))
+               (sax (at av 1))
+               (names (at av 2)))
+          (if (not (has names "AlienLiveIR.live_ir_encoding_valid"))
+            (cons 'err (cat "Live IR gate (" label ") missing AlienLiveIR.live_ir_encoding_valid (got "
+                            (string-join (s/sort-strings (map-keys names)) ", ") ")"))
+            (cons 'ok (vec axs sax (map-len names) (+ prep-ms (at r 4))))))))))
+
+;; Build a LEAN_PATH value prepending prefix to an existing optional LEAN_PATH string.
+(def rv-prepend-lean-path (prefix old-lp)
+  (if (and (stringp old-lp) (fx> (len old-lp) 0))
+    (cat prefix ":" old-lp)
+    prefix))
+
+;; Execute the full Lean 4 + Live Bridge + Audit + Docs pipeline inside tmp-dir; returns (ok . skips-list) or (err . msg).
+(def rv-run-full-pipeline (root verify-dir tmp-dir tools lean-bin lean-ver verify-jobs step-timeout st-out ir-verify-log env-map) (!io !fs !exec !actors !try)
+  (let* ((compiler (at tools 0))
+         (alien-lean (at tools 1))
+         (alien-opt (at tools 2))
+         (alien-ir-verify (at tools 3))
+         (alien-run (at tools 4))
+         (verif-targets (sh/path-join verify-dir "verif_targets.aln"))
+         (extracted-lean (sh/path-join tmp-dir "alien_extracted.lean"))
+         (extracted-olean (sh/path-join tmp-dir "alien_extracted.olean"))
+         (opt-rules-olean (sh/path-join tmp-dir "alien_opt_rules.olean"))
+         (compiler-proofs-olean (sh/path-join tmp-dir "alien_compiler_proofs.olean"))
+         (alien-proofs (sh/path-join verify-dir "alien_proofs.lean"))
+         (c-proofs (sh/path-join verify-dir "c_model_proofs.lean"))
+         (or-rd (rv-try-read-file (sh/path-join verify-dir "alien_opt_rules.lean"))))
+    (if (not (car or-rd))
+      (cons 'err (cat "Failed to read alien_opt_rules.lean: " (cdr or-rd)))
+      (let* ((opt-rules-src (cdr or-rd))
+             (expected-defs (rv-extract-builtin-law-block opt-rules-src)))
+        (if (null expected-defs)
+          (cons 'err "Missing builtin law definitions in alien_opt_rules.lean")
+          (let ((r-defs (sh/exec-timeout step-timeout nil (list alien-opt "--list-builtin-law-definitions") "")))
+            (if (not (fx= (at r-defs 0) 0))
+              (cons 'err (cat "alien-opt --list-builtin-law-definitions failed (exit " (str (at r-defs 0)) "):\n" (at r-defs 2)))
+              (let ((live-defs (at r-defs 1)))
+                (if (not (equal live-defs expected-defs))
+                  (cons 'err "Builtin optimizer law definitions differ from the Lean proof inventory")
+                  (let* ((obligs-r (xa-try (lambda () (olo/emit-law-obligations live-defs)))))
+                    (if (not (eq (at obligs-r 0) 'ok))
+                      (cons 'err (cat "opt_law_obligations failed: " (str (at obligs-r 1))))
+                      (let* ((opt-rules (sh/path-join tmp-dir "alien_opt_rules.lean"))
+                             (w-or (rv-try-write-file opt-rules (cat opt-rules-src (at obligs-r 1)))))
+                        (if (not (car w-or))
+                          (cons 'err (cat "Failed to write " opt-rules ": " (cdr w-or)))
+                          (let* ((suites (list
+                                           (vec "security_invariants" (sh/path-join verify-dir "alien_security_invariants.lean") 140)
+                                           (vec "opt_rules" opt-rules 156)
+                                           (vec "compiler_proofs" (sh/path-join verify-dir "alien_compiler_proofs.lean") 52)
+                                           (vec "gc_hamt_proofs" (sh/path-join verify-dir "alien_gc_hamt_proofs.lean") 25)
+                                           (vec "actor_sandbox_proofs" (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean") 45)
+                                           (vec "macro_proofs" (sh/path-join verify-dir "alien_macro_proofs.lean") 86)))
+                                 (ext-r (rv-time-extraction-loop alien-lean verif-targets extracted-lean step-timeout 5 nil "")))
+                            (if (not (eq (car ext-r) 'ok))
+                              ext-r
+                              (let* ((extract-ms (at (cdr ext-r) 0))
+                                     (ext-stats (at (cdr ext-r) 1))
+                                     (_ (print (cat "  Extraction (median of 5): " (f64->str extract-ms) " ms | " ext-stats)))
+                                     (audit-specs (list
+                                                    (vec "extracted" extracted-lean t)
+                                                    (vec "alien_proofs" alien-proofs nil)
+                                                    (vec "c_proofs" c-proofs nil)
+                                                    (vec "security_invariants" (sh/path-join verify-dir "alien_security_invariants.lean") nil)
+                                                    (vec "opt_rules" opt-rules nil)
+                                                    (vec "compiler_proofs" (sh/path-join verify-dir "alien_compiler_proofs.lean") nil)
+                                                    (vec "gc_hamt_proofs" (sh/path-join verify-dir "alien_gc_hamt_proofs.lean") nil)
+                                                    (vec "actor_sandbox_proofs" (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean") nil)
+                                                    (vec "macro_proofs" (sh/path-join verify-dir "alien_macro_proofs.lean") nil)))
+                                     (audit-r (rv-audit-lean-files-loop audit-specs (map) (map))))
+                                (if (not (eq (car audit-r) 'ok))
+                                  audit-r
+                                  (let* ((raw-map (car (cdr audit-r)))
+                                         (strip-map (cdr (cdr audit-r)))
+                                         (bpf-r (rv-check-seccomp-bpf-parity root (get strip-map "security_invariants"))))
+                                    (if (not (eq (car bpf-r) 'ok))
+                                      bpf-r
+                                      (let* ((lean-bpf-len (car (cdr bpf-r)))
+                                             (rt-bpf-len (cdr (cdr bpf-r)))
+                                             (t0-mac (sys-time-ns))
+                                             (mac-st-r (rv-check-macro-static-parity root (get strip-map "macro_proofs")))
+                                             (t1-mac-st (sys-time-ns))
+                                             (mac-static-ms (if (> t1-mac-st t0-mac) (f64/ (f64 (- t1-mac-st t0-mac)) 1000000.0) 0.0)))
+                                        (if (not (eq (car mac-st-r) 'ok))
+                                          mac-st-r
+                                          (let* ((ir-o1-lean (sh/path-join tmp-dir "xa_live_ir_o1.lean"))
+                                                 (ir-o2-lean (sh/path-join tmp-dir "xa_live_ir_o2.lean"))
+                                                 (oc-in (sh/path-join tmp-dir "xa_opt_cert_in.aln"))
+                                                 (oc-out-lisp (sh/path-join tmp-dir "xa_opt_cert_out.aln"))
+                                                 (oc-lean (sh/path-join tmp-dir "xa_opt_cert.lean"))
+                                                 (w-oc (rv-try-write-file oc-in
+                                                         (cat ";; Representative typed module for live proof-carrying alien-opt certification\n"
+                                                              "(def factor-demo ((a i64) (b i64) (c i64)) -> i64\n"
+                                                              "  (+ (* a b) (* a c)))\n"
+                                                              "(def cancel-demo ((x i64) (y i64)) -> i64\n"
+                                                              "  (- (+ x y) y))\n"
+                                                              "(def strength-demo ((x i64)) -> i64\n"
+                                                              "  (fx* x 8))\n"
+                                                              "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64\n"
+                                                              "  (+ (if t x y) (if c y y)))\n"
+                                                              "(def let-demo ((x i64) (y i64)) -> i64\n"
+                                                              "  (let* ((a (+ x 0))\n"
+                                                              "         (b (fx* a 4)))\n"
+                                                              "    (- (+ b y) y)))\n"
+                                                              "(def strict-let-demo (x)\n"
+                                                              "  (let ((a (car x)))\n"
+                                                              "    (if a 1 1)))\n")))
+                                                 (mac-sp-r (if (car w-oc)
+                                                             (rv-prepare-macro-probe-specs tmp-dir compiler step-timeout)
+                                                             (cons 'err (cat "Failed to write " oc-in ": " (cdr w-oc))))))
+                                            (if (not (eq (car mac-sp-r) 'ok))
+                                              mac-sp-r
+                                              (let* ((mac-specs (cdr mac-sp-r))
+                                                     (w1-base (list
+                                                                (vec "extracted" (list lean-bin "-o" extracted-olean "alien_extracted.lean") nil tmp-dir step-timeout)
+                                                                (vec "suite:security_invariants" (list lean-bin (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)
+                                                                (vec "suite:opt_rules" (list lean-bin "-R" tmp-dir "-o" opt-rules-olean opt-rules) nil nil step-timeout)
+                                                                (vec "suite:compiler_proofs" (list lean-bin "-R" verify-dir "-o" compiler-proofs-olean (sh/path-join verify-dir "alien_compiler_proofs.lean")) nil nil step-timeout)
+                                                                (vec "suite:gc_hamt_proofs" (list lean-bin (sh/path-join verify-dir "alien_gc_hamt_proofs.lean")) nil nil step-timeout)
+                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean")) nil nil step-timeout)
+                                                                (vec "suite:macro_proofs" (list lean-bin (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
+                                                                (vec "c_proofs" (list lean-bin c-proofs) nil nil step-timeout)
+                                                                (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)
+                                                                (vec "ir_o1_prep" (list compiler "--call" "xa-dump-ir-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
+                                                                (vec "ir_o2_prep" (list compiler "--call" "xa-dump-ir-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
+                                                                (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)))
+                                                     (w1-cfg (if (null ir-verify-log)
+                                                               (cons (vec "ir_cfg" (list alien-ir-verify "--self-test" "--compiler" compiler) nil root step-timeout) w1-base)
+                                                               w1-base))
+                                                     (w1-specs (append w1-cfg mac-specs))
+                                                     (w1-res (sh/run-parallel verify-jobs w1-specs))
+                                                     (rmap1 (rv-index-par-results w1-res (map)))
+                                                     (r-ext (get rmap1 "extracted"))
+                                                     (r-c (get rmap1 "c_proofs"))
+                                                     (r-laws (get rmap1 "builtin_laws"))
+                                                     (r-ir1-p (get rmap1 "ir_o1_prep"))
+                                                     (r-ir2-p (get rmap1 "ir_o2_prep"))
+                                                     (r-oc-p (get rmap1 "oc_prep"))
+                                                     (sw1-rc (rv-check-wave1-suites-rc suites rmap1))
+                                                     (mac-pr-r (rv-verify-macro-probes rmap1))
+                                                     (mac-probe-max (rv-max-probe-ms
+                                                                      (list "mac:big_id" "mac:huge_id" "mac:vec_mtop" "mac:vec_vlit"
+                                                                            "mac:dag2" "mac:cyc2" "mac:p5" "mac:p6a" "mac:p6b"
+                                                                            "mac:p7" "mac:p8")
+                                                                      rmap1 0))
+                                                     (live-macro-ms (rv-round-ms-2 (f64+ mac-static-ms (f64 mac-probe-max)))))
+                                                (cond
+                                                  ((not (fx= (at r-ext 1) 0))
+                                                   (cons 'err (cat "Lean failed on alien_extracted.lean (exit " (str (at r-ext 1)) ")\n" (at r-ext 2) (at r-ext 3))))
+                                                  ((not (eq (car sw1-rc) 'ok)) sw1-rc)
+                                                  ((not (fx= (at r-c 1) 0))
+                                                   (cons 'err (cat "Lean failed on c_model_proofs.lean (exit " (str (at r-c 1)) ")\n" (at r-c 2) (at r-c 3))))
+                                                  ((not (fx= (at r-laws 1) 0))
+                                                   (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
+                                                  ((not (fx= (at r-ir1-p 1) 0))
+                                                   (cons 'err (cat "xa-dump-ir-lean-to failed (exit " (str (at r-ir1-p 1)) "):\n" (at r-ir1-p 3))))
+                                                  ((not (fx= (at r-ir2-p 1) 0))
+                                                   (cons 'err (cat "xa-dump-ir-lean-o2-to failed (exit " (str (at r-ir2-p 1)) "):\n" (at r-ir2-p 3))))
+                                                  ((not (fx= (at r-oc-p 1) 0))
+                                                   (cons 'err (cat "alien-opt --emit-lean-proof failed (exit " (str (at r-oc-p 1)) "):\n" (at r-oc-p 3))))
+                                                  ((not (eq (car mac-pr-r) 'ok)) mac-pr-r)
+                                                  ((not (sh/file-p extracted-olean))
+                                                   (cons 'err "Missing precompiled alien_extracted.olean!"))
+                                                  ((not (sh/file-p compiler-proofs-olean))
+                                                   (cons 'err "Missing precompiled alien_compiler_proofs.olean!"))
+                                                  ((not (sh/file-p opt-rules-olean))
+                                                   (cons 'err "Missing precompiled alien_opt_rules.olean!"))
+                                                  (t
+                                                   (let ((ir1-v (rv-validate-live-ir-prep ir-o1-lean "xa-dump-ir-lean-to"))
+                                                         (ir2-v (rv-validate-live-ir-prep ir-o2-lean "xa-dump-ir-lean-o2-to"))
+                                                         (oc-v (rv-validate-opt-cert-prep oc-lean)))
+                                                     (cond
+                                                       ((not (eq (car ir1-v) 'ok)) ir1-v)
+                                                       ((not (eq (car ir2-v) 'ok)) ir2-v)
+                                                       ((not (eq (car oc-v) 'ok)) oc-v)
+                                                       (t
+                                                        (let* ((old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
+                                                               (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
+                                                               (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path (cat tmp-dir ":" verify-dir) old-lp))))
+                                                               (w2-specs (list
+                                                                           (vec "alien_proofs" (list lean-bin "alien_proofs.lean") lp-ap verify-dir step-timeout)
+                                                                           (vec "live_ir_o1" (list lean-bin ir-o1-lean) lp-ir nil step-timeout)
+                                                                           (vec "live_ir_o2" (list lean-bin ir-o2-lean) lp-ir nil step-timeout)
+                                                                           (vec "opt_cert" (list lean-bin oc-lean) lp-ir nil step-timeout)))
+                                                               (w2-res (sh/run-parallel verify-jobs w2-specs))
+                                                               (rmap2 (rv-index-par-results w2-res (map))))
+                                                          (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+                                                            env-map extract-ms ext-stats live-defs suites raw-map strip-map
+                                                            lean-bpf-len rt-bpf-len live-macro-ms
+                                                            extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+                                                            ir-o1-lean ir-o2-lean oc-lean (cdr ir1-v) (cdr ir2-v) (cdr oc-v)
+                                                            rmap1 rmap2)))))))))))))))))))))))))))))))
+
+;; Complete post-wave checks, write timings.json, invoke audit_verif.aln, and run optional docs update.
+(def rv-finish-after-waves
+  (root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+        env-map extract-ms ext-stats live-defs suites raw-map strip-map
+        lean-bpf-len rt-bpf-len live-macro-ms
+        extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+        ir-o1-lean ir-o2-lean oc-lean ir1-info ir2-info oc-stripped
+        rmap1 rmap2)
+  (!io !fs !exec !try)
+  (let* ((r-ext (get rmap1 "extracted"))
+         (ext-out (rv-combine-out-err r-ext))
+         (extract-lean-ms (at r-ext 4))
+         (r-c (get rmap1 "c_proofs"))
+         (cp-out (rv-combine-out-err r-c))
+         (c-lean-ms (at r-c 4))
+         (r-laws (get rmap1 "builtin_laws"))
+         (r-ap (get rmap2 "alien_proofs"))
+         (r-ir1 (get rmap2 "live_ir_o1"))
+         (r-ir2 (get rmap2 "live_ir_o2"))
+         (r-oc (get rmap2 "opt_cert")))
+    (progn
+      (print (cat "  Lean 4 kernel check (alien_extracted.lean): " (str extract-lean-ms) " ms | exit=0"))
+      (cond
+        ((or (s/contains ext-out "sorryAx") (s/contains ext-out "uses 'sorry'") (s/contains ext-out "uses `sorry`"))
+         (cons 'err "alien_extracted.lean: sorry/sorryAx appeared in Lean output!"))
+        ((s/contains (string-downcase ext-out) "warning:")
+         (cons 'err (cat "alien_extracted.lean: Lean emitted warnings:\n" ext-out)))
+        (t
+         (let ((c-axr (rv-parse-and-verify-axioms cp-out 7 "c_model_proofs.lean" nil)))
+           (if (not (eq (car c-axr) 'ok))
+             c-axr
+             (let* ((c-axioms (at (cdr c-axr) 0))
+                    (c-sorry-ax (at (cdr c-axr) 1))
+                    (suites-r (rv-verify-security-suites suites rmap1 raw-map strip-map (map) 0 (map))))
+               (if (not (eq (car suites-r) 'ok))
+                 suites-r
+                 (let* ((sv (cdr suites-r))
+                        (formal-suites-sum (at sv 0))
+                        (total-formal-thms (at sv 1))
+                        (opt-proved (at sv 2))
+                        (_ (print (cat "  Lean 4 kernel check (c_model_proofs.lean):  " (str c-lean-ms) " ms | exit=0")))
+                        (builtin-laws (s/split-lines (at r-laws 2)))
+                        (live-def-lines (s/split-lines live-defs)))
+                   (cond
+                     ((or (not (fx= (length builtin-laws) 53))
+                          (not (fx= (length builtin-laws) (length live-def-lines)))
+                          (not (rv-all-unique-p builtin-laws (map))))
+                      (cons 'err (cat "Expected 53 unique builtin opt laws matching definitions, got " (str (length builtin-laws)))))
+                     (t
+                      (let ((miss-laws (rv-find-missing-opt-laws builtin-laws opt-proved nil)))
+                        (if (not (null miss-laws))
+                          (cons 'err (cat "Builtin E-graph laws missing proof reports: " (string-join miss-laws ", ")))
+                          (let* ((_ (print (cat "  [OK] " (str (length builtin-laws))
+                                                " builtin E-graph laws match the audited Lean proof inventory")))
+                                 (ap-out (rv-combine-out-err r-ap))
+                                 (proofs-lean-ms (at r-ap 4)))
+                            (if (not (fx= (at r-ap 1) 0))
+                              (cons 'err (cat "Lean failed on alien_proofs.lean (exit " (str (at r-ap 1)) ")\n" ap-out))
+                              (let ((ap-axr (rv-parse-and-verify-axioms ap-out 8 "alien_proofs.lean"
+                                              (rv-list-public-theorems (get strip-map "alien_proofs")))))
+                                (if (not (eq (car ap-axr) 'ok))
+                                  ap-axr
+                                  (let* ((alien-axioms (at (cdr ap-axr) 0))
+                                         (alien-sorry-ax (at (cdr ap-axr) 1))
+                                         (_ (print (cat "  Lean 4 kernel check (alien_proofs.lean):    " (str proofs-lean-ms) " ms | exit=0")))
+                                         (_ (rv-print-axiom-lines (s/split-lines ap-out)))
+                                         (ir1-r (rv-verify-live-ir-wave2 "o1" ir-o1-lean (at ir1-info 1) (at (get rmap1 "ir_o1_prep") 4) r-ir1))
+                                         (ir2-r (rv-verify-live-ir-wave2 "o2" ir-o2-lean (at ir2-info 1) (at (get rmap1 "ir_o2_prep") 4) r-ir2)))
+                                    (cond
+                                      ((not (eq (car ir1-r) 'ok)) ir1-r)
+                                      ((not (eq (car ir2-r) 'ok)) ir2-r)
+                                      ((not (fx= (at r-oc 1) 0))
+                                       (cons 'err (cat "Lean failed on xa_opt_cert.lean (exit " (str (at r-oc 1)) ")\n" (rv-combine-out-err r-oc))))
+                                      (t
+                                       (let* ((oc-out (rv-combine-out-err r-oc))
+                                              (live-oc-ms (+ (at (get rmap1 "oc_prep") 4) (at r-oc 4)))
+                                              (oc-axr (rv-parse-and-verify-axioms oc-out 8 "xa_opt_cert.lean"
+                                                        (rv-list-public-theorems oc-stripped))))
+                                         (if (not (eq (car oc-axr) 'ok))
+                                           oc-axr
+                                           (let* ((oc-axs (at (cdr oc-axr) 0))
+                                                  (oc-sax (at (cdr oc-axr) 1))
+                                                  (oc-names (at (cdr oc-axr) 2))
+                                                  (miss-oc (rv-first-missing-proved
+                                                             (list "AlienOptCert.opt_cert_laws_certified"
+                                                                   "AlienOptCert.opt_cert_steps_certified"
+                                                                   "AlienOptCert.opt_factor_demo_sound"
+                                                                   "AlienOptCert.opt_cancel_demo_sound"
+                                                                   "AlienOptCert.opt_strength_demo_sound"
+                                                                   "AlienOptCert.opt_dead_branch_demo_sound"
+                                                                   "AlienOptCert.opt_let_demo_sound"
+                                                                   "AlienOptCert.opt_strict_let_demo_sound")
+                                                             oc-names)))
+                                             (if (not (null miss-oc))
+                                               (cons 'err (cat "Live opt-cert gate missing " miss-oc " (got "
+                                                               (string-join (s/sort-strings (map-keys oc-names)) ", ") ")"))
+                                               (let* ((o1-cnt (at ir1-info 0))
+                                                      (o2-cnt (at ir2-info 0))
+                                                      (ir-checks (fx+ o1-cnt o2-cnt))
+                                                      (ir1-v (cdr ir1-r))
+                                                      (ir2-v (cdr ir2-r))
+                                                      (ir-axs (s/uniq-sorted (s/sort-strings (append (at ir1-v 0) (at ir2-v 0)))))
+                                                      (ir-sax (fx+ (at ir1-v 1) (at ir2-v 1)))
+                                                      (ir-thms (fx+ (at ir1-v 2) (at ir2-v 2)))
+                                                      (live-ir-ms (if (> (at ir1-v 3) (at ir2-v 3)) (at ir1-v 3) (at ir2-v 3))))
+                                                 (progn
+                                                   (print (cat "  [OK] Live IR Validation Gate (-O1 & -O2 -> Lean 4): " (str live-ir-ms)
+                                                               " ms | o1_checks=" (str o1-cnt) " o2_checks=" (str o2-cnt)
+                                                               " | theorems=" (str ir-thms) " | sorry=0 | sorryAx=0 | exit=0"))
+                                                   (print (cat "  [OK] Live Proof-Carrying Opt Gate (alien-opt -> Lean 4): " (str live-oc-ms)
+                                                               " ms | theorems=" (str (map-len oc-names)) " | sorry=0 | sorryAx=0 | exit=0"))
+                                                   (print (cat "  [OK] Live seccomp-bpf Bytecode Parity Gate: " (str lean-bpf-len) "/"
+                                                               (str rt-bpf-len) " instructions match runtime <-> Lean 4!"))
+                                                   (rv-finish-ir-cfg-and-audit root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+                                                     env-map extract-ms ext-stats extract-lean-ms proofs-lean-ms c-lean-ms
+                                                     alien-sorry-ax alien-axioms c-sorry-ax c-axioms
+                                                     formal-suites-sum total-formal-thms (length builtin-laws)
+                                                     ir-checks o1-cnt o2-cnt ir-thms ir-sax ir-axs live-ir-ms
+                                                     (map-len oc-names) oc-sax oc-axs live-oc-ms
+                                                     lean-bpf-len rt-bpf-len live-macro-ms
+                                                     extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+                                                     rmap1))))))))))))))))))))))))))))
+
+;; Validate IR CFG verifier gate, clean .oleans, write timings.json, invoke audit_verif.aln, and run optional docs update.
+(def rv-finish-ir-cfg-and-audit
+  (root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+        env-map extract-ms ext-stats extract-lean-ms proofs-lean-ms c-lean-ms
+        alien-sorry-ax alien-axioms c-sorry-ax c-axioms
+        formal-suites-sum total-formal-thms n-laws
+        ir-checks o1-cnt o2-cnt ir-thms ir-sax ir-axs live-ir-ms
+        oc-thms oc-sax oc-axs live-oc-ms
+        lean-bpf-len rt-bpf-len live-macro-ms
+        extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
+        rmap1)
+  (!io !fs !exec !try)
+  (let* ((reused-ir (not (null ir-verify-log)))
+         (ir-load (if reused-ir
+                    (let ((v (rv-validate-ir-verify-log ir-verify-log)))
+                      (if (car v)
+                        (cons 'ok (vec 0 (cdr v) (s/trim (cdr v)) 0))
+                        (cons 'err (cdr v))))
+                    (let ((r (get rmap1 "ir_cfg")))
+                      (if (not (fx= (at r 1) 0))
+                        (cons 'err (cat "Live CFG/GC-Root IR Verifier gate FAILED (exit " (str (at r 1)) "):\n" (rv-combine-out-err r)))
+                        (cons 'ok (vec (at r 1) (at r 2) (rv-combine-out-err r) (at r 4))))))))
+    (if (not (eq (car ir-load) 'ok))
+      ir-load
+      (let* ((iv (cdr ir-load))
+             (cfg-stdout (at iv 1))
+             (cfg-out (at iv 2))
+             (live-ir-cfg-ms (at iv 3))
+             (matches (rv-collect-ir-matches (s/split-lines cfg-stdout) nil)))
+        (cond
+          ((null matches)
+           (cons 'err (cat "Live CFG/GC-Root IR Verifier gate missing strict IR-VERIFY PASS summary line:\n" cfg-out)))
+          ((and reused-ir (not (fx= (length matches) 1)))
+           (cons 'err (cat "Live CFG/GC-Root IR Verifier gate: reused log has " (str (length matches))
+                           " IR-VERIFY PASS summaries (expected exactly 1)")))
+          (t
+           (let* ((m (nth (fx- (length matches) 1) matches))
+                  (cfg-summary (at m 0))
+                  (neg-pass (at m 1))
+                  (neg-tot (at m 2))
+                  (sz-cnt (at m 3))
+                  (cfg-skipped (at m 4))
+                  (eg-pass (at m 5))
+                  (eg-tot (at m 6))
+                  (cfg-skip-reason (at m 7)))
+             (cond
+               ((or (not (= neg-pass neg-tot)) (< neg-tot 35))
+                (cons 'err (cat "Live CFG/GC-Root IR Verifier gate neg_rejected check failed: "
+                                (str neg-pass) "/" (str neg-tot) " (expected full pass & >=35):\n" cfg-out)))
+               ((< sz-cnt 3200)
+                (cons 'err (cat "Live CFG/GC-Root IR Verifier gate sizes check failed: OK:"
+                                (str sz-cnt) " (expected >=3200):\n" cfg-out)))
+               ((and (not cfg-skipped) (or (not (= eg-pass eg-tot)) (< eg-tot 3200)))
+                (cons 'err (cat "Live CFG/GC-Root IR Verifier gate elf_vs_gas check failed: "
+                                (str eg-pass) "/" (str eg-tot) " (expected full match & >=3200):\n" cfg-out)))
+               (t
+                (let* ((skips0 (if cfg-skipped
+                                 (list (cat "[SKIP] Live IR Verifier encoder ELF64-vs-GAS cross-check: " cfg-skip-reason))
+                                 nil))
+                       (_ (if cfg-skipped
+                            (progn
+                              (print (cat "  [SKIP] Live IR Verifier encoder ELF64-vs-GAS cross-check: " cfg-skip-reason))
+                              (print (cat "  [OK] Live CFG/GC-Root IR Verifier Gate (no encoder cross-check): "
+                                          (str live-ir-cfg-ms) " ms | " cfg-summary)))
+                            (print (cat "  [OK] Live CFG/GC-Root IR Verifier & 134-Opcode Encoder Gate"
+                                        (if reused-ir " (reused verified log)" "") ": "
+                                        (str live-ir-cfg-ms) " ms | " cfg-summary))))
+                       (_ (print (cat "  [OK] Live Pure-defmacro & XAO Parity Gate (src/xa_comp_mod.aln + tools/xa_xao_linker.aln <-> Lean 4): "
+                                      (f64->str live-macro-ms) " ms | max_waves=16 max_exps=200000 | big_id=10^15+gt64bit vec_forgeries_rejected=2/2 "
+                                      "dag_and_cycle=PASS xao_part5_probes=5/5")))
+                       (_ (if (sh/exists-p extracted-olean) (sys-unlink extracted-olean) nil))
+                       (_ (if (sh/exists-p opt-rules-olean) (sys-unlink opt-rules-olean) nil))
+                       (_ (if (sh/exists-p compiler-proofs-olean) (sys-unlink compiler-proofs-olean) nil))
+                       (timings (-> (map)
+                                  (put "lean_version" lean-ver)
+                                  (put "alien_extract_ms" extract-ms)
+                                  (put "alien_extract_stats" ext-stats)
+                                  (put "alien_extract_lean_ms" extract-lean-ms)
+                                  (put "alien_proofs_lean_ms" proofs-lean-ms)
+                                  (put "alien_total_lean_ms" (+ extract-lean-ms proofs-lean-ms))
+                                  (put "c_model_lean_ms" c-lean-ms)
+                                  (put "alien_sorry_count" 0)
+                                  (put "alien_sorry_ax_count" alien-sorry-ax)
+                                  (put "alien_axioms" (rv-list-to-vec alien-axioms))
+                                  (put "c_sorry_count" 0)
+                                  (put "c_sorry_ax_count" c-sorry-ax)
+                                  (put "c_axioms" (rv-list-to-vec c-axioms))
+                                  (put "formal_security_suites"
+                                       (-> (map)
+                                         (put "total_theorems_verified" total-formal-thms)
+                                         (put "opt_builtin_laws_certified" n-laws)
+                                         (put "opt_builtin_laws_total" n-laws)
+                                         (put "suites" formal-suites-sum)))
+                                  (put "live_bridges"
+                                       (-> (map)
+                                         (put "live_ir_validation"
+                                              (-> (map)
+                                                (put "checks_verified" ir-checks)
+                                                (put "o1_checks" o1-cnt)
+                                                (put "o2_checks" o2-cnt)
+                                                (put "theorems_verified" ir-thms)
+                                                (put "sorry_axiom_count" ir-sax)
+                                                (put "axioms_observed" (rv-list-to-vec ir-axs))
+                                                (put "ms" live-ir-ms)))
+                                         (put "live_opt_cert"
+                                              (-> (map)
+                                                (put "theorems_verified" oc-thms)
+                                                (put "sorry_axiom_count" oc-sax)
+                                                (put "axioms_observed" (rv-list-to-vec oc-axs))
+                                                (put "ms" live-oc-ms)))
+                                         (put "live_seccomp_bpf_parity"
+                                              (-> (map)
+                                                (put "instructions_verified" lean-bpf-len)
+                                                (put "runtime_instructions" rt-bpf-len)
+                                                (put "exact_match" (j/json-bool t))))
+                                         (put "live_ir_cfg_and_encoder"
+                                              (-> (map)
+                                                (put "status" "PASS")
+                                                (put "ms" live-ir-cfg-ms)
+                                                (put "neg_rejected" (cat (str neg-pass) "/" (str neg-tot)))
+                                                (put "sizes" sz-cnt)
+                                                (put "elf_vs_gas" (if cfg-skipped
+                                                                    (cat "SKIPPED(" cfg-skip-reason ")")
+                                                                    (cat (str eg-pass) "/" (str eg-tot))))
+                                                (put "summary" cfg-summary)))
+                                         (put "live_macro_parity"
+                                              (-> (map)
+                                                (put "status" "PASS")
+                                                (put "ms" live-macro-ms)
+                                                (put "max_macro_waves" 16)
+                                                (put "max_macro_expansions" 200000)
+                                                (put "bigint_1e15_and_gt64_hygiene" (j/json-bool t))
+                                                (put "runtime_vec_forgeries_rejected" 2)
+                                                (put "two_wave_dag_and_cycle_gate" (j/json-bool t))
+                                                (put "xao_part5_static_and_live_probes" 5)))))
+                                  (put "self_test"
+                                       (-> (map)
+                                         (put "passed" (j/json-bool (s/contains st-out "SELF-TEST ALL PASSED")))
+                                         (put "summary" (rv-list-to-vec (rv-filter-nonblank (s/split-lines st-out) nil)))))))
+                       (timings-json (sh/path-join tmp-dir "timings.json"))
+                       (w-tj (rv-try-write-file timings-json (cat (j/encode-pretty timings) "\n"))))
+                  (if (not (car w-tj))
+                    (cons 'err (cat "Failed to write " timings-json ": " (cdr w-tj)))
+                    (let* ((_ (print "\n--- Step 4: Run Static Verification-Surface Auditor & Save JSON ---"))
+                           (audit-res (sh/exec-cmd
+                                        (list alien-run (sh/path-join verify-dir "audit_verif.aln")
+                                              "--root" root
+                                              "--timings-json" timings-json
+                                              "--extracted-lean" extracted-lean
+                                              "--out" (sh/path-join verify-dir "verif_results.json"))
+                                        "")))
+                      (progn
+                        (rv-write-stdout (at audit-res 1))
+                        (rv-write-stderr (at audit-res 2))
+                        (if (not (fx= (at audit-res 0) 0))
+                          (cons 'err (cat "audit_verif.aln failed (exit " (str (at audit-res 0)) ")"))
+                          (let* ((upd-raw (if (has env-map "UPDATE_BENCH_DOCS") (get env-map "UPDATE_BENCH_DOCS") "1"))
+                                 (upd-flag (if (fx= (len upd-raw) 0) "1" upd-raw))
+                                 (docs-aln (sh/path-join root "scripts/update-bench-docs.aln")))
+                            (cond
+                              ((not (equal upd-flag "1")) (cons 'ok skips0))
+                              ((sh/file-p docs-aln)
+                               (let ((dr (progn
+                                           (print "\n--- Step 5: Update Benchmark Charts & Docs ---")
+                                           (sh/exec-cmd (list alien-run docs-aln "--root" root) ""))))
+                                 (progn
+                                   (rv-write-stdout (at dr 1))
+                                   (rv-write-stderr (at dr 2))
+                                   (if (fx= (at dr 0) 0)
+                                     (progn (print "") (cons 'ok skips0))
+                                     (cons 'err (cat "update-bench-docs.aln failed (exit " (str (at dr 0)) ")"))))))
+                              (t
+                               (let ((sk "[SKIP] Update Benchmark Charts & Docs: scripts/update-bench-docs.aln not found"))
+                                 (progn
+                                   (print (cat "\n" sk))
+                                   (cons 'ok (append skips0 (list sk))))))))))))))))))))))
+
+;; ===========================================================================
+;; Top-Level CLI Driver (xa-cli-main)
+;; ===========================================================================
+
+;; Check that every required native Alien tool exists and is executable, returning nil or first missing path.
+(def rv-first-missing-tool (paths) !fs-ro
+  (cond
+    ((null paths) nil)
+    ((not (and (sh/file-p (car paths)) (sh/exec-p (car paths)))) (car paths))
+    (t (rv-first-missing-tool (cdr paths)))))
+
+;; Write a list of skip lines to path safely under xa-try (empty file when list is empty).
+(def rv-write-skips-file (path lines) (!fs !try)
+  (rv-try-write-file path
+    (if (null lines) "" (cat (string-join lines "\n") "\n"))))
+
+;; Execute the fail-closed PARTIAL branch when lean is missing (runs Alien-only checks, prints PARTIAL + FAIL, returns 1).
+(def rv-run-partial-branch (tmp-dir alien-opt alien-ir-verify ir-verify-log pre-skips) (!io !fs !exec !try)
+  (progn
+    (print "\n--- Alien-only checks (no lean needed) ---")
+    (let ((ro (sh/exec-cmd (list alien-opt "--self-test") "")))
+      (progn
+        (rv-write-stdout (at ro 1))
+        (rv-write-stderr (at ro 2))
+        (if (not (fx= (at ro 0) 0))
+          (progn
+            (sh/rm-rf tmp-dir)
+            (at ro 0))
+          (let ((ir-r (if (not (null ir-verify-log))
+                        (let ((v (rv-validate-ir-verify-log ir-verify-log)))
+                          (if (car v)
+                            (progn
+                              (rv-write-stdout (cdr v))
+                              (print "[OK] Reused verified alien-ir-verify --self-test output")
+                              (cons t (cdr v)))
+                            (progn (print-err (cdr v)) (cons nil ""))))
+                        (let ((ri (sh/exec-cmd (list alien-ir-verify "--self-test") "")))
+                          (progn
+                            (rv-write-stdout (at ri 1))
+                            (rv-write-stderr (at ri 2))
+                            (if (fx= (at ri 0) 0) (cons t (at ri 1)) (cons nil "")))))))
+            (if (not (car ir-r))
+              (progn (sh/rm-rf tmp-dir) 1)
+              (let* ((extra-skips (rv-extract-partial-ir-skips (cdr ir-r) 0 nil))
+                     (all-skips (append pre-skips extra-skips))
+                     (sf (sh/path-join tmp-dir "pre_skips.log"))
+                     (_ (rv-write-skips-file sf all-skips))
+                     (_ (print ""))
+                     (hl (rv-final-headline "PARTIAL" sf)))
+                (progn
+                  (print (cdr hl))
+                  (print-err "[FAIL] WORKLOAD 5 FORMAL VERIFIABILITY BENCHMARK: the Lean 4 proof stages and axiom audit were NOT run (needs lean); verif_results.json left untouched")
+                  (sh/rm-rf tmp-dir)
+                  1)))))))))
+
+;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((argv-all (sys-argv))
+         (self-exe (car argv-all))
+         (args (cdr argv-all))
+         (specs (list
+                  (list "summary-selftest" 'flag nil nil "Run fail-closed headline, log-validator, and flag exit-2 self-tests")
+                  (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
+                  (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
+         (parsed (cli/parse-args args specs)))
+    (cond
+      ((not (cli/ok-p parsed))
+       (progn
+         (print-err (cat "ERROR: " (cdr parsed)))
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--summary-selftest]")
+         2))
+      ((get (cdr parsed) "help")
+       (progn
+         (print (cli/format-usage "run_verify.aln" "Workload 5 Formal Verifiability & Security Proof Harness" specs))
+         0))
+      ((not (null (get (cdr parsed) "_pos")))
+       (progn
+         (print-err (cat "ERROR: unknown argument '" (car (get (cdr parsed) "_pos")) "'"))
+         (print-err "usage: run_verify.aln [--lean-selftest-log FILE] [--ir-verify-log FILE] [--summary-selftest]")
+         2))
+      (t
+       (let* ((opts (cdr parsed))
+              (lean-st-log (get opts "lean-selftest-log"))
+              (ir-ver-log (get opts "ir-verify-log")))
+         (cond
+           ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
+            (progn (print-err "ERROR: --lean-selftest-log requires a non-empty file path") 2))
+           ((and (not (null ir-ver-log)) (fx= (len ir-ver-log) 0))
+            (progn (print-err "ERROR: --ir-verify-log requires a non-empty file path") 2))
+           ((get opts "summary-selftest")
+            (rv-run-summary-selftest self-exe))
+           (t
+            (let* ((env-map (sh/getenv-many (list "HOME" "PATH" "LEAN_PATH" "VERIFY_JOBS" "VERIFY_STEP_TIMEOUT" "UPDATE_BENCH_DOCS" "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))
+                   (root (rv-detect-repo-root self-exe env-map)))
+              (if (null root)
+                (progn (print-err "ERROR: could not locate Alien repository root (missing bench/verify/verif_targets.aln)") 1)
+                (let* ((verify-dir (sh/path-join root "bench/verify"))
+                       (compiler (sh/path-join root "build/alien-compiler"))
+                       (alien-lean (sh/path-join root "build/alien-lean"))
+                       (alien-opt (sh/path-join root "build/alien-opt"))
+                       (alien-ir-verify (sh/path-join root "build/alien-ir-verify"))
+                       (alien-run (sh/path-join root "build/alien-run"))
+                       (verify-jobs (rv-detect-verify-jobs env-map))
+                       (step-timeout (rv-detect-step-timeout env-map))
+                       (lean-bin (sh/find-lean))
+                       (lean-ver (if (null lean-bin)
+                                   ""
+                                   (let* ((vr (sh/exec-cmd (list lean-bin "--version") ""))
+                                          (vlines (s/split-lines (at vr 1))))
+                                     (if (and (fx= (at vr 0) 0) (not (null vlines))) (car vlines) ""))))
+                       (full-p (not (null lean-bin)))
+                       (pre-skips (if full-p
+                                    nil
+                                    (list "[SKIP] Lean 4 proof stages (extraction kernel checks, security suites, live bridges): lean not found"))))
+                  (progn
+                    (print "=== Alien Workload 5: Formal Verifiability Benchmark ===")
+                    (print "--- dependency preflight ---")
+                    (if full-p
+                      (print (cat "  lean: " lean-bin " (" lean-ver ")"))
+                      (progn
+                        (print "  lean: MISSING")
+                        (print "[SKIP] Lean 4 proof stages (extraction kernel checks, security suites, live bridges): lean not found")))
+                    (print "--- end preflight ---")
+                    (print "")
+                    (print "--- Step 1: Check native compiler and verification tools ---")
+                    (let ((miss-tool (rv-first-missing-tool (list compiler alien-lean alien-opt alien-ir-verify alien-run))))
+                      (if (not (null miss-tool))
+                        (progn (print-err (cat "ERROR: " miss-tool " is missing. Run make all first.")) 1)
+                        (let ((tmp-dir (sh/mktemp-dir "alien_verify_run")))
+                          (if (null tmp-dir)
+                            (progn (print-err "ERROR: failed to create temporary directory") 1)
+                            (let* ((reused-st (if (null lean-st-log)
+                                                nil
+                                                (rv-validate-lean-selftest-log lean-st-log))))
+                              (if (and (not (null lean-st-log)) (not (car reused-st)))
+                                (progn
+                                  (print-err (cdr reused-st))
+                                  (sh/rm-rf tmp-dir)
+                                  1)
+                                (let* ((vt-elf (sh/path-join tmp-dir "verif_targets.elf"))
+                                       (vt-spec (vec "vtc"
+                                                     (list compiler "--call" "xa-compile-to-elf-packed"
+                                                           "--aln-file-arg" (sh/path-join verify-dir "verif_targets.aln")
+                                                           "--out-elf" vt-elf)
+                                                     nil nil step-timeout))
+                                       (st-argv (if full-p
+                                                  (list alien-lean "--self-test" "--lean" lean-bin "--jobs" (str verify-jobs))
+                                                  (list alien-lean "--self-test" "--jobs" (str verify-jobs))))
+                                       (s23-specs (if (null lean-st-log)
+                                                    (list vt-spec (vec "selftest" st-argv nil nil step-timeout))
+                                                    (list vt-spec)))
+                                       (s23-res (rv-index-par-results (sh/run-parallel 2 s23-specs) (map)))
+                                       (vtc-r (get s23-res "vtc"))
+                                       (st-r (if (null lean-st-log) (get s23-res "selftest") nil)))
+                                  (progn
+                                    (print "")
+                                    (print "--- Step 2: Run build/alien-lean --self-test ---")
+                                    (if (not (null lean-st-log))
+                                      (print "[OK] Reused verified alien-lean --self-test output")
+                                      (progn
+                                        (rv-write-stdout (at st-r 2))
+                                        (rv-write-stderr (at st-r 3))))
+                                    (if (and (null lean-st-log) (not (fx= (at st-r 1) 0)))
+                                      (progn (sh/rm-rf tmp-dir) (at st-r 1))
+                                      (let ((st-out (if (null lean-st-log) (at st-r 2) (cdr reused-st))))
+                                        (progn
+                                          (print "")
+                                          (print "--- Step 3: Verify verif_targets.aln compiles cleanly & Extract Lean 4 ---")
+                                          (if (not (fx= (at vtc-r 1) 0))
+                                            (progn
+                                              (rv-write-stderr (cat (at vtc-r 2) (at vtc-r 3)))
+                                              (sh/rm-rf tmp-dir)
+                                              (at vtc-r 1))
+                                            (progn
+                                              (print "[OK] bench/verify/verif_targets.aln passed native pure-by-default compilation")
+                                              (let ((ir-pre-ok (if (null ir-ver-log)
+                                                                 (cons t "")
+                                                                 (rv-validate-ir-verify-log ir-ver-log))))
+                                                (cond
+                                                  ((not (car ir-pre-ok))
+                                                   (progn
+                                                     (print-err (cdr ir-pre-ok))
+                                                     (sh/rm-rf tmp-dir)
+                                                     1))
+                                                  ((not full-p)
+                                                   (rv-run-partial-branch tmp-dir alien-opt alien-ir-verify ir-ver-log pre-skips))
+                                                  (t
+                                                   (let ((pipe-r (rv-run-full-pipeline root verify-dir tmp-dir
+                                                                   (vec compiler alien-lean alien-opt alien-ir-verify alien-run)
+                                                                   lean-bin lean-ver verify-jobs step-timeout st-out ir-ver-log env-map)))
+                                                     (if (not (eq (car pipe-r) 'ok))
+                                                       (progn
+                                                         (print-err (cdr pipe-r))
+                                                         (sh/rm-rf tmp-dir)
+                                                         1)
+                                                       (let* ((skips-path (sh/path-join tmp-dir "skips.log"))
+                                                              (all-skips (append pre-skips (cdr pipe-r)))
+                                                              (_ (rv-write-skips-file skips-path all-skips))
+                                                              (hl (rv-final-headline "COMPLETE" skips-path)))
+                                                         (progn
+                                                           (print (cdr hl))
+                                                           (sh/rm-rf tmp-dir)
+                                                           (car hl))))))))))))))))))))))))))))))))

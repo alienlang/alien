@@ -1,5 +1,5 @@
 ;;; tests/alien_s_selftest.aln -- Alien-S self-test, oracles and mutation guards.
-;;; NOT part of the shipped compiler: tools/run_tests.sh appends this file to src/xa_compiler_all.aln, compiles that to a
+;;; NOT part of the shipped compiler: tests/run_alien_s_selftest.aln (and build/alien-runner) appends this file to src/xa_compiler_all.aln, compiles that to a
 ;;; scratch binary and runs `--call xa-sys-selftest` (must print "ok"). It holds the original hand-written assembly that
 ;;; the ported routines are compared against, the 1:1 SHA-256 baseline and every regression for the dialect.
 ;;; Run from the repository root (it scans src/xa_rt_*.aln).

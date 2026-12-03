@@ -1,0 +1,832 @@
+#!/usr/bin/env alien-run
+;;; tests/run_air_m4a_selftest.aln -- End-to-end AIR Milestone 4a gate:
+;;;   1. Unit self-tests: xa-air-m4a-selftest, xa-be-x64-selftest, xa-air-rt-selftest, alien-air-eval --self-test.
+;;;   2. Live standalone M4a portable-runtime x86-64 ELF64 execution & --backend elf parity,
+;;;      runtime trap parity, hex-entrypoint parity, and multiple-value indirect tail-call dispatch checks.
+;;;   3. Standalone origin/arm64 source corpus on x86-64 via M4a portable runtime (when git branch exists).
+;;; Usage: tests/run_air_m4a_selftest.aln [work-dir]
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.testkit :as tk)
+
+;; ---------------------------------------------------------------------------
+;; Result, environment, and preflight helpers
+;; ---------------------------------------------------------------------------
+
+;; Wrap a running check count as a success pair.
+(def- ok-res (cnt)
+  (cons t cnt))
+
+;; Wrap a diagnostic string as a failure pair.
+(def- fail-res (msg)
+  (cons nil msg))
+
+;; Look up an environment variable in a map, falling back when unset or empty (matching ${VAR:-default}).
+(def- env-map-default (emap name fallback)
+  (let ((v (get emap name)))
+    (if (or (null v) (fx= (len v) 0)) fallback v)))
+
+;; Verify assembled compiler freshness and executable compiler/CLI/evaluator binaries before running checks.
+(def- run-preflight (comp alien air-eval) (!fs-ro !try)
+  (let ((chk (tk/check-assembled ".")))
+    (cond
+      ((null (car chk))
+       (fail-res "FAIL: src/xa_compiler_all.aln is stale (run make assemble)"))
+      ((not (sh/exec-p comp))
+       (fail-res (cat "FAIL: missing " comp " (run make compiler)")))
+      ((not (sh/exec-p alien))
+       (fail-res (cat "FAIL: missing " alien " (run make tools)")))
+      ((not (sh/exec-p air-eval))
+       (fail-res (cat "FAIL: missing " air-eval " (run make tools)")))
+      (t (ok-res 0)))))
+
+;; Prepare either the caller-supplied work directory (normalized absolute) or a fresh private temp directory.
+(def- resolve-work-dir (args) (!fs !exec)
+  (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0))
+    (let ((raw-w (car args)))
+      (if (not (sh/mkdir-p raw-w))
+        (vec nil "" nil (cat "FAIL: cannot create work-dir: " raw-w))
+        (let* ((rp (sh/realpath raw-w))
+               (abs-w (if (null rp) (sh/abs-path raw-w) rp)))
+          (if (null abs-w)
+            (vec nil "" nil (cat "FAIL: cannot resolve work-dir: " raw-w))
+            (vec t abs-w nil "")))))
+    (let ((tmp (sh/mktemp-dir "air-m4a-selftest")))
+      (if (null tmp)
+        (vec nil "" nil "FAIL: mktemp-dir failed")
+        (vec t tmp t "")))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Unit self-tests & AIR interpreter self-test
+;; ---------------------------------------------------------------------------
+
+;; Invoke one compiler-embedded unit selftest and require exit 0 with output "t" or "(t ...)".
+(def- run-one-unit-selftest (comp fn pass-cnt) !exec
+  (let* ((res (sh/exec-cmd (list comp "--call" fn) ""))
+         (rc (at res 0))
+         (combined (s/rstrip-nl (cat (at res 1) (at res 2)))))
+    (if (and (fx= rc 0)
+             (or (equal combined "t") (s/starts-with combined "(t ")))
+      (ok-res (fx+ pass-cnt 1))
+      (fail-res (cat "FAIL: " fn " (rc=" (str rc) "): " combined)))))
+
+;; Run a list of compiler unit selftests sequentially, short-circuiting on the first failure.
+(def- run-unit-selftests (comp fns pass-cnt) !exec
+  (if (null fns)
+    (ok-res pass-cnt)
+    (let ((r (run-one-unit-selftest comp (car fns) pass-cnt)))
+      (if (car r)
+        (run-unit-selftests comp (cdr fns) (cdr r))
+        r))))
+
+;; Run alien-air-eval --self-test and verify exit 0 plus the expected 70/70 pass summary.
+(def- run-air-eval-selftest (air-eval pass-cnt) !exec
+  (let* ((res (sh/exec-cmd (list air-eval "--self-test") ""))
+         (rc (at res 0))
+         (combined (cat (at res 1) (at res 2))))
+    (cond
+      ((not (fx= rc 0))
+       (fail-res (cat "FAIL: " air-eval " --self-test: " (s/rstrip-nl combined))))
+      ((not (s/contains combined "70/70 passed"))
+       (fail-res (cat "FAIL: " air-eval " --self-test unexpected output: " (s/rstrip-nl combined))))
+      (t (ok-res (fx+ pass-cnt 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2 helpers: M4a parity & trap verification
+;; ---------------------------------------------------------------------------
+
+;; Write text to path under single-depth xa-try, returning (t . nil) or (nil . diagnostic).
+(def- safe-write-file (path content) (!fs !try)
+  (let ((tr (xa-try (lambda () (write-file path content)))))
+    (if (eq (at tr 0) 'ok)
+      (cons t nil)
+      (fail-res (cat "FAIL: cannot write " path ": " (str (at tr 1)))))))
+
+;; Read text from path under single-depth xa-try, returning (t . text) or (nil . diagnostic).
+(def- safe-read-file (path) (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (read-file path)))))
+    (if (eq (at tr 0) 'ok)
+      (cons t (at tr 1))
+      (fail-res (cat "FAIL: cannot read " path ": " (str (at tr 1)))))))
+
+;; Compile one fixture with --backend elf and M4a packed, run both (with optional GC flags), and verify exact parity.
+(def- diff-m4a (comp alien w name src gc-args short-s-p pass-cnt) (!fs !exec !try)
+  (let* ((aln-path (sh/path-join w (cat name ".aln")))
+         (elf-bin (sh/path-join w (cat name ".elf")))
+         (m4a-bin (sh/path-join w (cat name ".m4a")))
+         (wr (safe-write-file aln-path (cat src "\n"))))
+    (if (not (car wr))
+      wr
+      (let ((c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" "elf" "--file" aln-path "--out-elf" elf-bin) "")))
+        (if (not (fx= (at c1 0) 0))
+          (fail-res (cat "FAIL: " name " elf compile failed (rc=" (str (at c1 0)) "): " (at c1 2)))
+          (let ((c2 (sh/exec-cmd (list comp "--call" "xa-compile-air-m4a-elf-packed"
+                                       "--aln-file-arg" aln-path "--out-elf" m4a-bin) "")))
+            (if (not (fx= (at c2 0) 0))
+              (fail-res (cat "FAIL: " name " m4a compile failed (rc=" (str (at c2 0)) "): " (at c2 2)))
+              (let* ((run-args (if (null gc-args) nil (append gc-args (list "--"))))
+                     (elf-res (sh/exec-cmd (cons elf-bin run-args) ""))
+                     (m4a-res (sh/exec-cmd (cons m4a-bin run-args) ""))
+                     (elf-rc (at elf-res 0))
+                     (m4a-rc (at m4a-res 0))
+                     (elf-out (at elf-res 1))
+                     (m4a-out (at m4a-res 1)))
+                (cond
+                  ((not (fx= elf-rc m4a-rc))
+                   (fail-res (cat "FAIL: " name " exit code mismatch (elf=" (str elf-rc) " m4a=" (str m4a-rc) ")\n"
+                                  "  elf err: " (at elf-res 2) "\n"
+                                  "  m4a err: " (at m4a-res 2))))
+                  ((not (equal elf-out m4a-out))
+                   (fail-res (cat "FAIL: " name " stdout mismatch:\n"
+                                  "  elf: " elf-out "\n"
+                                  "  m4a: " m4a-out)))
+                  (short-s-p
+                   (let* ((sh-res (sh/exec-cmd (list m4a-bin "-s" "65536") ""))
+                          (sh-rc (at sh-res 0))
+                          (sh-out (at sh-res 1)))
+                     (if (and (fx= sh-rc 0) (equal elf-out sh-out))
+                       (ok-res (fx+ pass-cnt 2))
+                       (fail-res (cat "FAIL: " name " -s 65536 mismatch (rc=" (str sh-rc) ")")))))
+                  (t (ok-res (fx+ pass-cnt 1))))))))))))
+
+;; Compile one trap fixture with oracle backend and M4a packed, requiring exit 1 and exact M4a/substring oracle stderr.
+(def- diff-m4a-err (comp alien w name expected-err src oracle pass-cnt) (!fs !exec !try)
+  (let* ((aln-path (sh/path-join w (cat name ".aln")))
+         (elf-bin (sh/path-join w (cat name ".elf")))
+         (m4a-bin (sh/path-join w (cat name ".m4a")))
+         (wr (safe-write-file aln-path (cat src "\n"))))
+    (if (not (car wr))
+      wr
+      (let ((c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" oracle "--file" aln-path "--out-elf" elf-bin) "")))
+        (if (not (fx= (at c1 0) 0))
+          (fail-res (cat "FAIL: " name " " oracle " compile failed (rc=" (str (at c1 0)) "): " (at c1 2)))
+          (let ((c2 (sh/exec-cmd (list comp "--call" "xa-compile-air-m4a-elf-packed"
+                                       "--aln-file-arg" aln-path "--out-elf" m4a-bin) "")))
+            (if (not (fx= (at c2 0) 0))
+              (fail-res (cat "FAIL: " name " m4a compile failed (rc=" (str (at c2 0)) "): " (at c2 2)))
+              (let* ((elf-res (sh/exec-cmd (list elf-bin) ""))
+                     (m4a-res (sh/exec-cmd (list m4a-bin) ""))
+                     (elf-rc (at elf-res 0))
+                     (m4a-rc (at m4a-res 0))
+                     (elf-err (at elf-res 2))
+                     (m4a-err (at m4a-res 2)))
+                (cond
+                  ((or (not (fx= elf-rc 1)) (not (fx= m4a-rc 1)))
+                   (fail-res (cat "FAIL: " name " expected exit 1 on both (elf=" (str elf-rc) " m4a=" (str m4a-rc) ")\n"
+                                  "  elf err: " elf-err "\n"
+                                  "  m4a err: " m4a-err)))
+                  ((not (equal m4a-err (cat expected-err "\n")))
+                   (fail-res (cat "FAIL: " name " m4a stderr mismatch:\n"
+                                  "  expected: " expected-err "\n"
+                                  "  got:      " m4a-err)))
+                  ((not (s/contains elf-err expected-err))
+                   (fail-res (cat "FAIL: " name " elf stderr did not contain '" expected-err "':\n" elf-err)))
+                  (t (ok-res (fx+ pass-cnt 1))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2a-2g2: Standalone M4a parity fixtures
+;; ---------------------------------------------------------------------------
+
+;; Source fixture 2a: fixnum arithmetic, floored div/mod, bitwise ops, shifts, and comparisons.
+(def- src-m4a-fixnums ()
+  (string-join
+    (list
+      "(def as-box (x) x)"
+      "(print (+) (+ 10 20 30) (- 5) (- 100 30 15) (*) (* 2 3 7))"
+      "(print (fx+ 1 2) (fx- 10 3) (fx* -6 7))"
+      "(print (fx/ 7 3) (fx/ -7 3) (fx/ 7 -3) (fx/ -7 -3))"
+      "(print (fxmod 7 3) (fxmod -7 3) (fxmod 7 -3) (fxmod -7 -3))"
+      "(print (/ (as-box -7) (as-box 3)) (mod (as-box -7) (as-box 3)))"
+      "(print (fxand 255 15) (fxor 8 4) (fxxor 15 9) (fxshl 3 5) (fxshr -64 3))"
+      "(print (< 1 2) (<= 2 2) (> 3 2) (>= 3 3) (= 5 5) (fx< -5 5) (fx>= -5 -5))"
+      "(print (fx< (as-box -10) (as-box 10)) (= (as-box 42) (as-box 42)))")
+    "\n"))
+
+;; Source fixture 2b: pairs, lists, dotted tails, and quoted literals surviving 250+ GC flips.
+(def- src-m4a-lists-quotes ()
+  (string-join
+    (list
+      "(def- keep-quote ((n i64) held)"
+      "  (if (fx< n 1) held (let ((d (cons 1 2))) (keep-quote (fx- n 1) held))))"
+      "(def- make-seq ((n i64) acc)"
+      "  (if (<= n 0) acc (make-seq (- n 1) (cons n acc))))"
+      "(print (car nil) (cdr nil) (car (cons 11 22)) (cdr (cons 11 22)))"
+      "(print (cadr (list 1 2 3)) (cddr (list 1 2 3 4)))"
+      "(print (length (list 1 2 3)) (length (cons 10 (cons 20 30))) (length nil))"
+      "(print (nth -1 (list 10 20)) (nth 0 (list 10 20)) (nth 1 (list 10 20)) (nth 5 (list 10 20)))"
+      "(print (reverse (list 1 2 3 4)) (append) (append (list 1 2) (list 3 4) (list 5)))"
+      "(print (keep-quote 250 (quote (\"quoted\" (tag . -5) #(1 2 3) |MiX|))))"
+      "(print (equal (make-seq 40 nil) (reverse (reverse (make-seq 40 nil)))))")
+    "\n"))
+
+;; Source fixture 2c: UTF-8 and NUL-byte strings, byte indexing, slicing, downcase, equality, and str/int.
+(def- src-m4a-strings ()
+  (string-join
+    (list
+      "(print \"hello\" \"\" \"λ!\" \"A\\000B\")"
+      "(print (len \"\") (len \"λ!\") (string-length \"A\\000B\"))"
+      "(print (char-code \"A\") (char-code \"\") (byte \"λa\" 0) (byte \"λa\" -1) (char-code-at \"λa\" -3))"
+      "(print (cat) (cat \"ab\" \"\" \"cd\") (string-append \"λ\" \"-\" \"ω\"))"
+      "(print (substring \"abcdef\" 1 4) (substring \"abcdef\" -3 -1) (substring \"abcdef\" 4 2))"
+      "(print (string-downcase \"HeLLo-123!\"))"
+      "(print (string-ref \"λa\" 0) (string-ref \"λa\" -1))"
+      "(print (equal \"abc\" (cat \"a\" \"bc\")) (equal \"abc\" \"abd\") (equal \"\" \"\"))"
+      "(print (str 0) (str -42) (str (list 1 \"a\\\"b\\\\c\" (quote Foo) t nil)))"
+      "(print (int 123) (int \"  -987abc\"))")
+    "\n"))
+
+;; Source fixture 2d: case-folded symbol interning, |nil|, symbol-to-string, and survival across GC.
+(def- src-m4a-symbols ()
+  (string-join
+    (list
+      "(def- churn-syms ((n i64) kept)"
+      "  (if (<= n 0)"
+      "    kept"
+      "    (let ((tmp (sym (cat \"temp_\" (str n)))))"
+      "      (churn-syms (- n 1) kept))))"
+      "(def as-box (x) x)"
+      "(let* ((s1 (quote ALpha))"
+      "       (s2 (sym \"alpha\"))"
+      "       (s3 (string-to-symbol \"ALPHA\"))"
+      "       (st1 (sym \"T\"))"
+      "       (st2 (sym \"t\"))"
+      "       (kept (churn-syms 300 (list s1 (quote |nil|) st1))))"
+      "  (print (eq s1 s2) (eq s2 s3) (symbolp s1) (symbolp t) (symbolp |nil|) (null |nil|))"
+      "  (print (eq st1 t) (eq st2 t) (symbol-to-string (as-box t)) (symbol-to-string (as-box |nil|)) (symbol-to-string s1))"
+      "  (print (equal kept (list (quote alpha) (as-box nil) t))))")
+    "\n"))
+
+;; Source fixture 2e: vectors, immutable alias-safe vec-set, negative indices, and polymorphic len/at/put.
+(def- src-m4a-vectors ()
+  (string-join
+    (list
+      "(def- keep-vec ((n i64) v)"
+      "  (if (<= n 0) v (let ((junk (vec 0 1 2 3 4))) (keep-vec (- n 1) v))))"
+      "(let* ((v0 (vec))"
+      "       (v1 (vec 10 20 30))"
+      "       (v2 (vec-set v1 -1 (keep-vec 150 \"ok\")))"
+      "       (v3 (put v2 0 99))"
+      "       (v4 (vec-set (vec 7) 0 (vec 8))))"
+      "  (print v0 v1 v2 v3 v4)"
+      "  (print (vec-len v0) (vec-len v1) (len v1) (len \"λ\") (len (list 1 2)) (len nil))"
+      "  (print (vec-ref v1 0) (vec-ref v1 -1) (at v3 0) (at v3 -1) (at \"λa\" -1) (at (list 5 6) 1))"
+      "  (print (vecp v1) (vecp (cons 1 2)) (equal v1 (vec 10 20 30))))")
+    "\n"))
+
+;; Source fixture 2f: 32-arg and 11-arg rooted wide calls, 120K self-TCO, case, cond, and short-circuit ops.
+(def- src-m4a-wide-tco-ctrl ()
+  (string-join
+    (list
+      "(def- tco-loop ((n i64) acc)"
+      "  (if (<= n 0) acc (tco-loop (- n 1) (+ acc 1))))"
+      "(def- churn ((v i64)) (car (cons (car (cons v nil)) nil)))"
+      "(def- wide11 (p0 a b c d e f g p8 p9 v p11)"
+      "  (let ((x (churn v)))"
+      "    (if (and (= (cdr p0) x) (= (cdr p8) x) (= (cdr p9) x) (= (cdr p11) x))"
+      "      (car p9)"
+      "      \"bad\")))"
+      "(def wide32 (a01 a02 a03 a04 a05 a06 a07 a08 a09 a10 a11 a12 a13 a14 a15 a16"
+      "             a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32)"
+      "  (+ a01 a07 a08 a16 a24 a32))"
+      "(def- test-case (v)"
+      "  (case v"
+      "    ((alpha beta) \"sym\")"
+      "    ((0 -1) \"int\")"
+      "    ((\"λ\" \"x\") \"str\")"
+      "    ((nil) \"nil\")"
+      "    (else \"other\")))"
+      "(print (tco-loop 120000 0))"
+      "(let ((live (cons \"wide-ok\" 77)))"
+      "  (print (wide11 live 1 2 3 4 5 6 7 live live (churn 77) live)))"
+      "(print (wide32 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16"
+      "               17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32))"
+      "(print (test-case (quote ALPHA)) (test-case -1) (test-case \"λ\") (test-case nil) (test-case 99))"
+      "(print (let ((t nil)) (cond (t \"bad\") (else \"local-t\"))))"
+      "(print (and 1 2 3) (and 1 nil 3) (or nil nil 42) (or))")
+    "\n"))
+
+;; Source fixture 2g: 64KB Cheney GC stress test exercising heap growth and symbol-table sweeping.
+(def- src-m4a-gc-stress ()
+  (string-join
+    (list
+      "(def- build-tree ((d i64))"
+      "  (if (<= d 0)"
+      "    (cons \"leaf\" (vec 1 2 3))"
+      "    (cons (build-tree (- d 1)) (build-tree (- d 1)))))"
+      "(def- tree-sum (tr)"
+      "  (if (stringp (car tr))"
+      "    (+ (vec-ref (cdr tr) 0) (vec-ref (cdr tr) 1) (vec-ref (cdr tr) 2))"
+      "    (+ (tree-sum (car tr)) (tree-sum (cdr tr)))))"
+      "(def- alloc-churn ((n i64) kept-list)"
+      "  (if (<= n 0)"
+      "    kept-list"
+      "    (let* ((s (cat \"item_\" (str n)))"
+      "           (sy (sym s))"
+      "           (v (vec n s sy (list n (+ n 1))))"
+      "           (d (cons v (cons (str n) nil))))"
+      "      (if (= (mod n 50) 0)"
+      "        (alloc-churn (- n 1) (cons (list n s sy v) kept-list))"
+      "        (alloc-churn (- n 1) kept-list)))))"
+      "(let* ((big-tree (build-tree 10))"
+      "       (kept (alloc-churn 1500 (list (quote sentinel))))"
+      "       (s1 (sym \"ITEM_50\"))"
+      "       (s2 (sym \"ITEM_1500\")))"
+      "  (print (tree-sum big-tree) (len kept) (eq s1 (nth 2 (car (reverse (cdr (reverse kept)))))) (symbol-to-string s2)))")
+    "\n"))
+
+;; Source fixture 2g2: regression for live root registers across rt_gc_grow_for on a 64KB initial heap.
+(def- src-m4a-grow-gc-roots ()
+  (string-join
+    (list
+      "(def- grow-tree ((d i64))"
+      "  (if (<= d 0)"
+      "    (cons \"leaf\" (vec 1 2 3 4))"
+      "    (cons (grow-tree (- d 1)) (grow-tree (- d 1)))))"
+      "(def- grow-sum (tr)"
+      "  (if (stringp (car tr))"
+      "    (+ (vec-ref (cdr tr) 0) (vec-ref (cdr tr) 1) (vec-ref (cdr tr) 2) (vec-ref (cdr tr) 3))"
+      "    (+ (grow-sum (car tr)) (grow-sum (cdr tr)))))"
+      "(def- hold-roots-across-grow (a b c)"
+      "  (let* ((big1 (grow-tree 11))"
+      "         (v-live (vec a b c big1))"
+      "         (s-live (str (list a b c)))"
+      "         (p-live (cons a (cons b c)))"
+      "         (big2 (grow-tree 11)))"
+      "    (list (grow-sum big1) (grow-sum big2)"
+      "          (equal a (cons \"root-a\" (cons 111 222)))"
+      "          (equal b \"root-b-98765\")"
+      "          (equal c (vec 10 20 (cons 30 40) \"end\"))"
+      "          (equal (vec-ref v-live 0) a)"
+      "          (equal (vec-ref v-live 1) b)"
+      "          (equal (vec-ref v-live 2) c)"
+      "          (equal (car p-live) a)"
+      "          (equal (car (cdr p-live)) b)"
+      "          (equal (cdr (cdr p-live)) c)"
+      "          s-live)))"
+      "(let* ((live-a (cons (cat \"root\" \"-a\") (cons 111 222)))"
+      "       (live-b (cat \"root-b-\" (str 98765)))"
+      "       (live-c (vec 10 20 (cons 30 40) \"end\")))"
+      "  (print (hold-roots-across-grow live-a live-b live-c)))")
+    "\n"))
+
+;; Data table of Section 2a-2g2 parity cases: #(name src gc-args check-short-s).
+(def- m4a-parity-cases ()
+  (let ((gc64 (list "--gc-size" "65536")))
+    (list
+      (vec "m4a_fixnums" (src-m4a-fixnums) nil nil)
+      (vec "m4a_lists_quotes" (src-m4a-lists-quotes) gc64 nil)
+      (vec "m4a_strings" (src-m4a-strings) nil nil)
+      (vec "m4a_symbols" (src-m4a-symbols) gc64 nil)
+      (vec "m4a_vectors" (src-m4a-vectors) gc64 nil)
+      (vec "m4a_wide_tco_ctrl" (src-m4a-wide-tco-ctrl) gc64 nil)
+      (vec "m4a_gc_stress" (src-m4a-gc-stress) gc64 t)
+      (vec "m4a_grow_gc_roots" (src-m4a-grow-gc-roots) gc64 t))))
+
+;; Run all parity cases in order, stopping immediately on the first mismatch.
+(def- run-m4a-parity-cases (comp alien w cases pass-cnt) (!fs !exec !try)
+  (if (null cases)
+    (ok-res pass-cnt)
+    (let* ((c (car cases))
+           (r (diff-m4a comp alien w (at c 0) (at c 1) (at c 2) (at c 3) pass-cnt)))
+      (if (car r)
+        (run-m4a-parity-cases comp alien w (cdr cases) (cdr r))
+        r))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2h: Runtime traps & exact error message parity
+;; ---------------------------------------------------------------------------
+
+;; Data table of Section 2h runtime trap cases: #(name expected-err src oracle-backend).
+(def- m4a-err-cases ()
+  (list
+    (vec "err_int" "LispError: Expected integer" "(def id (x) x) (print (+ 1 (id \"x\")))" "elf")
+    (vec "err_div0" "LispError: Division by zero" "(def id (x) x) (print (fx/ 7 (id 0)))" "elf")
+    (vec "err_pair" "LispError: Expected pair" "(def id (x) x) (print (car (id 123)))" "air")
+    (vec "err_oob_str" "LispError: Index out of bounds" "(def id (x) x) (print (byte \"ab\" (id 5)))" "elf")
+    (vec "err_oob_vec" "LispError: Index out of bounds" "(def id (x) x) (print (vec-ref (vec 1 2) (id -3)))" "elf")
+    (vec "err_len_type" "LispError: len expects str, vec, map, slice, or list, got integer" "(def id (x) x) (print (len (id 42)))" "elf")
+    (vec "err_user" "LispError: boom 42" "(print (error \"boom\" 42))" "elf")))
+
+;; Run all runtime trap cases sequentially, short-circuiting on the first failure.
+(def- run-m4a-err-cases (comp alien w cases pass-cnt) (!fs !exec !try)
+  (if (null cases)
+    (ok-res pass-cnt)
+    (let* ((c (car cases))
+           (r (diff-m4a-err comp alien w (at c 0) (at c 1) (at c 2) (at c 3) pass-cnt)))
+      (if (car r)
+        (run-m4a-err-cases comp alien w (cdr cases) (cdr r))
+        r))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2i: Hex-string ELF entrypoint parity
+;; ---------------------------------------------------------------------------
+
+;; Verify xa-compile-air-m4a-elf (--out-elf-hex) produces bytes identical to packed ELF and runs cleanly.
+(def- run-hex-parity-check (comp w pass-cnt) (!fs-ro !fs !exec !try)
+  (let* ((aln-path (sh/path-join w "hex_test.aln"))
+         (packed (sh/path-join w "hex_packed.elf"))
+         (unpacked (sh/path-join w "hex_unpacked.elf"))
+         (wr (safe-write-file aln-path "(print \"hex-ok\" (+ 20 22))\n")))
+    (if (not (car wr))
+      wr
+      (let ((c1 (sh/exec-cmd (list comp "--call" "xa-compile-air-m4a-elf-packed"
+                                   "--aln-file-arg" aln-path "--out-elf" packed) "")))
+        (if (not (fx= (at c1 0) 0))
+          (fail-res (cat "FAIL: hex_packed compile failed (rc=" (str (at c1 0)) "): " (at c1 2)))
+          (let ((c2 (sh/exec-cmd (list comp "--call" "xa-compile-air-m4a-elf"
+                                       "--aln-file-arg" aln-path "--out-elf-hex" unpacked) "")))
+            (cond
+              ((not (fx= (at c2 0) 0))
+               (fail-res (cat "FAIL: hex_unpacked compile failed (rc=" (str (at c2 0)) "): " (at c2 2))))
+              ((not (sh/files-equal-p packed unpacked))
+               (fail-res "FAIL: xa-compile-air-m4a-elf != xa-compile-air-m4a-elf-packed"))
+              (t
+               (let* ((run-res (sh/exec-cmd (list unpacked) ""))
+                      (rc (at run-res 0))
+                      (out (s/rstrip-nl (at run-res 1))))
+                 (if (and (fx= rc 0) (equal out "hex-ok 42"))
+                   (ok-res (fx+ pass-cnt 1))
+                   (fail-res (cat "FAIL: hex_unpacked.elf stdout '" out "' != 'hex-ok 42' (rc=" (str rc) ")"))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2j: Indirect tail-call multiple-value forwarding & header map checks
+;; ---------------------------------------------------------------------------
+
+;; Source fixture 2j exercising multiple-value forwarding through funcall, apply, lexical, and lifted wrappers.
+(def- src-dispatch-mv ()
+  (string-join
+    (list
+      "(def eight (x) (values x 2 3 4 5 6 7 8))"
+      "(def one (x) x)"
+      "(def empty (x) (values))"
+      "(def via-funcall (f x) (!dyn) (funcall f x))"
+      "(def via-lexical (f x) (!dyn) (f x))"
+      "(def via-apply (f x) (!dyn) (apply f (list x)))"
+      "(def nested (f x) (!dyn) (via-apply f x))"
+      "(def mixed (f x forward) (!dyn) (if forward (via-funcall f x) x))"
+      "(def lifted (f x) (!dyn) (funcall (lambda (y) (f y)) x))"
+      "(def dispatch-demo () (!dyn)"
+      "  (list (bind (a b c d e f g h) (via-funcall eight 1) (list a b c d e f g h))"
+      "        (bind (a b c d e f g h) (nested eight 9) (list a b c d e f g h))"
+      "        (bind (a b) (via-lexical one 10) (list a b))"
+      "        (bind (a b) (via-apply empty 11) (list a b))"
+      "        (bind (a b) (mixed eight 12 nil) (list a b))"
+      "        (bind (a b) (mixed eight 13 t) (list a b))"
+      "        (bind (a b) (lifted eight 14) (list a b))"
+      "        (via-funcall eight 15)))")
+    "\n"))
+
+;; Generate padding function definitions padding0..padding(n-1) to exercise the reduced function-header map.
+(def- build-padding-defs (i n acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let ((is (str i)))
+      (build-padding-defs (fx+ i 1) n (cons (cat "(def padding" is " () " is ")") acc)))))
+
+;; Compile and run dispatch_mv.aln across each listed backend with --call dispatch-demo --gc-size 65536.
+(def- run-dispatch-backends (comp alien w mv-path expected backends pass-cnt) (!fs !exec)
+  (if (null backends)
+    (ok-res pass-cnt)
+    (let* ((be (car backends))
+           (out-bin (sh/path-join w (cat "dispatch_mv." be)))
+           (c (sh/exec-cmd (list alien "--compiler" comp "--backend" be "--file" mv-path "--out-elf" out-bin) "")))
+      (if (not (fx= (at c 0) 0))
+        (fail-res (cat "FAIL: " be " dispatch_mv compile failed (rc=" (str (at c 0)) "): " (at c 2)))
+        (let* ((r (sh/exec-cmd (list out-bin "--call" "dispatch-demo" "--gc-size" "65536") ""))
+               (out (s/rstrip-nl (at r 1))))
+          (if (and (fx= (at r 0) 0) (equal out expected))
+            (run-dispatch-backends comp alien w mv-path expected (cdr backends) (fx+ pass-cnt 1))
+            (fail-res (cat "FAIL: " be " multiple-value wrapper produced '" out "' (rc=" (str (at r 0)) ")"))))))))
+
+;; Run all Section 2j indirect tail-call multiple-value checks across air, air-m4b, AIR interpreter, and padded module.
+(def- run-dispatch-mv-checks (comp alien air-eval w pass-cnt) (!fs !exec !try)
+  (let* ((mv-src (src-dispatch-mv))
+         (mv-path (sh/path-join w "dispatch_mv.aln"))
+         (air-txt (sh/path-join w "dispatch_mv.air.txt"))
+         (large-path (sh/path-join w "dispatch_large.aln"))
+         (large-bin (sh/path-join w "dispatch_large"))
+         (expected "((1 2 3 4 5 6 7 8) (9 2 3 4 5 6 7 8) (10 nil) (nil nil) (12 nil) (13 2) (14 2) 15)")
+         (w1 (safe-write-file mv-path (cat mv-src "\n"))))
+    (if (not (car w1))
+      w1
+      (let ((r-be (run-dispatch-backends comp alien w mv-path expected (list "air" "air-m4b") pass-cnt)))
+        (if (not (car r-be))
+          r-be
+          (let ((c-air (sh/exec-cmd (list alien "--compiler" comp "--emit-air" "--file" mv-path "--out" air-txt) "")))
+            (if (not (fx= (at c-air 0) 0))
+              (fail-res (cat "FAIL: dispatch_mv --emit-air failed (rc=" (str (at c-air 0)) "): " (at c-air 2)))
+              (let* ((ev1 (sh/exec-cmd (list air-eval "--file" air-txt "--call" "dispatch-demo") ""))
+                     (ev1-out (s/rstrip-nl (at ev1 1))))
+                (if (not (and (fx= (at ev1 0) 0) (equal ev1-out expected)))
+                  (fail-res (cat "FAIL: AIR interpreter multiple-value wrapper produced '" ev1-out "' (rc=" (str (at ev1 0)) ")"))
+                  (let ((w2 (safe-write-file large-path (cat mv-src "\n" (build-padding-defs 0 165 nil) "\n"))))
+                    (if (not (car w2))
+                      w2
+                      (let ((c-lg (sh/exec-cmd (list alien "--compiler" comp "--backend" "air" "--caps" "io"
+                                                     "--file" large-path "--out-elf" large-bin) "")))
+                        (if (not (fx= (at c-lg 0) 0))
+                          (fail-res (cat "FAIL: dispatch_large compile failed (rc=" (str (at c-lg 0)) "): " (at c-lg 2)))
+                          (let* ((r-lg (sh/exec-cmd (list large-bin "--call" "dispatch-demo") ""))
+                                 (lg-out (s/rstrip-nl (at r-lg 1))))
+                            (if (not (and (fx= (at r-lg 0) 0) (equal lg-out expected)))
+                              (fail-res (cat "FAIL: dispatch_large produced '" lg-out "' (rc=" (str (at r-lg 0)) ")"))
+                              (let* ((ev2 (sh/exec-cmd (list air-eval "--file" air-txt "--call" "mixed" "--args" "(nil 12 nil)") ""))
+                                     (ev2-out (s/rstrip-nl (at ev2 1))))
+                                (if (and (fx= (at ev2 0) 0) (equal ev2-out "12"))
+                                  (ok-res (fx+ (cdr r-be) 2))
+                                  (fail-res (cat "FAIL: AIR interpreter counted padded results for mixed wrapper: '" ev2-out "' (rc=" (str (at ev2 0)) ")")))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2k: R1-5 completeness (reconstruct guards >=160 defs, --emit-air-l, M4a)
+;; ---------------------------------------------------------------------------
+
+;; Source fixture 2k exercising __xa_b_* struct/ADT guards with shadowed builtins and colliding params.
+(def- src-r1-guard-reconstruct ()
+  (string-join
+    (list
+      "(def id (v) v)"
+      "(defstruct pt x y)"
+      "(data shape (circ r) (sq s))"
+      "(def error (msg) 'BYPASSED-ERROR!)"
+      "(def vecp (x) nil)"
+      "(def vec-len (v) 0)"
+      "(def vec-ref (v i) nil)"
+      "(def eq (a b) nil)"
+      "(def fx= (a b) nil)"
+      "(def fx>= (a b) nil)"
+      "(def numberp (x) nil)"
+      "(def >= (a b) nil)"
+      "(def < (a b) nil)"
+      "(def take-pt ((p pt) error __air_ret) (list (at p 1) error __air_ret))"
+      "(def ret-pt (__air_ret) -> pt (id __air_ret))"
+      "(def take-shape ((s shape) __air_tag) (list (match s ((circ r) r) ((sq n) (* n n))) __air_tag))"
+      "(def ret-shape (__air_ret) -> shape (id __air_ret))"
+      "(def tag (th) !try (at (xa-try th) 0))"
+      "(def main () !try"
+      "  (list"
+      "    (take-pt (make-pt 10 20) 7 8)"
+      "    (at (ret-pt (make-pt 30 40)) 2)"
+      "    (take-shape (sq 5) 9)"
+      "    (match (ret-shape (circ 11)) ((circ r) r) ((sq n) n))"
+      "    (tag (lambda () (take-pt (id 42) 7 8)))"
+      "    (tag (lambda () (ret-pt 999)))"
+      "    (tag (lambda () (take-shape (id 42) 9)))"
+      "    (tag (lambda () (ret-shape 999)))))")
+    "\n"))
+
+;; Source fixture 2k for M4a packed runtime guard check with shadowed user error and vecp.
+(def- src-r1-guard-reconstruct-m4a ()
+  (string-join
+    (list
+      "(def id (v) v)"
+      "(defstruct pt x y)"
+      "(def error (msg) 'BYPASSED-ERROR!)"
+      "(def vecp (x) nil)"
+      "(def ret-pt (__air_ret) -> pt (id __air_ret))"
+      "(print (ret-pt 999))")
+    "\n"))
+
+;; Generate padding definitions r1pad0..r1pad(n-1) to trigger xa-air-reconstruct-forms (>=160 defs).
+(def- build-r1pad-defs (i n acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let ((is (str i)))
+      (build-r1pad-defs (fx+ i 1) n (cons (cat "(def r1pad" is " () " is ")") acc)))))
+
+;; Test whether byte c is a POSIX word byte ([A-Za-z0-9_]) for matching word boundaries.
+(def- word-byte-p (c)
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)))
+
+;; Scan haystack from pos for needle followed by a non-word boundary, matching grep -E '<needle>\b'.
+(def- contains-word-pat-loop (hay needle nlen hlen pos)
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0)
+      nil
+      (let ((after (fx+ hit nlen)))
+        (if (or (fx>= after hlen) (not (word-byte-p (at hay after))))
+          t
+          (contains-word-pat-loop hay needle nlen hlen (fx+ hit 1)))))))
+
+;; Test whether emitted AIR-L text calls user 'error' instead of lowering runtime type guards to '(trap (sym user) ...)'.
+(def- has-user-error-call-p (text)
+  (let ((hlen (len text)))
+    (or (contains-word-pat-loop text "(call error" 11 hlen 0)
+        (contains-word-pat-loop text "(tailcall error" 15 hlen 0))))
+
+;; Run all 3 Section 2k R1-5 reconstruct-guard checks (--backend air -O2, --emit-air-l, and M4a packed).
+(def- run-r1-5-reconstruct-checks (comp alien w pass-cnt) (!fs-ro !fs !exec !try)
+  (let* ((rec-path (sh/path-join w "r1_guard_reconstruct.aln"))
+         (rec-bin (sh/path-join w "r1_guard_reconstruct.air"))
+         (airl-path (sh/path-join w "r1_guard_reconstruct.airl"))
+         (m4a-src-path (sh/path-join w "r1_guard_reconstruct_m4a.aln"))
+         (m4a-bin (sh/path-join w "r1_guard_reconstruct_m4a"))
+         (rec-src (cat (src-r1-guard-reconstruct) "\n" (build-r1pad-defs 0 165 nil) "\n"))
+         (w1 (safe-write-file rec-path rec-src)))
+    (if (not (car w1))
+      w1
+      (let ((c1 (sh/exec-cmd (list alien "--compiler" comp "--backend" "air" "--caps" "try" "-O2"
+                                   "--file" rec-path "--out-elf" rec-bin)
+                             "")))
+        (if (not (fx= (at c1 0) 0))
+          (fail-res (cat "FAIL: R1-5 reconstruct guard compile failed (rc=" (str (at c1 0)) "): " (at c1 2)))
+          (let* ((r1 (sh/exec-cmd (list rec-bin "--call" "main") ""))
+                 (r1-out (s/rstrip-nl (at r1 1))))
+            (if (not (and (fx= (at r1 0) 0)
+                          (equal r1-out "((10 7 8) 40 (25 9) 11 err err err err)")))
+              (fail-res (cat "FAIL: R1-5 reconstruct guard (--backend air --caps try -O2 >=160 defs) got '"
+                             r1-out "' (rc=" (str (at r1 0)) ")"))
+              (let ((c2 (sh/exec-cmd (list alien "--compiler" comp "--emit-air-l" "--caps" "try" "-O2"
+                                           "--file" rec-path "--out" airl-path)
+                                     "")))
+                (if (not (fx= (at c2 0) 0))
+                  (fail-res (cat "FAIL: R1-5 --emit-air-l failed (rc=" (str (at c2 0)) "): " (at c2 2)))
+                  (let ((rd (safe-read-file airl-path)))
+                    (if (not (car rd))
+                      rd
+                      (let ((airl-txt (cdr rd)))
+                        (cond
+                          ((not (s/contains airl-txt "(trap (sym user)"))
+                           (fail-res "FAIL: R1-5 --emit-air-l missing '(trap (sym user)' for struct/ADT runtime guard"))
+                          ((has-user-error-call-p airl-txt)
+                           (fail-res "FAIL: R1-5 --emit-air-l captured top-level user 'error' instead of emitting trap user"))
+                          (t
+                           (let ((w2 (safe-write-file m4a-src-path (cat (src-r1-guard-reconstruct-m4a) "\n"))))
+                             (if (not (car w2))
+                               w2
+                               (let ((c3 (sh/exec-cmd (list comp "--call" "xa-compile-air-m4a-elf-packed"
+                                                            "--aln-file-arg" m4a-src-path "--out-elf" m4a-bin)
+                                                      "")))
+                                 (if (not (fx= (at c3 0) 0))
+                                   (fail-res (cat "FAIL: r1_guard_reconstruct_m4a compile failed (rc="
+                                                  (str (at c3 0)) "): " (at c3 2)))
+                                   (let* ((r3 (sh/exec-cmd (list m4a-bin) ""))
+                                          (m4a-rc (at r3 0))
+                                          (m4a-out (at r3 1))
+                                          (m4a-err (at r3 2)))
+                                     (if (and (fx= m4a-rc 1)
+                                              (s/contains m4a-err "LispError: Runtime type error"))
+                                       (ok-res (fx+ pass-cnt 3))
+                                       (fail-res (cat "FAIL: r1_guard_reconstruct_m4a expected rc=1 + Runtime type error (rc="
+                                                      (str m4a-rc) " out='" m4a-out "' err='" m4a-err "')"))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Pure-Alien helper extraction & origin/arm64 source corpus
+;; ---------------------------------------------------------------------------
+
+;; Scan lines collecting every range from a line starting with prefix through the next blank line (matching sed).
+(def- extract-def-block-loop (lines prefix in-range acc)
+  (if (null lines)
+    (if (null acc) "" (cat (string-join (reverse acc) "\n") "\n"))
+    (let ((ln (car lines)))
+      (cond
+        (in-range
+         (extract-def-block-loop (cdr lines) prefix (not (fx= (len ln) 0)) (cons ln acc)))
+        ((s/starts-with ln prefix)
+         (extract-def-block-loop (cdr lines) prefix t (cons ln acc)))
+        (t (extract-def-block-loop (cdr lines) prefix nil acc))))))
+
+;; Extract top-level definition block(s) starting with prefix up to and including the terminating blank line.
+(def- extract-def-block (text prefix)
+  (extract-def-block-loop (s/split-lines text) prefix nil nil))
+
+;; Extract the four helper snippets needed by origin/arm64 fixtures directly from compiler sources in pure Alien.
+(def- load-arm64-helpers () (!fs-ro !try)
+  (let ((r1 (safe-read-file "src/xa_stdlib.aln")))
+    (if (not (car r1))
+      r1
+      (let ((r2 (safe-read-file "src/xa_ir_asm.aln")))
+        (if (not (car r2))
+          r2
+          (let ((r3 (safe-read-file "src/xa_comp_expr.aln")))
+            (if (not (car r3))
+              r3
+              (let* ((stdlib-src (cdr r1))
+                     (ir-asm-src (cdr r2))
+                     (comp-expr-src (cdr r3))
+                     (scan-h (s/replace-all (extract-def-block stdlib-src "(def xa-std-scan-run ")
+                                            "xa-std-scan-run"
+                                            "scan-reader-run"))
+                     (list-h (extract-def-block ir-asm-src "(def xa-rev-prepend "))
+                     (case-h (extract-def-block comp-expr-src "(def xa-case-norm-datums "))
+                     (cmp-raw (cat (extract-def-block ir-asm-src "(def xa-str-cmp-rev ")
+                                   (extract-def-block ir-asm-src "(def xa-str-cmp ")))
+                     (cmp-h (s/replace-all (s/replace-all cmp-raw "xa-str-cmp(" "fixture-cmp-str (")
+                                           "xa-str-cmp "
+                                           "fixture-cmp-str ")))
+                (cons t (vec scan-h list-h case-h cmp-h))))))))))
+
+;; Return the ordered list of 34 standalone origin/arm64 fixture names.
+(def- arm64-fixture-names ()
+  (list
+    "bounded-increment" "boxed-branches" "boxed-byte" "boxed-predicates" "bitwise-values"
+    "case-values" "cond-values" "dynamic-strings" "error-branches" "fixnum-arithmetic"
+    "fixnum-divmod" "fixnum-predicates" "fixnum-shifts" "lexical-bindings" "list-constructor"
+    "list-source" "numeric-compare" "polymorphic-reads" "quoted-data" "self-tail"
+    "sequences" "short-circuit-values" "static-symbols" "string-equality" "string-scanner"
+    "tag-predicates" "truth-values" "typed-pairs" "typed-string-reader" "typed-strings"
+    "vector-updates" "vectors" "wide-calls" "wide-tail"))
+
+;; Select any helper source prefix required before the given origin/arm64 fixture body.
+(def- arm64-fixture-prefix (name helpers)
+  (cond
+    ((equal name "string-scanner") (at helpers 0))
+    ((equal name "list-source") (at helpers 1))
+    ((equal name "list-constructor") (at helpers 2))
+    ((equal name "numeric-compare") (at helpers 3))
+    ((equal name "polymorphic-reads")
+     "(defstruct xa-cmod xcmcode xcmcold xcmdata xcmfuns xcmfunord xcmtops xcmlams xcmid xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmpure xcmglobs xcmglobord xcmlocals xcmexports xcmprof xcmcaps xcminline xcmutbl xcmo2)\n")
+    (t "")))
+
+;; Fetch each origin/arm64 fixture via git show, prepend any helper block, and verify M4a parity under 64KB GC.
+(def- run-arm64-fixtures (comp alien git-bin w helpers names pass-cnt arm64-cnt) (!fs !exec !try)
+  (if (null names)
+    (vec t pass-cnt arm64-cnt "")
+    (let* ((name (car names))
+           (spec (cat "origin/arm64:tests/arm64/" name ".aln"))
+           (sh-res (sh/exec-cmd (list git-bin "show" spec) "")))
+      (if (not (fx= (at sh-res 0) 0))
+        (vec nil pass-cnt arm64-cnt (cat "FAIL: git show " spec " failed: " (at sh-res 2)))
+        (let* ((src (cat (arm64-fixture-prefix name helpers) (at sh-res 1)))
+               (r (diff-m4a comp alien w (cat "a64_" name) src (list "--gc-size" "65536") nil pass-cnt)))
+          (if (car r)
+            (run-arm64-fixtures comp alien git-bin w helpers (cdr names) (cdr r) (fx+ arm64-cnt 1))
+            (vec nil pass-cnt arm64-cnt (cdr r))))))))
+
+;; Run the origin/arm64 source corpus if git and origin/arm64 are available, else return 0 verified programs.
+(def- run-arm64-corpus (comp alien w pass-cnt) (!fs-ro !fs !exec !try)
+  (let ((git-bin (sh/which "git")))
+    (if (null git-bin)
+      (vec t pass-cnt 0 "")
+      (let ((rev (sh/exec-cmd (list git-bin "rev-parse" "--verify" "origin/arm64") "")))
+        (if (not (fx= (at rev 0) 0))
+          (vec t pass-cnt 0 "")
+          (let ((hr (load-arm64-helpers)))
+            (if (not (car hr))
+              (vec nil pass-cnt 0 (cdr hr))
+              (run-arm64-fixtures comp alien git-bin w (cdr hr) (arm64-fixture-names) pass-cnt 0))))))))
+
+;; ---------------------------------------------------------------------------
+;; Orchestrator & CLI entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Execute all selftest phases sequentially, returning #(ok pass-cnt arm64-cnt err-msg).
+(def- run-all-phases (comp alien air-eval w) (!fs-ro !fs !exec !try)
+  (let ((r1 (run-unit-selftests comp
+                                (list "xa-air-m4a-selftest" "xa-be-x64-selftest" "xa-air-rt-selftest")
+                                0)))
+    (if (not (car r1))
+      (vec nil 0 0 (cdr r1))
+      (let ((r2 (run-air-eval-selftest air-eval (cdr r1))))
+        (if (not (car r2))
+          (vec nil 0 0 (cdr r2))
+          (let ((r3 (run-m4a-parity-cases comp alien w (m4a-parity-cases) (cdr r2))))
+            (if (not (car r3))
+              (vec nil 0 0 (cdr r3))
+              (let ((r4 (run-m4a-err-cases comp alien w (m4a-err-cases) (cdr r3))))
+                (if (not (car r4))
+                  (vec nil 0 0 (cdr r4))
+                  (let ((r5 (run-hex-parity-check comp w (cdr r4))))
+                    (if (not (car r5))
+                      (vec nil 0 0 (cdr r5))
+                      (let ((r6 (run-dispatch-mv-checks comp alien air-eval w (cdr r5))))
+                        (if (not (car r6))
+                          (vec nil 0 0 (cdr r6))
+                          (let ((r7 (run-r1-5-reconstruct-checks comp alien w (cdr r6))))
+                            (if (not (car r7))
+                              (vec nil 0 0 (cdr r7))
+                              (run-arm64-corpus comp alien w (cdr r7)))))))))))))))))
+
+;; Run the full AIR-M4a selftest suite, cleaning up any private temp dir on a single exit path.
+(def xa-cli-main () (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (emap (sh/getenv-many (list "COMPILER" "ALIEN" "AIR_EVAL")))
+         (comp (env-map-default emap "COMPILER" "build/alien-compiler"))
+         (alien (env-map-default emap "ALIEN" "build/alien"))
+         (air-eval (env-map-default emap "AIR_EVAL" "build/alien-air-eval"))
+         (pre (run-preflight comp alien air-eval)))
+    (if (not (car pre))
+      (progn
+        (print (cdr pre))
+        1)
+      (let ((wd (resolve-work-dir args)))
+        (if (not (at wd 0))
+          (progn
+            (print (at wd 3))
+            1)
+          (let* ((w (at wd 1))
+                 (own-w (at wd 2))
+                 (res (run-all-phases comp alien air-eval w))
+                 (_clean (if own-w (sh/rm-rf w) nil)))
+            (if (at res 0)
+              (progn
+                (print (cat "AIR-M4A SELFTEST: " (str (at res 1))
+                            " checks passed (" (str (at res 2))
+                            " origin/arm64 source programs verified)"))
+                0)
+              (progn
+                (print (at res 3))
+                1))))))))

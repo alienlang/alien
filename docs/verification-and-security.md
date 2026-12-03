@@ -212,10 +212,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Verification Suite (`make verify`)
 
-`make verify` (`bench/verify/run_verify.sh`) requires `python3` + `lean` and **fails closed (exit 1)** if either is absent. It asserts minimum theorem counts and executes:
+`make verify` (`./bench/verify/run_verify.aln`, using `bench/verify/audit_verif.aln` and `bench/verify/opt_law_obligations.aln`) requires **only `lean`** (zero `python3`) and **fails closed (exit 1)** if `lean` is absent. It asserts minimum theorem counts and executes:
 
 - **504 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
-- **`53/53` audited E-graph laws** verified live against `alien_opt_rules.lean` via `opt_law_obligations.py`.
+- **`53/53` audited E-graph laws** verified live against `alien_opt_rules.lean` via `opt_law_obligations.aln`.
 - **Live IR gate**: Verifies live compiler IR CFG and GC-root invariants (covers the legacy code generator; AIR lowering/selection is differentially tested).
 - **Live Opt-Cert gate**: Verifies live Lean 4 `AlienOptCert` optimization certificates emitted by `alien-opt --emit-lean-proof`.
 - **Live `seccomp-bpf` Bytecode Parity gate**: Verifies emitted 35-instruction `seccomp-bpf` filter bytecode matches Lean 4 **Invariant 9**.
@@ -263,7 +263,7 @@ build/alien --file app.aln --opt --opt-stats --bin build/app
 
 ### Certified Built-in Rewrites & Safety Guarantees
 
-- **53 formally certified `eq`-safe built-in laws**: Verified live against `alien_opt_rules.lean` via `opt_law_obligations.py`.
+- **53 formally certified `eq`-safe built-in laws**: Verified live against `alien_opt_rules.lean` via `opt_law_obligations.aln`.
 - **Optimization passes**: Greedy-trap escape, `fx*` strength reduction, dead-branch elimination, and stream fusion.
 - **Inter-procedural side-effect guards**: Prevents hoisting, reordering, or eliminating effectful expressions.
 - **Macro-calling functions untouched**: Because `alien-opt` operates on pre-expansion source, any `def`/`def-` that calls macros is left untouched.

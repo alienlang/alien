@@ -1,0 +1,335 @@
+#!/usr/bin/env alien-run
+;;; tests/t2_cli_flags.aln -- Regression checks for CLI/tool flag handling and security guards
+;;; Usage: [BUILD=build] ./tests/t2_cli_flags.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Combine stdout and stderr from an exp.sh command result vector.
+(def combined-out (res)
+  (cat (at res 1) (at res 2)))
+
+;; Print [PASS] or [FAIL] for one named check and accumulate the running failure count.
+(def chk (ok label fail) !io
+  (if ok
+    (progn
+      (print (cat "[PASS] " label))
+      fail)
+    (progn
+      (print (cat "[FAIL] " label))
+      (fx+ fail 1))))
+
+;; Return t iff any line in lines begins with prefix.
+(def any-line-starts-p (lines prefix)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) prefix) t)
+    (t (any-line-starts-p (cdr lines) prefix))))
+
+;; Return t iff any line in text begins with prefix (matches `grep -q '^prefix'`).
+(def has-line-prefix (text prefix)
+  (any-line-starts-p (s/split-lines text) prefix))
+
+;; Return t iff any line in lines ends with suffix.
+(def any-line-ends-p (lines suffix)
+  (cond
+    ((null lines) nil)
+    ((s/ends-with (car lines) suffix) t)
+    (t (any-line-ends-p (cdr lines) suffix))))
+
+;; Return t iff any line in text ends with suffix (matches `grep -q 'suffix$'`).
+(def has-line-suffix (text suffix)
+  (any-line-ends-p (s/split-lines text) suffix))
+
+;; Return t iff any line in lines contains "does not support" followed later by flag.
+(def any-line-support-flag-p (lines flag)
+  (if (null lines)
+    nil
+    (let* ((ln (car lines))
+           (p1 (s/index-of ln "does not support")))
+      (if (and (fx>= p1 0) (fx>= (string-find ln flag (fx+ p1 16)) 0))
+        t
+        (any-line-support-flag-p (cdr lines) flag)))))
+
+;; Return t iff text matches `does not support.*<flag>` on a single line.
+(def has-support-flag (text flag)
+  (any-line-support-flag-p (s/split-lines text) flag))
+
+;; Run group 1: trailing arguments after `--` are rejected, while bare `--` is accepted.
+(def run-group-1 (alien io-aln env-base fail) (!io !exec)
+  (let* ((r1 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--" "--caps" "none" "--bogus") ""))
+         (o1 (combined-out r1))
+         (f1 (chk (and (not (fx= (at r1 0) 0))
+                       (s/contains o1 "after --")
+                       (not (has-line-prefix o1 "hi")))
+                  "-- with trailing args is rejected"
+                  fail))
+         (r2 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--") ""))
+         (o2 (combined-out r2)))
+    (chk (and (fx= (at r2 0) 0) (has-line-prefix o2 "hi"))
+         "bare -- still accepted"
+         f1)))
+
+;; Check that one AIR M4 backend rejects each unsupported compilation flag without writing an ELF.
+(def run-m4-out-elf-flags (alien comp io-aln m4-out backend flags env-base fail) (!io !fs-ro !exec)
+  (if (null flags)
+    fail
+    (let* ((flag (car flags))
+           (fargs (if (equal flag "--trace") (list flag "main") (list flag)))
+           (argv (append (list alien "--file" io-aln "--compiler" comp "--backend" backend)
+                         (append fargs (list "--out-elf" m4-out))))
+           (r (sh/exec-env env-base argv ""))
+           (o (combined-out r))
+           (ok (and (not (fx= (at r 0) 0))
+                    (has-support-flag o flag)
+                    (not (sh/exists-p m4-out))))
+           (f1 (chk ok (cat backend " rejects " flag) fail)))
+      (run-m4-out-elf-flags alien comp io-aln m4-out backend (cdr flags) env-base f1))))
+
+;; Run AIR M4 --out-elf flag rejection checks across air-m4a and air-m4b.
+(def run-m4-out-elf-group (alien comp io-aln tdir env-base fail) (!io !fs-ro !exec)
+  (let* ((m4-out (sh/path-join tdir "m4"))
+         (flags (list "--trace" "--profile" "--profile-json" "--check-contracts"))
+         (f1 (run-m4-out-elf-flags alien comp io-aln m4-out "air-m4a" flags env-base fail)))
+    (run-m4-out-elf-flags alien comp io-aln m4-out "air-m4b" flags env-base f1)))
+
+;; Run standalone native verifier theorem check (`--verify-native --json`).
+(def run-verify-native-group (alien tdir env-base fail) (!io !fs !exec)
+  (let* ((law-aln (sh/path-join tdir "law.aln"))
+         (_w (write-file law-aln "(verify-theorem plus () (+ 1 2) 3)\n"))
+         (r (sh/exec-env env-base (list alien "--verify-native" "--json" "--file" law-aln) ""))
+         (o (combined-out r)))
+    (chk (and (fx= (at r 0) 0)
+              (s/contains o "\"laws\":1")
+              (s/contains o "\"kernel_certs\":1"))
+         "native standalone theorem"
+         fail)))
+
+;; Run group 5: capability name validation (--caps).
+(def run-caps-group (alien io-aln env-base fail) (!io !exec)
+  (let* ((r1 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--caps" "io,bogus") ""))
+         (f1 (chk (and (not (fx= (at r1 0) 0)) (s/contains (combined-out r1) "invalid --caps value"))
+                  "--caps io,bogus rejected"
+                  fail))
+         (r2 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--caps" "dyn") ""))
+         (f2 (chk (and (not (fx= (at r2 0) 0)) (s/contains (combined-out r2) "invalid --caps value"))
+                  "--caps dyn rejected"
+                  f1))
+         (r3 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--caps" "io,fs-rw") ""))
+         (f3 (chk (and (fx= (at r3 0) 0) (has-line-prefix (combined-out r3) "hi"))
+                  "--caps io,fs-rw runs"
+                  f2))
+         (r4 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--caps" "IO") ""))
+         (f4 (chk (and (fx= (at r4 0) 0) (has-line-prefix (combined-out r4) "hi"))
+                  "--caps IO (case-insensitive) runs"
+                  f3))
+         (r5 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--caps" "all,none") "")))
+    (chk (not (fx= (at r5 0) 0))
+         "--caps all,none rejected"
+         f4)))
+
+;; Run group 6: flag error naming, alien-fmt --help/--bogus, and alien-ir-verify no-args exit status.
+(def run-fmt-help-group (alien alien-fmt alien-ir-verify io-aln tdir env-base fail) (!io !exec)
+  (let* ((r1 (sh/exec-env env-base (list alien "--fmt" "--out" (sh/path-join tdir "x") "--file" io-aln) ""))
+         (f1 (chk (has-line-suffix (combined-out r1) "with --out")
+                  "--fmt --out message names --out"
+                  fail))
+         (r2 (sh/exec-env env-base (list alien-fmt "--help") ""))
+         (f2 (chk (and (fx= (at r2 0) 0) (has-line-prefix (combined-out r2) "Usage: alien-fmt"))
+                  "alien-fmt --help exits 0"
+                  f1))
+         (r3 (sh/exec-env env-base (list alien-fmt "--bogus") ""))
+         (o3 (combined-out r3))
+         (f3 (chk (and (fx= (at r3 0) 2) (not (s/contains o3 "LispError")))
+                  "alien-fmt unknown option exits 2"
+                  f2))
+         (r4 (sh/exec-env env-base (list alien-ir-verify) "")))
+    (chk (not (fx= (at r4 0) 0))
+         "alien-ir-verify without arguments exits non-zero"
+         f3)))
+
+;; Single-quote a string for safe embedding in a POSIX /bin/sh stub script.
+(def sh-single-quote (val)
+  (cat "'" (s/replace-all val "'" "'\\''") "'"))
+
+;; Run group 7: in-place `alien-fmt -i` refuses hard-linked and read-only files without modifying them.
+(def run-fmt-inplace-group (alien-fmt tdir env-base fail) (!io !fs !exec !try)
+  (let* ((sample "(def f (x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n")
+         (h1 (sh/path-join tdir "h1.aln"))
+         (h2 (sh/path-join tdir "h2.aln"))
+         (_w1 (write-file h1 sample))
+         (_hl (sh/hardlink h1 h2))
+         (r1 (sh/exec-env env-base (list alien-fmt "-i" h1) ""))
+         (o1 (combined-out r1))
+         (h2-txt (sh/read-file-or h2 ""))
+         (f1 (chk (and (not (fx= (at r1 0) 0))
+                       (s/contains o1 "hard links")
+                       (s/contains h2-txt "(let ((a x))"))
+                  "fmt -i refuses hard-linked file"
+                  fail))
+         (ro (sh/path-join tdir "ro.aln"))
+         (_w2 (write-file ro sample))
+         (_ch (sh/chmod "444" ro))
+         (r2 (sh/exec-env env-base (list alien-fmt "-i" ro) ""))
+         (o2 (combined-out r2))
+         (ro-txt (sh/read-file-or ro "")))
+    (chk (and (not (fx= (at r2 0) 0))
+              (s/contains o2 "read-only")
+              (s/contains ro-txt "(let ((a x))"))
+         "fmt -i refuses read-only file"
+         f1)))
+
+;; Run group 4: `--setup-git-diff` outside a git work tree exits 1 and writes no `.gitattributes`.
+(def run-nogit-group (alien tdir env-base fail) (!io !fs !exec)
+  (let* ((nogit (sh/path-join tdir "nogit"))
+         (_mk (sh/mkdir-p nogit))
+         (r (sh/exec-in-dir nogit env-base (list alien "--setup-git-diff" "py") ""))
+         (o (combined-out r)))
+    (chk (and (fx= (at r 0) 1)
+              (s/contains o "not inside a git work tree")
+              (not (sh/exists-p (sh/path-join nogit ".gitattributes"))))
+         "--setup-git-diff outside git writes nothing"
+         fail)))
+
+;; Run group 2: alien-fuzz and alien-ir-verify ignore CWD-relative build/ binaries.
+(def run-cwd-build-group (alien-fuzz alien-ir-verify io-aln tdir env-base fail) (!io !fs !exec)
+  (let* ((evil (sh/path-join tdir "evil"))
+         (evil-b (sh/path-join evil "build"))
+         (pwned (sh/path-join tdir "PWNED"))
+         (fake-c (sh/path-join evil-b "alien-compiler"))
+         (_mk (sh/mkdir-p evil-b))
+         (_w (write-file fake-c (cat "#!/bin/sh\ntouch -- " (sh-single-quote pwned) "\nexit 0\n")))
+         (_ch (sh/chmod "755" fake-c))
+         (_cp1 (sh/cp-file fake-c (sh/path-join evil-b "alien-eval")))
+         (_cp2 (sh/cp-file fake-c (sh/path-join evil-b "alien-opt")))
+         (_r1 (sh/exec-in-dir evil env-base (list alien-fuzz "--help") ""))
+         (_r2 (sh/exec-in-dir evil env-base (list alien-ir-verify "--file" io-aln) "")))
+    (chk (not (sh/exists-p pwned))
+         "alien-fuzz / alien-ir-verify do not exec CWD build/ binaries"
+         fail)))
+
+;; Check one AIR M4 backend rejects each unsupported flag when invoked with `--run main`.
+(def run-m4-run-flags (alien m5-aln backend cases env-base fail) (!io !exec)
+  (if (null cases)
+    fail
+    (let* ((c (car cases))
+           (fl-label (car c))
+           (fl-args (cdr c))
+           (argv (append (list alien "--file" m5-aln)
+                         (append fl-args (list "--backend" backend "--run" "main"))))
+           (r (sh/exec-env env-base argv ""))
+           (o (combined-out r))
+           (f1 (chk (and (not (fx= (at r 0) 0)) (s/contains o "does not support"))
+                    (cat "--backend " backend " rejects " fl-label)
+                    fail)))
+      (run-m4-run-flags alien m5-aln backend (cdr cases) env-base f1))))
+
+;; Run group 8: air-m4a and air-m4b reject flags they cannot honour during `--run main`.
+(def run-m4-run-group (alien m5-aln env-base fail) (!io !exec)
+  (let* ((cases (list (cons "--check-contracts" (list "--check-contracts"))
+                      (cons "--trace main" (list "--trace" "main"))
+                      (cons "--profile" (list "--profile"))))
+         (f1 (run-m4-run-flags alien m5-aln "air-m4a" cases env-base fail)))
+    (run-m4-run-flags alien m5-aln "air-m4b" cases env-base f1)))
+
+;; Run group 9: duplicate top-level definitions and private def- scoping across build modes.
+(def run-manifest-dup-group (alien alien-link comp tdir env-base fail) (!io !fs !exec)
+  (let* ((da (sh/path-join tdir "da.aln"))
+         (db (sh/path-join tdir "db.aln"))
+         (dm (sh/path-join tdir "dm.txt"))
+         (xc (sh/path-join tdir "xc"))
+         (dl (sh/path-join tdir "dl.elf"))
+         (_w1 (write-file da "(defun h (x) (fx+ x 1))\n(defun fa (x) (h x))\n"))
+         (_w2 (write-file db "(defun h (x) (fx* x 2))\n(defun main () (fa 5))\n"))
+         (_w3 (write-file dm (cat da "\n" db "\n")))
+         (r1 (sh/exec-env env-base (list alien "--aln-manifest" dm "--run" "main") ""))
+         (f1 (chk (and (not (fx= (at r1 0) 0)) (s/contains (combined-out r1) "Duplicate definition of h"))
+                  "manifest duplicate def rejected (whole-program)"
+                  fail))
+         (_mk (sh/mkdir-p xc))
+         (_ch (sh/chmod "700" xc))
+         (r2 (sh/exec-env env-base (list alien "--aln-manifest" dm "--xao-cache" xc "--run" "main") ""))
+         (f2 (chk (and (not (fx= (at r2 0) 0)) (s/contains (combined-out r2) "Duplicate definition of h"))
+                  "manifest duplicate def rejected (--xao-cache)"
+                  f1))
+         (r3 (sh/exec-env env-base (list alien-link "--manifest" dm "--out-elf" dl "--compiler" comp "--cache-dir" xc) ""))
+         (f3 (chk (and (not (fx= (at r3 0) 0)) (s/contains (combined-out r3) "Duplicate definition of h"))
+                  "alien-link duplicate def rejected"
+                  f2))
+         (pa (sh/path-join tdir "pa.aln"))
+         (pb (sh/path-join tdir "pb.aln"))
+         (pm (sh/path-join tdir "pm.txt"))
+         (_w4 (write-file pa "(defun-local h (x) (fx+ x 1))\n(defun fa (x) (h x))\n"))
+         (_w5 (write-file pb "(defun-local h (x) (fx* x 2))\n(defun main () (fa 5))\n"))
+         (_w6 (write-file pm (cat pa "\n" pb "\n")))
+         (r4 (sh/exec-env env-base (list alien "--aln-manifest" pm "--run" "main") ""))
+         (f4 (chk (and (not (fx= (at r4 0) 0)) (s/contains (combined-out r4) "Duplicate definition of h"))
+                  "private def- collision rejected (whole-program)"
+                  f3))
+         (r5 (sh/exec-env env-base (list alien "--aln-manifest" pm "--xao-cache" xc "--run" "main") "")))
+    (chk (and (fx= (at r5 0) 0) (has-line-prefix (combined-out r5) "6"))
+         "private def- per-file scope kept with --xao-cache"
+         f4)))
+
+;; Run group 10: world-writable $HOME/.local/bin as/ld are never executed under `--backend gas`.
+(def run-home-ww-group (alien m5-aln tdir env-base fail) (!io !fs !exec)
+  (let* ((fh (sh/path-join tdir "fh"))
+         (lbin (sh/path-join fh ".local/bin"))
+         (as-p (sh/path-join lbin "as"))
+         (ld-p (sh/path-join lbin "ld"))
+         (pwn-as (sh/path-join tdir "PWNED-as"))
+         (pwn-ld (sh/path-join tdir "PWNED-ld"))
+         (_mk (sh/mkdir-p lbin))
+         (_c0 (sh/chmod "777" lbin))
+         (_w1 (write-file as-p (cat "#!/bin/sh\ntouch -- " (sh-single-quote pwn-as) "\nexit 1\n")))
+         (_c1 (sh/chmod "777" as-p))
+         (_w2 (write-file ld-p (cat "#!/bin/sh\ntouch -- " (sh-single-quote pwn-ld) "\nexit 1\n")))
+         (_c2 (sh/chmod "777" ld-p))
+         (env-fh (cons (cons "HOME" fh) env-base))
+         (_r (sh/exec-env env-fh (list alien "--backend" "gas" "--file" m5-aln "--run" "main") "")))
+    (chk (and (not (sh/exists-p pwn-as)) (not (sh/exists-p pwn-ld)))
+         "world-writable $HOME/.local/bin as/ld not executed"
+         fail)))
+
+;; Entry point creating an isolated scratch directory and executing all 10 CLI/tool regression groups.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((b-env (env-nonempty "BUILD" "build"))
+         (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
+         (tdir (sh/mktemp-dir "t2cli")))
+    (if (or (null bin-dir) (null tdir))
+      (progn
+        (print-err "FAIL: could not initialize build dir or temp dir")
+        1)
+      (let* ((gitcfg (sh/path-join tdir "gitcfg"))
+             (_wg (write-file gitcfg ""))
+             (env-base (list (cons "GIT_CONFIG_GLOBAL" gitcfg)
+                             (cons "GIT_CEILING_DIRECTORIES" tdir)))
+             (io-aln (sh/path-join tdir "io.aln"))
+             (m5-aln (sh/path-join tdir "m5.aln"))
+             (_wi (write-file io-aln "(def main () !io (progn (print \"hi\") 7))\n"))
+             (_wm (write-file m5-aln "(def main () 5)\n"))
+             (alien (sh/path-join bin-dir "alien"))
+             (comp (sh/path-join bin-dir "alien-compiler"))
+             (alien-fmt (sh/path-join bin-dir "alien-fmt"))
+             (alien-ir-verify (sh/path-join bin-dir "alien-ir-verify"))
+             (alien-fuzz (sh/path-join bin-dir "alien-fuzz"))
+             (alien-link (sh/path-join bin-dir "alien-link"))
+             (f1 (run-group-1 alien io-aln env-base 0))
+             (f2 (run-m4-out-elf-group alien comp io-aln tdir env-base f1))
+             (f3 (run-verify-native-group alien tdir env-base f2))
+             (f4 (run-caps-group alien io-aln env-base f3))
+             (f5 (run-fmt-help-group alien alien-fmt alien-ir-verify io-aln tdir env-base f4))
+             (f6 (run-fmt-inplace-group alien-fmt tdir env-base f5))
+             (f7 (run-nogit-group alien tdir env-base f6))
+             (f8 (run-cwd-build-group alien-fuzz alien-ir-verify io-aln tdir env-base f7))
+             (f9 (run-m4-run-group alien m5-aln env-base f8))
+             (f10 (run-manifest-dup-group alien alien-link comp tdir env-base f9))
+             (f11 (run-home-ww-group alien m5-aln tdir env-base f10))
+             (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
+             (_rm (sh/rm-rf tdir)))
+        (if (fx= f11 0) 0 1)))))

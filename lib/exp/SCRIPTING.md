@@ -11,7 +11,7 @@ Alien compiles standalone, zero-libc native ELF64 binaries fast enough to use di
 - **Opt-in library modules**: Everything under `lib/exp/` is pure Alien source code resolved via `(import exp.<name>)` and `--lib-dir lib` (auto-detected by `build/alien-run` whenever `<repo>/lib` exists). Nothing in `lib/exp/` is embedded in `src/xa_stdlib.aln` or the runtime binary.
 - **Zero external dependencies**: Both `build/alien-run` (`tools/xa_run.aln`) and the compiled scripts it runs are standalone zero-libc ELF64 binaries requiring only the Linux kernel (plus standard POSIX utilities when invoking shell/cache helpers).
 - **Capability-enforced isolation**: Pure helper modules compile under `--caps none` and are safe in sandboxes and `par-let`/`pmap-vec`; OS-facing scripting modules explicitly declare only the capabilities each function uses (`!io`, `!fs-ro`, `!fs`, `!exec`, `!actors`, `!try`, `!dyn`).
-- **Transitive SHA-256 caching**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported module, optimization tier (`O1`/`O2`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory.
+- **Transitive SHA-256 caching**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported module, compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory. Warm cache hits execute with zero extra forks (`~11 ms` warm latency) and inject the canonical `ALIEN_SCRIPT_PATH` environment variable into the running script.
 
 ---
 
@@ -98,19 +98,26 @@ Options:
   --compiler <path>     Path to alien-compiler (default: sibling of alien-run or build/alien-compiler)
   --cli <path>          Path to alien CLI (default: sibling of alien-run or build/alien)
   --cache-dir <dir>     Binary cache directory (default: $ALIEN_SCRIPT_CACHE, else <repo>/.build_cache/scripts, else ${TMPDIR:-/tmp}/alien-script-cache-<uid>)
+  --caps <list>         Enforce static capability isolation at compile time (none, all, *, or comma-separated io,fs-ro,fs-rw,fs,net,exec,actors,jit,try)
+  --check-contracts     Enable runtime requires/ensures contract checks
+  --fast                Use warm compile daemon when running (falls back to cold)
+  --shake               Enable dead-code elimination for smaller cached binaries
   --build-only          Compile/fetch cached ELF binary and print its path (do not execute)
-  --no-cache            Bypass binary cache and compile into a private temp dir (cleaned up after run)
-  -O2, --o2             Compile script with -O2 optimization
-  --self-test           Run built-in self-test suite
+  --no-cache            Bypass binary cache and compile into a private temp dir (also via ALIEN_SCRIPT_NO_CACHE=1)
+  -O2, --O2, --o2       Compile script with -O2 optimization
+  --gc-size <N>, --gc-thresh <N>  Tune alien-run's own runtime GC heap (and --self-test children); pass after <script.aln> to tune the script's heap
+  --self-test           Run built-in 13-check self-test suite
   -h, --help            Print usage and exit 0
 ```
 
 **Key guarantees & runtime notes**:
 
+- **Zero-fork warm cache hit (`~11 ms`)**: Warm runs verify the SHA-256 sidecar and launch the cached ELF64 binary directly with zero extra forks, maintaining separate cache entries across flag combinations (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`).
+- **`ALIEN_SCRIPT_PATH` injection**: Injects the canonical absolute script path into the `ALIEN_SCRIPT_PATH` environment variable for the executed script without adding an extra fork.
 - **Option-parsing stop rule**: `alien-run` stops parsing its own flags at the first non-option `<script.aln>` (or after `--`). Any subsequent tokens — including `-h`, `--help`, `-j`, `--check`, or `--` — are forwarded verbatim to the compiled script. *(Runtime note: Alien's ELF `_start` stub still pre-scans `argv[1..]` before `--` for `--gc-size`/`--gc-thresh` and intercepts a leading `argv[1] == "--sandbox-worker"`; pass `--` before user arguments if those flags may appear.)*
 - **Exit code & I/O propagation**: Captures child stdout/stderr via `sys-exec`, emits zero bytes for empty streams, preserves newline-terminated output without extra blank lines, and normalizes signal deaths to POSIX `128 + sig`. *(Runtime note: `print`/`print-err` append a trailing `\n` to non-empty output lacking one, and `sys-exec` supplies empty stdin `""`; for raw binary stdout/stderr or piped `stdin` streaming, run the compiled binary path printed by `--build-only` directly.)*
-- **Safe binary cache**: Refuses symlinked cache directories (including symlinked parent prefixes or relative paths inside a symlinked CWD) and directories not owned by the current user; enforces mode `0700` (clearing any inherited setgid bit); publishes verified `.sha256` sidecars before binaries via atomic same-filesystem `sys-rename`; and rebuilds automatically if an entry's sidecar is missing or corrupt.
-- **Flag safety**: Combining `--build-only` with `--no-cache` is rejected with exit status `2`.
+- **Safe binary cache**: Refuses symlinked cache directories (including symlinked parent prefixes or relative paths inside a symlinked CWD) and directories not owned by the current user; enforces mode `0700` (clearing any inherited setgid bit); publishes verified `.sha256` sidecars before binaries via atomic same-filesystem `sys-rename`; and rebuilds automatically if an entry's sidecar is missing or corrupt. Setting `ALIEN_SCRIPT_NO_CACHE=1` bypasses the cache like `--no-cache` (unless `--build-only` is passed).
+- **Self-test & flag safety**: `build/alien-run --self-test` executes 13 built-in checks (including `--caps` isolation, `--check-contracts`, per-flag cache separation, warm cache latency `< 50 ms`, and `ALIEN_SCRIPT_PATH`). Combining `--build-only` with `--no-cache` is rejected with exit status `2`.
 
 ---
 
@@ -131,6 +138,6 @@ Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name>
 
 1. **Pure modules (`exp.str`, `exp.sjson`, `exp.cli`)** — require zero capabilities (`--caps none`). They can be imported freely into verified pure logic, parallel `par-let`/`pmap-vec` pipelines, and sandboxed code.
 2. **OS scripting modules (`exp.sh`, `exp.bench`, `exp.testkit`)** — keep pure helpers capability-free (`dirname`, `basename`, `path-join`, `norm-rc`, `median-*`, `min-*`, `max-*`, `fmt-f64-*`, `ratio-str`, `exceeds-limit-p`, `backend-entry`, `skip-scan`, `skip-tools`, `expect-*`) and annotate each effectful entrypoint with its minimal capability set (`!fs-ro`, `!fs`, `!io`, `!exec`, `!actors`, `!try`, `!dyn`):
-   - `exp.sh`: `!fs-ro` (`exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs-ro !try` (`files-equal-p`, `read-file-or`), `!fs` (`mkdir-p`), `!exec` (`getenv*`, `cwd`, `realpath`, `abs-path`, `symlink-p`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-*`, `exec-cmd`, `exec-env`, `exec-in-dir`, `exec-ulimit-v`), `!fs-ro !exec` (`rm-rf`, `sys-which`, `which`, `nproc`, `find-*`, `exec-timeout`), `!io !exec` (`exec-timed`), `!fs !exec !try` (`write-atomic`), `!io !fs !exec !try` (`exec-timed-rss`), `!fs-ro !exec !try !dyn` (`with-temp-dir`), `!io !fs-ro !exec !actors !try` (`run-parallel`). *(Note: Alien's `xa-try` is single-depth per actor thread, so do not nest `!try` helpers such as `read-file-or`/`write-atomic` inside a `with-temp-dir` thunk; use `read-file`/`write-file` directly inside `with-temp-dir` or manage cleanup with `mktemp-dir`/`rm-rf`.)*
+   - `exp.sh`: `!fs-ro` (`cwd`, `abs-path`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `symlink-p`, `file-size`, `rand-hex` — `cwd`, `abs-path`, and `symlink-p` are zero-fork syscalls), `!fs-ro !try` (`files-equal-p`, `read-file-or`), `!fs` (`mkdir-p`), `!fs !try` (`write-atomic`), `!exec` (`getenv*`, `realpath`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-*`, `exec-cmd`, `exec-env`, `exec-in-dir`, `exec-ulimit-v`), `!fs-ro !exec` (`rm-rf`, `sys-which`, `which`, `nproc`, `find-*`, `exec-timeout`), `!io !exec` (`exec-timed`), `!io !fs !exec !try` (`exec-timed-rss`), `!fs-ro !exec !try !dyn` (`with-temp-dir`), `!io !fs-ro !exec !actors !try` (`run-parallel`). *(Note: Alien's `xa-try` is single-depth per actor thread, so do not nest `!try` helpers such as `read-file-or`/`write-atomic` inside a `with-temp-dir` thunk; use `read-file`/`write-file` directly inside `with-temp-dir` or manage cleanup with `mktemp-dir`/`rm-rf`.)*
    - `exp.bench`: `!io !exec` (`time-cmd-reps`), `!io !fs !exec` (`run-ab-bench`).
    - `exp.testkit`: `!fs-ro !try` (`check-assembled`), `!exec` (`compile-aln`).
