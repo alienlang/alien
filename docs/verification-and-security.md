@@ -6,6 +6,7 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 
 ## Table of Contents
 
+- [Why Formal Verification (and Why Lean 4)?](#why-formal-verification-and-why-lean-4)
 1. [Contracts & Inline Refinements](#1-contracts--inline-refinements)
 2. [Mechanized Lean 4 Extraction & `alien --verify`](#2-mechanized-lean-4-extraction--alien---verify)
 3. [Zero-Dependency Native Certifying Verifier (`--verify-native` / `alien-verify`)](#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify)
@@ -13,6 +14,45 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 5. [Static Effect & Capability System (`!caps` / `!dyn`)](#5-static-effect--capability-system-caps--dyn)
 6. [Hardened W^X Sandboxing (Tier 1 & Tier 2)](#6-hardened-wx-sandboxing-tier-1--tier-2)
 7. [Authenticated Loopback TCP Actor Transport (`node-listen` / `node-connect`)](#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect)
+
+---
+
+## Why Formal Verification (and Why Lean 4)?
+
+Most software engineers are used to catching bugs with **unit tests**, **fuzzing**, and **type checkers**. Formal verification solves a different problem: proving that a rule holds for **every possible input**, not just the inputs you tested.
+
+| Approach | What It Guarantees | What It Can Still Miss |
+|---|---|---|
+| **Unit tests** | Specific input/output examples pass. | Untested boundary values, rare combinations, or subtle bugs that tests written by the same author (or AI agent) share blind spots on. |
+| **Fuzzing / property tests** | Thousands or millions of sampled inputs pass. | Rare edge cases (for example, a specific 64-bit boundary, deep AST shape, or rare branch condition) that random search never hits. |
+| **Formal verification (`--verify` / `--verify-native`)** | A mathematical proof that the property holds for **all** valid inputs, checked by a small independent proof kernel. | Bugs in the specification itself (if you specify the wrong requirement) or behavior outside the verified model (see [Model-Fidelity Policy](#model-fidelity-policy)). |
+
+### What Is Lean 4?
+
+**Lean 4** is an open-source theorem prover and programming language. When Alien runs `alien --verify`, it translates your pure Alien functions and contracts into Lean 4 definitions and theorems, then asks Lean's small, independently audited type-checking kernel to verify every step of the proof. If any branch is missing, any assumption is unjustified, or any edge case can violate a postcondition, the kernel rejects it. A result with **`0 sorry`** means the proof has zero skipped steps and zero unproven holes.
+
+### Why It Matters in Practice (Especially for AI Agents)
+
+- **Closing the AI review gap**: AI coding agents can write thousands of lines of code and matching unit tests in minutes, but tests authored by the same agent can silently mirror the same misunderstanding. A proof kernel cannot be talked into passing a buggy branch.
+- **Zero-cost safety invariants**: Proving bounds checks, non-negative quantities, exhaustive `match` handling, termination (`decreases`), and security-filter invariants eliminates whole bug classes statically while adding zero runtime overhead in release builds.
+- **Trusting aggressive compiler optimizations**: With proof-carrying optimization (`alien-opt --emit-lean-proof`), the optimizer emits a machine-checkable proof that each algebraic rewrite preserves the original program's behavior.
+
+### Why Verification Is Practical in Alien (Unlike C, Rust, Go, or Python)
+
+Formal verification has historically been expensive in mainstream languages because you must manually model mutable memory, pointer aliasing, framing conditions (proving a write to `A` did not corrupt `B`), and signed-integer undefined behavior before you can prove anything about your actual logic.
+
+Alien removes that overhead by construction:
+
+- **Strictly immutable & pure by default**: A pure Alien function behaves directly like a mathematical function, with no mutable globals or hidden side effects.
+- **Managed GC & exact integers**: No raw pointer arithmetic, no manual `malloc`/`free`, and no signed `int64_t` overflow undefined behavior.
+- **1-to-1 mechanical extraction**: `alien-lean` translates unmodified pure Alien code straight into Lean 4 in `~3.5 ms`. On the Workload 5 benchmark, verifying the same 7 theorems takes **5.09x less handwritten proof code** (`101` vs `514` LOC) and **53x fewer manual preconditions** (`1` vs `53`) than C11.
+
+### How Tests and Verification Work Together
+
+Formal verification complements tests rather than replacing them:
+
+- Use **formal verification** (`--verify-native` in fast local/CI loops, `--verify` with Lean 4 for high-assurance gates) to lock down core pure logic, invariants, parsers, bounds, security filters, and compiler/optimizer rules across all inputs.
+- Use **unit and integration tests** to check real I/O, network protocols, end-to-end UX, performance, and whether your contracts actually match what users want.
 
 ---
 
@@ -57,7 +97,7 @@ build/alien-lean --self-test
 - Typed scalar `def` -> native **`_typed`** Lean definitions
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
-- On Workload 5 (`bench/verify/`), Alien requires **5.3x less proof LOC** and **53x fewer hypotheses** than C11 (`97 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 theorems).
+- On Workload 5 (`bench/verify/`), Alien requires **5.09x less handwritten proof LOC** and **53x fewer hypotheses** than C11 (`101 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 universal theorems).
 
 *(CLI note: `--verify` does not allow `--xao-cache`, `--backend gas`, or `--backend air*`; `--verify --opt` rejects `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified.)*
 
@@ -105,7 +145,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ## 3. Zero-Dependency Native Certifying Verifier (`--verify-native` / `alien-verify`)
 
-For environments without Lean 4 or Python, Alien ships a pure-Alien certifying formal verifier (`build/alien-verify`, `tools/xa_verify.aln`) with **0 Lean, 0 Python, and 0 libc**.
+For fast local iteration or environments without Lean 4 or Python, Alien ships a pure-Alien certifying formal verifier (`build/alien-verify`, `tools/xa_verify.aln`) with **0 Lean, 0 Python, and 0 libc**. It gives agents sub-second mathematical contract and equivalence checks inside the normal edit-compile loop without external toolchain setup, while keeping a tiny zero-trust proof kernel so bugs in the solver cannot produce false passes.
 
 ```bash
 # Via the alien CLI (--verify --native is an alias for --verify-native)
@@ -127,7 +167,7 @@ build/alien-verify --self-test
 
 ## 4. Proof-Carrying Parallel E-Graph Optimizer (`--opt` / `alien-opt`)
 
-`build/alien-opt` (`tools/xa_opt.aln`) is an optional HAMT-accelerated equality-saturation AST optimizer written in 100% pure Alien (using `!map`, `with-arena`, and **4-chunk `pmap-vec` per-defun parallelism**, running **`1.88x–2.39x` faster**).
+`build/alien-opt` (`tools/xa_opt.aln`) is an optional HAMT-accelerated equality-saturation AST optimizer written in 100% pure Alien (using `!map`, `with-arena`, and **4-chunk `pmap-vec` per-defun parallelism**, running **`1.88x–2.39x` faster**). Unlike conventional optimizing compilers where a miscompilation bug can silently break tested code, `alien-opt` applies formally proved rewrite rules and can emit a Lean 4 certificate proving the optimized AST is equivalent to the input.
 
 ```bash
 # Optimize and emit a kernel-checkable Lean 4 certificate
