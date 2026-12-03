@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w2p_rev_prepend/2, xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lock_codec_routines/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_lc_byte/1, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_sym_lookup/4, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_ptr_routine/0, xa_air_rt_w2p_intern_long_routine/0, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_pool_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_tcp_routines/0, xa_air_rt_w2p_routines/0]).
+-export([xa_air_rt_w2p_rev_prepend/2, xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lock_codec_routines/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_lc_byte/1, xa_air_rt_w2p_cls_binds/2, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_cls_miss/3, xa_air_rt_w2p_sym_lookup/4, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_classes/2, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_pool_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_tcp_routines/0, xa_air_rt_w2p_routines/0]).
 
 %% Stage-0 tail-recursive reverse-prepend helper used to flatten Wave 2 Parallel routine lists.
 xa_air_rt_w2p_rev_prepend(Rxs, Acc) ->
@@ -3900,11 +3900,49 @@ xa_air_rt_w2p_lc_byte(K) ->
         false -> [shl, B, (8 * K)]
     end.
 
+%% Alien-S let* bindings of the 2..4-byte class word lw: with fold, the bytes of bp folded through rt_d_w2p_lc256
+%% (bound as tbl); without, the raw little-endian bytes from i16, i16 + i8 or i32 loads (never past bp + k).
+xa_air_rt_w2p_cls_binds(Fold, K) ->
+    case al_truthy(Fold) of
+        true ->
+            [
+                [tbl, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_w2p_lc256"]]]],
+                [
+                    lw,
+                    i64,
+                    case (K == 2) of
+                        true -> ['or', xa_air_rt_w2p_lc_byte(0), xa_air_rt_w2p_lc_byte(1)];
+                        false -> case (K == 3) of
+                            true -> ['or', ['or', xa_air_rt_w2p_lc_byte(0), xa_air_rt_w2p_lc_byte(1)], xa_air_rt_w2p_lc_byte(2)];
+                            false -> [
+                                'or',
+                                ['or', xa_air_rt_w2p_lc_byte(0), xa_air_rt_w2p_lc_byte(1)],
+                                ['or', xa_air_rt_w2p_lc_byte(2), xa_air_rt_w2p_lc_byte(3)]
+                            ]
+                        end
+                    end
+                ]
+            ];
+        false ->
+            [
+                [
+                    lw,
+                    i64,
+                    case (K == 2) of
+                        true -> [zext, i64, [load, i16, bp, 0]];
+                        false -> case (K == 3) of
+                            true -> ['or', [zext, i64, [load, i16, bp, 0]], [shl, [zext, i64, [load, i8, bp, 2]], 16]];
+                            false -> [zext, i64, [load, i32, bp, 0]]
+                        end
+                    end
+                ]
+            ]
+    end.
+
 %% Alien-S statements probing the symbol table with the hash h bound by the enclosing let*: load the bucket head (a
 %% plain indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), walk the chain to a
-%% node whose hash matches and whose name string nvp satisfies `match` (length at nvp+6, bytes at nvp+14), returning
-%% that symbol, else tail into rt_intern_buf_miss with length `nlen`.
-xa_air_rt_w2p_sym_probe(Match, Nlen) ->
+%% node whose hash matches and whose name nvp satisfies `match` (length at nvp+6, bytes at nvp+14), else run `miss`.
+xa_air_rt_w2p_sym_probe(Match, Miss) ->
     [
         [
             impl,
@@ -3954,13 +3992,21 @@ xa_air_rt_w2p_sym_probe(Match, Nlen) ->
             ],
             ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 24]]
         ],
-        [tailcall, "rt_intern_buf_miss", ['ptr->i64', bp], Nlen, ['and', h, 16383], h]
+        Miss
     ].
 
-%% One lookup of the lowercased word lw (bound last in `binds`, or outside when binds is nil): hash it with the keyed
-%% 128-bit wymix m = wymix(lw ^ seed, y), fold h = m ^ (m >> 32) so the bucket and HAMT low bits see every product
-%% bit, and probe for a name satisfying `match`, missing with length `nlen`.
-xa_air_rt_w2p_sym_lookup(Binds, Y, Match, Nlen) ->
+%% Miss statement of a class lookup: the case-folding lookups (fold) insert through rt_intern_buf_miss with length nlen;
+%% the raw lookups retry the name in their folding twin `twin` (rt_w2p_intern_fold or rt_w2p_intern_long_fold).
+xa_air_rt_w2p_cls_miss(Fold, Nlen, Twin) ->
+    case al_truthy(Fold) of
+        true -> [tailcall, "rt_intern_buf_miss", ['ptr->i64', bp], Nlen, ['and', h, 16383], h];
+        false -> [tailcall, Twin, ['ptr->i64', bp], n]
+    end.
+
+%% One lookup of the word lw (bound last in `binds`, or outside when binds is nil): hash it with the keyed 128-bit
+%% wymix m = wymix(lw ^ seed, y), fold h = m ^ (m >> 32) so the bucket and HAMT low bits see every product bit, and
+%% probe for a name satisfying `match`, else run `miss`.
+xa_air_rt_w2p_sym_lookup(Binds, Y, Match, Miss) ->
     ['let*' | [xa_air_rt_w2p_append(
     Binds,
     [
@@ -3971,21 +4017,206 @@ xa_air_rt_w2p_sym_lookup(Binds, Y, Match, Nlen) ->
         [h, i64, ['xor', hm, [shr, hm, 32]]],
         [cur, i64, 0]
     ]
-) | xa_air_rt_w2p_sym_probe(Match, Nlen)]].
+) | xa_air_rt_w2p_sym_probe(Match, Miss)]].
 
 %% Match test of the 1..7-byte classes: the stored name has length nlen and its word `sword` equals lw.
 xa_air_rt_w2p_sym_match(Nlen, Sword) ->
     ['and', ['==', [load, i64, nvp, 6], Nlen], ['==', Sword, lw]].
 
-%% rt_intern_buf_ptr, the zero-alloc lock-free lookup behind every interning entry (0 goes to rt_w2p_intern_empty,
-%% n >= 8 to rt_intern_buf_long). n in 1..7 folds the input into one lowercased word lw (1..4: exact little-endian
-%% bytes through rt_d_w2p_lc256; 5..7: SWAR-lowercased u32 pair at 0 and n-4), hashes it with the keyed 128-bit wymix
-%% m = wymix(lw ^ seed, seed + K + n) (K = 0x7f4a7c15), h = m ^ (m >> 32), and compares the same word of the stored
-%% lowercase name (the 3-byte class reads its NUL terminator as the fourth byte); each class probes frameless.
-xa_air_rt_w2p_intern_ptr_routine() ->
+%% Alien-S dispatch over the length classes of the n-byte name at bp (0: rt_w2p_intern_empty; n >= 8: `long`). n in
+%% 1..7 hashes one word lw (1..4: little-endian bytes; 5..7: u32 pair at 0 and n-4) as m = wymix(lw ^ seed, seed + K +
+%% n), h = m ^ (m >> 32), and compares that word of the stored lowercase name (3 bytes: plus its NUL). With fold lw is
+%% lowercased first and a miss inserts; raw, a lowercase name (same hash) hits directly and a miss retries folded.
+xa_air_rt_w2p_intern_classes(Fold, Long) ->
+    [
+        'if',
+        ['u<', n, 4],
+        [
+            'if',
+            ['==', n, 3],
+            xa_air_rt_w2p_sym_lookup(
+                xa_air_rt_w2p_cls_binds(Fold, 3),
+                ['+', seed, 2135587864],
+                xa_air_rt_w2p_sym_match(3, [zext, i64, [load, i32, nvp, 14]]),
+                xa_air_rt_w2p_cls_miss(Fold, 3, "rt_w2p_intern_fold")
+            ),
+            [
+                'if',
+                ['==', n, 2],
+                xa_air_rt_w2p_sym_lookup(
+                    xa_air_rt_w2p_cls_binds(Fold, 2),
+                    ['+', seed, 2135587863],
+                    xa_air_rt_w2p_sym_match(2, ['and', [zext, i64, [load, i32, nvp, 14]], 65535]),
+                    xa_air_rt_w2p_cls_miss(Fold, 2, "rt_w2p_intern_fold")
+                ),
+                [
+                    'if',
+                    ['==', n, 0],
+                    [tailcall, "rt_w2p_intern_empty", ['ptr->i64', bp]],
+                    [
+                        'let',
+                        [
+                            [
+                                lw,
+                                i64,
+                                case al_truthy(Fold) of
+                                    true ->
+                                        [
+                                            zext,
+                                            i64,
+                                            [
+                                                loadx,
+                                                i8,
+                                                ['i64->ptr', ['val->i64', [data, "rt_d_w2p_lc256"]]],
+                                                [zext, i64, [load, i8, bp, 0]],
+                                                1,
+                                                0
+                                            ]
+                                        ];
+                                    false -> [zext, i64, [load, i8, bp, 0]]
+                                end
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', lw, 116],
+                            [
+                                'let',
+                                [[tv, i64, ['val->i64', [true]]]],
+                                ['if', ['and', ['!=', tv, 0], ['!=', tv, 7]], [ret, ['i64->val', tv]]]
+                            ]
+                        ],
+                        xa_air_rt_w2p_sym_lookup(
+                            nil,
+                            ['+', seed, 2135587862],
+                            xa_air_rt_w2p_sym_match(1, [zext, i64, [load, i8, nvp, 14]]),
+                            xa_air_rt_w2p_cls_miss(Fold, 1, "rt_w2p_intern_fold")
+                        )
+                    ]
+                ]
+            ]
+        ],
+        [
+            'if',
+            ['u>=', n, 8],
+            Long,
+            [
+                'if',
+                ['==', n, 4],
+                xa_air_rt_w2p_sym_lookup(
+                    xa_air_rt_w2p_cls_binds(Fold, 4),
+                    ['+', seed, 2135587865],
+                    xa_air_rt_w2p_sym_match(4, [zext, i64, [load, i32, nvp, 14]]),
+                    xa_air_rt_w2p_cls_miss(Fold, 4, "rt_w2p_intern_fold")
+                ),
+                xa_air_rt_w2p_sym_lookup(
+                    case al_truthy(Fold) of
+                        true ->
+                            [[
+                        w,
+                        i64,
+                        ['or', [zext, i64, [load, i32, bp, 0]], [shl, [zext, i64, [load, i32, ['ptr+', bp, n], -4]], 32]]
+                    ] | xa_air_rt_w2p_lc_binds(w, t1, lw)];
+                        false ->
+                            [
+                                [
+                                    lw,
+                                    i64,
+                                    ['or', [zext, i64, [load, i32, bp, 0]], [shl, [zext, i64, [load, i32, ['ptr+', bp, n], -4]], 32]]
+                                ]
+                            ]
+                    end,
+                    ['+', ['+', seed, n], 2135587861],
+                    xa_air_rt_w2p_sym_match(
+                        n,
+                        ['or', [zext, i64, [load, i32, nvp, 14]], [shl, [zext, i64, [load, i32, ['ptr+', nvp, n], 10]], 32]]
+                    ),
+                    xa_air_rt_w2p_cls_miss(Fold, n, "rt_w2p_intern_fold")
+                )
+            ]
+        ]
+    ].
+
+%% rt_intern_buf_ptr (fold nil), the zero-alloc lock-free lookup behind every interning entry, and its case-folding
+%% twin rt_w2p_intern_fold (fold t): the length classes, with n >= 8 going to rt_intern_buf_long (resp. its twin
+%% rt_w2p_intern_long_fold).
+xa_air_rt_w2p_intern_ptr_routine(Fold) ->
     [
         routine,
-        "rt_intern_buf_ptr",
+        case al_truthy(Fold) of
+            true -> "rt_w2p_intern_fold";
+            false -> "rt_intern_buf_ptr"
+        end,
+        [[buf, i64], [n, i64]],
+        '->',
+        [val],
+        [attrs, noguard],
+        [
+            'let',
+            [[bp, ptr, ['i64->ptr', buf]]],
+            xa_air_rt_w2p_intern_classes(
+                Fold,
+                [
+                    tailcall,
+                    case al_truthy(Fold) of
+                        true -> "rt_w2p_intern_long_fold";
+                        false -> "rt_intern_buf_long"
+                    end,
+                    ['ptr->i64', bp],
+                    n
+                ]
+            )
+        ]
+    ].
+
+%% rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless checks for a string s and fixnums
+%% 0 <= i <= j <= len, j - i <= 512 (s + 14 is 8-aligned iff s is a string; j - i u> j iff i < 0 or i > j), then
+%% rt_intern_buf_ptr; slices, errors and longer ranges take rt_w2p_srsym_slow with the same three values.
+xa_air_rt_w2p_srsym_routine() ->
+    [
+        routine,
+        "rt_str_range_to_sym",
+        [[s, val], [i, val], [j, val]],
+        '->',
+        [val],
+        [attrs, noguard],
+        [
+            'let*',
+            [[p, i64, ['+', ['val->i64', s], 14]], [wi, i64, ['val->i64', i]], [wj, i64, ['val->i64', j]]],
+            [
+                'if',
+                ['!=', ['and', ['or', p, ['or', wi, wj]], 7], 0],
+                [tailcall, "rt_w2p_srsym_slow", ['i64->val', ['-', p, 14]], ['i64->val', wi], ['i64->val', wj]]
+            ],
+            [
+                'let*',
+                [[si, i64, [sar, wi, 3]], [sj, i64, [sar, wj, 3]], [n, i64, ['-', sj, si]]],
+                [
+                    'if',
+                    ['or', ['u>', sj, [load, i64, ['i64->ptr', p], -8]], ['u>', n, sj], ['u>', n, 512]],
+                    [
+                        tailcall,
+                        "rt_w2p_srsym_slow",
+                        ['i64->val', ['-', p, 14]],
+                        ['i64->val', [shl, si, 3]],
+                        ['i64->val', [shl, sj, 3]]
+                    ]
+                ],
+                [tailcall, "rt_intern_buf_ptr", ['+', p, si], n]
+            ]
+        ]
+    ].
+
+%% rt_intern_buf_long (fold nil) and its case-folding twin rt_w2p_intern_long_fold (fold t), the 8..16-byte lookups
+%% (n >= 17: rt_w2p_intern_xlong, resp. its twin): qwords lw = q[0], b = q[n-8] (folded by the twin) hash as m =
+%% wymix(lw ^ seed, b ^ (seed + K + n)), h = m ^ (m >> 32); the twin inserts on a miss, the raw lookup retries folded.
+xa_air_rt_w2p_intern_long_routine(Fold) ->
+    [
+        routine,
+        case al_truthy(Fold) of
+            true -> "rt_w2p_intern_long_fold";
+            false -> "rt_intern_buf_long"
+        end,
         [[buf, i64], [n, i64]],
         '->',
         [val],
@@ -3995,141 +4226,26 @@ xa_air_rt_w2p_intern_ptr_routine() ->
             [[bp, ptr, ['i64->ptr', buf]]],
             [
                 'if',
-                ['u<', n, 4],
+                ['u>', n, 16],
                 [
-                    'if',
-                    ['u<', n, 2],
-                    [
-                        'if',
-                        ['==', n, 0],
-                        [tailcall, "rt_w2p_intern_empty", ['ptr->i64', bp]],
-                        [
-                            'let',
-                            [
-                                [
-                                    lw,
-                                    i64,
-                                    [
-                                        zext,
-                                        i64,
-                                        [
-                                            loadx,
-                                            i8,
-                                            ['i64->ptr', ['val->i64', [data, "rt_d_w2p_lc256"]]],
-                                            [zext, i64, [load, i8, bp, 0]],
-                                            1,
-                                            0
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            [
-                                'if',
-                                ['==', lw, 116],
-                                [
-                                    'let',
-                                    [[tv, i64, ['val->i64', [true]]]],
-                                    ['if', ['and', ['!=', tv, 0], ['!=', tv, 7]], [ret, ['i64->val', tv]]]
-                                ]
-                            ],
-                            xa_air_rt_w2p_sym_lookup(
-                                nil,
-                                ['+', seed, 2135587862],
-                                xa_air_rt_w2p_sym_match(1, [zext, i64, [load, i8, nvp, 14]]),
-                                1
-                            )
-                        ]
-                    ],
-                    [
-                        'if',
-                        ['==', n, 2],
-                        xa_air_rt_w2p_sym_lookup(
-                            [
-                                [tbl, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_w2p_lc256"]]]],
-                                [lw, i64, ['or', xa_air_rt_w2p_lc_byte(0), xa_air_rt_w2p_lc_byte(1)]]
-                            ],
-                            ['+', seed, 2135587863],
-                            xa_air_rt_w2p_sym_match(2, ['and', [zext, i64, [load, i32, nvp, 14]], 65535]),
-                            2
-                        ),
-                        xa_air_rt_w2p_sym_lookup(
-                            [
-                                [tbl, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_w2p_lc256"]]]],
-                                [
-                                    lw,
-                                    i64,
-                                    ['or', ['or', xa_air_rt_w2p_lc_byte(0), xa_air_rt_w2p_lc_byte(1)], xa_air_rt_w2p_lc_byte(2)]
-                                ]
-                            ],
-                            ['+', seed, 2135587864],
-                            xa_air_rt_w2p_sym_match(3, [zext, i64, [load, i32, nvp, 14]]),
-                            3
-                        )
-                    ]
-                ],
-                [
-                    'if',
-                    ['u>=', n, 8],
-                    [tailcall, "rt_intern_buf_long", ['ptr->i64', bp], n],
-                    [
-                        'if',
-                        ['==', n, 4],
-                        xa_air_rt_w2p_sym_lookup(
-                            [
-                                [tbl, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_w2p_lc256"]]]],
-                                [
-                                    lw,
-                                    i64,
-                                    [
-                                        'or',
-                                        ['or', xa_air_rt_w2p_lc_byte(0), xa_air_rt_w2p_lc_byte(1)],
-                                        ['or', xa_air_rt_w2p_lc_byte(2), xa_air_rt_w2p_lc_byte(3)]
-                                    ]
-                                ]
-                            ],
-                            ['+', seed, 2135587865],
-                            xa_air_rt_w2p_sym_match(4, [zext, i64, [load, i32, nvp, 14]]),
-                            4
-                        ),
-                        xa_air_rt_w2p_sym_lookup(
-                            [[
-                                w,
-                                i64,
-                                ['or', [zext, i64, [load, i32, bp, 0]], [shl, [zext, i64, [load, i32, ['ptr+', bp, n], -4]], 32]]
-                            ] | xa_air_rt_w2p_lc_binds(w, t1, lw)],
-                            ['+', ['+', seed, n], 2135587861],
-                            xa_air_rt_w2p_sym_match(
-                                n,
-                                ['or', [zext, i64, [load, i32, nvp, 14]], [shl, [zext, i64, [load, i32, ['ptr+', nvp, n], 10]], 32]]
-                            ),
-                            n
-                        )
-                    ]
+                    tailcall,
+                    case al_truthy(Fold) of
+                        true -> "rt_w2p_intern_xlong_fold";
+                        false -> "rt_w2p_intern_xlong"
+                    end,
+                    ['ptr->i64', bp],
+                    n
                 ]
-            ]
-        ]
-    ].
-
-%% rt_intern_buf_long, the 8..16-byte lookup (only rt_intern_buf_ptr calls it, with n >= 8; n >= 17 goes to
-%% rt_w2p_intern_xlong): the overlapping qwords lw = L(q[0]) and b = L(q[n-8]) hash as m = wymix(lw ^ seed, b ^ (seed
-%% + K + n)), h = m ^ (m >> 32), and match the stored lowercase name's same two qwords, so the compare folds case.
-xa_air_rt_w2p_intern_long_routine() ->
-    [
-        routine,
-        "rt_intern_buf_long",
-        [[buf, i64], [n, i64]],
-        '->',
-        [val],
-        [attrs, noguard],
-        [
-            'let',
-            [[bp, ptr, ['i64->ptr', buf]]],
-            ['if', ['u>', n, 16], [tailcall, "rt_w2p_intern_xlong", ['ptr->i64', bp], n]],
+            ],
             xa_air_rt_w2p_sym_lookup(
-                [[wa, i64, [load, i64, bp, 0]] | xa_air_rt_w2p_append(
+                case al_truthy(Fold) of
+                    true ->
+                        [[wa, i64, [load, i64, bp, 0]] | xa_air_rt_w2p_append(
                     xa_air_rt_w2p_lc_binds(wa, ta, lw),
                     [[wb, i64, [load, i64, ['ptr+', bp, n], -8]] | xa_air_rt_w2p_lc_binds(wb, tb, b)]
-                )],
+                )];
+                    false -> [[lw, i64, [load, i64, bp, 0]], [b, i64, [load, i64, ['ptr+', bp, n], -8]]]
+                end,
                 ['xor', b, ['+', ['+', seed, n], 2135587861]],
                 [
                     'and',
@@ -4137,14 +4253,56 @@ xa_air_rt_w2p_intern_long_routine() ->
                     ['==', [load, i64, nvp, 14], lw],
                     ['==', [load, i64, ['ptr+', nvp, n], 6], b]
                 ],
-                n
+                xa_air_rt_w2p_cls_miss(Fold, n, "rt_w2p_intern_long_fold")
             )
         ]
     ].
 
-%% rt_w2p_sym_hash, the keyed 128-bit wymix hash of names of n >= 17 bytes (rt_w2p_intern_xlong and the cold
-%% string->symbol path; shorter names would read before buf): acc = seed + K + n absorbs each qword before the final
-%% 16 bytes as acc = wymix(acc, L(q) ^ seed), then m = wymix(L(q[n-16]) ^ seed, L(q[n-8]) ^ acc), h = m ^ (m >> 32).
+%% Final let* bindings of the n >= 17-byte hash, from the last two qwords la and lb and the absorbed acc.
+xa_air_rt_w2p_sym_hash_tail() ->
+    [
+        [xa, i64, ['xor', la, seed]],
+        [yb, i64, ['xor', lb, acc]],
+        [hm, i64, ['xor', ['*', xa, yb], [umulh, xa, yb]]],
+        [h, i64, ['xor', hm, [shr, hm, 32]]]
+    ].
+
+%% Alien-S let* binding h, the keyed wymix hash of the n >= 17-byte name at buf, around `body`: acc = seed + K + n
+%% absorbs each qword before the last 16 bytes as acc = wymix(acc, q ^ seed), then m = wymix(q[n-16] ^ seed, q[n-8] ^
+%% acc), h = m ^ (m >> 32). With fold each q is lowercased first (the stored hash a lowercase name also gets raw).
+xa_air_rt_w2p_sym_hash_let(Fold, Body) ->
+    [
+        'let*',
+        [
+            [seed, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
+            [acc, i64, ['+', ['+', seed, n], 2135587861]],
+            [p, i64, buf],
+            [e, i64, ['+', buf, ['-', n, 16]]]
+        ],
+        [
+            while,
+            ['u<', p, e],
+            [
+                'let*',
+                case al_truthy(Fold) of
+                    true -> [[w, i64, [load, i64, ['i64->ptr', p], 0]] | xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(w, t1, lw), [[x, i64, ['xor', lw, seed]]])];
+                    false -> [[x, i64, ['xor', [load, i64, ['i64->ptr', p], 0], seed]]]
+                end,
+                ['set!', acc, ['xor', ['*', acc, x], [umulh, acc, x]]],
+                ['set!', p, ['+', p, 8]]
+            ]
+        ],
+        ['let*' | [case al_truthy(Fold) of
+            true ->
+                [[wa, i64, [load, i64, ['i64->ptr', e], 0]] | xa_air_rt_w2p_append(
+            xa_air_rt_w2p_lc_binds(wa, ta, la),
+            [[wb, i64, [load, i64, ['i64->ptr', e], 8]] | xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(wb, tb, lb), xa_air_rt_w2p_sym_hash_tail())]
+        )];
+            false -> [[la, i64, [load, i64, ['i64->ptr', e], 0]] | [[lb, i64, [load, i64, ['i64->ptr', e], 8]] | xa_air_rt_w2p_sym_hash_tail()]]
+        end | Body]]
+    ].
+
+%% rt_w2p_sym_hash, the case-folding n >= 17-byte name hash (rt_w2p_intern_xlong_fold and the cold string->symbol path).
 xa_air_rt_w2p_sym_hash_routine() ->
     [
         routine,
@@ -4153,45 +4311,106 @@ xa_air_rt_w2p_sym_hash_routine() ->
         '->',
         [i64],
         [attrs, noguard],
-        [
-            'let*',
-            [
-                [seed, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
-                [acc, i64, ['+', ['+', seed, n], 2135587861]],
-                [p, i64, buf],
-                [e, i64, ['+', buf, ['-', n, 16]]]
-            ],
-            [
-                while,
-                ['u<', p, e],
-                [
-                    'let*',
-                    [[w, i64, [load, i64, ['i64->ptr', p], 0]] | xa_air_rt_w2p_append(xa_air_rt_w2p_lc_binds(w, t1, lw), [[x, i64, ['xor', lw, seed]]])],
-                    ['set!', acc, ['xor', ['*', acc, x], [umulh, acc, x]]],
-                    ['set!', p, ['+', p, 8]]
-                ]
-            ],
-            [
-                'let*',
-                [[wa, i64, [load, i64, ['i64->ptr', e], 0]] | xa_air_rt_w2p_append(
-                    xa_air_rt_w2p_lc_binds(wa, ta, la),
-                    [[wb, i64, [load, i64, ['i64->ptr', e], 8]] | xa_air_rt_w2p_append(
-                        xa_air_rt_w2p_lc_binds(wb, tb, lb),
-                        [
-                            [xa, i64, ['xor', la, seed]],
-                            [yb, i64, ['xor', lb, acc]],
-                            [hm, i64, ['xor', ['*', xa, yb], [umulh, xa, yb]]]
-                        ]
-                    )]
-                )],
-                [ret, ['xor', hm, [shr, hm, 32]]]
-            ]
-        ]
+        xa_air_rt_w2p_sym_hash_let(true, [[ret, h]])
     ].
 
-%% Returns the symbol interning fast paths: rt_intern_buf_ptr and its length classes (rt_w2p_intern_empty,
-%% rt_intern_buf_long, rt_w2p_intern_xlong with rt_w2p_sym_hash and the case-folding rt_w2p_intern_ci), rt_intern_buf,
-%% and string->symbol (rt_b_string_to_symbol with its cold and error paths).
+%% rt_w2p_intern_xlong, the frameless n >= 17 lookup: the raw (unfolded) hash inline, then an exact qword compare
+%% against the first node whose hash and length match; a failed compare or no such node retries the name in the
+%% case-folding rt_w2p_intern_xlong_fold.
+xa_air_rt_w2p_intern_xlong_routine() ->
+    [
+        routine,
+        "rt_w2p_intern_xlong",
+        [[buf, i64], [n, i64]],
+        '->',
+        [val],
+        [attrs, noguard],
+        xa_air_rt_w2p_sym_hash_let(
+            nil,
+            [
+                [
+                    'let',
+                    [[bp, ptr, ['i64->ptr', buf]], [cur, i64, 0]],
+                    [
+                        impl,
+                        [
+                            'x86-64',
+                            [
+                                'set!',
+                                cur,
+                                [
+                                    loadx,
+                                    i64,
+                                    ['i64->ptr', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                                    ['and', h, 16383],
+                                    8,
+                                    0
+                                ]
+                            ]
+                        ],
+                        [
+                            portable,
+                            [
+                                'set!',
+                                cur,
+                                [
+                                    'load-acq',
+                                    i64,
+                                    [
+                                        'i64->ptr',
+                                        ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0], [shl, ['and', h, 16383], 3]]
+                                    ],
+                                    0
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        while,
+                        ['!=', cur, 0],
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', cur], 16], h],
+                            [
+                                'let',
+                                [[nvp, ptr, ['i64->ptr', [load, i64, ['i64->ptr', cur], 8]]]],
+                                [
+                                    'if',
+                                    ['==', [load, i64, nvp, 6], n],
+                                    [
+                                        'let',
+                                        [[j, i64, 0], [jn, i64, [shr, ['-', n, 1], 3]]],
+                                        [
+                                            while,
+                                            ['<', j, jn],
+                                            [
+                                                'if',
+                                                ['!=', [loadx, i64, bp, j, 8, 0], [loadx, i64, nvp, j, 8, 14]],
+                                                [tailcall, "rt_w2p_intern_xlong_fold", ['ptr->i64', bp], n]
+                                            ],
+                                            ['set!', j, ['+', j, 1]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', [load, i64, ['ptr+', bp, n], -8], [load, i64, ['ptr+', nvp, n], 6]],
+                                            [ret, ['i64->val', ['+', cur, 3]]]
+                                        ],
+                                        [tailcall, "rt_w2p_intern_xlong_fold", ['ptr->i64', bp], n]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['set!', cur, ['load-acq', i64, ['i64->ptr', cur], 24]]
+                    ],
+                    [tailcall, "rt_w2p_intern_xlong_fold", ['ptr->i64', bp], n]
+                ]
+            ]
+        )
+    ].
+
+%% Returns the symbol interning fast paths: rt_intern_buf_ptr, rt_intern_buf_long and rt_w2p_intern_xlong with their
+%% case-folding twins (rt_w2p_sym_hash, rt_w2p_intern_ci), rt_w2p_intern_empty, rt_intern_buf, string->symbol (with
+%% its cold and error paths) and the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
 xa_air_rt_w2p_sym_routines() ->
     [xa_air_rt_w2p_sym_hash_routine() | xa_air_rt_w2p_append(
     [
@@ -4210,7 +4429,7 @@ xa_air_rt_w2p_sym_routines() ->
         ],
         [
             routine,
-            "rt_w2p_intern_xlong",
+            "rt_w2p_intern_xlong_fold",
             [[buf, i64], [n, i64]],
             '->',
             [val],
@@ -4303,9 +4522,14 @@ xa_air_rt_w2p_sym_routines() ->
         [
             'let',
             [[bp, ptr, ['i64->ptr', buf]], [lw, i64, 0]],
-            xa_air_rt_w2p_sym_lookup(nil, ['+', seed, 2135587861], ['==', [load, i64, nvp, 6], 0], 0)
+            xa_air_rt_w2p_sym_lookup(
+                nil,
+                ['+', seed, 2135587861],
+                ['==', [load, i64, nvp, 6], 0],
+                xa_air_rt_w2p_cls_miss(true, 0, nil)
+            )
         ]
-    ] | [xa_air_rt_w2p_intern_long_routine() | [xa_air_rt_w2p_intern_ptr_routine() | [
+    ] | [xa_air_rt_w2p_intern_xlong_routine() | [xa_air_rt_w2p_intern_long_routine(true) | [xa_air_rt_w2p_intern_long_routine(nil) | [xa_air_rt_w2p_intern_ptr_routine(true) | [xa_air_rt_w2p_intern_ptr_routine(nil) | [xa_air_rt_w2p_srsym_routine() | [
         [
             routine,
             "rt_intern_buf",
@@ -4376,8 +4600,83 @@ xa_air_rt_w2p_sym_routines() ->
                     [ret, ['i64->val', ['or', p, 3]]]
                 ]
             ]
+        ],
+        [
+            routine,
+            "rt_w2p_srsym_slow",
+            [[s, val], [i, val], [j, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[wi, i64, ['val->i64', i]], [wj, i64, ['val->i64', j]]],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wi, 7], 0], ['!=', ['and', wj, 7], 0]],
+                    [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                ],
+                [
+                    'let*',
+                    [
+                        [si, i64, [sar, wi, 3]],
+                        [sj, i64, [sar, wj, 3]],
+                        [ws, i64, ['val->i64', s]],
+                        [ts, i64, ['and', ws, 7]],
+                        [slen, i64, 0],
+                        [is_slice, i64, 0]
+                    ],
+                    [
+                        'if',
+                        ['==', ts, 2],
+                        ['set!', slen, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]],
+                        [
+                            'if',
+                            ['and', ['==', ts, 5], ['==', ['and', [load, i64, ['i64->ptr', ['-', ws, 5]], 0], 248], 200]],
+                            [progn, ['set!', slen, [load, i64, ['i64->ptr', ['-', ws, 5]], 24]], ['set!', is_slice, 1]],
+                            [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<', si, 0], ['>', si, sj], ['>', sj, slen]],
+                        [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
+                    ],
+                    [
+                        'let',
+                        [[rlen, i64, ['-', sj, si]]],
+                        [
+                            'if',
+                            ['<=', rlen, 512],
+                            [
+                                'let',
+                                [[src, i64, 0]],
+                                [
+                                    'if',
+                                    ['==', is_slice, 0],
+                                    ['set!', src, ['+', ['+', ['-', ['val->i64', s], 2], 16], si]],
+                                    [
+                                        'let*',
+                                        [
+                                            [sp, ptr, ['i64->ptr', ['-', ['val->i64', s], 5]]],
+                                            [bstr, val, [load, val, sp, 8]],
+                                            [off, i64, [load, i64, sp, 16]]
+                                        ],
+                                        ['set!', src, ['+', ['+', ['-', ['val->i64', bstr], 2], ['+', 16, off]], si]]
+                                    ]
+                                ],
+                                [tailcall, "rt_intern_buf_ptr", src, rlen]
+                            ],
+                            [
+                                'let',
+                                [[tmp, val, [call, "rt_str_range_to_str", s, i, j]]],
+                                [tailcall, "rt_b_string_to_symbol", tmp]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
         ]
-    ]]]]
+    ]]]]]]]]
 )].
 
 %% Returns Wave 2 Parallel work-stealing thread pool, task/future execution with catch barriers,
@@ -11318,6 +11617,10 @@ xa_air_rt_w2p_routines() ->
     ).
 
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
 
 al_car([H | _]) -> H;
 al_car(_) -> nil.

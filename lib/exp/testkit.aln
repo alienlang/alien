@@ -8,8 +8,13 @@
           skip-scan skip-tools
           expect-eq expect-contains expect-rc)
 
+  ;; Ordered list of strings for tool names, commands, and diagnostic messages.
   (type StrList (list str))
+
+  ;; Assertion or assembly-check result vector carrying pass status and details.
   (type CheckRes (vec any))
+
+  ;; Tagged file-read result pair: `(t . content)` on success, `(nil . err-msg)` on failure.
   (type ReadResult (pair bool str))
 
   ;; -------------------------------------------------------------------------

@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Bitwise operations do not truncate a full BigInt operand to fixnum.
+(def main () (fxand (+ 1152921504606846975 1) 255))

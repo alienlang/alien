@@ -35,6 +35,7 @@
           "  --prune                Remove stale rendered files for deleted .aln sources (default)"
           "  --no-prune             Do not remove stale rendered files"
           "  -q, --quiet            Suppress summary output (errors still go to stderr)"
+          "  Run from the repository root."
           "  -h, --help             Show this help message")
     "\n"))
 
@@ -135,6 +136,10 @@
       (if (and (stringp v) (fx> (len v) 0)) v default))
     default))
 
+;; Reject a missing value before a following flag; dash-prefixed paths can use --option=VALUE.
+(def rs-missing-value-p (args)
+  (or (null args) (equal (car args) "") (s/starts-with (car args) "-")))
+
 ;; Tail-recursively parses render-src CLI flags, enforcing non-empty option values and last-flag-wins pruning.
 (def rs-parse-args-loop (args opts)
   (if (null args)
@@ -154,7 +159,7 @@
         ((or (equal tok "-q") (equal tok "--quiet"))
          (rs-parse-args-loop rest (put opts "quiet" t)))
         ((or (equal tok "-j") (equal tok "--jobs"))
-         (if (or (null rest) (fx= (len (car rest)) 0))
+         (if (rs-missing-value-p rest)
            (cli/err (cat "missing value for " tok))
            (rs-parse-args-loop (cdr rest) (put opts "jobs" (car rest)))))
         ((s/starts-with tok "--jobs=")
@@ -165,7 +170,7 @@
         ((and (s/starts-with tok "-j") (fx> nt 2))
          (rs-parse-args-loop rest (put opts "jobs" (sub tok 2 nt))))
         ((equal tok "--langs")
-         (if (or (null rest) (fx= (len (car rest)) 0))
+         (if (rs-missing-value-p rest)
            (cli/err "missing value for --langs")
            (rs-parse-args-loop (cdr rest) (put opts "langs" (car rest)))))
         ((s/starts-with tok "--langs=")
@@ -174,7 +179,7 @@
              (cli/err "missing value for --langs")
              (rs-parse-args-loop rest (put opts "langs" v)))))
         ((equal tok "--out-dir")
-         (if (or (null rest) (fx= (len (car rest)) 0))
+         (if (rs-missing-value-p rest)
            (cli/err "missing value for --out-dir")
            (rs-parse-args-loop (cdr rest) (put opts "out-dir" (car rest)))))
         ((s/starts-with tok "--out-dir=")
@@ -183,7 +188,7 @@
              (cli/err "missing value for --out-dir")
              (rs-parse-args-loop rest (put opts "out-dir" v)))))
         ((equal tok "--stamp-dir")
-         (if (or (null rest) (fx= (len (car rest)) 0))
+         (if (rs-missing-value-p rest)
            (cli/err "missing value for --stamp-dir")
            (rs-parse-args-loop (cdr rest) (put opts "stamp-dir" (car rest)))))
         ((s/starts-with tok "--stamp-dir=")
@@ -192,7 +197,7 @@
              (cli/err "missing value for --stamp-dir")
              (rs-parse-args-loop rest (put opts "stamp-dir" v)))))
         ((equal tok "--render-bin")
-         (if (or (null rest) (fx= (len (car rest)) 0))
+         (if (rs-missing-value-p rest)
            (cli/err "missing value for --render-bin")
            (rs-parse-args-loop (cdr rest) (put opts "render-bin" (car rest)))))
         ((s/starts-with tok "--render-bin=")
@@ -763,7 +768,7 @@
       (t w))))
 
 ;; Executes the validated render pipeline: directory setup, hashing, LPT waves, optional pruning, and summary.
-(def rs-run-pipeline (jobs langs out-dir-raw stamp-dir-raw render-bin force prune quiet) (!io !fs !exec !actors !try)
+(def rs-run-pipeline (jobs langs sources out-dir-raw stamp-dir-raw render-bin force prune quiet) (!io !fs !exec !actors !try)
   (let* ((out-dir (path/strip-trailing-slash out-dir-raw))
          (stamp-dir (path/strip-trailing-slash stamp-dir-raw))
          (langs-canon (string-join langs " "))
@@ -785,7 +790,6 @@
                  (if (not (cli/ok-p r-bsha))
                    (rs-die (cdr r-bsha))
                    (let* ((render-sha (cdr r-bsha))
-                          (sources (rs-discover-sources))
                           (total (length sources))
                           (sets (rs-build-active-sets-loop sources (make-map) (make-map)))
                           (sources-set (car sets))
@@ -864,11 +868,8 @@
               ((not (cli/ok-p langs-res))
                (rs-die (cdr langs-res)))
               (t
-               (rs-run-pipeline jobs
-                                (cdr langs-res)
-                                out-dir-raw
-                                stamp-dir-raw
-                                render-bin
-                                (get opts "force")
-                                (get opts "prune")
-                                (get opts "quiet"))))))))))
+               (let ((sources (rs-discover-sources)))
+                 (if (null sources)
+                   (rs-die "no renderable sources found; run from the repository root")
+                   (rs-run-pipeline jobs (cdr langs-res) sources out-dir-raw stamp-dir-raw render-bin
+                                    (get opts "force") (get opts "prune") (get opts "quiet"))))))))))))

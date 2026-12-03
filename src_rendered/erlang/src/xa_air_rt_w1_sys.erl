@@ -578,7 +578,7 @@ xa_air_rt_w1s_hof_routines() ->
             [
                 'let',
                 [[wv, i64, ['val->i64', v]], [wi, i64, ['val->i64', idx]]],
-                ['if', ['!=', ['and', wv, 7], 5], [progn, ['call-void', "rt_err_not_vec"], [ret, [nil]]]],
+                ['if', ['!=', ['and', wv, 7], 5], [tailcall, "rt_b_vec_set", v, idx, val_v]],
                 [
                     'if',
                     ['!=', ['and', [load, i64, ['i64->ptr', ['-', wv, 5]], 0], 248], 104],
@@ -595,7 +595,7 @@ xa_air_rt_w1s_hof_routines() ->
                         [lo, i64, ['if', ['and', ['>', ad, 0], ['u>', ab, ns]], ab, ns]]
                     ],
                     ['if', ['or', ['u<', obj, lo], ['u>=', obj, ne]], [tailcall, "rt_b_vec_set", v, idx, val_v]],
-                    ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]],
+                    ['if', ['!=', ['and', wi, 7], 0], [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]],
                     [
                         'let*',
                         [[n, i64, [load, i64, ['i64->ptr', obj], 8]], [i, i64, [sar, wi, 3]]],

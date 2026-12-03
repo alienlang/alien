@@ -363,14 +363,14 @@ Strings in Alien are arbitrary immutable byte sequences; `bytes-*` provides SSE2
 | `bytes-skip-ws` | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
 | `bytes-scan-atom` | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
 | `bytes-find-byte` | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
-| `bytes-byte` | `(bytes-byte n)` | `pure` | Encode low 8 bits of `n` as a 1-byte string. |
-| `bytes-u32` | `(bytes-u32 n)` | `pure` | Encode unsigned 32-bit integer `n` as a 4-byte little-endian string. |
-| `bytes-u64` | `(bytes-u64 n)` | `pure` | Encode unsigned 64-bit integer `n` as an 8-byte little-endian string. |
+| `bytes-byte` | `(bytes-byte n)` | `pure` | Encode the low 8 bits of an exact integer as a 1-byte string. |
+| `bytes-u32` | `(bytes-u32 n)` | `pure` | Encode the low 32 bits of an exact integer as a 4-byte little-endian string. |
+| `bytes-u64` | `(bytes-u64 n)` | `pure` | Encode the low 64 bits of an exact integer as an 8-byte little-endian string. |
 | `bytes-u32-at` | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
 | `bytes-u64-at` | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
 | `bytes-i64-at` | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
 | `bytes-concat` | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
-| `bytes-patch-u32` | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the 4-byte little-endian `u32` at `idx` replaced by `val`. |
+| `bytes-patch-u32` | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
 | `bytes-write-file` | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
 
 ---

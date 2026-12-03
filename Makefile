@@ -6,6 +6,10 @@
 CC ?= cc
 COMPILER ?= build/alien-compiler
 BOOTSTRAP_BIN ?= build/alien-compiler
+# GNU make splits prerequisite lists on spaces even when the recipe quotes the path.
+empty :=
+space := $(empty) $(empty)
+compiler-prereq = $(subst $(space),\$(space),$(COMPILER))
 BUILD_CACHE_DIR ?= .build_cache
 XAO_CACHE_DIR ?= $(HOME)/.cache/alien-xao
 XAO_WORKERS ?= 4
@@ -61,9 +65,11 @@ endef
 .PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
-	@if [ "$(NO_RENDER)" = "0" ]; then $(run-render-src); fi
+ifeq ($(NO_RENDER),0)
+all: render-src
+endif
 
-# Incrementally render all modular .aln sources to py/js/ts/rust/go/erlang under src_rendered/
+# Both goals share one renderer invocation; parallel `make all render-src` must not run it twice.
 render-src: build/alien-compiler build/alien build/alien-render build/alien-run
 	@$(run-render-src)
 
@@ -82,16 +88,20 @@ build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
 		echo "No native bootstrap compiler found; run 'make bootstrap' once on a fresh machine."; \
 		exit 1; \
 	fi; \
-	xao_dir="$(XAO_CACHE_DIR)"; \
-	if [ -L "$$xao_dir" ]; then echo "Refusing symlinked XAO_CACHE_DIR: $$xao_dir" >&2; exit 1; fi; \
-	$(CACHE_SH); \
-	xfresh=0; [ -e "$$xao_dir" ] || xfresh=1; \
-	mkdir -p -m 700 -- "$$xao_dir"; chmod 700 -- "$$xao_dir"; cache_mark "$$xao_dir" "$$xfresh"; \
 	stage=""; tmp=""; \
 	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$stage" ] || rm -rf -- "$$stage"' EXIT; \
 	trap 'exit 1' HUP INT TERM; \
 	stage=$$(mktemp -d); \
 	chmod 700 -- "$$stage"; \
+	if [ "$(NO_CACHE)" = 0 ]; then \
+		xao_dir="$(XAO_CACHE_DIR)"; \
+		if [ -L "$$xao_dir" ]; then echo "Refusing symlinked XAO_CACHE_DIR: $$xao_dir" >&2; exit 1; fi; \
+		$(CACHE_SH); \
+		xfresh=0; [ -e "$$xao_dir" ] || xfresh=1; \
+		mkdir -p -m 700 -- "$$xao_dir"; chmod 700 -- "$$xao_dir"; cache_mark "$$xao_dir" "$$xfresh"; \
+	else \
+		xao_dir="$$stage/.xao_cache"; \
+	fi; \
 	for m in $(COMPILER_MODULES); do printf '%s/%s\n' "$(CURDIR)" "$$m"; done > "$$stage/compiler.manifest"; \
 	build/alien-link --manifest "$$stage/compiler.manifest" --out-elf "$$stage/alien-compiler-fast" --compiler "$(BOOTSTRAP_BIN)" --cache-dir "$$xao_dir" --workers "$(XAO_WORKERS)"; \
 	tmp=$$(mktemp build/.cfast.XXXXXX); \
@@ -179,47 +189,47 @@ endef
 # Build all 14 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
 tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run build/alien-runner
 
-build/alien: tools/xa_cli.aln $(COMPILER) | build
+build/alien: tools/xa_cli.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-link: tools/xa_xao_linker.aln $(COMPILER) | build
+build/alien-link: tools/xa_xao_linker.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-eval: tools/xa_eval_ext.aln $(COMPILER) | build
+build/alien-eval: tools/xa_eval_ext.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-eval)
 
-build/alien-air-eval: tools/xa_air_eval.aln $(COMPILER) | build
+build/alien-air-eval: tools/xa_air_eval.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-opt: tools/xa_opt.aln $(COMPILER) | build
+build/alien-opt: tools/xa_opt.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-test: tools/xa_self_test.aln $(COMPILER) | build
+build/alien-test: tools/xa_self_test.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-lean: tools/xa_lean.aln $(COMPILER) | build
+build/alien-lean: tools/xa_lean.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-verify: tools/xa_verify.aln $(COMPILER) | build
+build/alien-verify: tools/xa_verify.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-render: tools/xa_render.aln $(COMPILER) | build
+build/alien-render: tools/xa_render.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-fuzz: tools/xa_fuzz.aln $(COMPILER) | build
+build/alien-fuzz: tools/xa_fuzz.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-ir-verify: tools/xa_ir_verify.aln $(COMPILER) | build
+build/alien-ir-verify: tools/xa_ir_verify.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-fmt: tools/xa_fmt.aln $(COMPILER) | build
+build/alien-fmt: tools/xa_fmt.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
-build/alien-run: tools/xa_run.aln $(COMPILER) | build
+build/alien-run: tools/xa_run.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
 RUNNER_SRCS := tools/xa_run_tests.aln lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
-build/alien-runner: $(RUNNER_SRCS) build/alien $(COMPILER) | build
+build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 	@set -eu; cache_dir="$(BUILD_CACHE_DIR)"; cpath=""; hit=0; cache_ok=0; \
 	tmp=""; ctmp=""; stmp=""; _mt=""; _ct=""; staging=""; uid=""; $(CACHE_SH); \
 	trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"; [ -z "$$ctmp" ] || rm -f -- "$$ctmp"; [ -z "$$stmp" ] || rm -f -- "$$stmp"; [ -z "$$_mt" ] || rm -f -- "$$_mt"; [ -z "$$_ct" ] || rm -f -- "$$_ct"; [ -z "$$staging" ] || rm -rf -- "$$staging"' EXIT; \
@@ -276,7 +286,7 @@ assemble: src/xa_compiler_all.aln
 # fails if the committed artifact is stale. Needs a working $(COMPILER) (the cold bootstrap does not: it reads the committed text).
 .PHONY: lowered
 lowered: | build
-	COMPILER=$(COMPILER) sh tests/alien_s_gen_lowered.sh
+	COMPILER="$(COMPILER)" sh tests/alien_s_gen_lowered.sh
 	$(MAKE) assemble
 
 # Same artifact generated by the cold C Stage-0 VM (no native compiler needed; ~0.5 s). `make lowered-check` requires
@@ -287,7 +297,7 @@ lowered-vm:
 	$(MAKE) assemble
 
 lowered-check:
-	COMPILER=$(COMPILER) sh tests/alien_s_gen_lowered.sh --check
+	COMPILER="$(COMPILER)" sh tests/alien_s_gen_lowered.sh --check
 
 # Regenerate (or --check) the air-m4b x86-64 runtime templates in src/xa_air_rt_x64_tmpl.aln with the LIVE backend
 # (tests/run_air_m4b_gen_templates.aln: strict BEGIN/END markers, everything outside the region kept). Run it after any
