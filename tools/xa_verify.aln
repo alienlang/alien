@@ -7217,6 +7217,39 @@
                          (cons t sts))))
         (xan-vc-eval-match-clauses-loop cls sv sk env er cov-adts genv exp-k acc-brs)))))
 
+;; Retype a matched-ADT branch returning a known constructor `vn` from `(data D s1..sn)` to `exp-k = (data D t1..tn)`
+;; when `vn`'s instantiated field kinds are identical under both parameter lists (e.g. `(Err e)` / `(None)` short-circuit).
+(def xan-vc-retype-ctor-brs (brs exp-k genv acc)
+  (if (null brs)
+    (reverse acc)
+    (let* ((b (car brs))
+           (rid (at b 0))
+           (rk (at b 1))
+           (st (at b 2))
+           (bk (xan-strip-utd rk))
+           (ek (xan-strip-utd exp-k))
+           (b2
+             (if (and (pairp bk) (eq (car bk) 'data) (pairp ek) (eq (car ek) 'data)
+                      (eq (cadr bk) (cadr ek)) (not (equal bk ek)))
+               (let ((ci (xan-vc-find-bound-ctor rid st)))
+                 (if (null ci)
+                   b
+                   (let* ((vn (car ci))
+                          (drec (get (xan-ge-dmap genv) (cadr bk)))
+                          (vrec (if (null drec) nil (assoc vn (at drec 1)))))
+                     (if (null vrec)
+                       b
+                       (let* ((fspecs (cdr vrec))
+                              (tp-b (xan-bind-tparams (at drec 0) (cddr bk) (map)))
+                              (tp-e (xan-bind-tparams (at drec 0) (cddr ek) (map)))
+                              (fkb (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-b nil))
+                              (fke (xan-vc-field-kinds fspecs (xan-ge-smap genv) (xan-ge-dmap genv) tp-e nil)))
+                         (if (and (car fkb) (car fke) (equal (cdr fkb) (cdr fke)))
+                           (vec rid (if (xan-utd-p rk) (xan-utd-kind ek) ek) st)
+                           b))))))
+               b)))
+      (xan-vc-retype-ctor-brs (cdr brs) exp-k genv (cons b2 acc)))))
+
 ;; Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
 (def xan-vc-eval-match-clauses-loop (cls sv sk env sts cov-adts genv exp-k acc-brs)
   (cond
@@ -7240,8 +7273,9 @@
                                   (cons t (cons m-ests nil)))))
                  (let* ((run-ests (car gr))
                         (gfail-sts (cdr gr)))
-                   (xan-let-ok ((br (xan-vc-eval-over-ests body run-ests genv exp-k nil)))
-                     (let* ((next-sts (xan-append-fast f-sts gfail-sts))
+                   (xan-let-ok ((br0 (xan-vc-eval-over-ests body run-ests genv exp-k nil)))
+                     (let* ((br (if (null exp-k) br0 (xan-vc-retype-ctor-brs br0 exp-k genv nil)))
+                            (next-sts (xan-append-fast f-sts gfail-sts))
                             (cv (if hasg nil (xan-pat-top-ctor-covered pat (xan-ge-vmap genv))))
                             (ncov (if (null cv) cov-adts (put cov-adts cv t))))
                        (xan-vc-eval-match-clauses-loop (cdr cls) sv sk env next-sts ncov genv exp-k

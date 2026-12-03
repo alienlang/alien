@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 617 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 618 fns, 0 structs | 22 effectful]
 // effects: pmap=2
 package alien
 
@@ -9548,6 +9548,50 @@ func xanVcEvalMatchClauses(cls any, sv any, sk any, env any, sts any, covAdts an
 	return xanLetOk((_chk(xanVcPrescanMatchUtd(cls, bk, utdAdtP, xanGeVmap(genv), xanGeSmap(genv), map[any]any{})))(), xanLetOk((er(func() any { if (pairp(bk) && alEq(alHead(bk), alSym("data"))) { return xanVcExpandAdtSts(sv, bk, sts, genv, nil) }; return alCons(true, sts) }()))(), xanVcEvalMatchClausesLoop(cls, sv, sk, env, er, covAdts, genv, expK, accBrs)))
 }
 
+// Retype a matched-ADT branch returning a known constructor `vn` from `(data D s1..sn)` to `exp-k = (data D t1..tn)`
+// when `vn`'s instantiated field kinds are identical under both parameter lists (e.g. `(Err e)` / `(None)` short-circuit).
+func xanVcRetypeCtorBrs(brs any, expK any, genv any, acc any) any {
+	if (brs == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(brs)
+		rid := alAt(b, 0)
+		rk := alAt(b, 1)
+		st := alAt(b, 2)
+		bk := xanStripUtd(rk)
+		ek := xanStripUtd(expK)
+		b2 := func() any {
+	if (pairp(bk) && alEq(alHead(bk), alSym("data")) && pairp(ek) && alEq(alHead(ek), alSym("data")) && alEq(alHead(alTail(bk)), alHead(alTail(ek))) && (!(alEqual(bk, ek)))) {
+		ci := xanVcFindBoundCtor(rid, st)
+		if (ci == nil) {
+			return b
+		} else {
+			vn := alHead(ci)
+			drec := alGet(xanGeDmap(genv), alHead(alTail(bk)))
+			vrec := func() any { if (drec == nil) { return nil }; return assoc(vn, alAt(drec, 1)) }()
+			if (vrec == nil) {
+				return b
+			} else {
+				fspecs := alTail(vrec)
+				tpB := xanBindTparams(alAt(drec, 0), alTail(alTail(bk)), map[any]any{})
+				tpE := xanBindTparams(alAt(drec, 0), alTail(alTail(ek)), map[any]any{})
+				fkb := xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpB, nil)
+				fke := xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpE, nil)
+				if (alTruthy(alHead(fkb)) && alTruthy(alHead(fke)) && alEqual(alTail(fkb), alTail(fke))) {
+					return []any{rid, func() any { if alTruthy(xanUtdP(rk)) { return xanUtdKind(ek) }; return ek }(), st}
+				} else {
+					return b
+				}
+			}
+		}
+	} else {
+		return b
+	}
+}()
+		return xanVcRetypeCtorBrs(alTail(brs), expK, genv, alCons(b2, acc))
+	}
+}
+
 // Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough.
 func xanVcEvalMatchClausesLoop(cls any, sv any, sk any, env any, sts any, covAdts any, genv any, expK any, accBrs any) any {
 	if (sts == nil) {
@@ -9569,7 +9613,8 @@ func xanVcEvalMatchClausesLoop(cls any, sv any, sk any, env any, sts any, covAdt
 	return xanLetOk((gr(func() any { if alTruthy(hasg) { return xanVcEvalGuardEsts(guard, mEsts, genv, nil, nil) }; return alCons(true, alCons(mEsts, nil)) }()))(), func() any {
 	runEsts := alHead(gr)
 	gfailSts := alTail(gr)
-	return xanLetOk((br(xanVcEvalOverEsts(body, runEsts, genv, expK, nil)))(), func() any {
+	return xanLetOk((br0(xanVcEvalOverEsts(body, runEsts, genv, expK, nil)))(), func() any {
+	br := func() any { if (expK == nil) { return br0 }; return xanVcRetypeCtorBrs(br0, expK, genv, nil) }()
 	nextSts := xanAppendFast(fSts, gfailSts)
 	cv := func() any { if alTruthy(hasg) { return nil }; return xanPatTopCtorCovered(pat, xanGeVmap(genv)) }()
 	ncov := func() any { if (cv == nil) { return covAdts }; return alPut(covAdts, cv, true) }()

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 764 fns, 0 structs | 139 effectful]
+// [Alien pure view (rust) | 763 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -68,11 +68,6 @@ pub fn xae_mv_sentinel() -> Val {
 /// Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 pub fn xae_future_sentinel() -> Val {
     None
-}
-
-/// Internal actor message tag sent by crashed child actors so monitors report down/error.
-pub fn xae_crash_tag() -> Val {
-    sym("__xae_internal_actor_crash_9c4e21")
 }
 
 /// Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
@@ -1594,63 +1589,33 @@ pub fn xae_actor_entry(fn_snap: Val, args: Val, genv_snap: Val, spawner_pid: Val
     let (v, _ng) = xae_apply_tail(fn_, args, cgenv);
     cons(xae_ok_sentinel, v)
 });
-    if (pairp(res) && al_eq(head(res), xae_err_sentinel)) {
-        send(spawner_pid, vec![xae_crash_tag(), self_()]);
+    if (pairp(res) && al_eq(head(res), xae_ok_sentinel)) {
+        None;
+    } else {
+        panic!("{}", "actor-crash");
     }
     None
 }
 
-/// Rewrites a native (down pid normal) monitor message to (down pid error) if that child sent an internal crash tag.
-pub fn xae_adjust_down_msg(msg: Val, genv: Val) -> Val {
-    if (pairp(msg) && al_eq(head(msg), sym("down")) && pairp(tail(msg)) && pairp(tail(tail(msg))) && tail(tail(tail(msg))).is_none() && al_eq(nth(2, msg), sym("normal"))) {
-        let cmap = xae_genv_crashed(genv);
-        let pid = head(tail(msg));
-        if cmap.contains_key(pid) {
-            (vec![sym("down"), pid, sym("error")], xae_genv_with_crashed(genv, map_del(cmap, pid)))
-        } else {
-            (msg, genv)
-        }
-    } else {
-        (msg, genv)
-    }
-}
-
-/// Blocking mailbox receive that intercepts internal child crash tags before delivering user messages.
+/// Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 // !caps: !actors
 pub fn xae_recv_raw_blocking(genv: Val) -> Val {
-    let msg = recv();
-    if (pairp(msg) && al_eq(head(msg), xae_crash_tag()) && pairp(tail(msg))) {
-        xae_recv_raw_blocking(xae_genv_with_crashed(genv, map_put(xae_genv_crashed(genv), head(tail(msg)), true)))
-    } else {
-        xae_adjust_down_msg(msg, genv)
-    }
+    (recv(), genv)
 }
 
-/// Timed mailbox receive that intercepts internal child crash tags and tags delivered messages as (ok . msg).
+/// Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 // !caps: !actors
 pub fn xae_recv_raw_timeout(ms: Val, genv: Val) -> Val {
-    let res = recv_timeout(ms);
-    if res.is_none() {
-        (None, genv)
-    } else {
-        let msg = tail(res);
-        if (pairp(msg) && al_eq(head(msg), xae_crash_tag()) && pairp(tail(msg))) {
-            xae_recv_raw_timeout(ms, xae_genv_with_crashed(genv, map_put(xae_genv_crashed(genv), head(tail(msg)), true)))
-        } else {
-            let (adj, ng) = xae_adjust_down_msg(msg, genv);
-            (cons(sym("ok"), adj), ng)
-        }
-    }
+    (recv_timeout(ms), genv)
 }
 
 /// Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match.
 // !caps: (!io !actors)
 pub fn xae_recv_mbox_until(deadline: Val, genv: Val) -> Val {
     if (deadline < 0) {
-        let (m, ng) = xae_recv_raw_blocking(genv);
-        (cons(sym("ok"), m), ng)
+        (cons(sym("ok"), recv()), genv)
     } else if (deadline == 0) {
-        xae_recv_raw_timeout(0, genv)
+        (recv_timeout(0), genv)
     } else {
         let rem = (deadline - sys_time_ns());
         if (rem <= 0) {
@@ -1658,36 +1623,26 @@ pub fn xae_recv_mbox_until(deadline: Val, genv: Val) -> Val {
         } else {
             let wms0 = al_div(rem, 1000000);
             let wms = (if (wms0 <= 0) { 1 } else { wms0 });
-            let (hit, ng) = xae_recv_raw_timeout(wms, genv);
+            let hit = recv_timeout(wms);
             if hit.is_none() {
-                xae_recv_mbox_until(deadline, ng)
+                xae_recv_mbox_until(deadline, genv)
             } else {
-                (hit, ng)
+                (hit, genv)
             }
         }
     }
 }
 
-/// Serves (recv) from the selective-receive stash first before blocking on the native actor mailbox.
+/// Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 // !caps: !actors
 pub fn xae_recv_loop(genv: Val) -> Val {
-    let st = xae_genv_stash(genv);
-    if pairp(st) {
-        (head(st), xae_genv_with_stash(genv, tail(st)))
-    } else {
-        xae_recv_raw_blocking(genv)
-    }
+    xae_recv_raw_blocking(genv)
 }
 
-/// Serves (recv-timeout) from the selective-receive stash first before waiting on the native mailbox.
+/// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 // !caps: !actors
 pub fn xae_recv_timeout_loop(ms: Val, genv: Val) -> Val {
-    let st = xae_genv_stash(genv);
-    if pairp(st) {
-        (cons(sym("ok"), head(st)), xae_genv_with_stash(genv, tail(st)))
-    } else {
-        xae_recv_raw_timeout(ms, genv)
-    }
+    xae_recv_raw_timeout(ms, genv)
 }
 
 /// Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
@@ -4488,11 +4443,37 @@ pub fn xae_recv_check_pcls(pcls: Val, genv: Val, is_adt: Val) -> Val {
     }
 }
 
-/// Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
+/// Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
+/// duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+pub fn xae_recv_reconcile_loop(sf: Val, pre: Val, cur: Val, msg: Val, post: Val) -> Val {
+    if (!pairp(cur)) {
+        (None, post, true)
+    } else if (pairp(sf) && al_eq(head(cur), head(sf))) {
+        xae_recv_reconcile_loop(tail(sf), cons(head(cur), pre), tail(cur), msg, post)
+    } else if pairp(sf) {
+        xae_recv_reconcile_loop(tail(sf), pre, cur, msg, post)
+    } else if al_eq(head(cur), msg) {
+        (pre, tail(cur), None)
+    } else {
+        xae_recv_reconcile_loop(None, cons(head(cur), pre), tail(cur), msg, post)
+    }
+}
+
+/// Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
+pub fn xae_recv_reconcile(post: Val, saved: Val, sk_rev: Val, msg: Val, q: Val) -> Val {
+    if al_eq(post, saved) {
+        (sk_rev, q, None)
+    } else {
+        xae_recv_reconcile_loop((if sk_rev.is_none() { None } else { reverse(sk_rev) }), None, post, msg, post)
+    }
+}
+
+/// Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
+/// host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_recv_match_first_arm_d(pcls: Val, msg: Val, lenv: Val, genv: Val, is_adt: Val, d: i64) -> Val {
+pub fn xae_recv_match_first_arm_d(pcls: Val, msg: Val, lenv: Val, genv: Val, is_adt: Val, sk_rev: Val, q: Val, d: i64) -> Val {
     if pcls.is_none() {
-        (None, genv)
+        (None, genv, sk_rev, q, None)
     } else {
         let sc = head(pcls);
         let pat = al_at(sc, 0);
@@ -4501,81 +4482,72 @@ pub fn xae_recv_match_first_arm_d(pcls: Val, msg: Val, lenv: Val, genv: Val, is_
         let body = al_at(sc, 3);
         let res = xae_match_pat(xae_norm_top_pat(pat, is_adt), msg, lenv, genv);
         if res.is_none() {
-            xae_recv_match_first_arm_d(tail(pcls), msg, lenv, genv, is_adt, d)
+            xae_recv_match_first_arm_d(tail(pcls), msg, lenv, genv, is_adt, sk_rev, q, d)
         } else if (!al_truthy(hasg)) {
-            (cons(tail(res), body), genv)
+            (cons(tail(res), body), genv, sk_rev, q, None)
         } else {
+            let saved = xae_rev_append(sk_rev, cons(msg, q));
+            __xa_recv_stash_put(saved);
             let (gv, ng) = xae_eval_nt_d(guard, tail(res), genv, d);
+            let post = __xa_recv_stash_take();
+            let (nsk, nq, stolen) = xae_recv_reconcile(post, saved, sk_rev, msg, q);
             if al_truthy(gv) {
-                (cons(tail(res), body), ng)
+                (cons(tail(res), body), ng, nsk, nq, stolen)
+            } else if al_truthy(stolen) {
+                (None, ng, nsk, nq, true)
             } else {
-                xae_recv_match_first_arm_d(tail(pcls), msg, lenv, ng, is_adt, d)
+                xae_recv_match_first_arm_d(tail(pcls), msg, lenv, ng, is_adt, nsk, nq, d)
             }
         }
     }
 }
 
-/// Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_recv_match_first_arm(pcls: Val, msg: Val, lenv: Val, genv: Val, is_adt: Val) -> Val {
-    xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, xae_genv_depth(genv))
-}
-
-/// Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
-pub fn xae_recv_stash_restore(q: Val, sk_rev: Val, genv: Val) -> Val {
-    let front = (if sk_rev.is_none() { q } else { append(reverse(sk_rev), q) });
-    let cur = xae_genv_stash(genv);
-    if cur.is_none() {
-        xae_genv_with_stash(genv, front)
-    } else {
-        xae_genv_with_stash(genv, append(front, cur))
-    }
-}
-
-/// Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
+/// Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
+/// FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_recv_match_loop_d(pcls: Val, is_adt: Val, deadline: Val, q: Val, sk_rev: Val, has_after: Val, abody: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if pairp(q) {
         let msg = head(q);
         let nq = tail(q);
-        let (hit, ng) = xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, d);
+        let (hit, ng, nsk, nq2, stolen) = xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, sk_rev, nq, d);
         if al_truthy(hit) {
-            let rg = xae_recv_stash_restore(nq, sk_rev, ng);
+            __xa_recv_stash_put(xae_rev_append(nsk, nq2));
             if tail(hit).is_none() {
-                (None, rg)
+                (None, ng)
             } else {
-                xae_eval_seq_d(tail(hit), head(hit), rg, d)
+                xae_eval_seq_d(tail(hit), head(hit), ng, d)
             }
         } else {
-            xae_recv_match_loop_d(pcls, is_adt, deadline, nq, cons(msg, sk_rev), has_after, abody, lenv, ng, d)
+            xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (if al_truthy(stolen) { nsk } else { cons(msg, nsk) }), has_after, abody, lenv, ng, d)
         }
     } else {
         let (got, ng1) = xae_recv_mbox_until(deadline, genv);
         if got.is_none() {
-            let rg = xae_recv_stash_restore(None, sk_rev, ng1);
+            __xa_recv_stash_put((if sk_rev.is_none() { None } else { reverse(sk_rev) }));
             if abody.is_none() {
-                (None, rg)
+                (None, ng1)
             } else {
-                xae_eval_seq_d(abody, lenv, rg, d)
+                xae_eval_seq_d(abody, lenv, ng1, d)
             }
         } else {
             let msg = tail(got);
-            let (hit, ng2) = xae_recv_match_first_arm_d(pcls, msg, lenv, ng1, is_adt, d);
+            let (hit, ng2, nsk, nq2, stolen) = xae_recv_match_first_arm_d(pcls, msg, lenv, ng1, is_adt, sk_rev, None, d);
             if al_truthy(hit) {
-                let rg = xae_recv_stash_restore(None, sk_rev, ng2);
+                __xa_recv_stash_put(xae_rev_append(nsk, nq2));
                 if tail(hit).is_none() {
-                    (None, rg)
+                    (None, ng2)
                 } else {
-                    xae_eval_seq_d(tail(hit), head(hit), rg, d)
+                    xae_eval_seq_d(tail(hit), head(hit), ng2, d)
                 }
             } else {
-                xae_recv_match_loop_d(pcls, is_adt, deadline, None, cons(msg, sk_rev), has_after, abody, lenv, ng2, d)
+                xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (if al_truthy(stolen) { nsk } else { cons(msg, nsk) }), has_after, abody, lenv, ng2, d)
             }
         }
     }
 }
 
-/// Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
+/// Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
+/// preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_recv_match_d(clauses: Val, lenv: Val, genv: Val, d: i64) -> Val {
     let parsed = xae_parse_recv_clauses_loop(clauses, None, None, None);
@@ -4586,16 +4558,20 @@ pub fn xae_eval_recv_match_d(clauses: Val, lenv: Val, genv: Val, d: i64) -> Val 
     xae_recv_check_pcls(pcls, genv, is_adt);
     let (ams, ng1) = (if al_truthy(has_after) { {
     let (av, ng0) = xae_eval_nt_d(head(aspec), lenv, genv, d);
-    (xae_expect_int(av, "recv-match :after"), ng0)
+    let iv = xae_expect_int(av, "recv-match :after");
+    if al_truthy(xae_fix61p(iv)) {
+        (iv, ng0)
+    } else {
+        xae_raise("Expected integer")
+    }
 } } else { (-1, genv) });
-    let deadline = (if (ams < 0) { -1 } else { (if (ams == 0) { 0 } else { {
+    let deadline = (if (!al_truthy(has_after)) { -1 } else { (if (ams <= 0) { 0 } else { {
     let cms = (if (ams > 1000000000) { 1000000000 } else { ams });
     (sys_time_ns() + (cms * 1000000))
 } }) });
     let abody = (if al_truthy(has_after) { tail(aspec) } else { None });
-    let q = xae_genv_stash(ng1);
-    let ng2 = xae_genv_with_stash(ng1, None);
-    xae_recv_match_loop_d(pcls, is_adt, deadline, q, None, has_after, abody, lenv, ng2, d)
+    let q = __xa_recv_stash_take();
+    xae_recv_match_loop_d(pcls, is_adt, deadline, q, None, has_after, abody, lenv, ng1, d)
 }
 
 /// Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
@@ -5103,6 +5079,12 @@ pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
         xae_raise("Module error: import must be at top level")
     } else if __xar_case_k == sym("__xa_vec_lit") {
         (apply(vec, args), genv)
+    } else if __xar_case_k == sym("__xa_b_xa-try") {
+        let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
+        xae_dispatch_builtin_d(sym("xa-try"), arg_vals, ng1, d)
+    } else if __xar_case_k == sym("__xa_b_error") {
+        let (arg_vals, ng1) = xae_eval_args_d(args, lenv, genv, d);
+        xae_dispatch_builtin_d(sym("error"), arg_vals, ng1, d)
     } else if __xar_case_k == sym("fxshl") || __xar_case_k == sym("fxshr") {
         if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none() && numberp(head(tail(args))) && (!al_truthy(xae_fix61p(head(tail(args)))))) {
             xae_eval_raw_d(vec![hd, head(args), al_mod(head(tail(args)), 64)], lenv, genv, d)
@@ -7898,6 +7880,21 @@ pub fn xae_mtp_match_cls(cls: Val, isrecv: Val, sc: Val, mlex: Val, env: Val, ac
     }
 }
 
+/// Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+pub fn xae_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
+    let r = xae_mtp_sym(s, sc, env);
+    if (symbolp(r) && al_eq(r, s) && (!s.is_none())) {
+        let nm = string_downcase(s.to_string());
+        if (sc.contains_key(nm).is_none() && ((nm == "xa-try") || (nm == "error"))) {
+            string_to_symbol(concat("__xa_b_", nm))
+        } else {
+            r
+        }
+    } else {
+        r
+    }
+}
+
 /// Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 pub fn xae_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
     if vecp(f) {
@@ -7945,7 +7942,7 @@ pub fn xae_mtp_expr(f: Val, sc: Val, mlex: Val, env: Val) -> Val {
         } else if ((hn == "if") || (hn == "and") || (hn == "or") || (hn == "progn") || (hn == "__xa_while") || (hn == "catch-return") || (hn == "return-val") || (hn == "values") || (hn == "with-arena") || (hn == "future") || (hn == "->>")) {
             cons(head(f), xae_mtp_list(tail(f), sc, mlex, env))
         } else {
-            cons(xae_mtp_sym(head(f), sc, env), xae_mtp_list(tail(f), sc, mlex, env))
+            cons(xae_mtp_call_head(head(f), sc, env), xae_mtp_list(tail(f), sc, mlex, env))
         }
     }
 }
@@ -8737,10 +8734,10 @@ pub fn xae_pv_bad_val_sym_p(s: Val) -> Val {
     (if (low == "__xa_vec_lit") { true } else { al_or(xae_pv_internal_op_p(low), || al_or(xae_mac_xam_pfx_p(low), || (if al_truthy(xae_pv_xa_pfx_p(low)) { xae_pv_licm_pfx_p(low).is_none() } else { None }))) })
 }
 
-/// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit).
+/// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
 pub fn xae_pv_bad_op_head_p(s: Val) -> Val {
     let low = string_downcase(s);
-    al_or(xae_pv_internal_op_p(low), || al_or(xae_mac_xam_pfx_p(low), || (if al_truthy(xae_pv_xa_pfx_p(low)) { (!(low == "__xa_vec_lit")) } else { None })))
+    al_or(xae_pv_internal_op_p(low), || al_or(xae_mac_xam_pfx_p(low), || (if al_truthy(xae_pv_xa_pfx_p(low)) { ((!(low == "__xa_vec_lit")) && ((!(low == "__xa_b_xa-try")) && (!(low == "__xa_b_error")))) } else { None })))
 }
 
 /// Raises the compiler-parity error for forbidden internal compiler operators in user code.
@@ -9813,7 +9810,10 @@ pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: X
                 xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
             }
         } else if pairp(x) {
-            if (symbolp(head(x)) && (string_downcase(head(x).to_string()) == "__xa_vec_lit")) {
+            if (symbolp(head(x)) && al_truthy({
+    let sh = string_downcase(head(x).to_string());
+    ((sh == "__xa_vec_lit") || ((sh == "__xa_b_xa-try") || (sh == "__xa_b_error")))
+})) {
                 xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             } else {
                 xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)

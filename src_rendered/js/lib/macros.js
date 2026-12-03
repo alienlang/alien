@@ -194,7 +194,7 @@ function macros__expandLetOk(bnds, body, rgs, vgs, idx) {
     const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
     const vsym = stringToSymbol((String(vgs) + ("_" + String(idx))));
     const rest = macros__expandLetOk(tail(bnds), body, rgs, vgs, (idx + 1n));
-    return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), null, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), true]], [sym("_"), null]], rsym, [sym("let"), [[var_, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), true, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]]]], rest]]];
+    return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), null, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), true]], [sym("_"), null]], rsym, [sym("let"), [[var_, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), true, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), quasiquote((() => { throw new Error("let-ok: expected ok/err result"); })())]]]], rest]]];
   }
 }
 
@@ -328,9 +328,9 @@ function macros__parseAdtLet(arg1, rest, defC1, defC2, who) {
   }
 }
 
-/** Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values. */
+/** Expands let-result into nested hygienic match forms that short-circuit Err values without re-invoking err-ctor. */
 // local
-function macros__expandLetResult(bnds, body, rgs, egs, idx, okCtor, errCtor) {
+function macros__expandLetResult(bnds, body, rgs, idx, okCtor, errCtor) {
   if ((bnds === null)) {
     return macros__seqBody(body);
   } else {
@@ -338,13 +338,12 @@ function macros__expandLetResult(bnds, body, rgs, egs, idx, okCtor, errCtor) {
     const var_ = head(b);
     const expr = nth(1n, b);
     const rsym = stringToSymbol((String(rgs) + ("_" + String(idx))));
-    const esym = stringToSymbol((String(egs) + ("_" + String(idx))));
-    const rest = macros__expandLetResult(tail(bnds), body, rgs, egs, (idx + 1n), okCtor, errCtor);
-    return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[errCtor, esym], [errCtor, esym]], [[okCtor, var_], rest]]];
+    const rest = macros__expandLetResult(tail(bnds), body, rgs, (idx + 1n), okCtor, errCtor);
+    return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[errCtor, sym("_")], rsym], [[okCtor, var_], rest]]];
   }
 }
 
-/** Expands let-some into nested hygienic match forms that short-circuit and re-emit None. */
+/** Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor. */
 // local
 function macros__expandLetSome(bnds, body, ogs, idx, someCtor, noneCtor) {
   if ((bnds === null)) {
@@ -355,7 +354,7 @@ function macros__expandLetSome(bnds, body, ogs, idx, someCtor, noneCtor) {
     const expr = nth(1n, b);
     const osym = stringToSymbol((String(ogs) + ("_" + String(idx))));
     const rest = macros__expandLetSome(tail(bnds), body, ogs, (idx + 1n), someCtor, noneCtor);
-    return [sym("let"), [[osym, expr]], [sym("match"), osym, [[noneCtor], [noneCtor]], [[someCtor, var_], rest]]];
+    return [sym("let"), [[osym, expr]], [sym("match"), osym, [[noneCtor], osym], [[someCtor, var_], rest]]];
   }
 }
 
@@ -450,21 +449,17 @@ function macros__doWithShadowedP(bfLow, bnds) {
   }
 }
 
-/** Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards. */
+/** Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards. */
 // local
-function macros__expandDoWith(bf, dir, bnds, body, dgs, idx) {
+function macros__expandDoWith(bf, bnds, body, dgs, idx) {
   if ((bnds === null)) {
     return macros__seqBody(body);
   } else {
     const b = head(bnds);
     const var_ = head(b);
     const p = (al_equal(String(var_), "_") ? stringToSymbol((String(dgs) + ("_" + String(idx)))) : var_);
-    const k = [sym("lambda"), [p], macros__expandDoWith(bf, dir, tail(bnds), body, dgs, (idx + 1n))];
-    if (al_truthy(dir)) {
-      return [bf, nth(1n, b), k];
-    } else {
-      return [sym("funcall"), bf, nth(1n, b), k];
-    }
+    const k = [sym("lambda"), [p], macros__expandDoWith(bf, tail(bnds), body, dgs, (idx + 1n))];
+    return [bf, nth(1n, b), k];
   }
 }
 
@@ -591,7 +586,7 @@ defmacro(andLetStar, bindings(_rest, body), ((macros__properListP(bindings) === 
  */
 defmacro(letResult, arg1(_rest, rest), (() => {
   const p = macros__parseAdtLet(arg1, rest, "result/Ok", "result/Err", "let-result");
-  return macros__expandLetResult(nth(2n, p), nth(3n, p), quasiquote(r_), quasiquote(e_), 0n, nth(0n, p), nth(1n, p));
+  return macros__expandLetResult(nth(2n, p), nth(3n, p), quasiquote(r_), 0n, nth(0n, p), nth(1n, p));
 })());
 
 /**
@@ -630,10 +625,10 @@ defmacro(doWith, bindFn(bindings, _rest, body), ((!(al_truthy(macros__validFnSym
   if ((bindings === null)) {
     return [sym("let"), [[quasiquote(bf_), bindFn]], macros__seqBody(body)];
   } else if ((symbolp(bindFn) && (macros__doWithShadowedP(stringDowncase(String(bindFn)), bindings) === null))) {
-    return macros__expandDoWith(bindFn, true, bindings, body, quasiquote(d_), 0n);
+    return macros__expandDoWith(bindFn, bindings, body, quasiquote(d_), 0n);
   } else {
     const bfsym = quasiquote(bf_);
-    return [sym("let"), [[bfsym, bindFn]], macros__expandDoWith(bfsym, null, bindings, body, quasiquote(d_), 0n)];
+    return [sym("let"), [[bfsym, bindFn]], macros__expandDoWith(bfsym, bindings, body, quasiquote(d_), 0n)];
   }
 })())))));
 

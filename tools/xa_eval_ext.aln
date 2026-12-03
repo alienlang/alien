@@ -66,8 +66,6 @@
 (def xae-mv-sentinel () nil)
 ;; Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 (def xae-future-sentinel () nil)
-;; Internal actor message tag sent by crashed child actors so monitors report down/error.
-(def xae-crash-tag () '__xae_internal_actor_crash_9c4e21)
 
 ;; Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
 (def xae-raise ((msg str)) -> any
@@ -1128,77 +1126,42 @@
          (res (catch-return
                 (bind (v _ng) (xae-apply-tail fn args cgenv)
                   (cons xae-ok-sentinel v)))))
-    (if (and (pairp res) (eq (car res) xae-err-sentinel))
-      (send spawner-pid (list (xae-crash-tag) (self)))
-      nil)
+    (if (and (pairp res) (eq (car res) xae-ok-sentinel))
+      nil
+      (error "actor-crash"))
     nil))
 
-;; Rewrites a native (down pid normal) monitor message to (down pid error) if that child sent an internal crash tag.
-(def xae-adjust-down-msg (msg genv)
-  (if (and (pairp msg)
-           (eq (car msg) 'down)
-           (pairp (cdr msg))
-           (pairp (cddr msg))
-           (null (cdr (cddr msg)))
-           (eq (nth 2 msg) 'normal))
-    (let* ((cmap (xae-genv-crashed genv))
-           (pid (cadr msg)))
-      (if (has cmap pid)
-        (values (list 'down pid 'error) (xae-genv-with-crashed genv (del cmap pid)))
-        (values msg genv)))
-    (values msg genv)))
-
-;; Blocking mailbox receive that intercepts internal child crash tags before delivering user messages.
+;; Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 (def xae-recv-raw-blocking (genv) !actors
-  (let ((msg (recv)))
-    (if (and (pairp msg) (eq (car msg) (xae-crash-tag)) (pairp (cdr msg)))
-      (xae-recv-raw-blocking
-        (xae-genv-with-crashed genv (put (xae-genv-crashed genv) (cadr msg) t)))
-      (xae-adjust-down-msg msg genv))))
+  (values (recv) genv))
 
-;; Timed mailbox receive that intercepts internal child crash tags and tags delivered messages as (ok . msg).
+;; Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 (def xae-recv-raw-timeout (ms genv) !actors
-  (let ((res (recv-timeout ms)))
-    (if (null res)
-      (values nil genv)
-      (let ((msg (cdr res)))
-        (if (and (pairp msg) (eq (car msg) (xae-crash-tag)) (pairp (cdr msg)))
-          (xae-recv-raw-timeout ms
-            (xae-genv-with-crashed genv (put (xae-genv-crashed genv) (cadr msg) t)))
-          (bind (adj ng) (xae-adjust-down-msg msg genv)
-            (values (cons 'ok adj) ng)))))))
+  (values (recv-timeout ms) genv))
 
 ;; Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match.
 (def xae-recv-mbox-until (deadline genv) (!io !actors)
   (cond
-    ((< deadline 0)
-     (bind (m ng) (xae-recv-raw-blocking genv)
-       (values (cons 'ok m) ng)))
-    ((= deadline 0) (xae-recv-raw-timeout 0 genv))
+    ((< deadline 0) (values (cons 'ok (recv)) genv))
+    ((= deadline 0) (values (recv-timeout 0) genv))
     (t
      (let ((rem (- deadline (sys-time-ns))))
        (if (<= rem 0)
          (values nil genv)
          (let* ((wms0 (/ rem 1000000))
-                (wms (if (<= wms0 0) 1 wms0)))
-           (bind (hit ng) (xae-recv-raw-timeout wms genv)
-             (if (null hit)
-               (xae-recv-mbox-until deadline ng)
-               (values hit ng)))))))))
+                (wms (if (<= wms0 0) 1 wms0))
+                (hit (recv-timeout wms)))
+           (if (null hit)
+             (xae-recv-mbox-until deadline genv)
+             (values hit genv))))))))
 
-;; Serves (recv) from the selective-receive stash first before blocking on the native actor mailbox.
+;; Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 (def xae-recv-loop (genv) !actors
-  (let ((st (xae-genv-stash genv)))
-    (if (pairp st)
-      (values (car st) (xae-genv-with-stash genv (cdr st)))
-      (xae-recv-raw-blocking genv))))
+  (xae-recv-raw-blocking genv))
 
-;; Serves (recv-timeout) from the selective-receive stash first before waiting on the native mailbox.
+;; Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 (def xae-recv-timeout-loop (ms genv) !actors
-  (let ((st (xae-genv-stash genv)))
-    (if (pairp st)
-      (values (cons 'ok (car st)) (xae-genv-with-stash genv (cdr st)))
-      (xae-recv-raw-timeout ms genv))))
+  (xae-recv-raw-timeout ms genv))
 
 ;;; ============================================================================
 ;;; 7. Core Evaluator (Full TCO, MultiVal Tail Propagation, Pure Special Forms)
@@ -3356,10 +3319,31 @@
       (xae-pat-check-dups (xae-norm-top-pat (at (car pcls) 0) is-adt) genv (map))
       (xae-recv-check-pcls (cdr pcls) genv is-adt))))
 
-;; Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
-(def xae-recv-match-first-arm-d (pcls msg lenv genv is-adt (d i64)) (!io !fs !net !exec !actors !jit !try)
+;; Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
+;; duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+(def xae-recv-reconcile-loop (sf pre cur msg post)
+  (cond
+    ((not (pairp cur)) (values nil post t))
+    ((and (pairp sf) (eq (car cur) (car sf)))
+     (xae-recv-reconcile-loop (cdr sf) (cons (car cur) pre) (cdr cur) msg post))
+    ((pairp sf)
+     (xae-recv-reconcile-loop (cdr sf) pre cur msg post))
+    ((eq (car cur) msg)
+     (values pre (cdr cur) nil))
+    (t
+     (xae-recv-reconcile-loop nil (cons (car cur) pre) (cdr cur) msg post))))
+
+;; Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
+(def xae-recv-reconcile (post saved sk-rev msg q)
+  (if (eq post saved)
+    (values sk-rev q nil)
+    (xae-recv-reconcile-loop (if (null sk-rev) nil (reverse sk-rev)) nil post msg post)))
+
+;; Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
+;; host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
+(def xae-recv-match-first-arm-d (pcls msg lenv genv is-adt sk-rev q (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (null pcls)
-    (values nil genv)
+    (values nil genv sk-rev q nil)
     (let* ((sc (car pcls))
            (pat (at sc 0))
            (hasg (at sc 1))
@@ -3368,48 +3352,46 @@
            (res (xae-match-pat (xae-norm-top-pat pat is-adt) msg lenv genv)))
       (cond
         ((null res)
-         (xae-recv-match-first-arm-d (cdr pcls) msg lenv genv is-adt d))
-        ((not hasg) (values (cons (cdr res) body) genv))
+         (xae-recv-match-first-arm-d (cdr pcls) msg lenv genv is-adt sk-rev q d))
+        ((not hasg) (values (cons (cdr res) body) genv sk-rev q nil))
         (t
-         (bind (gv ng) (xae-eval-nt-d guard (cdr res) genv d)
-           (if gv
-             (values (cons (cdr res) body) ng)
-             (xae-recv-match-first-arm-d (cdr pcls) msg lenv ng is-adt d))))))))
+         (let ((saved (xae-rev-append sk-rev (cons msg q))))
+           (__xa_recv_stash_put saved)
+           (bind (gv ng) (xae-eval-nt-d guard (cdr res) genv d)
+             (let ((post (__xa_recv_stash_take)))
+               (bind (nsk nq stolen) (xae-recv-reconcile post saved sk-rev msg q)
+                 (cond
+                   (gv (values (cons (cdr res) body) ng nsk nq stolen))
+                   (stolen (values nil ng nsk nq t))
+                   (t (xae-recv-match-first-arm-d (cdr pcls) msg lenv ng is-adt nsk nq d))))))))))))
 
-;; Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
-(def xae-recv-match-first-arm (pcls msg lenv genv is-adt) (!io !fs !net !exec !actors !jit !try)
-  (xae-recv-match-first-arm-d pcls msg lenv genv is-adt (xae-genv-depth genv)))
-
-;; Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
-(def xae-recv-stash-restore (q sk-rev genv)
-  (let* ((front (if (null sk-rev) q (append (reverse sk-rev) q)))
-         (cur (xae-genv-stash genv)))
-    (if (null cur)
-      (xae-genv-with-stash genv front)
-      (xae-genv-with-stash genv (append front cur)))))
-
-;; Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
+;; Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
+;; FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
 (def xae-recv-match-loop-d (pcls is-adt deadline q sk-rev has-after abody lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (pairp q)
     (let* ((msg (car q))
            (nq (cdr q)))
-      (bind (hit ng) (xae-recv-match-first-arm-d pcls msg lenv genv is-adt d)
+      (bind (hit ng nsk nq2 stolen) (xae-recv-match-first-arm-d pcls msg lenv genv is-adt sk-rev nq d)
         (if hit
-          (let ((rg (xae-recv-stash-restore nq sk-rev ng)))
-            (if (null (cdr hit)) (values nil rg) (xae-eval-seq-d (cdr hit) (car hit) rg d)))
-          (xae-recv-match-loop-d pcls is-adt deadline nq (cons msg sk-rev) has-after abody lenv ng d))))
+          (progn
+            (__xa_recv_stash_put (xae-rev-append nsk nq2))
+            (if (null (cdr hit)) (values nil ng) (xae-eval-seq-d (cdr hit) (car hit) ng d)))
+          (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons msg nsk)) has-after abody lenv ng d))))
     (bind (got ng1) (xae-recv-mbox-until deadline genv)
       (if (null got)
-        (let ((rg (xae-recv-stash-restore nil sk-rev ng1)))
-          (if (null abody) (values nil rg) (xae-eval-seq-d abody lenv rg d)))
+        (progn
+          (__xa_recv_stash_put (if (null sk-rev) nil (reverse sk-rev)))
+          (if (null abody) (values nil ng1) (xae-eval-seq-d abody lenv ng1 d)))
         (let ((msg (cdr got)))
-          (bind (hit ng2) (xae-recv-match-first-arm-d pcls msg lenv ng1 is-adt d)
+          (bind (hit ng2 nsk nq2 stolen) (xae-recv-match-first-arm-d pcls msg lenv ng1 is-adt sk-rev nil d)
             (if hit
-              (let ((rg (xae-recv-stash-restore nil sk-rev ng2)))
-                (if (null (cdr hit)) (values nil rg) (xae-eval-seq-d (cdr hit) (car hit) rg d)))
-              (xae-recv-match-loop-d pcls is-adt deadline nil (cons msg sk-rev) has-after abody lenv ng2 d))))))))
+              (progn
+                (__xa_recv_stash_put (xae-rev-append nsk nq2))
+                (if (null (cdr hit)) (values nil ng2) (xae-eval-seq-d (cdr hit) (car hit) ng2 d)))
+              (xae-recv-match-loop-d pcls is-adt deadline nq2 (if stolen nsk (cons msg nsk)) has-after abody lenv ng2 d))))))))
 
-;; Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
+;; Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
+;; preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
 (def xae-eval-recv-match-d (clauses lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (let* ((parsed (xae-parse-recv-clauses-loop clauses nil nil nil))
          (pcls (at parsed 0))
@@ -3419,17 +3401,19 @@
     (xae-recv-check-pcls pcls genv is-adt)
     (bind (ams ng1) (if has-after
                       (bind (av ng0) (xae-eval-nt-d (car aspec) lenv genv d)
-                        (values (xae-expect-int av "recv-match :after") ng0))
+                        (let ((iv (xae-expect-int av "recv-match :after")))
+                          (if (xae-fix61p iv)
+                            (values iv ng0)
+                            (xae-raise "Expected integer"))))
                       (values -1 genv))
       (let* ((deadline (cond
-                         ((< ams 0) -1)
-                         ((= ams 0) 0)
+                         ((not has-after) -1)
+                         ((<= ams 0) 0)
                          (t (let ((cms (if (> ams 1000000000) 1000000000 ams)))
                               (+ (sys-time-ns) (* cms 1000000))))))
              (abody (if has-after (cdr aspec) nil))
-             (q (xae-genv-stash ng1))
-             (ng2 (xae-genv-with-stash ng1 nil)))
-        (xae-recv-match-loop-d pcls is-adt deadline q nil has-after abody lenv ng2 d)))))
+             (q (__xa_recv_stash_take)))
+        (xae-recv-match-loop-d pcls is-adt deadline q nil has-after abody lenv ng1 d)))))
 
 ;; Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 (def xae-eval-recv-match (clauses lenv genv) (!io !fs !net !exec !actors !jit !try)
@@ -3818,6 +3802,12 @@
      (xae-raise "Module error: import must be at top level"))
     (__xa_vec_lit
      (values (apply vec args) genv))
+    (__xa_b_xa-try
+     (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+       (xae-dispatch-builtin-d 'xa-try arg-vals ng1 d)))
+    (__xa_b_error
+     (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+       (xae-dispatch-builtin-d 'error arg-vals ng1 d)))
     ((fxshl fxshr)
      (if (and (pairp args) (pairp (cdr args)) (null (cddr args))
               (numberp (cadr args)) (not (xae-fix61p (cadr args))))
@@ -6006,6 +5996,17 @@
                 (cons (car pr) (xae-mtp-list (cdr cl) (cdr pr) mlex env)))))
            acc))))))
 
+;; Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+(def xae-mtp-call-head (s sc env)
+  (let ((r (xae-mtp-sym s sc env)))
+    (if (and (symbolp r) (eq r s) (not (null s)))
+      (let ((nm (string-downcase (str s))))
+        (if (and (null (has sc nm))
+                 (or (equal nm "xa-try") (equal nm "error")))
+          (sym (cat "__xa_b_" nm))
+          r))
+      r)))
+
 ;; Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 (def xae-mtp-expr (f sc mlex env)
   (cond
@@ -6051,7 +6052,7 @@
               (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
           (cons (car f) (xae-mtp-list (cdr f) sc mlex env)))
          (t
-          (cons (xae-mtp-sym (car f) sc env) (xae-mtp-list (cdr f) sc mlex env))))))))
+          (cons (xae-mtp-call-head (car f) sc env) (xae-mtp-list (cdr f) sc mlex env))))))))
 
 ;; names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
 (def xae-mtp-def-names (stk sc)
@@ -6722,12 +6723,15 @@
         (xae-mac-xam-pfx-p low)
         (and (xae-pv-xa-pfx-p low) (null (xae-pv-licm-pfx-p low))))))
 
-;; Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit).
+;; Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
 (def xae-pv-bad-op-head-p (s)
   (let ((low (string-downcase s)))
     (or (xae-pv-internal-op-p low)
         (xae-mac-xam-pfx-p low)
-        (and (xae-pv-xa-pfx-p low) (not (equal low "__xa_vec_lit"))))))
+        (and (xae-pv-xa-pfx-p low)
+             (not (equal low "__xa_vec_lit"))
+             (not (equal low "__xa_b_xa-try"))
+             (not (equal low "__xa_b_error"))))))
 
 ;; Raises the compiler-parity error for forbidden internal compiler operators in user code.
 (def xae-pv-forbid (s)
@@ -7506,7 +7510,11 @@
                        (t (xae-raise (cat "Macro output cannot emit reserved gensym symbol " (str x))))))))))
              (t (xae-mac-chk-out-loop rem args mid am dids gm)))))
         ((pairp x)
-         (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) "__xa_vec_lit"))
+         (if (and (symbolp (car x))
+                  (let ((sh (string-downcase (str (car x)))))
+                    (or (equal sh "__xa_vec_lit")
+                        (equal sh "__xa_b_xa-try")
+                        (equal sh "__xa_b_error"))))
            (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm)
            (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm)))
         ((vecp x)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 617 fns, 0 structs | 22 effectful]
+// [Alien pure view (js) | 618 fns, 0 structs | 22 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9866,6 +9866,48 @@ function xanVcEvalMatchClauses(cls, sv, sk, env, sts, covAdts, genv, expK, accBr
   return xanLetOk((_chk(xanVcPrescanMatchUtd(cls, bk, utdAdtP, xanGeVmap(genv), xanGeSmap(genv), new Map())))(), xanLetOk((er(((pairp(bk) && al_eq(head(bk), sym("data"))) ? xanVcExpandAdtSts(sv, bk, sts, genv, null) : cons(true, sts))))(), xanVcEvalMatchClausesLoop(cls, sv, sk, env, er, covAdts, genv, expK, accBrs)));
 }
 
+/**
+ * Retype a matched-ADT branch returning a known constructor `vn` from `(data D s1..sn)` to `exp-k = (data D t1..tn)`
+ * when `vn`'s instantiated field kinds are identical under both parameter lists (e.g. `(Err e)` / `(None)` short-circuit).
+ */
+function xanVcRetypeCtorBrs(brs, expK, genv, acc) {
+  if ((brs === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(brs);
+    const rid = al_at(b, 0n);
+    const rk = al_at(b, 1n);
+    const st = al_at(b, 2n);
+    const bk = xanStripUtd(rk);
+    const ek = xanStripUtd(expK);
+    const b2 = ((pairp(bk) && al_eq(head(bk), sym("data")) && pairp(ek) && al_eq(head(ek), sym("data")) && al_eq(head(tail(bk)), head(tail(ek))) && (!(al_equal(bk, ek)))) ? (() => {
+  const ci = xanVcFindBoundCtor(rid, st);
+  if ((ci === null)) {
+    return b;
+  } else {
+    const vn = head(ci);
+    const drec = xanGeDmap(genv).get(head(tail(bk)));
+    const vrec = ((drec === null) ? null : assoc(vn, al_at(drec, 1n)));
+    if ((vrec === null)) {
+      return b;
+    } else {
+      const fspecs = tail(vrec);
+      const tpB = xanBindTparams(al_at(drec, 0n), tail(tail(bk)), new Map());
+      const tpE = xanBindTparams(al_at(drec, 0n), tail(tail(ek)), new Map());
+      const fkb = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpB, null);
+      const fke = xanVcFieldKinds(fspecs, xanGeSmap(genv), xanGeDmap(genv), tpE, null);
+      if ((al_truthy(head(fkb)) && al_truthy(head(fke)) && al_equal(tail(fkb), tail(fke)))) {
+        return [rid, (al_truthy(xanUtdP(rk)) ? xanUtdKind(ek) : ek), st];
+      } else {
+        return b;
+      }
+    }
+  }
+})() : b);
+    return xanVcRetypeCtorBrs(tail(brs), expK, genv, cons(b2, acc));
+  }
+}
+
 /** Walk match clauses, evaluating :when guards and bodies on matched states and failing on reachable fallthrough. */
 function xanVcEvalMatchClausesLoop(cls, sv, sk, env, sts, covAdts, genv, expK, accBrs) {
   if ((sts === null)) {
@@ -9887,7 +9929,8 @@ function xanVcEvalMatchClausesLoop(cls, sv, sk, env, sts, covAdts, genv, expK, a
   return xanLetOk((gr((al_truthy(hasg) ? xanVcEvalGuardEsts(guard, mEsts, genv, null, null) : cons(true, cons(mEsts, null)))))(), (() => {
   const runEsts = head(gr);
   const gfailSts = tail(gr);
-  return xanLetOk((br(xanVcEvalOverEsts(body, runEsts, genv, expK, null)))(), (() => {
+  return xanLetOk((br0(xanVcEvalOverEsts(body, runEsts, genv, expK, null)))(), (() => {
+  const br = ((expK === null) ? br0 : xanVcRetypeCtorBrs(br0, expK, genv, null));
   const nextSts = xanAppendFast(fSts, gfailSts);
   const cv = (al_truthy(hasg) ? null : xanPatTopCtorCovered(pat, xanGeVmap(genv)));
   const ncov = ((cv === null) ? covAdts : mapPut(covAdts, cv, true));

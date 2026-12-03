@@ -1,6 +1,7 @@
 ;; regress: modes=o1,o2,gc64k,eval,air,air-o2,m4b,a64
-;; P5 small BigInt stack scratch buffer regression across fixnum boundaries, 19..90-digit sweeps,
-;; 250-digit mmap fallback, leading signs/zeros/whitespace, invalid inputs under xa-try, and GC64K stress.
+;; P5 BigInt stack/heap scratch buffer regression across fixnum boundaries, 18-digit chunk boundaries
+;; (19..30, 35..38, 53..56, 60..90), legacy 250-digit mmap fallback, AIR 32/33-limb (2^1024) & 350-digit
+;; heap fallback, leading signs/zeros/whitespace, invalid inputs under xa-try, and GC64K stress.
 
 ;; Repeat string s n times onto acc.
 (def rep-str (s n acc)
@@ -37,23 +38,26 @@
            (ws-ok (equal (str (int ws)) neg)))
       (sweep-lens (+ lo 1) hi (and p-ok n-ok pl-ok lz-ok ws-ok)))))
 
-;; Run GC64K allocation pressure while repeatedly parsing and formatting small and large BigInts.
-(def gc-stress (i n big250 acc)
+;; Run GC64K allocation pressure while repeatedly parsing and formatting small, 250-digit, and 350-digit (>32-limb) BigInts.
+(def gc-stress (i n big250 big350 acc)
   (if (>= i n)
     acc
     (let* ((ts (int "1796284546000000000"))
            (nts (int "-1796284546000000000"))
            (b64 (int "1234567890123456789012345678901234567890123456789012345678901234"))
            (b250 (int big250))
+           (b350 (int big350))
            (s1 (str (+ ts i)))
            (s2 (str (- nts i)))
            (s3 (str b64))
            (s4 (str b250))
+           (s5 (str (+ b350 i)))
            (ok (and (equal (int s1) (+ ts i))
                     (equal (int s2) (- nts i))
                     (equal (len s3) 64)
-                    (equal s4 big250))))
-      (gc-stress (+ i 1) n big250 (if ok (+ acc 1) acc)))))
+                    (equal s4 big250)
+                    (equal (int s5) (+ b350 i)))))
+      (gc-stress (+ i 1) n big250 big350 (if ok (+ acc 1) acc)))))
 
 ;; Extract whether an xa-try result caught an error (returns 'err or 'ok).
 (def try-tag (r)
@@ -105,12 +109,34 @@
              (check-rt (string-append "-" u256m-s) (string-append "-" u256m-s))
              (check-rt u256p-s u256p-s)
              (check-rt (string-append "-" u256p-s) (string-append "-" u256p-s))))
-         ;; Sweep 19..30 digits (small) and 60..90 digits (across 77/78-digit limb & 80/81-byte parse transitions).
+         ;; Sweep 19..30, 35..38 (36/37 chunk boundary), 53..56 (54/55 chunk boundary), and 60..90 digits
+         ;; (legacy 77/78-digit limb & 80/81-byte parse transitions plus AIR 72/73 & 90 chunk boundaries).
          (sw19 (sweep-lens 19 30 t))
+         (sw35 (sweep-lens 35 38 t))
+         (sw53 (sweep-lens 53 56 t))
          (sw60 (sweep-lens 60 90 t))
-         ;; Huge 250-digit BigInt (exercises mmap fallback in legacy x86-64 and heap fallback in AIR).
+         ;; 250-digit BigInt (26 limbs: exercises mmap fallback in legacy x86-64, stack path in AIR).
          (big250 (mk-digits 250 0 ""))
          (big250-ok (and (check-rt big250 big250) (check-rt (string-append "-" big250) (string-append "-" big250))))
+         ;; AIR 32/33-limb (2^1024) boundary, 10^309 (310 digits), and 350-digit (37 limbs) heap fallback.
+         (u1024m-s
+           "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137215")
+         (u1024p-s
+           "179769313486231590772930519078902473361797697894230657273430081157732675805500963132708477322407536021120113879871393357658789768814416622492847430639474124377767893424865485276302219601246094119453082952085005768838150682342462881473913110540827237163350510684586298239947245938479716304835356329624224137216")
+         (p10-309 (string-append "1" (rep-str "0" 309 "")))
+         (big350 (mk-digits 350 0 ""))
+         (air-heap-cases
+           (list
+             (check-rt u1024m-s u1024m-s)
+             (check-rt (string-append "-" u1024m-s) (string-append "-" u1024m-s))
+             (check-rt u1024p-s u1024p-s)
+             (check-rt (string-append "-" u1024p-s) (string-append "-" u1024p-s))
+             (equal (+ (int u1024m-s) 1) (int u1024p-s))
+             (equal (- (int u1024p-s) 1) (int u1024m-s))
+             (check-rt p10-309 p10-309)
+             (check-rt (string-append "-" p10-309) (string-append "-" p10-309))
+             (check-rt big350 big350)
+             (check-rt (string-append "-" big350) (string-append "-" big350))))
          ;; Invalid strings (prefix-zero behavior) & wrong-type inputs under xa-try.
          (inv-cases
            (list
@@ -121,6 +147,6 @@
              (equal (try-tag (xa-try (lambda () (string-to-number 123)))) 'err)
              (equal (try-tag (xa-try (lambda () (number-to-string "123")))) 'err)
              (equal (try-tag (xa-try (lambda () (int (list 1 2))))) 'err)))
-         ;; GC64K stress loop mixing small and large BigInts.
-         (gc-cnt (gc-stress 0 120 big250 0)))
-    (list fix-bounds edge-cases sw19 sw60 big250-ok inv-cases gc-cnt)))
+         ;; GC64K stress loop mixing small, 250-digit, and 350-digit (>32-limb AIR heap) BigInts.
+         (gc-cnt (gc-stress 0 120 big250 big350 0)))
+    (list fix-bounds edge-cases sw19 sw35 sw53 sw60 big250-ok air-heap-cases inv-cases gc-cnt)))

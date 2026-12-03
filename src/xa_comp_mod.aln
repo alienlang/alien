@@ -3063,9 +3063,10 @@
          (mod1ty (xa-cmod-set-typtbl mod1f (xa-cmod-typtbl prety))))
     (xa-o2-attach-f64abi mod1ty)))
 
-;; Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish.
-(def xa-compile-stream-opts3-core (forms pfx shk prof pure o2 cflags)
-  (let* ((pforms (xa-prep-forms forms))
+;; Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference,
+;; parallel codegen, and ELF finish (optionally allowing host stash ops in trusted evaluator builds).
+(def xa-compile-stream-opts3-core-opts (forms pfx shk prof pure o2 cflags allow-stash)
+  (let* ((pforms (xa-prep-forms-opts forms t allow-stash))
          (mod0a (xa-cmod-new))
          (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
          (mod0 (xa-cmod-upd mod0a :prof prof :pure t :o2 xcmo2))
@@ -3131,9 +3132,19 @@
          (data (cdr ir)))
     (xa-emit-elf-hex code data 180224)))
 
+;; Core streaming compilation pipeline for normal user code (strict internal-op checks).
+(def xa-compile-stream-opts3-core (forms pfx shk prof pure o2 cflags)
+  (xa-compile-stream-opts3-core-opts forms pfx shk prof pure o2 cflags nil))
+
 ;; Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix.
 (def xa-compile-to-elf-packed (forms) (!jit !io !try)
   (let ((pfx (xa-rt-stream-prefix))) (xa-compile-stream-core forms pfx nil nil)))
+
+;; Compile trusted `tools/xa_eval_ext.aln` into a packed ELF64 image with host `TLS[65480]` stash ops enabled.
+(def xa-compile-to-elf-eval (forms) (!jit !io !try)
+  (let* ((pfx (xa-rt-stream-prefix))
+         (cf (xa-cflags-with-no-tc nil (xa-cli-no-typecheck-p))))
+    (xa-compile-stream-opts3-core-opts (xa-expand-user-macros-opts forms t) pfx nil nil nil nil cf t)))
 
 ;; Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image.
 (def xa-compile-to-elf-shaken (forms) (!jit !io !try)
@@ -5656,6 +5667,12 @@
   (let ((p1 (xa-cat5 ".regMem " (xa-lean-nat op) " " (xa-lean-nat reg) " ")))
     (cons (xa-cat4 p1 (xa-lean-nat base) " " (xa-lean-int disp)) acc)))
 
+;; Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
+;; `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
+(def xa-lean-push-memimm (op base disp imm acc)
+  (let ((p1 (xa-cat5 ".memImm32 " (xa-lean-nat op) " " (xa-lean-nat base) " ")))
+    (cons (xa-cat4 p1 (xa-lean-int disp) " " (xa-lean-int imm)) acc)))
+
 ;; Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
 (def xa-lean-push-sib (op reg base idx scale disp acc)
   (let* ((p1 (xa-cat5 ".sibOp " (xa-lean-nat op) " " (xa-lean-nat reg) " "))
@@ -5694,11 +5711,12 @@
       (47 (if (not (xa-sb-has-p (nth 1 ins) tbl)) (xa-lean-push-invalid 47 acc) acc))
       ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 139 79 80 82 83 84 85 86 87 88 89 90 91 92 93 94 99 100 101 102 116 117 118 119 132 133)
         (xa-lean-push-regreg op (nth 1 ins) (nth 2 ins) acc))
-      ((2 14 38 81 95 97 106 111 114 121 126 127 134)
+      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135)
         (xa-lean-push-regmem op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       ((3 39 72 73 74 96 98 107 115 122 128)
         (xa-lean-push-regmem op (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
       (4 (xa-lean-push-movimm (nth 1 ins) (nth 2 ins) acc))
+      (142 (xa-lean-push-memimm 142 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (5 (xa-lean-push-br 5 (nth 2 ins) (+ va 6) tbl acc))
       (6 (xa-lean-push-br8 6 (nth 2 ins) (+ va 2) tbl acc))
       (7 (xa-lean-push-br 7 (nth 1 ins) (+ va 5) tbl acc))
@@ -5717,13 +5735,13 @@
       (20 (xa-lean-push-aluimm 20 0 (nth 1 ins) acc))
       ((34 35 36)
         (xa-lean-push-shiftimm op (nth 1 ins) (nth 2 ins) acc))
-      (40 (xa-lean-push-sib 40 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 0 acc))
-      (41 (xa-lean-push-sib 41 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 0 acc))
-      (42 (xa-lean-push-sib 42 (nth 1 ins) (nth 2 ins) (nth 3 ins) 2 0 acc))
-      (120 (xa-lean-push-sib 120 (nth 1 ins) (nth 2 ins) (nth 3 ins) 2 0 acc))
-      (43 (xa-lean-push-sib 43 (nth 3 ins) (nth 1 ins) (nth 2 ins) 2 0 acc))
-      (44 (xa-lean-push-sib 44 (nth 1 ins) (nth 2 ins) (nth 3 ins) 3 0 acc))
-      (45 (xa-lean-push-sib 45 (nth 3 ins) (nth 1 ins) (nth 2 ins) 3 0 acc))
+      (40 (xa-lean-push-sib 40 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
+      (41 (xa-lean-push-sib 41 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))
+      (42 (xa-lean-push-sib 42 (nth 1 ins) (nth 2 ins) (nth 3 ins) 2 (xa-idx-disp ins) acc))
+      (120 (xa-lean-push-sib 120 (nth 1 ins) (nth 2 ins) (nth 3 ins) 2 (xa-idx-disp ins) acc))
+      (43 (xa-lean-push-sib 43 (nth 3 ins) (nth 1 ins) (nth 2 ins) 2 (xa-idx-disp ins) acc))
+      (44 (xa-lean-push-sib 44 (nth 1 ins) (nth 2 ins) (nth 3 ins) 3 (xa-idx-disp ins) acc))
+      (45 (xa-lean-push-sib 45 (nth 3 ins) (nth 1 ins) (nth 2 ins) 3 (xa-idx-disp ins) acc))
       (71 (xa-lean-push-aluimm 71 (nth 2 ins) (nth 1 ins) acc))
       (76 (xa-lean-push-regreg 76 (nth 2 ins) (nth 3 ins) acc))
       (77
@@ -6872,7 +6890,7 @@
       (cons "(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n")
       (cons "(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n")
       (cons "(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n")
-      (cons "(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) \"__xa_vec_lit\")) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n")
+      (cons "(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (equal sh \"__xa_b_xa-try\") (equal sh \"__xa_b_error\")))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n")
       (cons "(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n")
       (cons "(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n")
       (cons "(def __xam_has_mac (x) (__xam_has_loop (list x)))\n")
@@ -7068,10 +7086,11 @@
         (error (cat "Forbidden internal macro symbol in user code: " (str (nth 1 f))))
         (xa-umac-chk-no-xam-defs (cdr forms))))))
 
-;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
-(def xa-umac-prep (forms0)
+;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+;; check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+(def xa-umac-prep-opts (forms0 allow-stash)
   (let* ((forms (xa-norm-vec-lits forms0))
-         (_chk (xa-check-no-internal-syms-only forms))
+         (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
          (_chkx (xa-umac-chk-no-xam-defs forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (hasm (xa-mod-has-forms-p forms))
@@ -7080,6 +7099,10 @@
          (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
          (start-id (+ (xa-umac-max-mg-loop (list mforms) 0) 1)))
     (list hasm mforms start-id)))
+
+;; Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
+(def xa-umac-prep (forms0)
+  (xa-umac-prep-opts forms0 nil))
 
 ;; Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking.
 (def xa-umac-top-macro-names (forms acc)
@@ -7366,11 +7389,12 @@
 (def xa-mh-strip (forms)
   (xa-mh-strip-loop forms nil))
 
-;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
-(def xa-expand-user-macros-safe (forms0) !jit
+;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
+;; dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
+(def xa-expand-user-macros-safe-opts (forms0 allow-stash) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
     (cons t forms0)
-    (let* ((pr (xa-umac-prep forms0))
+    (let* ((pr (xa-umac-prep-opts forms0 allow-stash))
            (hasm (nth 0 pr))
            (mforms (nth 1 pr))
            (start-id (nth 2 pr))
@@ -7380,9 +7404,13 @@
         (let* ((out0 (car (cdr res)))
                (hset (cdr (cdr res)))
                (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
-               (_chk (xa-check-no-internal-ops out1))
+               (_chk (xa-check-no-internal-ops-opts out1 allow-stash))
                (out (xa-umac-prune-dead-helpers out1 hset)))
           (cons t out))))))
+
+;; Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
+(def xa-expand-user-macros-safe (forms0) !jit
+  (xa-expand-user-macros-safe-opts forms0 nil))
 
 ;; Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
 (def xa-expand-user-macros-try (forms0) (!try !jit)
@@ -7412,14 +7440,18 @@
                    (cons t (at etry 1))
                    (cons nil (if (stringp (at etry 1)) (at etry 1) (format-sexp (at etry 1))))))))))))))
 
-;; Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists).
-(def xa-expand-user-macros (forms0) !jit
+;; Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
+(def xa-expand-user-macros-opts (forms0 allow-stash) !jit
   (if (null (xa-umac-has-defmacro-p forms0))
     forms0
-    (let ((r (xa-expand-user-macros-safe forms0)))
+    (let ((r (xa-expand-user-macros-safe-opts forms0 allow-stash)))
       (if (car r)
         (cdr r)
         (error (cat "Macro expansion error: " (cdr r)))))))
+
+;; Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists).
+(def xa-expand-user-macros (forms0) !jit
+  (xa-expand-user-macros-opts forms0 nil))
 
 ;; Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
 (def xa-expand-program (forms0) !jit

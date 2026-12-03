@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 829 fns, 0 structs | 120 effectful]
+// [Alien pure view (ts) | 835 fns, 0 structs | 123 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3520,9 +3520,12 @@ export function xaO2ReusePrety(mod1t: unknown, prety: unknown): unknown {
   return xaO2AttachF64abi(mod1ty);
 }
 
-/** Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference, parallel codegen, and ELF finish. */
-export function xaCompileStreamOpts3Core(forms: unknown, pfx: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, cflags: unknown): unknown {
-  const pforms = xaPrepForms(forms);
+/**
+ * Core streaming compilation pipeline: scan, uniqueness/caps/shake, `-O2` transforms, type/fixnum inference,
+ * parallel codegen, and ELF finish (optionally allowing host stash ops in trusted evaluator builds).
+ */
+export function xaCompileStreamOpts3CoreOpts(forms: unknown, pfx: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, cflags: unknown, allowStash: unknown): unknown {
+  const pforms = xaPrepFormsOpts(forms, true, allowStash);
   const mod0a = xaCmodNew();
   const xcmo2 = ((al_truthy(o2) || (!(cflags === null))) ? [o2, null, null, cflags] : null);
   const mod0 = xaCmodUpd(mod0a, _prof, prof, _pure, true, _o2, xcmo2);
@@ -3597,11 +3600,24 @@ export function xaCompileToElfRes(forms: unknown): unknown {
   return xaEmitElfHex(code, data, 180224n);
 }
 
+/** Core streaming compilation pipeline for normal user code (strict internal-op checks). */
+export function xaCompileStreamOpts3Core(forms: unknown, pfx: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, cflags: unknown): unknown {
+  return xaCompileStreamOpts3CoreOpts(forms, pfx, shk, prof, pure, o2, cflags, null);
+}
+
 /** Compile forms at `-O1` into a packed `(size . byte-chunks)` ELF64 image with a fresh runtime stream prefix. */
 /** @caps (!jit !io !try) */
 export function xaCompileToElfPacked(forms: unknown): unknown {
   const pfx = xaRtStreamPrefix();
   return xaCompileStreamCore(forms, pfx, null, null);
+}
+
+/** Compile trusted `tools/xa_eval_ext.aln` into a packed ELF64 image with host `TLS[65480]` stash ops enabled. */
+/** @caps (!jit !io !try) */
+export function xaCompileToElfEval(forms: unknown): unknown {
+  const pfx = xaRtStreamPrefix();
+  const cf = xaCflagsWithNoTc(null, xaCliNoTypecheckP());
+  return xaCompileStreamOpts3CoreOpts(xaExpandUserMacrosOpts(forms, true), pfx, null, null, null, null, cf, true);
 }
 
 /** Compile forms at `-O1` with tree-shaking enabled into a packed ELF64 image. */
@@ -6725,6 +6741,15 @@ export function xaLeanPushRegmem(op: unknown, reg: unknown, base: unknown, disp:
   return cons(xaCat4(p1, xaLeanNat(base), " ", xaLeanInt(disp)), acc);
 }
 
+/**
+ * Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
+ * `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
+ */
+export function xaLeanPushMemimm(op: unknown, base: unknown, disp: unknown, imm: unknown, acc: unknown): unknown {
+  const p1 = xaCat5(".memImm32 ", xaLeanNat(op), " ", xaLeanNat(base), " ");
+  return cons(xaCat4(p1, xaLeanInt(disp), " ", xaLeanInt(imm)), acc);
+}
+
 /** Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement. */
 export function xaLeanPushSib(op: unknown, reg: unknown, base: unknown, idx: unknown, scale: unknown, disp: unknown, acc: unknown): unknown {
   const p1 = xaCat5(".sibOp ", xaLeanNat(op), " ", xaLeanNat(reg), " ");
@@ -6848,6 +6873,7 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 126n:
     case 127n:
     case 134n:
+    case 135n:
     {
       return xaLeanPushRegmem(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
@@ -6868,6 +6894,10 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 4n:
     {
       return xaLeanPushMovimm(nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 142n:
+    {
+      return xaLeanPushMemimm(142n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 5n:
     {
@@ -6939,31 +6969,31 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     }
     case 40n:
     {
-      return xaLeanPushSib(40n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 0n, 0n, acc);
+      return xaLeanPushSib(40n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 0n, xaIdxDisp(ins), acc);
     }
     case 41n:
     {
-      return xaLeanPushSib(41n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, 0n, acc);
+      return xaLeanPushSib(41n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 0n, xaIdxDisp(ins), acc);
     }
     case 42n:
     {
-      return xaLeanPushSib(42n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 2n, 0n, acc);
+      return xaLeanPushSib(42n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 2n, xaIdxDisp(ins), acc);
     }
     case 120n:
     {
-      return xaLeanPushSib(120n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 2n, 0n, acc);
+      return xaLeanPushSib(120n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 2n, xaIdxDisp(ins), acc);
     }
     case 43n:
     {
-      return xaLeanPushSib(43n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 2n, 0n, acc);
+      return xaLeanPushSib(43n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 2n, xaIdxDisp(ins), acc);
     }
     case 44n:
     {
-      return xaLeanPushSib(44n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 3n, 0n, acc);
+      return xaLeanPushSib(44n, nth(1n, ins), nth(2n, ins), nth(3n, ins), 3n, xaIdxDisp(ins), acc);
     }
     case 45n:
     {
-      return xaLeanPushSib(45n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 3n, 0n, acc);
+      return xaLeanPushSib(45n, nth(3n, ins), nth(1n, ins), nth(2n, ins), 3n, xaIdxDisp(ins), acc);
     }
     case 71n:
     {
@@ -8449,7 +8479,7 @@ export function xaUmacWalkerSrc(): unknown {
   const __th_8 = cons("(def __xam_mg_collect (stk am) (if (null stk) am (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (if (and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\") (>= (__xam_mgid_l s 5 (len s) 0) 0)) (__xam_mg_collect rem (map-put am s t)) (__xam_mg_collect rem am)))) ((pairp x) (__xam_mg_collect (cons (car x) (cons (cdr x) rem)) am)) ((vecp x) (__xam_mg_collect (__xam_push_vec x 0 (len x) rem) am)) (t (__xam_mg_collect rem am))))))\n", __th_7);
   const __th_9 = cons("(def __xam_ids_put (ids am) (if (null ids) am (__xam_ids_put (cdr ids) (map-put am (car ids) t))))\n", __th_8);
   const __th_10 = cons("(def __xam_derived (s am i n) (cond ((fx>= i n) nil) ((let ((c (at s i))) (not (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))))) (if (map-has am (sub s 0 i)) t (__xam_derived s am (fx+ i 1) n))) (t (__xam_derived s am (fx+ i 1) n))))\n", __th_9);
-  const __th_11 = cons("(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) \"__xa_vec_lit\")) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n", __th_10);
+  const __th_11 = cons("(def __xam_chk_out_l (stk args mid am hn gm) (if (null stk) gm (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (let ((s (string-downcase (str x)))) (cond ((or (and (fx>= (len s) 5) (equal (sub s 0 5) \"__xa_\")) (and (fx>= (len s) 6) (equal (sub s 0 6) \"__xam_\"))) (error (cat \"Macro output cannot emit internal symbol \" (str x)))) ((and (fx>= (len s) 7) (equal (sub s 0 5) \"__mg_\")) (let ((id (__xam_mgid_l s 5 (len s) 0))) (cond ((< id 0) (__xam_chk_out_l rem args mid am hn gm)) ((= id mid) (__xam_chk_out_l rem args mid am hn (map-put gm s mid))) (t (let ((am2 (if (numberp am) (__xam_ids_put (__xam_defids hn) (__xam_mg_collect (list args) (make-map))) am))) (cond ((map-has am2 s) (__xam_chk_out_l rem args mid am2 hn gm)) ((and (__xam_derived s am2 7 (len s)) (let ((ow (map-get gm s))) (or (null ow) (equal ow mid)))) (__xam_chk_out_l rem args mid am2 hn (map-put gm s mid))) (t (error (cat \"Macro output cannot emit reserved gensym symbol \" (str x)))))))))) (t (__xam_chk_out_l rem args mid am hn gm))))) ((pairp x) (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh \"__xa_vec_lit\") (equal sh \"__xa_b_xa-try\") (equal sh \"__xa_b_error\")))) (__xam_chk_out_l (cons (cdr x) rem) args mid am hn gm) (__xam_chk_out_l (cons (car x) (cons (cdr x) rem)) args mid am hn gm))) ((vecp x) (__xam_chk_out_l (__xam_push_vec x 0 (len x) rem) args mid am hn gm)) (t (__xam_chk_out_l rem args mid am hn gm))))))\n", __th_10);
   const __th_12 = cons("(def __xam_chk_out (ex args mid hn gm) (cons ex (__xam_chk_out_l (list ex) args mid 0 hn gm)))\n", __th_11);
   const __th_13 = cons("(def __xam_has_loop (stk) (if (null stk) nil (let ((x (car stk)) (rem (cdr stk))) (cond ((symbolp x) (if (__xam_is (string-downcase (str x))) t (__xam_has_loop rem))) ((pairp x) (__xam_has_loop (cons (car x) (cons (cdr x) rem)))) (t (__xam_has_loop rem))))))\n", __th_12);
   const __th_14 = cons("(def __xam_has_mac (x) (__xam_has_loop (list x)))\n", __th_13);
@@ -8715,10 +8745,13 @@ export function xaUmacChkNoXamDefs(forms: unknown): unknown {
   }
 }
 
-/** Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes). */
-export function xaUmacPrep(forms0: unknown): unknown {
+/**
+ * Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+ * check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
+ */
+export function xaUmacPrepOpts(forms0: unknown, allowStash: unknown): unknown {
   const forms = xaNormVecLits(forms0);
-  const _chk = xaCheckNoInternalSymsOnly(forms);
+  const _chk = xaCheckNoInternalSymsOnlyOpts(forms, allowStash);
   const _chkx = xaUmacChkNoXamDefs(forms);
   const _nchk = xaModChkNestedModimp(forms);
   const hasm = xaModHasFormsP(forms);
@@ -8727,6 +8760,11 @@ export function xaUmacPrep(forms0: unknown): unknown {
   const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
   const startId = (xaUmacMaxMgLoop([mforms], 0n) + 1n);
   return [hasm, mforms, startId];
+}
+
+/** Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes). */
+export function xaUmacPrep(forms0: unknown): unknown {
+  return xaUmacPrepOpts(forms0, null);
 }
 
 /** Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking. */
@@ -9128,13 +9166,16 @@ export function xaMhStrip(forms: unknown): unknown {
   return xaMhStripLoop(forms, null);
 }
 
-/** Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers. */
+/**
+ * Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
+ * dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
+ */
 /** @caps !jit */
-export function xaExpandUserMacrosSafe(forms0: unknown): unknown {
+export function xaExpandUserMacrosSafeOpts(forms0: unknown, allowStash: unknown): unknown {
   if ((xaUmacHasDefmacroP(forms0) === null)) {
     return cons(true, forms0);
   } else {
-    const pr = xaUmacPrep(forms0);
+    const pr = xaUmacPrepOpts(forms0, allowStash);
     const hasm = nth(0n, pr);
     const mforms = nth(1n, pr);
     const startId = nth(2n, pr);
@@ -9145,11 +9186,17 @@ export function xaExpandUserMacrosSafe(forms0: unknown): unknown {
       const out0 = head(tail(res));
       const hset = tail(tail(res));
       const out1 = (al_truthy(hasm) ? xaModEnforcePrivs(xaMhStrip(out0)) : out0);
-      const _chk = xaCheckNoInternalOps(out1);
+      const _chk = xaCheckNoInternalOpsOpts(out1, allowStash);
       const out = xaUmacPruneDeadHelpers(out1, hset);
       return cons(true, out);
     }
   }
+}
+
+/** Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers. */
+/** @caps !jit */
+export function xaExpandUserMacrosSafe(forms0: unknown): unknown {
+  return xaExpandUserMacrosSafeOpts(forms0, null);
 }
 
 /** Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`. */
@@ -9194,19 +9241,25 @@ export function xaExpandUserMacrosTry(forms0: unknown): unknown {
   }
 }
 
-/** Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists). */
+/** Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops). */
 /** @caps !jit */
-export function xaExpandUserMacros(forms0: unknown): unknown {
+export function xaExpandUserMacrosOpts(forms0: unknown, allowStash: unknown): unknown {
   if ((xaUmacHasDefmacroP(forms0) === null)) {
     return forms0;
   } else {
-    const r = xaExpandUserMacrosSafe(forms0);
+    const r = xaExpandUserMacrosSafeOpts(forms0, allowStash);
     if (al_truthy(head(r))) {
       return tail(r);
     } else {
       throw new Error(("Macro expansion error: " + tail(r)));
     }
   }
+}
+
+/** Top-level user macro expander raising a compile error on expansion failure (fast no-op when no `defmacro` exists). */
+/** @caps !jit */
+export function xaExpandUserMacros(forms0: unknown): unknown {
+  return xaExpandUserMacrosOpts(forms0, null);
 }
 
 /** Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules. */
