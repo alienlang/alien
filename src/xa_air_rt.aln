@@ -4301,7 +4301,9 @@
                  ("sys_stat" 1) ("sys_lstat" 1) ("sys_readlink" 1) ("sys_getcwd" 0)
                  ("append_file" 2)
                  ("sys_mkdir" 1) ("sys_rename" 2) ("sys_unlink" 1)
-                 ("sys_time_ns" 0) ("sys_readdir" 1) ("sys_exec" 2) ("bytes_u32_at" 2)
+                 ("sys_time_ns" 0) ("sys_readdir" 1) ("sys_exec" 2)
+                 ("proc_spawn" 1) ("proc_write" 2) ("proc_read_line" 1) ("proc_wait" 1)
+                 ("bytes_u32_at" 2)
                  ("bytes_u64_at" 2) ("mmap_file" 1) ("f64_vec_axpy" 3)
                  ("xa_jit_sandbox_stats" -1) ("unix_listen" 1) ("unix_accept" 1)
                  ("unix_connect" 1) ("unix_read_line_bounded" 3) ("unix_read_line" 1)
@@ -4876,7 +4878,9 @@
                         "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
                         "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
-                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_has_avx2_fma" "rt_has_sha_ni"))
+                        "rt_ux_fd_generation" "rt_unix_fd_tab"
+                        "rt_proc_lock" "rt_proc_generation" "rt_proc_tab"
+                        "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (map-keys lmap)
                 (xa-append-fast tramps
                   (xa-append-fast globals (map-keys bclo))))))

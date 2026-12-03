@@ -2009,6 +2009,14 @@ export function xaAirLRtBuiltin(hn: unknown): unknown {
     return [0n, -1n, "rt_b_print_err", "io"];
   } else if (al_equal(hn, "read-line")) {
     return [0n, 0n, "rt_b_read_line", "io"];
+  } else if (al_equal(hn, "proc-spawn")) {
+    return [1n, 1n, "rt_b_proc_spawn", "exec"];
+  } else if (al_equal(hn, "proc-write")) {
+    return [2n, 2n, "rt_b_proc_write", "exec"];
+  } else if (al_equal(hn, "proc-read-line")) {
+    return [1n, 1n, "rt_b_proc_read_line", "exec"];
+  } else if (al_equal(hn, "proc-wait")) {
+    return [1n, 1n, "rt_b_proc_wait", "exec"];
   } else if (al_equal(hn, "sys-argv")) {
     return [0n, 0n, "rt_b_sys_argv", "io"];
   } else if (al_equal(hn, "cli-args")) {

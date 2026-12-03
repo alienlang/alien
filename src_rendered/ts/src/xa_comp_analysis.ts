@@ -1054,6 +1054,14 @@ export function xaBuiltinInfoP(name: unknown): unknown {
     return [4n, "rt_b_pfold", "rt_clo_pfold"];
   } else if (al_equal(name, "parse-lisp")) {
     return [1n, "rt_b_parse_lisp", "rt_clo_parse_lisp"];
+  } else if (al_equal(name, "proc-spawn")) {
+    return [1n, "rt_b_proc_spawn", "rt_clo_proc_spawn"];
+  } else if (al_equal(name, "proc-write")) {
+    return [2n, "rt_b_proc_write", "rt_clo_proc_write"];
+  } else if (al_equal(name, "proc-read-line")) {
+    return [1n, "rt_b_proc_read_line", "rt_clo_proc_read_line"];
+  } else if (al_equal(name, "proc-wait")) {
+    return [1n, "rt_b_proc_wait", "rt_clo_proc_wait"];
   } else {
     return null;
   }
@@ -13055,6 +13063,8 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           return "io";
         } else if (al_equal(nm, "pmap")) {
           return "actors";
+        } else if ((al_equal(nm, "proc-spawn") || al_equal(nm, "proc-write") || al_equal(nm, "proc-read-line") || al_equal(nm, "proc-wait"))) {
+          return "exec";
         } else {
           return null;
         }

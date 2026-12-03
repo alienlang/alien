@@ -786,7 +786,8 @@
       "rt_b_node_listen"
       "rt_b_unix_accept" "rt_b_unix_close" "rt_b_unix_connect" "rt_b_unix_listen"
       "rt_b_unix_read_line" "rt_b_unix_read_line_bounded"
-      "rt_b_unix_write" "rt_b_unix_write_bounded")
+      "rt_b_unix_write" "rt_b_unix_write_bounded"
+      "rt_b_proc_spawn" "rt_b_proc_write" "rt_b_proc_read_line" "rt_b_proc_wait")
     (map)))
 
 ;; Audited partial XMM clobber masks for rt_* helpers that touch a bounded subset of XMM/YMMs

@@ -26,7 +26,7 @@ Complete reference for Alien's canonical builtins, **6 embedded stdlib `pvec-*` 
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)](#7-unchecked-61-bit-fixnum--bitwise-operations-15)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
-- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-20--xa-write-elf-raw)
+- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-24--xa-write-elf-raw)
 - [11. Standard Pure Macro Library (`lib/macros.aln`, `12` Macros)](#11-standard-pure-macro-library-libmacrosaln-12-macros)
 - [12. Opt-in Experimental Package Tier (`lib/exp/`)](#12-opt-in-experimental-package-tier-libexp)
 
@@ -43,7 +43,7 @@ Functions in Alien are **pure by default**. Any builtin tagged with a capability
 | `!fs-ro` | Read-only filesystem access (`--caps fs-ro`; also granted by `fs-rw` and `fs`) |
 | `!fs` | Filesystem write access (`--caps fs` or `--caps fs-rw`; implies `fs-ro`) |
 | `!net` | TCP actor transport (`node-*`, `make-pid`) and `AF_UNIX` sockets (`unix-*`) (`--caps net`) |
-| `!exec` | Subprocess execution (`sys-exec`) (`--caps exec`) |
+| `!exec` | Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`) (`--caps exec`) |
 | `!actors` | OS-thread actors, mailboxes, monitoring, and `pmap` (`--caps actors`) |
 | `!jit` | Live W^X JIT and sandboxes (`xa-jit-*`; requires embedded compiler / `--jit-aln`; never grantable inside a sandbox) |
 | `!try` | Runtime error trapping (`xa-try`; independent of `jit`; disallowed inside sandboxes or nested `xa-try`) |
@@ -150,7 +150,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `read-file` | `(read-file path)` | `!fs-ro` | Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`). |
 | `write-file` | `(write-file path str)` | `!fs` | Write string `str` to `path` (creates/truncates file). |
 | `append-file` | `(append-file path str)` | `!fs` | Append string `str` to `path` (`O_WRONLY \| O_CREAT \| O_APPEND \| O_NOFOLLOW \| O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`. |
-| `read-line` | `(read-line)` | `!io` | Read one line from stdin (or `nil` on EOF). |
+| `read-line` | `(read-line)` | `!io` | Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF). |
 | `print` | `(print x ...)` | `!io` | Print formatted value(s) to stdout. |
 | `print-err` | `(print-err x ...)` | `!io` | Print formatted value(s) to stderr. |
 | `cli-args` | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
@@ -424,7 +424,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 ---
 
-## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)
+## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)
 
 ### OS, Filesystem & Process Syscalls
 
@@ -441,6 +441,10 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 | `sys-rename` | `(sys-rename old new)` | `!fs` | Atomically rename `old` to `new`. |
 | `sys-unlink` | `(sys-unlink path)` | `!fs` | Remove file `path`. |
 | `sys-exec` | `(sys-exec argv-list stdin-str)` | `!exec` | Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` (never CWD or `$PATH`). Failed `execve` exits `127` with a diagnostic on stderr. |
+| `proc-spawn` | `(proc-spawn argv-list)` | `!exec` | Spawn a child process with streaming stdin/stdout pipes (`pipe2(O_CLOEXEC)`, stderr inherited) and return a generation-pinned integer handle (64-slot table). Same bare-name resolution (`/usr/bin`, `/bin`, `/usr/local/bin`) and no-embedded-NUL validation as `sys-exec`. |
+| `proc-write` | `(proc-write handle data)` | `!exec` | Write binary-safe string `data` (all bytes, `EINTR`-safe) to the child's stdin pipe, or pass `nil` to close child stdin (sending EOF; idempotent). Returns `t`, or raises `LispError` on stale handle, closed stdin, or write error (`EPIPE`). |
+| `proc-read-line` | `(proc-read-line handle)` | `!exec` | Read one `\n`-terminated line from the child's stdout pipe (stripping `\r\n`, dynamic buffer growth up to 16 MiB, `EINTR`-safe). Returns a string, `nil` on EOF, or raises `LispError` on stale handle or >16 MiB line. |
+| `proc-wait` | `(proc-wait handle)` | `!exec` | Close any remaining pipe ends, reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled). |
 | `mmap-file` | `(mmap-file path)` | `!fs-ro` | GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`. |
 | `xa-write-elf-raw` | `(xa-write-elf-raw path bytes)` | `!fs` | Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`). |
 

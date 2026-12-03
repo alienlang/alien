@@ -11348,17 +11348,19 @@ xa_air_m4b_rt_data_scalars(Acc) ->
     _Th46 = xa_rt_data_q("rt_hs_next", 0, _Th45),
     _Th47 = xa_rt_data_q("rt_ux_fd_lock", 0, _Th46),
     _Th48 = xa_rt_data_q("rt_ux_fd_generation", 0, _Th47),
-    _Th49 = xa_rt_data_q("rt_opt_sbworker", 0, _Th48),
-    _Th50 = xa_rt_data_q("m4b_opt_call_cstr", 0, _Th49),
-    _Th51 = xa_rt_data_q("m4b_opt_out_cstr", 0, _Th50),
-    _Th52 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, _Th51),
-    _Th53 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, _Th52),
-    _Th54 = xa_rt_data_q("m4b_opt_jit_cstr", 0, _Th53),
-    _Th55 = xa_rt_data_q("m4b_opt_bench", 0, _Th54),
-    _Th56 = xa_rt_data_q("m4b_opt_gcstats", 0, _Th55),
-    _Th57 = xa_rt_data_q("m4b_opt_raw", 0, _Th56),
-    _Th58 = xa_rt_data_q("rt_has_avx2_fma", 0, _Th57),
-    xa_rt_data_q("rt_has_sha_ni", 0, _Th58).
+    _Th49 = xa_rt_data_q("rt_proc_lock", 0, _Th48),
+    _Th50 = xa_rt_data_q("rt_proc_generation", 0, _Th49),
+    _Th51 = xa_rt_data_q("rt_opt_sbworker", 0, _Th50),
+    _Th52 = xa_rt_data_q("m4b_opt_call_cstr", 0, _Th51),
+    _Th53 = xa_rt_data_q("m4b_opt_out_cstr", 0, _Th52),
+    _Th54 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, _Th53),
+    _Th55 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, _Th54),
+    _Th56 = xa_rt_data_q("m4b_opt_jit_cstr", 0, _Th55),
+    _Th57 = xa_rt_data_q("m4b_opt_bench", 0, _Th56),
+    _Th58 = xa_rt_data_q("m4b_opt_gcstats", 0, _Th57),
+    _Th59 = xa_rt_data_q("m4b_opt_raw", 0, _Th58),
+    _Th60 = xa_rt_data_q("rt_has_avx2_fma", 0, _Th59),
+    xa_rt_data_q("rt_has_sha_ni", 0, _Th60).
 
 %% Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 xa_air_m4b_rt_data_cstrs(Acc) ->
@@ -11446,7 +11448,7 @@ xa_air_m4b_collect_data_lbls(Xs, Tbl) ->
 
 %% Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
 xa_air_m4b_rt_data_opts(BcloRefs, JitSyms) ->
-    _Th1 = xa_asm(nil, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(32768), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8()),
+    _Th1 = xa_asm(nil, align8(), label("rt_static_roots_start"), label("rt_val_t"), quad_data(7), label("rt_val_empty_str"), quad_data(7), label("rt_user_cli_list"), quad_data(7), label("rt_cli_call_args"), quad_data(7), label("rt_static_roots_end"), label("rt_str_empty"), quad_data(6160), quad_data(0), quad_data(0), label("m4b_bench_ts0"), zero_bytes(16), label("m4b_bench_ts1"), zero_bytes(16), label("rt_sym_buckets"), zero_bytes(32768), label("rt_actor_buckets"), zero_bytes(8192), label("rt_pool_l0_inline_job"), zero_bytes(2112), label("rt_pool_l1_inline_job"), zero_bytes(320), label("rt_peer_buckets"), zero_bytes(2048), label("rt_conn_pend"), zero_bytes(2048), label("rt_hs_slots"), zero_bytes(256), label("rt_unix_fd_tab"), zero_bytes(32768), label("rt_proc_tab"), zero_bytes(2048), align8(), label("m4b_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("m4b_shani_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()), align8()),
     _Th2 = xa_air_m4b_rt_data_scalars(_Th1),
     _Th3 = xa_air_m4b_rt_data_cstrs(_Th2),
     _Th4 = xa_air_m4b_data_bclos(BcloRefs, xa_air_rt_bclo_table(), _Th3),

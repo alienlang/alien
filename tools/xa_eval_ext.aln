@@ -6989,6 +6989,34 @@
         (xae-check-str-list argv "sys-exec")
         (sys-exec argv stdin-s)))))
 
+;; Builtin handler for proc-spawn validating a non-empty string argv list before spawning piped child.
+(def xae-b-proc-spawn (args genv) !exec
+  (let ((argv (xae-arity1 args "proc-spawn")))
+    (if (not (pairp argv))
+      (xae-raise "proc-spawn expects non-empty argv list")
+      (progn
+        (xae-check-str-list argv "proc-spawn")
+        (proc-spawn argv)))))
+
+;; Builtin handler for proc-write writing a binary-safe string or closing child stdin on nil.
+(def xae-b-proc-write (args genv) !exec
+  (xae-arity2 args "proc-write")
+  (let ((h (car args))
+        (data (cadr args)))
+    (if (not (or (null data) (stringp data)))
+      (xae-raise "Expected string")
+      (proc-write h data))))
+
+;; Builtin handler for proc-read-line reading one dynamic newline-delimited line from child stdout.
+(def xae-b-proc-read-line (args genv) !exec
+  (let ((h (xae-arity1 args "proc-read-line")))
+    (proc-read-line h)))
+
+;; Builtin handler for proc-wait closing pipes, reaping the child, and returning normalized exit status.
+(def xae-b-proc-wait (args genv) !exec
+  (let ((h (xae-arity1 args "proc-wait")))
+    (proc-wait h)))
+
 ;; --- 8l. Wave 1-3 Builtins (SSE2, Slices, HAMT Extra, f64, pvec, pmap) ---
 
 ;; Sequentially evaluates pmap over a proper list under the non-tail task barrier, preserving compiled error parity.
@@ -7835,6 +7863,10 @@
     (sys-time-ns (values (xae-b-sys-time-ns arg-vals genv) genv))
     (sys-readdir (values (xae-b-sys-readdir arg-vals genv) genv))
     (sys-exec (values (xae-b-sys-exec arg-vals genv) genv))
+    (proc-spawn (values (xae-b-proc-spawn arg-vals genv) genv))
+    (proc-write (values (xae-b-proc-write arg-vals genv) genv))
+    (proc-read-line (values (xae-b-proc-read-line arg-vals genv) genv))
+    (proc-wait (values (xae-b-proc-wait arg-vals genv) genv))
     (pmap (xae-b-pmap arg-vals genv))
     (xa-try (xae-b-xa-try arg-vals genv))
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
@@ -7873,7 +7905,8 @@
                  spawn self pidp make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
-                 sys-time-ns sys-readdir sys-exec pmap pmap-vec pfold force futurep
+                 sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
+                 pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-i64-at
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
                  map-from-pairs map-merge
@@ -7907,7 +7940,7 @@
                  spawn self make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
-                 sys-time-ns sys-readdir sys-exec xa-try))))
+                 sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try))))
     (xae-genv-with-bindings env bm)))
 
 ;; Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
