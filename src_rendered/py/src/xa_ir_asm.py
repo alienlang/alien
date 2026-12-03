@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 471 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 476 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -277,10 +277,14 @@ def xa_op_id_m2(op):
         return 145
     elif al_equal(op, "mov-gsi64"):
         return 150
+    elif al_equal(op, "movdqu-mx"):
+        return 151
+    elif al_equal(op, "movdqa-xx"):
+        return 152
     else:
         return xa_op_id_bad(op)
 
-# Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
+# Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 def xa_op_id_p(op):
     if al_equal(op, "push"):
         return 18
@@ -300,10 +304,20 @@ def xa_op_id_p(op):
         return 84
     elif al_equal(op, "punpcklqdq-xx"):
         return 85
+    elif al_equal(op, "punpckhqdq-xx"):
+        return 153
+    elif al_equal(op, "paddd-xx"):
+        return 154
+    elif al_equal(op, "pshufd-xxi"):
+        return 155
+    elif al_equal(op, "pshufb-xx"):
+        return 156
+    elif al_equal(op, "palignr-xxi"):
+        return 157
     else:
         return xa_op_id_bad(op)
 
-# Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
+# Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 def xa_op_id_s(op):
     if al_equal(op, "sub-ri"):
         return 12
@@ -331,6 +345,12 @@ def xa_op_id_s(op):
         return 90
     elif al_equal(op, "setcc"):
         return 140
+    elif al_equal(op, "sha256rnds2-xx"):
+        return 158
+    elif al_equal(op, "sha256msg1-xx"):
+        return 159
+    elif al_equal(op, "sha256msg2-xx"):
+        return 160
     else:
         return xa_op_id_bad(op)
 
@@ -390,7 +410,7 @@ def xa_op_id_v2(op):
     else:
         return xa_op_id_bad(op)
 
-# Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
+# Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
 def xa_op_id(op):
     if numberp(op):
         return op
@@ -3742,7 +3762,7 @@ def xa_gas_lbl(lbl):
     else:
         return lbl
 
-# Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
+# Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
 def xa_gas_inst(ins):
     op = head(ins)
     __xar_case_k = op
@@ -4000,6 +4020,26 @@ def xa_gas_inst(ins):
         return xa_cat5("  lea ", xa_reg_name(nth(1, ins)), ", ", xa_gas_idxmem_disp(nth(2, ins), nth(3, ins), al_wrap((1 << (nth(4, ins) & 63))), nth(5, ins)), "\n")
     elif al_equal(__xar_case_k, 150):
         return xa_cat5("  mov qword ptr gs:[", str(nth(1, ins)), "], ", str(nth(2, ins)), "\n")
+    elif al_equal(__xar_case_k, 151):
+        return xa_gas_mr("  movdqu xmmword ptr ", nth(1, ins), nth(2, ins), xa_xmm_name(nth(3, ins)))
+    elif al_equal(__xar_case_k, 152):
+        return xa_gas_xx("  movdqa ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 153):
+        return xa_gas_xx("  punpckhqdq ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 154):
+        return xa_gas_xx("  paddd ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 155):
+        return xa_cat5("  pshufd ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", str(nth(3, ins)), "\n"))
+    elif al_equal(__xar_case_k, 156):
+        return xa_gas_xx("  pshufb ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 157):
+        return xa_cat5("  palignr ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", str(nth(3, ins)), "\n"))
+    elif al_equal(__xar_case_k, 158):
+        return xa_cat5("  sha256rnds2 ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), ", xmm0\n")
+    elif al_equal(__xar_case_k, 159):
+        return xa_gas_xx("  sha256msg1 ", nth(1, ins), nth(2, ins))
+    elif al_equal(__xar_case_k, 160):
+        return xa_gas_xx("  sha256msg2 ", nth(1, ins), nth(2, ins))
     else:
         return xa_gas_alu_line(("  " + xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
 
@@ -4289,6 +4329,27 @@ def xa_inst_size(ins, pos):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), nth(5, ins))))
     elif al_equal(__xar_case_k, 150):
         return 13
+    elif al_equal(__xar_case_k, 151):
+        tl = xa_mem_tail_len(nth(1, ins), nth(2, ins))
+        if ((nth(1, ins) >= 8) or (nth(3, ins) >= 8)):
+            return al_wrap((4 + tl))
+        else:
+            return al_wrap((3 + tl))
+    elif al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return 5
+        else:
+            return 4
+    elif al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return 6
+        else:
+            return 5
+    elif al_equal(__xar_case_k, 157):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return 7
+        else:
+            return 6
     else:
         return 3
 
@@ -4476,7 +4537,7 @@ def xa_enc_movrr_raw(dst, src, acc):
     mrm = xa_modrm(3, xa_reg_lo(src), xa_reg_lo(dst))
     return cons(xa_pk3(rex, 137, mrm), acc)
 
-# Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
+# Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
 def xa_enc_inst_raw(ins, vaddr, lbls, acc):
     op = head(ins)
     __xar_case_k = op
@@ -4734,6 +4795,26 @@ def xa_enc_inst_raw(ins, vaddr, lbls, acc):
         return xa_enc_idxop_disp_raw(1, 141, nth(1, ins), nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins), acc)
     elif al_equal(__xar_case_k, 150):
         return xa_enc_mov_gsi64_raw(nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 151):
+        return xa_enc_pfx_xmem_raw(243, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 152):
+        return xa_enc_xx_raw(102, 111, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 153):
+        return xa_enc_xx_raw(102, 109, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 154):
+        return xa_enc_xx_raw(102, 254, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 155):
+        return xa_enc_xxi_raw(102, 112, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 156):
+        return xa_enc_pfx_0f38_xx_raw(102, 0, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 157):
+        return xa_enc_pfx_0f3a_xxi_raw(102, 15, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 158):
+        return xa_enc_0f38_xx_raw(203, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 159):
+        return xa_enc_0f38_xx_raw(204, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 160):
+        return xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
     else:
         return xa_enc_unary_raw(op, nth(1, ins), acc)
 
@@ -4915,10 +4996,12 @@ def xa_enc_pfx_rexw_xr_raw(pfx, opc2, xmm, gpr, acc):
 
 # Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
 def xa_enc_pfx_xmem_raw(pfx, opc2, xmm, base, disp, acc):
-    xhi = xa_reg_hi(xmm)
-    bhi = xa_reg_hi(base)
-    xlo = xa_reg_lo(xmm)
-    blo = xa_reg_lo(base)
+    x = xa_chk_reg16(xmm, "pfx-xmem")
+    b = xa_chk_reg16(base, "pfx-xmem")
+    xhi = xa_reg_hi(x)
+    bhi = xa_reg_hi(b)
+    xlo = xa_reg_lo(x)
+    blo = xa_reg_lo(b)
     a1 = (cons(xa_pk4(pfx, xa_rex(0, xhi, 0, bhi), 15, opc2), acc) if (al_num_eq(xhi, 1) or al_num_eq(bhi, 1)) else cons(xa_pk3(pfx, 15, opc2), acc))
     return xa_enc_mem_tail_raw(xlo, blo, disp, a1)
 
@@ -4928,13 +5011,72 @@ def xa_enc_movdquxm_raw(xmm, base, disp, acc):
 
 # Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
 def xa_enc_xx_raw(pfx, opc2, xdst, xsrc, acc):
-    dhi = xa_reg_hi(xdst)
-    shi = xa_reg_hi(xsrc)
-    mrm = xa_modrm(3, xa_reg_lo(xdst), xa_reg_lo(xsrc))
+    d = xa_chk_reg16(xdst, "xx")
+    s = xa_chk_reg16(xsrc, "xx")
+    dhi = xa_reg_hi(d)
+    shi = xa_reg_hi(s)
+    mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
     if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
         return cons(xa_pk5(pfx, xa_rex(0, dhi, 0, shi), 15, opc2, mrm), acc)
     else:
         return cons(xa_pk4(pfx, 15, opc2, mrm), acc)
+
+# Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+def xa_chk_u8(n, what):
+    if (numberp(n) and (n >= 0) and (n <= 255)):
+        return n
+    else:
+        raise RuntimeError(("Invalid u8 immediate in " + what + ": " + str(n)))
+
+# Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+def xa_enc_xxi_raw(pfx, opc2, xdst, xsrc, imm8, acc):
+    d = xa_chk_reg16(xdst, "xxi")
+    s = xa_chk_reg16(xsrc, "xxi")
+    ib = xa_chk_u8(imm8, "xxi")
+    dhi = xa_reg_hi(d)
+    shi = xa_reg_hi(s)
+    mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
+    if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
+        return cons(xa_pk6(pfx, xa_rex(0, dhi, 0, shi), 15, opc2, mrm, ib), acc)
+    else:
+        return cons(xa_pk5(pfx, 15, opc2, mrm, ib), acc)
+
+# Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+def xa_enc_pfx_0f38_xx_raw(pfx, opc3, xdst, xsrc, acc):
+    d = xa_chk_reg16(xdst, "pfx-0f38")
+    s = xa_chk_reg16(xsrc, "pfx-0f38")
+    dhi = xa_reg_hi(d)
+    shi = xa_reg_hi(s)
+    mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
+    if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
+        return cons(xa_pk6(pfx, xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
+    else:
+        return cons(xa_pk5(pfx, 15, 56, opc3, mrm), acc)
+
+# Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+def xa_enc_pfx_0f3a_xxi_raw(pfx, opc3, xdst, xsrc, imm8, acc):
+    d = xa_chk_reg16(xdst, "pfx-0f3a")
+    s = xa_chk_reg16(xsrc, "pfx-0f3a")
+    ib = xa_chk_u8(imm8, "pfx-0f3a")
+    dhi = xa_reg_hi(d)
+    shi = xa_reg_hi(s)
+    mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
+    if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
+        return cons(xa_pk1(ib), cons(xa_pk6(pfx, xa_rex(0, dhi, 0, shi), 15, 58, opc3, mrm), acc))
+    else:
+        return cons(xa_pk6(pfx, 15, 58, opc3, mrm, ib), acc)
+
+# Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+def xa_enc_0f38_xx_raw(opc3, xdst, xsrc, acc):
+    d = xa_chk_reg16(xdst, "0f38-xx")
+    s = xa_chk_reg16(xsrc, "0f38-xx")
+    dhi = xa_reg_hi(d)
+    shi = xa_reg_hi(s)
+    mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s))
+    if (al_num_eq(dhi, 1) or al_num_eq(shi, 1)):
+        return cons(xa_pk5(xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
+    else:
+        return cons(xa_pk4(15, 56, opc3, mrm), acc)
 
 # Encode scalar f64 movsd memory load or store with 0xF2 prefix.
 def xa_enc_movsdmem_raw(opc2, xmm, base, disp, acc):

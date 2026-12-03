@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 204 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -436,6 +436,10 @@ def xa_air_rt_parse_routine_hdr(form):
         else:
             return [fname, params, rets, attrs, body]
 
+# Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
+def xa_air_rt_nogc_ext_p(fnm):
+    return al_equal(fnm, "rt_sha256_blocks_shani")
+
 # Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 def xa_air_rt_default_sigs():
     m = {}
@@ -447,9 +451,10 @@ def xa_air_rt_default_sigs():
     m_7 = xa_sb_put("rt_clone_thread", ["i64"], m_6)
     m_8 = xa_sb_put("rt_jit_invoke_tramp", ["val"], m_7)
     m_9 = xa_sb_put("rt_sb_longjmp", None, m_8)
-    m_10 = xa_sb_put("rt_b_xa_try", ["val"], m_9)
-    m_11 = xa_sb_put("rt_unwind_return", None, m_10)
-    return m_11
+    m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9)
+    m_11 = xa_sb_put("rt_b_xa_try", ["val"], m_10)
+    m_12 = xa_sb_put("rt_unwind_return", None, m_11)
+    return m_12
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):
@@ -1355,7 +1360,9 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
         h = xa_sb_get(fnm, xa_air_rt_st_sigs(st))
         rets = (None if (h is None) else tail(h))
         ops = xa_air_rt_collect_ops(vals, None)
-        if pairp(rets):
+        if al_truthy(xa_air_rt_nogc_ext_p(fnm)):
+            return xa_air_rt_emit0_attrs("call.rt", cons([sym("imm-sym"), fnm], ops), [["nogc", True], ["eff", 3]], st)
+        elif pairp(rets):
             return tail(xa_air_rt_emit1("cv_", head(rets), "call", cons([sym("imm-sym"), fnm], ops), st))
         else:
             return xa_air_rt_emit0("call", cons([sym("imm-sym"), fnm], ops), st)
@@ -1365,7 +1372,11 @@ def xa_air_rt_finish_stmt_call(kind, extra, vals, st):
     elif al_equal(kind, sym("ret")):
         return xa_air_rt_close_blk(xa_air_mk_term("ret", xa_air_rt_collect_ops(vals, None), None, None), st)
     elif al_equal(kind, sym("tailcall")):
-        return xa_air_rt_close_blk(xa_air_mk_term("tailcall", cons([sym("imm-sym"), extra], xa_air_rt_collect_ops(vals, None)), None, None), st)
+        ops = xa_air_rt_collect_ops(vals, None)
+        if al_truthy(xa_air_rt_nogc_ext_p(extra)):
+            return xa_air_rt_close_blk(xa_air_mk_term("tailcall.rt", cons([sym("imm-sym"), extra], ops), None, [["nogc", True], ["eff", 3]]), st)
+        else:
+            return xa_air_rt_close_blk(xa_air_mk_term("tailcall", cons([sym("imm-sym"), extra], ops), None, None), st)
     elif al_equal(kind, sym("tailcall-clo")):
         return xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(vals, None), None, None), st)
     else:
@@ -2135,7 +2146,7 @@ def xa_air_rt_lower_mod_opts(name, forms, target, fix_eff_p):
     mn = xa_air_rt_lbl_str(name)
     sigs = xa_air_rt_scan_mod_sigs(forms, xa_air_rt_default_sigs())
     df = xa_air_rt_lower_mod_items(forms, target, sigs, None, None)
-    fns = (xa_air_l_fix_effects(tail(df)) if al_truthy(fix_eff_p) else tail(df))
+    fns = (xa_air_l_fix_effects_opts(tail(df), True) if al_truthy(fix_eff_p) else tail(df))
     return xa_air_mk_mod(mn, head(df), fns, ["privileged"])
 
 # Public entry lowering an Alien-S v2 module with full effect inference enabled.
@@ -2328,7 +2339,8 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_6 = xa_sb_put("rt_unwind_return", ["rt_unwind_return", None, 1], __th_5)
     __th_7 = xa_sb_put("rt_clone_thread", ["rt_clone_thread", None, 4], __th_6)
     __th_8 = xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", None, 7], __th_7)
-    return xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8)
+    __th_9 = xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8)
+    return xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_9)
 
 # Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 def xa_air_rt_full_mod(target):
@@ -2803,7 +2815,7 @@ def xa_air_rt_shaken_mod_from_refs_opts(target, u_refs, extra_roots, fix_eff_p):
     visited = xa_air_rt_raw_worklist(wl0, {}, alias_m, body_m, target, bclo_tbl)
     kept_forms = xa_air_rt_raw_filter_forms(forms, visited, None)
     df = xa_air_rt_lower_mod_items(kept_forms, target, sigs, None, None)
-    fns = (xa_air_l_fix_effects(tail(df)) if al_truthy(fix_eff_p) else tail(df))
+    fns = (xa_air_l_fix_effects_opts(tail(df), True) if al_truthy(fix_eff_p) else tail(df))
     return cons(xa_air_mk_mod("xa_rt_full", head(df), fns, ["privileged"]), lbl_map)
 
 def xa_air_rt_shaken_mod_and_lbl_map_opts(target, user_lmod, extra_roots, fix_eff_p):
@@ -2832,8 +2844,8 @@ def xa_air_rt_jit_syms_dedup(xs, seen, acc):
 # Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 def xa_air_rt_jit_syms_from(lmap):
     bclo = xa_air_rt_bclo_table()
-    tramps = ["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"]
-    globals = ["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"]
+    tramps = ["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_sha256_blocks_shani", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"]
+    globals = ["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma", "rt_has_sha_ni"]
     all = xa_append_fast(map_keys(lmap), xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo))))
     return xa_air_rt_jit_syms_dedup(all, {}, None)
 
@@ -2907,7 +2919,7 @@ def xa_air_rt_m4b_selftest():
     e0 = (None if al_truthy(head(vx64)) else cons(("x64 full verify failed: " + str(nth(1, vx64))), None))
     e1 = (e0 if al_truthy(head(va64)) else cons(("a64 full verify failed: " + str(nth(1, va64))), e0))
     lmap = xa_air_rt_full_fn_lbl_map()
-    lowered_lmap = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: (lambda __th_5: (lambda __th_6: (lambda __th_7: (lambda __th_8: xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8))(xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", None, 7], __th_7)))(xa_sb_put("rt_clone_thread", ["rt_clone_thread", None, 4], __th_6)))(xa_sb_put("rt_unwind_return", ["rt_unwind_return", None, 1], __th_5)))(xa_sb_put("rt_b_xa_try", ["rt_b_xa_try", None, 1], __th_4)))(xa_sb_put("rt_call_clo_vec", ["rt_call_clo_vec", None, 2], __th_3)))(xa_sb_put("rt_call_clo", ["rt_call_clo", None, 3], __th_2)))(xa_sb_put("rt_gc_entry", ["rt_gc_entry", None, 0], __th_1)))(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(m_x64), {}))
+    lowered_lmap = (lambda __th_1: (lambda __th_2: (lambda __th_3: (lambda __th_4: (lambda __th_5: (lambda __th_6: (lambda __th_7: (lambda __th_8: (lambda __th_9: xa_sb_put("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", None, 3], __th_9))(xa_sb_put("rt_sb_longjmp", ["rt_sb_longjmp", None, 1], __th_8)))(xa_sb_put("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", None, 7], __th_7)))(xa_sb_put("rt_clone_thread", ["rt_clone_thread", None, 4], __th_6)))(xa_sb_put("rt_unwind_return", ["rt_unwind_return", None, 1], __th_5)))(xa_sb_put("rt_b_xa_try", ["rt_b_xa_try", None, 1], __th_4)))(xa_sb_put("rt_call_clo_vec", ["rt_call_clo_vec", None, 2], __th_3)))(xa_sb_put("rt_call_clo", ["rt_call_clo", None, 3], __th_2)))(xa_sb_put("rt_gc_entry", ["rt_gc_entry", None, 0], __th_1)))(xa_air_rt_build_fn_lbl_loop(xa_air_mod_funcs(m_x64), {}))
     e2 = (e1 if (al_equal(lmap, lowered_lmap) and al_equal(tail(xa_sb_get("rt_b_sha256", lmap)), ["rt_b_sha256", None, 1]) and al_equal(tail(xa_sb_get("rt_b_hmac_sha256", lmap)), ["rt_b_hmac_sha256", None, 2]) and al_equal(tail(xa_sb_get("rt_b_funcall", lmap)), ["rt_b_funcall", None, -1]) and al_equal(tail(xa_sb_get("rt_b_apply", lmap)), ["rt_b_apply", None, -1]) and al_equal(tail(xa_sb_get("rt_b_xa_jit_sandbox", lmap)), ["rt_b_xa_jit_sandbox", None, -1]) and al_equal(tail(xa_sb_get("rt_clone_thread", lmap)), ["rt_clone_thread", None, 4]) and al_equal(tail(xa_sb_get("rt_jit_invoke_tramp", lmap)), ["rt_jit_invoke_tramp", None, 7]) and al_equal(tail(xa_sb_get("rt_call_clo_vec", lmap)), ["rt_call_clo_vec", None, 2])) else cons("full fn-lbl-map check failed", e1))
     shk_x64 = xa_air_rt_shake_mod(None, m_x64, None)
     shk_pr_x64 = xa_air_rt_shaken_mod_and_lbl_map_opts("x86-64", None, None, True)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -497,6 +497,11 @@ pub fn xa_air_rt_parse_routine_hdr(form: Val) -> Val {
     }
 }
 
+/// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
+pub fn xa_air_rt_nogc_ext_p(fnm: Val) -> Val {
+    (fnm == "rt_sha256_blocks_shani")
+}
+
 /// Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 pub fn xa_air_rt_default_sigs() -> Val {
     let m = HashMap::new();
@@ -508,9 +513,10 @@ pub fn xa_air_rt_default_sigs() -> Val {
     let m_7 = xa_sb_put("rt_clone_thread", vec!["i64"], m_6);
     let m_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["val"], m_7);
     let m_9 = xa_sb_put("rt_sb_longjmp", None, m_8);
-    let m_10 = xa_sb_put("rt_b_xa_try", vec!["val"], m_9);
-    let m_11 = xa_sb_put("rt_unwind_return", None, m_10);
-    m_11
+    let m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9);
+    let m_11 = xa_sb_put("rt_b_xa_try", vec!["val"], m_10);
+    let m_12 = xa_sb_put("rt_unwind_return", None, m_11);
+    m_12
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -1535,7 +1541,9 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         let h = xa_sb_get(fnm, xa_air_rt_st_sigs(st));
         let rets = (if h.is_none() { None } else { tail(h) });
         let ops = xa_air_rt_collect_ops(vals, None);
-        if pairp(rets) {
+        if al_truthy(xa_air_rt_nogc_ext_p(fnm)) {
+            xa_air_rt_emit0_attrs("call.rt", cons(vec![sym("imm-sym"), fnm], ops), vec![vec!["nogc", true], vec!["eff", 3]], st)
+        } else if pairp(rets) {
             tail(xa_air_rt_emit1("cv_", head(rets), "call", cons(vec![sym("imm-sym"), fnm], ops), st))
         } else {
             xa_air_rt_emit0("call", cons(vec![sym("imm-sym"), fnm], ops), st)
@@ -1546,7 +1554,12 @@ pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
     } else if (kind == sym("ret")) {
         xa_air_rt_close_blk(xa_air_mk_term("ret", xa_air_rt_collect_ops(vals, None), None, None), st)
     } else if (kind == sym("tailcall")) {
-        xa_air_rt_close_blk(xa_air_mk_term("tailcall", cons(vec![sym("imm-sym"), extra], xa_air_rt_collect_ops(vals, None)), None, None), st)
+        let ops = xa_air_rt_collect_ops(vals, None);
+        if al_truthy(xa_air_rt_nogc_ext_p(extra)) {
+            xa_air_rt_close_blk(xa_air_mk_term("tailcall.rt", cons(vec![sym("imm-sym"), extra], ops), None, vec![vec!["nogc", true], vec!["eff", 3]]), st)
+        } else {
+            xa_air_rt_close_blk(xa_air_mk_term("tailcall", cons(vec![sym("imm-sym"), extra], ops), None, None), st)
+        }
     } else if (kind == sym("tailcall-clo")) {
         xa_air_rt_close_blk(xa_air_mk_term("tailcall.clo", xa_air_rt_collect_ops(vals, None), None, None), st)
     } else {
@@ -2377,7 +2390,7 @@ pub fn xa_air_rt_lower_mod_opts(name: Val, forms: Val, target: Val, fix_eff_p: V
     let mn = xa_air_rt_lbl_str(name);
     let sigs = xa_air_rt_scan_mod_sigs(forms, xa_air_rt_default_sigs());
     let df = xa_air_rt_lower_mod_items(forms, target, sigs, None, None);
-    let fns = (if al_truthy(fix_eff_p) { xa_air_l_fix_effects(tail(df)) } else { tail(df) });
+    let fns = (if al_truthy(fix_eff_p) { xa_air_l_fix_effects_opts(tail(df), true) } else { tail(df) });
     xa_air_mk_mod(mn, head(df), fns, vec!["privileged"])
 }
 
@@ -2610,7 +2623,8 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_6 = xa_sb_put("rt_unwind_return", vec!["rt_unwind_return", None, 1], __th_5);
     let __th_7 = xa_sb_put("rt_clone_thread", vec!["rt_clone_thread", None, 4], __th_6);
     let __th_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["rt_jit_invoke_tramp", None, 7], __th_7);
-    xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8)
+    let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
+    xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_9)
 }
 
 /// Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -3163,7 +3177,7 @@ pub fn xa_air_rt_shaken_mod_from_refs_opts(target: Val, u_refs: Val, extra_roots
     let visited = xa_air_rt_raw_worklist(wl0, HashMap::new(), alias_m, body_m, target, bclo_tbl);
     let kept_forms = xa_air_rt_raw_filter_forms(forms, visited, None);
     let df = xa_air_rt_lower_mod_items(kept_forms, target, sigs, None, None);
-    let fns = (if al_truthy(fix_eff_p) { xa_air_l_fix_effects(tail(df)) } else { tail(df) });
+    let fns = (if al_truthy(fix_eff_p) { xa_air_l_fix_effects_opts(tail(df), true) } else { tail(df) });
     cons(xa_air_mk_mod("xa_rt_full", head(df), fns, vec!["privileged"]), lbl_map)
 }
 
@@ -3199,8 +3213,8 @@ pub fn xa_air_rt_jit_syms_dedup(xs: Val, seen: Val, acc: Val) -> Val {
 /// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
     let bclo = xa_air_rt_bclo_table();
-    let tramps = vec!["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"];
-    let globals = vec!["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"];
+    let tramps = vec!["_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_sha256_blocks_shani", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"];
+    let globals = vec!["xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma", "rt_has_sha_ni"];
     let all = xa_append_fast(map_keys(lmap), xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo))));
     xa_air_rt_jit_syms_dedup(all, HashMap::new(), None)
 }
@@ -3299,7 +3313,8 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
     let __th_6 = xa_sb_put("rt_unwind_return", vec!["rt_unwind_return", None, 1], __th_5);
     let __th_7 = xa_sb_put("rt_clone_thread", vec!["rt_clone_thread", None, 4], __th_6);
     let __th_8 = xa_sb_put("rt_jit_invoke_tramp", vec!["rt_jit_invoke_tramp", None, 7], __th_7);
-    xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8)
+    let __th_9 = xa_sb_put("rt_sb_longjmp", vec!["rt_sb_longjmp", None, 1], __th_8);
+    xa_sb_put("rt_sha256_blocks_shani", vec!["rt_sha256_blocks_shani", None, 3], __th_9)
 };
     let e2 = (if ((lmap == lowered_lmap) && (tail(xa_sb_get("rt_b_sha256", lmap)) == vec!["rt_b_sha256", None, 1]) && (tail(xa_sb_get("rt_b_hmac_sha256", lmap)) == vec!["rt_b_hmac_sha256", None, 2]) && (tail(xa_sb_get("rt_b_funcall", lmap)) == vec!["rt_b_funcall", None, -1]) && (tail(xa_sb_get("rt_b_apply", lmap)) == vec!["rt_b_apply", None, -1]) && (tail(xa_sb_get("rt_b_xa_jit_sandbox", lmap)) == vec!["rt_b_xa_jit_sandbox", None, -1]) && (tail(xa_sb_get("rt_clone_thread", lmap)) == vec!["rt_clone_thread", None, 4]) && (tail(xa_sb_get("rt_jit_invoke_tramp", lmap)) == vec!["rt_jit_invoke_tramp", None, 7]) && (tail(xa_sb_get("rt_call_clo_vec", lmap)) == vec!["rt_call_clo_vec", None, 2])) { e1 } else { cons("full fn-lbl-map check failed", e1) });
     let shk_x64 = xa_air_rt_shake_mod(None, m_x64, None);

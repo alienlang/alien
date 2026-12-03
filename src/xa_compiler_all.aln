@@ -1,4 +1,4 @@
-;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..150), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
+;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..160), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
@@ -148,9 +148,11 @@
     ((equal op "mov-mr16") 144)
     ((equal op "movsx-rr") 145)
     ((equal op "mov-gsi64") 150)
+    ((equal op "movdqu-mx") 151)
+    ((equal op "movdqa-xx") 152)
     (t (xa-op-id-bad op))))
 
-;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE packed ops) to dense opcode IDs.
+;; Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 (def xa-op-id-p (op)
   (cond
     ((equal op "push") 18)
@@ -162,9 +164,14 @@
     ((equal op "por-xx") 83)
     ((equal op "pmovmskb-rx") 84)
     ((equal op "punpcklqdq-xx") 85)
+    ((equal op "punpckhqdq-xx") 153)
+    ((equal op "paddd-xx") 154)
+    ((equal op "pshufd-xxi") 155)
+    ((equal op "pshufb-xx") 156)
+    ((equal op "palignr-xxi") 157)
     (t (xa-op-id-bad op))))
 
-;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc) to opcode IDs.
+;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 (def xa-op-id-s (op)
   (cond
     ((equal op "sub-ri") 12)
@@ -180,6 +187,9 @@
     ((equal op "subsd-xx") 87)
     ((equal op "sqrtsd-xx") 90)
     ((equal op "setcc") 140)
+    ((equal op "sha256rnds2-xx") 158)
+    ((equal op "sha256msg1-xx") 159)
+    ((equal op "sha256msg2-xx") 160)
     (t (xa-op-id-bad op))))
 
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
@@ -215,7 +225,7 @@
     ((equal op "vcvtps2pd-ym") 134)
     (t (xa-op-id-bad op))))
 
-;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..150.
+;; Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode 0..160.
 (def xa-op-id (op)
   (cond
     ((numberp op) op)
@@ -2835,7 +2845,7 @@
 (def xa-gas-lbl (lbl)
   (if (numberp lbl) (cat ".L" (str lbl)) lbl))
 
-;; Render one normalized x86-64 IR instruction (opcodes 0..150) as an Intel-syntax GAS assembly line.
+;; Render one normalized x86-64 IR instruction (opcodes 0..160) as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
   (let ((op (car ins)))
     (case op
@@ -2967,6 +2977,16 @@
       (145 (xa-gas-movsx-rr (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       (148 (xa-cat5 "  lea " (xa-reg-name (nth 1 ins)) ", " (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 4 ins)) (nth 5 ins)) "\n"))
       (150 (xa-cat5 "  mov qword ptr gs:[" (str (nth 1 ins)) "], " (str (nth 2 ins)) "\n"))
+      (151 (xa-gas-mr "  movdqu xmmword ptr " (nth 1 ins) (nth 2 ins) (xa-xmm-name (nth 3 ins))))
+      (152 (xa-gas-xx "  movdqa " (nth 1 ins) (nth 2 ins)))
+      (153 (xa-gas-xx "  punpckhqdq " (nth 1 ins) (nth 2 ins)))
+      (154 (xa-gas-xx "  paddd " (nth 1 ins) (nth 2 ins)))
+      (155 (xa-cat5 "  pshufd " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+      (156 (xa-gas-xx "  pshufb " (nth 1 ins) (nth 2 ins)))
+      (157 (xa-cat5 "  palignr " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+      (158 (xa-cat5 "  sha256rnds2 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) ", xmm0\n"))
+      (159 (xa-gas-xx "  sha256msg1 " (nth 1 ins) (nth 2 ins)))
+      (160 (xa-gas-xx "  sha256msg2 " (nth 1 ins) (nth 2 ins)))
       (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins)))))))
 
 ;; Render a register-to-register sign-extension (8/16/32 -> 64) in Intel-syntax GAS.
@@ -3151,6 +3171,15 @@
     (145 (if (fx= (nth 1 ins) 32) 3 4))
     (148 (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (nth 5 ins))))
     (150 13)
+    (151
+      (let ((tl (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
+        (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 3 ins) 8)) (fx+ 4 tl) (fx+ 3 tl))))
+    ((152 153 154 158 159 160)
+      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
+    ((155 156)
+      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 6 5))
+    (157
+      (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 7 6))
     (else 3)))
 
 ;; Add 1 to an instruction tail size (Stage-0 sizing helper).
@@ -3272,7 +3301,7 @@
          (mrm (xa-modrm 3 (xa-reg-lo src) (xa-reg-lo dst))))
     (cons (xa-pk3 rex 137 mrm) acc)))
 
-;; Direct x86-64/SSE/AVX2 binary encoder emitting packed byte chunks for IR opcodes 0..150.
+;; Direct x86-64/SSE/AVX2/SHA-NI binary encoder emitting packed byte chunks for IR opcodes 0..160.
 (def xa-enc-inst-raw (ins vaddr lbls acc)
   (let ((op (car ins)))
     (case op
@@ -3403,6 +3432,16 @@
       (145 (xa-enc-movsx-rr-raw (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       (148 (xa-enc-idxop-disp-raw 1 141 (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins) (nth 5 ins) acc))
       (150 (xa-enc-mov-gsi64-raw (nth 1 ins) (nth 2 ins) acc))
+      (151 (xa-enc-pfx-xmem-raw 243 127 (nth 3 ins) (nth 1 ins) (nth 2 ins) acc))
+      (152 (xa-enc-xx-raw 102 111 (nth 1 ins) (nth 2 ins) acc))
+      (153 (xa-enc-xx-raw 102 109 (nth 1 ins) (nth 2 ins) acc))
+      (154 (xa-enc-xx-raw 102 254 (nth 1 ins) (nth 2 ins) acc))
+      (155 (xa-enc-xxi-raw 102 112 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (156 (xa-enc-pfx-0f38-xx-raw 102 0 (nth 1 ins) (nth 2 ins) acc))
+      (157 (xa-enc-pfx-0f3a-xxi-raw 102 15 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+      (158 (xa-enc-0f38-xx-raw 203 (nth 1 ins) (nth 2 ins) acc))
+      (159 (xa-enc-0f38-xx-raw 204 (nth 1 ins) (nth 2 ins) acc))
+      (160 (xa-enc-0f38-xx-raw 205 (nth 1 ins) (nth 2 ins) acc))
       (else (xa-enc-unary-raw op (nth 1 ins) acc)))))
 
 ;; Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
@@ -3559,10 +3598,12 @@
 
 ;; Encode prefixed 0x0F XMM memory load/store (movsd/movss/movupd/movdqu) with optional REX.
 (def xa-enc-pfx-xmem-raw (pfx opc2 xmm base disp acc)
-  (let* ((xhi (xa-reg-hi xmm))
-         (bhi (xa-reg-hi base))
-         (xlo (xa-reg-lo xmm))
-         (blo (xa-reg-lo base))
+  (let* ((x (xa-chk-reg16 xmm "pfx-xmem"))
+         (b (xa-chk-reg16 base "pfx-xmem"))
+         (xhi (xa-reg-hi x))
+         (bhi (xa-reg-hi b))
+         (xlo (xa-reg-lo x))
+         (blo (xa-reg-lo b))
          (a1 (if (or (= xhi 1) (= bhi 1))
                (cons (xa-pk4 pfx (xa-rex 0 xhi 0 bhi) 15 opc2) acc)
                (cons (xa-pk3 pfx 15 opc2) acc))))
@@ -3574,12 +3615,66 @@
 
 ;; Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
 (def xa-enc-xx-raw (pfx opc2 xdst xsrc acc)
-  (let* ((dhi (xa-reg-hi xdst))
-         (shi (xa-reg-hi xsrc))
-         (mrm (xa-modrm 3 (xa-reg-lo xdst) (xa-reg-lo xsrc))))
+  (let* ((d (xa-chk-reg16 xdst "xx"))
+         (s (xa-chk-reg16 xsrc "xx"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
     (if (or (= dhi 1) (= shi 1))
       (cons (xa-pk5 pfx (xa-rex 0 dhi 0 shi) 15 opc2 mrm) acc)
       (cons (xa-pk4 pfx 15 opc2 mrm) acc))))
+
+;; Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+(def xa-chk-u8 (n what)
+  (if (and (numberp n) (>= n 0) (<= n 255))
+    n
+    (error (cat "Invalid u8 immediate in " what ": " (str n)))))
+
+;; Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+(def xa-enc-xxi-raw (pfx opc2 xdst xsrc imm8 acc)
+  (let* ((d (xa-chk-reg16 xdst "xxi"))
+         (s (xa-chk-reg16 xsrc "xxi"))
+         (ib (xa-chk-u8 imm8 "xxi"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 opc2 mrm ib) acc)
+      (cons (xa-pk5 pfx 15 opc2 mrm ib) acc))))
+
+;; Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+(def xa-enc-pfx-0f38-xx-raw (pfx opc3 xdst xsrc acc)
+  (let* ((d (xa-chk-reg16 xdst "pfx-0f38"))
+         (s (xa-chk-reg16 xsrc "pfx-0f38"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
+      (cons (xa-pk5 pfx 15 56 opc3 mrm) acc))))
+
+;; Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+(def xa-enc-pfx-0f3a-xxi-raw (pfx opc3 xdst xsrc imm8 acc)
+  (let* ((d (xa-chk-reg16 xdst "pfx-0f3a"))
+         (s (xa-chk-reg16 xsrc "pfx-0f3a"))
+         (ib (xa-chk-u8 imm8 "pfx-0f3a"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk1 ib) (cons (xa-pk6 pfx (xa-rex 0 dhi 0 shi) 15 58 opc3 mrm) acc))
+      (cons (xa-pk6 pfx 15 58 opc3 mrm ib) acc))))
+
+;; Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+(def xa-enc-0f38-xx-raw (opc3 xdst xsrc acc)
+  (let* ((d (xa-chk-reg16 xdst "0f38-xx"))
+         (s (xa-chk-reg16 xsrc "0f38-xx"))
+         (dhi (xa-reg-hi d))
+         (shi (xa-reg-hi s))
+         (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+    (if (or (= dhi 1) (= shi 1))
+      (cons (xa-pk5 (xa-rex 0 dhi 0 shi) 15 56 opc3 mrm) acc)
+      (cons (xa-pk4 15 56 opc3 mrm) acc))))
 
 ;; Encode scalar f64 movsd memory load or store with 0xF2 prefix.
 (def xa-enc-movsdmem-raw (opc2 xmm base disp acc)
@@ -4825,6 +4920,7 @@
   (->> acc
     (xa-rt-data-q "rt_hash_seed" 0)
     (xa-rt-data-q "rt_has_avx2_fma" 0)
+    (xa-rt-data-q "rt_has_sha_ni" 0)
     (xa-rt-data-q "rt_tcp_conn_cnt" 0)
     (xa-rt-data-q "rt_cpend_next" 0)
     (xa-rt-data-q "rt_hs_next" 0)
@@ -5038,6 +5134,7 @@
     (xa-rt-data-cstr "rt_cstr_pfx_usrlocbin" "/usr/local/bin/")
     (xa-rt-data-cstr "rt_env_profjson" "ALIEN_PROFILE_JSON=")
     (xa-rt-data-cstr "rt_env_gcstats" "ALIEN_GC_STATS=")
+    (xa-rt-data-cstr "rt_env_no_shani" "ALIEN_NO_SHA_NI=")
     xa-rt-emit-sandbox-data-onto))
 
 ;; Emit sandbox, capability, stack-overflow, file-I/O, and sys-exec error message C strings in .data.
@@ -5118,39 +5215,65 @@
     (label "rt_cnul_ok")
     (ret)))
 
-;; Emit rt_detect_cpu_features: require CPUID POPCNT and gate AVX2+FMA via OSXSAVE/XGETBV(XMM+YMM) into rt_has_avx2_fma.
+;; Emit rt_detect_cpu_features: require POPCNT, gate AVX2+FMA into rt_has_avx2_fma, and gate SSSE3+SSE4.1+SHA-NI (unless ALIEN_NO_SHA_NI=1) into rt_has_sha_ni.
 (def xa-rt-emit-cpu-detect-onto (acc)
   (xa-asm acc
     (label "rt_detect_cpu_features")
     (push 3)
     (mov-ri 0 0)
     (mov-ripr "rt_has_avx2_fma" 0)
+    (mov-ripr "rt_has_sha_ni" 0)
     (cpuid)
     (mov-rr 8 0)
     (cmp-ri 8 1)
     (jcc "b" "rt_cpu_no_popcnt")
     (mov-ri 0 1)
     (cpuid)
-    (test-ri 1 8388608)
+    (mov-rr 9 1)
+    (test-ri 9 8388608)
     (jcc "e" "rt_cpu_no_popcnt")
     (cmp-ri 8 7)
-    (jcc "b" "rt_cpu_no_avx2")
-    (and-ri 1 402657280)
-    (cmp-ri 1 402657280)
-    (jcc "ne" "rt_cpu_no_avx2")
+    (jcc "b" "rt_cpu_done")
+    (mov-rr 10 9)
+    (and-ri 10 402657280)
+    (cmp-ri 10 402657280)
+    (jcc "ne" "rt_cpu_chk_shani")
     (xor-rr 1 1)
     (xgetbv)
     (and-ri 0 6)
     (cmp-ri 0 6)
-    (jcc "ne" "rt_cpu_no_avx2")
+    (jcc "ne" "rt_cpu_chk_shani")
     (mov-ri 0 7)
     (xor-rr 1 1)
     (cpuid)
     (test-ri 3 32)
-    (jcc "e" "rt_cpu_no_avx2")
+    (jcc "e" "rt_cpu_chk_shani")
     (mov-ri 0 1)
     (mov-ripr "rt_has_avx2_fma" 0)
-    (label "rt_cpu_no_avx2")
+    (label "rt_cpu_chk_shani")
+    (mov-rr 10 9)
+    (and-ri 10 524800)
+    (cmp-ri 10 524800)
+    (jcc "ne" "rt_cpu_done")
+    (mov-ri 0 7)
+    (xor-rr 1 1)
+    (cpuid)
+    (test-ri 3 536870912)
+    (jcc "e" "rt_cpu_done")
+    (lea-rip 7 "rt_env_no_shani")
+    (mov-ri 6 16)
+    (call "rt_nsec_env_get")
+    (cmp-ri 0 0)
+    (jcc "e" "rt_cpu_set_shani")
+    (cmp-ri 2 1)
+    (jcc "ne" "rt_cpu_set_shani")
+    (movzx-rm8 0 0 0)
+    (cmp-ri 0 49)
+    (jcc "e" "rt_cpu_done")
+    (label "rt_cpu_set_shani")
+    (mov-ri 0 1)
+    (mov-ripr "rt_has_sha_ni" 0)
+    (label "rt_cpu_done")
     (pop 3)
     (ret)
     (label "rt_cpu_no_popcnt")
@@ -19830,21 +19953,21 @@
         (store64 rdi 136 rax)
         (ret))
       "sha-core")
-    (list "rt_nsec_sha_block" nil
+    (list "rt_nsec_sha_block_scalar" nil
       '((frame-enter 640)
         (store64 rbp -592 rdi)
         (store64 rbp -600 rsi)
         (set r9 0)
         (set r8 (lea rbp -576))
-        (label "rt_nsec_sha_block.sb_cp")
+        (label "rt_nsec_sha_block_scalar.sb_cp")
         (set rax (load64x rdi r9))
         (store64x r8 r9 rax)
         (add r9 1)
         (cmp r9 8)
-        (jump-if lt "rt_nsec_sha_block.sb_cp")
+        (jump-if lt "rt_nsec_sha_block_scalar.sb_cp")
         (set r8 (lea rbp -512))
         (set r9 0)
-        (label "rt_nsec_sha_block.sb_w1")
+        (label "rt_nsec_sha_block_scalar.sb_w1")
         (set rdx r9)
         (shl rdx 2)
         (set rcx (load64 rbp -600))
@@ -19854,8 +19977,8 @@
         (store64x r8 r9 rax)
         (add r9 1)
         (cmp r9 16)
-        (jump-if lt "rt_nsec_sha_block.sb_w1")
-        (label "rt_nsec_sha_block.sb_w2")
+        (jump-if lt "rt_nsec_sha_block_scalar.sb_w1")
+        (label "rt_nsec_sha_block_scalar.sb_w2")
         (set rcx r9)
         (sub rcx 15)
         (set rsi (load64x r8 rcx))
@@ -19891,10 +20014,10 @@
         (store64x r8 r9 rax)
         (add r9 1)
         (cmp r9 64)
-        (jump-if lt "rt_nsec_sha_block.sb_w2")
+        (jump-if lt "rt_nsec_sha_block_scalar.sb_w2")
         (set r10 (sym "rt_nsec_sha_k"))
         (set r9 0)
-        (label "rt_nsec_sha_block.sb_r")
+        (label "rt_nsec_sha_block_scalar.sb_r")
         (set rsi (load64 rbp -544))
         (set rax rsi)
         (ror32 rax 6)
@@ -19958,11 +20081,11 @@
         (store64 rbp -576 rsi)
         (add r9 1)
         (cmp r9 64)
-        (jump-if lt "rt_nsec_sha_block.sb_r")
+        (jump-if lt "rt_nsec_sha_block_scalar.sb_r")
         (set rdi (load64 rbp -592))
         (set r8 (lea rbp -576))
         (set r9 0)
-        (label "rt_nsec_sha_block.sb_fin")
+        (label "rt_nsec_sha_block_scalar.sb_fin")
         (set rax (load64x rdi r9))
         (set rdx (load64x r8 r9))
         (add rax rdx)
@@ -19970,7 +20093,7 @@
         (store64x rdi r9 rax)
         (add r9 1)
         (cmp r9 8)
-        (jump-if lt "rt_nsec_sha_block.sb_fin")
+        (jump-if lt "rt_nsec_sha_block_scalar.sb_fin")
         (frame-leave))
       "sha-core")
     ;; Compress full blocks in place when the context has no buffered bytes.
@@ -30095,7 +30218,7 @@
     "rt_arena_exit_mv" "rt_arena_unwind_to" "rt_f64_xmm0_to_int" "rt_f64_to_str_raw" "rt_b_print_err"
     "rt_clo_print_err" "rt_b_xa_try" "rt_clo_xa_try" "xfn___xa_parse_lisp"
     "xfn___xa_format_sexp" "xfn___xa_format_program" "xfn___xa_sort_keys" "xfn___xa_f64_parse"
-    "rt_has_avx2_fma" "rt_pool_run_avx2" "rt_b_f64_vec_set" "rt_clo_f64_vec_set"
+    "rt_has_avx2_fma" "rt_has_sha_ni" "rt_pool_run_avx2" "rt_b_f64_vec_set" "rt_clo_f64_vec_set"
     "rt_fbip_i64_vec_set" "rt_fbip_vec_set" "rt_fbip_f64_vec_set"
     "rt_fbip_f32_vec_set" "rt_fbip_i32_vec_set" "rt_fbip_u8_vec_set"
     "rt_fbip_f64_vec_axpy" "rt_fbip_map_put" "rt_fbip_reverse"))
@@ -32729,7 +32852,7 @@
     (3 7 128 0)
     (3 7 136 0)
     (21)
-    (0 "rt_nsec_sha_block")
+    (0 "rt_nsec_sha_block_scalar")
     (18 5)
     (1 5 4)
     (12 4 640)
@@ -32737,15 +32860,15 @@
     (3 5 -600 6)
     (4 9 0)
     (14 8 5 -576)
-    (0 "rt_nsec_sha_block.sb_cp")
+    (0 "rt_nsec_sha_block_scalar.sb_cp")
     (44 0 7 9)
     (45 8 9 0)
     (11 9 1)
     (10 9 8)
-    (5 "l" "rt_nsec_sha_block.sb_cp")
+    (5 "l" "rt_nsec_sha_block_scalar.sb_cp")
     (14 8 5 -512)
     (4 9 0)
-    (0 "rt_nsec_sha_block.sb_w1")
+    (0 "rt_nsec_sha_block_scalar.sb_w1")
     (1 2 9)
     (34 2 2)
     (2 1 5 -600)
@@ -32755,8 +32878,8 @@
     (45 8 9 0)
     (11 9 1)
     (10 9 16)
-    (5 "l" "rt_nsec_sha_block.sb_w1")
-    (0 "rt_nsec_sha_block.sb_w2")
+    (5 "l" "rt_nsec_sha_block_scalar.sb_w1")
+    (0 "rt_nsec_sha_block_scalar.sb_w2")
     (1 1 9)
     (12 1 15)
     (44 6 8 1)
@@ -32792,10 +32915,10 @@
     (45 8 9 0)
     (11 9 1)
     (10 9 64)
-    (5 "l" "rt_nsec_sha_block.sb_w2")
+    (5 "l" "rt_nsec_sha_block_scalar.sb_w2")
     (15 10 "rt_nsec_sha_k")
     (4 9 0)
-    (0 "rt_nsec_sha_block.sb_r")
+    (0 "rt_nsec_sha_block_scalar.sb_r")
     (2 6 5 -544)
     (1 0 6)
     (137 0 6)
@@ -32859,11 +32982,11 @@
     (3 5 -576 6)
     (11 9 1)
     (10 9 64)
-    (5 "l" "rt_nsec_sha_block.sb_r")
+    (5 "l" "rt_nsec_sha_block_scalar.sb_r")
     (2 7 5 -592)
     (14 8 5 -576)
     (4 9 0)
-    (0 "rt_nsec_sha_block.sb_fin")
+    (0 "rt_nsec_sha_block_scalar.sb_fin")
     (44 0 7 9)
     (44 2 8 9)
     (23 0 2)
@@ -32871,7 +32994,7 @@
     (45 7 9 0)
     (11 9 1)
     (10 9 8)
-    (5 "l" "rt_nsec_sha_block.sb_fin")
+    (5 "l" "rt_nsec_sha_block_scalar.sb_fin")
     (1 4 5)
     (19 5)
     (21)
@@ -41163,6 +41286,15 @@
     acc
     (xa-rt-act-emit-quads-onto (cdr xs) (xa-asm acc (quad-data (car xs))))))
 
+;; Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
+(def xa-rt-act-emit-u32s-onto (xs acc)
+  (if (null xs)
+    acc
+    (let* ((w0 (car xs))
+           (w1 (nth 1 xs))
+           (q (+ (* w1 4294967296) w0)))
+      (xa-rt-act-emit-u32s-onto (cdr (cdr xs)) (xa-asm acc (quad-data q))))))
+
 ;; Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
 (def xa-rt-act-sha-k-list ()
   '(1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
@@ -41208,7 +41340,12 @@
     (label "rt_nsec_sha_h0")
     (xa-rt-act-emit-quads-onto (xa-rt-act-sha-h0-list))
     (label "rt_nsec_sha_k")
-    (xa-rt-act-emit-quads-onto (xa-rt-act-sha-k-list))))
+    (xa-rt-act-emit-quads-onto (xa-rt-act-sha-k-list))
+    (align8)
+    (label "rt_nsec_shani_shuf")
+    (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
+    (label "rt_nsec_sha_k32")
+    (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list))))
 
 ;;; SHA-256 (FIPS 180-4) on 32-bit words kept zero-extended in 64-bit registers; no rotate op exists so ror = shr|shl+mask.
 ;;; ctx = state[8 qwords] | block[64] | u64 total length | u64 buffered bytes (144 bytes, caller-provided).
@@ -41241,9 +41378,108 @@
 ;;; Builtins (sha256 str) and (hmac-sha256 key msg): 32-byte raw digest as an immutable string (no capability required).
 ;;; Inside xa-jit-sandbox (gs:320 == 2) they charge step fuel of 1 + len/64 (one unit per SHA-256 block) so hashing cannot hide CPU time.
 ;;; (xa-rt-act-emit-sha-builtins-onto continued, part 2)
+;; Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
+;; Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+(def xa-rt-act-emit-shani-group-onto (g acc)
+  (let* ((m0 (+ 3 (fxand g 3)))
+         (m1 (+ 3 (fxand (+ g 1) 3)))
+         (m3 (+ 3 (fxand (+ g 3) 3)))
+         (koff (* g 16))
+         (a1 (if (< g 4)
+               (xa-asm acc
+                 (movdqu-xm m0 6 koff)
+                 (pshufb-xx m0 8))
+               acc))
+         (a2 (xa-asm a1
+               (movdqu-xm 0 8 koff)
+               (paddd-xx 0 m0)
+               (sha256rnds2-xx 2 1)))
+         (a3 (if (and (>= g 3) (<= g 14))
+               (xa-asm a2
+                 (movdqa-xx 7 m0)
+                 (palignr-xxi 7 m3 4)
+                 (paddd-xx m1 7)
+                 (sha256msg2-xx m1 m0))
+               a2))
+         (a4 (xa-asm a3
+               (pshufd-xxi 0 0 14)
+               (sha256rnds2-xx 1 2))))
+    (if (and (>= g 1) (<= g 12))
+      (xa-asm a4 (sha256msg1-xx m3 m0))
+      a4)))
+
+;; Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
+(def xa-rt-act-emit-shani-groups-loop (g acc)
+  (if (>= g 16)
+    acc
+    (xa-rt-act-emit-shani-groups-loop (+ g 1) (xa-rt-act-emit-shani-group-onto g acc))))
+
+;; Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
+;; Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+(def xa-rt-act-emit-shani-64rounds-onto (acc)
+  (->> (xa-asm acc
+         (movdqa-xx 9 1)
+         (movdqa-xx 10 2))
+    (xa-rt-act-emit-shani-groups-loop 0)
+    (xa-op2 "paddd-xx" 1 9)
+    (xa-op2 "paddd-xx" 2 10)))
+
+;; Emit legacy rt_nsec_sha_block(rdi=ctx, rsi=block64): CPUID-gated SHA-NI fast path with scalar fallback.
+;; Frameless leaf: clobbers only rax, rcx, r8, and xmm0..xmm10; preserves all callee-saved registers.
+(def xa-rt-act-emit-shani-block-onto (acc)
+  (xa-asm acc
+    (label "rt_nsec_sha_block")
+    (mov-rrip 0 "rt_has_sha_ni")
+    (cmp-ri 0 0)
+    (jcc "e" "rt_nsec_sha_block_scalar")
+    (movdqu-xm 4 7 0)
+    (movdqu-xm 5 7 16)
+    (movdqu-xm 6 7 32)
+    (movdqu-xm 7 7 48)
+    (pshufd-xxi 4 4 32)
+    (pshufd-xxi 6 6 32)
+    (movdqa-xx 1 6)
+    (punpckhqdq-xx 1 4)
+    (pshufd-xxi 5 5 32)
+    (pshufd-xxi 7 7 32)
+    (movdqa-xx 2 7)
+    (punpckhqdq-xx 2 5)
+    (lea-rip 8 "rt_nsec_shani_shuf")
+    (movdqu-xm 8 8 0)
+    (lea-rip 8 "rt_nsec_sha_k32")
+    xa-rt-act-emit-shani-64rounds-onto
+    (movq-rx 0 1)
+    (mov-rr 1 0)
+    (shr-ri 1 32)
+    (mov-rr32 0 0)
+    (mov-mr 7 32 1)
+    (mov-mr 7 40 0)
+    (pshufd-xxi 1 1 14)
+    (movq-rx 0 1)
+    (mov-rr 1 0)
+    (shr-ri 1 32)
+    (mov-rr32 0 0)
+    (mov-mr 7 0 1)
+    (mov-mr 7 8 0)
+    (movq-rx 0 2)
+    (mov-rr 1 0)
+    (shr-ri 1 32)
+    (mov-rr32 0 0)
+    (mov-mr 7 48 1)
+    (mov-mr 7 56 0)
+    (pshufd-xxi 2 2 14)
+    (movq-rx 0 2)
+    (mov-rr 1 0)
+    (shr-ri 1 32)
+    (mov-rr32 0 0)
+    (mov-mr 7 16 1)
+    (mov-mr 7 24 0)
+    (ret)))
+
 ;; Emit all Alien-S cryptographic and handshake groups (SHA-256, HMAC-SHA256, server/client handshakes, handshake slots, builtins).
 (def xa-rt-act-emit-net-crypto-onto (acc)
   (->> acc
+    xa-rt-act-emit-shani-block-onto
     (xa-sys-emit-group "sha-core")
     xa-rt-act-emit-mac-onto
     xa-rt-act-emit-server-hs-onto
@@ -60256,8 +60492,9 @@
 ;;; ============================================================================
 
 ;; Accumulate the local effect bitmask of one AIR op/terminator (including non-tail call trap bit 32 and
-;; self-recursion divergence bit 64) and record intra-module callees.
-(def xa-air-l-op-local-eff (op args attrs fn-name fn-map acc-eff callees)
+;; self-recursion divergence bit 64) and record intra-module callees. Explicit `(eff ...)` overrides on
+;; `call.rt`/`tailcall.rt` are honored only when `priv-p` is true, matching `xa-air-v-check-op-caps-eff`.
+(def xa-air-l-op-local-eff (op args attrs fn-name fn-map priv-p acc-eff callees)
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
          (op-eff (xa-air-v-op-eff info))
@@ -60274,35 +60511,37 @@
            (cons (fxor (fxor (fxor acc-eff attr-eff) call-trap) rec-div)
              (cons cname callees)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
-       (let ((call-trap (if (equal opstr "call.rt") 32 0)))
-         (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) call-trap) callees)))
+       (let* ((call-trap (if (equal opstr "call.rt") 32 0))
+              (ae (xa-air-v-attr-eff-mask attrs 0 nil))
+              (use-eff (if (and priv-p (car ae)) (cdr ae) (fxor op-eff (cdr ae)))))
+         (cons (fxor (fxor acc-eff use-eff) call-trap) callees)))
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
        (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) 32) callees))
       (t
        (cons (fxor (fxor acc-eff op-eff) attr-eff) callees)))))
 
 ;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
-(def xa-air-l-scan-insts-eff (insts i n fn-name fn-map eff callees)
+(def xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
   (if (fx>= i n)
     (cons eff callees)
     (let* ((ins (vec-ref insts i))
            (r (xa-air-l-op-local-eff (xa-air-inst-op ins) (xa-air-inst-args ins)
-                (xa-air-inst-attrs ins) fn-name fn-map eff callees)))
-      (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map (car r) (cdr r)))))
+                (xa-air-inst-attrs ins) fn-name fn-map priv-p eff callees)))
+      (xa-air-l-scan-insts-eff insts (fx+ i 1) n fn-name fn-map priv-p (car r) (cdr r)))))
 
 ;; Scan all blocks and terminators of a function to collect its local effect bitmask and intra-module callee list.
-(def xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map eff callees)
+(def xa-air-l-scan-blks-eff (blocks b nb fn-name fn-map priv-p eff callees)
   (if (fx>= b nb)
     (cons eff callees)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (r1 (xa-air-l-scan-insts-eff insts 0 (vec-len insts) fn-name fn-map eff callees))
+           (r1 (xa-air-l-scan-insts-eff insts 0 (vec-len insts) fn-name fn-map priv-p eff callees))
            (term (xa-air-blk-term blk))
            (r2 (if (null term)
                  r1
                  (xa-air-l-op-local-eff (xa-air-term-op term) (xa-air-term-args term)
-                   (xa-air-term-attrs term) fn-name fn-map (car r1) (cdr r1)))))
-      (xa-air-l-scan-blks-eff blocks (fx+ b 1) nb fn-name fn-map (car r2) (cdr r2)))))
+                   (xa-air-term-attrs term) fn-name fn-map priv-p (car r1) (cdr r1)))))
+      (xa-air-l-scan-blks-eff blocks (fx+ b 1) nb fn-name fn-map priv-p (car r2) (cdr r2)))))
 
 ;; Extract successor block indices referenced by `blk-ref` and `sw-arm` operands of a block terminator.
 (def xa-air-l-term-succs (args blkidx acc)
@@ -60382,12 +60621,12 @@
 
 ;; Compute `(fn-name local-eff callees)` for one AIR function, adding divergence bit 64 when its CFG has
 ;; a back-edge.
-(def xa-air-l-fn-local-info (fn fn-map)
+(def xa-air-l-fn-local-info (fn fn-map priv-p)
   (let* ((fname (xa-air-fn-name fn))
          (blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
          (blkidx (xa-air-fn-blkidx fn))
-         (r (xa-air-l-scan-blks-eff blocks 0 nb fname fn-map 0 nil))
+         (r (xa-air-l-scan-blks-eff blocks 0 nb fname fn-map priv-p 0 nil))
          (leff0 (car r))
          (loop-div
            (cond
@@ -60404,11 +60643,11 @@
       (xa-air-l-build-fn-map (cdr fns) (xa-sb-put (xa-air-fn-name fn) fn m)))))
 
 ;; Compute local effect masks and callee lists for every function in the module.
-(def xa-air-l-collect-local-infos (fns fn-map info-acc)
+(def xa-air-l-collect-local-infos (fns fn-map priv-p info-acc)
   (if (null fns)
     (reverse info-acc)
-    (xa-air-l-collect-local-infos (cdr fns) fn-map
-      (cons (xa-air-l-fn-local-info (car fns) fn-map) info-acc))))
+    (xa-air-l-collect-local-infos (cdr fns) fn-map priv-p
+      (cons (xa-air-l-fn-local-info (car fns) fn-map priv-p) info-acc))))
 
 ;; Split per-function local info records into separate `name -> local-eff` and call-graph adjacency maps.
 (def xa-air-l-build-leff-adj (infos leff-m adj-m)
@@ -60550,13 +60789,17 @@
                   (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
       (xa-air-l-apply-effs (cdr fns) eff-m (cons nfn acc)))))
 
-;; Run the call-graph SCC effect summary fixpoint pass and attach exact effect masks to all module functions.
-(def xa-air-l-fix-effects (fns)
+;; Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
+(def xa-air-l-fix-effects-opts (fns priv-p)
   (let* ((fn-map (xa-air-l-build-fn-map fns (map)))
-         (infos (xa-air-l-collect-local-infos fns fn-map nil))
+         (infos (xa-air-l-collect-local-infos fns fn-map priv-p nil))
          (maps (xa-air-l-build-leff-adj infos (map) (map)))
          (eff-m (xa-air-l-tarjan-outer infos (car maps) (cdr maps) (map) (map) 0 nil (map) (map))))
     (xa-air-l-apply-effs fns eff-m nil)))
+
+;; Run the call-graph SCC effect summary fixpoint pass (unprivileged default) and attach effect masks to all functions.
+(def xa-air-l-fix-effects (fns)
+  (xa-air-l-fix-effects-opts fns nil))
 
 ;;; ============================================================================
 ;;; 7. Public Entry Points (AST -> AIR-H)
@@ -63637,7 +63880,8 @@
 (def xa-air-h2l-mod (hmod)
   (let* ((data-map (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
          (fns1 (xa-air-h2l-fns-loop (xa-air-mod-funcs hmod) data-map nil))
-         (fns (xa-air-l-fix-effects fns1)))
+         (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod) "privileged"))
+         (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
     (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns (xa-air-mod-attrs hmod)))))
 
 ;; Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.
@@ -64055,6 +64299,10 @@
         (error "xa-air-rt: expected (routine name ...)")
         (list fname params rets attrs body)))))
 
+;; Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
+(def xa-air-rt-nogc-ext-p (fnm)
+  (equal fnm "rt_sha256_blocks_shani"))
+
 ;; Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 (def xa-air-rt-default-sigs ()
   (let* ((m (map))
@@ -64066,6 +64314,7 @@
          (m (xa-sb-put "rt_clone_thread" (list "i64") m))
          (m (xa-sb-put "rt_jit_invoke_tramp" (list "val") m))
          (m (xa-sb-put "rt_sb_longjmp" nil m))
+         (m (xa-sb-put "rt_sha256_blocks_shani" nil m))
          (m (xa-sb-put "rt_b_xa_try" (list "val") m))
          (m (xa-sb-put "rt_unwind_return" nil m)))
     m))
@@ -64956,9 +65205,13 @@
             (h (xa-sb-get fnm (xa-air-rt-st-sigs st)))
             (rets (if (null h) nil (cdr h)))
             (ops (xa-air-rt-collect-ops vals nil)))
-       (if (pairp rets)
-         (cdr (xa-air-rt-emit1 "cv_" (car rets) "call" (cons (list 'imm-sym fnm) ops) st))
-         (xa-air-rt-emit0 "call" (cons (list 'imm-sym fnm) ops) st))))
+       (cond
+         ((xa-air-rt-nogc-ext-p fnm)
+          (xa-air-rt-emit0-attrs "call.rt" (cons (list 'imm-sym fnm) ops)
+            (list (list "nogc" t) (list "eff" 3)) st))
+         ((pairp rets)
+          (cdr (xa-air-rt-emit1 "cv_" (car rets) "call" (cons (list 'imm-sym fnm) ops) st)))
+         (t (xa-air-rt-emit0 "call" (cons (list 'imm-sym fnm) ops) st)))))
     ((equal kind 'call-clo-void)
      (let ((ops (xa-air-rt-collect-ops vals nil)))
        (cdr (xa-air-rt-emit1 "cv_" "val" "call.clo" ops st))))
@@ -64967,9 +65220,15 @@
        (xa-air-mk-term "ret" (xa-air-rt-collect-ops vals nil) nil nil)
        st))
     ((equal kind 'tailcall)
-     (xa-air-rt-close-blk
-       (xa-air-mk-term "tailcall" (cons (list 'imm-sym extra) (xa-air-rt-collect-ops vals nil)) nil nil)
-       st))
+     (let ((ops (xa-air-rt-collect-ops vals nil)))
+       (if (xa-air-rt-nogc-ext-p extra)
+         (xa-air-rt-close-blk
+           (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym extra) ops) nil
+             (list (list "nogc" t) (list "eff" 3)))
+           st)
+         (xa-air-rt-close-blk
+           (xa-air-mk-term "tailcall" (cons (list 'imm-sym extra) ops) nil nil)
+           st))))
     ((equal kind 'tailcall-clo)
      (xa-air-rt-close-blk
        (xa-air-mk-term "tailcall.clo" (xa-air-rt-collect-ops vals nil) nil nil)
@@ -65847,7 +66106,7 @@
   (let* ((mn (xa-air-rt-lbl-str name))
          (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
          (df (xa-air-rt-lower-mod-items forms target sigs nil nil))
-         (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
+         (fns (if fix-eff-p (xa-air-l-fix-effects-opts (cdr df) t) (cdr df))))
     (xa-air-mk-mod mn (car df) fns (list "privileged"))))
 
 ;; Public entry lowering an Alien-S v2 module with full effect inference enabled.
@@ -67889,7 +68148,8 @@
     (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
     (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
     (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-    (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))))
+    (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
+    (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -68422,7 +68682,7 @@
          (visited (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl))
          (kept-forms (xa-air-rt-raw-filter-forms forms visited nil))
          (df (xa-air-rt-lower-mod-items kept-forms target sigs nil nil))
-         (fns (if fix-eff-p (xa-air-l-fix-effects (cdr df)) (cdr df))))
+         (fns (if fix-eff-p (xa-air-l-fix-effects-opts (cdr df) t) (cdr df))))
     (cons (xa-air-mk-mod "xa_rt_full" (car df) fns (list "privileged")) lbl-map)))
 
 (def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
@@ -68454,6 +68714,7 @@
          (tramps (list "_start" "rt_gc_entry" "rt_call_clo" "rt_call_clo_vec"
                        "rt_b_xa_try" "rt_unwind_return" "rt_bad_ret" "rt_try_catch"
                        "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
+                       "rt_sha256_blocks_shani"
                        "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
                        "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
                        "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
@@ -68480,7 +68741,7 @@
                         "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
                         "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
-                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_has_avx2_fma"))
+                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (map-keys lmap)
                 (xa-append-fast tramps
                   (xa-append-fast globals (map-keys bclo))))))
@@ -68570,7 +68831,8 @@
              (xa-sb-put "rt_unwind_return" (list "rt_unwind_return" nil 1))
              (xa-sb-put "rt_clone_thread" (list "rt_clone_thread" nil 4))
              (xa-sb-put "rt_jit_invoke_tramp" (list "rt_jit_invoke_tramp" nil 7))
-             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))))
+             (xa-sb-put "rt_sb_longjmp" (list "rt_sb_longjmp" nil 1))
+             (xa-sb-put "rt_sha256_blocks_shani" (list "rt_sha256_blocks_shani" nil 3))))
          (e2 (if (and (equal lmap lowered-lmap)
                       (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
                       (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))
@@ -71427,7 +71689,7 @@
                      (nth 3 stvars) (nth 4 stvars) (nth 5 stvars) (nth 6 stvars))))
       (xa-air-rt-w1d-sha-rounds-loop (+ idx 1) n is-sched nst (cons frm acc)))))
 
-;; Constructs the noguard rt_w1d_sha256_block routine with 8x-unrolled 64-round compression
+;; Constructs the noguard rt_w1d_sha256_block_scalar routine with 8x-unrolled 64-round compression
 ;; (eliminating state-rotation swaps) over a stack-allocated 264-byte message schedule scratch buffer.
 (def xa-air-rt-w1d-sha256-block-routine ()
   (let* ((stvars '(a b c d e f g h))
@@ -71435,7 +71697,7 @@
          (r0_3 (xa-air-rt-w1d-sha-rounds-loop 0 4 nil stvars nil))
          (r4_7 (xa-air-rt-w1d-sha-rounds-loop 0 4 nil stvars4 nil))
          (r_sched8 (xa-air-rt-w1d-sha-rounds-loop 0 8 t stvars nil)))
-    (list 'routine "rt_w1d_sha256_block" '((st ptr) (blk i64)) '-> '()
+    (list 'routine "rt_w1d_sha256_block_scalar" '((st ptr) (blk i64)) '-> '()
       '(attrs noguard)
       (list 'let '((wbuf ptr (alloca 264)))
         '(store i64 wbuf 256 (ptr->i64 st))
@@ -75630,6 +75892,12 @@
 (def xa-air-rt-w1d-crypto-routines ()
   (cons (xa-air-rt-w1d-sha256-block-routine)
   '(
+    (routine "rt_w1d_sha256_block" ((st ptr) (blk i64)) -> ()
+      (attrs noguard)
+      (if (!= (load i64 (i64->ptr (sym-addr "rt_has_sha_ni")) 0) 0)
+        (tailcall "rt_sha256_blocks_shani" st blk 1)
+        (tailcall "rt_w1d_sha256_block_scalar" st blk)))
+
     (routine "rt_w1d_sha_init" ((st ptr)) -> ()
       (attrs noguard)
       (memcpy st (i64->ptr (val->i64 (data "rt_d_sha_h0"))) 32)
@@ -75648,9 +75916,17 @@
             (call-void "rt_w1d_sha256_block" st sbuf)
             (set! pos need)
             (set! fill 0)))
-        (while (<= (+ pos 64) n)
-          (call-void "rt_w1d_sha256_block" st (+ buf pos))
-          (set! pos (+ pos 64)))
+        (if (> n pos)
+          (let ((rem_b i64 (shr (- n pos) 6)))
+            (if (> rem_b 0)
+              (let ((end_p i64 (+ pos (shl rem_b 6))))
+                (if (!= (load i64 (i64->ptr (sym-addr "rt_has_sha_ni")) 0) 0)
+                  (progn
+                    (call-void "rt_sha256_blocks_shani" st (+ buf pos) rem_b)
+                    (set! pos end_p))
+                  (while (< pos end_p)
+                    (call-void "rt_w1d_sha256_block_scalar" st (+ buf pos))
+                    (set! pos (+ pos 64))))))))
         (let ((rem i64 (- n pos)))
           (if (> rem 0)
             (memcpy (i64->ptr (+ sbuf fill)) (i64->ptr (+ buf pos)) rem)))))
@@ -75743,9 +76019,15 @@
         (store i64 st 24 (load i64 h0p 24))
         (call-void "rt_w1d_sha256_block" st (ptr->i64 blk))
         (let ((pos i64 0))
-          (while (<= (+ pos 64) mlen)
-            (call-void "rt_w1d_sha256_block" st (+ mp pos))
-            (set! pos (+ pos 64)))
+          (if (>= mlen 64)
+            (let ((nblks i64 (shr mlen 6)))
+              (if (!= (load i64 (i64->ptr (sym-addr "rt_has_sha_ni")) 0) 0)
+                (progn
+                  (call-void "rt_sha256_blocks_shani" st mp nblks)
+                  (set! pos (shl nblks 6)))
+                (while (<= (+ pos 64) mlen)
+                  (call-void "rt_w1d_sha256_block_scalar" st (+ mp pos))
+                  (set! pos (+ pos 64))))))
           (let ((rem i64 (- mlen pos))
                 (mptr ptr (i64->ptr (+ mp pos)))
                 (i i64 0))
@@ -91017,7 +91299,8 @@
     (xa-air-err "xa-air-opt-h-mod: expected air-mod record")
     (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
            (fns1 (xa-air-opt-h-fns-loop (xa-air-mod-funcs hmod1) nil))
-           (fns (xa-air-l-fix-effects fns1)))
+           (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
+           (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns (xa-air-mod-attrs hmod1))))))
 
 ;; Public AIR-H module optimizer entry point with bounded inlining enabled.
@@ -92690,7 +92973,8 @@
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns1 (xa-air-opt-l-fns-loop (xa-air-mod-funcs lmod) nil))
-           (fns (xa-air-l-fix-effects fns1)))
+           (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
+           (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
 
 ;;; ============================================================================
@@ -93241,6 +93525,18 @@
          (cap-p (xa-air-parse-str cap-src))
          (cap-o (if (xa-air-err-p cap-p) cap-p (xa-air-opt-h-mod (cdr cap-p))))
          (fn-cap-rej (if (xa-air-err-p cap-o) nil (xa-air-opt-st-find-fn (cdr cap-o) "cap_caller")))
+         (eff-src
+           (cat
+             "(air-module unpriv_eff_test\n"
+             "  (func f ((a val) (b val)) -> (val)\n"
+             "    (attrs (effects read write alloc move hp trap div) (caps))\n"
+             "    (block entry ((a val) (b val))\n"
+             "      (= (p val) (call.rt (sym rt_b_cons) a b) (eff read))\n"
+             "      (ret p))))\n"))
+         (eff-p (xa-air-parse-str eff-src))
+         (eff-o (if (xa-air-err-p eff-p) eff-p (xa-air-opt-l-mod (cdr eff-p))))
+         (eff-v (if (xa-air-err-p eff-o) (list nil nil) (xa-air-verify-mod (cdr eff-o))))
+         (fn-eff-unpriv (if (xa-air-err-p eff-o) nil (xa-air-opt-st-find-fn (cdr eff-o) "f")))
          (checks
            (list
              (xa-air-opt-st-check (not (null (car hver))) "h-verify")
@@ -93326,7 +93622,10 @@
                                        (fx= (xa-air-opt-st-count-op fn-lsd "l.mulh") 3)
                                        (fx= (xa-air-opt-st-count-op fn-lsd "l.and") 0)) "l-sdivrem-sr-tag0")
              (xa-air-opt-st-check (not (null (car e2e-hv))) "e2e-h-verify")
-             (xa-air-opt-st-check (not (null (car e2e-lv))) "e2e-l-verify")))
+             (xa-air-opt-st-check (not (null (car e2e-lv))) "e2e-l-verify")
+             (xa-air-opt-st-check (and (not (null (car eff-v)))
+                                       (not (null fn-eff-unpriv))
+                                       (fx= (xa-air-fn-effects fn-eff-unpriv) 127)) "l-unpriv-callrt-no-eff-forge")))
          (fails (xa-air-opt-st-collect-fails checks nil)))
     (if (null fails)
       (list t "xa-air-opt-selftest" (xa-list-len checks))
@@ -98221,7 +98520,8 @@
       (equal rt-name "rt_f64_both")
       (equal rt-name "rt_big_cmp_abs")
       (equal rt-name "rt_el_core")
-      (equal rt-name "rt_ryu_ent_mv")))
+      (equal rt-name "rt_ryu_ent_mv")
+      (equal rt-name "rt_sha256_blocks_shani")))
 
 ;; Lookup table for 0- and 1-argument fixed-arity runtime helpers (delegates >=2 to -2).
 (def xa-be-x64-rt-fixed-arity-1 (rt-name)
@@ -98358,7 +98658,7 @@
          (equal rt-name "rt_b_u8_vec_find") (equal rt-name "rt_call_clo")
          (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
          (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_to_str")
-         (equal rt-name "rt_str_range_to_sym"))
+         (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_sha256_blocks_shani"))
      3)
     ((or (equal rt-name "rt_b_pfold") (equal rt-name "rt_alloc_clo")
          (equal rt-name "rt_map_get_str_range") (equal rt-name "rt_str_range_eq")
@@ -105392,8 +105692,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 150) (fx= op 146) (fx= op 147) (fx= op 149))
-         (cons (cat "opcode out of range 0..150 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 160) (fx= op 146) (fx= op 147) (fx= op 149))
+         (cons (cat "opcode out of range 0..160 at #" (str idx)) errs))
         ((fx= op 0)
          (if (null (nth 1 ins))
            (cons (cat "missing label name at #" (str idx)) errs)
@@ -105460,10 +105760,16 @@
              (fx= op 84) (fx= op 85) (fx= op 86) (fx= op 87) (fx= op 88) (fx= op 89)
              (fx= op 90) (fx= op 91) (fx= op 92) (fx= op 93) (fx= op 94) (fx= op 99)
              (fx= op 100) (fx= op 101) (fx= op 102) (fx= op 116) (fx= op 117) (fx= op 118)
-             (fx= op 119) (fx= op 132) (fx= op 133) (fx= op 139))
+             (fx= op 119) (fx= op 132) (fx= op 133) (fx= op 139)
+             (fx= op 152) (fx= op 153) (fx= op 154) (fx= op 156) (fx= op 158) (fx= op 159) (fx= op 160))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
            errs
            (cons (cat "invalid reg operand at #" (str idx)) errs)))
+        ((or (fx= op 155) (fx= op 157))
+         (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
+                  (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
+           errs
+           (cons (cat "invalid xxi imm8 operand at #" (str idx)) errs)))
         ((or (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 81) (fx= op 95) (fx= op 97)
              (fx= op 114) (fx= op 135) (fx= op 143) (fx= op 106) (fx= op 111) (fx= op 121) (fx= op 126)
              (fx= op 127) (fx= op 134))
@@ -105471,7 +105777,7 @@
            errs
            (cons (cat "invalid mem load operand at #" (str idx)) errs)))
         ((or (fx= op 3) (fx= op 39) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 96)
-             (fx= op 98) (fx= op 115) (fx= op 136) (fx= op 144) (fx= op 107) (fx= op 122) (fx= op 128))
+             (fx= op 98) (fx= op 115) (fx= op 136) (fx= op 144) (fx= op 107) (fx= op 122) (fx= op 128) (fx= op 151))
          (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
            errs
            (cons (cat "invalid mem store operand at #" (str idx)) errs)))
@@ -105969,7 +106275,7 @@
              (fx= op 106) (fx= op 111) (fx= op 121) (fx= op 126) (fx= op 127) (fx= op 134))
          (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) limit)))
         ((or (fx= op 3) (fx= op 39) (fx= op 72) (fx= op 73) (fx= op 74) (fx= op 96) (fx= op 98) (fx= op 115) (fx= op 136)
-             (fx= op 142) (fx= op 144) (fx= op 107) (fx= op 122) (fx= op 128))
+             (fx= op 142) (fx= op 144) (fx= op 107) (fx= op 122) (fx= op 128) (fx= op 151))
          (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) limit)))
         ((fx= op 148)
          (and (equal (nth 2 ins) 5) (numberp (nth 5 ins)) (fx< (nth 5 ins) limit)))
@@ -109273,7 +109579,8 @@
       (equal rt-name "rt_big_cmp_abs")
       (equal rt-name "rt_el_core")
       (equal rt-name "rt_ryu_ent_mv")
-      (equal rt-name "rt_ryu_format")))
+      (equal rt-name "rt_ryu_format")
+      (equal rt-name "rt_sha256_blocks_shani")))
 
 ;; Lookup table for 0- and 1-argument fixed-arity AArch64 runtime helpers (delegates >=2 to -2).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
@@ -109410,7 +109717,8 @@
          (equal rt-name "rt_b_u8_vec_find") (equal rt-name "rt_call_clo")
          (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
          (equal rt-name "rt_slice_chk") (equal rt-name "rt_str_range_to_str")
-         (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_ryu_format"))
+         (equal rt-name "rt_str_range_to_sym") (equal rt-name "rt_ryu_format")
+         (equal rt-name "rt_sha256_blocks_shani"))
      3)
     ((or (equal rt-name "rt_b_pfold") (equal rt-name "rt_alloc_clo")
          (equal rt-name "rt_map_get_str_range") (equal rt-name "rt_str_range_eq")
@@ -116725,7 +117033,8 @@
     (list 'lbl "a64_opt_raw") (list 'u64 0)
     (list 'lbl "a64_bench_t0") (list 'zeros 16)
     (list 'lbl "a64_bench_t1") (list 'zeros 16)
-    (list 'lbl "rt_has_avx2_fma") (list 'u64 1)))
+    (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
+    (list 'lbl "rt_has_sha_ni") (list 'u64 0)))
 
 ;; Emit core runtime globals followed by an empty `rt_jit_symtab` terminator.
 (def xa-be-a64-rt-data-globals ()
@@ -118447,7 +118756,10 @@
     (list 'ldr-x 24 28 384)
     (list 'ldr-x 25 28 392)
     (list 'ldr-x 16 28 360)
-    (list 'br 16)))
+    (list 'br 16)
+    ;; AArch64 stub for x86-64 SHA-NI multi-block trampoline (unreachable since rt_has_sha_ni == 0 on AArch64)
+    (list 'lbl "rt_sha256_blocks_shani")
+    (list 'ret)))
 
 ;; Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 (def xa-be-a64-trampoline-ir ()
@@ -166318,7 +166630,8 @@
     (xa-rt-data-q "m4b_opt_bench" 0)
     (xa-rt-data-q "m4b_opt_gcstats" 0)
     (xa-rt-data-q "m4b_opt_raw" 0)
-    (xa-rt-data-q "rt_has_avx2_fma" 0)))
+    (xa-rt-data-q "rt_has_avx2_fma" 0)
+    (xa-rt-data-q "rt_has_sha_ni" 0)))
 
 ;; Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 (def xa-air-m4b-rt-data-cstrs (acc)
@@ -166345,6 +166658,7 @@
     (xa-rt-data-cstr "m4b_fl_bench" "--bench")
     (xa-rt-data-cstr "m4b_fl_gcstats" "--gc-stats")
     (xa-rt-data-cstr "m4b_fl_raw" "--raw")
+    (xa-rt-data-cstr "m4b_env_no_shani" "ALIEN_NO_SHA_NI=")
     (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function\n")
     (xa-air-m4b-data-tstr "m4b_msg_sb_try" "xa-try is not available inside a sandbox or another xa-try")
     (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return\n")
@@ -166442,6 +166756,11 @@
       (zero-bytes 256)
       (label "rt_unix_fd_tab")
       (zero-bytes 32768)
+      (align8)
+      (label "m4b_shani_shuf")
+      (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
+      (label "m4b_shani_k32")
+      (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list))
       (align8))
     xa-air-m4b-rt-data-scalars
     xa-air-m4b-rt-data-cstrs
@@ -166656,33 +166975,77 @@
 ;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 (def xa-air-m4b-tramp-cli-helpers-ir (acc)
   (xa-asm acc
-    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma=1 iff AVX+OSXSAVE+FMA+XCR0(XMM|YMM)+AVX2
+    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
     (label "m4b_detect_cpu_features")
     (push 3)
     (mov-ri 0 0)
     (mov-ripr "rt_has_avx2_fma" 0)
+    (mov-ripr "rt_has_sha_ni" 0)
     (cpuid)
     (mov-rr 8 0)
     (cmp-ri 8 7)
-    (jcc "b" ".Lm4b_cpu_no_avx2")
+    (jcc "b" ".Lm4b_cpu_done")
     (mov-ri 0 1)
     (cpuid)
-    (and-ri 1 402657280)
-    (cmp-ri 1 402657280)
-    (jcc "ne" ".Lm4b_cpu_no_avx2")
+    (mov-rr 9 1)
+    (mov-rr 10 9)
+    (and-ri 10 402657280)
+    (cmp-ri 10 402657280)
+    (jcc "ne" ".Lm4b_cpu_chk_shani")
     (xor-rr 1 1)
     (xgetbv)
     (and-ri 0 6)
     (cmp-ri 0 6)
-    (jcc "ne" ".Lm4b_cpu_no_avx2")
+    (jcc "ne" ".Lm4b_cpu_chk_shani")
     (mov-ri 0 7)
     (xor-rr 1 1)
     (cpuid)
     (test-ri 3 32)
-    (jcc "e" ".Lm4b_cpu_no_avx2")
+    (jcc "e" ".Lm4b_cpu_chk_shani")
     (mov-ri 0 1)
     (mov-ripr "rt_has_avx2_fma" 0)
-    (label ".Lm4b_cpu_no_avx2")
+    (label ".Lm4b_cpu_chk_shani")
+    (mov-rr 10 9)
+    (and-ri 10 524800)
+    (cmp-ri 10 524800)
+    (jcc "ne" ".Lm4b_cpu_done")
+    (mov-ri 0 7)
+    (xor-rr 1 1)
+    (cpuid)
+    (test-ri 3 536870912)
+    (jcc "e" ".Lm4b_cpu_done")
+    (mov-rrip 8 "rt_cli_envp")
+    (cmp-ri 8 0)
+    (jcc "e" ".Lm4b_cpu_set_shani")
+    (label ".Lm4b_shani_env_lp")
+    (mov-rm 9 8 0)
+    (cmp-ri 9 0)
+    (jcc "e" ".Lm4b_cpu_set_shani")
+    (add-ri 8 8)
+    (lea-rip 10 "m4b_env_no_shani")
+    (mov-ri 11 16)
+    (label ".Lm4b_shani_env_cmp")
+    (cmp-ri 11 0)
+    (jcc "e" ".Lm4b_shani_env_hit")
+    (movzx-rm8 0 9 0)
+    (movzx-rm8 2 10 0)
+    (cmp-rr 0 2)
+    (jcc "ne" ".Lm4b_shani_env_lp")
+    (add-ri 9 1)
+    (add-ri 10 1)
+    (sub-ri 11 1)
+    (jmp ".Lm4b_shani_env_cmp")
+    (label ".Lm4b_shani_env_hit")
+    (movzx-rm8 0 9 0)
+    (cmp-ri 0 49)
+    (jcc "ne" ".Lm4b_cpu_set_shani")
+    (movzx-rm8 0 9 1)
+    (cmp-ri 0 0)
+    (jcc "e" ".Lm4b_cpu_done")
+    (label ".Lm4b_cpu_set_shani")
+    (mov-ri 0 1)
+    (mov-ripr "rt_has_sha_ni" 0)
+    (label ".Lm4b_cpu_done")
     (pop 3)
     (ret)
     ;; m4b_cstr_eq(rdi=a, rsi=b) -> rax (1 if equal else 0)
@@ -167998,7 +168361,41 @@
     (pop 5)
     (ret)))
 
-;; Concatenate all six M4b x86-64 assembly trampoline blocks into a single forward IR list.
+;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
+(def xa-air-m4b-tramp-shani-ir (acc)
+  (xa-asm acc
+    (label "rt_sha256_blocks_shani")
+    (cmp-ri 2 0)
+    (jcc "le" ".Lm4b_shani_ret")
+    (movdqu-xm 4 7 0)
+    (movdqu-xm 5 7 16)
+    (pshufd-xxi 4 4 27)
+    (pshufd-xxi 5 5 27)
+    (movdqa-xx 1 5)
+    (punpckhqdq-xx 1 4)
+    (movdqa-xx 2 5)
+    (punpcklqdq-xx 2 4)
+    (lea-rip 8 "m4b_shani_shuf")
+    (movdqu-xm 8 8 0)
+    (lea-rip 8 "m4b_shani_k32")
+    (label ".Lm4b_shani_blk_lp")
+    xa-rt-act-emit-shani-64rounds-onto
+    (add-ri 6 64)
+    (sub-ri 2 1)
+    (jcc "ne" ".Lm4b_shani_blk_lp")
+    (movdqa-xx 4 2)
+    (punpckhqdq-xx 4 1)
+    (movdqa-xx 5 2)
+    (punpcklqdq-xx 5 1)
+    (pshufd-xxi 4 4 27)
+    (pshufd-xxi 5 5 27)
+    (movdqu-mx 7 0 4)
+    (movdqu-mx 7 16 5)
+    (label ".Lm4b_shani_ret")
+    (ret)))
+
+;; Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
 (def xa-air-m4b-trampoline-ir ()
   (reverse
     (->> nil
@@ -168007,7 +168404,8 @@
       xa-air-m4b-tramp-cli-call-ir
       xa-air-m4b-tramp-clo-ir
       xa-air-m4b-tramp-try-unwind-ir
-      xa-air-m4b-tramp-par-sb-ir)))
+      xa-air-m4b-tramp-par-sb-ir
+      xa-air-m4b-tramp-shani-ir)))
 
 ;; Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 (def xa-air-m4b-compile-init-program (cmod top-fn sst)
