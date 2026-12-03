@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1321,10 +1321,10 @@ pub fn xa_std_kr_tail(v: Val) -> Val {
 
 /// Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
 pub fn xa_std_kr(v: Val) -> Val {
-    if numberp(v) {
-        0
-    } else if stringp(v) {
+    if stringp(v) {
         2
+    } else if numberp(v) {
+        0
     } else if symbolp(v) {
         3
     } else if v.is_none() {
@@ -1382,32 +1382,65 @@ pub fn xa_std_cmp_f64(a: Val, b: Val) -> Val {
     }
 }
 
-/// Tail-recursive unsigned bytewise lexicographical comparison over two strings.
-pub fn xa_std_cmp_str_loop(a: Val, b: Val, i: Val, n: Val, m: Val) -> Val {
-    if (i >= n) {
-        if (i >= m) {
-            0
-        } else {
-            -1
-        }
-    } else if (i >= m) {
-        1
+/// Tail-recursive unsigned bytewise comparison over [i, lim), returning -1, 1, or 0 on tie.
+pub fn xa_std_cmp_str_loop(a: Val, b: Val, i: Val, lim: Val) -> Val {
+    if (i >= lim) {
+        0
     } else {
-        let x = al_at(a, i);
-        let y = al_at(b, i);
-        if (x < y) {
+        let d = al_wrap((al_at(a, i) - al_at(b, i)));
+        if (d == 0) {
+            xa_std_cmp_str_loop(a, b, al_wrap((i + 1)), lim)
+        } else if (d < 0) {
             -1
-        } else if (x > y) {
-            1
         } else {
-            xa_std_cmp_str_loop(a, b, (i + 1), n, m)
+            1
         }
     }
 }
 
-/// Unsigned bytewise three-way string comparator.
+/// Stage-0 prefix comparator stub delegating to bytewise xa-std-cmp-str-loop (embedded stdlib uses bytes-u32-at).
+pub fn xa_std_cmp_str_u32(a: Val, b: Val, i: Val, lim: Val) -> Val {
+    xa_std_cmp_str_loop(a, b, i, lim)
+}
+
+/// Unsigned bytewise three-way string comparator with eq and byte-0 fast paths.
 pub fn xa_std_cmp_str(a: Val, b: Val) -> Val {
-    xa_std_cmp_str_loop(a, b, 0, a.len(), b.len())
+    if al_eq(a, b) {
+        0
+    } else {
+        let na = a.len();
+        let nb = b.len();
+        if (na > 0) {
+            if (nb > 0) {
+                let d0 = al_wrap((al_at(a, 0) - al_at(b, 0)));
+                if (d0 == 0) {
+                    let lim = (if (na < nb) { na } else { nb });
+                    let c = (if (lim >= 5) { xa_std_cmp_str_u32(a, b, 1, lim) } else { xa_std_cmp_str_loop(a, b, 1, lim) });
+                    if (c == 0) {
+                        if (na < nb) {
+                            -1
+                        } else if (na > nb) {
+                            1
+                        } else {
+                            0
+                        }
+                    } else {
+                        c
+                    }
+                } else if (d0 < 0) {
+                    -1
+                } else {
+                    1
+                }
+            } else {
+                1
+            }
+        } else if (nb == 0) {
+            0
+        } else {
+            -1
+        }
+    }
 }
 
 /// Element-wise integer comparator for equal-length packed integer vectors (i64/i32/u8-vec).
@@ -1419,7 +1452,7 @@ pub fn xa_std_pk_loop(r: Val, a: Val, b: Val, i: Val, n: Val) -> Val {
         let vb = (if (r == 9) { al_vec_ref(b, i) } else { al_at(b, i) });
         let c = xa_std_cmp_num(va, vb);
         if (c == 0) {
-            xa_std_pk_loop(r, a, b, (i + 1), n)
+            xa_std_pk_loop(r, a, b, al_wrap((i + 1)), n)
         } else {
             c
         }
@@ -1441,14 +1474,14 @@ pub fn xa_std_pk_cmp(r: Val, a: Val, b: Val) -> Val {
 
 /// Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 pub fn xa_std_atom_cmp(r: Val, a: Val, b: Val) -> Val {
-    if (r == 0) {
-        xa_std_cmp_num(a, b)
-    } else if (r == 1) {
-        xa_std_cmp_f64(a, b)
-    } else if (r == 2) {
+    if (r == 2) {
         xa_std_cmp_str(a, b)
+    } else if (r == 0) {
+        xa_std_cmp_num(a, b)
     } else if (r == 3) {
         xa_std_cmp_str(a.to_string(), b.to_string())
+    } else if (r == 1) {
+        xa_std_cmp_f64(a, b)
     } else {
         0
     }
@@ -1459,7 +1492,7 @@ pub fn xa_std_push_elems(a: Val, b: Val, i: Val, acc: Val) -> Val {
     if (i < 0) {
         acc
     } else {
-        xa_std_push_elems(a, b, (i - 1), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc))
+        xa_std_push_elems(a, b, al_wrap((i - 1)), cons(cons(al_vec_ref(a, i), al_vec_ref(b, i)), acc))
     }
 }
 
@@ -1479,7 +1512,7 @@ pub fn xa_std_kcmp_vec(a: Val, b: Val, la: Val, lb: Val, rest: Val) -> Val {
     } else if (la > lb) {
         1
     } else {
-        xa_std_kcmp_loop(xa_std_push_elems(a, b, (la - 1), rest))
+        xa_std_kcmp_loop(xa_std_push_elems(a, b, al_wrap((la - 1)), rest))
     }
 }
 
@@ -1507,7 +1540,7 @@ pub fn xa_std_fv_loop(r: Val, a: Val, b: Val, i: Val, n: Val) -> Val {
         let vb = (if (r == 11) { f64_vec_ref(b, i) } else { al_at(b, i) });
         let c = xa_std_cmp_f64(va, vb);
         if (c == 0) {
-            xa_std_fv_loop(r, a, b, (i + 1), n)
+            xa_std_fv_loop(r, a, b, al_wrap((i + 1)), n)
         } else {
             c
         }
@@ -1558,21 +1591,30 @@ pub fn xa_std_kcmp_loop(stk: Val) -> Val {
         let pr = head(stk);
         let a = head(pr);
         let b = tail(pr);
-        let ra = xa_std_kr(a);
-        let rb = xa_std_kr(b);
-        if (ra < rb) {
-            -1
-        } else if (ra > rb) {
-            1
-        } else if (ra < 5) {
-            let c = xa_std_atom_cmp(ra, a, b);
+        if (stringp(a) && stringp(b)) {
+            let c = xa_std_cmp_str(a, b);
             if (c == 0) {
                 xa_std_kcmp_loop(tail(stk))
             } else {
                 c
             }
         } else {
-            xa_std_kcmp_step(ra, a, b, tail(stk))
+            let ra = xa_std_kr(a);
+            let rb = xa_std_kr(b);
+            if (ra < rb) {
+                -1
+            } else if (ra > rb) {
+                1
+            } else if (ra < 5) {
+                let c = xa_std_atom_cmp(ra, a, b);
+                if (c == 0) {
+                    xa_std_kcmp_loop(tail(stk))
+                } else {
+                    c
+                }
+            } else {
+                xa_std_kcmp_step(ra, a, b, tail(stk))
+            }
         }
     }
 }
@@ -1588,16 +1630,16 @@ pub fn xa_std_deco(k: Val) -> Val {
 pub fn xa_std_dcmp_aux(r: Val, x: Val, y: Val) -> Val {
     let a = head(tail(x));
     let b = head(tail(y));
-    if (r == 0) {
+    if (r == 2) {
+        xa_std_cmp_str(a, b)
+    } else if (r == 0) {
         xa_std_cmp_num(a, b)
-    } else if (r == 2) {
+    } else if (r == 3) {
         xa_std_cmp_str(a, b)
     } else if (r == 1) {
         xa_std_cmp_f64(a, b)
     } else if (r == 4) {
         0
-    } else if (r == 3) {
-        xa_std_cmp_str(a, b)
     } else if (r == 8) {
         xa_std_cmp_str(a, b)
     } else if (r == 10) {
@@ -1637,7 +1679,14 @@ pub fn xa_std_ms_merge(a: Val, b: Val, acc: Val, dir: Val) -> Val {
         xa_std_ms_rev_onto(b, acc)
     } else if b.is_none() {
         xa_std_ms_rev_onto(a, acc)
-    } else if ((xa_std_dcmp(head(a), head(b)) * dir) <= 0) {
+    } else if al_truthy({
+    let c = xa_std_dcmp(head(a), head(b));
+    if (dir == 1) {
+        (c <= 0)
+    } else {
+        (c >= 0)
+    }
+}) {
         xa_std_ms_merge(tail(a), b, cons(head(a), acc), dir)
     } else {
         xa_std_ms_merge(a, tail(b), cons(head(b), acc), dir)
@@ -1669,7 +1718,7 @@ pub fn xa_std_ms_loop(runs: Val, dir: Val) -> Val {
     if tail(runs).is_none() {
         xa_std_undeco_rev((if (dir == 1) { reverse(head(runs)) } else { head(runs) }), None)
     } else {
-        xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), (0 - dir))
+        xa_std_ms_loop(xa_std_ms_pass(runs, dir, None), al_wrap((0 - dir)))
     }
 }
 
@@ -1682,14 +1731,281 @@ pub fn xa_std_ms_singles(ks: Val, acc: Val) -> Val {
     }
 }
 
+/// Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
+pub fn xa_std_all_str_p(xs: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if stringp(head(xs)) {
+        xa_std_all_str_p(tail(xs))
+    } else {
+        None
+    }
+}
+
+/// Sorts a 2-key list directly with zero allocations when already ordered and no decoration overhead.
+pub fn xa_std_sort2(a: Val, b: Val, ks: Val) -> Val {
+    if (stringp(a) && stringp(b)) {
+        if (xa_std_cmp_str(a, b) <= 0) {
+            ks
+        } else {
+            cons(b, cons(a, None))
+        }
+    } else if (numberp(a) && numberp(b)) {
+        if (a <= b) {
+            ks
+        } else {
+            cons(b, cons(a, None))
+        }
+    } else if (xa_std_kcmp_loop(cons(cons(a, b), None)) <= 0) {
+        ks
+    } else {
+        cons(b, cons(a, None))
+    }
+}
+
+/// Sorts 3 string keys ascending with 2-3 comparisons; returns ks unallocated when already sorted.
+pub fn xa_std_sort3_str(a: Val, b: Val, c: Val, ks: Val) -> Val {
+    if (xa_std_cmp_str(a, b) <= 0) {
+        if (xa_std_cmp_str(b, c) <= 0) {
+            ks
+        } else if (xa_std_cmp_str(a, c) <= 0) {
+            cons(a, cons(c, cons(b, None)))
+        } else {
+            cons(c, cons(a, cons(b, None)))
+        }
+    } else if (xa_std_cmp_str(a, c) <= 0) {
+        cons(b, cons(a, cons(c, None)))
+    } else if (xa_std_cmp_str(b, c) <= 0) {
+        cons(b, cons(c, cons(a, None)))
+    } else {
+        cons(c, cons(b, cons(a, None)))
+    }
+}
+
+/// Sorts 3 string keys descending into 3 cons cells for zero-reverse merge in the 7-key fast path.
+pub fn xa_std_sort3_str_desc(a: Val, b: Val, c: Val) -> Val {
+    if (xa_std_cmp_str(a, b) <= 0) {
+        if (xa_std_cmp_str(b, c) <= 0) {
+            cons(c, cons(b, cons(a, None)))
+        } else if (xa_std_cmp_str(a, c) <= 0) {
+            cons(b, cons(c, cons(a, None)))
+        } else {
+            cons(b, cons(a, cons(c, None)))
+        }
+    } else if (xa_std_cmp_str(a, c) <= 0) {
+        cons(c, cons(a, cons(b, None)))
+    } else if (xa_std_cmp_str(b, c) <= 0) {
+        cons(a, cons(c, cons(b, None)))
+    } else {
+        cons(a, cons(b, cons(c, None)))
+    }
+}
+
+/// Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells.
+pub fn xa_std_sort4_str(a: Val, b: Val, c: Val, d: Val) -> Val {
+    let ab = (xa_std_cmp_str(a, b) <= 0);
+    let lo1 = (if al_truthy(ab) { a } else { b });
+    let hi1 = (if al_truthy(ab) { b } else { a });
+    let cd = (xa_std_cmp_str(c, d) <= 0);
+    let lo2 = (if al_truthy(cd) { c } else { d });
+    let hi2 = (if al_truthy(cd) { d } else { c });
+    if (xa_std_cmp_str(lo1, lo2) <= 0) {
+        if (xa_std_cmp_str(hi1, lo2) <= 0) {
+            cons(lo1, cons(hi1, cons(lo2, cons(hi2, None))))
+        } else if (xa_std_cmp_str(hi1, hi2) <= 0) {
+            cons(lo1, cons(lo2, cons(hi1, cons(hi2, None))))
+        } else {
+            cons(lo1, cons(lo2, cons(hi2, cons(hi1, None))))
+        }
+    } else if (xa_std_cmp_str(hi2, lo1) <= 0) {
+        cons(lo2, cons(hi2, cons(lo1, cons(hi1, None))))
+    } else if (xa_std_cmp_str(hi2, hi1) <= 0) {
+        cons(lo2, cons(lo1, cons(hi2, cons(hi1, None))))
+    } else {
+        cons(lo2, cons(lo1, cons(hi1, cons(hi2, None))))
+    }
+}
+
+/// Sorts 4 string keys descending so merging two descending runs yields ascending order with zero reverse.
+pub fn xa_std_sort4_str_desc(a: Val, b: Val, c: Val, d: Val) -> Val {
+    let ab = (xa_std_cmp_str(a, b) <= 0);
+    let lo1 = (if al_truthy(ab) { a } else { b });
+    let hi1 = (if al_truthy(ab) { b } else { a });
+    let cd = (xa_std_cmp_str(c, d) <= 0);
+    let lo2 = (if al_truthy(cd) { c } else { d });
+    let hi2 = (if al_truthy(cd) { d } else { c });
+    if (xa_std_cmp_str(lo1, lo2) <= 0) {
+        if (xa_std_cmp_str(hi1, lo2) <= 0) {
+            cons(hi2, cons(lo2, cons(hi1, cons(lo1, None))))
+        } else if (xa_std_cmp_str(hi1, hi2) <= 0) {
+            cons(hi2, cons(hi1, cons(lo2, cons(lo1, None))))
+        } else {
+            cons(hi1, cons(hi2, cons(lo2, cons(lo1, None))))
+        }
+    } else if (xa_std_cmp_str(hi2, lo1) <= 0) {
+        cons(hi1, cons(lo1, cons(hi2, cons(lo2, None))))
+    } else if (xa_std_cmp_str(hi2, hi1) <= 0) {
+        cons(hi1, cons(hi2, cons(lo1, cons(lo2, None))))
+    } else {
+        cons(hi2, cons(hi1, cons(lo1, cons(lo2, None))))
+    }
+}
+
+/// Merges two ascending string runs into one descending run onto acc without decoration.
+pub fn xa_std_sms_merge_asc(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xa_std_ms_rev_onto(b, acc)
+    } else if b.is_none() {
+        xa_std_ms_rev_onto(a, acc)
+    } else if (xa_std_cmp_str(head(a), head(b)) <= 0) {
+        xa_std_sms_merge_asc(tail(a), b, cons(head(a), acc))
+    } else {
+        xa_std_sms_merge_asc(a, tail(b), cons(head(b), acc))
+    }
+}
+
+/// Merges two descending string runs into one ascending run onto acc without decoration or final reverse.
+pub fn xa_std_sms_merge_desc(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xa_std_ms_rev_onto(b, acc)
+    } else if b.is_none() {
+        xa_std_ms_rev_onto(a, acc)
+    } else if (xa_std_cmp_str(head(a), head(b)) >= 0) {
+        xa_std_sms_merge_desc(tail(a), b, cons(head(a), acc))
+    } else {
+        xa_std_sms_merge_desc(a, tail(b), cons(head(b), acc))
+    }
+}
+
+/// Merges adjacent pairs of ascending string runs into descending runs in one bottom-up pass.
+pub fn xa_std_sms_pass_asc(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        acc
+    } else if tail(runs).is_none() {
+        cons(reverse(head(runs)), acc)
+    } else {
+        xa_std_sms_pass_asc(tail(tail(runs)), cons(xa_std_sms_merge_asc(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Merges adjacent pairs of descending string runs into ascending runs in one bottom-up pass.
+pub fn xa_std_sms_pass_desc(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        acc
+    } else if tail(runs).is_none() {
+        cons(reverse(head(runs)), acc)
+    } else {
+        xa_std_sms_pass_desc(tail(tail(runs)), cons(xa_std_sms_merge_desc(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Alternates ascending and descending undecorated string merge passes until one ascending run remains.
+pub fn xa_std_sms_loop(runs: Val, asc: Val) -> Val {
+    if tail(runs).is_none() {
+        if al_truthy(asc) {
+            head(runs)
+        } else {
+            reverse(head(runs))
+        }
+    } else if al_truthy(asc) {
+        xa_std_sms_loop(xa_std_sms_pass_asc(runs, None), None)
+    } else {
+        xa_std_sms_loop(xa_std_sms_pass_desc(runs, None), true)
+    }
+}
+
+/// Chunks a string key list into pre-sorted ascending 4-element runs to skip the first two merge passes.
+pub fn xa_std_sms_runs4(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let a = head(ks);
+        let t1 = tail(ks);
+        if t1.is_none() {
+            cons(ks, acc)
+        } else {
+            let b = head(t1);
+            let t2 = tail(t1);
+            if t2.is_none() {
+                cons((if (xa_std_cmp_str(a, b) <= 0) { ks } else { cons(b, cons(a, None)) }), acc)
+            } else {
+                let c = head(t2);
+                let t3 = tail(t2);
+                if t3.is_none() {
+                    cons(xa_std_sort3_str(a, b, c, ks), acc)
+                } else {
+                    xa_std_sms_runs4(tail(t3), cons(xa_std_sort4_str(a, b, c, head(t3)), acc))
+                }
+            }
+        }
+    }
+}
+
+/// Sorts an all-string key list of length >= 5 using zero-reverse 2-run merge for 5..8 keys and 4-run merge sort above.
+pub fn xa_std_sort_str_keys(a: Val, b: Val, c: Val, d: Val, r4: Val) -> Val {
+    let e = head(r4);
+    let t5 = tail(r4);
+    if t5.is_none() {
+        xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), r4, None)
+    } else {
+        let f = head(t5);
+        let t6 = tail(t5);
+        if t6.is_none() {
+            xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), (if (xa_std_cmp_str(e, f) >= 0) { r4 } else { cons(f, cons(e, None)) }), None)
+        } else {
+            let g = head(t6);
+            let t7 = tail(t6);
+            if t7.is_none() {
+                xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), xa_std_sort3_str_desc(e, f, g), None)
+            } else if tail(t7).is_none() {
+                xa_std_sms_merge_desc(xa_std_sort4_str_desc(a, b, c, d), xa_std_sort4_str_desc(e, f, g, head(t7)), None)
+            } else {
+                xa_std_sms_loop(xa_std_sms_runs4(r4, cons(xa_std_sort4_str(a, b, c, d), None)), true)
+            }
+        }
+    }
+}
+
 /// Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 pub fn xa_std_sort_keys(ks: Val) -> Val {
     if ks.is_none() {
         None
-    } else if tail(ks).is_none() {
-        ks
     } else {
-        xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+        let t1 = tail(ks);
+        if t1.is_none() {
+            ks
+        } else {
+            let a = head(ks);
+            let b = head(t1);
+            let t2 = tail(t1);
+            if t2.is_none() {
+                xa_std_sort2(a, b, ks)
+            } else {
+                let c = head(t2);
+                let t3 = tail(t2);
+                if t3.is_none() {
+                    if (stringp(a) && stringp(b) && stringp(c)) {
+                        xa_std_sort3_str(a, b, c, ks)
+                    } else {
+                        xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                    }
+                } else {
+                    let d = head(t3);
+                    let t4 = tail(t3);
+                    if t4.is_none() {
+                        if (stringp(a) && stringp(b) && stringp(c) && stringp(d)) {
+                            xa_std_sort4_str(a, b, c, d)
+                        } else {
+                            xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                        }
+                    } else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xa_std_all_str_p(t4))) {
+                        xa_std_sort_str_keys(a, b, c, d, t4)
+                    } else {
+                        xa_std_ms_loop(xa_std_ms_singles(ks, None), 1)
+                    }
+                }
+            }
+        }
     }
 }
 
