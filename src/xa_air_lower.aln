@@ -5027,42 +5027,43 @@
 ;; Synthesize a source-level runtime guard expression validating a struct (boxed or raw-f64/raw-i64) or
 ;; ADT value against its tag and arity.
 (def xa-air-l-cmod-struct-guard-expr (var-sym pt cmod)
-  (if (not (stringp pt))
-    nil
-    (if (equal pt "pvec")
-      (list 'and (list 'vecp var-sym)
-            (list 'fx= (list 'vec-len var-sym) 5)
-            (list 'eq (list 'vec-ref var-sym 0) (list 'quote '__pvec)))
-      (let ((nf (xa-typ-struct-nf pt cmod)))
-        (cond
-          ((numberp nf)
-           (let ((tsym (sym (xa-air-l-cmod-tag-sym-name pt))))
-             (cond
-               ((and (xa-typ-struct-all-f64-p pt cmod) (fx>= nf 1))
-                (list '__xa_raw_f64_struct_p var-sym nf (list 'quote tsym)))
-               ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
-                (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
-               (t
+  (cond
+    ((not (stringp pt)) nil)
+    ((equal pt "pvec")
+     (list 'and (list 'vecp var-sym)
+           (list 'fx= (list 'vec-len var-sym) 5)
+           (list 'eq (list 'vec-ref var-sym 0) (list 'quote '__pvec))))
+    (t
+     (let ((nf (xa-typ-struct-nf pt cmod)))
+       (cond
+         ((numberp nf)
+          (let ((tsym (sym (xa-air-l-cmod-tag-sym-name pt))))
+            (cond
+              ((and (xa-typ-struct-all-f64-p pt cmod) (fx>= nf 1))
+               (list '__xa_raw_f64_struct_p var-sym nf (list 'quote tsym)))
+              ((and (xa-typ-struct-all-i64-p pt cmod) (fx>= nf 1))
+               (list '__xa_raw_i64_struct_p var-sym nf (list 'quote tsym)))
+              (t
+               (list 'and (list 'vecp var-sym)
+                     (list 'fx= (list 'vec-len var-sym) (+ nf 1))
+                     (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
+         ((or (not (null (xa-typ-data-rec pt cmod)))
+              (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
+          (let* ((dpt (if (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
+                        (cat "data:" (sub pt 4 (len pt)))
+                        pt))
+                 (drec (xa-typ-data-rec dpt cmod)))
+            (if (null drec)
+              nil
+              (let ((base (car drec))
+                    (nvars (xa-list-len (nth 1 drec))))
                 (list 'and (list 'vecp var-sym)
-                      (list 'fx= (list 'vec-len var-sym) (+ nf 1))
-                      (list 'eq (list 'vec-ref var-sym 0) (list 'quote tsym)))))))
-          ((or (not (null (xa-typ-data-rec pt cmod)))
-               (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:")))
-           (let* ((dpt (if (and (fx>= (len pt) 4) (equal (sub pt 0 4) "adt:"))
-                         (cat "data:" (sub pt 4 (len pt)))
-                         pt))
-                  (drec (xa-typ-data-rec dpt cmod)))
-             (if (null drec)
-               nil
-               (let ((base (car drec))
-                     (nvars (xa-list-len (nth 1 drec))))
-                 (list 'and (list 'vecp var-sym)
-                       (list 'fx>= (list 'vec-len var-sym) 1)
-                       (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
-                         (list 'and (list 'numberp '__air_tag)
-                               (list '>= '__air_tag base)
-                               (list '< '__air_tag (+ base nvars)))))))))
-          (t nil))))))
+                      (list 'fx>= (list 'vec-len var-sym) 1)
+                      (list 'let (list (list '__air_tag (list 'vec-ref var-sym 0)))
+                        (list 'and (list 'numberp '__air_tag)
+                              (list '>= '__air_tag base)
+                              (list '< '__air_tag (+ base nvars)))))))))
+         (t nil))))))
 
 ;; Wrap a compiler-module function body in a `let` checking its struct/ADT return guard before returning.
 (def xa-air-l-cmod-wrap-ret-guard (body rtype cmod)
