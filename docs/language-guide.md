@@ -20,7 +20,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Static Binding & Well-Formedness Checks](#static-binding--well-formedness-checks)
 4. [Data Types, Generics, `struct`, `data`, and `match`](#data-types-generics-struct-data-and-match)
    - [Optional Gradual & Generic Type Hints](#optional-gradual--generic-type-hints)
-   - [Immutable Records (`struct` / `defstruct`)](#immutable-records-struct--defstruct)
+   - [Immutable Records (`struct`)](#immutable-records-struct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
 5. [Affine Uniqueness (`!T`) & Scoped Arenas (`with-arena`)](#affine-uniqueness-t--scoped-arenas-with-arena)
    - [Explicit Affine Unique Types (`!T`)](#explicit-affine-unique-types-t)
@@ -39,6 +39,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks)
    - [Erlang-Style OS-Thread Actors (`!actors`)](#erlang-style-os-thread-actors-actors)
    - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
+   - [Future BEAM-Style Runtime Extension](#future-beam-style-runtime-extension)
 10. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
     - [Embedded Stdlib Everywhere](#embedded-stdlib-everywhere)
     - [Numeric & Vector Semantics](#numeric--vector-semantics)
@@ -52,8 +53,8 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 
 Alien compiles pure S-expression ASTs directly into standalone, static, zero-libc Linux x86-64 ELF64 executables, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs.
 
-- **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with 12 type-directed polymorphic defaults (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`). Common-Lisp aliases (`defun`, `defun-local`, `defstruct`, `mv-let`, `string-append`, `substring`, `vec-ref`, `map-get`, etc.) remain 100% supported.
-- **Strictly immutable (zero legacy mutation)**: Legacy `defvar`, `setq`, `while`, `TAG_CELL` mutable closure boxes, `!pure`, and `--pure` are permanently removed from the language. There are no mutable globals and no heap write barriers across any Alien program; persistent collections (32-way HAMT maps, 32-way `pvec` vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable `bytes-*`) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
+- **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with 12 type-directed polymorphic defaults (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
+- **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way `pvec` vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable `bytes-*`) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
 - **Pure by default**: Every `def` and `def-` with no capability annotations is statically pure. Side effects must be declared explicitly and transitively (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`).
 - **Boolean truthiness**: Only `nil` is false; every other value (`t`, `0`, `""`, empty vectors, maps, etc.) is truthy.
 
@@ -149,7 +150,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
   - names starting with `#`,
   - integer-like names (`|12|`, `|-3|`) and float-like names (`|1.5|`), whereas `-`, `+5`, and `a.b` stay plain,
   - names containing whitespace or any of `( ) ; ' " ` , | \`.
-- **`str` vs `format-sexp`**: `(str 'sym)` and `(symbol-to-string 'sym)` on a bare symbol still return its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: `aPrint` / `aSymRepr`).
+- **`str` vs `format-sexp`**: `(str 'sym)` on a bare symbol returns its raw, unescaped name. Escaping applies to `format-sexp`, `print`, and symbols nested inside compound values (Lean model: `aPrint` / `aSymRepr`).
 
 ### One-Reader Parity Across the Toolchain
 
@@ -168,18 +169,18 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 
 ### Functions, Local Bindings & Pipelines
 
-| Form | Alias | Description |
-|---|---|---|
-| `(def name (params...) [-> ret] [!caps...] [contracts...] body...)` | `defun` | Top-level public function (pure by default). |
-| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | `defun-local` | Module-private / internal helper function; enables unboxed `$f64` ABI and inter-procedural BCE in `-O2`. |
-| `(let ((x e1) (y e2)) body...)` | — | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
-| `(let* ((x e1) (y e2)) body...)` | — | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
-| `(bind (a b ...) producer body...)` | `mv-let` | Destructure multiple return values produced by `(values v1 v2 ...)`. |
-| `(values v1 v2 ...)` | — | Return multiple values (zero-TLS exact passing in `-O2`). |
-| `(lambda (params...) body...)` | — | First-class lexical closure. |
-| `(progn e1 e2 ...)` | — | Evaluate expressions in sequence and return the last value. |
-| `(->> x form1 form2 ...)` | — | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
-| `(map k1 v1 ...)` | — | Construct an immutable 32-way HAMT map (`(map)` for empty). |
+| Form | Description |
+|---|---|
+| `(def name (params...) [-> ret] [!caps...] [contracts...] body...)` | Top-level public function (pure by default). |
+| `(def- name (params...) [-> ret] [!caps...] [contracts...] body...)` | Module-private / internal helper function; enables unboxed `$f64` ABI and inter-procedural BCE in `-O2`. |
+| `(let ((x e1) (y e2)) body...)` | Parallel lexical bindings; duplicate names in one `let` are a compile error. |
+| `(let* ((x e1) (y e2)) body...)` | Sequential lexical bindings; rebinding an earlier name in `let*` is legal. |
+| `(bind (a b ...) producer body...)` | Destructure multiple return values produced by `(values v1 v2 ...)`. |
+| `(values v1 v2 ...)` | Return multiple values (zero-TLS exact passing in `-O2`). |
+| `(lambda (params...) body...)` | First-class lexical closure. |
+| `(progn e1 e2 ...)` | Evaluate expressions in sequence and return the last value. |
+| `(->> x form1 form2 ...)` | Tail-preserving hygienic thread-last pipeline (inserts the running value as the last argument of each step). |
+| `(map k1 v1 ...)` | Construct an immutable 32-way HAMT map (`(map)` for empty). |
 
 ```lisp
 (def- stats ((m map) (key str))
@@ -207,13 +208,13 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 The compiler enforces the following checks statically across every compilation mode (AOT, `--jit-aln`, `xa-jit-sandbox` returning `#(err ...)`, and `--eval-fast`), matching the diagnostics of `alien-eval`:
 
 - **Duplicate parameters**: Duplicate parameter names in `def`, `def-`, or `lambda` (typed or untyped) are compile errors (`Duplicate parameter x in f`).
-- **Duplicate bindings**: Duplicate variables in `bind`/`mv-let` or within a single `let` are compile errors (`Duplicate binding a in let`). Sequential rebinding in `let*` remains valid.
+- **Duplicate bindings**: Duplicate variables in `bind` or within a single `let` are compile errors (`Duplicate binding a in let`). Sequential rebinding in `let*` remains valid.
 - **Duplicate `case` keys**: Duplicate keys across clauses or inside key lists (numbers, symbols, strings) are compile errors (`Duplicate case key 1`).
 - **Reserved prefixes**:
   - User programs may **not** define `xa-std-*` names (reserved for the embedded stdlib) unless compiling the compiler itself with the complete stdlib.
   - User `def` names starting with `__xam_*` are rejected (reserved for macro expansion).
   - Macro-generated `__mg_<id>_<name>` symbols are reserved (see [Hygiene & `var#` Auto-Gensym Rules](#hygiene--var-auto-gensym-rules)).
-- **Malformed special forms**: Malformed shapes such as `(if)`, `(if a)`, `(let)`, `(let ((x 1)))`, `(let ((x 1 2)) x)`, `(quote 1 2)`, `(setq 1 2)`, `(lambda (x))`, `(while)`, `(cond ())`, `(case ...)` with two `else` clauses, `(bind (a b) e)` without a body, `(defvar x)`, `(match)`, and improper argument lists are compile errors on every path.
+- **Malformed special forms**: Malformed shapes such as `(if)`, `(if a)`, `(let)`, `(let ((x 1)))`, `(let ((x 1 2)) x)`, `(quote 1 2)`, `(lambda (x))`, `(cond ())`, `(case ...)` with two `else` clauses, `(bind (a b) e)` without a body, `(match)`, and improper argument lists are compile errors on every path.
 
 ---
 
@@ -233,9 +234,9 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 
 Parameters and return types may also carry **inline refinements** `(x i64 (> x 0)) -> (i64 (>= result 0))` alongside block contract clauses (`requires`, `ensures`, `decreases`). Contracts have zero runtime overhead unless `--check-contracts` is enabled and are discharged in Lean 4 via `alien --verify`. See [Verification & Security](verification-and-security.md#1-contracts--inline-refinements) for details.
 
-### Immutable Records (`struct` / `defstruct`)
+### Immutable Records (`struct`)
 
-`(struct Name (field1 Type1) ...)` (alias `defstruct`) defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))`.
+`(struct Name (field1 Type1) ...)` defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))`.
 
 Defining `(struct Point (x f64) (y f64))` generates:
 
@@ -445,7 +446,7 @@ Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name 
 
 ### Post-Expansion Pruning & Cross-Unit `.xao` Macros
 
-- **Macro-only helper pruning**: After macro expansion finishes, compile-time-only private helpers (`def-` / `defun-local`) pulled into a macro program and unreferenced by surviving runtime code are automatically pruned from the output.
+- **Macro-only helper pruning**: After macro expansion finishes, compile-time-only private helpers (`def-`) pulled into a macro program and unreferenced by surviving runtime code are automatically pruned from the output.
   - Helpers carrying contracts (`requires`/`ensures`/`decreases`) or inline refinements are **never** pruned.
   - A helper whose only remaining reference is through its macro-time copy (`__xa_mh_<name>`, which is always stripped) is pruned like any other macro-only helper.
 - **`.xao` multi-unit builds**:
@@ -508,12 +509,16 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
   ```
 - **Monitoring**: `(monitor pid)` notifies the calling actor when `pid` exits.
 - **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across OS threads with zero copies (`eq` preserves pointer identity across fan-out).
-- **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol and [Compiler Internals](internals.md) for the future opt-in green-actor server runtime note.
+- **Distributed TCP nodes (`!net`)**: `node-listen` and `node-connect` route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
 
 ### Futures & Closures in Actor Messages
 
 - **Futures**: Sending a `future` via `send` or as a `spawn` argument (bare or nested inside a list, vector, or map) is supported **only** on the portable runtime (`--backend air-m4b` and `--target aarch64-linux`). On the default backend and `--backend air` (legacy runtime), it raises `Unserializable message value`. Sending a future to a remote (TCP) PID is rejected on **every** backend.
 - **Closures**: Closures are rejected in both local and remote actor messages on every backend.
+
+### Future BEAM-Style Runtime Extension
+
+Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and compute-heavy workloads avoid scheduler and preemption overhead. An opt-in BEAM-style preemptive green-actor runtime for massively concurrent server workloads is a planned/possible future extension. Because Alien programs already communicate strictly through immutable message-passing primitives (`spawn`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `self`), existing actor code is designed to run on such a runtime with **no porting required** (see [Compiler Internals: Future Massive-Concurrency Server Runtime](internals.md#future-massive-concurrency-server-runtime)).
 
 ---
 
@@ -565,7 +570,7 @@ Tail calls execute in constant stack space, including `funcall` and `apply` in t
 
 Additional `apply` and profiling rules:
 - **`apply` fast path**: Uses a fast path when the target is a fixed-arity closure called with `<= 6` arguments; all other cases (variadic builtins, `> 6` arguments, arity mismatch, improper list) fall back to the ordinary call path with exact diagnostics.
-- **`apply` argument-count cap**: `(apply f xs)` accepts **arbitrarily long lists** for the six variadic builtins `+`, `*`, `list`, `vec`, `append`, and `string-append`. All other callees are capped at **1,030 arguments** with named arity diagnostics.
+- **`apply` argument-count cap**: `(apply f xs)` accepts **arbitrarily long lists** for the six variadic builtins `+`, `*`, `list`, `vec`, `append`, and `cat`. All other callees are capped at **1,030 arguments** with named arity diagnostics.
 - **`--profile`**: When profiling is active, the ordinary call path is used so call frames are recorded accurately.
 
 ### Canonical `map-keys` Order
@@ -596,4 +601,4 @@ Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as `xa-std-sort-keys` (reached via runtime hook `xfn___xa_sort_keys`) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
-- **Order-independence of all other map operations**: `map-get`, `map-has`, `map-len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.
+- **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

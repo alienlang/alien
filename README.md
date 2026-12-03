@@ -362,7 +362,7 @@ For full 6-language steady-state, verification-surface, token, and binary-footpr
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, ADTs & `match`, gradual types, `!unique` & arenas, modules, hygienic macros, concurrency/actors, and exact parity semantics (floats, tail calls, `map-keys`) |
-| **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for all 218 builtins, 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, and [`lib/macros.aln`](lib/macros.aln) |
+| **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
 | **[CLI & Tooling](docs/cli-and-tooling.md)** | `alien` CLI modes, compiled-binary runtime flags, warm `AF_UNIX` daemon, `alien-link` `.xao` builds, `--render` & Git diffs, `alien-fmt` macro discovery, build targets & dependencies |
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
 | **[Compiler Internals & Known Issues](docs/internals.md)** | 22-module compiler layout, `-O1`/`-O2` pass inventory, adaptive GC & symtab, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
