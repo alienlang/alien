@@ -289,19 +289,35 @@
         (if (xan-bang-base-p base) base s))
       s)))
 
+;; Recognize reserved built-in type and keyword names forbidden as type parameter or alias names.
+(def xan-builtin-type-name-p (s)
+  (or (equal s "any") (equal s "val") (equal s "t") (equal s "nil") (equal s "_")
+      (equal s "i64") (equal s "int") (equal s "fixnum")
+      (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
+      (equal s "str") (equal s "string") (equal s "sym") (equal s "symbol")
+      (equal s "slice") (equal s "f64-vec") (equal s "i64-vec")
+      (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")
+      (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "map")
+      (equal s "pid") (equal s "pair") (equal s "list")
+      (equal s "fn") (equal s "function")
+      (equal s "values") (equal s "struct") (equal s "defstruct")
+      (equal s "data") (equal s "type") (equal s "module")
+      (equal s "import") (equal s "export") (equal s "__xan_nom")))
+
 ;; Check whether a symbol names a built-in Alien primitive or container type.
 (def xan-known-prim-type-p (sym)
   (if (not (symbolp sym))
     nil
     (let ((s (xan-unbang-type-str sym)))
       (or (equal s "i64") (equal s "int") (equal s "fixnum")
-          (equal s "f64") (equal s "float") (equal s "bool")
+          (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean")
           (equal s "str") (equal s "string") (equal s "sym")
           (equal s "symbol") (equal s "slice") (equal s "f64-vec")
           (equal s "i64-vec") (equal s "f32-vec") (equal s "i32-vec")
-          (equal s "u8-vec") (equal s "vec") (equal s "pvec")
+          (equal s "u8-vec") (equal s "vec") (equal s "vector") (equal s "pvec")
           (equal s "map") (equal s "pid") (equal s "any")
-          (equal s "val") (equal s "list") (equal s "pair")))))
+          (equal s "val") (equal s "list") (equal s "pair")
+          (equal s "fn") (equal s "function")))))
 
 ;; Return true if a token is the '->' return-type separator symbol.
 (def xan-arrow-sym-p (x)
@@ -395,7 +411,7 @@
     (if t) (let t) (par-let t) (let* t) (mv-let t) (bind t)
     (values t) (progn t) (with-arena t) (and t) (or t)
     (cond t) (case t) (match t) (lambda t) (->> t)
-    (def t) (defun t) (def- t) (struct t) (defstruct t) (data t)
+    (def t) (defun t) (def- t) (struct t) (defstruct t) (data t) (type t)
     (law t) (bidi-law t) (verify-theorem t)
     (module t) (import t) (export t)
     (requires t) (ensures t) (decreases t)
@@ -447,9 +463,11 @@
     (cons t) (car t) (cdr t) (cadr t) (cddr t) (caar t) (cdar t)
     (list t) (append t) (reverse t) (length t) (nth t) (assoc t) (member t)
     (null t) (not t) (pairp t) (numberp t) (symbolp t) (stringp t)
-    (vecp t) (mapp t) (i64-vecp t) (f64-vecp t)
+    (vecp t) (pvecp t) (mapp t) (i64-vecp t) (f64-vecp t)
     (f32-vecp t) (i32-vecp t) (u8-vecp t)
-    (vec t) (vec-ref t) (vec-set t) (vec-len t)
+    (vec t) (vec-ref t) (vec-set t) (vec-len t) (vec-get-or t)
+    (pvec-empty t) (pvec-len t) (pvec-ref t) (pvec-set t) (pvec-push t) (pvec-get-or t)
+    (list-head-or t) (try-parse-lisp t)
     (i64-vec-make t) (i64-vec-from-list t) (i64-vec-len t)
     (i64-vec-ref t) (i64-vec-set t) (i64-vec-sum t)
     (f32-vec-make t) (f32-vec-from-list t) (f32-vec-len t)
@@ -459,8 +477,8 @@
     (i32-vec-dot t) (i32-vec-sum t)
     (u8-vec-make t) (u8-vec-from-list t) (u8-vec-len t)
     (u8-vec-ref t) (u8-vec-set t) (u8-vec-find t) (u8-vec-sum t)
-    (make-map t) (map t) (map-get t) (map-put t) (map-has t) (map-del t) (map-len t)
-    (get t) (put t) (has t) (del t)
+    (make-map t) (map t) (map-get t) (map-get-or t) (map-put t) (map-has t) (map-del t) (map-len t)
+    (get t) (get-or t) (put t) (has t) (del t)
     (string-length t) (string-append t) (cat t) (substring t) (sub t)
     (char-code-at t) (byte t)
     (symbol-to-string t) (string-to-symbol t) (sym t)
@@ -532,7 +550,7 @@
         t
         (xan-mod-has-forms-p (cdr forms))))))
 
-;; Parse a plain or parameterized struct/data type header into (name . type-params).
+;; Parse a plain or parameterized struct/data/type header into (name . type-params).
 (def xan-parse-type-header (hdr)
   (cond
     ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
@@ -542,6 +560,32 @@
           (xan-all-symbols-p (cdr hdr)))
      hdr)
     (t nil)))
+
+;; Parse a plain or polymorphic def/defun/def- header into (name . type-params).
+(def xan-parse-def-header (hdr)
+  (xan-parse-type-header hdr))
+
+;; Tail-recursively validate generic/function type parameters against builtins, sigils, slashes, and duplicates.
+(def xan-validate-tparams-loop (tps seen ctx)
+  (if (null tps)
+    (cons t nil)
+    (let ((tp (car tps)))
+      (if (or (not (symbolp tp)) (null tp) (eq tp t))
+        (cons nil (cat "Invalid type parameter in " ctx ": " (str tp)))
+        (let* ((raw (str tp))
+               (low (string-downcase raw)))
+          (cond
+            ((or (fx= (len raw) 0) (fx= (at raw 0) 33) (xan-has-slash-p raw)
+                 (xan-builtin-type-name-p low))
+             (cons nil (cat "Invalid type parameter '" raw "' in " ctx)))
+            ((has seen low)
+             (cons nil (cat "Duplicate type parameter '" low "' in " ctx)))
+            (t
+             (xan-validate-tparams-loop (cdr tps) (put seen low t) ctx))))))))
+
+;; Validate a list of type parameter symbols for struct, data, type alias, or polymorphic function declarations.
+(def xan-validate-tparams (tps ctx)
+  (xan-validate-tparams-loop tps (map) ctx))
 
 ;; Register module-local struct field accessors and updaters while forbidding builtin shadowing.
 (def xan-mod-add-struct-names (nstr fields defmap)
@@ -632,15 +676,27 @@
              (xan-let-ok ((er (xan-mod-collect-exps (cdr f) mname exps expseen)))
                (xan-mod-scan-body (cdr body) mname (car er) (cdr er) defmap typmap adtset imps)))
             ((or (eq hd 'def) (eq hd 'defun) (eq hd 'def-))
-             (cond
-               ((or (fx< (xan-proper-list-len f) 4) (not (symbolp (cadr f)))
-                    (xan-has-slash-p (str (cadr f))) (not (xan-proper-list-p (nth 2 f))))
-                (xan-err-cat "Module error: invalid def in module " mname))
-               ((xan-reserved-op-p (cadr f))
-                (cons nil (cat "Module error: cannot redefine builtin/special op '" (str (cadr f)) "' in module " mname)))
-               (t
-                (xan-mod-scan-body (cdr body) mname exps expseen
-                  (put defmap (string-downcase (str (cadr f))) t) typmap adtset imps))))
+             (let ((hdr (if (pairp (cdr f)) (xan-parse-def-header (cadr f)) nil)))
+               (cond
+                 ((or (fx< (xan-proper-list-len f) 4) (null hdr)
+                      (xan-has-slash-p (str (car hdr))) (not (xan-proper-list-p (nth 2 f))))
+                  (xan-err-cat "Module error: invalid def in module " mname))
+                 ((xan-reserved-op-p (car hdr))
+                  (cons nil (cat "Module error: cannot redefine builtin/special op '" (str (car hdr)) "' in module " mname)))
+                 (t
+                  (xan-let-ok ((_tchk (xan-validate-tparams (cdr hdr) (cat "def " (str (car hdr)) " in module " mname))))
+                    (xan-mod-scan-body (cdr body) mname exps expseen
+                      (put defmap (string-downcase (str (car hdr))) t) typmap adtset imps))))))
+            ((eq hd 'type)
+             (let ((hdr (if (fx= (xan-proper-list-len f) 3) (xan-parse-type-header (cadr f)) nil)))
+               (if (or (null hdr) (xan-has-slash-p (str (car hdr))) (xan-sym-bang-p (car hdr)))
+                 (xan-err-cat "Module error: invalid type alias in module " mname)
+                 (let ((tn (string-downcase (str (car hdr)))))
+                   (if (or (xan-reserved-op-p (car hdr)) (xan-builtin-type-name-p tn))
+                     (cons nil (cat "Module error: type alias '" tn "' shadows reserved/builtin name in module " mname))
+                     (xan-let-ok ((_tchk (xan-validate-tparams (cdr hdr) (cat "type " tn " in module " mname))))
+                       (xan-mod-scan-body (cdr body) mname exps expseen
+                         defmap (put typmap tn t) adtset imps)))))))
             ((or (eq hd 'struct) (eq hd 'defstruct))
              (let ((hdr (if (pairp (cdr f)) (xan-parse-type-header (cadr f)) nil)))
                (if (or (null hdr) (xan-has-slash-p (str (car hdr))))
@@ -809,6 +865,8 @@
         ;; Unqualified symbol
         ((and (not (null cur-mod)) (or (has local-defs s) (has local-typs s)))
          (cons t (xan-mod-qual-sym cur-mod s)))
+        ((and (null cur-mod) (or (has local-defs s) (has local-typs s)))
+         (cons t sym))
         ((has (at impenv 1) s)
          (cons nil (cat "Module error: ambiguous unqualified import '" s "'")))
         ((has (at impenv 0) s)
@@ -819,7 +877,10 @@
 (def xan-mod-rw-type (ty cur-mod local-typs impenv mods tparams)
   (cond
     ((symbolp ty)
-     (if (or (has tparams ty) (xan-known-prim-type-p ty))
+     (if (or (has tparams ty)
+             (xan-known-prim-type-p ty)
+             (let ((s (string-downcase (str ty))))
+               (or (equal s "fn") (equal s "function") (equal s "values") (equal s "struct"))))
        (cons t ty)
        (xan-mod-rewrite-sym ty cur-mod (map) local-typs impenv mods tparams)))
     ((and (pairp ty) (xan-proper-list-p ty))
@@ -957,7 +1018,7 @@
 (def xan-mod-rw-expr (expr cur-mod ldefs ltyps impenv mods bnd)
   (cond
     ((symbolp expr)
-     (xan-mod-rewrite-sym expr cur-mod ldefs ltyps impenv mods bnd))
+     (xan-mod-rewrite-sym expr cur-mod ldefs (if (null cur-mod) (map) ltyps) impenv mods bnd))
     ((not (pairp expr))
      (cons t expr))
     ((not (xan-proper-list-p expr))
@@ -1005,7 +1066,7 @@
               (cons nil (cat "Module error: cannot shadow builtin/special op '" hs "'"))
               (xan-let-ok ((h1 (if (xan-reserved-op-p hd)
                                  (cons t hd)
-                                 (xan-mod-rewrite-sym hd cur-mod ldefs ltyps impenv mods bnd)))
+                                 (xan-mod-rewrite-sym hd cur-mod ldefs (if (null cur-mod) (map) ltyps) impenv mods bnd)))
                            (a1 (xan-mod-rw-expr-list (cdr expr) cur-mod ldefs ltyps impenv mods bnd nil)))
                 (cons t (cons h1 a1)))))))))))
 
@@ -1016,7 +1077,7 @@
     (xan-mod-bind-syms (cdr syms) (put bnd (car syms) t))))
 
 ;; Rewrite function parameter types and inline refinement predicates in module scope.
-(def xan-mod-rw-params (ps cur-mod ldefs ltyps impenv mods bnd acc)
+(def xan-mod-rw-params (ps cur-mod ldefs ltyps impenv mods tparams bnd acc)
   (cond
     ((null ps) (cons t (cons (reverse acc) bnd)))
     ((not (pairp ps)) (cons nil "Module error: malformed parameter list"))
@@ -1024,16 +1085,16 @@
      (let ((p (car ps)))
        (cond
          ((symbolp p)
-          (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods (put bnd p t) (cons p acc)))
+          (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods tparams (put bnd p t) (cons p acc)))
          ((and (pairp p) (fx= (xan-proper-list-len p) 2) (symbolp (car p)))
-          (xan-let-ok ((tr (xan-mod-rw-type (cadr p) cur-mod ltyps impenv mods (map))))
-            (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods (put bnd (car p) t)
+          (xan-let-ok ((tr (xan-mod-rw-type (cadr p) cur-mod ltyps impenv mods tparams)))
+            (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods tparams (put bnd (car p) t)
               (cons (list (car p) tr) acc))))
          ((and (pairp p) (fx= (xan-proper-list-len p) 3) (symbolp (car p)))
-          (xan-let-ok ((tr (xan-mod-rw-type (cadr p) cur-mod ltyps impenv mods (map))))
+          (xan-let-ok ((tr (xan-mod-rw-type (cadr p) cur-mod ltyps impenv mods tparams)))
             (let ((nbnd (put bnd (car p) t)))
               (xan-let-ok ((pr (xan-mod-rw-expr (nth 2 p) cur-mod ldefs ltyps impenv mods nbnd)))
-                (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods nbnd
+                (xan-mod-rw-params (cdr ps) cur-mod ldefs ltyps impenv mods tparams nbnd
                   (cons (list (car p) tr pr) acc))))))
          (t (cons nil "Module error: malformed parameter")))))))
 
@@ -1070,9 +1131,10 @@
     (let ((s (string-downcase (str sym))))
       (or (xan-known-prim-type-p sym)
         (equal s "fn")
+        (equal s "function")
         (equal s "values")
         (equal s "struct")
-        (and (not (null cur-mod)) (has ltyps s))
+        (has ltyps s)
         (and (has (at impenv 4) s)
              (let ((orig (get (at impenv 4) s)))
                (and (pairp orig) (has (at (get mods (car orig)) 2) (cdr orig)))))
@@ -1099,14 +1161,42 @@
             (tn (sub qstr (fx+ du 2) (len qstr))))
         (and (has mods mn) (has (at (get mods mn) 2) tn))))))
 
+;; Explicit-stack walk checking whether an expression contains an unquoted value reference to 'result',
+;; skipping declared type heads like (Result i64 str) so ADT/type names named Result are not confused with 'result'.
+(def xan-ret-mentions-result-loop (stk cur-mod ltyps impenv mods)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((symbolp e)
+         (if (equal (string-downcase (str e)) "result")
+           t
+           (xan-ret-mentions-result-loop rem cur-mod ltyps impenv mods)))
+        ((pairp e)
+         (let ((hd (car e)))
+           (cond
+             ((and (symbolp hd) (or (eq hd 'quote) (eq hd '__xa_vec_lit) (eq hd '__xan_float)))
+              (xan-ret-mentions-result-loop rem cur-mod ltyps impenv mods))
+             ((and (symbolp hd) (xan-mod-is-type-head-p hd cur-mod ltyps impenv mods))
+              (xan-ret-mentions-result-loop (cons (cdr e) rem) cur-mod ltyps impenv mods))
+             (t
+              (xan-ret-mentions-result-loop (cons hd (cons (cdr e) rem)) cur-mod ltyps impenv mods)))))
+        (t (xan-ret-mentions-result-loop rem cur-mod ltyps impenv mods))))))
+
+;; Detect whether a return-annotation subform mentions 'result' as a value, distinguishing refinements from type args.
+(def xan-ret-mentions-result-p (expr cur-mod ltyps impenv mods)
+  (xan-ret-mentions-result-loop (list expr) cur-mod ltyps impenv mods))
+
 ;; Rewrite a return type or inline refined return spec (with 'result bound) during module flattening.
-(def xan-mod-rw-ret-spec (spec cur-mod ldefs ltyps impenv mods bnd)
+(def xan-mod-rw-ret-spec (spec cur-mod ldefs ltyps impenv mods tparams bnd)
   (if (and (pairp spec) (fx= (xan-proper-list-len spec) 2) (pairp (cadr spec))
-           (not (xan-mod-is-type-head-p (car (cadr spec)) cur-mod ltyps impenv mods)))
-    (xan-let-ok ((tr (xan-mod-rw-type (car spec) cur-mod ltyps impenv mods (map)))
+           (or (xan-ret-mentions-result-p (cadr spec) cur-mod ltyps impenv mods)
+               (not (xan-mod-is-type-head-p (car (cadr spec)) cur-mod ltyps impenv mods))))
+    (xan-let-ok ((tr (xan-mod-rw-type (car spec) cur-mod ltyps impenv mods tparams))
                  (er (xan-mod-rw-expr (cadr spec) cur-mod ldefs ltyps impenv mods (put bnd 'result t))))
       (cons t (list tr er)))
-    (xan-mod-rw-type spec cur-mod ltyps impenv mods (map))))
+    (xan-mod-rw-type spec cur-mod ltyps impenv mods tparams)))
 
 ;; Rewrite leading requires/ensures/decreases contract clauses and body expressions in module scope.
 (def xan-mod-rw-clauses-and-body (rest cur-mod ldefs ltyps impenv mods bnd acc)
@@ -1131,28 +1221,45 @@
         ((or (eq hd 'import) (eq hd 'export))
          (cons t nil))
         ((or (eq hd 'def) (eq hd 'defun) (eq hd 'def-))
-         (if (or (fx< (xan-proper-list-len f) 4) (not (symbolp (cadr f)))
-                 (not (xan-proper-list-p (nth 2 f))))
-           (cons nil "Module error: malformed def/defun form")
-           (let* ((nm (cadr f))
-                  (nnm (if (null cur-mod) nm (xan-mod-qual-sym cur-mod (string-downcase (str nm)))))
-                  (ps (nth 2 f)))
-             (xan-let-ok ((pr (xan-mod-rw-params ps cur-mod ldefs ltyps impenv mods (map) nil)))
-               (let* ((ps1 (car pr))
-                      (bnd (cdr pr))
-                      (rest0 (cddr (cdr f)))
-                      (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0)))))
-                 (xan-let-ok ((rr (if has-ret
-                                    (xan-mod-rw-ret-spec (cadr rest0) cur-mod ldefs ltyps impenv mods bnd)
-                                    (cons t nil))))
-                   (let* ((rest1 (if has-ret (cddr rest0) rest0))
-                          (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
-                          (cap-tok (if has-cap (car rest1) nil))
-                          (rest2 (if has-cap (cdr rest1) rest1)))
-                     (xan-let-ok ((br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps impenv mods bnd nil)))
-                       (let* ((tail1 (if has-cap (cons cap-tok br) br))
-                              (tail2 (if has-ret (cons '-> (cons rr tail1)) tail1)))
-                         (cons t (list (cons hd (cons nnm (cons ps1 tail2))))))))))))))
+         (let ((hdr (if (pairp (cdr f)) (xan-parse-def-header (cadr f)) nil)))
+           (if (or (fx< (xan-proper-list-len f) 4) (null hdr)
+                   (not (xan-proper-list-p (nth 2 f))))
+             (cons nil "Module error: malformed def/defun form")
+             (let* ((nm (car hdr))
+                    (tps (cdr hdr))
+                    (nnm (if (null cur-mod) nm (xan-mod-qual-sym cur-mod (string-downcase (str nm)))))
+                    (nhdr (if (null tps) nnm (cons nnm tps)))
+                    (tp-set (xan-mod-bind-syms tps (map)))
+                    (ps (nth 2 f)))
+               (xan-let-ok ((_tchk (xan-validate-tparams tps (cat "def " (str nm))))
+                            (pr (xan-mod-rw-params ps cur-mod ldefs ltyps impenv mods tp-set (map) nil)))
+                 (let* ((ps1 (car pr))
+                        (bnd (cdr pr))
+                        (rest0 (cddr (cdr f)))
+                        (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0)))))
+                   (xan-let-ok ((rr (if has-ret
+                                      (xan-mod-rw-ret-spec (cadr rest0) cur-mod ldefs ltyps impenv mods tp-set bnd)
+                                      (cons t nil))))
+                     (let* ((rest1 (if has-ret (cddr rest0) rest0))
+                            (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
+                            (cap-tok (if has-cap (car rest1) nil))
+                            (rest2 (if has-cap (cdr rest1) rest1)))
+                       (xan-let-ok ((br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps impenv mods bnd nil)))
+                         (let* ((tail1 (if has-cap (cons cap-tok br) br))
+                                (tail2 (if has-ret (cons '-> (cons rr tail1)) tail1)))
+                           (cons t (list (cons hd (cons nhdr (cons ps1 tail2)))))))))))))))
+        ((eq hd 'type)
+         (let ((hdr (if (fx= (xan-proper-list-len f) 3) (xan-parse-type-header (cadr f)) nil)))
+           (if (null hdr)
+             (cons nil "Module error: malformed type alias")
+             (let* ((tn (car hdr))
+                    (ntn (if (null cur-mod) tn (xan-mod-qual-sym cur-mod (string-downcase (str tn)))))
+                    (tps (cdr hdr))
+                    (nhdr (if (null tps) ntn (cons ntn tps)))
+                    (tp-set (xan-mod-bind-syms tps (map))))
+               (xan-let-ok ((_tchk (xan-validate-tparams tps (cat "type " (str tn))))
+                            (tr (xan-mod-rw-type (nth 2 f) cur-mod ltyps impenv mods tp-set)))
+                 (cons t (list (list 'type nhdr tr))))))))
         ((or (eq hd 'struct) (eq hd 'defstruct))
          (let ((hdr (if (pairp (cdr f)) (xan-parse-type-header (cadr f)) nil)))
            (if (null hdr)
@@ -1245,6 +1352,32 @@
                    (fr (xan-mod-rw-form-list (at minfo 6) mn (at minfo 1) (at minfo 2) ier mods nil)))
         (xan-mod-flatten-mods (cdr morder) mods (xan-rev-append fr acc))))))
 
+;; Collect top-level struct, data, and type alias names so top-level return specs recognize local type heads.
+(def xan-mod-collect-top-typs (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (xan-proper-list-p f) (pairp (cdr f)) (symbolp (car f))
+               (or (eq (car f) 'struct) (eq (car f) 'defstruct) (eq (car f) 'data) (eq (car f) 'type)))
+        (let ((hdr (xan-parse-type-header (cadr f))))
+          (if (null hdr)
+            (xan-mod-collect-top-typs (cdr forms) acc)
+            (xan-mod-collect-top-typs (cdr forms) (put acc (string-downcase (str (car hdr))) t))))
+        (xan-mod-collect-top-typs (cdr forms) acc)))))
+
+;; Collect top-level def/defun/def- names so top-level value definitions are not hijacked by unqualified imports.
+(def xan-mod-collect-top-defs (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (xan-proper-list-p f) (pairp (cdr f)) (symbolp (car f))
+               (or (eq (car f) 'def) (eq (car f) 'defun) (eq (car f) 'def-)))
+        (let ((hdr (xan-parse-def-header (cadr f))))
+          (if (null hdr)
+            (xan-mod-collect-top-defs (cdr forms) acc)
+            (xan-mod-collect-top-defs (cdr forms) (put acc (string-downcase (str (car hdr))) t))))
+        (xan-mod-collect-top-defs (cdr forms) acc)))))
+
 ;; Validate exports, imports, and acyclic module dependencies and flatten all modules into top-level forms.
 (def xan-flatten-modules (forms)
   (if (not (xan-mod-has-forms-p forms))
@@ -1253,11 +1386,13 @@
       (let* ((mods (at cv 0))
              (morder (at cv 1))
              (top-imps (at cv 2))
-             (top-forms (at cv 3)))
+             (top-forms (at cv 3))
+             (top-defs (xan-mod-collect-top-defs top-forms (map)))
+             (top-typs (xan-mod-collect-top-typs top-forms (map))))
         (xan-let-ok ((cycr (xan-mod-check-cycles morder mods (map))))
           (xan-let-ok ((mr (xan-mod-flatten-mods morder mods nil))
                        (tier (xan-mod-build-impenv top-imps nil mods (map) (map) (map) (map) (map)))
-                       (tfr (xan-mod-rw-form-list top-forms nil (map) (map) tier mods nil)))
+                       (tfr (xan-mod-rw-form-list top-forms nil top-defs top-typs tier mods nil)))
             (cons t (xan-append-fast mr tfr))))))))
 
 ;; Built-in ->> (thread-last) macro expansion (hygienic, runs after module flattening)
@@ -1269,7 +1404,7 @@
       (equal hn "mv-let") (equal hn "bind") (equal hn "lambda") (equal hn "progn")
       (equal hn "and") (equal hn "or") (equal hn "def") (equal hn "defun")
       (equal hn "def-") (equal hn "defun-local") (equal hn "struct") (equal hn "defstruct")
-      (equal hn "data") (equal hn "module") (equal hn "import") (equal hn "export")
+      (equal hn "data") (equal hn "type") (equal hn "module") (equal hn "import") (equal hn "export")
       (equal hn "setq") (equal hn "defvar") (equal hn "while") (equal hn "with-arena")
       (equal hn "catch-return") (equal hn "return-val") (equal hn "values")
       (equal hn "future") (equal hn "map") (equal hn "->>")
@@ -1581,7 +1716,7 @@
         ((and (pairp f) (xan-proper-list-p f) (symbolp (car f)))
          (let ((hd (car f)))
            (cond
-             ((or (eq hd 'struct) (eq hd 'defstruct) (eq hd 'data) (eq hd 'export))
+             ((or (eq hd 'struct) (eq hd 'defstruct) (eq hd 'data) (eq hd 'type) (eq hd 'export))
               (xan-thread-expand-top-loop (cdr forms) n used (cons f acc)))
              ((and (or (eq hd 'def) (eq hd 'defun) (eq hd 'def-))
                    (pairp (cdr f)) (pairp (cddr f)) (xan-proper-list-p (nth 2 f)))
@@ -1632,88 +1767,127 @@
       t)))
 
 ;; Validate that every type argument in a parameterized type list is a well-formed type expression.
-(def xan-type-expr-list-p (xs tmap tparams)
+(def xan-type-expr-list-p (xs tmap tparams intarg allow-nom)
   (cond
     ((null xs) t)
     ((pairp xs)
-     (and (xan-type-expr-p (car xs) tmap tparams)
-          (xan-type-expr-list-p (cdr xs) tmap tparams)))
+     (and (xan-type-expr-p-in (car xs) tmap tparams intarg allow-nom)
+          (xan-type-expr-list-p (cdr xs) tmap tparams intarg allow-nom)))
     (t nil)))
 
-;; Check whether a syntactic type expression is well-formed against primitive types, type arities, and type params.
-(def xan-type-expr-p (expr tmap tparams)
+;; Check syntactic well-formedness and arity of a type expression, enforcing top-level-only '!' placement.
+(def xan-type-expr-p-in (expr tmap tparams intarg allow-nom)
   (cond
     ((symbolp expr)
      (cond
        ((or (null expr) (eq expr t)) nil)
-       ((not (xan-valid-bang-type-p expr)) nil)
+       ((xan-sym-bang-p expr)
+        (and (null intarg) (xan-valid-bang-type-p expr)))
        (t
         (or (and (not (null tparams)) (has tparams expr))
             (xan-known-prim-type-p expr)
             (and (not (null tmap)) (has tmap expr) (fx= (get tmap expr) 0))))))
     ((and (pairp expr) (xan-proper-list-p expr) (symbolp (car expr))
           (not (null (car expr))) (not (eq (car expr) t)))
-     (if (not (xan-valid-bang-type-p (car expr)))
-       nil
-       (let* ((hd (car expr))
-              (args (cdr expr))
-              (s (xan-unbang-type-str hd))
-              (n (xan-proper-list-len args)))
-         (cond
-           ((or (equal s "list") (equal s "vec"))
-            (and (fx= n 1) (xan-type-expr-p (car args) tmap tparams)))
-           ((or (equal s "map") (equal s "pair"))
-            (and (fx= n 2) (xan-type-expr-list-p args tmap tparams)))
-           ((equal s "values")
-            (xan-type-expr-list-p args tmap tparams))
-           ((equal s "struct")
-            (and (fx= n 1) (xan-type-expr-p (car args) tmap tparams)))
-           ((equal s "fn")
-            (and (fx= n 2) (xan-proper-list-p (car args))
-                 (xan-type-expr-list-p (car args) tmap tparams)
-                 (xan-type-expr-p (cadr args) tmap tparams)))
-           ((and (not (null tmap)) (has tmap hd))
-            (and (fx= n (get tmap hd)) (xan-type-expr-list-p args tmap tparams)))
-           (t nil)))))
+     (let* ((hd (car expr))
+            (args (cdr expr))
+            (s (string-downcase (str hd)))
+            (n (xan-proper-list-len args)))
+       (cond
+         ((and allow-nom (eq hd '__xan_nom))
+          (and (fx= n 1) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t))
+               (not (null tmap)) (has tmap (car args)) (fx= (get tmap (car args)) 0)))
+         ((xan-sym-bang-p hd)
+          (cond
+            ((not (null intarg)) nil)
+            ((equal s "!vec")
+             (and (fx= n 1) (xan-type-expr-p-in (car args) tmap tparams t allow-nom)))
+            ((equal s "!map")
+             (and (fx= n 2) (xan-type-expr-list-p args tmap tparams t allow-nom)))
+            (t nil)))
+         ((or (equal s "list") (equal s "vec") (equal s "pvec"))
+          (and (fx= n 1) (xan-type-expr-p-in (car args) tmap tparams t allow-nom)))
+         ((or (equal s "map") (equal s "pair"))
+          (and (fx= n 2) (xan-type-expr-list-p args tmap tparams t allow-nom)))
+         ((equal s "values")
+          (and (fx>= n 1) (xan-type-expr-list-p args tmap tparams t allow-nom)))
+         ((equal s "struct")
+          (and (fx= n 1) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t))
+               (not (xan-sym-bang-p (car args)))
+               (not (null tmap)) (has tmap (car args)) (fx= (get tmap (car args)) 0)))
+         ((equal s "fn")
+          (and (fx= n 2) (xan-proper-list-p (car args))
+               (xan-type-expr-list-p (car args) tmap tparams t allow-nom)
+               (xan-type-expr-p-in (cadr args) tmap tparams t allow-nom)))
+         ((and (not (null tmap)) (has tmap hd) (fx> (get tmap hd) 0))
+          (and (fx= n (get tmap hd)) (xan-type-expr-list-p args tmap tparams t allow-nom)))
+         (t nil))))
     (t nil)))
 
+;; Check whether a raw top-level syntactic type expression is well-formed (forbidding internal __xan_nom wrappers).
+(def xan-type-expr-p (expr tmap tparams)
+  (xan-type-expr-p-in expr tmap tparams nil nil))
+
+;; Check whether an alias-expanded type expression is well-formed, permitting internal __xan_nom nominal wrappers.
+(def xan-type-expr-expanded-p (expr tmap tparams)
+  (xan-type-expr-p-in expr tmap tparams nil t))
+
 ;; Canonicalize type expression into internal kind representation:
-;; 'int | 'float | 'bool | 'str | 'sym | 'i64vec | 'i32vec | 'u8vec | 'f32vec | 'f64vec
-;; | 'vec | 'map | 'list | (cons 'list elem-k) | (cons 'struct (cons sname args))
-;; | (cons 'data (cons dname args)) | 'any
-;; Canonicalize a list of type argument expressions into internal semantic kinds.
-(def xan-type-kind-list (xs smap dmap tp-bind acc)
+;; 'int | 'float | 'bool | 'str | 'sym | 'slice | 'pid | 'i64vec | 'i32vec | 'u8vec | 'f32vec | 'f64vec
+;; | 'vec | (cons 'vec ek) | 'pvec | (cons 'pvec ek) | 'map | (cons 'map (cons kk vk))
+;; | 'pair | (cons 'pair (cons ak bk)) | 'fn | (cons 'fn (cons aks rk))
+;; | 'list | (cons 'list elem-k) | (cons 'struct (cons sname args))
+;; | (cons 'data (cons dname args)) | (cons 'tparam sym) | 'any
+;; Canonicalize a list of type argument expressions into internal semantic kinds with intarg context.
+(def xan-type-kind-list-in (xs smap dmap tp-bind intarg acc)
   (if (null xs)
     (cons t (reverse acc))
-    (let ((k (xan-type-kind (car xs) smap dmap tp-bind)))
+    (let ((k (xan-type-kind-in (car xs) smap dmap tp-bind intarg)))
       (if (null k)
         (cons nil nil)
-        (xan-type-kind-list (cdr xs) smap dmap tp-bind (cons k acc))))))
+        (xan-type-kind-list-in (cdr xs) smap dmap tp-bind intarg (cons k acc))))))
 
-;; Canonicalize a validated syntactic type expression into the verifier's internal kind representation.
-(def xan-type-kind (expr smap dmap tp-bind)
+;; Canonicalize a validated type expression into internal kind representation while enforcing top-level-only '!'.
+(def xan-type-kind-in (expr smap dmap tp-bind intarg)
   (cond
     ((null expr) nil)
     ((symbolp expr)
      (cond
        ((and (not (null tp-bind)) (has tp-bind expr)) (get tp-bind expr))
-       ((not (xan-valid-bang-type-p expr)) nil)
+       ((xan-sym-bang-p expr)
+        (if (or intarg (not (xan-valid-bang-type-p expr)))
+          nil
+          (let ((s (xan-unbang-type-str expr)))
+            (cond
+              ((equal s "i64-vec") 'i64vec)
+              ((equal s "i32-vec") 'i32vec)
+              ((equal s "u8-vec") 'u8vec)
+              ((equal s "f32-vec") 'f32vec)
+              ((equal s "f64-vec") 'f64vec)
+              ((equal s "vec") 'vec)
+              ((equal s "map") 'map)
+              (t nil)))))
        (t
-        (let ((s (xan-unbang-type-str expr)))
+        (let ((s (string-downcase (str expr))))
           (cond
             ((or (equal s "i64") (equal s "int") (equal s "fixnum")) 'int)
             ((or (equal s "f64") (equal s "float")) 'float)
-            ((equal s "bool") 'bool)
+            ((or (equal s "bool") (equal s "boolean")) 'bool)
             ((or (equal s "str") (equal s "string")) 'str)
             ((or (equal s "sym") (equal s "symbol")) 'sym)
+            ((equal s "slice") 'slice)
+            ((equal s "pid") 'pid)
             ((equal s "i64-vec") 'i64vec)
             ((equal s "i32-vec") 'i32vec)
             ((equal s "u8-vec") 'u8vec)
             ((equal s "f32-vec") 'f32vec)
             ((equal s "f64-vec") 'f64vec)
-            ((or (equal s "vec") (equal s "pvec")) 'vec)
+            ((or (equal s "vec") (equal s "vector")) 'vec)
+            ((equal s "pvec") 'pvec)
             ((equal s "map") 'map)
             ((equal s "list") 'list)
+            ((equal s "pair") 'pair)
+            ((or (equal s "fn") (equal s "function")) 'fn)
             ((or (equal s "any") (equal s "val")) 'any)
             ((and (not (null smap)) (has smap expr) (fx= (xan-proper-list-len (at (get smap expr) 0)) 0))
              (cons 'struct (cons expr nil)))
@@ -1721,62 +1895,376 @@
              (cons 'data (cons expr nil)))
             (t nil))))))
     ((and (pairp expr) (xan-proper-list-p expr) (symbolp (car expr)))
-     (if (not (xan-valid-bang-type-p (car expr)))
-       nil
-       (let* ((hd (car expr))
-              (args (cdr expr))
-              (s (xan-unbang-type-str hd))
-              (n (xan-proper-list-len args)))
-         (cond
-           ((and (equal s "list") (fx= n 1))
-            (let ((ek (xan-type-kind (car args) smap dmap tp-bind)))
-              (if (null ek) nil (cons 'list ek))))
-           ((and (not (null smap)) (has smap hd)
-                 (fx= n (xan-proper-list-len (at (get smap hd) 0))))
-            (let ((kr (xan-type-kind-list args smap dmap tp-bind nil)))
-              (if (null (car kr)) nil (cons 'struct (cons hd (cdr kr))))))
-           ((and (not (null dmap)) (has dmap hd)
-                 (fx= n (xan-proper-list-len (at (get dmap hd) 0))))
-            (let ((kr (xan-type-kind-list args smap dmap tp-bind nil)))
-              (if (null (car kr)) nil (cons 'data (cons hd (cdr kr))))))
-           (t nil)))))
+     (let* ((hd (car expr))
+            (args (cdr expr))
+            (s (string-downcase (str hd)))
+            (n (xan-proper-list-len args)))
+       (cond
+         ((and (eq hd '__xan_nom) (fx= n 1) (symbolp (car args)))
+          (let ((nm (car args)))
+            (cond
+              ((and (not (null smap)) (has smap nm) (fx= (xan-proper-list-len (at (get smap nm) 0)) 0))
+               (cons 'struct (cons nm nil)))
+              ((and (not (null dmap)) (has dmap nm) (fx= (xan-proper-list-len (at (get dmap nm) 0)) 0))
+               (cons 'data (cons nm nil)))
+              (t nil))))
+         ((xan-sym-bang-p hd)
+          (cond
+            ((not (null intarg)) nil)
+            ((and (equal s "!vec") (fx= n 1))
+             (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
+               (if (null ek) nil (cons 'vec ek))))
+            ((and (equal s "!map") (fx= n 2))
+             (let ((kk (xan-type-kind-in (nth 0 args) smap dmap tp-bind t))
+                   (vk (xan-type-kind-in (nth 1 args) smap dmap tp-bind t)))
+               (if (or (null kk) (null vk)) nil (cons 'map (cons kk vk)))))
+            (t nil)))
+         ((and (equal s "list") (fx= n 1))
+          (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
+            (if (null ek) nil (cons 'list ek))))
+         ((and (equal s "vec") (fx= n 1))
+          (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
+            (if (null ek) nil (cons 'vec ek))))
+         ((and (equal s "pvec") (fx= n 1))
+          (let ((ek (xan-type-kind-in (car args) smap dmap tp-bind t)))
+            (if (null ek) nil (cons 'pvec ek))))
+         ((and (equal s "map") (fx= n 2))
+          (let ((kk (xan-type-kind-in (nth 0 args) smap dmap tp-bind t))
+                (vk (xan-type-kind-in (nth 1 args) smap dmap tp-bind t)))
+            (if (or (null kk) (null vk)) nil (cons 'map (cons kk vk)))))
+         ((and (equal s "pair") (fx= n 2))
+          (let ((ak (xan-type-kind-in (nth 0 args) smap dmap tp-bind t))
+                (bk (xan-type-kind-in (nth 1 args) smap dmap tp-bind t)))
+            (if (or (null ak) (null bk)) nil (cons 'pair (cons ak bk)))))
+         ((and (equal s "fn") (fx= n 2) (xan-proper-list-p (car args)))
+          (let ((akr (xan-type-kind-list-in (car args) smap dmap tp-bind t nil))
+                (rk (xan-type-kind-in (cadr args) smap dmap tp-bind t)))
+            (if (or (null (car akr)) (null rk)) nil (cons 'fn (cons (cdr akr) rk)))))
+         ((and (equal s "struct") (fx= n 1) (symbolp (car args))
+               (not (null smap)) (has smap (car args))
+               (fx= (xan-proper-list-len (at (get smap (car args)) 0)) 0))
+          (cons 'struct (cons (car args) nil)))
+         ((and (not (null smap)) (has smap hd) (fx> n 0)
+               (fx= n (xan-proper-list-len (at (get smap hd) 0))))
+          (let ((kr (xan-type-kind-list-in args smap dmap tp-bind t nil)))
+            (if (null (car kr)) nil (cons 'struct (cons hd (cdr kr))))))
+         ((and (not (null dmap)) (has dmap hd) (fx> n 0)
+               (fx= n (xan-proper-list-len (at (get dmap hd) 0))))
+          (let ((kr (xan-type-kind-list-in args smap dmap tp-bind t nil)))
+            (if (null (car kr)) nil (cons 'data (cons hd (cdr kr))))))
+         (t nil))))
     (t nil)))
+
+;; Canonicalize a validated top-level syntactic type expression into the verifier's internal kind representation.
+(def xan-type-kind (expr smap dmap tp-bind)
+  (xan-type-kind-in expr smap dmap tp-bind nil))
+
+;; Return true if a semantic kind represents any tagged vector type ('vec or (vec . elem)), excluding pvec.
+(def xan-vec-kind-p (k)
+  (or (eq k 'vec) (and (pairp k) (eq (car k) 'vec))))
 
 ;; Return true if a semantic kind represents any list type ('list, 'empty-list, or (list . elem)).
 (def xan-list-kind-p (k)
   (or (eq k 'list) (eq k 'empty-list) (and (pairp k) (eq (car k) 'list))))
 
-;; Check strict semantic kind compatibility (rejecting 'any, allowing 'empty-list for any list kind).
+;; Return true if any semantic kind in a list is 'any or nests 'any inside a compound type.
+(def xan-kind-has-any-list-p (ks)
+  (cond
+    ((null ks) nil)
+    ((xan-kind-has-any-p (car ks)) t)
+    (t (xan-kind-has-any-list-p (cdr ks)))))
+
+;; Return true if a semantic kind is 'any or nests 'any inside a container, pair, fn, struct, or data kind.
+(def xan-kind-has-any-p (k)
+  (cond
+    ((eq k 'any) t)
+    ((not (pairp k)) nil)
+    (t
+     (let ((tag (car k)))
+       (cond
+         ((or (eq tag 'list) (eq tag 'vec) (eq tag 'pvec))
+          (xan-kind-has-any-p (cdr k)))
+         ((or (eq tag 'map) (eq tag 'pair))
+          (or (xan-kind-has-any-p (cadr k)) (xan-kind-has-any-p (cddr k))))
+         ((eq tag 'fn)
+          (or (xan-kind-has-any-list-p (cadr k)) (xan-kind-has-any-p (cddr k))))
+         ((or (eq tag 'struct) (eq tag 'data))
+          (xan-kind-has-any-list-p (cddr k)))
+         (t nil))))))
+
+;; Check strict semantic kind compatibility (rejecting any/nested-any, allowing 'empty-list for any list kind).
 (def xan-kind-compat-p (actual expected)
   (cond
-    ((or (eq expected 'any) (eq actual 'any)) nil) ;; strict: require exact types in verified code
+    ((or (xan-kind-has-any-p expected) (xan-kind-has-any-p actual)) nil)
     ((equal actual expected) t)
     ;; Literal empty list '() / (list) is a valid empty list of any list kind!
     ((and (eq actual 'empty-list) (xan-list-kind-p expected)) t)
     (t nil)))
 
-;; First pass: collect type arities (tmap: sym -> arity) for all struct/data declarations
-(def xan-collect-type-arities (forms tmap)
+;; First pass: collect type arities (tmap: sym -> arity) and raw type aliases (amap: sym -> (vec tparams target)),
+;; rejecting case-insensitive duplicate type names across struct, data, and type declarations.
+(def xan-collect-type-arities (forms tmap amap anames seen-low)
   (if (null forms)
-    (cons t tmap)
+    (cons t (vec tmap amap (reverse anames)))
     (let ((f (car forms)))
-      (if (and (pairp f) (xan-proper-list-p f) (symbolp (car f))
-               (or (eq (car f) 'struct) (eq (car f) 'defstruct) (eq (car f) 'data)))
-        (if (fx< (xan-proper-list-len f) 2)
-          (cons nil (cat "Malformed " (str (car f)) " declaration"))
-          (let ((hdr (xan-parse-type-header (cadr f))))
-            (if (null hdr)
-              (xan-err-cat "Malformed header in " (str (car f)))
-              (let ((tn (car hdr))
-                    (ar (xan-proper-list-len (cdr hdr))))
-                (cond
-                  ((or (xan-reserved-op-p tn) (xan-known-prim-type-p tn))
-                   (cons nil (cat "Cannot redefine reserved type/op '" (str tn) "'")))
-                  ((has tmap tn)
-                   (cons nil (cat "Duplicate type declaration '" (str tn) "'")))
-                  (t
-                   (xan-collect-type-arities (cdr forms) (put tmap tn ar))))))))
-        (xan-collect-type-arities (cdr forms) tmap)))))
+      (if (and (pairp f) (xan-proper-list-p f) (symbolp (car f)))
+        (let ((hd (car f)))
+          (cond
+            ((or (eq hd 'struct) (eq hd 'defstruct) (eq hd 'data))
+             (if (fx< (xan-proper-list-len f) 2)
+               (cons nil (cat "Malformed " (str hd) " declaration"))
+               (let ((hdr (xan-parse-type-header (cadr f))))
+                 (if (null hdr)
+                   (xan-err-cat "Malformed header in " (str hd))
+                   (let* ((tn (car hdr))
+                          (tps (cdr hdr))
+                          (tlow (string-downcase (str tn)))
+                          (ar (xan-proper-list-len tps)))
+                     (cond
+                       ((or (xan-sym-bang-p tn) (xan-has-slash-p (str tn))
+                            (xan-reserved-op-p tn) (xan-builtin-type-name-p tlow))
+                        (cons nil (cat "Cannot redefine reserved type/op '" (str tn) "'")))
+                       ((or (has tmap tn) (has seen-low tlow))
+                        (cons nil (cat "Duplicate type declaration '" (str tn) "'")))
+                       (t
+                        (xan-let-ok ((_tc (xan-validate-tparams tps (cat (str hd) " " (str tn)))))
+                          (xan-collect-type-arities (cdr forms) (put tmap tn ar) amap anames (put seen-low tlow t))))))))))
+            ((eq hd 'type)
+             (if (not (fx= (xan-proper-list-len f) 3))
+               (cons nil "Malformed type alias declaration")
+               (let ((hdr (xan-parse-type-header (cadr f))))
+                 (if (null hdr)
+                   (cons nil "Malformed header in type alias")
+                   (let* ((tn (car hdr))
+                          (tps (cdr hdr))
+                          (tlow (string-downcase (str tn)))
+                          (ar (xan-proper-list-len tps)))
+                     (cond
+                       ((or (xan-sym-bang-p tn) (xan-has-slash-p (str tn))
+                            (xan-reserved-op-p tn) (xan-builtin-type-name-p tlow))
+                        (cons nil (cat "Cannot redefine reserved type/op '" (str tn) "'")))
+                       ((or (has tmap tn) (has seen-low tlow))
+                        (cons nil (cat "Duplicate type declaration '" (str tn) "'")))
+                       (t
+                        (xan-let-ok ((_tc (xan-validate-tparams tps (cat "type " (str tn)))))
+                          (xan-collect-type-arities (cdr forms) (put tmap tn ar)
+                            (put amap tn (vec tps (nth 2 f))) (cons tn anames) (put seen-low tlow t))))))))))
+            (t
+             (xan-collect-type-arities (cdr forms) tmap amap anames seen-low))))
+        (xan-collect-type-arities (cdr forms) tmap amap anames seen-low)))))
+
+;; Tail-recursively count AST nodes in a type expression up to a cap to prevent exponential alias blowup.
+(def xan-type-node-count-loop (stk cnt cap)
+  (cond
+    ((fx> cnt cap) cnt)
+    ((null stk) cnt)
+    (t
+     (let ((e (car stk))
+           (rem (cdr stk)))
+       (if (pairp e)
+         (xan-type-node-count-loop (cons (car e) (cons (cdr e) rem)) (fx+ cnt 1) cap)
+         (xan-type-node-count-loop rem (fx+ cnt 1) cap))))))
+
+;; Return true if a type expression stays within the 2048-node expansion size bound.
+(def xan-type-size-ok-p (ty)
+  (fx<= (xan-type-node-count-loop (list ty) 0 2048) 2048))
+
+;; Substitute formal type parameters across a list of type expressions.
+(def xan-subst-type-list (xs subst acc)
+  (if (null xs)
+    (reverse acc)
+    (xan-subst-type-list (cdr xs) subst (cons (xan-subst-type (car xs) subst) acc))))
+
+;; Capture-avoiding substitution of type parameter bindings into a normalized alias target expression.
+(def xan-subst-type (ty subst)
+  (cond
+    ((symbolp ty)
+     (if (has subst ty) (get subst ty) ty))
+    ((and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)))
+     (let* ((hd (car ty))
+            (hs (string-downcase (str hd))))
+       (cond
+         ((or (eq hd '__xan_nom) (equal hs "struct"))
+          ty)
+         ((and (equal hs "fn") (fx= (xan-proper-list-len ty) 3) (xan-proper-list-p (cadr ty)))
+          (list 'fn (xan-subst-type-list (cadr ty) subst nil) (xan-subst-type (nth 2 ty) subst)))
+         (t
+          (cons hd (xan-subst-type-list (cdr ty) subst nil))))))
+    (t ty)))
+
+;; Normalize a list of type argument expressions against the alias DAG during cycle detection.
+(def xan-norm-type-expr-list (xs tmap amap tp-set visiting norm-map acc)
+  (if (null xs)
+    (cons t (cons (reverse acc) norm-map))
+    (xan-let-ok ((r (xan-norm-type-expr (car xs) tmap amap tp-set visiting norm-map)))
+      (xan-norm-type-expr-list (cdr xs) tmap amap tp-set visiting (cdr r) (cons (car r) acc)))))
+
+;; Expand all type alias references within a type expression while detecting alias cycles via DFS,
+;; wrapping 0-arity nominal struct/data references in (__xan_nom S) so outer type parameters never capture them.
+(def xan-norm-type-expr (ty tmap amap tp-set visiting norm-map)
+  (cond
+    ((symbolp ty)
+     (cond
+       ((and (not (null tp-set)) (has tp-set ty))
+        (cons t (cons ty norm-map)))
+       ((has amap ty)
+        (xan-let-ok ((nm1 (xan-norm-one-alias ty tmap amap visiting norm-map)))
+          (let* ((narec (get nm1 ty))
+                 (atps (at narec 0))
+                 (anorm (at narec 1)))
+            (if (not (null atps))
+              (cons nil (cat "Type alias '" (str ty) "' expects " (str (xan-proper-list-len atps)) " type argument(s)"))
+              (cons t (cons anorm nm1))))))
+       ((and (not (null tmap)) (has tmap ty) (fx= (get tmap ty) 0))
+        (cons t (cons (list '__xan_nom ty) norm-map)))
+       (t (cons t (cons ty norm-map)))))
+    ((and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)))
+     (let* ((hd (car ty))
+            (hs (string-downcase (str hd)))
+            (args (cdr ty)))
+       (cond
+         ((and (equal hs "fn") (fx= (xan-proper-list-len ty) 3) (xan-proper-list-p (car args)))
+          (xan-let-ok ((pr (xan-norm-type-expr-list (car args) tmap amap tp-set visiting norm-map nil))
+                       (rr (xan-norm-type-expr (cadr args) tmap amap tp-set visiting (cdr pr))))
+            (cons t (cons (list 'fn (car pr) (car rr)) (cdr rr)))))
+         ((and (equal hs "struct") (fx= (xan-proper-list-len ty) 2) (symbolp (car args)))
+          (xan-let-ok ((sr (xan-norm-type-expr (car args) tmap amap nil visiting norm-map)))
+            (let* ((sraw (car sr))
+                   (sarg (if (and (pairp sraw) (fx= (xan-proper-list-len sraw) 2) (eq (car sraw) '__xan_nom))
+                           (cadr sraw)
+                           sraw)))
+              (cons t (cons (list 'struct sarg) (cdr sr))))))
+         ((has amap hd)
+          (xan-let-ok ((nm1 (xan-norm-one-alias hd tmap amap visiting norm-map))
+                       (ar (xan-norm-type-expr-list args tmap amap tp-set visiting nm1 nil)))
+            (let* ((exp-args (car ar))
+                   (nm2 (cdr ar))
+                   (narec (get nm2 hd))
+                   (atps (at narec 0))
+                   (anorm (at narec 1)))
+              (if (not (fx= (xan-proper-list-len exp-args) (xan-proper-list-len atps)))
+                (cons nil (cat "Type alias '" (str hd) "' arity mismatch"))
+                (let ((inst (xan-subst-type anorm (xan-bind-tparams atps exp-args (map)))))
+                  (if (not (xan-type-size-ok-p inst))
+                    (cons nil (cat "Type alias expansion size limit exceeded for '" (str hd) "'"))
+                    (cons t (cons inst nm2))))))))
+         (t
+          (xan-let-ok ((ar (xan-norm-type-expr-list args tmap amap tp-set visiting norm-map nil)))
+            (cons t (cons (cons hd (car ar)) (cdr ar))))))))
+    (t (cons t (cons ty norm-map)))))
+
+;; Normalize one type alias via memoized DFS, rejecting direct, mutual, parameterized, and nested cycles.
+(def xan-norm-one-alias (an tmap amap visiting norm-map)
+  (cond
+    ((has visiting an)
+     (cons nil (cat "Cyclic type alias involving '" (str an) "'")))
+    ((has norm-map an)
+     (cons t norm-map))
+    (t
+     (let* ((arec (get amap an))
+            (tps (at arec 0))
+            (target (at arec 1))
+            (tp-set (xan-mod-bind-syms tps (map))))
+       (xan-let-ok ((er (xan-norm-type-expr target tmap amap tp-set (put visiting an t) norm-map)))
+         (let ((ntgt (car er))
+               (nm1 (cdr er)))
+           (cond
+             ((not (xan-type-size-ok-p ntgt))
+              (cons nil (cat "Type alias expansion size limit exceeded for '" (str an) "'")))
+             ((not (xan-type-expr-expanded-p ntgt tmap tp-set))
+              (cons nil (cat "Invalid expanded target type in type alias '" (str an) "': " (str ntgt))))
+             (t
+              (cons t (put nm1 an (vec tps ntgt)))))))))))
+
+;; Verify syntactic well-formedness and arity of every declared type alias target before DAG normalization.
+(def xan-check-alias-targets (anames tmap amap)
+  (if (null anames)
+    (cons t nil)
+    (let* ((an (car anames))
+           (arec (get amap an))
+           (tps (at arec 0))
+           (target (at arec 1))
+           (tp-set (xan-mod-bind-syms tps (map))))
+      (if (not (xan-type-expr-p target tmap tp-set))
+        (cons nil (cat "Invalid target type in type alias '" (str an) "': " (str target)))
+        (xan-check-alias-targets (cdr anames) tmap amap)))))
+
+;; Normalize all declared type aliases into an alias-free DAG map, rejecting any cycle.
+(def xan-norm-all-aliases (anames tmap amap norm-map)
+  (if (null anames)
+    (cons t norm-map)
+    (xan-let-ok ((nm1 (xan-norm-one-alias (car anames) tmap amap (map) norm-map)))
+      (xan-norm-all-aliases (cdr anames) tmap amap nm1))))
+
+;; Validate all type alias targets, reject all cycles, and return the normalized alias-expansion map.
+(def xan-validate-and-norm-aliases (anames tmap amap)
+  (if (null anames)
+    (cons t (map))
+    (xan-let-ok ((_chk (xan-check-alias-targets anames tmap amap)))
+      (xan-norm-all-aliases anames tmap amap (map)))))
+
+;; Expand normalized type aliases across a list of type expressions.
+(def xan-expand-type-list (xs norm-amap tp-set acc)
+  (if (null xs)
+    (cons t (reverse acc))
+    (xan-let-ok ((r (xan-expand-type (car xs) norm-amap tp-set)))
+      (xan-expand-type-list (cdr xs) norm-amap tp-set (cons r acc)))))
+
+;; Expand all normalized type aliases in a type expression with capture-avoiding substitution and size cap.
+(def xan-expand-type (ty norm-amap tp-set)
+  (cond
+    ((symbolp ty)
+     (cond
+       ((and (not (null tp-set)) (has tp-set ty)) (cons t ty))
+       ((has norm-amap ty)
+        (let* ((narec (get norm-amap ty))
+               (atps (at narec 0))
+               (anorm (at narec 1)))
+          (if (not (null atps))
+            (cons nil (cat "Type alias '" (str ty) "' expects " (str (xan-proper-list-len atps)) " type argument(s)"))
+            (cons t anorm))))
+       (t (cons t ty))))
+    ((and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)))
+     (let* ((hd (car ty))
+            (hs (string-downcase (str hd)))
+            (args (cdr ty)))
+       (cond
+         ((eq hd '__xan_nom)
+          (cons t ty))
+         ((and (equal hs "fn") (fx= (xan-proper-list-len ty) 3) (xan-proper-list-p (car args)))
+          (xan-let-ok ((pr (xan-expand-type-list (car args) norm-amap tp-set nil))
+                       (rr (xan-expand-type (cadr args) norm-amap tp-set)))
+            (cons t (list 'fn pr rr))))
+         ((and (equal hs "struct") (fx= (xan-proper-list-len ty) 2) (symbolp (car args)))
+          (xan-let-ok ((sr (xan-expand-type (car args) norm-amap nil)))
+            (let ((sarg (if (and (pairp sr) (fx= (xan-proper-list-len sr) 2) (eq (car sr) '__xan_nom))
+                          (cadr sr)
+                          sr)))
+              (cons t (list 'struct sarg)))))
+         ((has norm-amap hd)
+          (xan-let-ok ((exp-args (xan-expand-type-list args norm-amap tp-set nil)))
+            (let* ((narec (get norm-amap hd))
+                   (atps (at narec 0))
+                   (anorm (at narec 1)))
+              (if (not (fx= (xan-proper-list-len exp-args) (xan-proper-list-len atps)))
+                (cons nil (cat "Type alias '" (str hd) "' arity mismatch"))
+                (let ((inst (xan-subst-type anorm (xan-bind-tparams atps exp-args (map)))))
+                  (if (not (xan-type-size-ok-p inst))
+                    (cons nil (cat "Type alias expansion size limit exceeded for '" (str hd) "'"))
+                    (cons t inst)))))))
+         (t
+          (xan-let-ok ((exp-args (xan-expand-type-list args norm-amap tp-set nil)))
+            (cons t (cons hd exp-args)))))))
+    (t (cons t ty))))
+
+;; Validate a raw type expression, expand any type aliases, and re-validate the expanded result (catching hidden nested '!').
+(def xan-resolve-type-expr (ty tmap norm-amap tp-set ctx)
+  (if (not (xan-type-expr-p ty tmap tp-set))
+    (cons nil (cat "Invalid type in " ctx ": " (str ty)))
+    (xan-let-ok ((exp (xan-expand-type ty norm-amap tp-set)))
+      (if (not (xan-type-expr-expanded-p exp tmap tp-set))
+        (cons nil (cat "Invalid expanded type in " ctx ": " (str exp)))
+        (cons t exp)))))
 
 ;; Verify that a list of binder/parameter/type-param symbols contains only valid, non-duplicate identifiers.
 (def xan-check-unique-syms (syms seen ctx)
@@ -1791,8 +2279,8 @@
         (t
          (xan-check-unique-syms (cdr syms) (put seen s t) ctx))))))
 
-;; Parse and validate (name type) field specifications for a struct or ADT variant.
-(def xan-parse-field-specs (fs tmap tp-set ctx seen acc)
+;; Parse and validate (name type) field specifications for a struct or ADT variant, expanding type aliases.
+(def xan-parse-field-specs (fs tmap norm-amap tp-set ctx seen acc)
   (if (null fs)
     (cons t (reverse acc))
     (let ((f (car fs)))
@@ -1801,17 +2289,14 @@
         (xan-err-cat "Malformed field spec in " ctx)
         (let ((fnm (car f))
               (fty (cadr f)))
-          (cond
-            ((has seen fnm)
-             (cons nil (cat "Duplicate field '" (str fnm) "' in " ctx)))
-            ((not (xan-type-expr-p fty tmap tp-set))
-             (cons nil (cat "Unknown/invalid field type in " ctx ": " (str fty))))
-            (t
-             (xan-parse-field-specs (cdr fs) tmap tp-set ctx (put seen fnm t)
-               (cons (cons fnm fty) acc)))))))))
+          (if (has seen fnm)
+            (cons nil (cat "Duplicate field '" (str fnm) "' in " ctx))
+            (xan-let-ok ((ef (xan-resolve-type-expr fty tmap norm-amap tp-set ctx)))
+              (xan-parse-field-specs (cdr fs) tmap norm-amap tp-set ctx (put seen fnm t)
+                (cons (cons fnm ef) acc)))))))))
 
-;; Parse ADT variant declarations, checking uniqueness, builtin shadowing, and field types.
-(def xan-parse-data-variants (dname vs tmap tp-set vmap acc)
+;; Parse ADT variant declarations, checking uniqueness, builtin shadowing, and alias-expanded field types.
+(def xan-parse-data-variants (dname vs tmap norm-amap tp-set vmap acc)
   (if (null vs)
     (cons t (cons (reverse acc) vmap))
     (let ((v (car vs)))
@@ -1824,7 +2309,7 @@
             (cons nil (cat "Duplicate data variant '" (str v) "'")))
            (t
             (let ((vrec (vec dname v nil)))
-              (xan-parse-data-variants dname (cdr vs) tmap tp-set
+              (xan-parse-data-variants dname (cdr vs) tmap norm-amap tp-set
                 (put vmap v vrec) (cons (cons v nil) acc))))))
         ((and (pairp v) (xan-proper-list-p v) (symbolp (car v))
               (not (null (car v))) (not (eq (car v) t)))
@@ -1835,33 +2320,41 @@
              ((has vmap vn)
               (cons nil (cat "Duplicate data variant '" (str vn) "'")))
              (t
-              (xan-let-ok ((fr (xan-parse-field-specs (cdr v) tmap tp-set (cat "variant " (str vn)) (map) nil)))
+              (xan-let-ok ((fr (xan-parse-field-specs (cdr v) tmap norm-amap tp-set (cat "variant " (str vn)) (map) nil)))
                 (let ((vrec (vec dname vn fr)))
-                  (xan-parse-data-variants dname (cdr vs) tmap tp-set
+                  (xan-parse-data-variants dname (cdr vs) tmap norm-amap tp-set
                     (put vmap vn vrec) (cons (cons vn fr) acc))))))))
         (t (xan-err-cat "Malformed variant in data " (str dname)))))))
 
-;; Detect cyclic struct definitions (struct A -> struct B -> struct A)
-(def xan-type-struct-refs (ty smap acc)
+;; Detect cyclic struct definitions (struct A -> struct B -> struct A), respecting bound type parameters and __xan_nom refs.
+(def xan-type-struct-refs (ty smap tp-set acc)
   (cond
     ((symbolp ty)
-     (if (has smap ty) (cons ty acc) acc))
+     (if (and (or (null tp-set) (not (has tp-set ty))) (has smap ty)) (cons ty acc) acc))
     ((and (pairp ty) (xan-proper-list-p ty))
-     (let ((acc1 (if (and (symbolp (car ty)) (has smap (car ty))) (cons (car ty) acc) acc)))
-       (xan-type-struct-refs-list (cdr ty) smap acc1)))
+     (let ((hd (car ty)))
+       (cond
+         ((and (symbolp hd) (or (eq hd '__xan_nom) (equal (string-downcase (str hd)) "struct")))
+          (xan-type-struct-refs-list (cdr ty) smap nil acc))
+         ((and (symbolp hd) (equal (string-downcase (str hd)) "fn")
+               (fx= (xan-proper-list-len ty) 3) (xan-proper-list-p (cadr ty)))
+          (xan-type-struct-refs (nth 2 ty) smap tp-set (xan-type-struct-refs-list (cadr ty) smap tp-set acc)))
+         (t
+          (let ((acc1 (if (and (symbolp hd) (has smap hd)) (cons hd acc) acc)))
+            (xan-type-struct-refs-list (cdr ty) smap tp-set acc1))))))
     (t acc)))
 
 ;; Collect struct names referenced across a list of type expressions for cycle detection.
-(def xan-type-struct-refs-list (xs smap acc)
+(def xan-type-struct-refs-list (xs smap tp-set acc)
   (if (null xs)
     acc
-    (xan-type-struct-refs-list (cdr xs) smap (xan-type-struct-refs (car xs) smap acc))))
+    (xan-type-struct-refs-list (cdr xs) smap tp-set (xan-type-struct-refs (car xs) smap tp-set acc))))
 
 ;; Collect all struct names referenced in a struct's field types.
-(def xan-struct-fields-refs (fields smap acc)
+(def xan-struct-fields-refs (fields smap tp-set acc)
   (if (null fields)
     acc
-    (xan-struct-fields-refs (cdr fields) smap (xan-type-struct-refs (cdr (car fields)) smap acc))))
+    (xan-struct-fields-refs (cdr fields) smap tp-set (xan-type-struct-refs (cdr (car fields)) smap tp-set acc))))
 
 ;; DFS cycle detector rejecting mutually recursive or self-referential struct definitions.
 (def xan-check-struct-cycle-dfs (sn smap visiting visited)
@@ -1870,7 +2363,8 @@
     ((has visited sn) (cons t visited))
     (t
      (let* ((srec (get smap sn))
-            (refs (xan-struct-fields-refs (at srec 1) smap nil)))
+            (tp-set (xan-mod-bind-syms (at srec 0) (map)))
+            (refs (xan-struct-fields-refs (at srec 1) smap tp-set nil)))
        (xan-check-struct-cycle-refs refs smap (put visiting sn t) visited sn)))))
 
 ;; Traverse outgoing struct-type reference edges during struct cycle DFS.
@@ -1887,9 +2381,9 @@
     (xan-let-ok ((r (xan-check-struct-cycle-dfs (car snames) smap (map) visited)))
       (xan-check-all-struct-cycles (cdr snames) smap r))))
 
-;; Parse parameters (with optional inline type and inline refinement predicate)
+;; Parse parameters (with optional inline type and inline refinement predicate), expanding type aliases.
 ;; Returns (cons t (vec pnames ptypes has-typed inline-reqs))
-(def xan-parse-params (ps tmap ctx seen names types has-t reqs)
+(def xan-parse-params (ps tmap norm-amap tp-set ctx seen names types has-t reqs)
   (cond
     ((null ps)
      (cons t (vec (reverse names) (reverse types) has-t (reverse reqs))))
@@ -1901,20 +2395,18 @@
           (cond
             ((or (null p) (eq p t)) (xan-err-cat "Invalid parameter name in " ctx))
             ((has seen p) (cons nil (cat "Duplicate parameter '" (str p) "' in " ctx)))
-            (t (xan-parse-params (cdr ps) tmap ctx (put seen p t)
+            (t (xan-parse-params (cdr ps) tmap norm-amap tp-set ctx (put seen p t)
                  (cons p names) (cons nil types) has-t reqs))))
          ((and (pairp p) (or (fx= (xan-proper-list-len p) 2) (fx= (xan-proper-list-len p) 3))
                (symbolp (car p)) (not (null (car p))) (not (eq (car p) t)))
           (let ((pn (car p))
                 (pt (cadr p)))
-            (cond
-              ((has seen pn) (cons nil (cat "Duplicate parameter '" (str pn) "' in " ctx)))
-              ((not (xan-type-expr-p pt tmap nil))
-               (cons nil (cat "Invalid parameter type in " ctx ": " (str pt))))
-              (t
-               (let ((nreqs (if (fx= (xan-proper-list-len p) 3) (cons (nth 2 p) reqs) reqs)))
-                 (xan-parse-params (cdr ps) tmap ctx (put seen pn t)
-                   (cons pn names) (cons pt types) t nreqs))))))
+            (if (has seen pn)
+              (cons nil (cat "Duplicate parameter '" (str pn) "' in " ctx))
+              (xan-let-ok ((ept (xan-resolve-type-expr pt tmap norm-amap tp-set ctx)))
+                (let ((nreqs (if (fx= (xan-proper-list-len p) 3) (cons (nth 2 p) reqs) reqs)))
+                  (xan-parse-params (cdr ps) tmap norm-amap tp-set ctx (put seen pn t)
+                    (cons pn names) (cons ept types) t nreqs))))))
          (t (xan-err-cat "Malformed parameter spec in " ctx)))))))
 
 ;; Parse contract clauses (requires / ensures / decreases) before function body
@@ -1934,50 +2426,55 @@
            (vec (reverse reqs) (reverse ens) (reverse decs) rest)))
         (vec (reverse reqs) (reverse ens) (reverse decs) rest)))))
 
-;; Parse a def/defun/def- form ->
-;; (cons t (vec nm pnames ptypes ret-ty cap-mode cap-spec reqs ens decs body))
-(def xan-parse-defun (f tmap)
+;; Parse a plain or polymorphic def/defun/def- form ->
+;; (cons t (vec nm pnames ptypes ret-ty cap-mode cap-spec reqs ens decs body fn-tparams))
+(def xan-parse-defun (f tmap norm-amap)
   (if (fx< (xan-proper-list-len f) 4)
     (cons nil "Malformed def/defun form")
-    (let ((nm (cadr f))
+    (let ((hdr (xan-parse-def-header (cadr f)))
           (ps (nth 2 f)))
       (cond
-        ((or (not (symbolp nm)) (null nm) (eq nm t))
-         (cons nil "Invalid function name"))
-        ((xan-reserved-op-p nm)
-         (cons nil (cat "Cannot redefine builtin/special op '" (str nm) "'")))
+        ((null hdr)
+         (cons nil "Invalid function header"))
+        ((xan-reserved-op-p (car hdr))
+         (cons nil (cat "Cannot redefine builtin/special op '" (str (car hdr)) "'")))
         ((not (xan-proper-list-p ps))
-         (xan-err-cat "Malformed parameter list in " (str nm)))
+         (xan-err-cat "Malformed parameter list in " (str (car hdr))))
         (t
-         (xan-let-ok ((pv (xan-parse-params ps tmap (str nm) (map) nil nil nil nil)))
-           (let* ((pnames (at pv 0))
-                  (ptypes (at pv 1))
-                  (ireqs (at pv 3))
-                  (rest0 (cddr (cdr f)))
-                  (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0))))
-                  (ret-spec (if has-ret (cadr rest0) nil))
-                  (ret-is-ref (and has-ret (not (xan-type-expr-p ret-spec tmap nil))
-                                   (pairp ret-spec) (fx= (xan-proper-list-len ret-spec) 2)
-                                   (pairp (cadr ret-spec))))
-                  (ret-ty (if has-ret (if ret-is-ref (car ret-spec) ret-spec) nil))
-                  (iens (if ret-is-ref (list (cadr ret-spec)) nil)))
-             (if (and has-ret (not (xan-type-expr-p ret-ty tmap nil)))
-               (cons nil (cat "Invalid return type in " (str nm) ": " (str ret-ty)))
-               (let* ((rest1 (if has-ret (cddr rest0) rest0))
-                      (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
-                      (cinfo (if has-cap (xan-parse-fn-cap-spec (car rest1)) (vec 'pure nil ""))))
-                 (if (not (null (at cinfo 1)))
-                   (cons nil (at cinfo 1))
-                   (let* ((rest2 (if has-cap (cdr rest1) rest1))
-                          (clv (xan-parse-clauses rest2 (reverse ireqs) (reverse iens) nil))
-                          (reqs (at clv 0))
-                          (ens (at clv 1))
-                          (decs (at clv 2))
-                          (body (at clv 3)))
-                     (if (null body)
-                       (cons nil (cat "Empty function body in " (str nm)))
-                       (cons t (vec nm pnames ptypes ret-ty (at cinfo 0) (at cinfo 2)
-                                    reqs ens decs body))))))))))))))
+         (let* ((nm (car hdr))
+                (tps (cdr hdr))
+                (tp-set (xan-mod-bind-syms tps (map))))
+           (xan-let-ok ((_tchk (xan-validate-tparams tps (cat "function " (str nm))))
+                        (pv (xan-parse-params ps tmap norm-amap tp-set (str nm) (map) nil nil nil nil)))
+             (let* ((pnames (at pv 0))
+                    (ptypes (at pv 1))
+                    (ireqs (at pv 3))
+                    (rest0 (cddr (cdr f)))
+                    (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0))))
+                    (ret-spec (if has-ret (cadr rest0) nil))
+                    (ret-is-ref (and has-ret (not (xan-type-expr-p ret-spec tmap tp-set))
+                                     (pairp ret-spec) (fx= (xan-proper-list-len ret-spec) 2)
+                                     (pairp (cadr ret-spec))))
+                    (raw-ret-ty (if has-ret (if ret-is-ref (car ret-spec) ret-spec) nil))
+                    (iens (if ret-is-ref (list (cadr ret-spec)) nil)))
+               (xan-let-ok ((ret-ty (if has-ret
+                                      (xan-resolve-type-expr raw-ret-ty tmap norm-amap tp-set (cat "return type of " (str nm)))
+                                      (cons t nil))))
+                 (let* ((rest1 (if has-ret (cddr rest0) rest0))
+                        (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
+                        (cinfo (if has-cap (xan-parse-fn-cap-spec (car rest1)) (vec 'pure nil ""))))
+                   (if (not (null (at cinfo 1)))
+                     (cons nil (at cinfo 1))
+                     (let* ((rest2 (if has-cap (cdr rest1) rest1))
+                            (clv (xan-parse-clauses rest2 (reverse ireqs) (reverse iens) nil))
+                            (reqs (at clv 0))
+                            (ens (at clv 1))
+                            (decs (at clv 2))
+                            (body (at clv 3)))
+                       (if (null body)
+                         (cons nil (cat "Empty function body in " (str nm)))
+                         (cons t (vec nm pnames ptypes ret-ty (at cinfo 0) (at cinfo 2)
+                                      reqs ens decs body tps)))))))))))))))
 
 ;; Collect all declarations: structs, datas, defuns, laws
 ;; Returns (cons t (vec smap snames dmap vmap defuns dmap-fns laws effects allowed))
@@ -2047,8 +2544,8 @@
         (t
          (xan-claim-op-syms (cdr ops) (put used op t) (put allowed op t) ctx))))))
 
-;; Collect and validate all top-level struct, data, defun, and law declarations and check struct acyclicity.
-(def xan-collect-decls (forms tmap smap snames dmap vmap defuns fnmap laws effects allowed used)
+;; Collect and validate all top-level struct, data, type, defun, and law declarations and check struct acyclicity.
+(def xan-collect-decls (forms tmap norm-amap smap snames dmap vmap defuns fnmap laws effects allowed used)
   (if (null forms)
     (xan-let-ok ((cr (xan-check-all-struct-cycles (reverse snames) smap (map))))
       (cons t (vec smap (reverse snames) dmap vmap (reverse defuns) fnmap (reverse laws) effects allowed)))
@@ -2061,41 +2558,43 @@
              (let* ((hdr (xan-parse-type-header (cadr f)))
                     (sn (car hdr))
                     (tps (cdr hdr))
-                    (tchk (xan-check-unique-syms tps (map) (cat "struct " (str sn)))))
+                    (tchk (xan-validate-tparams tps (cat "struct " (str sn)))))
                (cond
                  ((or (has smap sn) (has dmap sn))
                   (cons nil (cat "Duplicate type definition '" (str sn) "'")))
                  ((null (car tchk)) tchk)
                  (t
                   (let ((tp-set (xan-mod-bind-syms tps (map))))
-                    (xan-let-ok ((fr (xan-parse-field-specs (cddr f) tmap tp-set (cat "struct " (str sn)) (map) nil))
+                    (xan-let-ok ((fr (xan-parse-field-specs (cddr f) tmap norm-amap tp-set (cat "struct " (str sn)) (map) nil))
                                  (cl (xan-claim-op-syms (xan-struct-op-syms sn fr) used allowed (cat "struct " (str sn)))))
                       (let ((srec (vec tps fr)))
-                        (xan-collect-decls (cdr forms) tmap (put smap sn srec) (cons sn snames)
+                        (xan-collect-decls (cdr forms) tmap norm-amap (put smap sn srec) (cons sn snames)
                           dmap vmap defuns fnmap laws effects (cdr cl) (car cl)))))))))
             ((eq hd 'data)
              (let* ((hdr (xan-parse-type-header (cadr f)))
                     (dn (car hdr))
                     (tps (cdr hdr))
-                    (tchk (xan-check-unique-syms tps (map) (cat "data " (str dn)))))
+                    (tchk (xan-validate-tparams tps (cat "data " (str dn)))))
                (cond
                  ((or (has smap dn) (has dmap dn))
                   (cons nil (cat "Duplicate type definition '" (str dn) "'")))
                  ((null (car tchk)) tchk)
                  (t
                   (let ((tp-set (xan-mod-bind-syms tps (map))))
-                    (xan-let-ok ((vr (xan-parse-data-variants dn (cddr f) tmap tp-set vmap nil)))
+                    (xan-let-ok ((vr (xan-parse-data-variants dn (cddr f) tmap norm-amap tp-set vmap nil)))
                       (let* ((vlist (car vr))
                              (vmap1 (cdr vr))
                              (drec (vec tps vlist)))
                         (if (null vlist)
                           (cons nil (cat "Data type '" (str dn) "' must have at least one variant"))
                           (xan-let-ok ((cl (xan-claim-op-syms (xan-data-op-syms dn vlist) used allowed (cat "data " (str dn)))))
-                            (xan-collect-decls (cdr forms) tmap smap snames
+                            (xan-collect-decls (cdr forms) tmap norm-amap smap snames
                               (put dmap dn drec) vmap1 defuns fnmap laws effects
                               (cdr cl) (car cl)))))))))))
+            ((eq hd 'type)
+             (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap laws effects allowed used))
             ((or (eq hd 'def) (eq hd 'defun) (eq hd 'def-))
-             (xan-let-ok ((d (xan-parse-defun f tmap)))
+             (xan-let-ok ((d (xan-parse-defun f tmap norm-amap)))
                (let* ((nm (at d 0))
                       (cap-mode (at d 4)))
                  (cond
@@ -2108,16 +2607,16 @@
                    (t
                     (let ((eff1 (if (eq cap-mode 'effect) (put effects nm (at d 5)) effects))
                           (all1 (if (eq cap-mode 'pure) (put allowed nm t) allowed)))
-                      (xan-collect-decls (cdr forms) tmap smap snames dmap vmap
+                      (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap
                         (cons d defuns) (put fnmap nm d) laws eff1 all1 (put used nm t))))))))
             ((or (eq hd 'law) (eq hd 'bidi-law) (eq hd 'verify-theorem))
              (if (not (xan-law-form-valid-p f))
                (cons nil "Malformed law/verify-theorem form")
                (xan-let-ok ((vchk (xan-check-unique-syms (nth 2 f) (map) (cat "law " (str (cadr f))))))
-                 (xan-collect-decls (cdr forms) tmap smap snames dmap vmap defuns fnmap
+                 (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap
                    (cons f laws) effects allowed used))))
             ((eq hd 'export)
-             (xan-collect-decls (cdr forms) tmap smap snames dmap vmap defuns fnmap laws effects allowed used))
+             (xan-collect-decls (cdr forms) tmap norm-amap smap snames dmap vmap defuns fnmap laws effects allowed used))
             (t
              (cons nil (cat "Unsupported top-level form (" (str hd) ") in verified program")))))))))
 
@@ -3726,17 +4225,17 @@
             (xan-s-cc-add-struct-projs (cdr tids) terms adj)))
         (xan-s-cc-add-struct-projs (cdr tids) terms adj)))))
 
-;; Group app terms by op, preserving deterministic first-seen tid order (bottom-up topological order)
+;; Group app terms by (op . kind), preserving deterministic first-seen tid order (never merging distinct kinds).
 (def xan-s-cc-group-apps-loop (tids terms acc op-order)
   (if (null tids)
     (cons acc op-order)
     (let* ((tid (car tids))
            (td (get terms tid)))
       (if (eq (at td 0) 'app)
-        (let* ((op (at td 1))
-               (old (get acc op))
-               (ord1 (if (null old) (cons op op-order) op-order)))
-          (xan-s-cc-group-apps-loop (cdr tids) terms (put acc op (cons tid old)) ord1))
+        (let* ((key (cons (at td 1) (at td 3)))
+               (old (get acc key))
+               (ord1 (if (null old) (cons key op-order) op-order)))
+          (xan-s-cc-group-apps-loop (cdr tids) terms (put acc key (cons tid old)) ord1))
         (xan-s-cc-group-apps-loop (cdr tids) terms acc op-order)))))
 
 ;; Keep only operator buckets with at least two application terms since singleton buckets can never form a congruence pair.
@@ -5086,9 +5585,9 @@
     (bytes-concat (reverse acc))
     (xan-ids-key (cdr ids) (cons (cat "," (str (car ids))) acc))))
 
-;; Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state.
+;; Intern a cached uninterpreted/interpreted application term (app op arg-ids kind) in the state, keyed by kind.
 (def xan-st-app (st op-key op arg-ids kind)
-  (let ((key (cat op-key "(" (xan-ids-key arg-ids nil) ")")))
+  (let ((key (cat op-key ":" (format-sexp kind) "(" (xan-ids-key arg-ids nil) ")")))
     (xan-st-alloc-cached st key (vec 'app op arg-ids kind))))
 
 ;; Check if a state is dead (contradictory under current path hypotheses)
@@ -5200,18 +5699,43 @@
     m
     (xan-bind-tparams (cdr tps) (cdr ks) (put m (car tps) (car ks)))))
 
-;; Unify formal field types against actual arg kinds to infer polymorphic tparams
+;; Unify formal type expression against actual kind to infer polymorphic type parameters.
 (def xan-unify-one (fty ak tp-set bind)
   (cond
     ((and (symbolp fty) (has tp-set fty))
      (if (has bind fty)
-       (if (xan-kind-compat-p ak (get bind fty)) (cons t bind) (cons nil nil))
+       (let ((prev (get bind fty)))
+         (cond
+           ((xan-kind-compat-p ak prev) (cons t bind))
+           ((and (eq prev 'empty-list) (xan-list-kind-p ak)) (cons t (put bind fty ak)))
+           (t (cons nil nil))))
        (cons t (put bind fty ak))))
-    ((and (pairp fty) (eq (car fty) 'list) (fx= (xan-proper-list-len fty) 2) (pairp ak) (eq (car ak) 'list))
-     (xan-unify-one (cadr fty) (cdr ak) tp-set bind))
-    ((and (pairp fty) (pairp ak) (or (eq (car ak) 'struct) (eq (car ak) 'data))
-          (eq (car fty) (cadr ak)))
-     (xan-unify-list (cdr fty) (cddr ak) tp-set bind))
+    ((and (pairp fty) (xan-proper-list-p fty) (symbolp (car fty)))
+     (let ((hs (string-downcase (str (car fty))))
+           (n (xan-proper-list-len fty)))
+       (cond
+         ((and (equal hs "list") (fx= n 2) (pairp ak) (eq (car ak) 'list))
+          (xan-unify-one (cadr fty) (cdr ak) tp-set bind))
+         ((and (or (equal hs "vec") (equal hs "!vec")) (fx= n 2) (pairp ak) (eq (car ak) 'vec))
+          (xan-unify-one (cadr fty) (cdr ak) tp-set bind))
+         ((and (equal hs "pvec") (fx= n 2) (pairp ak) (eq (car ak) 'pvec))
+          (xan-unify-one (cadr fty) (cdr ak) tp-set bind))
+         ((and (or (equal hs "map") (equal hs "!map")) (fx= n 3)
+               (pairp ak) (eq (car ak) 'map) (pairp (cdr ak)))
+          (xan-let-ok ((b1 (xan-unify-one (nth 1 fty) (cadr ak) tp-set bind)))
+            (xan-unify-one (nth 2 fty) (cddr ak) tp-set b1)))
+         ((and (equal hs "pair") (fx= n 3)
+               (pairp ak) (eq (car ak) 'pair) (pairp (cdr ak)))
+          (xan-let-ok ((b1 (xan-unify-one (nth 1 fty) (cadr ak) tp-set bind)))
+            (xan-unify-one (nth 2 fty) (cddr ak) tp-set b1)))
+         ((and (equal hs "fn") (fx= n 3) (xan-proper-list-p (nth 1 fty))
+               (pairp ak) (eq (car ak) 'fn) (pairp (cdr ak)))
+          (xan-let-ok ((b1 (xan-unify-list (nth 1 fty) (cadr ak) tp-set bind)))
+            (xan-unify-one (nth 2 fty) (cddr ak) tp-set b1)))
+         ((and (pairp ak) (or (eq (car ak) 'struct) (eq (car ak) 'data))
+               (eq (car fty) (cadr ak)))
+          (xan-unify-list (cdr fty) (cddr ak) tp-set bind))
+         (t (cons t bind)))))
     (t (cons t bind))))
 
 ;; Pointwise-unify formal field types against actual argument kinds to infer generic type parameters.
@@ -5903,22 +6427,22 @@
              (cons nil (cat (str op) " requires 1 arg of type " (str want)))
              (let ((lr (xan-st-vlen st (nth 0 ids))))
                (xan-vc-eval-vec-op op (cdr brs) (cons (vec (car lr) 'int (cdr lr)) acc))))))
-        ;; len (polymorphic across typed vecs, str, vec, list)
+        ;; len (polymorphic across typed vecs, str, vec, list; excludes pvec whose runtime tag is a 5-slot vector)
         ((eq op 'len)
          (if (not (fx= nargs 1))
            (cons nil "len requires 1 arg")
            (let ((k0 (nth 0 ks)))
              (if (or (eq k0 'i64vec) (eq k0 'i32vec) (eq k0 'u8vec) (eq k0 'f32vec) (eq k0 'f64vec)
-                     (eq k0 'str) (eq k0 'vec) (xan-list-kind-p k0))
+                     (eq k0 'str) (xan-vec-kind-p k0) (xan-list-kind-p k0))
                (let ((lr (xan-st-vlen st (nth 0 ids))))
                  (xan-vc-eval-vec-op op (cdr brs) (cons (vec (car lr) 'int (cdr lr)) acc)))
                (xan-err-cat "len unsupported on type " (str k0))))))
-        ;; length (ONLY str, vec, list -- runtime rt_b_length returns 0 on typed vecs!)
+        ;; length (ONLY str, vec, list -- runtime rt_b_length returns 0 on typed vecs and 5 on pvec!)
         ((eq op 'length)
          (if (not (fx= nargs 1))
            (cons nil "length requires 1 arg")
            (let ((k0 (nth 0 ks)))
-             (if (or (eq k0 'str) (eq k0 'vec) (xan-list-kind-p k0))
+             (if (or (eq k0 'str) (xan-vec-kind-p k0) (xan-list-kind-p k0))
                (let ((lr (xan-st-vlen st (nth 0 ids))))
                  (xan-vc-eval-vec-op op (cdr brs) (cons (vec (car lr) 'int (cdr lr)) acc)))
                (cons nil (cat "length unsupported on typed vector/type " (str k0) " (use len)"))))))
@@ -6064,6 +6588,100 @@
                                           (xan-lin-sub (xan-lin-var rid) (xan-lin-var-c lid (xan-fx-max))))))))
                (xan-vc-eval-vec-op op (cdr brs) (cons (vec rid 'int s1) acc))))))
         (t (xan-err-cat "Unsupported vector op: " (str op)))))))
+
+;; Symbolically evaluate safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp)
+;; strictly checking container/key/index/default types and fix61 default bounds, emitting opaque deterministic terms.
+(def xan-vc-eval-safe-stdlib (op brs acc)
+  (if (null brs)
+    (cons t (reverse acc))
+    (let* ((b (car brs))
+           (ids (at b 0))
+           (ks (at b 1))
+           (st (at b 2))
+           (nargs (xan-proper-list-len ids)))
+      (cond
+        ((or (eq op 'map-get-or) (eq op 'get-or))
+         (if (not (fx= nargs 3))
+           (xan-err-cat (str op) " requires 3 args")
+           (let ((mk (nth 0 ks))
+                 (kk (nth 1 ks))
+                 (dk (nth 2 ks)))
+             (if (not (and (pairp mk) (eq (car mk) 'map) (pairp (cdr mk))))
+               (xan-err-cat (str op) " requires parameterized (map K V) container")
+               (let ((exp-kk (cadr mk))
+                     (exp-vk (cddr mk)))
+                 (if (not (and (xan-kind-compat-p kk exp-kk) (xan-kind-compat-p dk exp-vk)))
+                   (xan-err-cat (str op) " key/default type mismatch")
+                   (xan-let-ok ((s1 (if (eq exp-vk 'int)
+                                      (xan-vc-prove-range st (nth 2 ids) (xan-fx-min) (xan-fx-max) (cat (str op) " default fix61"))
+                                      (cons t st))))
+                     (let* ((ar (xan-st-app s1 "map-get-or" 'map-get-or ids exp-vk))
+                            (rid (car ar))
+                            (s2 (if (eq exp-vk 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
+                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid exp-vk s2) acc))))))))))
+        ((eq op 'vec-get-or)
+         (if (not (fx= nargs 3))
+           (cons nil "vec-get-or requires 3 args")
+           (let ((vk (nth 0 ks))
+                 (ik (nth 1 ks))
+                 (dk (nth 2 ks)))
+             (if (not (and (pairp vk) (eq (car vk) 'vec) (eq ik 'int)))
+               (cons nil "vec-get-or requires parameterized (vec T) and i64 index")
+               (let ((ek (cdr vk)))
+                 (if (not (xan-kind-compat-p dk ek))
+                   (cons nil "vec-get-or default type mismatch")
+                   (xan-let-ok ((s1 (if (eq ek 'int)
+                                      (xan-vc-prove-range st (nth 2 ids) (xan-fx-min) (xan-fx-max) "vec-get-or default fix61")
+                                      (cons t st))))
+                     (let* ((ar (xan-st-app s1 "vec-get-or" 'vec-get-or ids ek))
+                            (rid (car ar))
+                            (s2 (if (eq ek 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
+                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid ek s2) acc))))))))))
+        ((eq op 'pvec-get-or)
+         (if (not (fx= nargs 3))
+           (cons nil "pvec-get-or requires 3 args")
+           (let ((pvk (nth 0 ks))
+                 (ik (nth 1 ks))
+                 (dk (nth 2 ks)))
+             (if (not (and (pairp pvk) (eq (car pvk) 'pvec) (eq ik 'int)))
+               (cons nil "pvec-get-or requires parameterized (pvec T) and i64 index")
+               (let ((ek (cdr pvk)))
+                 (if (not (xan-kind-compat-p dk ek))
+                   (cons nil "pvec-get-or default type mismatch")
+                   (xan-let-ok ((s1 (if (eq ek 'int)
+                                      (xan-vc-prove-range st (nth 2 ids) (xan-fx-min) (xan-fx-max) "pvec-get-or default fix61")
+                                      (cons t st))))
+                     (let* ((ar (xan-st-app s1 "pvec-get-or" 'pvec-get-or ids ek))
+                            (rid (car ar))
+                            (s2 (if (eq ek 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
+                       (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid ek s2) acc))))))))))
+        ((eq op 'list-head-or)
+         (if (not (fx= nargs 2))
+           (cons nil "list-head-or requires 2 args")
+           (let ((lk (nth 0 ks))
+                 (dk (nth 1 ks)))
+             (cond
+               ((eq lk 'empty-list)
+                (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec (nth 1 ids) dk st) acc)))
+               ((and (pairp lk) (eq (car lk) 'list))
+                (let ((ek (cdr lk)))
+                  (if (not (xan-kind-compat-p dk ek))
+                    (cons nil "list-head-or default type mismatch")
+                    (xan-let-ok ((s1 (if (eq ek 'int)
+                                       (xan-vc-prove-range st (nth 1 ids) (xan-fx-min) (xan-fx-max) "list-head-or default fix61")
+                                       (cons t st))))
+                      (let* ((ar (xan-st-app s1 "list-head-or" 'list-head-or ids ek))
+                             (rid (car ar))
+                             (s2 (if (eq ek 'int) (xan-st-assume-range (cdr ar) rid (xan-fx-min) (xan-fx-max)) (cdr ar))))
+                        (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid ek s2) acc)))))))
+               (t (cons nil "list-head-or requires parameterized (list T) container"))))))
+        ((eq op 'try-parse-lisp)
+         (if (not (and (fx= nargs 1) (eq (nth 0 ks) 'str)))
+           (cons nil "try-parse-lisp requires 1 str argument")
+           (let* ((ar (xan-st-app st "try-parse-lisp" 'try-parse-lisp ids 'vec))
+                  (rid (car ar)))
+             (xan-vc-eval-safe-stdlib op (cdr brs) (cons (vec rid 'vec (cdr ar)) acc)))))
+        (t (xan-err-cat "Unsupported safe stdlib op: " (str op)))))))
 
 ;; Extract (ctor-name . field-ids) if a term ID directly denotes an ADT constructor application.
 (def xan-vc-ctor-info-of (tid terms)
@@ -6665,6 +7283,16 @@
               (eq hd 'len) (eq hd 'length))
           (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
             (xan-vc-eval-vec-op hd ar nil)))
+         ;; Safe stdlib helpers (map-get-or, get-or, vec-get-or, pvec-get-or, list-head-or, try-parse-lisp)
+         ((or (eq hd 'map-get-or) (eq hd 'get-or) (eq hd 'vec-get-or) (eq hd 'pvec-get-or))
+          (xan-let-ok ((ar (xan-vc-eval-args-typed args (list nil nil exp-k) env st genv)))
+            (xan-vc-eval-safe-stdlib hd ar nil)))
+         ((eq hd 'list-head-or)
+          (xan-let-ok ((ar (xan-vc-eval-args-typed args (list 'empty-list exp-k) env st genv)))
+            (xan-vc-eval-safe-stdlib hd ar nil)))
+         ((eq hd 'try-parse-lisp)
+          (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
+            (xan-vc-eval-safe-stdlib hd ar nil)))
          ;; ADT Constructor Call (C a1 ... ak)
          ((has (xan-ge-vmap genv) hd)
           (let ((eks (xan-vc-expected-adt-arg-ks hd genv exp-k)))
@@ -6678,7 +7306,8 @@
               (xan-vc-eval-struct-op sinfo ar genv exp-k nil))))
          ;; User Function Call
          ((has (xan-ge-tsigs genv) hd)
-          (let ((pkinds (at (get (xan-ge-tsigs genv) hd) 1)))
+          (let* ((sig (get (xan-ge-tsigs genv) hd))
+                 (pkinds (if (null (at sig 8)) (at sig 1) nil)))
             (xan-let-ok ((ar (xan-vc-eval-args-typed args pkinds env st genv)))
               (xan-vc-eval-fn-call hd ar genv exp-k nil))))
          (t
@@ -6842,14 +7471,17 @@
          ;; Only literal 'empty-list promotes to (list . hk); raw 'list stays 'list!
          (let* ((lk (cond ((eq tk 'empty-list) (cons 'list hk))
                           ((eq tk 'list) 'list)
-                          (t tk)))
-                (ar (xan-st-app st "cons" 'cons (list hid tid) lk))
-                (cid (car ar))
-                (l1 (xan-st-vlen (cdr ar) tid))
-                (l2 (xan-st-vlen (cdr l1) cid))
-                (s3 (xan-st-add-eq-int (cdr l2)
-                      (xan-lin-sub (xan-lin-var (car l2)) (xan-lin-add (xan-lin-var (car l1)) (xan-lin-const 1))))))
-           (xan-vc-eval-cons-brs (cdr brs) exp-k (cons (vec cid lk s3) acc))))))))
+                          (t tk))))
+           (xan-let-ok ((s0 (if (and (pairp lk) (eq (car lk) 'list) (eq (cdr lk) 'int))
+                              (xan-vc-prove-range st hid (xan-fx-min) (xan-fx-max) "cons i64 element fix61")
+                              (cons t st))))
+             (let* ((ar (xan-st-app s0 "cons" 'cons (list hid tid) lk))
+                    (cid (car ar))
+                    (l1 (xan-st-vlen (cdr ar) tid))
+                    (l2 (xan-st-vlen (cdr l1) cid))
+                    (s3 (xan-st-add-eq-int (cdr l2)
+                          (xan-lin-sub (xan-lin-var (car l2)) (xan-lin-add (xan-lin-var (car l1)) (xan-lin-const 1))))))
+               (xan-vc-eval-cons-brs (cdr brs) exp-k (cons (vec cid lk s3) acc))))))))))
 
 ;; ADT constructor call (C a1 ... ak)
 (def xan-vc-eval-adt-ctor (cname brs genv exp-k acc)
@@ -7041,6 +7673,32 @@
          (let ((ar (xan-st-app st (cat "sget:" (str sn) ":" (str cur)) (cons 'sget (cons sn cur)) (list sid) fk)))
            (xan-vc-build-updated-fields sn (cdr fspecs) tp-bind sid fidx vid (fx+ cur 1) (cdr ar) genv (cons (car ar) acc))))))))
 
+;; Instantiate a monomorphic or polymorphic function signature against call-site argument and expected return kinds.
+(def xan-vc-inst-fn-sig (sig aks exp-k smap dmap fname)
+  (let ((fn-tps (at sig 8)))
+    (if (null fn-tps)
+      (cons t (cons (at sig 1) (at sig 2)))
+      (let* ((ptypes (at sig 9))
+             (ret-ty (at sig 10))
+             (tp-set (xan-mod-bind-syms fn-tps (map)))
+             (ur0 (xan-unify-list ptypes aks tp-set (map))))
+        (if (null (car ur0))
+          (xan-err-cat "Type mismatch in polymorphic call to " (str fname))
+          (let ((ur1 (if (not (null exp-k))
+                       (xan-unify-one ret-ty exp-k tp-set (cdr ur0))
+                       ur0)))
+            (if (null (car ur1))
+              (xan-err-cat "Return type mismatch in polymorphic call to " (str fname))
+              (let ((tr (xan-resolve-tp-args fn-tps (cdr ur1) nil)))
+                (if (null (car tr))
+                  (xan-err-cat "Cannot infer type parameters in call to " (str fname))
+                  (let* ((tp-bind (xan-bind-tparams fn-tps (cdr tr) (map)))
+                         (pkr (xan-typed-param-kinds-in ptypes smap dmap tp-bind nil))
+                         (rk (xan-type-kind ret-ty smap dmap tp-bind)))
+                    (if (or (null (car pkr)) (null rk))
+                      (xan-err-cat "Could not instantiate polymorphic signature of " (str fname))
+                      (cons t (cons (cdr pkr) rk)))))))))))))
+
 ;; User Function Call Evaluator (Preconditions, Termination, IH / Non-Rec Inlining)
 (def xan-vc-eval-fn-call (fname brs genv exp-k acc)
   (if (null brs)
@@ -7049,51 +7707,53 @@
            (aids (at b 0)) (aks (at b 1)) (st0 (at b 2))
            (sig (get (xan-ge-tsigs genv) fname))
            (pnames (at sig 0))
-           (pkinds (at sig 1))
-           (ret-k (at sig 2))
+           (formal-ret-k (at sig 2))
            (reqs (at sig 3))
            (ens (at sig 4))
            (decs (at sig 5))
            (is-rec (at sig 6)))
-      (xan-let-ok ((tchk (xan-vc-check-arg-kinds aks pkinds fname))
-                   (st-a (xan-vc-prove-int-args-range aids pkinds (xan-fx-min) (xan-fx-max) st0
-                           (cat "call to " (str fname) " i64 arg fix61"))))
-        (let ((cenv (xan-vc-bind-call-env pnames aids aks (map))))
-          ;; 1. ALWAYS prove callee preconditions at call site!
-          (xan-let-ok ((st1 (xan-vc-prove-preds-on-st reqs cenv st-a genv (cat "requires of " (str fname)))))
-            (cond
-              ;; Self-recursive call: verify termination + assume Inductive Hypothesis!
-              ((eq fname (xan-ge-cur-fn genv))
-               (xan-let-ok ((s3 (if (not (null (xan-ge-cur-decs genv)))
-                                  (xan-let-ok ((mr (xan-vc-eval-measures decs cenv st1 genv nil)))
-                                    (let* ((arg-decs (car mr))
-                                           (s2 (cdr mr)))
-                                      (xan-let-ok ((nn1 (xan-vc-prove-all-nonneg (xan-ge-cur-decs genv) s2 "decreases current"))
-                                                   (nn2 (xan-vc-prove-all-nonneg arg-decs nn1 "decreases recursive")))
-                                        (xan-vc-prove-lex-dec (xan-ge-cur-decs genv) arg-decs nn2))))
-                                  (xan-vc-prove-adt-dec (xan-ge-cur-adts genv) aids st1))))
-                 (let* ((ar (xan-st-app s3 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
-                        (rid (car ar)) (s4a (cdr ar))
-                        (s4 (if (eq ret-k 'int) (xan-st-assume-range s4a rid (xan-fx-min) (xan-fx-max)) s4a))
-                        (ih-env (put cenv 'result (cons rid ret-k))))
-                   (xan-let-ok ((ihr (xan-vc-assume-preds ens ih-env (list s4) genv)))
-                     (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                       (xan-rev-append (xan-vc-sts-to-brs ihr rid ret-k nil) acc))))))
-              ;; Non-recursive callee: inline up to depth 4 for exact semantics!
-              ((and (not is-rec) (fx< (xan-ge-idepth genv) 4) (has (xan-ge-fnmap genv) fname))
-               (let* ((d (get (xan-ge-fnmap genv) fname))
-                      (genv-in (xan-ge-with-idepth genv (fx+ (xan-ge-idepth genv) 1))))
-                 (xan-let-ok ((ir (xan-vc-eval-progn (at d 9) cenv st1 genv-in ret-k)))
-                   (xan-vc-eval-fn-call fname (cdr brs) genv exp-k (xan-rev-append ir acc)))))
-              ;; Other recursive callee (or deep non-rec): opaque deterministic term + proved ensures!
-              (t
-               (let* ((ar (xan-st-app st1 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
-                      (rid (car ar)) (s2a (cdr ar))
-                      (s2 (if (eq ret-k 'int) (xan-st-assume-range s2a rid (xan-fx-min) (xan-fx-max)) s2a))
-                      (e-env (put cenv 'result (cons rid ret-k))))
-                 (xan-let-ok ((er (xan-vc-assume-preds ens e-env (list s2) genv)))
-                   (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
-                     (xan-rev-append (xan-vc-sts-to-brs er rid ret-k nil) acc))))))))))))
+      (xan-let-ok ((inst (xan-vc-inst-fn-sig sig aks exp-k (xan-ge-smap genv) (xan-ge-dmap genv) fname)))
+        (let ((pkinds (car inst))
+              (ret-k (cdr inst)))
+          (xan-let-ok ((tchk (xan-vc-check-arg-kinds aks pkinds fname))
+                       (st-a (xan-vc-prove-int-args-range aids pkinds (xan-fx-min) (xan-fx-max) st0
+                               (cat "call to " (str fname) " i64 arg fix61"))))
+            (let ((cenv (xan-vc-bind-call-env pnames aids aks (map))))
+              ;; 1. ALWAYS prove callee preconditions at call site!
+              (xan-let-ok ((st1 (xan-vc-prove-preds-on-st reqs cenv st-a genv (cat "requires of " (str fname)))))
+                (cond
+                  ;; Self-recursive call: verify termination + assume Inductive Hypothesis!
+                  ((eq fname (xan-ge-cur-fn genv))
+                   (xan-let-ok ((s3 (if (not (null (xan-ge-cur-decs genv)))
+                                      (xan-let-ok ((mr (xan-vc-eval-measures decs cenv st1 genv nil)))
+                                        (let* ((arg-decs (car mr))
+                                               (s2 (cdr mr)))
+                                          (xan-let-ok ((nn1 (xan-vc-prove-all-nonneg (xan-ge-cur-decs genv) s2 "decreases current"))
+                                                       (nn2 (xan-vc-prove-all-nonneg arg-decs nn1 "decreases recursive")))
+                                            (xan-vc-prove-lex-dec (xan-ge-cur-decs genv) arg-decs nn2))))
+                                      (xan-vc-prove-adt-dec (xan-ge-cur-adts genv) aids st1))))
+                     (let* ((ar (xan-st-app s3 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
+                            (rid (car ar)) (s4a (cdr ar))
+                            (s4 (if (eq formal-ret-k 'int) (xan-st-assume-range s4a rid (xan-fx-min) (xan-fx-max)) s4a))
+                            (ih-env (put cenv 'result (cons rid ret-k))))
+                       (xan-let-ok ((ihr (xan-vc-assume-preds ens ih-env (list s4) genv)))
+                         (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
+                           (xan-rev-append (xan-vc-sts-to-brs ihr rid ret-k nil) acc))))))
+                  ;; Non-recursive callee: inline up to depth 4 for exact semantics!
+                  ((and (not is-rec) (fx< (xan-ge-idepth genv) 4) (has (xan-ge-fnmap genv) fname))
+                   (let* ((d (get (xan-ge-fnmap genv) fname))
+                          (genv-in (xan-ge-with-idepth genv (fx+ (xan-ge-idepth genv) 1))))
+                     (xan-let-ok ((ir (xan-vc-eval-progn (at d 9) cenv st1 genv-in ret-k)))
+                       (xan-vc-eval-fn-call fname (cdr brs) genv exp-k (xan-rev-append ir acc)))))
+                  ;; Other recursive callee (or deep non-rec): opaque deterministic term + proved ensures!
+                  (t
+                   (let* ((ar (xan-st-app st1 (cat "fn:" (str fname)) (cons 'fn fname) aids ret-k))
+                          (rid (car ar)) (s2a (cdr ar))
+                          (s2 (if (eq formal-ret-k 'int) (xan-st-assume-range s2a rid (xan-fx-min) (xan-fx-max)) s2a))
+                          (e-env (put cenv 'result (cons rid ret-k))))
+                     (xan-let-ok ((er (xan-vc-assume-preds ens e-env (list s2) genv)))
+                       (xan-vc-eval-fn-call fname (cdr brs) genv exp-k
+                         (xan-rev-append (xan-vc-sts-to-brs er rid ret-k nil) acc))))))))))))))
 
 ;; Verify one typed pure defun!
 ;; Allocate fresh symbolic variables for a function's parameters, optionally assuming fix61 bounds on i64 params.
@@ -7427,15 +8087,15 @@
             (cons nil (cat "Safety error in untyped " ctx ": match requires an unconditional wildcard/variable catch-all clause"))
             (xan-let-ok ((sr (xan-untyped-safety-expr (car args) bvars env tsigs vmap sopmap fnmap ctx)))
               (xan-untyped-safety-match (cdr args) bvars env tsigs vmap sopmap fnmap ctx))))
-         ;; Reject calling typed/contracted functions with params or requires from untyped code BEFORE builtin whitelist!
+         ;; Reject calling typed/contracted functions with params, type params, or requires from untyped code BEFORE builtin whitelist!
          ((has tsigs hd)
           (let ((sig (get tsigs hd)))
-            (if (and (null (at sig 0)) (null (at sig 3)) (fx= alen 0))
+            (if (and (null (at sig 0)) (null (at sig 3)) (null (at sig 8)) (fx= alen 0))
               (cons t nil)
               (cons nil (cat "Safety error in untyped " ctx ": cannot call typed/contracted function '" (str hd) "' from untyped function (add type annotations to caller)")))))
          ;; Total type predicates & constructors (only real Alien builtins, all reserved in xan-reserved-op-p)
          ((and (or (eq hd 'null) (eq hd 'pairp) (eq hd 'numberp)
-                   (eq hd 'stringp) (eq hd 'symbolp) (eq hd 'vecp) (eq hd 'mapp)
+                   (eq hd 'stringp) (eq hd 'symbolp) (eq hd 'vecp) (eq hd 'pvecp) (eq hd 'mapp)
                    (eq hd 'i64-vecp) (eq hd 'f64-vecp) (eq hd 'f32-vecp)
                    (eq hd 'i32-vecp) (eq hd 'u8-vecp) (eq hd 'str))
                (fx= alen 1))
@@ -7446,7 +8106,7 @@
           (xan-untyped-safety-list args bvars env tsigs vmap sopmap fnmap ctx))
          ((and (eq hd 'map) (= (mod alen 2) 0))
           (xan-untyped-safety-list args bvars env tsigs vmap sopmap fnmap ctx))
-         ((and (eq hd 'make-map) (fx= alen 0))
+         ((and (or (eq hd 'make-map) (eq hd 'pvec-empty)) (fx= alen 0))
           (cons t nil))
          ((and (eq hd 'f64) (fx= alen 1) (numberp (car args)))
           (cons t nil))
@@ -7618,6 +8278,19 @@
     ((not (null (car xs))) t)
     (t (xan-has-any-nonnull-p (cdr xs)))))
 
+;; Bind a function's explicit type parameters to distinct opaque (tparam . sym) kinds for parametric verification.
+(def xan-bind-fn-tparams (tps m)
+  (if (null tps)
+    m
+    (xan-bind-fn-tparams (cdr tps) (put m (car tps) (cons 'tparam (car tps))))))
+
+;; Resolve every parameter type annotation in a typed signature under a type-parameter binding map.
+(def xan-typed-param-kinds-in (ptypes smap dmap tp-bind acc)
+  (if (null ptypes)
+    (cons t (reverse acc))
+    (let ((k (xan-type-kind (car ptypes) smap dmap tp-bind)))
+      (if (null k) (cons nil nil) (xan-typed-param-kinds-in (cdr ptypes) smap dmap tp-bind (cons k acc))))))
+
 ;; Build typed signatures table for all fully-typed pure defuns (reject partially-typed signatures!)
 (def xan-try-build-tsig (d smap dmap recursion)
   (let* ((nm (at d 0))
@@ -7628,24 +8301,20 @@
          (reqs (at d 6))
          (ens (at d 7))
          (decs (at d 8))
+         (fn-tps (at d 10))
          (has-c (or (not (null reqs)) (not (null ens)) (not (null decs))))
-         (has-t (or (not (null ret-ty)) (xan-has-any-nonnull-p ptypes))))
+         (has-t (or (not (null ret-ty)) (xan-has-any-nonnull-p ptypes) (not (null fn-tps)))))
     (if (or (eq cap-mode 'effect) (not (or has-c has-t)))
       (cons t nil)
-      (let ((ret-k (if (null ret-ty) nil (xan-type-kind ret-ty smap dmap nil)))
-            (pkr (xan-typed-param-kinds ptypes smap dmap nil)))
+      (let* ((tp-bind (if (null fn-tps) nil (xan-bind-fn-tparams fn-tps (map))))
+             (ret-k (if (null ret-ty) nil (xan-type-kind ret-ty smap dmap tp-bind)))
+             (pkr (xan-typed-param-kinds-in ptypes smap dmap tp-bind nil)))
         (if (or (null ret-k) (null (car pkr)))
           (cons nil (cat "Verification error in " (str nm) ": cannot verify contract or partially-typed/unmodeled signature"))
           (let ((kind (get recursion nm)))
             (cons t (vec pnames (cdr pkr) ret-k reqs ens decs
-                      (or (eq kind 'self) (eq kind 'mutual)) (eq kind 'mutual)))))))))
-
-;; Resolve every parameter type annotation in a typed signature to a valid non-nil semantic kind.
-(def xan-typed-param-kinds (ptypes smap dmap acc)
-  (if (null ptypes)
-    (cons t (reverse acc))
-    (let ((k (xan-type-kind (car ptypes) smap dmap nil)))
-      (if (null k) (cons nil nil) (xan-typed-param-kinds (cdr ptypes) smap dmap (cons k acc))))))
+                      (or (eq kind 'self) (eq kind 'mutual)) (eq kind 'mutual)
+                      fn-tps ptypes ret-ty))))))))
 
 ;; Build the verified typed-signature table for all fully-typed pure defuns, rejecting partially-typed signatures.
 (def xan-build-tsigs (defuns smap dmap recursion tsigs)
@@ -7744,8 +8413,9 @@
 (def xan-prepare-forms (raw-forms)
   (xan-let-ok ((flat (xan-flatten-modules raw-forms))
                (forms (xan-expand-thread-forms flat))
-               (tar (xan-collect-type-arities forms (map)))
-               (dv (xan-collect-decls forms tar (map) nil (map) (map) nil (map) nil (map) (map) (map))))
+               (tav (xan-collect-type-arities forms (map) (map) nil (map)))
+               (norm-amap (xan-validate-and-norm-aliases (at tav 2) (at tav 0) (at tav 1)))
+               (dv (xan-collect-decls forms (at tav 0) norm-amap (map) nil (map) (map) nil (map) nil (map) (map) (map))))
     (let* ((smap (at dv 0)) (snames (at dv 1)) (dmap (at dv 2))
            (vmap (at dv 3)) (defuns (at dv 4)) (fnmap (at dv 5))
            (laws (at dv 6)) (effects (at dv 7)) (allowed (at dv 8)))
@@ -7903,7 +8573,8 @@
        (equal (at d1 5) (at d2 5))
        (equal (at d1 6) (at d2 6))
        (equal (at d1 7) (at d2 7))
-       (equal (at d1 8) (at d2 8))))
+       (equal (at d1 8) (at d2 8))
+       (equal (at d1 10) (at d2 10))))
 
 ;; Check signature invariance on every defun and prove semantic equivalence for every defun whose body changed.
 (def xan-verify-opt-equiv-defuns (ds1 ds2 p1 p2 rw-cnt vc-acc cert-acc)
@@ -8784,7 +9455,189 @@
         ((null (car ok-r)) (cat "valid hygiene-or failed: " (cdr ok-r)))
         (t (cdr bad-r))))))
 
-;; Execute all 9 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG).
+;; Test 11: Wave 2 type aliases, polymorphic defs, parameterized/unique containers, and 6 safe stdlib helpers.
+(def xan-st-w2-aliases-poly-containers () (!io !try)
+  (let* ((ok-src
+           (cat
+             "(type PosInt i64)\n"
+             "(type (BoxVec a) (vec a))\n"
+             "(type ChainA ChainB)\n"
+             "(type ChainB ChainC)\n"
+             "(type ChainC i64)\n"
+             "(type (PairOf a) (pair a a))\n"
+             "(type (Unary a) (fn (a) a))\n"
+             "(type Age PosInt)\n"
+             "(struct Person (name str) (age Age))\n"
+             "(data (Maybe a) (Nothing) (Just (v a)))\n"
+             "(type MaybeInt (Maybe i64))\n"
+             "(type a i64)\n"
+             "(type (WrapA a) (vec a))\n"
+             "(def inc ((x PosInt (and (> x 0) (< x 1000000)))) -> (PosInt (> result 1)) (+ x 1))\n"
+             "(def use-chain ((x ChainA (and (> x 0) (< x 100)))) -> (ChainA (> result 1)) (+ x 1))\n"
+             "(def bv-len ((v (BoxVec i64))) -> (i64 (>= result 0)) (len v))\n"
+             "(def person-age-id ((p Person)) -> Age (Person-age p))\n"
+             "(def maybe-or ((m MaybeInt)) -> i64 (match m (Nothing 0) ((Just n) n)))\n"
+             "(def pair-id ((p (PairOf i64))) -> (PairOf i64) p)\n"
+             "(def fn-id ((f (Unary i64))) -> (fn (i64) i64) f)\n"
+             "(def fn0-id ((f (fn () i64))) -> (fn () i64) f)\n"
+             "(def pv-id ((pv (pvec i64))) -> (pvec i64) pv)\n"
+             "(def uv-len ((v (!vec i64))) -> (i64 (>= result 0)) (len v))\n"
+             "(def um-id ((m (!map str i64))) -> (!map str i64) m)\n"
+             "(def (id a) ((x a)) -> a x)\n"
+             "(def (swap-first a b) ((x a) (y b)) -> a x)\n"
+             "(def (inc-with a) ((x i64 (and (> x 0) (< x 1000))) (tag a)) -> (i64 (> result 1)) (+ x 1))\n"
+             "(def (poly-wrap a) ((v (WrapA a))) -> (vec a) v)\n"
+             "(def call-poly ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result (+ n 1))) (+ (id n) 1))\n"
+             "(def call-swap ((n i64 (and (> n 0) (< n 100))) (s str)) -> (i64 (= result n)) (swap-first n s))\n"
+             "(def s-mget ((m (map str i64)) (k str)) -> i64 (map-get-or m k 0))\n"
+             "(def s-get ((m (!map str i64)) (k str)) -> i64 (get-or m k 0))\n"
+             "(def s-vget ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n"
+             "(def s-pvget ((pv (pvec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))\n"
+             "(def s-lhead ((xs (list i64))) -> i64 (list-head-or xs 0))\n"
+             "(def s-lhead-nil () -> (i64 (= result 42)) (list-head-or nil 42))\n"
+             "(def s-lhead-qnil () -> (i64 (= result 7)) (list-head-or '() 7))\n"
+             "(def s-parse ((s str)) -> vec (try-parse-lisp s))\n"
+             "(def (poly-vget a) ((v (vec a)) (i i64) (d a)) -> a (vec-get-or v i d))\n"
+             "(def (poly-lhead a) ((xs (list a)) (d a)) -> a (list-head-or xs d))\n"
+             "(module tal\n"
+             "  (export PosM BoxM inc-m pid-m)\n"
+             "  (type PosM i64)\n"
+             "  (type (BoxM a) (vec a))\n"
+             "  (def inc-m ((x PosM (and (> x 0) (< x 1000)))) -> (PosM (> result 1)) (+ x 1))\n"
+             "  (def (pid-m a) ((x a)) -> a x))\n"
+             "(import tal :as tm)\n"
+             "(def call-m ((x tm/PosM (and (> x 0) (< x 1000)))) -> (tm/PosM (> result 1)) (tm/inc-m x))\n"
+             "(def box-m-len ((v (tm/BoxM i64))) -> (i64 (>= result 0)) (len v))\n"
+             "(def call-pid-m ((n i64 (and (> n 0) (< n 100)))) -> (i64 (= result n)) (tm/pid-m n))\n"
+             ;; C1 positive: nominal struct ref via alias is never captured by same-named function tparam
+             "(struct NomA (lbl str) (x i64))\n"
+             "(type MyNomA NomA)\n"
+             "(def (ok-nom NomA) ((s MyNomA) (tag NomA)) -> i64 (NomA-x s))\n"
+             ;; H1 positive: bar-escaped |FN| alias expansion
+             "(type FBar (|FN| (PosInt) PosInt))\n"
+             "(def use-fbar ((g FBar)) -> (fn (i64) i64) g)\n"
+             ;; M1 positive: polymorphic recursive fn & nullary ADT instantiated at both f64 and i64
+             "(def (mk-empty a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-empty (- n 1))))\n"
+             "(def get-f64-list () -> (list f64) (mk-empty 0))\n"
+             "(def get-i64-list () -> (list i64) (mk-empty 0))\n"
+             "(def use-poly-inst () -> i64 (ensures (= result 1)) (let ((fa (get-f64-list)) (ib (get-i64-list))) (if (equal ib (get-i64-list)) 1 0)))\n"
+             "(def get-none-f64 () -> (Maybe f64) (Nothing))\n"
+             "(def get-none-i64 () -> (Maybe i64) (Nothing))\n"
+             "(def use-none-inst () -> i64 (ensures (= result 1)) (let ((fa (get-none-f64)) (ib (get-none-i64))) (if (equal ib (get-none-i64)) 1 0)))\n"
+             ;; M2.1 positive: top-level type alias is not hijacked by unqualified module import of same name
+             "(module m21 (export Pos21) (type Pos21 str))\n"
+             "(import m21)\n"
+             "(type Pos21 i64)\n"
+             "(def use-m21 ((x Pos21 (and (> x 0) (< x 100)))) -> (Pos21 (> result 1)) (+ x 1))\n"
+             ;; M2.2 positive: return refinement (Pos (Pos result)) where Pos is both type and predicate fn
+             "(module m22 (export Pos22) (type Pos22 i64) (def Pos22 ((x i64)) -> bool (> x 0)))\n"
+             "(import m22)\n"
+             "(def use-m22 ((x Pos22 (and (> x 0) (< x 100)))) -> (Pos22 (Pos22 result)) (+ x 1))\n"))
+         (ok-r (xan-verify-source ok-src))
+         (bad-srcs
+           (list
+             ;; Cyclic aliases (direct, mutual, parameterized, nested, unused-param)
+             "(type A A)"
+             "(type A B) (type B A)"
+             "(type (A x) (B x)) (type (B y) (A y))"
+             "(type A (list A))"
+             "(type A (fn (i64) A))"
+             "(type (K x) i64) (type C (K C))"
+             ;; Wrong alias arities & malformed alias headers
+             "(type (BoxVec a) (vec a)) (def f ((v BoxVec)) -> i64 0)"
+             "(type (BoxVec a) (vec a)) (def f ((v (BoxVec i64 i64))) -> i64 0)"
+             "(type PosInt i64) (def f ((x (PosInt i64))) -> i64 0)"
+             "(type (Empty) i64)"
+             "(type i64 str)"
+             "(type type i64)"
+             "(type !vec i64)"
+             "(type (T i64) i64)"
+             "(type (T a a) (pair a a))"
+             "(type T i64) (struct T (x i64))"
+             "(data D (Mk)) (type D i64)"
+             "(type T i64) (type T str)"
+             "(type NodeRef Node) (struct Node (next NodeRef))"
+             "(type Age64 i64) (struct RawAge (age Age64)) (def bad-raw-alias ((r RawAge)) -> Age64 (RawAge-age r))"
+             "(type UV (!vec i64)) (def f ((x (list UV))) -> i64 0)"
+             "(def bad-bare-type () type)"
+             ;; Bad function type params & polymorphic soundness
+             "(def (f) ((x i64)) -> i64 x)"
+             "(def (f a a) ((x a)) -> a x)"
+             "(def (f i64) ((x i64)) -> i64 x)"
+             "(def (f !a) ((x i64)) -> i64 x)"
+             "(def (f m/a) ((x i64)) -> i64 x)"
+             "(def (bad-swap a b) ((x a) (y b)) -> a y)"
+             "(def (bad-add a) ((x a)) -> a (+ x 1))"
+             "(def (bad-eq a) ((x a)) -> bool (ensures result) (equal x x))"
+             "(def (bad-untyped a) (x) x)"
+             "(def (same a) ((x a) (y a)) -> a x) (def bad ((n i64) (s str)) -> i64 (same n s))"
+             "(def (id a) ((x a)) -> a x) (def bad ((s str)) -> i64 (id s))"
+             ;; Malformed & nested-bang containers + pvec/vec separation
+             "(def bad ((x (!pvec i64))) -> i64 0)"
+             "(def bad ((x (!list i64))) -> i64 0)"
+             "(def bad ((x (!pair i64 str))) -> i64 0)"
+             "(def bad ((x (!i64-vec i64))) -> i64 0)"
+             "(def bad ((x (!vec))) -> i64 0)"
+             "(def bad ((x (!vec i64 i64))) -> i64 0)"
+             "(def bad ((x (!map i64))) -> i64 0)"
+             "(def bad ((x (!map str i64 bool))) -> i64 0)"
+             "(def bad ((x (pvec))) -> i64 0)"
+             "(def bad ((x (pvec i64 str))) -> i64 0)"
+             "(def bad ((x (vec !vec))) -> i64 0)"
+             "(def bad ((x (list (!vec i64)))) -> i64 0)"
+             "(def bad ((x (fn ((!vec i64)) i64))) -> i64 0)"
+             "(def bad ((x (fn (i64) (!vec i64)))) -> i64 0)"
+             "(def bad-pv-len ((pv (pvec i64))) -> i64 (len pv))"
+             "(def bad-pv-as-vec ((pv (pvec i64))) -> (vec i64) pv)"
+             ;; Safe stdlib helpers: unprovable contracts, type mismatches, fix61 overflow, untyped trapping
+             "(def bad ((m (map str i64)) (k str)) -> i64 (ensures (= result 0)) (map-get-or m k 0))"
+             "(def bad ((v (vec i64)) (i i64)) -> i64 (ensures (>= result 0)) (vec-get-or v i 0))"
+             "(def bad ((pv (pvec i64)) (i i64)) -> i64 (ensures (= result 0)) (pvec-get-or pv i 0))"
+             "(def bad ((xs (list i64))) -> i64 (ensures (= result 0)) (list-head-or xs 0))"
+             "(def bad ((s str)) -> vec (ensures (= (len result) 2)) (try-parse-lisp s))"
+             "(def bad ((m (vec i64)) (k str)) -> i64 (map-get-or m k 0))"
+             "(def bad ((v (pvec i64)) (i i64)) -> i64 (vec-get-or v i 0))"
+             "(def bad ((pv (vec i64)) (i i64)) -> i64 (pvec-get-or pv i 0))"
+             "(def bad ((x i64)) -> i64 (list-head-or x 0))"
+             "(def bad ((n i64)) -> vec (try-parse-lisp n))"
+             "(def bad ((m (map str i64)) (k str)) -> i64 (map-get-or m k (+ 1152921504606846975 1)))"
+             "(def bad () -> i64 (list-head-or (cons (+ 1152921504606846975 1) nil) 0))"
+             "(def bad (m k d) (map-get-or m k d))"
+             "(def bad (s) (try-parse-lisp s))"
+             ;; Adversarial review regression cases (C1, C2, H1, M1, M2, L1):
+             ;; C1: variable capture of nominal struct/data names during type-alias expansion
+             "(struct a (x i64)) (type MyA a) (type (VecA a) (vec MyA)) (def crash ((v (VecA i64))) -> i64 (fx+ (vec-get-or v 0 0) 0))"
+             "(struct a (x i64)) (type MyA a) (struct (Box a) (val MyA) (item a)) (def crash ((b (Box i64))) -> i64 (fx+ (Box-val b) 0))"
+             "(struct a (x i64)) (type MyA a) (def (forge a) ((s MyA)) -> a s)"
+             "(struct a (x i64)) (def bad-nom ((s (__xan_nom a))) -> i64 0)"
+             ;; C2: mutual cyclic alias bypass & illegal (struct <tparam>) substitution
+             "(struct S (x i64)) (type (A B) (struct B)) (type B (A S)) (def f ((x B)) -> i64 (S-x x))"
+             "(struct S (x i64)) (struct T (y str)) (type (Hack S) (struct S)) (def bad ((x (Hack T))) -> str (T-y x))"
+             "(struct S (x i64)) (struct T (y str)) (type (Hack2 S) (|STRUCT| S)) (def bad ((x (Hack2 T))) -> str (T-y x))"
+             ;; H1: case-sensitivity mismatch on |FN|, |Foo| vs foo
+             "(struct a (x i64)) (type (Id a) (|FN| (a) a)) (def f ((g (Id i64))) -> (fn (a) i64) g)"
+             "(type |Foo| i64) (type foo str) (def f ((x foo)) -> str x)"
+             ;; M1: polymorphic hash-cons separation (f64 instantiation must not become decidable-eq via i64 cache hit)
+             "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gf () -> (list f64) (mk-e 0)) (def gi () -> (list i64) (mk-e 0)) (def bad-m1 () -> i64 (let ((ib (gi)) (fa (gf))) (if (equal fa fa) 1 0)))"
+             ;; M2.1: top-level type alias must not be hijacked by unqualified import
+             "(module m (export Pos) (type Pos i64)) (import m) (type Pos str) (def f ((x Pos)) -> i64 (+ x 1))"
+             ;; M2.2: unprovable return refinement (Pos (Pos result)) must fail closed
+             "(module m (export Pos) (type Pos i64) (def Pos ((x i64)) -> bool (> x 0))) (import m) (def bad ((x Pos)) -> (Pos (Pos result)) x)"
+             ;; L1: nested 'any inside containers/fn rejected
+             "(def bad ((v (vec (list any)))) -> (vec (list any)) v)"
+             "(def bad ((f (fn (any) i64))) -> (fn (any) i64) f)"))
+         (bad-r (xan-st-all-rejected bad-srcs 0))
+         (ok (and (car ok-r) (car bad-r))))
+    (xan-st-report "w2-aliases-poly-containers-stdlib" ok
+      (cond
+        (ok
+         (let ((v (cdr ok-r)))
+           (cat "defuns=" (str (at v 0)) " specs=" (str (at v 1))
+                " vcs=" (str (at v 3)) " rejected=" (str (cdr bad-r)) "/" (str (xan-proper-list-len bad-srcs)))))
+        ((null (car ok-r)) (cat "positive suite failed: " (cdr ok-r)))
+        (t (cdr bad-r))))))
+
+;; Execute all 11 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader, CG, hygiene, W2).
 (def xan-run-self-test () (!io !try)
   (let* ((t0 (sys-time-ns))
          (p1 (xan-st-kernel-forgeries))
@@ -8797,7 +9650,8 @@
          (p8 (xan-st-reader))
          (p9 (xan-st-call-graph))
          (p10 (xan-st-r5-or-hygiene))
-         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10))
+         (p11 (xan-st-w2-aliases-poly-containers))
+         (ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11))
          (ms (xan-format-ms (- (sys-time-ns) t0))))
     (progn
       (print (cat (if ok "SELF-TEST ALL PASSED in " "SELF-TEST FAILED in ") ms " ms"))
