@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in bad: argument to vec-set expected vec, got (map str i64)
