@@ -155,9 +155,12 @@ export function xaRtEmitPairsPredsOnto(acc: unknown): unknown {
   return xaAsm(acc, xaRtEmitPairsSysOnto(), xaSysEmitGroup("preds"));
 }
 
-/** Emits the rt_equal_bool entry guard incrementing the per-thread recursion depth counter (cap 512) in gs:[440]. */
+/**
+ * Emits the rt_equal_bool fast flat entry (skipping TLS depth inc/dec and rt_sandbox_tick for identity, tag
+ * mismatch, flat atoms, and non-recursive strings) followed by the recursive depth guard (cap 512 in gs:[440]).
+ */
 export function xaRtEmitEqbDepthIncOnto(acc: unknown): unknown {
-  return xaAsm(acc, label("rt_equal_bool"), movRgs(0n, 440n), addRi(0n, 1n), cmpRi(0n, 512n), jcc("be", "rt_eqb_dok"), movRi(0n, 0n), movGsr(440n, 0n), jmp("rt_err_depth"), label("rt_eqb_dok"), movGsr(440n, 0n));
+  return xaAsm(acc, label("rt_equal_bool"), cmpRr(7n, 6n), jcc("ne", "rt_eqb_fdiff"), movRr(1n, 7n), andRi(1n, 7n), cmpRi(1n, 1n), jcc("e", "rt_eqb_slow_ent"), cmpRi(1n, 5n), jcc("e", "rt_eqb_slow_ent"), label("rt_eqb_fyes"), movRi(0n, 1n), ret(), label("rt_eqb_fdiff"), movRr(1n, 7n), andRi(1n, 7n), movRr(2n, 6n), andRi(2n, 7n), cmpRr(1n, 2n), jcc("ne", "rt_eqb_fno"), cmpRi(1n, 2n), jcc("e", "rt_eqb_fstr"), cmpRi(1n, 1n), jcc("e", "rt_eqb_slow_ent"), cmpRi(1n, 5n), jcc("e", "rt_eqb_slow_ent"), cmpRi(1n, 6n), jcc("e", "rt_eqb_slow_ent"), label("rt_eqb_fno"), movRi(0n, 0n), ret(), label("rt_eqb_fstr"), movRm(8n, 7n, 6n), movRm(9n, 6n, 6n), cmpRr(8n, 9n), jcc("ne", "rt_eqb_fno"), leaRm(7n, 7n, 14n), leaRm(6n, 6n, 14n), xaRtEmitEqbStrfuelOnto("rt_eqb_fsfok"), cmpRi(8n, 8n), jcc("b", "rt_eqb_fstr_lt8"), label("rt_eqb_fstr8_lp"), movRm(0n, 7n, 0n), movRm(11n, 6n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_eqb_fno"), addRi(7n, 8n), addRi(6n, 8n), subRi(8n, 8n), cmpRi(8n, 8n), jcc("ae", "rt_eqb_fstr8_lp"), cmpRi(8n, 0n), jcc("e", "rt_eqb_fyes"), addRr(7n, 8n), addRr(6n, 8n), movRm(0n, 7n, -8n), movRm(11n, 6n, -8n), cmpRr(0n, 11n), jcc("ne", "rt_eqb_fno"), jmp("rt_eqb_fyes"), label("rt_eqb_fstr_lt8"), cmpRi(8n, 4n), jcc("b", "rt_eqb_fstr1"), movRm32(0n, 7n, 0n), movRm32(11n, 6n, 0n), cmpRr(0n, 11n), jcc("ne", "rt_eqb_fno"), addRr(7n, 8n), addRr(6n, 8n), movRm32(0n, 7n, -4n), movRm32(11n, 6n, -4n), cmpRr(0n, 11n), jcc("ne", "rt_eqb_fno"), jmp("rt_eqb_fyes"), label("rt_eqb_fstr1"), movRi(10n, 0n), label("rt_eqb_fstr1_lp"), cmpRr(10n, 8n), jcc("ae", "rt_eqb_fyes"), movzxRx8(0n, 7n, 10n), movzxRx8(11n, 6n, 10n), cmpRr(0n, 11n), jcc("ne", "rt_eqb_fno"), addRi(10n, 1n), jmp("rt_eqb_fstr1_lp"), label("rt_eqb_slow_ent"), movRgs(0n, 440n), addRi(0n, 1n), cmpRi(0n, 512n), jcc("be", "rt_eqb_dok"), movRi(0n, 0n), movGsr(440n, 0n), jmp("rt_err_depth"), label("rt_eqb_dok"), movGsr(440n, 0n));
 }
 
 /** Emits the rt_equal_bool return sequence decrementing the TLS depth counter in gs:[440] and loading 0 or 1. */

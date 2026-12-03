@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1764 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1771 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -2948,15 +2948,31 @@ func xaWrapDecreasesLoop(revs any, fname any, acc any) any {
 	}
 }
 
-// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
-func xaWrapContracts(fname any, reqs any, enss any, decs any, body any) any {
+// Generates `(result __xa_cr1 ... __xa_cr<N-1>)` binder names for multi-value `ensures` contract checks.
+func xaContractResultNames(n any, idx any, acc any) any {
+	if (idx >= n) {
+		return reverse(acc)
+	} else {
+		return xaContractResultNames(n, alWrap((idx + 1)), alCons(func() any { if (idx == 0) { return alSym("result") }; return alSym(alCat("__xa_cr", alStr(idx))) }(), acc))
+	}
+}
+
+// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+func xaWrapContractsMv(fname any, reqs any, enss any, decs any, body any, retcnt any) any {
 	body1 := func() any {
 	if (enss == nil) {
 		return body
 	} else {
 		bexpr := func() any { if (alTail(body) == nil) { return alHead(body) }; return alCons(alSym("let"), alCons(nil, body)) }()
-		checks := xaWrapEnsuresLoop(reverse(enss), fname, alSym("result"))
-		return []any{[]any{alSym("let"), []any{[]any{alSym("result"), bexpr}}, checks}}
+		ncap := func() any { if (retcnt > 8) { return 8 }; return retcnt }()
+		results := func() any { if (ncap <= 1) { return nil }; return xaContractResultNames(ncap, 0, nil) }()
+		retExpr := func() any { if (ncap <= 1) { return alSym("result") }; return alCons(alSym("values"), results) }()
+		checks := xaWrapEnsuresLoop(reverse(enss), fname, retExpr)
+		if (ncap <= 1) {
+			return []any{[]any{alSym("let"), []any{[]any{alSym("result"), bexpr}}, checks}}
+		} else {
+			return []any{[]any{alSym("mv-let"), results, bexpr, checks}}
+		}
 	}
 }()
 	body2 := func() any {
@@ -2973,6 +2989,11 @@ func xaWrapContracts(fname any, reqs any, enss any, decs any, body any) any {
 		inner2 := func() any { if (alTail(body2) == nil) { return alHead(body2) }; return alCons(alSym("let"), alCons(nil, body2)) }()
 		return []any{xaWrapRequiresLoop(reverse(reqs), fname, inner2)}
 	}
+}
+
+// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
+func xaWrapContracts(fname any, reqs any, enss any, decs any, body any) any {
+	return xaWrapContractsMv(fname, reqs, enss, decs, body, 1)
 }
 
 // Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
@@ -13413,7 +13434,8 @@ func xaScanTopLoopPre(forms any, mod any) any {
 func xaScanTopRaw(forms any, mod any) any {
 	if (forms == nil) {
 		v := alTail(alTail(alTail(mod)))
-		return xaCmodWithV(mod, alPut(alPut(alPut(v, 1, reverse(alAt(v, 1))), 4, reverse(alAt(v, 4))), 16, reverse(alAt(v, 16))))
+		mod1 := xaCmodWithV(mod, alPut(alPut(alPut(v, 1, reverse(alAt(v, 1))), 4, reverse(alAt(v, 4))), 16, reverse(alAt(v, 16))))
+		return xaScanFinishPendingContracts(mod1)
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
@@ -13595,12 +13617,94 @@ func xaCmodDeclaredRetcnt(fname any, mod any) any {
 func xaScanRecordDeclaredRetcnt(fname any, hasret any, rawret any, mod any) any {
 	cf := xaCmodCflags(mod)
 	declared := xaNthSafe(5, cf)
+	pend := xaNthSafe(7, cf)
 	if ((hasret == nil) && (!(alTruthy(xaSbHasP(fname, declared))))) {
 		return mod
 	} else {
 		arity := func() any { if alTruthy(hasret) { return xaAirLRetCountFromType(rawret) }; return nil }()
 		updated := xaSbPut(fname, arity, declared)
-		return xaCmodSetCflags(mod, []any{nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), nil, updated, xaNthSafe(6, cf)})
+		ncf := func() any { if (pend == nil) { return []any{nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), nil, updated, xaNthSafe(6, cf)} }; return []any{nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), nil, updated, xaNthSafe(6, cf), pend} }()
+		return xaCmodSetCflags(mod, ncf)
+	}
+}
+
+// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 until all module functions are scanned.
+func xaScanRecordPendingContract(fname any, spec any, mod any) any {
+	cf := xaCmodCflags(mod)
+	pend := xaNthSafe(7, cf)
+	if ((spec == nil) && ((pend == nil) || (!(alTruthy(xaSbHasP(fname, pend)))))) {
+		return mod
+	} else {
+		updated := xaSbPut(fname, spec, pend)
+		return xaCmodSetCflags(mod, []any{nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xaNthSafe(4, cf), xaNthSafe(5, cf), xaNthSafe(6, cf), updated})
+	}
+}
+
+// Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
+func xaContractRetcntDefs(names any, funs any, declarations any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		name := alHead(names)
+		fn := xaSbGetVal(name, funs)
+		body := nth(3, fn)
+		externP := (body == nil)
+		params := xaParamNamesList(nth(2, fn), nil)
+		scalarP := alEqual(xaSbGetVal(name, declarations), 1)
+		arity := func() any { if (alTruthy(externP) && (!alTruthy(scalarP))) { return -1 }; return 1 }()
+		item := []any{name, nil, arity, 0, body, nil, nil, nil, alOr(externP, func() any { return scalarP }), params}
+		return xaContractRetcntDefs(alTail(names), funs, declarations, alCons(item, acc))
+	}
+}
+
+// Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
+func xaWrapPendingContractsLoop(names any, pend any, counts any, declarations any, funs any) any {
+	if (names == nil) {
+		return funs
+	} else {
+		fname := alHead(names)
+		spec := xaSbGetVal(fname, pend)
+		if (spec == nil) {
+			return xaWrapPendingContractsLoop(alTail(names), pend, counts, declarations, funs)
+		} else {
+			frec := xaSbGetVal(fname, funs)
+			params := nth(2, frec)
+			realBody := nth(3, frec)
+			decl := xaSbGetVal(fname, declarations)
+			infRc := xaAirLRetcntCapacity(xaAirLInferFnRetcnt(realBody, xaParamNamesList(params, nil), counts))
+			retcnt := func() any {
+	if alEqual(decl, 1) {
+		return 1
+	} else if ((!(decl == nil)) && (decl > infRc)) {
+		return decl
+	} else {
+		return infRc
+	}
+}()
+			wbody := xaWrapContractsMv(fname, nth(0, spec), nth(1, spec), nth(2, spec), realBody, retcnt)
+			nfrec := []any{nth(0, frec), nth(1, frec), params, wbody}
+			return xaWrapPendingContractsLoop(alTail(names), pend, counts, declarations, xaSbPut(fname, nfrec, funs))
+		}
+	}
+}
+
+// Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7.
+func xaScanFinishPendingContracts(mod any) any {
+	cf := xaCmodCflags(mod)
+	pend := xaNthSafe(7, cf)
+	if (pend == nil) {
+		return mod
+	} else {
+		funs := xaCmodXcmfuns(mod)
+		names := xaCmodXcmfunord(mod)
+		declarations := xaNthSafe(5, cf)
+		defs := xaContractRetcntDefs(names, funs, declarations, nil)
+		seed := xaAirLFnsigsToRetmapDefs(defs, map[any]any{})
+		counts := xaAirLRetcntFpLoop(defs, seed, alWrap((xaListLen(defs) + 2)))
+		nfuns := xaWrapPendingContractsLoop(names, pend, counts, declarations, funs)
+		v := alTail(alTail(alTail(mod)))
+		mod1 := xaCmodWithV(mod, alPut(v, 0, nfuns))
+		return xaCmodSetCflags(mod1, []any{nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xaNthSafe(4, cf), declarations, xaNthSafe(6, cf)})
 	}
 }
 
@@ -13649,7 +13753,9 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	decs := nth(2, cr)
 	realBody := nth(3, cr)
 	hascon := ((!(reqs == nil)) || (!(enss == nil)) || (!(decs == nil)))
-	body := func() any { if (alTruthy(xaCmodContractsP(mod)) && alTruthy(hascon)) { return xaWrapContracts(fname, reqs, enss, decs, realBody) }; return realBody }()
+	declRc := func() any { if alTruthy(alHead(sig)) { return xaAirLRetCountFromType(rawret) }; return nil }()
+	deferEns := alAnd(xaCmodContractsP(mod), func() any { return ((!(enss == nil)) && (!(alEqual(declRc, 1)))) })
+	body := func() any { if (alTruthy(xaCmodContractsP(mod)) && alTruthy(hascon) && (deferEns == nil)) { return xaWrapContracts(fname, reqs, enss, decs, realBody) }; return realBody }()
 	arity := xaListLen(params)
 	v0 := alTail(alTail(alTail(mod)))
 	nlocs := xaScanDefunLocflag(fname, isloc, alAt(v0, 15))
@@ -13657,7 +13763,8 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 	mod0g := xaScanRecordFntparams(fname, fntparams, mod0a)
 	mod0b := xaScanRecordRawFntype(fname, rawptypes, rawret, alHead(sig), mod0g)
 	mod0t := xaScanRecordDeclaredRetcnt(fname, alHead(sig), rawret, mod0b)
-	mod0 := xaScanRecordFnmeta(fname, alCons(alTail(pu), alHead(pu)), runiq, cspec, mod0t)
+	mod0p := xaScanRecordPendingContract(fname, func() any { if alTruthy(deferEns) { return []any{reqs, enss, decs} }; return nil }(), mod0t)
+	mod0 := xaScanRecordFnmeta(fname, alCons(alTail(pu), alHead(pu)), runiq, cspec, mod0p)
 	hit := xaSbGet(fname, xaCmodXcmfuns(mod0))
 	if ((hit == nil) == nil) {
 		return xaScanDefunUpdate(fname, alTail(hit), arity, params, body, rem, mod0)
@@ -20452,30 +20559,47 @@ func xaGtypChkLoop(stk any, state any, dyn any) any {
 	}
 }
 
+// Precomputes per-function mutable-variable (`setq`) sets once for reuse across generic inference and checking.
+func xaGtypBuildMsets(names any, funs any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fn := alHead(names)
+		frec := alGet(funs, fn)
+		body := nth(3, frec)
+		if (body == nil) {
+			return xaGtypBuildMsets(alTail(names), funs, acc)
+		} else {
+			ms := xaTypScanMsetLoop(body, nil)
+			return xaGtypBuildMsets(alTail(names), funs, func() any { if (ms == nil) { return acc }; return alPut(acc, fn, ms) }())
+		}
+	}
+}
+
 // Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
 // With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
-func xaGtypInferRound(names any, funs any, ft2 any, st0 any, grtbl any, wlim any, w any) any {
+func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets any, grtbl any, wlim any, w any) any {
 	if (names == nil) {
 		return alCons(grtbl, w)
 	} else {
 		fn := alHead(names)
-		frec := xaSbGetVal(fn, funs)
+		frec := alGet(funs, fn)
 		params := nth(2, frec)
 		body := nth(3, frec)
 		if (body == nil) {
-			return xaGtypInferRound(alTail(names), funs, ft2, st0, grtbl, wlim, w)
+			return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w)
 		} else {
-			ghit := xaSbGetVal(alCat(" ?gfn:", fn), st0)
+			ghit := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfn:", fn), st0) }; return nil }()
 			rawps := func() any { if (ghit == nil) { return nil }; return alHead(ghit) }()
 			rawret := func() any { if (ghit == nil) { return nil }; return alTail(ghit) }()
 			if (!(rawret == nil)) {
-				return xaGtypInferRound(alTail(names), funs, ft2, st0, grtbl, wlim, w)
+				return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w)
 			} else {
-				fntps := xaSbGetVal(alCat(" ?gfntp:", fn), st0)
-				sktmap := xaGtypSkolemTmap(fntps, nil)
+				fntps := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfntp:", fn), st0) }; return nil }()
+				sktmap := func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }()
 				fhit := xaSbGetVal(fn, ft2)
 				ptypes := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(rawps, sktmap, st0, nil) }()
-				mset := xaTypScanMsetLoop(body, nil)
+				mset := alGet(msets, fn)
 				env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 				state := []any{fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim}
 				er := xaGtypEval(xaTypLastExpr(body), env0, nil, state, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()))
@@ -20483,9 +20607,9 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, grtbl any, wlim any
 				inf0 := xaGtypResolveEval(alHead(er), alHead(alTail(er)), nil)
 				inf := func() any { if (pairp(inf0) && alEqual(alHead(inf0), "fn") && (xaGtypFnHasConcreteP(inf0, alHead(alTail(er))) == nil)) { return "fn" }; return inf0 }()
 				if ((inf == nil) || alEqual(inf, "__err__")) {
-					return xaGtypInferRound(alTail(names), funs, ft2, st0, grtbl, wlim, w1)
+					return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w1)
 				} else {
-					return xaGtypInferRound(alTail(names), funs, ft2, st0, xaSbPut(fn, inf, grtbl), wlim, w1)
+					return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, xaSbPut(fn, inf, grtbl), wlim, w1)
 				}
 			}
 		}
@@ -20494,46 +20618,46 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, grtbl any, wlim any
 
 // Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
 // carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
-func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, grtbl any, wlim any, w any) any {
+func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, hasGen any, msets any, grtbl any, wlim any, w any) any {
 	if (names == nil) {
 		return w
 	} else {
 		fn := alHead(names)
-		frec := xaSbGetVal(fn, funs)
+		frec := alGet(funs, fn)
 		params := nth(2, frec)
 		body := nth(3, frec)
 		if (body == nil) {
-			return xaGtypChkDefuns(alTail(names), funs, ft2, st0, grtbl, wlim, w)
+			return xaGtypChkDefuns(alTail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w)
 		} else {
-			ghit := xaSbGetVal(alCat(" ?gfn:", fn), st0)
+			ghit := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfn:", fn), st0) }; return nil }()
 			rawps := func() any { if (ghit == nil) { return nil }; return alHead(ghit) }()
 			rawret := func() any { if (ghit == nil) { return nil }; return alTail(ghit) }()
-			fntps := xaSbGetVal(alCat(" ?gfntp:", fn), st0)
-			sktmap := xaGtypSkolemTmap(fntps, nil)
+			fntps := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfntp:", fn), st0) }; return nil }()
+			sktmap := func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }()
 			fhit := xaSbGetVal(fn, ft2)
 			ptypes := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(rawps, sktmap, st0, nil) }()
-			ret0 := xaGtypRawEval(rawret, sktmap, st0, nil)
+			ret0 := func() any { if (rawret == nil) { return nil }; return xaGtypRawEval(rawret, sktmap, st0, nil) }()
 			rbase := func() any { if (fhit == nil) { return nil }; return xaGtypNormBase(alTail(fhit)) }()
 			ret := func() any {
 	if (!(rawret == nil)) {
 		return ret0
-	} else if alTruthy(xaTypStypesGenericP(rbase, st0)) {
+	} else if (alTruthy(hasGen) && alTruthy(xaTypStypesGenericP(rbase, st0))) {
 		return nil
 	} else {
 		return rbase
 	}
 }()
-			mset := xaTypScanMsetLoop(body, nil)
+			mset := alGet(msets, fn)
 			env0 := xaGtypEnvBindParams(params, ptypes, alCons(nil, nil))
 			state := []any{fn, funs, ft2, st0, mset, grtbl, nil, sktmap, wlim}
 			dyn := xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, nil), state, alCons(nil, func() any { if (wlim == nil) { return 1 }; return w }()))
-			return xaGtypChkDefuns(alTail(names), funs, ft2, st0, grtbl, wlim, func() any { if (wlim == nil) { return w }; return alTail(dyn) }())
+			return xaGtypChkDefuns(alTail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, func() any { if (wlim == nil) { return w }; return alTail(dyn) }())
 		}
 	}
 }
 
-// Whole-module generic typechecking pass: runs two return-inference rounds then checks all functions and
-// top-level forms.
+// Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
+// all functions and top-level forms.
 func xaGtypCheckMod(names any, funs any, tops any, ft2 any, st0 any) any {
 	return xaGtypCheckModLim(names, funs, tops, ft2, st0, nil)
 }
@@ -20542,11 +20666,13 @@ func xaGtypCheckMod(names any, funs any, tops any, ft2 any, st0 any) any {
 // sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
 // thousands of times fails fast instead of costing seconds.
 func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, wlim any) any {
-	r1 := xaGtypInferRound(names, funs, ft2, st0, nil, wlim, 1)
+	hasGen := xaSbHasP(" ?has_gen", st0)
+	msets := xaGtypBuildMsets(names, funs, map[any]any{})
+	r1 := xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, nil, wlim, 1)
 	gr1 := alHead(r1)
-	r2 := func() any { if (gr1 == nil) { return r1 }; return xaGtypInferRound(names, funs, ft2, st0, gr1, wlim, alTail(r1)) }()
+	r2 := func() any { if (gr1 == nil) { return r1 }; return xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, gr1, wlim, alTail(r1)) }()
 	gr2 := alHead(r2)
-	w3 := xaGtypChkDefuns(names, funs, ft2, st0, gr2, wlim, alTail(r2))
+	w3 := xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr2, wlim, alTail(r2))
 	if (tops == nil) {
 		return true
 	} else {

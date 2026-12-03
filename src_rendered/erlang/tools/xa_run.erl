@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 79 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 81 effectful]
 % effects: sys-exec=34, io=1
 -module(alien_mod).
--export([xar_write_stdout/1, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_left/3, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_find_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/5, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_split_lines_loop/5, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_loop/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/13, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
+-export([xar_write_stdout/1, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_left/3, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_find_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/5, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_split_lines_loop/5, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_loop/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/13, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
 -export_type([xar_strlist/0, xar_opts/0, xar_strset/0, xar_result/0, xar_tagresult/0, xar_vecres/0]).
 
 %% List of strings (CLI arguments, path segments, module names).
@@ -920,23 +920,43 @@ xar_dir_stat_p(St) ->
 xar_symlink_stat_p(St) ->
     ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 40960)).
 
+%% Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics.
+% !caps: (!fs-ro !try)
+% -spec xar_try_stat(string()) -> any().
+xar_try_stat(Path) ->
+    R = al_try(fun() -> sys_stat(Path) end),
+    case (al_at(R, 0) =:= ok) of
+        true -> al_at(R, 1);
+        false -> nil
+    end.
+
+%% Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+% !caps: (!fs-ro !try)
+% -spec xar_try_lstat(string()) -> any().
+xar_try_lstat(Path) ->
+    R = al_try(fun() -> sys_lstat(Path) end),
+    case (al_at(R, 0) =:= ok) of
+        true -> al_at(R, 1);
+        false -> nil
+    end.
+
 %% Check via sys-stat that a path exists and is a regular file (S_IFREG).
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_regular_file_p(string()) -> boolean().
 xar_regular_file_p(Path) ->
-    xar_reg_stat_p(sys_stat(Path)).
+    xar_reg_stat_p(xar_try_stat(Path)).
 
 %% Check via sys-stat that a path exists and is a directory.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_dir_p(string()) -> boolean().
 xar_dir_p(Path) ->
-    xar_dir_stat_p(sys_stat(Path)).
+    xar_dir_stat_p(xar_try_stat(Path)).
 
 %% Check via sys-stat that a non-directory path has at least one execute permission bit.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_executable_p(string()) -> boolean().
 xar_executable_p(Path) ->
-    St = sys_stat(Path),
+    St = xar_try_stat(Path),
     ((not (St =:= nil orelse St =:= [])) andalso (not al_truthy(al_nth(3, St))) andalso (not ((al_nth(2, St) band 73) =:= 0))).
 
 %% Verify via shell test -x that the current user actually has execute permission on path.
@@ -949,7 +969,7 @@ xar_exec_ok_slow_p(Path) ->
 % !caps: (!fs-ro !exec !try)
 % -spec xar_exec_ok_p(string(), any()) -> boolean().
 xar_exec_ok_p(Path, Mnts) ->
-    St = sys_stat(Path),
+    St = xar_try_stat(Path),
     case (not al_truthy(xar_reg_stat_p(St))) of
         true -> nil;
         false -> case ((al_nth(2, St) band 73) =:= 0) of
@@ -976,13 +996,13 @@ xar_try_getcwd() ->
     end.
 
 %% Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_realpath_loop(string(), xar_strlist(), integer(), boolean()) -> any().
 xar_realpath_loop(Cur, Segs, Hops, WantDir) ->
     case (Hops > 40) of
         true -> nil;
         false -> case (Segs =:= nil orelse Segs =:= []) of
-            true -> case (al_truthy(WantDir) andalso (not al_truthy(xar_dir_stat_p(sys_lstat(Cur))))) of
+            true -> case (al_truthy(WantDir) andalso (not al_truthy(xar_dir_stat_p(xar_try_lstat(Cur))))) of
                 true -> nil;
                 false -> Cur
             end;
@@ -991,12 +1011,12 @@ xar_realpath_loop(Cur, Segs, Hops, WantDir) ->
             case ((Seg =:= "") orelse (Seg =:= ".")) of
                 true -> xar_realpath_loop(Cur, Rem, Hops, WantDir);
                 false -> case (Seg =:= "..") of
-                    true -> case (not al_truthy(xar_dir_stat_p(sys_lstat(Cur)))) of
+                    true -> case (not al_truthy(xar_dir_stat_p(xar_try_lstat(Cur)))) of
                         true -> nil;
                         false -> xar_realpath_loop(xar_dirname(Cur), Rem, Hops, WantDir)
                     end;
                     false -> Next = xar_path_join(Cur, Seg),
-                    St = sys_lstat(Next),
+                    St = xar_try_lstat(Next),
                     case al_truthy(xar_symlink_stat_p(St)) of
                         true -> Tgt = sys_readlink(Next),
                         case ((Tgt =:= nil orelse Tgt =:= []) orelse (al_len(Tgt) =:= 0) orelse al_truthy(xar_has_bad_ctrl_p(Tgt))) of
@@ -1069,7 +1089,7 @@ xar_logical_cwd(ProcEnv) ->
     end.
 
 %% Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_walk_abs_symlink_stack(xar_strlist(), xar_strlist()) -> any().
 xar_walk_abs_symlink_stack(Segs, Stk) ->
     case (Segs =:= nil orelse Segs =:= []) of
@@ -1088,7 +1108,7 @@ end);
                         true -> ("/" ++ Seg);
                         false -> (al_car(Stk) ++ "/" ++ Seg)
                     end,
-                    St = sys_lstat(Next),
+                    St = xar_try_lstat(Next),
                     case al_truthy(xar_symlink_stat_p(St)) of
                         true -> Next;
                         false -> xar_walk_abs_symlink_stack(Rem, [Next | Stk])
@@ -1098,7 +1118,7 @@ end);
     end.
 
 %% Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_walk_rel_symlink_stack(xar_strlist(), any()) -> any().
 xar_walk_rel_symlink_stack(Segs, Stk) ->
     case (Segs =:= nil orelse Segs =:= []) of
@@ -1122,7 +1142,7 @@ xar_walk_rel_symlink_stack(Segs, Stk) ->
                         true -> Seg;
                         false -> (al_cdr(al_car(Stk)) ++ "/" ++ Seg)
                     end,
-                    St = sys_lstat(Next_1),
+                    St = xar_try_lstat(Next_1),
                     case al_truthy(xar_symlink_stat_p(St)) of
                         true -> Next_1;
                         false -> xar_walk_rel_symlink_stack(Rem, [[Seg | Next_1] | Stk])
@@ -1132,19 +1152,19 @@ xar_walk_rel_symlink_stack(Segs, Stk) ->
     end.
 
 %% Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_check_abs_symlink_hit(string()) -> any().
 xar_check_abs_symlink_hit(AbsPath) ->
     xar_walk_abs_symlink_stack(xar_split_slashes(AbsPath), nil).
 
 %% Check every incrementally-pushed prefix of a relative path without prepending $PWD.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_check_rel_symlink_hit(string()) -> any().
 xar_check_rel_symlink_hit(RelPath) ->
     xar_walk_rel_symlink_stack(xar_split_slashes(RelPath), nil).
 
 %% Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_mod_path_symlink_hit(any()) -> any().
 xar_mod_path_symlink_hit(Path) ->
     case ((Path =:= nil orelse Path =:= []) orelse (al_len(Path) =:= 0)) of
@@ -1208,7 +1228,7 @@ xar_real_self_dir(Argv0) ->
     end.
 
 %% Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xar_which(string()) -> any().
 xar_which(Name) ->
     Ex = sys_exec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", Name], ""),
@@ -1252,7 +1272,7 @@ xar_probe_exec(Paths, Mnts) ->
     end.
 
 %% Search candidate binary names on trusted PATH and return the first hit.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xar_which_first(xar_strlist()) -> any().
 xar_which_first(Names) ->
     case (Names =:= nil orelse Names =:= []) of
@@ -1324,7 +1344,7 @@ xar_detect_repo_root(SelfDir, CliPath) ->
     end.
 
 %% Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_resolve_lib_dir(any(), any()) -> xar_result().
 xar_resolve_lib_dir(Explicit, RepoRoot) ->
     case (not (Explicit =:= nil orelse Explicit =:= [])) of
@@ -1662,13 +1682,13 @@ xar_split_mod_segs(Name) ->
     xar_split_mod_segs_loop(Name, 0, al_len(Name), 0, nil).
 
 %% Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_probe_mod_segs_loop(string(), xar_strlist()) -> xar_tagresult().
 xar_probe_mod_segs_loop(Cur, Segs) ->
     case al_null(al_cdr(Segs)) of
         true ->
             Leaf = xar_path_join(Cur, (al_car(Segs) ++ ".aln")),
-            St = sys_lstat(Leaf),
+            St = xar_try_lstat(Leaf),
             case (St =:= nil orelse St =:= []) of
                 true -> [missing];
                 false -> case al_truthy(xar_symlink_stat_p(St)) of
@@ -1681,7 +1701,7 @@ xar_probe_mod_segs_loop(Cur, Segs) ->
             end;
         false ->
             Next = xar_path_join(Cur, al_car(Segs)),
-            St_1 = sys_lstat(Next),
+            St_1 = xar_try_lstat(Next),
             case (St_1 =:= nil orelse St_1 =:= []) of
                 true -> [missing];
                 false -> case al_truthy(xar_symlink_stat_p(St_1)) of
@@ -1695,7 +1715,7 @@ xar_probe_mod_segs_loop(Cur, Segs) ->
     end.
 
 %% Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_probe_one_mod_root(any(), xar_strlist()) -> xar_tagresult().
 xar_probe_one_mod_root(Root, Segs) ->
     case ((Root =:= nil orelse Root =:= []) orelse (al_len(Root) =:= 0)) of
@@ -1706,7 +1726,7 @@ xar_probe_one_mod_root(Root, Segs) ->
             case (not (Shit =:= nil orelse Shit =:= [])) of
                 true -> [sec | ("Security error: refusing symlinked module path: " ++ Shit)];
                 false ->
-                    St = sys_lstat(Clean),
+                    St = xar_try_lstat(Clean),
                     case (not al_truthy(xar_dir_stat_p(St))) of
                         true -> [missing];
                         false -> xar_probe_mod_segs_loop(Clean, Segs)
@@ -1715,7 +1735,7 @@ xar_probe_one_mod_root(Root, Segs) ->
     end.
 
 %% Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_probe_mod_roots(string(), any(), xar_strlist()) -> xar_tagresult().
 xar_probe_mod_roots(EntryDir, LibDir, Segs) ->
     case al_truthy(xar_has_bad_ctrl_p(EntryDir)) of
@@ -1734,7 +1754,7 @@ xar_probe_mod_roots(EntryDir, LibDir, Segs) ->
     end.
 
 %% Locate an imported module file by probing the script's directory first and --lib-dir second.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xar_find_mod_file(string(), string(), any()) -> xar_tagresult().
 xar_find_mod_file(ModName, EntryDir, LibDir) ->
     case (not al_truthy(xar_valid_mod_name_p(ModName))) of

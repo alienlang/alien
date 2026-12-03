@@ -1960,83 +1960,118 @@
            (nmod (nth 2 r)))
       (xa-init-preintern-quotes (cdr quos) slot nmax (fx+ totw qw) (cons (cons qw ent) wacc) nmod))))
 
-;; Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator.
+;; Emit a pre-interned string literal load into register `reg` as pre-normalized numeric IR onto a reverse accumulator.
 (def xa-init-emit-str-buf (s reg qenv acc)
   (if (fx= (len s) 0)
-    (xa-asm acc (mov-rrip reg "rt_val_empty_str"))
-    (let ((lbl (xa-init-qenv-lbl "xstr_" (xa-sb-get-val s (at qenv 1)) (at qenv 3))))
-      (xa-asm acc (lea-rip reg lbl) (add-ri reg 2)))))
+    (cons (list 16 reg "rt_val_empty_str") acc)
+    (let ((lbl (xa-init-qenv-lbl "xstr_" (get (at qenv 1) s) (at qenv 3))))
+      (cons (list 11 reg 2) (cons (list 15 reg lbl) acc)))))
 
-;; Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`.
+;; Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
+(def xa-init-qval-atom-p (qv)
+  (or (null qv)
+      (and (numberp qv) (not (f64p qv)))
+      (stringp qv)
+      (symbolp qv)))
+
+;; Emit a quoted map literal into rax as pre-normalized numeric IR onto a reverse accumulator.
 (def xa-init-emit-qmap-buf (pairs slot qenv acc)
-  (let ((a1 (xa-init-emit-qval-buf pairs slot qenv acc)))
-    (xa-asm a1 (mov-rr 7 0) (call "rt_b_map_from_pairs"))))
+  (let ((a1 (xa-init-emit-qval-dst pairs 7 slot qenv acc)))
+    (cons (list 9 "rt_b_map_from_pairs") a1)))
 
-;; Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator.
+;; Emit quoted vector elements into descending stack slots as pre-normalized numeric IR onto a reverse accumulator.
 (def xa-init-emit-qvec-loop-buf (elems sl slot1 qenv acc)
   (if (null elems)
     acc
-    (let* ((a1 (xa-init-emit-qval-buf (car elems) slot1 qenv acc))
-           (a2 (xa-asm a1 (mov-mr 5 (xa-slot-off sl) 0))))
-      (xa-init-emit-qvec-loop-buf (cdr elems) (fx- sl 1) slot1 qenv a2))))
+    (->> acc
+      (xa-init-emit-qval-dst (car elems) 0 slot1 qenv)
+      (cons (list 3 5 (xa-slot-off sl) 0))
+      (xa-init-emit-qvec-loop-buf (cdr elems) (fx- sl 1) slot1 qenv))))
 
-;; Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator.
+;; Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator.
 (def xa-init-emit-qvec-buf (elems slot qenv acc)
   (let ((n (xa-list-len elems)))
     (if (fx= n 0)
-      (xa-asm acc (mov-ri 7 0) (mov-ri 6 0) (call "rt_b_vec"))
+      (cons (list 9 "rt_b_vec") (cons (list 4 6 0) (cons (list 4 7 0) acc)))
       (let* ((slot1 (fx+ slot n))
              (topsl (fx- slot1 1))
              (a1 (xa-init-emit-qvec-loop-buf elems topsl slot1 qenv acc)))
-        (xa-asm a1 (mov-ri 7 n) (lea-rm 6 5 (xa-slot-off topsl)) (call "rt_b_vec"))))))
+        (cons (list 9 "rt_b_vec")
+          (cons (list 14 6 5 (xa-slot-off topsl))
+            (cons (list 4 7 n) a1)))))))
 
-;; Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator.
+;; Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
+;; steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
 (def xa-init-emit-qlist-cons-buf (revs toff slot1 qenv acc)
   (if (null revs)
     acc
-    (let* ((a1 (xa-init-emit-qval-buf (car revs) slot1 qenv acc))
-           (a2 (xa-asm a1 (mov-rr 7 0) (mov-rm 6 5 toff) (call "rt_b_cons"))))
-      (if (null (cdr revs))
-        a2
-        (xa-init-emit-qlist-cons-buf (cdr revs) toff slot1 qenv (xa-asm a2 (mov-mr 5 toff 0)))))))
+    (let ((el (car revs)))
+      (if (xa-init-qval-atom-p el)
+        (->> acc
+          (cons (list 1 6 0))
+          (xa-init-emit-qval-dst el 7 slot1 qenv)
+          (cons (list 9 "rt_b_cons"))
+          (xa-init-emit-qlist-cons-buf (cdr revs) toff slot1 qenv))
+        (let* ((a1 (cons (list 3 5 toff 0) acc))
+               (a2 (xa-init-emit-qval-dst el 7 slot1 qenv a1))
+               (a3 (cons (list 9 "rt_b_cons") (cons (list 2 6 5 toff) a2))))
+          (xa-init-emit-qlist-cons-buf (cdr revs) toff slot1 qenv a3))))))
 
-;; Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations.
+;; Emit a quoted list spine into rax as pre-normalized numeric IR without `xa-cmod` or `xa-fnctx` allocations.
 (def xa-init-emit-qlist-buf (qv slot qenv acc)
   (let* ((sp (xa-qpair-split qv nil))
          (revs (car sp))
          (tail (cdr sp))
          (toff (xa-slot-off slot))
          (slot1 (fx+ slot 1))
-         (a1 (xa-init-emit-qval-buf tail slot1 qenv acc))
-         (a2 (xa-asm a1 (mov-mr 5 toff 0))))
-    (xa-init-emit-qlist-cons-buf revs toff slot1 qenv a2)))
+         (el0 (car revs)))
+    (if (xa-init-qval-atom-p el0)
+      (->> acc
+        (xa-init-emit-qval-dst tail 6 slot1 qenv)
+        (xa-init-emit-qval-dst el0 7 slot1 qenv)
+        (cons (list 9 "rt_b_cons"))
+        (xa-init-emit-qlist-cons-buf (cdr revs) toff slot1 qenv))
+      (let* ((a1 (xa-init-emit-qval-dst tail 0 slot1 qenv acc))
+             (a2 (cons (list 3 5 toff 0) a1))
+             (a3 (xa-init-emit-qval-dst el0 7 slot1 qenv a2))
+             (a4 (cons (list 9 "rt_b_cons") (cons (list 2 6 5 toff) a3))))
+        (xa-init-emit-qlist-cons-buf (cdr revs) toff slot1 qenv a4)))))
 
-;; Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
-(def xa-init-emit-qval-buf (qv slot qenv acc)
+;; Emit pre-normalized numeric IR materializing a pre-interned quoted datum into GPR `dst` (0=rax, 6=rsi, 7=rdi).
+(def xa-init-emit-qval-dst (qv dst slot qenv acc)
   (cond
-    ((null qv) (xa-asm acc (mov-ri 0 7)))
-    ((numberp qv)
+    ((null qv) (cons (list 4 dst 7) acc))
+    ((and (numberp qv) (not (f64p qv)))
      (if (xa-fixnum-fits qv)
-       (xa-asm acc (mov-ri 0 (* qv 8)))
-       (let ((lbl (xa-init-qenv-lbl "xbig_" (xa-sb-get-val (str qv) (at qenv 2)) (at qenv 3))))
-         (xa-asm acc (mov-rrip 0 lbl)))))
-    ((stringp qv) (xa-init-emit-str-buf qv 0 qenv acc))
+       (cons (list 4 dst (* qv 8)) acc)
+       (let ((lbl (xa-init-qenv-lbl "xbig_" (get (at qenv 2) (str qv)) (at qenv 3))))
+         (cons (list 16 dst lbl) acc))))
+    ((stringp qv) (xa-init-emit-str-buf qv dst qenv acc))
     ((symbolp qv)
      (let ((low (string-downcase (str qv))))
        (if (equal low "t")
-         (xa-asm acc (mov-rrip 0 "rt_val_t"))
-         (let ((lbl (xa-init-qenv-lbl "xsym_" (xa-sb-get-val low (at qenv 0)) (at qenv 3))))
-           (xa-asm acc (mov-rrip 0 lbl))))))
+         (cons (list 16 dst "rt_val_t") acc)
+         (let ((lbl (xa-init-qenv-lbl "xsym_" (get (at qenv 0) low) (at qenv 3))))
+           (cons (list 16 dst lbl) acc)))))
     ((f64p qv)
-     (xa-asm (xa-init-emit-str-buf (f64->str qv) 7 qenv acc) (call "rt_b_f64")))
+     (let ((a1 (cons (list 9 "rt_b_f64") (xa-init-emit-str-buf (f64->str qv) 7 qenv acc))))
+       (if (fx= dst 0) a1 (cons (list 1 dst 0) a1))))
     ((null (pairp qv)) (error (cat "Unsupported quoted literal value: " (format-sexp qv))))
     ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit"))
-     (xa-init-emit-qvec-buf (cdr qv) slot qenv acc))
+     (let ((a1 (xa-init-emit-qvec-buf (cdr qv) slot qenv acc)))
+       (if (fx= dst 0) a1 (cons (list 1 dst 0) a1))))
     ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_map_lit"))
-     (xa-init-emit-qmap-buf (cdr qv) slot qenv acc))
-    (t (xa-init-emit-qlist-buf qv slot qenv acc))))
+     (let ((a1 (xa-init-emit-qmap-buf (cdr qv) slot qenv acc)))
+       (if (fx= dst 0) a1 (cons (list 1 dst 0) a1))))
+    (t
+     (let ((a1 (xa-init-emit-qlist-buf qv slot qenv acc)))
+       (if (fx= dst 0) a1 (cons (list 1 dst 0) a1))))))
 
-;; Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state.
+;; Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
+(def xa-init-emit-qval-buf (qv slot qenv acc)
+  (xa-init-emit-qval-dst qv 0 slot qenv acc))
+
+;; Stream-compile a slice of quotes one quote at a time directly from pre-normalized label-free IR into `csst`.
 (def xa-init-par-quotes-loop (quos slot o2p qenv csst)
   (if (null quos)
     csst
@@ -2044,11 +2079,10 @@
            (qid (car ent))
            (qv (cdr ent))
            (qlbl (xa-init-qenv-lbl "xq_" qid (at qenv 3)))
-           (a1 (xa-init-emit-qval-buf qv slot qenv nil))
-           (a2 (xa-asm a1 (mov-ripr qlbl 0)))
+           (a1 (xa-init-emit-qval-dst qv 0 slot qenv nil))
+           (a2 (cons (list 17 qlbl 0) a1))
            (ir (reverse a2))
-           (opt (if o2p (xa-peephole-o2 ir) (xa-peephole ir)))
-           (nsst (xa-stream-add-fn-ir opt 0 csst)))
+           (nsst (xa-stream-add-fn-ir-norm ir (car csst) 0 (nth 1 csst) (nth 2 csst))))
       (xa-init-par-quotes-loop (cdr quos) slot o2p qenv nsst))))
 
 ;; `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
@@ -10700,6 +10734,10 @@
           (xa-air-m4b-data-bclos (cdr refs) tbl
             (xa-rt-data-bclo clbl flbl arity acc)))))))
 
+;; Emit a labeled zero-initialized byte block of size `n` in M4b `.data`.
+(def xa-air-m4b-data-z (lbl n acc)
+  (xa-asm acc (label lbl) (zero-bytes n)))
+
 ;; Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.
 (def xa-air-m4b-rt-data-scalars (acc)
   (->> acc
@@ -10725,8 +10763,8 @@
     (xa-rt-data-q "rt_msg_slab_head" 0)
     (xa-rt-data-q "rt_msg_slab_cnt" 0)
     (xa-rt-data-q "rt_xf_blk_lock" 0)
-    (xa-rt-data-q "rt_xf_blk_head" 0)
-    (xa-rt-data-q "rt_xf_blk_cnt" 0)
+    (xa-air-m4b-data-z "rt_xf_blk_head" 40)
+    (xa-air-m4b-data-z "rt_xf_blk_cnt" 40)
     (xa-rt-data-q "rt_dead_thr_lock" 0)
     (xa-rt-data-q "rt_dead_thr_head" 0)
     (xa-rt-data-q "rt_pool_lock" 0)

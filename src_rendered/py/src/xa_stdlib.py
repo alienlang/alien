@@ -77,18 +77,13 @@ def xa_std_join_pass(xs, acc):
         m = (head(xs) + nth(1, xs))
         return xa_std_join_pass(tail(tail(xs)), cons(m, acc))
 
-# Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
+# Joins a list of string chunks in one linear O(N) pass via native string-join.
 def xa_std_join_chunks(xs):
-    if (xs is None):
-        return ""
-    elif (tail(xs) is None):
-        return head(xs)
-    else:
-        return xa_std_join_chunks(xa_std_join_pass(xs, None))
+    return string_join(xs, "")
 
-# Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
+# Reverses an accumulated chunk list and joins it in one linear O(N) pass via native string-join.
 def xa_std_join_rev(rxs):
-    return xa_std_join_chunks(reverse(rxs))
+    return string_join(reverse(rxs), "")
 
 # Builds an indentation string in 8-space chunks then single spaces to minimize conses.
 def xa_std_spaces_loop(n, acc):

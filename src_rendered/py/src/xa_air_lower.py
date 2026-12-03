@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 488 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 492 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -394,7 +394,7 @@ def xa_air_l_st_restore_lam(st, st_end, fn_sigs1, nlifted):
 # Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 def xa_air_l_fresh_val_loop(pfx, vid, used):
     cand = (pfx + number_to_string(vid))
-    if (xa_sb_has_p(cand, used) is None):
+    if (al_bool((cand in used)) is None):
         return cons(cand, al_wrap((vid + 1)))
     else:
         return xa_air_l_fresh_val_loop(pfx, al_wrap((vid + 1)), used)
@@ -422,16 +422,53 @@ def xa_air_l_fresh_blk(pfx, st):
 # Deduplicate a constant payload into module data, returning an existing label on hit or allocating a new entry.
 def xa_air_l_intern_data(pfx, kind, key, payload, st):
     tbl = xa_air_l_st_datatbl(st)
-    lbl0 = xa_sb_get_val(key, tbl)
+    lbl0 = tbl.get(key)
     if (not (lbl0 is None)):
         return cons(lbl0, st)
     else:
         did = xa_air_l_st_dataid(st)
         lbl = (pfx + number_to_string(did))
-        ntbl = xa_sb_put(key, lbl, tbl)
+        ntbl = map_put(tbl, key, lbl)
         ndata = cons([lbl, kind, payload], xa_air_l_st_datarev(st))
         st1 = xa_air_l_st_set_data(st, ntbl, ndata, al_wrap((did + 1)))
         return cons(lbl, st1)
+
+# Allocate a fresh deterministic module data label without string-key deduplication (for huge literal tables).
+def xa_air_l_alloc_data(pfx, kind, payload, st):
+    did = xa_air_l_st_dataid(st)
+    lbl = (pfx + number_to_string(did))
+    ndata = cons([lbl, kind, payload], xa_air_l_st_datarev(st))
+    st1 = xa_air_l_st_set_data(st, xa_air_l_st_datatbl(st), ndata, al_wrap((did + 1)))
+    return cons(lbl, st1)
+
+# Push vector elements `i..n-1` onto the bounded-size traversal stack `stk` tail-recursively.
+def xa_air_l_small_vec_push(v, i, n, stk):
+    if (i >= n):
+        return stk
+    else:
+        return xa_air_l_small_vec_push(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), stk))
+
+# Tail-recursively check whether an S-expression datum (pairs and vectors) contains at most `rem` nodes.
+def xa_air_l_small_sexp_p(cur, stk, rem):
+    if (rem <= 0):
+        return None
+    elif pairp(cur):
+        return xa_air_l_small_sexp_p(head(cur), cons(tail(cur), stk), al_wrap((rem - 1)))
+    elif vecp(cur):
+        n = al_len(cur)
+        if (n >= rem):
+            return None
+        elif al_num_eq(n, 0):
+            if (stk is None):
+                return True
+            else:
+                return xa_air_l_small_sexp_p(head(stk), tail(stk), al_wrap((rem - 1)))
+        else:
+            return xa_air_l_small_sexp_p(cur[0], xa_air_l_small_vec_push(cur, 1, n, stk), al_wrap((rem - 1)))
+    elif (stk is None):
+        return True
+    else:
+        return xa_air_l_small_sexp_p(head(stk), tail(stk), al_wrap((rem - 1)))
 
 # Encode a capability bitmask into AIR `cap` or `caps` instruction attributes (collapsing mask 6 to `fs`).
 def xa_air_l_caps_attrs(mask):
@@ -526,14 +563,16 @@ def xa_air_l_emit_f64(f, st):
     dr = xa_air_l_intern_data("f64_", "f64", ("F:" + f64_to_str(f)), f, st)
     return xa_air_l_emit1("v", "val", "h.const", [[sym("imm-data"), head(dr)]], tail(dr))
 
-# Intern a quoted cons-list constant in module data and emit an `h.const` referencing its label.
+# Intern a quoted cons-list constant in module data (deduplicating compact lists; avoiding megabyte key
+# formatting on giant literal tables) and emit an `h.const` referencing its label.
 def xa_air_l_emit_pair_data(p, st):
-    dr = xa_air_l_intern_data("pair_", "pair", ("P:" + xa_std_format_sexp(p)), p, st)
+    dr = (xa_air_l_intern_data("pair_", "pair", ("P:" + xa_std_format_sexp(p)), p, st) if al_truthy(xa_air_l_small_sexp_p(p, None, 128)) else xa_air_l_alloc_data("pair_", "pair", p, st))
     return xa_air_l_emit1("v", "val", "h.const", [[sym("imm-data"), head(dr)]], tail(dr))
 
-# Intern a constant vector literal in module data and emit an `h.const` referencing its label.
+# Intern a constant vector literal in module data (deduplicating compact vectors) and emit an `h.const`
+# referencing its label.
 def xa_air_l_emit_vec_data(v, st):
-    dr = xa_air_l_intern_data("vec_", "vec", ("V:" + xa_std_format_sexp(v)), v, st)
+    dr = (xa_air_l_intern_data("vec_", "vec", ("V:" + xa_std_format_sexp(v)), v, st) if al_truthy(xa_air_l_small_sexp_p(v, None, 128)) else xa_air_l_alloc_data("vec_", "vec", v, st))
     return xa_air_l_emit1("v", "val", "h.const", [[sym("imm-data"), head(dr)]], tail(dr))
 
 # Emit an `h.const` producing an immediate symbol value.
@@ -3208,7 +3247,7 @@ def xa_air_l_lower_lambda(pforms, body0, env, st):
                         return cons(xa_air_err(nth(1, vres)), st)
                     else:
                         raw_blks = reverse(xa_air_l_st_fblks(st_end))
-                        bi = xa_air_l_build_blks_loop(raw_blks, 0, xa_air_l_st_loophdr(st_end), self_tgt, None, None, None, 0, None)
+                        bi = xa_air_l_build_blks_loop(raw_blks, 0, xa_air_l_st_loophdr(st_end), self_tgt, None, {}, None, 0, {})
                         rets = xa_air_l_n_vals(xa_air_l_retcnt_capacity(retcnt), None)
                         lam_caps = xa_air_l_st_rcaps(st_end)
                         lam_fn = xa_air_mk_fn(lam_name, params, rets, 0, lam_caps, xa_air_list_to_vec(nth(0, bi)), nth(1, bi), nth(2, bi), nth(3, bi), (["var-results"] if (retcnt < 0) else None))
@@ -4671,7 +4710,7 @@ def xa_air_l_reg_params_vt(params, blk_id, valtbl, valord_rev, vid):
         pname = nth(0, p)
         pty = nth(1, p)
         pfacts = nth(2, p)
-        return xa_air_l_reg_params_vt(tail(params), blk_id, xa_sb_put(pname, [vid, pty, pfacts, blk_id, -1, "param"], valtbl), cons(pname, valord_rev), al_wrap((vid + 1)))
+        return xa_air_l_reg_params_vt(tail(params), blk_id, map_put(valtbl, pname, [vid, pty, pfacts, blk_id, -1, "param"]), cons(pname, valord_rev), al_wrap((vid + 1)))
 
 # Register an instruction's SSA destinations into the function value table and definition-order list.
 def xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
@@ -4681,16 +4720,25 @@ def xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
         d = head(dsts)
         dname = nth(0, d)
         dty = nth(1, d)
-        return xa_air_l_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, xa_sb_put(dname, [vid, dty, facts, blk_id, idx, op], valtbl), cons(dname, valord_rev), al_wrap((vid + 1)))
+        return xa_air_l_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, map_put(valtbl, dname, [vid, dty, facts, blk_id, idx, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
 
-# Iterate over a block's instruction vector to populate `valtbl` and `valord` for every defined SSA value.
+# Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+# 1-dst cases directly without tuple allocation.
 def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
     if (i >= n):
         return [valtbl, valord_rev, vid]
     else:
         ins = al_vec_ref(insts, i)
-        st = xa_air_l_reg_dsts_vt(xa_air_inst_dsts(ins), xa_air_inst_op(ins), xa_air_inst_facts(ins), blk_id, i, valtbl, valord_rev, vid)
-        return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
+        dsts = xa_air_inst_dsts(ins)
+        if (dsts is None):
+            return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
+        elif (tail(dsts) is None):
+            d = head(dsts)
+            dname = head(d)
+            return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, head(tail(d)), xa_air_inst_facts(ins), blk_id, i, xa_air_inst_op(ins)]), cons(dname, valord_rev), al_wrap((vid + 1)))
+        else:
+            st = xa_air_l_reg_dsts_vt(dsts, xa_air_inst_op(ins), xa_air_inst_facts(ins), blk_id, i, valtbl, valord_rev, vid)
+            return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
 
 # Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 # building `valtbl`, `valord`, and `blkidx`.
@@ -4706,8 +4754,8 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
         battrs0 = nth(4, rb)
         battrs = (cons("loop-header", battrs0) if (al_truthy(loophdr) and al_equal(bname, self_tgt)) else battrs0)
         blk = xa_air_mk_blk(blk_id, bname, bparams, insts_vec, term, battrs)
-        nblkidx = xa_sb_put(bname, blk_id, blkidx)
-        stp = xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid)
+        nblkidx = map_put(blkidx, bname, blk_id)
+        stp = ([valtbl, valord_rev, vid] if (bparams is None) else xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid))
         sti = xa_air_l_reg_insts_vt(insts_vec, 0, al_len(insts_vec), blk_id, nth(0, stp), nth(1, stp), nth(2, stp))
         return xa_air_l_build_blks_loop(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), nth(0, sti), nth(1, sti), nth(2, sti), nblkidx)
 
@@ -4717,7 +4765,7 @@ def xa_air_l_seed_param_env(params, env, used):
         return cons(env, used)
     else:
         nm = nth(0, head(params))
-        return xa_air_l_seed_param_env(tail(params), xa_sb_put(nm, nm, env), xa_sb_put(nm, True, used))
+        return xa_air_l_seed_param_env(tail(params), map_put(env, nm, nm), map_put(used, nm, True))
 
 # Check whether a guard-kind list contains at least one non-nil runtime check.
 def xa_air_l_has_nonnil_p(xs):
@@ -4787,7 +4835,7 @@ def xa_air_l_lower_def(def_item, st):
             return cons(xa_air_err(nth(1, vres)), st2)
         else:
             raw_blks = reverse(xa_air_l_st_fblks(st2))
-            bi = xa_air_l_build_blks_loop(raw_blks, 0, xa_air_l_st_loophdr(st2), self_tgt, None, None, None, 0, None)
+            bi = xa_air_l_build_blks_loop(raw_blks, 0, xa_air_l_st_loophdr(st2), self_tgt, None, {}, None, 0, {})
             rets = xa_air_l_n_vals(xa_air_l_retcnt_capacity(retcnt), None)
             final_caps = (xa_air_l_st_rcaps(st2) if al_truthy(is_main) else caps)
             fn = xa_air_mk_fn(fname, params, rets, 0, final_caps, xa_air_list_to_vec(nth(0, bi)), nth(1, bi), nth(2, bi), nth(3, bi), (["var-results"] if (retcnt < 0) else None))
@@ -5902,15 +5950,15 @@ def xa_air_h2l_seed_params(ps, uvals, kind_map):
         p = head(ps)
         pnm = nth(0, p)
         pk = xa_air_h2l_extract_fact_kind(nth(2, p))
-        nkm = (kind_map if (pk is None) else xa_sb_put(pnm, pk, kind_map))
-        return xa_air_h2l_seed_params(tail(ps), xa_sb_put(pnm, True, uvals), nkm)
+        nkm = (kind_map if (pk is None) else map_put(kind_map, pnm, pk))
+        return xa_air_h2l_seed_params(tail(ps), map_put(uvals, pnm, True), nkm)
 
 # Mark all destination SSA names of an instruction as occupied in `used-vals`.
 def xa_air_h2l_seed_dsts(dsts, uvals):
     if (dsts is None):
         return uvals
     else:
-        return xa_air_h2l_seed_dsts(tail(dsts), xa_sb_put(nth(0, head(dsts)), True, uvals))
+        return xa_air_h2l_seed_dsts(tail(dsts), map_put(uvals, nth(0, head(dsts)), True))
 
 # Pre-scan a block's instructions to populate `used-vals`, `h.refine`/`h.check` substitution aliases,
 # and inferred value kinds.
@@ -5919,15 +5967,22 @@ def xa_air_h2l_seed_insts(insts, i, n, uvals, subst, kind_map, data_map):
         return [uvals, subst, kind_map]
     else:
         ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
         dsts = xa_air_inst_dsts(ins)
-        args = xa_air_inst_args(ins)
-        facts = xa_air_inst_facts(ins)
-        nu = xa_air_h2l_seed_dsts(dsts, uvals)
-        ns = (xa_sb_put(nth(0, head(dsts)), xa_air_v_op_arg1(head(args)), subst) if (al_equal(op, "h.refine") and pairp(dsts) and (tail(dsts) is None) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (xa_sb_put(nth(0, head(dsts)), xa_air_v_op_arg1(nth(1, args)), subst) if (al_equal(op, "h.check") and pairp(dsts) and (tail(dsts) is None) and pairp(tail(args)) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) else subst))
-        ik = (xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map) if (pairp(dsts) and (tail(dsts) is None)) else None)
-        nkm = (kind_map if (ik is None) else xa_sb_put(nth(0, head(dsts)), ik, kind_map))
-        return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, nu, ns, nkm, data_map)
+        if (dsts is None):
+            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, uvals, subst, kind_map, data_map)
+        elif (tail(dsts) is None):
+            dnm = head(head(dsts))
+            op0 = xa_air_inst_op(ins)
+            op = (op0 if stringp(op0) else str(op0))
+            args = xa_air_inst_args(ins)
+            facts = xa_air_inst_facts(ins)
+            nu = map_put(uvals, dnm, True)
+            ns = (map_put(subst, dnm, xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.refine") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (map_put(subst, dnm, xa_air_v_op_arg1(nth(1, args))) if (al_equal(op, "h.check") and pairp(tail(args)) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) else subst))
+            ik = xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map)
+            nkm = (kind_map if (ik is None) else map_put(kind_map, dnm, ik))
+            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, nu, ns, nkm, data_map)
+        else:
+            return xa_air_h2l_seed_insts(insts, al_wrap((i + 1)), n, xa_air_h2l_seed_dsts(dsts, uvals), subst, kind_map, data_map)
 
 # Pre-scan all blocks of a function to build `used-vals`, `used-blks`, `subst`, and initial `kind-map`
 # before H->L lowering.
@@ -5937,10 +5992,11 @@ def xa_air_h2l_seed_blks(blocks, b, nb, uvals, ublks, subst, kind_map, data_map)
     else:
         blk = al_vec_ref(blocks, b)
         bname = xa_air_blk_name(blk)
-        pr = xa_air_h2l_seed_params(xa_air_blk_params(blk), uvals, kind_map)
+        bps = xa_air_blk_params(blk)
+        pr = (cons(uvals, kind_map) if (bps is None) else xa_air_h2l_seed_params(bps, uvals, kind_map))
         u1 = head(pr)
         km1 = tail(pr)
-        ub1 = xa_sb_put(bname, True, ublks)
+        ub1 = map_put(ublks, bname, True)
         insts = xa_air_blk_insts(blk)
         ir = xa_air_h2l_seed_insts(insts, 0, al_len(insts), u1, subst, km1, data_map)
         return xa_air_h2l_seed_blks(blocks, al_wrap((b + 1)), nb, nth(0, ir), ub1, nth(1, ir), nth(2, ir), data_map)
@@ -5955,9 +6011,9 @@ def xa_air_h2l_rec_term_preds(ops, pred_b, pcnts, pinfo):
         if al_eq(xa_air_v_op_tag(opnd), sym("blk-ref")):
             tname = nth(1, opnd)
             targs = nth(2, opnd)
-            ch = xa_sb_get_val(tname, pcnts)
+            ch = pcnts.get(tname)
             nc = (1 if (ch is None) else al_wrap((ch + 1)))
-            return xa_air_h2l_rec_term_preds(tail(ops), pred_b, xa_sb_put(tname, nc, pcnts), (xa_sb_put(tname, cons(pred_b, targs), pinfo) if al_num_eq(nc, 1) else pinfo))
+            return xa_air_h2l_rec_term_preds(tail(ops), pred_b, map_put(pcnts, tname, nc), (map_put(pinfo, tname, cons(pred_b, targs)) if al_num_eq(nc, 1) else pinfo))
         elif (pairp(opnd) and al_eq(head(opnd), sym("sw-arm"))):
             bref = nth(2, opnd)
             return xa_air_h2l_rec_term_preds(cons(bref, tail(ops)), pred_b, pcnts, pinfo)
@@ -7674,40 +7730,27 @@ def xa_air_h2l_emit_f64_to_str(ins, args, orig_args, dsts, facts, attrs, kmap, k
     else:
         return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st)
 
-# Dispatch one AIR-H instruction -> AIR-L
+# Dispatch one AIR-H instruction -> AIR-L, fast-pathing pass-through (`l.*`, `h.const`, `call`, `call.clo`)
+# and simple H-ops before computing arithmetic/kind/constant metadata needed only by numeric/indexing ops.
 def xa_air_h2l_inst(ins, valtbl, blocks, st):
-    op = str(xa_air_inst_op(ins))
+    op0 = xa_air_inst_op(ins)
+    op = (op0 if stringp(op0) else str(op0))
     dsts = xa_air_inst_dsts(ins)
     subst = xa_air_h2l_st_subst(st)
-    kmap = xa_air_h2l_st_kmap(st)
     orig_args = xa_air_inst_args(ins)
-    args = xa_air_h2l_subst_ops(orig_args, subst, None)
+    args = (orig_args if al_num_eq(al_len(subst), 0) else xa_air_h2l_subst_ops(orig_args, subst, None))
     facts = xa_air_inst_facts(ins)
     src = xa_air_inst_src(ins)
     attrs = xa_air_inst_attrs(ins)
     st0 = xa_air_h2l_st_set_src(st, src)
-    dst = (nth(0, head(dsts)) if pairp(dsts) else None)
-    d0ty = (xa_air_v_dst_type(head(dsts)) if pairp(dsts) else None)
-    rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args))
-    gai = xa_air_h2l_gen_arith_info(op)
-    gci = xa_air_h2l_gen_cmp_info(op)
-    has_a0 = pairp(args)
-    has_a1 = (pairp(tail(args)) if al_truthy(has_a0) else None)
-    a_const = (xa_air_h2l_const_fixnum(nth(0, args), valtbl, blocks) if al_truthy(has_a0) else None)
-    b_const = (xa_air_h2l_const_fixnum(nth(1, args), valtbl, blocks) if al_truthy(has_a1) else None)
-    ak0h = xa_air_v_get_attr(attrs, "k0")
-    ak0 = (None if (ak0h is None) else tail(ak0h))
-    ak1h = xa_air_v_get_attr(attrs, "k1")
-    ak1 = (None if (ak1h is None) else tail(ak1h))
-    ak2h = xa_air_v_get_attr(attrs, "k2")
-    ak2 = (None if (ak2h is None) else tail(ak2h))
-    kfix0 = (True if al_equal(ak0, "fix") else al_or((xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "fix") if pairp(orig_args) else None), lambda: (al_or(xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "fix"), lambda: xa_air_h2l_op_known_fix_p(nth(0, args), valtbl, blocks)) if al_truthy(has_a0) else None)))
-    kfix1 = (True if al_equal(ak1, "fix") else al_or(((xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "fix") if pairp(tail(orig_args)) else None) if pairp(orig_args) else None), lambda: (al_or(xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "fix"), lambda: xa_air_h2l_op_known_fix_p(nth(1, args), valtbl, blocks)) if al_truthy(has_a1) else None)))
-    if al_equal(op, "h.refine"):
+    if (((al_len(op) >= 2) and al_num_eq(al_at(op, 0), 108) and al_num_eq(al_at(op, 1), 46)) or al_equal(op, "h.const") or al_equal(op, "call") or al_equal(op, "call.clo")):
+        return xa_air_h2l_emit_inst((ins if al_eq(args, orig_args) else xa_air_mk_inst(dsts, op0, args, facts, src, attrs)), st0)
+    elif al_equal(op, "h.refine"):
         a0 = nth(0, args)
         if al_eq(xa_air_v_op_tag(a0), sym("var")):
             return st0
         else:
+            d0ty = (xa_air_v_dst_type(head(dsts)) if pairp(dsts) else None)
             ty = ("val" if (d0ty is None) else d0ty)
             if al_equal(ty, "i64"):
                 return xa_air_h2l_emit_facts(dsts, "l.add", [a0, [sym("imm-i"), 0]], facts, attrs, st0)
@@ -7732,30 +7775,26 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
         else:
             return xa_air_h2l_emit_facts(dsts, "h.const", [x_op], facts, attrs, st1)
     elif al_equal(op, "h.null?"):
+        dst = (nth(0, head(dsts)) if pairp(dsts) else None)
         wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [nth(0, args)], st0)
         return xa_air_h2l_emit_dst(dst, "b1", "l.eq", [[sym("var"), head(wr)], [sym("imm-i"), 7]], attrs, tail(wr))
     elif (al_equal(op, "h.eq") or al_equal(op, "h.ne")):
+        dst = (nth(0, head(dsts)) if pairp(dsts) else None)
         lcmp = ("l.eq" if al_equal(op, "h.eq") else "l.ne")
         ar = xa_air_h2l_emit_fresh("i64", "l.val.bits", [nth(0, args)], st0)
         br = xa_air_h2l_emit_fresh("i64", "l.val.bits", [nth(1, args)], tail(ar))
         return xa_air_h2l_emit_dst(dst, "b1", lcmp, [[sym("var"), head(ar)], [sym("var"), head(br)]], attrs, tail(br))
     elif al_equal(op, "h.is"):
+        dst = (nth(0, head(dsts)) if pairp(dsts) else None)
         kind = xa_air_v_op_arg1(nth(0, args))
         x_op = nth(1, args)
         return tail(xa_air_h2l_emit_is(kind, x_op, dst, st0))
-    elif (not (xa_air_h2l_fx_bin_l_op(op) is None)):
-        return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
-    elif (not (xa_air_h2l_fx_cmp_l_op(op) is None)):
-        return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
-    elif (al_equal(op, "h.fx.mul") or al_equal(op, "h.fx.shl") or al_equal(op, "h.fx.shr") or al_equal(op, "h.fx.div") or al_equal(op, "h.fx.mod")):
-        return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
-    elif (not (gai is None)):
-        return xa_air_h2l_emit_gen_arith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
-    elif (not (gci is None)):
-        return xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
-    elif (al_equal(op, "h.div") or al_equal(op, "h.mod")):
-        return xa_air_h2l_emit_gen_divmod(al_equal(op, "h.div"), nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
+    elif al_equal(op, "h.cons"):
+        return xa_air_h2l_emit_cons(nth(0, args), nth(1, args), (nth(0, head(dsts)) if pairp(dsts) else None), facts, attrs, st0)
     elif al_equal(op, "h.equal"):
+        dst = (nth(0, head(dsts)) if pairp(dsts) else None)
+        has_a0 = pairp(args)
+        has_a1 = (pairp(tail(args)) if al_truthy(has_a0) else None)
         dkm = xa_air_h2l_st_dkmap(st0)
         kb1 = (xa_air_h2l_eqv_imm_bits(nth(1, args), valtbl, blocks) if al_truthy(has_a1) else None)
         kb0 = (xa_air_h2l_eqv_imm_bits(nth(0, args), valtbl, blocks) if ((kb1 is None) and al_truthy(has_a0)) else None)
@@ -7775,14 +7814,47 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
             srr = xa_air_h2l_emit_fresh("val", "call.rt", cons([sym("imm-sym"), "rt_b_equal"], args), st0)
             swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr))
             return xa_air_h2l_emit_dst(dst, "b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7]], attrs, tail(swr))
-    elif al_equal(op, "h.cons"):
-        return xa_air_h2l_emit_cons(nth(0, args), nth(1, args), dst, facts, attrs, st0)
+    elif (al_equal(op, "h.vec.new") and (xa_list_len(args) <= 12)):
+        return xa_air_h2l_emit_vec_new(args, (nth(0, head(dsts)) if pairp(dsts) else None), facts, attrs, st0)
+    else:
+        return xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0)
+
+# Lower arithmetic, comparison, container-access, f64, and `call.rt` AIR-H ops requiring kind/constant analysis.
+def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valtbl, blocks, st0):
+    kmap = xa_air_h2l_st_kmap(st0)
+    dst = (nth(0, head(dsts)) if pairp(dsts) else None)
+    d0ty = (xa_air_v_dst_type(head(dsts)) if pairp(dsts) else None)
+    rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args))
+    gai = xa_air_h2l_gen_arith_info(op)
+    gci = xa_air_h2l_gen_cmp_info(op)
+    has_a0 = pairp(args)
+    has_a1 = (pairp(tail(args)) if al_truthy(has_a0) else None)
+    a_const = (xa_air_h2l_const_fixnum(nth(0, args), valtbl, blocks) if al_truthy(has_a0) else None)
+    b_const = (xa_air_h2l_const_fixnum(nth(1, args), valtbl, blocks) if al_truthy(has_a1) else None)
+    ak0h = xa_air_v_get_attr(attrs, "k0")
+    ak0 = (None if (ak0h is None) else tail(ak0h))
+    ak1h = xa_air_v_get_attr(attrs, "k1")
+    ak1 = (None if (ak1h is None) else tail(ak1h))
+    ak2h = xa_air_v_get_attr(attrs, "k2")
+    ak2 = (None if (ak2h is None) else tail(ak2h))
+    kfix0 = (True if al_equal(ak0, "fix") else al_or((xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "fix") if pairp(orig_args) else None), lambda: (al_or(xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "fix"), lambda: xa_air_h2l_op_known_fix_p(nth(0, args), valtbl, blocks)) if al_truthy(has_a0) else None)))
+    kfix1 = (True if al_equal(ak1, "fix") else al_or(((xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "fix") if pairp(tail(orig_args)) else None) if pairp(orig_args) else None), lambda: (al_or(xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "fix"), lambda: xa_air_h2l_op_known_fix_p(nth(1, args), valtbl, blocks)) if al_truthy(has_a1) else None)))
+    if (not (xa_air_h2l_fx_bin_l_op(op) is None)):
+        return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
+    elif (not (xa_air_h2l_fx_cmp_l_op(op) is None)):
+        return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
+    elif (al_equal(op, "h.fx.mul") or al_equal(op, "h.fx.shl") or al_equal(op, "h.fx.shr") or al_equal(op, "h.fx.div") or al_equal(op, "h.fx.mod")):
+        return xa_air_h2l_emit_fx(op, nth(0, args), nth(1, args), dst, attrs, kfix0, kfix1, a_const, b_const, st0)
+    elif (not (gai is None)):
+        return xa_air_h2l_emit_gen_arith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
+    elif (not (gci is None)):
+        return xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
+    elif (al_equal(op, "h.div") or al_equal(op, "h.mod")):
+        return xa_air_h2l_emit_gen_divmod(al_equal(op, "h.div"), nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
     elif (al_equal(op, "h.car") or al_equal(op, "h.cdr")):
         kp = (True if al_equal(ak0, "pair") else al_or((xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "pair") if pairp(orig_args) else None), lambda: (xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "pair") if al_truthy(has_a0) else None)))
         nn = al_bool((not (xa_air_v_get_attr(attrs, "non-nil") is None)))
         return xa_air_h2l_emit_car_cdr((7 if al_equal(op, "h.car") else 15), nth(0, args), dst, kp, nn, st0)
-    elif (al_equal(op, "h.vec.new") and (xa_list_len(args) <= 12)):
-        return xa_air_h2l_emit_vec_new(args, dst, facts, attrs, st0)
     elif al_equal(op, "h.vec.len"):
         kvn = xa_air_h2l_known_vec_new_p(nth(0, args), valtbl)
         kv = (kvn if al_truthy(kvn) else (True if al_equal(ak0, "vec") else al_or((xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "vec") if pairp(orig_args) else None), lambda: (xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "vec") if al_truthy(has_a0) else None))))
@@ -8120,7 +8192,7 @@ def xa_air_h2l_fn_with_data(fn, data_map):
     tt = xa_air_h2l_st_traptype(st1)
     st2 = (xa_air_h2l_emit_shared_trap_blks(tt, st1) if pairp(tt) else st1)
     raw_blks = reverse(xa_air_h2l_st_fblks(st2))
-    bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, None, None, 0, None)
+    bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, {}, None, 0, {})
     return xa_air_mk_fn(xa_air_fn_name(fn), fparams, xa_air_fn_rets(fn), xa_air_fn_effects(fn), xa_air_fn_caps(fn), xa_air_list_to_vec(nth(0, bi)), nth(1, bi), nth(2, bi), nth(3, bi), xa_air_fn_attrs(fn))
 
 # Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.

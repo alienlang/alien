@@ -248,7 +248,7 @@
            (fx= (fxand (nth 2 st) 61440) 16384)))))
 
 ;; Walks raw path prefix components segment-by-segment checking each with sys-lstat for symlinks.
-(def rs-walk-symlink-prefixes (cur segs) !fs-ro
+(def rs-walk-symlink-prefixes (cur segs) (!fs-ro !try)
   (if (null segs)
     nil
     (let* ((seg (car segs))
@@ -263,14 +263,14 @@
         (rs-walk-symlink-prefixes nxt (cdr segs))))))
 
 ;; Checks whether any path prefix component of p (absolute or relative) is a symlink via sys-lstat.
-(def rs-path-has-symlink-p (p) !fs-ro
+(def rs-path-has-symlink-p (p) (!fs-ro !try)
   (if (or (not (stringp p)) (fx= (len p) 0) (path/has-nul-p p))
     nil
     (let ((init (if (fx= (byte p 0) 47) "/" "")))
       (rs-walk-symlink-prefixes init (path/split-segments p)))))
 
 ;; Checks whether a directory path, its lexical normalization, or any ancestor component is a symlink.
-(def rs-dir-symlink-p (raw stripped) !fs-ro
+(def rs-dir-symlink-p (raw stripped) (!fs-ro !try)
   (let ((lex (path/normalize-lexical raw)))
     (or (rs-path-has-symlink-p raw)
         (fs/symlink-p stripped)
@@ -307,7 +307,7 @@
       (cli/ok (s/bytes-to-hex (sha256 (cdr rd)))))))
 
 ;; Creates a directory safely, refusing symlinks before and after mkdir-p and failing closed on realpath errors.
-(def rs-ensure-dir (raw stripped label) !fs
+(def rs-ensure-dir (raw stripped label) (!fs !try)
   (cond
     ((rs-dir-symlink-p raw stripped)
      (cli/err (cat "refusing symlinked " label ": " raw)))
@@ -327,7 +327,7 @@
          (t (cli/ok t)))))))
 
 ;; Creates stamp-dir under umask 077, clears suid/sgid/sticky bits, and verifies exact mode 0700 without symlinks.
-(def rs-ensure-stamp-dir (raw stripped) (!fs !exec)
+(def rs-ensure-stamp-dir (raw stripped) (!fs !exec !try)
   (cond
     ((rs-dir-symlink-p raw stripped)
      (cli/err (cat "refusing symlinked stamp directory: " raw)))
@@ -351,7 +351,7 @@
               (t (cli/ok t))))))))))
 
 ;; Pre-creates and symlink-validates the fixed output subdirectories under one language directory.
-(def rs-ensure-subdirs-loop (ldir subs) !fs
+(def rs-ensure-subdirs-loop (ldir subs) (!fs !try)
   (if (null subs)
     (cli/ok t)
     (let* ((sdir (sh/path-join ldir (car subs)))
@@ -361,7 +361,7 @@
         (rs-ensure-subdirs-loop ldir (cdr subs))))))
 
 ;; Pre-creates and symlink-validates <out-dir>/<lang> and its {src,tools,lib,examples} tree for all langs.
-(def rs-ensure-lang-dirs-loop (out-dir langs) !fs
+(def rs-ensure-lang-dirs-loop (out-dir langs) (!fs !try)
   (if (null langs)
     (cli/ok t)
     (let* ((ldir (sh/path-join out-dir (car langs)))
@@ -538,7 +538,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Checks all target output paths of one job for symlinks before dispatching render work.
-(def rs-find-symlink-output (out-dir rel langs) !fs-ro
+(def rs-find-symlink-output (out-dir rel langs) (!fs-ro !try)
   (if (null langs)
     nil
     (let* ((lang (car langs))
@@ -560,7 +560,7 @@
         (cons (vec fidx src lang lflag out-path) acc)))))
 
 ;; Preflights jobs for symlinked stamps/outputs and flattens valid jobs into LPT-ordered per-lang tasks.
-(def rs-preflight-jobs-loop (jobs fidx out-dir langs job-info failed tasks-rev) (!io !fs-ro)
+(def rs-preflight-jobs-loop (jobs fidx out-dir langs job-info failed tasks-rev) (!io !fs-ro !try)
   (if (null jobs)
     (vec job-info failed (reverse tasks-rev))
     (let* ((job (car jobs))

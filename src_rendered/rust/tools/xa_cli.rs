@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 436 fns, 0 structs | 170 effectful]
+// [Alien pure view (rust) | 438 fns, 0 structs | 172 effectful]
 // effects: sys-exec=60, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -759,24 +759,50 @@ pub fn xac_starts_with_dash(s: String) -> bool {
     ((s.len() > 0) && (al_at(s, 0) == 45))
 }
 
+/// Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so CLI file checks emit diagnostics.
+// !caps: (!fs-ro !try)
+pub fn xac_try_stat(path: String) -> Val {
+    let r = xa_try((|| {
+    sys_stat(path)
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        None
+    }
+}
+
+/// Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+// !caps: (!fs-ro !try)
+pub fn xac_try_lstat(path: String) -> Val {
+    let r = xa_try((|| {
+    sys_lstat(path)
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        None
+    }
+}
+
 /// Check via sys-stat that a path exists and is a regular file (S_IFREG).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_regular_file_p(path: String) -> bool {
-    let st = sys_stat(path);
+    let st = xac_try_stat(path);
     ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && ((nth(2, st) & 61440) == 32768)))
 }
 
 /// Check via sys-stat that a non-directory path has at least one execute permission bit.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_executable_p(path: String) -> bool {
-    let st = sys_stat(path);
+    let st = xac_try_stat(path);
     ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
 }
 
 /// Return a file's byte length from sys-stat, or 0 if stat fails.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_file_size(path: String) -> i64 {
-    al_list_head_or(sys_stat(path), 0)
+    al_list_head_or(xac_try_stat(path), 0)
 }
 
 /// Check whether a path is non-empty and starts with '/'.
@@ -785,7 +811,7 @@ pub fn xac_abs_path_p(p: Val) -> bool {
 }
 
 /// Return the first absolute, regular, executable path from a candidate list.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_probe_exec(paths: XacStrList) -> Val {
     if paths.is_none() {
         None
@@ -798,7 +824,7 @@ pub fn xac_probe_exec(paths: XacStrList) -> Val {
 
 /// Security: only absolute $PATH entries without "."/".." segments are searched (never `command -v`, which in bash's
 /// POSIX mode turns an empty or "." entry into "$PWD/./tool"), so a CWD-relative or repo-planted tool is never run.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_which(name: String) -> Val {
     let ex = sys_exec(vec!["/bin/sh", "-c", "set -f; unset -f printf test 2>/dev/null; case \"$1\" in ''|*/*) exit 1;; esac; IFS=:; for _d in $PATH; do case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; _p=\"$_d/$1\"; if [ -f \"$_p\" ] && [ -x \"$_p\" ]; then printf %s \"$_p\"; exit 0; fi; done; exit 1", "_", name], "");
     let rc = nth(0, ex);
@@ -837,16 +863,16 @@ pub fn xac_strip_trailing_slashes(p: String) -> String {
 }
 
 /// Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK = 0120000).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_lstat_symlink_p(p: String) -> bool {
-    let st = sys_lstat(p);
+    let st = xac_try_lstat(p);
     ((!st.is_none()) && ((nth(2, st) & 61440) == 40960))
 }
 
 /// Check via sys-lstat whether a path entry itself is a non-symlink regular file (S_IFREG = 0100000).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_lstat_regular_p(p: String) -> bool {
-    let st = sys_lstat(p);
+    let st = xac_try_lstat(p);
     ((!st.is_none()) && ((nth(2, st) & 61440) == 32768))
 }
 
@@ -883,13 +909,13 @@ pub fn xac_path_parent(cur: String) -> String {
 }
 
 /// Walk canonical path segments via sys-lstat and sys-readlink (capped at 40 hops), matching readlink -f or -m.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_realpath_loop(cur: String, segs: XacStrList, hops: i64, allow_missing: bool, trail: bool) -> Val {
     if (hops > 40) {
         None
     } else if segs.is_none() {
         if ((!al_truthy(allow_missing)) && al_truthy(trail) && (!(cur == "/"))) {
-            let st = sys_lstat(cur);
+            let st = xac_try_lstat(cur);
             if ((!st.is_none()) && (nth(3, st)).is_none()) {
                 None
             } else {
@@ -907,7 +933,7 @@ pub fn xac_realpath_loop(cur: String, segs: XacStrList, hops: i64, allow_missing
             xac_realpath_loop(xac_path_parent(cur), rem, hops, allow_missing, trail)
         } else {
             let next_p = (if (cur == "/") { concat("/", seg) } else { concat(cur, "/", seg) });
-            let st = sys_lstat(next_p);
+            let st = xac_try_lstat(next_p);
             if ((!st.is_none()) && ((nth(2, st) & 61440) == 40960)) {
                 let target = sys_readlink(next_p);
                 if (target.is_none() || (target.len() == 0) || al_truthy(xac_has_bad_ctrl_p(target))) {
@@ -1007,7 +1033,7 @@ pub fn xac_join_all(dir: String, names: XacStrList) -> XacStrList {
 
 /// The real executable (kernel view, symlinks resolved) is always consulted first;
 /// argv0 is only a fallback when /proc is unavailable.  Never trust a dir next to a symlink.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_find_tool(argv0: String, names: XacStrList) -> Val {
     let d = xac_real_self_dir(argv0);
     let hit = xac_probe_exec(xac_join_all(d, names));
@@ -1019,7 +1045,7 @@ pub fn xac_find_tool(argv0: String, names: XacStrList) -> Val {
 }
 
 /// Resolve the first candidate tool name available via trusted absolute PATH lookup.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_which_first(names: XacStrList) -> Val {
     if names.is_none() {
         None
@@ -1068,9 +1094,9 @@ pub fn xac_explicit_path(p: Val) -> Val {
 }
 
 /// Verify via kernel eaccess (test -x) that the current user can execute path, respecting noexec mounts and POSIX ACLs.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_exec_ok_p(path: String) -> bool {
-    let st = sys_stat(path);
+    let st = xac_try_stat(path);
     if (st.is_none() || al_truthy(nth(3, st)) || (!((nth(2, st) & 61440) == 32768)) || ((nth(2, st) & 73) == 0)) {
         None
     } else {
@@ -1084,7 +1110,7 @@ pub fn xac_exec_ok_p(path: String) -> bool {
 }
 
 /// Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_tool(opts: XacOpts, key: String, self_dir: String, names: XacStrList, label: String, flag: String) -> XacResult<String> {
     let explicit = xac_explicit_path(opts.get(key));
     if (!explicit.is_none()) {
@@ -1108,7 +1134,7 @@ pub fn xac_resolve_tool(opts: XacOpts, key: String, self_dir: String, names: Xac
 }
 
 /// Resolve the native Alien compiler binary (alien-compiler or xa_stage2) from --compiler, sibling dir, or PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_compiler(opts: XacOpts, self_dir: String) -> XacResult<String> {
     let explicit = xac_explicit_path(opts.get("compiler"));
     if (!explicit.is_none()) {
@@ -1132,37 +1158,37 @@ pub fn xac_resolve_compiler(opts: XacOpts, self_dir: String) -> XacResult<String
 }
 
 /// Resolve the native incremental XAO linker binary (alien-link or xa_xao_linker).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_xao_linker(opts: XacOpts, self_dir: String) -> XacResult<String> {
     xac_resolve_tool(opts, "xao-linker", self_dir, vec!["alien-link", "xa_xao_linker"], "xao linker", "--xao-linker")
 }
 
 /// Resolve the native E-Graph optimizer binary (alien-opt).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_opt_bin(opts: XacOpts, self_dir: String) -> XacResult<String> {
     xac_resolve_tool(opts, "opt-bin", self_dir, vec!["alien-opt"], "optimizer", "--opt-bin")
 }
 
 /// Resolve the native Lean 4 extractor binary (alien-lean).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_lean_bin(opts: XacOpts, self_dir: String) -> XacResult<String> {
     xac_resolve_tool(opts, "lean-bin", self_dir, vec!["alien-lean"], "lean extractor", "--lean-bin")
 }
 
 /// Resolve the native zero-dependency certifying verifier binary (alien-verify).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_verify_bin(opts: XacOpts, self_dir: String) -> XacResult<String> {
     xac_resolve_tool(opts, "verify-bin", self_dir, vec!["alien-verify"], "native verifier", "--verify-bin")
 }
 
 /// Resolve the native Alien source renderer binary (alien-render).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_render_bin(opts: XacOpts, self_dir: String) -> XacResult<String> {
     xac_resolve_tool(opts, "render-bin", self_dir, vec!["alien-render"], "render", "--render-bin")
 }
 
 /// Resolve the native Alien formatter binary (alien-fmt).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_fmt_bin(opts: XacOpts, self_dir: String) -> XacResult<String> {
     xac_resolve_tool(opts, "fmt-bin", self_dir, vec!["alien-fmt"], "formatter", "--fmt-bin")
 }
@@ -1177,7 +1203,7 @@ pub fn xac_rev_append<A>(rxs: Vec<A>, tail_2: Vec<A>) -> Vec<A> {
 }
 
 /// Unlink a path only if it exists as a regular file.
-// !caps: !fs
+// !caps: (!fs !try)
 pub fn xac_safe_unlink(path: Val) -> Val {
     if ((!path.is_none()) && al_truthy(xac_regular_file_p(path))) {
         sys_unlink(path)
@@ -1705,7 +1731,7 @@ pub fn xac_compiler_modules() -> XacStrList {
 }
 
 /// Read all compiler module files in order, inserting newline separators and verifying each exists.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_read_modules_loop(dir: String, mods: XacStrList, first: bool, acc_rev: XacStrList) -> XacResult<Val> {
     if mods.is_none() {
         cons(true, reverse(acc_rev))
@@ -1731,7 +1757,7 @@ pub fn xac_read_modules_loop(dir: String, mods: XacStrList, first: bool, acc_rev
 }
 
 /// Concatenate modular compiler sources and atomically publish xa_compiler_all.aln via temp-file rename.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_do_assemble(dir: String, opts: XacOpts, emit_ok: bool, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "assemble", e, 1, t0)), (parts(xac_read_modules_loop(dir, xac_compiler_modules(), true, None)))(), {
     let prog = bytes_concat(parts);
@@ -1820,7 +1846,7 @@ pub fn xac_read_trusted_pid(pidfile: String) -> String {
 }
 
 /// Invoke the native compiler's one-shot --compile-daemon mode with optional --daemon-input batch stdin.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_do_daemon(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "compile-daemon", e, 1, t0)), (compiler(xac_resolve_compiler(opts, self_dir)))(), {
     let din_path = opts.get("daemon-input");
@@ -2107,8 +2133,8 @@ pub fn xac_do_daemon_stop(opts: XacOpts, t0: i64) -> i64 {
     let sock = xac_path_join(ddir, "alien.sock");
     let pidfile = xac_path_join(ddir, "daemon.pid");
     let lockdir = xac_path_join(ddir, "start.lock");
-    let locked = (if al_truthy(sys_stat(ddir)) { xac_acquire_start_lock(lockdir, 100) } else { None });
-    let res = (if al_truthy(locked) { xac_daemon_stop_locked(ddir, sock, pidfile) } else { (if sys_stat(ddir).is_none() { cons(true, None) } else { cons(None, "timeout waiting for daemon start lock") }) });
+    let locked = (if al_truthy(xac_try_stat(ddir)) { xac_acquire_start_lock(lockdir, 100) } else { None });
+    let res = (if al_truthy(locked) { xac_daemon_stop_locked(ddir, sock, pidfile) } else { (if xac_try_stat(ddir).is_none() { cons(true, None) } else { cons(None, "timeout waiting for daemon start lock") }) });
     let ms = xac_format_ms((sys_time_ns() - t0));
     if al_truthy(locked) {
         xac_release_start_lock(lockdir);
@@ -2150,9 +2176,9 @@ pub fn xac_do_daemon_status(opts: XacOpts, t0: i64) -> i64 {
 }
 
 /// True when .gitattributes exists via lstat but is a symlink or not a regular file.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_gitattributes_unsafe_p() -> bool {
-    let st = sys_lstat(".gitattributes");
+    let st = xac_try_lstat(".gitattributes");
     ((!st.is_none()) && (!((nth(2, st) & 61440) == 32768)))
 }
 
@@ -2239,8 +2265,8 @@ pub fn xac_air_backend_p(b: Val) -> bool {
     ((b == "air") || ((b == "air-m4a") || (b == "air-m4b")))
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air-m4a, aarch64 + air-m4b, -O2, --shake,
-/// --profile, --trace) unsupported by XAO linker mode (`--backend air|air-m4b` link x86-64 AIR XAO6 objects).
+/// Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
+/// -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO6 objects).
 pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     let sec_err = xac_unsupported_sec_flags_err(opts, mode);
     let b = opts.get("backend");
@@ -2248,6 +2274,8 @@ pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
         sec_err
     } else if al_truthy(opts.get("no-typecheck")) {
         concat(mode, " does not support --no-typecheck")
+    } else if (b == "air") {
+        concat(mode, " does not support --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)")
     } else if (b == "air-m4a") {
         concat(mode, " does not support --backend ", b)
     } else if (al_truthy(xac_a64_target_p(opts)) && (b == "air-m4b")) {
@@ -2294,7 +2322,7 @@ pub fn xac_jit_host_a64_p() -> bool {
 /// Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
 /// `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
 /// passes `anc_ok`, and entries under $HOME are owned by the current user.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_jit_safe_exec_p(path: Val) -> bool {
     if ((!stringp(path)) || (!al_truthy(xac_abs_path_p(path))) || (!al_truthy(xac_regular_file_p(path))) || (!al_truthy(xac_executable_p(path))) || al_truthy(xac_has_bad_path_ctrl_p(path))) {
         None
@@ -2305,7 +2333,7 @@ pub fn xac_jit_safe_exec_p(path: Val) -> bool {
 
 /// Locate one qemu binary: a system bin dir or verified ~/.local/bin first, else the first vetted absolute-$PATH hit
 /// (`path_hit`) that also passes `xac-jit-safe-exec-p`; nil when absent or unsafe.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_jit_find_qemu_one(name: String) -> Val {
     let q1 = xac_resolve_ext_bin(name);
     if (al_truthy(xac_abs_path_p(q1)) && al_truthy(xac_regular_file_p(q1)) && al_truthy(xac_executable_p(q1))) {
@@ -2322,7 +2350,7 @@ pub fn xac_jit_find_qemu_one(name: String) -> Val {
 }
 
 /// Locate qemu-aarch64 (or qemu-aarch64-static) used to run AArch64 compiler binaries on non-AArch64 hosts.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_jit_find_qemu() -> Val {
     let q1 = xac_jit_find_qemu_one("qemu-aarch64");
     if (!q1.is_none()) {
@@ -2491,7 +2519,7 @@ pub fn xac_jit_inspect_bin(path: String) -> (i64, Val) {
 /// Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
 /// alien-compiler-air-m4b) next to the CLI's real executable, or on an absolute $PATH entry when it passes
 /// `xac-jit-safe-exec-p`, before the default alien-compiler.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_jit_resolve_comp_for(opts: XacOpts, self_dir: String, alt_name: Val) -> XacResult<String> {
     if (opts.get("compiler").is_none() && stringp(alt_name)) {
         let sib = xac_probe_exec(xac_join_all(xac_real_self_dir(self_dir), vec![alt_name]));
@@ -2579,7 +2607,7 @@ pub fn xac_jit_resolve_runner(opts: XacOpts, self_dir: String) -> XacResult<Val>
 
 /// Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
 /// e.g. qemu-aarch64, when non-nil), and format output.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_sjit_run_driver(opts: XacOpts, exec_pfx: XacStrList, compiler: String, jit_path: String, io_pack: Vec<Val>, fn_name: String, caps_str: String, max_bytes: String, max_steps: String, timeout_ms: String, safe_jit: bool, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "jit", e, 1, t0)), tmp_dir(xac_mktemp_dir("xa_cli_sjit"))(), {
     let input_path = xac_path_join(tmp_dir, "input.aln");
@@ -2783,7 +2811,7 @@ pub fn xac_input_flags(opts: XacOpts) -> XacStrList {
 }
 
 /// Print the human-readable build summary line with output size, backend/target, and elapsed ms.
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 pub fn xac_build_summary(opts: XacOpts, bin_path: String, backend: String, t0: i64) -> Val {
     let t1 = sys_time_ns();
     let sz = xac_file_size(bin_path);
@@ -2793,7 +2821,7 @@ pub fn xac_build_summary(opts: XacOpts, bin_path: String, backend: String, t0: i
 }
 
 /// Emit compile-stage success output as single-line JSON or stderr diagnostics plus a build summary.
-// !caps: (!io !fs)
+// !caps: (!io !fs !try)
 pub fn xac_emit_build_ok(opts: XacOpts, bin_path: String, backend: String, err: String, t0: i64) -> Val {
     if al_truthy(opts.get("json")) {
         let t1 = sys_time_ns();
@@ -2825,7 +2853,7 @@ pub fn xac_build_staging_dir(destination: Val) -> XacResult<String> {
 }
 
 /// Atomically rename a staged binary into the requested --bin destination and emit build success output.
-// !caps: (!io !fs)
+// !caps: (!io !fs !try)
 pub fn xac_finish_build(opts: XacOpts, staged: String, backend: String, err: String, t0: i64, emit_ok: bool) -> i64 {
     let destination = opts.get("bin");
     if (al_truthy(destination) && (!(al_truthy(sys_rename(staged, destination))))) {
@@ -2877,7 +2905,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
     let workers_s = opts.get("workers");
     let r0 = reverse(vec![linker, "--manifest", man_path, "--out-elf", bin_path, "--compiler", compiler, "--cache-dir", xao_dir]);
     let r1 = (if al_truthy(xac_pos_uint_str(workers_s)) { xac_push_opt_kv(r0, "--workers", workers_s) } else { r0 });
-    let r2 = (if al_truthy(xac_a64_target_p(opts)) { xac_push_opt_kv(r1, "--target", "aarch64-linux") } else { (if ((opts.get("backend") == "air") || (opts.get("backend") == "air-m4b")) { xac_push_opt_kv(r1, "--backend", opts.get("backend")) } else { r1 }) });
+    let r2 = (if al_truthy(xac_a64_target_p(opts)) { xac_push_opt_kv(r1, "--target", "aarch64-linux") } else { (if (opts.get("backend") == "air-m4b") { xac_push_opt_kv(r1, "--backend", "air-m4b") } else { r1 }) });
     let cmd = reverse(r2);
     let ex = sys_exec(cmd, "");
     let rc = nth(0, ex);
@@ -2955,7 +2983,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
 }
 
 /// Invoke ELF compilation, verify the staged output file exists, and publish it under the reported backend label.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname: String, t0: i64, emit_ok: bool) -> i64 {
     let ex = xac_run_elf_compile(opts, compiler, bin_path);
     let rc = nth(0, ex);
@@ -2976,7 +3004,7 @@ pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname
 }
 
 /// Compile an Alien source or manifest to an ELF64 binary under the default 'elf' backend label.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_build_elf(opts: XacOpts, compiler: String, bin_path: String, t0: i64, emit_ok: bool) -> i64 {
     xac_build_elf_as(opts, compiler, bin_path, "elf", t0, emit_ok)
 }
@@ -3044,7 +3072,7 @@ pub fn xac_try_build_fast(opts: XacOpts, compiler: String, bin_path: String) -> 
 }
 
 /// Verify GAS/ld outputs, safely rename any requested --out-s assembly file, and publish the final ELF binary.
-// !caps: (!io !fs)
+// !caps: (!io !fs !try)
 pub fn xac_publish_gas(opts: XacOpts, s_path: String, bin_path: String, err: String, t0: i64, emit_ok: bool) -> i64 {
     let out_s = opts.get("out-s");
     let destination = opts.get("bin");
@@ -3052,7 +3080,7 @@ pub fn xac_publish_gas(opts: XacOpts, s_path: String, bin_path: String, err: Str
         xac_err_opts(opts, "compile", "ld produced no output", 1, t0)
     } else if (al_truthy(out_s) && (!al_truthy(xac_regular_file_p(s_path)))) {
         xac_err_opts(opts, "compile", "compiler produced no GAS assembly", 1, t0)
-    } else if (al_truthy(destination) && al_truthy(nth(3, sys_stat(destination)))) {
+    } else if (al_truthy(destination) && al_truthy(nth(3, xac_try_stat(destination)))) {
         xac_err_opts(opts, "compile", concat("could not publish output: ", destination), 1, t0)
     } else if (al_truthy(out_s) && (!(al_truthy(sys_rename(s_path, out_s))))) {
         xac_err_opts(opts, "compile", concat("could not publish GAS assembly: ", out_s), 1, t0)
@@ -3076,7 +3104,7 @@ pub fn xac_resolve_ext_bin(name: String) -> String {
 }
 
 /// Link an assembled x86-64 object file into a standalone ELF64 executable using host ld.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_build_gas_ld(opts: XacOpts, s_path: String, o_path: String, bin_path: String, t0: i64, emit_ok: bool) -> i64 {
     let ld_bin = xac_resolve_ext_bin("ld");
     let ex = sys_exec(vec![ld_bin, o_path, "-o", bin_path], "");
@@ -3091,7 +3119,7 @@ pub fn xac_build_gas_ld(opts: XacOpts, s_path: String, o_path: String, bin_path:
 }
 
 /// Assemble emitted GNU assembly (.s) into a 64-bit object file using host as, then invoke ld.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_build_gas_as(opts: XacOpts, s_path: String, o_path: String, bin_path: String, t0: i64, emit_ok: bool) -> i64 {
     let as_bin = xac_resolve_ext_bin("as");
     let ex = sys_exec(vec![as_bin, "--64", s_path, "-o", o_path], "");
@@ -3109,7 +3137,7 @@ pub fn xac_build_gas_as(opts: XacOpts, s_path: String, o_path: String, bin_path:
 }
 
 /// Invoke xa-compile-to-gas to emit GNU assembly and pass it through the host as + ld pipeline.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_compile_gas(opts: XacOpts, compiler: String, s_path: String, bin_path: String, t0: i64, emit_ok: bool) -> i64 {
     let in_flags = xac_input_flags(opts);
     let gcsz_s = opts.get("gc-size");
@@ -3133,7 +3161,7 @@ pub fn xac_compile_gas(opts: XacOpts, compiler: String, s_path: String, bin_path
 }
 
 /// Orchestrate --backend gas compilation, staging any --out-s assembly beside its destination for atomic rename.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_build_gas(opts: XacOpts, compiler: String, bin_path: String, t0: i64, emit_ok: bool) -> i64 {
     let sec_err = xac_unsupported_sec_flags_err(opts, "--backend gas");
     let out_s = opts.get("out-s");
@@ -3151,7 +3179,7 @@ pub fn xac_build_gas(opts: XacOpts, compiler: String, bin_path: String, t0: i64,
 }
 
 /// Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backend: String, t0: i64) -> i64 {
     let run_fn = opts.get("run");
     if run_fn.is_none() {
@@ -3205,7 +3233,7 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
 }
 
 /// Remove the temporary optimized source file and temp directory produced by alien-opt.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 pub fn xac_cleanup_opt_pair(opt_pair: Val) -> Val {
     if (!opt_pair.is_none()) {
         xac_safe_unlink(tail(opt_pair));
@@ -3216,7 +3244,7 @@ pub fn xac_cleanup_opt_pair(opt_pair: Val) -> Val {
 }
 
 /// Run the proof-carrying E-Graph optimizer (alien-opt) into a private temp file before compilation or extraction.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_run_egraph_opt(opts: XacOpts, self_dir: String, src_path: String) -> XacResult<Val> {
     xac_let_ok((opt_bin(xac_resolve_opt_bin(opts, self_dir)))(tmp_dir(xac_mktemp_dir("xa_cli_opt"))), {
     let tmp_opt = xac_path_join(tmp_dir, "opt.aln");
@@ -3249,7 +3277,7 @@ pub fn xac_run_egraph_opt(opts: XacOpts, self_dir: String, src_path: String) -> 
 }
 
 /// Invoke alien-lean on a prepared source file with optional --out, --module, and --stats flags.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_run_lean_on(opts: XacOpts, self_dir: String, src_path: String, orig_path: String, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "lean", e, 1, t0)), (lean_bin(xac_resolve_lean_bin(opts, self_dir)))(), {
     let out_p = opts.get("lean-out");
@@ -3317,7 +3345,7 @@ pub fn xac_do_lean(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 }
 
 /// Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_run_render_on(opts: XacOpts, self_dir: String, src_path: String, orig_path: String, t0: i64) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "render", e, 1, t0)), (render_bin(xac_resolve_render_bin(opts, self_dir)))(), {
     let lang_p = opts.get("render");
@@ -3384,7 +3412,7 @@ pub fn xac_do_render(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
 }
 
 /// Return true if a path is a symlink or not a regular file via sys-lstat (guards --fmt-in-place without forking).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_path_not_regular_p(path: Val) -> bool {
     (if path.is_none() { true } else { (if (path.len() == 0) { true } else { al_or(xac_has_bad_ctrl_p(path), || (!al_truthy(xac_lstat_regular_p(path)))) }) })
 }
@@ -3409,7 +3437,7 @@ pub fn xac_replace_all(text: String, needle: String, repl: String) -> String {
 }
 
 /// Handle --fmt / --fmt-in-place / --fmt-check: validate safety constraints and invoke alien-fmt with requested pass toggles.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_do_fmt(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     let file_p = opts.get("file");
     let orig_p = xac_orig_label(opts, "file");
@@ -3534,7 +3562,7 @@ pub fn xac_output_alias_st_p(output: Val, out_st: Val, input: Val) -> bool {
     if (output.is_none() || out_st.is_none() || input.is_none()) {
         None
     } else {
-        let in_st = sys_stat(input);
+        let in_st = xac_try_stat(input);
         if in_st.is_none() {
             None
         } else if ((!(nth(0, out_st) == nth(0, in_st))) || (!(nth(1, out_st) == nth(1, in_st))) || (!(nth(2, out_st) == nth(2, in_st)))) {
@@ -3557,7 +3585,7 @@ pub fn xac_output_alias_p(output: Val, input: Val) -> bool {
     if (output.is_none() || input.is_none()) {
         None
     } else {
-        xac_output_alias_st_p(output, sys_stat(output), input)
+        xac_output_alias_st_p(output, xac_try_stat(output), input)
     }
 }
 
@@ -3589,7 +3617,7 @@ pub fn xac_build_output_alias_p(opts: XacOpts, output: Val, compiler: String) ->
     if output.is_none() {
         None
     } else {
-        let out_st = sys_stat(output);
+        let out_st = xac_try_stat(output);
         if out_st.is_none() {
             None
         } else {
@@ -3667,7 +3695,7 @@ pub fn xac_dup_scan_files(paths: XacStrList, seen: XacDupSeenMap, strict: bool) 
 }
 
 /// Resolve non-comment regular file paths listed in a manifest for cross-file duplicate checking.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_manifest_dup_paths(text: String, pos: i64, man_dir: String, acc: XacStrList) -> XacStrList {
     if (pos >= text.len()) {
         reverse(acc)
@@ -3681,7 +3709,7 @@ pub fn xac_manifest_dup_paths(text: String, pos: i64, man_dir: String, acc: XacS
 }
 
 /// Run cross-file duplicate definition validation over all files referenced by a manifest.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_manifest_dup_err(manifest: String, strict: bool) -> Val {
     xac_dup_scan_files(xac_manifest_dup_paths(read_file(manifest), 0, xac_dirname(manifest), None), HashMap::new(), strict)
 }
@@ -3787,7 +3815,7 @@ pub fn xac_do_eval_fast(opts: XacOpts, t0: i64) -> i64 {
 }
 
 /// Locate a trusted Lean 4 executable in PATH or owner-verified ~/.local/~/.elan directories.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_probe_lean_exe() -> Val {
     let sh_cmd = "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; p=$(command -v lean 2>/dev/null || true); case \"$p\" in /*) ;; *) p=;; esac; if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then printf %s \"$p\"; else nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) for c in \"$HOME/.local/lean4/bin/lean\" \"$HOME/.local/bin/lean\" \"$HOME/.elan/bin/lean\"; do if [ -f \"$c\" ] && [ -x \"$c\" ] && chk \"${c%/*}\" && chk \"$c\"; then printf %s \"$c\"; break; fi; done ;; esac ;; esac; fi";
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd], "");
@@ -4240,7 +4268,7 @@ pub fn xac_cleanup_mac(mpair: Val) -> Val {
 /// If src-path contains (defmacro ...), expand macros via alien-compiler into a
 /// private 0700 temp file. Returns:
 ///   ('direct . src-path) | ('expanded . (tmpdir . expanded-path)) | ('err . msg)
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 pub fn xac_maybe_expand_macros(opts: XacOpts, self_dir: String, src_path: String) -> XacTagged<Val> {
     let src = read_file(src_path);
     if xac_may_have_defmacro_p(src).is_none() {
@@ -4316,7 +4344,7 @@ pub fn xac_validate_expand_out(opts: XacOpts, out_p: Val, compiler: String) -> V
         } else if al_truthy(xac_build_output_alias_p(opts, out_p, compiler)) {
             "output aliases a compiler input"
         } else if al_truthy({
-    let st = sys_stat(out_p);
+    let st = xac_try_stat(out_p);
     (if al_truthy(st) { nth(3, st) } else { None })
 }) {
             concat("--out path is a directory: ", out_p)
@@ -4557,7 +4585,7 @@ pub fn xac_split_mod_segs(name: String) -> XacStrList {
 }
 
 /// Test via sys-lstat whether a path (with trailing slashes stripped) is itself a symbolic link.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_symlink_p(path: Val) -> bool {
     if (path.is_none() || (path.len() == 0) || al_truthy(xac_has_bad_path_ctrl_p(path))) {
         None
@@ -4567,9 +4595,9 @@ pub fn xac_symlink_p(path: Val) -> bool {
 }
 
 /// Check via sys-stat that a path exists and is a directory.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_dir_p(p: String) -> bool {
-    let st = sys_stat(p);
+    let st = xac_try_stat(p);
     ((!st.is_none()) && (!(nth(3, st)).is_none()))
 }
 
@@ -4647,7 +4675,7 @@ pub fn xac_logical_cwd() -> Val {
 }
 
 /// Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_walk_abs_symlink_stack(segs: XacStrList, stk: XacStrList) -> Val {
     if segs.is_none() {
         None
@@ -4670,7 +4698,7 @@ pub fn xac_walk_abs_symlink_stack(segs: XacStrList, stk: XacStrList) -> Val {
 }
 
 /// Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_walk_rel_symlink_stack(segs: XacStrList, stk: Val) -> Val {
     if segs.is_none() {
         None
@@ -4698,19 +4726,19 @@ pub fn xac_walk_rel_symlink_stack(segs: XacStrList, stk: Val) -> Val {
 }
 
 /// Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_check_abs_symlink_hit(abs_path: String) -> Val {
     xac_walk_abs_symlink_stack(xac_split_path_segs(abs_path), None)
 }
 
 /// Check every incrementally-pushed prefix of a relative path without prepending $PWD.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_check_rel_symlink_hit(rel_path: String) -> Val {
     xac_walk_rel_symlink_stack(xac_split_path_segs(rel_path), None)
 }
 
 /// Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_mod_path_symlink_hit(path: Val) -> Val {
     if (path.is_none() || (path.len() == 0)) {
         None
@@ -4749,7 +4777,7 @@ pub fn xac_path_symlink_hit(path: Val) -> Val {
 }
 
 /// Validate that --lib-dir has no control chars, contains no symlinks along its path, and is an existing directory.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_validate_lib_dir(opts: XacOpts) -> Val {
     let ld = opts.get("lib-dir");
     if ld.is_none() {
@@ -4761,7 +4789,7 @@ pub fn xac_validate_lib_dir(opts: XacOpts) -> Val {
         if (!shit.is_none()) {
             concat("Security error: refusing symlinked --lib-dir path: ", shit)
         } else {
-            let st = sys_stat(ld);
+            let st = xac_try_stat(ld);
             if (st.is_none() || (nth(3, st)).is_none()) {
                 concat("--lib-dir is not an existing directory: ", ld)
             } else {
@@ -4772,7 +4800,7 @@ pub fn xac_validate_lib_dir(opts: XacOpts) -> Val {
 }
 
 /// Walk module segments under a verified root via sys-lstat, refusing symlinks and non-regular leaf files.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_probe_mod_segs_loop(cur: String, segs: XacStrList) -> XacTagged<Val> {
     if segs.is_none() {
         cons(sym("missing"), None)
@@ -4780,7 +4808,7 @@ pub fn xac_probe_mod_segs_loop(cur: String, segs: XacStrList) -> XacTagged<Val> 
         let last_p = tail(segs).is_none();
         let seg = (if al_truthy(last_p) { concat(head(segs), ".aln") } else { head(segs) });
         let next_p = (if (al_at(cur, -1) == 47) { concat(cur, seg) } else { concat(cur, "/", seg) });
-        let st = sys_lstat(next_p);
+        let st = xac_try_lstat(next_p);
         if st.is_none() {
             cons(sym("missing"), None)
         } else if ((nth(2, st) & 61440) == 40960) {
@@ -4800,7 +4828,7 @@ pub fn xac_probe_mod_segs_loop(cur: String, segs: XacStrList) -> XacTagged<Val> 
 }
 
 /// Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_probe_mod_in_root(root: String, segs: XacStrList) -> XacTagged<Val> {
     if al_truthy(xac_has_bad_path_ctrl_p(root)) {
         cons(sym("sec"), concat("Security error: invalid search root: ", root))
@@ -4813,7 +4841,7 @@ pub fn xac_probe_mod_in_root(root: String, segs: XacStrList) -> XacTagged<Val> {
             if (!shit.is_none()) {
                 cons(sym("sec"), concat("Security error: refusing symlinked module path: ", shit))
             } else {
-                let rst = sys_lstat(r);
+                let rst = xac_try_lstat(r);
                 if (rst.is_none() || (nth(3, rst)).is_none()) {
                     cons(sym("missing"), None)
                 } else {
@@ -4825,7 +4853,7 @@ pub fn xac_probe_mod_in_root(root: String, segs: XacStrList) -> XacTagged<Val> {
 }
 
 /// Locate an imported module file by probing the entry directory first and optional --lib-dir second.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_find_mod_file(mod_name: String, entry_dir: String, lib_dir: Val) -> XacTagged<String> {
     if (!al_truthy(xac_valid_mod_name_p(mod_name))) {
         cons(sym("err"), concat("Security error: invalid module name: ", mod_name))
@@ -4969,7 +4997,7 @@ pub fn xac_scan_file_imports(path: String, txt: String) -> XacResult<Val> {
 }
 
 /// Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_dfs_loop(stack: Vec<Val>, visiting: XacStrSet, active: XacStrList, visited: XacStrSet, cnt: i64, ordered_rev: Vec<XacStrPair>, entry_dir: String, lib_dir: Val) -> XacResult<Val> {
     if stack.is_none() {
         cons(true, reverse(ordered_rev))
@@ -5031,7 +5059,7 @@ pub fn xac_module_output_alias_p(output: Val, modules: Vec<XacStrPair>) -> bool 
     if (output.is_none() || modules.is_none()) {
         None
     } else {
-        let out_st = sys_stat(output);
+        let out_st = xac_try_stat(output);
         if out_st.is_none() {
             None
         } else {
@@ -6037,7 +6065,7 @@ pub fn xac_extract_stat_uint_last(text: String, key: String) -> Val {
 }
 
 /// Return the first existing regular file path from a candidate list.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_probe_regular(paths: XacStrList) -> Val {
     if paths.is_none() {
         None
@@ -6049,7 +6077,7 @@ pub fn xac_probe_regular(paths: XacStrList) -> Val {
 }
 
 /// Locate bench/verify/alien_opt_rules.lean relative to the running binary for --verify --opt certification.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_resolve_opt_rules_lean(self_dir: String) -> Val {
     let d = xac_real_self_dir(self_dir);
     if al_truthy(xac_abs_path_p(d)) {
@@ -6095,7 +6123,7 @@ pub fn xac_count_opt_sound_thms(thm_names: XacStrList, acc: i64) -> i64 {
 }
 
 /// Run alien-opt with --emit-lean-proof for --verify --opt, asserting rewritten == verified and disallowing --opt-laws.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_run_opt_for_verify(opts: XacOpts, self_dir: String, src_path: String) -> XacResult<Val> {
     if (!opts.get("opt-laws").is_none()) {
         cons(None, "--verify --opt does not allow --opt-laws (custom uncertified rewrite laws cannot be kernel-certified)")
@@ -6367,7 +6395,7 @@ pub fn xac_verify_axioms_output(full_k: String, mod_name: String, thm_names: Xac
 }
 
 /// Kernel-check alien_opt_rules.lean and the emitted AlienOptCert Lean certificate with zero sorry/warnings/forbidden axioms.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, expected_rw: i64) -> XacResult<Val> {
     let cert_path = xac_path_join(opt_dir, "opt_cert.lean");
     if (!al_truthy(xac_regular_file_p(cert_path))) {
@@ -6460,7 +6488,7 @@ pub fn xac_emit_verify_ok(opts: XacOpts, path: String, source: String, contracts
 }
 
 /// Extract the (module-helper-pruned) source via alien-lean, check forbidden tokens and theorem counts, append #print axioms, and run the Lean 4 kernel.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, lean_exe: String, work_src: String, contracts_cnt: i64, laws_cnt: i64, opt_thms: i64, t0: i64, emit_ok: bool) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), lean_dir(xac_mktemp_dir("xa_ver_lean"))(), {
     let tmp_lean = xac_path_join(lean_dir, "verify.lean");
@@ -6520,7 +6548,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
 }
 
 /// Project out proof laws, pure-compile with --caps none, and run Lean 4 kernel verification on a snapshot.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_verify_file(opts: XacOpts, compiler: String, lean_bin: String, lean_exe: String, source: String, label: String, dir: String, contracts_cnt: i64, opt_thms: i64, t0: i64, emit_ok: bool) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), (runtime_source(xac_verify_runtime_source(source, dir)))(), {
     let tmp_bin = xac_path_join(dir, "verify_bin");
@@ -6537,7 +6565,7 @@ pub fn xac_verify_file(opts: XacOpts, compiler: String, lean_bin: String, lean_e
 }
 
 /// Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_verify_snapshot(opts: XacOpts, self_dir: String, compiler: String, lean_bin: String, lean_exe: String, src_file: String, orig_label: String, dir: String, t0: i64) -> i64 {
     let source = xac_path_join(dir, "source.aln");
     let _ = write_file(source, read_file(src_file));
@@ -6560,7 +6588,7 @@ pub fn xac_verify_snapshot(opts: XacOpts, self_dir: String, compiler: String, le
 }
 
 /// Run alien-opt for --verify-native --opt and independently prove equivalence via alien-verify --equiv-orig.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_run_opt_for_verify_native(opts: XacOpts, self_dir: String, verify_bin: String, src_path: String) -> XacResult<Val> {
     if (!opts.get("opt-laws").is_none()) {
         cons(None, "--verify-native --opt does not allow --opt-laws (custom uncertified rewrite laws are disallowed)")
@@ -6639,7 +6667,7 @@ pub fn xac_emit_verify_native_ok(opts: XacOpts, path: String, source: String, co
 }
 
 /// Pure-compile projected runtime source with --caps none and invoke alien-verify on the module-helper-pruned source, checking spec/law/VC/cert counts.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_verify_native_file(opts: XacOpts, compiler: String, verify_bin: String, source: String, label: String, dir: String, contracts_cnt: i64, laws_cnt: i64, opt_rw: i64, opt_certs: i64, t0: i64, emit_ok: bool) -> i64 {
     xac_let_ok_with(e(xac_err_opts(opts, "verify-native", e, 1, t0)), (runtime_source(xac_verify_runtime_source(source, dir)))(), {
     let tmp_bin = xac_path_join(dir, "verify_native_bin");
@@ -6680,7 +6708,7 @@ pub fn xac_verify_native_file(opts: XacOpts, compiler: String, verify_bin: Strin
 }
 
 /// Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xac_verify_native_snapshot(opts: XacOpts, self_dir: String, compiler: String, verify_bin: String, src_file: String, orig_label: String, dir: String, t0: i64) -> i64 {
     let source = xac_path_join(dir, "source.aln");
     let _ = write_file(source, read_file(src_file));
@@ -6854,7 +6882,7 @@ pub fn xac_has_prefix_p(s: String, pfx: String) -> bool {
 
 /// Returns the fd number string for fd-style paths, "" for other stream
 /// paths (FIFO, char device, socket), nil for ordinary paths.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_stream_fd(p: String) -> Val {
     if (p == "/dev/stdin") {
         "0"
@@ -6863,7 +6891,7 @@ pub fn xac_stream_fd(p: String) -> Val {
     } else if (al_truthy(xac_has_prefix_p(p, "/proc/self/fd/")) && al_truthy(xac_all_digits_p((&p[14..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
         (&p[14..p.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
-        let st = sys_stat(p);
+        let st = xac_try_stat(p);
         if ((!st.is_none()) && (!(al_truthy(nth(3, st)))) && al_truthy({
     let ty = (nth(2, st) & 61440);
     ((ty == 4096) || ((ty == 8192) || (ty == 49152)))
@@ -7188,7 +7216,7 @@ pub fn xac_rc_check_all(items: XacStrList, i: i64) -> Val {
 }
 
 /// Locate tests/reader_corpus.aln from the repo root or one directory below.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xac_rc_corpus_path() -> Val {
     if (!sys_stat("tests/reader_corpus.aln").is_none()) {
         "tests/reader_corpus.aln"

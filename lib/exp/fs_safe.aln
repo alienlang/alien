@@ -1,7 +1,7 @@
 ;;; lib/exp/fs_safe.aln — Syscall-backed canonical filesystem confinement helpers
 ;;;
 ;;; Syscall-backed canonical filesystem confinement helpers using:
-;;;   sys-lstat, sys-readlink, sys-readdir, sys-getcwd (capability: !fs-ro)
+;;;   sys-lstat, sys-readlink, sys-readdir, sys-getcwd (capabilities: !fs-ro !try)
 ;;;
 ;;; Complements pure lexical helpers in `exp.path` with canonical symlink resolution
 ;;; across all intermediate directory components and safe directory traversal.
@@ -74,10 +74,15 @@
   ;; Fail-closed component classification
   ;; ---------------------------------------------------------------------------
 
+  ;; Probes sys-lstat under xa-try so EACCES/ELOOP/etc. return nil instead of throwing raw LispError.
+  (def- try-lstat ((p str)) (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-lstat p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
   ;; Explains why a nil sys-readdir of canonical dir cannot be trusted as "empty": an error string, or nil when
   ;; dir is searchable and no permission class could search it without reading (so nil really means empty).
-  (def- empty-dir-problem ((dir str)) !fs-ro
-    (let ((probe (sys-lstat (child-path dir "."))))
+  (def- empty-dir-problem ((dir str)) (!fs-ro !try)
+    (let ((probe (try-lstat (child-path dir "."))))
       (cond
         ((null probe) (cat "cannot read directory: " dir))
         ((not (st-dir-p probe)) (cat "not a directory: " dir))
@@ -86,7 +91,7 @@
 
   ;; Classifies a failed lstat of entry name under canonical dir: 'missing when dir is listable and lacks the
   ;; name (ENOENT), otherwise an error string (EACCES, ENAMETOOLONG, unlistable parent, ...).
-  (def- lstat-failure-kind ((dir str) (name str) (full str)) !fs-ro
+  (def- lstat-failure-kind ((dir str) (name str) (full str)) (!fs-ro !try)
     (let ((ents (sys-readdir dir)))
       (cond
         ((null ents)
@@ -97,8 +102,8 @@
 
   ;; Classifies path full (entry seg of canonical dir top) as 'dir, 'file, 'other, 'missing, (link . target),
   ;; or (err . message); unverifiable components are errors rather than "not a symlink".
-  (def- classify-raw ((full str) (top str) (seg str)) !fs-ro
-    (let ((st (sys-lstat full)))
+  (def- classify-raw ((full str) (top str) (seg str)) (!fs-ro !try)
+    (let ((st (try-lstat full)))
       (if (null st)
         (let ((k (lstat-failure-kind top seg full)))
           (if (stringp k) (cons 'err k) k))
@@ -116,7 +121,7 @@
 
   ;; Memoized classify-raw over one resolution (a symlink farm re-visits the same prefixes), returning
   ;; (values classification updated-memo).
-  (def- classify ((full str) (top str) (seg str) (memo MemoMap)) !fs-ro
+  (def- classify ((full str) (top str) (seg str) (memo MemoMap)) (!fs-ro !try)
     (if (has memo full)
       (values (get memo full) memo)
       (let ((c (classify-raw full top seg)))
@@ -137,7 +142,7 @@
   ;; the stack instead of re-splitting. Returns (vec t stk pend kind) with kind of the final component in
   ;; 'dir/'file/'other/'missing, or (vec nil message where) where `where` is the directory whose contents could
   ;; not be verified (string), 'loop, or nil for definite errors such as a file used as a directory.
-  (def- resolve-loop ((stk PathList) (pend PathList) (segs PathList) (hops i64) (kind sym) (memo MemoMap)) -> ResolveVec !fs-ro
+  (def- resolve-loop ((stk PathList) (pend PathList) (segs PathList) (hops i64) (kind sym) (memo MemoMap)) -> ResolveVec (!fs-ro !try)
     (if (null segs)
       (vec t stk pend kind)
       (let ((seg (car segs))
@@ -188,7 +193,7 @@
           (cons nil (cat "current directory is not reachable: " cwd))))))
 
   ;; Canonicalizes p from "/" and returns the raw resolve-loop vector (input errors as (vec nil msg nil)).
-  (def- canon-vec ((p str)) -> ResolveVec !fs-ro
+  (def- canon-vec ((p str)) -> ResolveVec (!fs-ro !try)
     (cond
       ((fx= (len p) 0) (vec nil "empty path" nil))
       ((path/has-nul-p p) (vec nil "path contains NUL byte" nil))
@@ -200,7 +205,7 @@
 
   ;; Validates inputs, canonicalizes workspace and the candidate path, and checks confinement, returning the
   ;; candidate's resolve-loop vector or (vec nil message nil) on any failure.
-  (def- confine-vec ((workspace str) (raw-path str)) -> ResolveVec !fs-ro
+  (def- confine-vec ((workspace str) (raw-path str)) -> ResolveVec (!fs-ro !try)
     (cond
       ((fx= (len workspace) 0) (vec nil "workspace path must not be empty" nil))
       ((path/has-nul-p workspace) (vec nil "workspace path contains NUL byte" nil))
@@ -224,10 +229,10 @@
 
   ;; Tests for a symlink via sys-lstat S_IFLNK (40960); nil for empty/NUL paths and whenever lstat fails
   ;; (missing or unsearchable), so use realpath-m/resolve-canonical for fail-closed confinement decisions.
-  (def symlink-p ((p str)) -> bool !fs-ro
+  (def symlink-p ((p str)) -> bool (!fs-ro !try)
     (if (or (fx= (len p) 0) (path/has-nul-p p))
       nil
-      (let ((st (sys-lstat p)))
+      (let ((st (try-lstat p)))
         (if (null st)
           nil
           (fx= (st-fmt st) 40960)))))
@@ -235,7 +240,7 @@
   ;; Canonicalizes a path like `realpath -m` (missing trailing components allowed, <= 40 symlinks), returning
   ;; (cons t path) or (cons nil err); fails closed on unverifiable components and non-directory intermediates.
   ;; Advisory: the answer can be stale as soon as it returns if the tree changes concurrently.
-  (def realpath-m ((p str)) -> PathResult !fs-ro
+  (def realpath-m ((p str)) -> PathResult (!fs-ro !try)
     (let ((v (canon-vec p)))
       (if (at v 0)
         (cons t (stk-path (at v 1) (at v 2)))
@@ -244,7 +249,7 @@
   ;; Resolves raw-path against workspace with full symlink canonicalization and returns (cons t path) only when
   ;; it stays inside the canonical workspace, else (cons nil err). ADVISORY (path-based TOCTOU): a concurrent
   ;; writer can swap a component after the check, so this rejects static escapes but is not an open-time sandbox.
-  (def resolve-canonical ((workspace str) (raw-path str)) -> PathResult !fs-ro
+  (def resolve-canonical ((workspace str) (raw-path str)) -> PathResult (!fs-ro !try)
     (let ((v (confine-vec workspace raw-path)))
       (if (at v 0)
         (cons t (stk-path (at v 1) (at v 2)))
@@ -273,16 +278,16 @@
   ;; Re-verifies after listing that dir is still a real (non-symlink) directory inside the walk root and that it is
   ;; searchable (a readable but unsearchable directory fails closed even when it only holds hidden entries),
   ;; returning an error message or nil (narrows, but cannot close, a concurrent component swap; see the header).
-  (def- dir-recheck ((dir str) (root str) (rootp str)) !fs-ro
+  (def- dir-recheck ((dir str) (root str) (rootp str)) (!fs-ro !try)
     (cond
       ((not (or (equal dir root) (under-root-p dir rootp))) (cat "walk left its root: " dir))
-      ((not (st-dir-p (sys-lstat dir))) (cat "directory changed during walk: " dir))
-      ((null (sys-lstat (child-path dir "."))) (cat "cannot search directory: " dir))
+      ((not (st-dir-p (try-lstat dir))) (cat "directory changed during walk: " dir))
+      ((null (try-lstat (child-path dir "."))) (cat "cannot search directory: " dir))
       (t nil)))
 
   ;; Lists canonical dir (stk = its canonical prefix stack) and walks its non-hidden entries, returning
   ;; (vec err acc); an unreadable directory is an error, never a silently empty one.
-  (def- walk-dir ((dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState !fs-ro
+  (def- walk-dir ((dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
     (let ((ents (sys-readdir dir)))
       (if (null ents)
         (vec (empty-dir-problem dir) acc)
@@ -296,7 +301,7 @@
   ;; not followed: an in-root target is reached once through its real path (so no visited set is needed), an
   ;; escaping one is ignored. Loops, dangling, hidden-target and escaping links are skipped; a target that cannot
   ;; be verified inside the root fails the walk.
-  (def- walk-symlink ((full str) (rest PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState !fs-ro
+  (def- walk-symlink ((full str) (rest PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
     (let ((tgt (sys-readlink full)))
       (if (or (null tgt) (fx= (len tgt) 0) (path/has-nul-p tgt))
         (vec (cat "cannot readlink: " full) acc)
@@ -314,7 +319,7 @@
   ;; Iterates the entries of canonical dir: regular files are collected, real subdirectories walked by
   ;; concatenating the verified parent (linear in the tree, no per-directory re-canonicalization), hidden names,
   ;; FIFOs, sockets and devices skipped; an entry that is still listed but cannot be stat'ed fails the walk.
-  (def- walk-entries ((ents PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState !fs-ro
+  (def- walk-entries ((ents PathList) (dir str) (stk PathList) (root str) (rootp str) (acc PathList)) -> WalkState (!fs-ro !try)
     (if (null ents)
       (vec nil acc)
       (let ((e (car ents))
@@ -322,7 +327,7 @@
         (if (hidden-name-p e)
           (walk-entries rest dir stk root rootp acc)
           (let* ((full (child-path dir e))
-                 (st (sys-lstat full)))
+                 (st (try-lstat full)))
             (if (null st)
               (if (member e (sys-readdir dir))
                 (vec (cat "cannot stat directory entry: " full) acc)
@@ -343,7 +348,7 @@
   ;; targets are walked through their real path), other in-root file symlinks are reported by link path, unreadable
   ;; or unsearchable directories fail with (cons nil err); returns (cons t paths) in discovery order. Advisory (TOCTOU): a concurrent writer can still
   ;; swap components mid-walk, so treat the result as a hint, not a sandbox.
-  (def walk-files-safe ((dir str) (workspace str)) -> WalkResult !fs-ro
+  (def walk-files-safe ((dir str) (workspace str)) -> WalkResult (!fs-ro !try)
     (let ((v (confine-vec workspace dir)))
       (cond
         ((not (at v 0)) (cons nil (at v 1)))
