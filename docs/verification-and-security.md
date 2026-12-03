@@ -29,7 +29,7 @@ Alien supports both **block contract clauses** and **inline parameter/return ref
 - **Automated proof discharge**: Under `alien-lean` and one-command `alien --verify [--opt] [--json]` (or `alien --verify-native`), contracts, inline refinements, and `decreases` clauses are automatically discharged (`0 sorry` in Lean 4), including:
   - Provable bounds enforcement on packed vectors (`i64-vec`, `i32-vec`, `u8-vec`, `f32-vec`).
   - Exhaustiveness of guarded and ADT `match` expressions.
-- **Macro pruning preservation**: Private helpers (`def-` / `defun-local`) that carry contracts or refinements are never pruned after macro expansion.
+- **Macro pruning preservation**: Private helpers (`def-`) that carry contracts or refinements are never pruned after macro expansion.
 
 ---
 
@@ -70,7 +70,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`). `aPrint` / `aSymRepr` escapes float-like and special symbols identically to the runtime `format-sexp` printer.
-   - **String-to-int parsing**: `int` and `string-to-number` match the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
+   - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
 3. **Kernel-opaque `aUnmodelled` constant**:
    - Results the Lean model cannot faithfully represent, specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes) or the printed form of a float, evaluate to the kernel-opaque constant **`aUnmodelled`**.
@@ -78,7 +78,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Compiled `#eval` of an `aUnmodelled` value yields the `Inhabited` default `nil`, which **must not be read as the program result**.
    - The differential fuzzer (`alien-fuzz --lean-oracle`) only generates integer/ADT programs, so its `decide`-based oracle never reaches `aUnmodelled`; a hand-written oracle theorem touching `aUnmodelled` simply fails to prove.
 4. **Forms rejected fail-closed by `alien-lean` / `--verify`**:
-   - `(values ...)` returning anything other than one value outside a direct `bind`/`mv-let` producer.
+   - `(values ...)` returning anything other than one value outside a direct `bind` producer.
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **`f64-vecp` and all `f64-vec` operations** (fail closed as `"unmodeled op"` because the Lean 4 model has no `f64-vec` constructor).
@@ -166,7 +166,7 @@ build/alien --file app.aln --opt --opt-laws custom_laws.aln --opt-stats --bin bu
 
 ## 5. Static Effect & Capability System (`!caps` / `!dyn`)
 
-Alien is **strictly immutable** (legacy `defvar`, `setq`, `while`, `TAG_CELL`, `!pure`, and `--pure` are permanently removed, leaving zero mutable globals and zero heap write barriers) and **pure by default**.
+Alien is **strictly immutable** (zero mutable globals and zero heap write barriers) and **pure by default**.
 
 ### Effect Annotations
 

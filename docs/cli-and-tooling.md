@@ -436,7 +436,7 @@ Rendered Python/JS/TS/Rust/Go/Erlang preserves Alien's exact evaluation semantic
 - **Truthiness (`al_truthy` / `alTruthy`)**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
 - **Floored integer division (`al_div`, `al_mod`)**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
 - **Structural equality (`al_equal`)**: Preserves structural `equal` comparisons.
-- **Negative indexing**: `at` and `vec-ref` preserve negative-index access.
+- **Negative indexing**: `at` preserves negative-index access.
 - **61-bit fixnum wrap (`al_wrap`)**: `fx+`, `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Collision-free identifiers**: Distinct Alien identifiers never collapse under sanitization (e.g. `foo-bar` and `foo_bar` render as `foo_bar` and `foo_bar_2`).
 - **Float literals**: Rendered as native host float literals in `py`/`js`/`ts`/`rust`/`go`/`erl` (with helper constants for non-finite values where required) and preserved verbatim in `compact`.
