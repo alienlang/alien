@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 803 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 821 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1742,6 +1742,106 @@ pub fn xa_bce_push_list<A, B>(xs: Vec<A>, wt: B, wl: XaCompExprPairList<A, B>) -
     }
 }
 
+/// Record a flow-sensitive fact proving an immutable unboxed local variable is non-nil (`!= 7`).
+pub fn xa_bce_add_nonnil(vname: Val, fix: Val, ctx: Val) -> Val {
+    let st = xa_bce_var_stamp(vname, ctx);
+    if st.is_none() {
+        fix
+    } else {
+        cons(cons(cons(sym("bce_nonnil"), vname), st), fix)
+    }
+}
+
+/// Check whether an expression is a stamped local variable currently proven non-nil (`!= 7`).
+pub fn xa_bce_nonnil_p(expr: Val, ctx: Val) -> Val {
+    let fix = xa_fnctx_xfcfix(ctx);
+    if (symbolp(expr).is_none() || fix.is_none()) {
+        None
+    } else {
+        let vn = expr.to_string();
+        let st = xa_lex_lookup(cons(sym("bce_nonnil"), vn), fix);
+        (if (!st.is_none()) { xa_bce_stamp_ok_p(vn, st, ctx) } else { None })
+    }
+}
+
+/// Record a flow-sensitive fact proving an immutable unboxed local variable is a boxed vector (tag 5, subtag 104).
+pub fn xa_bce_add_bvec(vname: Val, fix: Val, ctx: Val) -> Val {
+    let st = xa_bce_var_stamp(vname, ctx);
+    if st.is_none() {
+        fix
+    } else {
+        cons(cons(cons(sym("bce_bvec"), vname), st), fix)
+    }
+}
+
+/// Check whether an expression is a stamped local variable proven to be a boxed vector (subtag 104) under `-O2`.
+pub fn xa_bce_bvec_p(expr: Val, ctx: Val, mod_: Val) -> Val {
+    if (xa_cmod_o2_p(mod_).is_none() || symbolp(expr).is_none()) {
+        None
+    } else {
+        let fix = xa_fnctx_xfcfix(ctx);
+        if fix.is_none() {
+            None
+        } else {
+            let vn = expr.to_string();
+            let st = xa_lex_lookup(cons(sym("bce_bvec"), vn), fix);
+            (if (!st.is_none()) { xa_bce_stamp_ok_p(vn, st, ctx) } else { None })
+        }
+    }
+}
+
+/// Check whether a builtin name is an unshadowed unary car/cdr accessor whose success on a non-nil value proves `pair`.
+pub fn xa_narrow_carcdr_p(hn: Val) -> Val {
+    ((hn == "car") || ((hn == "cdr") || ((hn == "caar") || ((hn == "cadr") || ((hn == "cdar") || (hn == "cddr"))))))
+}
+
+/// Check whether a builtin name is a unary predicate/accessor whose argument evaluates unconditionally.
+pub fn xa_narrow_uncond_unary_p(hn: Val) -> Val {
+    ((hn == "not") || ((hn == "null") || ((hn == "pairp") || ((hn == "symbolp") || ((hn == "numberp") || ((hn == "stringp") || ((hn == "vecp") || (hn == "mapp"))))))))
+}
+
+/// Check whether a builtin name is a binary comparison/arithmetic op whose both operands evaluate unconditionally.
+pub fn xa_narrow_uncond_bin_p(hn: Val) -> Val {
+    ((hn == "eq") || ((hn == "equal") || ((hn == "=") || ((hn == "<") || ((hn == ">") || ((hn == "<=") || ((hn == ">=") || ((hn == "fx=") || ((hn == "fx<") || ((hn == "fx>") || ((hn == "fx<=") || ((hn == "fx>=") || ((hn == "+") || ((hn == "-") || ((hn == "*") || ((hn == "fx+") || ((hn == "fx-") || (hn == "fx*"))))))))))))))))))
+}
+
+/// Tail-recursively narrow non-nil locals to `pair` when a test unconditionally evaluates `(car/cdr v)` before branching.
+pub fn xa_narrow_must_carcdr_loop(wl: Val, fix: Val, ctx: Val, mod_: Val) -> Val {
+    if wl.is_none() {
+        fix
+    } else {
+        let e = head(wl);
+        let rem = tail(wl);
+        if (pairp(e).is_none() || symbolp(head(e)).is_none()) {
+            xa_narrow_must_carcdr_loop(rem, fix, ctx, mod_)
+        } else {
+            let hn = head(e).to_string();
+            let args = tail(e);
+            if (al_truthy(xa_narrow_carcdr_p(hn)) && pairp(args) && tail(args).is_none() && al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_))) {
+                let a0 = head(args);
+                let nfix = (if (symbolp(a0) && al_truthy(xa_bce_nonnil_p(a0, ctx))) { {
+    let vn = a0.to_string();
+    let cur = xa_lex_lookup(vn, fix);
+    if (cur.is_none() || (cur == 0)) {
+        cons(cons(vn, "pair"), fix)
+    } else {
+        fix
+    }
+} } else { fix });
+                xa_narrow_must_carcdr_loop(cons(a0, rem), nfix, ctx, mod_)
+            } else if (((hn == "and") || (hn == "or")) && pairp(args)) {
+                xa_narrow_must_carcdr_loop(cons(head(args), rem), fix, ctx, mod_)
+            } else if (al_truthy(xa_narrow_uncond_unary_p(hn)) && pairp(args) && tail(args).is_none() && al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_))) {
+                xa_narrow_must_carcdr_loop(cons(head(args), rem), fix, ctx, mod_)
+            } else if (al_truthy(xa_narrow_uncond_bin_p(hn)) && pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none() && al_truthy(xa_unshadowed_builtin_p(hn, ctx, mod_))) {
+                xa_narrow_must_carcdr_loop(cons(head(args), cons(nth(1, args), rem)), fix, ctx, mod_)
+            } else {
+                xa_narrow_must_carcdr_loop(rem, fix, ctx, mod_)
+            }
+        }
+    }
+}
+
 /// Worklist pass that decomposes `and`/`or`/`not`/`null`, type predicates, and comparisons to narrow types and BCE facts.
 pub fn xa_narrow_fix_loop(wl: Val, fix: Val, ctx: Val, mod_: Val) -> Val {
     if wl.is_none() {
@@ -1751,7 +1851,12 @@ pub fn xa_narrow_fix_loop(wl: Val, fix: Val, ctx: Val, mod_: Val) -> Val {
         let rem = tail(wl);
         let e = (if pairp(item) { head(item) } else { item });
         let wt = (if pairp(item) { tail(item) } else { true });
-        if (pairp(e).is_none() || symbolp(head(e)).is_none()) {
+        if (al_truthy(wt) && symbolp(e) && (!(al_eq(e, true))) && (!e.is_none())) {
+            let vn = e.to_string();
+            let cur = xa_lex_lookup(vn, fix);
+            let nfix = (if (cur.is_none() || (cur == 0)) { xa_bce_add_nonnil(vn, fix, ctx) } else { fix });
+            xa_narrow_fix_loop(rem, nfix, ctx, mod_)
+        } else if (pairp(e).is_none() || symbolp(head(e)).is_none()) {
             xa_narrow_fix_loop(rem, fix, ctx, mod_)
         } else {
             let hn = head(e).to_string();
@@ -1782,7 +1887,8 @@ pub fn xa_narrow_fix_loop(wl: Val, fix: Val, ctx: Val, mod_: Val) -> Val {
 /// Derive a narrowed context carrying type and BCE facts implied when a branch test evaluates truthy.
 pub fn xa_narrow_ctx_for_test(tst: Val, ctx: Val, mod_: Val) -> Val {
     let oldfix = xa_fnctx_xfcfix(ctx);
-    let newfix = xa_narrow_fix_loop(vec![cons(tst, true)], oldfix, ctx, mod_);
+    let fix1 = xa_narrow_fix_loop(vec![cons(tst, true)], oldfix, ctx, mod_);
+    let newfix = (if (pairp(tst) && (!oldfix.is_none())) { xa_narrow_must_carcdr_loop(vec![tst], fix1, ctx, mod_) } else { fix1 });
     if al_eq(newfix, oldfix) {
         ctx
     } else {
@@ -1793,7 +1899,8 @@ pub fn xa_narrow_ctx_for_test(tst: Val, ctx: Val, mod_: Val) -> Val {
 /// Derive a narrowed context carrying BCE facts implied when a branch test evaluates falsy.
 pub fn xa_narrow_ctx_for_false(tst: Val, ctx: Val, mod_: Val) -> Val {
     let oldfix = xa_fnctx_xfcfix(ctx);
-    let newfix = xa_narrow_fix_loop(vec![cons(tst, None)], oldfix, ctx, mod_);
+    let fix1 = xa_narrow_fix_loop(vec![cons(tst, None)], oldfix, ctx, mod_);
+    let newfix = (if (pairp(tst) && (!oldfix.is_none())) { xa_narrow_must_carcdr_loop(vec![tst], fix1, ctx, mod_) } else { fix1 });
     if al_eq(newfix, oldfix) {
         ctx
     } else {
@@ -2183,33 +2290,114 @@ pub fn xa_bce_inbounds_p(vexpr: Val, iexpr: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
+/// Tail-recursively count AST pairs and `vec-len`/`vec-ref`/`at`/`len` uses of `vn` inside `thn` to gate `-O2` `vecp` splitting.
+pub fn xa_cg_vecp_split_scan(wl: Val, vn: Val, pairs: Val, uses: Val) -> Val {
+    if (pairs > 200) {
+        None
+    } else if wl.is_none() {
+        (uses >= 2)
+    } else {
+        let e = head(wl);
+        let rem = tail(wl);
+        if pairp(e) {
+            let hd = head(e);
+            let tl = tail(e);
+            let isvop = (if symbolp(hd) { (if pairp(tl) { (if symbolp(head(tl)) { (if (head(tl).to_string() == vn) { {
+    let hn = hd.to_string();
+    ((hn == "vec-len") || ((hn == "vec-ref") || ((hn == "len") || (hn == "at"))))
+} } else { None }) } else { None }) } else { None }) } else { None });
+            xa_cg_vecp_split_scan(cons(hd, cons(tl, rem)), vn, (pairs + 1), (if al_truthy(isvop) { (uses + 1) } else { uses }))
+        } else {
+            xa_cg_vecp_split_scan(rem, vn, pairs, uses)
+        }
+    }
+}
+
+/// Extract immutable unboxed local symbol `v` when `tst` is `(vecp v)` eligible for `-O2` subtag-104 fast-path splitting.
+pub fn xa_cg_if_vecp_split_var(tst: Val, thn: Val, ctx: Val, mod_: Val) -> Val {
+    if (al_truthy(xa_cmod_o2_p(mod_)) && (xa_lex_lookup(sym("__vecp_nosplit"), xa_fnctx_xfcfix(ctx))).is_none() && pairp(tst) && symbolp(head(tst)) && (head(tst).to_string() == "vecp") && pairp(tail(tst)) && tail(tail(tst)).is_none() && symbolp(nth(1, tst)) && al_truthy(xa_unshadowed_builtin_p("vecp", ctx, mod_))) {
+        let v = nth(1, tst);
+        if (al_truthy(xa_atom_in_p(v, ctx)) && (xa_static_tag5p_fold(104, v, ctx, mod_)).is_none() && (!(xa_bce_var_stamp(v.to_string(), ctx)).is_none()) && al_truthy(xa_cg_vecp_split_scan(vec![thn], v.to_string(), 0, 0))) {
+            v
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Compile `(if (vecp v) thn els)` with a fall-through subtag-104 boxed-vector fast path and a forward-only 120/152 raw-struct path.
+pub fn xa_cg_if_vecp_split(v: Val, tst: Val, thn: Val, els: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let saved = xa_fnctx_xfcslot(ctx);
+    let lp1 = xa_cmod_label(".Le", mod_);
+    let lels = head(lp1);
+    let lp2 = xa_cmod_label(".Lvr", tail(lp1));
+    let lraw = head(lp2);
+    let lp3 = xa_cmod_label(".Lvt", tail(lp2));
+    let lrawthn = head(lp3);
+    let m0 = xa_emit_atom_into(v, 0, ctx, tail(lp3));
+    let m1 = xa_emit(m0, lea_rm(1, 0, -5), test_ri(1, 7), jcc("ne", lels), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, 104), jcc("ne", lraw));
+    let ctx_thn = xa_narrow_ctx_for_test(tst, ctx, m1);
+    let fix_ns = cons(cons(sym("__vecp_nosplit"), true), xa_fnctx_xfcfix(ctx_thn));
+    let ctx_bvec = xa_ctx_with_fix(ctx_thn, xa_bce_add_bvec(v.to_string(), fix_ns, ctx_thn));
+    let rthn = xa_cg_expr(thn, intail, ctx_bvec, m1);
+    let ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rthn), xa_fnctx_xfcfix(ctx));
+    if (intail == true) {
+        let mraw = xa_emit(tail(rthn), label(lraw), cmp_ri(1, 120), jcc("e", lrawthn), cmp_ri(1, 152), jcc("ne", lels), label(lrawthn));
+        let ctx_raw = xa_ctx_with_fix(ctx2, fix_ns);
+        let rraw = xa_cg_expr(thn, intail, ctx_raw, mraw);
+        let ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rraw), xa_fnctx_xfcfix(ctx));
+        let ctx_els = xa_narrow_ctx_for_false(tst, ctx3, tail(rraw));
+        let rels = xa_cg_if_tail_alt(els, lels, ctx_els, tail(rraw));
+        cons(xa_ctx_with_fix(head(rels), xa_fnctx_xfcfix(ctx)), tail(rels))
+    } else {
+        let ldp = xa_cmod_label(".Ld", tail(rthn));
+        let ldone = head(ldp);
+        let mraw = xa_emit(tail(ldp), jmp(ldone), label(lraw), cmp_ri(1, 120), jcc("e", lrawthn), cmp_ri(1, 152), jcc("ne", lels), label(lrawthn));
+        let ctx_raw = xa_ctx_with_fix(ctx2, fix_ns);
+        let rraw = xa_cg_expr(thn, intail, ctx_raw, mraw);
+        let ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rraw), xa_fnctx_xfcfix(ctx));
+        let m2 = xa_emit(tail(rraw), jmp(ldone), label(lels));
+        let ctx_els = xa_narrow_ctx_for_false(tst, ctx3, m2);
+        let rels = xa_cg_expr(els, intail, ctx_els, m2);
+        let ctx4 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rels), xa_fnctx_xfcfix(ctx));
+        cons(ctx4, xa_emit(tail(rels), label(ldone)))
+    }
+}
+
 /// Compile `(if ...)` with conditional jump, applying flow-sensitive type/BCE narrowing separately to then and else arms.
 pub fn xa_cg_if_branch(tst: Val, thn: Val, els: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let saved = xa_fnctx_xfcslot(ctx);
-    let lepair = xa_cmod_label(".Le", mod_);
-    let lels = head(lepair);
-    let mod2 = tail(lepair);
-    let rtst = xa_cg_branch(tst, None, lels, ctx, mod2);
-    let ctx1 = xa_ctx_restore_car(saved, rtst);
-    let mod5 = tail(rtst);
-    let ctx_thn = xa_narrow_ctx_for_test(tst, ctx1, mod5);
-    let rthn = xa_cg_expr(thn, intail, ctx_thn, mod5);
-    let ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rthn), xa_fnctx_xfcfix(ctx1));
-    let mod6 = tail(rthn);
-    let ctx_els = xa_narrow_ctx_for_false(tst, ctx2, mod6);
-    if (intail == true) {
-        let res = xa_cg_if_tail_alt(els, lels, ctx_els, mod6);
-        cons(xa_ctx_with_fix(head(res), xa_fnctx_xfcfix(ctx1)), tail(res))
+    let vsplit = xa_cg_if_vecp_split_var(tst, thn, ctx, mod_);
+    if (!vsplit.is_none()) {
+        xa_cg_if_vecp_split(vsplit, tst, thn, els, intail, ctx, mod_)
     } else {
-        let ldpair = xa_cmod_label(".Ld", mod6);
-        let ldone = head(ldpair);
-        let mod7 = tail(ldpair);
-        let mod8 = xa_emit(mod7, jmp(ldone));
-        let mod9 = xa_emit(mod8, label(lels));
-        let rels = xa_cg_expr(els, intail, ctx_els, mod9);
-        let ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rels), xa_fnctx_xfcfix(ctx1));
-        let mod10 = xa_emit(tail(rels), label(ldone));
-        cons(ctx3, mod10)
+        let saved = xa_fnctx_xfcslot(ctx);
+        let lepair = xa_cmod_label(".Le", mod_);
+        let lels = head(lepair);
+        let mod2 = tail(lepair);
+        let rtst = xa_cg_branch(tst, None, lels, ctx, mod2);
+        let ctx1 = xa_ctx_restore_car(saved, rtst);
+        let mod5 = tail(rtst);
+        let ctx_thn = xa_narrow_ctx_for_test(tst, ctx1, mod5);
+        let rthn = xa_cg_expr(thn, intail, ctx_thn, mod5);
+        let ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rthn), xa_fnctx_xfcfix(ctx1));
+        let mod6 = tail(rthn);
+        let ctx_els = xa_narrow_ctx_for_false(tst, ctx2, mod6);
+        if (intail == true) {
+            let res = xa_cg_if_tail_alt(els, lels, ctx_els, mod6);
+            cons(xa_ctx_with_fix(head(res), xa_fnctx_xfcfix(ctx1)), tail(res))
+        } else {
+            let ldpair = xa_cmod_label(".Ld", mod6);
+            let ldone = head(ldpair);
+            let mod7 = tail(ldpair);
+            let mod8 = xa_emit(mod7, jmp(ldone));
+            let mod9 = xa_emit(mod8, label(lels));
+            let rels = xa_cg_expr(els, intail, ctx_els, mod9);
+            let ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rels), xa_fnctx_xfcfix(ctx1));
+            let mod10 = xa_emit(tail(rels), label(ldone));
+            cons(ctx3, mod10)
+        }
     }
 }
 
@@ -4536,18 +4724,48 @@ pub fn xa_cg_cond_loop(cls: Val, ldone: Val, intail: Val, ctx: Val, mod_: Val) -
     }
 }
 
+/// Compile a `cond` `(vecp v)` clause with a fall-through subtag-104 boxed-vector fast path and a forward-only 120/152 raw-struct path.
+pub fn xa_cg_cond_vecp_split(v: Val, tst: Val, body: Val, remcls: Val, lnxt: Val, ldone: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    let saved = xa_fnctx_xfcslot(ctx);
+    let lp1 = xa_cmod_label(".Lvr", mod_);
+    let lraw = head(lp1);
+    let lp2 = xa_cmod_label(".Lvt", tail(lp1));
+    let lrawthn = head(lp2);
+    let m0 = xa_emit_atom_into(v, 0, ctx, tail(lp2));
+    let m1 = xa_emit(m0, lea_rm(1, 0, -5), test_ri(1, 7), jcc("ne", lnxt), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, 104), jcc("ne", lraw));
+    let ctx_thn = xa_narrow_ctx_for_test(tst, ctx, m1);
+    let fix_ns = cons(cons(sym("__vecp_nosplit"), true), xa_fnctx_xfcfix(ctx_thn));
+    let ctx_bvec = xa_ctx_with_fix(ctx_thn, xa_bce_add_bvec(v.to_string(), fix_ns, ctx_thn));
+    let rb = xa_cg_seq(body, intail, ctx_bvec, m1);
+    let ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rb), xa_fnctx_xfcfix(ctx));
+    let m2 = xa_cg_cond_jmpdone(intail, ldone, tail(rb));
+    let mraw = xa_emit(m2, label(lraw), cmp_ri(1, 120), jcc("e", lrawthn), cmp_ri(1, 152), jcc("ne", lnxt), label(lrawthn));
+    let ctx_raw = xa_ctx_with_fix(ctx2, fix_ns);
+    let rraw = xa_cg_seq(body, intail, ctx_raw, mraw);
+    let ctx3 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rraw), xa_fnctx_xfcfix(ctx));
+    let m3 = xa_cg_cond_jmpdone(intail, ldone, tail(rraw));
+    let m4 = xa_emit(m3, label(lnxt));
+    let ctx_nx = xa_narrow_ctx_for_false(tst, ctx3, m4);
+    xa_cg_cond_loop(remcls, ldone, intail, ctx_nx, m4)
+}
+
 /// Compile a `cond` clause with a body by fusing its test directly into `xa-cg-branch` and narrowing both true and false paths.
 pub fn xa_cg_cond_fused(tst: Val, body: Val, remcls: Val, lnxt: Val, ldone: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let saved = xa_fnctx_xfcslot(ctx);
-    let rtst = xa_cg_branch(tst, None, lnxt, ctx, mod_);
-    let ctx1 = xa_ctx_restore_car(saved, rtst);
-    let ctx_thn = xa_narrow_ctx_for_test(tst, ctx1, tail(rtst));
-    let rb = xa_cg_seq(body, intail, ctx_thn, tail(rtst));
-    let ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rb), xa_fnctx_xfcfix(ctx1));
-    let mod6 = xa_cg_cond_jmpdone(intail, ldone, tail(rb));
-    let mod7 = xa_emit(mod6, label(lnxt));
-    let ctx_nx = xa_narrow_ctx_for_false(tst, ctx2, mod7);
-    xa_cg_cond_loop(remcls, ldone, intail, ctx_nx, mod7)
+    let vsplit = xa_cg_if_vecp_split_var(tst, body, ctx, mod_);
+    if (!vsplit.is_none()) {
+        xa_cg_cond_vecp_split(vsplit, tst, body, remcls, lnxt, ldone, intail, ctx, mod_)
+    } else {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let rtst = xa_cg_branch(tst, None, lnxt, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, rtst);
+        let ctx_thn = xa_narrow_ctx_for_test(tst, ctx1, tail(rtst));
+        let rb = xa_cg_seq(body, intail, ctx_thn, tail(rtst));
+        let ctx2 = xa_ctx_with_fix(xa_ctx_restore_car(saved, rb), xa_fnctx_xfcfix(ctx1));
+        let mod6 = xa_cg_cond_jmpdone(intail, ldone, tail(rb));
+        let mod7 = xa_emit(mod6, label(lnxt));
+        let ctx_nx = xa_narrow_ctx_for_false(tst, ctx2, mod7);
+        xa_cg_cond_loop(remcls, ldone, intail, ctx_nx, mod7)
+    }
 }
 
 /// Compile a catch-all `cond` clause, returning `rt_val_t` when the clause has no body expressions.
@@ -5972,17 +6190,81 @@ pub fn xa_cg_defun_call1(flbl: Val, arg0: Val, intail: Val, ctx: Val, mod_: Val)
     }
 }
 
-/// Fast-path direct 2-argument user function call when the second argument is atomic.
-pub fn xa_cg_defun_call2_atom(flbl: Val, a1: Val, a2: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let pr = xa_cg_pair_args(a1, a2, ctx, mod_);
-    xa_cg_defun_finish(flbl, intail, head(pr), tail(pr))
+/// Check whether an atomic expression is a local variable living in a specific GPR `reg`.
+pub fn xa_cg_atom_reads_reg_p(expr: Val, reg: Val, ctx: Val) -> Val {
+    if symbolp(expr).is_none() {
+        None
+    } else {
+        let loc = xa_lex_lookup(expr.to_string(), xa_fnctx_xfcenv(ctx));
+        ((!loc.is_none()) && ((head(loc) == 0) && (nth(1, loc) == reg)))
+    }
 }
 
-/// Fast-path direct 3-argument user function call when the second and third arguments are atomic.
-pub fn xa_cg_defun_call3_atom(flbl: Val, a1: Val, a2: Val, a3: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let pr = xa_cg_pair_args(a1, a2, ctx, mod_);
-    let m1 = xa_emit_atom_into(a3, 2, head(pr), tail(pr));
-    xa_cg_defun_finish(flbl, intail, head(pr), m1)
+/// Check whether an atomic expression is pure, immutable, and survives arbitrary subexpression evaluation without clobber.
+pub fn xa_cg_atom_call_safe_p(expr: Val, ctx: Val) -> Val {
+    if (al_truthy(xa_atom_in_p(expr, ctx)) && al_truthy(xa_cg_atom_pure_p(expr, ctx))) {
+        if symbolp(expr) {
+            let loc = xa_lex_lookup(expr.to_string(), xa_fnctx_xfcenv(ctx));
+            if ((!loc.is_none()) && (head(loc) == 0)) {
+                xa_cg_callee_saved_p(nth(1, loc))
+            } else {
+                true
+            }
+        } else {
+            true
+        }
+    } else {
+        None
+    }
+}
+
+/// Scan call arguments returning `nil` if all are atomic, the sole non-atomic index `0..argc-1`, or `-1` if 2+ are non-atomic.
+pub fn xa_cg_find_nonatom_idx(args: Val, idx: Val, nonidx: Val, ctx: Val) -> Val {
+    if args.is_none() {
+        nonidx
+    } else if al_truthy(xa_atom_in_p(head(args), ctx)) {
+        xa_cg_find_nonatom_idx(tail(args), (idx + 1), nonidx, ctx)
+    } else if nonidx.is_none() {
+        xa_cg_find_nonatom_idx(tail(args), (idx + 1), idx, ctx)
+    } else {
+        -1
+    }
+}
+
+/// Verify that every leading argument before index `k` is pure and call-safe so evaluating argument `k` first preserves semantics.
+pub fn xa_cg_leading_call_safe_p(args: Val, idx: Val, k: Val, ctx: Val) -> Val {
+    if (args.is_none() || (idx >= k)) {
+        true
+    } else if (xa_cg_atom_call_safe_p(head(args), ctx)).is_none() {
+        None
+    } else {
+        xa_cg_leading_call_safe_p(tail(args), (idx + 1), k, ctx)
+    }
+}
+
+/// Load all atomic arguments (skipping index `skipidx` if non-nil) directly into System V argument registers `0..argc-1`.
+pub fn xa_cg_load_fast_atoms(args: Val, idx: Val, skipidx: Val, ctx: Val, mod_: Val) -> Val {
+    if args.is_none() {
+        mod_
+    } else if ((!skipidx.is_none()) && (idx == skipidx)) {
+        xa_cg_load_fast_atoms(tail(args), (idx + 1), skipidx, ctx, mod_)
+    } else {
+        xa_cg_load_fast_atoms(tail(args), (idx + 1), skipidx, ctx, xa_emit_atom_into(head(args), xa_arg_reg(idx), ctx, mod_))
+    }
+}
+
+/// Zero-spill direct call fast path for `2..6` arguments when at most one argument (at index `0..3`) is non-atomic.
+pub fn xa_cg_defun_call_fast(flbl: Val, args: Val, nonidx: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    if nonidx.is_none() {
+        xa_cg_defun_finish(flbl, intail, ctx, xa_cg_load_fast_atoms(args, 0, None, ctx, mod_))
+    } else {
+        let saved = xa_fnctx_xfcslot(ctx);
+        let rk = xa_cg_expr(nth(nonidx, args), None, ctx, mod_);
+        let ctx1 = xa_ctx_restore_car(saved, rk);
+        let __th_1 = xa_emit(tail(rk), mov_rr(xa_arg_reg(nonidx), 0));
+        let __th_2 = xa_cg_load_fast_atoms(args, 0, nonidx, ctx1, __th_1);
+        xa_cg_defun_finish(flbl, intail, ctx1, __th_2)
+    }
 }
 
 /// Evaluate arguments for an inlined callee, aliasing immutable local symbols directly and binding expressions to regs/slots.
@@ -6361,7 +6643,7 @@ pub fn xa_cg_f64abi_call_emit(flbl: Val, ptypes: Val, args: Val, savecnt: Val, d
     }
 }
 
-/// Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-3 arg paths, or general spill.
+/// Compile a direct non-inlined user call via self-TCO, `$f64` unboxed ABI, `$u` unchecked entry, fast 1-6 arg paths, or general spill.
 pub fn xa_cg_defun_call_direct(hname: Val, flbl: Val, argc: Val, args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     if (argc == 0) {
         xa_cg_defun_call0(hname, flbl, intail, ctx, mod_)
@@ -6376,10 +6658,23 @@ pub fn xa_cg_defun_call_direct(hname: Val, flbl: Val, argc: Val, args: Val, inta
             let tail_mode = xa_cg_call_tail_mode(hname, intail, ctx, mod_);
             if (argc == 1) {
                 xa_cg_defun_call1(tflbl, head(args), tail_mode, ctx, mod_)
-            } else if ((argc == 2) && al_truthy(xa_atom_in_p(nth(1, args), ctx))) {
-                xa_cg_defun_call2_atom(tflbl, head(args), nth(1, args), tail_mode, ctx, mod_)
-            } else if ((argc == 3) && al_truthy(xa_atom_in_p(nth(1, args), ctx)) && al_truthy(xa_atom_in_p(nth(2, args), ctx))) {
-                xa_cg_defun_call3_atom(tflbl, head(args), nth(1, args), nth(2, args), tail_mode, ctx, mod_)
+            } else if (argc <= 6) {
+                let nonidx = xa_cg_find_nonatom_idx(args, 0, None, ctx);
+                if ((!(nonidx == -1)) && ((argc < 6) || (xa_cg_atom_reads_reg_p(nth(5, args), 8, ctx)).is_none()) && (nonidx.is_none() || (nonidx == 0) || ((nonidx <= 3) && al_truthy(xa_cg_leading_call_safe_p(args, 0, nonidx, ctx))))) {
+                    xa_cg_defun_call_fast(tflbl, args, nonidx, tail_mode, ctx, mod_)
+                } else {
+                    let saved = xa_fnctx_xfcslot(ctx);
+                    let sp = xa_ctx_alloc_slots(argc, ctx);
+                    let base = head(sp);
+                    let ctx1 = tail(sp);
+                    let ev = xa_cg_eval_args_to_slots(args, base, ctx1, mod_);
+                    let ctx2 = xa_ctx_restore_car(saved, ev);
+                    let __th_1 = ev;
+                    let __th_2 = tail(__th_1);
+                    let __th_3 = xa_cg_setup_extra_args_from(base, argc, __th_2);
+                    let __th_4 = xa_cg_load_call_regs_from(base, argc, 0, __th_3);
+                    xa_cg_defun_finish(tflbl, tail_mode, ctx2, __th_4)
+                }
             } else {
                 let saved = xa_fnctx_xfcslot(ctx);
                 let sp = xa_ctx_alloc_slots(argc, ctx);
@@ -6995,7 +7290,7 @@ pub fn xa_cg_branch_nump_true_to(lbl: Val, ctx: Val, mod_: Val) -> Val {
     cons(ctx, xa_emit(mod_, test_ri(0, 7), jcc("e", lbl), lea_rm(1, 0, -6), test_ri(1, 7), jcc("e", lbl)))
 }
 
-/// Emit a fused `(eq a b)` conditional branch using an immediate compare when either operand is a small literal.
+/// Emit a fused `(eq a b)` conditional branch using immediate, register-direct, or single-load compares before falling back to `pair-args`.
 pub fn xa_cg_branch_eq(e1: Val, e2: Val, wanttrue: Val, lbl: Val, ctx: Val, mod_: Val) -> Val {
     let imm2 = xa_small_eq_imm(e2, ctx);
     if imm2.is_none().is_none() {
@@ -7005,11 +7300,33 @@ pub fn xa_cg_branch_eq(e1: Val, e2: Val, wanttrue: Val, lbl: Val, ctx: Val, mod_
         if imm1.is_none().is_none() {
             xa_cg_branch_eq_imm(e2, tail(imm1), wanttrue, lbl, ctx, mod_)
         } else {
-            let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-            let m1 = xa_emit(tail(pr), cmp_rr(7, 6));
+            let r1 = xa_cg_reg_atom(e1, ctx);
+            let r2 = xa_cg_reg_atom(e2, ctx);
             let cc = xa_pick_cc("e", wanttrue);
-            let m2 = xa_emit(m1, jcc(cc, lbl));
-            cons(head(pr), m2)
+            if ((!r1.is_none()) && (!r2.is_none())) {
+                cons(ctx, xa_emit(mod_, cmp_rr(r1, r2), jcc(cc, lbl)))
+            } else if (!r2.is_none()) {
+                let saved = xa_fnctx_xfcslot(ctx);
+                let res1 = xa_cg_expr(e1, None, ctx, mod_);
+                let ctx1 = xa_ctx_restore_car(saved, res1);
+                cons(ctx1, xa_emit(tail(res1), cmp_rr(0, r2), jcc(cc, lbl)))
+            } else if ((!r1.is_none()) && al_truthy(xa_cg_callee_saved_p(r1))) {
+                let saved = xa_fnctx_xfcslot(ctx);
+                let res2 = xa_cg_expr(e2, None, ctx, mod_);
+                let ctx1 = xa_ctx_restore_car(saved, res2);
+                cons(ctx1, xa_emit(tail(res2), cmp_rr(0, r1), jcc(cc, lbl)))
+            } else if al_truthy(xa_atom_in_p(e2, ctx)) {
+                let saved = xa_fnctx_xfcslot(ctx);
+                let res1 = xa_cg_expr(e1, None, ctx, mod_);
+                let ctx1 = xa_ctx_restore_car(saved, res1);
+                let m1 = xa_emit_atom_into(e2, 1, ctx1, tail(res1));
+                cons(ctx1, xa_emit(m1, cmp_rr(0, 1), jcc(cc, lbl)))
+            } else {
+                let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
+                let m1 = xa_emit(tail(pr), cmp_rr(7, 6));
+                let m2 = xa_emit(m1, jcc(cc, lbl));
+                cons(head(pr), m2)
+            }
         }
     }
 }
@@ -7698,14 +8015,14 @@ pub fn xa_cg_inline_map_get_has(rawlbl: Val, args: Val, intail: Val, ctx: Val, m
     cons(ctx1, xa_finish_tail(intail, ctx1, mc7))
 }
 
-/// Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, or check tag-5 subtag 104.
+/// Emit inline `vec-len`: constant-fold raw structs, load raw length directly on proven boxed vectors, skip tag-5 on `"vec"`, or check tag-5 subtag 104.
 pub fn xa_cg_inline_veclen_on(arg: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let vt = xa_expr_type(arg, ctx, mod_);
     let nf = (if stringp(vt) { xa_typ_struct_nf(vt, mod_) } else { None });
     if (numberp(nf) && al_truthy(xa_raw_struct_p(vt, mod_)) && al_truthy(xa_atom_in_p(arg, ctx))) {
         cons(ctx, xa_finish_tail(intail, ctx, xa_cg_int((nf + 1), mod_)))
     } else {
-        let isvec = xa_boxed_vec_type_p(vt, mod_);
+        let isvec = al_or(xa_boxed_vec_type_p(vt, mod_), || xa_bce_bvec_p(arg, ctx, mod_));
         if al_truthy(isvec) {
             let saved = xa_fnctx_xfcslot(ctx);
             let r1 = xa_cg_expr(arg, None, ctx, mod_);
@@ -8642,23 +8959,34 @@ pub fn xa_cg_carcdr_step(off: Val, slowlbl: Val, mod_: Val) -> Val {
     xa_emit(xa_emit(tail(lp2), cmp_ri(0, 7)), jcc("e", ldone), lea_rm(1, 0, -1), test_ri(1, 7), jcc("ne", lslow), mov_rm(0, 0, off), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![9, slowlbl]), xa_cmod_emit_cold(vec![7, ldone]))
 }
 
-/// Emit inline `car` or `cdr`, eliding tag checks when the operand is statically proven to be a `pair`.
+/// Emit one inline `car`/`cdr` dereference step for a value already proven non-nil (omitting the `cmp rax, 7` guard).
+pub fn xa_cg_carcdr_step_nonnil(off: Val, slowlbl: Val, mod_: Val) -> Val {
+    let lp1 = xa_cmod_label(".Ld", mod_);
+    let ldone = head(lp1);
+    let lp2 = xa_cmod_label(".Ls", tail(lp1));
+    let lslow = head(lp2);
+    xa_emit(tail(lp2), lea_rm(1, 0, -1), test_ri(1, 7), jcc("ne", lslow), mov_rm(0, 0, off), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![9, slowlbl]), xa_cmod_emit_cold(vec![7, ldone]))
+}
+
+/// Emit inline `car` or `cdr`, eliding tag checks on proven `pair` and nil checks on proven non-nil locals.
 pub fn xa_cg_inline_carcdr(off: Val, slowlbl: Val, arg: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let ispair = (xa_expr_type(arg, ctx, mod_) == "pair");
+    let isnonnil = (if al_truthy(ispair) { None } else { xa_bce_nonnil_p(arg, ctx) });
     let saved = xa_fnctx_xfcslot(ctx);
     let r1 = xa_cg_expr(arg, None, ctx, mod_);
     let ctx1 = xa_ctx_restore_car(saved, r1);
-    let m1 = (if al_truthy(ispair) { xa_emit(tail(r1), mov_rm(0, 0, off)) } else { xa_cg_carcdr_step(off, slowlbl, tail(r1)) });
+    let m1 = (if al_truthy(ispair) { xa_emit(tail(r1), mov_rm(0, 0, off)) } else { (if al_truthy(isnonnil) { xa_cg_carcdr_step_nonnil(off, slowlbl, tail(r1)) } else { xa_cg_carcdr_step(off, slowlbl, tail(r1)) }) });
     cons(ctx1, xa_finish_tail(intail, ctx1, m1))
 }
 
 /// Emit fused two-step inline `caar`/`cadr`/`cdar`/`cddr` dereferences without intermediate function calls.
 pub fn xa_cg_inline_carcdr2(off1: Val, slow1: Val, off2: Val, slow2: Val, arg: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let ispair = (xa_expr_type(arg, ctx, mod_) == "pair");
+    let isnonnil = (if al_truthy(ispair) { None } else { xa_bce_nonnil_p(arg, ctx) });
     let saved = xa_fnctx_xfcslot(ctx);
     let r1 = xa_cg_expr(arg, None, ctx, mod_);
     let ctx1 = xa_ctx_restore_car(saved, r1);
-    let __th_1 = (if al_truthy(ispair) { xa_emit(tail(r1), mov_rm(0, 0, off1)) } else { xa_cg_carcdr_step(off1, slow1, tail(r1)) });
+    let __th_1 = (if al_truthy(ispair) { xa_emit(tail(r1), mov_rm(0, 0, off1)) } else { (if al_truthy(isnonnil) { xa_cg_carcdr_step_nonnil(off1, slow1, tail(r1)) } else { xa_cg_carcdr_step(off1, slow1, tail(r1)) }) });
     let __th_2 = xa_cg_carcdr_step(off2, slow2, __th_1);
     let __th_3 = xa_finish_tail(intail, ctx1, __th_2);
     cons(ctx1, __th_3)
@@ -9479,7 +9807,7 @@ pub fn xa_cg_raw_i64_ref(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     }
 }
 
-/// Compile `(eq a b)` inline via immediate compare when possible or register compare + `cmovcc` boolean materialization.
+/// Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization.
 pub fn xa_cg_inline_eq_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
     let e1 = head(args);
     let e2 = nth(1, args);
@@ -9491,10 +9819,32 @@ pub fn xa_cg_inline_eq_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val 
         if imm1.is_none().is_none() {
             xa_cg_inline_eq_imm(e2, tail(imm1), intail, ctx, mod_)
         } else {
-            let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
-            let m3 = xa_emit(tail(pr), cmp_rr(7, 6));
-            let m4 = xa_emit_bool_cmov("e", m3);
-            cons(head(pr), xa_finish_tail(intail, head(pr), m4))
+            let r1 = xa_cg_reg_atom(e1, ctx);
+            let r2 = xa_cg_reg_atom(e2, ctx);
+            if ((!r1.is_none()) && (!r2.is_none())) {
+                cons(ctx, xa_finish_tail(intail, ctx, xa_emit_bool_cmov("e", xa_emit(mod_, cmp_rr(r1, r2)))))
+            } else if (!r2.is_none()) {
+                let saved = xa_fnctx_xfcslot(ctx);
+                let res1 = xa_cg_expr(e1, None, ctx, mod_);
+                let ctx1 = xa_ctx_restore_car(saved, res1);
+                cons(ctx1, xa_finish_tail(intail, ctx1, xa_emit_bool_cmov("e", xa_emit(tail(res1), cmp_rr(0, r2)))))
+            } else if ((!r1.is_none()) && al_truthy(xa_cg_callee_saved_p(r1))) {
+                let saved = xa_fnctx_xfcslot(ctx);
+                let res2 = xa_cg_expr(e2, None, ctx, mod_);
+                let ctx1 = xa_ctx_restore_car(saved, res2);
+                cons(ctx1, xa_finish_tail(intail, ctx1, xa_emit_bool_cmov("e", xa_emit(tail(res2), cmp_rr(0, r1)))))
+            } else if al_truthy(xa_atom_in_p(e2, ctx)) {
+                let saved = xa_fnctx_xfcslot(ctx);
+                let res1 = xa_cg_expr(e1, None, ctx, mod_);
+                let ctx1 = xa_ctx_restore_car(saved, res1);
+                let m1 = xa_emit_atom_into(e2, 1, ctx1, tail(res1));
+                cons(ctx1, xa_finish_tail(intail, ctx1, xa_emit_bool_cmov("e", xa_emit(m1, cmp_rr(0, 1)))))
+            } else {
+                let pr = xa_cg_pair_args(e1, e2, ctx, mod_);
+                let m3 = xa_emit(tail(pr), cmp_rr(7, 6));
+                let m4 = xa_emit_bool_cmov("e", m3);
+                cons(head(pr), xa_finish_tail(intail, head(pr), m4))
+            }
         }
     }
 }
@@ -10672,12 +11022,18 @@ pub fn xa_case_scan_sym(cls: Val, arm: Val, state: Val, arms: Val, defbody: Val)
 }
 
 /// Sample a discriminating byte from a symbol name at index `sel` (`>=0` fixed offset, `-1` last byte, `-2` middle byte,
-/// `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`, defined for every name length).
+/// `-3` second-to-last byte or `0` for 1-byte names, `<= -100` clamped offset `k = -100 - sel`: byte `min(k, len-1)`).
 pub fn xa_symcase_byte_at(s: Val, sel: Val) -> Val {
     if (sel >= 0) {
         al_at(s, sel)
     } else if (sel == -1) {
         al_at(s, al_wrap((s.len() - 1)))
+    } else if (sel == -3) {
+        if (s.len() < 2) {
+            0
+        } else {
+            al_at(s, al_wrap((s.len() - 2)))
+        }
     } else if (sel <= -100) {
         let k = al_wrap((-100 - sel));
         let lst = al_wrap((s.len() - 1));
@@ -10835,12 +11191,17 @@ pub fn xa_symcase_find_sels(syms: Val, minlen: Val, maxlen: Val) -> Val {
         if r12.is_none().is_none() {
             vec![head(r12), nth(1, r12), None, nth(2, r12)]
         } else {
-            let r3 = xa_symcase_pair_keys3(syms, 0, -2, -1, None, None);
-            if r3.is_none().is_none() {
-                vec![0, -2, -1, r3]
+            let r3a = (if ((minlen >= 1) && (maxlen <= 255)) { xa_symcase_pair_keys3(syms, 0, -3, -1, None, None) } else { None });
+            if r3a.is_none().is_none() {
+                vec![0, -3, -1, r3a]
             } else {
-                let tc = xa_symcase_take(cands, 12, None);
-                xa_symcase_find_sels3(syms, tc, tail(tc), (if pairp(tail(tc)) { tail(tail(tc)) } else { None }))
+                let r3 = xa_symcase_pair_keys3(syms, 0, -2, -1, None, None);
+                if r3.is_none().is_none() {
+                    vec![0, -2, -1, r3]
+                } else {
+                    let tc = xa_symcase_take(cands, 12, None);
+                    xa_symcase_find_sels3(syms, tc, tail(tc), (if pairp(tail(tc)) { tail(tail(tc)) } else { None }))
+                }
             }
         }
     }
@@ -10966,6 +11327,9 @@ pub fn xa_symcase_emit_load_byte(sel: Val, mod_: Val) -> Val {
     } else if (sel == -1) {
         let m1 = xa_emit(mod_, lea_rm(2, 1, 13));
         xa_emit(m1, movzx_rx8(2, 6, 2))
+    } else if (sel == -3) {
+        let m1 = xa_emit(mod_, lea_rm(2, 1, 12));
+        xa_emit(m1, movzx_rx8(2, 6, 2))
     } else {
         xa_emit(mod_, mov_rr(2, 1), shr_ri(2, 1), add_ri(2, 14), movzx_rx8(2, 6, 2))
     }
@@ -11027,6 +11391,7 @@ pub fn xa_cg_case_symjtbl(keye: Val, minlen: Val, maxlen: Val, syms: Val, arms: 
     let mult = nth(3, sol);
     let sh = nth(4, sol);
     let smap = nth(5, sol);
+    let issym = (xa_expr_type(keye, ctx, mod_) == "sym");
     let saved = xa_fnctx_xfcslot(ctx);
     let sip = xa_symcase_intern_all(syms, None, mod_);
     let symmap = head(sip);
@@ -11040,10 +11405,7 @@ pub fn xa_cg_case_symjtbl(keye: Val, minlen: Val, maxlen: Val, syms: Val, arms: 
     let ldone = head(ldp);
     let rk = xa_cg_expr(keye, None, ctx, tail(ldp));
     let ctx1 = xa_ctx_restore_car(saved, rk);
-    let m1 = xa_emit(tail(rk), mov_rr(10, 0));
-    let m2 = xa_emit(m1, and_ri(10, 7));
-    let m3 = xa_emit(m2, cmp_ri(10, 3));
-    let m4 = xa_emit(m3, jcc("ne", dlbl));
+    let m4 = (if al_truthy(issym) { tail(rk) } else { xa_emit(tail(rk), mov_rr(10, 0), and_ri(10, 7), cmp_ri(10, 3), jcc("ne", dlbl)) });
     let m5 = xa_emit(m4, mov_rm(6, 0, 5));
     let m6 = xa_emit(m5, mov_rm(1, 6, 6));
     let m7 = (if (minlen == maxlen) { xa_emit(m6, cmp_ri(1, minlen), jcc("ne", dlbl)) } else { xa_emit(m6, cmp_ri(1, minlen), jcc("b", dlbl), cmp_ri(1, maxlen), jcc("a", dlbl)) });
@@ -11230,7 +11592,9 @@ pub fn xa_cg_inline_tag5len(sub: Val, slowlbl: Val, arg: Val, intail: Val, ctx: 
 
 /// Emit an inline tag-5 length load from a caller-specified payload offset (e.g., `+19` for `slice-len`) with cold fallback.
 pub fn xa_cg_inline_tag5len_off(sub: Val, off: Val, slowlbl: Val, arg: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
-    let isslice = ((sub == 200) && (xa_expr_type(arg, ctx, mod_) == "slice"));
+    let at = xa_expr_type(arg, ctx, mod_);
+    let isslice = ((sub == 200) && (at == "slice"));
+    let istag5 = ((sub == 104) && (at == "vec"));
     let saved = xa_fnctx_xfcslot(ctx);
     let r1 = xa_cg_expr(arg, None, ctx, mod_);
     let ctx1 = xa_ctx_restore_car(saved, r1);
@@ -11241,7 +11605,8 @@ pub fn xa_cg_inline_tag5len_off(sub: Val, off: Val, slowlbl: Val, arg: Val, inta
         let lslow = head(lp1);
         let lp2 = xa_cmod_label(".Ld", tail(lp1));
         let ldone = head(lp2);
-        cons(ctx1, xa_emit(xa_emit(tail(lp2), lea_rm(1, 0, -5)), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow), mov_rm(0, 0, off), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![9, slowlbl]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
+        let m0 = (if al_truthy(istag5) { tail(lp2) } else { xa_emit(tail(lp2), lea_rm(1, 0, -5), test_ri(1, 7), jcc("ne", lslow)) });
+        cons(ctx1, xa_emit(m0, mov_rm(1, 0, -5), and_ri(1, 248), cmp_ri(1, sub), jcc("ne", lslow), mov_rm(0, 0, off), shl_ri(0, 3), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![9, slowlbl]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
     }
 }
 
@@ -11255,13 +11620,20 @@ pub fn xa_cg_vecref_idx_tag(isfix: Val, lslow: Val, mod_: Val) -> Val {
     }
 }
 
-/// Emit a tag-5 + boxed-vector subtag (104) check on `reg` unless statically proven a boxed vector.
-pub fn xa_cg_vecref_tag5_chk(isvec: Val, reg: Val, lslow: Val, mod_: Val) -> Val {
+/// Emit a tag-5 + boxed-vector subtag (104) check on `reg`, skipping tag-5 when `istag5` (`"vec"`) or all checks when `isvec`.
+pub fn xa_cg_vecref_tag5_chk_ex(isvec: Val, istag5: Val, reg: Val, lslow: Val, mod_: Val) -> Val {
     if al_truthy(isvec) {
         mod_
+    } else if al_truthy(istag5) {
+        xa_emit(mod_, mov_rm(1, reg, -5), and_ri(1, 248), cmp_ri(1, 104), jcc("ne", lslow))
     } else {
         xa_emit(mod_, lea_rm(1, reg, -5), test_ri(1, 7), jcc("ne", lslow), mov_rm(1, reg, -5), and_ri(1, 248), cmp_ri(1, 104), jcc("ne", lslow))
     }
+}
+
+/// Emit a tag-5 + boxed-vector subtag (104) check on `reg` unless statically proven a boxed vector.
+pub fn xa_cg_vecref_tag5_chk(isvec: Val, reg: Val, lslow: Val, mod_: Val) -> Val {
+    xa_cg_vecref_tag5_chk_ex(isvec, None, reg, lslow, mod_)
 }
 
 /// Compile `vec-ref` inline, specializing constant indices and eliding tag/bounds checks when proven by static types and BCE.
@@ -11272,7 +11644,8 @@ pub fn xa_cg_inline_vecref_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> 
         xa_cg_inline_vecref_const(vexpr, iexpr, intail, ctx, mod_)
     } else {
         let vt = xa_expr_type(vexpr, ctx, mod_);
-        let isvec = xa_boxed_vec_type_p(vt, mod_);
+        let isvec = al_or(xa_boxed_vec_type_p(vt, mod_), || xa_bce_bvec_p(vexpr, ctx, mod_));
+        let istag5 = (vt == "vec");
         let ifix = xa_expr_fixnum_p(iexpr, ctx, mod_);
         let inb = xa_bce_inbounds_p(vexpr, iexpr, ctx, mod_);
         let pr = xa_cg_pair_args(vexpr, iexpr, ctx, mod_);
@@ -11284,7 +11657,7 @@ pub fn xa_cg_inline_vecref_over(args: Val, intail: Val, ctx: Val, mod_: Val) -> 
             let lslow = head(lp1);
             let lp2 = xa_cmod_label(".Ld", tail(lp1));
             let ldone = head(lp2);
-            let m7 = xa_cg_vecref_tag5_chk(isvec, 7, lslow, tail(lp2));
+            let m7 = xa_cg_vecref_tag5_chk_ex(isvec, istag5, 7, lslow, tail(lp2));
             let m8 = xa_cg_vecref_idx_tag(ifix, lslow, m7);
             cons(ctx1, xa_emit((if al_truthy(inb) { m8 } else { xa_emit(m8, mov_rm(1, 7, 3), shl_ri(1, 3), cmp_rr(6, 1), jcc("ae", lslow)) }), lea_rm(2, 7, 11), add_rr(2, 6), mov_rm(0, 2, 0), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![9, "rt_b_vec_ref"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
         }
@@ -11332,7 +11705,8 @@ pub fn xa_cg_inline_vecref_const(vexpr: Val, idx: Val, intail: Val, ctx: Val, mo
             cons(ctx1, xa_finish_tail(intail, ctx1, m1))
         }
     } else {
-        let isvec = (if israw.is_none() { (if isi64raw.is_none() { al_or(xa_adt_type_p(vt, mod_), || numberp(nf)) } else { None }) } else { None });
+        let isvec = al_or(xa_bce_bvec_p(vexpr, ctx, mod_), || (if israw.is_none() { (if isi64raw.is_none() { al_or(xa_adt_type_p(vt, mod_), || numberp(nf)) } else { None }) } else { None }));
+        let istag5 = (vt == "vec");
         let inb = xa_bce_inbounds_p(vexpr, idx, ctx, mod_);
         let saved = xa_fnctx_xfcslot(ctx);
         let r1 = xa_cg_expr(vexpr, None, ctx, mod_);
@@ -11346,7 +11720,7 @@ pub fn xa_cg_inline_vecref_const(vexpr: Val, idx: Val, intail: Val, ctx: Val, mo
             let lslow = head(lp1);
             let lp2 = xa_cmod_label(".Ld", tail(lp1));
             let ldone = head(lp2);
-            let m7 = xa_cg_vecref_tag5_chk(isvec, 0, lslow, tail(lp2));
+            let m7 = xa_cg_vecref_tag5_chk_ex(isvec, istag5, 0, lslow, tail(lp2));
             cons(ctx1, xa_emit((if al_truthy(inb) { m7 } else { xa_emit(m7, mov_rm(1, 0, 3), cmp_ri(1, idx), jcc("be", lslow)) }), mov_rm(0, 0, (11 + i8)), label(ldone), xa_cmod_emit_cold(vec![0, lslow]), xa_cmod_emit_cold(vec![1, 7, 0]), xa_cmod_emit_cold(vec![4, 6, i8]), xa_cmod_emit_cold(vec![9, "rt_b_vec_ref"]), xa_cmod_emit_cold(vec![7, ldone]), xa_finish_tail(intail, ctx1)))
         }
     }
