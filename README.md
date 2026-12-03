@@ -12,7 +12,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 - **Strictly Immutable & Pure by Default**: No mutable globals, no `setq`, no `while`, no heap write barriers. Every function with zero tags is pure by default; side effects require explicit transitive capability tags (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`), enforced statically across modules and at runtime.
 - **Gradual Types, Generic ADTs & In-Place Speed**: Optional type hints, generic `(data ...)` / `(struct ...)` with exhaustive O(1) `match`, scoped `(with-arena ...)` bump arenas, and explicit affine uniqueness (`!vec`, `!map`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`) that unlocks safe zero-allocation functional-but-in-place (FBIP) mutation and AVX2+FMA3 SIMD kernels.
 - **Built-In Formal Verification & Proof-Carrying Optimization**: Write inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` or `requires`/`ensures`/`decreases` clauses and verify them with one command — either zero-dependency native (`--verify-native`) or mechanized **Lean 4** (`--verify`, `0 sorry`), paired with a proof-carrying parallel E-graph optimizer (`--opt`).
-- **Fast Agent Loop, Native Speed & Concurrency**: Compiles **9.6x–25.4x faster** than C `-O2` / Rust `-O` (`~153 ms` cold `-O1`, `~29 ms` warm daemon `--fast`, `0.7 ms` `--eval-fast`), beating C `-O2` by **6.3x–7.5x** end-to-end (edit → compile → run). Steady-state `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110 ms` vs `201 ms`) and **2.30x** on `parallel-batch` (`148 ms` vs `340 ms`), stays within ~9–15% of `gcc -O2` on those workloads, and hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance)). Pure-by-default semantics also unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport.
+- **Fast Agent Loop, Native Speed & Concurrency**: Compiles **9.6x–25.4x faster** than C `-O2` / Rust `-O` (`~153 ms` cold `-O1`, `~29 ms` warm daemon `--fast`, `0.7 ms` `--eval-fast`), giving **6.3x–7.5x** faster end-to-end edit → compile → run iteration than C `-O2` on small programs (driven primarily by compile speed). In **pure steady-state runtime (compile time excluded)**, `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110 ms` vs `201 ms`) and **2.30x** on `parallel-batch` (`148 ms` vs `340 ms`), trails `gcc -O2` by ~9–16% on those workloads, and hits **5.1x** faster than `gcc -O2` on 256-bit AVX2+FMA3 `f64-vec-dot` ([full benchmarks](#benchmarks-at-a-glance)). Pure-by-default semantics also unlock zero-copy `par-let`, `pmap`, `pmap-vec`, deterministic `pfold`, and Erlang-style multicore actors (`spawn`, `send`, `recv-match`) with authenticated TCP transport.
 - **Human Code Review Views**: Keep the repo 100% pure S-expressions while rendering readable, semantics-preserving **Python**, **TypeScript**, **JavaScript**, **Rust**, **Go**, or **Erlang** views (preserving Alien `;;` docblocks) on demand (`--render`), automatically in `git diff` (`--setup-git-diff`), or incrementally across the codebase in [`src_rendered/`](src_rendered/).
 - **Hardened W^X Sandboxing**: Run untrusted code in-process with W^X, fuel, and memory caps (`--sandbox` / `xa-jit-sandbox`), or in a Tier-2 OS-isolated `fork` + `RLIMIT_*` + `seccomp-bpf` subprocess (`--safe-jit` / `xa-jit-sandbox-isolated`).
 - **Self-Hosted Fixed Point**: All 22 compiler modules and 12 native CLI tools are written in pure Alien and verified to a byte-identical **Stage-2 == Stage-3** fixed point, backed by 504 kernel-checked Lean 4 theorems.
@@ -306,9 +306,13 @@ build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
 
 ## Benchmarks at a Glance
 
-Head-to-head on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical output across all 7 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`):
+Head-to-head on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal Verifiability** (100% bit-for-bit identical output across all 7 execution arms and `0 sorry` Lean `4.36.0` proofs; raw data in [`bench/results.json`](bench/results.json) and [`bench/verify/verif_results.json`](bench/verify/verif_results.json); reproduce with `make bench` and `make verify`). Below we separate **pure compile time**, **pure steady-state runtime** (compile time excluded), and **combined end-to-end latency on small programs** (where compile time is a large share of total time):
 
-![Alien vs C, Rust, and Python Edit-Compile-Run Latency](docs/assets/bench-edit-compile-run.svg)
+![Pure Compile Time — Cold Build Only](docs/assets/bench-compile-time.svg)
+
+![Pure Runtime — Steady-State Execution Only (Compile Time Excluded)](docs/assets/bench-steady-state.svg)
+
+![End-to-End Agent Loop: Cold Compile + Single Run (Small Programs)](docs/assets/bench-edit-compile-run.svg)
 
 <!-- BENCH:HEADLINE_TABLE:START -->
 | Metric (`Edit -> Compile -> Run`) | **Alien `-O1` / `-O2`** | C `-O0` / `-O2` | Rust `-O0` / `-O` | Python (CPython 3.12) |
@@ -323,12 +327,12 @@ Head-to-head on the 4-workload **Mini-Alien** core + **Workload 5: Lean 4 Formal
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-In steady-state execution on the `5.40 MB` corpus, Alien `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110.0` vs `201.0 ms`) and **2.30x** on `parallel-batch` (`147.7` vs `340.0 ms`, zero-copy `pmap` + `with-arena`), while compiling **9.6x–25.4x faster** than C `-O2` / Rust `-O`.
+In pure steady-state runtime (compile time excluded) on the `5.40 MB` corpus, Alien `-O2` beats `rustc -O` by **1.83x** on `parse-audit` (`110.0` vs `201.0 ms`) and **2.30x** on `parallel-batch` (`147.7` vs `340.0 ms`, zero-copy `pmap` + `with-arena`), and trails `gcc -O2` by 9–16% (`100.9` / `127.8 ms`), while compiling **9.6x–25.4x faster** than C `-O2` / Rust `-O`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <sup>1</sup> *`live-codegen` is not a like-for-like compiler comparison: Alien uses its in-process W^X JIT (compile time of the host binary excluded from steady-state `30.7 ms`), whereas the C and Rust arms fork `cc`/`rustc` to compile generated code; it measures dynamic-codegen latency rather than compiler throughput.*
 
-For steady-state, formal-verification, and footprint charts plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance)).
+For formal-verification and binary-footprint charts plus SIMD/FBIP/daemon microbenchmarks, see **[Full Benchmarks & Charts](docs/benchmarks.md)** (methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md) and [Internals — Additional Measured Performance](docs/internals.md#additional-measured-performance)).
 
 ---
 
