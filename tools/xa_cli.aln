@@ -765,6 +765,8 @@
     (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
     (print "  --out-s <path>            Keep GAS .s assembly at <path> (with --backend gas)")
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
+    (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
+    (print "                            (preserves runtime type/memory safety guards and capability checks)")
     (print "  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try")
     (print "                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)")
     (print "  --                        End of options; arguments after -- are rejected (use --args for function arguments)")
@@ -1018,6 +1020,8 @@
          (xac-parse-args-loop rest (put opts "dry-run" t)))
         ((equal a "--check-contracts")
          (xac-parse-args-loop rest (put opts "check-contracts" t)))
+        ((equal a "--no-typecheck")
+         (xac-parse-args-loop rest (put opts "no-typecheck" t)))
         ((equal a "--caps")
          (xac-take-caps rest opts))
         ((equal a "--backend")
@@ -1309,7 +1313,8 @@
                (r1 (xac-push-opt-flag r0 "--gc-stats" (get opts "gc-stats")))
                (gcsz-s (get opts "gc-size"))
                (r2 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r1 "--gc-size" gcsz-s) r1))
-               (cmd (reverse r2))
+               (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
+               (cmd (reverse r3))
                (ex (sys-exec cmd in-str))
                (rc (nth 0 ex))
                (out (nth 1 ex))
@@ -1693,11 +1698,12 @@
 (def xac-air-backend-p (b)
   (or (equal b "air") (equal b "air-m4a") (equal b "air-m4b")))
 
-;; Reject compiler flags (--caps, --check-contracts, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode.
+;; Reject compiler flags (--caps, --check-contracts, --no-typecheck, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode.
 (def xac-unsupported-xao-flags-err (opts mode)
   (let ((sec-err (xac-unsupported-sec-flags-err opts mode)))
     (cond
       ((not (null sec-err)) sec-err)
+      ((get opts "no-typecheck") (cat mode " does not support --no-typecheck"))
       ((xac-air-backend-p (get opts "backend")) (cat mode " does not support --backend " (get opts "backend")))
       ((get opts "o2") (cat mode " does not support -O2"))
       ((get opts "shake") (cat mode " does not support --shake"))
@@ -1818,7 +1824,8 @@
            (r3 (xac-push-opt-flag r2 "--gc-stats" (get opts "gc-stats")))
            (gcsz-s (get opts "gc-size"))
            (r4 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r3 "--gc-size" gcsz-s) r3))
-           (cmd (reverse r4))
+           (r5 (xac-push-opt-flag r4 "--no-typecheck" (get opts "no-typecheck")))
+           (cmd (reverse r5))
            (ex (sys-exec cmd ""))
            (_rm (xac-rm-temp-dir tmp-dir))
            (rc (nth 0 ex))
@@ -1937,7 +1944,9 @@
                                            (xac-err-opts opts "jit" e 1 t0)))
                   ((compiler (xac-resolve-compiler opts self-dir)))
                   (let* ((run-fn (get opts "run"))
-                         (base0 (list compiler "--jit-aln" work-path))
+                         (base0 (if (get opts "no-typecheck")
+                                  (list compiler "--no-typecheck" "--jit-aln" work-path)
+                                  (list compiler "--jit-aln" work-path)))
                          (base1 (if (null run-fn) base0 (append base0 (list "--call" run-fn))))
                          (cmd (xac-append-run-flags base1 opts))
                          (ex (sys-exec cmd ""))
@@ -2178,9 +2187,12 @@
                          (not (null (get opts "trace")))))
            (in-flags (xac-input-flags opts))
            (gcsz-s (get opts "gc-size"))
-           (tail (if (xac-pos-uint-str gcsz-s)
-                   (list "--out-elf" bin-path "--gc-size" gcsz-s)
-                   (list "--out-elf" bin-path)))
+           (tail0 (if (xac-pos-uint-str gcsz-s)
+                    (list "--out-elf" bin-path "--gc-size" gcsz-s)
+                    (list "--out-elf" bin-path)))
+           (tail (if (get opts "no-typecheck")
+                   (append tail0 (list "--no-typecheck"))
+                   tail0))
            (cmd (cond
                   (is-a64
                    (if (or (not (null (get opts "caps"))) (get opts "no-shake") (get opts "o2"))
@@ -2314,7 +2326,8 @@
                     (not (equal (xac-check-daemon-sock ddir sock) "ok"))
                     (not (xac-daemon-matches-p sock fingerprint)))
               nil
-              (let* ((req (bytes-concat
+              (let* ((no-tc-part (if (get opts "no-typecheck") " t" ""))
+                     (req (bytes-concat
                             (list "(compile-v2 "
                                   (xac-lisp-str (xac-caller-path cwd src)) " "
                                   (xac-lisp-str (xac-caller-path cwd bin-path)) " "
@@ -2325,7 +2338,8 @@
                                   (if trace (xac-lisp-str trace) "nil") " "
                                   (if man "t" "nil") " nil "
                                   (xac-lisp-str fingerprint) " "
-                                  (xac-lisp-str cwd) ")")))
+                                  (xac-lisp-str cwd)
+                                  no-tc-part ")")))
                      (res (xac-ux-rpc sock req "30s" "30000")))
                 (and (car res)
                      (xac-starts-with-p (cdr res) "OK ")
@@ -2382,9 +2396,12 @@
 (def xac-compile-gas (opts compiler s-path bin-path t0 emit-ok) (!io !fs !exec)
   (let* ((in-flags (xac-input-flags opts))
          (gcsz-s (get opts "gc-size"))
-         (tail (if (xac-pos-uint-str gcsz-s)
-                 (list "--raw" "--out" s-path "--gc-size" gcsz-s)
-                 (list "--raw" "--out" s-path)))
+         (tail0 (if (xac-pos-uint-str gcsz-s)
+                  (list "--raw" "--out" s-path "--gc-size" gcsz-s)
+                  (list "--raw" "--out" s-path)))
+         (tail (if (get opts "no-typecheck")
+                 (append tail0 (list "--no-typecheck"))
+                 tail0))
          (cmd (append (list compiler "--call" "xa-compile-to-gas") in-flags tail))
          (ex (sys-exec cmd ""))
          (rc (car ex))
@@ -2577,6 +2594,8 @@
 (def xac-do-lean (opts self-dir t0) (!io !fs !exec !try)
   (let ((file-p (get opts "file")))
     (cond
+      ((get opts "no-typecheck")
+       (xac-err-opts opts "lean" "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)" 1 t0))
       ((xac-a64-target-p opts)
        (xac-err-opts opts "lean" "--lean does not support --target aarch64-linux" 1 t0))
       ((or (equal (get opts "backend") "gas") (xac-air-backend-p (get opts "backend")))
@@ -3019,14 +3038,16 @@
                    ((equal sock-st "missing")
                     (xac-err-opts opts "eval-fast" "eval-fast requires a running daemon (run --daemon-start first)" 1 t0))
                    (t
-                    (let ((req (bytes-concat
-                                 (list "(eval "
-                                       (xac-lisp-str code-str) " "
-                                       (xac-lisp-str fn-name) " "
-                                       (xac-lisp-str args-str) " "
-                                       (xac-lisp-str caps-str) " "
-                                       max-bytes " "
-                                       max-steps ")"))))
+                    (let* ((no-tc-part (if (get opts "no-typecheck") " t" ""))
+                           (req (bytes-concat
+                                  (list "(eval "
+                                        (xac-lisp-str code-str) " "
+                                        (xac-lisp-str fn-name) " "
+                                        (xac-lisp-str args-str) " "
+                                        (xac-lisp-str caps-str) " "
+                                        max-bytes " "
+                                        max-steps
+                                        no-tc-part ")"))))
                       (xac-let-ok-with (e (xac-err-opts opts "eval-fast"
                                             (if (equal e "daemon not running")
                                               "eval-fast requires a running daemon (run --daemon-start first)"
@@ -5213,6 +5234,8 @@
 ;; Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, backends, or flags.
 (def xac-verify-native-conflict-err (opts)
   (cond
+    ((get opts "no-typecheck")
+     "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)")
     ((get opts "opt-laws")
      "--verify-native requires built-in optimizer laws")
     ((not (null (get opts "manifest")))
@@ -5266,6 +5289,8 @@
     (xac-do-verify-native opts self-dir t0)
     (let ((file-p (get opts "file")))
     (cond
+      ((get opts "no-typecheck")
+       (xac-err-opts opts "verify" "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)" 1 t0))
       ((not (null (get opts "manifest")))
        (xac-err-opts opts "verify" "--verify does not support --aln-manifest (use --file <path>)" 1 t0))
       ((null file-p)
@@ -5644,6 +5669,31 @@
       (print (cat (if imp-ok "[PASS] " "[FAIL] ") "import-prescan sees import after |...| tokens"))
       (if (and (null e1) (null e2) (null e3) imp-ok) 0 1))))
 
+;; Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
+(def xac-no-typecheck-conflict-err (opts)
+  (if (null (get opts "no-typecheck"))
+    nil
+    (cond
+      ((get opts "verify")
+       (cons "verify" "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"))
+      ((get opts "lean")
+       (cons "lean" "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)"))
+      ((not (null (get opts "render")))
+       (cons "render" "--render cannot be combined with --no-typecheck"))
+      ((get opts "daemon-start")
+       (cons "daemon-start" "--daemon-start cannot be combined with --no-typecheck (pass --no-typecheck per request on --fast or --eval-fast)"))
+      ((get opts "daemon-stop")
+       (cons "daemon-stop" "--daemon-stop cannot be combined with --no-typecheck"))
+      ((get opts "daemon-status")
+       (cons "daemon-status" "--daemon-status cannot be combined with --no-typecheck"))
+      ((not (null (get opts "setup-git-diff")))
+       (cons "setup-git-diff" "--setup-git-diff cannot be combined with --no-typecheck"))
+      ((get opts "reader-self-test")
+       (cons "cli" "--reader-self-test cannot be combined with --no-typecheck"))
+      ((and (not (null (get opts "assemble"))) (not (xac-has-action-after-assemble opts)))
+       (cons "assemble" "--assemble cannot be combined with --no-typecheck"))
+      (t nil))))
+
 ;; Exported standalone xa_cli entrypoint: handle internal daemon RPC worker, parse/validate args, snapshot streams, and dispatch.
 (def xa-cli-main () (!io !fs !net !exec !try)
   (let* ((t0 (sys-time-ns))
@@ -5671,6 +5721,8 @@
                    ((or (get opts0 "verify-native") (and (get opts0 "verify") (get opts0 "native")))
                     (let ((ce (xac-verify-native-conflict-err opts0)))
                       (if (null ce) nil (cons "verify-native" ce))))
+                   ((not (null (xac-no-typecheck-conflict-err opts0)))
+                    (xac-no-typecheck-conflict-err opts0))
                    ((not (null (xac-fmt-only-opt-err opts0)))
                     (cons "cli" (xac-fmt-only-opt-err opts0)))
                    ((get opts0 "fmt")
