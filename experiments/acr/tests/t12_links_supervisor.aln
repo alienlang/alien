@@ -1,0 +1,148 @@
+;;; experiments/acr/tests/t12_links_supervisor.aln -- actor links, trap-exit, cascading kill, and one-for-one supervisor
+;;; Exercises supervisor/link, supervisor/unlink, supervisor/trap-exit, and supervisor/start-supervisor.
+
+(import supervisor)
+
+;; Assert that cond-ok is truthy, aborting with a descriptive failure message otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t12 FAIL: " label))))
+
+;; Actor that waits for 'boom and crashes with an uncaught error.
+(def- crash-on-cmd () !actors
+  (let ((cmd (recv)))
+    (if (eq cmd 'boom)
+      (error "t12-intentional-crash")
+      'normal-exit)))
+
+;; Actor that enables trap-exit, links a crashing child, and reports the received exit signal to parent.
+(def- trapper-actor ((parent pid)) !actors
+  (supervisor/trap-exit t)
+  (let ((child (spawn crash-on-cmd nil)))
+    (supervisor/link child)
+    (send child 'boom)
+    (let ((sig (recv-timeout 5000)))
+      (assert-ok "trapper-got-signal" (and (pairp sig) (pairp (cdr sig)) (eq (nth 0 (cdr sig)) 'exit)))
+      (let* ((m (cdr sig))
+             (from-pid (nth 1 m))
+             (reason (nth 2 m)))
+        (assert-ok "trapper-pid-match" (equal from-pid child))
+        (assert-ok "trapper-non-normal" (not (eq reason 'normal)))
+        (send parent (list 'trap-ok reason))))))
+
+;; Actor that links then unlinks a crashing child, proving unlink prevents cascading death.
+(def- unlinker-actor ((parent pid)) !actors
+  (let ((child (spawn crash-on-cmd nil)))
+    (supervisor/link child)
+    (supervisor/unlink child)
+    (monitor child)
+    (send child 'boom)
+    (let ((dn (recv-timeout 5000)))
+      (assert-ok "unlinker-child-down"
+        (and (pairp dn) (pairp (cdr dn)) (eq (nth 0 (cdr dn)) 'down) (equal (nth 1 (cdr dn)) child)))
+      (send parent 'unlink-ready)
+      (let ((req (recv-timeout 5000)))
+        (assert-ok "unlinker-got-ping" (and (pairp req) (eq (cdr req) 'ping)))
+        (send parent 'unlink-pong)))))
+
+;; Non-trapping actor linked to peer; must die via cascading kill when peer crashes.
+(def- cascade-victim ((parent pid) (peer pid)) !actors
+  (supervisor/link peer)
+  (send parent 'cascade-linked)
+  (recv))
+
+;; Supervised healthy sibling that announces its PID and replies to ping messages.
+(def- sup-sibling-loop ((parent pid)) !actors
+  (let ((msg (recv)))
+    (cond
+      ((eq msg 'stop) 'bye)
+      ((and (pairp msg) (eq (nth 0 msg) 'ping))
+       (send parent (list 'sib-pong (fx+ (nth 1 msg) 1)))
+       (sup-sibling-loop parent))
+      (t (sup-sibling-loop parent)))))
+
+;; Entry point for supervised healthy sibling child.
+(def- sup-sibling ((parent pid)) !actors
+  (send parent (list 'sib-started (self)))
+  (sup-sibling-loop parent))
+
+;; Entry point for supervised crashing child that announces its PID and crashes on 'crash.
+(def- sup-flaky ((parent pid)) !actors
+  (send parent (list 'flaky-started (self)))
+  (let ((cmd (recv)))
+    (if (eq cmd 'crash)
+      (error "t12-flaky-crash")
+      'flaky-exit)))
+
+;; Wait for a (flaky-started pid) message with a 5-second timeout and return the child PID.
+(def- await-flaky-start ((label str)) -> pid !actors
+  (let ((r (recv-match
+             ((list 'flaky-started p) (cons t p))
+             ((:after 5000) nil))))
+    (assert-ok label (pairp r))
+    (cdr r)))
+
+;; Wait for a (sib-started pid) message with a 5-second timeout and return the sibling PID.
+(def- await-sib-start () -> pid !actors
+  (let ((r (recv-match
+             ((list 'sib-started p) (cons t p))
+             ((:after 5000) nil))))
+    (assert-ok "sup-sib-started" (pairp r))
+    (cdr r)))
+
+;; Verify healthy sibling responds to (ping n) with (sib-pong n+1).
+(def- check-sibling-alive ((sib pid) (n i64) (label str)) !actors
+  (send sib (list 'ping n))
+  (let ((r (recv-match
+             ((list 'sib-pong v) :when (fx= v (fx+ n 1)) 'ok)
+             ((:after 5000) 'timeout))))
+    (assert-ok label (eq r 'ok))))
+
+;; Entry point testing actor links, trap-exit, unlink, cascading kill, and one-for-one supervision.
+(def xa-cli-main () (!io !actors !dyn)
+  (let* ((me (self))
+         ;; 1. supervisor/link + supervisor/trap-exit: trapping parent receives (exit pid reason) and survives.
+         (trapper (spawn trapper-actor (list me)))
+         (r-trap (recv-timeout 5000))
+         (_chk-trap (assert-ok "phase1-trap-exit"
+                      (and (pairp r-trap) (pairp (cdr r-trap)) (eq (nth 0 (cdr r-trap)) 'trap-ok))))
+         ;; 2. supervisor/unlink: unlinked actor survives peer crash and still responds to ping.
+         (unlinker (spawn unlinker-actor (list me)))
+         (r-unl (recv-timeout 5000))
+         (_chk-unl1 (assert-ok "phase2-unlink-ready" (and (pairp r-unl) (eq (cdr r-unl) 'unlink-ready))))
+         (_p-unl (send unlinker 'ping))
+         (r-unl2 (recv-timeout 5000))
+         (_chk-unl2 (assert-ok "phase2-unlink-pong" (and (pairp r-unl2) (eq (cdr r-unl2) 'unlink-pong))))
+         ;; 3. Cascading kill: linked non-trapping victim dies when peer crashes.
+         (doom (spawn crash-on-cmd nil))
+         (victim (spawn cascade-victim (list me doom)))
+         (_mv (monitor victim))
+         (r-lnk (recv-timeout 5000))
+         (_chk-lnk (assert-ok "phase3-cascade-linked" (and (pairp r-lnk) (eq (cdr r-lnk) 'cascade-linked))))
+         (_boom (send doom 'boom))
+         (r-casc (recv-match
+                   ((list 'down p reason) :when (equal p victim) (list 'got reason))
+                   ((:after 5000) 'timeout)))
+         (_chk-casc (assert-ok "phase3-cascade-killed"
+                      (and (pairp r-casc) (eq (nth 0 r-casc) 'got) (not (eq (nth 1 r-casc) 'normal)))))
+         ;; 4. supervisor/start-supervisor (one-for-one): crashing child restarted twice while sibling stays alive.
+         (specs (list (list 'sibling sup-sibling (list me))
+                      (list 'flaky sup-flaky (list me))))
+         (sup (supervisor/start-supervisor me specs 5))
+         (sib (await-sib-start))
+         (f1 (await-flaky-start "phase4-flaky-initial"))
+         (_s0 (check-sibling-alive sib 10 "phase4-sib-initial"))
+         ;; First crash -> restart #1
+         (_c1 (send f1 'crash))
+         (f2 (await-flaky-start "phase4-flaky-restart-1"))
+         (_d1 (assert-ok "phase4-new-pid-1" (not (equal f1 f2))))
+         (_s1 (check-sibling-alive sib 20 "phase4-sib-after-restart-1"))
+         ;; Second crash -> restart #2
+         (_c2 (send f2 'crash))
+         (f3 (await-flaky-start "phase4-flaky-restart-2"))
+         (_d2 (assert-ok "phase4-new-pid-2" (not (equal f2 f3))))
+         (_s2 (check-sibling-alive sib 30 "phase4-sib-after-restart-2")))
+    (assert-ok "phase4-sup-pid" (not (null sup)))
+    (print "PASS t12_links_supervisor: trap_exit=ok unlink=ok cascade_kill=ok one_for_one_restarts=2 sibling=alive")
+    0))

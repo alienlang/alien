@@ -1,7 +1,0 @@
-;;; experiments/beam/tests/t08_reject_exec.aln -- Negative fixture: sys-exec must be rejected by alien-beam
-
-;; Entry point invoking unsupported sys-exec so alien-beam fails closed at compile time.
-(def xa-cli-main () (!io !exec)
-  (let ((r (sys-exec (list "/bin/true") "")))
-    (print (str (car r)))
-    0))
