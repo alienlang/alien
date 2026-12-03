@@ -10256,6 +10256,72 @@
         (list comp "--call" "xa-peep-op-modifies-reg-p" "--args" "((3 5 -8 0) 0)")
         "nil" "Phase15-F3 store no-gpr-write"))))
 
+;; Return the Phase 15F fixture: hostile Tier-1 sandbox type code (unused alias diamonds, `(cons v v)` chains, nested
+;; generic calls, near-limit type reuse) must fail fast with a clean budget error while the host survives (F1).
+(def xat-p15-f1-src ()
+  (string-join
+    (list
+      "(def p15f-err-has (r want)"
+      "  (and (vecp r) (and (fx>= (len r) 2) (and (eq (at r 0) 'err) (and (stringp (at r 1)) (fx>= (string-find (at r 1) want 0) 0))))))"
+      "(def p15f-sbx (code) !jit"
+      "  (xa-jit-sandbox code \"agent-task\" (list 1) \"none\" 1048576 100000))"
+      "(def p15f-bnds (i n acc)"
+      "  (if (fx> i n)"
+      "    (reverse acc)"
+      "    (let ((p (sym (cat \"v\" (str (fx- i 1))))))"
+      "      (p15f-bnds (fx+ i 1) n (cons (list (sym (cat \"v\" (str i))) (list 'cons p p)) acc)))))"
+      "(def p15f-chain (n)"
+      "  (list 'let* (p15f-bnds 1 n (list (list 'v0 'm))) (list 'len (list 'list (sym (cat \"v\" (str n)))))))"
+      "(def p15f-dup (n acc) (if (fx<= n 0) acc (p15f-dup (fx- n 1) (list 'dup acc))))"
+      "(def p15f-ids (n acc) (if (fx<= n 0) acc (p15f-ids (fx- n 1) (cons (list 'id 'v10) acc))))"
+      "(def p15f-case (name code want) (!io !jit)"
+      "  (let* ((t0 (sys-time-ns))"
+      "         (r (p15f-sbx code))"
+      "         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))"
+      "    (cond"
+      "      ((not (p15f-err-has r want)) (cat name \" FAILED: \" (format-sexp r)))"
+      "      ((fx> ms 5000) (cat name \" too slow: \" (str ms) \" ms\"))"
+      "      (t nil))))"
+      "(def p15f-first (xs)"
+      "  (if (null xs) \"OK\" (if (not (null (car xs))) (car xs) (p15f-first (cdr xs)))))"
+      "(def p15f-run () (!io !jit)"
+      "  (let* ((typed '(def f ((x (list i64))) -> i64 1))"
+      "         (dupdef '(def (dup a) ((x a)) -> (pair a a) (cons x x)))"
+      "         (iddef '(def (id a) ((x a)) -> a x))"
+      "         (errs"
+      "           (list"
+      "             (p15f-case \"F1-alias-diamond\""
+      "               '((type (D0 a) (pair a a)) (type (D1 a) (D0 (D0 a))) (type (D2 a) (D1 (D1 a)))"
+      "                 (type (D3 a) (D2 (D2 a))) (type (D4 a) (D3 (D3 a))) (type (D5 a) (D4 (D4 a)))"
+      "                 (def agent-task (m) m))"
+      "               \"type alias expansion exceeds the type size budget\")"
+      "             (p15f-case \"F1-cons-chain\" (list typed (list 'def 'agent-task '(m) (p15f-chain 22)))"
+      "               \"inferred type exceeds the type size budget\")"
+      "             (p15f-case \"F1-generic-nest\""
+      "               (list dupdef (list 'def 'agent-task '(m) (list 'len (list 'list (p15f-dup 22 'm)))))"
+      "               \"inferred type exceeds the type size budget\")"
+      "             (p15f-case \"F1-type-reuse\""
+      "               (list typed iddef"
+      "                 (list 'def 'agent-task '(m)"
+      "                   (list 'let* (p15f-bnds 1 10 (list (list 'v0 'm))) (list 'len (cons 'list (p15f-ids 1500 nil))))))"
+      "               \"type inference exceeds the sandbox work budget\")))"
+      "         (ok (p15f-sbx (list typed dupdef (list 'def 'agent-task '(m) (list 'len (list 'list (p15f-dup 3 (p15f-chain 5)))))))))"
+      "    (if (and (vecp ok) (and (eq (at ok 0) 'ok) (equal (at ok 1) 1)))"
+      "      (p15f-first errs)"
+      "      (cat \"F1-control FAILED: \" (format-sexp ok)))))")
+    "\n"))
+
+;; Phase 15F: run the F1 sandbox type-budget fixture under the default heap and the 64 KiB GC nursery.
+(def xat-check-p15-f1 (comp td) (!fs !exec)
+  (let ((lp (xat-path-join td "p15_f1_budget.aln")))
+    (write-file lp (xat-p15-f1-src))
+    (xat-first-err
+      (list
+        (xat-cmd-call-ok comp "--jit-aln" lp "p15f-run" "\"OK\"" "Phase15F F1 sandbox type budgets")
+        (xat-expect-ok-exact
+          (list comp "--gc-size" "65536" "--jit-aln" lp "--call" "p15f-run")
+          "\"OK\"" "Phase15F F1 sandbox type budgets GC64K")))))
+
 ;; Phase 15: run untrusted JIT Tier-1, AOT E3/D1/A-H2, Phase 15E unique-entry checks, Tier-2 seccomp-bpf isolation, F2/F3 regressions, and CLI `--safe-jit`.
 (def xat-run-phase15 (cfg td) (!io !fs !exec)
   (let* ((t0 (sys-time-ns))
@@ -10297,6 +10363,7 @@
                   "(#(ok 12) #(ok 12))"
                   "Phase15C Tier2 isolated 64MiB guest budget (F2)")
                 (xat-check-p15-peep-f3 comp)
+                (xat-check-p15-f1 comp td)
                 (xat-run-p15d-cli cli-bin comp td)))))
       (if (not (null err))
         err
@@ -10304,7 +10371,7 @@
           (print (cat "  [PASS] Phase 15 (" (str ms) " ms): "
                       "Untrusted JIT Tier1(E1-E4/D1-D4/H1-H3/M1/A-C1/A-H1/A-M1/A-M3/A-M4 + AOT-E3/A-H2 + 2MiB-actor-D1 + GC64K + E-unique-entry-args) + "
                       "Tier2(seccomp-bpf Seccomp:2+NoNewPrivs:1/BigInt/map/timeout/OOM/caps/6arg/raw/big-reply/E1-H1) + "
-                      "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) OK"))
+                      "CLI(--safe-jit/--sandbox/--json/--file-arg/B-H1/B-L1) + F1(sandbox type budgets) OK"))
           nil)))))
 
 ;;; ============================================================================
@@ -11682,6 +11749,76 @@
             out
             (xat-call-ok ok-elf "main-u" "99" "Phase16A-xao-ok-run")))))))
 
+;; Write each `(file . source)` unit under `cd`, returning the manifest text (one absolute path per line).
+(def xat-p17ovr-write (cd units acc) !fs
+  (if (null units)
+    acc
+    (let ((fp (xat-path-join cd (car (car units)))))
+      (write-file fp (cdr (car units)))
+      (xat-p17ovr-write cd (cdr units) (cat acc fp "\n")))))
+
+;; Link one multi-unit case under `xd/<tag>` with `alien-link`: a `fail-p` case must fail with `want` in its output,
+;; any other case must link and print exactly `want` from `main`.
+(def xat-p17ovr-case (linker-bin comp xd tag units fail-p want) (!fs !exec)
+  (let* ((cd (xat-path-join xd tag))
+         (_d (sys-mkdir cd))
+         (man (xat-path-join cd "manifest"))
+         (elf (xat-path-join cd "bin"))
+         (_m (write-file man (xat-p17ovr-write cd units "")))
+         (argv (list linker-bin "--manifest" man "--out-elf" elf "--compiler" comp "--cache-dir" (xat-path-join cd "cache") "--workers" "1"))
+         (label (cat "Phase17A-xao-" tag)))
+    (if fail-p
+      (xat-expect-fail-tokens argv (list want) label)
+      (bind (ok out _err) (xat-exec-check argv "" (cat label "-link"))
+        (if (null ok) out (xat-call-ok elf "main" want (cat label "-run")))))))
+
+;; Phase 17A XAO stdlib-override and transitive-alias checks: a sibling's user `vec-get-or`/`map-get-or`/`get-or`
+;; (typed or not) is never borrowed like the builtin (U4), and a `!T` alias from a third unit expands in stubs (U7).
+(def xat-check-p17a-xao-ovr (linker-bin comp td) (!fs !exec)
+  (let ((xd (xat-path-join td "p17a_xao_ovr")))
+    (sys-mkdir xd)
+    (xat-first-err
+      (list
+        (xat-p17ovr-case linker-bin comp xd "u4-vec" (list (cons "ov.aln" "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))
+") (cons "caller.aln" "(def leak ((v (!vec i64))) -> (list i64)
+  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))
+(def main () (leak (vec 1 2 3)))
+")) t "Uniqueness error")
+        (xat-p17ovr-case linker-bin comp xd "u4-map" (list (cons "ov.aln" "(def map-get-or ((m (map str i64)) (k str) (d i64)) -> (pair (map str i64) i64) (cons m d))
+") (cons "caller.aln" "(def leak ((m (!map str i64))) -> (list i64)
+  (let* ((p (map-get-or m \"k\" 0)) (a (map-put m \"k\" 99))) (list (map-get (car p) \"k\") (map-get a \"k\"))))
+(def main () (leak (map \"k\" 1)))
+")) t "Uniqueness error")
+        (xat-p17ovr-case linker-bin comp xd "u4-get" (list (cons "ov.aln" "(def get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))
+") (cons "caller.aln" "(def leak ((v (!vec i64))) -> (list i64)
+  (let* ((p (get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))
+(def main () (leak (vec 1 2 3)))
+")) t "Uniqueness error")
+        (xat-p17ovr-case linker-bin comp xd "u4-untyped" (list (cons "ov.aln" "(def vec-get-or (v idx d) (cons v idx))
+") (cons "caller.aln" "(def leak ((v (!vec i64))) -> list
+  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list p (vec-ref a 0))))
+(def main () (leak (vec 1 2 3)))
+")) t "Uniqueness error")
+        (xat-p17ovr-case linker-bin comp xd "u4-shared-ok" (list (cons "ov.aln" "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))
+") (cons "caller.aln" "(def use-shared ((v (vec i64))) -> (list i64)
+  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0) (cdr p))))
+(def main () (use-shared (vec 1 2 3)))
+")) nil "(1 99 0)")
+        (xat-p17ovr-case linker-bin comp xd "u4-builtin-ok" (list (cons "lib.aln" "(def helper ((x i64)) -> i64 (+ x 1))
+") (cons "main.aln" "(def rd ((v (!vec i64))) -> (list i64)
+  (let* ((x (vec-get-or v 0 0)) (m (map-get-or (map \"k\" 5) \"k\" 0)) (a (vec-set v 0 (helper x)))) (list x m (vec-ref a 0))))
+(def main () (rd (vec 1 2 3)))
+")) nil "(1 5 2)")
+        (xat-p17ovr-case linker-bin comp xd "u7-alias" (list (cons "u_types.aln" "(type U (!vec i64))
+") (cons "u_ops.aln" "(def mut-u ((v U) (x i64)) -> U (vec-set v 0 x))
+") (cons "u_main.aln" "(def main ()
+  (let* (((v (!vec i64)) (vec 1 2 3)) ((a (!vec i64)) (mut-u v 99))) (vec-ref a 0)))
+")) nil "99")
+        (xat-p17ovr-case linker-bin comp xd "u7-generic-alias" (list (cons "g_types.aln" "(type (UV a) (!vec a))
+") (cons "g_ops.aln" "(def mut-uv ((v (UV i64)) (x i64)) -> (UV i64) (vec-set v 0 x))
+") (cons "g_main.aln" "(def main () (let* (((v (!vec i64)) (vec 1 2 3)) (a (mut-uv v 77))) (vec-ref a 0)))
+")) nil "77")))))
+
 ;; Return the Phase 17E pure-concurrency fixture (`pmap`, `pmap-vec`, `pfold`, `par-let`, lazy `future`/`force`, nested arena, traps, parallel AVX2).
 (def xat-p16e-src ()
   (string-join
@@ -11982,6 +12119,7 @@
          (e (xat-first-err
               (list (xat-check-p16a cli-bin comp td)
                     (xat-check-p16a-xao linker-bin comp td)
+                    (xat-check-p17a-xao-ovr linker-bin comp td)
                     (xat-check-p16b comp td)
                     (xat-check-p16c cli-bin comp linker-bin td)
                     (xat-check-p16d cli-bin comp td)
@@ -11989,7 +12127,7 @@
     (if (null e)
       (progn
         (print (cat "  [PASS] Phase 17 (" (str (xat-ms-since t0)) " ms): "
-                    "!unique(7 types+FBIP+10 rejects+xao)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
+                    "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
                     "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+"
                     "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg) OK"))
         nil)

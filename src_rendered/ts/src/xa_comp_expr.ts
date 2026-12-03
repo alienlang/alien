@@ -3045,7 +3045,14 @@ export function xaO2LiveRegMask(env: unknown, remexprs: unknown, seen: unknown, 
   } else {
     const ent = head(env);
     const vname = head(ent);
-    if ((al_bool((xaAvlGet(vname, seen) === null)) === null)) {
+    if ((stringp(vname) === null)) {
+      const loc = tail(ent);
+      if (al_equal(head(loc), 0n)) {
+        return xaO2LiveRegMask(tail(env), remexprs, seen, (mask | xaO2RegBit(nth(1n, loc))));
+      } else {
+        return xaO2LiveRegMask(tail(env), remexprs, seen, mask);
+      }
+    } else if ((al_bool((xaAvlGet(vname, seen) === null)) === null)) {
       return xaO2LiveRegMask(tail(env), remexprs, seen, mask);
     } else {
       const nseen = xaAvlPut(vname, true, seen);
@@ -3944,9 +3951,9 @@ export function xaCgLetEval(bnds: unknown, outerctx: unknown, ctx: unknown, mod:
   }
 }
 
-/** Insert an anonymous placeholder binding into the context env to prevent inner allocations from reusing a claimed register. */
+/** Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register. */
 export function xaCtxReserveReg(ctx: unknown, reg: unknown): unknown {
-  return xaCtxWithEnv(ctx, cons(cons("", [0n, reg, 0n]), xaFnctxXfcenv(ctx)));
+  return xaCtxWithEnv(ctx, cons(cons(sym("__xa_reg_rsv"), [0n, reg, 0n]), xaFnctxXfcenv(ctx)));
 }
 
 /** Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx. */
@@ -4087,7 +4094,7 @@ export function xaO2RegLiveInEnvP(env: unknown, r: unknown, remexprs: unknown, s
     const ent = head(env);
     const nm = head(ent);
     const loc = tail(ent);
-    if (al_equal(nm, "")) {
+    if ((stringp(nm) === null)) {
       if ((al_equal(head(loc), 0n) && al_equal(nth(1n, loc), r))) {
         return true;
       } else {
@@ -5459,7 +5466,7 @@ export function xaEnvVarsAtLoc(env: unknown, kind: unknown, lidx: unknown, seen:
   } else {
     const ent = head(env);
     const vname = head(ent);
-    if ((al_equal(al_len(vname), 0n) || (al_bool((xaAvlGet(vname, seen) === null)) === null))) {
+    if (((stringp(vname) === null) || (al_bool((xaAvlGet(vname, seen) === null)) === null))) {
       return xaEnvVarsAtLoc(tail(env), kind, lidx, seen, acc);
     } else {
       const nseen = xaAvlPut(vname, true, seen);
@@ -11581,7 +11588,7 @@ export function xaCgInlineFxbinAlu(rrop: unknown, comm: unknown, e1: unknown, e2
     const r1 = xaCgExpr(e1, null, ctx, mod);
     const ctx1 = xaCtxRestoreCar(saved, r1);
     const oldenv = xaFnctxXfcenv(ctx1);
-    const resctx = xaCtxWithEnv(ctx1, cons(cons("", [0n, treg, 0n]), oldenv));
+    const resctx = xaCtxReserveReg(ctx1, treg);
     const m1 = xaEmit(tail(r1), movRr(treg, 0n));
     const r2ev = xaCgExpr(e2, null, resctx, m1);
     const ctx2 = xaCtxWithEnv(xaCtxRestoreCar(saved, r2ev), oldenv);

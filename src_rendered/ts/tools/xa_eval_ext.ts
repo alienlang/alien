@@ -5916,9 +5916,9 @@ defmacro(xaeDefBVeclen2, fname(bname, vkind, lenFn, op), (() => {
 /** Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length. */
 defmacro(xaeDefBBytesAt, fname(bname, width, op), quasiquote(def(unquote(fname), a_(g_), xaeArity2(a_, unquote(bname)), (() => {
   const s_ = xaeExpectStr(head(a_), unquote(bname));
-  const off_ = xaeExpectInt(head(tail(a_)), unquote(bname));
+  const off_ = head(tail(a_));
   const n_ = al_len(s_);
-  if (((off_ < 0n) || ((off_ + unquote(width)) > n_))) {
+  if (((!(numberp(off_) && al_truthy(xaeFix61p(off_)))) || (off_ < 0n) || ((off_ + unquote(width)) > n_))) {
     return xaeRaise("Index out of bounds");
   } else {
     return unquote(op)(s_, off_);

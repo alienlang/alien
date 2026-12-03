@@ -2562,7 +2562,13 @@ def xa_o2_live_reg_mask(env, remexprs, seen, mask):
     else:
         ent = head(env)
         vname = head(ent)
-        if (al_bool((xa_avl_get(vname, seen) is None)) is None):
+        if (stringp(vname) is None):
+            loc = tail(ent)
+            if al_equal(head(loc), 0):
+                return xa_o2_live_reg_mask(tail(env), remexprs, seen, (mask | xa_o2_reg_bit(nth(1, loc))))
+            else:
+                return xa_o2_live_reg_mask(tail(env), remexprs, seen, mask)
+        elif (al_bool((xa_avl_get(vname, seen) is None)) is None):
             return xa_o2_live_reg_mask(tail(env), remexprs, seen, mask)
         else:
             nseen = xa_avl_put(vname, True, seen)
@@ -3306,9 +3312,9 @@ def xa_cg_let_eval(bnds, outerctx, ctx, mod, acc, tailo2, allowscr, body):
                 ent = [vname, loc, isfix]
                 return xa_cg_let_eval(tail(bnds), outerctx, ctx2, mod2, cons(ent, acc), tailo2, allowscr, body)
 
-# Insert an anonymous placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
+# Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
 def xa_ctx_reserve_reg(ctx, reg):
-    return xa_ctx_with_env(ctx, cons(cons("", [0, reg, 0]), xa_fnctx_xfcenv(ctx)))
+    return xa_ctx_with_env(ctx, cons(cons(sym("__xa_reg_rsv"), [0, reg, 0]), xa_fnctx_xfcenv(ctx)))
 
 # Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx.
 def xa_cg_let_eval_scratch(vname, rhs, isfix, sreg, rembnds, outerctx, ctx, mod, acc, tailo2, allowscr, body):
@@ -3428,7 +3434,7 @@ def xa_o2_reg_live_in_env_p(env, r, remexprs, seen):
         ent = head(env)
         nm = head(ent)
         loc = tail(ent)
-        if al_equal(nm, ""):
+        if (stringp(nm) is None):
             if (al_equal(head(loc), 0) and al_equal(nth(1, loc), r)):
                 return True
             else:
@@ -4604,7 +4610,7 @@ def xa_env_vars_at_loc(env, kind, lidx, seen, acc):
     else:
         ent = head(env)
         vname = head(ent)
-        if (al_equal(al_len(vname), 0) or (al_bool((xa_avl_get(vname, seen) is None)) is None)):
+        if ((stringp(vname) is None) or (al_bool((xa_avl_get(vname, seen) is None)) is None)):
             return xa_env_vars_at_loc(tail(env), kind, lidx, seen, acc)
         else:
             nseen = xa_avl_put(vname, True, seen)
@@ -9865,7 +9871,7 @@ def xa_cg_inline_fxbin_alu(rrop, comm, e1, e2, intail, ctx, mod):
         r1 = xa_cg_expr(e1, None, ctx, mod)
         ctx1 = xa_ctx_restore_car(saved, r1)
         oldenv = xa_fnctx_xfcenv(ctx1)
-        resctx = xa_ctx_with_env(ctx1, cons(cons("", [0, treg, 0]), oldenv))
+        resctx = xa_ctx_reserve_reg(ctx1, treg)
         m1 = xa_emit(tail(r1), mov_rr(treg, 0))
         r2ev = xa_cg_expr(e2, None, resctx, m1)
         ctx2 = xa_ctx_with_env(xa_ctx_restore_car(saved, r2ev), oldenv)

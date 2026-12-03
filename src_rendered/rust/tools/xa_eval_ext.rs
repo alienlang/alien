@@ -5529,9 +5529,9 @@ defmacro(xae_def_b_veclen2, fname(bname, vkind, len_fn, op), {
 /// Defines a fixed-width binary byte-buffer reader checking offset + width bounds against string length.
 defmacro(xae_def_b_bytes_at, fname(bname, width, op), quasiquote(def(unquote(fname), a_(g_), xae_arity2(a_, unquote(bname)), {
     let s_ = xae_expect_str(head(a_), unquote(bname));
-    let off_ = xae_expect_int(head(tail(a_)), unquote(bname));
+    let off_ = head(tail(a_));
     let n_ = s_.len();
-    if ((off_ < 0) || ((off_ + unquote(width)) > n_)) {
+    if ((!(numberp(off_) && al_truthy(xae_fix61p(off_)))) || (off_ < 0) || ((off_ + unquote(width)) > n_)) {
         xae_raise("Index out of bounds")
     } else {
         unquote(op)(s_, off_)

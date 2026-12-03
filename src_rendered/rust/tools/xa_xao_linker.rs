@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 572 fns, 0 structs | 161 effectful]
+// [Alien pure view (rust) | 583 fns, 0 structs | 161 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7259,10 +7259,32 @@ pub fn xal_xif_index_loop(i: i64, n: i64, imap: XalIdxVecMap, tmap: HashMap<Stri
     }
 }
 
-/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map
-pub fn xal_xif_context(imap: XalIdxVecMap, n: i64) -> Vec<Val> {
+/// Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set
+pub fn xal_xif_context(imap: XalIdxVecMap, n: i64, ovr: XalStrSet) -> Vec<Val> {
     let ix = xal_xif_index_loop(0, n, imap, HashMap::new(), HashMap::new(), HashMap::new());
-    vec![imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2)]
+    vec![imap, al_at(ix, 0), al_at(ix, 1), al_at(ix, 2), ovr]
+}
+
+/// Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
+/// other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
+pub fn xal_stdlib_overrides(sums: XalVecList, std: XalIntMap, acc: XalStrSet) -> XalStrSet {
+    if sums.is_none() {
+        acc
+    } else {
+        let tbin = al_at(head(sums), 4);
+        xal_stdlib_overrides(tail(sums), std, xal_stdlib_overrides_bin(tbin, 0, tbin.len(), std, acc))
+    }
+}
+
+/// Add every name of one packed `top-ord` table (u32-length name + u32 arity) that is also a stdlib export.
+pub fn xal_stdlib_overrides_bin(tbin: String, pos: i64, n: i64, std: XalIntMap, acc: XalStrSet) -> XalStrSet {
+    if (pos >= n) {
+        acc
+    } else {
+        let (nm, p1) = xal_read_str_at(tbin, pos);
+        let low = string_downcase(nm);
+        xal_stdlib_overrides_bin(tbin, al_wrap((p1 + 4)), n, std, (if std.contains_key(low) { map_put(acc, low, true) } else { acc }))
+    }
 }
 
 /// Arity map of generated/typed names so unqualified siblings resolve as externs
@@ -7383,20 +7405,111 @@ pub fn xal_xif_sort_fx(xs: XalIntList) -> XalIntList {
     xal_xif_cars(xal_sort_by_car_fx(xal_xif_pairs(xs, None)), None)
 }
 
+/// Lowercased symbol tokens of one XIF S-expression payload (strings and numbers ignored; nil if unparsable).
+pub fn xal_xif_text_syms(txt: String) -> XalStrList {
+    let r = try_parse_lisp(txt);
+    if al_eq(al_at(r, 0), sym("ok")) {
+        xal_xif_syms_loop(vec![al_at(r, 1)], None)
+    } else {
+        None
+    }
+}
+
+/// Explicit-stack walk collecting the lowercased names of every non-nil symbol in a parsed S-expression.
+pub fn xal_xif_syms_loop(stk: Val, acc: XalStrList) -> XalStrList {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        if pairp(x) {
+            xal_xif_syms_loop(cons(head(x), cons(tail(x), tail(stk))), acc)
+        } else if (symbolp(x) && (!x.is_none())) {
+            xal_xif_syms_loop(tail(stk), cons(string_downcase(x.to_string()), acc))
+        } else {
+            xal_xif_syms_loop(tail(stk), acc)
+        }
+    }
+}
+
+/// Seed the transitive meta closure with the stub text of every pulled sibling signature and the metas of
+/// every sibling unit a direct trigger already pulled.
+pub fn xal_xif_closure_seed(snames: XalStrList, smap: XalVecMap, idxs: XalIntList, imap: XalIdxVecMap, acc: XalStrList) -> XalStrList {
+    if (!snames.is_none()) {
+        xal_xif_closure_seed(tail(snames), smap, idxs, imap, cons(al_at(smap.get(head(snames)), 2), acc))
+    } else if (!idxs.is_none()) {
+        xal_xif_closure_seed(None, smap, tail(idxs), imap, append(al_at(imap.get(head(idxs)), 1), acc))
+    } else {
+        acc
+    }
+}
+
+/// Pull each not-yet-pulled sibling unit (never self) providing a trigger, queueing its metas; returns (mods . texts).
+pub fn xal_xif_closure_idxs(idxs: XalIntList, self_: i64, imap: XalIdxVecMap, mods: XalIdxSet, texts: XalStrList) -> Val {
+    if idxs.is_none() {
+        cons(mods, texts)
+    } else if ((head(idxs) == self_) || mods.contains_key(head(idxs))) {
+        xal_xif_closure_idxs(tail(idxs), self_, imap, mods, texts)
+    } else {
+        xal_xif_closure_idxs(tail(idxs), self_, imap, map_put(mods, head(idxs), true), append(al_at(imap.get(head(idxs)), 1), texts))
+    }
+}
+
+/// Resolve every symbol token against the trigger map, pulling the units that define them; returns (mods . texts).
+pub fn xal_xif_closure_add(toks: XalStrList, self_: i64, ictx: Vec<Val>, mods: XalIdxSet, texts: XalStrList) -> Val {
+    if toks.is_none() {
+        cons(mods, texts)
+    } else {
+        let r = xal_xif_closure_idxs(al_map_get_or(al_at(ictx, 1), head(toks), None), self_, al_at(ictx, 0), mods, texts);
+        xal_xif_closure_add(tail(toks), self_, ictx, head(r), tail(r))
+    }
+}
+
+/// Worklist closure: a type alias, struct, or data name mentioned by a pulled stub or meta pulls its defining
+/// unit's metas too, so a `!T` alias defined in a third unit still expands in the caller's stubs (U7).
+pub fn xal_xif_meta_closure(texts: XalStrList, self_: i64, ictx: Vec<Val>, mods: XalIdxSet) -> XalIdxSet {
+    if texts.is_none() {
+        mods
+    } else {
+        let r = xal_xif_closure_add(xal_xif_text_syms(head(texts)), self_, ictx, mods, tail(texts));
+        xal_xif_meta_closure(tail(r), self_, ictx, head(r))
+    }
+}
+
+/// Collect the caller's external references that some user unit defines over a stdlib export (U4).
+pub fn xal_xif_ustd_scan(cbin: String, pos: i64, n: i64, ovr: XalStrSet, acc: XalStrSet) -> XalStrSet {
+    if (pos >= n) {
+        acc
+    } else {
+        let (tok, np) = xal_read_str_at(cbin, pos);
+        xal_xif_ustd_scan(cbin, np, n, ovr, (if ovr.contains_key(string_downcase(tok)) { map_put(acc, tok, true) } else { acc }))
+    }
+}
+
+/// Format `(xif-ustd "<name>")` items: the named stdlib function is a sibling unit's user definition.
+pub fn xal_xif_ustd_items(names: XalStrList, acc: XalStrList) -> XalStrList {
+    if names.is_none() {
+        acc
+    } else {
+        xal_xif_ustd_items(tail(names), cons(bytes_concat(vec!["(xif-ustd ", format_sexp(head(names)), ")\n"]), acc))
+    }
+}
+
 /// Interface item text for module `self` (or "" when it references no sibling interface names)
 pub fn xal_xif_text_for(self_: i64, cbin: String, ibin: String, ictx: Vec<Val>) -> String {
     let r1 = xal_xif_scan_cands(cbin, 0, cbin.len(), self_, ictx, HashMap::new(), HashMap::new());
     let r2 = (if (ibin.len() == 0) { r1 } else { xal_xif_scan_imports(ibin, 0, ibin.len(), self_, ictx, al_at(r1, 0), al_at(r1, 1)) });
-    let mods = al_at(r2, 0);
-    let sigs = al_at(r2, 1);
-    if ((xal_list_len(map_keys(mods)) == 0) && (xal_list_len(map_keys(sigs)) == 0)) {
+    let snames = xal_sort_str_list(map_keys(al_at(r2, 1)));
+    let seed = xal_xif_closure_seed(snames, al_at(ictx, 2), map_keys(al_at(r2, 0)), al_at(ictx, 0), None);
+    let mods = xal_xif_meta_closure(seed, self_, ictx, al_at(r2, 0));
+    let ustd = xal_xif_ustd_scan(cbin, 0, cbin.len(), al_at(ictx, 4), HashMap::new());
+    if ((xal_list_len(map_keys(mods)) == 0) && snames.is_none() && (xal_list_len(map_keys(ustd)) == 0)) {
         ""
     } else {
         let midx = xal_xif_sort_fx(map_keys(mods));
-        let snames = xal_sort_str_list(map_keys(sigs));
         let m_items = xal_xif_meta_items(midx, al_at(ictx, 0), None);
         let s_items = xal_xif_sig_items(snames, al_at(ictx, 2), None);
-        bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), vec![")\n"]))))
+        let u_items = xal_xif_ustd_items(xal_sort_str_list(map_keys(ustd)), None);
+        bytes_concat(cons("(", append(reverse(m_items), append(reverse(s_items), append(reverse(u_items), vec![")\n"])))))
     }
 }
 
@@ -8984,7 +9097,7 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
                         if al_truthy(derr) {
                             vec![None, None, 0, 0, derr, None]
                         } else {
-                            let ictx = xal_xif_context(imap, n_user);
+                            let ictx = xal_xif_context(imap, n_user, xal_stdlib_overrides(sums, gmap0, HashMap::new()));
                             let gmap = xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1);
                             let raws0 = {
     let m0 = (if al_truthy(rt_raw) { map_put(HashMap::new(), rt_x2, rt_raw) } else { HashMap::new() });
@@ -9283,7 +9396,14 @@ pub fn xal_run_self_test_sigs() -> Val {
                     if e_b.is_none() {
                         "Self-test failed: --bss-size > 256MiB was not rejected"
                     } else {
-                        let xif_err = xal_run_self_test_xif();
+                        let xif_err = {
+    let e1 = xal_run_self_test_xif();
+    if al_truthy(e1) {
+        e1
+    } else {
+        xal_run_self_test_xif_closure()
+    }
+};
                         if al_truthy(xif_err) {
                             xif_err
                         } else {
@@ -9392,6 +9512,27 @@ pub fn xal_run_self_test_xif() -> Val {
                 }
             }
         }
+    }
+}
+
+/// Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7), and a
+/// referenced stdlib override yields an `(xif-ustd ...)` item while plain builtin references do not (U4).
+pub fn xal_run_self_test_xif_closure() -> Val {
+    let imap = map_put(map_put(map_put(HashMap::new(), 0, vec![vec!["u"], vec!["(__xa_type_meta \"u\" 0 nil (!vec i64))"], None]), 1, vec![None, None, vec![vec!["mut-u", 2, "(def mut-u ((v u) (x i64)) -> u nil)"]]]), 2, vec![None, None, None]);
+    let ictx = xal_xif_context(imap, 3, map_put(HashMap::new(), "vec-get-or", true));
+    let cbin = bytes_concat(vec![bytes_u32(5), "mut-u", bytes_u32(10), "vec-get-or", bytes_u32(10), "map-get-or"]);
+    let txt = xal_xif_text_for(2, cbin, "", ictx);
+    let none = xal_xif_text_for(2, bytes_concat(vec![bytes_u32(10), "map-get-or"]), "", ictx);
+    if (string_find(txt, "(xif-meta (__xa_type_meta \"u\" 0 nil (!vec i64)))", 0) < 0) {
+        "Self-test failed: XIF closure did not pull the transitive alias meta"
+    } else if (string_find(txt, "(xif-sig \"mut-u\" 2 ", 0) < 0) {
+        "Self-test failed: XIF closure dropped the referenced sibling signature"
+    } else if ((string_find(txt, "(xif-ustd \"vec-get-or\")", 0) < 0) || (string_find(txt, "map-get-or", 0) >= 0)) {
+        "Self-test failed: XIF stdlib-override items wrong"
+    } else if (!(none == "")) {
+        "Self-test failed: XIF text for a plain builtin reference is not empty"
+    } else {
+        None
     }
 }
 

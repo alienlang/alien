@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 471 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 472 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -801,17 +801,26 @@ function xaAirLFreshParamName(rawNm, idx, seen) {
   }
 }
 
+/** Extract an Alien source variable name from a symbol (allowing the empty symbol `||`). */
+function xaAirLVarSymStr(x) {
+  if (symbolp(x)) {
+    return symbolToString(x);
+  } else {
+    return null;
+  }
+}
+
 /** Parse a single untyped `x` or typed `(x Type)` parameter form into `(name . guard-kind)`. */
 function xaAirLParseParam(p) {
   if (symbolp(p)) {
-    const nm = xaAirIdentStr(p);
+    const nm = xaAirLVarSymStr(p);
     if ((nm === null)) {
       return xaAirErr("air-lower: invalid parameter name");
     } else {
       return xaAirOk(cons(nm, null));
     }
   } else if ((pairp(p) && al_truthy(xaAirProperListP(p)) && (xaListLen(p) >= 2n))) {
-    const nm = xaAirIdentStr(head(p));
+    const nm = xaAirLVarSymStr(head(p));
     if ((nm === null)) {
       return xaAirErr("air-lower: invalid typed parameter name");
     } else {
@@ -985,26 +994,11 @@ function xaAirLLetBindName(b) {
   if ((!(pairp(b) && al_truthy(xaAirProperListP(b))))) {
     return null;
   } else if (((xaListLen(b) === 2n) && symbolp(head(b)))) {
-    const nm = xaAirIdentStr(head(b));
-    if (al_truthy(nm)) {
-      return [nm, nth(1n, b)];
-    } else {
-      return null;
-    }
+    return [symbolToString(head(b)), nth(1n, b)];
   } else if (((xaListLen(b) === 2n) && pairp(head(b)) && al_truthy(xaAirProperListP(head(b))) && symbolp(head(head(b))))) {
-    const nm = xaAirIdentStr(head(head(b)));
-    if (al_truthy(nm)) {
-      return [nm, nth(1n, b)];
-    } else {
-      return null;
-    }
+    return [symbolToString(head(head(b))), nth(1n, b)];
   } else if (((xaListLen(b) === 3n) && symbolp(head(b)) && al_truthy(xaAirLBangSymP(nth(1n, b))))) {
-    const nm = xaAirIdentStr(head(b));
-    if (al_truthy(nm)) {
-      return [nm, nth(2n, b)];
-    } else {
-      return null;
-    }
+    return [symbolToString(head(b)), nth(2n, b)];
   } else {
     return null;
   }
@@ -1059,7 +1053,7 @@ function xaAirLBindSymNames(vs, env) {
   if ((vs === null)) {
     return env;
   } else {
-    const nm = xaAirIdentStr(head(vs));
+    const nm = xaAirLVarSymStr(head(vs));
     if ((nm === null)) {
       return xaAirLBindSymNames(tail(vs), env);
     } else {
@@ -2205,7 +2199,7 @@ function xaAirLCheckMvVars(vars, seen) {
     if ((!symbolp(v))) {
       return xaAirErr("air-lower: mv-let/bind target must be symbol");
     } else {
-      const nm = xaAirIdentStr(v);
+      const nm = xaAirLVarSymStr(v);
       if ((nm === null)) {
         return xaAirErr("air-lower: invalid mv-let/bind variable");
       } else if (al_truthy(xaSbHasP(nm, seen))) {
@@ -2259,7 +2253,7 @@ function xaAirLBindMvEnvSt(vars, vnames, env, st) {
   if ((vars === null)) {
     return cons(env, st);
   } else {
-    const nm = xaAirIdentStr(head(vars));
+    const nm = xaAirLVarSymStr(head(vars));
     if ((nm === null)) {
       return xaAirLBindMvEnvSt(tail(vars), tail(vnames), env, st);
     } else {
@@ -2284,7 +2278,7 @@ function xaAirLBindMvEnv(vars, vnames, env) {
   if ((vars === null)) {
     return env;
   } else {
-    const nm = xaAirIdentStr(head(vars));
+    const nm = xaAirLVarSymStr(head(vars));
     if ((nm === null)) {
       return xaAirLBindMvEnv(tail(vars), tail(vnames), env);
     } else {
@@ -2736,8 +2730,8 @@ function xaAirLEvalCond(test, env, trueBlk, falseBlk, allowT, allowF, kstk, st) 
       const pk = xaAirLPredKind(hn);
       const a0 = head(args);
       const refSym = ((al_truthy(allowT) && (!(al_equal(pk, "number"))) && symbolp(a0)) ? (() => {
-  const sn = xaAirIdentStr(a0);
-  const vh = (al_truthy(sn) ? xaSbGetVal(sn, env) : null);
+  const sn = symbolToString(a0);
+  const vh = xaSbGetVal(sn, env);
   if (stringp(vh)) {
     return sn;
   } else {
@@ -3380,7 +3374,7 @@ function xaAirLScanSetqLoop(stk, acc) {
       if ((al_equal(hn, "quote") || al_equal(hn, "lambda"))) {
         return xaAirLScanSetqLoop(rem, acc);
       } else if (al_equal(hn, "__xa_setq")) {
-        const nm = ((pairp(args) && symbolp(head(args))) ? xaAirIdentStr(head(args)) : null);
+        const nm = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
         const nacc = ((nm === null) ? acc : xaSbPut(nm, true, acc));
         const nstk = (pairp(tail(args)) ? cons(nth(1n, args), rem) : rem);
         return xaAirLScanSetqLoop(nstk, nacc);
@@ -3484,7 +3478,7 @@ function xaAirLCollectMkeysLoop(stk, env, seen, accRev) {
       if ((al_equal(hn, "quote") || al_equal(hn, "lambda"))) {
         return xaAirLCollectMkeysLoop(rem, env, seen, accRev);
       } else if (al_equal(hn, "__xa_setq")) {
-        const nm = ((pairp(args) && symbolp(head(args))) ? xaAirIdentStr(head(args)) : null);
+        const nm = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
         const vh = (((!(nm === null)) && (xaSbHasP(nm, bnd) === null)) ? xaSbGetVal(nm, env) : null);
         const mkey = ((pairp(vh) && al_eq(head(vh), sym("mut"))) ? nth(1n, vh) : null);
         const addP = (al_bool((!(mkey === null))) && al_bool((xaSbHasP(mkey, seen) === null)));
@@ -3567,7 +3561,7 @@ function xaAirLFreeVarsLoop(stk, env, st, seen, accRev) {
     const bnd = nth(1n, it);
     if (symbolp(e)) {
       const nm = symbolToString(e);
-      if (((al_len(nm) > 0n) && (!al_truthy(xaBiAliasP(nm))) && (xaSbHasP(nm, bnd) === null) && (xaSbHasP(nm, seen) === null))) {
+      if (((!al_truthy(xaBiAliasP(nm))) && (xaSbHasP(nm, bnd) === null) && (xaSbHasP(nm, seen) === null))) {
         const ev = xaSbGetVal(nm, env);
         if ((!(ev === null))) {
           const ssa = xaAirLLookupVar(ev, st);
@@ -6339,7 +6333,7 @@ function xaAirLCmodCollectParams(ps, ptypes, allowbig, seen, rawsRev) {
     if ((!symbolp(p))) {
       return xaAirErr("air-lower: malformed parameter");
     } else {
-      const nm = xaAirIdentStr(p);
+      const nm = xaAirLVarSymStr(p);
       if ((nm === null)) {
         return xaAirErr("air-lower: invalid parameter name");
       } else if (al_truthy(xaSbHasP(nm, seen))) {
