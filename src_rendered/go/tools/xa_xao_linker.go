@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 475 fns, 0 structs | 123 effectful]
-// effects: sys-exec=21, spawn=5, pmap=2
+// [Alien pure view (go) | 504 fns, 0 structs | 136 effectful]
+// effects: sys-exec=21, spawn=7, pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -854,6 +854,110 @@ func xalReadPlanObjects(key any, paths any, acc any) (any, any) {
 		} else {
 			return xalReadPlanObjects(key, alTail(paths), alCons(raw, acc))
 		}
+	}
+}
+
+// Actor worker authenticating plan .xao2 object files in parallel until receiving nil shutdown (catching I/O traps cleanly).
+// !caps: (!fs-ro !actors !try)
+func xalPlanObjWorker(parent any, key any) any {
+	cont := func() any {
+	__xar_msg := alRecv() // recv-match
+	if (__xar_msg == nil) {
+		return nil
+	} else {
+		job := __xar_msg
+		r := xaTry(func() any {
+	return xalReadAuthenticNotry(key, alTail(job))
+})
+		raw := func() any { if alEq(alAt(r, 0), alSym("ok")) { return alAt(r, 1) }; return nil }()
+		send(parent, []any{alSym("ok"), self(), alHead(job), raw})
+		return true
+	}
+}()
+	if alTruthy(cont) {
+		return xalPlanObjWorker(parent, key)
+	} else {
+		return nil
+	}
+}
+
+// Spawn n actor workers for parallel plan-object HMAC authentication.
+// !caps: (!fs-ro !actors !try)
+func xalSpawnPlanWorkers(parent any, key any, n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xalSpawnPlanWorkers(parent, key, alWrap((n - 1)), alCons(spawn(xalPlanObjWorker, []any{parent, key}), acc))
+	}
+}
+
+// Coordinator loop feeding indexed plan object paths to workers and collecting authenticated byte buffers.
+// !caps: !actors
+func xalPlanPoolLoop(remJobs any, pending any, resMap any) any {
+	if (pending <= 0) {
+		return resMap
+	} else {
+		msg := func() any {
+	__xar_msg := alRecv() // recv-match
+	if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true && true) {
+		wpid := alAt(__xar_msg, 1)
+		idx := alAt(__xar_msg, 2)
+		raw := alAt(__xar_msg, 3)
+		return []any{wpid, idx, raw}
+	} else {
+		return nil
+	}
+}()
+		wpid := alAt(msg, 0)
+		idx := alAt(msg, 1)
+		raw := alAt(msg, 2)
+		nmap := alPut(resMap, idx, raw)
+		if (remJobs == nil) {
+			send(wpid, nil)
+			return xalPlanPoolLoop(nil, alWrap((pending - 1)), nmap)
+		} else {
+			send(wpid, alHead(remJobs))
+			return xalPlanPoolLoop(alTail(remJobs), pending, nmap)
+		}
+	}
+}
+
+// Build indexed `(idx . path)` jobs for parallel plan-object authentication.
+func xalMkIdxPathJobs(paths any, idx any, acc any) any {
+	if (paths == nil) {
+		return reverse(acc)
+	} else {
+		return xalMkIdxPathJobs(alTail(paths), alWrap((idx + 1)), alCons(alCons(idx, alHead(paths)), acc))
+	}
+}
+
+// Reassemble indexed plan-object byte buffers in exact order, returning `(values nil nil)` if any failed auth.
+func xalCollectPlanRaws(resMap any, i any, n any, acc any) (any, any) {
+	if (i >= n) {
+		return reverse(acc), true
+	} else {
+		raw := alGet(resMap, i)
+		if (raw == nil) {
+			return nil, nil
+		} else {
+			return xalCollectPlanRaws(resMap, alWrap((i + 1)), n, alCons(raw, acc))
+		}
+	}
+}
+
+// Authenticate all plan .xao2 files in parallel across workers when workers > 1, else sequentially.
+// !caps: (!fs-ro !actors !try)
+func xalReadPlanObjectsPar(key any, paths any, workers any) any {
+	if ((workers <= 1) || (paths == nil) || (alTail(paths) == nil)) {
+		return xalReadPlanObjects(key, paths, nil)
+	} else {
+		jobs := xalMkIdxPathJobs(paths, 0, nil)
+		n := xalListLen(jobs)
+		nw := xalMin2(workers, n)
+		pids := xalSpawnPlanWorkers(self(), key, nw, nil)
+		rem, pend := xalDispatchInit(pids, jobs, 0)
+		resMap := xalPlanPoolLoop(rem, pend, map[any]any{})
+		return xalCollectPlanRaws(resMap, 0, n, nil)
 	}
 }
 
@@ -3194,6 +3298,289 @@ func xalDupParse(src any) any {
 		return alCons(true, alAt(r, 1))
 	} else {
 		return alCons(nil, nil)
+	}
+}
+
+// Extract `(name . is-pub)` top-level definition entries from parsed forms in source order.
+func xalDupExtractDefs(forms any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		d := xalDupDefName(alHead(forms))
+		return xalDupExtractDefs(alTail(forms), func() any { if alTruthy(d) { return alCons(d, acc) }; return acc }())
+	}
+}
+
+// Skip a double-quoted string returning the index after its closing quote, or -1 if unterminated.
+func xalDupSkipStr(s any, i any, n any) any {
+	if (i >= n) {
+		return -1
+	} else {
+		c := alAt(s, i)
+		if (c == 34) {
+			return alWrap((i + 1))
+		} else if (c == 92) {
+			if (alWrap((i + 1)) >= n) {
+				return -1
+			} else {
+				return xalDupSkipStr(s, alWrap((i + 2)), n)
+			}
+		} else {
+			return xalDupSkipStr(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Skip a '|...|' escaped symbol returning the index after its closing bar, or -1 if unterminated.
+func xalDupSkipBar(s any, i any, n any) any {
+	if (i >= n) {
+		return -1
+	} else {
+		c := alAt(s, i)
+		if (c == 124) {
+			return alWrap((i + 1))
+		} else if (c == 92) {
+			if (alWrap((i + 1)) >= n) {
+				return -1
+			} else {
+				return xalDupSkipBar(s, alWrap((i + 2)), n)
+			}
+		} else {
+			return xalDupSkipBar(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Fast zero-AST depth-0 scanner extracting top-level `(def|defun|def-|defun-local name ...)` entries,
+// returning `(t . defs)` or `(nil . nil)` when rare escapes, `#(`, dotted pairs, dangling quotes, or syntax require full `parse-lisp` fallback.
+func xalDupFastLoop(s any, i any, n any, depth any, st any, isPub any, qp any, acc any) any {
+	if (i >= n) {
+		if ((depth == 0) && (!alTruthy(qp))) {
+			return alCons(true, reverse(acc))
+		} else {
+			return alCons(nil, nil)
+		}
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+			return xalDupFastLoop(s, bytesSkipWs(s, alWrap((i + 1))), n, depth, st, isPub, qp, acc)
+		} else if (c < 32) {
+			return alCons(nil, nil)
+		} else if (c == 59) {
+			nl := bytesFindByte(s, alWrap((i + 1)), 10)
+			return xalDupFastLoop(s, func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(), n, depth, st, isPub, qp, acc)
+		} else if (c == 34) {
+			ni := xalDupSkipStr(s, alWrap((i + 1)), n)
+			if (ni < 0) {
+				return alCons(nil, nil)
+			} else {
+				return xalDupFastLoop(s, ni, n, depth, func() any { if ((st == 1) || (st == 2)) { return 0 }; return st }(), func() any { if ((st == 1) || (st == 2)) { return nil }; return isPub }(), nil, acc)
+			}
+		} else if (c == 124) {
+			if ((st == 1) || (st == 2)) {
+				return alCons(nil, nil)
+			} else {
+				ni := xalDupSkipBar(s, alWrap((i + 1)), n)
+				if (ni < 0) {
+					return alCons(nil, nil)
+				} else {
+					return xalDupFastLoop(s, ni, n, depth, st, isPub, nil, acc)
+				}
+			}
+		} else if ((c == 39) || (c == 96)) {
+			if ((st == 1) || (st == 2) || (depth == 0)) {
+				return alCons(nil, nil)
+			} else {
+				return xalDupFastLoop(s, alWrap((i + 1)), n, depth, st, isPub, true, acc)
+			}
+		} else if (c == 44) {
+			if ((st == 1) || (st == 2) || (depth == 0)) {
+				return alCons(nil, nil)
+			} else {
+				ni := func() any { if ((alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) { return alWrap((i + 2)) }; return alWrap((i + 1)) }()
+				return xalDupFastLoop(s, ni, n, depth, st, isPub, true, acc)
+			}
+		} else if ((c == 35) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 40)) {
+			return alCons(nil, nil)
+		} else if (c == 40) {
+			if (depth == 0) {
+				return xalDupFastLoop(s, alWrap((i + 1)), n, 1, 1, nil, nil, acc)
+			} else {
+				return xalDupFastLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), 0, nil, nil, acc)
+			}
+		} else if (c == 41) {
+			if ((depth <= 0) || alTruthy(qp)) {
+				return alCons(nil, nil)
+			} else {
+				return xalDupFastLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), 0, nil, nil, acc)
+			}
+		} else {
+			e := bytesScanAtom(s, alWrap((i + 1)))
+			if ((alWrap((e - i)) == 1) && (c == 46)) {
+				return alCons(nil, nil)
+			} else if (st == 1) {
+				tok := stringDowncase(alSub(s, i, e))
+				if (alEqual(tok, "def") || alEqual(tok, "defun")) {
+					return xalDupFastLoop(s, e, n, depth, 2, true, nil, acc)
+				} else if (alEqual(tok, "def-") || alEqual(tok, "defun-local")) {
+					return xalDupFastLoop(s, e, n, depth, 2, nil, nil, acc)
+				} else {
+					return xalDupFastLoop(s, e, n, depth, 0, nil, nil, acc)
+				}
+			} else if (st == 2) {
+				nm := stringDowncase(alSub(s, i, e))
+				if ((alLen(nm) == 0) || (c == 35) || alEqual(nm, ".") || alEqual(nm, "nil") || ((c >= 48) && (c <= 57)) || (((c == 45) || (c == 43)) && (alLen(nm) > 1) && ((alAt(s, alWrap((i + 1))) == 46) || ((alAt(s, alWrap((i + 1))) >= 48) && (alAt(s, alWrap((i + 1))) <= 57))))) {
+					return alCons(nil, nil)
+				} else {
+					return xalDupFastLoop(s, e, n, depth, 0, nil, nil, alCons(alCons(nm, isPub), acc))
+				}
+			} else {
+				return xalDupFastLoop(s, e, n, depth, 0, nil, nil, acc)
+			}
+		}
+	}
+}
+
+// Extract top-level def entries using the zero-AST fast scanner, falling back to full `parse-lisp` on rare syntax.
+// !caps: !try
+func xalDupDefsForSrc(src any) any {
+	n := alLen(src)
+	start := xalSkipShebang(src, n)
+	fr := xalDupFastLoop(src, start, n, 0, 0, nil, nil, nil)
+	if alTruthy(alHead(fr)) {
+		return alTail(fr)
+	} else {
+		pr := xalDupParse(src)
+		if alTruthy(alHead(pr)) {
+			return xalDupExtractDefs(alTail(pr), nil)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Actor worker scanning manifest source files in parallel to extract top-level definition lists (catching I/O errors cleanly).
+// !caps: (!fs-ro !actors !try)
+func xalDupWorkerLoop(parent any) any {
+	cont := func() any {
+	__xar_msg := alRecv() // recv-match
+	if (__xar_msg == nil) {
+		return nil
+	} else {
+		job := __xar_msg
+		src := xalReadInput(alTail(job))
+		if (src == nil) {
+			send(parent, []any{alSym("err"), self(), alHead(job), alCat("Cannot read ", alTail(job))})
+		} else {
+			send(parent, []any{alSym("ok"), self(), alHead(job), xalDupDefsForSrc(src)})
+		}
+		return true
+	}
+}()
+	if alTruthy(cont) {
+		return xalDupWorkerLoop(parent)
+	} else {
+		return nil
+	}
+}
+
+// Spawn n actor workers for parallel duplicate-definition parsing.
+// !caps: (!fs-ro !actors !try)
+func xalSpawnDupWorkers(parent any, n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xalSpawnDupWorkers(parent, alWrap((n - 1)), alCons(spawn(xalDupWorkerLoop, []any{parent}), acc))
+	}
+}
+
+// Coordinator loop feeding indexed file paths to duplicate-scan workers, draining cleanly on worker errors.
+// !caps: !actors
+func xalDupPoolLoop(remJobs any, pending any, resMap any, firstErr any) (any, any) {
+	if (pending <= 0) {
+		return resMap, firstErr
+	} else {
+		msg := func() any {
+	__xar_msg := alRecv() // recv-match
+	if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("ok")) && true && true && true) {
+		wpid := alAt(__xar_msg, 1)
+		idx := alAt(__xar_msg, 2)
+		defs := alAt(__xar_msg, 3)
+		return []any{alSym("ok"), wpid, idx, defs}
+	} else if (alIsVec(__xar_msg) && (alLen(__xar_msg) == 4) && (alAt(__xar_msg, 0) == alSym("err")) && true && true && true) {
+		wpid := alAt(__xar_msg, 1)
+		idx := alAt(__xar_msg, 2)
+		err := alAt(__xar_msg, 3)
+		return []any{alSym("err"), wpid, idx, err}
+	} else {
+		return nil
+	}
+}()
+		tag := alAt(msg, 0)
+		wpid := alAt(msg, 1)
+		idx := alAt(msg, 2)
+		val := alAt(msg, 3)
+		nerr := func() any { if ((firstErr == nil) && alEq(tag, alSym("err"))) { return func() any { if stringp(val) { return val }; return formatSexp(val) }() }; return firstErr }()
+		nmap := func() any { if alEq(tag, alSym("ok")) { return alPut(resMap, idx, val) }; return resMap }()
+		if ((remJobs == nil) || (!(nerr == nil))) {
+			send(wpid, nil)
+			return xalDupPoolLoop(nil, alWrap((pending - 1)), nmap, nerr)
+		} else {
+			send(wpid, alHead(remJobs))
+			return xalDupPoolLoop(alTail(remJobs), pending, nmap, nerr)
+		}
+	}
+}
+
+// Merge one file's extracted `(name . is-pub)` list into `seen`, returning an error string on collision.
+func xalDupMergeOne(defs any, path any, seen any, strict any) any {
+	if (defs == nil) {
+		return seen
+	} else {
+		d := alHead(defs)
+		nm := alHead(d)
+		prev := alGet(seen, nm)
+		pubPath := func() any { if alTruthy(prev) { return alTail(prev) }; return nil }()
+		if (alTruthy(strict) && alTruthy(prev) && (!(alEqual(alHead(prev), path)))) {
+			return alCat("Duplicate definition of ", nm, " (in ", alHead(prev), " and ", path, ")")
+		} else if (alTruthy(alTail(d)) && alTruthy(pubPath) && (!(alEqual(pubPath, path)))) {
+			return alCat("Duplicate definition of ", nm, " (in ", pubPath, " and ", path, ")")
+		} else {
+			return xalDupMergeOne(alTail(defs), path, alPut(seen, nm, alCons(func() any { if alTruthy(prev) { return alHead(prev) }; return path }(), func() any { if alTruthy(alTail(d)) { return func() any { if alTruthy(pubPath) { return pubPath }; return path }() }; return pubPath }())), strict)
+		}
+	}
+}
+
+// Merge per-file extracted definition lists in deterministic manifest order to detect cross-file duplicates.
+func xalDupMergeAll(paths any, idx any, resMap any, seen any, strict any) any {
+	if (paths == nil) {
+		return nil
+	} else {
+		r := xalDupMergeOne(alGet(resMap, idx), alHead(paths), seen, strict)
+		if stringp(r) {
+			return r
+		} else {
+			return xalDupMergeAll(alTail(paths), alWrap((idx + 1)), resMap, r, strict)
+		}
+	}
+}
+
+// Check manifest source files for cross-file duplicate public definitions in parallel when workers > 1.
+// !caps: (!fs-ro !actors !try)
+func xalManifestDupErrPar(paths any, workers any) any {
+	if ((workers <= 1) || (paths == nil) || (alTail(paths) == nil)) {
+		return xalDupScanFiles(paths, map[any]any{}, nil)
+	} else {
+		jobs := xalMkIdxPathJobs(paths, 0, nil)
+		nw := xalMin2(workers, xalListLen(jobs))
+		pids := xalSpawnDupWorkers(self(), nw, nil)
+		rem, pend := xalDispatchInit(pids, jobs, 0)
+		resMap, werr := xalDupPoolLoop(rem, pend, map[any]any{}, nil)
+		if (!(werr == nil)) {
+			return alCat("Cannot read source during duplicate check: ", werr)
+		} else {
+			return xalDupMergeAll(paths, 0, resMap, map[any]any{}, nil)
+		}
 	}
 }
 
@@ -5780,6 +6167,41 @@ func xalDecPlanPaths(buf any, pos any, n any, rem any, cacheDir any, acc any) an
 	}
 }
 
+// Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification in parallel.
+// !caps: (!fs-ro !actors !try)
+func xalTryLoadPlanPar(key any, planPath any, mkey any, cacheDir any, workers any) any {
+	buf := xalReadAuthentic(key, planPath)
+	if (buf == nil) {
+		return alValues(nil, nil, nil, nil)
+	} else if (alLen(buf) < 76) {
+		panic("Truncated _plan_v2.bin header")
+	} else {
+		if ((alLen(buf) < 76) || (!(alTruthy(stringEqAt(buf, 0, "XPL2"))))) {
+			panic("Invalid _plan_v2.bin header")
+		} else if (!(alTruthy(stringEqAt(buf, 4, mkey)))) {
+			return alValues(nil, nil, nil, nil)
+		} else {
+			incStd := (!(xalReadU32At(buf, 68) == 0))
+			cnt := xalReadU32At(buf, 72)
+			if ((cnt < 0) || (cnt > 1000000)) {
+				panic("Invalid _plan_v2.bin entry count")
+			} else {
+				paths, ok := xalDecPlanPaths(buf, 76, alLen(buf), cnt, cacheDir, nil)
+				if (!alTruthy(ok)) {
+					return alValues(nil, nil, nil, nil)
+				} else {
+					raws, authentic := xalReadPlanObjectsPar(key, paths, workers)
+					if alTruthy(authentic) {
+						return alValues(true, incStd, paths, raws)
+					} else {
+						return alValues(nil, nil, nil, nil)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Authenticate _plan_v2.bin, match its manifest key, and verify every referenced .xao2 artifact passes HMAC verification.
 // !caps: (!fs-ro !try)
 func xalTryLoadPlan(key any, planPath any, mkey any, cacheDir any) any {
@@ -5789,7 +6211,6 @@ func xalTryLoadPlan(key any, planPath any, mkey any, cacheDir any) any {
 	} else if (alLen(buf) < 76) {
 		panic("Truncated _plan_v2.bin header")
 	} else {
-		st := nil
 		if ((alLen(buf) < 76) || (!(alTruthy(stringEqAt(buf, 0, "XPL2"))))) {
 			panic("Invalid _plan_v2.bin header")
 		} else if (!(alTruthy(stringEqAt(buf, 4, mkey)))) {
@@ -6298,35 +6719,196 @@ func xalXifPath(cacheDir any, compKey any, h16 any) any {
 	return xalPathJoin(cacheDir, alCat("xif_", xalHash16Multi([]any{compKey, "xif3", h16}), ".xif"))
 }
 
-// Probe HMAC-authenticated .xif interface files for all units and enqueue 'iface' compile jobs for misses.
+// Check whether a byte is a true parse-lisp delimiter (whitespace 9/10/13/32 or syntax delimiters).
+func xalPrescanDelimP(c any) any {
+	return ((c == 32) || (c == 10) || (c == 9) || (c == 13) || (c == 40) || (c == 41) || (c == 59) || (c == 34) || (c == 39) || (c == 44) || (c == 96))
+}
+
+// Scan end index of an unescaped Lisp atom token starting at i, stopping on true parse-lisp delimiters, escapes, or non-WS control bytes.
+func xalPrescanAtomEnd(s any, i any, n any) any {
+	if (i >= n) {
+		return i
+	} else {
+		c := alAt(s, i)
+		if (alTruthy(xalPrescanDelimP(c)) || (c < 32) || (c == 124) || (c == 92)) {
+			return i
+		} else {
+			return xalPrescanAtomEnd(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Test whether a top-level form head keyword requires XIF1 interface extraction.
+func xalIfaceHeadKwP(tok any) any {
+	return (alEqual(tok, "defmacro") || alEqual(tok, "module") || alEqual(tok, "struct") || alEqual(tok, "defstruct") || alEqual(tok, "data"))
+}
+
+// Conservatively scan source text to test whether xa-xao-iface could emit any non-empty triggers, metas, or sigs.
+func xalUnitMayHaveIfaceLoop(s any, i any, n any, depth any, hst any) any {
+	if (i >= n) {
+		return (!(depth == 0))
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+			return xalUnitMayHaveIfaceLoop(s, bytesSkipWs(s, alWrap((i + 1))), n, depth, hst)
+		} else if (c < 32) {
+			return true
+		} else if (c == 59) {
+			nl := bytesFindByte(s, alWrap((i + 1)), 10)
+			return xalUnitMayHaveIfaceLoop(s, func() any { if (nl < 0) { return n }; return alWrap((nl + 1)) }(), n, depth, hst)
+		} else if (c == 34) {
+			if ((hst >= 1) && (hst <= 4)) {
+				return true
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, xalMacSkipStr(s, alWrap((i + 1)), n), n, depth, func() any { if (hst == 5) { return 0 }; return hst }())
+			}
+		} else if (c == 124) {
+			if ((hst >= 1) && (hst <= 5)) {
+				return true
+			} else {
+				res := xalMacScanBar(s, alWrap((i + 1)), n, 0, true)
+				if alTruthy(alHead(res)) {
+					return true
+				} else {
+					return xalUnitMayHaveIfaceLoop(s, alTail(res), n, depth, 0)
+				}
+			}
+		} else if (c == 92) {
+			if ((hst >= 1) && (hst <= 5)) {
+				return true
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, bytesScanAtom(s, alWrap((i + 1))), n, depth, 0)
+			}
+		} else if ((c == 39) || (c == 96) || (c == 44)) {
+			if ((hst >= 1) && (hst <= 4)) {
+				return true
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, depth, 0)
+			}
+		} else if ((c == 35) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 40)) {
+			if ((hst >= 1) && (hst <= 4)) {
+				return true
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, depth, 0)
+			}
+		} else if (c == 40) {
+			if (depth == 0) {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, 1, 1)
+			} else if (hst == 1) {
+				return true
+			} else if (hst == 2) {
+				return true
+			} else if (hst == 3) {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), 4)
+			} else if (hst == 4) {
+				return true
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), 0)
+			}
+		} else if (c == 41) {
+			if (depth <= 0) {
+				return true
+			} else if ((depth == 2) && (hst == 4)) {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, 1, 5)
+			} else if (depth == 1) {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, 0, 0)
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, alWrap((depth - 1)), 0)
+			}
+		} else {
+			e := bytesScanAtom(s, alWrap((i + 1)))
+			if (((c == 100) || (c == 68)) && alTruthy(xalMacMatchAtP(s, i, n))) {
+				return true
+			} else if (hst == 1) {
+				tok := stringDowncase(alSub(s, i, e))
+				if alTruthy(xalIfaceHeadKwP(tok)) {
+					return true
+				} else if (alEqual(tok, "def") || alEqual(tok, "defun")) {
+					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 2)
+				} else {
+					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0)
+				}
+			} else if (hst == 2) {
+				return xalUnitMayHaveIfaceLoop(s, e, n, depth, 3)
+			} else if (hst == 3) {
+				if alEqual(stringDowncase(alSub(s, i, e)), "nil") {
+					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 5)
+				} else {
+					return true
+				}
+			} else if (hst == 4) {
+				if (c == 33) {
+					return true
+				} else {
+					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 4)
+				}
+			} else if (hst == 5) {
+				if ((alWrap((e - i)) == 2) && (c == 45) && (alAt(s, alWrap((i + 1))) == 62)) {
+					return true
+				} else {
+					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0)
+				}
+			} else {
+				return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0)
+			}
+		}
+	}
+}
+
+// Conservative fast check deciding whether a unit's source may have a non-empty XIF1 interface.
+func xalUnitMayHaveIfaceP(src any) any {
+	if (src == nil) {
+		return true
+	} else {
+		n := alLen(src)
+		return xalUnitMayHaveIfaceLoop(src, xalSkipShebang(src, n), n, 0, 0)
+	}
+}
+
+// Probe HMAC-authenticated .xif interface files (skipping provably empty interfaces) and enqueue 'iface' jobs for misses.
 // !caps: (!fs-ro !try)
 func xalXifCollectLoop(origPaths any, paths any, hashes any, sizes any, idx any, compKey any, cacheDir any, compilerBin any, secret any, jobsRev any, outRev any) (any, any) {
 	if (paths == nil) {
 		return reverse(jobsRev), reverse(outRev)
 	} else {
+		p := alHead(paths)
 		h16 := alHead(hashes)
 		xp := xalXifPath(cacheDir, compKey, h16)
 		txt := xalReadAuthentic(secret, xp)
-		jobs2 := func() any { if alTruthy(txt) { return jobsRev }; return alCons([]any{alSym("iface"), compilerBin, alHead(paths), nil, []any{cacheDir, idx, h16, alHead(origPaths)}, xp, alHead(sizes), secret}, jobsRev) }()
-		return xalXifCollectLoop(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, jobs2, alCons(xp, outRev))
+		if alTruthy(txt) {
+			return xalXifCollectLoop(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, jobsRev, alCons(xp, outRev))
+		} else {
+			src := xalReadMatchingSource(p, h16)
+			if ((!(src == nil)) && (!alTruthy(xalUnitMayHaveIfaceP(src)))) {
+				return xalXifCollectLoop(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, jobsRev, alCons(nil, outRev))
+			} else {
+				job := []any{alSym("iface"), compilerBin, p, nil, []any{cacheDir, idx, h16, alHead(origPaths)}, xp, alHead(sizes), secret}
+				return xalXifCollectLoop(alTail(origPaths), alTail(paths), alTail(hashes), alTail(sizes), alWrap((idx + 1)), compKey, cacheDir, compilerBin, secret, alCons(job, jobsRev), alCons(xp, outRev))
+			}
+		}
 	}
 }
 
-// Authenticate and parse every unit's .xif interface file into an index->interface map.
+// Authenticate and parse every unit's .xif interface file (or empty placeholder nil) into an index->interface map.
 // !caps: (!fs-ro !try)
 func xalXifLoadAll(xps any, secret any, idx any, acc any) (any, any) {
 	if (xps == nil) {
 		return acc, nil
 	} else {
-		txt := xalReadAuthentic(secret, alHead(xps))
-		if (txt == nil) {
-			return nil, alCat("Cannot read module interface: ", alHead(xps))
+		xp := alHead(xps)
+		if (xp == nil) {
+			return xalXifLoadAll(alTail(xps), secret, alWrap((idx + 1)), alPut(acc, idx, []any{nil, nil, nil}))
 		} else {
-			rec, perr := xalXifParse(txt)
-			if alTruthy(perr) {
-				return nil, alCat(perr, ": ", alHead(xps))
+			txt := xalReadAuthentic(secret, xp)
+			if (txt == nil) {
+				return nil, alCat("Cannot read module interface: ", xp)
 			} else {
-				return xalXifLoadAll(alTail(xps), secret, alWrap((idx + 1)), alPut(acc, idx, rec))
+				rec, perr := xalXifParse(txt)
+				if alTruthy(perr) {
+					return nil, alCat(perr, ": ", xp)
+				} else {
+					return xalXifLoadAll(alTail(xps), secret, alWrap((idx + 1)), alPut(acc, idx, rec))
+				}
 			}
 		}
 	}
@@ -6646,12 +7228,13 @@ func xalMacDelimP(c any) any {
 	return ((c <= 32) || (c == 40) || (c == 41) || (c == 59) || (c == 34) || (c == 39) || (c == 44) || (c == 96))
 }
 
-// Skip from ';' to the end of the line during defmacro prescanning.
+// Skip from ';' to the end of the line during defmacro prescanning using vectorized byte search.
 func xalMacSkipCmt(s any, i any, n any) any {
-	if ((i >= n) || (alAt(s, i) == 10)) {
-		return i
+	nl := bytesFindByte(s, i, 10)
+	if (nl < 0) {
+		return n
 	} else {
-		return xalMacSkipCmt(s, alWrap((i + 1)), n)
+		return nl
 	}
 }
 
@@ -6796,21 +7379,107 @@ func xalAnyHasDefmacroLoop(fstats any) (any, any) {
 	}
 }
 
-// Serialize all manifest unit sources as quoted S-expression strings and collect their SHA-256 digests for macro prelude extraction.
+// Serialize all manifest unit sources as quoted S-expression strings while retaining raw sources and precomputed SHA-256 digests.
 // !caps: (!fs-ro !try)
-func xalPackageUnitSrcsLoop(fstats any, acc any, shasRev any) (any, any, any) {
+func xalPackageUnitSrcsLoop(fstats any, acc any, shasRev any, srcsRev any) (any, any, any, any) {
 	if (fstats == nil) {
-		return bytesConcat(reverse(acc)), reverse(shasRev), nil
+		return bytesConcat(reverse(acc)), reverse(shasRev), reverse(srcsRev), nil
 	} else {
 		fs := alHead(fstats)
 		p := alAt(fs, 1)
 		h16 := alAt(fs, 4)
 		src := xalReadMatchingSource(p, h16)
 		if (src == nil) {
-			return nil, nil, alCat("Source changed during XAO build: ", p)
+			return nil, nil, nil, alCat("Source changed during XAO build: ", p)
 		} else {
-			return xalPackageUnitSrcsLoop(alTail(fstats), alCons("\n", alCons(formatSexp(src), acc)), alCons(xalSha256Hex(src), shasRev))
+			return xalPackageUnitSrcsLoop(alTail(fstats), alCons("\n", alCons(formatSexp(src), acc)), alCons(h16, shasRev), alCons(src, srcsRev))
 		}
+	}
+}
+
+// Extract all lowercase macro names defined inside parsed XAO macro prelude items, returning nil on non-standard items.
+func xalPreludeMacroNamesLoop(items any, acc any) any {
+	if (items == nil) {
+		return acc
+	} else {
+		it := alHead(items)
+		if (pairp(it) && symbolp(alHead(it))) {
+			tag := stringDowncase(alStr(alHead(it)))
+			if (alEqual(tag, "xao-pre-item") && pairp(alTail(it)) && pairp(alTail(alTail(it))) && (alTail(alTail(alTail(it))) == nil)) {
+				form := nth(2, it)
+				if (pairp(form) && symbolp(alHead(form)) && alEqual(stringDowncase(alStr(alHead(form))), "defmacro") && pairp(alTail(form)) && symbolp(nth(1, form))) {
+					return xalPreludeMacroNamesLoop(alTail(items), alPut(acc, stringDowncase(alStr(nth(1, form))), true))
+				} else {
+					return xalPreludeMacroNamesLoop(alTail(items), acc)
+				}
+			} else if alEqual(tag, "xao-pre-alias") {
+				return xalPreludeMacroNamesLoop(alTail(items), acc)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Parse cached macro prelude text into a lowercase macro-name set, or return nil to force conservative full expansion.
+// !caps: !try
+func xalPreludeMacroNames(preTxt any) any {
+	pr := xalDupParse(preTxt)
+	if alTruthy(alHead(pr)) {
+		return xalPreludeMacroNamesLoop(alTail(pr), map[any]any{})
+	} else {
+		return nil
+	}
+}
+
+// Conservatively scan a unit's source for defmacro/module/import/__xam_*/escapes/control bytes or any macro name in pmset.
+func xalUnitNeedsMexpLoop(s any, i any, n any, pmset any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+			return xalUnitNeedsMexpLoop(s, bytesSkipWs(s, alWrap((i + 1))), n, pmset)
+		} else if (c < 32) {
+			return true
+		} else if (c == 59) {
+			return xalUnitNeedsMexpLoop(s, xalMacSkipCmt(s, alWrap((i + 1)), n), n, pmset)
+		} else if (c == 34) {
+			return xalUnitNeedsMexpLoop(s, xalMacSkipStr(s, alWrap((i + 1)), n), n, pmset)
+		} else if ((c == 124) || (c == 92)) {
+			return true
+		} else if alTruthy(xalPrescanDelimP(c)) {
+			return xalUnitNeedsMexpLoop(s, alWrap((i + 1)), n, pmset)
+		} else {
+			e := xalPrescanAtomEnd(s, i, n)
+			if ((e < n) && ((alAt(s, e) == 124) || (alAt(s, e) == 92) || ((alAt(s, e) < 32) && (!((alAt(s, e) == 9) || (alAt(s, e) == 10) || (alAt(s, e) == 13)))))) {
+				return true
+			} else {
+				tok := stringDowncase(alSub(s, i, e))
+				tl := alLen(tok)
+				if (alEqual(tok, "defmacro") || alEqual(tok, "module") || alEqual(tok, "import")) {
+					return true
+				} else if ((tl >= 6) && alTruthy(stringEqAt(tok, 0, "__xam_"))) {
+					return true
+				} else if alHas(pmset, tok) {
+					return true
+				} else {
+					return xalUnitNeedsMexpLoop(s, e, n, pmset)
+				}
+			}
+		}
+	}
+}
+
+// Return true if a unit may require xa-xao-expand-unit against prelude macro set pmset (nil pmset forces conservative true).
+func xalUnitNeedsMexpP(src any, pmset any) any {
+	if ((pmset == nil) || (src == nil)) {
+		return true
+	} else {
+		n := alLen(src)
+		return xalUnitNeedsMexpLoop(src, xalSkipShebang(src, n), n, pmset)
 	}
 }
 
@@ -6819,11 +7488,11 @@ func xalXmePath(cacheDir any, compKey any, idx any, srcSha any, preSha any) any 
 	return xalPathJoin(cacheDir, alCat("xme_", xalSha256MultiHex([]any{compKey, "xme2", alStr(idx), srcSha, preSha}), ".xme"))
 }
 
-// Probe HMAC-authenticated .xme expanded units and enqueue parallel 'mexp' jobs for misses.
+// Probe HMAC-authenticated .xme expanded units (skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
 // !caps: (!fs-ro !try)
-func xalXmeCollectLoop(fstats any, srcShas any, prePath any, preSha any, compKey any, cacheDir any, compilerBin any, secret any, queued any, jobsRev any, pathsRev any) (any, any) {
+func xalXmeCollectLoop(fstats any, srcShas any, srcs any, pmset any, prePath any, preSha any, compKey any, cacheDir any, compilerBin any, secret any, queued any, jobsRev any, entriesRev any) (any, any) {
 	if (fstats == nil) {
-		return reverse(jobsRev), reverse(pathsRev)
+		return reverse(jobsRev), reverse(entriesRev)
 	} else {
 		fs := alHead(fstats)
 		idx := alAt(fs, 0)
@@ -6831,31 +7500,42 @@ func xalXmeCollectLoop(fstats any, srcShas any, prePath any, preSha any, compKey
 		sz := alAt(fs, 2)
 		h16 := alAt(fs, 4)
 		srcSha := alHead(srcShas)
-		xp := xalXmePath(cacheDir, compKey, idx, srcSha, preSha)
-		need := ((!(alHas(queued, xp))) && (!(alTruthy(xalAuthenticP(secret, xp)))))
-		queued2 := func() any { if alTruthy(need) { return alPut(queued, xp, true) }; return queued }()
-		jobs2 := func() any { if alTruthy(need) { return alCons([]any{alSym("mexp"), compilerBin, p, prePath, []any{cacheDir, idx, h16, srcSha, preSha, compKey}, xp, sz, secret}, jobsRev) }; return jobsRev }()
-		return xalXmeCollectLoop(alTail(fstats), alTail(srcShas), prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, alCons(xp, pathsRev))
-	}
-}
-
-// Authenticate and hash all cached .xme expanded unit files into effective fstats for downstream scanning and compilation.
-// !caps: (!fs-ro !try)
-func xalXmeLoadFstats(xps any, secret any, idx any, fstatsRev any) (any, any) {
-	if (xps == nil) {
-		return reverse(fstatsRev), nil
-	} else {
-		xp := alHead(xps)
-		txt := xalReadAuthentic(secret, xp)
-		if (txt == nil) {
-			return nil, alCat("Cannot read cached macro expansion: ", xp)
+		src := alHead(srcs)
+		if (!(alTruthy(xalUnitNeedsMexpP(src, pmset)))) {
+			return xalXmeCollectLoop(alTail(fstats), alTail(srcShas), alTail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued, jobsRev, alCons(alCons(nil, fs), entriesRev))
 		} else {
-			return xalXmeLoadFstats(alTail(xps), secret, alWrap((idx + 1)), alCons([]any{idx, xp, alLen(txt), 0, xalHash16(txt)}, fstatsRev))
+			xp := xalXmePath(cacheDir, compKey, idx, srcSha, preSha)
+			need := ((!(alHas(queued, xp))) && (!(alTruthy(xalAuthenticP(secret, xp)))))
+			queued2 := func() any { if alTruthy(need) { return alPut(queued, xp, true) }; return queued }()
+			jobs2 := func() any { if alTruthy(need) { return alCons([]any{alSym("mexp"), compilerBin, p, prePath, []any{cacheDir, idx, h16, srcSha, preSha, compKey}, xp, sz, secret}, jobsRev) }; return jobsRev }()
+			return xalXmeCollectLoop(alTail(fstats), alTail(srcShas), alTail(srcs), pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, queued2, jobs2, alCons(alCons(true, xp), entriesRev))
 		}
 	}
 }
 
-// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand all units in parallel (.xme).
+// Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly.
+// !caps: (!fs-ro !try)
+func xalXmeLoadFstats(entries any, secret any, idx any, pathsRev any, fstatsRev any) (any, any, any) {
+	if (entries == nil) {
+		return reverse(pathsRev), reverse(fstatsRev), nil
+	} else {
+		ent := alHead(entries)
+		if (alHead(ent) == nil) {
+			fs := alTail(ent)
+			return xalXmeLoadFstats(alTail(entries), secret, alWrap((idx + 1)), alCons(alAt(fs, 1), pathsRev), alCons(fs, fstatsRev))
+		} else {
+			xp := alTail(ent)
+			txt := xalReadAuthentic(secret, xp)
+			if (txt == nil) {
+				return nil, nil, alCat("Cannot read cached macro expansion: ", xp)
+			} else {
+				return xalXmeLoadFstats(alTail(entries), secret, alWrap((idx + 1)), alCons(xp, pathsRev), alCons([]any{idx, xp, alLen(txt), 0, xalHash16(txt)}, fstatsRev))
+			}
+		}
+	}
+}
+
+// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme).
 // !caps: (!io !fs !exec !actors !try)
 func xalPrepareMacroFstats(userPaths any, fstats any, compKey any, cacheDir any, compilerBin any, secret any, nw any) any {
 	hasMac, herr := xalAnyHasDefmacroLoop(fstats)
@@ -6864,7 +7544,7 @@ func xalPrepareMacroFstats(userPaths any, fstats any, compKey any, cacheDir any,
 	} else if (hasMac == nil) {
 		return alValues(userPaths, fstats, nil)
 	} else {
-		allSrc, srcShas, cerr := xalPackageUnitSrcsLoop(fstats, nil, nil)
+		allSrc, srcShas, srcs, cerr := xalPackageUnitSrcsLoop(fstats, nil, nil, nil)
 		if alTruthy(cerr) {
 			return alValues(nil, nil, cerr)
 		} else {
@@ -6925,16 +7605,17 @@ func xalPrepareMacroFstats(userPaths any, fstats any, compKey any, cacheDir any,
 								} else if (!(alTruthy(alAt(preRes, 1)))) {
 									return alValues(nil, nil, alCat("Failed writing macro prelude cache: ", prePath))
 								} else {
-									jobs, xps := xalXmeCollectLoop(fstats, srcShas, prePath, preSha, compKey, cacheDir, compilerBin, secret, map[any]any{}, nil, nil)
+									pmset := xalPreludeMacroNames(preTxt)
+									jobs, entries := xalXmeCollectLoop(fstats, srcShas, srcs, pmset, prePath, preSha, compKey, cacheDir, compilerBin, secret, map[any]any{}, nil, nil)
 									jerr := xalRunCompileJobs(jobs, nw)
 									if alTruthy(jerr) {
 										return alValues(nil, nil, jerr)
 									} else {
-										effFstats, lerr := xalXmeLoadFstats(xps, secret, 0, nil)
+										effPaths, effFstats, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil)
 										if alTruthy(lerr) {
 											return alValues(nil, nil, lerr)
 										} else {
-											return alValues(xps, effFstats, nil)
+											return alValues(effPaths, effFstats, nil)
 										}
 									}
 								}
@@ -7154,7 +7835,7 @@ func xalNormTarget(tgt any) any {
 	}
 }
 
-// Top-level incremental manifest builder: validate target/cache/key/aliases, snapshot the compiler binary privately, and run the build pipeline.
+// Top-level incremental manifest builder: validate target/cache/key, retain compiler bytes in RAM for TOCTOU-free lazy snapshotting, and run the build pipeline.
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any) (any, any) {
 	ntgt := xalNormTarget(func() any { if ((target == nil) || alEqual(target, "")) { return "x86_64-linux" }; return target }())
@@ -7173,32 +7854,8 @@ func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cache
 				if alTruthy(serr) {
 					return nil, serr
 				} else {
-					planPath := xalPathJoin(privateDir, xalPlanFileNameFor(ntgt))
-					calias, cerr := xalOutputCacheAlias(outElf, privateDir, keyPath, planPath, nil)
-					if alTruthy(cerr) {
-						return nil, cerr
-					} else if alTruthy(calias) {
-						return nil, calias
-					} else {
-						dir, err := xalOutputStaging(outElf)
-						if alTruthy(err) {
-							return nil, err
-						} else {
-							snapshot := xalPathJoin(dir, "compiler")
-							key := xalCompilerCacheKey(ntgt, bytes)
-							written := xaTry(func() any {
-	return bytesWriteFile(bytes, snapshot, 448)
-})
-							if alEq(alAt(written, 0), alSym("ok")) {
-								stats, buildErr := xalBuildManifestPrivate(manifestPath, outElf, []any{snapshot, key, compilerBin, secret, ntgt, keyPath, dir}, privateDir, wbPair)
-								xalRmTempDir(dir)
-								return stats, buildErr
-							} else {
-								xalRmTempDir(dir)
-								return nil, "Cannot write the native compiler snapshot"
-							}
-						}
-					}
+					key := xalCompilerCacheKey(ntgt, bytes)
+					return xalBuildManifestPrivate(manifestPath, outElf, []any{nil, key, compilerBin, secret, ntgt, keyPath, nil, bytes}, privateDir, wbPair)
 				}
 			}
 		}
@@ -7306,7 +7963,61 @@ func xalIncrPipeline(userPaths any, fstats any, rtX2 any, rtHit any, rtSeqJob an
 	}
 }
 
-// Run an incremental manifest build using a private compiler snapshot, checking aliases/duplicates, trying the XPL2 plan fast path, and linking.
+// Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
+// !caps: (!io !fs !exec !actors !try)
+func xalRunMissBuild(userPaths any, fstats any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any) any {
+	rtX2 := xalPathJoin(cacheDir, alCat("_runtime_", compKey, ".xao2"))
+	rtHit := xalAuthenticP(secret, rtX2)
+	rtEntry := func() any { if alTruthy(isA64) { return "xa-compile-rt-xao-a64" }; return "xa-compile-rt-xao" }()
+	rtJob := func() any { if (!alTruthy(rtHit)) { return []any{alSym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000, secret} }; return nil }()
+	rtPid := func() any { if (alTruthy(rtJob) && (nw > 1)) { return spawn(xalRtCompileWorker, []any{self(), rtJob}) }; return nil }()
+	rtSeqJob := func() any { if (alTruthy(rtJob) && (nw <= 1)) { return rtJob }; return nil }()
+	pres := xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0)
+	rtErr := xalJoinRtActor(rtPid)
+	pipeErr := alAt(pres, 4)
+	if alTruthy(pipeErr) {
+		return alValues(nil, pipeErr)
+	} else if alTruthy(rtErr) {
+		return alValues(nil, rtErr)
+	} else {
+		allX2s := alAt(pres, 0)
+		meta := alAt(pres, 1)
+		scanNs := alAt(pres, 2)
+		compNs := alWrap((sysTimeNs() - alAt(pres, 3)))
+		_sp := xalSavePlan(secret, planPath, mkey, alAt(meta, 5), allX2s)
+		return xalFinishBuild(allX2s, nil, meta, tTot0, scanNs, compNs)
+	}
+}
+
+// Materialize the in-memory compiler bytes into a private staging snapshot only on plan miss, then run the build and clean up.
+// !caps: (!io !fs !exec !actors !try)
+func xalRunMissWithCompiler(userPaths any, fstats any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compBytes any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any) any {
+	if (!(compilerBin == nil)) {
+		return xalRunMissBuild(userPaths, fstats, mkey, planPath, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0)
+	} else if (compBytes == nil) {
+		return alValues(nil, "Cannot write the native compiler snapshot")
+	} else {
+		dir, err := xalOutputStaging(outElf)
+		if alTruthy(err) {
+			return alValues(nil, err)
+		} else {
+			snapshot := xalPathJoin(dir, "compiler")
+			written := xaTry(func() any {
+	return bytesWriteFile(compBytes, snapshot, 448)
+})
+			if alEq(alAt(written, 0), alSym("ok")) {
+				stats, buildErr := xalRunMissBuild(userPaths, fstats, mkey, planPath, manifestPath, outElf, snapshot, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0)
+				xalRmTempDir(dir)
+				return alValues(stats, buildErr)
+			} else {
+				xalRmTempDir(dir)
+				return alValues(nil, "Cannot write the native compiler snapshot")
+			}
+		}
+	}
+}
+
+// Run an incremental manifest build using a private compiler snapshot (lazy on plan hit), checking aliases, trying the XPL2 plan fast path, and linking.
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildManifestPrivate(manifestPath any, outElf any, compiler any, cacheDir any, wbPair any) any {
 	workers := alHead(wbPair)
@@ -7319,6 +8030,7 @@ func xalBuildManifestPrivate(manifestPath any, outElf any, compiler any, cacheDi
 	rawTarget := func() any { if (alLen(compiler) > 4) { return alAt(compiler, 4) }; return "x86_64-linux" }()
 	keyPath := func() any { if (alLen(compiler) > 5) { return alAt(compiler, 5) }; return nil }()
 	stagingDir := func() any { if (alLen(compiler) > 6) { return alAt(compiler, 6) }; return nil }()
+	compBytes := func() any { if (alLen(compiler) > 7) { return alAt(compiler, 7) }; return nil }()
 	target := xalNormTarget(func() any { if ((rawTarget == nil) || alEqual(rawTarget, "")) { return "x86_64-linux" }; return rawTarget }())
 	isA64 := alEqual(target, "aarch64-linux")
 	if (target == nil) {
@@ -7339,11 +8051,8 @@ func xalBuildManifestPrivate(manifestPath any, outElf any, compiler any, cacheDi
 		} else {
 			userPaths, merr := xalReadManifest(manifestPath)
 			alias, aliasErr := func() any { if (!alTruthy(merr)) { return xalOutputInputAlias(outElf, alCons(compilerLabel, alCons(manifestPath, userPaths))) }; return alValues(nil, nil) }()
-			dupErr := func() any { if alTruthy(merr) { return nil }; return xalManifestDupErr(userPaths) }()
 			if alTruthy(merr) {
 				return alValues(nil, merr)
-			} else if stringp(dupErr) {
-				return alValues(nil, dupErr)
 			} else if alTruthy(aliasErr) {
 				return alValues(nil, aliasErr)
 			} else if alTruthy(alias) {
@@ -7355,33 +8064,18 @@ func xalBuildManifestPrivate(manifestPath any, outElf any, compiler any, cacheDi
 				} else {
 					nUser := xalListLen(userPaths)
 					mkey := xalManifestKey(compKey, fstats)
-					planOk, pIncStd, pX2s, pRaws := xalTryLoadPlan(secret, planPath, mkey, cacheDir)
+					planOk, pIncStd, pX2s, pRaws := xalTryLoadPlanPar(secret, planPath, mkey, cacheDir, nw)
 					if alTruthy(planOk) {
 						scanNs := alWrap((sysTimeNs() - tScan0))
 						nAll := xalListLen(pX2s)
 						meta := []any{outElf, manifestPath, compilerLabel, cacheDir, nUser, pIncStd, nAll, 0, nUser, 0, true, true, nw, bssSize, secret}
 						return xalFinishBuild(pX2s, pRaws, meta, tTot0, scanNs, 0)
 					} else {
-						rtX2 := xalPathJoin(cacheDir, alCat("_runtime_", compKey, ".xao2"))
-						rtHit := xalAuthenticP(secret, rtX2)
-						rtEntry := func() any { if alTruthy(isA64) { return "xa-compile-rt-xao-a64" }; return "xa-compile-rt-xao" }()
-						rtJob := func() any { if (!alTruthy(rtHit)) { return []any{alSym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000, secret} }; return nil }()
-						rtPid := func() any { if (alTruthy(rtJob) && (nw > 1)) { return spawn(xalRtCompileWorker, []any{self(), rtJob}) }; return nil }()
-						rtSeqJob := func() any { if (alTruthy(rtJob) && (nw <= 1)) { return rtJob }; return nil }()
-						pres := xalIncrPipeline(userPaths, fstats, rtX2, rtHit, rtSeqJob, manifestPath, outElf, compilerBin, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tScan0)
-						rtErr := xalJoinRtActor(rtPid)
-						pipeErr := alAt(pres, 4)
-						if alTruthy(pipeErr) {
-							return alValues(nil, pipeErr)
-						} else if alTruthy(rtErr) {
-							return alValues(nil, rtErr)
+						dupErr := xalManifestDupErrPar(userPaths, nw)
+						if stringp(dupErr) {
+							return alValues(nil, dupErr)
 						} else {
-							allX2s := alAt(pres, 0)
-							meta := alAt(pres, 1)
-							scanNs := alAt(pres, 2)
-							compNs := alWrap((sysTimeNs() - alAt(pres, 3)))
-							_sp := xalSavePlan(secret, planPath, mkey, alAt(meta, 5), allX2s)
-							return xalFinishBuild(allX2s, nil, meta, tTot0, scanNs, compNs)
+							return xalRunMissWithCompiler(userPaths, fstats, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0)
 						}
 					}
 				}

@@ -2818,38 +2818,57 @@
                                (cons (cons bn (list 0 0 0)) env)
                                (cons (cons bn 0) fix)))))))
 
+;; Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once.
+(def xa-pick-free-scratch-pair (cands env first-free)
+  (if (null cands)
+    (cons first-free nil)
+    (let ((r (car cands)))
+      (if (null (xa-env-uses-reg-p env r))
+        (let ((ff (if (null first-free) r first-free)))
+          (if (not (equal r 8))
+            (cons ff r)
+            (xa-pick-free-scratch-pair (cdr cands) env ff)))
+        (xa-pick-free-scratch-pair (cdr cands) env first-free)))))
+
+;; Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+(def xa-cg-let-scratch-res (vname isfix sreg acc rembnds body outerctx tailo2 mod)
+  (let ((boxed (xa-fnctx-xfcboxed outerctx)))
+    (if (or (not (null (xa-avl-get vname boxed)))
+          (xa-acc-any-boxed-p acc boxed)
+          (xa-bnds-any-boxed-p rembnds boxed))
+      nil
+      (let* ((wl1 (xa-o2-cf2-push-nontail (xa-bnds-rhss rembnds nil) outerctx nil))
+             (p1 (xa-env-add-acc-sibs (reverse acc) (xa-fnctx-xfcenv outerctx) (xa-fnctx-xfcfix outerctx)))
+             (nenv1 (cons (cons vname (list 0 sreg 0)) (car p1)))
+             (nfix1 (cons (cons vname isfix) (cdr p1)))
+             (p2 (xa-env-add-bnd-sibs rembnds nenv1 nfix1))
+             (chkctx (xa-ctx-with-fix (xa-ctx-with-env outerctx (car p2)) (cdr p2)))
+             (wl2 (xa-o2-cf2-push-seq body chkctx tailo2 wl1))
+             (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl outerctx)) 0)) (xa-fnctx-xfcfn outerctx) "")))
+        (xa-o2-cf-ext-loop wl2 selffn t mod 'safe)))))
+
 ;; Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body.
 (def xa-cg-let-scratch-ok-p (vname isfix sreg acc rembnds body outerctx tailo2 mod)
   (if (null sreg)
     nil
-    (let ((boxed (xa-fnctx-xfcboxed outerctx)))
-      (if (or (not (null (xa-avl-get vname boxed)))
-            (xa-acc-any-boxed-p acc boxed)
-            (xa-bnds-any-boxed-p rembnds boxed))
-        nil
-        (let* ((wl1 (xa-o2-cf2-push-nontail (xa-bnds-rhss rembnds nil) outerctx nil))
-               (p1 (xa-env-add-acc-sibs (reverse acc) (xa-fnctx-xfcenv outerctx) (xa-fnctx-xfcfix outerctx)))
-               (nenv1 (cons (cons vname (list 0 sreg 0)) (car p1)))
-               (nfix1 (cons (cons vname isfix) (cdr p1)))
-               (p2 (xa-env-add-bnd-sibs rembnds nenv1 nfix1))
-               (chkctx (xa-ctx-with-fix (xa-ctx-with-env outerctx (car p2)) (cdr p2)))
-               (wl2 (xa-o2-cf2-push-seq body chkctx tailo2 wl1))
-               (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl outerctx)) 0)) (xa-fnctx-xfcfn outerctx) ""))
-               (res (xa-o2-cf-ext-loop wl2 selffn t mod 'safe)))
-          (cond
-            ((null res) nil)
-            ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
-            (t t)))))))
+    (let ((res (xa-cg-let-scratch-res vname isfix sreg acc rembnds body outerctx tailo2 mod)))
+      (cond
+        ((null res) nil)
+        ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
+        (t t)))))
 
 ;; Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope.
 (def xa-cg-let-pick-scratch (cands vname isfix acc rembnds body outerctx tailo2 mod)
-  (if (null cands)
-    nil
-    (let ((r (car cands)))
-      (if (and (null (xa-env-uses-reg-p (xa-fnctx-xfcenv outerctx) r))
-               (xa-cg-let-scratch-ok-p vname isfix r acc rembnds body outerctx tailo2 mod))
-        r
-        (xa-cg-let-pick-scratch (cdr cands) vname isfix acc rembnds body outerctx tailo2 mod)))))
+  (let* ((fp (xa-pick-free-scratch-pair cands (xa-fnctx-xfcenv outerctx) nil))
+         (ff (car fp))
+         (fn8 (cdr fp)))
+    (if (null ff)
+      nil
+      (let ((res (xa-cg-let-scratch-res vname isfix ff acc rembnds body outerctx tailo2 mod)))
+        (cond
+          ((null res) nil)
+          ((equal res 'dyn-cca) fn8)
+          (t ff))))))
 
 ;; Evaluate parallel `let` binding RHSs into callee-saved regs, reclaimed tail regs, call-free scratch regs, or stack spill slots.
 (def xa-cg-let-eval (bnds outerctx ctx mod acc tailo2 allowscr body)
@@ -3010,34 +3029,41 @@
          (ctx3 (let ((__rec (car rb))) (xa-fnctx-upd __rec :env savedenv :slot savedslot :freeregs savedregs :fix savedfix))))
     (cons ctx3 (cdr rb))))
 
+;; Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+(def xa-cg-letstar-scratch-res (vname isfix sreg rembnds body ctx tailo2 mod)
+  (let ((boxed (xa-fnctx-xfcboxed ctx)))
+    (if (or (not (null (xa-avl-get vname boxed)))
+            (xa-bnds-any-boxed-p rembnds boxed))
+      nil
+      (let* ((nenv (cons (cons vname (list 0 sreg 0)) (xa-fnctx-xfcenv ctx)))
+             (nfix (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
+             (chkctx (xa-ctx-with-fix (xa-ctx-with-env ctx nenv) nfix))
+             (wexpr (list 'let* rembnds (cons 'progn body)))
+             (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl ctx)) 0)) (xa-fnctx-xfcfn ctx) "")))
+        (xa-o2-cf-ext-loop (list (list wexpr chkctx tailo2)) selffn t mod 'safe)))))
+
 ;; Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
 (def xa-cg-letstar-scratch-ok-p (vname isfix sreg rembnds body ctx tailo2 mod)
   (if (null sreg)
     nil
-    (let ((boxed (xa-fnctx-xfcboxed ctx)))
-      (if (or (not (null (xa-avl-get vname boxed)))
-              (xa-bnds-any-boxed-p rembnds boxed))
-        nil
-        (let* ((nenv (cons (cons vname (list 0 sreg 0)) (xa-fnctx-xfcenv ctx)))
-               (nfix (cons (cons vname isfix) (xa-fnctx-xfcfix ctx)))
-               (chkctx (xa-ctx-with-fix (xa-ctx-with-env ctx nenv) nfix))
-               (wexpr (list 'let* rembnds (cons 'progn body)))
-               (selffn (if (and tailo2 (> (len (xa-fnctx-xfcbodylbl ctx)) 0)) (xa-fnctx-xfcfn ctx) ""))
-               (res (xa-o2-cf-ext-loop (list (list wexpr chkctx tailo2)) selffn t mod 'safe)))
-          (cond
-            ((null res) nil)
-            ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
-            (t t)))))))
+    (let ((res (xa-cg-letstar-scratch-res vname isfix sreg rembnds body ctx tailo2 mod)))
+      (cond
+        ((null res) nil)
+        ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
+        (t t)))))
 
 ;; Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
 (def xa-cg-letstar-pick-scratch (cands vname isfix rembnds body ctx tailo2 mod)
-  (if (null cands)
-    nil
-    (let ((r (car cands)))
-      (if (and (null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) r))
-               (xa-cg-letstar-scratch-ok-p vname isfix r rembnds body ctx tailo2 mod))
-        r
-        (xa-cg-letstar-pick-scratch (cdr cands) vname isfix rembnds body ctx tailo2 mod)))))
+  (let* ((fp (xa-pick-free-scratch-pair cands (xa-fnctx-xfcenv ctx) nil))
+         (ff (car fp))
+         (fn8 (cdr fp)))
+    (if (null ff)
+      nil
+      (let ((res (xa-cg-letstar-scratch-res vname isfix ff rembnds body ctx tailo2 mod)))
+        (cond
+          ((null res) nil)
+          ((equal res 'dyn-cca) fn8)
+          (t ff))))))
 
 ;; Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
 (def xa-cg-letstar-loop (bnds tailo2 allowscr body ctx mod)

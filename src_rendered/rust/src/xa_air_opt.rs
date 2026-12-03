@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 282 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -734,15 +734,43 @@ pub fn xa_air_opt_all_dsts_unused_p(dsts: Val, uses_m: Val) -> Val {
     }
 }
 
-/// Increments use counts in the live use-count map for each SSA variable referenced by an op.
+/// Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list.
+pub fn xa_air_opt_count_uses_ops(wl: Val, uses_m: Val) -> Val {
+    if wl.is_none() {
+        uses_m
+    } else {
+        let op = head(wl);
+        let rem = tail(wl);
+        let tag = xa_air_v_op_tag(op);
+        if al_eq(tag, sym("var")) {
+            let v = xa_air_v_op_arg1(op);
+            let c0 = uses_m.get(v);
+            let c = (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) });
+            xa_air_opt_count_uses_ops(rem, map_put(uses_m, v, c))
+        } else if al_eq(tag, sym("blk-ref")) {
+            xa_air_opt_count_uses_ops(xa_rev_prepend(xa_air_v_op_arg2(op), rem), uses_m)
+        } else if al_eq(tag, sym("sw-arm")) {
+            let bref = xa_air_v_op_arg2(op);
+            if al_eq(xa_air_v_op_tag(bref), sym("blk-ref")) {
+                xa_air_opt_count_uses_ops(xa_rev_prepend(xa_air_v_op_arg2(bref), rem), uses_m)
+            } else {
+                xa_air_opt_count_uses_ops(rem, uses_m)
+            }
+        } else {
+            xa_air_opt_count_uses_ops(rem, uses_m)
+        }
+    }
+}
+
+/// Increments SSA variable use counts in a map for every variable in `vars`.
 pub fn xa_air_opt_inc_vars_uses(vars: Val, uses_m: Val) -> Val {
     if vars.is_none() {
         uses_m
     } else {
         let v = head(vars);
-        let c0 = xa_sb_get_val(v, uses_m);
+        let c0 = uses_m.get(v);
         let c = (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) });
-        xa_air_opt_inc_vars_uses(tail(vars), xa_sb_put(v, c, uses_m))
+        xa_air_opt_inc_vars_uses(tail(vars), map_put(uses_m, v, c))
     }
 }
 
@@ -753,22 +781,21 @@ pub fn xa_air_opt_dec_vars_uses(vars: Val, uses_m: Val) -> Val {
         uses_m
     } else {
         let v = head(vars);
-        let c = xa_sb_get_val(v, uses_m);
+        let c = uses_m.get(v);
         if c.is_none() {
             xa_air_opt_dec_vars_uses(tail(vars), uses_m)
         } else {
-            xa_air_opt_dec_vars_uses(tail(vars), (if (c <= 1) { map_del(uses_m, v) } else { xa_sb_put(v, al_wrap((c - 1)), uses_m) }))
+            xa_air_opt_dec_vars_uses(tail(vars), (if (c <= 1) { map_del(uses_m, v) } else { map_put(uses_m, v, al_wrap((c - 1))) }))
         }
     }
 }
 
-/// Accumulates SSA variable use counts across all instructions in a basic block.
+/// Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation.
 pub fn xa_air_opt_count_uses_insts(insts: Val, i: Val, n: Val, uses_m: Val) -> Val {
     if (i >= n) {
         uses_m
     } else {
-        let vars = xa_air_v_inst_vars(al_vec_ref(insts, i));
-        xa_air_opt_count_uses_insts(insts, al_wrap((i + 1)), n, xa_air_opt_inc_vars_uses(vars, uses_m))
+        xa_air_opt_count_uses_insts(insts, al_wrap((i + 1)), n, xa_air_opt_count_uses_ops(xa_air_inst_args(al_vec_ref(insts, i)), uses_m))
     }
 }
 
@@ -781,7 +808,7 @@ pub fn xa_air_opt_count_uses_blks(blocks: Val, b: Val, nb: Val, uses_m: Val) -> 
         let insts = xa_air_blk_insts(blk);
         let u1 = xa_air_opt_count_uses_insts(insts, 0, insts.len(), uses_m);
         let term = xa_air_blk_term(blk);
-        let u2 = (if term.is_none() { u1 } else { xa_air_opt_inc_vars_uses(xa_air_v_term_vars(term), u1) });
+        let u2 = (if term.is_none() { u1 } else { xa_air_opt_count_uses_ops(xa_air_term_args(term), u1) });
         xa_air_opt_count_uses_blks(blocks, al_wrap((b + 1)), nb, u2)
     }
 }
@@ -789,7 +816,7 @@ pub fn xa_air_opt_count_uses_blks(blocks: Val, b: Val, nb: Val, uses_m: Val) -> 
 /// Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
 pub fn xa_air_opt_dce_filter_rev(insts: Val, i: Val, uses_m: Val, acc: Val, changed: Val) -> Val {
     if (i < 0) {
-        vec![xa_air_list_to_vec(acc), uses_m, changed]
+        vec![(if al_truthy(changed) { xa_air_list_to_vec(acc) } else { insts }), uses_m, changed]
     } else {
         let ins = al_vec_ref(insts, i);
         if al_truthy(xa_air_opt_dce_droppable_p(ins, uses_m)) {

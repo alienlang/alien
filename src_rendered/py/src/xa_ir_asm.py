@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 476 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 481 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -6342,6 +6342,57 @@ def xa_stream_resolve_ref(el, rem, tbl, out):
     pk = xa_pk_u32(rel)
     return xa_stream_resolve_loop(rem, tbl, cons(pk, out))
 
+# Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+def xa_stream_resolve_chunk_task(task):
+    return xa_stream_resolve_chunk(head(task), tail(task))
+
+# Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+def xa_stream_collect_vec_tasks(revacc, tbl, cnt, acc):
+    if (revacc is None):
+        return cons(cnt, acc)
+    else:
+        el = head(revacc)
+        if vecp(el):
+            return xa_stream_collect_vec_tasks(tail(revacc), tbl, al_wrap((cnt + 1)), cons(cons(el, tbl), acc))
+        else:
+            return xa_stream_collect_vec_tasks(tail(revacc), tbl, cnt, acc)
+
+# Convert a list of tasks into a vector for `pmap-vec`.
+def xa_stream_tasks_to_vec(xs):
+    if (xs is None):
+        return []
+    else:
+        return vec(*xs)
+
+# Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+def xa_stream_resolve_par_loop(revacc, tbl, res_vec, vidx, out):
+    if (revacc is None):
+        return out
+    else:
+        el = head(revacc)
+        if pairp(el):
+            lbl = head(el)
+            dst = xa_lookup_label(lbl, tbl)
+            nxt = tail(el)
+            rel = xa_chk_i32_lbl(al_wrap((dst - nxt)), lbl)
+            pk = xa_pk_u32(rel)
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(pk, out))
+        elif vecp(el):
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, al_wrap((vidx + 1)), cons(al_at(res_vec, vidx), out))
+        else:
+            return xa_stream_resolve_par_loop(tail(revacc), tbl, res_vec, vidx, cons(el, out))
+
+# Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
+def xa_stream_resolve_all(revacc, tbl):
+    vc = xa_stream_collect_vec_tasks(revacc, tbl, 0, None)
+    cnt = head(vc)
+    if (cnt >= 4):
+        tasks = xa_stream_tasks_to_vec(reverse(tail(vc)))
+        res_vec = pmap_vec(xa_stream_resolve_chunk_task, tasks)
+        return xa_stream_resolve_par_loop(revacc, tbl, res_vec, 0, None)
+    else:
+        return xa_stream_resolve_loop(revacc, tbl, None)
+
 # Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 def xa_stream_resolve_loop(revacc, tbl, out):
     if (revacc is None):
@@ -6379,7 +6430,7 @@ def xa_stream_finish_elf(sst, rtdata, udata, bsssize):
     r4 = xa_push_zeros_raw(padlen, codeacc)
     r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, r4)
     r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a)
-    bodychunks = xa_stream_resolve_loop(r5, tbl3, None)
+    bodychunks = xa_stream_resolve_all(r5, tbl3)
     h0 = xa_push_elf_ehdr_raw(entry, None)
     h1 = xa_push_elf_phdr_raw(5, 0, vbase, codeend, codeend, h0)
     h2 = xa_push_elf_phdr_raw(6, dataoff, datavaddr, datasz, dmemsz, h1)

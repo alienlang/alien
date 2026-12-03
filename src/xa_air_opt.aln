@@ -557,14 +557,36 @@
     ((xa-sb-has-p (xa-air-v-dst-name (car dsts)) uses-m) nil)
     (t (xa-air-opt-all-dsts-unused-p (cdr dsts) uses-m))))
 
-;; Increments use counts in the live use-count map for each SSA variable referenced by an op.
+;; Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list.
+(def xa-air-opt-count-uses-ops (wl uses-m)
+  (if (null wl)
+    uses-m
+    (let* ((op (car wl))
+           (rem (cdr wl))
+           (tag (xa-air-v-op-tag op)))
+      (cond
+        ((eq tag 'var)
+         (let* ((v (xa-air-v-op-arg1 op))
+                (c0 (get uses-m v))
+                (c (if (null c0) 1 (fx+ c0 1))))
+           (xa-air-opt-count-uses-ops rem (put uses-m v c))))
+        ((eq tag 'blk-ref)
+         (xa-air-opt-count-uses-ops (xa-rev-prepend (xa-air-v-op-arg2 op) rem) uses-m))
+        ((eq tag 'sw-arm)
+         (let ((bref (xa-air-v-op-arg2 op)))
+           (if (eq (xa-air-v-op-tag bref) 'blk-ref)
+             (xa-air-opt-count-uses-ops (xa-rev-prepend (xa-air-v-op-arg2 bref) rem) uses-m)
+             (xa-air-opt-count-uses-ops rem uses-m))))
+        (t (xa-air-opt-count-uses-ops rem uses-m))))))
+
+;; Increments SSA variable use counts in a map for every variable in `vars`.
 (def xa-air-opt-inc-vars-uses (vars uses-m)
   (if (null vars)
     uses-m
     (let* ((v (car vars))
-           (c0 (xa-sb-get-val v uses-m))
+           (c0 (get uses-m v))
            (c (if (null c0) 1 (fx+ c0 1))))
-      (xa-air-opt-inc-vars-uses (cdr vars) (xa-sb-put v c uses-m)))))
+      (xa-air-opt-inc-vars-uses (cdr vars) (put uses-m v c)))))
 
 ;; Decrements operand use counts when DCE drops an instruction, deleting entries that hit zero
 ;; so newly dead upstream definitions are exposed within the same backward sweep.
@@ -572,18 +594,18 @@
   (if (null vars)
     uses-m
     (let* ((v (car vars))
-           (c (xa-sb-get-val v uses-m)))
+           (c (get uses-m v)))
       (if (null c)
         (xa-air-opt-dec-vars-uses (cdr vars) uses-m)
         (xa-air-opt-dec-vars-uses (cdr vars)
-          (if (fx<= c 1) (del uses-m v) (xa-sb-put v (fx- c 1) uses-m)))))))
+          (if (fx<= c 1) (del uses-m v) (put uses-m v (fx- c 1))))))))
 
-;; Accumulates SSA variable use counts across all instructions in a basic block.
+;; Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation.
 (def xa-air-opt-count-uses-insts (insts i n uses-m)
   (if (fx>= i n)
     uses-m
-    (let ((vars (xa-air-v-inst-vars (vec-ref insts i))))
-      (xa-air-opt-count-uses-insts insts (fx+ i 1) n (xa-air-opt-inc-vars-uses vars uses-m)))))
+    (xa-air-opt-count-uses-insts insts (fx+ i 1) n
+      (xa-air-opt-count-uses-ops (xa-air-inst-args (vec-ref insts i)) uses-m))))
 
 ;; Computes whole-function SSA variable use counts across all instructions and terminators.
 (def xa-air-opt-count-uses-blks (blocks b nb uses-m)
@@ -593,13 +615,13 @@
            (insts (xa-air-blk-insts blk))
            (u1 (xa-air-opt-count-uses-insts insts 0 (vec-len insts) uses-m))
            (term (xa-air-blk-term blk))
-           (u2 (if (null term) u1 (xa-air-opt-inc-vars-uses (xa-air-v-term-vars term) u1))))
+           (u2 (if (null term) u1 (xa-air-opt-count-uses-ops (xa-air-term-args term) u1))))
       (xa-air-opt-count-uses-blks blocks (fx+ b 1) nb u2))))
 
 ;; Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
 (def xa-air-opt-dce-filter-rev (insts i uses-m acc changed)
   (if (fx< i 0)
-    (list (xa-air-list-to-vec acc) uses-m changed)
+    (list (if changed (xa-air-list-to-vec acc) insts) uses-m changed)
     (let ((ins (vec-ref insts i)))
       (if (xa-air-opt-dce-droppable-p ins uses-m)
         (xa-air-opt-dce-filter-rev insts (fx- i 1)

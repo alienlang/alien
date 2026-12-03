@@ -1,8 +1,9 @@
-// [Alien pure view (rust) | 1513 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1525 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -11028,10 +11029,10 @@ pub fn xa_nvl_loop(stk: Val, vals: Val) -> Val {
     }
 }
 
-/// Entry point normalizing raw vector and f64 literals only when `xa-nvl-has-vec` detects them.
+/// Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them.
 pub fn xa_norm_vec_lits(forms: Val) -> Val {
     if al_truthy(xa_nvl_has_vec(vec![forms])) {
-        xa_nvl_loop(vec![cons(1, forms)], None)
+        xa_nvl_forms(forms)
     } else {
         forms
     }
@@ -25494,6 +25495,184 @@ pub fn xa_o2_module_shadow(names: Val, shad: Val) -> Val {
     }
 }
 
+/// Push all elements of a vector onto the depth-check worklist at depth `d`.
+pub fn xa_ast_depth_push_vec(v: Val, i: Val, d: Val, stk: Val) -> Val {
+    if (i < 0) {
+        stk
+    } else {
+        xa_ast_depth_push_vec(v, al_wrap((i - 1)), d, cons(cons(al_at(v, i), d), stk))
+    }
+}
+
+/// Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
+/// pushing nested pair/vector elements at depth `d + 1` onto `stk`.
+pub fn xa_ast_depth_scan_list(xs: Val, d: Val, lim: Val, stk: Val) -> Val {
+    if pairp(xs) {
+        let hd = head(xs);
+        if (pairp(hd) || vecp(hd)) {
+            if (d >= lim) {
+                true
+            } else {
+                xa_ast_depth_scan_list(tail(xs), d, lim, cons(cons(hd, al_wrap((d + 1))), stk))
+            }
+        } else {
+            xa_ast_depth_scan_list(tail(xs), d, lim, stk)
+        }
+    } else if vecp(xs) {
+        if (d >= lim) {
+            true
+        } else {
+            xa_ast_depth_loop(cons(cons(xs, al_wrap((d + 1))), stk), lim)
+        }
+    } else {
+        xa_ast_depth_loop(stk, lim)
+    }
+}
+
+/// Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth.
+pub fn xa_ast_depth_loop(stk: Val, lim: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let it = head(stk);
+        let rem = tail(stk);
+        let x = head(it);
+        let d = tail(it);
+        if (d > lim) {
+            true
+        } else if pairp(x) {
+            xa_ast_depth_scan_list(x, d, lim, rem)
+        } else if vecp(x) {
+            if (d >= lim) {
+                true
+            } else {
+                xa_ast_depth_loop(xa_ast_depth_push_vec(x, al_wrap((x.len() - 1)), al_wrap((d + 1)), rem), lim)
+            }
+        } else {
+            xa_ast_depth_loop(rem, lim)
+        }
+    }
+}
+
+/// Return true if `x` exceeds `lim` nesting depth (matching `pmap-vec` IPC's spine-iterative encoding).
+pub fn xa_ast_exceeds_depth_p(x: Val, lim: Val) -> Val {
+    if (pairp(x) || vecp(x)) {
+        xa_ast_depth_loop(vec![cons(x, 0)], lim)
+    } else {
+        None
+    }
+}
+
+/// Check whether any function body in `names` exceeds `lim` AST nesting depth before shipping `funs` across `pmap-vec`.
+pub fn xa_o2_funs_exceed_depth_p(names: Val, funs: Val, lim: Val) -> Val {
+    if names.is_none() {
+        None
+    } else {
+        let frec = xa_sb_get_val(head(names), funs);
+        if ((!frec.is_none()) && al_truthy(xa_ast_exceeds_depth_p(nth(3, frec), lim))) {
+            true
+        } else {
+            xa_o2_funs_exceed_depth_p(tail(names), funs, lim)
+        }
+    }
+}
+
+/// Worker running `-O2` AST rewrites over one chunk of function names and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
+pub fn xa_o2_rw_chunk_loop(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(names);
+        let frec = xa_sb_get_val(fn_, funs);
+        let params = nth(2, frec);
+        let body = nth(3, frec);
+        let ft0 = (if typtbl.is_none() { None } else { head(typtbl) });
+        let fhit = xa_sb_get_val(fn_, ft0);
+        let ptypes = (if fhit.is_none() { None } else { head(fhit) });
+        let mset = nth(2, xa_analyze_fn_body_with(params, body));
+        let allowbig = xa_o2_raw_i64_ctor_body_p(fn_, body, typtbl);
+        let tenv0 = xa_typ_env_bind_params(params, ptypes, None);
+        let sfenv0 = xa_o2_sfenv_init_params(params, ptypes, allowbig, mset, None);
+        let ctxinfo = vec![fn_, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw];
+        let rw = xa_o2_rw_fixpt_chg(body, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None);
+        let nbody = head(rw);
+        let fchg = tail(rw);
+        let nacc = (if al_truthy(fchg) { (if al_truthy(xa_ast_exceeds_depth_p(nbody, 200)) { cons(cons(sym("deep"), fn_), acc) } else { cons(cons(fn_, vec![nth(0, frec), nth(1, frec), params, nbody]), acc) }) } else { acc });
+        xa_o2_rw_chunk_loop(tail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, nacc)
+    }
+}
+
+/// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
+pub fn xa_o2_rw_chunk_worker(task: Val) -> Val {
+    xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), None)
+}
+
+/// Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
+pub fn xa_o2_split_names_loop(names: Val, remk: Val, q: Val, r: Val, acc: Val) -> Val {
+    if (remk <= 0) {
+        reverse(acc)
+    } else {
+        let sz = al_wrap((q + (if (r > 0) { 1 } else { 0 })));
+        let sp = xa_take_drop(names, sz, None);
+        xa_o2_split_names_loop(tail(sp), al_wrap((remk - 1)), q, (if (r > 0) { al_wrap((r - 1)) } else { 0 }), cons(head(sp), acc))
+    }
+}
+
+/// Build a vector of parallel worker tasks from split function-name chunks.
+pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, acc: Val) -> Val {
+    if chunks.is_none() {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_o2_mk_rw_tasks_loop(tail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, cons(vec![head(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw], acc))
+    }
+}
+
+/// Apply one worker's `(fn . new-frec)` updates onto `funs` and collect any `(deep . fn)` names for sequential fallback.
+pub fn xa_o2_apply_rw_updates(upds: Val, funs: Val, chg: Val, deep: Val) -> Val {
+    if upds.is_none() {
+        vec![funs, chg, deep]
+    } else {
+        let u = head(upds);
+        if al_eq(head(u), sym("deep")) {
+            xa_o2_apply_rw_updates(tail(upds), funs, true, cons(tail(u), deep))
+        } else {
+            xa_o2_apply_rw_updates(tail(upds), xa_sb_put(head(u), tail(u), funs), true, deep)
+        }
+    }
+}
+
+/// Merge all parallel `-O2` worker update lists into `funs` in deterministic chunk order, recording any deep fallback names.
+pub fn xa_o2_merge_rw_vec(res_vec: Val, idx: Val, n: Val, funs: Val, chg: Val, deep: Val) -> Val {
+    if (idx >= n) {
+        vec![funs, chg, reverse(deep)]
+    } else {
+        let pr = xa_o2_apply_rw_updates(al_at(res_vec, idx), funs, chg, deep);
+        xa_o2_merge_rw_vec(res_vec, al_wrap((idx + 1)), n, nth(0, pr), nth(1, pr), nth(2, pr))
+    }
+}
+
+/// Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
+pub fn xa_o2_rw_defuns_par(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, sb: Val) -> Val {
+    let n = xa_list_len(names);
+    if (sb.is_none() && (n >= 160) && (xa_o2_funs_exceed_depth_p(names, funs, 200)).is_none()) {
+        let nw = (if (n >= 640) { 8 } else { 4 });
+        let chunks = xa_o2_split_names_loop(names, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), None);
+        let tasks = xa_o2_mk_rw_tasks_loop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, None);
+        let res_vec = pmap_vec(xa_o2_rw_chunk_worker, tasks);
+        let mr = xa_o2_merge_rw_vec(res_vec, 0, res_vec.len(), funs, None, None);
+        let funs1 = nth(0, mr);
+        let chg1 = nth(1, mr);
+        let deep = nth(2, mr);
+        if deep.is_none() {
+            cons(funs1, chg1)
+        } else {
+            xa_o2_rw_defuns_loop_chg(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, chg1)
+        }
+    } else {
+        xa_o2_rw_defuns_loop_chg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, None)
+    }
+}
+
 /// Top-level `-O2` AST optimization driver: computes initial `totaltbl`/`noalloc`, rewrites all functions,
 /// then computes final `lintbl`.
 pub fn xa_o2_transform_mod(mod_: Val) -> Val {
@@ -25502,7 +25681,7 @@ pub fn xa_o2_transform_mod(mod_: Val) -> Val {
     let hasraw = xa_o2_mod_has_raw_struct_p(mod_);
     let sr0 = xa_o2_noalloc_seed(names, xa_cmod_xcmfuns(mod_), hasraw, None, None);
     let noalloc0 = xa_o2_noalloc_fixpt(tail(sr0), xa_cmod_xcmfuns(mod_), head(sr0), hasraw);
-    let rwr = xa_o2_rw_defuns_loop_chg(names, xa_cmod_xcmfuns(mod_), xa_cmod_xcmglobs(mod_), xa_o2_bshad_fns(names, None), xa_cmod_trace_fn(mod_), xa_cmod_typtbl(mod_), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, None);
+    let rwr = xa_o2_rw_defuns_par(names, xa_cmod_xcmfuns(mod_), xa_cmod_xcmglobs(mod_), xa_o2_bshad_fns(names, None), xa_cmod_trace_fn(mod_), xa_cmod_typtbl(mod_), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_cmod_sandbox_p(mod_));
     let nfuns = head(rwr);
     let rwchg = tail(rwr);
     let v = tail(tail(tail(mod_)));

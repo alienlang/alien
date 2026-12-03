@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 785 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 788 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3014,41 +3014,65 @@ def xa_env_add_bnd_sibs(bnds, env, fix):
             bn = str(head(b))
             return xa_env_add_bnd_sibs(tail(bnds), cons(cons(bn, [0, 0, 0]), env), cons(cons(bn, 0), fix))
 
+# Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once.
+def xa_pick_free_scratch_pair(cands, env, first_free):
+    if (cands is None):
+        return cons(first_free, None)
+    else:
+        r = head(cands)
+        if (xa_env_uses_reg_p(env, r) is None):
+            ff = (r if (first_free is None) else first_free)
+            if (not al_equal(r, 8)):
+                return cons(ff, r)
+            else:
+                return xa_pick_free_scratch_pair(tail(cands), env, ff)
+        else:
+            return xa_pick_free_scratch_pair(tail(cands), env, first_free)
+
+# Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+def xa_cg_let_scratch_res(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod):
+    boxed = xa_fnctx_xfcboxed(outerctx)
+    if ((not (xa_avl_get(vname, boxed) is None)) or al_truthy(xa_acc_any_boxed_p(acc, boxed)) or al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))):
+        return None
+    else:
+        wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(rembnds, None), outerctx, None)
+        p1 = xa_env_add_acc_sibs(reverse(acc), xa_fnctx_xfcenv(outerctx), xa_fnctx_xfcfix(outerctx))
+        nenv1 = cons(cons(vname, [0, sreg, 0]), head(p1))
+        nfix1 = cons(cons(vname, isfix), tail(p1))
+        p2 = xa_env_add_bnd_sibs(rembnds, nenv1, nfix1)
+        chkctx = xa_ctx_with_fix(xa_ctx_with_env(outerctx, head(p2)), tail(p2))
+        wl2 = xa_o2_cf2_push_seq(body, chkctx, tailo2, wl1)
+        selffn = (xa_fnctx_xfcfn(outerctx) if (al_truthy(tailo2) and (al_len(xa_fnctx_xfcbodylbl(outerctx)) > 0)) else "")
+        return xa_o2_cf_ext_loop(wl2, selffn, True, mod, sym("safe"))
+
 # Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body.
 def xa_cg_let_scratch_ok_p(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod):
     if (sreg is None):
         return None
     else:
-        boxed = xa_fnctx_xfcboxed(outerctx)
-        if ((not (xa_avl_get(vname, boxed) is None)) or al_truthy(xa_acc_any_boxed_p(acc, boxed)) or al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))):
+        res = xa_cg_let_scratch_res(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod)
+        if (res is None):
+            return None
+        elif (al_equal(sreg, 8) and al_equal(res, sym("dyn-cca"))):
             return None
         else:
-            wl1 = xa_o2_cf2_push_nontail(xa_bnds_rhss(rembnds, None), outerctx, None)
-            p1 = xa_env_add_acc_sibs(reverse(acc), xa_fnctx_xfcenv(outerctx), xa_fnctx_xfcfix(outerctx))
-            nenv1 = cons(cons(vname, [0, sreg, 0]), head(p1))
-            nfix1 = cons(cons(vname, isfix), tail(p1))
-            p2 = xa_env_add_bnd_sibs(rembnds, nenv1, nfix1)
-            chkctx = xa_ctx_with_fix(xa_ctx_with_env(outerctx, head(p2)), tail(p2))
-            wl2 = xa_o2_cf2_push_seq(body, chkctx, tailo2, wl1)
-            selffn = (xa_fnctx_xfcfn(outerctx) if (al_truthy(tailo2) and (al_len(xa_fnctx_xfcbodylbl(outerctx)) > 0)) else "")
-            res = xa_o2_cf_ext_loop(wl2, selffn, True, mod, sym("safe"))
-            if (res is None):
-                return None
-            elif (al_equal(sreg, 8) and al_equal(res, sym("dyn-cca"))):
-                return None
-            else:
-                return True
+            return True
 
 # Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope.
 def xa_cg_let_pick_scratch(cands, vname, isfix, acc, rembnds, body, outerctx, tailo2, mod):
-    if (cands is None):
+    fp = xa_pick_free_scratch_pair(cands, xa_fnctx_xfcenv(outerctx), None)
+    ff = head(fp)
+    fn8 = tail(fp)
+    if (ff is None):
         return None
     else:
-        r = head(cands)
-        if ((xa_env_uses_reg_p(xa_fnctx_xfcenv(outerctx), r) is None) and al_truthy(xa_cg_let_scratch_ok_p(vname, isfix, r, acc, rembnds, body, outerctx, tailo2, mod))):
-            return r
+        res = xa_cg_let_scratch_res(vname, isfix, ff, acc, rembnds, body, outerctx, tailo2, mod)
+        if (res is None):
+            return None
+        elif al_equal(res, sym("dyn-cca")):
+            return fn8
         else:
-            return xa_cg_let_pick_scratch(tail(cands), vname, isfix, acc, rembnds, body, outerctx, tailo2, mod)
+            return ff
 
 # Evaluate parallel `let` binding RHSs into callee-saved regs, reclaimed tail regs, call-free scratch regs, or stack spill slots.
 def xa_cg_let_eval(bnds, outerctx, ctx, mod, acc, tailo2, allowscr, body):
@@ -3197,38 +3221,47 @@ def xa_cg_let(args, intail, ctx, mod):
     ctx3 = (lambda __rec: xa_fnctx_upd(__rec, _env, savedenv, _slot, savedslot, _freeregs, savedregs, _fix, savedfix))(head(rb))
     return cons(ctx3, tail(rb))
 
+# Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`.
+def xa_cg_letstar_scratch_res(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod):
+    boxed = xa_fnctx_xfcboxed(ctx)
+    if ((not (xa_avl_get(vname, boxed) is None)) or al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))):
+        return None
+    else:
+        nenv = cons(cons(vname, [0, sreg, 0]), xa_fnctx_xfcenv(ctx))
+        nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx))
+        chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix)
+        wexpr = [sym("let*"), rembnds, cons(sym("progn"), body)]
+        selffn = (xa_fnctx_xfcfn(ctx) if (al_truthy(tailo2) and (al_len(xa_fnctx_xfcbodylbl(ctx)) > 0)) else "")
+        return xa_o2_cf_ext_loop([[wexpr, chkctx, tailo2]], selffn, True, mod, sym("safe"))
+
 # Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body.
 def xa_cg_letstar_scratch_ok_p(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod):
     if (sreg is None):
         return None
     else:
-        boxed = xa_fnctx_xfcboxed(ctx)
-        if ((not (xa_avl_get(vname, boxed) is None)) or al_truthy(xa_bnds_any_boxed_p(rembnds, boxed))):
+        res = xa_cg_letstar_scratch_res(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod)
+        if (res is None):
+            return None
+        elif (al_equal(sreg, 8) and al_equal(res, sym("dyn-cca"))):
             return None
         else:
-            nenv = cons(cons(vname, [0, sreg, 0]), xa_fnctx_xfcenv(ctx))
-            nfix = cons(cons(vname, isfix), xa_fnctx_xfcfix(ctx))
-            chkctx = xa_ctx_with_fix(xa_ctx_with_env(ctx, nenv), nfix)
-            wexpr = [sym("let*"), rembnds, cons(sym("progn"), body)]
-            selffn = (xa_fnctx_xfcfn(ctx) if (al_truthy(tailo2) and (al_len(xa_fnctx_xfcbodylbl(ctx)) > 0)) else "")
-            res = xa_o2_cf_ext_loop([[wexpr, chkctx, tailo2]], selffn, True, mod, sym("safe"))
-            if (res is None):
-                return None
-            elif (al_equal(sreg, 8) and al_equal(res, sym("dyn-cca"))):
-                return None
-            else:
-                return True
+            return True
 
 # Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope.
 def xa_cg_letstar_pick_scratch(cands, vname, isfix, rembnds, body, ctx, tailo2, mod):
-    if (cands is None):
+    fp = xa_pick_free_scratch_pair(cands, xa_fnctx_xfcenv(ctx), None)
+    ff = head(fp)
+    fn8 = tail(fp)
+    if (ff is None):
         return None
     else:
-        r = head(cands)
-        if ((xa_env_uses_reg_p(xa_fnctx_xfcenv(ctx), r) is None) and al_truthy(xa_cg_letstar_scratch_ok_p(vname, isfix, r, rembnds, body, ctx, tailo2, mod))):
-            return r
+        res = xa_cg_letstar_scratch_res(vname, isfix, ff, rembnds, body, ctx, tailo2, mod)
+        if (res is None):
+            return None
+        elif al_equal(res, sym("dyn-cca")):
+            return fn8
         else:
-            return xa_cg_letstar_pick_scratch(tail(cands), vname, isfix, rembnds, body, ctx, tailo2, mod)
+            return ff
 
 # Sequentially evaluate and bind `let*` bindings into free regs, reclaimed regs, scratch regs, or stack slots with BCE facts.
 def xa_cg_letstar_loop(bnds, tailo2, allowscr, body, ctx, mod):

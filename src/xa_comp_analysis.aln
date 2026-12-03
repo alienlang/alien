@@ -8610,10 +8610,10 @@
            (xa-nvl-loop (cdr stk) (cons (car pr) (cdr pr)))))
         (t (xa-nvl-visit kind x (cdr stk) vals))))))
 
-;; Entry point normalizing raw vector and f64 literals only when `xa-nvl-has-vec` detects them.
+;; Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them.
 (def xa-norm-vec-lits (forms)
   (if (xa-nvl-has-vec (list forms))
-    (xa-nvl-loop (list (cons 1 forms)) nil)
+    (xa-nvl-forms forms)
     forms))
 
 ;; Public embedded-stdlib functions (the only stdlib names user code may call; everything else in the stdlib is
@@ -20370,6 +20370,141 @@
       (xa-o2-module-shadow (cdr names)
         (if (xa-builtin-info name) (xa-avl-put name t shad) shad)))))
 
+;; Push all elements of a vector onto the depth-check worklist at depth `d`.
+(def xa-ast-depth-push-vec (v i d stk)
+  (if (fx< i 0)
+    stk
+    (xa-ast-depth-push-vec v (fx- i 1) d (cons (cons (at v i) d) stk))))
+
+;; Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
+;; pushing nested pair/vector elements at depth `d + 1` onto `stk`.
+(def xa-ast-depth-scan-list (xs d lim stk)
+  (cond
+    ((pairp xs)
+     (let ((hd (car xs)))
+       (if (or (pairp hd) (vecp hd))
+         (if (fx>= d lim)
+           t
+           (xa-ast-depth-scan-list (cdr xs) d lim (cons (cons hd (fx+ d 1)) stk)))
+         (xa-ast-depth-scan-list (cdr xs) d lim stk))))
+    ((vecp xs)
+     (if (fx>= d lim)
+       t
+       (xa-ast-depth-loop (cons (cons xs (fx+ d 1)) stk) lim)))
+    (t (xa-ast-depth-loop stk lim))))
+
+;; Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth.
+(def xa-ast-depth-loop (stk lim)
+  (if (null stk)
+    nil
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (x (car it))
+           (d (cdr it)))
+      (cond
+        ((fx> d lim) t)
+        ((pairp x) (xa-ast-depth-scan-list x d lim rem))
+        ((vecp x)
+         (if (fx>= d lim)
+           t
+           (xa-ast-depth-loop (xa-ast-depth-push-vec x (fx- (vec-len x) 1) (fx+ d 1) rem) lim)))
+        (t (xa-ast-depth-loop rem lim))))))
+
+;; Return true if `x` exceeds `lim` nesting depth (matching `pmap-vec` IPC's spine-iterative encoding).
+(def xa-ast-exceeds-depth-p (x lim)
+  (if (or (pairp x) (vecp x))
+    (xa-ast-depth-loop (list (cons x 0)) lim)
+    nil))
+
+;; Check whether any function body in `names` exceeds `lim` AST nesting depth before shipping `funs` across `pmap-vec`.
+(def xa-o2-funs-exceed-depth-p (names funs lim)
+  (if (null names)
+    nil
+    (let ((frec (xa-sb-get-val (car names) funs)))
+      (if (and (not (null frec)) (xa-ast-exceeds-depth-p (nth 3 frec) lim))
+        t
+        (xa-o2-funs-exceed-depth-p (cdr names) funs lim)))))
+
+;; Worker running `-O2` AST rewrites over one chunk of function names and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
+(def xa-o2-rw-chunk-loop (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((fn (car names))
+           (frec (xa-sb-get-val fn funs))
+           (params (nth 2 frec))
+           (body (nth 3 frec))
+           (ft0 (if (null typtbl) nil (car typtbl)))
+           (fhit (xa-sb-get-val fn ft0))
+           (ptypes (if (null fhit) nil (car fhit)))
+           (mset (nth 2 (xa-analyze-fn-body-with params body)))
+           (allowbig (xa-o2-raw-i64-ctor-body-p fn body typtbl))
+           (tenv0 (xa-typ-env-bind-params params ptypes nil))
+           (sfenv0 (xa-o2-sfenv-init-params params ptypes allowbig mset nil))
+           (ctxinfo (list fn funs tfn typtbl totaltbl0 noalloc0 fncaps globs hasraw))
+           (rw (xa-o2-rw-fixpt-chg body params fseed funs mset globs ctxinfo tenv0 sfenv0 0 nil))
+           (nbody (car rw))
+           (fchg (cdr rw))
+           (nacc (if fchg
+                   (if (xa-ast-exceeds-depth-p nbody 200)
+                     (cons (cons 'deep fn) acc)
+                     (cons (cons fn (list (nth 0 frec) (nth 1 frec) params nbody)) acc))
+                   acc)))
+      (xa-o2-rw-chunk-loop (cdr names) funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw nacc))))
+
+;; `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
+(def xa-o2-rw-chunk-worker (task)
+  (xa-o2-rw-chunk-loop
+    (nth 0 task) (nth 1 task) (nth 2 task) (nth 3 task) (nth 4 task)
+    (nth 5 task) (nth 6 task) (nth 7 task) (nth 8 task) (nth 9 task) nil))
+
+;; Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
+(def xa-o2-split-names-loop (names remk q r acc)
+  (if (fx<= remk 0)
+    (reverse acc)
+    (let* ((sz (fx+ q (if (fx> r 0) 1 0)))
+           (sp (xa-take-drop names sz nil)))
+      (xa-o2-split-names-loop (cdr sp) (fx- remk 1) q (if (fx> r 0) (fx- r 1) 0) (cons (car sp) acc)))))
+
+;; Build a vector of parallel worker tasks from split function-name chunks.
+(def xa-o2-mk-rw-tasks-loop (chunks funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw acc)
+  (if (null chunks)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-o2-mk-rw-tasks-loop (cdr chunks) funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw
+      (cons (list (car chunks) funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw) acc))))
+
+;; Apply one worker's `(fn . new-frec)` updates onto `funs` and collect any `(deep . fn)` names for sequential fallback.
+(def xa-o2-apply-rw-updates (upds funs chg deep)
+  (if (null upds)
+    (list funs chg deep)
+    (let ((u (car upds)))
+      (if (eq (car u) 'deep)
+        (xa-o2-apply-rw-updates (cdr upds) funs t (cons (cdr u) deep))
+        (xa-o2-apply-rw-updates (cdr upds) (xa-sb-put (car u) (cdr u) funs) t deep)))))
+
+;; Merge all parallel `-O2` worker update lists into `funs` in deterministic chunk order, recording any deep fallback names.
+(def xa-o2-merge-rw-vec (res-vec idx n funs chg deep)
+  (if (fx>= idx n)
+    (list funs chg (reverse deep))
+    (let ((pr (xa-o2-apply-rw-updates (at res-vec idx) funs chg deep)))
+      (xa-o2-merge-rw-vec res-vec (fx+ idx 1) n (nth 0 pr) (nth 1 pr) (nth 2 pr)))))
+
+;; Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
+(def xa-o2-rw-defuns-par (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw sb)
+  (let ((n (xa-list-len names)))
+    (if (and (null sb) (fx>= n 160) (null (xa-o2-funs-exceed-depth-p names funs 200)))
+      (let* ((nw (if (fx>= n 640) 8 4))
+             (chunks (xa-o2-split-names-loop names nw (fx/ n nw) (fxmod n nw) nil))
+             (tasks (xa-o2-mk-rw-tasks-loop chunks funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw nil))
+             (res-vec (pmap-vec xa-o2-rw-chunk-worker tasks))
+             (mr (xa-o2-merge-rw-vec res-vec 0 (vec-len res-vec) funs nil nil))
+             (funs1 (nth 0 mr))
+             (chg1 (nth 1 mr))
+             (deep (nth 2 mr)))
+        (if (null deep)
+          (cons funs1 chg1)
+          (xa-o2-rw-defuns-loop-chg deep funs1 globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw chg1)))
+      (xa-o2-rw-defuns-loop-chg names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw nil))))
+
 ;; Top-level `-O2` AST optimization driver: computes initial `totaltbl`/`noalloc`, rewrites all functions,
 ;; then computes final `lintbl`.
 (def xa-o2-transform-mod (mod)
@@ -20378,7 +20513,7 @@
          (hasraw (xa-o2-mod-has-raw-struct-p mod))
          (sr0 (xa-o2-noalloc-seed names (xa-cmod-xcmfuns mod) hasraw nil nil))
          (noalloc0 (xa-o2-noalloc-fixpt (cdr sr0) (xa-cmod-xcmfuns mod) (car sr0) hasraw))
-         (rwr (xa-o2-rw-defuns-loop-chg names (xa-cmod-xcmfuns mod) (xa-cmod-xcmglobs mod) (xa-o2-bshad-fns names nil) (xa-cmod-trace-fn mod) (xa-cmod-typtbl mod) totaltbl0 noalloc0 (xa-cmod-fncaps mod) hasraw nil))
+         (rwr (xa-o2-rw-defuns-par names (xa-cmod-xcmfuns mod) (xa-cmod-xcmglobs mod) (xa-o2-bshad-fns names nil) (xa-cmod-trace-fn mod) (xa-cmod-typtbl mod) totaltbl0 noalloc0 (xa-cmod-fncaps mod) hasraw (xa-cmod-sandbox-p mod)))
          (nfuns (car rwr))
          (rwchg (cdr rwr))
          (v (cdr (cdr (cdr mod))))

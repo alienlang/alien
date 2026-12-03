@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 476 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 481 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -108,6 +108,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
+func alApply(fn any, args any) any { _ = args; return fn }
 
 // Construct an ELF emission result bundling hex text, byte size, code/data sizes, and resolved label map.
 func makeXaElfres(xaerhex any, xaerbytes any, xaercode any, xaerdata any, xaerlabels any) any {
@@ -7372,6 +7373,68 @@ func xaStreamResolveRef(el any, rem any, tbl any, out any) any {
 	return xaStreamResolveLoop(rem, tbl, alCons(pk, out))
 }
 
+// Worker resolving one `(el . tbl)` chunk-relocation task in parallel.
+func xaStreamResolveChunkTask(task any) any {
+	return xaStreamResolveChunk(alHead(task), alTail(task))
+}
+
+// Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+func xaStreamCollectVecTasks(revacc any, tbl any, cnt any, acc any) any {
+	if (revacc == nil) {
+		return alCons(cnt, acc)
+	} else {
+		el := alHead(revacc)
+		if vecp(el) {
+			return xaStreamCollectVecTasks(alTail(revacc), tbl, alWrap((cnt + 1)), alCons(alCons(el, tbl), acc))
+		} else {
+			return xaStreamCollectVecTasks(alTail(revacc), tbl, cnt, acc)
+		}
+	}
+}
+
+// Convert a list of tasks into a vector for `pmap-vec`.
+func xaStreamTasksToVec(xs any) any {
+	if (xs == nil) {
+		return []any{}
+	} else {
+		return alApply(vec, xs)
+	}
+}
+
+// Reverse the streaming chunk accumulator while substituting pre-resolved chunk vectors and patching scalar rel32 refs.
+func xaStreamResolveParLoop(revacc any, tbl any, resVec any, vidx any, out any) any {
+	if (revacc == nil) {
+		return out
+	} else {
+		el := alHead(revacc)
+		if pairp(el) {
+			lbl := alHead(el)
+			dst := xaLookupLabel(lbl, tbl)
+			nxt := alTail(el)
+			rel := xaChkI32Lbl(alWrap((dst - nxt)), lbl)
+			pk := xaPkU32(rel)
+			return xaStreamResolveParLoop(alTail(revacc), tbl, resVec, vidx, alCons(pk, out))
+		} else if vecp(el) {
+			return xaStreamResolveParLoop(alTail(revacc), tbl, resVec, alWrap((vidx + 1)), alCons(alAt(resVec, vidx), out))
+		} else {
+			return xaStreamResolveParLoop(alTail(revacc), tbl, resVec, vidx, alCons(el, out))
+		}
+	}
+}
+
+// Resolve all streaming chunks and deferred relocations, parallelizing chunk-vector patching when >=4 chunk vectors exist.
+func xaStreamResolveAll(revacc any, tbl any) any {
+	vc := xaStreamCollectVecTasks(revacc, tbl, 0, nil)
+	cnt := alHead(vc)
+	if (cnt >= 4) {
+		tasks := xaStreamTasksToVec(reverse(alTail(vc)))
+		resVec := pmapVec(xaStreamResolveChunkTask, tasks)
+		return xaStreamResolveParLoop(revacc, tbl, resVec, 0, nil)
+	} else {
+		return xaStreamResolveLoop(revacc, tbl, nil)
+	}
+}
+
 // Reverse the streaming chunk accumulator while patching every deferred relocation and XAO chunk vector.
 func xaStreamResolveLoop(revacc any, tbl any, out any) any {
 	if (revacc == nil) {
@@ -7412,7 +7475,7 @@ func xaStreamFinishElf(sst any, rtdata any, udata any, bsssize any) any {
 	r4 := xaPushZerosRaw(padlen, codeacc)
 	r5a := xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, r4)
 	r5 := xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)
-	bodychunks := xaStreamResolveLoop(r5, tbl3, nil)
+	bodychunks := xaStreamResolveAll(r5, tbl3)
 	h0 := xaPushElfEhdrRaw(entry, nil)
 	h1 := xaPushElfPhdrRaw(5, 0, vbase, codeend, codeend, h0)
 	h2 := xaPushElfPhdrRaw(6, dataoff, datavaddr, datasz, dmemsz, h1)

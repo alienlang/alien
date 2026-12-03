@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 748 fns, 0 structs | 104 effectful]
+# [Alien pure view (python) | 776 fns, 0 structs | 104 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=6
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1580,6 +1580,271 @@ def xa_emit_stdlib_hooks_in(mod):
     __th_5 = xa_emit_hook_alias("xfn___xa_sort_keys", "xa-std-sort-keys", __th_4)
     return xa_emit_hook_alias("xfn___xa_f64_parse", "xa-std-f64-parse", __th_5)
 
+# Emit startup code interning every module symbol literal directly onto a reverse IR accumulator without copying `mod`.
+def xa_init_syms_buf(symord, objpfx, buf):
+    if (symord is None):
+        return buf
+    else:
+        ent = head(symord)
+        sid = head(ent)
+        nm = tail(ent)
+        idstr = str(sid)
+        slbl = (("xsym_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsym_", idstr))
+        nlbl = (("xsymn_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xsymn_", idstr))
+        b1 = xa_asm(buf, lea_rip(7, nlbl), mov_ri(6, al_len(nm)), call("rt_intern_buf"), mov_ripr(slbl, 0))
+        return xa_init_syms_buf(tail(symord), objpfx, b1)
+
+# Emit startup code parsing every module bignum literal directly onto a reverse IR accumulator without copying `mod`.
+def xa_init_bigs_buf(bigord, objpfx, buf):
+    if (bigord is None):
+        return buf
+    else:
+        ent = head(bigord)
+        bid = head(ent)
+        dec = tail(ent)
+        idstr = str(bid)
+        blbl = (("xbig_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xbig_", idstr))
+        nlbl = (("xbign_" + idstr) if al_num_eq(al_len(objpfx), 0) else xa_cat3(objpfx, "xbign_", idstr))
+        b1 = xa_asm(buf, lea_rip(7, nlbl), mov_ri(6, al_len(dec)), call("rt_cstr_to_num"), mov_ripr(blbl, 0))
+        return xa_init_bigs_buf(tail(bigord), objpfx, b1)
+
+# Format a quote/literal data label from prefix, numeric id, and optional XAO object prefix.
+def xa_init_qenv_lbl(pfx, id, objpfx):
+    if al_num_eq(al_len(objpfx), 0):
+        return (pfx + str(id))
+    else:
+        return xa_cat3(objpfx, pfx, str(id))
+
+# Pre-intern literals inside elements of a quoted list or vector while tracking max spill slot and node weight.
+def xa_init_preintern_qelems(xs, slot, maxs, w, mod):
+    if (xs is None):
+        return [maxs, w, mod]
+    else:
+        r = xa_init_preintern_qval(head(xs), slot, maxs, w, mod)
+        return xa_init_preintern_qelems(tail(xs), slot, nth(0, r), nth(1, r), nth(2, r))
+
+# Pre-intern a quoted map literal's key-value pair list in exact `xa-init-build-qmap` order.
+def xa_init_preintern_qmap(pairs, slot, maxs, w, mod):
+    return xa_init_preintern_qval(pairs, slot, maxs, al_wrap((w + 2)), mod)
+
+# Pre-intern a quoted vector literal's elements and compute exact stack-slot watermark.
+def xa_init_preintern_qvec(elems, slot, maxs, w, mod):
+    if (xa_chk_plen(elems, 0) < 0):
+        raise RuntimeError("Malformed vector literal: improper argument list")
+    else:
+        n = xa_list_len(elems)
+        if al_num_eq(n, 0):
+            return [maxs, al_wrap((w + 3)), mod]
+        else:
+            slot1 = al_wrap((slot + n))
+            max1 = (slot1 if (slot1 > maxs) else maxs)
+            return xa_init_preintern_qelems(elems, slot1, max1, al_wrap((w + 3)), mod)
+
+# Pre-intern a quoted list spine (tail first, then elements right-to-left) matching `xa-init-build-qlist-spine` exactly.
+def xa_init_preintern_qlist(qv, slot, maxs, w, mod):
+    sp = xa_qpair_split(qv, None)
+    revs = head(sp)
+    tail_2 = tail(sp)
+    slot1 = al_wrap((slot + 1))
+    max1 = (slot1 if (slot1 > maxs) else maxs)
+    rt = xa_init_preintern_qval(tail_2, slot1, max1, al_wrap((w + 1)), mod)
+    return xa_init_preintern_qelems(revs, slot1, nth(0, rt), nth(1, rt), nth(2, rt))
+
+# Pre-intern every symbol, string, and bignum inside a quoted datum and return `(maxs weight mod)` without emitting IR.
+def xa_init_preintern_qval(qv, slot, maxs, w, mod):
+    if (qv is None):
+        return [maxs, al_wrap((w + 1)), mod]
+    elif numberp(qv):
+        return [maxs, al_wrap((w + 1)), (mod if al_truthy(xa_fixnum_fits(qv)) else tail(xa_cmod_intern_big(str(qv), mod)))]
+    elif stringp(qv):
+        return [maxs, al_wrap((w + 1)), (mod if al_num_eq(al_len(qv), 0) else tail(xa_cmod_intern_str(qv, mod)))]
+    elif symbolp(qv):
+        low = string_downcase(str(qv))
+        return [maxs, al_wrap((w + 1)), (mod if al_equal(low, "t") else tail(xa_cmod_intern_sym(low, mod)))]
+    elif f64p(qv):
+        fs = f64_to_str(qv)
+        return [maxs, al_wrap((w + 2)), (mod if al_num_eq(al_len(fs), 0) else tail(xa_cmod_intern_str(fs, mod)))]
+    elif (pairp(qv) is None):
+        raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
+        return xa_init_preintern_qvec(tail(qv), slot, maxs, w, mod)
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_map_lit")):
+        return xa_init_preintern_qmap(tail(qv), slot, maxs, w, mod)
+    else:
+        return xa_init_preintern_qlist(qv, slot, maxs, w, mod)
+
+# Pre-intern all module quotes in emission order, returning `(maxs total-weight weighted-quos mod)`.
+def xa_init_preintern_quotes(quos, slot, maxs, totw, wacc, mod):
+    if (quos is None):
+        return [maxs, totw, reverse(wacc), mod]
+    else:
+        ent = head(quos)
+        r = xa_init_preintern_qval(tail(ent), slot, maxs, 0, mod)
+        nmax = nth(0, r)
+        qw = nth(1, r)
+        nmod = nth(2, r)
+        return xa_init_preintern_quotes(tail(quos), slot, nmax, al_wrap((totw + qw)), cons(cons(qw, ent), wacc), nmod)
+
+# Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator.
+def xa_init_emit_str_buf(s, reg, qenv, acc):
+    if al_num_eq(al_len(s), 0):
+        return xa_asm(acc, mov_rrip(reg, "rt_val_empty_str"))
+    else:
+        lbl = xa_init_qenv_lbl("xstr_", xa_sb_get_val(s, al_at(qenv, 1)), al_at(qenv, 3))
+        return xa_asm(acc, lea_rip(reg, lbl), add_ri(reg, 2))
+
+# Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`.
+def xa_init_emit_qmap_buf(pairs, slot, qenv, acc):
+    a1 = xa_init_emit_qval_buf(pairs, slot, qenv, acc)
+    return xa_asm(a1, mov_rr(7, 0), call("rt_b_map_from_pairs"))
+
+# Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator.
+def xa_init_emit_qvec_loop_buf(elems, sl, slot1, qenv, acc):
+    if (elems is None):
+        return acc
+    else:
+        a1 = xa_init_emit_qval_buf(head(elems), slot1, qenv, acc)
+        a2 = xa_asm(a1, mov_mr(5, xa_slot_off(sl), 0))
+        return xa_init_emit_qvec_loop_buf(tail(elems), al_wrap((sl - 1)), slot1, qenv, a2)
+
+# Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator.
+def xa_init_emit_qvec_buf(elems, slot, qenv, acc):
+    n = xa_list_len(elems)
+    if al_num_eq(n, 0):
+        return xa_asm(acc, mov_ri(7, 0), mov_ri(6, 0), call("rt_b_vec"))
+    else:
+        slot1 = al_wrap((slot + n))
+        topsl = al_wrap((slot1 - 1))
+        a1 = xa_init_emit_qvec_loop_buf(elems, topsl, slot1, qenv, acc)
+        return xa_asm(a1, mov_ri(7, n), lea_rm(6, 5, xa_slot_off(topsl)), call("rt_b_vec"))
+
+# Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator.
+def xa_init_emit_qlist_cons_buf(revs, toff, slot1, qenv, acc):
+    if (revs is None):
+        return acc
+    else:
+        a1 = xa_init_emit_qval_buf(head(revs), slot1, qenv, acc)
+        a2 = xa_asm(a1, mov_rr(7, 0), mov_rm(6, 5, toff), call("rt_b_cons"))
+        if (tail(revs) is None):
+            return a2
+        else:
+            return xa_init_emit_qlist_cons_buf(tail(revs), toff, slot1, qenv, xa_asm(a2, mov_mr(5, toff, 0)))
+
+# Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations.
+def xa_init_emit_qlist_buf(qv, slot, qenv, acc):
+    sp = xa_qpair_split(qv, None)
+    revs = head(sp)
+    tail_2 = tail(sp)
+    toff = xa_slot_off(slot)
+    slot1 = al_wrap((slot + 1))
+    a1 = xa_init_emit_qval_buf(tail_2, slot1, qenv, acc)
+    a2 = xa_asm(a1, mov_mr(5, toff, 0))
+    return xa_init_emit_qlist_cons_buf(revs, toff, slot1, qenv, a2)
+
+# Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
+def xa_init_emit_qval_buf(qv, slot, qenv, acc):
+    if (qv is None):
+        return xa_asm(acc, mov_ri(0, 7))
+    elif numberp(qv):
+        if al_truthy(xa_fixnum_fits(qv)):
+            return xa_asm(acc, mov_ri(0, (qv * 8)))
+        else:
+            lbl = xa_init_qenv_lbl("xbig_", xa_sb_get_val(str(qv), al_at(qenv, 2)), al_at(qenv, 3))
+            return xa_asm(acc, mov_rrip(0, lbl))
+    elif stringp(qv):
+        return xa_init_emit_str_buf(qv, 0, qenv, acc)
+    elif symbolp(qv):
+        low = string_downcase(str(qv))
+        if al_equal(low, "t"):
+            return xa_asm(acc, mov_rrip(0, "rt_val_t"))
+        else:
+            lbl = xa_init_qenv_lbl("xsym_", xa_sb_get_val(low, al_at(qenv, 0)), al_at(qenv, 3))
+            return xa_asm(acc, mov_rrip(0, lbl))
+    elif f64p(qv):
+        return xa_asm(xa_init_emit_str_buf(f64_to_str(qv), 7, qenv, acc), call("rt_b_f64"))
+    elif (pairp(qv) is None):
+        raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
+        return xa_init_emit_qvec_buf(tail(qv), slot, qenv, acc)
+    elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_map_lit")):
+        return xa_init_emit_qmap_buf(tail(qv), slot, qenv, acc)
+    else:
+        return xa_init_emit_qlist_buf(qv, slot, qenv, acc)
+
+# Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state.
+def xa_init_par_quotes_loop(quos, slot, o2p, qenv, csst):
+    if (quos is None):
+        return csst
+    else:
+        ent = head(quos)
+        qid = head(ent)
+        qv = tail(ent)
+        qlbl = xa_init_qenv_lbl("xq_", qid, al_at(qenv, 3))
+        a1 = xa_init_emit_qval_buf(qv, slot, qenv, None)
+        a2 = xa_asm(a1, mov_ripr(qlbl, 0))
+        ir = reverse(a2)
+        opt = (xa_peephole_o2(ir) if al_truthy(o2p) else xa_peephole(ir))
+        nsst = xa_stream_add_fn_ir(opt, 0, csst)
+        return xa_init_par_quotes_loop(tail(quos), slot, o2p, qenv, nsst)
+
+# `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
+def xa_init_par_quote_chunk(task):
+    quos = nth(0, task)
+    slot = nth(1, task)
+    o2p = nth(2, task)
+    qenv = nth(3, task)
+    csst = xa_init_par_quotes_loop(quos, slot, o2p, qenv, xa_stream_new(0, None))
+    cpos = head(csst)
+    packed = xa_par_pack_cacc(nth(2, csst), 0, None, None)
+    return [cpos, nth(0, packed), nth(1, packed), nth(2, packed)]
+
+# Partition weighted quotes into up to `remk` contiguous order-preserving chunks balanced by node weight.
+def xa_init_split_wquos(wquos, remk, target, cur, curw, acc):
+    if (wquos is None):
+        return reverse((acc if (cur is None) else cons(reverse(cur), acc)))
+    elif (remk <= 1):
+        return xa_init_split_wquos(tail(wquos), 1, target, cons(tail(head(wquos)), cur), curw, acc)
+    else:
+        it = head(wquos)
+        w = head(it)
+        ent = tail(it)
+        nw = al_wrap((curw + w))
+        if ((not (cur is None)) and (nw >= target)):
+            return xa_init_split_wquos(tail(wquos), al_wrap((remk - 1)), target, [ent], w, cons(reverse(cur), acc))
+        else:
+            return xa_init_split_wquos(tail(wquos), remk, target, cons(ent, cur), nw, acc)
+
+# Build a vector of parallel quote-worker tasks from partitioned quote chunks.
+def xa_init_mk_qtasks(chunks, slot, o2p, qenv, acc):
+    if (chunks is None):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_init_mk_qtasks(tail(chunks), slot, o2p, qenv, cons([head(chunks), slot, o2p, qenv], acc))
+
+# Append packed quote chunks onto streaming assembler state `sst` in exact order without unpacking into cons cells.
+def xa_init_merge_qchunks(res_vec, idx, n, vbase, pos, gtbl, acc):
+    if (idx >= n):
+        return [pos, gtbl, acc]
+    else:
+        ch = al_at(res_vec, idx)
+        cpos = nth(0, ch)
+        plen = nth(1, ch)
+        pvec = nth(2, ch)
+        rels = nth(3, ch)
+        cvbase = al_wrap((vbase + pos))
+        nacc = (acc if al_num_eq(plen, 0) else cons([pvec, plen, rels, cvbase], acc))
+        return xa_init_merge_qchunks(res_vec, al_wrap((idx + 1)), n, vbase, al_wrap((pos + cpos)), gtbl, nacc)
+
+# Compile pre-interned weighted quotes in parallel chunks and stream their packed byte chunks onto `sst`.
+def xa_init_stream_par_quotes(wquos, totw, slot, o2p, mod, vbase, sst):
+    nw = (8 if (totw >= 4000) else 4)
+    target = (lambda t0: (1 if (t0 < 1) else t0))(al_wrap((al_wrap((totw + al_wrap((nw - 1)))) // nw)))
+    chunks = xa_init_split_wquos(wquos, nw, target, None, 0, None)
+    qenv = [xa_cmod_xcmsyms(mod), xa_cmod_xcmstrs(mod), xa_cmod_xcmbigs(mod), xa_cmod_xcmobjpfx(mod)]
+    tasks = xa_init_mk_qtasks(chunks, slot, o2p, qenv, None)
+    res_vec = pmap_vec(xa_init_par_quote_chunk, tasks)
+    return xa_init_merge_qchunks(res_vec, 0, al_len(res_vec), vbase, head(sst), nth(1, sst), nth(2, sst))
+
 # Emit startup code interning every module symbol literal via `rt_intern_buf` into its `xsym_*` global slot.
 def xa_init_syms_loop(symord, mod):
     if (symord is None):
@@ -2471,30 +2736,31 @@ def xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, s
 def xa_par_merge_chunks(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data):
     return xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, None)
 
-# Compile top-level functions via 4-way `pmap-vec` parallelism when `>= 160` non-sandbox defuns exist, else stream sequentially.
+# Partition top-level function names into `nw` contiguous parallel codegen tasks with disjoint label ID ranges.
+def xa_par_mk_defun_tasks(names, idx, nw, q, r, id0, mod1p, acc):
+    if (idx >= nw):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        sz = al_wrap((q + (1 if (idx < r) else 0)))
+        sp = xa_take_drop(names, sz, None)
+        base_id = (id0 + ((idx + 1) * 10000000))
+        return xa_par_mk_defun_tasks(tail(sp), al_wrap((idx + 1)), nw, q, r, id0, mod1p, cons([base_id, head(sp), mod1p], acc))
+
+# Compile top-level functions via parallel `pmap-vec` workers (16-way work-stealing for >=640 defs, 8-way for >=320, 4-way for >=160) when non-sandbox, else stream sequentially.
 def xa_par_compile_defuns(names, mod1b, vbase, sst0):
     n_defuns = xa_list_len(names)
     if ((n_defuns >= 160) and (xa_cmod_sandbox_p(mod1b) is None)):
         mod1p = xa_par_preintern_defuns(names, mod1b)
-        q = al_div(n_defuns, 4)
-        r = (n_defuns % 4)
-        k0 = (q + (1 if (0 < r) else 0))
-        k1 = (q + (1 if (1 < r) else 0))
-        k2 = (q + (1 if (2 < r) else 0))
-        p0 = xa_take_drop(names, k0, None)
-        p1 = xa_take_drop(tail(p0), k1, None)
-        p2 = xa_take_drop(tail(p1), k2, None)
-        id0 = xa_cmod_xcmid(mod1p)
-        t0 = [(id0 + 10000000), head(p0), mod1p]
-        t1 = [(id0 + 20000000), head(p1), mod1p]
-        t2 = [(id0 + 30000000), head(p2), mod1p]
-        t3 = [(id0 + 40000000), tail(p2), mod1p]
-        res_vec = pmap_vec(xa_par_compile_chunk, [t0, t1, t2, t3])
+        nw = (16 if (n_defuns >= 640) else (8 if (n_defuns >= 320) else 4))
+        q = al_wrap((n_defuns // nw))
+        r = (n_defuns % nw)
+        tasks = xa_par_mk_defun_tasks(names, 0, nw, q, r, xa_cmod_xcmid(mod1p), mod1p, None)
+        res_vec = pmap_vec(xa_par_compile_chunk, tasks)
         pos0 = head(sst0)
         pad0 = xa_align16_pad(pos0)
         pos0a = al_wrap((pos0 + pad0))
         acc0a = xa_push_nops(pad0, nth(2, sst0))
-        return xa_par_merge_chunks(res_vec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(mod1p), xa_cmod_xcmsyms(mod1p), xa_cmod_xcmsymord(mod1p), xa_cmod_xcmstrs(mod1p), xa_cmod_xcmstrord(mod1p), xa_cmod_xcmbigs(mod1p), xa_cmod_xcmbigord(mod1p), xa_cmod_xcmquos(mod1p), xa_cmod_xcmdata(mod1p))
+        return xa_par_merge_chunks_opts(res_vec, 0, mod1p, vbase, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(mod1p), xa_cmod_xcmsyms(mod1p), xa_cmod_xcmsymord(mod1p), xa_cmod_xcmstrs(mod1p), xa_cmod_xcmstrord(mod1p), xa_cmod_xcmbigs(mod1p), xa_cmod_xcmbigord(mod1p), xa_cmod_xcmquos(mod1p), xa_cmod_xcmdata(mod1p), True)
     else:
         return xa_stream_compile_defuns(names, mod1b, vbase, sst0)
 
@@ -2539,30 +2805,52 @@ def xa_stream_compile_init_as(initlbl, mod, vbase, sst):
         tmod3 = head(lpr)
         sst1 = tail(lpr)
         qmod0 = xa_cmod_upd(tmod3, _code, None)
-        rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx1, qmod0)
-        ctx2 = head(rq)
-        qmod1 = tail(rq)
-        quocode = reverse(xa_cmod_xcmcode(qmod1))
-        smod0 = xa_cmod_upd(qmod1, _code, None)
-        smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-        smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-        symbigcode = reverse(xa_cmod_xcmcode(smod2))
-        nslots = (3 + xa_fnctx_xfcmaxslot(ctx2))
-        buf = xa_asm(None, label(initlbl))
-        buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
-        buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
-        buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, buf_3))
-        buf_5 = xa_rev_prepend(symbigcode, buf_4)
-        buf_6 = xa_rev_prepend(quocode, buf_5)
-        allowskip = (al_bool((xa_cmod_sandbox_p(smod2) is None)) and (al_equal(initlbl, "xa_init_program") and al_equal(vbase, 4194304)))
-        tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_6)
-        smod2b = tail(tpr)
-        buf_7 = xa_rt_epi_onto(head(tpr))
-        buf_8 = xa_rev_prepend(topcold, buf_7)
-        opt = xa_peephole_for_mod(reverse(buf_8), smod2b)
-        sst2 = xa_stream_add_ir(opt, vbase, sst1)
-        smod3 = xa_cmod_upd(smod2b, _code, None)
-        return cons(smod3, sst2)
+        rquos = reverse(xa_cmod_xcmquos(qmod0))
+        allowskip = (al_bool((xa_cmod_sandbox_p(qmod0) is None)) and (al_equal(initlbl, "xa_init_program") and al_equal(vbase, 4194304)))
+        if ((xa_cmod_sandbox_p(qmod0) is None) and al_equal(vbase, 4194304) and (xa_list_len(rquos) >= 16)):
+            pi = xa_init_preintern_quotes(rquos, xa_fnctx_xfcslot(ctx1), xa_fnctx_xfcmaxslot(ctx1), 0, None, qmod0)
+            maxs = nth(0, pi)
+            totw = nth(1, pi)
+            wquos = nth(2, pi)
+            smod2 = nth(3, pi)
+            nslots = (3 + maxs)
+            objpfx = xa_cmod_xcmobjpfx(smod2)
+            pbuf0 = xa_asm(None, label(initlbl))
+            pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0)
+            pbuf2 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, pbuf1))
+            pbuf3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, pbuf2)
+            pbuf4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf3)
+            sst2 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf4), smod2), vbase, sst1)
+            sst3 = xa_init_stream_par_quotes(wquos, totw, xa_fnctx_xfcslot(ctx1), xa_cmod_o2_p(smod2), smod2, vbase, sst2)
+            tpr = xa_emit_init_topcode(topcode, allowskip, smod2, None)
+            smod2b = tail(tpr)
+            tbuf = xa_rev_prepend(topcold, xa_rt_epi_onto(head(tpr)))
+            sst4 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), vbase, sst3)
+            smod3 = xa_cmod_upd(smod2b, _code, None)
+            return cons(smod3, sst4)
+        else:
+            rq = xa_init_quotes_loop(rquos, ctx1, qmod0)
+            ctx2 = head(rq)
+            qmod1 = tail(rq)
+            quocode = reverse(xa_cmod_xcmcode(qmod1))
+            smod2 = xa_cmod_upd(qmod1, _code, None)
+            objpfx = xa_cmod_xcmobjpfx(smod2)
+            nslots = (3 + xa_fnctx_xfcmaxslot(ctx2))
+            buf = xa_asm(None, label(initlbl))
+            buf_2 = xa_emit_sandbox_stackchk(smod2, nslots, buf)
+            buf_3 = xa_rt_pro_with(nslots, 0, buf_2)
+            buf_4 = xa_emit_sb_sort_hook(smod2, xa_emit_pure_flag(initlbl, vbase, smod2, buf_3))
+            buf_5 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_4)
+            buf_6 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_5)
+            buf_7 = xa_rev_prepend(quocode, buf_6)
+            tpr = xa_emit_init_topcode(topcode, allowskip, smod2, buf_7)
+            smod2b = tail(tpr)
+            buf_8 = xa_rt_epi_onto(head(tpr))
+            buf_9 = xa_rev_prepend(topcold, buf_8)
+            opt = xa_peephole_for_mod(reverse(buf_9), smod2b)
+            sst2 = xa_stream_add_ir(opt, vbase, sst1)
+            smod3 = xa_cmod_upd(smod2b, _code, None)
+            return cons(smod3, sst2)
 
 # Expand user macros and compile forms into a streaming ELF/JIT image with full option flags (`pfx`, `shk`, `prof`, `pure`, `o2`, `cflags`).
 # !caps: !jit
@@ -5485,11 +5773,15 @@ def xa_umac_max_mg_loop(stk, best):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            s = string_downcase(str(x))
-            n = al_len(s)
-            if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")):
-                v = xa_umac_parse_mg_id_loop(s, 5, n, 0)
-                return xa_umac_max_mg_loop(rem, (v if (v > best) else best))
+            raw = str(x)
+            n = al_len(raw)
+            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+                s = string_downcase(raw)
+                if al_equal(al_sub(s, 0, 5), "__mg_"):
+                    v = xa_umac_parse_mg_id_loop(s, 5, n, 0)
+                    return xa_umac_max_mg_loop(rem, (v if (v > best) else best))
+                else:
+                    return xa_umac_max_mg_loop(rem, best)
             else:
                 return xa_umac_max_mg_loop(rem, best)
         elif pairp(x):
@@ -5507,11 +5799,15 @@ def xa_umac_mg_uniq_loop(stk, seen, acc):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            s = string_downcase(str(x))
-            n = al_len(s)
-            v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")) else -1)
-            if ((v >= 0) and (xa_avl_get(s, seen) is None)):
-                return xa_umac_mg_uniq_loop(rem, xa_avl_put(s, True, seen), cons(s, acc))
+            raw = str(x)
+            n = al_len(raw)
+            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+                s = string_downcase(raw)
+                v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if al_equal(al_sub(s, 0, 5), "__mg_") else -1)
+                if ((v >= 0) and (xa_sb_has_p(s, seen) is None)):
+                    return xa_umac_mg_uniq_loop(rem, xa_avl_put(s, True, seen), cons(s, acc))
+                else:
+                    return xa_umac_mg_uniq_loop(rem, seen, acc)
             else:
                 return xa_umac_mg_uniq_loop(rem, seen, acc)
         elif pairp(x):
@@ -5536,10 +5832,14 @@ def xa_umac_mg_ids_loop(stk, acc):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            s = string_downcase(str(x))
-            n = al_len(s)
-            v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if ((n > 6) and al_equal(al_sub(s, 0, 5), "__mg_")) else -1)
-            return xa_umac_mg_ids_loop(rem, (cons(s, acc) if (v >= 0) else acc))
+            raw = str(x)
+            n = al_len(raw)
+            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+                s = string_downcase(raw)
+                v = (xa_umac_parse_mg_id_loop(s, 5, n, 0) if al_equal(al_sub(s, 0, 5), "__mg_") else -1)
+                return xa_umac_mg_ids_loop(rem, (cons(s, acc) if (v >= 0) else acc))
+            else:
+                return xa_umac_mg_ids_loop(rem, acc)
         elif pairp(x):
             return xa_umac_mg_ids_loop(cons(head(x), cons(tail(x), rem)), acc)
         elif vecp(x):
@@ -6103,7 +6403,7 @@ def xa_umac_mentions_any(stk, rset):
         x = head(stk)
         rem = tail(stk)
         if symbolp(x):
-            if (not (xa_avl_get(string_downcase(str(x)), rset) is None)):
+            if al_truthy(xa_sb_has_p(string_downcase(str(x)), rset)):
                 return True
             else:
                 return xa_umac_mentions_any(rem, rset)
@@ -6391,7 +6691,27 @@ def xa_umac_is_prunable_cand_p(f, cmap, dups):
     nm = xa_umac_priv_def_name(f)
     return (al_bool((not (nm is None))) and (al_bool((not (xa_avl_get(nm, cmap) is None))) and al_bool((xa_avl_get(nm, dups) is None))))
 
-# Seed liveness pruning with all symbols referenced anywhere outside prunable private macro helpers.
+# Collect only symbols present in `cmap` from an AST worklist without allocating a full-program symbol list.
+def xa_umac_all_syms_in_loop(stk, cmap, out):
+    if (stk is None):
+        return out
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        if symbolp(e):
+            s = string_downcase(str(e))
+            if al_truthy(xa_sb_has_p(s, cmap)):
+                return xa_umac_all_syms_in_loop(rem, cmap, cons(s, out))
+            else:
+                return xa_umac_all_syms_in_loop(rem, cmap, out)
+        elif pairp(e):
+            return xa_umac_all_syms_in_loop(cons(head(e), cons(tail(e), rem)), cmap, out)
+        elif vecp(e):
+            return xa_umac_all_syms_in_loop(xa_umac_push_vec(e, 0, al_len(e), rem), cmap, out)
+        else:
+            return xa_umac_all_syms_in_loop(rem, cmap, out)
+
+# Seed liveness pruning with candidate symbols referenced anywhere outside prunable private macro helpers.
 def xa_umac_collect_noncand_syms(forms, cmap, dups, acc):
     if (forms is None):
         return acc
@@ -6400,7 +6720,7 @@ def xa_umac_collect_noncand_syms(forms, cmap, dups, acc):
         if al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups)):
             return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, acc)
         else:
-            return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, xa_umac_all_syms_loop([f], acc))
+            return xa_umac_collect_noncand_syms(tail(forms), cmap, dups, xa_umac_all_syms_in_loop([f], cmap, acc))
 
 # Compute the transitive set of private macro helpers still referenced by surviving runtime code.
 def xa_umac_live_priv_loop(todo, cmap, dups, live):
@@ -7765,8 +8085,49 @@ def xa_xao_macro_prelude(units):
             items = xa_xao_wrap_pre_items(xa_append_fast(helpers1, tmacs1), None)
             return xa_append_fast(items, xa_append_fast(mg_aliases, tail(pal)))
 
-# Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`.
+# Validate that every entry in `srcs` is a string and count the list length before parallel parsing.
+def xa_xao_check_unit_srcs(srcs, n):
+    if (srcs is None):
+        return n
+    elif (pairp(srcs) is None):
+        raise RuntimeError("Malformed XAO unit source entry")
+    elif (stringp(head(srcs)) is None):
+        raise RuntimeError("Malformed XAO unit source entry")
+    else:
+        return xa_xao_check_unit_srcs(tail(srcs), al_wrap((n + 1)))
+
+# Worker parsing one XAO unit source string, returning sentinel `'__xa_deep_unit` when AST nesting exceeds safe IPC depth 200.
+def xa_xao_parse_unit_worker(s):
+    parsed = xa_std_parse_lisp(s)
+    if al_truthy(xa_ast_exceeds_depth_p(parsed, 200)):
+        return sym("__xa_deep_unit")
+    else:
+        return parsed
+
+# Reconstruct parsed unit list from worker results, sequentially re-parsing any unit flagged `'__xa_deep_unit` on the main thread.
+def xa_xao_vec_to_list_rev(v, srcv, i, acc):
+    if (i < 0):
+        return acc
+    else:
+        it = al_at(v, i)
+        val = (xa_std_parse_lisp(al_at(srcv, i)) if al_eq(it, sym("__xa_deep_unit")) else it)
+        return xa_xao_vec_to_list_rev(v, srcv, al_wrap((i - 1)), cons(val, acc))
+
+# Parse a list of unit source strings into S-expression lists for `xa-xao-macro-prelude-srcs`, using `pmap-vec` for >=4 units.
 def xa_xao_parse_unit_srcs(srcs, acc):
+    if ((acc is None) and pairp(srcs)):
+        n = xa_xao_check_unit_srcs(srcs, 0)
+        if (n >= 4):
+            srcv = xa_air_list_to_vec(srcs)
+            pv = pmap_vec(xa_xao_parse_unit_worker, srcv)
+            return xa_xao_vec_to_list_rev(pv, srcv, al_wrap((al_len(pv) - 1)), None)
+        else:
+            return xa_xao_parse_unit_srcs_seq(srcs, None)
+    else:
+        return xa_xao_parse_unit_srcs_seq(srcs, acc)
+
+# Sequential fallback parsing unit source strings into S-expression lists.
+def xa_xao_parse_unit_srcs_seq(srcs, acc):
     if (srcs is None):
         return reverse(acc)
     elif (pairp(srcs) is None):
@@ -7776,7 +8137,7 @@ def xa_xao_parse_unit_srcs(srcs, acc):
         if (stringp(s) is None):
             raise RuntimeError("Malformed XAO unit source entry")
         else:
-            return xa_xao_parse_unit_srcs(tail(srcs), cons(xa_std_parse_lisp(s), acc))
+            return xa_xao_parse_unit_srcs_seq(tail(srcs), cons(xa_std_parse_lisp(s), acc))
 
 # Convenience entrypoint building the cross-unit XAO macro prelude directly from raw source strings.
 # !caps: !jit
@@ -9348,28 +9709,51 @@ def xa_air_m4b_compile_init_program(cmod, top_fn, sst):
     initregs = [3, 14, 15]
     ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
     qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
-    rq = xa_init_quotes_loop(reverse(xa_cmod_xcmquos(qmod0)), ctx0, qmod0)
-    ctx2 = head(rq)
-    qmod1 = tail(rq)
-    quocode = reverse(xa_cmod_xcmcode(qmod1))
-    smod0 = xa_cmod_upd(qmod1, _code, None)
-    smod1 = xa_init_syms_loop(reverse(xa_cmod_xcmsymord(smod0)), smod0)
-    smod2 = xa_init_bigs_loop(reverse(xa_cmod_xcmbigord(smod1)), smod1)
-    symbigcode = reverse(xa_cmod_xcmcode(smod2))
-    nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
-    nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
-    buf = xa_asm(None, label("xa_init_program"))
-    buf_2 = xa_rt_pro_with(nslots, 0, buf)
-    buf_3 = xa_rev_prepend(symbigcode, buf_2)
-    buf_4 = xa_rev_prepend(quocode, buf_3)
-    topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
-    tpr = xa_emit_init_topcode(topcode, True, smod2, buf_4)
-    smod2b = tail(tpr)
-    buf_5 = xa_rt_epi_onto(head(tpr))
-    opt = xa_peephole_for_mod(reverse(buf_5), smod2b)
-    sst2 = xa_stream_add_ir(opt, 4194304, sst)
-    smod3 = xa_cmod_upd(smod2b, _code, None)
-    return cons(smod3, sst2)
+    rquos = reverse(xa_cmod_xcmquos(qmod0))
+    if (xa_list_len(rquos) >= 16):
+        pi = xa_init_preintern_quotes(rquos, 0, 0, 0, None, qmod0)
+        maxs = nth(0, pi)
+        totw = nth(1, pi)
+        wquos = nth(2, pi)
+        smod2 = nth(3, pi)
+        nslots0 = (3 + maxs)
+        nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
+        objpfx = xa_cmod_xcmobjpfx(smod2)
+        pbuf0 = xa_asm(None, label("xa_init_program"))
+        pbuf1 = xa_rt_pro_with(nslots, 0, pbuf0)
+        pbuf2 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, pbuf1)
+        pbuf3 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, pbuf2)
+        sst1 = xa_stream_add_ir(xa_peephole_for_mod(reverse(pbuf3), smod2), 4194304, sst)
+        sst2 = xa_init_stream_par_quotes(wquos, totw, 0, xa_cmod_o2_p(smod2), smod2, 4194304, sst1)
+        topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
+        tpr = xa_emit_init_topcode(topcode, True, smod2, None)
+        smod2b = tail(tpr)
+        tbuf = xa_rt_epi_onto(head(tpr))
+        sst3 = xa_stream_add_ir(xa_peephole_for_mod(reverse(tbuf), smod2b), 4194304, sst2)
+        smod3 = xa_cmod_upd(smod2b, _code, None)
+        return cons(smod3, sst3)
+    else:
+        rq = xa_init_quotes_loop(rquos, ctx0, qmod0)
+        ctx2 = head(rq)
+        qmod1 = tail(rq)
+        quocode = reverse(xa_cmod_xcmcode(qmod1))
+        smod2 = xa_cmod_upd(qmod1, _code, None)
+        objpfx = xa_cmod_xcmobjpfx(smod2)
+        nslots0 = (3 + xa_fnctx_xfcmaxslot(ctx2))
+        nslots = (al_wrap((nslots0 + 1)) if al_num_eq((nslots0 & 1), 0) else nslots0)
+        buf = xa_asm(None, label("xa_init_program"))
+        buf_2 = xa_rt_pro_with(nslots, 0, buf)
+        buf_3 = xa_init_syms_buf(reverse(xa_cmod_xcmsymord(smod2)), objpfx, buf_2)
+        buf_4 = xa_init_bigs_buf(reverse(xa_cmod_xcmbigord(smod2)), objpfx, buf_3)
+        buf_5 = xa_rev_prepend(quocode, buf_4)
+        topcode = (None if (xa_cmod_xcmtops(smod2) is None) else xa_asm(None, call(("xfn_" + top_fn))))
+        tpr = xa_emit_init_topcode(topcode, True, smod2, buf_5)
+        smod2b = tail(tpr)
+        buf_6 = xa_rt_epi_onto(head(tpr))
+        opt = xa_peephole_for_mod(reverse(buf_6), smod2b)
+        sst2 = xa_stream_add_ir(opt, 4194304, sst)
+        smod3 = xa_cmod_upd(smod2b, _code, None)
+        return cons(smod3, sst2)
 
 # Resolve referenced builtin closure labels (`rt_clo_*`) to their underlying runtime function names as tree-shaking roots.
 def xa_air_m4b_bclo_target_fns(refs, tbl, acc):
