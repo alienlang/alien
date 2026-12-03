@@ -984,7 +984,7 @@ pub fn xav_rt_cca_preserve_set() -> Val {
 /// paths in src/xa_rt_*.aln). Any rt_* helper NOT listed here or in xav-rt-xmm-partial-map
 /// fails closed and clobbers ALL xmm0..15 (65535)!
 pub fn xav_rt_xmm_preserve_set() -> Val {
-    xav_build_set_loop(vec!["rt_alloc", "rt_gc", "rt_alloc_cell", "rt_alloc_clo", "rt_cons_slow", "rt_f64_box_slow", "rt_f64_xmm0_to_int", "rt_rem_slot", "rt_cell_set", "rt_val_to_i64", "rt_i64_to_val", "rt_intern_buf", "rt_cstr_to_num", "rt_slice_chk", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_eq", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_cons", "rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_list", "rt_b_append", "rt_b_reverse", "rt_fbip_reverse", "rt_b_nth", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_len", "rt_b_length", "rt_b_elt", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_vec", "rt_b_vec_ref", "rt_b_vec_set", "rt_fbip_vec_set", "rt_b_i64_vec_make", "rt_b_i64_vec_from_list", "rt_b_i64_vec_ref", "rt_b_i64_vec_set", "rt_fbip_i64_vec_set", "rt_b_i64_vec_sum", "rt_b_i32_vec_make", "rt_b_i32_vec_from_list", "rt_b_i32_vec_ref", "rt_b_i32_vec_set", "rt_fbip_i32_vec_set", "rt_b_i32_vec_sum", "rt_b_u8_vec_make", "rt_b_u8_vec_from_list", "rt_b_u8_vec_ref", "rt_b_u8_vec_set", "rt_fbip_u8_vec_set", "rt_b_u8_vec_sum", "rt_b_f64_vec_ref", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_string_append", "rt_str_append2", "rt_b_string_downcase", "rt_b_string_join", "rt_b_string_eq_at", "rt_b_string_find", "rt_str_range_eq", "rt_b_substring", "rt_b_sub", "rt_b_slice", "rt_b_slice_eq", "rt_b_slice_ref", "rt_b_slice_to_string", "rt_b_slice_to_symbol", "rt_str_range_to_str", "rt_str_range_to_sym", "rt_b_string_to_number", "rt_b_number_to_string", "rt_b_string_to_symbol", "rt_b_symbol_to_string", "rt_b_sym", "rt_b_bytes_byte", "rt_b_bytes_concat", "rt_b_bytes_scan_atom", "rt_b_bytes_u32", "rt_b_bytes_u32_at", "rt_b_bytes_u64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at", "rt_b_bytes_patch_u32", "rt_b_bytes_write_file", "rt_b_make_map", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_read_file", "rt_b_read_line", "rt_b_write_file", "rt_b_append_file", "rt_b_write_elf_raw", "rt_b_mmap_file", "rt_b_sys_argv", "rt_b_cli_args", "rt_b_sys_mkdir", "rt_b_sys_readdir", "rt_b_sys_rename", "rt_b_sys_stat", "rt_b_sys_lstat", "rt_b_sys_readlink", "rt_b_sys_getcwd", "rt_b_sys_time_ns", "rt_b_sys_unlink", "rt_b_sha256", "rt_b_hmac_sha256", "rt_b_self", "rt_b_send", "rt_b_make_pid", "rt_b_monitor", "rt_b_node_connect", "rt_b_node_listen", "rt_b_unix_accept", "rt_b_unix_close", "rt_b_unix_connect", "rt_b_unix_listen", "rt_b_unix_read_line", "rt_b_unix_read_line_bounded", "rt_b_unix_write", "rt_b_unix_write_bounded"], HashMap::new())
+    xav_build_set_loop(vec!["rt_alloc", "rt_gc", "rt_alloc_cell", "rt_alloc_clo", "rt_cons_slow", "rt_f64_box_slow", "rt_f64_xmm0_to_int", "rt_rem_slot", "rt_cell_set", "rt_val_to_i64", "rt_i64_to_val", "rt_intern_buf", "rt_cstr_to_num", "rt_slice_chk", "rt_sandbox_tick", "rt_sb_chk_cap", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_fx_add", "rt_b_fx_sub", "rt_b_fx_sub_v", "rt_b_fx_mul", "rt_b_fx_div", "rt_b_fx_mod", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge", "rt_b_fx_eq", "rt_b_fxand", "rt_b_fxor", "rt_b_fxxor", "rt_b_fxshl", "rt_b_fxshr", "rt_b_eq", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_cons", "rt_b_car", "rt_b_cdr", "rt_b_cadr", "rt_b_cddr", "rt_b_caar", "rt_b_cdar", "rt_b_list", "rt_b_append", "rt_b_reverse", "rt_fbip_reverse", "rt_b_nth", "rt_b_null", "rt_b_not", "rt_b_pairp", "rt_b_symbolp", "rt_b_stringp", "rt_b_numberp", "rt_b_vecp", "rt_b_mapp", "rt_b_slicep", "rt_b_pidp", "rt_b_f64p", "rt_b_i64_vecp", "rt_b_f64_vecp", "rt_b_f32_vecp", "rt_b_i32_vecp", "rt_b_u8_vecp", "rt_b_functionp", "rt_b_futurep", "rt_b_len", "rt_b_length", "rt_b_elt", "rt_b_string_length", "rt_b_vec_len", "rt_b_map_len", "rt_b_slice_len", "rt_b_i64_vec_len", "rt_b_f64_vec_len", "rt_b_f32_vec_len", "rt_b_i32_vec_len", "rt_b_u8_vec_len", "rt_b_vec", "rt_b_vec_ref", "rt_b_vec_set", "rt_fbip_vec_set", "rt_b_i64_vec_make", "rt_b_i64_vec_from_list", "rt_b_i64_vec_ref", "rt_b_i64_vec_set", "rt_fbip_i64_vec_set", "rt_b_i64_vec_sum", "rt_b_i32_vec_make", "rt_b_i32_vec_from_list", "rt_b_i32_vec_ref", "rt_b_i32_vec_set", "rt_fbip_i32_vec_set", "rt_b_i32_vec_sum", "rt_b_u8_vec_make", "rt_b_u8_vec_from_list", "rt_b_u8_vec_ref", "rt_b_u8_vec_set", "rt_fbip_u8_vec_set", "rt_b_u8_vec_sum", "rt_b_f64_vec_ref", "rt_b_char_code", "rt_b_char_code_at", "rt_b_string_ref", "rt_b_string_append", "rt_str_append2", "rt_b_string_downcase", "rt_b_string_join", "rt_b_string_eq_at", "rt_b_string_find", "rt_str_range_eq", "rt_b_substring", "rt_b_sub", "rt_b_slice", "rt_b_slice_eq", "rt_b_slice_ref", "rt_b_slice_to_string", "rt_b_slice_to_symbol", "rt_str_range_to_str", "rt_str_range_to_sym", "rt_b_string_to_number", "rt_b_number_to_string", "rt_b_string_to_symbol", "rt_b_symbol_to_string", "rt_b_sym", "rt_b_bytes_byte", "rt_b_bytes_concat", "rt_b_bytes_scan_atom", "rt_b_bytes_u32", "rt_b_bytes_u32_at", "rt_b_bytes_u64", "rt_b_bytes_u64_at", "rt_b_bytes_i64_at", "rt_b_bytes_patch_u32", "rt_b_bytes_write_file", "rt_b_make_map", "rt_b_map_get_sym_raw", "rt_b_map_has_sym_raw", "rt_map_get_str_range", "rt_b_read_file", "rt_b_read_line", "rt_b_write_file", "rt_b_append_file", "rt_b_write_elf_raw", "rt_b_mmap_file", "rt_b_sys_argv", "rt_b_cli_args", "rt_b_sys_mkdir", "rt_b_sys_readdir", "rt_b_sys_rename", "rt_b_sys_stat", "rt_b_sys_lstat", "rt_b_sys_readlink", "rt_b_sys_getcwd", "rt_b_sys_time_ns", "rt_b_sys_unlink", "rt_b_self", "rt_b_send", "rt_b_make_pid", "rt_b_monitor", "rt_b_node_listen", "rt_b_unix_accept", "rt_b_unix_close", "rt_b_unix_connect", "rt_b_unix_listen", "rt_b_unix_read_line", "rt_b_unix_read_line_bounded", "rt_b_unix_write", "rt_b_unix_write_bounded", "rt_b_proc_spawn", "rt_b_proc_write", "rt_b_proc_read_line", "rt_b_proc_wait"], HashMap::new())
 }
 
 /// Audited partial XMM clobber masks for rt_* helpers that touch a bounded subset of XMM/YMMs
@@ -997,7 +997,8 @@ pub fn xav_rt_xmm_partial_map() -> Val {
     let m4 = map_put(m3, "rt_b_f64_vec_dot", 63);
     let m5 = map_put(m4, "rt_b_bytes_skip_ws", 255);
     let m6 = map_put(m5, "rt_b_f64_vec_axpy", 511);
-    map_put(m6, "rt_fbip_f64_vec_axpy", 511)
+    let m7 = map_put(m6, "rt_fbip_f64_vec_axpy", 511);
+    xav_build_mask_map_loop(vec!["rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"], 2047, m7)
 }
 
 /// Tables record passed around: (list strict-noalloc-set rax-only-set cca-set xmm-preserve-set xmm-partial-map)
@@ -1932,18 +1933,23 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
             (xav_bit(nth(2, ins)), 0, 0, xav_bit(nth(1, ins)))
         }
-        82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 => {
+        82 | 83 | 85 | 86 | 87 | 88 | 89 | 99 | 100 | 101 | 102 | 118 | 119 | 153 | 154 | 156 | 157 | 159 | 160 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             (0, 0, (xav_bit(d) | xav_bit(s)), xav_bit(d))
         }
-        90 | 94 | 116 | 117 | 133 => {
+        90 | 94 | 116 | 117 | 133 | 152 | 155 => {
             (0, 0, xav_bit(nth(2, ins)), xav_bit(nth(1, ins)))
+        }
+        158 => {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            (0, 0, (1 | (xav_bit(d) | xav_bit(s))), xav_bit(d))
         }
         91 => {
             (0, 0, (xav_bit(nth(1, ins)) | xav_bit(nth(2, ins))), 0)
         }
-        96 | 98 | 107 | 115 | 122 | 128 => {
+        96 | 98 | 107 | 115 | 122 | 128 | 151 => {
             (xav_bit(nth(1, ins)), 0, xav_bit(nth(3, ins)), 0)
         }
         103 => {
@@ -2081,6 +2087,9 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
             (5, nth(1, ins), nth(2, ins), 8)
         }
         98 => {
+            (5, nth(1, ins), nth(2, ins), 16)
+        }
+        151 => {
             (5, nth(1, ins), nth(2, ins), 16)
         }
         107 => {
@@ -3336,7 +3345,7 @@ pub fn xav_gen_sse_mem_disps(op: Val, xr: Val, base: Val, disps: Val, acc: Val) 
         acc
     } else {
         let d = head(disps);
-        let ins = (if ((op == 96) || (op == 98) || (op == 107) || (op == 136) || (op == 115) || (op == 122) || (op == 128)) { vec![op, base, d, xr] } else { vec![op, xr, base, d] });
+        let ins = (if ((op == 96) || (op == 98) || (op == 107) || (op == 136) || (op == 115) || (op == 122) || (op == 128) || (op == 151)) { vec![op, base, d, xr] } else { vec![op, xr, base, d] });
         xav_gen_sse_mem_disps(op, xr, base, tail(disps), cons(ins, acc))
     }
 }
@@ -3433,7 +3442,11 @@ pub fn xav_gen_r5_ops(ccs: Val, a0: Val) -> Val {
     let __th_13 = xav_gen_cross(43, vec![vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], dst, ids], __th_12);
     let __th_14 = xav_gen_cross(44, vec![dst, vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids], __th_13);
     let __th_15 = xav_gen_cross(45, vec![vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], dst, ids], __th_14);
-    xav_gen_cross(120, vec![dst, vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids], __th_15)
+    let __th_16 = xav_gen_cross(120, vec![dst, vec![0, 4, 5, 12, 13], vec![1, 5, 12, 15], ids], __th_15);
+    let __th_17 = xav_gen_sse_mem(151, vec![0, 7, 8, 12, 15], vec![0, 4, 5, 12, 13], vec![0, 16, -16, 256], __th_16);
+    let __th_18 = xav_gen_rr_ops(vec![152, 153, 154, 156, 158, 159, 160], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_17);
+    let __th_19 = xav_gen_cross(155, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 14, 27, 177, 255]], __th_18);
+    xav_gen_cross(157, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 4, 8, 12, 16, 255]], __th_19)
 }
 
 /// Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
@@ -5169,15 +5182,15 @@ pub fn xav_air_verify_mod(mod_form: Val) -> Val {
     }
 }
 
-/// Structural & operand bounds check for ALL 0..150 AIR-emitted x86-64 opcodes (incl. R5 140..150 & 5-arg SIB!)
+/// Structural & operand bounds check for ALL 0..160 AIR-emitted x86-64 opcodes (incl. R5 140..150, SHA-NI 151..160 & 5-arg SIB!)
 pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: Val, idx: Val, local_lbls: Val, fn_entries: Val) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
         let op = head(ins);
         let alen = xav_list_len(ins);
-        if ((!numberp(op)) || (op < 0) || (op > 150) || (op == 146) || (op == 147) || (op == 149)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..150: ", op.to_string())
+        if ((!numberp(op)) || (op < 0) || (op > 160) || (op == 146) || (op == 147) || (op == 149)) {
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..160: ", op.to_string())
         } else if ((op == 40) || (op == 42) || (op == 44) || (op == 120)) {
             if (!(((alen == 4) || (alen == 5)) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && al_truthy(xav_reg_ok_p(nth(3, ins))) && ((alen == 4) || al_truthy(xav_i32_ok_p(nth(4, ins)))))) {
                 concat(fn_name, "@", idx.to_string(), ": invalid SIB load operand in op ", op.to_string())
@@ -5243,6 +5256,24 @@ pub fn xav_amir_check_inst_bounds(ins: Val, fn_name: Val, idx: Val, local_lbls: 
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid mov-gsi64 operand in op 150")
+            }
+        } else if (op == 151) {
+            if ((alen == 4) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_i32_ok_p(nth(2, ins))) && al_truthy(xav_reg_ok_p(nth(3, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid movdqu-mx operand in op 151")
+            }
+        } else if ((op == 152) || (op == 153) || (op == 154) || (op == 156) || (op == 158) || (op == 159) || (op == 160)) {
+            if ((alen == 3) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins)))) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid SSE/SHA-NI reg-reg operand in op ", op.to_string())
+            }
+        } else if ((op == 155) || (op == 157)) {
+            if ((alen == 4) && al_truthy(xav_reg_ok_p(nth(1, ins))) && al_truthy(xav_reg_ok_p(nth(2, ins))) && numberp(nth(3, ins)) && (nth(3, ins) >= 0) && (nth(3, ins) <= 255)) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid SSE/SSSE3 xxi imm8 operand in op ", op.to_string())
             }
         } else {
             xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
@@ -6448,7 +6479,7 @@ pub fn xav_print_help() -> Val {
     print("  --air               Verify AIR-H/AIR-L CFG/SSA/P1 + AIR x86-64 MIR CFG/R1-R4 (with --file or full AIR suite)");
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
-    print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150) size + ELF64 vs GAS cross-check");
+    print("  --check-encoder     Run exhaustive opcode (0..139 + R5 140..150 + SHA-NI 151..160) size + ELF64 vs GAS cross-check");
     print("  --self-test         Run legacy (4x2 + 61 neg), AIR/MIR (4x2 + 44 neg) & encoder cross-check");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --verbose, -v       Print per-target verification details");

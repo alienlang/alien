@@ -1,0 +1,170 @@
+#!/usr/bin/env alien-run
+;;; tests/run_exp_pkg_test.aln -- Test runner for lib/exp experimental package tier (13 checks)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or nil when unset or empty.
+(def env-nonempty-nil (name) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Walk upward from dir looking for the repository root containing marker-rel, or return nil.
+(def find-repo-up (dir marker-rel) !fs-ro
+  (cond
+    ((or (null dir) (fx= (len dir) 0)) nil)
+    ((sh/file-p (sh/path-join dir marker-rel)) dir)
+    (t
+     (let ((parent (sh/dirname dir)))
+       (if (equal parent dir) nil (find-repo-up parent marker-rel))))))
+
+;; Probe a candidate file path's parent directory upward for marker-rel, resolving symlinks and relative paths.
+(def find-repo-from-file (path marker-rel) (!fs-ro !exec)
+  (if (or (null path) (not (stringp path)) (fx= (len path) 0))
+    nil
+    (let* ((rp (sh/realpath path))
+           (ap (if (not (null rp)) rp (sh/abs-path path))))
+      (if (null ap) nil (find-repo-up (sh/dirname ap) marker-rel)))))
+
+;; Locate the repository root from cwd, ALIEN_SCRIPT_PATH, argv[0], or ALIEN_BIN/ALIEN/PATH alien; returns nil if absent.
+(def resolve-repo-dir () (!io !fs-ro !exec)
+  (let* ((marker "tests/exp_pkg_test.aln")
+         (wd (sh/cwd))
+         (r1 (if (null wd) nil (find-repo-up wd marker))))
+    (if (not (null r1))
+      r1
+      (let ((r2 (find-repo-from-file (env-nonempty-nil "ALIEN_SCRIPT_PATH") marker)))
+        (if (not (null r2))
+          r2
+          (let ((r3 (find-repo-from-file (car (sys-argv)) marker)))
+            (if (not (null r3))
+              r3
+              (let ((r4 (find-repo-from-file (env-nonempty-nil "ALIEN_BIN") marker)))
+                (if (not (null r4))
+                  r4
+                  (let ((r5 (find-repo-from-file (env-nonempty-nil "ALIEN") marker)))
+                    (if (not (null r5))
+                      r5
+                      (find-repo-from-file (sh/which "alien") marker))))))))))))
+
+;; Resolve an executable alien CLI binary from ALIEN_BIN, ALIEN, <repo>/build/alien, or PATH.
+(def resolve-alien-bin (repo-dir) (!fs-ro !exec)
+  (let* ((e1 (env-nonempty-nil "ALIEN_BIN"))
+         (e2 (if (not (null e1)) e1 (env-nonempty-nil "ALIEN")))
+         (cand (if (not (null e2)) e2 (sh/path-join repo-dir "build/alien")))
+         (cand-repo (sh/path-join repo-dir cand)))
+    (cond
+      ((and (sh/file-p cand) (sh/exec-p cand))
+       (let ((ap (sh/abs-path cand))) (if (null ap) cand ap)))
+      ((and (sh/file-p cand-repo) (sh/exec-p cand-repo))
+       (let ((ap (sh/abs-path cand-repo))) (if (null ap) cand-repo ap)))
+      (t (sh/which "alien")))))
+
+;; Run one test command in repo-dir, requiring exit code 0 and optional output marker, updating (pass . fail).
+(def run-one-check (repo-dir desc argv require-marker tally) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir nil argv ""))
+         (rc (at res 0))
+         (out (cat (at res 1) (at res 2)))
+         (p-cnt (car tally))
+         (f-cnt (cdr tally)))
+    (cond
+      ((not (fx= rc 0))
+       (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      ((and require-marker (not (s/contains out "ALL_TESTS_PASSED")))
+       (print (cat "[FAIL] " desc ": missing ALL_TESTS_PASSED marker"))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      (t
+       (print (cat "[PASS] " desc))
+       (cons (fx+ p-cnt 1) f-cnt)))))
+
+;; Execute all 13 experimental package and Lean 4 extraction checks in sequence.
+(def run-suite (repo-dir alien tmp-dir) (!io !exec)
+  (->> (cons 0 0)
+    (run-one-check repo-dir
+      "exp_pkg -O1 --caps none"
+      (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_pkg -O2 --caps none"
+      (list alien "-O2" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_pkg -O1 GC64K stress"
+      (list alien "-O1" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_pkg -O2 GC64K stress"
+      (list alien "-O2" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_pkg_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp.path Lean 4 extraction (--lean)"
+      (list alien "--lib-dir" "lib" "--file" "lib/exp/path.aln" "--lean" "--lean-out" (sh/path-join tmp-dir "path.lean"))
+      nil)
+    (run-one-check repo-dir
+      "exp_fs_safe -O1"
+      (list alien "-O1" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_fs_safe -O2"
+      (list alien "-O2" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_fs_safe -O1 GC64K stress"
+      (list alien "-O1" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_fs_safe -O2 GC64K stress"
+      (list alien "-O2" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_fs_safe_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_sse_jsonrpc -O1 --caps none"
+      (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_sse_jsonrpc -O2 --caps none"
+      (list alien "-O2" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_sse_jsonrpc -O1 GC64K stress"
+      (list alien "-O1" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
+      t)
+    (run-one-check repo-dir
+      "exp_sse_jsonrpc -O2 GC64K stress"
+      (list alien "-O2" "--caps" "none" "--gc-size" "65536" "--lib-dir" "lib" "--file" "tests/exp_sse_jsonrpc_test.aln" "--run" "main")
+      t)))
+
+;; Entry point locating alien, running all 13 exp_pkg checks, cleaning up temp files, and printing the summary.
+(def xa-cli-main () (!io !fs-ro !exec)
+  (let ((repo-dir (resolve-repo-dir)))
+    (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
+      (progn
+        (print-err "Error: could not locate Alien repository root (missing tests/exp_pkg_test.aln)")
+        1)
+      (let ((alien (resolve-alien-bin repo-dir)))
+        (if (or (null alien) (not (and (sh/file-p alien) (sh/exec-p alien))))
+          (progn
+            (print-err "Error: alien binary not found (set ALIEN_BIN=/path/to/alien)")
+            1)
+          (let ((tmp-dir (sh/mktemp-dir "exp_pkg_test")))
+            (if (null tmp-dir)
+              (progn
+                (print-err "Error: failed to create temporary directory")
+                1)
+              (let* ((_h (print (cat "=== Running exp_pkg test suite with " alien " ===")))
+                     (tally (run-suite repo-dir alien tmp-dir))
+                     (_rm (sh/rm-rf tmp-dir))
+                     (p-cnt (car tally))
+                     (f-cnt (cdr tally)))
+                (print "")
+                (print (cat "=== Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed ==="))
+                (if (fx= f-cnt 0)
+                  (progn
+                    (print "All exp_pkg tests PASSED!")
+                    0)
+                  (progn
+                    (print "Some tests FAILED!")
+                    1))))))))))

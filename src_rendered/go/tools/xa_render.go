@@ -2330,10 +2330,10 @@ func xarPushListRev(xs any, stk any) any {
 	}
 }
 
-// Test whether a callee name is an mmap or Unix-socket I/O primitive counted in the render summary
-// banner.
+// Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
+// counted in the render summary banner.
 func xarIsIoBuiltinP(hn any) any {
-	return (alEqual(hn, "mmap-file") || alEqual(hn, "unix-listen") || alEqual(hn, "unix-accept") || alEqual(hn, "unix-connect") || alEqual(hn, "unix-read-line") || alEqual(hn, "unix-write") || alEqual(hn, "unix-close"))
+	return (alEqual(hn, "mmap-file") || alEqual(hn, "unix-listen") || alEqual(hn, "unix-accept") || alEqual(hn, "unix-connect") || alEqual(hn, "unix-read-line") || alEqual(hn, "unix-write") || alEqual(hn, "unix-close") || alEqual(hn, "proc-spawn") || alEqual(hn, "proc-write") || alEqual(hn, "proc-read-line") || alEqual(hn, "proc-wait"))
 }
 
 // Tail-recursive AST walk counting effectful primitives (`sys-exec`, JIT, `spawn`, `pmap`,

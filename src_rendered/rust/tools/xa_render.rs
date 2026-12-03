@@ -2216,10 +2216,10 @@ pub fn xar_push_list_rev(xs: Val, stk: Val) -> Val {
     }
 }
 
-/// Test whether a callee name is an mmap or Unix-socket I/O primitive counted in the render summary
-/// banner.
+/// Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
+/// counted in the render summary banner.
 pub fn xar_is_io_builtin_p(hn: Val) -> Val {
-    ((hn == "mmap-file") || ((hn == "unix-listen") || ((hn == "unix-accept") || ((hn == "unix-connect") || ((hn == "unix-read-line") || ((hn == "unix-write") || (hn == "unix-close")))))))
+    ((hn == "mmap-file") || ((hn == "unix-listen") || ((hn == "unix-accept") || ((hn == "unix-connect") || ((hn == "unix-read-line") || ((hn == "unix-write") || ((hn == "unix-close") || ((hn == "proc-spawn") || ((hn == "proc-write") || ((hn == "proc-read-line") || (hn == "proc-wait")))))))))))
 }
 
 /// Tail-recursive AST walk counting effectful primitives (`sys-exec`, JIT, `spawn`, `pmap`,

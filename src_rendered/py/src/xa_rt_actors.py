@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 252 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 
@@ -653,6 +653,16 @@ def xa_rt_act_emit_quads_onto(xs, acc):
     else:
         return xa_rt_act_emit_quads_onto(tail(xs), xa_asm(acc, quad_data(head(xs))))
 
+# Pack an even-length list of 32-bit unsigned constants into little-endian 64-bit .data quad words.
+def xa_rt_act_emit_u32s_onto(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        w0 = head(xs)
+        w1 = nth(1, xs)
+        q = ((w1 * 4294967296) + w0)
+        return xa_rt_act_emit_u32s_onto(tail(tail(xs)), xa_asm(acc, quad_data(q)))
+
 # Return the 64 FIPS 180-4 SHA-256 round constants K[0..63].
 def xa_rt_act_sha_k_list():
     return [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
@@ -664,7 +674,7 @@ def xa_rt_act_sha_h0_list():
 # Data for the mutual challenge-response handshake and SHA-256: protocol magic/version, MAC direction labels,
 # error strings, the FIPS 180-4 round constants K[0..63] and initial hash H0[0..7] (32-bit values in qword slots).
 def xa_rt_act_emit_net_data_onto(acc):
-    return xa_asm(acc, xa_rt_data_q("rt_remote_pend", 0), xa_rt_data_cstr("rt_msg_pid_range", "make-pid expects node and local ids in 0..4294967295\n"), xa_rt_data_cstr("rt_nsec_magic", "ALNODE02"), xa_rt_data_cstr("rt_nsec_lbl_c", "ALNODE-C"), xa_rt_data_cstr("rt_nsec_lbl_s", "ALNODE-S"), xa_rt_data_cstr("rt_nsec_ck_key", "ALIEN_NODE_COOKIE="), xa_rt_data_cstr("rt_nsec_bind_key", "ALIEN_NODE_BIND="), xa_rt_data_cstr("rt_nsec_msg_ck", "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n"), xa_rt_data_cstr("rt_nsec_msg_bind", "ALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n"), xa_rt_data_cstr("rt_nsec_msg_cap", "node-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n"), xa_rt_data_cstr("rt_nsec_msg_to", "node-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n"), xa_rt_data_cstr("rt_nsec_msg_sh", "node-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n"), xa_rt_data_cstr("rt_nsec_msg_rst", "node-connect: network error while reading the listener's handshake greeting (connection reset)\n"), xa_rt_data_cstr("rt_nsec_msg_auth", "node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n"), xa_rt_data_bclo("rt_clo_sha256", "rt_b_sha256", 1), xa_rt_data_bclo("rt_clo_hmac_sha256", "rt_b_hmac_sha256", 2), label("rt_nsec_sha_h0"), xa_rt_act_emit_quads_onto(xa_rt_act_sha_h0_list()), label("rt_nsec_sha_k"), xa_rt_act_emit_quads_onto(xa_rt_act_sha_k_list()))
+    return xa_asm(acc, xa_rt_data_q("rt_remote_pend", 0), xa_rt_data_cstr("rt_msg_pid_range", "make-pid expects node and local ids in 0..4294967295\n"), xa_rt_data_cstr("rt_nsec_magic", "ALNODE02"), xa_rt_data_cstr("rt_nsec_lbl_c", "ALNODE-C"), xa_rt_data_cstr("rt_nsec_lbl_s", "ALNODE-S"), xa_rt_data_cstr("rt_nsec_ck_key", "ALIEN_NODE_COOKIE="), xa_rt_data_cstr("rt_nsec_bind_key", "ALIEN_NODE_BIND="), xa_rt_data_cstr("rt_nsec_msg_ck", "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n"), xa_rt_data_cstr("rt_nsec_msg_bind", "ALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n"), xa_rt_data_cstr("rt_nsec_msg_cap", "node-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n"), xa_rt_data_cstr("rt_nsec_msg_to", "node-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n"), xa_rt_data_cstr("rt_nsec_msg_sh", "node-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n"), xa_rt_data_cstr("rt_nsec_msg_rst", "node-connect: network error while reading the listener's handshake greeting (connection reset)\n"), xa_rt_data_cstr("rt_nsec_msg_auth", "node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n"), xa_rt_data_bclo("rt_clo_sha256", "rt_b_sha256", 1), xa_rt_data_bclo("rt_clo_hmac_sha256", "rt_b_hmac_sha256", 2), label("rt_nsec_sha_h0"), xa_rt_act_emit_quads_onto(xa_rt_act_sha_h0_list()), label("rt_nsec_sha_k"), xa_rt_act_emit_quads_onto(xa_rt_act_sha_k_list()), align8(), label("rt_nsec_shani_shuf"), xa_rt_act_emit_u32s_onto([66051, 67438087, 134810123, 202182159]), label("rt_nsec_sha_k32"), xa_rt_act_emit_u32s_onto(xa_rt_act_sha_k_list()))
 
 # SHA-256 (FIPS 180-4) on 32-bit words kept zero-extended in 64-bit registers; no rotate op exists so ror = shr|shl+mask.
 # ctx = state[8 qwords] | block[64] | u64 total length | u64 buffered bytes (144 bytes, caller-provided).
@@ -697,16 +707,53 @@ def xa_rt_act_emit_client_hs_onto(acc):
 # Builtins (sha256 str) and (hmac-sha256 key msg): 32-byte raw digest as an immutable string (no capability required).
 # Inside xa-jit-sandbox (gs:320 == 2) they charge step fuel of 1 + len/64 (one unit per SHA-256 block) so hashing cannot hide CPU time.
 # (xa-rt-act-emit-sha-builtins-onto continued, part 2)
+# Emit one 4-round Intel SHA-NI group g (0..15) with interleaved message schedule expansion.
+# Expects rsi=block64, r8=&K32[0], xmm1=STATE0[A,B,E,F], xmm2=STATE1[C,D,G,H], xmm8=SHUF_MASK.
+def xa_rt_act_emit_shani_group_onto(g, acc):
+    m0 = (3 + (g & 3))
+    m1 = (3 + ((g + 1) & 3))
+    m3 = (3 + ((g + 3) & 3))
+    koff = (g * 16)
+    a1 = (xa_asm(acc, movdqu_xm(m0, 6, koff), pshufb_xx(m0, 8)) if (g < 4) else acc)
+    a2 = xa_asm(a1, movdqu_xm(0, 8, koff), paddd_xx(0, m0), sha256rnds2_xx(2, 1))
+    a3 = (xa_asm(a2, movdqa_xx(7, m0), palignr_xxi(7, m3, 4), paddd_xx(m1, 7), sha256msg2_xx(m1, m0)) if ((g >= 3) and (g <= 14)) else a2)
+    a4 = xa_asm(a3, pshufd_xxi(0, 0, 14), sha256rnds2_xx(1, 2))
+    if ((g >= 1) and (g <= 12)):
+        return xa_asm(a4, sha256msg1_xx(m3, m0))
+    else:
+        return a4
+
+# Tail-recursively emit all 16 4-round SHA-NI groups (rounds 0..63).
+def xa_rt_act_emit_shani_groups_loop(g, acc):
+    if (g >= 16):
+        return acc
+    else:
+        return xa_rt_act_emit_shani_groups_loop((g + 1), xa_rt_act_emit_shani_group_onto(g, acc))
+
+# Emit the shared 64-round SHA-NI block compression core (saves initial STATE0/STATE1 in xmm9/xmm10 and adds back).
+# Preserves all GPRs and xmm8; clobbers xmm0, xmm3..7, xmm9..10 and updates xmm1/xmm2 in place.
+def xa_rt_act_emit_shani_64rounds_onto(acc):
+    __th_1 = xa_asm(acc, movdqa_xx(9, 1), movdqa_xx(10, 2))
+    __th_2 = xa_rt_act_emit_shani_groups_loop(0, __th_1)
+    __th_3 = xa_op2("paddd-xx", 1, 9, __th_2)
+    return xa_op2("paddd-xx", 2, 10, __th_3)
+
+# Emit legacy rt_nsec_sha_block(rdi=ctx, rsi=block64): CPUID-gated SHA-NI fast path with scalar fallback.
+# Frameless leaf: clobbers only rax, rcx, r8, and xmm0..xmm10; preserves all callee-saved registers.
+def xa_rt_act_emit_shani_block_onto(acc):
+    return xa_asm(acc, label("rt_nsec_sha_block"), mov_rrip(0, "rt_has_sha_ni"), cmp_ri(0, 0), jcc("e", "rt_nsec_sha_block_scalar"), movdqu_xm(4, 7, 0), movdqu_xm(5, 7, 16), movdqu_xm(6, 7, 32), movdqu_xm(7, 7, 48), pshufd_xxi(4, 4, 32), pshufd_xxi(6, 6, 32), movdqa_xx(1, 6), punpckhqdq_xx(1, 4), pshufd_xxi(5, 5, 32), pshufd_xxi(7, 7, 32), movdqa_xx(2, 7), punpckhqdq_xx(2, 5), lea_rip(8, "rt_nsec_shani_shuf"), movdqu_xm(8, 8, 0), lea_rip(8, "rt_nsec_sha_k32"), xa_rt_act_emit_shani_64rounds_onto, movq_rx(0, 1), mov_rr(1, 0), shr_ri(1, 32), mov_rr32(0, 0), mov_mr(7, 32, 1), mov_mr(7, 40, 0), pshufd_xxi(1, 1, 14), movq_rx(0, 1), mov_rr(1, 0), shr_ri(1, 32), mov_rr32(0, 0), mov_mr(7, 0, 1), mov_mr(7, 8, 0), movq_rx(0, 2), mov_rr(1, 0), shr_ri(1, 32), mov_rr32(0, 0), mov_mr(7, 48, 1), mov_mr(7, 56, 0), pshufd_xxi(2, 2, 14), movq_rx(0, 2), mov_rr(1, 0), shr_ri(1, 32), mov_rr32(0, 0), mov_mr(7, 16, 1), mov_mr(7, 24, 0), ret())
+
 # Emit all Alien-S cryptographic and handshake groups (SHA-256, HMAC-SHA256, server/client handshakes, handshake slots, builtins).
 def xa_rt_act_emit_net_crypto_onto(acc):
     __th_1 = acc
-    __th_2 = xa_sys_emit_group("sha-core", __th_1)
-    __th_3 = xa_rt_act_emit_mac_onto(__th_2)
-    __th_4 = xa_rt_act_emit_server_hs_onto(__th_3)
-    __th_5 = xa_rt_act_emit_client_hs_onto(__th_4)
-    __th_6 = xa_rt_act_emit_hs_slots_onto(__th_5)
-    __th_7 = xa_rt_act_emit_hs_rel_onto(__th_6)
-    return xa_sys_emit_group("sha-builtins", __th_7)
+    __th_2 = xa_rt_act_emit_shani_block_onto(__th_1)
+    __th_3 = xa_sys_emit_group("sha-core", __th_2)
+    __th_4 = xa_rt_act_emit_mac_onto(__th_3)
+    __th_5 = xa_rt_act_emit_server_hs_onto(__th_4)
+    __th_6 = xa_rt_act_emit_client_hs_onto(__th_5)
+    __th_7 = xa_rt_act_emit_hs_slots_onto(__th_6)
+    __th_8 = xa_rt_act_emit_hs_rel_onto(__th_7)
+    return xa_sys_emit_group("sha-builtins", __th_8)
 
 # Emit rt_b_node_listen: require cookie/bind address, open SO_REUSEADDR TCP listener, and clone the accept thread.
 def xa_rt_act_emit_node_listen_onto(acc):

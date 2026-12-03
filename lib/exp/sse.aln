@@ -1,0 +1,422 @@
+;;; lib/exp/sse.aln — Pure WHATWG SSE parser & OpenAI streaming accumulator
+;;;
+;;; 100% pure, --caps none compatible, depends on (import exp.json :as json).
+;;; Provides incremental single-line SSE classification (parse-chunk-line),
+;;; full-stream WHATWG SSE event parsing (parse-events), and OpenAI Chat
+;;; Completions delta/tool-call accumulation (accumulate-openai-event,
+;;; parse-openai-stream).
+;;;
+;;; Event map shape returned by parse-events / sse-feed-line:
+;;;   (map "event" <str> "data" <str> "id" <str>)
+;;;
+;;; Tool-call map shape returned by openai-state-tool-calls / parse-openai-stream:
+;;;   (map "index" <i64> "id" <str> "type" <str>
+;;;        "name" <str> "arguments" <str>
+;;;        "function" (map "name" <str> "arguments" <str>))
+
+(module exp.sse
+  (export parse-chunk-line
+          sse-state-init
+          sse-feed-line
+          sse-flush
+          parse-events
+          openai-state-init
+          openai-state-content
+          openai-state-tool-calls
+          openai-done-p
+          openai-finish-reason
+          accumulate-openai-event
+          parse-openai-stream)
+  (import exp.json :as json)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal string, whitespace & numeric-sort helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks whether an ASCII byte code is standard whitespace (space, tab, LF, CR).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Advances forward from index i to the first non-whitespace byte offset.
+  (def- trim-start ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ws-byte-p (char-code-at s i))))
+      i
+      (trim-start s (fx+ i 1) n)))
+
+  ;; Scans backward from index i to the offset just past the last non-whitespace byte.
+  (def- trim-end ((s str) (i i64)) -> i64
+    (if (or (fx<= i 0) (not (ws-byte-p (char-code-at s (fx- i 1)))))
+      i
+      (trim-end s (fx- i 1))))
+
+  ;; Removes leading and trailing ASCII whitespace to normalize sentinel checks.
+  (def- str-trim ((s str)) -> str
+    (let* ((n (len s))
+           (a (trim-start s 0 n))
+           (b (trim-end s n)))
+      (if (fx>= a b) "" (sub s a b))))
+
+  ;; Strips one trailing LF and/or CR line terminator so line classifiers accept raw or chomped lines.
+  (def- strip-line-ending ((line str)) -> str
+    (let* ((n0 (len line))
+           (n1 (if (and (fx> n0 0) (fx= (char-code-at line (fx- n0 1)) 10))
+                 (fx- n0 1)
+                 n0))
+           (n2 (if (and (fx> n1 0) (fx= (char-code-at line (fx- n1 1)) 13))
+                 (fx- n1 1)
+                 n1)))
+      (if (fx= n2 n0) line (sub line 0 n2))))
+
+  ;; Strips one optional leading UTF-8 BOM (EF BB BF) from stream start per WHATWG SSE rules.
+  (def- strip-utf8-bom ((s str)) -> str
+    (if (and (fx>= (len s) 3)
+             (fx= (char-code-at s 0) 239)
+             (fx= (char-code-at s 1) 187)
+             (fx= (char-code-at s 2) 191))
+      (sub s 3 (len s))
+      s))
+
+  ;; Finds the nearest CR (13) or LF (10) byte at or after pos, or -1 if none remains.
+  (def- find-eol ((s str) (pos i64)) -> i64
+    (let ((lf (bytes-find-byte s pos 10))
+          (cr (bytes-find-byte s pos 13)))
+      (cond
+        ((and (fx< lf 0) (fx< cr 0)) -1)
+        ((fx< lf 0) cr)
+        ((fx< cr 0) lf)
+        ((fx< cr lf) cr)
+        (t lf))))
+
+  ;; Splits raw SSE text into logical lines across CRLF, LF, and bare CR endings.
+  (def- split-sse-lines-loop ((s str) (pos i64) (n i64) (acc list)) -> list
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((eol (find-eol s pos)))
+        (if (fx< eol 0)
+          (reverse (cons (sub s pos n) acc))
+          (let* ((line (sub s pos eol))
+                 (b (char-code-at s eol))
+                 (next (if (and (fx= b 13)
+                                (fx< (fx+ eol 1) n)
+                                (fx= (char-code-at s (fx+ eol 1)) 10))
+                         (fx+ eol 2)
+                         (fx+ eol 1))))
+            (split-sse-lines-loop s next n (cons line acc)))))))
+
+  ;; Splits raw SSE payload text into a list of logical lines across CRLF, LF, and bare CR endings.
+  (def- split-sse-lines ((raw-text str)) -> list
+    (let ((n (len raw-text)))
+      (if (fx= n 0)
+        nil
+        (split-sse-lines-loop raw-text 0 n nil))))
+
+  ;; Reverses a prefix list onto a tail list in O(1) stack space.
+  (def- rev-append ((rev list) (tail list)) -> list
+    (if (null rev)
+      tail
+      (rev-append (cdr rev) (cons (car rev) tail))))
+
+  ;; Inserts an integer into an ascending sorted list in O(1) stack for deterministic tool-call ordering.
+  (def- insert-int-sorted-loop ((x i64) (xs list) (rev-prefix list)) -> list
+    (if (null xs)
+      (rev-append rev-prefix (list x))
+      (let ((h (car xs)))
+        (if (<= x h)
+          (rev-append rev-prefix (cons x xs))
+          (insert-int-sorted-loop x (cdr xs) (cons h rev-prefix))))))
+
+  ;; Sorts integer indices in ascending numeric order via tail-recursive insertion sort.
+  (def- sort-ints-loop ((xs list) (acc list)) -> list
+    (if (null xs)
+      acc
+      (sort-ints-loop (cdr xs) (insert-int-sorted-loop (car xs) acc nil))))
+
+  ;; Returns a list of fixnum keys sorted in ascending numeric order.
+  (def- sort-int-keys ((xs list)) -> list
+    (sort-ints-loop xs nil))
+
+  ;; Validates that value is a non-negative 61-bit fixnum suitable for a tool-call index.
+  (def- nonneg-fixnum-p (v) -> bool
+    (and (numberp v)
+         (not (f64p v))
+         (>= v 0)
+         (<= v 1152921504606846975)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; WHATWG Server-Sent Events (SSE) parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Classifies a single SSE line into a tagged pair for live incremental streaming loops.
+  ;; Returns (cons 'blank ""), (cons 'comment txt), (cons 'data val), (cons 'event val),
+  ;; (cons 'id val), or (cons 'other (cons field val)), stripping one space after ':'.
+  (def parse-chunk-line ((line str))
+    (let* ((s (strip-line-ending line))
+           (n (len s)))
+      (cond
+        ((fx= n 0) (cons 'blank ""))
+        ((fx= (char-code-at s 0) 58) (cons 'comment (sub s 1 n)))
+        (t
+         (let* ((colon (bytes-find-byte s 0 58))
+                (field (if (fx< colon 0) s (sub s 0 colon)))
+                (val (if (fx< colon 0)
+                       ""
+                       (let ((vstart (fx+ colon 1)))
+                         (if (and (fx< vstart n) (fx= (char-code-at s vstart) 32))
+                           (sub s (fx+ vstart 1) n)
+                           (sub s vstart n))))))
+           (cond
+             ((equal field "data") (cons 'data val))
+             ((equal field "event") (cons 'event val))
+             ((equal field "id") (cons 'id val))
+             (t (cons 'other (cons field val)))))))))
+
+  ;; Creates an empty incremental SSE event parser state with default message event buffers.
+  (def sse-state-init ()
+    (map "data-parts" nil
+         "event-type" ""
+         "last-id" ""
+         "seen-line" nil))
+
+  ;; Dispatches buffered data lines into an event map if any data: line was seen, resetting buffers.
+  (def sse-flush ((st map))
+    (let ((parts (get st "data-parts"))
+          (last-id (get st "last-id"))
+          (seen-line (get st "seen-line")))
+      (if (null parts)
+        (cons (map "data-parts" nil "event-type" "" "last-id" last-id "seen-line" seen-line) nil)
+        (let* ((ev-raw (get st "event-type"))
+               (ev-type (if (fx= (len ev-raw) 0) "message" ev-raw))
+               (data-str (string-join (reverse parts) "\n"))
+               (ev (map "event" ev-type "data" data-str "id" last-id))
+               (next-st (map "data-parts" nil "event-type" "" "last-id" last-id "seen-line" seen-line)))
+          (cons next-st ev)))))
+
+  ;; Feeds one SSE line into parser state, returning (cons next-state event-or-nil).
+  ;; Strips one optional leading UTF-8 BOM on line 1; emits on blank lines; ignores comments and NUL ids.
+  (def sse-feed-line ((st map) (line str))
+    (let* ((first-line (not (get st "seen-line")))
+           (clean-line (if first-line (strip-utf8-bom line) line))
+           (st1 (if first-line (put st "seen-line" t) st))
+           (parsed (parse-chunk-line clean-line))
+           (kind (car parsed))
+           (val (cdr parsed)))
+      (cond
+        ((eq kind 'blank) (sse-flush st1))
+        ((eq kind 'comment) (cons st1 nil))
+        ((eq kind 'data)
+         (cons (put st1 "data-parts" (cons val (get st1 "data-parts"))) nil))
+        ((eq kind 'event)
+         (cons (put st1 "event-type" val) nil))
+        ((eq kind 'id)
+         ;; WHATWG SSE: ignore id fields containing U+0000 NULL
+         (if (fx< (bytes-find-byte val 0 0) 0)
+           (cons (put st1 "last-id" val) nil)
+           (cons st1 nil)))
+        (t (cons st1 nil)))))
+
+  ;; Folds SSE lines sequentially through sse-feed-line and flushes any pending event at EOF.
+  (def- parse-events-loop ((lines list) (st map) (acc list)) -> list
+    (if (null lines)
+      (let* ((flushed (sse-flush st))
+             (ev (cdr flushed)))
+        (reverse (if (null ev) acc (cons ev acc))))
+      (let* ((step (sse-feed-line st (car lines)))
+             (next-st (car step))
+             (ev (cdr step))
+             (next-acc (if (null ev) acc (cons ev acc))))
+        (parse-events-loop (cdr lines) next-st next-acc))))
+
+  ;; Parses raw WHATWG SSE text into a list of event maps, flushing on blank lines and EOF.
+  (def parse-events ((raw-text str)) -> list
+    (parse-events-loop (split-sse-lines raw-text) (sse-state-init) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; OpenAI Chat Completions streaming accumulator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an empty accumulator state for OpenAI SSE chat completion chunks.
+  (def openai-state-init ()
+    (map "content-parts" nil
+         "tool-calls" (map)
+         "done" nil
+         "finish-reason" ""))
+
+  ;; Joins all accumulated choices[0].delta.content fragments into the complete text string.
+  (def openai-state-content ((state map)) -> str
+    (string-join (reverse (get state "content-parts")) ""))
+
+  ;; Returns t once the [DONE] sentinel event has been observed in the stream.
+  (def openai-done-p ((state map)) -> bool
+    (if (get state "done") t nil))
+
+  ;; Returns the last non-empty choices[0].finish_reason observed, or "" if none yet.
+  (def openai-finish-reason ((state map)) -> str
+    (get state "finish-reason"))
+
+  ;; Materializes sorted tool-call slots from the accumulator map into finalized tool-call maps.
+  (def- finalize-tool-calls-loop ((tc-map map) (indices list) (acc list)) -> list
+    (if (null indices)
+      (reverse acc)
+      (let* ((idx (car indices))
+             (slot (get tc-map idx))
+             (name-str (string-join (reverse (get slot "name-parts")) ""))
+             (args-str (string-join (reverse (get slot "args-parts")) ""))
+             (entry (map "index" idx
+                         "id" (get slot "id")
+                         "type" (get slot "type")
+                         "name" name-str
+                         "arguments" args-str
+                         "function" (map "name" name-str "arguments" args-str))))
+        (finalize-tool-calls-loop tc-map (cdr indices) (cons entry acc)))))
+
+  ;; Returns accumulated tool calls sorted in ascending numeric index order.
+  (def openai-state-tool-calls ((state map)) -> list
+    (let* ((tc-map (get state "tool-calls"))
+           (sorted-idx (sort-int-keys (map-keys tc-map))))
+      (finalize-tool-calls-loop tc-map sorted-idx nil)))
+
+  ;; Formats an in-stream OpenAI {"error": ...} payload into a readable error message string.
+  (def- format-stream-error (err-val) -> str
+    (cond
+      ((stringp err-val) (cat "SSE stream error: " err-val))
+      ((mapp err-val)
+       (let ((msg (json/get-str err-val "message" ""))
+             (etype (json/get-str err-val "type" "")))
+         (cond
+           ((and (fx> (len msg) 0) (fx> (len etype) 0))
+            (cat "SSE stream error (" etype "): " msg))
+           ((fx> (len msg) 0)
+            (cat "SSE stream error: " msg))
+           (t (cat "SSE stream error: " (json/stringify err-val))))))
+      (t (cat "SSE stream error: " (json/stringify err-val)))))
+
+  ;; Merges one streamed tool_call delta object into the index-keyed accumulator map.
+  ;; Preserves prior id/type across empty continuations and concatenates split name/arguments chunks.
+  (def- merge-one-tool-call ((tc-map map) tc)
+    (if (not (mapp tc))
+      (cons nil "SSE tool_call entry must be an object")
+      (let ((idx-ok (if (has tc "index") (nonneg-fixnum-p (get tc "index")) t)))
+        (if (not idx-ok)
+          (cons nil "SSE tool_call index must be a non-negative integer")
+          (let* ((idx (if (has tc "index") (get tc "index") 0))
+                 (slot (if (has tc-map idx)
+                         (get tc-map idx)
+                         (map "id" "" "type" "function" "name-parts" nil "args-parts" nil)))
+                 (id-chunk (json/get-str tc "id" ""))
+                 (next-id (if (fx> (len id-chunk) 0) id-chunk (get slot "id")))
+                 (type-chunk (json/get-str tc "type" ""))
+                 (next-type (if (fx> (len type-chunk) 0) type-chunk (get slot "type")))
+                 (has-fn (and (has tc "function") (not (json/json-null-p (get tc "function"))))))
+            (if (not has-fn)
+              (let ((slot1 (put (put slot "id" next-id) "type" next-type)))
+                (cons t (put tc-map idx slot1)))
+              (let ((fn-obj (get tc "function")))
+                (if (not (mapp fn-obj))
+                  (cons nil "SSE tool_call.function must be an object")
+                  (let* ((name-chunk (json/get-str fn-obj "name" ""))
+                         (args-chunk (json/get-str fn-obj "arguments" ""))
+                         (name-parts (if (fx> (len name-chunk) 0)
+                                       (cons name-chunk (get slot "name-parts"))
+                                       (get slot "name-parts")))
+                         (args-parts (if (fx> (len args-chunk) 0)
+                                       (cons args-chunk (get slot "args-parts"))
+                                       (get slot "args-parts")))
+                         (slot1 (map "id" next-id
+                                     "type" next-type
+                                     "name-parts" name-parts
+                                     "args-parts" args-parts)))
+                    (cons t (put tc-map idx slot1)))))))))))
+
+  ;; Folds a JSON vector of tool_call deltas into the accumulator map, stopping on first error.
+  (def- merge-tool-calls-loop ((tcs vec) (i i64) (n i64) (tc-map map))
+    (if (fx>= i n)
+      (cons t tc-map)
+      (let ((step (merge-one-tool-call tc-map (at tcs i))))
+        (if (null (car step))
+          step
+          (merge-tool-calls-loop tcs (fx+ i 1) n (cdr step))))))
+
+  ;; Applies a parsed OpenAI choices[0].delta object to state and returns (cons t (list state delta-str)).
+  (def- apply-openai-delta ((state map) (delta map))
+    (let* ((has-content (and (has delta "content") (not (json/json-null-p (get delta "content")))))
+           (content-val (if has-content (get delta "content") "")))
+      (if (and has-content (not (stringp content-val)))
+        (cons nil "SSE delta.content must be a string or null")
+        (let* ((state1 (if (fx> (len content-val) 0)
+                         (put state "content-parts" (cons content-val (get state "content-parts")))
+                         state))
+               (has-tcs (and (has delta "tool_calls") (not (json/json-null-p (get delta "tool_calls"))))))
+          (if (not has-tcs)
+            (cons t (list state1 content-val))
+            (let ((tcs (get delta "tool_calls")))
+              (if (not (vecp tcs))
+                (cons nil "SSE delta.tool_calls must be an array")
+                (let ((merged (merge-tool-calls-loop tcs 0 (len tcs) (get state1 "tool-calls"))))
+                  (if (null (car merged))
+                    merged
+                    (cons t (list (put state1 "tool-calls" (cdr merged)) content-val)))))))))))
+
+  ;; Folds one SSE data payload into OpenAI streaming state, yielding (cons t (list next-state delta-str)).
+  ;; Ignores post-[DONE] events as no-ops; handles [DONE], errors, malformed JSON, and content/tool_calls.
+  (def accumulate-openai-event ((state map) (data-str str))
+    (if (openai-done-p state)
+      (cons t (list state ""))
+      (let ((trimmed (str-trim data-str)))
+        (if (equal trimmed "[DONE]")
+          (cons t (list (put state "done" t) ""))
+          (let ((pr (json/parse data-str)))
+            (if (null (car pr))
+              (cons nil (cat "malformed SSE JSON: " (cdr pr)))
+              (let ((obj (cdr pr)))
+                (cond
+                  ((not (mapp obj))
+                   (cons nil "SSE JSON payload must be an object"))
+                  ((and (has obj "error")
+                        (not (json/json-null-p (get obj "error")))
+                        (not (json/json-false-p (get obj "error")))
+                        (not (null (get obj "error"))))
+                   (cons nil (format-stream-error (get obj "error"))))
+                  ((or (not (has obj "choices")) (json/json-null-p (get obj "choices")))
+                   (cons t (list state "")))
+                  (t
+                   (let ((choices (get obj "choices")))
+                     (cond
+                       ((not (vecp choices))
+                        (cons nil "SSE choices field must be an array"))
+                       ((fx= (len choices) 0) (cons t (list state "")))
+                       (t
+                        (let ((c0 (at choices 0)))
+                          (if (not (mapp c0))
+                            (cons nil "SSE choices[0] must be an object")
+                            (let* ((fr (json/get-str c0 "finish_reason" ""))
+                                   (state1 (if (fx> (len fr) 0) (put state "finish-reason" fr) state))
+                                   (has-delta (and (has c0 "delta") (not (json/json-null-p (get c0 "delta"))))))
+                              (if (not has-delta)
+                                (cons t (list state1 ""))
+                                (let ((delta (get c0 "delta")))
+                                  (if (not (mapp delta))
+                                    (cons nil "SSE choices[0].delta must be an object")
+                                    (apply-openai-delta state1 delta)))))))))))))))))))
+
+  ;; Folds a list of parsed SSE events through accumulate-openai-event until completion or error.
+  (def- fold-openai-events ((events list) (state map))
+    (if (null events)
+      (cons t state)
+      (let* ((ev (car events))
+             (step (accumulate-openai-event state (get ev "data"))))
+        (if (null (car step))
+          step
+          (fold-openai-events (cdr events) (car (cdr step)))))))
+
+  ;; Parses a complete OpenAI SSE stream into (cons t (list content tool-calls)) or (cons nil err-msg).
+  ;; Rejects malformed JSON, in-stream errors, and premature streams missing the [DONE] sentinel.
+  (def parse-openai-stream ((raw-sse str))
+    (let* ((events (parse-events raw-sse))
+           (folded (fold-openai-events events (openai-state-init))))
+      (if (null (car folded))
+        folded
+        (let ((final-st (cdr folded)))
+          (if (not (openai-done-p final-st))
+            (cons nil "premature SSE stream: missing [DONE] sentinel")
+            (cons t (list (openai-state-content final-st)
+                          (openai-state-tool-calls final-st)))))))))

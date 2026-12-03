@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k
 ;; Authenticated-connection budget (128) exhausted: the 129th node-connect must fail with the explicit "listener at capacity"
-;; diagnostic (not "truncated handshake greeting").  Needs ALIEN_NODE_COOKIE (alien-test / tools/run_tests.sh set it).
+;; diagnostic (not "truncated handshake greeting").  Needs ALIEN_NODE_COOKIE (alien-test / build/alien-runner set it).
 (def connect-n ((i i64) (stop i64)) (!io !net !actors)
   (if (equal i stop)
     0

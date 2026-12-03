@@ -6,6 +6,10 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 
 ## Table of Contents
 
+- [Why Formal Verification (and Why Lean 4)?](#why-formal-verification-and-why-lean-4)
+  - [How Auto-Extracted Verification Catches Bugs (Example Workflows)](#how-auto-extracted-verification-catches-bugs-example-workflows)
+  - [Beyond Rust: What Alien Proves That a Borrow Checker Cannot](#beyond-rust-what-alien-proves-that-a-borrow-checker-cannot)
+  - [Real Extracted Theorems in This Repository](#real-extracted-theorems-in-this-repository)
 1. [Contracts & Inline Refinements](#1-contracts--inline-refinements)
 2. [Mechanized Lean 4 Extraction & `alien --verify`](#2-mechanized-lean-4-extraction--alien---verify)
 3. [Zero-Dependency Native Certifying Verifier (`--verify-native` / `alien-verify`)](#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify)
@@ -16,12 +20,128 @@ This page documents Alien's formal verification pipeline (contracts, Lean 4 extr
 
 ---
 
+## Why Formal Verification (and Why Lean 4)?
+
+Most software engineers are used to catching bugs with **unit tests**, **fuzzing**, and **type checkers**. Formal verification solves a different problem: proving that a rule holds for **every possible input**, not just the inputs you tested.
+
+| Approach | What It Guarantees | What It Can Still Miss |
+|---|---|---|
+| **Unit tests** | Specific input/output examples pass. | Untested boundary values, rare combinations, or subtle bugs that tests written by the same author (or AI agent) share blind spots on. |
+| **Fuzzing / property tests** | Thousands or millions of sampled inputs pass. | Rare edge cases (for example, a specific 64-bit boundary, deep AST shape, or rare branch condition) that random search never hits. |
+| **Formal verification (`--verify` / `--verify-native`)** | A mathematical proof that the property holds for **all** valid inputs, checked by a small independent proof kernel. | Bugs in the specification itself (if you specify the wrong requirement) or behavior outside the verified model (see [Model-Fidelity Policy](#model-fidelity-policy)). |
+
+### What Is Lean 4?
+
+**Lean 4** is an open-source theorem prover and programming language. When Alien runs `alien --verify`, it translates your pure Alien functions and contracts into Lean 4 definitions and theorems, then asks Lean's small, independently audited type-checking kernel to verify every step of the proof. If any branch is missing, any assumption is unjustified, or any edge case can violate a postcondition, the kernel rejects it. A result with **`0 sorry`** means the proof has zero skipped steps and zero unproven holes.
+
+### Why It Matters in Practice (Especially for AI Agents)
+
+- **Closing the AI review gap**: AI coding agents can write thousands of lines of code and matching unit tests in minutes, but tests authored by the same agent can silently mirror the same misunderstanding. A proof kernel cannot be talked into passing a buggy branch.
+- **Zero-cost safety invariants**: Proving bounds checks, non-negative quantities, exhaustive `match` handling, termination (`decreases`), and security-filter invariants eliminates whole bug classes statically while adding zero runtime overhead in release builds.
+- **Trusting aggressive compiler optimizations**: With proof-carrying optimization (`alien-opt --emit-lean-proof`), the optimizer emits a machine-checkable proof that each algebraic rewrite preserves the original program's behavior.
+
+### Why Verification Is Practical in Alien (Unlike C, Rust, Go, or Python)
+
+Formal verification has historically been expensive in mainstream languages because you must manually model mutable memory, pointer aliasing, framing conditions (proving a write to `A` did not corrupt `B`), and signed-integer undefined behavior before you can prove anything about your actual logic.
+
+Alien removes that overhead by construction:
+
+- **Strictly immutable & pure by default**: A pure Alien function behaves directly like a mathematical function, with no mutable globals or hidden side effects.
+- **Managed GC & exact integers**: No raw pointer arithmetic, no manual `malloc`/`free`, and no signed `int64_t` overflow undefined behavior.
+- **1-to-1 mechanical extraction**: `alien-lean` translates unmodified pure Alien code straight into Lean 4 in `~3.5 ms`. On the Workload 5 benchmark, verifying the same 7 theorems takes **5.09x less handwritten proof code** (`101` vs `514` LOC) and **53x fewer manual preconditions** (`1` vs `53`) than C11.
+
+### How Auto-Extracted Verification Catches Bugs (Example Workflows)
+
+A fair question from any engineer seeing automatic Lean extraction is: *"If the Lean code and theorems are generated automatically from my Alien file, wouldn't a buggy code change just change the generated theorem too?"*
+
+No, because Alien separates the **specification** (what must hold) from the **implementation** (how it is computed) in two complementary workflows:
+
+#### Workflow 1: Contract-Guarded Refactoring (Zero Handwritten Lean)
+
+Suppose an engineer or AI agent maintains a billing helper whose contract guarantees the remaining balance stays in `[0, balance]` for every non-negative input (`bench/verify/contracts_demo.aln`):
+
+```lisp
+;; Contract (spec): balance >= 0 and spend >= 0 implies 0 <= result <= balance
+(def debit-safe ((balance i64 (>= balance 0)) (spend i64 (>= spend 0)))
+    -> (i64 (and (>= result 0) (<= result balance)))
+  (if (> spend balance) 0 (- balance spend)))
+```
+
+Running `alien --verify-native` (~150 ms) or `alien --verify` (Lean 4) automatically generates and proves [`debit_safe_spec`](../bench/verify/contracts_demo.lean#L971) with zero handwritten Lean.
+
+Now suppose an agent simplifies or refactors the body and accidentally drops the overdraft guard:
+
+```lisp
+;; Same contract on the signature, buggy body:
+(def debit-safe ((balance i64 (>= balance 0)) (spend i64 (>= spend 0)))
+    -> (i64 (and (>= result 0) (<= result balance)))
+  (- balance spend))
+```
+
+Ordinary unit tests with normal inputs like `(debit-safe 100 30) => 70` and `(debit-safe 50 50) => 0` still **pass**. Because the contract on the signature did not change, the generated theorem still demands `0 <= result <= balance` for **all** `balance >= 0` and `spend >= 0`, so both verifiers immediately catch the bug:
+
+```bash
+# Fast zero-dependency native verifier (~170 ms)
+build/alien --file debit_bug.aln --verify-native --json
+# => {"ok":false,"stage":"verify-native","fn":"debit-safe","error":"alien-verify: error: Verification failed: could not prove ensures in debit-safe","rc":1,...}
+
+# Lean 4 kernel check
+build/alien --file debit_bug.aln --verify --json
+# => {"ok":false,"stage":"verify",...,"error":".../verify.lean:921:61: error: unsolved goals","rc":1,...}
+```
+
+In code review and CI, a reviewer only needs to verify that the one-line contract signature was not weakened rather than auditing every branch of a complex body refactor.
+
+#### Workflow 2: Separate Locked Spec Files (High-Assurance Code)
+
+For critical subsystems (parsers, compilers, authorization checks, financial ledgers), keep the theorems in a **separate `.lean` file** (protected by CODEOWNERS or CI rules) that imports the auto-extracted definitions. This is how Alien itself verifies [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln):
+
+1. An agent freely rewrites or optimizes the Alien implementation (`verif_targets.aln`).
+2. `build/alien-lean` mechanically re-extracts the body into [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) in `~3.5 ms`.
+3. Lean 4 checks the untouched spec file [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) against the new extracted definitions.
+
+Even if an agent completely changes an algorithm or introduces a subtle bug on one rare AST shape, the external theorem file cannot be silently weakened by editing `.aln` code, and Lean rejects the change.
+
+### Beyond Rust: What Alien Proves That a Borrow Checker Cannot
+
+Rust is widely respected for compile-time safety, and its borrow checker genuinely prevents use-after-free and data races in safe code. However, memory safety is only the floor, not functional correctness:
+
+| Safety Guarantee | Rust (Borrow Checker) | Alien (`--verify-native` / `--verify`) |
+|---|---|---|
+| Memory safety without `unsafe` | Proven in safe subset (`mini_alien.rs` still needed 2 `unsafe` blocks, 9 FFI sites, 123 `mut` bindings, 10 `RefCell`s: **145** static hazards) | Guaranteed by strict immutability + managed GC (**0** static hazards in `mini_alien.aln`) |
+| Pure-by-default effect isolation | No (any `fn` can perform I/O, mutate statics/interior state, or call FFI) | Statically enforced across modules (`!io`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`) |
+| Array / vector bounds without runtime panics | Runtime bounds checks panic on out-of-bounds access | Provable in-bounds indexing via `requires` / refinements (`set_len_spec`, `ref_set_same_spec`) with zero runtime panic |
+| Arbitrary postconditions & business invariants | Runtime `assert!` / `debug_assert!` or unit tests only | Automatically proved for **all inputs** via `--verify-native` or Lean 4 (`0 sorry`) |
+| Termination of recursive functions | Not checked (infinite loops compile) | Kernel-checked via `(decreases ...)` (`countdown_spec`) |
+| Proof-carrying optimizer rewrites | Trusted LLVM backend (miscompilations are unchecked) | 53/53 E-graph laws kernel-checked + live Lean 4 `AlienOptCert` certificates |
+| Direct 1-to-1 Lean 4 extraction | Requires heavy external translation pipelines (e.g. Charon/Aeneas) and ownership modeling | Built into the compiler (`~1–3.5 ms`, zero Mathlib) |
+
+### Real Extracted Theorems in This Repository
+
+Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorryAx`:
+
+| Artifact | Source `.aln` | Lean 4 File | Auto-Proved / Checked Scope |
+|---|---|---|---|
+| **Auto-extracted "freebie" contract proofs** *(0 lines handwritten Lean)* | [`bench/verify/contracts_demo.aln`](../bench/verify/contracts_demo.aln) | [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) | **13/13** auto-discharged `theorem *_spec` proofs (`unwrap_positive_spec`, `score_result_spec`, `clamp_spec`, `debit_safe_spec`, `abs_val_spec`, `max2_spec`, `half_nonneg_spec`, `list_empty_len_spec`, `make_len_spec`, `set_len_spec`, `ref_set_same_spec`, `list_nonneg_spec`, `countdown_spec`); also passes `--verify-native` in `~150 ms` (`97` VCs, `71` kernel certs). |
+| **Mechanically extracted compiler/evaluator targets** | [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) | [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean) + [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) | **8** universal theorems (`opt_factor_sound`, `opt_cancel_sound`, `env_get_put_same`, `env_get_put_other`, `pure_audit_rejects_defvar`, `pure_audit_rejects_setq`, `list_rev_acc_spec`, `list_rev_involutive`) directly over extracted Alien code (`101` LOC / `1` hypothesis vs C11's `514` LOC / `53` hypotheses in [`c_model_proofs.lean`](../bench/verify/c_model_proofs.lean)). |
+| **Built-in self-test auto-proofs** | [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln) | Live kernel checks on every `make test` | **14** auto-discharged Lean 4 contract/`decreases` theorems (`alien-lean --self-test`) + **75** contract specs & **7** algebraic laws across **525+** VCs (`alien-verify --self-test` in `~200 ms`, rejecting `197/197` fail-closed & `23/23` forged-certificate cases). |
+| **Core Security & Runtime Suites** (`make verify`) | Compiler, runtime, optimizer & macro modules | [`alien_security_invariants.lean`](../bench/verify/alien_security_invariants.lean) (140), [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) (156, 53/53 laws), [`alien_macro_proofs.lean`](../bench/verify/alien_macro_proofs.lean) (86), [`alien_compiler_proofs.lean`](../bench/verify/alien_compiler_proofs.lean) (52), [`alien_actor_sandbox_proofs.lean`](../bench/verify/alien_actor_sandbox_proofs.lean) (45), [`alien_gc_hamt_proofs.lean`](../bench/verify/alien_gc_hamt_proofs.lean) (25) | **504** kernel-checked theorems covering fixnum tagging, capability isolation, FBIP uniqueness, `with-arena`, AVX2 lane equivalence, `seccomp-bpf` Invariant 9, 2-gen Cheney GC, 32-way HAMT persistence, x86-64 encoder bounds, and macro hygiene. |
+
+### How Tests and Verification Work Together
+
+Formal verification complements tests rather than replacing them:
+
+- Use **formal verification** (`--verify-native` in fast local/CI loops, `--verify` with Lean 4 for high-assurance gates) to lock down core pure logic, invariants, parsers, bounds, security filters, and compiler/optimizer rules across all inputs.
+- Use **unit and integration tests** to check real I/O, network protocols, end-to-end UX, performance, and whether your contracts actually match what users want.
+
+---
+
 ## 1. Contracts & Inline Refinements
 
 Alien supports both **block contract clauses** and **inline parameter/return refinements** directly on function definitions:
 
 - **Block clauses**: `requires` (precondition), `ensures` (postcondition), and `decreases` (termination measure).
-- **Inline refinements**: `(x i64 (> x 0)) -> (i64 (>= result 0))` — attaches predicates directly to typed parameters and return types.
+- **Inline refinements**: `(x i64 (> x 0)) -> (i64 (>= result 0))` attaches predicates directly to typed parameters and return types.
 
 ### Runtime & Static Semantics
 
@@ -29,7 +149,7 @@ Alien supports both **block contract clauses** and **inline parameter/return ref
 - **Automated proof discharge**: Under `alien-lean` and one-command `alien --verify [--opt] [--json]` (or `alien --verify-native`), contracts, inline refinements, and `decreases` clauses are automatically discharged (`0 sorry` in Lean 4), including:
   - Provable bounds enforcement on packed vectors (`i64-vec`, `i32-vec`, `u8-vec`, `f32-vec`).
   - Exhaustiveness of guarded and ADT `match` expressions.
-- **Macro pruning preservation**: Private helpers (`def-` / `defun-local`) that carry contracts or refinements are never pruned after macro expansion.
+- **Macro pruning preservation**: Private helpers (`def-`) that carry contracts or refinements are never pruned after macro expansion.
 
 ---
 
@@ -59,7 +179,7 @@ build/alien-lean --self-test
 - Safe stdlib helpers: `map-get-or` / `get-or` (`aMapGetOr` + `aMapGetOrList_remove_ne` with key-safety and NaN guards), `vec-get-or` (`aVecGetOr` with an `aUnmodelled` ADT-tag guard), and `list-head-or` (`aListHeadOr`)
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
-- On Workload 5 (`bench/verify/`), Alien requires **5.3x less proof LOC** and **53x fewer hypotheses** than C11 (`97 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 theorems).
+- On Workload 5 (`bench/verify/`), Alien requires **5.09x less handwritten proof LOC** and **53x fewer hypotheses** than C11 (`101 LOC / 1 hypothesis / 0 hazards` vs C11 `514 LOC / 53 hypotheses / 967 hazards` across 7 universal theorems).
 
 *(CLI note: `--verify`, `--verify-native`, and `--lean` all reject `--no-typecheck` fail-closed; `--verify` also disallows `--xao-cache`, `--backend gas`, and `--backend air*`, and `--verify --opt` rejects `--opt-laws` because custom uncertified rewrite laws cannot be kernel-certified.)*
 
@@ -72,21 +192,21 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`). `aPrint` / `aSymRepr` escapes float-like and special symbols identically to the runtime `format-sexp` printer.
-   - **String-to-int parsing**: `int` and `string-to-number` match the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
+   - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
 3. **Kernel-opaque `aUnmodelled` constant**:
-   - Results the Lean model cannot faithfully represent — specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes) or the printed form of a float — evaluate to the kernel-opaque constant **`aUnmodelled`**.
+   - Results the Lean model cannot faithfully represent, specifically a `sub` that splits a UTF-8 byte sequence (where the runtime returns raw bytes) or the printed form of a float, evaluate to the kernel-opaque constant **`aUnmodelled`**.
    - No Lean theorem can prove or refute a concrete value for `aUnmodelled`.
    - Compiled `#eval` of an `aUnmodelled` value yields the `Inhabited` default `nil`, which **must not be read as the program result**.
    - The differential fuzzer (`alien-fuzz --lean-oracle`) only generates integer/ADT programs, so its `decide`-based oracle never reaches `aUnmodelled`; a hand-written oracle theorem touching `aUnmodelled` simply fails to prove.
 4. **Forms rejected fail-closed by `alien-lean` / `--verify`**:
-   - `(values ...)` returning anything other than one value outside a direct `bind`/`mv-let` producer.
+   - `(values ...)` returning anything other than one value outside a direct `bind` producer.
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **`f64-vecp` and all `f64-vec` operations** (fail closed as `"unmodeled op"` because the Lean 4 model has no `f64-vec` constructor).
    - **`pvec-get-or` and `try-parse-lisp`** (fail closed as unmodeled; `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via `aMapGetOr`, `aVecGetOr`, and `aListHeadOr`).
    - Programs whose result depends on **`eq` of two BigInts or heap values** (`eq` on heap objects is implementation-defined pointer identity; use `equal` instead).
-   - **Functions used as bare values** — call a zero-argument function explicitly with `(f)`.
+   - **Functions used as bare values**: Call a zero-argument function explicitly with `(f)`.
 5. **Map, `assoc`, and `member` key rules**:
    - Accepted when key comparison can be modeled faithfully: literal integers, quoted symbols, strings, and small maps composed of these values.
    - For an arbitrary parameter, a `symbolp` or `stringp` check in the condition of an `if` establishes the key type inside its true branch.
@@ -95,10 +215,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Verification Suite (`make verify`)
 
-`make verify` (`bench/verify/run_verify.sh`) requires `python3` + `lean` and **fails closed (exit 1)** if either is absent. It asserts minimum theorem counts and executes:
+`make verify` (`./bench/verify/run_verify.aln`, using `bench/verify/audit_verif.aln` and `bench/verify/opt_law_obligations.aln`) requires **only `lean`** (zero `python3`) and **fails closed (exit 1)** if `lean` is absent. It asserts minimum theorem counts and executes:
 
 - **504 Lean 4.36.0 kernel-checked security and guarantee theorems** (`0 sorry`, `0 sorryAx`).
-- **`53/53` audited E-graph laws** verified live against `alien_opt_rules.lean` via `opt_law_obligations.py`.
+- **`53/53` audited E-graph laws** verified live against `alien_opt_rules.lean` via `opt_law_obligations.aln`.
 - **Live IR gate**: Verifies live compiler IR CFG and GC-root invariants (covers the legacy code generator; AIR lowering/selection is differentially tested).
 - **Live Opt-Cert gate**: Verifies live Lean 4 `AlienOptCert` optimization certificates emitted by `alien-opt --emit-lean-proof`.
 - **Live `seccomp-bpf` Bytecode Parity gate**: Verifies emitted 35-instruction `seccomp-bpf` filter bytecode matches Lean 4 **Invariant 9**.
@@ -108,7 +228,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ## 3. Zero-Dependency Native Certifying Verifier (`--verify-native` / `alien-verify`)
 
-For environments without Lean 4 or Python, Alien ships a pure-Alien certifying formal verifier (`build/alien-verify`, `tools/xa_verify.aln`) with **0 Lean, 0 Python, and 0 libc**.
+For fast local iteration or environments without Lean 4 or Python, Alien ships a pure-Alien certifying formal verifier (`build/alien-verify`, `tools/xa_verify.aln`) with **0 Lean, 0 Python, and 0 libc**. It gives agents sub-second mathematical contract and equivalence checks inside the normal edit-compile loop without external toolchain setup, while keeping a tiny zero-trust proof kernel so bugs in the solver cannot produce false passes.
 
 ```bash
 # Via the alien CLI (--verify --native is an alias for --verify-native)
@@ -131,7 +251,7 @@ build/alien-verify --self-test
 
 ## 4. Proof-Carrying Parallel E-Graph Optimizer (`--opt` / `alien-opt`)
 
-`build/alien-opt` (`tools/xa_opt.aln`) is an optional HAMT-accelerated equality-saturation AST optimizer written in 100% pure Alien (using `!map`, `with-arena`, and **4-chunk `pmap-vec` per-defun parallelism**, running **`1.88x–2.39x` faster**).
+`build/alien-opt` (`tools/xa_opt.aln`) is an optional HAMT-accelerated equality-saturation AST optimizer written in 100% pure Alien (using `!map`, `with-arena`, and **4-chunk `pmap-vec` per-defun parallelism**, running **`1.88x–2.39x` faster**). Unlike conventional optimizing compilers where a miscompilation bug can silently break tested code, `alien-opt` applies formally proved rewrite rules and can emit a Lean 4 certificate proving the optimized AST is equivalent to the input.
 
 ```bash
 # Optimize and emit a kernel-checkable Lean 4 certificate
@@ -147,7 +267,7 @@ build/alien --file app.aln --opt --opt-stats --bin build/app
 
 ### Certified Built-in Rewrites & Safety Guarantees
 
-- **53 formally certified `eq`-safe built-in laws**: Verified live against `alien_opt_rules.lean` via `opt_law_obligations.py` (53/53 unchanged across Wave 1 + Wave 2 additions).
+- **53 formally certified `eq`-safe built-in laws**: Verified live against `alien_opt_rules.lean` via `opt_law_obligations.aln` (53/53 unchanged across Wave 1 + Wave 2 additions).
 - **Typing & safe stdlib handling**: Preserves `(type ...)` declarations and explicit `(def (name a b) ...)` polymorphic headers, recognizes `(pvec T)`, `(!vec T)`, `(!map K V)`, and `(fn (A ...) R)` types, and classifies all 6 safe stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`) as **pure non-total** operations so they are never dropped or reordered across potential traps while remaining eligible for sound pure rewrites.
 - **Optimization passes**: Greedy-trap escape, `fx*` strength reduction, dead-branch elimination, and stream fusion.
 - **Inter-procedural side-effect guards**: Prevents hoisting, reordering, or eliminating effectful expressions.
@@ -171,7 +291,7 @@ build/alien --file app.aln --opt --opt-laws custom_laws.aln --opt-stats --bin bu
 
 ## 5. Static Effect & Capability System (`!caps` / `!dyn`)
 
-Alien is **strictly immutable** (legacy `defvar`, `setq`, `while`, `TAG_CELL`, `!pure`, and `--pure` are permanently removed, leaving zero mutable globals and zero heap write barriers) and **pure by default**.
+Alien is **strictly immutable** (zero mutable globals and zero heap write barriers) and **pure by default**.
 
 ### Effect Annotations
 
@@ -293,5 +413,5 @@ Before copying the distributed JIT pattern in [`examples/remote_jit_tcp.aln`](..
 
 1. **No post-handshake encryption or MAC**: Frames *after* the initial challenge-response are **neither encrypted nor MACed**, so an on-path network attacker can read or hijack the stream. Keep TCP actors on **loopback (`127.0.0.1`)** or wrap cross-host traffic in **SSH or WireGuard**.
 2. **No port channel binding**: On multi-user hosts, a local user who pre-squats a predictable port could relay an authenticated conversation. Random ports from `/dev/urandom` reduce pre-squatting risk; loopback/tunnel isolation is the real defense.
-3. **Never feed remote code to `xa-jit-call`**: Even an authenticated peer's code is untrusted. Always execute remote ASTs inside **`(xa-jit-sandbox ...)`** with capabilities **`"none"`** and strict `max-bytes` / `max-steps` limits — and **never grant `"net"`** to sandboxed remote code (otherwise `node-connect` turns the host process into an HMAC oracle for any peer it dials).
+3. **Never feed remote code to `xa-jit-call`**: Even an authenticated peer's code is untrusted. Always execute remote ASTs inside **`(xa-jit-sandbox ...)`** with capabilities **`"none"`** and strict `max-bytes` / `max-steps` limits, and **never grant `"net"`** to sandboxed remote code (otherwise `node-connect` turns the host process into an HMAC oracle for any peer it dials).
 4. **Validate message shapes before execution**: Always validate incoming message structure, AST node count, nesting depth, and string lengths before dispatching (as `valid-req-fields-p` in `examples/remote_jit_tcp.aln` does), dropping malformed messages rather than crashing the listener.

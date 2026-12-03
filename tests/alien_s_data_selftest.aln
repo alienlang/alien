@@ -86,31 +86,87 @@
     (xa-data-s-norm-x64-loop insns (map) 1 nil)
     (xa-data-s-norm-a64-loop insns (map) 1 nil)))
 
-;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_eq_bytes_raw` leaf.
+;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_eq_bytes_raw` leaf with every bounds
+;; check elided (8-byte words, then one overlapping word ending at `n`; byte loop for slices shorter than 8).
 (def xa-data-s-ref-eq-bytes-raw ()
   '(routine "rt_w1d_eq_bytes_raw" ((ba i64) (la i64) (bb i64) (lb i64)) -> (i64)
      (attrs noguard)
      (let ((pa ptr (i64->ptr ba))
-           (pb ptr (i64->ptr bb))
-           (i i64 0))
-       (if (!= la lb) (ret 0))
-       (while (< i la)
-         (if (!= (zext i64 (load i8 pa i)) (zext i64 (load i8 pb i)))
-           (ret 0))
-         (set! i (+ i 1)))
-       (ret 1))))
+           (pb ptr (i64->ptr bb)))
+       (let* ((n i64 la)
+              (i i64 0))
+         (if (!= n lb) (ret 0))
+         (if (>= n 8)
+           (let* ((last i64 (- n 8)))
+             (while (< i last)
+               (if (!= (load i64 pa i) (load i64 pb i)) (ret 0))
+               (set! i (+ i 8)))
+             (ret (if (== (load i64 pa last) (load i64 pb last)) 1 0))))
+         (while (< i n)
+           (if (!= (zext i64 (load i8 pa i)) (zext i64 (load i8 pb i)))
+             (ret 0))
+           (set! i (+ i 1)))
+         (ret 1)))))
 
-;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_find_byte_raw` leaf.
+;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_find_byte_raw` leaf with every bounds
+;; check elided (SWAR zero-byte scan of `word xor target*0x01..01`, then a byte loop).
 (def xa-data-s-ref-find-byte-raw ()
-  '(routine "rt_w1d_find_byte_raw" ((base i64) (n i64) (start i64) (target i64)) -> (i64)
+  '(routine "rt_w1d_find_byte_raw" ((base i64) (len i64) (start i64) (target i64)) -> (i64)
      (attrs noguard)
-     (let* ((bp ptr (i64->ptr base))
-            (i i64 (if (< start 0) 0 start)))
-       (while (< i n)
-         (if (== (zext i64 (load i8 bp i)) target)
-           (ret i))
-         (set! i (+ i 1)))
-       (ret -1))))
+     (let ((bp ptr (i64->ptr base)))
+       (let* ((n i64 len)
+              (i i64 (if (< start 0) 0 start)))
+         (if (u> target 255) (ret -1))
+         (if (>= n 8)
+           (let* ((last i64 (- n 8))
+                  (ones i64 72340172838076673)
+                  (highs i64 -9187201950435737472)
+                  (pat i64 (* target ones)))
+             (while (<= i last)
+               (let* ((x i64 (xor (load i64 bp i) pat))
+                      (hit i64 (and (and (- x ones) (xor x -1)) highs)))
+                 (if (!= hit 0) (ret (+ i (shr (ctz hit) 3)))))
+               (set! i (+ i 8)))))
+         (while (< i n)
+           (if (== (zext i64 (load i8 bp i)) target)
+             (ret i))
+           (set! i (+ i 1)))
+         (ret -1)))))
+
+;; Hand-written raw routine oracle matching the typed Alien-S `rt_w1d_cmp_bytes` leaf with every bounds
+;; check elided (8-byte words up to a break, one word at min(i, lim - 8) ranked by its first differing byte, byte loop below 8).
+(def xa-data-s-ref-cmp-bytes ()
+  '(routine "rt_w1d_cmp_bytes" ((ba i64) (la0 i64) (bb i64) (lb0 i64)) -> (i64)
+     (attrs noguard)
+     (let ((pa ptr (i64->ptr ba))
+           (pb ptr (i64->ptr bb)))
+       (let* ((la i64 la0)
+              (lb i64 lb0)
+              (lim i64 (if (< la lb) la lb))
+              (tie i64 (if (< la lb) -1 (if (> la lb) 1 0)))
+              (i i64 0))
+         (if (>= lim 8)
+           (let* ((last i64 (- lim 8)))
+             (while (< i last)
+               (if (!= (load i64 pa i) (load i64 pb i)) (break))
+               (set! i (+ i 8)))
+             (if (> i last) (set! i last))
+             (let* ((wa i64 (load i64 pa i))
+                    (wb i64 (load i64 pb i))
+                    (x i64 (xor wa wb)))
+               (if (!= x 0)
+                 (let* ((low7 i64 9187201950435737471)
+                        (y i64 (and (or (+ (and x low7) low7) x) (xor low7 -1)))
+                        (f i64 (and y (- 0 y)))
+                        (m i64 (- (shl f 1) 1)))
+                   (ret (if (u< (and wa m) (and wb m)) -1 1)))))
+             (ret tie)))
+         (while (< i lim)
+           (let* ((ca i64 (zext i64 (load i8 pa i)))
+                  (cb i64 (zext i64 (load i8 pb i))))
+             (if (!= ca cb) (ret (if (< ca cb) -1 1))))
+           (set! i (+ i 1)))
+         (ret tie)))))
 
 ;; Verify AIR/leaf invariants and exact normalized instruction-list parity against an oracle.
 (def xa-data-s-check-leaf (name ref-form arity target)
@@ -138,29 +194,33 @@
     ((equal x (car xs)) t)
     (t (xa-data-s-in-list-p x (cdr xs)))))
 
-;; Verify all five wrapper routines reference their migrated typed Alien-S leaf and retain fuel checks.
+;; Verify the wrapper routines reference their migrated typed Alien-S leaves (and rt_b_u8_vec_find keeps fuel checks).
 (def xa-data-s-check-callers ()
   (let* ((rs (xa-air-rt-w1d-routines))
          (c1 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_w1d_slice_eq_range" rs))) "x86-64" (map) nil))
          (c2 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_slice_eq" rs))) "x86-64" (map) nil))
          (c3 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_str_range_eq" rs))) "x86-64" (map) nil))
          (c4 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_string_eq_at" rs))) "x86-64" (map) nil))
-         (c5 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_u8_vec_find" rs))) "x86-64" (map) nil)))
+         (c5 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_b_u8_vec_find" rs))) "x86-64" (map) nil))
+         (c6 (xa-air-rt-raw-scan-body (nth 4 (xa-air-rt-parse-routine-hdr (xa-data-s-find-routine "rt_w1d_cmp_str" rs))) "x86-64" (map) nil)))
     (list
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c1) t)
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c2) t)
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c3) t)
       (and (xa-data-s-in-list-p "rt_w1d_eq_bytes_raw" c4) t)
       (and (xa-data-s-in-list-p "rt_w1d_find_byte_raw" c5)
-           (xa-data-s-in-list-p "rt_w1d_sb_charge" c5) t))))
+           (xa-data-s-in-list-p "rt_w1d_sb_charge" c5) t)
+      (and (xa-data-s-in-list-p "rt_w1d_cmp_bytes" c6) t))))
 
-;; Run normalized x86-64/AArch64 parity and caller-wiring checks for both migrated leaves.
+;; Run normalized x86-64/AArch64 parity (all bounds checks elided) and caller-wiring checks for the three data leaves.
 (def xa-data-s-check-parity ()
   (list
     (xa-data-s-check-leaf "rt_w1d_eq_bytes_raw" (xa-data-s-ref-eq-bytes-raw) 4 "x86-64")
     (xa-data-s-check-leaf "rt_w1d_eq_bytes_raw" (xa-data-s-ref-eq-bytes-raw) 4 "aarch64")
     (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "x86-64")
     (xa-data-s-check-leaf "rt_w1d_find_byte_raw" (xa-data-s-ref-find-byte-raw) 4 "aarch64")
+    (xa-data-s-check-leaf "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "x86-64")
+    (xa-data-s-check-leaf "rt_w1d_cmp_bytes" (xa-data-s-ref-cmp-bytes) 4 "aarch64")
     (xa-data-s-check-callers)))
 
 ;; Slice the first function's instruction list out of a multi-function compiled IR stream.
@@ -284,6 +344,78 @@
                                       '((cmp-r 0 11) (bcond "ne" "mismatch")
                                         (movz 0 0 0) (movz 8 93 0) (svc 0)
                                         (lbl "mismatch") (movz 0 1 0) (movz 8 93 0) (svc 0))))))))))
+               (xa-be-a64-emit-elf (append entry ir) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Build a byte string from a list of byte values (0..255).
+(def xa-data-s-bytes (xs acc)
+  (if (null xs) (bytes-concat (reverse acc)) (xa-data-s-bytes (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Replace element k of list xs with v.
+(def xa-data-s-set-nth (xs k v i acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= i k) (xa-data-s-set-nth (cdr xs) k v (fx+ i 1) (cons v acc)))
+    (t (xa-data-s-set-nth (cdr xs) k v (fx+ i 1) (cons (car xs) acc)))))
+
+;; 24-byte fixtures for the 8-byte word paths: `buf_la`/`buf_lb` are equal; `buf_lc` differs at 13 (250 > 10),
+;; `buf_ld` at 23 (50 < 203), `buf_le` at 0 (0 < 1), `buf_lf` at 3 (127 < 255), `buf_lg` at 5 (1 < 2) and 6 (255 > 3).
+(def xa-data-s-long-data ()
+  (let* ((la '(1 127 128 255 0 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 200 201 202 203))
+         (lg (xa-data-s-set-nth (xa-data-s-set-nth la 5 1 0 nil) 6 255 0 nil)))
+    (list
+      (list 0 "buf_la") (list 48 (xa-data-s-bytes la nil))
+      (list 0 "buf_lb") (list 48 (xa-data-s-bytes la nil))
+      (list 0 "buf_lc") (list 48 (xa-data-s-bytes (xa-data-s-set-nth la 13 250 0 nil) nil))
+      (list 0 "buf_ld") (list 48 (xa-data-s-bytes (xa-data-s-set-nth la 23 50 0 nil) nil))
+      (list 0 "buf_le") (list 48 (xa-data-s-bytes (xa-data-s-set-nth la 0 0 0 nil) nil))
+      (list 0 "buf_lf") (list 48 (xa-data-s-bytes (xa-data-s-set-nth la 3 127 0 nil) nil))
+      (list 0 "buf_lg") (list 48 (xa-data-s-bytes lg nil))
+      (list 50) (list 0 "test_tc") (list 49 512))))
+
+;; x86-64 argument setup for one leaf argument: an integer, or (buffer-label byte-offset) as an address.
+(def xa-data-s-x64-arg (reg a acc)
+  (if (pairp a)
+    (let ((acc1 (cons (list (xa-op-id "lea-rip") reg (nth 0 a)) acc)))
+      (if (fx= (nth 1 a) 0) acc1 (cons (list (xa-op-id "add-ri") reg (nth 1 a)) acc1)))
+    (cons (list (xa-op-id "mov-ri") reg a) acc)))
+
+;; AArch64 argument setup for one leaf argument: an integer, or (buffer-label byte-offset) as an address.
+(def xa-data-s-a64-arg (reg a acc)
+  (if (pairp a)
+    (let ((acc1 (cons (list 'adr-lbl reg (nth 0 a)) acc)))
+      (if (fx= (nth 1 a) 0) acc1 (cons (list 'add-i reg reg (nth 1 a)) acc1)))
+    (xa-append-fast (xa-be-a64-emit-imm64-onto reg a nil) acc)))
+
+;; Emit a standalone ELF calling the 4-argument data leaf `name` (args: integers or (label offset) addresses
+;; into the 24-byte fixtures) and comparing all 64 result bits with want (exit 0 on match, 1 on mismatch).
+(def xa-data-s-emit-call4-native (target name a0 a1 a2 a3 want out) !fs-rw
+  (let* ((form (xa-data-s-find-routine name (xa-air-rt-w1d-routines)))
+         (ir (xa-data-s-compile-form form 4 target))
+         (data (xa-data-s-long-data))
+         (packed
+           (if (equal target "x86-64")
+             (let* ((args (xa-data-s-x64-arg 1 a3 (xa-data-s-x64-arg 2 a2 (xa-data-s-x64-arg 6 a1 (xa-data-s-x64-arg 7 a0 nil)))))
+                    (pre (reverse (xa-asm nil
+                           (label "_start")
+                           (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                           (test-rr 0 0) (jcc "ne" "setup_fail"))))
+                    (post (reverse (xa-asm nil
+                            (call name)
+                            (mov-ri 11 want) (cmp-rr 0 11) (jcc "ne" "mismatch")
+                            (mov-ri 7 0) (mov-ri 0 60) (syscall)
+                            (label "mismatch") (mov-ri 7 1) (mov-ri 0 60) (syscall)
+                            (label "setup_fail") (mov-ri 7 98) (mov-ri 0 60) (syscall)))))
+               (xa-emit-elf-packed (xa-append-fast pre (xa-append-fast (reverse args) (xa-append-fast post ir))) data 0))
+             (let* ((args (xa-data-s-a64-arg 3 a3 (xa-data-s-a64-arg 2 a2 (xa-data-s-a64-arg 1 a1 (xa-data-s-a64-arg 0 a0 nil)))))
+                    (entry (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc"))
+                             (xa-append-fast (reverse args)
+                               (xa-append-fast (list (list 'bl name))
+                                 (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 11 want nil))
+                                   '((cmp-r 0 11) (bcond "ne" "mismatch")
+                                     (movz 0 0 0) (movz 8 93 0) (svc 0)
+                                     (lbl "mismatch") (movz 0 1 0) (movz 8 93 0) (svc 0))))))))
                (xa-be-a64-emit-elf (append entry ir) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))
     (xa-write-elf-raw out packed)
     "ok"))

@@ -2,7 +2,7 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-Complete reference for Alien's **222 public runtime builtins**, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), and the standard **`Option`/`Result` libraries** (`lib/result.aln`, `lib/result_io.aln`). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
+Complete reference for Alien's canonical builtins, **12 embedded public stdlib functions** (6 `pvec-*` + 6 safe lookup/parse helpers), **16 standard pure macros** in [`lib/macros.aln`](../lib/macros.aln), the standard **`Option`/`Result` libraries** (`lib/result.aln`, `lib/result_io.aln`), and opt-in experimental scripting packages in [`lib/exp/`](../lib/exp/SCRIPTING.md). All builtins and public embedded stdlib functions are available in AOT, `--jit-aln`, and `xa-jit-sandbox` (except `xa-jit-*` and `xa-try`, which are never permitted inside a sandbox).
 
 ## Table of Contents
 
@@ -10,10 +10,10 @@ Complete reference for Alien's **222 public runtime builtins**, **12 embedded pu
 - [1. 1-Token Type-Directed Polymorphic Operations](#1-1-token-type-directed-polymorphic-operations)
 - [2. Core: Pairs, Lists, Exact Integers, Strings, Symbols, Predicates & I/O](#2-core-pairs-lists-exact-integers-strings-symbols-predicates--io)
 - [3. Immutable Collections](#3-immutable-collections)
-  - [Flat Vectors (`#(...)`, `vec*`)](#flat-vectors--vec)
-  - [Persistent 32-Way HAMT Maps (`map*`)](#persistent-32-way-hamt-maps-map)
-  - [Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)](#persistent-32-way-vectors-pvec--embedded-stdlib)
-  - [Safe Container Lookups & Pure Parse (Embedded Stdlib — `6`)](#safe-container-lookups--pure-parse-embedded-stdlib--6)
+  - [Flat Vectors (`#(...)`, `vec`)](#flat-vectors--vec)
+  - [Persistent 32-Way HAMT Maps (`map`)](#persistent-32-way-hamt-maps-map)
+  - [Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)](#persistent-32-way-vectors-pvec-embedded-stdlib)
+  - [Safe Container Lookups & Pure Parse (Embedded Stdlib, `6`)](#safe-container-lookups--pure-parse-embedded-stdlib-6)
   - [Zero-Copy Slices (`slice*`)](#zero-copy-slices-slice)
   - [Zero-Allocation String Helpers](#zero-allocation-string-helpers)
 - [4. Packed SIMD Vectors & Native IEEE-754 `f64`](#4-packed-simd-vectors--native-ieee-754-f64)
@@ -27,8 +27,8 @@ Complete reference for Alien's **222 public runtime builtins**, **12 embedded pu
 - [7. Unchecked 61-Bit Fixnum & Bitwise Operations (`15`)](#7-unchecked-61-bit-fixnum--bitwise-operations-15)
 - [8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)](#8-pure-concurrency-actors--tcp-nodes-15-builtins--3-forms)
 - [9. Live W^X JIT & Hardened Sandboxes (`4`)](#9-live-wx-jit--hardened-sandboxes-4)
-- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-20--xa-write-elf-raw)
-- [11. Standard Pure Macro Library (`lib/macros.aln` — `16` Macros)](#11-standard-pure-macro-library-libmacrosaln--16-macros)
+- [10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)](#10-zero-libc-linux-syscalls-mmap-file--af_unix-sockets-24--xa-write-elf-raw)
+- [11. Standard Pure Macro Library (`lib/macros.aln`, `16` Macros)](#11-standard-pure-macro-library-libmacrosaln-16-macros)
 - [12. Standard Option & Result Libraries (`lib/result.aln`, `lib/result_io.aln`)](#12-standard-option--result-libraries-libresultaln-libresult_ioaln)
 - [13. Opt-in Experimental Package Tier (`lib/exp/`)](#13-opt-in-experimental-package-tier-libexp)
 
@@ -45,7 +45,7 @@ Functions in Alien are **pure by default**. Any builtin tagged with a capability
 | `!fs-ro` | Read-only filesystem access (`--caps fs-ro`; also granted by `fs-rw` and `fs`) |
 | `!fs` | Filesystem write access (`--caps fs` or `--caps fs-rw`; implies `fs-ro`) |
 | `!net` | TCP actor transport (`node-*`, `make-pid`) and `AF_UNIX` sockets (`unix-*`) (`--caps net`) |
-| `!exec` | Subprocess execution (`sys-exec`) (`--caps exec`) |
+| `!exec` | Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`) (`--caps exec`) |
 | `!actors` | OS-thread actors, mailboxes, monitoring, and `pmap` (`--caps actors`) |
 | `!jit` | Live W^X JIT and sandboxes (`xa-jit-*`; requires embedded compiler / `--jit-aln`; never grantable inside a sandbox) |
 | `!try` | Nestable runtime error trapping (`xa-try`; independent of `!jit`; disallowed inside sandboxes with `"xa-try is not available inside a sandbox"`) |
@@ -59,21 +59,21 @@ These **12** 1-token defaults are statically specialized when operand types are 
 | Op | Signature | Cap | Supported Types & Behavior |
 |---|---|---|---|
 | `len` | `(len x)` | `pure` | Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`). |
-| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`/`vec-ref`. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`). |
+| `at` | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec` and `str`. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`). |
 | `put` | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On an affine unique `!T` handle, compiles to zero-branch in-place `rt_fbip_*` mutation. Statically rejected on `(pvec T)` (use `pvec-set`). |
 | `str` | `(str x)` | `pure` | Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string. |
 | `sym` | `(sym x)` | `pure` | Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding). |
 | `int` | `(int x)` | `pure` | Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer. |
-| `cat` | `(cat s ...)` | `pure` | Concatenate 0 or more strings (alias for `string-append`). |
-| `sub` | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s` (alias for `substring`). |
-| `byte` | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` (alias for `char-code-at`). |
-| `get` | `(get m key)` | `pure` | HAMT map lookup returning value or `nil` (alias for `map-get`). |
-| `has` | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil` (alias for `map-has`). |
-| `del` | `(del m key)` | `pure` | Functional HAMT key removal (alias for `map-del`; in-place FBIP on `!map`). |
+| `cat` | `(cat s ...)` | `pure` | Concatenate 0 or more strings (unbounded via `apply`). |
+| `sub` | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
+| `byte` | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string. |
+| `get` | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
+| `has` | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
+| `del` | `(del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `!map`). |
 
 **Arithmetic & comparison overloading on `f64`**:
 - `+`, `-`, `*` (2+ operands), binary `/`, `<`, `>`, and `=` overload directly to unboxed SSE2 (`f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=`) when operands are statically typed `f64`, and also accept boxed `f64` operands dynamically at runtime with identical IEEE semantics.
-- Mixing integers and `f64` raises `Expected integer`; `<=`, `>=`, and unary `-` are not defined on `f64` (see [Language Guide — Numeric & Vector Semantics](language-guide.md#numeric--vector-semantics)).
+- Mixing integers and `f64` raises `Expected integer`; `<=`, `>=`, and unary `-` are not defined on `f64` (see [Language Guide: Numeric & Vector Semantics](language-guide.md#numeric--vector-semantics)).
 
 ---
 
@@ -116,22 +116,15 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `>=` | `(>= a b)` | `pure` | Greater than or equal (integers only; `Expected integer` on `f64`). |
 | `=` | `(= a b)` | `pure` | Numeric equality (`t`/`nil`); also `f64` (`NaN` is never equal). |
 
-### Strings, Characters & Symbols (`10` Core + `4` Zero-Alloc)
+### Strings & Characters
 
-*(See also [Zero-Allocation String Helpers](#zero-allocation-string-helpers) for `char-code-at`, `string-eq-at`, `string-find`, `string-join`.)*
+*(Use `len`, `cat`, `sub`, `byte`, `str`, `sym`, and `int` from [Section 1](#1-1-token-type-directed-polymorphic-operations) for length, concatenation, slicing, byte reads, and conversions; see also [Zero-Allocation String Helpers](#zero-allocation-string-helpers) for `string-eq-at`, `string-find`, `string-join`.)*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `string-length` | `(string-length s)` | `pure` | Byte length of string `s`. |
 | `string-ref` | `(string-ref s i)` | `pure` | Single-byte string at offset `i` of `s`. |
-| `substring` | `(substring s start end)` | `pure` | Byte slice `[start, end)` as a new string (same as `sub`). |
-| `string-append` | `(string-append s ...)` | `pure` | Concatenate 0+ strings (same as `cat`; unbounded via `apply`). |
 | `string-downcase` | `(string-downcase s)` | `pure` | ASCII lowercase copy of string `s`. |
 | `char-code` | `(char-code s)` | `pure` | Unsigned byte value (`0..255`) of the first byte of string `s`. |
-| `string-to-symbol` | `(string-to-symbol s)` | `pure` | Intern string `s` as a symbol (ASCII-only case folding). |
-| `string-to-number` | `(string-to-number s)` | `pure` | Lenient arbitrary-precision integer parse (`"12abc"` -> `12`, `"abc"` -> `0`). |
-| `symbol-to-string` | `(symbol-to-string sym)` | `pure` | Raw, unescaped name of symbol `sym`. |
-| `number-to-string` | `(number-to-string n)` | `pure` | Base-10 string representation of exact integer `n`. |
 
 ### Predicates & Equality (`9`)
 
@@ -152,14 +145,14 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `funcall` | `(funcall f arg ...)` | `pure` *(or `!dyn`)* | Invoke closure/builtin `f` with arguments. Proper tail call when in tail position of an unannotated function; see [Tail Calls](language-guide.md#tail-calls). |
-| `apply` | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `string-append`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
-| `parse-lisp` | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib--6). |
+| `apply` | `(apply f a ... xs)` | `pure` *(or `!dyn`)* | Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics. |
+| `parse-lisp` | `(parse-lisp src)` | `pure` | Parse string `src` into a list of S-expressions (supports `#(...)`, `\|...\|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated \|symbol\|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6). |
 | `format-sexp` | `(format-sexp x)` | `pure` | Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `\|...\|` escaping for special symbols). |
 | `format-program` | `(format-program forms)` | `pure` | Pretty-print a list of top-level S-expression forms into formatted Alien source. |
 | `read-file` | `(read-file path)` | `!fs-ro` | Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`). |
 | `write-file` | `(write-file path str)` | `!fs` | Write string `str` to `path` (creates/truncates file). |
 | `append-file` | `(append-file path str)` | `!fs` | Append string `str` to `path` (`O_WRONLY \| O_CREAT \| O_APPEND \| O_NOFOLLOW \| O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`. |
-| `read-line` | `(read-line)` | `!io` | Read one line from stdin (or `nil` on EOF). |
+| `read-line` | `(read-line)` | `!io` | Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF). |
 | `print` | `(print x ...)` | `!io` | Print formatted value(s) to stdout. |
 | `print-err` | `(print-err x ...)` | `!io` | Print formatted value(s) to stderr. |
 | `cli-args` | `(cli-args)` | `!io` | Return program user arguments (after `--` or runtime flags) as a list of strings. |
@@ -170,36 +163,29 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 
 ## 3. Immutable Collections
 
-### Flat Vectors (`#(...)`, `vec*`)
+### Flat Vectors (`#(...)`, `vec`)
+
+Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic-operations) for flat vector length, indexed reads (including negative indices), and functional/FBIP updates.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `#(...)` | `#(e1 e2 ...)` | `pure` | Flat immutable vector literal (`#(...)`, `'#(...)`, `(quote #(...))` are equivalent; supports thousands of elements). |
 | `vec` | `(vec x ...)` | `pure` | Construct a flat vector from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). |
-| `vec-ref` | `(vec-ref v i)` | `pure` | Element at index `i` (supports negative indices from end; statically rejected on `(pvec T)`). |
-| `vec-set` | `(vec-set v i val)` | `pure` | Return copy of `v` with index `i` replaced by `val` (in-place FBIP on `!vec` or `-O2` proven unique; statically rejected on `(pvec T)`). |
-| `vec-len` | `(vec-len v)` | `pure` | Number of elements in flat vector `v`. |
 | `vecp` | `(vecp x)` | `pure` | `t` iff `x` is a flat vector. |
 
-### Persistent 32-Way HAMT Maps (`map*`)
+### Persistent 32-Way HAMT Maps (`map`)
 
-Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`.
+Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) for lookup, update, removal, membership, and size.
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | `map` *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). |
-| `make-map` | `(make-map)` | `pure` | Return an empty HAMT map. |
-| `map-get` | `(map-get m k)` | `pure` | Value bound to `k` in `m`, or `nil` (alias: `get`). |
-| `map-put` | `(map-put m k v)` | `pure` | Return map with `k -> v` inserted/updated (alias: `put`; in-place FBIP on `!map`). |
-| `map-del` | `(map-del m k)` | `pure` | Return map with `k` removed (alias: `del`; in-place FBIP on `!map`). |
-| `map-has` | `(map-has m k)` | `pure` | `t` iff `k` is present in `m`, even if its value is `nil` (alias: `has`). |
-| `map-len` | `(map-len m)` | `pure` | Number of entries in `m`. |
 | `map-keys` | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via `xa-std-sort-keys`; 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
 | `map-from-pairs` | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
 | `map-merge` | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
 | `mapp` | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
 
-### Persistent 32-Way Vectors (`pvec*` — Embedded Stdlib)
+### Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)
 
 Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` structural sharing and immunity to user builtin shadowing. `pvec` / `(pvec T)` is a first-class type distinct from `vec` (runtime guards verify the 5-element `'__pvec` tag; `vec-ref`, `at`, `vec-set`, and `put` are statically rejected on `(pvec T)`).
 
@@ -212,7 +198,7 @@ Available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with `O(log32 N)` 
 | `pvec-set` | `(pvec-set pv i val)` | `pure` | Return new `pvec` with index `i` updated to `val` (`(pvec a) i64 a -> (pvec a)`). |
 | `pvec-push` | `(pvec-push pv val)` | `pure` | Return new `pvec` with `val` appended at the end (`(pvec a) a -> (pvec a)`). |
 
-### Safe Container Lookups & Pure Parse (Embedded Stdlib — `6`)
+### Safe Container Lookups & Pure Parse (Embedded Stdlib, `6`)
 
 Together with the 6 `pvec-*` operations above, these **6** embedded public stdlib helpers bring the embedded public stdlib to **12 functions** available everywhere (AOT, `--jit-aln`, and `xa-jit-sandbox`) with zero imports and `--caps none`.
 
@@ -243,7 +229,6 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `char-code-at` | `(char-code-at s i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` of `s` without allocating a 1-char string (alias: `byte`). |
 | `string-eq-at` | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`. |
 | `string-find` | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
 | `string-join` | `(string-join xs sep)` | `pure` | Join list of strings `xs` separated by `sep` (strictly requires a proper list of strings and a string separator). |
@@ -409,7 +394,7 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 ## 8. Pure Concurrency, Actors & TCP Nodes (`15` Builtins + `3` Forms)
 
-See [Language Guide — Pure Concurrency & Erlang-Style Actors](language-guide.md#pure-concurrency--erlang-style-actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
+See [Language Guide: Pure Concurrency & Erlang-Style Actors](language-guide.md#pure-concurrency--erlang-style-actors) for task barriers, `pfold` chunk determinism, and future serialization rules, and [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for `ALIEN_NODE_COOKIE` TCP authentication.
 
 ### Zero-Capability Pure Concurrency
 
@@ -447,14 +432,14 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `xa-jit-call` | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here — use `xa-jit-sandbox*`. |
+| `xa-jit-call` | `(xa-jit-call forms fn-name args)` | `!jit` | Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead. |
 | `xa-jit-sandbox` | `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)` | `!jit` | Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches). |
 | `xa-jit-sandbox-stats` | `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)` | `!jit` | Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed). |
 | `xa-jit-sandbox-isolated` | `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])` | `!jit` | Tier 2 hardened sandbox: wraps Tier 1 inside a `fork`ed subprocess with `RLIMIT_*`, strict 35-instruction `seccomp-bpf` filter, and optional `timeout-ms` wall-clock cap. |
 
 ---
 
-## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`20` + `xa-write-elf-raw`)
+## 10. Zero-Libc Linux Syscalls, `mmap-file` & `AF_UNIX` Sockets (`24` + `xa-write-elf-raw`)
 
 ### OS, Filesystem & Process Syscalls
 
@@ -470,7 +455,11 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 | `sys-mkdir` | `(sys-mkdir path)` | `!fs` | Create directory `path`. |
 | `sys-rename` | `(sys-rename old new)` | `!fs` | Atomically rename `old` to `new`. |
 | `sys-unlink` | `(sys-unlink path)` | `!fs` | Remove file `path`. |
-| `sys-exec` | `(sys-exec argv-list stdin-str)` | `!exec` | Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` — never CWD or `$PATH`. Failed `execve` exits `127` with a diagnostic on stderr. |
+| `sys-exec` | `(sys-exec argv-list stdin-str)` | `!exec` | Deadlock-free concurrent subprocess execution (`pipe2(O_CLOEXEC)`), where `argv-list` is a non-empty list of strings starting with the executable name/path and `stdin-str` is fed to stdin. **Path resolution**: if `argv[0]` contains `/`, it is executed verbatim; a bare name resolves **only** in `/usr/bin`, `/bin`, and `/usr/local/bin` (never CWD or `$PATH`). Failed `execve` exits `127` with a diagnostic on stderr. |
+| `proc-spawn` | `(proc-spawn argv-list)` | `!exec` | Spawn a child process with streaming stdin/stdout pipes (`pipe2(O_CLOEXEC)`, stderr inherited) and return a generation-pinned integer handle (64-slot table). Same bare-name resolution (`/usr/bin`, `/bin`, `/usr/local/bin`) and no-embedded-NUL validation as `sys-exec`. |
+| `proc-write` | `(proc-write handle data)` | `!exec` | Write binary-safe string `data` (all bytes, `EINTR`-safe) to the child's stdin pipe, or pass `nil` to close child stdin (sending EOF; idempotent). Returns `t`, or raises `LispError` on stale handle, closed stdin, or write error (`EPIPE`). |
+| `proc-read-line` | `(proc-read-line handle)` | `!exec` | Read one `\n`-terminated line from the child's stdout pipe (stripping `\r\n`, dynamic buffer growth up to 16 MiB, `EINTR`-safe). Returns a string, `nil` on EOF, or raises `LispError` on stale handle or >16 MiB line. |
+| `proc-wait` | `(proc-wait handle)` | `!exec` | Close any remaining pipe ends, reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled). |
 | `mmap-file` | `(mmap-file path)` | `!fs-ro` | GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`. |
 | `xa-write-elf-raw` | `(xa-write-elf-raw path bytes)` | `!fs` | Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`). |
 
@@ -491,7 +480,7 @@ Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval
 
 ---
 
-## 11. Standard Pure Macro Library (`lib/macros.aln` — `16` Macros)
+## 11. Standard Pure Macro Library (`lib/macros.aln`, `16` Macros)
 
 [`lib/macros.aln`](../lib/macros.aln) provides 16 pure, hygienic control-flow, threading, error-propagation, nominal-typing, and monadic-composition macros (demonstrated end-to-end in [`examples/macros_demo.aln`](../examples/macros_demo.aln)).
 
@@ -536,12 +525,12 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 (import result_io)          ; effectful: try-result, try-read-file, try-mmap-file, try-write-file, try-sys-exec
 ```
 
-### `result` (`lib/result.aln` — Pure, `--caps none`)
+### `result` (`lib/result.aln`: Pure, `--caps none`)
 
 **Algebraic Data Types & Generated Operations (`15` exports)**:
 
-- `(data (Option a) (None) (Some (val a)))` — exports `Option`, `None`, `Some`, `option-p`, `none-p`, `some-p`, `some-val`.
-- `(data (Result ok err) (Ok (val ok)) (Err (err err)))` — exports `Result`, `Ok`, `Err`, `result-p`, `ok-p`, `err-p`, `ok-val`, `err-err`.
+- `(data (Option a) (None) (Some (val a)))`: exports `Option`, `None`, `Some`, `option-p`, `none-p`, `some-p`, `some-val`.
+- `(data (Result ok err) (Ok (val ok)) (Err (err err)))`: exports `Result`, `Ok`, `Err`, `result-p`, `ok-p`, `err-p`, `ok-val`, `err-err`.
 
 **Combinators, Safe Container Lookups & Pure Wrappers (`16` exports)**:
 
@@ -564,7 +553,7 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 | `from-try` | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
 | `parse-lisp-result` | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
 
-### `result_io` (`lib/result_io.aln` — Effectful `!try` / `!fs` / `!exec`)
+### `result_io` (`lib/result_io.aln`: Effectful `!try` / `!fs` / `!exec`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -578,12 +567,12 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 
 ## 13. Opt-in Experimental Package Tier (`lib/exp/`)
 
-The [`lib/exp/`](../lib/exp/README.md) directory provides an **opt-in experimental package tier** (designed for practical application needs such as JSON interchange, path sandboxing, and structured logging).
+The [`lib/exp/`](../lib/exp/README.md) directory provides **12 opt-in experimental modules**: 6 data/protocol/confinement modules (`exp.json`, `exp.path`, `exp.jsonl`, `exp.fs_safe`, `exp.sse`, `exp.jsonrpc`) and 6 scripting modules (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`; full scripting guide and `build/alien-run` reference in [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md)).
 
 **Key Invariants**:
 - **Not part of core embedded stdlib**: modules add zero bytes to compiler executables, embedded stdlib images, or runtime builtin tables.
-- **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)`. Unimported packages are never compiled into user binaries.
-- **Pure & `--caps none` compatible**: `exp.json`, `exp.path`, and `exp.jsonl` require zero capabilities and are safe inside sandboxes. `exp.fs_safe` requires `!fs-ro` for Linux syscalls (`sys-lstat`, `sys-readlink`, `sys-getcwd`).
+- **Opt-in via `--lib-dir lib`**: imported explicitly via `(import exp.<name>)` or `(import exp.<name> :as <alias>)` (auto-detected by `build/alien-run`). Unimported packages are never compiled into user binaries.
+- **Pure & static capabilities**: `exp.json`, `exp.path`, `exp.jsonl`, `exp.sse`, `exp.jsonrpc`, `exp.str`, `exp.sjson`, and `exp.cli` are `pure` (`--caps none` compatible). OS-facing modules (`exp.fs_safe`, `exp.sh`, `exp.bench`, `exp.testkit`) declare minimal per-function capabilities.
 
 ```bash
 # Compile and run with experimental libraries enabled
@@ -647,5 +636,56 @@ Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro
 | `realpath-m` | `(realpath-m p)` | `!fs-ro` | Canonicalize path `p` (relative or absolute), resolving all intermediate symlinks to root (bounded to 40 hops to detect cycles), returning `(cons t canonical-path)` or `(cons nil err-msg)`. |
 | `resolve-canonical` | `(resolve-canonical workspace raw-path)` | `!fs-ro` | Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`. |
 | `walk-files-safe` | `(walk-files-safe dir workspace)` | `!fs-ro` | Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops. |
+
+### `exp.sse` (`lib/exp/sse.aln`)
+
+Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator (`--caps none` compatible, depends on `exp.json`).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `parse-chunk-line` | `(parse-chunk-line line)` | `pure` | Classify one SSE line into `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, or `'other`), stripping trailing `\r`/`\n` and one optional space after `:`. |
+| `sse-state-init` | `(sse-state-init)` | `pure` | Create an empty incremental SSE parser state map. |
+| `sse-feed-line` | `(sse-feed-line st line)` | `pure` | Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values). |
+| `sse-flush` | `(sse-flush st)` | `pure` | Flush any buffered `data:` lines at EOF, returning `(cons next-st event-or-nil)`. |
+| `parse-events` | `(parse-events raw-text)` | `pure` | Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, flushing on blank lines and EOF. |
+| `openai-state-init` | `(openai-state-init)` | `pure` | Create an empty OpenAI Chat Completions stream accumulator state map. |
+| `openai-state-content` | `(openai-state-content state)` | `pure` | Join all accumulated `choices[0].delta.content` chunks into the complete text string. |
+| `openai-state-tool-calls` | `(openai-state-tool-calls state)` | `pure` | Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`). |
+| `openai-done-p` | `(openai-done-p state)` | `pure` | Return `t` once the `[DONE]` sentinel has been processed. |
+| `openai-finish-reason` | `(openai-finish-reason state)` | `pure` | Return the last non-empty `choices[0].finish_reason` string, or `""`. |
+| `accumulate-openai-event` | `(accumulate-openai-event state data-str)` | `pure` | Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`. |
+| `parse-openai-stream` | `(parse-openai-stream raw-sse)` | `pure` | Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`. |
+
+### `exp.jsonrpc` (`lib/exp/jsonrpc.aln`)
+
+Pure, strict JSON-RPC 2.0 frame parser, validator, and single-line encoder (`--caps none` compatible, depends on `exp.json`).
+
+| Function | Signature | Cap | Description |
+|---|---|---|---|
+| `err-parse` | `(err-parse)` | `pure` | Returns JSON-RPC 2.0 Parse error code `-32700`. |
+| `err-invalid-request` | `(err-invalid-request)` | `pure` | Returns JSON-RPC 2.0 Invalid Request error code `-32600`. |
+| `err-method-not-found` | `(err-method-not-found)` | `pure` | Returns JSON-RPC 2.0 Method not found error code `-32601`. |
+| `err-invalid-params` | `(err-invalid-params)` | `pure` | Returns JSON-RPC 2.0 Invalid params error code `-32602`. |
+| `err-internal` | `(err-internal)` | `pure` | Returns JSON-RPC 2.0 Internal error code `-32603`. |
+| `valid-id-p` | `(valid-id-p v)` | `pure` | Predicate accepting only fixnum integers, strings, `nil`, or `'json-null` (rejects floats, booleans, arrays, lists, maps, and out-of-range BigInts). |
+| `parse-frame` | `(parse-frame line)` | `pure` | Parse and strictly validate one JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`). |
+| `encode-request` | `(encode-request id method params)` | `pure` | Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`). |
+| `encode-notification` | `(encode-notification method params)` | `pure` | Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field. |
+| `encode-result` | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame. |
+| `encode-error` | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null`. |
+| `encode-error-data` | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload. |
+
+### Scripting Extensions (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`)
+
+See [`lib/exp/SCRIPTING.md`](../lib/exp/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide.
+
+| Module | File | Capabilities (max) | Key Exports & Role |
+|---|---|---|---|
+| `exp.str` | [`lib/exp/str.aln`](../lib/exp/str.aln) | `pure` | String predicates/search (`starts-with`, `ends-with`, `contains`, `index-of`, `blank-p`, `digits-p`), trimming/splitting/replacing (`trim`, `split-lines`, `split-char`, `split-ws`, `replace-all`, `join-nonempty`), formatting (`fmt-commas`, `fmt-f64-1`, `fmt-f64-2`, `fmt-ms-from-ns`, `fmt-table`), strict int parsing, sorting/dedup/stats (`sort-*`, `median-*`, `min-*`, `max-*`), and hex (`bytes-to-hex`, `hex-to-bytes`). |
+| `exp.sjson` | [`lib/exp/sjson.aln`](../lib/exp/sjson.aln) | `pure` | Strict RFC 8259 JSON sentinels (`SJsonAtom`, `SJNull`/`SJTrue`/`SJFalse`, `json-null`/`true`/`false`), encoding/decoding (`json-escape`, `encode`, `encode-pretty`, `decode`), and safe typed map accessors (`jget-str`, `jget-int`, `jget-f64`, `jget-bool`, `jget-map`, `jget-vec`). |
+| `exp.cli` | [`lib/exp/cli.aln`](../lib/exp/cli.aln) | `pure` | Result helpers (`ok`, `err`, `ok-p`, `unwrap-or`), declarative typed CLI argument parsing (`parse-args` for `flag`, `str`, `int`, `pos-int`, `f64`, `multi-str`, `--`, `_pos`, `-h`/`--help`), and usage formatting (`format-usage`). |
+| `exp.sh` | [`lib/exp/sh.aln`](../lib/exp/sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Pure path helpers (`dirname`, `basename`, `path-join`), zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` atomic writes (`write-atomic`), env/temp/copy/chmod/tool discovery (`getenv*`, `which`, `nproc`, `find-*`, `mktemp-*`, `with-temp-dir`), and process execution / parallel actor waves (`exec-*`, `run-parallel`). |
+| `exp.bench` | [`lib/exp/bench.aln`](../lib/exp/bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics (`median-*`, `min-*`, `max-*`), Ryu-backed formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench`: `!io !fs !exec`). |
+| `exp.testkit` | [`lib/exp/testkit.aln`](../lib/exp/testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork assembly freshness checks (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry`: pure, `compile-aln`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`), and structured test assertions (`expect-eq`, `expect-contains`, `expect-rc`). |
 
 

@@ -1,6 +1,6 @@
 ;;; tests/air_selftest.aln -- AIR M0 self-test: tables, lattices, parser/printer round-trips, verifier fault injections,
 ;;; and adversarial-audit regressions.
-;;; NOT part of the shipped compiler: tests/air_selftest.sh appends this file to src/xa_compiler_all.aln, compiles that
+;;; NOT part of the shipped compiler: tests/run_air_selftest.aln appends this file to src/xa_compiler_all.aln, compiles that
 ;;; to a scratch binary, and runs `--call xa-air-selftest` (must print "ok").
 ;;; Every recursive helper is strictly tail-recursive (zero non-tail direct self-recursion).
 

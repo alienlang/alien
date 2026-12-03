@@ -1,0 +1,2033 @@
+#!/usr/bin/env alien-run
+;;; tools/xa_run_tests.aln -- Standalone Zero-Libc Native Alien Test, Examples & Verify Runner
+;;; Pure Alien test runner with OS-thread parallel waves and zero-fork checks.
+;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]
+;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
+
+(import exp.str :as s)
+(import exp.cli :as cli)
+(import exp.sh :as sh)
+(import exp.testkit :as tk)
+
+;;; ============================================================================
+;;; Section 1: Low-Level I/O, Output, Path & Environment Helpers
+;;; ============================================================================
+
+;; Write non-empty text to stdout without adding a duplicate trailing newline.
+(def xrt-write-stdout (text) !io
+  (let ((n (len text)))
+    (cond
+      ((fx= n 0) nil)
+      ((fx= (at text (fx- n 1)) 10) (print (sub text 0 (fx- n 1))))
+      (t (print text)))))
+
+;; Write non-empty text to stderr via print-err without adding a duplicate trailing newline.
+(def xrt-write-stderr (text) !io
+  (let ((n (len text)))
+    (cond
+      ((fx= n 0) nil)
+      ((fx= (at text (fx- n 1)) 10) (print-err (sub text 0 (fx- n 1))))
+      (t (print-err text)))))
+
+;; Combine captured stdout and stderr strings without gluing adjacent lines when stdout lacks a trailing LF.
+(def xrt-combine-output (out err)
+  (cond
+    ((fx= (len err) 0) out)
+    ((fx= (len out) 0) err)
+    ((fx= (at out (fx- (len out) 1)) 10) (cat out err))
+    (t (cat out "\n" err))))
+
+;; Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments.
+(def xrt-safe-home-p (home)
+  (and (stringp home)
+       (fx> (len home) 0)
+       (fx= (at home 0) 47)
+       (fx< (bytes-find-byte home 0 0) 0)
+       (fx< (bytes-find-byte home 0 10) 0)
+       (fx< (bytes-find-byte home 0 13) 0)
+       (not (s/ends-with home "/.."))
+       (not (s/contains home "/../"))))
+
+;; Build the augmented PATH including rootless user tool directories.
+(def xrt-augment-path (home base-path)
+  (let ((base (if (stringp base-path) base-path "/usr/bin:/bin")))
+    (if (not (xrt-safe-home-p home))
+      base
+      (s/join-nonempty
+        (list (cat home "/.local/bin")
+              (cat home "/.local/lean4/bin")
+              (cat home "/.elan/bin")
+              (cat home "/.cargo/bin")
+              base)
+        ":"))))
+
+;; Test whether dir looks like an Alien repository root containing compiler sources and CLI tool.
+(def xrt-repo-root-p (dir) !fs-ro
+  (and (stringp dir)
+       (fx> (len dir) 0)
+       (sh/file-p (sh/path-join dir "src/xa_ir_asm.aln"))
+       (sh/file-p (sh/path-join dir "tools/xa_cli.aln"))))
+
+;; Walk upward from dir (bounded to 16 levels) to locate an enclosing Alien repository root, or nil.
+(def xrt-walk-up-repo (dir depth) !fs-ro
+  (cond
+    ((or (null dir) (fx<= depth 0)) nil)
+    ((xrt-repo-root-p dir) dir)
+    (t
+     (let ((parent (sh/dirname dir)))
+       (if (equal parent dir)
+         nil
+         (xrt-walk-up-repo parent (fx- depth 1)))))))
+
+;; Scan colon-separated absolute PATH directories in order for an executable regular file matching name.
+(def xrt-which-in-dirs (name dirs) !fs-ro
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (or (fx= (len d) 0) (not (fx= (at d 0) 47)))
+        (xrt-which-in-dirs name (cdr dirs))
+        (let ((p (sh/path-join d name)))
+          (if (and (sh/file-p p) (sh/exec-p p))
+            p
+            (xrt-which-in-dirs name (cdr dirs))))))))
+
+;; Locate a bare executable strictly along search-path in PATH precedence order with zero forks.
+(def xrt-which-in-path (name search-path) !fs-ro
+  (cond
+    ((or (not (stringp name)) (fx= (len name) 0) (equal name ".") (equal name "..")
+         (s/contains name "/"))
+     nil)
+    ((or (not (stringp search-path)) (fx= (len search-path) 0)) nil)
+    (t (xrt-which-in-dirs name (s/split-char search-path ":")))))
+
+;; Resolve the canonical path of the running executable via /proc/self/exe with PATH/slash-safe argv0 fallback.
+(def xrt-self-exe (argv0 base-path) (!fs-ro !exec)
+  (let ((lnk (sys-readlink "/proc/self/exe")))
+    (cond
+      ((and (stringp lnk) (fx> (len lnk) 1) (fx= (at lnk 0) 47) (sh/file-p lnk)) lnk)
+      ((and (stringp argv0) (fx> (len argv0) 0) (s/contains argv0 "/"))
+       (let ((rp (sh/realpath argv0)))
+         (if (and (stringp rp) (sh/file-p rp)) rp "")))
+      ((and (stringp argv0) (fx> (len argv0) 0))
+       (let ((hit (xrt-which-in-path argv0 base-path)))
+         (if (stringp hit) hit "")))
+      (t ""))))
+
+;; Detect the Alien repository root from ALIEN_REPO_ROOT, CWD, ALIEN_SCRIPT_PATH ancestors, executable ancestors, or CWD ancestors.
+(def xrt-detect-repo-root (env-repo cur-dir self-exe env-script) !fs-ro
+  (let ((d-sp (if (and (stringp env-script) (fx> (len env-script) 0)) (sh/dirname env-script) ""))
+        (d1 (if (and (stringp self-exe) (fx> (len self-exe) 0)) (sh/dirname self-exe) "")))
+    (cond
+      ((and (stringp env-repo) (fx> (len env-repo) 0) (xrt-repo-root-p env-repo)) env-repo)
+      ((xrt-repo-root-p cur-dir) cur-dir)
+      (t
+       (let ((from-sp (if (fx> (len d-sp) 0) (xrt-walk-up-repo d-sp 16) nil)))
+         (if (stringp from-sp)
+           from-sp
+           (let ((from-exe (if (fx> (len d1) 0) (xrt-walk-up-repo d1 16) nil)))
+             (if (stringp from-exe)
+               from-exe
+               (let ((up (xrt-walk-up-repo cur-dir 16)))
+                 (if (stringp up) up cur-dir))))))))))
+
+;; Test whether path is a non-symlink regular file with at least one read permission bit via sys-lstat.
+(def xrt-plain-reg-file-p (path) !fs-ro
+  (if (or (not (stringp path)) (fx= (len path) 0))
+    nil
+    (let ((st (sys-lstat path)))
+      (and (not (null st))
+           (not (nth 3 st))
+           (fx= (fxand (nth 2 st) 61440) 32768)
+           (not (fx= (fxand (nth 2 st) 292) 0))))))
+
+;; Filter sys-readdir entries (excluding hidden dotfiles) by prefix, suffix, exclusion, and regular-file status.
+(def xrt-filter-dir-files (abs-dir rel-dir entries pfx sfx excl acc) !fs-ro
+  (if (null entries)
+    (s/sort-strings acc)
+    (let ((nm (car entries)))
+      (if (and (fx> (len nm) 0)
+               (not (fx= (at nm 0) 46))
+               (or (fx= (len pfx) 0) (s/starts-with nm pfx))
+               (or (fx= (len sfx) 0) (s/ends-with nm sfx))
+               (or (null excl) (not (equal nm excl)))
+               (sh/file-p (sh/path-join abs-dir nm)))
+        (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl
+                              (cons (sh/path-join rel-dir nm) acc))
+        (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl acc)))))
+
+;; List sorted repo-relative regular files under rel-dir matching optional prefix, suffix, and exclusion.
+(def xrt-list-matching-files (repo-root rel-dir pfx sfx excl) !fs-ro
+  (let ((abs-dir (sh/path-join repo-root rel-dir)))
+    (if (not (sh/dir-p abs-dir))
+      nil
+      (xrt-filter-dir-files abs-dir rel-dir (sys-readdir abs-dir) pfx sfx excl nil))))
+
+;; Load runner environment variables in a single subprocess call and construct the immutable config map.
+(def xrt-build-config (argv0) (!fs-ro !exec)
+  (let* ((envm (sh/getenv-many
+                 (list "HOME" "PATH" "ALIEN_TEST_JOBS" "ALIEN_DEPS_DONE"
+                       "CC" "MAKE" "FULL_A64_COMPILER" "ALIEN_REPO_ROOT"
+                       "ALIEN_SCRIPT_PATH")))
+         (cur (sys-getcwd))
+         (home (if (has envm "HOME") (get envm "HOME") ""))
+         (base-path (if (has envm "PATH") (get envm "PATH") "/usr/bin:/bin"))
+         (aug-path (xrt-augment-path home base-path))
+         (self-exe (xrt-self-exe argv0 aug-path))
+         (env-repo (if (has envm "ALIEN_REPO_ROOT") (get envm "ALIEN_REPO_ROOT") nil))
+         (env-script (if (has envm "ALIEN_SCRIPT_PATH") (get envm "ALIEN_SCRIPT_PATH") nil))
+         (repo (xrt-detect-repo-root env-repo cur self-exe env-script))
+         (script-path (s/join-nonempty (list (sh/path-join repo "build") aug-path) ":"))
+         (cc-val (if (has envm "CC") (get envm "CC") "cc"))
+         (make-val (if (has envm "MAKE") (get envm "MAKE") "make"))
+         (full-a64 (if (and (has envm "FULL_A64_COMPILER")
+                            (fx> (len (get envm "FULL_A64_COMPILER")) 0))
+                     (get envm "FULL_A64_COMPILER")
+                     "1"))
+         (deps-done (and (has envm "ALIEN_DEPS_DONE")
+                         (fx> (len (get envm "ALIEN_DEPS_DONE")) 0)))
+         (has-env-jobs (has envm "ALIEN_TEST_JOBS"))
+         (env-jobs (if has-env-jobs (get envm "ALIEN_TEST_JOBS") nil))
+         (need-cd (not (equal cur repo))))
+    (map "repo" repo
+         "cwd" cur
+         "need-cd" need-cd
+         "self-exe" self-exe
+         "home" home
+         "aug-path" aug-path
+         "script-path" script-path
+         "cc" cc-val
+         "make" make-val
+         "full-a64" full-a64
+         "deps-done" deps-done
+         "has-env-jobs" has-env-jobs
+         "env-jobs" env-jobs)))
+
+;;; ============================================================================
+;;; Section 2: CLI Option Parsing & Strict Jobs Validation
+;;; ============================================================================
+
+;; Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+(def xrt-cli-specs ()
+  (list (list "jobs" 'str "-j" nil "Max parallel jobs (1..9999; default auto 1..8)")
+        (list "gc-size" 'str nil nil "Runtime GC nursery size in bytes (ELF _start flag)")
+        (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")))
+
+;; Format the concise usage string plus exp.cli option details.
+(def xrt-usage-text (prog)
+  (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|examples|verify|all|fuzz|summary-selftest]\n\n"
+         (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
+
+;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
+(def xrt-skip-zeros (raw i n)
+  (cond
+    ((fx>= i n) n)
+    ((fx= (at raw i) 48) (xrt-skip-zeros raw (fx+ i 1) n))
+    (t i)))
+
+;; Strictly validate a jobs string (digits only, 1..9999 after stripping leading zeros) without huge-int noise.
+(def xrt-validate-jobs (raw)
+  (if (or (not (stringp raw)) (not (s/digits-p raw)))
+    (cli/err (cat "ERROR: invalid jobs value '" (if (stringp raw) raw "") "' (expected positive integer >= 1)"))
+    (let* ((n (len raw))
+           (nz (xrt-skip-zeros raw 0 n))
+           (norm (sub raw nz n))
+           (nl (len norm)))
+      (cond
+        ((fx> nl 4)
+         (cli/err (cat "ERROR: invalid jobs value '" raw "' (expected positive integer 1..9999)")))
+        ((fx= nl 0)
+         (cli/err (cat "ERROR: invalid jobs value '" raw "' (expected positive integer >= 1)")))
+        (t
+         (let ((v (string-to-number norm)))
+           (if (< v 1)
+             (cli/err (cat "ERROR: invalid jobs value '" raw "' (expected positive integer >= 1)"))
+             (cli/ok v))))))))
+
+;; Strictly validate a --gc-size or --gc-thresh value (unsigned decimal integer 0..4294967296).
+(def xrt-validate-gc-opt (flag raw)
+  (cond
+    ((null raw) (cli/ok nil))
+    ((or (not (stringp raw)) (not (s/digits-p raw)))
+     (cli/err (cat "ERROR: invalid value '" (if (stringp raw) raw "") "' for '" flag "' (expected integer 0..4294967296)")))
+    (t
+     (let* ((n (len raw))
+            (nz (xrt-skip-zeros raw 0 n))
+            (norm (sub raw nz n)))
+       (cond
+         ((fx= (len norm) 0) (cli/ok 0))
+         ((fx> (len norm) 10)
+          (cli/err (cat "ERROR: invalid value '" raw "' for '" flag "' (expected integer 0..4294967296)")))
+         (t
+          (let ((v (string-to-number norm)))
+            (if (> v 4294967296)
+              (cli/err (cat "ERROR: invalid value '" raw "' for '" flag "' (expected integer 0..4294967296)"))
+              (cli/ok v)))))))))
+
+;; Reject `--gc-size=...` or `--gc-thresh=...` forms before `--` because ELF `_start` only accepts space-separated values.
+(def xrt-check-raw-gc-eq (args)
+  (cond
+    ((null args) (cli/ok t))
+    ((equal (car args) "--") (cli/ok t))
+    ((or (s/starts-with (car args) "--gc-size=")
+         (s/starts-with (car args) "--gc-thresh="))
+     (cli/err (cat "ERROR: unsupported syntax '" (car args) "' (use space-separated --gc-size N / --gc-thresh N)")))
+    (t (xrt-check-raw-gc-eq (cdr args)))))
+
+;; Auto-detect default parallel job count via exp.sh/nproc clamped to 1..8.
+(def xrt-detect-jobs () (!fs-ro !exec)
+  (let ((n (sh/nproc)))
+    (cond
+      ((< n 1) 4)
+      ((> n 8) 8)
+      (t n))))
+
+;; Clamp a parallel worker count to the 1..16 range accepted by Alien tool --jobs flags.
+(def xrt-cap16 (n)
+  (cond
+    ((> n 16) 16)
+    ((< n 1) 1)
+    (t n)))
+
+;; Test whether cmd is one of the seven supported subcommands.
+(def xrt-valid-cmd-p (cmd)
+  (or (equal cmd "deps")
+      (equal cmd "test")
+      (equal cmd "examples")
+      (equal cmd "verify")
+      (equal cmd "all")
+      (equal cmd "fuzz")
+      (equal cmd "summary-selftest")))
+
+;;; ============================================================================
+;;; Section 3: Dependency Preflight (`deps`)
+;;; ============================================================================
+
+;; System-path optional tools probed strictly via exp.sh/sys-which.
+(def xrt-sys-tools ()
+  (list "as" "ld" "objdump" "ldd" "python3" "node" "gcc"))
+
+;; PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+(def xrt-path-tools ()
+  (list "rustc" "cargo" "lean" "make" "timeout" "qemu-aarch64" "go" "erlc" "erl"))
+
+;; Required native binaries under build/ that must exist and be executable for any gate to run.
+(def xrt-required-bins ()
+  (list "alien-compiler" "alien" "alien-link" "alien-eval" "alien-air-eval"
+        "alien-opt" "alien-test" "alien-lean" "alien-verify" "alien-render"
+        "alien-fuzz" "alien-ir-verify" "alien-fmt" "alien-run" "alien-runner"))
+
+;; Probe an optional tool along aug-path in PATH order (checking qemu-aarch64-static fallback for qemu-aarch64).
+(def xrt-probe-path-tool (name aug-path) !fs-ro
+  (let ((hit (xrt-which-in-path name aug-path)))
+    (cond
+      ((stringp hit) hit)
+      ((equal name "qemu-aarch64") (xrt-which-in-path "qemu-aarch64-static" aug-path))
+      (t nil))))
+
+;; Probe and print status lines for system-path optional host tools.
+(def xrt-deps-sys-loop (tools) (!io !fs-ro !exec)
+  (if (null tools)
+    nil
+    (let* ((tname (car tools))
+           (hit (sh/sys-which tname)))
+      (progn
+        (if (stringp hit)
+          (print (cat "  found    " tname ": " hit))
+          (print (cat "  MISSING  " tname
+                      " (dependent checks will [SKIP]; checked /usr/bin, /bin, /usr/local/bin, ~/.local/bin)")))
+        (xrt-deps-sys-loop (cdr tools))))))
+
+;; Probe and print status lines for PATH/user-dir optional host tools in PATH precedence order.
+(def xrt-deps-path-loop (tools aug-path) (!io !fs-ro)
+  (if (null tools)
+    nil
+    (let* ((tname (car tools))
+           (hit (xrt-probe-path-tool tname aug-path)))
+      (progn
+        (if (stringp hit)
+          (print (cat "  found    " tname ": " hit))
+          (print (cat "  MISSING  " tname " (dependent checks will [SKIP])")))
+        (xrt-deps-path-loop (cdr tools) aug-path)))))
+
+;; Check that every required build/<bin> artifact exists and is executable, returning missing names.
+(def xrt-deps-bins-loop (repo-root bins missing-rev) (!io !fs-ro)
+  (if (null bins)
+    (reverse missing-rev)
+    (let* ((b (car bins))
+           (p (sh/path-join repo-root (cat "build/" b))))
+      (if (and (sh/file-p p) (sh/exec-p p))
+        (xrt-deps-bins-loop repo-root (cdr bins) missing-rev)
+        (progn
+          (print (cat "  MISSING  build/" b " (REQUIRED: build it first, see Makefile)"))
+          (xrt-deps-bins-loop repo-root (cdr bins) (cons b missing-rev)))))))
+
+;; Run the full dependency preflight; fail closed (exit 1) if any required build/ binary is missing.
+(def xrt-run-deps (repo-root aug-path) (!io !fs-ro !exec)
+  (progn
+    (print "--- dependency preflight (kernel-only core; everything below is OPTIONAL) ---")
+    (xrt-deps-sys-loop (xrt-sys-tools))
+    (xrt-deps-path-loop (xrt-path-tools) aug-path)
+    (let ((missing (xrt-deps-bins-loop repo-root (xrt-required-bins) nil)))
+      (print "--- end preflight ---")
+      (if (null missing)
+        0
+        (progn
+          (print-err (cat "FATAL: required build artifacts missing: "
+                          (string-join missing " ")
+                          " (not optional tools; nothing was verified)"))
+          1)))))
+
+;;; ============================================================================
+;;; Section 4: Runner State, Step Accounting & Honest Summary
+;;; ============================================================================
+
+;; Construct a fresh immutable runner state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
+(def xrt-new-state (capture-p)
+  (vec nil nil nil capture-p nil))
+
+;; Emit one line either directly to stdout (normal mode) or into the state capture buffer (selftest mode).
+(def xrt-emit-line (st line) !io
+  (if (at st 3)
+    (vec (at st 0) (at st 1) (at st 2) t (cons line (at st 4)))
+    (progn
+      (print line)
+      st)))
+
+;; Emit captured multi-line step output directly to stdout or append its lines to the state capture buffer.
+(def xrt-emit-output-lines (lines cap-rev)
+  (if (null lines)
+    cap-rev
+    (xrt-emit-output-lines (cdr lines) (cons (car lines) cap-rev))))
+
+;; Emit a step's combined output string to stdout or into the selftest capture buffer without extra blank lines.
+(def xrt-emit-output (st text) !io
+  (cond
+    ((fx= (len text) 0) st)
+    ((at st 3)
+     (vec (at st 0) (at st 1) (at st 2) t
+          (xrt-emit-output-lines (s/split-lines text) (at st 4))))
+    (t
+     (progn
+       (xrt-write-stdout text)
+       st))))
+
+;; Return the full newline-joined text captured in a selftest state.
+(def xrt-captured-text (st)
+  (string-join (reverse (at st 4)) "\n"))
+
+;; Prepend formatted "  (<label>) <skip-line>" entries onto skiplines-rev in submission order.
+(def xrt-append-skiplines (label skips skiplines-rev)
+  (if (null skips)
+    skiplines-rev
+    (xrt-append-skiplines label (cdr skips)
+                          (cons (cat "  (" label ") " (car skips)) skiplines-rev))))
+
+;; Test whether path is a symbolic link without following it via sys-lstat (zero forks).
+(def xrt-symlink-p (path) !fs-ro
+  (if (or (not (stringp path)) (fx= (len path) 0))
+    nil
+    (let ((st (sys-lstat path)))
+      (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960)))))
+
+;; Save step output and exit code sidecar (<path> and <path>.rc) safely, refusing symlinks and catching I/O errors.
+(def xrt-save-log (log-save text rc) (!io !fs !try)
+  (if (and (stringp log-save) (fx> (len log-save) 0))
+    (let ((rc-path (cat log-save ".rc")))
+      (if (or (xrt-symlink-p log-save) (xrt-symlink-p rc-path))
+        (progn
+          (print-err (cat "WARNING: refusing to write log through symlink: " log-save))
+          nil)
+        (let ((tr (xa-try (lambda ()
+                            (progn
+                              (write-file log-save text)
+                              (write-file rc-path (cat (str rc) "\n"))
+                              t)))))
+          (if (eq (at tr 0) 'ok)
+            nil
+            (progn
+              (print-err (cat "WARNING: failed to save log " log-save ": " (str (at tr 1))))
+              nil)))))
+    nil))
+
+;; Emit a step's header, output, and [PASS]/[PASS-WITH-SKIPS]/[FAIL] verdict, updating runner state.
+(def xrt-record-step (st label combined rc dur-str log-save) (!io !fs !try)
+  (let* ((_sv (xrt-save-log log-save combined rc))
+         (st1 (xrt-emit-line st (cat ">>> " label)))
+         (st2 (xrt-emit-output st1 combined))
+         (skips (tk/skip-scan combined))
+         (nsk (length skips))
+         (dur-sfx (if (and (stringp dur-str) (fx> (len dur-str) 0))
+                    (cat " (" dur-str ")")
+                    "")))
+    (cond
+      ((not (fx= rc 0))
+       (let ((st3 (xrt-emit-line st2 (cat "[FAIL] " label " (rc=" (str rc) ")"))))
+         (vec (cons label (at st3 0)) (at st3 1) (at st3 2) (at st3 3) (at st3 4))))
+      ((fx> nsk 0)
+       (let* ((tools (tk/skip-tools skips))
+              (tools-disp (if (fx> (len tools) 0) tools "see [SKIP] lines"))
+              (tools-sum (if (fx> (len tools) 0) tools "unspecified"))
+              (verdict (cat "[PASS-WITH-SKIPS] " label " (" (str nsk) " skipped: "
+                            tools-disp "; skipped checks are NOT verified)" dur-sfx))
+              (step-rec (cat "  " label ": " (str nsk) " skipped (" tools-sum ")"))
+              (st3 (xrt-emit-line st2 verdict)))
+         (vec (at st3 0)
+              (cons step-rec (at st3 1))
+              (xrt-append-skiplines label skips (at st3 2))
+              (at st3 3)
+              (at st3 4))))
+      (t
+       (xrt-emit-line st2 (cat "[PASS] " label dur-sfx))))))
+
+;; Emit every string in xs sequentially through xrt-emit-line.
+(def xrt-emit-list (st xs) !io
+  (if (null xs)
+    st
+    (xrt-emit-list (xrt-emit-line st (car xs)) (cdr xs))))
+
+;; Emit failure labels prefixed with two spaces through xrt-emit-line.
+(def xrt-emit-fails (st xs) !io
+  (if (null xs)
+    st
+    (xrt-emit-fails (xrt-emit-line st (cat "  " (car xs))) (cdr xs))))
+
+;; Print the honest final runner summary and return (cons rc final-state); skips never yield plain all-passed.
+(def xrt-summary (st) !io
+  (let* ((fails (reverse (at st 0)))
+         (skipped (reverse (at st 1)))
+         (skiplines (reverse (at st 2)))
+         (nsteps (length skipped))
+         (nskips (length skiplines))
+         (st1 (xrt-emit-line st "=== alien-runner summary ==="))
+         (st2 (if (fx> nsteps 0)
+                (let* ((sa (xrt-emit-line st1
+                             (cat "SKIPPED: " (str nskips) " skipped check(s) in "
+                                  (str nsteps) " step(s) (optional tools missing; NOT verified):")))
+                       (sb (xrt-emit-list sa skipped)))
+                  (xrt-emit-list sb skiplines))
+                st1)))
+    (cond
+      ((not (null fails))
+       (let* ((st3 (xrt-emit-line st2 "FAILED steps:"))
+              (st4 (xrt-emit-fails st3 fails)))
+         (cons 1 st4)))
+      ((fx> nsteps 0)
+       (let ((st3 (xrt-emit-line st2
+                    (cat "PASSED-WITH-SKIPS: all executed steps passed, but " (str nskips)
+                         " check(s) were skipped (see SKIPPED list above); this is NOT a full pass"))))
+         (cons 0 st3)))
+      (t
+       (let ((st3 (xrt-emit-line st2 "all steps passed (0 checks skipped)")))
+         (cons 0 st3))))))
+
+;;; ============================================================================
+;;; Section 5: Pure Alien Helper Checks (dup_defs, stage0_map, stage0_vm, atomicity)
+;;; ============================================================================
+
+;; Whitelist of intentionally allowed duplicate top-level definitions (currently empty).
+(def xrt-dup-defs-allow () nil)
+
+;; Test whether byte c is ASCII horizontal/vertical whitespace (space, tab, VT, FF, CR).
+(def xrt-hws-byte-p (c)
+  (or (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+;; Test whether byte c belongs to [a-z0-9-] for matching def-* definition form keywords.
+(def xrt-def-dash-byte-p (c)
+  (or (and (fx>= c 97) (fx<= c 122))
+      (and (fx>= c 48) (fx<= c 57))
+      (fx= c 45)))
+
+;; Verify every byte in kw[i..n) is in [a-z0-9-].
+(def xrt-all-def-dash-p (kw i n)
+  (cond
+    ((fx>= i n) t)
+    ((xrt-def-dash-byte-p (at kw i)) (xrt-all-def-dash-p kw (fx+ i 1) n))
+    (t nil)))
+
+;; Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
+(def xrt-def-keyword-p (kw)
+  (or (equal kw "def")
+      (equal kw "defun")
+      (equal kw "defmacro")
+      (equal kw "defvar")
+      (equal kw "defconst")
+      (equal kw "defstruct")
+      (equal kw "defn")
+      (and (fx>= (len kw) 4)
+           (s/starts-with kw "def-")
+           (xrt-all-def-dash-p kw 4 (len kw)))))
+
+;; Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
+(def xrt-name-delim-p (c)
+  (or (xrt-hws-byte-p c)
+      (fx= c 10) (fx= c 40) (fx= c 41) (fx= c 91) (fx= c 93)))
+
+;; Scan forward over non-whitespace bytes to find the end of a column-0 form keyword.
+(def xrt-scan-kw-end (ln i n)
+  (if (and (fx< i n) (not (xrt-hws-byte-p (at ln i)))
+           (not (fx= (at ln i) 40)) (not (fx= (at ln i) 41))
+           (not (fx= (at ln i) 91)) (not (fx= (at ln i) 93)))
+    (xrt-scan-kw-end ln (fx+ i 1) n)
+    i))
+
+;; Scan forward past horizontal whitespace bytes.
+(def xrt-skip-hws (ln i n)
+  (if (and (fx< i n) (xrt-hws-byte-p (at ln i)))
+    (xrt-skip-hws ln (fx+ i 1) n)
+    i))
+
+;; Scan forward over name token bytes (anything except whitespace, '[', ']', '(', ')').
+(def xrt-scan-name-end (ln i n)
+  (if (and (fx< i n) (not (xrt-name-delim-p (at ln i))))
+    (xrt-scan-name-end ln (fx+ i 1) n)
+    i))
+
+;; Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition.
+(def xrt-extract-def-name (ln)
+  (let ((n (len ln)))
+    (if (or (fx< n 5) (not (fx= (at ln 0) 40)))
+      nil
+      (let* ((kw-end (xrt-scan-kw-end ln 1 n))
+             (kw (sub ln 1 kw-end)))
+        (if (or (not (xrt-def-keyword-p kw))
+                (fx>= kw-end n)
+                (not (xrt-hws-byte-p (at ln kw-end))))
+          nil
+          (let* ((nm-start (xrt-skip-hws ln kw-end n))
+                 (nm-end (xrt-scan-name-end ln nm-start n)))
+            (if (fx> nm-end nm-start)
+              (sub ln nm-start nm-end)
+              nil)))))))
+
+;; Collect all column-0 top-level definition names from a list of source lines into acc.
+(def xrt-collect-def-names-lines (lines acc)
+  (if (null lines)
+    acc
+    (let ((nm (xrt-extract-def-name (car lines))))
+      (xrt-collect-def-names-lines (cdr lines) (if (null nm) acc (cons nm acc))))))
+
+;; Collect all column-0 top-level definition names across a list of repo-relative files via pure read-file.
+(def xrt-collect-def-names-files (root-dir rel-files acc) !fs-ro
+  (if (null rel-files)
+    acc
+    (let* ((full (sh/path-join root-dir (car rel-files)))
+           (src (if (sh/file-p full) (read-file full) ""))
+           (acc2 (xrt-collect-def-names-lines (s/split-lines src) acc)))
+      (xrt-collect-def-names-files root-dir (cdr rel-files) acc2))))
+
+;; Scan a sorted list of strings and return sorted unique names that appear at least twice (excluding whitelist).
+(def xrt-find-sorted-dups (xs prev prev-dup allow acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((cur (car xs)))
+      (cond
+        ((and (stringp prev) (equal cur prev))
+         (if (or prev-dup (not (null (member cur allow))))
+           (xrt-find-sorted-dups (cdr xs) cur t allow acc)
+           (xrt-find-sorted-dups (cdr xs) cur t allow (cons cur acc))))
+        (t
+         (xrt-find-sorted-dups (cdr xs) cur nil allow acc))))))
+
+;; Compute sorted unique duplicate definition names from an unsorted list of extracted names.
+(def xrt-dup-names-only (names)
+  (xrt-find-sorted-dups (s/sort-strings names) nil nil (xrt-dup-defs-allow) nil))
+
+;; Check each tools/*.aln file individually for duplicate top-level definitions.
+(def xrt-dup-defs-tools-loop (root-dir files out-rev fail-p) !fs-ro
+  (if (null files)
+    (cons fail-p out-rev)
+    (let* ((rel (car files))
+           (names (xrt-collect-def-names-files root-dir (list rel) nil))
+           (dups (xrt-dup-names-only names)))
+      (if (null dups)
+        (xrt-dup-defs-tools-loop root-dir (cdr files) out-rev fail-p)
+        (let ((msg (cat "duplicate top-level definition in " rel ":\n" (string-join dups "\n") "\n")))
+          (xrt-dup-defs-tools-loop root-dir (cdr files) (cons msg out-rev) t))))))
+
+;; Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs.
+(def xrt-dup-defs-check (root-dir) !fs-ro
+  (let* ((tool-files (xrt-list-matching-files root-dir "tools" "" ".aln" nil))
+         (src-files (xrt-list-matching-files root-dir "src" "xa_" ".aln" "xa_compiler_all.aln"))
+         (t-res (xrt-dup-defs-tools-loop root-dir tool-files nil nil))
+         (fail1 (car t-res))
+         (out1 (cdr t-res))
+         (src-names (xrt-collect-def-names-files root-dir src-files nil))
+         (src-dups (xrt-dup-names-only src-names))
+         (fail2 (or fail1 (not (null src-dups))))
+         (out2 (if (null src-dups)
+                 out1
+                 (cons (cat "duplicate top-level definition across src/xa_*.aln:\n"
+                            (string-join src-dups "\n") "\n")
+                       out1))))
+    (vec (if fail2 1 0) (bytes-concat (reverse out2)) "")))
+
+;; Scan one line of bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
+(def xrt-scan-vm-builtins-line (ln pos n have)
+  (let ((hit (string-find ln "reg_builtin(vm," pos)))
+    (if (fx< hit 0)
+      have
+      (let ((p1 (xrt-skip-hws ln (fx+ hit 15) n)))
+        (if (and (fx< p1 n) (fx= (at ln p1) 34))
+          (let ((q2 (bytes-find-byte ln (fx+ p1 1) 34)))
+            (cond
+              ((fx< q2 0) have)
+              ((fx> q2 (fx+ p1 1))
+               (let ((nm (sub ln (fx+ p1 1) q2)))
+                 (xrt-scan-vm-builtins-line ln (fx+ q2 1) n (put have nm t))))
+              (t (xrt-scan-vm-builtins-line ln (fx+ q2 1) n have))))
+          (xrt-scan-vm-builtins-line ln (fx+ hit 15) n have))))))
+
+;; Scan bootstrap/stage0_vm.c line-by-line for every `reg_builtin(vm, "<name>"` registration and return a HAMT set.
+(def xrt-scan-vm-builtins-lines (lines have)
+  (if (null lines)
+    have
+    (let ((ln (car lines)))
+      (xrt-scan-vm-builtins-lines (cdr lines) (xrt-scan-vm-builtins-line ln 0 (len ln) have)))))
+
+;; Find the byte offset of the first unquoted ';' comment character on a Lisp line, or n if absent.
+(def xrt-lisp-comment-cut (ln i n in-str esc)
+  (if (fx>= i n)
+    n
+    (let ((c (at ln i)))
+      (cond
+        (in-str
+         (cond
+           (esc (xrt-lisp-comment-cut ln (fx+ i 1) n t nil))
+           ((fx= c 92) (xrt-lisp-comment-cut ln (fx+ i 1) n t t))
+           ((fx= c 34) (xrt-lisp-comment-cut ln (fx+ i 1) n nil nil))
+           (t (xrt-lisp-comment-cut ln (fx+ i 1) n t nil))))
+        ((fx= c 34) (xrt-lisp-comment-cut ln (fx+ i 1) n t nil))
+        ((fx= c 59) i)
+        (t (xrt-lisp-comment-cut ln (fx+ i 1) n nil nil))))))
+
+;; Extract every double-quoted string literal on a comment-stripped line, deduplicating via seen map.
+(def xrt-extract-quoted-loop (ln pos n seen acc-rev)
+  (let ((q1 (bytes-find-byte ln pos 34)))
+    (if (or (fx< q1 0) (fx>= (fx+ q1 1) n))
+      (cons seen acc-rev)
+      (let ((q2 (bytes-find-byte ln (fx+ q1 1) 34)))
+        (if (fx< q2 0)
+          (cons seen acc-rev)
+          (let ((nm (sub ln (fx+ q1 1) q2)))
+            (if (and (fx> (len nm) 0) (not (has seen nm)))
+              (xrt-extract-quoted-loop ln (fx+ q2 1) n (put seen nm t) (cons nm acc-rev))
+              (xrt-extract-quoted-loop ln (fx+ q2 1) n seen acc-rev))))))))
+
+;; Parse xat-stage0-vm-names and xat-stage0-native-only-names from tools/xa_self_test.aln lines.
+(def xrt-parse-stage0-lists (lines sec seen-v vmn-rev seen-n nat-rev)
+  (if (null lines)
+    (cons (reverse vmn-rev) (reverse nat-rev))
+    (let* ((ln (car lines))
+           (sec2 (cond
+                   ((s/contains ln "(def xat-stage0-vm-names") 1)
+                   ((s/contains ln "(def xat-stage0-native-only-names") 2)
+                   ((s/contains ln "(def xat-stage0-builtins-map") 0)
+                   (t sec))))
+      (if (or (fx= sec2 1) (fx= sec2 2))
+        (let* ((n (len ln))
+               (cut (xrt-lisp-comment-cut ln 0 n nil nil))
+               (clean (if (fx< cut n) (sub ln 0 cut) ln)))
+          (if (fx= sec2 1)
+            (let ((r (xrt-extract-quoted-loop clean 0 (len clean) seen-v vmn-rev)))
+              (xrt-parse-stage0-lists (cdr lines) sec2 (car r) (cdr r) seen-n nat-rev))
+            (let ((r (xrt-extract-quoted-loop clean 0 (len clean) seen-n nat-rev)))
+              (xrt-parse-stage0-lists (cdr lines) sec2 seen-v vmn-rev (car r) (cdr r)))))
+        (xrt-parse-stage0-lists (cdr lines) sec2 seen-v vmn-rev seen-n nat-rev)))))
+
+;; Partition names into those missing from have (want-present = nil) or unexpectedly present (want-present = t).
+(def xrt-filter-have (names have want-present acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names))
+           (in-h (has have nm)))
+      (if (if want-present in-h (not in-h))
+        (xrt-filter-have (cdr names) have want-present (cons nm acc))
+        (xrt-filter-have (cdr names) have want-present acc)))))
+
+;; Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs bootstrap/stage0_vm.c builtins.
+(def xrt-stage0-map-check (repo-root) !fs-ro
+  (let ((vm-path (sh/path-join repo-root "bootstrap/stage0_vm.c"))
+        (st-path (sh/path-join repo-root "tools/xa_self_test.aln")))
+    (cond
+      ((not (sh/file-p vm-path)) (vec 1 "" (cat "missing " vm-path "\n")))
+      ((not (sh/file-p st-path)) (vec 1 "" (cat "missing " st-path "\n")))
+      (t
+       (let* ((vm-src (read-file vm-path))
+              (have (xrt-scan-vm-builtins-lines (s/split-lines vm-src) (map)))
+              (st-src (read-file st-path))
+              (parsed (xrt-parse-stage0-lists (s/split-lines st-src) 0 (map) nil (map) nil))
+              (vmn (car parsed))
+              (nat (cdr parsed))
+              (miss (xrt-filter-have vmn have nil nil))
+              (both (xrt-filter-have nat have t nil))
+              (m1 (if (null miss) nil
+                    (list (cat "names in xat-stage0-vm-names missing from stage0_vm.c: "
+                               (string-join miss " ")))))
+              (m2 (if (null both) m1
+                    (append m1 (list (cat "names in xat-stage0-native-only-names that stage0_vm.c provides (move them): "
+                                          (string-join both " "))))))
+              (m3 (if (or (null vmn) (null nat))
+                    (append m2 (list "could not parse the stage0 name lists"))
+                    m2)))
+         (if (null m3)
+           (vec 0 "" "")
+           (vec 1 (cat (string-join m3 "\n") "\n") "")))))))
+
+;; Resolve an executable command token (slash path or strict PATH-order lookup along search-path).
+(def xrt-resolve-bin-in-path (bin search-path) !fs-ro
+  (cond
+    ((or (not (stringp bin)) (fx= (len bin) 0)) nil)
+    ((s/contains bin "/") (if (and (sh/file-p bin) (sh/exec-p bin)) bin nil))
+    (t (xrt-which-in-path bin search-path))))
+
+;; Compile bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
+(def xrt-stage0-vm-selftest (repo-root cc-cmd aug-path) (!fs !exec)
+  (let* ((parts0 (s/split-ws (if (stringp cc-cmd) cc-cmd "")))
+         (parts (if (null parts0) (list "cc") parts0))
+         (cc-bin (car parts))
+         (resolved (xrt-resolve-bin-in-path cc-bin aug-path)))
+    (if (null resolved)
+      (vec 0 (cat "[SKIP] stage0_vm --self-test: " cc-bin " not found\n") "")
+      (let ((s0d (sh/mktemp-dir "alien-s0vm")))
+        (if (null s0d)
+          (vec 1 "" "stage0_vm_selftest: failed to create temp dir\n")
+          (let* ((out-bin (sh/path-join s0d "stage0_vm"))
+                 (src-c (sh/path-join repo-root "bootstrap/stage0_vm.c"))
+                 (envp (list (cons "PATH" aug-path)))
+                 (compile-argv (append (cons resolved (cdr parts))
+                                       (list "-O2" "-std=c11" "-Wall" "-Wextra"
+                                             "-o" out-bin src-c "-lm")))
+                 (cr (sh/exec-env envp compile-argv "")))
+            (if (not (fx= (at cr 0) 0))
+              (progn
+                (sh/rm-rf s0d)
+                cr)
+              (let ((rr (sh/exec-env envp (list out-bin "--self-test") "")))
+                (progn
+                  (sh/rm-rf s0d)
+                  (vec (at rr 0)
+                       (xrt-combine-output (xrt-combine-output (at cr 1) (at cr 2)) (at rr 1))
+                       (at rr 2)))))))))))
+
+;; Canonical ordered list of the 22 compiler modules matching Makefile COMPILER_MODULES.
+(def xrt-compiler-modules ()
+  (list "src/xa_ir_asm.aln" "src/xa_rt_gc_io.aln" "src/xa_rt_num.aln" "src/xa_rt_prims.aln"
+        "src/xa_rt_actors.aln" "src/xa_stdlib.aln" "src/xa_stdlib_embed.aln" "src/xa_air.aln"
+        "src/xa_air_lower.aln" "src/xa_air_rt.aln" "src/xa_air_rt_w1_num.aln" "src/xa_air_rt_w1_data.aln"
+        "src/xa_air_rt_w1_sys.aln" "src/xa_air_rt_w2_sb.aln" "src/xa_air_rt_w2_par.aln" "src/xa_air_opt.aln"
+        "src/xa_air_ra.aln" "src/xa_be_x64.aln" "src/xa_be_a64.aln" "src/xa_comp_analysis.aln"
+        "src/xa_comp_expr.aln" "src/xa_comp_mod.aln"))
+
+;; Populate stub compiler module files under temp-dir/src for assemble atomicity verification.
+(def xrt-write-stub-modules (dir mods) !fs
+  (if (null mods)
+    nil
+    (let ((m (car mods)))
+      (progn
+        (write-file (sh/path-join dir m) (cat ";; " m "\n"))
+        (xrt-write-stub-modules dir (cdr mods))))))
+
+;; Compare two regular files byte-for-byte without nesting xa-try (caller provides error boundary).
+(def xrt-files-eq-raw (p1 p2) !fs-ro
+  (and (sh/file-p p1)
+       (sh/file-p p2)
+       (equal (read-file p1) (read-file p2))))
+
+;; Run optional Makefile assemble stale-rebuild, failure-preservation, and SIGTERM interruption checks.
+(def xrt-assemble-make-checks (repo-root d out expected last make-parts make-resolved to-resolved aug-path) (!fs !exec)
+  (let* ((envp (list (cons "PATH" aug-path)
+                     (cons "MAKEFLAGS" nil)
+                     (cons "MFLAGS" nil)
+                     (cons "MAKELEVEL" nil)))
+         (mk-argv (append (cons make-resolved (cdr make-parts))
+                          (list "--no-print-directory" "-s" "-C" d "assemble")))
+         (cp-ok (sh/cp-file (sh/path-join repo-root "Makefile") (sh/path-join d "Makefile"))))
+    (if (not cp-ok)
+      (vec 1 "" "assemble-atomicity: failed to copy Makefile\n")
+      (let ((r1 (sh/exec-env envp mk-argv "")))
+        (cond
+          ((not (fx= (at r1 0) 0)) r1)
+          ((not (xrt-files-eq-raw out expected))
+           (vec 1 "" "assemble-atomicity: make assemble output mismatch\n"))
+          (t
+           (progn
+             (write-file out "stale\n")
+             (let ((r2 (sh/exec-env envp mk-argv "")))
+               (cond
+                 ((not (fx= (at r2 0) 0)) r2)
+                 ((not (xrt-files-eq-raw out expected))
+                  (vec 1 "" "assemble-atomicity: make assemble failed to rebuild stale output\n"))
+                 (t
+                  (let ((last-bak (sh/path-join d "last-module")))
+                    (if (not (and (sys-rename last last-bak) (sys-mkdir last)))
+                      (vec 1 "" "assemble-atomicity: failed to replace last module with directory\n")
+                      (let ((r3 (sh/exec-env envp mk-argv "")))
+                        (cond
+                          ((fx= (at r3 0) 0)
+                           (vec 1 "" "make assemble unexpectedly succeeded on directory module\n"))
+                          ((not (xrt-files-eq-raw out expected))
+                           (vec 1 "" "assemble-atomicity: make assemble clobbered output on error\n"))
+                          (t
+                           (progn
+                             (sh/rm-rf last)
+                             (let* ((sig-sh (cat "set -eu; d=\"$1\"; last=\"$2\"; out=\"$3\"; exp=\"$4\"; to_bin=\"$5\"; shift 5; "
+                                                 "writer=\"\"; cleanup_sig() { [ -z \"$writer\" ] || { kill -TERM \"$writer\" 2>/dev/null || true; wait \"$writer\" 2>/dev/null || true; }; rm -f -- \"$last\"; }; "
+                                                 "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; "
+                                                 "mkfifo \"$last\"; "
+                                                 "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; "
+                                                 "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; "
+                                                 "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; "
+                                                 "sleep 0.05 2>/dev/null || sleep 1; done; "
+                                                 "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; "
+                                                 "rm -f -- \"$last\"; cmp \"$out\" \"$exp\""))
+                                    (sig-argv (append (list "/bin/sh" "-c" sig-sh "_" d last out expected to-resolved) mk-argv))
+                                    (r4 (sh/exec-env envp sig-argv "")))
+                               (progn
+                                 (sys-rename last-bak last)
+                                 r4))))))))))))))))))
+
+;; Port of assemble_atomicity_check: test build/alien --assemble atomicity + optional make assemble checks.
+(def xrt-assemble-atomicity-check (repo-root make-cmd aug-path) (!fs !exec)
+  (let ((d (sh/mktemp-dir "alien-asm")))
+    (if (null d)
+      (vec 1 "" "assemble-atomicity: failed to create temp dir\n")
+      (let* ((src-dir (sh/path-join d "src"))
+             (alien-bin (sh/path-join repo-root "build/alien"))
+             (out (sh/path-join d "src/xa_compiler_all.aln"))
+             (expected (sh/path-join d "expected"))
+             (last (sh/path-join d "src/xa_comp_mod.aln"))
+             (last-bak (sh/path-join d "last-module"))
+             (old-link (sh/path-join d "old")))
+        (if (not (sys-mkdir src-dir))
+          (progn
+            (sh/rm-rf d)
+            (vec 1 "" "assemble-atomicity: failed to create src dir\n"))
+          (progn
+            (xrt-write-stub-modules d (xrt-compiler-modules))
+            (let ((r0 (sh/exec-cmd (list alien-bin "--assemble" src-dir) "")))
+              (cond
+                ((not (fx= (at r0 0) 0))
+                 (progn
+                   (sh/rm-rf d)
+                   r0))
+                ((not (sh/file-p out))
+                 (progn
+                   (sh/rm-rf d)
+                   (vec 1 "" "assemble-atomicity: build/alien --assemble produced no output\n")))
+                (t
+                 (progn
+                   (write-file expected (read-file out))
+                   (if (not (and (sys-rename last last-bak) (sys-mkdir last)))
+                     (progn
+                       (sh/rm-rf d)
+                       (vec 1 "" "assemble-atomicity: failed to stage directory module\n"))
+                     (let ((r1 (sh/exec-cmd (list alien-bin "--assemble" src-dir) "")))
+                       (cond
+                         ((fx= (at r1 0) 0)
+                          (progn
+                            (sh/rm-rf d)
+                            (vec 1 "" "build/alien --assemble unexpectedly succeeded on directory module\n")))
+                         ((not (xrt-files-eq-raw out expected))
+                          (progn
+                            (sh/rm-rf d)
+                            (vec 1 "" "assemble-atomicity: build/alien --assemble clobbered output on error\n")))
+                         (t
+                          (progn
+                            (sh/rm-rf last)
+                            (if (not (sys-rename last-bak last))
+                              (progn
+                                (sh/rm-rf d)
+                                (vec 1 "" "assemble-atomicity: failed to restore last module\n"))
+                              (progn
+                                (write-file out "previous\n")
+                                (let* ((hl-ok (sh/hardlink out old-link))
+                                       (r2 (if hl-ok (sh/exec-cmd (list alien-bin "--assemble" src-dir) "")
+                                             (vec 1 "" "assemble-atomicity: hardlink failed\n"))))
+                                  (cond
+                                    ((not (fx= (at r2 0) 0))
+                                     (progn
+                                       (sh/rm-rf d)
+                                       r2))
+                                    ((or (not (sh/file-p old-link)) (not (equal (read-file old-link) "previous\n")))
+                                     (progn
+                                       (sh/rm-rf d)
+                                       (vec 1 "" "assemble-atomicity: build/alien --assemble overwrote hardlink in place\n")))
+                                    ((not (xrt-files-eq-raw out expected))
+                                     (progn
+                                       (sh/rm-rf d)
+                                       (vec 1 "" "assemble-atomicity: hardlink replacement output mismatch\n")))
+                                    (t
+                                     (let* ((mp0 (s/split-ws (if (stringp make-cmd) make-cmd "")))
+                                            (mp (if (null mp0) (list "make") mp0))
+                                            (mbin (car mp))
+                                            (mres (xrt-resolve-bin-in-path mbin aug-path))
+                                            (tres (xrt-which-in-path "timeout" aug-path)))
+                                       (if (and (stringp mres) (stringp tres))
+                                         (let ((rm (xrt-assemble-make-checks repo-root d out expected last mp mres tres aug-path)))
+                                           (progn
+                                             (sh/rm-rf d)
+                                             rm))
+                                         (let ((sk (cat (if (null mres)
+                                                          (cat "[SKIP] assemble-atomicity (make assemble checks): " mbin " not found\n")
+                                                          "")
+                                                        (if (null tres)
+                                                          "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n"
+                                                          ""))))
+                                           (progn
+                                             (sh/rm-rf d)
+                                             (vec 0 sk "")))))))))))))))))))))))))
+
+;;; ============================================================================
+;;; Section 6: Dual-Path Script Resolution & Example / Verification Helpers
+;;; ============================================================================
+
+;; Build argv invoking a ported executable Alien script through build/alien-run.
+(def xrt-aln-script (repo-root aln-rel extra-args)
+  (cons (sh/path-join repo-root "build/alien-run")
+        (cons aln-rel extra-args)))
+
+;; Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
+(def xrt-sh-script (sh-rel extra-args)
+  (cons "/bin/sh" (cons sh-rel extra-args)))
+
+;; Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
+(def xrt-exec-in-repo (repo-root need-cd env-pairs argv) !exec
+  (if need-cd
+    (sh/exec-in-dir repo-root env-pairs argv "")
+    (sh/exec-env env-pairs argv "")))
+
+;; Run bench/verify/run_verify.aln --summary-selftest directly via build/alien-run (zero bash dependency).
+(def xrt-verify-summary-selftest (repo-root need-cd script-path) (!fs-ro !exec)
+  (let ((aln-abs (sh/path-join repo-root "bench/verify/run_verify.aln"))
+        (envp (list (cons "PATH" script-path))))
+    (if (not (sh/file-p aln-abs))
+      (vec 1 "" "[FAIL] bench/verify/run_verify.aln: file not found\n")
+      (xrt-exec-in-repo repo-root need-cd envp
+        (xrt-aln-script repo-root "bench/verify/run_verify.aln" (list "--summary-selftest"))))))
+
+;; Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
+(def xrt-run-verify-cmd (repo-root need-cd script-path extra-args) (!fs-ro !exec)
+  (let ((aln-abs (sh/path-join repo-root "bench/verify/run_verify.aln"))
+        (envp (list (cons "PATH" script-path))))
+    (if (not (sh/file-p aln-abs))
+      (vec 1 "" "[FAIL] bench/verify/run_verify.aln: file not found\n")
+      (xrt-exec-in-repo repo-root need-cd envp
+        (xrt-aln-script repo-root "bench/verify/run_verify.aln" extra-args)))))
+
+;; Run a raw-socket TCP wire/auth check script for a given backend inside a private temp dir ([SKIP] if python3 missing).
+(def xrt-tcp-check (repo-root need-cd script-path kind be) (!fs-ro !exec)
+  (let* ((is-wire (equal kind "wire"))
+         (label-base (if is-wire "tcp-wire-and-mailbox-cap" "tcp-handshake-negative-auth"))
+         (sh-rel (if is-wire "tests/act_tcp_check.sh" "tests/act_auth_check.sh"))
+         (pfx (if is-wire "acttcp" "actauth")))
+    (if (and (not (equal be "aarch64")) (null (xrt-which-in-path "python3" script-path)))
+      (vec 0 (cat "[SKIP] " label-base " (" be "): python3 not found\n") "")
+      (let ((td (sh/mktemp-dir pfx)))
+        (if (null td)
+          (vec 1 "" (cat label-base ": failed to create temp dir\n"))
+          (let ((res (xrt-exec-in-repo repo-root need-cd
+                       (list (cons "PATH" script-path) (cons "BACKEND" be))
+                       (xrt-sh-script sh-rel (list td)))))
+            (progn
+              (sh/rm-rf td)
+              res)))))))
+
+;; Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
+(def xrt-temp-cmd (repo-root need-cd pfx argv-prefix env-pairs) (!fs-ro !exec)
+  (let ((td (sh/mktemp-dir pfx)))
+    (if (null td)
+      (vec 1 "" (cat pfx ": failed to create temp dir\n"))
+      (let ((res (xrt-exec-in-repo repo-root need-cd env-pairs (append argv-prefix (list td)))))
+        (progn
+          (sh/rm-rf td)
+          res)))))
+
+;; Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
+(def xrt-ex-remote-jit (repo-root need-cd script-path) (!fs-ro !exec)
+  (let* ((env0 (list (cons "PATH" script-path)))
+         (r1 (xrt-exec-in-repo repo-root need-cd env0
+               (list "build/alien" "--file" "examples/remote_jit_tcp.aln" "--out-elf" "build/ex_remote_jit"))))
+    (if (not (fx= (at r1 0) 0))
+      r1
+      (let* ((ck (sh/rand-hex 24))
+             (r2 (xrt-exec-in-repo repo-root need-cd
+                   (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" ck))
+                   (list "build/ex_remote_jit" "--call" "demo" "--args" "(\"build/alien-compiler\")"))))
+        (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
+
+;; Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
+(def xrt-ex-remote-jit-m4b (repo-root need-cd script-path) (!fs-ro !exec)
+  (let* ((want "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))")
+         (env0 (list (cons "PATH" script-path)))
+         (r1 (xrt-exec-in-repo repo-root need-cd env0
+               (list "build/alien" "--backend" "air-m4b" "--file" "examples/remote_jit_tcp.aln"
+                     "--out-elf" "build/ex_remote_jit_m4b"))))
+    (if (not (fx= (at r1 0) 0))
+      r1
+      (let* ((r2 (xrt-exec-in-repo repo-root need-cd
+                   (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
+                   (list "build/ex_remote_jit_m4b" "--call" "demo" "--args" "(\"build/alien-compiler\")")))
+             (out2 (s/rstrip-nl (at r2 1)))
+             (base-out (xrt-combine-output (at r1 1) (cat out2 "\n")))
+             (base-err (xrt-combine-output (at r1 2) (at r2 2))))
+        (cond
+          ((not (fx= (at r2 0) 0))
+           (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) base-err))
+          ((not (equal out2 want))
+           (vec 1 (cat base-out "FAIL: remote_jit_tcp air-m4b unexpected output: " out2 "\n") base-err))
+          (t
+           (let* ((cm-path (sh/path-join repo-root "src/xa_comp_mod.aln"))
+                  (has-jit (and (sh/file-p cm-path)
+                                (s/contains (read-file cm-path) "(def xa-compile-air-x64-to-jit "))))
+             (if (not has-jit)
+               (vec 0 (cat base-out "[SKIP] example: remote_jit_tcp.aln (air-m4b server JIT): xa-compile-air-x64-to-jit not found\n") base-err)
+               (let ((rjd (sh/mktemp-dir "rjitm4b")))
+                 (if (null rjd)
+                   (vec 1 base-out (xrt-combine-output base-err "remote_jit_tcp air-m4b: failed to create temp dir\n"))
+                   (let* ((m4b-comp (sh/path-join rjd "air_comp_m4b"))
+                          (r3 (xrt-exec-in-repo repo-root need-cd env0
+                                (list "build/alien" "--backend" "air-m4b" "--file" "src/xa_compiler_all.aln"
+                                      "--out-elf" m4b-comp))))
+                     (if (not (fx= (at r3 0) 0))
+                       (progn
+                         (sh/rm-rf rjd)
+                         (vec (at r3 0) (xrt-combine-output base-out (at r3 1)) (xrt-combine-output base-err (at r3 2))))
+                       (let* ((r4 (xrt-exec-in-repo repo-root need-cd
+                                    (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
+                                    (list "build/ex_remote_jit_m4b" "--call" "demo"
+                                          "--args" (cat "(\"" m4b-comp "\")"))))
+                              (out4 (s/rstrip-nl (at r4 1)))
+                              (err4 (xrt-combine-output (xrt-combine-output base-err (at r3 2)) (at r4 2))))
+                         (progn
+                           (sh/rm-rf rjd)
+                           (cond
+                             ((not (fx= (at r4 0) 0))
+                              (vec (at r4 0) (xrt-combine-output base-out (at r4 1)) err4))
+                             ((not (equal out4 want))
+                              (vec 1 (cat base-out "FAIL: remote_jit_tcp air-m4b server JIT unexpected output: " out4 "\n") err4))
+                             (t (vec 0 base-out err4)))))))))))))))))
+
+;; Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
+(def xrt-ex-tcp-actors (repo-root need-cd script-path) (!fs-ro !exec)
+  (let* ((env0 (list (cons "PATH" script-path)))
+         (r1 (xrt-exec-in-repo repo-root need-cd env0
+               (list "build/alien" "--file" "examples/tcp_actors.aln" "--out-elf" "build/ex_tcp_actors"))))
+    (if (not (fx= (at r1 0) 0))
+      r1
+      (let ((r2 (xrt-exec-in-repo repo-root need-cd
+                  (list (cons "PATH" script-path) (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))
+                  (list "build/ex_tcp_actors" "--call" "demo"))))
+        (vec (at r2 0) (xrt-combine-output (at r1 1) (at r2 1)) (xrt-combine-output (at r1 2) (at r2 2)))))))
+
+;;; ============================================================================
+;;; Section 7: Unified Job Dispatch & Native OS-Thread Parallel Wave Runner
+;;; ============================================================================
+
+;; Construct a tagged job spec vector #(kind label log-save payload).
+(def xrt-mk-job (kind label log-save payload)
+  (vec kind label log-save payload))
+
+;; Construct a plain external command job spec #(cmd label log-save #(argv env-pairs cwd timeout-secs)).
+(def xrt-cmd-job (label log-save argv env-pairs cwd timeout-secs)
+  (xrt-mk-job 'cmd label log-save (vec argv env-pairs cwd timeout-secs)))
+
+;; Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
+(def xrt-exec-job (job) (!io !fs !exec)
+  (let* ((kind (at job 0))
+         (pay (at job 3))
+         (t0 (sys-time-ns))
+         (res (cond
+                ((eq kind 'cmd)
+                 (let ((argv (at pay 0))
+                       (envp (at pay 1))
+                       (dir (at pay 2))
+                       (tsecs (at pay 3)))
+                   (cond
+                     ((and (null dir) (null tsecs)) (sh/exec-env envp argv ""))
+                     ((null dir) (sh/exec-timeout tsecs envp argv ""))
+                     ((null tsecs) (sh/exec-in-dir dir envp argv ""))
+                     (t
+                      (let ((sh-argv (cons "/bin/sh"
+                                           (cons "-c"
+                                                 (cons "CDPATH=; d=\"$1\"; case \"$d\" in -) d=\"./-\";; esac; cd -- \"$d\" && shift && exec -- \"$@\""
+                                                       (cons "_" (cons dir argv)))))))
+                        (sh/exec-timeout tsecs envp sh-argv ""))))))
+                ((eq kind 'temp-cmd)
+                 (xrt-temp-cmd (at pay 0) (at pay 1) (at pay 2) (at pay 3) (at pay 4)))
+                ((eq kind 'dup-defs)
+                 (xrt-dup-defs-check pay))
+                ((eq kind 'stage0-map)
+                 (xrt-stage0-map-check pay))
+                ((eq kind 'stage0-vm)
+                 (xrt-stage0-vm-selftest (at pay 0) (at pay 1) (at pay 2)))
+                ((eq kind 'assemble-atomicity)
+                 (xrt-assemble-atomicity-check (at pay 0) (at pay 1) (at pay 2)))
+                ((eq kind 'verify-selftest)
+                 (xrt-verify-summary-selftest (at pay 0) (at pay 1) (at pay 2)))
+                ((eq kind 'verify-cmd)
+                 (xrt-run-verify-cmd (at pay 0) (at pay 1) (at pay 2) (at pay 3)))
+                ((eq kind 'tcp-check)
+                 (xrt-tcp-check (at pay 0) (at pay 1) (at pay 2) (at pay 3) (at pay 4)))
+                ((eq kind 'ex-remote-jit)
+                 (xrt-ex-remote-jit (at pay 0) (at pay 1) (at pay 2)))
+                ((eq kind 'ex-remote-jit-m4b)
+                 (xrt-ex-remote-jit-m4b (at pay 0) (at pay 1) (at pay 2)))
+                ((eq kind 'ex-tcp-actors)
+                 (xrt-ex-tcp-actors (at pay 0) (at pay 1) (at pay 2)))
+                (t (vec 1 "" (cat "alien-runner: unknown job kind: " (str kind))))))
+         (t1 (sys-time-ns))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (vec (at res 0) (at res 1) (at res 2) ms)))
+
+;; Execute one job spec guarded by a single-depth xa-try boundary, returning #(rc out err elapsed-ms).
+(def xrt-exec-job-safe (job) (!io !fs !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (tr (xa-try (lambda () (xrt-exec-job job)))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (let* ((t1 (sys-time-ns))
+             (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+        (vec 1 "" (cat "alien-runner: unhandled step error: " (str (at tr 1)) "\n") ms)))))
+
+;; Run one job serially and record its output and verdict in runner state (no duration suffix on serial runs).
+(def xrt-run-serial-step (st job) (!io !fs !exec !try)
+  (let* ((res (xrt-exec-job-safe job))
+         (comb (xrt-combine-output (at res 1) (at res 2))))
+    (xrt-record-step st (at job 1) comb (at res 0) "" (at job 2))))
+
+;; Run a list of jobs serially in order, threading runner state.
+(def xrt-run-serial-list (st jobs) (!io !fs !exec !try)
+  (if (null jobs)
+    st
+    (xrt-run-serial-list (xrt-run-serial-step st (car jobs)) (cdr jobs))))
+
+;; Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+(def xrt-all-cmd-jobs-p (jobs)
+  (cond
+    ((null jobs) t)
+    ((eq (at (car jobs) 0) 'cmd) (xrt-all-cmd-jobs-p (cdr jobs)))
+    (t nil)))
+
+;; Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+(def xrt-jobs-to-sh-specs (jobs acc)
+  (if (null jobs)
+    (reverse acc)
+    (let* ((j (car jobs))
+           (pay (at j 3)))
+      (xrt-jobs-to-sh-specs (cdr jobs)
+        (cons (vec (at j 1) (at pay 0) (at pay 1) (at pay 2) (at pay 3)) acc)))))
+
+;; Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
+(def xrt-record-sh-results (st jobs results) (!io !fs !try)
+  (if (or (null jobs) (null results))
+    st
+    (let* ((j (car jobs))
+           (r (car results))
+           (comb (xrt-combine-output (at r 2) (at r 3)))
+           (sec-str (cat (str (/ (at r 4) 1000)) "s"))
+           (st2 (xrt-record-step st (at j 1) comb (at r 1) sec-str (at j 2))))
+      (xrt-record-sh-results st2 (cdr jobs) (cdr results)))))
+
+;; OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
+(def xrt-wave-worker-loop (parent) (!io !fs !exec !actors !try)
+  (let ((msg (recv)))
+    (if (null msg)
+      nil
+      (let* ((idx (at msg 0))
+             (job (at msg 1))
+             (res (xrt-exec-job-safe job)))
+        (progn
+          (send parent (vec 'xrt-done (self) idx res))
+          (xrt-wave-worker-loop parent))))))
+
+;; Tag each job with its 0-based submission index, returning (cons total indexed-items).
+(def xrt-index-jobs (jobs idx acc)
+  (if (null jobs)
+    (cons idx (reverse acc))
+    (xrt-index-jobs (cdr jobs) (fx+ idx 1) (cons (vec idx (car jobs)) acc))))
+
+;; Spawn and monitor nw bounded OS-thread worker actors reporting back to parent.
+(def xrt-spawn-workers (parent nw acc) (!io !fs !exec !actors !try)
+  (if (fx<= nw 0)
+    acc
+    (let ((pid (spawn xrt-wave-worker-loop (list parent))))
+      (progn
+        (monitor pid)
+        (xrt-spawn-workers parent (fx- nw 1) (cons pid acc))))))
+
+;; Build a HAMT membership set tracking monitored worker PIDs whose DOWN notices have not yet been drained.
+(def xrt-init-live (pids acc)
+  (if (null pids)
+    acc
+    (xrt-init-live (cdr pids) (put acc (car pids) t))))
+
+;; Dispatch one initial job to each worker actor and return #(rem-jobs pending active-map).
+(def xrt-dispatch-init (pids items pending active) !actors
+  (if (or (null pids) (null items))
+    (vec items pending active)
+    (let ((wpid (car pids))
+          (item (car items)))
+      (progn
+        (send wpid item)
+        (xrt-dispatch-init (cdr pids) (cdr items) (fx+ pending 1) (put active wpid item))))))
+
+;; Synthesize failure results for queued items if every monitored worker crashes unexpectedly.
+(def xrt-fail-remaining (rem-items reason results)
+  (if (null rem-items)
+    results
+    (let* ((item (car rem-items))
+           (idx (at item 0))
+           (err-res (vec 1 "" (cat "[FAIL] wave job wrapper died without reporting a result: " (str reason) "\n") 0)))
+      (xrt-fail-remaining (cdr rem-items) reason (put results idx err-res)))))
+
+;; Coordinator loop collecting OS-thread worker results and monitor DOWN notices while feeding queued jobs.
+(def xrt-wave-coord-loop (rem-items pending results active live) !actors
+  (if (fx<= pending 0)
+    (cons results live)
+    (let ((ev (recv-match
+                ((vec 'xrt-done wpid idx res) :when (has live wpid) (vec 'done wpid idx res))
+                ((list 'down wpid reason) :when (has live wpid) (vec 'down wpid reason)))))
+      (if (eq (at ev 0) 'done)
+        (let* ((wpid (at ev 1))
+               (idx (at ev 2))
+               (res (at ev 3))
+               (results1 (put results idx res))
+               (active1 (if (has active wpid) (del active wpid) active)))
+          (if (null rem-items)
+            (progn
+              (send wpid nil)
+              (xrt-wave-coord-loop nil (fx- pending 1) results1 active1 live))
+            (let ((nxt (car rem-items)))
+              (progn
+                (send wpid nxt)
+                (xrt-wave-coord-loop (cdr rem-items) pending results1 (put active1 wpid nxt) live)))))
+        (let* ((wpid (at ev 1))
+               (reason (at ev 2))
+               (live1 (del live wpid)))
+          (if (not (has active wpid))
+            (xrt-wave-coord-loop rem-items pending results active live1)
+            (let* ((item (get active wpid))
+                   (idx (at item 0))
+                   (err-res (vec 1 "" (cat "[FAIL] wave job wrapper died without reporting a result: " (str reason) "\n") 0))
+                   (results1 (put results idx err-res))
+                   (active1 (del active wpid))
+                   (pending1 (fx- pending 1)))
+              (if (and (fx<= pending1 0) (pairp rem-items))
+                (cons (xrt-fail-remaining rem-items reason results1) live1)
+                (xrt-wave-coord-loop rem-items pending1 results1 active1 live1)))))))))
+
+;; Drain remaining worker monitor DOWN notices so none leak into subsequent wave calls.
+(def xrt-drain-downs (live) !actors
+  (if (fx<= (map-len live) 0)
+    nil
+    (let ((wpid (recv-match
+                  ((list 'down p _) :when (has live p) p))))
+      (xrt-drain-downs (del live wpid)))))
+
+;; Replay indexed actor-pool results 0..total-1 in deterministic submission order into runner state.
+(def xrt-record-actor-results (st jobs idx results) (!io !fs !try)
+  (if (null jobs)
+    st
+    (let* ((j (car jobs))
+           (raw (if (has results idx) (get results idx) nil))
+           (r (if (and (vecp raw) (fx>= (vec-len raw) 4))
+                raw
+                (vec 1 "" "[FAIL] wave job produced no result\n" 0)))
+           (comb (xrt-combine-output (at r 1) (at r 2)))
+           (sec-str (cat (str (/ (at r 3) 1000)) "s"))
+           (st2 (xrt-record-step st (at j 1) comb (at r 0) sec-str (at j 2))))
+      (xrt-record-actor-results st2 (cdr jobs) (fx+ idx 1) results))))
+
+;; Clamp a wave worker count to 1..64 so high -j values are not artificially capped to 16 on Wave 1.
+(def xrt-clamp-wave-jobs (n)
+  (cond
+    ((not (numberp n)) 1)
+    ((< n 1) 1)
+    ((> n 64) 64)
+    (t n)))
+
+;; Execute a wave of jobs using the monitored OS-thread actor pool and record results in submission order.
+(def xrt-run-wave-actors (st max-jobs jobs) (!io !fs !exec !actors !try)
+  (if (null jobs)
+    st
+    (let* ((mj (xrt-clamp-wave-jobs max-jobs))
+           (indexed (xrt-index-jobs jobs 0 nil))
+           (total (car indexed))
+           (items (cdr indexed))
+           (nw (if (fx< mj total) mj total))
+           (pids (xrt-spawn-workers (self) nw nil))
+           (live0 (xrt-init-live pids (make-map)))
+           (init (xrt-dispatch-init pids items 0 (make-map)))
+           (done (xrt-wave-coord-loop (at init 0) (at init 1) (make-map) (at init 2) live0))
+           (_drain (xrt-drain-downs (cdr done))))
+      (xrt-record-actor-results st jobs 0 (car done)))))
+
+;; Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+(def xrt-run-wave (st max-jobs jobs) (!io !fs !exec !actors !try)
+  (cond
+    ((null jobs) st)
+    ((xrt-all-cmd-jobs-p jobs)
+     (let* ((mj (xrt-cap16 (if (numberp max-jobs) max-jobs 1)))
+            (specs (xrt-jobs-to-sh-specs jobs nil))
+            (results (sh/run-parallel mj specs)))
+       (xrt-record-sh-results st jobs results)))
+    (t (xrt-run-wave-actors st max-jobs jobs))))
+
+;;; ============================================================================
+;;; Section 8: Suite Construction & Command Runners (test, examples, verify, all, fuzz)
+;;; ============================================================================
+
+;; Collect all source files checked by alien-fmt --check (excluding generated src/xa_compiler_all.aln and unrelated unformatted exp modules).
+(def xrt-fmt-check-files (repo-root) !fs-ro
+  (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
+         (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
+         (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
+         (exp-fs (list "lib/exp/str.aln" "lib/exp/sjson.aln" "lib/exp/cli.aln"
+                       "lib/exp/sh.aln" "lib/exp/bench.aln" "lib/exp/testkit.aln"
+                       "lib/exp/json.aln" "lib/exp/jsonl.aln"
+                       "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"))
+         (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
+         (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
+                         "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
+                         "bench/air_perf_gate.aln" "bench/run_bench.aln"
+                         "bench/verify/verif_targets.aln"
+                         "bench/verify/opt_law_obligations.aln"
+                         "bench/verify/audit_verif.aln"
+                         "bench/verify/run_verify.aln"))
+         (script-fs (list "scripts/render-src.aln" "scripts/update-bench-docs.aln"))
+         (test-fs (list "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
+                        "tests/rt3_tls_check.aln" "tests/alien_s_gen_fresh.aln"
+                        "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
+                        "tests/run_air_selftest.aln" "tests/run_air_m1_selftest.aln"
+                        "tests/run_air_m2_selftest.aln" "tests/run_air_m3_selftest.aln"
+                        "tests/run_air_m4a_selftest.aln" "tests/run_air_m4b_selftest.aln"
+                        "tests/run_air_m5a_selftest.aln" "tests/run_air_m5b_selftest.aln"
+                        "tests/run_exp_pkg_test.aln" "tests/run_exp_fs_safe_test.aln"
+                        "tests/exp_script_pure_test.aln" "tests/exp_script_os_test.aln")))
+    (append src-fs
+      (append tool-fs
+        (append lib-fs
+          (append exp-fs
+            (append ex-fs
+              (append bench-fs
+                (append script-fs test-fs)))))))))
+
+;; Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
+(def xrt-wave1-jobs (cfg irv-log) !fs-ro
+  (let* ((repo (get cfg "repo"))
+         (need-cd (get cfg "need-cd"))
+         (wd (if need-cd repo nil))
+         (self-exe (get cfg "self-exe"))
+         (aug-path (get cfg "aug-path"))
+         (script-path (get cfg "script-path"))
+         (env-s (list (cons "PATH" script-path)))
+         (env-m5b (list (cons "PATH" script-path) (cons "FULL_A64_COMPILER" (get cfg "full-a64"))))
+         (fmt-files (xrt-fmt-check-files repo)))
+    (list
+      (xrt-cmd-job "alien-runner summary-selftest" "" (list self-exe "summary-selftest")
+        (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
+      (xrt-mk-job 'verify-selftest "run_verify --summary-selftest" "" (vec repo need-cd script-path))
+      (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
+      (xrt-cmd-job "cli-flag-handling" ""
+        (xrt-aln-script repo "tests/t2_cli_flags.aln" nil) env-s wd nil)
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "elf"))
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (air-m4b)" "" (vec repo need-cd script-path "wire" "air-m4b"))
+      (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "elf"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (air-m4b)" "" (vec repo need-cd script-path "auth" "air-m4b"))
+      (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (aarch64)" "" (vec repo need-cd script-path "auth" "aarch64"))
+      (xrt-mk-job 'temp-cmd "actor-oom-isolation" ""
+        (vec repo need-cd "actoom"
+             (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+             (list (cons "PATH" script-path) (cons "BACKEND" "elf"))))
+      (xrt-mk-job 'temp-cmd "actor-oom-isolation (air-m4b)" ""
+        (vec repo need-cd "actoom"
+             (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+             (list (cons "PATH" script-path) (cons "BACKEND" "air-m4b"))))
+      (xrt-mk-job 'temp-cmd "actor-oom-isolation (aarch64)" ""
+        (vec repo need-cd "actoom"
+             (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+             (list (cons "PATH" script-path) (cons "BACKEND" "aarch64"))))
+      (xrt-mk-job 'temp-cmd "tls-layout-sandbox" ""
+        (vec repo need-cd "tlschk"
+             (xrt-aln-script repo "tests/rt3_tls_check.aln" nil)
+             env-s))
+      (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
+        (vec repo need-cd "alien-s"
+             (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil)
+             env-s))
+      (xrt-cmd-job "alien-s-num-selftest" ""
+        (xrt-aln-script repo "tests/run_alien_s_num_selftest.aln"
+          (list "--use-compiler" "build/alien-compiler"))
+        env-s wd nil)
+      (xrt-mk-job 'temp-cmd "air-selftest" ""
+        (vec repo need-cd "air-st"
+             (xrt-aln-script repo "tests/run_air_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m1-selftest" ""
+        (vec repo need-cd "air-m1"
+             (xrt-aln-script repo "tests/run_air_m1_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m2-selftest" ""
+        (vec repo need-cd "air-m2"
+             (xrt-aln-script repo "tests/run_air_m2_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m3-selftest" ""
+        (vec repo need-cd "air-m3"
+             (xrt-aln-script repo "tests/run_air_m3_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m4a-selftest" ""
+        (vec repo need-cd "air-m4a"
+             (xrt-aln-script repo "tests/run_air_m4a_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m4b-selftest" ""
+        (vec repo need-cd "air-m4b"
+             (xrt-aln-script repo "tests/run_air_m4b_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m5a-selftest" ""
+        (vec repo need-cd "air-m5a"
+             (xrt-aln-script repo "tests/run_air_m5a_selftest.aln" nil) env-s))
+      (xrt-mk-job 'temp-cmd "air-m5b-selftest" ""
+        (vec repo need-cd "air-m5b"
+             (xrt-aln-script repo "tests/run_air_m5b_selftest.aln" nil) env-m5b))
+      (xrt-cmd-job "exp-pkg-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" nil) env-s wd nil)
+      (xrt-cmd-job "exp-fs-safe-test" ""
+        (xrt-aln-script repo "tests/run_exp_fs_safe_test.aln" nil) env-s wd nil)
+      (xrt-cmd-job "exp-script-pure-test" ""
+        (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--file" "tests/exp_script_pure_test.aln" "--run" "main")
+        env-s wd nil)
+      (xrt-cmd-job "exp-script-os-test" ""
+        (list "build/alien" "--lib-dir" "lib" "--file" "tests/exp_script_os_test.aln" "--run" "main")
+        env-s wd nil)
+      (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-s-lowered-native-vs-vm" ""
+        (xrt-sh-script "tests/alien_s_gen_lowered.sh" (list "--check"))
+        env-s wd nil)
+      (xrt-cmd-job "alien-s-gen-fresh-after-one-run" ""
+        (xrt-aln-script repo "tests/alien_s_gen_fresh.aln" nil) env-s wd nil)
+      (xrt-mk-job 'temp-cmd "node-auth-negative" ""
+        (vec repo need-cd "nodeauth"
+             (xrt-sh-script "tests/node_auth_check.sh" nil)
+             (list (cons "PATH" script-path) (cons "BACKEND" "elf"))))
+      (xrt-mk-job 'temp-cmd "node-auth-negative (air-m4b)" ""
+        (vec repo need-cd "nodeauth"
+             (xrt-sh-script "tests/node_auth_check.sh" nil)
+             (list (cons "PATH" script-path) (cons "BACKEND" "air-m4b"))))
+      (xrt-mk-job 'temp-cmd "node-auth-negative (aarch64)" ""
+        (vec repo need-cd "nodeauth"
+             (xrt-sh-script "tests/node_auth_check.sh" nil)
+             (list (cons "PATH" script-path) (cons "BACKEND" "aarch64"))))
+      (xrt-mk-job 'assemble-atomicity "assemble-atomicity" "" (vec repo (get cfg "make") aug-path))
+      (xrt-mk-job 'stage0-map "stage0-map-vs-vm" "" repo)
+      (xrt-mk-job 'stage0-vm "stage0_vm --self-test" "" (vec repo (get cfg "cc") aug-path))
+      (xrt-cmd-job "alien-opt --self-test" "" (list "build/alien-opt" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-render --self-test" "" (list "build/alien-render" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien --reader-self-test" "" (list "build/alien" "--reader-self-test") env-s wd nil)
+      (xrt-cmd-job "alien-ir-verify --self-test" irv-log (list "build/alien-ir-verify" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-verify --self-test" "" (list "build/alien-verify" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-fmt --self-test" "" (list "build/alien-fmt" "--self-test") env-s wd nil)
+      (xrt-cmd-job "alien-fmt --check" ""
+        (cons "build/alien-fmt" (cons "--check" fmt-files)) env-s wd nil))))
+
+;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with sub-job count and fresh cookie.
+(def xrt-wave2-jobs (cfg test-config sub-jobs lean-log) !fs-ro
+  (let* ((repo (get cfg "repo"))
+         (wd (if (get cfg "need-cd") repo nil))
+         (script-path (get cfg "script-path"))
+         (sj-str (str (xrt-cap16 sub-jobs)))
+         (env-s (list (cons "PATH" script-path)))
+         (env-test (list (cons "PATH" script-path)
+                         (cons "XDG_CONFIG_HOME" test-config)
+                         (cons "ALIEN_XAO_KEY_FILE" "")
+                         (cons "ALIEN_NODE_COOKIE" (sh/rand-hex 24)))))
+    (list
+      (xrt-cmd-job "alien-test" ""
+        (list "build/alien-test" "--jobs" sj-str "--dir" "src"
+              "--compiler" "build/alien-compiler" "--eval" "build/alien-eval"
+              "--linker" "build/alien-link" "--cli" "build/alien")
+        env-test wd nil)
+      (xrt-cmd-job "alien-lean --self-test" lean-log
+        (list "build/alien-lean" "--self-test" "--jobs" sj-str) env-s wd nil)
+      (xrt-cmd-job "alien-fuzz --self-test --ir-verify" ""
+        (list "build/alien-fuzz" "--self-test" "--ir-verify" "--jobs" sj-str) env-s wd nil))))
+
+;; Run Wave 1 and Wave 2 test suites with CPU partitioning, returning updated runner state.
+(def xrt-do-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
+  (let ((test-config (sh/mktemp-dir "alien-tcfg")))
+    (if (null test-config)
+      (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
+      (let* ((w1 (xrt-wave1-jobs cfg irv-log))
+             (st1 (if (> jobs 1)
+                    (xrt-run-wave st jobs w1)
+                    (xrt-run-serial-list st w1)))
+             (st2 (cond
+                    ((>= jobs 4)
+                     (xrt-run-wave st1 2 (xrt-wave2-jobs cfg test-config (/ jobs 2) lean-log)))
+                    ((>= jobs 2)
+                     (xrt-run-wave st1 1 (xrt-wave2-jobs cfg test-config jobs lean-log)))
+                    (t
+                     (xrt-run-serial-list st1 (xrt-wave2-jobs cfg test-config 1 lean-log))))))
+        (progn
+          (sh/rm-rf test-config)
+          st2)))))
+
+;; Run all six showcase examples serially, returning updated runner state.
+(def xrt-do-examples-body (st cfg) (!io !fs !exec !try)
+  (let* ((repo (get cfg "repo"))
+         (need-cd (get cfg "need-cd"))
+         (wd (if need-cd repo nil))
+         (script-path (get cfg "script-path"))
+         (env-s (list (cons "PATH" script-path)))
+         (jobs (list
+                 (xrt-cmd-job "example: hello_pure.aln" ""
+                   (list "build/alien" "--file" "examples/hello_pure.aln" "--run" "demo") env-s wd nil)
+                 (xrt-cmd-job "example: macros_demo.aln" ""
+                   (list "build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "--run" "demo")
+                   env-s wd nil)
+                 (xrt-cmd-job "example: multicore_actors.aln" ""
+                   (list "build/alien" "--file" "examples/multicore_actors.aln" "--run" "demo") env-s wd nil)
+                 (xrt-mk-job 'ex-remote-jit "example: remote_jit_tcp.aln" "" (vec repo need-cd script-path))
+                 (xrt-mk-job 'ex-remote-jit-m4b "example: remote_jit_tcp.aln (air-m4b)" "" (vec repo need-cd script-path))
+                 (xrt-mk-job 'ex-tcp-actors "example: tcp_actors.aln" "" (vec repo need-cd script-path)))))
+    (xrt-run-serial-list st jobs)))
+
+;; Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.
+(def xrt-dec-num-str-p (txt)
+  (let ((dot (s/index-of txt ".")))
+    (if (fx< dot 0)
+      (s/digits-p txt)
+      (and (s/digits-p (sub txt 0 dot))
+           (s/digits-p (sub txt (fx+ dot 1) (len txt)))))))
+
+;; Match anchored `^SELF-TEST ALL PASSED in [0-9]+(\.[0-9]+)? ms$` in an alien-lean log.
+(def xrt-lean-all-passed-line-p (ln)
+  (let ((pfx "SELF-TEST ALL PASSED in ")
+        (sfx " ms"))
+    (and (s/starts-with ln pfx)
+         (s/ends-with ln sfx)
+         (let* ((start (len pfx))
+                (end (fx- (len ln) (len sfx))))
+           (and (fx> end start)
+                (xrt-dec-num-str-p (sub ln start end)))))))
+
+;; Scan lines to check whether any line satisfies xrt-lean-all-passed-line-p.
+(def xrt-any-lean-all-passed-p (lines)
+  (cond
+    ((null lines) nil)
+    ((xrt-lean-all-passed-line-p (car lines)) t)
+    (t (xrt-any-lean-all-passed-p (cdr lines)))))
+
+;; Verify that a saved alien-lean log represents a complete, skip-free, passing run eligible for reuse in `all`.
+(def xrt-lean-log-reusable-p (log-path) (!fs-ro !try)
+  (let ((rc-path (cat log-path ".rc")))
+    (if (not (and (xrt-plain-reg-file-p log-path) (xrt-plain-reg-file-p rc-path)))
+      nil
+      (let ((rc-raw (sh/read-file-or rc-path nil)))
+        (if (or (null rc-raw) (not (equal (s/trim rc-raw) "0")))
+          nil
+          (let ((body (sh/read-file-or log-path nil)))
+            (and (stringp body)
+                 (xrt-any-lean-all-passed-p (s/split-lines body))
+                 (not (s/contains body "[SKIP]"))
+                 (not (s/contains body "[FAIL]"))
+                 (not (s/contains body "SELF-TEST FAILED"))
+                 (not (s/contains body "SKIPPED CHECKS")))))))))
+
+;; Verify that a saved alien-ir-verify log represents a clean passing run eligible for reuse in `all`.
+(def xrt-irv-log-reusable-p (log-path) (!fs-ro !try)
+  (let ((rc-path (cat log-path ".rc")))
+    (if (not (and (xrt-plain-reg-file-p log-path) (xrt-plain-reg-file-p rc-path)))
+      nil
+      (let ((rc-raw (sh/read-file-or rc-path nil)))
+        (if (or (null rc-raw) (not (equal (s/trim rc-raw) "0")))
+          nil
+          (let ((body (sh/read-file-or log-path nil)))
+            (and (stringp body)
+                 (not (s/contains body "IR-VERIFY FAIL"))
+                 (not (s/contains body "[FAIL]")))))))))
+
+;; Run deps preflight unless ALIEN_DEPS_DONE is set, returning 0 on success or 1 on fatal missing binaries.
+(def xrt-ensure-deps (cfg) (!io !fs-ro !exec)
+  (if (get cfg "deps-done") 0 (xrt-run-deps (get cfg "repo") (get cfg "aug-path"))))
+
+;; Run the `test` command: deps preflight, Wave 1 + Wave 2 test suites, and summary.
+(def xrt-cmd-test (cfg jobs) (!io !fs !exec !actors !try)
+  (let ((drc (xrt-ensure-deps cfg)))
+    (if (not (fx= drc 0))
+      drc
+      (let ((st (xrt-do-test-body (xrt-new-state nil) cfg jobs "" "")))
+        (car (xrt-summary st))))))
+
+;; Run the `examples` command: deps preflight, all 6 examples, and summary.
+(def xrt-cmd-examples (cfg) (!io !fs !exec !try)
+  (let ((drc (xrt-ensure-deps cfg)))
+    (if (not (fx= drc 0))
+      drc
+      (let ((st (xrt-do-examples-body (xrt-new-state nil) cfg)))
+        (car (xrt-summary st))))))
+
+;; Run the `verify` command: deps preflight, bench/verify/run_verify, and summary.
+(def xrt-cmd-verify (cfg) (!io !fs !exec !try)
+  (let ((drc (xrt-ensure-deps cfg)))
+    (if (not (fx= drc 0))
+      drc
+      (let* ((job (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
+                    (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") nil)))
+             (st (xrt-run-serial-step (xrt-new-state nil) job)))
+        (car (xrt-summary st))))))
+
+;; Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary.
+(def xrt-cmd-all (cfg jobs) (!io !fs !exec !actors !try)
+  (let ((drc (xrt-ensure-deps cfg)))
+    (if (not (fx= drc 0))
+      drc
+      (let ((vdir (sh/mktemp-dir "alien-vlogs")))
+        (if (null vdir)
+          (progn
+            (print-err "FATAL: failed to create verify logs temp dir")
+            1)
+          (let* ((lean-log (sh/path-join vdir "alien_lean_selftest.log"))
+                 (irv-log (sh/path-join vdir "alien_ir_verify_selftest.log"))
+                 (st1 (xrt-do-test-body (xrt-new-state nil) cfg jobs lean-log irv-log))
+                 (st2 (xrt-do-examples-body st1 cfg))
+                 (vargs1 (if (xrt-lean-log-reusable-p lean-log)
+                           (list "--lean-selftest-log" lean-log)
+                           nil))
+                 (vargs2 (if (xrt-irv-log-reusable-p irv-log)
+                           (append vargs1 (list "--ir-verify-log" irv-log))
+                           vargs1))
+                 (vjob (xrt-mk-job 'verify-cmd "bench/verify/run_verify" ""
+                         (vec (get cfg "repo") (get cfg "need-cd") (get cfg "script-path") vargs2)))
+                 (st3 (xrt-run-serial-step st2 vjob)))
+            (progn
+              (sh/rm-rf vdir)
+              (car (xrt-summary st3)))))))))
+
+;; Run the `fuzz` command: deps preflight, alien-fuzz --self-test --lean-oracle --ir-verify, and summary.
+(def xrt-cmd-fuzz (cfg jobs) (!io !fs !exec !try)
+  (let ((drc (xrt-ensure-deps cfg)))
+    (if (not (fx= drc 0))
+      drc
+      (let* ((wd (if (get cfg "need-cd") (get cfg "repo") nil))
+             (env-s (list (cons "PATH" (get cfg "script-path"))))
+             (job (xrt-cmd-job "alien-fuzz --self-test --lean-oracle --ir-verify" ""
+                    (list "build/alien-fuzz" "--self-test" "--lean-oracle" "--ir-verify"
+                          "--jobs" (str (xrt-cap16 jobs)))
+                    env-s wd nil))
+             (st (xrt-run-serial-step (xrt-new-state nil) job)))
+        (car (xrt-summary st))))))
+
+;;; ============================================================================
+;;; Section 9: Self-Test Suite (`summary-selftest`)
+;;; ============================================================================
+
+;; Scan lines to test whether any line equals exact-str.
+(def xrt-has-exact-line-p (lines exact-str)
+  (cond
+    ((null lines) nil)
+    ((equal (car lines) exact-str) t)
+    (t (xrt-has-exact-line-p (cdr lines) exact-str))))
+
+;; Scan lines to test whether any line starts with pfx.
+(def xrt-has-prefix-line-p (lines pfx)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) pfx) t)
+    (t (xrt-has-prefix-line-p (cdr lines) pfx))))
+
+;; Test whether line matches `[PASS] <label> (<digits>s)`.
+(def xrt-pass-dur-line-p (ln label)
+  (let ((pfx (cat "[PASS] " label " (")))
+    (and (s/starts-with ln pfx)
+         (s/ends-with ln "s)")
+         (let ((mid (sub ln (len pfx) (fx- (len ln) 2))))
+           (s/digits-p mid)))))
+
+;; Scan lines to test whether any line matches `[PASS] <label> (<digits>s)`.
+(def xrt-has-pass-dur-line-p (lines label)
+  (cond
+    ((null lines) nil)
+    ((xrt-pass-dur-line-p (car lines) label) t)
+    (t (xrt-has-pass-dur-line-p (cdr lines) label))))
+
+;; Test whether line matches `[FAIL] <label> (rc=<positive-int>)`.
+(def xrt-fail-pos-rc-line-p (ln label)
+  (let ((pfx (cat "[FAIL] " label " (rc=")))
+    (and (s/starts-with ln pfx)
+         (s/ends-with ln ")")
+         (let* ((mid (sub ln (len pfx) (fx- (len ln) 1)))
+                (v (s/parse-pos-int mid)))
+           (not (null v))))))
+
+;; Scan lines to test whether any line matches `[FAIL] <label> (rc=<positive-int>)`.
+(def xrt-has-fail-pos-rc-line-p (lines label)
+  (cond
+    ((null lines) nil)
+    ((xrt-fail-pos-rc-line-p (car lines) label) t)
+    (t (xrt-has-fail-pos-rc-line-p (cdr lines) label))))
+
+;; Return the 0-based line index of exact-str in lines, or -1 if not found.
+(def xrt-line-index (lines exact-str idx)
+  (cond
+    ((null lines) -1)
+    ((equal (car lines) exact-str) idx)
+    (t (xrt-line-index (cdr lines) exact-str (fx+ idx 1)))))
+
+;; Assert condition ok in summary-selftest, printing a [FAIL] line on mismatch and returning updated fail count.
+(def xrt-st-check (ok desc fail) !io
+  (if ok
+    fail
+    (progn
+      (print (cat "[FAIL] summary-selftest: " desc))
+      (fx+ fail 1))))
+
+;; Run all invalid CLI flag tests against self-exe, verifying exit code 2 and zero arithmetic noise.
+(def xrt-st-bad-cli-loop (self-exe cases fail) (!io !exec)
+  (if (null cases)
+    fail
+    (let* ((c (car cases))
+           (desc (car c))
+           (argv (cons self-exe (cdr c)))
+           (res (sh/exec-cmd argv ""))
+           (rc (at res 0))
+           (comb (xrt-combine-output (at res 1) (at res 2))))
+      (->> fail
+        (xrt-st-check (fx= rc 2)
+          (cat "'" desc "' must exit 2 (got " (str rc) ")"))
+        (xrt-st-check
+          (and (not (s/contains comb "Illegal number"))
+               (not (s/contains comb "integer expression")))
+          (cat "no arithmetic noise for '" desc "'"))
+        (xrt-st-bad-cli-loop self-exe (cdr cases))))))
+
+;; Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
+(def xrt-cmd-summary-selftest (cfg) (!io !fs !exec !actors !try)
+  (let ((tdir (sh/mktemp-dir "alien-sst")))
+    (if (null tdir)
+      (progn
+        (print "[FAIL] summary-selftest: failed to create temp dir")
+        1)
+      (let* ((self-exe (get cfg "self-exe"))
+             ;; Case 1: serial clean step -> plain PASS + honest "all steps passed (0 checks skipped)"
+             (s1a (xrt-run-serial-step (xrt-new-state t)
+                    (xrt-cmd-job "fake-clean" "" (list "/bin/sh" "-c" "echo ok") nil nil nil)))
+             (r1 (xrt-summary s1a))
+             (l1 (s/split-lines (xrt-captured-text (cdr r1))))
+             (f0 (xrt-st-check (xrt-has-exact-line-p l1 "[PASS] fake-clean") "case1 clean PASS" 0))
+             (f1 (xrt-st-check (xrt-has-exact-line-p l1 "all steps passed (0 checks skipped)") "case1 clean headline" f0))
+             (f2 (xrt-st-check (fx= (car r1) 0) "case1 clean rc" f1))
+             ;; Case 2: serial skips including elf_vs_gas=SKIPPED -> PASS-WITH-SKIPS, never plain PASS/all-passed
+             (s2a (xrt-run-serial-step (xrt-new-state t)
+                    (xrt-cmd-job "fake-ir" ""
+                      (list "/bin/sh" "-c" "echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\"")
+                      nil nil nil)))
+             (s2b (xrt-run-serial-step s2a
+                    (xrt-cmd-job "fake-skip" ""
+                      (list "/bin/sh" "-c" "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"")
+                      nil nil nil)))
+             (r2 (xrt-summary s2b))
+             (l2 (s/split-lines (xrt-captured-text (cdr r2))))
+             (f3 (xrt-st-check (xrt-has-prefix-line-p l2 "[PASS-WITH-SKIPS] fake-ir (1 skipped: objdump") "case2 ir skip not PASS" f2))
+             (f4 (xrt-st-check (not (xrt-has-prefix-line-p l2 "[PASS] fake-ir")) "case2 ir plain PASS absent" f3))
+             (f5 (xrt-st-check (xrt-has-prefix-line-p l2 "[PASS-WITH-SKIPS] fake-skip (2 skipped: as, node") "case2 count and tools" f4))
+             (f6 (xrt-st-check (xrt-has-prefix-line-p l2 "SKIPPED: 3 skipped check(s) in 2 step(s)") "case2 SKIPPED list" f5))
+             (f7 (xrt-st-check (xrt-has-prefix-line-p l2 "PASSED-WITH-SKIPS: ") "case2 final headline" f6))
+             (f8 (xrt-st-check (not (xrt-has-prefix-line-p l2 "all steps passed")) "case2 no plain all-passed" f7))
+             (f9 (xrt-st-check (fx= (car r2) 0) "case2 skip rc must stay 0" f8))
+             ;; Case 3: serial failure still fails with rc=1
+             (s3a (xrt-run-serial-step (xrt-new-state t)
+                    (xrt-cmd-job "fake-bad" "" (list "/bin/sh" "-c" "exit 3") nil nil nil)))
+             (r3 (xrt-summary s3a))
+             (l3 (s/split-lines (xrt-captured-text (cdr r3))))
+             (f10 (xrt-st-check (xrt-has-exact-line-p l3 "[FAIL] fake-bad (rc=3)") "case3 fail line" f9))
+             (f11 (xrt-st-check (fx= (car r3) 1) "case3 fail rc" f10))
+             ;; Case 3b: dup_defs_check rejects duplicates in tools/ (per-file) and src/ (cross-module) and ignores xa_compiler_all.aln
+             (dd-root (sh/path-join tdir "dd"))
+             (dd-tools (sh/path-join dd-root "tools"))
+             (dd-src (sh/path-join dd-root "src"))
+             (_m1 (sh/mkdir-p dd-tools))
+             (_m2 (sh/mkdir-p dd-src))
+             (_w1 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n(defun b () 1)\n"))
+             (_w2 (write-file (sh/path-join dd-src "xa_a.aln") "(def q () 1)\n"))
+             (_w3 (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n"))
+             (_w4 (write-file (sh/path-join dd-src "xa_compiler_all.aln") "(def q () 1)\n(def r () 2)\n"))
+             (dd1 (xrt-dup-defs-check dd-root))
+             (f12 (xrt-st-check (fx= (at dd1 0) 0) "case3b dup_defs_check rejected a clean tree" f11))
+             (_w5 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n"))
+             (dd2 (xrt-dup-defs-check dd-root))
+             (f13 (xrt-st-check (not (fx= (at dd2 0) 0)) "case3b dup_defs_check missed a def/defmacro repeat in tools/" f12))
+             (_w6 (write-file (sh/path-join dd-tools "t.aln") "(def a (x) 1)\n"))
+             (_w7 (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n(defun q () 2)\n"))
+             (dd3 (xrt-dup-defs-check dd-root))
+             (f14 (xrt-st-check (not (fx= (at dd3 0) 0)) "case3b dup_defs_check missed a cross-module repeat in src/" f13))
+             ;; Case 4: parallel wave (max 2 concurrent, 4 jobs -> throttling + sleep skew + order + LOG_SAVE_PATH)
+             (p4-log (sh/path-join tdir "p4.log"))
+             (s4a (xrt-run-wave (xrt-new-state t) 2
+                    (list (xrt-cmd-job "fake-p1" "" (list "/bin/sh" "-c" "sleep 0.25 2>/dev/null || true; echo ok1") nil nil nil)
+                          (xrt-cmd-job "fake-p2" "" (list "/bin/sh" "-c" "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\"") nil nil nil)
+                          (xrt-cmd-job "fake-p3" "" (list "/bin/sh" "-c" "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\"") nil nil nil)
+                          (xrt-cmd-job "fake-p4" p4-log (list "/bin/sh" "-c" "echo saved-line; exit 0") nil nil nil))))
+             (r4 (xrt-summary s4a))
+             (l4 (s/split-lines (xrt-captured-text (cdr r4))))
+             (i4a (xrt-line-index l4 ">>> fake-p1" 0))
+             (i4b (xrt-line-index l4 ">>> fake-p2" 0))
+             (i4c (xrt-line-index l4 ">>> fake-p3" 0))
+             (i4d (xrt-line-index l4 ">>> fake-p4" 0))
+             (f15 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p1") "case4 wave clean PASS" f14))
+             (f16 (xrt-st-check (xrt-has-prefix-line-p l4 "[PASS-WITH-SKIPS] fake-p2 (1 skipped: objdump") "case4 wave ir skip" f15))
+             (f17 (xrt-st-check (xrt-has-prefix-line-p l4 "[PASS-WITH-SKIPS] fake-p3 (2 skipped: as, node") "case4 wave two skips" f16))
+             (f18 (xrt-st-check (xrt-has-pass-dur-line-p l4 "fake-p4") "case4 wave throttled 4th job" f17))
+             (f19 (xrt-st-check (xrt-has-prefix-line-p l4 "SKIPPED: 3 skipped check(s) in 2 step(s)") "case4 wave SKIPPED list" f18))
+             (f20 (xrt-st-check (xrt-has-prefix-line-p l4 "PASSED-WITH-SKIPS: ") "case4 wave final headline" f19))
+             (f21 (xrt-st-check (not (xrt-has-prefix-line-p l4 "all steps passed")) "case4 wave no plain all-passed" f20))
+             (f22 (xrt-st-check (fx= (car r4) 0) "case4 wave skip rc must stay 0" f21))
+             (f23 (xrt-st-check (and (fx>= i4a 0) (fx> i4b i4a) (fx> i4c i4b) (fx> i4d i4c)) "case4 wave ordering broken" f22))
+             (p4-body (sh/read-file-or p4-log nil))
+             (p4-rc (sh/read-file-or (cat p4-log ".rc") nil))
+             (p4-ok (and (stringp p4-body)
+                         (stringp p4-rc)
+                         (xrt-has-exact-line-p (s/split-lines p4-body) "saved-line")
+                         (equal (s/trim p4-rc) "0")))
+             (f24 (xrt-st-check p4-ok "case4 wave LOG_SAVE_PATH not captured" f23))
+             ;; Case 5: parallel wave (JOBS=3) with 1 failing step -> deterministic order + rc=1
+             (s5a (xrt-run-wave (xrt-new-state t) 3
+                    (list (xrt-cmd-job "fake-ok1" "" (list "/bin/sh" "-c" "sleep 0.2 2>/dev/null || true; echo ok1") nil nil nil)
+                          (xrt-cmd-job "fake-bad2" "" (list "/bin/sh" "-c" "sleep 0.05 2>/dev/null || true; echo boom; exit 3") nil nil nil)
+                          (xrt-cmd-job "fake-ok3" "" (list "/bin/sh" "-c" "echo ok3") nil nil nil))))
+             (r5 (xrt-summary s5a))
+             (l5 (s/split-lines (xrt-captured-text (cdr r5))))
+             (i5a (xrt-line-index l5 ">>> fake-ok1" 0))
+             (i5b (xrt-line-index l5 ">>> fake-bad2" 0))
+             (i5c (xrt-line-index l5 ">>> fake-ok3" 0))
+             (f25 (xrt-st-check (xrt-has-pass-dur-line-p l5 "fake-ok1") "case5 ok1" f24))
+             (f26 (xrt-st-check (xrt-has-exact-line-p l5 "[FAIL] fake-bad2 (rc=3)") "case5 bad2" f25))
+             (f27 (xrt-st-check (xrt-has-pass-dur-line-p l5 "fake-ok3") "case5 ok3" f26))
+             (f28 (xrt-st-check (xrt-has-exact-line-p l5 "FAILED steps:") "case5 failed headline" f27))
+             (f29 (xrt-st-check (fx= (car r5) 1) "case5 wave fail rc must be 1" f28))
+             (f30 (xrt-st-check (and (fx>= i5a 0) (fx> i5b i5a) (fx> i5c i5b)) "case5 wave ordering broken" f29))
+             ;; Case 6: SIGKILLed job + wave 0 clamping -> never hangs and counts as FAIL
+             (s6a (xrt-run-wave (xrt-new-state t) 0
+                    (list (xrt-cmd-job "fake-killed" "" (list "/bin/sh" "-c" "kill -9 $$") nil nil nil)
+                          (xrt-cmd-job "fake-ok6" "" (list "/bin/sh" "-c" "echo ok6") nil nil nil))))
+             (r6 (xrt-summary s6a))
+             (l6 (s/split-lines (xrt-captured-text (cdr r6))))
+             (f31 (xrt-st-check (xrt-has-fail-pos-rc-line-p l6 "fake-killed") "case6 killed FAIL" f30))
+             (f32 (xrt-st-check (xrt-has-pass-dur-line-p l6 "fake-ok6") "case6 ok PASS" f31))
+             (f33 (xrt-st-check (fx= (car r6) 1) "case6 SIGKILLed job rc must be 1" f32))
+             ;; Case 6b: heterogeneous actor wave mixing in-process dup-defs + external cmd with throttling
+             (_w8 (write-file (sh/path-join dd-src "xa_b.aln") "(def r () 2)\n"))
+             (s6b (xrt-run-wave (xrt-new-state t) 2
+                    (list (xrt-cmd-job "actor-cmd1" "" (list "/bin/sh" "-c" "sleep 0.1 2>/dev/null || true; echo a1") nil nil nil)
+                          (xrt-mk-job 'dup-defs "actor-dup-clean" "" dd-root)
+                          (xrt-cmd-job "actor-cmd2" "" (list "/bin/sh" "-c" "echo a2") nil nil nil))))
+             (r6b (xrt-summary s6b))
+             (l6b (s/split-lines (xrt-captured-text (cdr r6b))))
+             (i6a (xrt-line-index l6b ">>> actor-cmd1" 0))
+             (i6b (xrt-line-index l6b ">>> actor-dup-clean" 0))
+             (i6c (xrt-line-index l6b ">>> actor-cmd2" 0))
+             (f34 (xrt-st-check (and (fx= (car r6b) 0)
+                                     (xrt-has-pass-dur-line-p l6b "actor-dup-clean")
+                                     (fx>= i6a 0) (fx> i6b i6a) (fx> i6c i6b))
+                                "case6b heterogeneous actor wave" f33))
+             ;; Case 7: invalid -j / --jobs / --gc-* CLI flags, empty ALIEN_TEST_JOBS, and cap16
+             (bad-cases (list (cons "-j ''" (list "-j" "" "deps"))
+                              (cons "--jobs ''" (list "--jobs" "" "deps"))
+                              (cons "-j 0" (list "-j" "0" "deps"))
+                              (cons "-j0" (list "-j0" "deps"))
+                              (cons "-j abc" (list "-j" "abc" "deps"))
+                              (cons "-j huge" (list "-j" "100000000000000000000" "deps"))
+                              (cons "--jobs=" (list "--jobs=" "deps"))
+                              (cons "--jobs 10000" (list "--jobs" "10000" "deps"))
+                              (cons "-j missing" (list "-j"))
+                              (cons "--jobs missing" (list "--jobs"))
+                              (cons "--gc-size abc" (list "--gc-size" "abc" "deps"))
+                              (cons "--gc-thresh -1" (list "--gc-thresh" "-1" "deps"))
+                              (cons "--gc-size=65536" (list "--gc-size=65536" "deps"))))
+             (f35 (xrt-st-bad-cli-loop self-exe bad-cases f34))
+             (r7-env (sh/exec-env (list (cons "ALIEN_TEST_JOBS" "")) (list self-exe "deps") ""))
+             (f36 (xrt-st-check (fx= (at r7-env 0) 2)
+                                (cat "case7 empty ALIEN_TEST_JOBS must exit 2 (got " (str (at r7-env 0)) ")")
+                                f35))
+             (f37 (xrt-st-check (and (fx= (xrt-cap16 34) 16)
+                                     (fx= (xrt-cap16 3) 3)
+                                     (fx= (xrt-cap16 0) 1)
+                                     (fx= (xrt-cap16 -5) 1))
+                                "case7 cap16 broken" f36)))
+        (progn
+          (sh/rm-rf tdir)
+          (if (fx= f37 0)
+            (progn
+              (print "[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)")
+              0)
+            1))))))
+
+;;; ============================================================================
+;;; Section 10: Exported Standalone Entrypoint (`xa-cli-main`)
+;;; ============================================================================
+
+;; Standalone entrypoint supporting both build/alien-run invocation and native ELF64 compilation.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((argv (sys-argv))
+         (prog (if (null argv) "alien-runner" (car argv)))
+         (args (if (null argv) nil (cdr argv)))
+         (gc-eq-res (xrt-check-raw-gc-eq args)))
+    (if (not (cli/ok-p gc-eq-res))
+      (progn
+        (print-err (cdr gc-eq-res))
+        (print-err (xrt-usage-text prog))
+        2)
+      (let ((parsed (cli/parse-args args (xrt-cli-specs))))
+        (if (not (cli/ok-p parsed))
+          (progn
+            (print-err (cat "ERROR: " (cdr parsed)))
+            (print-err (xrt-usage-text prog))
+            2)
+          (let ((opts (cdr parsed)))
+            (if (get opts "help")
+              (progn
+                (print (xrt-usage-text prog))
+                0)
+              (let ((gc-sz-res (xrt-validate-gc-opt "--gc-size" (get opts "gc-size")))
+                    (gc-th-res (xrt-validate-gc-opt "--gc-thresh" (get opts "gc-thresh"))))
+                (cond
+                  ((not (cli/ok-p gc-sz-res))
+                   (progn
+                     (print-err (cdr gc-sz-res))
+                     2))
+                  ((not (cli/ok-p gc-th-res))
+                   (progn
+                     (print-err (cdr gc-th-res))
+                     2))
+                  (t
+                   (let ((pos (get opts "_pos")))
+                     (if (and (pairp pos) (not (null (cdr pos))))
+                       (progn
+                         (print-err (cat "ERROR: unexpected extra argument '" (cadr pos) "'"))
+                         (print-err (xrt-usage-text prog))
+                         2)
+                       (let ((cmd (if (null pos) "test" (car pos))))
+                         (if (not (xrt-valid-cmd-p cmd))
+                           (progn
+                             (print-err (cat "ERROR: unknown command '" cmd "'"))
+                             (print-err (xrt-usage-text prog))
+                             2)
+                           (let* ((cfg (xrt-build-config prog))
+                                  (cli-jobs (get opts "jobs"))
+                                  (jobs-res (cond
+                                              ((not (null cli-jobs)) (xrt-validate-jobs cli-jobs))
+                                              ((get cfg "has-env-jobs") (xrt-validate-jobs (get cfg "env-jobs")))
+                                              (t (cli/ok (xrt-detect-jobs))))))
+                             (if (not (cli/ok-p jobs-res))
+                               (progn
+                                 (print-err (cdr jobs-res))
+                                 2)
+                               (let ((jobs (cdr jobs-res)))
+                                 (cond
+                                   ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
+                                   ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
+                                   ((equal cmd "test") (xrt-cmd-test cfg jobs))
+                                   ((equal cmd "examples") (xrt-cmd-examples cfg))
+                                   ((equal cmd "verify") (xrt-cmd-verify cfg))
+                                   ((equal cmd "all") (xrt-cmd-all cfg jobs))
+                                   ((equal cmd "fuzz") (xrt-cmd-fuzz cfg jobs))
+                                   (t
+                                    (progn
+                                      (print-err (xrt-usage-text prog))
+                                      2))))))))))))))))))))

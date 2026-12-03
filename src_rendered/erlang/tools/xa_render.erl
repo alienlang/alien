@@ -2164,10 +2164,10 @@ xar_push_list_rev(Xs, Stk) ->
         end
     end.
 
-%% Test whether a callee name is an mmap or Unix-socket I/O primitive counted in the render summary
-%% banner.
+%% Test whether a callee name is an mmap, Unix-socket, or streaming subprocess pipe I/O primitive
+%% counted in the render summary banner.
 xar_is_io_builtin_p(Hn) ->
-    ((Hn =:= "mmap-file") orelse (Hn =:= "unix-listen") orelse (Hn =:= "unix-accept") orelse (Hn =:= "unix-connect") orelse (Hn =:= "unix-read-line") orelse (Hn =:= "unix-write") orelse (Hn =:= "unix-close")).
+    ((Hn =:= "mmap-file") orelse (Hn =:= "unix-listen") orelse (Hn =:= "unix-accept") orelse (Hn =:= "unix-connect") orelse (Hn =:= "unix-read-line") orelse (Hn =:= "unix-write") orelse (Hn =:= "unix-close") orelse (Hn =:= "proc-spawn") orelse (Hn =:= "proc-write") orelse (Hn =:= "proc-read-line") orelse (Hn =:= "proc-wait")).
 
 %% Tail-recursive AST walk counting effectful primitives (`sys-exec`, JIT, `spawn`, `pmap`,
 %% mmap/socket I/O) outside quotes.

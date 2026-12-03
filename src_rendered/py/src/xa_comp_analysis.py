@@ -849,6 +849,14 @@ def xa_builtin_info_p(name):
         return [4, "rt_b_pfold", "rt_clo_pfold"]
     elif al_equal(name, "parse-lisp"):
         return [1, "rt_b_parse_lisp", "rt_clo_parse_lisp"]
+    elif al_equal(name, "proc-spawn"):
+        return [1, "rt_b_proc_spawn", "rt_clo_proc_spawn"]
+    elif al_equal(name, "proc-write"):
+        return [2, "rt_b_proc_write", "rt_clo_proc_write"]
+    elif al_equal(name, "proc-read-line"):
+        return [1, "rt_b_proc_read_line", "rt_clo_proc_read_line"]
+    elif al_equal(name, "proc-wait"):
+        return [1, "rt_b_proc_wait", "rt_clo_proc_wait"]
     else:
         return None
 
@@ -10456,6 +10464,8 @@ def xa_op_required_cap(hname0):
                 return "io"
             elif al_equal(nm, "pmap"):
                 return "actors"
+            elif (al_equal(nm, "proc-spawn") or al_equal(nm, "proc-write") or al_equal(nm, "proc-read-line") or al_equal(nm, "proc-wait")):
+                return "exec"
             else:
                 return None
         elif al_equal(__xar_case_k, 114):

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 287 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -96,6 +96,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
 // Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
 func xaAirRtKwStr(x any) any {
@@ -172,19 +173,19 @@ func xaAirRtDelSymLoop(xs any, nm any, acc any) any {
 	}
 }
 
-// Allocates a fresh 4-slot hot / 12-slot cold SSA lowering state for one Alien-S v2 routine.
+// Allocates a fresh 7-slot hot / 9-slot cold SSA lowering state for one Alien-S v2 routine.
 func xaAirRtMkSt(target any, fnSigs any, fnRets any) any {
-	return []any{0, nil, nil, []any{nil, 0, map[any]any{}, 0, map[any]any{}, map[any]any{}, map[any]any{}, nil, target, fnSigs, fnRets, nil}}
+	return []any{0, nil, nil, []any{0, map[any]any{}, map[any]any{}, map[any]any{}, nil, target, fnSigs, fnRets, nil}, 0, map[any]any{}, nil}
 }
 
 // Reports whether the lowerer currently has an open basic block accepting instructions.
 func xaAirRtStOpenP(st any) any {
-	return (!(alVecRef(alVecRef(st, 3), 0) == nil))
+	return (!(alVecRef(st, 6) == nil))
 }
 
 // Returns the label name of the currently open basic block, or nil when closed.
 func xaAirRtStBname(st any) any {
-	b := alVecRef(alVecRef(st, 3), 0)
+	b := alVecRef(st, 6)
 	if (b == nil) {
 		return nil
 	} else {
@@ -194,7 +195,7 @@ func xaAirRtStBname(st any) any {
 
 // Returns the SSA block-parameter list of the currently open basic block, or nil when closed.
 func xaAirRtStBparams(st any) any {
-	b := alVecRef(alVecRef(st, 3), 0)
+	b := alVecRef(st, 6)
 	if (b == nil) {
 		return nil
 	} else {
@@ -204,7 +205,7 @@ func xaAirRtStBparams(st any) any {
 
 // Returns the attribute list (e.g. loop-header) of the currently open basic block.
 func xaAirRtStBattrs(st any) any {
-	b := alVecRef(alVecRef(st, 3), 0)
+	b := alVecRef(st, 6)
 	if (b == nil) {
 		return nil
 	} else {
@@ -227,106 +228,101 @@ func xaAirRtStVid(st any) any {
 	return alVecRef(st, 0)
 }
 
-// Returns the next basic-block-ID counter from the cold state.
+// Returns the next basic-block-ID counter from the hot state.
 func xaAirRtStBid(st any) any {
-	return alVecRef(alVecRef(st, 3), 1)
+	return alVecRef(st, 4)
 }
 
 // Returns the map of already-allocated SSA value and block names to prevent collisions.
 func xaAirRtStUsed(st any) any {
-	return alVecRef(alVecRef(st, 3), 2)
+	return alVecRef(st, 5)
 }
 
 // Returns the next lexical variable slot-ID counter from the cold state.
 func xaAirRtStSid(st any) any {
-	return alVecRef(alVecRef(st, 3), 3)
+	return alVecRef(alVecRef(st, 3), 0)
 }
 
 // Returns the lexical variable-name to slot-ID map active at the current program point.
 func xaAirRtStEnv(st any) any {
-	return alVecRef(alVecRef(st, 3), 4)
+	return alVecRef(alVecRef(st, 3), 1)
 }
 
 // Returns the slot-ID to AIR type map for all lexical variables in the current routine.
 func xaAirRtStStys(st any) any {
-	return alVecRef(alVecRef(st, 3), 5)
+	return alVecRef(alVecRef(st, 3), 2)
 }
 
 // Returns the current SSA operand map (slot-ID -> AIR operand) tracking mutable variable versions.
 func xaAirRtStSvals(st any) any {
-	return alVecRef(alVecRef(st, 3), 6)
+	return alVecRef(alVecRef(st, 3), 3)
 }
 
 // Returns the stack of enclosing while-loop descriptors used to lower break and continue.
 func xaAirRtStLoops(st any) any {
-	return alVecRef(alVecRef(st, 3), 7)
+	return alVecRef(alVecRef(st, 3), 4)
 }
 
 // Returns the compilation target string ("x86-64", "aarch64", or "portable") for impl selection.
 func xaAirRtStTarget(st any) any {
-	return alVecRef(alVecRef(st, 3), 8)
+	return alVecRef(alVecRef(st, 3), 5)
 }
 
 // Returns the module-wide routine-name to return-type-list map for call lowering.
 func xaAirRtStSigs(st any) any {
-	return alVecRef(alVecRef(st, 3), 9)
+	return alVecRef(alVecRef(st, 3), 6)
 }
 
 // Returns the declared return-type list of the routine currently being lowered.
 func xaAirRtStRets(st any) any {
-	return alVecRef(alVecRef(st, 3), 10)
+	return alVecRef(alVecRef(st, 3), 7)
 }
 
 // Returns the ordered list of in-scope lexical slot IDs eligible for join-point block parameters.
 func xaAirRtStAsids(st any) any {
-	return alVecRef(alVecRef(st, 3), 11)
+	return alVecRef(alVecRef(st, 3), 8)
 }
 
-// Functionally replaces the 12-slot cold state vector while keeping hot counters and block lists.
+// Functionally replaces the 9-slot cold state vector while keeping all hot slots.
 func xaAirRtStWithCold(st any, ncold any) any {
-	return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), ncold}
+	return []any{alVecRef(st, 0), alVecRef(st, 1), alVecRef(st, 2), ncold, alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6)}
 }
 
 // Updates the open basic block descriptor, current instruction list, and closed block list.
 func xaAirRtStSetBlk(st any, cbid any, bname any, bparams any, battrs any, instsRev any, fblksRev any) any {
-	c := alVecRef(st, 3)
-	cblk := func() any { if (cbid == nil) { return nil }; return []any{bname, bparams, battrs} }()
-	nc := []any{cblk, alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)}
-	return []any{alVecRef(st, 0), instsRev, fblksRev, nc}
+	return []any{alVecRef(st, 0), instsRev, fblksRev, alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5), func() any { if (cbid == nil) { return nil }; return []any{bname, bparams, battrs} }()}
 }
 
 // Updates the SSA value/block ID counters and reserved-name set after allocating a fresh name.
 func xaAirRtStSetIds(st any, vid any, bid any, used any) any {
-	c := alVecRef(st, 3)
-	nc := []any{alVecRef(c, 0), bid, used, alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)}
-	return []any{vid, alVecRef(st, 1), alVecRef(st, 2), nc}
+	return []any{vid, alVecRef(st, 1), alVecRef(st, 2), alVecRef(st, 3), bid, used, alVecRef(st, 6)}
 }
 
 // Replaces lexical environment, slot-type/value maps, and active slot-ID list on scope changes.
 func xaAirRtStSetVars(st any, sidCnt any, env any, stys any, svals any, asids any) any {
 	c := alVecRef(st, 3)
-	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), sidCnt, env, stys, svals, alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), asids})
+	return xaAirRtStWithCold(st, []any{sidCnt, env, stys, svals, alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), asids})
 }
 
 // Replaces only the current slot-ID to SSA-operand map (used on set! and CFG joins).
 func xaAirRtStSetSvals(st any, svals any) any {
 	c := alVecRef(st, 3)
-	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), svals, alVecRef(c, 7), alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)})
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), svals, alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8)})
 }
 
 // Replaces the active while-loop stack when entering or leaving a loop body.
 func xaAirRtStSetLoops(st any, loops any) any {
 	c := alVecRef(st, 3)
-	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), alVecRef(c, 4), alVecRef(c, 5), alVecRef(c, 6), loops, alVecRef(c, 8), alVecRef(c, 9), alVecRef(c, 10), alVecRef(c, 11)})
+	return xaAirRtStWithCold(st, []any{alVecRef(c, 0), alVecRef(c, 1), alVecRef(c, 2), alVecRef(c, 3), loops, alVecRef(c, 5), alVecRef(c, 6), alVecRef(c, 7), alVecRef(c, 8)})
 }
 
 // Probes prefixed numeric candidates until finding an unused SSA value or block name.
 func xaAirRtFreshNameLoop(pfx any, id any, used any) any {
 	cand := alCat(pfx, numberToString(id))
-	if (xaSbGet(cand, used) == nil) {
-		return []any{cand, alWrap((id + 1)), xaSbPut(cand, true, used)}
-	} else {
+	if alTruthy(xaSbHasP(cand, used)) {
 		return xaAirRtFreshNameLoop(pfx, alWrap((id + 1)), used)
+	} else {
+		return []any{cand, alWrap((id + 1)), xaSbPut(cand, true, used)}
 	}
 }
 
@@ -352,7 +348,7 @@ func xaAirRtPushInst(ins any, st any) any {
 	if (!alTruthy(xaAirRtStOpenP(st))) {
 		return st
 	} else {
-		return []any{alVecRef(st, 0), alCons(ins, alVecRef(st, 1)), alVecRef(st, 2), alVecRef(st, 3)}
+		return []any{alVecRef(st, 0), alCons(ins, alVecRef(st, 1)), alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), alVecRef(st, 5), alVecRef(st, 6)}
 	}
 }
 
@@ -366,12 +362,14 @@ func xaAirRtCloseBlk(term any, st any) any {
 	}
 }
 
-// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state).
+// Emits a single-result AIR instruction with attributes, returning ((var . ty) . next-state); the fresh
+// name and the instruction push share one hot-state rebuild (the push is dropped in unreachable code).
 func xaAirRtEmit1Attrs(pfx any, ty any, op any, args any, attrs any, st any) any {
-	vr := xaAirRtFreshVal(pfx, st)
-	vn := alHead(vr)
+	r := xaAirRtFreshNameLoop(pfx, alVecRef(st, 0), alVecRef(st, 5))
+	vn := alHead(r)
 	ins := xaAirMkInst([]any{[]any{vn, ty}}, op, args, nil, nil, attrs)
-	return alCons(alCons([]any{alSym("var"), vn}, ty), xaAirRtPushInst(ins, alTail(vr)))
+	insts := func() any { if (alVecRef(st, 6) == nil) { return alVecRef(st, 1) }; return alCons(ins, alVecRef(st, 1)) }()
+	return alCons(alCons([]any{alSym("var"), vn}, ty), []any{nth(1, r), insts, alVecRef(st, 2), alVecRef(st, 3), alVecRef(st, 4), nth(2, r), alVecRef(st, 6)})
 }
 
 // Emits a single-result AIR instruction without extra attributes, returning ((var . ty) . next-state).
@@ -592,6 +590,11 @@ func xaAirRtParseRoutineHdr(form any) any {
 	}
 }
 
+// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
+func xaAirRtNogcExtP(fnm any) any {
+	return alEqual(fnm, "rt_sha256_blocks_shani")
+}
+
 // Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
 func xaAirRtDefaultSigs() any {
 	m := map[any]any{}
@@ -603,9 +606,10 @@ func xaAirRtDefaultSigs() any {
 	m_7 := xaSbPut("rt_clone_thread", []any{"i64"}, m_6)
 	m_8 := xaSbPut("rt_jit_invoke_tramp", []any{"val"}, m_7)
 	m_9 := xaSbPut("rt_sb_longjmp", nil, m_8)
-	m_10 := xaSbPut("rt_b_xa_try", []any{"val"}, m_9)
-	m_11 := xaSbPut("rt_unwind_return", nil, m_10)
-	return m_11
+	m_10 := xaSbPut("rt_sha256_blocks_shani", nil, m_9)
+	m_11 := xaSbPut("rt_b_xa_try", []any{"val"}, m_10)
+	m_12 := xaSbPut("rt_unwind_return", nil, m_11)
+	return m_12
 }
 
 // Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
@@ -700,9 +704,816 @@ func xaAirRtSParams(ps any, env any, abiRev any, ptrRev any) any {
 	}
 }
 
+// Atom naming the constant zero in bounds facts.
+func xaAirRtSZero() any {
+	return "xa-s-zero"
+}
+
+// Returns true if k is an integer with |k| < 2^31, the only constants bounds facts carry.
+func xaAirRtSSmallP(k any) any {
+	return (numberp(k) && (!f64p(k)) && (k >= -2147483648) && (k <= 2147483647))
+}
+
+// Records fact a - b <= c, dropping trivial or oversized facts and keeping only the tightest c per (a, b).
+func xaAirRtSFactAdd(fs any, a any, b any, c any) any {
+	if (!alTruthy(xaAirRtSSmallP(c))) {
+		return fs
+	} else if (alEqual(a, b) && (c >= 0)) {
+		return fs
+	} else {
+		return xaAirRtSFactAddLoop(fs, fs, a, b, c, nil)
+	}
+}
+
+// Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
+func xaAirRtSFactAddLoop(fs any, xs any, a any, b any, c any, acc any) any {
+	if (xs == nil) {
+		return alCons([]any{a, b, c}, fs)
+	} else if (alEqual(nth(0, alHead(xs)), a) && alEqual(nth(1, alHead(xs)), b)) {
+		if (nth(2, alHead(xs)) <= c) {
+			return fs
+		} else {
+			return xaRevPrepend(acc, alCons([]any{a, b, c}, alTail(xs)))
+		}
+	} else {
+		return xaAirRtSFactAddLoop(fs, alTail(xs), a, b, c, alCons(alHead(xs), acc))
+	}
+}
+
+// Records every fact of xs into fs.
+func xaAirRtSFactAddAll(fs any, xs any) any {
+	if (xs == nil) {
+		return fs
+	} else {
+		return xaAirRtSFactAddAll(xaAirRtSFactAdd(fs, nth(0, alHead(xs)), nth(1, alHead(xs)), nth(2, alHead(xs))), alTail(xs))
+	}
+}
+
+// One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
+func xaAirRtSRelax(cs any, dist any, changed any) any {
+	if (cs == nil) {
+		return alCons(changed, dist)
+	} else {
+		c := alHead(cs)
+		db := xaSbGetVal(nth(1, c), dist)
+		if (db == nil) {
+			return xaAirRtSRelax(alTail(cs), dist, changed)
+		} else {
+			nd := (db + nth(2, c))
+			da := xaSbGetVal(nth(0, c), dist)
+			if ((da == nil) || (nd < da)) {
+				return xaAirRtSRelax(alTail(cs), xaSbPut(nth(0, c), nd, dist), true)
+			} else {
+				return xaAirRtSRelax(alTail(cs), dist, changed)
+			}
+		}
+	}
+}
+
+// Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts).
+func xaAirRtSDistsLoop(fs any, dist any, rounds any) any {
+	r := xaAirRtSRelax(fs, dist, nil)
+	if (alHead(r) == nil) {
+		return alTail(r)
+	} else if (rounds <= 0) {
+		return nil
+	} else {
+		return xaAirRtSDistsLoop(fs, alTail(r), alWrap((rounds - 1)))
+	}
+}
+
+// Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
+func xaAirRtSDists(fs any, src any) any {
+	return xaAirRtSDistsLoop(fs, xaSbPut(src, 0, map[any]any{}), xaListLen(fs))
+}
+
+// Returns the tightest derivable c with a - b <= c, or nil when unbounded or contradictory.
+func xaAirRtSBound(fs any, a any, b any) any {
+	if alEqual(a, b) {
+		return 0
+	} else {
+		d := xaAirRtSDists(fs, b)
+		if (d == nil) {
+			return nil
+		} else {
+			return xaSbGetVal(a, d)
+		}
+	}
+}
+
+// Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search).
+func xaAirRtSDirectP(fs any, a any, b any, c any) any {
+	if (fs == nil) {
+		return nil
+	} else if (alEqual(nth(0, alHead(fs)), a) && alEqual(nth(1, alHead(fs)), b) && (nth(2, alHead(fs)) <= c)) {
+		return true
+	} else {
+		return xaAirRtSDirectP(alTail(fs), a, b, c)
+	}
+}
+
+// Returns true if a - b <= c follows from fs.
+func xaAirRtSProve(fs any, a any, b any, c any) any {
+	if alTruthy(xaAirRtSDirectP(fs, a, b, c)) {
+		return true
+	} else {
+		k := xaAirRtSBound(fs, a, b)
+		return ((!(k == nil)) && (k <= c))
+	}
+}
+
+// Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
+func xaAirRtSRev(fs any, acc any) any {
+	if (fs == nil) {
+		return acc
+	} else {
+		return xaAirRtSRev(alTail(fs), alCons([]any{nth(1, alHead(fs)), nth(0, alHead(fs)), nth(2, alHead(fs))}, acc))
+	}
+}
+
+// Collects the distinct atoms mentioned by fs onto acc.
+func xaAirRtSAtoms(fs any, acc any) any {
+	if (fs == nil) {
+		return acc
+	} else {
+		a := nth(0, alHead(fs))
+		b := nth(1, alHead(fs))
+		acc1 := func() any { if alTruthy(xaAirRtInListP(a, acc)) { return acc }; return alCons(a, acc) }()
+		return xaAirRtSAtoms(alTail(fs), func() any { if alTruthy(xaAirRtInListP(b, acc1)) { return acc1 }; return alCons(b, acc1) }())
+	}
+}
+
+// Adds edge (atom src 0) for every atom, giving one source that reaches the whole fact graph.
+func xaAirRtSSrcEdges(atoms any, src any, acc any) any {
+	if (atoms == nil) {
+		return acc
+	} else {
+		return xaAirRtSSrcEdges(alTail(atoms), src, alCons([]any{alHead(atoms), src, 0}, acc))
+	}
+}
+
+// Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
+func xaAirRtSFeasibleP(fs any) any {
+	return (!(xaAirRtSDists(xaAirRtSSrcEdges(xaAirRtSAtoms(fs, nil), "xa-s-src", fs), "xa-s-src") == nil))
+}
+
+// Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
+// (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
+// contradiction without mentioning x.
+func xaAirRtSSplit(fs any, x any, ins any, outs any, rest any) any {
+	if (fs == nil) {
+		return []any{ins, outs, rest}
+	} else if (alEqual(nth(0, alHead(fs)), x) && alEqual(nth(1, alHead(fs)), x)) {
+		return xaAirRtSSplit(alTail(fs), x, ins, outs, alCons([]any{xaAirRtSZero(), xaAirRtSZero(), nth(2, alHead(fs))}, rest))
+	} else if alEqual(nth(1, alHead(fs)), x) {
+		return xaAirRtSSplit(alTail(fs), x, alCons(alHead(fs), ins), outs, rest)
+	} else if alEqual(nth(0, alHead(fs)), x) {
+		return xaAirRtSSplit(alTail(fs), x, ins, alCons(alHead(fs), outs), rest)
+	} else {
+		return xaAirRtSSplit(alTail(fs), x, ins, outs, alCons(alHead(fs), rest))
+	}
+}
+
+// Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2.
+func xaAirRtSElimPair(in any, outs any, fs any) any {
+	if (outs == nil) {
+		return fs
+	} else {
+		return xaAirRtSElimPair(in, alTail(outs), xaAirRtSFactAdd(fs, nth(0, in), nth(1, alHead(outs)), (nth(2, in) + nth(2, alHead(outs)))))
+	}
+}
+
+// Combines every (u x c1) fact with every (x v c2) fact.
+func xaAirRtSElimIns(ins any, outs any, fs any) any {
+	if (ins == nil) {
+		return fs
+	} else {
+		return xaAirRtSElimIns(alTail(ins), outs, xaAirRtSElimPair(alHead(ins), outs, fs))
+	}
+}
+
+// Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination).
+func xaAirRtSElim(fs any, x any) any {
+	sp := xaAirRtSSplit(fs, x, nil, nil, nil)
+	return xaAirRtSElimIns(nth(0, sp), nth(1, sp), nth(2, sp))
+}
+
+// Eliminates every atom named in xs.
+func xaAirRtSElimAll(fs any, xs any) any {
+	if (xs == nil) {
+		return fs
+	} else {
+		return xaAirRtSElimAll(xaAirRtSElim(fs, alHead(xs)), alTail(xs))
+	}
+}
+
+// Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
+// (x x c) is unchanged by the shift.
+func xaAirRtSShift(fs any, x any, k any, acc any) any {
+	if (fs == nil) {
+		return acc
+	} else {
+		f := alHead(fs)
+		a := nth(0, f)
+		b := nth(1, f)
+		c := nth(2, f)
+		return xaAirRtSShift(alTail(fs), x, k, func() any {
+	if (alEqual(a, x) && alEqual(b, x)) {
+		return xaAirRtSFactAdd(acc, a, b, c)
+	} else if alEqual(a, x) {
+		return xaAirRtSFactAdd(acc, a, b, (c + k))
+	} else if alEqual(b, x) {
+		return xaAirRtSFactAdd(acc, a, b, (c - k))
+	} else {
+		return xaAirRtSFactAdd(acc, a, b, c)
+	}
+}())
+	}
+}
+
+// Returns the larger of two bounds.
+func xaAirRtSMax(a any, b any) any {
+	if (a > b) {
+		return a
+	} else {
+		return b
+	}
+}
+
+// Adds the join of both paths' bounds of each a - src (a in atoms) to acc.
+func xaAirRtSJoinDst(atoms any, src any, d1 any, d2 any, acc any) any {
+	if (atoms == nil) {
+		return acc
+	} else {
+		a := alHead(atoms)
+		e1 := func() any { if ((d1 == nil) || alEqual(a, src)) { return nil }; return xaSbGetVal(a, d1) }()
+		e2 := func() any { if ((d2 == nil) || alEqual(a, src)) { return nil }; return xaSbGetVal(a, d2) }()
+		return xaAirRtSJoinDst(alTail(atoms), src, d1, d2, func() any { if ((e1 == nil) || (e2 == nil)) { return acc }; return xaAirRtSFactAdd(acc, a, src, xaAirRtSMax(e1, e2)) }())
+	}
+}
+
+// Adds joined bounds for every source atom in srcs.
+func xaAirRtSJoinSrc(srcs any, atoms any, f1 any, f2 any, acc any) any {
+	if (srcs == nil) {
+		return acc
+	} else {
+		b := alHead(srcs)
+		return xaAirRtSJoinSrc(alTail(srcs), atoms, f1, f2, xaAirRtSJoinDst(atoms, b, xaAirRtSDists(f1, b), xaAirRtSDists(f2, b), acc))
+	}
+}
+
+// Keeps the atoms of xs that also occur in ys.
+func xaAirRtSCommon(xs any, ys any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else if alTruthy(xaAirRtInListP(alHead(xs), ys)) {
+		return xaAirRtSCommon(alTail(xs), ys, alCons(alHead(xs), acc))
+	} else {
+		return xaAirRtSCommon(alTail(xs), ys, acc)
+	}
+}
+
+// Facts holding after either of two paths: every bound derivable on both, at the weaker constant
+// (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
+func xaAirRtSJoin(f1 any, f2 any) any {
+	if alEqual(f1, f2) {
+		return f1
+	} else if (!alTruthy(xaAirRtSFeasibleP(f1))) {
+		return f2
+	} else if (!alTruthy(xaAirRtSFeasibleP(f2))) {
+		return f1
+	} else {
+		atoms := xaAirRtSCommon(xaAirRtSAtoms(f1, nil), xaAirRtSAtoms(f2, nil), nil)
+		return xaAirRtSJoinSrc(atoms, atoms, f1, f2, nil)
+	}
+}
+
+// Joins a list of break-point fact sets into fs.
+func xaAirRtSJoinAll(fss any, fs any) any {
+	if (fss == nil) {
+		return fs
+	} else {
+		return xaAirRtSJoinAll(alTail(fss), xaAirRtSJoin(alHead(fss), fs))
+	}
+}
+
+// Returns true if the source expression x mentions any symbol in names.
+func xaAirRtSMentionsP(stk any, names any) any {
+	if (stk == nil) {
+		return nil
+	} else if symbolp(alHead(stk)) {
+		if alTruthy(xaAirRtInListP(alHead(stk), names)) {
+			return true
+		} else {
+			return xaAirRtSMentionsP(alTail(stk), names)
+		}
+	} else if pairp(alHead(stk)) {
+		return xaAirRtSMentionsP(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), names)
+	} else {
+		return xaAirRtSMentionsP(alTail(stk), names)
+	}
+}
+
+// Collects the names assigned by set! anywhere in a statement worklist (conservatively ignoring shadowing).
+func xaAirRtSAssigned(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if (!pairp(alHead(stk))) {
+		return xaAirRtSAssigned(alTail(stk), acc)
+	} else if (alEq(alHead(alHead(stk)), alSym("set!")) && pairp(alTail(alHead(stk))) && symbolp(nth(1, alHead(stk)))) {
+		nm := symbolToString(nth(1, alHead(stk)))
+		return xaAirRtSAssigned(alTail(stk), func() any { if alTruthy(xaAirRtInListP(nm, acc)) { return acc }; return alCons(nm, acc) }())
+	} else {
+		return xaAirRtSAssigned(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+	}
+}
+
+// Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
+// Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
+// e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
+func xaAirRtSRoomP(fs any, p any, k any) any {
+	if (alEqual(p, xaAirRtSZero()) || (k == 0)) {
+		return true
+	} else if (k > 0) {
+		return xaAirRtSRoomKeys(xaAirRtSAtoms(fs, nil), xaAirRtSDists(xaAirRtSRev(fs, nil), p), p, (0 - k), (9223372036854775807 - k))
+	} else {
+		return xaAirRtSRoomKeys(xaAirRtSAtoms(fs, nil), xaAirRtSDists(fs, p), p, k, (alBigInt("9223372036854775808") + k))
+	}
+}
+
+// Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim.
+func xaAirRtSRoomKeys(ks any, d any, p any, lim any, zcap any) any {
+	if ((ks == nil) || (d == nil)) {
+		return nil
+	} else {
+		e := func() any { if alEqual(alHead(ks), p) { return nil }; return xaSbGetVal(alHead(ks), d) }()
+		if (e == nil) {
+			return xaAirRtSRoomKeys(alTail(ks), d, p, lim, zcap)
+		} else if alEqual(alHead(ks), xaAirRtSZero()) {
+			if (e <= zcap) {
+				return true
+			} else {
+				return xaAirRtSRoomKeys(alTail(ks), d, p, lim, zcap)
+			}
+		} else if (e <= lim) {
+			return true
+		} else {
+			return xaAirRtSRoomKeys(alTail(ks), d, p, lim, zcap)
+		}
+	}
+}
+
+// Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
+func xaAirRtSSyms(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if symbolp(alHead(stk)) {
+		return xaAirRtSSyms(alTail(stk), func() any { if ((alHead(stk) == nil) || alTruthy(xaAirRtInListP(alHead(stk), acc))) { return acc }; return alCons(alHead(stk), acc) }())
+	} else if pairp(alHead(stk)) {
+		return xaAirRtSSyms(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+	} else {
+		return xaAirRtSSyms(alTail(stk), acc)
+	}
+}
+
+// Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
+// at, at-unchecked or load-u64 yield loaded data, so neither their slice nor their index symbols count.
+func xaAirRtSFlowSyms(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if symbolp(alHead(stk)) {
+		return xaAirRtSFlowSyms(alTail(stk), func() any { if ((alHead(stk) == nil) || alTruthy(xaAirRtInListP(alHead(stk), acc))) { return acc }; return alCons(alHead(stk), acc) }())
+	} else if (pairp(alHead(stk)) && alTruthy(xaAirRtInListP(alHead(alHead(stk)), []any{alSym("at"), alSym("at-unchecked"), alSym("load-u64")}))) {
+		return xaAirRtSFlowSyms(alTail(stk), acc)
+	} else if pairp(alHead(stk)) {
+		return xaAirRtSFlowSyms(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), acc)
+	} else {
+		return xaAirRtSFlowSyms(alTail(stk), acc)
+	}
+}
+
+// Collects the symbols a value can be a linear alias of: locals and slices of (len s) reached through +, -
+// and the arms of an if-expression (other operators and loads cannot alias an index for the prover).
+func xaAirRtSValueSyms(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		if symbolp(x) {
+			return xaAirRtSValueSyms(alTail(stk), func() any { if ((x == nil) || alTruthy(xaAirRtInListP(x, acc))) { return acc }; return alCons(x, acc) }())
+		} else if (alTruthy(xaAirRtSFormP(x, 2)) && alEq(alHead(x), alSym("len"))) {
+			return xaAirRtSValueSyms(alCons(nth(1, x), alTail(stk)), acc)
+		} else if (alTruthy(xaAirRtSFormP(x, 3)) && (alEq(alHead(x), alSym("+")) || alEq(alHead(x), alSym("-")))) {
+			return xaAirRtSValueSyms(alCons(nth(1, x), alCons(nth(2, x), alTail(stk))), acc)
+		} else if (alTruthy(xaAirRtSFormP(x, 4)) && alEq(alHead(x), alSym("if"))) {
+			return xaAirRtSValueSyms(alCons(nth(2, x), alCons(nth(3, x), alTail(stk))), acc)
+		} else {
+			return xaAirRtSValueSyms(alTail(stk), acc)
+		}
+	}
+}
+
+// Adds the symbols of xs missing from rel; returns (changed . rel).
+func xaAirRtSRelAdd(xs any, rel any, changed any) any {
+	if (xs == nil) {
+		return alCons(changed, rel)
+	} else if alTruthy(xaAirRtInListP(alHead(xs), rel)) {
+		return xaAirRtSRelAdd(alTail(xs), rel, changed)
+	} else {
+		return xaAirRtSRelAdd(alTail(xs), alCons(alHead(xs), rel), true)
+	}
+}
+
+// Returns true if any symbol of xs is in rel.
+func xaAirRtSRelAnyP(xs any, rel any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaAirRtInListP(alHead(xs), rel)) {
+		return true
+	} else {
+		return xaAirRtSRelAnyP(alTail(xs), rel)
+	}
+}
+
+// Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
+// e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
+func xaAirRtSRelFlow(x any, e any, rel any, changed any) any {
+	xs := xaAirRtSValueSyms([]any{e}, nil)
+	if alTruthy(xaAirRtInListP(x, rel)) {
+		return xaAirRtSRelAdd(xs, rel, changed)
+	} else if alTruthy(xaAirRtSRelAnyP(xs, rel)) {
+		return xaAirRtSRelAdd([]any{x}, rel, changed)
+	} else {
+		return alCons(changed, rel)
+	}
+}
+
+// Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
+func xaAirRtSRelBinds(bs any, rel any, changed any) any {
+	if (!pairp(bs)) {
+		return alCons(changed, rel)
+	} else if (alTruthy(xaAirRtSFormP(alHead(bs), 3)) && symbolp(alHead(alHead(bs)))) {
+		r := xaAirRtSRelFlow(alHead(alHead(bs)), nth(2, alHead(bs)), rel, changed)
+		return xaAirRtSRelBinds(alTail(bs), alTail(r), alHead(r))
+	} else {
+		return xaAirRtSRelBinds(alTail(bs), rel, changed)
+	}
+}
+
+// One relevance pass over a worklist of source forms: index operands of at/load-u64/put! are relevant; relevance
+// flows both ways across assignments and bindings and to every symbol of a comparison that mentions a relevant
+// one. Returns (changed . rel).
+func xaAirRtSRelPass(stk any, rel any, changed any) any {
+	if (stk == nil) {
+		return alCons(changed, rel)
+	} else {
+		f := alHead(stk)
+		if (!(pairp(f) && alTruthy(xaAirProperListP(f)))) {
+			return xaAirRtSRelPass(alTail(stk), rel, changed)
+		} else {
+			op := alHead(f)
+			n := xaListLen(f)
+			r := func() any {
+	if ((alEq(op, alSym("at")) || alEq(op, alSym("load-u64")) || alEq(op, alSym("put!"))) && (n >= 3)) {
+		return xaAirRtSRelAdd(xaAirRtSSyms([]any{nth(2, f)}, nil), rel, changed)
+	} else if (alEq(op, alSym("set!")) && (n == 3) && symbolp(nth(1, f))) {
+		return xaAirRtSRelFlow(nth(1, f), nth(2, f), rel, changed)
+	} else if ((alEq(op, alSym("let")) || alEq(op, alSym("let*"))) && (n >= 2)) {
+		return xaAirRtSRelBinds(nth(1, f), rel, changed)
+	} else if ((n == 3) && alTruthy(xaAirRtInListP(op, []any{alSym("<"), alSym("<="), alSym(">"), alSym(">="), alSym("="), alSym("!="), alSym("u<"), alSym("u<="), alSym("u>"), alSym("u>=")}))) {
+		xs := xaAirRtSFlowSyms(alTail(f), nil)
+		if alTruthy(xaAirRtSRelAnyP(xs, rel)) {
+			return xaAirRtSRelAdd(xs, rel, changed)
+		} else {
+			return alCons(changed, rel)
+		}
+	} else {
+		return alCons(changed, rel)
+	}
+}()
+			return xaAirRtSRelPass(xaAppendFast(func() any { if pairp(op) { return f }; return alTail(f) }(), alTail(stk)), alTail(r), alHead(r))
+		}
+	}
+}
+
+// Repeats relevance passes over the body until no symbol is added.
+func xaAirRtSRelFix(body any, rel any) any {
+	r := xaAirRtSRelPass(body, rel, nil)
+	if alTruthy(alHead(r)) {
+		return xaAirRtSRelFix(body, alTail(r))
+	} else {
+		return alTail(r)
+	}
+}
+
+// Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
+// parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
+// the fact graph small and only ever loses precision.
+func xaAirRtSRelevant(body any, seeds any) any {
+	return xaAirRtSRelMap(xaAirRtSRelFix(body, seeds), map[any]any{})
+}
+
+// Symbols of the slice parameters in a typed parameter list (the relevance seeds).
+func xaAirRtSSliceSyms(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return acc
+	} else if (alTruthy(xaAirRtSFormP(alHead(ps), 2)) && pairp(nth(1, alHead(ps))) && symbolp(alHead(alHead(ps)))) {
+		return xaAirRtSSliceSyms(alTail(ps), alCons(alHead(alHead(ps)), acc))
+	} else {
+		return xaAirRtSSliceSyms(alTail(ps), acc)
+	}
+}
+
+// Converts a symbol list into a name-string set.
+func xaAirRtSRelMap(syms any, m any) any {
+	if (syms == nil) {
+		return m
+	} else {
+		return xaAirRtSRelMap(alTail(syms), xaSbPut(symbolToString(alHead(syms)), true, m))
+	}
+}
+
+// Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known).
+func xaAirRtSRelP(a any, env any) any {
+	rel := xaSbGetVal("xa-s-rel", env)
+	return alOr((rel == nil), func() any { return alOr(alEqual(a, xaAirRtSZero()), func() any { return alOr(((alLen(a) >= 9) && alEqual(alSub(a, 0, 9), "xa-s-len-")), func() any { return xaSbHasP(a, rel) }) }) })
+}
+
+// Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
+func xaAirRtSSmallLit(x any) any {
+	if (numberp(x) && (!f64p(x)) && alTruthy(xaAirRtSSmallP(x))) {
+		return x
+	} else {
+		return nil
+	}
+}
+
+// Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal.
+func xaAirRtSLinAtom(x any, env any) any {
+	if (!(xaAirRtSSmallLit(x) == nil)) {
+		return alCons(xaAirRtSZero(), x)
+	} else if symbolp(x) {
+		e := func() any { if (x == nil) { return nil }; return xaSbGet(symbolToString(x), env) }()
+		if ((!(e == nil)) && alEq(alTail(e), alSym("i64"))) {
+			return alCons(symbolToString(x), 0)
+		} else {
+			return nil
+		}
+	} else if (alTruthy(xaAirRtSFormP(x, 2)) && alEq(alHead(x), alSym("len")) && symbolp(nth(1, x))) {
+		e := func() any { if (nth(1, x) == nil) { return nil }; return xaSbGet(symbolToString(nth(1, x)), env) }()
+		if ((!(e == nil)) && pairp(alTail(e))) {
+			return alCons(symbolToString(nth(1, alTail(e))), 0)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
+// Returns (innermost-term . constants innermost-first).
+func xaAirRtSLinPeel(x any, ks any) any {
+	if (alTruthy(xaAirRtSFormP(x, 3)) && (alEq(alHead(x), alSym("+")) || alEq(alHead(x), alSym("-")))) {
+		kr := xaAirRtSSmallLit(nth(2, x))
+		kl := func() any { if alEq(alHead(x), alSym("+")) { return xaAirRtSSmallLit(nth(1, x)) }; return nil }()
+		if (!(kr == nil)) {
+			return xaAirRtSLinPeel(nth(1, x), alCons(func() any { if alEq(alHead(x), alSym("+")) { return kr }; return (0 - kr) }(), ks))
+		} else if (!(kl == nil)) {
+			return xaAirRtSLinPeel(nth(2, x), alCons(kl, ks))
+		} else {
+			return alCons(x, ks)
+		}
+	} else {
+		return alCons(x, ks)
+	}
+}
+
+// Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
+func xaAirRtSLinSum(fs any, p any, k any, ks any) any {
+	if (ks == nil) {
+		return alCons(p, k)
+	} else {
+		k1 := (k + alHead(ks))
+		if (alTruthy(xaAirRtSSmallP(k1)) && alTruthy(xaAirRtSRoomP(fs, p, k1))) {
+			return xaAirRtSLinSum(fs, p, k1, alTail(ks))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
+func xaAirRtSLin(x any, env any, fs any) any {
+	pk := xaAirRtSLinPeel(x, nil)
+	base := xaAirRtSLinAtom(alHead(pk), env)
+	if (base == nil) {
+		return nil
+	} else {
+		return xaAirRtSLinSum(fs, alHead(base), alTail(base), alTail(pk))
+	}
+}
+
+// Records lin(a) - lin(b) <= c when both sides are linear terms.
+func xaAirRtSFactLin(fs any, la any, lb any, c any) any {
+	if ((la == nil) || (lb == nil)) {
+		return fs
+	} else {
+		return xaAirRtSFactAdd(fs, alHead(la), alHead(lb), ((c - alTail(la)) + alTail(lb)))
+	}
+}
+
+// Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
+func xaAirRtSRelLin(x any, env any, fs any) any {
+	l := xaAirRtSLin(x, env, fs)
+	if ((!(l == nil)) && alTruthy(xaAirRtSRelP(alHead(l), env))) {
+		return l
+	} else {
+		return nil
+	}
+}
+
+// Returns true if linear term l is provably >= 0.
+func xaAirRtSNonnegP(fs any, l any) any {
+	return alAnd((!(l == nil)), func() any { return xaAirRtSProve(fs, xaAirRtSZero(), alHead(l), alTail(l)) })
+}
+
+// Adds the facts implied by comparison `(op a b)` evaluating to pol.
+func xaAirRtSCmpFacts(op any, a any, b any, pol any, env any, fs any) any {
+	if alEq(op, alSym(">")) {
+		return xaAirRtSCmpFactsLin(alSym("<"), b, a, pol, env, fs)
+	} else if alEq(op, alSym(">=")) {
+		return xaAirRtSCmpFactsLin(alSym("<="), b, a, pol, env, fs)
+	} else if alEq(op, alSym("u>")) {
+		return xaAirRtSCmpFactsLin(alSym("u<"), b, a, pol, env, fs)
+	} else if alEq(op, alSym("u>=")) {
+		return xaAirRtSCmpFactsLin(alSym("u<="), b, a, pol, env, fs)
+	} else {
+		return xaAirRtSCmpFactsLin(op, a, b, pol, env, fs)
+	}
+}
+
+// Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
+func xaAirRtSCmpFactsLin(op any, a any, b any, pol any, env any, fs any) any {
+	la := xaAirRtSRelLin(a, env, fs)
+	lb := xaAirRtSRelLin(b, env, fs)
+	z := alCons(xaAirRtSZero(), 0)
+	if alEq(op, alSym("<")) {
+		if alTruthy(pol) {
+			return xaAirRtSFactLin(fs, la, lb, -1)
+		} else {
+			return xaAirRtSFactLin(fs, lb, la, 0)
+		}
+	} else if alEq(op, alSym("<=")) {
+		if alTruthy(pol) {
+			return xaAirRtSFactLin(fs, la, lb, 0)
+		} else {
+			return xaAirRtSFactLin(fs, lb, la, -1)
+		}
+	} else if ((alEq(op, alSym("=")) && alTruthy(pol)) || (alEq(op, alSym("!=")) && (!alTruthy(pol)))) {
+		return xaAirRtSFactLin(xaAirRtSFactLin(fs, la, lb, 0), lb, la, 0)
+	} else if (alEq(op, alSym("u<")) || alEq(op, alSym("u<="))) {
+		strict := func() any { if alEq(op, alSym("u<")) { return -1 }; return 0 }()
+		if (alTruthy(pol) && alTruthy(xaAirRtSNonnegP(fs, lb))) {
+			return xaAirRtSFactLin(xaAirRtSFactLin(fs, z, la, 0), la, lb, strict)
+		} else if ((!alTruthy(pol)) && alTruthy(xaAirRtSNonnegP(fs, la)) && alTruthy(xaAirRtSNonnegP(fs, lb))) {
+			return xaAirRtSFactLin(fs, lb, la, (-1 - strict))
+		} else {
+			return fs
+		}
+	} else {
+		return fs
+	}
+}
+
+// Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
+func xaAirRtSCondFacts(c any, pol any, env any, fs any) any {
+	if (!(pairp(c) && alTruthy(xaAirProperListP(c)))) {
+		return fs
+	} else {
+		op := alHead(c)
+		n := xaListLen(c)
+		if (alEq(op, alSym("not")) && (n == 2)) {
+			return xaAirRtSCondFacts(nth(1, c), (!alTruthy(pol)), env, fs)
+		} else if alEq(op, alSym("and")) {
+			if alTruthy(pol) {
+				return xaAirRtSConjFacts(alTail(c), true, env, fs)
+			} else {
+				return fs
+			}
+		} else if alEq(op, alSym("or")) {
+			if alTruthy(pol) {
+				return fs
+			} else {
+				return xaAirRtSConjFacts(alTail(c), nil, env, fs)
+			}
+		} else if ((n == 3) && alTruthy(xaAirRtInListP(op, []any{alSym("<"), alSym("<="), alSym(">"), alSym(">="), alSym("="), alSym("!="), alSym("u<"), alSym("u<="), alSym("u>"), alSym("u>=")}))) {
+			return xaAirRtSCmpFacts(op, nth(1, c), nth(2, c), pol, env, fs)
+		} else {
+			return fs
+		}
+	}
+}
+
+// Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order.
+func xaAirRtSConjFacts(cs any, pol any, env any, fs any) any {
+	if (cs == nil) {
+		return fs
+	} else {
+		return xaAirRtSConjFacts(alTail(cs), pol, env, xaAirRtSCondFacts(alHead(cs), pol, env, fs))
+	}
+}
+
+// Facts after local x takes the value of an if-expression: the join of both arms under their conditions.
+func xaAirRtSAssignIf(fs any, x any, e any, env any) any {
+	return xaAirRtSJoin(xaAirRtSAssign(xaAirRtSCondFacts(nth(1, e), true, env, fs), x, nth(2, e), env), xaAirRtSAssign(xaAirRtSCondFacts(nth(1, e), nil, env, fs), x, nth(3, e), env))
+}
+
+// Facts after local x takes the value of source expression e (if-expressions join both arms);
+// a local that cannot matter to a bounds proof just loses its facts.
+func xaAirRtSAssign(fs any, x any, e any, env any) any {
+	if (!(alTruthy(xaAirRtSRelP(x, env)))) {
+		return xaAirRtSElim(fs, x)
+	} else if (alTruthy(xaAirRtSFormP(e, 4)) && alEq(alHead(e), alSym("if"))) {
+		return xaAirRtSAssignIf(fs, x, e, env)
+	} else {
+		return xaAirRtSAssignLin(fs, x, xaAirRtSRelLin(e, env, fs))
+	}
+}
+
+// Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
+func xaAirRtSAssignLin(fs any, x any, l any) any {
+	if (l == nil) {
+		return xaAirRtSElim(fs, x)
+	} else if alEqual(alHead(l), x) {
+		return xaAirRtSShift(fs, x, alTail(l), nil)
+	} else {
+		fs1 := xaAirRtSElim(fs, x)
+		return xaAirRtSFactAdd(xaAirRtSFactAdd(fs1, x, alHead(l), alTail(l)), alHead(l), x, (0 - alTail(l)))
+	}
+}
+
+// Chooses which index checks a w-byte access at source index idx must keep: both, neg, end, or none.
+func xaAirRtSCheckMode(idx any, sl any, w any, env any, fs any) any {
+	l := xaAirRtSLin(idx, env, fs)
+	lo := xaAirRtSNonnegP(fs, l)
+	hi := alAnd((!(l == nil)), func() any { return xaAirRtSProve(fs, alHead(l), symbolToString(nth(1, sl)), (0 - (alTail(l) + w))) })
+	if (alTruthy(lo) && alTruthy(hi)) {
+		return alSym("none")
+	} else if alTruthy(lo) {
+		return alSym("end")
+	} else if alTruthy(hi) {
+		return alSym("neg")
+	} else {
+		return alSym("both")
+	}
+}
+
+// Keeps the facts of cands that still follow from fs.
+func xaAirRtSProvable(fs any, cands any, acc any) any {
+	if (cands == nil) {
+		return reverse(acc)
+	} else {
+		c := alHead(cands)
+		return xaAirRtSProvable(fs, alTail(cands), func() any { if alTruthy(xaAirRtSProve(fs, nth(0, c), nth(1, c), nth(2, c))) { return alCons(c, acc) }; return acc }())
+	}
+}
+
+// Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
+func xaAirRtSCandsYs(ys any, x any, dfw any, dbw any, assigned any, acc any) any {
+	if (ys == nil) {
+		return acc
+	} else {
+		y := alHead(ys)
+		ef := func() any { if ((dfw == nil) || alTruthy(xaAirRtInListP(y, assigned))) { return nil }; return xaSbGetVal(y, dfw) }()
+		eb := func() any { if ((dbw == nil) || alTruthy(xaAirRtInListP(y, assigned))) { return nil }; return xaSbGetVal(y, dbw) }()
+		acc1 := func() any { if (ef == nil) { return acc }; return xaAirRtSFactAdd(acc, y, x, ef) }()
+		return xaAirRtSCandsYs(alTail(ys), x, dfw, dbw, assigned, func() any { if (eb == nil) { return acc1 }; return xaAirRtSFactAdd(acc1, x, y, eb) }())
+	}
+}
+
+// Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
+func xaAirRtSLoopCands(xs any, fs any, assigned any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		x := alHead(xs)
+		return xaAirRtSLoopCands(alTail(xs), fs, assigned, xaAirRtSCandsYs(xaAirRtSAtoms(fs, nil), x, xaAirRtSDists(fs, x), xaAirRtSDists(xaAirRtSRev(fs, nil), x), assigned, acc))
+	}
+}
+
+// Drops facts about names from the break-point fact sets recorded since old (they leave a let scope).
+func xaAirRtSBrkElim(brk any, old any, names any, acc any) any {
+	if (alEq(brk, old) || (!pairp(brk))) {
+		return xaRevPrepend(acc, brk)
+	} else {
+		return xaAirRtSBrkElim(alTail(brk), old, names, alCons(xaAirRtSElimAll(alHead(brk), names), acc))
+	}
+}
+
 // Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
-func xaAirRtSExpr(x any, want any, env any) any {
-	typed := xaAirRtSExprType(x, env)
+func xaAirRtSExpr(x any, want any, env any, fs any) any {
+	typed := xaAirRtSExprType(x, env, fs)
 	actual := alHead(typed)
 	if alEq(actual, want) {
 		return alTail(typed)
@@ -711,8 +1522,18 @@ func xaAirRtSExpr(x any, want any, env any) any {
 	}
 }
 
+// Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
+func xaAirRtSBoolArgs(xs any, pol any, env any, fs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		e := xaAirRtSExpr(alHead(xs), alSym("bool"), env, fs)
+		return xaAirRtSBoolArgs(alTail(xs), pol, env, xaAirRtSCondFacts(alHead(xs), pol, env, fs), alCons(e, acc))
+	}
+}
+
 // Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
-func xaAirRtSExprType(x any, env any) any {
+func xaAirRtSExprType(x any, env any, fs any) any {
 	if (numberp(x) && (!f64p(x))) {
 		if ((x < -9223372036854775808) || (x > 9223372036854775807)) {
 			panic("Alien-S: i64 literal out of range")
@@ -729,23 +1550,39 @@ func xaAirRtSExprType(x any, env any) any {
 		op := alHead(x)
 		if (alEq(op, alSym("len")) && alTruthy(xaAirRtSFormP(x, 2))) {
 			return alCons(alSym("i64"), nth(1, xaAirRtSSlice(nth(1, x), env)))
-		} else if ((alEq(op, alSym("at")) || alEq(op, alSym("at-unchecked"))) && alTruthy(xaAirRtSFormP(x, 3))) {
+		} else if (alEq(op, alSym("at")) && alTruthy(xaAirRtSFormP(x, 3))) {
 			sl := xaAirRtSSlice(nth(1, x), env)
-			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
-			return alCons(alSym("i64"), func() any { if alEq(op, alSym("at")) { return []any{alSym("xa-s-byte-at"), alHead(sl), nth(1, sl), idx} }; return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alHead(sl), idx}} }())
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
+			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alHead(sl), idx}} }; return []any{alSym("xa-s-byte-at"), mode, alHead(sl), nth(1, sl), idx} }())
+		} else if (alEq(op, alSym("at-unchecked")) && alTruthy(xaAirRtSFormP(x, 3))) {
+			sl := xaAirRtSSlice(nth(1, x), env)
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+			return alCons(alSym("i64"), []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alHead(sl), idx}})
+		} else if (alEq(op, alSym("load-u64")) && alTruthy(xaAirRtSFormP(x, 3))) {
+			sl := xaAirRtSSlice(nth(1, x), env)
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, 8, env, fs)
+			return alCons(alSym("i64"), func() any { if alEq(mode, alSym("none")) { return []any{alSym("load"), alSym("i64"), alHead(sl), idx} }; return []any{alSym("xa-s-load-u64"), mode, alHead(sl), nth(1, sl), idx} }())
+		} else if (alEq(op, alSym("ctz")) && alTruthy(xaAirRtSFormP(x, 2))) {
+			return alCons(alSym("i64"), []any{alSym("ctz"), xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)})
 		} else if (alEq(op, alSym("if")) && alTruthy(xaAirRtSFormP(x, 4))) {
-			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env)
-			a := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
-			b := xaAirRtSExpr(nth(3, x), alSym("i64"), env)
+			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env, fs)
+			a := xaAirRtSExpr(nth(2, x), alSym("i64"), env, xaAirRtSCondFacts(nth(1, x), true, env, fs))
+			b := xaAirRtSExpr(nth(3, x), alSym("i64"), env, xaAirRtSCondFacts(nth(1, x), nil, env, fs))
 			return alCons(alSym("i64"), []any{alSym("if"), c, a, b})
+		} else if ((alEq(op, alSym("and")) || alEq(op, alSym("or"))) && (xaListLen(x) >= 2)) {
+			return alCons(alSym("bool"), alCons(op, xaAirRtSBoolArgs(alTail(x), alEq(op, alSym("and")), env, fs, nil)))
+		} else if (alEq(op, alSym("not")) && alTruthy(xaAirRtSFormP(x, 2))) {
+			return alCons(alSym("bool"), []any{alSym("not"), xaAirRtSExpr(nth(1, x), alSym("bool"), env, fs)})
 		} else if (alTruthy(xaAirRtSFormP(x, 3)) && alTruthy(xaAirRtSBinopP(op))) {
 			math := xaAirRtInListP(op, []any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("bit-or"), alSym("bit-xor")})
-			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env)
-			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)
+			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			return alCons(func() any { if alTruthy(math) { return alSym("i64") }; return alSym("bool") }(), []any{xaAirRtSBinopTarget(op), a, b})
 		} else if (alTruthy(xaAirRtSFormP(x, 3)) && alTruthy(xaAirRtSShiftP(op))) {
-			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env)
-			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
+			a := xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)
+			b := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
 			return alCons(alSym("i64"), []any{op, a, xaAirRtSShiftCnt(b)})
 		} else {
 			panic("Alien-S: unsupported expression or wrong operand count")
@@ -755,9 +1592,9 @@ func xaAirRtSExprType(x any, env any) any {
 	}
 }
 
-// Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator.
+// Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
 func xaAirRtSBinopP(op any) any {
-	return xaAirRtInListP(op, []any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("bit-or"), alSym("bit-xor"), alSym("="), alSym("!="), alSym("<"), alSym("<="), alSym(">"), alSym(">=")})
+	return xaAirRtInListP(op, []any{alSym("+"), alSym("-"), alSym("*"), alSym("bit-and"), alSym("bit-or"), alSym("bit-xor"), alSym("="), alSym("!="), alSym("<"), alSym("<="), alSym(">"), alSym(">="), alSym("u<"), alSym("u<="), alSym("u>"), alSym("u>=")})
 }
 
 // Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
@@ -789,78 +1626,139 @@ func xaAirRtSShiftCnt(b any) any {
 	}
 }
 
-// Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env).
-func xaAirRtSBindings(bs any, env any, acc any) any {
+// Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
+func xaAirRtSBindings(bs any, env any, fs any, acc any, names any) any {
 	if (bs == nil) {
-		return alCons(reverse(acc), env)
+		return []any{reverse(acc), env, fs, names}
 	} else {
 		b := alHead(bs)
 		valid := func() any { if (alTruthy(xaAirRtSFormP(b, 3)) && alEq(nth(1, b), alSym("i64"))) { return true }; return func() any { panic("Alien-S: expected (name i64 initializer)") }() }()
 		nm := xaAirRtSName(alHead(b))
-		init := xaAirRtSExpr(nth(2, b), alSym("i64"), env)
-		return xaAirRtSBindings(alTail(bs), xaSbPut(nm, alSym("i64"), env), alCons([]any{alHead(b), alSym("i64"), init}, acc))
+		init := xaAirRtSExpr(nth(2, b), alSym("i64"), env, fs)
+		return xaAirRtSBindings(alTail(bs), xaSbPut(nm, alSym("i64"), env), xaAirRtSAssign(fs, nm, nth(2, b), env), alCons([]any{alHead(b), alSym("i64"), init}, acc), alCons(nm, names))
 	}
 }
 
 // Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
-func xaAirRtSLetBindings(bs any, outerEnv any, bodyEnv any, seen any, acc any) any {
+// Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
+// Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
+func xaAirRtSLetBindings(bs any, outerEnv any, bodyEnv any, fs0 any, fs any, seen any, acc any, syms any) any {
 	if (bs == nil) {
-		return alCons(reverse(acc), bodyEnv)
+		return []any{reverse(acc), bodyEnv, fs, xaAirRtSSymNames(syms, nil)}
 	} else {
 		b := alHead(bs)
 		valid := func() any { if (alTruthy(xaAirRtSFormP(b, 3)) && alEq(nth(1, b), alSym("i64"))) { return true }; return func() any { panic("Alien-S: expected (name i64 initializer)") }() }()
 		nm := xaAirRtSName(alHead(b))
 		dup := func() any { if (xaSbGet(nm, seen) == nil) { return true }; return func() any { panic(alCat("Alien-S: duplicate let binding ", nm)) }() }()
-		init := xaAirRtSExpr(nth(2, b), alSym("i64"), outerEnv)
-		return xaAirRtSLetBindings(alTail(bs), outerEnv, xaSbPut(nm, alSym("i64"), bodyEnv), xaSbPut(nm, true, seen), alCons([]any{alHead(b), alSym("i64"), init}, acc))
+		init := xaAirRtSExpr(nth(2, b), alSym("i64"), outerEnv, fs0)
+		fs1 := func() any { if alTruthy(xaAirRtSMentionsP([]any{nth(2, b)}, syms)) { return xaAirRtSElim(fs, nm) }; return xaAirRtSAssign(fs, nm, nth(2, b), outerEnv) }()
+		return xaAirRtSLetBindings(alTail(bs), outerEnv, xaSbPut(nm, alSym("i64"), bodyEnv), fs0, fs1, xaSbPut(nm, true, seen), alCons([]any{alHead(b), alSym("i64"), init}, acc), alCons(alHead(b), syms))
 	}
 }
 
-// Expands a list of typed Alien-S statements in order under env.
-func xaAirRtSStmts(xs any, env any, acc any) any {
-	if (xs == nil) {
-		return reverse(acc)
+// Converts bound symbols to their name strings.
+func xaAirRtSSymNames(syms any, acc any) any {
+	if (syms == nil) {
+		return acc
 	} else {
-		s := xaAirRtSStmt(alHead(xs), env)
-		return xaAirRtSStmts(alTail(xs), env, alCons(s, acc))
+		return xaAirRtSSymNames(alTail(syms), alCons(symbolToString(alHead(syms)), acc))
 	}
 }
 
-// Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form.
-func xaAirRtSStmt(x any, env any) any {
+// Expands statements in order, threading facts; returns (stmts facts exits brk).
+// After a statement that never falls through, the rest is unreachable and keeps the earlier facts.
+func xaAirRtSStmts(xs any, env any, fs any, brk any, acc any, exits any) any {
+	if (xs == nil) {
+		return []any{reverse(acc), fs, exits, brk}
+	} else {
+		r := xaAirRtSStmt(alHead(xs), env, fs, brk)
+		return xaAirRtSStmts(alTail(xs), env, func() any { if alTruthy(nth(2, r)) { return fs }; return nth(1, r) }(), nth(3, r), alCons(nth(0, r), acc), alOr(exits, func() any { return nth(2, r) }))
+	}
+}
+
+// Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
+func xaAirRtSScope(head any, b any, body any, brk any) any {
+	r := xaAirRtSStmts(body, nth(1, b), nth(2, b), brk, nil, nil)
+	names := nth(3, b)
+	return []any{alCons(head, alCons(nth(0, b), nth(0, r))), xaAirRtSElimAll(nth(1, r), names), nth(2, r), xaAirRtSBrkElim(nth(3, r), brk, names, nil)}
+}
+
+// Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt.
+func xaAirRtSArm(x any, env any, fs any, brk any) any {
+	r := xaAirRtSStmts([]any{x}, env, fs, brk, nil, nil)
+	return []any{alHead(nth(0, r)), nth(1, r), nth(2, r), nth(3, r)}
+}
+
+// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+func xaAirRtSWhileFix(x any, env any, base any, cands any, brk any) any {
+	head := xaAirRtSFactAddAll(base, cands)
+	c := xaAirRtSExpr(nth(1, x), alSym("bool"), env, head)
+	r := xaAirRtSStmts(alTail(alTail(x)), env, xaAirRtSCondFacts(nth(1, x), true, env, head), nil, nil, nil)
+	kept := func() any { if alTruthy(nth(2, r)) { return cands }; return xaAirRtSProvable(nth(1, r), cands, nil) }()
+	if (xaListLen(kept) < xaListLen(cands)) {
+		return xaAirRtSWhileFix(x, env, base, kept, brk)
+	} else {
+		return []any{alCons(alSym("while"), alCons(c, nth(0, r))), xaAirRtSJoinAll(nth(3, r), xaAirRtSCondFacts(nth(1, x), nil, env, head)), nil, brk}
+	}
+}
+
+// Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
+// of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
+func xaAirRtSStmt(x any, env any, fs any, brk any) any {
 	if (!(pairp(x) && alTruthy(xaAirProperListP(x)))) {
 		panic("Alien-S: expected a statement")
 	} else {
 		op := alHead(x)
 		n := xaListLen(x)
 		if (alEq(op, alSym("return")) && (n == 2)) {
-			return []any{alSym("ret"), xaAirRtSExpr(nth(1, x), alSym("i64"), env)}
+			return []any{[]any{alSym("ret"), xaAirRtSExpr(nth(1, x), alSym("i64"), env, fs)}, fs, true, brk}
 		} else if (alEq(op, alSym("set!")) && (n == 3)) {
 			v := nth(1, x)
 			if alEq(xaAirRtSBinding(v, env), alSym("i64")) {
-				return []any{alSym("set!"), v, xaAirRtSExpr(nth(2, x), alSym("i64"), env)}
+				return []any{[]any{alSym("set!"), v, xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)}, xaAirRtSAssign(fs, symbolToString(v), nth(2, x), env), nil, brk}
 			} else {
 				panic("Alien-S: slice parameters cannot be assigned")
 			}
 		} else if (alEq(op, alSym("put!")) && (n == 4)) {
 			sl := xaAirRtSMutSlice(nth(1, x), env)
-			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env)
-			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env)
-			return []any{alSym("xa-s-byte-put"), alHead(sl), nth(1, sl), idx, val}
+			idx := xaAirRtSExpr(nth(2, x), alSym("i64"), env, fs)
+			val := xaAirRtSExpr(nth(3, x), alSym("i64"), env, fs)
+			mode := xaAirRtSCheckMode(nth(2, x), sl, 1, env, fs)
+			return []any{[]any{alSym("xa-s-byte-put"), mode, alHead(sl), nth(1, sl), idx, val}, fs, nil, brk}
+		} else if (alEq(op, alSym("break")) && (n == 1)) {
+			if alEq(brk, alSym("none")) {
+				panic("Alien-S: break outside while")
+			} else {
+				return []any{[]any{alSym("break")}, fs, true, alCons(fs, brk)}
+			}
 		} else if (alEq(op, alSym("let")) && (n >= 3) && alTruthy(xaAirProperListP(nth(1, x)))) {
-			b := xaAirRtSLetBindings(nth(1, x), env, env, map[any]any{}, nil)
-			return alCons(alSym("let"), alCons(alHead(b), xaAirRtSStmts(alTail(alTail(x)), alTail(b), nil)))
+			return xaAirRtSScope(alSym("let"), xaAirRtSLetBindings(nth(1, x), env, env, fs, fs, map[any]any{}, nil, nil), alTail(alTail(x)), brk)
 		} else if (alEq(op, alSym("let*")) && (n >= 3) && alTruthy(xaAirProperListP(nth(1, x)))) {
-			b := xaAirRtSBindings(nth(1, x), env, nil)
-			return alCons(alSym("let*"), alCons(alHead(b), xaAirRtSStmts(alTail(alTail(x)), alTail(b), nil)))
+			return xaAirRtSScope(alSym("let*"), xaAirRtSBindings(nth(1, x), env, fs, nil, nil), alTail(alTail(x)), brk)
 		} else if (alEq(op, alSym("if")) && ((n == 3) || (n == 4))) {
-			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env)
-			arms := xaAirRtSStmts(alTail(alTail(x)), env, nil)
-			return alCons(alSym("if"), alCons(c, arms))
+			c := xaAirRtSExpr(nth(1, x), alSym("bool"), env, fs)
+			rt := xaAirRtSArm(nth(2, x), env, xaAirRtSCondFacts(nth(1, x), true, env, fs), brk)
+			fe := xaAirRtSCondFacts(nth(1, x), nil, env, fs)
+			re := func() any { if (n == 4) { return xaAirRtSArm(nth(3, x), env, fe, nth(3, rt)) }; return []any{nil, fe, nil, nth(3, rt)} }()
+			ext := nth(2, rt)
+			exe := nth(2, re)
+			return []any{func() any { if (n == 4) { return []any{alSym("if"), c, nth(0, rt), nth(0, re)} }; return []any{alSym("if"), c, nth(0, rt)} }(), func() any {
+	if (alTruthy(ext) && alTruthy(exe)) {
+		return fs
+	} else if alTruthy(ext) {
+		return nth(1, re)
+	} else if alTruthy(exe) {
+		return nth(1, rt)
+	} else {
+		return xaAirRtSJoin(nth(1, rt), nth(1, re))
+	}
+}(), alAnd(ext, func() any { return exe }), nth(3, re)}
 		} else if (alEq(op, alSym("while")) && (n >= 3)) {
-			return alCons(alSym("while"), alCons(xaAirRtSExpr(nth(1, x), alSym("bool"), env), xaAirRtSStmts(alTail(alTail(x)), env, nil)))
+			assigned := xaAirRtSAssigned(alTail(alTail(x)), nil)
+			return xaAirRtSWhileFix(x, env, xaAirRtSElimAll(fs, assigned), xaAirRtSLoopCands(assigned, fs, assigned, nil), brk)
 		} else if alEq(op, alSym("progn")) {
-			return alCons(alSym("progn"), xaAirRtSStmts(alTail(x), env, nil))
+			r := xaAirRtSStmts(alTail(x), env, fs, brk, nil, nil)
+			return []any{alCons(alSym("progn"), nth(0, r)), nth(1, r), nth(2, r), nth(3, r)}
 		} else {
 			panic("Alien-S: unsupported statement or wrong operand count")
 		}
@@ -874,7 +1772,9 @@ func xaAirRtSExpand(form any) any {
 	} else {
 		name := xaAirRtSName(nth(1, form))
 		p := xaAirRtSParams(nth(2, form), map[any]any{}, nil, nil)
-		body := xaAirRtSStmts(alTail(alTail(alTail(alTail(alTail(form))))), nth(0, p), nil)
+		src := alTail(alTail(alTail(alTail(alTail(form)))))
+		env := xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2, form), nil)), nth(0, p))
+		body := nth(0, xaAirRtSStmts(src, env, nil, alSym("none"), nil, nil))
 		ptrs := nth(2, p)
 		stmts := func() any { if (ptrs == nil) { return body }; return []any{alCons(alSym("let"), alCons(ptrs, body))} }()
 		return append([]any{alSym("routine"), name, nth(1, p), alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard")}}, stmts)
@@ -1444,50 +2344,87 @@ func xaAirRtApplyUnop(hd any, pairOp any, st any) any {
 	}
 }
 
-// Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
-// (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
-func xaAirRtSByteAt(ptr any, len_2 any, idx any, st any) any {
-	neg := xaAirRtEmit1("neg_", "b1", "l.lt", []any{idx, []any{alSym("imm-i"), 0}}, st)
-	err := xaAirRtFreshBlk("soob_", alTail(neg))
-	upper := xaAirRtFreshBlk("supper_", alTail(err))
-	ok := xaAirRtFreshBlk("sat_", alTail(upper))
-	errRef := []any{alSym("blk-ref"), alHead(err), nil}
-	negBr := xaAirMkTerm("br", []any{alHead(alHead(neg)), errRef, []any{alSym("blk-ref"), alHead(upper), nil}}, nil, nil)
-	st1 := xaAirRtCloseBlk(negBr, alTail(ok))
-	st2 := xaAirRtOpenBlk(alHead(upper), nil, nil, st1)
-	end := xaAirRtEmit1("end_", "b1", "l.ge", []any{idx, len_2}, st2)
-	endBr := xaAirMkTerm("br", []any{alHead(alHead(end)), errRef, []any{alSym("blk-ref"), alHead(ok), nil}}, nil, nil)
-	st3 := xaAirRtCloseBlk(endBr, alTail(end))
-	st4 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, st3)
-	st5 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), st4)
-	st6 := xaAirRtOpenBlk(alHead(ok), nil, nil, st5)
-	byte_2 := xaAirRtEmit1("ld_", "i8", "l.load", []any{[]any{alSym("imm-type"), "i8"}, ptr, idx}, st6)
+// Emits `opc a b` (true means out of bounds) in the open block and closes it with a branch to err-ref
+// or a fresh continuation block; returns (continuation-block . st) with the continuation still unopened.
+func xaAirRtSGuard(opc any, a any, b any, errRef any, st any) any {
+	c := xaAirRtEmit1("ck_", "b1", opc, []any{a, b}, st)
+	nx := xaAirRtFreshBlk("sck_", alTail(c))
+	br := xaAirMkTerm("br", []any{alHead(alHead(c)), errRef, []any{alSym("blk-ref"), alHead(nx), nil}}, nil, nil)
+	return alCons(alHead(nx), xaAirRtCloseBlk(br, alTail(nx)))
+}
+
+// Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+// Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
+func xaAirRtSGuardsLoop(specs any, tmp any, errRef any, nxt any, st any) any {
+	if (specs == nil) {
+		return alCons(nxt, st)
+	} else {
+		st1 := func() any { if (nxt == nil) { return st }; return xaAirRtOpenBlk(nxt, nil, nil, st) }()
+		sp := alHead(specs)
+		if alEqual(alHead(sp), "sub8") {
+			r := xaAirRtEmit1("lm_", "i64", "l.sub", []any{nth(1, sp), []any{alSym("imm-i"), 8}}, st1)
+			return xaAirRtSGuardsLoop(alTail(specs), alHead(alHead(r)), errRef, nil, alTail(r))
+		} else {
+			g := xaAirRtSGuard(alHead(sp), nth(1, sp), func() any { if alEq(nth(2, sp), alSym("tmp")) { return tmp }; return nth(2, sp) }(), errRef, st1)
+			return xaAirRtSGuardsLoop(alTail(specs), tmp, errRef, alHead(g), alTail(g))
+		}
+	}
+}
+
+// Emits typed Alien-S bounds guards (ending in a guard), one shared cold `trap bounds` block, and
+// opens the in-bounds continuation block.
+func xaAirRtSGuarded(specs any, st any) any {
+	chk := func() any { if (specs == nil) { return func() any { panic("xa-air-rt: checked access without guards") }() }; return true }()
+	err := xaAirRtFreshBlk("soob_", st)
+	r := xaAirRtSGuardsLoop(specs, nil, []any{alSym("blk-ref"), alHead(err), nil}, nil, alTail(err))
+	st1 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, alTail(r))
+	st2 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), st1)
+	return xaAirRtOpenBlk(alHead(r), nil, nil, st2)
+}
+
+// Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+// "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
+// rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
+// traps and then idx u> len - 8 rejects both negative and too-large idx.
+func xaAirRtSIdxSpecs(mode any, len_2 any, idx any, w any) any {
+	neg := []any{"l.lt", idx, []any{alSym("imm-i"), 0}}
+	hasEnd := (alEqual(mode, "both") || alEqual(mode, "end"))
+	if (!(alTruthy(hasEnd) || alEqual(mode, "neg") || alEqual(mode, "none"))) {
+		panic(alCat("xa-air-rt: unknown typed Alien-S check mode ", alStr(mode)))
+	} else if ((w == 8) && alTruthy(hasEnd)) {
+		return []any{[]any{"l.lt", len_2, []any{alSym("imm-i"), 8}}, []any{"sub8", len_2}, []any{"l.ugt", idx, alSym("tmp")}}
+	} else if alEqual(mode, "none") {
+		return nil
+	} else if (w == 8) {
+		return []any{neg}
+	} else if alEqual(mode, "both") {
+		return []any{neg, []any{"l.ge", idx, len_2}}
+	} else if alEqual(mode, "end") {
+		return []any{[]any{"l.ge", idx, len_2}}
+	} else {
+		return []any{neg}
+	}
+}
+
+// Checked byte read for typed Alien-S `at`: emits the index guards mode requires, then zero-extends the byte.
+func xaAirRtSByteAt(mode any, ptr any, len_2 any, idx any, st any) any {
+	st1 := xaAirRtSGuarded(xaAirRtSIdxSpecs(mode, len_2, idx, 1), st)
+	byte_2 := xaAirRtEmit1("ld_", "i8", "l.load", []any{[]any{alSym("imm-type"), "i8"}, ptr, idx}, st1)
 	return xaAirRtEmit1("cv_", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, alHead(alHead(byte_2))}, alTail(byte_2))
 }
 
-// Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
-// or value outside 0..255 (unsigned > 255) before truncating and storing i8.
-func xaAirRtSBytePut(ptr any, len_2 any, idx any, val any, st any) any {
-	neg := xaAirRtEmit1("neg_", "b1", "l.lt", []any{idx, []any{alSym("imm-i"), 0}}, st)
-	err := xaAirRtFreshBlk("soob_", alTail(neg))
-	upper := xaAirRtFreshBlk("supper_", alTail(err))
-	rng := xaAirRtFreshBlk("srng_", alTail(upper))
-	ok := xaAirRtFreshBlk("sput_", alTail(rng))
-	errRef := []any{alSym("blk-ref"), alHead(err), nil}
-	negBr := xaAirMkTerm("br", []any{alHead(alHead(neg)), errRef, []any{alSym("blk-ref"), alHead(upper), nil}}, nil, nil)
-	st1 := xaAirRtCloseBlk(negBr, alTail(ok))
-	st2 := xaAirRtOpenBlk(alHead(upper), nil, nil, st1)
-	end := xaAirRtEmit1("end_", "b1", "l.ge", []any{idx, len_2}, st2)
-	endBr := xaAirMkTerm("br", []any{alHead(alHead(end)), errRef, []any{alSym("blk-ref"), alHead(rng), nil}}, nil, nil)
-	st3 := xaAirRtCloseBlk(endBr, alTail(end))
-	st4 := xaAirRtOpenBlk(alHead(rng), nil, nil, st3)
-	badv := xaAirRtEmit1("rng_", "b1", "l.ugt", []any{val, []any{alSym("imm-i"), 255}}, st4)
-	rngBr := xaAirMkTerm("br", []any{alHead(alHead(badv)), errRef, []any{alSym("blk-ref"), alHead(ok), nil}}, nil, nil)
-	st5 := xaAirRtCloseBlk(rngBr, alTail(badv))
-	st6 := xaAirRtOpenBlk(alHead(err), nil, []any{"cold"}, st5)
-	st7 := xaAirRtCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "bounds"}}, nil, nil), st6)
-	st8 := xaAirRtOpenBlk(alHead(ok), nil, nil, st7)
-	bval := xaAirRtEmit1("cv_", "i8", "l.trunc", []any{[]any{alSym("imm-type"), "i8"}, val}, st8)
+// Checked little-endian 8-byte read for typed Alien-S `load-u64` (unaligned; both targets are little-endian).
+func xaAirRtSLoadU64(mode any, ptr any, len_2 any, idx any, st any) any {
+	st1 := xaAirRtSGuarded(xaAirRtSIdxSpecs(mode, len_2, idx, 8), st)
+	return xaAirRtEmit1("ld_", "i64", "l.load", []any{[]any{alSym("imm-type"), "i64"}, ptr, idx}, st1)
+}
+
+// Checked byte store for typed Alien-S `put!`: the index guards mode requires, then a value guard
+// (unsigned val > 255) before truncating and storing i8.
+func xaAirRtSBytePut(mode any, ptr any, len_2 any, idx any, val any, st any) any {
+	specs := xaAppendFast(xaAirRtSIdxSpecs(mode, len_2, idx, 1), []any{[]any{"l.ugt", val, []any{alSym("imm-i"), 255}}})
+	st1 := xaAirRtSGuarded(specs, st)
+	bval := xaAirRtEmit1("cv_", "i8", "l.trunc", []any{[]any{alSym("imm-type"), "i8"}, val}, st1)
 	return xaAirRtEmit0("l.store", []any{[]any{alSym("imm-type"), "i8"}, ptr, idx, alHead(alHead(bval))}, alTail(bval))
 }
 
@@ -1519,7 +2456,9 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 	} else if alEqual(kind, alSym("fma")) {
 		return xaAirRtEmit1("fm_", extra, "l.fma", []any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
 	} else if alEqual(kind, alSym("s-byte-at")) {
-		return xaAirRtSByteAt(alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
+		return xaAirRtSByteAt(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
+	} else if alEqual(kind, alSym("s-load-u64")) {
+		return xaAirRtSLoadU64(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
 	} else if alEqual(kind, alSym("load")) {
 		return xaAirRtEmit1("ld_", extra, "l.load", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals))}, st)
 	} else if alEqual(kind, alSym("load-acq")) {
@@ -1572,7 +2511,7 @@ func xaAirRtCollectOps(vals any, acc any) any {
 // Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 	if alEqual(kind, alSym("s-byte-put")) {
-		return xaAirRtSBytePut(alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), alHead(nth(3, vals)), st)
+		return xaAirRtSBytePut(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), alHead(nth(3, vals)), st)
 	} else if alEqual(kind, alSym("store")) {
 		return xaAirRtEmit0("l.store", []any{[]any{alSym("imm-type"), extra}, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))}, st)
 	} else if alEqual(kind, alSym("store-rel")) {
@@ -1638,7 +2577,9 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 		h := xaSbGet(fnm, xaAirRtStSigs(st))
 		rets := func() any { if (h == nil) { return nil }; return alTail(h) }()
 		ops := xaAirRtCollectOps(vals, nil)
-		if pairp(rets) {
+		if alTruthy(xaAirRtNogcExtP(fnm)) {
+			return xaAirRtEmit0Attrs("call.rt", alCons([]any{alSym("imm-sym"), fnm}, ops), []any{[]any{"nogc", true}, []any{"eff", 3}}, st)
+		} else if pairp(rets) {
 			return alTail(xaAirRtEmit1("cv_", alHead(rets), "call", alCons([]any{alSym("imm-sym"), fnm}, ops), st))
 		} else {
 			return xaAirRtEmit0("call", alCons([]any{alSym("imm-sym"), fnm}, ops), st)
@@ -1649,7 +2590,12 @@ func xaAirRtFinishStmtCall(kind any, extra any, vals any, st any) any {
 	} else if alEqual(kind, alSym("ret")) {
 		return xaAirRtCloseBlk(xaAirMkTerm("ret", xaAirRtCollectOps(vals, nil), nil, nil), st)
 	} else if alEqual(kind, alSym("tailcall")) {
-		return xaAirRtCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), extra}, xaAirRtCollectOps(vals, nil)), nil, nil), st)
+		ops := xaAirRtCollectOps(vals, nil)
+		if alTruthy(xaAirRtNogcExtP(extra)) {
+			return xaAirRtCloseBlk(xaAirMkTerm("tailcall.rt", alCons([]any{alSym("imm-sym"), extra}, ops), nil, []any{[]any{"nogc", true}, []any{"eff", 3}}), st)
+		} else {
+			return xaAirRtCloseBlk(xaAirMkTerm("tailcall", alCons([]any{alSym("imm-sym"), extra}, ops), nil, nil), st)
+		}
 	} else if alEqual(kind, alSym("tailcall-clo")) {
 		return xaAirRtCloseBlk(xaAirMkTerm("tailcall.clo", xaAirRtCollectOps(vals, nil), nil, nil), st)
 	} else {
@@ -2160,7 +3106,9 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 				return xaAirRtStepCond(ce, thenB, nil, elseB, nil, alCons([]any{alSym("k-if-expr-enter"), te, ee, preSids, preVals, thenB, elseB}, kstk), alTail(bre))
 			}
 		} else if alEqual(hd, "xa-s-byte-at") {
-			return xaAirRtEvalArgs(alSym("s-byte-at"), nil, alTail(form), nil, kstk, st)
+			return xaAirRtEvalArgs(alSym("s-byte-at"), xaAirRtKwStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
+		} else if alEqual(hd, "xa-s-load-u64") {
+			return xaAirRtEvalArgs(alSym("s-load-u64"), xaAirRtKwStr(nth(1, form)), alTail(alTail(form)), nil, kstk, st)
 		} else if alEqual(hd, "load") {
 			mty := xaAirRtParseTy(nth(1, form))
 			fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
@@ -2332,7 +3280,7 @@ func xaAirRtStepStmt(form any, kstk any, st any) any {
 		} else if alEqual(hd, "tailcall-clo") {
 			return xaAirRtEvalArgs(alSym("tailcall-clo"), nil, alTail(form), true, kstk, st)
 		} else if alEqual(hd, "xa-s-byte-put") {
-			return xaAirRtEvalArgs(alSym("s-byte-put"), nil, alTail(form), true, kstk, st)
+			return xaAirRtEvalArgs(alSym("s-byte-put"), xaAirRtKwStr(nth(1, form)), alTail(alTail(form)), true, kstk, st)
 		} else if alEqual(hd, "store") {
 			mty := xaAirRtParseTy(nth(1, form))
 			fm := xaAirRtFoldMem(mty, nth(2, form), nth(3, form))
@@ -2480,7 +3428,7 @@ func xaAirRtLowerModOpts(name any, forms any, target any, fixEffP any) any {
 	mn := xaAirRtLblStr(name)
 	sigs := xaAirRtScanModSigs(forms, xaAirRtDefaultSigs())
 	df := xaAirRtLowerModItems(forms, target, sigs, nil, nil)
-	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffects(alTail(df)) }; return alTail(df) }()
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(alTail(df), true) }; return alTail(df) }()
 	return xaAirMkMod(mn, alHead(df), fns, []any{"privileged"})
 }
 
@@ -2713,7 +3661,8 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
 	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
 	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
-	return xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_9)
 }
 
 // Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -2771,14 +3720,15 @@ func xaAirRtBcloAddSpecs(specs any, m any) any {
 
 // Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
 func xaAirRtBcloTable() any {
-	m0 := xaAirRtBcloAddSpecs([]any{[]any{"cons", 2}, []any{"car", 1}, []any{"cdr", 1}, []any{"cadr", 1}, []any{"cddr", 1}, []any{"caar", 1}, []any{"cdar", 1}, []any{"list", -1}, []any{"null", 1}, []any{"not", 1}, []any{"pairp", 1}, []any{"symbolp", 1}, []any{"stringp", 1}, []any{"numberp", 1}, []any{"functionp", 1}, []any{"eq", 2}, []any{"equal", 2}, []any{"append", -1}, []any{"reverse", 1}, []any{"length", 1}, []any{"nth", 2}, []any{"elt", 2}, []any{"assoc", 2}, []any{"member", 2}, []any{"add", -1}, []any{"sub", -1}, []any{"mul", -1}, []any{"div", 2, "rt_div2"}, []any{"mod", 2, "rt_mod2"}, []any{"lt", 2}, []any{"gt", 2}, []any{"le", 2}, []any{"ge", 2}, []any{"num_eq", 2}, []any{"string_length", 1}, []any{"string_ref", 2}, []any{"substring", 3}, []any{"string_append", -1}, []any{"string_downcase", 1}, []any{"char_code", 1}, []any{"string_to_symbol", 1}, []any{"symbol_to_string", 1}, []any{"string_to_number", 1}, []any{"number_to_string", 1}, []any{"funcall", -1}, []any{"apply", -1}, []any{"read_file", 1}, []any{"write_file", 2}, []any{"read_line", 0}, []any{"cli_args", 0}, []any{"format_sexp", 1}, []any{"format_program", 1}, []any{"parse_lisp", 1}, []any{"print", -1}, []any{"print_err", -1}, []any{"xa_try", 1}, []any{"error", -1}, []any{"vec", -1}, []any{"vec_ref", 2}, []any{"vec_set", 3}, []any{"vec_len", 1}, []any{"vecp", 1}, []any{"make_map", 0}, []any{"map_get", 2}, []any{"map_put", 3}, []any{"map_has", 2}, []any{"map_del", 2}, []any{"map_len", 1}, []any{"map_keys", 1}, []any{"mapp", 1}, []any{"bytes_byte", 1}, []any{"bytes_u32", 1}, []any{"bytes_u64", 1}, []any{"bytes_concat", 1}, []any{"bytes_patch_u32", 3}, []any{"bytes_write_file", 3}, []any{"spawn", 2}, []any{"self", 0}, []any{"pidp", 1}, []any{"send", 2}, []any{"recv", 0}, []any{"recv_timeout", 1}, []any{"recv_mbox_raw", 1}, []any{"recv_deadline", 1}, []any{"recv_stash_put", 1}, []any{"recv_stash_take", 0}, []any{"monitor", 1}, []any{"node_listen", 2}, []any{"node_connect", 3}, []any{"make_pid", 2}, []any{"char_code_at", 2}, []any{"string_eq_at", 3}, []any{"string_find", 3}, []any{"string_join", 2}, []any{"xa_jit_call", 3}, []any{"xa_jit_sandbox", -1}, []any{"fx_add", 2}, []any{"fx_sub", -1, "rt_b_fx_sub_v"}, []any{"fx_mul", 2}, []any{"fx_div", 2}, []any{"fx_mod", 2}, []any{"fx_lt", 2}, []any{"fx_gt", 2}, []any{"fx_le", 2}, []any{"fx_ge", 2}, []any{"fx_eq", 2}, []any{"fxand", 2}, []any{"fxor", 2}, []any{"fxxor", 2}, []any{"fxshl", 2}, []any{"fxshr", 2}, []any{"sys_argv", 0}, []any{"sys_stat", 1}, []any{"sys_lstat", 1}, []any{"sys_readlink", 1}, []any{"sys_getcwd", 0}, []any{"append_file", 2}, []any{"sys_mkdir", 1}, []any{"sys_rename", 2}, []any{"sys_unlink", 1}, []any{"sys_time_ns", 0}, []any{"sys_readdir", 1}, []any{"sys_exec", 2}, []any{"bytes_u32_at", 2}, []any{"bytes_u64_at", 2}, []any{"mmap_file", 1}, []any{"f64_vec_axpy", 3}, []any{"xa_jit_sandbox_stats", -1}, []any{"unix_listen", 1}, []any{"unix_accept", 1}, []any{"unix_connect", 1}, []any{"unix_read_line_bounded", 3}, []any{"unix_read_line", 1}, []any{"unix_write_bounded", 3}, []any{"unix_write", 2}, []any{"unix_close", 1}, []any{"write_elf_raw", 2}}, map[any]any{})
+	m0 := xaAirRtBcloAddSpecs([]any{[]any{"cons", 2}, []any{"car", 1}, []any{"cdr", 1}, []any{"cadr", 1}, []any{"cddr", 1}, []any{"caar", 1}, []any{"cdar", 1}, []any{"list", -1}, []any{"null", 1}, []any{"not", 1}, []any{"pairp", 1}, []any{"symbolp", 1}, []any{"stringp", 1}, []any{"numberp", 1}, []any{"functionp", 1}, []any{"eq", 2}, []any{"equal", 2}, []any{"append", -1}, []any{"reverse", 1}, []any{"length", 1}, []any{"nth", 2}, []any{"elt", 2}, []any{"assoc", 2}, []any{"member", 2}, []any{"add", -1}, []any{"sub", -1}, []any{"mul", -1}, []any{"div", 2, "rt_div2"}, []any{"mod", 2, "rt_mod2"}, []any{"lt", 2}, []any{"gt", 2}, []any{"le", 2}, []any{"ge", 2}, []any{"num_eq", 2}, []any{"string_length", 1}, []any{"string_ref", 2}, []any{"substring", 3}, []any{"string_append", -1}, []any{"string_downcase", 1}, []any{"char_code", 1}, []any{"string_to_symbol", 1}, []any{"symbol_to_string", 1}, []any{"string_to_number", 1}, []any{"number_to_string", 1}, []any{"funcall", -1}, []any{"apply", -1}, []any{"read_file", 1}, []any{"write_file", 2}, []any{"read_line", 0}, []any{"cli_args", 0}, []any{"format_sexp", 1}, []any{"format_program", 1}, []any{"parse_lisp", 1}, []any{"print", -1}, []any{"print_err", -1}, []any{"xa_try", 1}, []any{"error", -1}, []any{"vec", -1}, []any{"vec_ref", 2}, []any{"vec_set", 3}, []any{"vec_len", 1}, []any{"vecp", 1}, []any{"make_map", 0}, []any{"map_get", 2}, []any{"map_put", 3}, []any{"map_has", 2}, []any{"map_del", 2}, []any{"map_len", 1}, []any{"map_keys", 1}, []any{"mapp", 1}, []any{"bytes_byte", 1}, []any{"bytes_u32", 1}, []any{"bytes_u64", 1}, []any{"bytes_concat", 1}, []any{"bytes_patch_u32", 3}, []any{"bytes_write_file", 3}, []any{"spawn", 2}, []any{"self", 0}, []any{"pidp", 1}, []any{"send", 2}, []any{"recv", 0}, []any{"recv_timeout", 1}, []any{"recv_mbox_raw", 1}, []any{"recv_deadline", 1}, []any{"recv_stash_put", 1}, []any{"recv_stash_take", 0}, []any{"monitor", 1}, []any{"node_listen", 2}, []any{"node_connect", 3}, []any{"make_pid", 2}, []any{"char_code_at", 2}, []any{"string_eq_at", 3}, []any{"string_find", 3}, []any{"string_join", 2}, []any{"xa_jit_call", 3}, []any{"xa_jit_sandbox", -1}, []any{"fx_add", 2}, []any{"fx_sub", -1, "rt_b_fx_sub_v"}, []any{"fx_mul", 2}, []any{"fx_div", 2}, []any{"fx_mod", 2}, []any{"fx_lt", 2}, []any{"fx_gt", 2}, []any{"fx_le", 2}, []any{"fx_ge", 2}, []any{"fx_eq", 2}, []any{"fxand", 2}, []any{"fxor", 2}, []any{"fxxor", 2}, []any{"fxshl", 2}, []any{"fxshr", 2}, []any{"sys_argv", 0}, []any{"sys_stat", 1}, []any{"sys_lstat", 1}, []any{"sys_readlink", 1}, []any{"sys_getcwd", 0}, []any{"append_file", 2}, []any{"sys_mkdir", 1}, []any{"sys_rename", 2}, []any{"sys_unlink", 1}, []any{"sys_time_ns", 0}, []any{"sys_readdir", 1}, []any{"sys_exec", 2}, []any{"proc_spawn", 1}, []any{"proc_write", 2}, []any{"proc_read_line", 1}, []any{"proc_wait", 1}, []any{"bytes_u32_at", 2}, []any{"bytes_u64_at", 2}, []any{"mmap_file", 1}, []any{"f64_vec_axpy", 3}, []any{"xa_jit_sandbox_stats", -1}, []any{"unix_listen", 1}, []any{"unix_accept", 1}, []any{"unix_connect", 1}, []any{"unix_read_line_bounded", 3}, []any{"unix_read_line", 1}, []any{"unix_write_bounded", 3}, []any{"unix_write", 2}, []any{"unix_close", 1}, []any{"write_elf_raw", 2}}, map[any]any{})
 	m1 := xaAirRtBcloAddSpecs([]any{[]any{"bytes_skip_ws", 2}, []any{"bytes_scan_atom", 2}, []any{"bytes_find_byte", 3}, []any{"bytes_i64_at", 2}, []any{"slice", 3}, []any{"slicep", 1}, []any{"slice_len", 1}, []any{"slice_ref", 2}, []any{"slice_to_string", 1}, []any{"slice_to_symbol", 1}, []any{"slice_eq", 2}, []any{"map_from_pairs", 1}, []any{"map_merge", 2}, []any{"f64_vec_from_list", 1}, []any{"f64_vec_len", 1}, []any{"f64_vec_ref", 2}, []any{"f64_vec_dot", 2}, []any{"f64", 1}, []any{"f64_to_int", 1}, []any{"f64_to_str", 1}, []any{"f64p", 1}, []any{"f64_add", 2}, []any{"f64_sub", 2}, []any{"f64_mul", 2}, []any{"f64_div", 2}, []any{"f64_sqrt", 1}, []any{"f64_lt", 2}, []any{"f64_gt", 2}, []any{"f64_eq", 2}, []any{"pmap", 2}, []any{"len", 1}, []any{"at", 2}, []any{"put", 3}, []any{"str", 1}, []any{"sym", 1}, []any{"int", 1}, []any{"i64_vecp", 1}, []any{"i64_vec_len", 1}, []any{"i64_vec_make", 2}, []any{"i64_vec_from_list", 1}, []any{"i64_vec_ref", 2}, []any{"i64_vec_set", 3}, []any{"i64_vec_sum", 1}, []any{"f64_vec_add", 2}, []any{"f64_vec_mul", 2}, []any{"f64_vec_scale", 2}, []any{"f64_vec_sum", 1}, []any{"f64_vec_set", 3}, []any{"f32_vec_make", 2}, []any{"f32_vec_from_list", 1}, []any{"f32_vecp", 1}, []any{"f64_vecp", 1}, []any{"f32_vec_len", 1}, []any{"f32_vec_ref", 2}, []any{"f32_vec_set", 3}, []any{"f32_vec_dot", 2}, []any{"f32_vec_add", 2}, []any{"f32_vec_scale", 2}, []any{"f32_vec_sum", 1}, []any{"i32_vec_make", 2}, []any{"i32_vec_from_list", 1}, []any{"i32_vecp", 1}, []any{"i32_vec_len", 1}, []any{"i32_vec_ref", 2}, []any{"i32_vec_set", 3}, []any{"i32_vec_add", 2}, []any{"i32_vec_dot", 2}, []any{"i32_vec_sum", 1}, []any{"u8_vec_make", 2}, []any{"u8_vec_from_list", 1}, []any{"u8_vecp", 1}, []any{"u8_vec_len", 1}, []any{"u8_vec_ref", 2}, []any{"u8_vec_set", 3}, []any{"u8_vec_find", 3}, []any{"u8_vec_sum", 1}, []any{"pmap_vec", 2}, []any{"pfold", 4}, []any{"par_run", 1}, []any{"future", 1}, []any{"force", 1}, []any{"futurep", 1}, []any{"sha256", 1}, []any{"hmac_sha256", 2}, []any{"xa_jit_sandbox_isolated", -1}}, m0)
 	return m1
 }
 
-// Records a referenced builtin closure label once if present in the builtin-closure table.
+// Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
+// starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
 func xaAirRtAddBclo(lbl any, tbl any, seen any, acc any) any {
-	if (stringp(lbl) && (!(xaSbGet(lbl, tbl) == nil)) && (xaSbGet(lbl, seen) == nil)) {
+	if (stringp(lbl) && alTruthy(stringEqAt(lbl, 0, "rt_clo_")) && alTruthy(xaSbHasP(lbl, tbl)) && (!(alTruthy(xaSbHasP(lbl, seen))))) {
 		return alCons(xaSbPut(lbl, true, seen), alCons(lbl, acc))
 	} else {
 		return alCons(seen, acc)
@@ -3168,8 +4118,8 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_call_clo", acc))
 			} else if (alEqual(hd, "sdiv") || alEqual(hd, "udiv") || alEqual(hd, "srem") || alEqual(hd, "urem")) {
 				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_div_zero", acc))
-			} else if (alEqual(hd, "xa-s-byte-at") || alEqual(hd, "xa-s-byte-put")) {
-				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, alCons("rt_prim_oob", acc))
+			} else if (alEqual(hd, "xa-s-byte-at") || alEqual(hd, "xa-s-load-u64") || alEqual(hd, "xa-s-byte-put")) {
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(alTail(form)), rem), target, bcloTbl, alCons("rt_prim_oob", acc))
 			} else if alEqual(hd, "trap") {
 				kind := xaAirRtKwStr(nth(1, form))
 				return xaAirRtRawScanBody(rem, target, bcloTbl, alCons(func() any { if alEqual(kind, "user") { return "rt_b_error" }; return xaAirRtTrapLabel(kind) }(), acc))
@@ -3251,8 +4201,9 @@ func xaAirRtRawFilterForms(forms any, visited any, acc any) any {
 	}
 }
 
-// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
-func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
+// Pre-shakes raw merged runtime routines WITHOUT lowering them, returning (data kept-rforms sigs full-lbl-map)
+// so callers can lower the kept routines lazily (e.g. inside parallel codegen workers).
+func xaAirRtShakenRawFromRefs(target any, uRefs any, extraRoots any) any {
 	forms := xaAirRtFullMergedForms()
 	maps := xaAirRtRawBuildMapsAndLbls(forms, map[any]any{}, map[any]any{}, xaAirRtDefaultSigs(), nil, map[any]any{})
 	bodyM := nth(0, maps)
@@ -3265,9 +4216,83 @@ func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP
 	bcloTbl := xaAirRtBcloTable()
 	visited := xaAirRtRawWorklist(wl0, map[any]any{}, aliasM, bodyM, target, bcloTbl)
 	keptForms := xaAirRtRawFilterForms(forms, visited, nil)
-	df := xaAirRtLowerModItems(keptForms, target, sigs, nil, nil)
-	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffects(alTail(df)) }; return alTail(df) }()
-	return alCons(xaAirMkMod("xa_rt_full", alHead(df), fns, []any{"privileged"}), lblMap)
+	dr := xaAirRtSplitModItems(keptForms, nil, nil)
+	return []any{alHead(dr), alTail(dr), sigs, lblMap}
+}
+
+// Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+func xaAirRtShakenModFromRefsOpts(target any, uRefs any, extraRoots any, fixEffP any) any {
+	raw := xaAirRtShakenRawFromRefs(target, uRefs, extraRoots)
+	fns0 := xaAirRtLowerRoutines(nth(1, raw), target, nth(2, raw))
+	fns := func() any { if alTruthy(fixEffP) { return xaAirLFixEffectsOpts(fns0, true) }; return fns0 }()
+	return alCons(xaAirMkMod("xa_rt_full", nth(0, raw), fns, []any{"privileged"}), nth(3, raw))
+}
+
+// Splits the complete merged runtime WITHOUT lowering its routines, returning (data rforms sigs full-lbl-map);
+// lowering each rform with `xa-air-rt-lower-routine-sigs` reproduces `xa-air-rt-full-mod-and-lbl-map` exactly.
+func xaAirRtFullRawAndLblMap() any {
+	forms := xaAirRtFullMergedForms()
+	sigs := xaAirRtScanModSigs(forms, xaAirRtDefaultSigs())
+	dr := xaAirRtSplitModItems(forms, nil, nil)
+	return []any{alHead(dr), alTail(dr), sigs, xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(forms, map[any]any{}))}
+}
+
+// Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+func xaAirRtRformNamesMap(rforms any, m any) any {
+	if (rforms == nil) {
+		return m
+	} else {
+		nm := xaAirRtRoutineName(alHead(rforms))
+		return xaAirRtRformNamesMap(alTail(rforms), func() any { if stringp(nm) { return xaSbPut(nm, true, m) }; return m }())
+	}
+}
+
+// Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+// of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+func xaAirRtFnBcloList(fn any, tbl any) any {
+	blks := xaAirFnBlocks(fn)
+	return reverse(alTail(xaAirRtCollectBlksBclos(blks, 0, xaAirVNblks(blks), tbl, map[any]any{}, nil)))
+}
+
+// Per-function builtin-closure label lists for a lowered function list (module order).
+func xaAirRtFnsBcloLists(fns any, tbl any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtFnsBcloLists(alTail(fns), tbl, alCons(xaAirRtFnBcloList(alHead(fns), tbl), acc))
+	}
+}
+
+// Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+func xaAirRtMergeBcloList(xs any, seen any, acc any) any {
+	if (xs == nil) {
+		return alCons(seen, acc)
+	} else if alTruthy(xaSbHasP(alHead(xs), seen)) {
+		return xaAirRtMergeBcloList(alTail(xs), seen, acc)
+	} else {
+		return xaAirRtMergeBcloList(alTail(xs), xaSbPut(alHead(xs), true, seen), alCons(alHead(xs), acc))
+	}
+}
+
+// Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+// matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+func xaAirRtMergeFnBcloLists(lists any, seen any, acc any) any {
+	if (lists == nil) {
+		return alCons(seen, acc)
+	} else {
+		m := xaAirRtMergeBcloList(alHead(lists), seen, acc)
+		return xaAirRtMergeFnBcloLists(alTail(lists), alHead(m), alTail(m))
+	}
+}
+
+// Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+// (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+func xaAirRtBcloRefsFromFnLists(fnLists any, data any, cmod any, tbl any) any {
+	r0 := xaAirRtMergeFnBcloLists(fnLists, map[any]any{}, nil)
+	r1 := xaAirRtScanSexpBclos(data, tbl, alHead(r0), alTail(r0))
+	r2 := func() any { if (cmod == nil) { return r1 }; return xaAirRtScanSexpBclos(xaCmodXcmdata(cmod), tbl, alHead(r1), alTail(r1)) }()
+	r3 := func() any { if (cmod == nil) { return r2 }; return xaAirRtScanSexpBclos(xaCmodXcmquos(cmod), tbl, alHead(r2), alTail(r2)) }()
+	return reverse(alTail(r3))
 }
 
 func xaAirRtShakenModAndLblMapOpts(target any, userLmod any, extraRoots any, fixEffP any) any {
@@ -3302,8 +4327,8 @@ func xaAirRtJitSymsDedup(xs any, seen any, acc any) any {
 // Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
 func xaAirRtJitSymsFrom(lmap any) any {
 	bclo := xaAirRtBcloTable()
-	tramps := []any{"_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"}
-	globals := []any{"xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_has_avx2_fma"}
+	tramps := []any{"_start", "rt_gc_entry", "rt_call_clo", "rt_call_clo_vec", "rt_b_xa_try", "rt_unwind_return", "rt_bad_ret", "rt_try_catch", "rt_clone_thread", "rt_jit_invoke_tramp", "rt_sb_longjmp", "rt_sha256_blocks_shani", "rt_cons_slow", "rt_f64_xmm0_to_int", "rt_bytes_notstr", "rt_err_i64_r0", "rt_err_i64_r1", "rt_err_i64_r2", "rt_err_i64_r3", "rt_err_i64_r4", "rt_err_i64_r5", "rt_err_i64_r6", "rt_err_i64_r7", "rt_err_i64_r8", "rt_err_i64_r9", "rt_err_i64_r10", "rt_err_i64_r11", "rt_err_i64_r12", "rt_err_i64_r13", "rt_err_i64_r14", "rt_err_i64_r15"}
+	globals := []any{"xa_bss_base", "rt_static_roots_start", "rt_val_t", "rt_val_empty_str", "rt_user_cli_list", "rt_cli_call_args", "rt_static_roots_end", "rt_str_empty", "rt_jit_symtab", "rt_opt_sbworker", "rt_dyn_roots_head", "rt_mut_roots_head", "rt_const_roots_head", "rt_arena_stack", "rt_rem_head", "rt_cli_argc", "rt_cli_argv", "rt_cli_envp", "rt_main_stk_limit", "rt_const_frozen", "rt_perm_lock", "rt_perm_ptr", "rt_perm_end", "rt_sym_lock", "rt_sym_buckets", "rt_semi_size", "rt_multicore_active", "rt_node_id", "rt_next_local_id", "rt_actor_lock", "rt_actor_buckets", "rt_mon_fl_lock", "rt_mon_freelist", "rt_msg_slab_lock", "rt_msg_slab_head", "rt_msg_slab_cnt", "rt_dead_thr_lock", "rt_dead_thr_head", "rt_pool_lock", "rt_pool_inited", "rt_pool_nworkers", "rt_pool_wake_seq", "rt_pool_l0_lock", "rt_pool_l0_job", "rt_pool_l0_gen", "rt_pool_l0_done", "rt_pool_l0_scratch", "rt_pool_l0_inline_job", "rt_pool_l1_lock", "rt_pool_l1_job", "rt_pool_l1_done", "rt_pool_l1_helpers", "rt_pool_l1_inline_job", "rt_pool_fut_lock", "rt_pool_fut_ring", "rt_pool_fut_head", "rt_pool_fut_tail", "rt_peer_lock", "rt_peer_buckets", "rt_listen_fd", "rt_listen_port", "rt_tcp_conn_cnt", "rt_remote_pend", "rt_cpend_next", "rt_conn_pend", "rt_hs_next", "rt_hs_slots", "rt_ux_fd_lock", "rt_ux_fd_generation", "rt_unix_fd_tab", "rt_proc_lock", "rt_proc_generation", "rt_proc_tab", "rt_has_avx2_fma", "rt_has_sha_ni"}
 	all := xaAppendFast(mapKeys(lmap), xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo))))
 	return xaAirRtJitSymsDedup(all, map[any]any{}, nil)
 }
@@ -3402,7 +4427,8 @@ func xaAirRtM4bSelftest() any {
 	__th_6 := xaSbPut("rt_unwind_return", []any{"rt_unwind_return", nil, 1}, __th_5)
 	__th_7 := xaSbPut("rt_clone_thread", []any{"rt_clone_thread", nil, 4}, __th_6)
 	__th_8 := xaSbPut("rt_jit_invoke_tramp", []any{"rt_jit_invoke_tramp", nil, 7}, __th_7)
-	return xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	__th_9 := xaSbPut("rt_sb_longjmp", []any{"rt_sb_longjmp", nil, 1}, __th_8)
+	return xaSbPut("rt_sha256_blocks_shani", []any{"rt_sha256_blocks_shani", nil, 3}, __th_9)
 }()
 	e2 := func() any { if (alEqual(lmap, loweredLmap) && alEqual(alTail(xaSbGet("rt_b_sha256", lmap)), []any{"rt_b_sha256", nil, 1}) && alEqual(alTail(xaSbGet("rt_b_hmac_sha256", lmap)), []any{"rt_b_hmac_sha256", nil, 2}) && alEqual(alTail(xaSbGet("rt_b_funcall", lmap)), []any{"rt_b_funcall", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_apply", lmap)), []any{"rt_b_apply", nil, -1}) && alEqual(alTail(xaSbGet("rt_b_xa_jit_sandbox", lmap)), []any{"rt_b_xa_jit_sandbox", nil, -1}) && alEqual(alTail(xaSbGet("rt_clone_thread", lmap)), []any{"rt_clone_thread", nil, 4}) && alEqual(alTail(xaSbGet("rt_jit_invoke_tramp", lmap)), []any{"rt_jit_invoke_tramp", nil, 7}) && alEqual(alTail(xaSbGet("rt_call_clo_vec", lmap)), []any{"rt_call_clo_vec", nil, 2})) { return e1 }; return alCons("full fn-lbl-map check failed", e1) }()
 	shkX64 := xaAirRtShakeMod(nil, mX64, nil)

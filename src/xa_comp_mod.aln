@@ -8262,18 +8262,32 @@
 (def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn nil))
 
+;; Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
+;; function's intermediate forms are live at a time (no materialized H-opt or H2L module).
+(def xa-air-opt-hl-fns-loop (fns data-kinds acc)
+  (if (null fns)
+    (reverse acc)
+    (xa-air-opt-hl-fns-loop (cdr fns) data-kinds
+      (cons (xa-air-opt-l-fn (xa-air-h2l-fn-with-data (xa-air-opt-h-fn (car fns)) data-kinds)) acc))))
+
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
+;; The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
+;; final AIR-L functions: the intermediate H/H2L fixpoints only rewrite function effect masks, which no pass
+;; before the final fixpoint reads and which the fixpoint recomputes from instructions alone.
 (def xa-air-opt-compile-hmod-opts (fast-p hmod no-inline-p)
-  (let ((hor (if fast-p (xa-air-ok hmod) (xa-air-opt-h-mod-opts hmod no-inline-p))))
-    (if (xa-air-err-p hor)
-      (error (cdr hor))
-      (let ((hlr (xa-air-h2l-mod (cdr hor))))
-        (if (xa-air-err-p hlr)
-          (error (cdr hlr))
-          (let ((lor (if fast-p hlr (xa-air-opt-l-mod (cdr hlr)))))
-            (if (xa-air-err-p lor)
-              (error (cdr lor))
-              (cdr lor))))))))
+  (cond
+    (fast-p
+     (let ((hlr (xa-air-h2l-mod hmod)))
+       (if (xa-air-err-p hlr)
+         (error (cdr hlr))
+         (cdr hlr))))
+    ((not (and (pairp hmod) (eq (car hmod) 'air-mod)))
+     (error "xa-air-opt-h-mod: expected air-mod record"))
+    (t
+     (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
+            (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
+            (lfns (xa-air-l-fix-effects (xa-air-opt-hl-fns-loop (xa-air-mod-funcs hmod1) data-kinds nil))))
+       (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1))))))
 
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled.
 (def xa-air-opt-compile-hmod (fast-p hmod)
@@ -8665,6 +8679,104 @@
           (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
       (xa-air-compile-fns-loop funcs fn-lbl-map data-map cmod fast-ra-p sst0))))
+
+;; Worker inner loop lowering each raw runtime routine just before compiling it (so only one routine's AIR is live),
+;; recording its builtin-closure labels when `bclo-tbl` is set; codegen matches `xa-air-par-compile-chunk-loop`.
+(def xa-air-par-rt-lower-compile-loop (rforms target-s sigs bclo-tbl fn-lbl-map data-map mod sst sdefs target bacc)
+  (if (null rforms)
+    (list mod sst sdefs (reverse bacc))
+    (let* ((afn (xa-air-rt-lower-routine-sigs (car rforms) target-s sigs))
+           (nbacc (if (null bclo-tbl) bacc (cons (xa-air-rt-fn-bclo-list afn bclo-tbl) bacc)))
+           (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map mod nil (not (null (xa-cmod-sandbox-p mod))) target)))
+      (if (xa-air-err-p res)
+        (error (cdr res))
+        (let* ((payload (cdr res))
+               (ir-list (nth 0 payload))
+               (new-mod (nth 1 payload))
+               (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
+               (nsst (xa-stream-add-fn-ir opt 0 sst))
+               (nsdefs (xa-par-collect-str-defs opt (nth 1 nsst) sdefs)))
+          (xa-air-par-rt-lower-compile-loop (cdr rforms) target-s sigs bclo-tbl fn-lbl-map data-map
+            (xa-par-reset-code new-mod) nsst nsdefs target nbacc))))))
+
+;; Parallel worker fusing runtime routine lowering with x86-64 codegen; returns the `xa-air-par-compile-chunk`
+;; record plus a 12th element: the chunk's per-routine builtin-closure label lists (nil when not collected).
+(def xa-air-par-rt-lower-compile-chunk (task)
+  (let* ((base-id (nth 0 task))
+         (chunk-rforms (nth 1 task))
+         (mod1b (nth 2 task))
+         (fn-lbl-map (nth 3 task))
+         (data-map (nth 4 task))
+         (sigs (nth 5 task))
+         (opts (nth 6 task))
+         (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
+               :symord nil :strord nil :bigord nil :quos nil :data nil))
+         (target (xa-air-ra-target-x64))
+         (res (xa-air-par-rt-lower-compile-loop chunk-rforms (car opts) sigs (cdr opts) fn-lbl-map data-map m0
+                (xa-stream-new 0 nil) nil target nil))
+         (mf (nth 0 res))
+         (csst (nth 1 res))
+         (cpos0 (car csst))
+         (cpad (xa-align16-pad cpos0))
+         (cpos (fx+ cpos0 cpad))
+         (cacc (xa-push-nops cpad (nth 2 csst)))
+         (packed (xa-par-pack-cacc cacc 0 nil nil)))
+    (list cpos
+          (nth 0 packed)
+          (nth 1 packed)
+          (nth 2 packed)
+          (nth 2 res)
+          (xa-cmod-xcmcold mf)
+          (xa-cmod-xcmsymord mf)
+          (xa-cmod-xcmstrord mf)
+          (xa-cmod-xcmbigord mf)
+          (xa-cmod-xcmquos mf)
+          (xa-cmod-xcmdata mf)
+          (nth 3 res))))
+
+;; Re-interleaves the per-chunk lists (element 11 of each round-robin worker result) back into module order.
+(def xa-air-rr-unchunk-loop (cvecs j n nworkers acc)
+  (if (fx>= j n)
+    (reverse acc)
+    (xa-air-rr-unchunk-loop cvecs (fx+ j 1) n nworkers
+      (cons (at (at cvecs (mod j nworkers)) (/ j nworkers)) acc))))
+
+;; Collects element 11 of every worker result as a vector per chunk (index = round-robin position).
+(def xa-air-rr-chunk-vecs-loop (res-vec idx acc)
+  (if (fx>= idx (vec-len res-vec))
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-rr-chunk-vecs-loop res-vec (fx+ idx 1) (cons (xa-air-list-to-vec (nth 11 (at res-vec idx))) acc))))
+
+;; Lower raw runtime routines and compile them like `xa-air-par-compile-fns` (identical code, IDs and chunking),
+;; but with lowering fused into the parallel workers instead of serialized on the main thread.
+;; Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
+(def xa-air-par-lower-compile-rt (rforms target-s sigs bclo-tbl mod-data fn-lbl-map data-map cmod sst0)
+  (let ((n (xa-list-len rforms)))
+    (if (and (>= n 48) (null (xa-cmod-sandbox-p cmod)))
+      (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
+             (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
+             (nworkers 8)
+             (id0 (xa-cmod-xcmid cmodp))
+             (tasks (xa-air-split-chunks-rr rforms nworkers id0 10000000 cmodw fn-lbl-map data-map sigs
+                      (cons target-s bclo-tbl)))
+             (res-vec (pmap-vec xa-air-par-rt-lower-compile-chunk tasks))
+             (pos0 (car sst0))
+             (pad0 (xa-align16-pad pos0))
+             (pos0a (fx+ pos0 pad0))
+             (acc0a (xa-push-nops pad0 (nth 2 sst0)))
+             (mpr (xa-par-merge-chunks-opts res-vec 0 cmodp 4194304 pos0a (nth 1 sst0) acc0a
+                    (xa-cmod-xcmcold cmodp) (xa-cmod-xcmsyms cmodp) (xa-cmod-xcmsymord cmodp)
+                    (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
+                    (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
+                    (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t)))
+        (list (car mpr) (cdr mpr)
+              (if (null bclo-tbl)
+                nil
+                (xa-air-rr-unchunk-loop (xa-air-rr-chunk-vecs-loop res-vec 0 nil) 0 n nworkers nil))))
+      (let* ((fns (xa-air-rt-lower-routines rforms target-s sigs))
+             (cpr (xa-air-compile-fns-loop fns fn-lbl-map data-map cmod nil sst0)))
+        (list (car cpr) (cdr cpr)
+              (if (null bclo-tbl) nil (xa-air-rt-fns-bclo-lists fns bclo-tbl nil)))))))
 
 ;; Compile the AIR ELF `xa_init_program` routine initializing symbols, bignums, quotes, pure/sandbox hooks, and calling `top-fn`.
 (def xa-air-compile-init-program (cmod top-fn sst)
@@ -9541,6 +9653,8 @@
     (xa-rt-data-q "rt_hs_next" 0)
     (xa-rt-data-q "rt_ux_fd_lock" 0)
     (xa-rt-data-q "rt_ux_fd_generation" 0)
+    (xa-rt-data-q "rt_proc_lock" 0)
+    (xa-rt-data-q "rt_proc_generation" 0)
     (xa-rt-data-q "rt_opt_sbworker" 0)
     (xa-rt-data-q "m4b_opt_call_cstr" 0)
     (xa-rt-data-q "m4b_opt_out_cstr" 0)
@@ -9550,7 +9664,8 @@
     (xa-rt-data-q "m4b_opt_bench" 0)
     (xa-rt-data-q "m4b_opt_gcstats" 0)
     (xa-rt-data-q "m4b_opt_raw" 0)
-    (xa-rt-data-q "rt_has_avx2_fma" 0)))
+    (xa-rt-data-q "rt_has_avx2_fma" 0)
+    (xa-rt-data-q "rt_has_sha_ni" 0)))
 
 ;; Emit CLI flag C-strings and tagged runtime error/bench/GC-stats messages for M4b.
 (def xa-air-m4b-rt-data-cstrs (acc)
@@ -9577,6 +9692,7 @@
     (xa-rt-data-cstr "m4b_fl_bench" "--bench")
     (xa-rt-data-cstr "m4b_fl_gcstats" "--gc-stats")
     (xa-rt-data-cstr "m4b_fl_raw" "--raw")
+    (xa-rt-data-cstr "m4b_env_no_shani" "ALIEN_NO_SHA_NI=")
     (xa-air-m4b-data-tstr "m4b_msg_bad_try" "xa-try expects a function\n")
     (xa-air-m4b-data-tstr "m4b_msg_sb_try" "xa-try is not available inside a sandbox")
     (xa-air-m4b-data-tstr "m4b_msg_bad_ret" "return-val outside catch-return\n")
@@ -9674,6 +9790,13 @@
       (zero-bytes 256)
       (label "rt_unix_fd_tab")
       (zero-bytes 32768)
+      (label "rt_proc_tab")
+      (zero-bytes 2048)
+      (align8)
+      (label "m4b_shani_shuf")
+      (xa-rt-act-emit-u32s-onto '(66051 67438087 134810123 202182159))
+      (label "m4b_shani_k32")
+      (xa-rt-act-emit-u32s-onto (xa-rt-act-sha-k-list))
       (align8))
     xa-air-m4b-rt-data-scalars
     xa-air-m4b-rt-data-cstrs
@@ -9888,33 +10011,77 @@
 ;; Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 (def xa-air-m4b-tramp-cli-helpers-ir (acc)
   (xa-asm acc
-    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma=1 iff AVX+OSXSAVE+FMA+XCR0(XMM|YMM)+AVX2
+    ;; m4b_detect_cpu_features(): sets rt_has_avx2_fma (AVX+OSXSAVE+FMA+XCR0+AVX2) and rt_has_sha_ni (SSSE3+SSE4.1+SHA unless ALIEN_NO_SHA_NI=1)
     (label "m4b_detect_cpu_features")
     (push 3)
     (mov-ri 0 0)
     (mov-ripr "rt_has_avx2_fma" 0)
+    (mov-ripr "rt_has_sha_ni" 0)
     (cpuid)
     (mov-rr 8 0)
     (cmp-ri 8 7)
-    (jcc "b" ".Lm4b_cpu_no_avx2")
+    (jcc "b" ".Lm4b_cpu_done")
     (mov-ri 0 1)
     (cpuid)
-    (and-ri 1 402657280)
-    (cmp-ri 1 402657280)
-    (jcc "ne" ".Lm4b_cpu_no_avx2")
+    (mov-rr 9 1)
+    (mov-rr 10 9)
+    (and-ri 10 402657280)
+    (cmp-ri 10 402657280)
+    (jcc "ne" ".Lm4b_cpu_chk_shani")
     (xor-rr 1 1)
     (xgetbv)
     (and-ri 0 6)
     (cmp-ri 0 6)
-    (jcc "ne" ".Lm4b_cpu_no_avx2")
+    (jcc "ne" ".Lm4b_cpu_chk_shani")
     (mov-ri 0 7)
     (xor-rr 1 1)
     (cpuid)
     (test-ri 3 32)
-    (jcc "e" ".Lm4b_cpu_no_avx2")
+    (jcc "e" ".Lm4b_cpu_chk_shani")
     (mov-ri 0 1)
     (mov-ripr "rt_has_avx2_fma" 0)
-    (label ".Lm4b_cpu_no_avx2")
+    (label ".Lm4b_cpu_chk_shani")
+    (mov-rr 10 9)
+    (and-ri 10 524800)
+    (cmp-ri 10 524800)
+    (jcc "ne" ".Lm4b_cpu_done")
+    (mov-ri 0 7)
+    (xor-rr 1 1)
+    (cpuid)
+    (test-ri 3 536870912)
+    (jcc "e" ".Lm4b_cpu_done")
+    (mov-rrip 8 "rt_cli_envp")
+    (cmp-ri 8 0)
+    (jcc "e" ".Lm4b_cpu_set_shani")
+    (label ".Lm4b_shani_env_lp")
+    (mov-rm 9 8 0)
+    (cmp-ri 9 0)
+    (jcc "e" ".Lm4b_cpu_set_shani")
+    (add-ri 8 8)
+    (lea-rip 10 "m4b_env_no_shani")
+    (mov-ri 11 16)
+    (label ".Lm4b_shani_env_cmp")
+    (cmp-ri 11 0)
+    (jcc "e" ".Lm4b_shani_env_hit")
+    (movzx-rm8 0 9 0)
+    (movzx-rm8 2 10 0)
+    (cmp-rr 0 2)
+    (jcc "ne" ".Lm4b_shani_env_lp")
+    (add-ri 9 1)
+    (add-ri 10 1)
+    (sub-ri 11 1)
+    (jmp ".Lm4b_shani_env_cmp")
+    (label ".Lm4b_shani_env_hit")
+    (movzx-rm8 0 9 0)
+    (cmp-ri 0 49)
+    (jcc "ne" ".Lm4b_cpu_set_shani")
+    (movzx-rm8 0 9 1)
+    (cmp-ri 0 0)
+    (jcc "e" ".Lm4b_cpu_done")
+    (label ".Lm4b_cpu_set_shani")
+    (mov-ri 0 1)
+    (mov-ripr "rt_has_sha_ni" 0)
+    (label ".Lm4b_cpu_done")
     (pop 3)
     (ret)
     ;; m4b_cstr_eq(rdi=a, rsi=b) -> rax (1 if equal else 0)
@@ -11307,7 +11474,41 @@
     (pop 5)
     (ret)))
 
-;; Concatenate all six M4b x86-64 assembly trampoline blocks into a single forward IR list.
+;; Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+;; Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10.
+(def xa-air-m4b-tramp-shani-ir (acc)
+  (xa-asm acc
+    (label "rt_sha256_blocks_shani")
+    (cmp-ri 2 0)
+    (jcc "le" ".Lm4b_shani_ret")
+    (movdqu-xm 4 7 0)
+    (movdqu-xm 5 7 16)
+    (pshufd-xxi 4 4 27)
+    (pshufd-xxi 5 5 27)
+    (movdqa-xx 1 5)
+    (punpckhqdq-xx 1 4)
+    (movdqa-xx 2 5)
+    (punpcklqdq-xx 2 4)
+    (lea-rip 8 "m4b_shani_shuf")
+    (movdqu-xm 8 8 0)
+    (lea-rip 8 "m4b_shani_k32")
+    (label ".Lm4b_shani_blk_lp")
+    xa-rt-act-emit-shani-64rounds-onto
+    (add-ri 6 64)
+    (sub-ri 2 1)
+    (jcc "ne" ".Lm4b_shani_blk_lp")
+    (movdqa-xx 4 2)
+    (punpckhqdq-xx 4 1)
+    (movdqa-xx 5 2)
+    (punpcklqdq-xx 5 1)
+    (pshufd-xxi 4 4 27)
+    (pshufd-xxi 5 5 27)
+    (movdqu-mx 7 0 4)
+    (movdqu-mx 7 16 5)
+    (label ".Lm4b_shani_ret")
+    (ret)))
+
+;; Concatenate all seven M4b x86-64 assembly trampoline blocks into a single forward IR list.
 (def xa-air-m4b-trampoline-ir ()
   (reverse
     (->> nil
@@ -11316,7 +11517,8 @@
       xa-air-m4b-tramp-cli-call-ir
       xa-air-m4b-tramp-clo-ir
       xa-air-m4b-tramp-try-unwind-ir
-      xa-air-m4b-tramp-par-sb-ir)))
+      xa-air-m4b-tramp-par-sb-ir
+      xa-air-m4b-tramp-shani-ir)))
 
 ;; Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 (def xa-air-m4b-compile-init-program (cmod top-fn sst)
@@ -11396,23 +11598,24 @@
   (xa-air-m4b-extra-roots-opts cmod bclo-refs bclo-tbl nil))
 
 ;; Emit minimal fallback stubs for shaken-out JIT/sandbox CLI entrypoints (`rt_sandbox_worker_main`, `rt_w2s_jit_cli_*`) in non-JIT M4b builds.
-(def xa-air-m4b-nonjit-stubs-ir (rt-fns)
+;; `rt-names` is the name -> t membership map of the kept runtime routines.
+(def xa-air-m4b-nonjit-stubs-ir (rt-names)
   (let* ((a0 nil)
-         (a1 (if (null (xa-air-rt-find-fn rt-fns "rt_sandbox_worker_main"))
+         (a1 (if (null (xa-sb-has-p "rt_sandbox_worker_main" rt-names))
                (xa-asm a0
                  (label "rt_sandbox_worker_main")
                  (mov-ri 7 1)
                  (mov-ri 0 231)
                  (syscall))
                a0))
-         (a2 (if (null (xa-air-rt-find-fn rt-fns "rt_w2s_jit_cli_exec"))
+         (a2 (if (null (xa-sb-has-p "rt_w2s_jit_cli_exec" rt-names))
                (xa-asm a1
                  (label "rt_w2s_jit_cli_exec")
                  (mov-ri 7 1)
                  (mov-ri 0 231)
                  (syscall))
                a1))
-         (a3 (if (null (xa-air-rt-find-fn rt-fns "rt_w2s_jit_cli_cleanup"))
+         (a3 (if (null (xa-sb-has-p "rt_w2s_jit_cli_cleanup" rt-names))
                (xa-asm a2
                  (label "rt_w2s_jit_cli_cleanup")
                  (ret))
@@ -11576,29 +11779,35 @@
          (extra-roots (if (and (not uses-jit-p) has-quos-p)
                         (cons "rt_b_cons" (cons "rt_b_map_from_pairs" (cons "rt_b_f64" (cons "rt_cstr_to_num" er0))))
                         er0))
-         (rt-pr (if uses-jit-p
-                  (xa-air-rt-full-mod-and-lbl-map "x86-64")
-                  (let ((pr1 (xa-air-rt-shaken-mod-from-refs-opts "x86-64" u-refs extra-roots nil)))
-                    (if (and (not (null (xa-air-rt-find-fn (xa-air-mod-funcs (car pr1)) "rt_b_xa_jit_sandbox_isolated")))
-                             (null (xa-air-rt-find-fn (xa-air-mod-funcs (car pr1)) "rt_sandbox_worker_main")))
-                      (cons (car (xa-air-rt-shaken-mod-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" extra-roots) nil))
-                            (cdr pr1))
-                      pr1))))
-         (rt-mod (car rt-pr))
-         (rt-fn-lbl-map (cdr rt-pr))
-         (bclo-refs (if uses-jit-p
-                      (map-keys bclo-tbl)
-                      (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0b))))
+         ;; Raw (unlowered) runtime: (data rforms sigs lbl-map). Routines are lowered inside the codegen workers.
+         ;; For the shaken runtime, element 4 is the kept-routine name set (reused by the non-JIT stubs).
+         (raw (if uses-jit-p
+                (xa-air-rt-full-raw-and-lbl-map)
+                (let* ((r1 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs extra-roots))
+                       (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
+                  (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
+                           (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
+                    (let ((r2 (xa-air-rt-shaken-raw-from-refs "x86-64" u-refs (cons "rt_sandbox_worker_main" extra-roots))))
+                      (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
+                    (xa-append-fast r1 (list nm1))))))
+         (rt-data (nth 0 raw))
+         (rt-rforms (nth 1 raw))
+         (rt-fn-lbl-map (nth 3 raw))
          (sst0 (xa-stream-new 176 nil))
          (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 sst0))
          (sst1 (if uses-jit-p
                  (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
-                 (let ((stubs (xa-air-m4b-nonjit-stubs-ir (xa-air-mod-funcs rt-mod))))
+                 (let ((stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw))))
                    (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))))
-         (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
-         (rpr (xa-air-par-compile-fns (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) rt-fn-lbl-map rt-dm cmod0b nil sst1))
-         (cmod0d (car rpr))
-         (sst2 (cdr rpr))
+         (rt-dm (xa-be-x64-build-data-map-loop rt-data (map)))
+         (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) (if uses-jit-p nil bclo-tbl)
+                rt-data rt-fn-lbl-map rt-dm cmod0b sst1))
+         (cmod0d (nth 0 rpr))
+         (sst2 (nth 1 rpr))
+         (bclo-refs (if uses-jit-p
+                      (map-keys bclo-tbl)
+                      (xa-air-m4b-merge-bclos bclo-refs0
+                        (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data cmod0b bclo-tbl))))
          (jit-syms (if uses-jit-p
                      (let* ((rt-data0 (xa-air-m4b-rt-data-opts bclo-refs nil))
                             (def-lbls (xa-air-m4b-collect-data-lbls rt-data0

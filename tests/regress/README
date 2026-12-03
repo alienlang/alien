@@ -1,4 +1,4 @@
-Alien regression corpus (run by `alien-test`, phase "Regress", and tools/run_tests.sh)
+Alien regression corpus (run by `alien-test`, phase "Regress", and `build/alien-runner`)
 
 Each case is a pair of files:
 
