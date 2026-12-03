@@ -103,13 +103,12 @@
                          (fx+ eol 1))))
             (split-sse-lines-loop s next n (cons line acc)))))))
 
-  ;; Splits raw SSE payload text into a list of stripped lines after optional BOM removal.
+  ;; Splits raw SSE payload text into a list of logical lines across CRLF, LF, and bare CR endings.
   (def- split-sse-lines ((raw-text str)) -> list
-    (let* ((s (strip-utf8-bom raw-text))
-           (n (len s)))
+    (let ((n (len raw-text)))
       (if (fx= n 0)
         nil
-        (split-sse-lines-loop s 0 n nil))))
+        (split-sse-lines-loop raw-text 0 n nil))))
 
   ;; Reverses a prefix list onto a tail list in O(1) stack space.
   (def- rev-append ((rev list) (tail list)) -> list
@@ -175,40 +174,45 @@
   (def sse-state-init ()
     (map "data-parts" nil
          "event-type" ""
-         "last-id" ""))
+         "last-id" ""
+         "seen-line" nil))
 
   ;; Dispatches buffered data lines into an event map if any data: line was seen, resetting buffers.
   (def sse-flush ((st map))
     (let ((parts (get st "data-parts"))
-          (last-id (get st "last-id")))
+          (last-id (get st "last-id"))
+          (seen-line (get st "seen-line")))
       (if (null parts)
-        (cons (map "data-parts" nil "event-type" "" "last-id" last-id) nil)
+        (cons (map "data-parts" nil "event-type" "" "last-id" last-id "seen-line" seen-line) nil)
         (let* ((ev-raw (get st "event-type"))
                (ev-type (if (fx= (len ev-raw) 0) "message" ev-raw))
                (data-str (string-join (reverse parts) "\n"))
                (ev (map "event" ev-type "data" data-str "id" last-id))
-               (next-st (map "data-parts" nil "event-type" "" "last-id" last-id)))
+               (next-st (map "data-parts" nil "event-type" "" "last-id" last-id "seen-line" seen-line)))
           (cons next-st ev)))))
 
   ;; Feeds one SSE line into parser state, returning (cons next-state event-or-nil).
-  ;; Emits an event map on blank lines when data is buffered; ignores comments and NUL ids.
+  ;; Strips one optional leading UTF-8 BOM on line 1; emits on blank lines; ignores comments and NUL ids.
   (def sse-feed-line ((st map) (line str))
-    (let* ((parsed (parse-chunk-line line))
+    (let* ((first-line (not (get st "seen-line")))
+           (clean-line (if first-line (strip-utf8-bom line) line))
+           (st1 (if first-line (put st "seen-line" t) st))
+           (parsed (parse-chunk-line clean-line))
            (kind (car parsed))
            (val (cdr parsed)))
       (cond
-        ((eq kind 'blank) (sse-flush st))
-        ((eq kind 'comment) (cons st nil))
+        ((eq kind 'blank) (sse-flush st1))
+        ((eq kind 'comment) (cons st1 nil))
         ((eq kind 'data)
-         (cons (put st "data-parts" (cons val (get st "data-parts"))) nil))
+         (cons (put st1 "data-parts" (cons val (get st1 "data-parts"))) nil))
         ((eq kind 'event)
-         (cons (put st "event-type" val) nil))
+         (cons (put st1 "event-type" val) nil))
         ((eq kind 'id)
          ;; WHATWG SSE: ignore id fields containing U+0000 NULL
          (if (fx< (bytes-find-byte val 0 0) 0)
-           (cons (put st "last-id" val) nil)
-           (cons st nil)))
-        (t (cons st nil)))))
+           (cons (put st1 "last-id" val) nil)
+           (cons st1 nil)))
+        (t (cons st1 nil)))))
 
   ;; Folds SSE lines sequentially through sse-feed-line and flushes any pending event at EOF.
   (def- parse-events-loop ((lines list) (st map) (acc list)) -> list
@@ -353,44 +357,46 @@
                     (cons t (list (put state1 "tool-calls" (cdr merged)) content-val)))))))))))
 
   ;; Folds one SSE data payload into OpenAI streaming state, yielding (cons t (list next-state delta-str)).
-  ;; Handles [DONE], rejects malformed JSON and in-stream {"error": ...}, and merges content/tool_calls.
+  ;; Ignores post-[DONE] events as no-ops; handles [DONE], errors, malformed JSON, and content/tool_calls.
   (def accumulate-openai-event ((state map) (data-str str))
-    (let ((trimmed (str-trim data-str)))
-      (if (equal trimmed "[DONE]")
-        (cons t (list (put state "done" t) ""))
-        (let ((pr (json/parse data-str)))
-          (if (null (car pr))
-            (cons nil (cat "malformed SSE JSON: " (cdr pr)))
-            (let ((obj (cdr pr)))
-              (cond
-                ((not (mapp obj))
-                 (cons nil "SSE JSON payload must be an object"))
-                ((and (has obj "error")
-                      (not (json/json-null-p (get obj "error")))
-                      (not (json/json-false-p (get obj "error")))
-                      (not (null (get obj "error"))))
-                 (cons nil (format-stream-error (get obj "error"))))
-                ((or (not (has obj "choices")) (json/json-null-p (get obj "choices")))
-                 (cons t (list state "")))
-                (t
-                 (let ((choices (get obj "choices")))
-                   (cond
-                     ((not (vecp choices))
-                      (cons nil "SSE choices field must be an array"))
-                     ((fx= (len choices) 0) (cons t (list state "")))
-                     (t
-                      (let ((c0 (at choices 0)))
-                        (if (not (mapp c0))
-                          (cons nil "SSE choices[0] must be an object")
-                          (let* ((fr (json/get-str c0 "finish_reason" ""))
-                                 (state1 (if (fx> (len fr) 0) (put state "finish-reason" fr) state))
-                                 (has-delta (and (has c0 "delta") (not (json/json-null-p (get c0 "delta"))))))
-                            (if (not has-delta)
-                              (cons t (list state1 ""))
-                              (let ((delta (get c0 "delta")))
-                                (if (not (mapp delta))
-                                  (cons nil "SSE choices[0].delta must be an object")
-                                  (apply-openai-delta state1 delta))))))))))))))))))
+    (if (openai-done-p state)
+      (cons t (list state ""))
+      (let ((trimmed (str-trim data-str)))
+        (if (equal trimmed "[DONE]")
+          (cons t (list (put state "done" t) ""))
+          (let ((pr (json/parse data-str)))
+            (if (null (car pr))
+              (cons nil (cat "malformed SSE JSON: " (cdr pr)))
+              (let ((obj (cdr pr)))
+                (cond
+                  ((not (mapp obj))
+                   (cons nil "SSE JSON payload must be an object"))
+                  ((and (has obj "error")
+                        (not (json/json-null-p (get obj "error")))
+                        (not (json/json-false-p (get obj "error")))
+                        (not (null (get obj "error"))))
+                   (cons nil (format-stream-error (get obj "error"))))
+                  ((or (not (has obj "choices")) (json/json-null-p (get obj "choices")))
+                   (cons t (list state "")))
+                  (t
+                   (let ((choices (get obj "choices")))
+                     (cond
+                       ((not (vecp choices))
+                        (cons nil "SSE choices field must be an array"))
+                       ((fx= (len choices) 0) (cons t (list state "")))
+                       (t
+                        (let ((c0 (at choices 0)))
+                          (if (not (mapp c0))
+                            (cons nil "SSE choices[0] must be an object")
+                            (let* ((fr (json/get-str c0 "finish_reason" ""))
+                                   (state1 (if (fx> (len fr) 0) (put state "finish-reason" fr) state))
+                                   (has-delta (and (has c0 "delta") (not (json/json-null-p (get c0 "delta"))))))
+                              (if (not has-delta)
+                                (cons t (list state1 ""))
+                                (let ((delta (get c0 "delta")))
+                                  (if (not (mapp delta))
+                                    (cons nil "SSE choices[0].delta must be an object")
+                                    (apply-openai-delta state1 delta)))))))))))))))))))
 
   ;; Folds a list of parsed SSE events through accumulate-openai-event until completion or error.
   (def- fold-openai-events ((events list) (state map))
