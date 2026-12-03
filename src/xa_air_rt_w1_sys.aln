@@ -1425,18 +1425,19 @@
                 (tc-store is-major 0)
                 (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1))
                 (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s))
-                  (progn
-                    (if (and (!= ns 0) (u> (- alt_e alt_s) nsz))
-                      (progn
-                        (sys-void munmap ns (- ne ns))
-                        (set! ns alt_s)
-                        (set! ne alt_e)
-                        (tc-store nursery-start alt_s)
-                        (tc-store nursery-end alt_e)
-                        (tc-store nursery-size (- alt_e alt_s)))
-                      (sys-void munmap alt_s (- alt_e alt_s)))
-                    (tc-store old-alt-start 0)
-                    (tc-store old-alt-end 0)))
+                  (if (and (!= ns 0) (u> (- alt_e alt_s) nsz))
+                    (progn
+                      (sys-void munmap ns (- ne ns))
+                      (set! ns alt_s)
+                      (set! ne alt_e)
+                      (tc-store nursery-start alt_s)
+                      (tc-store nursery-end alt_e)
+                      (tc-store nursery-size (- alt_e alt_s)))
+                    (sys-void munmap alt_s (- alt_e alt_s))))
+                ;; old-alt is now consumed, or it aliased the old-gen mapping unmapped above: never leave a
+                ;; dangling alias for the next GC to swap in as a nursery or unmap twice (R2-1).
+                (tc-store old-alt-start 0)
+                (tc-store old-alt-end 0)
                 (if (!= ns 0)
                   (progn
                     (hp-set ns)
@@ -1605,6 +1606,73 @@
     (routine "rt_w1s_freeze_val" ((v i64)) -> (i64)
       (tailcall "rt_w1s_freeze_val_rec" v 0))
 
+    ;; Redirect every slot in [s, e) that still names a nursery/old-gen object rt_w1s_freeze_val_rec forwarded
+    ;; (header bit 0) to its permanent copy, so later loads never see a stale pre-freeze object.
+    (routine "rt_w1s_fwd_range" ((s i64) (e i64)) -> ()
+      (attrs noguard)
+      (let ((ns i64 (tc-load nursery-start))
+            (ne i64 (tc-load nursery-end))
+            (os i64 (tc-load old-start))
+            (oe i64 (tc-load old-end))
+            (cur i64 s))
+        (while (u< cur e)
+          (let* ((v i64 (load i64 (i64->ptr cur) 0))
+                 (tg i64 (and v 7)))
+            (if (and (!= tg 0) (!= v 7))
+              (let* ((obj i64 (- v tg))
+                     (in_n b1 (and (!= ns 0) (u>= obj ns) (u< obj ne)))
+                     (in_o b1 (and (!= os 0) (u>= obj os) (u< obj oe))))
+                (if (or in_n in_o)
+                  (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
+                    (if (!= (and hdr 1) 0)
+                      (store i64 (i64->ptr cur) 0 (or (- hdr 1) tg))))))))
+          (set! cur (+ cur 8)))))
+
+    ;; After the const-globals freeze, repoint every GC root that may still name a forwarded pre-freeze object: the
+    ;; root set rt_w1s_gc_scan_all_roots scans minus the frozen constants (counted stack frames, TC MV roots, root stash,
+    ;; the parse-lisp reader-symbol cache at TC+69752.., JIT root tables, extra args, static roots such as rt_val_t,
+    ;; mutable globals and remembered-set slots). Top-level forms run before the freeze can populate any of them (R2-3).
+    (routine "rt_w1s_fwd_all_roots" () -> ()
+      (attrs noguard)
+      (let ((tc i64 (tc-load base))
+            (cur_fp i64 (fp-get)))
+        (while (and (!= cur_fp 0) (== (and cur_fp 7) 0))
+          (let ((nslots i64 (load i64 (i64->ptr (- cur_fp 8)) 0)))
+            (if (and (> nslots 0) (< nslots 65536))
+              (call-void "rt_w1s_fwd_range" (- cur_fp (* (+ nslots 1) 8)) (- cur_fp 8))))
+          (set! cur_fp (load i64 (i64->ptr cur_fp) 0)))
+        (call-void "rt_w1s_fwd_range" (+ tc 232) (+ tc 264))
+        (call-void "rt_w1s_fwd_range" (+ tc 65480) (+ tc 65488))
+        (call-void "rt_w1s_fwd_range" (+ tc 69744) (+ tc 69800))
+        (let ((jrs i64 (load i64 (i64->ptr (+ tc 280)) 0))
+              (jre i64 (load i64 (i64->ptr (+ tc 288)) 0))
+              (jrs2 i64 (load i64 (i64->ptr (+ tc 480)) 0))
+              (jre2 i64 (load i64 (i64->ptr (+ tc 488)) 0)))
+          (if (and (!= jrs 0) (u< jrs jre))
+            (call-void "rt_w1s_fwd_range" jrs jre))
+          (if (and (!= jrs2 0) (u< jrs2 jre2))
+            (call-void "rt_w1s_fwd_range" jrs2 jre2))
+          (let ((jnode i64 (load i64 (i64->ptr (+ tc 400)) 0)))
+            (while (!= jnode 0)
+              (let ((cs i64 (load i64 (i64->ptr (+ jnode 33554408)) 0))
+                    (ce i64 (load i64 (i64->ptr (+ jnode 33554416)) 0)))
+                (if (and (u< cs ce) (!= cs jrs) (!= cs jrs2))
+                  (call-void "rt_w1s_fwd_range" cs ce)))
+              (set! jnode (load i64 (i64->ptr (+ jnode 33554424)) 0)))))
+        (let ((eargc i64 (tc-load extra-argc)))
+          (if (> eargc 0)
+            (call-void "rt_w1s_fwd_range" (+ tc 512) (+ tc (+ 512 (* eargc 8))))))
+        (call-void "rt_w1s_fwd_range" (sym-addr "rt_static_roots_start") (sym-addr "rt_static_roots_end"))
+        (call-void "rt_w1s_fwd_range" (sym-addr "xa_mut_globals_start") (sym-addr "xa_mut_globals_end"))
+        (let ((rcnt i64 (tc-load remset-count))
+              (rbuf i64 (tc-load remset-buf))
+              (ri i64 0))
+          (if (and (!= rbuf 0) (> rcnt 0))
+            (while (< ri rcnt)
+              (let ((slot_addr i64 (loadx i64 (i64->ptr rbuf) ri 8 0)))
+                (call-void "rt_w1s_fwd_range" slot_addr (+ slot_addr 8)))
+              (set! ri (+ ri 1)))))))
+
     (routine "rt_freeze_const_globals" () -> ()
       (attrs noguard)
       (let ((cur i64 (sym-addr "xa_const_globals_start"))
@@ -1614,6 +1682,11 @@
                  (fv i64 (call "rt_w1s_freeze_val" v)))
             (store i64 (i64->ptr cur) 0 fv))
           (set! cur (+ cur 8)))
+        ;; _start interned `t` into the nursery before xa_init_program: when a quoted constant such as '(t) froze it,
+        ;; rt_val_t (a static root) still named the forwarded nursery copy, so literal t and the constant's t were
+        ;; distinct symbols until the next GC (R2-3); top-level forms can leave other roots (e.g. the parse-lisp
+        ;; symbol cache) naming frozen objects the same way. Repoint every root at the frozen copies.
+        (call-void "rt_w1s_fwd_all_roots")
         (let* ((tc i64 (tc-load base))
                (ns i64 (tc-load nursery-start))
                (ne i64 (tc-load nursery-end))
@@ -1789,10 +1862,12 @@
         (store i8 pp (+ 16 nbytes) (trunc i8 0))
         (ret (i64->val (or p 2)))))
 
+    ;; Copy n bytes into a fresh string. sys-exec admits up to 512 MiB of output, past rt_str_alloc's 64 MiB cap, so
+    ;; larger buffers take the rt_alloc path (R2-7: >64 MiB stdout was "Index out of bounds").
     (routine "rt_w1s_str_from_buf" ((buf i64) (n i64)) -> (val)
       (if (<= n 0)
         (ret (data "rt_d_empty")))
-      (let ((out val (call "rt_str_alloc" n)))
+      (let ((out val (if (u> n 67108864) (call "rt_w1s_str_alloc_large" n) (call "rt_str_alloc" n))))
         (memcpy (i64->ptr (+ (- (val->i64 out) 2) 16)) (i64->ptr buf) n)
         (ret out)))
 

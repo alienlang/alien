@@ -2788,6 +2788,93 @@ fuel_got=$(cat -- "$W/typed_s_u8find_fuel.elf.out")
   echo "FAIL: typed_s_u8find_fuel expected '(ok -1 err \"Sandbox fuel limit exceeded\")', got: $fuel_got"
   exit 1
 }
+# 14. R2 runtime/GC regressions under the default heap AND --gc-size 65536 (the regress corpus runs the AIR modes on the
+#     default heap only): old-alt must never alias the old-gen mapping (a spawned actor's capture region, the pmap
+#     caller-steal scratch heap), else a major GC leaves it naming unmapped memory that the next GC swaps in as the
+#     nursery or unmaps twice (R2-1); and literal `t` must stay the frozen symbol a quoted '(t) holds (R2-3).
+cat > "$W/r2_gc_alias.aln" << 'EOF'
+(def make-junk (n acc) (if (<= n 0) acc (make-junk (- n 1) (cons (vec n (+ n 1) (+ n 2)) acc))))
+(def alloc-junk (n acc) (if (<= n 0) acc (alloc-junk (- n 1) (cons n acc))))
+(def t-spawn () !actors
+  (let* ((big (make-junk 3000 nil))
+         (me (self))
+         (_p (spawn (lambda ()
+                      (let* ((a (make-junk 4000 nil)) (b (make-junk 4000 nil))
+                             (c (alloc-junk 8000 nil)) (d (alloc-junk 8000 nil)))
+                        (send me (list (length big) (length a) (length b) (length c) (length d)))))
+                    nil)))
+    (recv)))
+(def work1 (x) (let ((a (make-junk 3000 nil))) (+ x (length a))))
+(def work2 (x)
+  (let* ((a (make-junk 12000 nil)) (b (make-junk 12000 nil)) (c (make-junk 5000 nil)))
+    (+ x (length a) (length b) (length c))))
+(def t-pmap () !actors (list (pmap work1 '(1 2 3 4 5 6 7 8)) (pmap work2 '(1 2 3 4 5 6 7 8))))
+(def probe () (let ((q (car '(t)))) (list (eq q t) (equal q t) (map-get (map-put (map) t 42) q) (equal '(t) (list t)))))
+(def t-freeze () (let* ((b (probe)) (_ (alloc-junk 20000 nil)) (a (probe))) (list b a)))
+(def main () !actors (list (t-spawn) (t-pmap) (t-freeze)))
+EOF
+"$ALIEN" --compiler "$COMP" --backend air-m4b --file "$W/r2_gc_alias.aln" --out-elf "$W/r2_gc_alias.x64" >/dev/null
+"$ALIEN" --compiler "$COMP" --target aarch64-linux --file "$W/r2_gc_alias.aln" --out-elf "$W/r2_gc_alias.a64" >/dev/null
+ga_exp='((3000 4000 4000 8000 8000) ((3001 3002 3003 3004 3005 3006 3007 3008) (29001 29002 29003 29004 29005 29006 29007 29008)) ((t t 42 t) (t t 42 t)))'
+for args in "" "--gc-size 65536"; do
+  ga_x64=$(timeout 60 "$W/r2_gc_alias.x64" $args --call main 2>&1) || true
+  if [ "$ga_x64" != "$ga_exp" ]; then
+    echo "FAIL: r2_gc_alias x64 ($args) got: $ga_x64"
+    exit 1
+  fi
+  if [ -n "$QEMU" ]; then
+    ga_a64=$(timeout 120 "$QEMU" "$W/r2_gc_alias.a64" $args --call main 2>&1) || true
+    if [ "$ga_a64" != "$ga_exp" ]; then
+      echo "FAIL: r2_gc_alias a64 ($args) got: $ga_a64"
+      exit 1
+    fi
+  fi
+done
+PASS_CNT=$((PASS_CNT + 1))
+[ -n "$QEMU" ] || echo "[SKIP] r2_gc_alias aarch64 run: qemu-aarch64 not found"
+
+# 15. FBIP map-put through an arena-evacuated handle (R2-10 review): h.arena.exit copies the result map to old-gen while
+#     the leaf pairs it shares with the live m0 stay in the nursery, so h.map.put.reuse on it must copy, never overwrite
+#     m0's leaf in place. Alien source cannot express this alias (the uniqueness checker rejects it), so the AIR-H module
+#     is compiled by the test-only driver tests/air_fbip_arena_drv.aln on the portable (m4b) and legacy (air) runtimes.
+cat > "$W/fbip_arena.airh" << 'EOF'
+(air-module fbip_arena (attrs target-independent)
+  (func main () -> (val)
+    (attrs (effects read write alloc move hp trap div) (caps))
+    (block entry ()
+      (= (k1 val) (h.const (i 1)))
+      (= (v1 val) (h.const (i 111)))
+      (= (k2 val) (h.const (i 2)))
+      (= (v2 val) (h.const (i 222)))
+      (= (k3 val) (h.const (i 3)))
+      (= (v3 val) (h.const (i 333)))
+      (= (vbad val) (h.const (i 999999)))
+      (= (me val) (call.rt "rt_b_make_map"))
+      (= (m0a val) (h.map.put me k1 v1))
+      (= (m0 val) (h.map.put m0a k2 v2))
+      (h.arena.enter)
+      (= (m1_in val) (h.map.put m0 k3 v3))
+      (= (m1 val) (h.arena.exit m1_in))
+      (= (m2 val) (h.map.put.reuse m1 k1 vbad))
+      (= (g0 val) (h.map.get m0 k1))
+      (= (g2 val) (h.map.get m2 k1))
+      (= (res val) (h.cons g0 g2))
+      (ret res))))
+EOF
+cat src/xa_compiler_all.aln tests/air_fbip_arena_drv.aln > "$W/fbip_arena_drv_all.aln"
+"$COMP" --call xa-compile-to-elf-packed --aln-file-arg "$W/fbip_arena_drv_all.aln" --out-elf "$W/fbip_arena_drv" >/dev/null
+"$W/fbip_arena_drv" --call xa-tfa-m4b-elf --file-arg "$W/fbip_arena.airh" --out-elf "$W/fbip_arena.m4b" >/dev/null
+"$W/fbip_arena_drv" --call xa-tfa-legacy-elf --file-arg "$W/fbip_arena.airh" --out-elf "$W/fbip_arena.leg" >/dev/null
+chmod +x "$W/fbip_arena.m4b" "$W/fbip_arena.leg"
+for fa_rt in m4b leg; do
+  for args in "" "--gc-size 65536"; do
+    fa_got=$(timeout 60 "$W/fbip_arena.$fa_rt" $args --call main 2>&1) || true
+    if [ "$fa_got" != "(111 . 999999)" ]; then
+      echo "FAIL: fbip_arena $fa_rt ($args) expected '(111 . 999999)' (m0 intact), got: $fa_got"
+      exit 1
+    fi
+  done
+done
 PASS_CNT=$((PASS_CNT + 1))
 
 echo "AIR-M4B SELFTEST: $PASS_CNT checks passed (x86-64 air-m4b + AArch64 qemu parity)"
