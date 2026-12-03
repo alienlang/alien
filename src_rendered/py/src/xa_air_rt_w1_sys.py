@@ -819,7 +819,7 @@ def xa_air_rt_w1s_hof_routines():
                 [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("wv"), 7], 5],
-                    [sym("progn"), [sym("call-void"), "rt_err_not_vec"], [sym("ret"), [None]]]
+                    [sym("tailcall"), "rt_b_vec_set", sym("v"), sym("idx"), sym("val_v")]
                 ],
                 [
                     sym("if"),
@@ -857,7 +857,7 @@ def xa_air_rt_w1s_hof_routines():
                     [
                         sym("if"),
                         [sym("!="), [sym("and"), sym("wi"), 7], 0],
-                        [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                        [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [None]]]
                     ],
                     [
                         sym("let*"),

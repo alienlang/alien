@@ -1561,8 +1561,8 @@
          (list 'load b0 off-form)
          (list 'load base-form off-form))))))
 
-;; Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
-;; and eliding constant-true tests—before falling back to value evaluation.
+;; Lowers boolean conditions directly into CFG branches (inverting `not`, short-circuiting `b1` `and`/`or`,
+;; and eliding constant-true tests) before falling back to value evaluation.
 (def xa-air-rt-step-cond (cond-e tb targs fb fargs kstk st)
   (cond
     ((xa-air-rt-const-true-p cond-e)
@@ -3412,16 +3412,30 @@
              (m2 val (call "rt_str_append2" m1 (data "rt_d_nl"))))
         (tailcall "rt_fatal_str" m2)))
 
-    ;; Name of a closure as the legacy runtime prints it: looked up in xa_exports_table by closure address
-    ;; ("function" for lambdas / unlisted closures).
-    (routine "rt_clo_name" ((clo val)) -> (val)
-      (let* ((w i64 (val->i64 clo))
-             (cur i64 (sym-addr "xa_exports_table"))
-             (name i64 0))
+    ;; Return a public export's C-string name by exact tagged closure address, or zero on a miss.
+    (routine "rt_clo_name_in_table" ((w i64) (tbl i64)) -> (i64)
+      (attrs noguard)
+      (let ((cur i64 tbl))
+        (if (== cur 0) (ret 0))
         (while (!= (load i64 (i64->ptr cur) 0) 0)
           (if (== (+ (load i64 (i64->ptr cur) 8) 4) w)
-            (progn (set! name (load i64 (i64->ptr cur) 0)) (break)))
+            (ret (load i64 (i64->ptr cur) 0)))
           (set! cur (+ cur 24)))
+        (ret 0)))
+
+    ;; Look in the host and current JIT exports, then the caller table saved in each live JIT buffer's trailer.
+    ;; Unlisted closures (such as lambdas) still print "function".
+    (routine "rt_clo_name" ((clo val)) -> (val)
+      (let* ((w i64 (val->i64 clo))
+             (name i64 (call "rt_clo_name_in_table" w (sym-addr "xa_exports_table")))
+             (tc i64 (tc-load base)))
+        (if (and (== name 0) (!= tc 0))
+          (progn
+            (set! name (call "rt_clo_name_in_table" w (load i64 (i64->ptr (+ tc 296)) 0)))
+            (let ((node i64 (load i64 (i64->ptr (+ tc 400)) 0)))
+              (while (and (== name 0) (!= node 0))
+                (set! name (call "rt_clo_name_in_table" w (load i64 (i64->ptr (+ node 33554376)) 0)))
+                (set! node (load i64 (i64->ptr (+ node 33554424)) 0))))))
         (let ((nm val (data "rt_d_type_fn")))
           (if (!= name 0)
             (let ((n i64 0))
@@ -4599,7 +4613,13 @@
         (while (< i argc)
           (let* ((s val (call "rt_variadic_arg" args av i))
                  (ws i64 (val->i64 s)))
-            (if (!= (and ws 7) 2) (progn (call-void "rt_err_expects" (data "rt_d_efs_sapp") ws) (ret (nil))))
+            ;; Legacy/alien-eval wording: only a > 1030-argument (long apply) call names the offending type.
+            (if (!= (and ws 7) 2)
+              (progn
+                (if (> argc 1030)
+                  (call-void "rt_err_expects" (data "rt_d_efs_sapp") ws)
+                  (call-void "rt_err_not_str"))
+                (ret (nil))))
             (set! tot (+ tot (load i64 (i64->ptr (- ws 2)) 8)))
             (set! i (+ i 1))))
         (if (== tot 0) (ret (data "rt_d_empty")))
@@ -6140,6 +6160,7 @@
          (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
     (reverse (cdr r3))))
 
+;; Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
 (def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
   (let ((u-refs (if (null user-lmod)
                   nil

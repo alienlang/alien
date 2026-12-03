@@ -848,7 +848,7 @@ function xaAirRtW1sHofRoutines() {
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("wv"), 7n], 5n],
-          [sym("progn"), [sym("call-void"), "rt_err_not_vec"], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_b_vec_set", sym("v"), sym("idx"), sym("val_v")]
         ],
         [
           sym("if"),
@@ -886,7 +886,7 @@ function xaAirRtW1sHofRoutines() {
           [
             sym("if"),
             [sym("!="), [sym("and"), sym("wi"), 7n], 0n],
-            [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
           ],
           [
             sym("let*"),

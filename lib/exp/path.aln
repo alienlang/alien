@@ -1,4 +1,4 @@
-;;; lib/exp/path.aln — Pure lexical path manipulation and workspace confinement
+;;; lib/exp/path.aln -- Pure lexical path manipulation and workspace confinement
 ;;;
 ;;; 100% pure, --caps none compatible, mechanically extractable to Lean 4.
 ;;; All path resolution is lexical: no filesystem access, no symlink resolution,
@@ -14,7 +14,10 @@
           starts-with-p
           has-nul-p)
 
+  ;; Ordered list of individual lexical path segments.
   (type SegList (list str))
+
+  ;; Tagged lexical path result: `(t . path)` on success, `(nil . err-msg)` on rejection.
   (type PathResult (pair bool str))
 
   ;; ---------------------------------------------------------------------------

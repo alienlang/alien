@@ -979,7 +979,7 @@ pub fn xa_air_rt_w1s_hof_routines() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("!="), vec![sym("and"), sym("wv"), 7], 5],
-                    vec![sym("progn"), vec![sym("call-void"), "rt_err_not_vec"], vec![sym("ret"), vec![None]]]
+                    vec![sym("tailcall"), "rt_b_vec_set", sym("v"), sym("idx"), sym("val_v")]
                 ],
                 vec![
                     sym("if"),
@@ -1021,7 +1021,7 @@ pub fn xa_air_rt_w1s_hof_routines() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("!="), vec![sym("and"), sym("wi"), 7], 0],
-                        vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                        vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
                     ],
                     vec![
                         sym("let*"),
