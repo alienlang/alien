@@ -87,7 +87,7 @@ end, optimizer, runtime logic, GC and proofs are shared.
    ▼            (all unchanged, source level)
  AST ──lower──▶ AIR-H ──H passes──▶ AIR-H'
    (incl. --trace/--profile)         │ legalize
- Alien-S v2 (pre-lowered) ───────▶ AIR-L ──L passes
+  Alien-S runtime routines ──────▶ AIR-L ──L passes
                                      │
              ┌───────────────────────┤ per target
              ▼                       ▼
@@ -122,12 +122,11 @@ end, optimizer, runtime logic, GC and proofs are shared.
   `XIF`/`XAO`. `XAO6` and caches (`XSG7`/`XIF1`/`XPL2`)
   carry an explicit target-arch tag so x64 and a64
   artifacts can never be mixed.
-- **Pre-lowered runtime.** Following `origin/main`'s
-  `make lowered` pattern, the shipped compiler emits
-  pre-lowered per-target runtime tables generated from
-  Alien-S v2 (checked against live lowering by
-  `alien_s_selftest.sh`), so neither normal compiles nor
-  the cold C-VM bootstrap re-run RA on the runtime.
+- Typed Alien-S for portable runtime leaf routines expands to `routine`
+  forms before AIR-L lowering; see [Typed Alien-S](ALIEN-S.md). The current
+  portable runtime lowers these alongside the existing runtime forms.
+  Pre-lowered per-target tables remain a future optimization here; the
+  legacy x86 `make lowered` path is unchanged.
 
 ---
 
@@ -1028,13 +1027,14 @@ AIR-L:
 - The collector itself (`rt_gc`, copy/scan loops) runs
   with no `val` locals (raw `ptr`/`i64` only) in an
   N=0 frame, as today.
-- **Pre-lowered artifacts (`make lowered`).** `origin/main`
+- **Pre-lowered artifacts (`make lowered`, planned for AIR).** `origin/main`
   already ported prims, nsec/SHA/HMAC, cold syscall
   wrappers, Ryu (`rt_ryu`) and Eisel-Lemire (`rt_el_scan`)
-  to Alien-S and ships pre-lowered tables (`make lowered`,
+  to legacy x86 Alien-S and ships pre-lowered tables (`make lowered`,
   verified against live lowering by `alien_s_selftest.sh`).
-  Alien-S v2 keeps that workflow per target (`x64`, `a64`)
-  so normal compiles and cold C-VM bootstrap never re-run
+  On the portable AIR runtime today, routines (including [Typed Alien-S](ALIEN-S.md) leaves)
+  lower at compile time (§2); per-target (`x64`, `a64`) pre-lowered tables remain
+  a future optimization so normal compiles and cold C-VM bootstrap never re-run
   RA over the entire runtime.
 - **Oracle rule change.** AGENTS.md currently requires
   byte-identical Alien-S ports. After register
@@ -1247,7 +1247,7 @@ check`, the Stage-2 == Stage-3 fixed point, and Lean.
   TCP, seccomp, bignums, floats/SIMD, I/O) with the TSO
   list (§8) and syscall table (§9.1); keep hot routines
   as `(impl x86-64 ...)` / `(impl aarch64 ...)` bodies
-  and ship pre-lowered artifacts (`make lowered`); extend
+  (with per-target pre-lowered tables as a future optimization, §2); extend
   `xa_xao_linker.aln` and run the full test suite on A64.
 - **M6:** delete the direct x86 emission paths.
 

@@ -1,0 +1,11 @@
+(t nil nil nil nil nil nil)
+(t nil nil nil nil nil nil)
+(nil nil nil nil nil t t)
+(nil nil nil t nil nil nil)
+(nil nil nil t nil nil nil)
+(nil nil t nil nil nil nil)
+(nil nil t nil nil nil nil)
+(nil t nil nil nil nil nil)
+(nil nil nil nil t nil nil)
+(nil nil nil nil t nil nil)
+t t t t

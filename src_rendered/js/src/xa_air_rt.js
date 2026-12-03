@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 204 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,12 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -568,6 +574,264 @@ function xaAirRtScanModSigs(forms, sigs) {
     } else {
       return xaAirRtScanModSigs(tail(forms), sigs);
     }
+  }
+}
+
+/** Returns true if form x is a proper list of exact length n. */
+function xaAirRtSFormP(x, n) {
+  return (pairp(x) ? (al_truthy(xaAirProperListP(x)) ? (xaListLen(x) === n) : null) : null);
+}
+
+/** Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names. */
+function xaAirRtSName(x) {
+  if ((symbolp(x) && (!(x === null)) && (!(al_eq(x, true))))) {
+    const s = symbolToString(x);
+    if ((al_len(s) === 0n)) {
+      throw new Error("Alien-S: empty identifier");
+    } else if (((al_len(s) >= 5n) && al_equal(al_sub(s, 0n, 5n), "xa-s-"))) {
+      throw new Error("Alien-S: names beginning with xa-s- are reserved");
+    } else {
+      return s;
+    }
+  } else {
+    throw new Error("Alien-S: expected an identifier");
+  }
+}
+
+/** Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names. */
+function xaAirRtSBinding(x, env) {
+  const nm = xaAirRtSName(x);
+  const entry = xaSbGet(nm, env);
+  if ((entry === null)) {
+    throw new Error(("Alien-S: unbound name " + nm));
+  } else {
+    return tail(entry);
+  }
+}
+
+/** Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals. */
+function xaAirRtSSlice(x, env) {
+  const b = xaAirRtSBinding(x, env);
+  if (pairp(b)) {
+    return b;
+  } else {
+    throw new Error("Alien-S: expected a (slice u8) parameter");
+  }
+}
+
+/** Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars. */
+function xaAirRtSMutSlice(x, env) {
+  const b = xaAirRtSBinding(x, env);
+  if ((pairp(b) && al_truthy(nth(2n, b)))) {
+    return b;
+  } else {
+    throw new Error("Alien-S: put! requires a (slice u8 mut) parameter");
+  }
+}
+
+/** Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds. */
+function xaAirRtSParams(ps, env, abiRev, ptrRev) {
+  if ((ps === null)) {
+    return [env, reverse(abiRev), reverse(ptrRev)];
+  } else {
+    const p = head(ps);
+    const valid = (al_truthy(xaAirRtSFormP(p, 2n)) ? true : (() => { throw new Error("Alien-S: expected (name type) parameter"); })());
+    const nm = xaAirRtSName(head(p));
+    const ty = nth(1n, p);
+    if ((!(xaSbGet(nm, env) === null))) {
+      throw new Error(("Alien-S: duplicate parameter " + nm));
+    } else if (al_eq(ty, sym("i64"))) {
+      return xaAirRtSParams(tail(ps), xaSbPut(nm, sym("i64"), env), cons(p, abiRev), ptrRev);
+    } else if ((al_equal(ty, [sym("slice"), sym("u8")]) || al_equal(ty, [sym("slice"), sym("u8"), sym("mut")]))) {
+      const base = stringToSymbol(("xa-s-base-" + nm));
+      const len_2 = stringToSymbol(("xa-s-len-" + nm));
+      const ptr = stringToSymbol(("xa-s-ptr-" + nm));
+      const mut = al_equal(ty, [sym("slice"), sym("u8"), sym("mut")]);
+      return xaAirRtSParams(tail(ps), xaSbPut(nm, [ptr, len_2, mut], env), cons([len_2, sym("i64")], cons([base, sym("i64")], abiRev)), cons([ptr, sym("ptr"), [sym("i64->ptr"), base]], ptrRev));
+    } else {
+      throw new Error("Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter");
+    }
+  }
+}
+
+/** Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want. */
+function xaAirRtSExpr(x, want, env) {
+  const typed = xaAirRtSExprType(x, env);
+  const actual = head(typed);
+  if (al_eq(actual, want)) {
+    return tail(typed);
+  } else {
+    throw new Error(("Alien-S: expected " + symbolToString(want) + ", got " + symbolToString(actual)));
+  }
+}
+
+/** Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form. */
+function xaAirRtSExprType(x, env) {
+  if ((numberp(x) && (!f64p(x)))) {
+    if (((x < -9223372036854775808n) || (x > 9223372036854775807n))) {
+      throw new Error("Alien-S: i64 literal out of range");
+    } else {
+      return cons(sym("i64"), x);
+    }
+  } else if (symbolp(x)) {
+    if (al_eq(xaAirRtSBinding(x, env), sym("i64"))) {
+      return cons(sym("i64"), x);
+    } else {
+      throw new Error("Alien-S: a slice isn't a scalar; use len or at");
+    }
+  } else if ((pairp(x) && al_truthy(xaAirProperListP(x)))) {
+    const op = head(x);
+    if ((al_eq(op, sym("len")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      return cons(sym("i64"), nth(1n, xaAirRtSSlice(nth(1n, x), env)));
+    } else if (((al_eq(op, sym("at")) || al_eq(op, sym("at-unchecked"))) && al_truthy(xaAirRtSFormP(x, 3n)))) {
+      const sl = xaAirRtSSlice(nth(1n, x), env);
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      return cons(sym("i64"), (al_eq(op, sym("at")) ? [sym("xa-s-byte-at"), head(sl), nth(1n, sl), idx] : [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]]));
+    } else if ((al_eq(op, sym("if")) && al_truthy(xaAirRtSFormP(x, 4n)))) {
+      const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env);
+      const a = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      const b = xaAirRtSExpr(nth(3n, x), sym("i64"), env);
+      return cons(sym("i64"), [sym("if"), c, a, b]);
+    } else if ((al_truthy(xaAirRtSFormP(x, 3n)) && al_truthy(xaAirRtSBinopP(op)))) {
+      const math = xaAirRtInListP(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")]);
+      const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env);
+      const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      return cons((al_truthy(math) ? sym("i64") : sym("bool")), [xaAirRtSBinopTarget(op), a, b]);
+    } else if ((al_truthy(xaAirRtSFormP(x, 3n)) && al_truthy(xaAirRtSShiftP(op)))) {
+      const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env);
+      const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      return cons(sym("i64"), [op, a, xaAirRtSShiftCnt(b)]);
+    } else {
+      throw new Error("Alien-S: unsupported expression or wrong operand count");
+    }
+  } else {
+    throw new Error("Alien-S: expected an i64 expression");
+  }
+}
+
+/** Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator. */
+function xaAirRtSBinopP(op) {
+  return xaAirRtInListP(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">=")]);
+}
+
+/** Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator. */
+function xaAirRtSBinopTarget(op) {
+  if (al_eq(op, sym("bit-and"))) {
+    return sym("and");
+  } else if (al_eq(op, sym("bit-or"))) {
+    return sym("or");
+  } else if (al_eq(op, sym("bit-xor"))) {
+    return sym("xor");
+  } else if (al_eq(op, sym("="))) {
+    return sym("==");
+  } else {
+    return op;
+  }
+}
+
+/** Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar). */
+function xaAirRtSShiftP(op) {
+  return xaAirRtInListP(op, [sym("shl"), sym("shr"), sym("sar")]);
+}
+
+/** Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time. */
+function xaAirRtSShiftCnt(b) {
+  if (numberp(b)) {
+    return al_mod((al_mod(b, 64n) + 64n), 64n);
+  } else {
+    return [sym("and"), b, 63n];
+  }
+}
+
+/** Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env). */
+function xaAirRtSBindings(bs, env, acc) {
+  if ((bs === null)) {
+    return cons(reverse(acc), env);
+  } else {
+    const b = head(bs);
+    const valid = ((al_truthy(xaAirRtSFormP(b, 3n)) && al_eq(nth(1n, b), sym("i64"))) ? true : (() => { throw new Error("Alien-S: expected (name i64 initializer)"); })());
+    const nm = xaAirRtSName(head(b));
+    const init = xaAirRtSExpr(nth(2n, b), sym("i64"), env);
+    return xaAirRtSBindings(tail(bs), xaSbPut(nm, sym("i64"), env), cons([head(b), sym("i64"), init], acc));
+  }
+}
+
+/** Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list. */
+function xaAirRtSLetBindings(bs, outerEnv, bodyEnv, seen, acc) {
+  if ((bs === null)) {
+    return cons(reverse(acc), bodyEnv);
+  } else {
+    const b = head(bs);
+    const valid = ((al_truthy(xaAirRtSFormP(b, 3n)) && al_eq(nth(1n, b), sym("i64"))) ? true : (() => { throw new Error("Alien-S: expected (name i64 initializer)"); })());
+    const nm = xaAirRtSName(head(b));
+    const dup = ((xaSbGet(nm, seen) === null) ? true : (() => { throw new Error(("Alien-S: duplicate let binding " + nm)); })());
+    const init = xaAirRtSExpr(nth(2n, b), sym("i64"), outerEnv);
+    return xaAirRtSLetBindings(tail(bs), outerEnv, xaSbPut(nm, sym("i64"), bodyEnv), xaSbPut(nm, true, seen), cons([head(b), sym("i64"), init], acc));
+  }
+}
+
+/** Expands a list of typed Alien-S statements in order under env. */
+function xaAirRtSStmts(xs, env, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const s = xaAirRtSStmt(head(xs), env);
+    return xaAirRtSStmts(tail(xs), env, cons(s, acc));
+  }
+}
+
+/** Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form. */
+function xaAirRtSStmt(x, env) {
+  if ((!(pairp(x) && al_truthy(xaAirProperListP(x))))) {
+    throw new Error("Alien-S: expected a statement");
+  } else {
+    const op = head(x);
+    const n = xaListLen(x);
+    if ((al_eq(op, sym("return")) && (n === 2n))) {
+      return [sym("ret"), xaAirRtSExpr(nth(1n, x), sym("i64"), env)];
+    } else if ((al_eq(op, sym("set!")) && (n === 3n))) {
+      const v = nth(1n, x);
+      if (al_eq(xaAirRtSBinding(v, env), sym("i64"))) {
+        return [sym("set!"), v, xaAirRtSExpr(nth(2n, x), sym("i64"), env)];
+      } else {
+        throw new Error("Alien-S: slice parameters cannot be assigned");
+      }
+    } else if ((al_eq(op, sym("put!")) && (n === 4n))) {
+      const sl = xaAirRtSMutSlice(nth(1n, x), env);
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env);
+      return [sym("xa-s-byte-put"), head(sl), nth(1n, sl), idx, val];
+    } else if ((al_eq(op, sym("let")) && (n >= 3n) && al_truthy(xaAirProperListP(nth(1n, x))))) {
+      const b = xaAirRtSLetBindings(nth(1n, x), env, env, new Map(), null);
+      return cons(sym("let"), cons(head(b), xaAirRtSStmts(tail(tail(x)), tail(b), null)));
+    } else if ((al_eq(op, sym("let*")) && (n >= 3n) && al_truthy(xaAirProperListP(nth(1n, x))))) {
+      const b = xaAirRtSBindings(nth(1n, x), env, null);
+      return cons(sym("let*"), cons(head(b), xaAirRtSStmts(tail(tail(x)), tail(b), null)));
+    } else if ((al_eq(op, sym("if")) && ((n === 3n) || (n === 4n)))) {
+      const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env);
+      const arms = xaAirRtSStmts(tail(tail(x)), env, null);
+      return cons(sym("if"), cons(c, arms));
+    } else if ((al_eq(op, sym("while")) && (n >= 3n))) {
+      return cons(sym("while"), cons(xaAirRtSExpr(nth(1n, x), sym("bool"), env), xaAirRtSStmts(tail(tail(x)), env, null)));
+    } else if (al_eq(op, sym("progn"))) {
+      return cons(sym("progn"), xaAirRtSStmts(tail(x), env, null));
+    } else {
+      throw new Error("Alien-S: unsupported statement or wrong operand count");
+    }
+  }
+}
+
+/** Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form. */
+function xaAirRtSExpand(form) {
+  if ((!(pairp(form) && al_truthy(xaAirProperListP(form)) && (xaListLen(form) >= 6n) && al_eq(head(form), sym("def")) && al_truthy(xaAirProperListP(nth(2n, form))) && al_eq(nth(3n, form), sym("->")) && al_eq(nth(4n, form), sym("i64"))))) {
+    throw new Error("Alien-S: expected (def name (params...) -> i64 statements...)");
+  } else {
+    const name = xaAirRtSName(nth(1n, form));
+    const p = xaAirRtSParams(nth(2n, form), new Map(), null, null);
+    const body = xaAirRtSStmts(tail(tail(tail(tail(tail(form))))), nth(0n, p), null);
+    const ptrs = nth(2n, p);
+    const stmts = ((ptrs === null) ? body : [cons(sym("let"), cons(ptrs, body))]);
+    return append([sym("routine"), name, nth(1n, p), sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")]], stmts);
   }
 }
 
@@ -1136,6 +1400,57 @@ function xaAirRtApplyUnop(hd, pairOp, st) {
   }
 }
 
+/**
+ * Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
+ * (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
+ */
+function xaAirRtSByteAt(ptr, len_2, idx, st) {
+  const neg = xaAirRtEmit1("neg_", "b1", "l.lt", [idx, [sym("imm-i"), 0n]], st);
+  const err = xaAirRtFreshBlk("soob_", tail(neg));
+  const upper = xaAirRtFreshBlk("supper_", tail(err));
+  const ok = xaAirRtFreshBlk("sat_", tail(upper));
+  const errRef = [sym("blk-ref"), head(err), null];
+  const negBr = xaAirMkTerm("br", [head(head(neg)), errRef, [sym("blk-ref"), head(upper), null]], null, null);
+  const st1 = xaAirRtCloseBlk(negBr, tail(ok));
+  const st2 = xaAirRtOpenBlk(head(upper), null, null, st1);
+  const end = xaAirRtEmit1("end_", "b1", "l.ge", [idx, len_2], st2);
+  const endBr = xaAirMkTerm("br", [head(head(end)), errRef, [sym("blk-ref"), head(ok), null]], null, null);
+  const st3 = xaAirRtCloseBlk(endBr, tail(end));
+  const st4 = xaAirRtOpenBlk(head(err), null, ["cold"], st3);
+  const st5 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), st4);
+  const st6 = xaAirRtOpenBlk(head(ok), null, null, st5);
+  const byte = xaAirRtEmit1("ld_", "i8", "l.load", [[sym("imm-type"), "i8"], ptr, idx], st6);
+  return xaAirRtEmit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(byte))], tail(byte));
+}
+
+/**
+ * Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
+ * or value outside 0..255 (unsigned > 255) before truncating and storing i8.
+ */
+function xaAirRtSBytePut(ptr, len_2, idx, val, st) {
+  const neg = xaAirRtEmit1("neg_", "b1", "l.lt", [idx, [sym("imm-i"), 0n]], st);
+  const err = xaAirRtFreshBlk("soob_", tail(neg));
+  const upper = xaAirRtFreshBlk("supper_", tail(err));
+  const rng = xaAirRtFreshBlk("srng_", tail(upper));
+  const ok = xaAirRtFreshBlk("sput_", tail(rng));
+  const errRef = [sym("blk-ref"), head(err), null];
+  const negBr = xaAirMkTerm("br", [head(head(neg)), errRef, [sym("blk-ref"), head(upper), null]], null, null);
+  const st1 = xaAirRtCloseBlk(negBr, tail(ok));
+  const st2 = xaAirRtOpenBlk(head(upper), null, null, st1);
+  const end = xaAirRtEmit1("end_", "b1", "l.ge", [idx, len_2], st2);
+  const endBr = xaAirMkTerm("br", [head(head(end)), errRef, [sym("blk-ref"), head(rng), null]], null, null);
+  const st3 = xaAirRtCloseBlk(endBr, tail(end));
+  const st4 = xaAirRtOpenBlk(head(rng), null, null, st3);
+  const badv = xaAirRtEmit1("rng_", "b1", "l.ugt", [val, [sym("imm-i"), 255n]], st4);
+  const rngBr = xaAirMkTerm("br", [head(head(badv)), errRef, [sym("blk-ref"), head(ok), null]], null, null);
+  const st5 = xaAirRtCloseBlk(rngBr, tail(badv));
+  const st6 = xaAirRtOpenBlk(head(err), null, ["cold"], st5);
+  const st7 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), st6);
+  const st8 = xaAirRtOpenBlk(head(ok), null, null, st7);
+  const bval = xaAirRtEmit1("cv_", "i8", "l.trunc", [[sym("imm-type"), "i8"], val], st8);
+  return xaAirRtEmit0("l.store", [[sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval));
+}
+
 /** Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered. */
 function xaAirRtFinishExprCall(kind, extra, vals, st) {
   if (al_equal(kind, sym("unop"))) {
@@ -1163,6 +1478,8 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
     return xaAirRtEmit1("sl_", tail(nth(1n, vals)), "l.select", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("fma"))) {
     return xaAirRtEmit1("fm_", extra, "l.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("s-byte-at"))) {
+    return xaAirRtSByteAt(head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("load"))) {
     return xaAirRtEmit1("ld_", extra, "l.load", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
   } else if (al_equal(kind, sym("load-acq"))) {
@@ -1214,7 +1531,9 @@ function xaAirRtCollectOps(vals, acc) {
 
 /** Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered. */
 function xaAirRtFinishStmtCall(kind, extra, vals, st) {
-  if (al_equal(kind, sym("store"))) {
+  if (al_equal(kind, sym("s-byte-put"))) {
+    return xaAirRtSBytePut(head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
+  } else if (al_equal(kind, sym("store"))) {
     return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("store-rel"))) {
     return xaAirRtEmit0Attrs("l.store.rel", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "rel"]], st);
@@ -1800,6 +2119,8 @@ function xaAirRtStepExpr(form, kstk, st) {
         const elseB = head(bre);
         return xaAirRtStepCond(ce, thenB, null, elseB, null, cons([sym("k-if-expr-enter"), te, ee, preSids, preVals, thenB, elseB], kstk), tail(bre));
       }
+    } else if (al_equal(hd, "xa-s-byte-at")) {
+      return xaAirRtEvalArgs(sym("s-byte-at"), null, tail(form), null, kstk, st);
     } else if (al_equal(hd, "load")) {
       const mty = xaAirRtParseTy(nth(1n, form));
       const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
@@ -1970,6 +2291,8 @@ function xaAirRtStepStmt(form, kstk, st) {
       return xaAirRtEvalArgs(sym("tailcall"), xaAirRtLblStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
     } else if (al_equal(hd, "tailcall-clo")) {
       return xaAirRtEvalArgs(sym("tailcall-clo"), null, tail(form), true, kstk, st);
+    } else if (al_equal(hd, "xa-s-byte-put")) {
+      return xaAirRtEvalArgs(sym("s-byte-put"), null, tail(form), true, kstk, st);
     } else if (al_equal(hd, "store")) {
       const mty = xaAirRtParseTy(nth(1n, form));
       const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
@@ -2805,6 +3128,8 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_call_clo", acc));
       } else if ((al_equal(hd, "sdiv") || al_equal(hd, "udiv") || al_equal(hd, "srem") || al_equal(hd, "urem"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
+      } else if ((al_equal(hd, "xa-s-byte-at") || al_equal(hd, "xa-s-byte-put"))) {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_prim_oob", acc));
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc));

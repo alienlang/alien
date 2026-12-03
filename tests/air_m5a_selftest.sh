@@ -13,8 +13,11 @@
 #      - 32-arg + 120K TCO + 8-reg extra-args boundary under 64KB GC churn
 #      - Runtime error parity (Expected integer, Division by zero, Expected pair, Index out of bounds, len, error)
 #      - >1MiB compiled Alien program forcing bcond -> bcond-far widening & adrp+add far data
-#      - ALL 34 origin/arm64 source programs live under qemu-aarch64 matching x86-64 --backend elf byte-for-byte
+#      - 34-program AArch64 parity suite live under qemu-aarch64 matching x86-64 --backend elf byte-for-byte
+#        (uses origin/arm64:tests/arm64/*.aln when that git ref exists; otherwise falls back to the checked-in
+#         fresh offline replacement suite in tests/air_m5a_parity/ with MANIFEST.txt and .expected verification)
 # Usage: sh tests/air_m5a_selftest.sh [work-dir]
+# Env:   AIR_M5A_PARITY_SOURCE=auto|offline|origin/arm64 (default: auto)
 set -eu
 
 COMP="${COMPILER:-build/alien-compiler}"
@@ -283,11 +286,130 @@ EOF
 check_a64_elf_hdr "$W/raw_long_far.a64"
 PASS_CNT=$((PASS_CNT + 4))
 
+# 5b. Validate 34-program parity source, manifest, and offline fixture integrity (always runs, even without qemu-aarch64)
+# Provenance note:
+#   The public github.com/yariv/alien snapshot contains only `main` (from a squashed initial
+#   snapshot) with no `origin/arm64` branch, tags, or history for the historical
+#   `tests/arm64/*.aln` files. When `origin/arm64` is absent, this gate falls back to the
+#   checked-in 34-program fresh offline replacement suite in `tests/air_m5a_parity/` (clearly
+#   labeled fresh coverage, NOT original `origin/arm64` fixtures) and validates its manifest,
+#   exact 1:1 file set, and `.expected` outputs.
+cat > "$W/parity_expected.list" <<'EOF'
+bounded-increment
+boxed-branches
+boxed-byte
+boxed-predicates
+bitwise-values
+case-values
+cond-values
+dynamic-strings
+error-branches
+fixnum-arithmetic
+fixnum-divmod
+fixnum-predicates
+fixnum-shifts
+lexical-bindings
+list-constructor
+list-source
+numeric-compare
+polymorphic-reads
+quoted-data
+self-tail
+sequences
+short-circuit-values
+static-symbols
+string-equality
+string-scanner
+tag-predicates
+truth-values
+typed-pairs
+typed-string-reader
+typed-strings
+vector-updates
+vectors
+wide-calls
+wide-tail
+EOF
+
+PARITY_SRC_MODE="${AIR_M5A_PARITY_SOURCE:-auto}"
+HAS_ORIGIN_ARM64=0
+if command -v git >/dev/null 2>&1 && git rev-parse --verify origin/arm64 >/dev/null 2>&1; then
+  HAS_ORIGIN_ARM64=1
+fi
+case "$PARITY_SRC_MODE" in
+  auto)
+    if [ "$HAS_ORIGIN_ARM64" = 1 ]; then
+      PARITY_MODE="origin/arm64"
+    else
+      PARITY_MODE="offline"
+    fi
+    ;;
+  origin/arm64|offline)
+    PARITY_MODE="$PARITY_SRC_MODE"
+    ;;
+  *)
+    echo "FAIL: invalid AIR_M5A_PARITY_SOURCE='$PARITY_SRC_MODE' (expected auto, offline, or origin/arm64)"
+    exit 1
+    ;;
+esac
+
+PARITY_DIR="tests/air_m5a_parity"
+PARITY_MANIFEST="$PARITY_DIR/MANIFEST.txt"
+if [ "$PARITY_MODE" = "origin/arm64" ]; then
+  if [ "$HAS_ORIGIN_ARM64" != 1 ]; then
+    echo "FAIL: origin/arm64 git branch not found (requested AIR_M5A_PARITY_SOURCE=origin/arm64)"
+    exit 1
+  fi
+  PARITY_LABEL="origin/arm64 source programs"
+else
+  if [ "$HAS_ORIGIN_ARM64" = 1 ]; then
+    PARITY_LABEL="fresh offline parity replacements (offline mode)"
+  else
+    PARITY_LABEL="fresh offline parity replacements (origin/arm64 absent)"
+  fi
+  [ -f "$PARITY_MANIFEST" ] || {
+    echo "FAIL: missing offline parity manifest $PARITY_MANIFEST"
+    exit 1
+  }
+  grep -v '^[[:space:]]*#' "$PARITY_MANIFEST" | grep -v '^[[:space:]]*$' > "$W/parity_manifest.list" || true
+  if ! cmp -s "$W/parity_expected.list" "$W/parity_manifest.list"; then
+    echo "FAIL: $PARITY_MANIFEST case list does not match expected 34 parity cases"
+    diff -u "$W/parity_expected.list" "$W/parity_manifest.list" || true
+    exit 1
+  fi
+  {
+    printf '%s\n' "MANIFEST.txt"
+    while IFS= read -r fx_name; do
+      printf '%s.aln\n' "$fx_name"
+      printf '%s.expected\n' "$fx_name"
+    done < "$W/parity_expected.list"
+  } | LC_ALL=C sort > "$W/parity_dir_expected.list"
+  LC_ALL=C ls -A -- "$PARITY_DIR" | LC_ALL=C sort > "$W/parity_dir_actual.list"
+  if ! cmp -s "$W/parity_dir_expected.list" "$W/parity_dir_actual.list"; then
+    echo "FAIL: $PARITY_DIR file set does not match MANIFEST.txt 1:1 (missing or orphan files)"
+    diff -u "$W/parity_dir_expected.list" "$W/parity_dir_actual.list" || true
+    exit 1
+  fi
+  while IFS= read -r fx_name; do
+    fx_src="$PARITY_DIR/$fx_name.aln"
+    fx_exp="$PARITY_DIR/$fx_name.expected"
+    if [ ! -f "$fx_src" ] || [ ! -s "$fx_src" ]; then
+      echo "FAIL: missing or empty offline parity fixture $fx_src"
+      exit 1
+    fi
+    if [ ! -f "$fx_exp" ] || [ ! -s "$fx_exp" ]; then
+      echo "FAIL: missing or empty offline parity expected file $fx_exp"
+      exit 1
+    fi
+  done < "$W/parity_expected.list"
+fi
+PASS_CNT=$((PASS_CNT + 1))
+
 # Locate qemu-aarch64 (probing $HOME/.local/bin as well)
 QEMU=$(PATH="$HOME/.local/bin:$PATH" command -v qemu-aarch64 || PATH="$HOME/.local/bin:$PATH" command -v qemu-aarch64-static || true)
 if [ -z "$QEMU" ]; then
-  echo "  [SKIP] air-m5a live qemu-aarch64 execution: qemu-aarch64 not found"
-  echo "AIR-M5A SELFTEST: $PASS_CNT offline ELF/CLI checks passed (qemu-aarch64 skipped)"
+  echo "  [SKIP] air-m5a live qemu-aarch64 execution ($PARITY_LABEL): qemu-aarch64 not found"
+  echo "AIR-M5A SELFTEST: $PASS_CNT offline ELF/CLI checks passed ($PARITY_LABEL; qemu-aarch64 skipped)"
   exit 0
 fi
 
@@ -335,6 +457,12 @@ diff_m5a() {
 
   if [ "$elf_rc" != "$a64_rc" ]; then
     echo "FAIL: $name exit code mismatch (elf=$elf_rc a64=$a64_rc)"
+    echo "  elf err: $(cat -- "$W/$name.elf.err")"
+    echo "  a64 err: $(cat -- "$W/$name.a64.err")"
+    exit 1
+  fi
+  if [ "$elf_rc" != 0 ] && [ "$name" != "a64_error-branches" ]; then
+    echo "FAIL: $name exited $elf_rc on both backends (expected 0)"
     echo "  elf err: $(cat -- "$W/$name.elf.err")"
     echo "  a64 err: $(cat -- "$W/$name.a64.err")"
     exit 1
@@ -607,49 +735,76 @@ if [ "$far_sz" -le 1179648 ]; then
 fi
 PASS_CNT=$((PASS_CNT + 1))
 
-# 13. ALL 34 origin/arm64 source programs live under qemu-aarch64 vs x86-64 --backend elf
+# 13. 34-program AArch64 parity suite live under qemu-aarch64 vs x86-64 --backend elf
+# (Mode selection, manifest, and offline fixture integrity were validated in step 5b.)
 ARM64_CNT=0
-if command -v git >/dev/null 2>&1 && git rev-parse --verify origin/arm64 >/dev/null 2>&1; then
+if [ "$PARITY_MODE" = "origin/arm64" ]; then
   sed -n '/^(def xa-std-scan-run /,/^$/{ s/xa-std-scan-run/scan-reader-run/g; p; }' src/xa_stdlib.aln > "$W/a64_scan_helper.aln"
   sed -n '/^(def xa-rev-prepend /,/^$/p' src/xa_ir_asm.aln > "$W/a64_list_helper.aln"
   sed -n '/^(def xa-case-norm-datums /,/^$/p' src/xa_comp_expr.aln > "$W/a64_case_helper.aln"
   sed -n '/^(def xa-str-cmp-rev /,/^$/p;/^(def xa-str-cmp /,/^$/p' src/xa_ir_asm.aln | sed 's/xa-str-cmp(/fixture-cmp-str (/g;s/xa-str-cmp /fixture-cmp-str /g' > "$W/a64_cmp_helper.aln"
-  for name in \
-    bounded-increment boxed-branches boxed-byte boxed-predicates bitwise-values \
-    case-values cond-values dynamic-strings error-branches fixnum-arithmetic \
-    fixnum-divmod fixnum-predicates fixnum-shifts lexical-bindings list-constructor \
-    list-source numeric-compare polymorphic-reads quoted-data self-tail \
-    sequences short-circuit-values static-symbols string-equality string-scanner \
-    tag-predicates truth-values typed-pairs typed-string-reader typed-strings \
-    vector-updates vectors wide-calls wide-tail; do
-    case "$name" in
+  while IFS= read -r fx_name; do
+    case "$fx_name" in
       string-scanner)
-        { cat "$W/a64_scan_helper.aln"; git show "origin/arm64:tests/arm64/$name.aln"; } > "$W/a64_$name.src"
+        { cat "$W/a64_scan_helper.aln"; git show "origin/arm64:tests/arm64/$fx_name.aln"; } > "$W/a64_$fx_name.src"
         ;;
       list-source)
-        { cat "$W/a64_list_helper.aln"; git show "origin/arm64:tests/arm64/$name.aln"; } > "$W/a64_$name.src"
+        { cat "$W/a64_list_helper.aln"; git show "origin/arm64:tests/arm64/$fx_name.aln"; } > "$W/a64_$fx_name.src"
         ;;
       list-constructor)
-        { cat "$W/a64_case_helper.aln"; git show "origin/arm64:tests/arm64/$name.aln"; } > "$W/a64_$name.src"
+        { cat "$W/a64_case_helper.aln"; git show "origin/arm64:tests/arm64/$fx_name.aln"; } > "$W/a64_$fx_name.src"
         ;;
       numeric-compare)
-        { cat "$W/a64_cmp_helper.aln"; git show "origin/arm64:tests/arm64/$name.aln"; } > "$W/a64_$name.src"
+        { cat "$W/a64_cmp_helper.aln"; git show "origin/arm64:tests/arm64/$fx_name.aln"; } > "$W/a64_$fx_name.src"
         ;;
       polymorphic-reads)
         {
           printf '(defstruct xa-cmod xcmcode xcmcold xcmdata xcmfuns xcmfunord xcmtops xcmlams xcmid xcmsyms xcmsymord xcmstrs xcmstrord xcmbigs xcmbigord xcmquos xcmpure xcmglobs xcmglobord xcmlocals xcmexports xcmprof xcmcaps xcminline xcmutbl xcmo2)\n'
-          git show "origin/arm64:tests/arm64/$name.aln"
-        } > "$W/a64_$name.src"
+          git show "origin/arm64:tests/arm64/$fx_name.aln"
+        } > "$W/a64_$fx_name.src"
         ;;
       *)
-        git show "origin/arm64:tests/arm64/$name.aln" > "$W/a64_$name.src"
+        git show "origin/arm64:tests/arm64/$fx_name.aln" > "$W/a64_$fx_name.src"
         ;;
     esac
-    diff_m5a "a64_$name" "$(cat "$W/a64_$name.src")" "--gc-size 65536"
+    diff_m5a "a64_$fx_name" "$(cat -- "$W/a64_$fx_name.src")" "--gc-size 65536"
+    if [ "$a64_rc" != 0 ]; then
+      if [ "$fx_name" != "error-branches" ] || [ "$a64_rc" != 1 ] || [ ! -s "$W/a64_$fx_name.elf.err" ] || [ ! -s "$W/a64_$fx_name.a64.err" ] || [ "$(head -n 1 -- "$W/a64_$fx_name.elf.err")" != "$(head -n 1 -- "$W/a64_$fx_name.a64.err")" ]; then
+        echo "FAIL: origin/arm64 fixture $fx_name exited $a64_rc unexpectedly or stderr mismatch"
+        echo "  elf err: $(cat -- "$W/a64_$fx_name.elf.err")"
+        echo "  a64 err: $(cat -- "$W/a64_$fx_name.a64.err")"
+        exit 1
+      fi
+    fi
     ARM64_CNT=$((ARM64_CNT + 1))
-  done
+  done < "$W/parity_expected.list"
 else
-  echo "FAIL: origin/arm64 git branch not found for 34-program AArch64 parity suite"
+  while IFS= read -r fx_name; do
+    fx_src="$PARITY_DIR/$fx_name.aln"
+    fx_exp="$PARITY_DIR/$fx_name.expected"
+    diff_m5a "a64_$fx_name" "$(cat -- "$fx_src")" "--gc-size 65536"
+    if [ "$a64_rc" != 0 ]; then
+      echo "FAIL: offline parity fixture $fx_name exited $a64_rc (expected 0)"
+      echo "  a64 err: $(cat -- "$W/a64_$fx_name.a64.err")"
+      exit 1
+    fi
+    if [ -s "$W/a64_$fx_name.elf.err" ] || [ -s "$W/a64_$fx_name.a64.err" ]; then
+      echo "FAIL: offline parity fixture $fx_name wrote unexpected stderr"
+      echo "  elf err: $(cat -- "$W/a64_$fx_name.elf.err")"
+      echo "  a64 err: $(cat -- "$W/a64_$fx_name.a64.err")"
+      exit 1
+    fi
+    if ! cmp -s "$fx_exp" "$W/a64_$fx_name.a64.out"; then
+      echo "FAIL: offline parity fixture $fx_name stdout mismatch vs $fx_exp:"
+      echo "  expected: $(cat -- "$fx_exp")"
+      echo "  got:      $(cat -- "$W/a64_$fx_name.a64.out")"
+      exit 1
+    fi
+    ARM64_CNT=$((ARM64_CNT + 1))
+  done < "$W/parity_expected.list"
+fi
+if [ "$ARM64_CNT" != 34 ]; then
+  echo "FAIL: expected 34 AArch64 parity programs, ran $ARM64_CNT"
   exit 1
 fi
 
@@ -771,4 +926,4 @@ diff_m5a "audit_a2_9_extra_argc" '
 # 14.6 A1-2: f64p quote literal compiles cleanly and matches x86-64
 diff_m5a "audit_a1_2_f64_quote" '(def f () '\''(1.5)) (print (pairp (f)))'
 
-echo "AIR-M5A SELFTEST: $PASS_CNT checks passed ($ARM64_CNT origin/arm64 source programs live-verified on qemu-aarch64)"
+echo "AIR-M5A SELFTEST: $PASS_CNT checks passed ($ARM64_CNT $PARITY_LABEL live-verified on qemu-aarch64)"

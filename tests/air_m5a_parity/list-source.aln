@@ -1,0 +1,30 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: list-source
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: list traversal, reverse-prepend construction, car/cdr/cadr/cddr, length, nth bounds, improper lists, GC.
+
+;; Reverse xs onto acc via cons.
+(def- rev-prepend (xs acc)
+  (if (null xs)
+    acc
+    (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Build list (1 2 ... n) into acc.
+(def- range-list ((n i64) acc)
+  (if (<= n 0)
+    acc
+    (range-list (- n 1) (cons n acc))))
+
+;; Sum all integer elements in list xs.
+(def- sum-list (xs acc)
+  (if (null xs)
+    acc
+    (sum-list (cdr xs) (+ acc (car xs)))))
+
+(let* ((a (range-list 80 nil))
+       (b (rev-prepend (list 100 200 300) a))
+       (imp (cons 1 (cons 2 3))))
+  (print (car nil) (cdr nil) (cadr b) (cddr (list 10 20 30 40)))
+  (print (length nil) (length a) (length b) (length imp))
+  (print (nth -1 b) (nth 0 b) (nth 2 b) (nth 3 b) (nth 82 b) (nth 999 b))
+  (print (sum-list a 0) (sum-list b 0))
+  (print (car imp) (car (cdr imp)) (cdr (cdr imp))))

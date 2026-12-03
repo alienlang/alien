@@ -1,0 +1,25 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: typed-pairs
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: typed i64 parameters combined with heap pair construction/traversal, unboxing/reboxing across GC churn.
+
+;; Build a list of n (i . seed) pairs with typed i64 counters.
+(def- make-pair-chain ((n i64) (seed i64) acc)
+  (if (<= n 0)
+    acc
+    (make-pair-chain (fx- n 1) (fx+ seed 3) (cons (cons n seed) acc))))
+
+;; Fold a list of (k . v) pairs into (sum-k . sum-v) using typed accumulators.
+(def- fold-pair-chain (xs (sum-k i64) (sum-v i64))
+  (if (null xs)
+    (cons sum-k sum-v)
+    (let ((cell (car xs)))
+      (fold-pair-chain (cdr xs) (fx+ sum-k (car cell)) (fx+ sum-v (cdr cell))))))
+
+;; Swap pair p components and offset them by typed delta.
+(def- swap-pair (p (delta i64))
+  (cons (fx+ (cdr p) delta) (fx- (car p) delta)))
+
+(let* ((chain (make-pair-chain 200 10 nil))
+       (totals (fold-pair-chain chain 0 0))
+       (swapped (swap-pair totals 5)))
+  (print (length chain) (car chain) totals swapped))

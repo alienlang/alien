@@ -1,0 +1,24 @@
+;; Fresh offline AArch64 AIR M5a parity fixture: vector-updates
+;; Provenance: freshly authored replacement for the public snapshot (not an original origin/arm64 fixture).
+;; Semantics: functional vec-set and put (positive/negative indices), immutability of prior vectors, chained updates under GC.
+
+;; Perform n chained functional vec-set updates rotating across slots.
+(def- chain-updates ((n i64) v)
+  (if (<= n 0)
+    v
+    (let* ((idx (fxmod n (vec-len v)))
+           (nv (vec-set v idx (cons n (vec-ref v idx)))))
+      (chain-updates (fx- n 1) nv))))
+
+(let* ((v0 (vec 10 20 30 40))
+       (v1 (vec-set v0 0 99))
+       (v2 (vec-set v1 -1 "end"))
+       (v3 (put v2 2 (vec "nested" 77)))
+       (v4 (put v3 -3 (quote mid)))
+       (accum (chain-updates 120 (vec 0 0 0 0))))
+  (print v0)
+  (print v1)
+  (print v2)
+  (print v3)
+  (print v4)
+  (print (vec-len accum) (length (vec-ref accum 0)) (car (vec-ref accum 0)) (car (vec-ref accum 3))))

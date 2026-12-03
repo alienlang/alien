@@ -1,8 +1,9 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 204 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
@@ -524,6 +525,264 @@ pub fn xa_air_rt_scan_mod_sigs(forms: Val, sigs: Val) -> Val {
         } else {
             xa_air_rt_scan_mod_sigs(tail(forms), sigs)
         }
+    }
+}
+
+/// Returns true if form x is a proper list of exact length n.
+pub fn xa_air_rt_s_form_p(x: Val, n: Val) -> Val {
+    (if pairp(x) { (if al_truthy(xa_air_proper_list_p(x)) { (xa_list_len(x) == n) } else { None }) } else { None })
+}
+
+/// Validates a typed Alien-S identifier symbol, rejecting empty, nil/t, and reserved xa-s- names.
+pub fn xa_air_rt_s_name(x: Val) -> Val {
+    if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
+        let s = symbol_to_string(x);
+        if (s.len() == 0) {
+            panic!("{}", "Alien-S: empty identifier");
+        } else if ((s.len() >= 5) && ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-s-")) {
+            panic!("{}", "Alien-S: names beginning with xa-s- are reserved");
+        } else {
+            s
+        }
+    } else {
+        panic!("{}", "Alien-S: expected an identifier");
+    }
+}
+
+/// Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
+pub fn xa_air_rt_s_binding(x: Val, env: Val) -> Val {
+    let nm = xa_air_rt_s_name(x);
+    let entry = xa_sb_get(nm, env);
+    if entry.is_none() {
+        panic!("{}", concat("Alien-S: unbound name ", nm));
+    } else {
+        tail(entry)
+    }
+}
+
+/// Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+pub fn xa_air_rt_s_slice(x: Val, env: Val) -> Val {
+    let b = xa_air_rt_s_binding(x, env);
+    if pairp(b) {
+        b
+    } else {
+        panic!("{}", "Alien-S: expected a (slice u8) parameter");
+    }
+}
+
+/// Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+pub fn xa_air_rt_s_mut_slice(x: Val, env: Val) -> Val {
+    let b = xa_air_rt_s_binding(x, env);
+    if (pairp(b) && al_truthy(nth(2, b))) {
+        b
+    } else {
+        panic!("{}", "Alien-S: put! requires a (slice u8 mut) parameter");
+    }
+}
+
+/// Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
+pub fn xa_air_rt_s_params(ps: Val, env: Val, abi_rev: Val, ptr_rev: Val) -> Val {
+    if ps.is_none() {
+        vec![env, reverse(abi_rev), reverse(ptr_rev)]
+    } else {
+        let p = head(ps);
+        let valid = (if al_truthy(xa_air_rt_s_form_p(p, 2)) { true } else { panic!("{}", "Alien-S: expected (name type) parameter") });
+        let nm = xa_air_rt_s_name(head(p));
+        let ty = nth(1, p);
+        if (!(xa_sb_get(nm, env)).is_none()) {
+            panic!("{}", concat("Alien-S: duplicate parameter ", nm));
+        } else if al_eq(ty, sym("i64")) {
+            xa_air_rt_s_params(tail(ps), xa_sb_put(nm, sym("i64"), env), cons(p, abi_rev), ptr_rev)
+        } else if ((ty == vec![sym("slice"), sym("u8")]) || (ty == vec![sym("slice"), sym("u8"), sym("mut")])) {
+            let base = string_to_symbol(concat("xa-s-base-", nm));
+            let len_2 = string_to_symbol(concat("xa-s-len-", nm));
+            let ptr = string_to_symbol(concat("xa-s-ptr-", nm));
+            let mut_ = (ty == vec![sym("slice"), sym("u8"), sym("mut")]);
+            xa_air_rt_s_params(tail(ps), xa_sb_put(nm, vec![ptr, len_2, mut_], env), cons(vec![len_2, sym("i64")], cons(vec![base, sym("i64")], abi_rev)), cons(vec![ptr, sym("ptr"), vec![sym("i64->ptr"), base]], ptr_rev))
+        } else {
+            panic!("{}", "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter");
+        }
+    }
+}
+
+/// Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want.
+pub fn xa_air_rt_s_expr(x: Val, want: Val, env: Val) -> Val {
+    let typed = xa_air_rt_s_expr_type(x, env);
+    let actual = head(typed);
+    if al_eq(actual, want) {
+        tail(typed)
+    } else {
+        panic!("{}", concat("Alien-S: expected ", symbol_to_string(want), ", got ", symbol_to_string(actual)));
+    }
+}
+
+/// Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form.
+pub fn xa_air_rt_s_expr_type(x: Val, env: Val) -> Val {
+    if (numberp(x) && (!f64p(x))) {
+        if ((x < -9223372036854775808) || (x > 9223372036854775807)) {
+            panic!("{}", "Alien-S: i64 literal out of range");
+        } else {
+            cons(sym("i64"), x)
+        }
+    } else if symbolp(x) {
+        if al_eq(xa_air_rt_s_binding(x, env), sym("i64")) {
+            cons(sym("i64"), x)
+        } else {
+            panic!("{}", "Alien-S: a slice isn't a scalar; use len or at");
+        }
+    } else if (pairp(x) && al_truthy(xa_air_proper_list_p(x))) {
+        let op = head(x);
+        if (al_eq(op, sym("len")) && al_truthy(xa_air_rt_s_form_p(x, 2))) {
+            cons(sym("i64"), nth(1, xa_air_rt_s_slice(nth(1, x), env)))
+        } else if ((al_eq(op, sym("at")) || al_eq(op, sym("at-unchecked"))) && al_truthy(xa_air_rt_s_form_p(x, 3))) {
+            let sl = xa_air_rt_s_slice(nth(1, x), env);
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            cons(sym("i64"), (if al_eq(op, sym("at")) { vec![sym("xa-s-byte-at"), head(sl), nth(1, sl), idx] } else { vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), head(sl), idx]] }))
+        } else if (al_eq(op, sym("if")) && al_truthy(xa_air_rt_s_form_p(x, 4))) {
+            let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env);
+            let a = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            let b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env);
+            cons(sym("i64"), vec![sym("if"), c, a, b])
+        } else if (al_truthy(xa_air_rt_s_form_p(x, 3)) && al_truthy(xa_air_rt_s_binop_p(op))) {
+            let math = xa_air_rt_in_list_p(op, vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")]);
+            let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env);
+            let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            cons((if al_truthy(math) { sym("i64") } else { sym("bool") }), vec![xa_air_rt_s_binop_target(op), a, b])
+        } else if (al_truthy(xa_air_rt_s_form_p(x, 3)) && al_truthy(xa_air_rt_s_shift_p(op))) {
+            let a = xa_air_rt_s_expr(nth(1, x), sym("i64"), env);
+            let b = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            cons(sym("i64"), vec![op, a, xa_air_rt_s_shift_cnt(b)])
+        } else {
+            panic!("{}", "Alien-S: unsupported expression or wrong operand count");
+        }
+    } else {
+        panic!("{}", "Alien-S: expected an i64 expression");
+    }
+}
+
+/// Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator.
+pub fn xa_air_rt_s_binop_p(op: Val) -> Val {
+    xa_air_rt_in_list_p(op, vec![sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">=")])
+}
+
+/// Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
+pub fn xa_air_rt_s_binop_target(op: Val) -> Val {
+    if al_eq(op, sym("bit-and")) {
+        sym("and")
+    } else if al_eq(op, sym("bit-or")) {
+        sym("or")
+    } else if al_eq(op, sym("bit-xor")) {
+        sym("xor")
+    } else if al_eq(op, sym("=")) {
+        sym("==")
+    } else {
+        op
+    }
+}
+
+/// Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
+pub fn xa_air_rt_s_shift_p(op: Val) -> Val {
+    xa_air_rt_in_list_p(op, vec![sym("shl"), sym("shr"), sym("sar")])
+}
+
+/// Mask an i64 shift count modulo 64 (0..63), folding integer literals at expansion time.
+pub fn xa_air_rt_s_shift_cnt(b: Val) -> Val {
+    if numberp(b) {
+        al_mod((al_mod(b, 64) + 64), 64)
+    } else {
+        vec![sym("and"), b, 63]
+    }
+}
+
+/// Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env).
+pub fn xa_air_rt_s_bindings(bs: Val, env: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        cons(reverse(acc), env)
+    } else {
+        let b = head(bs);
+        let valid = (if (al_truthy(xa_air_rt_s_form_p(b, 3)) && al_eq(nth(1, b), sym("i64"))) { true } else { panic!("{}", "Alien-S: expected (name i64 initializer)") });
+        let nm = xa_air_rt_s_name(head(b));
+        let init = xa_air_rt_s_expr(nth(2, b), sym("i64"), env);
+        xa_air_rt_s_bindings(tail(bs), xa_sb_put(nm, sym("i64"), env), cons(vec![head(b), sym("i64"), init], acc))
+    }
+}
+
+/// Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
+pub fn xa_air_rt_s_let_bindings(bs: Val, outer_env: Val, body_env: Val, seen: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        cons(reverse(acc), body_env)
+    } else {
+        let b = head(bs);
+        let valid = (if (al_truthy(xa_air_rt_s_form_p(b, 3)) && al_eq(nth(1, b), sym("i64"))) { true } else { panic!("{}", "Alien-S: expected (name i64 initializer)") });
+        let nm = xa_air_rt_s_name(head(b));
+        let dup = (if (xa_sb_get(nm, seen)).is_none() { true } else { panic!("{}", concat("Alien-S: duplicate let binding ", nm)) });
+        let init = xa_air_rt_s_expr(nth(2, b), sym("i64"), outer_env);
+        xa_air_rt_s_let_bindings(tail(bs), outer_env, xa_sb_put(nm, sym("i64"), body_env), xa_sb_put(nm, true, seen), cons(vec![head(b), sym("i64"), init], acc))
+    }
+}
+
+/// Expands a list of typed Alien-S statements in order under env.
+pub fn xa_air_rt_s_stmts(xs: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let s = xa_air_rt_s_stmt(head(xs), env);
+        xa_air_rt_s_stmts(tail(xs), env, cons(s, acc))
+    }
+}
+
+/// Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form.
+pub fn xa_air_rt_s_stmt(x: Val, env: Val) -> Val {
+    if (!(pairp(x) && al_truthy(xa_air_proper_list_p(x)))) {
+        panic!("{}", "Alien-S: expected a statement");
+    } else {
+        let op = head(x);
+        let n = xa_list_len(x);
+        if (al_eq(op, sym("return")) && (n == 2)) {
+            vec![sym("ret"), xa_air_rt_s_expr(nth(1, x), sym("i64"), env)]
+        } else if (al_eq(op, sym("set!")) && (n == 3)) {
+            let v = nth(1, x);
+            if al_eq(xa_air_rt_s_binding(v, env), sym("i64")) {
+                vec![sym("set!"), v, xa_air_rt_s_expr(nth(2, x), sym("i64"), env)]
+            } else {
+                panic!("{}", "Alien-S: slice parameters cannot be assigned");
+            }
+        } else if (al_eq(op, sym("put!")) && (n == 4)) {
+            let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
+            let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env);
+            let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env);
+            vec![sym("xa-s-byte-put"), head(sl), nth(1, sl), idx, val]
+        } else if (al_eq(op, sym("let")) && (n >= 3) && al_truthy(xa_air_proper_list_p(nth(1, x)))) {
+            let b = xa_air_rt_s_let_bindings(nth(1, x), env, env, HashMap::new(), None);
+            cons(sym("let"), cons(head(b), xa_air_rt_s_stmts(tail(tail(x)), tail(b), None)))
+        } else if (al_eq(op, sym("let*")) && (n >= 3) && al_truthy(xa_air_proper_list_p(nth(1, x)))) {
+            let b = xa_air_rt_s_bindings(nth(1, x), env, None);
+            cons(sym("let*"), cons(head(b), xa_air_rt_s_stmts(tail(tail(x)), tail(b), None)))
+        } else if (al_eq(op, sym("if")) && ((n == 3) || (n == 4))) {
+            let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env);
+            let arms = xa_air_rt_s_stmts(tail(tail(x)), env, None);
+            cons(sym("if"), cons(c, arms))
+        } else if (al_eq(op, sym("while")) && (n >= 3)) {
+            cons(sym("while"), cons(xa_air_rt_s_expr(nth(1, x), sym("bool"), env), xa_air_rt_s_stmts(tail(tail(x)), env, None)))
+        } else if al_eq(op, sym("progn")) {
+            cons(sym("progn"), xa_air_rt_s_stmts(tail(x), env, None))
+        } else {
+            panic!("{}", "Alien-S: unsupported statement or wrong operand count");
+        }
+    }
+}
+
+/// Expands a typed Alien-S leaf `(def name (params...) -> i64 stmts...)` into a noguard routine form.
+pub fn xa_air_rt_s_expand(form: Val) -> Val {
+    if (!(pairp(form) && al_truthy(xa_air_proper_list_p(form)) && (xa_list_len(form) >= 6) && al_eq(head(form), sym("def")) && al_truthy(xa_air_proper_list_p(nth(2, form))) && al_eq(nth(3, form), sym("->")) && al_eq(nth(4, form), sym("i64")))) {
+        panic!("{}", "Alien-S: expected (def name (params...) -> i64 statements...)");
+    } else {
+        let name = xa_air_rt_s_name(nth(1, form));
+        let p = xa_air_rt_s_params(nth(2, form), HashMap::new(), None, None);
+        let body = xa_air_rt_s_stmts(tail(tail(tail(tail(tail(form))))), nth(0, p), None);
+        let ptrs = nth(2, p);
+        let stmts = (if ptrs.is_none() { body } else { vec![cons(sym("let"), cons(ptrs, body))] });
+        append(vec![sym("routine"), name, nth(1, p), sym("->"), vec![sym("i64")], vec![sym("attrs"), sym("noguard")]], stmts)
     }
 }
 
@@ -1082,6 +1341,53 @@ pub fn xa_air_rt_apply_unop(hd: Val, pair_op: Val, st: Val) -> Val {
     }
 }
 
+/// Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
+/// (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
+pub fn xa_air_rt_s_byte_at(ptr: Val, len_2: Val, idx: Val, st: Val) -> Val {
+    let neg = xa_air_rt_emit1("neg_", "b1", "l.lt", vec![idx, vec![sym("imm-i"), 0]], st);
+    let err = xa_air_rt_fresh_blk("soob_", tail(neg));
+    let upper = xa_air_rt_fresh_blk("supper_", tail(err));
+    let ok = xa_air_rt_fresh_blk("sat_", tail(upper));
+    let err_ref = vec![sym("blk-ref"), head(err), None];
+    let neg_br = xa_air_mk_term("br", vec![head(head(neg)), err_ref, vec![sym("blk-ref"), head(upper), None]], None, None);
+    let st1 = xa_air_rt_close_blk(neg_br, tail(ok));
+    let st2 = xa_air_rt_open_blk(head(upper), None, None, st1);
+    let end = xa_air_rt_emit1("end_", "b1", "l.ge", vec![idx, len_2], st2);
+    let end_br = xa_air_mk_term("br", vec![head(head(end)), err_ref, vec![sym("blk-ref"), head(ok), None]], None, None);
+    let st3 = xa_air_rt_close_blk(end_br, tail(end));
+    let st4 = xa_air_rt_open_blk(head(err), None, vec!["cold"], st3);
+    let st5 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), st4);
+    let st6 = xa_air_rt_open_blk(head(ok), None, None, st5);
+    let byte = xa_air_rt_emit1("ld_", "i8", "l.load", vec![vec![sym("imm-type"), "i8"], ptr, idx], st6);
+    xa_air_rt_emit1("cv_", "i64", "l.zext", vec![vec![sym("imm-type"), "i64"], head(head(byte))], tail(byte))
+}
+
+/// Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
+/// or value outside 0..255 (unsigned > 255) before truncating and storing i8.
+pub fn xa_air_rt_s_byte_put(ptr: Val, len_2: Val, idx: Val, val: Val, st: Val) -> Val {
+    let neg = xa_air_rt_emit1("neg_", "b1", "l.lt", vec![idx, vec![sym("imm-i"), 0]], st);
+    let err = xa_air_rt_fresh_blk("soob_", tail(neg));
+    let upper = xa_air_rt_fresh_blk("supper_", tail(err));
+    let rng = xa_air_rt_fresh_blk("srng_", tail(upper));
+    let ok = xa_air_rt_fresh_blk("sput_", tail(rng));
+    let err_ref = vec![sym("blk-ref"), head(err), None];
+    let neg_br = xa_air_mk_term("br", vec![head(head(neg)), err_ref, vec![sym("blk-ref"), head(upper), None]], None, None);
+    let st1 = xa_air_rt_close_blk(neg_br, tail(ok));
+    let st2 = xa_air_rt_open_blk(head(upper), None, None, st1);
+    let end = xa_air_rt_emit1("end_", "b1", "l.ge", vec![idx, len_2], st2);
+    let end_br = xa_air_mk_term("br", vec![head(head(end)), err_ref, vec![sym("blk-ref"), head(rng), None]], None, None);
+    let st3 = xa_air_rt_close_blk(end_br, tail(end));
+    let st4 = xa_air_rt_open_blk(head(rng), None, None, st3);
+    let badv = xa_air_rt_emit1("rng_", "b1", "l.ugt", vec![val, vec![sym("imm-i"), 255]], st4);
+    let rng_br = xa_air_mk_term("br", vec![head(head(badv)), err_ref, vec![sym("blk-ref"), head(ok), None]], None, None);
+    let st5 = xa_air_rt_close_blk(rng_br, tail(badv));
+    let st6 = xa_air_rt_open_blk(head(err), None, vec!["cold"], st5);
+    let st7 = xa_air_rt_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), "bounds"]], None, None), st6);
+    let st8 = xa_air_rt_open_blk(head(ok), None, None, st7);
+    let bval = xa_air_rt_emit1("cv_", "i8", "l.trunc", vec![vec![sym("imm-type"), "i8"], val], st8);
+    xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval))
+}
+
 /// Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> Val {
     if (kind == sym("unop")) {
@@ -1109,6 +1415,8 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_emit1("sl_", tail(nth(1, vals)), "l.select", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("fma")) {
         xa_air_rt_emit1("fm_", extra, "l.fma", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    } else if (kind == sym("s-byte-at")) {
+        xa_air_rt_s_byte_at(head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("load")) {
         xa_air_rt_emit1("ld_", extra, "l.load", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals))], st)
     } else if (kind == sym("load-acq")) {
@@ -1160,7 +1468,9 @@ pub fn xa_air_rt_collect_ops(vals: Val, acc: Val) -> Val {
 
 /// Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered.
 pub fn xa_air_rt_finish_stmt_call(kind: Val, extra: Val, vals: Val, st: Val) -> Val {
-    if (kind == sym("store")) {
+    if (kind == sym("s-byte-put")) {
+        xa_air_rt_s_byte_put(head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), head(nth(3, vals)), st)
+    } else if (kind == sym("store")) {
         xa_air_rt_emit0("l.store", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("store-rel")) {
         xa_air_rt_emit0_attrs("l.store.rel", vec![vec![sym("imm-type"), extra], head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], vec![vec!["ord", "rel"]], st)
@@ -1746,6 +2056,8 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
                 let else_b = head(bre);
                 xa_air_rt_step_cond(ce, then_b, None, else_b, None, cons(vec![sym("k-if-expr-enter"), te, ee, pre_sids, pre_vals, then_b, else_b], kstk), tail(bre))
             }
+        } else if (hd == "xa-s-byte-at") {
+            xa_air_rt_eval_args(sym("s-byte-at"), None, tail(form), None, kstk, st)
         } else if (hd == "load") {
             let mty = xa_air_rt_parse_ty(nth(1, form));
             let fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form));
@@ -1916,6 +2228,8 @@ pub fn xa_air_rt_step_stmt(form: Val, kstk: Val, st: Val) -> Val {
             xa_air_rt_eval_args(sym("tailcall"), xa_air_rt_lbl_str(nth(1, form)), tail(tail(form)), true, kstk, st)
         } else if (hd == "tailcall-clo") {
             xa_air_rt_eval_args(sym("tailcall-clo"), None, tail(form), true, kstk, st)
+        } else if (hd == "xa-s-byte-put") {
+            xa_air_rt_eval_args(sym("s-byte-put"), None, tail(form), true, kstk, st)
         } else if (hd == "store") {
             let mty = xa_air_rt_parse_ty(nth(1, form));
             let fm = xa_air_rt_fold_mem(mty, nth(2, form), nth(3, form));
@@ -2751,6 +3065,8 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc))
             } else if ((hd == "sdiv") || (hd == "udiv") || (hd == "srem") || (hd == "urem")) {
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
+            } else if ((hd == "xa-s-byte-at") || (hd == "xa-s-byte-put")) {
+                xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
             } else if (hd == "trap") {
                 let kind = xa_air_rt_kw_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons((if (kind == "user") { "rt_b_error" } else { xa_air_rt_trap_label(kind) }), acc))
