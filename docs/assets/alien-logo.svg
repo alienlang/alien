@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Alien logo — Paren-Alien">
+  <defs>
+    <linearGradient id="neon-paren-grad" x1="64" y1="12" x2="64" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="48%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="neon-eye-grad" x1="35" y1="50" x2="93" y2="75" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f766e"/>
+      <stop offset="50%" stop-color="#0d9488"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <!-- Left & right S-expression parentheses forming the alien cranium and jaw -->
+  <path d="M 57 12 C 28 12 14 27 14 52 C 14 82 31 104 57 116 L 57 107 C 37 97 27 77 27 52 C 27 33 37 21 57 21 Z" fill="url(#neon-paren-grad)"/>
+  <path d="M 71 12 C 100 12 114 27 114 52 C 114 82 97 104 71 116 L 71 107 C 91 97 101 77 101 52 C 101 33 91 21 71 21 Z" fill="url(#neon-paren-grad)"/>
+  <!-- Left & right slanted almond eyes -->
+  <path d="M 35 51 C 47 47 59 59 57 74 C 43 76 33 64 35 51 Z" fill="url(#neon-eye-grad)"/>
+  <path d="M 93 51 C 81 47 69 59 71 74 C 85 76 95 64 93 51 Z" fill="url(#neon-eye-grad)"/>
+</svg>

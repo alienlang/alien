@@ -1,0 +1,31 @@
+Alien -- Agent Language: Immutable, Effect-safe, Native
+Paren-Alien (\ /) ASCII Logo Size Ladder (pure 7-bit ASCII)
+
+=== tiny (inline / prompt / commit) ===
+(\ /)
+
+=== small (CLI header / micro) ===
+ .-- --.
+(  \ /  )
+ \     /
+  `- -'
+
+=== medium (CLI / tool banner) ===
+   .--- ---.
+ .'         '.
+(   \\   //   )
+ \   \\ //   /
+  \         /
+   `--   --'
+
+=== large (hero / README / banner) ===
+     .------   ------.
+   .' .----     ----. '.
+  / .'               '. \
+ ( (   \\\.     .///   ) )
+ ( (    \\\\   ////    ) )
+  \ \    '\\   //'    / /
+   \ \               / /
+    \ '.           .' /
+     '. '--     --' .'
+       '----   ----'
