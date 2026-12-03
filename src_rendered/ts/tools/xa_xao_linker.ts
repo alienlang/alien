@@ -10160,10 +10160,12 @@ export function xalParseCli(args: XalStrList, opts: readonly unknown[]): unknown
         return [null, "Missing value for --backend"];
       } else {
         const be = head(rem);
-        if ((al_equal(be, "elf") || al_equal(be, "air") || al_equal(be, "air-m4b"))) {
+        if ((al_equal(be, "elf") || al_equal(be, "air-m4b"))) {
           return xalParseCli(tail(rem), ((al_len(opts) > 9n) ? mapPut(opts, 9n, be) : opts));
+        } else if (al_equal(be, "air")) {
+          return [null, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"];
         } else {
-          return [null, ("Invalid --backend (expected elf, air, or air-m4b): " + be)];
+          return [null, ("Invalid --backend (expected elf or air-m4b): " + be)];
         }
       }
     } else if (al_equal(flag, "--workers")) {
@@ -10936,6 +10938,7 @@ export function xalStA64VeneerAndGuards(): unknown {
         const [_cliBad, cliErr2] = xalParseCli(["--target", "riscv64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
         const [cliBe, cliErr3] = xalParseCli(["--backend", "air-m4b"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
         const [_cliBe2, cliErr4] = xalParseCli(["--backend", "bogus"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
+        const [_cliBe3, cliErr5] = xalParseCli(["--backend", "air"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
         if ((!(wFarBl === 2483027972n))) {
           return ("a64 veneer bl mismatch: " + String(wFarBl));
         } else if ((!(wFarB === 335544323n))) {
@@ -10962,6 +10965,8 @@ export function xalStA64VeneerAndGuards(): unknown {
           return "alien-link --backend air-m4b parsing failed";
         } else if ((cliErr4 === null)) {
           return "alien-link invalid --backend was not rejected";
+        } else if ((cliErr5 === null)) {
+          return "alien-link --backend air was not rejected";
         } else {
           return null;
         }
@@ -11116,7 +11121,7 @@ export function xalRunSelfTestAll(): unknown {
 
 /** Return the single-line CLI usage string for alien-link. */
 export function xalUsageLine(): string {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -11158,7 +11163,7 @@ export function xaCliMain(): bigint {
       const rawTarget = al_at(opts, 8n);
       const be = ((al_len(opts) > 9n) ? al_at(opts, 9n) : "");
       const beConflict = ((al_equal(be, "elf") && (al_equal(rawTarget, "aarch64-linux") || al_equal(rawTarget, "x86_64-linux-air"))) || (al_equal(be, "air-m4b") && al_equal(rawTarget, "aarch64-linux")));
-      const target = ((al_equal(rawTarget, "x86_64-linux") && (al_equal(be, "air") || al_equal(be, "air-m4b"))) ? "x86_64-linux-air" : rawTarget);
+      const target = ((al_equal(rawTarget, "x86_64-linux") && al_equal(be, "air-m4b")) ? "x86_64-linux-air" : rawTarget);
       if (al_truthy(beConflict)) {
         print(("ERROR: --backend " + be + " is incompatible with --target " + rawTarget));
         return 1n;

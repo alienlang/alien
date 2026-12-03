@@ -16,15 +16,12 @@
      (let ((m (cat (car xs) (nth 1 xs))))
        (xa-std-join-pass (cdr (cdr xs)) (cons m acc))))))
 
-;; Repeatedly pairs and concatenates string chunks into one string without quadratic copying.
+;; Joins a list of string chunks in one linear O(N) pass via native string-join.
 (def xa-std-join-chunks (xs)
-  (cond
-    ((null xs) "")
-    ((null (cdr xs)) (car xs))
-    (t (xa-std-join-chunks (xa-std-join-pass xs nil)))))
+  (string-join xs ""))
 
-;; Reverses an accumulated chunk list and joins it via balanced-tree concatenation.
-(def xa-std-join-rev (rxs) (xa-std-join-chunks (reverse rxs)))
+;; Reverses an accumulated chunk list and joins it in one linear O(N) pass via native string-join.
+(def xa-std-join-rev (rxs) (string-join (reverse rxs) ""))
 
 ;; Builds an indentation string in 8-space chunks then single spaces to minimize conses.
 (def xa-std-spaces-loop (n acc)

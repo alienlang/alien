@@ -10811,13 +10811,15 @@ xal_parse_cli(Args, Opts) ->
                                                 true -> {values, nil, "Missing value for --backend"};
                                                 false ->
                                                     Be = al_car(Rem),
-                                                    case ((Be =:= "elf") orelse (Be =:= "air") orelse (Be =:= "air-m4b")) of
-                                                        true ->
-                                                            xal_parse_cli(al_cdr(Rem), case (al_len(Opts) > 9) of
+                                                    case ((Be =:= "elf") orelse (Be =:= "air-m4b")) of
+                                                        true -> xal_parse_cli(al_cdr(Rem), case (al_len(Opts) > 9) of
     true -> al_put(Opts, 9, Be);
     false -> Opts
 end);
-                                                        false -> {values, nil, ("Invalid --backend (expected elf, air, or air-m4b): " ++ Be)}
+                                                        false -> case (Be =:= "air") of
+                                                            true -> {values, nil, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"};
+                                                            false -> {values, nil, ("Invalid --backend (expected elf or air-m4b): " ++ Be)}
+                                                        end
                                                     end
                                             end;
                                             false -> case (Flag =:= "--workers") of
@@ -11613,6 +11615,7 @@ xal_st_a64_veneer_and_guards() ->
                             {values, _CliBad, CliErr2} = xal_parse_cli(["--target", "riscv64-linux"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
                             {values, CliBe, CliErr3} = xal_parse_cli(["--backend", "air-m4b"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
                             {values, _CliBe2, CliErr4} = xal_parse_cli(["--backend", "bogus"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
+                            {values, _CliBe3, CliErr5} = xal_parse_cli(["--backend", "air"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
                             case (not (WFarBl =:= 2483027972)) of
                                 true -> ("a64 veneer bl mismatch: " ++ al_str(WFarBl));
                                 false -> case (not (WFarB =:= 335544323)) of
@@ -11639,7 +11642,10 @@ xal_st_a64_veneer_and_guards() ->
                                                                             true -> "alien-link --backend air-m4b parsing failed";
                                                                             false -> case (CliErr4 =:= nil orelse CliErr4 =:= []) of
                                                                                 true -> "alien-link invalid --backend was not rejected";
-                                                                                false -> nil
+                                                                                false -> case (CliErr5 =:= nil orelse CliErr5 =:= []) of
+                                                                                    true -> "alien-link --backend air was not rejected";
+                                                                                    false -> nil
+                                                                                end
                                                                             end
                                                                         end
                                                                     end
@@ -11828,7 +11834,7 @@ end)),
 %% Return the single-line CLI usage string for alien-link.
 % -spec xal_usage_line() -> string().
 xal_usage_line() ->
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help".
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help".
 
 %% Check whether the leading CLI argument requests help (--help or -h).
 % -spec xal_help_arg_p(xal_strlist()) -> boolean().
@@ -11877,7 +11883,7 @@ xa_cli_main() ->
                         false -> ""
                     end,
                     BeConflict = (((Be =:= "elf") andalso ((RawTarget =:= "aarch64-linux") orelse (RawTarget =:= "x86_64-linux-air"))) orelse ((Be =:= "air-m4b") andalso (RawTarget =:= "aarch64-linux"))),
-                    Target = case ((RawTarget =:= "x86_64-linux") andalso ((Be =:= "air") orelse (Be =:= "air-m4b"))) of
+                    Target = case ((RawTarget =:= "x86_64-linux") andalso (Be =:= "air-m4b")) of
                         true -> "x86_64-linux-air";
                         false -> RawTarget
                     end,

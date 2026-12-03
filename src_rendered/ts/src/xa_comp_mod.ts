@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 864 fns, 0 structs | 133 effectful]
+// [Alien pure view (ts) | 867 fns, 0 structs | 133 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2227,108 +2227,159 @@ export function xaInitPreinternQuotes(quos: unknown, slot: unknown, maxs: unknow
   }
 }
 
-/** Emit a pre-interned string literal load into register `reg` directly onto a reverse IR accumulator. */
+/** Emit a pre-interned string literal load into register `reg` as pre-normalized numeric IR onto a reverse accumulator. */
 export function xaInitEmitStrBuf(s: unknown, reg: unknown, qenv: unknown, acc: unknown): unknown {
   if ((al_len(s) === 0n)) {
-    return xaAsm(acc, movRrip(reg, "rt_val_empty_str"));
+    return cons([16n, reg, "rt_val_empty_str"], acc);
   } else {
-    const lbl = xaInitQenvLbl("xstr_", xaSbGetVal(s, al_at(qenv, 1n)), al_at(qenv, 3n));
-    return xaAsm(acc, leaRip(reg, lbl), addRi(reg, 2n));
+    const lbl = xaInitQenvLbl("xstr_", (al_at(qenv, 1n)).get(s), al_at(qenv, 3n));
+    return cons([11n, reg, 2n], cons([15n, reg, lbl], acc));
   }
 }
 
-/** Emit a quoted map literal onto a reverse IR accumulator without touching `mod` or `fnctx`. */
-export function xaInitEmitQmapBuf(pairs: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
-  const a1 = xaInitEmitQvalBuf(pairs, slot, qenv, acc);
-  return xaAsm(a1, movRr(7n, 0n), call("rt_b_map_from_pairs"));
+/** Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi. */
+export function xaInitQvalAtomP(qv: unknown): unknown {
+  return (al_bool((qv === null)) || ((numberp(qv) && al_bool((!f64p(qv)))) || (stringp(qv) || symbolp(qv))));
 }
 
-/** Emit quoted vector elements into descending stack slots directly onto a reverse IR accumulator. */
+/** Emit a quoted map literal into rax as pre-normalized numeric IR onto a reverse accumulator. */
+export function xaInitEmitQmapBuf(pairs: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
+  const a1 = xaInitEmitQvalDst(pairs, 7n, slot, qenv, acc);
+  return cons([9n, "rt_b_map_from_pairs"], a1);
+}
+
+/** Emit quoted vector elements into descending stack slots as pre-normalized numeric IR onto a reverse accumulator. */
 export function xaInitEmitQvecLoopBuf(elems: unknown, sl: unknown, slot1: unknown, qenv: unknown, acc: unknown): unknown {
   if ((elems === null)) {
     return acc;
   } else {
-    const a1 = xaInitEmitQvalBuf(head(elems), slot1, qenv, acc);
-    const a2 = xaAsm(a1, movMr(5n, xaSlotOff(sl), 0n));
-    return xaInitEmitQvecLoopBuf(tail(elems), al_wrap((sl - 1n)), slot1, qenv, a2);
+    const __th_1 = acc;
+    const __th_2 = xaInitEmitQvalDst(head(elems), 0n, slot1, qenv, __th_1);
+    const __th_3 = cons([3n, 5n, xaSlotOff(sl), 0n], __th_2);
+    return xaInitEmitQvecLoopBuf(tail(elems), al_wrap((sl - 1n)), slot1, qenv, __th_3);
   }
 }
 
-/** Emit a quoted vector literal `#(...)` directly onto a reverse IR accumulator. */
+/** Emit a quoted vector literal `#(...)` into rax as pre-normalized numeric IR onto a reverse accumulator. */
 export function xaInitEmitQvecBuf(elems: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
   const n = xaListLen(elems);
   if ((n === 0n)) {
-    return xaAsm(acc, movRi(7n, 0n), movRi(6n, 0n), call("rt_b_vec"));
+    return cons([9n, "rt_b_vec"], cons([4n, 6n, 0n], cons([4n, 7n, 0n], acc)));
   } else {
     const slot1 = al_wrap((slot + n));
     const topsl = al_wrap((slot1 - 1n));
     const a1 = xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc);
-    return xaAsm(a1, movRi(7n, n), leaRm(6n, 5n, xaSlotOff(topsl)), call("rt_b_vec"));
+    return cons([9n, "rt_b_vec"], cons([14n, 6n, 5n, xaSlotOff(topsl)], cons([4n, 7n, n], a1)));
   }
 }
 
-/** Emit a quoted list's right-to-left `rt_b_cons` loop directly onto a reverse IR accumulator. */
+/**
+ * Emit a quoted list's right-to-left `rt_b_cons` loop directly as pre-normalized numeric IR, keeping atom-car
+ * steps in registers (`mov rsi, rax`) and spilling to GC-rooted `[rbp+toff]` only before compound-car calls.
+ */
 export function xaInitEmitQlistConsBuf(revs: unknown, toff: unknown, slot1: unknown, qenv: unknown, acc: unknown): unknown {
   if ((revs === null)) {
     return acc;
   } else {
-    const a1 = xaInitEmitQvalBuf(head(revs), slot1, qenv, acc);
-    const a2 = xaAsm(a1, movRr(7n, 0n), movRm(6n, 5n, toff), call("rt_b_cons"));
-    if ((tail(revs) === null)) {
-      return a2;
+    const el = head(revs);
+    if (al_truthy(xaInitQvalAtomP(el))) {
+      const __th_1 = acc;
+      const __th_2 = cons([1n, 6n, 0n], __th_1);
+      const __th_3 = xaInitEmitQvalDst(el, 7n, slot1, qenv, __th_2);
+      const __th_4 = cons([9n, "rt_b_cons"], __th_3);
+      return xaInitEmitQlistConsBuf(tail(revs), toff, slot1, qenv, __th_4);
     } else {
-      return xaInitEmitQlistConsBuf(tail(revs), toff, slot1, qenv, xaAsm(a2, movMr(5n, toff, 0n)));
+      const a1 = cons([3n, 5n, toff, 0n], acc);
+      const a2 = xaInitEmitQvalDst(el, 7n, slot1, qenv, a1);
+      const a3 = cons([9n, "rt_b_cons"], cons([2n, 6n, 5n, toff], a2));
+      return xaInitEmitQlistConsBuf(tail(revs), toff, slot1, qenv, a3);
     }
   }
 }
 
-/** Emit a quoted list spine directly onto a reverse IR accumulator without `xa-cmod` or `xa-fnctx` allocations. */
+/** Emit a quoted list spine into rax as pre-normalized numeric IR without `xa-cmod` or `xa-fnctx` allocations. */
 export function xaInitEmitQlistBuf(qv: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
   const sp = xaQpairSplit(qv, null);
   const revs = head(sp);
   const tail_2 = tail(sp);
   const toff = xaSlotOff(slot);
   const slot1 = al_wrap((slot + 1n));
-  const a1 = xaInitEmitQvalBuf(tail_2, slot1, qenv, acc);
-  const a2 = xaAsm(a1, movMr(5n, toff, 0n));
-  return xaInitEmitQlistConsBuf(revs, toff, slot1, qenv, a2);
+  const el0 = head(revs);
+  if (al_truthy(xaInitQvalAtomP(el0))) {
+    const __th_1 = acc;
+    const __th_2 = xaInitEmitQvalDst(tail_2, 6n, slot1, qenv, __th_1);
+    const __th_3 = xaInitEmitQvalDst(el0, 7n, slot1, qenv, __th_2);
+    const __th_4 = cons([9n, "rt_b_cons"], __th_3);
+    return xaInitEmitQlistConsBuf(tail(revs), toff, slot1, qenv, __th_4);
+  } else {
+    const a1 = xaInitEmitQvalDst(tail_2, 0n, slot1, qenv, acc);
+    const a2 = cons([3n, 5n, toff, 0n], a1);
+    const a3 = xaInitEmitQvalDst(el0, 7n, slot1, qenv, a2);
+    const a4 = cons([9n, "rt_b_cons"], cons([2n, 6n, 5n, toff], a3));
+    return xaInitEmitQlistConsBuf(tail(revs), toff, slot1, qenv, a4);
+  }
+}
+
+/** Emit pre-normalized numeric IR materializing a pre-interned quoted datum into GPR `dst` (0=rax, 6=rsi, 7=rdi). */
+export function xaInitEmitQvalDst(qv: unknown, dst: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
+  if ((qv === null)) {
+    return cons([4n, dst, 7n], acc);
+  } else if ((numberp(qv) && (!f64p(qv)))) {
+    if (al_truthy(xaFixnumFits(qv))) {
+      return cons([4n, dst, (qv * 8n)], acc);
+    } else {
+      const lbl = xaInitQenvLbl("xbig_", (al_at(qenv, 2n)).get(String(qv)), al_at(qenv, 3n));
+      return cons([16n, dst, lbl], acc);
+    }
+  } else if (stringp(qv)) {
+    return xaInitEmitStrBuf(qv, dst, qenv, acc);
+  } else if (symbolp(qv)) {
+    const low = stringDowncase(String(qv));
+    if (al_equal(low, "t")) {
+      return cons([16n, dst, "rt_val_t"], acc);
+    } else {
+      const lbl = xaInitQenvLbl("xsym_", (al_at(qenv, 0n)).get(low), al_at(qenv, 3n));
+      return cons([16n, dst, lbl], acc);
+    }
+  } else if (f64p(qv)) {
+    const a1 = cons([9n, "rt_b_f64"], xaInitEmitStrBuf(f64ToStr(qv), 7n, qenv, acc));
+    if ((dst === 0n)) {
+      return a1;
+    } else {
+      return cons([1n, dst, 0n], a1);
+    }
+  } else if ((pairp(qv) === null)) {
+    throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
+  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
+    const a1 = xaInitEmitQvecBuf(tail(qv), slot, qenv, acc);
+    if ((dst === 0n)) {
+      return a1;
+    } else {
+      return cons([1n, dst, 0n], a1);
+    }
+  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
+    const a1 = xaInitEmitQmapBuf(tail(qv), slot, qenv, acc);
+    if ((dst === 0n)) {
+      return a1;
+    } else {
+      return cons([1n, dst, 0n], a1);
+    }
+  } else {
+    const a1 = xaInitEmitQlistBuf(qv, slot, qenv, acc);
+    if ((dst === 0n)) {
+      return a1;
+    } else {
+      return cons([1n, dst, 0n], a1);
+    }
+  }
 }
 
 /** Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator. */
 export function xaInitEmitQvalBuf(qv: unknown, slot: unknown, qenv: unknown, acc: unknown): unknown {
-  if ((qv === null)) {
-    return xaAsm(acc, movRi(0n, 7n));
-  } else if (numberp(qv)) {
-    if (al_truthy(xaFixnumFits(qv))) {
-      return xaAsm(acc, movRi(0n, (qv * 8n)));
-    } else {
-      const lbl = xaInitQenvLbl("xbig_", xaSbGetVal(String(qv), al_at(qenv, 2n)), al_at(qenv, 3n));
-      return xaAsm(acc, movRrip(0n, lbl));
-    }
-  } else if (stringp(qv)) {
-    return xaInitEmitStrBuf(qv, 0n, qenv, acc);
-  } else if (symbolp(qv)) {
-    const low = stringDowncase(String(qv));
-    if (al_equal(low, "t")) {
-      return xaAsm(acc, movRrip(0n, "rt_val_t"));
-    } else {
-      const lbl = xaInitQenvLbl("xsym_", xaSbGetVal(low, al_at(qenv, 0n)), al_at(qenv, 3n));
-      return xaAsm(acc, movRrip(0n, lbl));
-    }
-  } else if (f64p(qv)) {
-    return xaAsm(xaInitEmitStrBuf(f64ToStr(qv), 7n, qenv, acc), call("rt_b_f64"));
-  } else if ((pairp(qv) === null)) {
-    throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_vec_lit"))) {
-    return xaInitEmitQvecBuf(tail(qv), slot, qenv, acc);
-  } else if ((symbolp(head(qv)) && al_equal(String(head(qv)), "__xa_map_lit"))) {
-    return xaInitEmitQmapBuf(tail(qv), slot, qenv, acc);
-  } else {
-    return xaInitEmitQlistBuf(qv, slot, qenv, acc);
-  }
+  return xaInitEmitQvalDst(qv, 0n, slot, qenv, acc);
 }
 
-/** Stream-compile a slice of quotes one quote at a time (emit -> peephole -> assemble) into a local assembler state. */
+/** Stream-compile a slice of quotes one quote at a time directly from pre-normalized label-free IR into `csst`. */
 export function xaInitParQuotesLoop(quos: unknown, slot: unknown, o2p: unknown, qenv: unknown, csst: unknown): unknown {
   if ((quos === null)) {
     return csst;
@@ -2337,11 +2388,10 @@ export function xaInitParQuotesLoop(quos: unknown, slot: unknown, o2p: unknown, 
     const qid = head(ent);
     const qv = tail(ent);
     const qlbl = xaInitQenvLbl("xq_", qid, al_at(qenv, 3n));
-    const a1 = xaInitEmitQvalBuf(qv, slot, qenv, null);
-    const a2 = xaAsm(a1, movRipr(qlbl, 0n));
+    const a1 = xaInitEmitQvalDst(qv, 0n, slot, qenv, null);
+    const a2 = cons([17n, qlbl, 0n], a1);
     const ir = reverse(a2);
-    const opt = (al_truthy(o2p) ? xaPeepholeO2(ir) : xaPeephole(ir));
-    const nsst = xaStreamAddFnIr(opt, 0n, csst);
+    const nsst = xaStreamAddFnIrNorm(ir, head(csst), 0n, nth(1n, csst), nth(2n, csst));
     return xaInitParQuotesLoop(tail(quos), slot, o2p, qenv, nsst);
   }
 }
@@ -12841,6 +12891,11 @@ export function xaAirM4bDataBclos(refs: unknown, tbl: unknown, acc: unknown): un
   }
 }
 
+/** Emit a labeled zero-initialized byte block of size `n` in M4b `.data`. */
+export function xaAirM4bDataZ(lbl: unknown, n: unknown, acc: unknown): unknown {
+  return xaAsm(acc, label(lbl), zeroBytes(n));
+}
+
 /** Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b. */
 export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_1 = acc;
@@ -12866,8 +12921,8 @@ export function xaAirM4bRtDataScalars(acc: unknown): unknown {
   const __th_21 = xaRtDataQ("rt_msg_slab_head", 0n, __th_20);
   const __th_22 = xaRtDataQ("rt_msg_slab_cnt", 0n, __th_21);
   const __th_23 = xaRtDataQ("rt_xf_blk_lock", 0n, __th_22);
-  const __th_24 = xaRtDataQ("rt_xf_blk_head", 0n, __th_23);
-  const __th_25 = xaRtDataQ("rt_xf_blk_cnt", 0n, __th_24);
+  const __th_24 = xaAirM4bDataZ("rt_xf_blk_head", 40n, __th_23);
+  const __th_25 = xaAirM4bDataZ("rt_xf_blk_cnt", 40n, __th_24);
   const __th_26 = xaRtDataQ("rt_dead_thr_lock", 0n, __th_25);
   const __th_27 = xaRtDataQ("rt_dead_thr_head", 0n, __th_26);
   const __th_28 = xaRtDataQ("rt_pool_lock", 0n, __th_27);

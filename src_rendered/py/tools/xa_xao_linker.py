@@ -8230,10 +8230,12 @@ def xal_parse_cli(args: XalStrList, opts: list[Any]):
                 return (None, "Missing value for --backend")
             else:
                 be = head(rem)
-                if (al_equal(be, "elf") or al_equal(be, "air") or al_equal(be, "air-m4b")):
+                if (al_equal(be, "elf") or al_equal(be, "air-m4b")):
                     return xal_parse_cli(tail(rem), (map_put(opts, 9, be) if (al_len(opts) > 9) else opts))
+                elif al_equal(be, "air"):
+                    return (None, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)")
                 else:
-                    return (None, ("Invalid --backend (expected elf, air, or air-m4b): " + be))
+                    return (None, ("Invalid --backend (expected elf or air-m4b): " + be))
         elif al_equal(flag, "--workers"):
             if (rem is None):
                 return (None, "Missing value for --workers")
@@ -8823,6 +8825,7 @@ def xal_st_a64_veneer_and_guards():
                 _cli_bad, cli_err2 = xal_parse_cli(["--target", "riscv64-linux"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
                 cli_be, cli_err3 = xal_parse_cli(["--backend", "air-m4b"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
                 _cli_be2, cli_err4 = xal_parse_cli(["--backend", "bogus"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
+                _cli_be3, cli_err5 = xal_parse_cli(["--backend", "air"], ["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""])
                 if (not al_num_eq(w_far_bl, 2483027972)):
                     return ("a64 veneer bl mismatch: " + str(w_far_bl))
                 elif (not al_num_eq(w_far_b, 335544323)):
@@ -8849,6 +8852,8 @@ def xal_st_a64_veneer_and_guards():
                     return "alien-link --backend air-m4b parsing failed"
                 elif (cli_err4 is None):
                     return "alien-link invalid --backend was not rejected"
+                elif (cli_err5 is None):
+                    return "alien-link --backend air was not rejected"
                 else:
                     return None
 
@@ -8976,7 +8981,7 @@ def xal_run_self_test_all():
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrList) -> bool:
@@ -9015,7 +9020,7 @@ def xa_cli_main() -> int:
             raw_target = al_at(opts, 8)
             be = (al_at(opts, 9) if (al_len(opts) > 9) else "")
             be_conflict = ((al_equal(be, "elf") and (al_equal(raw_target, "aarch64-linux") or al_equal(raw_target, "x86_64-linux-air"))) or (al_equal(be, "air-m4b") and al_equal(raw_target, "aarch64-linux")))
-            target = ("x86_64-linux-air" if (al_equal(raw_target, "x86_64-linux") and (al_equal(be, "air") or al_equal(be, "air-m4b"))) else raw_target)
+            target = ("x86_64-linux-air" if (al_equal(raw_target, "x86_64-linux") and al_equal(be, "air-m4b")) else raw_target)
             if al_truthy(be_conflict):
                 print(("ERROR: --backend " + be + " is incompatible with --target " + raw_target))
                 return 1

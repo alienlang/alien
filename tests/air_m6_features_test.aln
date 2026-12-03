@@ -149,13 +149,18 @@
 ;; Section 1: --check-contracts on air-m4a, air-m4b, and aarch64-linux
 ;; ============================================================================
 
-;; Source with a satisfied contract plus a requires-violation and an ensures-violation entry point.
+;; Source with scalar and multi-value contracts (declared, untyped, and forwarding) plus requires/ensures failure paths.
 (def- contracts-src ()
   (cat "(def safe-inc ((x i64)) -> i64\n  (requires (>= x 0))\n  (ensures (> result x))\n  (+ x 1))\n\n"
        "(def bad-ens ((x i64)) -> i64\n  (requires (>= x 0))\n  (ensures (> result 100))\n  (+ x 1))\n\n"
-       "(def ok-run () (safe-inc 41))\n(def bad-req-run () (safe-inc -3))\n(def bad-ens-run () (bad-ens 5))\n"))
+       "(def mv-decl ((x i64)) -> (values i64 i64)\n  (ensures (> result 0))\n  (values x (+ x 1)))\n\n"
+       "(def mv-fwd (x)\n  (ensures (> result 0))\n  (mv-untyped x))\n\n"
+       "(def mv-untyped (x)\n  (ensures (> result 0))\n  (values x (+ x 1) (+ x 2)))\n\n"
+       "(def ok-run () (safe-inc 41))\n(def bad-req-run () (safe-inc -3))\n(def bad-ens-run () (bad-ens 5))\n"
+       "(def mv-ok-run ()\n  (mv-let (a b) (mv-decl 3)\n    (mv-let (c d e) (mv-fwd 3)\n      (list a b c d e))))\n"
+       "(def mv-bad-run () (mv-decl -1))\n"))
 
-;; Build one target with --check-contracts and check the pass, requires-fail, and ensures-fail paths.
+;; Build one target with --check-contracts and check scalar and multi-value pass, requires-fail, and ensures-fail paths.
 (def- contracts-one (ctx tag src fail) (!io !exec)
   (let* ((a64-p (equal tag "a64"))
          (bin (wpath ctx (cat "con_" tag)))
@@ -164,19 +169,25 @@
       (chk nil (cat "--check-contracts build (" tag ")") (both rb) fail)
       (let* ((r1 (run-bin ctx a64-p (list bin "--call" "ok-run")))
              (r2 (run-bin ctx a64-p (list bin "--call" "bad-req-run")))
-             (r3 (run-bin ctx a64-p (list bin "--call" "bad-ens-run"))))
+             (r3 (run-bin ctx a64-p (list bin "--call" "bad-ens-run")))
+             (r4 (run-bin ctx a64-p (list bin "--call" "mv-ok-run")))
+             (r5 (run-bin ctx a64-p (list bin "--call" "mv-bad-run"))))
         (chk (and (out-is r1 "42") (contract-fail-p r2) (contract-fail-p r3)
                   (s/contains (at r2 2) "requires in safe-inc")
-                  (s/contains (at r3 2) "ensures in bad-ens"))
-             (cat "--check-contracts ok / requires / ensures (" tag ")")
-             (cat "ok=" (both r1) " req=" (both r2) " ens=" (both r3))
+                  (s/contains (at r3 2) "ensures in bad-ens")
+                  (out-is r4 "(3 4 3 4 5)")
+                  (contract-fail-p r5)
+                  (s/contains (at r5 2) "ensures in mv-decl"))
+             (cat "--check-contracts ok / requires / ensures / MV preserves all values (" tag ")")
+             (cat "ok=" (both r1) " req=" (both r2) " ens=" (both r3) " mv=" (both r4) " mvbad=" (both r5))
              fail)))))
 
-;; Run section 1 across air-m4a, air-m4b, and (with qemu) aarch64-linux.
+;; Run section 1 across elf, air-m4a, air-m4b, and (with qemu) aarch64-linux.
 (def- section-contracts (ctx fail) (!io !fs !exec)
   (let* ((src (wpath ctx "contracts.aln"))
          (_w (write-file src (contracts-src)))
-         (f1 (contracts-one ctx "m4a" src fail))
+         (f0 (contracts-one ctx "elf" src fail))
+         (f1 (contracts-one ctx "m4a" src f0))
          (f2 (contracts-one ctx "m4b" src f1)))
     (if (null (ctx-qemu ctx))
       (skip "--check-contracts (aarch64-linux)" "qemu-aarch64" f2)
@@ -267,23 +278,29 @@
                     (cat "air-m4a missing value for " (car flags) " exits 2") (both r) fail)))
       (m4a-missing-value-loop ctx bin (cdr flags) f1))))
 
-;; Program with 165 small functions plus a `|fn"q\s|` symbol, forcing the fused 8-worker build path.
+;; Program with 165 small functions plus quote/backslash and distinct control-byte symbols, forcing the fused 8-worker path.
 (def- big-prof-src-loop (i acc)
   (if (fx>= i 165)
-    (cat acc "(def |fn\"q\\\\s| (x) (+ x 1))\n(def run-big () (+ (pf_0 1) (pf_164 2) (|fn\"q\\\\s| 3)))\n")
+    (cat acc
+         "(def |fn\"q\\\\s| (x) (+ x 1))\n"
+         "(def |ctl\na| (x) (+ x 1))\n"
+         "(def |ctl\ta| (x) (+ x 2))\n"
+         "(def run-big () (+ (pf_0 1) (pf_164 2) (|fn\"q\\\\s| 3) (|ctl\na| 1) (|ctl\ta| 2)))\n")
     (big-prof-src-loop (fx+ i 1) (cat acc "(def pf_" (str i) " (x) (+ x " (str i) "))\n"))))
 
-;; Fused parallel profiling and JSON symbol escaping on one target.
+;; Fused parallel profiling and JSON symbol escaping (including distinct \u00xx control-byte escapes) on one target.
 (def- big-prof-one (ctx tag src fail) (!io !exec)
   (let* ((a64-p (equal tag "a64"))
          (bin (wpath ctx (cat "bigprof_" tag)))
          (rb (build ctx (append (target-flags tag) (list "--profile")) src bin))
          (r (if (fx= (at rb 0) 0) (run-bin ctx a64-p (list bin "--call" "run-big" "--profile-json")) rb)))
-    (chk (and (out-is r "171")
+    (chk (and (out-is r "177")
               (s/contains (at r 2) "\"fn\":\"pf_164\",\"calls\":1,")
               (s/contains (at r 2) "\"fn\":\"fn\\\"q\\\\s\",\"calls\":1,")
-              (fx>= (profile-json-entries (at r 2)) 4))
-         (cat ">=160-fn fused parallel profiling + JSON symbol escaping (" tag ")") (both r) fail)))
+              (s/contains (at r 2) "\"fn\":\"ctl\\u000aa\",\"calls\":1,")
+              (s/contains (at r 2) "\"fn\":\"ctl\\u0009a\",\"calls\":1,")
+              (fx>= (profile-json-entries (at r 2)) 6))
+         (cat ">=160-fn fused parallel profiling + JSON symbol/control-byte escaping (" tag ")") (both r) fail)))
 
 ;; Program with 24 dead private helpers next to `one` / `main`, for tree-shaking and error-path checks.
 (def- dead-src-loop (i acc)
@@ -347,7 +364,8 @@
                    (profile-one ctx "a64" src want f4)))
              (big (wpath ctx "big_prof.aln"))
              (_wb (write-file big (big-prof-src-loop 0 "")))
-             (f6 (big-prof-one ctx "m4b" big f5))
+             (f6e (big-prof-one ctx "elf" big f5))
+             (f6 (big-prof-one ctx "m4b" big f6e))
              (f7 (if (null (ctx-qemu ctx))
                    (skip ">=160-fn fused parallel profiling (aarch64-linux)" "qemu-aarch64" f6)
                    (big-prof-one ctx "a64" big f6)))
@@ -603,10 +621,34 @@
          (ca (wpath ctx "hello_cli_xao_air"))
          (rcm (run (list (ctx-alien ctx) "--compiler" comp "--backend" "air-m4b" "--xao-cache" cache "--file" hello "--out-elf" cm)))
          (rca (run (list (ctx-alien ctx) "--compiler" comp "--backend" "air" "--xao-cache" cache "--file" hello "--out-elf" ca)))
-         (f5 (chk (and (fx= (at rcm 0) 0) (fx= (at rca 0) 0)
+         (f5 (chk (and (fx= (at rcm 0) 0)
                        (equal (at (run (list cm "--call" "demo")) 1) (at oh-e 1))
-                       (equal (at (run (list ca "--call" "demo")) 1) (at oh-e 1)))
-                  "alien --backend air-m4b / air --xao-cache parity" (cat (both rcm) (both rca)) f4))
+                       (not (fx= (at rca 0) 0))
+                       (s/contains (both rca) "does not support --backend air"))
+                  "alien --backend air-m4b --xao-cache parity & --backend air --xao-cache rejected cleanly"
+                  (cat (both rcm) (both rca)) f4))
+         (fut-src (wpath ctx "fut_msg.aln"))
+         (_wf (write-file fut-src "(def main () (!try !actors)\n  (let* ((me (self)) (r1 (xa-try (lambda () (send me (future 1)))))) (list (vec-ref r1 0))))\n"))
+         (fd-e (wpath ctx "fut_d_elf"))
+         (fx-e (wpath ctx "fut_x_elf"))
+         (fd-m (wpath ctx "fut_d_m4b"))
+         (fx-m (wpath ctx "fut_x_m4b"))
+         (fd-a (wpath ctx "fut_d_air"))
+         (_bde (build ctx (list "--backend" "elf") fut-src fd-e))
+         (_bxe (run (list (ctx-alien ctx) "--compiler" comp "--backend" "elf" "--xao-cache" cache "--file" fut-src "--out-elf" fx-e)))
+         (_bdm (build ctx (list "--backend" "air-m4b") fut-src fd-m))
+         (_bxm (run (list (ctx-alien ctx) "--compiler" comp "--backend" "air-m4b" "--xao-cache" cache "--file" fut-src "--out-elf" fx-m)))
+         (_bda (build ctx (list "--backend" "air") fut-src fd-a))
+         (ode (run (list fd-e "--call" "main")))
+         (oxe (run (list fx-e "--call" "main")))
+         (odm (run (list fd-m "--call" "main")))
+         (oxm (run (list fx-m "--call" "main")))
+         (oda (run (list fd-a "--call" "main")))
+         (f5b (chk (and (out-is ode "(err)") (out-is oxe "(err)")
+                        (out-is odm "(ok)") (out-is oxm "(ok)")
+                        (out-is oda "(err)"))
+                   "direct vs --xao-cache runtime consistency on future-in-message (elf/air-m4b/air)"
+                   (cat "elf=" (both ode) "/" (both oxe) " m4b=" (both odm) "/" (both oxm) " air=" (both oda)) f5))
          (tc (sh/path-join proj "mod_top_col.aln"))
          (_wt (write-file tc "(def xa_top_o0_ (x) (+ x 1))\n(def main () (xa_top_o0_ 41))\n"))
          (tman (sh/path-join proj "top_col.manifest"))
@@ -615,7 +657,7 @@
          (rtc (run (list link "--compiler" comp "--backend" "air-m4b" "--cache-dir" cache "--manifest" tman "--out-elf" tbin)))
          (otc (if (fx= (at rtc 0) 0) (run (list tbin "--call" "main")) rtc))
          (f6 (chk (out-is otc "42") "user def named xa_top_o0_ never aliases the synthetic XAO top-level init"
-                  (both otc) f5))
+                  (both otc) f5b))
          (bu (sh/path-join proj "mod_bad_uniq.aln"))
          (_wb (write-file bu "(def bad-use ()\n  (let* ((v (vec 1 2 3))\n         (v1 (uniq-update v 0 9)))\n    (list v v1)))\n"))
          (bman (sh/path-join proj "bad_manifest.txt"))
@@ -640,11 +682,14 @@
                          "--manifest" hman "--out-elf" (wpath ctx "conf2"))))
          (rc3 (run (list link "--compiler" comp "--backend" "bogus" "--cache-dir" cache "--manifest" hman
                          "--out-elf" (wpath ctx "conf3"))))
-         (f8 (chk (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0)) (not (fx= (at rc3 0) 0))
+         (rc4 (run (list link "--compiler" comp "--backend" "air" "--cache-dir" cache "--manifest" hman
+                         "--out-elf" (wpath ctx "conf4"))))
+         (f8 (chk (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0))
+                       (not (fx= (at rc3 0) 0)) (not (fx= (at rc4 0) 0))
                        (s/contains (both rc1) "incompatible") (s/contains (both rc2) "incompatible")
-                       (s/contains (both rc3) "Invalid --backend"))
-                  "alien-link rejects conflicting --target/--backend pairs and unknown --backend"
-                  (cat (both rc1) (both rc2) (both rc3)) f7b))
+                       (s/contains (both rc3) "Invalid --backend") (s/contains (both rc4) "Invalid --backend"))
+                  "alien-link rejects conflicting --target/--backend pairs, --backend air, and unknown --backend"
+                  (cat (both rc1) (both rc2) (both rc3) (both rc4)) f7b))
          (mods (compiler-modules repo)))
     (if (null mods)
       (chk nil "read COMPILER_MODULES from Makefile" "" f8)

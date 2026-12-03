@@ -1879,16 +1879,22 @@
                  (fv i64 (call "rt_w1s_freeze_val" v)))
             (store i64 (i64->ptr cur) 0 fv))
           (set! cur (+ cur 8)))
-        ;; _start interned `t` into the nursery before xa_init_program: when a quoted constant such as '(t) freezes it,
-        ;; rt_val_t (a static root) still names the forwarded nursery copy, so literal t and the constant's t would be
-        ;; distinct symbols until the next GC (R2-3). Redirect every live root (including counted init stack slots
-        ;; spilled during quote init and any roots populated by XAO unit initializers) to the frozen perm copies.
+        ;; Also freeze rt_val_t (`t` interned by _start) so no stray nursery symbol remains after init
+        ;; when entering multicore later. Keep address as i64 across call (Rule P1).
+        (let* ((tv_addr i64 (sym-addr "rt_val_t"))
+               (tv i64 (load i64 (i64->ptr tv_addr) 0)))
+          (if (and (!= tv 0) (!= tv 7))
+            (let ((ftv i64 (call "rt_w1s_freeze_val" tv)))
+              (store i64 (i64->ptr tv_addr) 0 ftv))))
+        ;; Redirect every live root (including counted init stack slots spilled during quote init and any
+        ;; roots populated by XAO unit initializers) to the frozen perm copies.
         (call-void "rt_w1s_fwd_all_roots")
         (let* ((tc i64 (tc-load base))
                (ns i64 (tc-load nursery-start))
                (ne i64 (tc-load nursery-end))
                (os i64 (tc-load old-start))
                (oe i64 (tc-load old-end))
+               (has_heap_sym i64 0)
                (prev_addr i64 (+ tc 104))
                (sym_cur i64 (tc-load weak-sym-head)))
           (while (!= sym_cur 0)
@@ -1902,7 +1908,9 @@
                       (store i64 (i64->ptr prev_addr) 0 moved)
                       (store i64 (i64->ptr (+ moved 24)) 0 nxt)
                       (set! prev_addr (+ moved 24)))
-                    (set! prev_addr (+ sym_cur 24))))
+                    (progn
+                      (set! has_heap_sym 1)
+                      (set! prev_addr (+ sym_cur 24)))))
                 (set! prev_addr (+ sym_cur 24)))
               (set! sym_cur nxt)))
           (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
@@ -1922,10 +1930,14 @@
                               (store i64 (i64->ptr pa) 0 moved)
                               (store i64 (i64->ptr (+ moved 24)) 0 snxt)
                               (set! pa (+ moved 24)))
-                            (set! pa (+ sc 24))))
+                            (progn
+                              (set! has_heap_sym 1)
+                              (set! pa (+ sc 24)))))
                         (set! pa (+ sc 24)))
                       (set! sc snxt))))
-                (set! bkt (+ bkt 1))))))
+                (set! bkt (+ bkt 1)))
+              (if (== has_heap_sym 0)
+                (tc-store weak-sym-dirty 0)))))
         (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)))
 
     (routine "rt_sigaction_ign_pipe" () -> ()

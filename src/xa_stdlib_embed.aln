@@ -27,7 +27,7 @@
     (cons
       "`defun xa-std-lparen `$ `string-ref `format-sexp `list 1$$ 0$$\n\n`defun xa-std-rparen `$ `string-ref `format-sexp `list 1$$ 2$$\n\n`defun xa-std-join-pass `xs acc$\n  `if `null xs$\n    `reverse acc$\n    `if `null `cdr xs$$\n      `reverse `cons `car xs$ acc$$\n      `let ``m `string-append `car xs$ `nth 1")
     (cons
-      " xs$$$$\n        `xa-std-join-pass `cdr `cdr xs$$ `cons m acc$$$$$$\n\n`defun xa-std-join-chunks `xs$\n  `if `null xs$\n    \"\"\n    `if `null `cdr xs$$ `car xs$ `xa-std-join-chunks `xa-std-join-pass xs nil$$$$$\n\n`defun xa-std-join-rev `rxs$ `xa-std-join-chunks `reverse rxs$$$\n\n`defun xa-std-spaces-loop `n")
+      " xs$$$$\n        `xa-std-join-pass `cdr `cdr xs$$ `cons m acc$$$$$$\n\n`defun xa-std-join-chunks `xs$ `string-join xs \"\"$$\n\n`defun xa-std-join-rev `rxs$ `string-join `reverse rxs$ \"\"$$\n\n`defun xa-std-spaces-loop `n")
     (cons
       " acc$\n  `if `<= n 0$\n    `xa-std-join-rev acc$\n    `if `>= n 8$\n      `xa-std-spaces-loop `- n 8$ `cons \"        \" acc$$\n      `xa-std-spaces-loop `- n 1$ `cons \" \" acc$$$$$\n\n`defun xa-std-spaces `n$ `xa-std-spaces-loop n nil$$\n\n`defun xa-std-list-len-loop `xs acc$\n  `if `null xs$ acc `xa-std-list-l")
     (cons

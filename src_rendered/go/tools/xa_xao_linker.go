@@ -10306,10 +10306,12 @@ func xalParseCli(args XalStrList, opts []any) (any, any) {
 				return nil, "Missing value for --backend"
 			} else {
 				be := alHead(rem)
-				if (alEqual(be, "elf") || alEqual(be, "air") || alEqual(be, "air-m4b")) {
+				if (alEqual(be, "elf") || alEqual(be, "air-m4b")) {
 					return xalParseCli(alTail(rem), func() any { if (alLen(opts) > 9) { return alPut(opts, 9, be) }; return opts }())
+				} else if alEqual(be, "air") {
+					return nil, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"
 				} else {
-					return nil, alCat("Invalid --backend (expected elf, air, or air-m4b): ", be)
+					return nil, alCat("Invalid --backend (expected elf or air-m4b): ", be)
 				}
 			}
 		} else if alEqual(flag, "--workers") {
@@ -11076,6 +11078,7 @@ func xalStA64VeneerAndGuards() any {
 				_cliBad, cliErr2 := xalParseCli([]any{"--target", "riscv64-linux"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
 				cliBe, cliErr3 := xalParseCli([]any{"--backend", "air-m4b"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
 				_cliBe2, cliErr4 := xalParseCli([]any{"--backend", "bogus"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
+				_cliBe3, cliErr5 := xalParseCli([]any{"--backend", "air"}, []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""})
 				if (!(wFarBl == 2483027972)) {
 					return alCat("a64 veneer bl mismatch: ", alStr(wFarBl))
 				} else if (!(wFarB == 335544323)) {
@@ -11102,6 +11105,8 @@ func xalStA64VeneerAndGuards() any {
 					return "alien-link --backend air-m4b parsing failed"
 				} else if (cliErr4 == nil) {
 					return "alien-link invalid --backend was not rejected"
+				} else if (cliErr5 == nil) {
+					return "alien-link --backend air was not rejected"
 				} else {
 					return nil
 				}
@@ -11256,7 +11261,7 @@ func xalRunSelfTestAll() (any, any) {
 
 // Return the single-line CLI usage string for alien-link.
 func xalUsageLine() string {
-	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -11298,7 +11303,7 @@ func xaCliMain() int64 {
 			rawTarget := alAt(opts, 8)
 			be := func() any { if (alLen(opts) > 9) { return alAt(opts, 9) }; return "" }()
 			beConflict := ((alEqual(be, "elf") && (alEqual(rawTarget, "aarch64-linux") || alEqual(rawTarget, "x86_64-linux-air"))) || (alEqual(be, "air-m4b") && alEqual(rawTarget, "aarch64-linux")))
-			target := func() any { if (alEqual(rawTarget, "x86_64-linux") && (alEqual(be, "air") || alEqual(be, "air-m4b"))) { return "x86_64-linux-air" }; return rawTarget }()
+			target := func() any { if (alEqual(rawTarget, "x86_64-linux") && alEqual(be, "air-m4b")) { return "x86_64-linux-air" }; return rawTarget }()
 			if alTruthy(beConflict) {
 				print(alCat("ERROR: --backend ", be, " is incompatible with --target ", rawTarget))
 				return 1

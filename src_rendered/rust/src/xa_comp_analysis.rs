@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1764 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1771 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2855,12 +2855,28 @@ pub fn xa_wrap_decreases_loop(revs: Val, fname: Val, acc: Val) -> Val {
     }
 }
 
-/// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
-pub fn xa_wrap_contracts(fname: Val, reqs: Val, enss: Val, decs: Val, body: Val) -> Val {
+/// Generates `(result __xa_cr1 ... __xa_cr<N-1>)` binder names for multi-value `ensures` contract checks.
+pub fn xa_contract_result_names(n: Val, idx: Val, acc: Val) -> Val {
+    if (idx >= n) {
+        reverse(acc)
+    } else {
+        xa_contract_result_names(n, al_wrap((idx + 1)), cons((if (idx == 0) { sym("result") } else { string_to_symbol(concat("__xa_cr", idx.to_string())) }), acc))
+    }
+}
+
+/// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+pub fn xa_wrap_contracts_mv(fname: Val, reqs: Val, enss: Val, decs: Val, body: Val, retcnt: Val) -> Val {
     let body1 = (if enss.is_none() { body } else { {
     let bexpr = (if tail(body).is_none() { head(body) } else { cons(sym("let"), cons(None, body)) });
-    let checks = xa_wrap_ensures_loop(reverse(enss), fname, sym("result"));
-    vec![vec![sym("let"), vec![vec![sym("result"), bexpr]], checks]]
+    let ncap = (if (retcnt > 8) { 8 } else { retcnt });
+    let results = (if (ncap <= 1) { None } else { xa_contract_result_names(ncap, 0, None) });
+    let ret_expr = (if (ncap <= 1) { sym("result") } else { cons(sym("values"), results) });
+    let checks = xa_wrap_ensures_loop(reverse(enss), fname, ret_expr);
+    if (ncap <= 1) {
+        vec![vec![sym("let"), vec![vec![sym("result"), bexpr]], checks]]
+    } else {
+        vec![vec![sym("mv-let"), results, bexpr, checks]]
+    }
 } });
     let body2 = (if decs.is_none() { body1 } else { {
     let inner1 = (if tail(body1).is_none() { head(body1) } else { cons(sym("let"), cons(None, body1)) });
@@ -2872,6 +2888,11 @@ pub fn xa_wrap_contracts(fname: Val, reqs: Val, enss: Val, decs: Val, body: Val)
         let inner2 = (if tail(body2).is_none() { head(body2) } else { cons(sym("let"), cons(None, body2)) });
         vec![xa_wrap_requires_loop(reverse(reqs), fname, inner2)]
     }
+}
+
+/// Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
+pub fn xa_wrap_contracts(fname: Val, reqs: Val, enss: Val, decs: Val, body: Val) -> Val {
+    xa_wrap_contracts_mv(fname, reqs, enss, decs, body, 1)
 }
 
 /// Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
@@ -13122,7 +13143,8 @@ pub fn xa_scan_top_loop_pre(forms: Val, mod_: Val) -> Val {
 pub fn xa_scan_top_raw(forms: Val, mod_: Val) -> Val {
     if forms.is_none() {
         let v = tail(tail(tail(mod_)));
-        xa_cmod_with_v(mod_, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))))
+        let mod1 = xa_cmod_with_v(mod_, map_put(map_put(map_put(v, 1, reverse(al_at(v, 1))), 4, reverse(al_at(v, 4))), 16, reverse(al_at(v, 16))));
+        xa_scan_finish_pending_contracts(mod1)
     } else {
         let f = head(forms);
         let rem = tail(forms);
@@ -13304,12 +13326,86 @@ pub fn xa_cmod_declared_retcnt(fname: Val, mod_: Val) -> Val {
 pub fn xa_scan_record_declared_retcnt(fname: Val, hasret: Val, rawret: Val, mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     let declared = xa_nth_safe(5, cf);
+    let pend = xa_nth_safe(7, cf);
     if (hasret.is_none() && (!(al_truthy(xa_sb_has_p(fname, declared))))) {
         mod_
     } else {
         let arity = (if al_truthy(hasret) { xa_air_l_ret_count_from_type(rawret) } else { None });
         let updated = xa_sb_put(fname, arity, declared);
-        xa_cmod_set_cflags(mod_, vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), None, updated, xa_nth_safe(6, cf)])
+        let ncf = (if pend.is_none() { vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), None, updated, xa_nth_safe(6, cf)] } else { vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), None, updated, xa_nth_safe(6, cf), pend] });
+        xa_cmod_set_cflags(mod_, ncf)
+    }
+}
+
+/// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 until all module functions are scanned.
+pub fn xa_scan_record_pending_contract(fname: Val, spec: Val, mod_: Val) -> Val {
+    let cf = xa_cmod_cflags(mod_);
+    let pend = xa_nth_safe(7, cf);
+    if (spec.is_none() && (pend.is_none() || (!(al_truthy(xa_sb_has_p(fname, pend)))))) {
+        mod_
+    } else {
+        let updated = xa_sb_put(fname, spec, pend);
+        xa_cmod_set_cflags(mod_, vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_nth_safe(4, cf), xa_nth_safe(5, cf), xa_nth_safe(6, cf), updated])
+    }
+}
+
+/// Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping.
+pub fn xa_contract_retcnt_defs(names: Val, funs: Val, declarations: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let name = head(names);
+        let fn_ = xa_sb_get_val(name, funs);
+        let body = nth(3, fn_);
+        let extern_p = body.is_none();
+        let params = xa_param_names_list(nth(2, fn_), None);
+        let scalar_p = (xa_sb_get_val(name, declarations) == 1);
+        let arity = (if (al_truthy(extern_p) && (!al_truthy(scalar_p))) { -1 } else { 1 });
+        let item = vec![name, None, arity, 0, body, None, None, None, (if al_truthy(extern_p) { extern_p } else { scalar_p }), params];
+        xa_contract_retcnt_defs(tail(names), funs, declarations, cons(item, acc))
+    }
+}
+
+/// Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
+pub fn xa_wrap_pending_contracts_loop(names: Val, pend: Val, counts: Val, declarations: Val, funs: Val) -> Val {
+    if names.is_none() {
+        funs
+    } else {
+        let fname = head(names);
+        let spec = xa_sb_get_val(fname, pend);
+        if spec.is_none() {
+            xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, funs)
+        } else {
+            let frec = xa_sb_get_val(fname, funs);
+            let params = nth(2, frec);
+            let real_body = nth(3, frec);
+            let decl = xa_sb_get_val(fname, declarations);
+            let inf_rc = xa_air_l_retcnt_capacity(xa_air_l_infer_fn_retcnt(real_body, xa_param_names_list(params, None), counts));
+            let retcnt = (if (decl == 1) { 1 } else { (if ((!decl.is_none()) && (decl > inf_rc)) { decl } else { inf_rc }) });
+            let wbody = xa_wrap_contracts_mv(fname, nth(0, spec), nth(1, spec), nth(2, spec), real_body, retcnt);
+            let nfrec = vec![nth(0, frec), nth(1, frec), params, wbody];
+            xa_wrap_pending_contracts_loop(tail(names), pend, counts, declarations, xa_sb_put(fname, nfrec, funs))
+        }
+    }
+}
+
+/// Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7.
+pub fn xa_scan_finish_pending_contracts(mod_: Val) -> Val {
+    let cf = xa_cmod_cflags(mod_);
+    let pend = xa_nth_safe(7, cf);
+    if pend.is_none() {
+        mod_
+    } else {
+        let funs = xa_cmod_xcmfuns(mod_);
+        let names = xa_cmod_xcmfunord(mod_);
+        let declarations = xa_nth_safe(5, cf);
+        let defs = xa_contract_retcnt_defs(names, funs, declarations, None);
+        let seed = xa_air_l_fnsigs_to_retmap_defs(defs, HashMap::new());
+        let counts = xa_air_l_retcnt_fp_loop(defs, seed, al_wrap((xa_list_len(defs) + 2)));
+        let nfuns = xa_wrap_pending_contracts_loop(names, pend, counts, declarations, funs);
+        let v = tail(tail(tail(mod_)));
+        let mod1 = xa_cmod_with_v(mod_, map_put(v, 0, nfuns));
+        xa_cmod_set_cflags(mod1, vec![nth(0, cf), nth(1, cf), nth(2, cf), nth(3, cf), xa_nth_safe(4, cf), declarations, xa_nth_safe(6, cf)])
     }
 }
 
@@ -13354,7 +13450,9 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let decs = nth(2, cr);
     let real_body = nth(3, cr);
     let hascon = ((!reqs.is_none()) || ((!enss.is_none()) || (!decs.is_none())));
-    let body = (if (al_truthy(xa_cmod_contracts_p(mod_)) && al_truthy(hascon)) { xa_wrap_contracts(fname, reqs, enss, decs, real_body) } else { real_body });
+    let decl_rc = (if al_truthy(head(sig)) { xa_air_l_ret_count_from_type(rawret) } else { None });
+    let defer_ens = (if al_truthy(xa_cmod_contracts_p(mod_)) { ((!enss.is_none()) && (!(decl_rc == 1))) } else { None });
+    let body = (if (al_truthy(xa_cmod_contracts_p(mod_)) && al_truthy(hascon) && defer_ens.is_none()) { xa_wrap_contracts(fname, reqs, enss, decs, real_body) } else { real_body });
     let arity = xa_list_len(params);
     let v0 = tail(tail(tail(mod_)));
     let nlocs = xa_scan_defun_locflag(fname, isloc, al_at(v0, 15));
@@ -13362,7 +13460,8 @@ pub fn xa_scan_defun(f: Val, isloc: Val, rem: Val, mod_: Val) -> Val {
     let mod0g = xa_scan_record_fntparams(fname, fntparams, mod0a);
     let mod0b = xa_scan_record_raw_fntype(fname, rawptypes, rawret, head(sig), mod0g);
     let mod0t = xa_scan_record_declared_retcnt(fname, head(sig), rawret, mod0b);
-    let mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0t);
+    let mod0p = xa_scan_record_pending_contract(fname, (if al_truthy(defer_ens) { vec![reqs, enss, decs] } else { None }), mod0t);
+    let mod0 = xa_scan_record_fnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p);
     let hit = xa_sb_get(fname, xa_cmod_xcmfuns(mod0));
     if hit.is_none().is_none() {
         xa_scan_defun_update(fname, tail(hit), arity, params, body, rem, mod0)
@@ -20078,30 +20177,47 @@ pub fn xa_gtyp_chk_loop(stk: Val, state: Val, dyn_: Val) -> Val {
     }
 }
 
+/// Precomputes per-function mutable-variable (`setq`) sets once for reuse across generic inference and checking.
+pub fn xa_gtyp_build_msets(names: Val, funs: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let fn_ = head(names);
+        let frec = funs.get(fn_);
+        let body = nth(3, frec);
+        if body.is_none() {
+            xa_gtyp_build_msets(tail(names), funs, acc)
+        } else {
+            let ms = xa_typ_scan_mset_loop(body, None);
+            xa_gtyp_build_msets(tail(names), funs, (if ms.is_none() { acc } else { map_put(acc, fn_, ms) }))
+        }
+    }
+}
+
 /// Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
 /// With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
-pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
+pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
     if names.is_none() {
         cons(grtbl, w)
     } else {
         let fn_ = head(names);
-        let frec = xa_sb_get_val(fn_, funs);
+        let frec = funs.get(fn_);
         let params = nth(2, frec);
         let body = nth(3, frec);
         if body.is_none() {
-            xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w)
+            xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w)
         } else {
-            let ghit = xa_sb_get_val(concat(" ?gfn:", fn_), st0);
+            let ghit = (if al_truthy(has_gen) { xa_sb_get_val(concat(" ?gfn:", fn_), st0) } else { None });
             let rawps = (if ghit.is_none() { None } else { head(ghit) });
             let rawret = (if ghit.is_none() { None } else { tail(ghit) });
             if (!rawret.is_none()) {
-                xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w)
+                xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w)
             } else {
-                let fntps = xa_sb_get_val(concat(" ?gfntp:", fn_), st0);
-                let sktmap = xa_gtyp_skolem_tmap(fntps, None);
+                let fntps = (if al_truthy(has_gen) { xa_sb_get_val(concat(" ?gfntp:", fn_), st0) } else { None });
+                let sktmap = (if fntps.is_none() { None } else { xa_gtyp_skolem_tmap(fntps, None) });
                 let fhit = xa_sb_get_val(fn_, ft2);
                 let ptypes = (if ghit.is_none() { (if fhit.is_none() { None } else { xa_gtyp_norm_list(head(fhit), None) }) } else { xa_gtyp_raw_list(rawps, sktmap, st0, None) });
-                let mset = xa_typ_scan_mset_loop(body, None);
+                let mset = msets.get(fn_);
                 let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
                 let state = vec![fn_, funs, ft2, st0, mset, grtbl, true, sktmap, wlim];
                 let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (if wlim.is_none() { 1 } else { w })));
@@ -20109,9 +20225,9 @@ pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val
                 let inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None);
                 let inf = (if (pairp(inf0) && (head(inf0) == "fn") && (xa_gtyp_fn_has_concrete_p(inf0, head(tail(er)))).is_none()) { "fn" } else { inf0 });
                 if (inf.is_none() || (inf == "__err__")) {
-                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, grtbl, wlim, w1)
+                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w1)
                 } else {
-                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, xa_sb_put(fn_, inf, grtbl), wlim, w1)
+                    xa_gtyp_infer_round(tail(names), funs, ft2, st0, has_gen, msets, xa_sb_put(fn_, inf, grtbl), wlim, w1)
                 }
             }
         }
@@ -20120,38 +20236,38 @@ pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val
 
 /// Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
 /// carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
-pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
+pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Val, msets: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
     if names.is_none() {
         w
     } else {
         let fn_ = head(names);
-        let frec = xa_sb_get_val(fn_, funs);
+        let frec = funs.get(fn_);
         let params = nth(2, frec);
         let body = nth(3, frec);
         if body.is_none() {
-            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl, wlim, w)
+            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, w)
         } else {
-            let ghit = xa_sb_get_val(concat(" ?gfn:", fn_), st0);
+            let ghit = (if al_truthy(has_gen) { xa_sb_get_val(concat(" ?gfn:", fn_), st0) } else { None });
             let rawps = (if ghit.is_none() { None } else { head(ghit) });
             let rawret = (if ghit.is_none() { None } else { tail(ghit) });
-            let fntps = xa_sb_get_val(concat(" ?gfntp:", fn_), st0);
-            let sktmap = xa_gtyp_skolem_tmap(fntps, None);
+            let fntps = (if al_truthy(has_gen) { xa_sb_get_val(concat(" ?gfntp:", fn_), st0) } else { None });
+            let sktmap = (if fntps.is_none() { None } else { xa_gtyp_skolem_tmap(fntps, None) });
             let fhit = xa_sb_get_val(fn_, ft2);
             let ptypes = (if ghit.is_none() { (if fhit.is_none() { None } else { xa_gtyp_norm_list(head(fhit), None) }) } else { xa_gtyp_raw_list(rawps, sktmap, st0, None) });
-            let ret0 = xa_gtyp_raw_eval(rawret, sktmap, st0, None);
+            let ret0 = (if rawret.is_none() { None } else { xa_gtyp_raw_eval(rawret, sktmap, st0, None) });
             let rbase = (if fhit.is_none() { None } else { xa_gtyp_norm_base(tail(fhit)) });
-            let ret = (if (!rawret.is_none()) { ret0 } else { (if al_truthy(xa_typ_stypes_generic_p(rbase, st0)) { None } else { rbase }) });
-            let mset = xa_typ_scan_mset_loop(body, None);
+            let ret = (if (!rawret.is_none()) { ret0 } else { (if (al_truthy(has_gen) && al_truthy(xa_typ_stypes_generic_p(rbase, st0))) { None } else { rbase }) });
+            let mset = msets.get(fn_);
             let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
             let state = vec![fn_, funs, ft2, st0, mset, grtbl, None, sktmap, wlim];
             let dyn_ = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, cons(None, (if wlim.is_none() { 1 } else { w })));
-            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, grtbl, wlim, (if wlim.is_none() { w } else { tail(dyn_) }))
+            xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, (if wlim.is_none() { w } else { tail(dyn_) }))
         }
     }
 }
 
-/// Whole-module generic typechecking pass: runs two return-inference rounds then checks all functions and
-/// top-level forms.
+/// Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
+/// all functions and top-level forms.
 pub fn xa_gtyp_check_mod(names: Val, funs: Val, tops: Val, ft2: Val, st0: Val) -> Val {
     xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, None)
 }
@@ -20160,11 +20276,13 @@ pub fn xa_gtyp_check_mod(names: Val, funs: Val, tops: Val, ft2: Val, st0: Val) -
 /// sub-expression type charges its size to one clock (`xa-gtyp-charge`), so reusing a near-limit inferred type
 /// thousands of times fails fast instead of costing seconds.
 pub fn xa_gtyp_check_mod_lim(names: Val, funs: Val, tops: Val, ft2: Val, st0: Val, wlim: Val) -> Val {
-    let r1 = xa_gtyp_infer_round(names, funs, ft2, st0, None, wlim, 1);
+    let has_gen = xa_sb_has_p(" ?has_gen", st0);
+    let msets = xa_gtyp_build_msets(names, funs, HashMap::new());
+    let r1 = xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, None, wlim, 1);
     let gr1 = head(r1);
-    let r2 = (if gr1.is_none() { r1 } else { xa_gtyp_infer_round(names, funs, ft2, st0, gr1, wlim, tail(r1)) });
+    let r2 = (if gr1.is_none() { r1 } else { xa_gtyp_infer_round(names, funs, ft2, st0, has_gen, msets, gr1, wlim, tail(r1)) });
     let gr2 = head(r2);
-    let w3 = xa_gtyp_chk_defuns(names, funs, ft2, st0, gr2, wlim, tail(r2));
+    let w3 = xa_gtyp_chk_defuns(names, funs, ft2, st0, has_gen, msets, gr2, wlim, tail(r2));
     if tops.is_none() {
         true
     } else {

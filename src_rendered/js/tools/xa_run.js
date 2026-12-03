@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 182 fns, 0 structs | 79 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1013,22 +1013,48 @@ function xarSymlinkStatP(st) {
   return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 40960n)));
 }
 
+/** Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics. */
+/** @param {string} path @caps (!fs-ro !try) @returns {unknown} */
+function xarTryStat(path) {
+  const r = xaTry((() => {
+  return sysStat(path);
+}));
+  if (al_eq(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return null;
+  }
+}
+
+/** Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed. */
+/** @param {string} path @caps (!fs-ro !try) @returns {unknown} */
+function xarTryLstat(path) {
+  const r = xaTry((() => {
+  return sysLstat(path);
+}));
+  if (al_eq(al_at(r, 0n), sym("ok"))) {
+    return al_at(r, 1n);
+  } else {
+    return null;
+  }
+}
+
 /** Check via sys-stat that a path exists and is a regular file (S_IFREG). */
-/** @param {string} path @caps !fs-ro @returns {boolean} */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xarRegularFileP(path) {
-  return xarRegStatP(sysStat(path));
+  return xarRegStatP(xarTryStat(path));
 }
 
 /** Check via sys-stat that a path exists and is a directory. */
-/** @param {string} path @caps !fs-ro @returns {boolean} */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xarDirP(path) {
-  return xarDirStatP(sysStat(path));
+  return xarDirStatP(xarTryStat(path));
 }
 
 /** Check via sys-stat that a non-directory path has at least one execute permission bit. */
-/** @param {string} path @caps !fs-ro @returns {boolean} */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xarExecutableP(path) {
-  const st = sysStat(path);
+  const st = xarTryStat(path);
   return (al_bool((!(st === null))) && (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n)))));
 }
 
@@ -1041,7 +1067,7 @@ function xarExecOkSlowP(path) {
 /** Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount. */
 /** @param {string} path @param {unknown} mnts @caps (!fs-ro !exec !try) @returns {boolean} */
 function xarExecOkP(path, mnts) {
-  const st = sysStat(path);
+  const st = xarTryStat(path);
   if ((!al_truthy(xarRegStatP(st)))) {
     return null;
   } else if (((nth(2n, st) & 73n) === 0n)) {
@@ -1072,12 +1098,12 @@ function xarTryGetcwd() {
 }
 
 /** Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops. */
-/** @param {string} cur @param {XarStrList} segs @param {bigint} hops @param {boolean} wantDir @caps !fs-ro @returns {unknown} */
+/** @param {string} cur @param {XarStrList} segs @param {bigint} hops @param {boolean} wantDir @caps (!fs-ro !try) @returns {unknown} */
 function xarRealpathLoop(cur, segs, hops, wantDir) {
   if ((hops > 40n)) {
     return null;
   } else if ((segs === null)) {
-    if ((al_truthy(wantDir) && (!al_truthy(xarDirStatP(sysLstat(cur)))))) {
+    if ((al_truthy(wantDir) && (!al_truthy(xarDirStatP(xarTryLstat(cur)))))) {
       return null;
     } else {
       return cur;
@@ -1088,14 +1114,14 @@ function xarRealpathLoop(cur, segs, hops, wantDir) {
     if ((al_equal(seg, "") || al_equal(seg, "."))) {
       return xarRealpathLoop(cur, rem, hops, wantDir);
     } else if (al_equal(seg, "..")) {
-      if ((!al_truthy(xarDirStatP(sysLstat(cur))))) {
+      if ((!al_truthy(xarDirStatP(xarTryLstat(cur))))) {
         return null;
       } else {
         return xarRealpathLoop(xarDirname(cur), rem, hops, wantDir);
       }
     } else {
       const next = xarPathJoin(cur, seg);
-      const st = sysLstat(next);
+      const st = xarTryLstat(next);
       if (al_truthy(xarSymlinkStatP(st))) {
         const tgt = sysReadlink(next);
         if (((tgt === null) || (al_len(tgt) === 0n) || al_truthy(xarHasBadCtrlP(tgt)))) {
@@ -1167,7 +1193,7 @@ function xarLogicalCwd(procEnv) {
 }
 
 /** Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it. */
-/** @param {XarStrList} segs @param {XarStrList} stk @caps !fs-ro @returns {unknown} */
+/** @param {XarStrList} segs @param {XarStrList} stk @caps (!fs-ro !try) @returns {unknown} */
 function xarWalkAbsSymlinkStack(segs, stk) {
   if ((segs === null)) {
     return null;
@@ -1180,7 +1206,7 @@ function xarWalkAbsSymlinkStack(segs, stk) {
       return xarWalkAbsSymlinkStack(rem, ((stk === null) ? null : tail(stk)));
     } else {
       const next = ((stk === null) ? ("/" + seg) : (head(stk) + "/" + seg));
-      const st = sysLstat(next);
+      const st = xarTryLstat(next);
       if (al_truthy(xarSymlinkStatP(st))) {
         return next;
       } else {
@@ -1191,7 +1217,7 @@ function xarWalkAbsSymlinkStack(segs, stk) {
 }
 
 /** Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it. */
-/** @param {XarStrList} segs @param {unknown} stk @caps !fs-ro @returns {unknown} */
+/** @param {XarStrList} segs @param {unknown} stk @caps (!fs-ro !try) @returns {unknown} */
 function xarWalkRelSymlinkStack(segs, stk) {
   if ((segs === null)) {
     return null;
@@ -1209,7 +1235,7 @@ function xarWalkRelSymlinkStack(segs, stk) {
       }
     } else {
       const next = ((stk === null) ? seg : (tail(head(stk)) + "/" + seg));
-      const st = sysLstat(next);
+      const st = xarTryLstat(next);
       if (al_truthy(xarSymlinkStatP(st))) {
         return next;
       } else {
@@ -1220,19 +1246,19 @@ function xarWalkRelSymlinkStack(segs, stk) {
 }
 
 /** Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards. */
-/** @param {string} absPath @caps !fs-ro @returns {unknown} */
+/** @param {string} absPath @caps (!fs-ro !try) @returns {unknown} */
 function xarCheckAbsSymlinkHit(absPath) {
   return xarWalkAbsSymlinkStack(xarSplitSlashes(absPath), null);
 }
 
 /** Check every incrementally-pushed prefix of a relative path without prepending $PWD. */
-/** @param {string} relPath @caps !fs-ro @returns {unknown} */
+/** @param {string} relPath @caps (!fs-ro !try) @returns {unknown} */
 function xarCheckRelSymlinkHit(relPath) {
   return xarWalkRelSymlinkStack(xarSplitSlashes(relPath), null);
 }
 
 /** Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths. */
-/** @param {unknown} path @caps !fs-ro @returns {unknown} */
+/** @param {unknown} path @caps (!fs-ro !try) @returns {unknown} */
 function xarModPathSymlinkHit(path) {
   if (((path === null) || (al_len(path) === 0n))) {
     return null;
@@ -1300,7 +1326,7 @@ function xarRealSelfDir(argv0) {
 }
 
 /** Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking. */
-/** @param {string} name @caps (!fs-ro !exec) @returns {unknown} */
+/** @param {string} name @caps (!fs-ro !exec !try) @returns {unknown} */
 function xarWhich(name) {
   const ex = sysExec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "");
   const rc = nth(0n, ex);
@@ -1344,7 +1370,7 @@ function xarProbeExec(paths, mnts) {
 }
 
 /** Search candidate binary names on trusted PATH and return the first hit. */
-/** @param {XarStrList} names @caps (!fs-ro !exec) @returns {unknown} */
+/** @param {XarStrList} names @caps (!fs-ro !exec !try) @returns {unknown} */
 function xarWhichFirst(names) {
   if ((names === null)) {
     return null;
@@ -1406,7 +1432,7 @@ function xarDetectRepoRoot(selfDir, cliPath) {
 }
 
 /** Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free. */
-/** @param {unknown} explicit @param {unknown} repoRoot @caps !fs-ro @returns {XarResult} */
+/** @param {unknown} explicit @param {unknown} repoRoot @caps (!fs-ro !try) @returns {XarResult} */
 function xarResolveLibDir(explicit, repoRoot) {
   if ((!(explicit === null))) {
     if (((al_len(explicit) === 0n) || al_truthy(xarHasBadCtrlP(explicit)))) {
@@ -1758,11 +1784,11 @@ function xarSplitModSegs(name) {
 }
 
 /** Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves. */
-/** @param {string} cur @param {XarStrList} segs @caps !fs-ro @returns {XarTagResult} */
+/** @param {string} cur @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
 function xarProbeModSegsLoop(cur, segs) {
   if ((tail(segs) === null)) {
     const leaf = xarPathJoin(cur, (head(segs) + ".aln"));
-    const st = sysLstat(leaf);
+    const st = xarTryLstat(leaf);
     if ((st === null)) {
       return cons(sym("missing"), null);
     } else if (al_truthy(xarSymlinkStatP(st))) {
@@ -1774,7 +1800,7 @@ function xarProbeModSegsLoop(cur, segs) {
     }
   } else {
     const next = xarPathJoin(cur, head(segs));
-    const st = sysLstat(next);
+    const st = xarTryLstat(next);
     if ((st === null)) {
       return cons(sym("missing"), null);
     } else if (al_truthy(xarSymlinkStatP(st))) {
@@ -1788,7 +1814,7 @@ function xarProbeModSegsLoop(cur, segs) {
 }
 
 /** Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks. */
-/** @param {unknown} root @param {XarStrList} segs @caps !fs-ro @returns {XarTagResult} */
+/** @param {unknown} root @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
 function xarProbeOneModRoot(root, segs) {
   if (((root === null) || (al_len(root) === 0n))) {
     return cons(sym("missing"), null);
@@ -1798,7 +1824,7 @@ function xarProbeOneModRoot(root, segs) {
     if ((!(shit === null))) {
       return cons(sym("sec"), ("Security error: refusing symlinked module path: " + shit));
     } else {
-      const st = sysLstat(clean);
+      const st = xarTryLstat(clean);
       if ((!al_truthy(xarDirStatP(st)))) {
         return cons(sym("missing"), null);
       } else {
@@ -1809,7 +1835,7 @@ function xarProbeOneModRoot(root, segs) {
 }
 
 /** Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks. */
-/** @param {string} entryDir @param {unknown} libDir @param {XarStrList} segs @caps !fs-ro @returns {XarTagResult} */
+/** @param {string} entryDir @param {unknown} libDir @param {XarStrList} segs @caps (!fs-ro !try) @returns {XarTagResult} */
 function xarProbeModRoots(entryDir, libDir, segs) {
   if (al_truthy(xarHasBadCtrlP(entryDir))) {
     return cons(sym("sec"), ("Security error: invalid search root: " + entryDir));
@@ -1828,7 +1854,7 @@ function xarProbeModRoots(entryDir, libDir, segs) {
 }
 
 /** Locate an imported module file by probing the script's directory first and --lib-dir second. */
-/** @param {string} modName @param {string} entryDir @param {unknown} libDir @caps !fs-ro @returns {XarTagResult} */
+/** @param {string} modName @param {string} entryDir @param {unknown} libDir @caps (!fs-ro !try) @returns {XarTagResult} */
 function xarFindModFile(modName, entryDir, libDir) {
   if ((!al_truthy(xarValidModNameP(modName)))) {
     return cons(sym("err"), ("Security error: invalid module name: " + modName));

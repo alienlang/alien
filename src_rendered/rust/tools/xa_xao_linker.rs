@@ -9987,10 +9987,12 @@ pub fn xal_parse_cli(args: XalStrList, opts: Vec<Val>) -> Val {
                 (None, "Missing value for --backend")
             } else {
                 let be = head(rem);
-                if ((be == "elf") || (be == "air") || (be == "air-m4b")) {
+                if ((be == "elf") || (be == "air-m4b")) {
                     xal_parse_cli(tail(rem), (if (opts.len() > 9) { map_put(opts, 9, be) } else { opts }))
+                } else if (be == "air") {
+                    (None, "Invalid --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)")
                 } else {
-                    (None, concat("Invalid --backend (expected elf, air, or air-m4b): ", be))
+                    (None, concat("Invalid --backend (expected elf or air-m4b): ", be))
                 }
             }
         } else if (flag == "--workers") {
@@ -10757,6 +10759,7 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                 let (_cli_bad, cli_err2) = xal_parse_cli(vec!["--target", "riscv64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
                 let (cli_be, cli_err3) = xal_parse_cli(vec!["--backend", "air-m4b"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
                 let (_cli_be2, cli_err4) = xal_parse_cli(vec!["--backend", "bogus"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
+                let (_cli_be3, cli_err5) = xal_parse_cli(vec!["--backend", "air"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
                 if (!(w_far_bl == 2483027972)) {
                     concat("a64 veneer bl mismatch: ", w_far_bl.to_string())
                 } else if (!(w_far_b == 335544323)) {
@@ -10783,6 +10786,8 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                     "alien-link --backend air-m4b parsing failed"
                 } else if cli_err4.is_none() {
                     "alien-link invalid --backend was not rejected"
+                } else if cli_err5.is_none() {
+                    "alien-link --backend air was not rejected"
                 } else {
                     None
                 }
@@ -10937,7 +10942,7 @@ pub fn xal_run_self_test_all() -> Val {
 
 /// Return the single-line CLI usage string for alien-link.
 pub fn xal_usage_line() -> String {
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -10979,7 +10984,7 @@ pub fn xa_cli_main() -> i64 {
             let raw_target = al_at(opts, 8);
             let be = (if (opts.len() > 9) { al_at(opts, 9) } else { "" });
             let be_conflict = (((be == "elf") && ((raw_target == "aarch64-linux") || (raw_target == "x86_64-linux-air"))) || ((be == "air-m4b") && (raw_target == "aarch64-linux")));
-            let target = (if ((raw_target == "x86_64-linux") && ((be == "air") || (be == "air-m4b"))) { "x86_64-linux-air" } else { raw_target });
+            let target = (if ((raw_target == "x86_64-linux") && (be == "air-m4b")) { "x86_64-linux-air" } else { raw_target });
             if al_truthy(be_conflict) {
                 print(concat("ERROR: --backend ", be, " is incompatible with --target ", raw_target));
                 1

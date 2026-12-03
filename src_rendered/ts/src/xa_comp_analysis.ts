@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1764 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1771 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3013,12 +3013,28 @@ export function xaWrapDecreasesLoop(revs: unknown, fname: unknown, acc: unknown)
   }
 }
 
-/** Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions. */
-export function xaWrapContracts(fname: unknown, reqs: unknown, enss: unknown, decs: unknown, body: unknown): unknown {
+/** Generates `(result __xa_cr1 ... __xa_cr<N-1>)` binder names for multi-value `ensures` contract checks. */
+export function xaContractResultNames(n: unknown, idx: unknown, acc: unknown): unknown {
+  if ((idx >= n)) {
+    return reverse(acc);
+  } else {
+    return xaContractResultNames(n, al_wrap((idx + 1n)), cons(((idx === 0n) ? sym("result") : stringToSymbol(("__xa_cr" + String(idx)))), acc));
+  }
+}
+
+/** Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values. */
+export function xaWrapContractsMv(fname: unknown, reqs: unknown, enss: unknown, decs: unknown, body: unknown, retcnt: unknown): unknown {
   const body1 = ((enss === null) ? body : (() => {
   const bexpr = ((tail(body) === null) ? head(body) : cons(sym("let"), cons(null, body)));
-  const checks = xaWrapEnsuresLoop(reverse(enss), fname, sym("result"));
-  return [[sym("let"), [[sym("result"), bexpr]], checks]];
+  const ncap = ((retcnt > 8n) ? 8n : retcnt);
+  const results = ((ncap <= 1n) ? null : xaContractResultNames(ncap, 0n, null));
+  const retExpr = ((ncap <= 1n) ? sym("result") : cons(sym("values"), results));
+  const checks = xaWrapEnsuresLoop(reverse(enss), fname, retExpr);
+  if ((ncap <= 1n)) {
+    return [[sym("let"), [[sym("result"), bexpr]], checks]];
+  } else {
+    return [[sym("mv-let"), results, bexpr, checks]];
+  }
 })());
   const body2 = ((decs === null) ? body1 : (() => {
   const inner1 = ((tail(body1) === null) ? head(body1) : cons(sym("let"), cons(null, body1)));
@@ -3030,6 +3046,11 @@ export function xaWrapContracts(fname: unknown, reqs: unknown, enss: unknown, de
     const inner2 = ((tail(body2) === null) ? head(body2) : cons(sym("let"), cons(null, body2)));
     return [xaWrapRequiresLoop(reverse(reqs), fname, inner2)];
   }
+}
+
+/** Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions. */
+export function xaWrapContracts(fname: unknown, reqs: unknown, enss: unknown, decs: unknown, body: unknown): unknown {
+  return xaWrapContractsMv(fname, reqs, enss, decs, body, 1n);
 }
 
 /** Checks whether any typed parameter default expression contains macro/sugar forms needing expansion. */
@@ -13615,7 +13636,8 @@ export function xaScanTopLoopPre(forms: unknown, mod: unknown): unknown {
 export function xaScanTopRaw(forms: unknown, mod: unknown): unknown {
   if ((forms === null)) {
     const v = tail(tail(tail(mod)));
-    return xaCmodWithV(mod, mapPut(mapPut(mapPut(v, 1n, reverse(al_at(v, 1n))), 4n, reverse(al_at(v, 4n))), 16n, reverse(al_at(v, 16n))));
+    const mod1 = xaCmodWithV(mod, mapPut(mapPut(mapPut(v, 1n, reverse(al_at(v, 1n))), 4n, reverse(al_at(v, 4n))), 16n, reverse(al_at(v, 16n))));
+    return xaScanFinishPendingContracts(mod1);
   } else {
     const f = head(forms);
     const rem = tail(forms);
@@ -13803,12 +13825,86 @@ export function xaCmodDeclaredRetcnt(fname: unknown, mod: unknown): unknown {
 export function xaScanRecordDeclaredRetcnt(fname: unknown, hasret: unknown, rawret: unknown, mod: unknown): unknown {
   const cf = xaCmodCflags(mod);
   const declared = xaNthSafe(5n, cf);
+  const pend = xaNthSafe(7n, cf);
   if (((hasret === null) && (!(al_truthy(xaSbHasP(fname, declared)))))) {
     return mod;
   } else {
     const arity = (al_truthy(hasret) ? xaAirLRetCountFromType(rawret) : null);
     const updated = xaSbPut(fname, arity, declared);
-    return xaCmodSetCflags(mod, [nth(0n, cf), nth(1n, cf), nth(2n, cf), nth(3n, cf), null, updated, xaNthSafe(6n, cf)]);
+    const ncf = ((pend === null) ? [nth(0n, cf), nth(1n, cf), nth(2n, cf), nth(3n, cf), null, updated, xaNthSafe(6n, cf)] : [nth(0n, cf), nth(1n, cf), nth(2n, cf), nth(3n, cf), null, updated, xaNthSafe(6n, cf), pend]);
+    return xaCmodSetCflags(mod, ncf);
+  }
+}
+
+/** Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 until all module functions are scanned. */
+export function xaScanRecordPendingContract(fname: unknown, spec: unknown, mod: unknown): unknown {
+  const cf = xaCmodCflags(mod);
+  const pend = xaNthSafe(7n, cf);
+  if (((spec === null) && ((pend === null) || (!(al_truthy(xaSbHasP(fname, pend))))))) {
+    return mod;
+  } else {
+    const updated = xaSbPut(fname, spec, pend);
+    return xaCmodSetCflags(mod, [nth(0n, cf), nth(1n, cf), nth(2n, cf), nth(3n, cf), xaNthSafe(4n, cf), xaNthSafe(5n, cf), xaNthSafe(6n, cf), updated]);
+  }
+}
+
+/** Builds AIR return-arity definition records from scanned module functions for deferred multi-value contract wrapping. */
+export function xaContractRetcntDefs(names: unknown, funs: unknown, declarations: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const name = head(names);
+    const fn = xaSbGetVal(name, funs);
+    const body = nth(3n, fn);
+    const externP = al_bool((body === null));
+    const params = xaParamNamesList(nth(2n, fn), null);
+    const scalarP = al_equal(xaSbGetVal(name, declarations), 1n);
+    const arity = ((al_truthy(externP) && (!al_truthy(scalarP))) ? -1n : 1n);
+    const item = [name, null, arity, 0n, body, null, null, null, (al_truthy(externP) ? externP : scalarP), params];
+    return xaContractRetcntDefs(tail(names), funs, declarations, cons(item, acc));
+  }
+}
+
+/** Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact. */
+export function xaWrapPendingContractsLoop(names: unknown, pend: unknown, counts: unknown, declarations: unknown, funs: unknown): unknown {
+  if ((names === null)) {
+    return funs;
+  } else {
+    const fname = head(names);
+    const spec = xaSbGetVal(fname, pend);
+    if ((spec === null)) {
+      return xaWrapPendingContractsLoop(tail(names), pend, counts, declarations, funs);
+    } else {
+      const frec = xaSbGetVal(fname, funs);
+      const params = nth(2n, frec);
+      const realBody = nth(3n, frec);
+      const decl = xaSbGetVal(fname, declarations);
+      const infRc = xaAirLRetcntCapacity(xaAirLInferFnRetcnt(realBody, xaParamNamesList(params, null), counts));
+      const retcnt = (al_equal(decl, 1n) ? 1n : (((!(decl === null)) && (decl > infRc)) ? decl : infRc));
+      const wbody = xaWrapContractsMv(fname, nth(0n, spec), nth(1n, spec), nth(2n, spec), realBody, retcnt);
+      const nfrec = [nth(0n, frec), nth(1n, frec), params, wbody];
+      return xaWrapPendingContractsLoop(tail(names), pend, counts, declarations, xaSbPut(fname, nfrec, funs));
+    }
+  }
+}
+
+/** Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7. */
+export function xaScanFinishPendingContracts(mod: unknown): unknown {
+  const cf = xaCmodCflags(mod);
+  const pend = xaNthSafe(7n, cf);
+  if ((pend === null)) {
+    return mod;
+  } else {
+    const funs = xaCmodXcmfuns(mod);
+    const names = xaCmodXcmfunord(mod);
+    const declarations = xaNthSafe(5n, cf);
+    const defs = xaContractRetcntDefs(names, funs, declarations, null);
+    const seed = xaAirLFnsigsToRetmapDefs(defs, new Map());
+    const counts = xaAirLRetcntFpLoop(defs, seed, al_wrap((xaListLen(defs) + 2n)));
+    const nfuns = xaWrapPendingContractsLoop(names, pend, counts, declarations, funs);
+    const v = tail(tail(tail(mod)));
+    const mod1 = xaCmodWithV(mod, mapPut(v, 0n, nfuns));
+    return xaCmodSetCflags(mod1, [nth(0n, cf), nth(1n, cf), nth(2n, cf), nth(3n, cf), xaNthSafe(4n, cf), declarations, xaNthSafe(6n, cf)]);
   }
 }
 
@@ -13855,7 +13951,9 @@ export function xaScanDefun(f: unknown, isloc: unknown, rem: unknown, mod: unkno
   const decs = nth(2n, cr);
   const realBody = nth(3n, cr);
   const hascon = (al_bool((!(reqs === null))) || (al_bool((!(enss === null))) || al_bool((!(decs === null)))));
-  const body = ((al_truthy(xaCmodContractsP(mod)) && al_truthy(hascon)) ? xaWrapContracts(fname, reqs, enss, decs, realBody) : realBody);
+  const declRc = (al_truthy(head(sig)) ? xaAirLRetCountFromType(rawret) : null);
+  const deferEns = (al_truthy(xaCmodContractsP(mod)) ? (al_bool((!(enss === null))) && al_bool((!(al_equal(declRc, 1n))))) : null);
+  const body = ((al_truthy(xaCmodContractsP(mod)) && al_truthy(hascon) && (deferEns === null)) ? xaWrapContracts(fname, reqs, enss, decs, realBody) : realBody);
   const arity = xaListLen(params);
   const v0 = tail(tail(tail(mod)));
   const nlocs = xaScanDefunLocflag(fname, isloc, al_at(v0, 15n));
@@ -13863,7 +13961,8 @@ export function xaScanDefun(f: unknown, isloc: unknown, rem: unknown, mod: unkno
   const mod0g = xaScanRecordFntparams(fname, fntparams, mod0a);
   const mod0b = xaScanRecordRawFntype(fname, rawptypes, rawret, head(sig), mod0g);
   const mod0t = xaScanRecordDeclaredRetcnt(fname, head(sig), rawret, mod0b);
-  const mod0 = xaScanRecordFnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0t);
+  const mod0p = xaScanRecordPendingContract(fname, (al_truthy(deferEns) ? [reqs, enss, decs] : null), mod0t);
+  const mod0 = xaScanRecordFnmeta(fname, cons(tail(pu), head(pu)), runiq, cspec, mod0p);
   const hit = xaSbGet(fname, xaCmodXcmfuns(mod0));
   if ((al_bool((hit === null)) === null)) {
     return xaScanDefunUpdate(fname, tail(hit), arity, params, body, rem, mod0);
@@ -20792,32 +20891,49 @@ export function xaGtypChkLoop(stk: unknown, state: unknown, dyn: unknown): unkno
   }
 }
 
+/** Precomputes per-function mutable-variable (`setq`) sets once for reuse across generic inference and checking. */
+export function xaGtypBuildMsets(names: unknown, funs: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const fn = head(names);
+    const frec = funs.get(fn);
+    const body = nth(3n, frec);
+    if ((body === null)) {
+      return xaGtypBuildMsets(tail(names), funs, acc);
+    } else {
+      const ms = xaTypScanMsetLoop(body, null);
+      return xaGtypBuildMsets(tail(names), funs, ((ms === null) ? acc : mapPut(acc, fn, ms)));
+    }
+  }
+}
+
 /**
  * Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations.
  * With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions; returns `(grtbl . w)`.
  */
-export function xaGtypInferRound(names: unknown, funs: unknown, ft2: unknown, st0: unknown, grtbl: unknown, wlim: unknown, w: unknown): unknown {
+export function xaGtypInferRound(names: unknown, funs: unknown, ft2: unknown, st0: unknown, hasGen: unknown, msets: unknown, grtbl: unknown, wlim: unknown, w: unknown): unknown {
   if ((names === null)) {
     return cons(grtbl, w);
   } else {
     const fn = head(names);
-    const frec = xaSbGetVal(fn, funs);
+    const frec = funs.get(fn);
     const params = nth(2n, frec);
     const body = nth(3n, frec);
     if ((body === null)) {
-      return xaGtypInferRound(tail(names), funs, ft2, st0, grtbl, wlim, w);
+      return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w);
     } else {
-      const ghit = xaSbGetVal((" ?gfn:" + fn), st0);
+      const ghit = (al_truthy(hasGen) ? xaSbGetVal((" ?gfn:" + fn), st0) : null);
       const rawps = ((ghit === null) ? null : head(ghit));
       const rawret = ((ghit === null) ? null : tail(ghit));
       if ((!(rawret === null))) {
-        return xaGtypInferRound(tail(names), funs, ft2, st0, grtbl, wlim, w);
+        return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w);
       } else {
-        const fntps = xaSbGetVal((" ?gfntp:" + fn), st0);
-        const sktmap = xaGtypSkolemTmap(fntps, null);
+        const fntps = (al_truthy(hasGen) ? xaSbGetVal((" ?gfntp:" + fn), st0) : null);
+        const sktmap = ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null));
         const fhit = xaSbGetVal(fn, ft2);
         const ptypes = ((ghit === null) ? ((fhit === null) ? null : xaGtypNormList(head(fhit), null)) : xaGtypRawList(rawps, sktmap, st0, null));
-        const mset = xaTypScanMsetLoop(body, null);
+        const mset = msets.get(fn);
         const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
         const state = [fn, funs, ft2, st0, mset, grtbl, true, sktmap, wlim];
         const er = xaGtypEval(xaTypLastExpr(body), env0, null, state, cons(null, ((wlim === null) ? 1n : w)));
@@ -20825,9 +20941,9 @@ export function xaGtypInferRound(names: unknown, funs: unknown, ft2: unknown, st
         const inf0 = xaGtypResolveEval(head(er), head(tail(er)), null);
         const inf = ((pairp(inf0) && al_equal(head(inf0), "fn") && (xaGtypFnHasConcreteP(inf0, head(tail(er))) === null)) ? "fn" : inf0);
         if (((inf === null) || al_equal(inf, "__err__"))) {
-          return xaGtypInferRound(tail(names), funs, ft2, st0, grtbl, wlim, w1);
+          return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w1);
         } else {
-          return xaGtypInferRound(tail(names), funs, ft2, st0, xaSbPut(fn, inf, grtbl), wlim, w1);
+          return xaGtypInferRound(tail(names), funs, ft2, st0, hasGen, msets, xaSbPut(fn, inf, grtbl), wlim, w1);
         }
       }
     }
@@ -20838,39 +20954,39 @@ export function xaGtypInferRound(names: unknown, funs: unknown, ft2: unknown, st
  * Runs generic bidirectional typechecking across every function in the module using inferred `grtbl` return types,
  * carrying the sandbox work clock `w` across functions when `wlim` is set; returns the final clock.
  */
-export function xaGtypChkDefuns(names: unknown, funs: unknown, ft2: unknown, st0: unknown, grtbl: unknown, wlim: unknown, w: unknown): unknown {
+export function xaGtypChkDefuns(names: unknown, funs: unknown, ft2: unknown, st0: unknown, hasGen: unknown, msets: unknown, grtbl: unknown, wlim: unknown, w: unknown): unknown {
   if ((names === null)) {
     return w;
   } else {
     const fn = head(names);
-    const frec = xaSbGetVal(fn, funs);
+    const frec = funs.get(fn);
     const params = nth(2n, frec);
     const body = nth(3n, frec);
     if ((body === null)) {
-      return xaGtypChkDefuns(tail(names), funs, ft2, st0, grtbl, wlim, w);
+      return xaGtypChkDefuns(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, w);
     } else {
-      const ghit = xaSbGetVal((" ?gfn:" + fn), st0);
+      const ghit = (al_truthy(hasGen) ? xaSbGetVal((" ?gfn:" + fn), st0) : null);
       const rawps = ((ghit === null) ? null : head(ghit));
       const rawret = ((ghit === null) ? null : tail(ghit));
-      const fntps = xaSbGetVal((" ?gfntp:" + fn), st0);
-      const sktmap = xaGtypSkolemTmap(fntps, null);
+      const fntps = (al_truthy(hasGen) ? xaSbGetVal((" ?gfntp:" + fn), st0) : null);
+      const sktmap = ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null));
       const fhit = xaSbGetVal(fn, ft2);
       const ptypes = ((ghit === null) ? ((fhit === null) ? null : xaGtypNormList(head(fhit), null)) : xaGtypRawList(rawps, sktmap, st0, null));
-      const ret0 = xaGtypRawEval(rawret, sktmap, st0, null);
+      const ret0 = ((rawret === null) ? null : xaGtypRawEval(rawret, sktmap, st0, null));
       const rbase = ((fhit === null) ? null : xaGtypNormBase(tail(fhit)));
-      const ret = ((!(rawret === null)) ? ret0 : (al_truthy(xaTypStypesGenericP(rbase, st0)) ? null : rbase));
-      const mset = xaTypScanMsetLoop(body, null);
+      const ret = ((!(rawret === null)) ? ret0 : ((al_truthy(hasGen) && al_truthy(xaTypStypesGenericP(rbase, st0))) ? null : rbase));
+      const mset = msets.get(fn);
       const env0 = xaGtypEnvBindParams(params, ptypes, cons(null, null));
       const state = [fn, funs, ft2, st0, mset, grtbl, null, sktmap, wlim];
       const dyn = xaGtypChkLoop(xaGtypChkPushSeq(body, env0, ret, null), state, cons(null, ((wlim === null) ? 1n : w)));
-      return xaGtypChkDefuns(tail(names), funs, ft2, st0, grtbl, wlim, ((wlim === null) ? w : tail(dyn)));
+      return xaGtypChkDefuns(tail(names), funs, ft2, st0, hasGen, msets, grtbl, wlim, ((wlim === null) ? w : tail(dyn)));
     }
   }
 }
 
 /**
- * Whole-module generic typechecking pass: runs two return-inference rounds then checks all functions and
- * top-level forms.
+ * Whole-module generic typechecking pass: caches mutable sets once, runs two return-inference rounds, then checks
+ * all functions and top-level forms.
  */
 export function xaGtypCheckMod(names: unknown, funs: unknown, tops: unknown, ft2: unknown, st0: unknown): unknown {
   return xaGtypCheckModLim(names, funs, tops, ft2, st0, null);
@@ -20882,11 +20998,13 @@ export function xaGtypCheckMod(names: unknown, funs: unknown, tops: unknown, ft2
  * thousands of times fails fast instead of costing seconds.
  */
 export function xaGtypCheckModLim(names: unknown, funs: unknown, tops: unknown, ft2: unknown, st0: unknown, wlim: unknown): unknown {
-  const r1 = xaGtypInferRound(names, funs, ft2, st0, null, wlim, 1n);
+  const hasGen = xaSbHasP(" ?has_gen", st0);
+  const msets = xaGtypBuildMsets(names, funs, new Map());
+  const r1 = xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, null, wlim, 1n);
   const gr1 = head(r1);
-  const r2 = ((gr1 === null) ? r1 : xaGtypInferRound(names, funs, ft2, st0, gr1, wlim, tail(r1)));
+  const r2 = ((gr1 === null) ? r1 : xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, gr1, wlim, tail(r1)));
   const gr2 = head(r2);
-  const w3 = xaGtypChkDefuns(names, funs, ft2, st0, gr2, wlim, tail(r2));
+  const w3 = xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, gr2, wlim, tail(r2));
   if ((tops === null)) {
     return true;
   } else {

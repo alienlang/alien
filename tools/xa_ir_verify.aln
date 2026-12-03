@@ -1793,6 +1793,25 @@
             (s1 (xav-align-down-8 (fx- ahi 1))))
         (xav-taint-gc-loop s0 s1 rslots)))))
 
+;; Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
+;; while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable.
+(def xav-taint-store-loop ((slot i64) (end-slot i64) (lo i64) (hi i64) (rslots xai-rslots-map)) -> xai-rslots-map
+  (if (fx> slot end-slot)
+    rslots
+    (xav-taint-store-loop (fx+ slot 8) end-slot lo hi
+      (if (and (or (fx< slot lo) (fx> (fx+ slot 8) hi)) (eq (get rslots slot) 'uninit))
+        rslots
+        (put rslots slot t)))))
+
+;; Clamp a legacy stack store span [lo, hi) to [min(gc-lo, -408), -32) and apply coverage-aware raw tainting.
+(def xav-taint-store-range ((lo i64) (hi i64) (gc-lo i64) (rslots xai-rslots-map)) -> xai-rslots-map
+  (let* ((minlo (if (fx< gc-lo -408) gc-lo -408))
+         (alo (if (fx> lo minlo) lo minlo))
+         (ahi (if (fx< hi -32) hi -32)))
+    (if (fx>= alo ahi)
+      rslots
+      (xav-taint-store-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) lo hi rslots))))
+
 ;; Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
 ;; slots already known to hold raw values stay raw.
 (def xav-uninit-range-loop (off end rslots keep-raw)
@@ -2234,10 +2253,9 @@
                      ((xav-nfx-p nfx src)
                       (values vk (put rslots roff 'nfx) nfx))
                      (t (values vk (if (has rslots roff) (del rslots roff) rslots) nfx)))))
-                ;; Unaligned write overlapping GC window taints all overlapped GC slots
-                ((fx> nslots 3)
-                 (values vk (xav-taint-gc-range roff (fx+ roff 8) gc-lo rslots) nfx))
-                (t (values vk rslots nfx))))
+                ;; Unaligned write overlapping tracked stack slots applies coverage-aware raw tainting
+                (t
+                 (values vk (xav-taint-store-range roff (fx+ roff 8) gc-lo rslots) nfx))))
             (values vk rslots nfx))))
       (142
         ;; mov qword [base+disp], imm32 (running-count nil fills): nil -> 'nfx, fixnum -> clean, other -> raw
@@ -2254,39 +2272,33 @@
                      ((fx= (fxand imm 7) 0) (if (has rslots roff) (del rslots roff) rslots))
                      (t (put rslots roff t)))
                    nfx))
-                ((fx> nslots 3) (values vk (xav-taint-gc-range roff (fx+ roff 8) gc-lo rslots) nfx))
-                (t (values vk rslots nfx))))
+                (t (values vk (xav-taint-store-range roff (fx+ roff 8) gc-lo rslots) nfx))))
             (values vk rslots nfx))))
       ((39 136)
-       ;; mov-mr8 / mov-mr32: partial 1- or 4-byte write overlapping any GC slot taints that GC slot!
+       ;; mov-mr8 / mov-mr32: partial 1- or 4-byte write overlapping any tracked stack slot taints clean/'nfx slots raw while preserving 'uninit!
        (let ((base (nth 1 ins)) (off (nth 2 ins)) (width (if (fx= op 136) 4 1)))
-         (if (and framed (fx> nslots 3) (or (fx= base 5) (fx= base 4)))
+         (if (and framed (or (fx= base 5) (fx= base 4)))
            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-             (values vk (xav-taint-gc-range roff (fx+ roff width) gc-lo rslots) nfx))
+             (values vk (xav-taint-store-range roff (fx+ roff width) gc-lo rslots) nfx))
            (values vk rslots nfx))))
       ((72 73 74)
-       ;; lock-xadd/xchg/cmpxchg: taint overlapped GC slots + mark destination reg 'any
+       ;; lock-xadd/xchg/cmpxchg: taint overlapped tracked stack slots + mark destination reg 'any
        (let* ((base (nth 1 ins)) (off (nth 2 ins))
               (d (if (fx= op 74) 0 (nth 3 ins)))
-              (nrslots (if (and framed (fx> nslots 3) (or (fx= base 5) (fx= base 4)))
+              (nrslots (if (and framed (or (fx= base 5) (fx= base 4)))
                          (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-                           (xav-taint-gc-range roff (fx+ roff 8) gc-lo rslots))
+                           (xav-taint-store-range roff (fx+ roff 8) gc-lo rslots))
                          rslots)))
          (values (xav-vk-set vk d 3) nrslots (xav-nfx-clr nfx d))))
       ((96 98 107 115 122 128 151)
-       ;; Float/SIMD stores to [rbp/rsp+disp]: mark overlapped tracked stack slots (<= -40) raw (t),
-       ;; clearing 'uninit after sub rsp while keeping those slots strictly non-GC-scannable.
+       ;; Float/SIMD stores to [rbp/rsp+disp]: mark fully covered tracked stack slots (<= -40) raw (t) while keeping
+       ;; partially covered 'uninit slots unreadable and tainting partially overwritten clean/'nfx slots raw.
        (let* ((base (nth 1 ins))
               (off (nth 2 ins))
               (width (case op (115 4) (96 8) ((98 151) 16) (else 32))))
          (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let* ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off)))
-                  (minlo (if (fx< gc-lo -408) gc-lo -408))
-                  (alo (if (fx> roff minlo) roff minlo))
-                  (ahi (if (fx< (fx+ roff width) -32) (fx+ roff width) -32)))
-             (if (fx>= alo ahi)
-               (values vk rslots nfx)
-               (values vk (xav-taint-gc-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) rslots) nfx)))
+           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+             (values vk (xav-taint-store-range roff (fx+ roff width) gc-lo rslots) nfx))
            (values vk rslots nfx))))
       ((11 12 32 33)
        ;; add-ri/sub-ri/or-ri/xor-ri: raw stays STICKY raw; imm%8 != 0 or non-zero op on nfx is 'raw (2)
@@ -4177,7 +4189,25 @@
       (list 12 4 512) (list 142 5 -8 55))
     ;; 67. ... a below-window float store clears 'uninit (marking raw), so widening the GC window over it is still rejected
     (xav-neg-framed "neg-gcd-count-covers-raw-float" nil "xfn_neggcd10" 3
-      (list 12 4 16) (list 92 0 7) (list 96 4 8 0) (list 142 5 -8 4) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))))
+      (list 12 4 16) (list 92 0 7) (list 96 4 8 0) (list 142 5 -8 4) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 68. F1 (c2): partial 4-byte movss into never-written slot must NOT clear 'uninit for a later 8-byte read
+    (xav-neg-framed "neg-gcd-movss-uninit-read" nil "xfn_neggcd11" 3
+      (list 12 4 16) (list 92 0 7) (list 115 4 8 0) (list 2 0 5 -40))
+    ;; 69. F1 (c6): misaligned 8-byte movsd half-covering slots -48 and -40 must NOT clear 'uninit for an 8-byte read
+    (xav-neg-framed "neg-gcd-unaligned-movsd-uninit-read" nil "xfn_neggcd12" 3
+      (list 12 4 16) (list 92 0 7) (list 96 5 -44 0) (list 2 0 5 -48))
+    ;; 70. F1 (d2): partial 4-byte movss over a stale unscanned pointer slot must NOT launder 'uninit before a full read
+    (xav-neg-framed "neg-gcd-stale-movss-launder" nil "xfn_neggcd13" 3
+      (list 12 4 16) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -48 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 92 0 0) (list 115 5 -48 0) (list 2 1 5 -48))
+    ;; 71. F2 (e1): partial 4-byte GPR store below the active GC window must taint the clean slot before count widening
+    (xav-neg-framed "neg-gcd-partial-gpr-below-window" nil "xfn_neggcd14" 3
+      (list 12 4 16) (list 4 0 8) (list 3 5 -40 0) (list 4 1 12345) (list 136 5 -40 1)
+      (list 142 5 -8 4) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))
+    ;; 72. F2 (e2): unaligned 8-byte GPR store straddling clean slots below the active GC window must taint before widening
+    (xav-neg-framed "neg-gcd-unaligned-gpr-below-window" nil "xfn_neggcd15" 3
+      (list 12 4 16) (list 4 0 8) (list 3 5 -40 0) (list 3 5 -48 0) (list 4 1 12345) (list 3 5 -44 1)
+      (list 142 5 -8 5) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))))
 
 ;; Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 (def xav-run-neg-cases ((tests xai-neg-case-list) (cnt i64) verbose (fail-pfx str) (check-fn xai-neg-checker)) !io
@@ -5555,6 +5585,15 @@
       rslots
       (xav-taint-gc-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) rslots))))
 
+;; Clamp an AIR stack store span [lo, hi) to [min(gc-lo, -408), -8) and apply coverage-aware raw tainting.
+(def xav-amir-taint-store-range ((lo i64) (hi i64) (gc-lo i64) (rslots xai-rslots-map)) -> xai-rslots-map
+  (let* ((minlo (if (fx< gc-lo -408) gc-lo -408))
+         (alo (if (fx> lo minlo) lo minlo))
+         (ahi (if (fx< hi -8) hi -8)))
+    (if (fx>= alo ahi)
+      rslots
+      (xav-taint-store-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) lo hi rslots))))
+
 ;; Check whether any tainted stack offset in `ks` falls inside the active GC root-slot range.
 (def xav-amir-rslots-has-gc-loop ((ks xai-int-list) (rslots xai-rslots-map) (framed bool) (has-pushi bool) (nslots i64)) -> bool
   (cond
@@ -5718,16 +5757,15 @@
                   ((equal (mod imm 8) 0)
                    (values vk (if (has rslots roff) (del rslots roff) rslots) nfx))
                   (t (values vk (put rslots roff t) nfx))))
-               ((and has-pushi (fx> nslots 0))
-                (values vk (xav-amir-taint-gc-range roff (fx+ roff 8) gc-lo rslots) nfx))
-               (t (values vk rslots nfx))))
+               (t
+                (values vk (xav-amir-taint-store-range roff (fx+ roff 8) gc-lo rslots) nfx))))
            (values vk rslots nfx))))
-      ;; R5 mov-mr16 (144 base off src): partial 2-byte store taints overlapping GC slots!
+      ;; R5 mov-mr16 (144 base off src): partial 2-byte store applies coverage-aware raw tainting across tracked AIR slots!
       ((144)
        (let ((base (nth 1 ins)) (off (nth 2 ins)))
-         (if (and framed has-pushi (fx> nslots 0) (or (fx= base 5) (fx= base 4)))
+         (if (and framed (or (fx= base 5) (fx= base 4)))
            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-             (values vk (xav-amir-taint-gc-range roff (fx+ roff 2) gc-lo rslots) nfx))
+             (values vk (xav-amir-taint-store-range roff (fx+ roff 2) gc-lo rslots) nfx))
            (values vk rslots nfx))))
       ;; R5 lea-sib (148 dst base idx scale disp): sticky raw + rejects nfx (nil/ptr) + untagged disp%8 != 0 -> 'raw (2)
       ((148)
@@ -5809,39 +5847,33 @@
                     ((xav-nfx-p nfx src)
                      (values vk (put rslots roff 'nfx) nfx))
                     (t (values vk (if (has rslots roff) (del rslots roff) rslots) nfx)))))
-               ((and has-pushi (fx> nslots 0))
-                (values vk (xav-amir-taint-gc-range roff (fx+ roff 8) gc-lo rslots) nfx))
-               (t (values vk rslots nfx))))
+               (t
+                (values vk (xav-amir-taint-store-range roff (fx+ roff 8) gc-lo rslots) nfx))))
            (values vk rslots nfx))))
-      ;; mov-mr8 / mov-mr32 (39 / 136): taint overlapping AIR GC slots [-8*(nslots+1)..-16]
+      ;; mov-mr8 / mov-mr32 (39 / 136): partial 1-/4-byte store applies coverage-aware tainting across tracked AIR slots
       ((39 136)
        (let ((base (nth 1 ins)) (off (nth 2 ins)) (width (if (fx= op 136) 4 1)))
-         (if (and framed has-pushi (fx> nslots 0) (or (fx= base 5) (fx= base 4)))
+         (if (and framed (or (fx= base 5) (fx= base 4)))
            (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-             (values vk (xav-amir-taint-gc-range roff (fx+ roff width) gc-lo rslots) nfx))
+             (values vk (xav-amir-taint-store-range roff (fx+ roff width) gc-lo rslots) nfx))
            (values vk rslots nfx))))
-      ;; lock-xadd / xchg / cmpxchg (72 / 73 / 74): taint overlapping AIR GC slots [-8*(nslots+1)..-16]
+      ;; lock-xadd / xchg / cmpxchg (72 / 73 / 74): taint overlapping tracked AIR stack slots
       ((72 73 74)
        (let* ((base (nth 1 ins)) (off (nth 2 ins))
               (d (if (fx= op 74) 0 (nth 3 ins)))
-              (nrslots (if (and framed has-pushi (fx> nslots 0) (or (fx= base 5) (fx= base 4)))
+              (nrslots (if (and framed (or (fx= base 5) (fx= base 4)))
                          (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
-                           (xav-amir-taint-gc-range roff (fx+ roff 8) gc-lo rslots))
+                           (xav-amir-taint-store-range roff (fx+ roff 8) gc-lo rslots))
                          rslots)))
          (values (xav-vk-set vk d 3) nrslots (xav-nfx-clr nfx d))))
-      ;; Float/SIMD stores (96/98/107/115/122/128/151): mark overlapped tracked AIR stack slots (<= -16) raw (t)
+      ;; Float/SIMD stores (96/98/107/115/122/128/151): mark fully covered tracked AIR stack slots (<= -16) raw (t) while preserving partially covered 'uninit
       ((96 98 107 115 122 128 151)
        (let* ((base (nth 1 ins))
               (off (nth 2 ins))
               (width (case op (115 4) (96 8) ((98 151) 16) (else 32))))
          (if (and framed (or (fx= base 5) (fx= base 4)))
-           (let* ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off)))
-                  (minlo (if (fx< gc-lo -408) gc-lo -408))
-                  (alo (if (fx> roff minlo) roff minlo))
-                  (ahi (if (fx< (fx+ roff width) -8) (fx+ roff width) -8)))
-             (if (fx>= alo ahi)
-               (values vk rslots nfx)
-               (values vk (xav-taint-gc-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) rslots) nfx)))
+           (let ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off))))
+             (values vk (xav-amir-taint-store-range roff (fx+ roff width) gc-lo rslots) nfx))
            (values vk rslots nfx))))
       (else
        (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls)))))
@@ -6921,6 +6953,28 @@
       (list 0 "xfn_aneg50")
       (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 512)
       (list 142 5 -8 55)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 51. F1 (a46b): partial 4-byte movss over a stale unscanned slot must NOT launder 'uninit before an 8-byte read
+    (xav-amir-neg "air-mir-neg-gcd-stale-movss-launder" "xfn_aneg51" 4 t
+      (list 0 "xfn_aneg51")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -40 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 92 0 0) (list 115 5 -40 0) (list 2 0 5 -40)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 52. F1 (a47): misaligned 8-byte movsd over a stale unscanned slot must NOT launder 'uninit before an 8-byte read
+    (xav-amir-neg "air-mir-neg-gcd-unaligned-movsd-stale" "xfn_aneg52" 5 t
+      (list 0 "xfn_aneg52")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 3 5 -48 0)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 92 0 0) (list 96 5 -44 0) (list 2 0 5 -48)
+      (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; 53. F2 (a48): partial 4-byte GPR store below the active GC window must taint the clean slot before count widening
+    (xav-amir-neg "air-mir-neg-gcd-partial-gpr-below-window" "xfn_aneg53" 5 t
+      (list 0 "xfn_aneg53")
+      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 12 4 16)
+      (list 4 0 8) (list 3 5 -40 0) (list 3 5 -48 0) (list 142 5 -8 4)
+      (list 4 1 12345) (list 136 5 -48 1) (list 142 5 -8 5)
+      (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons") (list 4 0 7)
       (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; 43. h.catch.enter target missing (attrs handler) must be rejected
     (cons "air-neg-catch-nonhandler"

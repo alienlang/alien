@@ -93,20 +93,14 @@ export function xaStdJoinPass(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Repeatedly pairs and concatenates string chunks into one string without quadratic copying. */
+/** Joins a list of string chunks in one linear O(N) pass via native string-join. */
 export function xaStdJoinChunks(xs: unknown): unknown {
-  if ((xs === null)) {
-    return "";
-  } else if ((tail(xs) === null)) {
-    return head(xs);
-  } else {
-    return xaStdJoinChunks(xaStdJoinPass(xs, null));
-  }
+  return stringJoin(xs, "");
 }
 
-/** Reverses an accumulated chunk list and joins it via balanced-tree concatenation. */
+/** Reverses an accumulated chunk list and joins it in one linear O(N) pass via native string-join. */
 export function xaStdJoinRev(rxs: unknown): unknown {
-  return xaStdJoinChunks(reverse(rxs));
+  return stringJoin(reverse(rxs), "");
 }
 
 /** Builds an indentation string in 8-space chunks then single spaces to minimize conses. */

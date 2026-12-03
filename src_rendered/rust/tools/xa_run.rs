@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 182 fns, 0 structs | 79 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -912,22 +912,48 @@ pub fn xar_symlink_stat_p(st: Val) -> Val {
     ((!st.is_none()) && ((nth(2, st) & 61440) == 40960))
 }
 
+/// Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics.
+// !caps: (!fs-ro !try)
+pub fn xar_try_stat(path: String) -> Val {
+    let r = xa_try((|| {
+    sys_stat(path)
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        None
+    }
+}
+
+/// Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+// !caps: (!fs-ro !try)
+pub fn xar_try_lstat(path: String) -> Val {
+    let r = xa_try((|| {
+    sys_lstat(path)
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        None
+    }
+}
+
 /// Check via sys-stat that a path exists and is a regular file (S_IFREG).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_regular_file_p(path: String) -> bool {
-    xar_reg_stat_p(sys_stat(path))
+    xar_reg_stat_p(xar_try_stat(path))
 }
 
 /// Check via sys-stat that a path exists and is a directory.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_dir_p(path: String) -> bool {
-    xar_dir_stat_p(sys_stat(path))
+    xar_dir_stat_p(xar_try_stat(path))
 }
 
 /// Check via sys-stat that a non-directory path has at least one execute permission bit.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_executable_p(path: String) -> bool {
-    let st = sys_stat(path);
+    let st = xar_try_stat(path);
     ((!st.is_none()) && ((!(al_truthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0))))
 }
 
@@ -940,7 +966,7 @@ pub fn xar_exec_ok_slow_p(path: String) -> bool {
 /// Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 // !caps: (!fs-ro !exec !try)
 pub fn xar_exec_ok_p(path: String, mnts: Val) -> bool {
-    let st = sys_stat(path);
+    let st = xar_try_stat(path);
     if (!al_truthy(xar_reg_stat_p(st))) {
         None
     } else if ((nth(2, st) & 73) == 0) {
@@ -971,12 +997,12 @@ pub fn xar_try_getcwd() -> Val {
 }
 
 /// Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_realpath_loop(cur: String, segs: XarStrList, hops: i64, want_dir: bool) -> Val {
     if (hops > 40) {
         None
     } else if segs.is_none() {
-        if (al_truthy(want_dir) && (!al_truthy(xar_dir_stat_p(sys_lstat(cur))))) {
+        if (al_truthy(want_dir) && (!al_truthy(xar_dir_stat_p(xar_try_lstat(cur))))) {
             None
         } else {
             cur
@@ -987,14 +1013,14 @@ pub fn xar_realpath_loop(cur: String, segs: XarStrList, hops: i64, want_dir: boo
         if ((seg == "") || (seg == ".")) {
             xar_realpath_loop(cur, rem, hops, want_dir)
         } else if (seg == "..") {
-            if (!al_truthy(xar_dir_stat_p(sys_lstat(cur)))) {
+            if (!al_truthy(xar_dir_stat_p(xar_try_lstat(cur)))) {
                 None
             } else {
                 xar_realpath_loop(xar_dirname(cur), rem, hops, want_dir)
             }
         } else {
             let next = xar_path_join(cur, seg);
-            let st = sys_lstat(next);
+            let st = xar_try_lstat(next);
             if al_truthy(xar_symlink_stat_p(st)) {
                 let tgt = sys_readlink(next);
                 if (tgt.is_none() || (tgt.len() == 0) || al_truthy(xar_has_bad_ctrl_p(tgt))) {
@@ -1066,7 +1092,7 @@ pub fn xar_logical_cwd(proc_env: Val) -> Val {
 }
 
 /// Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Val {
     if segs.is_none() {
         None
@@ -1079,7 +1105,7 @@ pub fn xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Val {
             xar_walk_abs_symlink_stack(rem, (if stk.is_none() { None } else { tail(stk) }))
         } else {
             let next = (if stk.is_none() { concat("/", seg) } else { concat(head(stk), "/", seg) });
-            let st = sys_lstat(next);
+            let st = xar_try_lstat(next);
             if al_truthy(xar_symlink_stat_p(st)) {
                 next
             } else {
@@ -1090,7 +1116,7 @@ pub fn xar_walk_abs_symlink_stack(segs: XarStrList, stk: XarStrList) -> Val {
 }
 
 /// Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_walk_rel_symlink_stack(segs: XarStrList, stk: Val) -> Val {
     if segs.is_none() {
         None
@@ -1108,7 +1134,7 @@ pub fn xar_walk_rel_symlink_stack(segs: XarStrList, stk: Val) -> Val {
             }
         } else {
             let next = (if stk.is_none() { seg } else { concat(tail(head(stk)), "/", seg) });
-            let st = sys_lstat(next);
+            let st = xar_try_lstat(next);
             if al_truthy(xar_symlink_stat_p(st)) {
                 next
             } else {
@@ -1119,19 +1145,19 @@ pub fn xar_walk_rel_symlink_stack(segs: XarStrList, stk: Val) -> Val {
 }
 
 /// Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_check_abs_symlink_hit(abs_path: String) -> Val {
     xar_walk_abs_symlink_stack(xar_split_slashes(abs_path), None)
 }
 
 /// Check every incrementally-pushed prefix of a relative path without prepending $PWD.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_check_rel_symlink_hit(rel_path: String) -> Val {
     xar_walk_rel_symlink_stack(xar_split_slashes(rel_path), None)
 }
 
 /// Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_mod_path_symlink_hit(path: Val) -> Val {
     if (path.is_none() || (path.len() == 0)) {
         None
@@ -1199,7 +1225,7 @@ pub fn xar_real_self_dir(argv0: String) -> String {
 }
 
 /// Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xar_which(name: String) -> Val {
     let ex = sys_exec(vec!["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", name], "");
     let rc = nth(0, ex);
@@ -1242,7 +1268,7 @@ pub fn xar_probe_exec(paths: XarStrList, mnts: Val) -> Val {
 }
 
 /// Search candidate binary names on trusted PATH and return the first hit.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xar_which_first(names: XarStrList) -> Val {
     if names.is_none() {
         None
@@ -1304,7 +1330,7 @@ pub fn xar_detect_repo_root(self_dir: String, cli_path: String) -> Val {
 }
 
 /// Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_resolve_lib_dir(explicit: Val, repo_root: Val) -> XarResult {
     if (!explicit.is_none()) {
         if ((explicit.len() == 0) || al_truthy(xar_has_bad_ctrl_p(explicit))) {
@@ -1635,11 +1661,11 @@ pub fn xar_split_mod_segs(name: String) -> XarStrList {
 }
 
 /// Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_probe_mod_segs_loop(cur: String, segs: XarStrList) -> XarTagResult {
     if tail(segs).is_none() {
         let leaf = xar_path_join(cur, concat(head(segs), ".aln"));
-        let st = sys_lstat(leaf);
+        let st = xar_try_lstat(leaf);
         if st.is_none() {
             cons(sym("missing"), None)
         } else if al_truthy(xar_symlink_stat_p(st)) {
@@ -1651,7 +1677,7 @@ pub fn xar_probe_mod_segs_loop(cur: String, segs: XarStrList) -> XarTagResult {
         }
     } else {
         let next = xar_path_join(cur, head(segs));
-        let st = sys_lstat(next);
+        let st = xar_try_lstat(next);
         if st.is_none() {
             cons(sym("missing"), None)
         } else if al_truthy(xar_symlink_stat_p(st)) {
@@ -1665,7 +1691,7 @@ pub fn xar_probe_mod_segs_loop(cur: String, segs: XarStrList) -> XarTagResult {
 }
 
 /// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
     if (root.is_none() || (root.len() == 0)) {
         cons(sym("missing"), None)
@@ -1675,7 +1701,7 @@ pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
         if (!shit.is_none()) {
             cons(sym("sec"), concat("Security error: refusing symlinked module path: ", shit))
         } else {
-            let st = sys_lstat(clean);
+            let st = xar_try_lstat(clean);
             if (!al_truthy(xar_dir_stat_p(st))) {
                 cons(sym("missing"), None)
             } else {
@@ -1686,7 +1712,7 @@ pub fn xar_probe_one_mod_root(root: Val, segs: XarStrList) -> XarTagResult {
 }
 
 /// Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_probe_mod_roots(entry_dir: String, lib_dir: Val, segs: XarStrList) -> XarTagResult {
     if al_truthy(xar_has_bad_ctrl_p(entry_dir)) {
         cons(sym("sec"), concat("Security error: invalid search root: ", entry_dir))
@@ -1705,7 +1731,7 @@ pub fn xar_probe_mod_roots(entry_dir: String, lib_dir: Val, segs: XarStrList) ->
 }
 
 /// Locate an imported module file by probing the script's directory first and --lib-dir second.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xar_find_mod_file(mod_name: String, entry_dir: String, lib_dir: Val) -> XarTagResult {
     if (!al_truthy(xar_valid_mod_name_p(mod_name))) {
         cons(sym("err"), concat("Security error: invalid module name: ", mod_name))
