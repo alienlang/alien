@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10,6 +10,7 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -8477,11 +8478,69 @@ func xaAirRtW2pLcByte(k any) any {
 	}
 }
 
+// Alien-S let* bindings of the 2..4-byte class word lw: with fold, the bytes of bp folded through rt_d_w2p_lc256
+// (bound as tbl); without, the raw little-endian bytes from i16, i16 + i8 or i32 loads (never past bp + k).
+func xaAirRtW2pClsBinds(fold any, k any) any {
+	if alTruthy(fold) {
+		return []any{
+			[]any{
+				alSym("tbl"),
+				alSym("ptr"),
+				[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2p_lc256"}}},
+			},
+			[]any{
+				alSym("lw"),
+				alSym("i64"),
+				func() any {
+					if (k == 2) {
+						return []any{alSym("or"), xaAirRtW2pLcByte(0), xaAirRtW2pLcByte(1)}
+					} else if (k == 3) {
+						return []any{
+							alSym("or"),
+							[]any{alSym("or"), xaAirRtW2pLcByte(0), xaAirRtW2pLcByte(1)},
+							xaAirRtW2pLcByte(2),
+						}
+					} else {
+						return []any{
+							alSym("or"),
+							[]any{alSym("or"), xaAirRtW2pLcByte(0), xaAirRtW2pLcByte(1)},
+							[]any{alSym("or"), xaAirRtW2pLcByte(2), xaAirRtW2pLcByte(3)},
+						}
+					}
+				}(),
+			},
+		}
+	} else {
+		return []any{
+			[]any{
+				alSym("lw"),
+				alSym("i64"),
+				func() any {
+					if (k == 2) {
+						return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("bp"), 0}}
+					} else if (k == 3) {
+						return []any{
+							alSym("or"),
+							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("bp"), 0}},
+							[]any{
+								alSym("shl"),
+								[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("bp"), 2}},
+								16,
+							},
+						}
+					} else {
+						return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("bp"), 0}}
+					}
+				}(),
+			},
+		}
+	}
+}
+
 // Alien-S statements probing the symbol table with the hash h bound by the enclosing let*: load the bucket head (a
 // plain indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), walk the chain to a
-// node whose hash matches and whose name string nvp satisfies `match` (length at nvp+6, bytes at nvp+14), returning
-// that symbol, else tail into rt_intern_buf_miss with length `nlen`.
-func xaAirRtW2pSymProbe(match any, nlen any) any {
+// node whose hash matches and whose name nvp satisfies `match` (length at nvp+6, bytes at nvp+14), else run `miss`.
+func xaAirRtW2pSymProbe(match any, miss any) any {
 	return []any{
 		[]any{
 			alSym("impl"),
@@ -8569,21 +8628,31 @@ func xaAirRtW2pSymProbe(match any, nlen any) any {
 				[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 24},
 			},
 		},
-		[]any{
+		miss,
+	}
+}
+
+// Miss statement of a class lookup: the case-folding lookups (fold) insert through rt_intern_buf_miss with length nlen;
+// the raw lookups retry the name in their folding twin `twin` (rt_w2p_intern_fold or rt_w2p_intern_long_fold).
+func xaAirRtW2pClsMiss(fold any, nlen any, twin any) any {
+	if alTruthy(fold) {
+		return []any{
 			alSym("tailcall"),
 			"rt_intern_buf_miss",
 			[]any{alSym("ptr->i64"), alSym("bp")},
 			nlen,
 			[]any{alSym("and"), alSym("h"), 16383},
 			alSym("h"),
-		},
+		}
+	} else {
+		return []any{alSym("tailcall"), twin, []any{alSym("ptr->i64"), alSym("bp")}, alSym("n")}
 	}
 }
 
-// One lookup of the lowercased word lw (bound last in `binds`, or outside when binds is nil): hash it with the keyed
-// 128-bit wymix m = wymix(lw ^ seed, y), fold h = m ^ (m >> 32) so the bucket and HAMT low bits see every product
-// bit, and probe for a name satisfying `match`, missing with length `nlen`.
-func xaAirRtW2pSymLookup(binds any, y any, match any, nlen any) any {
+// One lookup of the word lw (bound last in `binds`, or outside when binds is nil): hash it with the keyed 128-bit
+// wymix m = wymix(lw ^ seed, y), fold h = m ^ (m >> 32) so the bucket and HAMT low bits see every product bit, and
+// probe for a name satisfying `match`, else run `miss`.
+func xaAirRtW2pSymLookup(binds any, y any, match any, miss any) any {
 	return alCons(alSym("let*"), alCons(xaAirRtW2pAppend(binds, []any{
 		[]any{
 			alSym("seed"),
@@ -8612,7 +8681,7 @@ func xaAirRtW2pSymLookup(binds any, y any, match any, nlen any) any {
 			[]any{alSym("xor"), alSym("hm"), []any{alSym("shr"), alSym("hm"), 32}},
 		},
 		[]any{alSym("cur"), alSym("i64"), 0},
-	}), xaAirRtW2pSymProbe(match, nlen)))
+	}), xaAirRtW2pSymProbe(match, miss)))
 }
 
 // Match test of the 1..7-byte classes: the stored name has length nlen and its word `sword` equals lw.
@@ -8624,130 +8693,85 @@ func xaAirRtW2pSymMatch(nlen any, sword any) any {
 	}
 }
 
-// rt_intern_buf_ptr, the zero-alloc lock-free lookup behind every interning entry (0 goes to rt_w2p_intern_empty,
-// n >= 8 to rt_intern_buf_long). n in 1..7 folds the input into one lowercased word lw (1..4: exact little-endian
-// bytes through rt_d_w2p_lc256; 5..7: SWAR-lowercased u32 pair at 0 and n-4), hashes it with the keyed 128-bit wymix
-// m = wymix(lw ^ seed, seed + K + n) (K = 0x7f4a7c15), h = m ^ (m >> 32), and compares the same word of the stored
-// lowercase name (the 3-byte class reads its NUL terminator as the fourth byte); each class probes frameless.
-func xaAirRtW2pInternPtrRoutine() any {
+// Alien-S dispatch over the length classes of the n-byte name at bp (0: rt_w2p_intern_empty; n >= 8: `long`). n in
+// 1..7 hashes one word lw (1..4: little-endian bytes; 5..7: u32 pair at 0 and n-4) as m = wymix(lw ^ seed, seed + K +
+// n), h = m ^ (m >> 32), and compares that word of the stored lowercase name (3 bytes: plus its NUL). With fold lw is
+// lowercased first and a miss inserts; raw, a lowercase name (same hash) hits directly and a miss retries folded.
+func xaAirRtW2pInternClasses(fold any, long any) any {
 	return []any{
-		alSym("routine"),
-		"rt_intern_buf_ptr",
-		[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
-		alSym("->"),
-		[]any{alSym("val")},
-		[]any{alSym("attrs"), alSym("noguard")},
+		alSym("if"),
+		[]any{alSym("u<"), alSym("n"), 4},
 		[]any{
-			alSym("let"),
-			[]any{[]any{alSym("bp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("buf")}}},
+			alSym("if"),
+			[]any{alSym("=="), alSym("n"), 3},
+			xaAirRtW2pSymLookup(xaAirRtW2pClsBinds(fold, 3), []any{alSym("+"), alSym("seed"), 2135587864}, xaAirRtW2pSymMatch(3, []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}}), xaAirRtW2pClsMiss(fold, 3, "rt_w2p_intern_fold")),
 			[]any{
 				alSym("if"),
-				[]any{alSym("u<"), alSym("n"), 4},
+				[]any{alSym("=="), alSym("n"), 2},
+				xaAirRtW2pSymLookup(xaAirRtW2pClsBinds(fold, 2), []any{alSym("+"), alSym("seed"), 2135587863}, xaAirRtW2pSymMatch(2, []any{
+					alSym("and"),
+					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}},
+					65535,
+				}), xaAirRtW2pClsMiss(fold, 2, "rt_w2p_intern_fold")),
 				[]any{
 					alSym("if"),
-					[]any{alSym("u<"), alSym("n"), 2},
+					[]any{alSym("=="), alSym("n"), 0},
+					[]any{alSym("tailcall"), "rt_w2p_intern_empty", []any{alSym("ptr->i64"), alSym("bp")}},
 					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("n"), 0},
-						[]any{alSym("tailcall"), "rt_w2p_intern_empty", []any{alSym("ptr->i64"), alSym("bp")}},
+						alSym("let"),
 						[]any{
-							alSym("let"),
-							[]any{
-								[]any{
-									alSym("lw"),
-									alSym("i64"),
-									[]any{
-										alSym("zext"),
-										alSym("i64"),
-										[]any{
-											alSym("loadx"),
-											alSym("i8"),
-											[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2p_lc256"}}},
-											[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("bp"), 0}},
-											1,
-											0,
-										},
-									},
-								},
-							},
-							[]any{
-								alSym("if"),
-								[]any{alSym("=="), alSym("lw"), 116},
-								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("tv"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("true")}}}},
-									[]any{
-										alSym("if"),
-										[]any{alSym("and"), []any{alSym("!="), alSym("tv"), 0}, []any{alSym("!="), alSym("tv"), 7}},
-										[]any{alSym("ret"), []any{alSym("i64->val"), alSym("tv")}},
-									},
-								},
-							},
-							xaAirRtW2pSymLookup(nil, []any{alSym("+"), alSym("seed"), 2135587862}, xaAirRtW2pSymMatch(1, []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("nvp"), 14}}), 1),
-						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("n"), 2},
-						xaAirRtW2pSymLookup([]any{
-							[]any{
-								alSym("tbl"),
-								alSym("ptr"),
-								[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2p_lc256"}}},
-							},
-							[]any{alSym("lw"), alSym("i64"), []any{alSym("or"), xaAirRtW2pLcByte(0), xaAirRtW2pLcByte(1)}},
-						}, []any{alSym("+"), alSym("seed"), 2135587863}, xaAirRtW2pSymMatch(2, []any{
-							alSym("and"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}},
-							65535,
-						}), 2),
-						xaAirRtW2pSymLookup([]any{
-							[]any{
-								alSym("tbl"),
-								alSym("ptr"),
-								[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2p_lc256"}}},
-							},
 							[]any{
 								alSym("lw"),
 								alSym("i64"),
+								func() any {
+									if alTruthy(fold) {
+										return []any{
+											alSym("zext"),
+											alSym("i64"),
+											[]any{
+												alSym("loadx"),
+												alSym("i8"),
+												[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2p_lc256"}}},
+												[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("bp"), 0}},
+												1,
+												0,
+											},
+										}
+									} else {
+										return []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("bp"), 0}}
+									}
+								}(),
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("lw"), 116},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("tv"), alSym("i64"), []any{alSym("val->i64"), []any{alSym("true")}}}},
 								[]any{
-									alSym("or"),
-									[]any{alSym("or"), xaAirRtW2pLcByte(0), xaAirRtW2pLcByte(1)},
-									xaAirRtW2pLcByte(2),
+									alSym("if"),
+									[]any{alSym("and"), []any{alSym("!="), alSym("tv"), 0}, []any{alSym("!="), alSym("tv"), 7}},
+									[]any{alSym("ret"), []any{alSym("i64->val"), alSym("tv")}},
 								},
 							},
-						}, []any{alSym("+"), alSym("seed"), 2135587864}, xaAirRtW2pSymMatch(3, []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}}), 3),
+						},
+						xaAirRtW2pSymLookup(nil, []any{alSym("+"), alSym("seed"), 2135587862}, xaAirRtW2pSymMatch(1, []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("nvp"), 14}}), xaAirRtW2pClsMiss(fold, 1, "rt_w2p_intern_fold")),
 					},
 				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("u>="), alSym("n"), 8},
-					[]any{
-						alSym("tailcall"),
-						"rt_intern_buf_long",
-						[]any{alSym("ptr->i64"), alSym("bp")},
-						alSym("n"),
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("n"), 4},
-						xaAirRtW2pSymLookup([]any{
-							[]any{
-								alSym("tbl"),
-								alSym("ptr"),
-								[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_w2p_lc256"}}},
-							},
-							[]any{
-								alSym("lw"),
-								alSym("i64"),
-								[]any{
-									alSym("or"),
-									[]any{alSym("or"), xaAirRtW2pLcByte(0), xaAirRtW2pLcByte(1)},
-									[]any{alSym("or"), xaAirRtW2pLcByte(2), xaAirRtW2pLcByte(3)},
-								},
-							},
-						}, []any{alSym("+"), alSym("seed"), 2135587865}, xaAirRtW2pSymMatch(4, []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}}), 4),
-						xaAirRtW2pSymLookup(alCons([]any{
+			},
+		},
+		[]any{
+			alSym("if"),
+			[]any{alSym("u>="), alSym("n"), 8},
+			long,
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("n"), 4},
+				xaAirRtW2pSymLookup(xaAirRtW2pClsBinds(fold, 4), []any{alSym("+"), alSym("seed"), 2135587865}, xaAirRtW2pSymMatch(4, []any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}}), xaAirRtW2pClsMiss(fold, 4, "rt_w2p_intern_fold")),
+				xaAirRtW2pSymLookup(func() any {
+					if alTruthy(fold) {
+						return alCons([]any{
 							alSym("w"),
 							alSym("i64"),
 							[]any{
@@ -8763,33 +8787,156 @@ func xaAirRtW2pInternPtrRoutine() any {
 									32,
 								},
 							},
-						}, xaAirRtW2pLcBinds(alSym("w"), alSym("t1"), alSym("lw"))), []any{alSym("+"), []any{alSym("+"), alSym("seed"), alSym("n")}, 2135587861}, xaAirRtW2pSymMatch(alSym("n"), []any{
-							alSym("or"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}},
+						}, xaAirRtW2pLcBinds(alSym("w"), alSym("t1"), alSym("lw")))
+					} else {
+						return []any{
 							[]any{
-								alSym("shl"),
+								alSym("lw"),
+								alSym("i64"),
 								[]any{
-									alSym("zext"),
-									alSym("i64"),
-									[]any{alSym("load"), alSym("i32"), []any{alSym("ptr+"), alSym("nvp"), alSym("n")}, 10},
+									alSym("or"),
+									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("bp"), 0}},
+									[]any{
+										alSym("shl"),
+										[]any{
+											alSym("zext"),
+											alSym("i64"),
+											[]any{alSym("load"), alSym("i32"), []any{alSym("ptr+"), alSym("bp"), alSym("n")}, -4},
+										},
+										32,
+									},
 								},
-								32,
 							},
-						}), alSym("n")),
+						}
+					}
+				}(), []any{alSym("+"), []any{alSym("+"), alSym("seed"), alSym("n")}, 2135587861}, xaAirRtW2pSymMatch(alSym("n"), []any{
+					alSym("or"),
+					[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("nvp"), 14}},
+					[]any{
+						alSym("shl"),
+						[]any{
+							alSym("zext"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i32"), []any{alSym("ptr+"), alSym("nvp"), alSym("n")}, 10},
+						},
+						32,
 					},
+				}), xaAirRtW2pClsMiss(fold, alSym("n"), "rt_w2p_intern_fold")),
+			},
+		},
+	}
+}
+
+// rt_intern_buf_ptr (fold nil), the zero-alloc lock-free lookup behind every interning entry, and its case-folding
+// twin rt_w2p_intern_fold (fold t): the length classes, with n >= 8 going to rt_intern_buf_long (resp. its twin
+// rt_w2p_intern_long_fold).
+func xaAirRtW2pInternPtrRoutine(fold any) any {
+	return []any{
+		alSym("routine"),
+		func() any { if alTruthy(fold) { return "rt_w2p_intern_fold" }; return "rt_intern_buf_ptr" }(),
+		[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{alSym("attrs"), alSym("noguard")},
+		[]any{
+			alSym("let"),
+			[]any{[]any{alSym("bp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("buf")}}},
+			xaAirRtW2pInternClasses(fold, []any{
+				alSym("tailcall"),
+				func() any { if alTruthy(fold) { return "rt_w2p_intern_long_fold" }; return "rt_intern_buf_long" }(),
+				[]any{alSym("ptr->i64"), alSym("bp")},
+				alSym("n"),
+			}),
+		},
+	}
+}
+
+// rt_str_range_to_sym, the fused (sym (slice s i j)) entry (overrides W1): frameless checks for a string s and fixnums
+// 0 <= i <= j <= len, j - i <= 512 (s + 14 is 8-aligned iff s is a string; j - i u> j iff i < 0 or i > j), then
+// rt_intern_buf_ptr; slices, errors and longer ranges take rt_w2p_srsym_slow with the same three values.
+func xaAirRtW2pSrsymRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_str_range_to_sym",
+		[]any{
+			[]any{alSym("s"), alSym("val")},
+			[]any{alSym("i"), alSym("val")},
+			[]any{alSym("j"), alSym("val")},
+		},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{alSym("attrs"), alSym("noguard")},
+		[]any{
+			alSym("let*"),
+			[]any{
+				[]any{alSym("p"), alSym("i64"), []any{alSym("+"), []any{alSym("val->i64"), alSym("s")}, 14}},
+				[]any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("i")}},
+				[]any{alSym("wj"), alSym("i64"), []any{alSym("val->i64"), alSym("j")}},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("and"),
+						[]any{alSym("or"), alSym("p"), []any{alSym("or"), alSym("wi"), alSym("wj")}},
+						7,
+					},
+					0,
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_w2p_srsym_slow",
+					[]any{alSym("i64->val"), []any{alSym("-"), alSym("p"), 14}},
+					[]any{alSym("i64->val"), alSym("wi")},
+					[]any{alSym("i64->val"), alSym("wj")},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("si"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}},
+					[]any{alSym("sj"), alSym("i64"), []any{alSym("sar"), alSym("wj"), 3}},
+					[]any{alSym("n"), alSym("i64"), []any{alSym("-"), alSym("sj"), alSym("si")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("u>"),
+							alSym("sj"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, -8},
+						},
+						[]any{alSym("u>"), alSym("n"), alSym("sj")},
+						[]any{alSym("u>"), alSym("n"), 512},
+					},
+					[]any{
+						alSym("tailcall"),
+						"rt_w2p_srsym_slow",
+						[]any{alSym("i64->val"), []any{alSym("-"), alSym("p"), 14}},
+						[]any{alSym("i64->val"), []any{alSym("shl"), alSym("si"), 3}},
+						[]any{alSym("i64->val"), []any{alSym("shl"), alSym("sj"), 3}},
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_intern_buf_ptr",
+					[]any{alSym("+"), alSym("p"), alSym("si")},
+					alSym("n"),
 				},
 			},
 		},
 	}
 }
 
-// rt_intern_buf_long, the 8..16-byte lookup (only rt_intern_buf_ptr calls it, with n >= 8; n >= 17 goes to
-// rt_w2p_intern_xlong): the overlapping qwords lw = L(q[0]) and b = L(q[n-8]) hash as m = wymix(lw ^ seed, b ^ (seed
-// + K + n)), h = m ^ (m >> 32), and match the stored lowercase name's same two qwords, so the compare folds case.
-func xaAirRtW2pInternLongRoutine() any {
+// rt_intern_buf_long (fold nil) and its case-folding twin rt_w2p_intern_long_fold (fold t), the 8..16-byte lookups
+// (n >= 17: rt_w2p_intern_xlong, resp. its twin): qwords lw = q[0], b = q[n-8] (folded by the twin) hash as m =
+// wymix(lw ^ seed, b ^ (seed + K + n)), h = m ^ (m >> 32); the twin inserts on a miss, the raw lookup retries folded.
+func xaAirRtW2pInternLongRoutine(fold any) any {
 	return []any{
 		alSym("routine"),
-		"rt_intern_buf_long",
+		func() any { if alTruthy(fold) { return "rt_w2p_intern_long_fold" }; return "rt_intern_buf_long" }(),
 		[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
 		alSym("->"),
 		[]any{alSym("val")},
@@ -8802,16 +8949,29 @@ func xaAirRtW2pInternLongRoutine() any {
 				[]any{alSym("u>"), alSym("n"), 16},
 				[]any{
 					alSym("tailcall"),
-					"rt_w2p_intern_xlong",
+					func() any { if alTruthy(fold) { return "rt_w2p_intern_xlong_fold" }; return "rt_w2p_intern_xlong" }(),
 					[]any{alSym("ptr->i64"), alSym("bp")},
 					alSym("n"),
 				},
 			},
-			xaAirRtW2pSymLookup(alCons([]any{alSym("wa"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("bp"), 0}}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("wa"), alSym("ta"), alSym("lw")), alCons([]any{
-				alSym("wb"),
-				alSym("i64"),
-				[]any{alSym("load"), alSym("i64"), []any{alSym("ptr+"), alSym("bp"), alSym("n")}, -8},
-			}, xaAirRtW2pLcBinds(alSym("wb"), alSym("tb"), alSym("b"))))), []any{
+			xaAirRtW2pSymLookup(func() any {
+				if alTruthy(fold) {
+					return alCons([]any{alSym("wa"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("bp"), 0}}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("wa"), alSym("ta"), alSym("lw")), alCons([]any{
+						alSym("wb"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("ptr+"), alSym("bp"), alSym("n")}, -8},
+					}, xaAirRtW2pLcBinds(alSym("wb"), alSym("tb"), alSym("b")))))
+				} else {
+					return []any{
+						[]any{alSym("lw"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("bp"), 0}},
+						[]any{
+							alSym("b"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("ptr+"), alSym("bp"), alSym("n")}, -8},
+						},
+					}
+				}
+			}(), []any{
 				alSym("xor"),
 				alSym("b"),
 				[]any{alSym("+"), []any{alSym("+"), alSym("seed"), alSym("n")}, 2135587861},
@@ -8824,14 +8984,127 @@ func xaAirRtW2pInternLongRoutine() any {
 					[]any{alSym("load"), alSym("i64"), []any{alSym("ptr+"), alSym("nvp"), alSym("n")}, 6},
 					alSym("b"),
 				},
-			}, alSym("n")),
+			}, xaAirRtW2pClsMiss(fold, alSym("n"), "rt_w2p_intern_long_fold")),
 		},
 	}
 }
 
-// rt_w2p_sym_hash, the keyed 128-bit wymix hash of names of n >= 17 bytes (rt_w2p_intern_xlong and the cold
-// string->symbol path; shorter names would read before buf): acc = seed + K + n absorbs each qword before the final
-// 16 bytes as acc = wymix(acc, L(q) ^ seed), then m = wymix(L(q[n-16]) ^ seed, L(q[n-8]) ^ acc), h = m ^ (m >> 32).
+// Final let* bindings of the n >= 17-byte hash, from the last two qwords la and lb and the absorbed acc.
+func xaAirRtW2pSymHashTail() any {
+	return []any{
+		[]any{alSym("xa"), alSym("i64"), []any{alSym("xor"), alSym("la"), alSym("seed")}},
+		[]any{alSym("yb"), alSym("i64"), []any{alSym("xor"), alSym("lb"), alSym("acc")}},
+		[]any{
+			alSym("hm"),
+			alSym("i64"),
+			[]any{
+				alSym("xor"),
+				[]any{alSym("*"), alSym("xa"), alSym("yb")},
+				[]any{alSym("umulh"), alSym("xa"), alSym("yb")},
+			},
+		},
+		[]any{
+			alSym("h"),
+			alSym("i64"),
+			[]any{alSym("xor"), alSym("hm"), []any{alSym("shr"), alSym("hm"), 32}},
+		},
+	}
+}
+
+// Alien-S let* binding h, the keyed wymix hash of the n >= 17-byte name at buf, around `body`: acc = seed + K + n
+// absorbs each qword before the last 16 bytes as acc = wymix(acc, q ^ seed), then m = wymix(q[n-16] ^ seed, q[n-8] ^
+// acc), h = m ^ (m >> 32). With fold each q is lowercased first (the stored hash a lowercase name also gets raw).
+func xaAirRtW2pSymHashLet(fold any, body any) any {
+	return []any{
+		alSym("let*"),
+		[]any{
+			[]any{
+				alSym("seed"),
+				alSym("i64"),
+				[]any{
+					alSym("load"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_hash_seed"}},
+					0,
+				},
+			},
+			[]any{
+				alSym("acc"),
+				alSym("i64"),
+				[]any{alSym("+"), []any{alSym("+"), alSym("seed"), alSym("n")}, 2135587861},
+			},
+			[]any{alSym("p"), alSym("i64"), alSym("buf")},
+			[]any{
+				alSym("e"),
+				alSym("i64"),
+				[]any{alSym("+"), alSym("buf"), []any{alSym("-"), alSym("n"), 16}},
+			},
+		},
+		[]any{
+			alSym("while"),
+			[]any{alSym("u<"), alSym("p"), alSym("e")},
+			[]any{
+				alSym("let*"),
+				func() any {
+					if alTruthy(fold) {
+						return alCons([]any{
+							alSym("w"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
+						}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("w"), alSym("t1"), alSym("lw")), []any{[]any{alSym("x"), alSym("i64"), []any{alSym("xor"), alSym("lw"), alSym("seed")}}}))
+					} else {
+						return []any{
+							[]any{
+								alSym("x"),
+								alSym("i64"),
+								[]any{
+									alSym("xor"),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
+									alSym("seed"),
+								},
+							},
+						}
+					}
+				}(),
+				[]any{
+					alSym("set!"),
+					alSym("acc"),
+					[]any{
+						alSym("xor"),
+						[]any{alSym("*"), alSym("acc"), alSym("x")},
+						[]any{alSym("umulh"), alSym("acc"), alSym("x")},
+					},
+				},
+				[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 8}},
+			},
+		},
+		alCons(alSym("let*"), alCons(func() any {
+			if alTruthy(fold) {
+				return alCons([]any{
+					alSym("wa"),
+					alSym("i64"),
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("e")}, 0},
+				}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("wa"), alSym("ta"), alSym("la")), alCons([]any{
+					alSym("wb"),
+					alSym("i64"),
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("e")}, 8},
+				}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("wb"), alSym("tb"), alSym("lb")), xaAirRtW2pSymHashTail()))))
+			} else {
+				return alCons([]any{
+					alSym("la"),
+					alSym("i64"),
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("e")}, 0},
+				}, alCons([]any{
+					alSym("lb"),
+					alSym("i64"),
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("e")}, 8},
+				}, xaAirRtW2pSymHashTail()))
+			}
+		}(), body)),
+	}
+}
+
+// rt_w2p_sym_hash, the case-folding n >= 17-byte name hash (rt_w2p_intern_xlong_fold and the cold string->symbol path).
 func xaAirRtW2pSymHashRoutine() any {
 	return []any{
 		alSym("routine"),
@@ -8840,85 +9113,168 @@ func xaAirRtW2pSymHashRoutine() any {
 		alSym("->"),
 		[]any{alSym("i64")},
 		[]any{alSym("attrs"), alSym("noguard")},
-		[]any{
-			alSym("let*"),
-			[]any{
-				[]any{
-					alSym("seed"),
-					alSym("i64"),
-					[]any{
-						alSym("load"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_hash_seed"}},
-						0,
-					},
-				},
-				[]any{
-					alSym("acc"),
-					alSym("i64"),
-					[]any{alSym("+"), []any{alSym("+"), alSym("seed"), alSym("n")}, 2135587861},
-				},
-				[]any{alSym("p"), alSym("i64"), alSym("buf")},
-				[]any{
-					alSym("e"),
-					alSym("i64"),
-					[]any{alSym("+"), alSym("buf"), []any{alSym("-"), alSym("n"), 16}},
-				},
-			},
-			[]any{
-				alSym("while"),
-				[]any{alSym("u<"), alSym("p"), alSym("e")},
-				[]any{
-					alSym("let*"),
-					alCons([]any{
-						alSym("w"),
-						alSym("i64"),
-						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
-					}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("w"), alSym("t1"), alSym("lw")), []any{[]any{alSym("x"), alSym("i64"), []any{alSym("xor"), alSym("lw"), alSym("seed")}}})),
-					[]any{
-						alSym("set!"),
-						alSym("acc"),
-						[]any{
-							alSym("xor"),
-							[]any{alSym("*"), alSym("acc"), alSym("x")},
-							[]any{alSym("umulh"), alSym("acc"), alSym("x")},
-						},
-					},
-					[]any{alSym("set!"), alSym("p"), []any{alSym("+"), alSym("p"), 8}},
-				},
-			},
-			[]any{
-				alSym("let*"),
-				alCons([]any{
-					alSym("wa"),
-					alSym("i64"),
-					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("e")}, 0},
-				}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("wa"), alSym("ta"), alSym("la")), alCons([]any{
-					alSym("wb"),
-					alSym("i64"),
-					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("e")}, 8},
-				}, xaAirRtW2pAppend(xaAirRtW2pLcBinds(alSym("wb"), alSym("tb"), alSym("lb")), []any{
-					[]any{alSym("xa"), alSym("i64"), []any{alSym("xor"), alSym("la"), alSym("seed")}},
-					[]any{alSym("yb"), alSym("i64"), []any{alSym("xor"), alSym("lb"), alSym("acc")}},
-					[]any{
-						alSym("hm"),
-						alSym("i64"),
-						[]any{
-							alSym("xor"),
-							[]any{alSym("*"), alSym("xa"), alSym("yb")},
-							[]any{alSym("umulh"), alSym("xa"), alSym("yb")},
-						},
-					},
-				})))),
-				[]any{alSym("ret"), []any{alSym("xor"), alSym("hm"), []any{alSym("shr"), alSym("hm"), 32}}},
-			},
-		},
+		xaAirRtW2pSymHashLet(true, []any{[]any{alSym("ret"), alSym("h")}}),
 	}
 }
 
-// Returns the symbol interning fast paths: rt_intern_buf_ptr and its length classes (rt_w2p_intern_empty,
-// rt_intern_buf_long, rt_w2p_intern_xlong with rt_w2p_sym_hash and the case-folding rt_w2p_intern_ci), rt_intern_buf,
-// and string->symbol (rt_b_string_to_symbol with its cold and error paths).
+// rt_w2p_intern_xlong, the frameless n >= 17 lookup: the raw (unfolded) hash inline, then an exact qword compare
+// against the first node whose hash and length match; a failed compare or no such node retries the name in the
+// case-folding rt_w2p_intern_xlong_fold.
+func xaAirRtW2pInternXlongRoutine() any {
+	return []any{
+		alSym("routine"),
+		"rt_w2p_intern_xlong",
+		[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
+		alSym("->"),
+		[]any{alSym("val")},
+		[]any{alSym("attrs"), alSym("noguard")},
+		xaAirRtW2pSymHashLet(nil, []any{
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("bp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("buf")}},
+					[]any{alSym("cur"), alSym("i64"), 0},
+				},
+				[]any{
+					alSym("impl"),
+					[]any{
+						alSym("x86-64"),
+						[]any{
+							alSym("set!"),
+							alSym("cur"),
+							[]any{
+								alSym("loadx"),
+								alSym("i64"),
+								[]any{
+									alSym("i64->ptr"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
+										0,
+									},
+								},
+								[]any{alSym("and"), alSym("h"), 16383},
+								8,
+								0,
+							},
+						},
+					},
+					[]any{
+						alSym("portable"),
+						[]any{
+							alSym("set!"),
+							alSym("cur"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{
+									alSym("i64->ptr"),
+									[]any{
+										alSym("+"),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
+											0,
+										},
+										[]any{alSym("shl"), []any{alSym("and"), alSym("h"), 16383}, 3},
+									},
+								},
+								0,
+							},
+						},
+					},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("!="), alSym("cur"), 0},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 16},
+							alSym("h"),
+						},
+						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("nvp"),
+									alSym("ptr"),
+									[]any{
+										alSym("i64->ptr"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8},
+									},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("nvp"), 6}, alSym("n")},
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{alSym("j"), alSym("i64"), 0},
+										[]any{alSym("jn"), alSym("i64"), []any{alSym("shr"), []any{alSym("-"), alSym("n"), 1}, 3}},
+									},
+									[]any{
+										alSym("while"),
+										[]any{alSym("<"), alSym("j"), alSym("jn")},
+										[]any{
+											alSym("if"),
+											[]any{
+												alSym("!="),
+												[]any{alSym("loadx"), alSym("i64"), alSym("bp"), alSym("j"), 8, 0},
+												[]any{alSym("loadx"), alSym("i64"), alSym("nvp"), alSym("j"), 8, 14},
+											},
+											[]any{
+												alSym("tailcall"),
+												"rt_w2p_intern_xlong_fold",
+												[]any{alSym("ptr->i64"), alSym("bp")},
+												alSym("n"),
+											},
+										},
+										[]any{alSym("set!"), alSym("j"), []any{alSym("+"), alSym("j"), 1}},
+									},
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("=="),
+											[]any{alSym("load"), alSym("i64"), []any{alSym("ptr+"), alSym("bp"), alSym("n")}, -8},
+											[]any{alSym("load"), alSym("i64"), []any{alSym("ptr+"), alSym("nvp"), alSym("n")}, 6},
+										},
+										[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("+"), alSym("cur"), 3}}},
+									},
+									[]any{
+										alSym("tailcall"),
+										"rt_w2p_intern_xlong_fold",
+										[]any{alSym("ptr->i64"), alSym("bp")},
+										alSym("n"),
+									},
+								},
+							},
+						},
+					},
+					[]any{
+						alSym("set!"),
+						alSym("cur"),
+						[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 24},
+					},
+				},
+				[]any{
+					alSym("tailcall"),
+					"rt_w2p_intern_xlong_fold",
+					[]any{alSym("ptr->i64"), alSym("bp")},
+					alSym("n"),
+				},
+			},
+		}),
+	}
+}
+
+// Returns the symbol interning fast paths: rt_intern_buf_ptr, rt_intern_buf_long and rt_w2p_intern_xlong with their
+// case-folding twins (rt_w2p_sym_hash, rt_w2p_intern_ci), rt_w2p_intern_empty, rt_intern_buf, string->symbol (with
+// its cold and error paths) and the fused (sym (slice ...)) entry rt_str_range_to_sym with its slow path.
 func xaAirRtW2pSymRoutines() any {
 	return alCons(xaAirRtW2pSymHashRoutine(), xaAirRtW2pAppend([]any{
 		[]any{
@@ -8965,7 +9321,7 @@ func xaAirRtW2pSymRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
-			"rt_w2p_intern_xlong",
+			"rt_w2p_intern_xlong_fold",
 			[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("n"), alSym("i64")}},
 			alSym("->"),
 			[]any{alSym("val")},
@@ -9132,9 +9488,9 @@ func xaAirRtW2pSymRoutines() any {
 				[]any{alSym("bp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("buf")}},
 				[]any{alSym("lw"), alSym("i64"), 0},
 			},
-			xaAirRtW2pSymLookup(nil, []any{alSym("+"), alSym("seed"), 2135587861}, []any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("nvp"), 6}, 0}, 0),
+			xaAirRtW2pSymLookup(nil, []any{alSym("+"), alSym("seed"), 2135587861}, []any{alSym("=="), []any{alSym("load"), alSym("i64"), alSym("nvp"), 6}, 0}, xaAirRtW2pClsMiss(true, 0, nil)),
 		},
-	}, alCons(xaAirRtW2pInternLongRoutine(), alCons(xaAirRtW2pInternPtrRoutine(), []any{
+	}, alCons(xaAirRtW2pInternXlongRoutine(), alCons(xaAirRtW2pInternLongRoutine(true), alCons(xaAirRtW2pInternLongRoutine(nil), alCons(xaAirRtW2pInternPtrRoutine(true), alCons(xaAirRtW2pInternPtrRoutine(nil), alCons(xaAirRtW2pSrsymRoutine(), []any{
 		[]any{
 			alSym("routine"),
 			"rt_intern_buf",
@@ -9290,7 +9646,171 @@ func xaAirRtW2pSymRoutines() any {
 				},
 			},
 		},
-	})))))
+		[]any{
+			alSym("routine"),
+			"rt_w2p_srsym_slow",
+			[]any{
+				[]any{alSym("s"), alSym("val")},
+				[]any{alSym("i"), alSym("val")},
+				[]any{alSym("j"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wi"), alSym("i64"), []any{alSym("val->i64"), alSym("i")}},
+					[]any{alSym("wj"), alSym("i64"), []any{alSym("val->i64"), alSym("j")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("!="), []any{alSym("and"), alSym("wi"), 7}, 0},
+						[]any{alSym("!="), []any{alSym("and"), alSym("wj"), 7}, 0},
+					},
+					[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+				},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{alSym("si"), alSym("i64"), []any{alSym("sar"), alSym("wi"), 3}},
+						[]any{alSym("sj"), alSym("i64"), []any{alSym("sar"), alSym("wj"), 3}},
+						[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("s")}},
+						[]any{alSym("ts"), alSym("i64"), []any{alSym("and"), alSym("ws"), 7}},
+						[]any{alSym("slen"), alSym("i64"), 0},
+						[]any{alSym("is_slice"), alSym("i64"), 0},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("ts"), 2},
+						[]any{
+							alSym("set!"),
+							alSym("slen"),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 2}},
+								8,
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("=="), alSym("ts"), 5},
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("and"),
+										[]any{
+											alSym("load"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 5}},
+											0,
+										},
+										248,
+									},
+									200,
+								},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("set!"),
+									alSym("slen"),
+									[]any{
+										alSym("load"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("ws"), 5}},
+										24,
+									},
+								},
+								[]any{alSym("set!"), alSym("is_slice"), 1},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{alSym("call-void"), "rt_err_not_str"},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("or"),
+							[]any{alSym("<"), alSym("si"), 0},
+							[]any{alSym(">"), alSym("si"), alSym("sj")},
+							[]any{alSym(">"), alSym("sj"), alSym("slen")},
+						},
+						[]any{alSym("progn"), []any{alSym("call-void"), "rt_prim_oob"}, []any{alSym("ret"), []any{nil}}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("rlen"), alSym("i64"), []any{alSym("-"), alSym("sj"), alSym("si")}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("<="), alSym("rlen"), 512},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("src"), alSym("i64"), 0}},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("is_slice"), 0},
+									[]any{
+										alSym("set!"),
+										alSym("src"),
+										[]any{
+											alSym("+"),
+											[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}, 16},
+											alSym("si"),
+										},
+									},
+									[]any{
+										alSym("let*"),
+										[]any{
+											[]any{
+												alSym("sp"),
+												alSym("ptr"),
+												[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 5}},
+											},
+											[]any{alSym("bstr"), alSym("val"), []any{alSym("load"), alSym("val"), alSym("sp"), 8}},
+											[]any{alSym("off"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("sp"), 16}},
+										},
+										[]any{
+											alSym("set!"),
+											alSym("src"),
+											[]any{
+												alSym("+"),
+												[]any{
+													alSym("+"),
+													[]any{alSym("-"), []any{alSym("val->i64"), alSym("bstr")}, 2},
+													[]any{alSym("+"), 16, alSym("off")},
+												},
+												alSym("si"),
+											},
+										},
+									},
+								},
+								[]any{alSym("tailcall"), "rt_intern_buf_ptr", alSym("src"), alSym("rlen")},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("tmp"),
+										alSym("val"),
+										[]any{alSym("call"), "rt_str_range_to_str", alSym("s"), alSym("i"), alSym("j")},
+									},
+								},
+								[]any{alSym("tailcall"), "rt_b_string_to_symbol", alSym("tmp")},
+							},
+						},
+					},
+				},
+			},
+		},
+	})))))))))
 }
 
 // Returns Wave 2 Parallel work-stealing thread pool, task/future execution with catch barriers,

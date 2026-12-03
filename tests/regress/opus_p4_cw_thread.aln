@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Closed-world def- guard elision: a ->> step passes the threaded value as the last argument; an unproven one traps.
+(def- hide (x) (car (list x)))
+(def- slen ((n i64) (s str)) -> i64 (fx+ n (len s)))
+(def main () (list (->> "abc" (slen 1)) (->> (hide 7) (slen 1))))

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Closed-world def- guard elision: fully proven typed loops, refinement, ->> steps and multiple values compute correctly.
+(def- sum-to ((i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc (sum-to (fx+ i 1) n (fx+ acc i))))
+(def- vsum ((v vec) (i i64) (acc i64)) -> i64
+  (if (>= i (len v)) acc (vsum v (fx+ i 1) (fx+ acc (len (vec-ref v i))))))
+(def- count-chars ((s str) (i i64) (acc i64)) -> i64
+  (if (>= i (len s)) acc (count-chars s (fx+ i 1) (if (= (byte s i) 97) (fx+ acc 1) acc))))
+(def- walk (x)
+  (cond
+    ((stringp x) (count-chars x 0 0))
+    ((vecp x) (vsum x 0 0))
+    (t 0)))
+(def- split ((n i64)) (values (fx+ n 1) (cat "n" (str n))))
+(def- tag-len ((s str) (k i64)) -> i64 (fx+ (len s) k))
+(def main ()
+  (bind (k s) (split 41)
+    (list (sum-to 0 100 0) (walk "banana") (walk (vec "ab" "c")) (walk 7) (tag-len s k) (->> 5 (tag-len "q")))))
