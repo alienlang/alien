@@ -1,13 +1,15 @@
 ;;; lib/macros.aln -- Standard pure, hygienic macros for Alien
 ;;; Usage:
 ;;;   (import macros)          ; unqualified: when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
-;;;                            ;              some->, as->, cond->, and-let*
-;;;   (import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), etc.
+;;;                            ;              some->, as->, cond->, and-let*, let-result, let-some,
+;;;                            ;              newtype, do-with
+;;;   (import macros :as m)    ; qualified:   (m/when ...), (m/-> ...), (m/newtype ...), (m/do-with ...), etc.
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
 
 (module macros
   (export when unless if-let when-let -> doto let-ok cond-let
-          some-> as-> cond-> and-let*)
+          some-> as-> cond-> and-let* let-result let-some
+          newtype do-with)
 
   ;; Verifies a list is nil-terminated so macro validators reject dotted binding or clause lists.
   (def- proper-list-p (xs)
@@ -88,13 +90,6 @@
     (if (null steps)
       (reverse acc)
       (doto-steps vsym (cdr steps) (cons (thread-step vsym (car steps) "doto") acc))))
-
-  ;; Pre-validates every (var expr) entry in a let-ok binding list before expansion.
-  (def- check-let-ok-bnds (bnds)
-    (if (null bnds)
-      t
-      (let ((_b (check-binding-pair (car bnds) "let-ok")))
-        (check-let-ok-bnds (cdr bnds)))))
 
   ;; Expands let-ok into nested hygienic match forms that short-circuit on err/nil pairs or #(err _)
   ;; and unwrap ok/t payloads, raising a runtime error on any unrecognized result shape.
@@ -190,12 +185,69 @@
              (list 'let (list (list vsym branch))
                (expand-cond-thread vsym rest vgs (+ idx 1)))))))))
 
-  ;; Pre-validates every (var expr) entry in an and-let* binding list before expansion.
-  (def- check-and-let-bnds (bnds)
+  ;; Pre-validates every (var expr) entry in a binding list for a named macro before expansion.
+  (def- check-bnds-for (bnds who)
     (if (null bnds)
       t
-      (let ((_b (check-binding-pair (car bnds) "and-let*")))
-        (check-and-let-bnds (cdr bnds)))))
+      (let ((_b (check-binding-pair (car bnds) who)))
+        (check-bnds-for (cdr bnds) who))))
+
+  ;; Permits callable non-special, non-macro symbols (excluding _) for bind-fn and ADT constructors.
+  (def- valid-fn-sym-p (s)
+    (if (null (valid-sym-p s))
+      nil
+      (let ((low (string-downcase (str s))))
+        (and (not (equal low "_"))
+             (or (>= (string-find low "|" 0) 0)
+                 (< (string-find "|if|let|let*|cond|case|match|recv-match|and|or|lambda|progn|def|defun|def-|defun-local|defmacro|struct|defstruct|data|module|import|export|bind|mv-let|values|setq|defvar|while|with-arena|catch-return|return-val|par-let|future|->>|macros/when|macros/unless|macros/if-let|macros/when-let|macros/->|macros/doto|macros/let-ok|macros/cond-let|macros/some->|macros/as->|macros/cond->|macros/and-let*|macros/let-result|macros/let-some|macros/newtype|macros/do-with|"
+                                 (cat "|" (cat low "|")) 0)
+                    0))))))
+
+  ;; Parses optional (C1 C2) constructor pair plus bindings/body for let-result and let-some,
+  ;; validating constructor symbols, proper-list bindings, and non-empty body.
+  (def- parse-adt-let (arg1 rest def-c1 def-c2 who)
+    (let* ((hc (and (pairp arg1) (symbolp (car arg1)) (pairp (cdr arg1))
+                    (symbolp (nth 1 arg1)) (null (cdr (cdr arg1)))))
+           (c1 (if hc (car arg1) (sym def-c1)))
+           (c2 (if hc (nth 1 arg1) (sym def-c2)))
+           (bnds (if hc (if (pairp rest) (car rest) (error (cat who ": expected bindings and body"))) arg1))
+           (body (if hc (cdr rest) rest)))
+      (cond
+        ((and hc (not (and (valid-fn-sym-p c1) (valid-fn-sym-p c2))))
+         (error (cat who ": invalid constructor pair " (format-sexp arg1))))
+        ((null (proper-list-p bnds)) (error (cat who ": bindings must be a proper list")))
+        ((null (proper-list-p body)) (error (cat who ": body must be a proper list")))
+        ((null body) (error (cat who ": expected body")))
+        (t (let ((_ok (check-bnds-for bnds who))) (list c1 c2 bnds body))))))
+
+  ;; Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+  (def- expand-let-result (bnds body rgs egs idx ok-ctor err-ctor)
+    (if (null bnds)
+      (seq-body body)
+      (let* ((b (car bnds))
+             (var (car b))
+             (expr (nth 1 b))
+             (rsym (sym (cat (str rgs) (cat "_" (str idx)))))
+             (esym (sym (cat (str egs) (cat "_" (str idx)))))
+             (rest (expand-let-result (cdr bnds) body rgs egs (+ idx 1) ok-ctor err-ctor)))
+        (list 'let (list (list rsym expr))
+          (list 'match rsym
+            (list (list err-ctor esym) (list err-ctor esym))
+            (list (list ok-ctor var) rest))))))
+
+  ;; Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+  (def- expand-let-some (bnds body ogs idx some-ctor none-ctor)
+    (if (null bnds)
+      (seq-body body)
+      (let* ((b (car bnds))
+             (var (car b))
+             (expr (nth 1 b))
+             (osym (sym (cat (str ogs) (cat "_" (str idx)))))
+             (rest (expand-let-some (cdr bnds) body ogs (+ idx 1) some-ctor none-ctor)))
+        (list 'let (list (list osym expr))
+          (list 'match osym
+            (list (list none-ctor) (list none-ctor))
+            (list (list some-ctor var) rest))))))
 
   ;; Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
   ;; body is empty or t when both bindings and body are empty.
@@ -216,6 +268,62 @@
                           (list 'let (list (list var vsym)) rest))))
         (list 'let (list (list vsym expr))
           (list 'if vsym then-expr nil)))))
+
+  ;; Checks that a symbol is a legal user type or type-parameter name, excluding builtins and '_'.
+  (def- valid-type-ident-p (s)
+    (and (valid-binder-p s)
+         (let ((low (string-downcase (str s))))
+           (or (>= (string-find low "|" 0) 0)
+               (< (string-find "|any|t|nil|_|i64|int|fixnum|f64|float|bool|boolean|str|string|sym|symbol|slice|f64-vec|i64-vec|f32-vec|i32-vec|u8-vec|vec|vector|map|pid|pair|list|fn|function|values|struct|data|module|import|"
+                               (cat "|" (cat low "|")) 0)
+                  0)))))
+
+  ;; Validates generic newtype type parameters and rejects duplicates (case-insensitively, including the type name).
+  (def- check-newtype-tparams (ps seen)
+    (if (null ps)
+      t
+      (let* ((tp (car ps))
+             (low (if (valid-type-ident-p tp) (string-downcase (str tp))
+                    (error (cat "newtype: invalid type parameter " (format-sexp tp))))))
+        (if (member low seen)
+          (error (cat "newtype: duplicate type parameter " (format-sexp tp)))
+          (check-newtype-tparams (cdr ps) (cons low seen))))))
+
+  ;; Validates a newtype header as either a plain type identifier or (Name tp1 ...) with >=1 unique type params.
+  (def- check-newtype-hdr (hdr)
+    (cond
+      ((symbolp hdr)
+       (if (valid-type-ident-p hdr) t (error (cat "newtype: invalid type name " (format-sexp hdr)))))
+      ((and (pairp hdr) (proper-list-p hdr) (valid-type-ident-p (car hdr)))
+       (if (pairp (cdr hdr))
+         (check-newtype-tparams (cdr hdr) (list (string-downcase (str (car hdr)))))
+         (error (cat "newtype: generic type header expects at least 1 type parameter " (format-sexp hdr)))))
+      (t (error (cat "newtype: invalid type header " (format-sexp hdr))))))
+
+  ;; Permits base type symbols including qualified module types and !-prefixed linear types while rejecting '_'.
+  (def- valid-type-sym-p (s)
+    (and (symbolp s)
+         (let* ((low (string-downcase (str s))) (n (len low)))
+           (and (> n 0) (not (equal low "_"))
+                (not (= (at low 0) 47)) (not (= (at low (- n 1)) 47))
+                (if (= (at low 0) 33) (> n 1) (valid-sym-p s))))))
+
+  ;; Detects whether any non-final do-with binding shadows a symbol bind-fn so expansion can hoist it safely.
+  (def- do-with-shadowed-p (bf-low bnds)
+    (if (or (null bnds) (null (cdr bnds)))
+      nil
+      (or (equal (string-downcase (str (car (car bnds)))) bf-low)
+          (do-with-shadowed-p bf-low (cdr bnds)))))
+
+  ;; Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+  (def- expand-do-with (bf dir bnds body dgs idx)
+    (if (null bnds)
+      (seq-body body)
+      (let* ((b (car bnds))
+             (var (car b))
+             (p (if (equal (str var) "_") (sym (cat (str dgs) (cat "_" (str idx)))) var))
+             (k (list 'lambda (list p) (expand-do-with bf dir (cdr bnds) body dgs (+ idx 1)))))
+        (if dir (list bf (nth 1 b) k) (list 'funcall bf (nth 1 b) k)))))
 
   ;; Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
   (defmacro when (cond &rest body)
@@ -275,7 +383,7 @@
   (defmacro let-ok (bnds &rest body)
     (if (null (proper-list-p bnds))
       (error "let-ok: bindings must be a proper list")
-      (let ((_ok (check-let-ok-bnds bnds)))
+      (let ((_ok (check-bnds-for bnds "let-ok")))
         (expand-let-ok bnds body `r# `v# 0))))
 
   ;; Sequential conditional binding form executing the first truthy clause, with optional final (else ...).
@@ -323,5 +431,57 @@
       (error "and-let*: bindings must be a proper list")
       (if (null (proper-list-p body))
         (error "and-let*: body must be a proper list")
-        (let ((_ok (check-and-let-bnds bindings)))
-          (expand-and-let bindings body `a# 0 nil))))))
+        (let ((_ok (check-bnds-for bindings "and-let*")))
+          (expand-and-let bindings body `a# 0 nil)))))
+
+  ;; Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
+  ;; or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
+  (defmacro let-result (arg1 &rest rest)
+    (let ((p (parse-adt-let arg1 rest "result/Ok" "result/Err" "let-result")))
+      (expand-let-result (nth 2 p) (nth 3 p) `r# `e# 0 (nth 0 p) (nth 1 p))))
+
+  ;; Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
+  ;; or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
+  (defmacro let-some (arg1 &rest rest)
+    (let ((p (parse-adt-let arg1 rest "result/Some" "result/None" "let-some")))
+      (expand-let-some (nth 2 p) (nth 3 p) `o# 0 (nth 0 p) (nth 1 p))))
+
+  ;; Defines a zero-overhead nominal single-field struct wrapper (top-level only; inside (module ...),
+  ;; write (struct Name ((field BaseType))) directly since modules expand before user macros).
+  (defmacro newtype (hdr base-type &rest rest)
+    (let* ((_h (check-newtype-hdr hdr))
+           (_t (if (or (valid-type-sym-p base-type)
+                       (and (pairp base-type) (proper-list-p base-type)
+                            (valid-type-sym-p (car base-type)) (pairp (cdr base-type))))
+                 t
+                 (error (cat "newtype: invalid base type " (format-sexp base-type)))))
+           (field (cond
+                    ((null rest) 'val)
+                    ((and (pairp rest) (null (cdr rest)))
+                     (let ((f (car rest)))
+                       (if (and (valid-binder-p f)
+                                (not (equal (str f) "_"))
+                                (not (equal (string-downcase (str f)) "p")))
+                         f
+                         (error (cat "newtype: invalid field name " (format-sexp f))))))
+                    (t (error "newtype: expected (newtype Name BaseType [field-name])")))))
+      `(struct ,hdr ((,field ,base-type)))))
+
+  ;; Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
+  ;; direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
+  (defmacro do-with (bind-fn bindings &rest body)
+    (cond
+      ((not (or (valid-fn-sym-p bind-fn) (and (pairp bind-fn) (proper-list-p bind-fn))))
+       (error (cat "do-with: invalid bind function " (format-sexp bind-fn))))
+      ((null (proper-list-p bindings)) (error "do-with: bindings must be a proper list"))
+      ((null (proper-list-p body)) (error "do-with: body must be a proper list"))
+      ((null body) (error "do-with: expected body"))
+      (t
+       (let ((_bs (check-bnds-for bindings "do-with")))
+         (cond
+           ((null bindings) (list 'let (list (list `bf# bind-fn)) (seq-body body)))
+           ((and (symbolp bind-fn) (null (do-with-shadowed-p (string-downcase (str bind-fn)) bindings)))
+            (expand-do-with bind-fn t bindings body `d# 0))
+           (t (let ((bfsym `bf#))
+                (list 'let (list (list bfsym bind-fn))
+                  (expand-do-with bfsym nil bindings body `d# 0))))))))))
