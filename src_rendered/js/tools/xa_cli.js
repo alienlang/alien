@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 439 fns, 0 structs | 172 effectful]
-// effects: sys-exec=60, io=3
+// [Alien pure view (js) | 442 fns, 0 structs | 174 effectful]
+// effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2093,11 +2093,16 @@ function xacCompilerFingerprint(compiler) {
   }
 }
 
-/** Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint. */
+/** Compare an identity RPC reply with the selected compiler fingerprint. */
+/** @param {XacResult<string>} reply @param {string} fingerprint @returns {boolean} */
+function xacDaemonIdentityMatchesP(reply, fingerprint) {
+  return (al_truthy(head(reply)) ? al_equal(tail(reply), ("PONG " + fingerprint)) : null);
+}
+
+/** Confirm the selected compiler fingerprint before sending a build request. */
 /** @param {string} sock @param {string} fingerprint @caps !exec @returns {boolean} */
 function xacDaemonMatchesP(sock, fingerprint) {
-  const r = xacUxRpcControl(sock, "(identity)");
-  return (al_truthy(head(r)) ? al_equal(tail(r), ("PONG " + fingerprint)) : null);
+  return xacDaemonIdentityMatchesP(xacUxRpcControl(sock, "(identity)"), fingerprint);
 }
 
 /** Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity. */
@@ -2201,7 +2206,29 @@ function xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry) {
   }
 }
 
-/** Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon. */
+/** The start lock serializes CLI writers. Recheck the socket inode before unlinking it. */
+/** @param {string} sock @caps !exec @returns {unknown} */
+function xacDaemonSocketId(sock) {
+  const r = sysExec(["/usr/bin/stat", "-c", "%d:%i:%u:%f", "--", sock], "");
+  if ((head(r) === 0n)) {
+    return head(tail(r));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * A failed unix-connect conflates several errors. Also require the trusted inode to have no
+ * bound socket in the kernel table (including a daemon that has bound but not called listen).
+ */
+/** @param {string} sock @param {string} socketId @caps !exec @returns {boolean} */
+function xacReapStaleDaemonSock(sock, socketId) {
+  const cmd = ("set -eu; PATH=/usr/bin:/bin; " + "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; " + "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; " + "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; " + "while IFS= read -r p; do case \"$p\" in " + "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; " + "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n" + "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"");
+  const ex = sysExec(["/bin/sh", "-c", cmd, "_", sock, xacTrim(socketId)], "");
+  return al_bool((head(ex) === 0n));
+}
+
+/** Under the start lock, reuse a matching daemon or replace only a confirmed stale socket. */
 /** @param {string} ddir @param {string} sock @param {string} pidfile @param {string} compiler @param {string} fingerprint @param {string} entry @caps (!fs !exec) @returns {XacResult<unknown>} */
 function xacDaemonStartLocked(ddir, sock, pidfile, compiler, fingerprint, entry) {
   const sockSt = xacCheckDaemonSock(ddir, sock);
@@ -2209,15 +2236,21 @@ function xacDaemonStartLocked(ddir, sock, pidfile, compiler, fingerprint, entry)
     return cons(null, "untrusted daemon socket ownership or symlink");
   } else if (al_equal(sockSt, "missing")) {
     return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry);
-  } else if (al_truthy(xacDaemonMatchesP(sock, fingerprint))) {
-    const fl = xacDaemonFlavor(sock);
-    if (al_equal(fl, xacEntryFlavor(entry))) {
-      return cons(true, null);
-    } else {
-      return cons(null, ("running daemon serves --backend " + fl + "; use --daemon-stop before starting a --backend " + xacEntryFlavor(entry) + " daemon"));
-    }
   } else {
-    return cons(null, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)");
+    const socketId = xacDaemonSocketId(sock);
+    const reply = xacUxRpcControl(sock, "(identity)");
+    if (al_truthy(xacDaemonIdentityMatchesP(reply, fingerprint))) {
+      const fl = xacDaemonFlavor(sock);
+      if (al_equal(fl, xacEntryFlavor(entry))) {
+        return cons(true, null);
+      } else {
+        return cons(null, ("running daemon serves --backend " + fl + "; use --daemon-stop before starting a --backend " + xacEntryFlavor(entry) + " daemon"));
+      }
+    } else if (((head(reply) === null) && al_equal(tail(reply), "daemon not running") && al_truthy(socketId) && al_truthy(xacReapStaleDaemonSock(sock, socketId)))) {
+      return xacLaunchDaemon(ddir, sock, pidfile, compiler, fingerprint, entry);
+    } else {
+      return cons(null, "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)");
+    }
   }
 }
 

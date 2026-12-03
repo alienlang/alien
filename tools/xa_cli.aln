@@ -1610,10 +1610,13 @@
          (fingerprint (xac-trim (cadr ex))))
     (if (and (fx= (car ex) 0) (fx> (len fingerprint) 0)) fingerprint nil)))
 
-;; Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint.
+;; Compare an identity RPC reply with the selected compiler fingerprint.
+(def xac-daemon-identity-matches-p ((reply (xac-Result str)) (fingerprint str)) -> bool
+  (and (car reply) (equal (cdr reply) (cat "PONG " fingerprint))))
+
+;; Confirm the selected compiler fingerprint before sending a build request.
 (def xac-daemon-matches-p ((sock str) (fingerprint str)) -> bool !exec
-  (let ((r (xac-ux-rpc-control sock "(identity)")))
-    (and (car r) (equal (cdr r) (cat "PONG " fingerprint)))))
+  (xac-daemon-identity-matches-p (xac-ux-rpc-control sock "(identity)") fingerprint))
 
 ;; Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
 (def xac-wait-daemon-loop ((ddir str) (sock str) (fingerprint str) (tries i64)) -> bool !exec
@@ -1692,7 +1695,26 @@
       ((xac-wait-daemon-loop ddir sock fingerprint 40) (cons t nil))
       (t (cons nil "compile daemon failed to report its compiler identity")))))
 
-;; Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
+;; The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
+(def xac-daemon-socket-id ((sock str)) -> any !exec
+  (let ((r (sys-exec (list "/usr/bin/stat" "-c" "%d:%i:%u:%f" "--" sock) "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; A failed unix-connect conflates several errors. Also require the trusted inode to have no
+;; bound socket in the kernel table (including a daemon that has bound but not called listen).
+(def xac-reap-stale-daemon-sock ((sock str) (socket-id str)) -> bool !exec
+  (let* ((cmd (cat "set -eu; PATH=/usr/bin:/bin; "
+                   "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; "
+                   "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; "
+                   "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; "
+                   "while IFS= read -r p; do case \"$p\" in "
+                   "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; "
+                   "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n"
+                   "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\""))
+         (ex (sys-exec (list "/bin/sh" "-c" cmd "_" sock (xac-trim socket-id)) "")))
+    (fx= (car ex) 0)))
+
+;; Under the start lock, reuse a matching daemon or replace only a confirmed stale socket.
 (def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str) (entry str)) -> (xac-Result any) (!fs !exec)
   (let ((sock-st (xac-check-daemon-sock ddir sock)))
     (cond
@@ -1700,14 +1722,21 @@
        (cons nil "untrusted daemon socket ownership or symlink"))
       ((equal sock-st "missing")
        (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
-      ((xac-daemon-matches-p sock fingerprint)
-       (let ((fl (xac-daemon-flavor sock)))
-         (if (equal fl (xac-entry-flavor entry))
-           (cons t nil)
-           (cons nil (cat "running daemon serves --backend " fl "; use --daemon-stop before starting a --backend "
-                          (xac-entry-flavor entry) " daemon")))))
       (t
-       (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")))))
+       (let* ((socket-id (xac-daemon-socket-id sock))
+              (reply (xac-ux-rpc-control sock "(identity)")))
+         (cond
+           ((xac-daemon-identity-matches-p reply fingerprint)
+            (let ((fl (xac-daemon-flavor sock)))
+              (if (equal fl (xac-entry-flavor entry))
+                (cons t nil)
+                (cons nil (cat "running daemon serves --backend " fl "; use --daemon-stop before starting a --backend "
+                               (xac-entry-flavor entry) " daemon")))))
+           ((and (null (car reply)) (equal (cdr reply) "daemon not running")
+                 socket-id (xac-reap-stale-daemon-sock sock socket-id))
+            (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
+           (t
+            (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)"))))))))
 
 ;; Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
 (def xac-do-daemon-start ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)

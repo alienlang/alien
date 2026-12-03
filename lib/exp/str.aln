@@ -464,11 +464,15 @@
       (rtrim-space-idx s (fx- hi 1))
       hi))
 
+  ;; Removes trailing alignment spaces from a rendered table line but preserves its interior columns.
+  (def- trim-table-line ((line str)) -> str
+    (let* ((n (len line))
+           (hi (rtrim-space-idx line n)))
+      (if (fx= hi n) line (sub line 0 hi))))
+
   ;; Formats one table row and drops trailing spaces, so ragged rows and empty last cells end cleanly.
   (def- fmt-table-line ((row (list any)) (widths WidthList)) -> str
-    (let* ((line (fmt-table-row row widths nil))
-           (hi (rtrim-space-idx line (len line))))
-      (if (fx= hi (len line)) line (sub line 0 hi))))
+    (trim-table-line (fmt-table-row row widths nil)))
 
   ;; Formats every data row in rows against computed column widths.
   (def- fmt-table-rows ((rows (list any)) (widths WidthList) (acc StrList)) -> StrList
@@ -487,7 +491,7 @@
         (if (null headers)
           (string-join body-lines "\n")
           (string-join (cons (fmt-table-line headers widths)
-                             (cons (fmt-table-sep widths nil) body-lines))
+                             (cons (trim-table-line (fmt-table-sep widths nil)) body-lines))
                        "\n")))))
 
   ;; ---- Strict integer parsing ----

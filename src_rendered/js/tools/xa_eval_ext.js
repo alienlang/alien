@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 774 fns, 0 structs | 138 effectful]
+// [Alien pure view (js) | 773 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -14267,62 +14267,64 @@ function xaeRunSelfTest() {
   return xaeRunAllSuites(["vec", "mv", "fx", "case", "pmap", "bytes", "str", "vis", "jit", "actor", "dist", "sys", "v2", "sprint234", "parity"], null, null);
 }
 
-/** Parses alien-eval CLI flags (--self-test, --eval-file, --call, --args, --raw, --eval, --dist-node2, GC/contract flags) into a config vector. */
-/** @param {XaeStrList} argv @param {boolean} rawFlag @returns {readonly unknown[]} */
-function xaeCliParse(argv, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs) {
+/** Parse flags once so a path or argument that spells --check-contracts stays data. */
+/** @param {XaeStrList} argv @param {boolean} rawFlag @param {boolean} contracts @returns {readonly unknown[]} */
+function xaeCliParse(argv, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts) {
   if ((argv === null)) {
-    return [mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs];
+    return [mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts];
   } else {
     const a = head(argv);
     const rem = tail(argv);
     if (al_equal(a, "--")) {
-      return [mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs];
+      return [mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts];
     } else if ((al_equal(a, "--gc-size") || al_equal(a, "--gc-thresh"))) {
       if (pairp(rem)) {
-        return xaeCliParse(tail(rem), mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs);
+        return xaeCliParse(tail(rem), mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts);
       } else {
-        return [sym("err"), "Missing value for --gc-size", null, null, null, null, null];
+        return [sym("err"), ("Missing value for " + a)];
       }
-    } else if ((al_equal(a, "--gc-stats") || al_equal(a, "--profile") || al_equal(a, "--check-contracts"))) {
-      return xaeCliParse(rem, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs);
+    } else if ((al_equal(a, "--gc-stats") || al_equal(a, "--profile"))) {
+      return xaeCliParse(rem, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts);
+    } else if (al_equal(a, "--check-contracts")) {
+      return xaeCliParse(rem, mode, evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, true);
     } else if ((al_equal(a, "--help") || al_equal(a, "-h"))) {
-      return [sym("help"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs];
+      return [sym("help")];
     } else if (al_equal(a, "--self-test")) {
-      return xaeCliParse(rem, sym("self-test"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs);
+      return xaeCliParse(rem, sym("self-test"), evalFile, callFn, argsStr, rawFlag, evalExpr, distArgs, contracts);
     } else if (al_equal(a, "--raw")) {
-      return xaeCliParse(rem, mode, evalFile, callFn, argsStr, true, evalExpr, distArgs);
+      return xaeCliParse(rem, mode, evalFile, callFn, argsStr, true, evalExpr, distArgs, contracts);
     } else if (al_equal(a, "--eval-file")) {
       if (pairp(rem)) {
-        return xaeCliParse(tail(rem), sym("eval-file"), head(rem), callFn, argsStr, rawFlag, evalExpr, distArgs);
+        return xaeCliParse(tail(rem), sym("eval-file"), head(rem), callFn, argsStr, rawFlag, evalExpr, distArgs, contracts);
       } else {
-        return [sym("err"), "Missing path for --eval-file", null, null, null, null, null];
+        return [sym("err"), "Missing path for --eval-file"];
       }
     } else if (al_equal(a, "--call")) {
       if (pairp(rem)) {
-        return xaeCliParse(tail(rem), mode, evalFile, head(rem), argsStr, rawFlag, evalExpr, distArgs);
+        return xaeCliParse(tail(rem), mode, evalFile, head(rem), argsStr, rawFlag, evalExpr, distArgs, contracts);
       } else {
-        return [sym("err"), "Missing fn for --call", null, null, null, null, null];
+        return [sym("err"), "Missing fn for --call"];
       }
     } else if (al_equal(a, "--args")) {
       if (pairp(rem)) {
-        return xaeCliParse(tail(rem), mode, evalFile, callFn, head(rem), rawFlag, evalExpr, distArgs);
+        return xaeCliParse(tail(rem), mode, evalFile, callFn, head(rem), rawFlag, evalExpr, distArgs, contracts);
       } else {
-        return [sym("err"), "Missing sexp for --args", null, null, null, null, null];
+        return [sym("err"), "Missing sexp for --args"];
       }
     } else if (al_equal(a, "--eval")) {
       if (pairp(rem)) {
-        return xaeCliParse(tail(rem), sym("eval-expr"), evalFile, callFn, argsStr, rawFlag, head(rem), distArgs);
+        return xaeCliParse(tail(rem), sym("eval-expr"), evalFile, callFn, argsStr, rawFlag, head(rem), distArgs, contracts);
       } else {
-        return [sym("err"), "Missing expr for --eval", null, null, null, null, null];
+        return [sym("err"), "Missing expr for --eval"];
       }
     } else if (al_equal(a, "--dist-node2")) {
       if ((pairp(rem) && pairp(tail(rem)) && pairp(tail(tail(rem))))) {
-        return xaeCliParse(tail(tail(tail(rem))), sym("dist-node2"), evalFile, callFn, argsStr, rawFlag, evalExpr, [head(rem), head(tail(rem)), nth(2n, rem)]);
+        return xaeCliParse(tail(tail(tail(rem))), sym("dist-node2"), evalFile, callFn, argsStr, rawFlag, evalExpr, [head(rem), head(tail(rem)), nth(2n, rem)], contracts);
       } else {
-        return [sym("err"), "Missing args for --dist-node2", null, null, null, null, null];
+        return [sym("err"), "Missing args for --dist-node2"];
       }
     } else {
-      return [sym("err"), ("Unknown CLI option: " + a), null, null, null, null, null];
+      return [sym("err"), ("Unknown CLI option: " + a)];
     }
   }
 }
@@ -14337,23 +14339,15 @@ function xaePrintResult(val, rawFlag) {
   }
 }
 
-/** Scans the CLI argument list for an exact flag token (e.g. --check-contracts). */
-/** @param {XaeStrList} argv @param {string} flag @returns {boolean} */
-function xaeCliHasFlag(argv, flag) {
-  return xaeListAnyP(((a) => {
-  return al_equal(a, flag);
-}), argv);
-}
-
 /** Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeCliEvalFile(path, callFn, argsStr, rawFlag) {
+/** @param {boolean} contracts @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeCliEvalFile(path, callFn, argsStr, rawFlag, contracts) {
   if ((sysStat(path) === null)) {
     print("Error: file not found:", path);
     return 1n;
   } else {
     const src = readFile(path);
-    const env = (al_truthy(xaeCliHasFlag(tail(sysArgv()), "--check-contracts")) ? xaeMakeEnvCt() : xaeMakeEnv());
+    const env = (al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv());
     const [loadOk, loadVal, env1] = xaeTryRunEx(src, env);
     if ((!al_truthy(loadOk))) {
       print("LispError:", loadVal);
@@ -14381,9 +14375,9 @@ function xaeCliEvalFile(path, callFn, argsStr, rawFlag) {
 }
 
 /** Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code. */
-/** @caps (!io !fs !net !exec !actors !jit !try) */
-function xaeCliEvalExpr(src, rawFlag) {
-  const env = (al_truthy(xaeCliHasFlag(tail(sysArgv()), "--check-contracts")) ? xaeMakeEnvCt() : xaeMakeEnv());
+/** @param {boolean} contracts @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeCliEvalExpr(src, rawFlag, contracts) {
+  const env = (al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv());
   const r = xaeTryRun(src, env);
   if (al_truthy(head(r))) {
     xaePrintResult(tail(r), rawFlag);
@@ -14397,14 +14391,14 @@ function xaeCliEvalExpr(src, rawFlag) {
 /** Standalone CLI entry point for alien-eval dispatching self-test, file/expr evaluation, distributed test worker, and help. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaCliMain() {
-  const cfg = xaeCliParse(tail(sysArgv()), null, null, null, null, null, null, null);
+  const cfg = xaeCliParse(tail(sysArgv()), null, null, null, null, null, null, null, null);
   const mode = al_at(cfg, 0n);
   if (al_eq(mode, sym("self-test"))) {
     return xaeRunSelfTest();
   } else if (al_eq(mode, sym("eval-file"))) {
-    return xaeCliEvalFile(al_at(cfg, 1n), al_at(cfg, 2n), al_at(cfg, 3n), al_at(cfg, 4n));
+    return xaeCliEvalFile(al_at(cfg, 1n), al_at(cfg, 2n), al_at(cfg, 3n), al_at(cfg, 4n), al_at(cfg, 7n));
   } else if (al_eq(mode, sym("eval-expr"))) {
-    return xaeCliEvalExpr(al_at(cfg, 5n), al_at(cfg, 4n));
+    return xaeCliEvalExpr(al_at(cfg, 5n), al_at(cfg, 4n), al_at(cfg, 7n));
   } else if (al_eq(mode, sym("dist-node2"))) {
     const da = al_at(cfg, 6n);
     return xaeRunDistNode2(nth(0n, da), nth(1n, da), nth(2n, da));
