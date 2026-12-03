@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 373 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 375 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -377,105 +377,110 @@ def xa_be_x64_xmm_id(rname):
             return -1
 
 # Frame descriptor:
-# (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
-#       stage-start saved-roots-regs saved-raw-offs raw-off-map
-#       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
-#       prof-fid prof-off alloca-base alloca-map
-#       [pos-after-prof top-used])
-#       prof-fid prof-off alloca-base alloca-map)
+# (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+#      stage-start saved-roots-regs saved-raw-offs raw-off-map
+#      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+#      prof-fid prof-off alloca-base alloca-map
+#      pos-after-prof top-used xloc-map)
 # Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 def xa_be_x64_fr_counted_p(fr):
-    return nth(1, fr)
+    return al_at(fr, 1)
 
 # Frame accessor: whether the function omits push rbp / mov rbp, rsp completely.
 def xa_be_x64_fr_frameless_p(fr):
-    return nth(2, fr)
+    return al_at(fr, 2)
 
 # Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots.
 def xa_be_x64_fr_n_gc_ra(fr):
-    return nth(3, fr)
+    return al_at(fr, 3)
 
 # Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function.
 def xa_be_x64_fr_max_stage(fr):
-    return nth(4, fr)
+    return al_at(fr, 4)
 
 # Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots).
 def xa_be_x64_fr_n_tot(fr):
-    return nth(5, fr)
+    return al_at(fr, 5)
 
 # Frame accessor: starting GC-slot index of the reusable call/closure staging area.
 def xa_be_x64_fr_stage_start(fr):
-    return nth(6, fr)
+    return al_at(fr, 6)
 
 # Frame accessor: ordered list of callee-saved root GPR names preserved across the call.
 def xa_be_x64_fr_saved_roots(fr):
-    return nth(7, fr)
+    return al_at(fr, 7)
 
 # Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames.
 def xa_be_x64_fr_saved_raw_offs(fr):
-    return nth(8, fr)
+    return al_at(fr, 8)
 
 # Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement.
 def xa_be_x64_fr_raw_map(fr):
-    return nth(9, fr)
+    return al_at(fr, 9)
 
 # Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0.
 def xa_be_x64_fr_tmp0(fr):
-    return nth(10, fr)
+    return al_at(fr, 10)
 
 # Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1.
 def xa_be_x64_fr_tmp1(fr):
-    return nth(11, fr)
+    return al_at(fr, 11)
 
 # Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2.
 def xa_be_x64_fr_tmp2(fr):
-    return nth(12, fr)
+    return al_at(fr, 12)
 
 # Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3.
 def xa_be_x64_fr_tmp3(fr):
-    return nth(13, fr)
+    return al_at(fr, 13)
 
 # Frame accessor: bytes to subtract from rsp below the pushed GC header+slots.
 def xa_be_x64_fr_raw_sub(fr):
-    return nth(14, fr)
+    return al_at(fr, 14)
 
 # Frame accessor: total 16B-aligned frame bytes allocated below saved rbp.
 def xa_be_x64_fr_tot_bytes(fr):
-    return nth(15, fr)
+    return al_at(fr, 15)
 
 # Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val").
 def xa_be_x64_fr_vrep_m(fr):
-    return nth(16, fr)
+    return al_at(fr, 16)
 
 # Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore.
 def xa_be_x64_fr_has_simd(fr):
-    return nth(17, fr)
+    return al_at(fr, 17)
 
 # Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params).
 def xa_be_x64_fr_live_m(fr):
-    return nth(18, fr)
+    return al_at(fr, 18)
 
 # Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled.
 def xa_be_x64_fr_prof_fid(fr):
-    return nth(19, fr)
+    return al_at(fr, 19)
 
 # Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled.
 def xa_be_x64_fr_prof_off(fr):
-    return nth(20, fr)
+    return al_at(fr, 20)
 
 # Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers.
 def xa_be_x64_fr_alloca_base(fr):
-    return nth(21, fr)
+    return al_at(fr, 21)
 
 # Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base.
 def xa_be_x64_fr_alloca_map(fr):
-    return nth(22, fr)
+    return al_at(fr, 22)
 
+# Frame accessor: frame byte offset immediately after the optional profiler timestamp slot.
 def xa_be_x64_fr_pos_after_prof(fr):
-    return nth(23, fr)
+    return al_at(fr, 23)
 
+# Frame accessor: total bytes occupied by GC header and slots above the raw frame area.
 def xa_be_x64_fr_top_used(fr):
-    return nth(24, fr)
+    return al_at(fr, 24)
+
+# Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand.
+def xa_be_x64_fr_xloc_map(fr):
+    return al_at(fr, 25)
 
 # Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
 def xa_be_x64_attr_flag_p(attrs, key):
@@ -842,6 +847,22 @@ def xa_be_x64_scan_fn_frame(blks, i, n, mx, hc):
             else:
                 return xa_be_x64_scan_fn_frame(blks, al_wrap((i + 1)), n, mx1, hc1)
 
+# Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function.
+def xa_be_x64_build_xloc_map(vregs, i, n, loc_map, rmap1, tmp0, tmp1, acc):
+    if (i >= n):
+        return acc
+    else:
+        vr = al_vec_ref(vregs, i)
+        vid = xa_air_ra_vreg_id(vr)
+        loc = loc_map.get(vid)
+        if (loc is None):
+            return xa_be_x64_build_xloc_map(vregs, al_wrap((i + 1)), n, loc_map, rmap1, tmp0, tmp1, acc)
+        else:
+            vname = xa_air_ra_vreg_name(vr)
+            xloc = ((lambda gid: (cons(sym("gpr"), gid) if (gid >= 0) else (lambda xid: (cons(sym("xmm"), xid) if (xid >= 0) else None))(xa_be_x64_xmm_id(loc))))(xa_be_x64_gpr_id(loc)) if stringp(loc) else ((lambda tag: (cons(sym("mem"), al_wrap((-16 - al_wrap((8 * nth(1, loc)))))) if al_eq(tag, sym("gc-slot")) else ((lambda off: (None if (off is None) else cons((sym("mem-simd") if al_equal(xa_air_ra_vreg_rep(vr), "simd") else sym("mem")), off)))(rmap1.get(nth(1, loc))) if al_eq(tag, sym("raw-slot")) else ((lambda off: (None if (off is None) else cons(sym("mem-simd"), off)))(rmap1.get(nth(1, loc))) if al_eq(tag, sym("simd-slot")) else (cons(sym("mem"), tmp0) if al_eq(tag, sym("scratch-slot")) else (cons(sym("mem-16tmp"), tmp0) if al_eq(tag, sym("fp-tmp")) else (cons(sym("mem-16tmp"), tmp1) if al_eq(tag, sym("fp-tmp2")) else (cons(sym("mem-simd"), tmp0) if al_eq(tag, sym("simd-tmp")) else (cons(sym("mem-simd"), tmp1) if al_eq(tag, sym("simd-tmp2")) else None)))))))))(head(loc)) if pairp(loc) else None))
+            nacc = (acc if (xloc is None) else map_put(acc, vname, xloc))
+            return xa_be_x64_build_xloc_map(vregs, al_wrap((i + 1)), n, loc_map, rmap1, tmp0, tmp1, nacc)
+
 # Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
 # GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
 def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
@@ -904,7 +925,8 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
     alloca_base_rbp_off = (al_wrap((0 - alloca_end_pos)) if al_truthy(has_alloca) else 0)
     total_below = (0 if al_truthy(frameless_p) else (alloca_end_pos if al_truthy(has_alloca) else xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16)))
     raw_sub = (0 if al_truthy(frameless_p) else al_wrap((total_below - top_used)))
-    return [sym("x64-frame"), eff_counted, frameless_p, eff_ngc_ra, max_stage, n_tot, stage_start, saved_roots, saved_raw_offs, rmap1, tmp0_off, tmp1_off, tmp2_off, tmp3_off, raw_sub, total_below, vrep_m, has_simd, live_m, prof_fid, prof_off, alloca_base_rbp_off, alloca_offs_map, pos_after_prof, top_used]
+    xloc_map = xa_be_x64_build_xloc_map(vregs, 0, nv, loc_map, rmap1, tmp0_off, tmp1_off, {})
+    return [sym("x64-frame"), eff_counted, frameless_p, eff_ngc_ra, max_stage, n_tot, stage_start, saved_roots, saved_raw_offs, rmap1, tmp0_off, tmp1_off, tmp2_off, tmp3_off, raw_sub, total_below, vrep_m, has_simd, live_m, prof_fid, prof_off, alloca_base_rbp_off, alloca_offs_map, pos_after_prof, top_used, xloc_map]
 
 # Build the default x86-64 frame descriptor using conservative frameless eligibility.
 def xa_be_x64_build_frame(air_fn, mfn, ra_res, vrep_m):
@@ -974,7 +996,7 @@ def xa_be_x64_stage_argv_off(fr, argc):
 # (list acc cold-acc cmod)
 # Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 def xa_be_x64_emit(ins, st):
-    return [cons(ins, nth(0, st)), nth(1, st), nth(2, st)]
+    return cons(cons(ins, head(st)), tail(st))
 
 # Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 def xa_be_x64_emit_cold(ins, st):
@@ -1360,29 +1382,33 @@ def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
     else:
         return xa_be_x64_emit([4, reg, 7], st)
 
-# Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand.
+# Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss.
 def xa_be_x64_vreg_loc(vname, loc_map, vmap, fr):
-    vid = xa_sb_get_val(vname, vmap)
-    if (vid is None):
-        raise RuntimeError(("Unknown AIR vreg: " + vname))
+    xloc = (al_at(fr, 25)).get(vname)
+    if (not (xloc is None)):
+        return xloc
     else:
-        loc = xa_sb_get_val(vid, loc_map)
-        if (loc is None):
-            raise RuntimeError(("Unallocated AIR vreg: " + vname))
-        elif stringp(loc):
-            gid = xa_be_x64_gpr_id(loc)
-            if (gid >= 0):
-                return cons(sym("gpr"), gid)
-            else:
-                xid = xa_be_x64_xmm_id(loc)
-                if (xid >= 0):
-                    return cons(sym("xmm"), xid)
-                else:
-                    raise RuntimeError(("Unknown x64 register: " + loc))
+        vid = xa_sb_get_val(vname, vmap)
+        if (vid is None):
+            raise RuntimeError(("Unknown AIR vreg: " + vname))
         else:
-            rep = xa_sb_get_val(vid, xa_be_x64_fr_vrep_m(fr))
-            simd_p = (al_bool((not (rep is None))) and al_equal(rep, "simd"))
-            return xa_be_x64_resolve_loc_typed(loc, simd_p, fr)
+            loc = xa_sb_get_val(vid, loc_map)
+            if (loc is None):
+                raise RuntimeError(("Unallocated AIR vreg: " + vname))
+            elif stringp(loc):
+                gid = xa_be_x64_gpr_id(loc)
+                if (gid >= 0):
+                    return cons(sym("gpr"), gid)
+                else:
+                    xid = xa_be_x64_xmm_id(loc)
+                    if (xid >= 0):
+                        return cons(sym("xmm"), xid)
+                    else:
+                        raise RuntimeError(("Unknown x64 register: " + loc))
+            else:
+                rep = xa_sb_get_val(vid, xa_be_x64_fr_vrep_m(fr))
+                simd_p = (al_bool((not (rep is None))) and al_equal(rep, "simd"))
+                return xa_be_x64_resolve_loc_typed(loc, simd_p, fr)
 
 # Load either a vreg or a constant AIR operand into a target GPR.
 def xa_be_x64_load_op_gpr(op, reg, loc_map, vmap, fr, box_int_p, data_map, st):
@@ -1766,7 +1792,7 @@ def xa_be_x64_build_mir(air_fn, target):
     bmap = xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, {})
     bpvids = xa_air_ra_bridge_blk_param_vids_loop(blocks, 0, nblks, vmap, None)
     clo_self_vids = xa_be_x64_collect_clo_self_blks(blocks, 0, nblks, vmap, None)
-    all_caller_clobs = xa_append_fast(xa_air_ra_tgt_scratch(target), xa_air_ra_tgt_fp(target))
+    all_caller_clobs = xa_air_ra_tgt_all_caller(target)
     abn_edges_m = ({} if (al_num_eq(nblks, 0) or (not al_truthy(xa_air_ra_blocks_have_handler_p(blocks, 0, nblks)))) else xa_air_ra_bridge_catch_wl(xa_air_ra_q_push(0, cons(None, None)), xa_sb_put(0, True, {}), blocks, bmap, xa_sb_put(0, None, {}), {}))
     bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, None, None, None)
     return [xa_air_ra_mk_mfn(xa_air_fn_name(air_fn), vregs, nth(0, bres), nth(1, bres), nth(2, bres), xa_air_fn_attrs(air_fn)), vmap, vrep_m, bmap, clo_self_vids]
@@ -5523,8 +5549,8 @@ def xa_be_x64_count_ops_wl(wl, m):
         tag = xa_air_v_op_tag(op)
         if al_eq(tag, sym("var")):
             vn = xa_air_v_op_arg1(op)
-            c = xa_sb_get_val(vn, m)
-            return xa_be_x64_count_ops_wl(rest, xa_sb_put(vn, (1 if (c is None) else al_wrap((c + 1))), m))
+            c = m.get(vn)
+            return xa_be_x64_count_ops_wl(rest, map_put(m, vn, (1 if (c is None) else al_wrap((c + 1)))))
         elif al_eq(tag, sym("blk-ref")):
             return xa_be_x64_count_ops_wl(xa_rev_prepend(xa_air_v_op_arg2(op), rest), m)
         elif al_eq(tag, sym("sw-arm")):
@@ -7142,7 +7168,7 @@ def xa_be_x64_selftest():
     m4b_fl_ir = (None if (m4b_irs is None) else nth(1, m4b_irs))
     m4b_sy_ir = (None if (m4b_irs is None) else nth(2, m4b_irs))
     m4b_ok = (((((((((head(xa_be_x64_check_ir_opts(m4b_sy_ir, None, 0, True)) if al_truthy(xa_be_x64_ir_has_op_p(m4b_sy_ir, 53)) else None) if al_truthy(head(xa_be_x64_check_ir_opts(m4b_fl_ir, None, 0, True))) else None) if (not al_truthy(xa_be_x64_ir_has_op_p(m4b_fl_ir, 18))) else None) if al_truthy(head(xa_be_x64_check_ir_opts(m4b_al_ir, None, 0, True))) else None) if al_truthy(xa_be_x64_ir_has_op_p(m4b_al_ir, 14)) else None) if al_truthy(xa_be_x64_ir_has_op_p(m4b_al_ir, 18)) else None) if (not al_truthy(xa_air_err_p(m4b_res))) else None) if (not (m4b_mod is None)) else None) if al_truthy(m4b_sys_ok) else None)
-    sh_fr = [sym("x64-frame"), None, None, 0, 0, 0, 0, None, None, {}, -16, -24, -32, -40, 48, 48, {}, None, {}, None, 0, 0, {}]
+    sh_fr = [sym("x64-frame"), None, None, 0, 0, 0, 0, None, None, {}, -16, -24, -32, -40, 48, 48, {}, None, {}, None, 0, 0, {}, 0, 0, {}]
     sh_vm = xa_sb_put("a", 0, xa_sb_put("b", 1, {}))
     sh_lm = xa_sb_put(0, "rcx", xa_sb_put(1, "rax", {}))
     sh_ir = reverse(nth(0, xa_be_x64_emit_shift(57, 57, "shl", "i64", cons(sym("gpr"), 0), [sym("var"), "a"], [sym("var"), "b"], sh_lm, sh_vm, sh_fr, {}, [None, None, cmod0])))

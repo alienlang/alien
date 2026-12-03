@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 785 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 788 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3604,45 +3604,74 @@ export function xaEnvAddBndSibs(bnds: unknown, env: unknown, fix: unknown): unkn
   }
 }
 
+/** Find `(first-free . first-non8)` unused candidate scratch registers in one scan so call-free analysis runs at most once. */
+export function xaPickFreeScratchPair(cands: unknown, env: unknown, firstFree: unknown): unknown {
+  if ((cands === null)) {
+    return cons(firstFree, null);
+  } else {
+    const r = head(cands);
+    if ((xaEnvUsesRegP(env, r) === null)) {
+      const ff = ((firstFree === null) ? r : firstFree);
+      if ((!(al_equal(r, 8n)))) {
+        return cons(ff, r);
+      } else {
+        return xaPickFreeScratchPair(tail(cands), env, ff);
+      }
+    } else {
+      return xaPickFreeScratchPair(tail(cands), env, firstFree);
+    }
+  }
+}
+
+/** Run call-free analysis once for a `let` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`. */
+export function xaCgLetScratchRes(vname: unknown, isfix: unknown, sreg: unknown, acc: unknown, rembnds: unknown, body: unknown, outerctx: unknown, tailo2: unknown, mod: unknown): unknown {
+  const boxed = xaFnctxXfcboxed(outerctx);
+  if (((!(xaAvlGet(vname, boxed) === null)) || al_truthy(xaAccAnyBoxedP(acc, boxed)) || al_truthy(xaBndsAnyBoxedP(rembnds, boxed)))) {
+    return null;
+  } else {
+    const wl1 = xaO2Cf2PushNontail(xaBndsRhss(rembnds, null), outerctx, null);
+    const p1 = xaEnvAddAccSibs(reverse(acc), xaFnctxXfcenv(outerctx), xaFnctxXfcfix(outerctx));
+    const nenv1 = cons(cons(vname, [0n, sreg, 0n]), head(p1));
+    const nfix1 = cons(cons(vname, isfix), tail(p1));
+    const p2 = xaEnvAddBndSibs(rembnds, nenv1, nfix1);
+    const chkctx = xaCtxWithFix(xaCtxWithEnv(outerctx, head(p2)), tail(p2));
+    const wl2 = xaO2Cf2PushSeq(body, chkctx, tailo2, wl1);
+    const selffn = ((al_truthy(tailo2) && (al_len(xaFnctxXfcbodylbl(outerctx)) > 0n)) ? xaFnctxXfcfn(outerctx) : "");
+    return xaO2CfExtLoop(wl2, selffn, true, mod, sym("safe"));
+  }
+}
+
 /** Prove it is safe to home a `let` variable in a caller-saved scratch register (`r8`/`r9`/`r11`) across remaining RHSs and body. */
 export function xaCgLetScratchOkP(vname: unknown, isfix: unknown, sreg: unknown, acc: unknown, rembnds: unknown, body: unknown, outerctx: unknown, tailo2: unknown, mod: unknown): unknown {
   if ((sreg === null)) {
     return null;
   } else {
-    const boxed = xaFnctxXfcboxed(outerctx);
-    if (((!(xaAvlGet(vname, boxed) === null)) || al_truthy(xaAccAnyBoxedP(acc, boxed)) || al_truthy(xaBndsAnyBoxedP(rembnds, boxed)))) {
+    const res = xaCgLetScratchRes(vname, isfix, sreg, acc, rembnds, body, outerctx, tailo2, mod);
+    if ((res === null)) {
+      return null;
+    } else if ((al_equal(sreg, 8n) && al_equal(res, sym("dyn-cca")))) {
       return null;
     } else {
-      const wl1 = xaO2Cf2PushNontail(xaBndsRhss(rembnds, null), outerctx, null);
-      const p1 = xaEnvAddAccSibs(reverse(acc), xaFnctxXfcenv(outerctx), xaFnctxXfcfix(outerctx));
-      const nenv1 = cons(cons(vname, [0n, sreg, 0n]), head(p1));
-      const nfix1 = cons(cons(vname, isfix), tail(p1));
-      const p2 = xaEnvAddBndSibs(rembnds, nenv1, nfix1);
-      const chkctx = xaCtxWithFix(xaCtxWithEnv(outerctx, head(p2)), tail(p2));
-      const wl2 = xaO2Cf2PushSeq(body, chkctx, tailo2, wl1);
-      const selffn = ((al_truthy(tailo2) && (al_len(xaFnctxXfcbodylbl(outerctx)) > 0n)) ? xaFnctxXfcfn(outerctx) : "");
-      const res = xaO2CfExtLoop(wl2, selffn, true, mod, sym("safe"));
-      if ((res === null)) {
-        return null;
-      } else if ((al_equal(sreg, 8n) && al_equal(res, sym("dyn-cca")))) {
-        return null;
-      } else {
-        return true;
-      }
+      return true;
     }
   }
 }
 
 /** Choose the first free caller-saved scratch register proven safe for a `let` binding across the remaining scope. */
 export function xaCgLetPickScratch(cands: unknown, vname: unknown, isfix: unknown, acc: unknown, rembnds: unknown, body: unknown, outerctx: unknown, tailo2: unknown, mod: unknown): unknown {
-  if ((cands === null)) {
+  const fp = xaPickFreeScratchPair(cands, xaFnctxXfcenv(outerctx), null);
+  const ff = head(fp);
+  const fn8 = tail(fp);
+  if ((ff === null)) {
     return null;
   } else {
-    const r = head(cands);
-    if (((xaEnvUsesRegP(xaFnctxXfcenv(outerctx), r) === null) && al_truthy(xaCgLetScratchOkP(vname, isfix, r, acc, rembnds, body, outerctx, tailo2, mod)))) {
-      return r;
+    const res = xaCgLetScratchRes(vname, isfix, ff, acc, rembnds, body, outerctx, tailo2, mod);
+    if ((res === null)) {
+      return null;
+    } else if (al_equal(res, sym("dyn-cca"))) {
+      return fn8;
     } else {
-      return xaCgLetPickScratch(tail(cands), vname, isfix, acc, rembnds, body, outerctx, tailo2, mod);
+      return ff;
     }
   }
 }
@@ -3819,42 +3848,52 @@ export function xaCgLet(args: unknown, intail: unknown, ctx: unknown, mod: unkno
   return cons(ctx3, tail(rb));
 }
 
+/** Run call-free analysis once for a `let*` binding's remaining scope, returning `nil`, `'dyn-cca`, or `'safe`. */
+export function xaCgLetstarScratchRes(vname: unknown, isfix: unknown, sreg: unknown, rembnds: unknown, body: unknown, ctx: unknown, tailo2: unknown, mod: unknown): unknown {
+  const boxed = xaFnctxXfcboxed(ctx);
+  if (((!(xaAvlGet(vname, boxed) === null)) || al_truthy(xaBndsAnyBoxedP(rembnds, boxed)))) {
+    return null;
+  } else {
+    const nenv = cons(cons(vname, [0n, sreg, 0n]), xaFnctxXfcenv(ctx));
+    const nfix = cons(cons(vname, isfix), xaFnctxXfcfix(ctx));
+    const chkctx = xaCtxWithFix(xaCtxWithEnv(ctx, nenv), nfix);
+    const wexpr = [sym("let*"), rembnds, cons(sym("progn"), body)];
+    const selffn = ((al_truthy(tailo2) && (al_len(xaFnctxXfcbodylbl(ctx)) > 0n)) ? xaFnctxXfcfn(ctx) : "");
+    return xaO2CfExtLoop([[wexpr, chkctx, tailo2]], selffn, true, mod, sym("safe"));
+  }
+}
+
 /** Prove a `let*` binding can safely live in a caller-saved scratch register across subsequent bindings and body. */
 export function xaCgLetstarScratchOkP(vname: unknown, isfix: unknown, sreg: unknown, rembnds: unknown, body: unknown, ctx: unknown, tailo2: unknown, mod: unknown): unknown {
   if ((sreg === null)) {
     return null;
   } else {
-    const boxed = xaFnctxXfcboxed(ctx);
-    if (((!(xaAvlGet(vname, boxed) === null)) || al_truthy(xaBndsAnyBoxedP(rembnds, boxed)))) {
+    const res = xaCgLetstarScratchRes(vname, isfix, sreg, rembnds, body, ctx, tailo2, mod);
+    if ((res === null)) {
+      return null;
+    } else if ((al_equal(sreg, 8n) && al_equal(res, sym("dyn-cca")))) {
       return null;
     } else {
-      const nenv = cons(cons(vname, [0n, sreg, 0n]), xaFnctxXfcenv(ctx));
-      const nfix = cons(cons(vname, isfix), xaFnctxXfcfix(ctx));
-      const chkctx = xaCtxWithFix(xaCtxWithEnv(ctx, nenv), nfix);
-      const wexpr = [sym("let*"), rembnds, cons(sym("progn"), body)];
-      const selffn = ((al_truthy(tailo2) && (al_len(xaFnctxXfcbodylbl(ctx)) > 0n)) ? xaFnctxXfcfn(ctx) : "");
-      const res = xaO2CfExtLoop([[wexpr, chkctx, tailo2]], selffn, true, mod, sym("safe"));
-      if ((res === null)) {
-        return null;
-      } else if ((al_equal(sreg, 8n) && al_equal(res, sym("dyn-cca")))) {
-        return null;
-      } else {
-        return true;
-      }
+      return true;
     }
   }
 }
 
 /** Select the first unused caller-saved scratch register proven call-free for a `let*` binding's remaining scope. */
 export function xaCgLetstarPickScratch(cands: unknown, vname: unknown, isfix: unknown, rembnds: unknown, body: unknown, ctx: unknown, tailo2: unknown, mod: unknown): unknown {
-  if ((cands === null)) {
+  const fp = xaPickFreeScratchPair(cands, xaFnctxXfcenv(ctx), null);
+  const ff = head(fp);
+  const fn8 = tail(fp);
+  if ((ff === null)) {
     return null;
   } else {
-    const r = head(cands);
-    if (((xaEnvUsesRegP(xaFnctxXfcenv(ctx), r) === null) && al_truthy(xaCgLetstarScratchOkP(vname, isfix, r, rembnds, body, ctx, tailo2, mod)))) {
-      return r;
+    const res = xaCgLetstarScratchRes(vname, isfix, ff, rembnds, body, ctx, tailo2, mod);
+    if ((res === null)) {
+      return null;
+    } else if (al_equal(res, sym("dyn-cca"))) {
+      return fn8;
     } else {
-      return xaCgLetstarPickScratch(tail(cands), vname, isfix, rembnds, body, ctx, tailo2, mod);
+      return ff;
     }
   }
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 373 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 375 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -434,128 +434,134 @@ pub fn xa_be_x64_xmm_id(rname: Val) -> Val {
 }
 
 /// Frame descriptor:
-/// (list 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
-///       stage-start saved-roots-regs saved-raw-offs raw-off-map
-///       tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
-///       prof-fid prof-off alloca-base alloca-map
-///       [pos-after-prof top-used])
-///       prof-fid prof-off alloca-base alloca-map)
+/// (vec 'x64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+///      stage-start saved-roots-regs saved-raw-offs raw-off-map
+///      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
+///      prof-fid prof-off alloca-base alloca-map
+///      pos-after-prof top-used xloc-map)
 /// Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 pub fn xa_be_x64_fr_counted_p(fr: Val) -> Val {
-    nth(1, fr)
+    al_at(fr, 1)
 }
 
 /// Frame accessor: whether the function omits push rbp / mov rbp, rsp completely.
 pub fn xa_be_x64_fr_frameless_p(fr: Val) -> Val {
-    nth(2, fr)
+    al_at(fr, 2)
 }
 
 /// Frame accessor: count of RA-assigned GC spill slots plus saved callee-root slots.
 pub fn xa_be_x64_fr_n_gc_ra(fr: Val) -> Val {
-    nth(3, fr)
+    al_at(fr, 3)
 }
 
 /// Frame accessor: peak GC-rooted call/closure/arena staging slots needed in this function.
 pub fn xa_be_x64_fr_max_stage(fr: Val) -> Val {
-    nth(4, fr)
+    al_at(fr, 4)
 }
 
 /// Frame accessor: total GC-scanned qwords pushed below rbp (RA GC slots + staging slots).
 pub fn xa_be_x64_fr_n_tot(fr: Val) -> Val {
-    nth(5, fr)
+    al_at(fr, 5)
 }
 
 /// Frame accessor: starting GC-slot index of the reusable call/closure staging area.
 pub fn xa_be_x64_fr_stage_start(fr: Val) -> Val {
-    nth(6, fr)
+    al_at(fr, 6)
 }
 
 /// Frame accessor: ordered list of callee-saved root GPR names preserved across the call.
 pub fn xa_be_x64_fr_saved_roots(fr: Val) -> Val {
-    nth(7, fr)
+    al_at(fr, 7)
 }
 
 /// Frame accessor: (reg . rbp-disp) pairs for saving callee-saved roots in uncounted frames.
 pub fn xa_be_x64_fr_saved_raw_offs(fr: Val) -> Val {
-    nth(8, fr)
+    al_at(fr, 8)
 }
 
 /// Frame accessor: map from RA raw/SIMD spill slot index to negative rbp byte displacement.
 pub fn xa_be_x64_fr_raw_map(fr: Val) -> Val {
-    nth(9, fr)
+    al_at(fr, 9)
 }
 
 /// Frame accessor: rbp offset of 16B-aligned backend scratch region tmp0.
 pub fn xa_be_x64_fr_tmp0(fr: Val) -> Val {
-    nth(10, fr)
+    al_at(fr, 10)
 }
 
 /// Frame accessor: rbp offset of 16B-aligned backend scratch region tmp1.
 pub fn xa_be_x64_fr_tmp1(fr: Val) -> Val {
-    nth(11, fr)
+    al_at(fr, 11)
 }
 
 /// Frame accessor: rbp offset of 16B-aligned backend scratch region tmp2.
 pub fn xa_be_x64_fr_tmp2(fr: Val) -> Val {
-    nth(12, fr)
+    al_at(fr, 12)
 }
 
 /// Frame accessor: rbp offset of 16B-aligned backend scratch region tmp3.
 pub fn xa_be_x64_fr_tmp3(fr: Val) -> Val {
-    nth(13, fr)
+    al_at(fr, 13)
 }
 
 /// Frame accessor: bytes to subtract from rsp below the pushed GC header+slots.
 pub fn xa_be_x64_fr_raw_sub(fr: Val) -> Val {
-    nth(14, fr)
+    al_at(fr, 14)
 }
 
 /// Frame accessor: total 16B-aligned frame bytes allocated below saved rbp.
 pub fn xa_be_x64_fr_tot_bytes(fr: Val) -> Val {
-    nth(15, fr)
+    al_at(fr, 15)
 }
 
 /// Frame accessor: map from vreg id to normalized representation (e.g. "simd", "f64", "val").
 pub fn xa_be_x64_fr_vrep_m(fr: Val) -> Val {
-    nth(16, fr)
+    al_at(fr, 16)
 }
 
 /// Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte XMM save/restore.
 pub fn xa_be_x64_fr_has_simd(fr: Val) -> Val {
-    nth(17, fr)
+    al_at(fr, 17)
 }
 
 /// Frame accessor: set of vreg ids with non-negative live intervals (filters dead defs/params).
 pub fn xa_be_x64_fr_live_m(fr: Val) -> Val {
-    nth(18, fr)
+    al_at(fr, 18)
 }
 
 /// Frame accessor: numeric profiler function id from (prof-fid N), or nil when unprofiled.
 pub fn xa_be_x64_fr_prof_fid(fr: Val) -> Val {
-    nth(19, fr)
+    al_at(fr, 19)
 }
 
 /// Frame accessor: rbp offset of the 8-byte RDTSC entry timestamp slot when profiling is enabled.
 pub fn xa_be_x64_fr_prof_off(fr: Val) -> Val {
-    nth(20, fr)
+    al_at(fr, 20)
 }
 
 /// Frame accessor: lowest negative rbp displacement anchoring l.alloca raw stack buffers.
 pub fn xa_be_x64_fr_alloca_base(fr: Val) -> Val {
-    nth(21, fr)
+    al_at(fr, 21)
 }
 
 /// Frame accessor: map from l.alloca destination vreg name to byte offset from alloca-base.
 pub fn xa_be_x64_fr_alloca_map(fr: Val) -> Val {
-    nth(22, fr)
+    al_at(fr, 22)
 }
 
+/// Frame accessor: frame byte offset immediately after the optional profiler timestamp slot.
 pub fn xa_be_x64_fr_pos_after_prof(fr: Val) -> Val {
-    nth(23, fr)
+    al_at(fr, 23)
 }
 
+/// Frame accessor: total bytes occupied by GC header and slots above the raw frame area.
 pub fn xa_be_x64_fr_top_used(fr: Val) -> Val {
-    nth(24, fr)
+    al_at(fr, 24)
+}
+
+/// Frame accessor: pre-resolved map from AIR vreg name directly to its concrete x86-64 operand.
+pub fn xa_be_x64_fr_xloc_map(fr: Val) -> Val {
+    al_at(fr, 25)
 }
 
 /// Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
@@ -1011,6 +1017,68 @@ pub fn xa_be_x64_scan_fn_frame(blks: Val, i: Val, n: Val, mx: Val, hc: Val) -> V
     }
 }
 
+/// Pre-resolve every allocated vreg's concrete x86-64 operand into a single `vname -> xloc` map once per function.
+pub fn xa_be_x64_build_xloc_map(vregs: Val, i: Val, n: Val, loc_map: Val, rmap1: Val, tmp0: Val, tmp1: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let vr = al_vec_ref(vregs, i);
+        let vid = xa_air_ra_vreg_id(vr);
+        let loc = loc_map.get(vid);
+        if loc.is_none() {
+            xa_be_x64_build_xloc_map(vregs, al_wrap((i + 1)), n, loc_map, rmap1, tmp0, tmp1, acc)
+        } else {
+            let vname = xa_air_ra_vreg_name(vr);
+            let xloc = (if stringp(loc) { {
+    let gid = xa_be_x64_gpr_id(loc);
+    if (gid >= 0) {
+        cons(sym("gpr"), gid)
+    } else {
+        let xid = xa_be_x64_xmm_id(loc);
+        if (xid >= 0) {
+            cons(sym("xmm"), xid)
+        } else {
+            None
+        }
+    }
+} } else { (if pairp(loc) { {
+    let tag = head(loc);
+    if al_eq(tag, sym("gc-slot")) {
+        cons(sym("mem"), al_wrap((-16 - al_wrap((8 * nth(1, loc))))))
+    } else if al_eq(tag, sym("raw-slot")) {
+        let off = rmap1.get(nth(1, loc));
+        if off.is_none() {
+            None
+        } else {
+            cons((if (xa_air_ra_vreg_rep(vr) == "simd") { sym("mem-simd") } else { sym("mem") }), off)
+        }
+    } else if al_eq(tag, sym("simd-slot")) {
+        let off = rmap1.get(nth(1, loc));
+        if off.is_none() {
+            None
+        } else {
+            cons(sym("mem-simd"), off)
+        }
+    } else if al_eq(tag, sym("scratch-slot")) {
+        cons(sym("mem"), tmp0)
+    } else if al_eq(tag, sym("fp-tmp")) {
+        cons(sym("mem-16tmp"), tmp0)
+    } else if al_eq(tag, sym("fp-tmp2")) {
+        cons(sym("mem-16tmp"), tmp1)
+    } else if al_eq(tag, sym("simd-tmp")) {
+        cons(sym("mem-simd"), tmp0)
+    } else if al_eq(tag, sym("simd-tmp2")) {
+        cons(sym("mem-simd"), tmp1)
+    } else {
+        None
+    }
+} } else { None }) });
+            let nacc = (if xloc.is_none() { acc } else { map_put(acc, vname, xloc) });
+            xa_be_x64_build_xloc_map(vregs, al_wrap((i + 1)), n, loc_map, rmap1, tmp0, tmp1, nacc)
+        }
+    }
+}
+
 /// Compute the complete x86-64 stack frame layout (counted vs uncounted vs frameless,
 /// GC header/slots, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area).
 pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Val, frameless_mode: Val) -> Val {
@@ -1079,7 +1147,8 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let alloca_base_rbp_off = (if al_truthy(has_alloca) { al_wrap((0 - alloca_end_pos)) } else { 0 });
     let total_below = (if al_truthy(frameless_p) { 0 } else { (if al_truthy(has_alloca) { alloca_end_pos } else { xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16) }) });
     let raw_sub = (if al_truthy(frameless_p) { 0 } else { al_wrap((total_below - top_used)) });
-    vec![sym("x64-frame"), eff_counted, frameless_p, eff_ngc_ra, max_stage, n_tot, stage_start, saved_roots, saved_raw_offs, rmap1, tmp0_off, tmp1_off, tmp2_off, tmp3_off, raw_sub, total_below, vrep_m, has_simd, live_m, prof_fid, prof_off, alloca_base_rbp_off, alloca_offs_map, pos_after_prof, top_used]
+    let xloc_map = xa_be_x64_build_xloc_map(vregs, 0, nv, loc_map, rmap1, tmp0_off, tmp1_off, HashMap::new());
+    vec![sym("x64-frame"), eff_counted, frameless_p, eff_ngc_ra, max_stage, n_tot, stage_start, saved_roots, saved_raw_offs, rmap1, tmp0_off, tmp1_off, tmp2_off, tmp3_off, raw_sub, total_below, vrep_m, has_simd, live_m, prof_fid, prof_off, alloca_base_rbp_off, alloca_offs_map, pos_after_prof, top_used, xloc_map]
 }
 
 /// Build the default x86-64 frame descriptor using conservative frameless eligibility.
@@ -1162,7 +1231,7 @@ pub fn xa_be_x64_stage_argv_off(fr: Val, argc: Val) -> Val {
 /// (list acc cold-acc cmod)
 /// Prepend one x86-64 IR instruction onto the hot code accumulator in codegen state.
 pub fn xa_be_x64_emit(ins: Val, st: Val) -> Val {
-    vec![cons(ins, nth(0, st)), nth(1, st), nth(2, st)]
+    cons(cons(ins, head(st)), tail(st))
 }
 
 /// Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
@@ -1629,31 +1698,36 @@ pub fn xa_be_x64_load_const_reg(op: Val, reg: Val, box_int_p: Val, data_map: Val
     }
 }
 
-/// Look up an AIR vreg's allocated location and resolve it to a concrete x86-64 operand.
+/// Look up an AIR vreg's pre-resolved concrete x86-64 operand in O(1), falling back to exact error diagnostics on miss.
 pub fn xa_be_x64_vreg_loc(vname: Val, loc_map: Val, vmap: Val, fr: Val) -> Val {
-    let vid = xa_sb_get_val(vname, vmap);
-    if vid.is_none() {
-        panic!("{}", concat("Unknown AIR vreg: ", vname));
+    let xloc = (al_at(fr, 25)).get(vname);
+    if (!xloc.is_none()) {
+        xloc
     } else {
-        let loc = xa_sb_get_val(vid, loc_map);
-        if loc.is_none() {
-            panic!("{}", concat("Unallocated AIR vreg: ", vname));
-        } else if stringp(loc) {
-            let gid = xa_be_x64_gpr_id(loc);
-            if (gid >= 0) {
-                cons(sym("gpr"), gid)
-            } else {
-                let xid = xa_be_x64_xmm_id(loc);
-                if (xid >= 0) {
-                    cons(sym("xmm"), xid)
-                } else {
-                    panic!("{}", concat("Unknown x64 register: ", loc));
-                }
-            }
+        let vid = xa_sb_get_val(vname, vmap);
+        if vid.is_none() {
+            panic!("{}", concat("Unknown AIR vreg: ", vname));
         } else {
-            let rep = xa_sb_get_val(vid, xa_be_x64_fr_vrep_m(fr));
-            let simd_p = ((!rep.is_none()) && (rep == "simd"));
-            xa_be_x64_resolve_loc_typed(loc, simd_p, fr)
+            let loc = xa_sb_get_val(vid, loc_map);
+            if loc.is_none() {
+                panic!("{}", concat("Unallocated AIR vreg: ", vname));
+            } else if stringp(loc) {
+                let gid = xa_be_x64_gpr_id(loc);
+                if (gid >= 0) {
+                    cons(sym("gpr"), gid)
+                } else {
+                    let xid = xa_be_x64_xmm_id(loc);
+                    if (xid >= 0) {
+                        cons(sym("xmm"), xid)
+                    } else {
+                        panic!("{}", concat("Unknown x64 register: ", loc));
+                    }
+                }
+            } else {
+                let rep = xa_sb_get_val(vid, xa_be_x64_fr_vrep_m(fr));
+                let simd_p = ((!rep.is_none()) && (rep == "simd"));
+                xa_be_x64_resolve_loc_typed(loc, simd_p, fr)
+            }
         }
     }
 }
@@ -2128,7 +2202,7 @@ pub fn xa_be_x64_build_mir(air_fn: Val, target: Val) -> Val {
     let bmap = xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, HashMap::new());
     let bpvids = xa_air_ra_bridge_blk_param_vids_loop(blocks, 0, nblks, vmap, None);
     let clo_self_vids = xa_be_x64_collect_clo_self_blks(blocks, 0, nblks, vmap, None);
-    let all_caller_clobs = xa_append_fast(xa_air_ra_tgt_scratch(target), xa_air_ra_tgt_fp(target));
+    let all_caller_clobs = xa_air_ra_tgt_all_caller(target);
     let abn_edges_m = (if ((nblks == 0) || (!(al_truthy(xa_air_ra_blocks_have_handler_p(blocks, 0, nblks))))) { HashMap::new() } else { xa_air_ra_bridge_catch_wl(xa_air_ra_q_push(0, cons(None, None)), xa_sb_put(0, true, HashMap::new()), blocks, bmap, xa_sb_put(0, None, HashMap::new()), HashMap::new()) });
     let bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, None, None, None);
     vec![xa_air_ra_mk_mfn(xa_air_fn_name(air_fn), vregs, nth(0, bres), nth(1, bres), nth(2, bres), xa_air_fn_attrs(air_fn)), vmap, vrep_m, bmap, clo_self_vids]
@@ -7596,8 +7670,8 @@ pub fn xa_be_x64_count_ops_wl(wl: Val, m: Val) -> Val {
         let tag = xa_air_v_op_tag(op);
         if al_eq(tag, sym("var")) {
             let vn = xa_air_v_op_arg1(op);
-            let c = xa_sb_get_val(vn, m);
-            xa_be_x64_count_ops_wl(rest, xa_sb_put(vn, (if c.is_none() { 1 } else { al_wrap((c + 1)) }), m))
+            let c = m.get(vn);
+            xa_be_x64_count_ops_wl(rest, map_put(m, vn, (if c.is_none() { 1 } else { al_wrap((c + 1)) })))
         } else if al_eq(tag, sym("blk-ref")) {
             xa_be_x64_count_ops_wl(xa_rev_prepend(xa_air_v_op_arg2(op), rest), m)
         } else if al_eq(tag, sym("sw-arm")) {
@@ -9556,7 +9630,7 @@ pub fn xa_be_x64_selftest() -> Val {
     let m4b_fl_ir = (if m4b_irs.is_none() { None } else { nth(1, m4b_irs) });
     let m4b_sy_ir = (if m4b_irs.is_none() { None } else { nth(2, m4b_irs) });
     let m4b_ok = (if al_truthy(m4b_sys_ok) { (if (!m4b_mod.is_none()) { (if (!al_truthy(xa_air_err_p(m4b_res))) { (if al_truthy(xa_be_x64_ir_has_op_p(m4b_al_ir, 18)) { (if al_truthy(xa_be_x64_ir_has_op_p(m4b_al_ir, 14)) { (if al_truthy(head(xa_be_x64_check_ir_opts(m4b_al_ir, None, 0, true))) { (if (!(al_truthy(xa_be_x64_ir_has_op_p(m4b_fl_ir, 18)))) { (if al_truthy(head(xa_be_x64_check_ir_opts(m4b_fl_ir, None, 0, true))) { (if al_truthy(xa_be_x64_ir_has_op_p(m4b_sy_ir, 53)) { head(xa_be_x64_check_ir_opts(m4b_sy_ir, None, 0, true)) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
-    let sh_fr = vec![sym("x64-frame"), None, None, 0, 0, 0, 0, None, None, HashMap::new(), -16, -24, -32, -40, 48, 48, HashMap::new(), None, HashMap::new(), None, 0, 0, HashMap::new()];
+    let sh_fr = vec![sym("x64-frame"), None, None, 0, 0, 0, 0, None, None, HashMap::new(), -16, -24, -32, -40, 48, 48, HashMap::new(), None, HashMap::new(), None, 0, 0, HashMap::new(), 0, 0, HashMap::new()];
     let sh_vm = xa_sb_put("a", 0, xa_sb_put("b", 1, HashMap::new()));
     let sh_lm = xa_sb_put(0, "rcx", xa_sb_put(1, "rax", HashMap::new()));
     let sh_ir = reverse(nth(0, xa_be_x64_emit_shift(57, 57, "shl", "i64", cons(sym("gpr"), 0), vec![sym("var"), "a"], vec![sym("var"), "b"], sh_lm, sh_vm, sh_fr, HashMap::new(), vec![None, None, cmod0])));

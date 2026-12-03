@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1513 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1525 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,6 +49,14 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -11328,10 +11336,10 @@ export function xaNvlLoop(stk: unknown, vals: unknown): unknown {
   }
 }
 
-/** Entry point normalizing raw vector and f64 literals only when `xa-nvl-has-vec` detects them. */
+/** Entry point normalizing raw vector and f64 literals per top-level form only when `xa-nvl-has-vec` detects them. */
 export function xaNormVecLits(forms: unknown): unknown {
   if (al_truthy(xaNvlHasVec([forms]))) {
-    return xaNvlLoop([cons(1n, forms)], null);
+    return xaNvlForms(forms);
   } else {
     return forms;
   }
@@ -26355,6 +26363,186 @@ export function xaO2ModuleShadow(names: unknown, shad: unknown): unknown {
   }
 }
 
+/** Push all elements of a vector onto the depth-check worklist at depth `d`. */
+export function xaAstDepthPushVec(v: unknown, i: unknown, d: unknown, stk: unknown): unknown {
+  if ((i < 0n)) {
+    return stk;
+  } else {
+    return xaAstDepthPushVec(v, al_wrap((i - 1n)), d, cons(cons(al_at(v, i), d), stk));
+  }
+}
+
+/**
+ * Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
+ * pushing nested pair/vector elements at depth `d + 1` onto `stk`.
+ */
+export function xaAstDepthScanList(xs: unknown, d: unknown, lim: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    const hd = head(xs);
+    if ((pairp(hd) || vecp(hd))) {
+      if ((d >= lim)) {
+        return true;
+      } else {
+        return xaAstDepthScanList(tail(xs), d, lim, cons(cons(hd, al_wrap((d + 1n))), stk));
+      }
+    } else {
+      return xaAstDepthScanList(tail(xs), d, lim, stk);
+    }
+  } else if (vecp(xs)) {
+    if ((d >= lim)) {
+      return true;
+    } else {
+      return xaAstDepthLoop(cons(cons(xs, al_wrap((d + 1n))), stk), lim);
+    }
+  } else {
+    return xaAstDepthLoop(stk, lim);
+  }
+}
+
+/** Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth. */
+export function xaAstDepthLoop(stk: unknown, lim: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const x = head(it);
+    const d = tail(it);
+    if ((d > lim)) {
+      return true;
+    } else if (pairp(x)) {
+      return xaAstDepthScanList(x, d, lim, rem);
+    } else if (vecp(x)) {
+      if ((d >= lim)) {
+        return true;
+      } else {
+        return xaAstDepthLoop(xaAstDepthPushVec(x, al_wrap((al_len(x) - 1n)), al_wrap((d + 1n)), rem), lim);
+      }
+    } else {
+      return xaAstDepthLoop(rem, lim);
+    }
+  }
+}
+
+/** Return true if `x` exceeds `lim` nesting depth (matching `pmap-vec` IPC's spine-iterative encoding). */
+export function xaAstExceedsDepthP(x: unknown, lim: unknown): unknown {
+  if ((pairp(x) || vecp(x))) {
+    return xaAstDepthLoop([cons(x, 0n)], lim);
+  } else {
+    return null;
+  }
+}
+
+/** Check whether any function body in `names` exceeds `lim` AST nesting depth before shipping `funs` across `pmap-vec`. */
+export function xaO2FunsExceedDepthP(names: unknown, funs: unknown, lim: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else {
+    const frec = xaSbGetVal(head(names), funs);
+    if (((!(frec === null)) && al_truthy(xaAstExceedsDepthP(nth(3n, frec), lim)))) {
+      return true;
+    } else {
+      return xaO2FunsExceedDepthP(tail(names), funs, lim);
+    }
+  }
+}
+
+/** Worker running `-O2` AST rewrites over one chunk of function names and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies. */
+export function xaO2RwChunkLoop(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(names);
+    const frec = xaSbGetVal(fn, funs);
+    const params = nth(2n, frec);
+    const body = nth(3n, frec);
+    const ft0 = ((typtbl === null) ? null : head(typtbl));
+    const fhit = xaSbGetVal(fn, ft0);
+    const ptypes = ((fhit === null) ? null : head(fhit));
+    const mset = nth(2n, xaAnalyzeFnBodyWith(params, body));
+    const allowbig = xaO2RawI64CtorBodyP(fn, body, typtbl);
+    const tenv0 = xaTypEnvBindParams(params, ptypes, null);
+    const sfenv0 = xaO2SfenvInitParams(params, ptypes, allowbig, mset, null);
+    const ctxinfo = [fn, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw];
+    const rw = xaO2RwFixptChg(body, params, fseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0n, null);
+    const nbody = head(rw);
+    const fchg = tail(rw);
+    const nacc = (al_truthy(fchg) ? (al_truthy(xaAstExceedsDepthP(nbody, 200n)) ? cons(cons(sym("deep"), fn), acc) : cons(cons(fn, [nth(0n, frec), nth(1n, frec), params, nbody]), acc)) : acc);
+    return xaO2RwChunkLoop(tail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, nacc);
+  }
+}
+
+/** `pmap-vec` worker entry rewriting one slice of functions under `-O2`. */
+export function xaO2RwChunkWorker(task: unknown): unknown {
+  return xaO2RwChunkLoop(nth(0n, task), nth(1n, task), nth(2n, task), nth(3n, task), nth(4n, task), nth(5n, task), nth(6n, task), nth(7n, task), nth(8n, task), nth(9n, task), null);
+}
+
+/** Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting. */
+export function xaO2SplitNamesLoop(names: unknown, remk: unknown, q: unknown, r: unknown, acc: unknown): unknown {
+  if ((remk <= 0n)) {
+    return reverse(acc);
+  } else {
+    const sz = al_wrap((q + ((r > 0n) ? 1n : 0n)));
+    const sp = xaTakeDrop(names, sz, null);
+    return xaO2SplitNamesLoop(tail(sp), al_wrap((remk - 1n)), q, ((r > 0n) ? al_wrap((r - 1n)) : 0n), cons(head(sp), acc));
+  }
+}
+
+/** Build a vector of parallel worker tasks from split function-name chunks. */
+export function xaO2MkRwTasksLoop(chunks: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, acc: unknown): unknown {
+  if ((chunks === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaO2MkRwTasksLoop(tail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, cons([head(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw], acc));
+  }
+}
+
+/** Apply one worker's `(fn . new-frec)` updates onto `funs` and collect any `(deep . fn)` names for sequential fallback. */
+export function xaO2ApplyRwUpdates(upds: unknown, funs: unknown, chg: unknown, deep: unknown): unknown {
+  if ((upds === null)) {
+    return [funs, chg, deep];
+  } else {
+    const u = head(upds);
+    if (al_eq(head(u), sym("deep"))) {
+      return xaO2ApplyRwUpdates(tail(upds), funs, true, cons(tail(u), deep));
+    } else {
+      return xaO2ApplyRwUpdates(tail(upds), xaSbPut(head(u), tail(u), funs), true, deep);
+    }
+  }
+}
+
+/** Merge all parallel `-O2` worker update lists into `funs` in deterministic chunk order, recording any deep fallback names. */
+export function xaO2MergeRwVec(resVec: unknown, idx: unknown, n: unknown, funs: unknown, chg: unknown, deep: unknown): unknown {
+  if ((idx >= n)) {
+    return [funs, chg, reverse(deep)];
+  } else {
+    const pr = xaO2ApplyRwUpdates(al_at(resVec, idx), funs, chg, deep);
+    return xaO2MergeRwVec(resVec, al_wrap((idx + 1n)), n, nth(0n, pr), nth(1n, pr), nth(2n, pr));
+  }
+}
+
+/** Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs. */
+export function xaO2RwDefunsPar(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, sb: unknown): unknown {
+  const n = xaListLen(names);
+  if (((sb === null) && (n >= 160n) && (xaO2FunsExceedDepthP(names, funs, 200n) === null))) {
+    const nw = ((n >= 640n) ? 8n : 4n);
+    const chunks = xaO2SplitNamesLoop(names, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), null);
+    const tasks = xaO2MkRwTasksLoop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, null);
+    const resVec = pmapVec(xaO2RwChunkWorker, tasks);
+    const mr = xaO2MergeRwVec(resVec, 0n, al_len(resVec), funs, null, null);
+    const funs1 = nth(0n, mr);
+    const chg1 = nth(1n, mr);
+    const deep = nth(2n, mr);
+    if ((deep === null)) {
+      return cons(funs1, chg1);
+    } else {
+      return xaO2RwDefunsLoopChg(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, chg1);
+    }
+  } else {
+    return xaO2RwDefunsLoopChg(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, null);
+  }
+}
+
 /**
  * Top-level `-O2` AST optimization driver: computes initial `totaltbl`/`noalloc`, rewrites all functions,
  * then computes final `lintbl`.
@@ -26365,7 +26553,7 @@ export function xaO2TransformMod(mod: unknown): unknown {
   const hasraw = xaO2ModHasRawStructP(mod);
   const sr0 = xaO2NoallocSeed(names, xaCmodXcmfuns(mod), hasraw, null, null);
   const noalloc0 = xaO2NoallocFixpt(tail(sr0), xaCmodXcmfuns(mod), head(sr0), hasraw);
-  const rwr = xaO2RwDefunsLoopChg(names, xaCmodXcmfuns(mod), xaCmodXcmglobs(mod), xaO2BshadFns(names, null), xaCmodTraceFn(mod), xaCmodTyptbl(mod), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, null);
+  const rwr = xaO2RwDefunsPar(names, xaCmodXcmfuns(mod), xaCmodXcmglobs(mod), xaO2BshadFns(names, null), xaCmodTraceFn(mod), xaCmodTyptbl(mod), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaCmodSandboxP(mod));
   const nfuns = head(rwr);
   const rwchg = tail(rwr);
   const v = tail(tail(tail(mod)));
