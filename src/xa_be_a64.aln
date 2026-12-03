@@ -9739,6 +9739,7 @@
     (list 'lbl "rt_perm_end") (list 'u64 0)
     (list 'lbl "rt_sym_lock") (list 'u64 0)
     (list 'lbl "rt_sym_buckets") (list 'u64 0)
+    (list 'lbl "rt_hash_seed") (list 'u64 0)
     (list 'lbl "rt_semi_size") (list 'u64 33554432)
     (list 'lbl "rt_multicore_active") (list 'u64 0)
     (list 'lbl "rt_weak_swept") (list 'u64 0)

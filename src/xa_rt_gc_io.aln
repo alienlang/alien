@@ -2048,8 +2048,12 @@
       (and-rr 9 10)
       (shr-ri 9 2)
       (or-rr 2 9)
+      (mov-rrip 9 "rt_hash_seed")
+      (xor-rr 2 9)
+      (mov-ri 11 -1800455987208640293)
+      (xor-rr 0 11)
+      (mul-r 2)
       (xor-rr 0 2)
-      (imul-rr 0 8)
       (add-ri 1 8)
       (jmp qloop))))
 

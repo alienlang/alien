@@ -4309,7 +4309,7 @@
              (xa-xao-chk-extalist (cdr xs))
              (error "Malformed XAO externs entry"))))))))
 
-;; Validate that every XAO interface item is a well-formed `(xif-meta ...)` or `(xif-sig ...)` tuple.
+;; Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
 (def xa-xao-chk-ifitems (xs)
   (cond
     ((null xs) t)
@@ -4342,6 +4342,10 @@
                                  (equal (string-downcase (str hdn)) (string-downcase (nth 1 it))))))))
             (xa-xao-chk-ifitems (cdr xs))
             (error "Malformed XAO interface sig item")))
+         ((xa-xif-item-kind-p it "xif-ustd")
+          (if (and (pairp (cdr it)) (null (cdr (cdr it))) (stringp (nth 1 it)) (> (len (nth 1 it)) 0))
+            (xa-xao-chk-ifitems (cdr xs))
+            (error "Malformed XAO interface ustd item")))
          (t (error "Unknown XAO interface item")))))))
 
 ;; Validate and unpack `(externs-alist [interface-items])`, failing closed on trailing forms or malformed items.
@@ -5260,14 +5264,18 @@
       (xa-cmod-set-typtbl mod (list ft (xa-sb-put " ?extft" (cons (cons name (cons ptypes rtype)) old) st))))
     mod))
 
-;; Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata.
+;; Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
+;; `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
 (def xa-xif-apply-sigs-loop (items ifm mod)
   (if (null items)
     mod
     (let ((it (car items)))
-      (if (xa-xif-item-kind-p it "xif-sig")
-        (xa-xif-apply-sigs-loop (cdr items) ifm (xa-xif-apply-sig-if (nth 1 it) (nth 3 it) ifm mod))
-        (xa-xif-apply-sigs-loop (cdr items) ifm mod)))))
+      (cond
+        ((xa-xif-item-kind-p it "xif-sig")
+         (xa-xif-apply-sigs-loop (cdr items) ifm (xa-xif-apply-sig-if (nth 1 it) (nth 3 it) ifm mod)))
+        ((xa-xif-item-kind-p it "xif-ustd")
+         (xa-xif-apply-sigs-loop (cdr items) ifm (xa-scan-pre-mark-user-std (nth 1 it) mod)))
+        (t (xa-xif-apply-sigs-loop (cdr items) ifm mod))))))
 
 ;; Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit.
 (def xa-xif-apply-sigs (items mod)
@@ -10446,6 +10454,7 @@
     (xa-rt-data-q "rt_perm_ptr" 0)
     (xa-rt-data-q "rt_perm_end" 0)
     (xa-rt-data-q "rt_sym_lock" 0)
+    (xa-rt-data-q "rt_hash_seed" 0)
     (xa-rt-data-q "rt_semi_size" 33554432)
     (xa-rt-data-q "rt_multicore_active" 0)
     (xa-rt-data-q "rt_weak_swept" 0)

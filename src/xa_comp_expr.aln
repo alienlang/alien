@@ -2391,16 +2391,23 @@
     (t
      (let* ((ent (car env))
             (vname (car ent)))
-       (if (null (null (xa-avl-get vname seen)))
-         (xa-o2-live-reg-mask (cdr env) remexprs seen mask)
-         (let* ((nseen (xa-avl-put vname t seen))
-                (loc (cdr ent)))
-           (if (equal (car loc) 0)
-             (let ((bit (xa-o2-reg-bit (nth 1 loc))))
-               (if (and (not (equal bit 0)) (xa-exprs-use-var-p remexprs vname))
-                 (xa-o2-live-reg-mask (cdr env) remexprs nseen (fxor mask bit))
-                 (xa-o2-live-reg-mask (cdr env) remexprs nseen mask)))
-             (xa-o2-live-reg-mask (cdr env) remexprs nseen mask))))))))
+       (cond
+         ((null (stringp vname))
+          (let ((loc (cdr ent)))
+            (if (equal (car loc) 0)
+              (xa-o2-live-reg-mask (cdr env) remexprs seen (fxor mask (xa-o2-reg-bit (nth 1 loc))))
+              (xa-o2-live-reg-mask (cdr env) remexprs seen mask))))
+         ((null (null (xa-avl-get vname seen)))
+          (xa-o2-live-reg-mask (cdr env) remexprs seen mask))
+         (t
+          (let* ((nseen (xa-avl-put vname t seen))
+                 (loc (cdr ent)))
+            (if (equal (car loc) 0)
+              (let ((bit (xa-o2-reg-bit (nth 1 loc))))
+                (if (and (not (equal bit 0)) (xa-exprs-use-var-p remexprs vname))
+                  (xa-o2-live-reg-mask (cdr env) remexprs nseen (fxor mask bit))
+                  (xa-o2-live-reg-mask (cdr env) remexprs nseen mask)))
+              (xa-o2-live-reg-mask (cdr env) remexprs nseen mask)))))))))
 
 ;; Append callee-saved registers not present in the live bitmask to the available free-register pool.
 (def xa-o2-add-dead-regs ((cands xa-comp-expr-reg-list) (mask i64) (freeregs xa-comp-expr-reg-list) (acc xa-comp-expr-reg-list)) -> xa-comp-expr-reg-list
@@ -3090,9 +3097,9 @@
                     (ent (list vname loc isfix)))
                (xa-cg-let-eval (cdr bnds) outerctx ctx2 mod2 (cons ent acc) tailo2 allowscr body)))))))))
 
-;; Insert an anonymous placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
+;; Insert an unforgeable non-string placeholder binding into the context env to prevent inner allocations from reusing a claimed register.
 (def xa-ctx-reserve-reg (ctx reg)
-  (xa-ctx-with-env ctx (cons (cons "" (list 0 reg 0)) (xa-fnctx-xfcenv ctx))))
+  (xa-ctx-with-env ctx (cons (cons '__xa_reg_rsv (list 0 reg 0)) (xa-fnctx-xfcenv ctx))))
 
 ;; Evaluate a `let` binding RHS directly into a proven-safe caller-saved scratch register and reserve it in outerctx.
 (def xa-cg-let-eval-scratch (vname rhs isfix sreg rembnds outerctx ctx mod acc tailo2 allowscr body)
@@ -3222,7 +3229,7 @@
            (nm (car ent))
            (loc (cdr ent)))
       (cond
-        ((equal nm "")
+        ((null (stringp nm))
          (if (and (equal (car loc) 0) (equal (nth 1 loc) r))
            t
            (xa-o2-reg-live-in-env-p (cdr env) r remexprs seen)))
@@ -4406,7 +4413,7 @@
     acc
     (let* ((ent (car env))
            (vname (car ent)))
-      (if (or (equal (len vname) 0) (null (null (xa-avl-get vname seen))))
+      (if (or (null (stringp vname)) (null (null (xa-avl-get vname seen))))
         (xa-env-vars-at-loc (cdr env) kind lidx seen acc)
         (let* ((nseen (xa-avl-put vname t seen))
                (vloc (cdr ent)))
@@ -10625,7 +10632,7 @@
               (r1 (xa-cg-expr e1 nil ctx mod))
               (ctx1 (xa-ctx-restore-car saved r1))
               (oldenv (xa-fnctx-xfcenv ctx1))
-              (resctx (xa-ctx-with-env ctx1 (cons (cons "" (list 0 treg 0)) oldenv)))
+              (resctx (xa-ctx-reserve-reg ctx1 treg))
               (m1 (xa-emit (cdr r1) (mov-rr treg 0)))
               (r2ev (xa-cg-expr e2 nil resctx m1))
               (ctx2 (xa-ctx-with-env (xa-ctx-restore-car saved r2ev) oldenv))

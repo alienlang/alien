@@ -411,7 +411,7 @@ function xaRtEmitHashLowerStepOnto(mix_lbl, acc) {
 /** Hash 8 pure-ASCII bytes per iteration using branchless SWAR A-Z lowercasing (falls back to byte loop if high bit set). */
 function xaRtEmitHashLowerSwarOnto(pfx, acc) {
   const qloop = (pfx + "_qloop");
-  return xaAsm(acc, label(qloop), movRr(9n, 6n), subRr(9n, 1n), cmpRi(9n, 8n), jcc("b", (pfx + "_loop")), movRr(2n, 7n), addRr(2n, 1n), movRm(2n, 2n, 0n), testRr(2n, 10n), jcc("ne", (pfx + "_bchunk")), movRi(9n, 4557430888798830399n), addRr(9n, 2n), movRi(11n, 2676586395008836901n), addRr(11n, 2n), xorRr(9n, 11n), andRr(9n, 10n), shrRi(9n, 2n), orRr(2n, 9n), xorRr(0n, 2n), imulRr(0n, 8n), addRi(1n, 8n), jmp(qloop));
+  return xaAsm(acc, label(qloop), movRr(9n, 6n), subRr(9n, 1n), cmpRi(9n, 8n), jcc("b", (pfx + "_loop")), movRr(2n, 7n), addRr(2n, 1n), movRm(2n, 2n, 0n), testRr(2n, 10n), jcc("ne", (pfx + "_bchunk")), movRi(9n, 4557430888798830399n), addRr(9n, 2n), movRi(11n, 2676586395008836901n), addRr(11n, 2n), xorRr(9n, 11n), andRr(9n, 10n), shrRi(9n, 2n), orRr(2n, 9n), movRrip(9n, "rt_hash_seed"), xorRr(2n, 9n), movRi(11n, -1800455987208640293n), xorRr(0n, 11n), mulR(2n), xorRr(0n, 2n), addRi(1n, 8n), jmp(qloop));
 }
 
 /** Byte-by-byte fallback for an 8-byte chunk containing non-ASCII bytes (>=0x80) during case-insensitive symbol hashing. */
