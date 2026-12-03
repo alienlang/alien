@@ -6,10 +6,10 @@
 --   * 61-bit signed low-tagged fixnums (`BitVec 61` <-> `UInt64` low-tag `0` machine words)
 --   * Arbitrary-precision canonical bignums (`Int` outside `[-2^60, 2^60 - 1]`)
 --   * Dynamic truthiness (`nil` is the sole falsy value)
---   * Partial evaluation with explicit runtime traps (`EvalRes := ok | trap`)
+--   * Partial evaluation with multi-value returns and explicit runtime traps (`EvalRes := ok | mv | trap`)
 --   * Strict left-to-right call-by-value effect traces (`TraceRes`)
 --   * Structural list semantics for `reverse`, `append`, `cons`, `car`, and `cdr`
---   * Five explicit counterexamples certifying why removed/hardened rules are unsound unguarded
+--   * Explicit counterexamples certifying why removed/hardened rules are unsound unguarded
 
 /- Each line records the compiled patterns and directional guards inspected
    alongside the proofs. make verify compares them against the native optimizer.
@@ -65,9 +65,9 @@ BEGIN BUILTIN LAW DEFINITIONS
 (and-false nil (x) (papp and ((plit) (pvar . x))) (plit) nil nil nil nil)
 (or-false nil (x) (papp or ((plit) (pvar . x))) (pvar . x) nil nil nil nil)
 (or-true nil (x) (papp or ((plit . t) (pvar . x))) (plit . t) nil nil nil nil)
-(append-nil-l nil (xs) (papp append ((plit) (pvar . xs))) (pvar . xs) nil nil nil nil)
-(car-cons nil (a b) (papp car ((papp cons ((pvar . a) (pvar . b))))) (pvar . a) (b) nil ((b . total)) nil)
-(cdr-cons nil (a b) (papp cdr ((papp cons ((pvar . a) (pvar . b))))) (pvar . b) (a) nil ((a . total)) nil)
+(append-nil-l nil (xs) (papp append ((plit) (pvar . xs))) (pvar . xs) nil nil ((xs . total)) nil)
+(car-cons nil (a b) (papp car ((papp cons ((pvar . a) (pvar . b))))) (pvar . a) (b) nil ((a . total) (b . total)) nil)
+(cdr-cons nil (a b) (papp cdr ((papp cons ((pvar . a) (pvar . b))))) (pvar . b) (a) nil ((a . total) (b . total)) nil)
 END BUILTIN LAW DEFINITIONS
 -/
 
@@ -472,11 +472,21 @@ def asInt? : OptVal → Option Int
   | .big n => some n
   | _      => none
 
-/-- Partial evaluation result: either normal value `.ok v` or runtime trap `.trap`. -/
+/-- Partial evaluation result:
+    * `.ok v`          -- normal single-value return `v`
+    * `.mv v1 v2 rest` -- normal multi-value return `[v1, v2, ...rest]` (`≥ 2` values)
+    * `.trap`          -- runtime trap -/
 inductive EvalRes where
   | ok   : OptVal → EvalRes
+  | mv   : OptVal → OptVal → List OptVal → EvalRes
   | trap : EvalRes
   deriving DecidableEq, Repr
+
+/-- Primary value of a non-trapping `EvalRes` (strict call-argument truncation). -/
+@[simp] def EvalRes.primary? : EvalRes → Option OptVal
+  | .ok v     => some v
+  | .mv v _ _ => some v
+  | .trap     => none
 
 /-- Value predicates matching `tools/xa_opt.aln` type/totality guards. -/
 @[simp] def isFixVal : OptVal → Prop
@@ -494,14 +504,17 @@ inductive isProperList : OptVal → Prop where
   | nil  : isProperList .nil
   | cons : ∀ (a d : OptVal), isProperList d → isProperList (.pair a d)
 
-/-- Partial-result guard predicates corresponding 1-to-1 to `xao-expr-satisfies-req-p`. -/
+/-- Partial-result guard predicates corresponding 1-to-1 to `xao-expr-satisfies-req-p`.
+    Multi-value `.mv` results are excluded from every single-value guard predicate. -/
 @[simp] def isIntRes : EvalRes → Prop
-  | .ok v => isIntVal v
-  | .trap => True
+  | .ok v     => isIntVal v
+  | .mv _ _ _ => False
+  | .trap     => True
 
 @[simp] def isFixRes : EvalRes → Prop
-  | .ok v => isFixVal v
-  | .trap => True
+  | .ok v     => isFixVal v
+  | .mv _ _ _ => False
+  | .trap     => True
 
 @[simp] def isTotalIntRes (r : EvalRes) : Prop :=
   ∃ v, r = .ok v ∧ isIntVal v
@@ -510,8 +523,9 @@ inductive isProperList : OptVal → Prop where
   ∃ v : BitVec 61, r = .ok (.fix v)
 
 @[simp] def isListRes : EvalRes → Prop
-  | .ok v => isProperList v
-  | .trap => True
+  | .ok v     => isProperList v
+  | .mv _ _ _ => False
+  | .trap     => True
 
 @[simp] def isTotalRes (r : EvalRes) : Prop :=
   ∃ v, r = .ok v
@@ -521,118 +535,145 @@ inductive isProperList : OptVal → Prop where
   | .nil => false
   | _    => true
 
-/-- Exact Alien `not` primitive (`nil -> t`, anything else -> `nil`). -/
-@[simp] def evalNot : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok v => .ok (if isTruthyBool v then .nil else .tVal)
+/-- Exact Alien `not` primitive (`nil -> t`, anything else -> `nil`, truncates multi-value arg). -/
+@[simp] def evalNot (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | none => .trap
+  | some v => .ok (if isTruthyBool v then .nil else .tVal)
 
 /-- Exact arbitrary-precision integer operators `+`, `-`, `*` (`rt_add2`/`rt_sub2`/`rt_mul2`). -/
-@[simp] def evalAdd : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalAdd (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (ofInt (x + y))
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalSub : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalSub (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (ofInt (x - y))
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalMul : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalMul (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (ofInt (x * y))
     | _, _ => .trap
+  | _, _ => .trap
 
 /-- Exact 61-bit wrapping fixnum operators (`rt_b_fx_*`, trapping on non-fixnums incl. bignums). -/
-@[simp] def evalFxAdd : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (a + b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxAdd (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (a + b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxSub : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (a - b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxSub (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (a - b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxMul : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (a * b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxMul (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (a * b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxAnd : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (a &&& b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxAnd (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (a &&& b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxOr : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (a ||| b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxOr (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (a ||| b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxXor : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (a ^^^ b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxXor (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (a ^^^ b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxShl : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (fxShl61 a b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxShl (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (fxShl61 a b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxShr : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (.fix (fxShr61 a b))
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxShr (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (.fix (fxShr61 a b))
+    | _, _ => .trap
+  | _, _ => .trap
 
-/-- Lazy short-circuit control & boolean forms (`if`, `and`, `or`). -/
+/-- Lazy short-circuit control & boolean forms (`if`, `and`, `or`), preserving multi-value returns. -/
 @[simp] def evalIf (c tBranch eBranch : EvalRes) : EvalRes :=
   match c with
   | .trap => .trap
   | .ok v => if isTruthyBool v then tBranch else eBranch
+  | .mv v _ _ => if isTruthyBool v then tBranch else eBranch
 
 @[simp] def evalAnd (a b : EvalRes) : EvalRes :=
   match a with
   | .trap => .trap
   | .ok v => if isTruthyBool v then b else .ok .nil
+  | .mv v _ _ => if isTruthyBool v then b else .ok .nil
 
 @[simp] def evalOr (a b : EvalRes) : EvalRes :=
   match a with
   | .trap => .trap
   | .ok v => if isTruthyBool v then .ok v else b
+  | .mv v v2 rest => if isTruthyBool v then .mv v v2 rest else b
 
-/-- Exact list primitives matching `src/xa_rt_prims.aln` (`rt_b_cons`/`car`/`cdr`/`reverse`/`append`). -/
-@[simp] def evalCons : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b => .ok (.pair a b)
+/-- Exact list primitives matching `src/xa_rt_prims.aln` (`rt_b_cons`/`car`/`cdr`/`reverse`/`append`).
+    Strict call arguments truncate multi-value inputs to their primary value. -/
+@[simp] def evalCons (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b => .ok (.pair a b)
+  | _, _ => .trap
 
-@[simp] def evalCar : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok .nil => .ok .nil
-  | .ok (.pair a _) => .ok a
-  | .ok _ => .trap
+@[simp] def evalCar (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | some v =>
+    match v with
+    | .nil => .ok .nil
+    | .pair a _ => .ok a
+    | _ => .trap
+  | none => .trap
 
-@[simp] def evalCdr : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok .nil => .ok .nil
-  | .ok (.pair _ b) => .ok b
-  | .ok _ => .trap
+@[simp] def evalCdr (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | some v =>
+    match v with
+    | .nil => .ok .nil
+    | .pair _ b => .ok b
+    | _ => .trap
+  | none => .trap
 
 /-- Exact `rt_b_reverse` loop: walks pairs pushing `car` onto `acc`, stops on any non-pair. -/
 def valRevAppend : OptVal → OptVal → OptVal
@@ -646,14 +687,15 @@ def valRevAppend : OptVal → OptVal → OptVal
 @[simp] def valAppend (a b : OptVal) : OptVal :=
   valRevAppend (valReverse a) b
 
-@[simp] def evalReverse : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok xs => .ok (valReverse xs)
+@[simp] def evalReverse (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | none => .trap
+  | some xs => .ok (valReverse xs)
 
-@[simp] def evalAppend : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b => .ok (valAppend a b)
+@[simp] def evalAppend (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b => .ok (valAppend a b)
+  | _, _ => .trap
 
 
 /-! ============================================================================
@@ -745,6 +787,7 @@ private theorem valReverse_reverse_proper {xs : OptVal} (hxs : isProperList xs) 
 theorem isIntRes_of_isFixRes {r : EvalRes} (h : isFixRes r) : isIntRes r := by
   cases r with
   | trap => trivial
+  | mv _ _ _ => exact False.elim h
   | ok v => cases v <;> simp [isFixRes, isFixVal, isIntRes, isIntVal] at h ⊢
 
 /-- Law 1 (`add-zero-r`): `(+ x 0) -> x` when `x : fix`. -/
@@ -752,66 +795,71 @@ theorem law_add_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalAdd rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨n, has, hof⟩
-    simp only [evalAdd, has, asInt_ofFix0, Int.add_zero, hof]
+    simp only [evalAdd, EvalRes.primary?, has, asInt_ofFix0, Int.add_zero, hof]
 
 /-- Law 2 (`add-zero-l`): `(+ 0 x) -> x` when `x : fix`. -/
 theorem law_add_zero_l_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalAdd (.ok (ofFix 0)) rx = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨n, has, hof⟩
-    simp only [evalAdd, has, asInt_ofFix0, Int.zero_add, hof]
+    simp only [evalAdd, EvalRes.primary?, has, asInt_ofFix0, Int.zero_add, hof]
 
 /-- Law 3 (`sub-zero-r`): `(- x 0) -> x` when `x : fix`. -/
 theorem law_sub_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalSub rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨n, has, hof⟩
-    simp only [evalSub, has, asInt_ofFix0, Int.sub_zero, hof]
+    simp only [evalSub, EvalRes.primary?, has, asInt_ofFix0, Int.sub_zero, hof]
 
 /-- Law 4 (`sub-self`): `(- x x) -> 0` when `x` is pure & `total-int`. -/
 theorem law_sub_self_sound (rx : EvalRes) (hx : isTotalIntRes rx) :
     evalSub rx rx = .ok (ofFix 0) := by
   rcases hx with ⟨v, rfl, hv⟩
   rcases ofInt_asInt_id hv with ⟨n, has, _⟩
-  simp only [evalSub, has, Int.sub_self, ofInt_zero]
+  simp only [evalSub, EvalRes.primary?, has, Int.sub_self, ofInt_zero]
 
 /-- Law 5 (`mul-one-r`): `(* x 1) -> x` when `x : fix`. -/
 theorem law_mul_one_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalMul rx (.ok (ofFix 1)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨n, has, hof⟩
-    simp only [evalMul, has, asInt_ofFix1, Int.mul_one, hof]
+    simp only [evalMul, EvalRes.primary?, has, asInt_ofFix1, Int.mul_one, hof]
 
 /-- Law 6 (`mul-one-l`): `(* 1 x) -> x` when `x : fix`. -/
 theorem law_mul_one_l_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalMul (.ok (ofFix 1)) rx = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨n, has, hof⟩
-    simp only [evalMul, has, asInt_ofFix1, Int.one_mul, hof]
+    simp only [evalMul, EvalRes.primary?, has, asInt_ofFix1, Int.one_mul, hof]
 
 /-- Law 7 (`mul-zero-r`): `(* x 0) -> 0` when `x` is pure & `total-int`. -/
 theorem law_mul_zero_r_sound (rx : EvalRes) (hx : isTotalIntRes rx) :
     evalMul rx (.ok (ofFix 0)) = .ok (ofFix 0) := by
   rcases hx with ⟨v, rfl, hv⟩
   rcases ofInt_asInt_id hv with ⟨n, has, _⟩
-  simp only [evalMul, has, asInt_ofFix0, Int.mul_zero, ofInt_zero]
+  simp only [evalMul, EvalRes.primary?, has, asInt_ofFix0, Int.mul_zero, ofInt_zero]
 
 /-- Law 8 (`mul-zero-l`): `(* 0 x) -> 0` when `x` is pure & `total-int`. -/
 theorem law_mul_zero_l_sound (rx : EvalRes) (hx : isTotalIntRes rx) :
     evalMul (.ok (ofFix 0)) rx = .ok (ofFix 0) := by
   rcases hx with ⟨v, rfl, hv⟩
   rcases ofInt_asInt_id hv with ⟨n, has, _⟩
-  simp only [evalMul, has, asInt_ofFix0, Int.zero_mul, ofInt_zero]
+  simp only [evalMul, EvalRes.primary?, has, asInt_ofFix0, Int.zero_mul, ofInt_zero]
 
 /-- Law 9 (`add-sub-cancel`): `(+ (- x y) y) -> x` when `x : fix` and `y` is pure & `total-int`. -/
 theorem law_add_sub_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : isTotalIntRes ry) :
@@ -820,9 +868,10 @@ theorem law_add_sub_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : isTo
   rcases ofInt_asInt_id hvy with ⟨ny, hasy, _⟩
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok vx =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨nx, hasx, hofx⟩
-    simp only [evalSub, evalAdd, hasx, hasy, asInt_ofInt]
+    simp only [evalSub, evalAdd, EvalRes.primary?, hasx, hasy, asInt_ofInt]
     have hcancel : nx - ny + ny = nx := by omega
     rw [hcancel, hofx]
 
@@ -833,9 +882,10 @@ theorem law_sub_add_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : isTo
   rcases ofInt_asInt_id hvy with ⟨ny, hasy, _⟩
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok vx =>
     rcases ofInt_asInt_id (isIntRes_of_isFixRes hx) with ⟨nx, hasx, hofx⟩
-    simp only [evalSub, evalAdd, hasx, hasy, asInt_ofInt]
+    simp only [evalSub, evalAdd, EvalRes.primary?, hasx, hasy, asInt_ofInt]
     have hcancel : nx + ny - ny = nx := by omega
     rw [hcancel, hofx]
 
@@ -849,6 +899,7 @@ theorem law_fxadd_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxAdd rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxAdd, ofFix]
@@ -859,6 +910,7 @@ theorem law_fxadd_zero_l_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxAdd (.ok (ofFix 0)) rx = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxAdd, ofFix]
@@ -869,6 +921,7 @@ theorem law_fxsub_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxSub rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxSub, ofFix]
@@ -886,10 +939,11 @@ theorem law_fxadd_sub_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : is
   rcases hy with ⟨byv, rfl⟩
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok vx =>
     cases vx with
     | fix bx =>
-      simp only [evalFxSub, evalFxAdd, bv61_sub_add_cancel]
+      simp only [evalFxSub, evalFxAdd, EvalRes.primary?, bv61_sub_add_cancel]
     | _ => simp [isFixRes, isFixVal] at hx
 
 /-- Law 16 (`fxsub-add-cancel`): `(fx- (fx+ x y) y) -> x` when `x : fix`, `y` pure & `total-fix`. -/
@@ -898,10 +952,11 @@ theorem law_fxsub_add_cancel_sound (rx ry : EvalRes) (hx : isFixRes rx) (hy : is
   rcases hy with ⟨byv, rfl⟩
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok vx =>
     cases vx with
     | fix bx =>
-      simp only [evalFxAdd, evalFxSub, bv61_add_sub_cancel]
+      simp only [evalFxAdd, evalFxSub, EvalRes.primary?, bv61_add_sub_cancel]
     | _ => simp [isFixRes, isFixVal] at hx
 
 /-- Law 17 (`fxmul-one-r`): `(fx* x 1) -> x` when `x : fix`. -/
@@ -909,6 +964,7 @@ theorem law_fxmul_one_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxMul rx (.ok (ofFix 1)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxMul, ofFix]
@@ -919,6 +975,7 @@ theorem law_fxmul_one_l_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxMul (.ok (ofFix 1)) rx = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxMul, ofFix]
@@ -943,7 +1000,11 @@ theorem law_fxmul_2_r_sound (rx : EvalRes) :
   | trap => rfl
   | ok v =>
     cases v with
-    | fix bv => simp only [evalFxMul, evalFxShl, ofFix, bv61_mul_2]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix, bv61_mul_2]
+    | _ => rfl
+  | mv v _ _ =>
+    cases v with
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix, bv61_mul_2]
     | _ => rfl
 
 /-- Law 22 (`fxmul-4-r`): `(fx* x 4) -> (fxshl x 2)` unconditionally for ALL `EvalRes`. -/
@@ -953,7 +1014,11 @@ theorem law_fxmul_4_r_sound (rx : EvalRes) :
   | trap => rfl
   | ok v =>
     cases v with
-    | fix bv => simp only [evalFxMul, evalFxShl, ofFix, bv61_mul_4]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix, bv61_mul_4]
+    | _ => rfl
+  | mv v _ _ =>
+    cases v with
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix, bv61_mul_4]
     | _ => rfl
 
 /-- Law 23 (`fxmul-8-r`): `(fx* x 8) -> (fxshl x 3)` unconditionally for ALL `EvalRes`. -/
@@ -963,7 +1028,11 @@ theorem law_fxmul_8_r_sound (rx : EvalRes) :
   | trap => rfl
   | ok v =>
     cases v with
-    | fix bv => simp only [evalFxMul, evalFxShl, ofFix, bv61_mul_8]
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix, bv61_mul_8]
+    | _ => rfl
+  | mv v _ _ =>
+    cases v with
+    | fix bv => simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix, bv61_mul_8]
     | _ => rfl
 
 /-- Law 24 (`fxmul-2-l`): `(fx* 2 x) -> (fxshl x 1)` unconditionally for ALL `EvalRes`. -/
@@ -974,7 +1043,13 @@ theorem law_fxmul_2_l_sound (rx : EvalRes) :
   | ok v =>
     cases v with
     | fix bv =>
-      simp only [evalFxMul, evalFxShl, ofFix]
+      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
+      rw [BitVec.mul_comm, bv61_mul_2]
+    | _ => rfl
+  | mv v _ _ =>
+    cases v with
+    | fix bv =>
+      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
       rw [BitVec.mul_comm, bv61_mul_2]
     | _ => rfl
 
@@ -986,7 +1061,13 @@ theorem law_fxmul_4_l_sound (rx : EvalRes) :
   | ok v =>
     cases v with
     | fix bv =>
-      simp only [evalFxMul, evalFxShl, ofFix]
+      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
+      rw [BitVec.mul_comm, bv61_mul_4]
+    | _ => rfl
+  | mv v _ _ =>
+    cases v with
+    | fix bv =>
+      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
       rw [BitVec.mul_comm, bv61_mul_4]
     | _ => rfl
 
@@ -998,7 +1079,13 @@ theorem law_fxmul_8_l_sound (rx : EvalRes) :
   | ok v =>
     cases v with
     | fix bv =>
-      simp only [evalFxMul, evalFxShl, ofFix]
+      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
+      rw [BitVec.mul_comm, bv61_mul_8]
+    | _ => rfl
+  | mv v _ _ =>
+    cases v with
+    | fix bv =>
+      simp only [evalFxMul, evalFxShl, EvalRes.primary?, ofFix]
       rw [BitVec.mul_comm, bv61_mul_8]
     | _ => rfl
 
@@ -1019,6 +1106,7 @@ theorem law_fxor_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxOr rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxOr, ofFix]
@@ -1029,6 +1117,7 @@ theorem law_fxor_zero_l_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxOr (.ok (ofFix 0)) rx = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxOr, ofFix]
@@ -1039,6 +1128,7 @@ theorem law_fxxor_zero_r_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxXor rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxXor, ofFix]
@@ -1049,6 +1139,7 @@ theorem law_fxxor_zero_l_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxXor (.ok (ofFix 0)) rx = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv => simp [evalFxXor, ofFix]
@@ -1065,11 +1156,12 @@ theorem law_fxshl_zero_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxShl rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv =>
       have h0 : (BitVec.ofInt 61 0).toNat % 64 = 0 := by decide
-      simp only [evalFxShl, fxShl61, ofFix, h0, BitVec.shiftLeft_zero]
+      simp only [evalFxShl, EvalRes.primary?, fxShl61, ofFix, h0, BitVec.shiftLeft_zero]
     | _ => simp [isFixRes, isFixVal] at hx
 
 /-- Law 35 (`fxshr-zero`): `(fxshr x 0) -> x` when `x : fix`. -/
@@ -1077,11 +1169,12 @@ theorem law_fxshr_zero_sound (rx : EvalRes) (hx : isFixRes rx) :
     evalFxShr rx (.ok (ofFix 0)) = rx := by
   cases rx with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hx
   | ok v =>
     cases v with
     | fix bv =>
       have h0 : (BitVec.ofInt 61 0).toNat % 64 = 0 := by decide
-      simp only [evalFxShr, fxShr61, ofFix, h0, BitVec.sshiftRight_zero]
+      simp only [evalFxShr, EvalRes.primary?, fxShr61, ofFix, h0, BitVec.sshiftRight_zero]
     | _ => simp [isFixRes, isFixVal] at hx
 
 
@@ -1215,8 +1308,9 @@ theorem reverse_reverse_structural (rxs : EvalRes) (hxs : isListRes rxs) :
     evalReverse (evalReverse rxs) = rxs := by
   cases rxs with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hxs
   | ok xs =>
-    simp only [evalReverse, valReverse_reverse_proper hxs]
+    simp only [evalReverse, EvalRes.primary?, valReverse_reverse_proper hxs]
 
 /-- Appending nil preserves structural equality and allocates a fresh
     spine for a nonempty list. This lemma supports the structural model. -/
@@ -1224,28 +1318,30 @@ theorem append_nil_right_structural (rxs : EvalRes) (hxs : isListRes rxs) :
     evalAppend rxs (.ok .nil) = rxs := by
   cases rxs with
   | trap => rfl
+  | mv _ _ _ => exact False.elim hxs
   | ok xs =>
-    simp only [evalAppend, valAppend]
+    simp only [evalAppend, EvalRes.primary?, valAppend]
     exact congrArg EvalRes.ok (valReverse_reverse_proper hxs)
 
-/-- Law 51 (`append-nil-l`): `(append nil xs) -> xs` unconditionally for ALL `EvalRes`. -/
-theorem law_append_nil_l_sound (rxs : EvalRes) :
+/-- Law 51 (`append-nil-l`): `(append nil xs) -> xs` when `xs` is `total` (single-value). -/
+theorem law_append_nil_l_sound (rxs : EvalRes) (hxs : isTotalRes rxs) :
     evalAppend (.ok .nil) rxs = rxs := by
-  cases rxs with
-  | trap => rfl
-  | ok xs => rfl
+  rcases hxs with ⟨vxs, rfl⟩
+  rfl
 
-/-- Law 52 (`car-cons`): `(car (cons a b)) -> a` when `b` is pure & `total`. -/
-theorem law_car_cons_sound (ra rb : EvalRes) (hb : isTotalRes rb) :
+/-- Law 52 (`car-cons`): `(car (cons a b)) -> a` when `a` is `total` (single-value) and `b` is pure & `total`. -/
+theorem law_car_cons_sound (ra rb : EvalRes) (ha : isTotalRes ra) (hb : isTotalRes rb) :
     evalCar (evalCons ra rb) = ra := by
+  rcases ha with ⟨va, rfl⟩
   rcases hb with ⟨vb, rfl⟩
-  cases ra <;> rfl
+  rfl
 
-/-- Law 53 (`cdr-cons`): `(cdr (cons a b)) -> b` when `a` is pure & `total`. -/
-theorem law_cdr_cons_sound (ra rb : EvalRes) (ha : isTotalRes ra) :
+/-- Law 53 (`cdr-cons`): `(cdr (cons a b)) -> b` when `a` is pure & `total` and `b` is `total` (single-value). -/
+theorem law_cdr_cons_sound (ra rb : EvalRes) (ha : isTotalRes ra) (hb : isTotalRes rb) :
     evalCdr (evalCons ra rb) = rb := by
   rcases ha with ⟨va, rfl⟩
-  cases rb <;> rfl
+  rcases hb with ⟨vb, rfl⟩
+  rfl
 
 
 /-! ============================================================================
@@ -1262,12 +1358,12 @@ structure TraceRes where
 
 /-- Strict left-to-right evaluation of binary `fx+` with observable effect traces. -/
 @[simp] def evalTraceFxAdd (a b : TraceRes) : TraceRes :=
-  match a.res with
-  | .trap => { trace := a.trace, res := .trap }
-  | .ok va =>
-    match b.res with
-    | .trap => { trace := a.trace ++ b.trace, res := .trap }
-    | .ok vb =>
+  match a.res.primary? with
+  | none => { trace := a.trace, res := .trap }
+  | some va =>
+    match b.res.primary? with
+    | none => { trace := a.trace ++ b.trace, res := .trap }
+    | some vb =>
       { trace := a.trace ++ b.trace, res := evalFxAdd (.ok va) (.ok vb) }
 
 /-- Counterexample 1: `(not (not x)) -> x` is UNSOUND because `(not (not 42)) = t ≠ 42`. -/
@@ -1321,111 +1417,155 @@ theorem counterexample_comm_trap_order_unsound :
     evalTraceFxAdd x y ≠ evalTraceFxAdd y x := by
   decide
 
+/-- Counterexample 8 (R5-5): Unguarded `(append nil xs) -> xs` is UNSOUND on multi-value returns
+    `(values 10 20)`: `append` truncates its argument to primary value `10`, whereas `xs` returns `(10, 20)`. -/
+theorem counterexample_append_nil_l_mv_unsound :
+    evalAppend (.ok .nil) (.mv (ofFix 10) (ofFix 20) []) ≠ .mv (ofFix 10) (ofFix 20) [] := by
+  decide
+
+/-- Counterexample 9 (R5-5): Unguarded `(car (cons a b)) -> a` is UNSOUND when `a` returns multiple values
+    `(values 10 20)`: `cons` truncates `a` to primary value `10`, whereas `a` returns `(10, 20)`. -/
+theorem counterexample_car_cons_mv_unsound :
+    evalCar (evalCons (.mv (ofFix 10) (ofFix 20) []) (.ok (ofFix 1))) ≠ .mv (ofFix 10) (ofFix 20) [] := by
+  decide
+
+/-- Counterexample 10 (R5-5): Unguarded `(cdr (cons a b)) -> b` is UNSOUND when `b` returns multiple values
+    `(values 10 20)`: `cons` truncates `b` to primary value `10`, whereas `b` returns `(10, 20)`. -/
+theorem counterexample_cdr_cons_mv_unsound :
+    evalCdr (evalCons (.ok (ofFix 1)) (.mv (ofFix 10) (ofFix 20) [])) ≠ .mv (ofFix 10) (ofFix 20) [] := by
+  decide
+
 
 /-! ============================================================================
     Section 9b: Proof-Carrying Certificate Helpers & Certified 53-Law Manifest
     ============================================================================ -/
 
 /-- Exact comparison and type-predicate evaluators on `EvalRes` for proof-carrying certificates. -/
-@[simp] def evalFxLt : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (if a.toInt < b.toInt then .tVal else .nil)
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxLt (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (if a.toInt < b.toInt then .tVal else .nil)
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxGt : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (if a.toInt > b.toInt then .tVal else .nil)
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxGt (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (if a.toInt > b.toInt then .tVal else .nil)
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxLe : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (if a.toInt ≤ b.toInt then .tVal else .nil)
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxLe (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (if a.toInt ≤ b.toInt then .tVal else .nil)
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxGe : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (if a.toInt ≥ b.toInt then .tVal else .nil)
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxGe (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (if a.toInt ≥ b.toInt then .tVal else .nil)
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalFxEq : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok (.fix a), .ok (.fix b) => .ok (if a = b then .tVal else .nil)
-  | .ok _, .ok _ => .trap
+@[simp] def evalFxEq (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some va, some vb =>
+    match va, vb with
+    | .fix a, .fix b => .ok (if a = b then .tVal else .nil)
+    | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalLt : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalLt (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (if x < y then .tVal else .nil)
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalGt : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalGt (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (if x > y then .tVal else .nil)
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalLe : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalLe (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (if x ≤ y then .tVal else .nil)
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalGe : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalGe (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (if x ≥ y then .tVal else .nil)
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalNumEq : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b =>
+@[simp] def evalNumEq (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b =>
     match asInt? a, asInt? b with
     | some x, some y => .ok (if x = y then .tVal else .nil)
     | _, _ => .trap
+  | _, _ => .trap
 
-@[simp] def evalNull : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok .nil => .ok .tVal
-  | .ok _ => .ok .nil
+@[simp] def evalNull (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | some .nil => .ok .tVal
+  | some _ => .ok .nil
+  | none => .trap
 
-@[simp] def evalPairp : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok (.pair _ _) => .ok .tVal
-  | .ok _ => .ok .nil
+@[simp] def evalPairp (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | some (.pair _ _) => .ok .tVal
+  | some _ => .ok .nil
+  | none => .trap
 
-@[simp] def evalNumberp : EvalRes → EvalRes
-  | .trap => .trap
-  | .ok (.fix _) => .ok .tVal
-  | .ok (.big _) => .ok .tVal
-  | .ok _ => .ok .nil
+@[simp] def evalNumberp (r : EvalRes) : EvalRes :=
+  match r.primary? with
+  | some (.fix _) => .ok .tVal
+  | some (.big _) => .ok .tVal
+  | some _ => .ok .nil
+  | none => .trap
 
-@[simp] def evalEqual : EvalRes → EvalRes → EvalRes
-  | .trap, _ => .trap
-  | .ok _, .trap => .trap
-  | .ok a, .ok b => .ok (if a = b then .tVal else .nil)
+@[simp] def evalEqual (ra rb : EvalRes) : EvalRes :=
+  match ra.primary?, rb.primary? with
+  | some a, some b => .ok (if a = b then .tVal else .nil)
+  | _, _ => .trap
 
-/-- Strict call-by-value `let` combinator for exact first-order congruence in proof certificates. -/
+/-- Strict call-by-value `let` combinator for exact first-order congruence in proof certificates.
+    Truncates a multi-value RHS to its primary value, matching compiled Alien `let`/`let*`. -/
 def evalLet : EvalRes → (OptVal → EvalRes) → EvalRes
   | .trap, _ => .trap
   | .ok v, k => k v
+  | .mv v _ _, k => k v
 
 /-- Strictness of `evalLet`: a trapping RHS traps immediately without invoking the body `k`. -/
 theorem evalLet_trap_strict : ∀ k, evalLet .trap k = .trap :=
   fun _ => rfl
+
+/-- Guard predicates that exclude multi-value `.mv` results (hold only on `.ok` or `.trap`). -/
+class SingleValPred (P : EvalRes → Prop) : Prop where
+  no_mv : ∀ v v2 rest, ¬ P (.mv v v2 rest)
+
+instance : SingleValPred isFixRes where no_mv _ _ _ h := h
+instance : SingleValPred isIntRes where no_mv _ _ _ h := h
+instance : SingleValPred isListRes where no_mv _ _ _ h := h
+instance : SingleValPred isTotalFixRes where no_mv _ _ _ h := by rcases h with ⟨_, heq⟩; cases heq
+instance : SingleValPred isTotalIntRes where no_mv _ _ _ h := by rcases h with ⟨_, heq, _⟩; cases heq
+instance : SingleValPred isTotalRes where no_mv _ _ _ h := by rcases h with ⟨_, heq⟩; cases heq
 
 /-- Congruence helpers for strict CBV `let` / `let*` bindings in proof-carrying optimizer certificates. -/
 theorem evalLet_congr {a a' : EvalRes} {f f' : OptVal → EvalRes}
@@ -1435,14 +1575,17 @@ theorem evalLet_congr {a a' : EvalRes} {f f' : OptVal → EvalRes}
   cases a with
   | trap => rfl
   | ok v => exact hf v
+  | mv v _ _ => exact hf v
 
-theorem evalLet_congr_pred {P : EvalRes → Prop} {a a' : EvalRes} {f f' : OptVal → EvalRes}
+theorem evalLet_congr_pred {P : EvalRes → Prop} [hP : SingleValPred P]
+    {a a' : EvalRes} {f f' : OptVal → EvalRes}
     (ha : a = a') (hp : P a') (hf : ∀ v, P (.ok v) → f v = f' v) :
     evalLet a f = evalLet a' f' := by
   subst ha
   cases a with
   | trap => rfl
   | ok v => exact hf v hp
+  | mv v v2 rest => exact False.elim (hP.no_mv v v2 rest hp)
 
 -- Strict CBV `.ok` promotion lemmas (inside `evalLet` body, any bound value is non-trapping)
 theorem isTotalFixRes_of_ok_isFixRes {v : OptVal} (h : isFixRes (.ok v)) : isTotalFixRes (.ok v) := by
@@ -1497,32 +1640,83 @@ theorem isFixRes_of_isTotalFixRes {r : EvalRes} (h : isTotalFixRes r) : isFixRes
   rcases h with ⟨v, rfl⟩; trivial
 
 theorem isFixRes_evalFxAdd (a b : EvalRes) : isFixRes (evalFxAdd a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxAdd]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxSub (a b : EvalRes) : isFixRes (evalFxSub a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxSub]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxMul (a b : EvalRes) : isFixRes (evalFxMul a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxMul]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxAnd (a b : EvalRes) : isFixRes (evalFxAnd a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxAnd]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxOr (a b : EvalRes) : isFixRes (evalFxOr a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxOr]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxXor (a b : EvalRes) : isFixRes (evalFxXor a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxXor]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxShl (a b : EvalRes) : isFixRes (evalFxShl a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxShl]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalFxShr (a b : EvalRes) : isFixRes (evalFxShr a b) := by
-  cases a with | trap => trivial | ok va => cases b with | trap => trivial | ok vb => cases va <;> cases vb <;> trivial
+  simp only [evalFxShr]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb => cases va <;> cases vb <;> trivial
 
 theorem isFixRes_evalIf (c : EvalRes) {a b : EvalRes} (ha : isFixRes a) (hb : isFixRes b) :
     isFixRes (evalIf c a b) := by
-  cases c with | trap => trivial | ok vc => cases vc <;> simp [evalIf] <;> assumption
+  cases c with
+  | trap => trivial
+  | ok vc => cases vc <;> simp [evalIf] <;> assumption
+  | mv vc _ _ => cases vc <;> simp [evalIf] <;> assumption
 
 -- Closure lemmas for `isTotalIntRes` and `isIntRes`
 private theorem isIntVal_ofInt (n : Int) : isIntVal (ofInt n) := by
@@ -1545,21 +1739,21 @@ theorem isTotalIntRes_evalAdd {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTot
     isTotalIntRes (evalAdd a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalAdd, hasa, hasb]
+  simp only [evalAdd, EvalRes.primary?, hasa, hasb]
   exact isTotalIntRes_ofInt (na + nb)
 
 theorem isTotalIntRes_evalSub {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalIntRes (evalSub a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalSub, hasa, hasb]
+  simp only [evalSub, EvalRes.primary?, hasa, hasb]
   exact isTotalIntRes_ofInt (na - nb)
 
 theorem isTotalIntRes_evalMul {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalIntRes (evalMul a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalMul, hasa, hasb]
+  simp only [evalMul, EvalRes.primary?, hasa, hasb]
   exact isTotalIntRes_ofInt (na * nb)
 
 theorem isTotalIntRes_evalIf {c a b : EvalRes}
@@ -1572,13 +1766,13 @@ theorem isIntRes_of_isTotalIntRes {r : EvalRes} (h : isTotalIntRes r) : isIntRes
   rcases h with ⟨v, rfl, hv⟩; exact hv
 
 theorem isIntRes_evalAdd (a b : EvalRes) : isIntRes (evalAdd a b) := by
-  cases a with
-  | trap => trivial
-  | ok va =>
-    cases b with
-    | trap => trivial
-    | ok vb =>
-      simp only [evalAdd]
+  simp only [evalAdd]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb =>
       cases asInt? va with
       | none => trivial
       | some x =>
@@ -1587,13 +1781,13 @@ theorem isIntRes_evalAdd (a b : EvalRes) : isIntRes (evalAdd a b) := by
         | some y => exact isIntVal_ofInt (x + y)
 
 theorem isIntRes_evalSub (a b : EvalRes) : isIntRes (evalSub a b) := by
-  cases a with
-  | trap => trivial
-  | ok va =>
-    cases b with
-    | trap => trivial
-    | ok vb =>
-      simp only [evalSub]
+  simp only [evalSub]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb =>
       cases asInt? va with
       | none => trivial
       | some x =>
@@ -1602,13 +1796,13 @@ theorem isIntRes_evalSub (a b : EvalRes) : isIntRes (evalSub a b) := by
         | some y => exact isIntVal_ofInt (x - y)
 
 theorem isIntRes_evalMul (a b : EvalRes) : isIntRes (evalMul a b) := by
-  cases a with
-  | trap => trivial
-  | ok va =>
-    cases b with
-    | trap => trivial
-    | ok vb =>
-      simp only [evalMul]
+  simp only [evalMul]
+  cases a.primary? with
+  | none => trivial
+  | some va =>
+    cases b.primary? with
+    | none => trivial
+    | some vb =>
       cases asInt? va with
       | none => trivial
       | some x =>
@@ -1621,6 +1815,7 @@ theorem isIntRes_evalIf (c : EvalRes) {a b : EvalRes} (ha : isIntRes a) (hb : is
   cases c with
   | trap => trivial
   | ok vc => cases vc <;> simp only [evalIf, isTruthyBool, ↓reduceIte, Bool.false_eq_true] <;> assumption
+  | mv vc _ _ => cases vc <;> simp only [evalIf, isTruthyBool, ↓reduceIte, Bool.false_eq_true] <;> assumption
 
 -- Closure lemmas for `isListRes`
 private theorem valRevAppend_proper (xs acc : OptVal) (hacc : isProperList acc) :
@@ -1635,33 +1830,45 @@ theorem isListRes_nil : isListRes (.ok .nil) := isProperList.nil
 
 theorem isListRes_evalCons (a : EvalRes) {d : EvalRes} (hd : isListRes d) :
     isListRes (evalCons a d) := by
-  cases a with
-  | trap => trivial
-  | ok va =>
-    cases d with
+  cases d with
+  | trap =>
+    cases a <;> trivial
+  | mv _ _ _ => exact False.elim hd
+  | ok vd =>
+    cases a with
     | trap => trivial
-    | ok vd => exact isProperList.cons va vd hd
+    | ok va => exact isProperList.cons va vd hd
+    | mv va _ _ => exact isProperList.cons va vd hd
 
 theorem isListRes_evalReverse (xs : EvalRes) : isListRes (evalReverse xs) := by
   cases xs with
   | trap => trivial
   | ok v => exact valRevAppend_proper v .nil isProperList.nil
+  | mv v _ _ => exact valRevAppend_proper v .nil isProperList.nil
 
 theorem isListRes_evalAppend (a : EvalRes) {b : EvalRes} (hb : isListRes b) :
     isListRes (evalAppend a b) := by
-  cases a with
-  | trap => trivial
-  | ok va =>
-    cases b with
+  cases b with
+  | trap =>
+    cases a <;> trivial
+  | mv _ _ _ => exact False.elim hb
+  | ok vb =>
+    cases a with
     | trap => trivial
-    | ok vb => exact valRevAppend_proper (valReverse va) vb hb
+    | ok va => exact valRevAppend_proper (valReverse va) vb hb
+    | mv va _ _ => exact valRevAppend_proper (valReverse va) vb hb
 
 theorem isListRes_evalIf (c : EvalRes) {a b : EvalRes} (ha : isListRes a) (hb : isListRes b) :
     isListRes (evalIf c a b) := by
-  cases c with | trap => trivial | ok vc => cases vc <;> simp [evalIf] <;> assumption
+  cases c with
+  | trap => trivial
+  | ok vc => cases vc <;> simp [evalIf] <;> assumption
+  | mv vc _ _ => cases vc <;> simp [evalIf] <;> assumption
 
 @[simp] def isTotalListRes (r : EvalRes) : Prop :=
   ∃ v, r = .ok v ∧ isProperList v
+
+instance : SingleValPred isTotalListRes where no_mv _ _ _ h := by rcases h with ⟨_, heq, _⟩; cases heq
 
 theorem isTotalListRes_of_ok_isListRes {v : OptVal} (h : isListRes (.ok v)) : isTotalListRes (.ok v) :=
   ⟨v, rfl, h⟩
@@ -1771,31 +1978,31 @@ theorem isTotalRes_evalLt {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIn
     isTotalRes (evalLt a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalLt, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalLt, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
 
 theorem isTotalRes_evalGt {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalGt a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalGt, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalGt, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
 
 theorem isTotalRes_evalLe {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalLe a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalLe, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalLe, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
 
 theorem isTotalRes_evalGe {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalGe a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalGe, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalGe, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
 
 theorem isTotalRes_evalNumEq {a b : EvalRes} (ha : isTotalIntRes a) (hb : isTotalIntRes b) :
     isTotalRes (evalNumEq a b) := by
   rcases ha with ⟨va, rfl, hva⟩; rcases hb with ⟨vb, rfl, hvb⟩
   rcases ofInt_asInt_id hva with ⟨na, hasa, _⟩; rcases ofInt_asInt_id hvb with ⟨nb, hasb, _⟩
-  simp only [evalNumEq, hasa, hasb]; exact ⟨_, rfl⟩
+  simp only [evalNumEq, EvalRes.primary?, hasa, hasb]; exact ⟨_, rfl⟩
 
 /-- Complete manifest of all 53 built-in e-graph rewrite law names in `tools/xa_opt.aln`
     (`xao-builtin-laws`), each paired 1-to-1 with a kernel-checked `law_<name>_sound` theorem. -/
@@ -1958,6 +2165,9 @@ macro "opt_guard" : tactic =>
 #print axioms counterexample_fxadd_assoc_trap_order_unsound
 #print axioms counterexample_fxmul_zero_bignum_unsound
 #print axioms counterexample_comm_trap_order_unsound
+#print axioms counterexample_append_nil_l_mv_unsound
+#print axioms counterexample_car_cons_mv_unsound
+#print axioms counterexample_cdr_cons_mv_unsound
 
 -- Proof-carrying certificate congruence, guard-closure & manifest theorems
 #print axioms evalLet_trap_strict
