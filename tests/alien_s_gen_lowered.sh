@@ -12,7 +12,7 @@
 # from the Makefile), never the possibly stale aggregate src/xa_compiler_all.aln, so one run is enough after a registry edit.
 # Regenerate it after changing the registry, the frontend OR the IR op-id table (xa-op-id numbers appear in the data).
 # Chicken and egg: the generator reads the CURRENT source but lowers with the live frontend, so it does not depend on the
-# artifact being replaced; the committed artifact and the registry must agree (tests/alien_s_selftest.sh fails otherwise).
+# artifact being replaced; the committed artifact and the registry must agree (tests/run_alien_s_selftest.aln fails otherwise).
 # A cold C-VM bootstrap just reads src/xa_compiler_all.aln (artifact included).
 # Usage (repository root; afterwards run `make assemble`, which `make lowered` does for you):
 #   sh tests/alien_s_gen_lowered.sh                 regenerate with $COMPILER (default build/alien-compiler)

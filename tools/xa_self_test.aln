@@ -639,7 +639,7 @@
 
 ;; Names the compiler source may call that bootstrap/stage0_vm.c MUST provide: the cold Stage-0 VM evaluates
 ;; the compiler source, so a name missing from the VM only fails ~minutes into `make bootstrap`.
-;; tools/run_tests.sh (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
+;; build/alien-runner (stage0-map-vs-vm) checks every name in this list is a key of the VM primitives table.
 (def xat-stage0-vm-names ()
     (list "cons" "car" "cdr" "cadr" "cddr" "caar" "cdar" "list"
           "null" "not" "pairp" "symbolp" "stringp" "numberp" "functionp"
@@ -7914,13 +7914,13 @@
 ;; A5: build/script hygiene + --eval-fast limit validation.
 (def xat-sec-toolchain-a5 (cli-bin) (!fs-ro !exec)
   (let* ((mk (read-file "Makefile"))
-         (rb (read-file "bench/run_bench.sh"))
-         (rv (read-file "bench/verify/run_verify.sh")))
+         (rb (read-file "bench/run_bench.aln"))
+         (rv (read-file "bench/verify/run_verify.aln")))
     (cond
       ((xat-contains mk "/tmp/english32_x86_cache")
        "SecA5 Makefile still falls back to a fixed /tmp bootstrap binary")
-      ((or (xat-contains rb "_$$") (not (xat-contains rb "mktemp -d"))
-           (xat-contains rv "_$$") (not (xat-contains rv "mktemp -d")))
+      ((or (xat-contains rb "_$$") (not (xat-contains rb "mktemp-dir"))
+           (xat-contains rv "_$$") (not (xat-contains rv "mktemp-dir")))
        "SecA5 bench scripts still use predictable /tmp dirs")
       (t
        (xat-first-err
@@ -15378,7 +15378,7 @@
 
 ;; Return the CLI usage and environment help text for `alien-test`.
 (def xat-usage-line ()
-  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/run_tests.sh set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
+  "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test")
 
 ;; Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
 (def xat-main-run (t0 cfg) (!io !fs !net !exec !actors !try)
@@ -15490,6 +15490,6 @@
        (progn (print (xat-usage-line)) 0))
       ((and (null (get cfg "worker")) (xat-selected-has-6 cfg) (not (xat-cookie-ok)))
        (progn (print "[FAIL] Phase 6 (actors/TCP) requires ALIEN_NODE_COOKIE (16..256 bytes) in the environment; it is unset or the wrong length.")
-              (print "  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and tools/run_tests.sh set this automatically; or skip with --phases excluding 6)")
+              (print "  Example: ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') build/alien-test ...   (make and build/alien-runner set this automatically; or skip with --phases excluding 6)")
               2))
       (t (xat-main-run t0 cfg)))))

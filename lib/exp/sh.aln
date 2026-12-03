@@ -320,13 +320,21 @@
       ((fx= (at a (fx- (len a) 1)) 47) (cat a b))
       (t (cat a "/" b))))
 
-  ;; Return the process's physical current working directory (`pwd -P`), or nil on failure.
-  (def cwd () !exec
-    (let* ((ex (sys-exec (list "pwd" "-P") ""))
-           (out (chomp-nl (cadr ex))))
-      (if (and (fx= (car ex) 0) (fx> (len out) 0) (fx= (at out 0) 47))
-        out
-        nil)))
+  ;; Return the process's physical current working directory via sys-getcwd (zero forks), or nil if CWD is unlinked/too long.
+  (def cwd () !fs-ro
+    (let ((has-proc (not (null (sys-lstat "/proc/self/cwd")))))
+      (if has-proc
+        (let ((rl (sys-readlink "/proc/self/cwd")))
+          (if (or (null rl) (not (dir-p rl)))
+            nil
+            (let ((out (sys-getcwd)))
+              (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47))
+                out
+                nil))))
+        (let ((out (sys-getcwd)))
+          (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47))
+            out
+            nil)))))
 
   ;; Resolve the canonical absolute path of path (following all symlinks), or nil if unresolvable.
   (def realpath (path) !exec
@@ -355,7 +363,7 @@
            (norm-abs-loop s nxt n (cons seg stk)))))))
 
   ;; Convert path to a lexically normalized absolute path without requiring it to exist or resolving symlinks.
-  (def abs-path (path) !exec
+  (def abs-path (path) !fs-ro
     (cond
       ((not (valid-nonempty-str-p path)) nil)
       ((fx= (at path 0) 47) (norm-abs-loop path 1 (len path) nil))
@@ -396,11 +404,13 @@
              (not (nth 3 st))
              (not (fx= (fxand (nth 2 st) 73) 0))))))
 
-  ;; Test whether path is a symbolic link (without following it) via `[ -L "$1" ]`.
-  (def symlink-p (path) !exec
+  ;; Test whether path is a symbolic link (without following it) via sys-lstat with zero subprocess forks.
+  (def symlink-p (path) !fs-ro
     (if (not (valid-nonempty-str-p path))
       nil
-      (fx= (car (sys-exec (list "/bin/sh" "-c" "[ -L \"$1\" ]" "_" path) "")) 0)))
+      (let ((st (sys-lstat path)))
+        (and (not (null st))
+             (fx= (fxand (nth 2 st) 61440) 40960)))))
 
   ;; Return the byte size of path from sys-stat, or nil if path does not exist.
   (def file-size (path) !fs-ro
@@ -456,7 +466,7 @@
             (if (car r) (cdr r) fallback))))))
 
   ;; Atomically write content to path via a sibling temp file and sys-rename, refusing symlinks/dirs and catching I/O errors.
-  (def write-atomic (path content mode) (!fs !exec !try)
+  (def write-atomic (path content mode) (!fs !try)
     (if (or (not (valid-nonempty-str-p path))
             (not (stringp content))
             (symlink-p path)

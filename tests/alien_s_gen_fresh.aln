@@ -1,0 +1,77 @@
+#!/usr/bin/env alien-run
+;;; tests/alien_s_gen_fresh.aln -- Verify one run of alien_s_gen_lowered.sh makes the artifact fresh after a module edit
+;;; Usage: [COMPILER=build/alien-compiler] ./tests/alien_s_gen_fresh.aln
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+
+;; Return a non-empty environment variable value or fallback when unset or empty.
+(def env-nonempty (name fallback) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Count non-overlapping occurrences of needle inside haystack starting at pos.
+(def count-substr-loop (hay needle pos nlen acc)
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0)
+      acc
+      (count-substr-loop hay needle (fx+ hit nlen) nlen (fx+ acc 1)))))
+
+;; Count non-overlapping occurrences of non-empty needle in haystack.
+(def count-substr (hay needle)
+  (if (fx= (len needle) 0)
+    0
+    (count-substr-loop hay needle 0 (len needle) 0)))
+
+;; Copy repository sources into temp-dir, edit rt_ret_nil, and verify two generator runs.
+(def run-fresh-check (comp-abs tdir) (!io !fs !exec)
+  (if (not (and (sh/copy-tree "src" (sh/path-join tdir "src"))
+                (sh/copy-tree "tests" (sh/path-join tdir "tests"))
+                (sh/copy-tree "bootstrap" (sh/path-join tdir "bootstrap"))
+                (sh/cp-file "Makefile" (sh/path-join tdir "Makefile"))))
+    (progn
+      (print "FAIL: could not copy repository files into scratch directory")
+      1)
+    (let* ((prims-path (sh/path-join tdir "src/xa_rt_prims.aln"))
+           (orig (read-file prims-path))
+           (anchor "(list \"rt_ret_nil\" nil '((result rax) (set rax 7) (ret)) \"pairs\")")
+           (replacement "(list \"rt_ret_nil\" nil (quote ((result rax) (set rax 12345) (ret))) \"pairs\")")
+           (hits (count-substr orig anchor)))
+      (if (not (fx= hits 1))
+        (progn
+          (print "FAIL: scratch edit anchor (rt_ret_nil) not found")
+          1)
+        (let* ((edited (s/replace-all orig anchor replacement))
+               (_w (write-file prims-path edited))
+               (env-ov (list (cons "COMPILER" comp-abs)))
+               (r1 (sh/exec-in-dir tdir env-ov (list "/bin/sh" "tests/alien_s_gen_lowered.sh") ""))
+               (o1 (s/rstrip-nl (cat (at r1 1) (at r1 2)))))
+          (if (not (and (fx= (at r1 0) 0) (s/contains o1 "regenerated")))
+            (progn
+              (print (cat "FAIL: first run did not regenerate after a registry edit: " o1))
+              1)
+            (let* ((r2 (sh/exec-in-dir tdir env-ov (list "/bin/sh" "tests/alien_s_gen_lowered.sh") ""))
+                   (o2 (s/rstrip-nl (cat (at r2 1) (at r2 2)))))
+              (if (not (and (fx= (at r2 0) 0) (s/contains o2 "already up to date")))
+                (progn
+                  (print (cat "FAIL: second run still changed the artifact: " o2))
+                  1)
+                (let ((after (read-file prims-path)))
+                  (if (not (s/contains after " 0 12345)"))
+                    (progn
+                      (print "FAIL: regenerated artifact does not carry the edited constant")
+                      1)
+                    (progn
+                      (print "alien-s gen fresh after one run: ok")
+                      0)))))))))))
+
+;; Entry point resolving the compiler path, managing scratch directory cleanup, and invoking the check.
+(def xa-cli-main () (!io !fs !exec !try !dyn)
+  (let* ((comp-raw (env-nonempty "COMPILER" "build/alien-compiler"))
+         (comp-abs (sh/realpath comp-raw)))
+    (if (null comp-abs)
+      (progn
+        (print-err (cat "FAIL: compiler path not found: " comp-raw))
+        1)
+      (sh/with-temp-dir "alien-s-fresh"
+        (lambda (tdir) (run-fresh-check comp-abs tdir))))))
