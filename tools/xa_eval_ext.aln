@@ -4368,41 +4368,53 @@
         (string-downcase s)))))
 
 ;; Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
-(def xae-mod-add-struct-defs ((nstr str) (fields (list any)) (defmap xae-str-set)) -> xae-str-set
-  (if (null fields)
-    defmap
-    (let* ((f0 (car fields))
-           (fsym (if (pairp f0) (car f0) f0))
-           (fnm (string-downcase (str fsym)))
-           (d1 (put defmap (cat nstr "-" fnm) t))
-           (d2 (put d1 (cat nstr "-with-" fnm) t)))
-      (xae-mod-add-struct-defs nstr (cdr fields) d2))))
+(def xae-mod-add-struct-defs ((nstr str) (fields any) (defmap xae-str-set)) -> xae-str-set
+  (cond
+    ((null fields) defmap)
+    ((not (pairp fields))
+     (xae-raise (cat "Module error: invalid field list in struct " nstr)))
+    (t
+     (let* ((f0 (car fields))
+            (fsym (if (pairp f0) (car f0) f0))
+            (fnm (string-downcase (str fsym)))
+            (d1 (put defmap (cat nstr "-" fnm) t))
+            (d2 (put d1 (cat nstr "-with-" fnm) t)))
+       (xae-mod-add-struct-defs nstr (cdr fields) d2)))))
 
 ;; Registers generated ADT variant field accessors (V-f) in a module's local def table.
-(def xae-mod-add-data-var-defs ((vname str) (fspecs (list any)) (defmap xae-str-set)) -> xae-str-set
-  (if (null fspecs)
-    defmap
-    (let* ((f0 (car fspecs))
-           (fsym (if (pairp f0) (car f0) f0))
-           (fnm (string-downcase (str fsym))))
-      (xae-mod-add-data-var-defs vname (cdr fspecs) (put defmap (cat vname "-" fnm) t)))))
+(def xae-mod-add-data-var-defs ((vname str) (fspecs any) (defmap xae-str-set)) -> xae-str-set
+  (cond
+    ((null fspecs) defmap)
+    ((not (pairp fspecs))
+     (xae-raise (cat "Module error: invalid field list in variant " vname)))
+    (t
+     (let* ((f0 (car fspecs))
+            (fsym (if (pairp f0) (car f0) f0))
+            (fnm (string-downcase (str fsym))))
+       (xae-mod-add-data-var-defs vname (cdr fspecs) (put defmap (cat vname "-" fnm) t))))))
 
 ;; Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
-(def xae-mod-add-data-vars ((tname str) (vars (list any)) (defmap xae-str-set) (adtset (map str sym))) -> (pair xae-str-set (map str sym))
-  (if (null vars)
-    (cons defmap adtset)
-    (let* ((v (car vars))
-           (vsym
-             (cond
-               ((symbolp v) v)
-               ((pairp v) (car v))
-               (t nil)))
-           (vn (xae-mod-check-no-slash-sym vsym (cat "variant of " tname)))
-           (fspecs (if (symbolp v) nil (cdr v)))
-           (d1 (put (put defmap vn t) (cat vn "-p") t))
-           (d2 (xae-mod-add-data-var-defs vn fspecs d1))
-           (a1 (put adtset vn (if (null fspecs) 'nullary 'ctor))))
-      (xae-mod-add-data-vars tname (cdr vars) d2 a1))))
+(def xae-mod-add-data-vars ((tname str) (vars any) (defmap xae-str-set) (adtset (map str sym))) -> (pair xae-str-set (map str sym))
+  (cond
+    ((null vars) (cons defmap adtset))
+    ((not (pairp vars))
+     (xae-raise (cat "Module error: invalid variant list in data type " tname)))
+    (t
+     (let* ((v (car vars))
+            (vsym
+              (cond
+                ((symbolp v) v)
+                ((pairp v) (car v))
+                (t nil)))
+            (vn (xae-mod-check-no-slash-sym vsym (cat "variant of " tname)))
+            (fspecs (if (symbolp v) nil (cdr v)))
+            (_chk (if (xae-proper-list-p fspecs)
+                    t
+                    (xae-raise (cat "Module error: invalid field list in variant " vn " of " tname))))
+            (d1 (put (put defmap vn t) (cat vn "-p") t))
+            (d2 (xae-mod-add-data-var-defs vn fspecs d1))
+            (a1 (put adtset vn (if (null fspecs) 'nullary 'ctor))))
+       (xae-mod-add-data-vars tname (cdr vars) d2 a1)))))
 
 ;; Collects validated lowercase symbol names from an (export ...) form inside a module body.
 (def xae-mod-add-exports-loop ((syms (list any)) (mname str) (exps xae-str-list)) -> xae-str-list
@@ -4474,7 +4486,7 @@
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((or (equal hn "struct") (equal hn "defstruct"))
-             (if (not (pairp (cdr f)))
+             (if (or (not (pairp (cdr f))) (not (xae-proper-list-p f)))
                (xae-raise (cat "Module error: invalid struct in module " mname))
                (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
                       (sname (at hinfo 0))
@@ -4484,11 +4496,14 @@
                               t))
                       (tpset (xae-tparam-set (at hinfo 2) (map)))
                       (fields (xae-mod-raw-struct-fields (cddr f) tpset typmap))
+                      (_fchk (if (xae-proper-list-p fields)
+                               t
+                               (xae-raise (cat "Module error: invalid struct fields in module " mname))))
                       (d0 (put (put (put defmap sname t) (cat "make-" sname) t) (cat sname "-p") t))
                       (d1 (xae-mod-add-struct-defs sname fields d0)))
                  (xae-mod-scan-body (cdr body) mname exps d1 (put typmap sname ntparams) adtset))))
             ((equal hn "data")
-             (if (not (pairp (cdr f)))
+             (if (or (not (pairp (cdr f))) (not (xae-proper-list-p f)))
                (xae-raise (cat "Module error: invalid data type in module " mname))
                (let* ((hinfo (xae-parse-type-hdr (cadr f) "Data error"))
                       (tname (at hinfo 0))
@@ -4568,22 +4583,26 @@
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((or (equal hn "struct") (equal hn "defstruct"))
-             (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
-                    (sname (at hinfo 0))
-                    (ntparams (at hinfo 1))
-                    (_chk (if (fx>= (string-find sname "/" 0) 0)
-                            (xae-raise (cat "Module error: identifier cannot contain '/': " sname))
-                            t)))
-               (xae-mod-collect-loop (cdr forms) modmap topdefs (put toptypes sname ntparams) topadt)))
+             (if (or (not (pairp (cdr f))) (not (xae-proper-list-p f)))
+               (xae-raise "Struct error: invalid struct form")
+               (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
+                      (sname (at hinfo 0))
+                      (ntparams (at hinfo 1))
+                      (_chk (if (fx>= (string-find sname "/" 0) 0)
+                              (xae-raise (cat "Module error: identifier cannot contain '/': " sname))
+                              t)))
+                 (xae-mod-collect-loop (cdr forms) modmap topdefs (put toptypes sname ntparams) topadt))))
             ((equal hn "data")
-             (let* ((hinfo (xae-parse-type-hdr (cadr f) "Data error"))
-                    (tname (at hinfo 0))
-                    (ntparams (at hinfo 1))
-                    (_chk (if (fx>= (string-find tname "/" 0) 0)
-                            (xae-raise (cat "Module error: identifier cannot contain '/': " tname))
-                            t))
-                    (res (xae-mod-add-data-vars tname (cddr f) topdefs topadt)))
-               (xae-mod-collect-loop (cdr forms) modmap (car res) (put toptypes tname ntparams) (cdr res))))
+             (if (or (not (pairp (cdr f))) (not (xae-proper-list-p f)))
+               (xae-raise "Data error: invalid data form")
+               (let* ((hinfo (xae-parse-type-hdr (cadr f) "Data error"))
+                      (tname (at hinfo 0))
+                      (ntparams (at hinfo 1))
+                      (_chk (if (fx>= (string-find tname "/" 0) 0)
+                              (xae-raise (cat "Module error: identifier cannot contain '/': " tname))
+                              t))
+                      (res (xae-mod-add-data-vars tname (cddr f) topdefs topadt)))
+                 (xae-mod-collect-loop (cdr forms) modmap (car res) (put toptypes tname ntparams) (cdr res)))))
             (t
              (xae-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt))))
         (xae-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt)))))
@@ -7042,7 +7061,7 @@
     (t (xae-mac-derived-p s am (fx+ i 1) n))))
 
 ;; Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
-(def xae-mac-chk-out-loop ((stk (list any)) args (mid i64) am (dids xae-str-list) (gm xae-str-int-map)) -> xae-str-int-map
+(def xae-mac-chk-out-loop ((stk (list any)) args mid am (dids xae-str-list) (gm (map str any))) -> (map str any)
   (if (null stk)
     gm
     (let ((x (car stk))
@@ -7872,8 +7891,8 @@
 (def xae-nfl-list-tail (x)
   (if (pairp x) (xae-nfl-list-tail (cdr x)) x))
 
-;; Pops n reconstructed child values from a value stack onto a target tail list.
-(def (xae-nfl-pop-n a) ((n i64) (vals (list a)) (acc (list a))) -> (pair (list a) (list a))
+;; Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom).
+(def xae-nfl-pop-n ((n i64) (vals list) acc) -> pair
   (if (fx= n 0)
     (cons acc vals)
     (xae-nfl-pop-n (fx- n 1) (cdr vals) (cons (car vals) acc))))

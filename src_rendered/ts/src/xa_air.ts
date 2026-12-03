@@ -476,7 +476,7 @@ export function xaAirTypeBytes(ty: unknown): bigint {
       return 0n;
     }
   } else if ((pairp(ty) && al_equal(head(ty), sym("vec")) && pairp(tail(ty)) && pairp(tail(tail(ty))) && (tail(tail(tail(ty))) === null))) {
-    const eb = xaAirScalarTypeBytes(nth(1n, ty));
+    const eb = (stringp(nth(1n, ty)) ? xaAirScalarTypeBytes(nth(1n, ty)) : -1n);
     const lanes = nth(2n, ty);
     if (((eb > 0n) && numberp(lanes) && (lanes >= 1n) && (lanes <= 65536n))) {
       return (eb * lanes);

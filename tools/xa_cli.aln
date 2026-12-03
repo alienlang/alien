@@ -515,7 +515,7 @@
     (cat (str whole) "." (str frac))))
 
 ;; Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-(def xac-parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> any
+(def xac-parse-uint-loop ((s str) (i i64) (n i64) acc) -> any
   (if (fx>= i n)
     acc
     (let ((c (at s i)))
@@ -1545,7 +1545,7 @@
 ;; Confirm /proc/<pid>/cmdline matches this daemon's socket before waiting for exit or sending SIGTERM.
 (def xac-stop-managed-daemon ((pid-str str) (sock str)) -> bool !exec
   (let ((pid (xac-parse-uint pid-str)))
-    (and pid (fx> pid 1)
+    (and pid (> pid 1)
          (let* ((sh-cmd (cat
                   "PATH=/usr/bin:/bin; "
                   "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} "
@@ -5770,7 +5770,7 @@
     (cond
       ((equal (car args) "--internal-daemon-rpc")
        (let ((ms (xac-parse-uint (nth 2 args))))
-         (if (and (not (null (cadr args))) ms (fx>= ms 1) (fx<= ms 60000))
+         (if (and (not (null (cadr args))) ms (>= ms 1) (<= ms 60000))
            (xac-ux-rpc-worker (cadr args) ms)
            1)))
       ((null args) (xac-err "no arguments given (use --help for usage)"))

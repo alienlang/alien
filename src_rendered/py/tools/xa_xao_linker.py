@@ -231,8 +231,8 @@ def xal_read_u32_at(buf: str, pos: int) -> int:
     xal_check_range(buf, pos, 4, "u32")
     return bytes_u32_at(buf, pos)
 
-# Bounds-check and read a little-endian u64 from a binary buffer at pos.
-def xal_read_u64_at(buf: str, pos: int) -> int:
+# Bounds-check and read a little-endian u64 from a binary buffer at pos (returns BigInt for values >= 2^60).
+def xal_read_u64_at(buf: str, pos: int):
     xal_check_range(buf, pos, 8, "u64")
     return bytes_u64_at(buf, pos)
 
@@ -2382,7 +2382,7 @@ def xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrLis
 # Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
 # 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
 # Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
-def xal_scan_summary(src: str, sz: int, mt: int, hash16: str) -> list[Any]:
+def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     # with-arena
     sig = xal_scan_sigs(src)
     defuns = al_at(sig, 0)
@@ -4715,7 +4715,7 @@ def xal_prep_sources(orig_paths: XalStrList, fstats: XalVecList, sig_cache: XalV
         mt = al_at(fs, 3)
         h16 = al_at(fs, 4)
         ent = sig_cache.get(orig_p)
-        if (al_truthy(ent) and al_num_eq(al_at(ent, 0), sz) and al_num_eq(al_at(ent, 1), mt) and al_equal(al_at(ent, 2), h16)):
+        if (al_truthy(ent) and al_equal(al_at(ent, 0), sz) and al_equal(al_at(ent, 1), mt) and al_equal(al_at(ent, 2), h16)):
             return xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), map_put(hits_map, idx, ent), misses_rev)
         else:
             return xal_prep_sources(tail(orig_paths), tail(fstats), sig_cache, cons(h16, hashes_rev), cons(sz, sizes_rev), hits_map, cons([idx, read_p, sz, mt, h16, orig_p], misses_rev))

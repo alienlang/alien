@@ -364,8 +364,8 @@
     (cond
       ((or (not (pairp argv)) (not (valid-nonempty-str-p (car argv))) (not (valid-str-list-p (cdr argv))))
        (vec nil 0.0 0.0 "" "time-cmd-reps: invalid argv"))
-      ((or (not (numberp reps)) (< reps 1))
-       (vec nil 0.0 0.0 "" "time-cmd-reps: reps must be >= 1"))
+      ((or (not (numberp reps)) (< reps 1) (> reps 1152921504606846975))
+       (vec nil 0.0 0.0 "" "time-cmd-reps: reps must be >= 1 and <= 1152921504606846975"))
       (t
        (time-reps-loop argv reps nil ""))))
 
@@ -453,8 +453,8 @@
          (vec nil nil "run-ab-bench: invalid path argument"))
         ((or (not (pairp fn-names)) (not (valid-str-list-p fn-names)))
          (vec nil nil "run-ab-bench: fn-names must be a non-empty list of strings"))
-        ((or (not (numberp runs)) (< runs 1))
-         (vec nil nil "run-ab-bench: runs must be >= 1"))
+        ((or (not (numberp runs)) (< runs 1) (> runs 1152921504606846975))
+         (vec nil nil "run-ab-bench: runs must be >= 1 and <= 1152921504606846975"))
         ((and (not (null pin-cpu)) (null pin-s))
          (vec nil nil "run-ab-bench: invalid pin-cpu (expected nil, non-negative integer, or CPU list string)"))
         ((and (not (null cap-argv))

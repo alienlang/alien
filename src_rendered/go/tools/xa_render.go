@@ -7775,19 +7775,17 @@ func xarRenderExport(args any, lang any) any {
 	return alCat(cmt, xarSanitizeComment(stringJoin(names, ", "), nil), "\n\n")
 }
 
-// Stringify the symbol list of an `(export ...)` declaration for comment rendering.
-func xarExportNames(args []any, acc XarStrList) XarStrList {
-	mapped := xarMapList(args, func(a any) any {
-	if symbolp(a) {
-		return alStr(a)
+// Stringify the symbol list of an `(export ...)` declaration for comment rendering, tolerating malformed dotted tails.
+func xarExportNames(args any, acc XarStrList) XarStrList {
+	if pairp(args) {
+		a := alHead(args)
+		s := func() any { if symbolp(a) { return alStr(a) }; return formatSexp(a) }()
+		return xarExportNames(alTail(args), alCons(s, acc))
+	} else if (args == nil) {
+		return reverse(acc)
 	} else {
-		return formatSexp(a)
-	}
-})
-	if (acc == nil) {
-		return mapped
-	} else {
-		return xarAppendFast(reverse(acc), mapped)
+		s := func() any { if symbolp(args) { return alStr(args) }; return formatSexp(args) }()
+		return reverse(alCons(s, acc))
 	}
 }
 

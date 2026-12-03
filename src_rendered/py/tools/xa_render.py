@@ -6106,13 +6106,17 @@ def xar_render_export(args, lang):
     names = xar_export_names(args, None)
     return (cmt + xar_sanitize_comment(string_join(names, ", "), None) + "\n\n")
 
-# Stringify the symbol list of an `(export ...)` declaration for comment rendering.
-def xar_export_names(args: list[Any], acc: XarStrList) -> XarStrList:
-    mapped = xar_map_list(args, (lambda a: (str(a) if symbolp(a) else format_sexp(a))))
-    if (acc is None):
-        return mapped
+# Stringify the symbol list of an `(export ...)` declaration for comment rendering, tolerating malformed dotted tails.
+def xar_export_names(args, acc: XarStrList) -> XarStrList:
+    if pairp(args):
+        a = head(args)
+        s = (str(a) if symbolp(a) else format_sexp(a))
+        return xar_export_names(tail(args), cons(s, acc))
+    elif (args is None):
+        return reverse(acc)
     else:
-        return xar_append_fast(reverse(acc), mapped)
+        s = (str(args) if symbolp(args) else format_sexp(args))
+        return reverse(cons(s, acc))
 
 # Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 # `Box<...>`.

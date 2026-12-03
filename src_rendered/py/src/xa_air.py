@@ -386,7 +386,7 @@ def xa_air_type_bytes(ty) -> int:
         else:
             return 0
     elif (pairp(ty) and al_equal(head(ty), sym("vec")) and pairp(tail(ty)) and pairp(tail(tail(ty))) and (tail(tail(tail(ty))) is None)):
-        eb = xa_air_scalar_type_bytes(nth(1, ty))
+        eb = (xa_air_scalar_type_bytes(nth(1, ty)) if stringp(nth(1, ty)) else -1)
         lanes = nth(2, ty)
         if ((eb > 0) and numberp(lanes) and (lanes >= 1) and (lanes <= 65536)):
             return (eb * lanes)

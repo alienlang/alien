@@ -2421,9 +2421,13 @@ def xao_parse_law_forms_loop(forms: list[Any], bmap: XaoSymSet, acc: list[list[A
     else:
         return xao_let_ok(law(xao_parse_law_form(head(forms)))(), (lambda lname: (cons(None, ("custom law name collides with built-in law: " + str(lname))) if (al_eq(lname, sym("const-fold")) or (lname in bmap)) else (lambda bad: (xao_parse_law_forms_loop(tail(forms), bmap, cons(law, acc)) if (bad is None) else cons(None, bad)))(xao_law_sanity(law))))(xao_law_name(law)))
 
-# Parse and sanity-check a list of custom law forms against the built-in law name table.
+# Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists.
 def xao_parse_law_forms(forms: list[Any]) -> tuple[bool, Any]:
-    return xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
+    bad = xao_improper_code(forms)
+    if (not (bad is None)):
+        return cons(None, ("invalid law form (improper/dotted list not allowed): " + format_sexp(bad)))
+    else:
+        return xao_parse_law_forms_loop(forms, xao_builtin_law_names_map(), None)
 
 # Read, parse, and sanity-check a custom --laws file.
 # !caps: !fs-ro
@@ -7039,14 +7043,14 @@ def xao_take_str(flag: str, rest: XaoStrList, opts: XaoOptsMap, key: str) -> tup
     else:
         return xao_parse_args_loop(tail(rest), map_put(opts, key, head(rest)))
 
-# Consume and parse a required non-negative integer option value during CLI argument parsing.
+# Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 def xao_take_uint(flag: str, rest: XaoStrList, opts: XaoOptsMap, key: str) -> tuple[bool, Any]:
     if (rest is None):
         return cons(None, ("missing integer value for " + flag))
     else:
         val = xao_parse_uint(head(rest))
-        if (val is None):
-            return cons(None, ("invalid non-negative integer for " + flag + ": " + head(rest)))
+        if ((val is None) or (val > 1000000)):
+            return cons(None, ("invalid non-negative integer for " + flag + " (expected 0..1000000): " + head(rest)))
         else:
             return xao_parse_args_loop(tail(rest), map_put(opts, key, val))
 

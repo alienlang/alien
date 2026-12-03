@@ -176,7 +176,7 @@ function xaJoinRev(revxs) {
 }
 
 /** Tail-recursively prepend elements of a list in reverse order onto an accumulator. */
-/** @param {readonly unknown[]} xs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+/** @param {readonly unknown[]} xs */
 function xaRevPrepend(xs, acc) {
   if ((xs === null)) {
     return acc;

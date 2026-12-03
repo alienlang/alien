@@ -734,7 +734,7 @@ export function xacFormatMs(dtNs: bigint): string {
 }
 
 /** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
-export function xacParseUintLoop(s: string, i: bigint, n: bigint, acc: bigint): unknown {
+export function xacParseUintLoop(s: string, i: bigint, n: bigint, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {

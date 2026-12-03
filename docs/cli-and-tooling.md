@@ -534,7 +534,7 @@ build/alien-fmt -i app.aln
   - Linear `let*` chains -> `->>`
   - Nested `if`/`else-if` -> `cond`
   - `then`-guard / `and` / `or` flattening
-- **Typing syntax support**: Preserves and formats `(type ...)` aliases, explicit function-level type parameters `(def (name a b) ...)`, and parameterized/unique container annotations `(!vec T)`, `(!map K V)`, and `(pvec T)` (including typed `let`/`let*`/`lambda` bindings).
+- **Typing syntax support**: Preserves and formats `(type ...)` aliases, explicit function-level type parameters `(def (name a b) ...)`, and parameterized/unique container annotations `(!vec T)`, `(!map K V)`, and `(pvec T)` (including typed `let`/`let*` bindings).
 - **In-place safety (`-i` / `--in-place`)**: Rewrites via atomic rename and **refuses symlinks, non-regular files, read-only files, and files with more than one hard link**.
 
 ### Macro Folding & Discovery

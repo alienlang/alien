@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 335 fns, 0 structs | 31 effectful]
+// [Alien pure view (ts) | 336 fns, 0 structs | 31 effectful]
 // effects: sys-exec=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -735,8 +735,8 @@ export function xavNfxPut(nfx: bigint, r: bigint, flag: unknown): bigint {
 }
 
 /** Collect all .text code labels (0 lbl) across a list of instructions / functions (M2). */
-export function xavCollectCodeLblsInsts(insts: readonly unknown[], m: XaiStrSet): XaiStrSet {
-  if ((insts === null)) {
+export function xavCollectCodeLblsInsts(insts: unknown, m: XaiStrSet): XaiStrSet {
+  if ((!pairp(insts))) {
     return m;
   } else {
     const ins = head(insts);
@@ -745,17 +745,18 @@ export function xavCollectCodeLblsInsts(insts: readonly unknown[], m: XaiStrSet)
 }
 
 /** Collect all .text code labels defined across a list of `(fn-name . insts)` entries. */
-export function xavCollectCodeLblsFns(fns: readonly unknown[], m: XaiStrSet): XaiStrSet {
-  if ((fns === null)) {
+export function xavCollectCodeLblsFns(fns: unknown, m: XaiStrSet): XaiStrSet {
+  if ((!pairp(fns))) {
     return m;
   } else {
-    return xavCollectCodeLblsFns(tail(fns), xavCollectCodeLblsInsts(tail(head(fns)), m));
+    const f = head(fns);
+    return xavCollectCodeLblsFns(tail(fns), (pairp(f) ? xavCollectCodeLblsInsts(tail(f), m) : m));
   }
 }
 
 /** Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`. */
-export function xavAmirCollectCodeLbls(fents: readonly unknown[], m: XaiStrSet): XaiStrSet {
-  if ((fents === null)) {
+export function xavAmirCollectCodeLbls(fents: unknown, m: XaiStrSet): XaiStrSet {
+  if ((!pairp(fents))) {
     return m;
   } else {
     const fe = head(fents);
@@ -4659,23 +4660,44 @@ export function xavAirTailClauseP(x: unknown): boolean {
 })() : null);
 }
 
-/** Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses) */
-export function xavAirSplitClausesLoop(xs: readonly unknown[], args: readonly unknown[], cls: readonly unknown[]): [readonly unknown[], readonly unknown[]] {
+/** Verify every element of a list of AIR clauses or subforms is either atomic or a proper list. */
+export function xavAirClausesProperP(cls: unknown): boolean {
+  if ((cls === null)) {
+    return true;
+  } else if ((!pairp(cls))) {
+    return null;
+  } else if ((pairp(head(cls)) && (xavListLen(head(cls)) < 0n))) {
+    return null;
+  } else {
+    return xavAirClausesProperP(tail(cls));
+  }
+}
+
+/** Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err). */
+export function xavAirSplitClausesLoop(xs: unknown, args: readonly unknown[], cls: readonly unknown[]): unknown {
   if ((xs === null)) {
-    return cons(reverse(args), reverse(cls));
+    return [true, reverse(args), reverse(cls), null];
+  } else if ((!pairp(xs))) {
+    return [null, null, null, "malformed AIR instruction (dotted tail)"];
   } else {
     const x = head(xs);
     if (al_truthy(xavAirTailClauseP(x))) {
-      return xavAirSplitClausesLoop(tail(xs), args, cons(x, cls));
+      if (((xavListLen(x) < 1n) || (!al_truthy(xavAirClausesProperP(tail(x)))))) {
+        return [null, null, null, "malformed AIR tail clause (dotted tail)"];
+      } else {
+        return xavAirSplitClausesLoop(tail(xs), args, cons(x, cls));
+      }
+    } else if ((pairp(x) && (al_equal(xavAirId(head(x)), "blk") || al_equal(xavAirId(head(x)), "default")) && (xavListLen(x) < 2n))) {
+      return [null, null, null, "malformed AIR block/default operand (dotted tail)"];
     } else {
       return xavAirSplitClausesLoop(tail(xs), cons(x, args), cls);
     }
   }
 }
 
-/** Check whether clause list contains (attr key val) or bare key inside (attrs ...) */
-export function xavAirClausesHasAttrP(cls: readonly unknown[], key: string): boolean {
-  if ((cls === null)) {
+/** Check whether clause list contains (attr key val) or bare key inside (attrs ...). */
+export function xavAirClausesHasAttrP(cls: unknown, key: string): boolean {
+  if ((!pairp(cls))) {
     return null;
   } else {
     const c = head(cls);
@@ -4699,8 +4721,8 @@ export function xavAirClausesHasAttrP(cls: readonly unknown[], key: string): boo
 }
 
 /** Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair. */
-export function xavAirListHasIdP(xs: readonly unknown[], key: string): boolean {
-  if ((xs === null)) {
+export function xavAirListHasIdP(xs: unknown, key: string): boolean {
+  if ((!pairp(xs))) {
     return null;
   } else if (al_equal(xavAirId(head(xs)), key)) {
     return true;
@@ -4715,9 +4737,9 @@ export function xavAirListHasIdP(xs: readonly unknown[], key: string): boolean {
   }
 }
 
-/** Extract effect names from function attrs list ((effects ...) ...) */
-export function xavAirFnHasAllocEffP(attrs: readonly unknown[]): boolean {
-  if ((attrs === null)) {
+/** Extract effect names from function attrs list ((effects ...) ...). */
+export function xavAirFnHasAllocEffP(attrs: unknown): boolean {
+  if ((!pairp(attrs))) {
     return null;
   } else {
     const a = head(attrs);
@@ -4744,14 +4766,16 @@ export function xavAirTypeStr(ty: unknown): string {
 }
 
 /** Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err) */
-export function xavAirParseParamsLoop(ps: readonly unknown[], acc: XaiStrPairList): unknown {
+export function xavAirParseParamsLoop(ps: unknown, acc: XaiStrPairList): unknown {
   if ((ps === null)) {
     return [true, reverse(acc), null];
+  } else if ((!pairp(ps))) {
+    return [null, null, "malformed AIR parameter list (dotted tail)"];
   } else {
     const p = head(ps);
     if ((symbolp(p) && (!(p === null)) && (!(al_eq(p, true))))) {
       return xavAirParseParamsLoop(tail(ps), cons(cons(String(p), "val"), acc));
-    } else if ((pairp(p) && pairp(tail(p)))) {
+    } else if ((pairp(p) && (xavListLen(p) >= 2n))) {
       const nm = xavAirId(nth(0n, p));
       if (((nm === null) || al_equal(nm, "t"))) {
         return [null, null, "invalid AIR parameter name"];
@@ -4771,7 +4795,7 @@ export function xavAirParseDsts(dspec: unknown): unknown {
   } else if (pairp(head(dspec))) {
     return xavAirParseParamsLoop(dspec, null);
   } else {
-    if ((!pairp(tail(dspec)))) {
+    if ((xavListLen(dspec) < 2n)) {
       return [null, null, "malformed single '=' destination"];
     } else {
       const nm = xavAirId(nth(0n, dspec));
@@ -4786,8 +4810,8 @@ export function xavAirParseDsts(dspec: unknown): unknown {
 
 /** Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err) */
 export function xavAirParseInst(form: unknown): unknown {
-  if ((!pairp(form))) {
-    return [null, null, "AIR instruction is not a list"];
+  if (((!pairp(form)) || (xavListLen(form) < 1n))) {
+    return [null, null, "AIR instruction is not a proper list"];
   } else {
     const hd = xavAirId(head(form));
     if (al_equal(hd, "=")) {
@@ -4800,17 +4824,21 @@ export function xavAirParseInst(form: unknown): unknown {
         } else {
           const rhs = nth(2n, form);
           const tcls = tail(tail(tail(form)));
-          if ((!pairp(rhs))) {
+          if (((!pairp(rhs)) || (xavListLen(rhs) < 1n))) {
             return [null, null, "malformed '=' RHS"];
+          } else if ((!al_truthy(xavAirClausesProperP(tcls)))) {
+            return [null, null, "malformed '=' trailing clause (dotted tail)"];
           } else {
             const op = xavAirId(head(rhs));
-            const sp = xavAirSplitClausesLoop(tail(rhs), null, null);
-            const args = head(sp);
-            const cls = xavAppendFast(tail(sp), tcls);
             if ((op === null)) {
               return [null, null, "missing op in '=' RHS"];
             } else {
-              return [true, [dsts, op, args, cls], null];
+              const [okS, args, cls0, errS] = xavAirSplitClausesLoop(tail(rhs), null, null);
+              if ((okS === null)) {
+                return [null, null, errS];
+              } else {
+                return [true, [dsts, op, args, xavAppendFast(cls0, tcls)], null];
+              }
             }
           }
         }
@@ -4818,8 +4846,12 @@ export function xavAirParseInst(form: unknown): unknown {
     } else if ((hd === null)) {
       return [null, null, "missing op in AIR instruction"];
     } else {
-      const sp = xavAirSplitClausesLoop(tail(form), null, null);
-      return [true, [null, hd, head(sp), tail(sp)], null];
+      const [okS, args, cls, errS] = xavAirSplitClausesLoop(tail(form), null, null);
+      if ((okS === null)) {
+        return [null, null, errS];
+      } else {
+        return [true, [null, hd, args, cls], null];
+      }
     }
   }
 }
@@ -4828,7 +4860,7 @@ export function xavAirParseInst(form: unknown): unknown {
 export function xavAirParseBlkRef(x: unknown): unknown {
   if ((symbolp(x) && (!(x === null)) && (!(al_eq(x, true))))) {
     return [true, cons(String(x), null), null];
-  } else if ((pairp(x) && (!(xavAirId(head(x)) === null)))) {
+  } else if ((pairp(x) && (xavListLen(x) >= 1n) && (!(xavAirId(head(x)) === null)))) {
     return [true, cons(xavAirId(head(x)), tail(x)), null];
   } else {
     return [null, null, "malformed block reference"];
@@ -4866,8 +4898,8 @@ export function xavAirOpndVars(x: unknown, acc: XaiStrList): XaiStrList {
 }
 
 /** Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`. */
-export function xavAirOpndsVarsLoop(xs: readonly unknown[], acc: XaiStrList): XaiStrList {
-  if ((xs === null)) {
+export function xavAirOpndsVarsLoop(xs: unknown, acc: XaiStrList): XaiStrList {
+  if ((!pairp(xs))) {
     return acc;
   } else {
     return xavAirOpndsVarsLoop(tail(xs), xavAirOpndVars(head(xs), acc));
@@ -4875,12 +4907,12 @@ export function xavAirOpndsVarsLoop(xs: readonly unknown[], acc: XaiStrList): Xa
 }
 
 /** Extract all (blk bname arg...) handler/branch block refs embedded in instruction args */
-export function xavAirCollectBlkOpndsLoop(args: readonly unknown[], acc: readonly [string, readonly unknown[]][]): readonly [string, readonly unknown[]][] {
-  if ((args === null)) {
+export function xavAirCollectBlkOpndsLoop(args: unknown, acc: readonly [string, readonly unknown[]][]): readonly [string, readonly unknown[]][] {
+  if ((!pairp(args))) {
     return reverse(acc);
   } else {
     const x = head(args);
-    if ((pairp(x) && al_equal(xavAirId(head(x)), "blk") && pairp(tail(x)))) {
+    if ((pairp(x) && al_equal(xavAirId(head(x)), "blk") && (xavListLen(x) >= 2n))) {
       const bn = xavAirId(nth(1n, x));
       return xavAirCollectBlkOpndsLoop(tail(args), ((bn === null) ? acc : cons(cons(bn, tail(tail(x))), acc)));
     } else {
@@ -4893,6 +4925,8 @@ export function xavAirCollectBlkOpndsLoop(args: readonly unknown[], acc: readonl
 export function xavAirParseSwArms(arms: unknown, acc: unknown): unknown {
   if ((arms === null)) {
     return [true, reverse(acc), null];
+  } else if ((!pairp(arms))) {
+    return [null, null, "malformed switch arms list (dotted tail)"];
   } else {
     const a = head(arms);
     if ((!(pairp(a) && (xavListLen(a) === 2n)))) {
@@ -4994,9 +5028,11 @@ export function xavAirCollectTgtsVars(tgts: readonly [string, readonly unknown[]
  * Returns (values ok-p blks-list bname->id bname->arity err)
  * Each parsed block is: (list bid bname bparams insts-list term)
  */
-export function xavAirParseBlkBody(forms: readonly unknown[], instsAcc: readonly unknown[], fnName: string, bname: string): unknown {
+export function xavAirParseBlkBody(forms: unknown, instsAcc: readonly unknown[], fnName: string, bname: string): unknown {
   if ((forms === null)) {
     return [null, null, null, (fnName + "/" + bname + ": empty block missing terminator")];
+  } else if ((!pairp(forms))) {
+    return [null, null, null, (fnName + "/" + bname + ": malformed block body (dotted tail)")];
   } else {
     const f = head(forms);
     const rem = tail(forms);
@@ -5012,6 +5048,8 @@ export function xavAirParseBlkBody(forms: readonly unknown[], instsAcc: readonly
         } else {
           return [true, reverse(instsAcc), pi, null];
         }
+      } else if ((!pairp(rem))) {
+        return [null, null, null, (fnName + "/" + bname + ": malformed block body (dotted tail)")];
       } else if (((!al_truthy(hasDsts)) && al_truthy(xavAirTermOpP(op)))) {
         return [null, null, null, (fnName + "/" + bname + ": terminator '" + op + "' in middle of block")];
       } else {
@@ -5022,13 +5060,15 @@ export function xavAirParseBlkBody(forms: readonly unknown[], instsAcc: readonly
 }
 
 /** Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps. */
-export function xavAirParseBlocksLoop(forms: readonly unknown[], bid: bigint, blks: readonly unknown[], b2i: XaiStrIntMap, b2a: XaiStrIntMap, fnName: string): unknown {
+export function xavAirParseBlocksLoop(forms: unknown, bid: bigint, blks: readonly unknown[], b2i: XaiStrIntMap, b2a: XaiStrIntMap, fnName: string): unknown {
   if ((forms === null)) {
     if ((bid === 0n)) {
       return [null, null, null, null, (fnName + ": function has zero blocks")];
     } else {
       return [true, reverse(blks), b2i, b2a, null];
     }
+  } else if ((!pairp(forms))) {
+    return [null, null, null, null, (fnName + ": malformed block list (dotted tail)")];
   } else {
     const f = head(forms);
     if ((!(pairp(f) && al_equal(xavAirId(head(f)), "block") && (xavListLen(f) >= 3n)))) {
@@ -5046,12 +5086,17 @@ export function xavAirParseBlocksLoop(forms: readonly unknown[], bid: bigint, bl
         if ((okP === null)) {
           return [null, null, null, null, (fnName + "/" + bname + ": " + errP)];
         } else {
-          const body = ((pairp(body0) && pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs")) ? tail(body0) : body0);
-          const [okB, insts, term, errB] = xavAirParseBlkBody(body, null, fnName, bname);
-          if ((okB === null)) {
-            return [null, null, null, null, errB];
+          const hasBattrs = (pairp(body0) && (pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs")));
+          if ((al_truthy(hasBattrs) && ((xavListLen(head(body0)) < 1n) || (!al_truthy(xavAirClausesProperP(tail(head(body0)))))))) {
+            return [null, null, null, null, (fnName + "/" + bname + ": malformed block (attrs ...)")];
           } else {
-            return xavAirParseBlocksLoop(tail(forms), al_wrap((bid + 1n)), cons([bid, bname, bparams, insts, term], blks), mapPut(b2i, bname, bid), mapPut(b2a, bname, xavListLen(bparams)), fnName);
+            const body = (al_truthy(hasBattrs) ? tail(body0) : body0);
+            const [okB, insts, term, errB] = xavAirParseBlkBody(body, null, fnName, bname);
+            if ((okB === null)) {
+              return [null, null, null, null, errB];
+            } else {
+              return xavAirParseBlocksLoop(tail(forms), al_wrap((bid + 1n)), cons([bid, bname, bparams, insts, term], blks), mapPut(b2i, bname, bid), mapPut(b2a, bname, xavListLen(bparams)), fnName);
+            }
           }
         }
       }
@@ -5699,18 +5744,28 @@ export function xavAirInitFpTy(ps: XaiStrPairList, m: XaiStrStrMap): XaiStrStrMa
 }), m, ps);
 }
 
-/** Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms */
-export function xavAirScanModItems(items: readonly unknown[], fns: readonly unknown[], fnEffMap: XaiStrSet): unknown {
+/** Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails. */
+export function xavAirScanModItems(items: unknown, fns: readonly unknown[], fnEffMap: XaiStrSet): unknown {
   if ((items === null)) {
-    return [reverse(fns), fnEffMap];
+    return [true, reverse(fns), fnEffMap, null];
+  } else if ((!pairp(items))) {
+    return [null, null, fnEffMap, "malformed air-module item list (dotted tail)"];
   } else {
     const it = head(items);
-    if ((pairp(it) && al_equal(xavAirId(head(it)), "func") && (xavListLen(it) >= 6n))) {
-      const fnName = xavAirId(nth(1n, it));
-      const body0 = tail(tail(tail(tail(tail(it)))));
-      const hasAttrs = (pairp(body0) && (pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs")));
-      const allocP = (al_truthy(hasAttrs) ? xavAirFnHasAllocEffP(tail(head(body0))) : null);
-      return xavAirScanModItems(tail(items), cons(it, fns), ((fnName === null) ? fnEffMap : mapPut(fnEffMap, fnName, allocP)));
+    if ((pairp(it) && al_equal(xavAirId(head(it)), "func"))) {
+      if ((xavListLen(it) < 6n)) {
+        return [null, null, fnEffMap, "malformed (func ...) form"];
+      } else {
+        const fnName = xavAirId(nth(1n, it));
+        const body0 = tail(tail(tail(tail(tail(it)))));
+        const hasAttrs = (pairp(body0) && (pairp(head(body0)) && al_equal(xavAirId(head(head(body0))), "attrs")));
+        if ((al_truthy(hasAttrs) && ((xavListLen(head(body0)) < 1n) || (!al_truthy(xavAirClausesProperP(tail(head(body0)))))))) {
+          return [null, null, fnEffMap, "malformed function (attrs ...) form"];
+        } else {
+          const allocP = (al_truthy(hasAttrs) ? xavAirFnHasAllocEffP(tail(head(body0))) : null);
+          return xavAirScanModItems(tail(items), cons(it, fns), ((fnName === null) ? fnEffMap : mapPut(fnEffMap, fnName, allocP)));
+        }
+      }
     } else {
       return xavAirScanModItems(tail(items), fns, fnEffMap);
     }
@@ -5746,8 +5801,8 @@ export function xavAirEffRawInstSpP(form: unknown, fnEffMap: XaiStrSet): boolean
 }
 
 /** Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`. */
-export function xavAirEffScanStmts(stmts: readonly unknown[], fnEffMap: XaiStrSet): boolean {
-  if ((stmts === null)) {
+export function xavAirEffScanStmts(stmts: unknown, fnEffMap: XaiStrSet): boolean {
+  if ((!pairp(stmts))) {
     return null;
   } else if (al_truthy(xavAirEffRawInstSpP(head(stmts), fnEffMap))) {
     return true;
@@ -5757,8 +5812,8 @@ export function xavAirEffScanStmts(stmts: readonly unknown[], fnEffMap: XaiStrSe
 }
 
 /** Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint. */
-export function xavAirEffScanBlks(blks: readonly unknown[], fnEffMap: XaiStrSet): boolean {
-  if ((blks === null)) {
+export function xavAirEffScanBlks(blks: unknown, fnEffMap: XaiStrSet): boolean {
+  if ((!pairp(blks))) {
     return null;
   } else if ((pairp(head(blks)) && al_equal(xavAirId(head(head(blks))), "block") && (xavListLen(head(blks)) >= 4n) && al_truthy(xavAirEffScanStmts(tail(tail(tail(head(blks)))), fnEffMap)))) {
     return true;
@@ -5811,11 +5866,13 @@ export function xavAirEffFixpt(fns: readonly unknown[], fnEffMap: XaiStrSet, ite
 
 /** Verify a parsed (air-module ...) S-expression */
 export function xavAirVerifyMod(modForm: unknown): unknown {
-  if ((!(pairp(modForm) && al_equal(xavAirId(head(modForm)), "air-module") && pairp(tail(modForm))))) {
+  if (((!pairp(modForm)) || (!(al_equal(xavAirId(head(modForm)), "air-module"))) || (xavListLen(modForm) < 2n))) {
     return [null, "expected (air-module <name> ...)", 0n];
   } else {
-    const [fns, fnEff0] = xavAirScanModItems(tail(tail(modForm)), null, new Map());
-    if ((fns === null)) {
+    const [okS, fns, fnEff0, errS] = xavAirScanModItems(tail(tail(modForm)), null, new Map());
+    if ((okS === null)) {
+      return [null, errS, 0n];
+    } else if ((fns === null)) {
       return [null, "air-module contains zero functions", 0n];
     } else {
       const [okE, fnEffMap, errE] = xavAirEffFixpt(fns, fnEff0, al_wrap((xavListLen(fns) + 4n)));
@@ -6918,7 +6975,7 @@ export function xavAmirVerifyFn(fent: unknown, fnEntries: XaiStrSet, rtTbls: rea
     const metaNgc = nth(1n, fent);
     const noguardP = nth(3n, fent);
     const insts = nth(4n, fent);
-    if (((insts === null) || (!pairp(head(insts))) || (!(al_equal(head(head(insts)), 0n))))) {
+    if (((insts === null) || (xavListLen(insts) < 1n) || (!pairp(head(insts))) || (!(al_equal(head(head(insts)), 0n))))) {
       return [null, (fnName + ": AIR MIR function must start with (0 fn-lbl)"), 0n];
     } else if (((noguardP === null) && (!al_truthy(xavAmirHasGuardP(insts))))) {
       return [null, (fnName + ": missing entry stack guard (gs:[504])"), 0n];
@@ -7001,6 +7058,8 @@ export function xavVerifyAirForm(form: unknown): unknown {
         const [okL, msgL, nfL] = ((lmod === null) ? [true, "OK", 0n] : xavAirVerifyMod(lmod));
         if ((okL === null)) {
           return [null, ("[" + String(mode) + " AIR-L] " + msgL), nfH, 0n, 0n];
+        } else if (((!(mirFns === null)) && (xavListLen(mirFns) < 0n))) {
+          return [null, ("[" + String(mode) + " MIR] malformed mir-fns list (dotted tail)"), al_wrap((nfH + nfL)), 0n, 0n];
         } else {
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const codeLbls = xavAmirCollectCodeLbls(mirFns, new Map());

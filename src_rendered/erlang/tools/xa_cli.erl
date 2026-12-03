@@ -694,7 +694,7 @@ xac_format_ms(DtNs) ->
     (al_str(Whole) ++ "." ++ al_str(Frac)).
 
 %% Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-% -spec xac_parse_uint_loop(string(), integer(), integer(), integer()) -> any().
+% -spec xac_parse_uint_loop(string(), integer(), integer(), any()) -> any().
 xac_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;

@@ -1662,8 +1662,8 @@ export function xafParseArgsLoop(args: XafzStrList, cfg: XafzCfg): XafzOkAny {
         return cons(null, "missing value for --count");
       } else {
         const v = xafParseUint(head(rem));
-        if ((v === null)) {
-          return cons(null, ("invalid integer for --count: " + head(rem)));
+        if (((v === null) || (v > 1000000n))) {
+          return cons(null, ("invalid integer for --count (expected 0..1000000): " + head(rem)));
         } else {
           return xafParseArgsLoop(tail(rem), mapPut(cfg, "count", v));
         }
@@ -1673,8 +1673,8 @@ export function xafParseArgsLoop(args: XafzStrList, cfg: XafzCfg): XafzOkAny {
         return cons(null, "missing value for --jit-batch");
       } else {
         const v = xafParseUint(head(rem));
-        if ((v === null)) {
-          return cons(null, ("invalid integer for --jit-batch: " + head(rem)));
+        if (((v === null) || (v > 1000000n))) {
+          return cons(null, ("invalid integer for --jit-batch (expected 0..1000000): " + head(rem)));
         } else {
           return xafParseArgsLoop(tail(rem), mapPut(cfg, "jit-batch", v));
         }

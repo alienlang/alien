@@ -163,7 +163,7 @@ export function xaJoinRev(revxs: XaIrStrList): string {
 }
 
 /** Tail-recursively prepend elements of a list in reverse order onto an accumulator. */
-export function xaRevPrepend(xs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+export function xaRevPrepend(xs: readonly unknown[], acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {

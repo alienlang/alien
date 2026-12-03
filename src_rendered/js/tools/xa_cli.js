@@ -769,7 +769,7 @@ function xacFormatMs(dtNs) {
 }
 
 /** Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits. */
-/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {unknown} */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {unknown} */
 function xacParseUintLoop(s, i, n, acc) {
   if ((i >= n)) {
     return acc;
