@@ -145,8 +145,8 @@ if [ "$$hit" = "0" ]; then \
 fi
 endef
 
-# Build all 12 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
-tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz
+# Build all 13 native Alien tools (self-hosted: no gcc/as/ld/libc/Python; ordered LPT for optimal `make -j` scheduling)
+tools: build/alien-test build/alien build/alien-lean build/alien-air-eval build/alien-verify build/alien-eval build/alien-render build/alien-link build/alien-opt build/alien-fmt build/alien-ir-verify build/alien-fuzz build/alien-run
 
 build/alien: tools/xa_cli.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
@@ -182,6 +182,9 @@ build/alien-ir-verify: tools/xa_ir_verify.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
 build/alien-fmt: tools/xa_fmt.aln $(COMPILER) | build
+	@$(call compile-native-tool,xa-compile-to-elf-packed)
+
+build/alien-run: tools/xa_run.aln $(COMPILER) | build
 	@$(call compile-native-tool,xa-compile-to-elf-packed)
 
 # Keep the generation rule available to native and cold bootstrap builds.
