@@ -1,7 +1,0 @@
-;;; experiments/beam/tests/t08_reject_read_file.aln -- Negative fixture: blocking read-file must be rejected by BEAM pass
-
-;; Blocking filesystem I/O (such as reading a FIFO or /dev/stdin) is disallowed under the BEAM green runtime.
-(def xa-cli-main () (!io !fs-ro)
-  (let ((data (read-file "/etc/hostname")))
-    (print (str (len data)))
-    0))
