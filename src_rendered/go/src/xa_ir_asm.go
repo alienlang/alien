@@ -206,7 +206,7 @@ func xaJoinRev(revxs XaIrStrList) string {
 }
 
 // Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-func xaRevPrepend(xs []any, acc []any) []any {
+func xaRevPrepend(xs []any, acc any) any {
 	if (xs == nil) {
 		return acc
 	} else {

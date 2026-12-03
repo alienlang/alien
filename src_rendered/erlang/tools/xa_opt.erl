@@ -2758,10 +2758,14 @@ xao_parse_law_forms_loop(Forms, Bmap, Acc) ->
 end)
     end.
 
-%% Parse and sanity-check a list of custom law forms against the built-in law name table.
+%% Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists.
 % -spec xao_parse_law_forms(list(any())) -> {boolean(), any()}.
 xao_parse_law_forms(Forms) ->
-    xao_parse_law_forms_loop(Forms, xao_builtin_law_names_map(), nil).
+    Bad = xao_improper_code(Forms),
+    case (not (Bad =:= nil orelse Bad =:= [])) of
+        true -> [nil | ("invalid law form (improper/dotted list not allowed): " ++ format_sexp(Bad))];
+        false -> xao_parse_law_forms_loop(Forms, xao_builtin_law_names_map(), nil)
+    end.
 
 %% Read, parse, and sanity-check a custom --laws file.
 % !caps: !fs-ro
@@ -8465,15 +8469,15 @@ xao_take_str(Flag, Rest, Opts, Key) ->
         false -> xao_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, al_car(Rest)))
     end.
 
-%% Consume and parse a required non-negative integer option value during CLI argument parsing.
+%% Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 % -spec xao_take_uint(string(), xao_str_list(), xao_opts_map(), string()) -> {boolean(), any()}.
 xao_take_uint(Flag, Rest, Opts, Key) ->
     case (Rest =:= nil orelse Rest =:= []) of
         true -> [nil | ("missing integer value for " ++ Flag)];
         false ->
             Val = xao_parse_uint(al_car(Rest)),
-            case (Val =:= nil orelse Val =:= []) of
-                true -> [nil | ("invalid non-negative integer for " ++ Flag ++ ": " ++ al_car(Rest))];
+            case ((Val =:= nil orelse Val =:= []) orelse (Val > 1000000)) of
+                true -> [nil | ("invalid non-negative integer for " ++ Flag ++ " (expected 0..1000000): " ++ al_car(Rest))];
                 false -> xao_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, Val))
             end
     end.

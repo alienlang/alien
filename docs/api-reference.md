@@ -140,7 +140,7 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
 | `eq` | `(eq a b)` | `pure` | Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal). |
 | `equal` | `(equal a b)` | `pure` | Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`). |
 
-### Higher-Order Call, Parsing, Formatting, Error Trapping & I/O (`13`)
+### Higher-Order Call, Parsing, Formatting, Error Trapping & I/O (`14`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
@@ -534,22 +534,24 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 
 **Combinators, Safe Container Lookups & Pure Wrappers (`16` exports)**:
 
+All 14 generic combinators and container lookups declare explicit Wave 2 function-level type parameters (e.g. `(def (option-map a b) ...)`, `(def (result-map ok ok2 err) ...)`, `(def (map-get-opt k v) ...)`).
+
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| `option-unwrap-or` | `(option-unwrap-or (o (Option a)) (default a)) -> a` | `pure` | Return the `Some` payload or `default` on `None`. |
-| `option-map` | `(option-map (o (Option a)) f) -> (Option any)` | `pure` | Apply pure unary `f` to a `Some` payload; preserve `None`. |
-| `option-and-then` | `(option-and-then (o (Option a)) f) -> (Option any)` | `pure` | Chain an `Option`-returning step over `Some`; short-circuit on `None`. |
-| `option-or` | `(option-or (o (Option a)) (alt (Option a))) -> (Option a)` | `pure` | Return `o` if `Some`, otherwise `alt`. |
-| `result-unwrap-or` | `(result-unwrap-or (r (Result ok err)) (default ok)) -> ok` | `pure` | Return the `Ok` payload or `default` on `Err`. |
-| `result-map` | `(result-map (r (Result ok err)) f) -> (Result any err)` | `pure` | Apply pure unary `f` to an `Ok` payload; re-wrap `Err` unchanged. |
-| `result-map-err` | `(result-map-err (r (Result ok err)) f) -> (Result ok any)` | `pure` | Apply pure unary `f` to an `Err` payload; re-wrap `Ok` unchanged. |
-| `result-and-then` | `(result-and-then (r (Result ok err)) f) -> (Result any err)` | `pure` | Chain a `Result`-returning step over `Ok`; short-circuit and re-wrap `Err`. |
-| `result-to-option` | `(result-to-option (r (Result ok err))) -> (Option ok)` | `pure` | Convert `(Ok v)` to `(Some v)` and `(Err _)` to `(None)`. |
-| `option-to-result` | `(option-to-result (o (Option a)) (e err)) -> (Result a err)` | `pure` | Convert `(Some v)` to `(Ok v)` and `(None)` to `(Err e)`. |
-| `map-get-opt` | `(map-get-opt (m map) key) -> (Option any)` | `pure` | Safe map lookup returning `(Some val)` when `(map-has m key)` (even if `val` is `nil`), else `(None)`. |
-| `vec-get-opt` | `(vec-get-opt (v vec) i) -> (Option any)` | `pure` | Safe flat-vector lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-integer index. |
-| `pvec-get-opt` | `(pvec-get-opt pv i) -> (Option any)` | `pure` | Safe `pvec` lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-`pvec` or non-integer index. |
-| `list-head-opt` | `(list-head-opt xs) -> (Option any)` | `pure` | Returns `(Some (car xs))` on pairs (preserving `nil` car), `(None)` on `nil`, errors on non-lists. |
+| `option-unwrap-or` | `(def (option-unwrap-or a) ((o (Option a)) (default a)) -> a)` | `pure` | Return the `Some` payload or `default` on `None`. |
+| `option-map` | `(def (option-map a b) ((o (Option a)) (f (fn (a) b))) -> (Option b))` | `pure` | Apply pure unary `f` to a `Some` payload; preserve `None`. |
+| `option-and-then` | `(def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b))` | `pure` | Chain an `Option`-returning step over `Some`; short-circuit on `None`. |
+| `option-or` | `(def (option-or a) ((o (Option a)) (alt (Option a))) -> (Option a))` | `pure` | Return `o` if `Some`, otherwise `alt`. |
+| `result-unwrap-or` | `(def (result-unwrap-or ok err) ((r (Result ok err)) (default ok)) -> ok)` | `pure` | Return the `Ok` payload or `default` on `Err`. |
+| `result-map` | `(def (result-map ok ok2 err) ((r (Result ok err)) (f (fn (ok) ok2))) -> (Result ok2 err))` | `pure` | Apply pure unary `f` to an `Ok` payload; re-wrap `Err` unchanged. |
+| `result-map-err` | `(def (result-map-err ok err err2) ((r (Result ok err)) (f (fn (err) err2))) -> (Result ok err2))` | `pure` | Apply pure unary `f` to an `Err` payload; re-wrap `Ok` unchanged. |
+| `result-and-then` | `(def (result-and-then ok ok2 err) ((r (Result ok err)) (f (fn (ok) (Result ok2 err)))) -> (Result ok2 err))` | `pure` | Chain a `Result`-returning step over `Ok`; short-circuit and re-wrap `Err`. |
+| `result-to-option` | `(def (result-to-option ok err) ((r (Result ok err))) -> (Option ok))` | `pure` | Convert `(Ok v)` to `(Some v)` and `(Err _)` to `(None)`. |
+| `option-to-result` | `(def (option-to-result a err) ((o (Option a)) (e err)) -> (Result a err))` | `pure` | Convert `(Some v)` to `(Ok v)` and `(None)` to `(Err e)`. |
+| `map-get-opt` | `(def (map-get-opt k v) ((m (map k v)) (key k)) -> (Option v))` | `pure` | Safe map lookup returning `(Some val)` when `(map-has m key)` (even if `val` is `nil`), else `(None)`. |
+| `vec-get-opt` | `(def (vec-get-opt a) ((v (vec a)) i) -> (Option a))` | `pure` | Safe flat-vector lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-integer index. |
+| `pvec-get-opt` | `(def (pvec-get-opt a) ((pv (pvec a)) i) -> (Option a))` | `pure` | Safe `pvec` lookup supporting negative and BigInt indices; returns `(None)` out of bounds, errors on non-`pvec` or non-integer index. |
+| `list-head-opt` | `(def (list-head-opt a) ((xs (list a))) -> (Option a))` | `pure` | Returns `(Some (car xs))` on pairs (preserving `nil` car), `(None)` on `nil`, errors on non-lists. |
 | `from-try` | `(from-try r) -> (Result any str)` | `pure` | Adapt a runtime `#(ok v)` / `#(err msg)` try-vector into `Result` (formats non-string error payloads via `format-sexp`; returns `(Err "from-try: invalid try result")` on malformed input). |
 | `parse-lisp-result` | `(parse-lisp-result (src str)) -> (Result any str)` | `pure` | Pure S-expression parser returning `(Ok forms)` or `(Err msg)` via `(from-try (try-parse-lisp src))` without requiring `!try`. |
 
@@ -561,7 +563,7 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 | `try-read-file` | `(try-read-file (path str)) -> (Result str str)` | `!fs-ro !try` | Read file contents into `(Ok text)` or `(Err msg)` on I/O failure. |
 | `try-mmap-file` | `(try-mmap-file (path str)) -> (Result str str)` | `!fs-ro !try` | Memory-map a file read-only into `(Ok text)` or `(Err msg)` on failure. |
 | `try-write-file` | `(try-write-file (path str) (data str)) -> (Result bool str)` | `!fs-rw !try` | Write string `data` to `path`, returning `(Ok t)` or `(Err msg)` on I/O failure. |
-| `try-sys-exec` | `(try-sys-exec (argv list) (stdin-str str)) -> (Result list str)` | `!exec !try` | Run external command, returning `(Ok (exit-code stdout stderr))` or `(Err msg)` on spawn/argument failure. |
+| `try-sys-exec` | `(try-sys-exec (argv (list str)) (stdin-str str)) -> (Result list str)` | `!exec !try` | Run external command, returning `(Ok (exit-code stdout stderr))` or `(Err msg)` on spawn/argument failure. |
 
 ---
 

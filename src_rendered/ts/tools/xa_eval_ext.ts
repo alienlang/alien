@@ -5966,9 +5966,11 @@ export function xaeModCheckNoSlashSym(sym_2: unknown, what: string): string {
 }
 
 /** Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table. */
-export function xaeModAddStructDefs(nstr: string, fields: readonly unknown[], defmap: XaeStrSet): XaeStrSet {
+export function xaeModAddStructDefs(nstr: string, fields: unknown, defmap: XaeStrSet): XaeStrSet {
   if ((fields === null)) {
     return defmap;
+  } else if ((!pairp(fields))) {
+    return xaeRaise(("Module error: invalid field list in struct " + nstr));
   } else {
     const f0 = head(fields);
     const fsym = (pairp(f0) ? head(f0) : f0);
@@ -5980,9 +5982,11 @@ export function xaeModAddStructDefs(nstr: string, fields: readonly unknown[], de
 }
 
 /** Registers generated ADT variant field accessors (V-f) in a module's local def table. */
-export function xaeModAddDataVarDefs(vname: string, fspecs: readonly unknown[], defmap: XaeStrSet): XaeStrSet {
+export function xaeModAddDataVarDefs(vname: string, fspecs: unknown, defmap: XaeStrSet): XaeStrSet {
   if ((fspecs === null)) {
     return defmap;
+  } else if ((!pairp(fspecs))) {
+    return xaeRaise(("Module error: invalid field list in variant " + vname));
   } else {
     const f0 = head(fspecs);
     const fsym = (pairp(f0) ? head(f0) : f0);
@@ -5992,14 +5996,17 @@ export function xaeModAddDataVarDefs(vname: string, fspecs: readonly unknown[], 
 }
 
 /** Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl. */
-export function xaeModAddDataVars(tname: string, vars: readonly unknown[], defmap: XaeStrSet, adtset: ReadonlyMap<string, string>): [XaeStrSet, ReadonlyMap<string, string>] {
+export function xaeModAddDataVars(tname: string, vars: unknown, defmap: XaeStrSet, adtset: ReadonlyMap<string, string>): [XaeStrSet, ReadonlyMap<string, string>] {
   if ((vars === null)) {
     return cons(defmap, adtset);
+  } else if ((!pairp(vars))) {
+    return xaeRaise(("Module error: invalid variant list in data type " + tname));
   } else {
     const v = head(vars);
     const vsym = (symbolp(v) ? v : (pairp(v) ? head(v) : null));
     const vn = xaeModCheckNoSlashSym(vsym, ("variant of " + tname));
     const fspecs = (symbolp(v) ? null : tail(v));
+    const _chk = (al_truthy(xaeProperListP(fspecs)) ? true : xaeRaise(("Module error: invalid field list in variant " + vn + " of " + tname)));
     const d1 = mapPut(mapPut(defmap, vn, true), (vn + "-p"), true);
     const d2 = xaeModAddDataVarDefs(vn, fspecs, d1);
     const a1 = mapPut(adtset, vn, ((fspecs === null) ? sym("nullary") : sym("ctor")));
@@ -6096,7 +6103,7 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
-        if ((!pairp(tail(f)))) {
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
           return xaeRaise(("Module error: invalid struct in module " + mname));
         } else {
           const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
@@ -6105,12 +6112,13 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
           const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? xaeRaise(("Module error: struct name cannot contain '/': " + sname)) : true);
           const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
           const fields = xaeModRawStructFields(tail(tail(f)), tpset, typmap);
+          const _fchk = (al_truthy(xaeProperListP(fields)) ? true : xaeRaise(("Module error: invalid struct fields in module " + mname)));
           const d0 = mapPut(mapPut(mapPut(defmap, sname, true), ("make-" + sname), true), (sname + "-p"), true);
           const d1 = xaeModAddStructDefs(sname, fields, d0);
           return xaeModScanBody(tail(body), mname, exps, d1, mapPut(typmap, sname, ntparams), adtset);
         }
       } else if (al_equal(hn, "data")) {
-        if ((!pairp(tail(f)))) {
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
           return xaeRaise(("Module error: invalid data type in module " + mname));
         } else {
           const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
@@ -6210,18 +6218,26 @@ export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unkn
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
-        const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
-        const sname = al_at(hinfo, 0n);
-        const ntparams = al_at(hinfo, 1n);
-        const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + sname)) : true);
-        return xaeModCollectLoop(tail(forms), modmap, topdefs, mapPut(toptypes, sname, ntparams), topadt);
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
+          return xaeRaise("Struct error: invalid struct form");
+        } else {
+          const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
+          const sname = al_at(hinfo, 0n);
+          const ntparams = al_at(hinfo, 1n);
+          const _chk = ((stringFind(sname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + sname)) : true);
+          return xaeModCollectLoop(tail(forms), modmap, topdefs, mapPut(toptypes, sname, ntparams), topadt);
+        }
       } else if (al_equal(hn, "data")) {
-        const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
-        const tname = al_at(hinfo, 0n);
-        const ntparams = al_at(hinfo, 1n);
-        const _chk = ((stringFind(tname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + tname)) : true);
-        const res = xaeModAddDataVars(tname, tail(tail(f)), topdefs, topadt);
-        return xaeModCollectLoop(tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
+        if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
+          return xaeRaise("Data error: invalid data form");
+        } else {
+          const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
+          const tname = al_at(hinfo, 0n);
+          const ntparams = al_at(hinfo, 1n);
+          const _chk = ((stringFind(tname, "/", 0n) >= 0n) ? xaeRaise(("Module error: identifier cannot contain '/': " + tname)) : true);
+          const res = xaeModAddDataVars(tname, tail(tail(f)), topdefs, topadt);
+          return xaeModCollectLoop(tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
+        }
       } else {
         return xaeModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
       }
@@ -9355,7 +9371,7 @@ export function xaeMacDerivedP(s: string, am: XaeStrSet, i: bigint, n: bigint): 
 }
 
 /** Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map. */
-export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: bigint, am: unknown, dids: XaeStrList, gm: XaeStrIntMap): XaeStrIntMap {
+export function xaeMacChkOutLoop(stk: readonly unknown[], args: unknown, mid: unknown, am: unknown, dids: XaeStrList, gm: ReadonlyMap<string, unknown>): ReadonlyMap<string, unknown> {
   if ((stk === null)) {
     return gm;
   } else {
@@ -10465,8 +10481,8 @@ export function xaeNflListTail(x: unknown): unknown {
   }
 }
 
-/** Pops n reconstructed child values from a value stack onto a target tail list. */
-export function xaeNflPopN<A>(n: bigint, vals: readonly A[], acc: readonly A[]): [readonly A[], readonly A[]] {
+/** Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom). */
+export function xaeNflPopN(n: bigint, vals: readonly unknown[], acc: unknown): [unknown, unknown] {
   if ((n === 0n)) {
     return cons(acc, vals);
   } else {

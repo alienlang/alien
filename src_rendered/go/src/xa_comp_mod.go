@@ -4815,7 +4815,7 @@ func xaXaoChkIfitems(xs any) any {
 	m := nth(1, it)
 	return alAnd(pairp(m), func() any { return alAnd(symbolp(alHead(m)), func() any { return func() any {
 	mh := stringDowncase(alStr(alHead(m)))
-	return (alEqual(mh, "__xa_struct_meta") || alEqual(mh, "__xa_data_meta") || alEqual(mh, "__xa_type_meta"))
+	return alOr(alEqual(mh, "__xa_struct_meta"), func() any { return alOr(alEqual(mh, "__xa_data_meta"), func() any { return alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) }) }) })
 }() }) })
 }())) {
 				return xaXaoChkIfitems(alTail(xs))

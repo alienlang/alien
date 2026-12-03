@@ -105,7 +105,7 @@ pub fn xa_join_rev(revxs: XaIrStrList) -> String {
 }
 
 /// Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-pub fn xa_rev_prepend(xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+pub fn xa_rev_prepend(xs: Vec<Val>, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {

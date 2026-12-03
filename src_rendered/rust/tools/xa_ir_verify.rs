@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 335 fns, 0 structs | 31 effectful]
+// [Alien pure view (rust) | 336 fns, 0 structs | 31 effectful]
 // effects: sys-exec=5
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -665,8 +665,8 @@ pub fn xav_nfx_put(nfx: i64, r: i64, flag: Val) -> i64 {
 }
 
 /// Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-pub fn xav_collect_code_lbls_insts(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
-    if insts.is_none() {
+pub fn xav_collect_code_lbls_insts(insts: Val, m: XaiStrSet) -> XaiStrSet {
+    if (!pairp(insts)) {
         m
     } else {
         let ins = head(insts);
@@ -675,17 +675,18 @@ pub fn xav_collect_code_lbls_insts(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
 }
 
 /// Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
-pub fn xav_collect_code_lbls_fns(fns: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
-    if fns.is_none() {
+pub fn xav_collect_code_lbls_fns(fns: Val, m: XaiStrSet) -> XaiStrSet {
+    if (!pairp(fns)) {
         m
     } else {
-        xav_collect_code_lbls_fns(tail(fns), xav_collect_code_lbls_insts(tail(head(fns)), m))
+        let f = head(fns);
+        xav_collect_code_lbls_fns(tail(fns), (if pairp(f) { xav_collect_code_lbls_insts(tail(f), m) } else { m }))
     }
 }
 
 /// Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
-pub fn xav_amir_collect_code_lbls(fents: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
-    if fents.is_none() {
+pub fn xav_amir_collect_code_lbls(fents: Val, m: XaiStrSet) -> XaiStrSet {
+    if (!pairp(fents)) {
         m
     } else {
         let fe = head(fents);
@@ -4109,23 +4110,44 @@ pub fn xav_air_tail_clause_p(x: Val) -> bool {
 } } else { None })
 }
 
-/// Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
-pub fn xav_air_split_clauses_loop(xs: Vec<Val>, args: Vec<Val>, cls: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+/// Verify every element of a list of AIR clauses or subforms is either atomic or a proper list.
+pub fn xav_air_clauses_proper_p(cls: Val) -> bool {
+    if cls.is_none() {
+        true
+    } else if (!pairp(cls)) {
+        None
+    } else if (pairp(head(cls)) && (xav_list_len(head(cls)) < 0)) {
+        None
+    } else {
+        xav_air_clauses_proper_p(tail(cls))
+    }
+}
+
+/// Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err).
+pub fn xav_air_split_clauses_loop(xs: Val, args: Vec<Val>, cls: Vec<Val>) -> Val {
     if xs.is_none() {
-        cons(reverse(args), reverse(cls))
+        (true, reverse(args), reverse(cls), None)
+    } else if (!pairp(xs)) {
+        (None, None, None, "malformed AIR instruction (dotted tail)")
     } else {
         let x = head(xs);
         if al_truthy(xav_air_tail_clause_p(x)) {
-            xav_air_split_clauses_loop(tail(xs), args, cons(x, cls))
+            if ((xav_list_len(x) < 1) || (!al_truthy(xav_air_clauses_proper_p(tail(x))))) {
+                (None, None, None, "malformed AIR tail clause (dotted tail)")
+            } else {
+                xav_air_split_clauses_loop(tail(xs), args, cons(x, cls))
+            }
+        } else if (pairp(x) && ((xav_air_id(head(x)) == "blk") || (xav_air_id(head(x)) == "default")) && (xav_list_len(x) < 2)) {
+            (None, None, None, "malformed AIR block/default operand (dotted tail)")
         } else {
             xav_air_split_clauses_loop(tail(xs), cons(x, args), cls)
         }
     }
 }
 
-/// Check whether clause list contains (attr key val) or bare key inside (attrs ...)
-pub fn xav_air_clauses_has_attr_p(cls: Vec<Val>, key: String) -> bool {
-    if cls.is_none() {
+/// Check whether clause list contains (attr key val) or bare key inside (attrs ...).
+pub fn xav_air_clauses_has_attr_p(cls: Val, key: String) -> bool {
+    if (!pairp(cls)) {
         None
     } else {
         let c = head(cls);
@@ -4149,8 +4171,8 @@ pub fn xav_air_clauses_has_attr_p(cls: Vec<Val>, key: String) -> bool {
 }
 
 /// Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
-pub fn xav_air_list_has_id_p(xs: Vec<Val>, key: String) -> bool {
-    if xs.is_none() {
+pub fn xav_air_list_has_id_p(xs: Val, key: String) -> bool {
+    if (!pairp(xs)) {
         None
     } else if (xav_air_id(head(xs)) == key) {
         true
@@ -4165,9 +4187,9 @@ pub fn xav_air_list_has_id_p(xs: Vec<Val>, key: String) -> bool {
     }
 }
 
-/// Extract effect names from function attrs list ((effects ...) ...)
-pub fn xav_air_fn_has_alloc_eff_p(attrs: Vec<Val>) -> bool {
-    if attrs.is_none() {
+/// Extract effect names from function attrs list ((effects ...) ...).
+pub fn xav_air_fn_has_alloc_eff_p(attrs: Val) -> bool {
+    if (!pairp(attrs)) {
         None
     } else {
         let a = head(attrs);
@@ -4194,14 +4216,16 @@ pub fn xav_air_type_str(ty: Val) -> String {
 }
 
 /// Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
-pub fn xav_air_parse_params_loop(ps: Vec<Val>, acc: XaiStrPairList) -> Val {
+pub fn xav_air_parse_params_loop(ps: Val, acc: XaiStrPairList) -> Val {
     if ps.is_none() {
         (true, reverse(acc), None)
+    } else if (!pairp(ps)) {
+        (None, None, "malformed AIR parameter list (dotted tail)")
     } else {
         let p = head(ps);
         if (symbolp(p) && (!p.is_none()) && (!(al_eq(p, true)))) {
             xav_air_parse_params_loop(tail(ps), cons(cons(p.to_string(), "val"), acc))
-        } else if (pairp(p) && pairp(tail(p))) {
+        } else if (pairp(p) && (xav_list_len(p) >= 2)) {
             let nm = xav_air_id(nth(0, p));
             if (nm.is_none() || (nm == "t")) {
                 (None, None, "invalid AIR parameter name")
@@ -4221,7 +4245,7 @@ pub fn xav_air_parse_dsts(dspec: Val) -> Val {
     } else if pairp(head(dspec)) {
         xav_air_parse_params_loop(dspec, None)
     } else {
-        if (!pairp(tail(dspec))) {
+        if (xav_list_len(dspec) < 2) {
             (None, None, "malformed single '=' destination")
         } else {
             let nm = xav_air_id(nth(0, dspec));
@@ -4236,8 +4260,8 @@ pub fn xav_air_parse_dsts(dspec: Val) -> Val {
 
 /// Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 pub fn xav_air_parse_inst(form: Val) -> Val {
-    if (!pairp(form)) {
-        (None, None, "AIR instruction is not a list")
+    if ((!pairp(form)) || (xav_list_len(form) < 1)) {
+        (None, None, "AIR instruction is not a proper list")
     } else {
         let hd = xav_air_id(head(form));
         if (hd == "=") {
@@ -4250,17 +4274,21 @@ pub fn xav_air_parse_inst(form: Val) -> Val {
                 } else {
                     let rhs = nth(2, form);
                     let tcls = tail(tail(tail(form)));
-                    if (!pairp(rhs)) {
+                    if ((!pairp(rhs)) || (xav_list_len(rhs) < 1)) {
                         (None, None, "malformed '=' RHS")
+                    } else if (!al_truthy(xav_air_clauses_proper_p(tcls))) {
+                        (None, None, "malformed '=' trailing clause (dotted tail)")
                     } else {
                         let op = xav_air_id(head(rhs));
-                        let sp = xav_air_split_clauses_loop(tail(rhs), None, None);
-                        let args = head(sp);
-                        let cls = xav_append_fast(tail(sp), tcls);
                         if op.is_none() {
                             (None, None, "missing op in '=' RHS")
                         } else {
-                            (true, vec![dsts, op, args, cls], None)
+                            let (ok_s, args, cls0, err_s) = xav_air_split_clauses_loop(tail(rhs), None, None);
+                            if ok_s.is_none() {
+                                (None, None, err_s)
+                            } else {
+                                (true, vec![dsts, op, args, xav_append_fast(cls0, tcls)], None)
+                            }
                         }
                     }
                 }
@@ -4268,8 +4296,12 @@ pub fn xav_air_parse_inst(form: Val) -> Val {
         } else if hd.is_none() {
             (None, None, "missing op in AIR instruction")
         } else {
-            let sp = xav_air_split_clauses_loop(tail(form), None, None);
-            (true, vec![None, hd, head(sp), tail(sp)], None)
+            let (ok_s, args, cls, err_s) = xav_air_split_clauses_loop(tail(form), None, None);
+            if ok_s.is_none() {
+                (None, None, err_s)
+            } else {
+                (true, vec![None, hd, args, cls], None)
+            }
         }
     }
 }
@@ -4278,7 +4310,7 @@ pub fn xav_air_parse_inst(form: Val) -> Val {
 pub fn xav_air_parse_blk_ref(x: Val) -> Val {
     if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
         (true, cons(x.to_string(), None), None)
-    } else if (pairp(x) && (!xav_air_id(head(x)).is_none())) {
+    } else if (pairp(x) && (xav_list_len(x) >= 1) && (!xav_air_id(head(x)).is_none())) {
         (true, cons(xav_air_id(head(x)), tail(x)), None)
     } else {
         (None, None, "malformed block reference")
@@ -4316,8 +4348,8 @@ pub fn xav_air_opnd_vars(x: Val, acc: XaiStrList) -> XaiStrList {
 }
 
 /// Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
-pub fn xav_air_opnds_vars_loop(xs: Vec<Val>, acc: XaiStrList) -> XaiStrList {
-    if xs.is_none() {
+pub fn xav_air_opnds_vars_loop(xs: Val, acc: XaiStrList) -> XaiStrList {
+    if (!pairp(xs)) {
         acc
     } else {
         xav_air_opnds_vars_loop(tail(xs), xav_air_opnd_vars(head(xs), acc))
@@ -4325,12 +4357,12 @@ pub fn xav_air_opnds_vars_loop(xs: Vec<Val>, acc: XaiStrList) -> XaiStrList {
 }
 
 /// Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
-pub fn xav_air_collect_blk_opnds_loop(args: Vec<Val>, acc: Vec<(String, Vec<Val>)>) -> Vec<(String, Vec<Val>)> {
-    if args.is_none() {
+pub fn xav_air_collect_blk_opnds_loop(args: Val, acc: Vec<(String, Vec<Val>)>) -> Vec<(String, Vec<Val>)> {
+    if (!pairp(args)) {
         reverse(acc)
     } else {
         let x = head(args);
-        if (pairp(x) && (xav_air_id(head(x)) == "blk") && pairp(tail(x))) {
+        if (pairp(x) && (xav_air_id(head(x)) == "blk") && (xav_list_len(x) >= 2)) {
             let bn = xav_air_id(nth(1, x));
             xav_air_collect_blk_opnds_loop(tail(args), (if bn.is_none() { acc } else { cons(cons(bn, tail(tail(x))), acc) }))
         } else {
@@ -4343,6 +4375,8 @@ pub fn xav_air_collect_blk_opnds_loop(args: Vec<Val>, acc: Vec<(String, Vec<Val>
 pub fn xav_air_parse_sw_arms(arms: Val, acc: Val) -> Val {
     if arms.is_none() {
         (true, reverse(acc), None)
+    } else if (!pairp(arms)) {
+        (None, None, "malformed switch arms list (dotted tail)")
     } else {
         let a = head(arms);
         if (!(pairp(a) && (xav_list_len(a) == 2))) {
@@ -4440,9 +4474,11 @@ pub fn xav_air_collect_tgts_vars(tgts: Vec<(String, Vec<Val>)>, acc: XaiStrList)
 /// Parse all blocks of a function:
 /// Returns (values ok-p blks-list bname->id bname->arity err)
 /// Each parsed block is: (list bid bname bparams insts-list term)
-pub fn xav_air_parse_blk_body(forms: Vec<Val>, insts_acc: Vec<Val>, fn_name: String, bname: String) -> Val {
+pub fn xav_air_parse_blk_body(forms: Val, insts_acc: Vec<Val>, fn_name: String, bname: String) -> Val {
     if forms.is_none() {
         (None, None, None, concat(fn_name, "/", bname, ": empty block missing terminator"))
+    } else if (!pairp(forms)) {
+        (None, None, None, concat(fn_name, "/", bname, ": malformed block body (dotted tail)"))
     } else {
         let f = head(forms);
         let rem = tail(forms);
@@ -4458,6 +4494,8 @@ pub fn xav_air_parse_blk_body(forms: Vec<Val>, insts_acc: Vec<Val>, fn_name: Str
                 } else {
                     (true, reverse(insts_acc), pi, None)
                 }
+            } else if (!pairp(rem)) {
+                (None, None, None, concat(fn_name, "/", bname, ": malformed block body (dotted tail)"))
             } else if ((!al_truthy(has_dsts)) && al_truthy(xav_air_term_op_p(op))) {
                 (None, None, None, concat(fn_name, "/", bname, ": terminator '", op, "' in middle of block"))
             } else {
@@ -4468,13 +4506,15 @@ pub fn xav_air_parse_blk_body(forms: Vec<Val>, insts_acc: Vec<Val>, fn_name: Str
 }
 
 /// Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-pub fn xav_air_parse_blocks_loop(forms: Vec<Val>, bid: i64, blks: Vec<Val>, b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: String) -> Val {
+pub fn xav_air_parse_blocks_loop(forms: Val, bid: i64, blks: Vec<Val>, b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: String) -> Val {
     if forms.is_none() {
         if (bid == 0) {
             (None, None, None, None, concat(fn_name, ": function has zero blocks"))
         } else {
             (true, reverse(blks), b2i, b2a, None)
         }
+    } else if (!pairp(forms)) {
+        (None, None, None, None, concat(fn_name, ": malformed block list (dotted tail)"))
     } else {
         let f = head(forms);
         if (!(pairp(f) && (xav_air_id(head(f)) == "block") && (xav_list_len(f) >= 3))) {
@@ -4492,12 +4532,17 @@ pub fn xav_air_parse_blocks_loop(forms: Vec<Val>, bid: i64, blks: Vec<Val>, b2i:
                 if ok_p.is_none() {
                     (None, None, None, None, concat(fn_name, "/", bname, ": ", err_p))
                 } else {
-                    let body = (if (pairp(body0) && pairp(head(body0)) && (xav_air_id(head(head(body0))) == "attrs")) { tail(body0) } else { body0 });
-                    let (ok_b, insts, term, err_b) = xav_air_parse_blk_body(body, None, fn_name, bname);
-                    if ok_b.is_none() {
-                        (None, None, None, None, err_b)
+                    let has_battrs = (pairp(body0) && (pairp(head(body0)) && (xav_air_id(head(head(body0))) == "attrs")));
+                    if (al_truthy(has_battrs) && ((xav_list_len(head(body0)) < 1) || (!al_truthy(xav_air_clauses_proper_p(tail(head(body0))))))) {
+                        (None, None, None, None, concat(fn_name, "/", bname, ": malformed block (attrs ...)"))
                     } else {
-                        xav_air_parse_blocks_loop(tail(forms), al_wrap((bid + 1)), cons(vec![bid, bname, bparams, insts, term], blks), map_put(b2i, bname, bid), map_put(b2a, bname, xav_list_len(bparams)), fn_name)
+                        let body = (if al_truthy(has_battrs) { tail(body0) } else { body0 });
+                        let (ok_b, insts, term, err_b) = xav_air_parse_blk_body(body, None, fn_name, bname);
+                        if ok_b.is_none() {
+                            (None, None, None, None, err_b)
+                        } else {
+                            xav_air_parse_blocks_loop(tail(forms), al_wrap((bid + 1)), cons(vec![bid, bname, bparams, insts, term], blks), map_put(b2i, bname, bid), map_put(b2a, bname, xav_list_len(bparams)), fn_name)
+                        }
                     }
                 }
             }
@@ -5139,18 +5184,28 @@ pub fn xav_air_init_fp_ty(ps: XaiStrPairList, m: XaiStrStrMap) -> XaiStrStrMap {
 }), m, ps)
 }
 
-/// Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
-pub fn xav_air_scan_mod_items(items: Vec<Val>, fns: Vec<Val>, fn_eff_map: XaiStrSet) -> Val {
+/// Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
+pub fn xav_air_scan_mod_items(items: Val, fns: Vec<Val>, fn_eff_map: XaiStrSet) -> Val {
     if items.is_none() {
-        (reverse(fns), fn_eff_map)
+        (true, reverse(fns), fn_eff_map, None)
+    } else if (!pairp(items)) {
+        (None, None, fn_eff_map, "malformed air-module item list (dotted tail)")
     } else {
         let it = head(items);
-        if (pairp(it) && (xav_air_id(head(it)) == "func") && (xav_list_len(it) >= 6)) {
-            let fn_name = xav_air_id(nth(1, it));
-            let body0 = tail(tail(tail(tail(tail(it)))));
-            let has_attrs = (pairp(body0) && (pairp(head(body0)) && (xav_air_id(head(head(body0))) == "attrs")));
-            let alloc_p = (if al_truthy(has_attrs) { xav_air_fn_has_alloc_eff_p(tail(head(body0))) } else { None });
-            xav_air_scan_mod_items(tail(items), cons(it, fns), (if fn_name.is_none() { fn_eff_map } else { map_put(fn_eff_map, fn_name, alloc_p) }))
+        if (pairp(it) && (xav_air_id(head(it)) == "func")) {
+            if (xav_list_len(it) < 6) {
+                (None, None, fn_eff_map, "malformed (func ...) form")
+            } else {
+                let fn_name = xav_air_id(nth(1, it));
+                let body0 = tail(tail(tail(tail(tail(it)))));
+                let has_attrs = (pairp(body0) && (pairp(head(body0)) && (xav_air_id(head(head(body0))) == "attrs")));
+                if (al_truthy(has_attrs) && ((xav_list_len(head(body0)) < 1) || (!al_truthy(xav_air_clauses_proper_p(tail(head(body0))))))) {
+                    (None, None, fn_eff_map, "malformed function (attrs ...) form")
+                } else {
+                    let alloc_p = (if al_truthy(has_attrs) { xav_air_fn_has_alloc_eff_p(tail(head(body0))) } else { None });
+                    xav_air_scan_mod_items(tail(items), cons(it, fns), (if fn_name.is_none() { fn_eff_map } else { map_put(fn_eff_map, fn_name, alloc_p) }))
+                }
+            }
         } else {
             xav_air_scan_mod_items(tail(items), fns, fn_eff_map)
         }
@@ -5186,8 +5241,8 @@ pub fn xav_air_eff_raw_inst_sp_p(form: Val, fn_eff_map: XaiStrSet) -> bool {
 }
 
 /// Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
-pub fn xav_air_eff_scan_stmts(stmts: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
-    if stmts.is_none() {
+pub fn xav_air_eff_scan_stmts(stmts: Val, fn_eff_map: XaiStrSet) -> bool {
+    if (!pairp(stmts)) {
         None
     } else if al_truthy(xav_air_eff_raw_inst_sp_p(head(stmts), fn_eff_map)) {
         true
@@ -5197,8 +5252,8 @@ pub fn xav_air_eff_scan_stmts(stmts: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
 }
 
 /// Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
-pub fn xav_air_eff_scan_blks(blks: Vec<Val>, fn_eff_map: XaiStrSet) -> bool {
-    if blks.is_none() {
+pub fn xav_air_eff_scan_blks(blks: Val, fn_eff_map: XaiStrSet) -> bool {
+    if (!pairp(blks)) {
         None
     } else if (pairp(head(blks)) && (xav_air_id(head(head(blks))) == "block") && (xav_list_len(head(blks)) >= 4) && al_truthy(xav_air_eff_scan_stmts(tail(tail(tail(head(blks)))), fn_eff_map))) {
         true
@@ -5251,11 +5306,13 @@ pub fn xav_air_eff_fixpt(fns: Vec<Val>, fn_eff_map: XaiStrSet, iters: i64) -> Va
 
 /// Verify a parsed (air-module ...) S-expression
 pub fn xav_air_verify_mod(mod_form: Val) -> Val {
-    if (!(pairp(mod_form) && (xav_air_id(head(mod_form)) == "air-module") && pairp(tail(mod_form)))) {
+    if ((!pairp(mod_form)) || (!(xav_air_id(head(mod_form)) == "air-module")) || (xav_list_len(mod_form) < 2)) {
         (None, "expected (air-module <name> ...)", 0)
     } else {
-        let (fns, fn_eff0) = xav_air_scan_mod_items(tail(tail(mod_form)), None, HashMap::new());
-        if fns.is_none() {
+        let (ok_s, fns, fn_eff0, err_s) = xav_air_scan_mod_items(tail(tail(mod_form)), None, HashMap::new());
+        if ok_s.is_none() {
+            (None, err_s, 0)
+        } else if fns.is_none() {
             (None, "air-module contains zero functions", 0)
         } else {
             let (ok_e, fn_eff_map, err_e) = xav_air_eff_fixpt(fns, fn_eff0, al_wrap((xav_list_len(fns) + 4)));
@@ -6311,7 +6368,7 @@ pub fn xav_amir_verify_fn(fent: Val, fn_entries: XaiStrSet, rt_tbls: Vec<Val>, c
         let meta_ngc = nth(1, fent);
         let noguard_p = nth(3, fent);
         let insts = nth(4, fent);
-        if (insts.is_none() || (!pairp(head(insts))) || (!(head(head(insts)) == 0))) {
+        if (insts.is_none() || (xav_list_len(insts) < 1) || (!pairp(head(insts))) || (!(head(head(insts)) == 0))) {
             (None, concat(fn_name, ": AIR MIR function must start with (0 fn-lbl)"), 0)
         } else if (noguard_p.is_none() && (!al_truthy(xav_amir_has_guard_p(insts)))) {
             (None, concat(fn_name, ": missing entry stack guard (gs:[504])"), 0)
@@ -6392,6 +6449,8 @@ pub fn xav_verify_air_form(form: Val) -> Val {
                 let (ok_l, msg_l, nf_l) = (if lmod.is_none() { (true, "OK", 0) } else { xav_air_verify_mod(lmod) });
                 if ok_l.is_none() {
                     (None, concat("[", mode.to_string(), " AIR-L] ", msg_l), nf_h, 0, 0)
+                } else if ((!mir_fns.is_none()) && (xav_list_len(mir_fns) < 0)) {
+                    (None, concat("[", mode.to_string(), " MIR] malformed mir-fns list (dotted tail)"), al_wrap((nf_h + nf_l)), 0, 0)
                 } else {
                     let fn_entries = xav_amir_collect_entries(mir_fns, HashMap::new());
                     let code_lbls = xav_amir_collect_code_lbls(mir_fns, HashMap::new());

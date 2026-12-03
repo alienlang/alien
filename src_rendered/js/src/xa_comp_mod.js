@@ -4735,7 +4735,7 @@ function xaXaoChkIfitems(xs) {
   const m = nth(1n, it);
   return (pairp(m) ? (symbolp(head(m)) ? (() => {
   const mh = stringDowncase(String(head(m)));
-  return (al_equal(mh, "__xa_struct_meta") || (al_equal(mh, "__xa_data_meta") || al_equal(mh, "__xa_type_meta")));
+  return (al_equal(mh, "__xa_struct_meta") ? true : (al_equal(mh, "__xa_data_meta") ? true : (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null)));
 })() : null) : null);
 })()))) {
         return xaXaoChkIfitems(tail(xs));

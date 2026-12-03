@@ -378,7 +378,10 @@ xa_air_type_bytes(Ty) ->
             false -> 0
         end;
         false -> case ((is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= vec) andalso al_pairp(al_cdr(Ty)) andalso al_pairp(al_cdr(al_cdr(Ty))) andalso al_null(al_cdr(al_cdr(al_cdr(Ty))))) of
-            true -> Eb = xa_air_scalar_type_bytes(al_nth(1, Ty)),
+            true -> Eb = case is_list(al_nth(1, Ty)) of
+                true -> xa_air_scalar_type_bytes(al_nth(1, Ty));
+                false -> -1
+            end,
             Lanes = al_nth(2, Ty),
             case ((Eb > 0) andalso is_number(Lanes) andalso (Lanes >= 1) andalso (Lanes =< 65536)) of
                 true -> (Eb * Lanes);

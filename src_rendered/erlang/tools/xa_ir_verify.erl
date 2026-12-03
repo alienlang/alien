@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 335 fns, 0 structs | 31 effectful]
+% [Alien pure view (erlang) | 336 fns, 0 structs | 31 effectful]
 % effects: sys-exec=5
 -module(alien_mod).
--export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/6, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms/1, xav_verify_ir_file/1, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_parse_blocks_loop/6, xav_air_check_tgt_list/6, xav_air_collect_inst_blk_refs/2, xav_air_build_cfg_loop/6, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_pack_aux/2, xav_amir_step_aux/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form/1, xav_verify_air_file/1, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_run_air_pos_loop/7, xav_run_air_suite/3, xav_run_self_test/3, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
+-export([xav_fail2/1, xav_fail3/1, xav_write_stdout/1, xav_write_stderr/1, xav_err/1, xav_rev_append/2, xav_append_fast/2, xav_list_all_p/2, xav_list_any_p/2, xav_list_fold/3, xav_list_len_loop/2, xav_list_len/1, xav_ms_since/1, xav_is_ws/1, xav_trim_left/3, xav_trim_right/3, xav_trim/1, xav_rstrip_nl_loop/2, xav_rstrip_nl/1, xav_trunc/2, xav_match_at_loop/5, xav_str_starts_with_p/2, xav_str_ends_with_p/2, xav_str_contains_p/2, xav_all_digits_p/3, xav_is_hex_char_p/1, xav_all_hex_loop/3, xav_all_hex_p/1, xav_parse_uint_loop/4, xav_parse_uint/1, xav_hex_val/1, xav_parse_hex_loop/4, xav_parse_hex/1, xav_path_join/2, xav_file_exists_p/1, xav_executable_p/1, xav_resolve_tool/1, xav_mktemp_dir/0, xav_rm_rf/1, xav_run_cmd/2, xav_split_lines_loop/4, xav_split_lines/1, xav_map_union_keys/3, xav_map_union/2, xav_map_keys_eq_loop/2, xav_set_eq_p/2, xav_rslots_merge_val/2, xav_rslots_merge_keys/4, xav_rslots_merge/2, xav_rslots_eq_loop/3, xav_rslots_eq_p/2, xav_nfx_p/2, xav_nfx_set/2, xav_nfx_clr/2, xav_nfx_put/3, xav_collect_code_lbls_insts/2, xav_collect_code_lbls_fns/2, xav_amir_collect_code_lbls/2, xav_skip_ws/3, xav_unesc_char/3, xav_scan_str_esc/5, xav_find_bs_before/3, xav_scan_str_fast/3, xav_scan_fixnum/4, xav_intern_sym/4, xav_parse_atom_slice/4, xav_wrap_quotes/2, xav_parse_loop/6, xav_skip_shebang/2, xav_parse_sexps/1, xav_reg_name/1, xav_lbl_key/1, xav_valid_cc_p/1, xav_trap_label_p/1, xav_build_set_loop/2, xav_build_mask_map_loop/3, xav_rt_strict_noalloc_set/0, xav_rt_rax_only_set/0, xav_rt_cca_preserve_set/0, xav_rt_xmm_preserve_set/0, xav_rt_xmm_partial_map/0, xav_make_rt_tables/0, xav_bit/1, xav_norm_callee_fn/1, xav_call_clobber_masks/3, xav_reg_ok_p/1, xav_i32_ok_p/1, xav_i64_ok_p/1, xav_lbl_operand_ok_p/1, xav_check_inst_bounds/5, xav_is_tg_sublabel_p/1, xav_fn_start_label_p/2, xav_collect_labels_loop/2, xav_fn_has_lbl_loop/2, xav_collect_fn_entries_loop/2, xav_split_fns_loop/4, xav_split_fns/1, xav_alias_target_loop/4, xav_scan_fn_mv_loop/7, xav_seed_mv_info_loop/4, xav_min_tail_mv_loop/3, xav_mv_fixpt_pass/4, xav_mv_fixpt_loop/4, xav_compute_fn_mv_min/1, xav_is_term_inst_p/1, xav_index_fn_loop/6, xav_build_blocks_loop/7, xav_map_lbls_to_blks/4, xav_jtbl_label_at/4, xav_collect_jtbl_succs_loop/5, xav_jtbl_succs/3, xav_block_succs/7, xav_mk_st/10, xav_entry_state/0, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join_loop/4, xav_vk_join/2, xav_state_eq_p/2, xav_state_merge/4, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_gc_range/4, xav_mem_access_info/1, xav_check_reg_writes/10, xav_rslots_clear_alloc_loop/3, xav_rslots_clear_alloc/1, xav_rslots_has_gc_loop/4, xav_rslots_has_gc_p/3, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/12, xav_is_mv_guarded_cmov_p/3, xav_step_inst/12, xav_exec_block_loop/14, xav_propagate_edges/4, xav_legacy_fallthrough_fx_mask/5, xav_pair_succs_fx/5, xav_cfg_worklist/12, xav_scan_fn_summary_loop/10, xav_check_fn_bounds_loop/6, xav_verify_fn/6, xav_noalloc_bfs/5, xav_check_all_noalloc_loop/3, xav_verify_fn_list_loop/8, xav_verify_ir_forms/1, xav_verify_ir_file/1, xav_verify_lisp_opt/5, xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws_loop/5, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only/2, xav_run_check_encoder/2, xav_negative_tests/0, xav_run_neg_cases/5, xav_run_neg_tests_loop/3, xav_self_test_targets/0, xav_run_pos_targets_loop/6, xav_run_cmp_i_reg/2, xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_parse_blocks_loop/6, xav_air_check_tgt_list/6, xav_air_collect_inst_blk_refs/2, xav_air_build_cfg_loop/6, xav_air_add_preds/3, xav_air_reach_loop/3, xav_air_map_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_verify_fn_form/2, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/3, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_amir_check_inst_bounds/5, xav_amir_check_bounds_loop/5, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/10, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_pack_aux/2, xav_amir_step_aux/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_overlap_p/4, xav_amir_soffs_popped_p/3, xav_amir_soffs_eq_loop/3, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_update_vkind/15, xav_amir_step_inst/13, xav_vk_clobber_mask_loop/3, xav_amir_exec_blk/15, xav_amir_prop_edges/4, xav_amir_make_edges/3, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_block_succs/7, xav_amir_fallthrough_fx_mask/5, xav_amir_make_edges_fx/5, xav_amir_wl_loop/12, xav_amir_has_guard_p/1, xav_amir_verify_fn/4, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_verify_air_form/1, xav_verify_air_file/1, xav_verify_lisp_air/5, xav_air_negative_tests/0, xav_run_air_neg_loop/3, xav_air_self_test_targets/0, xav_run_air_pos_loop/7, xav_run_air_suite/3, xav_run_self_test/3, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_args_loop/2, xav_finish/4, xav_run_file_mode/3, xa_cli_main/0]).
 -export_type([xai_str_list/0, xai_int_list/0, xai_str_set/0, xai_int_set/0, xai_str_int_map/0, xai_int_int_map/0, xai_int_list_map/0, xai_dom_map/0, xai_str_str_map/0, xai_str_pair/0, xai_str_pair_list/0, xai_int_pair/0, xai_int_pair_list/0, xai_rslots_map/0, xai_inst_map/0, xai_state_map/0, xai_cfg_map/0, xai_sym_cache/0, xai_p1_state/0, xai_p1_state_map/0, xai_rpo_frame/0, xai_edge/0, xai_edge_list/0, xai_pred/1, xai_neg_checker/0, xai_neg_case_list/0]).
 
 %% Homogeneous container & callback type aliases shared across IR, AIR, and MIR verification.
@@ -670,9 +670,9 @@ xav_nfx_put(Nfx, R, Flag) ->
     end.
 
 %% Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-% -spec xav_collect_code_lbls_insts(list(), xai_str_set()) -> xai_str_set().
+% -spec xav_collect_code_lbls_insts(any(), xai_str_set()) -> xai_str_set().
 xav_collect_code_lbls_insts(Insts, M) ->
-    case (Insts =:= nil orelse Insts =:= []) of
+    case (not (is_list(Insts) andalso Insts =/= [])) of
         true -> M;
         false ->
             Ins = al_car(Insts),
@@ -683,17 +683,22 @@ end)
     end.
 
 %% Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
-% -spec xav_collect_code_lbls_fns(list(), xai_str_set()) -> xai_str_set().
+% -spec xav_collect_code_lbls_fns(any(), xai_str_set()) -> xai_str_set().
 xav_collect_code_lbls_fns(Fns, M) ->
-    case (Fns =:= nil orelse Fns =:= []) of
+    case (not (is_list(Fns) andalso Fns =/= [])) of
         true -> M;
-        false -> xav_collect_code_lbls_fns(al_cdr(Fns), xav_collect_code_lbls_insts(al_cdr(al_car(Fns)), M))
+        false ->
+            F = al_car(Fns),
+            xav_collect_code_lbls_fns(al_cdr(Fns), case (is_list(F) andalso F =/= []) of
+    true -> xav_collect_code_lbls_insts(al_cdr(F), M);
+    false -> M
+end)
     end.
 
 %% Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
-% -spec xav_amir_collect_code_lbls(list(), xai_str_set()) -> xai_str_set().
+% -spec xav_amir_collect_code_lbls(any(), xai_str_set()) -> xai_str_set().
 xav_amir_collect_code_lbls(Fents, M) ->
-    case (Fents =:= nil orelse Fents =:= []) of
+    case (not (is_list(Fents) andalso Fents =/= [])) of
         true -> M;
         false ->
             Fe = al_car(Fents),
@@ -4183,23 +4188,45 @@ xav_air_tail_clause_p(X) ->
         ((not (H =:= nil orelse H =:= [])) andalso ((H =:= "facts") orelse (H =:= "src") orelse (H =:= "ord") orelse (H =:= "reuse") orelse (H =:= "cap") orelse (H =:= "eff") orelse (H =:= "attr") orelse (H =:= "attrs")))
     end; false -> nil end.
 
-%% Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
-% -spec xav_air_split_clauses_loop(list(), list(), list()) -> {list(), list()}.
-xav_air_split_clauses_loop(Xs, Args, Cls) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> [lists:reverse(Args) | lists:reverse(Cls)];
-        false ->
-            X = al_car(Xs),
-            case al_truthy(xav_air_tail_clause_p(X)) of
-                true -> xav_air_split_clauses_loop(al_cdr(Xs), Args, [X | Cls]);
-                false -> xav_air_split_clauses_loop(al_cdr(Xs), [X | Args], Cls)
+%% Verify every element of a list of AIR clauses or subforms is either atomic or a proper list.
+% -spec xav_air_clauses_proper_p(any()) -> boolean().
+xav_air_clauses_proper_p(Cls) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> true;
+        false -> case (not (is_list(Cls) andalso Cls =/= [])) of
+            true -> nil;
+            false -> case (al_pairp(al_car(Cls)) andalso (xav_list_len(al_car(Cls)) < 0)) of
+                true -> nil;
+                false -> xav_air_clauses_proper_p(al_cdr(Cls))
             end
+        end
     end.
 
-%% Check whether clause list contains (attr key val) or bare key inside (attrs ...)
-% -spec xav_air_clauses_has_attr_p(list(), string()) -> boolean().
+%% Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err).
+% -spec xav_air_split_clauses_loop(any(), list(), list()) -> any().
+xav_air_split_clauses_loop(Xs, Args, Cls) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> {values, true, lists:reverse(Args), lists:reverse(Cls), nil};
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> {values, nil, nil, nil, "malformed AIR instruction (dotted tail)"};
+            false -> X = al_car(Xs),
+            case al_truthy(xav_air_tail_clause_p(X)) of
+                true -> case ((xav_list_len(X) < 1) orelse (not al_truthy(xav_air_clauses_proper_p(al_cdr(X))))) of
+                    true -> {values, nil, nil, nil, "malformed AIR tail clause (dotted tail)"};
+                    false -> xav_air_split_clauses_loop(al_cdr(Xs), Args, [X | Cls])
+                end;
+                false -> case ((is_list(X) andalso X =/= []) andalso ((xav_air_id(al_car(X)) =:= "blk") orelse (xav_air_id(al_car(X)) =:= "default")) andalso (xav_list_len(X) < 2)) of
+                    true -> {values, nil, nil, nil, "malformed AIR block/default operand (dotted tail)"};
+                    false -> xav_air_split_clauses_loop(al_cdr(Xs), [X | Args], Cls)
+                end
+            end
+        end
+    end.
+
+%% Check whether clause list contains (attr key val) or bare key inside (attrs ...).
+% -spec xav_air_clauses_has_attr_p(any(), string()) -> boolean().
 xav_air_clauses_has_attr_p(Cls, Key) ->
-    case (Cls =:= nil orelse Cls =:= []) of
+    case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> nil;
         false ->
             C = al_car(Cls),
@@ -4223,9 +4250,9 @@ xav_air_clauses_has_attr_p(Cls, Key) ->
     end.
 
 %% Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
-% -spec xav_air_list_has_id_p(list(), string()) -> boolean().
+% -spec xav_air_list_has_id_p(any(), string()) -> boolean().
 xav_air_list_has_id_p(Xs, Key) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+    case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
         false -> case (xav_air_id(al_car(Xs)) =:= Key) of
             true -> true;
@@ -4239,10 +4266,10 @@ xav_air_list_has_id_p(Xs, Key) ->
         end
     end.
 
-%% Extract effect names from function attrs list ((effects ...) ...)
-% -spec xav_air_fn_has_alloc_eff_p(list()) -> boolean().
+%% Extract effect names from function attrs list ((effects ...) ...).
+% -spec xav_air_fn_has_alloc_eff_p(any()) -> boolean().
 xav_air_fn_has_alloc_eff_p(Attrs) ->
-    case (Attrs =:= nil orelse Attrs =:= []) of
+    case (not (is_list(Attrs) andalso Attrs =/= [])) of
         true -> nil;
         false ->
             A = al_car(Attrs),
@@ -4271,15 +4298,16 @@ xav_air_type_str(Ty) ->
     end.
 
 %% Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
-% -spec xav_air_parse_params_loop(list(), xai_str_pair_list()) -> any().
+% -spec xav_air_parse_params_loop(any(), xai_str_pair_list()) -> any().
 xav_air_parse_params_loop(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> {values, true, lists:reverse(Acc), nil};
-        false ->
-            P = al_car(Ps),
+        false -> case (not (is_list(Ps) andalso Ps =/= [])) of
+            true -> {values, nil, nil, "malformed AIR parameter list (dotted tail)"};
+            false -> P = al_car(Ps),
             case (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (not (P =:= true))) of
                 true -> xav_air_parse_params_loop(al_cdr(Ps), [[al_str(P) | "val"] | Acc]);
-                false -> case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                false -> case ((is_list(P) andalso P =/= []) andalso (xav_list_len(P) >= 2)) of
                     true -> Nm = xav_air_id(al_nth(0, P)),
                     case ((Nm =:= nil orelse Nm =:= []) orelse (Nm =:= "t")) of
                         true -> {values, nil, nil, "invalid AIR parameter name"};
@@ -4288,6 +4316,7 @@ xav_air_parse_params_loop(Ps, Acc) ->
                     false -> {values, nil, nil, "malformed AIR parameter"}
                 end
             end
+        end
     end.
 
 %% Parse instruction destination spec: either (v ty ...) or ((v1 t1 ...) (v2 t2 ...) ...)
@@ -4296,7 +4325,7 @@ xav_air_parse_dsts(Dspec) ->
         true -> {values, nil, nil, "malformed '=' destination"};
         false -> case al_pairp(al_car(Dspec)) of
             true -> xav_air_parse_params_loop(Dspec, nil);
-            false -> case (not al_pairp(al_cdr(Dspec))) of
+            false -> case (xav_list_len(Dspec) < 2) of
                 true -> {values, nil, nil, "malformed single '=' destination"};
                 false ->
                     Nm = xav_air_id(al_nth(0, Dspec)),
@@ -4310,8 +4339,8 @@ xav_air_parse_dsts(Dspec) ->
 
 %% Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 xav_air_parse_inst(Form) ->
-    case (not (is_list(Form) andalso Form =/= [])) of
-        true -> {values, nil, nil, "AIR instruction is not a list"};
+    case ((not (is_list(Form) andalso Form =/= [])) orelse (xav_list_len(Form) < 1)) of
+        true -> {values, nil, nil, "AIR instruction is not a proper list"};
         false ->
             Hd = xav_air_id(al_car(Form)),
             case (Hd =:= "=") of
@@ -4324,24 +4353,31 @@ xav_air_parse_inst(Form) ->
                             false ->
                                 Rhs = al_nth(2, Form),
                                 Tcls = al_cdr(al_cdr(al_cdr(Form))),
-                                case (not (is_list(Rhs) andalso Rhs =/= [])) of
+                                case ((not (is_list(Rhs) andalso Rhs =/= [])) orelse (xav_list_len(Rhs) < 1)) of
                                     true -> {values, nil, nil, "malformed '=' RHS"};
-                                    false ->
-                                        Op = xav_air_id(al_car(Rhs)),
-                                        Sp = xav_air_split_clauses_loop(al_cdr(Rhs), nil, nil),
-                                        Args = al_car(Sp),
-                                        Cls = xav_append_fast(al_cdr(Sp), Tcls),
+                                    false -> case (not al_truthy(xav_air_clauses_proper_p(Tcls))) of
+                                        true -> {values, nil, nil, "malformed '=' trailing clause (dotted tail)"};
+                                        false -> Op = xav_air_id(al_car(Rhs)),
                                         case (Op =:= nil orelse Op =:= []) of
                                             true -> {values, nil, nil, "missing op in '=' RHS"};
-                                            false -> {values, true, [Dsts, Op, Args, Cls], nil}
+                                            false ->
+                                                {values, OkS, Args, Cls0, ErrS} = xav_air_split_clauses_loop(al_cdr(Rhs), nil, nil),
+                                                case (OkS =:= nil orelse OkS =:= []) of
+                                                    true -> {values, nil, nil, ErrS};
+                                                    false -> {values, true, [Dsts, Op, Args, xav_append_fast(Cls0, Tcls)], nil}
+                                                end
                                         end
+                                    end
                                 end
                         end
                 end;
                 false -> case (Hd =:= nil orelse Hd =:= []) of
                     true -> {values, nil, nil, "missing op in AIR instruction"};
-                    false -> Sp_1 = xav_air_split_clauses_loop(al_cdr(Form), nil, nil),
-                    {values, true, [nil, Hd, al_car(Sp_1), al_cdr(Sp_1)], nil}
+                    false -> {values, OkS_1, Args_1, Cls, ErrS_1} = xav_air_split_clauses_loop(al_cdr(Form), nil, nil),
+                    case (OkS_1 =:= nil orelse OkS_1 =:= []) of
+                        true -> {values, nil, nil, ErrS_1};
+                        false -> {values, true, [nil, Hd, Args_1, Cls], nil}
+                    end
                 end
             end
     end.
@@ -4350,7 +4386,7 @@ xav_air_parse_inst(Form) ->
 xav_air_parse_blk_ref(X) ->
     case (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (not (X =:= true))) of
         true -> {values, true, [al_str(X)], nil};
-        false -> case ((is_list(X) andalso X =/= []) andalso (not al_null(xav_air_id(al_car(X))))) of
+        false -> case ((is_list(X) andalso X =/= []) andalso (xav_list_len(X) >= 1) andalso (not al_null(xav_air_id(al_car(X))))) of
             true -> {values, true, [xav_air_id(al_car(X)) | al_cdr(X)], nil};
             false -> {values, nil, nil, "malformed block reference"}
         end
@@ -4387,21 +4423,21 @@ xav_air_opnd_vars(X, Acc) ->
     end.
 
 %% Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
-% -spec xav_air_opnds_vars_loop(list(), xai_str_list()) -> xai_str_list().
+% -spec xav_air_opnds_vars_loop(any(), xai_str_list()) -> xai_str_list().
 xav_air_opnds_vars_loop(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+    case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> Acc;
         false -> xav_air_opnds_vars_loop(al_cdr(Xs), xav_air_opnd_vars(al_car(Xs), Acc))
     end.
 
 %% Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
-% -spec xav_air_collect_blk_opnds_loop(list(), list({string(), list()})) -> list({string(), list()}).
+% -spec xav_air_collect_blk_opnds_loop(any(), list({string(), list()})) -> list({string(), list()}).
 xav_air_collect_blk_opnds_loop(Args, Acc) ->
-    case (Args =:= nil orelse Args =:= []) of
+    case (not (is_list(Args) andalso Args =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             X = al_car(Args),
-            case ((is_list(X) andalso X =/= []) andalso (xav_air_id(al_car(X)) =:= "blk") andalso al_pairp(al_cdr(X))) of
+            case ((is_list(X) andalso X =/= []) andalso (xav_air_id(al_car(X)) =:= "blk") andalso (xav_list_len(X) >= 2)) of
                 true ->
                     Bn = xav_air_id(al_nth(1, X)),
                     xav_air_collect_blk_opnds_loop(al_cdr(Args), case (Bn =:= nil orelse Bn =:= []) of
@@ -4413,11 +4449,13 @@ end);
     end.
 
 %% Extract switch arm targets: ((k1 tgt1) ...) -> (values ok-p ((bname . args) ...) err)
+% -spec xav_air_parse_sw_arms(any(), any()) -> any().
 xav_air_parse_sw_arms(Arms, Acc) ->
     case (Arms =:= nil orelse Arms =:= []) of
         true -> {values, true, lists:reverse(Acc), nil};
-        false ->
-            A = al_car(Arms),
+        false -> case (not (is_list(Arms) andalso Arms =/= [])) of
+            true -> {values, nil, nil, "malformed switch arms list (dotted tail)"};
+            false -> A = al_car(Arms),
             case (not ((is_list(A) andalso A =/= []) andalso (xav_list_len(A) =:= 2))) of
                 true -> {values, nil, nil, "malformed switch arm"};
                 false ->
@@ -4427,6 +4465,7 @@ xav_air_parse_sw_arms(Arms, Acc) ->
                         false -> xav_air_parse_sw_arms(al_cdr(Arms), [Bref | Acc])
                     end
             end
+        end
     end.
 
 %% Extract terminator CFG targets and value operands:
@@ -4513,12 +4552,13 @@ xav_air_collect_tgts_vars(Tgts, Acc) ->
 %% Parse all blocks of a function:
 %% Returns (values ok-p blks-list bname->id bname->arity err)
 %% Each parsed block is: (list bid bname bparams insts-list term)
-% -spec xav_air_parse_blk_body(list(), list(), string(), string()) -> any().
+% -spec xav_air_parse_blk_body(any(), list(), string(), string()) -> any().
 xav_air_parse_blk_body(Forms, InstsAcc, FnName, Bname) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": empty block missing terminator")};
-        false ->
-            F = al_car(Forms),
+        false -> case (not (is_list(Forms) andalso Forms =/= [])) of
+            true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": malformed block body (dotted tail)")};
+            false -> F = al_car(Forms),
             Rem = al_cdr(Forms),
             {values, OkI, Pi, ErrI} = xav_air_parse_inst(F),
             case (OkI =:= nil orelse OkI =:= []) of
@@ -4531,25 +4571,29 @@ xav_air_parse_blk_body(Forms, InstsAcc, FnName, Bname) ->
                             true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": block does not end in a valid terminator (got " ++ Op ++ ")")};
                             false -> {values, true, lists:reverse(InstsAcc), Pi, nil}
                         end;
-                        false -> case ((not al_truthy(HasDsts)) andalso al_truthy(xav_air_term_op_p(Op))) of
-                            true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": terminator '" ++ Op ++ "' in middle of block")};
-                            false -> xav_air_parse_blk_body(Rem, [Pi | InstsAcc], FnName, Bname)
+                        false -> case (not (is_list(Rem) andalso Rem =/= [])) of
+                            true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": malformed block body (dotted tail)")};
+                            false -> case ((not al_truthy(HasDsts)) andalso al_truthy(xav_air_term_op_p(Op))) of
+                                true -> {values, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": terminator '" ++ Op ++ "' in middle of block")};
+                                false -> xav_air_parse_blk_body(Rem, [Pi | InstsAcc], FnName, Bname)
+                            end
                         end
                     end
             end
+        end
     end.
 
 %% Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-% -spec xav_air_parse_blocks_loop(list(), integer(), list(), xai_str_int_map(), xai_str_int_map(), string()) -> any().
+% -spec xav_air_parse_blocks_loop(any(), integer(), list(), xai_str_int_map(), xai_str_int_map(), string()) -> any().
 xav_air_parse_blocks_loop(Forms, Bid, Blks, B2i, B2a, FnName) ->
     case (Forms =:= nil orelse Forms =:= []) of
-        true ->
-            case (Bid =:= 0) of
-                true -> {values, nil, nil, nil, nil, (FnName ++ ": function has zero blocks")};
-                false -> {values, true, lists:reverse(Blks), B2i, B2a, nil}
-            end;
-        false ->
-            F = al_car(Forms),
+        true -> case (Bid =:= 0) of
+            true -> {values, nil, nil, nil, nil, (FnName ++ ": function has zero blocks")};
+            false -> {values, true, lists:reverse(Blks), B2i, B2a, nil}
+        end;
+        false -> case (not (is_list(Forms) andalso Forms =/= [])) of
+            true -> {values, nil, nil, nil, nil, (FnName ++ ": malformed block list (dotted tail)")};
+            false -> F = al_car(Forms),
             case (not ((is_list(F) andalso F =/= []) andalso (xav_air_id(al_car(F)) =:= "block") andalso (xav_list_len(F) >= 3))) of
                 true -> {values, nil, nil, nil, nil, (FnName ++ ": expected (block <name> (<params>...) ...)")};
                 false ->
@@ -4567,19 +4611,25 @@ xav_air_parse_blocks_loop(Forms, Bid, Blks, B2i, B2a, FnName) ->
                             case (OkP =:= nil orelse OkP =:= []) of
                                 true -> {values, nil, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": " ++ ErrP)};
                                 false ->
-                                    Body = case ((is_list(Body0) andalso Body0 =/= []) andalso al_pairp(al_car(Body0)) andalso (xav_air_id(al_car(al_car(Body0))) =:= "attrs")) of
-                                        true -> al_cdr(Body0);
-                                        false -> Body0
-                                    end,
-                                    {values, OkB, Insts, Term, ErrB} = xav_air_parse_blk_body(Body, nil, FnName, Bname),
-                                    case (OkB =:= nil orelse OkB =:= []) of
-                                        true -> {values, nil, nil, nil, nil, ErrB};
-                                        false -> xav_air_parse_blocks_loop(al_cdr(Forms), al_wrap((Bid + 1)), [[Bid, Bname, Bparams, Insts, Term] | Blks], al_put(B2i, Bname, Bid), al_put(B2a, Bname, xav_list_len(Bparams)), FnName)
+                                    HasBattrs = ((is_list(Body0) andalso Body0 =/= []) andalso al_pairp(al_car(Body0)) andalso (xav_air_id(al_car(al_car(Body0))) =:= "attrs")),
+                                    case (al_truthy(HasBattrs) andalso ((xav_list_len(al_car(Body0)) < 1) orelse (not al_truthy(xav_air_clauses_proper_p(al_cdr(al_car(Body0))))))) of
+                                        true -> {values, nil, nil, nil, nil, (FnName ++ "/" ++ Bname ++ ": malformed block (attrs ...)")};
+                                        false ->
+                                            Body = case al_truthy(HasBattrs) of
+                                                true -> al_cdr(Body0);
+                                                false -> Body0
+                                            end,
+                                            {values, OkB, Insts, Term, ErrB} = xav_air_parse_blk_body(Body, nil, FnName, Bname),
+                                            case (OkB =:= nil orelse OkB =:= []) of
+                                                true -> {values, nil, nil, nil, nil, ErrB};
+                                                false -> xav_air_parse_blocks_loop(al_cdr(Forms), al_wrap((Bid + 1)), [[Bid, Bname, Bparams, Insts, Term] | Blks], al_put(B2i, Bname, Bid), al_put(B2a, Bname, xav_list_len(Bparams)), FnName)
+                                            end
                                     end
                             end
                         end
                     end
             end
+        end
     end.
 
 %% Check all block targets in a block (terminator + embedded (blk ...) ops) & build succs/preds
@@ -5254,28 +5304,38 @@ xav_air_init_fp_map(Ps, Val, M) ->
 xav_air_init_fp_ty(Ps, M) ->
     xav_list_fold(fun(Acc, P) -> al_put(Acc, al_car(P), al_cdr(P)) end, M, Ps).
 
-%% Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
-% -spec xav_air_scan_mod_items(list(), list(), xai_str_set()) -> any().
+%% Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
+% -spec xav_air_scan_mod_items(any(), list(), xai_str_set()) -> any().
 xav_air_scan_mod_items(Items, Fns, FnEffMap) ->
     case (Items =:= nil orelse Items =:= []) of
-        true -> {values, lists:reverse(Fns), FnEffMap};
-        false ->
-            It = al_car(Items),
-            case ((is_list(It) andalso It =/= []) andalso (xav_air_id(al_car(It)) =:= "func") andalso (xav_list_len(It) >= 6)) of
+        true -> {values, true, lists:reverse(Fns), FnEffMap, nil};
+        false -> case (not (is_list(Items) andalso Items =/= [])) of
+            true -> {values, nil, nil, FnEffMap, "malformed air-module item list (dotted tail)"};
+            false -> It = al_car(Items),
+            case ((is_list(It) andalso It =/= []) andalso (xav_air_id(al_car(It)) =:= "func")) of
                 true ->
-                    FnName = xav_air_id(al_nth(1, It)),
-                    Body0 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(It))))),
-                    HasAttrs = ((is_list(Body0) andalso Body0 =/= []) andalso al_pairp(al_car(Body0)) andalso (xav_air_id(al_car(al_car(Body0))) =:= "attrs")),
-                    AllocP = case al_truthy(HasAttrs) of
-                        true -> xav_air_fn_has_alloc_eff_p(al_cdr(al_car(Body0)));
-                        false -> nil
-                    end,
-                    xav_air_scan_mod_items(al_cdr(Items), [It | Fns], case (FnName =:= nil orelse FnName =:= []) of
+                    case (xav_list_len(It) < 6) of
+                        true -> {values, nil, nil, FnEffMap, "malformed (func ...) form"};
+                        false ->
+                            FnName = xav_air_id(al_nth(1, It)),
+                            Body0 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(It))))),
+                            HasAttrs = ((is_list(Body0) andalso Body0 =/= []) andalso al_pairp(al_car(Body0)) andalso (xav_air_id(al_car(al_car(Body0))) =:= "attrs")),
+                            case (al_truthy(HasAttrs) andalso ((xav_list_len(al_car(Body0)) < 1) orelse (not al_truthy(xav_air_clauses_proper_p(al_cdr(al_car(Body0))))))) of
+                                true -> {values, nil, nil, FnEffMap, "malformed function (attrs ...) form"};
+                                false ->
+                                    AllocP = case al_truthy(HasAttrs) of
+                                        true -> xav_air_fn_has_alloc_eff_p(al_cdr(al_car(Body0)));
+                                        false -> nil
+                                    end,
+                                    xav_air_scan_mod_items(al_cdr(Items), [It | Fns], case (FnName =:= nil orelse FnName =:= []) of
     true -> FnEffMap;
     false -> al_put(FnEffMap, FnName, AllocP)
-end);
+end)
+                            end
+                    end;
                 false -> xav_air_scan_mod_items(al_cdr(Items), Fns, FnEffMap)
             end
+        end
     end.
 
 %% Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
@@ -5305,9 +5365,9 @@ xav_air_eff_raw_inst_sp_p(Form, FnEffMap) ->
     end.
 
 %% Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
-% -spec xav_air_eff_scan_stmts(list(), xai_str_set()) -> boolean().
+% -spec xav_air_eff_scan_stmts(any(), xai_str_set()) -> boolean().
 xav_air_eff_scan_stmts(Stmts, FnEffMap) ->
-    case (Stmts =:= nil orelse Stmts =:= []) of
+    case (not (is_list(Stmts) andalso Stmts =/= [])) of
         true -> nil;
         false -> case al_truthy(xav_air_eff_raw_inst_sp_p(al_car(Stmts), FnEffMap)) of
             true -> true;
@@ -5316,9 +5376,9 @@ xav_air_eff_scan_stmts(Stmts, FnEffMap) ->
     end.
 
 %% Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
-% -spec xav_air_eff_scan_blks(list(), xai_str_set()) -> boolean().
+% -spec xav_air_eff_scan_blks(any(), xai_str_set()) -> boolean().
 xav_air_eff_scan_blks(Blks, FnEffMap) ->
-    case (Blks =:= nil orelse Blks =:= []) of
+    case (not (is_list(Blks) andalso Blks =/= [])) of
         true -> nil;
         false -> case (al_pairp(al_car(Blks)) andalso (xav_air_id(al_car(al_car(Blks))) =:= "block") andalso (xav_list_len(al_car(Blks)) >= 4) andalso al_truthy(xav_air_eff_scan_stmts(al_cdr(al_cdr(al_cdr(al_car(Blks)))), FnEffMap))) of
             true -> true;
@@ -5372,18 +5432,20 @@ xav_air_eff_fixpt(Fns, FnEffMap, Iters) ->
 
 %% Verify a parsed (air-module ...) S-expression
 xav_air_verify_mod(ModForm) ->
-    case (not ((is_list(ModForm) andalso ModForm =/= []) andalso (xav_air_id(al_car(ModForm)) =:= "air-module") andalso al_pairp(al_cdr(ModForm)))) of
+    case ((not (is_list(ModForm) andalso ModForm =/= [])) orelse (not (xav_air_id(al_car(ModForm)) =:= "air-module")) orelse (xav_list_len(ModForm) < 2)) of
         true -> {values, nil, "expected (air-module <name> ...)", 0};
         false ->
-            {values, Fns, FnEff0} = xav_air_scan_mod_items(al_cdr(al_cdr(ModForm)), nil, #{}),
-            case (Fns =:= nil orelse Fns =:= []) of
-                true -> {values, nil, "air-module contains zero functions", 0};
-                false ->
-                    {values, OkE, FnEffMap, ErrE} = xav_air_eff_fixpt(Fns, FnEff0, al_wrap((xav_list_len(Fns) + 4))),
+            {values, OkS, Fns, FnEff0, ErrS} = xav_air_scan_mod_items(al_cdr(al_cdr(ModForm)), nil, #{}),
+            case (OkS =:= nil orelse OkS =:= []) of
+                true -> {values, nil, ErrS, 0};
+                false -> case (Fns =:= nil orelse Fns =:= []) of
+                    true -> {values, nil, "air-module contains zero functions", 0};
+                    false -> {values, OkE, FnEffMap, ErrE} = xav_air_eff_fixpt(Fns, FnEff0, al_wrap((xav_list_len(Fns) + 4))),
                     case (OkE =:= nil orelse OkE =:= []) of
                         true -> {values, nil, ErrE, 0};
                         false -> xav_air_verify_fns_loop(Fns, FnEffMap, 0)
                     end
+                end
             end
     end.
 
@@ -6584,7 +6646,7 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
             MetaNgc = al_nth(1, Fent),
             NoguardP = al_nth(3, Fent),
             Insts = al_nth(4, Fent),
-            case ((Insts =:= nil orelse Insts =:= []) orelse (not al_pairp(al_car(Insts))) orelse (not (al_car(al_car(Insts)) =:= 0))) of
+            case ((Insts =:= nil orelse Insts =:= []) orelse (xav_list_len(Insts) < 1) orelse (not al_pairp(al_car(Insts))) orelse (not (al_car(al_car(Insts)) =:= 0))) of
                 true -> {values, nil, (FnName ++ ": AIR MIR function must start with (0 fn-lbl)"), 0};
                 false -> case ((NoguardP =:= nil orelse NoguardP =:= []) andalso (not al_truthy(xav_amir_has_guard_p(Insts)))) of
                     true -> {values, nil, (FnName ++ ": missing entry stack guard (gs:[504])"), 0};
@@ -6674,8 +6736,9 @@ xav_verify_air_form(Form) ->
                                 end,
                                 case (OkL =:= nil orelse OkL =:= []) of
                                     true -> {values, nil, ("[" ++ al_str(Mode) ++ " AIR-L] " ++ MsgL), NfH, 0, 0};
-                                    false ->
-                                        FnEntries = xav_amir_collect_entries(MirFns, #{}),
+                                    false -> case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso (xav_list_len(MirFns) < 0)) of
+                                        true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR] malformed mir-fns list (dotted tail)"), al_wrap((NfH + NfL)), 0, 0};
+                                        false -> FnEntries = xav_amir_collect_entries(MirFns, #{}),
                                         CodeLbls = xav_amir_collect_code_lbls(MirFns, #{}),
                                         RtTbls = xav_make_rt_tables(),
                                         {values, OkM, MsgM, MFns, MInsts} = case (MirFns =:= nil orelse MirFns =:= []) of
@@ -6686,6 +6749,7 @@ xav_verify_air_form(Form) ->
                                             true -> {values, nil, ("[" ++ al_str(Mode) ++ " MIR] " ++ MsgM), al_wrap((NfH + NfL)), MFns, MInsts};
                                             false -> {values, true, "OK", al_wrap((NfH + NfL)), MFns, MInsts}
                                         end
+                                    end
                                 end
                         end
                 end;

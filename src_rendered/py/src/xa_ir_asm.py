@@ -130,7 +130,7 @@ def xa_join_rev(revxs: XaIrStrList) -> str:
     return xa_join_chunks(reverse(revxs))
 
 # Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-def xa_rev_prepend(xs: list[Any], acc: list[Any]) -> list[Any]:
+def xa_rev_prepend(xs: list[Any], acc):
     if (xs is None):
         return acc
     else:

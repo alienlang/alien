@@ -508,7 +508,7 @@ func xaAirTypeBytes(ty any) int64 {
 			return 0
 		}
 	} else if (pairp(ty) && alEqual(alHead(ty), alSym("vec")) && pairp(alTail(ty)) && pairp(alTail(alTail(ty))) && (alTail(alTail(alTail(ty))) == nil)) {
-		eb := xaAirScalarTypeBytes(nth(1, ty))
+		eb := func() any { if stringp(nth(1, ty)) { return xaAirScalarTypeBytes(nth(1, ty)) }; return -1 }()
 		lanes := nth(2, ty)
 		if ((eb > 0) && numberp(lanes) && (lanes >= 1) && (lanes <= 65536)) {
 			return (eb * lanes)

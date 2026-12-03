@@ -7928,20 +7928,18 @@ function xarRenderExport(args, lang) {
   return (cmt + xarSanitizeComment(stringJoin(names, ", "), null) + "\n\n");
 }
 
-/** Stringify the symbol list of an `(export ...)` declaration for comment rendering. */
-/** @param {readonly unknown[]} args @param {XarStrList} acc @returns {XarStrList} */
+/** Stringify the symbol list of an `(export ...)` declaration for comment rendering, tolerating malformed dotted tails. */
+/** @param {XarStrList} acc @returns {XarStrList} */
 function xarExportNames(args, acc) {
-  const mapped = xarMapList(args, ((a) => {
-  if (symbolp(a)) {
-    return String(a);
+  if (pairp(args)) {
+    const a = head(args);
+    const s = (symbolp(a) ? String(a) : formatSexp(a));
+    return xarExportNames(tail(args), cons(s, acc));
+  } else if ((args === null)) {
+    return reverse(acc);
   } else {
-    return formatSexp(a);
-  }
-}));
-  if ((acc === null)) {
-    return mapped;
-  } else {
-    return xarAppendFast(reverse(acc), mapped);
+    const s = (symbolp(args) ? String(args) : formatSexp(args));
+    return reverse(cons(s, acc));
   }
 }
 

@@ -1625,8 +1625,8 @@ xaf_parse_args_loop(Args, Cfg) ->
                             true -> [nil | "missing value for --count"];
                             false ->
                                 V_1 = xaf_parse_uint(al_car(Rem)),
-                                case (V_1 =:= nil orelse V_1 =:= []) of
-                                    true -> [nil | ("invalid integer for --count: " ++ al_car(Rem))];
+                                case ((V_1 =:= nil orelse V_1 =:= []) orelse (V_1 > 1000000)) of
+                                    true -> [nil | ("invalid integer for --count (expected 0..1000000): " ++ al_car(Rem))];
                                     false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "count", V_1))
                                 end
                         end;
@@ -1635,8 +1635,8 @@ xaf_parse_args_loop(Args, Cfg) ->
                                 true -> [nil | "missing value for --jit-batch"];
                                 false ->
                                     V_2 = xaf_parse_uint(al_car(Rem)),
-                                    case (V_2 =:= nil orelse V_2 =:= []) of
-                                        true -> [nil | ("invalid integer for --jit-batch: " ++ al_car(Rem))];
+                                    case ((V_2 =:= nil orelse V_2 =:= []) orelse (V_2 > 1000000)) of
+                                        true -> [nil | ("invalid integer for --jit-batch (expected 0..1000000): " ++ al_car(Rem))];
                                         false -> xaf_parse_args_loop(al_cdr(Rem), al_put(Cfg, "jit-batch", V_2))
                                     end
                             end;

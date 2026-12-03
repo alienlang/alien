@@ -100,7 +100,7 @@ xa_join_rev(Revxs) ->
     xa_join_chunks(lists:reverse(Revxs)).
 
 %% Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-% -spec xa_rev_prepend(list(), list()) -> list().
+% -spec xa_rev_prepend(list(), any()) -> any().
 xa_rev_prepend(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;

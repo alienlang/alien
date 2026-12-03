@@ -5556,12 +5556,13 @@ xae_mod_check_no_slash_sym(Sym, What) ->
     end.
 
 %% Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
-% -spec xae_mod_add_struct_defs(string(), list(any()), xae_str_set()) -> xae_str_set().
+% -spec xae_mod_add_struct_defs(string(), any(), xae_str_set()) -> xae_str_set().
 xae_mod_add_struct_defs(Nstr, Fields, Defmap) ->
     case (Fields =:= nil orelse Fields =:= []) of
         true -> Defmap;
-        false ->
-            F0 = al_car(Fields),
+        false -> case (not (is_list(Fields) andalso Fields =/= [])) of
+            true -> xae_raise(("Module error: invalid field list in struct " ++ Nstr));
+            false -> F0 = al_car(Fields),
             Fsym = case (is_list(F0) andalso F0 =/= []) of
                 true -> al_car(F0);
                 false -> F0
@@ -5570,30 +5571,34 @@ xae_mod_add_struct_defs(Nstr, Fields, Defmap) ->
             D1 = al_put(Defmap, (Nstr ++ "-" ++ Fnm), true),
             D2 = al_put(D1, (Nstr ++ "-with-" ++ Fnm), true),
             xae_mod_add_struct_defs(Nstr, al_cdr(Fields), D2)
+        end
     end.
 
 %% Registers generated ADT variant field accessors (V-f) in a module's local def table.
-% -spec xae_mod_add_data_var_defs(string(), list(any()), xae_str_set()) -> xae_str_set().
+% -spec xae_mod_add_data_var_defs(string(), any(), xae_str_set()) -> xae_str_set().
 xae_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
     case (Fspecs =:= nil orelse Fspecs =:= []) of
         true -> Defmap;
-        false ->
-            F0 = al_car(Fspecs),
+        false -> case (not (is_list(Fspecs) andalso Fspecs =/= [])) of
+            true -> xae_raise(("Module error: invalid field list in variant " ++ Vname));
+            false -> F0 = al_car(Fspecs),
             Fsym = case (is_list(F0) andalso F0 =/= []) of
                 true -> al_car(F0);
                 false -> F0
             end,
             Fnm = string:lowercase(al_str(Fsym)),
             xae_mod_add_data_var_defs(Vname, al_cdr(Fspecs), al_put(Defmap, (Vname ++ "-" ++ Fnm), true))
+        end
     end.
 
 %% Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
-% -spec xae_mod_add_data_vars(string(), list(any()), xae_str_set(), #{string() => atom()}) -> {xae_str_set(), #{string() => atom()}}.
+% -spec xae_mod_add_data_vars(string(), any(), xae_str_set(), #{string() => atom()}) -> {xae_str_set(), #{string() => atom()}}.
 xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> [Defmap | Adtset];
-        false ->
-            V = al_car(Vars),
+        false -> case (not (is_list(Vars) andalso Vars =/= [])) of
+            true -> xae_raise(("Module error: invalid variant list in data type " ++ Tname));
+            false -> V = al_car(Vars),
             Vsym = case is_atom(V) of
                 true -> V;
                 false -> case (is_list(V) andalso V =/= []) of
@@ -5606,6 +5611,10 @@ xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
                 true -> nil;
                 false -> al_cdr(V)
             end,
+            _Chk = case al_truthy(xae_proper_list_p(Fspecs)) of
+                true -> true;
+                false -> xae_raise(("Module error: invalid field list in variant " ++ Vn ++ " of " ++ Tname))
+            end,
             D1 = al_put(al_put(Defmap, Vn, true), (Vn ++ "-p"), true),
             D2 = xae_mod_add_data_var_defs(Vn, Fspecs, D1),
             A1 = al_put(Adtset, Vn, case (Fspecs =:= nil orelse Fspecs =:= []) of
@@ -5613,6 +5622,7 @@ xae_mod_add_data_vars(Tname, Vars, Defmap, Adtset) ->
     false -> ctor
 end),
             xae_mod_add_data_vars(Tname, al_cdr(Vars), D2, A1)
+        end
     end.
 
 %% Collects validated lowercase symbol names from an (export ...) form inside a module body.
@@ -5708,7 +5718,7 @@ xae_mod_scan_body(Body, Mname, Exps, Defmap, Typmap, Adtset) ->
                                         false -> case (Hn =:= "defvar") of
                                             true -> xae_raise("Pure error: Alien is strictly pure; defvar is not supported");
                                             false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
-                                                true -> case (not al_pairp(al_cdr(F))) of
+                                                true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
                                                     true -> xae_raise(("Module error: invalid struct in module " ++ Mname));
                                                     false ->
                                                         Hinfo_2 = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
@@ -5720,12 +5730,16 @@ xae_mod_scan_body(Body, Mname, Exps, Defmap, Typmap, Adtset) ->
                                                         end,
                                                         Tpset = xae_tparam_set(al_at(Hinfo_2, 2), #{}),
                                                         Fields = xae_mod_raw_struct_fields(al_cdr(al_cdr(F)), Tpset, Typmap),
+                                                        _Fchk = case al_truthy(xae_proper_list_p(Fields)) of
+                                                            true -> true;
+                                                            false -> xae_raise(("Module error: invalid struct fields in module " ++ Mname))
+                                                        end,
                                                         D0 = al_put(al_put(al_put(Defmap, Sname, true), ("make-" ++ Sname), true), (Sname ++ "-p"), true),
                                                         D1 = xae_mod_add_struct_defs(Sname, Fields, D0),
                                                         xae_mod_scan_body(al_cdr(Body), Mname, Exps, D1, al_put(Typmap, Sname, Ntparams_1), Adtset)
                                                 end;
                                                 false -> case (Hn =:= "data") of
-                                                    true -> case (not al_pairp(al_cdr(F))) of
+                                                    true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
                                                         true -> xae_raise(("Module error: invalid data type in module " ++ Mname));
                                                         false ->
                                                             Hinfo_3 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
@@ -5834,24 +5848,32 @@ xae_mod_collect_loop(Forms, Modmap, Topdefs, Toptypes, Topadt) ->
                                     false -> case (Hn =:= "defvar") of
                                         true -> xae_raise("Pure error: Alien is strictly pure; defvar is not supported");
                                         false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
-                                            true -> Hinfo_2 = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
-                                            Sname = al_at(Hinfo_2, 0),
-                                            Ntparams_1 = al_at(Hinfo_2, 1),
-                                            _Chk_1 = case (string_find(Sname, "/", 0) >= 0) of
-                                                true -> xae_raise(("Module error: identifier cannot contain '/': " ++ Sname));
-                                                false -> true
-                                            end,
-                                            xae_mod_collect_loop(al_cdr(Forms), Modmap, Topdefs, al_put(Toptypes, Sname, Ntparams_1), Topadt);
+                                            true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
+                                                true -> xae_raise("Struct error: invalid struct form");
+                                                false ->
+                                                    Hinfo_2 = xae_parse_type_hdr(al_car(al_cdr(F)), "Struct error"),
+                                                    Sname = al_at(Hinfo_2, 0),
+                                                    Ntparams_1 = al_at(Hinfo_2, 1),
+                                                    _Chk_1 = case (string_find(Sname, "/", 0) >= 0) of
+                                                        true -> xae_raise(("Module error: identifier cannot contain '/': " ++ Sname));
+                                                        false -> true
+                                                    end,
+                                                    xae_mod_collect_loop(al_cdr(Forms), Modmap, Topdefs, al_put(Toptypes, Sname, Ntparams_1), Topadt)
+                                            end;
                                             false -> case (Hn =:= "data") of
-                                                true -> Hinfo_3 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
-                                                Tname = al_at(Hinfo_3, 0),
-                                                Ntparams_2 = al_at(Hinfo_3, 1),
-                                                _Chk_2 = case (string_find(Tname, "/", 0) >= 0) of
-                                                    true -> xae_raise(("Module error: identifier cannot contain '/': " ++ Tname));
-                                                    false -> true
-                                                end,
-                                                Res = xae_mod_add_data_vars(Tname, al_cdr(al_cdr(F)), Topdefs, Topadt),
-                                                xae_mod_collect_loop(al_cdr(Forms), Modmap, al_car(Res), al_put(Toptypes, Tname, Ntparams_2), al_cdr(Res));
+                                                true -> case ((not al_pairp(al_cdr(F))) orelse (not al_truthy(xae_proper_list_p(F)))) of
+                                                    true -> xae_raise("Data error: invalid data form");
+                                                    false ->
+                                                        Hinfo_3 = xae_parse_type_hdr(al_car(al_cdr(F)), "Data error"),
+                                                        Tname = al_at(Hinfo_3, 0),
+                                                        Ntparams_2 = al_at(Hinfo_3, 1),
+                                                        _Chk_2 = case (string_find(Tname, "/", 0) >= 0) of
+                                                            true -> xae_raise(("Module error: identifier cannot contain '/': " ++ Tname));
+                                                            false -> true
+                                                        end,
+                                                        Res = xae_mod_add_data_vars(Tname, al_cdr(al_cdr(F)), Topdefs, Topadt),
+                                                        xae_mod_collect_loop(al_cdr(Forms), Modmap, al_car(Res), al_put(Toptypes, Tname, Ntparams_2), al_cdr(Res))
+                                                end;
                                                 false -> xae_mod_collect_loop(al_cdr(Forms), Modmap, Topdefs, Toptypes, Topadt)
                                             end
                                         end
@@ -9193,7 +9215,7 @@ end) of
     end.
 
 %% Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
-% -spec xae_mac_chk_out_loop(list(any()), any(), integer(), any(), xae_str_list(), xae_str_int_map()) -> xae_str_int_map().
+% -spec xae_mac_chk_out_loop(list(any()), any(), any(), any(), xae_str_list(), #{string() => any()}) -> #{string() => any()}.
 xae_mac_chk_out_loop(Stk, Args, Mid, Am, Dids, Gm) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Gm;
@@ -10342,8 +10364,8 @@ xae_nfl_list_tail(X) ->
         false -> X
     end.
 
-%% Pops n reconstructed child values from a value stack onto a target tail list.
-% -spec xae_nfl_pop_n(integer(), list(A), list(A)) -> {list(A), list(A)}.
+%% Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom).
+% -spec xae_nfl_pop_n(integer(), list(), any()) -> {any(), any()}.
 xae_nfl_pop_n(N, Vals, Acc) ->
     case (N =:= 0) of
         true -> [Acc | Vals];

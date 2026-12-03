@@ -7305,19 +7305,17 @@ pub fn xar_render_export(args: Val, lang: Val) -> Val {
     concat(cmt, xar_sanitize_comment(string_join(names, ", "), None), "\n\n")
 }
 
-/// Stringify the symbol list of an `(export ...)` declaration for comment rendering.
-pub fn xar_export_names(args: Vec<Val>, acc: XarStrList) -> XarStrList {
-    let mapped = xar_map_list(args, (|a| {
-    if symbolp(a) {
-        a.to_string()
+/// Stringify the symbol list of an `(export ...)` declaration for comment rendering, tolerating malformed dotted tails.
+pub fn xar_export_names(args: Val, acc: XarStrList) -> XarStrList {
+    if pairp(args) {
+        let a = head(args);
+        let s = (if symbolp(a) { a.to_string() } else { format_sexp(a) });
+        xar_export_names(tail(args), cons(s, acc))
+    } else if args.is_none() {
+        reverse(acc)
     } else {
-        format_sexp(a)
-    }
-}));
-    if acc.is_none() {
-        mapped
-    } else {
-        xar_append_fast(reverse(acc), mapped)
+        let s = (if symbolp(args) { args.to_string() } else { format_sexp(args) });
+        reverse(cons(s, acc))
     }
 }
 

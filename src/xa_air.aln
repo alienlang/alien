@@ -293,7 +293,7 @@
      (let ((b (xa-air-scalar-type-bytes ty)))
        (if (fx>= b 0) b 0)))
     ((and (pairp ty) (equal (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty))) (null (cdr (cdr (cdr ty)))))
-     (let ((eb (xa-air-scalar-type-bytes (nth 1 ty)))
+     (let ((eb (if (stringp (nth 1 ty)) (xa-air-scalar-type-bytes (nth 1 ty)) -1))
            (lanes (nth 2 ty)))
        (if (and (fx> eb 0) (numberp lanes) (>= lanes 1) (<= lanes 65536))
          (* eb lanes)

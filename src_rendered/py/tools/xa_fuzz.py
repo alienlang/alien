@@ -1311,8 +1311,8 @@ def xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny:
                 return cons(None, "missing value for --count")
             else:
                 v = xaf_parse_uint(head(rem))
-                if (v is None):
-                    return cons(None, ("invalid integer for --count: " + head(rem)))
+                if ((v is None) or (v > 1000000)):
+                    return cons(None, ("invalid integer for --count (expected 0..1000000): " + head(rem)))
                 else:
                     return xaf_parse_args_loop(tail(rem), map_put(cfg, "count", v))
         elif al_equal(a, "--jit-batch"):
@@ -1320,8 +1320,8 @@ def xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny:
                 return cons(None, "missing value for --jit-batch")
             else:
                 v = xaf_parse_uint(head(rem))
-                if (v is None):
-                    return cons(None, ("invalid integer for --jit-batch: " + head(rem)))
+                if ((v is None) or (v > 1000000)):
+                    return cons(None, ("invalid integer for --jit-batch (expected 0..1000000): " + head(rem)))
                 else:
                     return xaf_parse_args_loop(tail(rem), map_put(cfg, "jit-batch", v))
         elif al_equal(a, "--jobs"):

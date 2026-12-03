@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 335 fns, 0 structs | 31 effectful]
+# [Alien pure view (python) | 336 fns, 0 structs | 31 effectful]
 # effects: sys-exec=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -598,23 +598,24 @@ def xav_nfx_put(nfx: int, r: int, flag) -> int:
         return xav_nfx_clr(nfx, r)
 
 # Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-def xav_collect_code_lbls_insts(insts: list[Any], m: XaiStrSet) -> XaiStrSet:
-    if (insts is None):
+def xav_collect_code_lbls_insts(insts: Any, m: XaiStrSet) -> XaiStrSet:
+    if (not pairp(insts)):
         return m
     else:
         ins = head(insts)
         return xav_collect_code_lbls_insts(tail(insts), (map_put(m, xav_lbl_key(nth(1, ins)), True) if (pairp(ins) and al_equal(head(ins), 0) and pairp(tail(ins))) else m))
 
 # Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
-def xav_collect_code_lbls_fns(fns: list[Any], m: XaiStrSet) -> XaiStrSet:
-    if (fns is None):
+def xav_collect_code_lbls_fns(fns: Any, m: XaiStrSet) -> XaiStrSet:
+    if (not pairp(fns)):
         return m
     else:
-        return xav_collect_code_lbls_fns(tail(fns), xav_collect_code_lbls_insts(tail(head(fns)), m))
+        f = head(fns)
+        return xav_collect_code_lbls_fns(tail(fns), (xav_collect_code_lbls_insts(tail(f), m) if pairp(f) else m))
 
 # Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
-def xav_amir_collect_code_lbls(fents: list[Any], m: XaiStrSet) -> XaiStrSet:
-    if (fents is None):
+def xav_amir_collect_code_lbls(fents: Any, m: XaiStrSet) -> XaiStrSet:
+    if (not pairp(fents)):
         return m
     else:
         fe = head(fents)
@@ -3332,20 +3333,38 @@ def xav_air_term_op_p(op) -> bool:
 def xav_air_tail_clause_p(x) -> bool:
     return ((lambda h: (al_bool((not (h is None))) and (al_equal(h, "facts") or (al_equal(h, "src") or (al_equal(h, "ord") or (al_equal(h, "reuse") or (al_equal(h, "cap") or (al_equal(h, "eff") or (al_equal(h, "attr") or al_equal(h, "attrs"))))))))))(xav_air_id(head(x))) if pairp(x) else None)
 
-# Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
-def xav_air_split_clauses_loop(xs: list[Any], args: list[Any], cls: list[Any]) -> tuple[list[Any], list[Any]]:
+# Verify every element of a list of AIR clauses or subforms is either atomic or a proper list.
+def xav_air_clauses_proper_p(cls) -> bool:
+    if (cls is None):
+        return True
+    elif (not pairp(cls)):
+        return None
+    elif (pairp(head(cls)) and (xav_list_len(head(cls)) < 0)):
+        return None
+    else:
+        return xav_air_clauses_proper_p(tail(cls))
+
+# Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err).
+def xav_air_split_clauses_loop(xs: Any, args: list[Any], cls: list[Any]):
     if (xs is None):
-        return cons(reverse(args), reverse(cls))
+        return (True, reverse(args), reverse(cls), None)
+    elif (not pairp(xs)):
+        return (None, None, None, "malformed AIR instruction (dotted tail)")
     else:
         x = head(xs)
         if al_truthy(xav_air_tail_clause_p(x)):
-            return xav_air_split_clauses_loop(tail(xs), args, cons(x, cls))
+            if ((xav_list_len(x) < 1) or (not al_truthy(xav_air_clauses_proper_p(tail(x))))):
+                return (None, None, None, "malformed AIR tail clause (dotted tail)")
+            else:
+                return xav_air_split_clauses_loop(tail(xs), args, cons(x, cls))
+        elif (pairp(x) and (al_equal(xav_air_id(head(x)), "blk") or al_equal(xav_air_id(head(x)), "default")) and (xav_list_len(x) < 2)):
+            return (None, None, None, "malformed AIR block/default operand (dotted tail)")
         else:
             return xav_air_split_clauses_loop(tail(xs), cons(x, args), cls)
 
-# Check whether clause list contains (attr key val) or bare key inside (attrs ...)
-def xav_air_clauses_has_attr_p(cls: list[Any], key: str) -> bool:
-    if (cls is None):
+# Check whether clause list contains (attr key val) or bare key inside (attrs ...).
+def xav_air_clauses_has_attr_p(cls: Any, key: str) -> bool:
+    if (not pairp(cls)):
         return None
     else:
         c = head(cls)
@@ -3364,8 +3383,8 @@ def xav_air_clauses_has_attr_p(cls: list[Any], key: str) -> bool:
             return xav_air_clauses_has_attr_p(tail(cls), key)
 
 # Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
-def xav_air_list_has_id_p(xs: list[Any], key: str) -> bool:
-    if (xs is None):
+def xav_air_list_has_id_p(xs: Any, key: str) -> bool:
+    if (not pairp(xs)):
         return None
     elif al_equal(xav_air_id(head(xs)), key):
         return True
@@ -3377,9 +3396,9 @@ def xav_air_list_has_id_p(xs: list[Any], key: str) -> bool:
     else:
         return xav_air_list_has_id_p(tail(xs), key)
 
-# Extract effect names from function attrs list ((effects ...) ...)
-def xav_air_fn_has_alloc_eff_p(attrs: list[Any]) -> bool:
-    if (attrs is None):
+# Extract effect names from function attrs list ((effects ...) ...).
+def xav_air_fn_has_alloc_eff_p(attrs: Any) -> bool:
+    if (not pairp(attrs)):
         return None
     else:
         a = head(attrs)
@@ -3401,14 +3420,16 @@ def xav_air_type_str(ty) -> str:
         return "unknown"
 
 # Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
-def xav_air_parse_params_loop(ps: list[Any], acc: XaiStrPairList):
+def xav_air_parse_params_loop(ps: Any, acc: XaiStrPairList):
     if (ps is None):
         return (True, reverse(acc), None)
+    elif (not pairp(ps)):
+        return (None, None, "malformed AIR parameter list (dotted tail)")
     else:
         p = head(ps)
         if (symbolp(p) and (not (p is None)) and (not al_eq(p, True))):
             return xav_air_parse_params_loop(tail(ps), cons(cons(str(p), "val"), acc))
-        elif (pairp(p) and pairp(tail(p))):
+        elif (pairp(p) and (xav_list_len(p) >= 2)):
             nm = xav_air_id(nth(0, p))
             if ((nm is None) or al_equal(nm, "t")):
                 return (None, None, "invalid AIR parameter name")
@@ -3424,7 +3445,7 @@ def xav_air_parse_dsts(dspec):
     elif pairp(head(dspec)):
         return xav_air_parse_params_loop(dspec, None)
     else:
-        if (not pairp(tail(dspec))):
+        if (xav_list_len(dspec) < 2):
             return (None, None, "malformed single '=' destination")
         else:
             nm = xav_air_id(nth(0, dspec))
@@ -3435,8 +3456,8 @@ def xav_air_parse_dsts(dspec):
 
 # Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 def xav_air_parse_inst(form):
-    if (not pairp(form)):
-        return (None, None, "AIR instruction is not a list")
+    if ((not pairp(form)) or (xav_list_len(form) < 1)):
+        return (None, None, "AIR instruction is not a proper list")
     else:
         hd = xav_air_id(head(form))
         if al_equal(hd, "="):
@@ -3449,28 +3470,34 @@ def xav_air_parse_inst(form):
                 else:
                     rhs = nth(2, form)
                     tcls = tail(tail(tail(form)))
-                    if (not pairp(rhs)):
+                    if ((not pairp(rhs)) or (xav_list_len(rhs) < 1)):
                         return (None, None, "malformed '=' RHS")
+                    elif (not al_truthy(xav_air_clauses_proper_p(tcls))):
+                        return (None, None, "malformed '=' trailing clause (dotted tail)")
                     else:
                         op = xav_air_id(head(rhs))
-                        sp = xav_air_split_clauses_loop(tail(rhs), None, None)
-                        args = head(sp)
-                        cls = xav_append_fast(tail(sp), tcls)
                         if (op is None):
                             return (None, None, "missing op in '=' RHS")
                         else:
-                            return (True, [dsts, op, args, cls], None)
+                            ok_s, args, cls0, err_s = xav_air_split_clauses_loop(tail(rhs), None, None)
+                            if (ok_s is None):
+                                return (None, None, err_s)
+                            else:
+                                return (True, [dsts, op, args, xav_append_fast(cls0, tcls)], None)
         elif (hd is None):
             return (None, None, "missing op in AIR instruction")
         else:
-            sp = xav_air_split_clauses_loop(tail(form), None, None)
-            return (True, [None, hd, head(sp), tail(sp)], None)
+            ok_s, args, cls, err_s = xav_air_split_clauses_loop(tail(form), None, None)
+            if (ok_s is None):
+                return (None, None, err_s)
+            else:
+                return (True, [None, hd, args, cls], None)
 
 # Parse block-ref in br/switch: bare sym or (bname arg...) -> (values ok-p (cons bname args) err)
 def xav_air_parse_blk_ref(x):
     if (symbolp(x) and (not (x is None)) and (not al_eq(x, True))):
         return (True, cons(str(x), None), None)
-    elif (pairp(x) and (not (xav_air_id(head(x)) is None))):
+    elif (pairp(x) and (xav_list_len(x) >= 1) and (not (xav_air_id(head(x)) is None))):
         return (True, cons(xav_air_id(head(x)), tail(x)), None)
     else:
         return (None, None, "malformed block reference")
@@ -3501,28 +3528,30 @@ def xav_air_opnd_vars(x, acc: XaiStrList) -> XaiStrList:
         return acc
 
 # Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
-def xav_air_opnds_vars_loop(xs: list[Any], acc: XaiStrList) -> XaiStrList:
-    if (xs is None):
+def xav_air_opnds_vars_loop(xs: Any, acc: XaiStrList) -> XaiStrList:
+    if (not pairp(xs)):
         return acc
     else:
         return xav_air_opnds_vars_loop(tail(xs), xav_air_opnd_vars(head(xs), acc))
 
 # Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
-def xav_air_collect_blk_opnds_loop(args: list[Any], acc: list[tuple[str, list[Any]]]) -> list[tuple[str, list[Any]]]:
-    if (args is None):
+def xav_air_collect_blk_opnds_loop(args: Any, acc: list[tuple[str, list[Any]]]) -> list[tuple[str, list[Any]]]:
+    if (not pairp(args)):
         return reverse(acc)
     else:
         x = head(args)
-        if (pairp(x) and al_equal(xav_air_id(head(x)), "blk") and pairp(tail(x))):
+        if (pairp(x) and al_equal(xav_air_id(head(x)), "blk") and (xav_list_len(x) >= 2)):
             bn = xav_air_id(nth(1, x))
             return xav_air_collect_blk_opnds_loop(tail(args), (acc if (bn is None) else cons(cons(bn, tail(tail(x))), acc)))
         else:
             return xav_air_collect_blk_opnds_loop(tail(args), acc)
 
 # Extract switch arm targets: ((k1 tgt1) ...) -> (values ok-p ((bname . args) ...) err)
-def xav_air_parse_sw_arms(arms, acc):
+def xav_air_parse_sw_arms(arms: Any, acc):
     if (arms is None):
         return (True, reverse(acc), None)
+    elif (not pairp(arms)):
+        return (None, None, "malformed switch arms list (dotted tail)")
     else:
         a = head(arms)
         if (not (pairp(a) and al_num_eq(xav_list_len(a), 2))):
@@ -3603,9 +3632,11 @@ def xav_air_collect_tgts_vars(tgts: list[tuple[str, list[Any]]], acc: XaiStrList
 # Parse all blocks of a function:
 # Returns (values ok-p blks-list bname->id bname->arity err)
 # Each parsed block is: (list bid bname bparams insts-list term)
-def xav_air_parse_blk_body(forms: list[Any], insts_acc: list[Any], fn_name: str, bname: str):
+def xav_air_parse_blk_body(forms: Any, insts_acc: list[Any], fn_name: str, bname: str):
     if (forms is None):
         return (None, None, None, (fn_name + "/" + bname + ": empty block missing terminator"))
+    elif (not pairp(forms)):
+        return (None, None, None, (fn_name + "/" + bname + ": malformed block body (dotted tail)"))
     else:
         f = head(forms)
         rem = tail(forms)
@@ -3620,18 +3651,22 @@ def xav_air_parse_blk_body(forms: list[Any], insts_acc: list[Any], fn_name: str,
                     return (None, None, None, (fn_name + "/" + bname + ": block does not end in a valid terminator (got " + op + ")"))
                 else:
                     return (True, reverse(insts_acc), pi, None)
+            elif (not pairp(rem)):
+                return (None, None, None, (fn_name + "/" + bname + ": malformed block body (dotted tail)"))
             elif ((not al_truthy(has_dsts)) and al_truthy(xav_air_term_op_p(op))):
                 return (None, None, None, (fn_name + "/" + bname + ": terminator '" + op + "' in middle of block"))
             else:
                 return xav_air_parse_blk_body(rem, cons(pi, insts_acc), fn_name, bname)
 
 # Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-def xav_air_parse_blocks_loop(forms: list[Any], bid: int, blks: list[Any], b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: str):
+def xav_air_parse_blocks_loop(forms: Any, bid: int, blks: list[Any], b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: str):
     if (forms is None):
         if al_num_eq(bid, 0):
             return (None, None, None, None, (fn_name + ": function has zero blocks"))
         else:
             return (True, reverse(blks), b2i, b2a, None)
+    elif (not pairp(forms)):
+        return (None, None, None, None, (fn_name + ": malformed block list (dotted tail)"))
     else:
         f = head(forms)
         if (not (pairp(f) and al_equal(xav_air_id(head(f)), "block") and (xav_list_len(f) >= 3))):
@@ -3649,12 +3684,16 @@ def xav_air_parse_blocks_loop(forms: list[Any], bid: int, blks: list[Any], b2i: 
                 if (ok_p is None):
                     return (None, None, None, None, (fn_name + "/" + bname + ": " + err_p))
                 else:
-                    body = (tail(body0) if (pairp(body0) and pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs")) else body0)
-                    ok_b, insts, term, err_b = xav_air_parse_blk_body(body, None, fn_name, bname)
-                    if (ok_b is None):
-                        return (None, None, None, None, err_b)
+                    has_battrs = (pairp(body0) and (pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs")))
+                    if (al_truthy(has_battrs) and ((xav_list_len(head(body0)) < 1) or (not al_truthy(xav_air_clauses_proper_p(tail(head(body0))))))):
+                        return (None, None, None, None, (fn_name + "/" + bname + ": malformed block (attrs ...)"))
                     else:
-                        return xav_air_parse_blocks_loop(tail(forms), al_wrap((bid + 1)), cons([bid, bname, bparams, insts, term], blks), map_put(b2i, bname, bid), map_put(b2a, bname, xav_list_len(bparams)), fn_name)
+                        body = (tail(body0) if al_truthy(has_battrs) else body0)
+                        ok_b, insts, term, err_b = xav_air_parse_blk_body(body, None, fn_name, bname)
+                        if (ok_b is None):
+                            return (None, None, None, None, err_b)
+                        else:
+                            return xav_air_parse_blocks_loop(tail(forms), al_wrap((bid + 1)), cons([bid, bname, bparams, insts, term], blks), map_put(b2i, bname, bid), map_put(b2a, bname, xav_list_len(bparams)), fn_name)
 
 # Check all block targets in a block (terminator + embedded (blk ...) ops) & build succs/preds
 def xav_air_check_tgt_list(tgts: list[tuple[str, list[Any]]], b2i: XaiStrIntMap, b2a: XaiStrIntMap, fn_name: str, bname: str, succs_acc: XaiIntList):
@@ -4171,18 +4210,26 @@ def xav_air_init_fp_map[K, A, V](ps: list[tuple[K, A]], val: V, m: dict[K, V]) -
 def xav_air_init_fp_ty(ps: XaiStrPairList, m: XaiStrStrMap) -> XaiStrStrMap:
     return xav_list_fold((lambda acc, p: map_put(acc, head(p), tail(p))), m, ps)
 
-# Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
-def xav_air_scan_mod_items(items: list[Any], fns: list[Any], fn_eff_map: XaiStrSet):
+# Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
+def xav_air_scan_mod_items(items: Any, fns: list[Any], fn_eff_map: XaiStrSet):
     if (items is None):
-        return (reverse(fns), fn_eff_map)
+        return (True, reverse(fns), fn_eff_map, None)
+    elif (not pairp(items)):
+        return (None, None, fn_eff_map, "malformed air-module item list (dotted tail)")
     else:
         it = head(items)
-        if (pairp(it) and al_equal(xav_air_id(head(it)), "func") and (xav_list_len(it) >= 6)):
-            fn_name = xav_air_id(nth(1, it))
-            body0 = tail(tail(tail(tail(tail(it)))))
-            has_attrs = (pairp(body0) and (pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs")))
-            alloc_p = (xav_air_fn_has_alloc_eff_p(tail(head(body0))) if al_truthy(has_attrs) else None)
-            return xav_air_scan_mod_items(tail(items), cons(it, fns), (fn_eff_map if (fn_name is None) else map_put(fn_eff_map, fn_name, alloc_p)))
+        if (pairp(it) and al_equal(xav_air_id(head(it)), "func")):
+            if (xav_list_len(it) < 6):
+                return (None, None, fn_eff_map, "malformed (func ...) form")
+            else:
+                fn_name = xav_air_id(nth(1, it))
+                body0 = tail(tail(tail(tail(tail(it)))))
+                has_attrs = (pairp(body0) and (pairp(head(body0)) and al_equal(xav_air_id(head(head(body0))), "attrs")))
+                if (al_truthy(has_attrs) and ((xav_list_len(head(body0)) < 1) or (not al_truthy(xav_air_clauses_proper_p(tail(head(body0))))))):
+                    return (None, None, fn_eff_map, "malformed function (attrs ...) form")
+                else:
+                    alloc_p = (xav_air_fn_has_alloc_eff_p(tail(head(body0))) if al_truthy(has_attrs) else None)
+                    return xav_air_scan_mod_items(tail(items), cons(it, fns), (fn_eff_map if (fn_name is None) else map_put(fn_eff_map, fn_name, alloc_p)))
         else:
             return xav_air_scan_mod_items(tail(items), fns, fn_eff_map)
 
@@ -4209,8 +4256,8 @@ def xav_air_eff_raw_inst_sp_p(form, fn_eff_map: XaiStrSet) -> bool:
             return al_or(xav_air_inst_is_safepoint_p(ins, fn_eff_map), lambda: xav_air_term_is_safepoint_p(ins, fn_eff_map))
 
 # Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
-def xav_air_eff_scan_stmts(stmts: list[Any], fn_eff_map: XaiStrSet) -> bool:
-    if (stmts is None):
+def xav_air_eff_scan_stmts(stmts: Any, fn_eff_map: XaiStrSet) -> bool:
+    if (not pairp(stmts)):
         return None
     elif al_truthy(xav_air_eff_raw_inst_sp_p(head(stmts), fn_eff_map)):
         return True
@@ -4218,8 +4265,8 @@ def xav_air_eff_scan_stmts(stmts: list[Any], fn_eff_map: XaiStrSet) -> bool:
         return xav_air_eff_scan_stmts(tail(stmts), fn_eff_map)
 
 # Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
-def xav_air_eff_scan_blks(blks: list[Any], fn_eff_map: XaiStrSet) -> bool:
-    if (blks is None):
+def xav_air_eff_scan_blks(blks: Any, fn_eff_map: XaiStrSet) -> bool:
+    if (not pairp(blks)):
         return None
     elif (pairp(head(blks)) and al_equal(xav_air_id(head(head(blks))), "block") and (xav_list_len(head(blks)) >= 4) and al_truthy(xav_air_eff_scan_stmts(tail(tail(tail(head(blks)))), fn_eff_map))):
         return True
@@ -4262,11 +4309,13 @@ def xav_air_eff_fixpt(fns: list[Any], fn_eff_map: XaiStrSet, iters: int):
 
 # Verify a parsed (air-module ...) S-expression
 def xav_air_verify_mod(mod_form):
-    if (not (pairp(mod_form) and al_equal(xav_air_id(head(mod_form)), "air-module") and pairp(tail(mod_form)))):
+    if ((not pairp(mod_form)) or (not al_equal(xav_air_id(head(mod_form)), "air-module")) or (xav_list_len(mod_form) < 2)):
         return (None, "expected (air-module <name> ...)", 0)
     else:
-        fns, fn_eff0 = xav_air_scan_mod_items(tail(tail(mod_form)), None, {})
-        if (fns is None):
+        ok_s, fns, fn_eff0, err_s = xav_air_scan_mod_items(tail(tail(mod_form)), None, {})
+        if (ok_s is None):
+            return (None, err_s, 0)
+        elif (fns is None):
             return (None, "air-module contains zero functions", 0)
         else:
             ok_e, fn_eff_map, err_e = xav_air_eff_fixpt(fns, fn_eff0, al_wrap((xav_list_len(fns) + 4)))
@@ -5098,7 +5147,7 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
         meta_ngc = nth(1, fent)
         noguard_p = nth(3, fent)
         insts = nth(4, fent)
-        if ((insts is None) or (not pairp(head(insts))) or (not al_equal(head(head(insts)), 0))):
+        if ((insts is None) or (xav_list_len(insts) < 1) or (not pairp(head(insts))) or (not al_equal(head(head(insts)), 0))):
             return (None, (fn_name + ": AIR MIR function must start with (0 fn-lbl)"), 0)
         elif ((noguard_p is None) and (not al_truthy(xav_amir_has_guard_p(insts)))):
             return (None, (fn_name + ": missing entry stack guard (gs:[504])"), 0)
@@ -5169,6 +5218,8 @@ def xav_verify_air_form(form):
                 ok_l, msg_l, nf_l = ((True, "OK", 0) if (lmod is None) else xav_air_verify_mod(lmod))
                 if (ok_l is None):
                     return (None, ("[" + str(mode) + " AIR-L] " + msg_l), nf_h, 0, 0)
+                elif ((not (mir_fns is None)) and (xav_list_len(mir_fns) < 0)):
+                    return (None, ("[" + str(mode) + " MIR] malformed mir-fns list (dotted tail)"), al_wrap((nf_h + nf_l)), 0, 0)
                 else:
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     code_lbls = xav_amir_collect_code_lbls(mir_fns, {})

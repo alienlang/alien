@@ -70,7 +70,7 @@
 (def xa-join-rev ((revxs xa-ir-str-list)) -> str (xa-join-chunks (reverse revxs)))
 
 ;; Tail-recursively prepend elements of a list in reverse order onto an accumulator.
-(def xa-rev-prepend ((xs list) (acc list)) -> list
+(def xa-rev-prepend ((xs list) acc)
   (if (null xs) acc (xa-rev-prepend (cdr xs) (cons (car xs) acc))))
 
 ;; Append two lists tail-recursively without non-tail recursion under Stage-0.

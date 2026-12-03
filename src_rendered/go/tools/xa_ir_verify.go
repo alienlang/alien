@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 335 fns, 0 structs | 31 effectful]
+// [Alien pure view (go) | 336 fns, 0 structs | 31 effectful]
 // effects: sys-exec=5
 package alien
 
@@ -825,8 +825,8 @@ func xavNfxPut(nfx int64, r int64, flag any) int64 {
 }
 
 // Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-func xavCollectCodeLblsInsts(insts []any, m XaiStrSet) XaiStrSet {
-	if (insts == nil) {
+func xavCollectCodeLblsInsts(insts any, m XaiStrSet) XaiStrSet {
+	if (!pairp(insts)) {
 		return m
 	} else {
 		ins := alHead(insts)
@@ -835,17 +835,18 @@ func xavCollectCodeLblsInsts(insts []any, m XaiStrSet) XaiStrSet {
 }
 
 // Collect all .text code labels defined across a list of `(fn-name . insts)` entries.
-func xavCollectCodeLblsFns(fns []any, m XaiStrSet) XaiStrSet {
-	if (fns == nil) {
+func xavCollectCodeLblsFns(fns any, m XaiStrSet) XaiStrSet {
+	if (!pairp(fns)) {
 		return m
 	} else {
-		return xavCollectCodeLblsFns(alTail(fns), xavCollectCodeLblsInsts(alTail(alHead(fns)), m))
+		f := alHead(fns)
+		return xavCollectCodeLblsFns(alTail(fns), func() any { if pairp(f) { return xavCollectCodeLblsInsts(alTail(f), m) }; return m }())
 	}
 }
 
 // Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts)`.
-func xavAmirCollectCodeLbls(fents []any, m XaiStrSet) XaiStrSet {
-	if (fents == nil) {
+func xavAmirCollectCodeLbls(fents any, m XaiStrSet) XaiStrSet {
+	if (!pairp(fents)) {
 		return m
 	} else {
 		fe := alHead(fents)
@@ -4345,23 +4346,44 @@ func xavAirTailClauseP(x any) bool {
 }() })
 }
 
-// Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (cons core-args clauses)
-func xavAirSplitClausesLoop(xs []any, args []any, cls []any) struct{ Head []any; Tail []any } {
+// Verify every element of a list of AIR clauses or subforms is either atomic or a proper list.
+func xavAirClausesProperP(cls any) bool {
+	if (cls == nil) {
+		return true
+	} else if (!pairp(cls)) {
+		return nil
+	} else if (pairp(alHead(cls)) && (xavListLen(alHead(cls)) < 0)) {
+		return nil
+	} else {
+		return xavAirClausesProperP(alTail(cls))
+	}
+}
+
+// Strip trailing (facts ...) / (src ...) / (attr ...) clauses, returning (values ok-p core-args clauses err).
+func xavAirSplitClausesLoop(xs any, args []any, cls []any) any {
 	if (xs == nil) {
-		return alCons(reverse(args), reverse(cls))
+		return alValues(true, reverse(args), reverse(cls), nil)
+	} else if (!pairp(xs)) {
+		return alValues(nil, nil, nil, "malformed AIR instruction (dotted tail)")
 	} else {
 		x := alHead(xs)
 		if alTruthy(xavAirTailClauseP(x)) {
-			return xavAirSplitClausesLoop(alTail(xs), args, alCons(x, cls))
+			if ((xavListLen(x) < 1) || (!alTruthy(xavAirClausesProperP(alTail(x))))) {
+				return alValues(nil, nil, nil, "malformed AIR tail clause (dotted tail)")
+			} else {
+				return xavAirSplitClausesLoop(alTail(xs), args, alCons(x, cls))
+			}
+		} else if (pairp(x) && (alEqual(xavAirId(alHead(x)), "blk") || alEqual(xavAirId(alHead(x)), "default")) && (xavListLen(x) < 2)) {
+			return alValues(nil, nil, nil, "malformed AIR block/default operand (dotted tail)")
 		} else {
 			return xavAirSplitClausesLoop(alTail(xs), alCons(x, args), cls)
 		}
 	}
 }
 
-// Check whether clause list contains (attr key val) or bare key inside (attrs ...)
-func xavAirClausesHasAttrP(cls []any, key string) bool {
-	if (cls == nil) {
+// Check whether clause list contains (attr key val) or bare key inside (attrs ...).
+func xavAirClausesHasAttrP(cls any, key string) bool {
+	if (!pairp(cls)) {
 		return nil
 	} else {
 		c := alHead(cls)
@@ -4385,8 +4407,8 @@ func xavAirClausesHasAttrP(cls []any, key string) bool {
 }
 
 // Check whether an AIR attribute list contains `key` as a bare flag or as a truthy `(key val)` pair.
-func xavAirListHasIdP(xs []any, key string) bool {
-	if (xs == nil) {
+func xavAirListHasIdP(xs any, key string) bool {
+	if (!pairp(xs)) {
 		return nil
 	} else if alEqual(xavAirId(alHead(xs)), key) {
 		return true
@@ -4401,9 +4423,9 @@ func xavAirListHasIdP(xs []any, key string) bool {
 	}
 }
 
-// Extract effect names from function attrs list ((effects ...) ...)
-func xavAirFnHasAllocEffP(attrs []any) bool {
-	if (attrs == nil) {
+// Extract effect names from function attrs list ((effects ...) ...).
+func xavAirFnHasAllocEffP(attrs any) bool {
+	if (!pairp(attrs)) {
 		return nil
 	} else {
 		a := alHead(attrs)
@@ -4430,22 +4452,24 @@ func xavAirTypeStr(ty any) string {
 }
 
 // Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
-func xavAirParseParamsLoop(ps []any, acc XaiStrPairList) (any, any, any) {
+func xavAirParseParamsLoop(ps any, acc XaiStrPairList) any {
 	if (ps == nil) {
-		return true, reverse(acc), nil
+		return alValues(true, reverse(acc), nil)
+	} else if (!pairp(ps)) {
+		return alValues(nil, nil, "malformed AIR parameter list (dotted tail)")
 	} else {
 		p := alHead(ps)
 		if (symbolp(p) && (!(p == nil)) && (!(alEq(p, true)))) {
 			return xavAirParseParamsLoop(alTail(ps), alCons(alCons(alStr(p), "val"), acc))
-		} else if (pairp(p) && pairp(alTail(p))) {
+		} else if (pairp(p) && (xavListLen(p) >= 2)) {
 			nm := xavAirId(nth(0, p))
 			if ((nm == nil) || alEqual(nm, "t")) {
-				return nil, nil, "invalid AIR parameter name"
+				return alValues(nil, nil, "invalid AIR parameter name")
 			} else {
 				return xavAirParseParamsLoop(alTail(ps), alCons(alCons(nm, xavAirTypeStr(nth(1, p))), acc))
 			}
 		} else {
-			return nil, nil, "malformed AIR parameter"
+			return alValues(nil, nil, "malformed AIR parameter")
 		}
 	}
 }
@@ -4457,7 +4481,7 @@ func xavAirParseDsts(dspec any) any {
 	} else if pairp(alHead(dspec)) {
 		return xavAirParseParamsLoop(dspec, nil)
 	} else {
-		if (!pairp(alTail(dspec))) {
+		if (xavListLen(dspec) < 2) {
 			return alValues(nil, nil, "malformed single '=' destination")
 		} else {
 			nm := xavAirId(nth(0, dspec))
@@ -4472,8 +4496,8 @@ func xavAirParseDsts(dspec any) any {
 
 // Parse a single AIR instruction form -> (values ok-p (list dsts op args clauses) err)
 func xavAirParseInst(form any) (any, any, any) {
-	if (!pairp(form)) {
-		return nil, nil, "AIR instruction is not a list"
+	if ((!pairp(form)) || (xavListLen(form) < 1)) {
+		return nil, nil, "AIR instruction is not a proper list"
 	} else {
 		hd := xavAirId(alHead(form))
 		if alEqual(hd, "=") {
@@ -4486,17 +4510,21 @@ func xavAirParseInst(form any) (any, any, any) {
 				} else {
 					rhs := nth(2, form)
 					tcls := alTail(alTail(alTail(form)))
-					if (!pairp(rhs)) {
+					if ((!pairp(rhs)) || (xavListLen(rhs) < 1)) {
 						return nil, nil, "malformed '=' RHS"
+					} else if (!alTruthy(xavAirClausesProperP(tcls))) {
+						return nil, nil, "malformed '=' trailing clause (dotted tail)"
 					} else {
 						op := xavAirId(alHead(rhs))
-						sp := xavAirSplitClausesLoop(alTail(rhs), nil, nil)
-						args := alHead(sp)
-						cls := xavAppendFast(alTail(sp), tcls)
 						if (op == nil) {
 							return nil, nil, "missing op in '=' RHS"
 						} else {
-							return true, []any{dsts, op, args, cls}, nil
+							okS, args, cls0, errS := xavAirSplitClausesLoop(alTail(rhs), nil, nil)
+							if (okS == nil) {
+								return nil, nil, errS
+							} else {
+								return true, []any{dsts, op, args, xavAppendFast(cls0, tcls)}, nil
+							}
 						}
 					}
 				}
@@ -4504,8 +4532,12 @@ func xavAirParseInst(form any) (any, any, any) {
 		} else if (hd == nil) {
 			return nil, nil, "missing op in AIR instruction"
 		} else {
-			sp := xavAirSplitClausesLoop(alTail(form), nil, nil)
-			return true, []any{nil, hd, alHead(sp), alTail(sp)}, nil
+			okS, args, cls, errS := xavAirSplitClausesLoop(alTail(form), nil, nil)
+			if (okS == nil) {
+				return nil, nil, errS
+			} else {
+				return true, []any{nil, hd, args, cls}, nil
+			}
 		}
 	}
 }
@@ -4514,7 +4546,7 @@ func xavAirParseInst(form any) (any, any, any) {
 func xavAirParseBlkRef(x any) any {
 	if (symbolp(x) && (!(x == nil)) && (!(alEq(x, true)))) {
 		return alValues(true, alCons(alStr(x), nil), nil)
-	} else if (pairp(x) && (!(xavAirId(alHead(x)) == nil))) {
+	} else if (pairp(x) && (xavListLen(x) >= 1) && (!(xavAirId(alHead(x)) == nil))) {
 		return alValues(true, alCons(xavAirId(alHead(x)), alTail(x)), nil)
 	} else {
 		return alValues(nil, nil, "malformed block reference")
@@ -4552,8 +4584,8 @@ func xavAirOpndVars(x any, acc XaiStrList) XaiStrList {
 }
 
 // Collect all SSA value-variable names referenced across a list of AIR instruction operands into `acc`.
-func xavAirOpndsVarsLoop(xs []any, acc XaiStrList) XaiStrList {
-	if (xs == nil) {
+func xavAirOpndsVarsLoop(xs any, acc XaiStrList) XaiStrList {
+	if (!pairp(xs)) {
 		return acc
 	} else {
 		return xavAirOpndsVarsLoop(alTail(xs), xavAirOpndVars(alHead(xs), acc))
@@ -4561,12 +4593,12 @@ func xavAirOpndsVarsLoop(xs []any, acc XaiStrList) XaiStrList {
 }
 
 // Extract all (blk bname arg...) handler/branch block refs embedded in instruction args
-func xavAirCollectBlkOpndsLoop(args []any, acc []struct{ Head string; Tail []any }) []struct{ Head string; Tail []any } {
-	if (args == nil) {
+func xavAirCollectBlkOpndsLoop(args any, acc []struct{ Head string; Tail []any }) []struct{ Head string; Tail []any } {
+	if (!pairp(args)) {
 		return reverse(acc)
 	} else {
 		x := alHead(args)
-		if (pairp(x) && alEqual(xavAirId(alHead(x)), "blk") && pairp(alTail(x))) {
+		if (pairp(x) && alEqual(xavAirId(alHead(x)), "blk") && (xavListLen(x) >= 2)) {
 			bn := xavAirId(nth(1, x))
 			return xavAirCollectBlkOpndsLoop(alTail(args), func() any { if (bn == nil) { return acc }; return alCons(alCons(bn, alTail(alTail(x))), acc) }())
 		} else {
@@ -4576,17 +4608,19 @@ func xavAirCollectBlkOpndsLoop(args []any, acc []struct{ Head string; Tail []any
 }
 
 // Extract switch arm targets: ((k1 tgt1) ...) -> (values ok-p ((bname . args) ...) err)
-func xavAirParseSwArms(arms any, acc any) (any, any, any) {
+func xavAirParseSwArms(arms any, acc any) any {
 	if (arms == nil) {
-		return true, reverse(acc), nil
+		return alValues(true, reverse(acc), nil)
+	} else if (!pairp(arms)) {
+		return alValues(nil, nil, "malformed switch arms list (dotted tail)")
 	} else {
 		a := alHead(arms)
 		if (!(pairp(a) && (xavListLen(a) == 2))) {
-			return nil, nil, "malformed switch arm"
+			return alValues(nil, nil, "malformed switch arm")
 		} else {
 			okR, bref, errR := xavAirParseBlkRef(nth(1, a))
 			if (okR == nil) {
-				return nil, nil, errR
+				return alValues(nil, nil, errR)
 			} else {
 				return xavAirParseSwArms(alTail(arms), alCons(bref, acc))
 			}
@@ -4676,26 +4710,30 @@ func xavAirCollectTgtsVars(tgts []struct{ Head string; Tail []any }, acc XaiStrL
 // Parse all blocks of a function:
 // Returns (values ok-p blks-list bname->id bname->arity err)
 // Each parsed block is: (list bid bname bparams insts-list term)
-func xavAirParseBlkBody(forms []any, instsAcc []any, fnName string, bname string) (any, any, any, any) {
+func xavAirParseBlkBody(forms any, instsAcc []any, fnName string, bname string) any {
 	if (forms == nil) {
-		return nil, nil, nil, alCat(fnName, "/", bname, ": empty block missing terminator")
+		return alValues(nil, nil, nil, alCat(fnName, "/", bname, ": empty block missing terminator"))
+	} else if (!pairp(forms)) {
+		return alValues(nil, nil, nil, alCat(fnName, "/", bname, ": malformed block body (dotted tail)"))
 	} else {
 		f := alHead(forms)
 		rem := alTail(forms)
 		okI, pi, errI := xavAirParseInst(f)
 		if (okI == nil) {
-			return nil, nil, nil, alCat(fnName, "/", bname, ": ", errI)
+			return alValues(nil, nil, nil, alCat(fnName, "/", bname, ": ", errI))
 		} else {
 			op := nth(1, pi)
 			hasDsts := (!(nth(0, pi) == nil))
 			if (rem == nil) {
 				if (alTruthy(hasDsts) || (!alTruthy(xavAirTermOpP(op)))) {
-					return nil, nil, nil, alCat(fnName, "/", bname, ": block does not end in a valid terminator (got ", op, ")")
+					return alValues(nil, nil, nil, alCat(fnName, "/", bname, ": block does not end in a valid terminator (got ", op, ")"))
 				} else {
-					return true, reverse(instsAcc), pi, nil
+					return alValues(true, reverse(instsAcc), pi, nil)
 				}
+			} else if (!pairp(rem)) {
+				return alValues(nil, nil, nil, alCat(fnName, "/", bname, ": malformed block body (dotted tail)"))
 			} else if ((!alTruthy(hasDsts)) && alTruthy(xavAirTermOpP(op))) {
-				return nil, nil, nil, alCat(fnName, "/", bname, ": terminator '", op, "' in middle of block")
+				return alValues(nil, nil, nil, alCat(fnName, "/", bname, ": terminator '", op, "' in middle of block"))
 			} else {
 				return xavAirParseBlkBody(rem, alCons(pi, instsAcc), fnName, bname)
 			}
@@ -4704,36 +4742,43 @@ func xavAirParseBlkBody(forms []any, instsAcc []any, fnName string, bname string
 }
 
 // Parse an AIR function's `(block <name> (<params>...) ...)` list, rejecting duplicate names or empty functions while populating block ID and arity maps.
-func xavAirParseBlocksLoop(forms []any, bid int64, blks []any, b2i XaiStrIntMap, b2a XaiStrIntMap, fnName string) (any, any, any, any, any) {
+func xavAirParseBlocksLoop(forms any, bid int64, blks []any, b2i XaiStrIntMap, b2a XaiStrIntMap, fnName string) any {
 	if (forms == nil) {
 		if (bid == 0) {
-			return nil, nil, nil, nil, alCat(fnName, ": function has zero blocks")
+			return alValues(nil, nil, nil, nil, alCat(fnName, ": function has zero blocks"))
 		} else {
-			return true, reverse(blks), b2i, b2a, nil
+			return alValues(true, reverse(blks), b2i, b2a, nil)
 		}
+	} else if (!pairp(forms)) {
+		return alValues(nil, nil, nil, nil, alCat(fnName, ": malformed block list (dotted tail)"))
 	} else {
 		f := alHead(forms)
 		if (!(pairp(f) && alEqual(xavAirId(alHead(f)), "block") && (xavListLen(f) >= 3))) {
-			return nil, nil, nil, nil, alCat(fnName, ": expected (block <name> (<params>...) ...)")
+			return alValues(nil, nil, nil, nil, alCat(fnName, ": expected (block <name> (<params>...) ...)"))
 		} else {
 			bname := xavAirId(nth(1, f))
 			pform := nth(2, f)
 			body0 := alTail(alTail(alTail(f)))
 			if (bname == nil) {
-				return nil, nil, nil, nil, alCat(fnName, ": invalid block name")
+				return alValues(nil, nil, nil, nil, alCat(fnName, ": invalid block name"))
 			} else if alHas(b2i, bname) {
-				return nil, nil, nil, nil, alCat(fnName, ": duplicate block name ", bname)
+				return alValues(nil, nil, nil, nil, alCat(fnName, ": duplicate block name ", bname))
 			} else {
 				okP, bparams, errP := func() any { if (pform == nil) { return alValues(true, nil, nil) }; return xavAirParseParamsLoop(pform, nil) }()
 				if (okP == nil) {
-					return nil, nil, nil, nil, alCat(fnName, "/", bname, ": ", errP)
+					return alValues(nil, nil, nil, nil, alCat(fnName, "/", bname, ": ", errP))
 				} else {
-					body := func() any { if (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs")) { return alTail(body0) }; return body0 }()
-					okB, insts, term, errB := xavAirParseBlkBody(body, nil, fnName, bname)
-					if (okB == nil) {
-						return nil, nil, nil, nil, errB
+					hasBattrs := (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs"))
+					if (alTruthy(hasBattrs) && ((xavListLen(alHead(body0)) < 1) || (!alTruthy(xavAirClausesProperP(alTail(alHead(body0))))))) {
+						return alValues(nil, nil, nil, nil, alCat(fnName, "/", bname, ": malformed block (attrs ...)"))
 					} else {
-						return xavAirParseBlocksLoop(alTail(forms), alWrap((bid + 1)), alCons([]any{bid, bname, bparams, insts, term}, blks), alPut(b2i, bname, bid), alPut(b2a, bname, xavListLen(bparams)), fnName)
+						body := func() any { if alTruthy(hasBattrs) { return alTail(body0) }; return body0 }()
+						okB, insts, term, errB := xavAirParseBlkBody(body, nil, fnName, bname)
+						if (okB == nil) {
+							return alValues(nil, nil, nil, nil, errB)
+						} else {
+							return xavAirParseBlocksLoop(alTail(forms), alWrap((bid + 1)), alCons([]any{bid, bname, bparams, insts, term}, blks), alPut(b2i, bname, bid), alPut(b2a, bname, xavListLen(bparams)), fnName)
+						}
 					}
 				}
 			}
@@ -5391,18 +5436,28 @@ func xavAirInitFpTy(ps XaiStrPairList, m XaiStrStrMap) XaiStrStrMap {
 }, m, ps)
 }
 
-// Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms
-func xavAirScanModItems(items []any, fns []any, fnEffMap XaiStrSet) (any, any) {
+// Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
+func xavAirScanModItems(items any, fns []any, fnEffMap XaiStrSet) any {
 	if (items == nil) {
-		return reverse(fns), fnEffMap
+		return alValues(true, reverse(fns), fnEffMap, nil)
+	} else if (!pairp(items)) {
+		return alValues(nil, nil, fnEffMap, "malformed air-module item list (dotted tail)")
 	} else {
 		it := alHead(items)
-		if (pairp(it) && alEqual(xavAirId(alHead(it)), "func") && (xavListLen(it) >= 6)) {
-			fnName := xavAirId(nth(1, it))
-			body0 := alTail(alTail(alTail(alTail(alTail(it)))))
-			hasAttrs := (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs"))
-			allocP := func() any { if alTruthy(hasAttrs) { return xavAirFnHasAllocEffP(alTail(alHead(body0))) }; return nil }()
-			return xavAirScanModItems(alTail(items), alCons(it, fns), func() any { if (fnName == nil) { return fnEffMap }; return alPut(fnEffMap, fnName, allocP) }())
+		if (pairp(it) && alEqual(xavAirId(alHead(it)), "func")) {
+			if (xavListLen(it) < 6) {
+				return alValues(nil, nil, fnEffMap, "malformed (func ...) form")
+			} else {
+				fnName := xavAirId(nth(1, it))
+				body0 := alTail(alTail(alTail(alTail(alTail(it)))))
+				hasAttrs := (pairp(body0) && pairp(alHead(body0)) && alEqual(xavAirId(alHead(alHead(body0))), "attrs"))
+				if (alTruthy(hasAttrs) && ((xavListLen(alHead(body0)) < 1) || (!alTruthy(xavAirClausesProperP(alTail(alHead(body0))))))) {
+					return alValues(nil, nil, fnEffMap, "malformed function (attrs ...) form")
+				} else {
+					allocP := func() any { if alTruthy(hasAttrs) { return xavAirFnHasAllocEffP(alTail(alHead(body0))) }; return nil }()
+					return xavAirScanModItems(alTail(items), alCons(it, fns), func() any { if (fnName == nil) { return fnEffMap }; return alPut(fnEffMap, fnName, allocP) }())
+				}
+			}
 		} else {
 			return xavAirScanModItems(alTail(items), fns, fnEffMap)
 		}
@@ -5438,8 +5493,8 @@ func xavAirEffRawInstSpP(form any, fnEffMap XaiStrSet) bool {
 }
 
 // Scan a block's raw statements to detect whether any instruction or terminator may reach a GC safepoint under `fn-eff-map`.
-func xavAirEffScanStmts(stmts []any, fnEffMap XaiStrSet) bool {
-	if (stmts == nil) {
+func xavAirEffScanStmts(stmts any, fnEffMap XaiStrSet) bool {
+	if (!pairp(stmts)) {
 		return nil
 	} else if alTruthy(xavAirEffRawInstSpP(alHead(stmts), fnEffMap)) {
 		return true
@@ -5449,8 +5504,8 @@ func xavAirEffScanStmts(stmts []any, fnEffMap XaiStrSet) bool {
 }
 
 // Scan all `(block ...)` forms of a function to test whether its body contains any direct or transitive safepoint.
-func xavAirEffScanBlks(blks []any, fnEffMap XaiStrSet) bool {
-	if (blks == nil) {
+func xavAirEffScanBlks(blks any, fnEffMap XaiStrSet) bool {
+	if (!pairp(blks)) {
 		return nil
 	} else if (pairp(alHead(blks)) && alEqual(xavAirId(alHead(alHead(blks))), "block") && (xavListLen(alHead(blks)) >= 4) && alTruthy(xavAirEffScanStmts(alTail(alTail(alTail(alHead(blks)))), fnEffMap))) {
 		return true
@@ -5503,11 +5558,13 @@ func xavAirEffFixpt(fns []any, fnEffMap XaiStrSet, iters int64) (any, any, any) 
 
 // Verify a parsed (air-module ...) S-expression
 func xavAirVerifyMod(modForm any) (any, any, any) {
-	if (!(pairp(modForm) && alEqual(xavAirId(alHead(modForm)), "air-module") && pairp(alTail(modForm)))) {
+	if ((!pairp(modForm)) || (!(alEqual(xavAirId(alHead(modForm)), "air-module"))) || (xavListLen(modForm) < 2)) {
 		return nil, "expected (air-module <name> ...)", 0
 	} else {
-		fns, fnEff0 := xavAirScanModItems(alTail(alTail(modForm)), nil, map[any]any{})
-		if (fns == nil) {
+		okS, fns, fnEff0, errS := xavAirScanModItems(alTail(alTail(modForm)), nil, map[any]any{})
+		if (okS == nil) {
+			return nil, errS, 0
+		} else if (fns == nil) {
 			return nil, "air-module contains zero functions", 0
 		} else {
 			okE, fnEffMap, errE := xavAirEffFixpt(fns, fnEff0, alWrap((xavListLen(fns) + 4)))
@@ -6655,7 +6712,7 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 		metaNgc := nth(1, fent)
 		noguardP := nth(3, fent)
 		insts := nth(4, fent)
-		if ((insts == nil) || (!pairp(alHead(insts))) || (!(alEqual(alHead(alHead(insts)), 0)))) {
+		if ((insts == nil) || (xavListLen(insts) < 1) || (!pairp(alHead(insts))) || (!(alEqual(alHead(alHead(insts)), 0)))) {
 			return nil, alCat(fnName, ": AIR MIR function must start with (0 fn-lbl)"), 0
 		} else if ((noguardP == nil) && (!alTruthy(xavAmirHasGuardP(insts)))) {
 			return nil, alCat(fnName, ": missing entry stack guard (gs:[504])"), 0
@@ -6736,6 +6793,8 @@ func xavVerifyAirForm(form any) any {
 				okL, msgL, nfL := func() any { if (lmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyMod(lmod) }()
 				if (okL == nil) {
 					return alValues(nil, alCat("[", alStr(mode), " AIR-L] ", msgL), nfH, 0, 0)
+				} else if ((!(mirFns == nil)) && (xavListLen(mirFns) < 0)) {
+					return alValues(nil, alCat("[", alStr(mode), " MIR] malformed mir-fns list (dotted tail)"), alWrap((nfH + nfL)), 0, 0)
 				} else {
 					fnEntries := xavAmirCollectEntries(mirFns, map[any]any{})
 					codeLbls := xavAmirCollectCodeLbls(mirFns, map[any]any{})

@@ -4809,9 +4809,11 @@ def xae_mod_check_no_slash_sym(sym_2, what: str) -> str:
             return string_downcase(s)
 
 # Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
-def xae_mod_add_struct_defs(nstr: str, fields: list[Any], defmap: XaeStrSet) -> XaeStrSet:
+def xae_mod_add_struct_defs(nstr: str, fields: Any, defmap: XaeStrSet) -> XaeStrSet:
     if (fields is None):
         return defmap
+    elif (not pairp(fields)):
+        return xae_raise(("Module error: invalid field list in struct " + nstr))
     else:
         f0 = head(fields)
         fsym = (head(f0) if pairp(f0) else f0)
@@ -4821,9 +4823,11 @@ def xae_mod_add_struct_defs(nstr: str, fields: list[Any], defmap: XaeStrSet) -> 
         return xae_mod_add_struct_defs(nstr, tail(fields), d2)
 
 # Registers generated ADT variant field accessors (V-f) in a module's local def table.
-def xae_mod_add_data_var_defs(vname: str, fspecs: list[Any], defmap: XaeStrSet) -> XaeStrSet:
+def xae_mod_add_data_var_defs(vname: str, fspecs: Any, defmap: XaeStrSet) -> XaeStrSet:
     if (fspecs is None):
         return defmap
+    elif (not pairp(fspecs)):
+        return xae_raise(("Module error: invalid field list in variant " + vname))
     else:
         f0 = head(fspecs)
         fsym = (head(f0) if pairp(f0) else f0)
@@ -4831,14 +4835,17 @@ def xae_mod_add_data_var_defs(vname: str, fspecs: list[Any], defmap: XaeStrSet) 
         return xae_mod_add_data_var_defs(vname, tail(fspecs), map_put(defmap, (vname + "-" + fnm), True))
 
 # Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
-def xae_mod_add_data_vars(tname: str, vars: list[Any], defmap: XaeStrSet, adtset: dict[str, str]) -> tuple[XaeStrSet, dict[str, str]]:
+def xae_mod_add_data_vars(tname: str, vars: Any, defmap: XaeStrSet, adtset: dict[str, str]) -> tuple[XaeStrSet, dict[str, str]]:
     if (vars is None):
         return cons(defmap, adtset)
+    elif (not pairp(vars)):
+        return xae_raise(("Module error: invalid variant list in data type " + tname))
     else:
         v = head(vars)
         vsym = (v if symbolp(v) else (head(v) if pairp(v) else None))
         vn = xae_mod_check_no_slash_sym(vsym, ("variant of " + tname))
         fspecs = (None if symbolp(v) else tail(v))
+        _chk = (True if al_truthy(xae_proper_list_p(fspecs)) else xae_raise(("Module error: invalid field list in variant " + vn + " of " + tname)))
         d1 = map_put(map_put(defmap, vn, True), (vn + "-p"), True)
         d2 = xae_mod_add_data_var_defs(vn, fspecs, d1)
         a1 = map_put(adtset, vn, (sym("nullary") if (fspecs is None) else sym("ctor")))
@@ -4922,7 +4929,7 @@ def xae_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
-                if (not pairp(tail(f))):
+                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
                     return xae_raise(("Module error: invalid struct in module " + mname))
                 else:
                     hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
@@ -4931,11 +4938,12 @@ def xae_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                     _chk = (xae_raise(("Module error: struct name cannot contain '/': " + sname)) if (string_find(sname, "/", 0) >= 0) else True)
                     tpset = xae_tparam_set(al_at(hinfo, 2), {})
                     fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typmap)
+                    _fchk = (True if al_truthy(xae_proper_list_p(fields)) else xae_raise(("Module error: invalid struct fields in module " + mname)))
                     d0 = map_put(map_put(map_put(defmap, sname, True), ("make-" + sname), True), (sname + "-p"), True)
                     d1 = xae_mod_add_struct_defs(sname, fields, d0)
                     return xae_mod_scan_body(tail(body), mname, exps, d1, map_put(typmap, sname, ntparams), adtset)
             elif al_equal(hn, "data"):
-                if (not pairp(tail(f))):
+                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
                     return xae_raise(("Module error: invalid data type in module " + mname))
                 else:
                     hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
@@ -5019,18 +5027,24 @@ def xae_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
-                hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
-                sname = al_at(hinfo, 0)
-                ntparams = al_at(hinfo, 1)
-                _chk = (xae_raise(("Module error: identifier cannot contain '/': " + sname)) if (string_find(sname, "/", 0) >= 0) else True)
-                return xae_mod_collect_loop(tail(forms), modmap, topdefs, map_put(toptypes, sname, ntparams), topadt)
+                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
+                    return xae_raise("Struct error: invalid struct form")
+                else:
+                    hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error")
+                    sname = al_at(hinfo, 0)
+                    ntparams = al_at(hinfo, 1)
+                    _chk = (xae_raise(("Module error: identifier cannot contain '/': " + sname)) if (string_find(sname, "/", 0) >= 0) else True)
+                    return xae_mod_collect_loop(tail(forms), modmap, topdefs, map_put(toptypes, sname, ntparams), topadt)
             elif al_equal(hn, "data"):
-                hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
-                tname = al_at(hinfo, 0)
-                ntparams = al_at(hinfo, 1)
-                _chk = (xae_raise(("Module error: identifier cannot contain '/': " + tname)) if (string_find(tname, "/", 0) >= 0) else True)
-                res = xae_mod_add_data_vars(tname, tail(tail(f)), topdefs, topadt)
-                return xae_mod_collect_loop(tail(forms), modmap, head(res), map_put(toptypes, tname, ntparams), tail(res))
+                if ((not pairp(tail(f))) or (not al_truthy(xae_proper_list_p(f)))):
+                    return xae_raise("Data error: invalid data form")
+                else:
+                    hinfo = xae_parse_type_hdr(head(tail(f)), "Data error")
+                    tname = al_at(hinfo, 0)
+                    ntparams = al_at(hinfo, 1)
+                    _chk = (xae_raise(("Module error: identifier cannot contain '/': " + tname)) if (string_find(tname, "/", 0) >= 0) else True)
+                    res = xae_mod_add_data_vars(tname, tail(tail(f)), topdefs, topadt)
+                    return xae_mod_collect_loop(tail(forms), modmap, head(res), map_put(toptypes, tname, ntparams), tail(res))
             else:
                 return xae_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
         else:
@@ -7570,7 +7584,7 @@ def xae_mac_derived_p(s: str, am: XaeStrSet, i: int, n: int) -> bool:
         return xae_mac_derived_p(s, am, al_wrap((i + 1)), n)
 
 # Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
-def xae_mac_chk_out_loop(stk: list[Any], args, mid: int, am, dids: XaeStrList, gm: XaeStrIntMap) -> XaeStrIntMap:
+def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: dict[str, Any]) -> dict[str, Any]:
     if (stk is None):
         return gm
     else:
@@ -8481,8 +8495,8 @@ def xae_nfl_list_tail(x):
     else:
         return x
 
-# Pops n reconstructed child values from a value stack onto a target tail list.
-def xae_nfl_pop_n[A](n: int, vals: list[A], acc: list[A]) -> tuple[list[A], list[A]]:
+# Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom).
+def xae_nfl_pop_n(n: int, vals: list[Any], acc) -> tuple[Any, Any]:
     if al_num_eq(n, 0):
         return cons(acc, vals)
     else:

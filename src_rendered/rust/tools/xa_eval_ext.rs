@@ -5777,9 +5777,11 @@ pub fn xae_mod_check_no_slash_sym(sym_2: Val, what: String) -> String {
 }
 
 /// Registers generated struct field accessors (S-f) and updaters (S-with-f) in a module's local def table.
-pub fn xae_mod_add_struct_defs(nstr: String, fields: Vec<Val>, defmap: XaeStrSet) -> XaeStrSet {
+pub fn xae_mod_add_struct_defs(nstr: String, fields: Val, defmap: XaeStrSet) -> XaeStrSet {
     if fields.is_none() {
         defmap
+    } else if (!pairp(fields)) {
+        xae_raise(concat("Module error: invalid field list in struct ", nstr))
     } else {
         let f0 = head(fields);
         let fsym = (if pairp(f0) { head(f0) } else { f0 });
@@ -5791,9 +5793,11 @@ pub fn xae_mod_add_struct_defs(nstr: String, fields: Vec<Val>, defmap: XaeStrSet
 }
 
 /// Registers generated ADT variant field accessors (V-f) in a module's local def table.
-pub fn xae_mod_add_data_var_defs(vname: String, fspecs: Vec<Val>, defmap: XaeStrSet) -> XaeStrSet {
+pub fn xae_mod_add_data_var_defs(vname: String, fspecs: Val, defmap: XaeStrSet) -> XaeStrSet {
     if fspecs.is_none() {
         defmap
+    } else if (!pairp(fspecs)) {
+        xae_raise(concat("Module error: invalid field list in variant ", vname))
     } else {
         let f0 = head(fspecs);
         let fsym = (if pairp(f0) { head(f0) } else { f0 });
@@ -5803,14 +5807,17 @@ pub fn xae_mod_add_data_var_defs(vname: String, fspecs: Vec<Val>, defmap: XaeStr
 }
 
 /// Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl.
-pub fn xae_mod_add_data_vars(tname: String, vars: Vec<Val>, defmap: XaeStrSet, adtset: HashMap<String, Symbol>) -> (XaeStrSet, HashMap<String, Symbol>) {
+pub fn xae_mod_add_data_vars(tname: String, vars: Val, defmap: XaeStrSet, adtset: HashMap<String, Symbol>) -> (XaeStrSet, HashMap<String, Symbol>) {
     if vars.is_none() {
         cons(defmap, adtset)
+    } else if (!pairp(vars)) {
+        xae_raise(concat("Module error: invalid variant list in data type ", tname))
     } else {
         let v = head(vars);
         let vsym = (if symbolp(v) { v } else { (if pairp(v) { head(v) } else { None }) });
         let vn = xae_mod_check_no_slash_sym(vsym, concat("variant of ", tname));
         let fspecs = (if symbolp(v) { None } else { tail(v) });
+        let _chk = (if al_truthy(xae_proper_list_p(fspecs)) { true } else { xae_raise(concat("Module error: invalid field list in variant ", vn, " of ", tname)) });
         let d1 = map_put(map_put(defmap, vn, true), concat(vn, "-p"), true);
         let d2 = xae_mod_add_data_var_defs(vn, fspecs, d1);
         let a1 = map_put(adtset, vn, (if fspecs.is_none() { sym("nullary") } else { sym("ctor") }));
@@ -5907,7 +5914,7 @@ pub fn xae_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: 
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             } else if ((hn == "struct") || (hn == "defstruct")) {
-                if (!pairp(tail(f))) {
+                if ((!pairp(tail(f))) || (!al_truthy(xae_proper_list_p(f)))) {
                     xae_raise(concat("Module error: invalid struct in module ", mname))
                 } else {
                     let hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error");
@@ -5916,12 +5923,13 @@ pub fn xae_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: 
                     let _chk = (if (string_find(sname, "/", 0) >= 0) { xae_raise(concat("Module error: struct name cannot contain '/': ", sname)) } else { true });
                     let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
                     let fields = xae_mod_raw_struct_fields(tail(tail(f)), tpset, typmap);
+                    let _fchk = (if al_truthy(xae_proper_list_p(fields)) { true } else { xae_raise(concat("Module error: invalid struct fields in module ", mname)) });
                     let d0 = map_put(map_put(map_put(defmap, sname, true), concat("make-", sname), true), concat(sname, "-p"), true);
                     let d1 = xae_mod_add_struct_defs(sname, fields, d0);
                     xae_mod_scan_body(tail(body), mname, exps, d1, map_put(typmap, sname, ntparams), adtset)
                 }
             } else if (hn == "data") {
-                if (!pairp(tail(f))) {
+                if ((!pairp(tail(f))) || (!al_truthy(xae_proper_list_p(f)))) {
                     xae_raise(concat("Module error: invalid data type in module ", mname))
                 } else {
                     let hinfo = xae_parse_type_hdr(head(tail(f)), "Data error");
@@ -6021,18 +6029,26 @@ pub fn xae_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val
             } else if (hn == "defvar") {
                 xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             } else if ((hn == "struct") || (hn == "defstruct")) {
-                let hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error");
-                let sname = al_at(hinfo, 0);
-                let ntparams = al_at(hinfo, 1);
-                let _chk = (if (string_find(sname, "/", 0) >= 0) { xae_raise(concat("Module error: identifier cannot contain '/': ", sname)) } else { true });
-                xae_mod_collect_loop(tail(forms), modmap, topdefs, map_put(toptypes, sname, ntparams), topadt)
+                if ((!pairp(tail(f))) || (!al_truthy(xae_proper_list_p(f)))) {
+                    xae_raise("Struct error: invalid struct form")
+                } else {
+                    let hinfo = xae_parse_type_hdr(head(tail(f)), "Struct error");
+                    let sname = al_at(hinfo, 0);
+                    let ntparams = al_at(hinfo, 1);
+                    let _chk = (if (string_find(sname, "/", 0) >= 0) { xae_raise(concat("Module error: identifier cannot contain '/': ", sname)) } else { true });
+                    xae_mod_collect_loop(tail(forms), modmap, topdefs, map_put(toptypes, sname, ntparams), topadt)
+                }
             } else if (hn == "data") {
-                let hinfo = xae_parse_type_hdr(head(tail(f)), "Data error");
-                let tname = al_at(hinfo, 0);
-                let ntparams = al_at(hinfo, 1);
-                let _chk = (if (string_find(tname, "/", 0) >= 0) { xae_raise(concat("Module error: identifier cannot contain '/': ", tname)) } else { true });
-                let res = xae_mod_add_data_vars(tname, tail(tail(f)), topdefs, topadt);
-                xae_mod_collect_loop(tail(forms), modmap, head(res), map_put(toptypes, tname, ntparams), tail(res))
+                if ((!pairp(tail(f))) || (!al_truthy(xae_proper_list_p(f)))) {
+                    xae_raise("Data error: invalid data form")
+                } else {
+                    let hinfo = xae_parse_type_hdr(head(tail(f)), "Data error");
+                    let tname = al_at(hinfo, 0);
+                    let ntparams = al_at(hinfo, 1);
+                    let _chk = (if (string_find(tname, "/", 0) >= 0) { xae_raise(concat("Module error: identifier cannot contain '/': ", tname)) } else { true });
+                    let res = xae_mod_add_data_vars(tname, tail(tail(f)), topdefs, topadt);
+                    xae_mod_collect_loop(tail(forms), modmap, head(res), map_put(toptypes, tname, ntparams), tail(res))
+                }
             } else {
                 xae_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
             }
@@ -9140,7 +9156,7 @@ pub fn xae_mac_derived_p(s: String, am: XaeStrSet, i: i64, n: i64) -> bool {
 }
 
 /// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
-pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: i64, am: Val, dids: XaeStrList, gm: XaeStrIntMap) -> XaeStrIntMap {
+pub fn xae_mac_chk_out_loop(stk: Vec<Val>, args: Val, mid: Val, am: Val, dids: XaeStrList, gm: HashMap<String, Val>) -> HashMap<String, Val> {
     if stk.is_none() {
         gm
     } else {
@@ -10244,8 +10260,8 @@ pub fn xae_nfl_list_tail(x: Val) -> Val {
     }
 }
 
-/// Pops n reconstructed child values from a value stack onto a target tail list.
-pub fn xae_nfl_pop_n<A>(n: i64, vals: Vec<A>, acc: Vec<A>) -> (Vec<A>, Vec<A>) {
+/// Pops n reconstructed child values from a value stack onto a target tail (list or dotted atom).
+pub fn xae_nfl_pop_n(n: i64, vals: Vec<Val>, acc: Val) -> (Val, Val) {
     if (n == 0) {
         cons(acc, vals)
     } else {

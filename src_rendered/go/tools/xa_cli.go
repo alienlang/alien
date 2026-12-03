@@ -799,7 +799,7 @@ func xacFormatMs(dtNs int64) string {
 }
 
 // Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-func xacParseUintLoop(s string, i int64, n int64, acc int64) any {
+func xacParseUintLoop(s string, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {

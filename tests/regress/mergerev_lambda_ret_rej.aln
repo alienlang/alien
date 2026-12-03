@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Rev3-#2: option-and-then rejects literal lambda returning i64 instead of (Option b).
+(data (Option a) (None) (Some (val a)))
+(def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b)
+  (match o ((None) (None)) ((Some x) (funcall f x))))
+(def main () (option-and-then (Some 1) (lambda (x) (+ x 1))))

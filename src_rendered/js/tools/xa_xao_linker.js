@@ -308,8 +308,8 @@ function xalReadU32At(buf, pos) {
   return bytesU32At(buf, pos);
 }
 
-/** Bounds-check and read a little-endian u64 from a binary buffer at pos. */
-/** @param {string} buf @param {bigint} pos @returns {bigint} */
+/** Bounds-check and read a little-endian u64 from a binary buffer at pos (returns BigInt for values >= 2^60). */
+/** @param {string} buf @param {bigint} pos */
 function xalReadU64At(buf, pos) {
   xalCheckRange(buf, pos, 8n, "u64");
   return bytesU64At(buf, pos);
@@ -3125,7 +3125,7 @@ function xalPackImportsLoop(keys, selfMods, acc) {
  * 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
  * Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
  */
-/** @param {string} src @param {bigint} sz @param {bigint} mt @param {string} hash16 @returns {readonly unknown[]} */
+/** @param {string} src @param {unknown} sz @param {unknown} mt @param {string} hash16 @returns {readonly unknown[]} */
 function xalScanSummary(src, sz, mt, hash16) {
   {
     // with-arena
@@ -6097,7 +6097,7 @@ function xalPrepSources(origPaths, fstats, sigCache, hashesRev, sizesRev, hitsMa
     const mt = al_at(fs, 3n);
     const h16 = al_at(fs, 4n);
     const ent = sigCache.get(origP);
-    if ((al_truthy(ent) && (al_at(ent, 0n) === sz) && (al_at(ent, 1n) === mt) && al_equal(al_at(ent, 2n), h16))) {
+    if ((al_truthy(ent) && al_equal(al_at(ent, 0n), sz) && al_equal(al_at(ent, 1n), mt) && al_equal(al_at(ent, 2n), h16))) {
       return xalPrepSources(tail(origPaths), tail(fstats), sigCache, cons(h16, hashesRev), cons(sz, sizesRev), mapPut(hitsMap, idx, ent), missesRev);
     } else {
       return xalPrepSources(tail(origPaths), tail(fstats), sigCache, cons(h16, hashesRev), cons(sz, sizesRev), hitsMap, cons([idx, readP, sz, mt, h16, origP], missesRev));

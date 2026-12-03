@@ -2094,9 +2094,12 @@
               (xao-parse-law-forms-loop (cdr forms) bmap (cons law acc))
               (cons nil bad))))))))
 
-;; Parse and sanity-check a list of custom law forms against the built-in law name table.
+;; Parse and sanity-check a list of custom law forms against the built-in law name table, rejecting improper/dotted lists.
 (def xao-parse-law-forms ((forms (list any))) -> (pair bool any)
-  (xao-parse-law-forms-loop forms (xao-builtin-law-names-map) nil))
+  (let ((bad (xao-improper-code forms)))
+    (if (not (null bad))
+      (cons nil (cat "invalid law form (improper/dotted list not allowed): " (format-sexp bad)))
+      (xao-parse-law-forms-loop forms (xao-builtin-law-names-map) nil))))
 
 ;; Read, parse, and sanity-check a custom --laws file.
 (def xao-load-laws-file ((path str)) -> (pair bool any) !fs-ro
@@ -7412,13 +7415,13 @@
     (cons nil (cat "missing value for " flag))
     (xao-parse-args-loop (cdr rest) (put opts key (car rest)))))
 
-;; Consume and parse a required non-negative integer option value during CLI argument parsing.
+;; Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 (def xao-take-uint ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
   (if (null rest)
     (cons nil (cat "missing integer value for " flag))
     (let ((val (xao-parse-uint (car rest))))
-      (if (null val)
-        (cons nil (cat "invalid non-negative integer for " flag ": " (car rest)))
+      (if (or (null val) (> val 1000000))
+        (cons nil (cat "invalid non-negative integer for " flag " (expected 0..1000000): " (car rest)))
         (xao-parse-args-loop (cdr rest) (put opts key val))))))
 
 ;; Parse alien-opt CLI flags and option arguments into an options map.

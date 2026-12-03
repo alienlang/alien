@@ -134,8 +134,8 @@
     (xal-check-range buf pos 4 "u32")
     (bytes-u32-at buf pos)))
 
-;; Bounds-check and read a little-endian u64 from a binary buffer at pos.
-(def xal-read-u64-at ((buf str) (pos i64)) -> i64
+;; Bounds-check and read a little-endian u64 from a binary buffer at pos (returns BigInt for values >= 2^60).
+(def xal-read-u64-at ((buf str) (pos i64))
   (progn
     (xal-check-range buf pos 8 "u64")
     (bytes-u64-at buf pos)))
@@ -2322,7 +2322,7 @@
 ;;; Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
 ;;; 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
 ;; Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
-(def xal-scan-summary ((src str) (sz i64) (mt i64) (hash16 str)) -> vec
+(def xal-scan-summary ((src str) (sz any) (mt any) (hash16 str)) -> vec
   (with-arena
     (let* ((sig (xal-scan-sigs src))
            (defuns (at sig 0))
@@ -4610,7 +4610,7 @@
            (mt (at fs 3))
            (h16 (at fs 4))
            (ent (get sig-cache orig-p)))
-      (if (and ent (fx= (at ent 0) sz) (fx= (at ent 1) mt) (equal (at ent 2) h16))
+      (if (and ent (equal (at ent 0) sz) (equal (at ent 1) mt) (equal (at ent 2) h16))
         (xal-prep-sources
           (cdr orig-paths) (cdr fstats) sig-cache
           (cons h16 hashes-rev) (cons sz sizes-rev)

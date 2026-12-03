@@ -422,7 +422,7 @@ pub fn xa_air_type_bytes(ty: Val) -> i64 {
             0
         }
     } else if (pairp(ty) && (head(ty) == sym("vec")) && pairp(tail(ty)) && pairp(tail(tail(ty))) && tail(tail(tail(ty))).is_none()) {
-        let eb = xa_air_scalar_type_bytes(nth(1, ty));
+        let eb = (if stringp(nth(1, ty)) { xa_air_scalar_type_bytes(nth(1, ty)) } else { -1 });
         let lanes = nth(2, ty);
         if ((eb > 0) && numberp(lanes) && (lanes >= 1) && (lanes <= 65536)) {
             (eb * lanes)

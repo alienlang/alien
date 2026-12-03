@@ -561,7 +561,7 @@ def xac_format_ms(dt_ns: int) -> str:
     return (str(whole) + "." + str(frac))
 
 # Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-def xac_parse_uint_loop(s: str, i: int, n: int, acc: int) -> Any:
+def xac_parse_uint_loop(s: str, i: int, n: int, acc) -> Any:
     if (i >= n):
         return acc
     else:

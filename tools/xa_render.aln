@@ -6361,10 +6361,17 @@
         (names (xar-export-names args nil)))
     (cat cmt (xar-sanitize-comment (string-join names ", ") nil) "\n\n")))
 
-;; Stringify the symbol list of an `(export ...)` declaration for comment rendering.
-(def xar-export-names ((args list) (acc xar-StrList)) -> xar-StrList
-  (let ((mapped (xar-map-list args (lambda (a) (if (symbolp a) (str a) (format-sexp a))))))
-    (if (null acc) mapped (xar-append-fast (reverse acc) mapped))))
+;; Stringify the symbol list of an `(export ...)` declaration for comment rendering, tolerating malformed dotted tails.
+(def xar-export-names (args (acc xar-StrList)) -> xar-StrList
+  (cond
+    ((pairp args)
+     (let* ((a (car args))
+            (s (if (symbolp a) (str a) (format-sexp a))))
+       (xar-export-names (cdr args) (cons s acc))))
+    ((null args) (reverse acc))
+    (t
+     (let ((s (if (symbolp args) (str args) (format-sexp args))))
+       (reverse (cons s acc))))))
 
 ;; Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 ;; `Box<...>`.

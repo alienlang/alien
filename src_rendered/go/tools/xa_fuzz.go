@@ -1714,8 +1714,8 @@ func xafParseArgsLoop(args XafzStrList, cfg XafzCfg) XafzOkAny {
 				return alCons(nil, "missing value for --count")
 			} else {
 				v := xafParseUint(alHead(rem))
-				if (v == nil) {
-					return alCons(nil, alCat("invalid integer for --count: ", alHead(rem)))
+				if ((v == nil) || (v > 1000000)) {
+					return alCons(nil, alCat("invalid integer for --count (expected 0..1000000): ", alHead(rem)))
 				} else {
 					return xafParseArgsLoop(alTail(rem), alPut(cfg, "count", v))
 				}
@@ -1725,8 +1725,8 @@ func xafParseArgsLoop(args XafzStrList, cfg XafzCfg) XafzOkAny {
 				return alCons(nil, "missing value for --jit-batch")
 			} else {
 				v := xafParseUint(alHead(rem))
-				if (v == nil) {
-					return alCons(nil, alCat("invalid integer for --jit-batch: ", alHead(rem)))
+				if ((v == nil) || (v > 1000000)) {
+					return alCons(nil, alCat("invalid integer for --jit-batch (expected 0..1000000): ", alHead(rem)))
 				} else {
 					return xafParseArgsLoop(alTail(rem), alPut(cfg, "jit-batch", v))
 				}

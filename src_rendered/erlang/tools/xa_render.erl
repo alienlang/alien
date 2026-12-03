@@ -8412,16 +8412,24 @@ xar_render_export(Args, Lang) ->
     Names = xar_export_names(Args, nil),
     (Cmt ++ xar_sanitize_comment(string_join(Names, ", "), nil) ++ "\n\n").
 
-%% Stringify the symbol list of an `(export ...)` declaration for comment rendering.
-% -spec xar_export_names(list(), xar_strlist()) -> xar_strlist().
+%% Stringify the symbol list of an `(export ...)` declaration for comment rendering, tolerating malformed dotted tails.
+% -spec xar_export_names(any(), xar_strlist()) -> xar_strlist().
 xar_export_names(Args, Acc) ->
-    Mapped = xar_map_list(Args, fun(A) -> case is_atom(A) of
-        true -> al_str(A);
-        false -> format_sexp(A)
-    end end),
-    case (Acc =:= nil orelse Acc =:= []) of
-        true -> Mapped;
-        false -> xar_append_fast(lists:reverse(Acc), Mapped)
+    case (is_list(Args) andalso Args =/= []) of
+        true -> A = al_car(Args),
+        S = case is_atom(A) of
+            true -> al_str(A);
+            false -> format_sexp(A)
+        end,
+        xar_export_names(al_cdr(Args), [S | Acc]);
+        false -> case (Args =:= nil orelse Args =:= []) of
+            true -> lists:reverse(Acc);
+            false -> S_1 = case is_atom(Args) of
+                true -> al_str(Args);
+                false -> format_sexp(Args)
+            end,
+            lists:reverse([S_1 | Acc])
+        end
     end.
 
 %% Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in

@@ -1567,8 +1567,8 @@ pub fn xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny {
                 cons(None, "missing value for --count")
             } else {
                 let v = xaf_parse_uint(head(rem));
-                if v.is_none() {
-                    cons(None, concat("invalid integer for --count: ", head(rem)))
+                if (v.is_none() || (v > 1000000)) {
+                    cons(None, concat("invalid integer for --count (expected 0..1000000): ", head(rem)))
                 } else {
                     xaf_parse_args_loop(tail(rem), map_put(cfg, "count", v))
                 }
@@ -1578,8 +1578,8 @@ pub fn xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny {
                 cons(None, "missing value for --jit-batch")
             } else {
                 let v = xaf_parse_uint(head(rem));
-                if v.is_none() {
-                    cons(None, concat("invalid integer for --jit-batch: ", head(rem)))
+                if (v.is_none() || (v > 1000000)) {
+                    cons(None, concat("invalid integer for --jit-batch (expected 0..1000000): ", head(rem)))
                 } else {
                     xaf_parse_args_loop(tail(rem), map_put(cfg, "jit-batch", v))
                 }
