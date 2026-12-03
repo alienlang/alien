@@ -1,0 +1,804 @@
+#ifndef ALIEN_ML_RT_OPS_H
+#define ALIEN_ML_RT_OPS_H
+
+static inline bool rt_op_err(char *errcode, char *errbuf, size_t errsz,
+                             const char *code, const char *msg) {
+    if (errcode) strcpy(errcode, code);
+    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
+    return false;
+}
+
+static inline bool rt_is_std_dtype(RtDtype dt) {
+    return dt == DT_F32 || dt == DT_F64 || dt == DT_I32 || dt == DT_U32 ||
+           dt == DT_I64 || dt == DT_U64 || dt == DT_BOOL;
+}
+
+static inline float rt_max_f32(float a, float b) {
+    return (isnan(a) || isnan(b)) ? (float)NAN :
+        (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
+}
+
+static inline float rt_min_f32(float a, float b) {
+    return (isnan(a) || isnan(b)) ? (float)NAN :
+        (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b)));
+}
+
+static inline double rt_max_f64(double a, double b) {
+    return (isnan(a) || isnan(b)) ? (double)NAN :
+        (a > b ? a : (b > a ? b : ((signbit(a) && !signbit(b)) ? b : a)));
+}
+
+static inline double rt_min_f64(double a, double b) {
+    return (isnan(a) || isnan(b)) ? (double)NAN :
+        (a < b ? a : (b < a ? b : ((signbit(a) && !signbit(b)) ? a : b)));
+}
+
+static inline double rt_get_f64(const RtSlot *s, int64_t i) {
+    switch (s->dtype) {
+        case DT_F32:  return (double)((const float *)s->host_ptr)[i];
+        case DT_F64:  return ((const double *)s->host_ptr)[i];
+        case DT_I32:  return (double)((const int32_t *)s->host_ptr)[i];
+        case DT_U32:  return (double)((const uint32_t *)s->host_ptr)[i];
+        case DT_I64:  return (double)((const int64_t *)s->host_ptr)[i];
+        case DT_U64:  return (double)((const uint64_t *)s->host_ptr)[i];
+        case DT_BOOL: return (double)((const uint8_t *)s->host_ptr)[i];
+        default:      return 0.0;
+    }
+}
+
+static inline int32_t rt_f64_to_i32(double v) {
+    if (isnan(v)) return 0;
+    if (v >= (double)INT32_MAX) return INT32_MAX;
+    if (v <= (double)INT32_MIN) return INT32_MIN;
+    return (int32_t)v;
+}
+
+static inline uint32_t rt_f64_to_u32(double v) {
+    if (isnan(v) || v <= 0.0) return 0;
+    if (v >= (double)UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)v;
+}
+
+static inline int64_t rt_f64_to_i64(double v) {
+    if (isnan(v)) return 0;
+    if (v >= 9223372036854775808.0) return INT64_MAX;
+    if (v <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)v;
+}
+
+static inline uint64_t rt_f64_to_u64(double v) {
+    if (isnan(v) || v <= 0.0) return 0;
+    if (v >= 18446744073709551616.0) return UINT64_MAX;
+    return (uint64_t)v;
+}
+
+static inline int64_t rt_get_i64(const RtSlot *s, int64_t i) {
+    switch (s->dtype) {
+        case DT_F32:  return rt_f64_to_i64((double)((const float *)s->host_ptr)[i]);
+        case DT_F64:  return rt_f64_to_i64(((const double *)s->host_ptr)[i]);
+        case DT_I32:  return (int64_t)((const int32_t *)s->host_ptr)[i];
+        case DT_U32:  return (int64_t)((const uint32_t *)s->host_ptr)[i];
+        case DT_I64:  return ((const int64_t *)s->host_ptr)[i];
+        case DT_U64:  return (int64_t)((const uint64_t *)s->host_ptr)[i];
+        case DT_BOOL: return (int64_t)((const uint8_t *)s->host_ptr)[i];
+        default:      return 0;
+    }
+}
+
+static inline uint64_t rt_get_u64(const RtSlot *s, int64_t i) {
+    switch (s->dtype) {
+        case DT_F32:  return rt_f64_to_u64((double)((const float *)s->host_ptr)[i]);
+        case DT_F64:  return rt_f64_to_u64(((const double *)s->host_ptr)[i]);
+        case DT_I32:  return (uint64_t)((const int32_t *)s->host_ptr)[i];
+        case DT_U32:  return (uint64_t)((const uint32_t *)s->host_ptr)[i];
+        case DT_I64:  return (uint64_t)((const int64_t *)s->host_ptr)[i];
+        case DT_U64:  return ((const uint64_t *)s->host_ptr)[i];
+        case DT_BOOL: return (uint64_t)((const uint8_t *)s->host_ptr)[i];
+        default:      return 0;
+    }
+}
+
+static inline void rt_set_f64(RtSlot *s, int64_t i, double v) {
+    switch (s->dtype) {
+        case DT_F32:  ((float *)s->host_ptr)[i] = (float)v; break;
+        case DT_F64:  ((double *)s->host_ptr)[i] = v; break;
+        case DT_I32:  ((int32_t *)s->host_ptr)[i] = rt_f64_to_i32(v); break;
+        case DT_U32:  ((uint32_t *)s->host_ptr)[i] = rt_f64_to_u32(v); break;
+        case DT_I64:  ((int64_t *)s->host_ptr)[i] = rt_f64_to_i64(v); break;
+        case DT_U64:  ((uint64_t *)s->host_ptr)[i] = rt_f64_to_u64(v); break;
+        case DT_BOOL: ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v != 0.0 ? 1 : 0); break;
+        default:      break;
+    }
+}
+
+static inline void rt_set_i64(RtSlot *s, int64_t i, int64_t v) {
+    switch (s->dtype) {
+        case DT_F32:  ((float *)s->host_ptr)[i] = (float)v; break;
+        case DT_F64:  ((double *)s->host_ptr)[i] = (double)v; break;
+        case DT_I32:  ((int32_t *)s->host_ptr)[i] = (int32_t)v; break;
+        case DT_U32:  ((uint32_t *)s->host_ptr)[i] = (uint32_t)v; break;
+        case DT_I64:  ((int64_t *)s->host_ptr)[i] = v; break;
+        case DT_U64:  ((uint64_t *)s->host_ptr)[i] = (uint64_t)v; break;
+        case DT_BOOL: ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v != 0 ? 1 : 0); break;
+        default:      break;
+    }
+}
+
+static inline void rt_set_u64(RtSlot *s, int64_t i, uint64_t v) {
+    switch (s->dtype) {
+        case DT_F32:  ((float *)s->host_ptr)[i] = (float)v; break;
+        case DT_F64:  ((double *)s->host_ptr)[i] = (double)v; break;
+        case DT_I32:  ((int32_t *)s->host_ptr)[i] = (int32_t)v; break;
+        case DT_U32:  ((uint32_t *)s->host_ptr)[i] = (uint32_t)v; break;
+        case DT_I64:  ((int64_t *)s->host_ptr)[i] = (int64_t)v; break;
+        case DT_U64:  ((uint64_t *)s->host_ptr)[i] = v; break;
+        case DT_BOOL: ((uint8_t *)s->host_ptr)[i] = (uint8_t)(v != 0 ? 1 : 0); break;
+        default:      break;
+    }
+}
+
+/* 1. Fill */
+static bool rt_op_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg *val,
+                       uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda)
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!val || numel < 0 || !rt_is_std_dtype(dt))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid fill args");
+    int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    switch (dt) {
+        case DT_F32:  { float *p = (float *)out->host_ptr; float v = val->val.f32; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_F64:  { double *p = (double *)out->host_ptr; double v = val->val.f64; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_I32:  { int32_t *p = (int32_t *)out->host_ptr; int32_t v = val->val.i32; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_U32:  { uint32_t *p = (uint32_t *)out->host_ptr; uint32_t v = val->val.u32; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_I64:  { int64_t *p = (int64_t *)out->host_ptr; int64_t v = val->val.i64; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_U64:  { uint64_t *p = (uint64_t *)out->host_ptr; uint64_t v = val->val.u64; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_BOOL: { uint8_t *p = (uint8_t *)out->host_ptr; uint8_t v = val->val.b ? 1 : 0; if (numel > 0) memset(p, v, (size_t)numel); break; }
+        default: break;
+    }
+    return true;
+}
+
+/* 2. Arange */
+static bool rt_op_arange(RtState *st, RtDtype dt, int64_t n, uint64_t *out_h,
+                         char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda)
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (n < 0 || !rt_is_std_dtype(dt))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid arange args");
+    int slot = rt_alloc_slot(st, dt, n, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    switch (dt) {
+        case DT_F32:  { float *p = (float *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (float)i; break; }
+        case DT_F64:  { double *p = (double *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (double)i; break; }
+        case DT_I32:  { int32_t *p = (int32_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (int32_t)i; break; }
+        case DT_U32:  { uint32_t *p = (uint32_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint32_t)i; break; }
+        case DT_I64:  { int64_t *p = (int64_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = i; break; }
+        case DT_U64:  { uint64_t *p = (uint64_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint64_t)i; break; }
+        case DT_BOOL: { uint8_t *p = (uint8_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint8_t)(i != 0 ? 1 : 0); break; }
+        default: break;
+    }
+    return true;
+}
+
+/* 3. Elementwise unary */
+typedef enum {
+    UOP_NEG, UOP_ABS, UOP_EXP, UOP_LOG, UOP_SQRT, UOP_RSQRT, UOP_TANH,
+    UOP_SIGMOID, UOP_RELU, UOP_SILU, UOP_GELU, UOP_SIN, UOP_COS
+} RtUnaryOp;
+
+static inline double rt_eval_unary_f64(RtUnaryOp uop, double x) {
+    static const double INV_SQRT2 = 0.70710678118654752440;
+    switch (uop) {
+        case UOP_NEG:     return -x;
+        case UOP_ABS:     return fabs(x);
+        case UOP_EXP:     return exp(x);
+        case UOP_LOG:     return log(x);
+        case UOP_SQRT:    return sqrt(x);
+        case UOP_RSQRT:   return 1.0 / sqrt(x);
+        case UOP_TANH:    return tanh(x);
+        case UOP_SIGMOID: return x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x)));
+        case UOP_RELU:    return isnan(x) ? x : (x > 0.0 ? x : 0.0);
+        case UOP_SILU:    return x * (x >= 0.0 ? (1.0 / (1.0 + exp(-x))) : (exp(x) / (1.0 + exp(x))));
+        case UOP_GELU:    return (x < -2.0) ? (0.5 * x * erfc(-x * INV_SQRT2))
+                                            : (0.5 * x * (1.0 + erf(x * INV_SQRT2)));
+        case UOP_SIN:     return sin(x);
+        case UOP_COS:     return cos(x);
+    }
+    return 0.0;
+}
+
+static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64_t *out_h,
+                           char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!op || !in || !rt_is_std_dtype(in->dtype))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unary args");
+    RtUnaryOp uop;
+    if (strcmp(op, "neg") == 0) uop = UOP_NEG;
+    else if (strcmp(op, "abs") == 0) uop = UOP_ABS;
+    else if (strcmp(op, "exp") == 0) uop = UOP_EXP;
+    else if (strcmp(op, "log") == 0) uop = UOP_LOG;
+    else if (strcmp(op, "sqrt") == 0) uop = UOP_SQRT;
+    else if (strcmp(op, "rsqrt") == 0) uop = UOP_RSQRT;
+    else if (strcmp(op, "tanh") == 0) uop = UOP_TANH;
+    else if (strcmp(op, "sigmoid") == 0) uop = UOP_SIGMOID;
+    else if (strcmp(op, "relu") == 0) uop = UOP_RELU;
+    else if (strcmp(op, "silu") == 0) uop = UOP_SILU;
+    else if (strcmp(op, "gelu") == 0) uop = UOP_GELU;
+    else if (strcmp(op, "sin") == 0) uop = UOP_SIN;
+    else if (strcmp(op, "cos") == 0) uop = UOP_COS;
+    else return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown unary op");
+
+    int slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    int64_t n = in->numel;
+    if (in->dtype == DT_F32) {
+        const float *ip = (const float *)in->host_ptr;
+        float *op_p = (float *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = (float)rt_eval_unary_f64(uop, (double)ip[i]);
+    } else if (in->dtype == DT_F64) {
+        const double *ip = (const double *)in->host_ptr;
+        double *op_p = (double *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_eval_unary_f64(uop, ip[i]);
+    } else {
+        for (int64_t i = 0; i < n; ++i) rt_set_f64(out, i, rt_eval_unary_f64(uop, rt_get_f64(in, i)));
+    }
+    return true;
+}
+
+/* 4. Elementwise binary */
+typedef enum {
+    BOP_ADD, BOP_SUB, BOP_MUL, BOP_DIV, BOP_POW, BOP_MAX, BOP_MIN,
+    BOP_EQ, BOP_NE, BOP_LT, BOP_LE, BOP_GT, BOP_GE
+} RtBinaryOp;
+
+static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const RtSlot *b,
+                            uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!op || !a || !b || !rt_is_std_dtype(a->dtype))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid binary args");
+    if (a->dtype != b->dtype)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "binary dtype mismatch");
+    if (!(a->numel == b->numel || (a->numel == 1 && b->numel > 0) || (b->numel == 1 && a->numel > 0)))
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "binary numel mismatch");
+
+    RtBinaryOp bop;
+    if (strcmp(op, "add") == 0) bop = BOP_ADD;
+    else if (strcmp(op, "sub") == 0) bop = BOP_SUB;
+    else if (strcmp(op, "mul") == 0) bop = BOP_MUL;
+    else if (strcmp(op, "div") == 0) bop = BOP_DIV;
+    else if (strcmp(op, "pow") == 0) bop = BOP_POW;
+    else if (strcmp(op, "max") == 0) bop = BOP_MAX;
+    else if (strcmp(op, "min") == 0) bop = BOP_MIN;
+    else if (strcmp(op, "eq") == 0) bop = BOP_EQ;
+    else if (strcmp(op, "ne") == 0) bop = BOP_NE;
+    else if (strcmp(op, "lt") == 0) bop = BOP_LT;
+    else if (strcmp(op, "le") == 0) bop = BOP_LE;
+    else if (strcmp(op, "gt") == 0) bop = BOP_GT;
+    else if (strcmp(op, "ge") == 0) bop = BOP_GE;
+    else return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown binary op");
+
+    bool is_cmp = (bop >= BOP_EQ);
+    RtDtype out_dt = is_cmp ? DT_BOOL : a->dtype;
+    int64_t n = a->numel > b->numel ? a->numel : b->numel;
+    int64_t sa = (a->numel == 1) ? 0 : 1;
+    int64_t sb = (b->numel == 1) ? 0 : 1;
+
+    int slot = rt_alloc_slot(st, out_dt, n, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+
+    if (a->dtype == DT_F32) {
+        const float *ap = (const float *)a->host_ptr;
+        const float *bp = (const float *)b->host_ptr;
+        if (is_cmp) {
+            uint8_t *op_p = (uint8_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                float x = ap[i * sa], y = bp[i * sb];
+                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
+                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
+                         (bop == BOP_GT) ? (x > y)  : (x >= y);
+                op_p[i] = (uint8_t)(r ? 1 : 0);
+            }
+        } else {
+            float *op_p = (float *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                float x = ap[i * sa], y = bp[i * sb];
+                switch (bop) {
+                    case BOP_ADD: op_p[i] = x + y; break;
+                    case BOP_SUB: op_p[i] = x - y; break;
+                    case BOP_MUL: op_p[i] = x * y; break;
+                    case BOP_DIV: op_p[i] = x / y; break;
+                    case BOP_POW: op_p[i] = powf(x, y); break;
+                    case BOP_MAX: op_p[i] = rt_max_f32(x, y); break;
+                    case BOP_MIN: op_p[i] = rt_min_f32(x, y); break;
+                    default: break;
+                }
+            }
+        }
+    } else if (a->dtype == DT_F64) {
+        const double *ap = (const double *)a->host_ptr;
+        const double *bp = (const double *)b->host_ptr;
+        if (is_cmp) {
+            uint8_t *op_p = (uint8_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                double x = ap[i * sa], y = bp[i * sb];
+                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
+                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
+                         (bop == BOP_GT) ? (x > y)  : (x >= y);
+                op_p[i] = (uint8_t)(r ? 1 : 0);
+            }
+        } else {
+            double *op_p = (double *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                double x = ap[i * sa], y = bp[i * sb];
+                switch (bop) {
+                    case BOP_ADD: op_p[i] = x + y; break;
+                    case BOP_SUB: op_p[i] = x - y; break;
+                    case BOP_MUL: op_p[i] = x * y; break;
+                    case BOP_DIV: op_p[i] = x / y; break;
+                    case BOP_POW: op_p[i] = pow(x, y); break;
+                    case BOP_MAX: op_p[i] = rt_max_f64(x, y); break;
+                    case BOP_MIN: op_p[i] = rt_min_f64(x, y); break;
+                    default: break;
+                }
+            }
+        }
+    } else if (a->dtype == DT_U32 || a->dtype == DT_U64 || a->dtype == DT_BOOL) {
+        for (int64_t i = 0; i < n; ++i) {
+            uint64_t x = rt_get_u64(a, i * sa), y = rt_get_u64(b, i * sb);
+            if (is_cmp) {
+                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
+                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
+                         (bop == BOP_GT) ? (x > y)  : (x >= y);
+                ((uint8_t *)out->host_ptr)[i] = (uint8_t)(r ? 1 : 0);
+            } else {
+                uint64_t r = 0;
+                if (bop == BOP_DIV && y == 0) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "DIV_ZERO", "integer division by zero");
+                }
+                switch (bop) {
+                    case BOP_ADD: r = x + y; break;
+                    case BOP_SUB: r = x - y; break;
+                    case BOP_MUL: r = x * y; break;
+                    case BOP_DIV: r = x / y; break;
+                    case BOP_POW: r = rt_f64_to_u64(pow((double)x, (double)y)); break;
+                    case BOP_MAX: r = x > y ? x : y; break;
+                    case BOP_MIN: r = x < y ? x : y; break;
+                    default: break;
+                }
+                rt_set_u64(out, i, r);
+            }
+        }
+    } else { /* DT_I32, DT_I64 */
+        for (int64_t i = 0; i < n; ++i) {
+            int64_t x = rt_get_i64(a, i * sa), y = rt_get_i64(b, i * sb);
+            if (is_cmp) {
+                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
+                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
+                         (bop == BOP_GT) ? (x > y)  : (x >= y);
+                ((uint8_t *)out->host_ptr)[i] = (uint8_t)(r ? 1 : 0);
+            } else {
+                int64_t r = 0;
+                if (bop == BOP_DIV && y == 0) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "DIV_ZERO", "integer division by zero");
+                }
+                switch (bop) {
+                    case BOP_ADD: r = (int64_t)((uint64_t)x + (uint64_t)y); break;
+                    case BOP_SUB: r = (int64_t)((uint64_t)x - (uint64_t)y); break;
+                    case BOP_MUL: r = (int64_t)((uint64_t)x * (uint64_t)y); break;
+                    case BOP_DIV: r = (x == INT64_MIN && y == -1) ? INT64_MIN : (x / y); break;
+                    case BOP_POW: r = rt_f64_to_i64(pow((double)x, (double)y)); break;
+                    case BOP_MAX: r = x > y ? x : y; break;
+                    case BOP_MIN: r = x < y ? x : y; break;
+                    default: break;
+                }
+                rt_set_i64(out, i, r);
+            }
+        }
+    }
+    return true;
+}
+
+/* 5. Elementwise ternary where */
+static bool rt_op_ew_ternary_where(RtState *st, const RtSlot *cond, const RtSlot *a, const RtSlot *b,
+                                   uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (cond && cond->is_cuda) || (a && a->is_cuda) || (b && b->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!cond || !a || !b || !rt_is_std_dtype(cond->dtype) || !rt_is_std_dtype(a->dtype))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid where args");
+    if (a->dtype != b->dtype)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "where dtype mismatch");
+    int64_t n = cond->numel;
+    if (a->numel > n) n = a->numel;
+    if (b->numel > n) n = b->numel;
+    bool ok = (cond->numel == n || (cond->numel == 1 && n > 0)) &&
+              (a->numel == n || (a->numel == 1 && n > 0)) &&
+              (b->numel == n || (b->numel == 1 && n > 0));
+    if (!ok) return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "where broadcast mismatch");
+
+    int slot = rt_alloc_slot(st, a->dtype, n, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+
+    int64_t sc = (cond->numel == 1) ? 0 : 1;
+    int64_t sa = (a->numel == 1) ? 0 : 1;
+    int64_t sb = (b->numel == 1) ? 0 : 1;
+    size_t esz = rt_dtype_size(a->dtype);
+    const uint8_t *ap = (const uint8_t *)a->host_ptr;
+    const uint8_t *bp = (const uint8_t *)b->host_ptr;
+    uint8_t *op_p = (uint8_t *)out->host_ptr;
+    bool cond_is_float = (cond->dtype == DT_F32 || cond->dtype == DT_F64);
+
+    for (int64_t i = 0; i < n; ++i) {
+        bool c = cond_is_float ? (rt_get_f64(cond, i * sc) != 0.0) : (rt_get_u64(cond, i * sc) != 0);
+        const uint8_t *src = c ? (ap + (size_t)(i * sa) * esz) : (bp + (size_t)(i * sb) * esz);
+        memcpy(op_p + (size_t)i * esz, src, esz);
+    }
+    return true;
+}
+
+/* 6. Cast */
+static bool rt_op_cast(RtState *st, RtDtype dst_dt, const RtSlot *in, uint64_t *out_h,
+                       char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!in || !rt_is_std_dtype(in->dtype) || !rt_is_std_dtype(dst_dt))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "invalid cast dtype");
+    int slot = rt_alloc_slot(st, dst_dt, in->numel, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    int64_t n = in->numel;
+    if (in->dtype == dst_dt) {
+        if (out->nbytes > 0) memcpy(out->host_ptr, in->host_ptr, out->nbytes);
+    } else if (in->dtype == DT_F32 && dst_dt == DT_F64) {
+        const float *ip = (const float *)in->host_ptr;
+        double *op_p = (double *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = (double)ip[i];
+    } else if (in->dtype == DT_F64 && dst_dt == DT_F32) {
+        const double *ip = (const double *)in->host_ptr;
+        float *op_p = (float *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = (float)ip[i];
+    } else if (in->dtype == DT_U64) {
+        for (int64_t i = 0; i < n; ++i) rt_set_u64(out, i, rt_get_u64(in, i));
+    } else if (in->dtype == DT_I64) {
+        for (int64_t i = 0; i < n; ++i) rt_set_i64(out, i, rt_get_i64(in, i));
+    } else {
+        for (int64_t i = 0; i < n; ++i) rt_set_f64(out, i, rt_get_f64(in, i));
+    }
+    return true;
+}
+
+/* 7. Copy strided */
+static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t in_off,
+                               const int64_t *shape, const int64_t *in_strides,
+                               int64_t out_numel, int64_t out_off, const int64_t *out_strides,
+                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!in || rank < 1 || rank > 8 || !shape || !in_strides || !out_strides || out_numel < 0)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid copy_strided args");
+    int64_t total = 1;
+    for (int d = 0; d < rank; ++d) {
+        if (shape[d] < 0)
+            return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "negative shape dim");
+        if (shape[d] == 0) { total = 0; break; }
+        if (__builtin_mul_overflow(total, shape[d], &total))
+            return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "shape overflow");
+    }
+    int slot = rt_alloc_slot(st, in->dtype, out_numel, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    if (total == 0) return true;
+
+    size_t esz = rt_dtype_size(in->dtype);
+    const uint8_t *ip = (const uint8_t *)in->host_ptr;
+    uint8_t *op_p = (uint8_t *)out->host_ptr;
+    int64_t coord[8] = {0};
+    for (int64_t step = 0; step < total; ++step) {
+        int64_t si = in_off, di = out_off;
+        for (int d = 0; d < rank; ++d) {
+            int64_t sd = 0, dd = 0;
+            if (__builtin_mul_overflow(coord[d], in_strides[d], &sd) ||
+                __builtin_add_overflow(si, sd, &si) ||
+                __builtin_mul_overflow(coord[d], out_strides[d], &dd) ||
+                __builtin_add_overflow(di, dd, &di)) {
+                rt_free_slot_idx(st, slot); *out_h = 0;
+                return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
+            }
+        }
+        if (si < 0 || si >= in->numel || di < 0 || di >= out_numel) {
+            rt_free_slot_idx(st, slot); *out_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index out of bounds");
+        }
+        memcpy(op_p + (size_t)di * esz, ip + (size_t)si * esz, esz);
+        for (int d = rank - 1; d >= 0; --d) {
+            if (++coord[d] < shape[d]) break;
+            coord[d] = 0;
+        }
+    }
+    return true;
+}
+
+/* 8 & 9. GEMM and BMM */
+static void rt_gemm_f32(const float *A, const float *B, float *C,
+                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    if (!trans_b) {
+        for (int64_t m = 0; m < M; ++m) {
+            float *cm = C + m * N;
+            for (int64_t k = 0; k < K; ++k) {
+                float av = trans_a ? A[k * M + m] : A[m * K + k];
+                const float *bk = B + k * N;
+                for (int64_t n = 0; n < N; ++n) cm[n] += av * bk[n];
+            }
+        }
+    } else {
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                const float *bn = B + n * K;
+                float acc = 0.0f;
+                if (!trans_a) {
+                    const float *am = A + m * K;
+                    for (int64_t k = 0; k < K; ++k) acc += am[k] * bn[k];
+                } else {
+                    for (int64_t k = 0; k < K; ++k) acc += A[k * M + m] * bn[k];
+                }
+                C[m * N + n] = acc;
+            }
+        }
+    }
+}
+
+static void rt_gemm_f64(const double *A, const double *B, double *C,
+                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    if (!trans_b) {
+        for (int64_t m = 0; m < M; ++m) {
+            double *cm = C + m * N;
+            for (int64_t k = 0; k < K; ++k) {
+                double av = trans_a ? A[k * M + m] : A[m * K + k];
+                const double *bk = B + k * N;
+                for (int64_t n = 0; n < N; ++n) cm[n] += av * bk[n];
+            }
+        }
+    } else {
+        for (int64_t m = 0; m < M; ++m) {
+            for (int64_t n = 0; n < N; ++n) {
+                const double *bn = B + n * K;
+                double acc = 0.0;
+                if (!trans_a) {
+                    const double *am = A + m * K;
+                    for (int64_t k = 0; k < K; ++k) acc += am[k] * bn[k];
+                } else {
+                    for (int64_t k = 0; k < K; ++k) acc += A[k * M + m] * bn[k];
+                }
+                C[m * N + n] = acc;
+            }
+        }
+    }
+}
+
+static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
+                       int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
+                       uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!a || !b || a->dtype != b->dtype || (a->dtype != DT_F32 && a->dtype != DT_F64))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "gemm requires matching f32/f64");
+    int64_t mk = 0, kn = 0, mn = 0;
+    if (M < 0 || N < 0 || K < 0 ||
+        __builtin_mul_overflow(M, K, &mk) ||
+        __builtin_mul_overflow(K, N, &kn) ||
+        __builtin_mul_overflow(M, N, &mn) ||
+        a->numel < mk || b->numel < kn)
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "gemm shape mismatch");
+    int slot = rt_alloc_slot(st, a->dtype, mn, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    if (a->dtype == DT_F32)
+        rt_gemm_f32((const float *)a->host_ptr, (const float *)b->host_ptr,
+                    (float *)out->host_ptr, M, N, K, trans_a, trans_b);
+    else
+        rt_gemm_f64((const double *)a->host_ptr, (const double *)b->host_ptr,
+                    (double *)out->host_ptr, M, N, K, trans_a, trans_b);
+    return true;
+}
+
+static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
+                      int64_t B, int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
+                      uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!a || !b || a->dtype != b->dtype || (a->dtype != DT_F32 && a->dtype != DT_F64))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "bmm requires matching f32/f64");
+    int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
+    if (B < 0 || M < 0 || N < 0 || K < 0 ||
+        __builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(B, mk, &bmk) ||
+        __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(B, kn, &bkn) ||
+        __builtin_mul_overflow(M, N, &mn) || __builtin_mul_overflow(B, mn, &bmn) ||
+        a->numel < bmk || b->numel < bkn)
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "bmm shape mismatch");
+    int slot = rt_alloc_slot(st, a->dtype, bmn, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    if (a->dtype == DT_F32) {
+        const float *ap = (const float *)a->host_ptr;
+        const float *bp = (const float *)b->host_ptr;
+        float *cp = (float *)out->host_ptr;
+        for (int64_t bi = 0; bi < B; ++bi)
+            rt_gemm_f32(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b);
+    } else {
+        const double *ap = (const double *)a->host_ptr;
+        const double *bp = (const double *)b->host_ptr;
+        double *cp = (double *)out->host_ptr;
+        for (int64_t bi = 0; bi < B; ++bi)
+            rt_gemm_f64(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b);
+    }
+    return true;
+}
+
+/* 10. Reduce axis */
+static bool rt_op_reduce_axis(RtState *st, const char *op, const RtSlot *in,
+                              int64_t outer, int64_t axis_len, int64_t inner,
+                              uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (in && in->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!op || !in || !rt_is_std_dtype(in->dtype) || outer < 0 || axis_len < 0 || inner < 0)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid reduce_axis args");
+    bool is_sum = (strcmp(op, "sum") == 0);
+    bool is_max = (strcmp(op, "max") == 0);
+    if (!is_sum && !is_max)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "reduce_axis op must be sum or max");
+    if (is_max && axis_len <= 0)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "reduce max requires axis_len > 0");
+    int64_t oa = 0, oai = 0, oi = 0;
+    if (__builtin_mul_overflow(outer, axis_len, &oa) ||
+        __builtin_mul_overflow(oa, inner, &oai) ||
+        __builtin_mul_overflow(outer, inner, &oi) ||
+        oai != in->numel)
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "reduce_axis numel mismatch");
+
+    int slot = rt_alloc_slot(st, in->dtype, oi, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    if (axis_len == 0 || outer == 0 || inner == 0) return true;
+
+    if (in->dtype == DT_F32) {
+        const float *ip = (const float *)in->host_ptr;
+        float *op_p = (float *)out->host_ptr;
+        for (int64_t o = 0; o < outer; ++o) {
+            float *dst = op_p + o * inner;
+            const float *base = ip + o * axis_len * inner;
+            if (is_sum) {
+                for (int64_t a = 0; a < axis_len; ++a)
+                    for (int64_t i = 0; i < inner; ++i) dst[i] += base[a * inner + i];
+            } else {
+                for (int64_t i = 0; i < inner; ++i) dst[i] = base[i];
+                for (int64_t a = 1; a < axis_len; ++a)
+                    for (int64_t i = 0; i < inner; ++i) dst[i] = rt_max_f32(dst[i], base[a * inner + i]);
+            }
+        }
+    } else if (in->dtype == DT_F64) {
+        const double *ip = (const double *)in->host_ptr;
+        double *op_p = (double *)out->host_ptr;
+        for (int64_t o = 0; o < outer; ++o) {
+            double *dst = op_p + o * inner;
+            const double *base = ip + o * axis_len * inner;
+            if (is_sum) {
+                for (int64_t a = 0; a < axis_len; ++a)
+                    for (int64_t i = 0; i < inner; ++i) dst[i] += base[a * inner + i];
+            } else {
+                for (int64_t i = 0; i < inner; ++i) dst[i] = base[i];
+                for (int64_t a = 1; a < axis_len; ++a)
+                    for (int64_t i = 0; i < inner; ++i) dst[i] = rt_max_f64(dst[i], base[a * inner + i]);
+            }
+        }
+    } else if (in->dtype == DT_I32 || in->dtype == DT_I64) {
+        for (int64_t o = 0; o < outer; ++o) {
+            for (int64_t i = 0; i < inner; ++i) {
+                int64_t acc = is_sum ? 0 : rt_get_i64(in, o * axis_len * inner + i);
+                int64_t start = is_sum ? 0 : 1;
+                for (int64_t a = start; a < axis_len; ++a) {
+                    int64_t v = rt_get_i64(in, (o * axis_len + a) * inner + i);
+                    acc = is_sum ? (int64_t)((uint64_t)acc + (uint64_t)v) : (v > acc ? v : acc);
+                }
+                rt_set_i64(out, o * inner + i, acc);
+            }
+        }
+    } else {
+        for (int64_t o = 0; o < outer; ++o) {
+            for (int64_t i = 0; i < inner; ++i) {
+                uint64_t acc = is_sum ? 0 : rt_get_u64(in, o * axis_len * inner + i);
+                int64_t start = is_sum ? 0 : 1;
+                for (int64_t a = start; a < axis_len; ++a) {
+                    uint64_t v = rt_get_u64(in, (o * axis_len + a) * inner + i);
+                    acc = is_sum ? (acc + v) : (v > acc ? v : acc);
+                }
+                rt_set_u64(out, o * inner + i, acc);
+            }
+        }
+    }
+    return true;
+}
+
+/* 11. Gather */
+static bool rt_op_gather(RtState *st, const RtSlot *table, const RtSlot *idx,
+                         int64_t rows, int64_t cols, uint64_t *out_h,
+                         char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (table && table->is_cuda) || (idx && idx->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t rc = 0, out_n = 0;
+    if (!table || !idx || !rt_is_std_dtype(table->dtype) ||
+        (idx->dtype != DT_I32 && idx->dtype != DT_I64) ||
+        rows < 0 || cols < 0 ||
+        __builtin_mul_overflow(rows, cols, &rc) ||
+        __builtin_mul_overflow(idx->numel, cols, &out_n) ||
+        table->numel < rc)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid gather args");
+    int slot = rt_alloc_slot(st, table->dtype, out_n, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    size_t row_bytes = (size_t)cols * rt_dtype_size(table->dtype);
+    const uint8_t *tp = (const uint8_t *)table->host_ptr;
+    uint8_t *op_p = (uint8_t *)out->host_ptr;
+    for (int64_t i = 0; i < idx->numel; ++i) {
+        int64_t r = (idx->dtype == DT_I32) ? (int64_t)((const int32_t *)idx->host_ptr)[i]
+                                           : ((const int64_t *)idx->host_ptr)[i];
+        if (r < 0 || r >= rows) {
+            rt_free_slot_idx(st, slot); *out_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "gather index out of bounds");
+        }
+        if (row_bytes > 0) memcpy(op_p + (size_t)i * row_bytes, tp + (size_t)r * row_bytes, row_bytes);
+    }
+    return true;
+}
+
+/* 12. Scatter add */
+static bool rt_op_scatter_add(RtState *st, int64_t rows, int64_t cols,
+                              const RtSlot *idx, const RtSlot *src, uint64_t *out_h,
+                              char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (idx && idx->is_cuda) || (src && src->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    int64_t ic = 0, rc = 0;
+    if (!idx || !src || (idx->dtype != DT_I32 && idx->dtype != DT_I64) ||
+        (src->dtype != DT_F32 && src->dtype != DT_F64) ||
+        rows < 0 || cols < 0 ||
+        __builtin_mul_overflow(idx->numel, cols, &ic) ||
+        __builtin_mul_overflow(rows, cols, &rc) ||
+        src->numel != ic)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid scatter_add args");
+    int slot = rt_alloc_slot(st, src->dtype, rc, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    RtSlot *out = &st->slots[slot];
+    if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    for (int64_t i = 0; i < idx->numel; ++i) {
+        int64_t r = (idx->dtype == DT_I32) ? (int64_t)((const int32_t *)idx->host_ptr)[i]
+                                           : ((const int64_t *)idx->host_ptr)[i];
+        if (r < 0 || r >= rows) {
+            rt_free_slot_idx(st, slot); *out_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "OOB", "scatter_add index out of bounds");
+        }
+        if (src->dtype == DT_F32) {
+            const float *sp = (const float *)src->host_ptr + i * cols;
+            float *dp = (float *)out->host_ptr + r * cols;
+            for (int64_t c = 0; c < cols; ++c) dp[c] += sp[c];
+        } else {
+            const double *sp = (const double *)src->host_ptr + i * cols;
+            double *dp = (double *)out->host_ptr + r * cols;
+            for (int64_t c = 0; c < cols; ++c) dp[c] += sp[c];
+        }
+    }
+    return true;
+}
+
+#endif /* ALIEN_ML_RT_OPS_H */

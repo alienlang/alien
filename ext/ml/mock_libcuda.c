@@ -1,0 +1,303 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef int CUresult;
+typedef int CUdevice;
+typedef uint64_t CUdeviceptr;
+typedef struct MockCtx *CUcontext;
+typedef struct MockMod *CUmodule;
+typedef struct MockFunc *CUfunction;
+typedef struct MockStream *CUstream;
+typedef struct MockEvent *CUevent;
+typedef int CUjit_option;
+
+#define CUDA_SUCCESS 0
+#define CUDA_ERROR_INVALID_VALUE 1
+#define CUDA_ERROR_OUT_OF_MEMORY 2
+
+struct MockCtx {
+    int dev;
+    int refcount;
+};
+
+struct MockFunc {
+    char name[128];
+    struct MockFunc *next;
+};
+
+struct MockMod {
+    size_t image_len;
+    struct MockFunc *funcs;
+};
+
+struct MockStream {
+    unsigned int flags;
+};
+
+struct MockEvent {
+    unsigned int flags;
+};
+
+static struct MockCtx g_primary_ctx = {0, 0};
+
+static void mock_log_call(const char *name) {
+    const char *log_path = getenv("ALIEN_ML_MOCK_CUDA_LOG");
+    if (!log_path || log_path[0] == '\0') {
+        return;
+    }
+    int fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    char buf[128];
+    size_t len = strlen(name);
+    if (len + 1 >= sizeof(buf)) {
+        len = sizeof(buf) - 2;
+    }
+    memcpy(buf, name, len);
+    buf[len] = '\n';
+    ssize_t wr = write(fd, buf, len + 1);
+    (void)wr;
+    close(fd);
+}
+
+CUresult cuInit(unsigned int Flags) {
+    (void)Flags;
+    mock_log_call("cuInit");
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGet(CUdevice *device, int ordinal) {
+    mock_log_call("cuDeviceGet");
+    if (!device || ordinal < 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *device = ordinal;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
+    mock_log_call("cuDevicePrimaryCtxRetain");
+    if (!pctx || dev < 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    g_primary_ctx.dev = dev;
+    g_primary_ctx.refcount++;
+    *pctx = &g_primary_ctx;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuCtxSetCurrent(CUcontext ctx) {
+    (void)ctx;
+    mock_log_call("cuCtxSetCurrent");
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    (void)dev;
+    mock_log_call("cuDevicePrimaryCtxRelease");
+    if (g_primary_ctx.refcount > 0) {
+        g_primary_ctx.refcount--;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+    return cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
+    mock_log_call("cuMemAlloc_v2");
+    if (!dptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    size_t sz = bytesize ? bytesize : 1;
+    void *p = malloc(sz);
+    if (!p) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    *dptr = (CUdeviceptr)(uintptr_t)p;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemFree_v2(CUdeviceptr dptr) {
+    mock_log_call("cuMemFree_v2");
+    if (dptr != 0) {
+        free((void *)(uintptr_t)dptr);
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
+    mock_log_call("cuMemcpyHtoD_v2");
+    if (ByteCount == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (dstDevice == 0 || !srcHost) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memcpy((void *)(uintptr_t)dstDevice, srcHost, ByteCount);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
+    mock_log_call("cuMemcpyDtoH_v2");
+    if (ByteCount == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (!dstHost || srcDevice == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memcpy(dstHost, (const void *)(uintptr_t)srcDevice, ByteCount);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleLoadDataEx(CUmodule *module, const void *image, unsigned int numOptions,
+                            CUjit_option *options, void **optionValues) {
+    (void)numOptions;
+    (void)options;
+    (void)optionValues;
+    mock_log_call("cuModuleLoadDataEx");
+    if (!module || !image) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    struct MockMod *m = (struct MockMod *)calloc(1, sizeof(*m));
+    if (!m) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    m->image_len = strlen((const char *)image);
+    *module = m;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
+    mock_log_call("cuModuleGetFunction");
+    if (!hfunc || !hmod || !name) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    struct MockFunc *f = (struct MockFunc *)calloc(1, sizeof(*f));
+    if (!f) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    size_t nlen = strlen(name);
+    if (nlen >= sizeof(f->name)) {
+        nlen = sizeof(f->name) - 1;
+    }
+    memcpy(f->name, name, nlen);
+    f->name[nlen] = '\0';
+    f->next = hmod->funcs;
+    hmod->funcs = f;
+    *hfunc = f;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuModuleUnload(CUmodule hmod) {
+    mock_log_call("cuModuleUnload");
+    if (!hmod) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    struct MockFunc *cur = hmod->funcs;
+    while (cur) {
+        struct MockFunc *next = cur->next;
+        free(cur);
+        cur = next;
+    }
+    free(hmod);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuLaunchKernel(CUfunction f,
+                        unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
+                        unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
+                        unsigned int sharedMemBytes, CUstream hStream,
+                        void **kernelParams, void **extra) {
+    (void)gridDimX;
+    (void)gridDimY;
+    (void)gridDimZ;
+    (void)blockDimX;
+    (void)blockDimY;
+    (void)blockDimZ;
+    (void)sharedMemBytes;
+    (void)hStream;
+    (void)kernelParams;
+    (void)extra;
+    mock_log_call("cuLaunchKernel");
+    if (!f) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
+    mock_log_call("cuStreamCreate");
+    if (!phStream) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    struct MockStream *s = (struct MockStream *)calloc(1, sizeof(*s));
+    if (!s) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    s->flags = Flags;
+    *phStream = s;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamSynchronize(CUstream hStream) {
+    (void)hStream;
+    mock_log_call("cuStreamSynchronize");
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamDestroy_v2(CUstream hStream) {
+    mock_log_call("cuStreamDestroy_v2");
+    if (!hStream) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    free(hStream);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
+    mock_log_call("cuEventCreate");
+    if (!phEvent) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    struct MockEvent *e = (struct MockEvent *)calloc(1, sizeof(*e));
+    if (!e) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    e->flags = Flags;
+    *phEvent = e;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+    (void)hStream;
+    mock_log_call("cuEventRecord");
+    if (!hEvent) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventSynchronize(CUevent hEvent) {
+    mock_log_call("cuEventSynchronize");
+    if (!hEvent) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventDestroy_v2(CUevent hEvent) {
+    mock_log_call("cuEventDestroy_v2");
+    if (!hEvent) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    free(hEvent);
+    return CUDA_SUCCESS;
+}
