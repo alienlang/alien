@@ -1,0 +1,33 @@
+;;; lib/result_io.aln -- Effectful Result wrappers (!try / !fs / !exec)
+;;; Separated from lib/result.aln so pure callers of (import result) work under --caps none.
+;;; Usage:
+;;;   (import result)
+;;;   (import result_io)          ; unqualified: try-result, try-read-file, try-mmap-file,
+;;;                               ;              try-write-file, try-sys-exec
+;;;   (import result_io :as rio)  ; qualified:   (rio/try-read-file path), ...
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module result_io
+  (import result)
+  (export try-result try-read-file try-mmap-file try-write-file try-sys-exec)
+
+  ;; Captures runtime errors from a thunk into Result; expanded directly over xa-try so inline
+  ;; effectful lambdas check against caller caps without creating escaping effectful closures.
+  (defmacro try-result (thunk)
+    `(from-try (xa-try ,thunk)))
+
+  ;; Reads a file into Ok string content or Err message without aborting on I/O failure.
+  (def try-read-file ((path str)) -> (Result str str) (!fs-ro !try)
+    (from-try (xa-try (lambda () (read-file path)))))
+
+  ;; Memory-maps a file read-only into Ok string content or Err message on failure.
+  (def try-mmap-file ((path str)) -> (Result str str) (!fs-ro !try)
+    (from-try (xa-try (lambda () (mmap-file path)))))
+
+  ;; Writes string data to a file, returning Ok t on success or Err message on I/O failure.
+  (def try-write-file ((path str) (data str)) -> (Result bool str) (!fs-rw !try)
+    (from-try (xa-try (lambda () (write-file path data)))))
+
+  ;; Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure.
+  (def try-sys-exec ((argv list) (stdin-str str)) -> (Result list str) (!exec !try)
+    (from-try (xa-try (lambda () (sys-exec argv stdin-str))))))
