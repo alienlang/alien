@@ -7,11 +7,22 @@
   (import exp.str :as s)
   (export ok err ok-p unwrap-or parse-args format-usage)
 
+  ;; Tagged CLI parse result pair: `(ok . val)` on success, `(err . msg)` on failure.
   (type CliResult (pair sym any))
+
+  ;; Lookup map from normalized flag names to option specification vectors.
   (type SpecMap (map str vec))
+
+  ;; Map of parsed single-value flag names to decoded option values.
   (type ValMap (map str any))
+
+  ;; Map of repeatable flag names to accumulated argument lists.
   (type MultiMap (map str (list str)))
+
+  ;; Two-column usage row pairing a flag synopsis with its description string.
   (type UsageRow (pair str str))
+
+  ;; Ordered list of formatted flag usage rows.
   (type UsageRows (list UsageRow))
 
   ;; ---- Result helpers ----

@@ -21,9 +21,11 @@
 #   Scenarios 5..8 run in the background alongside 1..4 (their servers/clients use their own ports).
 # Usage: [BACKEND=elf|air-m4b|aarch64] sh tests/act_tcp_check.sh [--backend elf|air-m4b|aarch64] [work-dir]
 set -eu
+usage() { echo "Usage: $0 [--backend elf|air-m4b|aarch64] [work-dir]"; }
 BACKEND="${BACKEND:-elf}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -h|--help) usage; exit 0 ;;
     --backend)
       [ "$#" -ge 2 ] || { echo "ERROR: --backend requires elf|air-m4b|aarch64" >&2; exit 2; }
       BACKEND="$2"; shift 2 ;;
@@ -54,13 +56,17 @@ esac
 if ! command -v python3 >/dev/null 2>&1; then
   echo "[SKIP] act_tcp_check ($BACKEND): python3 not found"; exit 0
 fi
-if [ "$BACKEND" = elf ]; then W_DEF="build/act_tcp_check"; else W_DEF="build/act_tcp_check_$BACKEND"; fi
-W="${1:-$W_DEF}"; mkdir -p "$W"
+if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
+if [ ! -x /usr/bin/time ]; then
+  echo "[SKIP] act_tcp_check ($BACKEND): /usr/bin/time not found"; exit 0
+fi
+. "$(dirname -- "$0")/act_harness_common.sh"
+act_init "${1:-${TMPDIR:-/tmp}}"
 COMP="${COMPILER:-build/alien-compiler}"
 export ALIEN_NODE_COOKIE="${ALIEN_NODE_COOKIE:-0123456789abcdef0123456789abcdef}"
 cat > "$W/srv.aln" <<'AL'
 (def loop ((i i64)) (!actors !io)
-  (let ((m (recv-timeout 2500)))
+  (let ((m (recv-timeout 20000)))
     (if m (progn (print (list 'got m)) (loop (+ i 1))) 'done)))
 (def main ((port i64)) (!actors !net !io)
   (node-listen 1 port)
@@ -119,16 +125,16 @@ fail=0
 # --- 5..7 (started now, collected at the end): slot generations, fair outer cap, abandoned blocked readers ---
 cat > "$W/hol2.aln" <<'AL'
 (def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
-(def b ((p pid)) (!actors !io) (let ((m (recv-timeout 16000))) (print (list 'B-got (if m (len (cdr m)) 'none)))))
+(def b ((p pid)) (!actors !io) (let ((m (recv-timeout 45000))) (print (list 'B-got (if m (len (cdr m)) 'none)))))
 (def main ((port i64)) (!actors !net !io)
   (node-listen 1 port)
-  (let* ((bp (spawn b (list (self)))) (_2 (spin (+ (sys-time-ns) 17000000000)))) 'done))
+  (let* ((bp (spawn b (list (self)))) (_2 (spin (+ (sys-time-ns) 50000000000)))) 'done))
 AL
 cat > "$W/long.aln" <<'AL'
 (def spin ((until i64)) !io (if (> (sys-time-ns) until) 0 (spin until)))
 (def main ((port i64)) (!actors !net !io)
   (node-listen 1 port)
-  (spin (+ (sys-time-ns) 60000000000)))
+  (spin (+ (sys-time-ns) 120000000000)))
 AL
 cat > "$W/slot0.py" <<'PY'
 import sys,struct,time
@@ -205,32 +211,20 @@ PY
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/stale.aln" --out-elf "$W/stale" >/dev/null
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/hol2.aln" --out-elf "$W/hol2" >/dev/null
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/long.aln" --out-elf "$W/long" >/dev/null
-PA=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 5000)); PB=$((PA + 5000)); PC=$((PA + 10000))
-${RUN_PFX:+"$RUN_PFX"} "$W/hol2" --call main --args "($PA)" > "$W/slot0.out" 2>&1 &
-SPA=$!
-${RUN_PFX:+"$RUN_PFX"} "$W/hol2" --call main --args "($PB)" > "$W/outer.out" 2>&1 &
-SPB=$!
-${RUN_PFX:+"$RUN_PFX"} "$W/long" --call main --args "($PC)" > "$W/long.out" 2>&1 &
-SPC=$!
-PD=$((PA + 3000))
-/usr/bin/time -v ${RUN_PFX:+"$RUN_PFX"} "$W/stale" --call main --args "($PD)" > "$W/stale.out" 2>&1 &
-SPD=$!
-sleep 0.7
-( python3 -I "$W/stale.py" "$PD" "$W" > "$W/stale.cl" 2>&1 || true ) &
-CLD=$!
-( python3 -I "$W/slot0.py" "$PA" "$W" > "$W/slot0.cl" 2>&1 || true ) &
-CLA=$!
-( python3 -I "$W/outer.py" "$PB" "$W" > "$W/outer.cl" 2>&1 || true ) &
-CLB=$!
-( python3 -I "$W/aband.py" "$PC" "$W" "$SPC" > "$W/aband.cl" 2>&1 || true ) &
-CLC=$!
-P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-${RUN_PFX:+"$RUN_PFX"} "$W/srv" --call main --args "($P)" > "$W/srv.out" 2>&1 &
-SP=$!
-sleep 0.5
+act_listen "$W/stale.out" "$W/stale" timed; SPD=$ACT_PID; SD=$ACT_SERVER
+python3 -I "$W/stale.py" "$ACT_PORT" "$W" > "$W/stale.cl" 2>&1 & CLD=$!; act_track "$CLD"
+act_listen "$W/slot0.out" "$W/hol2"; SPA=$ACT_PID
+python3 -I "$W/slot0.py" "$ACT_PORT" "$W" > "$W/slot0.cl" 2>&1 & CLA=$!; act_track "$CLA"
+act_listen "$W/outer.out" "$W/hol2"; SPB=$ACT_PID
+python3 -I "$W/outer.py" "$ACT_PORT" "$W" > "$W/outer.cl" 2>&1 & CLB=$!; act_track "$CLB"
+act_listen "$W/long.out" "$W/long"; SPC=$ACT_PID
+python3 -I "$W/aband.py" "$ACT_PORT" "$W" "$ACT_SERVER" > "$W/aband.cl" 2>&1 & CLC=$!; act_track "$CLC"
+act_listen "$W/srv.out" "$W/srv"; SP=$ACT_PID; P=$ACT_PORT
 python3 -I "$W/ints.py" "$P" "$W" 5 -7 1152921504606846975 -1152921504606846976 \
   1152921504606846976 -1152921504606846977 4611686018427387904 9223372036854775807 > "$W/ints.out"
-wait $SP || true
+# The integer fixture stays alive for all client cases, then is stopped intentionally.
+kill "$SP" 2>/dev/null || { echo "FAIL: integer listener exited before the checks completed"; fail=1; }
+act_wait "$SP" 2>/dev/null || :
 for v in 5 -7 1152921504606846975 -1152921504606846976; do
   grep -q "^(got (ok \. $v))\$" "$W/srv.out" || { echo "FAIL: in-range int $v not delivered"; fail=1; }
 done
@@ -238,12 +232,10 @@ for v in 1152921504606846976 -1152921504606846977 4611686018427387904 9223372036
   grep -q "^$v closed\$" "$W/ints.out" || { echo "FAIL: out-of-range int $v not rejected"; fail=1; }
   grep -q "(got (ok \. [-0-9]*))" "$W/srv.out" && [ "$(grep -c '^(got' "$W/srv.out")" -ne 4 ] && { echo "FAIL: extra message delivered"; fail=1; }
 done
-P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-/usr/bin/time -v ${RUN_PFX:+"$RUN_PFX"} "$W/slow" --call main --args "($P)" > "$W/slow.out" 2>&1 &
-SP=$!
-sleep 0.5
-python3 -I "$W/flood.py" "$P" "$W" || true
-wait $SP || true
+act_listen "$W/slow.out" "$W/slow" timed
+SP=$ACT_PID; SS=$ACT_SERVER
+python3 -I "$W/flood.py" "$ACT_PORT" "$W"
+act_wait_server "$SP" "$SS"
 rss=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$W/slow.out")
 echo "flooded listener max RSS ($BACKEND): ${rss} KiB"
 [ "${rss:-999999999}" -lt "$FLOOD_RSS_MAX" ] || { echo "FAIL: listener RSS not bounded by the remote backpressure cap"; fail=1; }
@@ -270,13 +262,11 @@ s2.sendall(fr((1<<32)|2,b'\x03'+struct.pack('<I',2<<20)+b'z'*(2<<20)))
 time.sleep(3)
 PY
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/hol.aln" --out-elf "$W/hol" >/dev/null
-P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-${RUN_PFX:+"$RUN_PFX"} "$W/hol" --call main --args "($P)" > "$W/hol.out" 2>&1 &
-SP=$!
-sleep 0.5
-python3 -I "$W/hol.py" "$P" "$W" > "$W/hol.cl" 2>&1 || true
-kill $SP 2>/dev/null || true
-wait $SP 2>/dev/null || true
+act_listen "$W/hol.out" "$W/hol"; SP=$ACT_PID
+if ! python3 -I "$W/hol.py" "$ACT_PORT" "$W" > "$W/hol.cl" 2>&1; then
+  echo "FAIL: head-of-line client (log: $(head -c 400 "$W/hol.cl"))"; fail=1
+fi
+act_wait "$SP"
 grep -q "conn1 blocked" "$W/hol.cl" || { echo "FAIL: connection 1 was never back-pressured"; fail=1; }
 grep -q "^(b-got 2097152)\$" "$W/hol.out" || { echo "FAIL: head-of-line blocking: B did not get its message (hol.out: $(head -c 200 "$W/hol.out"))"; fail=1; }
 # --- 4. accounting leak: 1500 x 1 MiB to a consuming receiver, mixed with frames to a dead pid and an exited actor ---
@@ -305,17 +295,22 @@ ts.append(threading.Thread(target=run,args=((1<<32)|2,100))); ts[-1].start()
 for t in ts: t.join()
 PY
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$W/leak.aln" --out-elf "$W/leak" >/dev/null
-P=$((21000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 15000))
-${RUN_PFX:+"$RUN_PFX"} "$W/leak" --call main --args "($P)" > "$W/leak.out" 2>&1 &
-SP=$!
-sleep 0.5
-python3 -I "$W/leak.py" "$P" "$W" > "$W/leak.cl" 2>&1 || true
-wait $SP || true
+act_listen "$W/leak.out" "$W/leak"; SP=$ACT_PID
+if ! python3 -I "$W/leak.py" "$ACT_PORT" "$W" > "$W/leak.cl" 2>&1; then
+  echo "FAIL: accounting client (log: $(head -c 400 "$W/leak.cl"))"; fail=1
+fi
+act_wait "$SP"
 grep -q "^(count 1500)\$" "$W/leak.out" || { echo "FAIL: accounting leak or lost messages (leak.out: $(head -c 200 "$W/leak.out"))"; fail=1; }
-wait $CLA $CLB $CLC $CLD || true
-kill $SPC 2>/dev/null || true
-wait $SPA $SPB $SPC 2>/dev/null || true
-wait $SPD || true
+for job in "slot0:$CLA" "outer:$CLB" "aband:$CLC" "stale:$CLD"; do
+  name=${job%%:*}; pid=${job#*:}
+  if ! act_wait "$pid"; then
+    echo "FAIL: $name client (log: $(head -c 400 "$W/$name.cl"))"; fail=1
+  fi
+done
+act_wait "$SPA"; act_wait "$SPB"
+kill "$SPC" 2>/dev/null || : # This listener deliberately outlives the abandoned-reader check.
+act_wait "$SPC" 2>/dev/null || :
+act_wait_server "$SPD" "$SD"
 grep -q "conn1 blocked" "$W/slot0.cl" || { echo "FAIL: slot scenario: connection 1 was never back-pressured"; fail=1; }
 grep -q "^(b-got 1048576)\$" "$W/slot0.out" || { echo "FAIL: pinned slots starve a new connection (slot0.out: $(head -c 200 "$W/slot0.out"))"; fail=1; }
 grep -q "^(b-got 1000)\$" "$W/outer.out" || { echo "FAIL: outer cap head-of-line blocking (outer.out: $(head -c 200 "$W/outer.out"))"; fail=1; }

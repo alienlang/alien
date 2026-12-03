@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Top-level `(def type ...)` and local `(let ((type ...)) ...)` are callable in expressions and `->>` across ELF, AIR, and alien-eval.
+(type Score i64)
+(def type ((x Score)) -> Score (+ x 1))
+(def main () -> (list i64)
+  (list (type 10)
+        (->> 10 type)
+        (let ((type (lambda (z) (+ z 5)))) (type 10))))

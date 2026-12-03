@@ -886,6 +886,9 @@
           (let ((sa i64 (load i64 (i64->ptr (- wa 6)) 8))
                 (sb i64 (load i64 (i64->ptr (- wb 6)) 8)))
             (if (!= sa sb) (ret sa))
+            ;; Same-sign magnitudes compare limb by limb: charge limbs/64 + 1 Tier-1 fuel (legacy rt_cmp parity).
+            (if (== (tc-load sandbox) 2)
+              (call-void "rt_w1n_sb_charge" (+ (shr (load i64 (i64->ptr (- wa 6)) 16) 6) 1)))
             (if (>= sa 0) (tailcall "rt_big_cmp_abs" a b))
             (ret (- 0 (call "rt_big_cmp_abs" a b)))))
         (if (and (== ta 0) (== tb 6))

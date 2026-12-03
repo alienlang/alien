@@ -1,9 +1,13 @@
 ;;; xa_comp_analysis.aln -- Compiler module/ctx structs, 142-builtin table, defstruct/match macros, free-var/purity/leaf/inlining/shake/fixparam analyses
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
-;; Compiler-analysis type aliases (Wave 1+2 parameterized containers).
+;; List of strings used in compiler-analysis symbol and binding passes.
 (type xa-comp-ana-str-list (list str))
+
+;; Pair of strings used in compiler-analysis rename and alias maps.
 (type xa-comp-ana-str-pair (pair str str))
+
+;; Generic list of `(a . b)` pairs for compiler-analysis association tables.
 (type (xa-comp-ana-pair-list a b) (list (pair a b)))
 
 ;; Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
@@ -9757,12 +9761,13 @@
 (def xa-prep-first-private-def (forms priv)
   (if (null forms)
     nil
-    (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+    (let* ((f0 (car forms))
+           (f (if (and (pairp f0) (equal (car f0) '__xa_mod_top) (pairp (cdr (cdr f0)))) (nth 2 f0) f0))
+           (nm (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil)))
+      (if (and (not (null nm))
                (xa-prep-def-head-p (string-downcase (str (car f))))
-               (not (null (xa-def-hdr-name (nth 1 f))))
-               (not (null (xa-sb-has-p (string-downcase (str (xa-def-hdr-name (nth 1 f)))) priv))))
-        (str (xa-def-hdr-name (nth 1 f)))
+               (not (null (xa-sb-has-p (string-downcase (str nm)) priv))))
+        (str nm)
         (xa-prep-first-private-def (cdr forms) priv)))))
 
 ;; Recognizes top-level value/function definition heads (`defun`, `defun-local`, `def`, `def-`, `defvar`).

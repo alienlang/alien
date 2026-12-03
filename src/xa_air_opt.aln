@@ -650,6 +650,7 @@
                  (rb (xa-air-opt-renum-blks-loop kept 0 (vec-len kept) nil (map))))
             (list (car rb) (cdr rb) t nil)))))))
 
+;; Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`.
 (def xa-air-opt-prune-unreachable-core (blocks blkidx)
   (let ((pr (xa-air-opt-prune-unreachable-with-rpo blocks blkidx nil)))
     (list (nth 0 pr) (nth 1 pr) (nth 2 pr))))
@@ -1860,6 +1861,7 @@
                           (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
             (list blks1 t rpo-pair)))))))
 
+;; Runs AIR-H fact propagation over raw block arrays and returns `(blocks . changed-p)`.
 (def xa-air-opt-h-facts-core (blocks blkidx)
   (let ((r (xa-air-opt-h-facts-with-rpo blocks blkidx)))
     (cons (nth 0 r) (nth 1 r))))
@@ -2059,6 +2061,7 @@
           (cons blocks nil)
           (cons (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil) t))))))
 
+;; Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 (def xa-air-opt-h-cfold-core (blocks blkidx)
   (xa-air-opt-h-cfold-with-rpo blocks blkidx nil))
 
@@ -2104,6 +2107,7 @@
           (cons blocks nil)
           (cons (car dr) t))))))
 
+;; Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 (def xa-air-opt-dce-core (blocks blkidx)
   (xa-air-opt-dce-with-rpo blocks blkidx nil))
 
@@ -4224,6 +4228,7 @@
                           (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
             (list blks1 t (if cfg-chg nil rpo-pair))))))))
 
+;; Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 (def xa-air-opt-l-sr-core (blocks valtbl blkidx)
   (let ((sr (xa-air-opt-l-sr-with-rpo blocks valtbl blkidx)))
     (cons (nth 0 sr) (nth 1 sr))))

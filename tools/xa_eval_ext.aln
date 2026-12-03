@@ -2607,8 +2607,6 @@
                t))
             ((equal hn "recv-match")
              (xae-validate-match-types args t smap tpset))
-            ((equal hn "type")
-             (xae-raise "Type error: type alias declaration must be at top level or inside a module"))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")
                  (equal hn "struct") (equal hn "defstruct") (equal hn "data")
                  (equal hn "export"))
@@ -3858,8 +3856,6 @@
      (xae-eval-defstruct args genv))
     (data
      (xae-eval-data args genv))
-    (type
-     (xae-eval-type args genv))
     (match
      (if (not (pairp args))
        (xae-raise "match requires a scrutinee expression")
@@ -4039,7 +4035,7 @@
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
-      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type") (equal hn "module")
+      (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "module")
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
@@ -4105,9 +4101,21 @@
 (def xae-eval-raw (expr lenv genv) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-raw-d expr lenv genv (xae-genv-depth genv)))
 
-;; Top-level single-value expression evaluator in an empty lexical environment.
+;; Evaluates a top-level progn body sequentially, dispatching nested top-level type declarations via xae-eval.
+(def xae-eval-top-progn (forms genv last) (!io !fs !net !exec !actors !jit !try)
+  (if (null forms)
+    (values last genv)
+    (bind (v ng) (xae-eval (car forms) genv)
+      (xae-eval-top-progn (cdr forms) ng v))))
+
+;; Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
 (def xae-eval (expr genv) (!io !fs !net !exec !actors !jit !try)
-  (xae-eval-nt expr nil genv))
+  (cond
+    ((and (pairp expr) (symbolp (car expr)) (eq (car expr) 'type))
+     (xae-eval-type (cdr expr) genv))
+    ((and (pairp expr) (symbolp (car expr)) (eq (car expr) 'progn) (xae-proper-list-p expr))
+     (xae-eval-top-progn (cdr expr) genv nil))
+    (t (xae-eval-nt expr nil genv))))
 
 ;;; ============================================================================
 ;;; 8. All 115 Builtin Handlers (113 Native Pass-6 + parse-lisp + print-err)
@@ -4638,16 +4646,14 @@
     (xae-check-join-list xs)
     (bytes-concat xs)))
 
-;; Builtin handler for bytes-patch-u32 checking 4-byte bounds and masking BigInt values mod 2^32.
+;; Check byte offsets before inspecting the patch value, matching native type and bounds errors.
 (def xae-b-bytes-patch-u32 (args genv)
   (xae-arity3 args "bytes-patch-u32")
   (let* ((s (xae-expect-str (car args) "bytes-patch-u32"))
-         (off (xae-expect-int (cadr args) "bytes-patch-u32"))
-         (u32 (xae-expect-int (nth 2 args) "bytes-patch-u32"))
-         (n (len s)))
-    (if (or (< off 0) (> (+ off 4) n))
+         (off (cadr args)))
+    (if (or (not (and (numberp off) (xae-fix61p off))) (< off 0) (> (+ off 4) (len s)))
       (xae-raise "Index out of bounds")
-      (bytes-patch-u32 s off (if (xae-fix61p u32) u32 (mod u32 4294967296))))))
+      (bytes-patch-u32 s off (mod (xae-expect-int (nth 2 args) "bytes-patch-u32") 4294967296)))))
 
 (xae-def-b-cap xae-b-bytes-write-file "bytes-write-file" !fs bytes-write-file str str idx)
 (xae-def-b-bytes-at xae-b-bytes-u32-at "bytes-u32-at" 4 bytes-u32-at)
@@ -6225,7 +6231,6 @@
                        (xae-mod-rw-qq (car args) 0 lex env)))))
             ((equal hn "module") (xae-raise "Module error: module must be at top level"))
             ((equal hn "import") (xae-raise "Module error: import must be at top level"))
-            ((equal hn "type") (xae-raise "Type error: type alias declaration must be at top level or inside a module"))
             ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
              (let* ((br (xae-mod-rw-let-bnds (car args) lex lex (equal hn "let*") env nil))
                     (rbnds (car br))
@@ -6832,7 +6837,7 @@
 (def xae-pv-shape-special-p (hn)
   (xae-pv-member hn
     (list "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let" "case" "cond" "defvar"
-          "match" "def" "defun" "def-" "defun-local" "type" "return-val" "progn" "and" "or" "with-arena"
+          "match" "def" "defun" "def-" "defun-local" "return-val" "progn" "and" "or" "with-arena"
           "catch-return" "values" "future" "->>")))
 
 ;; Validates that every let/par-let/let* binding entry is a proper 2-element (lhs init) pair.
@@ -6908,10 +6913,6 @@
        (xae-raise "defun requires name, params, and body")
        (let ((_h (xae-parse-fn-hdr (car args))))
          (xae-pv-shape-params (nth 1 args)))))
-    ((equal hn "type")
-     (if (not (equal n 2))
-       (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
-       (let ((_h (xae-parse-type-alias-hdr (car args)))) t)))
     ((equal hn "return-val")
      (if (> n 1) (xae-raise "return-val expects at most 1 arg") t))
     ((equal hn "future")
@@ -7122,10 +7123,14 @@
      (xae-pv-exprs args t))
     ((and istop (or (equal hn "defun") (equal hn "def") (equal hn "def-") (equal hn "defun-local")))
      (xae-pv-def-form args))
-    ((and istop (or (equal hn "defstruct") (equal hn "struct") (equal hn "data") (equal hn "type")))
+    ((and istop (or (equal hn "defstruct") (equal hn "struct") (equal hn "data")))
      (xae-pv-decl-list args))
-    ((and (not istop) (equal hn "type"))
-     (xae-raise "Type error: type alias declaration must be at top level or inside a module"))
+    ((and istop (equal hn "type"))
+     (let ((n (xae-pv-plen args 0)))
+       (if (not (equal n 2))
+         (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+         (let ((_h (xae-parse-type-alias-hdr (car args))))
+           (xae-pv-decl-list args)))))
     ((and istop (equal hn "export"))
      (xae-pv-syms-or-exprs args nil))
     ((and istop (equal hn "module"))
@@ -7453,14 +7458,33 @@
               (let ((_p (xae-pvi-def-params (cadr tl))))
                 (xae-pvi-list (cddr tl)))
               (xae-pvi-list (if (pairp tl) (cdr tl) tl)))))
-         ((equal hn "type")
-          (xae-pv-decl-list tl))
          (t (xae-pvi-list tl)))))
     (t (xae-pvi-list e))))
 
+;; Pre-macro internal-op scan for one top-level form, treating only top-level/module/progn `(type ...)` as declarations.
+(def xae-pvi-top (e)
+  (if (and (pairp e) (symbolp (car e)))
+    (let ((hn (string-downcase (str (car e))))
+          (tl (cdr e)))
+      (cond
+        ((equal hn "type") (xae-pv-decl-list tl))
+        ((equal hn "progn") (xae-pvi-top-list tl))
+        ((and (equal hn "module") (pairp tl)) (xae-pvi-top-list (cdr tl)))
+        (t (xae-pvi-expr e))))
+    (xae-pvi-expr e)))
+
+;; Runs the top-level pre-macro internal-op scan across a sequence of top-level forms.
+(def xae-pvi-top-list (xs)
+  (cond
+    ((pairp xs)
+     (let ((_a (xae-pvi-top (car xs))))
+       (xae-pvi-top-list (cdr xs))))
+    ((null xs) t)
+    (t (xae-pvi-expr xs))))
+
 ;; Entry point running the pre-macro internal-op scan over a raw program before defmacro expansion.
 (def xae-pvi-forms (forms)
-  (xae-pvi-list forms))
+  (xae-pvi-top-list forms))
 
 ;; Evaluates a sequence of top-level forms in order, threading genv and returning the final form's value.
 (def xae-eval-forms-loop (forms genv last) (!io !fs !net !exec !actors !jit !try)
@@ -8730,9 +8754,32 @@
          (xae-pfold-run fn combine init (apply vec coll) 'vec (len coll) genv)))
       (t (xae-raise (cat "pfold expects vec, packed vec, or proper list, got " (xae-format-sexp coll)))))))
 
-(xae-def-b xae-b-bytes-skip-ws "bytes-skip-ws" bytes-skip-ws str idx)
-(xae-def-b xae-b-bytes-scan-atom "bytes-scan-atom" bytes-scan-atom str idx)
-(xae-def-b xae-b-bytes-find-byte "bytes-find-byte" bytes-find-byte str idx idx)
+;; Scan only after native-style fixnum checks (scanner positions are clamped, not bounds-checked).
+(def xae-b-byte-scan (args name op)
+  (xae-arity2 args name)
+  (let ((s (xae-expect-str (car args) name))
+        (i (cadr args)))
+    (if (and (numberp i) (xae-fix61p i))
+      (funcall op s i)
+      (xae-raise "Index out of bounds"))))
+
+;; Dispatch the ASCII-whitespace scanner with native offset errors.
+(def xae-b-bytes-skip-ws (args genv)
+  (xae-b-byte-scan args "bytes-skip-ws" bytes-skip-ws))
+
+;; Dispatch the atom-delimiter scanner with native offset errors.
+(def xae-b-bytes-scan-atom (args genv)
+  (xae-b-byte-scan args "bytes-scan-atom" bytes-scan-atom))
+
+;; Check both fixnum arguments before searching; a valid fixnum needle is masked to a byte.
+(def xae-b-bytes-find-byte (args genv)
+  (xae-arity3 args "bytes-find-byte")
+  (let ((s (xae-expect-str (car args) "bytes-find-byte"))
+        (i (cadr args))
+        (b (nth 2 args)))
+    (if (and (numberp i) (xae-fix61p i) (numberp b) (xae-fix61p b))
+      (bytes-find-byte s i b)
+      (xae-raise "Index out of bounds"))))
 (xae-def-b-bytes-at xae-b-bytes-i64-at "bytes-i64-at" 8 bytes-i64-at)
 
 ;; Builtin handler for slice validating string/slice bounds (0 <= start <= end <= len) before creating a sub-slice.
@@ -11743,18 +11790,37 @@
     (xae-assert-err "w2-m1-ret-map-refinement-enforced"
       "(def f () -> (map (> (len result) 0)) (map)) (f)"
       (xae-make-env-ct))
-    ;; M2: non-top-level (type ...) rejected; top-level (progn ...) prescans collisions and aliases
+    ;; M2: non-top-level (type ...) is an ordinary call (unbound when unshadowed, callable when defined/bound); top-level (progn ...) prescans collisions and aliases
     (xae-assert-err-msg "w2-m2-nontop-type-in-def"
       "(def f () (type Bad i64) 1) (f)"
-      "Type error:"
+      "Unbound symbol: type"
       (xae-make-env))
     (xae-assert-err-msg "w2-m2-nontop-type-in-let"
       "(let ((x 1)) (type Bad i64) x)"
-      "Type error:"
+      "Unbound symbol: type"
       (xae-make-env))
     (xae-assert-err-msg "w2-m2-nontop-type-in-mod-def"
       "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)"
-      "Type error:"
+      "Unbound symbol: type"
+      (xae-make-env))
+    (xae-assert-run "w2-m2-def-and-shadow-type-ok"
+      "(type Score i64)
+       (def type ((x Score)) -> Score (+ x 1))
+       (def f () -> (list i64)
+         (list (type 10)
+               (->> 10 type)
+               (let ((type (lambda (a b) (+ a b)))) (type 10 20))))
+       (f)"
+      (list 11 11 30)
+      (xae-make-env))
+    (xae-assert-run "w2-m2-mod-def-type-ok"
+      "(module M
+         (export type call-t)
+         (def type ((x i64)) -> i64 (+ x 1))
+         (def call-t () -> i64 (type 10)))
+       (import M)
+       (+ (M/call-t) (M/type 20))"
+      32
       (xae-make-env))
     (xae-assert-err-msg "w2-m2-progn-struct-type-collision"
       "(progn (struct Foo (x i64)) (type Foo str)) 1"
