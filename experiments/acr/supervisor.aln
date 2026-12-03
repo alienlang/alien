@@ -1,0 +1,150 @@
+;;; experiments/acr/supervisor.aln -- Reusable ACR actor links, exit trapping,
+;;; exit signals, and one-for-one supervisor module.
+;;; Usage:
+;;;   (import supervisor :as sup)
+;;;   Compile with: alien-acr.aln --lib-dir experiments/acr --file app.aln ...
+
+(module supervisor
+  (export link unlink trap-exit exit-actor start-supervisor)
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_link) p).
+  ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_link ((p pid)) (!actors)
+    (let ((_s (self)))
+      (eq p _s)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_unlink) p).
+  (def- __acr_rt_unlink ((p pid)) (!actors)
+    (let ((_s (self)))
+      (eq p _s)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_trap_exit) flag).
+  (def- __acr_rt_trap_exit (flag) (!actors)
+    (let ((_s (self)))
+      (if flag t nil)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_exit_signal) p reason).
+  (def- __acr_rt_exit_signal ((p pid) reason) (!actors)
+    (let ((_s (self)))
+      (if (eq p _s) (not (null reason)) t)))
+
+  ;; Establish a bidirectional supervision link between the current actor and target pid p.
+  (def link ((p pid)) (!actors)
+    (__acr_rt_link p))
+
+  ;; Remove a bidirectional supervision link between the current actor and target pid p.
+  (def unlink ((p pid)) (!actors)
+    (__acr_rt_unlink p))
+
+  ;; Enable or disable exit trapping on the current actor, returning the previous boolean state.
+  (def trap-exit (flag) (!actors)
+    (__acr_rt_trap_exit flag))
+
+  ;; Send an supervision exit signal with reason to target pid p.
+  (def exit-actor ((p pid) reason) (!actors)
+    (__acr_rt_exit_signal p reason))
+
+  ;; Spawn and link every child spec (list id fn args), returning list of (list pid id fn args).
+  (def- sup-spawn-all (specs acc) (!actors !dyn)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (cid (nth 0 sp))
+             (cfn (nth 1 sp))
+             (cargs (nth 2 sp))
+             (cpid (spawn cfn cargs)))
+        (link cpid)
+        (sup-spawn-all (cdr specs) (cons (list cpid cid cfn cargs) acc)))))
+
+  ;; Collect (list id pid) pairs for all currently supervised children.
+  (def- sup-child-summary (children acc)
+    (if (null children)
+      (reverse acc)
+      (let ((e (car children)))
+        (sup-child-summary (cdr children) (cons (list (nth 1 e) (nth 0 e)) acc)))))
+
+  ;; Look up a child entry (list pid id fn args) by pid, or return nil.
+  (def- sup-find-child (children target-pid)
+    (cond
+      ((null children) nil)
+      ((equal (nth 0 (car children)) target-pid) (car children))
+      (t (sup-find-child (cdr children) target-pid))))
+
+  ;; Remove the child entry matching dead-pid from children.
+  (def- sup-remove-child (children dead-pid acc)
+    (if (null children)
+      (reverse acc)
+      (let ((e (car children)))
+        (if (equal (nth 0 e) dead-pid)
+          (sup-remove-child (cdr children) dead-pid acc)
+          (sup-remove-child (cdr children) dead-pid (cons e acc))))))
+
+  ;; Replace the pid of the child entry matching dead-pid with new-pid.
+  (def- sup-replace-child (children dead-pid new-pid acc)
+    (if (null children)
+      (reverse acc)
+      (let ((e (car children)))
+        (if (equal (nth 0 e) dead-pid)
+          (sup-replace-child (cdr children) dead-pid new-pid
+            (cons (list new-pid (nth 1 e) (nth 2 e) (nth 3 e)) acc))
+          (sup-replace-child (cdr children) dead-pid new-pid (cons e acc))))))
+
+  ;; Unlink and forcefully terminate all remaining supervised children.
+  (def- sup-kill-all (children) (!actors)
+    (if (null children)
+      t
+      (let ((cpid (nth 0 (car children))))
+        (unlink cpid)
+        (exit-actor cpid 'kill)
+        (sup-kill-all (cdr children)))))
+
+  ;; Main one-for-one supervisor event loop handling child exit signals, queries, and shutdown.
+  (def- sup-loop ((parent pid) children (restarts i64) (max-restarts i64)) (!actors !dyn)
+    (let ((msg (recv)))
+      (cond
+        ((eq msg 'stop)
+         (sup-kill-all children)
+         (send parent (list 'sup-stopped (self)))
+         'stopped)
+        ((and (pairp msg) (eq (car msg) 'which-children) (pairp (cdr msg)))
+         (send (nth 1 msg) (list 'children (sup-child-summary children nil)))
+         (sup-loop parent children restarts max-restarts))
+        ((and (pairp msg) (eq (car msg) 'exit) (pairp (cdr msg)) (pairp (cdr (cdr msg))))
+         (let* ((dead-pid (nth 1 msg))
+                (reason (nth 2 msg))
+                (entry (sup-find-child children dead-pid)))
+           (cond
+             ((null entry)
+              (sup-loop parent children restarts max-restarts))
+             ((eq reason 'normal)
+              (send parent (list 'child-done (nth 1 entry) dead-pid))
+              (sup-loop parent (sup-remove-child children dead-pid nil) restarts max-restarts))
+             ((fx>= restarts max-restarts)
+              (send parent (list 'sup-max-restarts (nth 1 entry) dead-pid restarts))
+              (sup-kill-all (sup-remove-child children dead-pid nil))
+              'max-restarts)
+             (t
+              (let* ((cid (nth 1 entry))
+                     (cfn (nth 2 entry))
+                     (cargs (nth 3 entry))
+                     (new-pid (spawn cfn cargs))
+                     (next-restarts (fx+ restarts 1))
+                     (next-children (sup-replace-child children dead-pid new-pid nil)))
+                (link new-pid)
+                (send parent (list 'child-restarted cid dead-pid new-pid next-restarts))
+                (sup-loop parent next-children next-restarts max-restarts))))))
+        (t
+         (sup-loop parent children restarts max-restarts)))))
+
+  ;; Supervisor actor entry: enables trap-exit, spawns/links children, notifies parent, and loops.
+  (def- sup-entry ((parent pid) child-specs (max-restarts i64)) (!actors !dyn)
+    (trap-exit t)
+    (let ((children (sup-spawn-all child-specs nil)))
+      (send parent (list 'sup-ready (self) (sup-child-summary children nil)))
+      (sup-loop parent children 0 max-restarts)))
+
+  ;; Start a one-for-one supervisor actor for child-specs (list of (list id fn args)).
+  ;; Restarts crashing children up to max-restarts times and notifies parent on lifecycle events.
+  (def start-supervisor ((parent pid) child-specs (max-restarts i64)) (!actors !dyn)
+    (spawn (lambda () (sup-entry parent child-specs max-restarts)) nil))
+)

@@ -1,0 +1,1154 @@
+;;; experiments/acr/acr-pass.aln -- AIR-L audit, actor rewrite, preemption poll insertion,
+;;; and post-RA x86-64 machine CFG preemption verifier.
+;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion).
+
+;;; ============================================================================
+;;; 1. Stage-0 String & Table Helpers
+;;; ============================================================================
+
+;; Return t iff string s begins with prefix pfx.
+(def- xa-acr-p-starts-with-p (s pfx)
+  (and (stringp s)
+       (let ((np (len pfx)))
+         (and (fx>= (len s) np) (equal (sub s 0 np) pfx)))))
+
+;; Return t iff string s ends with suffix sfx.
+(def- xa-acr-p-ends-with-p (s sfx)
+  (and (stringp s)
+       (let ((ns (len s))
+             (nx (len sfx)))
+         (and (fx>= ns nx) (equal (sub s (fx- ns nx) ns) sfx)))))
+
+;; Map a direct call/tailcall to a __acr_rt_* supervision/epoll hook stub to rt_acr_*, or nil.
+(def- xa-acr-p-rewrite-link-hook (nm)
+  (cond
+    ((xa-acr-p-ends-with-p nm "__acr_rt_link") "rt_acr_link")
+    ((xa-acr-p-ends-with-p nm "__acr_rt_unlink") "rt_acr_unlink")
+    ((xa-acr-p-ends-with-p nm "__acr_rt_trap_exit") "rt_acr_trap_exit")
+    ((xa-acr-p-ends-with-p nm "__acr_rt_exit_signal") "rt_acr_exit_signal")
+    ((xa-acr-p-ends-with-p nm "__acr_rt_epoll_wait_fd") "rt_acr_epoll_wait_fd")
+    (t nil)))
+
+;; Strip the internal __xa_b_ builtin-alias prefix when present.
+(def- xa-acr-p-strip-b-pfx (nm)
+  (if (and (stringp nm) (fx>= (len nm) 7) (equal (sub nm 0 7) "__xa_b_"))
+    (sub nm 7 (len nm))
+    nm))
+
+;; Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
+(def- xa-acr-p-forbidden-rt-p (nm)
+  (or (equal nm "rt_b_node_listen")
+      (equal nm "rt_b_node_connect")
+      (equal nm "rt_b_xa_jit_call")
+      (equal nm "rt_b_xa_jit_sandbox")
+      (equal nm "rt_b_xa_jit_sandbox_stats")
+      (equal nm "rt_b_xa_jit_sandbox_isolated")
+      (equal nm "rt_b_future")
+      (equal nm "rt_b_force")
+      (equal nm "rt_b_pmap")
+      (equal nm "rt_b_pmap_vec")
+      (equal nm "rt_b_pfold")
+      (equal nm "rt_b_par_run")
+      (equal nm "rt_b_proc_spawn")
+      (equal nm "rt_b_proc_write")
+      (equal nm "rt_b_proc_read_line")
+      (equal nm "rt_b_proc_wait")
+      (equal nm "rt_b_unix_listen")
+      (equal nm "rt_b_unix_accept")
+      (equal nm "rt_b_unix_connect")
+      (equal nm "rt_b_unix_read_line")
+      (equal nm "rt_b_unix_read_line_bounded")
+      (equal nm "rt_b_unix_write")
+      (equal nm "rt_b_unix_write_bounded")
+      (equal nm "rt_b_unix_close")
+      (equal nm "rt_b_sys_exec")
+      (equal nm "rt_b_read_line")
+      (equal nm "rt_b_mmap_file")
+      (equal nm "rt_b_sys_lstat")
+      (equal nm "rt_b_sys_readlink")
+      (equal nm "rt_b_sys_getcwd")
+      (equal nm "rt_b_sys_readdir")))
+
+;; Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
+(def- xa-acr-p-forbidden-clo-p (lbl)
+  (or (equal lbl "rt_clo_node_listen")
+      (equal lbl "rt_clo_node_connect")
+      (equal lbl "rt_clo_xa_jit_call")
+      (equal lbl "rt_clo_xa_jit_sandbox")
+      (equal lbl "rt_clo_xa_jit_sandbox_stats")
+      (equal lbl "rt_clo_xa_jit_sandbox_isolated")
+      (equal lbl "rt_clo_future")
+      (equal lbl "rt_clo_force")
+      (equal lbl "rt_clo_pmap")
+      (equal lbl "rt_clo_pmap_vec")
+      (equal lbl "rt_clo_pfold")
+      (equal lbl "rt_clo_par_run")
+      (equal lbl "rt_clo_proc_spawn")
+      (equal lbl "rt_clo_proc_write")
+      (equal lbl "rt_clo_proc_read_line")
+      (equal lbl "rt_clo_proc_wait")
+      (equal lbl "rt_clo_unix_listen")
+      (equal lbl "rt_clo_unix_accept")
+      (equal lbl "rt_clo_unix_connect")
+      (equal lbl "rt_clo_unix_read_line")
+      (equal lbl "rt_clo_unix_read_line_bounded")
+      (equal lbl "rt_clo_unix_write")
+      (equal lbl "rt_clo_unix_write_bounded")
+      (equal lbl "rt_clo_unix_close")
+      (equal lbl "rt_clo_sys_exec")
+      (equal lbl "rt_clo_read_line")
+      (equal lbl "rt_clo_mmap_file")
+      (equal lbl "rt_clo_sys_lstat")
+      (equal lbl "rt_clo_sys_readlink")
+      (equal lbl "rt_clo_sys_getcwd")
+      (equal lbl "rt_clo_sys_readdir")))
+
+;; Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
+(def- xa-acr-p-forbidden-bare-p (nm)
+  (or (equal nm "node-listen")
+      (equal nm "node-connect")
+      (equal nm "xa-jit-call")
+      (equal nm "xa-jit-sandbox")
+      (equal nm "xa-jit-sandbox-stats")
+      (equal nm "xa-jit-sandbox-isolated")
+      (equal nm "future")
+      (equal nm "__xa_future")
+      (equal nm "force")
+      (equal nm "pmap")
+      (equal nm "pmap-vec")
+      (equal nm "pfold")
+      (equal nm "par-run")
+      (equal nm "__xa_par_run")
+      (equal nm "proc-spawn")
+      (equal nm "proc-write")
+      (equal nm "proc-read-line")
+      (equal nm "proc-wait")
+      (equal nm "unix-listen")
+      (equal nm "unix-accept")
+      (equal nm "unix-connect")
+      (equal nm "unix-read-line")
+      (equal nm "unix-read-line-bounded")
+      (equal nm "unix-write")
+      (equal nm "unix-write-bounded")
+      (equal nm "unix-close")
+      (equal nm "sys-exec")
+      (equal nm "read-line")
+      (equal nm "mmap-file")
+      (equal nm "sys-lstat")
+      (equal nm "sys-readlink")
+      (equal nm "sys-getcwd")
+      (equal nm "sys-readdir")))
+
+;; Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
+(def- xa-acr-p-forbidden-sym-p (nm)
+  (and (stringp nm) (or (xa-acr-p-forbidden-rt-p nm) (xa-acr-p-forbidden-clo-p nm))))
+
+;; Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+(def- xa-acr-p-rewrite-actor-rt (nm)
+  (cond
+    ((equal nm "rt_b_self") "rt_acr_self")
+    ((equal nm "rt_b_spawn") "rt_acr_spawn")
+    ((equal nm "rt_b_send") "rt_acr_send")
+    ((equal nm "rt_b_recv") "rt_acr_recv")
+    ((equal nm "rt_b_recv_timeout") "rt_acr_recv_timeout")
+    ((equal nm "rt_b_recv_mbox_raw") "rt_acr_recv_mbox_raw")
+    ((equal nm "rt_b_monitor") "rt_acr_monitor")
+    ((equal nm "rt_b_read_file") "rt_acr_io_read_file")
+    ((equal nm "rt_b_write_file") "rt_acr_io_write_file")
+    ((equal nm "rt_b_append_file") "rt_acr_io_append_file")
+    ((equal nm "rt_b_bytes_write_file") "rt_acr_io_bytes_write_file")
+    ((equal nm "rt_b_sys_stat") "rt_acr_io_sys_stat")
+    ((equal nm "rt_b_sys_mkdir") "rt_acr_io_sys_mkdir")
+    ((equal nm "rt_b_sys_rename") "rt_acr_io_sys_rename")
+    ((equal nm "rt_b_sys_unlink") "rt_acr_io_sys_unlink")
+    (t nil)))
+
+;; Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
+(def- xa-acr-p-rewrite-actor-clo (nm)
+  (let ((s (xa-acr-p-strip-b-pfx nm)))
+    (cond
+      ((or (equal s "self") (equal s "rt_b_self") (equal s "rt_clo_self"))
+       "__acr_b_self")
+      ((or (equal s "spawn") (equal s "rt_b_spawn") (equal s "rt_clo_spawn"))
+       "__acr_b_spawn")
+      ((or (equal s "send") (equal s "rt_b_send") (equal s "rt_clo_send"))
+       "__acr_b_send")
+      ((or (equal s "recv") (equal s "rt_b_recv") (equal s "rt_clo_recv"))
+       "__acr_b_recv")
+      ((or (equal s "recv-timeout") (equal s "recv_timeout")
+           (equal s "rt_b_recv_timeout") (equal s "rt_clo_recv_timeout"))
+       "__acr_b_recv_timeout")
+      ((or (equal s "__xa_recv_mbox_raw") (equal s "recv-mbox-raw") (equal s "recv_mbox_raw")
+           (equal s "rt_b_recv_mbox_raw") (equal s "rt_clo_recv_mbox_raw"))
+       "__acr_b_recv_mbox_raw")
+      ((or (equal s "monitor") (equal s "rt_b_monitor") (equal s "rt_clo_monitor"))
+       "__acr_b_monitor")
+      ((or (equal s "read-file") (equal s "read_file")
+           (equal s "rt_b_read_file") (equal s "rt_clo_read_file"))
+       "__acr_b_read_file")
+      ((or (equal s "write-file") (equal s "write_file")
+           (equal s "rt_b_write_file") (equal s "rt_clo_write_file"))
+       "__acr_b_write_file")
+      ((or (equal s "append-file") (equal s "append_file")
+           (equal s "rt_b_append_file") (equal s "rt_clo_append_file"))
+       "__acr_b_append_file")
+      ((or (equal s "bytes-write-file") (equal s "bytes_write_file")
+           (equal s "rt_b_bytes_write_file") (equal s "rt_clo_bytes_write_file"))
+       "__acr_b_bytes_write_file")
+      ((or (equal s "sys-stat") (equal s "sys_stat")
+           (equal s "rt_b_sys_stat") (equal s "rt_clo_sys_stat"))
+       "__acr_b_sys_stat")
+      ((or (equal s "sys-mkdir") (equal s "sys_mkdir")
+           (equal s "rt_b_sys_mkdir") (equal s "rt_clo_sys_mkdir"))
+       "__acr_b_sys_mkdir")
+      ((or (equal s "sys-rename") (equal s "sys_rename")
+           (equal s "rt_b_sys_rename") (equal s "rt_clo_sys_rename"))
+       "__acr_b_sys_rename")
+      ((or (equal s "sys-unlink") (equal s "sys_unlink")
+           (equal s "rt_b_sys_unlink") (equal s "rt_clo_sys_unlink"))
+       "__acr_b_sys_unlink")
+      (t nil))))
+
+;; Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
+(def- xa-acr-p-actor-stock-clo-p (lbl)
+  (or (equal lbl "rt_clo_self")
+      (equal lbl "rt_clo_spawn")
+      (equal lbl "rt_clo_send")
+      (equal lbl "rt_clo_recv")
+      (equal lbl "rt_clo_recv_timeout")
+      (equal lbl "rt_clo_recv_mbox_raw")
+      (equal lbl "rt_clo_monitor")
+      (equal lbl "rt_clo_read_file")
+      (equal lbl "rt_clo_write_file")
+      (equal lbl "rt_clo_append_file")
+      (equal lbl "rt_clo_bytes_write_file")
+      (equal lbl "rt_clo_sys_stat")
+      (equal lbl "rt_clo_sys_mkdir")
+      (equal lbl "rt_clo_sys_rename")
+      (equal lbl "rt_clo_sys_unlink")))
+
+;; Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
+(def- xa-acr-p-forbidden-hclo-p (nm user-fns)
+  (if (not (stringp nm))
+    nil
+    (let* ((prefixed-p (xa-acr-p-starts-with-p nm "__xa_b_"))
+           (shadowed-p (and (not prefixed-p) (xa-sb-has-p nm user-fns))))
+      (cond
+        ((xa-acr-p-forbidden-sym-p nm) t)
+        (shadowed-p nil)
+        (t
+         (let* ((subnm (xa-acr-p-strip-b-pfx nm))
+                (bi (xa-builtin-info subnm)))
+           (or (xa-acr-p-forbidden-bare-p subnm)
+               (and (not (null bi))
+                    (or (xa-acr-p-forbidden-rt-p (nth 1 bi))
+                        (xa-acr-p-forbidden-clo-p (nth 2 bi)))))))))))
+
+;;; ============================================================================
+;;; 2. S-Expression / Data / bclo-refs Audit Helpers
+;;; ============================================================================
+
+;; Push all elements of vector v onto an explicit iterative scan stack.
+(def- xa-acr-p-push-vec (v i n stk)
+  (if (fx>= i n)
+    stk
+    (xa-acr-p-push-vec v (fx+ i 1) n (cons (at v i) stk))))
+
+;; Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols.
+(def- xa-acr-p-audit-sexp-stk (stk where)
+  (if (null stk)
+    t
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((stringp x)
+         (if (xa-acr-p-forbidden-sym-p x)
+           (error (xa-cat4 "acr-pass: unsupported runtime reference in " where ": " x))
+           (xa-acr-p-audit-sexp-stk rest where)))
+        ((symbolp x)
+         (let ((s (str x)))
+           (if (xa-acr-p-forbidden-sym-p s)
+             (error (xa-cat4 "acr-pass: unsupported runtime reference in " where ": " s))
+             (xa-acr-p-audit-sexp-stk rest where))))
+        ((pairp x)
+         (xa-acr-p-audit-sexp-stk (cons (car x) (cons (cdr x) rest)) where))
+        ((vecp x)
+         (xa-acr-p-audit-sexp-stk (xa-acr-p-push-vec x 0 (len x) rest) where))
+        (t (xa-acr-p-audit-sexp-stk rest where))))))
+
+;; Audit bclo-refs0 for forbidden closures and drop the 7 stock actor rt_clo_* entries.
+(def- xa-acr-p-filter-bclo-refs (refs acc)
+  (if (null refs)
+    (reverse acc)
+    (let ((r (car refs)))
+      (cond
+        ((xa-acr-p-forbidden-sym-p r)
+         (error (cat "acr-pass: unsupported builtin closure reference: " r)))
+        ((xa-acr-p-actor-stock-clo-p r)
+         (xa-acr-p-filter-bclo-refs (cdr refs) acc))
+        (t (xa-acr-p-filter-bclo-refs (cdr refs) (cons r acc)))))))
+
+;; Build a membership map of all user-defined AIR-L function names in lmod.
+(def- xa-acr-p-fn-name-set (fns acc)
+  (if (null fns)
+    acc
+    (xa-acr-p-fn-name-set (cdr fns) (xa-sb-put (xa-air-fn-name (car fns)) t acc))))
+
+;;; ============================================================================
+;;; 3. AIR-L Instruction & Terminator Audit + Actor Rewrite
+;;; ============================================================================
+
+;; Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
+(def- xa-acr-p-audit-ops-stk (stk fn-name opstr)
+  (if (null stk)
+    t
+    (let* ((a (car stk))
+           (rest (cdr stk))
+           (tag (xa-air-v-op-tag a)))
+      (cond
+        ((eq tag 'imm-sym)
+         (let ((s (str (xa-air-v-op-arg1 a))))
+           (if (xa-acr-p-forbidden-sym-p s)
+             (error (xa-cat3 "acr-pass: unsupported runtime symbol in " fn-name
+                      (xa-cat4 " (" opstr "): " s)))
+             (xa-acr-p-audit-ops-stk rest fn-name opstr))))
+        ((eq tag 'blk-ref)
+         (xa-acr-p-audit-ops-stk (xa-append-fast (xa-air-v-op-arg2 a) rest) fn-name opstr))
+        ((eq tag 'sw-arm)
+         (let ((bref (xa-air-v-op-arg2 a)))
+           (xa-acr-p-audit-ops-stk (if (pairp bref) (cons bref rest) rest) fn-name opstr)))
+        (t (xa-acr-p-audit-ops-stk rest fn-name opstr))))))
+
+;; Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
+(def- xa-acr-p-rw-inst (ins fn-name user-fns)
+  (let* ((op (xa-air-inst-op ins))
+         (opstr (str op))
+         (args (xa-air-inst-args ins)))
+    (cond
+      ((equal opstr "call.rt")
+       (let ((tgt (xa-air-v-callee-name args)))
+         (if (xa-acr-p-forbidden-sym-p tgt)
+           (error (xa-cat4 "acr-pass: unsupported runtime call in " fn-name ": " tgt))
+           (let ((rw (xa-acr-p-rewrite-actor-rt tgt)))
+             (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
+             (if (null rw)
+               (cons ins 0)
+               (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op
+                       (cons (list 'imm-sym rw) (cdr args))
+                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                     1))))))
+      ((or (equal opstr "call") (equal opstr "call.u"))
+       (let ((tgt (xa-air-v-callee-name args)))
+         (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
+         (let ((rw (xa-acr-p-rewrite-link-hook tgt)))
+           (if (null rw)
+             (cons ins 0)
+             (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
+                     (cons (list 'imm-sym rw) (cdr args))
+                     (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                   1)))))
+      ((equal opstr "h.clo.new")
+       (let ((tgt (xa-air-v-callee-name args)))
+         (if (xa-acr-p-forbidden-hclo-p tgt user-fns)
+           (error (xa-cat4 "acr-pass: unsupported closure target in " fn-name ": " tgt))
+           (let* ((prefixed-p (xa-acr-p-starts-with-p tgt "__xa_b_"))
+                  (shadowed-p (and (not prefixed-p) (xa-sb-has-p tgt user-fns)))
+                  (rw (if shadowed-p nil (xa-acr-p-rewrite-actor-clo tgt))))
+             (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
+             (if (null rw)
+               (cons ins 0)
+               (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op
+                       (cons (list 'imm-sym rw) (cdr args))
+                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                     1))))))
+      ((or (equal opstr "l.sym.addr") (equal opstr "l.sym-addr"))
+       (let ((tgt (if (pairp args) (str (xa-air-v-op-arg1 (car args))) "")))
+         (if (xa-acr-p-forbidden-sym-p tgt)
+           (error (xa-cat4 "acr-pass: unsupported l.sym.addr target in " fn-name ": " tgt))
+           (progn
+             (xa-acr-p-audit-ops-stk args fn-name opstr)
+             (cons ins 0)))))
+      (t
+       (xa-acr-p-audit-ops-stk args fn-name opstr)
+       (cons ins 0)))))
+
+;; Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
+(def- xa-acr-p-rw-term (term fn-name)
+  (if (null term)
+    (cons nil 0)
+    (let* ((op (xa-air-term-op term))
+           (opstr (str op))
+           (args (xa-air-term-args term)))
+      (cond
+        ((equal opstr "tailcall.rt")
+         (let ((tgt (xa-air-v-callee-name args)))
+           (if (xa-acr-p-forbidden-sym-p tgt)
+             (error (xa-cat4 "acr-pass: unsupported runtime tailcall in " fn-name ": " tgt))
+             (let ((rw (xa-acr-p-rewrite-actor-rt tgt)))
+               (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
+               (if (null rw)
+                 (cons term 0)
+                 (cons (xa-air-mk-term op (cons (list 'imm-sym rw) (cdr args))
+                         (xa-air-term-src term) (xa-air-term-attrs term))
+                       1))))))
+        ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
+         (let ((tgt (xa-air-v-callee-name args)))
+           (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
+           (let ((rw (xa-acr-p-rewrite-link-hook tgt)))
+             (if (null rw)
+               (cons term 0)
+               (cons (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym rw) (cdr args))
+                       (xa-air-term-src term) (xa-air-term-attrs term))
+                     1)))))
+        (t
+         (xa-acr-p-audit-ops-stk args fn-name opstr)
+         (cons term 0))))))
+
+;; Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
+(def- xa-acr-p-rw-insts-loop (insts i n fn-name user-fns acc n-rw)
+  (if (fx>= i n)
+    (cons (reverse acc) n-rw)
+    (let ((r (xa-acr-p-rw-inst (xa-air-v-inst-at insts i) fn-name user-fns)))
+      (xa-acr-p-rw-insts-loop insts (fx+ i 1) n fn-name user-fns
+        (cons (car r) acc) (fx+ n-rw (cdr r))))))
+
+;;; ============================================================================
+;;; 4. AIR-L CFG Cycle-Header Discovery & Preemption Poll Insertion
+;;; ============================================================================
+
+;; Construct a fresh block-name to block-index map for an AIR-L function.
+(def- xa-acr-p-build-blkidx (blocks i nb acc)
+  (if (fx>= i nb)
+    acc
+    (xa-acr-p-build-blkidx blocks (fx+ i 1) nb
+      (xa-sb-put (xa-air-blk-name (xa-air-v-blk-at blocks i)) i acc))))
+
+;; Extract deduplicated target block IDs from blk-ref and sw-arm operands.
+(def- xa-acr-p-collect-succ-args (args blkidx seen acc)
+  (if (null args)
+    (cons seen acc)
+    (let* ((a (car args))
+           (tag (xa-air-v-op-tag a))
+           (bname (cond
+                    ((eq tag 'blk-ref) (xa-air-v-op-arg1 a))
+                    ((eq tag 'sw-arm)
+                     (let ((bref (xa-air-v-op-arg2 a)))
+                       (if (eq (xa-air-v-op-tag bref) 'blk-ref)
+                         (xa-air-v-op-arg1 bref)
+                         nil)))
+                    (t nil)))
+           (bhit (if (null bname) nil (xa-sb-get bname blkidx))))
+      (if (or (null bhit) (xa-sb-has-p (cdr bhit) seen))
+        (xa-acr-p-collect-succ-args (cdr args) blkidx seen acc)
+        (let ((bid (cdr bhit)))
+          (xa-acr-p-collect-succ-args (cdr args) blkidx (xa-sb-put bid t seen) (cons bid acc)))))))
+
+;; Scan block instructions for h.catch.enter and h.case outgoing block edges.
+(def- xa-acr-p-collect-succ-insts (insts i n blkidx seen acc)
+  (if (fx>= i n)
+    (cons seen acc)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (opstr (str (xa-air-inst-op ins))))
+      (if (or (equal opstr "h.catch.enter") (equal opstr "h.case"))
+        (let ((r (xa-acr-p-collect-succ-args (xa-air-inst-args ins) blkidx seen acc)))
+          (xa-acr-p-collect-succ-insts insts (fx+ i 1) n blkidx (car r) (cdr r)))
+        (xa-acr-p-collect-succ-insts insts (fx+ i 1) n blkidx seen acc)))))
+
+;; Collect deduplicated successor block IDs for one AIR-L basic block.
+(def- xa-acr-p-blk-succs (blk blkidx)
+  (let* ((term (xa-air-blk-term blk))
+         (r0 (if (null term)
+               (cons (map) nil)
+               (xa-acr-p-collect-succ-args (xa-air-term-args term) blkidx (map) nil)))
+         (insts (xa-air-blk-insts blk))
+         (r1 (xa-acr-p-collect-succ-insts insts 0 (xa-air-v-ninsts insts) blkidx (car r0) (cdr r0))))
+    (reverse (cdr r1))))
+
+;; Build a map bid -> successor-bid-list for every block in an AIR-L function.
+(def- xa-acr-p-build-succs-map (blocks i nb blkidx acc)
+  (if (fx>= i nb)
+    acc
+    (xa-acr-p-build-succs-map blocks (fx+ i 1) nb blkidx
+      (xa-sb-put i (xa-acr-p-blk-succs (xa-air-v-blk-at blocks i) blkidx) acc))))
+
+;; Explicit-stack 3-color DFS recording every back-edge target in headers, returning (cons state headers).
+(def- xa-acr-p-find-headers-dfs (stk state headers succs-m)
+  (if (null stk)
+    (cons state headers)
+    (let* ((top (car stk))
+           (u (car top))
+           (rem (cdr top)))
+      (if (null rem)
+        (xa-acr-p-find-headers-dfs (cdr stk) (xa-sb-put u 2 state) headers succs-m)
+        (let* ((v (car rem))
+               (stk1 (cons (cons u (cdr rem)) (cdr stk)))
+               (vhit (xa-sb-get v state)))
+          (cond
+            ((null vhit)
+             (let ((vs (xa-sb-get-val v succs-m)))
+               (xa-acr-p-find-headers-dfs (cons (cons v vs) stk1)
+                 (xa-sb-put v 1 state) headers succs-m)))
+            ((fx= (cdr vhit) 1)
+             (xa-acr-p-find-headers-dfs stk1 state (xa-sb-put v t headers) succs-m))
+            (t
+             (xa-acr-p-find-headers-dfs stk1 state headers succs-m))))))))
+
+;; Run header discovery across every block 0..nb-1 so catch-handler/unlinked regions are also covered.
+(def- xa-acr-p-find-all-headers (b nb state headers succs-m)
+  (cond
+    ((fx>= b nb) headers)
+    ((xa-sb-has-p b state)
+     (xa-acr-p-find-all-headers (fx+ b 1) nb state headers succs-m))
+    (t
+     (let* ((sb (xa-sb-get-val b succs-m))
+            (r (xa-acr-p-find-headers-dfs (list (cons b sb)) (xa-sb-put b 1 state) headers succs-m)))
+       (xa-acr-p-find-all-headers (fx+ b 1) nb (car r) (cdr r) succs-m)))))
+
+;; Fail closed if a cycle-header block carries any raw ptr-typed block parameter.
+(def- xa-acr-p-check-no-ptr-params (params fn-name blk-name)
+  (if (null params)
+    t
+    (let ((pty (str (xa-air-v-param-type (car params)))))
+      (if (equal pty "ptr")
+        (error (xa-cat4 "acr-pass: cycle header has raw ptr block parameter in " fn-name
+                 " block " blk-name))
+        (xa-acr-p-check-no-ptr-params (cdr params) fn-name blk-name)))))
+
+;; Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
+(def- xa-acr-p-mk-poll-inst ()
+  (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_acr_poll")) nil nil nil))
+
+;; Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
+(def- xa-acr-p-insert-after-clo-self (insts poll-inst acc)
+  (if (null insts)
+    (reverse (cons poll-inst acc))
+    (let* ((ins (car insts))
+           (opstr (str (xa-air-inst-op ins))))
+      (if (equal opstr "l.clo.self")
+        (xa-acr-p-insert-after-clo-self (cdr insts) poll-inst (cons ins acc))
+        (xa-rev-prepend acc (cons poll-inst insts))))))
+
+;; Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
+(def- xa-acr-p-proc-blks (blocks i nb fn-name user-fns preempt-p headers poll-inst acc n-rw n-polls)
+  (if (fx>= i nb)
+    (list (xa-air-list-to-vec (reverse acc)) n-rw n-polls)
+    (let* ((blk (xa-air-v-blk-at blocks i))
+           (bname (xa-air-blk-name blk))
+           (bparams (xa-air-blk-params blk))
+           (insts (xa-air-blk-insts blk))
+           (is-hdr (and preempt-p (xa-sb-has-p i headers)))
+           (_ (if is-hdr (xa-acr-p-check-no-ptr-params bparams fn-name bname) t))
+           (ir (xa-acr-p-rw-insts-loop insts 0 (xa-air-v-ninsts insts) fn-name user-fns nil 0))
+           (insts1 (car ir))
+           (rw-i (cdr ir))
+           (tr (xa-acr-p-rw-term (xa-air-blk-term blk) fn-name))
+           (term1 (car tr))
+           (rw-t (cdr tr))
+           (need-poll (and preempt-p (or (fx= i 0) is-hdr)))
+           (insts2 (cond
+                     ((not need-poll) insts1)
+                     ((fx= i 0) (xa-acr-p-insert-after-clo-self insts1 poll-inst nil))
+                     (t (cons poll-inst insts1))))
+           (nblk (xa-air-mk-blk i bname bparams (xa-air-list-to-vec insts2) term1 (xa-air-blk-attrs blk))))
+      (xa-acr-p-proc-blks blocks (fx+ i 1) nb fn-name user-fns preempt-p headers poll-inst
+        (cons nblk acc) (fx+ n-rw (fx+ rw-i rw-t)) (fx+ n-polls (if need-poll 1 0))))))
+
+;; Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
+(def- xa-acr-p-proc-fn (fn user-fns preempt-p poll-inst)
+  (let* ((fname (xa-air-fn-name fn))
+         (blocks (xa-air-fn-blocks fn))
+         (nb (xa-air-v-nblks blocks)))
+    (if (fx<= nb 0)
+      (list fn 0 0)
+      (let* ((headers (if preempt-p
+                        (let* ((blkidx (xa-acr-p-build-blkidx blocks 0 nb (map)))
+                               (succs-m (xa-acr-p-build-succs-map blocks 0 nb blkidx (map))))
+                          (xa-acr-p-find-all-headers 0 nb (map) (map) succs-m))
+                        (map)))
+             (br (xa-acr-p-proc-blks blocks 0 nb fname user-fns preempt-p headers poll-inst nil 0 0))
+             (nfn (xa-air-opt-rebuild-fn fn (nth 0 br))))
+        (list nfn (nth 1 br) (nth 2 br))))))
+
+;; Process every function in lmod, accumulating rebuilt functions and rewrite/poll counts.
+(def- xa-acr-p-proc-fns (fns user-fns preempt-p poll-inst acc n-fns n-rw n-polls)
+  (if (null fns)
+    (list (reverse acc) n-fns n-rw n-polls)
+    (let ((r (xa-acr-p-proc-fn (car fns) user-fns preempt-p poll-inst)))
+      (xa-acr-p-proc-fns (cdr fns) user-fns preempt-p poll-inst
+        (cons (nth 0 r) acc) (fx+ n-fns 1) (fx+ n-rw (nth 1 r)) (fx+ n-polls (nth 2 r))))))
+
+;; Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
+;; insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+(def xa-acr-audit-and-rewrite-mod (lmod cmod0b bclo-refs0 preempt-p)
+  (let* ((_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
+         (_d1 (if (null cmod0b)
+                t
+                (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmdata cmod0b)) "cmod-data")))
+         (_d2 (if (null cmod0b)
+                t
+                (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmquos cmod0b)) "cmod-quotes")))
+         (bclo-new (xa-acr-p-filter-bclo-refs bclo-refs0 nil))
+         (fns0 (xa-air-mod-funcs lmod))
+         (user-fns (xa-acr-p-fn-name-set fns0 (map)))
+         (poll-inst (xa-acr-p-mk-poll-inst))
+         (pr (xa-acr-p-proc-fns fns0 user-fns preempt-p poll-inst nil 0 0 0))
+         (fns1 (xa-air-l-fix-effects-opts (nth 0 pr) nil))
+         (lmod-new (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
+                     fns1 (xa-air-mod-attrs lmod)))
+         (ver (xa-air-verify-mod-opts lmod-new nil)))
+    (if (null (nth 0 ver))
+      (error (cat "acr-pass: AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
+      (list lmod-new bclo-new (list (nth 1 pr) (nth 2 pr) (nth 3 pr))))))
+
+;;; ============================================================================
+;;; 5. Post-RA x86-64 Machine CFG Preemption Verifier
+;;; ============================================================================
+
+;; Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
+(def- xa-acr-cfg-known-trap-p (lbl)
+  (and (stringp lbl)
+       (or (xa-acr-p-starts-with-p lbl "rt_err_")
+           (xa-acr-p-starts-with-p lbl "rt_prim_oob")
+           (xa-acr-p-starts-with-p lbl "rt_tail_guard")
+           (equal lbl "rt_div_zero")
+           (equal lbl "rt_fatal_str")
+           (equal lbl "rt_gc_oom")
+           (equal lbl "rt_sb_stack_err")
+           (equal lbl "rt_sb_cap_err")
+           (equal lbl "rt_sandbox_fuel_err")
+           (equal lbl "rt_b_error")
+           (equal lbl "rt_unwind_return"))))
+
+;; Update jump-table register tracking state across one non-terminating instruction using a strict
+;; whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
+(def- xa-acr-cfg-step-jtbl (op ins jst)
+  (cond
+    ;; (15 reg lbl): lea-rip into reg; recognize xjtbl_* table base load.
+    ((fx= op 15)
+     (let ((r (nth 1 ins))
+           (lbl (nth 2 ins)))
+       (if (xa-acr-p-starts-with-p lbl "xjtbl_") (cons 'lea r) nil)))
+    ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
+    ((fx= op 44)
+     (let ((dst (nth 1 ins))
+           (base (nth 2 ins)))
+       (if (and (pairp jst) (eq (car jst) 'lea) (fx= (cdr jst) dst) (fx= (cdr jst) base))
+         (cons 'loaded dst)
+         nil)))
+    ;; (2 dst 5 off): mov-rm restoring a temp register from [rbp + off] without clobbering jtbl reg.
+    ((fx= op 2)
+     (let ((dst (nth 1 ins))
+           (base (nth 2 ins)))
+       (if (and (pairp jst) (eq (car jst) 'loaded) (fx= base 5) (not (fx= (cdr jst) dst)))
+         jst
+         nil)))
+    (t nil)))
+
+;; Construct a raw machine basic block record before local-label resolution:
+;; (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
+(def- xa-acr-cfg-mk-raw (bid icnt poll-p tkind targ fall-p lbls-rev)
+  (list bid icnt poll-p tkind targ fall-p lbls-rev))
+
+;; Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
+;; (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+(def- xa-acr-cfg-split (xs bid icnt jst lbls-rev lbl-map raw-acc)
+  (if (null xs)
+    (if (or (fx> icnt 0) (not (null lbls-rev)))
+      (cons (reverse (cons (xa-acr-cfg-mk-raw bid icnt nil 'none nil nil lbls-rev) raw-acc)) lbl-map)
+      (cons (reverse raw-acc) lbl-map))
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ;; Opcode 0: (label name)
+        ((fx= op 0)
+         (let ((lbl (nth 1 ins)))
+           (if (fx> icnt 0)
+             (let ((blk (xa-acr-cfg-mk-raw bid icnt nil 'fall nil t lbls-rev))
+                   (nbid (fx+ bid 1)))
+               (xa-acr-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc)))
+             (xa-acr-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc))))
+        ;; Alignment directives emit 0 instructions.
+        ((or (fx= op 50) (fx= op 51))
+         (xa-acr-cfg-split rest bid icnt jst lbls-rev lbl-map raw-acc))
+        ;; Opcode 9: (call target) -- split immediately after rt_acr_poll, and terminate on known noreturn traps.
+        ((fx= op 9)
+         (let ((tgt (nth 1 ins))
+               (nic (fx+ icnt 1)))
+           (cond
+             ((equal tgt "rt_acr_poll")
+              (let ((blk (xa-acr-cfg-mk-raw bid nic t 'poll nil nil lbls-rev)))
+                (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+             ((xa-acr-cfg-known-trap-p tgt)
+              (let* ((has-ud2 (and (pairp rest) (pairp (car rest)) (fx= (car (car rest)) 75)))
+                     (rest1 (if has-ud2 (cdr rest) rest))
+                     (nic1 (if has-ud2 (fx+ nic 1) nic))
+                     (blk (xa-acr-cfg-mk-raw bid nic1 nil 'trap tgt nil lbls-rev)))
+                (xa-acr-cfg-split rest1 (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+             (t
+              (xa-acr-cfg-split rest bid nic nil lbls-rev lbl-map raw-acc)))))
+        ;; Opcode 5 (jcc) / 6 (jcc-s): conditional branch + fallthrough.
+        ((or (fx= op 5) (fx= op 6))
+         (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jcc (nth 2 ins) t lbls-rev)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+        ;; Opcode 7 (jmp) / 8 (jmp-s): unconditional jump.
+        ((or (fx= op 7) (fx= op 8))
+         (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'jmp (nth 1 ins) nil lbls-rev)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+        ;; Opcode 21 (ret): function return.
+        ((fx= op 21)
+         (let ((blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil 'ret nil nil lbls-rev)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+        ;; Opcode 60 (jmp-r): either verified switch jump table or indirect external tail-jump.
+        ((fx= op 60)
+         (let* ((r (nth 1 ins))
+                (is-jtbl (and (pairp jst) (fx= (cdr jst) r)))
+                (blk (xa-acr-cfg-mk-raw bid (fx+ icnt 1) nil (if is-jtbl 'jtbl 'jmp-r) r nil lbls-rev)))
+           (xa-acr-cfg-split rest (fx+ bid 1) 0 nil nil lbl-map (cons blk raw-acc))))
+        ;; Any other instruction.
+        (t
+         (xa-acr-cfg-split rest bid (fx+ icnt 1) (xa-acr-cfg-step-jtbl op ins jst) lbls-rev lbl-map raw-acc))))))
+
+;; True iff any label in lbls starts with pfx.
+(def- xa-acr-cfg-lbls-has-pfx-p (lbls pfx)
+  (cond
+    ((null lbls) nil)
+    ((xa-acr-p-starts-with-p (car lbls) pfx) t)
+    (t (xa-acr-cfg-lbls-has-pfx-p (cdr lbls) pfx))))
+
+;; Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
+;; contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+(def- xa-acr-cfg-scan-local-jtbl (raw-vec i nb acc)
+  (if (fx>= i nb)
+    (reverse acc)
+    (let ((lbls (nth 6 (at raw-vec i))))
+      (cond
+        ((xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
+         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb (cons i acc)))
+        ((xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_")
+         (reverse (cons i acc)))
+        ((xa-acr-cfg-lbls-has-pfx-p lbls ".Lswdr_")
+         (xa-acr-cfg-scan-local-jtbl raw-vec (fx+ i 1) nb acc))
+        (t (reverse acc))))))
+
+;; Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+(def- xa-acr-cfg-all-jtbl-targets (raw-vec i nb acc)
+  (if (fx>= i nb)
+    (reverse acc)
+    (let ((lbls (nth 6 (at raw-vec i))))
+      (if (or (xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
+              (xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_"))
+        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb (cons i acc))
+        (xa-acr-cfg-all-jtbl-targets raw-vec (fx+ i 1) nb acc)))))
+
+;; Append block ID dst to succs if not already present.
+(def- xa-acr-cfg-add-succ (dst succs)
+  (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
+
+;; Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
+(def- xa-acr-cfg-resolve (raw-vec i nb lbl-map fn-name ic-acc sc-acc ex-acc)
+  (if (fx>= i nb)
+    (list (xa-air-list-to-vec (reverse ic-acc))
+          (xa-air-list-to-vec (reverse sc-acc))
+          (xa-air-list-to-vec (reverse ex-acc)))
+    (let* ((rb (at raw-vec i))
+           (icnt (nth 1 rb))
+           (poll-p (nth 2 rb))
+           (tkind (nth 3 rb))
+           (targ (nth 4 rb))
+           (fall-p (nth 5 rb))
+           (next-bid (fx+ i 1))
+           (s0 (if (and (not poll-p) fall-p (fx< next-bid nb)) (list next-bid) nil))
+           (res (cond
+                  (poll-p (cons nil nil))
+                  ((or (eq tkind 'jmp) (eq tkind 'jcc))
+                   (let ((hit (xa-sb-get targ lbl-map)))
+                     (cond
+                       ((not (null hit))
+                        (cons (xa-acr-cfg-add-succ (cdr hit) s0) nil))
+                       ((xa-acr-cfg-known-trap-p targ)
+                        (cons s0 nil))
+                       (t (cons s0 targ)))))
+                  ((eq tkind 'jtbl)
+                   ;; Wire exact local switch trampolines (xjta_..xjtd_); orphan coverage is checked below.
+                   (let* ((loc (xa-acr-cfg-scan-local-jtbl raw-vec next-bid nb nil))
+                          (tgts (if (not (null loc)) loc (xa-acr-cfg-all-jtbl-targets raw-vec 0 nb nil))))
+                     (if (null tgts)
+                       (error (cat "acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " fn-name))
+                       (cons tgts nil))))
+                  ((eq tkind 'jmp-r)
+                   (cons nil (cat "jmp-r:" (str targ))))
+                  (t (cons s0 nil)))))
+      (xa-acr-cfg-resolve raw-vec (fx+ i 1) nb lbl-map fn-name
+        (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
+
+;; Mark every target in succs as having at least one incoming CFG edge.
+(def- xa-acr-cfg-mark-succs (succs has-in)
+  (if (null succs)
+    has-in
+    (xa-acr-cfg-mark-succs (cdr succs) (xa-sb-put (car succs) t has-in))))
+
+;; Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
+(def- xa-acr-cfg-collect-indeg (raw-vec succs-v i nb has-in)
+  (if (fx>= i nb)
+    has-in
+    (let* ((rb (at raw-vec i))
+           (poll-p (nth 2 rb))
+           (has1 (xa-acr-cfg-mark-succs (at succs-v i) has-in))
+           (has2 (if (and poll-p (fx< (fx+ i 1) nb))
+                   (xa-sb-put (fx+ i 1) t has1)
+                   has1)))
+      (xa-acr-cfg-collect-indeg raw-vec succs-v (fx+ i 1) nb has2))))
+
+;; Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+(def- xa-acr-cfg-collect-roots (raw-vec i nb has-in acc)
+  (if (fx>= i nb)
+    (reverse acc)
+    (let ((lbls (nth 6 (at raw-vec i))))
+      (if (or (fx= i 0) (and (not (null lbls)) (not (xa-sb-has-p i has-in))))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb has-in (cons i acc))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb has-in acc)))))
+
+;; Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+(def- xa-acr-cfg-check-jtbl-covered (raw-vec i nb has-in fn-name)
+  (if (fx>= i nb)
+    t
+    (let ((lbls (nth 6 (at raw-vec i))))
+      (if (and (or (xa-acr-cfg-lbls-has-pfx-p lbls "xjta_")
+                   (xa-acr-cfg-lbls-has-pfx-p lbls "xjtd_"))
+               (not (xa-sb-has-p i has-in)))
+        (error (xa-cat4 "acr-cfg: unclaimed jump-table target in " fn-name " at block " (str i)))
+        (xa-acr-cfg-check-jtbl-covered raw-vec (fx+ i 1) nb has-in fn-name)))))
+
+;; Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
+(def- xa-acr-cfg-check-entry-tail (stk seen succs-v ext-v fn-name)
+  (if (null stk)
+    t
+    (let* ((u (car stk))
+           (rest (cdr stk)))
+      (if (xa-sb-has-p u seen)
+        (xa-acr-cfg-check-entry-tail rest seen succs-v ext-v fn-name)
+        (let ((ext (at ext-v u)))
+          (if (not (null ext))
+            (error (xa-cat4 "acr-cfg: unpolled external tail-jump in " fn-name " -> " ext))
+            (xa-acr-cfg-check-entry-tail (xa-append-fast (at succs-v u) rest)
+              (xa-sb-put u t seen) succs-v ext-v fn-name)))))))
+
+;; Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+(def- xa-acr-cfg-dfs-cycles (stk state post succs-v fn-name)
+  (if (null stk)
+    (cons state post)
+    (let* ((top (car stk))
+           (u (car top))
+           (rem (cdr top)))
+      (if (null rem)
+        (xa-acr-cfg-dfs-cycles (cdr stk) (xa-sb-put u 2 state) (cons u post) succs-v fn-name)
+        (let* ((v (car rem))
+               (stk1 (cons (cons u (cdr rem)) (cdr stk)))
+               (vhit (xa-sb-get v state)))
+          (cond
+            ((null vhit)
+             (xa-acr-cfg-dfs-cycles (cons (cons v (at succs-v v)) stk1)
+               (xa-sb-put v 1 state) post succs-v fn-name))
+            ((fx= (cdr vhit) 1)
+             (error (xa-cat4 "acr-cfg: poll-free cycle detected in " fn-name " at block " (str v))))
+            (t (xa-acr-cfg-dfs-cycles stk1 state post succs-v fn-name))))))))
+
+;; Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
+(def- xa-acr-cfg-all-cycles (b nb state post succs-v fn-name)
+  (cond
+    ((fx>= b nb) (reverse post))
+    ((xa-sb-has-p b state)
+     (xa-acr-cfg-all-cycles (fx+ b 1) nb state post succs-v fn-name))
+    (t
+     (let ((r (xa-acr-cfg-dfs-cycles (list (cons b (at succs-v b)))
+                (xa-sb-put b 1 state) post succs-v fn-name)))
+       (xa-acr-cfg-all-cycles (fx+ b 1) nb (car r) (cdr r) succs-v fn-name)))))
+
+;; Compute max dp[v] across successor block IDs succs (0 when succs is empty).
+(def- xa-acr-cfg-max-succ-dp (succs dp best)
+  (if (null succs)
+    best
+    (let* ((v (car succs))
+           (dv (xa-sb-get-val v dp))
+           (d (if (null dv) 0 dv)))
+      (xa-acr-cfg-max-succ-dp (cdr succs) dp (if (fx> d best) d best)))))
+
+;; Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
+(def- xa-acr-cfg-longest-path (rtopo icnt-v succs-v dp best)
+  (if (null rtopo)
+    best
+    (let* ((u (car rtopo))
+           (du (fx+ (at icnt-v u) (xa-acr-cfg-max-succ-dp (at succs-v u) dp 0)))
+           (nbest (if (fx> du best) du best)))
+      (xa-acr-cfg-longest-path (cdr rtopo) icnt-v succs-v (xa-sb-put u du dp) nbest))))
+
+;; Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
+;; external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+(def xa-acr-verify-post-ra-cfg (fn-name ir-list)
+  (let ((insts (xa-norm-insts ir-list)))
+    (if (null insts)
+      (error (cat "acr-cfg: empty IR for " fn-name))
+      (let* ((sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil))
+             (raw-blks (car sr))
+             (lbl-map (cdr sr))
+             (raw-vec (xa-air-list-to-vec raw-blks))
+             (nb (len raw-vec)))
+        (if (fx<= nb 0)
+          (error (cat "acr-cfg: no machine blocks for " fn-name))
+          (let* ((rr (xa-acr-cfg-resolve raw-vec 0 nb lbl-map fn-name nil nil nil))
+                 (icnt-v (nth 0 rr))
+                 (succs-v (nth 1 rr))
+                 (ext-v (nth 2 rr))
+                 (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
+                 (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
+                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb has-in nil))
+                 (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
+                 (rtopo (xa-acr-cfg-all-cycles 0 nb (map) nil succs-v fn-name))
+                 (mx (xa-acr-cfg-longest-path rtopo icnt-v succs-v (map) 0)))
+            (if (fx> mx 100000)
+              (error (xa-cat4 "acr-cfg: straight-line non-poll bound exceeded in " fn-name " max=" (str mx)))
+              (cons t mx))))))))
+
+;;; ============================================================================
+;;; 6. Self-Test Suite (xa-acr-selftest-pass)
+;;; ============================================================================
+
+;; Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
+(def- xa-acr-st-add-acr-bclos (fm)
+  (->> fm
+    (xa-sb-put "__acr_b_self" (list "rt_acr_self" "rt_acr_clo_self" 0))
+    (xa-sb-put "__acr_b_spawn" (list "rt_acr_spawn" "rt_acr_clo_spawn" 2))
+    (xa-sb-put "__acr_b_send" (list "rt_acr_send" "rt_acr_clo_send" 2))
+    (xa-sb-put "__acr_b_recv" (list "rt_acr_recv" "rt_acr_clo_recv" 0))
+    (xa-sb-put "__acr_b_recv_timeout" (list "rt_acr_recv_timeout" "rt_acr_clo_recv_timeout" 1))
+    (xa-sb-put "__acr_b_recv_mbox_raw" (list "rt_acr_recv_mbox_raw" "rt_acr_clo_recv_mbox_raw" 1))
+    (xa-sb-put "__acr_b_monitor" (list "rt_acr_monitor" "rt_acr_clo_monitor" 1))))
+
+;; Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
+(def- xa-acr-st-expect-audit-err (label forms) (!jit !io !try)
+  (let* ((s1 (xa-air-m4b-stage1-user forms "all" t nil nil))
+         (r (xa-try (lambda ()
+                      (xa-acr-audit-and-rewrite-mod (nth 4 s1) (nth 2 s1) (nth 6 s1) t)))))
+    (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-pass:"))
+      t
+      (error (cat "acr-pass-selftest FAILED (expected acr-pass reject for "
+               (cat label (cat "): " (format-sexp r))))))))
+
+;; Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
+(def- xa-acr-st-expect-cfg-err (label fn-name ir) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg fn-name ir)))))
+    (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-cfg:"))
+      t
+      (error (cat "acr-pass-selftest FAILED (expected acr-cfg reject for "
+               (cat label (cat "): " (format-sexp r))))))))
+
+;; Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions.
+(def- xa-acr-st-scan-insts (insts i n rt-m clo-m)
+  (if (fx>= i n)
+    (cons rt-m clo-m)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (tgt (xa-air-v-callee-name (xa-air-inst-args ins))))
+      (cond
+        ((equal op "call.rt")
+         (xa-acr-st-scan-insts insts (fx+ i 1) n (xa-sb-put tgt t rt-m) clo-m))
+        ((equal op "h.clo.new")
+         (xa-acr-st-scan-insts insts (fx+ i 1) n rt-m (xa-sb-put tgt t clo-m)))
+        (t (xa-acr-st-scan-insts insts (fx+ i 1) n rt-m clo-m))))))
+
+;; Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function.
+(def- xa-acr-st-scan-blks (blks i nb rt-m clo-m)
+  (if (fx>= i nb)
+    (cons rt-m clo-m)
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (insts (xa-air-blk-insts blk))
+           (r0 (xa-acr-st-scan-insts insts 0 (xa-air-v-ninsts insts) rt-m clo-m))
+           (tm (xa-air-blk-term blk))
+           (rt1 (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall.rt"))
+                  (xa-sb-put (xa-air-v-callee-name (xa-air-term-args tm)) t (car r0))
+                  (car r0))))
+      (xa-acr-st-scan-blks blks (fx+ i 1) nb rt1 (cdr r0)))))
+
+;; Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module.
+(def- xa-acr-st-scan-mod (fns rt-m clo-m)
+  (if (null fns)
+    (cons rt-m clo-m)
+    (let* ((blks (xa-air-fn-blocks (car fns)))
+           (r (xa-acr-st-scan-blks blks 0 (xa-air-v-nblks blks) rt-m clo-m)))
+      (xa-acr-st-scan-mod (cdr fns) (car r) (cdr r)))))
+
+;; Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+(def- xa-acr-st-compile-and-verify (fns fn-lbl-map data-map cmod cnt max-np)
+  (if (null fns)
+    (cons cnt max-np)
+    (let* ((fn (car fns))
+           (fname (xa-air-fn-name fn))
+           (cr (xa-be-x64-compile-fn fn fn-lbl-map data-map cmod nil)))
+      (if (xa-air-err-p cr)
+        (error (xa-cat4 "acr-pass-selftest: x64 compile failed for " fname ": " (cdr cr)))
+        (let* ((ir (nth 0 (cdr cr)))
+               (ncmod (nth 1 (cdr cr)))
+               (vr (xa-acr-verify-post-ra-cfg fname ir)))
+          (if (or (null (car vr)) (fx<= (cdr vr) 0))
+            (error (cat "acr-pass-selftest: bad CFG verifier result for " fname))
+            (xa-acr-st-compile-and-verify (cdr fns) fn-lbl-map data-map ncmod
+              (fx+ cnt 1) (if (fx> (cdr vr) max-np) (cdr vr) max-np))))))))
+
+;; Assert that condition cond-p holds, otherwise abort selftest with msg.
+(def- xa-acr-st-assert (cond-p msg)
+  (if cond-p t (error (cat "acr-pass-selftest FAILED: " msg))))
+
+;; Check that no stock actor rt_clo_* label remains in bclo-refs.
+(def- xa-acr-st-no-stock-actor-bclos (refs)
+  (cond
+    ((null refs) t)
+    ((xa-acr-p-actor-stock-clo-p (car refs)) nil)
+    (t (xa-acr-st-no-stock-actor-bclos (cdr refs)))))
+
+;; Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
+;; poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+(def xa-acr-selftest-pass () (!jit !io !try)
+  ;; 1. Unsupported feature rejections through real Stage 1 lowering
+  (xa-acr-st-expect-audit-err "pmap" '((def f (xs) (!actors) (pmap (lambda (x) (+ x 1)) xs))))
+  (xa-acr-st-expect-audit-err "node-listen" '((def f () (!net !actors) (node-listen 1 9000))))
+  (xa-acr-st-expect-audit-err "read-line" '((def f () (!io) (read-line))))
+  (xa-acr-st-expect-audit-err "sys-exec" '((def f () (!exec) (sys-exec (list "/bin/true") ""))))
+  (xa-acr-st-expect-audit-err "unix-listen" '((def f () (!net) (unix-listen "/tmp/x.sock"))))
+  (xa-acr-st-expect-audit-err "proc-spawn" '((def f () (!exec) (proc-spawn (list "/bin/true")))))
+  (xa-acr-st-expect-audit-err "xa-jit-call" '((def f () (!jit !io !try) (xa-jit-call '((def g () 1)) 'g nil))))
+  (xa-acr-st-expect-audit-err "hclo-force" '((def f () (!actors !dyn) (let ((g force)) g))))
+  (xa-acr-st-expect-audit-err "future-macro" '((def f () (!actors) (future 42))))
+  (xa-acr-st-expect-audit-err "par-let-macro" '((def f () (!actors) (par-let ((a 1) (b 2)) (+ a b)))))
+  ;; 2. Synthetic bclo-refs0 and lmod-data rejections
+  (let* ((s-ok (xa-air-m4b-stage1-user '((def id (x) x)) "all" t nil nil))
+         (r-bclo (xa-try (lambda ()
+                           (xa-acr-audit-and-rewrite-mod (nth 4 s-ok) (nth 2 s-ok) (list "rt_clo_pmap") t))))
+         (bad-lmod (xa-air-mk-mod "m" (list (list "d0" "sym" "rt_b_read_line"))
+                     (xa-air-mod-funcs (nth 4 s-ok)) (xa-air-mod-attrs (nth 4 s-ok))))
+         (r-data (xa-try (lambda ()
+                           (xa-acr-audit-and-rewrite-mod bad-lmod (nth 2 s-ok) nil t)))))
+    (xa-acr-st-assert (eq (at r-bclo 0) 'err) "bclo-refs0 rt_clo_pmap not rejected")
+    (xa-acr-st-assert (eq (at r-data 0) 'err) "lmod-data rt_b_read_line not rejected"))
+  ;; 3. Real Alien program exercising actor calls, h.clo.new, loops, dense switch jtbl, closures, mutual tailcall
+  (let* ((forms
+           '((def spin-sum (n acc)
+               (if (fx<= n 0) acc (spin-sum (fx- n 1) (fx+ acc n))))
+             (def nested-loop (i j acc)
+               (if (fx<= i 0)
+                 acc
+                 (if (fx<= j 0)
+                   (nested-loop (fx- i 1) 5 acc)
+                   (nested-loop i (fx- j 1) (fx+ acc (fx+ i j))))))
+             (def two-switches (x y)
+               (let ((a (case x (0 10) (1 20) (2 30) (3 40) (4 50) (5 60) (else 99)))
+                     (b (case y (0 1) (1 2) (2 3) (3 4) (4 5) (5 6) (else 7))))
+                 (fx+ a b)))
+             (def make-adder (k)
+               (lambda (x) (fx+ x k)))
+             (def ping (n)
+               (if (fx<= n 0) 0 (pong (fx- n 1))))
+             (def pong (n)
+               (if (fx<= n 0) 1 (ping (fx- n 1))))
+             (def try-demo (x) (!try)
+               (xa-try (lambda () (if (fx= x 0) (error "boom") (fx+ x 1)))))
+             (def actor-demo (target) (!actors !dyn)
+               (let* ((me (self))
+                      (child (spawn (lambda (a b) (fx+ a b)) (list 1 2)))
+                      (mon (monitor child))
+                      (t1 (recv-timeout 10))
+                      (m1 (recv))
+                      (m2 (recv-match
+                            ((list 'ok v) v)
+                            (after 5 'to)))
+                      (clos (list self spawn send recv recv-timeout monitor car)))
+                 (if (null target)
+                   (list me child mon t1 m1 m2 clos)
+                   (send target m2))))))
+         (s1 (xa-air-m4b-stage1-user forms "all" t nil nil))
+         (fn-lbl-map (xa-acr-st-add-acr-bclos (nth 1 s1)))
+         (cmod0b (nth 2 s1))
+         (data-map (nth 3 s1))
+         (lmod0 (nth 4 s1))
+         (bclo0 (nth 6 s1))
+         ;; Cooperative mode check (preempt-p = nil)
+         (coop-r (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo0 nil))
+         (coop-stats (nth 2 coop-r))
+         ;; Preemptive mode check (preempt-p = t)
+         (pre-r (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo0 t))
+         (lmod-new (nth 0 pre-r))
+         (bclo-new (nth 1 pre-r))
+         (stats (nth 2 pre-r))
+         (scan (xa-acr-st-scan-mod (xa-air-mod-funcs lmod-new) (map) (map)))
+         (rt-seen (car scan))
+         (clo-seen (cdr scan)))
+    (xa-acr-st-assert (fx= (nth 2 coop-stats) 0) "coop mode should insert 0 polls")
+    (xa-acr-st-assert (fx> (nth 1 coop-stats) 0) "coop mode should rewrite actor ops")
+    (xa-acr-st-assert (fx> (nth 0 stats) 0) "expected non-zero function count")
+    (xa-acr-st-assert (fx>= (nth 1 stats) 12) "expected actor call + closure rewrites")
+    (xa-acr-st-assert (fx> (nth 2 stats) 0) "expected preemption polls inserted")
+    (xa-acr-st-assert (xa-acr-st-no-stock-actor-bclos bclo-new) "stock actor rt_clo_* leaked into bclo-refs-new")
+    ;; Verify all 7 stock actor rt_b_* targets are gone and rt_acr_* targets are present
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_self" rt-seen)) "rt_b_self not rewritten")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_spawn" rt-seen)) "rt_b_spawn not rewritten")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_send" rt-seen)) "rt_b_send not rewritten")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_recv" rt-seen)) "rt_b_recv not rewritten")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_recv_timeout" rt-seen)) "rt_b_recv_timeout not rewritten")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_recv_mbox_raw" rt-seen)) "rt_b_recv_mbox_raw not rewritten")
+    (xa-acr-st-assert (not (xa-sb-has-p "rt_b_monitor" rt-seen)) "rt_b_monitor not rewritten")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_self" rt-seen) "missing rt_acr_self")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_spawn" rt-seen) "missing rt_acr_spawn")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_send" rt-seen) "missing rt_acr_send")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_recv" rt-seen) "missing rt_acr_recv")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_recv_timeout" rt-seen) "missing rt_acr_recv_timeout")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_recv_mbox_raw" rt-seen) "missing rt_acr_recv_mbox_raw")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_monitor" rt-seen) "missing rt_acr_monitor")
+    (xa-acr-st-assert (xa-sb-has-p "rt_acr_poll" rt-seen) "missing rt_acr_poll")
+    (xa-acr-st-assert (xa-sb-has-p "__acr_b_self" clo-seen) "missing __acr_b_self")
+    (xa-acr-st-assert (xa-sb-has-p "__acr_b_spawn" clo-seen) "missing __acr_b_spawn")
+    (xa-acr-st-assert (xa-sb-has-p "__acr_b_send" clo-seen) "missing __acr_b_send")
+    (xa-acr-st-assert (xa-sb-has-p "__acr_b_recv" clo-seen) "missing __acr_b_recv")
+    (xa-acr-st-assert (xa-sb-has-p "__acr_b_recv_timeout" clo-seen) "missing __acr_b_recv_timeout")
+    (xa-acr-st-assert (xa-sb-has-p "__acr_b_monitor" clo-seen) "missing __acr_b_monitor")
+    ;; Compile every rewritten function with xa-be-x64-compile-fn and run xa-acr-verify-post-ra-cfg!
+    (let* ((cv (xa-acr-st-compile-and-verify (xa-air-mod-funcs lmod-new) fn-lbl-map data-map cmod0b 0 0))
+           ;; Also verify the full pipeline at -O2!
+           (s1-o2 (xa-air-m4b-stage1-user forms "all" t nil t))
+           (pre-o2 (xa-acr-audit-and-rewrite-mod (nth 4 s1-o2) (nth 2 s1-o2) (nth 6 s1-o2) t))
+           (cv-o2 (xa-acr-st-compile-and-verify (xa-air-mod-funcs (nth 0 pre-o2))
+                    (xa-acr-st-add-acr-bclos (nth 1 s1-o2)) (nth 3 s1-o2) (nth 2 s1-o2) 0 0)))
+      (xa-acr-st-assert (fx> (car cv-o2) 0) "-O2 compile-and-verify returned 0 funcs")
+      ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
+      (let* ((ptr-fn
+               (xa-air-opt-rebuild-fn
+                 (xa-air-mk-fn "ptr_hdr_bad" (list (list "p" "ptr" nil)) (list "val") 0 0 nil nil nil nil nil)
+                 (xa-air-list-to-vec
+                   (list
+                     (xa-air-mk-blk 0 "entry" (list (list "p" "ptr" nil)) (vec)
+                       (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "p")))) nil nil) nil)
+                     (xa-air-mk-blk 1 "hdr" (list (list "q" "ptr" nil)) (vec)
+                       (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "q")))) nil nil) nil)))))
+             (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
+             (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
+        (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
+      ;; 5. Post-RA CFG verifier mutant rejections!
+      (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
+        (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
+              (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
+              (list 19 5) (list 21)))
+      (xa-acr-st-expect-cfg-err "poll-free-entry-loop" "mut_entry_loop"
+        (list (list 0 "xfn_mut_el") (list 12 7 8) (list 5 "ne" "xfn_mut_el") (list 21)))
+      (xa-acr-st-expect-cfg-err "unpolled-ext-tail-jmp" "mut_tail"
+        (list (list 0 "xfn_mut_tail") (list 7 "xfn_other")))
+      (xa-acr-st-expect-cfg-err "unpolled-indirect-jmp-r" "mut_ind"
+        (list (list 0 "xfn_mut_ind") (list 2 11 10 4) (list 60 11)))
+      (xa-acr-st-expect-cfg-err "spoofed-jtbl-clobbered-reg" "mut_spoof"
+        (list (list 0 "xfn_mut_spoof") (list 15 11 "xjtbl_0") (list 2 11 10 4) (list 60 11)
+              (list 0 "xjta_0") (list 21)))
+      (xa-acr-st-expect-cfg-err "backedge-lands-after-poll" "mut_after_poll"
+        (list (list 0 "xfn_mut_ap") (list 9 "rt_acr_poll")
+              (list 0 ".Lafter") (list 11 7 8) (list 7 ".Lafter")))
+      (cat "acr-pass-selftest ok: funcs=" (str (car cv))
+        " rewrites=" (str (nth 1 stats))
+        " polls=" (str (nth 2 stats))
+        " max_nonpoll=" (str (cdr cv))))))
