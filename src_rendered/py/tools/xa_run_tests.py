@@ -565,9 +565,9 @@ def xrt_all_def_dash_p(kw, i, n):
     else:
         return None
 
-# Test whether a column-0 form head matches def|defun|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
+# Test whether a column-0 form head matches def|defun|defun-local|defmacro|defvar|defconst|defstruct|defn|def-[a-z0-9-]*.
 def xrt_def_keyword_p(kw):
-    return (True if al_equal(kw, "def") else (True if al_equal(kw, "defun") else (True if al_equal(kw, "defmacro") else (True if al_equal(kw, "defvar") else (True if al_equal(kw, "defconst") else (True if al_equal(kw, "defstruct") else (True if al_equal(kw, "defn") else ((xrt_all_def_dash_p(kw, 4, al_len(kw)) if al_truthy(s.starts_with(kw, "def-")) else None) if (al_len(kw) >= 4) else None))))))))
+    return (True if al_equal(kw, "def") else (True if al_equal(kw, "defun") else (True if al_equal(kw, "defun-local") else (True if al_equal(kw, "defmacro") else (True if al_equal(kw, "defvar") else (True if al_equal(kw, "defconst") else (True if al_equal(kw, "defstruct") else (True if al_equal(kw, "defn") else ((xrt_all_def_dash_p(kw, 4, al_len(kw)) if al_truthy(s.starts_with(kw, "def-")) else None) if (al_len(kw) >= 4) else None)))))))))
 
 # Test whether byte c terminates the defined name token in dup_defs_check (whitespace or []()).
 def xrt_name_delim_p(c):
@@ -594,7 +594,7 @@ def xrt_scan_name_end(ln, i, n):
     else:
         return i
 
-# Extract the top-level defined symbol name from a column-0 source line, or return nil if not a definition.
+# Extract the top-level defined symbol name from a column-0 source line (plain or generic header), or return nil if not a definition.
 def xrt_extract_def_name(ln):
     n = al_len(ln)
     if ((n < 5) or (not al_num_eq(al_at(ln, 0), 40))):
@@ -605,7 +605,8 @@ def xrt_extract_def_name(ln):
         if ((not al_truthy(xrt_def_keyword_p(kw))) or (kw_end >= n) or (not al_truthy(xrt_hws_byte_p(al_at(ln, kw_end))))):
             return None
         else:
-            nm_start = xrt_skip_hws(ln, kw_end, n)
+            nm0 = xrt_skip_hws(ln, kw_end, n)
+            nm_start = (xrt_skip_hws(ln, al_wrap((nm0 + 1)), n) if ((nm0 < n) and al_num_eq(al_at(ln, nm0), 40)) else nm0)
             nm_end = xrt_scan_name_end(ln, nm_start, n)
             if (nm_end > nm_start):
                 return al_sub(ln, nm_start, nm_end)
@@ -1351,7 +1352,7 @@ def xrt_fmt_check_files(repo_root):
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = ["bench/mini_alien.aln", "bench/workload_eval.aln", "bench/f64_bench_run.aln", "bench/hmac_bench_run.aln", "bench/air_perf_gate.aln", "bench/run_bench.aln", "bench/verify/verif_targets.aln", "bench/verify/opt_law_obligations.aln", "bench/verify/audit_verif.aln", "bench/verify/run_verify.aln"]
     script_fs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"]
-    test_fs = ["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/legacy_callgraph_check.aln"]
+    test_fs = ["tests/t2_cli_flags.aln", "tests/act2_oom_check.aln", "tests/rt3_tls_check.aln", "tests/alien_s_gen_fresh.aln", "tests/run_alien_s_selftest.aln", "tests/run_alien_s_num_selftest.aln", "tests/run_air_selftest.aln", "tests/run_air_m1_selftest.aln", "tests/run_air_m2_selftest.aln", "tests/run_air_m3_selftest.aln", "tests/run_air_m4a_selftest.aln", "tests/run_air_m4b_selftest.aln", "tests/run_air_m4b_jit_selftest.aln", "tests/air_m4b_jit_driver.aln", "tests/run_air_m4b_gen_templates.aln", "tests/air_m4b_gen_templates.aln", "tests/run_air_m5a_selftest.aln", "tests/run_air_m5b_selftest.aln", "tests/air_m6_features_test.aln", "tests/air_m6_selfhost.aln", "tests/run_exp_pkg_test.aln", "tests/run_exp_fs_safe_test.aln", "tests/exp_script_pure_test.aln", "tests/exp_script_os_test.aln", "tests/exp_script_raises_test.aln", "tests/exp_pkg_test.aln", "tests/exp_fs_safe_test.aln", "tests/exp_sse_jsonrpc_test.aln", "tests/exp_sse_regress_test.aln", "tests/exp_jsonrpc_regress_test.aln", "tests/legacy_callgraph_check.aln"]
     return append(src_fs, append(tool_fs, append(lib_fs, append(exp_fs, append(ex_fs, append(bench_fs, append(script_fs, test_fs)))))))
 
 # Build the complete Wave 1 fast-check job list with exact parity plus Wave 1/2 scripting suites.
@@ -1655,10 +1656,16 @@ def xrt_cmd_summary_selftest(cfg):
         _w5 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n(defun b () 1)\n(defmacro a (y) 2)\n")
         dd2 = xrt_dup_defs_check(dd_root)
         f13 = xrt_st_check(al_bool((not al_num_eq(al_at(dd2, 0), 0))), "case3b dup_defs_check missed a def/defmacro repeat in tools/", f12)
-        _w6 = write_file(sh.path_join(dd_tools, "t.aln"), "(def a (x) 1)\n")
+        _w6 = write_file(sh.path_join(dd_tools, "t.aln"), "(def (g a) ((x a)) -> a x)\n(defun-local g (x) x)\n")
+        dd2b = xrt_dup_defs_check(dd_root)
+        f13b = xrt_st_check(al_bool((not al_num_eq(al_at(dd2b, 0), 0))), "case3b dup_defs_check missed generic def / defun-local repeat in tools/", f13)
+        _w6b = write_file(sh.path_join(dd_tools, "t.aln"), "(def (g a) ((x a)) -> a x)\n")
         _w7 = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def r () 2)\n(defun q () 2)\n")
         dd3 = xrt_dup_defs_check(dd_root)
-        f14 = xrt_st_check(al_bool((not al_num_eq(al_at(dd3, 0), 0))), "case3b dup_defs_check missed a cross-module repeat in src/", f13)
+        f14a = xrt_st_check(al_bool((not al_num_eq(al_at(dd3, 0), 0))), "case3b dup_defs_check missed a cross-module repeat in src/", f13b)
+        _w7b = write_file(sh.path_join(dd_src, "xa_b.aln"), "(def (q a) ((x a)) -> a x)\n")
+        dd3b = xrt_dup_defs_check(dd_root)
+        f14 = xrt_st_check(al_bool((not al_num_eq(al_at(dd3b, 0), 0))), "case3b dup_defs_check missed a generic cross-module repeat in src/", f14a)
         p4_log = sh.path_join(tdir, "p4.log")
         s4a = xrt_run_wave(xrt_new_state(True), 2, [xrt_cmd_job("fake-p1", "", ["/bin/sh", "-c", "sleep 0.25 2>/dev/null || true; echo ok1"], None, None, None), xrt_cmd_job("fake-p2", "", ["/bin/sh", "-c", "sleep 0.1 2>/dev/null || true; echo \"IR-VERIFY PASS (1 ms): elf_vs_gas=SKIPPED(objdump not found)\""], None, None, None), xrt_cmd_job("fake-p3", "", ["/bin/sh", "-c", "echo \"  [SKIP] a check: node not found\"; echo \"  [SKIP] b check: as not found\""], None, None, None), xrt_cmd_job("fake-p4", p4_log, ["/bin/sh", "-c", "echo saved-line; exit 0"], None, None, None)])
         r4 = xrt_summary(s4a)

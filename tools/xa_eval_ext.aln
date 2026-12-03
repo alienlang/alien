@@ -8034,15 +8034,19 @@
                 (bind (nb m1 t1) (xae-mac-exp-list crem mmap nlex mid tot menv nil)
                   (xae-mac-exp-match (cdr cls) isrecv mmap lex m1 t1 menv (cons (cons pat nb) acc)))))))))))
 
-;; Macro-expands argument sub-expressions of ->> pipeline steps without altering step head positions.
+;; Macro-expands ->> pipeline steps: expands arguments for symbol-headed steps and head+arguments for compound-headed steps.
 (def xae-mac-exp-tsteps (sts mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
   (if (not (pairp sts))
     (values (reverse acc) mid tot)
     (let ((st (car sts)))
-      (if (and (pairp st) (symbolp (car st)))
-        (bind (na m1 t1) (xae-mac-exp-list (cdr st) mmap lex mid tot menv nil)
-          (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons (cons (car st) na) acc)))
-        (xae-mac-exp-tsteps (cdr sts) mmap lex mid tot menv (cons st acc))))))
+      (cond
+        ((and (pairp st) (symbolp (car st)))
+         (bind (na m1 t1) (xae-mac-exp-list (cdr st) mmap lex mid tot menv nil)
+           (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons (cons (car st) na) acc))))
+        ((and (pairp st) (pairp (car st)) (xae-proper-list-p st))
+         (bind (ns m1 t1) (xae-mac-exp-list st mmap lex mid tot menv nil)
+           (xae-mac-exp-tsteps (cdr sts) mmap lex m1 t1 menv (cons ns acc))))
+        (t (xae-mac-exp-tsteps (cdr sts) mmap lex mid tot menv (cons st acc)))))))
 
 ;; Core recursive macro expander enforcing lexical shadowing, depth limit (256), and total count limit (200,000).
 (def xae-mac-exp-expr (expr mmap lex step mid tot menv) (!io !fs !net !exec !actors !jit !try)
@@ -11785,6 +11789,15 @@
        (def f ((x (D5 i64))) x)
        1"
       "Type error: type alias expansion limit exceeded"
+      (xae-make-env))
+    ;; ->> parity: macro expansion inside compound-headed steps (head + arguments)
+    (xae-assert-run "thread-compound-head-macro-parity"
+      "(defmacro add10 (x) `(+ ,x 10))
+       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))
+       (list
+         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))
+         (->> 10 ((get-adder 5))))"
+      (list 23 15)
       (xae-make-env))))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.
@@ -11815,50 +11828,52 @@
 ;;; 12. Standalone CLI Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;; Parses alien-eval CLI flags (--self-test, --eval-file, --call, --args, --raw, --eval, --dist-node2, GC/contract flags) into a config vector.
-(def xae-cli-parse ((argv xae-str-list) mode eval-file call-fn args-str (raw-flag bool) eval-expr dist-args) -> vec
+;; Parse flags once so a path or argument that spells --check-contracts stays data.
+(def xae-cli-parse ((argv xae-str-list) mode eval-file call-fn args-str (raw-flag bool) eval-expr dist-args (contracts bool)) -> vec
   (if (null argv)
-    (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args)
+    (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts)
     (let ((a (car argv))
           (rem (cdr argv)))
       (cond
         ((equal a "--")
-         (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args))
+         (vec mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts))
         ((or (equal a "--gc-size") (equal a "--gc-thresh"))
          (if (pairp rem)
-           (xae-cli-parse (cdr rem) mode eval-file call-fn args-str raw-flag eval-expr dist-args)
-           (vec 'err "Missing value for --gc-size" nil nil nil nil nil)))
-        ((or (equal a "--gc-stats") (equal a "--profile") (equal a "--check-contracts"))
-         (xae-cli-parse rem mode eval-file call-fn args-str raw-flag eval-expr dist-args))
+           (xae-cli-parse (cdr rem) mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts)
+           (vec 'err (cat "Missing value for " a))))
+        ((or (equal a "--gc-stats") (equal a "--profile"))
+         (xae-cli-parse rem mode eval-file call-fn args-str raw-flag eval-expr dist-args contracts))
+        ((equal a "--check-contracts")
+         (xae-cli-parse rem mode eval-file call-fn args-str raw-flag eval-expr dist-args t))
         ((or (equal a "--help") (equal a "-h"))
-         (vec 'help eval-file call-fn args-str raw-flag eval-expr dist-args))
+         (vec 'help))
         ((equal a "--self-test")
-         (xae-cli-parse rem 'self-test eval-file call-fn args-str raw-flag eval-expr dist-args))
+         (xae-cli-parse rem 'self-test eval-file call-fn args-str raw-flag eval-expr dist-args contracts))
         ((equal a "--raw")
-         (xae-cli-parse rem mode eval-file call-fn args-str t eval-expr dist-args))
+         (xae-cli-parse rem mode eval-file call-fn args-str t eval-expr dist-args contracts))
         ((equal a "--eval-file")
          (if (pairp rem)
-           (xae-cli-parse (cdr rem) 'eval-file (car rem) call-fn args-str raw-flag eval-expr dist-args)
-           (vec 'err "Missing path for --eval-file" nil nil nil nil nil)))
+           (xae-cli-parse (cdr rem) 'eval-file (car rem) call-fn args-str raw-flag eval-expr dist-args contracts)
+           (vec 'err "Missing path for --eval-file")))
         ((equal a "--call")
          (if (pairp rem)
-           (xae-cli-parse (cdr rem) mode eval-file (car rem) args-str raw-flag eval-expr dist-args)
-           (vec 'err "Missing fn for --call" nil nil nil nil nil)))
+           (xae-cli-parse (cdr rem) mode eval-file (car rem) args-str raw-flag eval-expr dist-args contracts)
+           (vec 'err "Missing fn for --call")))
         ((equal a "--args")
          (if (pairp rem)
-           (xae-cli-parse (cdr rem) mode eval-file call-fn (car rem) raw-flag eval-expr dist-args)
-           (vec 'err "Missing sexp for --args" nil nil nil nil nil)))
+           (xae-cli-parse (cdr rem) mode eval-file call-fn (car rem) raw-flag eval-expr dist-args contracts)
+           (vec 'err "Missing sexp for --args")))
         ((equal a "--eval")
          (if (pairp rem)
-           (xae-cli-parse (cdr rem) 'eval-expr eval-file call-fn args-str raw-flag (car rem) dist-args)
-           (vec 'err "Missing expr for --eval" nil nil nil nil nil)))
+           (xae-cli-parse (cdr rem) 'eval-expr eval-file call-fn args-str raw-flag (car rem) dist-args contracts)
+           (vec 'err "Missing expr for --eval")))
         ((equal a "--dist-node2")
          (if (and (pairp rem) (pairp (cdr rem)) (pairp (cddr rem)))
            (xae-cli-parse (cdr (cddr rem)) 'dist-node2 eval-file call-fn args-str raw-flag eval-expr
-                          (list (car rem) (cadr rem) (nth 2 rem)))
-           (vec 'err "Missing args for --dist-node2" nil nil nil nil nil)))
+                          (list (car rem) (cadr rem) (nth 2 rem)) contracts)
+           (vec 'err "Missing args for --dist-node2")))
         (t
-         (vec 'err (cat "Unknown CLI option: " a) nil nil nil nil nil))))))
+         (vec 'err (cat "Unknown CLI option: " a)))))))
 
 ;; Prints an evaluation result either raw (for strings under --raw) or formatted via xae-format-sexp.
 (def xae-print-result (val raw-flag) !io
@@ -11866,18 +11881,12 @@
     (print val)
     (print (xae-format-sexp val))))
 
-;; Scans the CLI argument list for an exact flag token (e.g. --check-contracts).
-(def xae-cli-has-flag ((argv xae-str-list) (flag str)) -> bool
-  (xae-list-any-p (lambda (a) (equal a flag)) argv))
-
 ;; Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
-(def xae-cli-eval-file (path call-fn args-str raw-flag) (!io !fs !net !exec !actors !jit !try)
+(def xae-cli-eval-file (path call-fn args-str raw-flag (contracts bool)) (!io !fs !net !exec !actors !jit !try)
   (if (null (sys-stat path))
     (progn (print "Error: file not found:" path) 1)
     (let ((src (read-file path))
-          (env (if (xae-cli-has-flag (cdr (sys-argv)) "--check-contracts")
-                 (xae-make-env-ct)
-                 (xae-make-env))))
+          (env (if contracts (xae-make-env-ct) (xae-make-env))))
       (bind (load-ok load-val env1) (xae-try-run-ex src env)
         (cond
           ((not load-ok) (progn (print "LispError:" load-val) 1))
@@ -11892,26 +11901,28 @@
                    (progn (xae-print-result (cdr call-r) raw-flag) 0)))))))))))
 
 ;; Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
-(def xae-cli-eval-expr (src raw-flag) (!io !fs !net !exec !actors !jit !try)
-  (let* ((env (if (xae-cli-has-flag (cdr (sys-argv)) "--check-contracts")
-                (xae-make-env-ct)
-                (xae-make-env)))
+(def xae-cli-eval-expr (src raw-flag (contracts bool)) (!io !fs !net !exec !actors !jit !try)
+  (let* ((env (if contracts (xae-make-env-ct) (xae-make-env)))
          (r (xae-try-run src env)))
     (if (car r)
       (progn (xae-print-result (cdr r) raw-flag) 0)
       (progn (print "LispError:" (cdr r)) 1))))
 
+;; Returns the canonical CLI usage line for alien-eval.
+(def xae-usage-line () -> str
+  "Usage: alien-eval --self-test | --eval-file <path> [--call <fn>] [--args <sexp>] [--raw] [--check-contracts] | --eval <expr> [--raw] [--check-contracts] | --help")
+
 ;; Standalone CLI entry point for alien-eval dispatching self-test, file/expr evaluation, distributed test worker, and help.
 (def xa-cli-main () (!io !fs !net !exec !actors !jit !try)
-  (let* ((cfg (xae-cli-parse (cdr (sys-argv)) nil nil nil nil nil nil nil))
+  (let* ((cfg (xae-cli-parse (cdr (sys-argv)) nil nil nil nil nil nil nil nil))
          (mode (at cfg 0)))
     (cond
       ((eq mode 'self-test)
        (xae-run-self-test))
       ((eq mode 'eval-file)
-       (xae-cli-eval-file (at cfg 1) (at cfg 2) (at cfg 3) (at cfg 4)))
+       (xae-cli-eval-file (at cfg 1) (at cfg 2) (at cfg 3) (at cfg 4) (at cfg 7)))
       ((eq mode 'eval-expr)
-       (xae-cli-eval-expr (at cfg 5) (at cfg 4)))
+       (xae-cli-eval-expr (at cfg 5) (at cfg 4) (at cfg 7)))
       ((eq mode 'dist-node2)
        (let ((da (at cfg 6)))
          (xae-run-dist-node2 (nth 0 da) (nth 1 da) (nth 2 da))))
@@ -11919,8 +11930,8 @@
        (print "Error:" (at cfg 1))
        1)
       ((eq mode 'help)
-       (print "Usage: alien-eval --self-test | --eval-file <path> [--call <fn>] [--args <sexp>] [--raw] | --eval <expr> | --help")
+       (print (xae-usage-line))
        0)
       (t
-       (print "Usage: xa_eval_ext --self-test | --eval-file <path> [--call <fn>] [--args <sexp>] [--raw] | --eval <expr>")
+       (print (xae-usage-line))
        1))))

@@ -2054,7 +2054,7 @@ def xav_static_data_tag_p(lbl, tag: int, code_lbls: XaiStrSet) -> bool:
         else:
             return None
 
-# Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants — not xg_* globals)
+# Known non-fixnum mov-rrip data labels (symbols, empty string, bigints, quoted constants; not xg_* globals)
 def xav_rrip_nonfx_lbl_p(lbl):
     return ((True if al_equal(lbl, "rt_val_t") else (True if al_equal(lbl, "rt_val_empty_str") else al_or(xav_str_starts_with_p(lbl, "xsym_"), lambda: al_or(xav_str_starts_with_p(lbl, "xbig_"), lambda: al_or(xav_str_starts_with_p(lbl, "xq_"), lambda: al_or(xav_str_contains_p(lbl, "_xsym_"), lambda: al_or(xav_str_contains_p(lbl, "_xbig_"), lambda: xav_str_contains_p(lbl, "_xq_")))))))) if stringp(lbl) else None)
 
@@ -2925,7 +2925,7 @@ def xav_fmt_ir_loop(insts: list[Any], acc: XaiStrList) -> str:
     else:
         return xav_fmt_ir_loop(tail(insts), cons(xav_fmt_inst_args(head(insts), None), acc))
 
-# Exhaustive generator helpers (all 139 opcodes, tricky REX/ModRM/SIB/VEX edge cases!)
+# Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
 # Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 def xav_gen_mov_rm_mr_disps(base: int, disps: XaiIntList, acc: list[Any]) -> list[Any]:
     if (disps is None):
@@ -3159,8 +3159,8 @@ def xav_gen_r5_ops(ccs: XaiStrList, a0: list[Any]) -> list[Any]:
     __th_28 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_27)
     return xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_28)
 
-# Build exhaustive executable IR covering ALL 109 executable opcodes (0..45, 51..113)
-# plus the R5 opcodes 140..150 and indexed-with-displacement forms (40..45, 120, 148)
+# Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+# reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 def xav_build_enc_code_ir() -> list[Any]:
     ccs = ["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"]
     tricky_bases = [0, 3, 4, 5, 8, 12, 13, 15]
@@ -3251,7 +3251,7 @@ def xav_build_enc_code_ir() -> list[Any]:
     a_77 = xav_push_insts(a_76, 21(), 0(".Lfar"))
     return reverse(a_77)
 
-# Build IR for xa-check-enc-sizes covering ALL 139 opcodes 0..138 (adds data pseudos 46..50!)
+# Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
 def xav_build_enc_all114_ir() -> list[Any]:
     tail_2: list[Any] = [[50], [46, 123456789], [47, "_start"], [48, "hello_alien"], [49, 13], [50], [51]]
     return xav_append_fast(xav_build_enc_code_ir(), tail_2)
@@ -6334,7 +6334,7 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
 # Print CLI usage and option descriptions for alien-ir-verify.
 # !caps: !io
 def xav_print_help():
-    print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 139+R5-Opcode Encoder Cross-Checker")
+    print("Alien Pure Native Live IR + AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
     print("")
     print("Usage: alien-ir-verify [options]")
     print("  --file <aln>        Dump & verify live IR (-O1 & -O2; or AIR/MIR with --air) of a .aln file")
@@ -6344,7 +6344,7 @@ def xav_print_help():
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-    print("  --self-test         Run legacy (4x2 + 75 neg), AIR/MIR (4x2+3xO2 + 63 neg) & encoder cross-check")
+    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check")
     print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
     print("  --verbose, -v       Print per-target verification details")

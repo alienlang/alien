@@ -11560,13 +11560,31 @@ export function xaBeX64JitRwIns(ins: unknown, jc: unknown, nextId: unknown, venM
   }
 }
 
-/** Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev). */
+/** Rewrite normalized function IR, threading veneer state only for opcodes with possible external references. */
 export function xaBeX64JitRwLoop(insts: unknown, jc: unknown, nextId: unknown, venMap: unknown, venRev: unknown, acc: unknown): unknown {
   if ((insts === null)) {
     return [reverse(acc), nextId, venMap, venRev];
   } else {
-    const r = xaBeX64JitRwIns(head(insts), jc, nextId, venMap, venRev, acc);
-    return xaBeX64JitRwLoop(tail(insts), jc, nth(1n, r), nth(2n, r), nth(3n, r), nth(0n, r));
+    const ins = head(insts);
+    switch (head(ins)) {
+      case 5n:
+      case 6n:
+      case 7n:
+      case 8n:
+      case 9n:
+      case 15n:
+      case 16n:
+      case 17n:
+      case 47n:
+      {
+        const r = xaBeX64JitRwIns(ins, jc, nextId, venMap, venRev, acc);
+        return xaBeX64JitRwLoop(tail(insts), jc, nth(1n, r), nth(2n, r), nth(3n, r), nth(0n, r));
+      }
+      default:
+      {
+        return xaBeX64JitRwLoop(tail(insts), jc, nextId, venMap, venRev, cons(ins, acc));
+      }
+    }
   }
 }
 

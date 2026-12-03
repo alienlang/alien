@@ -908,10 +908,10 @@
     (print " \\     /")
     (print "  `- -'")
     (print "")
-    (print "Usage: xa_cli [options]")
+    (print "Usage: alien [options]")
     (print "")
     (print "Modes:")
-    (print "  --assemble [dir]          Assemble 15 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+    (print "  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln")
     (print "  --file <path>             Input .aln source file to compile or extract")
     (print "  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     (print "  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -943,7 +943,8 @@
     (print "                            Configure git diff.alien.textconv + .gitattributes for Alien files")
     (print "")
     (print "Backend & Output:")
-    (print "  --backend <elf|gas|air|air-m4b>  Backend: elf (default), gas, air, or air-m4b")
+    (print "  --backend <elf|gas|air|air-m4a|air-m4b>")
+    (print "                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
     (print "  --target <x86-64-linux|aarch64-linux>")
     (print "                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
     (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
@@ -962,10 +963,11 @@
     (print "  --opt-laws <path>         Custom agent rewrite laws file for --opt")
     (print "  --opt-stats               Pass --stats to alien-opt and print OPT summary before compile")
     (print "  --opt-bin <path>          Path to native alien-opt binary")
-    (print "  --out, --lean-out <path>  Output .lean path for --lean (default: stdout)")
+    (print "  --out, --lean-out, --render-out <path>")
+    (print "                            Output path for --lean, --render, --expand-macros, --emit-air* (default: stdout)")
     (print "  --module, --lean-module <Name>")
     (print "                            Lean 4 namespace name for --lean (default: AlienExtracted)")
-    (print "  --stats                   Print LEAN stats summary in --lean mode")
+    (print "  --stats                   Print stats summary in --lean or --render mode")
     (print "  --lean-bin <path>         Path to native alien-lean binary")
     (print "  --verify-bin <path>       Path to native alien-verify binary")
     (print "  --annotate                Include original Alien signature comments in --render output")
@@ -985,10 +987,10 @@
     (print "  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)")
     (print "  --max-steps <N>           Sandbox step limit (default: 1000000)")
     (print "  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
-    (print "  --xao-cache <dir>         Incremental .xao object cache via native xa_xao_linker")
+    (print "  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)")
     (print "  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache")
     (print "  --lib-dir <dir>           Additional trusted search root for (import ...) modules")
-    (print "  --xao-linker <path>       Path to native xa_xao_linker binary")
+    (print "  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary")
     (print "  --workers <N>             Parallel compile workers for --xao-cache")
     (print "  --compiler, --native-compiler <path>")
     (print "                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
@@ -1314,8 +1316,6 @@
          (xac-parse-args-loop rest (put opts "profile" t)))
         ((equal a "--profile-json")
          (xac-parse-args-loop rest (put (put opts "profile" t) "profile-json" t)))
-        ((equal a "--recompile")
-         (xac-parse-args-loop rest (put opts "recompile" t)))
         ((equal a "--")
          (if (null rest)
            (cons t opts)
@@ -1488,7 +1488,7 @@
               (sh-def "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"")
               (sh-chk (if create-p
                         (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
-                        (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\"")))
+                        (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")))
               (ex (if (null d)
                     (sys-exec (list "/bin/sh" "-c" (cat sh-def "; " sh-chk)) "")
                     (sys-exec (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " sh-chk) "_" d) "")))
@@ -1503,7 +1503,8 @@
 
 ;; Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 (def xac-check-daemon-sock ((ddir str) (sock str)) -> str !exec
-  (let* ((sh-cmd "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1")
+  (let* ((sh-cmd "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me
+$me\" ] || exit 2; exit 0; fi; exit 1")
          (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" ddir sock) ""))
          (rc (nth 0 ex)))
     (cond
@@ -1576,8 +1577,8 @@
           3
           (progn (print reply) 0))))))
 
-;; Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards.
-(def xac-ux-rpc ((sock str) (req-str str) (deadline str) (wait-ms str)) -> (xac-Result str) !exec
+;; Keep the watchdog and the running executable, resolving its procfs path without a shell when possible.
+(def xac-ux-rpc ((sock str) (req-str str) (deadline str) (wait-ms str)) -> (xac-Result str) (!fs-ro !exec)
   (cond
     ((or (xac-has-bad-ctrl-p req-str)
          (xac-str-contains-p req-str "\n")
@@ -1586,12 +1587,16 @@
     ((fx> (len req-str) 65535)
      (cons nil "daemon request too large"))
     (t
-     (let* ((ex (sys-exec
-                  (list "/bin/sh" "-c"
-                    "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\""
-                    "_" deadline sock wait-ms)
-                  (cat req-str "\n")))
-            (rc (car ex)))
+       (let* ((self (sys-readlink "/proc/self"))
+              (ex (sys-exec
+                    (if (and self (xac-pos-uint-str self))
+                      (list "/usr/bin/timeout" "--kill-after=0.1s" deadline
+                            (cat "/proc/" self "/exe") "--internal-daemon-rpc" sock wait-ms)
+                      (list "/bin/sh" "-c"
+                        "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\""
+                        "_" deadline sock wait-ms))
+                    (cat req-str "\n")))
+              (rc (car ex)))
        (cond
          ((fx= rc 0)
           (let ((out (cadr ex)))
@@ -1601,7 +1606,7 @@
          (t (cons nil "daemon closed connection or timed out")))))))
 
 ;; Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit).
-(def xac-ux-rpc-control ((sock str) (req str)) -> (xac-Result str) !exec
+(def xac-ux-rpc-control ((sock str) (req str)) -> (xac-Result str) (!fs-ro !exec)
   (xac-ux-rpc sock req "0.5s" "500"))
 
 ;; Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
@@ -1610,13 +1615,16 @@
          (fingerprint (xac-trim (cadr ex))))
     (if (and (fx= (car ex) 0) (fx> (len fingerprint) 0)) fingerprint nil)))
 
-;; Query the running daemon's (identity) and confirm it matches the selected compiler fingerprint.
-(def xac-daemon-matches-p ((sock str) (fingerprint str)) -> bool !exec
-  (let ((r (xac-ux-rpc-control sock "(identity)")))
-    (and (car r) (equal (cdr r) (cat "PONG " fingerprint)))))
+;; Compare an identity RPC reply with the selected compiler fingerprint.
+(def xac-daemon-identity-matches-p ((reply (xac-Result str)) (fingerprint str)) -> bool
+  (and (car reply) (equal (cdr reply) (cat "PONG " fingerprint))))
+
+;; Confirm the selected compiler fingerprint before sending a build request.
+(def xac-daemon-matches-p ((sock str) (fingerprint str)) -> bool (!fs-ro !exec)
+  (xac-daemon-identity-matches-p (xac-ux-rpc-control sock "(identity)") fingerprint))
 
 ;; Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
-(def xac-wait-daemon-loop ((ddir str) (sock str) (fingerprint str) (tries i64)) -> bool !exec
+(def xac-wait-daemon-loop ((ddir str) (sock str) (fingerprint str) (tries i64)) -> bool (!fs-ro !exec)
   (let ((st (xac-check-daemon-sock ddir sock)))
     (cond
       ((equal st "ok")
@@ -1675,7 +1683,7 @@
   (if (equal entry "xa-unix-daemon-serve-air") "air-m4b" "elf"))
 
 ;; Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
-(def xac-daemon-flavor ((sock str)) -> str !exec
+(def xac-daemon-flavor ((sock str)) -> str (!fs-ro !exec)
   (let ((r (xac-ux-rpc-control sock "(flavor)")))
     (if (and (car r) (xac-starts-with-p (cdr r) "FLAVOR "))
       (sub (cdr r) 7 (len (cdr r)))
@@ -1692,7 +1700,26 @@
       ((xac-wait-daemon-loop ddir sock fingerprint 40) (cons t nil))
       (t (cons nil "compile daemon failed to report its compiler identity")))))
 
-;; Under the start lock, verify socket trust and either reuse a matching daemon or launch a fresh `entry` daemon.
+;; The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
+(def xac-daemon-socket-id ((sock str)) -> any !exec
+  (let ((r (sys-exec (list "/usr/bin/stat" "-c" "%d:%i:%u:%f" "--" sock) "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; A failed unix-connect conflates several errors. Also require the trusted inode to have no
+;; bound socket in the kernel table (including a daemon that has bound but not called listen).
+(def xac-reap-stale-daemon-sock ((sock str) (socket-id str)) -> bool !exec
+  (let* ((cmd (cat "set -eu; PATH=/usr/bin:/bin; "
+                   "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; "
+                   "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; "
+                   "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; "
+                   "while IFS= read -r p; do case \"$p\" in "
+                   "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; "
+                   "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n"
+                   "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\""))
+         (ex (sys-exec (list "/bin/sh" "-c" cmd "_" sock (xac-trim socket-id)) "")))
+    (fx= (car ex) 0)))
+
+;; Under the start lock, reuse a matching daemon or replace only a confirmed stale socket.
 (def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str) (entry str)) -> (xac-Result any) (!fs !exec)
   (let ((sock-st (xac-check-daemon-sock ddir sock)))
     (cond
@@ -1700,14 +1727,21 @@
        (cons nil "untrusted daemon socket ownership or symlink"))
       ((equal sock-st "missing")
        (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
-      ((xac-daemon-matches-p sock fingerprint)
-       (let ((fl (xac-daemon-flavor sock)))
-         (if (equal fl (xac-entry-flavor entry))
-           (cons t nil)
-           (cons nil (cat "running daemon serves --backend " fl "; use --daemon-stop before starting a --backend "
-                          (xac-entry-flavor entry) " daemon")))))
       (t
-       (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)")))))
+       (let* ((socket-id (xac-daemon-socket-id sock))
+              (reply (xac-ux-rpc-control sock "(identity)")))
+         (cond
+           ((xac-daemon-identity-matches-p reply fingerprint)
+            (let ((fl (xac-daemon-flavor sock)))
+              (if (equal fl (xac-entry-flavor entry))
+                (cons t nil)
+                (cons nil (cat "running daemon serves --backend " fl "; use --daemon-stop before starting a --backend "
+                               (xac-entry-flavor entry) " daemon")))))
+           ((and (null (car reply)) (equal (cdr reply) "daemon not running")
+                 socket-id (xac-reap-stale-daemon-sock sock socket-id))
+            (xac-launch-daemon ddir sock pidfile compiler fingerprint entry))
+           (t
+            (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)"))))))))
 
 ;; Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
 (def xac-do-daemon-start ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
@@ -1937,7 +1971,7 @@
   (or (equal b "air") (equal b "air-m4a") (equal b "air-m4b")))
 
 ;; Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air, --backend air-m4a, aarch64 + air-m4b,
-;; -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO6 objects).
+;; -O2, --shake, --profile, --trace) unsupported by XAO linker mode (`--backend air-m4b` links x86-64 AIR XAO7 objects).
 (def xac-unsupported-xao-flags-err ((opts xac-Opts) (mode str)) -> any
   (let ((sec-err (xac-unsupported-sec-flags-err opts mode))
         (b (get opts "backend")))
@@ -1945,7 +1979,7 @@
       ((not (null sec-err)) sec-err)
       ((get opts "no-typecheck") (cat mode " does not support --no-typecheck"))
       ((equal b "air")
-       (cat mode " does not support --backend air (use --backend air-m4b for portable AIR XAO6 or --backend elf for legacy XAO)"))
+       (cat mode " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)"))
       ((equal b "air-m4a") (cat mode " does not support --backend " b))
       ((and (xac-a64-target-p opts) (equal b "air-m4b"))
        (cat mode " does not support --target aarch64-linux with --backend " b))
@@ -3350,12 +3384,19 @@
 ;; `strict` (whole-program build, one flat scope) also rejects private `def-` collisions; XAO builds give every file its
 ;; own scope for private helpers (a private helper may shadow a public name of another file inside its own unit), so only
 ;; two PUBLIC definitions of one name in different files are an error there.
-;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form, or nil for other forms.
+;; Extract (name . is-public) from a top-level def/defun/def-/defun-local form (plain or generic), or nil for other forms.
 (def xac-dup-def-name ((f any)) -> any
-  (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (symbolp (nth 1 f))
+  (if (and (pairp f) (pairp (cdr f)) (symbolp (car f))
            (or (equal (str (car f)) "def") (equal (str (car f)) "defun")
                (equal (str (car f)) "def-") (equal (str (car f)) "defun-local")))
-    (cons (str (nth 1 f)) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
+    (let* ((hdr (nth 1 f))
+           (nm (cond
+                 ((symbolp hdr) hdr)
+                 ((and (pairp hdr) (symbolp (car hdr))) (car hdr))
+                 (t nil))))
+      (if nm
+        (cons (str nm) (or (equal (str (car f)) "def") (equal (str (car f)) "defun")))
+        nil))
     nil))
 
 ;; Scan one file's top-level forms for cross-file duplicate definitions under strict or public-only rules.
@@ -3757,28 +3798,6 @@
 (def xac-ascii-tolower ((c i64)) -> i64
   (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
 
-;; Conservative pre-check: any case-insensitive occurrence of "import" anywhere in the text (inside strings, comments or
-;; |...| too), OR any `|` / `\` character (which can spell "import" as |i\mport| or |import|), forces the full parse.
-;; Never misses an import form, whatever the lexical context.
-;; Test whether the 6 bytes at index i spell 'import' case-insensitively.
-(def xac-import-at-p ((s str) (i i64) (n i64)) -> bool
-  (and (fx<= (fx+ i 6) n)
-       (fx= (xac-ascii-tolower (at s i)) 105)
-       (fx= (xac-ascii-tolower (at s (fx+ i 1))) 109)
-       (fx= (xac-ascii-tolower (at s (fx+ i 2))) 112)
-       (fx= (xac-ascii-tolower (at s (fx+ i 3))) 111)
-       (fx= (xac-ascii-tolower (at s (fx+ i 4))) 114)
-       (fx= (xac-ascii-tolower (at s (fx+ i 5))) 116)))
-
-;; Scan source text for any potential import form or '|'/'\' escape that requires full parsing.
-(def xac-may-have-import-loop ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) nil)
-    ((xac-import-at-p s i n) t)
-    ((fx= (at s i) 124) t)
-    ((fx= (at s i) 92) t)
-    (t (xac-may-have-import-loop s (fx+ i 1) n))))
-
 ;; Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token.
 (def xac-match-defmacro-at-p ((s str) (i i64) (n i64)) -> bool
   (and (fx<= (fx+ i 8) n)
@@ -4112,9 +4131,23 @@
                            (if (null out-p) (xac-forward-io out-txt err) nil)
                            0))))))))))))))
 
-;; Return true if source text could contain an (import ...) form and therefore requires AST import scanning.
+;; Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source.
+(def xac-find-import-case ((s str) (i i64) (last i64) (lead i64)) -> bool
+  (let ((p (bytes-find-byte s i lead)))
+    (and (fx>= p 0) (fx<= p last)
+         (or (and (fx= (fxand (bytes-u32-at s p) 3755991007) 1330662729) ;; IMPO
+                  (fx= (fxand (bytes-u32-at s (fx+ p 2)) 3755991007) 1414680400)) ;; PORT
+             (xac-find-import-case s (fx+ p 1) last lead)))))
+
+;; Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 (def xac-may-have-import-p ((s any)) -> bool
-  (if (null s) nil (xac-may-have-import-loop s 0 (len s))))
+  (and (not (null s))
+       (or (fx>= (bytes-find-byte s 0 124) 0)
+           (fx>= (bytes-find-byte s 0 92) 0)
+           (fx>= (string-find s "import" 0) 0)
+           (let ((last (fx- (len s) 6)))
+             (or (xac-find-import-case s 0 last 73)
+                 (xac-find-import-case s 0 last 105))))))
 
 ;; Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
 (def xac-mod-seg-start-p ((c i64)) -> bool
@@ -6471,6 +6504,9 @@
   (let* ((e1 (xac-rc-check-all (xac-rc-snippets) 0))
          (imp-ok (and (xac-may-have-import-p "(def a () '|\"|) (import m)")
                       (xac-may-have-import-p "(def a () '|;|) (IMPORT m)")
+                      (xac-may-have-import-p "(ImPoRt m)")
+                      (xac-may-have-import-p "(|i\\mport| m)")
+                      (xac-may-have-import-p "\\")
                       (not (xac-may-have-import-p "(def a () 1)"))))
          (args-ok (and (car (xac-validate-args ""))
                        (car (xac-validate-args "  "))
@@ -6493,7 +6529,12 @@
                             nil))
                       (p2 (xa-try (lambda () (parse-lisp b2)))))
                  (and (eq (at p1 0) 'ok) (fx= (len (at p1 1)) 3)
-                      (eq (at p2 0) 'ok) (fx= (len (at p2 1)) 2)))))
+                      (eq (at p2 0) 'ok) (fx= (len (at p2 1)) 2))))
+         (dup-ok (let* ((f1 (cdr (xac-parse-lisp "(def (gid a) ((x a)) -> a x)")))
+                        (f2 (cdr (xac-parse-lisp "(def (gid a) ((x a)) -> a x)")))
+                        (s1 (xac-dup-scan-forms f1 "a.aln" (map) nil))
+                        (r2 (if (mapp s1) (xac-dup-scan-forms f2 "b.aln" s1 nil) "")))
+                   (and (stringp r2) (fx>= (string-find r2 "Duplicate definition of gid" 0) 0)))))
     (progn
       (if (null cp)
         (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
@@ -6503,7 +6544,8 @@
       (print (cat (if imp-ok "[PASS] " "[FAIL] ") "import-prescan sees import after |...| tokens"))
       (print (cat (if b-ok "[PASS] " "[FAIL] ") "bundle-concat strips per-file byte-0 shebangs safely"))
       (print (cat (if args-ok "[PASS] " "[FAIL] ") "--args accepts one proper list"))
-      (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok) 0 1))))
+      (print (cat (if dup-ok "[PASS] " "[FAIL] ") "dup-scan detects cross-file generic (def (f a) ...) duplicates"))
+      (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok dup-ok) 0 1))))
 
 ;; Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 (def xac-no-typecheck-conflict-err ((opts xac-Opts)) -> any

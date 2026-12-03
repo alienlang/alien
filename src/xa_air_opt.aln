@@ -244,12 +244,13 @@
 
 ;; Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
 (def xa-air-opt-pmap-put ((pm vec) (k str) v) -> vec
-  (let ((m (vec-ref pm 0)))
-    (if (has m k)
-      pm
-      (let* ((nm (put m k v))
-             (nlog (vec k nm (vec-ref pm 1))))
-        (vec nm nlog (fx+ (vec-ref pm 2) 1))))))
+  (if (has (vec-ref pm 0) k) pm (xa-air-opt-pmap-add pm k v)))
+
+;; Extends a persistent scalar map when the caller already proved the key absent.
+(def xa-air-opt-pmap-add ((pm vec) (k str) v) -> vec
+  (let* ((nm (put (vec-ref pm 0) k v))
+         (nlog (vec k nm (vec-ref pm 1))))
+    (vec nm nlog (fx+ (vec-ref pm 2) 1))))
 
 ;; Intersects delta keys modified since the LCA of two persistent scalar maps.
 (def xa-air-opt-pmap-inter-delta ((k1s xa-air-opt-str-list) (k2m xa-air-opt-str-set) (seen xa-air-opt-str-set) (m1 map) (m2 map) (acc vec)) -> vec
@@ -500,7 +501,9 @@
            (bname (xa-air-blk-name blk0))
            (bparams (xa-air-blk-params blk0))
            (insts (xa-air-blk-insts blk0))
-           (nblk (xa-air-mk-blk b bname bparams insts (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))
+           (nblk (if (fx= (xa-air-blk-id blk0) b)
+                   blk0
+                   (xa-air-mk-blk b bname bparams insts (xa-air-blk-term blk0) (xa-air-blk-attrs blk0))))
            (nblkidx (put blkidx bname b))
            (stp (xa-air-opt-reg-params-vt bparams b valtbl valord-rev vid))
            (sti (xa-air-opt-reg-insts-vt insts 0 (vec-len insts) b
@@ -712,16 +715,18 @@
       (xa-air-opt-rebuild-fn fn (nth 0 pr)))))
 
 ;; Effect-safe DCE (shared between H and L)
-;; Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
-;; (conservatively returning all effect bits 511 for unrecognized opcodes).
+;; Computes an instruction's effects using the descriptor already looked up by the caller.
+(def xa-air-opt-inst-eff-with-info ((inst list) (info list)) -> i64
+  (let ((attrs (xa-air-inst-attrs inst))
+        (op-eff (xa-air-v-op-eff info)))
+    (if (null attrs)
+      op-eff
+      (fxor op-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil))))))
+
+;; Computes base and explicit effects; unknown opcodes conservatively have every effect.
 (def xa-air-opt-inst-eff-mask ((inst list)) -> i64
-  (let* ((op (xa-air-inst-op inst))
-         (info (xa-air-op-info op)))
-    (if (null info)
-      511
-      (let* ((op-eff (xa-air-v-op-eff info))
-             (aeres (xa-air-v-attr-eff-mask (xa-air-inst-attrs inst) 0 nil)))
-        (fxor op-eff (cdr aeres))))))
+  (let ((info (xa-air-op-info (xa-air-inst-op inst))))
+    (if (null info) 511 (xa-air-opt-inst-eff-with-info inst info))))
 
 ;; Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
 (def xa-air-opt-protected-op-p ((opstr str)) -> bool
@@ -759,7 +764,7 @@
     ((has uses-m (xa-air-v-dst-name (car dsts))) nil)
     (t (xa-air-opt-all-dsts-unused-p (cdr dsts) uses-m))))
 
-;; Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list.
+;; Counts uses directly from a worklist, without projecting a second list of SSA names.
 (def xa-air-opt-count-uses-ops ((wl list) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (null wl)
     uses-m
@@ -771,15 +776,16 @@
           (cond
             ((eq tag 'var)
              (let* ((v (cadr op))
-                    (c0 (get uses-m v))
-                    (c (if (null c0) 1 (fx+ c0 1))))
-               (xa-air-opt-count-uses-ops rem (put uses-m v c))))
+                    (c0 (get uses-m v)))
+               (xa-air-opt-count-uses-ops rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
             ((eq tag 'blk-ref)
-             (xa-air-opt-count-uses-ops (xa-rev-prepend (nth 2 op) rem) uses-m))
+             (let ((args (nth 2 op)))
+               (xa-air-opt-count-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m)))
             ((eq tag 'sw-arm)
              (let ((bref (nth 2 op)))
                (if (and (pairp bref) (eq (car bref) 'blk-ref))
-                 (xa-air-opt-count-uses-ops (xa-rev-prepend (nth 2 bref) rem) uses-m)
+                 (let ((args (nth 2 bref)))
+                   (xa-air-opt-count-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m))
                  (xa-air-opt-count-uses-ops rem uses-m))))
             (t (xa-air-opt-count-uses-ops rem uses-m))))))))
 
@@ -841,23 +847,33 @@
                  (xa-air-opt-dec-uses-ops rem
                    (if (fx<= c 1) (del uses-m v) (put uses-m v (fx- c 1)))))))
             ((eq tag 'blk-ref)
-             (xa-air-opt-dec-uses-ops (xa-rev-prepend (nth 2 op) rem) uses-m))
+             (let ((args (nth 2 op)))
+               (xa-air-opt-dec-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m)))
             ((eq tag 'sw-arm)
              (let ((bref (nth 2 op)))
                (if (and (pairp bref) (eq (car bref) 'blk-ref))
-                 (xa-air-opt-dec-uses-ops (xa-rev-prepend (nth 2 bref) rem) uses-m)
+                 (let ((args (nth 2 bref)))
+                   (xa-air-opt-dec-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m))
                  (xa-air-opt-dec-uses-ops rem uses-m))))
             (t (xa-air-opt-dec-uses-ops rem uses-m))))))))
 
 ;; Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
+;; Skips the untouched suffix until the first deletion, then builds only the shortened vector.
 (def xa-air-opt-dce-filter-rev ((insts vec) (i i64) (uses-m xa-air-opt-use-map) (acc list) (changed bool)) -> list
   (if (fx< i 0)
     (list (if changed (xa-air-list-to-vec acc) insts) uses-m changed)
     (let ((ins (vec-ref insts i)))
       (if (xa-air-opt-dce-droppable-p ins uses-m)
         (xa-air-opt-dce-filter-rev insts (fx- i 1)
-          (xa-air-opt-dec-uses-ops (xa-air-inst-args ins) uses-m) acc t)
-        (xa-air-opt-dce-filter-rev insts (fx- i 1) uses-m (cons ins acc) changed)))))
+          (xa-air-opt-dec-uses-ops (xa-air-inst-args ins) uses-m)
+          (if changed acc (xa-air-opt-dce-copy-suffix insts (fx+ i 1) (fx- (vec-len insts) 1) nil)) t)
+        (xa-air-opt-dce-filter-rev insts (fx- i 1) uses-m (if changed (cons ins acc) nil) changed)))))
+
+;; Copies the already-checked suffix only when a DCE deletion requires a new vector.
+(def xa-air-opt-dce-copy-suffix ((insts vec) (start i64) (i i64) (acc list)) -> list
+  (if (fx< i start)
+    acc
+    (xa-air-opt-dce-copy-suffix insts start (fx- i 1) (cons (vec-ref insts i) acc))))
 
 ;; Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
 (def xa-air-opt-dce-rev-rpo-blks ((rev-rpo xa-air-opt-int-list) (blocks vec) (uses-m xa-air-opt-use-map) (blks-m map) (changed bool)) -> list
@@ -3172,10 +3188,9 @@
          (blkidx0 (xa-air-fn-blkidx fn))
          (fr (xa-air-opt-h-facts-with-rpo blocks0 blkidx0))
          (rr0 (nth 2 fr))
-         (rpo0 (if (null rr0) nil (car rr0)))
-         (gv (xa-air-opt-gvn (nth 0 fr) blkidx0 rpo0 t (xa-air-fn-valtbl fn)))
-         (cr (xa-air-opt-h-cfold-with-rpo (nth 0 gv) blkidx0 rpo0))
-         (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx0 (if (or (cdr cr) (nth 2 gv)) nil rr0)))
+         (gv (xa-air-opt-gvn (nth 0 fr) blkidx0 rr0 t (xa-air-fn-valtbl fn)))
+         (cr (xa-air-opt-h-cfold-with-rpo (nth 0 gv) blkidx0 (car rr0)))
+         (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx0 (if (cdr cr) nil (nth 3 gv))))
          (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
     (if (or (nth 1 fr) (nth 1 gv) (cdr cr) (nth 2 pr) (cdr dr))
       (xa-air-opt-rebuild-fn fn (car dr))
@@ -3500,7 +3515,7 @@
          (info (xa-air-op-info op)))
     (if (null info)
       t
-      (let ((eff (xa-air-opt-inst-eff-mask ins)))
+      (let ((eff (xa-air-opt-inst-eff-with-info ins info)))
         (or (xa-air-v-any-call-op-p opstr)
             (equal opstr "h.mv.call")
             (equal opstr "l.alloc.fill")
@@ -4466,7 +4481,7 @@
     (if (null info)
       t
       (let* ((flags (xa-air-v-op-flags info))
-             (eff (xa-air-opt-inst-eff-mask ins)))
+             (eff (xa-air-opt-inst-eff-with-info ins info)))
         (or (not (fx= (fxand eff 508) 0))
             (not (fx= (fxand flags 1001) 0))
             (xa-air-v-any-call-op-p opstr)
@@ -4599,9 +4614,8 @@
           nil))
       nil)))
 
-;; Detects a single-parameter conditional-branch join block (direct b1 br, or single-use val nil-test br)
-;; eligible for predecessor jump threading.
-(def xa-air-opt-l-cbr-target (blk uses-m)
+;; Finds a branch-join shape and its required single-use names before scanning any uses.
+(def xa-air-opt-l-cbr-candidate (blk)
   (let ((bid (xa-air-blk-id blk))
         (bname (xa-air-blk-name blk))
         (bparams (xa-air-blk-params blk))
@@ -4631,9 +4645,8 @@
                  (cname (xa-air-v-op-arg1 c-op))
                  (ni (vec-len insts)))
             (cond
-              ((and (fx= ni 0) (equal pty "b1") (equal cname p)
-                    (equal (get uses-m p) 1))
-               (list 'b1-direct t-ref f-ref))
+              ((and (fx= ni 0) (equal pty "b1") (equal cname p))
+               (cons (list 'b1-direct t-ref f-ref) (list p)))
               ((and (fx= ni 2) (equal pty "val"))
                (let* ((i0 (vec-ref insts 0))
                       (i1 (vec-ref insts 1))
@@ -4648,47 +4661,22 @@
                    (let* ((v1 (xa-air-v-dst-name (car d0s)))
                           (op1 (str (xa-air-inst-op i1)))
                           (eq7v (xa-air-opt-match-eq7-var op1 (xa-air-inst-args i1))))
-                     (if (and (equal eq7v v1)
-                              (equal (get uses-m p) 1)
-                              (equal (get uses-m v1) 1)
-                              (equal (get uses-m cname) 1))
-                       (list (if (equal op1 "l.eq") 'val-is-nil 'val-not-nil) t-ref f-ref)
+                     (if (equal eq7v v1)
+                       (cons (list (if (equal op1 "l.eq") 'val-is-nil 'val-not-nil) t-ref f-ref)
+                         (list p v1 cname))
                        nil))
                    nil)))
               (t nil)))
           nil))
       nil)))
 
-;; Fast pre-scan checking whether any block matches the exact local shape of a cbr-threading target
-;; (1-param b1-direct empty br or 2-inst val-nil-test br) so functions without one skip whole-fn use counting.
-(def xa-air-opt-l-has-cbr-cand-p (blocks b nb)
-  (if (fx>= b nb)
-    nil
-    (let* ((blk (vec-ref blocks b))
-           (bparams (xa-air-blk-params blk))
-           (insts (xa-air-blk-insts blk))
-           (ni (vec-len insts))
-           (term (xa-air-blk-term blk)))
-      (if (and (not (fx= (xa-air-blk-id blk) 0))
-               (pairp bparams) (null (cdr bparams))
-               (not (null term))
-               (equal (str (xa-air-term-op term)) "br")
-               (let ((battrs (xa-air-blk-attrs blk)))
-                 (and (not (xa-air-v-has-attr-p battrs "handler"))
-                      (not (xa-air-v-has-attr-p battrs "loop-header"))))
-               (or (and (fx= ni 0) (equal (str (xa-air-v-param-type (car bparams))) "b1"))
-                   (and (fx= ni 2)
-                        (equal (str (xa-air-v-param-type (car bparams))) "val")
-                        (let ((op0 (xa-air-inst-op (vec-ref insts 0))))
-                          (equal (if (stringp op0) op0 (str op0)) "l.val.bits"))
-                        (let* ((i1 (vec-ref insts 1))
-                               (op1 (xa-air-inst-op i1)))
-                          (not (null (xa-air-opt-match-eq7-var (if (stringp op1) op1 (str op1))
-                                       (xa-air-inst-args i1))))))))
-        t
-        (xa-air-opt-l-has-cbr-cand-p blocks (fx+ b 1) nb)))))
+;; Tests only the SSA names whose single-use status matters for a threading candidate.
+(def xa-air-opt-l-cbr-single-uses-p (names uses-m)
+  (or (null names)
+      (and (equal (get uses-m (car names)) 1)
+           (xa-air-opt-l-cbr-single-uses-p (cdr names) uses-m))))
 
-;; Classifies blocks into passthrough-jump (pt-m) and conditional-branch join (cbr-m) maps for jump threading.
+;; Shares a whole-function use count lazily across the structurally eligible branch joins.
 (def xa-air-opt-l-build-pt-cbr-maps (blocks b nb uses-m pt-m cbr-m)
   (if (fx>= b nb)
     (cons pt-m cbr-m)
@@ -4696,9 +4684,14 @@
            (bname (xa-air-blk-name blk))
            (pt (xa-air-opt-l-passthru-target blk))
            (npt (if (null pt) pt-m (put pt-m bname pt)))
-           (cbr (if (and (null pt) (not (null uses-m))) (xa-air-opt-l-cbr-target blk uses-m) nil))
-           (ncbr (if (null cbr) cbr-m (put cbr-m bname cbr))))
-      (xa-air-opt-l-build-pt-cbr-maps blocks (fx+ b 1) nb uses-m npt ncbr))))
+           (cand (if (null pt) (xa-air-opt-l-cbr-candidate blk) nil))
+           (nu (if (and (not (null cand)) (null uses-m))
+                 (xa-air-opt-count-uses-blks blocks 0 nb (map))
+                 uses-m))
+           (ncbr (if (and (not (null cand)) (xa-air-opt-l-cbr-single-uses-p (cdr cand) nu))
+                   (put cbr-m bname (car cand))
+                   cbr-m)))
+      (xa-air-opt-l-build-pt-cbr-maps blocks (fx+ b 1) nb nu npt ncbr))))
 
 ;; Scans a predecessor for selected booleans and local constants; resolves the truth of the given edge argument.
 (def xa-air-opt-l-scan-pred-selects (insts i n def-m sel-m arg-op)
@@ -4913,10 +4906,7 @@
 ;; Orchestrates AIR-L passthrough and boolean-select conditional jump threading, optionally skipping h.case scans.
 (def xa-air-opt-l-jump-thread-core-opt (blocks scan-insts-p)
   (let* ((nb (vec-len blocks))
-         (uses-m (if (xa-air-opt-l-has-cbr-cand-p blocks 0 nb)
-                   (xa-air-opt-count-uses-blks blocks 0 nb (map))
-                   nil))
-         (maps (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb uses-m (map) (map)))
+         (maps (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb nil (map) (map)))
          (pt-m (car maps))
          (cbr-m (cdr maps)))
     (if (and (fx= (map-len pt-m) 0) (fx= (map-len cbr-m) 0))
@@ -5138,9 +5128,11 @@
 (def xa-air-opt-gvn-def (dst facts)
   (list (xa-air-v-dst-name dst) (xa-air-v-dst-type dst) facts))
 
-;; Only predicate expressions take true/false facts from CFG edges.
-(def xa-air-opt-gvn-predicate-p (op)
-  (or (equal op "h.is") (equal op "h.null?") (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")))
+;; Copies an unchanged prefix into a reverse accumulator once GVN first edits a block.
+(def xa-air-opt-gvn-prefix (insts i end acc)
+  (if (fx>= i end)
+    acc
+    (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
 ;; Reuses an available definition or materializes a predicate whose outcome is known on this path.
 (def xa-air-opt-gvn-insts (insts i n av subst tests acc chg hi valtbl)
@@ -5153,9 +5145,9 @@
            (dsts (xa-air-inst-dsts ins))
            (facts (xa-air-inst-facts ins))
            (attrs (xa-air-inst-attrs ins))
-           (key (if (and (xa-air-opt-gvn-op-p op hi) (pairp dsts) (null (cdr dsts))
-                         (not (xa-air-v-has-fact-p facts "unique"))
-                         (not (xa-air-v-has-fact-p facts "young"))
+           (key (if (and (pairp dsts) (null (cdr dsts)) (xa-air-opt-gvn-op-p op hi)
+                         (or (null facts) (not (or (xa-air-v-has-fact-p facts "unique")
+                                                  (xa-air-v-has-fact-p facts "young"))))
                          (not (xa-air-opt-gvn-special-attrs-p attrs)))
                   (xa-air-opt-gvn-key op (xa-air-inst-args ins) hi valtbl)
                   nil))
@@ -5165,27 +5157,36 @@
       (if (null key)
         (let ((next (if (and av-nonempty (xa-air-opt-gvn-barrier-p op attrs))
                        (xa-air-opt-pmap-empty)
-                       av)))
-          (xa-air-opt-gvn-insts insts (fx+ i 1) n next subst tests (cons ins acc) sub-chg hi valtbl))
+                       av))
+              (nacc (cond (chg (cons ins acc))
+                          (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
+                          (t nil))))
+          (xa-air-opt-gvn-insts insts (fx+ i 1) n next subst tests nacc sub-chg hi valtbl))
         (let* ((dst (car dsts))
                (name (xa-air-v-dst-name dst))
                (hit (if av-nonempty (get av-m key) nil))
-               (pred (xa-air-opt-gvn-predicate-p op))
+               (pred (if hi (or (equal op "h.is") (equal op "h.null?"))
+                       (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult"))))
                (known (if (and pred av-nonempty) (nth 3 (get av-m (cat "?" key))) nil)))
           (cond
             ((not (null known))
              (let ((src (xa-air-inst-src ins))
-                   (truth (eq known 'true)))
+                   (truth (eq known 'true))
+                   (prefix (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                (xa-air-opt-gvn-insts insts (fx+ i 1) n av subst (put tests name known)
                  (cons (if hi (xa-air-opt-h-b1-fold-inst dsts src attrs truth)
-                              (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) acc) t hi valtbl)))
+                              (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) prefix) t hi valtbl)))
             ((and (pairp hit) (xa-air-type-eq-p (xa-air-v-dst-type dst) (nth 1 hit))
                   (or (null facts) (equal facts (nth 2 hit))))
              (xa-air-opt-gvn-insts insts (fx+ i 1) n av (put subst name (list 'var (car hit)))
-               tests acc t hi valtbl))
+               tests (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t hi valtbl))
             (t
-             (xa-air-opt-gvn-insts insts (fx+ i 1) n (xa-air-opt-pmap-put av key (xa-air-opt-gvn-def dst facts))
-               subst (if pred (put tests name key) tests) (cons ins acc) sub-chg hi valtbl))))))))
+             (let ((nacc (cond (chg (cons ins acc))
+                               (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
+                               (t nil))))
+               ;; Availability entries are always non-nil; don't probe the same key twice.
+               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-pmap-add av key (xa-air-opt-gvn-def dst facts)) av)
+                 subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl)))))))))
 
 ;; Applies branch outcome on just the corresponding edge, not when both arms go to the same block.
 (def xa-air-opt-gvn-in-edge (state bname)
@@ -5303,31 +5304,33 @@
       (xa-air-opt-gvn-preds-opt (cdr rpo) blocks blkidx p2 scan-insts-p))))
 
 ;; Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
-;; returns (blocks changed cfg-changed).
-(def xa-air-opt-gvn-opt (blocks blkidx rpo-opt hi valtbl has-hnd scan-body-p)
+;; returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
+(def xa-air-opt-gvn-opt (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p)
   (let ((nb (vec-len blocks)))
     (if (not (xa-air-opt-gvn-cands-blks-p blocks 0 nb 0 hi))
-      (list blocks nil nil)
-      (let* ((rpo (if (null rpo-opt) (car (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd)) rpo-opt))
+      (list blocks nil nil rr-opt)
+      (let* ((rr-in (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
+             (rpo (car rr-in))
              (pred-m (xa-air-opt-gvn-preds-opt rpo blocks blkidx (map) (or hi has-hnd scan-body-p))))
         (if (null pred-m)
-          (list blocks nil nil)
+          (list blocks nil nil rr-in)
           (let* ((rr (xa-air-opt-gvn-rpo-opt rpo blocks pred-m (map) (map) (map) (map) nil hi valtbl has-hnd))
                  (subst (nth 0 rr))
                  (edits (nth 1 rr)))
             (if (fx= (map-len edits) 0)
-              (list blocks nil nil)
+              (list blocks nil nil rr-in)
               (let* ((merged (xa-air-opt-h-merge-blks blocks 0 nb edits nil))
-                     (all-vis (fx= (xa-list-len rpo) nb)))
+                     (all-vis (fx= (xa-list-len rpo) nb))
+                     (cfg-chg (nth 2 rr)))
                 (list (if (or (fx= (map-len subst) 0) all-vis)
                         merged
                         (xa-air-opt-apply-subst-blks merged 0 nb subst nil))
-                  t (nth 2 rr))))))))))
+                  t cfg-chg (if cfg-chg nil rr-in))))))))))
 
-;; Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed).
-(def xa-air-opt-gvn (blocks blkidx rpo-opt hi valtbl)
+;; Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed rpo-pair).
+(def xa-air-opt-gvn (blocks blkidx rr-opt hi valtbl)
   (let ((nb (vec-len blocks)))
-    (xa-air-opt-gvn-opt blocks blkidx rpo-opt hi valtbl
+    (xa-air-opt-gvn-opt blocks blkidx rr-opt hi valtbl
       (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks 0 nb)) t)))
 
 ;; ============================================================================
@@ -5693,12 +5696,12 @@
          (sc-blkidx (nth 1 sc))
          (sc-chg (nth 2 sc))
          (sc-rr (nth 3 sc))
-         (gv (xa-air-opt-gvn-opt sc-blks sc-blkidx (if (null sc-rr) nil (car sc-rr)) nil valtbl0 has-hnd has-hcase))
+         (gv (xa-air-opt-gvn-opt sc-blks sc-blkidx sc-rr nil valtbl0 has-hnd has-hcase))
          (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core-opt (car gv) has-hcase) (cons (car gv) nil)))
          (need-pr (or (nth 2 gv) (cdr tr1)))
          (pr (if need-pr
                (xa-air-opt-prune-unreachable-with-rpo (car tr1) sc-blkidx nil)
-               (list (car tr1) sc-blkidx nil (if (null sc-rr) nil (car sc-rr)))))
+               (list (car tr1) sc-blkidx nil (nth 3 gv))))
          (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
@@ -5898,6 +5901,20 @@
          (fx= (xa-air-opt-st-count-op bad "h.clo.new") 1)
          (fx= (xa-air-opt-st-count-op mv "h.clo.new") 1)
          (fx= (xa-air-opt-st-count-op keep "h.clo.new") 1))))
+
+;; Checks that DCE preserves untouched vectors and copies a retained suffix in order after a deletion.
+(def xa-air-opt-st-dce-vector-p ()
+  (let* ((keep1 (xa-air-mk-inst '(("v1" "i64")) "l.add" '((imm-i 1) (imm-i 2)) nil nil nil))
+         (dead (xa-air-mk-inst '(("v2" "i64")) "l.add" '((imm-i 3) (imm-i 4)) nil nil nil))
+         (keep2 (xa-air-mk-inst '(("v3" "i64")) "l.add" '((imm-i 5) (imm-i 6)) nil nil nil))
+         (keep3 (xa-air-mk-inst '(("v4" "i64")) "l.add" '((imm-i 7) (imm-i 8)) nil nil nil))
+         (insts (vec keep1 dead keep2 keep3))
+         (uses (map "v1" 1 "v3" 1 "v4" 1))
+         (filtered (xa-air-opt-dce-filter-rev insts 3 uses nil nil))
+         (kept (xa-air-opt-dce-filter-rev insts 3 (put uses "v2" 1) nil nil)))
+    (and (equal (car filtered) (vec keep1 keep2 keep3))
+         (eq (car kept) insts)
+         (null (nth 2 kept)))))
 
 ;; End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 ;; inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
@@ -6510,6 +6527,7 @@
          (fn-eff-unpriv (if (xa-air-err-p eff-o) nil (xa-air-opt-st-find-fn (cdr eff-o) "f")))
          (checks
            (list
+             (xa-air-opt-st-check (xa-air-opt-st-dce-vector-p) "dce-vector-reuse")
              (xa-air-opt-st-check (not (null (car hver))) "h-verify")
              (xa-air-opt-st-check (and (not (null fn-hf)) (fx= (xa-air-opt-st-count-op fn-hf "h.check") 0)) "h-check-elided")
              (xa-air-opt-st-check (and (not (null fn-hf)) (fx= (vec-len (xa-air-fn-blocks fn-hf)) 3)) "h-dead-blk-pruned")

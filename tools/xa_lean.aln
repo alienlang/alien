@@ -13966,6 +13966,7 @@
       (if pass "diamond, mutual and self recursion in both declaration orders"
         "incorrect cycle membership"))))
 
+;; Regression suite covering R5 soundness fixes (match nil fallthrough, NaN equal/map guards, quoted #(...) vecs, and ->> parity).
 (def xal-st-r5-soundness () !io
   (let* ((src1 "(def match-fall (x) (if (match x (1 10)) 100 200)) (def match-fall-null (x) (null (match x (1 10))))")
          (p1 (xal-parse-lisp src1))

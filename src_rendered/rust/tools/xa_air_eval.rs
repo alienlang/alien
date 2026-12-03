@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 385 fns, 0 structs | 17 effectful]
+// [Alien pure view (rust) | 394 fns, 0 structs | 23 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4601,6 +4601,35 @@ pub fn xaire_req_fixnum(v: Val, dgen: XaaeGenSet, opname: String) -> Val {
     }
 }
 
+/// Evaluate string-find with the same index boundaries as the native runtime.
+pub fn xaire_rt_string_find(vals: XaaeAnyList, dgen: XaaeGenSet) -> Val {
+    if (!(xaire_list_len(vals) == 3)) {
+        (None, vec![sym("trap"), "arity", "rt_b_string_find expects 3 args"])
+    } else {
+        let (okh, hay) = xaire_deref(nth(0, vals), dgen);
+        if okh.is_none() {
+            (None, hay)
+        } else {
+            let (okn, needle) = xaire_deref(nth(1, vals), dgen);
+            if okn.is_none() {
+                (None, needle)
+            } else if (!(stringp(hay) && stringp(needle))) {
+                (None, vec![sym("trap"), "type", "rt_b_string_find expects strings"])
+            } else {
+                let (oki, start) = xaire_req_fixnum(nth(2, vals), dgen, "rt_b_string_find");
+                if oki.is_none() {
+                    (None, start)
+                } else if (start > hay.len()) {
+                    (true, vec![-1])
+                } else {
+                    let from = (if (start < 0) { 0 } else { start });
+                    (true, vec![string_find(hay, needle, from)])
+                }
+            }
+        }
+    }
+}
+
 /// Wraps a negative string index by adding length and clamps the result into [0, slen] for `rt_b_substring`.
 pub fn xaire_clamp_str_idx(idx: i64, slen: i64) -> i64 {
     let i1 = (if (idx < 0) { (idx + slen) } else { idx });
@@ -4657,7 +4686,267 @@ pub fn xaire_rt_f64_to_int(fv: f64, astk: XaaeArenaStack) -> Val {
     }
 }
 
+/// Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+pub fn xaire_packed_rt_spec(rname: String) -> Val {
+    match rname {
+        "rt_b_i64_vec_from_list" => {
+            cons(1, i64_vec_from_list)
+        }
+        "rt_b_i64_vec_make" => {
+            cons(2, i64_vec_make)
+        }
+        "rt_b_i64_vecp" => {
+            cons(1, i64_vecp)
+        }
+        "rt_b_i64_vec_len" => {
+            cons(1, i64_vec_len)
+        }
+        "rt_b_i64_vec_ref" => {
+            cons(2, i64_vec_ref)
+        }
+        "rt_b_i64_vec_set" | "rt_fbip_i64_vec_set" => {
+            cons(3, i64_vec_set)
+        }
+        "rt_b_i64_vec_sum" => {
+            cons(1, i64_vec_sum)
+        }
+        "rt_b_f64_vec_from_list" => {
+            cons(1, f64_vec_from_list)
+        }
+        "rt_b_f64_vecp" => {
+            cons(1, f64_vecp)
+        }
+        "rt_b_f64_vec_len" => {
+            cons(1, f64_vec_len)
+        }
+        "rt_b_f64_vec_ref" => {
+            cons(2, f64_vec_ref)
+        }
+        "rt_b_f64_vec_set" | "rt_fbip_f64_vec_set" => {
+            cons(3, f64_vec_set)
+        }
+        "rt_b_f64_vec_sum" => {
+            cons(1, f64_vec_sum)
+        }
+        "rt_b_f64_vec_dot" => {
+            cons(2, f64_vec_dot)
+        }
+        "rt_b_f64_vec_add" => {
+            cons(2, f64_vec_add)
+        }
+        "rt_b_f64_vec_mul" => {
+            cons(2, f64_vec_mul)
+        }
+        "rt_b_f64_vec_scale" => {
+            cons(2, f64_vec_scale)
+        }
+        "rt_b_f64_vec_axpy" | "rt_fbip_f64_vec_axpy" => {
+            cons(3, f64_vec_axpy)
+        }
+        "rt_b_f32_vec_from_list" => {
+            cons(1, f32_vec_from_list)
+        }
+        "rt_b_f32_vec_make" => {
+            cons(2, f32_vec_make)
+        }
+        "rt_b_f32_vecp" => {
+            cons(1, f32_vecp)
+        }
+        "rt_b_f32_vec_len" => {
+            cons(1, f32_vec_len)
+        }
+        "rt_b_f32_vec_ref" => {
+            cons(2, f32_vec_ref)
+        }
+        "rt_b_f32_vec_set" | "rt_fbip_f32_vec_set" => {
+            cons(3, f32_vec_set)
+        }
+        "rt_b_f32_vec_sum" => {
+            cons(1, f32_vec_sum)
+        }
+        "rt_b_f32_vec_dot" => {
+            cons(2, f32_vec_dot)
+        }
+        "rt_b_f32_vec_add" => {
+            cons(2, f32_vec_add)
+        }
+        "rt_b_f32_vec_scale" => {
+            cons(2, f32_vec_scale)
+        }
+        "rt_b_i32_vec_from_list" => {
+            cons(1, i32_vec_from_list)
+        }
+        "rt_b_i32_vec_make" => {
+            cons(2, i32_vec_make)
+        }
+        "rt_b_i32_vecp" => {
+            cons(1, i32_vecp)
+        }
+        "rt_b_i32_vec_len" => {
+            cons(1, i32_vec_len)
+        }
+        "rt_b_i32_vec_ref" => {
+            cons(2, i32_vec_ref)
+        }
+        "rt_b_i32_vec_set" | "rt_fbip_i32_vec_set" => {
+            cons(3, i32_vec_set)
+        }
+        "rt_b_i32_vec_sum" => {
+            cons(1, i32_vec_sum)
+        }
+        "rt_b_i32_vec_dot" => {
+            cons(2, i32_vec_dot)
+        }
+        "rt_b_i32_vec_add" => {
+            cons(2, i32_vec_add)
+        }
+        "rt_b_u8_vec_from_list" => {
+            cons(1, u8_vec_from_list)
+        }
+        "rt_b_u8_vec_make" => {
+            cons(2, u8_vec_make)
+        }
+        "rt_b_u8_vecp" => {
+            cons(1, u8_vecp)
+        }
+        "rt_b_u8_vec_len" => {
+            cons(1, u8_vec_len)
+        }
+        "rt_b_u8_vec_ref" => {
+            cons(2, u8_vec_ref)
+        }
+        "rt_b_u8_vec_set" | "rt_fbip_u8_vec_set" => {
+            cons(3, u8_vec_set)
+        }
+        "rt_b_u8_vec_sum" => {
+            cons(1, u8_vec_sum)
+        }
+        "rt_b_u8_vec_find" => {
+            cons(3, u8_vec_find)
+        }
+        "rt_b_slice" => {
+            cons(3, slice)
+        }
+        "rt_b_slicep" => {
+            cons(1, slicep)
+        }
+        "rt_b_slice_len" => {
+            cons(1, slice_len)
+        }
+        "rt_b_slice_ref" => {
+            cons(2, slice_ref)
+        }
+        "rt_b_slice_to_string" => {
+            cons(1, slice_to_string)
+        }
+        "rt_b_slice_to_symbol" => {
+            cons(1, slice_to_symbol)
+        }
+        "rt_b_slice_eq" => {
+            cons(2, slice_eq)
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
+pub fn xaire_packed_deref(x: Val, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap) -> Val {
+    let (ok, dv) = xaire_deref(x, dgen);
+    if ok.is_none() {
+        (None, dv)
+    } else {
+        let gen = (if al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) { agen.get(nth(1, dv)) } else { None });
+        if (numberp(gen) && dgen.contains_key(gen)) {
+            (None, vec![sym("trap"), "arena-use-after-free", "packed runtime operand is in a dead arena"])
+        } else {
+            xaire_deref_mem(dv, dgen, mem)
+        }
+    }
+}
+
+/// Dismantle the VM list spine first (including AIR-L heap pairs); never send VM wrappers to the host builtin.
+pub fn xaire_packed_list(xs: Val, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, acc: XaaeAnyList) -> Val {
+    let (ok, dv) = xaire_packed_deref(xs, dgen, agen, mem);
+    if ok.is_none() {
+        (None, dv)
+    } else if dv.is_none() {
+        (true, reverse(acc))
+    } else if (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) {
+        xaire_packed_list(tail(dv), dgen, agen, mem, cons(head(dv), acc))
+    } else {
+        (None, vec![sym("trap"), "pair", "Expected pair"])
+    }
+}
+
+/// Dereference argument values, reifying boxed f64 and preserving any VM arena-lifetime trap.
+pub fn xaire_packed_args(xs: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, acc: XaaeAnyList) -> Val {
+    if xs.is_none() {
+        (true, reverse(acc))
+    } else {
+        let (ok, dv) = xaire_packed_deref(head(xs), dgen, agen, mem);
+        if ok.is_none() {
+            (None, dv)
+        } else {
+            xaire_packed_args(tail(xs), dgen, agen, mem, cons(dv, acc))
+        }
+    }
+}
+
+/// Run a checked host builtin and translate its native error into a catchable interpreter trap.
+// !caps: !try
+pub fn xaire_packed_apply(f: Val, args: XaaeAnyList, astk: XaaeArenaStack) -> Val {
+    let r = xa_try((|| {
+    apply(f, args)
+}));
+    if al_eq(r[0], sym("ok")) {
+        let v = r[1];
+        (true, vec![(if (v.is_none() || symbolp(v) || al_truthy(xaire_fixnum_p(v))) { v } else { xaire_wrap_arena(v, astk) })])
+    } else {
+        let raw = r[1];
+        let n = (if stringp(raw) { raw.len() } else { 0 });
+        let msg = (if ((n > 0) && (al_at(raw, al_wrap((n - 1))) == 10)) { (&raw[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */) } else { raw });
+        let kind = (if ((msg == "Index out of bounds") || (stringp(msg) && (msg.len() >= 24) && ((&msg[0..24] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "Vector size out of range"))) { "bounds" } else { (if (msg == "Expected pair") { "pair" } else { "type" }) });
+        (None, vec![sym("trap"), kind, msg])
+    }
+}
+
+/// Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
+// !caps: !try
+pub fn xaire_call_packed_rt(rname: String, spec: Val, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
+    let argc = head(spec);
+    let f = tail(spec);
+    let dgen = xaire_st_dgen(st);
+    let agen = xaire_st_agen(st);
+    let mem = xaire_st_mem(st);
+    let astk = xaire_st_astk(st);
+    if (!(xaire_list_len(vals) == argc)) {
+        (None, vec![sym("trap"), "arity", concat(rname, " expects ", argc.to_string(), " args")])
+    } else if ((rname.len() >= 10) && ((&rname[al_wrap((rname.len() - 10))..rname.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "_from_list")) {
+        let (ok, xs) = xaire_packed_list(head(vals), dgen, agen, mem, None);
+        if ok.is_none() {
+            (None, xs)
+        } else {
+            let (ok2, elems) = xaire_packed_args(xs, dgen, agen, mem, None);
+            if ok2.is_none() {
+                (None, elems)
+            } else {
+                xaire_packed_apply(f, vec![elems], astk)
+            }
+        }
+    } else {
+        let (ok, args) = xaire_packed_args(vals, dgen, agen, mem, None);
+        if ok.is_none() {
+            (None, args)
+        } else {
+            xaire_packed_apply(f, args, astk)
+        }
+    }
+}
+
 /// Runtime routine fallback for call.rt / tailcall.rt
+// !caps: !try
 pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
     let astk = xaire_st_astk(st);
     let dgen = xaire_st_dgen(st);
@@ -4926,6 +5215,8 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
         } else {
             (None, vec![sym("trap"), "arity", "rt_b_string_length expects 1 arg"])
         }
+    } else if (rname == "rt_b_string_find") {
+        xaire_rt_string_find(vals, dgen)
     } else if (rname == "rt_b_char_code_at") {
         if (xaire_list_len(vals) == 2) {
             let (okd, dv) = xaire_deref(nth(0, vals), dgen);
@@ -5307,6 +5598,44 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
         } else {
             (None, vec![sym("trap"), "arity", "rt_str_range_eq expects 4 args"])
         }
+    } else if (rname == "rt_b_len") {
+        if (xaire_list_len(vals) == 1) {
+            let (okd, dv) = xaire_deref(head(vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if (vecp(dv) || stringp(dv) || mapp(dv) || al_truthy(slicep(dv)) || i64_vecp(dv) || f64_vecp(dv) || f32_vecp(dv) || i32_vecp(dv) || u8_vecp(dv)) {
+                (true, vec![dv.len()])
+            } else if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) {
+                (true, vec![xaire_list_len(nth(2, dv))])
+            } else if (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 5)) {
+                xaire_call_rt("rt_b_vec_len", vals, st)
+            } else if (dv.is_none() || (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) || (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 1))) {
+                xaire_rt_list_length(head(vals), dgen, mem, 0)
+            } else {
+                (None, vec![sym("trap"), "type", "rt_b_len expects a collection"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_len expects 1 arg"])
+        }
+    } else if (rname == "rt_b_at") {
+        if (xaire_list_len(vals) == 2) {
+            let (okd, dv) = xaire_deref(head(vals), dgen);
+            if okd.is_none() {
+                (None, dv)
+            } else if (dv.is_none() || (pairp(dv) && (!al_truthy(xaire_raw_p(dv))) && (!al_truthy(xaire_special_val_p(dv)))) || (al_truthy(xaire_tag_head_p(dv, sym("xaire-href"))) && (nth(2, dv) == 1))) {
+                xaire_call_rt("rt_b_nth", vec![nth(1, vals), head(vals)], st)
+            } else if stringp(dv) {
+                xaire_call_rt("rt_b_char_code_at", vals, st)
+            } else if (vecp(dv) || al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) || al_truthy(xaire_tag_head_p(dv, sym("xaire-href")))) {
+                xaire_call_rt("rt_b_vec_ref", vals, st)
+            } else if (al_truthy(slicep(dv)) || i64_vecp(dv) || f64_vecp(dv) || f32_vecp(dv) || i32_vecp(dv) || u8_vecp(dv)) {
+                xaire_call_packed_rt(rname, cons(2, at), vals, st)
+            } else {
+                (None, vec![sym("trap"), "type", "rt_b_at expects an indexed collection"])
+            }
+        } else {
+            (None, vec![sym("trap"), "arity", "rt_b_at expects 2 args"])
+        }
     } else if (rname == "rt_b_put") {
         if (xaire_list_len(vals) == 3) {
             let (okd, coll) = xaire_deref(nth(0, vals), dgen);
@@ -5331,6 +5660,8 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
                 } else {
                     (true, vec![xaire_wrap_arena(vec_set(coll, idx, nth(2, vals)), astk)])
                 }
+            } else if (i64_vecp(coll) || f64_vecp(coll) || f32_vecp(coll) || i32_vecp(coll) || u8_vecp(coll)) {
+                xaire_call_packed_rt(rname, cons(3, put), vals, st)
             } else {
                 (None, vec![sym("trap"), "type", "rt_b_put expects map or vec"])
             }
@@ -5338,7 +5669,12 @@ pub fn xaire_call_rt(rname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
             (None, vec![sym("trap"), "arity", "rt_b_put expects 3 args"])
         }
     } else {
-        (None, vec![sym("trap"), "user", concat("unknown runtime routine: ", rname)])
+        let spec = xaire_packed_rt_spec(rname);
+        if spec.is_none() {
+            (None, vec![sym("trap"), "user", concat("unknown runtime routine: ", rname)])
+        } else {
+            xaire_call_packed_rt(rname, spec, vals, st)
+        }
     }
 }
 
@@ -7251,6 +7587,7 @@ pub fn xaire_exec_call(callee_fn: XaaeAnyList, arg_vals: XaaeAnyList, dsts: Xaae
 }
 
 /// Left-folds variadic builtin arithmetic (`+`, `-`, `*`) through two-argument runtime routines.
+// !caps: !try
 pub fn xaire_fold_rt_binop(rname: String, acc: Val, rest: XaaeAnyList, st: XaaeAnyList) -> Val {
     if rest.is_none() {
         (true, vec![acc])
@@ -7264,7 +7601,18 @@ pub fn xaire_fold_rt_binop(rname: String, acc: Val, rest: XaaeAnyList, st: XaaeA
     }
 }
 
-/// Dispatches `__xa_b_*` first-class builtin closures (arithmetic, predicates, pairs, vecs, strings, maps) inside `call.clo`.
+/// Translate the spelling of a first-class builtin to a packed runtime label, if it is supported.
+pub fn xaire_packed_builtin_label(name: String, i: i64, acc: XaaeStrList) -> String {
+    if (i >= name.len()) {
+        concat("rt_b_", bytes_concat(reverse(acc)))
+    } else {
+        let ch = al_at(name, i);
+        xaire_packed_builtin_label(name, al_wrap((i + 1)), cons(bytes_byte((if (ch == 45) { 95 } else { ch })), acc))
+    }
+}
+
+/// Dispatches `__xa_b_*` first-class builtin closures inside `call.clo`.
+// !caps: !try
 pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeAnyList) -> Val {
     let dgen = xaire_st_dgen(st);
     let astk = xaire_st_astk(st);
@@ -7381,6 +7729,8 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeAnyList
         xaire_call_rt("rt_b_vec_set", vals, st)
     } else if (bname == "string-length") {
         xaire_call_rt("rt_b_string_length", vals, st)
+    } else if (bname == "string-find") {
+        xaire_call_rt("rt_b_string_find", vals, st)
     } else if (bname == "string-ref") {
         xaire_call_rt("rt_b_string_ref", vals, st)
     } else if (bname == "char-code") {
@@ -7415,12 +7765,22 @@ pub fn xaire_call_builtin_vals(bname: String, vals: XaaeAnyList, st: XaaeAnyList
         xaire_call_rt("rt_b_map_has", vals, st)
     } else if (bname == "map-put") {
         xaire_call_rt("rt_b_map_put", vals, st)
+    } else if (bname == "len") {
+        xaire_call_rt("rt_b_len", vals, st)
+    } else if (bname == "at") {
+        xaire_call_rt("rt_b_at", vals, st)
     } else if (bname == "put") {
         xaire_call_rt("rt_b_put", vals, st)
     } else if (bname == "reverse") {
         xaire_call_rt("rt_fbip_reverse", vals, st)
     } else {
-        (sym("unknown"), None)
+        let rname = xaire_packed_builtin_label(bname, 0, None);
+        let spec = xaire_packed_rt_spec(rname);
+        if spec.is_none() {
+            (sym("unknown"), None)
+        } else {
+            xaire_call_packed_rt(rname, spec, vals, st)
+        }
     }
 }
 
@@ -7621,7 +7981,7 @@ pub fn xaire_exec_write_stdout(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bo
 }
 
 /// Executes `rt_b_xa_try` / `__xa_b_xa-try`: validates closure before installing a `'try-frame` catch barrier and invokes the 0-arg thunk.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList) -> Val {
     if (!(xaire_list_len(vals) == 1)) {
         (None, vec![sym("trap"), "arity", "rt_b_xa_try expects 1 arg"])
@@ -7650,7 +8010,7 @@ pub fn xaire_exec_xa_try(vals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st
 
 /// Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 /// arity) or to `__xa_b_*` builtin routines.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_exec_clo_call(clo_v: Val, call_args: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st: XaaeAnyList) -> Val {
     let (ok, dc) = xaire_deref(clo_v, xaire_st_dgen(st));
     if ok.is_none() {
@@ -7726,7 +8086,7 @@ pub fn xaire_flatten_apply_args(args: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMe
 }
 
 /// Main instruction dispatcher executing one AIR-H or AIR-L non-terminator instruction and returning updated state or a trap.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_exec_inst(inst: XaaeAnyList, st: XaaeAnyList) -> Val {
     let dsts = nth(1, inst);
     let op = nth(2, inst);
@@ -9380,7 +9740,7 @@ pub fn xaire_ret_result_count(attrs: XaaeAnyList, env: XaaeEnvMap) -> Val {
 
 /// Main terminator dispatcher for `jump`, `br`, `switch`, `ret`, `tailcall*`, `trap`, `h.case`,
 /// `unreachable`, and cross-function `h.catch-ret` with call-stack/arena unwinding and evacuation.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_exec_term(term: XaaeAnyList, st: XaaeAnyList) -> Val {
     let op = nth(1, term);
     let args = nth(2, term);
@@ -9696,7 +10056,7 @@ pub fn xaire_fmt_trap_vals(vals: XaaeAnyList, dgen: XaaeGenSet, mem: XaaeMemMap,
 }
 
 /// Main trampoline step loop (100% tail-recursive), returning (values outcome final-tc) with `xa-try` trap unwinding.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_step_loop(st: XaaeAnyList) -> Val {
     if (xaire_st_fuel(st) <= 0) {
         (vec![sym("trap"), "fuel", "fuel limit exhausted"], xaire_st_tc(st))
@@ -9811,7 +10171,7 @@ pub fn xaire_tc_captured_stdout(tc: XaaeMemMap) -> String {
 
 /// Materializes raw data, selects the entry function, binds coerced CLI args, and runs the step loop
 /// with optional stdout capture into TC slot -3 (returning `(values outcome captured-stdout)`).
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_eval_module_opts(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: XaaeAnyList, fuel: Val, check_facts: bool, capture_io: bool) -> Val {
     let mdata0 = nth(2, mod_);
     let fmap = nth(3, mod_);
@@ -9848,14 +10208,14 @@ pub fn xaire_eval_module_opts(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: Xaa
 
 /// Materializes raw data, selects the entry function (`--call`, `xa_main`, `main`, or first func),
 /// binds coerced CLI args, and starts the trampoline step loop.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_eval_module(mod_: XaaeAnyList, fn_name_opt: Val, cli_args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
     let (res, _out) = xaire_eval_module_opts(mod_, fn_name_opt, cli_args, fuel, check_facts, None);
     res
 }
 
 /// Parses an AIR module source string and executes it, turning parse failures into `(trap "parse" ...)` results.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_run_src(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check_facts: bool) -> XaaeAnyList {
     let mr = xaire_parse_module(src);
     if al_truthy(xaire_err_p(mr)) {
@@ -9866,7 +10226,7 @@ pub fn xaire_run_src(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check
 }
 
 /// Parses and runs an AIR module with stdout capture enabled, returning `(values outcome captured-stdout)`.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_run_src_io(src: Val, fn_name: Val, args: XaaeAnyList, fuel: Val, check_facts: bool) -> Val {
     let mr = xaire_parse_module(src);
     if al_truthy(xaire_err_p(mr)) {
@@ -9895,7 +10255,7 @@ pub fn xaire_res_ok_str(res: XaaeAnyList) -> String {
 }
 
 /// Executes one self-test AIR module against an expected result tag/value and records its pass/fail entry.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_st_check(name: String, src: String, fn_: Val, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, acc: XaaeAnyList) -> XaaeAnyList {
     let (res, _out) = xaire_run_src_io(src, fn_, args, fuel, chk);
     let tag = head(res);
@@ -9904,7 +10264,7 @@ pub fn xaire_st_check(name: String, src: String, fn_: Val, args: XaaeAnyList, fu
 }
 
 /// Executes one self-test AIR module with stdout capture and verifies both outcome and exact stdout bytes.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_st_check_io(name: String, src: String, fn_: Val, args: XaaeAnyList, fuel: Val, chk: bool, exp_tag: Symbol, exp_val: String, exp_out: String, acc: XaaeAnyList) -> XaaeAnyList {
     let (res, out) = xaire_run_src_io(src, fn_, args, fuel, chk);
     let tag = head(res);
@@ -9915,7 +10275,7 @@ pub fn xaire_st_check_io(name: String, src: String, fn_: Val, args: XaaeAnyList,
 
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 /// fact-check, and privileged-op regression suite.
-// !caps: !io
+// !caps: (!io !try)
 pub fn xaire_run_all_self_tests() -> XaaeAnyList {
     let acc = None;
     let m1 = "(air-module m1\n                (func sum-list ((xs val) (acc val)) -> (val)\n                  (block entry ((xs val) (acc val))\n                    (= (c b1) (h.null? xs))\n                    (br c done step))\n                  (block done () (ret acc))\n                  (block step ()\n                    (= p (h.refine xs (kind pair)))\n                    (= tl (h.cdr p))\n                    (= hd (h.car p))\n                    (= s (h.add acc hd))\n                    (jump entry tl s)))\n                (func xa_main () -> (val)\n                  (block entry ()\n                    (= n0 (h.const nil))\n                    (= c4 (h.const 40)) (= l4 (h.cons c4 n0))\n                    (= c3 (h.const 30)) (= l3 (h.cons c3 l4))\n                    (= c2 (h.const 20)) (= l2 (h.cons c2 l3))\n                    (= c1 (h.const 10)) (= l1 (h.cons c1 l2))\n                    (= z (h.const 0))\n                    (= r (call sum-list l1 z))\n                    (ret r))))";
@@ -10128,10 +10488,10 @@ pub fn xaire_report_self_tests(results: XaaeAnyList, pass_cnt: i64, fail_cnt: i6
     }
 }
 
-/// Prints `xa_air_eval` CLI usage and supported flags to stdout and returns exit code 0.
+/// Prints `alien-air-eval` CLI usage and supported flags to stdout and returns exit code 0.
 // !caps: !io
 pub fn xaire_print_help() -> i64 {
-    print("Usage: xa_air_eval [OPTIONS]");
+    print("Usage: alien-air-eval [OPTIONS]");
     print("  --self-test           Run built-in AIR-H + AIR-L + fact-check self-test suite");
     print("  --file <path>         Load AIR module from file");
     print("  --eval '<air-mod>'    Load AIR module from string");
@@ -10244,13 +10604,32 @@ pub fn xaire_parse_cli_args_str(s: Val) -> XaaeParseRes {
 /// Prints a CLI usage error to stderr and returns exit code 2.
 // !caps: !io
 pub fn xaire_usage_err(msg: String) -> i64 {
-    print_err(concat("xa_air_eval: error: ", msg));
+    print_err(concat("alien-air-eval: error: ", msg));
     2
 }
 
-/// Exported CLI entrypoint (`!io !fs-ro`) dispatching `--help`, `--self-test`, or module
-/// execution with `--expect-trap` exit-code matching.
-// !caps: (!io !fs-ro)
+/// Read an AIR module from a regular file, mapping stat/read failures to a CLI diagnostic.
+// !caps: (!fs-ro !try)
+pub fn xaire_read_cli_file(fp: String) -> XaaeParseRes {
+    let r = xa_try((|| {
+    let st = sys_stat(fp);
+    if st.is_none() {
+        xaire_err(concat("file not found: ", fp))
+    } else if (!((nth(2, st) & 61440) == 32768)) {
+        xaire_err(concat("not a regular file: ", fp))
+    } else {
+        xaire_ok(read_file(fp))
+    }
+}));
+    if al_eq(al_at(r, 0), sym("ok")) {
+        al_at(r, 1)
+    } else {
+        xaire_err(concat("could not read file: ", fp, ": ", (al_at(r, 1)).to_string()))
+    }
+}
+
+/// Exported CLI entrypoint dispatching --help, --self-test, or a module run with --expect-trap.
+// !caps: (!io !fs-ro !try)
 pub fn xa_cli_main() -> i64 {
     let pres = xaire_parse_cli(tail(sys_argv()), xaire_default_cfg());
     if head(pres).is_none() {
@@ -10266,16 +10645,9 @@ pub fn xa_cli_main() -> i64 {
         } else if ((!cfg.get("file").is_none()) && (!cfg.get("eval").is_none())) {
             xaire_usage_err("cannot specify both --file and --eval")
         } else {
-            let src_res = (if (!cfg.get("eval").is_none()) { xaire_ok(cfg.get("eval")) } else { {
-    let fp = cfg.get("file");
-    if sys_stat(fp).is_none() {
-        xaire_err(concat("file not found: ", fp))
-    } else {
-        xaire_ok(read_file(fp))
-    }
-} });
+            let src_res = (if (!cfg.get("eval").is_none()) { xaire_ok(cfg.get("eval")) } else { xaire_read_cli_file(cfg.get("file")) });
             if al_truthy(xaire_err_p(src_res)) {
-                print_err(concat("xa_air_eval: error: ", tail(src_res)));
+                print_err(concat("alien-air-eval: error: ", tail(src_res)));
                 1
             } else {
                 let ar = xaire_parse_cli_args_str(cfg.get("args"));

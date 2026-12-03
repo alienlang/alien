@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -9,6 +9,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -61,11 +62,11 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 def xa_std_lparen():
-    return string_ref(format_sexp([1]), 0)
+    return string_ref("()", 0)
 
 # Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
 def xa_std_rparen():
-    return string_ref(format_sexp([1]), 2)
+    return string_ref("()", 1)
 
 # Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
 def xa_std_join_pass(xs, acc):
@@ -175,19 +176,17 @@ def xa_std_collect_list(cur, acc):
     else:
         return cons(acc, cur)
 
-# Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+# Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
 def xa_std_push_rev_elems(relems, stk):
     if (relems is None):
         return stk
     else:
         itm = head(relems)
         nxt = tail(relems)
-        s1 = cons(cons(1, itm), stk)
         if (nxt is None):
-            return s1
+            return cons(cons(1, itm), stk)
         else:
-            s2 = cons(cons(0, " "), s1)
-            return xa_std_push_rev_elems(nxt, s2)
+            return xa_std_push_rev_elems(nxt, cons(cons(2, itm), stk))
 
 # Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
 def xa_std_fmt_pair(item, stk, out, lp, rp):
@@ -210,8 +209,8 @@ def xa_std_fmt_pair_tail(tail_2, stk):
         s1 = cons(cons(1, tail_2), stk)
         return cons(cons(0, " . "), s1)
 
-# Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
-# without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+# Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
+# Unknown runtime handles use builtin format-sexp.
 def xa_std_fmt_loop(stk, out, lp, rp):
     if (stk is None):
         return xa_std_join_rev(out)
@@ -220,20 +219,21 @@ def xa_std_fmt_loop(stk, out, lp, rp):
         rem = tail(stk)
         tag = head(top)
         item = tail(top)
-        if al_equal(tag, 0):
-            return xa_std_fmt_loop(rem, cons(item, out), lp, rp)
+        out1 = (cons(" ", out) if al_num_eq(tag, 2) else out)
+        if al_num_eq(tag, 0):
+            return xa_std_fmt_loop(rem, cons(item, out1), lp, rp)
         elif (item is None):
-            return xa_std_fmt_loop(rem, cons("nil", out), lp, rp)
+            return xa_std_fmt_loop(rem, cons("nil", out1), lp, rp)
         elif symbolp(item):
-            return xa_std_fmt_loop(rem, cons(xa_std_sym_repr(str(item)), out), lp, rp)
+            return xa_std_fmt_loop(rem, cons(xa_std_sym_repr(str(item)), out1), lp, rp)
         elif numberp(item):
-            return xa_std_fmt_loop(rem, cons(str(item), out), lp, rp)
+            return xa_std_fmt_loop(rem, cons(str(item), out1), lp, rp)
         elif stringp(item):
-            return xa_std_fmt_loop(rem, cons(xa_std_escape_str(item), out), lp, rp)
+            return xa_std_fmt_loop(rem, cons(xa_std_escape_str(item), out1), lp, rp)
         elif pairp(item):
-            return xa_std_fmt_pair(item, rem, out, lp, rp)
+            return xa_std_fmt_pair(item, rem, out1, lp, rp)
         else:
-            return xa_std_fmt_loop(rem, cons(format_sexp(item), out), lp, rp)
+            return xa_std_fmt_loop(rem, cons(format_sexp(item), out1), lp, rp)
 
 # Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures.
 def xa_std_format_sexp(val):
@@ -427,34 +427,25 @@ def xa_std_format_program(forms):
 def xa_std_is_ws(cc):
     return (al_equal(cc, 32) or (al_equal(cc, 9) or (al_equal(cc, 10) or al_equal(cc, 13))))
 
-# Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+# Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
+# 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 def xa_std_is_delim(cc):
-    if al_truthy(xa_std_is_ws(cc)):
-        return True
-    else:
-        return (al_equal(cc, 40) or (al_equal(cc, 41) or (al_equal(cc, 59) or (al_equal(cc, 34) or (al_equal(cc, 39) or (al_equal(cc, 44) or al_equal(cc, 96)))))))
+    return ((al_bool((cc < 60)) and al_bool((not al_num_eq(((576482214255011328 >> (cc & 63)) & 1), 0)))) or al_bool(al_num_eq(cc, 96)))
 
 # Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 def xa_std_skip_comment(s, idx, n):
-    if (idx >= n):
-        return idx
+    end = string_find(s, "\n", idx)
+    if (end < 0):
+        return n
     else:
-        cc = char_code(string_ref(s, idx))
-        if al_equal(cc, 10):
-            return idx
-        else:
-            return xa_std_skip_comment(s, (idx + 1), n)
+        return end
 
-# Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+# Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
 def xa_std_scan_atom(s, idx, n):
-    if (idx >= n):
+    if ((idx >= n) or al_truthy(xa_std_is_delim(al_at(s, idx)))):
         return idx
     else:
-        cc = char_code(string_ref(s, idx))
-        if al_truthy(xa_std_is_delim(cc)):
-            return idx
-        else:
-            return xa_std_scan_atom(s, (idx + 1), n)
+        return xa_std_scan_atom(s, al_wrap((idx + 1)), n)
 
 # Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 def xa_std_unesc(ch):
@@ -502,64 +493,60 @@ def xa_std_scan_str_esc(s, idx, n, acc, term):
     rep = xa_std_unesc(nxtch)
     return xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
 
-# Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
-def xa_std_tok_loop(s, idx, n, acc):
+# Slices one delimited token with no temporary chunk list on the common unescaped path.
+def xa_std_read_delimited(s, idx, n, term):
+    end = xa_std_scan_run(s, idx, n, term)
+    if (end >= n):
+        return xa_std_unclosed_token(term)
+    elif al_num_eq(al_at(s, end), term):
+        return cons(al_wrap((end + 1)), al_sub(s, idx, end))
+    elif (al_wrap((end + 1)) >= n):
+        return xa_std_unclosed_token(term)
+    else:
+        return xa_std_scan_str_esc(s, end, n, ([al_sub(s, idx, end)] if (end > idx) else None), term)
+
+# Reads one string token, preserving its case and bytes.
+def xa_std_tok_str(s, idx, n):
+    return xa_std_read_delimited(s, idx, n, 34)
+
+# Reads one bar symbol token; the caller interns the text after a successful read.
+def xa_std_tok_bar(s, idx, n):
+    return xa_std_read_delimited(s, idx, n, 124)
+
+# Advances from the start of a comment's body to EOF or the next line.
+def xa_std_tok_comment(s, idx, n):
+    end = xa_std_skip_comment(s, idx, n)
+    if (end < n):
+        return al_wrap((end + 1))
+    else:
+        return n
+
+# Selects the same diagnostic at EOF whether or not the token contained escapes.
+def xa_std_unclosed_token(term):
+    return cons(None, ("Unterminated string literal" if al_num_eq(term, 34) else "Unterminated |symbol|"))
+
+# Checks the suffix for lexical errors, which take precedence over an earlier structural error.
+# Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+def xa_std_tok_loop(s, idx, n, msg):
     if (idx >= n):
-        return cons(True, reverse(acc))
+        return [sym("err"), msg]
     else:
-        cc = char_code(string_ref(s, idx))
-        if al_truthy(xa_std_is_ws(cc)):
-            return xa_std_tok_loop(s, (idx + 1), n, acc)
-        elif al_equal(cc, 59):
-            return xa_std_tok_comment(s, (idx + 1), n, acc)
-        elif (al_equal(cc, 35) and ((idx + 1) < n) and al_equal(char_code(string_ref(s, (idx + 1))), 40)):
-            return xa_std_tok_loop(s, (idx + 2), n, cons(cons(6, None), acc))
-        elif al_equal(cc, 40):
-            return xa_std_tok_loop(s, (idx + 1), n, cons(cons(1, None), acc))
-        elif al_equal(cc, 41):
-            return xa_std_tok_loop(s, (idx + 1), n, cons(cons(2, None), acc))
-        elif al_equal(cc, 39):
-            return xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quote")), acc))
-        elif al_equal(cc, 96):
-            return xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quasiquote")), acc))
-        elif al_equal(cc, 44):
-            if (((idx + 1) < n) and al_equal(char_code(string_ref(s, (idx + 1))), 64)):
-                return xa_std_tok_loop(s, (idx + 2), n, cons(cons(3, sym("unquote-splicing")), acc))
+        cc = al_at(s, idx)
+        next = al_wrap((idx + 1))
+        if al_num_eq(cc, 59):
+            return xa_std_tok_loop(s, xa_std_skip_comment(s, next, n), n, msg)
+        elif (al_num_eq(cc, 34) or al_num_eq(cc, 124)):
+            tok = xa_std_read_delimited(s, next, n, cc)
+            if (head(tok) is None):
+                return [sym("err"), tail(tok)]
             else:
-                return xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("unquote")), acc))
-        elif al_equal(cc, 34):
-            return xa_std_tok_str(s, (idx + 1), n, acc)
-        elif al_equal(cc, 124):
-            return xa_std_tok_bar(s, (idx + 1), n, acc)
+                return xa_std_tok_loop(s, head(tok), n, msg)
+        elif (al_num_eq(cc, 44) and (next < n) and al_num_eq(al_at(s, next), 64)):
+            return xa_std_tok_loop(s, al_wrap((next + 1)), n, msg)
+        elif al_truthy(xa_std_is_delim(cc)):
+            return xa_std_tok_loop(s, next, n, msg)
         else:
-            end = xa_std_scan_atom(s, idx, n)
-            atm = al_sub(s, idx, end)
-            return xa_std_tok_loop(s, end, n, cons(cons(5, atm), acc))
-
-# Skips a ';' comment line and tail-calls back into the tokenizer loop.
-def xa_std_tok_comment(s, idx, n, acc):
-    endc = xa_std_skip_comment(s, idx, n)
-    return xa_std_tok_loop(s, endc, n, acc)
-
-# Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
-def xa_std_tok_str(s, idx, n, acc):
-    res = xa_std_scan_str(s, idx, n, None, 34)
-    nidx = head(res)
-    sv = tail(res)
-    if (nidx is None):
-        return cons(None, sv)
-    else:
-        return xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
-
-# |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
-def xa_std_tok_bar(s, idx, n, acc):
-    res = xa_std_scan_str(s, idx, n, None, 124)
-    nidx = head(res)
-    sv = tail(res)
-    if (nidx is None):
-        return cons(None, sv)
-    else:
-        return xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
+            return xa_std_tok_loop(s, xa_std_scan_atom(s, next, n), n, msg)
 
 # Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 def xa_std_all_digits(s, idx, n):
@@ -617,21 +604,26 @@ def xa_std_fl_lit_p(s):
             e3 = xa_std_fl_exp_end(s, e2, n)
             return ((dot if al_truthy(dot) else al_bool((e3 > e2))) if al_equal(e3, n) else None)
 
-# Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
-def xa_std_parse_atom(s):
-    low = string_downcase(s)
-    if al_equal(low, "nil"):
-        return None
-    elif al_equal(low, "t"):
-        return True
-    elif al_truthy(xa_std_is_int_str(s)):
-        return al_int(s)
-    elif al_truthy(xa_std_fl_lit_p(s)):
-        return xa_std_f64_parse(s)
-    elif al_equal(s, "."):
+# Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+def xa_std_parse_atom(s, idx, end, cc):
+    n = al_wrap((end - idx))
+    if (al_num_eq(n, 1) and al_num_eq(cc, 46)):
         return xa_std_dot_marker()
+    elif (al_num_eq(n, 1) and (al_num_eq(cc, 116) or al_num_eq(cc, 84))):
+        return True
     else:
-        return string_to_symbol(s)
+        text = al_sub(s, idx, end)
+        if (al_bool(al_num_eq(cc, 45)) or (al_bool(al_num_eq(cc, 43)) or (al_bool((cc >= 48)) and al_bool((cc <= 57))))):
+            if al_truthy(xa_std_is_int_str(text)):
+                return al_int(text)
+            elif al_truthy(xa_std_fl_lit_p(text)):
+                return xa_std_f64_parse(text)
+            else:
+                return string_to_symbol(text)
+        elif (al_num_eq(n, 3) and (al_num_eq(cc, 110) or al_num_eq(cc, 78)) and al_equal(string_downcase(text), "nil")):
+            return None
+        else:
+            return string_to_symbol(text)
 
 # Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
 def xa_std_wrap_quotes(val, pfxs):
@@ -685,84 +677,92 @@ def xa_std_close_list(ritems):
     else:
         return xa_std_fix_dots(ritems, None)
 
-# Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
-def xa_std_close_vec(ritems):
-    if al_truthy(xa_std_dot_penult_p(ritems)):
-        return cons(None, "Dotted pair syntax not allowed inside vector literal")
+# Closes a vector after the caller has rejected dotted-pair syntax.
+def xa_std_close_vec(items):
+    return vec(*(xa_std_fix_dots(items, None)))
+
+# Constructs the active frame's value after its delimiter and prefixes have been checked.
+def xa_std_close_frame(kind, items):
+    if al_num_eq(kind, 2):
+        return xa_std_close_vec(items)
     else:
-        return cons(True, vec(*(xa_std_fix_dots(ritems, None))))
+        return xa_std_close_list(items)
 
-# Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
-def xa_std_close_frame(fkind, ritems):
-    if al_equal(fkind, 2):
-        return xa_std_close_vec(ritems)
-    else:
-        return cons(True, xa_std_close_list(ritems))
-
-# Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
-def xa_std_attach(val, stk, kstk, qstk, toks):
-    qc = head(qstk)
-    w = xa_std_wrap_quotes((val if (qc is None) else xa_std_undot(val)), qc)
-    nstk = cons(cons(w, head(stk)), tail(stk))
-    nqstk = cons(None, tail(qstk))
-    return xa_std_parse_loop(toks, nstk, kstk, nqstk)
-
-# Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
-def xa_std_parse_end(stk, qstk):
-    if (pairp(tail(stk)) or (not (head(qstk) is None))):
+# Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
+def xa_std_parse_end(items, pfx, parents):
+    if ((not (parents is None)) or (not (pfx is None))):
         return [sym("err"), "Unclosed '(' or '#(' or dangling quote"]
     else:
-        return [sym("ok"), xa_std_fix_dots(head(stk), None)]
+        return [sym("ok"), xa_std_fix_dots(items, None)]
 
-# Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
-def xa_std_parse_loop(toks, stk, kstk, qstk):
-    if (toks is None):
-        return xa_std_parse_end(stk, qstk)
+# Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+def xa_std_attach(val, s, idx, n, items, pfx, kind, parents):
+    v = (val if (pfx is None) else xa_std_wrap_quotes(xa_std_undot(val), pfx))
+    return xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
+
+# Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+def xa_std_parse_rparen(s, idx, n, items, pfx, kind, parents):
+    if (parents is None):
+        return xa_std_tok_loop(s, idx, n, "Unexpected ')'")
+    elif (not (pfx is None)):
+        return xa_std_tok_loop(s, idx, n, "Dangling quote before ')'")
+    elif (al_num_eq(kind, 2) and al_truthy(xa_std_dot_penult_p(items))):
+        return xa_std_tok_loop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
     else:
-        tok = head(toks)
-        rem = tail(toks)
-        kind = head(tok)
-        val = tail(tok)
-        if al_equal(kind, 3):
-            return xa_std_parse_loop(rem, stk, kstk, cons(cons(val, head(qstk)), tail(qstk)))
-        elif al_equal(kind, 1):
-            return xa_std_parse_loop(rem, cons(None, stk), cons(1, kstk), cons(None, qstk))
-        elif al_equal(kind, 6):
-            return xa_std_parse_loop(rem, cons(None, stk), cons(2, kstk), cons(None, qstk))
-        elif al_equal(kind, 2):
-            return xa_std_parse_rparen(rem, stk, kstk, qstk)
-        elif al_equal(kind, 4):
-            return xa_std_attach(val, stk, kstk, qstk, rem)
-        elif al_equal(kind, 7):
-            return xa_std_attach(string_to_symbol(val), stk, kstk, qstk, rem)
-        else:
-            atom = xa_std_parse_atom(val)
-            return xa_std_attach(atom, stk, kstk, qstk, rem)
+        val = xa_std_close_frame(kind, items)
+        parent = head(parents)
+        head_2 = head(parent)
+        return xa_std_attach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents))
 
-# Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
-def xa_std_parse_rparen(rem, stk, kstk, qstk):
-    if (tail(stk) is None):
-        return [sym("err"), "Unexpected ')'"]
-    elif (not (head(qstk) is None)):
-        return [sym("err"), "Dangling quote before ')'"]
+# Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+def xa_std_parse_delimited(s, idx, n, items, pfx, kind, parents, cc):
+    tok = (xa_std_tok_bar(s, idx, n) if al_num_eq(cc, 124) else xa_std_tok_str(s, idx, n))
+    if (head(tok) is None):
+        return [sym("err"), tail(tok)]
     else:
-        closed = xa_std_close_frame(head(kstk), head(stk))
-        if (head(closed) is None):
-            return [sym("err"), tail(closed)]
-        else:
-            return xa_std_attach(tail(closed), tail(stk), tail(kstk), tail(qstk), rem)
+        return xa_std_attach((string_to_symbol(tail(tok)) if al_num_eq(cc, 124) else tail(tok)), s, head(tok), n, items, pfx, kind, parents)
 
-# Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+# Reads directly into reversed frame elements instead of building and then walking a token list.
+def xa_std_parse_loop(s, idx, n, items, pfx, kind, parents):
+    if (idx >= n):
+        return xa_std_parse_end(items, pfx, parents)
+    else:
+        cc = al_at(s, idx)
+        next = al_wrap((idx + 1))
+        if al_truthy(xa_std_is_ws(cc)):
+            return xa_std_parse_loop(s, next, n, items, pfx, kind, parents)
+        elif al_num_eq(cc, 40):
+            return xa_std_parse_loop(s, next, n, None, None, 1, cons(cons(cons(kind, items), pfx), parents))
+        elif al_num_eq(cc, 41):
+            return xa_std_parse_rparen(s, next, n, items, pfx, kind, parents)
+        elif al_num_eq(cc, 59):
+            return xa_std_parse_loop(s, xa_std_skip_comment(s, next, n), n, items, pfx, kind, parents)
+        elif (al_num_eq(cc, 35) and (next < n) and al_num_eq(al_at(s, next), 40)):
+            return xa_std_parse_loop(s, al_wrap((next + 1)), n, None, None, 2, cons(cons(cons(kind, items), pfx), parents))
+        elif al_num_eq(cc, 39):
+            return xa_std_parse_loop(s, next, n, items, cons(sym("quote"), pfx), kind, parents)
+        elif al_num_eq(cc, 96):
+            return xa_std_parse_loop(s, next, n, items, cons(sym("quasiquote"), pfx), kind, parents)
+        elif al_num_eq(cc, 44):
+            if ((next < n) and al_num_eq(al_at(s, next), 64)):
+                return xa_std_parse_loop(s, al_wrap((next + 1)), n, items, cons(sym("unquote-splicing"), pfx), kind, parents)
+            else:
+                return xa_std_parse_loop(s, next, n, items, cons(sym("unquote"), pfx), kind, parents)
+        elif (al_num_eq(cc, 34) or al_num_eq(cc, 124)):
+            return xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc)
+        else:
+            end = xa_std_scan_atom(s, next, n)
+            val = xa_std_parse_atom(s, idx, end, cc)
+            v = (val if (pfx is None) else xa_std_wrap_quotes(xa_std_undot(val), pfx))
+            return xa_std_parse_loop(s, end, n, cons(v, items), None, kind, parents)
+
+# Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 def xa_std_parse_lisp_try(src):
     n = al_len(src)
-    start = ((lambda nl: ((nl + 1) if (nl < n) else n))(xa_std_skip_comment(src, 2, n)) if ((n >= 2) and al_equal(char_code(string_ref(src, 0)), 35) and al_equal(char_code(string_ref(src, 1)), 33)) else 0)
-    tres = xa_std_tok_loop(src, start, n, None)
-    if (head(tres) is None):
-        return [sym("err"), tail(tres)]
-    else:
-        return xa_std_parse_loop(tail(tres), [None], [0], [None])
+    start = (xa_std_tok_comment(src, 2, n) if ((n >= 2) and al_truthy(string_eq_at(src, 0, "#!"))) else 0)
+    return xa_std_parse_loop(src, start, n, None, None, 0, None)
 
-# Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+# Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
 def xa_std_parse_lisp(src):
     r = xa_std_parse_lisp_try(src)
     if al_eq(r[0], sym("ok")):
@@ -774,9 +774,9 @@ def xa_std_parse_lisp(src):
 # A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
 # starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
 # as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
-# Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+# Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
 def xa_std_sym_bad_char(cc):
-    return (al_equal(cc, 32) or (al_equal(cc, 9) or (al_equal(cc, 10) or (al_equal(cc, 13) or (al_equal(cc, 40) or (al_equal(cc, 41) or (al_equal(cc, 59) or (al_equal(cc, 39) or (al_equal(cc, 34) or (al_equal(cc, 96) or (al_equal(cc, 44) or (al_equal(cc, 124) or al_equal(cc, 92)))))))))))))
+    return al_or(xa_std_is_delim(cc), lambda: (al_bool(al_num_eq(cc, 124)) or al_bool(al_num_eq(cc, 92))))
 
 # Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 def xa_std_sym_scan(s, i, n):
@@ -787,23 +787,11 @@ def xa_std_sym_scan(s, i, n):
     else:
         return xa_std_sym_scan(s, (i + 1), n)
 
-# Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+# Decides whether a symbol must print with bars to round-trip as a symbol.
 def xa_std_sym_needs_bar(s):
     n = al_len(s)
-    if al_equal(n, 0):
-        return True
-    elif al_equal(s, "nil"):
-        return True
-    elif al_equal(s, "."):
-        return True
-    elif al_equal(al_at(s, 0), 35):
-        return True
-    elif al_truthy(xa_std_is_int_str(s)):
-        return True
-    elif al_truthy(xa_std_fl_lit_p(s)):
-        return True
-    else:
-        return xa_std_sym_scan(s, 0, n)
+    cc = (0 if al_num_eq(n, 0) else al_at(s, 0))
+    return (True if al_num_eq(n, 0) else (True if al_num_eq(cc, 35) else (True if (al_num_eq(cc, 46) and al_num_eq(n, 1)) else (True if al_equal(s, "nil") else al_or((al_or(xa_std_is_int_str(s), lambda: xa_std_fl_lit_p(s)) if (al_num_eq(cc, 45) or al_num_eq(cc, 43) or ((cc >= 48) and (cc <= 57))) else None), lambda: xa_std_sym_scan(s, 0, n))))))
 
 # Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
 def xa_std_sym_bar_run(s, i, n):

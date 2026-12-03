@@ -270,24 +270,30 @@
       "NaN"
       (s/fmt-f64-2 x)))
 
-  ;; Format num/den as "<ratio>x" (2 decimal places), or "N/A" when den <= 0 or either operand is NaN.
-  (def ratio-str (num den) -> str
+  ;; Rejects NaN and infinity, which cannot supply a valid timing ratio or threshold.
+  (def- finite-f64-p ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d d)))
+
+  ;; Computes a finite ratio with positive denominator, or nil if the inputs or quotient are not finite.
+  (def- finite-ratio (num den)
     (let ((n (f64 num))
           (d (f64 den)))
-      (if (or (not (f64= n n)) (not (f64= d d)) (not (f64> d 0.0)))
-        "N/A"
-        (cat (fmt-f64-2 (f64/ n d)) "x"))))
+      (if (and (finite-f64-p n) (finite-f64-p d) (f64> d 0.0))
+        (let ((r (f64/ n d)))
+          (if (finite-f64-p r) r nil))
+        nil)))
 
-  ;; Fail-closed ratio threshold check: returns t if den <= 0, any operand is NaN, or num/den > lim.
+  ;; Formats a valid ratio as "<ratio>x" (2 decimal places), or "N/A" if unavailable.
+  (def ratio-str (num den) -> str
+    (let ((r (finite-ratio num den)))
+      (if (null r) "N/A" (cat (fmt-f64-2 r) "x"))))
+
+  ;; Fails closed if the ratio or threshold is not finite, or if the ratio is greater than the threshold.
   (def exceeds-limit-p (num den lim) -> bool
-    (let ((n (f64 num))
-          (d (f64 den))
+    (let ((r (finite-ratio num den))
           (l (f64 lim)))
-      (or (not (f64= n n))
-          (not (f64= d d))
-          (not (f64= l l))
-          (not (f64> d 0.0))
-          (f64> (f64/ n d) l))))
+      (or (null r) (not (finite-f64-p l)) (f64> r l))))
 
   ;; -------------------------------------------------------------------------
   ;; Command Timing & Interleaved A/B Compiler Benchmark Engine

@@ -3129,19 +3129,13 @@ def xa_air_v_op_tag(op):
     else:
         return None
 
-# Safely extracts the first payload field of a parsed operand.
+# Reads the first payload field, returning nil on a short or malformed operand.
 def xa_air_v_op_arg1(op):
-    if (pairp(op) and pairp(tail(op))):
-        return nth(1, op)
-    else:
-        return None
+    return nth(1, op)
 
-# Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target).
+# Reads the second payload field, returning nil on a short or malformed operand.
 def xa_air_v_op_arg2(op):
-    if (pairp(op) and pairp(tail(op)) and pairp(tail(tail(op)))):
-        return nth(2, op)
-    else:
-        return None
+    return nth(2, op)
 
 # Linearly tests whether a value is equal to any element of a list.
 def xa_air_v_in_list_p[A](x: A, xs: list[A]) -> bool:
@@ -5174,16 +5168,14 @@ def xa_air_v_inst_handler_edges_args(args, blkidx, acc):
         else:
             return xa_air_v_inst_handler_edges_args(tail(args), blkidx, acc)
 
-# Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs.
+# Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
 def xa_air_v_catch_edges_insts(insts, i, n, blkidx, acc, targets_m):
     if (i >= n):
         return cons(reverse(acc), targets_m)
     else:
         inst = xa_air_v_inst_at(insts, i)
         op = xa_air_inst_op(inst)
-        opstr = str(op)
-        flags = xa_air_v_op_flags(xa_air_op_info(op))
-        if ((not al_num_eq((flags & 128), 0)) or al_equal(opstr, "h.catch.enter")):
+        if al_equal((op if stringp(op) else str(op)), "h.catch.enter"):
             hes = xa_air_v_inst_handler_edges_args(xa_air_inst_args(inst), blkidx, None)
             ntm = (xa_sb_put(head(head(hes)), True, targets_m) if pairp(hes) else targets_m)
             return xa_air_v_catch_edges_insts(insts, al_wrap((i + 1)), n, blkidx, xa_rev_prepend(hes, acc), ntm)

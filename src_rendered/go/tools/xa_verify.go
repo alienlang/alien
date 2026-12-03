@@ -9856,6 +9856,7 @@ func xanVcEvalVecLit(st any, n any) any {
 	return alCons(true, []any{[]any{vid, alSym("vec"), s2}})
 }
 
+// Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
 func xanVcEvalOrSplitBrs(brs any, tbrAcc any, fstAcc any) any {
 	if (brs == nil) {
 		return alCons(true, alCons(reverse(tbrAcc), reverse(fstAcc)))
@@ -9875,6 +9876,7 @@ func xanVcEvalOrSplitBrs(brs any, tbrAcc any, fstAcc any) any {
 	}
 }
 
+// Evaluate remaining value-position `or` operands across every falsy path state.
 func xanVcEvalOrOnSts(args any, env any, sts any, genv any, expK any, acc any) any {
 	if (sts == nil) {
 		return alCons(true, reverse(acc))
@@ -9883,6 +9885,7 @@ func xanVcEvalOrOnSts(args any, env any, sts any, genv any, expK any, acc any) a
 	}
 }
 
+// Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps.
 func xanVcEvalOr(args any, env any, st any, genv any, expK any) any {
 	if (args == nil) {
 		return alCons(true, []any{[]any{xanStFalseId(), alSym("bool"), st}})
@@ -9893,6 +9896,7 @@ func xanVcEvalOr(args any, env any, st any, genv any, expK any) any {
 	}
 }
 
+// Evaluate remaining value-position `and` operands across every truthy path state.
 func xanVcEvalAndOnSts(args any, env any, sts any, genv any, expK any, acc any) any {
 	if (sts == nil) {
 		return alCons(true, reverse(acc))
@@ -9901,6 +9905,7 @@ func xanVcEvalAndOnSts(args any, env any, sts any, genv any, expK any, acc any) 
 	}
 }
 
+// Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit.
 func xanVcEvalAnd(args any, env any, st any, genv any, expK any) any {
 	if (args == nil) {
 		return alCons(true, []any{[]any{xanStTrueId(), alSym("bool"), st}})

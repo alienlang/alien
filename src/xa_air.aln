@@ -2532,13 +2532,13 @@
 (def xa-air-v-op-tag (op)
   (if (pairp op) (car op) nil))
 
-;; Safely extracts the first payload field of a parsed operand.
+;; Reads the first payload field, returning nil on a short or malformed operand.
 (def xa-air-v-op-arg1 (op)
-  (if (and (pairp op) (pairp (cdr op))) (nth 1 op) nil))
+  (nth 1 op))
 
-;; Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target).
+;; Reads the second payload field, returning nil on a short or malformed operand.
 (def xa-air-v-op-arg2 (op)
-  (if (and (pairp op) (pairp (cdr op)) (pairp (cdr (cdr op)))) (nth 2 op) nil))
+  (nth 2 op))
 
 ;; Linearly tests whether a value is equal to any element of a list.
 (def (xa-air-v-in-list-p a) ((x a) (xs (list a))) -> bool
@@ -5106,15 +5106,13 @@
               (cons (list bid (xa-air-v-op-arg2 a) t) acc))))
         (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)))))
 
-;; Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs.
+;; Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
 (def xa-air-v-catch-edges-insts (insts i n blkidx acc targets-m)
   (if (fx>= i n)
     (cons (reverse acc) targets-m)
     (let* ((inst (xa-air-v-inst-at insts i))
-           (op (xa-air-inst-op inst))
-           (opstr (str op))
-           (flags (xa-air-v-op-flags (xa-air-op-info op))))
-      (if (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
+           (op (xa-air-inst-op inst)))
+      (if (equal (if (stringp op) op (str op)) "h.catch.enter")
         (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
                (ntm (if (pairp hes) (xa-sb-put (car (car hes)) t targets-m) targets-m)))
           (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx

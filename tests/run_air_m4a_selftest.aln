@@ -773,6 +773,40 @@
 ;; Orchestrator & CLI entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Check the committed packed runtime regression in AIR-H and AIR-L, including typed traps.
+(def- run-packed-eval-mode (comp alien air-eval w mode pass-cnt) (!fs-ro !exec !try)
+  (let* ((src "tests/regress/sol_air_packed_slice.aln")
+         (expected (s/rstrip-nl (read-file "tests/regress/sol_air_packed_slice.expected")))
+         (air-path (sh/path-join w (cat "packed." mode)))
+         (c (sh/exec-cmd (list alien "--compiler" comp (cat "--emit-" mode) "--file" src "--out" air-path) "")))
+    (if (not (fx= (at c 0) 0))
+      (fail-res (cat "FAIL: packed " mode ": " (at c 2)))
+      (let* ((cmd (list air-eval "--file" air-path))
+             (r (sh/exec-cmd (append cmd (list "--call" "main")) ""))
+             (pair-err (sh/exec-cmd (append cmd (list "--call" "bad-list" "--expect-trap" "pair")) ""))
+             (type-err (sh/exec-cmd (append cmd (list "--call" "bad-lane" "--expect-trap" "type")) ""))
+             (bounds-err (sh/exec-cmd (append cmd (list "--call" "bad-slice" "--expect-trap" "bounds")) "")))
+        (cond
+          ((or (not (fx= (at r 0) 0)) (not (equal (s/rstrip-nl (at r 1)) expected)))
+           (fail-res (cat "FAIL: packed " mode " result: " (at r 1) (at r 2))))
+          ((or (not (fx= (at pair-err 0) 0)) (not (fx= (at type-err 0) 0)) (not (fx= (at bounds-err 0) 0)))
+           (fail-res (cat "FAIL: packed " mode " traps: " (at pair-err 1) (at type-err 1) (at bounds-err 1))))
+          (t (ok-res (fx+ pass-cnt 4))))))))
+
+;; Verify the M4a linker against a fixed oracle, then run the packed AIR interpreter fixture in both tiers.
+(def- run-portable-runtime-regressions (comp alien air-eval w pass-cnt) (!fs-ro !fs !exec !try)
+  (let* ((src "tests/regress/sol_m4a_runtime_refs.aln")
+         (bin (sh/path-join w "portable-runtime-refs.elf"))
+         (expected (s/rstrip-nl (read-file "tests/regress/sol_m4a_runtime_refs.expected")))
+         (c (sh/exec-cmd (list comp "--call" "xa-compile-air-m4a-elf-packed" "--aln-file-arg" src "--out-elf" bin) "")))
+    (if (not (fx= (at c 0) 0))
+      (fail-res (cat "FAIL: M4a runtime references: " (at c 2)))
+      (let ((r (sh/exec-cmd (list bin "--gc-size" "65536" "--call" "main") "")))
+        (if (not (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) expected)))
+          (fail-res (cat "FAIL: M4a runtime results: " (at r 1) (at r 2)))
+          (let ((rh (run-packed-eval-mode comp alien air-eval w "air" (fx+ pass-cnt 1))))
+            (if (not (car rh)) rh (run-packed-eval-mode comp alien air-eval w "air-l" (cdr rh)))))))))
+
 ;; Execute all selftest phases sequentially, returning #(ok pass-cnt arm64-cnt err-msg).
 (def- run-all-phases (comp alien air-eval w) (!fs-ro !fs !exec !try)
   (let ((r1 (run-unit-selftests comp
@@ -798,7 +832,10 @@
                           (let ((r7 (run-r1-5-reconstruct-checks comp alien w (cdr r6))))
                             (if (not (car r7))
                               (vec nil 0 0 (cdr r7))
-                              (run-arm64-corpus comp alien w (cdr r7)))))))))))))))))
+                              (let ((r8 (run-portable-runtime-regressions comp alien air-eval w (cdr r7))))
+                                (if (not (car r8))
+                                  (vec nil 0 0 (cdr r8))
+                                  (run-arm64-corpus comp alien w (cdr r8)))))))))))))))))))
 
 ;; Run the full AIR-M4a selftest suite, cleaning up any private temp dir on a single exit path.
 (def xa-cli-main () (!io !fs-ro !fs !exec !try)

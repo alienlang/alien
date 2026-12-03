@@ -2,10 +2,10 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
-(def xa-std-lparen () (string-ref (format-sexp (list 1)) 0))
+(def xa-std-lparen () (string-ref "()" 0))
 
 ;; Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
-(def xa-std-rparen () (string-ref (format-sexp (list 1)) 2))
+(def xa-std-rparen () (string-ref "()" 1))
 
 ;; Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
 (def xa-std-join-pass (xs acc)
@@ -91,16 +91,15 @@
 (def xa-std-collect-list (cur acc)
   (if (pairp cur) (xa-std-collect-list (cdr cur) (cons (car cur) acc)) (cons acc cur)))
 
-;; Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+;; Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
 (def xa-std-push-rev-elems (relems stk)
   (if (null relems)
     stk
-    (let* ((itm (car relems))
-           (nxt (cdr relems))
-           (s1 (cons (cons 1 itm) stk)))
+    (let ((itm (car relems))
+          (nxt (cdr relems)))
       (if (null nxt)
-        s1
-        (let ((s2 (cons (cons 0 " ") s1))) (xa-std-push-rev-elems nxt s2))))))
+        (cons (cons 1 itm) stk)
+        (xa-std-push-rev-elems nxt (cons (cons 2 itm) stk))))))
 
 ;; Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
 (def xa-std-fmt-pair (item stk out lp rp)
@@ -118,25 +117,26 @@
 (def xa-std-fmt-pair-tail (tail stk)
   (if (null tail) stk (let ((s1 (cons (cons 1 tail) stk))) (cons (cons 0 " . ") s1))))
 
-;; Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
-;; without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+;; Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
+;; Unknown runtime handles use builtin format-sexp.
 (def xa-std-fmt-loop (stk out lp rp)
   (if (null stk)
     (xa-std-join-rev out)
     (let* ((top (car stk))
            (rem (cdr stk))
            (tag (car top))
-           (item (cdr top)))
+           (item (cdr top))
+           (out1 (if (fx= tag 2) (cons " " out) out)))
       (cond
-        ((equal tag 0) (xa-std-fmt-loop rem (cons item out) lp rp))
-        ((null item) (xa-std-fmt-loop rem (cons "nil" out) lp rp))
+        ((fx= tag 0) (xa-std-fmt-loop rem (cons item out1) lp rp))
+        ((null item) (xa-std-fmt-loop rem (cons "nil" out1) lp rp))
         ((symbolp item)
-         (xa-std-fmt-loop rem (cons (xa-std-sym-repr (str item)) out) lp rp))
-        ((numberp item) (xa-std-fmt-loop rem (cons (str item) out) lp rp))
+         (xa-std-fmt-loop rem (cons (xa-std-sym-repr (str item)) out1) lp rp))
+        ((numberp item) (xa-std-fmt-loop rem (cons (str item) out1) lp rp))
         ((stringp item)
-         (xa-std-fmt-loop rem (cons (xa-std-escape-str item) out) lp rp))
-        ((pairp item) (xa-std-fmt-pair item rem out lp rp))
-        (t (xa-std-fmt-loop rem (cons (format-sexp item) out) lp rp))))))
+         (xa-std-fmt-loop rem (cons (xa-std-escape-str item) out1) lp rp))
+        ((pairp item) (xa-std-fmt-pair item rem out1 lp rp))
+        (t (xa-std-fmt-loop rem (cons (format-sexp item) out1) lp rp))))))
 
 ;; Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures.
 (def xa-std-format-sexp (val)
@@ -314,25 +314,21 @@
 (def xa-std-is-ws (cc)
   (or (equal cc 32) (equal cc 9) (equal cc 10) (equal cc 13)))
 
-;; Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+;; Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
+;; 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 (def xa-std-is-delim (cc)
-  (if (xa-std-is-ws cc)
-    t
-    (or (equal cc 40) (equal cc 41) (equal cc 59) (equal cc 34) (equal cc 39) (equal cc 44) (equal cc 96))))
+  (or (and (fx< cc 60) (not (fx= (fxand (fxshr 576482214255011328 cc) 1) 0)))
+    (fx= cc 96)))
 
 ;; Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 (def xa-std-skip-comment (s idx n)
-  (if (>= idx n)
-    idx
-    (let ((cc (char-code (string-ref s idx))))
-      (if (equal cc 10) idx (xa-std-skip-comment s (+ idx 1) n)))))
+  (let ((end (string-find s "\n" idx))) (if (fx< end 0) n end)))
 
-;; Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+;; Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
 (def xa-std-scan-atom (s idx n)
-  (if (>= idx n)
+  (if (or (fx>= idx n) (xa-std-is-delim (char-code-at s idx)))
     idx
-    (let ((cc (char-code (string-ref s idx))))
-      (if (xa-std-is-delim cc) idx (xa-std-scan-atom s (+ idx 1) n)))))
+    (xa-std-scan-atom s (fx+ idx 1) n)))
 
 ;; Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 (def xa-std-unesc (ch)
@@ -369,58 +365,45 @@
          (rep (xa-std-unesc nxtch)))
     (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
 
-;; Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
-(def xa-std-tok-loop (s idx n acc)
-  (if (>= idx n)
-    (cons t (reverse acc))
-    (let ((cc (char-code (string-ref s idx))))
+;; Slices one delimited token with no temporary chunk list on the common unescaped path.
+(def xa-std-read-delimited (s idx n term)
+  (let ((end (xa-std-scan-run s idx n term)))
+    (cond
+      ((fx>= end n) (xa-std-unclosed-token term))
+      ((fx= (char-code-at s end) term) (cons (fx+ end 1) (sub s idx end)))
+      ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
+      (t (xa-std-scan-str-esc s end n (if (fx> end idx) (list (sub s idx end)) nil) term)))))
+
+;; Reads one string token, preserving its case and bytes.
+(def xa-std-tok-str (s idx n) (xa-std-read-delimited s idx n 34))
+
+;; Reads one bar symbol token; the caller interns the text after a successful read.
+(def xa-std-tok-bar (s idx n) (xa-std-read-delimited s idx n 124))
+
+;; Advances from the start of a comment's body to EOF or the next line.
+(def xa-std-tok-comment (s idx n)
+  (let ((end (xa-std-skip-comment s idx n))) (if (fx< end n) (fx+ end 1) n)))
+
+;; Selects the same diagnostic at EOF whether or not the token contained escapes.
+(def xa-std-unclosed-token (term)
+  (cons nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
+
+;; Checks the suffix for lexical errors, which take precedence over an earlier structural error.
+;; Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+(def xa-std-tok-loop (s idx n msg)
+  (if (fx>= idx n)
+    (vec 'err msg)
+    (let ((cc (char-code-at s idx))
+          (next (fx+ idx 1)))
       (cond
-        ((xa-std-is-ws cc) (xa-std-tok-loop s (+ idx 1) n acc))
-        ((equal cc 59) (xa-std-tok-comment s (+ idx 1) n acc))
-        ((and (equal cc 35)
-           (< (+ idx 1) n)
-           (equal (char-code (string-ref s (+ idx 1))) 40))
-         (xa-std-tok-loop s (+ idx 2) n (cons (cons 6 nil) acc)))
-        ((equal cc 40)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 1 nil) acc)))
-        ((equal cc 41)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 2 nil) acc)))
-        ((equal cc 39)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'quote) acc)))
-        ((equal cc 96)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'quasiquote) acc)))
-        ((equal cc 44)
-         (if (and (< (+ idx 1) n) (equal (char-code (string-ref s (+ idx 1))) 64))
-           (xa-std-tok-loop s (+ idx 2) n (cons (cons 3 'unquote-splicing) acc))
-           (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'unquote) acc))))
-        ((equal cc 34) (xa-std-tok-str s (+ idx 1) n acc))
-        ((equal cc 124) (xa-std-tok-bar s (+ idx 1) n acc))
-        (t
-         (let* ((end (xa-std-scan-atom s idx n))
-                (atm (sub s idx end)))
-           (xa-std-tok-loop s end n (cons (cons 5 atm) acc))))))))
-
-;; Skips a ';' comment line and tail-calls back into the tokenizer loop.
-(def xa-std-tok-comment (s idx n acc)
-  (let ((endc (xa-std-skip-comment s idx n))) (xa-std-tok-loop s endc n acc)))
-
-;; Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
-(def xa-std-tok-str (s idx n acc)
-  (let* ((res (xa-std-scan-str s idx n nil 34))
-         (nidx (car res))
-         (sv (cdr res)))
-    (if (null nidx)
-      (cons nil sv)
-      (xa-std-tok-loop s nidx n (cons (cons 4 sv) acc)))))
-
-;; |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
-(def xa-std-tok-bar (s idx n acc)
-  (let* ((res (xa-std-scan-str s idx n nil 124))
-         (nidx (car res))
-         (sv (cdr res)))
-    (if (null nidx)
-      (cons nil sv)
-      (xa-std-tok-loop s nidx n (cons (cons 7 sv) acc)))))
+        ((fx= cc 59) (xa-std-tok-loop s (xa-std-skip-comment s next n) n msg))
+        ((or (fx= cc 34) (fx= cc 124))
+         (let ((tok (xa-std-read-delimited s next n cc)))
+           (if (null (car tok)) (vec 'err (cdr tok)) (xa-std-tok-loop s (car tok) n msg))))
+        ((and (fx= cc 44) (fx< next n) (fx= (char-code-at s next) 64))
+         (xa-std-tok-loop s (fx+ next 1) n msg))
+        ((xa-std-is-delim cc) (xa-std-tok-loop s next n msg))
+        (t (xa-std-tok-loop s (xa-std-scan-atom s next n) n msg))))))
 
 ;; Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 (def xa-std-all-digits (s idx n)
@@ -466,16 +449,22 @@
           (let ((e3 (xa-std-fl-exp-end s e2 n)))
             (and (equal e3 n) (or dot (> e3 e2)))))))))
 
-;; Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
-(def xa-std-parse-atom (s)
-  (let ((low (string-downcase s)))
+;; Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+(def xa-std-parse-atom (s idx end cc)
+  (let ((n (fx- end idx)))
     (cond
-      ((equal low "nil") nil)
-      ((equal low "t") t)
-      ((xa-std-is-int-str s) (int s))
-      ((xa-std-fl-lit-p s) (xa-std-f64-parse s))
-      ((equal s ".") (xa-std-dot-marker))
-      (t (sym s)))))
+      ((and (fx= n 1) (fx= cc 46)) (xa-std-dot-marker))
+      ((and (fx= n 1) (or (fx= cc 116) (fx= cc 84))) t)
+      (t
+       (let ((text (sub s idx end)))
+         (cond
+           ((and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57))))
+            (cond
+              ((xa-std-is-int-str text) (int text))
+              ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
+              (t (sym text))))
+           ((and (fx= n 3) (or (fx= cc 110) (fx= cc 78)) (equal (string-downcase text) "nil")) nil)
+           (t (sym text))))))))
 
 ;; Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
 (def xa-std-wrap-quotes (val pfxs)
@@ -513,81 +502,78 @@
     (xa-std-build-list-rev (cdr (cdr ritems)) (xa-std-undot (car ritems)))
     (xa-std-fix-dots ritems nil)))
 
-;; Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
-(def xa-std-close-vec (ritems)
-  (if (xa-std-dot-penult-p ritems)
-    (cons nil "Dotted pair syntax not allowed inside vector literal")
-    (cons t (apply vec (xa-std-fix-dots ritems nil)))))
+;; Closes a vector after the caller has rejected dotted-pair syntax.
+(def xa-std-close-vec (items) (apply vec (xa-std-fix-dots items nil)))
 
-;; Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
-(def xa-std-close-frame (fkind ritems)
-  (if (equal fkind 2)
-    (xa-std-close-vec ritems)
-    (cons t (xa-std-close-list ritems))))
+;; Constructs the active frame's value after its delimiter and prefixes have been checked.
+(def xa-std-close-frame (kind items)
+  (if (fx= kind 2) (xa-std-close-vec items) (xa-std-close-list items)))
 
-;; Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
-(def xa-std-attach (val stk kstk qstk toks)
-  (let* ((qc (car qstk))
-         (w (xa-std-wrap-quotes (if (null qc) val (xa-std-undot val)) qc))
-         (nstk (cons (cons w (car stk)) (cdr stk)))
-         (nqstk (cons nil (cdr qstk))))
-    (xa-std-parse-loop toks nstk kstk nqstk)))
-
-;; Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
-(def xa-std-parse-end (stk qstk)
-  (if (or (pairp (cdr stk)) (not (null (car qstk))))
+;; Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
+(def xa-std-parse-end (items pfx parents)
+  (if (or (not (null parents)) (not (null pfx)))
     (vec 'err "Unclosed '(' or '#(' or dangling quote")
-    (vec 'ok (xa-std-fix-dots (car stk) nil))))
+    (vec 'ok (xa-std-fix-dots items nil))))
 
-;; Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
-(def xa-std-parse-loop (toks stk kstk qstk)
-  (if (null toks)
-    (xa-std-parse-end stk qstk)
-    (let* ((tok (car toks))
-           (rem (cdr toks))
-           (kind (car tok))
-           (val (cdr tok)))
-      (cond
-        ((equal kind 3)
-         (xa-std-parse-loop rem stk kstk (cons (cons val (car qstk)) (cdr qstk))))
-        ((equal kind 1)
-         (xa-std-parse-loop rem (cons nil stk) (cons 1 kstk) (cons nil qstk)))
-        ((equal kind 6)
-         (xa-std-parse-loop rem (cons nil stk) (cons 2 kstk) (cons nil qstk)))
-        ((equal kind 2) (xa-std-parse-rparen rem stk kstk qstk))
-        ((equal kind 4) (xa-std-attach val stk kstk qstk rem))
-        ((equal kind 7) (xa-std-attach (sym val) stk kstk qstk rem))
-        (t
-         (let ((atom (xa-std-parse-atom val)))
-           (xa-std-attach atom stk kstk qstk rem)))))))
+;; Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+(def xa-std-attach (val s idx n items pfx kind parents)
+  (let ((v (if (null pfx) val (xa-std-wrap-quotes (xa-std-undot val) pfx))))
+    (xa-std-parse-loop s idx n (cons v items) nil kind parents)))
 
-;; Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
-(def xa-std-parse-rparen (rem stk kstk qstk)
+;; Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+(def xa-std-parse-rparen (s idx n items pfx kind parents)
   (cond
-    ((null (cdr stk)) (vec 'err "Unexpected ')'"))
-    ((not (null (car qstk))) (vec 'err "Dangling quote before ')'"))
+    ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'"))
+    ((not (null pfx)) (xa-std-tok-loop s idx n "Dangling quote before ')'"))
+    ((and (fx= kind 2) (xa-std-dot-penult-p items))
+     (xa-std-tok-loop s idx n "Dotted pair syntax not allowed inside vector literal"))
     (t
-     (let ((closed (xa-std-close-frame (car kstk) (car stk))))
-       (if (null (car closed))
-         (vec 'err (cdr closed))
-         (xa-std-attach (cdr closed) (cdr stk) (cdr kstk) (cdr qstk) rem))))))
+     (let* ((val (xa-std-close-frame kind items))
+            (parent (car parents))
+            (head (car parent)))
+       (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
 
-;; Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+;; Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+(def xa-std-parse-delimited (s idx n items pfx kind parents cc)
+  (let ((tok (if (fx= cc 124) (xa-std-tok-bar s idx n) (xa-std-tok-str s idx n))))
+    (if (null (car tok))
+      (vec 'err (cdr tok))
+      (xa-std-attach (if (fx= cc 124) (sym (cdr tok)) (cdr tok)) s (car tok) n items pfx kind parents))))
+
+;; Reads directly into reversed frame elements instead of building and then walking a token list.
+(def xa-std-parse-loop (s idx n items pfx kind parents)
+  (if (fx>= idx n)
+    (xa-std-parse-end items pfx parents)
+    (let ((cc (char-code-at s idx))
+          (next (fx+ idx 1)))
+      (cond
+        ((xa-std-is-ws cc) (xa-std-parse-loop s next n items pfx kind parents))
+        ((fx= cc 40)
+         (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
+        ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
+        ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
+        ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+         (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
+        ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
+        ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
+        ((fx= cc 44)
+         (if (and (fx< next n) (fx= (char-code-at s next) 64))
+           (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
+           (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
+        ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
+        (t
+         (let* ((end (xa-std-scan-atom s next n))
+                (val (xa-std-parse-atom s idx end cc))
+                (v (if (null pfx) val (xa-std-wrap-quotes (xa-std-undot val) pfx))))
+           (xa-std-parse-loop s end n (cons v items) nil kind parents)))))))
+
+;; Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 (def xa-std-parse-lisp-try (src)
   (let* ((n (string-length src))
-         (start
-           (if (and (>= n 2)
-                    (equal (char-code (string-ref src 0)) 35)
-                    (equal (char-code (string-ref src 1)) 33))
-             (let ((nl (xa-std-skip-comment src 2 n)))
-               (if (< nl n) (+ nl 1) n))
-             0))
-         (tres (xa-std-tok-loop src start n nil)))
-    (if (null (car tres))
-      (vec 'err (cdr tres))
-      (xa-std-parse-loop (cdr tres) (list nil) (list 0) (list nil)))))
+         (start (if (and (fx>= n 2) (string-eq-at src 0 "#!")) (xa-std-tok-comment src 2 n) 0)))
+    (xa-std-parse-loop src start n nil nil 0 nil)))
 
-;; Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+;; Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
 (def xa-std-parse-lisp (src)
   (let ((r (xa-std-parse-lisp-try src)))
     (if (eq (vec-ref r 0) 'ok)
@@ -598,21 +584,9 @@
 ;; A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
 ;; starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
 ;; as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
-;; Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+;; Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
 (def xa-std-sym-bad-char (cc)
-  (or (equal cc 32)
-    (equal cc 9)
-    (equal cc 10)
-    (equal cc 13)
-    (equal cc 40)
-    (equal cc 41)
-    (equal cc 59)
-    (equal cc 39)
-    (equal cc 34)
-    (equal cc 96)
-    (equal cc 44)
-    (equal cc 124)
-    (equal cc 92)))
+  (or (xa-std-is-delim cc) (fx= cc 124) (fx= cc 92)))
 
 ;; Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 (def xa-std-sym-scan (s i n)
@@ -621,17 +595,17 @@
     ((xa-std-sym-bad-char (char-code-at s i)) t)
     (t (xa-std-sym-scan s (+ i 1) n))))
 
-;; Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+;; Decides whether a symbol must print with bars to round-trip as a symbol.
 (def xa-std-sym-needs-bar (s)
-  (let ((n (len s)))
-    (cond
-      ((equal n 0) t)
-      ((equal s "nil") t)
-      ((equal s ".") t)
-      ((equal (char-code-at s 0) 35) t)
-      ((xa-std-is-int-str s) t)
-      ((xa-std-fl-lit-p s) t)
-      (t (xa-std-sym-scan s 0 n)))))
+  (let* ((n (string-length s))
+         (cc (if (fx= n 0) 0 (char-code-at s 0))))
+    (or (fx= n 0)
+      (fx= cc 35)
+      (and (fx= cc 46) (fx= n 1))
+      (equal s "nil")
+      (and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57)))
+        (or (xa-std-is-int-str s) (xa-std-fl-lit-p s)))
+      (xa-std-sym-scan s 0 n))))
 
 ;; Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
 (def xa-std-sym-bar-run (s i n)

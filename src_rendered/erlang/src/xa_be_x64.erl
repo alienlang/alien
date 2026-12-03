@@ -13475,13 +13475,17 @@ end, nil, Ext, Jc, NextId, VenMap, VenRev, Acc)
         end
     end.
 
-%% Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev).
+%% Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
 xa_be_x64_jit_rw_loop(Insts, Jc, NextId, VenMap, VenRev, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> [lists:reverse(Acc), NextId, VenMap, VenRev];
         false ->
-            R = xa_be_x64_jit_rw_ins(al_car(Insts), Jc, NextId, VenMap, VenRev, Acc),
-            xa_be_x64_jit_rw_loop(al_cdr(Insts), Jc, al_nth(1, R), al_nth(2, R), al_nth(3, R), al_nth(0, R))
+            Ins = al_car(Insts),
+            case al_car(Ins) of
+                AlCase_1 when AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47 -> R = xa_be_x64_jit_rw_ins(Ins, Jc, NextId, VenMap, VenRev, Acc),
+                xa_be_x64_jit_rw_loop(al_cdr(Insts), Jc, al_nth(1, R), al_nth(2, R), al_nth(3, R), al_nth(0, R));
+                _ -> xa_be_x64_jit_rw_loop(al_cdr(Insts), Jc, NextId, VenMap, VenRev, [Ins | Acc])
+            end
     end.
 
 %% Resolve external `quad-label` words in JIT data to absolute host addresses (all data references are absolute).

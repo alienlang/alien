@@ -2108,7 +2108,7 @@
          (st24 (xa-air-l-open-blk (car br) nil nil st23))
          (c3 (xa-air-l-emit-int 3 st24))
          (rtr (xa-air-l-emit1 "pvrt" "val" "h.vec.ref" (list (list 'var v) (list 'var (car c3))) (cdr c3)))
-         (rtnil (xa-air-l-emit1 "pvrn" "b1" "h.is" (list (list 'imm-kind "nil") (list 'var (car rtr))) (cdr rtr)))
+         (rtnil (xa-air-l-emit1 "pvrn" "b1" "h.null?" (list (list 'var (car rtr))) (cdr rtr)))
          (st25 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car rtnil) (car bok) (car brv)) (cdr rtnil)))
          (st26 (xa-air-l-open-blk (car brv) nil nil st25))
          (rtvec (xa-air-l-emit1 "pvrv" "b1" "h.is" (list (list 'imm-kind "vec") (list 'var (car rtr))) st26))

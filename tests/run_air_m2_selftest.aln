@@ -112,9 +112,20 @@
          (src (string-join
                 (list "(def add2 ((x i64) (y i64)) -> i64 (fx+ x y))"
                       "(def fact (n acc) (if (<= n 1) acc (fact (- n 1) (* acc n))))"
+                      "(def grow-persistent ((n int) (pv (pvec (vec int)))) -> (pvec (vec int))"
+                      "  (if (= n 0) pv (grow-persistent (- n 1) (pvec-push pv (vec n)))))"
+                      "(def find-after (lookup) (lookup \"green blue green\" \"green\" 1))"
                       "(def run ()"
-                      "  (let ((xs (list (add2 20 22) (fact 12 1))))"
-                      "    (fx+ (car xs) (car (cdr xs)))))"
+                      "  (let* ((xs (list (add2 20 22) (fact 12 1)))"
+                      "         (empty (grow-persistent 0 (pvec-empty)))"
+                      "         (full (grow-persistent 33 empty)))"
+                      "    (list (fx+ (car xs) (car (cdr xs))) (pvec-len empty) (pvec-len full)"
+                      "      (find-after string-find) (string-find \"abc\" \"a\" -9)"
+                      "      (string-find \"abc\" \"\" 3) (string-find \"abc\" \"\" 4)"
+                      "      (string-find \"abc\" \"z\" 0) (string-find \"\" \"\" -1)"
+                      "      (with-arena"
+                      "        (let ((hay (cat \"é\" \"x\")) (needle (substring \"!x?\" 1 2)))"
+                      "          (string-find hay needle 0))))))"
                       "(fx+ 1 2)")
                 "\n"))
          (_w (write-file src-path (cat src "\n")))

@@ -7473,6 +7473,7 @@
          (s2 (xan-st-add-eq-int (cdr lr) (xan-lin-add (xan-lin-var (car lr)) (xan-lin-const (- 0 n))))))
     (cons t (list (vec vid 'vec s2)))))
 
+;; Partition symbolic `or` operand branches into truthy short-circuit results and falsy continuation states.
 (def xan-vc-eval-or-split-brs (brs tbr-acc fst-acc)
   (if (null brs)
     (cons t (cons (reverse tbr-acc) (reverse fst-acc)))
@@ -7489,12 +7490,14 @@
               (xan-rev-append tbrs tbr-acc)
               (xan-rev-append f-pr fst-acc))))))))
 
+;; Evaluate remaining value-position `or` operands across every falsy path state.
 (def xan-vc-eval-or-on-sts (args env sts genv exp-k acc)
   (if (null sts)
     (cons t (reverse acc))
     (xan-let-ok ((r (xan-vc-eval-or args env (car sts) genv exp-k)))
       (xan-vc-eval-or-on-sts args env (cdr sts) genv exp-k (xan-rev-append r acc)))))
 
+;; Symbolically evaluate short-circuiting value-position `(or ...)` without duplicating operand effects or capturing temps.
 (def xan-vc-eval-or (args env st genv exp-k)
   (cond
     ((null args) (cons t (list (vec (xan-st-false-id) 'bool st))))
@@ -7505,12 +7508,14 @@
                   (fbrs (xan-vc-eval-or-on-sts (cdr args) env (cdr sp) genv exp-k nil)))
        (cons t (xan-append-fast (car sp) fbrs))))))
 
+;; Evaluate remaining value-position `and` operands across every truthy path state.
 (def xan-vc-eval-and-on-sts (args env sts genv exp-k acc)
   (if (null sts)
     (cons t (reverse acc))
     (xan-let-ok ((r (xan-vc-eval-and args env (car sts) genv exp-k)))
       (xan-vc-eval-and-on-sts args env (cdr sts) genv exp-k (xan-rev-append r acc)))))
 
+;; Symbolically evaluate short-circuiting value-position `(and ...)` returning the final operand or false on short-circuit.
 (def xan-vc-eval-and (args env st genv exp-k)
   (cond
     ((null args) (cons t (list (vec (xan-st-true-id) 'bool st))))

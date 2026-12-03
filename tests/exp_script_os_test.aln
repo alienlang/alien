@@ -1031,8 +1031,15 @@
          (a25 (check-true "run-ab-bench rejects empty (car cap-argv)"
                           (and (null (at ab-bad-cap 0))
                                (fx>= (string-find (at ab-bad-cap 2) "cap-argv" 0) 0))
-                          a24)))
-    a25))
+                          a24))
+         (inf (f64 "inf"))
+         (a26 (check-eq "ratio-str indeterminate infinity ratio" (bench/ratio-str inf inf) "N/A" a25))
+         (a27 (check-eq "ratio-str infinite denominator" (bench/ratio-str 5 inf) "N/A" a26))
+         (a28 (check-eq "ratio threshold rejects indeterminate ratio" (bench/exceeds-limit-p inf inf 1.0) t a27))
+         (a29 (check-eq "ratio threshold rejects infinite limit" (bench/exceeds-limit-p 5 5 inf) t a28))
+         (a30 (check-eq "ratio formatting rejects quotient overflow" (bench/ratio-str 1.0e+308 0.5) "N/A" a29))
+         (a31 (check-eq "ratio threshold allows equality" (bench/exceeds-limit-p 5 4 1.25) nil a30)))
+    a31))
 
 ;; Exercise exp.testkit: check-assembled (fresh + stale + comments + unreadable), backend-entry, compile-aln, skip-*, expect-*.
 (def test-testkit (acc) (!io !fs !exec !try)
@@ -1114,15 +1121,35 @@
                         (list "[SKIP] elf_vs_gas cross-check: as not found")
                         a23))
          (a25 (check-eq "skip-tools on synthesized skip" tl2 "as" a24))
-         (a26 (check-eq "skip-tools empty" (tk/skip-tools nil) "" a25))
+         (a25b (check-eq "mixed skip log preserves independent GAS skip"
+                          (tk/skip-scan (cat log1 "elf_vs_gas=SKIPPED(objdump not found)\n"))
+                          (list "[SKIP] arm check: qemu-aarch64 not found"
+                                "[SKIP] check1: lean not found"
+                                "[SKIP] elf_vs_gas cross-check: objdump not found"
+                                "[SKIP] gas check: as not found")
+                          a25))
+         (a25c (check-eq "GAS summary does not double-count its detailed skip"
+                          (tk/skip-scan (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found\n"
+                                             "elf_vs_gas=SKIPPED(objdump not found)\n"))
+                          (list "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found")
+                          a25b))
+         (a26 (check-eq "skip-tools empty" (tk/skip-tools nil) "" a25c))
          (a27 (check-eq "expect-eq pass" (at (tk/expect-eq "eq-p" 1 1) 0) t a26))
          (a28 (check-eq "expect-eq fail" (at (tk/expect-eq "eq-f" 1 2) 0) nil a27))
          (a29 (check-eq "expect-contains pass" (at (tk/expect-contains "has-p" "abcdef" "cde") 0) t a28))
          (a30 (check-eq "expect-contains fail" (at (tk/expect-contains "has-f" "abcdef" "xyz") 0) nil a29))
          (a31 (check-eq "expect-rc vec pass" (at (tk/expect-rc "rc-v" (vec 0 "" "") 0) 0) t a30))
          (a32 (check-eq "expect-rc list pass" (at (tk/expect-rc "rc-l" (list 3 "" "e") 3) 0) t a31))
-         (a33 (check-eq "expect-rc int fail" (at (tk/expect-rc "rc-i" 1 0) 0) nil a32)))
-    a33))
+         (a33 (check-eq "expect-rc int fail" (at (tk/expect-rc "rc-i" 1 0) 0) nil a32))
+         (a34 (check-eq "expect-rc rejects a missing status even when expected matches"
+                        (at (tk/expect-rc "rc-missing" (vec) nil) 0) nil a33))
+         (a35 (check-eq "expect-rc rejects a text status even when expected matches"
+                        (at (tk/expect-rc "rc-text" (list "0" "" "") "0") 0) nil a34))
+         (a36 (check-eq "expect-rc rejects incomplete process results"
+                        (at (tk/expect-rc "rc-short" (list 0) 0) 0) nil a35))
+         (a37 (check-eq "expect-rc still accepts extended process result vectors"
+                        (at (tk/expect-rc "rc-extra" (vec 0 "out" "err" 1.0) 0) 0) t a36)))
+    a37))
 
 ;; Subprocess helper verifying exec-in-dir and exec-ulimit-v preserve inherited im/iv/d env vars (R1-F4).
 (def helper-probe-env-vars (dir) (!io !exec)
@@ -1303,6 +1330,67 @@
                              a14)))
     a15))
 
+;; Runs process wrappers in a child with known inherited shell options. A native executable observes raw env values.
+(def helper-equals-env (dir exe pe) (!io !exec !fs-ro !actors !try)
+  (let* ((abs (sh/path-join dir exe))
+         (vars (list "SHELLOPTS" "BASHOPTS" "IFS" "ALIEN_ROUND3"))
+         (abs-argv (cons abs vars))
+         (rel-argv (cons exe vars))
+         (extra (list (cons "ALIEN_ROUND3" "")))
+         (override (list (cons "SHELLOPTS" "xtrace") (cons "BASHOPTS" "") (cons "IFS" " ,") (cons "ALIEN_ROUND3" "")))
+         (mixed (list (cons "SHELLOPTS" nil) (cons "BASHOPTS" "extglob") (cons "IFS" nil) (cons "ALIEN_ROUND3" "ok")))
+         (bare (sh/exec-env (list (cons "PATH" dir)) (list "-print= env'\"" "IFS") ""))
+         (direct (sh/exec-env extra abs-argv ""))
+         (explicit (sh/exec-env override abs-argv ""))
+         (chdir (sh/exec-in-dir dir nil rel-argv ""))
+         (chdir-over (sh/exec-in-dir dir override rel-argv ""))
+         (chdir-mixed (sh/exec-in-dir dir mixed rel-argv ""))
+         (limited (sh/exec-ulimit-v 1048576 abs-argv ""))
+         (par (car (sh/run-parallel 1 (list (vec "eq" rel-argv override dir nil)))))
+         (base (vec 0 "noexec:nounset\nextglob:failglob\n|\nouter\n" ""))
+         (updated (vec 0 "xtrace\n\n ,\n\n" "")))
+    (list (and (equal direct (vec 0 "noexec:nounset\nextglob:failglob\n|\n\n" ""))
+               (equal explicit updated)
+               (equal bare (vec 0 "|\n" "")))
+          (and (equal chdir base) (equal chdir-over updated) (equal limited base)
+               (equal chdir-mixed (vec 1 "extglob\nok\n" ""))
+               (fx= (at par 1) 0) (equal (at par 2) (at updated 1)) (equal (at par 3) ""))
+          (and (fx= (at (sh/exec-env override (list "") "") 0) 127)
+               (fx= (at (sh/exec-in-dir dir nil (list "") "") 0) 127))
+          (if (null (sh/sys-which "timeout"))
+            "[SKIP] exec-timeout with '=' executable: timeout not found"
+            (equal (sh/exec-timeout 5 override abs-argv "") updated))
+          (equal (sh/exec-env override (list pe "SHELLOPTS" "BASHOPTS") "") (vec 0 "xtrace\n\n" "")))))
+
+;; Verifies special characters in executable paths and exact inherited, set, and unset child environment values.
+(def test-sh-equals-env (acc) (!io !fs !exec !try)
+  (let ((pe (sh/sys-which "printenv")))
+    (if (null pe)
+      (progn
+        (print "[SKIP] '=' executable environment tests: printenv not found")
+        acc)
+      (let* ((td (sh/mktemp-dir "exp-equals-env"))
+             (exe "-dir= 'spaced\"/echo env")
+             (bare "-print= env'\"")
+             (abs (sh/path-join td exe))
+             (self-bin (car (sys-argv)))
+             (ready (and (sh/mkdir-p (sh/dirname abs)) (sh/cp-file pe abs) (sh/cp-file pe (sh/path-join td bare))))
+             (out (if ready
+                    (sh/exec-cmd (list "/usr/bin/env" "SHELLOPTS=noexec:nounset" "BASHOPTS=extglob:failglob"
+                                       "IFS=|" "ALIEN_ROUND3=outer" self-bin "--call" "helper-equals-env"
+                                       "--args" (format-sexp (list td exe pe)))
+                                 "")
+                    (vec 127 "" "could not create executable fixtures")))
+             (_rm (sh/rm-rf td))
+             (r (if (fx= (at out 0) 0) (car (parse-lisp (at out 1))) nil))
+             (a1 (check-eq "exec-env preserves raw shell options on '=' executable paths" (nth 0 r) t acc))
+             (a2 (check-eq "exec-in-dir, exec-ulimit-v, run-parallel preserve raw shell options" (nth 1 r) t a1))
+             (a3 (check-eq "empty executable is still rejected" (nth 2 r) t a2))
+             (a4 (if (stringp (nth 3 r))
+                   (progn (print (nth 3 r)) a3)
+                   (check-eq "exec-timeout preserves raw shell options" (nth 3 r) t a3))))
+        (check-eq "plain executable retains exact env values" (nth 4 r) t a4)))))
+
 ;; Run every exp.sh, exp.bench, and exp.testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((a0 (cons 0 0))
@@ -1316,8 +1404,9 @@
          (a8 (test-testkit a7))
          (a9 (test-wave1-os a8))
          (a10 (test-exp-audit-os a9))
-         (passed (car a10))
-         (failed (cdr a10)))
+         (a11 (test-sh-equals-env a10))
+         (passed (car a11))
+         (failed (cdr a11)))
     (print (cat "EXP_SCRIPT_OS_TEST: " (str passed) " passed, " (str failed) " failed"))
     (if (fx> failed 0)
       (error (cat "exp_script_os_test failed with " (str failed) " failures"))
