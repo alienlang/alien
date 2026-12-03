@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 438 fns, 0 structs | 172 effectful]
+// [Alien pure view (rust) | 439 fns, 0 structs | 172 effectful]
 // effects: sys-exec=60, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6267,6 +6267,14 @@ pub fn xac_count_law_thms(thm_names: XacStrList, acc: i64) -> i64 {
 }), acc)
 }
 
+/// Count theorems that are contract specs or laws, each ONCE (F4): a law named `foo-spec` (theorem `law_foo_spec`)
+/// must not satisfy both counts and so mask a contract whose spec theorem the extractor dropped.
+pub fn xac_count_spec_or_law_thms(thm_names: XacStrList, acc: i64) -> i64 {
+    xac_list_count_p(thm_names, (|nm| {
+    al_or(xac_spec_thm_p(nm), || xac_str_starts_with_p(nm, "law_"))
+}), acc)
+}
+
 /// Scan a Lean 4 source buffer inside a fresh arena and return theorem list, forbidden tokens, and namespace.
 pub fn xac_lean_scan_tokens(s: Val) -> Vec<Val> {
     if s.is_none() {
@@ -6497,6 +6505,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
         let theorems = xac_count_user_thms(thm_names, 0);
         let spec_theorems = xac_count_spec_thms(thm_names, 0);
         let law_theorems = xac_count_law_thms(thm_names, 0);
+        let spec_law_theorems = xac_count_spec_or_law_thms(thm_names, 0);
         let forb = al_at(toks, 2);
         let mod_name = al_at(toks, 3);
         let lean_lines = xac_count_lines(lean_txt);
@@ -6509,6 +6518,9 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
         } else if (law_theorems < laws_cnt) {
             xac_rm_temp_dir(lean_dir);
             xac_err_opts(opts, "verify", concat("Lean law proof count (", law_theorems.to_string(), ") < declared laws (", laws_cnt.to_string(), ")"), 1, t0)
+        } else if (spec_law_theorems < (contracts_cnt + laws_cnt)) {
+            xac_rm_temp_dir(lean_dir);
+            xac_err_opts(opts, "verify", concat("Lean spec+law proof count (", spec_law_theorems.to_string(), ") < declared contracts + laws (", (contracts_cnt + laws_cnt).to_string(), ")"), 1, t0)
         } else {
             if (!thm_names.is_none()) {
                 let ax_cmds = xac_build_print_axioms_loop(mod_name, thm_names, None);

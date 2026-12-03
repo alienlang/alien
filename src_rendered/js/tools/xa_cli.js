@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 438 fns, 0 structs | 172 effectful]
+// [Alien pure view (js) | 439 fns, 0 structs | 172 effectful]
 // effects: sys-exec=60, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6648,6 +6648,17 @@ function xacCountLawThms(thmNames, acc) {
 }), acc);
 }
 
+/**
+ * Count theorems that are contract specs or laws, each ONCE (F4): a law named `foo-spec` (theorem `law_foo_spec`)
+ * must not satisfy both counts and so mask a contract whose spec theorem the extractor dropped.
+ */
+/** @param {XacStrList} thmNames @param {bigint} acc @returns {bigint} */
+function xacCountSpecOrLawThms(thmNames, acc) {
+  return xacListCountP(thmNames, ((nm) => {
+  return al_or(xacSpecThmP(nm), () => xacStrStartsWithP(nm, "law_"));
+}), acc);
+}
+
 /** Scan a Lean 4 source buffer inside a fresh arena and return theorem list, forbidden tokens, and namespace. */
 /** @param {unknown} s @returns {readonly unknown[]} */
 function xacLeanScanTokens(s) {
@@ -6886,6 +6897,7 @@ function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, contractsCn
     const theorems = xacCountUserThms(thmNames, 0n);
     const specTheorems = xacCountSpecThms(thmNames, 0n);
     const lawTheorems = xacCountLawThms(thmNames, 0n);
+    const specLawTheorems = xacCountSpecOrLawThms(thmNames, 0n);
     const forb = al_at(toks, 2n);
     const modName = al_at(toks, 3n);
     const leanLines = xacCountLines(leanTxt);
@@ -6898,6 +6910,9 @@ function xacVerifyLeanKernel(opts, fileP, leanBin, leanExe, workSrc, contractsCn
     } else if ((lawTheorems < lawsCnt)) {
       xacRmTempDir(leanDir);
       return xacErrOpts(opts, "verify", ("Lean law proof count (" + String(lawTheorems) + ") < declared laws (" + String(lawsCnt) + ")"), 1n, t0);
+    } else if ((specLawTheorems < (contractsCnt + lawsCnt))) {
+      xacRmTempDir(leanDir);
+      return xacErrOpts(opts, "verify", ("Lean spec+law proof count (" + String(specLawTheorems) + ") < declared contracts + laws (" + String((contractsCnt + lawsCnt)) + ")"), 1n, t0);
     } else {
       if ((!(thmNames === null))) {
         const axCmds = xacBuildPrintAxiomsLoop(modName, thmNames, null);

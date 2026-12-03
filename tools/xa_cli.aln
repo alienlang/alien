@@ -5535,6 +5535,11 @@
 (def xac-count-law-thms ((thm-names xac-StrList) (acc i64)) -> i64
   (xac-list-count-p thm-names (lambda (nm) (xac-str-starts-with-p nm "law_")) acc))
 
+;; Count theorems that are contract specs or laws, each ONCE (F4): a law named `foo-spec` (theorem `law_foo_spec`)
+;; must not satisfy both counts and so mask a contract whose spec theorem the extractor dropped.
+(def xac-count-spec-or-law-thms ((thm-names xac-StrList) (acc i64)) -> i64
+  (xac-list-count-p thm-names (lambda (nm) (or (xac-spec-thm-p nm) (xac-str-starts-with-p nm "law_"))) acc))
+
 ;; Scan a Lean 4 source buffer inside a fresh arena and return theorem list, forbidden tokens, and namespace.
 (def xac-lean-scan-tokens ((s any)) -> (vec any)
   (if (null s)
@@ -5748,6 +5753,7 @@
                (theorems (xac-count-user-thms thm-names 0))
                (spec-theorems (xac-count-spec-thms thm-names 0))
                (law-theorems (xac-count-law-thms thm-names 0))
+               (spec-law-theorems (xac-count-spec-or-law-thms thm-names 0))
                (forb (at toks 2))
                (mod-name (at toks 3))
                (lean-lines (xac-count-lines lean-txt)))
@@ -5766,6 +5772,12 @@
              (xac-rm-temp-dir lean-dir)
              (xac-err-opts opts "verify"
                (cat "Lean law proof count (" (str law-theorems) ") < declared laws (" (str laws-cnt) ")")
+               1 t0))
+            ((< spec-law-theorems (+ contracts-cnt laws-cnt))
+             (xac-rm-temp-dir lean-dir)
+             (xac-err-opts opts "verify"
+               (cat "Lean spec+law proof count (" (str spec-law-theorems) ") < declared contracts + laws ("
+                    (str (+ contracts-cnt laws-cnt)) ")")
                1 t0))
             (t
              (if (not (null thm-names))

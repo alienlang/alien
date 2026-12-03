@@ -93,6 +93,28 @@
          "native standalone theorem"
          fail)))
 
+;; Run the F4 group: a law named `*-spec` (theorem `law_<x>_spec`) must not stand in for a contract's spec theorem;
+;; a stub alien-lean emits only that law theorem for a source declaring one contract and one law.
+(def run-spec-count-group (alien tdir env-base fail) (!io !fs !exec)
+  (let* ((src (sh/path-join tdir "f4_spec.aln"))
+         (stub (sh/path-join tdir "stub-alien-lean"))
+         (lean-txt "namespace AlienExtracted\ntheorem law_add0_spec : True := trivial\nend AlienExtracted\n")
+         (_ws (write-file src (cat "(law add0-spec (x) (+ x 0) x)\n"
+                                   "(def g ((x i64)) -> (i64 (>= result 0)) (requires (>= x 0) (< x 100)) x)\n")))
+         (_wl (write-file stub (cat "#!/bin/sh\nout=\n"
+                                    "while [ $# -gt 0 ]; do if [ \"$1\" = --out ]; then out=$2; shift; fi; shift; done\n"
+                                    "printf '%s' " (sh-single-quote lean-txt) " > \"$out\"\n")))
+         (_ch (sh/chmod "755" stub))
+         (r (sh/exec-env env-base (list alien "--lean-bin" stub "--verify" "--file" src) ""))
+         (o (combined-out r)))
+    (if (s/contains o "Lean 4 binary not found")
+      (progn
+        (print "[SKIP] law_*_spec theorem cannot pad the contract spec count: lean not found")
+        fail)
+      (chk (and (fx= (at r 0) 1) (s/contains o "spec+law proof count"))
+           "law_*_spec theorem cannot pad the contract spec count (F4)"
+           fail))))
+
 ;; Run group 5: capability name validation (--caps).
 (def run-caps-group (alien io-aln env-base fail) (!io !exec)
   (let* ((r1 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--caps" "io,bogus") ""))
@@ -661,6 +683,7 @@
              (f12 (run-args-parity-group alien air-eval tdir env-base f11))
              (f13 (run-audit-sec-group alien alien-run comp m5-aln tdir env-base f12))
              (f14 (run-m2-stat-diag-group alien alien-run tdir env-base f13))
+             (f15 (run-spec-count-group alien tdir env-base f14))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f14 0) 0 1)))))
+        (if (fx= f15 0) 0 1)))))

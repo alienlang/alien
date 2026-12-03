@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 567 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 598 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -532,9 +532,9 @@ func xaBeA64LdstUnscaledWord(base any, rt any, rn any, simm9 any) any {
 	return xaBeA64U32((base | (alWrap(((s & 511) << 12)) | (alWrap((xaBeA64ChkReg31(rn, "rn") << 5)) | xaBeA64ChkReg31(rt, "rt")))))
 }
 
-// Encode an ARMv8 register-offset load/store `[Xn, Xm, LSL #scale]` with S-bit scaling toggle.
+// Encode an ARMv8 register-offset load/store `[Xn, Xm, LSL #scale]` with S-bit scaling toggle (0 or 1, else raises).
 func xaBeA64LdstRegWord(base any, rt any, rn any, rm any, sbit any) any {
-	return xaBeA64U32((base | (alWrap((xaBeA64ChkReg31(rm, "rm") << 16)) | (alWrap(((sbit & 1) << 12)) | (alWrap((xaBeA64ChkReg31(rn, "rn") << 5)) | xaBeA64ChkReg31(rt, "rt"))))))
+	return xaBeA64U32((base | (alWrap((xaBeA64ChkReg31(rm, "rm") << 16)) | (alWrap((xaBeA64ChkU(sbit, 1, "ldst-reg S bit") << 12)) | (alWrap((xaBeA64ChkReg31(rn, "rn") << 5)) | xaBeA64ChkReg31(rt, "rt"))))))
 }
 
 // Encode an ARMv8 unsigned scaled-offset load/store (LDR*/STR*), verifying alignment and imm12 range.
@@ -552,6 +552,110 @@ func xaBeA64LdstScaledWord(base any, rt any, rn any, off any, scale any) any {
 func xaBeA64PairWord(base any, rt1 any, rt2 any, rn any, simm7 any) any {
 	s := xaBeA64ChkS(simm7, -64, 63, "pair simm7")
 	return xaBeA64U32((base | (alWrap(((s & 127) << 15)) | (alWrap((xaBeA64ChkReg31(rt2, "rt2") << 10)) | (alWrap((xaBeA64ChkReg31(rn, "rn") << 5)) | xaBeA64ChkReg31(rt1, "rt1"))))))
+}
+
+// NEON (AdvSIMD) integer arrangement bits Q<<30 | size<<22 for `b8 b16 h4 h8 s2 s4 d2`; `d2-ok` is nil for the
+// ops that reserve 64-bit lanes (MUL, MLA). Raises on any other arrangement.
+func xaBeA64VArrBits(arr any, d2Ok any) any {
+	__xar_case_k := arr
+	switch __xar_case_k {
+	case alSym("b8"):
+		return 0
+	case alSym("b16"):
+		return 1073741824
+	case alSym("h4"):
+		return 4194304
+	case alSym("h8"):
+		return 1077936128
+	case alSym("s2"):
+		return 8388608
+	case alSym("s4"):
+		return 1082130432
+	case alSym("d2"):
+		if alTruthy(d2Ok) {
+			return 1086324736
+		} else {
+			panic("Invalid AArch64 NEON arrangement d2 for this op")
+		}
+	default:
+		panic(alCat("Invalid AArch64 NEON arrangement: ", alStr(arr)))
+	}
+}
+
+// NEON floating-point arrangement bits Q<<30 | sz<<22 for `s2 s4 d2` (bit 23 belongs to the FP opcode).
+func xaBeA64VFpArrBits(arr any) any {
+	__xar_case_k := arr
+	switch __xar_case_k {
+	case alSym("s2"):
+		return 0
+	case alSym("s4"):
+		return 1073741824
+	case alSym("d2"):
+		return 1077936128
+	default:
+		panic(alCat("Invalid AArch64 NEON FP arrangement: ", alStr(arr)))
+	}
+}
+
+// Element width in bits of a NEON arrangement symbol.
+func xaBeA64VArrEbits(arr any) any {
+	__xar_case_k := arr
+	switch __xar_case_k {
+	case alSym("b8"), alSym("b16"):
+		return 8
+	case alSym("h4"), alSym("h8"):
+		return 16
+	case alSym("s2"), alSym("s4"):
+		return 32
+	case alSym("d2"):
+		return 64
+	default:
+		panic(alCat("Invalid AArch64 NEON arrangement: ", alStr(arr)))
+	}
+}
+
+// NEON across-lanes (ADDV/SMINV/SMAXV) arrangement bits: as xa-be-a64-v-arr-bits minus the reserved s2 and d2.
+func xaBeA64VAcrossBits(arr any) any {
+	if alEq(arr, alSym("s2")) {
+		panic("Invalid AArch64 NEON across-lanes arrangement s2")
+	} else {
+		return xaBeA64VArrBits(arr, nil)
+	}
+}
+
+// Encode a NEON shift-by-immediate (USHR/USRA): immh:immb = 2*esize - shift for a shift of 1..esize bits; only
+// the Q bit of the arrangement is used (immh carries the element size).
+func xaBeA64VShrWord(base any, arr any, rd any, rn any, sh any) any {
+	eb := xaBeA64VArrEbits(arr)
+	s := xaBeA64ChkS(sh, 1, eb, "NEON shift")
+	qbit := (xaBeA64VArrBits(arr, true) & 1073741824)
+	return xaBeA64Dproc2Word(((base | qbit) | alWrap((alWrap((alWrap((2 * eb)) - s)) << 16))), rd, rn, 0)
+}
+
+// imm5 field of a NEON element copy (DUP/UMOV/SMOV): index << (log2(bytes) + 1) | 1 << log2(bytes), the index
+// ranging over one 128-bit register.
+func xaBeA64VImm5(ebits any, idx any) any {
+	lg := func() any {
+	__xar_case_k := ebits
+	switch __xar_case_k {
+	case 8:
+		return 0
+	case 16:
+		return 1
+	case 32:
+		return 2
+	case 64:
+		return 3
+	default:
+		panic("Invalid AArch64 NEON element width")
+	}
+}()
+	return (alWrap((xaBeA64ChkU(idx, alWrap(((16 >> lg) - 1)), "NEON lane index") << alWrap((lg + 1)))) | alWrap((1 << lg)))
+}
+
+// Encode a NEON element copy word: base | imm5<<16 | Rn<<5 | Rd (imm5 occupies the 3-register Rm field).
+func xaBeA64VCopyWord(base any, ebits any, rd any, rn any, idx any) any {
+	return xaBeA64Dproc2Word(base, rd, rn, xaBeA64VImm5(ebits, idx))
 }
 
 // Look up a label's resolved virtual address in the assembler symbol table, enforcing code-label checks.
@@ -1055,6 +1159,86 @@ func xaBeA64InstWord(ins any, pcVaddr any, lbls any) any {
 		return xaBeA64Dproc2Word(237000704, a1, a2, 0)
 	case alSym("addv-8b"):
 		return xaBeA64Dproc2Word(238139392, a1, a2, 0)
+	case alSym("v-add"):
+		return xaBeA64Dproc2Word((237011968 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
+	case alSym("v-mul"):
+		return xaBeA64Dproc2Word((237018112 | xaBeA64VArrBits(a1, nil)), a2, a3, a4)
+	case alSym("v-mla"):
+		return xaBeA64Dproc2Word((237016064 | xaBeA64VArrBits(a1, nil)), a2, a3, a4)
+	case alSym("v-cmeq"):
+		return xaBeA64Dproc2Word((773884928 | xaBeA64VArrBits(a1, true)), a2, a3, a4)
+	case alSym("v-fadd"):
+		return xaBeA64Dproc2Word((237032448 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fmul"):
+		return xaBeA64Dproc2Word((773905408 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fmla"):
+		return xaBeA64Dproc2Word((237030400 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fcmeq"):
+		return xaBeA64Dproc2Word((237036544 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-orr"):
+		return xaBeA64Dproc2Word((245373952 | func() any {
+	__xar_case_k_2 := a1
+	switch __xar_case_k_2 {
+	case alSym("b8"):
+		return 0
+	case alSym("b16"):
+		return 1073741824
+	default:
+		panic("Invalid AArch64 NEON orr arrangement")
+	}
+}()), a2, a3, a4)
+	case alSym("v-mov"):
+		return xaBeA64Dproc2Word(1319115776, a1, a2, a2)
+	case alSym("v-fcvtl"):
+		return xaBeA64Dproc2Word(241268736, a1, a2, 0)
+	case alSym("v-fcvtl2"):
+		return xaBeA64Dproc2Word(1315010560, a1, a2, 0)
+	case alSym("v-sxtl"):
+		return xaBeA64Dproc2Word(253797376, a1, a2, 0)
+	case alSym("v-ushr"):
+		return xaBeA64VShrWord(788530176, a1, a2, a3, a4)
+	case alSym("v-usra"):
+		return xaBeA64VShrWord(788534272, a1, a2, a3, a4)
+	case alSym("v-addv"):
+		return xaBeA64Dproc2Word((238139392 | xaBeA64VAcrossBits(a1)), a2, a3, 0)
+	case alSym("v-sminv"):
+		return xaBeA64Dproc2Word((238135296 | xaBeA64VAcrossBits(a1)), a2, a3, 0)
+	case alSym("v-smaxv"):
+		return xaBeA64Dproc2Word((238069760 | xaBeA64VAcrossBits(a1)), a2, a3, 0)
+	case alSym("v-addp-d"):
+		return xaBeA64Dproc2Word(1592899584, a1, a2, 0)
+	case alSym("v-faddp-d"):
+		return xaBeA64Dproc2Word(2121324544, a1, a2, 0)
+	case alSym("v-dup-gpr"):
+		ab := xaBeA64VArrBits(a1, true)
+		return xaBeA64VCopyWord((234884096 | (ab & 1073741824)), xaBeA64VArrEbits(a1), a2, a3, 0)
+	case alSym("v-dup-elt"):
+		ab := xaBeA64VArrBits(a1, true)
+		return xaBeA64VCopyWord((234882048 | (ab & 1073741824)), xaBeA64VArrEbits(a1), a2, a3, a4)
+	case alSym("v-dup-s"):
+		return xaBeA64VCopyWord(1577059328, 32, a1, a2, a3)
+	case alSym("v-dup-d"):
+		return xaBeA64VCopyWord(1577059328, 64, a1, a2, a3)
+	case alSym("v-umov-b"):
+		return xaBeA64VCopyWord(234896384, 8, a1, a2, a3)
+	case alSym("v-umov-h"):
+		return xaBeA64VCopyWord(234896384, 16, a1, a2, a3)
+	case alSym("v-umov-s"):
+		return xaBeA64VCopyWord(234896384, 32, a1, a2, a3)
+	case alSym("v-umov-d"):
+		return xaBeA64VCopyWord(1308638208, 64, a1, a2, a3)
+	case alSym("v-smov-b"):
+		return xaBeA64VCopyWord(1308634112, 8, a1, a2, a3)
+	case alSym("v-smov-h"):
+		return xaBeA64VCopyWord(1308634112, 16, a1, a2, a3)
+	case alSym("v-smov-s"):
+		return xaBeA64VCopyWord(1308634112, 32, a1, a2, a3)
+	case alSym("v-movi0"):
+		return xaBeA64U32((1862329344 | xaBeA64ChkReg31(a1, "rd")))
+	case alSym("ldr-rq"):
+		return xaBeA64LdstRegWord(1021339648, a1, a2, a3, a4)
+	case alSym("str-rq"):
+		return xaBeA64LdstRegWord(1017145344, a1, a2, a3, a4)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}
@@ -2299,7 +2483,7 @@ func xaBeA64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 			} else {
 				return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, nil, alCons(ins, acc))
 			}
-		case alSym("cmn-i"), alSym("cmp-r"), alSym("cmp-sp"), alSym("tst-bm"), alSym("tst-bm0"), alSym("tst-r"), alSym("fcmp-d"), alSym("fcmp-s"), alSym("bcond-far"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz-far"), alSym("tbnz-far"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmov-ss"), alSym("fmov-sx"):
+		case alSym("cmn-i"), alSym("cmp-r"), alSym("cmp-sp"), alSym("tst-bm"), alSym("tst-bm0"), alSym("tst-r"), alSym("fcmp-d"), alSym("fcmp-s"), alSym("bcond-far"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz-far"), alSym("tbnz-far"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"):
 			return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, alCons(ins, acc))
 		case alSym("str-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"):
 			if (!(alEqual(nth(2, ins), 29))) {
@@ -2307,9 +2491,15 @@ func xaBeA64PeepRun(xs any, refM any, safeSlotMin any, hasJtblP any, copyM any, 
 			} else {
 				return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, nil, alCons(ins, acc))
 			}
+		case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+			if (alEqual(nth(2, ins), 29) || alEqual(nth(3, ins), 29)) {
+				return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, nil, alCons(ins, acc))
+			} else {
+				return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, alCons(ins, acc))
+			}
 		case alSym("stp-off"):
 			return xaBeA64PeepRun(r1, refM, safeSlotMin, hasJtblP, copyM, andM, nil, alCons(ins, acc))
-		case alSym("movz"), alSym("movn"), alSym("movk"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-r-lsl"), alSym("sub-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("madd"), alSym("msub"), alSym("and-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("lsl-v"), alSym("lsr-v"), alSym("asr-v"), alSym("ubfm"), alSym("sbfm"), alSym("extr"), alSym("rorv"), alSym("rbit"), alSym("clz"), alSym("rev"), alSym("rev32"), alSym("rev16"), alSym("cset"), alSym("csel"), alSym("adr-lbl"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"):
+		case alSym("movz"), alSym("movn"), alSym("movk"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-r-lsl"), alSym("sub-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("madd"), alSym("msub"), alSym("and-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("lsl-v"), alSym("lsr-v"), alSym("asr-v"), alSym("ubfm"), alSym("sbfm"), alSym("extr"), alSym("rorv"), alSym("rbit"), alSym("clz"), alSym("rev"), alSym("rev32"), alSym("rev16"), alSym("cset"), alSym("csel"), alSym("adr-lbl"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"):
 			d := nth(1, ins)
 			cm1 := func() any { if ((d < 31) && (!(copyM == nil))) { return xaBeA64PeepAlDelCopy(d, copyM, nil) }; return copyM }()
 			am1 := func() any { if ((d < 31) && (!(andM == nil))) { return xaBeA64PeepAlDelAnd(d, andM, nil) }; return andM }()
@@ -2842,9 +3032,13 @@ func xaBeA64NormRawForms(fs any, acc any) any {
 
 // Emit a minimal single-segment (RX) Linux AArch64 ELF64 binary from raw assembly forms (compatibility/tests).
 func xaBeA64EmitRawElf(forms any) any {
+	return xaBeA64EmitRawElfNfs(xaBeA64NormRawForms(forms, nil))
+}
+
+// Emit the single-segment raw ELF of already-normalized (internal-mnemonic) forms.
+func xaBeA64EmitRawElfNfs(nfs any) any {
 	vbase := 4194304
 	codeOff := 120
-	nfs := xaBeA64NormRawForms(forms, nil)
 	cinfo := xaBeA64LayoutCodeFixpoint(nfs, codeOff, vbase)
 	sz := nth(0, cinfo)
 	lbls := nth(1, cinfo)
@@ -2856,6 +3050,22 @@ func xaBeA64EmitRawElf(forms any) any {
 	__th_4 := xaBeA64EncodeLoop(wforms, codeOff, vbase, lbls, __th_3)
 	__th_5 := reverse(__th_4)
 	return alCons(sz, __th_5)
+}
+
+// Test support for tests/run_air_m5a_selftest.aln: compile the privileged `(air-module ...)` form that heads `forms`
+// (full RA, or the fast RA after a leading `(fast-ra)` form) and emit a raw ELF of the remaining raw driver forms
+// (which define `_start`) followed by the compiled code, which skips the legacy raw-form normalization (its
+// `movz`/`movk` operands are already internal). Raises on a parse or compile error.
+func xaBeA64EmitAirRawElf(forms any) any {
+	fastP := alEqual(alHead(forms), []any{alSym("fast-ra")})
+	fs := func() any { if alTruthy(fastP) { return alTail(forms) }; return forms }()
+	pr := xaAirParseMod(alHead(fs))
+	cr := func() any { if alTruthy(alHead(pr)) { return xaBeA64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), fastP, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
+	if alTruthy(xaAirErrP(cr)) {
+		panic(alCat("xa-be-a64-emit-air-raw-elf: ", alStr(alTail(cr))))
+	} else {
+		return xaBeA64EmitRawElfNfs(xaAppendFast(xaBeA64NormRawForms(alTail(fs), nil), xaBeA64NeonCatIrs(nth(0, alTail(cr)), nil)))
+	}
 }
 
 // Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
@@ -3911,7 +4121,7 @@ func xaBeA64StoreGpr(xloc any, reg any, st any) any {
 	}
 }
 
-// Load a resolved operand into FPR `freg`, routing FPR->FPR copies through 16B `tmp3` when SIMD is active.
+// Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active.
 func xaBeA64LoadFpr(xloc any, freg any, fr any, st any) any {
 	tag := alHead(xloc)
 	val := alTail(xloc)
@@ -3919,10 +4129,7 @@ func xaBeA64LoadFpr(xloc any, freg any, fr any, st any) any {
 		if (val == freg) {
 			return st
 		} else if alTruthy(xaBeA64FrHasSimd(fr)) {
-			tmp3 := xaBeA64FrTmp3(fr)
-			__th_1 := st
-			__th_2 := xaBeA64EmitStoreOff(alSym("q"), val, 29, tmp3, 17, __th_1)
-			return xaBeA64EmitLoadOff(alSym("q"), freg, 29, tmp3, 17, __th_2)
+			return xaBeA64Emit([]any{alSym("v-mov"), freg, val}, st)
 		} else {
 			return xaBeA64Emit([]any{alSym("fmov-dd"), freg, val}, st)
 		}
@@ -3955,10 +4162,7 @@ func xaBeA64StoreFpr(xloc any, freg any, fr any, st any) any {
 		if (val == freg) {
 			return st
 		} else if alTruthy(xaBeA64FrHasSimd(fr)) {
-			tmp3 := xaBeA64FrTmp3(fr)
-			__th_1 := st
-			__th_2 := xaBeA64EmitStoreOff(alSym("q"), freg, 29, tmp3, 17, __th_1)
-			return xaBeA64EmitLoadOff(alSym("q"), val, 29, tmp3, 17, __th_2)
+			return xaBeA64Emit([]any{alSym("v-mov"), val, freg}, st)
 		} else {
 			return xaBeA64Emit([]any{alSym("fmov-dd"), val, freg}, st)
 		}
@@ -7747,7 +7951,11 @@ func xaBeA64EmitAtomic(kind any, mty any, dsts any, args any, locMap any, vmap a
 	}
 }
 
-// SIMD (128-bit vector lowering via clean stacked lane ops on [x29+tmp0..tmp2] using d30/d31 & x16/x17/t0)
+// SIMD: AIR-L `v.*` ops lower to AArch64 AdvSIMD (NEON). Vector operands stay in their allocated V registers;
+// v30/v31 (never allocated) stage spilled operands and results, x16/x17 are the GPR scratch. Every vector is at
+// most 16 bytes (wider ones fail closed in xa-be-a64-v-chk-inst). 4- and 8-byte vectors use the 64-bit
+// arrangement (i64/f64 lanes always 2D) and lanes past a vector's own are don't-care. Forms without a NEON
+// instruction (i64 multiply, most horizontal reductions) keep the lane-by-lane emulation on [x29+tmp0..tmp2].
 // Decode an AIR `(vec elem lanes)` type into `(elem-type lanes elem-bytes total-bytes)`.
 func xaBeA64VecInfo(vty any) any {
 	if (pairp(vty) && alEq(alHead(vty), alSym("vec"))) {
@@ -7760,200 +7968,213 @@ func xaBeA64VecInfo(vty any) any {
 	}
 }
 
-// Lower 4B/8B/16B vector memory loads into an FPR/Q register or SIMD spill slot.
-func xaBeA64EmitVLoad(d0Xloc any, d0Ty any, rem any, locMap any, vmap any, fr any, dataMap any, st any) any {
-	vi := xaBeA64VecInfo(d0Ty)
-	tb := nth(3, vi)
-	dx := xaBeA64OpFprId(d0Xloc)
-	tx := func() any { if (dx >= 0) { return dx }; return 30 }()
-	wk := func() any {
-	if (tb <= 4) {
-		return alSym("s")
-	} else if (tb <= 8) {
-		return alSym("d")
-	} else {
-		return alSym("q")
-	}
-}()
-	__th_1 := st
-	__th_2 := xaBeA64EmitAddrAdd(16, nth(0, rem), nth(1, rem), locMap, vmap, fr, dataMap, __th_1)
-	__th_3 := xaBeA64EmitLoadOff(wk, tx, 16, 0, 17, __th_2)
-	return xaBeA64StoreFpr(d0Xloc, tx, fr, __th_3)
-}
-
-// Lower 4B/8B/16B vector memory stores from an FPR/Q operand (staging via `tmp0` across address calculation).
-func xaBeA64EmitVStore(vty any, rem any, locMap any, vmap any, fr any, dataMap any, st any) any {
+// NEON arrangement of an AIR vector type: the Q form for vectors over 8 bytes, the 64-bit form otherwise (i64/f64
+// lanes are always 2D, whose second lane a narrower vector ignores).
+func xaBeA64VArrOf(vty any) any {
 	vi := xaBeA64VecInfo(vty)
-	tb := nth(3, vi)
-	wk := func() any {
-	if (tb <= 4) {
-		return alSym("s")
-	} else if (tb <= 8) {
-		return alSym("d")
-	} else {
-		return alSym("q")
-	}
-}()
-	tmp0 := xaBeA64FrTmp0(fr)
-	opVal := nth(2, rem)
-	__th_1 := st
-	__th_2 := xaBeA64LoadOpFpr(opVal, 30, locMap, vmap, fr, dataMap, __th_1)
-	__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
-	__th_4 := xaBeA64EmitAddrAdd(16, nth(0, rem), nth(1, rem), locMap, vmap, fr, dataMap, __th_3)
-	__th_5 := xaBeA64EmitLoadOff(alSym("q"), 30, 29, tmp0, 17, __th_4)
-	return xaBeA64EmitStoreOff(wk, 30, 16, 0, 17, __th_5)
-}
-
-// Unroll scalar stores into consecutive lanes of `[x29 + tmp0]` for `v.broadcast`.
-func xaBeA64EmitVBroadcastLoop(idx any, lanes any, eb any, wk any, rsrc any, off any, st any) any {
-	if (idx >= lanes) {
-		return st
-	} else {
-		return xaBeA64EmitVBroadcastLoop(alWrap((idx + 1)), lanes, eb, wk, rsrc, alWrap((off + eb)), xaBeA64EmitStoreOff(wk, rsrc, 29, off, 17, st))
-	}
-}
-
-// Lower `v.broadcast` by replicating a scalar across lanes in `tmp0` and loading the 128-bit vector.
-func xaBeA64EmitVBroadcast(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
-	vi := xaBeA64VecInfo(d0Ty)
-	ety := nth(0, vi)
-	lanes := nth(1, vi)
 	eb := nth(2, vi)
-	tmp0 := xaBeA64FrTmp0(fr)
-	isFl := (alEqual(ety, "f64") || alEqual(ety, "f32"))
-	wk := func() any {
-	if alEqual(ety, "f64") {
-		return alSym("d")
-	} else if alEqual(ety, "f32") {
-		return alSym("s")
-	} else if alEqual(ety, "i8") {
-		return alSym("b")
-	} else if alEqual(ety, "i16") {
-		return alSym("h")
-	} else if alEqual(ety, "i32") {
-		return alSym("w")
-	} else {
-		return alSym("x")
-	}
-}()
-	s0 := func() any { if alTruthy(isFl) { return xaBeA64LoadOpFprTyped(srcOp, ety, 30, locMap, vmap, fr, dataMap, st) }; return xaBeA64LoadOpGpr(srcOp, 16, locMap, vmap, fr, nil, dataMap, st) }()
-	s1 := xaBeA64EmitVBroadcastLoop(0, lanes, eb, wk, func() any { if alTruthy(isFl) { return 30 }; return 16 }(), tmp0, s0)
-	dx := xaBeA64OpFprId(d0Xloc)
-	if (dx >= 0) {
-		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s1)
-	} else {
-		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s1)
-	}
-}
-
-// Emit scalar emulation for one SIMD lane (`v.add`, `v.mul`, `v.fma`, `v.cmpeq`) operating in `tmp0..tmp2`.
-func xaBeA64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 any, tmp3 any, t0 any, tf any, st any) any {
-	dA := alWrap((tmp0 + off))
-	dB := alWrap((tmp1 + off))
-	dC := alWrap((tmp2 + off))
-	if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
-		f32P := alEqual(ety, "f32")
-		wk := func() any { if alTruthy(f32P) { return alSym("s") }; return alSym("d") }()
-		s0 := func() any {
-	__th_1 := st
-	__th_2 := xaBeA64EmitLoadOff(wk, 30, 29, dA, 17, __th_1)
-	return xaBeA64EmitLoadOff(wk, 31, 29, dB, 17, __th_2)
-}()
-		if alEqual(opstr, "v.cmpeq") {
-			s1 := func() any {
-	if alTruthy(f32P) {
-		__th_1 := s0
-		__th_2 := xaBeA64Emit([]any{alSym("fcvt-ds"), 30, 30}, __th_1)
-		return xaBeA64Emit([]any{alSym("fcvt-ds"), 31, 31}, __th_2)
-	} else {
-		return s0
-	}
-}()
-			__th_1 := s1
-			__th_2 := xaBeA64Emit([]any{alSym("fcmp-d"), 30, 31}, __th_1)
-			__th_3 := xaBeA64Emit([]any{alSym("mvn-r"), t0, 31}, __th_2)
-			__th_4 := xaBeA64Emit([]any{alSym("csel"), 16, t0, 31, "eq"}, __th_3)
-			return xaBeA64EmitStoreOff(func() any { if alTruthy(f32P) { return alSym("w") }; return alSym("x") }(), 16, 29, dA, 17, __th_4)
-		} else if alEqual(opstr, "v.fma") {
-			__th_1 := s0
-			__th_2 := xaBeA64EmitLoadOff(wk, tf, 29, dC, 17, __th_1)
-			__th_3 := xaBeA64Emit([]any{func() any { if alTruthy(f32P) { return alSym("fmadd-s") }; return alSym("fmadd-d") }(), 30, 30, 31, tf}, __th_2)
-			return xaBeA64EmitStoreOff(wk, 30, 29, dA, 17, __th_3)
+	q := (nth(3, vi) > 8)
+	if (eb == 1) {
+		if alTruthy(q) {
+			return alSym("b16")
 		} else {
-			fop := func() any { if alEqual(opstr, "v.add") { return alSym("fadd-d") }; return alSym("fmul-d") }()
-			s1 := func() any {
-	if alTruthy(f32P) {
-		__th_1 := s0
-		__th_2 := xaBeA64Emit([]any{alSym("fcvt-ds"), 30, 30}, __th_1)
-		return xaBeA64Emit([]any{alSym("fcvt-ds"), 31, 31}, __th_2)
-	} else {
-		return s0
-	}
-}()
-			s2 := xaBeA64Emit([]any{fop, 30, 30, 31}, s1)
-			s3 := func() any { if alTruthy(f32P) { return xaBeA64Emit([]any{alSym("fcvt-sd"), 30, 30}, s2) }; return s2 }()
-			return xaBeA64EmitStoreOff(wk, 30, 29, dA, 17, s3)
+			return alSym("b8")
+		}
+	} else if (eb == 2) {
+		if alTruthy(q) {
+			return alSym("h8")
+		} else {
+			return alSym("h4")
+		}
+	} else if (eb == 4) {
+		if alTruthy(q) {
+			return alSym("s4")
+		} else {
+			return alSym("s2")
 		}
 	} else {
-		wk := func() any {
-	if alEqual(ety, "i8") {
-		return alSym("b")
-	} else if alEqual(ety, "i16") {
-		return alSym("h")
-	} else if alEqual(ety, "i32") {
-		return alSym("w")
-	} else {
-		return alSym("x")
-	}
-}()
-		s1 := func() any {
-	__th_1 := st
-	__th_2 := xaBeA64EmitLoadOff(wk, 16, 29, dA, 17, __th_1)
-	return xaBeA64EmitLoadOff(wk, t0, 29, dB, 17, __th_2)
-}()
-		s2 := func() any {
-	if alEqual(opstr, "v.add") {
-		return xaBeA64Emit([]any{alSym("add-r"), 16, 16, t0}, s1)
-	} else if alEqual(opstr, "v.mul") {
-		return xaBeA64Emit([]any{alSym("mul"), 16, 16, t0}, s1)
-	} else if alEqual(opstr, "v.fma") {
-		__th_1 := s1
-		__th_2 := xaBeA64Emit([]any{alSym("mul"), 16, 16, t0}, __th_1)
-		__th_3 := xaBeA64EmitLoadOff(wk, t0, 29, dC, 17, __th_2)
-		return xaBeA64Emit([]any{alSym("add-r"), 16, 16, t0}, __th_3)
-	} else {
-		__th_1 := s1
-		__th_2 := xaBeA64Emit([]any{alSym("cmp-r"), 16, t0}, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("mvn-r"), t0, 31}, __th_2)
-		return xaBeA64Emit([]any{alSym("csel"), 16, t0, 31, "eq"}, __th_3)
-	}
-}()
-		return xaBeA64EmitStoreOff(wk, 16, 29, dA, 17, s2)
+		return alSym("d2")
 	}
 }
 
-// Unroll per-lane SIMD emulation across lanes `0..lanes-1`.
-func xaBeA64SimdLaneLoop(opstr any, ety any, idx any, lanes any, eb any, tmp0 any, tmp1 any, tmp2 any, tmp3 any, t0 any, tf any, st any) any {
+// Load/store width kind for a vector's bytes (4 -> S, 8 -> D, else Q: the 4/8/16-byte forms the backends share).
+func xaBeA64VMemWk(vty any) any {
+	tb := nth(3, xaBeA64VecInfo(vty))
+	if (tb <= 4) {
+		return alSym("s")
+	} else if (tb <= 8) {
+		return alSym("d")
+	} else {
+		return alSym("q")
+	}
+}
+
+// V register holding a vector operand: its allocated register, else `scratch` after loading it. Returns (reg . st).
+func xaBeA64VSrc(op any, scratch any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	r := xaBeA64OpFprReg(op, locMap, vmap, fr)
+	if (r >= 0) {
+		return alCons(r, st)
+	} else {
+		return alCons(scratch, xaBeA64LoadOpFpr(op, scratch, locMap, vmap, fr, dataMap, st))
+	}
+}
+
+// Register a vector result is computed into: its allocated V register, else `scratch` (see xa-be-a64-v-put).
+func xaBeA64VDstReg(d0Xloc any, scratch any) any {
+	dx := xaBeA64OpFprId(d0Xloc)
+	if (dx >= 0) {
+		return dx
+	} else {
+		return scratch
+	}
+}
+
+// Move a result computed in V register `reg` to its destination unless it already is that register.
+func xaBeA64VPut(d0Xloc any, reg any, fr any, st any) any {
+	if (xaBeA64OpFprId(d0Xloc) == reg) {
+		return st
+	} else {
+		return xaBeA64StoreFpr(d0Xloc, reg, fr, st)
+	}
+}
+
+// GPR id of an AIR operand when it is a GPR-resident variable, else -1.
+func xaBeA64OpGprReg(op any, locMap any, vmap any, fr any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr))
+	} else {
+		return -1
+	}
+}
+
+// Resolve a `v.load`/`v.store` address: `(base disp nil)` for a GPR base plus an immediate offset, `(base nil off)`
+// for a GPR base and GPR offset, else the sum computed into x16 as `(16 0 nil)`. Returns (form . st).
+func xaBeA64VAddr(opBase any, opOff any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	bg := xaBeA64OpGprReg(opBase, locMap, vmap, fr)
+	og := xaBeA64OpGprReg(opOff, locMap, vmap, fr)
+	if ((bg >= 0) && alEq(xaAirVOpTag(opOff), alSym("imm-i"))) {
+		return alCons([]any{bg, xaAirVOpArg1(opOff), nil}, st)
+	} else if ((bg >= 0) && (og >= 0)) {
+		return alCons([]any{bg, nil, og}, st)
+	} else {
+		return alCons([]any{16, 0, nil}, xaBeA64EmitAddrAdd(16, opBase, opOff, locMap, vmap, fr, dataMap, st))
+	}
+}
+
+// Lower `v.load` of a 4/8/16-byte vector: one LDR S/D/Q from `[base, #disp]` or `[base, off]` into the result
+// register (or v30 for a spilled result).
+func xaBeA64EmitVLoad(d0Xloc any, d0Ty any, rem any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	wk := xaBeA64VMemWk(d0Ty)
+	rd := xaBeA64VDstReg(d0Xloc, 30)
+	pa := xaBeA64VAddr(nth(0, rem), nth(1, rem), locMap, vmap, fr, dataMap, st)
+	ad := alHead(pa)
+	return xaBeA64VPut(d0Xloc, rd, fr, func() any {
+	if (nth(2, ad) == nil) {
+		return xaBeA64EmitLoadOff(wk, rd, nth(0, ad), nth(1, ad), 17, alTail(pa))
+	} else {
+		return xaBeA64Emit([]any{func() any {
+	__xar_case_k := wk
+	switch __xar_case_k {
+	case alSym("s"):
+		return alSym("ldr-rs")
+	case alSym("d"):
+		return alSym("ldr-rd")
+	default:
+		return alSym("ldr-rq")
+	}
+}(), rd, nth(0, ad), nth(2, ad), 0}, alTail(pa))
+	}
+}())
+}
+
+// Lower `v.store` of a 4/8/16-byte vector: one STR S/D/Q of the value's V register (or v30 when spilled).
+func xaBeA64EmitVStore(vty any, rem any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	wk := xaBeA64VMemWk(vty)
+	pv := xaBeA64VSrc(nth(2, rem), 30, locMap, vmap, fr, dataMap, st)
+	pa := xaBeA64VAddr(nth(0, rem), nth(1, rem), locMap, vmap, fr, dataMap, alTail(pv))
+	ad := alHead(pa)
+	if (nth(2, ad) == nil) {
+		return xaBeA64EmitStoreOff(wk, alHead(pv), nth(0, ad), nth(1, ad), 17, alTail(pa))
+	} else {
+		return xaBeA64Emit([]any{func() any {
+	__xar_case_k := wk
+	switch __xar_case_k {
+	case alSym("s"):
+		return alSym("str-rs")
+	case alSym("d"):
+		return alSym("str-rd")
+	default:
+		return alSym("str-rq")
+	}
+}(), alHead(pv), nth(0, ad), nth(2, ad), 0}, alTail(pa))
+	}
+}
+
+// Lower `v.broadcast`: MOVI for a zero literal, DUP from the scalar's V register (float lanes) or GPR (integer
+// lanes, truncated to the lane width), staging other sources in v31 (f32 literals narrowed) or x16.
+func xaBeA64EmitVBroadcast(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	ety := nth(0, xaBeA64VecInfo(d0Ty))
+	arr := xaBeA64VArrOf(d0Ty)
+	tag := xaAirVOpTag(srcOp)
+	zeroP := ((alEq(tag, alSym("imm-i")) && alEqual(xaAirVOpArg1(srcOp), 0)) || (alEq(tag, alSym("imm-f")) && alEqual(xaAirVOpArg1(srcOp), "0.0")))
+	rd := xaBeA64VDstReg(d0Xloc, 30)
+	return xaBeA64VPut(d0Xloc, rd, fr, func() any {
+	if alTruthy(zeroP) {
+		return xaBeA64Emit([]any{alSym("v-movi0"), rd}, st)
+	} else if (alEqual(ety, "f64") || alEqual(ety, "f32")) {
+		sx := xaBeA64OpFprReg(srcOp, locMap, vmap, fr)
+		rs := func() any { if (sx >= 0) { return sx }; return 31 }()
+		s0 := func() any { if (sx >= 0) { return st }; return xaBeA64LoadOpFprTyped(srcOp, ety, 31, locMap, vmap, fr, dataMap, st) }()
+		return xaBeA64Emit([]any{alSym("v-dup-elt"), arr, rd, rs, 0}, s0)
+	} else {
+		sg := xaBeA64OpGprReg(srcOp, locMap, vmap, fr)
+		rs := func() any { if (sg >= 0) { return sg }; return 16 }()
+		s0 := func() any { if (sg >= 0) { return st }; return xaBeA64LoadOpGpr(srcOp, 16, locMap, vmap, fr, nil, dataMap, st) }()
+		return xaBeA64Emit([]any{alSym("v-dup-gpr"), arr, rd, rs}, s0)
+	}
+}())
+}
+
+// Emit the scalar emulation of one i64 lane of `v.mul` / `v.fma` (a*b, or a*b + c, wrapping) in `tmp0..tmp2`.
+func xaBeA64SimdLaneStep(opstr any, off any, tmp0 any, tmp1 any, tmp2 any, t0 any, st any) any {
+	dA := alWrap((tmp0 + off))
+	s1 := func() any {
+	__th_1 := st
+	__th_2 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, dA, 17, __th_1)
+	__th_3 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, alWrap((tmp1 + off)), 17, __th_2)
+	return xaBeA64Emit([]any{alSym("mul"), 16, 16, t0}, __th_3)
+}()
+	s2 := func() any {
+	if alEqual(opstr, "v.fma") {
+		__th_1 := s1
+		__th_2 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, alWrap((tmp2 + off)), 17, __th_1)
+		return xaBeA64Emit([]any{alSym("add-r"), 16, 16, t0}, __th_2)
+	} else {
+		return s1
+	}
+}()
+	return xaBeA64EmitStoreOff(alSym("x"), 16, 29, dA, 17, s2)
+}
+
+// Unroll the i64 lane emulation across lanes `0..lanes-1`.
+func xaBeA64SimdLaneLoop(opstr any, idx any, lanes any, tmp0 any, tmp1 any, tmp2 any, t0 any, st any) any {
 	if (idx >= lanes) {
 		return st
 	} else {
-		return xaBeA64SimdLaneLoop(opstr, ety, alWrap((idx + 1)), lanes, eb, tmp0, tmp1, tmp2, tmp3, t0, tf, xaBeA64SimdLaneStep(opstr, ety, alWrap((idx * eb)), tmp0, tmp1, tmp2, tmp3, t0, tf, st))
+		return xaBeA64SimdLaneLoop(opstr, alWrap((idx + 1)), lanes, tmp0, tmp1, tmp2, t0, xaBeA64SimdLaneStep(opstr, alWrap((idx * 8)), tmp0, tmp1, tmp2, t0, st))
 	}
 }
 
-// Spill vector operands to `tmp0..tmp2`, execute per-lane SIMD ops, and reload the 128-bit result.
+// Lower `v.mul` / `v.fma` on i64 lanes, which NEON lacks: operands staged in `tmp0..tmp2`, lanes multiplied (and
+// accumulated) in x16 and a saved GPR temp, the result reloaded from `tmp0`. Raises for any other element type.
 func xaBeA64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vi := xaBeA64VecInfo(vty)
-	ety := nth(0, vi)
-	lanes := nth(1, vi)
-	eb := nth(2, vi)
+	chk := func() any { if alEqual(nth(0, vi), "i64") { return true }; return func() any { panic(alCat("xa_be_a64: no lane emulation for ", opstr, " on ", nth(0, vi))) }() }()
 	tmp0 := xaBeA64FrTmp0(fr)
 	tmp1 := xaBeA64FrTmp1(fr)
 	tmp2 := xaBeA64FrTmp2(fr)
 	tmp3 := xaBeA64FrTmp3(fr)
 	t0 := xaBeA64PickGprTemp(nil)
-	tf := xaBeA64PickFprTemp(nil)
-	needTf := (alEqual(opstr, "v.fma") && (alEqual(ety, "f64") || alEqual(ety, "f32")))
 	s0 := func() any {
 	__th_1 := st
 	__th_2 := xaBeA64LoadOpFpr(opA, 30, locMap, vmap, fr, dataMap, __th_1)
@@ -7970,64 +8191,17 @@ func xaBeA64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC an
 		return xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp2, 17, __th_2)
 	}
 }()
-	s2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, s1)
-	s3 := func() any {
-	if alTruthy(needTf) {
-		__th_1 := s2
-		__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 16}, __th_1)
-		return xaBeA64Emit([]any{alSym("str-q"), tf, 31, 0}, __th_2)
-	} else {
-		return s2
-	}
+	s2 := func() any {
+	__th_1 := s1
+	__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, __th_1)
+	__th_3 := xaBeA64SimdLaneLoop(opstr, 0, nth(1, vi), tmp0, tmp1, tmp2, t0, __th_2)
+	return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, __th_3)
 }()
-	s4 := xaBeA64SimdLaneLoop(opstr, ety, 0, lanes, eb, tmp0, tmp1, tmp2, tmp3, t0, tf, s3)
-	s5 := func() any {
-	if alTruthy(needTf) {
-		__th_1 := s4
-		__th_2 := xaBeA64Emit([]any{alSym("ldr-q"), tf, 31, 0}, __th_1)
-		return xaBeA64Emit([]any{alSym("add-i"), 31, 31, 16}, __th_2)
-	} else {
-		return s4
-	}
-}()
-	s6 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, s5)
 	dx := xaBeA64OpFprId(d0Xloc)
 	if (dx >= 0) {
-		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s6)
+		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s2)
 	} else {
-		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s6)
-	}
-}
-
-// Extract the MSB of each lane's highest byte from `tmp0` and pack them into consecutive low bits of `rd`.
-func xaBeA64PackMovemaskLoop(idx any, lanes any, eb any, rd any, tmp0 any, st any) any {
-	if (idx >= lanes) {
-		return st
-	} else {
-		byteOff := alWrap((alWrap((idx * eb)) + alWrap((eb - 1))))
-		st1 := func() any {
-	__th_1 := st
-	__th_2 := xaBeA64EmitLoadOff(alSym("b"), 16, 29, alWrap((tmp0 + byteOff)), 17, __th_1)
-	return xaBeA64Emit([]any{alSym("ubfm"), 16, 16, 7, 7}, __th_2)
-}()
-		return xaBeA64PackMovemaskLoop(alWrap((idx + 1)), lanes, eb, rd, tmp0, func() any {
-	if (idx == 0) {
-		return xaBeA64Emit([]any{alSym("mov-rr"), rd, 16}, st1)
-	} else {
-		__th_1 := st1
-		__th_2 := xaBeA64Emit([]any{alSym("ubfm"), 16, 16, alWrap((64 - idx)), alWrap((63 - idx))}, __th_1)
-		return xaBeA64Emit([]any{alSym("orr-r"), rd, rd, 16}, __th_2)
-	}
-}())
-	}
-}
-
-// Fails closed on a vector wider than one 128-bit Q register (the x86-64-only AVX forms).
-func xaBeA64VChkWidth(vty any, what any) any {
-	if (nth(3, xaBeA64VecInfo(vty)) > 16) {
-		panic(alCat("xa_be_a64: ", alCat(what, " of a vector wider than 128 bits is x86-64 AVX only")))
-	} else {
-		return true
+		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s2)
 	}
 }
 
@@ -8060,155 +8234,355 @@ func xaBeA64VWideOpsP(ops any, valtbl any) any {
 	}
 }
 
-// Lower `v.or` as two 64-bit ORs over the operands staged in `tmp0`/`tmp1` (the live temp saved in `tmp3`).
-func xaBeA64EmitVOr(d0Xloc any, vty any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
-	chk := xaBeA64VChkWidth(vty, "v.or")
-	tmp0 := xaBeA64FrTmp0(fr)
-	tmp1 := xaBeA64FrTmp1(fr)
-	tmp3 := xaBeA64FrTmp3(fr)
-	t0 := xaBeA64PickGprTemp(nil)
-	s0 := func() any {
-	__th_1 := st
-	__th_2 := xaBeA64LoadOpFpr(opA, 30, locMap, vmap, fr, dataMap, __th_1)
-	__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
-	__th_4 := xaBeA64LoadOpFpr(opB, 30, locMap, vmap, fr, dataMap, __th_3)
-	__th_5 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp1, 17, __th_4)
-	__th_6 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp3, 17, __th_5)
-	__th_7 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, tmp0, 17, __th_6)
-	__th_8 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp1, 17, __th_7)
-	__th_9 := xaBeA64Emit([]any{alSym("orr-r"), 16, 16, t0}, __th_8)
-	__th_10 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, tmp0, 17, __th_9)
-	__th_11 := xaBeA64EmitLoadOff(alSym("x"), 16, 29, alWrap((tmp0 + 8)), 17, __th_10)
-	__th_12 := xaBeA64EmitLoadOff(alSym("x"), t0, 29, alWrap((tmp1 + 8)), 17, __th_11)
-	__th_13 := xaBeA64Emit([]any{alSym("orr-r"), 16, 16, t0}, __th_12)
-	__th_14 := xaBeA64EmitStoreOff(alSym("x"), 16, 29, alWrap((tmp0 + 8)), 17, __th_13)
-	return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp3, 17, __th_14)
-}()
-	dx := xaBeA64OpFprId(d0Xloc)
-	if (dx >= 0) {
-		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp0, 17, s0)
+// NEON mnemonic for a lane-wise `v.add`/`v.mul`/`v.cmpeq`/`v.fma`/`v.or` on element type `ety`, or nil where
+// NEON has no instruction (64-bit integer multiply), which keeps the lane emulation.
+func xaBeA64VNeonMn(opstr any, ety any) any {
+	fl := (alEqual(ety, "f64") || alEqual(ety, "f32"))
+	if alEqual(opstr, "v.add") {
+		if alTruthy(fl) {
+			return alSym("v-fadd")
+		} else {
+			return alSym("v-add")
+		}
+	} else if alEqual(opstr, "v.mul") {
+		if alTruthy(fl) {
+			return alSym("v-fmul")
+		} else if alEqual(ety, "i64") {
+			return nil
+		} else {
+			return alSym("v-mul")
+		}
+	} else if alEqual(opstr, "v.cmpeq") {
+		if alTruthy(fl) {
+			return alSym("v-fcmeq")
+		} else {
+			return alSym("v-cmeq")
+		}
+	} else if alEqual(opstr, "v.fma") {
+		if alTruthy(fl) {
+			return alSym("v-fmla")
+		} else if alEqual(ety, "i64") {
+			return nil
+		} else {
+			return alSym("v-mla")
+		}
+	} else if alEqual(opstr, "v.or") {
+		return alSym("v-orr")
 	} else {
-		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp0), fr, s0)
+		return nil
 	}
 }
 
-// Unroll `v.widen` lanes: lane i of the source in `tmp0` (f32 or sign-extended i32) widened into `tmp1`.
-func xaBeA64EmitVWidenLoop(idx any, lanes any, flP any, tmp0 any, tmp1 any, st any) any {
-	if (idx >= lanes) {
+// Arrangement operand of a lane-wise NEON op: bytes (b8/b16) for the bitwise ORR, else the vector's lanes.
+func xaBeA64VOpArr(opstr any, vty any) any {
+	if alEqual(opstr, "v.or") {
+		if (nth(3, xaBeA64VecInfo(vty)) > 8) {
+			return alSym("b16")
+		} else {
+			return alSym("b8")
+		}
+	} else {
+		return xaBeA64VArrOf(vty)
+	}
+}
+
+// Lower `v.add`/`v.mul`/`v.cmpeq`/`v.or` as one NEON instruction vD = vA op vB (float lanes keep the a op b order,
+// so NaN-payload selection matches the scalar FADD/FMUL path); spilled operands stage in v30/v31.
+func xaBeA64EmitVNeonBin(mn any, arr any, d0Xloc any, opA any, opB any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	pa := xaBeA64VSrc(opA, 30, locMap, vmap, fr, dataMap, st)
+	pb := xaBeA64VSrc(opB, 31, locMap, vmap, fr, dataMap, alTail(pa))
+	rd := xaBeA64VDstReg(d0Xloc, 30)
+	return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([]any{mn, arr, rd, alHead(pa), alHead(pb)}, alTail(pb)))
+}
+
+// Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
+// c's value: in place when the result shares c's register, else in the result register when it aliases neither
+// multiplicand, else in v31. A spilled multiplicand loads into v30; when both are spilled the second borrows a
+// caller-saved V register saved below sp.
+func xaBeA64EmitVNeonFma(mn any, arr any, d0Xloc any, opA any, opB any, opC any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	dx := xaBeA64OpFprId(d0Xloc)
+	ax := xaBeA64OpFprReg(opA, locMap, vmap, fr)
+	bx := xaBeA64OpFprReg(opB, locMap, vmap, fr)
+	cx := xaBeA64OpFprReg(opC, locMap, vmap, fr)
+	acc := func() any { if ((dx >= 0) && ((dx == cx) || ((!(dx == ax)) && (!(dx == bx))))) { return dx }; return 31 }()
+	s0 := func() any {
+	if (cx == acc) {
 		return st
+	} else if (cx >= 0) {
+		return xaBeA64Emit([]any{alSym("v-mov"), acc, cx}, st)
 	} else {
-		return xaBeA64EmitVWidenLoop(alWrap((idx + 1)), lanes, flP, tmp0, tmp1, func() any {
-	if alTruthy(flP) {
-		__th_1 := st
-		__th_2 := xaBeA64EmitLoadOff(alSym("s"), 30, 29, alWrap((tmp0 + alWrap((idx * 4)))), 17, __th_1)
-		__th_3 := xaBeA64Emit([]any{alSym("fcvt-ds"), 30, 30}, __th_2)
-		return xaBeA64EmitStoreOff(alSym("d"), 30, 29, alWrap((tmp1 + alWrap((idx * 8)))), 17, __th_3)
-	} else {
-		__th_1 := st
-		__th_2 := xaBeA64EmitLoadOff(alSym("sw"), 16, 29, alWrap((tmp0 + alWrap((idx * 4)))), 17, __th_1)
-		return xaBeA64EmitStoreOff(alSym("x"), 16, 29, alWrap((tmp1 + alWrap((idx * 8)))), 17, __th_2)
+		return xaBeA64LoadOpFpr(opC, acc, locMap, vmap, fr, dataMap, st)
 	}
-}())
-	}
-}
-
-// Lower `v.widen` (low f32 lanes -> f64 exactly, low i32 lanes -> sign-extended i64) through `tmp0`/`tmp1`.
-func xaBeA64EmitVWiden(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
-	chk := xaBeA64VChkWidth(d0Ty, "v.widen")
-	vi := xaBeA64VecInfo(d0Ty)
-	tmp0 := xaBeA64FrTmp0(fr)
-	tmp1 := xaBeA64FrTmp1(fr)
-	s0 := func() any {
-	__th_1 := st
-	__th_2 := xaBeA64LoadOpFpr(srcOp, 30, locMap, vmap, fr, dataMap, __th_1)
-	__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
-	return xaBeA64EmitVWidenLoop(0, nth(1, vi), alEqual(nth(0, vi), "f64"), tmp0, tmp1, __th_3)
 }()
-	dx := xaBeA64OpFprId(d0Xloc)
-	if (dx >= 0) {
-		return xaBeA64EmitLoadOff(alSym("q"), dx, 29, tmp1, 17, s0)
+	ra := func() any { if (ax >= 0) { return ax }; return 30 }()
+	s1 := func() any { if (ax >= 0) { return s0 }; return xaBeA64LoadOpFpr(opA, 30, locMap, vmap, fr, dataMap, s0) }()
+	sameAb := ((ax < 0) && (bx < 0) && alEqual(opA, opB))
+	borrow := ((ax < 0) && (bx < 0) && (!alTruthy(sameAb)))
+	tf := func() any { if alTruthy(borrow) { return xaBeA64PickFprTemp([]any{cx, dx, acc, 30, 31}) }; return -1 }()
+	rb := func() any {
+	if (bx >= 0) {
+		return bx
+	} else if (ax < 0) {
+		if alTruthy(sameAb) {
+			return 30
+		} else {
+			return tf
+		}
 	} else {
-		return xaBeA64MovXloc(d0Xloc, alCons(alSym("mem-simd"), tmp1), fr, s0)
+		return 30
 	}
+}()
+	s2 := func() any {
+	if ((bx >= 0) || alTruthy(sameAb)) {
+		return s1
+	} else if alTruthy(borrow) {
+		__th_1 := s1
+		__th_2 := xaBeA64Emit([]any{alSym("sub-i"), 31, 31, 16}, __th_1)
+		__th_3 := xaBeA64Emit([]any{alSym("str-q"), tf, 31, 0}, __th_2)
+		return xaBeA64LoadOpFpr(opB, tf, locMap, vmap, fr, dataMap, __th_3)
+	} else {
+		return xaBeA64LoadOpFpr(opB, 30, locMap, vmap, fr, dataMap, s1)
+	}
+}()
+	s3 := xaBeA64Emit([]any{mn, arr, acc, ra, rb}, s2)
+	s4 := func() any {
+	if alTruthy(borrow) {
+		__th_1 := s3
+		__th_2 := xaBeA64Emit([]any{alSym("ldr-q"), tf, 31, 0}, __th_1)
+		return xaBeA64Emit([]any{alSym("add-i"), 31, 31, 16}, __th_2)
+	} else {
+		return s3
+	}
+}()
+	return xaBeA64VPut(d0Xloc, acc, fr, s4)
 }
 
-// Lower `v.extract` (lane k to a scalar, or the k-th 8-byte half to a 64-bit vector) from the source in `tmp0`.
+// Lower `v.widen` of the low lanes: f32 -> f64 exactly with FCVTL, i32 -> i64 sign-extended with SXTL.
+func xaBeA64EmitVWiden(d0Xloc any, d0Ty any, srcOp any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	fl := alEqual(nth(0, xaBeA64VecInfo(d0Ty)), "f64")
+	ps := xaBeA64VSrc(srcOp, 30, locMap, vmap, fr, dataMap, st)
+	rd := xaBeA64VDstReg(d0Xloc, 30)
+	return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([]any{func() any { if alTruthy(fl) { return alSym("v-fcvtl") }; return alSym("v-sxtl") }(), rd, alHead(ps)}, alTail(ps)))
+}
+
+// Lower `v.extract` of lane k (scalar) or of the k-th 4/8/16-byte part (vector): from a V register by SMOV/UMOV
+// (integer lanes sign-extended like the scalar loads) or a scalar DUP / register copy; from a spill slot by one load.
 func xaBeA64EmitVExtract(d0Xloc any, d0Ty any, srcOp any, k any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	sty := xaAirVOpType(srcOp, valtbl)
-	chk := xaBeA64VChkWidth(sty, "v.extract")
 	svi := xaBeA64VecInfo(sty)
 	ety := nth(0, svi)
 	eb := nth(2, svi)
-	tmp0 := xaBeA64FrTmp0(fr)
 	vecP := (pairp(d0Ty) && alEq(alHead(d0Ty), alSym("vec")))
 	db := func() any { if alTruthy(vecP) { return nth(3, xaBeA64VecInfo(d0Ty)) }; return eb }()
-	off := alWrap((tmp0 + alWrap((k * db))))
-	s0 := func() any {
-	__th_1 := st
-	__th_2 := xaBeA64LoadOpFpr(srcOp, 30, locMap, vmap, fr, dataMap, __th_1)
-	return xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
-}()
-	if (alTruthy(vecP) || alEqual(ety, "f64") || alEqual(ety, "f32")) {
-		wk := func() any {
+	fpP := alOr(vecP, func() any { return (alEqual(ety, "f64") || alEqual(ety, "f32")) })
+	chk := func() any { if ((!alTruthy(fpP)) || (db == 4) || (db == 8) || (db == 16)) { return true }; return func() any { panic(alCat("xa_be_a64: v.extract of a ", alCat(alStr(db), "-byte part is unsupported"))) }() }()
+	sx := xaBeA64OpFprReg(srcOp, locMap, vmap, fr)
+	sxl := func() any { if alEq(xaAirVOpTag(srcOp), alSym("var")) { return xaBeA64VregLoc(xaAirVOpArg1(srcOp), locMap, vmap, fr) }; return nil }()
+	moff := func() any { if ((sx < 0) && pairp(sxl) && (alEq(alHead(sxl), alSym("mem-simd")) || alEq(alHead(sxl), alSym("mem-16tmp")))) { return alTail(sxl) }; return nil }()
+	if ((!(moff == nil)) && alTruthy(fpP)) {
+		rd := xaBeA64VDstReg(d0Xloc, 30)
+		return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64EmitLoadOff(func() any {
 	if (db == 16) {
 		return alSym("q")
 	} else if (db == 8) {
 		return alSym("d")
-	} else if (db == 4) {
+	} else {
 		return alSym("s")
-	} else {
-		panic(alCat("xa_be_a64: v.extract of a ", alCat(alStr(db), "-byte part is unsupported")))
 	}
-}()
-		dx := xaBeA64OpFprId(d0Xloc)
-		if (dx >= 0) {
-			return xaBeA64EmitLoadOff(wk, dx, 29, off, 17, s0)
-		} else {
-			__th_1 := s0
-			__th_2 := xaBeA64EmitLoadOff(wk, 30, 29, off, 17, __th_1)
-			return xaBeA64StoreFpr(d0Xloc, 30, fr, __th_2)
-		}
-	} else {
-		wk := func() any {
-	if alEqual(ety, "i8") {
+}(), rd, 29, alWrap((moff + alWrap((k * db)))), 17, st))
+	} else if (!(moff == nil)) {
+		dg := xaBeA64OpGprId(d0Xloc)
+		rd := func() any { if (dg >= 0) { return dg }; return 16 }()
+		__th_1 := st
+		__th_2 := xaBeA64EmitLoadOff(func() any {
+	if (eb == 1) {
 		return alSym("sb")
-	} else if alEqual(ety, "i16") {
+	} else if (eb == 2) {
 		return alSym("sh")
-	} else if alEqual(ety, "i32") {
+	} else if (eb == 4) {
 		return alSym("sw")
 	} else {
 		return alSym("x")
 	}
+}(), rd, 29, alWrap((moff + alWrap((k * eb)))), 17, __th_1)
+		return xaBeA64StoreGpr(d0Xloc, rd, __th_2)
+	} else if alTruthy(fpP) {
+		ps := xaBeA64VSrc(srcOp, 30, locMap, vmap, fr, dataMap, st)
+		rs := alHead(ps)
+		rd := xaBeA64VDstReg(d0Xloc, 31)
+		return xaBeA64VPut(d0Xloc, rd, fr, func() any {
+	if (db == 16) {
+		if (rd == rs) {
+			return alTail(ps)
+		} else {
+			return xaBeA64Emit([]any{alSym("v-mov"), rd, rs}, alTail(ps))
+		}
+	} else if (db == 8) {
+		return xaBeA64Emit([]any{alSym("v-dup-d"), rd, rs, k}, alTail(ps))
+	} else {
+		return xaBeA64Emit([]any{alSym("v-dup-s"), rd, rs, k}, alTail(ps))
+	}
+}())
+	} else {
+		ps := xaBeA64VSrc(srcOp, 30, locMap, vmap, fr, dataMap, st)
+		dg := xaBeA64OpGprId(d0Xloc)
+		rd := func() any { if (dg >= 0) { return dg }; return 16 }()
+		mn := func() any {
+	if (eb == 1) {
+		return alSym("v-smov-b")
+	} else if (eb == 2) {
+		return alSym("v-smov-h")
+	} else if (eb == 4) {
+		return alSym("v-smov-s")
+	} else {
+		return alSym("v-umov-d")
+	}
 }()
-		__th_1 := s0
-		__th_2 := xaBeA64EmitLoadOff(wk, 16, 29, off, 17, __th_1)
-		return xaBeA64StoreGpr(d0Xloc, 16, __th_2)
+		__th_1 := alTail(ps)
+		__th_2 := xaBeA64Emit([]any{mn, rd, alHead(ps), k}, __th_1)
+		return xaBeA64StoreGpr(d0Xloc, rd, __th_2)
 	}
 }
 
-// Lower `v.movemask` by spilling the vector to `tmp0` and packing per-lane sign bits into a GPR.
+// Fold movemask bits in v31: each step merges adjacent s-byte lanes (each holding s/eb mask bits in its low bits)
+// into 2s-byte lanes with USRA by 8s - s/eb, until each 64-bit lane holds its lanes' bits in its low byte.
+func xaBeA64VMaskFoldLoop(s any, eb any, q any, st any) any {
+	if (s >= 8) {
+		return st
+	} else {
+		s2 := alWrap((s * 2))
+		arr := func() any {
+	if (s2 == 8) {
+		return alSym("d2")
+	} else if (s2 == 4) {
+		if alTruthy(q) {
+			return alSym("s4")
+		} else {
+			return alSym("s2")
+		}
+	} else {
+		if alTruthy(q) {
+			return alSym("h8")
+		} else {
+			return alSym("h4")
+		}
+	}
+}()
+		return xaBeA64VMaskFoldLoop(s2, eb, q, xaBeA64Emit([]any{alSym("v-usra"), arr, 31, 31, alWrap((alWrap((8 * s)) - alDiv(s, eb)))}, st))
+	}
+}
+
+// Lower `v.movemask` (lane sign bits packed into the low bits of a GPR): USHR isolates each sign bit, USRA folds
+// lane pairs, then the low bytes of the two 64-bit halves are joined (masked to the vector's lane count).
 func xaBeA64EmitVMovemask(d0Xloc any, srcOp any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vty := xaAirVOpType(srcOp, valtbl)
 	vi := xaBeA64VecInfo(vty)
 	lanes := nth(1, vi)
 	eb := nth(2, vi)
+	q := (nth(3, vi) > 8)
+	half := alDiv(8, eb)
+	all := func() any { if alTruthy(q) { return alWrap((2 * half)) }; return half }()
+	ps := xaBeA64VSrc(srcOp, 30, locMap, vmap, fr, dataMap, st)
 	dg := xaBeA64OpGprId(d0Xloc)
-	rD := func() any { if (dg >= 0) { return dg }; return xaBeA64PickGprTemp(nil) }()
-	tmp0 := xaBeA64FrTmp0(fr)
-	tmp1 := xaBeA64FrTmp1(fr)
-	s0 := func() any { if (dg < 0) { return xaBeA64EmitStoreOff(alSym("x"), rD, 29, tmp1, 17, st) }; return st }()
-	s1 := func() any {
-	__th_1 := s0
-	__th_2 := xaBeA64LoadOpFpr(srcOp, 30, locMap, vmap, fr, dataMap, __th_1)
-	__th_3 := xaBeA64EmitStoreOff(alSym("q"), 30, 29, tmp0, 17, __th_2)
-	__th_4 := xaBeA64Emit([]any{alSym("movz"), rD, 0, 0}, __th_3)
-	__th_5 := xaBeA64PackMovemaskLoop(0, lanes, eb, rD, tmp0, __th_4)
-	return xaBeA64StoreGpr(d0Xloc, rD, __th_5)
+	rd := func() any { if (dg >= 0) { return dg }; return 16 }()
+	s0 := func() any {
+	__th_1 := alTail(ps)
+	__th_2 := xaBeA64Emit([]any{alSym("v-ushr"), xaBeA64VArrOf(vty), 31, alHead(ps), alWrap((alWrap((8 * eb)) - 1))}, __th_1)
+	__th_3 := xaBeA64VMaskFoldLoop(eb, eb, q, __th_2)
+	return xaBeA64Emit([]any{alSym("v-umov-b"), rd, 31, 0}, __th_3)
 }()
-	if (dg < 0) {
-		return xaBeA64EmitLoadOff(alSym("x"), rD, 29, tmp1, 17, s1)
+	s1 := func() any {
+	if alTruthy(q) {
+		__th_1 := s0
+		__th_2 := xaBeA64Emit([]any{alSym("v-umov-b"), 17, 31, 8}, __th_1)
+		return xaBeA64Emit([]any{alSym("add-r-lsl"), rd, rd, 17, half}, __th_2)
 	} else {
-		return s1
+		return s0
+	}
+}()
+	s2 := func() any { if (lanes < all) { return xaBeA64EmitBitm(alSym("and-bm"), alSym("and-r"), rd, rd, alWrap((alWrap((1 << lanes)) - 1)), 17, s1) }; return s1 }()
+	return xaBeA64StoreGpr(d0Xloc, rd, s2)
+}
+
+// Lower `v.reduce` with an across-lanes NEON form where it computes the lane fold's exact value: integer add
+// (ADDV; ADDP for i64x2) and signed min/max (SMINV/SMAXV), sign-extended by SMOV; f64x2 add (FADDP); f32x4 add in
+// f64 (FCVTL halves, sequential lane order, one final rounding). Returns nil for every other form.
+func xaBeA64EmitVNeonReduce(d0Xloc any, args any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	a0 := alHead(args)
+	hasRop := (pairp(args) && alEq(xaAirVOpTag(a0), alSym("imm-sym")))
+	rop := func() any { if alTruthy(hasRop) { return stringDowncase(xaAirVOpArg1(a0)) }; return "add" }()
+	rem := func() any { if alTruthy(hasRop) { return alTail(args) }; return args }()
+	hasTy := (pairp(rem) && alEq(xaAirVOpTag(alHead(rem)), alSym("imm-type")))
+	srcOp := func() any { if alTruthy(hasTy) { return nth(1, rem) }; return alHead(rem) }()
+	vty := xaAirVOpType(srcOp, valtbl)
+	vi := xaBeA64VecInfo(vty)
+	ety := nth(0, vi)
+	eb := nth(2, vi)
+	tb := nth(3, vi)
+	intP := (!(alEqual(ety, "f64") || alEqual(ety, "f32")))
+	across := alAnd(intP, func() any { return ((eb < 8) && ((tb == 16) || ((tb == 8) && (eb < 4)))) })
+	kind := func() any {
+	if (alTruthy(across) && alEqual(rop, "add")) {
+		return alSym("v-addv")
+	} else if (alTruthy(across) && alEqual(rop, "min")) {
+		return alSym("v-sminv")
+	} else if (alTruthy(across) && alEqual(rop, "max")) {
+		return alSym("v-smaxv")
+	} else if (alEqual(ety, "i64") && (tb == 16) && alEqual(rop, "add")) {
+		return alSym("i64-add")
+	} else if (alEqual(ety, "f64") && (tb == 16) && alEqual(rop, "add")) {
+		return alSym("f64-add")
+	} else if (alEqual(ety, "f32") && (tb == 16) && alEqual(rop, "add")) {
+		return alSym("f32-add")
+	} else {
+		return nil
+	}
+}()
+	if (kind == nil) {
+		return nil
+	} else {
+		ps := xaBeA64VSrc(srcOp, 30, locMap, vmap, fr, dataMap, st)
+		rs := alHead(ps)
+		s0 := alTail(ps)
+		if (alEq(kind, alSym("v-addv")) || alEq(kind, alSym("v-sminv")) || alEq(kind, alSym("v-smaxv")) || alEq(kind, alSym("i64-add"))) {
+			dg := xaBeA64OpGprId(d0Xloc)
+			rd := func() any { if (dg >= 0) { return dg }; return 16 }()
+			s1 := func() any {
+	if alEq(kind, alSym("i64-add")) {
+		__th_1 := s0
+		__th_2 := xaBeA64Emit([]any{alSym("v-addp-d"), 31, rs}, __th_1)
+		return xaBeA64Emit([]any{alSym("v-umov-d"), rd, 31, 0}, __th_2)
+	} else {
+		__th_1 := s0
+		__th_2 := xaBeA64Emit([]any{kind, xaBeA64VArrOf(vty), 31, rs}, __th_1)
+		return xaBeA64Emit([]any{func() any {
+	if (eb == 1) {
+		return alSym("v-smov-b")
+	} else if (eb == 2) {
+		return alSym("v-smov-h")
+	} else {
+		return alSym("v-smov-s")
+	}
+}(), rd, 31, 0}, __th_2)
+	}
+}()
+			return xaBeA64StoreGpr(d0Xloc, rd, s1)
+		} else if alEq(kind, alSym("f64-add")) {
+			rd := xaBeA64VDstReg(d0Xloc, 31)
+			return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([]any{alSym("v-faddp-d"), rd, rs}, s0))
+		} else {
+			rd := xaBeA64VDstReg(d0Xloc, 31)
+			return xaBeA64VPut(d0Xloc, rd, fr, func() any {
+	__th_1 := s0
+	__th_2 := xaBeA64Emit([]any{alSym("v-fcvtl"), 31, rs}, __th_1)
+	__th_3 := xaBeA64Emit([]any{alSym("v-faddp-d"), 31, 31}, __th_2)
+	__th_4 := xaBeA64Emit([]any{alSym("v-fcvtl2"), 30, rs}, __th_3)
+	__th_5 := xaBeA64Emit([]any{alSym("fadd-d"), 31, 31, 30}, __th_4)
+	__th_6 := xaBeA64Emit([]any{alSym("v-dup-d"), 30, 30, 1}, __th_5)
+	__th_7 := xaBeA64Emit([]any{alSym("fadd-d"), 31, 31, 30}, __th_6)
+	return xaBeA64Emit([]any{alSym("fcvt-sd"), rd, 31}, __th_7)
+}())
+		}
 	}
 }
 
@@ -8712,17 +9086,27 @@ func xaBeA64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 			rem := func() any { if alTruthy(hasTy) { return alTail(args) }; return args }()
 			vty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return xaAirVOpType(nth(2, rem), valtbl) }()
 			return xaBeA64EmitVStore(vty, rem, locMap, vmap, fr, dataMap, st)
-		} else if (alEqual(opstr, "v.add") || alEqual(opstr, "v.mul") || alEqual(opstr, "v.cmpeq")) {
+		} else if (alEqual(opstr, "v.add") || alEqual(opstr, "v.mul") || alEqual(opstr, "v.cmpeq") || alEqual(opstr, "v.or")) {
 			opA := nth(0, args)
 			opB := nth(1, args)
 			vty := xaAirVOpType(opA, valtbl)
-			return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
+			mn := xaBeA64VNeonMn(opstr, nth(0, xaBeA64VecInfo(vty)))
+			if (mn == nil) {
+				return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, nil, locMap, vmap, fr, dataMap, st)
+			} else {
+				return xaBeA64EmitVNeonBin(mn, xaBeA64VOpArr(opstr, vty), d0Xloc, opA, opB, locMap, vmap, fr, dataMap, st)
+			}
 		} else if alEqual(opstr, "v.fma") {
 			opA := nth(0, args)
 			opB := nth(1, args)
 			opC := nth(2, args)
 			vty := xaAirVOpType(opA, valtbl)
-			return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, opC, locMap, vmap, fr, dataMap, st)
+			mn := xaBeA64VNeonMn(opstr, nth(0, xaBeA64VecInfo(vty)))
+			if (mn == nil) {
+				return xaBeA64EmitVLaneOp(opstr, d0Xloc, vty, opA, opB, opC, locMap, vmap, fr, dataMap, st)
+			} else {
+				return xaBeA64EmitVNeonFma(mn, xaBeA64VArrOf(vty), d0Xloc, opA, opB, opC, locMap, vmap, fr, dataMap, st)
+			}
 		} else if alEqual(opstr, "v.movemask") {
 			hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 			srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
@@ -8732,9 +9116,12 @@ func xaBeA64LowerInst(ins any, ipos any, airFn any, ctx any, st any) any {
 			srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
 			return xaBeA64EmitVBroadcast(d0Xloc, d0Ty, srcOp, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "v.reduce") {
-			return xaBeA64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
-		} else if alEqual(opstr, "v.or") {
-			return xaBeA64EmitVOr(d0Xloc, xaAirVOpType(nth(0, args), valtbl), nth(0, args), nth(1, args), locMap, vmap, fr, dataMap, st)
+			r := xaBeA64EmitVNeonReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+			if (r == nil) {
+				return xaBeA64EmitVReduce(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)
+			} else {
+				return r
+			}
 		} else if alEqual(opstr, "v.widen") {
 			hasTy := (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 			srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
@@ -11347,7 +11734,7 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid scaled mem operand at #", alStr(idx)), errs)
 			}
-		case alSym("ldr-rx"), alSym("str-rx"), alSym("ldr-rw"), alSym("str-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("str-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("str-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("str-rd"), alSym("ldr-rs"), alSym("str-rs"):
+		case alSym("ldr-rx"), alSym("str-rx"), alSym("ldr-rw"), alSym("str-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("str-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("str-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("str-rd"), alSym("ldr-rs"), alSym("str-rs"), alSym("ldr-rq"), alSym("str-rq"):
 			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins))) && alTruthy(xaBeA64ChkReg31P(nth(3, ins))) && alTruthy(xaBeA64ChkFxP(nth(4, ins))) && ((nth(4, ins) == 0) || (nth(4, ins) == 1))) {
 				return errs
 			} else {
@@ -11403,10 +11790,102 @@ func xaBeA64ChkOneInst(ins any, idx any, errs any) any {
 			} else {
 				return alCons(alCat("invalid svc/brk imm at #", alStr(idx)), errs)
 			}
+		case alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"):
+			if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins))) && alTruthy(xaBeA64ChkReg31P(nth(3, ins))) && alTruthy(xaBeA64ChkReg31P(nth(4, ins)))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON 3-reg operand at #", alStr(idx)), errs)
+			}
+		case alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-addp-d"), alSym("v-faddp-d"):
+			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins)))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON 2-reg operand at #", alStr(idx)), errs)
+			}
+		case alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"):
+			if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins))) && alTruthy(xaBeA64ChkReg31P(nth(3, ins)))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON arrangement/register operand at #", alStr(idx)), errs)
+			}
+		case alSym("v-ushr"), alSym("v-usra"):
+			if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins))) && alTruthy(xaBeA64ChkReg31P(nth(3, ins))) && alTruthy(xaBeA64ChkFxP(nth(4, ins))) && (nth(4, ins) >= 1) && (nth(4, ins) <= xaBeA64VArrEbits(nth(1, ins)))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON shift operand at #", alStr(idx)), errs)
+			}
+		case alSym("v-dup-elt"):
+			if (alTruthy(xaBeA64ChkVArrP(op, nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins))) && alTruthy(xaBeA64ChkReg31P(nth(3, ins))) && alTruthy(xaBeA64ChkVLaneP(xaBeA64VArrEbits(nth(1, ins)), nth(4, ins)))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON dup-element operand at #", alStr(idx)), errs)
+			}
+		case alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
+			if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) && alTruthy(xaBeA64ChkReg31P(nth(2, ins))) && alTruthy(xaBeA64ChkVLaneP(func() any {
+	__xar_case_k_2 := op
+	switch __xar_case_k_2 {
+	case alSym("v-umov-b"), alSym("v-smov-b"):
+		return 8
+	case alSym("v-umov-h"), alSym("v-smov-h"):
+		return 16
+	case alSym("v-dup-s"), alSym("v-umov-s"), alSym("v-smov-s"):
+		return 32
+	default:
+		return 64
+	}
+}(), nth(3, ins)))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON lane-move operand at #", alStr(idx)), errs)
+			}
+		case alSym("v-movi0"):
+			if alTruthy(xaBeA64ChkReg31P(nth(1, ins))) {
+				return errs
+			} else {
+				return alCons(alCat("invalid NEON movi operand at #", alStr(idx)), errs)
+			}
 		default:
 			return alCons(alCat("unknown A64 mnemonic at #", alStr(idx), ": ", alStr(op)), errs)
 		}
 	}
+}
+
+// Whether `arr` is a NEON arrangement symbol the vector mnemonic `op` accepts (the encodable forms of
+// xa-be-a64-inst-word: FP ops s2/s4/d2, MUL/MLA no d2, across-lanes no s2/d2, ORR b8/b16).
+func xaBeA64ChkVArrP(op any, arr any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"):
+		return (alEq(arr, alSym("s2")) || alEq(arr, alSym("s4")) || alEq(arr, alSym("d2")))
+	case alSym("v-mul"), alSym("v-mla"):
+		return (alEq(arr, alSym("b8")) || alEq(arr, alSym("b16")) || alEq(arr, alSym("h4")) || alEq(arr, alSym("h8")) || alEq(arr, alSym("s2")) || alEq(arr, alSym("s4")))
+	case alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"):
+		return (alEq(arr, alSym("b8")) || alEq(arr, alSym("b16")) || alEq(arr, alSym("h4")) || alEq(arr, alSym("h8")) || alEq(arr, alSym("s4")))
+	case alSym("v-orr"):
+		return (alEq(arr, alSym("b8")) || alEq(arr, alSym("b16")))
+	default:
+		return (alEq(arr, alSym("b8")) || alEq(arr, alSym("b16")) || alEq(arr, alSym("h4")) || alEq(arr, alSym("h8")) || alEq(arr, alSym("s2")) || alEq(arr, alSym("s4")) || alEq(arr, alSym("d2")))
+	}
+}
+
+// Whether `idx` is a valid lane index of a 128-bit register for `ebits`-wide elements (compared directly against
+// the last lane, so no product can wrap).
+func xaBeA64ChkVLaneP(ebits any, idx any) any {
+	return alAnd(xaBeA64ChkFxP(idx), func() any { return ((idx >= 0) && (idx <= func() any {
+	__xar_case_k := ebits
+	switch __xar_case_k {
+	case 8:
+		return 15
+	case 16:
+		return 7
+	case 32:
+		return 3
+	case 64:
+		return 1
+	default:
+		return -1
+	}
+}())) })
 }
 
 // Detect negative `[x29 - k]` frame accesses or `sub x29` instructions (illegal in frameless leaves).
@@ -13637,6 +14116,123 @@ func xaBeA64PackedFarUnconditionalSelftest() any {
 	}
 }
 
+// LLVM-sourced (clang --target=aarch64-linux-gnu, objdump) words for the NEON forms of xa-be-a64-inst-word, covering
+// every mnemonic, arrangement class, shift/lane limit and register extreme the lowering emits.
+func xaBeA64NeonEncTable() any {
+	return []any{[]any{[]any{alSym("v-add"), alSym("b8"), 0, 1, 2}, 237143072}, []any{[]any{alSym("v-add"), alSym("b16"), 3, 4, 5}, 1311081603}, []any{[]any{alSym("v-add"), alSym("h4"), 6, 7, 8}, 241730790}, []any{[]any{alSym("v-add"), alSym("h8"), 9, 10, 11}, 1315669321}, []any{[]any{alSym("v-add"), alSym("s2"), 12, 13, 14}, 246318508}, []any{[]any{alSym("v-add"), alSym("s4"), 15, 16, 17}, 1320257039}, []any{[]any{alSym("v-add"), alSym("d2"), 29, 30, 31}, 1325369309}, []any{[]any{alSym("v-mul"), alSym("b16"), 0, 1, 2}, 1310891040}, []any{[]any{alSym("v-mul"), alSym("h8"), 3, 4, 5}, 1315282051}, []any{[]any{alSym("v-mul"), alSym("s2"), 6, 7, 8}, 245931238}, []any{[]any{alSym("v-mul"), alSym("s4"), 30, 31, 0}, 1319149566}, []any{[]any{alSym("v-mla"), alSym("h4"), 1, 2, 3}, 241407041}, []any{[]any{alSym("v-mla"), alSym("s4"), 31, 30, 29}, 1321048031}, []any{[]any{alSym("v-cmeq"), alSym("b16"), 0, 1, 2}, 1847757856}, []any{[]any{alSym("v-cmeq"), alSym("s2"), 3, 4, 5}, 782601347}, []any{[]any{alSym("v-cmeq"), alSym("d2"), 6, 7, 8}, 1860734182}, []any{[]any{alSym("v-fadd"), alSym("s2"), 0, 1, 2}, 237163552}, []any{[]any{alSym("v-fadd"), alSym("s4"), 3, 4, 5}, 1311102083}, []any{[]any{alSym("v-fadd"), alSym("d2"), 30, 31, 29}, 1316870142}, []any{[]any{alSym("v-fmul"), alSym("s4"), 6, 7, 8}, 1848171750}, []any{[]any{alSym("v-fmul"), alSym("d2"), 9, 10, 11}, 1852562761}, []any{[]any{alSym("v-fmla"), alSym("s2"), 12, 13, 14}, 237948332}, []any{[]any{alSym("v-fmla"), alSym("s4"), 15, 16, 17}, 1311886863}, []any{[]any{alSym("v-fmla"), alSym("d2"), 31, 30, 0}, 1314967519}, []any{[]any{alSym("v-fcmeq"), alSym("s4"), 1, 2, 3}, 1310975041}, []any{[]any{alSym("v-fcmeq"), alSym("d2"), 4, 5, 6}, 1315366052}, []any{[]any{alSym("v-orr"), alSym("b8"), 7, 8, 9}, 245964039}, []any{[]any{alSym("v-orr"), alSym("b16"), 10, 11, 12}, 1319902570}, []any{[]any{alSym("v-mov"), 30, 7}, 1319574782}, []any{[]any{alSym("v-mov"), 0, 31}, 1321148384}, []any{[]any{alSym("v-fcvtl"), 1, 2}, 241268801}, []any{[]any{alSym("v-fcvtl2"), 30, 31}, 1315011582}, []any{[]any{alSym("v-sxtl"), 3, 4}, 253797507}, []any{[]any{alSym("v-ushr"), alSym("b8"), 0, 1, 1}, 789513248}, []any{[]any{alSym("v-ushr"), alSym("b16"), 31, 30, 7}, 1862862815}, []any{[]any{alSym("v-ushr"), alSym("h4"), 2, 3, 15}, 789644386}, []any{[]any{alSym("v-ushr"), alSym("h8"), 4, 5, 16}, 1863320740}, []any{[]any{alSym("v-ushr"), alSym("s2"), 6, 7, 31}, 790693094}, []any{[]any{alSym("v-ushr"), alSym("s4"), 8, 9, 32}, 1864369448}, []any{[]any{alSym("v-ushr"), alSym("d2"), 10, 11, 63}, 1866532202}, []any{[]any{alSym("v-ushr"), alSym("d2"), 12, 13, 64}, 1866466732}, []any{[]any{alSym("v-usra"), alSym("h4"), 31, 31, 7}, 790173695}, []any{[]any{alSym("v-usra"), alSym("h8"), 31, 31, 7}, 1863915519}, []any{[]any{alSym("v-usra"), alSym("s2"), 31, 31, 14}, 791812095}, []any{[]any{alSym("v-usra"), alSym("s4"), 31, 31, 14}, 1865553919}, []any{[]any{alSym("v-usra"), alSym("s4"), 31, 31, 15}, 1865488383}, []any{[]any{alSym("v-usra"), alSym("d2"), 31, 31, 28}, 1868830719}, []any{[]any{alSym("v-usra"), alSym("d2"), 31, 31, 31}, 1868634111}, []any{[]any{alSym("v-addv"), alSym("b8"), 0, 1}, 238139424}, []any{[]any{alSym("v-addv"), alSym("b16"), 2, 3}, 1311881314}, []any{[]any{alSym("v-addv"), alSym("h4"), 4, 5}, 242333860}, []any{[]any{alSym("v-addv"), alSym("h8"), 6, 7}, 1316075750}, []any{[]any{alSym("v-addv"), alSym("s4"), 31, 30}, 1320270815}, []any{[]any{alSym("v-sminv"), alSym("b16"), 0, 1}, 1311877152}, []any{[]any{alSym("v-sminv"), alSym("h8"), 2, 3}, 1316071522}, []any{[]any{alSym("v-sminv"), alSym("s4"), 4, 5}, 1320265892}, []any{[]any{alSym("v-sminv"), alSym("b8"), 6, 7}, 238135526}, []any{[]any{alSym("v-smaxv"), alSym("b16"), 31, 30}, 1311812575}, []any{[]any{alSym("v-smaxv"), alSym("h4"), 8, 9}, 242264360}, []any{[]any{alSym("v-smaxv"), alSym("s4"), 10, 11}, 1320200554}, []any{[]any{alSym("v-addp-d"), 31, 30}, 1592900575}, []any{[]any{alSym("v-faddp-d"), 1, 2}, 2121324609}, []any{[]any{alSym("v-dup-gpr"), alSym("b8"), 0, 16}, 234950144}, []any{[]any{alSym("v-dup-gpr"), alSym("b16"), 1, 17}, 1308692001}, []any{[]any{alSym("v-dup-gpr"), alSym("h4"), 2, 3}, 235015266}, []any{[]any{alSym("v-dup-gpr"), alSym("h8"), 4, 5}, 1308757156}, []any{[]any{alSym("v-dup-gpr"), alSym("s2"), 6, 7}, 235146470}, []any{[]any{alSym("v-dup-gpr"), alSym("s4"), 30, 0}, 1308888094}, []any{[]any{alSym("v-dup-gpr"), alSym("d2"), 31, 16}, 1309150751}, []any{[]any{alSym("v-dup-elt"), alSym("d2"), 0, 31, 0}, 1309149152}, []any{[]any{alSym("v-dup-elt"), alSym("d2"), 1, 2, 1}, 1310196801}, []any{[]any{alSym("v-dup-elt"), alSym("s4"), 3, 4, 3}, 1310459011}, []any{[]any{alSym("v-dup-elt"), alSym("s2"), 5, 6, 0}, 235144389}, []any{[]any{alSym("v-dup-s"), 0, 1, 3}, 1578894368}, []any{[]any{alSym("v-dup-s"), 30, 31, 0}, 1577322494}, []any{[]any{alSym("v-dup-d"), 2, 3, 1}, 1578632290}, []any{[]any{alSym("v-dup-d"), 31, 30, 0}, 1577584607}, []any{[]any{alSym("v-umov-b"), 0, 1, 15}, 236928032}, []any{[]any{alSym("v-umov-b"), 16, 31, 0}, 234962928}, []any{[]any{alSym("v-umov-b"), 17, 31, 8}, 236011505}, []any{[]any{alSym("v-umov-h"), 2, 3, 7}, 236862562}, []any{[]any{alSym("v-umov-s"), 4, 5, 3}, 236731556}, []any{[]any{alSym("v-umov-d"), 6, 7, 1}, 1310211302}, []any{[]any{alSym("v-umov-d"), 16, 31, 0}, 1309163504}, []any{[]any{alSym("v-smov-b"), 0, 1, 15}, 1310665760}, []any{[]any{alSym("v-smov-b"), 16, 31, 0}, 1308700656}, []any{[]any{alSym("v-smov-h"), 2, 3, 7}, 1310600290}, []any{[]any{alSym("v-smov-s"), 4, 5, 3}, 1310469284}, []any{[]any{alSym("v-movi0"), 31}, 1862329375}, []any{[]any{alSym("v-movi0"), 0}, 1862329344}, []any{[]any{alSym("ldr-rq"), 0, 1, 2, 0}, 1021470752}, []any{[]any{alSym("ldr-rq"), 3, 4, 5, 1}, 1021671555}, []any{[]any{alSym("str-rq"), 6, 7, 8, 0}, 1017669862}, []any{[]any{alSym("str-rq"), 30, 16, 17, 1}, 1018264094}}
+}
+
+// NEON forms the A64 IR checker must reject: reserved or unknown arrangements, registers past 31, shifts outside
+// 1..esize, lane indices past the 128-bit register (including ones whose product with the lane width would wrap a
+// fixnum) and register-offset scales other than 0/1.
+func xaBeA64NeonBadForms() any {
+	return []any{[]any{alSym("v-mul"), alSym("d2"), 0, 1, 2}, []any{alSym("v-mla"), alSym("d2"), 0, 1, 2}, []any{alSym("v-addv"), alSym("s2"), 0, 1}, []any{alSym("v-addv"), alSym("d2"), 0, 1}, []any{alSym("v-sminv"), alSym("d2"), 0, 1}, []any{alSym("v-orr"), alSym("s4"), 0, 1, 2}, []any{alSym("v-fadd"), alSym("b16"), 0, 1, 2}, []any{alSym("v-fmla"), alSym("h8"), 0, 1, 2}, []any{alSym("v-add"), alSym("q4"), 0, 1, 2}, []any{alSym("v-add"), alSym("s4"), 32, 0, 0}, []any{alSym("v-ushr"), alSym("b16"), 0, 1, 0}, []any{alSym("v-ushr"), alSym("b16"), 0, 1, 9}, []any{alSym("v-usra"), alSym("d2"), 0, 1, 65}, []any{alSym("v-dup-elt"), alSym("d2"), 0, 1, 2}, []any{alSym("v-dup-elt"), alSym("b16"), 0, 1, 16}, []any{alSym("v-umov-b"), 0, 1, 16}, []any{alSym("v-smov-s"), 0, 1, 4}, []any{alSym("v-dup-d"), 0, 1, 2}, []any{alSym("v-movi0"), 32}, []any{alSym("ldr-rq"), 0, 1, 2, 2}, []any{alSym("v-dup-gpr"), alSym("x2"), 0, 1}, []any{alSym("v-mov"), 0, 32}, []any{alSym("v-umov-d"), 0, 1, 18014398509481984}, []any{alSym("v-umov-b"), 0, 1, 144115188075855872}, []any{alSym("v-dup-elt"), alSym("d2"), 0, 1, 1152921504606846975}}
+}
+
+// Collect the table entries whose encoding differs from LLVM or which the checker rejects.
+func xaBeA64NeonEncLoop(tbl any, acc any) any {
+	if (tbl == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(alHead(tbl))
+		want := nth(1, alHead(tbl))
+		got := xaBeA64InstWord(ins, 0, map[any]any{})
+		errs := xaBeA64ChkOneInst(ins, 0, nil)
+		return xaBeA64NeonEncLoop(alTail(tbl), func() any { if (alEqual(got, want) && (errs == nil)) { return acc }; return alCons([]any{ins, want, got, errs}, acc) }())
+	}
+}
+
+// Collect the forms of `forms` that the checker wrongly accepts.
+func xaBeA64NeonBadLoop(forms any, acc any) any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeA64NeonBadLoop(alTail(forms), func() any { if (xaBeA64ChkOneInst(alHead(forms), 0, nil) == nil) { return alCons(alHead(forms), acc) }; return acc }())
+	}
+}
+
+// Whether instruction `ins` matches `pat` element-wise, the symbol `_` matching any element.
+func xaBeA64InsMatchP(ins any, pat any) any {
+	if (pat == nil) {
+		return (ins == nil)
+	} else if (!pairp(ins)) {
+		return nil
+	} else if (alEq(alHead(pat), alSym("_")) || alEqual(alHead(pat), alHead(ins))) {
+		return xaBeA64InsMatchP(alTail(ins), alTail(pat))
+	} else {
+		return nil
+	}
+}
+
+// Whether some instruction of `ir` matches `pat` (see xa-be-a64-ins-match-p).
+func xaBeA64IrMatchP(ir any, pat any) any {
+	if (ir == nil) {
+		return nil
+	} else if alTruthy(xaBeA64InsMatchP(alHead(ir), pat)) {
+		return true
+	} else {
+		return xaBeA64IrMatchP(alTail(ir), pat)
+	}
+}
+
+// Concatenate a module's per-function IR lists.
+func xaBeA64NeonCatIrs(irs any, acc any) any {
+	if (irs == nil) {
+		return acc
+	} else {
+		return xaBeA64NeonCatIrs(alTail(irs), xaAppendFast(acc, alHead(irs)))
+	}
+}
+
+// Collect the patterns no instruction of `ir` matches.
+func xaBeA64NeonMissingLoop(ir any, pats any, acc any) any {
+	if (pats == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeA64NeonMissingLoop(ir, alTail(pats), func() any { if alTruthy(xaBeA64IrMatchP(ir, alHead(pats))) { return acc }; return alCons(alHead(pats), acc) }())
+	}
+}
+
+// AIR module whose f64x2/f32x4/i32x4/u8x16 `v.*` ops must take their NEON forms (i64x2 multiply and multiply-add keep
+// the lane emulation); its execution counterpart is the NEON step of tests/run_air_m5a_selftest.aln.
+func xaBeA64NeonSelftestSrc() any {
+	return "(air-module a64_neon (attrs privileged)\n     (func n_f64 ((p ptr)) -> (f64)\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr))\n         (= (a (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))\n         (= (b (vec f64 2)) (v.load (type (vec f64 2)) p (i 16)))\n         (= (c (vec f64 2)) (v.fma a b a))\n         (= (d (vec f64 2)) (v.mul c b))\n         (= (e (vec f64 2)) (v.add d a))\n         (= (z (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 0.0)))\n         (= (q (vec f64 2)) (v.cmpeq e z))\n         (v.store (type (vec f64 2)) p (i 32) q)\n         (= (k (vec f64 2)) (v.broadcast (type (vec f64 2)) (f 1.5)))\n         (v.store (type (vec f64 2)) p (i 48) k)\n         (= (h f64) (v.extract (type f64) e (i 1)))\n         (= (s f64) (v.reduce (sym add) (type (vec f64 2)) e))\n         (= (r f64) (l.fadd s h))\n         (ret r)))\n     (func n_f32 ((p ptr)) -> (f32)\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr))\n         (= (a (vec f32 4)) (v.load (type (vec f32 4)) p (i 0)))\n         (= (b (vec f32 4)) (v.fma a a a))\n         (= (w (vec f64 2)) (v.widen (type (vec f64 2)) b))\n         (v.store (type (vec f64 2)) p (i 16) w)\n         (= (s f32) (v.reduce (sym add) (type (vec f32 4)) b))\n         (ret s)))\n     (func n_i32 ((p ptr) (k i64)) -> (i64)\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (k i64))\n         (= (a (vec i32 4)) (v.load (type (vec i32 4)) p k))\n         (= (b (vec i32 4)) (v.mul a a))\n         (= (c (vec i32 4)) (v.fma a b a))\n         (= (d (vec i32 4)) (v.add c b))\n         (= (w (vec i64 2)) (v.widen (type (vec i64 2)) d))\n         (v.store (type (vec i64 2)) p k w)\n         (= (e i32) (v.extract (type i32) d (i 2)))\n         (= (s i32) (v.reduce (sym add) (type (vec i32 4)) d))\n         (= (s64 i64) (l.sext (type i64) s))\n         (= (e64 i64) (l.sext (type i64) e))\n         (= (r i64) (l.add s64 e64))\n         (ret r)))\n     (func n_u8 ((p ptr) (tg i64)) -> (i64)\n       (attrs (effects read) noguard)\n       (block b0 ((p ptr) (tg i64))\n         (= (tv (vec i8 16)) (v.broadcast (type (vec i8 16)) tg))\n         (= (a (vec i8 16)) (v.load (type (vec i8 16)) p (i 0)))\n         (= (e (vec i8 16)) (v.cmpeq a tv))\n         (= (o (vec i8 16)) (v.or e a))\n         (= (m i64) (v.movemask (type (vec i8 16)) o))\n         (= (lo i8) (v.reduce (sym min) (type (vec i8 16)) e))\n         (= (hi i8) (v.reduce (sym max) (type (vec i8 16)) e))\n         (= (lo64 i64) (l.sext (type i64) lo))\n         (= (hi64 i64) (l.sext (type i64) hi))\n         (= (r1 i64) (l.add m lo64))\n         (= (r i64) (l.add r1 hi64))\n         (ret r)))\n     (func n_i64 ((p ptr)) -> (i64)\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr))\n         (= (a (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n         (= (b (vec i64 2)) (v.mul a a))\n         (v.store (type (vec i64 2)) p (i 16) b)\n         (= (c (vec i64 2)) (v.fma a b a))\n         (v.store (type (vec i64 2)) p (i 32) c)\n         (= (x i64) (v.extract (type i64) b (i 1)))\n         (= (s i64) (v.reduce (sym add) (type (vec i64 2)) a))\n         (= (r i64) (l.add s x))\n         (ret r))))"
+}
+
+// NEON instruction shapes the lowering of xa-be-a64-neon-selftest-src must produce (`_` = any operand).
+func xaBeA64NeonLowerPats() any {
+	return []any{[]any{alSym("v-fmla"), alSym("d2"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-fmul"), alSym("d2"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-fadd"), alSym("d2"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-fcmeq"), alSym("d2"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-movi0"), alSym("_")}, []any{alSym("v-dup-d"), alSym("_"), alSym("_"), 1}, []any{alSym("v-dup-elt"), alSym("d2"), alSym("_"), 31, 0}, []any{alSym("v-faddp-d"), alSym("_"), alSym("_")}, []any{alSym("v-fmla"), alSym("s4"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-fcvtl"), alSym("_"), alSym("_")}, []any{alSym("v-fcvtl2"), 30, alSym("_")}, []any{alSym("fcvt-sd"), alSym("_"), 31}, []any{alSym("v-mul"), alSym("s4"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-mla"), alSym("s4"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-add"), alSym("s4"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-sxtl"), alSym("_"), alSym("_")}, []any{alSym("v-smov-s"), alSym("_"), alSym("_"), 2}, []any{alSym("v-addv"), alSym("s4"), 31, alSym("_")}, []any{alSym("v-smov-s"), alSym("_"), 31, 0}, []any{alSym("v-dup-gpr"), alSym("b16"), alSym("_"), alSym("_")}, []any{alSym("v-cmeq"), alSym("b16"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-orr"), alSym("b16"), alSym("_"), alSym("_"), alSym("_")}, []any{alSym("v-ushr"), alSym("b16"), 31, alSym("_"), 7}, []any{alSym("v-usra"), alSym("h8"), 31, 31, 7}, []any{alSym("v-usra"), alSym("s4"), 31, 31, 14}, []any{alSym("v-usra"), alSym("d2"), 31, 31, 28}, []any{alSym("v-umov-b"), alSym("_"), 31, 0}, []any{alSym("v-umov-b"), 17, 31, 8}, []any{alSym("add-r-lsl"), alSym("_"), alSym("_"), 17, 8}, []any{alSym("v-sminv"), alSym("b16"), 31, alSym("_")}, []any{alSym("v-smaxv"), alSym("b16"), 31, alSym("_")}, []any{alSym("v-smov-b"), alSym("_"), 31, 0}, []any{alSym("v-addp-d"), 31, alSym("_")}, []any{alSym("v-umov-d"), alSym("_"), 31, 0}, []any{alSym("v-umov-d"), alSym("_"), alSym("_"), 1}}
+}
+
+// Compile the NEON self-test module (full or fast RA) and return the problems: a compile error, the lowering shapes
+// it lacks, or an i64x2 multiply / multiply-add that left the lane emulation.
+func xaBeA64NeonLowerCheck(fastP any) any {
+	pr := xaAirParseStr(xaBeA64NeonSelftestSrc())
+	cr := func() any { if alTruthy(alHead(pr)) { return xaBeA64CompileModOpts(alTail(pr), map[any]any{}, xaCmodNew(), fastP, true) }; return xaAirErr(alCat("parse: ", alStr(alTail(pr)))) }()
+	ir := func() any { if alTruthy(xaAirErrP(cr)) { return nil }; return xaBeA64NeonCatIrs(nth(0, alTail(cr)), nil) }()
+	if alTruthy(xaAirErrP(cr)) {
+		return []any{alSym("compile"), alTail(cr)}
+	} else if (alTruthy(xaBeA64IrMatchP(ir, []any{alSym("v-mul"), alSym("d2"), alSym("_"), alSym("_"), alSym("_")})) || alTruthy(xaBeA64IrMatchP(ir, []any{alSym("v-mla"), alSym("d2"), alSym("_"), alSym("_"), alSym("_")}))) {
+		return []any{alSym("i64-mul-not-emulated")}
+	} else {
+		return xaBeA64NeonMissingLoop(ir, func() any { if alTruthy(fastP) { return xaBeA64NeonLowerPats() }; return alCons([]any{alSym("ldr-rq"), alSym("_"), alSym("_"), alSym("_"), 0}, alCons([]any{alSym("str-rq"), alSym("_"), alSym("_"), alSym("_"), 0}, xaBeA64NeonLowerPats())) }(), nil)
+	}
+}
+
+// AArch64 NEON self-test: LLVM-checked encodings, checker rejections, and the NEON shapes of the v.* lowering under
+// both register allocators (i64x2 multiply stays emulated). Returns t or raises with the failures.
+func xaBeA64NeonSelftest() any {
+	encBad := xaBeA64NeonEncLoop(xaBeA64NeonEncTable(), nil)
+	chkBad := xaBeA64NeonBadLoop(xaBeA64NeonBadForms(), nil)
+	fullBad := xaBeA64NeonLowerCheck(nil)
+	fastBad := xaBeA64NeonLowerCheck(true)
+	if ((encBad == nil) && (chkBad == nil) && (fullBad == nil) && (fastBad == nil)) {
+		return true
+	} else {
+		panic(alCat("a64 NEON selftest failed: ", formatSexp([]any{alSym("enc"), encBad, alSym("chk"), chkBad, alSym("full"), fullBad, alSym("fast"), fastBad})))
+	}
+}
+
 // Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 // full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 func xaBeA64Selftest() any {
@@ -13851,7 +14447,7 @@ func xaBeA64Selftest() any {
 	bjIr := func() any { if alTruthy(xaAirErrP(bjCr)) { return nil }; return nth(0, nth(0, alTail(bjCr))) }()
 	flPeep := xaBeA64Peephole([]any{[]any{alSym("cmp-i"), 0, 0}, []any{alSym("bcond"), "eq", 10}, []any{alSym("mov-rr"), 2, 3}, []any{alSym("csel"), 2, 1, 0, "eq"}, []any{alSym("lbl"), 10}})
 	advOk := alAnd((!alTruthy(xaAirErrP(bjCr))), func() any { return alAnd(xaBeA64IrHasOpP(bjIr, alSym("cset")), func() any { return xaBeA64IrHasExactOpP(flPeep, []any{alSym("cmp-i"), 0, 0}) }) })
-	if (alTruthy(xaBeA64FarUnconditionalSelftest()) && (alHead(badChk) == nil) && (alHead(badBig) == nil) && (alHead(badStl) == nil) && (alHead(badOrd) == nil) && alTruthy(m4bOk) && alTruthy(limOk) && alTruthy(gateOk) && alTruthy(rxOk) && alTruthy(shiftOk) && alTruthy(r3Ok) && alTruthy(r4Ok) && alTruthy(r5Ok) && alTruthy(advOk)) {
+	if (alTruthy(xaBeA64FarUnconditionalSelftest()) && alTruthy(xaBeA64NeonSelftest()) && (alHead(badChk) == nil) && (alHead(badBig) == nil) && (alHead(badStl) == nil) && (alHead(badOrd) == nil) && alTruthy(m4bOk) && alTruthy(limOk) && alTruthy(gateOk) && alTruthy(rxOk) && alTruthy(shiftOk) && alTruthy(r3Ok) && alTruthy(r4Ok) && alTruthy(r5Ok) && alTruthy(advOk)) {
 		return true
 	} else {
 		panic(alCat("a64 selftest failed: ", formatSexp([]any{alSym("m4b"), m4bOk, alSym("lim"), limOk, alSym("gate"), gateOk, alSym("rx"), rxOk, alSym("shift"), shiftOk, alSym("r3"), r3Ok, alSym("r4"), r4Ok, alSym("r5"), r5Ok, alSym("wcbz"), wCbz, alSym("wcbnz"), wCbnz, alSym("wcfar"), wCbzFar, alSym("badcbz"), alHead(badCbz), alSym("widen"), xaBeA64IrHasOpP(nth(2, widenCbz), alSym("cbz-far")), alSym("reg-stp"), xaBeA64IrHasOpP(irReg, alSym("stp-pre")), alSym("leaf-stp"), xaBeA64IrHasOpP(irLeafOk, alSym("stp-pre")), alSym("lfr-stp"), xaBeA64IrHasOpP(irLeafFr, alSym("stp-pre")), alSym("lfid"), lfId2p, alSym("c0id"), xaCmodXcmid(cmod0), alSym("arith-csel"), xaBeA64IrHasOpP(irArith, alSym("csel")), alSym("leaf-csel"), xaBeA64IrHasOpP(irLeafOk, alSym("csel")), alSym("leaf-ir"), irLeafOk, alSym("mem-ir"), irMem, alSym("w64"), xaBeA64InstWord([]any{alSym("ldr-rx"), 0, 1, 2, 1}, 0, map[any]any{}), alSym("w32"), xaBeA64InstWord([]any{alSym("ldrsw-rx"), 0, 1, 2, 1}, 0, map[any]any{}), alSym("ws64"), xaBeA64InstWord([]any{alSym("str-rx"), 0, 1, 2, 0}, 0, map[any]any{}), alSym("l64"), rxL64, alSym("l32"), rxL32, alSym("l1"), rxL1, alSym("lf64"), rxLf64, alSym("s64"), rxS64, alSym("s32"), rxS32, alSym("d16"), rxD16, alSym("sc3"), rxSc3})))

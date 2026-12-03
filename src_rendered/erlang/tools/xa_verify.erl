@@ -8143,47 +8143,55 @@ xan_vc_eval_arith_op(Op, IsFx, Brs, Acc) ->
                     xan_let_ok((st(case al_truthy(IsFx) of
     true -> xan_let_ok((r1(xan_vc_prove_range(St0, A, xan_fx_min(), xan_fx_max(), (al_str(Op) ++ " lhs fixnum"))))(), xan_vc_prove_range(r1, V2, xan_fx_min(), xan_fx_max(), (al_str(Op) ++ " rhs fixnum")));
     false -> [true | St0]
-end))(), case ((Op =:= '+') orelse (Op =:= 'fx+')) of
-    true -> Ar = xan_st_alloc_fresh(st, al_vec([var, "__add", int])),
-    Rid = al_car(Ar),
-    S1 = xan_st_add_eq_int(al_cdr(Ar), xan_lin_sub(xan_lin_var(Rid), xan_lin_add(xan_lin_var(A), xan_lin_var(V2)))),
-    xan_let_ok((sr1(case al_truthy(IsFx) of
+end))(), case al_truthy(xan_utd_p(Rk)) of
+    true -> xan_let_ok((s1(case ((Op =:= '/') orelse (Op =:= mod)) of
+    true -> xan_vc_prove_nz(st, V2, (al_str(Op) ++ " divisor != 0"));
+    false -> [true | st]
+end))(), begin
+    Ar = xan_st_alloc_fresh(s1, al_vec([var, "__utd_arith", int])),
+    xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([al_car(Ar), Rk, al_cdr(Ar)]) | Acc])
+end);
+    false -> case ((Op =:= '+') orelse (Op =:= 'fx+')) of
+        true -> Ar_1 = xan_st_alloc_fresh(st, al_vec([var, "__add", int])),
+        Rid = al_car(Ar_1),
+        S1 = xan_st_add_eq_int(al_cdr(Ar_1), xan_lin_sub(xan_lin_var(Rid), xan_lin_add(xan_lin_var(A), xan_lin_var(V2)))),
+        xan_let_ok((sr1(case al_truthy(IsFx) of
     true -> xan_vc_prove_range(S1, Rid, xan_fx_min(), xan_fx_max(), "fx+ result fixnum");
     false -> [true | S1]
 end))(), xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([Rid, Rk, sr1]) | Acc]));
-    false -> case ((Op =:= '-') orelse (Op =:= 'fx-')) of
-        true -> Ar_1 = xan_st_alloc_fresh(st, al_vec([var, "__sub", int])),
-        Rid_1 = al_car(Ar_1),
-        S1_1 = xan_st_add_eq_int(al_cdr(Ar_1), xan_lin_sub(xan_lin_var(Rid_1), xan_lin_sub(xan_lin_var(A), xan_lin_var(V2)))),
-        xan_let_ok((sr1(case al_truthy(IsFx) of
+        false -> case ((Op =:= '-') orelse (Op =:= 'fx-')) of
+            true -> Ar_2 = xan_st_alloc_fresh(st, al_vec([var, "__sub", int])),
+            Rid_1 = al_car(Ar_2),
+            S1_1 = xan_st_add_eq_int(al_cdr(Ar_2), xan_lin_sub(xan_lin_var(Rid_1), xan_lin_sub(xan_lin_var(A), xan_lin_var(V2)))),
+            xan_let_ok((sr1(case al_truthy(IsFx) of
     true -> xan_vc_prove_range(S1_1, Rid_1, xan_fx_min(), xan_fx_max(), "fx- result fixnum");
     false -> [true | S1_1]
 end))(), xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([Rid_1, Rk, sr1]) | Acc]));
-        false -> case ((Op =:= '*') orelse (Op =:= 'fx*')) of
-            true -> Ca = xan_vc_known_const(A, al_at(st, 3)),
-            Cb = xan_vc_known_const(V2, al_at(st, 3)),
-            ResPair = case (not (Ca =:= nil orelse Ca =:= [])) of
-                true -> Ar_2 = xan_st_alloc_fresh(st, al_vec([var, "__mulc", int])),
-                Rid_2 = al_car(Ar_2),
-                S1_2 = xan_st_add_eq_int(al_cdr(Ar_2), xan_lin_sub(xan_lin_var(Rid_2), xan_lin_var_c(V2, Ca))),
-                [Rid_2 | S1_2];
-                false -> case (not (Cb =:= nil orelse Cb =:= [])) of
+            false -> case ((Op =:= '*') orelse (Op =:= 'fx*')) of
+                true -> Ca = xan_vc_known_const(A, al_at(st, 3)),
+                Cb = xan_vc_known_const(V2, al_at(st, 3)),
+                ResPair = case (not (Ca =:= nil orelse Ca =:= [])) of
                     true -> Ar_3 = xan_st_alloc_fresh(st, al_vec([var, "__mulc", int])),
-                    Rid_3 = al_car(Ar_3),
-                    S1_3 = xan_st_add_eq_int(al_cdr(Ar_3), xan_lin_sub(xan_lin_var(Rid_3), xan_lin_var_c(A, Cb))),
-                    [Rid_3 | S1_3];
-                    false -> K = ("mul:" ++ al_str(A) ++ ":" ++ al_str(V2)),
-                    xan_st_alloc_cached(st, K, al_vec([mul, A, V2]))
-                end
-            end,
-            Rid_4 = al_car(ResPair),
-            S1_4 = al_cdr(ResPair),
-            xan_let_ok((sr1(case al_truthy(IsFx) of
+                    Rid_2 = al_car(Ar_3),
+                    S1_2 = xan_st_add_eq_int(al_cdr(Ar_3), xan_lin_sub(xan_lin_var(Rid_2), xan_lin_var_c(V2, Ca))),
+                    [Rid_2 | S1_2];
+                    false -> case (not (Cb =:= nil orelse Cb =:= [])) of
+                        true -> Ar_4 = xan_st_alloc_fresh(st, al_vec([var, "__mulc", int])),
+                        Rid_3 = al_car(Ar_4),
+                        S1_3 = xan_st_add_eq_int(al_cdr(Ar_4), xan_lin_sub(xan_lin_var(Rid_3), xan_lin_var_c(A, Cb))),
+                        [Rid_3 | S1_3];
+                        false -> K = ("mul:" ++ al_str(A) ++ ":" ++ al_str(V2)),
+                        xan_st_alloc_cached(st, K, al_vec([mul, A, V2]))
+                    end
+                end,
+                Rid_4 = al_car(ResPair),
+                S1_4 = al_cdr(ResPair),
+                xan_let_ok((sr1(case al_truthy(IsFx) of
     true -> xan_vc_prove_range(S1_4, Rid_4, xan_fx_min(), xan_fx_max(), "fx* result fixnum");
     false -> [true | S1_4]
 end))(), xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([Rid_4, Rk, sr1]) | Acc]));
-            false -> case ((Op =:= '/') orelse (Op =:= mod) orelse (Op =:= 'fx/') orelse (Op =:= fxmod)) of
-                true -> xan_let_ok((s1(xan_vc_prove_nz(st, V2, (al_str(Op) ++ " divisor != 0"))))(), begin
+                false -> case ((Op =:= '/') orelse (Op =:= mod) orelse (Op =:= 'fx/') orelse (Op =:= fxmod)) of
+                    true -> xan_let_ok((s1(xan_vc_prove_nz(st, V2, (al_str(Op) ++ " divisor != 0"))))(), begin
     Cd = xan_vc_known_const(V2, al_at(s1, 3)),
     IsDiv = ((Op =:= '/') orelse (Op =:= 'fx/')),
     Pair = case ((not (Cd =:= nil orelse Cd =:= [])) andalso (not (Cd == 0))) of
@@ -8213,18 +8221,19 @@ end | al_cdr(Pr)]
     false -> [true | S2_1]
 end))(), xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([Rid_6, Rk, sr1]) | Acc]))
 end);
-                false -> case (Op =:= fxshl) of
-                    true -> Ck = xan_vc_known_const(V2, al_at(st, 3)),
-                    case ((Ck =:= nil orelse Ck =:= []) orelse (Ck < 0) orelse (Ck > 60)) of
-                        true -> [nil | "fxshl requires provably constant shift count in 0..60"];
-                        false ->
-                            Mult = xan_pow2_loop(Ck, 1),
-                            Ar_4 = xan_st_alloc_fresh(st, al_vec([var, "__fxshl", int])),
-                            Rid_7 = al_car(Ar_4),
-                            S1_5 = xan_st_add_eq_int(al_cdr(Ar_4), xan_lin_sub(xan_lin_var(Rid_7), xan_lin_var_c(A, Mult))),
-                            xan_let_ok((sr1(xan_vc_prove_range(S1_5, Rid_7, xan_fx_min(), xan_fx_max(), "fxshl result fixnum")))(), xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([Rid_7, Rk, sr1]) | Acc]))
-                    end;
-                    false -> [nil | ("Unsupported arithmetic op: " ++ al_str(Op))]
+                    false -> case (Op =:= fxshl) of
+                        true -> Ck = xan_vc_known_const(V2, al_at(st, 3)),
+                        case ((Ck =:= nil orelse Ck =:= []) orelse (Ck < 0) orelse (Ck > 60)) of
+                            true -> [nil | "fxshl requires provably constant shift count in 0..60"];
+                            false ->
+                                Mult = xan_pow2_loop(Ck, 1),
+                                Ar_5 = xan_st_alloc_fresh(st, al_vec([var, "__fxshl", int])),
+                                Rid_7 = al_car(Ar_5),
+                                S1_5 = xan_st_add_eq_int(al_cdr(Ar_5), xan_lin_sub(xan_lin_var(Rid_7), xan_lin_var_c(A, Mult))),
+                                xan_let_ok((sr1(xan_vc_prove_range(S1_5, Rid_7, xan_fx_min(), xan_fx_max(), "fxshl result fixnum")))(), xan_vc_eval_arith_op(Op, IsFx, al_cdr(Brs), [al_vec([Rid_7, Rk, sr1]) | Acc]))
+                        end;
+                        false -> [nil | ("Unsupported arithmetic op: " ++ al_str(Op))]
+                    end
                 end
             end
         end
@@ -8725,114 +8734,117 @@ xan_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, FromOr, IsTop) ->
         true -> [nil | ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " ++ al_str(Sk))];
         false -> case (al_truthy(U) andalso ((Pat =:= true) orelse (Pat =:= nil orelse Pat =:= []))) of
             true -> [nil | ("Pattern t/nil on an unvalidated value is unmodeled: " ++ al_str(Sk))];
-            false -> case (Pat =:= '_') of
-                true -> [true | al_vec([[[Env | St]], nil])];
-                false -> case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= [])) andalso (not (Pat =:= true))) of
-                    true -> Vmap = xan_ge_vmap(Genv),
-                    case (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))) of
-                        true ->
-                            case (not ((is_list(Sk) andalso Sk =/= []) andalso (al_car(Sk) =:= data) andalso (al_car(al_cdr(Sk)) =:= al_at(maps:get(Pat, Vmap, nil), 0)))) of
-                                true -> [nil | ("ADT pattern '" ++ al_str(Pat) ++ "' does not match scrutinee type " ++ al_str(Sk))];
-                                false ->
-                                    Bc = xan_vc_find_bound_ctor(Sv, St),
-                                    case (not (Bc =:= nil orelse Bc =:= [])) of
-                                        true ->
-                                            case (al_car(Bc) =:= Pat) of
-                                                true -> [true | al_vec([[[Env | St]], nil])];
-                                                false -> [true | al_vec([nil, [St]])]
-                                            end;
-                                        false ->
-                                            Cr = xan_st_app(St, ("ctor:" ++ al_str(Pat)), [ctor | Pat], nil, Sk),
-                                            Cid = al_car(Cr),
-                                            S1 = al_cdr(Cr),
-                                            MSt = xan_st_add_teq(S1, Sv, Cid),
-                                            FSt = xan_st_add_tne(S1, Sv, Cid),
-                                            xan_let_ok((mp(xan_vc_prune_states([MSt], nil)))(fp(xan_vc_prune_states([FSt], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])])
-                                    end
-                            end;
-                        false -> [true | al_vec([[[al_put(Env, Pat, [Sv | Sk0]) | St]], nil])]
-                    end;
-                    false -> case (Pat =:= true) of
-                        true -> case (Sk =:= bool) of
-                            true -> xan_let_ok((mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_true_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_true_id())], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])]);
-                            false -> case (al_truthy(IsTop) andalso (not al_truthy(FromOr)) andalso (is_list(Sk) andalso Sk =/= []) andalso (al_car(Sk) =:= data)) of
-                                true -> [true | al_vec([[[Env | St]], nil])];
-                                false -> xan_err_cat("Pattern 't' is not a valid wildcard for type ", al_str(Sk))
-                            end
+            false -> case (al_truthy(U) andalso (is_number(Pat) orelse is_list(Pat))) of
+                true -> [nil | ("Literal pattern on an unvalidated value (payload, element or generic field) is unmodeled: " ++ al_str(Sk))];
+                false -> case (Pat =:= '_') of
+                    true -> [true | al_vec([[[Env | St]], nil])];
+                    false -> case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= [])) andalso (not (Pat =:= true))) of
+                        true -> Vmap = xan_ge_vmap(Genv),
+                        case (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))) of
+                            true ->
+                                case (not ((is_list(Sk) andalso Sk =/= []) andalso (al_car(Sk) =:= data) andalso (al_car(al_cdr(Sk)) =:= al_at(maps:get(Pat, Vmap, nil), 0)))) of
+                                    true -> [nil | ("ADT pattern '" ++ al_str(Pat) ++ "' does not match scrutinee type " ++ al_str(Sk))];
+                                    false ->
+                                        Bc = xan_vc_find_bound_ctor(Sv, St),
+                                        case (not (Bc =:= nil orelse Bc =:= [])) of
+                                            true ->
+                                                case (al_car(Bc) =:= Pat) of
+                                                    true -> [true | al_vec([[[Env | St]], nil])];
+                                                    false -> [true | al_vec([nil, [St]])]
+                                                end;
+                                            false ->
+                                                Cr = xan_st_app(St, ("ctor:" ++ al_str(Pat)), [ctor | Pat], nil, Sk),
+                                                Cid = al_car(Cr),
+                                                S1 = al_cdr(Cr),
+                                                MSt = xan_st_add_teq(S1, Sv, Cid),
+                                                FSt = xan_st_add_tne(S1, Sv, Cid),
+                                                xan_let_ok((mp(xan_vc_prune_states([MSt], nil)))(fp(xan_vc_prune_states([FSt], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])])
+                                        end
+                                end;
+                            false -> [true | al_vec([[[al_put(Env, Pat, [Sv | Sk0]) | St]], nil])]
                         end;
-                        false -> case (Pat =:= nil orelse Pat =:= []) of
+                        false -> case (Pat =:= true) of
                             true -> case (Sk =:= bool) of
-                                true -> xan_let_ok((mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_false_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_false_id())], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])]);
-                                false -> case al_truthy(xan_list_kind_p(Sk)) of
-                                    true -> Lr = xan_st_vlen(St, Sv),
-                                    Lid = al_car(Lr),
-                                    S1_1 = al_cdr(Lr),
-                                    xan_let_ok((mp(xan_vc_prune_states([xan_st_add_eq_int(S1_1, xan_lin_var(Lid))], nil)))(fp(xan_vc_prune_states([xan_st_add_le(S1_1, xan_lin_add(xan_lin_var_c(Lid, -1), xan_lin_const(1)))], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])]);
-                                    false -> xan_err_cat("Pattern 'nil' does not match type ", al_str(Sk))
+                                true -> xan_let_ok((mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_true_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_true_id())], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])]);
+                                false -> case (al_truthy(IsTop) andalso (not al_truthy(FromOr)) andalso (is_list(Sk) andalso Sk =/= []) andalso (al_car(Sk) =:= data)) of
+                                    true -> [true | al_vec([[[Env | St]], nil])];
+                                    false -> xan_err_cat("Pattern 't' is not a valid wildcard for type ", al_str(Sk))
                                 end
                             end;
-                            false -> case is_number(Pat) of
-                                true -> case (not (Sk =:= int)) of
-                                    true -> [nil | ("Integer pattern " ++ al_str(Pat) ++ " does not match type " ++ al_str(Sk))];
-                                    false ->
-                                        MSt_1 = xan_st_add_eq_int(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((0 - Pat)))),
-                                        F1 = xan_st_add_le(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((1 + (0 - Pat))))),
-                                        F2 = xan_st_add_le(St, xan_lin_add(xan_lin_var_c(Sv, -1), xan_lin_const((Pat + 1)))),
-                                        xan_let_ok((mp(xan_vc_prune_states([MSt_1], nil)))(fp(xan_vc_prune_states([F1, F2], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])])
+                            false -> case (Pat =:= nil orelse Pat =:= []) of
+                                true -> case (Sk =:= bool) of
+                                    true -> xan_let_ok((mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_false_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_false_id())], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])]);
+                                    false -> case al_truthy(xan_list_kind_p(Sk)) of
+                                        true -> Lr = xan_st_vlen(St, Sv),
+                                        Lid = al_car(Lr),
+                                        S1_1 = al_cdr(Lr),
+                                        xan_let_ok((mp(xan_vc_prune_states([xan_st_add_eq_int(S1_1, xan_lin_var(Lid))], nil)))(fp(xan_vc_prune_states([xan_st_add_le(S1_1, xan_lin_add(xan_lin_var_c(Lid, -1), xan_lin_const(1)))], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])]);
+                                        false -> xan_err_cat("Pattern 'nil' does not match type ", al_str(Sk))
+                                    end
                                 end;
-                                false -> case is_list(Pat) of
-                                    true -> case (not (Sk =:= str)) of
-                                        true -> xan_err_cat("String pattern does not match type ", al_str(Sk));
+                                false -> case is_number(Pat) of
+                                    true -> case (not (Sk =:= int)) of
+                                        true -> [nil | ("Integer pattern " ++ al_str(Pat) ++ " does not match type " ++ al_str(Sk))];
                                         false ->
-                                            Lr_1 = xan_st_lit(St, Pat, str),
-                                            Lid_1 = al_car(Lr_1),
-                                            S1_2 = al_cdr(Lr_1),
-                                            xan_let_ok((mp(xan_vc_prune_states([xan_st_add_teq(S1_2, Sv, Lid_1)], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(S1_2, Sv, Lid_1)], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])])
+                                            MSt_1 = xan_st_add_eq_int(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((0 - Pat)))),
+                                            F1 = xan_st_add_le(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((1 + (0 - Pat))))),
+                                            F2 = xan_st_add_le(St, xan_lin_add(xan_lin_var_c(Sv, -1), xan_lin_const((Pat + 1)))),
+                                            xan_let_ok((mp(xan_vc_prune_states([MSt_1], nil)))(fp(xan_vc_prune_states([F1, F2], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])])
                                     end;
-                                    false -> case ((is_list(Pat) andalso Pat =/= []) andalso al_truthy(xan_proper_list_p(Pat)) andalso is_atom(al_car(Pat))) of
-                                        true -> Hd = al_car(Pat),
-                                        case (Hd =:= 'or') of
-                                            true -> xan_vc_match_or_alts(al_cdr(Pat), Sv, Sk0, Env, [St], Genv, nil);
-                                            false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
-                                                true -> Vrec = maps:get(Hd, xan_ge_vmap(Genv), nil),
-                                                Dname = al_at(Vrec, 0),
-                                                Fspecs = al_at(Vrec, 2),
-                                                case (not ((is_list(Sk) andalso Sk =/= []) andalso (al_car(Sk) =:= data) andalso (al_car(al_cdr(Sk)) =:= Dname))) of
-                                                    true -> [nil | ("ADT pattern '" ++ al_str(Hd) ++ "' does not match scrutinee type " ++ al_str(Sk))];
-                                                    false ->
-                                                        Drec = maps:get(Dname, xan_ge_dmap(Genv), nil),
-                                                        TpBind = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(Sk)), #{}),
-                                                        FksR = xan_vc_field_kinds(Fspecs, xan_ge_smap(Genv), xan_ge_dmap(Genv), TpBind, nil),
-                                                        case al_null(al_car(FksR)) of
-                                                            true -> xan_err_cat("Could not resolve ADT field types for ", al_str(Hd));
-                                                            false ->
-                                                                Fks = al_cdr(FksR),
-                                                                Bc_1 = xan_vc_find_bound_ctor(Sv, St),
-                                                                case (not (Bc_1 =:= nil orelse Bc_1 =:= [])) of
-                                                                    true ->
-                                                                        case (al_car(Bc_1) =:= Hd) of
-                                                                            true -> xan_vc_match_subpats(al_cdr(Pat), al_cdr(Bc_1), Fks, [[Env | St]], nil, Genv);
-                                                                            false -> [true | al_vec([nil, [St]])]
-                                                                        end;
-                                                                    false ->
-                                                                        Ar = xan_vc_alloc_adt_fields(al_cdr(Pat), Fks, St, nil),
-                                                                        Fids = al_car(Ar),
-                                                                        S1_3 = al_cdr(Ar),
-                                                                        Cr_1 = xan_st_app(S1_3, ("ctor:" ++ al_str(Hd)), [ctor | Hd], Fids, Sk),
-                                                                        Cid_1 = al_car(Cr_1),
-                                                                        S2 = al_cdr(Cr_1),
-                                                                        SrSv = xan_st_sizeof(S2, Sv),
-                                                                        S3 = xan_vc_add_adt_sizeof_eq(al_car(SrSv), Fids, Fks, al_cdr(SrSv)),
-                                                                        MSt_2 = xan_st_add_teq(S3, Sv, Cid_1),
-                                                                        FSt_1 = xan_st_add_tne(S2, Sv, Cid_1),
-                                                                        xan_let_ok((mp(xan_vc_prune_states([MSt_2], nil)))(fp(xan_vc_prune_states([FSt_1], nil))), xan_vc_match_subpats(al_cdr(Pat), Fids, Fks, xan_vc_tag_env(Env, mp, nil), fp, Genv))
-                                                                end
-                                                        end
-                                                end;
-                                                false -> xan_err_cat("Unsupported match pattern: ", al_str(Hd))
-                                            end
+                                    false -> case is_list(Pat) of
+                                        true -> case (not (Sk =:= str)) of
+                                            true -> xan_err_cat("String pattern does not match type ", al_str(Sk));
+                                            false ->
+                                                Lr_1 = xan_st_lit(St, Pat, str),
+                                                Lid_1 = al_car(Lr_1),
+                                                S1_2 = al_cdr(Lr_1),
+                                                xan_let_ok((mp(xan_vc_prune_states([xan_st_add_teq(S1_2, Sv, Lid_1)], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(S1_2, Sv, Lid_1)], nil))), [true | al_vec([xan_vc_tag_env(Env, mp, nil), fp])])
                                         end;
-                                        false -> [nil | "Unsupported match pattern"]
+                                        false -> case ((is_list(Pat) andalso Pat =/= []) andalso al_truthy(xan_proper_list_p(Pat)) andalso is_atom(al_car(Pat))) of
+                                            true -> Hd = al_car(Pat),
+                                            case (Hd =:= 'or') of
+                                                true -> xan_vc_match_or_alts(al_cdr(Pat), Sv, Sk0, Env, [St], Genv, nil);
+                                                false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
+                                                    true -> Vrec = maps:get(Hd, xan_ge_vmap(Genv), nil),
+                                                    Dname = al_at(Vrec, 0),
+                                                    Fspecs = al_at(Vrec, 2),
+                                                    case (not ((is_list(Sk) andalso Sk =/= []) andalso (al_car(Sk) =:= data) andalso (al_car(al_cdr(Sk)) =:= Dname))) of
+                                                        true -> [nil | ("ADT pattern '" ++ al_str(Hd) ++ "' does not match scrutinee type " ++ al_str(Sk))];
+                                                        false ->
+                                                            Drec = maps:get(Dname, xan_ge_dmap(Genv), nil),
+                                                            TpBind = xan_bind_tparams(al_at(Drec, 0), al_cdr(al_cdr(Sk)), #{}),
+                                                            FksR = xan_vc_field_kinds(Fspecs, xan_ge_smap(Genv), xan_ge_dmap(Genv), TpBind, nil),
+                                                            case al_null(al_car(FksR)) of
+                                                                true -> xan_err_cat("Could not resolve ADT field types for ", al_str(Hd));
+                                                                false ->
+                                                                    Fks = al_cdr(FksR),
+                                                                    Bc_1 = xan_vc_find_bound_ctor(Sv, St),
+                                                                    case (not (Bc_1 =:= nil orelse Bc_1 =:= [])) of
+                                                                        true ->
+                                                                            case (al_car(Bc_1) =:= Hd) of
+                                                                                true -> xan_vc_match_subpats(al_cdr(Pat), al_cdr(Bc_1), Fks, [[Env | St]], nil, Genv);
+                                                                                false -> [true | al_vec([nil, [St]])]
+                                                                            end;
+                                                                        false ->
+                                                                            Ar = xan_vc_alloc_adt_fields(al_cdr(Pat), Fks, St, nil),
+                                                                            Fids = al_car(Ar),
+                                                                            S1_3 = al_cdr(Ar),
+                                                                            Cr_1 = xan_st_app(S1_3, ("ctor:" ++ al_str(Hd)), [ctor | Hd], Fids, Sk),
+                                                                            Cid_1 = al_car(Cr_1),
+                                                                            S2 = al_cdr(Cr_1),
+                                                                            SrSv = xan_st_sizeof(S2, Sv),
+                                                                            S3 = xan_vc_add_adt_sizeof_eq(al_car(SrSv), Fids, Fks, al_cdr(SrSv)),
+                                                                            MSt_2 = xan_st_add_teq(S3, Sv, Cid_1),
+                                                                            FSt_1 = xan_st_add_tne(S2, Sv, Cid_1),
+                                                                            xan_let_ok((mp(xan_vc_prune_states([MSt_2], nil)))(fp(xan_vc_prune_states([FSt_1], nil))), xan_vc_match_subpats(al_cdr(Pat), Fids, Fks, xan_vc_tag_env(Env, mp, nil), fp, Genv))
+                                                                    end
+                                                            end
+                                                    end;
+                                                    false -> xan_err_cat("Unsupported match pattern: ", al_str(Hd))
+                                                end
+                                            end;
+                                            false -> [nil | "Unsupported match pattern"]
+                                        end
                                     end
                                 end
                             end
@@ -11612,9 +11624,9 @@ end).
 %% sound variants (validated-operand arithmetic, return/param guards, explicit-constructor matches) still verify.
 % !caps: !io
 xan_st_types_audit_soundness() ->
-    OkSrc = ("(data (Opt a) (ONone) (OSome (val a)))\n" ++ "(struct (Bx a) (val a))\n" ++ "(data Lst (Empty) (Link (h i64) (tl Lst)))\n" ++ "(data Tk (TNum (n i64)) (TStr (s str)))\n" ++ "(def vg-clamp ((v (vec i64))) -> (i64 (>= result 0)) (let ((u (vec-get-or v 0 0))) (if (> u 0) u 0)))\n" ++ "(def vg-ret ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n" ++ "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n" ++ "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n" ++ "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n" ++ "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (bx-val b))) (if (< x 1) 1 x)))\n" ++ "(def nil-test ((xs (list i64))) -> (i64 (>= result 0)) (if (equal xs '()) 0 1))\n" ++ "(def b-truth ((b bool) (x i64)) -> (i64 (>= result 0)) (requires (>= x 0) (< x 1000)) (if b x (+ x 1)))\n" ++ "(def b-canon ((b bool)) -> bool (if b t nil))\n" ++ "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (let ((r (+ 1 (lst-len tl)))) (if (> r 1000000) 1000000 r)))))\n" ++ "(def tk-lit ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))\n" ++ "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n" ++ "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n" ++ "(def pv-of-v ((pv (pvec (vec i64)))) -> (pvec (vec i64)) pv)\n" ++ "(type (Boxed a) (list a))\n" ++ "(def boxed-id ((xs (Boxed (list i64)))) -> (Boxed (list i64)) xs)\n" ++ "(struct Pt2 ((x i64) (y i64)))\n" ++ "(def pt2-get-x ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0) (< (pt2-x p) 100)) (pt2-x p))\n" ++ "(def (poly-pos a) ((x a) (n i64 (and (>= n 0) (< n 100)))) -> (i64 (>= result 0)) (+ n 1))\n"),
+    OkSrc = ("(data (Opt a) (ONone) (OSome (val a)))\n" ++ "(struct (Bx a) (val a))\n" ++ "(data Lst (Empty) (Link (h i64) (tl Lst)))\n" ++ "(data Tk (TNum (n i64)) (TStr (s str)))\n" ++ "(def vg-clamp ((v (vec i64))) -> (i64 (>= result 0)) (let ((u (vec-get-or v 0 0))) (if (> u 0) u 0)))\n" ++ "(def vg-ret ((v (vec i64)) (i i64)) -> i64 (vec-get-or v i 0))\n" ++ "(def opt-clamp ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome n) (if (< n 0) 0 n))))\n" ++ "(def opt-sum2 ((o (Opt i64)) (p (Opt i64))) -> (i64 (>= result 0))\n" ++ "  (match o ((ONone) 0) ((OSome a) (match p ((ONone) 0) ((OSome b) (let ((s (+ a b))) (if (< s 0) 0 s)))))))\n" ++ "(def bx-clamp ((b (Bx i64))) -> (i64 (>= result 1)) (let ((x (bx-val b))) (if (< x 1) 1 x)))\n" ++ "(def nil-test ((xs (list i64))) -> (i64 (>= result 0)) (if (equal xs '()) 0 1))\n" ++ "(def b-truth ((b bool) (x i64)) -> (i64 (>= result 0)) (requires (>= x 0) (< x 1000)) (if b x (+ x 1)))\n" ++ "(def b-canon ((b bool)) -> bool (if b t nil))\n" ++ "(def lst-len ((x Lst)) -> (i64 (>= result 0)) (match x ((Empty) 0) ((Link h tl) (let ((r (+ 1 (lst-len tl)))) (if (> r 1000000) 1000000 r)))))\n" ++ "(def tk-ctor ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr _) 2)))\n" ++ "(def opt-diff ((o (Opt i64))) -> (i64 (>= result 0)) (match o ((ONone) 0) ((OSome a) (let ((d (- a a))) (if (< d 0) 0 d)))))\n" ++ "(data P2or (Pr2 (a i64) (b i64)))\n" ++ "(data Qor (QA (x i64) (y i64)) (QC))\n" ++ "(def or-guard-twin () -> (i64 (= result 2)) (match (Pr2 1 9) ((or (Pr2 x _) (Pr2 _ x)) :when (> x 5) 1) (_ 2)))\n" ++ "(def or-guard-multi () -> (i64 (= result 2)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))\n" ++ "(def nr-dec ((x i64)) -> (i64 (= result x)) (requires (>= x 0)) (decreases x) x)\n" ++ "(def down ((n i64)) -> (i64 (= result 0)) (requires (>= n 0)) (decreases n) (if (<= n 0) 0 (down (- n 1))))\n" ++ "(def pv-of-v ((pv (pvec (vec i64)))) -> (pvec (vec i64)) pv)\n" ++ "(type (Boxed a) (list a))\n" ++ "(def boxed-id ((xs (Boxed (list i64)))) -> (Boxed (list i64)) xs)\n" ++ "(struct Pt2 ((x i64) (y i64)))\n" ++ "(def pt2-get-x ((p Pt2)) -> (i64 (>= result 0)) (requires (>= (pt2-x p) 0) (< (pt2-x p) 100)) (pt2-x p))\n" ++ "(def (poly-pos a) ((x a) (n i64 (and (>= n 0) (< n 100)))) -> (i64 (>= result 0)) (+ n 1))\n"),
     OkR = xan_verify_source(OkSrc),
-    BadSrcs = ["(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))", "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))", "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 1)) (if (equal (box-val b) (box-val b)) 1 0))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((None) 1) ((Some n) (if (equal n n) 1 0))))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (= (vec-get-or v 0 0) (vec-get-or v 0 0)) 1 0))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (- (+ a b) b) a) 1 0)))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (+ a b) (+ b a)) 1 0)))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (vec-get-or v 0 0) 1 0))", "(data (Option a) (None) (Some (val a))) (def (id a) ((x a)) -> a x) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((Some n) (let ((m (id n))) (if (= m m) 1 0))) ((None) 1)))", "(data (Lst a) (Empty) (Link (h a) (tl (Lst a)))) (def (last-or a) ((xs (Lst a)) (d a)) -> a (match xs ((Empty) d) ((Link h tl) (match tl ((Empty) h) ((Link _ _) (last-or tl d)))))) (def g ((xs (Lst i64))) -> (i64 (= result 1)) (let ((r (last-or xs 0))) (if (= r r) 1 0)))", "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gi () -> (list i64) (mk-e 0)) (def f () -> i64 (ensures (= result 1)) (if (equal (gi) (gi)) 1 0))", "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7))) (def f ((a Wrap7) (b Wrap7)) -> i64 (requires (equal a b)) (ensures (equal (W2 (W1 a)) (W2 (W1 b)))) 0)", "(def f ((v (vec i64))) -> (i64 (= result 0)) (if (> (vec-get-or v 0 0) 1152921504606846975) 1 0))", "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (map-get-or m \"k\" 0) 1152921504606846975) 1 0))", "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (get-or m \"k\" 0) 1152921504606846975) 1 0))", "(def f ((pv (pvec i64))) -> (i64 (= result 0)) (if (> (pvec-get-or pv 0 0) 1152921504606846975) 1 0))", "(def f ((xs (list i64))) -> (i64 (= result 0)) (if (> (list-head-or xs 0) 1152921504606846975) 1 0))", "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 0)) (if (> (box-val b) 1152921504606846975) 1 0))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 0)) (match o ((None) 0) ((Some n) (if (> n 1152921504606846975) 1 0))))", "(def f ((v (vec i64))) -> i64 (fx+ (vec-get-or v 0 0) 1))", "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)", "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)", "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))", "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))", "(def f ((b bool)) -> (i64 (= result 1)) (if (eq b t) 1 (if b 0 1)))", "(def f ((b bool)) -> bool b)", "(def f ((b bool)) -> bool (or b nil))", "(struct M (n i64) (flag bool)) (def f ((m M)) -> (i64 (= result 1)) (if (eq (m-flag m) t) 1 (if (m-flag m) 0 1)))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option bool))) -> (i64 (= result 1)) (match o ((Some t) 1) ((Some _) 1) ((None) 1)))", "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))", "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))", "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) (_ (match tl ((Link a b) 1) (_ 0)))))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))", "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))", "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)", "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))", "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"],
+    BadSrcs = ["(def f ((xs (list i64))) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(type Nums (list i64)) (def f ((xs Nums)) -> (i64 (= result 1)) (if (equal xs xs) 1 0))", "(struct Holder (xs (list i64))) (def f ((h Holder)) -> (i64 (= result 1)) (if (equal h h) 1 0))", "(data Wrap (Mk (xs (list i64)))) (def f ((w Wrap)) -> (i64 (= result 1)) (if (equal w w) 1 0))", "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 1)) (if (equal (box-val b) (box-val b)) 1 0))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((None) 1) ((Some n) (if (equal n n) 1 0))))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (= (vec-get-or v 0 0) (vec-get-or v 0 0)) 1 0))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (- (+ a b) b) a) 1 0)))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0)) (b (vec-get-or v 1 0))) (if (= (+ a b) (+ b a)) 1 0)))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (if (vec-get-or v 0 0) 1 0))", "(data (Option a) (None) (Some (val a))) (def (id a) ((x a)) -> a x) (def f ((o (Option i64))) -> (i64 (= result 1)) (match o ((Some n) (let ((m (id n))) (if (= m m) 1 0))) ((None) 1)))", "(data (Lst a) (Empty) (Link (h a) (tl (Lst a)))) (def (last-or a) ((xs (Lst a)) (d a)) -> a (match xs ((Empty) d) ((Link h tl) (match tl ((Empty) h) ((Link _ _) (last-or tl d)))))) (def g ((xs (Lst i64))) -> (i64 (= result 1)) (let ((r (last-or xs 0))) (if (= r r) 1 0)))", "(def (mk-e a) ((n i64)) -> (list a) (requires (>= n 0)) (decreases n) (if (= n 0) '() (mk-e (- n 1)))) (def gi () -> (list i64) (mk-e 0)) (def f () -> i64 (ensures (= result 1)) (if (equal (gi) (gi)) 1 0))", "(data Wrap7 (WLeaf (v i64)) (W1 (x Wrap7)) (W2 (x Wrap7))) (def f ((a Wrap7) (b Wrap7)) -> i64 (requires (equal a b)) (ensures (equal (W2 (W1 a)) (W2 (W1 b)))) 0)", "(def f ((v (vec i64))) -> (i64 (= result 0)) (if (> (vec-get-or v 0 0) 1152921504606846975) 1 0))", "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (map-get-or m \"k\" 0) 1152921504606846975) 1 0))", "(def f ((m (map str i64))) -> (i64 (= result 0)) (if (> (get-or m \"k\" 0) 1152921504606846975) 1 0))", "(def f ((pv (pvec i64))) -> (i64 (= result 0)) (if (> (pvec-get-or pv 0 0) 1152921504606846975) 1 0))", "(def f ((xs (list i64))) -> (i64 (= result 0)) (if (> (list-head-or xs 0) 1152921504606846975) 1 0))", "(struct (Box a) (val a)) (def f ((b (Box i64))) -> (i64 (= result 0)) (if (> (box-val b) 1152921504606846975) 1 0))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option i64))) -> (i64 (= result 0)) (match o ((None) 0) ((Some n) (if (> n 1152921504606846975) 1 0))))", "(def f ((v (vec i64))) -> i64 (fx+ (vec-get-or v 0 0) 1))", "(type result i64) (type (fail a) i64) (def fail ((xs (list i64))) -> bool nil) (def (bad z) ((x z)) -> (list (fail result)) nil)", "(type (result a) i64) (def result ((x i64)) -> bool nil) (def (bad a) ((a i64)) -> (list (result a)) nil)", "(def f ((a bool) (b bool)) -> (i64 (= result 1)) (if (equal a b) (if (eq a b) 1 0) 1))", "(def f ((b bool)) -> (i64 (= result 1)) (if (equal b b) 1 0))", "(def f ((b bool)) -> (i64 (= result 1)) (if (eq b t) 1 (if b 0 1)))", "(def f ((b bool)) -> bool b)", "(def f ((b bool)) -> bool (or b nil))", "(struct M (n i64) (flag bool)) (def f ((m M)) -> (i64 (= result 1)) (if (eq (m-flag m) t) 1 (if (m-flag m) 0 1)))", "(data (Option a) (None) (Some (val a))) (def f ((o (Option bool))) -> (i64 (= result 1)) (match o ((Some t) 1) ((Some _) 1) ((None) 1)))", "(struct Mixed (n i64) (tag str)) (def f ((m Mixed)) -> (i64 (= result 1)) (if (equal m m) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 1)) (if (equal x x) 1 0))", "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))", "(data Tok2 (Num2 (n i64)) (Str2 (s str))) (def f ((x Tok2)) -> (i64 (= result 1)) (match x ((Num2 n) 1) ((Str2 s) (if (equal s s) 1 0))))", "(struct P2 (a i64) (b i64)) (def f ((p P2)) -> (i64 (= result 1)) (if (equal p p) 1 0))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) (_ (match tl ((Link a b) 1) (_ 0)))))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h tl) (match tl ((Empty) 1) ((Link a b) 1) (_ 0)))))", "(data Lst (Empty) (Link (h i64) (tl Lst))) (def f ((x Lst)) -> (i64 (= result 1)) (match x ((Empty) 1) ((Link h (Empty)) 1) ((Link h (Link a b)) 1) ((Link h _) 0)))", "(data Flag (FA) (FB)) (data Wrap (Mk (fl Flag))) (def f ((w Wrap)) -> (i64 (= result 1)) (match w ((Mk (FA)) :when (= 1 1) 1) ((Mk (FB)) 1) ((Mk _) 0)))", "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) (0 1) (_ 2))))", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (match (- v v) (0 1) (_ 2)))))", "(struct (Cell a) (c a)) (def f ((x (Cell i64))) -> (i64 (= result 1)) (let ((v (cell-c x))) (match (- v v) ((or 0 1) 1) (_ 2))))", "(data (Box a) (Bx (v a))) (def f ((x (Box i64))) -> (i64 (= result 1)) (match x ((Bx v) (match (Bx (- v v)) ((Bx 0) 1) ((Bx _) 2)))))", "(def f ((v (vec i64))) -> (i64 (= result 1)) (let ((a (vec-get-or v 0 0))) (match (- a a) (0 1) (_ 2))))", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 1)) (match b ((Bx v) (if (match (- v v) (0 t)) 1 2))))", "(data Tk (TNum (n i64)) (TStr (s str))) (def f ((x Tk)) -> (i64 (>= result 0)) (match x ((TNum n) 0) ((TStr \"a\") 1) ((TStr _) 2)))", "(def f ((v (vec i64))) -> (i64 (= result 0)) (let ((a (vec-get-or v 0 0))) (- a a)))", "(data (Box a) (Bx (v a))) (def f ((b (Box i64))) -> (i64 (= result 0)) (match b ((Bx v) (- v v))))", "(data P (Pr (a i64) (b i64))) (def f () -> (i64 (= result 1)) (match (Pr 1 9) ((or (Pr x _) (Pr _ x)) :when (> x 5) 1) (_ 2)))", "(data Q (QA (x i64) (y i64)) (QC)) (def f () -> (i64 (= result 1)) (match (QA 1 9) ((or (QA x _) (QA _ x)) :when (> x 5) 1) ((QA _ _) 2) ((QC) 3)))", "(struct Ps (a i64) (s str)) (struct (Cell a) (c a)) (def f ((x (Cell Ps))) -> (i64 (= result 1)) (if (match (cell-c x) ((Ps a s) t)) 1 2))", "(struct Ps (a i64) (s str)) (data (Box a) (Bx (v a))) (def f ((b (Box Ps))) -> (i64 (= result 1)) (match b ((Bx p) (if (match p ((Ps x y) t)) 1 2))))", "(struct Ps (a i64) (s str)) (struct Wrapper (inner Ps) (n i64)) (def f ((o Wrapper)) -> (i64 (= result 1)) (if (match o ((Wrapper (Ps a s) n) t)) 1 2))", "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)", "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))", "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"],
     BadR = xan_st_all_rejected(BadSrcs, 0),
     Ok = case al_truthy(al_car(OkR)) of true -> al_car(BadR); false -> nil end,
     xan_st_report("types-audit-v01-v10-soundness", Ok, case al_truthy(Ok) of
