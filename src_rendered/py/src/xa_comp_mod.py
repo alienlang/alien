@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 862 fns, 0 structs | 133 effectful]
+# [Alien pure view (python) | 864 fns, 0 structs | 133 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -9839,25 +9839,39 @@ def xa_air_par_compile_fns(funcs, mod_data, fn_lbl_map, data_map, cmod, fast_ra_
     else:
         return xa_air_compile_fns_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, sst0)
 
-# Worker inner loop lowering each raw runtime routine just before compiling it (so only one routine's AIR is live),
-# recording its builtin-closure labels when `bclo-tbl` is set; codegen matches `xa-air-par-compile-chunk-loop`.
-def xa_air_par_rt_lower_compile_loop(rforms, target_s, sigs, bclo_tbl, fn_lbl_map, data_map, mod, sst, sdefs, target, bacc):
+# Compile one native runtime routine on the live path, retaining any module data it emits.
+def xa_air_par_rt_compile_one(form, target_s, sigs, fn_lbl_map, data_map, mod, target):
+    afn = xa_air_rt_lower_routine_sigs(form, target_s, sigs)
+    res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod, None, al_bool((not (xa_cmod_sandbox_p(mod) is None))), target)
+    if al_truthy(xa_air_err_p(res)):
+        raise RuntimeError(tail(res))
+    else:
+        payload = tail(res)
+        new_mod = nth(1, payload)
+        ir = head(payload)
+        opt = (xa_peephole_for_mod(ir, new_mod) if al_truthy(xa_cmod_sandbox_p(new_mod)) else xa_peephole_o2(ir))
+        return [opt, xa_par_reset_code(new_mod), afn]
+
+# Emit one runtime chunk in the original round-robin order, linking the preassembled template of each routine that
+# has one (index from `xa-air-m4b-tmpl-index`). Both paths start routines with alignment directives on a 16-byte
+# boundary, so a single template layout reproduces the live bytes at any chunk position.
+def xa_air_par_rt_lower_compile_loop(rforms, target_s, sigs, bclo_tbl, fn_lbl_map, data_map, mod, sst, sdefs, target, bacc, tmpl):
     if (rforms is None):
         return [mod, sst, sdefs, reverse(bacc)]
     else:
-        afn = xa_air_rt_lower_routine_sigs(head(rforms), target_s, sigs)
-        nbacc = (bacc if (bclo_tbl is None) else cons(xa_air_rt_fn_bclo_list(afn, bclo_tbl), bacc))
-        res = xa_be_x64_compile_fn_with_tgt(afn, fn_lbl_map, data_map, mod, None, al_bool((not (xa_cmod_sandbox_p(mod) is None))), target)
-        if al_truthy(xa_air_err_p(res)):
-            raise RuntimeError(tail(res))
-        else:
-            payload = tail(res)
-            ir_list = nth(0, payload)
-            new_mod = nth(1, payload)
-            opt = (xa_peephole_for_mod(ir_list, new_mod) if al_truthy(xa_cmod_sandbox_p(new_mod)) else xa_peephole_o2(ir_list))
-            nsst = xa_stream_add_fn_ir(opt, 0, sst)
+        form = head(rforms)
+        start = xa_air_m4b_tmpl_find(tmpl, xa_air_rt_routine_name(form), mod)
+        if (start is None):
+            res = xa_air_par_rt_compile_one(form, target_s, sigs, fn_lbl_map, data_map, mod, target)
+            opt = head(res)
+            sst1 = (xa_air_m4b_tmpl_align(sst) if al_truthy(xa_air_m4b_tmpl_align_p(opt)) else sst)
+            nsst = xa_stream_add_fn_ir(opt, 0, sst1)
             nsdefs = xa_par_collect_str_defs(opt, nth(1, nsst), sdefs)
-            return xa_air_par_rt_lower_compile_loop(tail(rforms), target_s, sigs, bclo_tbl, fn_lbl_map, data_map, xa_par_reset_code(new_mod), nsst, nsdefs, target, nbacc)
+            nbacc = (bacc if (bclo_tbl is None) else cons(xa_air_rt_fn_bclo_list(nth(2, res), bclo_tbl), bacc))
+            return xa_air_par_rt_lower_compile_loop(tail(rforms), target_s, sigs, bclo_tbl, fn_lbl_map, data_map, nth(1, res), nsst, nsdefs, target, nbacc, tmpl)
+        else:
+            res = xa_air_m4b_tmpl_link(tmpl, start, mod, sst, sdefs)
+            return xa_air_par_rt_lower_compile_loop(tail(rforms), target_s, sigs, bclo_tbl, fn_lbl_map, data_map, head(res), nth(1, res), nth(2, res), target, (bacc if (bclo_tbl is None) else cons(nth(3, res), bacc)), tmpl)
 
 # Parallel worker fusing runtime routine lowering with x86-64 codegen; returns the `xa-air-par-compile-chunk`
 # record plus a 12th element: the chunk's per-routine builtin-closure label lists (nil when not collected).
@@ -9871,7 +9885,7 @@ def xa_air_par_rt_lower_compile_chunk(task):
     opts = nth(6, task)
     m0 = xa_cmod_upd(mod1b, _code, None, _cold, None, _id, base_id, _lams, None, _symord, None, _strord, None, _bigord, None, _quos, None, _data, None)
     target = xa_air_ra_target_x64()
-    res = xa_air_par_rt_lower_compile_loop(chunk_rforms, head(opts), sigs, tail(opts), fn_lbl_map, data_map, m0, xa_stream_new(0, None), None, target, None)
+    res = xa_air_par_rt_lower_compile_loop(chunk_rforms, nth(0, opts), sigs, nth(1, opts), fn_lbl_map, data_map, m0, xa_stream_new(0, None), None, target, None, nth(2, opts))
     mf = nth(0, res)
     csst = nth(1, res)
     cpos0 = head(csst)
@@ -9905,7 +9919,8 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
         cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
         nworkers = 8
         id0 = xa_cmod_xcmid(cmodp)
-        tasks = xa_air_split_chunks_rr(rforms, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, sigs, cons(target_s, bclo_tbl))
+        tmpl = xa_air_m4b_tmpl_index(xa_air_m4b_tmpl_text())
+        tasks = xa_air_split_chunks_rr(rforms, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, sigs, [target_s, bclo_tbl, tmpl])
         res_vec = pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
         pos0 = head(sst0)
         pad0 = xa_align16_pad(pos0)
@@ -10870,14 +10885,28 @@ def xa_air_m4b_unpack_fused_loop(raw_vec, idx, n, chunks_rev, jit_p, bseen, bacc
         rr = (cons(rseen, racc) if al_truthy(njit) else xa_air_m4b_dedup_refs_loop(crefs, rseen, racc))
         return xa_air_m4b_unpack_fused_loop(raw_vec, al_wrap((idx + 1)), n, cons(pch, chunks_rev), njit, head(br), tail(br), head(rr), tail(rr), nhq)
 
+# Select the raw (unlowered) portable runtime for an air-m4b x86-64 compile: (data rforms sigs lbl-map), the full
+# runtime when the program can JIT, else the routines its references reach plus element 4, the kept-name set.
+def xa_air_m4b_select_rt_raw(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl):
+    if al_truthy(uses_jit_p):
+        return xa_air_rt_full_raw_and_lbl_map()
+    else:
+        er0 = xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None)
+        extra_roots = (cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) if al_truthy(has_quos_p) else er0)
+        r1 = xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, extra_roots)
+        nm1 = xa_air_rt_rform_names_map(nth(1, r1), {})
+        if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) and (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1)))):
+            r2 = xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, cons("rt_sandbox_worker_main", extra_roots))
+            return xa_append_fast(r2, [xa_air_rt_rform_names_map(nth(1, r2), {})])
+        else:
+            return xa_append_fast(r1, [nm1])
+
 # M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
 # stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
 # collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
 def xa_air_m4b_stage2_rt_from_refs(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, jit_note_p):
     bclo_tbl = xa_air_rt_bclo_table()
-    er0 = (None if al_truthy(uses_jit_p) else xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
-    extra_roots = (cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er0)))) if ((not al_truthy(uses_jit_p)) and al_truthy(has_quos_p)) else er0)
-    raw = (xa_air_rt_full_raw_and_lbl_map() if al_truthy(uses_jit_p) else (lambda r1: (lambda nm1: ((lambda r2: xa_append_fast(r2, [xa_air_rt_rform_names_map(nth(1, r2), {})]))(xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, cons("rt_sandbox_worker_main", extra_roots))) if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1)) and (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", nm1)))) else xa_append_fast(r1, [nm1])))(xa_air_rt_rform_names_map(nth(1, r1), {})))(xa_air_rt_shaken_raw_from_refs("x86-64", u_refs, extra_roots)))
+    raw = xa_air_m4b_select_rt_raw(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p, bclo_tbl)
     rt_data = nth(0, raw)
     rt_rforms = nth(1, raw)
     rt_fn_lbl_map = nth(3, raw)

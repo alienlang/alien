@@ -12,7 +12,7 @@ XAO_WORKERS ?= 4
 NO_CACHE ?= 0
 NO_RENDER ?= 0
 RENDER_JOBS ?= 4
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln)
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -73,7 +73,7 @@ build:
 # Build Stage-2 self-hosted compiler (verifying exact Stage-2 == Stage-3 fixed point)
 compiler: build/alien-compiler
 
-# Incremental per-module .xao dev build of the 17-module compiler (cross-file macros + .xao cache)
+# Incremental per-module .xao dev build of the 23-module compiler (cross-file macros + .xao cache)
 compiler-fast: build/alien-compiler-fast
 
 build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
@@ -288,6 +288,17 @@ lowered-vm:
 
 lowered-check:
 	COMPILER=$(COMPILER) sh tests/alien_s_gen_lowered.sh --check
+
+# Regenerate (or --check) the air-m4b x86-64 runtime templates in src/xa_air_rt_x64_tmpl.aln with the LIVE backend
+# (tests/run_air_m4b_gen_templates.aln: strict BEGIN/END markers, everything outside the region kept). Run it after any
+# change to the portable runtime, the AIR pipeline or the x86-64 backend; tests/run_air_m4b_selftest.aln fails while stale.
+.PHONY: air-m4b-templates air-m4b-templates-check
+air-m4b-templates: assemble | build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" COMPILER="$(COMPILER)" ./tests/run_air_m4b_gen_templates.aln
+	@$(MAKE) assemble
+
+air-m4b-templates-check: assemble | build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" COMPILER="$(COMPILER)" ./tests/run_air_m4b_gen_templates.aln --check
 
 # Dependency preflight: compiled programs and the compiler need only the Linux kernel; the dev tooling (XAO cache, test
 # runner) also assumes a POSIX sh + coreutils/findutils (sh, find, stat, mkdir, touch, mktemp, timeout, sha256sum, realpath,
