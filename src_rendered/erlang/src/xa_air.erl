@@ -3834,19 +3834,13 @@ xa_air_v_op_tag(Op) ->
         false -> nil
     end.
 
-%% Safely extracts the first payload field of a parsed operand.
+%% Reads the first payload field, returning nil on a short or malformed operand.
 xa_air_v_op_arg1(Op) ->
-    case ((is_list(Op) andalso Op =/= []) andalso al_pairp(al_cdr(Op))) of
-        true -> al_nth(1, Op);
-        false -> nil
-    end.
+    al_nth(1, Op).
 
-%% Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target).
+%% Reads the second payload field, returning nil on a short or malformed operand.
 xa_air_v_op_arg2(Op) ->
-    case ((is_list(Op) andalso Op =/= []) andalso al_pairp(al_cdr(Op)) andalso al_pairp(al_cdr(al_cdr(Op)))) of
-        true -> al_nth(2, Op);
-        false -> nil
-    end.
+    al_nth(2, Op).
 
 %% Linearly tests whether a value is equal to any element of a list.
 % -spec xa_air_v_in_list_p(A, list(A)) -> boolean().
@@ -7208,16 +7202,17 @@ xa_air_v_inst_handler_edges_args(Args, Blkidx, Acc) ->
             end
     end.
 
-%% Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs.
+%% Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
 xa_air_v_catch_edges_insts(Insts, I, N, Blkidx, Acc, TargetsM) ->
     case (I >= N) of
         true -> [lists:reverse(Acc) | TargetsM];
         false ->
             Inst = xa_air_v_inst_at(Insts, I),
             Op = xa_air_inst_op(Inst),
-            Opstr = al_str(Op),
-            Flags = xa_air_v_op_flags(xa_air_op_info(Op)),
-            case ((not ((Flags band 128) =:= 0)) orelse (Opstr =:= "h.catch.enter")) of
+            case (case is_list(Op) of
+    true -> Op;
+    false -> al_str(Op)
+end =:= "h.catch.enter") of
                 true ->
                     Hes = xa_air_v_inst_handler_edges_args(xa_air_inst_args(Inst), Blkidx, nil),
                     Ntm = case (is_list(Hes) andalso Hes =/= []) of

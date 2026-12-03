@@ -105,11 +105,10 @@
       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
       (t -1)))
 
-  ;; Checks whether s[i] is in bounds and within the UTF-8 continuation range [lo, hi].
+  ;; Reads a continuation byte once, after confirming it is inside the input.
   (def- cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
     (and (fx< i n)
-         (fx>= (byte s i) lo)
-         (fx<= (byte s i) hi)))
+         (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
 
   ;; Returns byte length (2..4) of a strictly valid RFC 3629 UTF-8 sequence starting at i, or 0 if invalid.
   (def- utf8-len ((s str) (i i64) (n i64)) -> i64
@@ -166,47 +165,33 @@
               (hex-nibble (fxand (fxshr cc 4) 15))
               (hex-nibble (fxand cc 15))))))
 
-  ;; Accumulates untouched UTF-8 runs and escaped special/control/invalid bytes in O(n) total work.
-  (def- json-escape-loop ((s str) (i i64) (n i64) (seg i64) (acc StrChunks)) -> str
+  ;; Escapes strings in one pass; strict encoding errors at the first invalid UTF-8 sequence.
+  (def- json-escape-loop ((s str) (i i64) (n i64) (seg i64) (acc StrChunks) (strict bool)) -> str
     (if (fx>= i n)
-      (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-        (bytes-concat (reverse acc2)))
+      (if (null acc)
+        s
+        (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
       (let ((cc (byte s i)))
-        (if (fx< cc 128)
-          (if (or (fx= cc 34) (fx= cc 92) (fx< cc 32))
-            (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-              (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) acc2)))
-            (json-escape-loop s (fx+ i 1) n seg acc))
-          (let ((ul (utf8-len s i n)))
-            (if (fx> ul 0)
-              (json-escape-loop s (fx+ i ul) n seg acc)
-              (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-                (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) acc2)))))))))
+        (cond
+          ((or (fx= cc 34) (fx= cc 92) (fx< cc 32))
+           (let ((chunks (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+             (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) chunks) strict)))
+          ((fx< cc 128) (json-escape-loop s (fx+ i 1) n seg acc strict))
+          (t
+           (let ((ul (utf8-len s i n)))
+             (cond
+               ((fx> ul 0) (json-escape-loop s (fx+ i ul) n seg acc strict))
+               (strict (error "exp.sjson/encode: string is not valid UTF-8"))
+               (t (let ((chunks (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+                    (json-escape-loop s (fx+ i 1) n (fx+ i 1) (cons (esc-byte cc) chunks) strict))))))))))
 
-  ;; Escapes string s for inclusion inside a JSON string literal (without outer quotes). Lossy on invalid UTF-8:
-  ;; each invalid byte becomes \u00XX (encode rejects such strings instead).
+  ;; Escapes a JSON string body, mapping each invalid byte to \u00XX rather than rejecting it.
   (def json-escape ((s str)) -> str
-    (let ((n (len s)))
-      (if (fx= n 0)
-        ""
-        (json-escape-loop s 0 n 0 nil))))
+    (json-escape-loop s 0 (len s) 0 nil nil))
 
-  ;; Tests whether s[i..n) is strictly valid RFC 3629 UTF-8 (no overlongs, surrogates, or code points > U+10FFFF).
-  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx< (byte s i) 128) (utf8-valid-loop s (fx+ i 1) n))
-      (t
-       (let ((ul (utf8-len s i n)))
-         (if (fx= ul 0)
-           nil
-           (utf8-valid-loop s (fx+ i ul) n))))))
-
-  ;; Escapes a string for encode, raising on invalid UTF-8 so encoding never silently rewrites bytes.
+  ;; Escapes a string for encode without rewriting any invalid UTF-8 bytes.
   (def- encode-str ((s str)) -> str
-    (if (utf8-valid-loop s 0 (len s))
-      (json-escape s)
-      (error "exp.sjson/encode: string is not valid UTF-8")))
+    (json-escape-loop s 0 (len s) 0 nil t))
 
   ;; ---- JSON encoding ----
 
@@ -306,16 +291,9 @@
 
   ;; ---- Strict RFC 8259 JSON decoding ----
 
-  ;; Tests whether byte b is one of the four RFC 8259 JSON whitespace bytes (SP, HTAB, LF, CR).
-  (def- json-ws-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-
-  ;; Advances index i past RFC 8259 JSON whitespace in s[i..n).
+  ;; Advances to the next byte outside the four RFC 8259 whitespace bytes.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) i)
-      ((json-ws-p (byte s i)) (skip-ws s (fx+ i 1) n))
-      (t i)))
+    (bytes-skip-ws s i))
 
   ;; Tests whether byte b is an ASCII decimal digit '0'..'9'.
   (def- digit-p ((b i64)) -> bool
@@ -392,8 +370,10 @@
       (let ((b (byte s i)))
         (cond
           ((fx= b 34)
-           (let ((acc2 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
-             (cons 'ok (cons (bytes-concat (reverse acc2)) (fx+ i 1)))))
+           (let ((body (if (null acc)
+                         (sub s seg i)
+                         (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))))
+             (cons 'ok (cons body (fx+ i 1)))))
           ((fx< b 32)
            (cons 'err (cat "sjson: unescaped control character at offset " (str i))))
           ((fx= b 92)

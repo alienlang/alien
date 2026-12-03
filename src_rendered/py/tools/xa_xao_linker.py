@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 628 fns, 0 structs | 166 effectful]
+# [Alien pure view (python) | 627 fns, 0 structs | 165 effectful]
 # effects: sys-exec=31, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -97,8 +97,6 @@ type XalIdxObjPair = tuple[int, list[Any]]
 type XalStrAnyPair = tuple[str, Any]
 
 type XalStrV256 = list[list[str]]
-
-type XalIntV256 = list[list[int]]
 
 # Return the smaller of two fixnum integers.
 def xal_min2(a: int, b: int) -> int:
@@ -285,37 +283,27 @@ def xal_v256_ref[A](v: list[list[A]], idx: int) -> A:
         else:
             return al_at(blk, lo)
 
-# Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
-def xal_u64bin_to_v256_loop(bin: str, pos: int, n: int, acc: XalIntList) -> XalIntV256:
-    if (pos >= n):
-        return xal_list_to_v256(reverse(acc))
-    else:
-        return xal_u64bin_to_v256_loop(bin, al_wrap((pos + 8)), n, cons(xal_read_u64_at(bin, pos), acc))
-
-# Unpack a packed u64 address table binary into an O(1) 256-way vector.
-def xal_u64bin_to_v256(bin: str) -> XalIntV256:
-    n = al_len(bin)
-    if (not al_num_eq((n & 7), 0)):
-        raise RuntimeError("Truncated u64 table")
-    elif al_num_eq(n, 0):
-        return []
-    else:
-        return xal_u64bin_to_v256_loop(bin, 0, n, None)
-
 # String comparison & 100% tail-recursive natural bottom-up merge sort
-# Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
-def xal_str_cmp_loop(a: str, b: str, i: int, lim: int) -> int:
+# Compare bytes from the first nonmatching word or the remaining short suffix.
+def xal_str_cmp_byte_loop(a: str, b: str, i: int, lim: int) -> int:
     if (i >= lim):
         return 0
     else:
         ca = al_at(a, i)
         cb = al_at(b, i)
         if al_num_eq(ca, cb):
-            return xal_str_cmp_loop(a, b, al_wrap((i + 1)), lim)
+            return xal_str_cmp_byte_loop(a, b, al_wrap((i + 1)), lim)
         elif (ca < cb):
             return -1
         else:
             return 1
+
+# Skip equal four-byte chunks of shared prefixes without changing byte order on a mismatch.
+def xal_str_cmp_loop(a: str, b: str, i: int, lim: int) -> int:
+    if ((al_wrap((i + 4)) <= lim) and al_num_eq(bytes_u32_at(a, i), bytes_u32_at(b, i))):
+        return xal_str_cmp_loop(a, b, al_wrap((i + 4)), lim)
+    else:
+        return xal_str_cmp_byte_loop(a, b, i, lim)
 
 # Return true if string a is lexicographically less than string b.
 def xal_str_lt_(a: str, b: str) -> bool:
@@ -654,15 +642,6 @@ def xal_read_regular(path: str):
     else:
         return xal_read_input(path)
 
-# Read a non-directory file directly without !try for !actors worker contexts.
-# !caps: !fs-ro
-def xal_read_regular_notry(path: str):
-    st = sys_stat(path)
-    if ((st is None) or al_truthy(nth(3, st))):
-        return None
-    else:
-        return xal_read_input_notry(path)
-
 # Returns the file bytes only if a valid tag for exactly these bytes exists; else nil.
 # !caps: (!fs-ro !try)
 def xal_read_authentic(key: str, path: str):
@@ -676,8 +655,8 @@ def xal_read_authentic(key: str, path: str):
 # Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
 # !caps: !fs-ro
 def xal_read_authentic_notry(key: str, path: str):
-    data = xal_read_regular_notry(path)
-    mac = xal_read_regular_notry(xal_mac_path(path))
+    data = xal_read_input_notry(path)
+    mac = xal_read_input_notry(xal_mac_path(path))
     if ((not (data is None)) and (not (mac is None)) and al_num_eq(al_len(mac), 32) and al_equal(mac, hmac_sha256(key, xal_mac_msg(path, data)))):
         return data
     else:
@@ -1423,33 +1402,39 @@ def xal_encode_xao2(obj: list[Any]) -> str:
     ute_u32 = (4294967295 if (ute is None) else ute)
     return bytes_concat(["XAO7", bytes_u32(flags), bytes_u32(al_len(obj_id)), bytes_u32(al_len(init_s)), bytes_u32(al_len(tb)), bytes_u32(al_len(gb)), bytes_u32(al_len(mb)), bytes_u32(al_len(cb)), bytes_u32(al_len(td)), bytes_u32(al_len(gd)), bytes_u32(al_len(md)), bytes_u32(al_len(cd)), bytes_u32(al_len(tr)), bytes_u32(al_len(cr)), bytes_u32(al_len(rs)), bytes_u32(al_len(ex)), bytes_u32(al_len(xc)), bytes_u32(al_len(ue)), bytes_u32(al_len(uc)), bytes_u32(al_len(ce)), bytes_u32(al_len(cc)), bytes_u32(al_len(bt)), bytes_u32(ute_u32), obj_id, init_s, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc, bt])
 
-# Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+# Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+def xal_btbl_field_end(bin: str, pos: int, n: int, clen: int, need: int) -> int:
+    p1 = al_wrap((pos + 4))
+    if (p1 > n):
+        return -1
+    else:
+        off = bytes_u32_at(bin, pos)
+        if al_num_eq(off, 4294967295):
+            p2 = al_wrap((p1 + 4))
+            if (p2 > n):
+                return -1
+            else:
+                end = al_wrap((p2 + bytes_u32_at(bin, p1)))
+                if (end <= n):
+                    return end
+                else:
+                    return -1
+        elif (al_wrap((off + need)) <= clen):
+            return p1
+        else:
+            return -1
+
+# Validate packed BTBL framing and local .cdata bounds before exposing an XAO7 payload.
 def xal_validate_btbl_bin(bin: str, pos: int, n: int, clen: int) -> bool:
     if al_num_eq(pos, n):
         return True
-    elif (al_wrap((pos + 4)) > n):
-        return None
     else:
-        o1 = xal_read_u32_at(bin, pos)
-        ok1, p1 = (((None, 0) if (al_wrap((pos + 8)) > n) else (lambda sl: (lambda np: ((True, np) if ((sl >= 0) and (np <= n)) else (None, 0)))(al_wrap((pos + al_wrap((8 + sl))))))(xal_read_u32_at(bin, al_wrap((pos + 4))))) if al_num_eq(o1, 4294967295) else ((True, al_wrap((pos + 4))) if ((o1 >= 0) and (al_wrap((o1 + 16)) <= clen)) else (None, 0)))
-        if ((not al_truthy(ok1)) or (al_wrap((p1 + 4)) > n)):
+        p1 = xal_btbl_field_end(bin, pos, n, clen, 16)
+        if (p1 < 0):
             return None
         else:
-            o2 = xal_read_u32_at(bin, p1)
-            if al_num_eq(o2, 4294967295):
-                if (al_wrap((p1 + 8)) > n):
-                    return None
-                else:
-                    sl2 = xal_read_u32_at(bin, al_wrap((p1 + 4)))
-                    np2 = al_wrap((p1 + al_wrap((8 + sl2))))
-                    if ((sl2 >= 0) and (np2 <= n)):
-                        return xal_validate_btbl_bin(bin, np2, n, clen)
-                    else:
-                        return None
-            elif ((o2 >= 0) and (al_wrap((o2 + 1)) <= clen)):
-                return xal_validate_btbl_bin(bin, al_wrap((p1 + 4)), n, clen)
-            else:
-                return None
+            p2 = xal_btbl_field_end(bin, p1, n, clen, 1)
+            return (xal_validate_btbl_bin(bin, p2, n, clen) if (p2 >= 0) else None)
 
 # Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 def xal_decode_xao2(raw: str):
@@ -3967,32 +3952,34 @@ def xal_format_missing(miss_list: XalStrList) -> str:
     more = ((" (+" + str(al_wrap((tot - 20))) + " more)") if (tot > 20) else "")
     return bytes_concat(["Unresolved symbols (", str(tot), "): ", prev, more])
 
-# Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
-# Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
-def xal_resolve_target(tc: int, base_vas: list[int], vas_v256: XalIntV256):
+# Pass 2b: Per-object and split-slice relocation patching (local bit31 or packed external VA index)
+# Resolve a local relocation from its section VA, or index the packed external VA table directly.
+def xal_resolve_target(tc: int, base_vas: list[int], vas_bin: str):
     if (tc >= 2147483648):
         bva = al_at(base_vas, ((tc >> 29) & 3))
         if al_num_eq(bva, 0):
             return None
         else:
             return al_wrap((bva + (tc & 536870911)))
+    elif (tc < (al_len(vas_bin) >> 3)):
+        return bytes_u64_at(vas_bin, al_wrap((tc << 3)))
     else:
-        return xal_v256_ref(vas_v256, tc)
+        raise RuntimeError("Relocation symbol index out of bounds")
 
 # Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-def xal_patch_text_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_v256: XalIntV256, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
+def xal_patch_text_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_bin: str, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
     if (pos >= rend):
         c2 = (cons(al_sub(tbytes, prev, tlim), chunks) if (prev < tlim) else chunks)
         return [bytes_concat(reverse(c2)), None]
     else:
-        rel_off = xal_read_u32_at(rel_bin, pos)
-        tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)))
+        rel_off = bytes_u32_at(rel_bin, pos)
+        tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
         if ((rel_off < 0) or (al_wrap((rel_off + 4)) > tlim)):
             return [None, ("Object " + obj_id + ": TEXT_REL32 offset out of range")]
         elif (rel_off < prev):
             return [None, ("Object " + obj_id + ": overlapping or unsorted TEXT_REL32")]
         else:
-            tva = xal_resolve_target(tc, base_vas, vas_v256)
+            tva = xal_resolve_target(tc, base_vas, vas_bin)
             if (tva is None):
                 return [None, ("Object " + obj_id + ": local relocation targets unallocated section")]
             else:
@@ -4002,16 +3989,16 @@ def xal_patch_text_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos:
                 else:
                     c1 = (cons(al_sub(tbytes, prev, rel_off), chunks) if (rel_off > prev) else chunks)
                     c2 = cons(bytes_u32(rel), c1)
-                    return xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, al_wrap((rel_off + 4)), c2, obj_id)
+                    return xal_patch_text_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, al_wrap((rel_off + 4)), c2, obj_id)
 
 # Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_v256: XalIntV256, a64_cfg: list[Any], prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
+def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, pos: int, rend: int, base_vas: list[int], vas_bin: str, a64_cfg: list[Any], prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
     if (pos >= rend):
         c2 = (cons(al_sub(tbytes, prev, tlim), chunks) if (prev < tlim) else chunks)
         return [bytes_concat(reverse(c2)), None]
     else:
-        raw_off = xal_read_u32_at(rel_bin, pos)
-        tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)))
+        raw_off = bytes_u32_at(rel_bin, pos)
+        tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
         kind = ((raw_off >> 29) & 7)
         rel_off = (raw_off & 536870911)
         rsize = (8 if (kind >= 2) else 4)
@@ -4024,7 +4011,7 @@ def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, 
         elif (rel_off < prev):
             return [None, ("Object " + obj_id + ": overlapping or unsorted AArch64 text relocation")]
         else:
-            tva = xal_resolve_target(tc, base_vas, vas_v256)
+            tva = xal_resolve_target(tc, base_vas, vas_bin)
             if (tva is None):
                 return [None, ("Object " + obj_id + ": local relocation targets unallocated section")]
             else:
@@ -4047,7 +4034,7 @@ def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, 
                             base_op = (2483027968 if al_num_eq(kind, 0) else 335544320)
                             word = (base_op | ((delta >> 2) & 67108863))
                             c2 = cons(bytes_u32(word), c1)
-                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
+                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 4)), c2, obj_id)
                 elif al_num_eq(kind, 2):
                     w0 = xal_read_u32_at(tbytes, rel_off)
                     w1 = xal_read_u32_at(tbytes, al_wrap((rel_off + 4)))
@@ -4065,31 +4052,31 @@ def xal_patch_text_a64_loop(tbytes: str, tlim: int, text_va: int, rel_bin: str, 
                             lo12 = (tva & 4095)
                             add_w = (2432696320 | (al_wrap((lo12 << 10)) | (al_wrap((rd << 5)) | rd)))
                             c2 = cons((bytes_u32(adrp_w) + bytes_u32(add_w)), c1)
-                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                            return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
                 else:
                     c2 = cons(bytes_u64(tva), c1)
-                    return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_v256, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
+                    return xal_patch_text_a64_loop(tbytes, tlim, text_va, rel_bin, al_wrap((pos + 8)), rend, base_vas, vas_bin, a64_cfg, al_wrap((rel_off + 8)), c2, obj_id)
 
 # Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
-def xal_patch_cdata_loop(cbytes: str, clen: int, rel_bin: str, pos: int, rlen: int, base_vas: list[int], vas_v256: XalIntV256, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
+def xal_patch_cdata_loop(cbytes: str, clen: int, rel_bin: str, pos: int, rlen: int, base_vas: list[int], vas_bin: str, prev: int, chunks: XalStrList, obj_id: str) -> list[Any]:
     if (pos >= rlen):
         c2 = (cons(al_sub(cbytes, prev, clen), chunks) if (prev < clen) else chunks)
         return [bytes_concat(reverse(c2)), None]
     else:
-        rel_off = xal_read_u32_at(rel_bin, pos)
-        tc = xal_read_u32_at(rel_bin, al_wrap((pos + 4)))
+        rel_off = bytes_u32_at(rel_bin, pos)
+        tc = bytes_u32_at(rel_bin, al_wrap((pos + 4)))
         if ((rel_off < 0) or (al_wrap((rel_off + 8)) > clen)):
             return [None, ("Object " + obj_id + ": CDATA_REL64 offset out of range")]
         elif (rel_off < prev):
             return [None, ("Object " + obj_id + ": overlapping or unsorted CDATA_REL64")]
         else:
-            tva = xal_resolve_target(tc, base_vas, vas_v256)
+            tva = xal_resolve_target(tc, base_vas, vas_bin)
             if (tva is None):
                 return [None, ("Object " + obj_id + ": local relocation targets unallocated section")]
             else:
                 c1 = (cons(al_sub(cbytes, prev, rel_off), chunks) if (rel_off > prev) else chunks)
                 c2 = cons(bytes_u64(tva), c1)
-                return xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_v256, al_wrap((rel_off + 8)), c2, obj_id)
+                return xal_patch_cdata_loop(cbytes, clen, rel_bin, al_wrap((pos + 8)), rlen, base_vas, vas_bin, al_wrap((rel_off + 8)), c2, obj_id)
 
 # Patch job vec (11 slots):
 # kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
@@ -4101,7 +4088,8 @@ def xal_exec_patch_job(job: list[Any]) -> list[Any]:
     kind = al_at(job, 0)
     key = al_at(job, 1)
     bvas = al_at(job, 6)
-    vas_v256 = xal_u64bin_to_v256(al_at(job, 7))
+    vas_bin = al_at(job, 7)
+    _vas_check = (None if al_num_eq((al_len(vas_bin) & 7), 0) else raise_err("Truncated u64 table"))
     oid = al_at(job, 8)
     a64_cfg = al_vec_get_or(job, 10, None)
     if al_num_eq(kind, 0):
@@ -4109,11 +4097,11 @@ def xal_exec_patch_job(job: list[Any]) -> list[Any]:
         tr = al_at(job, 3)
         cb = al_at(job, 4)
         cr = al_at(job, 5)
-        pt_res = ([tb, None] if al_num_eq(al_len(tr), 0) else (xal_patch_text_a64_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_v256, a64_cfg, 0, None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_v256, 0, None, oid)))
+        pt_res = ([tb, None] if al_num_eq(al_len(tr), 0) else (xal_patch_text_a64_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_bin, a64_cfg, 0, None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_len(tb), al_at(bvas, 0), tr, 0, al_len(tr), bvas, vas_bin, 0, None, oid)))
         if al_truthy(al_at(pt_res, 1)):
             return [sym("err"), key, al_at(pt_res, 1)]
         else:
-            pc_res = ([cb, None] if al_num_eq(al_len(cr), 0) else xal_patch_cdata_loop(cb, al_len(cb), cr, 0, al_len(cr), bvas, vas_v256, 0, None, oid))
+            pc_res = ([cb, None] if al_num_eq(al_len(cr), 0) else xal_patch_cdata_loop(cb, al_len(cb), cr, 0, al_len(cr), bvas, vas_bin, 0, None, oid))
             if al_truthy(al_at(pc_res, 1)):
                 return [sym("err"), key, al_at(pc_res, 1)]
             else:
@@ -4122,7 +4110,7 @@ def xal_exec_patch_job(job: list[Any]) -> list[Any]:
         tb = al_at(job, 2)
         tr = al_at(job, 3)
         rng = al_at(job, 4)
-        pt_res = (xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, a64_cfg, al_at(rng, 0), None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_v256, al_at(rng, 0), None, oid))
+        pt_res = (xal_patch_text_a64_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, a64_cfg, al_at(rng, 0), None, oid) if al_truthy(a64_cfg) else xal_patch_text_loop(tb, al_at(rng, 1), al_at(bvas, 0), tr, al_at(rng, 2), al_at(rng, 3), bvas, vas_bin, al_at(rng, 0), None, oid))
         if al_truthy(al_at(pt_res, 1)):
             return [sym("err"), key, al_at(pt_res, 1)]
         else:
@@ -4130,7 +4118,7 @@ def xal_exec_patch_job(job: list[Any]) -> list[Any]:
     else:
         cb = al_at(job, 4)
         cr = al_at(job, 5)
-        pc_res = xal_patch_cdata_loop(cb, al_len(cb), cr, 0, al_len(cr), bvas, vas_v256, 0, None, oid)
+        pc_res = xal_patch_cdata_loop(cb, al_len(cb), cr, 0, al_len(cr), bvas, vas_bin, 0, None, oid)
         if al_truthy(al_at(pc_res, 1)):
             return [sym("err"), key, al_at(pc_res, 1)]
         else:

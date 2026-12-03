@@ -50848,10 +50848,10 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
-(def xa-std-lparen () (string-ref (format-sexp (list 1)) 0))
+(def xa-std-lparen () (string-ref "()" 0))
 
 ;; Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
-(def xa-std-rparen () (string-ref (format-sexp (list 1)) 2))
+(def xa-std-rparen () (string-ref "()" 1))
 
 ;; Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
 (def xa-std-join-pass (xs acc)
@@ -50937,16 +50937,15 @@
 (def xa-std-collect-list (cur acc)
   (if (pairp cur) (xa-std-collect-list (cdr cur) (cons (car cur) acc)) (cons acc cur)))
 
-;; Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+;; Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
 (def xa-std-push-rev-elems (relems stk)
   (if (null relems)
     stk
-    (let* ((itm (car relems))
-           (nxt (cdr relems))
-           (s1 (cons (cons 1 itm) stk)))
+    (let ((itm (car relems))
+          (nxt (cdr relems)))
       (if (null nxt)
-        s1
-        (let ((s2 (cons (cons 0 " ") s1))) (xa-std-push-rev-elems nxt s2))))))
+        (cons (cons 1 itm) stk)
+        (xa-std-push-rev-elems nxt (cons (cons 2 itm) stk))))))
 
 ;; Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
 (def xa-std-fmt-pair (item stk out lp rp)
@@ -50964,25 +50963,26 @@
 (def xa-std-fmt-pair-tail (tail stk)
   (if (null tail) stk (let ((s1 (cons (cons 1 tail) stk))) (cons (cons 0 " . ") s1))))
 
-;; Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
-;; without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+;; Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
+;; Unknown runtime handles use builtin format-sexp.
 (def xa-std-fmt-loop (stk out lp rp)
   (if (null stk)
     (xa-std-join-rev out)
     (let* ((top (car stk))
            (rem (cdr stk))
            (tag (car top))
-           (item (cdr top)))
+           (item (cdr top))
+           (out1 (if (fx= tag 2) (cons " " out) out)))
       (cond
-        ((equal tag 0) (xa-std-fmt-loop rem (cons item out) lp rp))
-        ((null item) (xa-std-fmt-loop rem (cons "nil" out) lp rp))
+        ((fx= tag 0) (xa-std-fmt-loop rem (cons item out1) lp rp))
+        ((null item) (xa-std-fmt-loop rem (cons "nil" out1) lp rp))
         ((symbolp item)
-         (xa-std-fmt-loop rem (cons (xa-std-sym-repr (str item)) out) lp rp))
-        ((numberp item) (xa-std-fmt-loop rem (cons (str item) out) lp rp))
+         (xa-std-fmt-loop rem (cons (xa-std-sym-repr (str item)) out1) lp rp))
+        ((numberp item) (xa-std-fmt-loop rem (cons (str item) out1) lp rp))
         ((stringp item)
-         (xa-std-fmt-loop rem (cons (xa-std-escape-str item) out) lp rp))
-        ((pairp item) (xa-std-fmt-pair item rem out lp rp))
-        (t (xa-std-fmt-loop rem (cons (format-sexp item) out) lp rp))))))
+         (xa-std-fmt-loop rem (cons (xa-std-escape-str item) out1) lp rp))
+        ((pairp item) (xa-std-fmt-pair item rem out1 lp rp))
+        (t (xa-std-fmt-loop rem (cons (format-sexp item) out1) lp rp))))))
 
 ;; Tail-recursive single-line S-expression serializer safe on arbitrarily deep structures.
 (def xa-std-format-sexp (val)
@@ -51160,25 +51160,21 @@
 (def xa-std-is-ws (cc)
   (or (equal cc 32) (equal cc 9) (equal cc 10) (equal cc 13)))
 
-;; Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+;; Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
+;; 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 (def xa-std-is-delim (cc)
-  (if (xa-std-is-ws cc)
-    t
-    (or (equal cc 40) (equal cc 41) (equal cc 59) (equal cc 34) (equal cc 39) (equal cc 44) (equal cc 96))))
+  (or (and (fx< cc 60) (not (fx= (fxand (fxshr 576482214255011328 cc) 1) 0)))
+    (fx= cc 96)))
 
 ;; Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 (def xa-std-skip-comment (s idx n)
-  (if (>= idx n)
-    idx
-    (let ((cc (char-code (string-ref s idx))))
-      (if (equal cc 10) idx (xa-std-skip-comment s (+ idx 1) n)))))
+  (let ((end (string-find s "\n" idx))) (if (fx< end 0) n end)))
 
-;; Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+;; Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
 (def xa-std-scan-atom (s idx n)
-  (if (>= idx n)
+  (if (or (fx>= idx n) (xa-std-is-delim (char-code-at s idx)))
     idx
-    (let ((cc (char-code (string-ref s idx))))
-      (if (xa-std-is-delim cc) idx (xa-std-scan-atom s (+ idx 1) n)))))
+    (xa-std-scan-atom s (fx+ idx 1) n)))
 
 ;; Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 (def xa-std-unesc (ch)
@@ -51215,58 +51211,45 @@
          (rep (xa-std-unesc nxtch)))
     (xa-std-scan-str s (+ idx 2) n (cons rep acc) term)))
 
-;; Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
-(def xa-std-tok-loop (s idx n acc)
-  (if (>= idx n)
-    (cons t (reverse acc))
-    (let ((cc (char-code (string-ref s idx))))
+;; Slices one delimited token with no temporary chunk list on the common unescaped path.
+(def xa-std-read-delimited (s idx n term)
+  (let ((end (xa-std-scan-run s idx n term)))
+    (cond
+      ((fx>= end n) (xa-std-unclosed-token term))
+      ((fx= (char-code-at s end) term) (cons (fx+ end 1) (sub s idx end)))
+      ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
+      (t (xa-std-scan-str-esc s end n (if (fx> end idx) (list (sub s idx end)) nil) term)))))
+
+;; Reads one string token, preserving its case and bytes.
+(def xa-std-tok-str (s idx n) (xa-std-read-delimited s idx n 34))
+
+;; Reads one bar symbol token; the caller interns the text after a successful read.
+(def xa-std-tok-bar (s idx n) (xa-std-read-delimited s idx n 124))
+
+;; Advances from the start of a comment's body to EOF or the next line.
+(def xa-std-tok-comment (s idx n)
+  (let ((end (xa-std-skip-comment s idx n))) (if (fx< end n) (fx+ end 1) n)))
+
+;; Selects the same diagnostic at EOF whether or not the token contained escapes.
+(def xa-std-unclosed-token (term)
+  (cons nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|")))
+
+;; Checks the suffix for lexical errors, which take precedence over an earlier structural error.
+;; Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+(def xa-std-tok-loop (s idx n msg)
+  (if (fx>= idx n)
+    (vec 'err msg)
+    (let ((cc (char-code-at s idx))
+          (next (fx+ idx 1)))
       (cond
-        ((xa-std-is-ws cc) (xa-std-tok-loop s (+ idx 1) n acc))
-        ((equal cc 59) (xa-std-tok-comment s (+ idx 1) n acc))
-        ((and (equal cc 35)
-           (< (+ idx 1) n)
-           (equal (char-code (string-ref s (+ idx 1))) 40))
-         (xa-std-tok-loop s (+ idx 2) n (cons (cons 6 nil) acc)))
-        ((equal cc 40)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 1 nil) acc)))
-        ((equal cc 41)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 2 nil) acc)))
-        ((equal cc 39)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'quote) acc)))
-        ((equal cc 96)
-         (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'quasiquote) acc)))
-        ((equal cc 44)
-         (if (and (< (+ idx 1) n) (equal (char-code (string-ref s (+ idx 1))) 64))
-           (xa-std-tok-loop s (+ idx 2) n (cons (cons 3 'unquote-splicing) acc))
-           (xa-std-tok-loop s (+ idx 1) n (cons (cons 3 'unquote) acc))))
-        ((equal cc 34) (xa-std-tok-str s (+ idx 1) n acc))
-        ((equal cc 124) (xa-std-tok-bar s (+ idx 1) n acc))
-        (t
-         (let* ((end (xa-std-scan-atom s idx n))
-                (atm (sub s idx end)))
-           (xa-std-tok-loop s end n (cons (cons 5 atm) acc))))))))
-
-;; Skips a ';' comment line and tail-calls back into the tokenizer loop.
-(def xa-std-tok-comment (s idx n acc)
-  (let ((endc (xa-std-skip-comment s idx n))) (xa-std-tok-loop s endc n acc)))
-
-;; Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
-(def xa-std-tok-str (s idx n acc)
-  (let* ((res (xa-std-scan-str s idx n nil 34))
-         (nidx (car res))
-         (sv (cdr res)))
-    (if (null nidx)
-      (cons nil sv)
-      (xa-std-tok-loop s nidx n (cons (cons 4 sv) acc)))))
-
-;; |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
-(def xa-std-tok-bar (s idx n acc)
-  (let* ((res (xa-std-scan-str s idx n nil 124))
-         (nidx (car res))
-         (sv (cdr res)))
-    (if (null nidx)
-      (cons nil sv)
-      (xa-std-tok-loop s nidx n (cons (cons 7 sv) acc)))))
+        ((fx= cc 59) (xa-std-tok-loop s (xa-std-skip-comment s next n) n msg))
+        ((or (fx= cc 34) (fx= cc 124))
+         (let ((tok (xa-std-read-delimited s next n cc)))
+           (if (null (car tok)) (vec 'err (cdr tok)) (xa-std-tok-loop s (car tok) n msg))))
+        ((and (fx= cc 44) (fx< next n) (fx= (char-code-at s next) 64))
+         (xa-std-tok-loop s (fx+ next 1) n msg))
+        ((xa-std-is-delim cc) (xa-std-tok-loop s next n msg))
+        (t (xa-std-tok-loop s (xa-std-scan-atom s next n) n msg))))))
 
 ;; Checks that every byte in [idx, n) is an ASCII decimal digit '0'..'9'.
 (def xa-std-all-digits (s idx n)
@@ -51312,16 +51295,22 @@
           (let ((e3 (xa-std-fl-exp-end s e2 n)))
             (and (equal e3 n) (or dot (> e3 e2)))))))))
 
-;; Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
-(def xa-std-parse-atom (s)
-  (let ((low (string-downcase s)))
+;; Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+(def xa-std-parse-atom (s idx end cc)
+  (let ((n (fx- end idx)))
     (cond
-      ((equal low "nil") nil)
-      ((equal low "t") t)
-      ((xa-std-is-int-str s) (int s))
-      ((xa-std-fl-lit-p s) (xa-std-f64-parse s))
-      ((equal s ".") (xa-std-dot-marker))
-      (t (sym s)))))
+      ((and (fx= n 1) (fx= cc 46)) (xa-std-dot-marker))
+      ((and (fx= n 1) (or (fx= cc 116) (fx= cc 84))) t)
+      (t
+       (let ((text (sub s idx end)))
+         (cond
+           ((and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57))))
+            (cond
+              ((xa-std-is-int-str text) (int text))
+              ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
+              (t (sym text))))
+           ((and (fx= n 3) (or (fx= cc 110) (fx= cc 78)) (equal (string-downcase text) "nil")) nil)
+           (t (sym text))))))))
 
 ;; Wraps a datum in accumulated reader-prefix symbols (quote/quasiquote/unquote*) from innermost out.
 (def xa-std-wrap-quotes (val pfxs)
@@ -51359,81 +51348,78 @@
     (xa-std-build-list-rev (cdr (cdr ritems)) (xa-std-undot (car ritems)))
     (xa-std-fix-dots ritems nil)))
 
-;; Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
-(def xa-std-close-vec (ritems)
-  (if (xa-std-dot-penult-p ritems)
-    (cons nil "Dotted pair syntax not allowed inside vector literal")
-    (cons t (apply vec (xa-std-fix-dots ritems nil)))))
+;; Closes a vector after the caller has rejected dotted-pair syntax.
+(def xa-std-close-vec (items) (apply vec (xa-std-fix-dots items nil)))
 
-;; Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
-(def xa-std-close-frame (fkind ritems)
-  (if (equal fkind 2)
-    (xa-std-close-vec ritems)
-    (cons t (xa-std-close-list ritems))))
+;; Constructs the active frame's value after its delimiter and prefixes have been checked.
+(def xa-std-close-frame (kind items)
+  (if (fx= kind 2) (xa-std-close-vec items) (xa-std-close-list items)))
 
-;; Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
-(def xa-std-attach (val stk kstk qstk toks)
-  (let* ((qc (car qstk))
-         (w (xa-std-wrap-quotes (if (null qc) val (xa-std-undot val)) qc))
-         (nstk (cons (cons w (car stk)) (cdr stk)))
-         (nqstk (cons nil (cdr qstk))))
-    (xa-std-parse-loop toks nstk kstk nqstk)))
-
-;; Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
-(def xa-std-parse-end (stk qstk)
-  (if (or (pairp (cdr stk)) (not (null (car qstk))))
+;; Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
+(def xa-std-parse-end (items pfx parents)
+  (if (or (not (null parents)) (not (null pfx)))
     (vec 'err "Unclosed '(' or '#(' or dangling quote")
-    (vec 'ok (xa-std-fix-dots (car stk) nil))))
+    (vec 'ok (xa-std-fix-dots items nil))))
 
-;; Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
-(def xa-std-parse-loop (toks stk kstk qstk)
-  (if (null toks)
-    (xa-std-parse-end stk qstk)
-    (let* ((tok (car toks))
-           (rem (cdr toks))
-           (kind (car tok))
-           (val (cdr tok)))
-      (cond
-        ((equal kind 3)
-         (xa-std-parse-loop rem stk kstk (cons (cons val (car qstk)) (cdr qstk))))
-        ((equal kind 1)
-         (xa-std-parse-loop rem (cons nil stk) (cons 1 kstk) (cons nil qstk)))
-        ((equal kind 6)
-         (xa-std-parse-loop rem (cons nil stk) (cons 2 kstk) (cons nil qstk)))
-        ((equal kind 2) (xa-std-parse-rparen rem stk kstk qstk))
-        ((equal kind 4) (xa-std-attach val stk kstk qstk rem))
-        ((equal kind 7) (xa-std-attach (sym val) stk kstk qstk rem))
-        (t
-         (let ((atom (xa-std-parse-atom val)))
-           (xa-std-attach atom stk kstk qstk rem)))))))
+;; Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+(def xa-std-attach (val s idx n items pfx kind parents)
+  (let ((v (if (null pfx) val (xa-std-wrap-quotes (xa-std-undot val) pfx))))
+    (xa-std-parse-loop s idx n (cons v items) nil kind parents)))
 
-;; Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
-(def xa-std-parse-rparen (rem stk kstk qstk)
+;; Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+(def xa-std-parse-rparen (s idx n items pfx kind parents)
   (cond
-    ((null (cdr stk)) (vec 'err "Unexpected ')'"))
-    ((not (null (car qstk))) (vec 'err "Dangling quote before ')'"))
+    ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'"))
+    ((not (null pfx)) (xa-std-tok-loop s idx n "Dangling quote before ')'"))
+    ((and (fx= kind 2) (xa-std-dot-penult-p items))
+     (xa-std-tok-loop s idx n "Dotted pair syntax not allowed inside vector literal"))
     (t
-     (let ((closed (xa-std-close-frame (car kstk) (car stk))))
-       (if (null (car closed))
-         (vec 'err (cdr closed))
-         (xa-std-attach (cdr closed) (cdr stk) (cdr kstk) (cdr qstk) rem))))))
+     (let* ((val (xa-std-close-frame kind items))
+            (parent (car parents))
+            (head (car parent)))
+       (xa-std-attach val s idx n (cdr head) (cdr parent) (car head) (cdr parents))))))
 
-;; Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+;; Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+(def xa-std-parse-delimited (s idx n items pfx kind parents cc)
+  (let ((tok (if (fx= cc 124) (xa-std-tok-bar s idx n) (xa-std-tok-str s idx n))))
+    (if (null (car tok))
+      (vec 'err (cdr tok))
+      (xa-std-attach (if (fx= cc 124) (sym (cdr tok)) (cdr tok)) s (car tok) n items pfx kind parents))))
+
+;; Reads directly into reversed frame elements instead of building and then walking a token list.
+(def xa-std-parse-loop (s idx n items pfx kind parents)
+  (if (fx>= idx n)
+    (xa-std-parse-end items pfx parents)
+    (let ((cc (char-code-at s idx))
+          (next (fx+ idx 1)))
+      (cond
+        ((xa-std-is-ws cc) (xa-std-parse-loop s next n items pfx kind parents))
+        ((fx= cc 40)
+         (xa-std-parse-loop s next n nil nil 1 (cons (cons (cons kind items) pfx) parents)))
+        ((fx= cc 41) (xa-std-parse-rparen s next n items pfx kind parents))
+        ((fx= cc 59) (xa-std-parse-loop s (xa-std-skip-comment s next n) n items pfx kind parents))
+        ((and (fx= cc 35) (fx< next n) (fx= (char-code-at s next) 40))
+         (xa-std-parse-loop s (fx+ next 1) n nil nil 2 (cons (cons (cons kind items) pfx) parents)))
+        ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
+        ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
+        ((fx= cc 44)
+         (if (and (fx< next n) (fx= (char-code-at s next) 64))
+           (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
+           (xa-std-parse-loop s next n items (cons 'unquote pfx) kind parents)))
+        ((or (fx= cc 34) (fx= cc 124)) (xa-std-parse-delimited s next n items pfx kind parents cc))
+        (t
+         (let* ((end (xa-std-scan-atom s next n))
+                (val (xa-std-parse-atom s idx end cc))
+                (v (if (null pfx) val (xa-std-wrap-quotes (xa-std-undot val) pfx))))
+           (xa-std-parse-loop s end n (cons v items) nil kind parents)))))))
+
+;; Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 (def xa-std-parse-lisp-try (src)
   (let* ((n (string-length src))
-         (start
-           (if (and (>= n 2)
-                    (equal (char-code (string-ref src 0)) 35)
-                    (equal (char-code (string-ref src 1)) 33))
-             (let ((nl (xa-std-skip-comment src 2 n)))
-               (if (< nl n) (+ nl 1) n))
-             0))
-         (tres (xa-std-tok-loop src start n nil)))
-    (if (null (car tres))
-      (vec 'err (cdr tres))
-      (xa-std-parse-loop (cdr tres) (list nil) (list 0) (list nil)))))
+         (start (if (and (fx>= n 2) (string-eq-at src 0 "#!")) (xa-std-tok-comment src 2 n) 0)))
+    (xa-std-parse-loop src start n nil nil 0 nil)))
 
-;; Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+;; Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
 (def xa-std-parse-lisp (src)
   (let ((r (xa-std-parse-lisp-try src)))
     (if (eq (vec-ref r 0) 'ok)
@@ -51444,21 +51430,9 @@
 ;; A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
 ;; starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
 ;; as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
-;; Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+;; Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
 (def xa-std-sym-bad-char (cc)
-  (or (equal cc 32)
-    (equal cc 9)
-    (equal cc 10)
-    (equal cc 13)
-    (equal cc 40)
-    (equal cc 41)
-    (equal cc 59)
-    (equal cc 39)
-    (equal cc 34)
-    (equal cc 96)
-    (equal cc 44)
-    (equal cc 124)
-    (equal cc 92)))
+  (or (xa-std-is-delim cc) (fx= cc 124) (fx= cc 92)))
 
 ;; Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 (def xa-std-sym-scan (s i n)
@@ -51467,17 +51441,17 @@
     ((xa-std-sym-bad-char (char-code-at s i)) t)
     (t (xa-std-sym-scan s (+ i 1) n))))
 
-;; Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+;; Decides whether a symbol must print with bars to round-trip as a symbol.
 (def xa-std-sym-needs-bar (s)
-  (let ((n (len s)))
-    (cond
-      ((equal n 0) t)
-      ((equal s "nil") t)
-      ((equal s ".") t)
-      ((equal (char-code-at s 0) 35) t)
-      ((xa-std-is-int-str s) t)
-      ((xa-std-fl-lit-p s) t)
-      (t (xa-std-sym-scan s 0 n)))))
+  (let* ((n (string-length s))
+         (cc (if (fx= n 0) 0 (char-code-at s 0))))
+    (or (fx= n 0)
+      (fx= cc 35)
+      (and (fx= cc 46) (fx= n 1))
+      (equal s "nil")
+      (and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57)))
+        (or (xa-std-is-int-str s) (xa-std-fl-lit-p s)))
+      (xa-std-sym-scan s 0 n))))
 
 ;; Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.
 (def xa-std-sym-bar-run (s i n)
@@ -52244,7 +52218,7 @@
 (def xa-std-embedded-chunks ()
   (->> nil
     (cons
-      "`defun xa-std-lparen `$ `string-ref `format-sexp `list 1$$ 0$$\n\n`defun xa-std-rparen `$ `string-ref `format-sexp `list 1$$ 2$$\n\n`defun xa-std-join-pass `xs acc$\n  `if `null xs$\n    `reverse acc$\n    `if `null `cdr xs$$\n      `reverse `cons `car xs$ acc$$\n      `let ``m `string-append `car xs$ `nth 1")
+      "`defun xa-std-lparen `$ `string-ref \"`$\" 0$$\n\n`defun xa-std-rparen `$ `string-ref \"`$\" 1$$\n\n`defun xa-std-join-pass `xs acc$\n  `if `null xs$\n    `reverse acc$\n    `if `null `cdr xs$$\n      `reverse `cons `car xs$ acc$$\n      `let ``m `string-append `car xs$ `nth 1")
     (cons
       " xs$$$$\n        `xa-std-join-pass `cdr `cdr xs$$ `cons m acc$$$$$$\n\n`defun xa-std-join-chunks `xs$ `string-join xs \"\"$$\n\n`defun xa-std-join-rev `rxs$ `string-join `reverse rxs$ \"\"$$\n\n`defun xa-std-spaces-loop `n")
     (cons
@@ -52258,21 +52232,23 @@
     (cons
       "\n`defun xa-std-escape-str `s$ `xa-std-esc-loop s 0 `string-length s$ `list \"\\\"\"$$$\n\n`defun xa-std-is-quote-form `v$\n  `if `null `pairp v$$\n    nil\n    `let ``hd `car v$$$\n      `if `not `equal hd 'quote$$\n        nil\n        `let ``tl `cdr v$$$ `if `null `pairp tl$$ nil `null `cdr tl$$$$$$$$\n\n`defun")
     (cons
-      " xa-std-collect-list `cur acc$\n  `if `pairp cur$ `xa-std-collect-list `cdr cur$ `cons `car cur$ acc$$ `cons acc cur$$$\n\n`defun xa-std-push-rev-elems `relems stk$\n  `if `null relems$\n    stk\n    `let ``itm `car relems$$$\n      `let ``nxt `cdr relems$$$\n        `let ``s1 `cons `cons 1 itm$ stk$$$\n    ")
+      " xa-std-collect-list `cur acc$\n  `if `pairp cur$ `xa-std-collect-list `cdr cur$ `cons `car cur$ acc$$ `cons acc cur$$$\n\n`defun xa-std-push-rev-elems `relems stk$\n  `if `null relems$\n    stk\n    `let ``itm `car relems$$\n          `nxt `cdr relems$$$\n      `if `null nxt$\n        `cons `cons 1 itm$ stk$\n        `xa-std-pu")
     (cons
-      "      `if `null nxt$\n            s1\n            `let ``s2 `cons `cons 0 \" \"$ s1$$$ `xa-std-push-rev-elems nxt s2$$$$$$$$\n\n`defun xa-std-fmt-pair `item stk out lp rp$\n  `if `xa-std-is-quote-form item$\n    `xa-std-fmt-loop `cons `cons 1 `nth 1 item$$ stk$ `cons \"'\" out$ lp rp$\n    `let ``col `xa-std-c")
+      "sh-rev-elems nxt `cons `cons 2 itm$ stk$$$$$$\n\n`defun xa-std-fmt-pair `item stk out lp rp$\n  `if `xa-std-is-quote-form item$\n    `xa-std-fmt-loop `cons `cons 1 `nth 1 item$$ stk$ `cons \"'\" out$ lp rp$\n    `let ``col `xa-std-c")
     (cons
       "ollect-list item nil$$$\n      `let ``relems `car col$$$\n        `let ``tail `cdr col$$$\n          `let ``s1 `cons `cons 0 rp$ stk$$$\n            `let ``s2 `xa-std-fmt-pair-tail tail s1$$$\n              `let ``s3 `xa-std-push-rev-elems relems s2$$$\n                `xa-std-fmt-loop s3 `cons lp out$ lp")
     (cons
       " rp$$$$$$$$$\n\n`defun xa-std-fmt-pair-tail `tail stk$\n  `if `null tail$ stk `let ``s1 `cons `cons 1 tail$ stk$$$ `cons `cons 0 \" . \"$ s1$$$$\n\n`defun xa-std-fmt-loop `stk out lp rp$\n  `if `null stk$\n    `xa-std-join-rev out$\n    `let ``top `car stk$$$\n      `let ``rem `cdr stk$$$\n        `let ``tag `c")
     (cons
-      "ar top$$$\n          `let ``item `cdr top$$$\n            `if `equal tag 0$\n              `xa-std-fmt-loop rem `cons item out$ lp rp$\n              `if `null item$\n                `xa-std-fmt-loop rem `cons \"nil\" out$ lp rp$\n                `if `symbolp item$\n                  `xa-std-fmt-loop rem `co")
+      "ar top$$$\n          `let ``item `cdr top$$$\n            `let ``out `if `fx= tag 2$ `cons \" \" out$ out$$$\n              `if `fx= tag 0$\n              `xa-std-fmt-loop rem `cons item out$ lp rp$\n              `if `null item$\n                `xa-std-fmt-loop rem `cons \"nil\" out$ lp rp$\n                `if `symbolp item$\n ")
+    (cons
+      "                 `xa-std-fmt-loop rem `co")
     (cons
       "ns `xa-std-sym-repr `symbol-to-string item$$ out$ lp rp$\n                  `if `numberp item$\n                    `xa-std-fmt-loop rem `cons `number-to-string item$ out$ lp rp$\n                    `if `stringp item$\n                      `xa-std-fmt-loop rem `cons `xa-std-escape-str item$ out$ lp rp")
     (cons
       "$\n                      `if `pairp item$\n                        `xa-std-fmt-pair item rem out lp rp$\n                        `if `f64p item$\n                          `xa-std-fmt-loop rem `cons `f64->str item$ out$ lp rp$\n                          `if `slicep item$\n                            `xa-s")
     (cons
-      "td-fmt-loop rem `cons `xa-std-escape-str `slice-to-string item$$ out$ lp rp$\n                            `xa-std-fmt-loop rem `cons `format-sexp item$ out$ lp rp$$$$$$$$$$$$$$$\n\n`defun xa-std-format-sexp `val$\n  `let ``lp `xa-std-lparen$$$\n    `let ``rp `xa-std-rparen$$$\n      `let ``job `cons 1 val")
+      "td-fmt-loop rem `cons `xa-std-escape-str `slice-to-string item$$ out$ lp rp$\n                            `xa-std-fmt-loop rem `cons `format-sexp item$ out$ lp rp$$$$$$$$$$$$$$$$\n\n`defun xa-std-format-sexp `val$\n  `let ``lp `xa-std-lparen$$$\n    `let ``rp `xa-std-rparen$$$\n      `let ``job `cons 1 val")
     (cons
       "$$$ `xa-std-fmt-loop `list job$ nil lp rp$$$$$\n\n`defun xa-std-push-pretty-rev `ritems ind sep stk$\n  `if `null ritems$\n    stk\n    `let ``itm `car ritems$$$\n      `let ``s1 `cons `list 1 itm ind$ stk$$$\n        `let ``s2 `cons `list 0 sep 0$ s1$$$\n          `xa-std-push-pretty-rev `cdr ritems$ ind s")
     (cons
@@ -52322,9 +52298,9 @@
     (cons
       "n\" `cons fstr acc$$ lp rp$$$$$$$\n\n`defun xa-std-format-program `forms$\n  `if `null forms$\n    \"\"\n    `let ``lp `xa-std-lparen$$$\n      `let ``rp `xa-std-rparen$$$ `xa-std-format-prog-loop forms nil lp rp$$$$$\n\n`defun xa-std-is-ws `cc$\n  `or `or `or `equal cc 32$ `equal cc 9$$ `equal cc 10$$ `equal c")
     (cons
-      "c 13$$$\n\n`defun xa-std-is-delim `cc$\n  `if `xa-std-is-ws cc$\n    t\n    `or\n      `or `or `or `equal cc 40$ `equal cc 41$$ `equal cc 59$$ `equal cc 34$$\n      `or `equal cc 39$ `or `equal cc 44$ `equal cc 96$$$$$$\n\n`defun xa-std-skip-comment `s idx n$\n  `if `>= idx n$\n    idx\n    `let ``cc `char-code `string-ref s idx$$$$\n      `if `equa")
+      "c 13$$$\n\n`defun xa-std-is-delim `cc$\n  `or `and `fx< cc 60$ `not `fx= `fxand `fxshr 576482214255011328 cc$ 1$ 0$$$\n    `fx= cc 96$$$\n\n`defun xa-std-skip-comment `s idx n$\n  `let ``end `string-find s \"\\n\" idx$$$ `if `fx< end 0$ n end$$$\n\n`defun xa-std-scan-atom `s idx n$ `bytes-scan-atom s idx$$\n\n`defun xa-std-unesc `ch")
     (cons
-      "l cc 10$ idx `xa-std-skip-comment s `+ idx 1$ n$$$$$\n\n`defun xa-std-scan-atom `s idx n$\n  `if `>= idx n$\n    idx\n    `let ``cc `char-code `string-ref s idx$$$$\n      `if `xa-std-is-delim cc$ idx `xa-std-scan-atom s `+ idx 1$ n$$$$$\n\n`defun xa-std-unesc `ch$\n  `if `equal ch \"n\"$\n    \"\\n\"\n    `if `equ")
+      "$\n  `if `equal ch \"n\"$\n    \"\\n\"\n    `if `equ")
     (cons
       "al ch \"t\"$\n      \"\\t\"\n      `if `equal ch \"r\"$ \"\\r\" `if `equal ch \"\\\"\"$ \"\\\"\" `if `equal ch \"\\\\\"$ \"\\\\\" ch$$$$$$\n\n`defun xa-std-scan-run `s idx n term$\n  `if `>= idx n$\n    idx\n    `let ``cc `char-code-at s idx$$$\n      `if `or `equal cc term$ `equal cc 92$$ idx `xa-std-scan-run s `+ idx 1$ n term$$$$")
     (cons
@@ -52332,15 +52308,15 @@
     (cons
       "`if `equal term 34$ \"Unterminated string literal\" \"Unterminated |symbol|\"$$$\n        `if `equal `char-code-at s e$ term$\n          `cons `+ e 1$ `xa-std-join-rev acc2$$\n          `xa-std-scan-str-esc s e n acc2 term$$$$$$\n\n`defun xa-std-scan-str-esc `s idx n acc term$\n  `let ``nxtch `string-ref")
     (cons
-      " s `+ idx 1$$$$\n    `let ``rep `xa-std-unesc nxtch$$$ `xa-std-scan-str s `+ idx 2$ n `cons rep acc$ term$$$$\n\n`defun xa-std-tok-loop `s idx n acc$\n  `if `>= idx n$\n    `cons t `reverse acc$$\n    `let ``cc `char-code `string-ref s idx$$$$\n      `if `xa-std-is-ws cc$\n        `xa-std-tok-loop s `+ idx 1$ n acc$")
+      " s `+ idx 1$$$$\n    `let ``rep `xa-std-unesc nxtch$$$ `xa-std-scan-str s `+ idx 2$ n `cons rep acc$ term$$$$\n\n`defun xa-std-unclosed-token `term$\n  `cons nil `if `fx= term 34$ \"Unterminated string literal\" \"Unterminated |symbol|\"$$$\n\n`defun xa-std-tok-loop `s idx n msg$\n  `if `fx>= idx n$\n    `vec 'err msg$\n    `let ``")
     (cons
-      "\n        `if `equal cc 59$\n          `xa-std-tok-comment s `+ idx 1$ n acc$\n          `if `and `equal cc 35$ `and `< `+ idx 1$ n$ `equal `char-code `string-ref s `+ idx 1$$$ 40$$$\n            `xa-std-tok-loop s `+ idx 2$ n `cons `cons 6 nil$ acc$$\n            `if `equal cc 40$\n              `xa-std-")
+      "cc `char-code-at s idx$$\n          `next `fx+ idx 1$$$\n      `cond\n        ``fx= cc 59$ `xa-std-tok-loop s `xa-std-skip-comment s next n$ n msg$$\n        ``or `fx= cc 34$ `fx= cc 124$$\n         `let ``tok `xa-std-read-delimited s next n cc$$$\n           `if `null `car tok$$ `vec 'err `cdr tok$$ `xa-std-tok-loop s `car ")
     (cons
-      "tok-loop s `+ idx 1$ n `cons `cons 1 nil$ acc$$\n              `if `equal cc 41$\n                `xa-std-tok-loop s `+ idx 1$ n `cons `cons 2 nil$ acc$$\n                `if `equal cc 39$\n                  `xa-std-tok-loop s `+ idx 1$ n `cons `cons 3 'quote$ acc$$\n                  `if `equal cc 96$\n                    `xa-std-tok-loop s `+ idx 1$ n `cons `cons 3 'quasiquote$ acc$$\n                    `if `equal cc 44$\n                      `if `and `< `+ idx 1$ n$ `equal `char-code `string-ref s `+ idx 1$$$ 64$$\n                        `xa-std-tok-loop s `+ idx 2$ n `cons `cons 3 'unquote-splicing$ acc$$\n                        `xa-std-tok-loop s `+ idx 1$ n `cons `cons 3 'unquote$ acc$$$\n                      `if `equal cc 34$\n                        `xa-std-tok-str s `+ idx 1$ n acc$\n                        `if `equal cc 124$\n                          `xa-std-tok-bar s `+ idx 1$ n acc$\n                          `let ``end `xa-std-scan-atom s idx n$$$\n                            `let ``atm `substring s idx end$$$\n                              `xa-st")
+      "tok$ n msg$$$$\n        ``and `fx= cc 44$ `fx< next n$ `fx= `char-code-at s next$ 64$$\n         `xa-std-tok-loop s `fx+ next 1$ n msg$$\n        ``xa-std-is-delim cc$ `xa-std-tok-loop s next n msg$$\n        `t `xa-std-tok-loop s `xa-std-scan-atom s next n$ n msg$$$$$$\n\n`defun xa-std-tok-comment `s idx n$\n  `let ``end `xa")
     (cons
-      "d-tok-loop s end n `cons `cons 5 atm$ acc$$$$$$$$$$$$$$$$$\n\n`defun xa-std-tok-comment `s idx n acc$\n  `let ``endc `xa-std-skip-comment s idx n$$$ `xa-std-tok-loop s endc n acc$$$\n\n`defun xa-std-tok-str `s idx n acc$\n  `let ``res `xa-std-scan-str s idx n nil 34$$$\n    `let ``nidx `car res$$$\n      `let")
+      "-std-skip-comment s idx n$$$ `if `fx< end n$ `fx+ end 1$ n$$$\n\n`defun xa-std-read-delimited `s idx n term$\n  `let ``end `xa-std-scan-run s idx n term$$$\n    `cond\n      ``fx>= end n$ `xa-std-unclosed-token term$$\n      ``fx= `char-code-at s end$ term$ `cons `fx+ end 1$ `sub s idx end$$$\n      ``fx>= `fx+ end 1$ n$ `xa-")
     (cons
-      " ``sv `cdr res$$$ `if `null nidx$ `cons nil sv$ `xa-std-tok-loop s nidx n `cons `cons 4 sv$ acc$$$$$$$\n\n`defun xa-std-tok-bar `s idx n acc$\n  `let ``res `xa-std-scan-str s idx n nil 124$$$\n    `let ``nidx `car res$$$\n      `let ``sv `cdr res$$$ `if `null nidx$ `cons nil sv$ `xa-std-tok-loop s nidx n `cons `cons 7 sv$ acc$$$$$$$\n\n`defun xa-std-all-digits `s idx")
+      "std-unclosed-token term$$\n      `t `xa-std-scan-str-esc s end n `if `fx> end idx$ `list `sub s idx end$$ nil$ term$$$$$\n\n`defun xa-std-tok-str `s idx n$ `xa-std-read-delimited s idx n 34$$\n\n`defun xa-std-tok-bar `s idx n$ `xa-std-read-delimited s idx n 124$$\n\n`defun xa-std-all-digits `s idx")
     (cons
       " n$\n  `if `>= idx n$\n    t\n    `let ``cc `char-code `string-ref s idx$$$$\n      `if `or `< cc 48$ `> cc 57$$ nil `xa-std-all-digits s `+ idx 1$ n$$$$$\n\n`defun xa-std-is-int-str `s$\n  `let ``n `string-length s$$$\n    `if `equal n 0$\n      nil\n      `let ``c0 `char-code `string-ref s 0$$$$\n        `if")
     (cons
@@ -52350,37 +52326,44 @@
     (cons
       " 1 0$$$\n        `let ``e1 `xa-std-f64-scan-digits s i1 n$$$\n          `if `equal e1 i1$\n            nil\n            `let ``dot `and `< e1 n$ `equal `char-code-at s e1$ 46$$$$\n              `let ``e2 `if dot `xa-std-f64-scan-digits s `+ e1 1$ n$ e1$$$\n                `if `and dot `equal e2 `+ e1 1$$$")
     (cons
-      "\n                  nil\n                  `let ``e3 `xa-std-fl-exp-end s e2 n$$$\n                    `and `equal e3 n$ `or dot `> e3 e2$$$$$$$$$$$$$\n\n`defun xa-std-parse-atom `s$\n  `let ``low `string-downcase s$$$\n    `if `equal low \"nil\"$\n      nil\n      `if `equal low \"t\"$\n        t\n        `if `xa")
+      "\n                  nil\n                  `let ``e3 `xa-std-fl-exp-end s e2 n$$$\n                    `and `equal e3 n$ `or dot `> e3 e2$$$$$$$$$$$$$\n\n`defun xa-std-parse-atom `s idx end cc$\n  `let ``n `fx- end idx$$$\n    `cond\n      ``and `fx= n 1$ `fx= cc 46$$ `xa-std-dot-marker$$\n      ``and `fx= n 1$ `or `fx= cc 116$")
     (cons
-      "-std-is-int-str s$ `string-to-number s$ `if `xa-std-fl-lit-p s$ `xa-std-f64-parse s$ `if `equal s \".\"$ `xa-std-dot-marker$ `string-to-symbol s$$$$$$$$\n\n`defun xa-std-wrap-quotes `val pfxs$\n  `if `null pfxs$ val `xa-std-wrap-quotes `list `car pfxs$ val$ `cdr pfxs$$$$\n\n`defun xa-std-dot-marker `$ `f64/ `f64 0$ `f64 0$$$")
+      " `fx= cc 84$$$ t$\n      `t\n       `let ``text `sub s idx end$$$\n         `cond\n           ``and `or `fx= cc 45$ `fx= cc 43$ `and `fx>= cc 48$ `fx<= cc 57$$$$\n            `cond\n              ``xa-std-is-int-str text$ `int text$$\n              ``xa-std-fl-lit-p text$ `xa-std-f64-parse text$$\n              `t `sym text$$$")
+    (cons
+      "$\n           ``and `fx= n 3$ `or `fx= cc 110$ `fx= cc 78$$ `equal `string-downcase text$ \"nil\"$$ nil$\n           `t `sym text$$$$$$$$\n\n`defun xa-std-wrap-quotes `val pfxs$\n  `if `null pfxs$ val `xa-std-wrap-quotes `list `car pfxs$ val$ `cdr pfxs$$$$\n\n`defun xa-std-dot-marker `$ `f64/ `f64 0$ `f64 0$$$")
     (cons
       "\n\n`defun xa-std-dot-p `x$ `if `f64p x$ `not `f64= x x$$ nil$$\n\n`defun xa-std-undot `x$ `if `xa-std-dot-p x$ '. x$$\n\n`defun xa-std-fix-dots `ritems acc$\n  `if `null ritems$ acc `xa-std-fix-dots `cdr ritems$ `cons `xa-std-undot `car ritems$$ acc$$$$\n\n`defun xa-std-build-list-rev `ritems acc$\n  `if `nu")
     (cons
       "ll ritems$ acc `xa-std-build-list-rev `cdr ritems$ `cons `xa-std-undot `car ritems$$ acc$$$$\n\n`defun xa-std-dot-penult-p `ritems$\n  `and\n    `and `and `pairp ritems$ `pairp `cdr ritems$$$ `pairp `cdr `cdr ritems$$$$\n    `xa-std-dot-p `nth 1 ritems$$$$\n\n`defun xa-std-close-list `ritems$\n  `if `xa-std")
     (cons
-      "-dot-penult-p ritems$\n    `xa-std-build-list-rev `cdr `cdr ritems$$ `xa-std-undot `car ritems$$$\n    `xa-std-fix-dots ritems nil$$$\n\n`defun xa-std-close-vec `ritems$\n  `if `xa-std-dot-penult-p ritems$\n    `cons nil \"Dotted pair syntax not allowed inside vector literal\"$\n    `cons t `apply vec `xa-std-fix-dots ")
+      "-dot-penult-p ritems$\n    `xa-std-build-list-rev `cdr `cdr ritems$$ `xa-std-undot `car ritems$$$\n    `xa-std-fix-dots ritems nil$$$\n\n`defun xa-std-close-vec `items$ `apply vec `xa-std-fix-dots items nil$$$\n\n`defun xa-std-close-frame `kind items$\n  `if `fx= kind 2$ `xa-std-close-vec items$ `xa-std-close-list items$$$\n\n`")
     (cons
-      "ritems nil$$$$$\n\n`defun xa-std-close-frame `fkind ritems$\n  `if `equal fkind 2$ `xa-std-close-vec ritems$ `cons t `xa-std-close-list ritems$$$$\n\n`defun xa-std-attach `val stk kstk qstk toks$\n  `let ``qc `car qstk$$$\n    `let ``w `xa-std-wrap-quotes `if `null qc$ val `xa-std-undot val$$ qc$$$\n      `let ``nstk ")
+      "defun xa-std-attach `val s idx n items pfx kind parents$\n  `let ``v `if `null pfx$ val `xa-std-wrap-quotes `xa-std-undot val$ pfx$$$$\n    `xa-std-parse-loop s idx n `cons v items$ nil kind parents$$$\n\n`defun xa-std-parse-end `items pfx parents$\n  `if `or `not `null parents$$ `not `null pfx$$$\n    `vec 'err \"Unclosed '`")
     (cons
-      "`cons `cons w `car stk$$ `cdr stk$$$$\n        `let ``nqstk `cons nil `cdr qstk$$$$ `xa-std-parse-loop toks nstk kstk nqstk$$$$$$\n\n`defun xa-std-parse-end `stk qstk$\n  `if `or `pairp `cdr stk$$ `not `null `car qstk$$$$\n    `vec 'err \"Unclosed '`' or '#`' or dangling quote\"$\n    `vec 'ok `xa-std-fix-dots `car st")
+      "' or '#`' or dangling quote\"$\n    `vec 'ok `xa-std-fix-dots items nil$$$$\n\n`defun xa-std-parse-delimited `s idx n items pfx kind parents cc$\n  `let ``tok `if `fx= cc 124$ `xa-std-tok-bar s idx n$ `xa-std-tok-str s idx n$$$$\n    `if `null `car tok$$\n      `vec 'err `cdr tok$$\n      `xa-std-attach `if `fx= cc 124$ `sym `")
     (cons
-      "k$ nil$$$$\n\n`defun xa-std-parse-loop `toks stk kstk qstk$\n  `if `null toks$\n    `xa-std-parse-end stk qstk$\n    `let ``tok `car toks$$$\n      `let ``rem `cdr toks$$$\n        `let ``kind `car tok$$$\n          `let ``val `cdr tok$$$\n            `if `equal kind 3$\n              `xa-std-parse-loop rem st")
+      "cdr tok$$ `cdr tok$$ s `car tok$ n items pfx kind parents$$$$\n\n`defun xa-std-parse-loop `s idx n items pfx kind parents$\n  `let ``idx `bytes-skip-ws s idx$$$\n  `if `fx>= idx n$\n    `xa-std-parse-end items pfx parents$\n    `let ``cc `char-code-at s idx$$\n          `next `fx+ idx 1$$$\n      `cond\n        ``fx= cc 40$\n   ")
     (cons
-      "k kstk `cons `cons val `car qstk$$ `cdr qstk$$$\n              `if `equal kind 1$\n                `xa-std-parse-loop rem `cons nil stk$ `cons 1 kstk$ `cons nil qstk$$\n                `if `equal kind 6$\n                  `xa-std-parse-loop rem `cons nil stk$ `cons 2 kstk$ `cons nil qstk$$\n                  `if")
+      "      `xa-std-parse-loop s next n nil nil 1 `cons `cons `cons kind items$ pfx$ parents$$$\n        ``fx= cc 41$ `xa-std-parse-rparen s next n items pfx kind parents$$\n        ``fx= cc 59$ `xa-std-parse-loop s `xa-std-skip-comment s next n$ n items pfx kind parents$$\n        ``and `fx= cc 35$ `fx< next n$ `fx= `char-code")
     (cons
-      " `equal kind 2$\n                    `xa-std-parse-rparen rem stk kstk qstk$\n                    `if `equal kind 4$\n                      `xa-std-attach val stk kstk qstk rem$\n                      `if `equal kind 7$\n                        `xa-std-attach `sym val$ stk kstk qstk rem$\n                ")
-    xa-join-rev))
-
-;; Encoded stdlib part 2 (canonical map-keys sort, invariant-checked 32-way pvec with private `xa-pvec-*` library entry
-;; points, safe lookup/try-parse-lisp ops, JSON/bar escapers, and exact f64 parser fallback).
-(def xa-std-pvec-chunks ()
-  (->> nil
+      "-at s next$ 40$$\n         `xa-std-parse-loop s `fx+ next 1$ n nil nil 2 `cons `cons `cons kind items$ pfx$ parents$$$\n        ``fx= cc 39$ `xa-std-parse-loop s next n items `cons 'quote pfx$ kind parents$$\n        ``fx= cc 96$ `xa-std-parse-loop s next n items `cons 'quasiquote pfx$ kind parents$$\n        ``fx= cc 44$\n")
     (cons
-      "        `let ``atom `xa-std-parse-atom val$$$\n                          `xa-std-attach atom stk kstk qstk rem$$$$$$$$$$$$$$\n\n`defun xa-std-parse-rparen `rem stk kstk qstk$\n  `if `null `cdr stk$$\n    `vec 'err \"Unexpected '$'\"$\n    `if `not `null `car qstk$$$\n      `vec 'err \"Dangling quote before '$'\"$")
+      "         `if `and `fx< next n$ `fx= `char-code-at s next$ 64$$\n           `xa-std-parse-loop s `fx+ next 1$ n items `cons 'unquote-splicing pfx$ kind parents$\n           `xa-std-parse-loop s next n items `cons 'unquote pfx$ kind parents$$$\n        ``or `fx= cc 34$ `fx= cc 124$$ `xa-std-parse-delimited s next n items pf")
     (cons
-      "\n      `let ``closed `xa-std-close-frame `car kstk$ `car stk$$$$\n        `if `null `car closed$$\n          `vec 'err `cdr closed$$\n          `xa-std-attach `cdr closed$ `cdr stk$ `cdr kstk$ `cdr qstk$ rem$$$$$$\n\n`defun xa-std-parse-lisp-try `src$\n  `let ``n `string-length src$$$\n    `let ``start `if `and `>= n 2$ `and `equal `char-code `string-ref src 0$$ 35$ `equal `char-code `string-ref src 1$$ 33$$$ `let ``nl `xa-std-skip-comment src 2 n$$$ `if `< nl n$ `+ nl 1$ n$$ 0$$$\n      `let ``tres `xa-std-tok-loop src start n nil$$$\n        `if `null `car tres$$\n          `vec 'err `cdr tres$$\n          `xa-std-parse-loop `cdr tres$ `list nil$ `list 0$ `list nil$$$$$$$\n\n`defun xa-std-parse-lisp `src$\n  `let ``r `xa-std-parse-lisp-try src$$$\n    `if `eq `vec-ref r 0$ 'ok$\n      `vec-ref r 1$\n      `error `vec-ref r 1$$$$$")
+      "x kind parents cc$$\n        `t\n         `let* ``end `xa-std-scan-atom s next n$$\n                `val `xa-std-parse-atom s idx end cc$$\n                `v `if `null pfx$ val `xa-std-wrap-quotes `xa-std-undot val$ pfx$$$$\n           `xa-std-parse-loop s end n `cons v items$ nil kind parents$$$$$$$$\n\n`defun xa-std-parse-")
+    (cons
+      "rparen `s idx n items pfx kind parents$\n  `cond\n    ``null parents$ `xa-std-tok-loop s idx n \"Unexpected '$'\"$$\n    ``not `null pfx$$ `xa-std-tok-loop s idx n \"Dangling quote before '$'\"$$\n    ``and `fx= kind 2$ `xa-std-dot-penult-p items$$\n     `xa-std-tok-loop s idx n \"Dotted pair syntax not allowed inside vector lit")
+    (cons
+      "eral\"$$\n    `t\n     `let* ``val `xa-std-close-frame kind items$$\n            `parent `car parents$$\n            `head `car parent$$$\n       `xa-std-attach val s idx n `cdr head$ `cdr parent$ `car head$ `cdr parents$$$$$$\n\n`defun xa-std-parse-lisp-try `src$\n  `let* ``n `string-length src$$\n         `start `if `and `fx>=")
+    (cons
+      " n 2$ `string-eq-at src 0 \"#!\"$$ `xa-std-tok-comment src 2 n$ 0$$$\n    `xa-std-parse-loop src start n nil nil 0 nil$$$\n\n`defun xa-std-parse-lisp `src$\n  `let ``r `xa-std-parse-lisp-try src$$$\n    `if `eq `vec-ref r 0$ 'ok$\n      `vec-ref r 1$\n      `error `vec-ref r 1$$$$$")
     (cons
       "\n\n\n`defun-local xa-std-f64v-name-p `s$\n  `if `fx>= `string-length s$ 10$ `equal `substring s 0 10$ \"#<f64-vec:\"$ nil$$\n\n`defun-local xa-std-kr-tail `v$\n  `let* ``s `format-sexp v$$\n         `c `char-code-at s 0$$\n         `n `string-length s$$$\n    `if `fx= c 34$\n      8\n      `i")
+    xa-join-rev))
+
+;; Encoded stdlib part 2 (canonical map-key ordering, persistent vectors, and remaining helpers).
+(def xa-std-pvec-chunks ()
+  (->> nil
     (cons
       "f `fx= c 35$\n        `if `xa-std-f64v-name-p s$\n          11\n          `if `and `fx>= n 10$ `equal `substring s 0 10$ \"#<f32-vec:\"$$\n            12\n            `if `and `fx>= n 10$ `equal `substring s 0 10$ \"#<i32-vec:\"$$\n              13\n              `if `and `fx>= n 9$ `equal ")
     (cons
@@ -52534,9 +52517,7 @@
     (cons
       "get-or: expected integer index\"$\n      `let* ``n `vec-ref pv 1$$ `idx `if `< i 0$ `+ i n$ i$$$\n        `if `or `< idx 0$ `>= idx n$$\n          default\n          `xa-pvec-ref pv idx$$$$$$\n\n`defun list-head-or `xs default$\n  `if `pairp xs$\n    `car xs$\n    `if `null xs$\n      default\n      `error \"list-head-or: expected list\"$$$$\n\n`defun try-parse-lisp `src$\n  `xa-std-parse-lisp-try src$$\n\n\n`defun-l")
     (cons
-      "ocal xa-std-jx-hex `d$ `substring \"012345")
-    (cons
-      "6789abcdef\" d `fx+ d 1$$$\n\n`defun-local xa-std-jx-u00 `c$ `string-append \"\\\\u00\" `string-append `")
+      "ocal xa-std-jx-hex `d$ `substring \"0123456789abcdef\" d `fx+ d 1$$$\n\n`defun-local xa-std-jx-u00 `c$ `string-append \"\\\\u00\" `string-append `")
     (cons
       "xa-std-jx-hex `fxshr c 4$$ `xa-std-jx-hex `fxand c 15$$$$$\n\n`defun-local xa-std-jx-cont `s i n$\n  `if `fx< i n$ `let ``b `char-code-at s i$$$ `and `fx>= b 128$ `fx< b 192$$$ nil$$\n\n`defun-local xa-std-jx-in `s i n lo hi$\n  `if `fx< i n$ `let ``b `char-code-at s i$$$ `and `fx>= b lo$ `fx<= b hi$$$ ni")
     (cons
@@ -52550,13 +52531,13 @@
     (cons
       "`if `fx>= i n$\n    `xa-std-join-rev acc$\n    `let ``c `char-code-at s i$$$\n      `if `fx< c 128$\n        `xa-std-jx-loop s `fx+ i 1$ n `cons `xa-std-jx-ascii s i c$ acc$$\n        `let ``k `xa-std-jx-seq s i n c$$$\n          `if `fx> k 0$\n            `xa-std-jx-loop s `fx+ i k$ n `cons `substring s i")
     (cons
-      " `fx+ i k$$ acc$$\n            `xa-std-jx-loop s `fx+ i 1$ n `cons `xa-std-jx-u00 c$ acc$$$$$$$$\n\n`defun-local xa-std-json-str `s$\n  `string-append \"\\\"\" `string-append `xa-std-jx-loop s 0 `string-length s$ nil$ \"\\\"\"$$$\n\n\n\n`defun xa-std-sym-bad-char `cc$\n  `or\n    `or\n      `or `or `equal cc 32$ `equa")
+      " `fx+ i k$$ acc$$\n            `xa-std-jx-loop s `fx+ i 1$ n `cons `xa-std-jx-u00 c$ acc$$$$$$$$\n\n`defun-local xa-std-json-str `s$\n  `string-append \"\\\"\" `string-append `xa-std-jx-loop s 0 `string-length s$ nil$ \"\\\"\"$$$\n\n\n\n`defun xa-std-sym-bad-char `cc$\n  `or `xa-std-is-delim cc$ `fx= cc 124$ `fx= cc 92$$$\n\n`defun xa-st")
     (cons
-      "l cc 9$$ `or `equal cc 10$ `equal cc 13$$$\n      `or `or `equal cc 40$ `equal cc 41$$ `or `equal cc 59$ `equal cc 39$$$$\n    `or `or `equal cc 34$ `equal cc 96$$ `or `equal cc 44$ `or `equal cc 124$ `equal cc 92$$$$$$\n\n`defun xa-std-sym-scan `s i n$\n  `if `>= i n$\n    nil\n    `if `xa-std-sym-bad-cha")
+      "d-sym-scan `s i n$\n  `if `>= i n$\n    nil\n    `if `xa-std-sym-bad-char `char-code-at s i$$ t `xa-std-sym-scan s `+ i 1$ n$$$$\n\n`defun xa-std-sym-needs-bar `s$\n  `let* ``n `string-length s$$\n         `cc `if `fx= n 0$ 0 `char-code-at s 0$$$$\n    `or `fx= n 0$\n      `fx= cc 35$\n      `and `fx= cc 46$ `fx= n 1$$\n      `eq")
     (cons
-      "r `char-code-at s i$$ t `xa-std-sym-scan s `+ i 1$ n$$$$\n\n`defun xa-std-sym-needs-bar `s$\n  `let ``n `string-length s$$$\n    `if `equal n 0$\n      t\n      `if `equal s \"nil\"$\n        t\n        `if `equal s \".\"$\n          t\n          `if `equal `char-code-at s 0$ 35$\n            t\n            `if `xa")
+      "ual s \"nil\"$\n      `and `or `fx= cc 45$ `fx= cc 43$ `and `fx>= cc 48$ `fx<= cc 57$$$\n        `or `xa-std-is-int-str s$ `xa-std-fl-lit-p s$$$\n      `xa-std-sym-scan s 0 n$$$$\n\n`defun xa-std-sym-bar-run `s i n$\n  `if `>= i n$\n    i\n    `let ``cc `char-code-at s i$$$\n      `if `or `equal cc 124$ `equal cc 92$$ i `xa-std-s")
     (cons
-      "-std-is-int-str s$ t `if `xa-std-fl-lit-p s$ t `xa-std-sym-scan s 0 n$$$$$$$$$\n\n`defun xa-std-sym-bar-run `s i n$\n  `if `>= i n$\n    i\n    `let ``cc `char-code-at s i$$$\n      `if `or `equal cc 124$ `equal cc 92$$ i `xa-std-sym-bar-run s `+ i 1$ n$$$$$\n\n`defun xa-std-sym-bar-esc `s i n acc$\n  `let `")
+      "ym-bar-run s `+ i 1$ n$$$$$\n\n`defun xa-std-sym-bar-esc `s i n acc$\n  `let `")
     (cons
       "`e `xa-std-sym-bar-run s i n$$$\n    `let ``acc2 `if `> e i$ `cons `substring s i e$ acc$ acc$$$\n      `if `>= e n$\n        `xa-std-join-rev `cons \"|\" acc2$$\n        `xa-std-sym-bar-esc s `+ e 1$ n `cons `if `equal `char-code-at s e$ 124$ \"\\\\|\" \"\\\\\\\\\"$ acc2$$$$$$\n\n`defun xa-std-sym-repr `s$\n  `if `xa")
     (cons
@@ -55138,13 +55119,13 @@
 (def xa-air-v-op-tag (op)
   (if (pairp op) (car op) nil))
 
-;; Safely extracts the first payload field of a parsed operand.
+;; Reads the first payload field, returning nil on a short or malformed operand.
 (def xa-air-v-op-arg1 (op)
-  (if (and (pairp op) (pairp (cdr op))) (nth 1 op) nil))
+  (nth 1 op))
 
-;; Safely extracts the second payload field of a parsed operand (e.g. blk-ref args or sw-arm target).
+;; Reads the second payload field, returning nil on a short or malformed operand.
 (def xa-air-v-op-arg2 (op)
-  (if (and (pairp op) (pairp (cdr op)) (pairp (cdr (cdr op)))) (nth 2 op) nil))
+  (nth 2 op))
 
 ;; Linearly tests whether a value is equal to any element of a list.
 (def (xa-air-v-in-list-p a) ((x a) (xs (list a))) -> bool
@@ -57712,15 +57693,13 @@
               (cons (list bid (xa-air-v-op-arg2 a) t) acc))))
         (xa-air-v-inst-handler-edges-args (cdr args) blkidx acc)))))
 
-;; Scans a block's instructions for h.catch.enter ops, collecting handler CFG edges and target block IDs.
+;; Scans for the sole catch-enter opcode, collecting handler CFG edges and target IDs.
 (def xa-air-v-catch-edges-insts (insts i n blkidx acc targets-m)
   (if (fx>= i n)
     (cons (reverse acc) targets-m)
     (let* ((inst (xa-air-v-inst-at insts i))
-           (op (xa-air-inst-op inst))
-           (opstr (str op))
-           (flags (xa-air-v-op-flags (xa-air-op-info op))))
-      (if (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter"))
+           (op (xa-air-inst-op inst)))
+      (if (equal (if (stringp op) op (str op)) "h.catch.enter")
         (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
                (ntm (if (pairp hes) (xa-sb-put (car (car hes)) t targets-m) targets-m)))
           (xa-air-v-catch-edges-insts insts (fx+ i 1) n blkidx
@@ -102286,12 +102265,13 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 
 ;; Inserts a key-value entry into a persistent-LCA scalar map if absent, recording a log node.
 (def xa-air-opt-pmap-put ((pm vec) (k str) v) -> vec
-  (let ((m (vec-ref pm 0)))
-    (if (has m k)
-      pm
-      (let* ((nm (put m k v))
-             (nlog (vec k nm (vec-ref pm 1))))
-        (vec nm nlog (fx+ (vec-ref pm 2) 1))))))
+  (if (has (vec-ref pm 0) k) pm (xa-air-opt-pmap-add pm k v)))
+
+;; Extends a persistent scalar map when the caller already proved the key absent.
+(def xa-air-opt-pmap-add ((pm vec) (k str) v) -> vec
+  (let* ((nm (put (vec-ref pm 0) k v))
+         (nlog (vec k nm (vec-ref pm 1))))
+    (vec nm nlog (fx+ (vec-ref pm 2) 1))))
 
 ;; Intersects delta keys modified since the LCA of two persistent scalar maps.
 (def xa-air-opt-pmap-inter-delta ((k1s xa-air-opt-str-list) (k2m xa-air-opt-str-set) (seen xa-air-opt-str-set) (m1 map) (m2 map) (acc vec)) -> vec
@@ -102516,7 +102496,9 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (bname (xa-air-blk-name blk0))
            (bparams (xa-air-blk-params blk0))
            (insts (xa-air-blk-insts blk0))
-           (nblk (xa-air-mk-blk b bname bparams insts (xa-air-blk-term blk0) (xa-air-blk-attrs blk0)))
+           (nblk (if (fx= (xa-air-blk-id blk0) b)
+                   blk0
+                   (xa-air-mk-blk b bname bparams insts (xa-air-blk-term blk0) (xa-air-blk-attrs blk0))))
            (nblkidx (put blkidx bname b))
            (stp (xa-air-opt-reg-params-vt bparams b valtbl valord-rev vid))
            (sti (xa-air-opt-reg-insts-vt insts 0 (vec-len insts) b
@@ -102702,16 +102684,18 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (xa-air-opt-rebuild-fn fn (nth 0 pr)))))
 
 ;; Effect-safe DCE (shared between H and L)
-;; Computes an instruction's effective side-effect bitmask from opcode info plus attribute overrides
-;; (conservatively returning all effect bits 511 for unrecognized opcodes).
+;; Computes an instruction's effects using the descriptor already looked up by the caller.
+(def xa-air-opt-inst-eff-with-info ((inst list) (info list)) -> i64
+  (let ((attrs (xa-air-inst-attrs inst))
+        (op-eff (xa-air-v-op-eff info)))
+    (if (null attrs)
+      op-eff
+      (fxor op-eff (cdr (xa-air-v-attr-eff-mask attrs 0 nil))))))
+
+;; Computes base and explicit effects; unknown opcodes conservatively have every effect.
 (def xa-air-opt-inst-eff-mask ((inst list)) -> i64
-  (let* ((op (xa-air-inst-op inst))
-         (info (xa-air-op-info op)))
-    (if (null info)
-      511
-      (let* ((op-eff (xa-air-v-op-eff info))
-             (aeres (xa-air-v-attr-eff-mask (xa-air-inst-attrs inst) 0 nil)))
-        (fxor op-eff (cdr aeres))))))
+  (let ((info (xa-air-op-info (xa-air-inst-op inst))))
+    (if (null info) 511 (xa-air-opt-inst-eff-with-info inst info))))
 
 ;; Identifies scoping/tagging ops (l.tag, catch/arena enter/exit, h.fuel) that DCE must never remove.
 (def xa-air-opt-protected-op-p ((opstr str)) -> bool
@@ -102743,25 +102727,26 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((has uses-m (xa-air-v-dst-name (car dsts))) nil)
     (t (xa-air-opt-all-dsts-unused-p (cdr dsts) uses-m))))
 
-;; Increments SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args) without allocating an intermediate var list.
+;; Counts uses directly from a worklist, without projecting a second list of SSA names.
 (def xa-air-opt-count-uses-ops ((wl list) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
   (if (null wl)
     uses-m
     (let* ((op (car wl))
            (rem (cdr wl))
-           (tag (xa-air-v-op-tag op)))
+           (tag (if (pairp op) (car op) nil)))
       (cond
         ((eq tag 'var)
-         (let* ((v (xa-air-v-op-arg1 op))
-                (c0 (get uses-m v))
-                (c (if (null c0) 1 (fx+ c0 1))))
-           (xa-air-opt-count-uses-ops rem (put uses-m v c))))
+         (let* ((v (nth 1 op))
+                (c0 (get uses-m v)))
+           (xa-air-opt-count-uses-ops rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
         ((eq tag 'blk-ref)
-         (xa-air-opt-count-uses-ops (xa-rev-prepend (xa-air-v-op-arg2 op) rem) uses-m))
+         (let ((args (nth 2 op)))
+           (xa-air-opt-count-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m)))
         ((eq tag 'sw-arm)
-         (let ((bref (xa-air-v-op-arg2 op)))
-           (if (eq (xa-air-v-op-tag bref) 'blk-ref)
-             (xa-air-opt-count-uses-ops (xa-rev-prepend (xa-air-v-op-arg2 bref) rem) uses-m)
+         (let ((bref (nth 2 op)))
+           (if (and (pairp bref) (eq (car bref) 'blk-ref))
+             (let ((args (nth 2 bref)))
+               (xa-air-opt-count-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m))
              (xa-air-opt-count-uses-ops rem uses-m))))
         (t (xa-air-opt-count-uses-ops rem uses-m))))))
 
@@ -102804,15 +102789,22 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (u2 (if (null term) u1 (xa-air-opt-count-uses-ops (xa-air-term-args term) u1))))
       (xa-air-opt-count-uses-blks blocks (fx+ b 1) nb u2))))
 
-;; Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.
+;; Skips the untouched suffix until the first deletion, then builds only the shortened vector.
 (def xa-air-opt-dce-filter-rev ((insts vec) (i i64) (uses-m xa-air-opt-use-map) (acc list) (changed bool)) -> list
   (if (fx< i 0)
     (list (if changed (xa-air-list-to-vec acc) insts) uses-m changed)
     (let ((ins (vec-ref insts i)))
       (if (xa-air-opt-dce-droppable-p ins uses-m)
         (xa-air-opt-dce-filter-rev insts (fx- i 1)
-          (xa-air-opt-dec-vars-uses (xa-air-v-inst-vars ins) uses-m) acc t)
-        (xa-air-opt-dce-filter-rev insts (fx- i 1) uses-m (cons ins acc) changed)))))
+          (xa-air-opt-dec-vars-uses (xa-air-v-inst-vars ins) uses-m)
+          (if changed acc (xa-air-opt-dce-copy-suffix insts (fx+ i 1) (fx- (vec-len insts) 1) nil)) t)
+        (xa-air-opt-dce-filter-rev insts (fx- i 1) uses-m (if changed (cons ins acc) nil) changed)))))
+
+;; Copies the already-checked suffix only when a DCE deletion requires a new vector.
+(def xa-air-opt-dce-copy-suffix ((insts vec) (start i64) (i i64) (acc list)) -> list
+  (if (fx< i start)
+    acc
+    (xa-air-opt-dce-copy-suffix insts start (fx- i 1) (cons (vec-ref insts i) acc))))
 
 ;; Runs one reverse-RPO backward DCE sweep over blocks so cascading dead chains collapse in one pass.
 (def xa-air-opt-dce-rev-rpo-blks ((rev-rpo xa-air-opt-int-list) (blocks vec) (uses-m xa-air-opt-use-map) (blks-m map) (changed bool)) -> list
@@ -105023,10 +105015,9 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (blkidx0 (xa-air-fn-blkidx fn))
          (fr (xa-air-opt-h-facts-with-rpo blocks0 blkidx0))
          (rr0 (nth 2 fr))
-         (rpo0 (if (null rr0) nil (car rr0)))
-         (gv (xa-air-opt-gvn (nth 0 fr) blkidx0 rpo0 t (xa-air-fn-valtbl fn)))
-         (cr (xa-air-opt-h-cfold-with-rpo (nth 0 gv) blkidx0 rpo0))
-         (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx0 (if (or (cdr cr) (nth 2 gv)) nil rr0)))
+         (gv (xa-air-opt-gvn (nth 0 fr) blkidx0 rr0 t (xa-air-fn-valtbl fn)))
+         (cr (xa-air-opt-h-cfold-with-rpo (nth 0 gv) blkidx0 (car rr0)))
+         (pr (xa-air-opt-prune-unreachable-with-rpo (car cr) blkidx0 (if (cdr cr) nil (nth 3 gv))))
          (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr))))
     (if (or (nth 1 fr) (nth 1 gv) (cdr cr) (nth 2 pr) (cdr dr))
       (xa-air-opt-rebuild-fn fn (car dr))
@@ -105337,7 +105328,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (info (xa-air-op-info op)))
     (if (null info)
       t
-      (let ((eff (xa-air-opt-inst-eff-mask ins)))
+      (let ((eff (xa-air-opt-inst-eff-with-info ins info)))
         (or (xa-air-v-any-call-op-p opstr)
             (equal opstr "h.mv.call")
             (equal opstr "l.alloc.fill")
@@ -106287,7 +106278,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     (if (null info)
       t
       (let* ((flags (xa-air-v-op-flags info))
-             (eff (xa-air-opt-inst-eff-mask ins)))
+             (eff (xa-air-opt-inst-eff-with-info ins info)))
         (or (not (fx= (fxand eff 508) 0))
             (not (fx= (fxand flags 1001) 0))
             (xa-air-v-any-call-op-p opstr)
@@ -106420,9 +106411,8 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           nil))
       nil)))
 
-;; Detects a single-parameter conditional-branch join block (direct b1 br, or single-use val nil-test br)
-;; eligible for predecessor jump threading.
-(def xa-air-opt-l-cbr-target (blk uses-m)
+;; Finds a branch-join shape and its required single-use names before scanning any uses.
+(def xa-air-opt-l-cbr-candidate (blk)
   (let ((bid (xa-air-blk-id blk))
         (bname (xa-air-blk-name blk))
         (bparams (xa-air-blk-params blk))
@@ -106452,9 +106442,8 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                  (cname (xa-air-v-op-arg1 c-op))
                  (ni (vec-len insts)))
             (cond
-              ((and (fx= ni 0) (equal pty "b1") (equal cname p)
-                    (equal (get uses-m p) 1))
-               (list 'b1-direct t-ref f-ref))
+              ((and (fx= ni 0) (equal pty "b1") (equal cname p))
+               (cons (list 'b1-direct t-ref f-ref) (list p)))
               ((and (fx= ni 2) (equal pty "val"))
                (let* ((i0 (vec-ref insts 0))
                       (i1 (vec-ref insts 1))
@@ -106469,34 +106458,22 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                    (let* ((v1 (xa-air-v-dst-name (car d0s)))
                           (op1 (str (xa-air-inst-op i1)))
                           (eq7v (xa-air-opt-match-eq7-var op1 (xa-air-inst-args i1))))
-                     (if (and (equal eq7v v1)
-                              (equal (get uses-m p) 1)
-                              (equal (get uses-m v1) 1)
-                              (equal (get uses-m cname) 1))
-                       (list (if (equal op1 "l.eq") 'val-is-nil 'val-not-nil) t-ref f-ref)
+                     (if (equal eq7v v1)
+                       (cons (list (if (equal op1 "l.eq") 'val-is-nil 'val-not-nil) t-ref f-ref)
+                         (list p v1 cname))
                        nil))
                    nil)))
               (t nil)))
           nil))
       nil)))
 
-;; Fast pre-scan checking whether any block might qualify as a cbr-threading target to skip use counting otherwise.
-(def xa-air-opt-l-has-cbr-cand-p (blocks b nb)
-  (if (fx>= b nb)
-    nil
-    (let* ((blk (vec-ref blocks b))
-           (bparams (xa-air-blk-params blk))
-           (ni (vec-len (xa-air-blk-insts blk)))
-           (term (xa-air-blk-term blk)))
-      (if (and (not (fx= (xa-air-blk-id blk) 0))
-               (pairp bparams) (null (cdr bparams))
-               (or (fx= ni 0) (fx= ni 2))
-               (not (null term))
-               (equal (str (xa-air-term-op term)) "br"))
-        t
-        (xa-air-opt-l-has-cbr-cand-p blocks (fx+ b 1) nb)))))
+;; Tests only the SSA names whose single-use status matters for a threading candidate.
+(def xa-air-opt-l-cbr-single-uses-p (names uses-m)
+  (or (null names)
+      (and (equal (get uses-m (car names)) 1)
+           (xa-air-opt-l-cbr-single-uses-p (cdr names) uses-m))))
 
-;; Classifies blocks into passthrough-jump (pt-m) and conditional-branch join (cbr-m) maps for jump threading.
+;; Shares a whole-function use count lazily across the structurally eligible branch joins.
 (def xa-air-opt-l-build-pt-cbr-maps (blocks b nb uses-m pt-m cbr-m)
   (if (fx>= b nb)
     (cons pt-m cbr-m)
@@ -106504,9 +106481,14 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (bname (xa-air-blk-name blk))
            (pt (xa-air-opt-l-passthru-target blk))
            (npt (if (null pt) pt-m (put pt-m bname pt)))
-           (cbr (if (and (null pt) (not (null uses-m))) (xa-air-opt-l-cbr-target blk uses-m) nil))
-           (ncbr (if (null cbr) cbr-m (put cbr-m bname cbr))))
-      (xa-air-opt-l-build-pt-cbr-maps blocks (fx+ b 1) nb uses-m npt ncbr))))
+           (cand (if (null pt) (xa-air-opt-l-cbr-candidate blk) nil))
+           (nu (if (and (not (null cand)) (null uses-m))
+                 (xa-air-opt-count-uses-blks blocks 0 nb (map))
+                 uses-m))
+           (ncbr (if (and (not (null cand)) (xa-air-opt-l-cbr-single-uses-p (cdr cand) nu))
+                   (put cbr-m bname (car cand))
+                   cbr-m)))
+      (xa-air-opt-l-build-pt-cbr-maps blocks (fx+ b 1) nb nu npt ncbr))))
 
 ;; Scans a predecessor for selected booleans and local constants; resolves the truth of the given edge argument.
 (def xa-air-opt-l-scan-pred-selects (insts i n def-m sel-m arg-op)
@@ -106715,10 +106697,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 ;; Orchestrates AIR-L passthrough and boolean-select conditional jump threading over a block vector.
 (def xa-air-opt-l-jump-thread-core (blocks)
   (let* ((nb (vec-len blocks))
-         (uses-m (if (xa-air-opt-l-has-cbr-cand-p blocks 0 nb)
-                   (xa-air-opt-count-uses-blks blocks 0 nb (map))
-                   nil))
-         (maps (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb uses-m (map) (map)))
+         (maps (xa-air-opt-l-build-pt-cbr-maps blocks 0 nb nil (map) (map)))
          (pt-m (car maps))
          (cbr-m (cdr maps)))
     (if (and (fx= (map-len pt-m) 0) (fx= (map-len cbr-m) 0))
@@ -106892,9 +106871,11 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
 (def xa-air-opt-gvn-def (dst facts)
   (list (xa-air-v-dst-name dst) (xa-air-v-dst-type dst) facts))
 
-;; Only predicate expressions take true/false facts from CFG edges.
-(def xa-air-opt-gvn-predicate-p (op)
-  (or (equal op "h.is") (equal op "h.null?") (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")))
+;; Copies an unchanged prefix into a reverse accumulator once GVN first edits a block.
+(def xa-air-opt-gvn-prefix (insts i end acc)
+  (if (fx>= i end)
+    acc
+    (xa-air-opt-gvn-prefix insts (fx+ i 1) end (cons (vec-ref insts i) acc))))
 
 ;; Reuses an available definition or materializes a predicate whose outcome is known on this path.
 (def xa-air-opt-gvn-insts (insts i n av subst tests acc chg hi valtbl)
@@ -106907,9 +106888,9 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (dsts (xa-air-inst-dsts ins))
            (facts (xa-air-inst-facts ins))
            (attrs (xa-air-inst-attrs ins))
-           (key (if (and (xa-air-opt-gvn-op-p op hi) (pairp dsts) (null (cdr dsts))
-                         (not (xa-air-v-has-fact-p facts "unique"))
-                         (not (xa-air-v-has-fact-p facts "young"))
+           (key (if (and (pairp dsts) (null (cdr dsts)) (xa-air-opt-gvn-op-p op hi)
+                         (or (null facts) (not (or (xa-air-v-has-fact-p facts "unique")
+                                                  (xa-air-v-has-fact-p facts "young"))))
                          (not (xa-air-opt-gvn-special-attrs-p attrs)))
                   (xa-air-opt-gvn-key op (xa-air-inst-args ins) hi valtbl)
                   nil))
@@ -106917,27 +106898,36 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (if (null key)
         (let ((next (if (and (fx> (map-len (vec-ref av 0)) 0) (xa-air-opt-gvn-barrier-p op attrs))
                        (xa-air-opt-pmap-empty)
-                       av)))
-          (xa-air-opt-gvn-insts insts (fx+ i 1) n next subst tests (cons ins acc) sub-chg hi valtbl))
+                       av))
+              (nacc (cond (chg (cons ins acc))
+                          (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
+                          (t nil))))
+          (xa-air-opt-gvn-insts insts (fx+ i 1) n next subst tests nacc sub-chg hi valtbl))
         (let* ((dst (car dsts))
                (name (xa-air-v-dst-name dst))
                (hit (get (vec-ref av 0) key))
-               (pred (xa-air-opt-gvn-predicate-p op))
+               (pred (if hi (or (equal op "h.is") (equal op "h.null?"))
+                          (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult"))))
                (known (if pred (nth 3 (get (vec-ref av 0) (cat "?" key))) nil)))
           (cond
             ((not (null known))
              (let ((src (xa-air-inst-src ins))
-                   (truth (eq known 'true)))
+                   (truth (eq known 'true))
+                   (prefix (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                (xa-air-opt-gvn-insts insts (fx+ i 1) n av subst (put tests name known)
                  (cons (if hi (xa-air-opt-h-b1-fold-inst dsts src attrs truth)
-                              (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) acc) t hi valtbl)))
+                              (xa-air-opt-l-b1-fold-inst dsts src attrs truth)) prefix) t hi valtbl)))
             ((and (pairp hit) (xa-air-type-eq-p (xa-air-v-dst-type dst) (nth 1 hit))
                   (or (null facts) (equal facts (nth 2 hit))))
              (xa-air-opt-gvn-insts insts (fx+ i 1) n av (put subst name (list 'var (car hit)))
-               tests acc t hi valtbl))
+               tests (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t hi valtbl))
             (t
-             (xa-air-opt-gvn-insts insts (fx+ i 1) n (xa-air-opt-pmap-put av key (xa-air-opt-gvn-def dst facts))
-               subst (if pred (put tests name key) tests) (cons ins acc) sub-chg hi valtbl))))))))
+             (let ((nacc (cond (chg (cons ins acc))
+                               (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
+                               (t nil))))
+               ;; Availability entries are always non-nil; don't probe the same key twice.
+               (xa-air-opt-gvn-insts insts (fx+ i 1) n (if (null hit) (xa-air-opt-pmap-add av key (xa-air-opt-gvn-def dst facts)) av)
+                 subst (if pred (put tests name key) tests) nacc sub-chg hi valtbl)))))))))
 
 ;; Applies branch outcome on just the corresponding edge, not when both arms go to the same block.
 (def xa-air-opt-gvn-in-edge (state bname)
@@ -107032,23 +107022,26 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
       (xa-air-opt-gvn-rpo (cdr rpo) blocks pred-m (put exit-m b (cons av br)) nsubst ntests nedits
         (or cfg-chg (not (eq nterm term))) hi valtbl))))
 
-;; Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed).
-(def xa-air-opt-gvn (blocks blkidx rpo-opt hi valtbl)
+;; Runs availability-driven GVN and returns (blocks changed cfg-changed rpo-pair).
+;; Keep any RPO rebuilt here for the following cleanup if GVN did not change edges.
+(def xa-air-opt-gvn (blocks blkidx rr-opt hi valtbl)
   (let ((nb (vec-len blocks)))
     (if (not (xa-air-opt-gvn-cands-blks-p blocks 0 nb 0 hi))
-      (list blocks nil nil)
-      (let* ((rpo (if (null rpo-opt) (car (xa-air-opt-blks-rpo blocks blkidx)) rpo-opt))
+      (list blocks nil nil rr-opt)
+      (let* ((rr-in (if (null rr-opt) (xa-air-opt-blks-rpo blocks blkidx) rr-opt))
+             (rpo (car rr-in))
              (pred-m (xa-air-opt-gvn-preds rpo blocks blkidx (map))))
         (if (null pred-m)
-          (list blocks nil nil)
+          (list blocks nil nil rr-in)
           (let* ((rr (xa-air-opt-gvn-rpo rpo blocks pred-m (map) (map) (map) (map) nil hi valtbl))
                  (subst (nth 0 rr))
                  (edits (nth 1 rr)))
             (if (fx= (map-len edits) 0)
-              (list blocks nil nil)
-              (let ((merged (xa-air-opt-h-merge-blks blocks 0 nb edits nil)))
+              (list blocks nil nil rr-in)
+              (let* ((merged (xa-air-opt-h-merge-blks blocks 0 nb edits nil))
+                     (cfg-chg (nth 2 rr)))
                 (list (if (fx= (map-len subst) 0) merged (xa-air-opt-apply-subst-blks merged 0 nb subst nil))
-                  t (nth 2 rr))))))))))
+                  t cfg-chg (if cfg-chg nil rr-in))))))))))
 
 ;; Public AIR-L Entry Points
 ;; Main AIR-L pipeline: strength reduction, jump threading, availability GVN, then pruning, DCE and allocation coalescing.
@@ -107063,9 +107056,9 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (nb (vec-len blocks0))
          (tr (if (fx<= nb 1) (cons sr-blks nil) (xa-air-opt-l-jump-thread-core sr-blks)))
          (rr0 (if (cdr tr) nil sr-rr))
-         (gv (xa-air-opt-gvn (car tr) blkidx0 (if (null rr0) nil (car rr0)) nil valtbl0))
+         (gv (xa-air-opt-gvn (car tr) blkidx0 rr0 nil valtbl0))
          (tr1 (if (nth 2 gv) (xa-air-opt-l-jump-thread-core (car gv)) (cons (car gv) nil)))
-         (pr (xa-air-opt-prune-unreachable-with-rpo (car tr1) blkidx0 (if (or (nth 2 gv) (cdr tr1)) nil rr0)))
+         (pr (xa-air-opt-prune-unreachable-with-rpo (car tr1) blkidx0 (if (cdr tr1) nil (nth 3 gv))))
          (dr (xa-air-opt-dce-with-rpo (nth 0 pr) (nth 1 pr) (nth 3 pr)))
          (cr (xa-air-opt-l-coalesce-blks (car dr) 0 (vec-len (car dr)) nil nil)))
     (cond
@@ -107242,6 +107235,20 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (fx= (xa-air-opt-st-count-op bad "h.clo.new") 1)
          (fx= (xa-air-opt-st-count-op mv "h.clo.new") 1)
          (fx= (xa-air-opt-st-count-op keep "h.clo.new") 1))))
+
+;; Checks that DCE preserves untouched vectors and copies a retained suffix in order after a deletion.
+(def xa-air-opt-st-dce-vector-p ()
+  (let* ((keep1 (xa-air-mk-inst '(("v1" "i64")) "l.add" '((imm-i 1) (imm-i 2)) nil nil nil))
+         (dead (xa-air-mk-inst '(("v2" "i64")) "l.add" '((imm-i 3) (imm-i 4)) nil nil nil))
+         (keep2 (xa-air-mk-inst '(("v3" "i64")) "l.add" '((imm-i 5) (imm-i 6)) nil nil nil))
+         (keep3 (xa-air-mk-inst '(("v4" "i64")) "l.add" '((imm-i 7) (imm-i 8)) nil nil nil))
+         (insts (vec keep1 dead keep2 keep3))
+         (uses (map "v1" 1 "v3" 1 "v4" 1))
+         (filtered (xa-air-opt-dce-filter-rev insts 3 uses nil nil))
+         (kept (xa-air-opt-dce-filter-rev insts 3 (put uses "v2" 1) nil nil)))
+    (and (equal (car filtered) (vec keep1 keep2 keep3))
+         (eq (car kept) insts)
+         (null (nth 2 kept)))))
 
 ;; End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 ;; inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
@@ -107783,6 +107790,7 @@ rR A64 $56:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (fn-eff-unpriv (if (xa-air-err-p eff-o) nil (xa-air-opt-st-find-fn (cdr eff-o) "f")))
          (checks
            (list
+             (xa-air-opt-st-check (xa-air-opt-st-dce-vector-p) "dce-vector-reuse")
              (xa-air-opt-st-check (not (null (car hver))) "h-verify")
              (xa-air-opt-st-check (and (not (null fn-hf)) (fx= (xa-air-opt-st-count-op fn-hf "h.check") 0)) "h-check-elided")
              (xa-air-opt-st-check (and (not (null fn-hf)) (fx= (vec-len (xa-air-fn-blocks fn-hf)) 3)) "h-dead-blk-pruned")

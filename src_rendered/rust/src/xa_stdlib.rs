@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -10,12 +10,12 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Derives a literal "(" without embedding raw unbalanced parens in Stage-0 source strings.
 pub fn xa_std_lparen() -> Val {
-    string_ref(format_sexp(vec![1]), 0)
+    string_ref("()", 0)
 }
 
 /// Derives a literal ")" without embedding raw unbalanced parens in Stage-0 source strings.
 pub fn xa_std_rparen() -> Val {
-    string_ref(format_sexp(vec![1]), 2)
+    string_ref("()", 1)
 }
 
 /// Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
@@ -151,19 +151,17 @@ pub fn xa_std_collect_list(cur: Val, acc: Val) -> Val {
     }
 }
 
-/// Pushes reversed list elements interleaved with spaces onto the formatter worklist so they emit in order.
+/// Pushes formatter jobs in print order; tag 2 emits a leading space before its datum.
 pub fn xa_std_push_rev_elems(relems: Val, stk: Val) -> Val {
     if relems.is_none() {
         stk
     } else {
         let itm = head(relems);
         let nxt = tail(relems);
-        let s1 = cons(cons(1, itm), stk);
         if nxt.is_none() {
-            s1
+            cons(cons(1, itm), stk)
         } else {
-            let s2 = cons(cons(0, " "), s1);
-            xa_std_push_rev_elems(nxt, s2)
+            xa_std_push_rev_elems(nxt, cons(cons(2, itm), stk))
         }
     }
 }
@@ -193,8 +191,8 @@ pub fn xa_std_fmt_pair_tail(tail_2: Val, stk: Val) -> Val {
     }
 }
 
-/// Iterative stack machine (tag 0 = raw text, tag 1 = datum) that formats nested S-expressions
-/// without call-stack recursion, delegating unknown runtime handles to builtin format-sexp.
+/// Iterative formatter worklist: raw text (0), datum (1), or space then datum (2).
+/// Unknown runtime handles use builtin format-sexp.
 pub fn xa_std_fmt_loop(stk: Val, out: Val, lp: Val, rp: Val) -> Val {
     if stk.is_none() {
         xa_std_join_rev(out)
@@ -203,20 +201,21 @@ pub fn xa_std_fmt_loop(stk: Val, out: Val, lp: Val, rp: Val) -> Val {
         let rem = tail(stk);
         let tag = head(top);
         let item = tail(top);
+        let out1 = (if (tag == 2) { cons(" ", out) } else { out });
         if (tag == 0) {
-            xa_std_fmt_loop(rem, cons(item, out), lp, rp)
+            xa_std_fmt_loop(rem, cons(item, out1), lp, rp)
         } else if item.is_none() {
-            xa_std_fmt_loop(rem, cons("nil", out), lp, rp)
+            xa_std_fmt_loop(rem, cons("nil", out1), lp, rp)
         } else if symbolp(item) {
-            xa_std_fmt_loop(rem, cons(xa_std_sym_repr(item.to_string()), out), lp, rp)
+            xa_std_fmt_loop(rem, cons(xa_std_sym_repr(item.to_string()), out1), lp, rp)
         } else if numberp(item) {
-            xa_std_fmt_loop(rem, cons(item.to_string(), out), lp, rp)
+            xa_std_fmt_loop(rem, cons(item.to_string(), out1), lp, rp)
         } else if stringp(item) {
-            xa_std_fmt_loop(rem, cons(xa_std_escape_str(item), out), lp, rp)
+            xa_std_fmt_loop(rem, cons(xa_std_escape_str(item), out1), lp, rp)
         } else if pairp(item) {
-            xa_std_fmt_pair(item, rem, out, lp, rp)
+            xa_std_fmt_pair(item, rem, out1, lp, rp)
         } else {
-            xa_std_fmt_loop(rem, cons(format_sexp(item), out), lp, rp)
+            xa_std_fmt_loop(rem, cons(format_sexp(item), out1), lp, rp)
         }
     }
 }
@@ -441,40 +440,28 @@ pub fn xa_std_is_ws(cc: Val) -> Val {
     ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
 }
 
-/// Recognizes bytes that terminate an unquoted atom (whitespace, parens, ';', quotes, ',', '`').
+/// Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
+/// 9, 10, 13, 32, 34, 39, 40, 41, 44, 59; backtick (96) is outside fixnum-mask range.
 pub fn xa_std_is_delim(cc: Val) -> Val {
-    if al_truthy(xa_std_is_ws(cc)) {
-        true
-    } else {
-        ((cc == 40) || ((cc == 41) || ((cc == 59) || ((cc == 34) || ((cc == 39) || ((cc == 44) || (cc == 96)))))))
-    }
+    (((cc < 60) && (!(((576482214255011328 >> (cc & 63)) & 1) == 0))) || (cc == 96))
 }
 
 /// Advances past a ';' line comment up to (without consuming) the terminating LF or EOF.
 pub fn xa_std_skip_comment(s: Val, idx: Val, n: Val) -> Val {
-    if (idx >= n) {
-        idx
+    let end = string_find(s, "\n", idx);
+    if (end < 0) {
+        n
     } else {
-        let cc = char_code(string_ref(s, idx));
-        if (cc == 10) {
-            idx
-        } else {
-            xa_std_skip_comment(s, (idx + 1), n)
-        }
+        end
     }
 }
 
-/// Scans forward to the next delimiter or EOF to bound an unquoted atom token.
+/// Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
 pub fn xa_std_scan_atom(s: Val, idx: Val, n: Val) -> Val {
-    if (idx >= n) {
+    if ((idx >= n) || al_truthy(xa_std_is_delim(al_at(s, idx)))) {
         idx
     } else {
-        let cc = char_code(string_ref(s, idx));
-        if al_truthy(xa_std_is_delim(cc)) {
-            idx
-        } else {
-            xa_std_scan_atom(s, (idx + 1), n)
-        }
+        xa_std_scan_atom(s, al_wrap((idx + 1)), n)
     }
 }
 
@@ -533,71 +520,69 @@ pub fn xa_std_scan_str_esc(s: Val, idx: Val, n: Val, acc: Val, term: Val) -> Val
     xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
 }
 
-/// Tail-recursive lexer returning (t . tokens) or (nil . msg); token kinds: 1=(, 2=), 3=quote prefix, 4=str, 5=atom, 6=#(, 7=|sym|.
-pub fn xa_std_tok_loop(s: Val, idx: Val, n: Val, acc: Val) -> Val {
+/// Slices one delimited token with no temporary chunk list on the common unescaped path.
+pub fn xa_std_read_delimited(s: Val, idx: Val, n: Val, term: Val) -> Val {
+    let end = xa_std_scan_run(s, idx, n, term);
+    if (end >= n) {
+        xa_std_unclosed_token(term)
+    } else if (al_at(s, end) == term) {
+        cons(al_wrap((end + 1)), (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (al_wrap((end + 1)) >= n) {
+        xa_std_unclosed_token(term)
+    } else {
+        xa_std_scan_str_esc(s, end, n, (if (end > idx) { vec![(&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)] } else { None }), term)
+    }
+}
+
+/// Reads one string token, preserving its case and bytes.
+pub fn xa_std_tok_str(s: Val, idx: Val, n: Val) -> Val {
+    xa_std_read_delimited(s, idx, n, 34)
+}
+
+/// Reads one bar symbol token; the caller interns the text after a successful read.
+pub fn xa_std_tok_bar(s: Val, idx: Val, n: Val) -> Val {
+    xa_std_read_delimited(s, idx, n, 124)
+}
+
+/// Advances from the start of a comment's body to EOF or the next line.
+pub fn xa_std_tok_comment(s: Val, idx: Val, n: Val) -> Val {
+    let end = xa_std_skip_comment(s, idx, n);
+    if (end < n) {
+        al_wrap((end + 1))
+    } else {
+        n
+    }
+}
+
+/// Selects the same diagnostic at EOF whether or not the token contained escapes.
+pub fn xa_std_unclosed_token(term: Val) -> Val {
+    cons(None, (if (term == 34) { "Unterminated string literal" } else { "Unterminated |symbol|" }))
+}
+
+/// Checks the suffix for lexical errors, which take precedence over an earlier structural error.
+/// Kept under the tokenizer's name so an older compiler can bootstrap this stdlib.
+pub fn xa_std_tok_loop(s: Val, idx: Val, n: Val, msg: Val) -> Val {
     if (idx >= n) {
-        cons(true, reverse(acc))
+        vec![sym("err"), msg]
     } else {
-        let cc = char_code(string_ref(s, idx));
-        if al_truthy(xa_std_is_ws(cc)) {
-            xa_std_tok_loop(s, (idx + 1), n, acc)
-        } else if (cc == 59) {
-            xa_std_tok_comment(s, (idx + 1), n, acc)
-        } else if ((cc == 35) && ((idx + 1) < n) && (char_code(string_ref(s, (idx + 1))) == 40)) {
-            xa_std_tok_loop(s, (idx + 2), n, cons(cons(6, None), acc))
-        } else if (cc == 40) {
-            xa_std_tok_loop(s, (idx + 1), n, cons(cons(1, None), acc))
-        } else if (cc == 41) {
-            xa_std_tok_loop(s, (idx + 1), n, cons(cons(2, None), acc))
-        } else if (cc == 39) {
-            xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quote")), acc))
-        } else if (cc == 96) {
-            xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("quasiquote")), acc))
-        } else if (cc == 44) {
-            if (((idx + 1) < n) && (char_code(string_ref(s, (idx + 1))) == 64)) {
-                xa_std_tok_loop(s, (idx + 2), n, cons(cons(3, sym("unquote-splicing")), acc))
+        let cc = al_at(s, idx);
+        let next = al_wrap((idx + 1));
+        if (cc == 59) {
+            xa_std_tok_loop(s, xa_std_skip_comment(s, next, n), n, msg)
+        } else if ((cc == 34) || (cc == 124)) {
+            let tok = xa_std_read_delimited(s, next, n, cc);
+            if head(tok).is_none() {
+                vec![sym("err"), tail(tok)]
             } else {
-                xa_std_tok_loop(s, (idx + 1), n, cons(cons(3, sym("unquote")), acc))
+                xa_std_tok_loop(s, head(tok), n, msg)
             }
-        } else if (cc == 34) {
-            xa_std_tok_str(s, (idx + 1), n, acc)
-        } else if (cc == 124) {
-            xa_std_tok_bar(s, (idx + 1), n, acc)
+        } else if ((cc == 44) && (next < n) && (al_at(s, next) == 64)) {
+            xa_std_tok_loop(s, al_wrap((next + 1)), n, msg)
+        } else if al_truthy(xa_std_is_delim(cc)) {
+            xa_std_tok_loop(s, next, n, msg)
         } else {
-            let end = xa_std_scan_atom(s, idx, n);
-            let atm = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            xa_std_tok_loop(s, end, n, cons(cons(5, atm), acc))
+            xa_std_tok_loop(s, xa_std_scan_atom(s, next, n), n, msg)
         }
-    }
-}
-
-/// Skips a ';' comment line and tail-calls back into the tokenizer loop.
-pub fn xa_std_tok_comment(s: Val, idx: Val, n: Val, acc: Val) -> Val {
-    let endc = xa_std_skip_comment(s, idx, n);
-    xa_std_tok_loop(s, endc, n, acc)
-}
-
-/// Reads a double-quoted string literal into a kind-4 token and resumes tokenization.
-pub fn xa_std_tok_str(s: Val, idx: Val, n: Val, acc: Val) -> Val {
-    let res = xa_std_scan_str(s, idx, n, None, 34);
-    let nidx = head(res);
-    let sv = tail(res);
-    if nidx.is_none() {
-        cons(None, sv)
-    } else {
-        xa_std_tok_loop(s, nidx, n, cons(cons(4, sv), acc))
-    }
-}
-
-/// |name| symbol literal (token kind 7): same escapes as a string, terminated by an unescaped bar.
-pub fn xa_std_tok_bar(s: Val, idx: Val, n: Val, acc: Val) -> Val {
-    let res = xa_std_scan_str(s, idx, n, None, 124);
-    let nidx = head(res);
-    let sv = tail(res);
-    if nidx.is_none() {
-        cons(None, sv)
-    } else {
-        xa_std_tok_loop(s, nidx, n, cons(cons(7, sv), acc))
     }
 }
 
@@ -669,21 +654,28 @@ pub fn xa_std_fl_lit_p(s: Val) -> Val {
     }
 }
 
-/// Converts an atom token into nil, t, integer, f64, the bare '.' dot sentinel, or an interned symbol.
-pub fn xa_std_parse_atom(s: Val) -> Val {
-    let low = string_downcase(s);
-    if (low == "nil") {
-        None
-    } else if (low == "t") {
-        true
-    } else if al_truthy(xa_std_is_int_str(s)) {
-        (s as i64)
-    } else if al_truthy(xa_std_fl_lit_p(s)) {
-        xa_std_f64_parse(s)
-    } else if (s == ".") {
+/// Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
+    let n = al_wrap((end - idx));
+    if ((n == 1) && (cc == 46)) {
         xa_std_dot_marker()
+    } else if ((n == 1) && ((cc == 116) || (cc == 84))) {
+        true
     } else {
-        string_to_symbol(s)
+        let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if ((cc == 45) || ((cc == 43) || ((cc >= 48) && (cc <= 57)))) {
+            if al_truthy(xa_std_is_int_str(text)) {
+                (text as i64)
+            } else if al_truthy(xa_std_fl_lit_p(text)) {
+                xa_std_f64_parse(text)
+            } else {
+                string_to_symbol(text)
+            }
+        } else if ((n == 3) && ((cc == 110) || (cc == 78)) && (string_downcase(text) == "nil")) {
+            None
+        } else {
+            string_to_symbol(text)
+        }
     }
 }
 
@@ -753,106 +745,107 @@ pub fn xa_std_close_list(ritems: Val) -> Val {
     }
 }
 
-/// Closes a #(...) frame into (t . vec), returning (nil . msg) on dotted-pair syntax inside vector literals.
-pub fn xa_std_close_vec(ritems: Val) -> Val {
-    if al_truthy(xa_std_dot_penult_p(ritems)) {
-        cons(None, "Dotted pair syntax not allowed inside vector literal")
+/// Closes a vector after the caller has rejected dotted-pair syntax.
+pub fn xa_std_close_vec(items: Val) -> Val {
+    apply(vec, xa_std_fix_dots(items, None))
+}
+
+/// Constructs the active frame's value after its delimiter and prefixes have been checked.
+pub fn xa_std_close_frame(kind: Val, items: Val) -> Val {
+    if (kind == 2) {
+        xa_std_close_vec(items)
     } else {
-        cons(true, apply(vec, xa_std_fix_dots(ritems, None)))
+        xa_std_close_list(items)
     }
 }
 
-/// Dispatches closing of a completed delimiter frame to vector (fkind 2) or list construction, returning (t . val) or (nil . msg).
-pub fn xa_std_close_frame(fkind: Val, ritems: Val) -> Val {
-    if (fkind == 2) {
-        xa_std_close_vec(ritems)
-    } else {
-        cons(true, xa_std_close_list(ritems))
-    }
-}
-
-/// Applies pending quote prefixes (neutralizing a quoted dot), pushes the datum onto the top frame, and clears quotes.
-pub fn xa_std_attach(val: Val, stk: Val, kstk: Val, qstk: Val, toks: Val) -> Val {
-    let qc = head(qstk);
-    let w = xa_std_wrap_quotes((if qc.is_none() { val } else { xa_std_undot(val) }), qc);
-    let nstk = cons(cons(w, head(stk)), tail(stk));
-    let nqstk = cons(None, tail(qstk));
-    xa_std_parse_loop(toks, nstk, kstk, nqstk)
-}
-
-/// Finalizes parsing at EOF, returning #(err msg) on unclosed delimiters/dangling quotes or #(ok forms).
-pub fn xa_std_parse_end(stk: Val, qstk: Val) -> Val {
-    if (pairp(tail(stk)) || (!head(qstk).is_none())) {
+/// Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
+pub fn xa_std_parse_end(items: Val, pfx: Val, parents: Val) -> Val {
+    if ((!parents.is_none()) || (!pfx.is_none())) {
         vec![sym("err"), "Unclosed '(' or '#(' or dangling quote"]
     } else {
-        vec![sym("ok"), xa_std_fix_dots(head(stk), None)]
+        vec![sym("ok"), xa_std_fix_dots(items, None)]
     }
 }
 
-/// Iterative shift-reduce parser tracking nested frames (stk), frame kinds (kstk), and quote stacks (qstk).
-pub fn xa_std_parse_loop(toks: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
-    if toks.is_none() {
-        xa_std_parse_end(stk, qstk)
+/// Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+pub fn xa_std_attach(val: Val, s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val) -> Val {
+    let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(xa_std_undot(val), pfx) });
+    xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
+}
+
+/// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+pub fn xa_std_parse_rparen(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val) -> Val {
+    if parents.is_none() {
+        xa_std_tok_loop(s, idx, n, "Unexpected ')'")
+    } else if (!pfx.is_none()) {
+        xa_std_tok_loop(s, idx, n, "Dangling quote before ')'")
+    } else if ((kind == 2) && al_truthy(xa_std_dot_penult_p(items))) {
+        xa_std_tok_loop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
     } else {
-        let tok = head(toks);
-        let rem = tail(toks);
-        let kind = head(tok);
-        let val = tail(tok);
-        if (kind == 3) {
-            xa_std_parse_loop(rem, stk, kstk, cons(cons(val, head(qstk)), tail(qstk)))
-        } else if (kind == 1) {
-            xa_std_parse_loop(rem, cons(None, stk), cons(1, kstk), cons(None, qstk))
-        } else if (kind == 6) {
-            xa_std_parse_loop(rem, cons(None, stk), cons(2, kstk), cons(None, qstk))
-        } else if (kind == 2) {
-            xa_std_parse_rparen(rem, stk, kstk, qstk)
-        } else if (kind == 4) {
-            xa_std_attach(val, stk, kstk, qstk, rem)
-        } else if (kind == 7) {
-            xa_std_attach(string_to_symbol(val), stk, kstk, qstk, rem)
+        let val = xa_std_close_frame(kind, items);
+        let parent = head(parents);
+        let head_2 = head(parent);
+        xa_std_attach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents))
+    }
+}
+
+/// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+pub fn xa_std_parse_delimited(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val, cc: Val) -> Val {
+    let tok = (if (cc == 124) { xa_std_tok_bar(s, idx, n) } else { xa_std_tok_str(s, idx, n) });
+    if head(tok).is_none() {
+        vec![sym("err"), tail(tok)]
+    } else {
+        xa_std_attach((if (cc == 124) { string_to_symbol(tail(tok)) } else { tail(tok) }), s, head(tok), n, items, pfx, kind, parents)
+    }
+}
+
+/// Reads directly into reversed frame elements instead of building and then walking a token list.
+pub fn xa_std_parse_loop(s: Val, idx: Val, n: Val, items: Val, pfx: Val, kind: Val, parents: Val) -> Val {
+    if (idx >= n) {
+        xa_std_parse_end(items, pfx, parents)
+    } else {
+        let cc = al_at(s, idx);
+        let next = al_wrap((idx + 1));
+        if al_truthy(xa_std_is_ws(cc)) {
+            xa_std_parse_loop(s, next, n, items, pfx, kind, parents)
+        } else if (cc == 40) {
+            xa_std_parse_loop(s, next, n, None, None, 1, cons(cons(cons(kind, items), pfx), parents))
+        } else if (cc == 41) {
+            xa_std_parse_rparen(s, next, n, items, pfx, kind, parents)
+        } else if (cc == 59) {
+            xa_std_parse_loop(s, xa_std_skip_comment(s, next, n), n, items, pfx, kind, parents)
+        } else if ((cc == 35) && (next < n) && (al_at(s, next) == 40)) {
+            xa_std_parse_loop(s, al_wrap((next + 1)), n, None, None, 2, cons(cons(cons(kind, items), pfx), parents))
+        } else if (cc == 39) {
+            xa_std_parse_loop(s, next, n, items, cons(sym("quote"), pfx), kind, parents)
+        } else if (cc == 96) {
+            xa_std_parse_loop(s, next, n, items, cons(sym("quasiquote"), pfx), kind, parents)
+        } else if (cc == 44) {
+            if ((next < n) && (al_at(s, next) == 64)) {
+                xa_std_parse_loop(s, al_wrap((next + 1)), n, items, cons(sym("unquote-splicing"), pfx), kind, parents)
+            } else {
+                xa_std_parse_loop(s, next, n, items, cons(sym("unquote"), pfx), kind, parents)
+            }
+        } else if ((cc == 34) || (cc == 124)) {
+            xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc)
         } else {
-            let atom = xa_std_parse_atom(val);
-            xa_std_attach(atom, stk, kstk, qstk, rem)
+            let end = xa_std_scan_atom(s, next, n);
+            let val = xa_std_parse_atom(s, idx, end, cc);
+            let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(xa_std_undot(val), pfx) });
+            xa_std_parse_loop(s, end, n, cons(v, items), None, kind, parents)
         }
     }
 }
 
-/// Closes the innermost list/vector frame on ')', returning #(err msg) on unmatched ')', dangling quotes, or dotted vectors.
-pub fn xa_std_parse_rparen(rem: Val, stk: Val, kstk: Val, qstk: Val) -> Val {
-    if tail(stk).is_none() {
-        vec![sym("err"), "Unexpected ')'"]
-    } else if (!head(qstk).is_none()) {
-        vec![sym("err"), "Dangling quote before ')'"]
-    } else {
-        let closed = xa_std_close_frame(head(kstk), head(stk));
-        if head(closed).is_none() {
-            vec![sym("err"), tail(closed)]
-        } else {
-            xa_std_attach(tail(closed), tail(stk), tail(kstk), tail(qstk), rem)
-        }
-    }
-}
-
-/// Pure non-trapping reader core shared by parse-lisp and try-parse-lisp, skipping an optional line-0 `#!` shebang and returning #(ok forms) or #(err msg) on syntax faults.
+/// Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 pub fn xa_std_parse_lisp_try(src: Val) -> Val {
     let n = src.len();
-    let start = (if ((n >= 2) && (char_code(string_ref(src, 0)) == 35) && (char_code(string_ref(src, 1)) == 33)) { {
-    let nl = xa_std_skip_comment(src, 2, n);
-    if (nl < n) {
-        (nl + 1)
-    } else {
-        n
-    }
-} } else { 0 });
-    let tres = xa_std_tok_loop(src, start, n, None);
-    if head(tres).is_none() {
-        vec![sym("err"), tail(tres)]
-    } else {
-        xa_std_parse_loop(tail(tres), vec![None], vec![0], vec![None])
-    }
+    let start = (if ((n >= 2) && al_truthy(string_eq_at(src, 0, "#!"))) { xa_std_tok_comment(src, 2, n) } else { 0 });
+    xa_std_parse_loop(src, start, n, None, None, 0, None)
 }
 
-/// Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions.
+/// Tail-recursive Lisp reader that raises the shared reader's syntax diagnostic.
 pub fn xa_std_parse_lisp(src: Val) -> Val {
     let r = xa_std_parse_lisp_try(src);
     if al_eq(r[0], sym("ok")) {
@@ -866,9 +859,9 @@ pub fn xa_std_parse_lisp(src: Val) -> Val {
 /// A plain symbol prints as its name. A name that is empty, "nil", integer-like (xa-std-is-int-str), float-like (xa-std-fl-lit-p), ".",
 /// starts with "#", or contains whitespace / ( ) ; ' " ` , | \ prints as |name| with "|" and "\" escaped
 /// as \| and \\ (every other byte raw). Both readers read |...| (at the start of a token) as that symbol.
-/// Tests whether a byte code cannot appear unescaped in a bare symbol (whitespace, delimiters, '|', '\').
+/// Tests whether a byte requires bar quoting, using the same delimiter set as the reader.
 pub fn xa_std_sym_bad_char(cc: Val) -> Val {
-    ((cc == 32) || ((cc == 9) || ((cc == 10) || ((cc == 13) || ((cc == 40) || ((cc == 41) || ((cc == 59) || ((cc == 39) || ((cc == 34) || ((cc == 96) || ((cc == 44) || ((cc == 124) || (cc == 92)))))))))))))
+    al_or(xa_std_is_delim(cc), || ((cc == 124) || (cc == 92)))
 }
 
 /// Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
@@ -882,24 +875,11 @@ pub fn xa_std_sym_scan(s: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Decides whether a symbol must print with |...| so parse-lisp reads it back as the same symbol.
+/// Decides whether a symbol must print with bars to round-trip as a symbol.
 pub fn xa_std_sym_needs_bar(s: Val) -> Val {
     let n = s.len();
-    if (n == 0) {
-        true
-    } else if (s == "nil") {
-        true
-    } else if (s == ".") {
-        true
-    } else if (al_at(s, 0) == 35) {
-        true
-    } else if al_truthy(xa_std_is_int_str(s)) {
-        true
-    } else if al_truthy(xa_std_fl_lit_p(s)) {
-        true
-    } else {
-        xa_std_sym_scan(s, 0, n)
-    }
+    let cc = (if (n == 0) { 0 } else { al_at(s, 0) });
+    (if (n == 0) { true } else { (if (cc == 35) { true } else { (if ((cc == 46) && (n == 1)) { true } else { (if (s == "nil") { true } else { al_or((if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) { al_or(xa_std_is_int_str(s), || xa_std_fl_lit_p(s)) } else { None }), || xa_std_sym_scan(s, 0, n)) }) }) }) })
 }
 
 /// Scans ahead inside a bar-quoted symbol name to the next '|' or '\' requiring a backslash escape.

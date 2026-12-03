@@ -28,7 +28,6 @@
 (type xal-IdxObjPair (pair i64 vec))
 (type xal-StrAnyPair (pair str any))
 (type xal-StrV256 (vec (vec str)))
-(type xal-IntV256 (vec (vec i64)))
 
 ;;; ============================================================================
 ;;; 1. Basic List, Numeric, Byte, Padding & Path Helpers
@@ -182,31 +181,23 @@
           (error "Relocation symbol index out of bounds")
           (at blk lo))))))
 
-;; Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector.
-(def xal-u64bin-to-v256-loop ((bin str) (pos i64) (n i64) (acc xal-IntList)) -> xal-IntV256
-  (if (fx>= pos n)
-    (xal-list-to-v256 (reverse acc))
-    (xal-u64bin-to-v256-loop bin (fx+ pos 8) n (cons (xal-read-u64-at bin pos) acc))))
-
-;; Unpack a packed u64 address table binary into an O(1) 256-way vector.
-(def xal-u64bin-to-v256 ((bin str)) -> xal-IntV256
-  (let ((n (len bin)))
-    (cond
-      ((not (fx= (fxand n 7) 0)) (error "Truncated u64 table"))
-      ((fx= n 0) #())
-      (t (xal-u64bin-to-v256-loop bin 0 n nil)))))
-
 ;;; String comparison & 100% tail-recursive natural bottom-up merge sort
-;; Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
-(def xal-str-cmp-loop ((a str) (b str) (i i64) (lim i64)) -> i64
+;; Compare bytes from the first nonmatching word or the remaining short suffix.
+(def xal-str-cmp-byte-loop ((a str) (b str) (i i64) (lim i64)) -> i64
   (if (fx>= i lim)
     0
     (let ((ca (at a i))
           (cb (at b i)))
       (cond
-        ((fx= ca cb) (xal-str-cmp-loop a b (fx+ i 1) lim))
+        ((fx= ca cb) (xal-str-cmp-byte-loop a b (fx+ i 1) lim))
         ((fx< ca cb) -1)
         (t 1)))))
+
+;; Skip equal four-byte chunks of shared prefixes without changing byte order on a mismatch.
+(def xal-str-cmp-loop ((a str) (b str) (i i64) (lim i64)) -> i64
+  (if (and (fx<= (fx+ i 4) lim) (fx= (bytes-u32-at a i) (bytes-u32-at b i)))
+    (xal-str-cmp-loop a b (fx+ i 4) lim)
+    (xal-str-cmp-byte-loop a b i lim)))
 
 ;; Return true if string a is lexicographically less than string b.
 (def xal-str< ((a str) (b str)) -> bool
@@ -501,13 +492,6 @@
       nil
       (xal-read-input path))))
 
-;; Read a non-directory file directly without !try for !actors worker contexts.
-(def xal-read-regular-notry ((path str)) !fs-ro
-  (let ((st (sys-stat path)))
-    (if (or (null st) (nth 3 st))
-      nil
-      (xal-read-input-notry path))))
-
 ;;; Returns the file bytes only if a valid tag for exactly these bytes exists; else nil.
 (def xal-read-authentic ((key str) (path str)) (!fs-ro !try)
   (let ((data (xal-read-regular path))
@@ -519,8 +503,8 @@
 
 ;; Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch.
 (def xal-read-authentic-notry ((key str) (path str)) !fs-ro
-  (let ((data (xal-read-regular-notry path))
-        (mac (xal-read-regular-notry (xal-mac-path path))))
+  (let ((data (xal-read-input-notry path))
+        (mac (xal-read-input-notry (xal-mac-path path))))
     (if (and (not (null data)) (not (null mac)) (fx= (len mac) 32)
              (equal mac (hmac-sha256 key (xal-mac-msg path data))))
       data
@@ -1339,38 +1323,31 @@
         (bytes-u32 ute-u32)
         obj-id init-s tb gb mb cb td gd md cd tr cr rs ex xc ue uc ce cc bt))))
 
-;; Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload.
+;; Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+(def xal-btbl-field-end ((bin str) (pos i64) (n i64) (clen i64) (need i64)) -> i64
+  (let ((p1 (fx+ pos 4)))
+    (if (fx> p1 n)
+      -1
+      (let ((off (bytes-u32-at bin pos)))
+        (cond
+          ((fx= off 4294967295)
+           (let ((p2 (fx+ p1 4)))
+             (if (fx> p2 n)
+               -1
+               (let ((end (fx+ p2 (bytes-u32-at bin p1))))
+                 (if (fx<= end n) end -1)))))
+          ((fx<= (fx+ off need) clen) p1)
+          (t -1))))))
+
+;; Validate packed BTBL framing and local .cdata bounds before exposing an XAO7 payload.
 (def xal-validate-btbl-bin ((bin str) (pos i64) (n i64) (clen i64)) -> bool
-  (cond
-    ((fx= pos n) t)
-    ((fx> (fx+ pos 4) n) nil)
-    (t
-     (let ((o1 (xal-read-u32-at bin pos)))
-       (bind (ok1 p1)
-         (cond
-           ((fx= o1 4294967295)
-            (if (fx> (fx+ pos 8) n)
-              (values nil 0)
-              (let* ((sl (xal-read-u32-at bin (fx+ pos 4)))
-                     (np (fx+ pos (fx+ 8 sl))))
-                (if (and (fx>= sl 0) (fx<= np n)) (values t np) (values nil 0)))))
-           ((and (fx>= o1 0) (fx<= (fx+ o1 16) clen)) (values t (fx+ pos 4)))
-           (t (values nil 0)))
-         (if (or (not ok1) (fx> (fx+ p1 4) n))
-           nil
-           (let ((o2 (xal-read-u32-at bin p1)))
-             (cond
-               ((fx= o2 4294967295)
-                (if (fx> (fx+ p1 8) n)
-                  nil
-                  (let* ((sl2 (xal-read-u32-at bin (fx+ p1 4)))
-                         (np2 (fx+ p1 (fx+ 8 sl2))))
-                    (if (and (fx>= sl2 0) (fx<= np2 n))
-                      (xal-validate-btbl-bin bin np2 n clen)
-                      nil))))
-               ((and (fx>= o2 0) (fx<= (fx+ o2 1) clen))
-                (xal-validate-btbl-bin bin (fx+ p1 4) n clen))
-               (t nil)))))))))
+  (if (fx= pos n)
+    t
+    (let ((p1 (xal-btbl-field-end bin pos n clen 16)))
+      (if (fx< p1 0)
+        nil
+        (let ((p2 (xal-btbl-field-end bin p1 n clen 1)))
+          (and (fx>= p2 0) (xal-validate-btbl-bin bin p2 n clen)))))))
 
 ;; Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
 (def xal-decode-xao2 ((raw str))
@@ -3883,30 +3860,33 @@
          (more (if (fx> tot 20) (cat " (+" (str (fx- tot 20)) " more)") "")))
     (bytes-concat (list "Unresolved symbols (" (str tot) "): " prev more))))
 
-;;; Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
-;; Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
-(def xal-resolve-target ((tc i64) (base-vas (vec i64)) (vas-v256 xal-IntV256))
-  (if (fx>= tc 2147483648)
-    (let ((bva (at base-vas (fxand (fxshr tc 29) 3))))
-      (if (fx= bva 0)
-        nil
-        (fx+ bva (fxand tc 536870911))))
-    (xal-v256-ref vas-v256 tc)))
+;;; Pass 2b: Per-object and split-slice relocation patching (local bit31 or packed external VA index)
+;; Resolve a local relocation from its section VA, or index the packed external VA table directly.
+(def xal-resolve-target ((tc i64) (base-vas (vec i64)) (vas-bin str))
+  (cond
+    ((fx>= tc 2147483648)
+     (let ((bva (at base-vas (fxand (fxshr tc 29) 3))))
+       (if (fx= bva 0)
+         nil
+         (fx+ bva (fxand tc 536870911)))))
+    ((fx< tc (fxshr (len vas-bin) 3)) (bytes-u64-at vas-bin (fxshl tc 3)))
+    (t (error "Relocation symbol index out of bounds"))))
 
 ;; Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks.
-(def xal-patch-text-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-v256 xal-IntV256) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
+(def xal-patch-text-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-bin str) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
   (if (fx>= pos rend)
     (let ((c2 (if (fx< prev tlim) (cons (sub tbytes prev tlim) chunks) chunks)))
       (vec (bytes-concat (reverse c2)) nil))
-    (let* ((rel-off (xal-read-u32-at rel-bin pos))
-           (tc (xal-read-u32-at rel-bin (fx+ pos 4))))
+    ;; The XAO7 decoder and XAO1 packer guarantee 8-byte records; the primitive still checks bounds.
+    (let* ((rel-off (bytes-u32-at rel-bin pos))
+           (tc (bytes-u32-at rel-bin (fx+ pos 4))))
       (cond
         ((or (fx< rel-off 0) (fx> (fx+ rel-off 4) tlim))
          (vec nil (cat "Object " obj-id ": TEXT_REL32 offset out of range")))
         ((fx< rel-off prev)
          (vec nil (cat "Object " obj-id ": overlapping or unsorted TEXT_REL32")))
         (t
-         (let ((tva (xal-resolve-target tc base-vas vas-v256)))
+         (let ((tva (xal-resolve-target tc base-vas vas-bin)))
            (if (null tva)
              (vec nil (cat "Object " obj-id ": local relocation targets unallocated section"))
              (let ((rel (fx- tva (fx+ text-va (fx+ rel-off 4)))))
@@ -3914,15 +3894,15 @@
                  (vec nil (cat "Object " obj-id ": TEXT_REL32 overflow"))
                  (let* ((c1 (if (fx> rel-off prev) (cons (sub tbytes prev rel-off) chunks) chunks))
                         (c2 (cons (bytes-u32 rel) c1)))
-                   (xal-patch-text-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-v256 (fx+ rel-off 4) c2 obj-id)))))))))))
+                   (xal-patch-text-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin (fx+ rel-off 4) c2 obj-id)))))))))))
 
 ;; Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice.
-(def xal-patch-text-a64-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-v256 xal-IntV256) (a64-cfg vec) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
+(def xal-patch-text-a64-loop ((tbytes str) (tlim i64) (text-va i64) (rel-bin str) (pos i64) (rend i64) (base-vas (vec i64)) (vas-bin str) (a64-cfg vec) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
   (if (fx>= pos rend)
     (let ((c2 (if (fx< prev tlim) (cons (sub tbytes prev tlim) chunks) chunks)))
       (vec (bytes-concat (reverse c2)) nil))
-    (let* ((raw-off (xal-read-u32-at rel-bin pos))
-           (tc (xal-read-u32-at rel-bin (fx+ pos 4)))
+    (let* ((raw-off (bytes-u32-at rel-bin pos))
+           (tc (bytes-u32-at rel-bin (fx+ pos 4)))
            (kind (fxand (fxshr raw-off 29) 7))
            (rel-off (fxand raw-off 536870911))
            (rsize (if (fx>= kind 2) 8 4)))
@@ -3936,7 +3916,7 @@
         ((fx< rel-off prev)
          (vec nil (cat "Object " obj-id ": overlapping or unsorted AArch64 text relocation")))
         (t
-         (let ((tva (xal-resolve-target tc base-vas vas-v256)))
+         (let ((tva (xal-resolve-target tc base-vas vas-bin)))
            (if (null tva)
              (vec nil (cat "Object " obj-id ": local relocation targets unallocated section"))
              (let ((pc (fx+ text-va rel-off))
@@ -3959,7 +3939,7 @@
                           (let* ((base-op (if (fx= kind 0) 2483027968 335544320))
                                  (word (fxor base-op (fxand (fxshr delta 2) 67108863)))
                                  (c2 (cons (bytes-u32 word) c1)))
-                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-v256 a64-cfg (fx+ rel-off 4) c2 obj-id)))))))
+                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin a64-cfg (fx+ rel-off 4) c2 obj-id)))))))
                  ((fx= kind 2)
                   (let* ((w0 (xal-read-u32-at tbytes rel-off))
                          (w1 (xal-read-u32-at tbytes (fx+ rel-off 4)))
@@ -3979,30 +3959,31 @@
                                  (lo12 (fxand tva 4095))
                                  (add-w (fxor 2432696320 (fxor (fxshl lo12 10) (fxor (fxshl rd 5) rd))))
                                  (c2 (cons (cat (bytes-u32 adrp-w) (bytes-u32 add-w)) c1)))
-                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-v256 a64-cfg (fx+ rel-off 8) c2 obj-id)))))))
+                            (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin a64-cfg (fx+ rel-off 8) c2 obj-id)))))))
                  (t
                   (let ((c2 (cons (bytes-u64 tva) c1)))
-                    (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-v256 a64-cfg (fx+ rel-off 8) c2 obj-id))))))))))))
+                    (xal-patch-text-a64-loop tbytes tlim text-va rel-bin (fx+ pos 8) rend base-vas vas-bin a64-cfg (fx+ rel-off 8) c2 obj-id))))))))))))
 
 ;; Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer.
-(def xal-patch-cdata-loop ((cbytes str) (clen i64) (rel-bin str) (pos i64) (rlen i64) (base-vas (vec i64)) (vas-v256 xal-IntV256) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
+(def xal-patch-cdata-loop ((cbytes str) (clen i64) (rel-bin str) (pos i64) (rlen i64) (base-vas (vec i64)) (vas-bin str) (prev i64) (chunks xal-StrList) (obj-id str)) -> vec
   (if (fx>= pos rlen)
     (let ((c2 (if (fx< prev clen) (cons (sub cbytes prev clen) chunks) chunks)))
       (vec (bytes-concat (reverse c2)) nil))
-    (let* ((rel-off (xal-read-u32-at rel-bin pos))
-           (tc (xal-read-u32-at rel-bin (fx+ pos 4))))
+    ;; The XAO7 decoder and XAO1 packer guarantee 8-byte records; the primitive still checks bounds.
+    (let* ((rel-off (bytes-u32-at rel-bin pos))
+           (tc (bytes-u32-at rel-bin (fx+ pos 4))))
       (cond
         ((or (fx< rel-off 0) (fx> (fx+ rel-off 8) clen))
          (vec nil (cat "Object " obj-id ": CDATA_REL64 offset out of range")))
         ((fx< rel-off prev)
          (vec nil (cat "Object " obj-id ": overlapping or unsorted CDATA_REL64")))
         (t
-         (let ((tva (xal-resolve-target tc base-vas vas-v256)))
+         (let ((tva (xal-resolve-target tc base-vas vas-bin)))
            (if (null tva)
              (vec nil (cat "Object " obj-id ": local relocation targets unallocated section"))
              (let* ((c1 (if (fx> rel-off prev) (cons (sub cbytes prev rel-off) chunks) chunks))
                     (c2 (cons (bytes-u64 tva) c1)))
-               (xal-patch-cdata-loop cbytes clen rel-bin (fx+ pos 8) rlen base-vas vas-v256 (fx+ rel-off 8) c2 obj-id)))))))))
+               (xal-patch-cdata-loop cbytes clen rel-bin (fx+ pos 8) rlen base-vas vas-bin (fx+ rel-off 8) c2 obj-id)))))))))
 
 ;;; Patch job vec (11 slots):
 ;;; kind=0 (whole obj): #(0 idx tb tr cb cr bvas vbin oid work-size a64-cfg)
@@ -4014,7 +3995,8 @@
     (let* ((kind (at job 0))
            (key (at job 1))
            (bvas (at job 6))
-           (vas-v256 (xal-u64bin-to-v256 (at job 7)))
+           (vas-bin (at job 7))
+           (_vas-check (if (fx= (fxand (len vas-bin) 7) 0) nil (error "Truncated u64 table")))
            (oid (at job 8))
            (a64-cfg (vec-get-or job 10 nil)))
       (cond
@@ -4025,13 +4007,13 @@
                 (cr (at job 5))
                 (pt-res (cond
                           ((fx= (len tr) 0) (vec tb nil))
-                          (a64-cfg (xal-patch-text-a64-loop tb (len tb) (at bvas 0) tr 0 (len tr) bvas vas-v256 a64-cfg 0 nil oid))
-                          (t (xal-patch-text-loop tb (len tb) (at bvas 0) tr 0 (len tr) bvas vas-v256 0 nil oid)))))
+                          (a64-cfg (xal-patch-text-a64-loop tb (len tb) (at bvas 0) tr 0 (len tr) bvas vas-bin a64-cfg 0 nil oid))
+                          (t (xal-patch-text-loop tb (len tb) (at bvas 0) tr 0 (len tr) bvas vas-bin 0 nil oid)))))
            (if (at pt-res 1)
              (vec 'err key (at pt-res 1))
              (let ((pc-res (if (fx= (len cr) 0)
                              (vec cb nil)
-                             (xal-patch-cdata-loop cb (len cb) cr 0 (len cr) bvas vas-v256 0 nil oid))))
+                             (xal-patch-cdata-loop cb (len cb) cr 0 (len cr) bvas vas-bin 0 nil oid))))
                (if (at pc-res 1)
                  (vec 'err key (at pc-res 1))
                  (vec 'ok key (cons (at pt-res 0) (at pc-res 0))))))))
@@ -4040,15 +4022,15 @@
                 (tr (at job 3))
                 (rng (at job 4))
                 (pt-res (if a64-cfg
-                          (xal-patch-text-a64-loop tb (at rng 1) (at bvas 0) tr (at rng 2) (at rng 3) bvas vas-v256 a64-cfg (at rng 0) nil oid)
-                          (xal-patch-text-loop tb (at rng 1) (at bvas 0) tr (at rng 2) (at rng 3) bvas vas-v256 (at rng 0) nil oid))))
+                          (xal-patch-text-a64-loop tb (at rng 1) (at bvas 0) tr (at rng 2) (at rng 3) bvas vas-bin a64-cfg (at rng 0) nil oid)
+                          (xal-patch-text-loop tb (at rng 1) (at bvas 0) tr (at rng 2) (at rng 3) bvas vas-bin (at rng 0) nil oid))))
            (if (at pt-res 1)
              (vec 'err key (at pt-res 1))
              (vec 'ok key (at pt-res 0)))))
         (t
          (let* ((cb (at job 4))
                 (cr (at job 5))
-                (pc-res (xal-patch-cdata-loop cb (len cb) cr 0 (len cr) bvas vas-v256 0 nil oid)))
+                (pc-res (xal-patch-cdata-loop cb (len cb) cr 0 (len cr) bvas vas-bin 0 nil oid)))
            (if (at pc-res 1)
              (vec 'err key (at pc-res 1))
              (vec 'ok key (at pc-res 0)))))))))

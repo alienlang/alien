@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 628 fns, 0 structs | 166 effectful]
+// [Alien pure view (js) | 627 fns, 0 structs | 165 effectful]
 // effects: sys-exec=31, spawn=7, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -122,8 +122,6 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** @typedef {[string, unknown]} XalStrAnyPair */
 
 /** @typedef {readonly (readonly string[])[]} XalStrV256 */
-
-/** @typedef {readonly (readonly bigint[])[]} XalIntV256 */
 
 /** Return the smaller of two fixnum integers. */
 /** @param {bigint} a @param {bigint} b @returns {bigint} */
@@ -383,47 +381,34 @@ function xalV256Ref(v, idx) {
   }
 }
 
-/** Tail-recursively unpack packed little-endian u64 entries into a 2-level 256-way vector. */
-/** @param {string} bin @param {bigint} pos @param {bigint} n @param {XalIntList} acc @returns {XalIntV256} */
-function xalU64binToV256Loop(bin, pos, n, acc) {
-  if ((pos >= n)) {
-    return xalListToV256(reverse(acc));
-  } else {
-    return xalU64binToV256Loop(bin, al_wrap((pos + 8n)), n, cons(xalReadU64At(bin, pos), acc));
-  }
-}
-
-/** Unpack a packed u64 address table binary into an O(1) 256-way vector. */
-/** @param {string} bin @returns {XalIntV256} */
-function xalU64binToV256(bin) {
-  const n = al_len(bin);
-  if ((!((n & 7n) === 0n))) {
-    throw new Error("Truncated u64 table");
-  } else if ((n === 0n)) {
-    return [];
-  } else {
-    return xalU64binToV256Loop(bin, 0n, n, null);
-  }
-}
-
 /**
  * String comparison & 100% tail-recursive natural bottom-up merge sort
- * Byte-wise lexicographical comparison loop over two strings up to their shared prefix length.
+ * Compare bytes from the first nonmatching word or the remaining short suffix.
  */
 /** @param {string} a @param {string} b @param {bigint} i @param {bigint} lim @returns {bigint} */
-function xalStrCmpLoop(a, b, i, lim) {
+function xalStrCmpByteLoop(a, b, i, lim) {
   if ((i >= lim)) {
     return 0n;
   } else {
     const ca = al_at(a, i);
     const cb = al_at(b, i);
     if ((ca === cb)) {
-      return xalStrCmpLoop(a, b, al_wrap((i + 1n)), lim);
+      return xalStrCmpByteLoop(a, b, al_wrap((i + 1n)), lim);
     } else if ((ca < cb)) {
       return -1n;
     } else {
       return 1n;
     }
+  }
+}
+
+/** Skip equal four-byte chunks of shared prefixes without changing byte order on a mismatch. */
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} lim @returns {bigint} */
+function xalStrCmpLoop(a, b, i, lim) {
+  if (((al_wrap((i + 4n)) <= lim) && (bytesU32At(a, i) === bytesU32At(b, i)))) {
+    return xalStrCmpLoop(a, b, al_wrap((i + 4n)), lim);
+  } else {
+    return xalStrCmpByteLoop(a, b, i, lim);
   }
 }
 
@@ -875,17 +860,6 @@ function xalReadRegular(path) {
   }
 }
 
-/** Read a non-directory file directly without !try for !actors worker contexts. */
-/** @param {string} path @caps !fs-ro */
-function xalReadRegularNotry(path) {
-  const st = sysStat(path);
-  if (((st === null) || al_truthy(nth(3n, st)))) {
-    return null;
-  } else {
-    return xalReadInputNotry(path);
-  }
-}
-
 /** Returns the file bytes only if a valid tag for exactly these bytes exists; else nil. */
 /** @param {string} key @param {string} path @caps (!fs-ro !try) */
 function xalReadAuthentic(key, path) {
@@ -901,8 +875,8 @@ function xalReadAuthentic(key, path) {
 /** Verify an artifact's 32-byte HMAC-SHA256 sidecar without !try, returning its bytes or nil on mismatch. */
 /** @param {string} key @param {string} path @caps !fs-ro */
 function xalReadAuthenticNotry(key, path) {
-  const data = xalReadRegularNotry(path);
-  const mac = xalReadRegularNotry(xalMacPath(path));
+  const data = xalReadInputNotry(path);
+  const mac = xalReadInputNotry(xalMacPath(path));
   if (((!(data === null)) && (!(mac === null)) && (al_len(mac) === 32n) && al_equal(mac, hmacSha256(key, xalMacMsg(path, data))))) {
     return data;
   } else {
@@ -1923,45 +1897,46 @@ function xalEncodeXao2(obj) {
   return bytesConcat(["XAO7", bytesU32(flags), bytesU32(al_len(objId)), bytesU32(al_len(initS)), bytesU32(al_len(tb)), bytesU32(al_len(gb)), bytesU32(al_len(mb)), bytesU32(al_len(cb)), bytesU32(al_len(td)), bytesU32(al_len(gd)), bytesU32(al_len(md)), bytesU32(al_len(cd)), bytesU32(al_len(tr)), bytesU32(al_len(cr)), bytesU32(al_len(rs)), bytesU32(al_len(ex)), bytesU32(al_len(xc)), bytesU32(al_len(ue)), bytesU32(al_len(uc)), bytesU32(al_len(ce)), bytesU32(al_len(cc)), bytesU32(al_len(bt)), bytesU32(uteU32), objId, initS, tb, gb, mb, cb, td, gd, md, cd, tr, cr, rs, ex, xc, ue, uc, ce, cc, bt]);
 }
 
-/** Validate packed binary BTBL record framing and local .cdata offset bounds inside an XAO7 payload. */
+/** Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data. */
+/** @param {string} bin @param {bigint} pos @param {bigint} n @param {bigint} clen @param {bigint} need @returns {bigint} */
+function xalBtblFieldEnd(bin, pos, n, clen, need) {
+  const p1 = al_wrap((pos + 4n));
+  if ((p1 > n)) {
+    return -1n;
+  } else {
+    const off = bytesU32At(bin, pos);
+    if ((off === 4294967295n)) {
+      const p2 = al_wrap((p1 + 4n));
+      if ((p2 > n)) {
+        return -1n;
+      } else {
+        const end = al_wrap((p2 + bytesU32At(bin, p1)));
+        if ((end <= n)) {
+          return end;
+        } else {
+          return -1n;
+        }
+      }
+    } else if ((al_wrap((off + need)) <= clen)) {
+      return p1;
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/** Validate packed BTBL framing and local .cdata bounds before exposing an XAO7 payload. */
 /** @param {string} bin @param {bigint} pos @param {bigint} n @param {bigint} clen @returns {boolean} */
 function xalValidateBtblBin(bin, pos, n, clen) {
   if ((pos === n)) {
     return true;
-  } else if ((al_wrap((pos + 4n)) > n)) {
-    return null;
   } else {
-    const o1 = xalReadU32At(bin, pos);
-    const [ok1, p1] = ((o1 === 4294967295n) ? ((al_wrap((pos + 8n)) > n) ? [null, 0n] : (() => {
-  const sl = xalReadU32At(bin, al_wrap((pos + 4n)));
-  const np = al_wrap((pos + al_wrap((8n + sl))));
-  if (((sl >= 0n) && (np <= n))) {
-    return [true, np];
-  } else {
-    return [null, 0n];
-  }
-})()) : (((o1 >= 0n) && (al_wrap((o1 + 16n)) <= clen)) ? [true, al_wrap((pos + 4n))] : [null, 0n]));
-    if (((!al_truthy(ok1)) || (al_wrap((p1 + 4n)) > n))) {
+    const p1 = xalBtblFieldEnd(bin, pos, n, clen, 16n);
+    if ((p1 < 0n)) {
       return null;
     } else {
-      const o2 = xalReadU32At(bin, p1);
-      if ((o2 === 4294967295n)) {
-        if ((al_wrap((p1 + 8n)) > n)) {
-          return null;
-        } else {
-          const sl2 = xalReadU32At(bin, al_wrap((p1 + 4n)));
-          const np2 = al_wrap((p1 + al_wrap((8n + sl2))));
-          if (((sl2 >= 0n) && (np2 <= n))) {
-            return xalValidateBtblBin(bin, np2, n, clen);
-          } else {
-            return null;
-          }
-        }
-      } else if (((o2 >= 0n) && (al_wrap((o2 + 1n)) <= clen))) {
-        return xalValidateBtblBin(bin, al_wrap((p1 + 4n)), n, clen);
-      } else {
-        return null;
-      }
+      const p2 = xalBtblFieldEnd(bin, p1, n, clen, 1n);
+      return ((p2 >= 0n) ? xalValidateBtblBin(bin, p2, n, clen) : null);
     }
   }
 }
@@ -5177,11 +5152,11 @@ function xalFormatMissing(missList) {
 }
 
 /**
- * Pass 2b: Per-Object & Split-Slice Relocation Patching (local bit31 + external v256!)
- * Resolve a relocation target_code to a VA using local section base VAs (bit31=1) or external v256 table (bit31=0).
+ * Pass 2b: Per-object and split-slice relocation patching (local bit31 or packed external VA index)
+ * Resolve a local relocation from its section VA, or index the packed external VA table directly.
  */
-/** @param {bigint} tc @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 */
-function xalResolveTarget(tc, baseVas, vasV256) {
+/** @param {bigint} tc @param {readonly bigint[]} baseVas @param {string} vasBin */
+function xalResolveTarget(tc, baseVas, vasBin) {
   if ((tc >= 2147483648n)) {
     const bva = al_at(baseVas, ((tc >> 29n) & 3n));
     if ((bva === 0n)) {
@@ -5189,26 +5164,28 @@ function xalResolveTarget(tc, baseVas, vasV256) {
     } else {
       return al_wrap((bva + (tc & 536870911n)));
     }
+  } else if ((tc < (al_len(vasBin) >> 3n))) {
+    return bytesU64At(vasBin, al_wrap((tc << 3n)));
   } else {
-    return xalV256Ref(vasV256, tc);
+    throw new Error("Relocation symbol index out of bounds");
   }
 }
 
 /** Apply sorted x86-64 PC-relative 32-bit relocations (TEXT_REL32) to a .text byte slice with overflow checks. */
-/** @param {string} tbytes @param {bigint} tlim @param {bigint} textVa @param {string} relBin @param {bigint} pos @param {bigint} rend @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
-function xalPatchTextLoop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV256, prev, chunks, objId) {
+/** @param {string} tbytes @param {bigint} tlim @param {bigint} textVa @param {string} relBin @param {bigint} pos @param {bigint} rend @param {readonly bigint[]} baseVas @param {string} vasBin @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
+function xalPatchTextLoop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasBin, prev, chunks, objId) {
   if ((pos >= rend)) {
     const c2 = ((prev < tlim) ? cons(al_sub(tbytes, prev, tlim), chunks) : chunks);
     return [bytesConcat(reverse(c2)), null];
   } else {
-    const relOff = xalReadU32At(relBin, pos);
-    const tc = xalReadU32At(relBin, al_wrap((pos + 4n)));
+    const relOff = bytesU32At(relBin, pos);
+    const tc = bytesU32At(relBin, al_wrap((pos + 4n)));
     if (((relOff < 0n) || (al_wrap((relOff + 4n)) > tlim))) {
       return [null, ("Object " + objId + ": TEXT_REL32 offset out of range")];
     } else if ((relOff < prev)) {
       return [null, ("Object " + objId + ": overlapping or unsorted TEXT_REL32")];
     } else {
-      const tva = xalResolveTarget(tc, baseVas, vasV256);
+      const tva = xalResolveTarget(tc, baseVas, vasBin);
       if ((tva === null)) {
         return [null, ("Object " + objId + ": local relocation targets unallocated section")];
       } else {
@@ -5218,7 +5195,7 @@ function xalPatchTextLoop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV
         } else {
           const c1 = ((relOff > prev) ? cons(al_sub(tbytes, prev, relOff), chunks) : chunks);
           const c2 = cons(bytesU32(rel), c1);
-          return xalPatchTextLoop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasV256, al_wrap((relOff + 4n)), c2, objId);
+          return xalPatchTextLoop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasBin, al_wrap((relOff + 4n)), c2, objId);
         }
       }
     }
@@ -5226,14 +5203,14 @@ function xalPatchTextLoop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV
 }
 
 /** Apply sorted AArch64 relocations (CALL26/JUMP26 with veneers, ADRP+ADD ADR21, and ABS64) to a .text slice. */
-/** @param {string} tbytes @param {bigint} tlim @param {bigint} textVa @param {string} relBin @param {bigint} pos @param {bigint} rend @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 @param {readonly unknown[]} a64Cfg @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
-function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasV256, a64Cfg, prev, chunks, objId) {
+/** @param {string} tbytes @param {bigint} tlim @param {bigint} textVa @param {string} relBin @param {bigint} pos @param {bigint} rend @param {readonly bigint[]} baseVas @param {string} vasBin @param {readonly unknown[]} a64Cfg @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
+function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, vasBin, a64Cfg, prev, chunks, objId) {
   if ((pos >= rend)) {
     const c2 = ((prev < tlim) ? cons(al_sub(tbytes, prev, tlim), chunks) : chunks);
     return [bytesConcat(reverse(c2)), null];
   } else {
-    const rawOff = xalReadU32At(relBin, pos);
-    const tc = xalReadU32At(relBin, al_wrap((pos + 4n)));
+    const rawOff = bytesU32At(relBin, pos);
+    const tc = bytesU32At(relBin, al_wrap((pos + 4n)));
     const kind = ((rawOff >> 29n) & 7n);
     const relOff = (rawOff & 536870911n);
     const rsize = ((kind >= 2n) ? 8n : 4n);
@@ -5246,7 +5223,7 @@ function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, v
     } else if ((relOff < prev)) {
       return [null, ("Object " + objId + ": overlapping or unsorted AArch64 text relocation")];
     } else {
-      const tva = xalResolveTarget(tc, baseVas, vasV256);
+      const tva = xalResolveTarget(tc, baseVas, vasBin);
       if ((tva === null)) {
         return [null, ("Object " + objId + ": local relocation targets unallocated section")];
       } else {
@@ -5269,7 +5246,7 @@ function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, v
               const baseOp = ((kind === 0n) ? 2483027968n : 335544320n);
               const word = (baseOp | ((delta >> 2n) & 67108863n));
               const c2 = cons(bytesU32(word), c1);
-              return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasV256, a64Cfg, al_wrap((relOff + 4n)), c2, objId);
+              return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasBin, a64Cfg, al_wrap((relOff + 4n)), c2, objId);
             }
           }
         } else if ((kind === 2n)) {
@@ -5289,12 +5266,12 @@ function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, v
               const lo12 = (tva & 4095n);
               const addW = (2432696320n | (al_wrap((lo12 << 10n)) | (al_wrap((rd << 5n)) | rd)));
               const c2 = cons((bytesU32(adrpW) + bytesU32(addW)), c1);
-              return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasV256, a64Cfg, al_wrap((relOff + 8n)), c2, objId);
+              return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasBin, a64Cfg, al_wrap((relOff + 8n)), c2, objId);
             }
           }
         } else {
           const c2 = cons(bytesU64(tva), c1);
-          return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasV256, a64Cfg, al_wrap((relOff + 8n)), c2, objId);
+          return xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, al_wrap((pos + 8n)), rend, baseVas, vasBin, a64Cfg, al_wrap((relOff + 8n)), c2, objId);
         }
       }
     }
@@ -5302,26 +5279,26 @@ function xalPatchTextA64Loop(tbytes, tlim, textVa, relBin, pos, rend, baseVas, v
 }
 
 /** Apply sorted 64-bit absolute relocations (CDATA_REL64) to a .cdata buffer. */
-/** @param {string} cbytes @param {bigint} clen @param {string} relBin @param {bigint} pos @param {bigint} rlen @param {readonly bigint[]} baseVas @param {XalIntV256} vasV256 @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
-function xalPatchCdataLoop(cbytes, clen, relBin, pos, rlen, baseVas, vasV256, prev, chunks, objId) {
+/** @param {string} cbytes @param {bigint} clen @param {string} relBin @param {bigint} pos @param {bigint} rlen @param {readonly bigint[]} baseVas @param {string} vasBin @param {bigint} prev @param {XalStrList} chunks @param {string} objId @returns {readonly unknown[]} */
+function xalPatchCdataLoop(cbytes, clen, relBin, pos, rlen, baseVas, vasBin, prev, chunks, objId) {
   if ((pos >= rlen)) {
     const c2 = ((prev < clen) ? cons(al_sub(cbytes, prev, clen), chunks) : chunks);
     return [bytesConcat(reverse(c2)), null];
   } else {
-    const relOff = xalReadU32At(relBin, pos);
-    const tc = xalReadU32At(relBin, al_wrap((pos + 4n)));
+    const relOff = bytesU32At(relBin, pos);
+    const tc = bytesU32At(relBin, al_wrap((pos + 4n)));
     if (((relOff < 0n) || (al_wrap((relOff + 8n)) > clen))) {
       return [null, ("Object " + objId + ": CDATA_REL64 offset out of range")];
     } else if ((relOff < prev)) {
       return [null, ("Object " + objId + ": overlapping or unsorted CDATA_REL64")];
     } else {
-      const tva = xalResolveTarget(tc, baseVas, vasV256);
+      const tva = xalResolveTarget(tc, baseVas, vasBin);
       if ((tva === null)) {
         return [null, ("Object " + objId + ": local relocation targets unallocated section")];
       } else {
         const c1 = ((relOff > prev) ? cons(al_sub(cbytes, prev, relOff), chunks) : chunks);
         const c2 = cons(bytesU64(tva), c1);
-        return xalPatchCdataLoop(cbytes, clen, relBin, al_wrap((pos + 8n)), rlen, baseVas, vasV256, al_wrap((relOff + 8n)), c2, objId);
+        return xalPatchCdataLoop(cbytes, clen, relBin, al_wrap((pos + 8n)), rlen, baseVas, vasBin, al_wrap((relOff + 8n)), c2, objId);
       }
     }
   }
@@ -5341,7 +5318,8 @@ function xalExecPatchJob(job) {
     const kind = al_at(job, 0n);
     const key = al_at(job, 1n);
     const bvas = al_at(job, 6n);
-    const vasV256 = xalU64binToV256(al_at(job, 7n));
+    const vasBin = al_at(job, 7n);
+    const _vasCheck = (((al_len(vasBin) & 7n) === 0n) ? null : (() => { throw new Error("Truncated u64 table"); })());
     const oid = al_at(job, 8n);
     const a64Cfg = al_vec_get_or(job, 10n, null);
     if ((kind === 0n)) {
@@ -5349,11 +5327,11 @@ function xalExecPatchJob(job) {
       const tr = al_at(job, 3n);
       const cb = al_at(job, 4n);
       const cr = al_at(job, 5n);
-      const ptRes = ((al_len(tr) === 0n) ? [tb, null] : (al_truthy(a64Cfg) ? xalPatchTextA64Loop(tb, al_len(tb), al_at(bvas, 0n), tr, 0n, al_len(tr), bvas, vasV256, a64Cfg, 0n, null, oid) : xalPatchTextLoop(tb, al_len(tb), al_at(bvas, 0n), tr, 0n, al_len(tr), bvas, vasV256, 0n, null, oid)));
+      const ptRes = ((al_len(tr) === 0n) ? [tb, null] : (al_truthy(a64Cfg) ? xalPatchTextA64Loop(tb, al_len(tb), al_at(bvas, 0n), tr, 0n, al_len(tr), bvas, vasBin, a64Cfg, 0n, null, oid) : xalPatchTextLoop(tb, al_len(tb), al_at(bvas, 0n), tr, 0n, al_len(tr), bvas, vasBin, 0n, null, oid)));
       if (al_truthy(al_at(ptRes, 1n))) {
         return [sym("err"), key, al_at(ptRes, 1n)];
       } else {
-        const pcRes = ((al_len(cr) === 0n) ? [cb, null] : xalPatchCdataLoop(cb, al_len(cb), cr, 0n, al_len(cr), bvas, vasV256, 0n, null, oid));
+        const pcRes = ((al_len(cr) === 0n) ? [cb, null] : xalPatchCdataLoop(cb, al_len(cb), cr, 0n, al_len(cr), bvas, vasBin, 0n, null, oid));
         if (al_truthy(al_at(pcRes, 1n))) {
           return [sym("err"), key, al_at(pcRes, 1n)];
         } else {
@@ -5364,7 +5342,7 @@ function xalExecPatchJob(job) {
       const tb = al_at(job, 2n);
       const tr = al_at(job, 3n);
       const rng = al_at(job, 4n);
-      const ptRes = (al_truthy(a64Cfg) ? xalPatchTextA64Loop(tb, al_at(rng, 1n), al_at(bvas, 0n), tr, al_at(rng, 2n), al_at(rng, 3n), bvas, vasV256, a64Cfg, al_at(rng, 0n), null, oid) : xalPatchTextLoop(tb, al_at(rng, 1n), al_at(bvas, 0n), tr, al_at(rng, 2n), al_at(rng, 3n), bvas, vasV256, al_at(rng, 0n), null, oid));
+      const ptRes = (al_truthy(a64Cfg) ? xalPatchTextA64Loop(tb, al_at(rng, 1n), al_at(bvas, 0n), tr, al_at(rng, 2n), al_at(rng, 3n), bvas, vasBin, a64Cfg, al_at(rng, 0n), null, oid) : xalPatchTextLoop(tb, al_at(rng, 1n), al_at(bvas, 0n), tr, al_at(rng, 2n), al_at(rng, 3n), bvas, vasBin, al_at(rng, 0n), null, oid));
       if (al_truthy(al_at(ptRes, 1n))) {
         return [sym("err"), key, al_at(ptRes, 1n)];
       } else {
@@ -5373,7 +5351,7 @@ function xalExecPatchJob(job) {
     } else {
       const cb = al_at(job, 4n);
       const cr = al_at(job, 5n);
-      const pcRes = xalPatchCdataLoop(cb, al_len(cb), cr, 0n, al_len(cr), bvas, vasV256, 0n, null, oid);
+      const pcRes = xalPatchCdataLoop(cb, al_len(cb), cr, 0n, al_len(cr), bvas, vasBin, 0n, null, oid);
       if (al_truthy(al_at(pcRes, 1n))) {
         return [sym("err"), key, al_at(pcRes, 1n)];
       } else {
