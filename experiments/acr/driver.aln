@@ -1,0 +1,781 @@
+;;; experiments/acr/driver.aln -- Optional P0 native compiler bridge & static data relocation driver
+;;; Appended only to the optional aggregate compiler (src/xa_compiler_all.aln + driver.aln [+ x64-switch.aln]).
+;;; Pure Stage-0 compliant Alien (xa-acr-* prefix, zero non-tail direct self-recursion, no stock edits).
+
+;;; ============================================================================
+;;; 1. Manifest Record & Accessors
+;;; ============================================================================
+
+;; Construct a checked P0 optional runtime manifest record bundling trusted forms, signatures,
+;; bridges, handwritten assembly stubs, static data IR, declared data labels, and relocations.
+(def xa-acr-mk-manifest (name rt-forms expected-sigs bridge-map extra-asm-ir asm-roots extra-data-ir data-labels reloc-targets)
+  (list name rt-forms expected-sigs bridge-map extra-asm-ir asm-roots extra-data-ir data-labels reloc-targets))
+
+;; Return the manifest identifier string.
+(def xa-acr-man-name (m) (nth 0 m))
+
+;; Return the manifest's trusted Alien-S v2 (data ...) and (routine ...) forms.
+(def xa-acr-man-rt-forms (m) (nth 1 m))
+
+;; Return the manifest's exact-signature allowlist entries: ((name param-types ret-types) ...).
+(def xa-acr-man-expected-sigs (m) (nth 2 m))
+
+;; Return the manifest's user-to-runtime bridge entries: ((user-fn rt-target arity) ...).
+(def xa-acr-man-bridge-map (m) (nth 3 m))
+
+;; Return the manifest's forward x86-64 handwritten ASM IR list.
+(def xa-acr-man-extra-asm-ir (m) (nth 4 m))
+
+;; Return the manifest's declared handwritten ASM root entries: ((label param-types ret-types) ...).
+(def xa-acr-man-asm-roots (m) (nth 5 m))
+
+;; Return the manifest's forward x86-64 static .data IR list.
+(def xa-acr-man-extra-data-ir (m) (nth 6 m))
+
+;; Return the manifest's declared static .data label list.
+(def xa-acr-man-data-labels (m) (nth 7 m))
+
+;; Return the manifest's declared quad-label relocation target list.
+(def xa-acr-man-reloc-targets (m) (nth 8 m))
+
+;;; ============================================================================
+;;; 2. Small Stage-0 Validation Helpers
+;;; ============================================================================
+
+;; Return (cons t val) for an internal validation success result.
+(def xa-acr-ok (v) (cons t v))
+
+;; Return (cons nil msg) for an internal fail-closed validation error.
+(def xa-acr-err (msg) (cons nil msg))
+
+;; True iff a validation result succeeded.
+(def xa-acr-ok-p (r) (and (pairp r) (not (null (car r)))))
+
+;; Extract parameter type strings from parsed Alien-S v2 parameter descriptors ((nm ty nil) ...).
+(def xa-acr-param-types (params acc)
+  (if (null params)
+    (reverse acc)
+    (xa-acr-param-types (cdr params) (cons (nth 1 (car params)) acc))))
+
+;; True iff every element of a type-name list equals "val".
+(def xa-acr-all-val-types-p (tys)
+  (cond
+    ((null tys) t)
+    ((not (equal (car tys) "val")) nil)
+    (t (xa-acr-all-val-types-p (cdr tys)))))
+
+;; Collect (entry ...) alias strings from parsed Alien-S v2 routine attrs.
+(def xa-acr-collect-entry-aliases (attrs acc)
+  (if (null attrs)
+    (reverse acc)
+    (let ((a (car attrs)))
+      (if (and (pairp a) (equal (car a) "entry"))
+        (xa-acr-collect-entry-aliases (cdr attrs) (xa-rev-prepend (cdr a) acc))
+        (xa-acr-collect-entry-aliases (cdr attrs) acc)))))
+
+;; Merge all key-value pairs from map src into map dst (tail-recursive over src keys).
+(def xa-acr-merge-map-keys (ks src dst)
+  (if (null ks)
+    dst
+    (let* ((k (car ks))
+           (hit (xa-sb-get k src)))
+      (xa-acr-merge-map-keys (cdr ks) src
+        (if (null hit) dst (xa-sb-put k (cdr hit) dst))))))
+
+;; Merge map src onto map dst, overwriting matching keys.
+(def xa-acr-merge-map (src dst)
+  (xa-acr-merge-map-keys (map-keys src) src dst))
+
+;; Collect label names from stock AIR (data ...) records into a membership map.
+(def xa-acr-collect-air-data-names (items acc)
+  (if (null items)
+    acc
+    (xa-acr-collect-air-data-names (cdr items) (xa-sb-put (nth 0 (car items)) t acc))))
+
+;; Build the complete set of stock runtime routine, alias, and trampoline symbol names.
+(def xa-acr-stock-rt-names ()
+  (xa-sb-put "_start" t (xa-sb-put "xa_bss_base" t (xa-air-rt-full-fn-lbl-map))))
+
+;; Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
+(def xa-acr-stock-data-names ()
+  (let* ((rt-d0 (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data nil) (map)))
+         (raw (xa-air-rt-full-raw-and-lbl-map)))
+    (xa-acr-collect-air-data-names (nth 0 raw) rt-d0)))
+
+;; Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
+(def xa-acr-index-expected-sigs (xs seen)
+  (if (null xs)
+    (xa-acr-ok seen)
+    (let ((it (car xs)))
+      (if (not (and (pairp it) (xa-air-proper-list-p it) (= (xa-list-len it) 3) (stringp (nth 0 it))))
+        (xa-acr-err "acr-manifest: malformed expected-sigs entry")
+        (let ((nm (nth 0 it)))
+          (if (not (null (xa-sb-get nm seen)))
+            (xa-acr-err (cat "acr-manifest: duplicate expected signature for " nm))
+            (xa-acr-index-expected-sigs (cdr xs)
+              (xa-sb-put nm (cons (nth 1 it) (nth 2 it)) seen))))))))
+
+;; Scan normalized x86-64 IR instructions for (label name) [opcode 0] and (quad-label name) [opcode 47].
+;; Returns (cons label-map reloc-list) or (xa-acr-err ...) on duplicate label definitions.
+(def xa-acr-scan-asm-ir (insts lbls relocs)
+  (if (null insts)
+    (xa-acr-ok (cons lbls (reverse relocs)))
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((and (numberp op) (= op 0))
+         (let ((nm (nth 1 ins)))
+           (cond
+             ((not (stringp nm)) (xa-acr-err "acr-manifest: non-string label in IR"))
+             ((not (null (xa-sb-get nm lbls)))
+              (xa-acr-err (cat "acr-manifest: duplicate IR label " nm)))
+             (t (xa-acr-scan-asm-ir (cdr insts) (xa-sb-put nm t lbls) relocs)))))
+        ((and (numberp op) (= op 47))
+         (let ((tgt (nth 1 ins)))
+           (if (not (stringp tgt))
+             (xa-acr-err "acr-manifest: non-string quad-label target in IR")
+             (xa-acr-scan-asm-ir (cdr insts) lbls (cons tgt relocs)))))
+        (t (xa-acr-scan-asm-ir (cdr insts) lbls relocs))))))
+
+;;; ============================================================================
+;;; 3. Checked Manifest Validation (Fail-Closed)
+;;; ============================================================================
+
+;; Register and validate (entry ...) aliases for one optional routine against stock and seen sets.
+(def xa-acr-val-aliases (aliases arity stock-rt stock-data opt-lbls seen-syms)
+  (if (null aliases)
+    (xa-acr-ok (cons opt-lbls seen-syms))
+    (let ((al (car aliases)))
+      (cond
+        ((not (stringp al)) (xa-acr-err "acr-manifest: non-string entry alias"))
+        ((not (null (xa-sb-get al stock-rt)))
+         (xa-acr-err (cat "acr-manifest: entry alias collides with stock routine " al)))
+        ((not (null (xa-sb-get al stock-data)))
+         (xa-acr-err (cat "acr-manifest: entry alias collides with stock data " al)))
+        ((not (null (xa-sb-get al seen-syms)))
+         (xa-acr-err (cat "acr-manifest: duplicate symbol/alias " al)))
+        (t (xa-acr-val-aliases (cdr aliases) arity stock-rt stock-data
+             (xa-sb-put al (list al nil arity) opt-lbls)
+             (xa-sb-put al t seen-syms)))))))
+
+;; Validate trusted Alien-S v2 (data ...) and (routine ...) forms against stock symbols and expected-sigs.
+(def xa-acr-val-rt-forms (forms exp-sigs stock-rt stock-data data-rev rforms-rev opt-sigs opt-lbls seen-syms matched-sigs rt-ptypes)
+  (if (null forms)
+    (xa-acr-ok (list (reverse data-rev) (reverse rforms-rev) opt-sigs opt-lbls seen-syms matched-sigs rt-ptypes))
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (xa-air-proper-list-p f)))
+        (xa-acr-err "acr-manifest: malformed form in rt-forms")
+        (let ((kw (xa-air-rt-kw-str (car f))))
+          (cond
+            ((equal kw "data")
+             (let ((dr (xa-air-parse-data f)))
+               (if (xa-air-err-p dr)
+                 (xa-acr-err (cat "acr-manifest: invalid data form: " (cdr dr)))
+                 (let* ((drec (cdr dr))
+                        (dnm (nth 0 drec)))
+                   (cond
+                     ((not (null (xa-sb-get dnm stock-rt)))
+                      (xa-acr-err (cat "acr-manifest: AIR data collides with stock routine " dnm)))
+                     ((not (null (xa-sb-get dnm stock-data)))
+                      (xa-acr-err (cat "acr-manifest: AIR data collides with stock data " dnm)))
+                     ((not (null (xa-sb-get dnm seen-syms)))
+                      (xa-acr-err (cat "acr-manifest: duplicate AIR data symbol " dnm)))
+                     (t (xa-acr-val-rt-forms (cdr forms) exp-sigs stock-rt stock-data
+                          (cons drec data-rev) rforms-rev opt-sigs opt-lbls
+                          (xa-sb-put dnm t seen-syms) matched-sigs rt-ptypes)))))))
+            ((equal kw "routine")
+             (let* ((hdr (xa-air-rt-parse-routine-hdr f))
+                    (nm (nth 0 hdr))
+                    (params (nth 1 hdr))
+                    (rets (nth 2 hdr))
+                    (attrs (nth 3 hdr))
+                    (ptypes (xa-acr-param-types params nil))
+                    (arity (xa-list-len ptypes))
+                    (aliases (xa-acr-collect-entry-aliases attrs nil))
+                    (ehit (xa-sb-get nm exp-sigs)))
+               (cond
+                 ((not (null (xa-sb-get nm stock-rt)))
+                  (xa-acr-err (cat "acr-manifest: routine overrides stock symbol " nm)))
+                 ((not (null (xa-sb-get nm stock-data)))
+                  (xa-acr-err (cat "acr-manifest: routine collides with stock data " nm)))
+                 ((not (null (xa-sb-get nm seen-syms)))
+                  (xa-acr-err (cat "acr-manifest: duplicate routine " nm)))
+                 ((null ehit)
+                  (xa-acr-err (cat "acr-manifest: routine not in signature allowlist: " nm)))
+                 ((or (not (equal ptypes (car (cdr ehit)))) (not (equal rets (cdr (cdr ehit)))))
+                  (xa-acr-err (cat "acr-manifest: signature mismatch for routine " nm)))
+                 (t
+                  (let* ((opt-lbls1 (xa-sb-put nm (list nm nil arity) opt-lbls))
+                         (seen1 (xa-sb-put nm t seen-syms))
+                         (ar (xa-acr-val-aliases aliases arity stock-rt stock-data opt-lbls1 seen1)))
+                    (if (not (xa-acr-ok-p ar))
+                      ar
+                      (xa-acr-val-rt-forms (cdr forms) exp-sigs stock-rt stock-data
+                        data-rev (cons f rforms-rev)
+                        (xa-sb-put nm rets opt-sigs)
+                        (car (cdr ar))
+                        (cdr (cdr ar))
+                        (xa-sb-put nm t matched-sigs)
+                        (xa-sb-put nm (cons ptypes rets) rt-ptypes))))))))
+            (t (xa-acr-err (cat "acr-manifest: unsupported form kind in rt-forms: " kw)))))))))
+
+;; Ensure every allowlisted entry in expected-sigs corresponded to an actual routine in rt-forms.
+(def xa-acr-check-all-sigs-matched (ks matched)
+  (cond
+    ((null ks) (xa-acr-ok t))
+    ((null (xa-sb-get (car ks) matched))
+     (xa-acr-err (cat "acr-manifest: expected-sigs routine missing from rt-forms: " (car ks))))
+    (t (xa-acr-check-all-sigs-matched (cdr ks) matched))))
+
+;; Ensure no label defined in extra-asm-ir collides with any stock runtime or stock data symbol.
+(def xa-acr-check-asm-no-stock-coll (ks stock-rt stock-data)
+  (cond
+    ((null ks) (xa-acr-ok t))
+    ((or (equal (car ks) "_start") (equal (car ks) "xa_bss_base"))
+     (xa-acr-err (cat "acr-manifest: reserved ELF label " (car ks))))
+    ((not (null (xa-sb-get (car ks) stock-rt)))
+     (xa-acr-err (cat "acr-manifest: extra-asm-ir label collides with stock routine " (car ks))))
+    ((not (null (xa-sb-get (car ks) stock-data)))
+     (xa-acr-err (cat "acr-manifest: extra-asm-ir label collides with stock data " (car ks))))
+    (t (xa-acr-check-asm-no-stock-coll (cdr ks) stock-rt stock-data))))
+
+;; Add every assembler definition to the combined text/data namespace, not only callable roots.
+(def xa-acr-join-asm-names (ks seen)
+  (cond
+    ((null ks) (xa-acr-ok seen))
+    ((not (null (xa-sb-get (car ks) seen)))
+     (xa-acr-err (cat "acr-manifest: duplicate text/data label " (car ks))))
+    (t (xa-acr-join-asm-names (cdr ks) (xa-sb-put (car ks) t seen)))))
+
+;; Validate declared handwritten ASM roots against normalized extra-asm-ir labels and stock symbols.
+(def xa-acr-val-asm-roots (roots asm-lbls stock-rt stock-data opt-sigs opt-lbls seen-syms)
+  (if (null roots)
+    (xa-acr-ok (list opt-sigs opt-lbls seen-syms))
+    (let ((it (car roots)))
+      (if (not (and (pairp it) (xa-air-proper-list-p it) (= (xa-list-len it) 3)
+                    (stringp (nth 0 it)) (xa-air-proper-list-p (nth 1 it)) (xa-air-proper-list-p (nth 2 it))))
+        (xa-acr-err "acr-manifest: malformed asm-roots entry")
+        (let ((nm (nth 0 it))
+              (arity (xa-list-len (nth 1 it)))
+              (rets (nth 2 it)))
+          (cond
+            ((not (null (xa-sb-get nm stock-rt)))
+             (xa-acr-err (cat "acr-manifest: asm root collides with stock routine " nm)))
+            ((not (null (xa-sb-get nm stock-data)))
+             (xa-acr-err (cat "acr-manifest: asm root collides with stock data " nm)))
+            ((not (null (xa-sb-get nm seen-syms)))
+             (xa-acr-err (cat "acr-manifest: duplicate asm root " nm)))
+            ((null (xa-sb-get nm asm-lbls))
+             (xa-acr-err (cat "acr-manifest: asm root not defined in extra-asm-ir: " nm)))
+            (t (xa-acr-val-asm-roots (cdr roots) asm-lbls stock-rt stock-data
+                 (xa-sb-put nm rets opt-sigs)
+                 (xa-sb-put nm (list nm nil arity) opt-lbls)
+                 (xa-sb-put nm t seen-syms)))))))))
+
+;; Validate declared static .data labels against extra-data-ir definitions and stock symbols.
+(def xa-acr-val-data-labels (dlbls ir-lbls stock-rt stock-data seen-syms decl-map)
+  (if (null dlbls)
+    (xa-acr-ok (cons seen-syms decl-map))
+    (let ((nm (car dlbls)))
+      (cond
+        ((not (stringp nm)) (xa-acr-err "acr-manifest: non-string entry in data-labels"))
+        ((or (equal nm "_start") (equal nm "xa_bss_base"))
+         (xa-acr-err (cat "acr-manifest: reserved ELF label " nm)))
+        ((not (null (xa-sb-get nm stock-rt)))
+         (xa-acr-err (cat "acr-manifest: data label collides with stock routine " nm)))
+        ((not (null (xa-sb-get nm stock-data)))
+         (xa-acr-err (cat "acr-manifest: data label collides with stock data " nm)))
+        ((not (null (xa-sb-get nm seen-syms)))
+         (xa-acr-err (cat "acr-manifest: duplicate data label " nm)))
+        ((null (xa-sb-get nm ir-lbls))
+         (xa-acr-err (cat "acr-manifest: declared data label missing from extra-data-ir: " nm)))
+        (t (xa-acr-val-data-labels (cdr dlbls) ir-lbls stock-rt stock-data
+             (xa-sb-put nm t seen-syms)
+             (xa-sb-put nm t decl-map)))))))
+
+;; Ensure every (label ...) emitted in extra-data-ir is explicitly listed in data-labels.
+(def xa-acr-check-no-undeclared-data-lbls (ks decl-map)
+  (cond
+    ((null ks) (xa-acr-ok t))
+    ((null (xa-sb-get (car ks) decl-map))
+     (xa-acr-err (cat "acr-manifest: undeclared label in extra-data-ir: " (car ks))))
+    (t (xa-acr-check-no-undeclared-data-lbls (cdr ks) decl-map))))
+
+;; Build a membership map of declared relocation targets and verify each resolves to a known optional symbol.
+(def xa-acr-val-reloc-targets (targets known-syms acc)
+  (if (null targets)
+    (xa-acr-ok acc)
+    (let ((tgt (car targets)))
+      (cond
+        ((not (stringp tgt)) (xa-acr-err "acr-manifest: non-string relocation target"))
+        ((null (xa-sb-get tgt known-syms))
+         (xa-acr-err (cat "acr-manifest: unresolved relocation target " tgt)))
+        (t (xa-acr-val-reloc-targets (cdr targets) known-syms (xa-sb-put tgt t acc)))))))
+
+;; Ensure every (quad-label ...) found in extra-data-ir is declared in reloc-targets and resolves.
+(def xa-acr-check-ir-relocs (ir-relocs decl-relocs known-syms)
+  (if (null ir-relocs)
+    (xa-acr-ok t)
+    (let ((tgt (car ir-relocs)))
+      (cond
+        ((null (xa-sb-get tgt decl-relocs))
+         (xa-acr-err (cat "acr-manifest: undeclared quad-label relocation in extra-data-ir: " tgt)))
+        ((null (xa-sb-get tgt known-syms))
+         (xa-acr-err (cat "acr-manifest: unresolved quad-label target in extra-data-ir: " tgt)))
+        (t (xa-acr-check-ir-relocs (cdr ir-relocs) decl-relocs known-syms))))))
+
+;; Validate bridge-map entries ((user-fn rt-target arity) ...) against optional routines only.
+(def xa-acr-val-bridge-map (bmap rt-ptypes seen-users)
+  (if (null bmap)
+    (xa-acr-ok seen-users)
+    (let ((it (car bmap)))
+      (if (not (and (pairp it) (xa-air-proper-list-p it) (= (xa-list-len it) 3)
+                    (stringp (nth 0 it)) (stringp (nth 1 it)) (numberp (nth 2 it))))
+        (xa-acr-err "acr-manifest: malformed bridge-map entry")
+        (let* ((ufn (nth 0 it))
+               (rtgt (nth 1 it))
+               (arity (nth 2 it))
+               (rhit (xa-sb-get rtgt rt-ptypes)))
+          (cond
+            ((not (null (xa-sb-get ufn seen-users)))
+             (xa-acr-err (cat "acr-manifest: duplicate bridge user function " ufn)))
+            ((null rhit)
+             (xa-acr-err (cat "acr-manifest: bridge target is not an optional routine: " rtgt)))
+            ((not (= (xa-list-len (car (cdr rhit))) arity))
+             (xa-acr-err (cat "acr-manifest: bridge arity mismatch for " ufn)))
+            ((not (xa-acr-all-val-types-p (car (cdr rhit))))
+             (xa-acr-err (cat "acr-manifest: bridge target must take val parameters: " rtgt)))
+            ((not (equal (cdr (cdr rhit)) (list "val")))
+             (xa-acr-err (cat "acr-manifest: bridge target must return (val): " rtgt)))
+            (t (xa-acr-val-bridge-map (cdr bmap) rt-ptypes (xa-sb-put ufn it seen-users)))))))))
+
+;; Validate an entire P0 optional runtime manifest; fail closed on any collision, mismatch, or unresolved reference.
+(def xa-acr-validate-manifest (man)
+  (if (not (and (pairp man) (xa-air-proper-list-p man) (= (xa-list-len man) 9) (stringp (xa-acr-man-name man))))
+    (xa-acr-err "acr-manifest: malformed manifest record")
+    (let ((esr (xa-acr-index-expected-sigs (xa-acr-man-expected-sigs man) (map))))
+      (if (not (xa-acr-ok-p esr))
+        esr
+        (let* ((exp-sigs (cdr esr))
+               (stock-rt (xa-acr-stock-rt-names))
+               (stock-data (xa-acr-stock-data-names))
+               (rtr (xa-acr-val-rt-forms (xa-acr-man-rt-forms man) exp-sigs stock-rt stock-data
+                      nil nil (map) (map) (map) (map) (map))))
+          (if (not (xa-acr-ok-p rtr))
+            rtr
+            (let* ((rtv (cdr rtr))
+                   (opt-data (nth 0 rtv))
+                   (opt-rforms (nth 1 rtv))
+                   (opt-sigs0 (nth 2 rtv))
+                   (opt-lbls0 (nth 3 rtv))
+                   (seen0 (nth 4 rtv))
+                   (matched-sigs (nth 5 rtv))
+                   (rt-ptypes (nth 6 rtv))
+                   (msr (xa-acr-check-all-sigs-matched (map-keys exp-sigs) matched-sigs)))
+              (if (not (xa-acr-ok-p msr))
+                msr
+                (let* ((asm-norm (xa-norm-insts (xa-acr-man-extra-asm-ir man)))
+                       (asr (xa-acr-scan-asm-ir asm-norm (map) nil)))
+                  (if (not (xa-acr-ok-p asr))
+                    asr
+                    (let* ((asm-lbls (car (cdr asr)))
+                           (asm-names (map-keys asm-lbls))
+                           (acr (xa-acr-check-asm-no-stock-coll asm-names stock-rt stock-data))
+                           (asj (xa-acr-join-asm-names asm-names seen0)))
+                      (if (not (and (xa-acr-ok-p acr) (xa-acr-ok-p asj) (null (cdr (cdr asr)))))
+                        (cond
+                          ((not (xa-acr-ok-p acr)) acr)
+                          ((not (xa-acr-ok-p asj)) asj)
+                          (t (xa-acr-err "acr-manifest: quad-label outside data")))
+                        (let ((arr (xa-acr-val-asm-roots (xa-acr-man-asm-roots man) asm-lbls stock-rt stock-data
+                                     opt-sigs0 opt-lbls0 seen0)))
+                          (if (not (xa-acr-ok-p arr))
+                            arr
+                            (let* ((arv (cdr arr))
+                                   (opt-sigs (nth 0 arv))
+                                   (opt-lbls (nth 1 arv))
+                                   (seen1 (cdr asj))
+                                   (data-norm (xa-norm-insts (xa-acr-man-extra-data-ir man)))
+                                   (dsr (xa-acr-scan-asm-ir data-norm (map) nil)))
+                              (if (not (xa-acr-ok-p dsr))
+                                dsr
+                                (let* ((ir-dlbls (car (cdr dsr)))
+                                       (ir-relocs (cdr (cdr dsr)))
+                                       (dlr (xa-acr-val-data-labels (xa-acr-man-data-labels man) ir-dlbls
+                                              stock-rt stock-data seen1 (map))))
+                                  (if (not (xa-acr-ok-p dlr))
+                                    dlr
+                                    (let* ((seen2 (car (cdr dlr)))
+                                           (decl-dlbls (cdr (cdr dlr)))
+                                           (udr (xa-acr-check-no-undeclared-data-lbls (map-keys ir-dlbls) decl-dlbls)))
+                                      (if (not (xa-acr-ok-p udr))
+                                        udr
+                                        (let ((rtr2 (xa-acr-val-reloc-targets (xa-acr-man-reloc-targets man) seen2 (map))))
+                                          (if (not (xa-acr-ok-p rtr2))
+                                            rtr2
+                                            (let ((irr (xa-acr-check-ir-relocs ir-relocs (cdr rtr2) seen2)))
+                                              (if (not (xa-acr-ok-p irr))
+                                                irr
+                                                (let ((bmr (xa-acr-val-bridge-map (xa-acr-man-bridge-map man) rt-ptypes (map))))
+                                                  (if (not (xa-acr-ok-p bmr))
+                                                    bmr
+                                                    (xa-acr-ok (list opt-data opt-rforms opt-sigs opt-lbls
+                                                                      asm-norm data-norm (cdr bmr)))))))))))))))))))))))))))))
+
+;;; ============================================================================
+;;; 4. Narrow Stage 2 / ELF Adapter (Sequential M4b, Live Lowerer Only)
+;;; ============================================================================
+
+;; Build a membership set of AIR-L function names present in Stage 1 lfuncs.
+(def xa-acr-lfunc-name-set (lfuncs acc)
+  (if (null lfuncs)
+    acc
+    (xa-acr-lfunc-name-set (cdr lfuncs) (xa-sb-put (xa-air-fn-name (car lfuncs)) t acc))))
+
+;; Verify every manifest bridge exists in Stage 1 fn-lbl-map and lfuncs with exact matching arity,
+;; returning forward x86-64 tail-jump trampoline IR ((label flbl) (jmp rt-target) ...).
+(def xa-acr-build-bridge-ir (bmap fn-lbl-map lfunc-set acc)
+  (if (null bmap)
+    (xa-acr-ok (reverse acc))
+    (let* ((it (car bmap))
+           (ufn (nth 0 it))
+           (rtgt (nth 1 it))
+           (arity (nth 2 it))
+           (fhit (xa-sb-get ufn fn-lbl-map)))
+      (cond
+        ((null fhit)
+         (xa-acr-err (cat "acr-adapter: bridged user function missing from Stage 1 fn-lbl-map: " ufn)))
+        ((null (xa-sb-get ufn lfunc-set))
+         (xa-acr-err (cat "acr-adapter: bridged user function missing from Stage 1 lfuncs (check inlining): " ufn)))
+        ((not (= (nth 2 (cdr fhit)) arity))
+         (xa-acr-err (cat "acr-adapter: Stage 1 arity mismatch for bridged user function " ufn)))
+        (t
+         (let ((flbl (nth 0 (cdr fhit))))
+           (xa-acr-build-bridge-ir (cdr bmap) fn-lbl-map lfunc-set
+             (xa-asm acc (label flbl) (jmp rtgt)))))))))
+
+;; Remove bridged placeholder functions from Stage 1 lfuncs so their stub bodies are never emitted.
+(def xa-acr-filter-bridged-lfuncs (lfuncs bridge-map-by-user acc)
+  (if (null lfuncs)
+    (reverse acc)
+    (let* ((fn (car lfuncs))
+           (nm (xa-air-fn-name fn)))
+      (xa-acr-filter-bridged-lfuncs (cdr lfuncs) bridge-map-by-user
+        (if (not (null (xa-sb-get nm bridge-map-by-user))) acc (cons fn acc))))))
+
+;; Resolve a statically named ASM root to its full signature.
+(def- xa-acr-asm-root (roots name)
+  (cond
+    ((null roots) nil)
+    ((equal name (car (car roots))) (car roots))
+    (t (xa-acr-asm-root (cdr roots) name))))
+
+;; Check explicit native ABI argument types, including the exact count.
+(def- xa-acr-asm-args-match (args types table)
+  (cond
+    ((null args) (null types))
+    ((null types) nil)
+    ((equal (xa-air-v-op-type (car args) table) (car types))
+     (xa-acr-asm-args-match (cdr args) (cdr types) table))
+    (t nil)))
+
+;; AIR's built-in verifier does not enforce handwritten call.rt signatures.
+(def- xa-acr-asm-signature-ok (args rets table roots)
+  (let ((root (xa-acr-asm-root roots (xa-air-v-callee-name args))))
+    (or (null root)
+        (and (equal (nth 2 root) rets) (xa-acr-asm-args-match (cdr args) (nth 1 root) table)))))
+
+;; Walk lowered calls, not source syntax, so type checks see actual SSA arguments.
+(def- xa-acr-check-asm-insts (is i n table roots)
+  (if (fx>= i n)
+    t
+    (let* ((ins (xa-air-v-inst-at is i)) (op (xa-air-inst-op ins)))
+      (if (and (xa-air-v-any-call-op-p op)
+               (not (xa-acr-asm-signature-ok (xa-air-inst-args ins)
+                      (xa-acr-param-types (xa-air-inst-dsts ins) nil) table roots)))
+        (error (cat "acr-adapter: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
+        (xa-acr-check-asm-insts is (fx+ i 1) n table roots)))))
+
+;; Tail calls use the enclosing ABI return type instead of lowered destinations.
+(def- xa-acr-check-asm-blocks (bs i n table rets roots)
+  (if (fx>= i n)
+    t
+    (let* ((b (xa-air-v-blk-at bs i)) (is (xa-air-blk-insts b)) (term (xa-air-blk-term b))
+           (op (xa-air-term-op term)))
+      (xa-acr-check-asm-insts is 0 (xa-air-v-ninsts is) table roots)
+      (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
+               (not (xa-acr-asm-signature-ok (xa-air-term-args term) rets table roots)))
+        (error (cat "acr-adapter: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
+        (xa-acr-check-asm-blocks bs (fx+ i 1) n table rets roots)))))
+
+;; Check all handwritten call boundaries before emitting native code.
+(def- xa-acr-check-asm-calls (fs roots)
+  (if (null fs)
+    t
+    (let* ((f (car fs)) (bs (xa-air-fn-blocks f)))
+      (xa-acr-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots)
+      (xa-acr-check-asm-calls (cdr fs) roots))))
+
+;; Compile user-forms with a validated optional manifest via sequential M4b Stage 1, untouched stock Stage 2,
+;; live-lowered optional routines (zero x64 template lookup), Stage 3 user emission, and extended .data ELF finish.
+(def- xa-acr-compile-bundle (user-forms man) (!jit !io !try)
+  (let ((vr (xa-acr-validate-manifest man)))
+    (if (not (xa-acr-ok-p vr))
+      (error (cdr vr))
+      (let* ((vv (cdr vr))
+             (opt-data (nth 0 vv))
+             (opt-rforms (nth 1 vv))
+             (opt-sigs (nth 2 vv))
+             (opt-lbls (nth 3 vv))
+             (asm-norm (nth 4 vv))
+             (data-norm (nth 5 vv))
+             (bridge-by-user (nth 6 vv))
+             ;; Stage 1: reuse stock sequential M4b frontend & optimizer.
+             (s1 (xa-air-m4b-stage1-user user-forms "all" t t nil))
+             (top-fn (nth 0 s1))
+             (fn-lbl-map (nth 1 s1))
+             (cmod0b (nth 2 s1))
+             (data-map (nth 3 s1))
+             (lmod (nth 4 s1))
+             (uses-jit-p (nth 5 s1))
+             (bclo-refs0 (nth 6 s1)))
+        (if uses-jit-p
+          (error "acr-adapter: P0 prototype rejects JIT-host compilation")
+          (let* ((lfuncs0 (xa-air-mod-funcs lmod))
+                 (lf-set (xa-acr-lfunc-name-set lfuncs0 (map)))
+                 (br (xa-acr-build-bridge-ir (xa-acr-man-bridge-map man) fn-lbl-map lf-set nil)))
+            (if (not (xa-acr-ok-p br))
+              (error (cdr br))
+              (let* ((bridge-ir (cdr br))
+                     (user-lfuncs (xa-acr-filter-bridged-lfuncs lfuncs0 bridge-by-user nil))
+                     (lmod-stock (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
+                                   user-lfuncs (xa-air-mod-attrs lmod)))
+                     ;; Stage 2a: untouched stock runtime stream (no stock routine replacements).
+                     (s2 (xa-air-m4b-stage2-rt-opts lmod-stock cmod0b nil bclo-refs0 nil))
+                     (cmod0d (nth 0 s2))
+                     (sst2 (nth 1 s2))
+                     (bclo-refs (nth 2 s2))
+                     ;; Stage 2b: live-lower optional Alien-S v2 routines (never touching x64 templates).
+                     (merged-sigs (xa-acr-merge-map opt-sigs (xa-air-rt-default-sigs)))
+                     (merged-lbls (xa-acr-merge-map opt-lbls (xa-air-rt-full-fn-lbl-map)))
+                     (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
+                     (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
+                     (asm-ok (xa-acr-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
+                     (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
+                     (ver (xa-air-verify-mod-opts opt-lmod t)))
+                (if (null (nth 0 ver))
+                  (error (cat "acr-adapter: optional AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
+                  (let* ((opt-dm (xa-be-x64-build-data-map-loop opt-data (map)))
+                         (opr (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))
+                         (cmod-opt (car opr))
+                         (sst-opt0 (cdr opr))
+                         (sst-opt1 (if (null asm-norm) sst-opt0 (xa-stream-add-ir asm-norm 4194304 sst-opt0)))
+                         (sst-opt (if (null bridge-ir) sst-opt1 (xa-stream-add-ir bridge-ir 4194304 sst-opt1)))
+                         ;; Stage 3: reuse stock M4b Stage 3 user emission.
+                         (ipr (xa-air-m4b-stage3-compile user-lfuncs fn-lbl-map data-map cmod-opt top-fn sst-opt))
+                         (modf (car ipr))
+                         (sstf (cdr ipr))
+                         (bclo-refs-f (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf)))
+                         (rtdata0 (xa-air-m4b-rt-data-opts bclo-refs-f nil))
+                         (rtdata (if (null data-norm)
+                                   rtdata0
+                                   (xa-append-fast rtdata0 (cons (list (xa-op-id "align8")) data-norm))))
+                         (udata (xa-build-user-data modf)))
+                    (xa-stream-finish-elf-opts sstf rtdata udata 0 nil)))))))))))
+
+;;; ============================================================================
+;;; 5. Bundled Trusted P0 Synthetic Fixture & Private Test Entries
+;;; ============================================================================
+
+;; Handwritten x86-64 leaf stub rt_acr_probe_stub(a: i64 in rdi, b: i64 in rsi) -> (a * 3) + b + 7.
+(def xa-acr-p0-stub-ir ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_probe_stub")
+      (mov-rr 0 7)
+      (add-rr 0 7)
+      (add-rr 0 7)
+      (add-rr 0 6)
+      (add-ri 0 7)
+      (ret))))
+
+;; Private P0 static .data IR with scalar word, mutable state, data-to-data relocs, and data-to-code reloc.
+(def xa-acr-p0-data-ir ()
+  (reverse
+    (xa-asm nil
+      (align8)
+      (label "acr_probe_magic")
+      (quad-data 322420463)
+      (label "acr_probe_state")
+      (quad-data 100)
+      (label "acr_probe_table")
+      (quad-label "acr_probe_magic")
+      (quad-label "acr_probe_state")
+      (quad-label "rt_acr_probe_stub"))))
+
+;; Trusted bundled Alien-S v2 P0 fixture forms proving live lowering, AIR data, static relocs, and ASM dispatch.
+(def xa-acr-p0-rt-forms ()
+  '((data "acr_d_probe_bytes" "raw" (66 69 65 77 48))
+    (routine "rt_acr_probe_helper" ((x i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tbl i64 (sym-addr "acr_probe_table"))
+             (magic_p i64 (load i64 (i64->ptr tbl) 0))
+             (state_p i64 (load i64 (i64->ptr tbl) 8))
+             (stub_p i64 (load i64 (i64->ptr tbl) 16))
+             (stub_sym i64 (sym-addr "rt_acr_probe_stub"))
+             (magic i64 (load i64 (i64->ptr magic_p) 0))
+             (old_s i64 (load i64 (i64->ptr state_p) 0))
+             (bp i64 (val->i64 (data "acr_d_probe_bytes")))
+             (b0 i64 (zext i64 (load i8 (i64->ptr bp) 0)))
+             (b4 i64 (zext i64 (load i8 (i64->ptr bp) 4))))
+        (if (or (!= magic 322420463) (!= stub_p stub_sym) (!= b0 66) (!= b4 48))
+          (ret -1))
+        (store i64 (i64->ptr state_p) 0 (+ old_s x))
+        (let ((stub_res i64 (call "rt_acr_probe_stub" x old_s)))
+          (ret (+ (+ stub_res old_s) x)))))
+    (routine "rt_acr_probe_entry" ((arg val)) -> (val)
+      (attrs noguard (entry "rt_acr_probe_alias"))
+      (let* ((raw_x i64 (sar (val->i64 arg) 3))
+             (res i64 (call "rt_acr_probe_helper" raw_x)))
+        (ret (i64->val (shl res 3)))))
+    (routine "rt_acr_probe_read_state" () -> (val)
+      (attrs noguard)
+      (let* ((sp i64 (sym-addr "acr_probe_state"))
+             (v i64 (load i64 (i64->ptr sp) 0)))
+        (ret (i64->val (shl v 3)))))))
+
+;; Exact-signature allowlist matching xa-acr-p0-rt-forms.
+(def xa-acr-p0-expected-sigs ()
+  (list
+    (list "rt_acr_probe_helper" (list "i64") (list "i64"))
+    (list "rt_acr_probe_entry" (list "val") (list "val"))
+    (list "rt_acr_probe_read_state" nil (list "val"))))
+
+;; Construct the checked P0 synthetic fixture manifest.
+(def xa-acr-p0-manifest ()
+  (xa-acr-mk-manifest
+    "xa_acr_p0_probe"
+    (xa-acr-p0-rt-forms)
+    (xa-acr-p0-expected-sigs)
+    (list
+      (list "acr-probe-step" "rt_acr_probe_entry" 1)
+      (list "acr-probe-state" "rt_acr_probe_read_state" 0))
+    (xa-acr-p0-stub-ir)
+    (list (list "rt_acr_probe_stub" (list "i64" "i64") (list "i64")))
+    (xa-acr-p0-data-ir)
+    (list "acr_probe_magic" "acr_probe_state" "acr_probe_table")
+    (list "acr_probe_magic" "acr_probe_state" "rt_acr_probe_stub")))
+
+;; Synthetic bundled user program calling the bridged native probe routines and asserting exact results.
+(def xa-acr-p0-user-forms ()
+  '((def acr-probe-step (x)
+      (if (fx= x -999999999) (acr-probe-step x) (error "acr-bridge-unlinked")))
+    (def acr-probe-state ()
+      (if (fx= 1 2) (acr-probe-state) (error "acr-bridge-unlinked")))
+    (def xa-cli-main () (!io)
+      (let* ((s0 (acr-probe-state))
+             (r1 (acr-probe-step 5))
+             (s1 (acr-probe-state))
+             (r2 (acr-probe-step 10))
+             (s2 (acr-probe-state))
+             (clo acr-probe-step)
+             (r3 (funcall clo 3))
+             (s3 (acr-probe-state)))
+        (if (and (fx= s0 100) (fx= r1 227) (fx= s1 105) (fx= r2 257) (fx= s2 115) (fx= r3 249) (fx= s3 118))
+          (print (cat "acr-p0-probe ok s0=" (str s0) " r1=" (str r1) " s1=" (str s1)
+                      " r2=" (str r2) " s2=" (str s2) " r3=" (str r3) " s3=" (str s3)))
+          (error (cat "acr-p0-probe mismatch s0=" (str s0) " r1=" (str r1) " s1=" (str s1)
+                      " r2=" (str r2) " s2=" (str s2) " r3=" (str r3) " s3=" (str s3))))))))
+
+;; Private P0 test entry (reachable only via the optional aggregate compiler):
+;; builds and returns the packed ELF64 probe for `--call xa-acr-build-probe --out-elf X`.
+(def xa-acr-build-probe () (!jit !io !try)
+  (xa-acr-compile-bundle (xa-acr-p0-user-forms) (xa-acr-p0-manifest)))
+
+;;; ============================================================================
+;;; 6. Fail-Closed Manifest Self-Test Entry (Optional Aggregate Only)
+;;; ============================================================================
+
+;; Assert that a negative manifest validation case fails closed with a message containing expected substring.
+(def xa-acr-expect-reject (label man)
+  (let ((r (xa-acr-validate-manifest man)))
+    (if (xa-acr-ok-p r)
+      (error (cat "acr-manifest-selftest FAILED (unexpectedly accepted): " label))
+      t)))
+
+;; Run negative manifest validation tests verifying fail-closed rejection of stock overrides,
+;; duplicates, signature mismatches, undeclared labels, unresolved relocations, and bad bridges.
+(def xa-acr-selftest-manifest ()
+  (let* ((base-rt (xa-acr-p0-rt-forms))
+         (base-sigs (xa-acr-p0-expected-sigs))
+         (base-bm (list (list "acr-probe-step" "rt_acr_probe_entry" 1)
+                        (list "acr-probe-state" "rt_acr_probe_read_state" 0)))
+         (base-asm (xa-acr-p0-stub-ir))
+         (base-aroots (xa-acr-man-asm-roots (xa-acr-p0-manifest)))
+         (base-data (xa-acr-p0-data-ir))
+         (base-dlbls (list "acr_probe_magic" "acr_probe_state" "acr_probe_table"))
+         (base-relocs (list "acr_probe_magic" "acr_probe_state" "rt_acr_probe_stub"))
+         ;; 1. Stock routine override attempt
+         (m1 (xa-acr-mk-manifest "m1"
+               (cons '(routine "rt_alloc" ((x i64)) -> (i64) (attrs noguard) (ret x)) base-rt)
+               (cons (list "rt_alloc" (list "i64") (list "i64")) base-sigs)
+               base-bm base-asm base-aroots base-data base-dlbls base-relocs))
+         ;; 2. Duplicate routine name
+         (m2 (xa-acr-mk-manifest "m2"
+               (cons '(routine "rt_acr_probe_read_state" () -> (val) (attrs noguard) (ret (nil))) base-rt)
+               base-sigs base-bm base-asm base-aroots base-data base-dlbls base-relocs))
+         ;; 3. Signature mismatch against allowlist
+         (m3 (xa-acr-mk-manifest "m3" base-rt
+               (list (list "rt_acr_probe_helper" (list "val") (list "i64"))
+                     (list "rt_acr_probe_entry" (list "val") (list "val"))
+                     (list "rt_acr_probe_read_state" nil (list "val")))
+               base-bm base-asm base-aroots base-data base-dlbls base-relocs))
+         ;; 4. Stock data label collision
+         (m4 (xa-acr-mk-manifest "m4" base-rt base-sigs base-bm base-asm base-aroots
+               (reverse (xa-asm nil (label "rt_val_t") (quad-data 0)))
+               (list "rt_val_t") nil))
+         ;; 5. Undeclared label in extra-data-ir
+         (m5 (xa-acr-mk-manifest "m5" base-rt base-sigs base-bm base-asm base-aroots
+               base-data (list "acr_probe_magic" "acr_probe_state") base-relocs))
+         ;; 6. Unresolved quad-label relocation target
+         (m6 (xa-acr-mk-manifest "m6" base-rt base-sigs base-bm base-asm base-aroots
+               (reverse (xa-asm nil (label "acr_bad_tbl") (quad-label "acr_nonexistent_sym")))
+               (list "acr_bad_tbl") (list "acr_nonexistent_sym")))
+         ;; 7. Missing handwritten ASM root definition
+         (m7 (xa-acr-mk-manifest "m7" base-rt base-sigs base-bm nil
+               base-aroots base-data base-dlbls base-relocs))
+         ;; 8. Bridge targeting stock routine or wrong arity
+         (m8 (xa-acr-mk-manifest "m8" base-rt base-sigs
+               (list (list "acr-probe-step" "rt_b_null" 1))
+               base-asm base-aroots base-data base-dlbls base-relocs))
+         (m9 (xa-acr-mk-manifest "m9" base-rt base-sigs base-bm
+               (cons (list 0 "_start") base-asm) base-aroots base-data base-dlbls base-relocs))
+         (m10 (xa-acr-mk-manifest "m10" base-rt base-sigs base-bm
+                (cons (list 0 "acr_probe_state") base-asm) base-aroots base-data base-dlbls base-relocs)))
+    (xa-acr-expect-reject "stock-routine-override" m1)
+    (xa-acr-expect-reject "duplicate-routine" m2)
+    (xa-acr-expect-reject "signature-mismatch" m3)
+    (xa-acr-expect-reject "stock-data-collision" m4)
+    (xa-acr-expect-reject "undeclared-data-label" m5)
+    (xa-acr-expect-reject "unresolved-reloc" m6)
+    (xa-acr-expect-reject "missing-asm-root" m7)
+    (xa-acr-expect-reject "bridge-to-stock" m8)
+    (if (not (equal (cdr (xa-acr-validate-manifest m9)) "acr-manifest: reserved ELF label _start"))
+      (error "acr-manifest-selftest: reserved entry was not rejected"))
+    (if (not (equal (cdr (xa-acr-validate-manifest m10)) "acr-manifest: duplicate data label acr_probe_state"))
+      (error "acr-manifest-selftest: non-root text/data collision was not rejected"))
+    "acr-manifest-selftest ok (10/10 rejected)"))
+
+;; Exercise the same lowered native-call verifier used by the adapter with a wrong-arity fixture.
+(def xa-acr-selftest-asm-signature () !try
+  (let* ((roots (xa-acr-man-asm-roots (xa-acr-p0-manifest)))
+         (body '((routine "rt_acr_bad_arity" ((x i64)) -> (i64)
+                   (attrs noguard)
+                   (ret (call "rt_acr_probe_stub" x)))))
+         (sigs (xa-sb-put "rt_acr_probe_stub" (list "i64") (xa-air-rt-default-sigs)))
+         (fns (xa-air-rt-lower-routines body "x86-64" sigs))
+         (res (xa-try (lambda () (xa-acr-check-asm-calls fns roots)))))
+    (if (and (eq (at res 0) 'err)
+             (equal (at res 1) "acr-adapter: ASM call signature mismatch: rt_acr_probe_stub"))
+      "acr-asm-signature-selftest ok (wrong arity rejected)"
+      (error (cat "acr-asm-signature-selftest: unexpected result " (format-sexp res))))))

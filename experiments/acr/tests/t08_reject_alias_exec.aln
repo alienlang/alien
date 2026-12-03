@@ -1,0 +1,11 @@
+;;; experiments/acr/tests/t08_reject_alias_exec.aln -- Negative fixture: aliased first-class sys-exec must be rejected
+
+;; Passing a forbidden blocking builtin through a first-class alias and funcall must still be rejected fail-closed.
+(def- invoke-alias (f) (!exec !dyn)
+  (funcall f (list "/bin/true") ""))
+
+;; Entry point binding sys-exec as a first-class closure value.
+(def xa-cli-main () (!io !exec !dyn)
+  (let ((f sys-exec))
+    (print (str (car (invoke-alias f))))
+    0))
