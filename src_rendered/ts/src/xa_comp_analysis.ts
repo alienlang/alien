@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1581 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1591 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -20176,7 +20176,7 @@ export function xaO2SfEval(expr: unknown, sfenv: unknown, lex: unknown, tenv: un
       if ((!(frec === null))) {
         const ftypes = nth(1n, tstate);
         const fthit = xaSbGetVal(hn, ftypes);
-        const okfn = ((!(totalset === null)) ? (al_truthy(xaSbHasP(hn, totalset)) ? (al_equal(argc, nth(1n, frec)) && (al_bool((!(fthit === null))) && al_equal(tail(fthit), 1n))) : null) : null);
+        const okfn = ((!(totalset === null)) ? ((!(al_equal(hn, head(tstate)))) ? (al_truthy(xaSbHasP(hn, totalset)) ? (al_equal(argc, nth(1n, frec)) && (al_bool((!(fthit === null))) && al_equal(tail(fthit), 1n))) : null) : null) : null);
         return xaO2SfCont(okfn, kstk, sfctx);
       } else if (al_truthy(xaO2ShadowedP(hn, lex))) {
         return xaO2SfCont(null, kstk, sfctx);
@@ -20513,7 +20513,7 @@ export function xaO2TfLoop(stk: unknown, totalset: unknown, tstate: unknown, fun
         const frec = xaSbGetVal(hn, funs);
         const argc = xaListLen(args);
         if ((!(frec === null))) {
-          if (((totalset === null) || (xaSbHasP(hn, totalset) === null) || (!(al_equal(argc, nth(1n, frec)))))) {
+          if (((totalset === null) || al_equal(hn, head(tstate)) || (xaSbHasP(hn, totalset) === null) || (!(al_equal(argc, nth(1n, frec)))))) {
             return null;
           } else {
             const fthit = xaSbGetVal(hn, ftypes);
@@ -25534,6 +25534,44 @@ export function xaO2TotalSeedCands(names: unknown, funs: unknown, fncaps: unknow
   return xaO2TotalSeedCandsWith(names, funs, fncaps, globs, tfn, ftypes, stypes, null, acc);
 }
 
+/** Build a lookup set of all candidate function names for monotonic upper-bound filtering before least-fixpoint iteration. */
+export function xaO2TotalCandsetLoop(cands: unknown, acc: unknown): unknown {
+  if ((cands === null)) {
+    return acc;
+  } else {
+    return xaO2TotalCandsetLoop(tail(cands), xaSbPut(nth(0n, head(cands)), true, acc));
+  }
+}
+
+/** Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`. */
+export function xaO2TotalCandOkP(it: unknown, tset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown): unknown {
+  const fn = nth(0n, it);
+  const body = nth(1n, it);
+  const lex0 = nth(2n, it);
+  const tenv0 = nth(3n, it);
+  const sfenv0 = nth(4n, it);
+  const rtype = nth(5n, it);
+  const tstate = [fn, ftypes, stypes, null, sym("sound"), funs];
+  return (al_truthy(xaO2TfLoop(xaO2TfPushXs(body, lex0, tenv0, sfenv0, null), tset, tstate, funs, ftypes, stypes, globs, null)) ? ((!(al_equal(rtype, 1n))) ? true : xaO2StrictFixnumP(xaTypLastExpr(body), sfenv0, lex0, tenv0, tstate, tset, globs)) : null);
+}
+
+/**
+ * Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
+ * permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
+ */
+export function xaO2TotalPrefilter(cands: unknown, candset: unknown, funs: unknown, ftypes: unknown, stypes: unknown, globs: unknown, acc: unknown): unknown {
+  if ((cands === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(cands);
+    if (al_truthy(xaO2TotalCandOkP(it, candset, funs, ftypes, stypes, globs))) {
+      return xaO2TotalPrefilter(tail(cands), candset, funs, ftypes, stypes, globs, cons(it, acc));
+    } else {
+      return xaO2TotalPrefilter(tail(cands), candset, funs, ftypes, stypes, globs, acc);
+    }
+  }
+}
+
 /**
  * Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
  * into `totaltbl`.
@@ -25544,13 +25582,7 @@ export function xaO2TotalRoundStep(todo: unknown, curset: unknown, funs: unknown
   } else {
     const it = head(todo);
     const fn = nth(0n, it);
-    const body = nth(1n, it);
-    const lex0 = nth(2n, it);
-    const tenv0 = nth(3n, it);
-    const sfenv0 = nth(4n, it);
-    const rtype = nth(5n, it);
-    const tstate = [fn, ftypes, stypes, null, sym("sound"), funs];
-    if ((al_truthy(xaO2TfLoop(xaO2TfPushXs(body, lex0, tenv0, sfenv0, null), curset, tstate, funs, ftypes, stypes, globs, null)) && ((!(al_equal(rtype, 1n))) || al_truthy(xaO2StrictFixnumP(xaTypLastExpr(body), sfenv0, lex0, tenv0, tstate, curset, globs))))) {
+    if (al_truthy(xaO2TotalCandOkP(it, curset, funs, ftypes, stypes, globs))) {
       return xaO2TotalRoundStep(tail(todo), curset, funs, ftypes, stypes, globs, xaSbPut(fn, true, nextset), remcands, true);
     } else {
       return xaO2TotalRoundStep(tail(todo), curset, funs, ftypes, stypes, globs, nextset, cons(it, remcands), changed);
@@ -25572,17 +25604,34 @@ export function xaO2TotalRounds(todo: unknown, curset: unknown, round: unknown, 
   }
 }
 
-/** Top-level `-O2` totality analysis (`totaltbl`) reusing precomputed `mres-tbl` entries. */
+/**
+ * Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
+ * before least-fixpoint rounds.
+ */
 export function xaO2ComputeTotaltblWith(mod: unknown, mresTbl: unknown): unknown {
+  const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
+  const globs = xaCmodXcmglobs(mod);
   const tt = xaCmodTyptbl(mod);
   const ftypes = ((tt === null) ? null : head(tt));
   const stypes = ((tt === null) ? null : head(tail(tt)));
-  const cands = xaO2TotalSeedCandsWith(xaCmodXcmfunord(mod), funs, xaCmodFncaps(mod), xaCmodXcmglobs(mod), xaCmodTraceFn(mod), ftypes, stypes, mresTbl, null);
+  const cands = xaO2TotalSeedCandsWith(names, funs, xaCmodFncaps(mod), globs, xaCmodTraceFn(mod), ftypes, stypes, mresTbl, null);
   if ((cands === null)) {
     return null;
   } else {
-    return xaO2TotalRounds(cands, null, 0n, funs, ftypes, stypes, xaCmodXcmglobs(mod));
+    const candset = xaO2TotalCandsetLoop(cands, null);
+    const viable1 = xaO2TotalPrefilter(cands, candset, funs, ftypes, stypes, globs, null);
+    if ((viable1 === null)) {
+      return null;
+    } else {
+      const candset2 = xaO2TotalCandsetLoop(viable1, null);
+      const viable2 = xaO2TotalPrefilter(viable1, candset2, funs, ftypes, stypes, globs, null);
+      if ((viable2 === null)) {
+        return null;
+      } else {
+        return xaO2TotalRounds(viable2, null, 0n, funs, ftypes, stypes, globs);
+      }
+    }
   }
 }
 
@@ -26517,6 +26566,17 @@ export function xaO2BceMarkEsc(nm: unknown, tbl: unknown): unknown {
   }
 }
 
+/** Return true if every flag in a BCE `ge0` flag list is already `0`. */
+export function xaO2BceFlagsAllZeroP(fs: unknown): unknown {
+  if ((fs === null)) {
+    return true;
+  } else if (al_equal(head(fs), 1n)) {
+    return null;
+  } else {
+    return xaO2BceFlagsAllZeroP(tail(fs));
+  }
+}
+
 /** Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence. */
 export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mode: unknown, benv: unknown, pshad: unknown, mset: unknown, funs: unknown, finfo: unknown, tbl: unknown): unknown {
   const ent = xaSbGetVal(hn, tbl);
@@ -26529,27 +26589,29 @@ export function xaO2BceRecordCall(hn: unknown, args: unknown, curfn: unknown, mo
     if ((!(al_equal(xaListLen(args), nth(1n, frec))))) {
       return xaO2BceMarkEsc(hn, tbl);
     } else {
-      const fi = xaSbGetVal(hn, finfo);
-      const pnames = nth(0n, fi);
-      const ptypes = nth(1n, fi);
-      if (al_eq(mode, sym("both"))) {
-        const olel = nth(2n, ent);
-        const oge0 = nth(3n, ent);
-        const nlel = (al_equal(hn, curfn) ? xaO2BceSelfFilterLelen(olel, args, pnames, pshad, null) : xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, null));
-        const nge0 = (al_equal(hn, curfn) ? xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, nlel, funs, null) : xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, null));
-        const nseen = al_or(nth(1n, ent), () => al_bool((!(al_equal(hn, curfn)))));
-        return xaSbPut(hn, [null, nseen, nlel, nge0], tbl);
-      } else if (al_eq(mode, sym("lelen"))) {
-        const olel = nth(2n, ent);
-        const nlel = (al_equal(hn, curfn) ? xaO2BceSelfFilterLelen(olel, args, pnames, pshad, null) : xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, null));
-        const nseen = al_or(nth(1n, ent), () => al_bool((!(al_equal(hn, curfn)))));
-        return xaSbPut(hn, [null, nseen, nlel, nth(3n, ent)], tbl);
+      const olel = nth(2n, ent);
+      const oge0 = nth(3n, ent);
+      const oseen = nth(1n, ent);
+      if ((al_truthy(oseen) && (olel === null) && al_truthy(xaO2BceFlagsAllZeroP(oge0)))) {
+        return tbl;
       } else {
-        const oge0 = nth(3n, ent);
-        const olel = nth(2n, ent);
-        const nge0 = (al_equal(hn, curfn) ? xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, olel, funs, null) : xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, null));
-        const nseen = al_or(nth(1n, ent), () => al_bool((!(al_equal(hn, curfn)))));
-        return xaSbPut(hn, [null, nseen, olel, nge0], tbl);
+        const fi = xaSbGetVal(hn, finfo);
+        const pnames = nth(0n, fi);
+        const ptypes = nth(1n, fi);
+        if (al_eq(mode, sym("both"))) {
+          const nlel = ((olel === null) ? null : (al_equal(hn, curfn) ? xaO2BceSelfFilterLelen(olel, args, pnames, pshad, null) : xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, null)));
+          const nge0 = (al_equal(hn, curfn) ? xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, nlel, funs, null) : xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, null));
+          const nseen = (al_truthy(oseen) ? oseen : al_bool((!(al_equal(hn, curfn)))));
+          return xaSbPut(hn, [null, nseen, nlel, nge0], tbl);
+        } else if (al_eq(mode, sym("lelen"))) {
+          const nlel = ((olel === null) ? null : (al_equal(hn, curfn) ? xaO2BceSelfFilterLelen(olel, args, pnames, pshad, null) : xaO2BceFilterExtLelen(olel, args, ptypes, benv, funs, mset, null)));
+          const nseen = (al_truthy(oseen) ? oseen : al_bool((!(al_equal(hn, curfn)))));
+          return xaSbPut(hn, [null, nseen, nlel, oge0], tbl);
+        } else {
+          const nge0 = (al_equal(hn, curfn) ? xaO2BceMergeSelfGe0(oge0, args, pnames, pshad, benv, olel, funs, null) : xaO2BceMergeExtGe0(oge0, args, benv, funs, mset, null));
+          const nseen = (al_truthy(oseen) ? oseen : al_bool((!(al_equal(hn, curfn)))));
+          return xaSbPut(hn, [null, nseen, olel, nge0], tbl);
+        }
       }
     }
   }
@@ -27187,10 +27249,40 @@ export function xaO2FbipSeedAll(names: unknown, mod: unknown, funs: unknown, has
   }
 }
 
+/** Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering. */
+export function xaO2FbipUnionCands(names: unknown, ccand: unknown, vcand: unknown, mcand: unknown, rcand: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const fn = head(names);
+    if (((al_truthy(ccand) && al_truthy(xaSbHasP(fn, ccand))) || (al_truthy(vcand) && al_truthy(xaSbHasP(fn, vcand))) || (al_truthy(mcand) && al_truthy(xaSbHasP(fn, mcand))) || (al_truthy(rcand) && al_truthy(xaSbHasP(fn, rcand))))) {
+      return xaO2FbipUnionCands(tail(names), ccand, vcand, mcand, rcand, xaSbPut(fn, true, acc));
+    } else {
+      return xaO2FbipUnionCands(tail(names), ccand, vcand, mcand, rcand, acc);
+    }
+  }
+}
+
+/** Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans. */
+export function xaO2FbipFilterCallers(names: unknown, funs: unknown, unionTbl: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(names);
+    const frec = xaSbGetVal(fn, funs);
+    const body = ((frec === null) ? null : nth(3n, frec));
+    if (((!(body === null)) && al_truthy(xaO2BodyMentionsTblLoop(body, unionTbl)))) {
+      return xaO2FbipFilterCallers(tail(names), funs, unionTbl, cons(fn, acc));
+    } else {
+      return xaO2FbipFilterCallers(tail(names), funs, unionTbl, acc);
+    }
+  }
+}
+
 /**
  * Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
- * using unified single-pass FBIP seeding, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing `noalloc`/`totaltbl`
- * when AST rewriting made no changes.
+ * using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+ * `noalloc`/`totaltbl` when AST rewriting made no changes.
  */
 export function xaO2ComputeLintblMres(mod: unknown, reuse: unknown, noalloc0: unknown, totaltbl0: unknown, fseed: unknown, hasraw: unknown, mresTbl: unknown): unknown {
   const names = xaCmodXcmfunord(mod);
@@ -27206,23 +27298,25 @@ export function xaO2ComputeLintblMres(mod: unknown, reuse: unknown, noalloc0: un
   const vcand = nth(1n, seeds);
   const mcand = nth(2n, seeds);
   const rcand = nth(3n, seeds);
+  const nActive = al_wrap((((ccand === null) ? 0n : 1n) + al_wrap((((vcand === null) ? 0n : 1n) + al_wrap((((mcand === null) ? 0n : 1n) + ((rcand === null) ? 0n : 1n)))))));
+  const scanNames = ((nActive >= 2n) ? xaO2FbipFilterCallers(names, funs, xaO2FbipUnionCands(names, ccand, vcand, mcand, rcand, null), null) : names);
   const ctbl = ((ccand === null) ? null : (() => {
-  const t1 = xaO2LinScanDefuns(names, mod, ccand);
+  const t1 = xaO2LinScanDefuns(scanNames, mod, ccand);
   const t2 = (((tops === null) || (xaO2BodyMentionsTblLoop(tops, t1) === null)) ? t1 : xaO2LinScanLoop(xaPushExprsWith(null, null, tops), "", mod, t1));
   return xaO2LinFinalize(names, funs, t2, null);
 })());
   const vtbl = ((vcand === null) ? null : (() => {
-  const t1 = xaO2VlinScanDefuns(names, mod, vcand);
+  const t1 = xaO2VlinScanDefuns(scanNames, mod, vcand);
   const t2 = (((tops === null) || (xaO2BodyMentionsTblLoop(tops, t1) === null)) ? t1 : xaO2VlinScanLoop(xaO2RlinPush3(tops, null, null, null), "", mod, t1));
   return xaO2VlinFinalize(names, funs, t2, null);
 })());
   const mtbl = ((mcand === null) ? null : (() => {
-  const t1 = xaO2MlinScanDefuns(names, mod, mcand);
+  const t1 = xaO2MlinScanDefuns(scanNames, mod, mcand);
   const t2 = (((tops === null) || (xaO2BodyMentionsTblLoop(tops, t1) === null)) ? t1 : xaO2MlinScanLoop(xaO2RlinPush3(tops, null, null, null), "", mod, t1));
   return xaO2MlinFinalize(names, funs, t2, null);
 })());
   const rtbl = ((rcand === null) ? null : (() => {
-  const t1 = xaO2RlinScanDefuns(names, mod, rcand);
+  const t1 = xaO2RlinScanDefuns(scanNames, mod, rcand);
   const t2 = (((tops === null) || (xaO2BodyMentionsTblLoop(tops, t1) === null)) ? t1 : xaO2RlinScanLoop(xaO2RlinPush3(tops, null, null, null), "", mod, t1));
   return xaO2VlinFinalize(names, funs, t2, null);
 })());
@@ -27347,38 +27441,122 @@ export function xaO2FunsExceedDepthP(names: unknown, funs: unknown, lim: unknown
 }
 
 /**
- * Worker running `-O2` AST rewrites over one chunk of function names, reusing `mres-tbl` and hoisted `pseed`,
- * and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
+ * Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
+ * so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
  */
-export function xaO2RwChunkLoop(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, mresTbl: unknown, acc: unknown): unknown {
+export function xaO2RwKeepFrecP(frec: unknown): unknown {
+  const body = nth(3n, frec);
+  if (((body === null) || (!(tail(body) === null)))) {
+    return null;
+  } else {
+    const b0 = head(body);
+    if (((pairp(b0) === null) || (symbolp(head(b0)) === null))) {
+      return null;
+    } else {
+      const bh = String(head(b0));
+      const arity = nth(1n, frec);
+      const params = nth(2n, frec);
+      if ((al_equal(bh, "vec") || al_equal(bh, "__xa_raw_f64_struct") || al_equal(bh, "__xa_raw_i64_struct") || al_equal(bh, "vec-ref") || al_equal(bh, "__xa_raw_f64_ref") || al_equal(bh, "__xa_raw_i64_ref"))) {
+        return al_bool((xaAstExceedsDepthP(body, 200n) === null));
+      } else if ((al_equal(arity, 1n) && pairp(params) && symbolp(head(params)) && (al_truthy(xaO2AdtAccBodyP(b0, String(head(params)), null)) || al_truthy(xaO2PredBodyP(b0, String(head(params)), null))))) {
+        return al_bool((xaAstExceedsDepthP(body, 200n) === null));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/**
+ * Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
+ * stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
+ */
+export function xaO2RwBuildStubs(names: unknown, funs: unknown, acc: unknown): unknown {
   if ((names === null)) {
-    return reverse(acc);
+    return acc;
   } else {
     const fn = head(names);
     const frec = xaSbGetVal(fn, funs);
+    if ((frec === null)) {
+      return xaO2RwBuildStubs(tail(names), funs, acc);
+    } else {
+      const stub = (al_truthy(xaO2RwKeepFrecP(frec)) ? frec : [head(frec), nth(1n, frec), null, ((nth(3n, frec) === null) ? null : [0n])]);
+      return xaO2RwBuildStubs(tail(names), funs, xaSbPut(fn, stub, acc));
+    }
+  }
+}
+
+/** Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies. */
+export function xaO2PrecomputeNoallocRetcnts(names: unknown, noalloc0: unknown, funs: unknown, globs: unknown, retcnts: unknown): unknown {
+  if ((names === null)) {
+    return retcnts;
+  } else {
+    const fn = head(names);
+    if ((al_truthy(xaSbHasP(fn, noalloc0)) && (xaSbGetVal(fn, retcnts) === null))) {
+      const v = (al_truthy(xaO2FunctionSingleRetP(fn, funs, globs, retcnts)) ? 1n : 2n);
+      return xaO2PrecomputeNoallocRetcnts(tail(names), noalloc0, funs, globs, xaSbPut(fn, v, retcnts));
+    } else {
+      return xaO2PrecomputeNoallocRetcnts(tail(names), noalloc0, funs, globs, retcnts);
+    }
+  }
+}
+
+/** Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback. */
+export function xaO2RwCollectItems(names: unknown, funs: unknown, mresTbl: unknown, safe: unknown, deep: unknown): unknown {
+  if ((names === null)) {
+    return cons(reverse(safe), reverse(deep));
+  } else {
+    const fn = head(names);
+    const frec = xaSbGetVal(fn, funs);
+    const body = ((frec === null) ? null : nth(3n, frec));
+    if (((frec === null) || (body === null))) {
+      return xaO2RwCollectItems(tail(names), funs, mresTbl, safe, deep);
+    } else if (al_truthy(xaAstExceedsDepthP(body, 200n))) {
+      return xaO2RwCollectItems(tail(names), funs, mresTbl, safe, cons(fn, deep));
+    } else {
+      return xaO2RwCollectItems(tail(names), funs, mresTbl, cons([fn, frec, xaSbGetVal(fn, mresTbl)], safe), deep);
+    }
+  }
+}
+
+/**
+ * Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
+ * updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
+ */
+export function xaO2RwChunkLoop(items: unknown, stubs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(items);
+    const fn = nth(0n, it);
+    const frec = nth(1n, it);
+    const mhit = nth(2n, it);
     const params = nth(2n, frec);
     const body = nth(3n, frec);
     const ft0 = ((typtbl === null) ? null : head(typtbl));
     const fhit = xaSbGetVal(fn, ft0);
     const ptypes = ((fhit === null) ? null : head(fhit));
-    const mhit = xaSbGetVal(fn, mresTbl);
     const mset = nth(2n, ((!(mhit === null)) ? mhit : xaAnalyzeFnBodyWith(params, body)));
     const allowbig = xaO2RawI64CtorBodyP(fn, body, typtbl);
     const tenv0 = xaTypEnvBindParams(params, ptypes, null);
     const sfenv0 = xaO2SfenvInitParams(params, ptypes, allowbig, mset, null);
-    const ctxinfo = [fn, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts];
+    const ctxinfo = [fn, stubs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts];
     const pseed = xaO2BshadNames(params, xaSymSetAddList(params, fseed));
-    const rw = xaO2RwFixptPseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0n, null);
+    const rw = xaO2RwFixptPseed(body, pseed, stubs, mset, globs, ctxinfo, tenv0, sfenv0, 0n, null);
     const nbody = head(rw);
     const fchg = tail(rw);
-    const nacc = (al_truthy(fchg) ? (al_truthy(xaAstExceedsDepthP(nbody, 200n)) ? cons(cons(sym("deep"), fn), acc) : cons(cons(fn, [nth(0n, frec), nth(1n, frec), params, nbody]), acc)) : acc);
-    return xaO2RwChunkLoop(tail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, nacc);
+    const nacc = (al_truthy(fchg) ? (al_truthy(xaAstExceedsDepthP(nbody, 200n)) ? cons(cons(sym("deep"), fn), acc) : (() => {
+  const nfrec = [nth(0n, frec), nth(1n, frec), params, nbody];
+  const nmres = xaAnalyzeFnBodyWith(params, nbody);
+  return cons([fn, nfrec, nmres], acc);
+})()) : acc);
+    return xaO2RwChunkLoop(tail(items), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nacc);
   }
 }
 
 /** `pmap-vec` worker entry rewriting one slice of functions under `-O2`. */
 export function xaO2RwChunkWorker(task: unknown): unknown {
-  return xaO2RwChunkLoop(nth(0n, task), nth(1n, task), nth(2n, task), nth(3n, task), nth(4n, task), nth(5n, task), nth(6n, task), nth(7n, task), nth(8n, task), nth(9n, task), nth(10n, task), nth(11n, task), null);
+  return xaO2RwChunkLoop(nth(0n, task), nth(1n, task), nth(2n, task), nth(3n, task), nth(4n, task), nth(5n, task), nth(6n, task), nth(7n, task), nth(8n, task), nth(9n, task), nth(10n, task), null);
 }
 
 /** Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting. */
@@ -27392,16 +27570,16 @@ export function xaO2SplitNamesLoop(names: unknown, remk: unknown, q: unknown, r:
   }
 }
 
-/** Build a vector of parallel worker tasks from split function-name chunks. */
-export function xaO2MkRwTasksLoop(chunks: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, mresTbl: unknown, acc: unknown): unknown {
+/** Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`. */
+export function xaO2MkRwTasksLoop(chunks: unknown, stubs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, acc: unknown): unknown {
   if ((chunks === null)) {
     return xaAirListToVec(reverse(acc));
   } else {
-    return xaO2MkRwTasksLoop(tail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, cons([head(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl], acc));
+    return xaO2MkRwTasksLoop(tail(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, cons([head(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts], acc));
   }
 }
 
-/** Apply one worker's `(fn . new-frec)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback. */
+/** Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback. */
 export function xaO2ApplyRwUpdatesMres(upds: unknown, funs: unknown, mres: unknown, chg: unknown, deep: unknown): unknown {
   if ((upds === null)) {
     return [funs, chg, deep, mres];
@@ -27410,9 +27588,10 @@ export function xaO2ApplyRwUpdatesMres(upds: unknown, funs: unknown, mres: unkno
     if (al_eq(head(u), sym("deep"))) {
       return xaO2ApplyRwUpdatesMres(tail(upds), funs, mres, true, cons(tail(u), deep));
     } else {
-      const fn = head(u);
-      const nfrec = tail(u);
-      const nmres = ((mres === null) ? null : xaSbPut(fn, xaAnalyzeFnBodyWith(nth(2n, nfrec), nth(3n, nfrec)), mres));
+      const fn = nth(0n, u);
+      const nfrec = nth(1n, u);
+      const wmr = nth(2n, u);
+      const nmres = ((mres === null) ? null : xaSbPut(fn, wmr, mres));
       return xaO2ApplyRwUpdatesMres(tail(upds), xaSbPut(fn, nfrec, funs), nmres, true, deep);
     }
   }
@@ -27429,25 +27608,35 @@ export function xaO2MergeRwVecMres(resVec: unknown, idx: unknown, n: unknown, fu
 }
 
 /**
- * Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` for non-sandbox modules with >=160
- * safe-depth defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+ * Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
+ * for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
  */
 export function xaO2RwDefunsParMres(names: unknown, funs: unknown, globs: unknown, fseed: unknown, tfn: unknown, typtbl: unknown, totaltbl0: unknown, noalloc0: unknown, fncaps: unknown, hasraw: unknown, retcnts: unknown, mresTbl: unknown, sb: unknown): unknown {
   const n = xaListLen(names);
-  if (((sb === null) && (n >= 160n) && (xaO2FunsExceedDepthP(names, funs, 200n) === null))) {
-    const nw = ((n >= 640n) ? 8n : 4n);
-    const chunks = xaO2SplitNamesLoop(names, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), null);
-    const tasks = xaO2MkRwTasksLoop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, null);
-    const resVec = pmapVec(xaO2RwChunkWorker, tasks);
-    const mr = xaO2MergeRwVecMres(resVec, 0n, al_len(resVec), funs, mresTbl, null, null);
-    const funs1 = nth(0n, mr);
-    const chg1 = nth(1n, mr);
-    const deep = nth(2n, mr);
-    const mres1 = nth(3n, mr);
-    if ((deep === null)) {
-      return [funs1, chg1, mres1];
+  if (((sb === null) && (n >= 160n))) {
+    const pr = xaO2RwCollectItems(names, funs, mresTbl, null, null);
+    const safe = head(pr);
+    const deep0 = tail(pr);
+    const ns = xaListLen(safe);
+    if ((ns < 80n)) {
+      return xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, null);
     } else {
-      return xaO2RwDefunsLoopMres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres1, chg1);
+      const stubs = xaO2RwBuildStubs(names, funs, null);
+      const retcnts1 = ((noalloc0 === null) ? retcnts : xaO2PrecomputeNoallocRetcnts(names, noalloc0, funs, globs, retcnts));
+      const nw = ((ns >= 640n) ? 16n : ((ns >= 320n) ? 8n : 4n));
+      const chunks = xaO2SplitNamesLoop(safe, nw, al_wrap(al_div(ns, nw)), al_mod(ns, nw), null);
+      const tasks = xaO2MkRwTasksLoop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, null);
+      const resVec = pmapVec(xaO2RwChunkWorker, tasks);
+      const mr = xaO2MergeRwVecMres(resVec, 0n, al_len(resVec), funs, mresTbl, null, null);
+      const funs1 = nth(0n, mr);
+      const chg1 = nth(1n, mr);
+      const deep = xaAppendFast(deep0, nth(2n, mr));
+      const mres1 = nth(3n, mr);
+      if ((deep === null)) {
+        return [funs1, chg1, mres1];
+      } else {
+        return xaO2RwDefunsLoopMres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, mres1, chg1);
+      }
     }
   } else {
     return xaO2RwDefunsLoopMres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mresTbl, null);
@@ -27464,13 +27653,14 @@ export function xaO2RwDefunsPar(names: unknown, funs: unknown, globs: unknown, f
 export function xaO2TransformModMres(mod: unknown, mres0: unknown): unknown {
   const names = xaCmodXcmfunord(mod);
   const funs0 = xaCmodXcmfuns(mod);
+  const sb = xaCmodSandboxP(mod);
   const mr0 = ((!(mres0 === null)) ? mres0 : xaO2MresBuild(names, funs0, null));
   const fseed = xaO2BshadFns(names, null);
   const totaltbl0 = xaO2ComputeTotaltblWith(mod, mr0);
   const hasraw = xaO2ModHasRawStructP(mod);
   const sr0 = xaO2NoallocSeedWith(names, funs0, hasraw, mr0, null, null);
   const noalloc0 = xaO2NoallocFixpt(tail(sr0), funs0, head(sr0), hasraw);
-  const rwr = xaO2RwDefunsParMres(names, funs0, xaCmodXcmglobs(mod), fseed, xaCmodTraceFn(mod), xaCmodTyptbl(mod), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5n, xaCmodCflags(mod)), mr0, xaCmodSandboxP(mod));
+  const rwr = xaO2RwDefunsParMres(names, funs0, xaCmodXcmglobs(mod), fseed, xaCmodTraceFn(mod), xaCmodTyptbl(mod), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5n, xaCmodCflags(mod)), mr0, sb);
   const nfuns = nth(0n, rwr);
   const rwchg = nth(1n, rwr);
   const mres1 = nth(2n, rwr);

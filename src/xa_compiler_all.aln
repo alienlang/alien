@@ -140370,6 +140370,7 @@
                       (fthit (xa-sb-get-val hn ftypes))
                       (okfn
                         (and (not (null totalset))
+                          (not (equal hn (car tstate)))
                           (xa-sb-has-p hn totalset)
                           (equal argc (nth 1 frec))
                           (not (null fthit))
@@ -140668,6 +140669,7 @@
                 (cond
                   ((not (null frec))
                    (if (or (null totalset)
+                         (equal hn (car tstate))
                          (null (xa-sb-has-p hn totalset))
                          (not (equal argc (nth 1 frec))))
                      nil
@@ -144762,22 +144764,43 @@
 (def xa-o2-total-seed-cands (names funs fncaps globs tfn ftypes stypes acc)
   (xa-o2-total-seed-cands-with names funs fncaps globs tfn ftypes stypes nil acc))
 
+;; Build a lookup set of all candidate function names for monotonic upper-bound filtering before least-fixpoint iteration.
+(def xa-o2-total-candset-loop (cands acc)
+  (if (null cands)
+    acc
+    (xa-o2-total-candset-loop (cdr cands) (xa-sb-put (nth 0 (car cands)) t acc))))
+
+;; Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
+(def xa-o2-total-cand-ok-p (it tset funs ftypes stypes globs)
+  (let* ((fn (nth 0 it))
+         (body (nth 1 it))
+         (lex0 (nth 2 it))
+         (tenv0 (nth 3 it))
+         (sfenv0 (nth 4 it))
+         (rtype (nth 5 it))
+         (tstate (list fn ftypes stypes nil 'sound funs)))
+    (and (xa-o2-tf-loop (xa-o2-tf-push-xs body lex0 tenv0 sfenv0 nil) tset tstate funs ftypes stypes globs nil)
+         (or (not (equal rtype 1))
+             (xa-o2-strict-fixnum-p (xa-typ-last-expr body) sfenv0 lex0 tenv0 tstate tset globs)))))
+
+;; Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
+;; permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
+(def xa-o2-total-prefilter (cands candset funs ftypes stypes globs acc)
+  (if (null cands)
+    (reverse acc)
+    (let ((it (car cands)))
+      (if (xa-o2-total-cand-ok-p it candset funs ftypes stypes globs)
+        (xa-o2-total-prefilter (cdr cands) candset funs ftypes stypes globs (cons it acc))
+        (xa-o2-total-prefilter (cdr cands) candset funs ftypes stypes globs acc)))))
+
 ;; Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 ;; into `totaltbl`.
 (def xa-o2-total-round-step (todo curset funs ftypes stypes globs nextset remcands changed)
   (if (null todo)
     (list changed nextset (reverse remcands))
     (let* ((it (car todo))
-           (fn (nth 0 it))
-           (body (nth 1 it))
-           (lex0 (nth 2 it))
-           (tenv0 (nth 3 it))
-           (sfenv0 (nth 4 it))
-           (rtype (nth 5 it))
-           (tstate (list fn ftypes stypes nil 'sound funs)))
-      (if (and (xa-o2-tf-loop (xa-o2-tf-push-xs body lex0 tenv0 sfenv0 nil) curset tstate funs ftypes stypes globs nil)
-               (or (not (equal rtype 1))
-                   (xa-o2-strict-fixnum-p (xa-typ-last-expr body) sfenv0 lex0 tenv0 tstate curset globs)))
+           (fn (nth 0 it)))
+      (if (xa-o2-total-cand-ok-p it curset funs ftypes stypes globs)
         (xa-o2-total-round-step (cdr todo) curset funs ftypes stypes globs (xa-sb-put fn t nextset) remcands t)
         (xa-o2-total-round-step (cdr todo) curset funs ftypes stypes globs nextset (cons it remcands) changed)))))
 
@@ -144790,16 +144813,27 @@
         (nth 1 sr)
         (xa-o2-total-rounds (nth 2 sr) (nth 1 sr) (+ round 1) funs ftypes stypes globs)))))
 
-;; Top-level `-O2` totality analysis (`totaltbl`) reusing precomputed `mres-tbl` entries.
+;; Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
+;; before least-fixpoint rounds.
 (def xa-o2-compute-totaltbl-with (mod mres-tbl)
-  (let* ((funs (xa-cmod-xcmfuns mod))
+  (let* ((names (xa-cmod-xcmfunord mod))
+         (funs (xa-cmod-xcmfuns mod))
+         (globs (xa-cmod-xcmglobs mod))
          (tt (xa-cmod-typtbl mod))
          (ftypes (if (null tt) nil (car tt)))
          (stypes (if (null tt) nil (car (cdr tt))))
-         (cands (xa-o2-total-seed-cands-with (xa-cmod-xcmfunord mod) funs (xa-cmod-fncaps mod) (xa-cmod-xcmglobs mod) (xa-cmod-trace-fn mod) ftypes stypes mres-tbl nil)))
+         (cands (xa-o2-total-seed-cands-with names funs (xa-cmod-fncaps mod) globs (xa-cmod-trace-fn mod) ftypes stypes mres-tbl nil)))
     (if (null cands)
       nil
-      (xa-o2-total-rounds cands nil 0 funs ftypes stypes (xa-cmod-xcmglobs mod)))))
+      (let* ((candset (xa-o2-total-candset-loop cands nil))
+             (viable1 (xa-o2-total-prefilter cands candset funs ftypes stypes globs nil)))
+        (if (null viable1)
+          nil
+          (let* ((candset2 (xa-o2-total-candset-loop viable1 nil))
+                 (viable2 (xa-o2-total-prefilter viable1 candset2 funs ftypes stypes globs nil)))
+            (if (null viable2)
+              nil
+              (xa-o2-total-rounds viable2 nil 0 funs ftypes stypes globs))))))))
 
 ;; Top-level `-O2` totality analysis (`totaltbl`) proving pure functions never raise traps, unlocking DCE and LICM.
 (def xa-o2-compute-totaltbl (mod)
@@ -145542,6 +145576,13 @@
       ((nth 0 ent) tbl)
       (t (xa-sb-put nm (list t (nth 1 ent) nil nil) tbl)))))
 
+;; Return true if every flag in a BCE `ge0` flag list is already `0`.
+(def xa-o2-bce-flags-all-zero-p (fs)
+  (cond
+    ((null fs) t)
+    ((equal (car fs) 1) nil)
+    (t (xa-o2-bce-flags-all-zero-p (cdr fs)))))
+
 ;; Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
 (def xa-o2-bce-record-call (hn args curfn mode benv pshad mset funs finfo tbl)
   (let ((ent (xa-sb-get-val hn tbl)))
@@ -145552,36 +145593,44 @@
        (let ((frec (xa-sb-get-val hn funs)))
          (if (not (equal (xa-list-len args) (nth 1 frec)))
            (xa-o2-bce-mark-esc hn tbl)
-           (let* ((fi (xa-sb-get-val hn finfo))
-                  (pnames (nth 0 fi))
-                  (ptypes (nth 1 fi)))
-               (cond
-                 ((eq mode 'both)
-                  (let* ((olel (nth 2 ent))
-                         (oge0 (nth 3 ent))
-                         (nlel (if (equal hn curfn)
-                                 (xa-o2-bce-self-filter-lelen olel args pnames pshad nil)
-                                 (xa-o2-bce-filter-ext-lelen olel args ptypes benv funs mset nil)))
-                         (nge0 (if (equal hn curfn)
-                                 (xa-o2-bce-merge-self-ge0 oge0 args pnames pshad benv nlel funs nil)
-                                 (xa-o2-bce-merge-ext-ge0 oge0 args benv funs mset nil)))
-                         (nseen (or (nth 1 ent) (not (equal hn curfn)))))
-                    (xa-sb-put hn (list nil nseen nlel nge0) tbl)))
-                 ((eq mode 'lelen)
-                  (let* ((olel (nth 2 ent))
-                         (nlel (if (equal hn curfn)
-                                 (xa-o2-bce-self-filter-lelen olel args pnames pshad nil)
-                                 (xa-o2-bce-filter-ext-lelen olel args ptypes benv funs mset nil)))
-                         (nseen (or (nth 1 ent) (not (equal hn curfn)))))
-                    (xa-sb-put hn (list nil nseen nlel (nth 3 ent)) tbl)))
-                 (t
-                  (let* ((oge0 (nth 3 ent))
-                         (olel (nth 2 ent))
-                         (nge0 (if (equal hn curfn)
-                                 (xa-o2-bce-merge-self-ge0 oge0 args pnames pshad benv olel funs nil)
-                                 (xa-o2-bce-merge-ext-ge0 oge0 args benv funs mset nil)))
-                         (nseen (or (nth 1 ent) (not (equal hn curfn)))))
-                    (xa-sb-put hn (list nil nseen olel nge0) tbl)))))))))))
+           (let ((olel (nth 2 ent))
+                 (oge0 (nth 3 ent))
+                 (oseen (nth 1 ent)))
+             (if (and oseen (null olel) (xa-o2-bce-flags-all-zero-p oge0))
+               tbl
+               (let* ((fi (xa-sb-get-val hn finfo))
+                      (pnames (nth 0 fi))
+                      (ptypes (nth 1 fi)))
+                 (cond
+                   ((eq mode 'both)
+                    (let* ((nlel
+                             (cond
+                               ((null olel) nil)
+                               ((equal hn curfn)
+                                (xa-o2-bce-self-filter-lelen olel args pnames pshad nil))
+                               (t
+                                (xa-o2-bce-filter-ext-lelen olel args ptypes benv funs mset nil))))
+                           (nge0 (if (equal hn curfn)
+                                   (xa-o2-bce-merge-self-ge0 oge0 args pnames pshad benv nlel funs nil)
+                                   (xa-o2-bce-merge-ext-ge0 oge0 args benv funs mset nil)))
+                           (nseen (or oseen (not (equal hn curfn)))))
+                      (xa-sb-put hn (list nil nseen nlel nge0) tbl)))
+                   ((eq mode 'lelen)
+                    (let* ((nlel
+                             (cond
+                               ((null olel) nil)
+                               ((equal hn curfn)
+                                (xa-o2-bce-self-filter-lelen olel args pnames pshad nil))
+                               (t
+                                (xa-o2-bce-filter-ext-lelen olel args ptypes benv funs mset nil))))
+                           (nseen (or oseen (not (equal hn curfn)))))
+                      (xa-sb-put hn (list nil nseen nlel oge0) tbl)))
+                   (t
+                    (let* ((nge0 (if (equal hn curfn)
+                                   (xa-o2-bce-merge-self-ge0 oge0 args pnames pshad benv olel funs nil)
+                                   (xa-o2-bce-merge-ext-ge0 oge0 args benv funs mset nil)))
+                           (nseen (or oseen (not (equal hn curfn)))))
+                      (xa-sb-put hn (list nil nseen olel nge0) tbl)))))))))))))
 
 ;; Pushes expressions paired with `(benv pshad)` onto the BCE call-site scanner stack.
 (def xa-o2-bce-push-list (xs benv pshad stk)
@@ -146077,9 +146126,32 @@
                              r0)))
                   (xa-o2-fbip-seed-all (cdr names) mod funs hasexps expset fseed do-c do-r mres-tbl nc nv nm nr))))))))))
 
+;; Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
+(def xa-o2-fbip-union-cands (names ccand vcand mcand rcand acc)
+  (if (null names)
+    acc
+    (let ((fn (car names)))
+      (if (or (and ccand (xa-sb-has-p fn ccand))
+              (and vcand (xa-sb-has-p fn vcand))
+              (and mcand (xa-sb-has-p fn mcand))
+              (and rcand (xa-sb-has-p fn rcand)))
+        (xa-o2-fbip-union-cands (cdr names) ccand vcand mcand rcand (xa-sb-put fn t acc))
+        (xa-o2-fbip-union-cands (cdr names) ccand vcand mcand rcand acc)))))
+
+;; Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
+(def xa-o2-fbip-filter-callers (names funs union-tbl acc)
+  (if (null names)
+    (reverse acc)
+    (let* ((fn (car names))
+           (frec (xa-sb-get-val fn funs))
+           (body (if (null frec) nil (nth 3 frec))))
+      (if (and (not (null body)) (xa-o2-body-mentions-tbl-loop body union-tbl))
+        (xa-o2-fbip-filter-callers (cdr names) funs union-tbl (cons fn acc))
+        (xa-o2-fbip-filter-callers (cdr names) funs union-tbl acc)))))
+
 ;; Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-;; using unified single-pass FBIP seeding, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing `noalloc`/`totaltbl`
-;; when AST rewriting made no changes.
+;; using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+;; `noalloc`/`totaltbl` when AST rewriting made no changes.
 (def xa-o2-compute-lintbl-mres (mod reuse noalloc0 totaltbl0 fseed hasraw mres-tbl)
   (let* ((names (xa-cmod-xcmfunord mod))
          (funs (xa-cmod-xcmfuns mod))
@@ -146094,30 +146166,36 @@
          (vcand (nth 1 seeds))
          (mcand (nth 2 seeds))
          (rcand (nth 3 seeds))
+         (n-active (fx+ (if (null ccand) 0 1)
+                     (fx+ (if (null vcand) 0 1)
+                       (fx+ (if (null mcand) 0 1) (if (null rcand) 0 1)))))
+         (scan-names (if (fx>= n-active 2)
+                       (xa-o2-fbip-filter-callers names funs (xa-o2-fbip-union-cands names ccand vcand mcand rcand nil) nil)
+                       names))
          (ctbl (if (null ccand)
                  nil
-                 (let* ((t1 (xa-o2-lin-scan-defuns names mod ccand))
+                 (let* ((t1 (xa-o2-lin-scan-defuns scan-names mod ccand))
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
                               (xa-o2-lin-scan-loop (xa-push-exprs-with nil nil tops) "" mod t1))))
                    (xa-o2-lin-finalize names funs t2 nil))))
          (vtbl (if (null vcand)
                  nil
-                 (let* ((t1 (xa-o2-vlin-scan-defuns names mod vcand))
+                 (let* ((t1 (xa-o2-vlin-scan-defuns scan-names mod vcand))
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
                               (xa-o2-vlin-scan-loop (xa-o2-rlin-push3 tops nil nil nil) "" mod t1))))
                    (xa-o2-vlin-finalize names funs t2 nil))))
          (mtbl (if (null mcand)
                  nil
-                 (let* ((t1 (xa-o2-mlin-scan-defuns names mod mcand))
+                 (let* ((t1 (xa-o2-mlin-scan-defuns scan-names mod mcand))
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
                               (xa-o2-mlin-scan-loop (xa-o2-rlin-push3 tops nil nil nil) "" mod t1))))
                    (xa-o2-mlin-finalize names funs t2 nil))))
          (rtbl (if (null rcand)
                  nil
-                 (let* ((t1 (xa-o2-rlin-scan-defuns names mod rcand))
+                 (let* ((t1 (xa-o2-rlin-scan-defuns scan-names mod rcand))
                         (t2 (if (or (null tops) (null (xa-o2-body-mentions-tbl-loop tops t1)))
                               t1
                               (xa-o2-rlin-scan-loop (xa-o2-rlin-push3 tops nil nil nil) "" mod t1))))
@@ -146210,40 +146288,109 @@
         t
         (xa-o2-funs-exceed-depth-p (cdr names) funs lim)))))
 
-;; Worker running `-O2` AST rewrites over one chunk of function names, reusing `mres-tbl` and hoisted `pseed`,
-;; and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
-(def xa-o2-rw-chunk-loop (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl acc)
+;; Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
+;; so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
+(def xa-o2-rw-keep-frec-p (frec)
+  (let ((body (nth 3 frec)))
+    (if (or (null body) (not (null (cdr body))))
+      nil
+      (let ((b0 (car body)))
+        (if (or (null (pairp b0)) (null (symbolp (car b0))))
+          nil
+          (let ((bh (str (car b0)))
+                (arity (nth 1 frec))
+                (params (nth 2 frec)))
+            (cond
+              ((or (equal bh "vec")
+                   (equal bh "__xa_raw_f64_struct")
+                   (equal bh "__xa_raw_i64_struct")
+                   (equal bh "vec-ref")
+                   (equal bh "__xa_raw_f64_ref")
+                   (equal bh "__xa_raw_i64_ref"))
+               (null (xa-ast-exceeds-depth-p body 200)))
+              ((and (equal arity 1) (pairp params) (symbolp (car params))
+                    (or (xa-o2-adt-acc-body-p b0 (str (car params)) nil)
+                        (xa-o2-pred-body-p b0 (str (car params)) nil)))
+               (null (xa-ast-exceeds-depth-p body 200)))
+              (t nil))))))))
+
+;; Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
+;; stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
+(def xa-o2-rw-build-stubs (names funs acc)
   (if (null names)
-    (reverse acc)
+    acc
+    (let* ((fn (car names))
+           (frec (xa-sb-get-val fn funs)))
+      (if (null frec)
+        (xa-o2-rw-build-stubs (cdr names) funs acc)
+        (let ((stub (if (xa-o2-rw-keep-frec-p frec)
+                      frec
+                      (list (car frec) (nth 1 frec) nil (if (null (nth 3 frec)) nil (list 0))))))
+          (xa-o2-rw-build-stubs (cdr names) funs (xa-sb-put fn stub acc)))))))
+
+;; Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
+(def xa-o2-precompute-noalloc-retcnts (names noalloc0 funs globs retcnts)
+  (if (null names)
+    retcnts
+    (let ((fn (car names)))
+      (if (and (xa-sb-has-p fn noalloc0) (null (xa-sb-get-val fn retcnts)))
+        (let ((v (if (xa-o2-function-single-ret-p fn funs globs retcnts) 1 2)))
+          (xa-o2-precompute-noalloc-retcnts (cdr names) noalloc0 funs globs (xa-sb-put fn v retcnts)))
+        (xa-o2-precompute-noalloc-retcnts (cdr names) noalloc0 funs globs retcnts)))))
+
+;; Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
+(def xa-o2-rw-collect-items (names funs mres-tbl safe deep)
+  (if (null names)
+    (cons (reverse safe) (reverse deep))
     (let* ((fn (car names))
            (frec (xa-sb-get-val fn funs))
+           (body (if (null frec) nil (nth 3 frec))))
+      (cond
+        ((or (null frec) (null body))
+         (xa-o2-rw-collect-items (cdr names) funs mres-tbl safe deep))
+        ((xa-ast-exceeds-depth-p body 200)
+         (xa-o2-rw-collect-items (cdr names) funs mres-tbl safe (cons fn deep)))
+        (t
+         (xa-o2-rw-collect-items (cdr names) funs mres-tbl
+           (cons (list fn frec (xa-sb-get-val fn mres-tbl)) safe) deep))))))
+
+;; Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
+;; updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
+(def xa-o2-rw-chunk-loop (items stubs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts acc)
+  (if (null items)
+    (reverse acc)
+    (let* ((it (car items))
+           (fn (nth 0 it))
+           (frec (nth 1 it))
+           (mhit (nth 2 it))
            (params (nth 2 frec))
            (body (nth 3 frec))
            (ft0 (if (null typtbl) nil (car typtbl)))
            (fhit (xa-sb-get-val fn ft0))
            (ptypes (if (null fhit) nil (car fhit)))
-           (mhit (xa-sb-get-val fn mres-tbl))
            (mset (nth 2 (if (not (null mhit)) mhit (xa-analyze-fn-body-with params body))))
            (allowbig (xa-o2-raw-i64-ctor-body-p fn body typtbl))
            (tenv0 (xa-typ-env-bind-params params ptypes nil))
            (sfenv0 (xa-o2-sfenv-init-params params ptypes allowbig mset nil))
-           (ctxinfo (list fn funs tfn typtbl totaltbl0 noalloc0 fncaps globs hasraw retcnts))
+           (ctxinfo (list fn stubs tfn typtbl totaltbl0 noalloc0 fncaps globs hasraw retcnts))
            (pseed (xa-o2-bshad-names params (xa-sym-set-add-list params fseed)))
-           (rw (xa-o2-rw-fixpt-pseed body pseed funs mset globs ctxinfo tenv0 sfenv0 0 nil))
+           (rw (xa-o2-rw-fixpt-pseed body pseed stubs mset globs ctxinfo tenv0 sfenv0 0 nil))
            (nbody (car rw))
            (fchg (cdr rw))
            (nacc (if fchg
                    (if (xa-ast-exceeds-depth-p nbody 200)
                      (cons (cons 'deep fn) acc)
-                     (cons (cons fn (list (nth 0 frec) (nth 1 frec) params nbody)) acc))
+                     (let ((nfrec (list (nth 0 frec) (nth 1 frec) params nbody))
+                           (nmres (xa-analyze-fn-body-with params nbody)))
+                       (cons (list fn nfrec nmres) acc)))
                    acc)))
-      (xa-o2-rw-chunk-loop (cdr names) funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl nacc))))
+      (xa-o2-rw-chunk-loop (cdr items) stubs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts nacc))))
 
 ;; `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
 (def xa-o2-rw-chunk-worker (task)
   (xa-o2-rw-chunk-loop
     (nth 0 task) (nth 1 task) (nth 2 task) (nth 3 task) (nth 4 task)
-    (nth 5 task) (nth 6 task) (nth 7 task) (nth 8 task) (nth 9 task) (nth 10 task) (nth 11 task) nil))
+    (nth 5 task) (nth 6 task) (nth 7 task) (nth 8 task) (nth 9 task) (nth 10 task) nil))
 
 ;; Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
 (def xa-o2-split-names-loop (names remk q r acc)
@@ -146253,25 +146400,24 @@
            (sp (xa-take-drop names sz nil)))
       (xa-o2-split-names-loop (cdr sp) (fx- remk 1) q (if (fx> r 0) (fx- r 1) 0) (cons (car sp) acc)))))
 
-;; Build a vector of parallel worker tasks from split function-name chunks.
-(def xa-o2-mk-rw-tasks-loop (chunks funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl acc)
+;; Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
+(def xa-o2-mk-rw-tasks-loop (chunks stubs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts acc)
   (if (null chunks)
     (xa-air-list-to-vec (reverse acc))
-    (xa-o2-mk-rw-tasks-loop (cdr chunks) funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl
-      (cons (list (car chunks) funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl) acc))))
+    (xa-o2-mk-rw-tasks-loop (cdr chunks) stubs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts
+      (cons (list (car chunks) stubs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts) acc))))
 
-;; Apply one worker's `(fn . new-frec)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
+;; Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
 (def xa-o2-apply-rw-updates-mres (upds funs mres chg deep)
   (if (null upds)
     (list funs chg deep mres)
     (let ((u (car upds)))
       (if (eq (car u) 'deep)
         (xa-o2-apply-rw-updates-mres (cdr upds) funs mres t (cons (cdr u) deep))
-        (let* ((fn (car u))
-               (nfrec (cdr u))
-               (nmres (if (null mres)
-                        nil
-                        (xa-sb-put fn (xa-analyze-fn-body-with (nth 2 nfrec) (nth 3 nfrec)) mres))))
+        (let* ((fn (nth 0 u))
+               (nfrec (nth 1 u))
+               (wmr (nth 2 u))
+               (nmres (if (null mres) nil (xa-sb-put fn wmr mres))))
           (xa-o2-apply-rw-updates-mres (cdr upds) (xa-sb-put fn nfrec funs) nmres t deep))))))
 
 ;; Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
@@ -146281,23 +146427,31 @@
     (let ((pr (xa-o2-apply-rw-updates-mres (at res-vec idx) funs mres chg deep)))
       (xa-o2-merge-rw-vec-mres res-vec (fx+ idx 1) n (nth 0 pr) (nth 3 pr) (nth 1 pr) (nth 2 pr)))))
 
-;; Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` for non-sandbox modules with >=160
-;; safe-depth defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+;; Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
+;; for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 (def xa-o2-rw-defuns-par-mres (names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl sb)
   (let ((n (xa-list-len names)))
-    (if (and (null sb) (fx>= n 160) (null (xa-o2-funs-exceed-depth-p names funs 200)))
-      (let* ((nw (if (fx>= n 640) 8 4))
-             (chunks (xa-o2-split-names-loop names nw (fx/ n nw) (fxmod n nw) nil))
-             (tasks (xa-o2-mk-rw-tasks-loop chunks funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl nil))
-             (res-vec (pmap-vec xa-o2-rw-chunk-worker tasks))
-             (mr (xa-o2-merge-rw-vec-mres res-vec 0 (vec-len res-vec) funs mres-tbl nil nil))
-             (funs1 (nth 0 mr))
-             (chg1 (nth 1 mr))
-             (deep (nth 2 mr))
-             (mres1 (nth 3 mr)))
-        (if (null deep)
-          (list funs1 chg1 mres1)
-          (xa-o2-rw-defuns-loop-mres deep funs1 globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres1 chg1)))
+    (if (and (null sb) (fx>= n 160))
+      (let* ((pr (xa-o2-rw-collect-items names funs mres-tbl nil nil))
+             (safe (car pr))
+             (deep0 (cdr pr))
+             (ns (xa-list-len safe)))
+        (if (fx< ns 80)
+          (xa-o2-rw-defuns-loop-mres names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl nil)
+          (let* ((stubs (xa-o2-rw-build-stubs names funs nil))
+                 (retcnts1 (if (null noalloc0) retcnts (xa-o2-precompute-noalloc-retcnts names noalloc0 funs globs retcnts)))
+                 (nw (cond ((fx>= ns 640) 16) ((fx>= ns 320) 8) (t 4)))
+                 (chunks (xa-o2-split-names-loop safe nw (fx/ ns nw) (fxmod ns nw) nil))
+                 (tasks (xa-o2-mk-rw-tasks-loop chunks stubs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts1 nil))
+                 (res-vec (pmap-vec xa-o2-rw-chunk-worker tasks))
+                 (mr (xa-o2-merge-rw-vec-mres res-vec 0 (vec-len res-vec) funs mres-tbl nil nil))
+                 (funs1 (nth 0 mr))
+                 (chg1 (nth 1 mr))
+                 (deep (xa-append-fast deep0 (nth 2 mr)))
+                 (mres1 (nth 3 mr)))
+            (if (null deep)
+              (list funs1 chg1 mres1)
+              (xa-o2-rw-defuns-loop-mres deep funs1 globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts1 mres1 chg1)))))
       (xa-o2-rw-defuns-loop-mres names funs globs fseed tfn typtbl totaltbl0 noalloc0 fncaps hasraw retcnts mres-tbl nil))))
 
 ;; Run `-O2` AST rewrites across all functions, parallelizing via `pmap-vec` for non-sandbox modules with >=160 safe-depth defs.
@@ -146309,13 +146463,14 @@
 (def xa-o2-transform-mod-mres (mod mres0)
   (let* ((names (xa-cmod-xcmfunord mod))
          (funs0 (xa-cmod-xcmfuns mod))
+         (sb (xa-cmod-sandbox-p mod))
          (mr0 (if (not (null mres0)) mres0 (xa-o2-mres-build names funs0 nil)))
          (fseed (xa-o2-bshad-fns names nil))
          (totaltbl0 (xa-o2-compute-totaltbl-with mod mr0))
          (hasraw (xa-o2-mod-has-raw-struct-p mod))
          (sr0 (xa-o2-noalloc-seed-with names funs0 hasraw mr0 nil nil))
          (noalloc0 (xa-o2-noalloc-fixpt (cdr sr0) funs0 (car sr0) hasraw))
-         (rwr (xa-o2-rw-defuns-par-mres names funs0 (xa-cmod-xcmglobs mod) fseed (xa-cmod-trace-fn mod) (xa-cmod-typtbl mod) totaltbl0 noalloc0 (xa-cmod-fncaps mod) hasraw (xa-nth-safe 5 (xa-cmod-cflags mod)) mr0 (xa-cmod-sandbox-p mod)))
+         (rwr (xa-o2-rw-defuns-par-mres names funs0 (xa-cmod-xcmglobs mod) fseed (xa-cmod-trace-fn mod) (xa-cmod-typtbl mod) totaltbl0 noalloc0 (xa-cmod-fncaps mod) hasraw (xa-nth-safe 5 (xa-cmod-cflags mod)) mr0 sb))
          (nfuns (nth 0 rwr))
          (rwchg (nth 1 rwr))
          (mres1 (nth 2 rwr))

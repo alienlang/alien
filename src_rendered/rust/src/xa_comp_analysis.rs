@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1581 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1591 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19475,7 +19475,7 @@ pub fn xa_o2_sf_eval(expr: Val, sfenv: Val, lex: Val, tenv: Val, kstk: Val, sfct
             if (!frec.is_none()) {
                 let ftypes = nth(1, tstate);
                 let fthit = xa_sb_get_val(hn, ftypes);
-                let okfn = (if (!totalset.is_none()) { (if al_truthy(xa_sb_has_p(hn, totalset)) { ((argc == nth(1, frec)) && ((!fthit.is_none()) && (tail(fthit) == 1))) } else { None }) } else { None });
+                let okfn = (if (!totalset.is_none()) { (if (!(hn == head(tstate))) { (if al_truthy(xa_sb_has_p(hn, totalset)) { ((argc == nth(1, frec)) && ((!fthit.is_none()) && (tail(fthit) == 1))) } else { None }) } else { None }) } else { None });
                 xa_o2_sf_cont(okfn, kstk, sfctx)
             } else if al_truthy(xa_o2_shadowed_p(hn, lex)) {
                 xa_o2_sf_cont(None, kstk, sfctx)
@@ -19804,7 +19804,7 @@ pub fn xa_o2_tf_loop(stk: Val, totalset: Val, tstate: Val, funs: Val, ftypes: Va
                 let frec = xa_sb_get_val(hn, funs);
                 let argc = xa_list_len(args);
                 if (!frec.is_none()) {
-                    if (totalset.is_none() || (xa_sb_has_p(hn, totalset)).is_none() || (!(argc == nth(1, frec)))) {
+                    if (totalset.is_none() || (hn == head(tstate)) || (xa_sb_has_p(hn, totalset)).is_none() || (!(argc == nth(1, frec)))) {
                         None
                     } else {
                         let fthit = xa_sb_get_val(hn, ftypes);
@@ -24699,6 +24699,42 @@ pub fn xa_o2_total_seed_cands(names: Val, funs: Val, fncaps: Val, globs: Val, tf
     xa_o2_total_seed_cands_with(names, funs, fncaps, globs, tfn, ftypes, stypes, None, acc)
 }
 
+/// Build a lookup set of all candidate function names for monotonic upper-bound filtering before least-fixpoint iteration.
+pub fn xa_o2_total_candset_loop(cands: Val, acc: Val) -> Val {
+    if cands.is_none() {
+        acc
+    } else {
+        xa_o2_total_candset_loop(tail(cands), xa_sb_put(nth(0, head(cands)), true, acc))
+    }
+}
+
+/// Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
+pub fn xa_o2_total_cand_ok_p(it: Val, tset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val) -> Val {
+    let fn_ = nth(0, it);
+    let body = nth(1, it);
+    let lex0 = nth(2, it);
+    let tenv0 = nth(3, it);
+    let sfenv0 = nth(4, it);
+    let rtype = nth(5, it);
+    let tstate = vec![fn_, ftypes, stypes, None, sym("sound"), funs];
+    (if al_truthy(xa_o2_tf_loop(xa_o2_tf_push_xs(body, lex0, tenv0, sfenv0, None), tset, tstate, funs, ftypes, stypes, globs, None)) { (if (!(rtype == 1)) { true } else { xa_o2_strict_fixnum_p(xa_typ_last_expr(body), sfenv0, lex0, tenv0, tstate, tset, globs) }) } else { None })
+}
+
+/// Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
+/// permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
+pub fn xa_o2_total_prefilter(cands: Val, candset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val, acc: Val) -> Val {
+    if cands.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(cands);
+        if al_truthy(xa_o2_total_cand_ok_p(it, candset, funs, ftypes, stypes, globs)) {
+            xa_o2_total_prefilter(tail(cands), candset, funs, ftypes, stypes, globs, cons(it, acc))
+        } else {
+            xa_o2_total_prefilter(tail(cands), candset, funs, ftypes, stypes, globs, acc)
+        }
+    }
+}
+
 /// Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 /// into `totaltbl`.
 pub fn xa_o2_total_round_step(todo: Val, curset: Val, funs: Val, ftypes: Val, stypes: Val, globs: Val, nextset: Val, remcands: Val, changed: Val) -> Val {
@@ -24707,13 +24743,7 @@ pub fn xa_o2_total_round_step(todo: Val, curset: Val, funs: Val, ftypes: Val, st
     } else {
         let it = head(todo);
         let fn_ = nth(0, it);
-        let body = nth(1, it);
-        let lex0 = nth(2, it);
-        let tenv0 = nth(3, it);
-        let sfenv0 = nth(4, it);
-        let rtype = nth(5, it);
-        let tstate = vec![fn_, ftypes, stypes, None, sym("sound"), funs];
-        if (al_truthy(xa_o2_tf_loop(xa_o2_tf_push_xs(body, lex0, tenv0, sfenv0, None), curset, tstate, funs, ftypes, stypes, globs, None)) && ((!(rtype == 1)) || al_truthy(xa_o2_strict_fixnum_p(xa_typ_last_expr(body), sfenv0, lex0, tenv0, tstate, curset, globs)))) {
+        if al_truthy(xa_o2_total_cand_ok_p(it, curset, funs, ftypes, stypes, globs)) {
             xa_o2_total_round_step(tail(todo), curset, funs, ftypes, stypes, globs, xa_sb_put(fn_, true, nextset), remcands, true)
         } else {
             xa_o2_total_round_step(tail(todo), curset, funs, ftypes, stypes, globs, nextset, cons(it, remcands), changed)
@@ -24735,17 +24765,32 @@ pub fn xa_o2_total_rounds(todo: Val, curset: Val, round: Val, funs: Val, ftypes:
     }
 }
 
-/// Top-level `-O2` totality analysis (`totaltbl`) reusing precomputed `mres-tbl` entries.
+/// Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
+/// before least-fixpoint rounds.
 pub fn xa_o2_compute_totaltbl_with(mod_: Val, mres_tbl: Val) -> Val {
+    let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
+    let globs = xa_cmod_xcmglobs(mod_);
     let tt = xa_cmod_typtbl(mod_);
     let ftypes = (if tt.is_none() { None } else { head(tt) });
     let stypes = (if tt.is_none() { None } else { head(tail(tt)) });
-    let cands = xa_o2_total_seed_cands_with(xa_cmod_xcmfunord(mod_), funs, xa_cmod_fncaps(mod_), xa_cmod_xcmglobs(mod_), xa_cmod_trace_fn(mod_), ftypes, stypes, mres_tbl, None);
+    let cands = xa_o2_total_seed_cands_with(names, funs, xa_cmod_fncaps(mod_), globs, xa_cmod_trace_fn(mod_), ftypes, stypes, mres_tbl, None);
     if cands.is_none() {
         None
     } else {
-        xa_o2_total_rounds(cands, None, 0, funs, ftypes, stypes, xa_cmod_xcmglobs(mod_))
+        let candset = xa_o2_total_candset_loop(cands, None);
+        let viable1 = xa_o2_total_prefilter(cands, candset, funs, ftypes, stypes, globs, None);
+        if viable1.is_none() {
+            None
+        } else {
+            let candset2 = xa_o2_total_candset_loop(viable1, None);
+            let viable2 = xa_o2_total_prefilter(viable1, candset2, funs, ftypes, stypes, globs, None);
+            if viable2.is_none() {
+                None
+            } else {
+                xa_o2_total_rounds(viable2, None, 0, funs, ftypes, stypes, globs)
+            }
+        }
     }
 }
 
@@ -25658,6 +25703,17 @@ pub fn xa_o2_bce_mark_esc(nm: Val, tbl: Val) -> Val {
     }
 }
 
+/// Return true if every flag in a BCE `ge0` flag list is already `0`.
+pub fn xa_o2_bce_flags_all_zero_p(fs: Val) -> Val {
+    if fs.is_none() {
+        true
+    } else if (head(fs) == 1) {
+        None
+    } else {
+        xa_o2_bce_flags_all_zero_p(tail(fs))
+    }
+}
+
 /// Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
 pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Val, pshad: Val, mset: Val, funs: Val, finfo: Val, tbl: Val) -> Val {
     let ent = xa_sb_get_val(hn, tbl);
@@ -25670,27 +25726,29 @@ pub fn xa_o2_bce_record_call(hn: Val, args: Val, curfn: Val, mode: Val, benv: Va
         if (!(xa_list_len(args) == nth(1, frec))) {
             xa_o2_bce_mark_esc(hn, tbl)
         } else {
-            let fi = xa_sb_get_val(hn, finfo);
-            let pnames = nth(0, fi);
-            let ptypes = nth(1, fi);
-            if al_eq(mode, sym("both")) {
-                let olel = nth(2, ent);
-                let oge0 = nth(3, ent);
-                let nlel = (if (hn == curfn) { xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) } else { xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None) });
-                let nge0 = (if (hn == curfn) { xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, nlel, funs, None) } else { xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None) });
-                let nseen = al_or(nth(1, ent), || (!(hn == curfn)));
-                xa_sb_put(hn, vec![None, nseen, nlel, nge0], tbl)
-            } else if al_eq(mode, sym("lelen")) {
-                let olel = nth(2, ent);
-                let nlel = (if (hn == curfn) { xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) } else { xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None) });
-                let nseen = al_or(nth(1, ent), || (!(hn == curfn)));
-                xa_sb_put(hn, vec![None, nseen, nlel, nth(3, ent)], tbl)
+            let olel = nth(2, ent);
+            let oge0 = nth(3, ent);
+            let oseen = nth(1, ent);
+            if (al_truthy(oseen) && olel.is_none() && al_truthy(xa_o2_bce_flags_all_zero_p(oge0))) {
+                tbl
             } else {
-                let oge0 = nth(3, ent);
-                let olel = nth(2, ent);
-                let nge0 = (if (hn == curfn) { xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, olel, funs, None) } else { xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None) });
-                let nseen = al_or(nth(1, ent), || (!(hn == curfn)));
-                xa_sb_put(hn, vec![None, nseen, olel, nge0], tbl)
+                let fi = xa_sb_get_val(hn, finfo);
+                let pnames = nth(0, fi);
+                let ptypes = nth(1, fi);
+                if al_eq(mode, sym("both")) {
+                    let nlel = (if olel.is_none() { None } else { (if (hn == curfn) { xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) } else { xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None) }) });
+                    let nge0 = (if (hn == curfn) { xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, nlel, funs, None) } else { xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None) });
+                    let nseen = (if al_truthy(oseen) { oseen } else { (!(hn == curfn)) });
+                    xa_sb_put(hn, vec![None, nseen, nlel, nge0], tbl)
+                } else if al_eq(mode, sym("lelen")) {
+                    let nlel = (if olel.is_none() { None } else { (if (hn == curfn) { xa_o2_bce_self_filter_lelen(olel, args, pnames, pshad, None) } else { xa_o2_bce_filter_ext_lelen(olel, args, ptypes, benv, funs, mset, None) }) });
+                    let nseen = (if al_truthy(oseen) { oseen } else { (!(hn == curfn)) });
+                    xa_sb_put(hn, vec![None, nseen, nlel, oge0], tbl)
+                } else {
+                    let nge0 = (if (hn == curfn) { xa_o2_bce_merge_self_ge0(oge0, args, pnames, pshad, benv, olel, funs, None) } else { xa_o2_bce_merge_ext_ge0(oge0, args, benv, funs, mset, None) });
+                    let nseen = (if al_truthy(oseen) { oseen } else { (!(hn == curfn)) });
+                    xa_sb_put(hn, vec![None, nseen, olel, nge0], tbl)
+                }
             }
         }
     }
@@ -26292,9 +26350,39 @@ pub fn xa_o2_fbip_seed_all(names: Val, mod_: Val, funs: Val, hasexps: Val, expse
     }
 }
 
+/// Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
+pub fn xa_o2_fbip_union_cands(names: Val, ccand: Val, vcand: Val, mcand: Val, rcand: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let fn_ = head(names);
+        if ((al_truthy(ccand) && al_truthy(xa_sb_has_p(fn_, ccand))) || (al_truthy(vcand) && al_truthy(xa_sb_has_p(fn_, vcand))) || (al_truthy(mcand) && al_truthy(xa_sb_has_p(fn_, mcand))) || (al_truthy(rcand) && al_truthy(xa_sb_has_p(fn_, rcand)))) {
+            xa_o2_fbip_union_cands(tail(names), ccand, vcand, mcand, rcand, xa_sb_put(fn_, true, acc))
+        } else {
+            xa_o2_fbip_union_cands(tail(names), ccand, vcand, mcand, rcand, acc)
+        }
+    }
+}
+
+/// Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
+pub fn xa_o2_fbip_filter_callers(names: Val, funs: Val, union_tbl: Val, acc: Val) -> Val {
+    if names.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(names);
+        let frec = xa_sb_get_val(fn_, funs);
+        let body = (if frec.is_none() { None } else { nth(3, frec) });
+        if ((!body.is_none()) && al_truthy(xa_o2_body_mentions_tbl_loop(body, union_tbl))) {
+            xa_o2_fbip_filter_callers(tail(names), funs, union_tbl, cons(fn_, acc))
+        } else {
+            xa_o2_fbip_filter_callers(tail(names), funs, union_tbl, acc)
+        }
+    }
+}
+
 /// Builds the 7-table `-O2` inter-procedural analysis bundle (FBIP linearity, `noalloc`, `totaltbl`, `bcetbl`),
-/// using unified single-pass FBIP seeding, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing `noalloc`/`totaltbl`
-/// when AST rewriting made no changes.
+/// using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
+/// `noalloc`/`totaltbl` when AST rewriting made no changes.
 pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0: Val, fseed: Val, hasraw: Val, mres_tbl: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs = xa_cmod_xcmfuns(mod_);
@@ -26309,23 +26397,25 @@ pub fn xa_o2_compute_lintbl_mres(mod_: Val, reuse: Val, noalloc0: Val, totaltbl0
     let vcand = nth(1, seeds);
     let mcand = nth(2, seeds);
     let rcand = nth(3, seeds);
+    let n_active = al_wrap(((if ccand.is_none() { 0 } else { 1 }) + al_wrap(((if vcand.is_none() { 0 } else { 1 }) + al_wrap(((if mcand.is_none() { 0 } else { 1 }) + (if rcand.is_none() { 0 } else { 1 })))))));
+    let scan_names = (if (n_active >= 2) { xa_o2_fbip_filter_callers(names, funs, xa_o2_fbip_union_cands(names, ccand, vcand, mcand, rcand, None), None) } else { names });
     let ctbl = (if ccand.is_none() { None } else { {
-    let t1 = xa_o2_lin_scan_defuns(names, mod_, ccand);
+    let t1 = xa_o2_lin_scan_defuns(scan_names, mod_, ccand);
     let t2 = (if (tops.is_none() || (xa_o2_body_mentions_tbl_loop(tops, t1)).is_none()) { t1 } else { xa_o2_lin_scan_loop(xa_push_exprs_with(None, None, tops), "", mod_, t1) });
     xa_o2_lin_finalize(names, funs, t2, None)
 } });
     let vtbl = (if vcand.is_none() { None } else { {
-    let t1 = xa_o2_vlin_scan_defuns(names, mod_, vcand);
+    let t1 = xa_o2_vlin_scan_defuns(scan_names, mod_, vcand);
     let t2 = (if (tops.is_none() || (xa_o2_body_mentions_tbl_loop(tops, t1)).is_none()) { t1 } else { xa_o2_vlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod_, t1) });
     xa_o2_vlin_finalize(names, funs, t2, None)
 } });
     let mtbl = (if mcand.is_none() { None } else { {
-    let t1 = xa_o2_mlin_scan_defuns(names, mod_, mcand);
+    let t1 = xa_o2_mlin_scan_defuns(scan_names, mod_, mcand);
     let t2 = (if (tops.is_none() || (xa_o2_body_mentions_tbl_loop(tops, t1)).is_none()) { t1 } else { xa_o2_mlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod_, t1) });
     xa_o2_mlin_finalize(names, funs, t2, None)
 } });
     let rtbl = (if rcand.is_none() { None } else { {
-    let t1 = xa_o2_rlin_scan_defuns(names, mod_, rcand);
+    let t1 = xa_o2_rlin_scan_defuns(scan_names, mod_, rcand);
     let t2 = (if (tops.is_none() || (xa_o2_body_mentions_tbl_loop(tops, t1)).is_none()) { t1 } else { xa_o2_rlin_scan_loop(xa_o2_rlin_push3(tops, None, None, None), "", mod_, t1) });
     xa_o2_vlin_finalize(names, funs, t2, None)
 } });
@@ -26445,37 +26535,117 @@ pub fn xa_o2_funs_exceed_depth_p(names: Val, funs: Val, lim: Val) -> Val {
     }
 }
 
-/// Worker running `-O2` AST rewrites over one chunk of function names, reusing `mres-tbl` and hoisted `pseed`,
-/// and returning `((fn . new-frec) ...)` or `(deep . fn)` for >200-deep bodies.
-pub fn xa_o2_rw_chunk_loop(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, acc: Val) -> Val {
+/// Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
+/// so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
+pub fn xa_o2_rw_keep_frec_p(frec: Val) -> Val {
+    let body = nth(3, frec);
+    if (body.is_none() || (!tail(body).is_none())) {
+        None
+    } else {
+        let b0 = head(body);
+        if (pairp(b0).is_none() || symbolp(head(b0)).is_none()) {
+            None
+        } else {
+            let bh = head(b0).to_string();
+            let arity = nth(1, frec);
+            let params = nth(2, frec);
+            if ((bh == "vec") || (bh == "__xa_raw_f64_struct") || (bh == "__xa_raw_i64_struct") || (bh == "vec-ref") || (bh == "__xa_raw_f64_ref") || (bh == "__xa_raw_i64_ref")) {
+                (xa_ast_exceeds_depth_p(body, 200)).is_none()
+            } else if ((arity == 1) && pairp(params) && symbolp(head(params)) && (al_truthy(xa_o2_adt_acc_body_p(b0, head(params).to_string(), None)) || al_truthy(xa_o2_pred_body_p(b0, head(params).to_string(), None)))) {
+                (xa_ast_exceeds_depth_p(body, 200)).is_none()
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
+/// stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
+pub fn xa_o2_rw_build_stubs(names: Val, funs: Val, acc: Val) -> Val {
     if names.is_none() {
-        reverse(acc)
+        acc
     } else {
         let fn_ = head(names);
         let frec = xa_sb_get_val(fn_, funs);
+        if frec.is_none() {
+            xa_o2_rw_build_stubs(tail(names), funs, acc)
+        } else {
+            let stub = (if al_truthy(xa_o2_rw_keep_frec_p(frec)) { frec } else { vec![head(frec), nth(1, frec), None, (if (nth(3, frec)).is_none() { None } else { vec![0] })] });
+            xa_o2_rw_build_stubs(tail(names), funs, xa_sb_put(fn_, stub, acc))
+        }
+    }
+}
+
+/// Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
+pub fn xa_o2_precompute_noalloc_retcnts(names: Val, noalloc0: Val, funs: Val, globs: Val, retcnts: Val) -> Val {
+    if names.is_none() {
+        retcnts
+    } else {
+        let fn_ = head(names);
+        if (al_truthy(xa_sb_has_p(fn_, noalloc0)) && (xa_sb_get_val(fn_, retcnts)).is_none()) {
+            let v = (if al_truthy(xa_o2_function_single_ret_p(fn_, funs, globs, retcnts)) { 1 } else { 2 });
+            xa_o2_precompute_noalloc_retcnts(tail(names), noalloc0, funs, globs, xa_sb_put(fn_, v, retcnts))
+        } else {
+            xa_o2_precompute_noalloc_retcnts(tail(names), noalloc0, funs, globs, retcnts)
+        }
+    }
+}
+
+/// Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
+pub fn xa_o2_rw_collect_items(names: Val, funs: Val, mres_tbl: Val, safe: Val, deep: Val) -> Val {
+    if names.is_none() {
+        cons(reverse(safe), reverse(deep))
+    } else {
+        let fn_ = head(names);
+        let frec = xa_sb_get_val(fn_, funs);
+        let body = (if frec.is_none() { None } else { nth(3, frec) });
+        if (frec.is_none() || body.is_none()) {
+            xa_o2_rw_collect_items(tail(names), funs, mres_tbl, safe, deep)
+        } else if al_truthy(xa_ast_exceeds_depth_p(body, 200)) {
+            xa_o2_rw_collect_items(tail(names), funs, mres_tbl, safe, cons(fn_, deep))
+        } else {
+            xa_o2_rw_collect_items(tail(names), funs, mres_tbl, cons(vec![fn_, frec, xa_sb_get_val(fn_, mres_tbl)], safe), deep)
+        }
+    }
+}
+
+/// Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
+/// updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
+pub fn xa_o2_rw_chunk_loop(items: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        let fn_ = nth(0, it);
+        let frec = nth(1, it);
+        let mhit = nth(2, it);
         let params = nth(2, frec);
         let body = nth(3, frec);
         let ft0 = (if typtbl.is_none() { None } else { head(typtbl) });
         let fhit = xa_sb_get_val(fn_, ft0);
         let ptypes = (if fhit.is_none() { None } else { head(fhit) });
-        let mhit = xa_sb_get_val(fn_, mres_tbl);
         let mset = nth(2, (if (!mhit.is_none()) { mhit } else { xa_analyze_fn_body_with(params, body) }));
         let allowbig = xa_o2_raw_i64_ctor_body_p(fn_, body, typtbl);
         let tenv0 = xa_typ_env_bind_params(params, ptypes, None);
         let sfenv0 = xa_o2_sfenv_init_params(params, ptypes, allowbig, mset, None);
-        let ctxinfo = vec![fn_, funs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts];
+        let ctxinfo = vec![fn_, stubs, tfn, typtbl, totaltbl0, noalloc0, fncaps, globs, hasraw, retcnts];
         let pseed = xa_o2_bshad_names(params, xa_sym_set_add_list(params, fseed));
-        let rw = xa_o2_rw_fixpt_pseed(body, pseed, funs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None);
+        let rw = xa_o2_rw_fixpt_pseed(body, pseed, stubs, mset, globs, ctxinfo, tenv0, sfenv0, 0, None);
         let nbody = head(rw);
         let fchg = tail(rw);
-        let nacc = (if al_truthy(fchg) { (if al_truthy(xa_ast_exceeds_depth_p(nbody, 200)) { cons(cons(sym("deep"), fn_), acc) } else { cons(cons(fn_, vec![nth(0, frec), nth(1, frec), params, nbody]), acc) }) } else { acc });
-        xa_o2_rw_chunk_loop(tail(names), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, nacc)
+        let nacc = (if al_truthy(fchg) { (if al_truthy(xa_ast_exceeds_depth_p(nbody, 200)) { cons(cons(sym("deep"), fn_), acc) } else { {
+    let nfrec = vec![nth(0, frec), nth(1, frec), params, nbody];
+    let nmres = xa_analyze_fn_body_with(params, nbody);
+    cons(vec![fn_, nfrec, nmres], acc)
+} }) } else { acc });
+        xa_o2_rw_chunk_loop(tail(items), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, nacc)
     }
 }
 
 /// `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
 pub fn xa_o2_rw_chunk_worker(task: Val) -> Val {
-    xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), nth(11, task), None)
+    xa_o2_rw_chunk_loop(nth(0, task), nth(1, task), nth(2, task), nth(3, task), nth(4, task), nth(5, task), nth(6, task), nth(7, task), nth(8, task), nth(9, task), nth(10, task), None)
 }
 
 /// Split a name list into `k` contiguous slices for parallel `-O2` AST rewriting.
@@ -26489,16 +26659,16 @@ pub fn xa_o2_split_names_loop(names: Val, remk: Val, q: Val, r: Val, acc: Val) -
     }
 }
 
-/// Build a vector of parallel worker tasks from split function-name chunks.
-pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, acc: Val) -> Val {
+/// Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
+pub fn xa_o2_mk_rw_tasks_loop(chunks: Val, stubs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, acc: Val) -> Val {
     if chunks.is_none() {
         xa_air_list_to_vec(reverse(acc))
     } else {
-        xa_o2_mk_rw_tasks_loop(tail(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, cons(vec![head(chunks), funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl], acc))
+        xa_o2_mk_rw_tasks_loop(tail(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, cons(vec![head(chunks), stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts], acc))
     }
 }
 
-/// Apply one worker's `(fn . new-frec)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
+/// Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
 pub fn xa_o2_apply_rw_updates_mres(upds: Val, funs: Val, mres: Val, chg: Val, deep: Val) -> Val {
     if upds.is_none() {
         vec![funs, chg, deep, mres]
@@ -26507,9 +26677,10 @@ pub fn xa_o2_apply_rw_updates_mres(upds: Val, funs: Val, mres: Val, chg: Val, de
         if al_eq(head(u), sym("deep")) {
             xa_o2_apply_rw_updates_mres(tail(upds), funs, mres, true, cons(tail(u), deep))
         } else {
-            let fn_ = head(u);
-            let nfrec = tail(u);
-            let nmres = (if mres.is_none() { None } else { xa_sb_put(fn_, xa_analyze_fn_body_with(nth(2, nfrec), nth(3, nfrec)), mres) });
+            let fn_ = nth(0, u);
+            let nfrec = nth(1, u);
+            let wmr = nth(2, u);
+            let nmres = (if mres.is_none() { None } else { xa_sb_put(fn_, wmr, mres) });
             xa_o2_apply_rw_updates_mres(tail(upds), xa_sb_put(fn_, nfrec, funs), nmres, true, deep)
         }
     }
@@ -26525,24 +26696,34 @@ pub fn xa_o2_merge_rw_vec_mres(res_vec: Val, idx: Val, n: Val, funs: Val, mres: 
     }
 }
 
-/// Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` for non-sandbox modules with >=160
-/// safe-depth defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
+/// Run `-O2` AST rewrites across all functions (parallelizing via `pmap-vec` with compact `stub-funs` and 4/8/16 workers
+/// for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 pub fn xa_o2_rw_defuns_par_mres(names: Val, funs: Val, globs: Val, fseed: Val, tfn: Val, typtbl: Val, totaltbl0: Val, noalloc0: Val, fncaps: Val, hasraw: Val, retcnts: Val, mres_tbl: Val, sb: Val) -> Val {
     let n = xa_list_len(names);
-    if (sb.is_none() && (n >= 160) && (xa_o2_funs_exceed_depth_p(names, funs, 200)).is_none()) {
-        let nw = (if (n >= 640) { 8 } else { 4 });
-        let chunks = xa_o2_split_names_loop(names, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), None);
-        let tasks = xa_o2_mk_rw_tasks_loop(chunks, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None);
-        let res_vec = pmap_vec(xa_o2_rw_chunk_worker, tasks);
-        let mr = xa_o2_merge_rw_vec_mres(res_vec, 0, res_vec.len(), funs, mres_tbl, None, None);
-        let funs1 = nth(0, mr);
-        let chg1 = nth(1, mr);
-        let deep = nth(2, mr);
-        let mres1 = nth(3, mr);
-        if deep.is_none() {
-            vec![funs1, chg1, mres1]
+    if (sb.is_none() && (n >= 160)) {
+        let pr = xa_o2_rw_collect_items(names, funs, mres_tbl, None, None);
+        let safe = head(pr);
+        let deep0 = tail(pr);
+        let ns = xa_list_len(safe);
+        if (ns < 80) {
+            xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
         } else {
-            xa_o2_rw_defuns_loop_mres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres1, chg1)
+            let stubs = xa_o2_rw_build_stubs(names, funs, None);
+            let retcnts1 = (if noalloc0.is_none() { retcnts } else { xa_o2_precompute_noalloc_retcnts(names, noalloc0, funs, globs, retcnts) });
+            let nw = (if (ns >= 640) { 16 } else { (if (ns >= 320) { 8 } else { 4 }) });
+            let chunks = xa_o2_split_names_loop(safe, nw, al_wrap(al_div(ns, nw)), al_mod(ns, nw), None);
+            let tasks = xa_o2_mk_rw_tasks_loop(chunks, stubs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, None);
+            let res_vec = pmap_vec(xa_o2_rw_chunk_worker, tasks);
+            let mr = xa_o2_merge_rw_vec_mres(res_vec, 0, res_vec.len(), funs, mres_tbl, None, None);
+            let funs1 = nth(0, mr);
+            let chg1 = nth(1, mr);
+            let deep = xa_append_fast(deep0, nth(2, mr));
+            let mres1 = nth(3, mr);
+            if deep.is_none() {
+                vec![funs1, chg1, mres1]
+            } else {
+                xa_o2_rw_defuns_loop_mres(deep, funs1, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts1, mres1, chg1)
+            }
         }
     } else {
         xa_o2_rw_defuns_loop_mres(names, funs, globs, fseed, tfn, typtbl, totaltbl0, noalloc0, fncaps, hasraw, retcnts, mres_tbl, None)
@@ -26559,13 +26740,14 @@ pub fn xa_o2_rw_defuns_par(names: Val, funs: Val, globs: Val, fseed: Val, tfn: V
 pub fn xa_o2_transform_mod_mres(mod_: Val, mres0: Val) -> Val {
     let names = xa_cmod_xcmfunord(mod_);
     let funs0 = xa_cmod_xcmfuns(mod_);
+    let sb = xa_cmod_sandbox_p(mod_);
     let mr0 = (if (!mres0.is_none()) { mres0 } else { xa_o2_mres_build(names, funs0, None) });
     let fseed = xa_o2_bshad_fns(names, None);
     let totaltbl0 = xa_o2_compute_totaltbl_with(mod_, mr0);
     let hasraw = xa_o2_mod_has_raw_struct_p(mod_);
     let sr0 = xa_o2_noalloc_seed_with(names, funs0, hasraw, mr0, None, None);
     let noalloc0 = xa_o2_noalloc_fixpt(tail(sr0), funs0, head(sr0), hasraw);
-    let rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod_), fseed, xa_cmod_trace_fn(mod_), xa_cmod_typtbl(mod_), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod_)), mr0, xa_cmod_sandbox_p(mod_));
+    let rwr = xa_o2_rw_defuns_par_mres(names, funs0, xa_cmod_xcmglobs(mod_), fseed, xa_cmod_trace_fn(mod_), xa_cmod_typtbl(mod_), totaltbl0, noalloc0, xa_cmod_fncaps(mod_), hasraw, xa_nth_safe(5, xa_cmod_cflags(mod_)), mr0, sb);
     let nfuns = nth(0, rwr);
     let rwchg = nth(1, rwr);
     let mres1 = nth(2, rwr);
