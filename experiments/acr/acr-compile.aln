@@ -125,6 +125,56 @@
 ;;; 3. Full ACR Compilation Pipeline (Trusted Bundled Manifest Only)
 ;;; ============================================================================
 
+;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
+(def- xa-acr-c-drop-dio-epoll-forms (forms acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (is-ep (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine")
+                       (pairp (cdr f)) (equal (nth 1 f) "rt_acr_epoll_wait_fd"))))
+      (xa-acr-c-drop-dio-epoll-forms (cdr forms) (if is-ep acc (cons f acc))))))
+
+;; Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
+(def- xa-acr-c-drop-dio-epoll-sigs (sigs acc)
+  (if (null sigs)
+    (reverse acc)
+    (let ((s (car sigs)))
+      (xa-acr-c-drop-dio-epoll-sigs (cdr sigs)
+        (if (equal (car s) "rt_acr_epoll_wait_fd") acc (cons s acc))))))
+
+;; Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
+(def- xa-acr-c-legacy-epoll-wait-asm ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_sys_epoll_wait")
+      (mov-rr 10 1)
+      (mov-ri 0 232)
+      (syscall)
+      (ret))))
+
+;; Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation.
+(def- xa-acr-c-full-manifest ()
+  (let* ((dio-forms (xa-acr-c-drop-dio-epoll-forms (xa-acr-dio-forms) nil))
+         (dio-sigs (xa-acr-c-drop-dio-epoll-sigs (xa-acr-dio-expected-sigs) nil))
+         (all-forms (xa-append-fast (xa-acr-rt-forms)
+                      (xa-append-fast dio-forms (xa-acr-reactor-forms))))
+         (all-sigs (xa-append-fast (xa-acr-rt-expected-sigs)
+                     (xa-append-fast dio-sigs (xa-acr-reactor-expected-sigs))))
+         (all-asm (xa-append-fast (xa-acr-rt-asm-ir)
+                    (xa-append-fast (xa-acr-reactor-x64-asm-ir) (xa-acr-c-legacy-epoll-wait-asm))))
+         (all-roots (xa-append-fast (xa-acr-rt-asm-roots)
+                      (xa-append-fast (xa-acr-reactor-asm-roots)
+                        (list (list "rt_acr_sys_epoll_wait"
+                                (list "i64" "i64" "i64" "i64") (list "i64"))))))
+         (all-data (xa-append-fast (xa-acr-rt-data-ir)
+                     (xa-append-fast (xa-acr-dio-data-ir) (xa-acr-reactor-data-ir))))
+         (all-dlbls (xa-append-fast (xa-acr-rt-data-labels)
+                      (xa-append-fast (xa-acr-dio-data-labels) (xa-acr-reactor-data-labels))))
+         (all-relocs (xa-append-fast (xa-acr-rt-reloc-targets)
+                       (xa-append-fast (xa-acr-dio-reloc-targets) (xa-acr-reactor-reloc-targets)))))
+    (xa-acr-mk-manifest "xa_acr_runtime_dio_reactor"
+      all-forms all-sigs nil all-asm all-roots all-data all-dlbls all-relocs)))
+
 ;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 ;; Rejects JIT-host programs fail-closed, runs audit/rewrite + preemption poll pass, live-lowers the
 ;; validated ACR runtime manifest, tree-shakes stock runtime via merged refs, verifies every user
@@ -143,8 +193,9 @@
       (let* ((pass-res (xa-acr-audit-and-rewrite-mod lmod0 cmod0b bclo-refs0 preempt-p))
              (lmod1 (nth 0 pass-res))
              (bclo-refs1 (nth 1 pass-res))
-             (fn-lbl-map (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0)))
-             (man (xa-acr-dio-combined-manifest))
+             (fn-lbl-map (xa-acr-reactor-bclo-fn-lbls
+                           (xa-acr-dio-bclo-fn-lbls (xa-acr-rt-bclo-fn-lbls fn-lbl-map0))))
+             (man (xa-acr-c-full-manifest))
              (vr (xa-acr-validate-manifest man)))
         (cond
           ((not (xa-acr-ok-p vr))
@@ -223,7 +274,7 @@
 (def- xa-acr-c-show-selftest (res) !io
   (print (if (stringp res) res (str res))))
 
-;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime manifest, and AIR/CFG pass).
+;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass).
 (def xa-acr-selftest-all () (!jit !io !try)
   (let* ((r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
@@ -233,6 +284,8 @@
          (_3 (xa-acr-c-show-selftest r3))
          (r4 (xa-acr-selftest-dirty-io))
          (_4 (xa-acr-c-show-selftest r4))
-         (r5 (xa-acr-selftest-pass))
-         (_5 (xa-acr-c-show-selftest r5)))
-    "acr-selftest-all ok (5/5)"))
+         (r5 (xa-acr-selftest-reactor))
+         (_5 (xa-acr-c-show-selftest r5))
+         (r6 (xa-acr-selftest-pass))
+         (_6 (xa-acr-c-show-selftest r6)))
+    "acr-selftest-all ok (6/6)"))

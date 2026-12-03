@@ -67,16 +67,19 @@
     (bytes-concat (reverse acc))
     (concat-files (cdr paths) (cons "\n" (cons (read-file (car paths)) acc)))))
 
-;; Build acr-compiler into work-dir from stock src/xa_compiler_all.aln plus the 7 ACR compiler modules.
+;; Build acr-compiler into work-dir from stock src/xa_compiler_all.aln plus all ACR compiler modules.
 (def- build-acr-compiler ((stock-comp str) (work-dir str)) (!io !fs !exec)
   (let* ((parts (list "src/xa_compiler_all.aln"
                       "experiments/acr/driver.aln"
                       "experiments/acr/x64-switch.aln"
+                      "experiments/acr/a64-switch.aln"
                       "experiments/acr/acr-links.aln"
                       "experiments/acr/acr-runtime.aln"
                       "experiments/acr/acr-dirty-io.aln"
+                      "experiments/acr/acr-reactor.aln"
                       "experiments/acr/acr-pass.aln"
-                      "experiments/acr/acr-compile.aln"))
+                      "experiments/acr/acr-compile.aln"
+                      "experiments/acr/acr-compile-a64.aln"))
          (miss (first-missing-file parts)))
     (if (not (null miss))
       (cons nil (cat "missing ACR compiler source: " miss))
@@ -214,7 +217,48 @@
               (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2))))
             (cdr r1)))))
 
-;; Stage 3: Compile and run fixtures t01..t07 across O1/O2 and ALIEN_ACR_WORKERS=1/4.
+;; Compile and run one module-importing ACR fixture (e.g. t12, t13) via alien-acr.aln --lib-dir experiments/acr
+;; across O1/O2 and W=1/W=4.
+(def- run-one-lib-fixture-matrix ((tly Tally) (acr-comp str) (acr-cli str) (alien-run str)
+                                  (work-dir str) (name str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (cond
+    ((or (not (sh/file-p acr-cli)) (null alien-run))
+     (record-skip tly (cat name ": alien-acr CLI or alien-run not found")))
+    (t
+     (let* ((src (sh/path-join "experiments/acr/tests" (cat name ".aln")))
+            (bin-o1 (sh/path-join work-dir (cat name "_acr_o1")))
+            (bin-o2 (sh/path-join work-dir (cat name "_acr_o2")))
+            (c1 (sh/exec-timeout 120 nil
+                  (list alien-run "--lib-dir" "lib" acr-cli
+                        "--acr-compiler" acr-comp "--lib-dir" "experiments/acr"
+                        "-O1" "--file" src "--out-elf" bin-o1)
+                  ""))
+            (t1 (if (fx= (at c1 0) 0)
+                  (let* ((a (run-acr-matrix-cell tly name "O1" bin-o1 1 nil verbose (make-map))))
+                    (car (run-acr-matrix-cell (car a) name "O1" bin-o1 4 nil verbose (cdr a))))
+                  (record-fail tly (cat "compile " name " [O1]")
+                    (cat "rc=" (str (at c1 0)) " " (short-diag (at c1 1) (at c1 2))))))
+            (c2 (sh/exec-timeout 120 nil
+                  (list alien-run "--lib-dir" "lib" acr-cli
+                        "--acr-compiler" acr-comp "--lib-dir" "experiments/acr"
+                        "-O2" "--file" src "--out-elf" bin-o2)
+                  "")))
+       (if (fx= (at c2 0) 0)
+         (let* ((b (run-acr-matrix-cell t1 name "O2" bin-o2 1 nil verbose (make-map))))
+           (car (run-acr-matrix-cell (car b) name "O2" bin-o2 4 nil verbose (cdr b))))
+         (record-fail t1 (cat "compile " name " [O2]")
+           (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
+
+;; Run a list of module-importing ACR fixtures (t12, t13) across O1/O2 and W=1/W=4.
+(def- run-stage-lib-loop ((tly Tally) (acr-comp str) (acr-cli str) (alien-run str)
+                          (work-dir str) (names StrList) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (null names)
+    tly
+    (run-stage-lib-loop
+      (run-one-lib-fixture-matrix tly acr-comp acr-cli alien-run work-dir (car names) verbose)
+      acr-comp acr-cli alien-run work-dir (cdr names) verbose)))
+
+;; Stage 3: Compile and run fixtures t01..t11 across O1/O2 and ALIEN_ACR_WORKERS=1/4.
 (def- run-stage-core-loop ((tly Tally) (acr-comp str) (work-dir str) (names StrList) (verbose bool) (outputs (map str str))) (!io !fs-ro !exec)
   (if (null names)
     (cons tly outputs)
@@ -406,13 +450,16 @@
                                  "t08_reject_exec"
                                  "t08_reject_read_line"
                                  "t08_reject_alias_exec"))
+             (lib-fixtures (list "t12_links_supervisor"
+                                 "t13_tcp_epoll_reactor"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp acr-cli alien-run work-dir verbose))
              (t2 (run-stage-model t1 alien-run stock-comp stock-cli (get opts "skip-model")))
              (st3 (run-stage-core-loop t2 acr-comp work-dir core-fixtures verbose (make-map)))
-             (t3 (car st3))
+             (t3a (car st3))
              (outputs (cdr st3))
+             (t3 (run-stage-lib-loop t3a acr-comp acr-cli alien-run work-dir lib-fixtures verbose))
              (t4 (run-stage-fairness-ablation t3 acr-comp work-dir))
              (t5 (cond
                    ((get opts "skip-parity")

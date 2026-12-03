@@ -153,13 +153,15 @@
 ;; Return the deterministic process exit code (124) if a green context entry function illegally returns.
 (def xa-acr-a64-tramp-exit-code () 124)
 
-;; Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch(x0=out_sp_ptr, x1=in_sp, x2=in_tc).
-;; Validates all preconditions before mutating sp or x28, saves AAPCS64+Alien callee-saved GPRs
-;; (x19..x27, x29, x30) and FP regs (d8..d15), switches TC in one instruction (`mov x28, x2`) with
-;; zero syscalls, swaps sp, restores incoming registers, and returns.
+;; Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
+;; (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
+;; saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
+;; in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
+;; restores incoming registers, and returns.
 (def xa-acr-a64-switch-ir ()
   (list
     (list 'lbl "rt_acr_a64_ctx_switch")
+    (list 'lbl "rt_acr_ctx_switch")
     ;; Precondition checks (fail-stop with exit_group(125) before mutating sp or x28):
     ;; 1. out_sp_ptr (x0) != 0 and 8-byte aligned
     (list 'cbz 0 "rt_acr_a64_ctx_switch.fail")
@@ -200,8 +202,10 @@
     (list 'mov-rr 9 31)
     (list 'str-x 9 0 0)
 
-    ;; Single-instruction Thread Context switch: mov x28, x2 (ZERO syscalls on AArch64).
+    ;; Single-instruction Thread Context switch: mov x28, x2 (ZERO syscalls on AArch64),
+    ;; and mirror into TPIDR_EL0 so stock thread-local invariants stay exact.
     (list 'mov-rr 28 2)
+    (list 'msr-tpidr 28)
 
     ;; Switch stack pointer to incoming saved_sp.
     (list 'mov-rr 31 1)
@@ -303,3 +307,93 @@
     (list 'lbl "rt_acr_a64_ctx_init_frame.bad")
     (list 'movz 0 0 0)
     (list 'ret)))
+
+;; Emit forward AArch64 assembler IR for rt_acr_ctx_init_frame(x0=stack_top, x1=entry_fn, x2=hp, x3=hl),
+;; matching the x86-64 ACR runtime 4-arg ABI used by acr-runtime.aln. Validates stack_top (non-null,
+;; 16B aligned) and entry_fn (non-null), fail-stopping with exit_group(125) on invalid inputs.
+;; Synthesizes a 160-byte 16B-aligned frame seeding x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn,
+;; x20=0, x21/x22=7, x26=hl, x27=hp, x29=0, and d8..d15=0, returning init_sp in x0.
+(def xa-acr-a64-rt-init-frame-ir ()
+  (list
+    (list 'lbl "rt_acr_ctx_init_frame")
+    (list 'cbz 0 "rt_acr_ctx_init_frame.fail")
+    (list 'tst-bm 0 0 3)
+    (list 'bcond "ne" "rt_acr_ctx_init_frame.fail")
+    (list 'cbz 1 "rt_acr_ctx_init_frame.fail")
+
+    ;; Reserve 160-byte 16-byte-aligned frame below stack_top: x9 = stack_top - 160.
+    (list 'sub-i 9 0 160)
+    ;; [x9 + 0] = x29 = 0, [x9 + 8] = x30 = &rt_acr_a64_ctx_trampoline
+    (list 'adr-lbl 10 "rt_acr_a64_ctx_trampoline")
+    (list 'stp-off 31 10 9 0)
+    ;; [x9 + 16] = x19 = entry_fn, [x9 + 24] = x20 = 0
+    (list 'stp-off 1 31 9 2)
+    ;; [x9 + 32] = x21 = 7 (nil), [x9 + 40] = x22 = 7 (nil)
+    (list 'movz 10 7 0)
+    (list 'stp-off 10 10 9 4)
+    ;; [x9 + 48] = x23 = 0, [x9 + 56] = x24 = 0
+    (list 'stp-off 31 31 9 6)
+    ;; [x9 + 64] = x25 = 0, [x9 + 72] = x26 = hl (x3)
+    (list 'stp-off 31 3 9 8)
+    ;; [x9 + 80] = x27 = hp (x2), [x9 + 88] = pad = 0
+    (list 'stp-off 2 31 9 10)
+    ;; [x9 + 96..152] = d8..d15 = 0
+    (list 'stp-off 31 31 9 12)
+    (list 'stp-off 31 31 9 14)
+    (list 'stp-off 31 31 9 16)
+    (list 'stp-off 31 31 9 18)
+
+    ;; Return init_sp in x0.
+    (list 'mov-rr 0 9)
+    (list 'ret)
+
+    ;; Deterministic fail-stop: exit_group(125).
+    (list 'lbl "rt_acr_ctx_init_frame.fail")
+    (list 'movz 0 125 0)
+    (list 'movz 8 94 0)
+    (list 'svc 0)
+    (list 'b "rt_acr_ctx_init_frame.fail")))
+
+;; Emit forward AArch64 assembler IR for the rt_acr_poll fast path.
+;; Decrements TC+122880 (30 << 12 = 122880) in x17 and tail-branches to rt_acr_poll_slow when <= 0.
+(def xa-acr-a64-poll-ir ()
+  (list
+    (list 'lbl "rt_acr_poll")
+    (list 'add-i12 16 28 30)
+    (list 'ldr-x 17 16 0)
+    (list 'subs-i 17 17 1)
+    (list 'str-x 17 16 0)
+    (list 'bcond "gt" "rt_acr_poll.ok")
+    (list 'b "rt_acr_poll_slow")
+    (list 'lbl "rt_acr_poll.ok")
+    (list 'ret)))
+
+;; Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
+;; Linux AArch64 SYS_madvise = 233.
+(def xa-acr-a64-madvise-ir ()
+  (list
+    (list 'lbl "rt_acr_madvise")
+    (list 'movz 8 233 0)
+    (list 'svc 0)
+    (list 'ret)))
+
+;; Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
+;; Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
+(def xa-acr-a64-dio-asm-ir ()
+  (list
+    ;; rt_acr_sys_epoll_wait(x0=epfd, x1=events, x2=maxevents, x3=timeout) -> epoll_pwait(..., NULL, 8).
+    (list 'lbl "rt_acr_sys_epoll_wait")
+    (list 'movz 4 0 0)
+    (list 'movz 5 8 0)
+    (list 'movz 8 22 0)
+    (list 'svc 0)
+    (list 'ret)))
+
+;; Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
+;; runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+(def xa-acr-a64-switch-runtime-ir ()
+  (xa-append-fast (xa-acr-a64-switch-ir)
+    (xa-append-fast (xa-acr-a64-trampoline-ir)
+      (xa-append-fast (xa-acr-a64-rt-init-frame-ir)
+        (xa-append-fast (xa-acr-a64-poll-ir)
+          (xa-append-fast (xa-acr-a64-madvise-ir) (xa-acr-a64-dio-asm-ir)))))))
