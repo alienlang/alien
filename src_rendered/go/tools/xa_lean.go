@@ -16096,7 +16096,6 @@ func xalThreadBadHeadP(hn any) any {
 		alEqual(hn, "struct") ||
 		alEqual(hn, "defstruct") ||
 		alEqual(hn, "data") ||
-		alEqual(hn, "type") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||

@@ -67,11 +67,13 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Compiler-analysis type aliases (Wave 1+2 parameterized containers). */
+/** List of strings used in compiler-analysis symbol and binding passes. */
 export type XaCompAnaStrList = readonly string[];
 
+/** Pair of strings used in compiler-analysis rename and alias maps. */
 export type XaCompAnaStrPair = [string, string];
 
+/** Generic list of `(a . b)` pairs for compiler-analysis association tables. */
 export type XaCompAnaPairList<A, B> = readonly [A, B][];
 
 /** Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector). */
@@ -14410,14 +14412,17 @@ export function xaPrepFirstPrivateDef(forms: unknown, priv: unknown): unknown {
   if ((forms === null)) {
     return null;
   } else {
-    const f = head(forms);
-    if ((pairp(f) &&
-      symbolp(head(f)) &&
-      pairp(tail(f)) &&
+    const f0 = head(forms);
+    const f = (
+      (pairp(f0) && al_equal(head(f0), sym("__xa_mod_top")) && pairp(tail(tail(f0))))
+        ? nth(2n, f0)
+        : f0
+    );
+    const nm = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
+    if (((!(nm === null)) &&
       al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))) &&
-      (!(xaDefHdrName(nth(1n, f)) === null)) &&
-      (!(xaSbHasP(stringDowncase(String(xaDefHdrName(nth(1n, f)))), priv) === null)))) {
-      return String(xaDefHdrName(nth(1n, f)));
+      (!(xaSbHasP(stringDowncase(String(nm)), priv) === null)))) {
+      return String(nm);
     } else {
       return xaPrepFirstPrivateDef(tail(forms), priv);
     }

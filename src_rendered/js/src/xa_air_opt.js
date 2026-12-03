@@ -1070,6 +1070,7 @@ function xaAirOptPruneUnreachableWithRpo(blocks, blkidx, rrOpt) {
   }
 }
 
+/** Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`. */
 function xaAirOptPruneUnreachableCore(blocks, blkidx) {
   const pr = xaAirOptPruneUnreachableWithRpo(blocks, blkidx, null);
   return [nth(0n, pr), nth(1n, pr), nth(2n, pr)];
@@ -3013,6 +3014,7 @@ function xaAirOptHFactsWithRpo(blocks, blkidx) {
   }
 }
 
+/** Runs AIR-H fact propagation over raw block arrays and returns `(blocks . changed-p)`. */
 function xaAirOptHFactsCore(blocks, blkidx) {
   const r = xaAirOptHFactsWithRpo(blocks, blkidx);
   return cons(nth(0n, r), nth(1n, r));
@@ -3284,6 +3286,7 @@ function xaAirOptHCfoldWithRpo(blocks, blkidx, rpoOpt) {
   }
 }
 
+/** Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`. */
 function xaAirOptHCfoldCore(blocks, blkidx) {
   return xaAirOptHCfoldWithRpo(blocks, blkidx, null);
 }
@@ -3350,6 +3353,7 @@ function xaAirOptDceWithRpo(blocks, blkidx, rpoOpt) {
   }
 }
 
+/** Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`. */
 function xaAirOptDceCore(blocks, blkidx) {
   return xaAirOptDceWithRpo(blocks, blkidx, null);
 }
@@ -6239,6 +6243,7 @@ function xaAirOptLSrWithRpo(blocks, valtbl, blkidx) {
   return xaAirOptLSrWithRpoOpt(blocks, valtbl, blkidx, ((nb <= 1n) ? null : xaAirOptHasHandlerP(blocks, 0n, nb)));
 }
 
+/** Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`. */
 function xaAirOptLSrCore(blocks, valtbl, blkidx) {
   const sr = xaAirOptLSrWithRpo(blocks, valtbl, blkidx);
   return cons(nth(0n, sr), nth(1n, sr));

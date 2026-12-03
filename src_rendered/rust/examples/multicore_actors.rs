@@ -6,12 +6,16 @@
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 
+/// Integer identifier assigned to each spawned Fibonacci worker actor.
 pub type WorkerId = i64;
 
+/// Ordered list of spawned worker actor PIDs.
 pub type WorkerPids = Vec<Pid>;
 
+/// Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 pub type EchoTuple = Vec<Val>;
 
+/// Message protocol ADT exchanged between the demo parent and worker/echo actors.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActorMsg {
     WorkResult(WorkerId, i64),

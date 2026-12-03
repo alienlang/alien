@@ -42,14 +42,19 @@ function al_int(x) { // int: integers unchanged, f64 truncated toward zero, stri
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
+/** TCP port number used for local loopback actor node communication. */
 /** @typedef {bigint} Port */
 
+/** Iterative AST-validator worklist item pairing a subexpression with its nesting depth. */
 /** @typedef {[unknown, bigint]} AstWorkItem */
 
+/** Explicit stack of pending `AstWorkItem` nodes for bounded AST validation. */
 /** @typedef {readonly AstWorkItem[]} AstWorkStack */
 
+/** Symbol-keyed map holding untrusted remote request arguments. */
 /** @typedef {ReadonlyMap<string, unknown>} PayloadMap */
 
+/** Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes. */
 /** @typedef {{ _tag: "JitReq", replyPid: Pid, replyPort: Port, code: readonly unknown[], fnName: string, payload: PayloadMap } | { _tag: "JitResp", tag: string, worker: Pid, ans: unknown } | { _tag: "JitBye" }} JitMsg */
 /** @param {Pid} replyPid @param {Port} replyPort @param {readonly unknown[]} code @param {string} fnName @param {PayloadMap} payload @returns {JitMsg} */
 function JitReq(replyPid, replyPort, code, fnName, payload) { return { _tag: "JitReq", replyPid, replyPort, code, fnName, payload }; }

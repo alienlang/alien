@@ -27,6 +27,7 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 
 // import result as result
 
+/** Map associating string keys with 64-bit integer scores for lookup demos. */
 /** @typedef {ReadonlyMap<string, bigint>} ScoreMap */
 
 newtype(score, i64);

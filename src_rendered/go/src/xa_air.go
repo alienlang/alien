@@ -4371,6 +4371,7 @@ func xaAirVTypeIsP(ty any, name any) any {
 	return ((!(ty == nil)) && alEqual(alStr(ty), name))
 }
 
+// Checks whether a static data kind represents a tagged heap `val` constant.
 func xaAirVDataKindValP(kind any) any {
 	return (alEqual(kind, "string") ||
 		alEqual(kind, "bytes") ||
@@ -4384,6 +4385,7 @@ func xaAirVDataKindValP(kind any) any {
 		alEqual(kind, "map"))
 }
 
+// Checks whether an operand evaluates to a tagged `val`, resolving `imm-data` via the module data-kind map.
 func xaAirVOpIsValP(op any, valtbl any, dataMap any) any {
 	if alEq(xaAirVOpTag(op), alSym("imm-data")) {
 		kind := xaSbGetVal(xaAirVOpArg1(op), dataMap)
@@ -5430,6 +5432,7 @@ func xaAirVCheckTcIdx(idxOp any, opstr any, sname any, qwords any, privP any, va
 }
 
 // Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
+// Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
 func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnName any, blkName any, src any, errs any) any {
 	if (!(alEqual(opstr, "l.tc.load") || alEqual(opstr, "l.tc.store"))) {
 		return errs
@@ -5446,7 +5449,23 @@ func xaAirVCheckTcOp(opstr any, args any, dsts any, valtbl any, privP any, fnNam
 			scannedP := nth(1, sinfo)
 			qwords := xaAirTcSlotQwords(sname)
 			nrem := xaListLen(rem)
-			ep := func() any { if ((privP == nil) && (xaAirTcSlotPublicP(sname) == nil)) { return xaAirVPushErr(errs, fnName, blkName, src, alCat("l.tc.load/store on privileged TC slot requires privileged module: ", sname)) }; return errs }()
+			readSandboxP := alAnd(
+				alEqual(sname, "sandbox"),
+				func() any {
+					return alAnd(
+						alEqual(opstr, "l.tc.load"),
+						func() any {
+							return alAnd(
+								(nrem == 1),
+								func() any {
+									return alAnd(pairp(dsts), func() any { return xaAirVTypeIsP(xaAirVDstType(alHead(dsts)), "i64") })
+								},
+							)
+						},
+					)
+				},
+			)
+			ep := func() any { if ((privP == nil) && (xaAirTcSlotPublicP(sname) == nil) && (readSandboxP == nil)) { return xaAirVPushErr(errs, fnName, blkName, src, alCat("l.tc.load/store on privileged TC slot requires privileged module: ", sname)) }; return errs }()
 			if alEqual(opstr, "l.tc.load") {
 				e1 := func() any { if alEqual(xaListLen(dsts), 1) { return ep }; return xaAirVPushErr(ep, fnName, blkName, src, "l.tc.load must have 1 dst") }()
 				e2 := func() any {
@@ -9181,6 +9200,7 @@ func xaAirVHdrKindValidP(kind any) any {
 		(kind == 248))
 }
 
+// Identifies heap object header kinds that contain at least one GC-traced `val` field.
 func xaAirVHdrKindHasValP(kind any) any {
 	return ((kind == 8) ||
 		(kind == 24) ||
@@ -9195,6 +9215,7 @@ func xaAirVHdrKindHasValP(kind any) any {
 		(kind == 232))
 }
 
+// Validates that an allocation byte size satisfies the exact or minimum size rule for a heap header kind.
 func xaAirVHdrKindSizeOkP(kind any, sz any) any {
 	if (kind == 8) {
 		return (sz == 24)
@@ -9224,6 +9245,7 @@ func xaAirVHdrKindSizeOkP(kind any, sz any) any {
 	}
 }
 
+// Identifies internal runtime header kinds whose allocation is restricted to privileged modules.
 func xaAirVHdrKindPrivAllocP(kind any) any {
 	return ((kind == 24) ||
 		(kind == 32) ||
@@ -9233,10 +9255,12 @@ func xaAirVHdrKindPrivAllocP(kind any) any {
 		(kind == 232))
 }
 
+// Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.
 func xaAirVHdrKindNoFillP(kind any) any {
 	return alOr(xaAirVHdrKindPrivAllocP(kind), func() any { return ((kind == 120) || (kind == 152)) })
 }
 
+// Checks whether a byte range `[off, off + width)` overlaps any GC-traced `val` field for a header kind and size.
 func xaAirVHdrRangeHitsValP(kind any, hsz any, off any, width any) any {
 	end := (off + width)
 	if (kind == 8) {
@@ -9259,6 +9283,7 @@ func xaAirVHdrRangeHitsValP(kind any, hsz any, off any, width any) any {
 	}
 }
 
+// Extracts the destination base-pointer operand from bulk, indexed, vector, or atomic write ops, or nil.
 func xaAirVWriteBaseOp(opstr any, args any) any {
 	if (alEqual(opstr, "l.memset") || alEqual(opstr, "l.memcpy")) {
 		if pairp(args) {
@@ -9509,6 +9534,7 @@ func xaAirVCheckUntaggedStore(opstr any, args any, st any, valtbl any, dataMap a
 	}
 }
 
+// Steps through one block tracking untagged `l.alloc` pointers and checking pre-`l.tag` init and safepoint safety.
 func xaAirVStepAllocInsts(insts any, i any, n any, rstk any, untagged any, valtbl any, dataMap any, fnMap any, privP any, orderedVars any, emitP any, fnName any, blkName any, errs any) any {
 	if (i >= n) {
 		return []any{rstk, untagged, errs}
@@ -10581,6 +10607,7 @@ func xaAirVBuildDataMapOpts(dataList any, dataMap any, privP any, errs any) any 
 	}
 }
 
+// Builds the module static-data kind map with privileged data kinds enabled by default.
 func xaAirVBuildDataMap(dataList any, dataMap any, errs any) any {
 	return xaAirVBuildDataMapOpts(dataList, dataMap, true, errs)
 }
@@ -10746,6 +10773,7 @@ func xaAirM4aCheckRejectAll(cases any, privOpt any, errs any) any {
 	}
 }
 
+// Self-test helper asserting that every positive AIR test case parses and passes verification cleanly.
 func xaAirM4aCheckPassAll(cases any, privOpt any, errs any) any {
 	if (cases == nil) {
 		return errs
@@ -10881,6 +10909,14 @@ func xaAirM4aSelftest() any {
 		[]any{
 			"unpriv-tc-caps-mask",
 			"(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store caps-mask n) (ret n))))",
+		},
+		[]any{
+			"unpriv-tc-sandbox-store",
+			"(air-module m (func f ((n i64)) -> (i64) (attrs (effects write) (caps)) (block entry ((n i64)) (l.tc.store sandbox n) (ret n))))",
+		},
+		[]any{
+			"unpriv-tc-sandbox-index",
+			"(air-module m (func f ((n i64)) -> (i64) (attrs (effects read) (caps)) (block entry ((n i64)) (= (r i64) (l.tc.load sandbox n)) (ret r))))",
 		},
 		[]any{
 			"unpriv-tc-neg-idx",

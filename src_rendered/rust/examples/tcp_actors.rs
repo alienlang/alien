@@ -8,10 +8,13 @@
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
+/// TCP port number used for local loopback actor node communication.
 pub type Port = i64;
 
+/// Integer vector payload transmitted inside TCP actor request messages.
 pub type PayloadVec = Vec<i64>;
 
+/// Message protocol ADT exchanged between the TCP server and client actor nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TcpMsg {
     TcpReq(Val, PayloadVec),

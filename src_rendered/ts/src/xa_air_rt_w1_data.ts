@@ -1245,7 +1245,7 @@ export function xaAirRtW1dHelperRoutines(): unknown {
     ],
     [
       sym("routine"),
-      "rt_w1d_val_to_u64",
+      "rt_w1d_val_to_low_u64",
       [[sym("x"), sym("val")]],
       sym("->"),
       [sym("i64")],
@@ -1256,20 +1256,7 @@ export function xaAirRtW1dHelperRoutines(): unknown {
           [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
           [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]
         ],
-        [
-          sym("if"),
-          [sym("=="), sym("tg"), 0n],
-          [
-            sym("let"),
-            [[sym("v"), sym("i64"), [sym("sar"), sym("w"), 3n]]],
-            [
-              sym("if"),
-              [sym("<"), sym("v"), 0n],
-              [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n]]
-            ],
-            [sym("ret"), sym("v")]
-          ]
-        ],
+        [sym("if"), [sym("=="), sym("tg"), 0n], [sym("ret"), [sym("sar"), sym("w"), 3n]]],
         [
           sym("if"),
           [sym("!="), sym("tg"), 6n],
@@ -1281,11 +1268,6 @@ export function xaAirRtW1dHelperRoutines(): unknown {
             [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("w"), 6n]]],
             [sym("sign"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 8n]],
             [sym("nl"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 16n]]
-          ],
-          [
-            sym("if"),
-            [sym("or"), [sym("<"), sym("sign"), 0n], [sym("u>"), sym("nl"), 2n]],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), 0n]]
           ],
           [sym("if"), [sym("<="), sym("nl"), 0n], [sym("ret"), 0n]],
           [
@@ -1304,7 +1286,7 @@ export function xaAirRtW1dHelperRoutines(): unknown {
                 ]
               ]
             ],
-            [sym("ret"), sym("mag")]
+            [sym("ret"), [sym("if"), [sym("<"), sym("sign"), 0n], [sym("-"), 0n, sym("mag")], sym("mag")]]
           ]
         ]
       ]
@@ -1341,7 +1323,16 @@ export function xaAirRtW1dHelperRoutines(): unknown {
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("w"), 7n], 0n],
-          [sym("progn"), [sym("call-void"), "rt_err_i32_rng"], [sym("ret"), 0n]]
+          [
+            sym("progn"),
+            [
+              sym("if"),
+              [sym("=="), [sym("and"), sym("w"), 7n], 6n],
+              [sym("call-void"), "rt_err_i32_rng"],
+              [sym("call-void"), "rt_err_not_num"]
+            ],
+            [sym("ret"), 0n]
+          ]
         ],
         [
           sym("let"),
@@ -1368,7 +1359,16 @@ export function xaAirRtW1dHelperRoutines(): unknown {
         [
           sym("if"),
           [sym("!="), [sym("and"), sym("w"), 7n], 0n],
-          [sym("progn"), [sym("call-void"), "rt_err_u8_rng"], [sym("ret"), 0n]]
+          [
+            sym("progn"),
+            [
+              sym("if"),
+              [sym("=="), [sym("and"), sym("w"), 7n], 6n],
+              [sym("call-void"), "rt_err_u8_rng"],
+              [sym("call-void"), "rt_err_not_num"]
+            ],
+            [sym("ret"), 0n]
+          ]
         ],
         [
           sym("let"),
@@ -1960,7 +1960,7 @@ export function xaAirRtW1dHelperRoutines(): unknown {
             ]
           ]
         ],
-        [sym("call-void"), "rt_err_not_f64", sym("w")],
+        [sym("call-void"), "rt_err_not_num"],
         [sym("ret"), [sym("trunc"), sym("i32"), 0n]]
       ]
     ],
@@ -2263,6 +2263,40 @@ export function xaAirRtW1dMapRoutines(): unknown {
         [sym("i64")],
         [sym("attrs"), sym("noguard")],
         [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [
+                sym("call"),
+                "rt_w1d_sb_try_charge",
+                [sym("tc-load"), sym("base")],
+                [
+                  sym("+"),
+                  [
+                    sym("shr"),
+                    [
+                      sym("-"),
+                      [
+                        sym("shr"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5n]], 0n],
+                        8n
+                      ],
+                      16n
+                    ],
+                    3n
+                  ],
+                  1n
+                ]
+              ],
+              0n
+            ],
+            [sym("ret"), 0n]
+          ]
+        ],
+        [
           sym("let*"),
           [
             [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5n]]],
@@ -2324,6 +2358,24 @@ export function xaAirRtW1dMapRoutines(): unknown {
         sym("->"),
         [sym("i64")],
         [sym("attrs"), sym("noguard")],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [
+                sym("call"),
+                "rt_w1d_sb_try_charge",
+                [sym("tc-load"), sym("base")],
+                [sym("+"), [sym("shr"), sym("slen"), 6n], 1n]
+              ],
+              0n
+            ],
+            [sym("ret"), 0n]
+          ]
+        ],
         [
           sym("let*"),
           [
@@ -2444,11 +2496,87 @@ export function xaAirRtW1dMapRoutines(): unknown {
       ],
       [
         sym("routine"),
+        "rt_w1d_hash_cost",
+        [[sym("w"), sym("i64")], [sym("d"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [
+          sym("let"),
+          [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]],
+          [
+            sym("if"),
+            [sym("=="), sym("tg"), 1n],
+            [sym("ret"), [sym("if"), [sym("<="), sym("d"), 0n], 0n, 1n]]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("tg"), 6n],
+            [
+              sym("ret"),
+              [
+                sym("+"),
+                [sym("shr"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 6n]], 16n], 6n],
+                1n
+              ]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("and"), [sym("=="), sym("tg"), 5n], [sym(">"), sym("d"), 0n]],
+            [
+              sym("let*"),
+              [
+                [sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n]],
+                [sym("sub"), sym("i64"), [sym("and"), sym("hdr"), 248n]]
+              ],
+              [
+                sym("if"),
+                [sym("=="), sym("sub"), 104n],
+                [
+                  sym("let"),
+                  [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]]],
+                  [sym("ret"), [sym("+"), [sym("if"), [sym("<"), sym("n"), 32n], sym("n"), 32n], 1n]]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("or"), [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]],
+                [
+                  sym("let"),
+                  [[sym("n"), sym("i64"), [sym("shr"), [sym("-"), [sym("shr"), sym("hdr"), 8n], 8n], 3n]]],
+                  [sym("ret"), [sym("+"), [sym("if"), [sym("<"), sym("n"), 32n], sym("n"), 32n], 1n]]
+                ]
+              ]
+            ]
+          ],
+          [sym("ret"), 0n]
+        ]
+      ],
+      [
+        sym("routine"),
         "rt_w1d_hash_d",
         [[sym("x"), sym("val")], [sym("d"), sym("i64")]],
         sym("->"),
         [sym("i64")],
         [sym("attrs"), sym("noguard")],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [
+            sym("let"),
+            [[sym("cost"), sym("i64"), [sym("call"), "rt_w1d_hash_cost", [sym("val->i64"), sym("x")], sym("d")]]],
+            [
+              sym("if"),
+              [sym(">"), sym("cost"), 0n],
+              [
+                sym("if"),
+                [sym("=="), [sym("call"), "rt_w1d_sb_try_charge", [sym("tc-load"), sym("base")], sym("cost")], 0n],
+                [sym("ret"), 0n]
+              ]
+            ]
+          ]
+        ],
         [
           sym("let*"),
           [
@@ -2844,6 +2972,27 @@ export function xaAirRtW1dMapRoutines(): unknown {
       ],
       [
         sym("routine"),
+        "rt_w1d_sb_fuel_chk",
+        null,
+        sym("->"),
+        null,
+        [sym("attrs"), sym("noguard")],
+        [
+          sym("let"),
+          [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 320n]], 0n], 2n],
+              [sym("<"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 328n]], 0n], 0n]
+            ],
+            [sym("call-void"), "rt_sandbox_fuel_err"]
+          ]
+        ]
+      ],
+      [
+        sym("routine"),
         "rt_val_hash",
         [[sym("x"), sym("val")]],
         sym("->"),
@@ -2893,6 +3042,27 @@ export function xaAirRtW1dMapRoutines(): unknown {
               sym("let"),
               [[sym("os"), sym("i64"), [sym("-"), sym("w"), 2n]]],
               [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("h"),
+                      sym("i64"),
+                      [
+                        sym("call"),
+                        "rt_w1d_hash_bytes",
+                        [sym("+"), sym("os"), 16n],
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8n]
+                      ]
+                    ]
+                  ],
+                  [sym("call-void"), "rt_w1d_sb_fuel_chk"],
+                  [sym("ret"), sym("h")]
+                ]
+              ],
+              [
                 sym("tailcall"),
                 "rt_w1d_hash_bytes",
                 [sym("+"), sym("os"), 16n],
@@ -2909,7 +3079,12 @@ export function xaAirRtW1dMapRoutines(): unknown {
               [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 4n]], 8n]
             ]
           ],
-          [sym("tailcall"), "rt_w1d_hash_d", sym("x"), 16n]
+          [
+            sym("let"),
+            [[sym("h"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("x"), 16n]]],
+            [sym("call-void"), "rt_w1d_sb_fuel_chk"],
+            [sym("ret"), sym("h")]
+          ]
         ]
       ],
       [
@@ -4231,6 +4406,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
         [sym("val")],
         [sym("attrs"), sym("noguard")],
         [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("tailcall"), "rt_w1d_map_find_slow", sym("root"), sym("k"), 1n]
+        ],
+        [
           sym("let*"),
           [
             [sym("kw"), sym("i64"), [sym("val->i64"), sym("k")]],
@@ -4397,6 +4577,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
         [sym("val")],
         [sym("attrs"), sym("noguard")],
         [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("tailcall"), "rt_w1d_map_find_slow", sym("root"), sym("k"), 2n]
+        ],
+        [
           sym("let*"),
           [
             [sym("kw"), sym("i64"), [sym("val->i64"), sym("k")]],
@@ -4562,6 +4747,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
         sym("->"),
         [sym("val")],
         [sym("attrs"), sym("noguard")],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("tailcall"), "rt_w1d_map_find_slow", sym("root"), sym("k"), 0n]
+        ],
         [
           sym("let*"),
           [
@@ -7044,6 +7234,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
         [sym("val")],
         [sym("attrs"), sym("noguard")],
         [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("tailcall"), "rt_w1d_map_put_slow", sym("m"), sym("k"), sym("v")]
+        ],
+        [
           sym("let*"),
           [
             [sym("kw"), sym("i64"), [sym("val->i64"), sym("k")]],
@@ -8186,6 +8381,11 @@ export function xaAirRtW1dMapRoutines(): unknown {
         sym("->"),
         [sym("val")],
         [sym("attrs"), sym("noguard")],
+        [
+          sym("if"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("tailcall"), "rt_w1d_fbip_map_put_slow", sym("m"), sym("k"), sym("v")]
+        ],
         [
           sym("let*"),
           [
@@ -11029,6 +11229,7 @@ export function xaAirRtW1dMapRoutines(): unknown {
                         [sym("rlen"), sym("i64"), [sym("-"), sym("sj"), sym("si")]],
                         [sym("h"), sym("i64"), [sym("call"), "rt_w1d_hash_bytes", sym("rptr"), sym("rlen")]]
                       ],
+                      [sym("call-void"), "rt_w1d_sb_fuel_chk"],
                       [
                         sym("while"),
                         [sym("=="), 1n, 1n],
@@ -18068,7 +18269,12 @@ export function xaAirRtW1dPvecRoutines(): unknown {
                   [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("wv"), 7n], 0n],
-                    [sym("tailcall"), "rt_w1d_err_i32_rng_val"]
+                    [
+                      sym("if"),
+                      [sym("=="), [sym("and"), sym("wv"), 7n], 6n],
+                      [sym("tailcall"), "rt_w1d_err_i32_rng_val"],
+                      [sym("tailcall"), "rt_w1d_err_not_num_val"]
+                    ]
                   ],
                   [
                     sym("let"),
@@ -18985,7 +19191,12 @@ export function xaAirRtW1dPvecRoutines(): unknown {
                   [
                     sym("if"),
                     [sym("!="), [sym("and"), sym("wv"), 7n], 0n],
-                    [sym("tailcall"), "rt_w1d_err_u8_rng_val"]
+                    [
+                      sym("if"),
+                      [sym("=="), [sym("and"), sym("wv"), 7n], 6n],
+                      [sym("tailcall"), "rt_w1d_err_u8_rng_val"],
+                      [sym("tailcall"), "rt_w1d_err_not_num_val"]
+                    ]
                   ],
                   [
                     sym("let"),
@@ -19426,7 +19637,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
               sym("if"),
               [sym("=="), [sym("and"), sym("w"), 7n], 0n],
               [sym("sar"), sym("w"), 3n],
-              [sym("call"), "rt_w1d_val_to_u64", sym("x")]
+              [sym("call"), "rt_w1d_val_to_low_u64", sym("x")]
             ]
           ],
           [sym("b"), sym("i64"), [sym("and"), sym("n"), 255n]],
@@ -19452,7 +19663,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
               sym("if"),
               [sym("=="), [sym("and"), sym("w"), 7n], 0n],
               [sym("sar"), sym("w"), 3n],
-              [sym("call"), "rt_w1d_val_to_u64", sym("x")]
+              [sym("call"), "rt_w1d_val_to_low_u64", sym("x")]
             ]
           ],
           [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 24n]],
@@ -19481,7 +19692,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
               sym("if"),
               [sym("=="), [sym("and"), sym("w"), 7n], 0n],
               [sym("sar"), sym("w"), 3n],
-              [sym("call"), "rt_w1d_val_to_u64", sym("x")]
+              [sym("call"), "rt_w1d_val_to_low_u64", sym("x")]
             ]
           ],
           [sym("p"), sym("i64"), [sym("call"), "rt_alloc", 32n]],
@@ -19744,7 +19955,7 @@ export function xaAirRtW1dBytesRoutines(): unknown {
                   sym("if"),
                   [sym("=="), [sym("and"), sym("wv"), 7n], 0n],
                   [sym("sar"), sym("wv"), 3n],
-                  [sym("call"), "rt_w1d_val_to_u64", sym("val_v")]
+                  [sym("call"), "rt_w1d_val_to_low_u64", sym("val_v")]
                 ]
               ],
               [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("slen")]],
@@ -23662,6 +23873,11 @@ export function xaAirRtW1dPolyRoutines(): unknown {
                       ],
                       [sym("if"), [sym("!="), sym("ca_cnt"), sym("cb_cnt")], [sym("ret"), 0n]],
                       [sym("if"), [sym("=="), sym("ca_cnt"), 0n], [sym("ret"), 1n]],
+                      [
+                        sym("if"),
+                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                        [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("ca_cnt"), 1n]]
+                      ],
                       [
                         sym("tailcall"),
                         "rt_w1d_hnode_subset",

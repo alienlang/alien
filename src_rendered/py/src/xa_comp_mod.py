@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 903 fns, 0 structs | 136 effectful]
+# [Alien pure view (python) | 904 fns, 0 structs | 136 effectful]
 # effects: sys-exec=2, xa-jit-call=2, io=8
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -49,19 +49,25 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates).
+# List of strings used across compiler-driver symbol, export, and path tables.
 type XaCompStrList = list[str]
 
+# Pair of strings used for compiler-driver name/label mappings.
 type XaCompStrPair = tuple[str, str]
 
+# Map from string labels or symbols to 64-bit offsets or indices.
 type XaCompU64Map = dict[str, int]
 
+# Generic association list mapping keys of type `k` to values of type `v`.
 type XaCompAlist[K, V] = list[tuple[K, V]]
 
+# String-keyed association list alias for compiler-driver tables.
 type XaCompStrAlist[V] = list[tuple[str, V]]
 
+# Fixnum-keyed association list alias for compiler-driver tables.
 type XaCompFxAlist[V] = list[tuple[int, V]]
 
+# Checked unary predicate function type used by compiler-driver filters.
 type XaCompPred[A] = Callable[[A], bool]
 
 # Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters).
@@ -3084,6 +3090,7 @@ def xa_emit_data_exports_body(names, mod, acc):
             xa_emit_data_exports_body(tail(names), mod)
         )
 
+# Emit the function exports table entries followed by the three-qword zero terminator.
 def xa_emit_data_exports(names, mod, acc):
     return xa_emit_exports_term_onto(xa_emit_data_exports_body(names, mod, acc))
 
@@ -7940,8 +7947,13 @@ def xa_umac_push_vec(v, i, n, stk):
 
 # Check whether a symbol name begins with the expander's reserved `__xam_` prefix.
 def xa_umac_xam_pfx_p(s):
-    low = string_downcase(s)
-    return (al_bool((al_len(low) >= 6)) and al_equal(al_sub(low, 0, 6), "__xam_"))
+    return (
+        al_bool((al_len(s) >= 6)) and
+        (
+            al_bool(al_num_eq(al_at(s, 0), 95)) and
+            (al_bool(al_num_eq(al_at(s, 1), 95)) and al_equal(al_sub(string_downcase(s), 0, 6), "__xam_"))
+        )
+    )
 
 # Verify the digit-and-underscore suffix of a compiler-generated `__xam_p<digits>_<name>` hygienic macro parameter.
 def xa_umac_xam_pre_digits_p(low, i, n):
@@ -8083,48 +8095,51 @@ def xa_umac_reserved_p(hn):
                                                                                                                 (
                                                                                                                     al_equal(hn, "data") or
                                                                                                                     (
-                                                                                                                        al_equal(hn, "module") or
+                                                                                                                        al_equal(hn, "type") or
                                                                                                                         (
-                                                                                                                            al_equal(hn, "import") or
+                                                                                                                            al_equal(hn, "module") or
                                                                                                                             (
-                                                                                                                                al_equal(hn, "export") or
+                                                                                                                                al_equal(hn, "import") or
                                                                                                                                 (
-                                                                                                                                    al_equal(hn, "law") or
+                                                                                                                                    al_equal(hn, "export") or
                                                                                                                                     (
-                                                                                                                                        al_equal(hn, "bidi-law") or
+                                                                                                                                        al_equal(hn, "law") or
                                                                                                                                         (
-                                                                                                                                            al_equal(hn, "verify-theorem") or
+                                                                                                                                            al_equal(hn, "bidi-law") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "requires") or
+                                                                                                                                                al_equal(hn, "verify-theorem") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "ensures") or
+                                                                                                                                                    al_equal(hn, "requires") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "decreases") or
+                                                                                                                                                        al_equal(hn, "ensures") or
                                                                                                                                                         (
-                                                                                                                                                            al_equal(hn, "setq") or
+                                                                                                                                                            al_equal(hn, "decreases") or
                                                                                                                                                             (
-                                                                                                                                                                al_equal(hn, "defvar") or
+                                                                                                                                                                al_equal(hn, "setq") or
                                                                                                                                                                 (
-                                                                                                                                                                    al_equal(hn, "while") or
+                                                                                                                                                                    al_equal(hn, "defvar") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(hn, "with-arena") or
+                                                                                                                                                                        al_equal(hn, "while") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(hn, "catch-return") or
+                                                                                                                                                                            al_equal(hn, "with-arena") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(hn, "return-val") or
+                                                                                                                                                                                al_equal(hn, "catch-return") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(hn, "values") or
+                                                                                                                                                                                    al_equal(hn, "return-val") or
                                                                                                                                                                                     (
-                                                                                                                                                                                        al_equal(hn, "future") or
+                                                                                                                                                                                        al_equal(hn, "values") or
                                                                                                                                                                                         (
-                                                                                                                                                                                            al_equal(hn, "map") or
+                                                                                                                                                                                            al_equal(hn, "future") or
                                                                                                                                                                                             (
-                                                                                                                                                                                                al_equal(hn, "->>") or
+                                                                                                                                                                                                al_equal(hn, "map") or
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (al_bool((al_len(hn) >= 5)) and al_equal(al_sub(hn, 0, 5), "__xa_")) or
+                                                                                                                                                                                                    al_equal(hn, "->>") or
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        (al_bool((al_len(hn) >= 6)) and al_equal(al_sub(hn, 0, 6), "__xam_")) or
-                                                                                                                                                                                                        (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-"))
+                                                                                                                                                                                                        (al_bool((al_len(hn) >= 5)) and al_equal(al_sub(hn, 0, 5), "__xa_")) or
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (al_bool((al_len(hn) >= 6)) and al_equal(al_sub(hn, 0, 6), "__xam_")) or
+                                                                                                                                                                                                            (al_bool((al_len(hn) >= 7)) and al_equal(al_sub(hn, 0, 7), "xa-std-"))
+                                                                                                                                                                                                        )
                                                                                                                                                                                                     )
                                                                                                                                                                                                 )
                                                                                                                                                                                             )
@@ -9476,28 +9491,39 @@ def xa_umac_exec_batches(bundle, work, cur_id, cur_tot, amap, first_p, bsize, le
             )
             return xa_umac_exec_batches(bundle, rem, nid, ntot, amap2, None, bsize, left2, rset, seed2)
 
+# Tail-recursive worklist loop checking top-level, `module`, and `progn` forms for forbidden `__xam_*` definitions.
+def xa_umac_chk_no_xam_defs_loop(stk):
+    if (pairp(stk) is None):
+        return True
+    else:
+        f = head(stk)
+        rem = tail(stk)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "def") or
+                al_equal(hn, "defun") or
+                al_equal(hn, "def-") or
+                al_equal(hn, "defun-local")):
+                fn = xa_def_hdr_name(nth(1, f))
+                if ((not (fn is None)) and al_truthy(xa_umac_xam_pfx_p(str(fn)))):
+                    raise RuntimeError(("Forbidden internal macro symbol in user code: " + str(fn)))
+                else:
+                    return xa_umac_chk_no_xam_defs_loop(rem)
+            elif (al_equal(hn, "module") and pairp(tail(tail(f)))):
+                return xa_umac_chk_no_xam_defs_loop(xa_mod_push_any(tail(tail(f)), rem))
+            elif al_equal(hn, "progn"):
+                return xa_umac_chk_no_xam_defs_loop(xa_mod_push_any(tail(f), rem))
+            elif (al_equal(hn, "__xa_mod_top") and pairp(tail(tail(f)))):
+                return xa_umac_chk_no_xam_defs_loop(cons(nth(2, f), rem))
+            else:
+                return xa_umac_chk_no_xam_defs_loop(rem)
+        else:
+            return xa_umac_chk_no_xam_defs_loop(rem)
+
 # A user program may not define names in the expander's reserved __xam_ namespace (they would shadow the
 # sandbox walker's helpers); matches alien-eval's "Forbidden internal macro symbol in user code".
 def xa_umac_chk_no_xam_defs(forms):
-    if (forms is None):
-        return True
-    else:
-        f = head(forms)
-        if (pairp(f) and
-            symbolp(head(f)) and
-            pairp(tail(f)) and
-            symbolp(nth(1, f)) and
-            al_truthy((
-                lambda hn:
-                    (
-                        al_equal(hn, "def") or
-                        (al_equal(hn, "defun") or (al_equal(hn, "def-") or al_equal(hn, "defun-local")))
-                    )
-            )(string_downcase(str(head(f))))) and
-            al_truthy(xa_umac_xam_pfx_p(str(nth(1, f))))):
-            raise RuntimeError(("Forbidden internal macro symbol in user code: " + str(nth(1, f))))
-        else:
-            return xa_umac_chk_no_xam_defs(tail(forms))
+    return xa_umac_chk_no_xam_defs_loop(forms)
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 # check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
@@ -9534,9 +9560,10 @@ def xa_umac_chk_fn_macro_clash(forms, mset):
         return True
     else:
         f = head(forms)
-        if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(nth(1, f))):
+        fn = (xa_def_hdr_name(nth(1, f)) if (pairp(f) and symbolp(head(f)) and pairp(tail(f))) else None)
+        if (not (fn is None)):
             hn = string_downcase(str(head(f)))
-            nm = string_downcase(str(nth(1, f)))
+            nm = string_downcase(str(fn))
             if ((al_equal(hn, "def") or
                     al_equal(hn, "defun") or
                     al_equal(hn, "def-") or
@@ -9554,12 +9581,12 @@ def xa_umac_priv_def_name(f):
     if (pairp(f) and
         symbolp(head(f)) and
         pairp(tail(f)) and
-        symbolp(nth(1, f)) and
         pairp(tail(tail(f))) and
         pairp(tail(tail(tail(f))))):
         hd = string_downcase(str(head(f)))
-        if (al_equal(hd, "def-") or al_equal(hd, "defun-local")):
-            return string_downcase(str(nth(1, f)))
+        fn = xa_def_hdr_name(nth(1, f))
+        if ((not (fn is None)) and (al_equal(hd, "def-") or al_equal(hd, "defun-local"))):
+            return string_downcase(str(fn))
         else:
             return None
     else:
@@ -9567,13 +9594,15 @@ def xa_umac_priv_def_name(f):
 
 # Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form.
 def xa_umac_any_def_name(f):
-    if (pairp(f) and symbolp(head(f)) and pairp(tail(f)) and symbolp(nth(1, f))):
+    if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
         hd = string_downcase(str(head(f)))
-        if (al_equal(hd, "def") or
-            al_equal(hd, "defun") or
-            al_equal(hd, "def-") or
-            al_equal(hd, "defun-local")):
-            return string_downcase(str(nth(1, f)))
+        fn = xa_def_hdr_name(nth(1, f))
+        if ((not (fn is None)) and
+            (al_equal(hd, "def") or
+                al_equal(hd, "defun") or
+                al_equal(hd, "def-") or
+                al_equal(hd, "defun-local"))):
+            return string_downcase(str(fn))
         else:
             return None
     else:
@@ -9853,31 +9882,20 @@ def xa_umac_run_pass_try(forms, start_id, pass_num, left):
 # macro-time helper copies (`<mod>/__xa_mh_<name>`, see xa-mod-rw-def-copy) only serve the macro program: drop them
 # from the expanded program so the run-time code is exactly the module's own definitions
 def xa_mh_copy_form_p(f):
+    fn = (xa_def_hdr_name(nth(1, f)) if (pairp(f) and symbolp(head(f)) and pairp(tail(f))) else None)
     return (
         (
-            (
-                (
+            al_bool((string_find(string_downcase(str(fn)), "/__xa_mh_", 0) >= 0))
+            if al_truthy((
+                lambda hn:
                     (
-                        al_bool((string_find(string_downcase(str(nth(1, f))), "/__xa_mh_", 0) >= 0))
-                        if al_truthy((
-                            lambda hn:
-                                (
-                                    al_equal(hn, "def") or
-                                    (al_equal(hn, "defun") or (al_equal(hn, "def-") or al_equal(hn, "defun-local")))
-                                )
-                        )(string_downcase(str(head(f)))))
-                        else None
+                        al_equal(hn, "def") or
+                        (al_equal(hn, "defun") or (al_equal(hn, "def-") or al_equal(hn, "defun-local")))
                     )
-                    if symbolp(nth(1, f))
-                    else None
-                )
-                if pairp(tail(f))
-                else None
-            )
-            if symbolp(head(f))
+            )(string_downcase(str(head(f)))))
             else None
         )
-        if pairp(f)
+        if (not (fn is None))
         else None
     )
 
@@ -9899,6 +9917,7 @@ def xa_mh_strip(forms):
 # !caps: !jit
 def xa_expand_user_macros_safe_opts(forms0, allow_stash):
     if (xa_umac_has_defmacro_p(forms0) is None):
+        _chkx = xa_umac_chk_no_xam_defs(forms0)
         return cons(True, forms0)
     else:
         pr = xa_umac_prep_opts(forms0, allow_stash)
@@ -9928,7 +9947,11 @@ def xa_expand_user_macros_try(forms0):
     if (not al_equal(al_at(htry, 0), sym("ok"))):
         return cons(None, (al_at(htry, 1) if stringp(al_at(htry, 1)) else format_sexp(al_at(htry, 1))))
     elif (al_at(htry, 1) is None):
-        return cons(True, forms0)
+        xtry = xa_try((lambda : xa_umac_chk_no_xam_defs(forms0)))
+        if al_equal(al_at(xtry, 0), sym("ok")):
+            return cons(True, forms0)
+        else:
+            return cons(None, (al_at(xtry, 1) if stringp(al_at(xtry, 1)) else format_sexp(al_at(xtry, 1))))
     else:
         ptry = xa_try((lambda : xa_umac_prep(forms0)))
         if (not al_equal(al_at(ptry, 0), sym("ok"))):
@@ -9963,6 +9986,7 @@ def xa_expand_user_macros_try(forms0):
 # !caps: !jit
 def xa_expand_user_macros_opts(forms0, allow_stash):
     if (xa_umac_has_defmacro_p(forms0) is None):
+        _chkx = xa_umac_chk_no_xam_defs(forms0)
         return forms0
     else:
         r = xa_expand_user_macros_safe_opts(forms0, allow_stash)
@@ -9984,6 +10008,7 @@ def xa_expand_program(forms0):
     else:
         forms = xa_norm_vec_lits(forms0)
         _chk = xa_check_no_internal_ops(forms)
+        _chkx = xa_umac_chk_no_xam_defs(forms)
         _nchk = xa_mod_chk_nested_modimp(forms)
         hasm = xa_mod_has_forms_p(forms)
         if al_truthy(hasm):
@@ -10205,15 +10230,16 @@ def xa_xao_collect_priv_rmap(forms, uid, rmap):
         return rmap
     else:
         f = head(forms)
-        if (pairp(f) and
-            al_truthy(xa_proper_list_p(f)) and
-            symbolp(head(f)) and
-            (xa_list_len(f) >= 4) and
-            symbolp(nth(1, f))):
+        fn = (
+            xa_def_hdr_name(nth(1, f))
+            if (pairp(f) and al_truthy(xa_proper_list_p(f)) and symbolp(head(f)) and (xa_list_len(f) >= 4))
+            else None
+        )
+        if (not (fn is None)):
             hn = string_downcase(str(head(f)))
             if (al_equal(hn, "def-") or al_equal(hn, "defun-local")):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
-                nm = string_downcase(str(nth(1, f)))
+                nm = string_downcase(str(fn))
                 if al_truthy(nth(2, sig)):
                     return xa_xao_collect_priv_rmap(tail(forms), uid, rmap)
                 else:
@@ -10462,10 +10488,12 @@ def xa_xao_arw_def_form(f, rmap):
     if (rmap is None):
         return f
     else:
-        nm = string_downcase(str(nth(1, f)))
+        hdr = nth(1, f)
+        fn = xa_def_hdr_name(hdr)
+        nm = string_downcase(str(fn))
         hit = xa_avl_get(nm, rmap)
         out_hd = (head(f) if (hit is None) else sym("def"))
-        out_nm = (nth(1, f) if (hit is None) else tail(hit))
+        out_hdr = (hdr if (hit is None) else (cons(tail(hit), tail(hdr)) if pairp(hdr) else tail(hit)))
         ps = nth(2, f)
         lex = xa_umac_bind_ps_avl(ps, None)
         nps = xa_xao_arw_params_loop(ps, rmap, lex, None)
@@ -10474,7 +10502,7 @@ def xa_xao_arw_def_form(f, rmap):
         nbody = xa_xao_arw_exprs(nth(4, sig), rmap, lex, None)
         withcap = (cons(nth(3, sig), nbody) if al_truthy(nth(2, sig)) else nbody)
         nrest = (cons(sym("->"), cons(nret, withcap)) if al_truthy(head(sig)) else withcap)
-        return cons(out_hd, cons(out_nm, cons(nps, nrest)))
+        return cons(out_hd, cons(out_hdr, cons(nps, nrest)))
 
 # Alpha-rename a `defmacro` body so references to unit helpers target their mangled prelude copies.
 def xa_xao_arw_mac_form(mf, rmap):
@@ -10501,15 +10529,16 @@ def xa_xao_collect_pub_rmap(forms, uid, rmap):
         return rmap
     else:
         f = head(forms)
-        if (pairp(f) and
-            al_truthy(xa_proper_list_p(f)) and
-            symbolp(head(f)) and
-            (xa_list_len(f) >= 4) and
-            symbolp(nth(1, f))):
+        fn = (
+            xa_def_hdr_name(nth(1, f))
+            if (pairp(f) and al_truthy(xa_proper_list_p(f)) and symbolp(head(f)) and (xa_list_len(f) >= 4))
+            else None
+        )
+        if (not (fn is None)):
             hn = string_downcase(str(head(f)))
             if (al_equal(hn, "def") or al_equal(hn, "defun")):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
-                nm = string_downcase(str(nth(1, f)))
+                nm = string_downcase(str(fn))
                 if al_truthy(nth(2, sig)):
                     return xa_xao_collect_pub_rmap(tail(forms), uid, rmap)
                 else:
@@ -10642,17 +10671,18 @@ def xa_xao_index_unit_helpers(forms, uid, rmap, hmap, tmap, priv_raw, pub_raw):
                     al_equal(hn, "def-") or
                     al_equal(hn, "defun-local")) and
                 (xa_list_len(f) >= 4) and
-                symbolp(nth(1, f))):
+                (not (xa_def_hdr_name(nth(1, f)) is None))):
                 sig = xa_split_defun_sig(tail(tail(tail(f))))
                 if al_truthy(nth(2, sig)):
                     return xa_xao_index_unit_helpers(tail(forms), uid, rmap, hmap, tmap, priv_raw, pub_raw)
                 else:
-                    orig_nm = string_downcase(str(nth(1, f)))
+                    orig_nm = string_downcase(str(xa_def_hdr_name(nth(1, f))))
                     is_pub = (al_equal(hn, "def") or al_equal(hn, "defun"))
                     is_mod_priv = (al_bool((is_pub is None)) and al_bool((string_find(orig_nm, "/", 0) >= 0)))
                     nf = xa_xao_arw_def_form(f, rmap)
-                    nm = string_downcase(str(nth(1, nf)))
-                    entry = [uid, orig_nm, nth(2, f), nth(1, nf)]
+                    nfn = xa_def_hdr_name(nth(1, nf))
+                    nm = string_downcase(str(nfn))
+                    entry = [uid, orig_nm, nth(2, f), nfn]
                     pr1 = (
                         priv_raw
                         if (al_truthy(is_pub) or al_truthy(is_mod_priv))
@@ -11135,7 +11165,7 @@ def xa_xao_collect_pub_aliases(helpers, pub_raw, seen, acc):
         it = head(helpers)
         hf = tail(it)
         if al_truthy(xa_xao_is_mangled_helper_p(hf)):
-            onm = xa_xao_mangled_orig_name(str(nth(1, hf)))
+            onm = xa_xao_mangled_orig_name(str(xa_def_hdr_name(nth(1, hf))))
             if ((onm is None) or (not (xa_avl_get(onm, seen) is None))):
                 return xa_xao_collect_pub_aliases(tail(helpers), pub_raw, seen, acc)
             else:
@@ -11285,8 +11315,8 @@ def xa_xao_unit_fn_names(forms, acc):
                     al_equal(hn, "defun") or
                     al_equal(hn, "def-") or
                     al_equal(hn, "defun-local")) and
-                symbolp(nth(1, f))):
-                return xa_xao_unit_fn_names(tail(forms), xa_avl_put(string_downcase(str(nth(1, f))), True, acc))
+                (not (xa_def_hdr_name(nth(1, f)) is None))):
+                return xa_xao_unit_fn_names(tail(forms), xa_avl_put(string_downcase(str(xa_def_hdr_name(nth(1, f)))), True, acc))
             elif ((al_equal(hn, "struct") or al_equal(hn, "defstruct")) and
                 (symbolp(nth(1, f)) or (pairp(nth(1, f)) and symbolp(head(nth(1, f)))))):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
@@ -11312,23 +11342,15 @@ def xa_xao_unit_fn_names(forms, acc):
 
 # Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition.
 def xa_xao_is_mangled_helper_p(f):
-    return (
-        (
-            (
-                (
-                    (xa_umac_xam_pre_p(str(nth(1, f))) if al_equal(string_downcase(str(head(f))), "def") else None)
-                    if symbolp(nth(1, f))
-                    else None
-                )
-                if pairp(tail(f))
-                else None
-            )
-            if symbolp(head(f))
-            else None
-        )
-        if pairp(f)
+    fn = (
+        xa_def_hdr_name(nth(1, f))
+        if (pairp(f) and
+            symbolp(head(f)) and
+            pairp(tail(f)) and
+            al_equal(string_downcase(str(head(f))), "def"))
         else None
     )
+    return (xa_umac_xam_pre_p(str(fn)) if (not (fn is None)) else None)
 
 # Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases.
 def xa_xao_extract_other_prelude(pitems, uid_str, ufn_names, acc):
@@ -12343,6 +12365,7 @@ def xa_air_rr_deal_loop(items, k, nworkers, bmap):
         nk2 = (0 if (nk >= nworkers) else nk)
         return xa_air_rr_deal_loop(tail(items), nk2, nworkers, nbmap)
 
+# Pack round-robin dealt worker buckets into a vector of parallel compile tasks with disjoint label-ID ranges.
 def xa_air_rr_build_chunks_loop(bmap, k, nworkers, id0, id_step, a1, a2, a3, a4, a5, acc):
     if (k >= nworkers):
         return xa_air_list_to_vec(reverse(acc))
@@ -12350,6 +12373,7 @@ def xa_air_rr_build_chunks_loop(bmap, k, nworkers, id0, id_step, a1, a2, a3, a4,
         task = [(id0 + ((k + 1) * id_step)), reverse(xa_sb_get_val(k, bmap)), a1, a2, a3, a4, a5]
         return xa_air_rr_build_chunks_loop(bmap, al_wrap((k + 1)), nworkers, id0, id_step, a1, a2, a3, a4, a5, cons(task, acc))
 
+# Split a worklist round-robin across `nworkers` parallel compile tasks with non-overlapping label-ID blocks.
 def xa_air_split_chunks_rr(items, nworkers, id0, id_step, a1, a2, a3, a4, a5):
     bmap = xa_air_rr_deal_loop(items, 0, nworkers, {})
     return xa_air_rr_build_chunks_loop(bmap, 0, nworkers, id0, id_step, a1, a2, a3, a4, a5, None)
@@ -13979,7 +14003,7 @@ def xa_air_m4b_rt_data_cstrs(acc):
     __th_33 = xa_rt_data_cstr("m4b_fl_tsep", "--turn-sep", __th_32)
     __th_34 = xa_rt_data_cstr("m4b_fl_sfile", "--script-file", __th_33)
     __th_35 = xa_rt_data_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_34)
-    __th_36 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_35)
+    __th_36 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_35)
     __th_37 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_36)
     __th_38 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_37)
     __th_39 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_38)
@@ -16223,6 +16247,7 @@ def xa_air_m4b_jit_compat_ir():
         ))
     )
 
+# Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`.
 def xa_air_m4b_dedup_refs_loop(xs, seen, acc):
     if (xs is None):
         return cons(seen, acc)
@@ -16415,6 +16440,7 @@ def xa_air_m4b_par_fused_chunk(task):
         ]
         return [pchunk, jit_f, bclos, (None if al_truthy(jit_f) else rt_refs)]
 
+# Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs.
 def xa_air_m4b_unpack_fused_loop(raw_vec, idx, n, chunks_rev, jit_p, bseen, bacc, rseen, racc, has_quos_p):
     if (idx >= n):
         return [xa_air_list_to_vec(reverse(chunks_rev)), jit_p, reverse(bacc), racc, has_quos_p]

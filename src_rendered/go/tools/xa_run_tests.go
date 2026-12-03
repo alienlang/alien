@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 74 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 75 effectful]
 // effects: spawn=1
 package alien
 
@@ -1541,20 +1541,15 @@ func xrtTempCmd(repoRoot any, needCd any, pfx any, argvPrefix any, envPairs any)
 
 // Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
 // !caps: (!fs-ro !exec)
-func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any) any {
+func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any, work any) any {
+	bin := sh.pathJoin(work, "ex_remote_jit")
 	env0 := []any{alCons("PATH", scriptPath)}
-	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{
-		"build/alien",
-		"--file",
-		"examples/remote_jit_tcp.aln",
-		"--out-elf",
-		"build/ex_remote_jit",
-	})
+	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{"build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin})
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
 		ck := sh.randHex(24)
-		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)}, []any{"build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"})
+		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", ck)}, []any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"})
 		return []any{
 			alAt(r2, 0),
 			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
@@ -1565,8 +1560,9 @@ func xrtExRemoteJit(repoRoot any, needCd any, scriptPath any) any {
 
 // Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
 // !caps: (!fs-ro !exec)
-func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any) any {
+func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any, work any) any {
 	want := "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))"
+	bin := sh.pathJoin(work, "ex_remote_jit_m4b")
 	env0 := []any{alCons("PATH", scriptPath)}
 	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{
 		"build/alien",
@@ -1575,12 +1571,12 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any) any {
 		"--file",
 		"examples/remote_jit_tcp.aln",
 		"--out-elf",
-		"build/ex_remote_jit_m4b",
+		bin,
 	})
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
-		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{"build/ex_remote_jit_m4b", "--call", "demo", "--args", "(\"build/alien-compiler\")"})
+		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"})
 		out2 := s.rstripNl(alAt(r2, 1))
 		baseOut := xrtCombineOutput(alAt(r1, 1), alCat(out2, "\n"))
 		baseErr := xrtCombineOutput(alAt(r1, 2), alAt(r2, 2))
@@ -1633,7 +1629,7 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any) any {
 							xrtCombineOutput(baseErr, alAt(r3, 2)),
 						}
 					} else {
-						r4 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{"build/ex_remote_jit_m4b", "--call", "demo", "--args", alCat("(\"", m4bComp, "\")")})
+						r4 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{bin, "--call", "demo", "--args", formatSexp([]any{m4bComp})})
 						out4 := s.rstripNl(alAt(r4, 1))
 						err4 := xrtCombineOutput(xrtCombineOutput(baseErr, alAt(r3, 2)), alAt(r4, 2))
 						sh.rmRf(rjd)
@@ -1657,13 +1653,14 @@ func xrtExRemoteJitM4b(repoRoot any, needCd any, scriptPath any) any {
 
 // Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
 // !caps: (!fs-ro !exec)
-func xrtExTcpActors(repoRoot any, needCd any, scriptPath any) any {
+func xrtExTcpActors(repoRoot any, needCd any, scriptPath any, work any) any {
+	bin := sh.pathJoin(work, "ex_tcp_actors")
 	env0 := []any{alCons("PATH", scriptPath)}
-	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{"build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", "build/ex_tcp_actors"})
+	r1 := xrtExecInRepo(repoRoot, needCd, env0, []any{"build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", bin})
 	if (!(alAt(r1, 0) == 0)) {
 		return r1
 	} else {
-		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{"build/ex_tcp_actors", "--call", "demo"})
+		r2 := xrtExecInRepo(repoRoot, needCd, []any{alCons("PATH", scriptPath), alCons("ALIEN_NODE_COOKIE", sh.randHex(24))}, []any{bin, "--call", "demo"})
 		return []any{
 			alAt(r2, 0),
 			xrtCombineOutput(alAt(r1, 1), alAt(r2, 1)),
@@ -1721,11 +1718,11 @@ func xrtExecJob(job any) any {
 		} else if alEq(kind, alSym("tcp-check")) {
 			return xrtTcpCheck(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3), alAt(pay, 4))
 		} else if alEq(kind, alSym("ex-remote-jit")) {
-			return xrtExRemoteJit(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
+			return xrtExRemoteJit(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
 		} else if alEq(kind, alSym("ex-remote-jit-m4b")) {
-			return xrtExRemoteJitM4b(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
+			return xrtExRemoteJitM4b(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
 		} else if alEq(kind, alSym("ex-tcp-actors")) {
-			return xrtExTcpActors(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2))
+			return xrtExTcpActors(alAt(pay, 0), alAt(pay, 1), alAt(pay, 2), alAt(pay, 3))
 		} else {
 			return []any{1, "", alCat("alien-runner: unknown job kind: ", alStr(kind))}
 		}
@@ -2075,6 +2072,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 	}
 	scriptFs := []any{"scripts/render-src.aln", "scripts/update-bench-docs.aln"}
 	testFs := []any{
+		"tests/tooling_harness_check.aln",
 		"tests/t2_cli_flags.aln",
 		"tests/act2_oom_check.aln",
 		"tests/rt3_tls_check.aln",
@@ -2194,6 +2192,7 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 		xrtCmdJob("alien-run --self-test", "", []any{"build/alien-run", "--self-test"}, envS, wd, nil),
 		xrtCmdJob("alien-air-eval --self-test", "", []any{"build/alien-air-eval", "--self-test"}, envS, wd, nil),
 		xrtCmdJob("alien-s-lowered-native-vs-vm", "", xrtShScript("tests/alien_s_gen_lowered.sh", []any{"--check"}), envS, wd, nil),
+		xrtCmdJob("tooling-harness-check", "", xrtAlnScript(repo, "tests/tooling_harness_check.aln", nil), envS, wd, nil),
 		xrtCmdJob("alien-s-gen-fresh-after-one-run", "", xrtAlnScript(repo, "tests/alien_s_gen_fresh.aln", nil), envS, wd, nil),
 		xrtMkJob(alSym("temp-cmd"), "node-auth-negative", "", []any{
 			repo,
@@ -2287,9 +2286,9 @@ func xrtDoTestBody(st any, cfg any, jobs any, leanLog any, irvLog any) any {
 	}
 }
 
-// Run all six showcase examples serially, returning updated runner state.
+// Build and execute the six showcase jobs inside a caller-owned private run directory.
 // !caps: (!io !fs !exec !try)
-func xrtDoExamplesBody(st any, cfg any) any {
+func xrtRunExamplesWork(st any, cfg any, work any) any {
 	repo := alGet(cfg, "repo")
 	needCd := alGet(cfg, "need-cd")
 	wd := func() any { if alTruthy(needCd) { return repo }; return nil }()
@@ -2299,11 +2298,27 @@ func xrtDoExamplesBody(st any, cfg any) any {
 		xrtCmdJob("example: hello_pure.aln", "", []any{"build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"}, envS, wd, nil),
 		xrtCmdJob("example: macros_demo.aln", "", []any{"build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"}, envS, wd, nil),
 		xrtCmdJob("example: multicore_actors.aln", "", []any{"build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"}, envS, wd, nil),
-		xrtMkJob(alSym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", []any{repo, needCd, scriptPath}),
-		xrtMkJob(alSym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", []any{repo, needCd, scriptPath}),
-		xrtMkJob(alSym("ex-tcp-actors"), "example: tcp_actors.aln", "", []any{repo, needCd, scriptPath}),
+		xrtMkJob(alSym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", []any{repo, needCd, scriptPath, work}),
+		xrtMkJob(alSym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", []any{repo, needCd, scriptPath, work}),
+		xrtMkJob(alSym("ex-tcp-actors"), "example: tcp_actors.aln", "", []any{repo, needCd, scriptPath, work}),
 	}
 	return xrtRunSerialList(st, jobs)
+}
+
+// Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
+// !caps: (!io !fs !exec !try)
+func xrtDoExamplesBody(st any, cfg any) any {
+	work := sh.mktempDir("alien-examples")
+	if (work == nil) {
+		return xrtRecordStep(st, "examples workspace", "failed to create temp dir", 1, "", "")
+	} else {
+		out := xrtRunExamplesWork(st, cfg, work)
+		if alTruthy(sh.rmRf(work)) {
+			return out
+		} else {
+			return xrtRecordStep(out, "examples workspace", alCat("could not clean ", work), 1, "", "")
+		}
+	}
 }
 
 // Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 775 fns, 0 structs | 138 effectful]
+// [Alien pure view (rust) | 782 fns, 0 structs | 139 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4004,8 +4004,6 @@ pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val) -> Val {
                 }
             } else if (hn == "recv-match") {
                 xae_validate_match_types(args, true, smap, tpset)
-            } else if (hn == "type") {
-                xae_raise("Type error: type alias declaration must be at top level or inside a module")
             } else if ((hn == "def") ||
                 (hn == "def-") ||
                 (hn == "defun") ||
@@ -5943,8 +5941,6 @@ pub fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> V
         xae_eval_defstruct(args, genv)
     } else if __xar_case_k == sym("data") {
         xae_eval_data(args, genv)
-    } else if __xar_case_k == sym("type") {
-        xae_eval_type(args, genv)
     } else if __xar_case_k == sym("match") {
         if (!pairp(args)) {
             xae_raise("match requires a scrutinee expression")
@@ -6234,27 +6230,24 @@ pub fn xae_thread_bad_head_p(hn: Val) -> Val {
                                                                                                             (
                                                                                                                 (hn == "data") ||
                                                                                                                 (
-                                                                                                                    (hn == "type") ||
+                                                                                                                    (hn == "module") ||
                                                                                                                     (
-                                                                                                                        (hn == "module") ||
+                                                                                                                        (hn == "import") ||
                                                                                                                         (
-                                                                                                                            (hn == "import") ||
+                                                                                                                            (hn == "export") ||
                                                                                                                             (
-                                                                                                                                (hn == "export") ||
+                                                                                                                                (hn == "setq") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "setq") ||
+                                                                                                                                    (hn == "defvar") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "defvar") ||
+                                                                                                                                        (hn == "while") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "while") ||
+                                                                                                                                            (hn == "with-arena") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "with-arena") ||
+                                                                                                                                                (hn == "catch-return") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "catch-return") ||
-                                                                                                                                                    (
-                                                                                                                                                        (hn == "return-val") ||
-                                                                                                                                                        ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
-                                                                                                                                                    )
+                                                                                                                                                    (hn == "return-val") ||
+                                                                                                                                                    ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
                                                                                                                                                 )
                                                                                                                                             )
                                                                                                                                         )
@@ -6378,10 +6371,30 @@ pub fn xae_eval_raw(expr: Val, lenv: Val, genv: Val) -> Val {
     xae_eval_raw_d(expr, lenv, genv, xae_genv_depth(genv))
 }
 
-/// Top-level single-value expression evaluator in an empty lexical environment.
+/// Evaluates a top-level progn body sequentially, dispatching nested top-level type declarations via xae-eval.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+pub fn xae_eval_top_progn(forms: Val, genv: Val, last: Val) -> Val {
+    if forms.is_none() {
+        (last, genv)
+    } else {
+        let (v, ng) = xae_eval(head(forms), genv);
+        xae_eval_top_progn(tail(forms), ng, v)
+    }
+}
+
+/// Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval(expr: Val, genv: Val) -> Val {
-    xae_eval_nt(expr, None, genv)
+    if (pairp(expr) && symbolp(head(expr)) && al_eq(head(expr), sym("type"))) {
+        xae_eval_type(tail(expr), genv)
+    } else if (pairp(expr) &&
+        symbolp(head(expr)) &&
+        al_eq(head(expr), sym("progn")) &&
+        al_truthy(xae_proper_list_p(expr))) {
+        xae_eval_top_progn(tail(expr), genv, None)
+    } else {
+        xae_eval_nt(expr, None, genv)
+    }
 }
 
 /// Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
@@ -7104,17 +7117,15 @@ pub fn xae_b_bytes_concat(args: Val, genv: Val) -> Val {
     bytes_concat(xs)
 }
 
-/// Builtin handler for bytes-patch-u32 checking 4-byte bounds and masking BigInt values mod 2^32.
+/// Check byte offsets before inspecting the patch value, matching native type and bounds errors.
 pub fn xae_b_bytes_patch_u32(args: Val, genv: Val) -> Val {
     xae_arity3(args, "bytes-patch-u32");
     let s = xae_expect_str(head(args), "bytes-patch-u32");
-    let off = xae_expect_int(head(tail(args)), "bytes-patch-u32");
-    let u32 = xae_expect_int(nth(2, args), "bytes-patch-u32");
-    let n = s.len();
-    if ((off < 0) || ((off + 4) > n)) {
+    let off = head(tail(args));
+    if ((!(numberp(off) && al_truthy(xae_fix61p(off)))) || (off < 0) || ((off + 4) > s.len())) {
         xae_raise("Index out of bounds")
     } else {
-        bytes_patch_u32(s, off, (if al_truthy(xae_fix61p(u32)) { u32 } else { al_mod(u32, 4294967296) }))
+        bytes_patch_u32(s, off, al_mod(xae_expect_int(nth(2, args), "bytes-patch-u32"), 4294967296))
     }
 }
 
@@ -9540,8 +9551,6 @@ pub fn xae_mod_rw_expr(expr: Val, lex: Val, env: Val) -> Val {
                 xae_raise("Module error: module must be at top level")
             } else if (hn == "import") {
                 xae_raise("Module error: import must be at top level")
-            } else if (hn == "type") {
-                xae_raise("Type error: type alias declaration must be at top level or inside a module")
             } else if ((hn == "let") || (hn == "par-let") || (hn == "let*")) {
                 let br = xae_mod_rw_let_bnds(head(args), lex, lex, (hn == "let*"), env, None);
                 let rbnds = head(br);
@@ -10489,7 +10498,6 @@ pub fn xae_pv_shape_special_p(hn: Val) -> Val {
         "defun",
         "def-",
         "defun-local",
-        "type",
         "return-val",
         "progn",
         "and",
@@ -10616,13 +10624,6 @@ pub fn xae_pv_shape_form_b(hn: Val, args: Val, n: Val) -> Val {
         } else {
             let _h = xae_parse_fn_hdr(head(args));
             xae_pv_shape_params(nth(1, args))
-        }
-    } else if (hn == "type") {
-        if (!(n == 2)) {
-            xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
-        } else {
-            let _h = xae_parse_type_alias_hdr(head(args));
-            true
         }
     } else if (hn == "return-val") {
         if (n > 1) {
@@ -10969,11 +10970,16 @@ pub fn xae_pv_form_b(hn: Val, args: Val, istop: Val) -> Val {
     } else if (al_truthy(istop) &&
         ((hn == "defun") || (hn == "def") || (hn == "def-") || (hn == "defun-local"))) {
         xae_pv_def_form(args)
-    } else if (al_truthy(istop) &&
-        ((hn == "defstruct") || (hn == "struct") || (hn == "data") || (hn == "type"))) {
+    } else if (al_truthy(istop) && ((hn == "defstruct") || (hn == "struct") || (hn == "data"))) {
         xae_pv_decl_list(args)
-    } else if ((!al_truthy(istop)) && (hn == "type")) {
-        xae_raise("Type error: type alias declaration must be at top level or inside a module")
+    } else if (al_truthy(istop) && (hn == "type")) {
+        let n = xae_pv_plen(args, 0);
+        if (!(n == 2)) {
+            xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+        } else {
+            let _h = xae_parse_type_alias_hdr(head(args));
+            xae_pv_decl_list(args)
+        }
     } else if (al_truthy(istop) && (hn == "export")) {
         xae_pv_syms_or_exprs(args, None)
     } else if (al_truthy(istop) && (hn == "module")) {
@@ -11444,8 +11450,6 @@ pub fn xae_pvi_expr(e: Val) -> Val {
             } else {
                 xae_pvi_list((if pairp(tl) { tail(tl) } else { tl }))
             }
-        } else if (hn == "type") {
-            xae_pv_decl_list(tl)
         } else {
             xae_pvi_list(tl)
         }
@@ -11454,9 +11458,40 @@ pub fn xae_pvi_expr(e: Val) -> Val {
     }
 }
 
+/// Pre-macro internal-op scan for one top-level form, treating only top-level/module/progn `(type ...)` as declarations.
+pub fn xae_pvi_top(e: Val) -> Val {
+    if (pairp(e) && symbolp(head(e))) {
+        let hn = string_downcase(head(e).to_string());
+        let tl = tail(e);
+        if (hn == "type") {
+            xae_pv_decl_list(tl)
+        } else if (hn == "progn") {
+            xae_pvi_top_list(tl)
+        } else if ((hn == "module") && pairp(tl)) {
+            xae_pvi_top_list(tail(tl))
+        } else {
+            xae_pvi_expr(e)
+        }
+    } else {
+        xae_pvi_expr(e)
+    }
+}
+
+/// Runs the top-level pre-macro internal-op scan across a sequence of top-level forms.
+pub fn xae_pvi_top_list(xs: Val) -> Val {
+    if pairp(xs) {
+        let _a = xae_pvi_top(head(xs));
+        xae_pvi_top_list(tail(xs))
+    } else if xs.is_none() {
+        true
+    } else {
+        xae_pvi_expr(xs)
+    }
+}
+
 /// Entry point running the pre-macro internal-op scan over a raw program before defmacro expansion.
 pub fn xae_pvi_forms(forms: Val) -> Val {
-    xae_pvi_list(forms)
+    xae_pvi_top_list(forms)
 }
 
 /// Evaluates a sequence of top-level forms in order, threading genv and returning the final form's value.
@@ -13474,11 +13509,40 @@ pub fn xae_b_pfold(args: Val, genv: Val) -> Val {
     }
 }
 
-xae_def_b(xae_b_bytes_skip_ws, "bytes-skip-ws", bytes_skip_ws, str, idx);
+/// Scan only after native-style fixnum checks (scanner positions are clamped, not bounds-checked).
+pub fn xae_b_byte_scan(args: Val, name: Val, op: Val) -> Val {
+    xae_arity2(args, name);
+    let s = xae_expect_str(head(args), name);
+    let i = head(tail(args));
+    if (numberp(i) && al_truthy(xae_fix61p(i))) {
+        op(s, i)
+    } else {
+        xae_raise("Index out of bounds")
+    }
+}
 
-xae_def_b(xae_b_bytes_scan_atom, "bytes-scan-atom", bytes_scan_atom, str, idx);
+/// Dispatch the ASCII-whitespace scanner with native offset errors.
+pub fn xae_b_bytes_skip_ws(args: Val, genv: Val) -> Val {
+    xae_b_byte_scan(args, "bytes-skip-ws", bytes_skip_ws)
+}
 
-xae_def_b(xae_b_bytes_find_byte, "bytes-find-byte", bytes_find_byte, str, idx, idx);
+/// Dispatch the atom-delimiter scanner with native offset errors.
+pub fn xae_b_bytes_scan_atom(args: Val, genv: Val) -> Val {
+    xae_b_byte_scan(args, "bytes-scan-atom", bytes_scan_atom)
+}
+
+/// Check both fixnum arguments before searching; a valid fixnum needle is masked to a byte.
+pub fn xae_b_bytes_find_byte(args: Val, genv: Val) -> Val {
+    xae_arity3(args, "bytes-find-byte");
+    let s = xae_expect_str(head(args), "bytes-find-byte");
+    let i = head(tail(args));
+    let b = nth(2, args);
+    if (numberp(i) && al_truthy(xae_fix61p(i)) && numberp(b) && al_truthy(xae_fix61p(b))) {
+        bytes_find_byte(s, i, b)
+    } else {
+        xae_raise("Index out of bounds")
+    }
+}
 
 xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at);
 
@@ -16769,18 +16833,26 @@ pub fn xae_parity_wave2_typing() -> Val {
                                                                                                                                                                                                                                                                                     if al_truthy(xae_assert_err_msg("w2-m1-mod-ret-map-bogus", "(module M (export f) (def f () -> (map (Bogus)) (map))) (import M) (M/f)", "Type error:", xae_make_env())) {
                                                                                                                                                                                                                                                                                         if al_truthy(xae_assert_run("w2-m1-ret-map-refinement-ok", "(def f () -> (map (> (len result) 0)) (map \"k\" 1)) (map-get (f) \"k\")", 1, xae_make_env_ct())) {
                                                                                                                                                                                                                                                                                             if al_truthy(xae_assert_err("w2-m1-ret-map-refinement-enforced", "(def f () -> (map (> (len result) 0)) (map)) (f)", xae_make_env_ct())) {
-                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Type error:", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Type error:", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Type error:", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", vec![7], xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", vec![1, 2], xae_make_env_ct())) {
-                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xae_make_env_ct())) {
-                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xae_make_env())) {
-                                                                                                                                                                                                                                                                                                                                            xae_assert_run("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", vec![23, 15], xae_make_env())
+                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Unbound symbol: type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Unbound symbol: type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Unbound symbol: type", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("w2-m2-def-and-shadow-type-ok", "(type Score i64)\n       (def type ((x Score)) -> Score (+ x 1))\n       (def f () -> (list i64)\n         (list (type 10)\n               (->> 10 type)\n               (let ((type (lambda (a b) (+ a b)))) (type 10 20))))\n       (f)", vec![11, 11, 30], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("w2-m2-mod-def-type-ok", "(module M\n         (export type call-t)\n         (def type ((x i64)) -> i64 (+ x 1))\n         (def call-t () -> i64 (type 10)))\n       (import M)\n       (+ (M/call-t) (M/type 20))", 32, xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_run("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_run("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", vec![7], xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_run("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", vec![1, 2], xae_make_env_ct())) {
+                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xae_make_env_ct())) {
+                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xae_make_env())) {
+                                                                                                                                                                                                                                                                                                                                                    xae_assert_run("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", vec![23, 15], xae_make_env())
+                                                                                                                                                                                                                                                                                                                                                } else {
+                                                                                                                                                                                                                                                                                                                                                    None
+                                                                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                                                                            } else {
+                                                                                                                                                                                                                                                                                                                                                None
+                                                                                                                                                                                                                                                                                                                                            }
                                                                                                                                                                                                                                                                                                                                         } else {
                                                                                                                                                                                                                                                                                                                                             None
                                                                                                                                                                                                                                                                                                                                         }

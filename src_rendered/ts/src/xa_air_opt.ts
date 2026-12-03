@@ -1039,6 +1039,7 @@ export function xaAirOptPruneUnreachableWithRpo(blocks: unknown, blkidx: unknown
   }
 }
 
+/** Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`. */
 export function xaAirOptPruneUnreachableCore(blocks: unknown, blkidx: unknown): unknown {
   const pr = xaAirOptPruneUnreachableWithRpo(blocks, blkidx, null);
   return [nth(0n, pr), nth(1n, pr), nth(2n, pr)];
@@ -2965,6 +2966,7 @@ export function xaAirOptHFactsWithRpo(blocks: unknown, blkidx: unknown): unknown
   }
 }
 
+/** Runs AIR-H fact propagation over raw block arrays and returns `(blocks . changed-p)`. */
 export function xaAirOptHFactsCore(blocks: unknown, blkidx: unknown): unknown {
   const r = xaAirOptHFactsWithRpo(blocks, blkidx);
   return cons(nth(0n, r), nth(1n, r));
@@ -3236,6 +3238,7 @@ export function xaAirOptHCfoldWithRpo(blocks: unknown, blkidx: unknown, rpoOpt: 
   }
 }
 
+/** Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`. */
 export function xaAirOptHCfoldCore(blocks: unknown, blkidx: unknown): unknown {
   return xaAirOptHCfoldWithRpo(blocks, blkidx, null);
 }
@@ -3302,6 +3305,7 @@ export function xaAirOptDceWithRpo(blocks: unknown, blkidx: unknown, rpoOpt: unk
   }
 }
 
+/** Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`. */
 export function xaAirOptDceCore(blocks: unknown, blkidx: unknown): unknown {
   return xaAirOptDceWithRpo(blocks, blkidx, null);
 }
@@ -6191,6 +6195,7 @@ export function xaAirOptLSrWithRpo(blocks: unknown, valtbl: unknown, blkidx: unk
   return xaAirOptLSrWithRpoOpt(blocks, valtbl, blkidx, ((nb <= 1n) ? null : xaAirOptHasHandlerP(blocks, 0n, nb)));
 }
 
+/** Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`. */
 export function xaAirOptLSrCore(blocks: unknown, valtbl: unknown, blkidx: unknown): unknown {
   const sr = xaAirOptLSrWithRpo(blocks, valtbl, blkidx);
   return cons(nth(0n, sr), nth(1n, sr));

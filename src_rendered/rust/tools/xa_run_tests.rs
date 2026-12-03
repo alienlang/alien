@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 74 effectful]
+// [Alien pure view (rust) | 133 fns, 0 structs | 75 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1454,14 +1454,15 @@ pub fn xrt_temp_cmd(repo_root: Val, need_cd: Val, pfx: Val, argv_prefix: Val, en
 
 /// Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
 // !caps: (!fs-ro !exec)
-pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val) -> Val {
+pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
+    let bin = sh::path_join(work, "ex_remote_jit");
     let env0 = vec![cons("PATH", script_path)];
-    let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit"]);
+    let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", bin]);
     if (!(al_at(r1, 0) == 0)) {
         r1
     } else {
         let ck = sh::rand_hex(24);
-        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)], vec!["build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)], vec![bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
         vec![
             al_at(r2, 0),
             xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
@@ -1472,8 +1473,9 @@ pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val) -> Val 
 
 /// Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
 // !caps: (!fs-ro !exec)
-pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> Val {
+pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
     let want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))";
+    let bin = sh::path_join(work, "ex_remote_jit_m4b");
     let env0 = vec![cons("PATH", script_path)];
     let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec![
         "build/alien",
@@ -1482,12 +1484,12 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> 
         "--file",
         "examples/remote_jit_tcp.aln",
         "--out-elf",
-        "build/ex_remote_jit_m4b"
+        bin
     ]);
     if (!(al_at(r1, 0) == 0)) {
         r1
     } else {
-        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec!["build/ex_remote_jit_m4b", "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec![bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
         let out2 = s::rstrip_nl(al_at(r2, 1));
         let base_out = xrt_combine_output(al_at(r1, 1), concat(out2, "\n"));
         let base_err = xrt_combine_output(al_at(r1, 2), al_at(r2, 2));
@@ -1535,7 +1537,7 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> 
                             xrt_combine_output(base_err, al_at(r3, 2))
                         ]
                     } else {
-                        let r4 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec!["build/ex_remote_jit_m4b", "--call", "demo", "--args", concat("(\"", m4b_comp, "\")")]);
+                        let r4 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec![bin, "--call", "demo", "--args", format_sexp(vec![m4b_comp])]);
                         let out4 = s::rstrip_nl(al_at(r4, 1));
                         let err4 = xrt_combine_output(xrt_combine_output(base_err, al_at(r3, 2)), al_at(r4, 2));
                         sh::rm_rf(rjd);
@@ -1559,13 +1561,14 @@ pub fn xrt_ex_remote_jit_m4b(repo_root: Val, need_cd: Val, script_path: Val) -> 
 
 /// Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
 // !caps: (!fs-ro !exec)
-pub fn xrt_ex_tcp_actors(repo_root: Val, need_cd: Val, script_path: Val) -> Val {
+pub fn xrt_ex_tcp_actors(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
+    let bin = sh::path_join(work, "ex_tcp_actors");
     let env0 = vec![cons("PATH", script_path)];
-    let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", "build/ex_tcp_actors"]);
+    let r1 = xrt_exec_in_repo(repo_root, need_cd, env0, vec!["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", bin]);
     if (!(al_at(r1, 0) == 0)) {
         r1
     } else {
-        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec!["build/ex_tcp_actors", "--call", "demo"]);
+        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", sh::rand_hex(24))], vec![bin, "--call", "demo"]);
         vec![
             al_at(r2, 0),
             xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
@@ -1614,7 +1617,7 @@ pub fn xrt_exec_job(job: Val) -> Val {
             );
             sh::exec_timeout(tsecs, envp, sh_argv, "")
         }
-    } } else { (if al_eq(kind, sym("temp-cmd")) { xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("dup-defs")) { xrt_dup_defs_check(pay) } else { (if al_eq(kind, sym("stage0-map")) { xrt_stage0_map_check(pay) } else { (if al_eq(kind, sym("stage0-vm")) { xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("assemble-atomicity")) { xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-selftest")) { xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-cmd")) { xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("tcp-check")) { xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("ex-remote-jit")) { xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("ex-remote-jit-m4b")) { xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("ex-tcp-actors")) { xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { vec![1, "", concat("alien-runner: unknown job kind: ", kind.to_string())] }) }) }) }) }) }) }) }) }) }) }) });
+    } } else { (if al_eq(kind, sym("temp-cmd")) { xrt_temp_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("dup-defs")) { xrt_dup_defs_check(pay) } else { (if al_eq(kind, sym("stage0-map")) { xrt_stage0_map_check(pay) } else { (if al_eq(kind, sym("stage0-vm")) { xrt_stage0_vm_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("assemble-atomicity")) { xrt_assemble_atomicity_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-selftest")) { xrt_verify_summary_selftest(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2)) } else { (if al_eq(kind, sym("verify-cmd")) { xrt_run_verify_cmd(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("tcp-check")) { xrt_tcp_check(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3), al_at(pay, 4)) } else { (if al_eq(kind, sym("ex-remote-jit")) { xrt_ex_remote_jit(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("ex-remote-jit-m4b")) { xrt_ex_remote_jit_m4b(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { (if al_eq(kind, sym("ex-tcp-actors")) { xrt_ex_tcp_actors(al_at(pay, 0), al_at(pay, 1), al_at(pay, 2), al_at(pay, 3)) } else { vec![1, "", concat("alien-runner: unknown job kind: ", kind.to_string())] }) }) }) }) }) }) }) }) }) }) }) });
     let t1 = sys_time_ns();
     let ms = (if (t1 > t0) { al_div((t1 - t0), 1000000) } else { 0 });
     vec![al_at(res, 0), al_at(res, 1), al_at(res, 2), ms]
@@ -1956,6 +1959,7 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
     ];
     let script_fs = vec!["scripts/render-src.aln", "scripts/update-bench-docs.aln"];
     let test_fs = vec![
+        "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
         "tests/rt3_tls_check.aln",
@@ -2075,6 +2079,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-s-lowered-native-vs-vm", "", xrt_sh_script("tests/alien_s_gen_lowered.sh", vec!["--check"]), env_s, wd, None),
+        xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
         xrt_cmd_job("alien-s-gen-fresh-after-one-run", "", xrt_aln_script(repo, "tests/alien_s_gen_fresh.aln", None), env_s, wd, None),
         xrt_mk_job(sym("temp-cmd"), "node-auth-negative", "", vec![
             repo,
@@ -2160,9 +2165,9 @@ pub fn xrt_do_test_body(st: Val, cfg: Val, jobs: Val, lean_log: Val, irv_log: Va
     }
 }
 
-/// Run all six showcase examples serially, returning updated runner state.
+/// Build and execute the six showcase jobs inside a caller-owned private run directory.
 // !caps: (!io !fs !exec !try)
-pub fn xrt_do_examples_body(st: Val, cfg: Val) -> Val {
+pub fn xrt_run_examples_work(st: Val, cfg: Val, work: Val) -> Val {
     let repo = cfg.get("repo");
     let need_cd = cfg.get("need-cd");
     let wd = (if al_truthy(need_cd) { repo } else { None });
@@ -2172,11 +2177,27 @@ pub fn xrt_do_examples_body(st: Val, cfg: Val) -> Val {
         xrt_cmd_job("example: hello_pure.aln", "", vec!["build/alien", "--file", "examples/hello_pure.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: macros_demo.aln", "", vec!["build/alien", "--lib-dir", "lib", "--file", "examples/macros_demo.aln", "--run", "demo"], env_s, wd, None),
         xrt_cmd_job("example: multicore_actors.aln", "", vec!["build/alien", "--file", "examples/multicore_actors.aln", "--run", "demo"], env_s, wd, None),
-        xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path]),
-        xrt_mk_job(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", vec![repo, need_cd, script_path]),
-        xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path])
+        xrt_mk_job(sym("ex-remote-jit"), "example: remote_jit_tcp.aln", "", vec![repo, need_cd, script_path, work]),
+        xrt_mk_job(sym("ex-remote-jit-m4b"), "example: remote_jit_tcp.aln (air-m4b)", "", vec![repo, need_cd, script_path, work]),
+        xrt_mk_job(sym("ex-tcp-actors"), "example: tcp_actors.aln", "", vec![repo, need_cd, script_path, work])
     ];
     xrt_run_serial_list(st, jobs)
+}
+
+/// Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
+// !caps: (!io !fs !exec !try)
+pub fn xrt_do_examples_body(st: Val, cfg: Val) -> Val {
+    let work = sh::mktemp_dir("alien-examples");
+    if work.is_none() {
+        xrt_record_step(st, "examples workspace", "failed to create temp dir", 1, "", "")
+    } else {
+        let out = xrt_run_examples_work(st, cfg, work);
+        if al_truthy(sh::rm_rf(work)) {
+            out
+        } else {
+            xrt_record_step(out, "examples workspace", concat("could not clean ", work), 1, "", "")
+        }
+    }
 }
 
 /// Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.

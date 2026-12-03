@@ -5799,6 +5799,13 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                     vec![
                         sym("store"),
                         sym("i64"),
+                        vec![sym("i64->ptr"), vec![sym("+"), sym("jit_buf"), 33554376]],
+                        0,
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 296]], 0]
+                    ],
+                    vec![
+                        sym("store"),
+                        sym("i64"),
                         vec![sym("i64->ptr"), vec![sym("+"), sym("jit_buf"), 33554408]],
                         0,
                         0
@@ -5930,7 +5937,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                         sym("or"),
                                         vec![sym("<="), sym("code_len"), 0],
                                         vec![sym("u>"), sym("code_len"), 33488896],
-                                        vec![sym("u>"), sym("tot_sz"), 33554408],
+                                        vec![sym("u>"), sym("tot_sz"), 33554352],
                                         vec![sym("u>"), sym("code_len"), sym("tot_sz")],
                                         vec![
                                             sym("!="),
@@ -5939,7 +5946,7 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                                                 "rt_w2s_unpack_chunks",
                                                 sym("jit_buf"),
                                                 sym("chunks"),
-                                                vec![sym("+"), sym("jit_buf"), 33554408]
+                                                vec![sym("+"), sym("jit_buf"), 33554352]
                                             ],
                                             0
                                         ]

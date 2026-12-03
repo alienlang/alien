@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 775 fns, 0 structs | 138 effectful]
+# [Alien pure view (python) | 782 fns, 0 structs | 139 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3493,8 +3493,6 @@ def xae_validate_expr_types(expr, smap, tpset):
                     return True
             elif al_equal(hn, "recv-match"):
                 return xae_validate_match_types(args, True, smap, tpset)
-            elif al_equal(hn, "type"):
-                return xae_raise("Type error: type alias declaration must be at top level or inside a module")
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
@@ -5214,8 +5212,6 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_eval_defstruct(args, genv)
     elif al_equal(__xar_case_k, sym("data")):
         return xae_eval_data(args, genv)
-    elif al_equal(__xar_case_k, sym("type")):
-        return xae_eval_type(args, genv)
     elif al_equal(__xar_case_k, sym("match")):
         if (not pairp(args)):
             return xae_raise("match requires a scrutinee expression")
@@ -5469,29 +5465,26 @@ def xae_thread_bad_head_p(hn):
                                                                                                             (
                                                                                                                 al_equal(hn, "data") or
                                                                                                                 (
-                                                                                                                    al_equal(hn, "type") or
+                                                                                                                    al_equal(hn, "module") or
                                                                                                                     (
-                                                                                                                        al_equal(hn, "module") or
+                                                                                                                        al_equal(hn, "import") or
                                                                                                                         (
-                                                                                                                            al_equal(hn, "import") or
+                                                                                                                            al_equal(hn, "export") or
                                                                                                                             (
-                                                                                                                                al_equal(hn, "export") or
+                                                                                                                                al_equal(hn, "setq") or
                                                                                                                                 (
-                                                                                                                                    al_equal(hn, "setq") or
+                                                                                                                                    al_equal(hn, "defvar") or
                                                                                                                                     (
-                                                                                                                                        al_equal(hn, "defvar") or
+                                                                                                                                        al_equal(hn, "while") or
                                                                                                                                         (
-                                                                                                                                            al_equal(hn, "while") or
+                                                                                                                                            al_equal(hn, "with-arena") or
                                                                                                                                             (
-                                                                                                                                                al_equal(hn, "with-arena") or
+                                                                                                                                                al_equal(hn, "catch-return") or
                                                                                                                                                 (
-                                                                                                                                                    al_equal(hn, "catch-return") or
+                                                                                                                                                    al_equal(hn, "return-val") or
                                                                                                                                                     (
-                                                                                                                                                        al_equal(hn, "return-val") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(hn, "values") or
-                                                                                                                                                            (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
-                                                                                                                                                        )
+                                                                                                                                                        al_equal(hn, "values") or
+                                                                                                                                                        (al_equal(hn, "future") or (al_equal(hn, "map") or al_equal(hn, "->>")))
                                                                                                                                                     )
                                                                                                                                                 )
                                                                                                                                             )
@@ -5600,10 +5593,27 @@ def xae_eval_raw_d(expr, lenv, genv, d: int):
 def xae_eval_raw(expr, lenv, genv):
     return xae_eval_raw_d(expr, lenv, genv, xae_genv_depth(genv))
 
-# Top-level single-value expression evaluator in an empty lexical environment.
+# Evaluates a top-level progn body sequentially, dispatching nested top-level type declarations via xae-eval.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_eval_top_progn(forms, genv, last):
+    if (forms is None):
+        return (last, genv)
+    else:
+        v, ng = xae_eval(head(forms), genv)
+        return xae_eval_top_progn(tail(forms), ng, v)
+
+# Top-level single-value expression evaluator in an empty lexical environment, dispatching top-level type aliases.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval(expr, genv):
-    return xae_eval_nt(expr, None, genv)
+    if (pairp(expr) and symbolp(head(expr)) and al_eq(head(expr), sym("type"))):
+        return xae_eval_type(tail(expr), genv)
+    elif (pairp(expr) and
+        symbolp(head(expr)) and
+        al_eq(head(expr), sym("progn")) and
+        al_truthy(xae_proper_list_p(expr))):
+        return xae_eval_top_progn(tail(expr), genv, None)
+    else:
+        return xae_eval_nt(expr, None, genv)
 
 # Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
 def xae_bmac_wrap_arg(expr, kind, bname):
@@ -6225,17 +6235,15 @@ def xae_b_bytes_concat(args, genv):
     xae_check_join_list(xs)
     return bytes_concat(xs)
 
-# Builtin handler for bytes-patch-u32 checking 4-byte bounds and masking BigInt values mod 2^32.
+# Check byte offsets before inspecting the patch value, matching native type and bounds errors.
 def xae_b_bytes_patch_u32(args, genv):
     xae_arity3(args, "bytes-patch-u32")
     s = xae_expect_str(head(args), "bytes-patch-u32")
-    off = xae_expect_int(head(tail(args)), "bytes-patch-u32")
-    u32 = xae_expect_int(nth(2, args), "bytes-patch-u32")
-    n = al_len(s)
-    if ((off < 0) or ((off + 4) > n)):
+    off = head(tail(args))
+    if ((not (numberp(off) and al_truthy(xae_fix61p(off)))) or (off < 0) or ((off + 4) > al_len(s))):
         return xae_raise("Index out of bounds")
     else:
-        return bytes_patch_u32(s, off, (u32 if al_truthy(xae_fix61p(u32)) else (u32 % 4294967296)))
+        return bytes_patch_u32(s, off, (xae_expect_int(nth(2, args), "bytes-patch-u32") % 4294967296))
 
 xae_def_b_cap(xae_b_bytes_write_file, "bytes-write-file", _bangfs, bytes_write_file, str, str, idx)
 
@@ -8359,8 +8367,6 @@ def xae_mod_rw_expr(expr, lex, env):
                 return xae_raise("Module error: module must be at top level")
             elif al_equal(hn, "import"):
                 return xae_raise("Module error: import must be at top level")
-            elif al_equal(hn, "type"):
-                return xae_raise("Type error: type alias declaration must be at top level or inside a module")
             elif (al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")):
                 br = xae_mod_rw_let_bnds(head(args), lex, lex, al_equal(hn, "let*"), env, None)
                 rbnds = head(br)
@@ -9184,7 +9190,6 @@ def xae_pv_shape_special_p(hn):
         "defun",
         "def-",
         "defun-local",
-        "type",
         "return-val",
         "progn",
         "and",
@@ -9295,12 +9300,6 @@ def xae_pv_shape_form_b(hn, args, n):
         else:
             _h = xae_parse_fn_hdr(head(args))
             return xae_pv_shape_params(nth(1, args))
-    elif al_equal(hn, "type"):
-        if (not al_equal(n, 2)):
-            return xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
-        else:
-            _h = xae_parse_type_alias_hdr(head(args))
-            return True
     elif al_equal(hn, "return-val"):
         if (n > 1):
             return xae_raise("return-val expects at most 1 arg")
@@ -9578,13 +9577,15 @@ def xae_pv_form_b(hn, args, istop):
             al_equal(hn, "defun-local"))):
         return xae_pv_def_form(args)
     elif (al_truthy(istop) and
-        (al_equal(hn, "defstruct") or
-            al_equal(hn, "struct") or
-            al_equal(hn, "data") or
-            al_equal(hn, "type"))):
+        (al_equal(hn, "defstruct") or al_equal(hn, "struct") or al_equal(hn, "data"))):
         return xae_pv_decl_list(args)
-    elif ((not al_truthy(istop)) and al_equal(hn, "type")):
-        return xae_raise("Type error: type alias declaration must be at top level or inside a module")
+    elif (al_truthy(istop) and al_equal(hn, "type")):
+        n = xae_pv_plen(args, 0)
+        if (not al_equal(n, 2)):
+            return xae_raise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
+        else:
+            _h = xae_parse_type_alias_hdr(head(args))
+            return xae_pv_decl_list(args)
     elif (al_truthy(istop) and al_equal(hn, "export")):
         return xae_pv_syms_or_exprs(args, None)
     elif (al_truthy(istop) and al_equal(hn, "module")):
@@ -9979,16 +9980,40 @@ def xae_pvi_expr(e):
                 return xae_pvi_list(tail(tail(tl)))
             else:
                 return xae_pvi_list((tail(tl) if pairp(tl) else tl))
-        elif al_equal(hn, "type"):
-            return xae_pv_decl_list(tl)
         else:
             return xae_pvi_list(tl)
     else:
         return xae_pvi_list(e)
 
+# Pre-macro internal-op scan for one top-level form, treating only top-level/module/progn `(type ...)` as declarations.
+def xae_pvi_top(e):
+    if (pairp(e) and symbolp(head(e))):
+        hn = string_downcase(str(head(e)))
+        tl = tail(e)
+        if al_equal(hn, "type"):
+            return xae_pv_decl_list(tl)
+        elif al_equal(hn, "progn"):
+            return xae_pvi_top_list(tl)
+        elif (al_equal(hn, "module") and pairp(tl)):
+            return xae_pvi_top_list(tail(tl))
+        else:
+            return xae_pvi_expr(e)
+    else:
+        return xae_pvi_expr(e)
+
+# Runs the top-level pre-macro internal-op scan across a sequence of top-level forms.
+def xae_pvi_top_list(xs):
+    if pairp(xs):
+        _a = xae_pvi_top(head(xs))
+        return xae_pvi_top_list(tail(xs))
+    elif (xs is None):
+        return True
+    else:
+        return xae_pvi_expr(xs)
+
 # Entry point running the pre-macro internal-op scan over a raw program before defmacro expansion.
 def xae_pvi_forms(forms):
-    return xae_pvi_list(forms)
+    return xae_pvi_top_list(forms)
 
 # Evaluates a sequence of top-level forms in order, threading genv and returning the final form's value.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -11730,11 +11755,34 @@ def xae_b_pfold(args, genv):
     else:
         return xae_raise(("pfold expects vec, packed vec, or proper list, got " + xae_format_sexp(coll)))
 
-xae_def_b(xae_b_bytes_skip_ws, "bytes-skip-ws", bytes_skip_ws, str, idx)
+# Scan only after native-style fixnum checks (scanner positions are clamped, not bounds-checked).
+def xae_b_byte_scan(args, name, op):
+    xae_arity2(args, name)
+    s = xae_expect_str(head(args), name)
+    i = head(tail(args))
+    if (numberp(i) and al_truthy(xae_fix61p(i))):
+        return op(s, i)
+    else:
+        return xae_raise("Index out of bounds")
 
-xae_def_b(xae_b_bytes_scan_atom, "bytes-scan-atom", bytes_scan_atom, str, idx)
+# Dispatch the ASCII-whitespace scanner with native offset errors.
+def xae_b_bytes_skip_ws(args, genv):
+    return xae_b_byte_scan(args, "bytes-skip-ws", bytes_skip_ws)
 
-xae_def_b(xae_b_bytes_find_byte, "bytes-find-byte", bytes_find_byte, str, idx, idx)
+# Dispatch the atom-delimiter scanner with native offset errors.
+def xae_b_bytes_scan_atom(args, genv):
+    return xae_b_byte_scan(args, "bytes-scan-atom", bytes_scan_atom)
+
+# Check both fixnum arguments before searching; a valid fixnum needle is masked to a byte.
+def xae_b_bytes_find_byte(args, genv):
+    xae_arity3(args, "bytes-find-byte")
+    s = xae_expect_str(head(args), "bytes-find-byte")
+    i = head(tail(args))
+    b = nth(2, args)
+    if (numberp(i) and al_truthy(xae_fix61p(i)) and numberp(b) and al_truthy(xae_fix61p(b))):
+        return bytes_find_byte(s, i, b)
+    else:
+        return xae_raise("Index out of bounds")
 
 xae_def_b_bytes_at(xae_b_bytes_i64_at, "bytes-i64-at", 8, bytes_i64_at)
 
@@ -14810,38 +14858,46 @@ def xae_parity_wave2_typing():
                                                                                                                                                                                                                                                                                                                                 (
                                                                                                                                                                                                                                                                                                                                     (
                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                            xae_assert_run("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", [23, 15], xae_make_env())
-                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                                                    xae_assert_run("thread-compound-head-macro-parity", "(defmacro add10 (x) `(+ ,x 10))\n       (defmacro get-adder (k) `(lambda (x) (+ ,k x)))\n       (list\n         (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))\n         (->> 10 ((get-adder 5))))", [23, 15], xae_make_env())
+                                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-alias-exp-blowup-budget", "(type (D0 a) (pair a a))\n       (type (D1 a) (D0 (D0 a)))\n       (type (D2 a) (D1 (D1 a)))\n       (type (D3 a) (D2 (D2 a)))\n       (type (D4 a) (D3 (D3 a)))\n       (type (D5 a) (D4 (D4 a)))\n       (def f ((x (D5 i64))) x)\n       1", "Type error: type alias expansion limit exceeded", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                                    else None
+                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xae_make_env_ct()))
+                                                                                                                                                                                                                                                                                                                                                else None
+                                                                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", [1, 2], xae_make_env_ct()))
                                                                                                                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                                                                                                                         )
-                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err("w2-l1-ret-pred-f64-le-enforced", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 3) (f64 2))) '(1))\n       (f)", xae_make_env_ct()))
+                                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_run("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", [7], xae_make_env()))
                                                                                                                                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                                                                                                                                     )
-                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_run("w2-l1-ret-pred-f64-le-ge", "(def f64<= (a b) (or (f64< a b) (f64= a b)))\n       (def f64>= (a b) (or (f64> a b) (f64= a b)))\n       (def f () -> (list (f64<= (f64 1) (f64 2))) '(1))\n       (def g () -> (list (f64>= (f64 2) (f64 1))) '(2))\n       (list (car (f)) (car (g)))", [1, 2], xae_make_env_ct()))
+                                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xae_make_env()))
                                                                                                                                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                                                                                                                                 )
-                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("w2-m3-qq-vec-generic-tparam-ok", "(def (f a) ((x a)) `#(,(let (((y a) x)) y))) (f 7)", [7], xae_make_env()))
+                                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xae_make_env()))
                                                                                                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                                                                                                             )
-                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("w2-m3-qq-vec-unquote-type", "`#(,(let (((y UnknownType) 1)) y))", "Type error:", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_run("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xae_make_env()))
                                                                                                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                                                                                                         )
-                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m3-cond-def-clause-type", "(let ((def t)) (cond (def (let (((y UnknownType) 1)) y))))", "Type error:", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xae_make_env()))
                                                                                                                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                                                                                                                     )
-                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_run("w2-m2-progn-top-type-ok", "(progn (type Score i64) (let (((x Score) 42)) x))", 42, xae_make_env()))
+                                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_run("w2-m2-mod-def-type-ok", "(module M\n         (export type call-t)\n         (def type ((x i64)) -> i64 (+ x 1))\n         (def call-t () -> i64 (type 10)))\n       (import M)\n       (+ (M/call-t) (M/type 20))", 32, xae_make_env()))
                                                                                                                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                                                                                                                 )
-                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_err_msg("w2-m2-progn-struct-type-collision", "(progn (struct Foo (x i64)) (type Foo str)) 1", "Type error:", xae_make_env()))
+                                                                                                                                                                                                                                                                                                                if al_truthy(xae_assert_run("w2-m2-def-and-shadow-type-ok", "(type Score i64)\n       (def type ((x Score)) -> Score (+ x 1))\n       (def f () -> (list i64)\n         (list (type 10)\n               (->> 10 type)\n               (let ((type (lambda (a b) (+ a b)))) (type 10 20))))\n       (f)", [11, 11, 30], xae_make_env()))
                                                                                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                                                                                             )
-                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Type error:", xae_make_env()))
+                                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-mod-def", "(module M (export f) (def f () (type Bad i64) 1)) (import M) (M/f)", "Unbound symbol: type", xae_make_env()))
                                                                                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                                                                                         )
-                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Type error:", xae_make_env()))
+                                                                                                                                                                                                                                                                                                        if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-let", "(let ((x 1)) (type Bad i64) x)", "Unbound symbol: type", xae_make_env()))
                                                                                                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                                                                                                     )
-                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Type error:", xae_make_env()))
+                                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("w2-m2-nontop-type-in-def", "(def f () (type Bad i64) 1) (f)", "Unbound symbol: type", xae_make_env()))
                                                                                                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                                                                                                 )
                                                                                                                                                                                                                                                                                                 if al_truthy(xae_assert_err("w2-m1-ret-map-refinement-enforced", "(def f () -> (map (> (len result) 0)) (map)) (f)", xae_make_env_ct()))

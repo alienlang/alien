@@ -9,11 +9,13 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Compiler-analysis type aliases (Wave 1+2 parameterized containers).
+/// List of strings used in compiler-analysis symbol and binding passes.
 pub type XaCompAnaStrList = Vec<String>;
 
+/// Pair of strings used in compiler-analysis rename and alias maps.
 pub type XaCompAnaStrPair = (String, String);
 
+/// Generic list of `(a . b)` pairs for compiler-analysis association tables.
 pub type XaCompAnaPairList<A, B> = Vec<(A, B)>;
 
 /// Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
@@ -14164,14 +14166,21 @@ pub fn xa_prep_first_private_def(forms: Val, priv_: Val) -> Val {
     if forms.is_none() {
         None
     } else {
-        let f = head(forms);
-        if (pairp(f) &&
-            symbolp(head(f)) &&
-            pairp(tail(f)) &&
+        let f0 = head(forms);
+        let f = if (pairp(f0) && (head(f0) == sym("__xa_mod_top")) && pairp(tail(tail(f0)))) {
+            nth(2, f0)
+        } else {
+            f0
+        };
+        let nm = if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
+        if ((!nm.is_none()) &&
             al_truthy(xa_prep_def_head_p(string_downcase(head(f).to_string()))) &&
-            (!(xa_def_hdr_name(nth(1, f))).is_none()) &&
-            (!(xa_sb_has_p(string_downcase((xa_def_hdr_name(nth(1, f))).to_string()), priv_)).is_none())) {
-            (xa_def_hdr_name(nth(1, f))).to_string()
+            (!(xa_sb_has_p(string_downcase(nm.to_string()), priv_)).is_none())) {
+            nm.to_string()
         } else {
             xa_prep_first_private_def(tail(forms), priv_)
         }

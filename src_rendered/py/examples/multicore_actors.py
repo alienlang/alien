@@ -19,12 +19,16 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 
+# Integer identifier assigned to each spawned Fibonacci worker actor.
 type WorkerId = int
 
+# Ordered list of spawned worker actor PIDs.
 type WorkerPids = list[Pid]
 
+# Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = list[Any]
 
+# Message protocol ADT exchanged between the demo parent and worker/echo actors.
 @dataclass(frozen=True)
 class WorkResult:
     id: WorkerId

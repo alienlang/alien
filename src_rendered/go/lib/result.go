@@ -55,6 +55,7 @@ func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 
 // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
+// Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 type Option[A any] interface {
 	isOption()
 }
@@ -69,6 +70,7 @@ type Some[A any] struct {
 
 func (Some[A]) isOption() {}
 
+// Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`).
 type Result[Ok any, Err any] interface {
 	isResult()
 }

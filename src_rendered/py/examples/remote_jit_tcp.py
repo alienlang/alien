@@ -39,14 +39,19 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# TCP port number used for local loopback actor node communication.
 type Port = int
 
+# Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
 type AstWorkItem = tuple[Any, int]
 
+# Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 type AstWorkStack = list[AstWorkItem]
 
+# Symbol-keyed map holding untrusted remote request arguments.
 type PayloadMap = dict[str, Any]
 
+# Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
 @dataclass(frozen=True)
 class JitReq:
     reply_pid: Pid

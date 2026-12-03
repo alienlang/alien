@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 132 fns, 0 structs | 74 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 75 effectful]
 % effects: spawn=1
 -module(alien_mod).
--export([xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_collect_def_names_lines/2, xrt_collect_def_names_files/3, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_ex_remote_jit/3, xrt_ex_remote_jit_m4b/3, xrt_ex_tcp_actors/3, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/4, xrt_do_test_body/5, xrt_do_examples_body/2, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/1, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
+-export([xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_collect_def_names_lines/2, xrt_collect_def_names_files/3, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_ex_remote_jit/4, xrt_ex_remote_jit_m4b/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_wave1_jobs/2, xrt_wave2_jobs/4, xrt_do_test_body/5, xrt_run_examples_work/3, xrt_do_examples_body/2, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/1, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
 
 %% Write non-empty text to stdout without adding a duplicate trailing newline.
 % !caps: !io
@@ -1449,13 +1449,14 @@ xrt_temp_cmd(RepoRoot, NeedCd, Pfx, ArgvPrefix, EnvPairs) ->
 
 %% Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
 % !caps: (!fs-ro !exec)
-xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath) ->
+xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath, Work) ->
+    Bin = exp_sh:path_join(Work, "ex_remote_jit"),
     Env0 = [["PATH" | ScriptPath]],
     R1 = xrt_exec_in_repo(
         RepoRoot,
         NeedCd,
         Env0,
-        ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", "build/ex_remote_jit"]
+        ["build/alien", "--file", "examples/remote_jit_tcp.aln", "--out-elf", Bin]
     ),
     case (not (al_at(R1, 0) =:= 0)) of
         true -> R1;
@@ -1465,7 +1466,7 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath) ->
                 RepoRoot,
                 NeedCd,
                 [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | Ck]],
-                ["build/ex_remote_jit", "--call", "demo", "--args", "(\"build/alien-compiler\")"]
+                [Bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]
             ),
             al_vec([
                 al_at(R2, 0),
@@ -1476,22 +1477,15 @@ xrt_ex_remote_jit(RepoRoot, NeedCd, ScriptPath) ->
 
 %% Compile and run examples/remote_jit_tcp.aln on air-m4b, plus optional server-side x86-64 AIR JIT check.
 % !caps: (!fs-ro !exec)
-xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath) ->
+xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath, Work) ->
     Want = "(remote-jit-ok #<pid:1.1> (shipped-ast 2000000000000000000000000000000 4))",
+    Bin = exp_sh:path_join(Work, "ex_remote_jit_m4b"),
     Env0 = [["PATH" | ScriptPath]],
     R1 = xrt_exec_in_repo(
         RepoRoot,
         NeedCd,
         Env0,
-        [
-            "build/alien",
-            "--backend",
-            "air-m4b",
-            "--file",
-            "examples/remote_jit_tcp.aln",
-            "--out-elf",
-            "build/ex_remote_jit_m4b"
-        ]
+        ["build/alien", "--backend", "air-m4b", "--file", "examples/remote_jit_tcp.aln", "--out-elf", Bin]
     ),
     case (not (al_at(R1, 0) =:= 0)) of
         true -> R1;
@@ -1500,7 +1494,7 @@ xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath) ->
                 RepoRoot,
                 NeedCd,
                 [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]],
-                ["build/ex_remote_jit_m4b", "--call", "demo", "--args", "(\"build/alien-compiler\")"]
+                [Bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]
             ),
             Out2 = exp_str:rstrip_nl(al_at(R2, 1)),
             BaseOut = xrt_combine_output(al_at(R1, 1), (Out2 ++ "\n")),
@@ -1556,7 +1550,7 @@ xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath) ->
                                                 RepoRoot,
                                                 NeedCd,
                                                 [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]],
-                                                ["build/ex_remote_jit_m4b", "--call", "demo", "--args", ("(\"" ++ M4bComp ++ "\")")]
+                                                [Bin, "--call", "demo", "--args", format_sexp([M4bComp])]
                                             ),
                                             Out4 = exp_str:rstrip_nl(al_at(R4, 1)),
                                             Err4 = xrt_combine_output(xrt_combine_output(BaseErr, al_at(R3, 2)), al_at(R4, 2)),
@@ -1581,13 +1575,14 @@ xrt_ex_remote_jit_m4b(RepoRoot, NeedCd, ScriptPath) ->
 
 %% Compile and run examples/tcp_actors.aln with a zero-fork CSPRNG cookie.
 % !caps: (!fs-ro !exec)
-xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath) ->
+xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath, Work) ->
+    Bin = exp_sh:path_join(Work, "ex_tcp_actors"),
     Env0 = [["PATH" | ScriptPath]],
     R1 = xrt_exec_in_repo(
         RepoRoot,
         NeedCd,
         Env0,
-        ["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", "build/ex_tcp_actors"]
+        ["build/alien", "--file", "examples/tcp_actors.aln", "--out-elf", Bin]
     ),
     case (not (al_at(R1, 0) =:= 0)) of
         true -> R1;
@@ -1596,7 +1591,7 @@ xrt_ex_tcp_actors(RepoRoot, NeedCd, ScriptPath) ->
                 RepoRoot,
                 NeedCd,
                 [["PATH" | ScriptPath], ["ALIEN_NODE_COOKIE" | exp_sh:rand_hex(24)]],
-                ["build/ex_tcp_actors", "--call", "demo"]
+                [Bin, "--call", "demo"]
             ),
             al_vec([
                 al_at(R2, 0),
@@ -1652,11 +1647,11 @@ xrt_exec_job(Job) ->
                                     false -> case (Kind =:= 'tcp-check') of
                                         true -> xrt_tcp_check(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3), al_at(Pay, 4));
                                         false -> case (Kind =:= 'ex-remote-jit') of
-                                            true -> xrt_ex_remote_jit(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
+                                            true -> xrt_ex_remote_jit(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
                                             false -> case (Kind =:= 'ex-remote-jit-m4b') of
-                                                true -> xrt_ex_remote_jit_m4b(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
+                                                true -> xrt_ex_remote_jit_m4b(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
                                                 false -> case (Kind =:= 'ex-tcp-actors') of
-                                                    true -> xrt_ex_tcp_actors(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
+                                                    true -> xrt_ex_tcp_actors(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
                                                     false -> al_vec([1, "", ("alien-runner: unknown job kind: " ++ al_str(Kind))])
                                                 end
                                             end
@@ -2001,6 +1996,7 @@ xrt_fmt_check_files(RepoRoot) ->
     ],
     ScriptFs = ["scripts/render-src.aln", "scripts/update-bench-docs.aln"],
     TestFs = [
+        "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
         "tests/rt3_tls_check.aln",
@@ -2306,6 +2302,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             nil
         ),
         xrt_cmd_job(
+            "tooling-harness-check",
+            "",
+            xrt_aln_script(Repo, "tests/tooling_harness_check.aln", nil),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "alien-s-gen-fresh-after-one-run",
             "",
             xrt_aln_script(Repo, "tests/alien_s_gen_fresh.aln", nil),
@@ -2459,9 +2463,9 @@ xrt_do_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
             St2
     end.
 
-%% Run all six showcase examples serially, returning updated runner state.
+%% Build and execute the six showcase jobs inside a caller-owned private run directory.
 % !caps: (!io !fs !exec !try)
-xrt_do_examples_body(St, Cfg) ->
+xrt_run_examples_work(St, Cfg, Work) ->
     Repo = maps:get("repo", Cfg, nil),
     NeedCd = maps:get("need-cd", Cfg, nil),
     Wd = case al_truthy(NeedCd) of
@@ -2495,16 +2499,35 @@ xrt_do_examples_body(St, Cfg) ->
             Wd,
             nil
         ),
-        xrt_mk_job('ex-remote-jit', "example: remote_jit_tcp.aln", "", al_vec([Repo, NeedCd, ScriptPath])),
+        xrt_mk_job(
+            'ex-remote-jit',
+            "example: remote_jit_tcp.aln",
+            "",
+            al_vec([Repo, NeedCd, ScriptPath, Work])
+        ),
         xrt_mk_job(
             'ex-remote-jit-m4b',
             "example: remote_jit_tcp.aln (air-m4b)",
             "",
-            al_vec([Repo, NeedCd, ScriptPath])
+            al_vec([Repo, NeedCd, ScriptPath, Work])
         ),
-        xrt_mk_job('ex-tcp-actors', "example: tcp_actors.aln", "", al_vec([Repo, NeedCd, ScriptPath]))
+        xrt_mk_job('ex-tcp-actors', "example: tcp_actors.aln", "", al_vec([Repo, NeedCd, ScriptPath, Work]))
     ],
     xrt_run_serial_list(St, Jobs).
+
+%% Clean example binaries on both passing and failing steps, keeping concurrent runs independent.
+% !caps: (!io !fs !exec !try)
+xrt_do_examples_body(St, Cfg) ->
+    Work = exp_sh:mktemp_dir("alien-examples"),
+    case (Work =:= nil orelse Work =:= []) of
+        true -> xrt_record_step(St, "examples workspace", "failed to create temp dir", 1, "", "");
+        false ->
+            Out = xrt_run_examples_work(St, Cfg, Work),
+            case al_truthy(exp_sh:rm_rf(Work)) of
+                true -> Out;
+                false -> xrt_record_step(Out, "examples workspace", ("could not clean " ++ Work), 1, "", "")
+            end
+    end.
 
 %% Validate that a string is a decimal number matching ^[0-9]+(\.[0-9]+)?$.
 xrt_dec_num_str_p(Txt) ->

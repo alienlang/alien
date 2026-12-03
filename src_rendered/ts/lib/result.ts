@@ -29,10 +29,12 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
 export namespace result {
   // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
+  /** Optional value ADT representing either absence (`None`) or a present payload (`Some`). */
   export type Option<A> = { tag: "None" } | { tag: "Some"; val: A };
   export function None<A>(): Option<A> { return { tag: "None" }; }
   export function Some<A>(val: A): Option<A> { return { tag: "Some", val }; }
 
+  /** Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`). */
   export type Result<Ok, Err> = { tag: "Ok"; val: Ok } | { tag: "Err"; err: Err };
   export function Ok<Ok, Err>(val: Ok): Result<Ok, Err> { return { tag: "Ok", val }; }
   export function Err<Ok, Err>(err: Err): Result<Ok, Err> { return { tag: "Err", err }; }

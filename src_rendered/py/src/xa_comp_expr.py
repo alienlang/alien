@@ -46,11 +46,13 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Expression-codegen type aliases (Wave 1+2 parameterized containers).
+# List of integer hardware register indices for expression codegen.
 type XaCompExprRegList = list[int]
 
+# List of strings used for expression codegen labels and identifiers.
 type XaCompExprStrList = list[str]
 
+# Generic list of `(a . b)` pairs for expression codegen binding tables.
 type XaCompExprPairList[A, B] = list[tuple[A, B]]
 
 # Discovered pure macro (via alien-fmt --discover-macros)
@@ -11118,7 +11120,7 @@ def xa_cg_num1_checked(arg, intail, ctx, mod):
                 jcc("e", lok),
                 lea_rm(1, 0, -6),
                 test_ri(1, 7),
-                jcc("ne", "rt_err_type"),
+                jcc("ne", "rt_err_not_num"),
                 label(lok),
                 xa_finish_tail(intail, ctx1)
             )

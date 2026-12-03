@@ -81,14 +81,19 @@ func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
+// TCP port number used for local loopback actor node communication.
 type Port = int64
 
+// Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
 type AstWorkItem = struct{ Head any; Tail int64 }
 
+// Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 type AstWorkStack = []AstWorkItem
 
+// Symbol-keyed map holding untrusted remote request arguments.
 type PayloadMap = map[AlSym]any
 
+// Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
 type JitMsg interface {
 	isJitMsg()
 }

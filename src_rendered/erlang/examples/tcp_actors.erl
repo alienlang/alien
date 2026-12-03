@@ -4,10 +4,13 @@
 -export([run_server/2, run_client/1, spawn_server/4, demo/0]).
 -export_type([payloadvec/0]).
 
+%% TCP port number used for local loopback actor node communication.
 %% -type port() :: integer().
 
+%% Integer vector payload transmitted inside TCP actor request messages.
 -type payloadvec() :: list(integer()).
 
+%% Message protocol ADT exchanged between the TCP server and client actor nodes.
 %% -type tcpmsg() :: {tcpreq, any(), payloadvec()} | {tcpok, atom(), any(), integer()}.
 
 %% Pure 0-tag helpers

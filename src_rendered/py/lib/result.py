@@ -25,6 +25,7 @@ def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of rang
 
 # export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
+# Optional value ADT representing either absence (`None`) or a present payload (`Some`).
 @dataclass(frozen=True)
 class Result__None(Generic[A]):
     pass
@@ -35,6 +36,7 @@ class Result__Some(Generic[A]):
 
 Result__Option = Result__None[A] | Result__Some[A]
 
+# Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`).
 @dataclass(frozen=True)
 class Result__Ok(Generic[Ok, Err]):
     val: Ok

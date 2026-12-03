@@ -4,12 +4,16 @@
 -export([demo/0]).
 -export_type([workerid/0, workerpids/0, echotuple/0]).
 
+%% Integer identifier assigned to each spawned Fibonacci worker actor.
 -type workerid() :: integer().
 
+%% Ordered list of spawned worker actor PIDs.
 -type workerpids() :: list(pid()).
 
+%% Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 -type echotuple() :: list(any()).
 
+%% Message protocol ADT exchanged between the demo parent and worker/echo actors.
 %% -type actormsg() :: {workresult, workerid(), integer()} | {binbatch, string(), list(float()), list(integer())} | {echoreply, integer(), integer(), string(), list(float()), list(integer())}.
 
 %% Pure 0-tag compute helpers

@@ -4239,6 +4239,7 @@ export function xaAirRaClobFilterSps(sps: unknown, explicitPosM: unknown, acc: u
   }
 }
 
+/** Checks whether an integer list is already strictly ascending after `prev`. */
 export function xaAirRaStrictAscLoop(xs: unknown, prev: unknown): unknown {
   if ((xs === null)) {
     return true;
@@ -4249,6 +4250,7 @@ export function xaAirRaStrictAscLoop(xs: unknown, prev: unknown): unknown {
   }
 }
 
+/** Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical. */
 export function xaAirRaEnsureIset(xs: unknown): unknown {
   if ((xs === null)) {
     return null;
@@ -5594,6 +5596,7 @@ export function xaAirRaResolveAllParcopies(ord: unknown, blks: unknown, locMap: 
   }
 }
 
+/** Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots. */
 export function xaAirRaOffsetGcLocOnly(vregs: unknown, i: unknown, n: unknown, k: unknown, locMap: unknown): unknown {
   if ((i >= n)) {
     return locMap;
@@ -5608,6 +5611,7 @@ export function xaAirRaOffsetGcLocOnly(vregs: unknown, i: unknown, n: unknown, k
   }
 }
 
+/** Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging. */
 export function xaAirRaBuildSimdVrepMap(vregs: unknown, i: unknown, n: unknown, m: unknown): unknown {
   if ((i >= n)) {
     return m;
@@ -5622,6 +5626,7 @@ export function xaAirRaBuildSimdVrepMap(vregs: unknown, i: unknown, n: unknown, 
   }
 }
 
+/** Returns true if any block in `ord` carries parallel edge copies requiring resolution. */
 export function xaAirRaHasAnyEcsP(ord: unknown, blks: unknown): unknown {
   if ((ord === null)) {
     return null;
@@ -5881,6 +5886,7 @@ export function xaAirRaFinalizeFrameAndResOpts(mode: unknown, mfn: unknown, targ
   ];
 }
 
+/** Finalizes frame layout and RA result with optional parcopy skipping while always building move lists. */
 export function xaAirRaFinalizeFrameAndResOpt(mode: unknown, mfn: unknown, target: unknown, order: unknown, ivinfo: unknown, ivs: unknown, locMap: unknown, gcNext: unknown, rawNext: unknown, rawSizes: unknown, skipParcopyP: unknown): unknown {
   return xaAirRaFinalizeFrameAndResOpts(mode, mfn, target, order, ivinfo, ivs, locMap, gcNext, rawNext, rawSizes, skipParcopyP, true);
 }
@@ -6273,6 +6279,7 @@ export function xaAirRaAllocateOpts(mfn: unknown, target: unknown, needMovesP: u
   }
 }
 
+/** Full linear-scan register allocator entry point with move-list generation enabled. */
 export function xaAirRaAllocate(mfn: unknown, target: unknown): unknown {
   return xaAirRaAllocateOpts(mfn, target, true);
 }
@@ -6590,6 +6597,7 @@ export function xaAirRaAllocateFastOpts(mfn: unknown, target: unknown, needMoves
   return xaAirRaFinalizeFrameAndResOpts(sym("fast"), mfn, target, order, ivinfo, ivs, nth(0n, ares), nth(1n, ares), nth(2n, ares), nth(3n, ares), null, needMovesP);
 }
 
+/** Fast O(N) sandbox register allocator entry point with move-list generation enabled. */
 export function xaAirRaAllocateFast(mfn: unknown, target: unknown): unknown {
   return xaAirRaAllocateFastOpts(mfn, target, true);
 }

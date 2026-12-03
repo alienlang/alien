@@ -28,6 +28,7 @@ func alMapGetOr(m any, k any, d any) any {
 
 // import result as result
 
+// Map associating string keys with 64-bit integer scores for lookup demos.
 type ScoreMap = map[string]int64
 
 func init() {

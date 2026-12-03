@@ -55,12 +55,16 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
+// Integer identifier assigned to each spawned Fibonacci worker actor.
 type WorkerId = int64
 
+// Ordered list of spawned worker actor PIDs.
 type WorkerPids = []AlPid
 
+// Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
 type EchoTuple = []any
 
+// Message protocol ADT exchanged between the demo parent and worker/echo actors.
 type ActorMsg interface {
 	isActorMsg()
 }

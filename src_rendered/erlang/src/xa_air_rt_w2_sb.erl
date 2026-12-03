@@ -3270,6 +3270,13 @@ xa_air_rt_w2s_sb_routines() ->
                         ['<=', jit_buf, 0],
                         [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]], [ret, [nil]]]
                     ],
+                    [
+                        store,
+                        i64,
+                        ['i64->ptr', ['+', jit_buf, 33554376]],
+                        0,
+                        [load, i64, ['i64->ptr', ['+', tc, 296]], 0]
+                    ],
                     [store, i64, ['i64->ptr', ['+', jit_buf, 33554408]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', jit_buf, 33554416]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', jit_buf, 33554424]], 0, saved_chain],
@@ -3339,9 +3346,9 @@ xa_air_rt_w2s_sb_routines() ->
                                         'or',
                                         ['<=', code_len, 0],
                                         ['u>', code_len, 33488896],
-                                        ['u>', tot_sz, 33554408],
+                                        ['u>', tot_sz, 33554352],
                                         ['u>', code_len, tot_sz],
-                                        ['!=', [call, "rt_w2s_unpack_chunks", jit_buf, chunks, ['+', jit_buf, 33554408]], 0]
+                                        ['!=', [call, "rt_w2s_unpack_chunks", jit_buf, chunks, ['+', jit_buf, 33554352]], 0]
                                     ],
                                     [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_jit_oom"]], [ret, [nil]]]
                                 ],

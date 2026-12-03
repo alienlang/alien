@@ -5477,6 +5477,7 @@ xa_rt_emit_eqb_extra_onto(Acc) ->
         mov_rm(9, 6, 3),
         cmp_rr(8, 9),
         jcc("ne", "rt_eqb_no"),
+        xa_rt_emit_simd_fuel_onto(8, 9, "rt_eqbi64v_fok"),
         lea_rm(7, 7, 11),
         lea_rm(6, 6, 11),
         mov_ri(1, 0),
@@ -5504,17 +5505,19 @@ xa_rt_emit_eqb_pvec_disp_onto(Acc) ->
         jcc("e", "rt_eqb_u8v")
     ).
 
-%% Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop.
+%% Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop. The jump
+%% enters past the string path's fuel charge, so it charges n/64 + 1 Tier-1 fuel (n = elements) itself first.
 xa_rt_emit_eqb_rawpvec_onto(Lbl, Shift, Acc) ->
     Buf = xa_asm(Acc, label(Lbl)),
     Buf_1 = xa_asm(Buf, mov_rm(8, 7, 3)),
     Buf_2 = xa_asm(Buf_1, mov_rm(9, 6, 3)),
     Buf_3 = xa_asm(Buf_2, cmp_rr(8, 9)),
     Buf_4 = xa_asm(Buf_3, jcc("ne", "rt_eqb_no")),
+    Buf_5 = xa_rt_emit_simd_fuel_onto(8, 9, (Lbl ++ "_fok"), Buf_4),
     xa_asm(
         case (Shift > 0) of
-            true -> xa_asm(Buf_4, shl_ri(8, Shift));
-            false -> Buf_4
+            true -> xa_asm(Buf_5, shl_ri(8, Shift));
+            false -> Buf_5
         end,
         lea_rm(7, 7, 11),
         lea_rm(6, 6, 11),
@@ -8587,8 +8590,8 @@ xa_rt_emit_map_ops_onto(Acc) ->
     _Th7 = xa_rt_emit_map_del_onto(_Th6),
     xa_rt_emit_map_extra_onto(_Th7).
 
-%% Emits the common signed, unsigned, raw-struct, and packed i64-vec integer unboxer.
-%% r10 selects the range and overflow diagnostic: 0=i64(oob), 1=u64(oob), 2=raw-struct(i64raw_ovf), 4=i64-vec(not_num).
+%% Emit the shared signed integer unboxer and a separate modulo-2^64 unboxer for byte encoding.
+%% For signed values, r10 selects the overflow diagnostic: 0=i64(oob), 2=raw-struct(i64raw_ovf), 4=i64-vec(not_num).
 xa_rt_emit_val_to_num_onto(Acc) ->
     xa_asm(
         Acc,
@@ -8616,16 +8619,32 @@ xa_rt_emit_val_to_num_onto(Acc) ->
         label("rt_v2raw_big"),
         mov_ri(10, 2),
         jmp("rt_v2n_big"),
-        label("rt_val_to_u64"),
+        label("rt_val_to_low_u64"),
         test_ri(7, 7),
-        jcc("ne", "rt_v2u_big"),
-        cmp_ri(7, 0),
-        jcc("l", "rt_prim_oob"),
+        jcc("e", "rt_v2i_fix"),
         mov_rr(0, 7),
-        sar_ri(0, 3),
+        and_ri(0, 7),
+        cmp_ri(0, 6),
+        jcc("ne", "rt_v2u_err"),
+        mov_rm(1, 7, 10),
+        mov_ri(0, 0),
+        cmp_ri(1, 0),
+        jcc("le", "rt_v2u_low_sign"),
+        lea_rm(8, 7, 18),
+        mov_ri(9, 0),
+        mov_rx32(0, 8, 9),
+        cmp_ri(1, 1),
+        jcc("e", "rt_v2u_low_sign"),
+        mov_ri(9, 1),
+        mov_rx32(2, 8, 9),
+        shl_ri(2, 32),
+        or_rr(0, 2),
+        label("rt_v2u_low_sign"),
+        mov_rm(1, 7, 2),
+        cmp_ri(1, 0),
+        jcc("ge", "rt_v2n_ret"),
+        neg_r(0),
         ret(),
-        label("rt_v2u_big"),
-        mov_ri(10, 1),
         label("rt_v2n_big"),
         mov_rr(0, 7),
         and_ri(0, 7),
@@ -8650,20 +8669,16 @@ xa_rt_emit_val_to_num_onto(Acc) ->
         mov_rm(1, 7, 2),
         cmp_ri(1, 0),
         jcc("l", "rt_v2n_neg"),
-        cmp_ri(10, 1),
-        jcc("e", "rt_v2u_ret"),
         test_rr(0, 0),
         jcc("s", "rt_v2n_ovf"),
+        label("rt_v2n_ret"),
         ret(),
         label("rt_v2n_neg"),
-        cmp_ri(10, 1),
-        jcc("e", "rt_v2n_ovf"),
         mov_ri(2, 1),
         shl_ri(2, 63),
         cmp_rr(0, 2),
         jcc("a", "rt_v2n_ovf"),
         neg_r(0),
-        label("rt_v2u_ret"),
         ret(),
         label("rt_v2n_ovf"),
         cmp_ri(10, 2),
@@ -8690,7 +8705,7 @@ xa_rt_emit_bytes_ops_onto(Acc) ->
         sar_ri(7, 3),
         jmp("rt_bb_go"),
         label("rt_bb_big"),
-        call("rt_val_to_u64"),
+        call("rt_val_to_low_u64"),
         mov_rr(7, 0),
         label("rt_bb_go"),
         and_ri(7, 255),
@@ -8705,7 +8720,7 @@ xa_rt_emit_bytes_ops_onto(Acc) ->
         sar_ri(2, 3),
         jmp("rt_bu32_go"),
         label("rt_bu32_big"),
-        call("rt_val_to_u64"),
+        call("rt_val_to_low_u64"),
         mov_rr(2, 0),
         label("rt_bu32_go"),
         xa_rt_pro_with(3, 16),
@@ -8729,7 +8744,7 @@ xa_rt_emit_bytes_ops_onto(Acc) ->
         sar_ri(2, 3),
         jmp("rt_bu64_go"),
         label("rt_bu64_big"),
-        call("rt_val_to_u64"),
+        call("rt_val_to_low_u64"),
         mov_rr(2, 0),
         label("rt_bu64_go"),
         xa_rt_pro_with(3, 16),
@@ -8781,7 +8796,7 @@ xa_rt_emit_bytes_patch_io_onto(Acc) ->
         push(7),
         push(6),
         mov_rr(7, 2),
-        call("rt_val_to_u64"),
+        call("rt_val_to_low_u64"),
         mov_rr(2, 0),
         pop(6),
         pop(7),
@@ -10626,7 +10641,7 @@ xa_rt_emit_i64vec_ops_onto(Acc) ->
         ret(),
         label("rt_b_i64_vec_make"),
         test_ri(7, 7),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_num"),
         sar_ri(7, 3),
         cmp_ri(7, 0),
         fun xa_rt_emit_i64vm_cap_onto/1,

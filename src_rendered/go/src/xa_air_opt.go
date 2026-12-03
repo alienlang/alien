@@ -1076,6 +1076,7 @@ func xaAirOptPruneUnreachableWithRpo(blocks any, blkidx any, rrOpt any) any {
 	}
 }
 
+// Prunes unreachable blocks without a precomputed RPO, returning `(blocks blkidx changed-p)`.
 func xaAirOptPruneUnreachableCore(blocks any, blkidx any) any {
 	pr := xaAirOptPruneUnreachableWithRpo(blocks, blkidx, nil)
 	return []any{nth(0, pr), nth(1, pr), nth(2, pr)}
@@ -2883,6 +2884,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 	}
 }
 
+// Runs AIR-H fact propagation over raw block arrays and returns `(blocks . changed-p)`.
 func xaAirOptHFactsCore(blocks any, blkidx any) any {
 	r := xaAirOptHFactsWithRpo(blocks, blkidx)
 	return alCons(nth(0, r), nth(1, r))
@@ -3169,6 +3171,7 @@ func xaAirOptHCfoldWithRpo(blocks any, blkidx any, rpoOpt any) any {
 	}
 }
 
+// Runs AIR-H constant folding and branch simplification without a cached RPO, returning `(blocks . changed-p)`.
 func xaAirOptHCfoldCore(blocks any, blkidx any) any {
 	return xaAirOptHCfoldWithRpo(blocks, blkidx, nil)
 }
@@ -3241,6 +3244,7 @@ func xaAirOptDceWithRpo(blocks any, blkidx any, rpoOpt any) any {
 	}
 }
 
+// Runs reverse-RPO effect-safe DCE without a cached RPO, returning `(blocks . changed-p)`.
 func xaAirOptDceCore(blocks any, blkidx any) any {
 	return xaAirOptDceWithRpo(blocks, blkidx, nil)
 }
@@ -6269,6 +6273,7 @@ func xaAirOptLSrWithRpo(blocks any, valtbl any, blkidx any) any {
 	return xaAirOptLSrWithRpoOpt(blocks, valtbl, blkidx, func() any { if (nb <= 1) { return nil }; return xaAirOptHasHandlerP(blocks, 0, nb) }())
 }
 
+// Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 func xaAirOptLSrCore(blocks any, valtbl any, blkidx any) any {
 	sr := xaAirOptLSrWithRpo(blocks, valtbl, blkidx)
 	return alCons(nth(0, sr), nth(1, sr))

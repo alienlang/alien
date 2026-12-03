@@ -5572,6 +5572,7 @@ function xaRtEmitEqbExtraOnto(acc) {
     movRm(9n, 6n, 3n),
     cmpRr(8n, 9n),
     jcc("ne", "rt_eqb_no"),
+    xaRtEmitSimdFuelOnto(8n, 9n, "rt_eqbi64v_fok"),
     leaRm(7n, 7n, 11n),
     leaRm(6n, 6n, 11n),
     movRi(1n, 0n),
@@ -5601,15 +5602,19 @@ function xaRtEmitEqbPvecDispOnto(acc) {
   );
 }
 
-/** Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop. */
+/**
+ * Emits length-checked raw byte-equality dispatch for i32-vec and u8-vec by reusing the 8-byte string loop. The jump
+ * enters past the string path's fuel charge, so it charges n/64 + 1 Tier-1 fuel (n = elements) itself first.
+ */
 function xaRtEmitEqbRawpvecOnto(lbl, shift, acc) {
   const buf = xaAsm(acc, label(lbl));
   const buf_2 = xaAsm(buf, movRm(8n, 7n, 3n));
   const buf_3 = xaAsm(buf_2, movRm(9n, 6n, 3n));
   const buf_4 = xaAsm(buf_3, cmpRr(8n, 9n));
   const buf_5 = xaAsm(buf_4, jcc("ne", "rt_eqb_no"));
+  const buf_6 = xaRtEmitSimdFuelOnto(8n, 9n, (lbl + "_fok"), buf_5);
   return xaAsm(
-    ((shift > 0n) ? xaAsm(buf_5, shlRi(8n, shift)) : buf_5),
+    ((shift > 0n) ? xaAsm(buf_6, shlRi(8n, shift)) : buf_6),
     leaRm(7n, 7n, 11n),
     leaRm(6n, 6n, 11n),
     jmp("rt_eqb_str8")
@@ -8749,8 +8754,8 @@ function xaRtEmitMapOpsOnto(acc) {
 }
 
 /**
- * Emits the common signed, unsigned, raw-struct, and packed i64-vec integer unboxer.
- * r10 selects the range and overflow diagnostic: 0=i64(oob), 1=u64(oob), 2=raw-struct(i64raw_ovf), 4=i64-vec(not_num).
+ * Emit the shared signed integer unboxer and a separate modulo-2^64 unboxer for byte encoding.
+ * For signed values, r10 selects the overflow diagnostic: 0=i64(oob), 2=raw-struct(i64raw_ovf), 4=i64-vec(not_num).
  */
 function xaRtEmitValToNumOnto(acc) {
   return xaAsm(
@@ -8779,16 +8784,32 @@ function xaRtEmitValToNumOnto(acc) {
     label("rt_v2raw_big"),
     movRi(10n, 2n),
     jmp("rt_v2n_big"),
-    label("rt_val_to_u64"),
+    label("rt_val_to_low_u64"),
     testRi(7n, 7n),
-    jcc("ne", "rt_v2u_big"),
-    cmpRi(7n, 0n),
-    jcc("l", "rt_prim_oob"),
+    jcc("e", "rt_v2i_fix"),
     movRr(0n, 7n),
-    sarRi(0n, 3n),
+    andRi(0n, 7n),
+    cmpRi(0n, 6n),
+    jcc("ne", "rt_v2u_err"),
+    movRm(1n, 7n, 10n),
+    movRi(0n, 0n),
+    cmpRi(1n, 0n),
+    jcc("le", "rt_v2u_low_sign"),
+    leaRm(8n, 7n, 18n),
+    movRi(9n, 0n),
+    movRx32(0n, 8n, 9n),
+    cmpRi(1n, 1n),
+    jcc("e", "rt_v2u_low_sign"),
+    movRi(9n, 1n),
+    movRx32(2n, 8n, 9n),
+    shlRi(2n, 32n),
+    orRr(0n, 2n),
+    label("rt_v2u_low_sign"),
+    movRm(1n, 7n, 2n),
+    cmpRi(1n, 0n),
+    jcc("ge", "rt_v2n_ret"),
+    negR(0n),
     ret(),
-    label("rt_v2u_big"),
-    movRi(10n, 1n),
     label("rt_v2n_big"),
     movRr(0n, 7n),
     andRi(0n, 7n),
@@ -8813,20 +8834,16 @@ function xaRtEmitValToNumOnto(acc) {
     movRm(1n, 7n, 2n),
     cmpRi(1n, 0n),
     jcc("l", "rt_v2n_neg"),
-    cmpRi(10n, 1n),
-    jcc("e", "rt_v2u_ret"),
     testRr(0n, 0n),
     jcc("s", "rt_v2n_ovf"),
+    label("rt_v2n_ret"),
     ret(),
     label("rt_v2n_neg"),
-    cmpRi(10n, 1n),
-    jcc("e", "rt_v2n_ovf"),
     movRi(2n, 1n),
     shlRi(2n, 63n),
     cmpRr(0n, 2n),
     jcc("a", "rt_v2n_ovf"),
     negR(0n),
-    label("rt_v2u_ret"),
     ret(),
     label("rt_v2n_ovf"),
     cmpRi(10n, 2n),
@@ -8854,7 +8871,7 @@ function xaRtEmitBytesOpsOnto(acc) {
     sarRi(7n, 3n),
     jmp("rt_bb_go"),
     label("rt_bb_big"),
-    call("rt_val_to_u64"),
+    call("rt_val_to_low_u64"),
     movRr(7n, 0n),
     label("rt_bb_go"),
     andRi(7n, 255n),
@@ -8869,7 +8886,7 @@ function xaRtEmitBytesOpsOnto(acc) {
     sarRi(2n, 3n),
     jmp("rt_bu32_go"),
     label("rt_bu32_big"),
-    call("rt_val_to_u64"),
+    call("rt_val_to_low_u64"),
     movRr(2n, 0n),
     label("rt_bu32_go"),
     xaRtProWith(3n, 16n),
@@ -8893,7 +8910,7 @@ function xaRtEmitBytesOpsOnto(acc) {
     sarRi(2n, 3n),
     jmp("rt_bu64_go"),
     label("rt_bu64_big"),
-    call("rt_val_to_u64"),
+    call("rt_val_to_low_u64"),
     movRr(2n, 0n),
     label("rt_bu64_go"),
     xaRtProWith(3n, 16n),
@@ -8946,7 +8963,7 @@ function xaRtEmitBytesPatchIoOnto(acc) {
     push(7n),
     push(6n),
     movRr(7n, 2n),
-    call("rt_val_to_u64"),
+    call("rt_val_to_low_u64"),
     movRr(2n, 0n),
     pop(6n),
     pop(7n),
@@ -10840,7 +10857,7 @@ function xaRtEmitI64vecOpsOnto(acc) {
     ret(),
     label("rt_b_i64_vec_make"),
     testRi(7n, 7n),
-    jcc("ne", "rt_prim_oob"),
+    jcc("ne", "rt_err_not_num"),
     sarRi(7n, 3n),
     cmpRi(7n, 0n),
     xaRtEmitI64vmCapOnto,

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 647 fns, 0 structs | 311 effectful]
+// [Alien pure view (ts) | 648 fns, 0 structs | 311 effectful]
 // effects: sys-exec=112, spawn=14, io=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1116,6 +1116,10 @@ export function xatStage0VmNames(): unknown {
     "string-eq-at",
     "string-find",
     "string-join",
+    "bytes-byte",
+    "bytes-u32",
+    "bytes-u64",
+    "bytes-concat",
     "len",
     "at",
     "put",
@@ -1173,10 +1177,6 @@ export function xatStage0NativeOnlyNames(): unknown {
   return [
     "xa-jit-sandbox-isolated",
     "xa-write-elf-raw",
-    "bytes-byte",
-    "bytes-u32",
-    "bytes-u64",
-    "bytes-concat",
     "unix-listen",
     "unix-accept",
     "unix-connect",
@@ -19170,8 +19170,11 @@ export function xatRgPrepareLoop(files: unknown, dir: unknown, kmap: unknown, qe
 /** @caps (!fs !exec) */
 export function xatRgPrepare(cfg: unknown, td: unknown): unknown {
   const dir = cfg.get("regress-dir");
-  if ((sysStat(dir) === null)) {
+  const st = sysStat(dir);
+  if ((st === null)) {
     return [sym("err"), ("Regress: corpus directory '" + dir + "' missing (required in-repo test input)")];
+  } else if ((!((nth(2n, st) & 61440n) === 16384n))) {
+    return [sym("err"), ("Regress: '" + dir + "' is not a corpus directory")];
   } else {
     const qemu = xatWhich("qemu-aarch64");
     const knownAll = xatRgKnownAll(dir);
@@ -19715,12 +19718,34 @@ export function xatParsePhases(cfg: unknown, v: unknown): unknown {
 
 /** Parse all CLI flags (`--dir`, `--compiler`, `--eval`, `--linker`, `--cli`, `--only`, `--phases`, `--jobs`, `--worker`, etc.). */
 export function xatParseArgsLoop(args: unknown, cfg: unknown): unknown {
-  if ((args === null)) {
+  if (((args === null) || al_truthy(cfg.get("bad-arg")))) {
     return cfg;
   } else {
     const a = head(args);
     const rem = tail(args);
-    if ((al_equal(a, "--dir") && pairp(rem))) {
+    if ((al_truthy(member(
+        a,
+        [
+          "--dir",
+          "--compiler",
+          "--eval",
+          "--linker",
+          "--cli",
+          "--only",
+          "--phases",
+          "--jobs",
+          "--skip-out",
+          "--summary-out",
+          "--work-dir",
+          "--regress-dir"
+        ]
+      )) &&
+      ((rem === null) ||
+        al_equal(head(rem), "") ||
+        al_truthy(xatStartswith(head(rem), "--")) ||
+        al_equal(head(rem), "-h")))) {
+      return mapPut(cfg, "bad-arg", ("missing value for " + a));
+    } else if ((al_equal(a, "--dir") && pairp(rem))) {
       return xatParseArgsLoop(tail(rem), mapPut(cfg, "dir", head(rem)));
     } else if ((al_equal(a, "--compiler") && pairp(rem))) {
       return xatParseArgsLoop(tail(rem), mapPut(cfg, "compiler", head(rem)));
@@ -19768,14 +19793,16 @@ export function xatParseArgs(args: unknown): unknown {
   }
 }
 
-/** Create a private 0700 temporary scratch directory (`xa_self_test.XXXXXXXX`) via `mktemp -d`. */
+/** Create a private 0700 run directory under the requested parent or the system temp root. */
 /** @caps !exec */
-export function xatMktempDir(): unknown {
+export function xatMktempDir(parent: unknown): unknown {
   const ex = sysExec(
     [
       "/bin/sh",
       "-c",
-      "PATH=/usr/bin:/bin; umask 077; mktemp -d \"${TMPDIR:-/tmp}/xa_self_test.XXXXXXXX\""
+      ("PATH=/usr/bin:/bin; umask 077; d=$1; " + "if [ -n \"$d\" ]; then mkdir -p -- \"$d\" || exit 1; else d=${TMPDIR:-/tmp}; fi; " + "case $d in /*) ;; *) d=$PWD/$d ;; esac; mktemp -d -- \"$d/xa_self_test.XXXXXXXX\""),
+      "sh",
+      parent
     ],
     ""
   );
@@ -19884,12 +19911,29 @@ export function xatAllPhaseNums(): unknown {
   ];
 }
 
+/** Ensure phase 1 produces its parity data before phase 3 when both are requested. */
+export function xatOrderPhaseDeps(phases: unknown, defer3: unknown): unknown {
+  if ((phases === null)) {
+    return null;
+  } else if ((head(phases) === 1n)) {
+    if (al_truthy(defer3)) {
+      return cons(1n, cons(3n, tail(phases)));
+    } else {
+      return phases;
+    }
+  } else if (((head(phases) === 3n) && al_truthy(xatIntInList(1n, tail(phases))))) {
+    return xatOrderPhaseDeps(tail(phases), true);
+  } else {
+    return cons(head(phases), xatOrderPhaseDeps(tail(phases), defer3));
+  }
+}
+
 /** Determine the phase list to run from `--only`, `--phases`, or all 24 phases by default. */
 export function xatSelectedPhases(cfg: unknown): unknown {
   if ((cfg.get("only") >= 0n)) {
     return [cfg.get("only")];
   } else if ((!(cfg.get("phases") === null))) {
-    return cfg.get("phases");
+    return xatOrderPhaseDeps(cfg.get("phases"), null);
   } else {
     return xatAllPhaseNums();
   }
@@ -20542,7 +20586,7 @@ export function xatRunParallelPhases(cfg: unknown, td: unknown): unknown {
 
 /** Return the CLI usage and environment help text for `alien-test`. */
 export function xatUsageLine(): unknown {
-  return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test";
+  return "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test";
 }
 
 /** Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish. */
@@ -20558,7 +20602,7 @@ export function xatMainRun(t0: unknown, cfg: unknown): unknown {
     print(xatUsageLine());
     return 2n;
   } else {
-    const tdRes = (al_equal(cfg.get("work-dir"), "") ? xatMktempDir() : (al_truthy(sysMkdir(cfg.get("work-dir"))) ? cons(true, cfg.get("work-dir")) : cons(null, ("Could not create --work-dir " + cfg.get("work-dir")))));
+    const tdRes = xatMktempDir(cfg.get("work-dir"));
     if ((head(tdRes) === null)) {
       print(("[FAIL] " + tail(tdRes)));
       return 1n;

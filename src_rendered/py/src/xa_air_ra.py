@@ -3594,6 +3594,7 @@ def xa_air_ra_clob_filter_sps(sps, explicit_pos_m, acc):
         else:
             return xa_air_ra_clob_filter_sps(tail(sps), explicit_pos_m, cons(p, acc))
 
+# Checks whether an integer list is already strictly ascending after `prev`.
 def xa_air_ra_strict_asc_loop(xs, prev):
     if (xs is None):
         return True
@@ -3602,6 +3603,7 @@ def xa_air_ra_strict_asc_loop(xs, prev):
     else:
         return xa_air_ra_strict_asc_loop(tail(xs), head(xs))
 
+# Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical.
 def xa_air_ra_ensure_iset(xs):
     if (xs is None):
         return None
@@ -4728,6 +4730,7 @@ def xa_air_ra_resolve_all_parcopies(ord, blks, loc_map, vrep_m, tmp_reg, acc):
         acc1 = xa_air_ra_resolve_blk_ecs(xa_air_ra_mblk_edge_copies(blk), bid, loc_map, vrep_m, tmp_reg, acc)
         return xa_air_ra_resolve_all_parcopies(tail(ord), blks, loc_map, vrep_m, tmp_reg, acc1)
 
+# Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
 def xa_air_ra_offset_gc_loc_only(vregs, i, n, k, loc_map):
     if (i >= n):
         return loc_map
@@ -4739,6 +4742,7 @@ def xa_air_ra_offset_gc_loc_only(vregs, i, n, k, loc_map):
         else:
             return xa_air_ra_offset_gc_loc_only(vregs, al_wrap((i + 1)), n, k, loc_map)
 
+# Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
 def xa_air_ra_build_simd_vrep_map(vregs, i, n, m):
     if (i >= n):
         return m
@@ -4750,6 +4754,7 @@ def xa_air_ra_build_simd_vrep_map(vregs, i, n, m):
         else:
             return xa_air_ra_build_simd_vrep_map(vregs, al_wrap((i + 1)), n, m)
 
+# Returns true if any block in `ord` carries parallel edge copies requiring resolution.
 def xa_air_ra_has_any_ecs_p(ord, blks):
     if (ord is None):
         return None
@@ -4993,6 +4998,7 @@ def xa_air_ra_finalize_frame_and_res_opts(mode, mfn, target, order, ivinfo, ivs,
         nth(0, splan)
     ]
 
+# Finalizes frame layout and RA result with optional parcopy skipping while always building move lists.
 def xa_air_ra_finalize_frame_and_res_opt(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p):
     return xa_air_ra_finalize_frame_and_res_opts(mode, mfn, target, order, ivinfo, ivs, loc_map, gc_next, raw_next, raw_sizes, skip_parcopy_p, True)
 
@@ -5339,6 +5345,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             st = xa_air_ra_ls_loop(sorted_ivs, target, clob_map, allow_gc_p, allow_raw_root_p, weight_m, init_st)
             return xa_air_ra_finalize_frame_and_res_opts(sym("full"), mfn, target, order, ivinfo, ivs, st[0], st[4], st[7], st[8], None, need_moves_p)
 
+# Full linear-scan register allocator entry point with move-list generation enabled.
 def xa_air_ra_allocate(mfn, target):
     return xa_air_ra_allocate_opts(mfn, target, True)
 
@@ -5638,6 +5645,7 @@ def xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p):
     ]
     return xa_air_ra_finalize_frame_and_res_opts(sym("fast"), mfn, target, order, ivinfo, ivs, nth(0, ares), nth(1, ares), nth(2, ares), nth(3, ares), None, need_moves_p)
 
+# Fast O(N) sandbox register allocator entry point with move-list generation enabled.
 def xa_air_ra_allocate_fast(mfn, target):
     return xa_air_ra_allocate_fast_opts(mfn, target, True)
 

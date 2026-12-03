@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 394 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 400 fns, 0 structs | 23 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5146,16 +5146,42 @@ func xaireStrHash56(s string) int64 {
 	return xaireStrHash56Loop(s, 0, alLen(s), 2166136261)
 }
 
+// Share boxed f64 arithmetic between AIR-H instructions and AIR-L runtime fallbacks.
+func xaireBoxedF64Binop(op string, a float64, b float64, astk XaaeArenaStack) any {
+	return xaireWrapArena(func() any {
+		if (alEqual(op, "h.add") || alEqual(op, "rt_add2") || alEqual(op, "rt_b_add")) {
+			return (a + b)
+		} else if (alEqual(op, "h.sub") || alEqual(op, "rt_sub2") || alEqual(op, "rt_b_sub")) {
+			return (a - b)
+		} else if (alEqual(op, "h.mul") || alEqual(op, "rt_mul2") || alEqual(op, "rt_b_mul")) {
+			return (a * b)
+		} else {
+			return (a / b)
+		}
+	}(), astk)
+}
+
+// Share the IEEE ordered comparisons admitted by the dynamic numeric operations.
+func xaireBoxedF64Cmp(op string, a float64, b float64) bool {
+	if (alEqual(op, "h.lt") || alEqual(op, "rt_b_lt")) {
+		return (a < b)
+	} else if (alEqual(op, "h.gt") || alEqual(op, "rt_b_gt")) {
+		return (a > b)
+	} else {
+		return (a == b)
+	}
+}
+
 // Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
-func xaireRtNumBinop(rname string, vals XaaeAnyList, dgen XaaeGenSet, astk XaaeArenaStack) (any, any) {
+func xaireRtNumBinop(rname string, vals XaaeAnyList, dgen XaaeGenSet, astk XaaeArenaStack, mem XaaeMemMap) (any, any) {
 	if (!(xaireListLen(vals) == 2)) {
 		return nil, []any{alSym("trap"), "arity", alCat(rname, " expects 2 args")}
 	} else {
-		ok1, a := xaireDeref(nth(0, vals), dgen)
+		ok1, a := xaireDerefMem(nth(0, vals), dgen, mem)
 		if (ok1 == nil) {
 			return nil, a
 		} else {
-			ok2, b := xaireDeref(nth(1, vals), dgen)
+			ok2, b := xaireDerefMem(nth(1, vals), dgen, mem)
 			if (ok2 == nil) {
 				return nil, b
 			} else if (numberp(a) && numberp(b)) {
@@ -5178,18 +5204,7 @@ func xaireRtNumBinop(rname string, vals XaaeAnyList, dgen XaaeGenSet, astk XaaeA
 					return true, []any{func() any { if alTruthy(xaireFixnumP(r)) { return r }; return xaireWrapArena(r, astk) }()}
 				}
 			} else if (f64p(a) && f64p(b) && (!(alEqual(rname, "rt_mod2")))) {
-				r := func() any {
-					if (alEqual(rname, "rt_add2") || alEqual(rname, "rt_b_add")) {
-						return (a + b)
-					} else if (alEqual(rname, "rt_sub2") || alEqual(rname, "rt_b_sub")) {
-						return (a - b)
-					} else if (alEqual(rname, "rt_mul2") || alEqual(rname, "rt_b_mul")) {
-						return (a * b)
-					} else {
-						return (a / b)
-					}
-				}()
-				return true, []any{xaireWrapArena(r, astk)}
+				return true, []any{xaireBoxedF64Binop(rname, a, b, astk)}
 			} else {
 				return nil, []any{alSym("trap"), "type", alCat(rname, " expects matching numbers")}
 			}
@@ -5198,15 +5213,15 @@ func xaireRtNumBinop(rname string, vals XaaeAnyList, dgen XaaeGenSet, astk XaaeA
 }
 
 // Implements runtime numeric comparisons (`rt_b_lt`..`rt_b_num_eq`) over matching integers or f64s.
-func xaireRtNumCmp(rname string, vals XaaeAnyList, dgen XaaeGenSet) (any, any) {
+func xaireRtNumCmp(rname string, vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap) (any, any) {
 	if (!(xaireListLen(vals) == 2)) {
 		return nil, []any{alSym("trap"), "arity", alCat(rname, " expects 2 args")}
 	} else {
-		ok1, a := xaireDeref(nth(0, vals), dgen)
+		ok1, a := xaireDerefMem(nth(0, vals), dgen, mem)
 		if (ok1 == nil) {
 			return nil, a
 		} else {
-			ok2, b := xaireDeref(nth(1, vals), dgen)
+			ok2, b := xaireDerefMem(nth(1, vals), dgen, mem)
 			if (ok2 == nil) {
 				return nil, b
 			} else if (numberp(a) && numberp(b)) {
@@ -5224,21 +5239,8 @@ func xaireRtNumCmp(rname string, vals XaaeAnyList, dgen XaaeGenSet) (any, any) {
 					}
 				}()
 				return true, []any{func() any { if alTruthy(res) { return true }; return nil }()}
-			} else if (f64p(a) && f64p(b)) {
-				res := func() any {
-					if alEqual(rname, "rt_b_lt") {
-						return (a < b)
-					} else if alEqual(rname, "rt_b_le") {
-						return ((a < b) || (a == b))
-					} else if alEqual(rname, "rt_b_gt") {
-						return (a > b)
-					} else if alEqual(rname, "rt_b_ge") {
-						return ((a > b) || (a == b))
-					} else {
-						return (a == b)
-					}
-				}()
-				return true, []any{func() any { if alTruthy(res) { return true }; return nil }()}
+			} else if (f64p(a) && f64p(b) && (!(alEqual(rname, "rt_b_le") || alEqual(rname, "rt_b_ge")))) {
+				return true, []any{func() any { if alTruthy(xaireBoxedF64Cmp(rname, a, b)) { return true }; return nil }()}
 			} else {
 				return nil, []any{alSym("trap"), "type", alCat(rname, " expects matching numbers")}
 			}
@@ -5409,7 +5411,11 @@ func xaireRtF64ToInt(fv float64, astk XaaeArenaStack) any {
 		if (bits == alBigInt("14114281232179134464")) {
 			return alValues(true, []any{xaireWrapArena(xaireI64Min(), astk)})
 		} else {
-			return alValues(nil, []any{alSym("trap"), "overflow", "f64->int: float out of i64 range or NaN"})
+			return alValues(nil, []any{
+				alSym("trap"),
+				"overflow",
+				"f64->int: value is NaN, infinite, or outside the 64-bit integer range",
+			})
 		}
 	} else {
 		iv := f64ToInt(fv)
@@ -5636,6 +5642,153 @@ func xaireCallPackedRt(rname string, spec any, vals XaaeAnyList, st XaaeState) a
 	}
 }
 
+// Recognize the same byte primitives from a direct runtime call or a first-class builtin closure.
+func xaireByteOp(key string) any {
+	__xar_case_k := key
+	switch __xar_case_k {
+	case "bytes-byte", "rt_b_bytes_byte":
+		return []any{"rt_b_bytes_byte", 1, alSym("byte")}
+	case "bytes-u32", "rt_b_bytes_u32":
+		return []any{"rt_b_bytes_u32", 1, alSym("u32")}
+	case "bytes-u64", "rt_b_bytes_u64":
+		return []any{"rt_b_bytes_u64", 1, alSym("u64")}
+	case "bytes-concat", "rt_b_bytes_concat":
+		return []any{"rt_b_bytes_concat", 1, alSym("concat")}
+	case "bytes-u32-at", "rt_b_bytes_u32_at":
+		return []any{"rt_b_bytes_u32_at", 2, alSym("u32-at"), 4}
+	case "bytes-u64-at", "rt_b_bytes_u64_at":
+		return []any{"rt_b_bytes_u64_at", 2, alSym("u64-at"), 8}
+	case "bytes-i64-at", "rt_b_bytes_i64_at":
+		return []any{"rt_b_bytes_i64_at", 2, alSym("i64-at"), 8}
+	case "bytes-patch-u32", "rt_b_bytes_patch_u32":
+		return []any{"rt_b_bytes_patch_u32", 3, alSym("patch"), 4}
+	case "bytes-skip-ws", "rt_b_bytes_skip_ws":
+		return []any{"rt_b_bytes_skip_ws", 2, alSym("ws")}
+	case "bytes-scan-atom", "rt_b_bytes_scan_atom":
+		return []any{"rt_b_bytes_scan_atom", 2, alSym("atom")}
+	case "bytes-find-byte", "rt_b_bytes_find_byte":
+		return []any{"rt_b_bytes_find_byte", 3, alSym("find")}
+	case "bytes-write-file", "rt_b_bytes_write_file":
+		return []any{"rt_b_bytes_write_file", 3, alSym("write")}
+	default:
+		return nil
+	}
+}
+
+// Resolve the interpreted cons spine and each arena-wrapped string before concatenating.
+func xaireByteConcat(xs any, dgen XaaeGenSet, mem XaaeMemMap, acc XaaeStrList) any {
+	ok, rest := xaireDerefMem(xs, dgen, mem)
+	if (ok == nil) {
+		return alValues(nil, rest)
+	} else if (rest == nil) {
+		return alValues(true, bytesConcat(reverse(acc)))
+	} else if ((!pairp(rest)) || alTruthy(xaireRawP(rest)) || alTruthy(xaireSpecialValP(rest))) {
+		return alValues(nil, []any{alSym("trap"), "type", "Expected pair"})
+	} else {
+		okItem, item := xaireDerefMem(alHead(rest), dgen, mem)
+		if (okItem == nil) {
+			return alValues(nil, item)
+		} else if (!stringp(item)) {
+			return alValues(nil, []any{alSym("trap"), "type", "Expected string"})
+		} else {
+			return xaireByteConcat(alTail(rest), dgen, mem, alCons(item, acc))
+		}
+	}
+}
+
+// Distinguish reader/patch range checks from scanner offsets (which clamp in the native primitive).
+func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen XaaeGenSet, astk XaaeArenaStack, mem XaaeMemMap) any {
+	ok, i := xaireDerefMem(alHead(args), dgen, mem)
+	if (ok == nil) {
+		return alValues(nil, i)
+	} else if ((!alTruthy(xaireFixnumP(i))) || (alTruthy(width) && ((i < 0) || ((i + width) > alLen(text))))) {
+		return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+	} else if alEq(op, alSym("ws")) {
+		return alValues(true, []any{bytesSkipWs(text, i)})
+	} else if alEq(op, alSym("atom")) {
+		return alValues(true, []any{bytesScanAtom(text, i)})
+	} else if alEq(op, alSym("patch")) {
+		okValue, n := xaireDerefMem(alHead(alTail(args)), dgen, mem)
+		if (okValue == nil) {
+			return alValues(nil, n)
+		} else if (!numberp(n)) {
+			return alValues(nil, []any{alSym("trap"), "type", "Expected integer"})
+		} else {
+			return alValues(true, []any{xaireWrapArena(bytesPatchU32(text, i, alMod(n, 4294967296)), astk)})
+		}
+	} else if alEq(op, alSym("find")) {
+		okByte, n := xaireDerefMem(alHead(alTail(args)), dgen, mem)
+		if (okByte == nil) {
+			return alValues(nil, n)
+		} else if (!alTruthy(xaireFixnumP(n))) {
+			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})
+		} else {
+			return alValues(true, []any{bytesFindByte(text, i, n)})
+		}
+	} else {
+		n := func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("u32-at"):
+				return bytesU32At(text, i)
+			case alSym("u64-at"):
+				return bytesU64At(text, i)
+			default:
+				return bytesI64At(text, i)
+			}
+		}()
+		return alValues(true, []any{func() any { if alTruthy(xaireFixnumP(n)) { return n }; return xaireWrapArena(n, astk) }()})
+	}
+}
+
+// Interpret pure binary primitives without bypassing the interpreter's ban on host filesystem writes.
+func xaireCallByteOp(spec XaaeAnyList, args XaaeAnyList, st XaaeState) any {
+	rname := alHead(spec)
+	arity := nth(1, spec)
+	op := nth(2, spec)
+	dgen := xaireStDgen(st)
+	mem := xaireStMem(st)
+	astk := xaireStAstk(st)
+	if (!(xaireListLen(args) == arity)) {
+		return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects ", alStr(arity), " args")})
+	} else if alEq(op, alSym("write")) {
+		return alValues(nil, []any{alSym("trap"), "cap", "bytes-write-file not permitted in interpreter"})
+	} else if alEq(op, alSym("concat")) {
+		ok, text := xaireByteConcat(alHead(args), dgen, mem, nil)
+		if (ok == nil) {
+			return alValues(nil, text)
+		} else {
+			return alValues(true, []any{xaireWrapArena(text, astk)})
+		}
+	} else {
+		ok, v := xaireDerefMem(alHead(args), dgen, mem)
+		if (ok == nil) {
+			return alValues(nil, v)
+		} else if (arity == 1) {
+			if (!numberp(v)) {
+				return alValues(nil, []any{alSym("trap"), "type", "Expected integer"})
+			} else {
+				text := func() any {
+					__xar_case_k := op
+					switch __xar_case_k {
+					case alSym("byte"):
+						return bytesByte(alMod(v, 256))
+					case alSym("u32"):
+						return bytesU32(alMod(v, 4294967296))
+					default:
+						return bytesU64(alMod(v, alBigInt("18446744073709551616")))
+					}
+				}()
+				return alValues(true, []any{func() any { if alEq(op, alSym("byte")) { return text }; return xaireWrapArena(text, astk) }()})
+			}
+		} else if (!stringp(v)) {
+			return alValues(nil, []any{alSym("trap"), "type", "Expected string"})
+		} else {
+			return xaireByteIndexed(op, nth(3, spec), v, alTail(args), dgen, astk, mem)
+		}
+	}
+}
+
 // Runtime routine fallback for call.rt / tailcall.rt
 // !caps: !try
 func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
@@ -5673,7 +5826,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if (alEqual(rname, "rt_val_to_i64") || alEqual(rname, "rt_val_to_raw_i64")) {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!numberp(dv)) {
@@ -5777,13 +5930,13 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		alEqual(rname, "rt_b_add") ||
 		alEqual(rname, "rt_b_sub") ||
 		alEqual(rname, "rt_b_mul")) {
-		return xaireRtNumBinop(rname, vals, dgen, astk)
+		return xaireRtNumBinop(rname, vals, dgen, astk, mem)
 	} else if (alEqual(rname, "rt_b_lt") ||
 		alEqual(rname, "rt_b_le") ||
 		alEqual(rname, "rt_b_gt") ||
 		alEqual(rname, "rt_b_ge") ||
 		alEqual(rname, "rt_b_num_eq")) {
-		return xaireRtNumCmp(rname, vals, dgen)
+		return xaireRtNumCmp(rname, vals, dgen, mem)
 	} else if alEqual(rname, "rt_b_equal") {
 		if (xaireListLen(vals) == 2) {
 			oke, eqr := xaireDeepEqualWl([]any{alCons(nth(0, vals), nth(1, vals))}, dgen, mem)
@@ -5812,7 +5965,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		return alValues(true, []any{xaireWrapArena(xaireListToVec(vals), astk)})
 	} else if (alEqual(rname, "rt_b_vec_len") || alEqual(rname, "rt_b_length")) {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			isLength := alEqual(rname, "rt_b_length")
 			isHeapVec := alAnd(
 				okd,
@@ -5844,7 +5997,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_vec_ref") {
 		if (xaireListLen(vals) == 2) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if vecp(dv) {
@@ -5897,7 +6050,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if (alEqual(rname, "rt_b_vec_set") || alEqual(rname, "rt_fbip_vec_set")) {
 		if (xaireListLen(vals) == 3) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if vecp(dv) {
@@ -5936,9 +6089,26 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects 3 args")})
 		}
+	} else if alEqual(rname, "rt_b_len") {
+		if (xaireListLen(vals) == 1) {
+			ok, dv := xaireDerefMem(alHead(vals), dgen, mem)
+			if (ok == nil) {
+				return alValues(nil, dv)
+			} else if ((dv == nil) || stringp(dv) || vecp(dv) || mapp(dv) || alTruthy(slicep(dv))) {
+				return alValues(true, []any{alLen(dv)})
+			} else if alTruthy(xaireTagHeadP(dv, alSym("xaire-struct"))) {
+				return alValues(true, []any{xaireListLen(nth(2, dv))})
+			} else if (pairp(dv) && (!alTruthy(xaireRawP(dv))) && (!alTruthy(xaireSpecialValP(dv)))) {
+				return xaireRtListLength(dv, dgen, mem, 0)
+			} else {
+				return alValues(nil, []any{alSym("trap"), "type", "len expects str, vec, map, slice, or list"})
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_len expects 1 arg"})
+		}
 	} else if alEqual(rname, "rt_b_string_length") {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if stringp(dv) {
@@ -5953,7 +6123,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireRtStringFind(vals, dgen)
 	} else if alEqual(rname, "rt_b_char_code_at") {
 		if (xaireListLen(vals) == 2) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!stringp(dv)) {
@@ -5971,7 +6141,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_string_ref") {
 		if (xaireListLen(vals) == 2) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!stringp(dv)) {
@@ -5994,7 +6164,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_char_code") {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!stringp(dv)) {
@@ -6007,7 +6177,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_substring") {
 		if (xaireListLen(vals) == 3) {
-			okd, ds := xaireDeref(nth(0, vals), dgen)
+			okd, ds := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, ds)
 			} else if (!stringp(ds)) {
@@ -6033,7 +6203,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_string_downcase") {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!stringp(dv)) {
@@ -6046,7 +6216,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_string_to_number") {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!stringp(dv)) {
@@ -6060,7 +6230,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_string_to_symbol") {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (!stringp(dv)) {
@@ -6073,7 +6243,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_sym") {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if ((!(dv == nil)) && symbolp(dv)) {
@@ -6087,6 +6257,32 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 			}
 		} else {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_sym expects 1 arg"})
+		}
+	} else if (alEqual(rname, "rt_b_str") || alEqual(rname, "rt_b_number_to_string")) {
+		if (xaireListLen(vals) == 1) {
+			ok, dv := xaireDerefMem(alHead(vals), dgen, mem)
+			if (ok == nil) {
+				return alValues(nil, dv)
+			} else if numberp(dv) {
+				return alValues(true, []any{xaireWrapArena(numberToString(dv), astk)})
+			} else if alEqual(rname, "rt_b_number_to_string") {
+				return alValues(nil, []any{alSym("trap"), "type", "Expected integer"})
+			} else if stringp(dv) {
+				return alValues(true, []any{alHead(vals)})
+			} else if (symbolp(dv) && (!(dv == nil))) {
+				return alValues(true, []any{xaireWrapArena(symbolToString(dv), astk)})
+			} else if alTruthy(slicep(dv)) {
+				return alValues(true, []any{xaireWrapArena(sliceToString(dv), astk)})
+			} else {
+				live, err := xaireCheckNoDeadWl([]any{alHead(vals)}, dgen, agen)
+				if (live == nil) {
+					return alValues(nil, err)
+				} else {
+					return alValues(true, []any{xaireWrapArena(xaireFormatVal(dv), astk)})
+				}
+			}
+		} else {
+			return alValues(nil, []any{alSym("trap"), "arity", alCat(rname, " expects 1 arg")})
 		}
 	} else if alEqual(rname, "rt_b_int") {
 		if (xaireListLen(vals) == 1) {
@@ -6185,7 +6381,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		alEqual(rname, "rt_b_map_get_sym_raw") ||
 		alEqual(rname, "rt_b_map_get_raw")) {
 		if (xaireListLen(vals) == 2) {
-			okd, dm := xaireDeref(nth(0, vals), dgen)
+			okd, dm := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dm)
 			} else {
@@ -6193,7 +6389,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 				if (okc == nil) {
 					return alValues(nil, err)
 				} else {
-					okd2, dk := xaireDeref(nth(1, vals), dgen)
+					okd2, dk := xaireDerefMem(nth(1, vals), dgen, mem)
 					if (okd2 == nil) {
 						return alValues(nil, dk)
 					} else if (!mapp(dm)) {
@@ -6210,7 +6406,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		alEqual(rname, "rt_b_map_has_sym_raw") ||
 		alEqual(rname, "rt_b_map_has_raw")) {
 		if (xaireListLen(vals) == 2) {
-			okd, dm := xaireDeref(nth(0, vals), dgen)
+			okd, dm := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dm)
 			} else if (!mapp(dm)) {
@@ -6220,7 +6416,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 				if (okc == nil) {
 					return alValues(nil, err)
 				} else {
-					okd2, dk := xaireDeref(nth(1, vals), dgen)
+					okd2, dk := xaireDerefMem(nth(1, vals), dgen, mem)
 					if (okd2 == nil) {
 						return alValues(nil, dk)
 					} else {
@@ -6233,7 +6429,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if (alEqual(rname, "rt_b_map_put") || alEqual(rname, "rt_fbip_map_put")) {
 		if (xaireListLen(vals) == 3) {
-			okd, dm := xaireDeref(nth(0, vals), dgen)
+			okd, dm := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dm)
 			} else {
@@ -6241,7 +6437,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 				if (okc == nil) {
 					return alValues(nil, err)
 				} else {
-					okd2, dk := xaireDeref(nth(1, vals), dgen)
+					okd2, dk := xaireDerefMem(nth(1, vals), dgen, mem)
 					if (okd2 == nil) {
 						return alValues(nil, dk)
 					} else if (!mapp(dm)) {
@@ -6301,7 +6497,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_map_get_str_range") {
 		if (xaireListLen(vals) == 4) {
-			okm, dm := xaireDeref(nth(0, vals), dgen)
+			okm, dm := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okm == nil) {
 				return alValues(nil, dm)
 			} else if (!mapp(dm)) {
@@ -6390,7 +6586,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 		}
 	} else if alEqual(rname, "rt_b_put") {
 		if (xaireListLen(vals) == 3) {
-			okd, coll := xaireDeref(nth(0, vals), dgen)
+			okd, coll := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, coll)
 			} else if mapp(coll) {
@@ -6398,7 +6594,7 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 				if (okc == nil) {
 					return alValues(nil, err)
 				} else {
-					ok2, dk := xaireDeref(nth(1, vals), dgen)
+					ok2, dk := xaireDerefMem(nth(1, vals), dgen, mem)
 					if (ok2 == nil) {
 						return alValues(nil, dk)
 					} else {
@@ -6421,11 +6617,16 @@ func xaireCallRt(rname string, vals XaaeAnyList, st XaaeState) any {
 			return alValues(nil, []any{alSym("trap"), "arity", "rt_b_put expects 3 args"})
 		}
 	} else {
-		spec := xairePackedRtSpec(rname)
-		if (spec == nil) {
-			return alValues(nil, []any{alSym("trap"), "user", alCat("unknown runtime routine: ", rname)})
+		pspec := xairePackedRtSpec(rname)
+		if (!(pspec == nil)) {
+			return xaireCallPackedRt(rname, pspec, vals, st)
 		} else {
-			return xaireCallPackedRt(rname, spec, vals, st)
+			bspec := xaireByteOp(rname)
+			if (bspec == nil) {
+				return alValues(nil, []any{alSym("trap"), "user", alCat("unknown runtime routine: ", rname)})
+			} else {
+				return xaireCallByteOp(bspec, vals, st)
+			}
 		}
 	}
 }
@@ -6477,9 +6678,11 @@ func xaireResolveIdx(iv any, lenN int64, opname string) any {
 	}
 }
 
-// Evaluates arbitrary-precision AIR-H integer arithmetic (`h.add`..`h.mod`), arena-wrapping BigInt results and trapping on div0.
+// Evaluate generic AIR-H arithmetic with the same integer/f64 split as native code.
 func xaireEvalHNumOp(op string, a any, b any, astk XaaeArenaStack) any {
-	if ((!numberp(a)) || (!numberp(b))) {
+	if (f64p(a) && f64p(b) && (!(alEqual(op, "h.mod")))) {
+		return alValues(true, xaireBoxedF64Binop(op, a, b, astk))
+	} else if ((!numberp(a)) || (!numberp(b))) {
 		return alValues(nil, []any{alSym("trap"), "type", alCat(op, ": expected integer operands")})
 	} else if alEqual(op, "h.add") {
 		r := (a + b)
@@ -6546,7 +6749,7 @@ func xaireEvalHFxOp(op string, a any, b any) any {
 	}
 }
 
-// Evaluates AIR-H identity (`h.eq`/`h.ne`), deep structural (`h.equal`), fixnum (`h.fx.*`), and integer comparisons.
+// Evaluate AIR-H identity, deep equality, and fixnum or generic numeric comparisons.
 func xaireEvalHCmp(op string, a any, b any, deadGens XaaeGenSet, mem XaaeMemMap) any {
 	if alEqual(op, "h.eq") {
 		res := func() any {
@@ -6600,24 +6803,34 @@ func xaireEvalHCmp(op string, a any, b any, deadGens XaaeGenSet, mem XaaeMemMap)
 			}()))
 		}
 	} else {
-		if ((!numberp(a)) || (!numberp(b))) {
-			return alValues(nil, []any{alSym("trap"), "type", alCat(op, ": expected integer operands")})
-		} else {
+		oka, aa := xaireDerefMem(a, deadGens, mem)
+		okb, bb := xaireDerefMem(b, deadGens, mem)
+		if (oka == nil) {
+			return alValues(nil, aa)
+		} else if (okb == nil) {
+			return alValues(nil, bb)
+		} else if (numberp(aa) && numberp(bb)) {
 			return alValues(true, xaireMkB1(func() any {
 				if alEqual(op, "h.num.eq") {
-					return (a == b)
+					return (aa == bb)
 				} else if alEqual(op, "h.lt") {
-					return (a < b)
+					return (aa < bb)
 				} else if alEqual(op, "h.le") {
-					return (a <= b)
+					return (aa <= bb)
 				} else if alEqual(op, "h.gt") {
-					return (a > b)
+					return (aa > bb)
 				} else if alEqual(op, "h.ge") {
-					return (a >= b)
+					return (aa >= bb)
 				} else {
 					return nil
 				}
 			}()))
+		} else if ((alEqual(op, "h.num.eq") || alEqual(op, "h.lt") || alEqual(op, "h.gt")) &&
+			f64p(aa) &&
+			f64p(bb)) {
+			return alValues(true, xaireMkB1(xaireBoxedF64Cmp(op, aa, bb)))
+		} else {
+			return alValues(nil, []any{alSym("trap"), "type", alCat(op, ": expected integer operands")})
 		}
 	}
 }
@@ -8783,11 +8996,11 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_b_equal", vals, st)
 	} else if alEqual(bname, "eq") {
 		if (xaireListLen(vals) == 2) {
-			ok1, da := xaireDeref(nth(0, vals), dgen)
+			ok1, da := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (ok1 == nil) {
 				return alValues(nil, da)
 			} else {
-				ok2, db := xaireDeref(nth(1, vals), dgen)
+				ok2, db := xaireDerefMem(nth(1, vals), dgen, mem)
 				if (ok2 == nil) {
 					return alValues(nil, db)
 				} else {
@@ -8816,7 +9029,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_b_cons", vals, st)
 	} else if (alEqual(bname, "car") || alEqual(bname, "cdr")) {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else if (dv == nil) {
@@ -8833,7 +9046,7 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return alValues(true, []any{xaireWrapArena(vals, astk)})
 	} else if (alEqual(bname, "not") || alEqual(bname, "null")) {
 		if (xaireListLen(vals) == 1) {
-			okd, dv := xaireDeref(nth(0, vals), dgen)
+			okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 			if (okd == nil) {
 				return alValues(nil, dv)
 			} else {
@@ -8885,6 +9098,8 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_b_vec_len", vals, st)
 	} else if alEqual(bname, "length") {
 		return xaireCallRt("rt_b_length", vals, st)
+	} else if alEqual(bname, "len") {
+		return xaireCallRt("rt_b_len", vals, st)
 	} else if alEqual(bname, "vec-ref") {
 		return xaireCallRt("rt_b_vec_ref", vals, st)
 	} else if alEqual(bname, "vec-set") {
@@ -8907,6 +9122,8 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_b_string_to_symbol", vals, st)
 	} else if alEqual(bname, "sym") {
 		return xaireCallRt("rt_b_sym", vals, st)
+	} else if alEqual(bname, "str") {
+		return xaireCallRt("rt_b_str", vals, st)
 	} else if alEqual(bname, "int") {
 		return xaireCallRt("rt_b_int", vals, st)
 	} else if alEqual(bname, "f64") {
@@ -8937,11 +9154,16 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 		return xaireCallRt("rt_fbip_reverse", vals, st)
 	} else {
 		rname := xairePackedBuiltinLabel(bname, 0, nil)
-		spec := xairePackedRtSpec(rname)
-		if (spec == nil) {
-			return alValues(alSym("unknown"), nil)
+		pspec := xairePackedRtSpec(rname)
+		if (!(pspec == nil)) {
+			return xaireCallPackedRt(rname, pspec, vals, st)
 		} else {
-			return xaireCallPackedRt(rname, spec, vals, st)
+			bspec := xaireByteOp(bname)
+			if (bspec == nil) {
+				return alValues(alSym("unknown"), nil)
+			} else {
+				return xaireCallByteOp(bspec, vals, st)
+			}
 		}
 	}
 }
@@ -9226,7 +9448,7 @@ func xaireExecXaTry(vals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeStat
 		if (ok == nil) {
 			return nil, dc
 		} else if (!(alTruthy(xaireTagHeadP(dc, alSym("xaire-clo"))))) {
-			return nil, []any{alSym("trap"), "type", "xa-try expects a function"}
+			return nil, []any{alSym("trap"), "type", "xa-try expects a 0-arg function"}
 		} else {
 			nfid := xaireStNfid(st)
 			tryFid := nfid
@@ -9417,7 +9639,7 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 			if (ok == nil) {
 				return alValues(nil, vals)
 			} else {
-				okd, dv := xaireDeref(nth(0, vals), dgen)
+				okd, dv := xaireDerefMem(nth(0, vals), dgen, mem)
 				if (okd == nil) {
 					return alValues(nil, dv)
 				} else {
@@ -9510,11 +9732,11 @@ func xaireExecInst(inst XaaeAnyList, st XaaeState) any {
 			if (ok == nil) {
 				return alValues(nil, vals)
 			} else {
-				ok1, dv0 := xaireDeref(nth(0, vals), dgen)
+				ok1, dv0 := xaireDerefMem(nth(0, vals), dgen, mem)
 				if (ok1 == nil) {
 					return alValues(nil, dv0)
 				} else {
-					ok2, dv1 := xaireDeref(nth(1, vals), dgen)
+					ok2, dv1 := xaireDerefMem(nth(1, vals), dgen, mem)
 					if (ok2 == nil) {
 						return alValues(nil, dv1)
 					} else {

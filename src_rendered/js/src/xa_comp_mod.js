@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 903 fns, 0 structs | 136 effectful]
+// [Alien pure view (js) | 904 fns, 0 structs | 136 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -67,19 +67,25 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Shared compiler-driver type aliases (Wave 1+2 parameterized containers and checked predicates). */
+/** List of strings used across compiler-driver symbol, export, and path tables. */
 /** @typedef {readonly string[]} XaCompStrList */
 
+/** Pair of strings used for compiler-driver name/label mappings. */
 /** @typedef {[string, string]} XaCompStrPair */
 
+/** Map from string labels or symbols to 64-bit offsets or indices. */
 /** @typedef {ReadonlyMap<string, bigint>} XaCompU64Map */
 
+/** Generic association list mapping keys of type `k` to values of type `v`. */
 /** @template K, V @typedef {readonly [K, V][]} XaCompAlist */
 
+/** String-keyed association list alias for compiler-driver tables. */
 /** @template V @typedef {readonly [string, V][]} XaCompStrAlist */
 
+/** Fixnum-keyed association list alias for compiler-driver tables. */
 /** @template V @typedef {readonly [bigint, V][]} XaCompFxAlist */
 
+/** Checked unary predicate function type used by compiler-driver filters. */
 /** @template A @typedef {((a0: A) => boolean)} XaCompPred */
 
 /** Assign function parameters to available GPRs or frame spill slots (always spilling boxed parameters). */
@@ -3501,6 +3507,7 @@ function xaEmitDataExportsBody(names, mod, acc) {
   }
 }
 
+/** Emit the function exports table entries followed by the three-qword zero terminator. */
 function xaEmitDataExports(names, mod, acc) {
   return xaEmitExportsTermOnto(xaEmitDataExportsBody(names, mod, acc));
 }
@@ -9404,8 +9411,13 @@ function xaUmacPushVec(v, i, n, stk) {
 
 /** Check whether a symbol name begins with the expander's reserved `__xam_` prefix. */
 function xaUmacXamPfxP(s) {
-  const low = stringDowncase(s);
-  return (al_bool((al_len(low) >= 6n)) && al_equal(al_sub(low, 0n, 6n), "__xam_"));
+  return (
+    al_bool((al_len(s) >= 6n)) &&
+    (
+      al_bool((al_at(s, 0n) === 95n)) &&
+      (al_bool((al_at(s, 1n) === 95n)) && al_equal(al_sub(stringDowncase(s), 0n, 6n), "__xam_"))
+    )
+  );
 }
 
 /** Verify the digit-and-underscore suffix of a compiler-generated `__xam_p<digits>_<name>` hygienic macro parameter. */
@@ -9564,48 +9576,51 @@ function xaUmacReservedP(hn) {
                                                         (
                                                           al_equal(hn, "data") ||
                                                           (
-                                                            al_equal(hn, "module") ||
+                                                            al_equal(hn, "type") ||
                                                             (
-                                                              al_equal(hn, "import") ||
+                                                              al_equal(hn, "module") ||
                                                               (
-                                                                al_equal(hn, "export") ||
+                                                                al_equal(hn, "import") ||
                                                                 (
-                                                                  al_equal(hn, "law") ||
+                                                                  al_equal(hn, "export") ||
                                                                   (
-                                                                    al_equal(hn, "bidi-law") ||
+                                                                    al_equal(hn, "law") ||
                                                                     (
-                                                                      al_equal(hn, "verify-theorem") ||
+                                                                      al_equal(hn, "bidi-law") ||
                                                                       (
-                                                                        al_equal(hn, "requires") ||
+                                                                        al_equal(hn, "verify-theorem") ||
                                                                         (
-                                                                          al_equal(hn, "ensures") ||
+                                                                          al_equal(hn, "requires") ||
                                                                           (
-                                                                            al_equal(hn, "decreases") ||
+                                                                            al_equal(hn, "ensures") ||
                                                                             (
-                                                                              al_equal(hn, "setq") ||
+                                                                              al_equal(hn, "decreases") ||
                                                                               (
-                                                                                al_equal(hn, "defvar") ||
+                                                                                al_equal(hn, "setq") ||
                                                                                 (
-                                                                                  al_equal(hn, "while") ||
+                                                                                  al_equal(hn, "defvar") ||
                                                                                   (
-                                                                                    al_equal(hn, "with-arena") ||
+                                                                                    al_equal(hn, "while") ||
                                                                                     (
-                                                                                      al_equal(hn, "catch-return") ||
+                                                                                      al_equal(hn, "with-arena") ||
                                                                                       (
-                                                                                        al_equal(hn, "return-val") ||
+                                                                                        al_equal(hn, "catch-return") ||
                                                                                         (
-                                                                                          al_equal(hn, "values") ||
+                                                                                          al_equal(hn, "return-val") ||
                                                                                           (
-                                                                                            al_equal(hn, "future") ||
+                                                                                            al_equal(hn, "values") ||
                                                                                             (
-                                                                                              al_equal(hn, "map") ||
+                                                                                              al_equal(hn, "future") ||
                                                                                               (
-                                                                                                al_equal(hn, "->>") ||
+                                                                                                al_equal(hn, "map") ||
                                                                                                 (
-                                                                                                  (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
+                                                                                                  al_equal(hn, "->>") ||
                                                                                                   (
-                                                                                                    (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
-                                                                                                    (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-"))
+                                                                                                    (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
+                                                                                                    (
+                                                                                                      (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
+                                                                                                      (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-"))
+                                                                                                    )
                                                                                                   )
                                                                                                 )
                                                                                               )
@@ -11064,32 +11079,46 @@ function xaUmacExecBatches(bundle, work, curId, curTot, amap, firstP, bsize, lef
   }
 }
 
+/** Tail-recursive worklist loop checking top-level, `module`, and `progn` forms for forbidden `__xam_*` definitions. */
+function xaUmacChkNoXamDefsLoop(stk) {
+  if ((pairp(stk) === null)) {
+    return true;
+  } else {
+    const f = head(stk);
+    const rem = tail(stk);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if ((al_equal(hn, "def") ||
+        al_equal(hn, "defun") ||
+        al_equal(hn, "def-") ||
+        al_equal(hn, "defun-local"))) {
+        const fn = xaDefHdrName(nth(1n, f));
+        if (((!(fn === null)) && al_truthy(xaUmacXamPfxP(String(fn))))) {
+          throw new Error(("Forbidden internal macro symbol in user code: " + String(fn)));
+        } else {
+          return xaUmacChkNoXamDefsLoop(rem);
+        }
+      } else if ((al_equal(hn, "module") && pairp(tail(tail(f))))) {
+        return xaUmacChkNoXamDefsLoop(xaModPushAny(tail(tail(f)), rem));
+      } else if (al_equal(hn, "progn")) {
+        return xaUmacChkNoXamDefsLoop(xaModPushAny(tail(f), rem));
+      } else if ((al_equal(hn, "__xa_mod_top") && pairp(tail(tail(f))))) {
+        return xaUmacChkNoXamDefsLoop(cons(nth(2n, f), rem));
+      } else {
+        return xaUmacChkNoXamDefsLoop(rem);
+      }
+    } else {
+      return xaUmacChkNoXamDefsLoop(rem);
+    }
+  }
+}
+
 /**
  * A user program may not define names in the expander's reserved __xam_ namespace (they would shadow the
  * sandbox walker's helpers); matches alien-eval's "Forbidden internal macro symbol in user code".
  */
 function xaUmacChkNoXamDefs(forms) {
-  if ((forms === null)) {
-    return true;
-  } else {
-    const f = head(forms);
-    if ((pairp(f) &&
-      symbolp(head(f)) &&
-      pairp(tail(f)) &&
-      symbolp(nth(1n, f)) &&
-      al_truthy((() => {
-        const hn = stringDowncase(String(head(f)));
-        return (
-          al_equal(hn, "def") ||
-          (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
-        );
-      })()) &&
-      al_truthy(xaUmacXamPfxP(String(nth(1n, f)))))) {
-      throw new Error(("Forbidden internal macro symbol in user code: " + String(nth(1n, f))));
-    } else {
-      return xaUmacChkNoXamDefs(tail(forms));
-    }
-  }
+  return xaUmacChkNoXamDefsLoop(forms);
 }
 
 /**
@@ -11134,9 +11163,10 @@ function xaUmacChkFnMacroClash(forms, mset) {
     return true;
   } else {
     const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1n, f)))) {
+    const fn = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
+    if ((!(fn === null))) {
       const hn = stringDowncase(String(head(f)));
-      const nm = stringDowncase(String(nth(1n, f)));
+      const nm = stringDowncase(String(fn));
       if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
@@ -11160,12 +11190,12 @@ function xaUmacPrivDefName(f) {
   if ((pairp(f) &&
     symbolp(head(f)) &&
     pairp(tail(f)) &&
-    symbolp(nth(1n, f)) &&
     pairp(tail(tail(f))) &&
     pairp(tail(tail(tail(f)))))) {
     const hd = stringDowncase(String(head(f)));
-    if ((al_equal(hd, "def-") || al_equal(hd, "defun-local"))) {
-      return stringDowncase(String(nth(1n, f)));
+    const fn = xaDefHdrName(nth(1n, f));
+    if (((!(fn === null)) && (al_equal(hd, "def-") || al_equal(hd, "defun-local")))) {
+      return stringDowncase(String(fn));
     } else {
       return null;
     }
@@ -11176,13 +11206,15 @@ function xaUmacPrivDefName(f) {
 
 /** Extract the lowercase defined name from any top-level `def`/`defun`/`def-`/`defun-local` form. */
 function xaUmacAnyDefName(f) {
-  if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)) && symbolp(nth(1n, f)))) {
+  if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
     const hd = stringDowncase(String(head(f)));
-    if ((al_equal(hd, "def") ||
-      al_equal(hd, "defun") ||
-      al_equal(hd, "def-") ||
-      al_equal(hd, "defun-local"))) {
-      return stringDowncase(String(nth(1n, f)));
+    const fn = xaDefHdrName(nth(1n, f));
+    if (((!(fn === null)) &&
+      (al_equal(hd, "def") ||
+        al_equal(hd, "defun") ||
+        al_equal(hd, "def-") ||
+        al_equal(hd, "defun-local")))) {
+      return stringDowncase(String(fn));
     } else {
       return null;
     }
@@ -11531,29 +11563,18 @@ function xaUmacRunPassTry(forms, startId, passNum, left) {
  * from the expanded program so the run-time code is exactly the module's own definitions
  */
 function xaMhCopyFormP(f) {
+  const fn = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? xaDefHdrName(nth(1n, f)) : null);
   return (
-    pairp(f)
+    (!(fn === null))
       ? (
-        symbolp(head(f))
-          ? (
-            pairp(tail(f))
-              ? (
-                symbolp(nth(1n, f))
-                  ? (
-                    al_truthy((() => {
-                      const hn = stringDowncase(String(head(f)));
-                      return (
-                        al_equal(hn, "def") ||
-                        (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
-                      );
-                    })())
-                      ? al_bool((stringFind(stringDowncase(String(nth(1n, f))), "/__xa_mh_", 0n) >= 0n))
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
+        al_truthy((() => {
+          const hn = stringDowncase(String(head(f)));
+          return (
+            al_equal(hn, "def") ||
+            (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
+          );
+        })())
+          ? al_bool((stringFind(stringDowncase(String(fn)), "/__xa_mh_", 0n) >= 0n))
           : null
       )
       : null
@@ -11583,6 +11604,7 @@ function xaMhStrip(forms) {
 /** @caps !jit */
 function xaExpandUserMacrosSafeOpts(forms0, allowStash) {
   if ((xaUmacHasDefmacroP(forms0) === null)) {
+    const _chkx = xaUmacChkNoXamDefs(forms0);
     return cons(true, forms0);
   } else {
     const pr = xaUmacPrepOpts(forms0, allowStash);
@@ -11620,7 +11642,16 @@ function xaExpandUserMacrosTry(forms0) {
   if ((!(al_equal(al_at(htry, 0n), sym("ok"))))) {
     return cons(null, (stringp(al_at(htry, 1n)) ? al_at(htry, 1n) : formatSexp(al_at(htry, 1n))));
   } else if ((al_at(htry, 1n) === null)) {
-    return cons(true, forms0);
+    const xtry = xaTry(
+      (() => {
+        return xaUmacChkNoXamDefs(forms0);
+      })
+    );
+    if (al_equal(al_at(xtry, 0n), sym("ok"))) {
+      return cons(true, forms0);
+    } else {
+      return cons(null, (stringp(al_at(xtry, 1n)) ? al_at(xtry, 1n) : formatSexp(al_at(xtry, 1n))));
+    }
   } else {
     const ptry = xaTry(
       (() => {
@@ -11661,6 +11692,7 @@ function xaExpandUserMacrosTry(forms0) {
 /** @caps !jit */
 function xaExpandUserMacrosOpts(forms0, allowStash) {
   if ((xaUmacHasDefmacroP(forms0) === null)) {
+    const _chkx = xaUmacChkNoXamDefs(forms0);
     return forms0;
   } else {
     const r = xaExpandUserMacrosSafeOpts(forms0, allowStash);
@@ -11686,6 +11718,7 @@ function xaExpandProgram(forms0) {
   } else {
     const forms = xaNormVecLits(forms0);
     const _chk = xaCheckNoInternalOps(forms);
+    const _chkx = xaUmacChkNoXamDefs(forms);
     const _nchk = xaModChkNestedModimp(forms);
     const hasm = xaModHasFormsP(forms);
     if (al_truthy(hasm)) {
@@ -11947,15 +11980,16 @@ function xaXaoCollectPrivRmap(forms, uid, rmap) {
     return rmap;
   } else {
     const f = head(forms);
-    if ((pairp(f) &&
-      al_truthy(xaProperListP(f)) &&
-      symbolp(head(f)) &&
-      (xaListLen(f) >= 4n) &&
-      symbolp(nth(1n, f)))) {
+    const fn = (
+      (pairp(f) && al_truthy(xaProperListP(f)) && symbolp(head(f)) && (xaListLen(f) >= 4n))
+        ? xaDefHdrName(nth(1n, f))
+        : null
+    );
+    if ((!(fn === null))) {
       const hn = stringDowncase(String(head(f)));
       if ((al_equal(hn, "def-") || al_equal(hn, "defun-local"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
-        const nm = stringDowncase(String(nth(1n, f)));
+        const nm = stringDowncase(String(fn));
         if (al_truthy(nth(2n, sig))) {
           return xaXaoCollectPrivRmap(tail(forms), uid, rmap);
         } else {
@@ -12250,10 +12284,12 @@ function xaXaoArwDefForm(f, rmap) {
   if ((rmap === null)) {
     return f;
   } else {
-    const nm = stringDowncase(String(nth(1n, f)));
+    const hdr = nth(1n, f);
+    const fn = xaDefHdrName(hdr);
+    const nm = stringDowncase(String(fn));
     const hit = xaAvlGet(nm, rmap);
     const outHd = ((hit === null) ? head(f) : sym("def"));
-    const outNm = ((hit === null) ? nth(1n, f) : tail(hit));
+    const outHdr = ((hit === null) ? hdr : (pairp(hdr) ? cons(tail(hit), tail(hdr)) : tail(hit)));
     const ps = nth(2n, f);
     const lex = xaUmacBindPsAvl(ps, null);
     const nps = xaXaoArwParamsLoop(ps, rmap, lex, null);
@@ -12262,7 +12298,7 @@ function xaXaoArwDefForm(f, rmap) {
     const nbody = xaXaoArwExprs(nth(4n, sig), rmap, lex, null);
     const withcap = (al_truthy(nth(2n, sig)) ? cons(nth(3n, sig), nbody) : nbody);
     const nrest = (al_truthy(head(sig)) ? cons(sym("->"), cons(nret, withcap)) : withcap);
-    return cons(outHd, cons(outNm, cons(nps, nrest)));
+    return cons(outHd, cons(outHdr, cons(nps, nrest)));
   }
 }
 
@@ -12295,15 +12331,16 @@ function xaXaoCollectPubRmap(forms, uid, rmap) {
     return rmap;
   } else {
     const f = head(forms);
-    if ((pairp(f) &&
-      al_truthy(xaProperListP(f)) &&
-      symbolp(head(f)) &&
-      (xaListLen(f) >= 4n) &&
-      symbolp(nth(1n, f)))) {
+    const fn = (
+      (pairp(f) && al_truthy(xaProperListP(f)) && symbolp(head(f)) && (xaListLen(f) >= 4n))
+        ? xaDefHdrName(nth(1n, f))
+        : null
+    );
+    if ((!(fn === null))) {
       const hn = stringDowncase(String(head(f)));
       if ((al_equal(hn, "def") || al_equal(hn, "defun"))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
-        const nm = stringDowncase(String(nth(1n, f)));
+        const nm = stringDowncase(String(fn));
         if (al_truthy(nth(2n, sig))) {
           return xaXaoCollectPubRmap(tail(forms), uid, rmap);
         } else {
@@ -12460,17 +12497,18 @@ function xaXaoIndexUnitHelpers(forms, uid, rmap, hmap, tmap, privRaw, pubRaw) {
           al_equal(hn, "def-") ||
           al_equal(hn, "defun-local")) &&
         (xaListLen(f) >= 4n) &&
-        symbolp(nth(1n, f)))) {
+        (!(xaDefHdrName(nth(1n, f)) === null)))) {
         const sig = xaSplitDefunSig(tail(tail(tail(f))));
         if (al_truthy(nth(2n, sig))) {
           return xaXaoIndexUnitHelpers(tail(forms), uid, rmap, hmap, tmap, privRaw, pubRaw);
         } else {
-          const origNm = stringDowncase(String(nth(1n, f)));
+          const origNm = stringDowncase(String(xaDefHdrName(nth(1n, f))));
           const isPub = (al_equal(hn, "def") || al_equal(hn, "defun"));
           const isModPriv = (al_bool((isPub === null)) && al_bool((stringFind(origNm, "/", 0n) >= 0n)));
           const nf = xaXaoArwDefForm(f, rmap);
-          const nm = stringDowncase(String(nth(1n, nf)));
-          const entry = [uid, origNm, nth(2n, f), nth(1n, nf)];
+          const nfn = xaDefHdrName(nth(1n, nf));
+          const nm = stringDowncase(String(nfn));
+          const entry = [uid, origNm, nth(2n, f), nfn];
           const pr1 = (
             (al_truthy(isPub) || al_truthy(isModPriv))
               ? privRaw
@@ -13025,7 +13063,7 @@ function xaXaoCollectPubAliases(helpers, pubRaw, seen, acc) {
     const it = head(helpers);
     const hf = tail(it);
     if (al_truthy(xaXaoIsMangledHelperP(hf))) {
-      const onm = xaXaoMangledOrigName(String(nth(1n, hf)));
+      const onm = xaXaoMangledOrigName(String(xaDefHdrName(nth(1n, hf))));
       if (((onm === null) || (!(xaAvlGet(onm, seen) === null)))) {
         return xaXaoCollectPubAliases(tail(helpers), pubRaw, seen, acc);
       } else {
@@ -13201,8 +13239,8 @@ function xaXaoUnitFnNames(forms, acc) {
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun-local")) &&
-        symbolp(nth(1n, f)))) {
-        return xaXaoUnitFnNames(tail(forms), xaAvlPut(stringDowncase(String(nth(1n, f))), true, acc));
+        (!(xaDefHdrName(nth(1n, f)) === null)))) {
+        return xaXaoUnitFnNames(tail(forms), xaAvlPut(stringDowncase(String(xaDefHdrName(nth(1n, f)))), true, acc));
       } else if (((al_equal(hn, "struct") || al_equal(hn, "defstruct")) &&
         (symbolp(nth(1n, f)) || (pairp(nth(1n, f)) && symbolp(head(nth(1n, f))))))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
@@ -13232,23 +13270,15 @@ function xaXaoUnitFnNames(forms, acc) {
 
 /** Check whether a form is a mangled `(def __xam_p<uid>_<name> ...)` prelude helper definition. */
 function xaXaoIsMangledHelperP(f) {
-  return (
-    pairp(f)
-      ? (
-        symbolp(head(f))
-          ? (
-            pairp(tail(f))
-              ? (
-                symbolp(nth(1n, f))
-                  ? (al_equal(stringDowncase(String(head(f))), "def") ? xaUmacXamPreP(String(nth(1n, f))) : null)
-                  : null
-              )
-              : null
-          )
-          : null
-      )
+  const fn = (
+    (pairp(f) &&
+      symbolp(head(f)) &&
+      pairp(tail(f)) &&
+      al_equal(stringDowncase(String(head(f))), "def"))
+      ? xaDefHdrName(nth(1n, f))
       : null
   );
+  return ((!(fn === null)) ? xaUmacXamPreP(String(fn)) : null);
 }
 
 /** Filter cross-unit prelude items for a specific unit, dropping its own non-mangled items and any shadowed aliases. */
@@ -14378,6 +14408,7 @@ function xaAirRrDealLoop(items, k, nworkers, bmap) {
   }
 }
 
+/** Pack round-robin dealt worker buckets into a vector of parallel compile tasks with disjoint label-ID ranges. */
 function xaAirRrBuildChunksLoop(bmap, k, nworkers, id0, idStep, a1, a2, a3, a4, a5, acc) {
   if ((k >= nworkers)) {
     return xaAirListToVec(reverse(acc));
@@ -14387,6 +14418,7 @@ function xaAirRrBuildChunksLoop(bmap, k, nworkers, id0, idStep, a1, a2, a3, a4, 
   }
 }
 
+/** Split a worklist round-robin across `nworkers` parallel compile tasks with non-overlapping label-ID blocks. */
 function xaAirSplitChunksRr(items, nworkers, id0, idStep, a1, a2, a3, a4, a5) {
   const bmap = xaAirRrDealLoop(items, 0n, nworkers, new Map());
   return xaAirRrBuildChunksLoop(bmap, 0n, nworkers, id0, idStep, a1, a2, a3, a4, a5, null);
@@ -15971,7 +16003,7 @@ function xaAirM4bRtDataCstrs(acc) {
   const __th_33 = xaRtDataCstr("m4b_fl_tsep", "--turn-sep", __th_32);
   const __th_34 = xaRtDataCstr("m4b_fl_sfile", "--script-file", __th_33);
   const __th_35 = xaRtDataCstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_34);
-  const __th_36 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a function\n", __th_35);
+  const __th_36 = xaAirM4bDataTstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_35);
   const __th_37 = xaAirM4bDataTstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_36);
   const __th_38 = xaAirM4bDataTstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_37);
   const __th_39 = xaAirM4bDataTstr("m4b_msg_bad_call", "Unknown exported function\n", __th_38);
@@ -18248,6 +18280,7 @@ function xaAirM4bJitCompatIr() {
   );
 }
 
+/** Append unseen string references from `xs` into `acc` while updating the deduplication map `seen`. */
 function xaAirM4bDedupRefsLoop(xs, seen, acc) {
   if ((xs === null)) {
     return cons(seen, acc);
@@ -18438,6 +18471,7 @@ function xaAirM4bParFusedChunk(task) {
   }
 }
 
+/** Unpack parallel fused M4b worker results into chunks while merging JIT flags, quoted-data flags, and deduplicated refs. */
 function xaAirM4bUnpackFusedLoop(rawVec, idx, n, chunksRev, jitP, bseen, bacc, rseen, racc, hasQuosP) {
   if ((idx >= n)) {
     return [xaAirListToVec(reverse(chunksRev)), jitP, reverse(bacc), racc, hasQuosP];

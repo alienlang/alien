@@ -4,14 +4,19 @@
 -export([srv_loop/0, run_server/1, run_client/2, spawn_srv/4, demo/1]).
 -export_type([astworkitem/0, astworkstack/0, payloadmap/0]).
 
+%% TCP port number used for local loopback actor node communication.
 %% -type port() :: integer().
 
+%% Iterative AST-validator worklist item pairing a subexpression with its nesting depth.
 -type astworkitem() :: {any(), integer()}.
 
+%% Explicit stack of pending `AstWorkItem` nodes for bounded AST validation.
 -type astworkstack() :: list(astworkitem()).
 
+%% Symbol-keyed map holding untrusted remote request arguments.
 -type payloadmap() :: #{atom() => any()}.
 
+%% Message protocol ADT exchanged between remote JIT TCP client and sandboxed server nodes.
 %% -type jitmsg() :: {jitreq, pid(), port(), list(any()), string(), payloadmap()} | {jitresp, atom(), pid(), any()} | {jitbye}.
 
 %% Pure 0-tag helpers

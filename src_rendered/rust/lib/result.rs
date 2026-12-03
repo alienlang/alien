@@ -8,12 +8,14 @@
 pub mod result {
     // export: option, none, some, option-p, none-p, some-p, some-val, result, ok, err, result-p, ok-p, err-p, ok-val, err-err, option-unwrap-or, option-map, option-and-then, option-or, result-unwrap-or, result-map, result-map-err, result-and-then, result-to-option, option-to-result, map-get-opt, vec-get-opt, pvec-get-opt, list-head-opt, from-try, parse-lisp-result
 
+    /// Optional value ADT representing either absence (`None`) or a present payload (`Some`).
     #[derive(Debug, Clone, PartialEq)]
     pub enum Option<A> {
         None,
         Some(A),
     }
 
+    /// Fallible outcome ADT representing either a success value (`Ok`) or an error payload (`Err`).
     #[derive(Debug, Clone, PartialEq)]
     pub enum Result<Ok, Err> {
         Ok(Ok),

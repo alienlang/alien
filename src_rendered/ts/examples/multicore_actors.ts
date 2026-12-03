@@ -29,12 +29,16 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 
+/** Integer identifier assigned to each spawned Fibonacci worker actor. */
 export type WorkerId = bigint;
 
+/** Ordered list of spawned worker actor PIDs. */
 export type WorkerPids = readonly Pid[];
 
+/** Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors. */
 export type EchoTuple = readonly unknown[];
 
+/** Message protocol ADT exchanged between the demo parent and worker/echo actors. */
 export type ActorMsg = { tag: "WorkResult"; id: WorkerId; val: bigint } | { tag: "BinBatch"; buf: string; f32s: Float32Array; u8s: Uint8Array } | { tag: "EchoReply"; nbytes: bigint; b0: bigint; buf: string; f32s: Float32Array; u8s: Uint8Array };
 export function WorkResult(id: WorkerId, val: bigint): ActorMsg { return { tag: "WorkResult", id, val }; }
 export function BinBatch(buf: string, f32s: Float32Array, u8s: Uint8Array): ActorMsg { return { tag: "BinBatch", buf, f32s, u8s }; }

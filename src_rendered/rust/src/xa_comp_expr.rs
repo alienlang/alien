@@ -8,11 +8,13 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Expression-codegen type aliases (Wave 1+2 parameterized containers).
+/// List of integer hardware register indices for expression codegen.
 pub type XaCompExprRegList = Vec<i64>;
 
+/// List of strings used for expression codegen labels and identifiers.
 pub type XaCompExprStrList = Vec<String>;
 
+/// Generic list of `(a . b)` pairs for expression codegen binding tables.
 pub type XaCompExprPairList<A, B> = Vec<(A, B)>;
 
 /// Discovered pure macro (via alien-fmt --discover-macros)
@@ -12398,7 +12400,7 @@ pub fn xa_cg_num1_checked(arg: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
                 jcc("e", lok),
                 lea_rm(1, 0, -6),
                 test_ri(1, 7),
-                jcc("ne", "rt_err_type"),
+                jcc("ne", "rt_err_not_num"),
                 label(lok),
                 xa_finish_tail(intail, ctx1)
             )

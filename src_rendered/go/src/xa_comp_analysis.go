@@ -118,11 +118,13 @@ func alDel(m map[any]any, k any) map[any]any {
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 
-// Compiler-analysis type aliases (Wave 1+2 parameterized containers).
+// List of strings used in compiler-analysis symbol and binding passes.
 type XaCompAnaStrList = []string
 
+// Pair of strings used in compiler-analysis rename and alias maps.
 type XaCompAnaStrPair = struct{ Head string; Tail string }
 
+// Generic list of `(a . b)` pairs for compiler-analysis association tables.
 type XaCompAnaPairList[A any, B any] = []struct{ Head A; Tail B }
 
 // Constructs the 25-field compiler module state (hot/cold code streams, label counter, and 22-slot metadata vector).
@@ -14028,14 +14030,13 @@ func xaPrepFirstPrivateDef(forms any, priv any) any {
 	if (forms == nil) {
 		return nil
 	} else {
-		f := alHead(forms)
-		if (pairp(f) &&
-			symbolp(alHead(f)) &&
-			pairp(alTail(f)) &&
+		f0 := alHead(forms)
+		f := func() any { if (pairp(f0) && alEqual(alHead(f0), alSym("__xa_mod_top")) && pairp(alTail(alTail(f0)))) { return nth(2, f0) }; return f0 }()
+		nm := func() any { if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) { return xaDefHdrName(nth(1, f)) }; return nil }()
+		if ((!(nm == nil)) &&
 			alTruthy(xaPrepDefHeadP(stringDowncase(alStr(alHead(f))))) &&
-			(!(xaDefHdrName(nth(1, f)) == nil)) &&
-			(!(xaSbHasP(stringDowncase(alStr(xaDefHdrName(nth(1, f)))), priv) == nil))) {
-			return alStr(xaDefHdrName(nth(1, f)))
+			(!(xaSbHasP(stringDowncase(alStr(nm)), priv) == nil))) {
+			return alStr(nm)
 		} else {
 			return xaPrepFirstPrivateDef(alTail(forms), priv)
 		}

@@ -5006,6 +5006,13 @@ def xa_air_rt_w2s_sb_routines():
                             [sym("ret"), [None]]
                         ]
                     ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554376]],
+                        0,
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 296]], 0]
+                    ],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554408]], 0, 0],
                     [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("jit_buf"), 33554416]], 0, 0],
                     [
@@ -5114,7 +5121,7 @@ def xa_air_rt_w2s_sb_routines():
                                         sym("or"),
                                         [sym("<="), sym("code_len"), 0],
                                         [sym("u>"), sym("code_len"), 33488896],
-                                        [sym("u>"), sym("tot_sz"), 33554408],
+                                        [sym("u>"), sym("tot_sz"), 33554352],
                                         [sym("u>"), sym("code_len"), sym("tot_sz")],
                                         [
                                             sym("!="),
@@ -5123,7 +5130,7 @@ def xa_air_rt_w2s_sb_routines():
                                                 "rt_w2s_unpack_chunks",
                                                 sym("jit_buf"),
                                                 sym("chunks"),
-                                                [sym("+"), sym("jit_buf"), 33554408]
+                                                [sym("+"), sym("jit_buf"), 33554352]
                                             ],
                                             0
                                         ]

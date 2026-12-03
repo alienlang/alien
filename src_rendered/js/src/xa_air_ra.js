@@ -4319,6 +4319,7 @@ function xaAirRaClobFilterSps(sps, explicitPosM, acc) {
   }
 }
 
+/** Checks whether an integer list is already strictly ascending after `prev`. */
 function xaAirRaStrictAscLoop(xs, prev) {
   if ((xs === null)) {
     return true;
@@ -4329,6 +4330,7 @@ function xaAirRaStrictAscLoop(xs, prev) {
   }
 }
 
+/** Normalizes an integer list into a strictly ascending sorted set, returning it unchanged when already canonical. */
 function xaAirRaEnsureIset(xs) {
   if ((xs === null)) {
     return null;
@@ -5676,6 +5678,7 @@ function xaAirRaResolveAllParcopies(ord, blks, locMap, vrepM, tmpReg, acc) {
   }
 }
 
+/** Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots. */
 function xaAirRaOffsetGcLocOnly(vregs, i, n, k, locMap) {
   if ((i >= n)) {
     return locMap;
@@ -5690,6 +5693,7 @@ function xaAirRaOffsetGcLocOnly(vregs, i, n, k, locMap) {
   }
 }
 
+/** Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging. */
 function xaAirRaBuildSimdVrepMap(vregs, i, n, m) {
   if ((i >= n)) {
     return m;
@@ -5704,6 +5708,7 @@ function xaAirRaBuildSimdVrepMap(vregs, i, n, m) {
   }
 }
 
+/** Returns true if any block in `ord` carries parallel edge copies requiring resolution. */
 function xaAirRaHasAnyEcsP(ord, blks) {
   if ((ord === null)) {
     return null;
@@ -5963,6 +5968,7 @@ function xaAirRaFinalizeFrameAndResOpts(mode, mfn, target, order, ivinfo, ivs, l
   ];
 }
 
+/** Finalizes frame layout and RA result with optional parcopy skipping while always building move lists. */
 function xaAirRaFinalizeFrameAndResOpt(mode, mfn, target, order, ivinfo, ivs, locMap, gcNext, rawNext, rawSizes, skipParcopyP) {
   return xaAirRaFinalizeFrameAndResOpts(mode, mfn, target, order, ivinfo, ivs, locMap, gcNext, rawNext, rawSizes, skipParcopyP, true);
 }
@@ -6355,6 +6361,7 @@ function xaAirRaAllocateOpts(mfn, target, needMovesP) {
   }
 }
 
+/** Full linear-scan register allocator entry point with move-list generation enabled. */
 function xaAirRaAllocate(mfn, target) {
   return xaAirRaAllocateOpts(mfn, target, true);
 }
@@ -6672,6 +6679,7 @@ function xaAirRaAllocateFastOpts(mfn, target, needMovesP) {
   return xaAirRaFinalizeFrameAndResOpts(sym("fast"), mfn, target, order, ivinfo, ivs, nth(0n, ares), nth(1n, ares), nth(2n, ares), nth(3n, ares), null, needMovesP);
 }
 
+/** Fast O(N) sandbox register allocator entry point with move-list generation enabled. */
 function xaAirRaAllocateFast(mfn, target) {
   return xaAirRaAllocateFastOpts(mfn, target, true);
 }

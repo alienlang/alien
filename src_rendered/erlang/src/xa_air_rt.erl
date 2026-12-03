@@ -2496,8 +2496,8 @@ xa_air_rt_fold_mem(Mty, BaseForm, OffForm) ->
         end
     end.
 
-%% Lowers boolean conditions directly into CFG branches—inverting `not`, short-circuiting `b1` `and`/`or`,
-%% and eliding constant-true tests—before falling back to value evaluation.
+%% Lowers boolean conditions directly into CFG branches (inverting `not`, short-circuiting `b1` `and`/`or`,
+%% and eliding constant-true tests) before falling back to value evaluation.
 xa_air_rt_step_cond(CondE, Tb, Targs, Fb, Fargs, Kstk, St) ->
     case al_truthy(xa_air_rt_const_true_p(CondE)) of
         true -> xa_air_rt_apply_k_unit(Kstk, xa_air_rt_close_with_jump(Tb, Targs, St));
@@ -5459,22 +5459,62 @@ xa_air_rt_core_io_err_routines() ->
         ],
         [
             routine,
-            "rt_clo_name",
-            [[clo, val]],
+            "rt_clo_name_in_table",
+            [[w, i64], [tbl, i64]],
             '->',
-            [val],
+            [i64],
+            [attrs, noguard],
             [
-                'let*',
-                [[w, i64, ['val->i64', clo]], [cur, i64, ['sym-addr', "xa_exports_table"]], [name, i64, 0]],
+                'let',
+                [[cur, i64, tbl]],
+                ['if', ['==', cur, 0], [ret, 0]],
                 [
                     while,
                     ['!=', [load, i64, ['i64->ptr', cur], 0], 0],
                     [
                         'if',
                         ['==', ['+', [load, i64, ['i64->ptr', cur], 8], 4], w],
-                        [progn, ['set!', name, [load, i64, ['i64->ptr', cur], 0]], [break]]
+                        [ret, [load, i64, ['i64->ptr', cur], 0]]
                     ],
                     ['set!', cur, ['+', cur, 24]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_clo_name",
+            [[clo, val]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [w, i64, ['val->i64', clo]],
+                    [name, i64, [call, "rt_clo_name_in_table", w, ['sym-addr', "xa_exports_table"]]],
+                    [tc, i64, ['tc-load', base]]
+                ],
+                [
+                    'if',
+                    ['and', ['==', name, 0], ['!=', tc, 0]],
+                    [
+                        progn,
+                        ['set!', name, [call, "rt_clo_name_in_table", w, [load, i64, ['i64->ptr', ['+', tc, 296]], 0]]],
+                        [
+                            'let',
+                            [[node, i64, [load, i64, ['i64->ptr', ['+', tc, 400]], 0]]],
+                            [
+                                while,
+                                ['and', ['==', name, 0], ['!=', node, 0]],
+                                [
+                                    'set!',
+                                    name,
+                                    [call, "rt_clo_name_in_table", w, [load, i64, ['i64->ptr', ['+', node, 33554376]], 0]]
+                                ],
+                                ['set!', node, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]]
+                            ]
+                        ]
+                    ]
                 ],
                 [
                     'let',
@@ -7992,7 +8032,16 @@ xa_air_rt_core_str_routines() ->
                         [
                             'if',
                             ['!=', ['and', ws, 7], 2],
-                            [progn, ['call-void', "rt_err_expects", [data, "rt_d_efs_sapp"], ws], [ret, [nil]]]
+                            [
+                                progn,
+                                [
+                                    'if',
+                                    ['>', argc, 1030],
+                                    ['call-void', "rt_err_expects", [data, "rt_d_efs_sapp"], ws],
+                                    ['call-void', "rt_err_not_str"]
+                                ],
+                                [ret, [nil]]
+                            ]
                         ],
                         ['set!', tot, ['+', tot, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]]],
                         ['set!', i, ['+', i, 1]]
@@ -10907,6 +10956,7 @@ xa_air_rt_bclo_refs_from_fn_lists(FnLists, Data, Cmod, Tbl) ->
     end,
     lists:reverse(al_cdr(R3)).
 
+%% Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
 xa_air_rt_shaken_mod_and_lbl_map_opts(Target, UserLmod, ExtraRoots, FixEffP) ->
     URefs = case (UserLmod =:= nil orelse UserLmod =:= []) of
         true -> nil;
