@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k
+;; Pure (no !try) operation of all 6 embedded stdlib safe ops including try-parse-lisp on syntax errors.
+
+(def main ()
+  (let* ((m (map-put (map-put (make-map) 'k 7) 'z nil))
+         (v (vec 10 20 nil))
+         (pv (pvec-push (pvec-push (pvec-empty) 'p0) nil)))
+    (list
+      (map-get-or m 'k 0)
+      (map-get-or m 'z 99)
+      (get-or m 'miss 5)
+      (vec-get-or v -1 99)
+      (vec-get-or v 5 42)
+      (pvec-get-or pv 1 99)
+      (pvec-get-or pv 9 42)
+      (list-head-or '(nil 1) 99)
+      (list-head-or nil 88)
+      (try-parse-lisp "(a 1 #(2 3))")
+      (try-parse-lisp "(unclosed")
+      (try-parse-lisp "\"bad")
+      (try-parse-lisp "|bad")
+      (try-parse-lisp ")")
+      (try-parse-lisp "(')")
+      (try-parse-lisp "#(1 . 2)"))))
