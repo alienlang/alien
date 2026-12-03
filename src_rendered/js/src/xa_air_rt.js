@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 287 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -662,9 +662,818 @@ function xaAirRtSParams(ps, env, abiRev, ptrRev) {
   }
 }
 
+/** Atom naming the constant zero in bounds facts. */
+function xaAirRtSZero() {
+  return "xa-s-zero";
+}
+
+/** Returns true if k is an integer with |k| < 2^31, the only constants bounds facts carry. */
+function xaAirRtSSmallP(k) {
+  return (numberp(k) && (al_bool((!f64p(k))) && (al_bool((k >= -2147483648n)) && al_bool((k <= 2147483647n)))));
+}
+
+/** Records fact a - b <= c, dropping trivial or oversized facts and keeping only the tightest c per (a, b). */
+function xaAirRtSFactAdd(fs, a, b, c) {
+  if ((!al_truthy(xaAirRtSSmallP(c)))) {
+    return fs;
+  } else if ((al_equal(a, b) && (c >= 0n))) {
+    return fs;
+  } else {
+    return xaAirRtSFactAddLoop(fs, fs, a, b, c, null);
+  }
+}
+
+/** Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends. */
+function xaAirRtSFactAddLoop(fs, xs, a, b, c, acc) {
+  if ((xs === null)) {
+    return cons([a, b, c], fs);
+  } else if ((al_equal(nth(0n, head(xs)), a) && al_equal(nth(1n, head(xs)), b))) {
+    if ((nth(2n, head(xs)) <= c)) {
+      return fs;
+    } else {
+      return xaRevPrepend(acc, cons([a, b, c], tail(xs)));
+    }
+  } else {
+    return xaAirRtSFactAddLoop(fs, tail(xs), a, b, c, cons(head(xs), acc));
+  }
+}
+
+/** Records every fact of xs into fs. */
+function xaAirRtSFactAddAll(fs, xs) {
+  if ((xs === null)) {
+    return fs;
+  } else {
+    return xaAirRtSFactAddAll(xaAirRtSFactAdd(fs, nth(0n, head(xs)), nth(1n, head(xs)), nth(2n, head(xs))), tail(xs));
+  }
+}
+
+/** One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist). */
+function xaAirRtSRelax(cs, dist, changed) {
+  if ((cs === null)) {
+    return cons(changed, dist);
+  } else {
+    const c = head(cs);
+    const db = xaSbGetVal(nth(1n, c), dist);
+    if ((db === null)) {
+      return xaAirRtSRelax(tail(cs), dist, changed);
+    } else {
+      const nd = (db + nth(2n, c));
+      const da = xaSbGetVal(nth(0n, c), dist);
+      if (((da === null) || (nd < da))) {
+        return xaAirRtSRelax(tail(cs), xaSbPut(nth(0n, c), nd, dist), true);
+      } else {
+        return xaAirRtSRelax(tail(cs), dist, changed);
+      }
+    }
+  }
+}
+
+/** Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts). */
+function xaAirRtSDistsLoop(fs, dist, rounds) {
+  const r = xaAirRtSRelax(fs, dist, null);
+  if ((head(r) === null)) {
+    return tail(r);
+  } else if ((rounds <= 0n)) {
+    return null;
+  } else {
+    return xaAirRtSDistsLoop(fs, tail(r), al_wrap((rounds - 1n)));
+  }
+}
+
+/** Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict. */
+function xaAirRtSDists(fs, src) {
+  return xaAirRtSDistsLoop(fs, xaSbPut(src, 0n, new Map()), xaListLen(fs));
+}
+
+/** Returns the tightest derivable c with a - b <= c, or nil when unbounded or contradictory. */
+function xaAirRtSBound(fs, a, b) {
+  if (al_equal(a, b)) {
+    return 0n;
+  } else {
+    const d = xaAirRtSDists(fs, b);
+    if ((d === null)) {
+      return null;
+    } else {
+      return xaSbGetVal(a, d);
+    }
+  }
+}
+
+/** Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search). */
+function xaAirRtSDirectP(fs, a, b, c) {
+  if ((fs === null)) {
+    return null;
+  } else if ((al_equal(nth(0n, head(fs)), a) && al_equal(nth(1n, head(fs)), b) && (nth(2n, head(fs)) <= c))) {
+    return true;
+  } else {
+    return xaAirRtSDirectP(tail(fs), a, b, c);
+  }
+}
+
+/** Returns true if a - b <= c follows from fs. */
+function xaAirRtSProve(fs, a, b, c) {
+  if (al_truthy(xaAirRtSDirectP(fs, a, b, c))) {
+    return true;
+  } else {
+    const k = xaAirRtSBound(fs, a, b);
+    return (al_bool((!(k === null))) && al_bool((k <= c)));
+  }
+}
+
+/** Reverses every fact edge, so distances from x give bounds of x - y instead of y - x. */
+function xaAirRtSRev(fs, acc) {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    return xaAirRtSRev(tail(fs), cons([nth(1n, head(fs)), nth(0n, head(fs)), nth(2n, head(fs))], acc));
+  }
+}
+
+/** Collects the distinct atoms mentioned by fs onto acc. */
+function xaAirRtSAtoms(fs, acc) {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    const a = nth(0n, head(fs));
+    const b = nth(1n, head(fs));
+    const acc1 = (al_truthy(xaAirRtInListP(a, acc)) ? acc : cons(a, acc));
+    return xaAirRtSAtoms(tail(fs), (al_truthy(xaAirRtInListP(b, acc1)) ? acc1 : cons(b, acc1)));
+  }
+}
+
+/** Adds edge (atom src 0) for every atom, giving one source that reaches the whole fact graph. */
+function xaAirRtSSrcEdges(atoms, src, acc) {
+  if ((atoms === null)) {
+    return acc;
+  } else {
+    return xaAirRtSSrcEdges(tail(atoms), src, cons([head(atoms), src, 0n], acc));
+  }
+}
+
+/** Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point). */
+function xaAirRtSFeasibleP(fs) {
+  return al_bool((!(xaAirRtSDists(xaAirRtSSrcEdges(xaAirRtSAtoms(fs, null), "xa-s-src", fs), "xa-s-src") === null)));
+}
+
+/**
+ * Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
+ * (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
+ * contradiction without mentioning x.
+ */
+function xaAirRtSSplit(fs, x, ins, outs, rest) {
+  if ((fs === null)) {
+    return [ins, outs, rest];
+  } else if ((al_equal(nth(0n, head(fs)), x) && al_equal(nth(1n, head(fs)), x))) {
+    return xaAirRtSSplit(tail(fs), x, ins, outs, cons([xaAirRtSZero(), xaAirRtSZero(), nth(2n, head(fs))], rest));
+  } else if (al_equal(nth(1n, head(fs)), x)) {
+    return xaAirRtSSplit(tail(fs), x, cons(head(fs), ins), outs, rest);
+  } else if (al_equal(nth(0n, head(fs)), x)) {
+    return xaAirRtSSplit(tail(fs), x, ins, cons(head(fs), outs), rest);
+  } else {
+    return xaAirRtSSplit(tail(fs), x, ins, outs, cons(head(fs), rest));
+  }
+}
+
+/** Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2. */
+function xaAirRtSElimPair(in_, outs, fs) {
+  if ((outs === null)) {
+    return fs;
+  } else {
+    return xaAirRtSElimPair(in_, tail(outs), xaAirRtSFactAdd(fs, nth(0n, in_), nth(1n, head(outs)), (nth(2n, in_) + nth(2n, head(outs)))));
+  }
+}
+
+/** Combines every (u x c1) fact with every (x v c2) fact. */
+function xaAirRtSElimIns(ins, outs, fs) {
+  if ((ins === null)) {
+    return fs;
+  } else {
+    return xaAirRtSElimIns(tail(ins), outs, xaAirRtSElimPair(head(ins), outs, fs));
+  }
+}
+
+/** Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination). */
+function xaAirRtSElim(fs, x) {
+  const sp = xaAirRtSSplit(fs, x, null, null, null);
+  return xaAirRtSElimIns(nth(0n, sp), nth(1n, sp), nth(2n, sp));
+}
+
+/** Eliminates every atom named in xs. */
+function xaAirRtSElimAll(fs, xs) {
+  if ((xs === null)) {
+    return fs;
+  } else {
+    return xaAirRtSElimAll(xaAirRtSElim(fs, head(xs)), tail(xs));
+  }
+}
+
+/**
+ * Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
+ * (x x c) is unchanged by the shift.
+ */
+function xaAirRtSShift(fs, x, k, acc) {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    const f = head(fs);
+    const a = nth(0n, f);
+    const b = nth(1n, f);
+    const c = nth(2n, f);
+    return xaAirRtSShift(tail(fs), x, k, ((al_equal(a, x) && al_equal(b, x)) ? xaAirRtSFactAdd(acc, a, b, c) : (al_equal(a, x) ? xaAirRtSFactAdd(acc, a, b, (c + k)) : (al_equal(b, x) ? xaAirRtSFactAdd(acc, a, b, (c - k)) : xaAirRtSFactAdd(acc, a, b, c)))));
+  }
+}
+
+/** Returns the larger of two bounds. */
+function xaAirRtSMax(a, b) {
+  if ((a > b)) {
+    return a;
+  } else {
+    return b;
+  }
+}
+
+/** Adds the join of both paths' bounds of each a - src (a in atoms) to acc. */
+function xaAirRtSJoinDst(atoms, src, d1, d2, acc) {
+  if ((atoms === null)) {
+    return acc;
+  } else {
+    const a = head(atoms);
+    const e1 = (((d1 === null) || al_equal(a, src)) ? null : xaSbGetVal(a, d1));
+    const e2 = (((d2 === null) || al_equal(a, src)) ? null : xaSbGetVal(a, d2));
+    return xaAirRtSJoinDst(tail(atoms), src, d1, d2, (((e1 === null) || (e2 === null)) ? acc : xaAirRtSFactAdd(acc, a, src, xaAirRtSMax(e1, e2))));
+  }
+}
+
+/** Adds joined bounds for every source atom in srcs. */
+function xaAirRtSJoinSrc(srcs, atoms, f1, f2, acc) {
+  if ((srcs === null)) {
+    return acc;
+  } else {
+    const b = head(srcs);
+    return xaAirRtSJoinSrc(tail(srcs), atoms, f1, f2, xaAirRtSJoinDst(atoms, b, xaAirRtSDists(f1, b), xaAirRtSDists(f2, b), acc));
+  }
+}
+
+/** Keeps the atoms of xs that also occur in ys. */
+function xaAirRtSCommon(xs, ys, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if (al_truthy(xaAirRtInListP(head(xs), ys))) {
+    return xaAirRtSCommon(tail(xs), ys, cons(head(xs), acc));
+  } else {
+    return xaAirRtSCommon(tail(xs), ys, acc);
+  }
+}
+
+/**
+ * Facts holding after either of two paths: every bound derivable on both, at the weaker constant
+ * (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
+ */
+function xaAirRtSJoin(f1, f2) {
+  if (al_equal(f1, f2)) {
+    return f1;
+  } else if ((!al_truthy(xaAirRtSFeasibleP(f1)))) {
+    return f2;
+  } else if ((!al_truthy(xaAirRtSFeasibleP(f2)))) {
+    return f1;
+  } else {
+    const atoms = xaAirRtSCommon(xaAirRtSAtoms(f1, null), xaAirRtSAtoms(f2, null), null);
+    return xaAirRtSJoinSrc(atoms, atoms, f1, f2, null);
+  }
+}
+
+/** Joins a list of break-point fact sets into fs. */
+function xaAirRtSJoinAll(fss, fs) {
+  if ((fss === null)) {
+    return fs;
+  } else {
+    return xaAirRtSJoinAll(tail(fss), xaAirRtSJoin(head(fss), fs));
+  }
+}
+
+/** Returns true if the source expression x mentions any symbol in names. */
+function xaAirRtSMentionsP(stk, names) {
+  if ((stk === null)) {
+    return null;
+  } else if (symbolp(head(stk))) {
+    if (al_truthy(xaAirRtInListP(head(stk), names))) {
+      return true;
+    } else {
+      return xaAirRtSMentionsP(tail(stk), names);
+    }
+  } else if (pairp(head(stk))) {
+    return xaAirRtSMentionsP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), names);
+  } else {
+    return xaAirRtSMentionsP(tail(stk), names);
+  }
+}
+
+/** Collects the names assigned by set! anywhere in a statement worklist (conservatively ignoring shadowing). */
+function xaAirRtSAssigned(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirRtSAssigned(tail(stk), acc);
+  } else if ((al_eq(head(head(stk)), sym("set!")) && pairp(tail(head(stk))) && symbolp(nth(1n, head(stk))))) {
+    const nm = symbolToString(nth(1n, head(stk)));
+    return xaAirRtSAssigned(tail(stk), (al_truthy(xaAirRtInListP(nm, acc)) ? acc : cons(nm, acc)));
+  } else {
+    return xaAirRtSAssigned(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
+  }
+}
+
+/**
+ * Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
+ * Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
+ * e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
+ */
+function xaAirRtSRoomP(fs, p, k) {
+  if ((al_equal(p, xaAirRtSZero()) || (k === 0n))) {
+    return true;
+  } else if ((k > 0n)) {
+    return xaAirRtSRoomKeys(xaAirRtSAtoms(fs, null), xaAirRtSDists(xaAirRtSRev(fs, null), p), p, (0n - k), (9223372036854775807n - k));
+  } else {
+    return xaAirRtSRoomKeys(xaAirRtSAtoms(fs, null), xaAirRtSDists(fs, p), p, k, (9223372036854775808n + k));
+  }
+}
+
+/** Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim. */
+function xaAirRtSRoomKeys(ks, d, p, lim, zcap) {
+  if (((ks === null) || (d === null))) {
+    return null;
+  } else {
+    const e = (al_equal(head(ks), p) ? null : xaSbGetVal(head(ks), d));
+    if ((e === null)) {
+      return xaAirRtSRoomKeys(tail(ks), d, p, lim, zcap);
+    } else if (al_equal(head(ks), xaAirRtSZero())) {
+      if ((e <= zcap)) {
+        return true;
+      } else {
+        return xaAirRtSRoomKeys(tail(ks), d, p, lim, zcap);
+      }
+    } else if ((e <= lim)) {
+      return true;
+    } else {
+      return xaAirRtSRoomKeys(tail(ks), d, p, lim, zcap);
+    }
+  }
+}
+
+/** Collects the symbols occurring anywhere in the forms of worklist stk onto acc. */
+function xaAirRtSSyms(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else if (symbolp(head(stk))) {
+    return xaAirRtSSyms(tail(stk), (((head(stk) === null) || al_truthy(xaAirRtInListP(head(stk), acc))) ? acc : cons(head(stk), acc)));
+  } else if (pairp(head(stk))) {
+    return xaAirRtSSyms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
+  } else {
+    return xaAirRtSSyms(tail(stk), acc);
+  }
+}
+
+/**
+ * Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
+ * at, at-unchecked or load-u64 yield loaded data, so neither their slice nor their index symbols count.
+ */
+function xaAirRtSFlowSyms(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else if (symbolp(head(stk))) {
+    return xaAirRtSFlowSyms(tail(stk), (((head(stk) === null) || al_truthy(xaAirRtInListP(head(stk), acc))) ? acc : cons(head(stk), acc)));
+  } else if ((pairp(head(stk)) && al_truthy(xaAirRtInListP(head(head(stk)), [sym("at"), sym("at-unchecked"), sym("load-u64")])))) {
+    return xaAirRtSFlowSyms(tail(stk), acc);
+  } else if (pairp(head(stk))) {
+    return xaAirRtSFlowSyms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
+  } else {
+    return xaAirRtSFlowSyms(tail(stk), acc);
+  }
+}
+
+/**
+ * Collects the symbols a value can be a linear alias of: locals and slices of (len s) reached through +, -
+ * and the arms of an if-expression (other operators and loads cannot alias an index for the prover).
+ */
+function xaAirRtSValueSyms(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    if (symbolp(x)) {
+      return xaAirRtSValueSyms(tail(stk), (((x === null) || al_truthy(xaAirRtInListP(x, acc))) ? acc : cons(x, acc)));
+    } else if ((al_truthy(xaAirRtSFormP(x, 2n)) && al_eq(head(x), sym("len")))) {
+      return xaAirRtSValueSyms(cons(nth(1n, x), tail(stk)), acc);
+    } else if ((al_truthy(xaAirRtSFormP(x, 3n)) && (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-"))))) {
+      return xaAirRtSValueSyms(cons(nth(1n, x), cons(nth(2n, x), tail(stk))), acc);
+    } else if ((al_truthy(xaAirRtSFormP(x, 4n)) && al_eq(head(x), sym("if")))) {
+      return xaAirRtSValueSyms(cons(nth(2n, x), cons(nth(3n, x), tail(stk))), acc);
+    } else {
+      return xaAirRtSValueSyms(tail(stk), acc);
+    }
+  }
+}
+
+/** Adds the symbols of xs missing from rel; returns (changed . rel). */
+function xaAirRtSRelAdd(xs, rel, changed) {
+  if ((xs === null)) {
+    return cons(changed, rel);
+  } else if (al_truthy(xaAirRtInListP(head(xs), rel))) {
+    return xaAirRtSRelAdd(tail(xs), rel, changed);
+  } else {
+    return xaAirRtSRelAdd(tail(xs), cons(head(xs), rel), true);
+  }
+}
+
+/** Returns true if any symbol of xs is in rel. */
+function xaAirRtSRelAnyP(xs, rel) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaAirRtInListP(head(xs), rel))) {
+    return true;
+  } else {
+    return xaAirRtSRelAnyP(tail(xs), rel);
+  }
+}
+
+/**
+ * Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
+ * e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
+ */
+function xaAirRtSRelFlow(x, e, rel, changed) {
+  const xs = xaAirRtSValueSyms([e], null);
+  if (al_truthy(xaAirRtInListP(x, rel))) {
+    return xaAirRtSRelAdd(xs, rel, changed);
+  } else if (al_truthy(xaAirRtSRelAnyP(xs, rel))) {
+    return xaAirRtSRelAdd([x], rel, changed);
+  } else {
+    return cons(changed, rel);
+  }
+}
+
+/** Applies the relevance flow rule to every (name i64 init) binding of a let/let* list. */
+function xaAirRtSRelBinds(bs, rel, changed) {
+  if ((!pairp(bs))) {
+    return cons(changed, rel);
+  } else if ((al_truthy(xaAirRtSFormP(head(bs), 3n)) && symbolp(head(head(bs))))) {
+    const r = xaAirRtSRelFlow(head(head(bs)), nth(2n, head(bs)), rel, changed);
+    return xaAirRtSRelBinds(tail(bs), tail(r), head(r));
+  } else {
+    return xaAirRtSRelBinds(tail(bs), rel, changed);
+  }
+}
+
+/**
+ * One relevance pass over a worklist of source forms: index operands of at/load-u64/put! are relevant; relevance
+ * flows both ways across assignments and bindings and to every symbol of a comparison that mentions a relevant
+ * one. Returns (changed . rel).
+ */
+function xaAirRtSRelPass(stk, rel, changed) {
+  if ((stk === null)) {
+    return cons(changed, rel);
+  } else {
+    const f = head(stk);
+    if ((!(pairp(f) && al_truthy(xaAirProperListP(f))))) {
+      return xaAirRtSRelPass(tail(stk), rel, changed);
+    } else {
+      const op = head(f);
+      const n = xaListLen(f);
+      const r = (((al_eq(op, sym("at")) || al_eq(op, sym("load-u64")) || al_eq(op, sym("put!"))) && (n >= 3n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(2n, f)], null), rel, changed) : ((al_eq(op, sym("set!")) && (n === 3n) && symbolp(nth(1n, f))) ? xaAirRtSRelFlow(nth(1n, f), nth(2n, f), rel, changed) : (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2n)) ? xaAirRtSRelBinds(nth(1n, f), rel, changed) : (((n === 3n) && al_truthy(xaAirRtInListP(op, [sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("!="), sym("u<"), sym("u<="), sym("u>"), sym("u>=")]))) ? (() => {
+  const xs = xaAirRtSFlowSyms(tail(f), null);
+  if (al_truthy(xaAirRtSRelAnyP(xs, rel))) {
+    return xaAirRtSRelAdd(xs, rel, changed);
+  } else {
+    return cons(changed, rel);
+  }
+})() : cons(changed, rel)))));
+      return xaAirRtSRelPass(xaAppendFast((pairp(op) ? f : tail(f)), tail(stk)), tail(r), head(r));
+    }
+  }
+}
+
+/** Repeats relevance passes over the body until no symbol is added. */
+function xaAirRtSRelFix(body, rel) {
+  const r = xaAirRtSRelPass(body, rel, null);
+  if (al_truthy(head(r))) {
+    return xaAirRtSRelFix(body, tail(r));
+  } else {
+    return tail(r);
+  }
+}
+
+/**
+ * Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
+ * parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
+ * the fact graph small and only ever loses precision.
+ */
+function xaAirRtSRelevant(body, seeds) {
+  return xaAirRtSRelMap(xaAirRtSRelFix(body, seeds), new Map());
+}
+
+/** Symbols of the slice parameters in a typed parameter list (the relevance seeds). */
+function xaAirRtSSliceSyms(ps, acc) {
+  if ((!pairp(ps))) {
+    return acc;
+  } else if ((al_truthy(xaAirRtSFormP(head(ps), 2n)) && pairp(nth(1n, head(ps))) && symbolp(head(head(ps))))) {
+    return xaAirRtSSliceSyms(tail(ps), cons(head(head(ps)), acc));
+  } else {
+    return xaAirRtSSliceSyms(tail(ps), acc);
+  }
+}
+
+/** Converts a symbol list into a name-string set. */
+function xaAirRtSRelMap(syms, m) {
+  if ((syms === null)) {
+    return m;
+  } else {
+    return xaAirRtSRelMap(tail(syms), xaSbPut(symbolToString(head(syms)), true, m));
+  }
+}
+
+/** Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known). */
+function xaAirRtSRelP(a, env) {
+  const rel = xaSbGetVal("xa-s-rel", env);
+  return ((rel === null) ? true : (al_equal(a, xaAirRtSZero()) ? true : (((al_len(a) >= 9n) && al_equal(al_sub(a, 0n, 9n), "xa-s-len-")) ? true : xaSbHasP(a, rel))));
+}
+
+/** Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil. */
+function xaAirRtSSmallLit(x) {
+  if ((numberp(x) && (!f64p(x)) && al_truthy(xaAirRtSSmallP(x)))) {
+    return x;
+  } else {
+    return null;
+  }
+}
+
+/** Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal. */
+function xaAirRtSLinAtom(x, env) {
+  if ((!(xaAirRtSSmallLit(x) === null))) {
+    return cons(xaAirRtSZero(), x);
+  } else if (symbolp(x)) {
+    const e = ((x === null) ? null : xaSbGet(symbolToString(x), env));
+    if (((!(e === null)) && al_eq(tail(e), sym("i64")))) {
+      return cons(symbolToString(x), 0n);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(xaAirRtSFormP(x, 2n)) && al_eq(head(x), sym("len")) && symbolp(nth(1n, x)))) {
+    const e = ((nth(1n, x) === null) ? null : xaSbGet(symbolToString(nth(1n, x)), env));
+    if (((!(e === null)) && pairp(tail(e)))) {
+      return cons(symbolToString(nth(1n, tail(e))), 0n);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
+ * Returns (innermost-term . constants innermost-first).
+ */
+function xaAirRtSLinPeel(x, ks) {
+  if ((al_truthy(xaAirRtSFormP(x, 3n)) && (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-"))))) {
+    const kr = xaAirRtSSmallLit(nth(2n, x));
+    const kl = (al_eq(head(x), sym("+")) ? xaAirRtSSmallLit(nth(1n, x)) : null);
+    if ((!(kr === null))) {
+      return xaAirRtSLinPeel(nth(1n, x), cons((al_eq(head(x), sym("+")) ? kr : (0n - kr)), ks));
+    } else if ((!(kl === null))) {
+      return xaAirRtSLinPeel(nth(2n, x), cons(kl, ks));
+    } else {
+      return cons(x, ks);
+    }
+  } else {
+    return cons(x, ks);
+  }
+}
+
+/** Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range. */
+function xaAirRtSLinSum(fs, p, k, ks) {
+  if ((ks === null)) {
+    return cons(p, k);
+  } else {
+    const k1 = (k + head(ks));
+    if ((al_truthy(xaAirRtSSmallP(k1)) && al_truthy(xaAirRtSRoomP(fs, p, k1)))) {
+      return xaAirRtSLinSum(fs, p, k1, tail(ks));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term. */
+function xaAirRtSLin(x, env, fs) {
+  const pk = xaAirRtSLinPeel(x, null);
+  const base = xaAirRtSLinAtom(head(pk), env);
+  if ((base === null)) {
+    return null;
+  } else {
+    return xaAirRtSLinSum(fs, head(base), tail(base), tail(pk));
+  }
+}
+
+/** Records lin(a) - lin(b) <= c when both sides are linear terms. */
+function xaAirRtSFactLin(fs, la, lb, c) {
+  if (((la === null) || (lb === null))) {
+    return fs;
+  } else {
+    return xaAirRtSFactAdd(fs, head(la), head(lb), ((c - tail(la)) + tail(lb)));
+  }
+}
+
+/** Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil. */
+function xaAirRtSRelLin(x, env, fs) {
+  const l = xaAirRtSLin(x, env, fs);
+  if (((!(l === null)) && al_truthy(xaAirRtSRelP(head(l), env)))) {
+    return l;
+  } else {
+    return null;
+  }
+}
+
+/** Returns true if linear term l is provably >= 0. */
+function xaAirRtSNonnegP(fs, l) {
+  return ((!(l === null)) ? xaAirRtSProve(fs, xaAirRtSZero(), head(l), tail(l)) : null);
+}
+
+/** Adds the facts implied by comparison `(op a b)` evaluating to pol. */
+function xaAirRtSCmpFacts(op, a, b, pol, env, fs) {
+  if (al_eq(op, sym(">"))) {
+    return xaAirRtSCmpFactsLin(sym("<"), b, a, pol, env, fs);
+  } else if (al_eq(op, sym(">="))) {
+    return xaAirRtSCmpFactsLin(sym("<="), b, a, pol, env, fs);
+  } else if (al_eq(op, sym("u>"))) {
+    return xaAirRtSCmpFactsLin(sym("u<"), b, a, pol, env, fs);
+  } else if (al_eq(op, sym("u>="))) {
+    return xaAirRtSCmpFactsLin(sym("u<="), b, a, pol, env, fs);
+  } else {
+    return xaAirRtSCmpFactsLin(op, a, b, pol, env, fs);
+  }
+}
+
+/** Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol. */
+function xaAirRtSCmpFactsLin(op, a, b, pol, env, fs) {
+  const la = xaAirRtSRelLin(a, env, fs);
+  const lb = xaAirRtSRelLin(b, env, fs);
+  const z = cons(xaAirRtSZero(), 0n);
+  if (al_eq(op, sym("<"))) {
+    if (al_truthy(pol)) {
+      return xaAirRtSFactLin(fs, la, lb, -1n);
+    } else {
+      return xaAirRtSFactLin(fs, lb, la, 0n);
+    }
+  } else if (al_eq(op, sym("<="))) {
+    if (al_truthy(pol)) {
+      return xaAirRtSFactLin(fs, la, lb, 0n);
+    } else {
+      return xaAirRtSFactLin(fs, lb, la, -1n);
+    }
+  } else if (((al_eq(op, sym("=")) && al_truthy(pol)) || (al_eq(op, sym("!=")) && (!al_truthy(pol))))) {
+    return xaAirRtSFactLin(xaAirRtSFactLin(fs, la, lb, 0n), lb, la, 0n);
+  } else if ((al_eq(op, sym("u<")) || al_eq(op, sym("u<=")))) {
+    const strict = (al_eq(op, sym("u<")) ? -1n : 0n);
+    if ((al_truthy(pol) && al_truthy(xaAirRtSNonnegP(fs, lb)))) {
+      return xaAirRtSFactLin(xaAirRtSFactLin(fs, z, la, 0n), la, lb, strict);
+    } else if (((!al_truthy(pol)) && al_truthy(xaAirRtSNonnegP(fs, la)) && al_truthy(xaAirRtSNonnegP(fs, lb)))) {
+      return xaAirRtSFactLin(fs, lb, la, (-1n - strict));
+    } else {
+      return fs;
+    }
+  } else {
+    return fs;
+  }
+}
+
+/** Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order). */
+function xaAirRtSCondFacts(c, pol, env, fs) {
+  if ((!(pairp(c) && al_truthy(xaAirProperListP(c))))) {
+    return fs;
+  } else {
+    const op = head(c);
+    const n = xaListLen(c);
+    if ((al_eq(op, sym("not")) && (n === 2n))) {
+      return xaAirRtSCondFacts(nth(1n, c), al_bool((!al_truthy(pol))), env, fs);
+    } else if (al_eq(op, sym("and"))) {
+      if (al_truthy(pol)) {
+        return xaAirRtSConjFacts(tail(c), true, env, fs);
+      } else {
+        return fs;
+      }
+    } else if (al_eq(op, sym("or"))) {
+      if (al_truthy(pol)) {
+        return fs;
+      } else {
+        return xaAirRtSConjFacts(tail(c), null, env, fs);
+      }
+    } else if (((n === 3n) && al_truthy(xaAirRtInListP(op, [sym("<"), sym("<="), sym(">"), sym(">="), sym("="), sym("!="), sym("u<"), sym("u<="), sym("u>"), sym("u>=")])))) {
+      return xaAirRtSCmpFacts(op, nth(1n, c), nth(2n, c), pol, env, fs);
+    } else {
+      return fs;
+    }
+  }
+}
+
+/** Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order. */
+function xaAirRtSConjFacts(cs, pol, env, fs) {
+  if ((cs === null)) {
+    return fs;
+  } else {
+    return xaAirRtSConjFacts(tail(cs), pol, env, xaAirRtSCondFacts(head(cs), pol, env, fs));
+  }
+}
+
+/** Facts after local x takes the value of an if-expression: the join of both arms under their conditions. */
+function xaAirRtSAssignIf(fs, x, e, env) {
+  return xaAirRtSJoin(xaAirRtSAssign(xaAirRtSCondFacts(nth(1n, e), true, env, fs), x, nth(2n, e), env), xaAirRtSAssign(xaAirRtSCondFacts(nth(1n, e), null, env, fs), x, nth(3n, e), env));
+}
+
+/**
+ * Facts after local x takes the value of source expression e (if-expressions join both arms);
+ * a local that cannot matter to a bounds proof just loses its facts.
+ */
+function xaAirRtSAssign(fs, x, e, env) {
+  if ((!(al_truthy(xaAirRtSRelP(x, env))))) {
+    return xaAirRtSElim(fs, x);
+  } else if ((al_truthy(xaAirRtSFormP(e, 4n)) && al_eq(head(e), sym("if")))) {
+    return xaAirRtSAssignIf(fs, x, e, env);
+  } else {
+    return xaAirRtSAssignLin(fs, x, xaAirRtSRelLin(e, env, fs));
+  }
+}
+
+/** Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil). */
+function xaAirRtSAssignLin(fs, x, l) {
+  if ((l === null)) {
+    return xaAirRtSElim(fs, x);
+  } else if (al_equal(head(l), x)) {
+    return xaAirRtSShift(fs, x, tail(l), null);
+  } else {
+    const fs1 = xaAirRtSElim(fs, x);
+    return xaAirRtSFactAdd(xaAirRtSFactAdd(fs1, x, head(l), tail(l)), head(l), x, (0n - tail(l)));
+  }
+}
+
+/** Chooses which index checks a w-byte access at source index idx must keep: both, neg, end, or none. */
+function xaAirRtSCheckMode(idx, sl, w, env, fs) {
+  const l = xaAirRtSLin(idx, env, fs);
+  const lo = xaAirRtSNonnegP(fs, l);
+  const hi = ((!(l === null)) ? xaAirRtSProve(fs, head(l), symbolToString(nth(1n, sl)), (0n - (tail(l) + w))) : null);
+  if ((al_truthy(lo) && al_truthy(hi))) {
+    return sym("none");
+  } else if (al_truthy(lo)) {
+    return sym("end");
+  } else if (al_truthy(hi)) {
+    return sym("neg");
+  } else {
+    return sym("both");
+  }
+}
+
+/** Keeps the facts of cands that still follow from fs. */
+function xaAirRtSProvable(fs, cands, acc) {
+  if ((cands === null)) {
+    return reverse(acc);
+  } else {
+    const c = head(cands);
+    return xaAirRtSProvable(fs, tail(cands), (al_truthy(xaAirRtSProve(fs, nth(0n, c), nth(1n, c), nth(2n, c))) ? cons(c, acc) : acc));
+  }
+}
+
+/** Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged. */
+function xaAirRtSCandsYs(ys, x, dfw, dbw, assigned, acc) {
+  if ((ys === null)) {
+    return acc;
+  } else {
+    const y = head(ys);
+    const ef = (((dfw === null) || al_truthy(xaAirRtInListP(y, assigned))) ? null : xaSbGetVal(y, dfw));
+    const eb = (((dbw === null) || al_truthy(xaAirRtInListP(y, assigned))) ? null : xaSbGetVal(y, dbw));
+    const acc1 = ((ef === null) ? acc : xaAirRtSFactAdd(acc, y, x, ef));
+    return xaAirRtSCandsYs(tail(ys), x, dfw, dbw, assigned, ((eb === null) ? acc1 : xaAirRtSFactAdd(acc1, x, y, eb)));
+  }
+}
+
+/** Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged. */
+function xaAirRtSLoopCands(xs, fs, assigned, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const x = head(xs);
+    return xaAirRtSLoopCands(tail(xs), fs, assigned, xaAirRtSCandsYs(xaAirRtSAtoms(fs, null), x, xaAirRtSDists(fs, x), xaAirRtSDists(xaAirRtSRev(fs, null), x), assigned, acc));
+  }
+}
+
+/** Drops facts about names from the break-point fact sets recorded since old (they leave a let scope). */
+function xaAirRtSBrkElim(brk, old, names, acc) {
+  if ((al_eq(brk, old) || (!pairp(brk)))) {
+    return xaRevPrepend(acc, brk);
+  } else {
+    return xaAirRtSBrkElim(tail(brk), old, names, cons(xaAirRtSElimAll(head(brk), names), acc));
+  }
+}
+
 /** Typechecks and expands a typed Alien-S expression, enforcing that its inferred type equals want. */
-function xaAirRtSExpr(x, want, env) {
-  const typed = xaAirRtSExprType(x, env);
+function xaAirRtSExpr(x, want, env, fs) {
+  const typed = xaAirRtSExprType(x, env, fs);
   const actual = head(typed);
   if (al_eq(actual, want)) {
     return tail(typed);
@@ -673,8 +1482,18 @@ function xaAirRtSExpr(x, want, env) {
   }
 }
 
+/** Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false). */
+function xaAirRtSBoolArgs(xs, pol, env, fs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const e = xaAirRtSExpr(head(xs), sym("bool"), env, fs);
+    return xaAirRtSBoolArgs(tail(xs), pol, env, xaAirRtSCondFacts(head(xs), pol, env, fs), cons(e, acc));
+  }
+}
+
 /** Infers type ('i64 or 'bool) and expands a whitelisted typed Alien-S expression into routine-DSL form. */
-function xaAirRtSExprType(x, env) {
+function xaAirRtSExprType(x, env, fs) {
   if ((numberp(x) && (!f64p(x)))) {
     if (((x < -9223372036854775808n) || (x > 9223372036854775807n))) {
       throw new Error("Alien-S: i64 literal out of range");
@@ -691,23 +1510,39 @@ function xaAirRtSExprType(x, env) {
     const op = head(x);
     if ((al_eq(op, sym("len")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
       return cons(sym("i64"), nth(1n, xaAirRtSSlice(nth(1n, x), env)));
-    } else if (((al_eq(op, sym("at")) || al_eq(op, sym("at-unchecked"))) && al_truthy(xaAirRtSFormP(x, 3n)))) {
+    } else if ((al_eq(op, sym("at")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
       const sl = xaAirRtSSlice(nth(1n, x), env);
-      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
-      return cons(sym("i64"), (al_eq(op, sym("at")) ? [sym("xa-s-byte-at"), head(sl), nth(1n, sl), idx] : [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]]));
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, 1n, env, fs);
+      return cons(sym("i64"), (al_eq(mode, sym("none")) ? [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]] : [sym("xa-s-byte-at"), mode, head(sl), nth(1n, sl), idx]));
+    } else if ((al_eq(op, sym("at-unchecked")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
+      const sl = xaAirRtSSlice(nth(1n, x), env);
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+      return cons(sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), head(sl), idx]]);
+    } else if ((al_eq(op, sym("load-u64")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
+      const sl = xaAirRtSSlice(nth(1n, x), env);
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, 8n, env, fs);
+      return cons(sym("i64"), (al_eq(mode, sym("none")) ? [sym("load"), sym("i64"), head(sl), idx] : [sym("xa-s-load-u64"), mode, head(sl), nth(1n, sl), idx]));
+    } else if ((al_eq(op, sym("ctz")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      return cons(sym("i64"), [sym("ctz"), xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs)]);
     } else if ((al_eq(op, sym("if")) && al_truthy(xaAirRtSFormP(x, 4n)))) {
-      const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env);
-      const a = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
-      const b = xaAirRtSExpr(nth(3n, x), sym("i64"), env);
+      const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env, fs);
+      const a = xaAirRtSExpr(nth(2n, x), sym("i64"), env, xaAirRtSCondFacts(nth(1n, x), true, env, fs));
+      const b = xaAirRtSExpr(nth(3n, x), sym("i64"), env, xaAirRtSCondFacts(nth(1n, x), null, env, fs));
       return cons(sym("i64"), [sym("if"), c, a, b]);
+    } else if (((al_eq(op, sym("and")) || al_eq(op, sym("or"))) && (xaListLen(x) >= 2n))) {
+      return cons(sym("bool"), cons(op, xaAirRtSBoolArgs(tail(x), al_eq(op, sym("and")), env, fs, null)));
+    } else if ((al_eq(op, sym("not")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      return cons(sym("bool"), [sym("not"), xaAirRtSExpr(nth(1n, x), sym("bool"), env, fs)]);
     } else if ((al_truthy(xaAirRtSFormP(x, 3n)) && al_truthy(xaAirRtSBinopP(op)))) {
       const math = xaAirRtInListP(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor")]);
-      const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env);
-      const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs);
+      const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
       return cons((al_truthy(math) ? sym("i64") : sym("bool")), [xaAirRtSBinopTarget(op), a, b]);
     } else if ((al_truthy(xaAirRtSFormP(x, 3n)) && al_truthy(xaAirRtSShiftP(op)))) {
-      const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env);
-      const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
+      const a = xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs);
+      const b = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
       return cons(sym("i64"), [op, a, xaAirRtSShiftCnt(b)]);
     } else {
       throw new Error("Alien-S: unsupported expression or wrong operand count");
@@ -717,9 +1552,9 @@ function xaAirRtSExprType(x, env) {
   }
 }
 
-/** Returns true if op is a whitelisted binary arithmetic, bitwise, or comparison operator. */
+/** Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator. */
 function xaAirRtSBinopP(op) {
-  return xaAirRtInListP(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">=")]);
+  return xaAirRtInListP(op, [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("bit-or"), sym("bit-xor"), sym("="), sym("!="), sym("<"), sym("<="), sym(">"), sym(">="), sym("u<"), sym("u<="), sym("u>"), sym("u>=")]);
 }
 
 /** Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator. */
@@ -751,78 +1586,135 @@ function xaAirRtSShiftCnt(b) {
   }
 }
 
-/** Expands sequential let* scalar bindings left-to-right, returning (bindings . extended-env). */
-function xaAirRtSBindings(bs, env, acc) {
+/** Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names). */
+function xaAirRtSBindings(bs, env, fs, acc, names) {
   if ((bs === null)) {
-    return cons(reverse(acc), env);
+    return [reverse(acc), env, fs, names];
   } else {
     const b = head(bs);
     const valid = ((al_truthy(xaAirRtSFormP(b, 3n)) && al_eq(nth(1n, b), sym("i64"))) ? true : (() => { throw new Error("Alien-S: expected (name i64 initializer)"); })());
     const nm = xaAirRtSName(head(b));
-    const init = xaAirRtSExpr(nth(2n, b), sym("i64"), env);
-    return xaAirRtSBindings(tail(bs), xaSbPut(nm, sym("i64"), env), cons([head(b), sym("i64"), init], acc));
+    const init = xaAirRtSExpr(nth(2n, b), sym("i64"), env, fs);
+    return xaAirRtSBindings(tail(bs), xaSbPut(nm, sym("i64"), env), xaAirRtSAssign(fs, nm, nth(2n, b), env), cons([head(b), sym("i64"), init], acc), cons(nm, names));
   }
 }
 
-/** Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list. */
-function xaAirRtSLetBindings(bs, outerEnv, bodyEnv, seen, acc) {
+/**
+ * Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
+ * Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
+ * Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
+ */
+function xaAirRtSLetBindings(bs, outerEnv, bodyEnv, fs0, fs, seen, acc, syms) {
   if ((bs === null)) {
-    return cons(reverse(acc), bodyEnv);
+    return [reverse(acc), bodyEnv, fs, xaAirRtSSymNames(syms, null)];
   } else {
     const b = head(bs);
     const valid = ((al_truthy(xaAirRtSFormP(b, 3n)) && al_eq(nth(1n, b), sym("i64"))) ? true : (() => { throw new Error("Alien-S: expected (name i64 initializer)"); })());
     const nm = xaAirRtSName(head(b));
     const dup = ((xaSbGet(nm, seen) === null) ? true : (() => { throw new Error(("Alien-S: duplicate let binding " + nm)); })());
-    const init = xaAirRtSExpr(nth(2n, b), sym("i64"), outerEnv);
-    return xaAirRtSLetBindings(tail(bs), outerEnv, xaSbPut(nm, sym("i64"), bodyEnv), xaSbPut(nm, true, seen), cons([head(b), sym("i64"), init], acc));
+    const init = xaAirRtSExpr(nth(2n, b), sym("i64"), outerEnv, fs0);
+    const fs1 = (al_truthy(xaAirRtSMentionsP([nth(2n, b)], syms)) ? xaAirRtSElim(fs, nm) : xaAirRtSAssign(fs, nm, nth(2n, b), outerEnv));
+    return xaAirRtSLetBindings(tail(bs), outerEnv, xaSbPut(nm, sym("i64"), bodyEnv), fs0, fs1, xaSbPut(nm, true, seen), cons([head(b), sym("i64"), init], acc), cons(head(b), syms));
   }
 }
 
-/** Expands a list of typed Alien-S statements in order under env. */
-function xaAirRtSStmts(xs, env, acc) {
-  if ((xs === null)) {
-    return reverse(acc);
+/** Converts bound symbols to their name strings. */
+function xaAirRtSSymNames(syms, acc) {
+  if ((syms === null)) {
+    return acc;
   } else {
-    const s = xaAirRtSStmt(head(xs), env);
-    return xaAirRtSStmts(tail(xs), env, cons(s, acc));
+    return xaAirRtSSymNames(tail(syms), cons(symbolToString(head(syms)), acc));
   }
 }
 
-/** Typechecks and expands a single whitelisted typed Alien-S statement into routine-DSL form. */
-function xaAirRtSStmt(x, env) {
+/**
+ * Expands statements in order, threading facts; returns (stmts facts exits brk).
+ * After a statement that never falls through, the rest is unreachable and keeps the earlier facts.
+ */
+function xaAirRtSStmts(xs, env, fs, brk, acc, exits) {
+  if ((xs === null)) {
+    return [reverse(acc), fs, exits, brk];
+  } else {
+    const r = xaAirRtSStmt(head(xs), env, fs, brk);
+    return xaAirRtSStmts(tail(xs), env, (al_truthy(nth(2n, r)) ? fs : nth(1n, r)), nth(3n, r), cons(nth(0n, r), acc), (al_truthy(exits) ? exits : nth(2n, r)));
+  }
+}
+
+/** Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside). */
+function xaAirRtSScope(head_2, b, body, brk) {
+  const r = xaAirRtSStmts(body, nth(1n, b), nth(2n, b), brk, null, null);
+  const names = nth(3n, b);
+  return [cons(head_2, cons(nth(0n, b), nth(0n, r))), xaAirRtSElimAll(nth(1n, r), names), nth(2n, r), xaAirRtSBrkElim(nth(3n, r), brk, names, null)];
+}
+
+/** Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt. */
+function xaAirRtSArm(x, env, fs, brk) {
+  const r = xaAirRtSStmts([x], env, fs, brk, null, null);
+  return [head(nth(0n, r)), nth(1n, r), nth(2n, r), nth(3n, r)];
+}
+
+/** Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded. */
+function xaAirRtSWhileFix(x, env, base, cands, brk) {
+  const head_2 = xaAirRtSFactAddAll(base, cands);
+  const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env, head_2);
+  const r = xaAirRtSStmts(tail(tail(x)), env, xaAirRtSCondFacts(nth(1n, x), true, env, head_2), null, null, null);
+  const kept = (al_truthy(nth(2n, r)) ? cands : xaAirRtSProvable(nth(1n, r), cands, null));
+  if ((xaListLen(kept) < xaListLen(cands))) {
+    return xaAirRtSWhileFix(x, env, base, kept, brk);
+  } else {
+    return [cons(sym("while"), cons(c, nth(0n, r))), xaAirRtSJoinAll(nth(3n, r), xaAirRtSCondFacts(nth(1n, x), null, env, head_2)), null, brk];
+  }
+}
+
+/**
+ * Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
+ * of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
+ */
+function xaAirRtSStmt(x, env, fs, brk) {
   if ((!(pairp(x) && al_truthy(xaAirProperListP(x))))) {
     throw new Error("Alien-S: expected a statement");
   } else {
     const op = head(x);
     const n = xaListLen(x);
     if ((al_eq(op, sym("return")) && (n === 2n))) {
-      return [sym("ret"), xaAirRtSExpr(nth(1n, x), sym("i64"), env)];
+      return [[sym("ret"), xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs)], fs, true, brk];
     } else if ((al_eq(op, sym("set!")) && (n === 3n))) {
       const v = nth(1n, x);
       if (al_eq(xaAirRtSBinding(v, env), sym("i64"))) {
-        return [sym("set!"), v, xaAirRtSExpr(nth(2n, x), sym("i64"), env)];
+        return [[sym("set!"), v, xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs)], xaAirRtSAssign(fs, symbolToString(v), nth(2n, x), env), null, brk];
       } else {
         throw new Error("Alien-S: slice parameters cannot be assigned");
       }
     } else if ((al_eq(op, sym("put!")) && (n === 4n))) {
       const sl = xaAirRtSMutSlice(nth(1n, x), env);
-      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env);
-      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env);
-      return [sym("xa-s-byte-put"), head(sl), nth(1n, sl), idx, val];
+      const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+      const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+      const mode = xaAirRtSCheckMode(nth(2n, x), sl, 1n, env, fs);
+      return [[sym("xa-s-byte-put"), mode, head(sl), nth(1n, sl), idx, val], fs, null, brk];
+    } else if ((al_eq(op, sym("break")) && (n === 1n))) {
+      if (al_eq(brk, sym("none"))) {
+        throw new Error("Alien-S: break outside while");
+      } else {
+        return [[sym("break")], fs, true, cons(fs, brk)];
+      }
     } else if ((al_eq(op, sym("let")) && (n >= 3n) && al_truthy(xaAirProperListP(nth(1n, x))))) {
-      const b = xaAirRtSLetBindings(nth(1n, x), env, env, new Map(), null);
-      return cons(sym("let"), cons(head(b), xaAirRtSStmts(tail(tail(x)), tail(b), null)));
+      return xaAirRtSScope(sym("let"), xaAirRtSLetBindings(nth(1n, x), env, env, fs, fs, new Map(), null, null), tail(tail(x)), brk);
     } else if ((al_eq(op, sym("let*")) && (n >= 3n) && al_truthy(xaAirProperListP(nth(1n, x))))) {
-      const b = xaAirRtSBindings(nth(1n, x), env, null);
-      return cons(sym("let*"), cons(head(b), xaAirRtSStmts(tail(tail(x)), tail(b), null)));
+      return xaAirRtSScope(sym("let*"), xaAirRtSBindings(nth(1n, x), env, fs, null, null), tail(tail(x)), brk);
     } else if ((al_eq(op, sym("if")) && ((n === 3n) || (n === 4n)))) {
-      const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env);
-      const arms = xaAirRtSStmts(tail(tail(x)), env, null);
-      return cons(sym("if"), cons(c, arms));
+      const c = xaAirRtSExpr(nth(1n, x), sym("bool"), env, fs);
+      const rt = xaAirRtSArm(nth(2n, x), env, xaAirRtSCondFacts(nth(1n, x), true, env, fs), brk);
+      const fe = xaAirRtSCondFacts(nth(1n, x), null, env, fs);
+      const re = ((n === 4n) ? xaAirRtSArm(nth(3n, x), env, fe, nth(3n, rt)) : [null, fe, null, nth(3n, rt)]);
+      const ext = nth(2n, rt);
+      const exe = nth(2n, re);
+      return [((n === 4n) ? [sym("if"), c, nth(0n, rt), nth(0n, re)] : [sym("if"), c, nth(0n, rt)]), ((al_truthy(ext) && al_truthy(exe)) ? fs : (al_truthy(ext) ? nth(1n, re) : (al_truthy(exe) ? nth(1n, rt) : xaAirRtSJoin(nth(1n, rt), nth(1n, re))))), (al_truthy(ext) ? exe : null), nth(3n, re)];
     } else if ((al_eq(op, sym("while")) && (n >= 3n))) {
-      return cons(sym("while"), cons(xaAirRtSExpr(nth(1n, x), sym("bool"), env), xaAirRtSStmts(tail(tail(x)), env, null)));
+      const assigned = xaAirRtSAssigned(tail(tail(x)), null);
+      return xaAirRtSWhileFix(x, env, xaAirRtSElimAll(fs, assigned), xaAirRtSLoopCands(assigned, fs, assigned, null), brk);
     } else if (al_eq(op, sym("progn"))) {
-      return cons(sym("progn"), xaAirRtSStmts(tail(x), env, null));
+      const r = xaAirRtSStmts(tail(x), env, fs, brk, null, null);
+      return [cons(sym("progn"), nth(0n, r)), nth(1n, r), nth(2n, r), nth(3n, r)];
     } else {
       throw new Error("Alien-S: unsupported statement or wrong operand count");
     }
@@ -836,7 +1728,9 @@ function xaAirRtSExpand(form) {
   } else {
     const name = xaAirRtSName(nth(1n, form));
     const p = xaAirRtSParams(nth(2n, form), new Map(), null, null);
-    const body = xaAirRtSStmts(tail(tail(tail(tail(tail(form))))), nth(0n, p), null);
+    const src = tail(tail(tail(tail(tail(form)))));
+    const env = xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2n, form), null)), nth(0n, p));
+    const body = nth(0n, xaAirRtSStmts(src, env, null, sym("none"), null, null));
     const ptrs = nth(2n, p);
     const stmts = ((ptrs === null) ? body : [cons(sym("let"), cons(ptrs, body))]);
     return append([sym("routine"), name, nth(1n, p), sym("->"), [sym("i64")], [sym("attrs"), sym("noguard")]], stmts);
@@ -1409,53 +2303,96 @@ function xaAirRtApplyUnop(hd, pairOp, st) {
 }
 
 /**
- * Emits a checked byte read for typed Alien-S `at`, trapping on idx < 0 or signed idx >= len
- * (failing closed on negative ABI lengths) before zero-extending the loaded byte to i64.
+ * Emits `opc a b` (true means out of bounds) in the open block and closes it with a branch to err-ref
+ * or a fresh continuation block; returns (continuation-block . st) with the continuation still unopened.
  */
-function xaAirRtSByteAt(ptr, len_2, idx, st) {
-  const neg = xaAirRtEmit1("neg_", "b1", "l.lt", [idx, [sym("imm-i"), 0n]], st);
-  const err = xaAirRtFreshBlk("soob_", tail(neg));
-  const upper = xaAirRtFreshBlk("supper_", tail(err));
-  const ok = xaAirRtFreshBlk("sat_", tail(upper));
-  const errRef = [sym("blk-ref"), head(err), null];
-  const negBr = xaAirMkTerm("br", [head(head(neg)), errRef, [sym("blk-ref"), head(upper), null]], null, null);
-  const st1 = xaAirRtCloseBlk(negBr, tail(ok));
-  const st2 = xaAirRtOpenBlk(head(upper), null, null, st1);
-  const end = xaAirRtEmit1("end_", "b1", "l.ge", [idx, len_2], st2);
-  const endBr = xaAirMkTerm("br", [head(head(end)), errRef, [sym("blk-ref"), head(ok), null]], null, null);
-  const st3 = xaAirRtCloseBlk(endBr, tail(end));
-  const st4 = xaAirRtOpenBlk(head(err), null, ["cold"], st3);
-  const st5 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), st4);
-  const st6 = xaAirRtOpenBlk(head(ok), null, null, st5);
-  const byte = xaAirRtEmit1("ld_", "i8", "l.load", [[sym("imm-type"), "i8"], ptr, idx], st6);
-  return xaAirRtEmit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(byte))], tail(byte));
+function xaAirRtSGuard(opc, a, b, errRef, st) {
+  const c = xaAirRtEmit1("ck_", "b1", opc, [a, b], st);
+  const nx = xaAirRtFreshBlk("sck_", tail(c));
+  const br = xaAirMkTerm("br", [head(head(c)), errRef, [sym("blk-ref"), head(nx), null]], null, null);
+  return cons(head(nx), xaAirRtCloseBlk(br, tail(nx)));
 }
 
 /**
- * Checked byte store: traps on idx < 0, idx >= len (failing closed on negative len),
- * or value outside 0..255 (unsigned > 255) before truncating and storing i8.
+ * Emits guard specs in order: `(opc a b)` traps when true (b may be 'tmp), `("sub8" x)` sets tmp = x - 8.
+ * Returns (pending-block . st): pending, when non-nil, is the closed predecessor's unopened continuation.
  */
-function xaAirRtSBytePut(ptr, len_2, idx, val, st) {
-  const neg = xaAirRtEmit1("neg_", "b1", "l.lt", [idx, [sym("imm-i"), 0n]], st);
-  const err = xaAirRtFreshBlk("soob_", tail(neg));
-  const upper = xaAirRtFreshBlk("supper_", tail(err));
-  const rng = xaAirRtFreshBlk("srng_", tail(upper));
-  const ok = xaAirRtFreshBlk("sput_", tail(rng));
-  const errRef = [sym("blk-ref"), head(err), null];
-  const negBr = xaAirMkTerm("br", [head(head(neg)), errRef, [sym("blk-ref"), head(upper), null]], null, null);
-  const st1 = xaAirRtCloseBlk(negBr, tail(ok));
-  const st2 = xaAirRtOpenBlk(head(upper), null, null, st1);
-  const end = xaAirRtEmit1("end_", "b1", "l.ge", [idx, len_2], st2);
-  const endBr = xaAirMkTerm("br", [head(head(end)), errRef, [sym("blk-ref"), head(rng), null]], null, null);
-  const st3 = xaAirRtCloseBlk(endBr, tail(end));
-  const st4 = xaAirRtOpenBlk(head(rng), null, null, st3);
-  const badv = xaAirRtEmit1("rng_", "b1", "l.ugt", [val, [sym("imm-i"), 255n]], st4);
-  const rngBr = xaAirMkTerm("br", [head(head(badv)), errRef, [sym("blk-ref"), head(ok), null]], null, null);
-  const st5 = xaAirRtCloseBlk(rngBr, tail(badv));
-  const st6 = xaAirRtOpenBlk(head(err), null, ["cold"], st5);
-  const st7 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), st6);
-  const st8 = xaAirRtOpenBlk(head(ok), null, null, st7);
-  const bval = xaAirRtEmit1("cv_", "i8", "l.trunc", [[sym("imm-type"), "i8"], val], st8);
+function xaAirRtSGuardsLoop(specs, tmp, errRef, nxt, st) {
+  if ((specs === null)) {
+    return cons(nxt, st);
+  } else {
+    const st1 = ((nxt === null) ? st : xaAirRtOpenBlk(nxt, null, null, st));
+    const sp = head(specs);
+    if (al_equal(head(sp), "sub8")) {
+      const r = xaAirRtEmit1("lm_", "i64", "l.sub", [nth(1n, sp), [sym("imm-i"), 8n]], st1);
+      return xaAirRtSGuardsLoop(tail(specs), head(head(r)), errRef, null, tail(r));
+    } else {
+      const g = xaAirRtSGuard(head(sp), nth(1n, sp), (al_eq(nth(2n, sp), sym("tmp")) ? tmp : nth(2n, sp)), errRef, st1);
+      return xaAirRtSGuardsLoop(tail(specs), tmp, errRef, head(g), tail(g));
+    }
+  }
+}
+
+/**
+ * Emits typed Alien-S bounds guards (ending in a guard), one shared cold `trap bounds` block, and
+ * opens the in-bounds continuation block.
+ */
+function xaAirRtSGuarded(specs, st) {
+  const chk = ((specs === null) ? (() => { throw new Error("xa-air-rt: checked access without guards"); })() : true);
+  const err = xaAirRtFreshBlk("soob_", st);
+  const r = xaAirRtSGuardsLoop(specs, null, [sym("blk-ref"), head(err), null], null, tail(err));
+  const st1 = xaAirRtOpenBlk(head(err), null, ["cold"], tail(r));
+  const st2 = xaAirRtCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null), st1);
+  return xaAirRtOpenBlk(head(r), null, null, st2);
+}
+
+/**
+ * Guard specs for a w-byte (1 or 8) access at idx under check mode "both", "neg" (only idx >= 0 unproven),
+ * "end" (only idx + w <= len unproven) or "none" (index proven; put! keeps its value guard); other modes are
+ * rejected. Signed compares fail closed on negative lengths: idx >= len traps for w = 1; for w = 8, len < 8
+ * traps and then idx u> len - 8 rejects both negative and too-large idx.
+ */
+function xaAirRtSIdxSpecs(mode, len_2, idx, w) {
+  const neg = ["l.lt", idx, [sym("imm-i"), 0n]];
+  const hasEnd = (al_equal(mode, "both") || al_equal(mode, "end"));
+  if ((!(al_truthy(hasEnd) || al_equal(mode, "neg") || al_equal(mode, "none")))) {
+    throw new Error(("xa-air-rt: unknown typed Alien-S check mode " + String(mode)));
+  } else if (((w === 8n) && al_truthy(hasEnd))) {
+    return [["l.lt", len_2, [sym("imm-i"), 8n]], ["sub8", len_2], ["l.ugt", idx, sym("tmp")]];
+  } else if (al_equal(mode, "none")) {
+    return null;
+  } else if ((w === 8n)) {
+    return [neg];
+  } else if (al_equal(mode, "both")) {
+    return [neg, ["l.ge", idx, len_2]];
+  } else if (al_equal(mode, "end")) {
+    return [["l.ge", idx, len_2]];
+  } else {
+    return [neg];
+  }
+}
+
+/** Checked byte read for typed Alien-S `at`: emits the index guards mode requires, then zero-extends the byte. */
+function xaAirRtSByteAt(mode, ptr, len_2, idx, st) {
+  const st1 = xaAirRtSGuarded(xaAirRtSIdxSpecs(mode, len_2, idx, 1n), st);
+  const byte = xaAirRtEmit1("ld_", "i8", "l.load", [[sym("imm-type"), "i8"], ptr, idx], st1);
+  return xaAirRtEmit1("cv_", "i64", "l.zext", [[sym("imm-type"), "i64"], head(head(byte))], tail(byte));
+}
+
+/** Checked little-endian 8-byte read for typed Alien-S `load-u64` (unaligned; both targets are little-endian). */
+function xaAirRtSLoadU64(mode, ptr, len_2, idx, st) {
+  const st1 = xaAirRtSGuarded(xaAirRtSIdxSpecs(mode, len_2, idx, 8n), st);
+  return xaAirRtEmit1("ld_", "i64", "l.load", [[sym("imm-type"), "i64"], ptr, idx], st1);
+}
+
+/**
+ * Checked byte store for typed Alien-S `put!`: the index guards mode requires, then a value guard
+ * (unsigned val > 255) before truncating and storing i8.
+ */
+function xaAirRtSBytePut(mode, ptr, len_2, idx, val, st) {
+  const specs = xaAppendFast(xaAirRtSIdxSpecs(mode, len_2, idx, 1n), [["l.ugt", val, [sym("imm-i"), 255n]]]);
+  const st1 = xaAirRtSGuarded(specs, st);
+  const bval = xaAirRtEmit1("cv_", "i8", "l.trunc", [[sym("imm-type"), "i8"], val], st1);
   return xaAirRtEmit0("l.store", [[sym("imm-type"), "i8"], ptr, idx, head(head(bval))], tail(bval));
 }
 
@@ -1487,7 +2424,9 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
   } else if (al_equal(kind, sym("fma"))) {
     return xaAirRtEmit1("fm_", extra, "l.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("s-byte-at"))) {
-    return xaAirRtSByteAt(head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
+    return xaAirRtSByteAt(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
+  } else if (al_equal(kind, sym("s-load-u64"))) {
+    return xaAirRtSLoadU64(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("load"))) {
     return xaAirRtEmit1("ld_", extra, "l.load", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
   } else if (al_equal(kind, sym("load-acq"))) {
@@ -1540,7 +2479,7 @@ function xaAirRtCollectOps(vals, acc) {
 /** Emits the AIR instruction or block terminator for a statement form once all argument expressions are lowered. */
 function xaAirRtFinishStmtCall(kind, extra, vals, st) {
   if (al_equal(kind, sym("s-byte-put"))) {
-    return xaAirRtSBytePut(head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
+    return xaAirRtSBytePut(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
   } else if (al_equal(kind, sym("store"))) {
     return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("store-rel"))) {
@@ -2135,7 +3074,9 @@ function xaAirRtStepExpr(form, kstk, st) {
         return xaAirRtStepCond(ce, thenB, null, elseB, null, cons([sym("k-if-expr-enter"), te, ee, preSids, preVals, thenB, elseB], kstk), tail(bre));
       }
     } else if (al_equal(hd, "xa-s-byte-at")) {
-      return xaAirRtEvalArgs(sym("s-byte-at"), null, tail(form), null, kstk, st);
+      return xaAirRtEvalArgs(sym("s-byte-at"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
+    } else if (al_equal(hd, "xa-s-load-u64")) {
+      return xaAirRtEvalArgs(sym("s-load-u64"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), null, kstk, st);
     } else if (al_equal(hd, "load")) {
       const mty = xaAirRtParseTy(nth(1n, form));
       const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
@@ -2307,7 +3248,7 @@ function xaAirRtStepStmt(form, kstk, st) {
     } else if (al_equal(hd, "tailcall-clo")) {
       return xaAirRtEvalArgs(sym("tailcall-clo"), null, tail(form), true, kstk, st);
     } else if (al_equal(hd, "xa-s-byte-put")) {
-      return xaAirRtEvalArgs(sym("s-byte-put"), null, tail(form), true, kstk, st);
+      return xaAirRtEvalArgs(sym("s-byte-put"), xaAirRtKwStr(nth(1n, form)), tail(tail(form)), true, kstk, st);
     } else if (al_equal(hd, "store")) {
       const mty = xaAirRtParseTy(nth(1n, form));
       const fm = xaAirRtFoldMem(mty, nth(2n, form), nth(3n, form));
@@ -3147,8 +4088,8 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_call_clo", acc));
       } else if ((al_equal(hd, "sdiv") || al_equal(hd, "udiv") || al_equal(hd, "srem") || al_equal(hd, "urem"))) {
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
-      } else if ((al_equal(hd, "xa-s-byte-at") || al_equal(hd, "xa-s-byte-put"))) {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_prim_oob", acc));
+      } else if ((al_equal(hd, "xa-s-byte-at") || al_equal(hd, "xa-s-load-u64") || al_equal(hd, "xa-s-byte-put"))) {
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc));
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc));

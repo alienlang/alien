@@ -15,10 +15,14 @@ out=$("$W/alien_s_selftest" --call xa-sys-selftest 2>&1) || { printf 'FAIL: xa-s
 out=$("$W/alien_s_selftest" --call xa-sys-t-typed-s-negative)
 [ "$out" = 'nil' ] || { printf 'FAIL: typed Alien-S negative mismatch: %s\n' "$out"; exit 1; }
 
-# Verify migrated data leaves (rt_w1d_eq_bytes_raw, rt_w1d_find_byte_raw) exact IR parity & leaf invariants
+# Bounds-check elision matrix: facts must drop exactly the provable at/load-u64/put! checks (nil = all cases match)
+out=$("$W/alien_s_selftest" --call xa-sys-t-typed-s-elision)
+[ "$out" = 'nil' ] || { printf 'FAIL: typed Alien-S bounds-check elision mismatch: %s\n' "$out"; exit 1; }
+
+# Verify migrated data leaves (rt_w1d_eq_bytes_raw, rt_w1d_find_byte_raw, rt_w1d_cmp_bytes) exact IR parity (every check elided) & leaf invariants
 out=$("$W/alien_s_selftest" --call xa-data-s-check-parity 2>&1) || { printf 'FAIL: xa-data-s-check-parity: %s\n' "$out"; exit 1; }
 case "$out" in
-  '((exact "rt_w1d_eq_bytes_raw" "x86-64" '*' (exact "rt_w1d_eq_bytes_raw" "aarch64" '*' (exact "rt_w1d_find_byte_raw" "x86-64" '*' (exact "rt_w1d_find_byte_raw" "aarch64" '*' (t t t t t))') ;;
+  '((exact "rt_w1d_eq_bytes_raw" "x86-64" '*' (exact "rt_w1d_eq_bytes_raw" "aarch64" '*' (exact "rt_w1d_find_byte_raw" "x86-64" '*' (exact "rt_w1d_find_byte_raw" "aarch64" '*' (exact "rt_w1d_cmp_bytes" "x86-64" '*' (exact "rt_w1d_cmp_bytes" "aarch64" '*' (t t t t t t))') ;;
   *) printf 'FAIL: xa-data-s-check-parity unexpected: %s\n' "$out"; exit 1 ;;
 esac
 emit_typed_s_call() {
@@ -64,6 +68,11 @@ check_typed_s_put_lit() {
   emit_typed_s_call xa-sys-t-typed-s-put-lit-native "(\"$target\" $which \"$W/typed-s\")"
   run_typed_s_elf "$target put-lit ($which)" "$want" "$@"
 }
+check_typed_s_ops() {
+  target="$1"; len="$2"; idx="$3"; want="$4"; shift 4
+  emit_typed_s_call xa-sys-t-typed-s-ops-native "(\"$target\" $len $idx -1 \"$W/typed-s\")"
+  run_typed_s_elf "$target ops ($len, $idx)" "$want" "$@"
+}
 check_typed_s_target() {
   arch="$1"; shift
   # The typed leaf computes index = idx + 1, so -1 reads byte zero.
@@ -101,6 +110,20 @@ check_typed_s_target() {
   check_typed_s_put_loop "$arch" 67305985 42 "$@"
   check_typed_s_put_lit "$arch" 0 99 "$@"
   check_typed_s_put_lit "$arch" 1 99 "$@"
+  # Unsigned compares, ctz, short-circuit and/or/not, break, and checked little-endian load-u64 (99 = bounds trap)
+  check_typed_s_ops "$arch" 16 0 42 "$@"
+  check_typed_s_ops "$arch" 16 8 42 "$@"
+  check_typed_s_ops "$arch" 16 5 42 "$@"
+  check_typed_s_ops "$arch" 8 0 42 "$@"
+  check_typed_s_ops "$arch" 16 9 99 "$@"
+  check_typed_s_ops "$arch" 16 -1 99 "$@"
+  check_typed_s_ops "$arch" 16 9223372036854775807 99 "$@"
+  check_typed_s_ops "$arch" 16 -9223372036854775808 99 "$@"
+  check_typed_s_ops "$arch" 7 0 99 "$@"
+  check_typed_s_ops "$arch" 8 1 99 "$@"
+  check_typed_s_ops "$arch" 0 0 99 "$@"
+  check_typed_s_ops "$arch" -1 0 99 "$@"
+  check_typed_s_ops "$arch" -9223372036854775808 0 99 "$@"
   # Direct 64-bit native checks for migrated data leaves (exit 0 on exact 64-bit match)
   emit_typed_s_call xa-data-s-emit-eq-native "(\"$arch\" 4 \"buf_b\" 4 1 \"$W/typed-s\")"
   run_typed_s_elf "$arch eq_bytes_raw match" 0 "$@"
@@ -120,6 +143,42 @@ check_typed_s_target() {
   run_typed_s_elf "$arch find_byte_raw miss(-1)" 0 "$@"
   emit_typed_s_call xa-data-s-emit-find-native "(\"$arch\" -1 0 1 -1 \"$W/typed-s\")"
   run_typed_s_elf "$arch find_byte_raw neg-len(-1)" 0 "$@"
+  # 8-byte word paths of the SWAR data leaves on 24-byte fixtures (unaligned starts, overlapping tails, first/last/
+  # high-byte diffs, prefixes, negative lengths); args are integers or ("label" offset) addresses (exit 0 = exact match)
+  pfx="$*"
+  for c in \
+    'rt_w1d_eq_bytes_raw ("buf_la" 0) 24 ("buf_lb" 0) 24 1' 'rt_w1d_eq_bytes_raw ("buf_la" 0) 24 ("buf_lc" 0) 24 0' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 0) 13 ("buf_lc" 0) 13 1' 'rt_w1d_eq_bytes_raw ("buf_la" 0) 14 ("buf_lc" 0) 14 0' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 1) 8 ("buf_lb" 1) 8 1' 'rt_w1d_eq_bytes_raw ("buf_la" 3) 9 ("buf_lb" 3) 9 1' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 1) 16 ("buf_lc" 1) 16 0' 'rt_w1d_eq_bytes_raw ("buf_la" 0) 7 ("buf_lb" 0) 7 1' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 0) 24 ("buf_ld" 0) 24 0' 'rt_w1d_eq_bytes_raw ("buf_la" 0) 23 ("buf_ld" 0) 23 1' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 0) 24 ("buf_le" 0) 24 0' 'rt_w1d_eq_bytes_raw ("buf_la" 1) 23 ("buf_le" 1) 23 1' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 0) 16 ("buf_lg" 0) 16 0' 'rt_w1d_eq_bytes_raw ("buf_la" 0) 24 ("buf_lb" 0) 23 0' \
+    'rt_w1d_eq_bytes_raw ("buf_la" 0) -1 ("buf_lb" 0) -1 1' 'rt_w1d_eq_bytes_raw ("buf_la" 0) 8 ("buf_lf" 0) 8 0' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_lb" 0) 24 0' 'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_lb" 0) 20 1' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 20 ("buf_lb" 0) 24 -1' 'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_lc" 0) 24 -1' \
+    'rt_w1d_cmp_bytes ("buf_lc" 0) 24 ("buf_la" 0) 24 1' 'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_ld" 0) 24 1' \
+    'rt_w1d_cmp_bytes ("buf_ld" 0) 24 ("buf_la" 0) 24 -1' 'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_le" 0) 24 1' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_lf" 0) 24 1' 'rt_w1d_cmp_bytes ("buf_lf" 0) 24 ("buf_la" 0) 24 -1' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 24 ("buf_lg" 0) 24 1' 'rt_w1d_cmp_bytes ("buf_lg" 0) 24 ("buf_la" 0) 24 -1' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 5 ("buf_lc" 0) 5 0' 'rt_w1d_cmp_bytes ("buf_la" 0) 5 ("buf_le" 0) 5 1' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 13 ("buf_lc" 0) 20 -1' 'rt_w1d_cmp_bytes ("buf_la" 1) 23 ("buf_lc" 1) 23 -1' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 0 ("buf_lb" 0) 0 0' 'rt_w1d_cmp_bytes ("buf_la" 0) 9 ("buf_lc" 0) 9 0' \
+    'rt_w1d_cmp_bytes ("buf_la" 0) 14 ("buf_lc" 0) 14 -1' 'rt_w1d_cmp_bytes ("buf_la" 0) -5 ("buf_lb" 0) 3 -1' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 200 20' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 255 3' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 128 2' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 3 255 3' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 4 255 -1' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 0 4' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 1 0' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 203 23' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 21 200 -1' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 17 202 22' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 20 0 203 -1' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 256 -1' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 -1 -1' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 30 1 -1' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 -5 1 0' 'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 129 -1' \
+    'rt_w1d_find_byte_raw ("buf_la" 0) 24 0 3 6' 'rt_w1d_find_byte_raw ("buf_la" 3) 21 0 13 13' \
+    'rt_w1d_find_byte_raw ("buf_lb" 0) -1 0 1 -1'; do
+    name=${c%% *}; rest=${c#* }
+    emit_typed_s_call xa-data-s-emit-call4-native "(\"$arch\" \"$name\" $rest \"$W/typed-s\")"
+    run_typed_s_elf "$arch $c" 0 $pfx
+  done
 }
 check_typed_s_target x86-64
 QEMU=$(PATH="$HOME/.local/bin:$PATH" command -v qemu-aarch64 || PATH="$HOME/.local/bin:$PATH" command -v qemu-aarch64-static || true)
@@ -132,8 +191,10 @@ else
   emit_typed_s_call xa-sys-t-typed-s-put-native "(\"aarch64\" 4 1 255 \"$W/typed-s\")"
   emit_typed_s_call xa-sys-t-typed-s-put-loop-native "(\"aarch64\" 67305985 \"$W/typed-s\")"
   emit_typed_s_call xa-sys-t-typed-s-put-lit-native "(\"aarch64\" 0 \"$W/typed-s\")"
+  emit_typed_s_call xa-sys-t-typed-s-ops-native "(\"aarch64\" 16 0 -1 \"$W/typed-s\")"
   emit_typed_s_call xa-data-s-emit-eq-native "(\"aarch64\" 4 \"buf_b\" 4 1 \"$W/typed-s\")"
   emit_typed_s_call xa-data-s-emit-find-native "(\"aarch64\" 4 0 99 -1 \"$W/typed-s\")"
+  emit_typed_s_call xa-data-s-emit-call4-native "(\"aarch64\" \"rt_w1d_cmp_bytes\" (\"buf_la\" 0) 24 (\"buf_lc\" 0) 24 -1 \"$W/typed-s\")"
   echo '[SKIP] typed Alien-S aarch64 execution: qemu-aarch64 not found'
 fi
 echo "alien-s selftest ok"

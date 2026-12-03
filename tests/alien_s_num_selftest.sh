@@ -60,7 +60,7 @@ cat "$W/xa_compiler_all.aln" tests/alien_s_num_selftest.aln > "$W/num_selftest_a
 
 out=$("$W/num_selftest" --call xa-num-t-verify-leaves 2>&1)
 [ "$out" = '"ok"' ] || { echo "FAIL: xa-num-t-verify-leaves: $out"; exit 1; }
-echo "[PASS] xa-num-t-verify-leaves (x86-64 + aarch64 AIR verify + noguard/zero-GC + M4b selftest)"
+echo "[PASS] xa-num-t-verify-leaves (x86-64 + aarch64 AIR verify + noguard/zero-GC + all checked-at bounds checks elided + M4b selftest)"
 
 echo "=== 3. Hot numeric path instruction-list determinism & optional baseline parity (x86-64 + AArch64) ==="
 cat > "$W/seed_probe.aln" << 'EOF'
