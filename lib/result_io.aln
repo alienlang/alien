@@ -1,5 +1,8 @@
 ;;; lib/result_io.aln -- Effectful Result wrappers (!try / !fs / !exec)
 ;;; Separated from lib/result.aln so pure callers of (import result) work under --caps none.
+;;; Every wrapper is a macro, so the module compiles to zero functions: (import result_io) works under any
+;;; --caps mask, and each expansion's capabilities are checked against the calling function instead. Typed
+;;; bindings keep the former function signatures' static checks; as macros they are not first-class values.
 ;;; Usage:
 ;;;   (import result)
 ;;;   (import result_io)          ; unqualified: try-result, try-read-file, try-mmap-file,
@@ -16,18 +19,30 @@
   (defmacro try-result (thunk)
     `(from-try (xa-try ,thunk)))
 
-  ;; Reads a file into Ok string content or Err message without aborting on I/O failure.
-  (def try-read-file ((path str)) -> (Result str str) (!fs-ro !try)
-    (from-try (xa-try (lambda () (read-file path)))))
+  ;; Reads a file into Ok string content or Err message without aborting on I/O failure (caller needs !fs-ro !try);
+  ;; the typed bindings keep the old function's `(str) -> (Result str str)` static checks.
+  (defmacro try-read-file (path)
+    `(let (((rio-path str) ,path))
+       (let (((rio-res (Result str str)) (from-try (xa-try (lambda () (read-file rio-path))))))
+         rio-res)))
 
-  ;; Memory-maps a file read-only into Ok string content or Err message on failure.
-  (def try-mmap-file ((path str)) -> (Result str str) (!fs-ro !try)
-    (from-try (xa-try (lambda () (mmap-file path)))))
+  ;; Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try).
+  (defmacro try-mmap-file (path)
+    `(let (((rio-path str) ,path))
+       (let (((rio-res (Result str str)) (from-try (xa-try (lambda () (mmap-file rio-path))))))
+         rio-res)))
 
-  ;; Writes string data to a file, returning Ok t on success or Err message on I/O failure.
-  (def try-write-file ((path str) (data str)) -> (Result bool str) (!fs-rw !try)
-    (from-try (xa-try (lambda () (write-file path data)))))
+  ;; Writes string data to a file, returning Ok t on success or Err message on I/O failure (caller needs !fs-rw !try).
+  (defmacro try-write-file (path data)
+    `(let (((rio-path str) ,path)
+           ((rio-data str) ,data))
+       (let (((rio-res (Result bool str)) (from-try (xa-try (lambda () (write-file rio-path rio-data))))))
+         rio-res)))
 
-  ;; Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure.
-  (def try-sys-exec ((argv (list str)) (stdin-str str)) -> (Result list str) (!exec !try)
-    (from-try (xa-try (lambda () (sys-exec argv stdin-str))))))
+  ;; Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
+  ;; (caller needs !exec !try).
+  (defmacro try-sys-exec (argv stdin-str)
+    `(let (((rio-argv (list str)) ,argv)
+           ((rio-stdin str) ,stdin-str))
+       (let (((rio-res (Result list str)) (from-try (xa-try (lambda () (sys-exec rio-argv rio-stdin))))))
+         rio-res))))

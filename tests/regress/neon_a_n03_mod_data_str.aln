@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; N-03: a module ADT named str is rejected instead of hijacking importers' str annotations
+(module a (export str Mk) (data str (Mk (n i64))))
+(import a)
+(def g ((s str)) -> str s)
+(def main () (g (Mk 5)))

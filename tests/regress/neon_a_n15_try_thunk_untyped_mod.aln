@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k
+;; N-15 review: the literal thunk-arity check also applies in modules without Wave-2 typing.
+(def main () !try (xa-try (lambda (x) (+ x 1))))

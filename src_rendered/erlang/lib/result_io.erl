@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 4 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 0 fns, 0 structs | 0 effectful]
 % effects: sys-exec=1, io=1
 -module(result_io).
--export([try_read_file/1, try_mmap_file/1, try_write_file/2, try_sys_exec/2]).
+-export([]).
 
 % module result_io
 
@@ -11,34 +11,25 @@
 try_result(Thunk) ->
     ['from-try', ['xa-try', Thunk]].
 
-%% Reads a file into Ok string content or Err message without aborting on I/O failure.
-% !caps: (!fs-ro !try)
-% -spec try_read_file(string()) -> result(string(), string()).
+%% Reads a file into Ok string content or Err message without aborting on I/O failure (caller needs !fs-ro !try);
+%% the typed bindings keep the old function's `(str) -> (Result str str)` static checks.
+% @macro
 try_read_file(Path) ->
-    from_try(al_try(fun() -> read_file(Path) end)).
+    ['let', [[['rio-path', str], Path]], ['let', [[['rio-res', [result, str, str]], ['from-try', ['xa-try', [lambda, nil, ['read-file', 'rio-path']]]]]], 'rio-res']].
 
-%% Memory-maps a file read-only into Ok string content or Err message on failure.
-% !caps: (!fs-ro !try)
-% -spec try_mmap_file(string()) -> result(string(), string()).
+%% Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try).
+% @macro
 try_mmap_file(Path) ->
-    from_try(al_try(fun() -> mmap_file(Path) end)).
+    ['let', [[['rio-path', str], Path]], ['let', [[['rio-res', [result, str, str]], ['from-try', ['xa-try', [lambda, nil, ['mmap-file', 'rio-path']]]]]], 'rio-res']].
 
-%% Writes string data to a file, returning Ok t on success or Err message on I/O failure.
-% !caps: (!fs-rw !try)
-% -spec try_write_file(string(), string()) -> result(boolean(), string()).
+%% Writes string data to a file, returning Ok t on success or Err message on I/O failure (caller needs !fs-rw !try).
+% @macro
 try_write_file(Path, Data) ->
-    from_try(al_try(fun() -> write_file(Path, Data) end)).
+    ['let', [[['rio-path', str], Path], [['rio-data', str], Data]], ['let', [[['rio-res', [result, bool, str]], ['from-try', ['xa-try', [lambda, nil, ['write-file', 'rio-path', 'rio-data']]]]]], 'rio-res']].
 
-%% Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure.
-% !caps: (!exec !try)
-% -spec try_sys_exec(list(string()), string()) -> result(list(), string()).
+%% Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
+%% (caller needs !exec !try).
+% @macro
 try_sys_exec(Argv, StdinStr) ->
-    from_try(al_try(fun() -> sys_exec(Argv, StdinStr) end)).
-
-%% Alien semantics helpers
-
-al_try(Thunk) ->
-    try {al_vec, [ok, Thunk()]}
-    catch _:Reason -> {al_vec, [err, Reason]}
-    end.
+    ['let', [[['rio-argv', [list, str]], Argv], [['rio-stdin', str], StdinStr]], ['let', [[['rio-res', [result, list, str]], ['from-try', ['xa-try', [lambda, nil, ['sys-exec', 'rio-argv', 'rio-stdin']]]]]], 'rio-res']].
 

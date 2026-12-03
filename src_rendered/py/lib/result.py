@@ -145,16 +145,17 @@ def result__vec_get_opt[A](v: list[A], i) -> Result__Option[A]:
             return Result__Some(al_vec_ref(v, idx))
 
 # Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+# Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
 def result__pvec_get_opt[A](pv: list[A], i) -> Result__Option[A]:
     if (numberp(i) is None):
         raise RuntimeError("pvec-get-opt: expected integer index")
     else:
-        n = pvec_len(pv)
+        n = xa_pvec_len(pv)
         idx = ((i + n) if (i < 0) else i)
         if ((idx < 0) or (idx >= n)):
             return Result__None()
         else:
-            return Result__Some(pvec_ref(pv, idx))
+            return Result__Some(xa_pvec_ref(pv, idx))
 
 # Safe list head extraction returning Some on pairs (including nil car) and None on nil.
 def result__list_head_opt[A](xs: list[A]) -> Result__Option[A]:
@@ -177,7 +178,8 @@ def result__from_try(r) -> Result__Result[Any, str]:
     else:
         return Result__Err("from-try: invalid try result")
 
-# Pure S-expression parser returning Ok forms or Err message without requiring !try.
+# Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
+# private reader core so a user try-parse-lisp override cannot hijack it.
 def result__parse_lisp_result(src: str) -> Result__Result[Any, str]:
-    return result__from_try(try_parse_lisp(src))
+    return result__from_try(xa_std_parse_lisp_try(src))
 

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-11: in a Wave-2 typed module a (vecp x) match guard narrows a pair scrutinee to vec for its (dead) vec arm,
+;; so (match pair ((vec ..) ..) ((cons ..) ..)) and let-ok-style or-patterns typecheck.
+(def mk-l ((x i64)) -> (list i64) (list x))
+(def okp (r) (match r ((or (cons 'err _) (cons nil _) (vec 'err _)) t) (_ nil)))
+(def main ()
+  (let ((r (cons 'ok 42)))
+    (list (match (cons 1 2) ((vec a b) (list 'v a b)) ((cons a b) (list 'c a b)))
+          (okp r)
+          (match r ((cons 'ok v) (+ v 1)) ((vec 'ok v) v) (_ 0))
+          (match (mk-l 7) ((vec x) x) ((cons x _) (+ x 1)) (_ 0)))))

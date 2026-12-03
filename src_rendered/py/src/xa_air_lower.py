@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 493 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 494 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2173,8 +2173,104 @@ def xa_air_l_emit_one_retguard(v, gk, st):
         __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
         __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
         return cons(v, __th_4)
+    elif (pairp(gk) and al_eq(head(gk), sym("pvec"))):
+        return xa_air_l_emit_pvec_retguard(v, st)
     else:
         return cons(v, st)
+
+# Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
+# 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
+# 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
+def xa_air_l_emit_pvec_retguard(v, st):
+    kr = xa_air_l_emit1("pvk", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), v]], st)
+    bl = xa_air_l_fresh_blk("pvl_", tail(kr))
+    bt = xa_air_l_fresh_blk("pvt_", tail(bl))
+    bc = xa_air_l_fresh_blk("pvc_", tail(bt))
+    bcg = xa_air_l_fresh_blk("pvcg_", tail(bc))
+    bs = xa_air_l_fresh_blk("pvs_", tail(bcg))
+    bsg = xa_air_l_fresh_blk("pvsg_", tail(bs))
+    bsl = xa_air_l_fresh_blk("pvsl_", tail(bsg))
+    bsm = xa_air_l_fresh_blk("pvsm_", tail(bsl))
+    btl = xa_air_l_fresh_blk("pvtl_", tail(bsm))
+    btll = xa_air_l_fresh_blk("pvtll_", tail(btl))
+    br = xa_air_l_fresh_blk("pvr_", tail(btll))
+    brv = xa_air_l_fresh_blk("pvrv_", tail(br))
+    brvl = xa_air_l_fresh_blk("pvrvl_", tail(brv))
+    bok = xa_air_l_fresh_blk("pvok_", tail(brvl))
+    btr = xa_air_l_fresh_blk("pvtr_", tail(bok))
+    st1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(kr), head(bl), head(btr)), tail(btr))
+    st2 = xa_air_l_open_blk(head(bl), None, None, st1)
+    lnr = xa_air_l_emit1("pvln", "val", "h.vec.len", [[sym("var"), v]], st2)
+    c5 = xa_air_l_emit_int(5, tail(lnr))
+    lck = xa_air_l_emit1("pvlk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(c5)]], tail(c5))
+    st3 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(lck), head(bt), head(btr)), tail(lck))
+    st4 = xa_air_l_open_blk(head(bt), None, None, st3)
+    c0 = xa_air_l_emit_int(0, st4)
+    t0r = xa_air_l_emit1("pvt0", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c0)]], tail(c0))
+    tgr = xa_air_l_quote_eval(sym("__pvec"), tail(t0r))
+    tck = xa_air_l_emit1("pvtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr))
+    st5 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tck), head(bc), head(btr)), tail(tck))
+    st6 = xa_air_l_open_blk(head(bc), None, None, st5)
+    c1 = xa_air_l_emit_int(1, st6)
+    cntr = xa_air_l_emit1("pvcnt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c1)]], tail(c1))
+    cfix = xa_air_l_emit1("pvcf", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(cntr)]], tail(cntr))
+    st7 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cfix), head(bcg), head(btr)), tail(cfix))
+    st8 = xa_air_l_open_blk(head(bcg), None, None, st7)
+    z0 = xa_air_l_emit_int(0, st8)
+    cge = xa_air_l_emit1("pvcg", "b1", "h.fx.ge", [[sym("var"), head(cntr)], [sym("var"), head(z0)]], tail(z0))
+    st9 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(cge), head(bs), head(btr)), tail(cge))
+    st10 = xa_air_l_open_blk(head(bs), None, None, st9)
+    c2 = xa_air_l_emit_int(2, st10)
+    shfr = xa_air_l_emit1("pvshf", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c2)]], tail(c2))
+    sfix = xa_air_l_emit1("pvsf", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(shfr)]], tail(shfr))
+    st11 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sfix), head(bsg), head(btr)), tail(sfix))
+    st12 = xa_air_l_open_blk(head(bsg), None, None, st11)
+    k5 = xa_air_l_emit_int(5, st12)
+    sge5 = xa_air_l_emit1("pvsg5", "b1", "h.fx.ge", [[sym("var"), head(shfr)], [sym("var"), head(k5)]], tail(k5))
+    st13 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sge5), head(bsl), head(btr)), tail(sge5))
+    st14 = xa_air_l_open_blk(head(bsl), None, None, st13)
+    k60 = xa_air_l_emit_int(60, st14)
+    sle60 = xa_air_l_emit1("pvsl60", "b1", "h.fx.le", [[sym("var"), head(shfr)], [sym("var"), head(k60)]], tail(k60))
+    st15 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(sle60), head(bsm), head(btr)), tail(sle60))
+    st16 = xa_air_l_open_blk(head(bsm), None, None, st15)
+    k60b = xa_air_l_emit_int(60, st16)
+    seq60 = xa_air_l_emit1("pvse60", "b1", "h.fx.eq", [[sym("var"), head(shfr)], [sym("var"), head(k60b)]], tail(k60b))
+    bmask = xa_air_l_fresh_blk("pvmk_", tail(seq60))
+    st17 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(seq60), head(btl), head(bmask)), tail(bmask))
+    st18 = xa_air_l_open_blk(head(bmask), None, None, st17)
+    km = xa_air_l_emit_int(37191016277640224, st18)
+    k1 = xa_air_l_emit_int(1, tail(km))
+    shr1 = xa_air_l_emit1("pvshr", "val", "h.fx.shr", [[sym("var"), head(km)], [sym("var"), head(shfr)]], tail(k1))
+    and1 = xa_air_l_emit1("pvand", "val", "h.fx.and", [[sym("var"), head(shr1)], [sym("var"), head(k1)]], tail(shr1))
+    meq1 = xa_air_l_emit1("pvmeq", "b1", "h.fx.eq", [[sym("var"), head(and1)], [sym("var"), head(k1)]], tail(and1))
+    st19 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(meq1), head(btl), head(btr)), tail(meq1))
+    st20 = xa_air_l_open_blk(head(btl), None, None, st19)
+    c4 = xa_air_l_emit_int(4, st20)
+    tlr = xa_air_l_emit1("pvtl", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c4)]], tail(c4))
+    tlvec = xa_air_l_emit1("pvtlv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(tlr)]], tail(tlr))
+    st21 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tlvec), head(btll), head(btr)), tail(tlvec))
+    st22 = xa_air_l_open_blk(head(btll), None, None, st21)
+    tlln = xa_air_l_emit1("pvtll", "val", "h.vec.len", [[sym("var"), head(tlr)]], st22)
+    k32a = xa_air_l_emit_int(32, tail(tlln))
+    tllck = xa_air_l_emit1("pvtlk", "b1", "h.fx.eq", [[sym("var"), head(tlln)], [sym("var"), head(k32a)]], tail(k32a))
+    st23 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(tllck), head(br), head(btr)), tail(tllck))
+    st24 = xa_air_l_open_blk(head(br), None, None, st23)
+    c3 = xa_air_l_emit_int(3, st24)
+    rtr = xa_air_l_emit1("pvrt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c3)]], tail(c3))
+    rtnil = xa_air_l_emit1("pvrn", "b1", "h.is", [[sym("imm-kind"), "nil"], [sym("var"), head(rtr)]], tail(rtr))
+    st25 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtnil), head(bok), head(brv)), tail(rtnil))
+    st26 = xa_air_l_open_blk(head(brv), None, None, st25)
+    rtvec = xa_air_l_emit1("pvrv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(rtr)]], st26)
+    st27 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtvec), head(brvl), head(btr)), tail(rtvec))
+    st28 = xa_air_l_open_blk(head(brvl), None, None, st27)
+    rtln = xa_air_l_emit1("pvrl", "val", "h.vec.len", [[sym("var"), head(rtr)]], st28)
+    k32b = xa_air_l_emit_int(32, tail(rtln))
+    rtlck = xa_air_l_emit1("pvrlk", "b1", "h.fx.eq", [[sym("var"), head(rtln)], [sym("var"), head(k32b)]], tail(k32b))
+    __th_1 = xa_air_l_close_blk(xa_air_l_emit_br_plain(head(rtlck), head(bok), head(btr)), tail(rtlck))
+    __th_2 = xa_air_l_open_blk(head(btr), None, ["cold"], __th_1)
+    __th_3 = xa_air_l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), "type"]], None, None), __th_2)
+    __th_4 = xa_air_l_open_blk(head(bok), None, None, __th_3)
+    return cons(v, __th_4)
 
 # Emit return type guards for each non-nil guard slot before a function returns.
 def xa_air_l_apply_retguards_loop(rvars, rguards, st, acc):
@@ -5204,7 +5300,7 @@ def xa_air_l_cmod_struct_guard_expr(var_sym, pt, cmod):
     if (not stringp(pt)):
         return None
     elif al_equal(pt, "pvec"):
-        return [sym("and"), [sym("__xa_b_vecp"), var_sym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], 5], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), var_sym, 0], [sym("quote"), sym("__pvec")]]]
+        return [sym("and"), [sym("__xa_b_vecp"), var_sym], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), var_sym], 5], [sym("__xa_b_eq"), [sym("__xa_b_vec-ref"), var_sym, 0], [sym("quote"), sym("__pvec")]], [sym("let"), [[sym("__air_pcnt"), [sym("__xa_b_vec-ref"), var_sym, 1]], [sym("__air_pshf"), [sym("__xa_b_vec-ref"), var_sym, 2]], [sym("__air_proot"), [sym("__xa_b_vec-ref"), var_sym, 3]], [sym("__air_ptail"), [sym("__xa_b_vec-ref"), var_sym, 4]]], [sym("and"), [sym("__xa_b_numberp"), sym("__air_pcnt")], [sym("__xa_b_>="), sym("__air_pcnt"), 0], [sym("__xa_b_<="), sym("__air_pcnt"), 1152921504606846975], [sym("__xa_b_numberp"), sym("__air_pshf")], [sym("__xa_b_>="), sym("__air_pshf"), 5], [sym("__xa_b_<="), sym("__air_pshf"), 60], [sym("if"), [sym("__xa_b_fx="), sym("__air_pshf"), 60], True, [sym("__xa_b_fx="), [sym("__xa_b_fxand"), [sym("__xa_b_fxshr"), 37191016277640224, sym("__air_pshf")], 1], 1]], [sym("__xa_b_vecp"), sym("__air_ptail")], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), sym("__air_ptail")], 32], [sym("or"), [sym("__xa_b_null"), sym("__air_proot")], [sym("and"), [sym("__xa_b_vecp"), sym("__air_proot")], [sym("__xa_b_fx="), [sym("__xa_b_vec-len"), sym("__air_proot")], 32]]]]]]
     else:
         nf = xa_typ_struct_nf(pt, cmod)
         if numberp(nf):
@@ -5271,7 +5367,7 @@ def xa_air_l_cmod_wrap_param_guards_rev(rparams: list[Any], rptypes: list[Any], 
 # `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 # are alpha-renamed first.
 def xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList:
-    return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
+    return ["__xa_b_vecp", "__xa_b_vec-len", "__xa_b_vec-ref", "__xa_b_eq", "__xa_b_fx=", "__xa_b_fx>=", "__xa_b_numberp", "__xa_b_>=", "__xa_b_<", "__xa_b_<=", "__xa_b_fxand", "__xa_b_fxshr", "__xa_b_null", "__xa_b_error", "and", "or", "if", "let", "quote", "__air_ret", "__air_tag", "__air_pcnt", "__air_pshf", "__air_proot", "__air_ptail", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"]
 
 # Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 # struct/ADT guards.
@@ -5386,7 +5482,7 @@ def xa_air_l_cmod_struct_ret_guard(pt, cmod):
     if (not stringp(pt)):
         return None
     elif al_equal(pt, "pvec"):
-        return [sym("struct"), 4, "__pvec"]
+        return [sym("pvec")]
     else:
         nf = xa_typ_struct_nf(pt, cmod)
         if numberp(nf):

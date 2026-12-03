@@ -9235,8 +9235,9 @@
       "             (alias (cdr xs)))"
       "        (p14d-r2-leak-cdr (cons 999 (cdr xs)) nil alias))"
       "      acc)))"
+      "(def- p14d-r2-dyn (x) x)"
       "(def p14d-r2-oob-msg () !try"
-      "  (let ((r (xa-try (lambda () (map-get 42 (slice \"a\" 0 99))))))"
+      "  (let ((r (xa-try (lambda () (map-get (p14d-r2-dyn 42) (slice \"a\" 0 99))))))"
       "    (if (and (vecp r) (and (eq (at r 0) 'err) (stringp (at r 1))))"
       "      (at r 1)"
       "      \"NOERR\")))"
@@ -11781,33 +11782,27 @@
       (list
         (xat-p17ovr-case linker-bin comp xd "u4-vec" (list (cons "ov.aln" "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))
 ") (cons "caller.aln" "(def leak ((v (!vec i64))) -> (list i64)
-  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))
-(def main () (leak (vec 1 2 3)))
+  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))
 ")) t "Uniqueness error")
         (xat-p17ovr-case linker-bin comp xd "u4-map" (list (cons "ov.aln" "(def map-get-or ((m (map str i64)) (k str) (d i64)) -> (pair (map str i64) i64) (cons m d))
 ") (cons "caller.aln" "(def leak ((m (!map str i64))) -> (list i64)
-  (let* ((p (map-get-or m \"k\" 0)) (a (map-put m \"k\" 99))) (list (map-get (car p) \"k\") (map-get a \"k\"))))
-(def main () (leak (map \"k\" 1)))
+  (let* ((p (map-get-or m \"k\" 0)) (a (map-put m \"k\" 99))) (list (map-get (car p) \"k\") (map-get a \"k\"))))\n(def main () (leak (map \"k\" 1)))
 ")) t "Uniqueness error")
         (xat-p17ovr-case linker-bin comp xd "u4-get" (list (cons "ov.aln" "(def get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))
 ") (cons "caller.aln" "(def leak ((v (!vec i64))) -> (list i64)
-  (let* ((p (get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))
-(def main () (leak (vec 1 2 3)))
+  (let* ((p (get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))
 ")) t "Uniqueness error")
         (xat-p17ovr-case linker-bin comp xd "u4-untyped" (list (cons "ov.aln" "(def vec-get-or (v idx d) (cons v idx))
 ") (cons "caller.aln" "(def leak ((v (!vec i64))) -> list
-  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list p (vec-ref a 0))))
-(def main () (leak (vec 1 2 3)))
+  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list p (vec-ref a 0))))\n(def main () (leak (vec 1 2 3)))
 ")) t "Uniqueness error")
         (xat-p17ovr-case linker-bin comp xd "u4-shared-ok" (list (cons "ov.aln" "(def vec-get-or ((v (vec i64)) (idx i64) (d i64)) -> (pair (vec i64) i64) (cons v idx))
 ") (cons "caller.aln" "(def use-shared ((v (vec i64))) -> (list i64)
-  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0) (cdr p))))
-(def main () (use-shared (vec 1 2 3)))
+  (let* ((p (vec-get-or v 0 0)) (a (vec-set v 0 99))) (list (vec-ref (car p) 0) (vec-ref a 0) (cdr p))))\n(def main () (use-shared (vec 1 2 3)))
 ")) nil "(1 99 0)")
         (xat-p17ovr-case linker-bin comp xd "u4-builtin-ok" (list (cons "lib.aln" "(def helper ((x i64)) -> i64 (+ x 1))
 ") (cons "main.aln" "(def rd ((v (!vec i64))) -> (list i64)
-  (let* ((x (vec-get-or v 0 0)) (m (map-get-or (map \"k\" 5) \"k\" 0)) (a (vec-set v 0 (helper x)))) (list x m (vec-ref a 0))))
-(def main () (rd (vec 1 2 3)))
+  (let* ((x (vec-get-or v 0 0)) (m (map-get-or (map \"k\" 5) \"k\" 0)) (a (vec-set v 0 (helper x)))) (list x m (vec-ref a 0))))\n(def main () (rd (vec 1 2 3)))
 ")) nil "(1 5 2)")
         (xat-p17ovr-case linker-bin comp xd "u7-alias" (list (cons "u_types.aln" "(type U (!vec i64))
 ") (cons "u_ops.aln" "(def mut-u ((v U) (x i64)) -> U (vec-set v 0 x))
@@ -11818,6 +11813,119 @@
 ") (cons "g_ops.aln" "(def mut-uv ((v (UV i64)) (x i64)) -> (UV i64) (vec-set v 0 x))
 ") (cons "g_main.aln" "(def main () (let* (((v (!vec i64)) (vec 1 2 3)) (a (mut-uv v 77))) (vec-ref a 0)))
 ")) nil "77")))))
+
+;; Phase 17A XAO interface phase-2 checks (N-01/N-02): struct/data metas see cross-unit `type` aliases and struct names
+;; (raw f64/i64 layout and single-field arity match the defining unit's compile), sibling stubs may name the caller's
+;; own struct or alias, and stub types are checked statically exactly as in a whole-program compile.
+(def xat-check-p17a-xao-xif2 (linker-bin comp td) (!fs !exec)
+  (let ((xd (xat-path-join td "p17a_xao_xif2"))
+        (rd "(def ok-err (th) !try (let ((r (xa-try th))) (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) (list 'err (at r 1)))))\n(def dyn-id (x) x)\n"))
+    (sys-mkdir xd)
+    (xat-first-err
+      (list
+        (xat-p17ovr-case linker-bin comp xd "n01-f64" (list (cons "u1.aln" "(type Real f64)\n")
+          (cons "u2.aln" "(struct Pt (x Real) (y Real))\n(def make-real-pt () -> Pt (make-pt 1.5 2.5))\n")
+          (cons "u3.aln" (cat rd "(def read-pt ((p Pt)) (match p ((Pt a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (read-pt (make-real-pt)))) (ok-err (lambda () (read-pt (dyn-id (vec '__struct_pt \"F\" \"S\")))))))\n")))
+          nil "((ok (1.5 2.5)) (err \"Runtime type error\\n\"))")
+        (xat-p17ovr-case linker-bin comp xd "n01-i64" (list (cons "u1.aln" "(type Num i64)\n")
+          (cons "u2.aln" "(struct Pair2 (x Num) (y Num))\n(def make-num-pair () -> Pair2 (make-pair2 1 2))\n")
+          (cons "u3.aln" (cat rd "(def read-p ((p Pair2)) (match p ((Pair2 a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (read-p (make-num-pair)))) (ok-err (lambda () (read-p (dyn-id (vec '__struct_pair2 \"F\" \"S\")))))))\n")))
+          nil "((ok (1 2)) (err \"Runtime type error\\n\"))")
+        (xat-p17ovr-case linker-bin comp xd "n01-one-field" (list (cons "u1.aln" "(type Score i64)\n")
+          (cons "u2.aln" "(struct Wrap (x Score))\n(def make-w () -> Wrap (make-wrap 7))\n")
+          (cons "u3.aln" "(def read-w ((w Wrap)) (match w ((Wrap a) (+ a 1))))\n(def main () (read-w (make-w)))\n"))
+          nil "8")
+        (xat-p17ovr-case linker-bin comp xd "n01-one-field-struct" (list (cons "u1.aln" "(struct Pt (x f64) (y f64))\n")
+          (cons "u2.aln" "(struct Hold (p Pt))\n(def mk-h () -> Hold (make-hold (make-pt 1.5 2.5)))\n")
+          (cons "u3.aln" "(def rd ((h Hold)) (match h ((Hold p) (pt-y p))))\n(def main () (rd (mk-h)))\n"))
+          nil "2.5")
+        (xat-p17ovr-case linker-bin comp xd "n02-self-struct" (list (cons "u1.aln" "(def get-i ((b (Box i64))) -> i64 (box-val b))\n")
+          (cons "u2.aln" "(struct (Box a) (val a))\n(def main () -> i64 (get-i \"nope\"))\n"))
+          t "argument to get-i expected struct:box, got str")
+        (xat-p17ovr-case linker-bin comp xd "n02-self-alias" (list (cons "u1.aln" "(def get-s ((s Score)) -> Score (+ s 1))\n")
+          (cons "u2.aln" "(type Score i64)\n(def main () -> i64 (get-s 41))\n"))
+          nil "42")
+        (xat-p17ovr-case linker-bin comp xd "n02-generic-struct" (list (cons "u1.aln" "(struct (Box a) (val a))\n")
+          (cons "u2.aln" "(def get-i ((b (Box i64))) -> i64 (box-val b))\n")
+          (cons "u3.aln" "(def main () -> i64 (get-i \"nope\"))\n"))
+          t "argument to get-i expected struct:box, got str")
+        (xat-p17ovr-case linker-bin comp xd "n02-param-alias" (list (cons "u1.aln" "(type (MyFn a) (fn (a) a))\n")
+          (cons "u2.aln" "(def call-f ((f (MyFn i64))) -> i64 (funcall f 1))\n")
+          (cons "u3.aln" "(def main () -> i64 (call-f 42))\n"))
+          t "argument to call-f expected fn, got i64")
+        (xat-p17ovr-case linker-bin comp xd "n02-ret-alias" (list (cons "u1.aln" "(type (MyL a) (list a))\n")
+          (cons "u2.aln" "(def mk () -> (MyL i64) (list 1))\n")
+          (cons "u3.aln" "(def main () -> str (car (mk)))\n"))
+          t "return expected str, got i64")
+        (xat-p17ovr-case linker-bin comp xd "n02-zero-arity-alias" (list (cons "u1.aln" "(type Score i64)\n")
+          (cons "u2.aln" "(def inc-score ((s Score)) -> Score (+ s 1))\n")
+          (cons "u3.aln" "(def main () -> i64 (inc-score 41))\n"))
+          nil "42")
+        (xat-p17ovr-case linker-bin comp xd "br04-fn-alias-f64" (list (cons "u1.aln" "(type Real f64)\n")
+          (cons "u2.aln" "(def real (x) x)\n(struct Pt (x Real) (y Real))\n(def mk-pt-dyn (a b) (make-pt a b))\n")
+          (cons "u3.aln" (cat rd "(def rd-pt ((p Pt)) (match p ((Pt a b) (list a b))))\n(def main () !try (list (ok-err (lambda () (rd-pt (make-pt 1.5 2.5)))) (ok-err (lambda () (rd-pt (dyn-id (vec '__struct_pt \"FORGED\" \"BAD\")))))))\n")))
+          nil "((ok (1.5 2.5)) (err \"Runtime type error\\n\"))")
+        (xat-p17ovr-case linker-bin comp xd "br04-fn-alias-one-field" (list (cons "u1.aln" "(type Score i64)\n")
+          (cons "u2.aln" "(def score (x) x)\n(struct Wrap (x Score))\n(def mk-w () -> Wrap (make-wrap 42))\n")
+          (cons "u3.aln" "(def main () -> i64 (match (mk-w) ((Wrap x) x)))\n"))
+          nil "42")
+        (xat-p17ovr-case linker-bin comp xd "br01-gen-stub-any" (list (cons "u1.aln" "(def (id a) ((x a)) -> a x)\n")
+          (cons "u2.aln" "(def dyn-box () -> any 42)\n(def take-str ((s str)) -> i64 (string-length s))\n(def main () -> i64 (let ((v (id (dyn-box)))) (if (stringp v) (take-str v) 0)))\n"))
+          nil "0")
+        (xat-p17ovr-case linker-bin comp xd "br02-ret-refinement" (list (cons "u1.aln" "(def my-ok (x) (> x 0))\n(def f ((x i64)) -> (i64 (my-ok x)) (+ x 1))\n")
+          (cons "u2.aln" "(def main () -> i64 (f 41))\n"))
+          nil "42")
+        (xat-p17ovr-case linker-bin comp xd "ar04-reserved-private" (list (cons "u1.aln" "(def main () (pvec-len (pvec-push (pvec-empty) 1)))\n")
+          (cons "u2.aln" "(def xa-pvec-len (pv) 1000)\n"))
+          t "Reserved internal name: xa-pvec-len")
+        (let* ((src (xat-path-join xd "br06_src.aln"))
+               (trail (xat-path-join xd "br06_items.aln"))
+               (_w1 (write-file src "(type Real f64)\n(struct Pt (x Real))\n"))
+               (_w2 (write-file trail "((xif-meta (__xa_type_meta \"real\" 0 nil f64)))\n(trailing-junk 1 2 3)\n")))
+          (xat-expect-fail-tokens (list comp "--call" "xa-xao-iface-with" "--aln-file-arg" src "--aln-file-arg" trail "--raw")
+            (list "Malformed XAO extforms") "Phase17A-xao-br06-trailing-extforms"))))))
+
+;; Phase 17 standard-library checks: let-ok in a Wave-2 typed module (N-11), (import result_io) under restricted
+;; --caps (N-12), and lib/result.aln immune to user pvec-len / try-parse-lisp overrides (N-13).
+(def xat-check-p17-neon-lib (cfg cli-bin comp td) (!fs !exec)
+  (let* ((dir (get cfg "dir"))
+         (libd (if (equal dir "src") "lib" (xat-path-join dir "../lib")))
+         (lok (xat-path-join td "p17_letok_typed.aln"))
+         (rio (xat-path-join td "p17_result_io_caps.aln"))
+         (rhj (xat-path-join td "p17_result_hijack.aln"))
+         (rio-bad (xat-path-join td "p17_result_io_caps_bad.aln"))
+         (rio-ty (xat-path-join td "p17_result_io_types.aln"))
+         (_wty (write-file rio-ty "(import result)\n(import result_io)\n(def main () (!fs-ro !try) (try-read-file 12345))\n")))
+    (write-file lok
+      (cat "(import result)\n(import macros)\n(def mk-l ((x i64)) -> (list i64) (list x))\n"
+           "(def main () (list (let-ok ((x (cons 'ok 42))) (cons 'ok (+ x 1))) (let-ok ((y (vec 'err \"e\"))) y)))\n"))
+    (write-file rio
+      (cat "(import result)\n(import result_io)\n"
+           "(def main () !try (list (err-p (try-result (lambda () (/ 1 0)))) (ok-val (try-result (lambda () 7)))))\n"))
+    (write-file rio-bad
+      (cat "(import result)\n(import result_io)\n"
+           "(def main () (!fs-ro !try) (err-p (try-read-file \"/nonexistent/alien-p17\")))\n"))
+    (write-file rhj
+      (cat "(import result)\n(def pvec-len (pv) 1000)\n(def try-parse-lisp (s) (vec 'ok 'hijacked))\n"
+           "(def main () !try (let ((pv (pvec-push (pvec-empty) 42))) "
+           "(list (none-p (pvec-get-opt pv 5)) (option-unwrap-or (pvec-get-opt pv 0) 0) "
+           "(ok-val (parse-lisp-result \"(+ 1 2)\")) (pvec-len pv))))\n"))
+    (xat-first-err
+      (list
+        (xat-expect-ok-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--file" lok "--run" "main")
+          (list "((ok . 43) #(err \"e\"))") "Phase17 N-11 let-ok in a typed module")
+        (xat-expect-ok-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--caps" "try" "--file" rio "--run" "main")
+          (list "(t 7)") "Phase17 N-12 (import result_io) under --caps try")
+        (xat-expect-ok-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--caps" "fs-ro,try" "--file" rio "--run" "main")
+          (list "(t 7)") "Phase17 N-12 (import result_io) under --caps fs-ro,try")
+        (xat-expect-ok-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--caps" "fs-ro,try" "--file" rio-bad "--run" "main")
+          (list "t") "Phase17 N-12 try-read-file under --caps fs-ro,try")
+        (xat-expect-fail-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--caps" "try" "--file" rio-bad "--run" "main")
+          (list "Capability error") "Phase17 N-12 try-read-file still needs fs-ro at the call site")
+        (xat-expect-ok-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--file" rhj "--run" "main")
+          (list "(t 42 ((+ 1 2)) 1000)") "Phase17 N-13 lib/result immune to user pvec-len/try-parse-lisp")
+        (xat-expect-fail-tokens (list cli-bin "--compiler" comp "--lib-dir" libd "--file" rio-ty "--run" "main")
+          (list "let binding expected str, got i64") "Phase17 N-12 result_io macros keep static argument types")))))
 
 ;; Return the Phase 17E pure-concurrency fixture (`pmap`, `pmap-vec`, `pfold`, `par-let`, lazy `future`/`force`, nested arena, traps, parallel AVX2).
 (def xat-p16e-src ()
@@ -12120,6 +12228,8 @@
               (list (xat-check-p16a cli-bin comp td)
                     (xat-check-p16a-xao linker-bin comp td)
                     (xat-check-p17a-xao-ovr linker-bin comp td)
+                    (xat-check-p17a-xao-xif2 linker-bin comp td)
+                    (xat-check-p17-neon-lib cfg cli-bin comp td)
                     (xat-check-p16b comp td)
                     (xat-check-p16c cli-bin comp linker-bin td)
                     (xat-check-p16d cli-bin comp td)
@@ -12127,7 +12237,7 @@
     (if (null e)
       (progn
         (print (cat "  [PASS] Phase 17 (" (str (xat-ms-since t0)) " ms): "
-                    "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
+                    "!unique(7 types+FBIP+10 rejects+xao+xao-stdlib-override/transitive-alias)+xao-iface-phase2(N-01/N-02)+lib(let-ok typed/result_io caps/result hijack)+with-arena(200-iter reset/GC64K-evac/depth64-65/wsym-intern/unwind/catch1709-1710/sandbox(mem/or10/ast))+"
                     "pure-by-default/!caps/!dyn/xao2(pos+dyn+18 rejects)+recv-match(:when/after0-25/FIFO/ADT/--caps actors)+"
                     "pure-conc(pmap-zc/pmap-vec/pfold/par-let/fut/avx2-par/par-cg) OK"))
         nil)

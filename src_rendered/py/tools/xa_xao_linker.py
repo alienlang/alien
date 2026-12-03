@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 610 fns, 0 structs | 163 effectful]
+# [Alien pure view (python) | 628 fns, 0 structs | 166 effectful]
 # effects: sys-exec=31, spawn=7, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2695,6 +2695,20 @@ def xal_pack_ext_cands_loop(keys: XalStrList, defuns: XalIntMap, ldefuns: XalInt
         else:
             return xal_pack_ext_cands_loop(tail(keys), defuns, ldefuns, mod_raw, top_refs, cons(k, cons(bytes_u32(al_len(k)), acc)))
 
+# Pack referenced symbols pruned by local defuns/module-locals so XIF meta lookup still sees sibling type names.
+def xal_pack_pruned_refs_loop(keys: XalStrList, defuns: XalIntMap, ldefuns: XalIntMap, mod_raw: XalStrSet, top_refs: XalStrSet, acc: XalStrList) -> str:
+    if (keys is None):
+        if (acc is None):
+            return ""
+        else:
+            return bytes_concat(reverse(acc))
+    else:
+        k = head(keys)
+        if ((k in defuns) or (k in ldefuns) or ((k in mod_raw) and (not (k in top_refs)))):
+            return xal_pack_pruned_refs_loop(tail(keys), defuns, ldefuns, mod_raw, top_refs, cons(k, cons(bytes_u32(al_len(k)), acc)))
+        else:
+            return xal_pack_pruned_refs_loop(tail(keys), defuns, ldefuns, mod_raw, top_refs, acc)
+
 # Pack external module import names (excluding inline-defined modules) into binary records.
 def xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrList) -> str:
     if (keys is None):
@@ -2709,9 +2723,9 @@ def xal_pack_imports_loop(keys: XalStrList, self_mods: XalStrSet, acc: XalStrLis
         else:
             return xal_pack_imports_loop(tail(keys), self_mods, cons(k, cons(bytes_u32(al_len(k)), acc)))
 
-# Compact cached signature summary vec (10 slots — top-ord, ext-cands, imports, decls-h16, uniq-bin & cap-bin):
-# 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin
-# Scan a source file inside a temporary arena and pack its 10-slot XSG7 cached signature summary vector.
+# Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+# 0:size 1:mtime 2:src-hash16 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+# Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
 def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     # with-arena
     sig = xal_scan_sigs(src)
@@ -2727,12 +2741,14 @@ def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     cbin_caps = xal_pack_u64_map(al_at(sig, 9))
     has_std = (al_bool(("xa-std-parse-lisp" in defuns)) or al_bool(("xa-std-parse-lisp" in ldefuns)))
     tbin = xal_pack_top_ord_loop(top_ord, None)
-    cbin = xal_pack_ext_cands_loop(xal_sort_str_list(map_keys(refs)), defuns, ldefuns, mod_raw, al_at(sig, 10), None)
+    ref_keys = xal_sort_str_list(map_keys(refs))
+    cbin = xal_pack_ext_cands_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None)
+    pbin = xal_pack_pruned_refs_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None)
     ibin = xal_pack_imports_loop(xal_sort_str_list(map_keys(imports)), self_mods, None)
-    return [sz, mt, hash16, has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps]
+    return [sz, mt, hash16, has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps, pbin]
 
-# Binary Sig Cache (_sigs_v6.bin, magic "XSG7": zero-decode-loop O(1) entry slicing!)
-# Serialize sorted signature cache map entries into the XSG7 binary blob.
+# Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
+# Serialize sorted signature cache map entries into the XSG8 binary blob.
 def xal_enc_sig_entries(keys: XalStrList, cmap: XalVecMap, acc: XalStrList) -> str:
     if (keys is None):
         return bytes_concat(reverse(acc))
@@ -2749,6 +2765,7 @@ def xal_enc_sig_entries(keys: XalStrList, cmap: XalVecMap, acc: XalStrList) -> s
         dbin = al_at(ent, 7)
         ubin = al_at(ent, 8)
         cpbin = al_at(ent, 9)
+        pbin = al_at(ent, 10)
         a1 = cons(p, cons(bytes_u32(al_len(p)), acc))
         __th_1 = cons(bytes_u32(hstd), cons(h16, cons(bytes_u64(mt), cons(bytes_u64(sz), a1))))
         __th_2 = cons(bytes_u32(al_len(tbin)), __th_1)
@@ -2763,71 +2780,77 @@ def xal_enc_sig_entries(keys: XalStrList, cmap: XalVecMap, acc: XalStrList) -> s
         __th_11 = cons(ubin, __th_10)
         __th_12 = cons(bytes_u32(al_len(cpbin)), __th_11)
         __th_13 = cons(cpbin, __th_12)
-        return xal_enc_sig_entries(tail(keys), cmap, __th_13)
+        __th_14 = cons(bytes_u32(al_len(pbin)), __th_13)
+        __th_15 = cons(pbin, __th_14)
+        return xal_enc_sig_entries(tail(keys), cmap, __th_15)
 
-# Atomically write and HMAC-sign the _sigs_v6.bin (XSG7) signature cache file.
+# Atomically write and HMAC-sign the _sigs_v8.bin (XSG8) signature cache file.
 # !caps: (!io !fs)
 def xal_save_sig_cache(key: str, cache_path: str, cmap: XalVecMap) -> bool:
     keys = xal_sort_str_list(map_keys(cmap))
-    hdr = [bytes_u32(xal_list_len(keys)), "XSG7"]
+    hdr = [bytes_u32(xal_list_len(keys)), "XSG8"]
     blob = xal_enc_sig_entries(keys, cmap, hdr)
     return xal_atomic_write_auth(key, blob, cache_path, 420, "sigs")
 
-# Decode XSG7 binary signature cache entries into a path->summary-vector map with strict bounds checking.
+# Decode XSG8 binary signature cache entries into a path->summary-vector map with strict bounds checking.
 def xal_dec_sig_entries(buf: str, pos: int, n: int, rem: int, cmap: XalUniqVecMap) -> XalUniqVecMap:
     if (rem <= 0):
         if al_num_eq(pos, n):
             return cmap
         else:
-            raise RuntimeError("Trailing bytes in XSG7 sig cache")
+            raise RuntimeError("Trailing bytes in XSG8 sig cache")
     elif (pos >= n):
-        raise RuntimeError("Truncated XSG7 sig cache")
+        raise RuntimeError("Truncated XSG8 sig cache")
     else:
         p, p1 = xal_read_str_at(buf, pos)
         sz = xal_read_u64_at(buf, p1)
         mt = xal_read_u64_at(buf, al_wrap((p1 + 8)))
-        h16 = xal_read_slice_at(buf, al_wrap((p1 + 16)), 64, "XSG7 hash16")
+        h16 = xal_read_slice_at(buf, al_wrap((p1 + 16)), 64, "XSG8 hash16")
         hstd = al_bool((not al_num_eq(xal_read_u32_at(buf, al_wrap((p1 + 80))), 0)))
         tl = xal_read_u32_at(buf, al_wrap((p1 + 84)))
         t0 = al_wrap((p1 + 88))
-        tbin = xal_read_slice_at(buf, t0, tl, "XSG7 top-ord")
+        tbin = xal_read_slice_at(buf, t0, tl, "XSG8 top-ord")
         t1 = al_wrap((t0 + tl))
         cl = xal_read_u32_at(buf, t1)
         c0 = al_wrap((t1 + 4))
-        cbin = xal_read_slice_at(buf, c0, cl, "XSG7 ext-cands")
+        cbin = xal_read_slice_at(buf, c0, cl, "XSG8 ext-cands")
         c1 = al_wrap((c0 + cl))
         il = xal_read_u32_at(buf, c1)
         i0 = al_wrap((c1 + 4))
-        ibin = xal_read_slice_at(buf, i0, il, "XSG7 imports")
+        ibin = xal_read_slice_at(buf, i0, il, "XSG8 imports")
         i1 = al_wrap((i0 + il))
         dl = xal_read_u32_at(buf, i1)
         d0 = al_wrap((i1 + 4))
-        dbin = xal_read_slice_at(buf, d0, dl, "XSG7 decls")
+        dbin = xal_read_slice_at(buf, d0, dl, "XSG8 decls")
         d1 = al_wrap((d0 + dl))
         ul = xal_read_u32_at(buf, d1)
         u0 = al_wrap((d1 + 4))
-        ubin = xal_read_slice_at(buf, u0, ul, "XSG7 uniqs")
+        ubin = xal_read_slice_at(buf, u0, ul, "XSG8 uniqs")
         u1 = al_wrap((u0 + ul))
         cpl = xal_read_u32_at(buf, u1)
         cp0 = al_wrap((u1 + 4))
-        cpbin = xal_read_slice_at(buf, cp0, cpl, "XSG7 caps")
+        cpbin = xal_read_slice_at(buf, cp0, cpl, "XSG8 caps")
         cp1 = al_wrap((cp0 + cpl))
-        return xal_dec_sig_entries(buf, cp1, n, al_wrap((rem - 1)), map_put(cmap, p, [sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin]))
+        pl = xal_read_u32_at(buf, cp1)
+        p0 = al_wrap((cp1 + 4))
+        pbin = xal_read_slice_at(buf, p0, pl, "XSG8 pruned-refs")
+        p2 = al_wrap((p0 + pl))
+        return xal_dec_sig_entries(buf, p2, n, al_wrap((rem - 1)), map_put(cmap, p, [sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin]))
 
-# Authenticate via HMAC-SHA256 and decode the XSG7 signature cache, returning an empty map on miss.
+# Authenticate via HMAC-SHA256 and decode the XSG8 signature cache, returning an empty map on miss.
 # !caps: (!fs-ro !try)
 def xal_load_sig_cache(key: str, cache_path: str) -> XalVecMap:
     buf = xal_read_authentic(key, cache_path)
     if (buf is None):
         return {}
     elif (al_len(buf) < 8):
-        raise RuntimeError("Truncated XSG7 sig cache header")
-    elif (not al_truthy(string_eq_at(buf, 0, "XSG7"))):
-        raise RuntimeError("Invalid XSG7 sig cache header")
+        raise RuntimeError("Truncated XSG8 sig cache header")
+    elif (not al_truthy(string_eq_at(buf, 0, "XSG8"))):
+        raise RuntimeError("Invalid XSG8 sig cache header")
     else:
         cnt = xal_read_u32_at(buf, 4)
         if ((cnt < 0) or (cnt > 1000000)):
-            raise RuntimeError("Invalid XSG7 sig cache entry count")
+            raise RuntimeError("Invalid XSG8 sig cache entry count")
         else:
             return xal_dec_sig_entries(buf, 8, al_len(buf), cnt, {})
 
@@ -4949,7 +4972,7 @@ def xal_scan_matching_source_with(job, src_map):
     else:
         return xal_scan_summary(source, al_at(job, 2), al_at(job, 3), al_at(job, 4))
 
-# Verify a job's source file has not changed and run the signature scanner to build its XSG7 summary.
+# Verify a job's source file has not changed and run the signature scanner to build its XSG8 summary.
 # !caps: (!fs-ro !try)
 def xal_scan_matching_source(job: list[Any]):
     return xal_scan_matching_source_with(job, None)
@@ -5129,11 +5152,13 @@ def xal_compile_one_xao(cmd: XalStrList, out_xao2: str, label: str, cache_dir: s
     return xal_compile_one_xao_nt(cmd, out_xao2, label, cache_dir, tag, key, str(sys_time_ns()))
 
 # Compile job vec (7 slots): #(kind arg1 arg2 arg3 arg4 out-xao2 sort-size)
-# Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface, and atomically write an HMAC-signed .xif file.
+# Execute an 'iface' job: TOCTOU-verify source, run xa-xao-iface (or, when slot 3 carries phase-2 sibling
+# `(xif-meta ...)` items, xa-xao-iface-with), and atomically write an HMAC-signed .xif file.
 # !caps: (!io !fs !exec)
 def xal_exec_iface_job_nt(job: list[Any], ts: str):
     comp = al_at(job, 1)
     src_path = al_at(job, 2)
+    items = al_at(job, 3)
     meta = al_at(job, 4)
     out = al_at(job, 5)
     cdir = al_at(meta, 0)
@@ -5142,14 +5167,20 @@ def xal_exec_iface_job_nt(job: list[Any], ts: str):
     source = xal_read_matching_source_notry(src_path, al_at(meta, 2))
     suffix = ("i" + str(idx) + "_" + ts + ".aln")
     src_tmp = xal_path_join(cdir, (".tmp_isrc_" + suffix))
+    itm_tmp = xal_path_join(cdir, (".tmp_iitm_" + suffix))
     out_tmp = xal_path_join(cdir, (".tmp_xif_" + suffix))
     if (source is None):
         return ("Source changed during XAO build: " + orig_path)
     else:
         bytes_write_file(source, src_tmp, 420)
-        res = sys_exec([comp, "--call", "xa-xao-iface", "--aln-file-arg", src_tmp, "--raw", "--out", out_tmp], "")
+        if al_truthy(items):
+            bytes_write_file(items, itm_tmp, 420)
+        argv = ([comp, "--call", "xa-xao-iface-with", "--aln-file-arg", src_tmp, "--aln-file-arg", itm_tmp, "--raw", "--out", out_tmp] if al_truthy(items) else [comp, "--call", "xa-xao-iface", "--aln-file-arg", src_tmp, "--raw", "--out", out_tmp])
+        res = sys_exec(argv, "")
         rc = head(res)
         sys_unlink(src_tmp)
+        if al_truthy(items):
+            sys_unlink(itm_tmp)
         if (not al_num_eq(rc, 0)):
             sys_unlink(out_tmp)
             return bytes_concat(["Compiler failed for ", orig_path, " (interface, rc=", str(rc), "):\nstdout: ", xal_tail_str(head(tail(res)), 800), "\nstderr: ", xal_tail_str(nth(2, res), 800)])
@@ -5274,6 +5305,7 @@ def xal_cleanup_job_tmps(job: list[Any], ts: str):
         idx = al_at(meta, 1)
         suffix = ("i" + str(idx) + "_" + ts + ".aln")
         sys_unlink(xal_path_join(cdir, (".tmp_isrc_" + suffix)))
+        sys_unlink(xal_path_join(cdir, (".tmp_iitm_" + suffix)))
         sys_unlink(xal_path_join(cdir, (".tmp_xif_" + suffix)))
         return xal_cleanup_atomic_tmps(out, ("xif" + str(idx)), ts)
     elif al_eq(kind, sym("mexp")):
@@ -5408,9 +5440,9 @@ def xal_load_xao2_seq(key, paths, verified_raws, acc):
 def xal_plan_file_name() -> str:
     return "_plan_v2.bin"
 
-# Return the default x86-64 binary signature cache filename (_sigs_v7.bin).
+# Return the default x86-64 binary signature cache filename (_sigs_v8.bin).
 def xal_sig_file_name() -> str:
-    return "_sigs_v7.bin"
+    return "_sigs_v8.bin"
 
 # Return the target-qualified binary plan cache filename so x86-64 and AArch64 caches stay isolated.
 def xal_plan_file_name_for(target) -> str:
@@ -5422,9 +5454,9 @@ def xal_plan_file_name_for(target) -> str:
 # Return the target-qualified binary signature cache filename for the active target architecture.
 def xal_sig_file_name_for(target) -> str:
     if ((target is None) or al_equal(target, "x86_64-linux")):
-        return "_sigs_v7.bin"
+        return "_sigs_v8.bin"
     else:
-        return ("_sigs_v7_" + target + ".bin")
+        return ("_sigs_v8_" + target + ".bin")
 
 # Derive the compiler coherence key by SHA-256 hashing the format tag, target, and SHA-256 of compiler binary bytes (zero 16 MiB copy).
 def xal_compiler_cache_key(target: str, comp_bytes: str) -> str:
@@ -6265,6 +6297,185 @@ def xal_xif_load_all(xps, secret, idx, acc):
                 else:
                     return xal_xif_load_all(tail(xps), secret, al_wrap((idx + 1)), map_put(acc, idx, rec))
 
+# Test whether `s` occurs in a list of strings (used to skip a generic struct/data's own type parameters).
+def xal_xif_str_in_list(s: str, xs) -> bool:
+    if (not pairp(xs)):
+        return None
+    elif (stringp(head(xs)) and al_equal(s, head(xs))):
+        return True
+    else:
+        return xal_xif_str_in_list(s, tail(xs))
+
+# Test whether trigger owner list `idxs` includes any sibling unit index other than `self`.
+def xal_xif_has_sib_idx(idxs: XalIntList, self: int) -> bool:
+    if (idxs is None):
+        return None
+    elif (not al_num_eq(head(idxs), self)):
+        return True
+    else:
+        return xal_xif_has_sib_idx(tail(idxs), self)
+
+# Test whether any non-type-parameter symbol in `syms` triggers a sibling unit's metas in `tmap`.
+def xal_xif_syms_hit_sib(syms: XalStrList, tparams, self: int, tmap: dict[str, XalIntList]) -> bool:
+    if (syms is None):
+        return None
+    else:
+        tok = head(syms)
+        if ((not al_truthy(xal_xif_str_in_list(tok, tparams))) and al_truthy(xal_xif_has_sib_idx(xal_xif_trig_idxs(tok, tmap), self))):
+            return True
+        else:
+            return xal_xif_syms_hit_sib(tail(syms), tparams, self, tmap)
+
+# Find the byte index of the last `/` in `s` (or -1 when absent) to derive generated constructor names.
+def xal_xif_last_slash(s: str, i: int, n: int, last: int) -> int:
+    if (i >= n):
+        return last
+    else:
+        return xal_xif_last_slash(s, al_wrap((i + 1)), n, (i if al_num_eq(al_at(s, i), 47) else last))
+
+# Derive the generated constructor name (`make-<s>` or `<mod>/make-<s>`) for struct name `nstr`.
+def xal_xif_struct_ctor_name(nstr: str) -> str:
+    sl = xal_xif_last_slash(nstr, 0, al_len(nstr), -1)
+    if (sl < 0):
+        return ("make-" + nstr)
+    else:
+        return (al_sub(nstr, 0, al_wrap((sl + 1))) + "make-" + al_sub(nstr, al_wrap((sl + 1)), al_len(nstr)))
+
+# Find the 2-arity constructor stub text for `ctor` in a unit's parsed XIF1 `S` records, or nil.
+def xal_xif_find_ctor2_stub(sigs: XalVecList, ctor: str):
+    if (sigs is None):
+        return None
+    else:
+        sg = head(sigs)
+        if (al_equal(al_at(sg, 0), ctor) and al_num_eq(al_at(sg, 1), 2)):
+            return al_at(sg, 2)
+        else:
+            return xal_xif_find_ctor2_stub(tail(sigs), ctor)
+
+# Detect a 1-field struct `(struct S (x T))` that phase 1 misparsed as 2 untyped fields because `T` is a sibling type:
+# its generated 2-arg constructor stub `(def make-s (x t) ...)` carries the candidate type name `t` as its 2nd param.
+def xal_xif_one_field_hit_sib(nstr: str, sigs: XalVecList, tparams, self: int, tmap: dict[str, XalIntList]) -> bool:
+    stub = xal_xif_find_ctor2_stub(sigs, xal_xif_struct_ctor_name(nstr))
+    if (stub is None):
+        return None
+    else:
+        r = try_parse_lisp(stub)
+        if (not al_eq(al_at(r, 0), sym("ok"))):
+            return None
+        else:
+            fs = al_at(r, 1)
+            f = (head(fs) if pairp(fs) else None)
+            ps = (nth(2, f) if (pairp(f) and pairp(tail(f)) and pairp(tail(tail(f)))) else None)
+            p2 = (head(tail(ps)) if (pairp(ps) and pairp(tail(ps))) else None)
+            if (symbolp(p2) and (not (p2 is None))):
+                tok = string_downcase(str(p2))
+                return (xal_xif_has_sib_idx(xal_xif_trig_idxs(tok, tmap), self) if (not al_truthy(xal_xif_str_in_list(tok, tparams))) else None)
+            else:
+                return None
+
+# Test whether one `__xa_struct_meta` or `__xa_data_meta` string references any sibling meta trigger in `tmap`.
+def xal_xif_sd_meta_needs_p(m: str, sigs: XalVecList, self: int, tmap: dict[str, XalIntList]) -> bool:
+    if al_truthy(string_eq_at(m, 0, "(__xa_struct_meta")):
+        r = try_parse_lisp(m)
+        if (not al_eq(al_at(r, 0), sym("ok"))):
+            return True
+        else:
+            fs = al_at(r, 1)
+            f = (head(fs) if pairp(fs) else None)
+            nstr = (nth(1, f) if (pairp(f) and pairp(tail(f)) and stringp(nth(1, f))) else "")
+            nf = (nth(2, f) if (pairp(f) and pairp(tail(tail(f))) and numberp(nth(2, f))) else 0)
+            ftypes = (nth(3, f) if (pairp(f) and pairp(tail(tail(tail(f))))) else None)
+            rawftypes = (nth(5, f) if (pairp(f) and pairp(tail(tail(tail(tail(tail(f))))))) else None)
+            tparams = (nth(6, f) if (pairp(f) and pairp(tail(tail(tail(tail(tail(tail(f)))))))) else None)
+            if al_truthy(xal_xif_syms_hit_sib(xal_xif_syms_loop([rawftypes], None), tparams, self, tmap)):
+                return True
+            else:
+                return (((xal_xif_one_field_hit_sib(nstr, sigs, tparams, self, tmap) if al_equal(rawftypes, [0, 0]) else None) if al_equal(ftypes, [0, 0]) else None) if al_num_eq(nf, 2) else None)
+    elif al_truthy(string_eq_at(m, 0, "(__xa_data_meta")):
+        r = try_parse_lisp(m)
+        if (not al_eq(al_at(r, 0), sym("ok"))):
+            return True
+        else:
+            fs = al_at(r, 1)
+            f = (head(fs) if pairp(fs) else None)
+            tparams = (nth(5, f) if (pairp(f) and pairp(tail(tail(tail(tail(tail(f))))))) else None)
+            rawvars = (nth(6, f) if (pairp(f) and pairp(tail(tail(tail(tail(tail(tail(f)))))))) else None)
+            return xal_xif_syms_hit_sib(xal_xif_syms_loop([rawvars], None), tparams, self, tmap)
+    else:
+        return None
+
+# Scan a unit's phase-1 metas to decide whether any own struct/data meta depends on a sibling meta trigger.
+def xal_xif_sd_needs_refine_loop(metas: XalStrList, sigs: XalVecList, self: int, tmap: dict[str, XalIntList]) -> bool:
+    if (metas is None):
+        return None
+    elif al_truthy(xal_xif_sd_meta_needs_p(head(metas), sigs, self, tmap)):
+        return True
+    else:
+        return xal_xif_sd_needs_refine_loop(tail(metas), sigs, self, tmap)
+
+# Gate interface phase 2: true only when unit `self` defines a struct/data whose field types mention a sibling trigger.
+def xal_xif_sd_needs_refine_p(self: int, rec: list[Any], ictx: list[Any]) -> bool:
+    return xal_xif_sd_needs_refine_loop(al_at(rec, 1), al_at(rec, 2), self, al_at(ictx, 1))
+
+# Plan interface phase 2: for each unit whose own struct/data metas reference a sibling trigger, reuse the cached
+# refined interface keyed by its header key + sibling meta items, or queue an 'iface job carrying the items.
+# Returns (values jobs plan) where plan is a list of (idx . ('hit . text)) / (idx . ('miss . path)).
+# !caps: (!fs-ro !try)
+def xal_xif_refine_plan(idx, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, jobs, plan):
+    if (paths is None):
+        return (reverse(jobs), reverse(plan))
+    else:
+        rec = imap.get(idx)
+        sum_2 = head(sums)
+        items = (xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx) if (al_truthy(rec) and al_truthy(xal_xif_sd_needs_refine_p(idx, rec, ictx))) else "")
+        if al_num_eq(al_len(items), 0):
+            return xal_xif_refine_plan(al_wrap((idx + 1)), imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, jobs, plan)
+        else:
+            p = head(paths)
+            h16 = head(hashes)
+            cached_src = (src_map.get(idx) if al_truthy(src_map) else None)
+            src = (cached_src if al_truthy(cached_src) else xal_read_matching_source(p, h16))
+            hkey, _may = xal_iface_header_key(src, h16)
+            xp = xal_xif_path(cache_dir, comp_key, xal_hash16_multi(["xifr1", hkey, items]))
+            txt = xal_read_authentic(secret, xp)
+            if al_truthy(txt):
+                return xal_xif_refine_plan(al_wrap((idx + 1)), imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, jobs, cons(cons(idx, cons(sym("hit"), txt)), plan))
+            else:
+                return xal_xif_refine_plan(al_wrap((idx + 1)), imap, ictx, tail(sums), tail(orig_paths), tail(paths), tail(hashes), tail(sizes), comp_key, cache_dir, compiler_bin, secret, src_map, cons([sym("iface"), compiler_bin, p, items, [cache_dir, idx, h16, head(orig_paths)], xp, head(sizes), secret], jobs), cons(cons(idx, cons(sym("miss"), xp)), plan))
+
+# Parse every planned refined interface (authenticating misses just written) into the index->interface map.
+# !caps: (!fs-ro !try)
+def xal_xif_refine_load(plan, imap, secret):
+    if (plan is None):
+        return (imap, None)
+    else:
+        idx = head(head(plan))
+        ent = tail(head(plan))
+        txt = (tail(ent) if al_eq(head(ent), sym("hit")) else xal_read_authentic(secret, tail(ent)))
+        if (txt is None):
+            return (None, ("Cannot read refined module interface: " + tail(ent)))
+        else:
+            rec, perr = xal_xif_parse(txt)
+            if al_truthy(perr):
+                return (None, (perr + ": refined interface"))
+            else:
+                return xal_xif_refine_load(tail(plan), map_put(imap, idx, rec), secret)
+
+# Interface phase 2 (N-01/N-02): a unit's isolated interface parses its struct/data fields without sibling `type`
+# aliases or struct names, while its compile sees them; re-derive such interfaces with exactly the sibling metas
+# the unit's compile receives so dependents get the same raw-f64/raw-i64 layout and single-field arity.
+# !caps: (!io !fs !exec !actors !try)
+def xal_xif_refine(imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, nw):
+    jobs, plan = xal_xif_refine_plan(0, imap, ictx, sums, orig_paths, paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, src_map, None, None)
+    if (plan is None):
+        return (imap, None)
+    else:
+        jerr = xal_run_compile_jobs(jobs, nw)
+        if al_truthy(jerr):
+            return (None, jerr)
+        else:
+            return xal_xif_refine_load(plan, imap, secret)
+
 # Ensure every module's interface exists (compile misses in parallel) and load them: (values imap err)
 # !caps: (!io !fs !exec !actors !try)
 def xal_ensure_ifaces(orig_paths: XalStrList, paths: XalStrList, hashes: XalStrList, sizes: XalIntList, comp_key: str, cache_dir: str, compiler_bin: str, secret: str, workers: int):
@@ -6425,13 +6636,29 @@ def xal_xif_add_sig_names(names: XalStrList, self: int, smap: XalVecMap, sigs: X
     else:
         return xal_xif_add_sig_names(tail(names), self, smap, xal_xif_add_sig(head(names), self, smap, sigs))
 
+# Look up unit indices triggered by `tok` (also matching the base type name when `tok` carries a `!` uniqueness prefix).
+def xal_xif_trig_idxs(tok: str, tmap: dict[str, XalIntList]) -> XalIntList:
+    hit = al_map_get_or(tmap, tok, None)
+    if ((hit is None) and (al_len(tok) > 1) and al_num_eq(al_at(tok, 0), 33)):
+        return al_map_get_or(tmap, al_sub(tok, 1, al_len(tok)), None)
+    else:
+        return hit
+
 # Scan a unit's external candidate tokens to find which sibling XIF1 metas and typed signatures it depends on.
 def xal_xif_scan_cands(cbin: str, pos: int, n: int, self: int, ictx: list[Any], mods: XalIdxSet, sigs: XalStrSet) -> list[Any]:
     if (pos >= n):
         return [mods, sigs]
     else:
         tok, np = xal_read_str_at(cbin, pos)
-        return xal_xif_scan_cands(cbin, np, n, self, ictx, xal_xif_add_idxs(al_map_get_or(al_at(ictx, 1), tok, None), self, mods), xal_xif_add_sig(tok, self, al_at(ictx, 2), sigs))
+        return xal_xif_scan_cands(cbin, np, n, self, ictx, xal_xif_add_idxs(xal_xif_trig_idxs(tok, al_at(ictx, 1)), self, mods), xal_xif_add_sig(tok, self, al_at(ictx, 2), sigs))
+
+# Scan locally-defined symbol tokens against the XIF1 trigger map only so sibling type/struct/data metas stay visible.
+def xal_xif_scan_meta_trigs(pbin: str, pos: int, n: int, self: int, tmap: dict[str, XalIntList], mods: XalIdxSet) -> XalIdxSet:
+    if (pos >= n):
+        return mods
+    else:
+        tok, np = xal_read_str_at(pbin, pos)
+        return xal_xif_scan_meta_trigs(pbin, np, n, self, tmap, xal_xif_add_idxs(xal_xif_trig_idxs(tok, tmap), self, mods))
 
 # Scan a unit's imported module names to include their 'mod:<m>' metadata triggers and exported XIF1 signatures.
 def xal_xif_scan_imports(ibin: str, pos: int, n: int, self: int, ictx: list[Any], mods: XalIdxSet, sigs: XalStrSet) -> list[Any]:
@@ -6526,7 +6753,7 @@ def xal_xif_closure_add(toks: XalStrList, self: int, ictx: list[Any], mods: XalI
     if (toks is None):
         return cons(mods, texts)
     else:
-        r = xal_xif_closure_idxs(al_map_get_or(al_at(ictx, 1), head(toks), None), self, al_at(ictx, 0), mods, texts)
+        r = xal_xif_closure_idxs(xal_xif_trig_idxs(head(toks), al_at(ictx, 1)), self, al_at(ictx, 0), mods, texts)
         return xal_xif_closure_add(tail(toks), self, ictx, head(r), tail(r))
 
 # Worklist closure: a type alias, struct, or data name mentioned by a pulled stub or meta pulls its defining
@@ -6553,13 +6780,29 @@ def xal_xif_ustd_items(names: XalStrList, acc: XalStrList) -> XalStrList:
     else:
         return xal_xif_ustd_items(tail(names), cons(bytes_concat(["(xif-ustd ", format_sexp(head(names)), ")\n"]), acc))
 
-# Interface item text for module `self` (or "" when it references no sibling interface names)
-def xal_xif_text_for(self: int, cbin: str, ibin: str, ictx: list[Any]) -> str:
+# Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
+# the transitive meta closure) plus the sorted sibling signature names it references: `(vec mods snames)`.
+def xal_xif_mods_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> list[Any]:
     r1 = xal_xif_scan_cands(cbin, 0, al_len(cbin), self, ictx, {}, {})
-    r2 = (r1 if al_num_eq(al_len(ibin), 0) else xal_xif_scan_imports(ibin, 0, al_len(ibin), self, ictx, al_at(r1, 0), al_at(r1, 1)))
+    m1 = (al_at(r1, 0) if al_num_eq(al_len(pbin), 0) else xal_xif_scan_meta_trigs(pbin, 0, al_len(pbin), self, al_at(ictx, 1), al_at(r1, 0)))
+    r2 = ([m1, al_at(r1, 1)] if al_num_eq(al_len(ibin), 0) else xal_xif_scan_imports(ibin, 0, al_len(ibin), self, ictx, m1, al_at(r1, 1)))
     snames = xal_sort_str_list(map_keys(al_at(r2, 1)))
     seed = xal_xif_closure_seed(snames, al_at(ictx, 2), map_keys(al_at(r2, 0)), al_at(ictx, 0), None)
-    mods = xal_xif_meta_closure(seed, self, ictx, al_at(r2, 0))
+    return [xal_xif_meta_closure(seed, self, ictx, al_at(r2, 0)), snames]
+
+# Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
+def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
+    mods = al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0)
+    if al_num_eq(xal_list_len(map_keys(mods)), 0):
+        return ""
+    else:
+        return bytes_concat(cons("(", append(reverse(xal_xif_meta_items(xal_xif_sort_fx(map_keys(mods)), al_at(ictx, 0), None)), [")\n"])))
+
+# Interface item text for module `self` (or "" when it references no sibling interface names)
+def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
+    ms = xal_xif_mods_for(self, cbin, pbin, ibin, ictx)
+    mods = al_at(ms, 0)
+    snames = al_at(ms, 1)
     ustd = xal_xif_ustd_scan(cbin, 0, al_len(cbin), al_at(ictx, 4), {})
     if (al_num_eq(xal_list_len(map_keys(mods)), 0) and (snames is None) and al_num_eq(xal_list_len(map_keys(ustd)), 0)):
         return ""
@@ -6956,11 +7199,12 @@ def xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, idx, compiler_bin
         obj_id = ((base_id + str(idx) + "_") if (base_id in used_ids) else base_id)
         nused = map_put(used_ids, obj_id, True)
         cbin = al_at(sum_2, 5)
+        pbin = al_at(sum_2, 10)
         ibin = al_at(sum_2, 6)
         exts_raw = (xal_collect_externs_bin(cbin, 0, al_len(cbin), gmap, umap, cmap, None) if al_num_eq(al_len(ibin), 0) else (lambda self_sigs: (lambda em0: (lambda em1: xal_map_to_alist(map_keys(em1), em1, None))(xal_collect_import_externs(ibin, 0, al_len(ibin), mod_sig_map, self_sigs, em0)))(xal_collect_externs_map(cbin, 0, al_len(cbin), gmap, umap, cmap, {})))(xal_collect_tbin_set(al_at(sum_2, 4), 0, al_len(al_at(sum_2, 4)), {})))
         selfrec = (al_at(ictx, 0)).get(idx)
         exts = xal_sort_by_car_str(xal_xif_drop_self(exts_raw, xal_xif_self_names(al_at(selfrec, 2), {}), None))
-        ext_bytes = (xal_format_externs(exts) + xal_xif_text_for(idx, cbin, ibin, ictx))
+        ext_bytes = (xal_format_externs(exts) + xal_xif_text_for(idx, cbin, pbin, ibin, ictx))
         key_parts = ([compiler_key, "xif3", obj_id, src_h16, ext_bytes] if al_num_eq(al_len(global_decls_h16), 0) else [compiler_key, "xif3", obj_id, src_h16, ext_bytes, global_decls_h16])
         key16 = xal_hash16_multi(key_parts)
         raw_stem = xal_strip_ext(xal_path_basename(orig_path))
@@ -7823,7 +8067,7 @@ def xal_join_rt_actor(rt_pid):
             case [_xa_m0, pid, err] if _xa_m0 == sym("rt-done") and al_equal(pid, rt_pid):
                 return err
 
-# Execute the full incremental cache-miss pipeline: macro expansion, XSG7 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
+# Execute the full incremental cache-miss pipeline: macro expansion, XSG8 sig scan, overlapped _stdlib + XIF1 interfaces, and parallel user .xao2 builds.
 # !caps: (!io !fs !exec !actors !try)
 def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq_job, manifest_path, out_elf, compiler_bin, comp_key, compiler_label, secret, target, is_a64, cache_dir, nw, bss_size, t_scan0):
     n_user = xal_list_len(user_paths)
@@ -7864,29 +8108,33 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
                     umap0 = (xal_unpack_u64_map(al_at(std_obj, 16)) if al_truthy(include_stdlib) else {})
                     cmap0 = (xal_unpack_u64_map(al_at(std_obj, 18)) if al_truthy(include_stdlib) else {})
                     gmap1, umap, cmap = xal_merge_all_sigs(sums, gmap0, umap0, cmap0)
-                    imap, lerr = xal_xif_load_all(xif_xps, secret, 0, {})
+                    imap0, lerr = xal_xif_load_all(xif_xps, secret, 0, {})
                     if al_truthy(lerr):
                         return [None, None, 0, 0, lerr, None]
                     else:
-                        derr = xal_xif_dup_check(0, al_len(xif_xps), imap, user_paths, {})
+                        derr = xal_xif_dup_check(0, al_len(xif_xps), imap0, user_paths, {})
                         if al_truthy(derr):
                             return [None, None, 0, 0, derr, None]
                         else:
-                            ictx = xal_xif_context(imap, n_user, xal_stdlib_overrides(sums, gmap0, {}))
-                            gmap = xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1)
-                            raws0 = (lambda m0: (map_put(m0, std_x2, std_raw) if al_truthy(std_raw) else m0))((map_put({}, rt_x2, rt_raw) if al_truthy(rt_raw) else {}))
-                            user_x2s, comp_jobs, uhits, umisses, raws_map = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, [compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, target], raws0)
-                            uerr = xal_run_compile_jobs(comp_jobs, nw)
-                            if al_truthy(uerr):
-                                return [None, None, 0, 0, uerr, None]
+                            imap, rerr = xal_xif_refine(imap0, xal_xif_context(imap0, n_user, {}), sums, user_paths, eff_paths, hashes, sizes, comp_key, cache_dir, compiler_bin, secret, eff_src_map, nw)
+                            if al_truthy(rerr):
+                                return [None, None, 0, 0, rerr, None]
                             else:
-                                all_x2s = cons(rt_x2, (cons(std_x2, user_x2s) if al_truthy(include_stdlib) else user_x2s))
-                                btot = al_wrap((1 + (1 if al_truthy(include_stdlib) else 0)))
-                                bhits = al_wrap(((1 if al_truthy(rt_hit) else 0) + (1 if (al_truthy(include_stdlib) and al_truthy(std_hit)) else 0)))
-                                hits = al_wrap((bhits + uhits))
-                                misses_tot = al_wrap((al_wrap((btot - bhits)) + umisses))
-                                meta = [out_elf, manifest_path, compiler_label, cache_dir, n_user, include_stdlib, hits, misses_tot, uhits, umisses, rt_hit, std_hit, nw, bss_size, secret]
-                                return [all_x2s, meta, scan_ns, t_comp0, None, raws_map]
+                                ictx = xal_xif_context(imap, n_user, xal_stdlib_overrides(sums, gmap0, {}))
+                                gmap = xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1)
+                                raws0 = (lambda m0: (map_put(m0, std_x2, std_raw) if al_truthy(std_raw) else m0))((map_put({}, rt_x2, rt_raw) if al_truthy(rt_raw) else {}))
+                                user_x2s, comp_jobs, uhits, umisses, raws_map = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, [compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, target], raws0)
+                                uerr = xal_run_compile_jobs(comp_jobs, nw)
+                                if al_truthy(uerr):
+                                    return [None, None, 0, 0, uerr, None]
+                                else:
+                                    all_x2s = cons(rt_x2, (cons(std_x2, user_x2s) if al_truthy(include_stdlib) else user_x2s))
+                                    btot = al_wrap((1 + (1 if al_truthy(include_stdlib) else 0)))
+                                    bhits = al_wrap(((1 if al_truthy(rt_hit) else 0) + (1 if (al_truthy(include_stdlib) and al_truthy(std_hit)) else 0)))
+                                    hits = al_wrap((bhits + uhits))
+                                    misses_tot = al_wrap((al_wrap((btot - bhits)) + umisses))
+                                    meta = [out_elf, manifest_path, compiler_label, cache_dir, n_user, include_stdlib, hits, misses_tot, uhits, umisses, rt_hit, std_hit, nw, bss_size, secret]
+                                    return [all_x2s, meta, scan_ns, t_comp0, None, raws_map]
 
 # Execute the incremental miss pipeline with a materialized private compiler binary path and save the updated plan.
 # !caps: (!io !fs !exec !actors !try)
@@ -8069,7 +8317,7 @@ def xal_self_test_build_obj2() -> list[Any]:
     cdata = bytes_concat([bytes_u64(30), bytes_u64(0), "mock-fn", bytes_byte(0), bytes_u64(0), xal_zeros(48)])
     return xal_build_obj("o_mock2_", "init_obj2", None, bytes_concat(reverse(c19)), [cons("init_obj2", 0), cons("obj2_get_exit_code", fn_off)], reverse(r18), bytes_u64(0), [cons("xg_const_val", 0)], bytes_u64(0), [cons("xm_mut_accum", 0)], cdata, [cons("obj2_cval", 0), cons("obj2_clo_ptr", 8), cons("obj2_name_cstr", 16), cons("obj2_exports_ref", 24), cons("obj2_glob_bounds", 32)], [cons(8, "obj2_get_exit_code"), cons(24, "xa_exports_table"), cons(32, "xa_user_globals_start"), cons(40, "xa_const_globals_start"), cons(48, "xa_const_globals_end"), cons(56, "xa_mut_globals_start"), cons(64, "xa_mut_globals_end"), cons(72, "xa_user_globals_end")], [["mock-fn", "obj2_clo_ptr", "obj2_name_cstr", 0]])
 
-# Self-test suite validating signature scanning, module exports, XSG7 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
+# Self-test suite validating signature scanning, module exports, XSG8 round-trip, !unique/cap masks, XIF1 parsing, and CLI bounds.
 def xal_run_self_test_sigs():
     sample = bytes_concat(["; comment (def fake (x) x)\n", "(def g-str () \"(def in-str (a) a)\")\n", "'(def quoted-fn (q) q)\n", "'\"str-clears-quote\" (def after-str (s) s)\n", "(defun add-two ; inline comment\n", "  (a b) (+ a b *ext-g* (ext-fn a)))\n", "(def- helper () nil)\n", "(def zero-nil nil 7)\n"])
     sig = xal_scan_sigs(sample)
@@ -8139,7 +8387,7 @@ def xal_run_self_test_sigs():
                             s_d3 = al_at(xal_scan_sigs("(module foo (export a) (import b :only (x) :as d) (def a () 1))\n"), 7)
                             s_d4 = al_at(xal_scan_sigs("(module foo (export a e) (import b :only (x) :as c) (def a () 1))\n"), 7)
                             cmap0 = map_put({}, "u.aln", xal_scan_summary("(struct pt (x i64))\n(def f () 1)\n", 30, 7, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
-                            blob = xal_enc_sig_entries(["u.aln"], cmap0, [bytes_u32(1), "XSG7"])
+                            blob = xal_enc_sig_entries(["u.aln"], cmap0, [bytes_u32(1), "XSG8"])
                             cmap1 = xal_dec_sig_entries(blob, 8, al_len(blob), 1, {})
                             sum_u = xal_scan_summary("(def mut ((v !vec)) -> !vec v)\n", 31, 1, "1111111111111111111111111111111111111111111111111111111111111111")
                             sum_s = xal_scan_summary("(def mut ((v vec)) -> vec v)\n", 30, 1, "2222222222222222222222222222222222222222222222222222222222222222")
@@ -8162,21 +8410,22 @@ def xal_run_self_test_sigs():
                             cpm_c3 = xal_unpack_u64_map(al_at(sum_c3, 9))
                             cpm_cm = xal_unpack_u64_map(al_at(sum_cm, 9))
                             ccache0 = map_put({}, "c.aln", sum_c1)
-                            cblob = xal_enc_sig_entries(["c.aln"], ccache0, [bytes_u32(1), "XSG7"])
+                            cblob = xal_enc_sig_entries(["c.aln"], ccache0, [bytes_u32(1), "XSG8"])
                             ccache1 = xal_dec_sig_entries(cblob, 8, al_len(cblob), 1, {})
                             sum_mm = xal_scan_summary("(module m (def helper () 99))\n(module n (export g) (def g () (helper)))\n", 72, 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                             sum_mm_loc = xal_scan_summary("(module m (def helper () 99) (def f () (helper)))\n", 50, 1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
                             hlp_tok = (bytes_u32(6) + "helper")
-                            if ((string_find(al_at(sum_mm, 5), hlp_tok, 0) < 0) or (string_find(al_at(sum_mm_loc, 5), hlp_tok, 0) >= 0)):
+                            f_tok = (bytes_u32(1) + "f")
+                            if ((string_find(al_at(sum_mm, 5), hlp_tok, 0) < 0) or (string_find(al_at(sum_mm_loc, 5), hlp_tok, 0) >= 0) or (string_find(al_at(sum_mm_loc, 10), hlp_tok, 0) < 0)):
                                 return "Self-test failed: cross-module top-level extern hidden by sibling module def"
-                            elif (al_equal(s_a1, s_a2) or al_equal(s_b1, s_b2) or al_equal(s_c1, s_c2) or al_equal(s_d1, s_d2) or al_equal(s_d1, s_d3) or al_equal(s_d1, s_d4) or (not al_equal(al_at(cmap1.get("u.aln"), 7), s_a1))):
-                                return "Self-test failed: XSG7 decl signature mismatch"
+                            elif (al_equal(s_a1, s_a2) or al_equal(s_b1, s_b2) or al_equal(s_c1, s_c2) or al_equal(s_d1, s_d2) or al_equal(s_d1, s_d3) or al_equal(s_d1, s_d4) or (not al_equal(al_at(cmap1.get("u.aln"), 7), s_a1)) or (string_find(al_at(cmap1.get("u.aln"), 10), f_tok, 0) < 0)):
+                                return "Self-test failed: XSG8 decl signature or pruned-refs round-trip mismatch"
                             elif ((not al_equal(umap_u.get("mut"), 1)) or ("mut" in umap_s) or al_equal(al_at(sum_u, 7), al_at(sum_s, 7)) or (not al_equal(umap_m.get("mfn"), 10)) or (not al_equal(umap_mod.get("um/mu"), 1)) or ("um/hu" in umap_mod)):
                                 return "Self-test failed: !unique umask extraction or hash invalidation"
                             elif ((not al_equal(ext_u, "((\"mut\" 1 . 1))\n")) or (not al_equal(ext_s, "((\"mut\" . 1))\n"))):
                                 return ("Self-test failed: !unique externs formatting: " + ext_u + " / " + ext_s)
                             elif (("cfn" in cpm_c0) or (not al_equal(cpm_c1.get("cfn"), 1)) or al_equal(al_at(sum_c0, 7), al_at(sum_c1, 7)) or (not al_equal(cpm_c2.get("cret"), 258)) or (not al_equal(cpm_c3.get("cnil"), 129)) or (not al_equal(cpm_cm.get("cm/cpub"), 16)) or ("cm/chid" in cpm_cm) or (not al_equal(al_at(ccache1.get("c.aln"), 9), al_at(sum_c1, 9)))):
-                                return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG7 cap round-trip"
+                                return "Self-test failed: effect cap cmask scan, hash invalidation, or XSG8 cap round-trip"
                             else:
                                 return None
 
@@ -8223,14 +8472,24 @@ def xal_run_self_test_xif():
                 else:
                     return None
 
-# Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7), and a
-# referenced stdlib override yields an `(xif-ustd ...)` item while plain builtin references do not (U4).
+# Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
+# pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips
+# primitive/local structs while catching alias, 1-field, generic, and data fields (B-R05), and stdlib overrides work (U4).
 def xal_run_self_test_xif_closure():
     imap = map_put(map_put(map_put({}, 0, [["u"], ["(__xa_type_meta \"u\" 0 nil (!vec i64))"], None]), 1, [None, None, [["mut-u", 2, "(def mut-u ((v u) (x i64)) -> u nil)"]]]), 2, [None, None, None])
     ictx = xal_xif_context(imap, 3, map_put({}, "vec-get-or", True))
     cbin = bytes_concat([bytes_u32(5), "mut-u", bytes_u32(10), "vec-get-or", bytes_u32(10), "map-get-or"])
-    txt = xal_xif_text_for(2, cbin, "", ictx)
-    none = xal_xif_text_for(2, bytes_concat([bytes_u32(10), "map-get-or"]), "", ictx)
+    txt = xal_xif_text_for(2, cbin, "", "", ictx)
+    none = xal_xif_text_for(2, bytes_concat([bytes_u32(10), "map-get-or"]), "", "", ictx)
+    pbin = bytes_concat([bytes_u32(1), "u", bytes_u32(5), "mut-u", bytes_u32(10), "vec-get-or"])
+    ptxt = xal_xif_text_for(2, "", pbin, "", ictx)
+    r_prim = [["loc"], ["(__xa_struct_meta \"loc\" 2 (2 2) 0 (i64 i64) nil)"], None]
+    r_self = [["loc"], ["(__xa_struct_meta \"loc\" 2 (\"struct:loc\" 2) 0 (loc i64) nil)"], None]
+    r_alias = [["pt"], ["(__xa_struct_meta \"pt\" 2 (\"struct:u\" \"struct:u\") 0 (u u) nil)"], None]
+    r_1f = [["wrap"], ["(__xa_struct_meta \"wrap\" 2 (0 0) 0 (0 0) nil)"], [["make-wrap", 2, "(def make-wrap (x u) -> wrap nil)"]]]
+    r_gen = [["box"], ["(__xa_struct_meta \"box\" 2 (0 \"struct:u\") 1 (a u) (\"a\"))"], None]
+    r_data = [["opt"], ["(__xa_data_meta \"opt\" 1000 ((\"some\" 1000 (x) (\"struct:u\"))) 0 nil ((\"some\" u)))"], None]
+    r_tparam = [["box"], ["(__xa_struct_meta \"box\" 1 (0) 1 (u) (\"u\"))"], None]
     if (string_find(txt, "(xif-meta (__xa_type_meta \"u\" 0 nil (!vec i64)))", 0) < 0):
         return "Self-test failed: XIF closure did not pull the transitive alias meta"
     elif (string_find(txt, "(xif-sig \"mut-u\" 2 ", 0) < 0):
@@ -8239,6 +8498,12 @@ def xal_run_self_test_xif_closure():
         return "Self-test failed: XIF stdlib-override items wrong"
     elif (not al_equal(none, "")):
         return "Self-test failed: XIF text for a plain builtin reference is not empty"
+    elif ((string_find(ptxt, "(xif-meta (__xa_type_meta \"u\" 0 nil (!vec i64)))", 0) < 0) or (string_find(ptxt, "(xif-sig ", 0) >= 0) or (string_find(ptxt, "(xif-ustd ", 0) >= 0)):
+        return "Self-test failed: B-R04 pruned-ref meta scan leaked sig/ustd or missed sibling meta"
+    elif (al_truthy(xal_xif_sd_needs_refine_p(2, r_prim, ictx)) or al_truthy(xal_xif_sd_needs_refine_p(2, r_self, ictx)) or al_truthy(xal_xif_sd_needs_refine_p(2, r_tparam, ictx))):
+        return "Self-test failed: B-R05 refine gate false positive on primitive/self/tparam struct"
+    elif (not (al_truthy(xal_xif_sd_needs_refine_p(2, r_alias, ictx)) and al_truthy(xal_xif_sd_needs_refine_p(2, r_1f, ictx)) and al_truthy(xal_xif_sd_needs_refine_p(2, r_gen, ictx)) and al_truthy(xal_xif_sd_needs_refine_p(2, r_data, ictx)))):
+        return "Self-test failed: B-R05 refine gate missed alias/1-field/generic/data sibling trigger"
     else:
         return None
 

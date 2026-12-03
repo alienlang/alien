@@ -195,17 +195,20 @@ export namespace result {
     }
   }
 
-  /** Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index. */
+  /**
+   * Safe persistent-vector lookup supporting negative and BigInt indices; errors on non-integer index.
+   * Calls the stdlib's private xa-pvec-len / xa-pvec-ref so a user pvec-len / pvec-ref override cannot hijack it.
+   */
   export function pvecGetOpt<A>(pv: readonly A[], i: unknown): Option<A> {
     if ((numberp(i) === null)) {
       throw new Error("pvec-get-opt: expected integer index");
     } else {
-      const n = pvecLen(pv);
+      const n = xaPvecLen(pv);
       const idx = ((i < 0n) ? (i + n) : i);
       if (((idx < 0n) || (idx >= n))) {
         return None();
       } else {
-        return Some(pvecRef(pv, idx));
+        return Some(xaPvecRef(pv, idx));
       }
     }
   }
@@ -236,9 +239,12 @@ export namespace result {
     }
   }
 
-  /** Pure S-expression parser returning Ok forms or Err message without requiring !try. */
+  /**
+   * Pure S-expression parser returning Ok forms or Err message without requiring !try; calls the stdlib's
+   * private reader core so a user try-parse-lisp override cannot hijack it.
+   */
   export function parseLispResult(src: string): Result<unknown, string> {
-    return fromTry(tryParseLisp(src));
+    return fromTry(xaStdParseLispTry(src));
   }
 
 }

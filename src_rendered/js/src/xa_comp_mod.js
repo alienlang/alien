@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 875 fns, 0 structs | 133 effectful]
+// [Alien pure view (js) | 888 fns, 0 structs | 135 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -161,15 +161,47 @@ function xaEmitTgStructTag(reg, scr, scr2, off, pt, mod, acc) {
   }
 }
 
-/** Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`). */
-function xaEmitTgPvec(reg, scr, scr2, mod, acc) {
+/**
+ * Emit a runtime type guard for persistent vectors (`vec` subtag 104, length 5, slot 0 == `'__pvec`) that also
+ * enforces the `xa-pvec-ok-p` invariants (N-10): a forged pvec never passes a `(pvec T)` parameter/return guard.
+ */
+function xaEmitTgPvec(reg, scr, scr2, lok, mod, acc) {
   const hit = ((mod === null) ? null : xaSbGet("__pvec", xaCmodXcmsyms(mod)));
   const b1 = xaAsm(acc, xaEmitTgBoxSub(reg, scr, 104n), movRm(scr, reg, 3n), cmpRi(scr, 5n), jcc("ne", "rt_err_type"));
-  if ((!(hit === null))) {
-    const slbl = xaObjSym("xsym_", tail(hit), mod);
-    return xaAsm(b1, movRm(scr, reg, 11n), movRrip(scr2, slbl), cmpRr(scr, scr2), jcc("ne", "rt_err_type"));
+  const b2 = ((!(hit === null)) ? (() => {
+  const slbl = xaObjSym("xsym_", tail(hit), mod);
+  return xaAsm(b1, movRm(scr, reg, 11n), movRrip(scr2, slbl), cmpRr(scr, scr2), jcc("ne", "rt_err_type"));
+})() : xaAsm(b1, movRm(scr, reg, 11n), leaRm(scr2, scr, -3n), testRi(scr2, 7n), jcc("ne", "rt_err_type"), movRm(scr, scr, 5n), movRm(scr2, scr, 6n), cmpRi(scr2, 6n), jcc("ne", "rt_err_type"), movRm(scr2, scr, 14n), shlRi(scr2, 16n), shrRi(scr2, 16n), movRi(scr, 109287429922655n), cmpRr(scr2, scr), jcc("ne", "rt_err_type")));
+  return xaEmitTgPvecFields(reg, scr, scr2, lok, b2);
+}
+
+/** Emit a heap vector check (tag 5, vec subtag 104/120/152, like the `vec` guard) on `reg` using scratch `scr`. */
+function xaEmitTgAnyvec(reg, scr, lok, acc) {
+  return xaAsm(acc, xaEmitTgTag(reg, scr, 5n), movRm(scr, reg, -5n), andRi(scr, 248n), cmpRi(scr, 104n), jcc("e", lok), cmpRi(scr, 120n), jcc("e", lok), cmpRi(scr, 152n), jcc("ne", "rt_err_type"), label(lok));
+}
+
+/**
+ * Emit the pvec field checks: `cnt` a non-negative fixnum, `shift` one of 5,10,...,60 (tagged 40..480), `tail` a
+ * 32-slot vector and `root` nil or a 32-slot vector; any violation jumps to `rt_err_type`. Local labels derive from
+ * the guard's unique label `lok` (a string or a numeric label id).
+ */
+function xaEmitTgPvecFields(reg, scr, scr2, lok, acc) {
+  const base = (".Lpv" + String(lok));
+  const ls = (base + "s");
+  const lt = (base + "t");
+  const lr = (base + "r");
+  const lr1 = (base + "q");
+  const b1 = xaAsm(acc, movRm(scr, reg, 19n), testRi(scr, 7n), jcc("ne", "rt_err_type"), testRr(scr, scr), jcc("s", "rt_err_type"), movRm(scr, reg, 27n));
+  const b2 = xaEmitTgPvecShiftLoop(scr, 40n, ls, b1);
+  return xaAsm(b2, jmp("rt_err_type"), label(ls), movRm(scr, reg, 43n), xaEmitTgAnyvec(scr, scr2, lt), movRm(scr2, scr, 3n), cmpRi(scr2, 32n), jcc("ne", "rt_err_type"), movRm(scr, reg, 35n), cmpRi(scr, 7n), jcc("e", lr), xaEmitTgAnyvec(scr, scr2, lr1), movRm(scr2, scr, 3n), cmpRi(scr2, 32n), jcc("ne", "rt_err_type"), label(lr));
+}
+
+/** Emit `cmp scr, v; je ls` for every tagged shift value v = 40, 80, ..., 480 (shift 5..60 in steps of 5). */
+function xaEmitTgPvecShiftLoop(scr, v, ls, acc) {
+  if ((v > 480n)) {
+    return acc;
   } else {
-    return xaAsm(b1, movRm(scr, reg, 11n), leaRm(scr2, scr, -3n), testRi(scr2, 7n), jcc("ne", "rt_err_type"), movRm(scr, scr, 5n), movRm(scr2, scr, 6n), cmpRi(scr2, 6n), jcc("ne", "rt_err_type"), movRm(scr2, scr, 14n), shlRi(scr2, 16n), shrRi(scr2, 16n), movRi(scr, 109287429922655n), cmpRr(scr2, scr), jcc("ne", "rt_err_type"));
+    return xaEmitTgPvecShiftLoop(scr, (v + 40n), ls, xaAsm(acc, cmpRi(scr, v), jcc("e", ls)));
   }
 }
 
@@ -251,7 +283,7 @@ function xaEmitTypeGuardCore(pt, reg, scr, scr2, lok, allowbig, mod, acc) {
   } else if (al_equal(pt, "vec")) {
     return xaAsm(acc, xaEmitTgTag(reg, scr, 5n), movRm(scr, reg, -5n), andRi(scr, 248n), cmpRi(scr, 104n), jcc("e", lok), cmpRi(scr, 120n), jcc("e", lok), cmpRi(scr, 152n), jcc("ne", "rt_err_type"), label(lok));
   } else if (al_equal(pt, "pvec")) {
-    return xaEmitTgPvec(reg, scr, scr2, mod, acc);
+    return xaEmitTgPvec(reg, scr, scr2, lok, mod, acc);
   } else if (stringp(pt)) {
     return xaEmitTgStruct(reg, scr, scr2, pt, mod, acc);
   } else {
@@ -5359,6 +5391,7 @@ function xaXao7Format(objid, initsym, isRt, tres, gres, mres, cres, expnames, mo
 /** @caps (!jit !io !try) */
 function xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
   const mforms = xaExpandProgram(forms0);
+  const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(mforms));
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const mod0a = xaCmodNew();
@@ -5366,8 +5399,8 @@ function xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const mod0m = xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e));
-  const mod1a = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod0m = xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e));
+  const mod1a = xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm));
   const mod1 = ((!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null)) ? mod1a : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
@@ -5405,6 +5438,40 @@ function xaCompileXaoCoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P
     return xaXao7Format(objid, initlbl, null, tres, gres, mres, cres, expnames, mod5, null, userTextEnd);
   } else {
     return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd);
+  }
+}
+
+/**
+ * XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
+ * never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
+ * twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+ */
+function xaXaoChkReservedDefs(forms) {
+  if ((xaXaoHasXaDefP(forms) === null)) {
+    return true;
+  } else {
+    const pdef = xaPrepFirstPrivateDef(forms, xaPrepStdPrivateNames(xaStdEmbeddedForms(), null));
+    if ((pdef === null)) {
+      return true;
+    } else {
+      throw new Error(("Reserved internal name: " + (pdef + " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")));
+    }
+  }
+}
+
+/** Cheap pre-filter for `xa-xao-chk-reserved-defs`: does any top-level definition name start with `xa-`? */
+function xaXaoHasXaDefP(forms) {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    const nm = ((pairp(f) && symbolp(head(f)) && pairp(tail(f)) && al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f)))))) ? xaDefHdrName(nth(1n, f)) : null);
+    const ns = ((nm === null) ? "" : stringDowncase(String(nm)));
+    if (((al_len(ns) >= 3n) && al_equal(al_sub(ns, 0n, 3n), "xa-"))) {
+      return true;
+    } else {
+      return xaXaoHasXaDefP(tail(forms));
+    }
   }
 }
 
@@ -5694,6 +5761,7 @@ function xaXaoOptHooksA64(localSet, force_2) {
 /** @caps (!jit !io !try) */
 function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
   const mforms = xaExpandProgram(forms0);
+  const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(mforms));
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const mod0a = xaCmodNew();
@@ -5701,8 +5769,8 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const mod0m = xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e));
-  const mod1a = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod0m = xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e));
+  const mod1a = xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm));
   const mod1 = ((!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null)) ? mod1a : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
@@ -5983,13 +6051,14 @@ function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod) {
 /** @caps (!jit !io !try) */
 function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P) {
   const mforms = xaExpandProgram(forms0);
+  const _rsv = (al_equal(objid, "std_") ? true : xaXaoChkReservedDefs(mforms));
   const _pchk = xaCheckPureSyntax(mforms);
   const mod0a = xaCmodNew();
   const mod0 = xaCmodUpd(mod0a, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const ifm = xaXifPickItemMetas(ifitems, null);
-  const mod0m = xaXifApplySigs(ifitems, xaScanPreMetas(ifm, mod0e));
-  const mod1a = xaScanTopLoopIf(mforms, mod0m, ifm);
+  const mod0m = xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e));
+  const mod1a = xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm));
   const mod1 = ((!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null)) ? mod1a : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
@@ -6414,15 +6483,37 @@ function xaXifStripDef(f) {
 /** Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking. */
 /** @caps !jit */
 function xaXaoIface(forms0) {
+  return xaXaoIfaceCore(forms0, null);
+}
+
+/**
+ * Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
+ * unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+ */
+/** @caps !jit */
+function xaXaoIfaceWith(forms0, extforms) {
+  const _shape = (((extforms === null) || (pairp(extforms) && (tail(extforms) === null))) ? true : (() => { throw new Error("Malformed XAO extforms"); })());
+  const items = (pairp(extforms) ? head(extforms) : null);
+  const _ok = xaXaoChkIfitems(items);
+  return xaXaoIfaceCore(forms0, xaXifPickItemMetas(items, null));
+}
+
+/** Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table. */
+/** @caps !jit */
+function xaXaoIfaceCore(forms0, ifm) {
   const hasMac = xaUmacHasDefmacroP(forms0);
   const hasMod = (al_truthy(hasMac) ? null : xaModHasFormsP(forms0));
   const mforms0 = (al_truthy(hasMac) ? xaExpandProgram(forms0) : (al_truthy(hasMod) ? xaExpandModules(xaXifStripForms(forms0, null)) : forms0));
-  const tares = xaTaXifExpand(mforms0);
+  const tares = xaTaXifExpandIf(mforms0, ifm);
   const mforms = head(tares);
   const tmetas = tail(tares);
   const sd0 = xaXifPick(mforms, ["struct", "defstruct", "data"], null);
   const sd = (al_truthy(hasMac) ? sd0 : xaNormVecLits(sd0));
-  const stbl = xaMacCollectStructs(sd, null);
+  const seed = ((ifm === null) ? null : xaMacSeedMetas(ifm, null, null));
+  const stbl = ((ifm === null) ? xaMacCollectStructs(sd, null) : (() => {
+  const ah = xaAvlGet("__all_tparams", seed);
+  return xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, ((ah === null) ? null : tail(ah))));
+})());
   const exp = xaMacExpandTopLoop(sd, stbl, cons(1n, null), null);
   const sdmetas = xaXifPick(exp, ["__xa_struct_meta", "__xa_data_meta"], null);
   const metas = xaAppendFast(tmetas, sdmetas);
@@ -6517,21 +6608,43 @@ function xaXifRecordGfn(fname, rawptypes, rawret, hasret, fntps, needGen, mod) {
   }
 }
 
-/** Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`. */
+/**
+ * Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
+ * (strictly: an unknown bare name is not assumed to be a struct).
+ */
 function xaXifTypeKnownP(rawt, stypes, fntpset) {
-  return xaIsTypeExprLoop([cons(rawt, null)], stypes, true, fntpset, true, null);
+  return xaIsTypeExprLoop([cons(rawt, null)], stypes, true, fntpset, true, true);
 }
 
-/** Erase any un-loaded transitive external parameterized type in a sibling XIF stub's param list to `any`. */
-function xaXifSanitizeParams(ps, stypes, fntpset, acc) {
+/**
+ * Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
+ * struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
+ * an alias name as a struct.
+ */
+function xaXifChkKnownType(rawt, stypes, fntpset, name) {
+  if (al_truthy(xaXifTypeKnownP(rawt, stypes, fntpset))) {
+    return true;
+  } else {
+    throw new Error(("Link error: interface of " + (name + (" references unknown type " + xaStdFormatSexp(rawt)))));
+  }
+}
+
+/**
+ * Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a legacy string-spelled type
+ * (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
+ */
+function xaXifSanitizeParams(ps, stypes, fntpset, name, acc) {
   if ((ps === null)) {
     return reverse(acc);
   } else {
     const p = head(ps);
-    if ((pairp(p) && pairp(tail(p)) && (xaXifTypeKnownP(nth(1n, p), stypes, fntpset) === null))) {
-      return xaXifSanitizeParams(tail(ps), stypes, fntpset, cons(head(p), acc));
+    if (((pairp(p) && pairp(tail(p))) === null)) {
+      return xaXifSanitizeParams(tail(ps), stypes, fntpset, name, cons(p, acc));
+    } else if (stringp(nth(1n, p))) {
+      return xaXifSanitizeParams(tail(ps), stypes, fntpset, name, cons(head(p), acc));
     } else {
-      return xaXifSanitizeParams(tail(ps), stypes, fntpset, cons(p, acc));
+      const _ok = xaXifChkKnownType(nth(1n, p), stypes, fntpset, name);
+      return xaXifSanitizeParams(tail(ps), stypes, fntpset, name, cons(p, acc));
     }
   }
 }
@@ -6555,11 +6668,11 @@ function xaXifApplySigIf(name, stub0, ifm, mod) {
   const fntpset = (al_truthy(isgenfn) ? xaStrListToAvl(fntps, null) : null);
   const rawparams = nth(2n, stub);
   const pu = xaParseParamUniques(rawparams, null, null);
-  const params = xaXifSanitizeParams(rawparams, stypes, fntpset, null);
+  const params = xaXifSanitizeParams(rawparams, stypes, fntpset, name, null);
   const pr = xaParseTypedParamsTp(params, stypes, fntpset, null, null, null, null, null);
   const sig = xaSplitDefunSig(tail(tail(tail(stub))));
-  const rawret0 = (al_truthy(head(sig)) ? nth(1n, sig) : null);
-  const retOk = (al_truthy(head(sig)) ? xaXifTypeKnownP(rawret0, stypes, fntpset) : null);
+  const rawret0 = (al_truthy(head(sig)) ? head(xaSplitRetRefinementTp(nth(1n, sig), stypes, true, fntpset)) : null);
+  const retOk = (al_truthy(head(sig)) ? ((!stringp(rawret0)) ? xaXifChkKnownType(rawret0, stypes, fntpset, name) : null) : null);
   const rawret = (al_truthy(retOk) ? rawret0 : null);
   const rtype = (al_truthy(retOk) ? xaNormTypeValIn(rawret, stypes, true, fntpset, true) : 0n);
   const runiq = ((al_truthy(head(sig)) && al_truthy(xaTypeIsUniqueP(rawret0))) ? xaTypeUniqueBase(rawret0) : null);
@@ -6621,9 +6734,87 @@ function xaXifApplySigsLoop(items, ifm, mod) {
   }
 }
 
+/** Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types. */
+function xaXifStubRawTypes(stub) {
+  const ps = (pairp(tail(tail(stub))) ? nth(2n, stub) : null);
+  const sig = xaSplitDefunSig((pairp(tail(tail(stub))) ? tail(tail(tail(stub))) : null));
+  const pts = xaXifParamRawTypes(ps, null);
+  if ((al_truthy(head(sig)) && (!(stringp(nth(1n, sig)))))) {
+    return cons(nth(1n, sig), pts);
+  } else {
+    return pts;
+  }
+}
+
+/** Collects the declared raw types of a stub parameter list (non-string annotations only). */
+function xaXifParamRawTypes(ps, acc) {
+  if ((pairp(ps) === null)) {
+    return acc;
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && (!(stringp(nth(1n, head(ps))))))) {
+    return xaXifParamRawTypes(tail(ps), cons(nth(1n, head(ps)), acc));
+  } else {
+    return xaXifParamRawTypes(tail(ps), acc);
+  }
+}
+
+/**
+ * Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
+ * whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
+ */
+function xaXifSigsNeedGenP(items, ifm, stypes) {
+  if ((items === null)) {
+    return null;
+  } else {
+    const it = head(items);
+    if (al_truthy(xaXifItemKindP(it, "xif-sig"))) {
+      const stub0 = nth(3n, it);
+      const stub = ((ifm === null) ? stub0 : (() => {
+  const ex = xaExpandTypeAliasesIf([stub0], ifm);
+  if (pairp(ex)) {
+    return head(ex);
+  } else {
+    return stub0;
+  }
+})());
+      const hdr = (pairp(tail(stub)) ? nth(1n, stub) : null);
+      if ((pairp(hdr) || al_truthy(xaXifRawHasParamP(xaXifStubRawTypes(stub), stypes)))) {
+        return true;
+      } else {
+        return xaXifSigsNeedGenP(tail(items), ifm, stypes);
+      }
+    } else {
+      return xaXifSigsNeedGenP(tail(items), ifm, stypes);
+    }
+  }
+}
+
+/**
+ * Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
+ * BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
+ */
+function xaXifPreMarkGen(items, ifm, mod) {
+  const tt = xaCmodTyptbl(mod);
+  const st = ((tt === null) ? null : head(tail(tt)));
+  if (((!(st === null)) && al_truthy(xaSbHasP(" ?has_gen", st)))) {
+    return mod;
+  } else if (al_truthy(xaXifSigsNeedGenP(items, ifm, st))) {
+    return xaScanPreMarkGen(mod);
+  } else {
+    return mod;
+  }
+}
+
 /** Apply all `xif-sig` items from sibling modules before scanning and type-checking the current XAO unit. */
 function xaXifApplySigs(items, mod) {
   return xaXifApplySigsLoop(items, xaXifPickItemMetas(items, null), mod);
+}
+
+/**
+ * Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
+ * expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
+ */
+function xaXifApplySigsWith(items, own, mod) {
+  return xaXifApplySigsLoop(items, xaAppendFast(xaXifPickItemMetas(items, null), own), mod);
 }
 
 /** Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing. */
@@ -11614,10 +11805,13 @@ function xaAirExtraPubStdP(nm) {
   return (al_equal(nm, "map-get-or") || (al_equal(nm, "get-or") || (al_equal(nm, "vec-get-or") || (al_equal(nm, "pvec-get-or") || (al_equal(nm, "list-head-or") || al_equal(nm, "try-parse-lisp"))))));
 }
 
-/** Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*`, or public stdlib) functions vs user-defined roots. */
+/**
+ * Identify embedded stdlib (`xa-std-*`, private `xa-pvec-*` locals or library entry points, or public stdlib)
+ * functions vs user-defined roots.
+ */
 function xaAirEmbeddedStdFnP(nm, locals) {
   const n = al_len(nm);
-  return (((n >= 7n) && al_equal(al_sub(nm, 0n, 7n), "xa-std-")) ? true : al_or(((n >= 8n) ? (al_equal(al_sub(nm, 0n, 8n), "xa-pvec-") ? xaSbGetVal(nm, locals) : null) : null), () => al_or(xaPubStdNameP(nm), () => xaAirExtraPubStdP(nm))));
+  return (((n >= 7n) && al_equal(al_sub(nm, 0n, 7n), "xa-std-")) ? true : al_or(((n >= 8n) ? (al_equal(al_sub(nm, 0n, 8n), "xa-pvec-") ? xaSbGetVal(nm, locals) : null) : null), () => al_or(xaStdTwinNameP(nm), () => al_or(xaPubStdNameP(nm), () => xaAirExtraPubStdP(nm)))));
 }
 
 /** Collect non-stdlib user function names as reachability roots for AIR dead-function shaking. */
@@ -11640,8 +11834,10 @@ function xaAirHookMaskSym(sn, mask) {
     return (mask | 4n);
   } else if ((al_equal(sn, "eval") || ((al_len(sn) >= 7n) && al_equal(al_sub(sn, 0n, 7n), "xa-jit-")))) {
     return (mask | 16n);
-  } else if (al_equal(sn, "try-parse-lisp")) {
+  } else if ((al_equal(sn, "try-parse-lisp") || al_equal(sn, "xa-std-parse-lisp-try"))) {
     return (mask | 33n);
+  } else if (al_truthy(xaStdTwinNameP(sn))) {
+    return (mask | 32n);
   } else if ((al_truthy(xaPubStdNameP(sn)) || al_truthy(xaAirExtraPubStdP(sn)) || al_equal(sn, "unquote-splicing"))) {
     return (mask | 32n);
   } else {

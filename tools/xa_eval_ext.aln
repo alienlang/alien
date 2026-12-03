@@ -4563,6 +4563,9 @@
       (vec 'ok (cdr res))
       (vec 'err (xae-err-text (cdr res))))))
 
+;; Private stdlib twin of `try-parse-lisp` (reserved by the compiler; lib/result.aln's parse-lisp-result calls it).
+(def xae-b-xa-std-parse-lisp-try (args genv) (xae-b-try-parse-lisp args genv))
+
 ;; Formats print/print-err/error arguments space-separated (strings unquoted) and tracks the last value.
 (def xae-fmt-print-items (args acc last)
   (if (null args)
@@ -9062,6 +9065,15 @@
 (xae-def-b-set xae-b-pvec-set "pvec-set" pvec any pvec-len pvec-set)
 (xae-def-b xae-b-pvec-push "pvec-push" pvec-push pvec any)
 
+;; Private stdlib twin of `pvecp` (reserved by the compiler; lib/result.aln calls it so user overrides cannot hijack it).
+(def xae-b-xa-pvec-ok-p (args genv) (xae-b-pvecp args genv))
+
+;; Private stdlib twin of `pvec-len` used by lib/result.aln (same checks and messages as the public builtin).
+(def xae-b-xa-pvec-len (args genv) (xae-b-pvec-len args genv))
+
+;; Private stdlib twin of `pvec-ref` used by lib/result.aln (same checks and messages as the public builtin).
+(def xae-b-xa-pvec-ref (args genv) (xae-b-pvec-ref args genv))
+
 ;; --- 8h. 1-Token Default Builtins & Polymorphic Ops ---
 
 ;; Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
@@ -9364,6 +9376,9 @@
     (pvec-ref (xae-b-pvec-ref arg-vals genv))
     (pvec-set (xae-b-pvec-set arg-vals genv))
     (pvec-push (xae-b-pvec-push arg-vals genv))
+    (xa-pvec-ok-p (xae-b-xa-pvec-ok-p arg-vals genv))
+    (xa-pvec-len (xae-b-xa-pvec-len arg-vals genv))
+    (xa-pvec-ref (xae-b-xa-pvec-ref arg-vals genv))
     (map (xae-b-map arg-vals genv))
     (len (xae-b-len arg-vals genv))
     (at (xae-b-at arg-vals genv))
@@ -9383,6 +9398,7 @@
     (pvec-get-or (xae-b-pvec-get-or arg-vals genv))
     (list-head-or (xae-b-list-head-or arg-vals genv))
     (try-parse-lisp (xae-b-try-parse-lisp arg-vals genv))
+    (xa-std-parse-lisp-try (xae-b-xa-std-parse-lisp-try arg-vals genv))
     (futurep (xae-b-futurep arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))
 
@@ -9561,6 +9577,7 @@
                  u8-vec-set u8-vec-find u8-vec-sum
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64< f64> f64=
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
+                 xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp))))
     (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0)))

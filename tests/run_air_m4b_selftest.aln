@@ -2230,6 +2230,10 @@ send_wire_file \"done.bin\" 0
         (len (map 'a 1 'b 2))
         (len (slice \"abcdef\" 1 4))))
 
+;; untyped identity: hides f2's arity so the bad-arity call below stays a run-time error (a direct call of a
+;; literal lambda with the wrong arity is rejected statically, also inside an xa-try thunk)
+(def dyn-id (x) x)
+
 (def test-closures () !try
   (let* ((k 100)
          (f0 (lambda () k))
@@ -2242,7 +2246,7 @@ send_wire_file \"done.bin\" 0
          (f7 (lambda (a b c d e f g) (+ k a b c d e f g)))
          (vf list)
          (mv-clo (lambda (x) (values (+ x k) (* x k))))
-         (bad-arity (xa-try (lambda () (funcall f2 1)))))
+         (bad-arity (xa-try (lambda () (funcall (dyn-id f2) 1)))))
     (list
       (+ 1 (funcall f0))
       (+ 1 (funcall f1 1))

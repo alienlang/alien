@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 4 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 0 fns, 0 structs | 0 effectful]
 // effects: sys-exec=1, io=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20,35 +20,33 @@ function result_io__tryResult(thunk) {
   return [sym("from-try"), [sym("xa-try"), thunk]];
 }
 
-/** Reads a file into Ok string content or Err message without aborting on I/O failure. */
-/** @param {string} path @caps (!fs-ro !try) @returns {Result<string, string>} */
+/**
+ * Reads a file into Ok string content or Err message without aborting on I/O failure (caller needs !fs-ro !try);
+ * the typed bindings keep the old function's `(str) -> (Result str str)` static checks.
+ */
+// macro
 function result_io__tryReadFile(path) {
-  return fromTry(xaTry((() => {
-  return readFile(path);
-})));
+  return [sym("let"), [[[sym("rio-path"), sym("str")], path]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("read-file"), sym("rio-path")]]]]]], sym("rio-res")]];
 }
 
-/** Memory-maps a file read-only into Ok string content or Err message on failure. */
-/** @param {string} path @caps (!fs-ro !try) @returns {Result<string, string>} */
+/** Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try). */
+// macro
 function result_io__tryMmapFile(path) {
-  return fromTry(xaTry((() => {
-  return mmapFile(path);
-})));
+  return [sym("let"), [[[sym("rio-path"), sym("str")], path]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("mmap-file"), sym("rio-path")]]]]]], sym("rio-res")]];
 }
 
-/** Writes string data to a file, returning Ok t on success or Err message on I/O failure. */
-/** @param {string} path @param {string} data @caps (!fs-rw !try) @returns {Result<boolean, string>} */
+/** Writes string data to a file, returning Ok t on success or Err message on I/O failure (caller needs !fs-rw !try). */
+// macro
 function result_io__tryWriteFile(path, data) {
-  return fromTry(xaTry((() => {
-  return writeFile(path, data);
-})));
+  return [sym("let"), [[[sym("rio-path"), sym("str")], path], [[sym("rio-data"), sym("str")], data]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("bool"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("write-file"), sym("rio-path"), sym("rio-data")]]]]]], sym("rio-res")]];
 }
 
-/** Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure. */
-/** @param {readonly string[]} argv @param {string} stdinStr @caps (!exec !try) @returns {Result<readonly unknown[], string>} */
+/**
+ * Executes an external command, returning Ok (exit-code stdout stderr) or Err on spawn/arg failure
+ * (caller needs !exec !try).
+ */
+// macro
 function result_io__trySysExec(argv, stdinStr) {
-  return fromTry(xaTry((() => {
-  return sysExec(argv, stdinStr);
-})));
+  return [sym("let"), [[[sym("rio-argv"), [sym("list"), sym("str")]], argv], [[sym("rio-stdin"), sym("str")], stdinStr]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("list"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("sys-exec"), sym("rio-argv"), sym("rio-stdin")]]]]]], sym("rio-res")]];
 }
 
