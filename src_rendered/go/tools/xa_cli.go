@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 442 fns, 0 structs | 174 effectful]
+// [Alien pure view (go) | 441 fns, 0 structs | 174 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -1943,7 +1943,7 @@ func xacResolveDaemonDir(opts XacOpts, createP bool) XacResult[string] {
 	} else {
 		shPfx := alCat("chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ")
 		shDef := "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\""
-		shChk := func() any { if alTruthy(createP) { return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") }; return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\"") }()
+		shChk := func() any { if alTruthy(createP) { return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") }; return alCat(shPfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"") }()
 		ex := func() any { if (d == nil) { return sysExec([]any{"/bin/sh", "-c", alCat(shDef, "; ", shChk)}, "") }; return sysExec([]any{"/bin/sh", "-c", alCat("PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; ", shChk), "_", d}, "") }()
 		rc := nth(0, ex)
 		out := nth(1, ex)
@@ -1963,7 +1963,7 @@ func xacResolveDaemonDir(opts XacOpts, createP bool) XacResult[string] {
 // Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 // !caps: !exec
 func xacCheckDaemonSock(ddir string, sock string) string {
-	shCmd := "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1"
+	shCmd := "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1"
 	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", ddir, sock}, "")
 	rc := nth(0, ex)
 	if (rc == 0) {
@@ -2049,15 +2049,16 @@ func xacUxRpcWorker(sock string, waitMs int64) int64 {
 	}
 }
 
-// Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards.
-// !caps: !exec
+// Keep the watchdog and the running executable, resolving its procfs path without a shell when possible.
+// !caps: (!fs-ro !exec)
 func xacUxRpc(sock string, reqStr string, deadline string, waitMs string) XacResult[string] {
 	if (alTruthy(xacHasBadCtrlP(reqStr)) || alTruthy(xacStrContainsP(reqStr, "\n")) || alTruthy(xacStrContainsP(reqStr, "\r"))) {
 		return alCons(nil, "unsafe control character in daemon request")
 	} else if (alLen(reqStr) > 65535) {
 		return alCons(nil, "daemon request too large")
 	} else {
-		ex := sysExec([]any{"/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, waitMs}, alCat(reqStr, "\n"))
+		self := sysReadlink("/proc/self")
+		ex := sysExec(func() any { if (alTruthy(self) && alTruthy(xacPosUintStr(self))) { return []any{"/usr/bin/timeout", "--kill-after=0.1s", deadline, alCat("/proc/", self, "/exe"), "--internal-daemon-rpc", sock, waitMs} }; return []any{"/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, waitMs} }(), alCat(reqStr, "\n"))
 		rc := alHead(ex)
 		if (rc == 0) {
 			out := alHead(alTail(ex))
@@ -2073,7 +2074,7 @@ func xacUxRpc(sock string, reqStr string, deadline string, waitMs string) XacRes
 }
 
 // Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit).
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacUxRpcControl(sock string, req string) XacResult[string] {
 	return xacUxRpc(sock, req, "0.5s", "500")
 }
@@ -2096,13 +2097,13 @@ func xacDaemonIdentityMatchesP(reply XacResult[string], fingerprint string) bool
 }
 
 // Confirm the selected compiler fingerprint before sending a build request.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacDaemonMatchesP(sock string, fingerprint string) bool {
 	return xacDaemonIdentityMatchesP(xacUxRpcControl(sock, "(identity)"), fingerprint)
 }
 
 // Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacWaitDaemonLoop(ddir string, sock string, fingerprint string, tries int64) bool {
 	st := xacCheckDaemonSock(ddir, sock)
 	if alEqual(st, "ok") {
@@ -2174,7 +2175,7 @@ func xacEntryFlavor(entry string) string {
 }
 
 // Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 func xacDaemonFlavor(sock string) string {
 	r := xacUxRpcControl(sock, "(flavor)")
 	if (alTruthy(alHead(r)) && alTruthy(xacStartsWithP(alTail(r), "FLAVOR "))) {
@@ -4398,29 +4399,6 @@ func xacAsciiTolower(c int64) int64 {
 	}
 }
 
-// Conservative pre-check: any case-insensitive occurrence of "import" anywhere in the text (inside strings, comments or
-// |...| too), OR any `|` / `\` character (which can spell "import" as |i\mport| or |import|), forces the full parse.
-// Never misses an import form, whatever the lexical context.
-// Test whether the 6 bytes at index i spell 'import' case-insensitively.
-func xacImportAtP(s string, i int64, n int64) bool {
-	return ((alWrap((i + 6)) <= n) && (xacAsciiTolower(alAt(s, i)) == 105) && (xacAsciiTolower(alAt(s, alWrap((i + 1)))) == 109) && (xacAsciiTolower(alAt(s, alWrap((i + 2)))) == 112) && (xacAsciiTolower(alAt(s, alWrap((i + 3)))) == 111) && (xacAsciiTolower(alAt(s, alWrap((i + 4)))) == 114) && (xacAsciiTolower(alAt(s, alWrap((i + 5)))) == 116))
-}
-
-// Scan source text for any potential import form or '|'/'\' escape that requires full parsing.
-func xacMayHaveImportLoop(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return nil
-	} else if alTruthy(xacImportAtP(s, i, n)) {
-		return true
-	} else if (alAt(s, i) == 124) {
-		return true
-	} else if (alAt(s, i) == 92) {
-		return true
-	} else {
-		return xacMayHaveImportLoop(s, alWrap((i + 1)), n)
-	}
-}
-
 // Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token.
 func xacMatchDefmacroAtP(s string, i int64, n int64) bool {
 	return alAnd((alWrap((i + 8)) <= n), func() any { return alAnd((xacAsciiTolower(alAt(s, i)) == 100), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 1)))) == 101), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 2)))) == 102), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 3)))) == 109), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 4)))) == 97), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 5)))) == 99), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 6)))) == 114), func() any { return alAnd((xacAsciiTolower(alAt(s, alWrap((i + 7)))) == 111), func() any { return alOr((alWrap((i + 8)) == n), func() any { return xacIsDelim(alAt(s, alWrap((i + 8)))) }) }) }) }) }) }) }) }) }) })
@@ -4806,13 +4784,18 @@ func xacDoEmitAir(opts XacOpts, selfDir string, t0 int64) int64 {
 	}
 }
 
-// Return true if source text could contain an (import ...) form and therefore requires AST import scanning.
+// Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source.
+func xacFindImportCase(s string, i int64, last int64, lead int64) bool {
+	p := bytesFindByte(s, i, lead)
+	return alAnd((p >= 0), func() any { return alAnd((p <= last), func() any { return alOr((((bytesU32At(s, p) & 3755991007) == 1330662729) && ((bytesU32At(s, alWrap((p + 2))) & 3755991007) == 1414680400)), func() any { return xacFindImportCase(s, alWrap((p + 1)), last, lead) }) }) })
+}
+
+// Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 func xacMayHaveImportP(s any) bool {
-	if (s == nil) {
-		return nil
-	} else {
-		return xacMayHaveImportLoop(s, 0, alLen(s))
-	}
+	return alAnd((!(s == nil)), func() any { return alOr((bytesFindByte(s, 0, 124) >= 0), func() any { return alOr((bytesFindByte(s, 0, 92) >= 0), func() any { return alOr((stringFind(s, "import", 0) >= 0), func() any { return func() any {
+	last := alWrap((alLen(s) - 6))
+	return alOr(xacFindImportCase(s, 0, last, 73), func() any { return xacFindImportCase(s, 0, last, 105) })
+}() }) }) }) })
 }
 
 // Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
@@ -7552,7 +7535,7 @@ func xacRcCorpusPath() any {
 // !caps: (!io !fs-ro !try)
 func xacReaderSelfTest() int64 {
 	e1 := xacRcCheckAll(xacRcSnippets(), 0)
-	impOk := alAnd(xacMayHaveImportP("(def a () '|\"|) (import m)"), func() any { return alAnd(xacMayHaveImportP("(def a () '|;|) (IMPORT m)"), func() any { return (!(alTruthy(xacMayHaveImportP("(def a () 1)")))) }) })
+	impOk := alAnd(xacMayHaveImportP("(def a () '|\"|) (import m)"), func() any { return alAnd(xacMayHaveImportP("(def a () '|;|) (IMPORT m)"), func() any { return alAnd(xacMayHaveImportP("(ImPoRt m)"), func() any { return alAnd(xacMayHaveImportP("(|i\\mport| m)"), func() any { return alAnd(xacMayHaveImportP("\\"), func() any { return (!(alTruthy(xacMayHaveImportP("(def a () 1)")))) }) }) }) }) })
 	argsOk := alAnd(alHead(xacValidateArgs("")), func() any { return alAnd(alHead(xacValidateArgs("  ")), func() any { return alAnd(alHead(xacValidateArgs("; comment")), func() any { return alAnd(alHead(xacValidateArgs("()")), func() any { return alAnd(alHead(xacValidateArgs("(|a b| 2.5) ; comment")), func() any { return ((alHead(xacValidateArgs("(42) (43)")) == nil) && (alHead(xacValidateArgs("(42) tail")) == nil) && (alHead(xacValidateArgs("(42 . 43)")) == nil)) }) }) }) }) })
 	cp := xacRcCorpusPath()
 	e2 := func() any { if (cp == nil) { return nil }; return xacRcCheck(readFile(cp)) }()

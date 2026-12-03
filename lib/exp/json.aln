@@ -32,15 +32,9 @@
   ;; Internal character & string utilities
   ;; ---------------------------------------------------------------------------
 
-  ;; Checks whether a byte is RFC 8259 whitespace (space, tab, newline, carriage return).
-  (def- ws-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-
-  ;; Advances string index past all contiguous RFC 8259 whitespace bytes.
+  ;; Advances to the next byte outside the four RFC 8259 whitespace bytes.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (ws-p (char-code-at s i))))
-      i
-      (skip-ws s (fx+ i 1) n)))
+    (bytes-skip-ws s i))
 
   ;; Decodes a hex character byte to its 0..15 integer value, returning -1 on invalid hex.
   (def- hex-val ((b i64)) -> i64
@@ -54,10 +48,10 @@
   (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 4) n)
       -1
-      (let ((d0 (hex-val (char-code-at s i)))
-            (d1 (hex-val (char-code-at s (fx+ i 1))))
-            (d2 (hex-val (char-code-at s (fx+ i 2))))
-            (d3 (hex-val (char-code-at s (fx+ i 3)))))
+      (let ((d0 (hex-val (byte s i)))
+            (d1 (hex-val (byte s (fx+ i 1))))
+            (d2 (hex-val (byte s (fx+ i 2))))
+            (d3 (hex-val (byte s (fx+ i 3)))))
         (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
           -1
           (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
@@ -79,14 +73,15 @@
                            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
                            (bytes-byte (fxor 128 (fxand cp 63))))))))
 
-  ;; Checks that s[i] exists and lies in the UTF-8 continuation range [lo, hi].
+  ;; Reads a continuation byte once, after confirming it is inside the input.
   (def- cont-at-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (and (fx< i n) (fx>= (char-code-at s i) lo) (fx<= (char-code-at s i) hi)))
+    (and (fx< i n)
+         (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
 
   ;; Returns the byte length (2..4) of a strictly valid RFC 3629 UTF-8 sequence at i, or 0 when invalid
   ;; (overlong forms, UTF-16 surrogates encoded as CESU-8, code points above U+10FFFF, truncation).
   (def- utf8-len ((s str) (i i64) (n i64)) -> i64
-    (let ((c (char-code-at s i)))
+    (let ((c (byte s i)))
       (cond
         ((and (fx>= c 194) (fx<= c 223)) (if (cont-at-p s (fx+ i 1) n 128 191) 2 0))
         ((fx= c 224)
@@ -113,28 +108,39 @@
   ;; String parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Finds the next quote, backslash, control character, or invalid UTF-8 byte (valid multi-byte runs are skipped).
+  ;; Skips printable ASCII four bytes at a time, falling back to exact byte checks at a special byte or the tail.
   (def- scan-plain ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
-      (let ((b (char-code-at s i)))
+      (let ((b (byte s i)))
         (cond
           ((or (fx= b 34) (fx= b 92) (fx< b 32)) i)
-          ((fx< b 128) (scan-plain s (fx+ i 1) n))
-          (t
+          ((fx>= b 128)
            (let ((ul (utf8-len s i n)))
-             (if (fx= ul 0) i (scan-plain s (fx+ i ul) n))))))))
+             (if (fx= ul 0) i (scan-plain s (fx+ i ul) n))))
+          ((and (fx<= (fx+ i 4) n) (plain-word-p (bytes-u32-at s i)))
+           (scan-plain s (fx+ i 4) n))
+          (t (scan-plain s (fx+ i 1) n))))))
+
+  ;; Uses lane masks 0x20202020 and 0x80808080 for controls/non-ASCII, then checks quote and backslash.
+  ;; A borrow may flag extra bytes, but never hides a match; the scalar path then checks the first byte.
+  (def- plain-word-p ((w i64)) -> bool
+    (and (fx= (fxand (fxor w (fx- w 538976288)) 2155905152) 0)
+         (fx= (fxand (fx- (fxxor w 572662306) 16843009) 2155905152) 0)
+         (fx= (fxand (fx- (fxxor w 1549556828) 16843009) 2155905152) 0)))
 
   ;; Accumulates unescaped segments and decodes escape sequences until closing quote or error.
   (def- parse-str-loop ((s str) (i i64) (n i64) (acc StrParts))
     (let ((j (scan-plain s i n)))
       (if (fx>= j n)
         (values nil "unterminated JSON string" j)
-        (let* ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
-               (b (char-code-at s j)))
+        (let ((b (byte s j)))
           (cond
             ((fx= b 34)
-             (values t (string-join (reverse acc1) "") (fx+ j 1)))
+             (let ((body (if (null acc)
+                           (sub s i j)
+                           (bytes-concat (reverse (if (fx> j i) (cons (sub s i j) acc) acc))))))
+               (values t body (fx+ j 1))))
             ((fx< b 32)
              (values nil "unescaped control character in JSON string" j))
             ((fx>= b 128)
@@ -142,7 +148,8 @@
             ((fx>= (fx+ j 1) n)
              (values nil "unterminated escape in JSON string" j))
             (t
-             (let ((e (char-code-at s (fx+ j 1))))
+             (let ((e (byte s (fx+ j 1)))
+                   (acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
                (case e
                  (34  (parse-str-loop s (fx+ j 2) n (cons "\"" acc1)))
                  (92  (parse-str-loop s (fx+ j 2) n (cons "\\" acc1)))
@@ -160,8 +167,8 @@
                       ;; High surrogate: MUST be paired with valid low surrogate
                       ((and (fx>= u1 55296) (fx<= u1 56319))
                        (if (and (fx<= (fx+ j 12) n)
-                                (fx= (char-code-at s (fx+ j 6)) 92)
-                                (fx= (char-code-at s (fx+ j 7)) 117))
+                                (fx= (byte s (fx+ j 6)) 92)
+                                (fx= (byte s (fx+ j 7)) 117))
                          (let ((u2 (parse-hex4 s (fx+ j 8) n)))
                            (if (and (fx>= u2 56320) (fx<= u2 57343))
                              (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
@@ -189,40 +196,39 @@
 
   ;; Scans contiguous decimal digit bytes and returns index of first non-digit byte.
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (digit-p (char-code-at s i))))
+    (if (or (fx>= i n) (not (digit-p (byte s i))))
       i
       (scan-digits s (fx+ i 1) n)))
 
-  ;; Checks whether a parsed float value is finite, rejecting inf and nan sentinels.
+  ;; Tests for non-finite IEEE 754 values without allocating or formatting a decimal string.
   (def- f64-finite-p ((x f64)) -> bool
-    (let ((s (f64->str x)))
-      (not (or (equal s "inf") (equal s "-inf") (equal s "nan")))))
+    (let ((d (f64- x x))) (f64= d d)))
 
   ;; Parses an RFC 8259 strict numeric token, rejecting leading zeros, non-finite floats, and integer literals over
   ;; 4300 digits (the BigInt conversion is quadratic; the cap keeps parse linear in the input size).
   (def- parse-number ((s str) (i i64) (n i64))
     (let* ((start i)
-           (i1 (if (and (fx< i n) (fx= (char-code-at s i) 45)) (fx+ i 1) i))
+           (i1 (if (and (fx< i n) (fx= (byte s i) 45)) (fx+ i 1) i))
            (i2 (scan-digits s i1 n)))
       (cond
         ((fx= i2 i1)
          (values nil "invalid JSON number" start))
         ;; RFC 8259 forbids leading zeros like 01, -01, 00
-        ((and (fx> (fx- i2 i1) 1) (fx= (char-code-at s i1) 48))
+        ((and (fx> (fx- i2 i1) 1) (fx= (byte s i1) 48))
          (values nil "leading zero in JSON number" start))
         (t
-         (let* ((has-frac (and (fx< i2 n) (fx= (char-code-at s i2) 46)))
+         (let* ((has-frac (and (fx< i2 n) (fx= (byte s i2) 46)))
                 (i3 (if has-frac (scan-digits s (fx+ i2 1) n) i2)))
            (if (and has-frac (fx= i3 (fx+ i2 1)))
              (values nil "invalid fraction in JSON number" i2)
              (let* ((has-exp (and (fx< i3 n)
-                                  (let ((eb (char-code-at s i3)))
+                                  (let ((eb (byte s i3)))
                                     (or (fx= eb 101) (fx= eb 69)))))
                     (exp-digits-start
                       (if has-exp
                         (let ((e1 (fx+ i3 1)))
                           (if (and (fx< e1 n)
-                                   (let ((sb (char-code-at s e1)))
+                                   (let ((sb (byte s e1)))
                                      (or (fx= sb 43) (fx= sb 45))))
                             (fx+ e1 1)
                             e1))
@@ -253,7 +259,7 @@
         (let ((j (skip-ws s next n)))
           (if (fx>= j n)
             (values nil "unterminated JSON array" j)
-            (let ((b (char-code-at s j))
+            (let ((b (byte s j))
                   (acc1 (cons val acc)))
               (cond
                 ((fx= b 93)
@@ -265,13 +271,13 @@
 
   ;; Parses comma-separated string-key to value pairs into a HAMT map up to closing brace.
   (def- parse-object-loop ((s str) (i i64) (n i64) (m JsonObj) (depth i64))
-    (if (or (fx>= i n) (not (fx= (char-code-at s i) 34)))
+    (if (or (fx>= i n) (not (fx= (byte s i) 34)))
       (values nil "expected string key in JSON object" i)
       (bind (kok key k-next) (parse-string s i n)
         (if (not kok)
           (values nil key k-next)
           (let ((cpos (skip-ws s k-next n)))
-            (if (or (fx>= cpos n) (not (fx= (char-code-at s cpos) 58)))
+            (if (or (fx>= cpos n) (not (fx= (byte s cpos) 58)))
               (values nil "expected ':' after JSON object key" cpos)
               (bind (vok val v-next) (parse-value s (skip-ws s (fx+ cpos 1) n) n (fx+ depth 1))
                 (if (not vok)
@@ -280,7 +286,7 @@
                          (m1 (put m key val)))
                     (if (fx>= j n)
                       (values nil "unterminated JSON object" j)
-                      (let ((b (char-code-at s j)))
+                      (let ((b (byte s j)))
                         (cond
                           ((fx= b 125)
                            (values t m1 (fx+ j 1)))
@@ -293,43 +299,41 @@
   ;; Value dispatcher
   ;; ---------------------------------------------------------------------------
 
-  ;; Dispatches parsing of any JSON value at string position i; depth counts enclosing containers, so at most 128
-  ;; nested arrays/objects are accepted whether or not the innermost one is empty.
-  (def- parse-value ((s str) (i i64) (n i64) (depth i64))
-    (let ((p (skip-ws s i n)))
-        (if (fx>= p n)
-          (values nil "unexpected end of JSON input" p)
-          (let ((b (char-code-at s p)))
-            (cond
-              ((fx= b 34) (parse-string s p n))
-              ((and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
-               (values nil "JSON nesting depth exceeded" p))
-              ((fx= b 123)
-               (let ((p1 (skip-ws s (fx+ p 1) n)))
-                 (if (and (fx< p1 n) (fx= (char-code-at s p1) 125))
-                   (values t (map) (fx+ p1 1))
-                   (let (((m0 JsonObj) (map)))
-                     (parse-object-loop s p1 n m0 depth)))))
-              ((fx= b 91)
-               (let ((p1 (skip-ws s (fx+ p 1) n)))
-                 (if (and (fx< p1 n) (fx= (char-code-at s p1) 93))
-                   (values t #() (fx+ p1 1))
-                   (parse-array-loop s p1 n nil depth))))
-              ((and (fx= b 116) (fx<= (fx+ p 4) n) (string-eq-at s p "true"))
-               (values t 'json-true (fx+ p 4)))
-              ((and (fx= b 102) (fx<= (fx+ p 5) n) (string-eq-at s p "false"))
-               (values t 'json-false (fx+ p 5)))
-              ((and (fx= b 110) (fx<= (fx+ p 4) n) (string-eq-at s p "null"))
-               (values t 'json-null (fx+ p 4)))
-              ((or (fx= b 45) (digit-p b))
-               (parse-number s p n))
-              (t
-               (values nil (cat "unexpected character at offset " (str p)) p)))))))
+  ;; Dispatches a value after whitespace has been skipped; depth counts enclosing containers.
+  (def- parse-value ((s str) (p i64) (n i64) (depth i64))
+    (if (fx>= p n)
+      (values nil "unexpected end of JSON input" p)
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 34) (parse-string s p n))
+          ((and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
+           (values nil "JSON nesting depth exceeded" p))
+          ((fx= b 123)
+           (let ((p1 (bytes-skip-ws s (fx+ p 1))))
+             (if (and (fx< p1 n) (fx= (byte s p1) 125))
+               (values t (map) (fx+ p1 1))
+               (let (((m0 JsonObj) (map)))
+                 (parse-object-loop s p1 n m0 depth)))))
+          ((fx= b 91)
+           (let ((p1 (bytes-skip-ws s (fx+ p 1))))
+             (if (and (fx< p1 n) (fx= (byte s p1) 93))
+               (values t #() (fx+ p1 1))
+               (parse-array-loop s p1 n nil depth))))
+          ((and (fx= b 116) (fx<= (fx+ p 4) n) (string-eq-at s p "true"))
+           (values t 'json-true (fx+ p 4)))
+          ((and (fx= b 102) (fx<= (fx+ p 5) n) (string-eq-at s p "false"))
+           (values t 'json-false (fx+ p 5)))
+          ((and (fx= b 110) (fx<= (fx+ p 4) n) (string-eq-at s p "null"))
+           (values t 'json-null (fx+ p 4)))
+          ((or (fx= b 45) (digit-p b))
+           (parse-number s p n))
+          (t
+           (values nil (cat "unexpected character at offset " (str p)) p))))))
 
   ;; Parses a full JSON document string, returning (cons t val) or (cons nil error-message).
   (def parse ((s str)) -> ParseResult
     (let ((n (len s)))
-      (bind (ok val pos) (parse-value s 0 n 0)
+      (bind (ok val pos) (parse-value s (bytes-skip-ws s 0) n 0)
         (if (not ok)
           (cons nil val)
           (let ((end (skip-ws s pos n)))
@@ -363,33 +367,22 @@
             (hex-nibble (fxand (fxshr b 4) 15))
             (hex-nibble (fxand b 15))))))
 
-  ;; Finds the next byte needing an escape: quote, backslash, control character, or a byte that does not start a
-  ;; valid UTF-8 sequence (valid multi-byte runs are copied verbatim).
-  (def- scan-raw ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (char-code-at s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 92) (fx< b 32)) i)
-          ((fx< b 128) (scan-raw s (fx+ i 1) n))
-          (t
-           (let ((ul (utf8-len s i n)))
-             (if (fx= ul 0) i (scan-raw s (fx+ i ul) n))))))))
-
-  ;; Scans string for characters requiring escapes and builds properly escaped UTF-8 output.
-  (def- escape-loop ((s str) (i i64) (n i64) (acc StrParts)) -> str
-    (let ((j (scan-raw s i n)))
+  ;; Escapes only special or invalid bytes, leaving the surrounding UTF-8 runs intact.
+  (def- escape-loop ((s str) (i i64) (j i64) (n i64) (acc StrParts)) -> str
+    (let ((chunks (if (fx> j i) (cons (sub s i j) acc) acc)))
       (if (fx>= j n)
-        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
-          (string-join (reverse acc1) ""))
-        (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
-              (esc (esc-byte (char-code-at s j))))
-          (escape-loop s (fx+ j 1) n (cons esc acc1))))))
+        (bytes-concat (reverse (cons "\"" chunks)))
+        (let ((next (fx+ j 1)))
+          (escape-loop s next (scan-plain s next n) n
+                       (cons (esc-byte (byte s j)) chunks))))))
 
-  ;; Serializes a raw string into a double-quoted JSON string literal; bytes that are not valid UTF-8 are escaped as
-  ;; \u00XX (lossy, Latin-1 reading) so the output is always valid JSON text.
+  ;; Quotes a raw string as JSON, writing invalid UTF-8 bytes as lossy Latin-1 \u00XX escapes.
   (def quote-str ((s str)) -> str
-    (cat "\"" (escape-loop s 0 (len s) nil) "\""))
+    (let* ((n (len s))
+           (j (scan-plain s 0 n)))
+      (if (fx= j n)
+        (cat "\"" s "\"")
+        (escape-loop s 0 j n (list "\"")))))
 
   ;; Serializes a raw string into double-quoted JSON string literal (alias for quote-str).
   (def json-quote-str ((s str)) -> str (quote-str s))
@@ -404,7 +397,7 @@
   (def- scan-invalid-utf8 ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (char-code-at s i)))
+      (let ((b (byte s i)))
         (if (fx< b 128)
           (scan-invalid-utf8 s (fx+ i 1) n)
           (let ((ul (utf8-len s i n)))
@@ -417,7 +410,7 @@
         (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc)))
           (string-join (reverse acc1) ""))
         (let ((acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
-              (enc (utf8-encode (char-code-at s j))))
+              (enc (utf8-encode (byte s j))))
           (canonical-json-key-loop s (fx+ j 1) n (cons enc acc1))))))
 
   ;; Returns the exact decoded UTF-8 member name that quote-str produces (zero-copy when s is already valid UTF-8).
@@ -427,8 +420,24 @@
       (if (fx>= j n)
         s
         (canonical-json-key-loop s (fx+ j 1) n
-                                 (cons (utf8-encode (char-code-at s j))
+                                 (cons (utf8-encode (byte s j))
                                        (if (fx> j 0) (list (sub s 0 j)) nil))))))
+
+  ;; Detects when map keys can be serialized as-is, without coercion or deduplication.
+  (def- valid-string-keys-p ((keys (list any))) -> bool
+    (if (null keys)
+      t
+      (let ((k (car keys)))
+        (and (stringp k)
+             (let ((n (len k))) (fx= (scan-invalid-utf8 k 0 n) n))
+             (valid-string-keys-p (cdr keys))))))
+
+  ;; Serializes maps with distinct, valid UTF-8 string keys in the existing canonical order.
+  (def- stringify-string-map ((m (map any any)) (keys (list str)) (acc StrParts) (depth i64)) -> str
+    (if (null keys)
+      (cat "{" (string-join (reverse acc) ",") "}")
+      (let ((k (car keys)))
+        (stringify-string-map m (cdr keys) (cons (cat (quote-str k) ":" (stringify-d (get m k) depth)) acc) depth))))
 
   ;; Precomputes (cons valid-utf8-string-keys all-canonical-string-keys) so valid UTF-8 keys take precedence over
   ;; colliding invalid-UTF-8 string keys and all string keys take precedence over colliding coerced non-string keys.
@@ -495,9 +504,12 @@
        (error "exp.json/stringify: nesting depth exceeds 128"))
       ((vecp val) (stringify-vec-loop val 0 (len val) nil (fx+ depth 1)))
       ((mapp val)
-       (let* ((keys (map-keys val))
-              (ksets (string-key-sets keys (map) (map))))
-         (stringify-map-loop val keys nil (car ksets) (cdr ksets) (map) (map) (fx+ depth 1))))
+       (let ((keys (map-keys val))
+             (next-depth (fx+ depth 1)))
+         (if (valid-string-keys-p keys)
+           (stringify-string-map val keys nil next-depth)
+           (let ((ksets (string-key-sets keys (map) (map))))
+             (stringify-map-loop val keys nil (car ksets) (cdr ksets) (map) (map) next-depth)))))
       ((symbolp val) (quote-str (str val)))
       (t (quote-str (format-sexp val)))))
 

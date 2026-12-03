@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 442 fns, 0 structs | 174 effectful]
+// [Alien pure view (rust) | 441 fns, 0 structs | 174 effectful]
 // effects: sys-exec=62, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1788,7 +1788,7 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
     } else {
         let sh_pfx = concat("chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ");
         let sh_def = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"";
-        let sh_chk = (if al_truthy(create_p) { concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") } else { concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] && [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" = 700 ] || exit 1; fi; printf %s \"$d\"") });
+        let sh_chk = (if al_truthy(create_p) { concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"") } else { concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"") });
         let ex = (if d.is_none() { sys_exec(vec!["/bin/sh", "-c", concat(sh_def, "; ", sh_chk)], "") } else { sys_exec(vec!["/bin/sh", "-c", concat("PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; ", sh_chk), "_", d], "") });
         let rc = nth(0, ex);
         let out = nth(1, ex);
@@ -1808,7 +1808,7 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
 /// Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 // !caps: !exec
 pub fn xac_check_daemon_sock(ddir: String, sock: String) -> String {
-    let sh_cmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); od=$(stat -c '%u' \"$1\" 2>/dev/null) || exit 2; os=$(stat -c '%u' \"$2\" 2>/dev/null) || exit 2; [ \"$od\" = \"$me\" ] && [ \"$os\" = \"$me\" ] || exit 2; exit 0; fi; exit 1";
+    let sh_cmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1";
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", ddir, sock], "");
     let rc = nth(0, ex);
     if (rc == 0) {
@@ -1894,15 +1894,16 @@ pub fn xac_ux_rpc_worker(sock: String, wait_ms: i64) -> i64 {
     }
 }
 
-/// Execute a bounded AF_UNIX daemon RPC by spawning self under /usr/bin/timeout with newline/size guards.
-// !caps: !exec
+/// Keep the watchdog and the running executable, resolving its procfs path without a shell when possible.
+// !caps: (!fs-ro !exec)
 pub fn xac_ux_rpc(sock: String, req_str: String, deadline: String, wait_ms: String) -> XacResult<String> {
     if (al_truthy(xac_has_bad_ctrl_p(req_str)) || al_truthy(xac_str_contains_p(req_str, "\n")) || al_truthy(xac_str_contains_p(req_str, "\r"))) {
         cons(None, "unsafe control character in daemon request")
     } else if (req_str.len() > 65535) {
         cons(None, "daemon request too large")
     } else {
-        let ex = sys_exec(vec!["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, wait_ms], concat(req_str, "\n"));
+        let self_ = sys_readlink("/proc/self");
+        let ex = sys_exec((if (al_truthy(self_) && al_truthy(xac_pos_uint_str(self_))) { vec!["/usr/bin/timeout", "--kill-after=0.1s", deadline, concat("/proc/", self_, "/exe"), "--internal-daemon-rpc", sock, wait_ms] } else { vec!["/bin/sh", "-c", "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\"", "_", deadline, sock, wait_ms] }), concat(req_str, "\n"));
         let rc = head(ex);
         if (rc == 0) {
             let out = head(tail(ex));
@@ -1918,7 +1919,7 @@ pub fn xac_ux_rpc(sock: String, req_str: String, deadline: String, wait_ms: Stri
 }
 
 /// Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit).
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 pub fn xac_ux_rpc_control(sock: String, req: String) -> XacResult<String> {
     xac_ux_rpc(sock, req, "0.5s", "500")
 }
@@ -1941,13 +1942,13 @@ pub fn xac_daemon_identity_matches_p(reply: XacResult<String>, fingerprint: Stri
 }
 
 /// Confirm the selected compiler fingerprint before sending a build request.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 pub fn xac_daemon_matches_p(sock: String, fingerprint: String) -> bool {
     xac_daemon_identity_matches_p(xac_ux_rpc_control(sock, "(identity)"), fingerprint)
 }
 
 /// Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 pub fn xac_wait_daemon_loop(ddir: String, sock: String, fingerprint: String, tries: i64) -> bool {
     let st = xac_check_daemon_sock(ddir, sock);
     if (st == "ok") {
@@ -2019,7 +2020,7 @@ pub fn xac_entry_flavor(entry: String) -> String {
 }
 
 /// Ask a running daemon for its flavour; daemons that predate `(flavor)` (reply ERR) are legacy "elf" daemons.
-// !caps: !exec
+// !caps: (!fs-ro !exec)
 pub fn xac_daemon_flavor(sock: String) -> String {
     let r = xac_ux_rpc_control(sock, "(flavor)");
     if (al_truthy(head(r)) && al_truthy(xac_starts_with_p(tail(r), "FLAVOR "))) {
@@ -4133,29 +4134,6 @@ pub fn xac_ascii_tolower(c: i64) -> i64 {
     }
 }
 
-/// Conservative pre-check: any case-insensitive occurrence of "import" anywhere in the text (inside strings, comments or
-/// |...| too), OR any `|` / `\` character (which can spell "import" as |i\mport| or |import|), forces the full parse.
-/// Never misses an import form, whatever the lexical context.
-/// Test whether the 6 bytes at index i spell 'import' case-insensitively.
-pub fn xac_import_at_p(s: String, i: i64, n: i64) -> bool {
-    ((al_wrap((i + 6)) <= n) && ((xac_ascii_tolower(al_at(s, i)) == 105) && ((xac_ascii_tolower(al_at(s, al_wrap((i + 1)))) == 109) && ((xac_ascii_tolower(al_at(s, al_wrap((i + 2)))) == 112) && ((xac_ascii_tolower(al_at(s, al_wrap((i + 3)))) == 111) && ((xac_ascii_tolower(al_at(s, al_wrap((i + 4)))) == 114) && (xac_ascii_tolower(al_at(s, al_wrap((i + 5)))) == 116)))))))
-}
-
-/// Scan source text for any potential import form or '|'/'\' escape that requires full parsing.
-pub fn xac_may_have_import_loop(s: String, i: i64, n: i64) -> bool {
-    if (i >= n) {
-        None
-    } else if al_truthy(xac_import_at_p(s, i, n)) {
-        true
-    } else if (al_at(s, i) == 124) {
-        true
-    } else if (al_at(s, i) == 92) {
-        true
-    } else {
-        xac_may_have_import_loop(s, al_wrap((i + 1)), n)
-    }
-}
-
 /// Test whether index i begins a case-insensitive delimiter-terminated 'defmacro' token.
 pub fn xac_match_defmacro_at_p(s: String, i: i64, n: i64) -> bool {
     (if (al_wrap((i + 8)) <= n) { (if (xac_ascii_tolower(al_at(s, i)) == 100) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 1)))) == 101) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 2)))) == 102) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 3)))) == 109) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 4)))) == 97) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 5)))) == 99) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 6)))) == 114) { (if (xac_ascii_tolower(al_at(s, al_wrap((i + 7)))) == 111) { (if (al_wrap((i + 8)) == n) { true } else { xac_is_delim(al_at(s, al_wrap((i + 8)))) }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None }) } else { None })
@@ -4529,13 +4507,18 @@ pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
     }
 }
 
-/// Return true if source text could contain an (import ...) form and therefore requires AST import scanning.
+/// Search only at a candidate i/I. Folding bit 5 matches ASCII case pairs without copying the source.
+pub fn xac_find_import_case(s: String, i: i64, last: i64, lead: i64) -> bool {
+    let p = bytes_find_byte(s, i, lead);
+    (if (p >= 0) { (if (p <= last) { (if (((bytes_u32_at(s, p) & 3755991007) == 1330662729) && ((bytes_u32_at(s, al_wrap((p + 2))) & 3755991007) == 1414680400)) { true } else { xac_find_import_case(s, al_wrap((p + 1)), last, lead) }) } else { None }) } else { None })
+}
+
+/// Preserve the conservative reader gate: import text anywhere, bars, or backslashes trigger the full parse.
 pub fn xac_may_have_import_p(s: Val) -> bool {
-    if s.is_none() {
-        None
-    } else {
-        xac_may_have_import_loop(s, 0, s.len())
-    }
+    (if (!s.is_none()) { (if (bytes_find_byte(s, 0, 124) >= 0) { true } else { (if (bytes_find_byte(s, 0, 92) >= 0) { true } else { (if (string_find(s, "import", 0) >= 0) { true } else { {
+    let last = al_wrap((s.len() - 6));
+    al_or(xac_find_import_case(s, 0, last, 73), || xac_find_import_case(s, 0, last, 105))
+} }) }) }) } else { None })
 }
 
 /// Check whether a byte is a valid leading character of a dotted module path segment (letter or underscore).
@@ -7263,7 +7246,7 @@ pub fn xac_rc_corpus_path() -> Val {
 // !caps: (!io !fs-ro !try)
 pub fn xac_reader_self_test() -> i64 {
     let e1 = xac_rc_check_all(xac_rc_snippets(), 0);
-    let imp_ok = (if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) { (if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) { (!(al_truthy(xac_may_have_import_p("(def a () 1)")))) } else { None }) } else { None });
+    let imp_ok = (if al_truthy(xac_may_have_import_p("(def a () '|\"|) (import m)")) { (if al_truthy(xac_may_have_import_p("(def a () '|;|) (IMPORT m)")) { (if al_truthy(xac_may_have_import_p("(ImPoRt m)")) { (if al_truthy(xac_may_have_import_p("(|i\\mport| m)")) { (if al_truthy(xac_may_have_import_p("\\")) { (!(al_truthy(xac_may_have_import_p("(def a () 1)")))) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let args_ok = (if al_truthy(head(xac_validate_args(""))) { (if al_truthy(head(xac_validate_args("  "))) { (if al_truthy(head(xac_validate_args("; comment"))) { (if al_truthy(head(xac_validate_args("()"))) { (if al_truthy(head(xac_validate_args("(|a b| 2.5) ; comment"))) { ((head(xac_validate_args("(42) (43)"))).is_none() && ((head(xac_validate_args("(42) tail"))).is_none() && (head(xac_validate_args("(42 . 43)"))).is_none())) } else { None }) } else { None }) } else { None }) } else { None }) } else { None });
     let cp = xac_rc_corpus_path();
     let e2 = (if cp.is_none() { None } else { xac_rc_check(read_file(cp)) });
