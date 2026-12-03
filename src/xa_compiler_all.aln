@@ -159064,7 +159064,31 @@
     ((equal (car (cdr (car env))) 3) t)
     (t (xa-env-has-xmm-p (cdr env)))))
 
-;; Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` ops.
+;; Match an `-O2` typed `(i64-vec-ref v i)` or `(at v i)` where `v` is proven `i64-vec` and `i` is a fixnum.
+(def xa-o2-typed-i64vecref-p (expr ctx mod)
+  (and (xa-cmod-o2-p mod)
+    (pairp expr)
+    (symbolp (car expr))
+    (let ((hn (str (car expr)))
+          (args (cdr expr)))
+      (and (or (equal hn "i64-vec-ref") (equal hn "at"))
+        (equal (xa-list-len args) 2)
+        (xa-unshadowed-builtin-p hn ctx mod)
+        (equal (xa-expr-type (car args) ctx mod) "i64-vec")
+        (xa-expr-fixnum-p (nth 1 args) ctx mod)))))
+
+;; Match an `-O2` typed `u8-vec-ref`/`i32-vec-ref` or `(at v i)` on `u8-vec`/`i32-vec` with a fixnum index.
+(def xa-o2-typed-pvecref-p (hn args argc ctx mod)
+  (and (xa-cmod-o2-p mod)
+    (equal argc 2)
+    (or (and (equal hn "u8-vec-ref") (equal (xa-expr-type (car args) ctx mod) "u8-vec"))
+      (and (equal hn "i32-vec-ref") (equal (xa-expr-type (car args) ctx mod) "i32-vec"))
+      (and (equal hn "at")
+        (let ((vt (xa-expr-type (car args) ctx mod)))
+          (or (equal vt "u8-vec") (equal vt "i32-vec")))))
+    (xa-expr-fixnum-p (nth 1 args) ctx mod)))
+
+;; Tail-recursive worklist verifier proving an expression tree consists solely of atoms and pure inline `fx*` or zero-call typed-load ops.
 (def xa-cg-fx-tree-loop (wl steps ctx mod)
   (cond
     ((null wl) t)
@@ -159083,7 +159107,10 @@
             (cond
               ((null (xa-unshadowed-builtin-p hn ctx mod)) nil)
               ((and (equal argc 1) (equal hn "fx-"))
-               (xa-cg-fx-tree-loop (cons (car args) rem) (- steps 1) ctx mod))
+               (let ((a0 (car args)))
+                 (if (xa-o2-typed-i64vecref-p a0 ctx mod)
+                   (xa-cg-fx-tree-loop (cons (car (cdr a0)) (cons (nth 1 (cdr a0)) rem)) (- steps 1) ctx mod)
+                   (xa-cg-fx-tree-loop (cons a0 rem) (- steps 1) ctx mod))))
               ((and (equal argc 2)
                  (or (equal hn "fx+")
                    (equal hn "fx-")
@@ -159093,14 +159120,28 @@
                    (equal hn "fxxor")
                    (equal hn "fxshl")
                    (equal hn "fxshr")))
+               (let* ((a1 (car args))
+                      (a2 (nth 1 args))
+                      (w1 (if (xa-o2-typed-i64vecref-p a2 ctx mod)
+                            (cons (car (cdr a2)) (cons (nth 1 (cdr a2)) rem))
+                            (cons a2 rem)))
+                      (w2 (if (and (xa-atom-in-p a2 ctx) (xa-o2-typed-i64vecref-p a1 ctx mod))
+                            (cons (car (cdr a1)) (cons (nth 1 (cdr a1)) w1))
+                            (cons a1 w1))))
+                 (xa-cg-fx-tree-loop w2 (- steps 1) ctx mod)))
+              ((and (xa-cmod-o2-p mod) (equal argc 2) (equal hn "bytes-u32-at"))
+               (xa-cg-fx-tree-loop (cons (car args) (cons (nth 1 args) rem)) (- steps 1) ctx mod))
+              ((xa-o2-typed-pvecref-p hn args argc ctx mod)
                (xa-cg-fx-tree-loop (cons (car args) (cons (nth 1 args) rem)) (- steps 1) ctx mod))
               (t nil)))))))))
 
-;; Test whether an expression is a bounded pure `fx*` tree safe to evaluate while holding a temporary in `r10`/`r9`/`r11`.
+;; Test whether an expression is a bounded pure `fx*` tree (or direct typed `i64-vec` load) safe while holding a temporary in `r10`/`r9`/`r11`.
 (def xa-cg-fx-tree-p (expr ctx mod)
-  (if (or (null (pairp expr)) (null (symbolp (car expr))))
-    nil
-    (xa-cg-fx-tree-loop (list expr) 16 ctx mod)))
+  (cond
+    ((or (null (pairp expr)) (null (symbolp (car expr)))) nil)
+    ((xa-o2-typed-i64vecref-p expr ctx mod)
+     (xa-cg-fx-tree-loop (list (car (cdr expr)) (nth 1 (cdr expr))) 16 ctx mod))
+    (t (xa-cg-fx-tree-loop (list expr) 16 ctx mod))))
 
 ;; Pick the first unused temporary scratch register from `(r10, r9, r11)` not occupied in `env`.
 (def xa-cg-pick-alu-treg (env)
@@ -159110,7 +159151,7 @@
     ((null (xa-env-uses-reg-p env 11)) 11)
     (t nil)))
 
-;; Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` ops without touching `r10`.
+;; Tail-recursive worklist verifier proving an expression compiles via atomic/linear `fx*` or zero-call typed-load ops without touching `r10`.
 (def xa-cg-r10-free-loop (wl steps ctx mod)
   (cond
     ((null wl) t)
@@ -159129,7 +159170,10 @@
             (cond
               ((null (xa-unshadowed-builtin-p hn ctx mod)) nil)
               ((and (equal argc 1) (equal hn "fx-"))
-               (xa-cg-r10-free-loop (cons (car args) rem) (- steps 1) ctx mod))
+               (let ((a0 (car args)))
+                 (if (xa-o2-typed-i64vecref-p a0 ctx mod)
+                   (xa-cg-r10-free-loop (cons (car (cdr a0)) (cons (nth 1 (cdr a0)) rem)) (- steps 1) ctx mod)
+                   (xa-cg-r10-free-loop (cons a0 rem) (- steps 1) ctx mod))))
               ((and (equal argc 2)
                  (or (equal hn "fx+")
                    (equal hn "fx-")
@@ -159143,17 +159187,117 @@
                      (a2 (nth 1 args)))
                  (cond
                    ((xa-atom-in-p a2 ctx)
-                    (xa-cg-r10-free-loop (cons a1 rem) (- steps 1) ctx mod))
+                    (if (xa-o2-typed-i64vecref-p a1 ctx mod)
+                      (xa-cg-r10-free-loop (cons (car (cdr a1)) (cons (nth 1 (cdr a1)) rem)) (- steps 1) ctx mod)
+                      (xa-cg-r10-free-loop (cons a1 rem) (- steps 1) ctx mod)))
                    ((and (xa-atom-in-p a1 ctx) (xa-cg-atom-pure-p a1 ctx))
-                    (xa-cg-r10-free-loop (cons a2 rem) (- steps 1) ctx mod))
+                    (if (xa-o2-typed-i64vecref-p a2 ctx mod)
+                      (xa-cg-r10-free-loop (cons (car (cdr a2)) (cons (nth 1 (cdr a2)) rem)) (- steps 1) ctx mod)
+                      (xa-cg-r10-free-loop (cons a2 rem) (- steps 1) ctx mod)))
                    (t nil))))
+              ((and (xa-cmod-o2-p mod) (equal argc 2) (equal hn "bytes-u32-at"))
+               (xa-cg-r10-free-loop (cons (car args) (cons (nth 1 args) rem)) (- steps 1) ctx mod))
+              ((xa-o2-typed-pvecref-p hn args argc ctx mod)
+               (xa-cg-r10-free-loop (cons (car args) (cons (nth 1 args) rem)) (- steps 1) ctx mod))
               (t nil)))))))))
 
-;; Test whether an expression compiles via linear `fx*` ops (bounded depth) without clobbering `r10`.
+;; Test whether an expression compiles via linear `fx*` or zero-call typed-load ops without clobbering `r10`.
 (def xa-cg-r10-free-e2-p (expr ctx mod)
   (if (or (null (pairp expr)) (null (symbolp (car expr))))
     nil
     (xa-cg-r10-free-loop (list expr) 8 ctx mod)))
+
+;; Evaluate an expression into rax, using zero-call direct-trap fixnum loading for `-O2` typed `i64-vec` indexing.
+(def xa-cg-expr-fx (expr ctx mod)
+  (if (xa-o2-typed-i64vecref-p expr ctx mod)
+    (xa-cg-inline-i64vecref-fx-over (cdr expr) nil ctx mod)
+    (xa-cg-expr expr nil ctx mod)))
+
+;; Evaluate a two-argument expression pair into rdi (7) and rsi (6) for fixnum-only ops, eliding BigInt boxing on terminal typed `i64-vec` loads.
+(def xa-cg-pair-args-fx (e1 e2 ctx mod)
+  (cond
+    ((xa-atom-in-p e2 ctx)
+     (if (xa-atom-in-p e1 ctx)
+       (->> mod
+         (xa-emit-atom-into e1 7 ctx)
+         (xa-emit-atom-into e2 6 ctx)
+         (cons ctx))
+       (let* ((saved (xa-fnctx-xfcslot ctx))
+              (r1 (xa-cg-expr-fx e1 ctx mod))
+              (ctx1 (xa-ctx-restore-car saved r1)))
+         (->> (xa-emit (cdr r1) (mov-rr 7 0))
+           (xa-emit-atom-into e2 6 ctx1)
+           (cons ctx1)))))
+    ((and (xa-atom-in-p e1 ctx) (xa-cg-atom-pure-p e1 ctx))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r2 (xa-cg-expr-fx e2 ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r2)))
+       (->> (xa-emit (cdr r2) (mov-rr 6 0))
+         (xa-emit-atom-into e1 7 ctx1)
+         (cons ctx1))))
+    (t
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (sp (xa-ctx-alloc-slot ctx))
+            (s0 (car sp))
+            (ctx1 (cdr sp))
+            (r1 (xa-cg-expr e1 nil ctx1 mod))
+            (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r1))
+            (m1 (xa-emit (cdr r1) (mov-mr 5 (xa-slot-off s0) 0)))
+            (r2 (xa-cg-expr-fx e2 ctx2 m1))
+            (ctx3 (xa-ctx-restore-car saved r2)))
+       (cons ctx3
+         (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
+           (mov-rm 7 5 (xa-slot-off s0))))))))
+
+;; Evaluate a two-argument pair into rax (0) and rsi (6) for binary fixnum ALU ops, eliding BigInt boxing on terminal typed `i64-vec` loads.
+(def xa-cg-pair-args-alu-fx (e1 e2 ctx mod)
+  (cond
+    ((xa-atom-in-p e2 ctx)
+     (if (xa-atom-in-p e1 ctx)
+       (->> mod
+         (xa-emit-atom-into e1 0 ctx)
+         (xa-emit-atom-into e2 6 ctx)
+         (cons ctx))
+       (let* ((saved (xa-fnctx-xfcslot ctx))
+              (r1 (xa-cg-expr-fx e1 ctx mod))
+              (ctx1 (xa-ctx-restore-car saved r1))
+              (m1 (xa-emit-atom-into e2 6 ctx1 (cdr r1))))
+         (cons ctx1 m1))))
+    ((and (xa-atom-in-p e1 ctx) (xa-cg-atom-pure-p e1 ctx))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r2 (xa-cg-expr-fx e2 ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r2)))
+       (->> (xa-emit (cdr r2) (mov-rr 6 0))
+         (xa-emit-atom-into e1 0 ctx1)
+         (cons ctx1))))
+    ((and (xa-cmod-o2-p mod)
+       (null (xa-fnctx-xfcleaf ctx))
+       (null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) 10))
+       (if (xa-o2-typed-i64vecref-p e2 ctx mod)
+         (xa-cg-r10-free-loop (list (car (cdr e2)) (nth 1 (cdr e2))) 8 ctx mod)
+         (xa-cg-r10-free-e2-p e2 ctx mod)))
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (r1 (xa-cg-expr e1 nil ctx mod))
+            (ctx1 (xa-ctx-restore-car saved r1))
+            (m1 (xa-emit (cdr r1) (mov-rr 10 0)))
+            (r2 (xa-cg-expr-fx e2 ctx1 m1))
+            (ctx2 (xa-ctx-restore-car saved r2)))
+       (cons ctx2
+         (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
+           (mov-rr 0 10)))))
+    (t
+     (let* ((saved (xa-fnctx-xfcslot ctx))
+            (sp (xa-ctx-alloc-slot ctx))
+            (s0 (car sp))
+            (ctx1 (cdr sp))
+            (r1 (xa-cg-expr e1 nil ctx1 mod))
+            (ctx2 (xa-ctx-restore-car (xa-fnctx-xfcslot ctx1) r1))
+            (m1 (xa-emit (cdr r1) (mov-mr 5 (xa-slot-off s0) 0)))
+            (r2 (xa-cg-expr-fx e2 ctx2 m1))
+            (ctx3 (xa-ctx-restore-car saved r2)))
+       (cons ctx3
+         (xa-emit (xa-emit (cdr r2) (mov-rr 6 0))
+           (mov-rm 0 5 (xa-slot-off s0))))))))
 
 ;; Evaluate a two-argument pair directly into rax (0) and rsi (6) for binary ALU operations without mov-rr 0 7 trampolines.
 (def xa-cg-pair-args-alu (e1 e2 ctx mod)
@@ -161327,14 +161471,32 @@
                     nil
                     (let ((pr (xa-o2-cf2-case-loop (cdr args) ctx tail (cons (list (car args) ctx nil) rem))))
                       (if (null pr) nil (xa-o2-cf-ext-loop (cdr pr) selffn allowcca mod mode)))))
+                 ((and (equal hname "values")
+                    (equal tail t)
+                    (<= (xa-list-len args) 8)
+                    (null (xa-lex-lookup "values" (xa-fnctx-xfcenv ctx))))
+                  (xa-o2-cf-ext-loop (xa-o2-cf2-push-nontail args ctx rem) selffn allowcca mod mode))
                  (t
                   (let ((argc (xa-list-len args)))
                     (cond
                       ((and (> (len selffn) 0)
                          (equal hname selffn)
-                         tail
+                         (equal tail t)
                          (null (xa-lex-lookup hname (xa-fnctx-xfcenv ctx)))
                          (equal argc (xa-list-len (xa-fnctx-xfcparams ctx))))
+                       (xa-o2-cf-ext-loop (xa-o2-cf2-push-nontail args ctx rem) selffn allowcca mod mode))
+                      ((and (equal tail t)
+                         (equal (xa-fnctx-xfcinlinedepth ctx) 0)
+                         (equal (xa-cg-arena-depth ctx) 0)
+                         (null (xa-cmod-xcmprof mod))
+                         (null (xa-fnctx-xfcleaf ctx))
+                         (null (xa-lex-lookup hname (xa-fnctx-xfcenv ctx)))
+                         (let ((frec (xa-sb-get-val hname (xa-cmod-xcmfuns mod))))
+                           (and (not (null frec))
+                             (equal argc (nth 1 frec))
+                             (null (xa-o2-fn-f64abi-p hname mod))
+                             (or (equal (xa-cmod-declared-retcnt hname mod) 1)
+                               (null (xa-sb-get hname (xa-cmod-xcminline mod)))))))
                        (xa-o2-cf-ext-loop (xa-o2-cf2-push-nontail args ctx rem) selffn allowcca mod mode))
                       ((null (xa-unshadowed-builtin-p hname ctx mod)) nil)
                       (t
@@ -161458,10 +161620,28 @@
     (equal hname "i32-vecp")
     (equal hname "u8-vecp")))
 
+;; Queue arguments of a fixnum builtin for call-free analysis, unwrapping zero-call terminal typed `i64-vec` loads.
+(def xa-o2-cf-push-fxargs (args argc ctx mod wl)
+  (if (equal argc 1)
+    (let ((e1 (car args)))
+      (if (xa-o2-typed-i64vecref-p e1 ctx mod)
+        (xa-o2-cf-push-list (cdr e1) ctx wl)
+        (cons (cons e1 ctx) wl)))
+    (let* ((e1 (car args))
+           (e2 (nth 1 args))
+           (wl1 (if (xa-o2-typed-i64vecref-p e2 ctx mod)
+                  (xa-o2-cf-push-list (cdr e2) ctx wl)
+                  (cons (cons e2 ctx) wl))))
+      (if (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx mod))
+        (xa-o2-cf-push-list (cdr e1) ctx wl1)
+        (cons (cons e1 ctx) wl1)))))
+
 ;; Check whether a builtin call compiles completely inline (call-free) under current inferred argument types.
 (def xa-o2-cf-builtin-p (hname args argc ctx mod wl)
   (cond
-    ((xa-o2-cf-fxop-p hname argc) (cons t (xa-o2-cf-push-list args ctx wl)))
+    ((xa-o2-cf-fxop-p hname argc) (cons t (xa-o2-cf-push-fxargs args argc ctx mod wl)))
+    ((xa-o2-typed-pvecref-p hname args argc ctx mod)
+     (cons t (xa-o2-cf-push-list args ctx wl)))
     ((and (equal argc 2) (equal hname "eq"))
      (cons t (xa-o2-cf-push-list args ctx wl)))
     ((and (equal argc 1) (xa-o2-cf-pred-p hname))
@@ -161858,24 +162038,24 @@
              t
              (xa-o2-reg-live-in-env-p (cdr env) r remexprs nseen))))))))
 
-;; Report whether scratch register `r` is unused in `savedenv` and holds no live binding in `remexprs`.
-(def xa-o2-scratch-reg-free-p (r ctx savedenv remexprs)
+;; Report whether scratch register `r` is free or holds only bindings dead in `remexprs` (reclaiming dead `savedenv` regs in tail position).
+(def xa-o2-scratch-reg-free-p (r ctx savedenv remexprs tailo2)
   (cond
     ((null (xa-env-uses-reg-p (xa-fnctx-xfcenv ctx) r)) t)
-    ((xa-env-uses-reg-p savedenv r) nil)
+    ((and (null (equal tailo2 t)) (xa-env-uses-reg-p savedenv r)) nil)
     (t (null (xa-o2-reg-live-in-env-p (xa-fnctx-xfcenv ctx) r remexprs nil)))))
 
-;; Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` regs) in one scan.
-(def xa-pick-free-scratch-pair-dead (cands ctx savedenv remexprs first-free)
+;; Find `(first-free . first-non8)` available scratch registers (including dead intra-`let*` and tail `savedenv` regs) in one scan.
+(def xa-pick-free-scratch-pair-dead (cands ctx savedenv remexprs tailo2 first-free)
   (if (null cands)
     (cons first-free nil)
     (let ((r (car cands)))
-      (if (xa-o2-scratch-reg-free-p r ctx savedenv remexprs)
+      (if (xa-o2-scratch-reg-free-p r ctx savedenv remexprs tailo2)
         (let ((ff (if (null first-free) r first-free)))
           (if (not (equal r 8))
             (cons ff r)
-            (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs ff)))
-        (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs first-free)))))
+            (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs tailo2 ff)))
+        (xa-pick-free-scratch-pair-dead (cdr cands) ctx savedenv remexprs tailo2 first-free)))))
 
 ;; Check whether a `let*` binding `vname` remains unshadowed through `rembnds` and is referenced in `body`.
 (def xa-cg-letstar-live-to-body-p (vname rembnds body)
@@ -161962,9 +162142,9 @@
         ((and (equal sreg 8) (equal res 'dyn-cca)) nil)
         (t t)))))
 
-;; Select the first available caller-saved scratch register (including dead intra-`let*` scratch regs) proven call-free over `vname`'s live range.
+;; Select the first available caller-saved scratch register (including dead intra-`let*` and tail regs) proven call-free over `vname`'s live range.
 (def xa-cg-letstar-pick-scratch (cands vname isfix rembnds body ctx savedenv remexprs tailo2 mod)
-  (let* ((fp (xa-pick-free-scratch-pair-dead cands ctx savedenv remexprs nil))
+  (let* ((fp (xa-pick-free-scratch-pair-dead cands ctx savedenv remexprs tailo2 nil))
          (ff (car fp))
          (fn8 (cdr fp)))
     (if (null ff)
@@ -165321,6 +165501,41 @@
       (cmp-ri 1 sub)
       (jcc "ne" lslow))))
 
+;; Emit `-O2` zero-call inline `i32-vec-ref` / `u8-vec-ref` load for proven typed vector and fixnum index, handling negative wraparound in a cold stub.
+(def xa-cg-inline-pvecref-body-o2 (isi32 vreg ireg inb intail ctx mod)
+  (if inb
+    (cons ctx
+      (xa-emit mod
+        (mov-rr 1 ireg)
+        (sar-ri 1 3)
+        (lea-rm 2 vreg 11)
+        (xa-cmod-emit (list (if isi32 120 40) 0 2 1))
+        (shl-ri 0 3)
+        (xa-finish-tail intail ctx)))
+    (let* ((lp1 (xa-cmod-label ".Ln" mod))
+           (lneg (car lp1))
+           (lp2 (xa-cmod-label ".Ll" (cdr lp1)))
+           (lload (car lp2)))
+      (cons ctx
+        (xa-emit (cdr lp2)
+          (mov-rr 1 ireg)
+          (sar-ri 1 3)
+          (mov-rm 2 vreg 3)
+          (cmp-rr 1 2)
+          (jcc "ae" lneg)
+          (label lload)
+          (lea-rm 2 vreg 11)
+          (xa-cmod-emit (list (if isi32 120 40) 0 2 1))
+          (shl-ri 0 3)
+          (xa-cmod-emit-cold (list 0 lneg))
+          (xa-cmod-emit-cold (list 10 1 0))
+          (xa-cmod-emit-cold (list 5 "ge" "rt_prim_oob"))
+          (xa-cmod-emit-cold (list 23 1 2))
+          (xa-cmod-emit-cold (list 10 1 0))
+          (xa-cmod-emit-cold (list 5 "l" "rt_prim_oob"))
+          (xa-cmod-emit-cold (list 7 lload))
+          (xa-finish-tail intail ctx))))))
+
 ;; Emit inline `i32-vec-ref` / `u8-vec-ref` indexed element load, eliding tag and bounds checks when proven by static types and BCE.
 (def xa-cg-inline-pvecref-over (ty sub isi32 slowlbl args intail ctx mod)
   (let* ((vexpr (car args))
@@ -165328,40 +165543,123 @@
          (vt (xa-expr-type vexpr ctx mod))
          (ispv (equal vt ty))
          (ifix (xa-expr-fixnum-p iexpr ctx mod))
+         (inb (xa-bce-inbounds-p vexpr iexpr ctx mod)))
+    (if (and (xa-cmod-o2-p mod) ispv ifix)
+      (let ((rv (xa-cg-reg-atom vexpr ctx))
+            (ri (xa-cg-reg-atom iexpr ctx)))
+        (cond
+          ((and (not (null rv)) (not (null ri)))
+           (xa-cg-inline-pvecref-body-o2 isi32 rv ri inb intail ctx mod))
+          ((and (not (null rv)) (xa-atom-in-p iexpr ctx))
+           (xa-cg-inline-pvecref-body-o2 isi32 rv 0 inb intail ctx (xa-emit-atom-into iexpr 0 ctx mod)))
+          ((and (not (null rv)) (xa-cg-callee-saved-p rv))
+           (let* ((saved (xa-fnctx-xfcslot ctx))
+                  (r1 (xa-cg-expr iexpr nil ctx mod))
+                  (ctx1 (xa-ctx-restore-car saved r1)))
+             (xa-cg-inline-pvecref-body-o2 isi32 rv 0 inb intail ctx1 (cdr r1))))
+          (t
+           (let ((pr (xa-cg-pair-args vexpr iexpr ctx mod)))
+             (xa-cg-inline-pvecref-body-o2 isi32 7 6 inb intail (car pr) (cdr pr))))))
+      (let* ((pr (xa-cg-pair-args vexpr iexpr ctx mod))
+             (ctx1 (car pr)))
+        (if (and ispv ifix inb)
+          (cons ctx1
+            (xa-emit (xa-emit (cdr pr) (mov-rr 1 6))
+              (sar-ri 1 3)
+              (lea-rm 2 7 11)
+              (xa-cmod-emit (list (if isi32 120 40) 0 2 1))
+              (shl-ri 0 3)
+              (xa-finish-tail intail ctx1)))
+          (let* ((lp1 (xa-cmod-label ".Ls" (cdr pr)))
+                 (lslow (car lp1))
+                 (lp2 (xa-cmod-label ".Ld" (cdr lp1)))
+                 (ldone (car lp2))
+                 (m7 (xa-cg-pvec-tag5-chk ispv sub 7 lslow (cdr lp2)))
+                 (m8 (xa-cg-vecref-idx-tag ifix lslow m7))
+                 (m9 (xa-emit m8 (mov-rr 1 6)))
+                 (m10 (xa-emit m9 (sar-ri 1 3))))
+            (cons ctx1
+              (xa-emit (if inb
+                m10
+                (xa-emit m10
+                  (mov-rm 2 7 3)
+                  (cmp-rr 1 2)
+                  (jcc "ae" lslow)))
+                (lea-rm 2 7 11)
+                (xa-cmod-emit (list (if isi32 120 40) 0 2 1))
+                (shl-ri 0 3)
+                (label ldone)
+                (xa-cmod-emit-cold (list 0 lslow))
+                (xa-cmod-emit-cold (list 9 slowlbl))
+                (xa-cmod-emit-cold (list 7 ldone))
+                (xa-finish-tail intail ctx1)))))))))
+
+;; Emit `-O2` typed `i64-vec` load with zero-call cold negative-index wraparound and either BigInt boxing or direct `rt_err_not_num` trap (`fxonly`).
+(def xa-cg-inline-i64vecref-body-o2 (vreg ireg inb fxonly intail ctx mod)
+  (if inb
+    (let* ((m0 (xa-emit mod (lea-rm 2 vreg 11) (add-rr 2 ireg) (mov-rm 0 2 0))))
+      (if fxonly
+        (cons ctx
+          (xa-emit m0
+            (imul-rri 0 0 8)
+            (jcc "o" "rt_err_not_num")
+            (xa-finish-tail intail ctx)))
+        (let* ((lp (xa-cmod-label ".Ld" m0))
+               (ldone (car lp)))
+          (cons ctx
+            (xa-emit (cdr lp)
+              (xa-cg-raw-i64-box-rax ldone)
+              (xa-finish-tail intail ctx))))))
+    (let* ((m0 (if (equal ireg 6) mod (xa-emit mod (mov-rr 6 ireg))))
+           (lp1 (xa-cmod-label ".Ln" m0))
+           (lneg (car lp1))
+           (lp2 (xa-cmod-label ".Ll" (cdr lp1)))
+           (lload (car lp2))
+           (m1 (xa-emit (cdr lp2)
+                 (mov-rm 1 vreg 3)
+                 (shl-ri 1 3)
+                 (cmp-rr 6 1)
+                 (jcc "ae" lneg)
+                 (label lload)
+                 (lea-rm 2 vreg 11)
+                 (add-rr 2 6)
+                 (mov-rm 0 2 0)))
+           (m2 (if fxonly
+                 (xa-emit m1 (imul-rri 0 0 8) (jcc "o" "rt_err_not_num"))
+                 (let* ((lp3 (xa-cmod-label ".Ld" m1))
+                        (ldone (car lp3)))
+                   (xa-cg-raw-i64-box-rax ldone (cdr lp3))))))
+      (cons ctx
+        (xa-emit m2
+          (xa-cmod-emit-cold (list 0 lneg))
+          (xa-cmod-emit-cold (list 10 6 0))
+          (xa-cmod-emit-cold (list 5 "ge" "rt_prim_oob"))
+          (xa-cmod-emit-cold (list 23 6 1))
+          (xa-cmod-emit-cold (list 10 6 0))
+          (xa-cmod-emit-cold (list 5 "l" "rt_prim_oob"))
+          (xa-cmod-emit-cold (list 7 lload))
+          (xa-finish-tail intail ctx))))))
+
+;; Emit an `-O2` typed `i64-vec` element load that traps directly to `rt_err_not_num` on 61-bit fixnum overflow for fixnum-only consumers.
+(def xa-cg-inline-i64vecref-fx-over (args intail ctx mod)
+  (let* ((vexpr (car args))
+         (iexpr (nth 1 args))
          (inb (xa-bce-inbounds-p vexpr iexpr ctx mod))
-         (pr (xa-cg-pair-args vexpr iexpr ctx mod))
-         (ctx1 (car pr)))
-    (if (and ispv ifix inb)
-      (cons ctx1
-        (xa-emit (xa-emit (cdr pr) (mov-rr 1 6))
-          (sar-ri 1 3)
-          (lea-rm 2 7 11)
-          (xa-cmod-emit (list (if isi32 120 40) 0 2 1))
-          (shl-ri 0 3)
-          (xa-finish-tail intail ctx1)))
-      (let* ((lp1 (xa-cmod-label ".Ls" (cdr pr)))
-             (lslow (car lp1))
-             (lp2 (xa-cmod-label ".Ld" (cdr lp1)))
-             (ldone (car lp2))
-             (m7 (xa-cg-pvec-tag5-chk ispv sub 7 lslow (cdr lp2)))
-             (m8 (xa-cg-vecref-idx-tag ifix lslow m7))
-             (m9 (xa-emit m8 (mov-rr 1 6)))
-             (m10 (xa-emit m9 (sar-ri 1 3))))
-        (cons ctx1
-          (xa-emit (if inb
-            m10
-            (xa-emit m10
-              (mov-rm 2 7 3)
-              (cmp-rr 1 2)
-              (jcc "ae" lslow)))
-            (lea-rm 2 7 11)
-            (xa-cmod-emit (list (if isi32 120 40) 0 2 1))
-            (shl-ri 0 3)
-            (label ldone)
-            (xa-cmod-emit-cold (list 0 lslow))
-            (xa-cmod-emit-cold (list 9 slowlbl))
-            (xa-cmod-emit-cold (list 7 ldone))
-            (xa-finish-tail intail ctx1)))))))
+         (rv (xa-cg-reg-atom vexpr ctx))
+         (ri (xa-cg-reg-atom iexpr ctx)))
+    (cond
+      ((and (not (null rv)) (not (null ri)))
+       (xa-cg-inline-i64vecref-body-o2 rv ri inb t intail ctx mod))
+      ((and (not (null rv)) (xa-atom-in-p iexpr ctx))
+       (xa-cg-inline-i64vecref-body-o2 rv 6 inb t intail ctx (xa-emit-atom-into iexpr 6 ctx mod)))
+      ((and (not (null rv)) (xa-cg-callee-saved-p rv))
+       (let* ((saved (xa-fnctx-xfcslot ctx))
+              (r1 (xa-cg-expr iexpr nil ctx mod))
+              (ctx1 (xa-ctx-restore-car saved r1)))
+         (xa-cg-inline-i64vecref-body-o2 rv 0 inb t intail ctx1 (cdr r1))))
+      (t
+       (let ((pr (xa-cg-pair-args vexpr iexpr ctx mod)))
+         (xa-cg-inline-i64vecref-body-o2 7 6 inb t intail (car pr) (cdr pr)))))))
 
 ;; Emits a checked packed i64 load, boxing it on fixnum overflow and eliding bounds checks when proven.
 (def xa-cg-inline-i64vecref-over (args intail ctx mod)
@@ -165370,38 +165668,54 @@
          (vt (xa-expr-type vexpr ctx mod))
          (isi64v (equal vt "i64-vec"))
          (ifix (xa-expr-fixnum-p iexpr ctx mod))
-         (inb (xa-bce-inbounds-p vexpr iexpr ctx mod))
-         (pr (xa-cg-pair-args vexpr iexpr ctx mod))
-         (ctx1 (car pr))
-         (lp (xa-cmod-label ".Ld" (cdr pr)))
-         (ldone (car lp)))
-    (if (and isi64v ifix inb)
-      (cons ctx1
-        (xa-emit (xa-emit (cdr lp) (lea-rm 2 7 11))
-          (add-rr 2 6)
-          (mov-rm 0 2 0)
-          (xa-cg-raw-i64-box-rax ldone)
-          (xa-finish-tail intail ctx1)))
-      (let* ((lp1 (xa-cmod-label ".Ls" (cdr lp)))
-             (lslow (car lp1))
-             (m7 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp1)))
-             (m8 (xa-cg-vecref-idx-tag ifix lslow m7)))
-        (cons ctx1
-          (xa-emit (if inb
-            m8
-            (xa-emit m8
-              (mov-rm 1 7 3)
-              (shl-ri 1 3)
-              (cmp-rr 6 1)
-              (jcc "ae" lslow)))
-            (lea-rm 2 7 11)
-            (add-rr 2 6)
-            (mov-rm 0 2 0)
-            (xa-cg-raw-i64-box-rax ldone)
-            (xa-cmod-emit-cold (list 0 lslow))
-            (xa-cmod-emit-cold (list 9 "rt_b_i64_vec_ref"))
-            (xa-cmod-emit-cold (list 7 ldone))
-            (xa-finish-tail intail ctx1)))))))
+         (inb (xa-bce-inbounds-p vexpr iexpr ctx mod)))
+    (if (and (xa-cmod-o2-p mod) isi64v ifix)
+      (let ((rv (xa-cg-reg-atom vexpr ctx))
+            (ri (xa-cg-reg-atom iexpr ctx)))
+        (cond
+          ((and (not (null rv)) (not (null ri)))
+           (xa-cg-inline-i64vecref-body-o2 rv ri inb nil intail ctx mod))
+          ((and (not (null rv)) (xa-atom-in-p iexpr ctx))
+           (xa-cg-inline-i64vecref-body-o2 rv 6 inb nil intail ctx (xa-emit-atom-into iexpr 6 ctx mod)))
+          ((and (not (null rv)) (xa-cg-callee-saved-p rv))
+           (let* ((saved (xa-fnctx-xfcslot ctx))
+                  (r1 (xa-cg-expr iexpr nil ctx mod))
+                  (ctx1 (xa-ctx-restore-car saved r1)))
+             (xa-cg-inline-i64vecref-body-o2 rv 0 inb nil intail ctx1 (cdr r1))))
+          (t
+           (let ((pr (xa-cg-pair-args vexpr iexpr ctx mod)))
+             (xa-cg-inline-i64vecref-body-o2 7 6 inb nil intail (car pr) (cdr pr))))))
+      (let* ((pr (xa-cg-pair-args vexpr iexpr ctx mod))
+             (ctx1 (car pr))
+             (lp (xa-cmod-label ".Ld" (cdr pr)))
+             (ldone (car lp)))
+        (if (and isi64v ifix inb)
+          (cons ctx1
+            (xa-emit (xa-emit (cdr lp) (lea-rm 2 7 11))
+              (add-rr 2 6)
+              (mov-rm 0 2 0)
+              (xa-cg-raw-i64-box-rax ldone)
+              (xa-finish-tail intail ctx1)))
+          (let* ((lp1 (xa-cmod-label ".Ls" (cdr lp)))
+                 (lslow (car lp1))
+                 (m7 (xa-cg-i64vec-tag5-chk isi64v 7 lslow (cdr lp1)))
+                 (m8 (xa-cg-vecref-idx-tag ifix lslow m7)))
+            (cons ctx1
+              (xa-emit (if inb
+                m8
+                (xa-emit m8
+                  (mov-rm 1 7 3)
+                  (shl-ri 1 3)
+                  (cmp-rr 6 1)
+                  (jcc "ae" lslow)))
+                (lea-rm 2 7 11)
+                (add-rr 2 6)
+                (mov-rm 0 2 0)
+                (xa-cg-raw-i64-box-rax ldone)
+                (xa-cmod-emit-cold (list 0 lslow))
+                (xa-cmod-emit-cold (list 9 "rt_b_i64_vec_ref"))
+                (xa-cmod-emit-cold (list 7 ldone))
+                (xa-finish-tail intail ctx1)))))))))
 
 ;; Worklist verifier proving an integer subexpression compiles call-free without clobbering live XMM scratch registers.
 (def xa-f64-safe-fixexpr-loop (wl ctx mod)
@@ -169053,11 +169367,39 @@
          (isidx (xa-expr-fixnum-p iexpr ctx mod))
          (rs (if (equal kind 0) (xa-cg-reg-atom sexpr ctx) nil))
          (ri (if (equal kind 0) (xa-cg-reg-atom iexpr ctx) nil)))
-    (if (and (null (null rs)) (null (null ri)))
-      (xa-cg-inline-bytes-at-body width kind rs ri isstr isidx intail ctx mod)
-      (let* ((pr (xa-cg-pair-args sexpr iexpr ctx mod))
-             (ctx1 (car pr)))
-        (xa-cg-inline-bytes-at-body width kind 7 6 isstr isidx intail ctx1 (cdr pr))))))
+    (cond
+      ((and (equal kind 0)
+         (not (null rs))
+         (numberp iexpr)
+         (>= iexpr 0)
+         (xa-i32-fits (+ iexpr 14)))
+       (let ((m1 (if isstr
+                   mod
+                   (xa-emit mod
+                     (lea-rm 1 rs -2)
+                     (test-ri 1 7)
+                     (jcc "ne" "rt_bytes_notstr")))))
+         (cons ctx
+           (xa-emit m1
+             (mov-rm 2 rs 6)
+             (cmp-ri 2 (+ iexpr 4))
+             (jcc "b" "rt_prim_oob")
+             (mov-rm32 0 rs (+ iexpr 14))
+             (shl-ri 0 3)
+             (xa-finish-tail intail ctx)))))
+      ((and (null (null rs)) (null (null ri)))
+       (xa-cg-inline-bytes-at-body width kind rs ri isstr isidx intail ctx mod))
+      ((and (equal kind 0) (not (null rs)) (xa-atom-in-p iexpr ctx))
+       (xa-cg-inline-bytes-at-body width kind rs 0 isstr isidx intail ctx (xa-emit-atom-into iexpr 0 ctx mod)))
+      ((and (equal kind 0) (not (null rs)) (xa-cg-callee-saved-p rs))
+       (let* ((saved (xa-fnctx-xfcslot ctx))
+              (r1 (xa-cg-expr iexpr nil ctx mod))
+              (ctx1 (xa-ctx-restore-car saved r1)))
+         (xa-cg-inline-bytes-at-body width kind rs 0 isstr isidx intail ctx1 (cdr r1))))
+      (t
+       (let* ((pr (xa-cg-pair-args sexpr iexpr ctx mod))
+              (ctx1 (car pr)))
+         (xa-cg-inline-bytes-at-body width kind 7 6 isstr isidx intail ctx1 (cdr pr)))))))
 
 ;; Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`.
 (def xa-cg-sliceref-tag-chk (isslice mod)
@@ -169155,22 +169497,35 @@
 (def xa-cg-branch-fx-cmp (cc e1 e2 wanttrue lbl ctx mod)
   (let ((jccuse (xa-pick-cc cc wanttrue)))
     (if (xa-small-fix-imm-p e2)
-      (if (xa-expr-fixnum-p e1 ctx mod)
-        (xa-cg-branch-cmp-imm-fast jccuse e1 e2 lbl ctx mod)
-        (let* ((saved (xa-fnctx-xfcslot ctx))
-               (r1 (xa-cg-expr e1 nil ctx mod))
-               (ctx1 (xa-ctx-restore-car saved r1))
-               (m0 (xa-cg-chk-fix-reg 0 nil (cdr r1)))
-               (k8 (* e2 8)))
-          (cons ctx1
-            (xa-emit m0
-              (cmp-ri 0 k8)
-              (jcc jccuse lbl)))))
-      (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
-             (isf2 (xa-expr-fixnum-p e2 ctx mod)))
-        (if (and isf1 isf2)
+      (cond
+        ((xa-expr-fixnum-p e1 ctx mod)
+         (xa-cg-branch-cmp-imm-fast jccuse e1 e2 lbl ctx mod))
+        ((xa-o2-typed-i64vecref-p e1 ctx mod)
+         (let* ((saved (xa-fnctx-xfcslot ctx))
+                (r1 (xa-cg-expr-fx e1 ctx mod))
+                (ctx1 (xa-ctx-restore-car saved r1))
+                (k8 (* e2 8)))
+           (cons ctx1
+             (xa-emit (cdr r1)
+               (cmp-ri 0 k8)
+               (jcc jccuse lbl)))))
+        (t
+         (let* ((saved (xa-fnctx-xfcslot ctx))
+                (r1 (xa-cg-expr e1 nil ctx mod))
+                (ctx1 (xa-ctx-restore-car saved r1))
+                (m0 (xa-cg-chk-fix-reg 0 nil (cdr r1)))
+                (k8 (* e2 8)))
+           (cons ctx1
+             (xa-emit m0
+               (cmp-ri 0 k8)
+               (jcc jccuse lbl))))))
+      (let* ((usefx1 (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx mod)))
+             (usefx2 (xa-o2-typed-i64vecref-p e2 ctx mod))
+             (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
+             (isf2 (or (xa-expr-fixnum-p e2 ctx mod) usefx2)))
+        (if (and isf1 isf2 (null usefx1) (null usefx2))
           (xa-cg-branch-cmp-fast jccuse e1 e2 lbl ctx mod)
-          (let ((pr (xa-cg-pair-args e1 e2 ctx mod)))
+          (let ((pr (xa-cg-pair-args-fx e1 e2 ctx mod)))
             (cons (car pr)
               (xa-emit (cdr pr)
                 (xa-cg-chk-fix2 isf1 isf2)
@@ -169182,23 +169537,37 @@
   (let* ((e1 (car args))
          (e2 (nth 1 args)))
     (if (xa-small-fix-imm-p e2)
-      (if (xa-expr-fixnum-p e1 ctx mod)
-        (xa-cg-inline-cmp-imm-fast cc e1 e2 intail ctx mod)
-        (let* ((saved (xa-fnctx-xfcslot ctx))
-               (r1 (xa-cg-expr e1 nil ctx mod))
-               (ctx1 (xa-ctx-restore-car saved r1))
-               (m0 (xa-cg-chk-fix-reg 0 nil (cdr r1)))
-               (k8 (* e2 8)))
-          (cons ctx1
-            (xa-emit m0
-              (cmp-ri 0 k8)
-              (xa-emit-bool-cmov cc)
-              (xa-finish-tail intail ctx1)))))
-      (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
-             (isf2 (xa-expr-fixnum-p e2 ctx mod)))
-        (if (and isf1 isf2)
+      (cond
+        ((xa-expr-fixnum-p e1 ctx mod)
+         (xa-cg-inline-cmp-imm-fast cc e1 e2 intail ctx mod))
+        ((xa-o2-typed-i64vecref-p e1 ctx mod)
+         (let* ((saved (xa-fnctx-xfcslot ctx))
+                (r1 (xa-cg-expr-fx e1 ctx mod))
+                (ctx1 (xa-ctx-restore-car saved r1))
+                (k8 (* e2 8)))
+           (cons ctx1
+             (xa-emit (cdr r1)
+               (cmp-ri 0 k8)
+               (xa-emit-bool-cmov cc)
+               (xa-finish-tail intail ctx1)))))
+        (t
+         (let* ((saved (xa-fnctx-xfcslot ctx))
+                (r1 (xa-cg-expr e1 nil ctx mod))
+                (ctx1 (xa-ctx-restore-car saved r1))
+                (m0 (xa-cg-chk-fix-reg 0 nil (cdr r1)))
+                (k8 (* e2 8)))
+           (cons ctx1
+             (xa-emit m0
+               (cmp-ri 0 k8)
+               (xa-emit-bool-cmov cc)
+               (xa-finish-tail intail ctx1))))))
+      (let* ((usefx1 (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx mod)))
+             (usefx2 (xa-o2-typed-i64vecref-p e2 ctx mod))
+             (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
+             (isf2 (or (xa-expr-fixnum-p e2 ctx mod) usefx2)))
+        (if (and isf1 isf2 (null usefx1) (null usefx2))
           (xa-cg-inline-cmp-fast cc e1 e2 intail ctx mod)
-          (let* ((pr (xa-cg-pair-args e1 e2 ctx mod))
+          (let* ((pr (xa-cg-pair-args-fx e1 e2 ctx mod))
                  (m0 (xa-cg-chk-fix2 isf1 isf2 (cdr pr)))
                  (m1 (xa-emit m0 (cmp-rr 7 6)))
                  (m2 (xa-emit-bool-cmov cc m1)))
@@ -169206,9 +169575,10 @@
 
 ;; Compile unary `(fx- x)` inline with a fixnum tag check and wrapping `neg rax`.
 (def xa-cg-inline-fxneg-on (e1 intail ctx mod)
-  (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
+  (let* ((usefx1 (xa-o2-typed-i64vecref-p e1 ctx mod))
+         (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
          (saved (xa-fnctx-xfcslot ctx))
-         (r1 (xa-cg-expr e1 nil ctx mod))
+         (r1 (xa-cg-expr-fx e1 ctx mod))
          (ctx1 (xa-ctx-restore-car saved r1)))
     (->> r1
       cdr
@@ -169219,16 +169589,21 @@
 
 ;; Emit a binary fixnum ALU op (`add`/`sub`/`or`/`and`/`xor`) using direct reg-reg or reserved scratch-reg (`r10`/`r9`/`r11`) targeting when safe.
 (def xa-cg-inline-fxbin-alu (rrop comm e1 e2 intail ctx mod)
-  (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
-         (isf2 (xa-expr-fixnum-p e2 ctx mod))
+  (let* ((usefx1 (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx mod)))
+         (usefx2 (xa-o2-typed-i64vecref-p e2 ctx mod))
+         (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
+         (isf2 (or (xa-expr-fixnum-p e2 ctx mod) usefx2))
+         (r1 (if comm (xa-cg-reg-atom e1 ctx) nil))
          (r2 (xa-cg-reg-atom e2 ctx)))
     (cond
       ((and (null (null r2))
-         (or (xa-atom-in-p e1 ctx) (xa-cg-callee-saved-p r2)))
+         (or (xa-atom-in-p e1 ctx)
+           (xa-cg-callee-saved-p r2)
+           (and (xa-cmod-o2-p mod) (xa-cg-fx-tree-p e1 ctx mod))))
        (let* ((saved (xa-fnctx-xfcslot ctx))
               (ev (if (xa-atom-in-p e1 ctx)
                     (cons ctx (xa-emit-atom-into e1 0 ctx mod))
-                    (let ((rr (xa-cg-expr e1 nil ctx mod)))
+                    (let ((rr (xa-cg-expr-fx e1 ctx mod)))
                       (cons (xa-ctx-restore-car saved rr) (cdr rr)))))
               (ctx1 (car ev)))
          (->> ev
@@ -169236,6 +169611,24 @@
            (xa-cg-chk-fix-reg 0 isf1)
            (xa-cg-chk-fix-reg r2 isf2)
            (xa-cmod-emit (list rrop 0 r2))
+           (xa-finish-tail intail ctx1)
+           (cons ctx1))))
+      ((and comm
+         (null (null r1))
+         (or (xa-atom-in-p e2 ctx)
+           (xa-cg-callee-saved-p r1)
+           (and (xa-cmod-o2-p mod) (xa-cg-fx-tree-p e2 ctx mod))))
+       (let* ((saved (xa-fnctx-xfcslot ctx))
+              (ev (if (xa-atom-in-p e2 ctx)
+                    (cons ctx (xa-emit-atom-into e2 0 ctx mod))
+                    (let ((rr (xa-cg-expr-fx e2 ctx mod)))
+                      (cons (xa-ctx-restore-car saved rr) (cdr rr)))))
+              (ctx1 (car ev)))
+         (->> ev
+           cdr
+           (xa-cg-chk-fix-reg 0 isf2)
+           (xa-cg-chk-fix-reg r1 isf1)
+           (xa-cmod-emit (list rrop 0 r1))
            (xa-finish-tail intail ctx1)
            (cons ctx1))))
       ((and (xa-cmod-o2-p mod)
@@ -169246,20 +169639,20 @@
          (xa-cg-fx-tree-p e2 ctx mod))
        (let* ((treg (xa-cg-pick-alu-treg (xa-fnctx-xfcenv ctx)))
               (saved (xa-fnctx-xfcslot ctx))
-              (r1 (xa-cg-expr e1 nil ctx mod))
-              (ctx1 (xa-ctx-restore-car saved r1))
+              (r1ev (xa-cg-expr e1 nil ctx mod))
+              (ctx1 (xa-ctx-restore-car saved r1ev))
               (oldenv (xa-fnctx-xfcenv ctx1))
               (resctx (xa-ctx-reserve-reg ctx1 treg))
-              (m1 (xa-emit (cdr r1) (mov-rr treg 0)))
-              (r2ev (xa-cg-expr e2 nil resctx m1))
+              (m1 (xa-emit (cdr r1ev) (mov-rr treg 0)))
+              (r2ev (xa-cg-expr-fx e2 resctx m1))
               (ctx2 (xa-ctx-with-env (xa-ctx-restore-car saved r2ev) oldenv))
-              (m2 (xa-cg-chk-fix-reg 0 isf2 (xa-cg-chk-fix-reg treg isf1 (cdr r2ev))))
+              (m2 (xa-cg-chk-fix-reg 0 isf2 (xa-cg-chk-fix-reg treg (xa-expr-fixnum-p e1 ctx mod) (cdr r2ev))))
               (m3 (if comm
                     (xa-cmod-emit (list rrop 0 treg) m2)
                     (xa-cmod-emit (list rrop 0 6) (xa-emit (xa-emit m2 (mov-rr 6 0)) (mov-rr 0 treg))))))
          (cons ctx2 (xa-finish-tail intail ctx2 m3))))
       (t
-       (let* ((pr (xa-cg-pair-args-alu e1 e2 ctx mod))
+       (let* ((pr (xa-cg-pair-args-alu-fx e1 e2 ctx mod))
               (m0 (xa-cg-chk-fix-alu isf1 isf2 (cdr pr)))
               (m1 (xa-cmod-emit (list rrop 0 6) m0)))
          (cons (car pr) (xa-finish-tail intail (car pr) m1)))))))
@@ -169274,9 +169667,10 @@
 
 ;; Emit an immediate fixnum arithmetic or bitwise instruction (`add`/`sub`/`and`/`or`/`xor` with `k * 8`), eliding no-op 0.
 (def xa-cg-inline-fx-riop (riop e1 k intail ctx mod)
-  (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
+  (let* ((usefx1 (xa-o2-typed-i64vecref-p e1 ctx mod))
+         (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
          (saved (xa-fnctx-xfcslot ctx))
-         (r1 (xa-cg-expr e1 nil ctx mod))
+         (r1 (xa-cg-expr-fx e1 ctx mod))
          (ctx1 (xa-ctx-restore-car saved r1))
          (m0 (xa-cg-chk-fix-reg 0 isf1 (cdr r1))))
     (if (and (equal k 0) (not (equal riop 31)))
@@ -169300,9 +169694,11 @@
     ((xa-mul-const-ok-p e1)
      (xa-cg-inline-fxmul-const-on e2 e1 intail ctx mod))
     (t
-     (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
-            (isf2 (xa-expr-fixnum-p e2 ctx mod))
-            (pr (xa-cg-pair-args-alu e1 e2 ctx mod))
+     (let* ((usefx1 (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx mod)))
+            (usefx2 (xa-o2-typed-i64vecref-p e2 ctx mod))
+            (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
+            (isf2 (or (xa-expr-fixnum-p e2 ctx mod) usefx2))
+            (pr (xa-cg-pair-args-alu-fx e1 e2 ctx mod))
             (m0 (xa-cg-chk-fix-alu isf1 isf2 (cdr pr)))
             (m1 (xa-emit m0 (sar-ri 0 3)))
             (m2 (xa-emit m1 (imul-rr 0 6))))
@@ -169310,9 +169706,10 @@
 
 ;; Compile wrapping `fx*` by a constant using `0`/`1`/`-1`, power-of-two `shl`, `imul-rri`, or 64-bit `imul-rr`.
 (def xa-cg-inline-fxmul-const-on (e1 k intail ctx mod)
-  (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
+  (let* ((usefx1 (xa-o2-typed-i64vecref-p e1 ctx mod))
+         (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
          (saved (xa-fnctx-xfcslot ctx))
-         (r1 (xa-cg-expr e1 nil ctx mod))
+         (r1 (xa-cg-expr-fx e1 ctx mod))
          (ctx1 (xa-ctx-restore-car saved r1))
          (m0 (xa-cg-chk-fix-reg 0 isf1 (cdr r1))))
     (cond
@@ -169371,9 +169768,11 @@
 (def xa-cg-inline-fxshl-on (e1 e2 intail ctx cmod)
   (if (numberp e2)
     (xa-cg-inline-fxshl-const-on e1 (mod e2 64) intail ctx cmod)
-    (let* ((isf1 (xa-expr-fixnum-p e1 ctx cmod))
-           (isf2 (xa-expr-fixnum-p e2 ctx cmod))
-           (pr (xa-cg-pair-args e1 e2 ctx cmod))
+    (let* ((usefx1 (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx cmod)))
+           (usefx2 (xa-o2-typed-i64vecref-p e2 ctx cmod))
+           (isf1 (or (xa-expr-fixnum-p e1 ctx cmod) usefx1))
+           (isf2 (or (xa-expr-fixnum-p e2 ctx cmod) usefx2))
+           (pr (xa-cg-pair-args-fx e1 e2 ctx cmod))
            (m0 (xa-cg-chk-fix2 isf1 isf2 (cdr pr)))
            (m1 (xa-emit m0 (mov-rr 1 6)))
            (m2 (xa-emit m1 (sar-ri 1 3)))
@@ -169383,9 +169782,10 @@
 
 ;; Emit a constant-shift `fxshl` on a tag-checked fixnum (no-op when shift is 0).
 (def xa-cg-inline-fxshl-const-on (e1 sh intail ctx mod)
-  (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
+  (let* ((usefx1 (xa-o2-typed-i64vecref-p e1 ctx mod))
+         (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
          (saved (xa-fnctx-xfcslot ctx))
-         (r1 (xa-cg-expr e1 nil ctx mod))
+         (r1 (xa-cg-expr-fx e1 ctx mod))
          (ctx1 (xa-ctx-restore-car saved r1))
          (m0 (xa-cg-chk-fix-reg 0 isf1 (cdr r1))))
     (if (equal sh 0)
@@ -169397,9 +169797,11 @@
 (def xa-cg-inline-fxshr-on (e1 e2 intail ctx cmod)
   (if (numberp e2)
     (xa-cg-inline-fxshr-const-on e1 (mod e2 64) intail ctx cmod)
-    (let* ((isf1 (xa-expr-fixnum-p e1 ctx cmod))
-           (isf2 (xa-expr-fixnum-p e2 ctx cmod))
-           (pr (xa-cg-pair-args e1 e2 ctx cmod))
+    (let* ((usefx1 (and (xa-atom-in-p e2 ctx) (xa-o2-typed-i64vecref-p e1 ctx cmod)))
+           (usefx2 (xa-o2-typed-i64vecref-p e2 ctx cmod))
+           (isf1 (or (xa-expr-fixnum-p e1 ctx cmod) usefx1))
+           (isf2 (or (xa-expr-fixnum-p e2 ctx cmod) usefx2))
+           (pr (xa-cg-pair-args-fx e1 e2 ctx cmod))
            (m0 (xa-cg-chk-fix2 isf1 isf2 (cdr pr)))
            (m1 (xa-emit m0 (mov-rr 1 6)))
            (m2 (xa-emit m1 (sar-ri 1 3)))
@@ -169411,9 +169813,10 @@
 
 ;; Emit a constant arithmetic right shift on a fixnum using fast shift+mask when `sh <= 60`.
 (def xa-cg-inline-fxshr-const-on (e1 sh intail ctx mod)
-  (let* ((isf1 (xa-expr-fixnum-p e1 ctx mod))
+  (let* ((usefx1 (xa-o2-typed-i64vecref-p e1 ctx mod))
+         (isf1 (or (xa-expr-fixnum-p e1 ctx mod) usefx1))
          (saved (xa-fnctx-xfcslot ctx))
-         (r1 (xa-cg-expr e1 nil ctx mod))
+         (r1 (xa-cg-expr-fx e1 ctx mod))
          (ctx1 (xa-ctx-restore-car saved r1))
          (m0 (xa-cg-chk-fix-reg 0 isf1 (cdr r1))))
     (cond
