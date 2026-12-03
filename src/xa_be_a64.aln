@@ -6,6 +6,15 @@
 ;;; 0. Pure Stage-0 Helpers
 ;;; ============================================================================
 
+;; Backend AArch64 type aliases (Wave 1+2 parameterized containers).
+(type xa-be-a64-str-list (list str))
+(type xa-be-a64-i64-list (list i64))
+(type xa-be-a64-i64-pair (pair i64 i64))
+(type xa-be-a64-slot-map (map i64 i64))
+(type xa-be-a64-reg-off-list (list (pair str i64)))
+(type xa-be-a64-reg-pair-list (list (pair i64 i64)))
+(type (xa-be-a64-alist k v) (list (pair k v)))
+
 ;; Check whether a signed integer fits in Alien's 61-bit tagged fixnum range
 ;; ([-2^60, 2^60 - 1]) so immediate constants avoid heap bigint boxing.
 (def xa-be-a64-fixnum-fits (n)
@@ -17,17 +26,17 @@
 
 ;; Round a non-negative integer up to the next multiple of `align` (used for
 ;; 16B stack frames, 64KiB ELF segments, and static data object alignment).
-(def xa-be-a64-align-up (n align)
+(def xa-be-a64-align-up ((n i64) (align i64)) -> i64
   (if (or (<= align 1) (<= n 0))
     (if (< n 0) 0 n)
     (let ((rem (mod n align)))
       (if (equal rem 0) n (+ n (- align rem))))))
 
 ;; Return the larger of two fixnums; used to compute peak frame staging slots.
-(def xa-be-a64-max2 (a b) (if (fx>= a b) a b))
+(def xa-be-a64-max2 ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
 
 ;; Structural list membership predicate used for forbidden-register filtering and selftests.
-(def xa-be-a64-in-list-p (x xs)
+(def (xa-be-a64-in-list-p a) ((x a) (xs (list a))) -> bool
   (cond
     ((null xs) nil)
     ((equal x (car xs)) t)
@@ -47,7 +56,7 @@
   (xa-be-a64-join-errs-loop errs ""))
 
 ;; Decode an ASCII hex character ('0'-'9', 'a'-'f', 'A'-'F') to 0..15, or -1.
-(def xa-be-a64-hex-digit (cc)
+(def xa-be-a64-hex-digit ((cc i64)) -> i64
   (cond
     ((and (fx>= cc 48) (fx<= cc 57)) (fx- cc 48))
     ((and (fx>= cc 97) (fx<= cc 102)) (fx+ 10 (fx- cc 97)))
@@ -87,7 +96,7 @@
     (xa-be-a64-norm-qval-push-vec v (fx- i 1) n (cons (list 'eval (vec-ref v i)) stk))))
 
 ;; Convert a compile-time map literal into an association list for quote initialization.
-(def xa-be-a64-norm-qval-map-alist (ks m acc)
+(def (xa-be-a64-norm-qval-map-alist tk tv) ((ks (list tk)) (m (map tk tv)) (acc (xa-be-a64-alist tk tv))) -> (xa-be-a64-alist tk tv)
   (if (null ks)
     (reverse acc)
     (let ((k (car ks)))
@@ -165,7 +174,7 @@
     (if (null h) -1 (nth 2 h))))
 
 ;; Tail-recursively copy elements of a vector into a list.
-(def xa-be-a64-vec-to-list-loop (v i n acc)
+(def (xa-be-a64-vec-to-list-loop a) ((v (vec a)) (i i64) (n i64) (acc (list a))) -> (list a)
   (if (fx>= i n)
     (reverse acc)
     (xa-be-a64-vec-to-list-loop v (fx+ i 1) n (cons (vec-ref v i) acc))))
@@ -679,7 +688,7 @@
     (list w0 w1 w2 w3)))
 
 ;; Count how many 16-bit chunks equal 0 or 0xffff to choose the shorter MOVZ vs MOVN immediate sequence.
-(def xa-be-a64-count-eq (xs v acc)
+(def xa-be-a64-count-eq ((xs xa-be-a64-i64-list) (v i64) (acc i64)) -> i64
   (if (null xs)
     acc
     (xa-be-a64-count-eq (cdr xs) v (if (fx= (car xs) v) (fx+ acc 1) acc))))
@@ -1188,7 +1197,8 @@
     ((fx= (car (car al)) k) (cdr (car al)))
     (t (xa-be-a64-peep-al-get k (cdr al)))))
 
-(def xa-be-a64-peep-al-del-copy (r al acc)
+;; Remove all register-copy entries mentioning `r` as either destination or source.
+(def xa-be-a64-peep-al-del-copy ((r i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
   (if (null al)
     acc
     (let ((p (car al)))
@@ -1196,7 +1206,8 @@
         (xa-be-a64-peep-al-del-copy r (cdr al) acc)
         (xa-be-a64-peep-al-del-copy r (cdr al) (cons p acc))))))
 
-(def xa-be-a64-peep-al-del-and (r al acc)
+;; Remove all bitmask-AND cache entries whose target or source register equals `r`.
+(def xa-be-a64-peep-al-del-and ((r i64) al acc)
   (if (null al)
     acc
     (let ((p (car al)))
@@ -1204,7 +1215,8 @@
         (xa-be-a64-peep-al-del-and r (cdr al) acc)
         (xa-be-a64-peep-al-del-and r (cdr al) (cons p acc))))))
 
-(def xa-be-a64-peep-al-del-slot-reg (r al acc)
+;; Invalidate cached stack-slot entries holding register `r`.
+(def xa-be-a64-peep-al-del-slot-reg ((r i64) (al xa-be-a64-reg-pair-list) (acc xa-be-a64-reg-pair-list)) -> xa-be-a64-reg-pair-list
   (if (null al)
     acc
     (let ((p (car al)))
@@ -1212,7 +1224,8 @@
         (xa-be-a64-peep-al-del-slot-reg r (cdr al) acc)
         (xa-be-a64-peep-al-del-slot-reg r (cdr al) (cons p acc))))))
 
-(def xa-be-a64-peep-al-del-slot-off (off al acc)
+;; Invalidate cached stack-slot entries for frame offset `off`.
+(def (xa-be-a64-peep-al-del-slot-off v) ((off i64) (al (xa-be-a64-alist i64 v)) (acc (xa-be-a64-alist i64 v))) -> (xa-be-a64-alist i64 v)
   (if (null al)
     acc
     (let ((p (car al)))
@@ -1914,7 +1927,7 @@
 ;;; ============================================================================
 
 ;; Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
-(def xa-be-a64-c-clobbers ()
+(def xa-be-a64-c-clobbers () -> xa-be-a64-str-list
   '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"
     "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15"
     "d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"
@@ -1922,7 +1935,7 @@
     "d24" "d25" "d26" "d27" "d28" "d29"))
 
 ;; Identify runtime functions using the variadic `(x0=argc, x1=argv_ptr)` ABI rather than fixed arg regs.
-(def xa-be-a64-rt-variadic-p (rt-name)
+(def xa-be-a64-rt-variadic-p ((rt-name str)) -> bool
   (or (equal rt-name "rt_b_vec")
       (equal rt-name "rt_b_list")
       (equal rt-name "rt_b_append")
@@ -1941,7 +1954,7 @@
       (equal rt-name "rt_b_xa_jit_sandbox_isolated")))
 
 ;; Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
-(def xa-be-a64-rt-nogc-p (rt-name)
+(def xa-be-a64-rt-nogc-p ((rt-name str)) -> bool
   (or (equal rt-name "rt_b_fx_add")
       (equal rt-name "rt_b_fx_sub")
       (equal rt-name "rt_b_fx_mul")
@@ -2352,7 +2365,7 @@
     (t (xa-be-a64-vregs-has-simd-p vregs (fx+ i 1) n))))
 
 ;; Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-(def xa-be-a64-split-raw-slots (i max-idx simd-m s16-acc s8-acc)
+(def xa-be-a64-split-raw-slots ((i i64) (max-idx i64) simd-m (s16-acc xa-be-a64-i64-list) (s8-acc xa-be-a64-i64-list)) -> (pair xa-be-a64-i64-list xa-be-a64-i64-list)
   (cond
     ((fx> i max-idx) (cons (reverse s16-acc) (reverse s8-acc)))
     ((xa-sb-has-p i simd-m)
@@ -2361,21 +2374,21 @@
      (xa-be-a64-split-raw-slots (fx+ i 1) max-idx simd-m s16-acc (cons i s8-acc)))))
 
 ;; Assign 16-byte-aligned negative `x29` offsets to SIMD spill slots.
-(def xa-be-a64-map-16b-slots (slots base-pos m)
+(def xa-be-a64-map-16b-slots ((slots xa-be-a64-i64-list) (base-pos i64) (m xa-be-a64-slot-map)) -> xa-be-a64-slot-map
   (if (null slots)
     m
     (let ((npos (fx+ base-pos 16)))
       (xa-be-a64-map-16b-slots (cdr slots) npos (xa-sb-put (car slots) (fx- 0 npos) m)))))
 
 ;; Assign 8-byte negative `x29` offsets to scalar raw spill slots.
-(def xa-be-a64-map-8b-slots (slots base-pos m)
+(def xa-be-a64-map-8b-slots ((slots xa-be-a64-i64-list) (base-pos i64) (m xa-be-a64-slot-map)) -> xa-be-a64-slot-map
   (if (null slots)
     m
     (let ((npos (fx+ base-pos 8)))
       (xa-be-a64-map-8b-slots (cdr slots) npos (xa-sb-put (car slots) (fx- 0 npos) m)))))
 
 ;; Extract callee-saved GC-root register names from RA's `saved-roots` descriptor list.
-(def xa-be-a64-extract-root-regs (saved-roots acc)
+(def xa-be-a64-extract-root-regs (saved-roots (acc xa-be-a64-str-list)) -> xa-be-a64-str-list
   (if (null saved-roots)
     (reverse acc)
     (let* ((it (car saved-roots))
@@ -2383,14 +2396,14 @@
       (xa-be-a64-extract-root-regs (cdr saved-roots) (cons r acc)))))
 
 ;; Assign 8-byte negative `x29` save offsets to a list of callee-saved register names.
-(def xa-be-a64-map-saved-regs (regs base-pos acc)
+(def xa-be-a64-map-saved-regs ((regs xa-be-a64-str-list) (base-pos i64) (acc xa-be-a64-reg-off-list)) -> xa-be-a64-reg-off-list
   (if (null regs)
     (reverse acc)
     (let ((npos (fx+ base-pos 8)))
       (xa-be-a64-map-saved-regs (cdr regs) npos (cons (cons (car regs) (fx- 0 npos)) acc)))))
 
 ;; Count GPR versus FP/SIMD function parameters.
-(def xa-be-a64-count-params-kinds (params gcnt fcnt)
+(def xa-be-a64-count-params-kinds (params (gcnt i64) (fcnt i64)) -> xa-be-a64-i64-pair
   (if (null params)
     (cons gcnt fcnt)
     (let* ((pty (xa-air-v-param-type (car params)))
@@ -2400,7 +2413,7 @@
         (xa-be-a64-count-params-kinds (cdr params) (fx+ gcnt 1) fcnt)))))
 
 ;; Count GPR versus FP/SIMD arguments to detect register-ABI overflow (>8 GPR or >8 FPR).
-(def xa-be-a64-count-args-kinds (args gcnt fcnt valtbl)
+(def xa-be-a64-count-args-kinds (args (gcnt i64) (fcnt i64) valtbl) -> xa-be-a64-i64-pair
   (if (null args)
     (cons gcnt fcnt)
     (let* ((oty (xa-air-v-op-type (car args) valtbl))
@@ -2836,7 +2849,7 @@
   (if (and (pairp xloc) (eq (car xloc) 'fpr)) (cdr xloc) -1))
 
 ;; Return the first candidate register id not in the forbidden list (defaulting to x8).
-(def xa-be-a64-pick-temp-loop (cands forbid)
+(def xa-be-a64-pick-temp-loop ((cands xa-be-a64-i64-list) (forbid xa-be-a64-i64-list)) -> i64
   (cond
     ((null cands) 8)
     ((xa-be-a64-in-list-p (car cands) forbid)
@@ -2844,11 +2857,11 @@
     (t (car cands))))
 
 ;; Scratch temps from caller-saved x8..x15, x0..x7 (never x16/x17/x18/x26..x31)
-(def xa-be-a64-pick-gpr-temp (forbid)
+(def xa-be-a64-pick-gpr-temp ((forbid xa-be-a64-i64-list)) -> i64
   (xa-be-a64-pick-temp-loop (list 11 12 13 14 15 8 9 10 0 1 2 3 4 5 6 7) forbid))
 
 ;; Pick a temporary caller-saved FPR outside the forbidden list (preferring d29..d22, never d30/d31).
-(def xa-be-a64-pick-fpr-temp (forbid)
+(def xa-be-a64-pick-fpr-temp ((forbid xa-be-a64-i64-list)) -> i64
   (xa-be-a64-pick-temp-loop (list 29 28 27 26 25 24 23 22 0 1 2 3 4 5) forbid))
 
 ;; Load a resolved GPR, `x29`-relative stack slot, or FPR operand into GPR `reg`.
