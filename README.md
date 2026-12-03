@@ -1,4 +1,4 @@
-# Alien — **A** **L**isp: **I**mmutable, **E**xecuted **N**atively
+# Alien — **A**gent **L**anguage: **I**mmutable, **E**ffect-safe, **N**ative
 
 **A minimalist, speed-obsessed, memory-safe, formally verifiable native language designed for AI agents — with zero human syntax overhead.**
 
