@@ -6004,14 +6004,20 @@ function xalXao6EntryName(fn) {
     return "xa-compile-xao6";
   } else if (al_equal(fn, "xa-compile-xao-a64")) {
     return "xa-compile-xao6-a64";
+  } else if (al_equal(fn, "xa-compile-xao-air-x64")) {
+    return "xa-compile-xao6-air-x64";
   } else if (al_equal(fn, "xa-compile-stdlib-xao")) {
     return "xa-compile-stdlib-xao6";
   } else if (al_equal(fn, "xa-compile-stdlib-xao-a64")) {
     return "xa-compile-stdlib-xao6-a64";
+  } else if (al_equal(fn, "xa-compile-stdlib-xao-air-x64")) {
+    return "xa-compile-stdlib-xao6-air-x64";
   } else if (al_equal(fn, "xa-compile-rt-xao")) {
     return "xa-compile-rt-xao6";
   } else if (al_equal(fn, "xa-compile-rt-xao-a64")) {
     return "xa-compile-rt-xao6-a64";
+  } else if (al_equal(fn, "xa-compile-rt-xao-air-x64")) {
+    return "xa-compile-rt-xao6-air-x64";
   } else {
     return null;
   }
@@ -6225,8 +6231,8 @@ function xalExecCompileJobXaoNt(job, ts) {
     const cdir = al_at(meta, 2n);
     const idx = al_at(meta, 3n);
     const origPath = al_vec_get_or(meta, 5n, srcPath);
-    const isA64 = al_vec_get_or(meta, 6n, null);
-    const callFn = (al_truthy(isA64) ? "xa-compile-xao-a64" : "xa-compile-xao");
+    const modeTag = al_vec_get_or(meta, 6n, null);
+    const callFn = ((al_eq(modeTag, true) || al_equal(modeTag, "aarch64-linux")) ? "xa-compile-xao-a64" : (al_equal(modeTag, "x86_64-linux-air") ? "xa-compile-xao-air-x64" : "xa-compile-xao"));
     const source = xalReadMatchingSourceNotry(srcPath, al_at(meta, 4n));
     const tag = ("u" + String(idx));
     const suffix = (tag + "_" + ts + "_" + objId + stem + ".aln");
@@ -8334,7 +8340,7 @@ function xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin
 
 /** Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses. */
 /** @caps (!fs-ro !try) */
-function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, isA64, usedIds, x2pathsRev, jobsRev, uhits, umisses, rawsMap) {
+function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, tgtTag, usedIds, x2pathsRev, jobsRev, uhits, umisses, rawsMap) {
   if ((paths === null)) {
     return [reverse(x2pathsRev), reverse(jobsRev), uhits, umisses, rawsMap];
   } else {
@@ -8364,10 +8370,10 @@ function xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, idx, compilerBin
     const x2path = xalPathJoin(cacheDir, (stem + "_" + key16 + ".xao2"));
     const rawHit = xalReadAuthentic(secret, x2path);
     if (al_truthy(rawHit)) {
-      return xalPlanUserObjs(tail(origPaths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1n)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, isA64, nused, cons(x2path, x2pathsRev), jobsRev, al_wrap((uhits + 1n)), umisses, mapPut(rawsMap, x2path, rawHit));
+      return xalPlanUserObjs(tail(origPaths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1n)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, tgtTag, nused, cons(x2path, x2pathsRev), jobsRev, al_wrap((uhits + 1n)), umisses, mapPut(rawsMap, x2path, rawHit));
     } else {
-      const job = [sym("user"), compilerBin, srcPath, objId, [stem, extBytes, cacheDir, idx, srcH16, origPath, isA64], x2path, srcSz, secret];
-      return xalPlanUserObjs(tail(origPaths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1n)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, isA64, nused, cons(x2path, x2pathsRev), cons(job, jobsRev), uhits, al_wrap((umisses + 1n)), rawsMap);
+      const job = [sym("user"), compilerBin, srcPath, objId, [stem, extBytes, cacheDir, idx, srcH16, origPath, tgtTag], x2path, srcSz, secret];
+      return xalPlanUserObjs(tail(origPaths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1n)), compilerBin, compilerKey, cacheDir, secret, gmap, umap, cmap, modSigMap, globalDeclsH16, ictx, tgtTag, nused, cons(x2path, x2pathsRev), cons(job, jobsRev), uhits, al_wrap((umisses + 1n)), rawsMap);
     }
   }
 }
@@ -8378,10 +8384,10 @@ function xalPlanAllObjs(origPaths, paths, hashes, sizes, sums, cfg, rawsMap) {
   const gmap = al_at(cfg, 3n);
   const umap = al_at(cfg, 4n);
   const cmap = al_at(cfg, 5n);
-  const isA64 = al_vec_get_or(cfg, 8n, null);
+  const tgtTag = al_vec_get_or(cfg, 8n, null);
   const modSigMap = xalBuildModSigMap(sums, gmap, umap, cmap);
   const gdecls = xalCollectGlobalDeclsH16(sums, null, null);
-  const r = xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, 0n, al_at(cfg, 0n), al_at(cfg, 1n), al_at(cfg, 2n), al_at(cfg, 6n), gmap, umap, cmap, modSigMap, gdecls, al_at(cfg, 7n), isA64, new Map(), null, null, 0n, 0n, rawsMap);
+  const r = xalPlanUserObjs(origPaths, paths, hashes, sizes, sums, 0n, al_at(cfg, 0n), al_at(cfg, 1n), al_at(cfg, 2n), al_at(cfg, 6n), gmap, umap, cmap, modSigMap, gdecls, al_at(cfg, 7n), tgtTag, new Map(), null, null, 0n, 0n, rawsMap);
   return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n), al_at(r, 4n)];
 }
 
@@ -9273,6 +9279,8 @@ function xalOutputInputAlias(output, inputs) {
 function xalNormTarget(tgt) {
   if ((al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux"))) {
     return "x86_64-linux";
+  } else if ((al_equal(tgt, "x86_64-linux-air") || al_equal(tgt, "x86-64-linux-air"))) {
+    return "x86_64-linux-air";
   } else if ((al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux"))) {
     return "aarch64-linux";
   } else {
@@ -9349,7 +9357,7 @@ function xalPreflightBuild(cacheDir, outElf) {
 function xalBuildManifestTarget(manifestPath, outElf, compilerBin, cacheDir, wbPair, target) {
   const ntgt = xalNormTarget((((target === null) || al_equal(target, "")) ? "x86_64-linux" : target));
   if ((ntgt === null)) {
-    return [null, ("Invalid target (expected x86_64-linux or aarch64-linux): " + target)];
+    return [null, ("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " + target)];
   } else {
     const bytes = xalReadInput(compilerBin);
     if ((bytes === null)) {
@@ -9456,7 +9464,7 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
       const stdX2 = xalPathJoin(cacheDir, ("_stdlib_" + compKey + ".xao2"));
       const stdRaw0 = (al_truthy(includeStdlib) ? xalReadAuthentic(secret, stdX2) : null);
       const stdHit = (al_truthy(includeStdlib) ? al_bool((!(stdRaw0 === null))) : true);
-      const stdEntry = (al_truthy(isA64) ? "xa-compile-stdlib-xao-a64" : "xa-compile-stdlib-xao");
+      const stdEntry = (al_equal(target, "aarch64-linux") ? "xa-compile-stdlib-xao-a64" : (al_equal(target, "x86_64-linux-air") ? "xa-compile-stdlib-xao-air-x64" : "xa-compile-stdlib-xao"));
       const bj0 = ((al_truthy(includeStdlib) && (!al_truthy(stdHit))) ? [[sym("base"), compilerBin, stdEntry, "_stdlib", cacheDir, stdX2, 500000n, secret]] : null);
       const baseJobs = (al_truthy(rtSeqJob) ? cons(rtSeqJob, bj0) : bj0);
       const [xifJobs, xifXps] = xalXifCollectLoopWith(userPaths, effPaths, hashes, sizes, 0n, compKey, cacheDir, compilerBin, secret, effSrcMap, null, null);
@@ -9494,7 +9502,7 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
     return m0;
   }
 })();
-              const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, isA64], raws0);
+              const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap, secret, ictx, target], raws0);
               const uerr = xalRunCompileJobs(compJobs, nw);
               if (al_truthy(uerr)) {
                 return [null, null, 0n, 0n, uerr, null];
@@ -9521,7 +9529,7 @@ function xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath
   const rtX2 = xalPathJoin(cacheDir, ("_runtime_" + compKey + ".xao2"));
   const rtRaw = xalReadAuthentic(secret, rtX2);
   const rtHit = al_bool((!(rtRaw === null)));
-  const rtEntry = (al_truthy(isA64) ? "xa-compile-rt-xao-a64" : "xa-compile-rt-xao");
+  const rtEntry = (al_equal(target, "aarch64-linux") ? "xa-compile-rt-xao-a64" : (al_equal(target, "x86_64-linux-air") ? "xa-compile-rt-xao-air-x64" : "xa-compile-rt-xao"));
   const rtJob = ((!al_truthy(rtHit)) ? [sym("base"), compilerBin, rtEntry, "_runtime", cacheDir, rtX2, 200000n, secret] : null);
   const rtPid = ((al_truthy(rtJob) && (nw > 1n)) ? spawn(xalRtCompileWorker, [self(), rtJob]) : null);
   const rtSeqJob = ((al_truthy(rtJob) && (nw <= 1n)) ? rtJob : null);
@@ -9623,7 +9631,7 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
   const isA64 = al_equal(target, "aarch64-linux");
   if ((target === null)) {
     xalCleanupStageInfo(stageInfo);
-    return [null, ("Invalid target (expected x86_64-linux or aarch64-linux): " + rawTarget)];
+    return [null, ("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " + rawTarget)];
   } else if (((workers < 0n) || (workers > 64n))) {
     xalCleanupStageInfo(stageInfo);
     return [null, "Invalid workers (must be 0..64)"];
@@ -9778,11 +9786,11 @@ function xalRunSelfTestSigs() {
       if (al_truthy(okOv)) {
         return "Self-test failed: integer overflow was not rejected";
       } else {
-        const [_o1, eW] = xalParseCli(["--workers", "65"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+        const [_o1, eW] = xalParseCli(["--workers", "65"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
         if ((eW === null)) {
           return "Self-test failed: --workers 65 was not rejected";
         } else {
-          const [_o2, eB] = xalParseCli(["--bss-size", "268435457"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+          const [_o2, eB] = xalParseCli(["--bss-size", "268435457"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
           if ((eB === null)) {
             return "Self-test failed: --bss-size > 256MiB was not rejected";
           } else {
@@ -10350,7 +10358,18 @@ function xalParseCli(args, opts) {
         if (al_truthy(ntgt)) {
           return xalParseCli(tail(rem), mapPut(opts, 8n, ntgt));
         } else {
-          return [null, ("Invalid --target (expected x86_64-linux or aarch64-linux): " + head(rem))];
+          return [null, ("Invalid --target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " + head(rem))];
+        }
+      }
+    } else if (al_equal(flag, "--backend")) {
+      if ((rem === null)) {
+        return [null, "Missing value for --backend"];
+      } else {
+        const be = head(rem);
+        if ((al_equal(be, "elf") || al_equal(be, "air") || al_equal(be, "air-m4b"))) {
+          return xalParseCli(tail(rem), ((al_len(opts) > 9n) ? mapPut(opts, 9n, be) : opts));
+        } else {
+          return [null, ("Invalid --backend (expected elf, air, or air-m4b): " + be)];
         }
       }
     } else if (al_equal(flag, "--workers")) {
@@ -11125,10 +11144,13 @@ function xalStA64VeneerAndGuards() {
         const expV2 = (4072669200n | al_wrap((((tva >> 32n) & 65535n) << 5n)));
         const expV3 = 3592356352n;
         const kX64 = xalCompilerCacheKey("x86_64-linux", "same");
+        const kAir = xalCompilerCacheKey("x86_64-linux-air", "same");
         const kA64 = xalCompilerCacheKey("aarch64-linux", "same");
         const fakeFs = [[0n, "a.aln", 1n, 0n, xalHash16("x")]];
-        const [cliA64, cliErr1] = xalParseCli(["--target", "arm64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
-        const [_cliBad, cliErr2] = xalParseCli(["--target", "riscv64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+        const [cliA64, cliErr1] = xalParseCli(["--target", "arm64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
+        const [_cliBad, cliErr2] = xalParseCli(["--target", "riscv64-linux"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
+        const [cliBe, cliErr3] = xalParseCli(["--backend", "air-m4b"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
+        const [_cliBe2, cliErr4] = xalParseCli(["--backend", "bogus"], ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
         if ((!(wFarBl === 2483027972n))) {
           return ("a64 veneer bl mismatch: " + String(wFarBl));
         } else if ((!(wFarB === 335544323n))) {
@@ -11139,18 +11161,22 @@ function xalStA64VeneerAndGuards() {
           return "a64 x16 veneer instruction words mismatch";
         } else if ((!(xalReadU64At(elf, al_wrap((64n + 32n))) === 316n))) {
           return "a64 veneer island codeend / deduplication mismatch";
-        } else if (al_equal(kX64, kA64)) {
-          return "cache key collided between x86_64-linux and aarch64-linux";
-        } else if (al_equal(xalPlanFileNameFor("x86_64-linux"), xalPlanFileNameFor("aarch64-linux"))) {
-          return "plan file name collided between x86_64-linux and aarch64-linux";
-        } else if (al_equal(xalSigFileNameFor("x86_64-linux"), xalSigFileNameFor("aarch64-linux"))) {
-          return "sig file name collided between x86_64-linux and aarch64-linux";
-        } else if (al_equal(xalManifestKey(kX64, fakeFs), xalManifestKey(kA64, fakeFs))) {
-          return "manifest key collided between x86_64-linux and aarch64-linux";
+        } else if ((al_equal(kX64, kA64) || al_equal(kX64, kAir) || al_equal(kAir, kA64))) {
+          return "cache key collided between x86_64-linux, x86_64-linux-air, and aarch64-linux";
+        } else if ((al_equal(xalPlanFileNameFor("x86_64-linux"), xalPlanFileNameFor("aarch64-linux")) || al_equal(xalPlanFileNameFor("x86_64-linux"), xalPlanFileNameFor("x86_64-linux-air")) || al_equal(xalPlanFileNameFor("x86_64-linux-air"), xalPlanFileNameFor("aarch64-linux")))) {
+          return "plan file name collided across targets";
+        } else if ((al_equal(xalSigFileNameFor("x86_64-linux"), xalSigFileNameFor("aarch64-linux")) || al_equal(xalSigFileNameFor("x86_64-linux"), xalSigFileNameFor("x86_64-linux-air")) || al_equal(xalSigFileNameFor("x86_64-linux-air"), xalSigFileNameFor("aarch64-linux")))) {
+          return "sig file name collided across targets";
+        } else if ((al_equal(xalManifestKey(kX64, fakeFs), xalManifestKey(kA64, fakeFs)) || al_equal(xalManifestKey(kX64, fakeFs), xalManifestKey(kAir, fakeFs)))) {
+          return "manifest key collided across targets";
         } else if ((al_truthy(cliErr1) || (!(al_equal(al_at(cliA64, 8n), "aarch64-linux"))))) {
           return "alien-link --target arm64-linux normalization failed";
         } else if ((cliErr2 === null)) {
           return "alien-link invalid --target was not rejected";
+        } else if ((al_truthy(cliErr3) || (!(al_equal(al_at(cliBe, 9n), "air-m4b"))))) {
+          return "alien-link --backend air-m4b parsing failed";
+        } else if ((cliErr4 === null)) {
+          return "alien-link invalid --backend was not rejected";
         } else {
           return null;
         }
@@ -11306,7 +11332,7 @@ function xalRunSelfTestAll() {
 /** Return the single-line CLI usage string for alien-link. */
 /** @returns {string} */
 function xalUsageLine() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -11325,7 +11351,7 @@ function xaCliMain() {
     print(xalUsageLine());
     return 0n;
   } else {
-    const [opts, perr] = xalParseCli(cliArgs, ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux"]);
+    const [opts, perr] = xalParseCli(cliArgs, ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""]);
     if (al_truthy(perr)) {
       print(("ERROR: " + perr));
       return 1n;
@@ -11346,8 +11372,14 @@ function xaCliMain() {
       const workers = al_at(opts, 4n);
       const bssSz = al_at(opts, 5n);
       const asJson = al_at(opts, 6n);
-      const target = al_at(opts, 8n);
-      if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
+      const rawTarget = al_at(opts, 8n);
+      const be = ((al_len(opts) > 9n) ? al_at(opts, 9n) : "");
+      const beConflict = ((al_equal(be, "elf") && (al_equal(rawTarget, "aarch64-linux") || al_equal(rawTarget, "x86_64-linux-air"))) || (al_equal(be, "air-m4b") && al_equal(rawTarget, "aarch64-linux")));
+      const target = ((al_equal(rawTarget, "x86_64-linux") && (al_equal(be, "air") || al_equal(be, "air-m4b"))) ? "x86_64-linux-air" : rawTarget);
+      if (al_truthy(beConflict)) {
+        print(("ERROR: --backend " + be + " is incompatible with --target " + rawTarget));
+        return 1n;
+      } else if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
         print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
         return 1n;
       } else {

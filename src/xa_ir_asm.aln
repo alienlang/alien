@@ -1916,6 +1916,23 @@
     (pop 5)
     (ret)))
 
+;; Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
+;; portable-runtime, and AIR XAO data emitters).
+(def xa-rt-data-cstr (lbl text acc)
+  (xa-asm acc
+    (label lbl)
+    (ascii text)
+    (zero-bytes 1)
+    (align8)))
+
+;; Emit a labeled 64-bit integer scalar word into .data.
+(def xa-rt-data-q (lbl val acc)
+  (let ((buf (xa-asm acc (label lbl)))) (xa-asm buf (quad-data val))))
+
+;; Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
+;; (shared by the legacy code generator and the buffer-based init/quote emitters).
+(def xa-slot-off ((slot i64)) -> i64 (let ((s8 (* slot 8))) (- -40 s8)))
+
 ;; Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately.
 (def xa-str-cmp-rev ((s1 str) (s2 str) (idx i64)) -> i64
   (if (fx< idx 0)

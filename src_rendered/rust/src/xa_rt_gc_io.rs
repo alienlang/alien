@@ -1,20 +1,9 @@
-// [Alien pure view (rust) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 290 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
-
-/// Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl.
-pub fn xa_rt_data_cstr(lbl: Val, text: Val, acc: Val) -> Val {
-    xa_asm(acc, label(lbl), ascii(text), zero_bytes(1), align8())
-}
-
-/// Emit a labeled 64-bit integer scalar word into .data.
-pub fn xa_rt_data_q(lbl: Val, val: Val, acc: Val) -> Val {
-    let buf = xa_asm(acc, label(lbl));
-    xa_asm(buf, quad_data(val))
-}
 
 /// Emit n zero-initialized 64-bit .data words (used for rt_hs_slots and rt_conn_pend tables).
 pub fn xa_rt_data_hs_slots_onto(n: Val, acc: Val) -> Val {

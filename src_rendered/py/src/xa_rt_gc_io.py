@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 292 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 290 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -16,15 +16,6 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
-
-# Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl.
-def xa_rt_data_cstr(lbl, text, acc):
-    return xa_asm(acc, label(lbl), ascii(text), zero_bytes(1), align8())
-
-# Emit a labeled 64-bit integer scalar word into .data.
-def xa_rt_data_q(lbl, val, acc):
-    buf = xa_asm(acc, label(lbl))
-    return xa_asm(buf, quad_data(val))
 
 # Emit n zero-initialized 64-bit .data words (used for rt_hs_slots and rt_conn_pend tables).
 def xa_rt_data_hs_slots_onto(n, acc):

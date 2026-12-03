@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 525 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 528 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3069,6 +3069,29 @@ export function xaRtProWith(nslots: unknown, rawb: unknown, acc: unknown): unkno
 /** Emit the standard Alien runtime frame epilogue restoring r15/r14/rbx/rsp/rbp and returning. */
 export function xaRtEpiOnto(acc: unknown): unknown {
   return xaAsm(acc, movRm(15n, 5n, -32n), movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n), ret());
+}
+
+/**
+ * Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl (shared by the legacy,
+ * portable-runtime, and AIR XAO data emitters).
+ */
+export function xaRtDataCstr(lbl: unknown, text: unknown, acc: unknown): unknown {
+  return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1n), align8());
+}
+
+/** Emit a labeled 64-bit integer scalar word into .data. */
+export function xaRtDataQ(lbl: unknown, val: unknown, acc: unknown): unknown {
+  const buf = xaAsm(acc, label(lbl));
+  return xaAsm(buf, quadData(val));
+}
+
+/**
+ * Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers
+ * (shared by the legacy code generator and the buffer-based init/quote emitters).
+ */
+export function xaSlotOff(slot: bigint): bigint {
+  const s8 = (slot * 8n);
+  return (-40n - s8);
 }
 
 /** Compare two equal-length strings right-to-left so label suffixes (e.g. .L123) diverge immediately. */

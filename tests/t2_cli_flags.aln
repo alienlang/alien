@@ -46,20 +46,6 @@
 (def has-line-suffix (text suffix)
   (any-line-ends-p (s/split-lines text) suffix))
 
-;; Return t iff any line in lines contains "does not support" followed later by flag.
-(def any-line-support-flag-p (lines flag)
-  (if (null lines)
-    nil
-    (let* ((ln (car lines))
-           (p1 (s/index-of ln "does not support")))
-      (if (and (fx>= p1 0) (fx>= (string-find ln flag (fx+ p1 16)) 0))
-        t
-        (any-line-support-flag-p (cdr lines) flag)))))
-
-;; Return t iff text matches `does not support.*<flag>` on a single line.
-(def has-support-flag (text flag)
-  (any-line-support-flag-p (s/split-lines text) flag))
-
 ;; Run group 1: trailing arguments after `--` are rejected, while bare `--` is accepted.
 (def run-group-1 (alien io-aln env-base fail) (!io !exec)
   (let* ((r1 (sh/exec-env env-base (list alien "--file" io-aln "--run" "main" "--" "--caps" "none" "--bogus") ""))
@@ -75,28 +61,25 @@
          "bare -- still accepted"
          f1)))
 
-;; Check that one AIR M4 backend rejects each unsupported compilation flag without writing an ELF.
-(def run-m4-out-elf-flags (alien comp io-aln m4-out backend flags env-base fail) (!io !fs-ro !exec)
+;; Check that one AIR M4 backend accepts each instrumentation flag and writes an executable ELF per flag.
+(def run-m4-out-elf-flags (alien comp io-aln tdir backend flags env-base fail) (!io !fs-ro !exec)
   (if (null flags)
     fail
     (let* ((flag (car flags))
            (fargs (if (equal flag "--trace") (list flag "main") (list flag)))
+           (m4-out (sh/path-join tdir (cat "m4_" backend (s/replace-all flag "-" "_"))))
            (argv (append (list alien "--file" io-aln "--compiler" comp "--backend" backend)
                          (append fargs (list "--out-elf" m4-out))))
            (r (sh/exec-env env-base argv ""))
-           (o (combined-out r))
-           (ok (and (not (fx= (at r 0) 0))
-                    (has-support-flag o flag)
-                    (not (sh/exists-p m4-out))))
-           (f1 (chk ok (cat backend " rejects " flag) fail)))
-      (run-m4-out-elf-flags alien comp io-aln m4-out backend (cdr flags) env-base f1))))
+           (ok (and (fx= (at r 0) 0) (sh/exec-p m4-out)))
+           (f1 (chk ok (cat backend " accepts " flag) fail)))
+      (run-m4-out-elf-flags alien comp io-aln tdir backend (cdr flags) env-base f1))))
 
-;; Run AIR M4 --out-elf flag rejection checks across air-m4a and air-m4b.
+;; Run AIR M4 --out-elf instrumentation-flag acceptance checks across air-m4a and air-m4b.
 (def run-m4-out-elf-group (alien comp io-aln tdir env-base fail) (!io !fs-ro !exec)
-  (let* ((m4-out (sh/path-join tdir "m4"))
-         (flags (list "--trace" "--profile" "--profile-json" "--check-contracts"))
-         (f1 (run-m4-out-elf-flags alien comp io-aln m4-out "air-m4a" flags env-base fail)))
-    (run-m4-out-elf-flags alien comp io-aln m4-out "air-m4b" flags env-base f1)))
+  (let* ((flags (list "--trace" "--profile" "--profile-json" "--check-contracts"))
+         (f1 (run-m4-out-elf-flags alien comp io-aln tdir "air-m4a" flags env-base fail)))
+    (run-m4-out-elf-flags alien comp io-aln tdir "air-m4b" flags env-base f1)))
 
 ;; Run standalone native verifier theorem check (`--verify-native --json`).
 (def run-verify-native-group (alien tdir env-base fail) (!io !fs !exec)
@@ -213,29 +196,26 @@
          "alien-fuzz / alien-ir-verify do not exec CWD build/ binaries"
          fail)))
 
-;; Check one AIR M4 backend rejects each unsupported flag when invoked with `--run main`.
-(def run-m4-run-flags (alien m5-aln backend cases env-base fail) (!io !exec)
-  (if (null cases)
-    fail
-    (let* ((c (car cases))
-           (fl-label (car c))
-           (fl-args (cdr c))
-           (argv (append (list alien "--file" m5-aln)
-                         (append fl-args (list "--backend" backend "--run" "main"))))
-           (r (sh/exec-env env-base argv ""))
-           (o (combined-out r))
-           (f1 (chk (and (not (fx= (at r 0) 0)) (s/contains o "does not support"))
-                    (cat "--backend " backend " rejects " fl-label)
-                    fail)))
-      (run-m4-run-flags alien m5-aln backend (cdr cases) env-base f1))))
+;; Check one AIR M4 backend honours --check-contracts, --trace, and --profile end to end with `--run main`.
+(def run-m4-run-flags (alien m5-aln backend env-base fail) (!io !exec)
+  (let* ((rc (sh/exec-env env-base (list alien "--file" m5-aln "--check-contracts" "--backend" backend "--run" "main") ""))
+         (f1 (chk (and (fx= (at rc 0) 0) (has-line-prefix (combined-out rc) "5"))
+                  (cat "--backend " backend " --check-contracts --run main")
+                  fail))
+         (rt (sh/exec-env env-base (list alien "--file" m5-aln "--trace" "main" "--backend" backend "--run" "main") ""))
+         (f2 (chk (and (fx= (at rt 0) 0) (s/contains (combined-out rt) "TRACE {\"fn\":\"main\""))
+                  (cat "--backend " backend " --trace main --run main")
+                  f1))
+         (rp (sh/exec-env env-base (list alien "--file" m5-aln "--profile" "--backend" backend "--run" "main") ""))
+         (op (combined-out rp)))
+    (chk (and (fx= (at rp 0) 0) (s/contains op "PROFILE_TOP:") (s/contains op "main calls=1"))
+         (cat "--backend " backend " --profile --run main")
+         f2)))
 
-;; Run group 8: air-m4a and air-m4b reject flags they cannot honour during `--run main`.
+;; Run group 8: air-m4a and air-m4b honour --check-contracts, --trace, and --profile during `--run main`.
 (def run-m4-run-group (alien m5-aln env-base fail) (!io !exec)
-  (let* ((cases (list (cons "--check-contracts" (list "--check-contracts"))
-                      (cons "--trace main" (list "--trace" "main"))
-                      (cons "--profile" (list "--profile"))))
-         (f1 (run-m4-run-flags alien m5-aln "air-m4a" cases env-base fail)))
-    (run-m4-run-flags alien m5-aln "air-m4b" cases env-base f1)))
+  (let ((f1 (run-m4-run-flags alien m5-aln "air-m4a" env-base fail)))
+    (run-m4-run-flags alien m5-aln "air-m4b" env-base f1)))
 
 ;; Run group 9: duplicate top-level definitions and private def- scoping across build modes.
 (def run-manifest-dup-group (alien alien-link comp tdir env-base fail) (!io !fs !exec)

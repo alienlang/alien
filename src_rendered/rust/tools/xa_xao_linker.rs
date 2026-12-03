@@ -5608,14 +5608,20 @@ pub fn xal_xao6_entry_name(fn_: String) -> Val {
         "xa-compile-xao6"
     } else if (fn_ == "xa-compile-xao-a64") {
         "xa-compile-xao6-a64"
+    } else if (fn_ == "xa-compile-xao-air-x64") {
+        "xa-compile-xao6-air-x64"
     } else if (fn_ == "xa-compile-stdlib-xao") {
         "xa-compile-stdlib-xao6"
     } else if (fn_ == "xa-compile-stdlib-xao-a64") {
         "xa-compile-stdlib-xao6-a64"
+    } else if (fn_ == "xa-compile-stdlib-xao-air-x64") {
+        "xa-compile-stdlib-xao6-air-x64"
     } else if (fn_ == "xa-compile-rt-xao") {
         "xa-compile-rt-xao6"
     } else if (fn_ == "xa-compile-rt-xao-a64") {
         "xa-compile-rt-xao6-a64"
+    } else if (fn_ == "xa-compile-rt-xao-air-x64") {
+        "xa-compile-rt-xao6-air-x64"
     } else {
         None
     }
@@ -5825,8 +5831,8 @@ pub fn xal_exec_compile_job_xao_nt(job: Vec<Val>, ts: String) -> Val {
         let cdir = al_at(meta, 2);
         let idx = al_at(meta, 3);
         let orig_path = al_vec_get_or(meta, 5, src_path);
-        let is_a64 = al_vec_get_or(meta, 6, None);
-        let call_fn = (if al_truthy(is_a64) { "xa-compile-xao-a64" } else { "xa-compile-xao" });
+        let mode_tag = al_vec_get_or(meta, 6, None);
+        let call_fn = (if (al_eq(mode_tag, true) || (mode_tag == "aarch64-linux")) { "xa-compile-xao-a64" } else { (if (mode_tag == "x86_64-linux-air") { "xa-compile-xao-air-x64" } else { "xa-compile-xao" }) });
         let source = xal_read_matching_source_notry(src_path, al_at(meta, 4));
         let tag = concat("u", idx.to_string());
         let suffix = concat(tag, "_", ts, "_", obj_id, stem, ".aln");
@@ -7843,7 +7849,7 @@ pub fn xal_prepare_macro_fstats(user_paths: XalStrList, fstats: XalVecList, comp
 
 /// Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
 // !caps: (!fs-ro !try)
-pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, sums: Val, idx: Val, compiler_bin: Val, compiler_key: Val, cache_dir: Val, secret: Val, gmap: Val, umap: Val, cmap: Val, mod_sig_map: Val, global_decls_h16: Val, ictx: Val, is_a64: Val, used_ids: Val, x2paths_rev: Val, jobs_rev: Val, uhits: Val, umisses: Val, raws_map: Val) -> Val {
+pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, sums: Val, idx: Val, compiler_bin: Val, compiler_key: Val, cache_dir: Val, secret: Val, gmap: Val, umap: Val, cmap: Val, mod_sig_map: Val, global_decls_h16: Val, ictx: Val, tgt_tag: Val, used_ids: Val, x2paths_rev: Val, jobs_rev: Val, uhits: Val, umisses: Val, raws_map: Val) -> Val {
     if paths.is_none() {
         vec![reverse(x2paths_rev), reverse(jobs_rev), uhits, umisses, raws_map]
     } else {
@@ -7873,10 +7879,10 @@ pub fn xal_plan_user_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, 
         let x2path = xal_path_join(cache_dir, concat(stem, "_", key16, ".xao2"));
         let raw_hit = xal_read_authentic(secret, x2path);
         if al_truthy(raw_hit) {
-            xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, nused, cons(x2path, x2paths_rev), jobs_rev, al_wrap((uhits + 1)), umisses, map_put(raws_map, x2path, raw_hit))
+            xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, tgt_tag, nused, cons(x2path, x2paths_rev), jobs_rev, al_wrap((uhits + 1)), umisses, map_put(raws_map, x2path, raw_hit))
         } else {
-            let job = vec![sym("user"), compiler_bin, src_path, obj_id, vec![stem, ext_bytes, cache_dir, idx, src_h16, orig_path, is_a64], x2path, src_sz, secret];
-            xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, is_a64, nused, cons(x2path, x2paths_rev), cons(job, jobs_rev), uhits, al_wrap((umisses + 1)), raws_map)
+            let job = vec![sym("user"), compiler_bin, src_path, obj_id, vec![stem, ext_bytes, cache_dir, idx, src_h16, orig_path, tgt_tag], x2path, src_sz, secret];
+            xal_plan_user_objs(tail(orig_paths), tail(paths), tail(hashes), tail(sizes), tail(sums), al_wrap((idx + 1)), compiler_bin, compiler_key, cache_dir, secret, gmap, umap, cmap, mod_sig_map, global_decls_h16, ictx, tgt_tag, nused, cons(x2path, x2paths_rev), cons(job, jobs_rev), uhits, al_wrap((umisses + 1)), raws_map)
         }
     }
 }
@@ -7887,10 +7893,10 @@ pub fn xal_plan_all_objs(orig_paths: Val, paths: Val, hashes: Val, sizes: Val, s
     let gmap = al_at(cfg, 3);
     let umap = al_at(cfg, 4);
     let cmap = al_at(cfg, 5);
-    let is_a64 = al_vec_get_or(cfg, 8, None);
+    let tgt_tag = al_vec_get_or(cfg, 8, None);
     let mod_sig_map = xal_build_mod_sig_map(sums, gmap, umap, cmap);
     let gdecls = xal_collect_global_decls_h16(sums, None, None);
-    let r = xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, 0, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 6), gmap, umap, cmap, mod_sig_map, gdecls, al_at(cfg, 7), is_a64, HashMap::new(), None, None, 0, 0, raws_map);
+    let r = xal_plan_user_objs(orig_paths, paths, hashes, sizes, sums, 0, al_at(cfg, 0), al_at(cfg, 1), al_at(cfg, 2), al_at(cfg, 6), gmap, umap, cmap, mod_sig_map, gdecls, al_at(cfg, 7), tgt_tag, HashMap::new(), None, None, 0, 0, raws_map);
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 }
 
@@ -8767,6 +8773,8 @@ pub fn xal_output_input_alias(output: Val, inputs: Val) -> Val {
 pub fn xal_norm_target(tgt: String) -> Val {
     if ((tgt == "x86_64-linux") || (tgt == "x86-64-linux")) {
         "x86_64-linux"
+    } else if ((tgt == "x86_64-linux-air") || (tgt == "x86-64-linux-air")) {
+        "x86_64-linux-air"
     } else if ((tgt == "aarch64-linux") || (tgt == "arm64-linux")) {
         "aarch64-linux"
     } else {
@@ -8841,7 +8849,7 @@ pub fn xal_preflight_build(cache_dir: Val, out_elf: Val) -> Val {
 pub fn xal_build_manifest_target(manifest_path: Val, out_elf: Val, compiler_bin: Val, cache_dir: Val, wb_pair: Val, target: Val) -> Val {
     let ntgt = xal_norm_target((if (target.is_none() || (target == "")) { "x86_64-linux" } else { target }));
     if ntgt.is_none() {
-        (None, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", target))
+        (None, concat("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): ", target))
     } else {
         let bytes = xal_read_input(compiler_bin);
         if bytes.is_none() {
@@ -8948,7 +8956,7 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
             let std_x2 = xal_path_join(cache_dir, concat("_stdlib_", comp_key, ".xao2"));
             let std_raw0 = (if al_truthy(include_stdlib) { xal_read_authentic(secret, std_x2) } else { None });
             let std_hit = (if al_truthy(include_stdlib) { (!std_raw0.is_none()) } else { true });
-            let std_entry = (if al_truthy(is_a64) { "xa-compile-stdlib-xao-a64" } else { "xa-compile-stdlib-xao" });
+            let std_entry = (if (target == "aarch64-linux") { "xa-compile-stdlib-xao-a64" } else { (if (target == "x86_64-linux-air") { "xa-compile-stdlib-xao-air-x64" } else { "xa-compile-stdlib-xao" }) });
             let bj0 = (if (al_truthy(include_stdlib) && (!al_truthy(std_hit))) { vec![vec![sym("base"), compiler_bin, std_entry, "_stdlib", cache_dir, std_x2, 500000, secret]] } else { None });
             let base_jobs = (if al_truthy(rt_seq_job) { cons(rt_seq_job, bj0) } else { bj0 });
             let (xif_jobs, xif_xps) = xal_xif_collect_loop_with(user_paths, eff_paths, hashes, sizes, 0, comp_key, cache_dir, compiler_bin, secret, eff_src_map, None, None);
@@ -8986,7 +8994,7 @@ pub fn xal_incr_pipeline(user_paths: Val, fstats: Val, src_map: Val, rt_x2: Val,
         m0
     }
 };
-                            let (user_x2s, comp_jobs, uhits, umisses, raws_map) = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, vec![compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, is_a64], raws0);
+                            let (user_x2s, comp_jobs, uhits, umisses, raws_map) = xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, vec![compiler_bin, comp_key, cache_dir, gmap, umap, cmap, secret, ictx, target], raws0);
                             let uerr = xal_run_compile_jobs(comp_jobs, nw);
                             if al_truthy(uerr) {
                                 vec![None, None, 0, 0, uerr, None]
@@ -9013,7 +9021,7 @@ pub fn xal_run_miss_build(user_paths: Val, fstats: Val, src_map: Val, mkey: Val,
     let rt_x2 = xal_path_join(cache_dir, concat("_runtime_", comp_key, ".xao2"));
     let rt_raw = xal_read_authentic(secret, rt_x2);
     let rt_hit = (!rt_raw.is_none());
-    let rt_entry = (if al_truthy(is_a64) { "xa-compile-rt-xao-a64" } else { "xa-compile-rt-xao" });
+    let rt_entry = (if (target == "aarch64-linux") { "xa-compile-rt-xao-a64" } else { (if (target == "x86_64-linux-air") { "xa-compile-rt-xao-air-x64" } else { "xa-compile-rt-xao" }) });
     let rt_job = (if (!al_truthy(rt_hit)) { vec![sym("base"), compiler_bin, rt_entry, "_runtime", cache_dir, rt_x2, 200000, secret] } else { None });
     let rt_pid = (if (al_truthy(rt_job) && (nw > 1)) { spawn(xal_rt_compile_worker, vec![self_(), rt_job]) } else { None });
     let rt_seq_job = (if (al_truthy(rt_job) && (nw <= 1)) { rt_job } else { None });
@@ -9115,7 +9123,7 @@ pub fn xal_build_manifest_private(manifest_path: String, out_elf: String, compil
     let is_a64 = (target == "aarch64-linux");
     if target.is_none() {
         xal_cleanup_stage_info(stage_info);
-        (None, concat("Invalid target (expected x86_64-linux or aarch64-linux): ", raw_target))
+        (None, concat("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): ", raw_target))
     } else if ((workers < 0) || (workers > 64)) {
         xal_cleanup_stage_info(stage_info);
         (None, "Invalid workers (must be 0..64)")
@@ -9267,11 +9275,11 @@ pub fn xal_run_self_test_sigs() -> Val {
             if al_truthy(ok_ov) {
                 "Self-test failed: integer overflow was not rejected"
             } else {
-                let (_o1, e_w) = xal_parse_cli(vec!["--workers", "65"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                let (_o1, e_w) = xal_parse_cli(vec!["--workers", "65"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
                 if e_w.is_none() {
                     "Self-test failed: --workers 65 was not rejected"
                 } else {
-                    let (_o2, e_b) = xal_parse_cli(vec!["--bss-size", "268435457"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                    let (_o2, e_b) = xal_parse_cli(vec!["--bss-size", "268435457"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
                     if e_b.is_none() {
                         "Self-test failed: --bss-size > 256MiB was not rejected"
                     } else {
@@ -9830,7 +9838,18 @@ pub fn xal_parse_cli(args: XalStrList, opts: Vec<Val>) -> Val {
                 if al_truthy(ntgt) {
                     xal_parse_cli(tail(rem), map_put(opts, 8, ntgt))
                 } else {
-                    (None, concat("Invalid --target (expected x86_64-linux or aarch64-linux): ", head(rem)))
+                    (None, concat("Invalid --target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): ", head(rem)))
+                }
+            }
+        } else if (flag == "--backend") {
+            if rem.is_none() {
+                (None, "Missing value for --backend")
+            } else {
+                let be = head(rem);
+                if ((be == "elf") || (be == "air") || (be == "air-m4b")) {
+                    xal_parse_cli(tail(rem), (if (opts.len() > 9) { map_put(opts, 9, be) } else { opts }))
+                } else {
+                    (None, concat("Invalid --backend (expected elf, air, or air-m4b): ", be))
                 }
             }
         } else if (flag == "--workers") {
@@ -10590,10 +10609,13 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                 let exp_v2 = (4072669200 | al_wrap((((tva >> 32) & 65535) << 5)));
                 let exp_v3 = 3592356352;
                 let k_x64 = xal_compiler_cache_key("x86_64-linux", "same");
+                let k_air = xal_compiler_cache_key("x86_64-linux-air", "same");
                 let k_a64 = xal_compiler_cache_key("aarch64-linux", "same");
                 let fake_fs = vec![vec![0, "a.aln", 1, 0, xal_hash16("x")]];
-                let (cli_a64, cli_err1) = xal_parse_cli(vec!["--target", "arm64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
-                let (_cli_bad, cli_err2) = xal_parse_cli(vec!["--target", "riscv64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+                let (cli_a64, cli_err1) = xal_parse_cli(vec!["--target", "arm64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
+                let (_cli_bad, cli_err2) = xal_parse_cli(vec!["--target", "riscv64-linux"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
+                let (cli_be, cli_err3) = xal_parse_cli(vec!["--backend", "air-m4b"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
+                let (_cli_be2, cli_err4) = xal_parse_cli(vec!["--backend", "bogus"], vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
                 if (!(w_far_bl == 2483027972)) {
                     concat("a64 veneer bl mismatch: ", w_far_bl.to_string())
                 } else if (!(w_far_b == 335544323)) {
@@ -10604,18 +10626,22 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                     "a64 x16 veneer instruction words mismatch"
                 } else if (!(xal_read_u64_at(elf, al_wrap((64 + 32))) == 316)) {
                     "a64 veneer island codeend / deduplication mismatch"
-                } else if (k_x64 == k_a64) {
-                    "cache key collided between x86_64-linux and aarch64-linux"
-                } else if (xal_plan_file_name_for("x86_64-linux") == xal_plan_file_name_for("aarch64-linux")) {
-                    "plan file name collided between x86_64-linux and aarch64-linux"
-                } else if (xal_sig_file_name_for("x86_64-linux") == xal_sig_file_name_for("aarch64-linux")) {
-                    "sig file name collided between x86_64-linux and aarch64-linux"
-                } else if (xal_manifest_key(k_x64, fake_fs) == xal_manifest_key(k_a64, fake_fs)) {
-                    "manifest key collided between x86_64-linux and aarch64-linux"
+                } else if ((k_x64 == k_a64) || (k_x64 == k_air) || (k_air == k_a64)) {
+                    "cache key collided between x86_64-linux, x86_64-linux-air, and aarch64-linux"
+                } else if ((xal_plan_file_name_for("x86_64-linux") == xal_plan_file_name_for("aarch64-linux")) || (xal_plan_file_name_for("x86_64-linux") == xal_plan_file_name_for("x86_64-linux-air")) || (xal_plan_file_name_for("x86_64-linux-air") == xal_plan_file_name_for("aarch64-linux"))) {
+                    "plan file name collided across targets"
+                } else if ((xal_sig_file_name_for("x86_64-linux") == xal_sig_file_name_for("aarch64-linux")) || (xal_sig_file_name_for("x86_64-linux") == xal_sig_file_name_for("x86_64-linux-air")) || (xal_sig_file_name_for("x86_64-linux-air") == xal_sig_file_name_for("aarch64-linux"))) {
+                    "sig file name collided across targets"
+                } else if ((xal_manifest_key(k_x64, fake_fs) == xal_manifest_key(k_a64, fake_fs)) || (xal_manifest_key(k_x64, fake_fs) == xal_manifest_key(k_air, fake_fs))) {
+                    "manifest key collided across targets"
                 } else if (al_truthy(cli_err1) || (!(al_at(cli_a64, 8) == "aarch64-linux"))) {
                     "alien-link --target arm64-linux normalization failed"
                 } else if cli_err2.is_none() {
                     "alien-link invalid --target was not rejected"
+                } else if (al_truthy(cli_err3) || (!(al_at(cli_be, 9) == "air-m4b"))) {
+                    "alien-link --backend air-m4b parsing failed"
+                } else if cli_err4.is_none() {
+                    "alien-link invalid --backend was not rejected"
                 } else {
                     None
                 }
@@ -10770,7 +10796,7 @@ pub fn xal_run_self_test_all() -> Val {
 
 /// Return the single-line CLI usage string for alien-link.
 pub fn xal_usage_line() -> String {
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help"
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -10788,7 +10814,7 @@ pub fn xa_cli_main() -> i64 {
         print(xal_usage_line());
         0
     } else {
-        let (opts, perr) = xal_parse_cli(cli_args, vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux"]);
+        let (opts, perr) = xal_parse_cli(cli_args, vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]);
         if al_truthy(perr) {
             print(concat("ERROR: ", perr));
             1
@@ -10809,8 +10835,14 @@ pub fn xa_cli_main() -> i64 {
             let workers = al_at(opts, 4);
             let bss_sz = al_at(opts, 5);
             let as_json = al_at(opts, 6);
-            let target = al_at(opts, 8);
-            if ((man == "") || (out_elf == "") || (comp == "")) {
+            let raw_target = al_at(opts, 8);
+            let be = (if (opts.len() > 9) { al_at(opts, 9) } else { "" });
+            let be_conflict = (((be == "elf") && ((raw_target == "aarch64-linux") || (raw_target == "x86_64-linux-air"))) || ((be == "air-m4b") && (raw_target == "aarch64-linux")));
+            let target = (if ((raw_target == "x86_64-linux") && ((be == "air") || (be == "air-m4b"))) { "x86_64-linux-air" } else { raw_target });
+            if al_truthy(be_conflict) {
+                print(concat("ERROR: --backend ", be, " is incompatible with --target ", raw_target));
+                1
+            } else if ((man == "") || (out_elf == "") || (comp == "")) {
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
                 1
             } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 809 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 808 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -67,13 +67,6 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 /** @typedef {readonly string[]} XaCompExprStrList */
 
 /** @template A, B @typedef {readonly [A, B][]} XaCompExprPairList */
-
-/** Convert a 0-based local frame slot index to its negative rbp byte offset below the saved prologue registers. */
-/** @param {bigint} slot @returns {bigint} */
-function xaSlotOff(slot) {
-  const s8 = (slot * 8n);
-  return (-40n - s8);
-}
 
 /** Reserve one stack spill slot in the function context and advance the high-water max-slot watermark. */
 function xaCtxAllocSlot(ctx) {

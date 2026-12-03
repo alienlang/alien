@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 396 fns, 0 structs | 160 effectful]
+// [Alien pure view (go) | 395 fns, 0 structs | 160 effectful]
 // effects: sys-exec=57, io=2
 package alien
 
@@ -2348,15 +2348,19 @@ func xacAirBackendP(b any) bool {
 	return (alEqual(b, "air") || alEqual(b, "air-m4a") || alEqual(b, "air-m4b"))
 }
 
-// Reject compiler flags (--caps, --check-contracts, --no-typecheck, AIR, -O2, --shake, --profile, --trace) unsupported by XAO linker mode.
+// Reject compiler flags (--caps, --check-contracts, --no-typecheck, --backend air-m4a, aarch64 + air-m4b, -O2, --shake,
+// --profile, --trace) unsupported by XAO linker mode (`--backend air|air-m4b` link x86-64 AIR XAO6 objects).
 func xacUnsupportedXaoFlagsErr(opts XacOpts, mode string) any {
 	secErr := xacUnsupportedSecFlagsErr(opts, mode)
+	b := alGet(opts, "backend")
 	if (!(secErr == nil)) {
 		return secErr
 	} else if alTruthy(alGet(opts, "no-typecheck")) {
 		return alCat(mode, " does not support --no-typecheck")
-	} else if alTruthy(xacAirBackendP(alGet(opts, "backend"))) {
-		return alCat(mode, " does not support --backend ", alGet(opts, "backend"))
+	} else if alEqual(b, "air-m4a") {
+		return alCat(mode, " does not support --backend ", b)
+	} else if (alTruthy(xacA64TargetP(opts)) && alEqual(b, "air-m4b")) {
+		return alCat(mode, " does not support --target aarch64-linux with --backend ", b)
 	} else if alTruthy(alGet(opts, "o2")) {
 		return alCat(mode, " does not support -O2")
 	} else if alTruthy(alGet(opts, "shake")) {
@@ -2681,7 +2685,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 	workersS := alGet(opts, "workers")
 	r0 := reverse([]any{linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir})
 	r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
-	r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
+	r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return func() any { if (alEqual(alGet(opts, "backend"), "air") || alEqual(alGet(opts, "backend"), "air-m4b")) { return xacPushOptKv(r1, "--backend", alGet(opts, "backend")) }; return r1 }() }()
 	cmd := reverse(r2)
 	ex := sysExec(cmd, "")
 	rc := nth(0, ex)
@@ -2728,34 +2732,13 @@ func xacElfFullProfArgs(opts XacOpts) string {
 	return xacElfArgsStr(opts, true)
 }
 
-// Build the argument S-expression for AIR M4a/M4b full compilation (caps, shake, packed, O2).
-func xacM4FullArgs(opts XacOpts) string {
-	return alCat("(", xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "shake")) { return "t " }; return "nil " }(), "t ", func() any { if alTruthy(alGet(opts, "o2")) { return "t)" }; return "nil)" }())
-}
-
-// Reject --trace, --profile, and --check-contracts when targeting the air-m4a or air-m4b backends.
-func xacM4OptionError(opts XacOpts) any {
-	b := alGet(opts, "backend")
-	if (alEqual(b, "air-m4a") || alEqual(b, "air-m4b")) {
-		flag := func() any {
-	if alTruthy(alGet(opts, "trace")) {
-		return "--trace"
-	} else if alTruthy(alGet(opts, "profile")) {
-		return "--profile / --profile-json"
-	} else if alTruthy(alGet(opts, "check-contracts")) {
-		return "--check-contracts"
-	} else {
-		return nil
-	}
-}()
-		if alTruthy(flag) {
-			return alCat("--backend ", b, " does not support ", flag)
-		} else {
-			return nil
-		}
-	} else {
-		return nil
-	}
+// Build the argument S-expression for the AArch64 and air-m4b `*-full-prof` entrypoints: caps, shake unless
+// `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target. air-m4a keeps
+// `xac-elf-full-prof-args` (shake only with `--shake`): its fixed core runtime cannot back every shaken instrumented build.
+func xacAirFullProfArgs(opts XacOpts) string {
+	traceRaw := alGet(opts, "trace")
+	traceEnc := func() any { if (traceRaw == nil) { return "nil" }; return xacLispStr(traceRaw) }()
+	return alCat("(", xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "no-shake")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "profile")) { return "t " }; return "nil " }(), "t ", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), traceEnc, ")")
 }
 
 // Dispatch ELF compilation to the matching compiler entrypoint for AArch64, AIR, AIR-M4a/b, or native x86-64 backends.
@@ -2777,20 +2760,20 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		tail := func() any { if alTruthy(alGet(opts, "no-typecheck")) { return append(tail0, []any{"--no-typecheck"}) }; return tail0 }()
 		cmd := func() any {
 	if alTruthy(isA64) {
-		if ((!(alGet(opts, "caps") == nil)) || alTruthy(alGet(opts, "no-shake")) || alTruthy(alGet(opts, "o2"))) {
-			return append([]any{compiler, "--call", "xa-compile-air-a64-to-elf-full"}, inFlags, []any{"--args", alCat("(", xacLispStr(alMapGetOr(opts, "caps", "all")), func() any { if alTruthy(alGet(opts, "no-shake")) { return " nil t " }; return " t t " }(), func() any { if alTruthy(alGet(opts, "o2")) { return "t)" }; return "nil)" }())}, tail)
+		if (alTruthy(prof) || alTruthy(useFull) || alTruthy(alGet(opts, "no-shake")) || alTruthy(alGet(opts, "o2"))) {
+			return append([]any{compiler, "--call", "xa-compile-air-a64-to-elf-full-prof"}, inFlags, []any{"--args", xacAirFullProfArgs(opts)}, tail)
 		} else {
 			return append([]any{compiler, "--call", "xa-compile-air-a64-to-elf-packed"}, inFlags, tail)
 		}
 	} else if alTruthy(isAirM4b) {
-		if (alTruthy(useFull) || alTruthy(alGet(opts, "shake")) || alTruthy(alGet(opts, "o2"))) {
-			return append([]any{compiler, "--call", "xa-compile-air-m4b-elf-full"}, inFlags, []any{"--args", xacM4FullArgs(opts)}, tail)
+		if (alTruthy(prof) || alTruthy(useFull) || alTruthy(alGet(opts, "shake")) || alTruthy(alGet(opts, "no-shake")) || alTruthy(alGet(opts, "o2"))) {
+			return append([]any{compiler, "--call", "xa-compile-air-m4b-elf-full-prof"}, inFlags, []any{"--args", xacAirFullProfArgs(opts)}, tail)
 		} else {
 			return append([]any{compiler, "--call", "xa-compile-air-m4b-elf-packed"}, inFlags, tail)
 		}
 	} else if alTruthy(isAirM4a) {
-		if (alTruthy(useFull) || alTruthy(alGet(opts, "shake")) || alTruthy(alGet(opts, "o2"))) {
-			return append([]any{compiler, "--call", "xa-compile-air-m4a-elf-full"}, inFlags, []any{"--args", xacM4FullArgs(opts)}, tail)
+		if (alTruthy(prof) || alTruthy(useFull) || alTruthy(alGet(opts, "shake")) || alTruthy(alGet(opts, "no-shake")) || alTruthy(alGet(opts, "o2"))) {
+			return append([]any{compiler, "--call", "xa-compile-air-m4a-elf-full-prof"}, inFlags, []any{"--args", xacElfFullProfArgs(opts)}, tail)
 		} else {
 			return append([]any{compiler, "--call", "xa-compile-air-m4a-elf-packed"}, inFlags, tail)
 		}
@@ -2810,12 +2793,7 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		return append([]any{compiler, "--call", xacSelectElfEntry(opts)}, inFlags, tail)
 	}
 }()
-		unsupported := xacM4OptionError(opts)
-		if alTruthy(unsupported) {
-			return []any{1, "", unsupported}
-		} else {
-			return sysExec(cmd, "")
-		}
+		return sysExec(cmd, "")
 	}
 }
 
@@ -3056,17 +3034,9 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 	} else if alTruthy(xacA64TargetP(opts)) {
 		if alEqual(alGet(opts, "backend"), "gas") {
 			return alCons(xacErrOpts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1, t0), "air-a64")
-		} else if alTruthy(alGet(opts, "profile")) {
-			return alCons(xacErrOpts(opts, "compile", "--target aarch64-linux does not support --profile / --profile-json", 1, t0), "air-a64")
-		} else if alTruthy(alGet(opts, "check-contracts")) {
-			return alCons(xacErrOpts(opts, "compile", "--target aarch64-linux does not support --check-contracts", 1, t0), "air-a64")
-		} else if (!(alGet(opts, "trace") == nil)) {
-			return alCons(xacErrOpts(opts, "compile", "--target aarch64-linux does not support --trace", 1, t0), "air-a64")
 		} else {
 			return alCons(xacBuildElfAs(opts, compiler, staged, "air-a64", t0, emitOk), "air-a64")
 		}
-	} else if ((alEqual(alGet(opts, "backend"), "air-m4a") || alEqual(alGet(opts, "backend"), "air-m4b")) && (alTruthy(alGet(opts, "profile")) || alTruthy(alGet(opts, "check-contracts")) || (!(alGet(opts, "trace") == nil)))) {
-		return alCons(xacErrOpts(opts, "compile", alCat("--backend ", alGet(opts, "backend"), " does not support ", func() any { if alTruthy(alGet(opts, "profile")) { return "--profile / --profile-json" }; return func() any { if alTruthy(alGet(opts, "check-contracts")) { return "--check-contracts" }; return "--trace" }() }()), 1, t0), alGet(opts, "backend"))
 	} else if alEqual(alGet(opts, "backend"), "gas") {
 		return alCons(xacBuildGas(opts, compiler, staged, t0, emitOk), "gas")
 	} else if (alTruthy(xacFastEligibleP(opts)) && alTruthy(xacTryBuildFast(opts, compiler, fastStaged))) {

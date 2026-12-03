@@ -6054,15 +6054,24 @@ xal_xao6_entry_name(Fn) ->
         true -> "xa-compile-xao6";
         false -> case (Fn =:= "xa-compile-xao-a64") of
             true -> "xa-compile-xao6-a64";
-            false -> case (Fn =:= "xa-compile-stdlib-xao") of
-                true -> "xa-compile-stdlib-xao6";
-                false -> case (Fn =:= "xa-compile-stdlib-xao-a64") of
-                    true -> "xa-compile-stdlib-xao6-a64";
-                    false -> case (Fn =:= "xa-compile-rt-xao") of
-                        true -> "xa-compile-rt-xao6";
-                        false -> case (Fn =:= "xa-compile-rt-xao-a64") of
-                            true -> "xa-compile-rt-xao6-a64";
-                            false -> nil
+            false -> case (Fn =:= "xa-compile-xao-air-x64") of
+                true -> "xa-compile-xao6-air-x64";
+                false -> case (Fn =:= "xa-compile-stdlib-xao") of
+                    true -> "xa-compile-stdlib-xao6";
+                    false -> case (Fn =:= "xa-compile-stdlib-xao-a64") of
+                        true -> "xa-compile-stdlib-xao6-a64";
+                        false -> case (Fn =:= "xa-compile-stdlib-xao-air-x64") of
+                            true -> "xa-compile-stdlib-xao6-air-x64";
+                            false -> case (Fn =:= "xa-compile-rt-xao") of
+                                true -> "xa-compile-rt-xao6";
+                                false -> case (Fn =:= "xa-compile-rt-xao-a64") of
+                                    true -> "xa-compile-rt-xao6-a64";
+                                    false -> case (Fn =:= "xa-compile-rt-xao-air-x64") of
+                                        true -> "xa-compile-rt-xao6-air-x64";
+                                        false -> nil
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -6282,10 +6291,13 @@ xal_exec_compile_job_xao_nt(Job, Ts) ->
             Cdir_1 = al_at(Meta, 2),
             Idx = al_at(Meta, 3),
             OrigPath = al_vec_get_or(Meta, 5, SrcPath),
-            IsA64 = al_vec_get_or(Meta, 6, nil),
-            CallFn_1 = case al_truthy(IsA64) of
+            ModeTag = al_vec_get_or(Meta, 6, nil),
+            CallFn_1 = case ((ModeTag =:= true) orelse (ModeTag =:= "aarch64-linux")) of
                 true -> "xa-compile-xao-a64";
-                false -> "xa-compile-xao"
+                false -> case (ModeTag =:= "x86_64-linux-air") of
+                    true -> "xa-compile-xao-air-x64";
+                    false -> "xa-compile-xao"
+                end
             end,
             Source = xal_read_matching_source_notry(SrcPath, al_at(Meta, 4)),
             Tag = ("u" ++ al_str(Idx)),
@@ -8402,7 +8414,7 @@ xal_prepare_macro_fstats(UserPaths, Fstats, CompKey, CacheDir, CompilerBin, Secr
 
 %% Compute each unit's obj-id, externs + XIF1 slice, and content cache key, keeping authenticated hit .xao2 bytes in raws-map and queuing parallel 'user' compile jobs for misses.
 % !caps: (!fs-ro !try)
-xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, CompilerKey, CacheDir, Secret, Gmap, Umap, Cmap, ModSigMap, GlobalDeclsH16, Ictx, IsA64, UsedIds, X2pathsRev, JobsRev, Uhits, Umisses, RawsMap) ->
+xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, CompilerKey, CacheDir, Secret, Gmap, Umap, Cmap, ModSigMap, GlobalDeclsH16, Ictx, TgtTag, UsedIds, X2pathsRev, JobsRev, Uhits, Umisses, RawsMap) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> al_vec([lists:reverse(X2pathsRev), lists:reverse(JobsRev), Uhits, Umisses, RawsMap]);
         false ->
@@ -8440,10 +8452,10 @@ xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Idx, CompilerBin, Comp
             X2path = xal_path_join(CacheDir, (Stem ++ "_" ++ Key16 ++ ".xao2")),
             RawHit = xal_read_authentic(Secret, X2path),
             case al_truthy(RawHit) of
-                true -> xal_plan_user_objs(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_cdr(Sums), al_wrap((Idx + 1)), CompilerBin, CompilerKey, CacheDir, Secret, Gmap, Umap, Cmap, ModSigMap, GlobalDeclsH16, Ictx, IsA64, Nused, [X2path | X2pathsRev], JobsRev, al_wrap((Uhits + 1)), Umisses, al_put(RawsMap, X2path, RawHit));
+                true -> xal_plan_user_objs(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_cdr(Sums), al_wrap((Idx + 1)), CompilerBin, CompilerKey, CacheDir, Secret, Gmap, Umap, Cmap, ModSigMap, GlobalDeclsH16, Ictx, TgtTag, Nused, [X2path | X2pathsRev], JobsRev, al_wrap((Uhits + 1)), Umisses, al_put(RawsMap, X2path, RawHit));
                 false ->
-                    Job = al_vec([user, CompilerBin, SrcPath, ObjId, al_vec([Stem, ExtBytes, CacheDir, Idx, SrcH16, OrigPath, IsA64]), X2path, SrcSz, Secret]),
-                    xal_plan_user_objs(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_cdr(Sums), al_wrap((Idx + 1)), CompilerBin, CompilerKey, CacheDir, Secret, Gmap, Umap, Cmap, ModSigMap, GlobalDeclsH16, Ictx, IsA64, Nused, [X2path | X2pathsRev], [Job | JobsRev], Uhits, al_wrap((Umisses + 1)), RawsMap)
+                    Job = al_vec([user, CompilerBin, SrcPath, ObjId, al_vec([Stem, ExtBytes, CacheDir, Idx, SrcH16, OrigPath, TgtTag]), X2path, SrcSz, Secret]),
+                    xal_plan_user_objs(al_cdr(OrigPaths), al_cdr(Paths), al_cdr(Hashes), al_cdr(Sizes), al_cdr(Sums), al_wrap((Idx + 1)), CompilerBin, CompilerKey, CacheDir, Secret, Gmap, Umap, Cmap, ModSigMap, GlobalDeclsH16, Ictx, TgtTag, Nused, [X2path | X2pathsRev], [Job | JobsRev], Uhits, al_wrap((Umisses + 1)), RawsMap)
             end
     end.
 
@@ -8453,10 +8465,10 @@ xal_plan_all_objs(OrigPaths, Paths, Hashes, Sizes, Sums, Cfg, RawsMap) ->
     Gmap = al_at(Cfg, 3),
     Umap = al_at(Cfg, 4),
     Cmap = al_at(Cfg, 5),
-    IsA64 = al_vec_get_or(Cfg, 8, nil),
+    TgtTag = al_vec_get_or(Cfg, 8, nil),
     ModSigMap = xal_build_mod_sig_map(Sums, Gmap, Umap, Cmap),
     Gdecls = xal_collect_global_decls_h16(Sums, nil, nil),
-    R = xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, 0, al_at(Cfg, 0), al_at(Cfg, 1), al_at(Cfg, 2), al_at(Cfg, 6), Gmap, Umap, Cmap, ModSigMap, Gdecls, al_at(Cfg, 7), IsA64, #{}, nil, nil, 0, 0, RawsMap),
+    R = xal_plan_user_objs(OrigPaths, Paths, Hashes, Sizes, Sums, 0, al_at(Cfg, 0), al_at(Cfg, 1), al_at(Cfg, 2), al_at(Cfg, 6), Gmap, Umap, Cmap, ModSigMap, Gdecls, al_at(Cfg, 7), TgtTag, #{}, nil, nil, 0, 0, RawsMap),
     {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3), al_at(R, 4)}.
 
 %% Convert nanoseconds to rounded tenths of a millisecond for build timing summaries.
@@ -9370,9 +9382,12 @@ xal_output_input_alias(Output, Inputs) ->
 xal_norm_target(Tgt) ->
     case ((Tgt =:= "x86_64-linux") orelse (Tgt =:= "x86-64-linux")) of
         true -> "x86_64-linux";
-        false -> case ((Tgt =:= "aarch64-linux") orelse (Tgt =:= "arm64-linux")) of
-            true -> "aarch64-linux";
-            false -> nil
+        false -> case ((Tgt =:= "x86_64-linux-air") orelse (Tgt =:= "x86-64-linux-air")) of
+            true -> "x86_64-linux-air";
+            false -> case ((Tgt =:= "aarch64-linux") orelse (Tgt =:= "arm64-linux")) of
+                true -> "aarch64-linux";
+                false -> nil
+            end
         end
     end.
 
@@ -9480,7 +9495,7 @@ xal_build_manifest_target(ManifestPath, OutElf, CompilerBin, CacheDir, WbPair, T
     false -> Target
 end),
     case (Ntgt =:= nil orelse Ntgt =:= []) of
-        true -> {values, nil, ("Invalid target (expected x86_64-linux or aarch64-linux): " ++ Target)};
+        true -> {values, nil, ("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " ++ Target)};
         false ->
             Bytes = xal_read_input(CompilerBin),
             case (Bytes =:= nil orelse Bytes =:= []) of
@@ -9598,9 +9613,12 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
                         true -> (not (StdRaw0 =:= nil orelse StdRaw0 =:= []));
                         false -> true
                     end,
-                    StdEntry = case al_truthy(IsA64) of
+                    StdEntry = case (Target =:= "aarch64-linux") of
                         true -> "xa-compile-stdlib-xao-a64";
-                        false -> "xa-compile-stdlib-xao"
+                        false -> case (Target =:= "x86_64-linux-air") of
+                            true -> "xa-compile-stdlib-xao-air-x64";
+                            false -> "xa-compile-stdlib-xao"
+                        end
                     end,
                     Bj0 = case (al_truthy(IncludeStdlib) andalso (not al_truthy(StdHit))) of
                         true -> [al_vec([base, CompilerBin, StdEntry, "_stdlib", CacheDir, StdX2, 500000, Secret])];
@@ -9665,7 +9683,7 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
                                                             false -> M0
                                                         end
                                                     end,
-                                                    {values, UserX2s, CompJobs, Uhits, Umisses, RawsMap} = xal_plan_all_objs(UserPaths, EffPaths, Hashes, Sizes, Sums, al_vec([CompilerBin, CompKey, CacheDir, Gmap, Umap, Cmap, Secret, Ictx, IsA64]), Raws0),
+                                                    {values, UserX2s, CompJobs, Uhits, Umisses, RawsMap} = xal_plan_all_objs(UserPaths, EffPaths, Hashes, Sizes, Sums, al_vec([CompilerBin, CompKey, CacheDir, Gmap, Umap, Cmap, Secret, Ictx, Target]), Raws0),
                                                     Uerr = xal_run_compile_jobs(CompJobs, Nw),
                                                     case al_truthy(Uerr) of
                                                         true -> al_vec([nil, nil, 0, 0, Uerr, nil]);
@@ -9703,9 +9721,12 @@ xal_run_miss_build(UserPaths, Fstats, SrcMap, Mkey, PlanPath, ManifestPath, OutE
     RtX2 = xal_path_join(CacheDir, ("_runtime_" ++ CompKey ++ ".xao2")),
     RtRaw = xal_read_authentic(Secret, RtX2),
     RtHit = (not (RtRaw =:= nil orelse RtRaw =:= [])),
-    RtEntry = case al_truthy(IsA64) of
+    RtEntry = case (Target =:= "aarch64-linux") of
         true -> "xa-compile-rt-xao-a64";
-        false -> "xa-compile-rt-xao"
+        false -> case (Target =:= "x86_64-linux-air") of
+            true -> "xa-compile-rt-xao-air-x64";
+            false -> "xa-compile-rt-xao"
+        end
     end,
     RtJob = case (not al_truthy(RtHit)) of
         true -> al_vec([base, CompilerBin, RtEntry, "_runtime", CacheDir, RtX2, 200000, Secret]);
@@ -9815,7 +9836,7 @@ end),
     IsA64 = (Target =:= "aarch64-linux"),
     case (Target =:= nil orelse Target =:= []) of
         true -> xal_cleanup_stage_info(StageInfo),
-        {values, nil, ("Invalid target (expected x86_64-linux or aarch64-linux): " ++ RawTarget)};
+        {values, nil, ("Invalid target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " ++ RawTarget)};
         false -> case ((Workers < 0) orelse (Workers > 64)) of
             true -> xal_cleanup_stage_info(StageInfo),
             {values, nil, "Invalid workers (must be 0..64)"};
@@ -9980,11 +10001,11 @@ end) of
                                                     case al_truthy(OkOv) of
                                                         true -> "Self-test failed: integer overflow was not rejected";
                                                         false ->
-                                                            {values, _O1, EW} = xal_parse_cli(["--workers", "65"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
+                                                            {values, _O1, EW} = xal_parse_cli(["--workers", "65"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
                                                             case (EW =:= nil orelse EW =:= []) of
                                                                 true -> "Self-test failed: --workers 65 was not rejected";
                                                                 false ->
-                                                                    {values, _O2, EB} = xal_parse_cli(["--bss-size", "268435457"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
+                                                                    {values, _O2, EB} = xal_parse_cli(["--bss-size", "268435457"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
                                                                     case (EB =:= nil orelse EB =:= []) of
                                                                         true -> "Self-test failed: --bss-size > 256MiB was not rejected";
                                                                         false ->
@@ -10637,30 +10658,45 @@ xal_parse_cli(Args, Opts) ->
                                                 Ntgt = xal_norm_target(al_car(Rem)),
                                                 case al_truthy(Ntgt) of
                                                     true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
-                                                    false -> {values, nil, ("Invalid --target (expected x86_64-linux or aarch64-linux): " ++ al_car(Rem))}
+                                                    false -> {values, nil, ("Invalid --target (expected x86_64-linux, x86_64-linux-air, or aarch64-linux): " ++ al_car(Rem))}
                                                 end
                                         end;
-                                        false -> case (Flag =:= "--workers") of
+                                        false -> case (Flag =:= "--backend") of
                                             true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                true -> {values, nil, "Missing value for --workers"};
+                                                true -> {values, nil, "Missing value for --backend"};
                                                 false ->
-                                                    {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                    case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
-                                                        true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
-                                                        false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
+                                                    Be = al_car(Rem),
+                                                    case ((Be =:= "elf") orelse (Be =:= "air") orelse (Be =:= "air-m4b")) of
+                                                        true ->
+                                                            xal_parse_cli(al_cdr(Rem), case (al_len(Opts) > 9) of
+    true -> al_put(Opts, 9, Be);
+    false -> Opts
+end);
+                                                        false -> {values, nil, ("Invalid --backend (expected elf, air, or air-m4b): " ++ Be)}
                                                     end
                                             end;
-                                            false -> case (Flag =:= "--bss-size") of
+                                            false -> case (Flag =:= "--workers") of
                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                    true -> {values, nil, "Missing value for --bss-size"};
+                                                    true -> {values, nil, "Missing value for --workers"};
                                                     false ->
-                                                        {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
-                                                        case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
-                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
-                                                            false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                        {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                        case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
+                                                            true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
+                                                            false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
                                                         end
                                                 end;
-                                                false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                false -> case (Flag =:= "--bss-size") of
+                                                    true -> case (Rem =:= nil orelse Rem =:= []) of
+                                                        true -> {values, nil, "Missing value for --bss-size"};
+                                                        false ->
+                                                            {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                            case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
+                                                                true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
+                                                                false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
+                                                            end
+                                                    end;
+                                                    false -> {values, nil, ("Unknown argument: " ++ Flag)}
+                                                end
                                             end
                                         end
                                     end
@@ -11425,10 +11461,13 @@ xal_st_a64_veneer_and_guards() ->
                             ExpV2 = (4072669200 bor al_wrap((((Tva bsr 32) band 65535) bsl 5))),
                             ExpV3 = 3592356352,
                             KX64 = xal_compiler_cache_key("x86_64-linux", "same"),
+                            KAir = xal_compiler_cache_key("x86_64-linux-air", "same"),
                             KA64 = xal_compiler_cache_key("aarch64-linux", "same"),
                             FakeFs = [al_vec([0, "a.aln", 1, 0, xal_hash16("x")])],
-                            {values, CliA64, CliErr1} = xal_parse_cli(["--target", "arm64-linux"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
-                            {values, _CliBad, CliErr2} = xal_parse_cli(["--target", "riscv64-linux"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
+                            {values, CliA64, CliErr1} = xal_parse_cli(["--target", "arm64-linux"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
+                            {values, _CliBad, CliErr2} = xal_parse_cli(["--target", "riscv64-linux"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
+                            {values, CliBe, CliErr3} = xal_parse_cli(["--backend", "air-m4b"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
+                            {values, _CliBe2, CliErr4} = xal_parse_cli(["--backend", "bogus"], al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
                             case (not (WFarBl =:= 2483027972)) of
                                 true -> ("a64 veneer bl mismatch: " ++ al_str(WFarBl));
                                 false -> case (not (WFarB =:= 335544323)) of
@@ -11439,19 +11478,25 @@ xal_st_a64_veneer_and_guards() ->
                                             true -> "a64 x16 veneer instruction words mismatch";
                                             false -> case (not (xal_read_u64_at(Elf, al_wrap((64 + 32))) =:= 316)) of
                                                 true -> "a64 veneer island codeend / deduplication mismatch";
-                                                false -> case (KX64 =:= KA64) of
-                                                    true -> "cache key collided between x86_64-linux and aarch64-linux";
-                                                    false -> case (xal_plan_file_name_for("x86_64-linux") =:= xal_plan_file_name_for("aarch64-linux")) of
-                                                        true -> "plan file name collided between x86_64-linux and aarch64-linux";
-                                                        false -> case (xal_sig_file_name_for("x86_64-linux") =:= xal_sig_file_name_for("aarch64-linux")) of
-                                                            true -> "sig file name collided between x86_64-linux and aarch64-linux";
-                                                            false -> case (xal_manifest_key(KX64, FakeFs) =:= xal_manifest_key(KA64, FakeFs)) of
-                                                                true -> "manifest key collided between x86_64-linux and aarch64-linux";
+                                                false -> case ((KX64 =:= KA64) orelse (KX64 =:= KAir) orelse (KAir =:= KA64)) of
+                                                    true -> "cache key collided between x86_64-linux, x86_64-linux-air, and aarch64-linux";
+                                                    false -> case ((xal_plan_file_name_for("x86_64-linux") =:= xal_plan_file_name_for("aarch64-linux")) orelse (xal_plan_file_name_for("x86_64-linux") =:= xal_plan_file_name_for("x86_64-linux-air")) orelse (xal_plan_file_name_for("x86_64-linux-air") =:= xal_plan_file_name_for("aarch64-linux"))) of
+                                                        true -> "plan file name collided across targets";
+                                                        false -> case ((xal_sig_file_name_for("x86_64-linux") =:= xal_sig_file_name_for("aarch64-linux")) orelse (xal_sig_file_name_for("x86_64-linux") =:= xal_sig_file_name_for("x86_64-linux-air")) orelse (xal_sig_file_name_for("x86_64-linux-air") =:= xal_sig_file_name_for("aarch64-linux"))) of
+                                                            true -> "sig file name collided across targets";
+                                                            false -> case ((xal_manifest_key(KX64, FakeFs) =:= xal_manifest_key(KA64, FakeFs)) orelse (xal_manifest_key(KX64, FakeFs) =:= xal_manifest_key(KAir, FakeFs))) of
+                                                                true -> "manifest key collided across targets";
                                                                 false -> case (al_truthy(CliErr1) orelse (not (al_at(CliA64, 8) =:= "aarch64-linux"))) of
                                                                     true -> "alien-link --target arm64-linux normalization failed";
                                                                     false -> case (CliErr2 =:= nil orelse CliErr2 =:= []) of
                                                                         true -> "alien-link invalid --target was not rejected";
-                                                                        false -> nil
+                                                                        false -> case (al_truthy(CliErr3) orelse (not (al_at(CliBe, 9) =:= "air-m4b"))) of
+                                                                            true -> "alien-link --backend air-m4b parsing failed";
+                                                                            false -> case (CliErr4 =:= nil orelse CliErr4 =:= []) of
+                                                                                true -> "alien-link invalid --backend was not rejected";
+                                                                                false -> nil
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -11638,7 +11683,7 @@ end)),
 %% Return the single-line CLI usage string for alien-link.
 % -spec xal_usage_line() -> string().
 xal_usage_line() ->
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help".
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|x86_64-linux-air|aarch64-linux] [--backend elf|air|air-m4b] [--workers 0..64] [--bss-size N] [--json] | --self-test | --help".
 
 %% Check whether the leading CLI argument requests help (--help or -h).
 % -spec xal_help_arg_p(xal_strlist()) -> boolean().
@@ -11660,7 +11705,7 @@ xa_cli_main() ->
             print(xal_usage_line()),
             0;
         false ->
-            {values, Opts, Perr} = xal_parse_cli(CliArgs, al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux"])),
+            {values, Opts, Perr} = xal_parse_cli(CliArgs, al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""])),
             case al_truthy(Perr) of
                 true -> print(("ERROR: " ++ Perr)),
                 1;
@@ -11681,13 +11726,23 @@ xa_cli_main() ->
                     Workers = al_at(Opts, 4),
                     BssSz = al_at(Opts, 5),
                     AsJson = al_at(Opts, 6),
-                    Target = al_at(Opts, 8),
-                    case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
-                        true ->
-                            print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set"),
+                    RawTarget = al_at(Opts, 8),
+                    Be = case (al_len(Opts) > 9) of
+                        true -> al_at(Opts, 9);
+                        false -> ""
+                    end,
+                    BeConflict = (((Be =:= "elf") andalso ((RawTarget =:= "aarch64-linux") orelse (RawTarget =:= "x86_64-linux-air"))) orelse ((Be =:= "air-m4b") andalso (RawTarget =:= "aarch64-linux"))),
+                    Target = case ((RawTarget =:= "x86_64-linux") andalso ((Be =:= "air") orelse (Be =:= "air-m4b"))) of
+                        true -> "x86_64-linux-air";
+                        false -> RawTarget
+                    end,
+                    case al_truthy(BeConflict) of
+                        true -> print(("ERROR: --backend " ++ Be ++ " is incompatible with --target " ++ RawTarget)),
+                        1;
+                        false -> case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
+                            true -> print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set"),
                             1;
-                        false ->
-                            Cdir = case (Cdir0 =:= "") of
+                            false -> Cdir = case (Cdir0 =:= "") of
                                 true -> xal_path_join(xal_path_dirname(OutElf), ".xao_cache");
                                 false -> Cdir0
                             end,
@@ -11703,6 +11758,7 @@ xa_cli_main() ->
                                     end,
                                     0
                             end
+                        end
                     end
                 end
             end

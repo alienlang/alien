@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 290 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,17 +54,6 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
-
-// Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl.
-func xaRtDataCstr(lbl any, text any, acc any) any {
-	return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1), align8())
-}
-
-// Emit a labeled 64-bit integer scalar word into .data.
-func xaRtDataQ(lbl any, val any, acc any) any {
-	buf := xaAsm(acc, label(lbl))
-	return xaAsm(buf, quadData(val))
-}
 
 // Emit n zero-initialized 64-bit .data words (used for rt_hs_slots and rt_conn_pend tables).
 func xaRtDataHsSlotsOnto(n any, acc any) any {

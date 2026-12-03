@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 292 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 290 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -14,17 +14,6 @@ function al_equal(a, b) { // equal: structural; returns true or null
     return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
   return null;
-}
-
-/** Emit a NUL-terminated 8-byte-aligned C string literal into .data under label lbl. */
-function xaRtDataCstr(lbl, text, acc) {
-  return xaAsm(acc, label(lbl), ascii(text), zeroBytes(1n), align8());
-}
-
-/** Emit a labeled 64-bit integer scalar word into .data. */
-function xaRtDataQ(lbl, val, acc) {
-  const buf = xaAsm(acc, label(lbl));
-  return xaAsm(buf, quadData(val));
 }
 
 /** Emit n zero-initialized 64-bit .data words (used for rt_hs_slots and rt_conn_pend tables). */
