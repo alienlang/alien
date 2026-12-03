@@ -1,0 +1,392 @@
+;;; lib/exp/bench.aln -- Opt-in reusable benchmark, statistics, and A/B parity engine
+;;; Usage:
+;;;   (import exp.bench :as bench)
+;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
+
+(module exp.bench
+  (export median-i64 min-i64 max-i64 median-f64 min-f64
+          fmt-f64-1 fmt-f64-2 ratio-str exceeds-limit-p
+          time-cmd-reps run-ab-bench)
+
+  ;; -------------------------------------------------------------------------
+  ;; Internal helpers (pure + minimal OS wrappers so exp.bench is standalone)
+  ;; -------------------------------------------------------------------------
+
+  ;; Check whether a byte is ASCII whitespace.
+  (def- ws-byte-p (c)
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+  ;; Check whether a string contains a NUL byte.
+  (def- has-nul-p (s)
+    (fx>= (bytes-find-byte s 0 0) 0))
+
+  ;; Check that a value is a non-empty NUL-free string.
+  (def- valid-nonempty-str-p (s)
+    (and (stringp s) (fx> (len s) 0) (not (has-nul-p s))))
+
+  ;; Check that a value is a NUL-free string.
+  (def- valid-str-p (s)
+    (and (stringp s) (not (has-nul-p s))))
+
+  ;; Validate that xs is a proper list of NUL-free strings.
+  (def- valid-str-list-p (xs)
+    (cond
+      ((null xs) t)
+      ((not (pairp xs)) nil)
+      ((not (valid-str-p (car xs))) nil)
+      (t (valid-str-list-p (cdr xs)))))
+
+  ;; Scan left-to-right past leading ASCII whitespace.
+  (def- trim-left-idx (s i n)
+    (if (and (fx< i n) (ws-byte-p (at s i)))
+      (trim-left-idx s (fx+ i 1) n)
+      i))
+
+  ;; Scan right-to-left past trailing ASCII whitespace.
+  (def- trim-right-idx (s i)
+    (if (and (fx> i 0) (ws-byte-p (at s (fx- i 1))))
+      (trim-right-idx s (fx- i 1))
+      i))
+
+  ;; Trim leading and trailing ASCII whitespace from a string.
+  (def- trim-str (s)
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Convert negative signal exit codes from sys-exec into POSIX 128+sig status codes.
+  (def- norm-rc (rc)
+    (if (fx< rc 0) (fx+ 128 (fx- 0 rc)) rc))
+
+  ;; Join two path segments cleanly for scratch artifact paths inside work-dir.
+  (def- path-join (a b)
+    (cond
+      ((or (null a) (fx= (len a) 0)) b)
+      ((or (null b) (fx= (len b) 0)) a)
+      ((fx= (at b 0) 47) b)
+      ((fx= (at a (fx- (len a) 1)) 47) (cat a b))
+      (t (cat a "/" b))))
+
+  ;; Strip trailing '/' bytes while keeping root "/".
+  (def- strip-slashes (s)
+    (let ((n (len s)))
+      (if (and (fx> n 1) (fx= (at s (fx- n 1)) 47))
+        (strip-slashes (sub s 0 (fx- n 1)))
+        s)))
+
+  ;; Find the last '/' byte at or before idx, or -1 if absent.
+  (def- last-slash (s idx)
+    (cond
+      ((fx< idx 0) -1)
+      ((fx= (at s idx) 47) idx)
+      (t (last-slash s (fx- idx 1)))))
+
+  ;; Return the parent directory of path.
+  (def- dirname (path)
+    (let ((s (strip-slashes path)))
+      (if (equal s "/")
+        "/"
+        (let ((sl (last-slash s (fx- (len s) 1))))
+          (cond
+            ((fx< sl 0) ".")
+            ((fx= sl 0) "/")
+            (t (strip-slashes (sub s 0 sl))))))))
+
+  ;; Test whether path exists and is a directory via sys-stat.
+  (def- dir-p (path) !fs-ro
+    (let ((st (sys-stat path)))
+      (and (not (null st)) (not (null (nth 3 st))))))
+
+  ;; Recursively create missing parent directories via sys-mkdir with zero subprocess forks.
+  (def- mkdir-p-rec (path) !fs
+    (cond
+      ((dir-p path) t)
+      ((not (null (sys-stat path))) nil)
+      (t
+       (let ((p (dirname path)))
+         (if (or (equal p path) (mkdir-p-rec p))
+           (progn (sys-mkdir path) (dir-p path))
+           nil)))))
+
+  ;; Probe trusted system directories for an executable regular file (used for optional taskset).
+  (def- probe-sys-exec (name dirs) !fs-ro
+    (if (null dirs)
+      nil
+      (let* ((p (path-join (car dirs) name))
+             (st (sys-stat p)))
+        (if (and (not (null st))
+                 (not (nth 3 st))
+                 (fx= (fxand (nth 2 st) 61440) 32768)
+                 (not (fx= (fxand (nth 2 st) 73) 0)))
+          p
+          (probe-sys-exec name (cdr dirs))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Pure sorting and i64 / f64 statistics
+  ;; -------------------------------------------------------------------------
+
+  ;; Split a list into two halves by alternating elements for O(n log n) merge sort.
+  (def- split-alt (xs a b)
+    (if (null xs)
+      (cons a b)
+      (split-alt (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two ascending integer lists tail-recursively.
+  (def- merge-i64 (xs ys acc)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((<= (car xs) (car ys)) (merge-i64 (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-i64 xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Sort a list of exact integers in ascending order via merge sort.
+  (def- sort-i64 (xs)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-alt xs nil nil)))
+        (merge-i64 (sort-i64 (car sp)) (sort-i64 (cdr sp)) nil))))
+
+  ;; Merge two ascending f64 lists tail-recursively.
+  (def- merge-f64 (xs ys acc)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((not (f64> (car xs) (car ys))) (merge-f64 (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-f64 xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Sort a list of f64 numbers in ascending order via merge sort.
+  (def- sort-f64 (xs)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-alt xs nil nil)))
+        (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
+
+  ;; Convert a list of integers or f64 values into a list of f64 values.
+  (def- to-f64-list (xs acc)
+    (if (null xs)
+      (reverse acc)
+      (to-f64-list (cdr xs) (cons (f64 (car xs)) acc))))
+
+  ;; Compute the integer median of a list of integers (middle element for odd length, floor average for even), or nil.
+  (def median-i64 (xs)
+    (if (null xs)
+      nil
+      (let* ((s (sort-i64 xs))
+             (n (length s))
+             (mid (/ n 2)))
+        (if (= (mod n 2) 1)
+          (nth mid s)
+          (/ (+ (nth (- mid 1) s) (nth mid s)) 2)))))
+
+  ;; Tail-recursive accumulator computing the minimum integer in xs.
+  (def- min-i64-loop (xs cur)
+    (if (null xs)
+      cur
+      (let ((x (car xs)))
+        (min-i64-loop (cdr xs) (if (< x cur) x cur)))))
+
+  ;; Return the minimum integer in a non-empty list, or nil when empty.
+  (def min-i64 (xs)
+    (if (null xs) nil (min-i64-loop (cdr xs) (car xs))))
+
+  ;; Tail-recursive accumulator computing the maximum integer in xs.
+  (def- max-i64-loop (xs cur)
+    (if (null xs)
+      cur
+      (let ((x (car xs)))
+        (max-i64-loop (cdr xs) (if (> x cur) x cur)))))
+
+  ;; Return the maximum integer in a non-empty list, or nil when empty.
+  (def max-i64 (xs)
+    (if (null xs) nil (max-i64-loop (cdr xs) (car xs))))
+
+  ;; Compute the f64 median of a list of numbers (accepts f64 or integers), or nil when empty.
+  (def median-f64 (xs)
+    (if (null xs)
+      nil
+      (let* ((s (sort-f64 (to-f64-list xs nil)))
+             (n (length s))
+             (mid (/ n 2)))
+        (if (= (mod n 2) 1)
+          (nth mid s)
+          (f64/ (f64+ (nth (- mid 1) s) (nth mid s)) 2.0)))))
+
+  ;; Tail-recursive accumulator computing the minimum f64 in xs.
+  (def- min-f64-loop (xs cur)
+    (if (null xs)
+      cur
+      (let ((x (f64 (car xs))))
+        (min-f64-loop (cdr xs) (if (f64< x cur) x cur)))))
+
+  ;; Return the minimum f64 in a non-empty list of numbers (accepts f64 or integers), or nil when empty.
+  (def min-f64 (xs)
+    (if (null xs) nil (min-f64-loop (cdr xs) (f64 (car xs)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Formatting & Ratio Gate Predicates
+  ;; -------------------------------------------------------------------------
+
+  ;; Format an f64 (or integer) to fixed k (1 or 2) decimal places, handling NaN, Inf, and -0.0 safely.
+  (def- fmt-f64-fixed (x scale pad2)
+    (let ((v (f64 x)))
+      (cond
+        ((not (f64= v v)) "NaN")
+        ((or (f64> v 1000000000000000.0) (f64< v -1000000000000000.0))
+         (f64->str v))
+        (t
+         (let* ((neg (f64< v 0.0))
+                (av (if neg (f64- 0.0 v) v))
+                (scaled (f64->int (f64+ (f64* av (f64 scale)) 0.5)))
+                (whole (/ scaled scale))
+                (frac (mod scaled scale))
+                (fstr (if (and pad2 (< frac 10)) (cat "0" (str frac)) (str frac)))
+                (sign (if (and neg (> scaled 0)) "-" "")))
+           (cat sign (str whole) "." fstr))))))
+
+  ;; Format a number with 1 decimal place (rounded half-away-from-zero, e.g. 1.25 -> "1.3").
+  (def fmt-f64-1 (x)
+    (fmt-f64-fixed x 10 nil))
+
+  ;; Format a number with 2 decimal places (rounded half-away-from-zero, e.g. 1.256 -> "1.26").
+  (def fmt-f64-2 (x)
+    (fmt-f64-fixed x 100 t))
+
+  ;; Format num/den as "<ratio>x" (2 decimal places), or "N/A" when den <= 0 or either operand is NaN.
+  (def ratio-str (num den)
+    (let ((n (f64 num))
+          (d (f64 den)))
+      (if (or (not (f64= n n)) (not (f64= d d)) (not (f64> d 0.0)))
+        "N/A"
+        (cat (fmt-f64-2 (f64/ n d)) "x"))))
+
+  ;; Fail-closed ratio threshold check: returns t if den <= 0, any operand is NaN, or num/den > lim.
+  (def exceeds-limit-p (num den lim)
+    (let ((n (f64 num))
+          (d (f64 den))
+          (l (f64 lim)))
+      (or (not (f64= n n))
+          (not (f64= d d))
+          (not (f64= l l))
+          (not (f64> d 0.0))
+          (f64> (f64/ n d) l))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Command Timing & Interleaved A/B Compiler Benchmark Engine
+  ;; -------------------------------------------------------------------------
+
+  ;; Run argv for rem repetitions, collecting high-resolution f64 wall times in milliseconds.
+  (def- time-reps-loop (argv rem times last-out) (!io !exec)
+    (if (<= rem 0)
+      (vec t (median-f64 times) (min-f64 times) last-out "")
+      (let* ((t0 (sys-time-ns))
+             (ex (sys-exec argv ""))
+             (t1 (sys-time-ns))
+             (rc (norm-rc (car ex)))
+             (out (cadr ex))
+             (err (nth 2 ex)))
+        (if (not (fx= rc 0))
+          (vec nil 0.0 0.0 out (cat "command failed (rc=" (str rc) "): " (trim-str err)))
+          (let ((dt-ms (if (> t1 t0) (f64/ (f64 (- t1 t0)) 1000000.0) 0.0)))
+            (time-reps-loop argv (- rem 1) (cons dt-ms times) out))))))
+
+  ;; Time argv over reps repetitions via sys-time-ns, returning #(ok med-ms-f64 min-ms-f64 last-stdout err-msg).
+  (def time-cmd-reps (argv reps) (!io !exec)
+    (cond
+      ((or (not (pairp argv)) (not (valid-nonempty-str-p (car argv))) (not (valid-str-list-p (cdr argv))))
+       (vec nil 0.0 0.0 "" "time-cmd-reps: invalid argv"))
+      ((or (not (numberp reps)) (< reps 1))
+       (vec nil 0.0 0.0 "" "time-cmd-reps: reps must be >= 1"))
+      (t
+       (time-reps-loop argv reps nil ""))))
+
+  ;; Run one command with sys-time-ns timing, returning #(rc out err ms-f64).
+  (def- exec-timed-f64 (argv) (!io !exec)
+    (let* ((t0 (sys-time-ns))
+           (ex (sys-exec argv ""))
+           (t1 (sys-time-ns))
+           (dt-ms (if (> t1 t0) (f64/ (f64 (- t1 t0)) 1000000.0) 0.0)))
+      (vec (norm-rc (car ex)) (cadr ex) (nth 2 ex) dt-ms)))
+
+  ;; Run rem interleaved old/new iterations for one benchmark entrypoint, accumulating f64 ms lists.
+  (def- ab-interleave-loop (old-cmd new-cmd rem old-ms new-ms) (!io !exec)
+    (if (<= rem 0)
+      (vec t old-ms new-ms "")
+      (let ((r1 (exec-timed-f64 old-cmd)))
+        (if (not (fx= (at r1 0) 0))
+          (vec nil nil nil (cat "old binary failed (rc=" (str (at r1 0)) "): " (trim-str (at r1 2))))
+          (let ((r2 (exec-timed-f64 new-cmd)))
+            (if (not (fx= (at r2 0) 0))
+              (vec nil nil nil (cat "new binary failed (rc=" (str (at r2 0)) "): " (trim-str (at r2 2))))
+              (ab-interleave-loop old-cmd new-cmd (- rem 1)
+                                  (cons (at r1 3) old-ms)
+                                  (cons (at r2 3) new-ms))))))))
+
+  ;; Verify exact output digest parity and run interleaved A/B timings for each entrypoint in fn-names.
+  (def- ab-fns-loop (fns old-bin new-bin prefix runs acc) (!io !exec)
+    (if (null fns)
+      (vec t (reverse acc) "")
+      (let ((fn (car fns)))
+        (if (not (valid-nonempty-str-p fn))
+          (vec nil nil "run-ab-bench: invalid function name")
+          (let* ((old-cmd (append prefix (list old-bin "--call" fn)))
+                 (new-cmd (append prefix (list new-bin "--call" fn)))
+                 (ro (exec-timed-f64 old-cmd))
+                 (rn (exec-timed-f64 new-cmd)))
+            (cond
+              ((not (fx= (at ro 0) 0))
+               (vec nil nil (cat "old warmup failed for " fn " (rc=" (str (at ro 0)) "): " (trim-str (at ro 2)))))
+              ((not (fx= (at rn 0) 0))
+               (vec nil nil (cat "new warmup failed for " fn " (rc=" (str (at rn 0)) "): " (trim-str (at rn 2)))))
+              ((not (equal (at ro 1) (at rn 1)))
+               (vec nil nil (cat "MISMATCH " fn ": old=" (trim-str (at ro 1)) " new=" (trim-str (at rn 1)))))
+              (t
+               (let ((ir (ab-interleave-loop old-cmd new-cmd runs nil nil)))
+                 (if (not (at ir 0))
+                   (vec nil nil (cat fn ": " (at ir 3)))
+                   (let* ((oms (at ir 1))
+                          (nms (at ir 2))
+                          (entry (vec fn (min-f64 oms) (median-f64 oms) (min-f64 nms) (median-f64 nms) (trim-str (at ro 1)) runs)))
+                     (ab-fns-loop (cdr fns) old-bin new-bin prefix runs (cons entry acc))))))))))))
+
+  ;; Normalize an optional CPU pin argument to a validated string or nil.
+  (def- norm-pin (pin-cpu)
+    (cond
+      ((null pin-cpu) nil)
+      ((and (numberp pin-cpu) (>= pin-cpu 0)) (str pin-cpu))
+      ((and (valid-nonempty-str-p pin-cpu) (not (fx= (at pin-cpu 0) 45))) pin-cpu)
+      (t nil)))
+
+  ;; Interleaved old/new compiler A/B benchmark engine with exact output digest parity and min/median ms results.
+  (def run-ab-bench (old-comp new-comp src-aln fn-names runs pin-cpu work-dir cap-argv) (!io !fs !exec)
+    (cond
+      ((or (not (valid-nonempty-str-p old-comp))
+           (not (valid-nonempty-str-p new-comp))
+           (not (valid-nonempty-str-p src-aln))
+           (not (valid-nonempty-str-p work-dir)))
+       (vec nil nil "run-ab-bench: invalid path argument"))
+      ((or (not (pairp fn-names)) (not (valid-str-list-p fn-names)))
+       (vec nil nil "run-ab-bench: fn-names must be a non-empty list of strings"))
+      ((or (not (numberp runs)) (< runs 1))
+       (vec nil nil "run-ab-bench: runs must be >= 1"))
+      ((and (not (null cap-argv)) (or (not (pairp cap-argv)) (not (valid-str-list-p cap-argv))))
+       (vec nil nil "run-ab-bench: cap-argv must be nil or a list of strings"))
+      ((not (mkdir-p-rec (strip-slashes work-dir)))
+       (vec nil nil (cat "run-ab-bench: failed to create work-dir: " work-dir)))
+      (t
+       (let* ((cap (if (null cap-argv) nil cap-argv))
+              (old-bin (path-join work-dir "old.bin"))
+              (new-bin (path-join work-dir "new.bin"))
+              (c1 (sys-exec (append cap (list old-comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" src-aln "--out-elf" old-bin)) "")))
+         (if (not (fx= (norm-rc (car c1)) 0))
+           (vec nil nil (cat "old compiler failed (rc=" (str (norm-rc (car c1))) "): " (trim-str (nth 2 c1))))
+           (let ((c2 (sys-exec (append cap (list new-comp "--call" "xa-compile-to-elf-packed" "--aln-file-arg" src-aln "--out-elf" new-bin)) "")))
+             (if (not (fx= (norm-rc (car c2)) 0))
+               (vec nil nil (cat "new compiler failed (rc=" (str (norm-rc (car c2))) "): " (trim-str (nth 2 c2))))
+               (let* ((pin-s (norm-pin pin-cpu))
+                      (tset (if (null pin-s) nil (probe-sys-exec "taskset" (list "/usr/bin" "/bin" "/usr/local/bin"))))
+                      (pin-pfx (if (and (not (null pin-s)) (not (null tset)))
+                                 (list tset "-c" pin-s)
+                                 nil))
+                      (run-pfx (append cap pin-pfx)))
+                 (ab-fns-loop fn-names old-bin new-bin run-pfx runs nil))))))))))
