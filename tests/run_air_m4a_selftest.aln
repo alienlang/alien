@@ -80,7 +80,7 @@
         (run-unit-selftests comp (cdr fns) (cdr r))
         r))))
 
-;; Run alien-air-eval --self-test and verify exit 0 plus the expected 86/86 pass summary.
+;; Run alien-air-eval --self-test and verify exit 0 plus the expected 87/87 pass summary.
 (def- run-air-eval-selftest (air-eval pass-cnt) !exec
   (let* ((res (sh/exec-cmd (list air-eval "--self-test") ""))
          (rc (at res 0))
@@ -88,7 +88,7 @@
     (cond
       ((not (fx= rc 0))
        (fail-res (cat "FAIL: " air-eval " --self-test: " (s/rstrip-nl combined))))
-      ((not (s/contains combined "86/86 passed"))
+      ((not (s/contains combined "87/87 passed"))
        (fail-res (cat "FAIL: " air-eval " --self-test unexpected output: " (s/rstrip-nl combined))))
       (t (ok-res (fx+ pass-cnt 1))))))
 

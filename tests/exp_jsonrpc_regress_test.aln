@@ -637,6 +637,138 @@
                 nil
                 (rpc/dispatch-frame "[{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}]" (lambda (_f) 42))))
 
+;; Builds d nested single-element vectors around scalar 1 (container depth d).
+(def- nest-vec (d)
+  (if (fx<= d 0)
+    1
+    (vec (nest-vec (fx- d 1)))))
+
+;; Builds d nested vectors with an empty vector #() at the innermost level (container depth d).
+(def- nest-empty-vec (d)
+  (if (fx<= d 1)
+    #()
+    (vec (nest-empty-vec (fx- d 1)))))
+
+;; Builds a string of n '0' characters appended to acc for large BigInt boundary tests.
+(def- repeat-zeros (n acc)
+  (if (fx<= n 0)
+    acc
+    (repeat-zeros (fx- n 1) (cat acc "0"))))
+
+;; Builds d nested JSON array strings around inner ("[[...inner...]]").
+(def- nest-arr-str (d inner)
+  (if (fx<= d 0)
+    inner
+    (cat "[" (nest-arr-str (fx- d 1) inner) "]")))
+
+;; Builds a batch array JSON string with n identical request frames carrying numeric id-str.
+(def- make-id-batch-loop (i n id-str acc)
+  (if (fx>= i n)
+    (cat "[" (string-join (reverse acc) ",") "]")
+    (make-id-batch-loop (fx+ i 1)
+                        n
+                        id-str
+                        (cons (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-str ",\"method\":\"m\"}") acc))))
+
+;; Tests EXP-2/EXP-3/EXP-12 regressions: non-throwing depth checks, encoder/parser depth alignment, duplicate-key batch depth, and 4300-digit BigInt bounds.
+(def test-audit-depth-and-bigint ()
+  (let ((v126 (nest-vec 126))
+        (v127 (nest-vec 127))
+        (v128 (nest-vec 128))
+        (v129 (nest-vec 129))
+        (e126 (nest-empty-vec 126))
+        (e127 (nest-empty-vec 127))
+        (e128 (nest-empty-vec 128))
+        (big4300 (int (cat "1" (repeat-zeros 4299 ""))))
+        (big4301 (int (cat "1" (repeat-zeros 4300 ""))))
+        (neg4300 (int (cat "-1" (repeat-zeros 4299 ""))))
+        (neg4301 (int (cat "-1" (repeat-zeros 4300 "")))))
+    ;; EXP-2: try-encode-* never throw at depth 129 (or 128 / 127)
+    (assert-try-err "EXP-2 try-encode-request depth 129" (rpc/try-encode-request 1 "m" v129))
+    (assert-try-err "EXP-2 try-encode-notification depth 129" (rpc/try-encode-notification "m" v129))
+    (assert-try-err "EXP-2 try-encode-result depth 129" (rpc/try-encode-result 1 v129))
+    (assert-try-err "EXP-2 try-encode-error-data depth 129" (rpc/try-encode-error-data 1 -32000 "e" v129))
+
+    ;; EXP-3: exact depth alignment with parse-frame (params/result <= 127, error.data <= 126, batch item <= 127)
+    (assert-try-err "EXP-3 try-encode-request rejects depth 128" (rpc/try-encode-request 1 "m" v128))
+    (assert-try-err "EXP-3 try-encode-notification rejects depth 128" (rpc/try-encode-notification "m" v128))
+    (assert-try-err "EXP-3 try-encode-result rejects depth 128" (rpc/try-encode-result 1 v128))
+    (assert-try-err "EXP-3 try-encode-error-data rejects depth 127" (rpc/try-encode-error-data 1 -32000 "e" v127))
+    (assert-try-err "EXP-3 try-encode-request rejects empty depth 128" (rpc/try-encode-request 1 "m" e128))
+    (assert-try-err "EXP-3 try-encode-error-data rejects empty depth 127" (rpc/try-encode-error-data 1 -32000 "e" e127))
+
+    (let* ((ok-req (rpc/try-encode-request 1 "m" v127))
+           (ok-not (rpc/try-encode-notification "m" v127))
+           (ok-res (rpc/try-encode-result 1 v127))
+           (ok-err (rpc/try-encode-error-data 1 -32000 "e" v126))
+           (ok-ereq (rpc/try-encode-request 1 "m" e127))
+           (ok-eerr (rpc/try-encode-error-data 1 -32000 "e" e126))
+           (ok-bitem (rpc/encode-result 1 v126))
+           (ok-batch (rpc/try-encode-batch (list ok-bitem))))
+      (assert-true "EXP-3 request depth 127 ok" (car ok-req))
+      (assert-true "EXP-3 request depth 127 parses" (car (rpc/parse-frame (cdr ok-req))))
+      (assert-true "EXP-3 notification depth 127 ok" (car ok-not))
+      (assert-true "EXP-3 notification depth 127 parses" (car (rpc/parse-frame (cdr ok-not))))
+      (assert-true "EXP-3 result depth 127 ok" (car ok-res))
+      (assert-true "EXP-3 result depth 127 parses" (car (rpc/parse-frame (cdr ok-res))))
+      (assert-true "EXP-3 error-data depth 126 ok" (car ok-err))
+      (assert-true "EXP-3 error-data depth 126 parses" (car (rpc/parse-frame (cdr ok-err))))
+      (assert-true "EXP-3 empty request depth 127 ok" (car ok-ereq))
+      (assert-true "EXP-3 empty request depth 127 parses" (car (rpc/parse-frame (cdr ok-ereq))))
+      (assert-true "EXP-3 empty error-data depth 126 ok" (car ok-eerr))
+      (assert-true "EXP-3 empty error-data depth 126 parses" (car (rpc/parse-frame (cdr ok-eerr))))
+      ;; Batch rejects depth-128 item (result at 127), accepts depth-127 item (result at 126)
+      (assert-try-err "EXP-3 try-encode-batch rejects depth-128 frame" (rpc/try-encode-batch (list (cdr ok-res))))
+      (assert-true "EXP-3 try-encode-batch accepts depth-127 frame" (car ok-batch))
+      (assert-true "EXP-3 batch depth-128 parses" (car (rpc/parse-frame (cdr ok-batch))))
+      ;; Single-frame dispatch accepts depth-128 reply (result at 127) cleanly
+      (let ((drep (rpc/dispatch-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"}"
+                                      (lambda (_f) (rpc/encode-result 1 v127)))))
+        (assert-true "EXP-3 dispatch depth-128 reply parses" (car (rpc/parse-frame drep)))))
+
+    ;; EXP-12: >4300-digit BigInt IDs, codes, and payload integers
+    (assert-true "EXP-12 id 4300 digits ok" (rpc/valid-id-p big4300))
+    (assert-true "EXP-12 id -4300 digits ok" (rpc/valid-id-p neg4300))
+    (assert-false "EXP-12 id 4301 digits rejected" (rpc/valid-id-p big4301))
+    (assert-false "EXP-12 id -4301 digits rejected" (rpc/valid-id-p neg4301))
+    (assert-true "EXP-12 code 4300 digits ok" (rpc/valid-error-code-p big4300))
+    (assert-true "EXP-12 code -4300 digits ok" (rpc/valid-error-code-p neg4300))
+    (assert-false "EXP-12 code 4301 digits rejected" (rpc/valid-error-code-p big4301))
+    (assert-false "EXP-12 code -4301 digits rejected" (rpc/valid-error-code-p neg4301))
+    (assert-try-err "EXP-12 try-encode-request rejects 4301-digit id" (rpc/try-encode-request big4301 "m" nil))
+    (assert-try-err "EXP-12 try-encode-result rejects 4301-digit id" (rpc/try-encode-result big4301 1))
+    (assert-try-err "EXP-12 try-encode-error rejects 4301-digit code" (rpc/try-encode-error 1 big4301 "e"))
+    (assert-try-err "EXP-12 try-encode-error-data rejects 4301-digit code" (rpc/try-encode-error-data 1 neg4301 "e" 1))
+    (assert-try-err "EXP-12 try-encode-result rejects 4301-digit payload int" (rpc/try-encode-result 1 (vec big4301)))
+    (let* ((r4300 (rpc/try-encode-request big4300 "m" nil))
+           (e4300 (rpc/try-encode-error big4301 neg4300 "coerced-id"))
+           (dec-e (rpc/parse-frame (cdr e4300))))
+      (assert-true "EXP-12 4300-digit id encodes" (car r4300))
+      (assert-true "EXP-12 4300-digit id roundtrips" (car (rpc/parse-frame (cdr r4300))))
+      (assert-true "EXP-12 error coerces 4301-digit id to null" (car e4300))
+      (assert-true "EXP-12 coerced error roundtrips" (car dec-e))
+      (assert-true "EXP-12 coerced error id is json-null" (json/json-null-p (get (cdr dec-e) "id"))))
+
+    ;; R2-F1: duplicate-key shadowed depth-128 batch items must be rejected by try-encode-batch
+    (let* ((arr127 (nest-arr-str 127 "1"))
+           (arr126 (nest-arr-str 126 "1"))
+           (dup-res (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":" arr127 ",\"result\":1}"))
+           (dup-req (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":{\"a\":" arr126 ",\"a\":1}}"))
+           (dup-err (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"e\",\"data\":" arr126 ",\"data\":1}}"))
+           (dup-ext (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"x\":" arr127 ",\"x\":1,\"result\":1}")))
+      (assert-try-err "R2-F1 reject shadowed depth-128 result in batch" (rpc/try-encode-batch (list dup-res)))
+      (assert-try-err "R2-F1 reject shadowed depth-128 params in batch" (rpc/try-encode-batch (list dup-req)))
+      (assert-try-err "R2-F1 reject shadowed depth-128 error.data in batch" (rpc/try-encode-batch (list dup-err)))
+      (assert-try-err "R2-F1 reject shadowed depth-128 extra key in batch" (rpc/try-encode-batch (list dup-ext))))
+
+    ;; R2-F2: 500-item batch with 64-bit Snowflake BigInt IDs (2^60) parses and dispatches cleanly without BigInt limit recomputation
+    (let* ((batch-big (make-id-batch-loop 0 500 "1152921504606846976" nil))
+           (parsed-big (rpc/parse-frame batch-big))
+           (disp-big (rpc/dispatch-frame batch-big (lambda (f) (rpc/encode-result (get f "id") 1)))))
+      (assert-true "R2-F2 500-item BigInt batch parses" (car parsed-big))
+      (assert-equal "R2-F2 500-item BigInt batch count" 500 (len (get (cdr parsed-big) "items")))
+      (assert-true "R2-F2 500-item BigInt dispatch roundtrips" (car (rpc/parse-frame disp-big))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Pure entrypoint (--caps none compatible)
 ;; ---------------------------------------------------------------------------
@@ -649,6 +781,7 @@
     (test-empty-method)
     (test-batches-and-dispatch)
     (test-try-encoders)
+    (test-audit-depth-and-bigint)
     "ALL_TESTS_PASSED"))
 
 ;; ---------------------------------------------------------------------------
@@ -751,6 +884,27 @@
   (assert-throws-msg "dispatch batch notif calls handler"
                      "notif-handler-invoked"
                      (lambda () (rpc/dispatch-frame "[{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}]" notif-probe-handler)))
+
+  ;; EXP-2/EXP-3/EXP-12 throwing encoders & non-throwing try-encode-* under xa-try
+  (let ((v127 (nest-vec 127))
+        (v128 (nest-vec 128))
+        (v129 (nest-vec 129))
+        (big4301 (int (cat "1" (repeat-zeros 4300 "")))))
+    (assert-throws "EXP-3 encode-request depth 128 throws" (lambda () (rpc/encode-request 1 "m" v128)))
+    (assert-throws "EXP-3 encode-notification depth 128 throws" (lambda () (rpc/encode-notification "m" v128)))
+    (assert-throws "EXP-3 encode-result depth 128 throws" (lambda () (rpc/encode-result 1 v128)))
+    (assert-throws "EXP-3 encode-error-data depth 127 throws" (lambda () (rpc/encode-error-data 1 -32000 "e" v127)))
+    (assert-throws "EXP-3 encode-batch depth-128 item throws" (lambda () (rpc/encode-batch (list (rpc/encode-result 1 v127)))))
+    (assert-throws "EXP-12 encode-request 4301-digit id throws" (lambda () (rpc/encode-request big4301 "m" nil)))
+    (assert-throws "EXP-12 encode-error 4301-digit code throws" (lambda () (rpc/encode-error 1 big4301 "e")))
+    (let ((tr1 (xa-try (lambda () (rpc/try-encode-request 1 "m" v129))))
+          (tr2 (xa-try (lambda () (rpc/try-encode-notification "m" v129))))
+          (tr3 (xa-try (lambda () (rpc/try-encode-result 1 v129))))
+          (tr4 (xa-try (lambda () (rpc/try-encode-error-data 1 -32000 "e" v129)))))
+      (assert-true "EXP-2 try-encode-request depth 129 does not throw" (and (eq (at tr1 0) 'ok) (null (car (at tr1 1)))))
+      (assert-true "EXP-2 try-encode-notification depth 129 does not throw" (and (eq (at tr2 0) 'ok) (null (car (at tr2 1)))))
+      (assert-true "EXP-2 try-encode-result depth 129 does not throw" (and (eq (at tr3 0) 'ok) (null (car (at tr3 1)))))
+      (assert-true "EXP-2 try-encode-error-data depth 129 does not throw" (and (eq (at tr4 0) 'ok) (null (car (at tr4 1)))))))
 
   ;; Sanity check valid calls succeed inside xa-try
   (let ((ok-r (xa-try (lambda () (rpc/encode-result 1.5 "ok"))))

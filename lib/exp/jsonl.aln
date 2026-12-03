@@ -57,14 +57,10 @@
         nil
         (split-nl-loop s 0 n nil))))
 
-  ;; Checks whether all remaining lines in list consist solely of whitespace characters.
-  (def- all-blank-p ((lines LineList)) -> bool
-    (if (null lines)
-      t
-      (let ((trimmed (str-trim (car lines))))
-        (if (fx= (len trimmed) 0)
-          (all-blank-p (cdr lines))
-          nil))))
+  ;; Checks whether non-empty text ends with a newline byte (LF, 0x0a).
+  (def- ends-with-nl-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx= (char-code-at s (fx- n 1)) 10))))
 
   ;; ---------------------------------------------------------------------------
   ;; JSONL line parser
@@ -86,23 +82,24 @@
   (def parse-lines ((text str)) -> ParseResult
     (parse-lines-loop (split-lines text) 1 nil))
 
-  ;; Leniently recovers valid records when corruption occurs strictly on final non-empty line.
-  (def- parse-recover-loop ((lines LineList) (line-no i64) (acc ValueList))
+  ;; Leniently recovers valid preceding records only when the final line lacks a trailing newline, returning the raw tail verbatim.
+  (def- parse-recover-loop ((lines LineList) (line-no i64) (ended-with-nl bool) (acc ValueList))
     (if (null lines)
       (values (cons t (reverse acc)) nil)
-      (let ((trimmed (str-trim (car lines))))
+      (let* ((raw (car lines))
+             (trimmed (str-trim raw)))
         (if (fx= (len trimmed) 0)
-          (parse-recover-loop (cdr lines) (fx+ line-no 1) acc)
+          (parse-recover-loop (cdr lines) (fx+ line-no 1) ended-with-nl acc)
           (let ((pr (json/parse trimmed)))
             (if (null (car pr))
-              (if (all-blank-p (cdr lines))
-                (values (cons t (reverse acc)) trimmed)
+              (if (and (not ended-with-nl) (null (cdr lines)))
+                (values (cons t (reverse acc)) raw)
                 (values (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr))) nil))
-              (parse-recover-loop (cdr lines) (fx+ line-no 1) (cons (cdr pr) acc))))))))
+              (parse-recover-loop (cdr lines) (fx+ line-no 1) ended-with-nl (cons (cdr pr) acc))))))))
 
-  ;; Parses JSONL text with recovery of preceding records if tail line was truncated in flight.
+  ;; Parses JSONL text with recovery of preceding records when an unterminated tail line was truncated in flight.
   (def parse-lines-recover ((text str))
-    (parse-recover-loop (split-lines text) 1 nil))
+    (parse-recover-loop (split-lines text) 1 (ends-with-nl-p text) nil))
 
   ;; ---------------------------------------------------------------------------
   ;; JSONL formatter / encoder

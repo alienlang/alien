@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 494 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 527 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3497,25 +3497,291 @@ def xa_air_l_emit_raw_checked_ref(sub, obj_v, ci, st):
     st10 = xa_air_l_open_blk(head(bj), [[head(resr), "val", None]], None, tail(resr))
     return cons(head(resr), st10)
 
-# Validate that all keys in a `case` clause are distinct 61-bit fixnums eligible for a dense `switch` terminator.
-def xa_air_l_case_collect_keys(keys, seen, kacc):
+# Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128).
+def xa_air_l_symcase_ascii_p(s, i, n):
+    if (i >= n):
+        return True
+    elif (al_at(s, i) >= 128):
+        return None
+    else:
+        return xa_air_l_symcase_ascii_p(s, al_wrap((i + 1)), n)
+
+# Sample one discriminating byte from a symbol name (`>= 0` fixed offset, `-1` last, `-2` mid, `<= -100` clamped).
+def xa_air_l_symcase_byte_at(s, sel):
+    if (sel >= 0):
+        return al_at(s, sel)
+    elif al_num_eq(sel, -1):
+        return al_at(s, al_wrap((al_len(s) - 1)))
+    elif (sel <= -100):
+        k = al_wrap((-100 - sel))
+        lst = al_wrap((al_len(s) - 1))
+        return al_at(s, (k if (k < lst) else lst))
+    else:
+        return al_at(s, (al_len(s) >> 1))
+
+# Pack symbol length and up to two sampled bytes into a compact hash pre-key.
+def xa_air_l_symcase_key(s, sel1, sel2):
+    n = al_len(s)
+    b1 = (0 if (sel1 is None) else xa_air_l_symcase_byte_at(s, sel1))
+    b2 = (0 if (sel2 is None) else xa_air_l_symcase_byte_at(s, sel2))
+    return al_wrap((al_wrap((n << 16)) + al_wrap((al_wrap((b1 << 8)) + b2))))
+
+# Combine symbol length and three sampled bytes via shifts and XOR when two bytes cannot disambiguate all keys.
+def xa_air_l_symcase_key3(s, sel1, sel2, sel3):
+    n = al_len(s)
+    b1 = xa_air_l_symcase_byte_at(s, sel1)
+    b2 = xa_air_l_symcase_byte_at(s, sel2)
+    b3 = xa_air_l_symcase_byte_at(s, sel3)
+    return (((al_wrap((n << 18)) ^ al_wrap((b1 << 11))) ^ al_wrap((b2 << 5))) ^ b3)
+
+# Build candidate byte-offset selectors `0..lim-1` plus `-1` (last byte) and `-2` (midpoint).
+def xa_air_l_symcase_cands_loop(cur, lim, acc):
+    if (cur >= lim):
+        return reverse(cons(-2, cons(-1, acc)))
+    else:
+        return xa_air_l_symcase_cands_loop(al_wrap((cur + 1)), lim, cons(cur, acc))
+
+# Build clamped byte-offset selectors `-100 - k` for offsets `k` in `cur..lim-1` to distinguish mixed-length names.
+def xa_air_l_symcase_clamp_cands_loop(cur, lim, acc):
+    if (cur >= lim):
+        return reverse(acc)
+    else:
+        return xa_air_l_symcase_clamp_cands_loop(al_wrap((cur + 1)), lim, cons(al_wrap((-100 - cur)), acc))
+
+# Take at most `n` leading elements of `xs` to bound the 3-byte selector triple search.
+def xa_air_l_symcase_take(xs, n, acc):
+    if ((xs is None) or (n <= 0)):
+        return reverse(acc)
+    else:
+        return xa_air_l_symcase_take(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+
+# Test whether a 0-, 1-, or 2-byte selector tuple assigns a unique pre-key to every symbol entry.
+def xa_air_l_symcase_pair_keys(syms, sel1, sel2, seen, acc):
+    if (syms is None):
+        return reverse(acc)
+    else:
+        it = head(syms)
+        k = xa_air_l_symcase_key(head(it), sel1, sel2)
+        if al_truthy(xa_sb_has_p(k, seen)):
+            return None
+        else:
+            return xa_air_l_symcase_pair_keys(tail(syms), sel1, sel2, xa_sb_put(k, True, seen), cons(cons(k, it), acc))
+
+# Test whether a 3-byte selector triple assigns a unique pre-key to every symbol entry.
+def xa_air_l_symcase_pair_keys3(syms, sel1, sel2, sel3, seen, acc):
+    if (syms is None):
+        return reverse(acc)
+    else:
+        it = head(syms)
+        k = xa_air_l_symcase_key3(head(it), sel1, sel2, sel3)
+        if al_truthy(xa_sb_has_p(k, seen)):
+            return None
+        else:
+            return xa_air_l_symcase_pair_keys3(tail(syms), sel1, sel2, sel3, xa_sb_put(k, True, seen), cons(cons(k, it), acc))
+
+# Search pairs of byte-offset selectors for a collision-free symbol pre-key.
+def xa_air_l_symcase_find_sels2(syms, c1, rem2, allc):
+    if (c1 is None):
+        return None
+    elif (rem2 is None):
+        nx = tail(c1)
+        if ((nx is None) or (tail(nx) is None)):
+            return None
+        else:
+            return xa_air_l_symcase_find_sels2(syms, nx, tail(nx), allc)
+    else:
+        res = xa_air_l_symcase_pair_keys(syms, head(c1), head(rem2), None, None)
+        if (not (res is None)):
+            return [head(c1), head(rem2), res]
+        else:
+            return xa_air_l_symcase_find_sels2(syms, c1, tail(rem2), allc)
+
+# Try single byte-offset selectors first before falling back to 2-byte selector pairs.
+def xa_air_l_symcase_find_sels1(syms, cands, allc):
+    if (cands is None):
+        return xa_air_l_symcase_find_sels2(syms, allc, (tail(allc) if pairp(allc) else None), allc)
+    else:
+        res = xa_air_l_symcase_pair_keys(syms, head(cands), None, None, None)
+        if (not (res is None)):
+            return [head(cands), None, res]
+        else:
+            return xa_air_l_symcase_find_sels1(syms, tail(cands), allc)
+
+# Search ordered selector triples from the candidate list for a collision-free 3-byte pre-key.
+def xa_air_l_symcase_find_sels3(syms, c1, c2, c3):
+    if (c1 is None):
+        return None
+    elif ((c2 is None) or (tail(c2) is None)):
+        if (tail(c1) is None):
+            return None
+        else:
+            n2 = tail(tail(c1))
+            return xa_air_l_symcase_find_sels3(syms, tail(c1), n2, (tail(n2) if pairp(n2) else None))
+    elif (c3 is None):
+        return xa_air_l_symcase_find_sels3(syms, c1, tail(c2), tail(tail(c2)))
+    else:
+        r = xa_air_l_symcase_pair_keys3(syms, head(c1), head(c2), head(c3), None, None)
+        if (not (r is None)):
+            return [head(c1), head(c2), head(c3), r]
+        else:
+            return xa_air_l_symcase_find_sels3(syms, c1, c2, tail(c3))
+
+# Find the simplest collision-free byte-selector tuple (0, 1, 2, or 3 bytes) distinguishing all case symbols.
+def xa_air_l_symcase_find_sels(syms, minlen, maxlen):
+    res0 = xa_air_l_symcase_pair_keys(syms, None, None, None, None)
+    if (not (res0 is None)):
+        return [None, None, None, res0]
+    else:
+        lim = (minlen if (minlen < 16) else 16)
+        clim = (maxlen if (maxlen < 16) else 16)
+        cands = xa_append_fast(xa_air_l_symcase_cands_loop(0, lim, None), xa_air_l_symcase_clamp_cands_loop(lim, clim, None))
+        r12 = xa_air_l_symcase_find_sels1(syms, cands, cands)
+        if (not (r12 is None)):
+            return [head(r12), nth(1, r12), None, nth(2, r12)]
+        else:
+            r3 = xa_air_l_symcase_pair_keys3(syms, 0, -2, -1, None, None)
+            if (not (r3 is None)):
+                return [0, -2, -1, r3]
+            else:
+                tc = xa_air_l_symcase_take(cands, 12, None)
+                return xa_air_l_symcase_find_sels3(syms, tc, (tail(tc) if pairp(tc) else None), (tail(tail(tc)) if (pairp(tc) and pairp(tail(tc))) else None))
+
+# Round a symbol count up to the next power of two (minimum `p`) for perfect-hash table sizing.
+def xa_air_l_symcase_next_pow2(n, p):
+    if (p >= n):
+        return p
+    else:
+        return xa_air_l_symcase_next_pow2(n, al_wrap((p * 2)))
+
+# Test whether `((key * mult) >> sh) & mask` maps every symbol pre-key to a distinct table slot.
+def xa_air_l_symcase_try_slots(klist, mask, mult, sh, smap):
+    if (klist is None):
+        return smap
+    else:
+        it = head(klist)
+        key = head(it)
+        slot = ((al_wrap((key * mult)) >> (sh & 63)) & mask)
+        if al_truthy(xa_sb_has_p(slot, smap)):
+            return None
+        else:
+            return xa_air_l_symcase_try_slots(tail(klist), mask, mult, sh, xa_sb_put(slot, tail(it), smap))
+
+# Search candidate right-shift amounts for a collision-free multiplicative perfect hash.
+def xa_air_l_symcase_try_shifts(klist, mask, mult, shifts):
+    if (shifts is None):
+        return None
+    else:
+        sh = head(shifts)
+        hit = xa_air_l_symcase_try_slots(klist, mask, mult, sh, None)
+        if (not (hit is None)):
+            return cons(sh, hit)
+        else:
+            return xa_air_l_symcase_try_shifts(klist, mask, mult, tail(shifts))
+
+# Search candidate hash multipliers for a collision-free slot mapping.
+def xa_air_l_symcase_try_mults(klist, mask, mults, shifts):
+    if (mults is None):
+        return None
+    else:
+        mult = head(mults)
+        hit = xa_air_l_symcase_try_shifts(klist, mask, mult, shifts)
+        if (not (hit is None)):
+            return cons(mult, hit)
+        else:
+            return xa_air_l_symcase_try_mults(klist, mask, tail(mults), shifts)
+
+# Search candidate power-of-two table sizes (up to 256) for a minimal collision-free perfect hash.
+def xa_air_l_symcase_try_ms(klist, ms, mults, shifts):
+    if (ms is None):
+        return None
+    else:
+        m = head(ms)
+        hit = xa_air_l_symcase_try_mults(klist, al_wrap((m - 1)), mults, shifts)
+        if (not (hit is None)):
+            return [m, head(hit), head(tail(hit)), tail(tail(hit))]
+        else:
+            return xa_air_l_symcase_try_ms(klist, tail(ms), mults, shifts)
+
+# Solve an O(1) multiplicative perfect hash `(sel1 sel2 msz mult sh smap sel3)` for a symbol `case`, or nil.
+def xa_air_l_symcase_solve(syms, cnt, minlen, maxlen):
+    sels = xa_air_l_symcase_find_sels(syms, minlen, maxlen)
+    if (sels is None):
+        return None
+    else:
+        sel1 = head(sels)
+        sel2 = nth(1, sels)
+        sel3 = nth(2, sels)
+        klist = nth(3, sels)
+        m0 = xa_air_l_symcase_next_pow2(cnt, 4)
+        m1 = (al_wrap((m0 * 2)) if (al_wrap((m0 * 2)) < 256) else 256)
+        m2 = (al_wrap((m0 * 4)) if (al_wrap((m0 * 4)) < 256) else 256)
+        ms = (None if (m0 > 256) else ([256] if al_num_eq(m0, 256) else ([m0, m1] if al_num_eq(m1, m2) else [m0, m1, m2])))
+        s1 = [16, 8, 0, 12, 4, 20, 24, 28, 22, 18, 14, 10, 6, 2, 26, 30, 32, 34, 36]
+        h1 = xa_air_l_symcase_try_ms(klist, ms, [1], [0, 8, 16, 1, 2, 4, 12, 20])
+        sol = (h1 if (not (h1 is None)) else xa_air_l_symcase_try_ms(klist, ms, [1103515245, 1664525, 2147483629, 1597334677, 2050157723, 1839767929, 134775813, 2000000033, 1013904223, 48271], s1))
+        if (sol is None):
+            return None
+        else:
+            return [sel1, sel2, head(sol), nth(1, sol), nth(2, sol), nth(3, sol), sel3]
+
+# Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
+def xa_air_l_case_scan_keys(keys, arm_idx, pst, kept_p):
     if (keys is None):
-        return cons(seen, reverse(kacc))
+        return cons(kept_p, pst)
     else:
         k = head(keys)
-        if (numberp(k) and al_truthy(xa_air_l_fixnum_fits(k)) and (xa_sb_has_p(k, seen) is None)):
-            return xa_air_l_case_collect_keys(tail(keys), xa_sb_put(k, True, seen), cons(k, kacc))
+        rem = tail(keys)
+        seen_sym = nth(0, pst)
+        seen_fx = nth(1, pst)
+        seen_nil = nth(2, pst)
+        t_arm = nth(3, pst)
+        pi = nth(4, pst)
+        nonphf = nth(5, pst)
+        fi = nth(6, pst)
+        all_rev = nth(7, pst)
+        if (k is None):
+            if al_truthy(seen_nil):
+                return xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            else:
+                return xa_air_l_case_scan_keys(rem, arm_idx, [seen_sym, seen_fx, True, t_arm, pi, nonphf, fi, cons([None, None, arm_idx], all_rev)], True)
+        elif (al_eq(k, True) or (symbolp(k) and al_equal(string_downcase(symbol_to_string(k)), "t"))):
+            if (not (t_arm is None)):
+                return xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            else:
+                return xa_air_l_case_scan_keys(rem, arm_idx, [seen_sym, seen_fx, seen_nil, arm_idx, pi, nonphf, fi, cons([True, True, arm_idx], all_rev)], True)
+        elif symbolp(k):
+            orig = symbol_to_string(k)
+            low = string_downcase(orig)
+            if al_truthy(xa_sb_has_p(low, seen_sym)):
+                return xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            else:
+                nsym = xa_sb_put(low, True, seen_sym)
+                slen = al_len(low)
+                if ((slen >= 1) and (slen < 256) and al_truthy(xa_air_l_symcase_ascii_p(low, 0, slen))):
+                    pc = nth(1, pi)
+                    nmin = (slen if al_num_eq(pc, 0) else (slen if (slen < nth(2, pi)) else nth(2, pi)))
+                    nmax = (slen if al_num_eq(pc, 0) else (slen if (slen > nth(3, pi)) else nth(3, pi)))
+                    npi = [cons([low, orig, arm_idx], nth(0, pi)), al_wrap((pc + 1)), nmin, nmax]
+                    return xa_air_l_case_scan_keys(rem, arm_idx, [nsym, seen_fx, seen_nil, t_arm, npi, nonphf, fi, cons([sym("phf-sym"), orig, arm_idx], all_rev)], True)
+                else:
+                    return xa_air_l_case_scan_keys(rem, arm_idx, [nsym, seen_fx, seen_nil, t_arm, pi, cons([orig, arm_idx], nonphf), fi, cons([sym("nonphf-sym"), orig, arm_idx], all_rev)], True)
+        elif (numberp(k) and (not f64p(k)) and al_truthy(xa_air_l_fixnum_fits(k))):
+            if al_truthy(xa_sb_has_p(k, seen_fx)):
+                return xa_air_l_case_scan_keys(rem, arm_idx, pst, kept_p)
+            else:
+                nfx = xa_sb_put(k, True, seen_fx)
+                fc = nth(1, fi)
+                nmin = (k if al_num_eq(fc, 0) else (k if (k < nth(2, fi)) else nth(2, fi)))
+                nmax = (k if al_num_eq(fc, 0) else (k if (k > nth(3, fi)) else nth(3, fi)))
+                nfi = [cons(cons(k, arm_idx), nth(0, fi)), al_wrap((fc + 1)), nmin, nmax]
+                return xa_air_l_case_scan_keys(rem, arm_idx, [seen_sym, nfx, seen_nil, t_arm, pi, nonphf, nfi, cons([sym("fix"), k, arm_idx], all_rev)], True)
         else:
-            return None
+            return xa_air_l_case_scan_keys(rem, arm_idx, [seen_sym, seen_fx, seen_nil, t_arm, pi, nonphf, fi, cons([sym("other"), k, arm_idx], all_rev)], True)
 
-# Inspect `case` clauses to verify all non-default keys are unique fixnums with at least 4 total keys
-# for dense switch lowering.
-def xa_air_l_case_dense_loop(cls, seen, nkeys, arms_rev):
+# Scan `case` clauses up to the first default clause; return `(pst arms def-body)` or nil on malformed syntax.
+def xa_air_l_case_scan_clauses(cls, pst, arms_rev, next_arm):
     if (cls is None):
-        if (nkeys >= 4):
-            return [reverse(arms_rev), None]
-        else:
-            return None
+        return [pst, reverse(arms_rev), None]
     else:
         cl = head(cls)
         rem = tail(cls)
@@ -3525,59 +3791,358 @@ def xa_air_l_case_dense_loop(cls, seen, nkeys, arms_rev):
             hd = head(cl)
             body = tail(cl)
             if al_truthy(xa_air_l_is_case_default_p(hd)):
-                if ((rem is None) and (nkeys >= 4)):
-                    return [reverse(arms_rev), body]
-                else:
-                    return None
+                return [pst, reverse(arms_rev), body]
             elif (pairp(hd) and (not al_truthy(xa_air_proper_list_p(hd)))):
                 return None
             else:
                 keys = (None if (hd is None) else (hd if pairp(hd) else [hd]))
                 if (keys is None):
-                    return None
+                    return xa_air_l_case_scan_clauses(rem, pst, arms_rev, next_arm)
                 else:
-                    kr = xa_air_l_case_collect_keys(keys, seen, None)
-                    if (kr is None):
-                        return None
+                    kr = xa_air_l_case_scan_keys(keys, next_arm, pst, None)
+                    if al_truthy(head(kr)):
+                        return xa_air_l_case_scan_clauses(rem, tail(kr), cons(cons(next_arm, body), arms_rev), al_wrap((next_arm + 1)))
                     else:
-                        u_keys = tail(kr)
-                        return xa_air_l_case_dense_loop(rem, head(kr), al_wrap((nkeys + xa_list_len(u_keys))), cons(cons(u_keys, body), arms_rev))
+                        return xa_air_l_case_scan_clauses(rem, tail(kr), arms_rev, next_arm)
 
-# Return `(arms default-body)` when a `case` form qualifies for a dense integer `switch` jump table, else nil.
-def xa_air_l_case_dense_int_p(cls):
-    return xa_air_l_case_dense_loop(cls, {}, 0, None)
-
-# Build `sw-arm` terminator operands mapping each integer key in a clause to its target arm block.
-def xa_air_l_mk_sw_arms_loop(keys, blk_name, margs, acc):
-    if (keys is None):
+# Keep only keys that can still match in the fallback chain after tag-partitioned symbol PHF and/or fixnum dispatch.
+def xa_air_l_case_filter_rem(items, use_sym, use_fx, acc):
+    if (items is None):
         return reverse(acc)
     else:
-        return xa_air_l_mk_sw_arms_loop(tail(keys), blk_name, margs, cons([sym("sw-arm"), head(keys), [sym("blk-ref"), blk_name, margs]], acc))
+        it = head(items)
+        kd = nth(0, it)
+        rem = tail(items)
+        if (al_eq(kd, sym("phf-sym")) or al_eq(kd, sym("nonphf-sym"))):
+            if al_truthy(use_sym):
+                return xa_air_l_case_filter_rem(rem, use_sym, use_fx, acc)
+            else:
+                return xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons([sym("sym"), nth(1, it), nth(2, it)], acc))
+        elif al_eq(kd, True):
+            if al_truthy(use_sym):
+                return xa_air_l_case_filter_rem(rem, use_sym, use_fx, acc)
+            else:
+                return xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(it, acc))
+        elif al_eq(kd, sym("fix")):
+            if al_truthy(use_fx):
+                return xa_air_l_case_filter_rem(rem, use_sym, use_fx, acc)
+            else:
+                return xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(it, acc))
+        else:
+            return xa_air_l_case_filter_rem(rem, use_sym, use_fx, cons(it, acc))
 
-# Allocate a fresh arm block per dense `case` clause and construct the initial list of `sw-arm` switch targets.
-def xa_air_l_prep_sw_arms(arm_specs, margs, st, blk_body_acc, sw_arms_acc):
-    if (arm_specs is None):
-        return [reverse(blk_body_acc), sw_arms_acc, st]
+# Plan fast-path `case` lowering (symbol PHF and/or fixnum switch/BST plus remaining chain), or nil to use the linear chain.
+def xa_air_l_case_plan(cls):
+    init_pst = [{}, {}, None, None, [None, 0, 0, 0], None, [None, 0, 0, 0], None]
+    sc = xa_air_l_case_scan_clauses(cls, init_pst, None, 0)
+    if (sc is None):
+        return None
     else:
-        as_ = head(arm_specs)
-        keys = head(as_)
-        body = tail(as_)
-        br = xa_air_l_fresh_blk("swa_", st)
+        pst = nth(0, sc)
+        arms = nth(1, sc)
+        def_body = nth(2, sc)
+        t_arm = nth(3, pst)
+        pi = nth(4, pst)
+        phf_syms = reverse(nth(0, pi))
+        phf_cnt = nth(1, pi)
+        phf_min = nth(2, pi)
+        phf_max = nth(3, pi)
+        nonphf = reverse(nth(5, pst))
+        fi = nth(6, pst)
+        fx_items = reverse(nth(0, fi))
+        fx_cnt = nth(1, fi)
+        fx_min = nth(2, fi)
+        fx_max = nth(3, fi)
+        all_items = reverse(nth(7, pst))
+        sol = (xa_air_l_symcase_solve(phf_syms, phf_cnt, phf_min, phf_max) if ((phf_cnt >= 4) and (phf_cnt <= 256)) else None)
+        use_sym = al_bool((not (sol is None)))
+        use_fx = al_bool((fx_cnt >= 4))
+        if ((not al_truthy(use_sym)) and (not al_truthy(use_fx))):
+            return None
+        else:
+            sym_spec = ([sol, phf_min, phf_max, t_arm, nonphf] if al_truthy(use_sym) else None)
+            fx_spec = ([fx_items, fx_cnt, fx_min, fx_max] if al_truthy(use_fx) else None)
+            rem_items = xa_air_l_case_filter_rem(all_items, use_sym, use_fx, None)
+            return [arms, def_body, sym_spec, fx_spec, rem_items]
+
+# Allocate one shared arm block per reachable `case` clause and return `(arm-blk-map arm-blks st)`.
+def xa_air_l_case_alloc_arms(arms, ab_map, ab_acc, st):
+    if (arms is None):
+        return [ab_map, reverse(ab_acc), st]
+    else:
+        a = head(arms)
+        br = xa_air_l_fresh_blk("csa_", st)
         ab = head(br)
-        swas = xa_air_l_mk_sw_arms_loop(keys, ab, margs, None)
-        return xa_air_l_prep_sw_arms(tail(arm_specs), margs, tail(br), cons(cons(ab, body), blk_body_acc), xa_append_fast(sw_arms_acc, swas))
+        return xa_air_l_case_alloc_arms(tail(arms), xa_sb_put(head(a), ab, ab_map), cons(cons(ab, tail(a)), ab_acc), tail(br))
 
-# Rebuild `sw-arm` targets reusing allocated arm blocks with the post-`sw-b` mutable-variable block arguments.
-def xa_air_l_prep_sw_arms_reuse(arm_specs, arm_blks, margs, sw_arms_acc):
-    if ((arm_specs is None) or (arm_blks is None)):
-        return sw_arms_acc
+# Emit AIR-L instructions loading and zero-extending one discriminating byte from symbol name `nm` (length `ln`).
+def xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel, st):
+    if (sel >= 0):
+        rb = xa_air_l_emit1("csb", "i8", "l.load", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("imm-i"), al_wrap((14 + sel))]], st)
+        return xa_air_l_emit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb))
+    elif al_num_eq(sel, -1):
+        ri = (xa_air_l_emit1("csi", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), 1]], st) if (lm1_opt is None) else cons(lm1_opt, st))
+        rb = xa_air_l_emit1("csb", "i8", "l.loadx", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("var"), head(ri)], [sym("imm-i"), 1], [sym("imm-i"), 14]], tail(ri))
+        return xa_air_l_emit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb))
+    elif (sel <= -100):
+        k = al_wrap((-100 - sel))
+        rl = (xa_air_l_emit1("csl", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), 1]], st) if (lm1_opt is None) else cons(lm1_opt, st))
+        rc = xa_air_l_emit1("csc", "b1", "l.ult", [[sym("var"), head(rl)], [sym("imm-i"), k]], tail(rl))
+        ri = xa_air_l_emit1("csi", "i64", "l.select", [[sym("var"), head(rc)], [sym("var"), head(rl)], [sym("imm-i"), k]], tail(rc))
+        rb = xa_air_l_emit1("csb", "i8", "l.loadx", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("var"), head(ri)], [sym("imm-i"), 1], [sym("imm-i"), 14]], tail(ri))
+        return xa_air_l_emit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb))
     else:
-        keys = head(head(arm_specs))
-        ab = head(head(arm_blks))
-        swas = xa_air_l_mk_sw_arms_loop(keys, ab, margs, None)
-        return xa_air_l_prep_sw_arms_reuse(tail(arm_specs), tail(arm_blks), margs, xa_append_fast(sw_arms_acc, swas))
+        ri = xa_air_l_emit1("csi", "i64", "l.shr", [[sym("var"), ln], [sym("imm-i"), 1]], st)
+        rb = xa_air_l_emit1("csb", "i8", "l.loadx", [[sym("imm-type"), "i8"], [sym("var"), nm], [sym("var"), head(ri)], [sym("imm-i"), 1], [sym("imm-i"), 14]], tail(ri))
+        return xa_air_l_emit1("csbz", "i64", "l.zext", [[sym("imm-type"), "i64"], [sym("var"), head(rb)]], tail(rb))
 
-# Lower each dense `switch` arm block sequentially, finishing with the default block once all arms are emitted.
+# Emit AIR-L instructions computing the packed length+bytes hash pre-key matching `xa-air-l-symcase-key`/`key3`.
+def xa_air_l_symcase_emit_key(nm, ln, lm1_opt, sel1, sel2, sel3, st):
+    if (not (sel3 is None)):
+        k0 = xa_air_l_emit1("csk", "i64", "l.shl", [[sym("var"), ln], [sym("imm-i"), 18]], st)
+        b1 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel1, tail(k0))
+        s1 = xa_air_l_emit1("css", "i64", "l.shl", [[sym("var"), head(b1)], [sym("imm-i"), 11]], tail(b1))
+        k1 = xa_air_l_emit1("csk", "i64", "l.xor", [[sym("var"), head(k0)], [sym("var"), head(s1)]], tail(s1))
+        b2 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel2, tail(k1))
+        s2 = xa_air_l_emit1("css", "i64", "l.shl", [[sym("var"), head(b2)], [sym("imm-i"), 5]], tail(b2))
+        k2 = xa_air_l_emit1("csk", "i64", "l.xor", [[sym("var"), head(k1)], [sym("var"), head(s2)]], tail(s2))
+        b3 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel3, tail(k2))
+        return xa_air_l_emit1("csk", "i64", "l.xor", [[sym("var"), head(k2)], [sym("var"), head(b3)]], tail(b3))
+    else:
+        k0 = xa_air_l_emit1("csk", "i64", "l.shl", [[sym("var"), ln], [sym("imm-i"), 16]], st)
+        k1 = (k0 if (sel1 is None) else (lambda b1: (lambda s1: xa_air_l_emit1("csk", "i64", "l.or", [[sym("var"), head(k0)], [sym("var"), head(s1)]], tail(s1)))(xa_air_l_emit1("css", "i64", "l.shl", [[sym("var"), head(b1)], [sym("imm-i"), 8]], tail(b1))))(xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel1, tail(k0))))
+        if (sel2 is None):
+            return k1
+        else:
+            b2 = xa_air_l_symcase_emit_byte(nm, ln, lm1_opt, sel2, tail(k1))
+            return xa_air_l_emit1("csk", "i64", "l.or", [[sym("var"), head(k1)], [sym("var"), head(b2)]], tail(b2))
+
+# Build dense `sw-arm` entries for all `0..lim-1` PHF slots, allocating a verification block for each occupied slot.
+def xa_air_l_symcase_build_slots(idx, lim, smap, ab_map, miss_b, margs, sw_acc, sb_acc, st):
+    if (idx >= lim):
+        return [reverse(sw_acc), reverse(sb_acc), st]
+    else:
+        hit = xa_sb_get_val(idx, smap)
+        if (hit is None):
+            return xa_air_l_symcase_build_slots(al_wrap((idx + 1)), lim, smap, ab_map, miss_b, margs, cons([sym("sw-arm"), idx, [sym("blk-ref"), miss_b, margs]], sw_acc), sb_acc, st)
+        else:
+            br = xa_air_l_fresh_blk("css_", st)
+            sb = head(br)
+            ab = xa_sb_get_val(nth(2, hit), ab_map)
+            return xa_air_l_symcase_build_slots(al_wrap((idx + 1)), lim, smap, ab_map, miss_b, margs, cons([sym("sw-arm"), idx, [sym("blk-ref"), sb, margs]], sw_acc), cons([sb, nth(1, hit), ab], sb_acc), tail(br))
+
+# Emit exact `h.eq` symbol verification blocks for every occupied PHF slot.
+def xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st):
+    if (sblks is None):
+        return st
+    else:
+        it = head(sblks)
+        sb = nth(0, it)
+        orig = nth(1, it)
+        ab = nth(2, it)
+        st1 = xa_air_l_open_blk_mut(sb, None, None, st)
+        sr = xa_air_l_emit_sym(orig, st1)
+        er = xa_air_l_emit1("cse", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(sr)]], tail(sr))
+        st2 = xa_air_l_close_blk(xa_air_l_br_term(head(er), ab, miss_b, tail(er)), tail(er))
+        return xa_air_l_symcase_emit_slot_blks(tail(sblks), subj, miss_b, st2)
+
+# Emit the linear `h.eq` tail chain for excluded non-PHF symbol keys (empty, >= 256 bytes, or non-ASCII).
+def xa_air_l_symcase_emit_nonphf(items, subj, ab_map, def_b, st):
+    it = head(items)
+    rem = tail(items)
+    ab = xa_sb_get_val(nth(1, it), ab_map)
+    sr = xa_air_l_emit_sym(nth(0, it), st)
+    er = xa_air_l_emit1("csne", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(sr)]], tail(sr))
+    if (rem is None):
+        return xa_air_l_close_blk(xa_air_l_br_term(head(er), ab, def_b, tail(er)), tail(er))
+    else:
+        br = xa_air_l_fresh_blk("csnt_", tail(er))
+        nb = head(br)
+        __th_1 = br
+        __th_2 = tail(__th_1)
+        __th_3 = xa_air_l_close_blk(xa_air_l_br_term(head(er), ab, nb, tail(br)), __th_2)
+        __th_4 = xa_air_l_open_blk_mut(nb, None, None, __th_3)
+        return xa_air_l_symcase_emit_nonphf(rem, subj, ab_map, def_b, __th_4)
+
+# Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+def xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, st):
+    sol = nth(0, sym_spec)
+    minlen = nth(1, sym_spec)
+    maxlen = nth(2, sym_spec)
+    t_arm = nth(3, sym_spec)
+    nonphf = nth(4, sym_spec)
+    sel1 = nth(0, sol)
+    sel2 = nth(1, sol)
+    msz = nth(2, sol)
+    mult = nth(3, sol)
+    sh = nth(4, sol)
+    smap = nth(5, sol)
+    sel3 = nth(6, sol)
+    mr = (cons(def_b, st) if (nonphf is None) else xa_air_l_fresh_blk("csnp_", st))
+    miss_b = head(mr)
+    st0 = xa_air_l_open_blk_mut(sym_b, None, None, tail(mr))
+    st1 = (st0 if (t_arm is None) else (lambda tab: (lambda tv: (lambda te: (lambda bp: (lambda __th_1: (lambda __th_2: (lambda __th_3: xa_air_l_open_blk_mut(head(bp), None, None, __th_3))(xa_air_l_close_blk(xa_air_l_br_term(head(te), tab, head(bp), tail(bp)), __th_2)))(tail(__th_1)))(bp))(xa_air_l_fresh_blk("csph_", tail(te))))(xa_air_l_emit1("cst", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(tv)]], tail(tv))))(xa_air_l_emit_t(st0)))(xa_sb_get_val(t_arm, ab_map)))
+    nmr = xa_air_l_emit1("csnm", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), subj], [sym("imm-i"), 5]], st1)
+    nm = head(nmr)
+    lnr = xa_air_l_emit1("csln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), nm], [sym("imm-i"), 6]], tail(nmr))
+    ln = head(lnr)
+    lres = ((lambda r: [None, head(r), tail(r)])(xa_air_l_emit1("cslk", "b1", "l.eq", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr))) if al_num_eq(minlen, maxlen) else (lambda dr: (lambda r: [(head(dr) if al_num_eq(minlen, 1) else None), head(r), tail(r)])(xa_air_l_emit1("cslk", "b1", "l.ule", [[sym("var"), head(dr)], [sym("imm-i"), al_wrap((maxlen - minlen))]], tail(dr))))(xa_air_l_emit1("csld", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr))))
+    lm1_opt = nth(0, lres)
+    lok_v = nth(1, lres)
+    bh = xa_air_l_fresh_blk("csh_", nth(2, lres))
+    st2 = (lambda __th_1: (lambda __th_2: (lambda __th_3: xa_air_l_open_blk_mut(head(bh), None, None, __th_3))(xa_air_l_close_blk(xa_air_l_br_term(lok_v, head(bh), miss_b, tail(bh)), __th_2)))(tail(__th_1)))(bh)
+    sr = (cons(ln, st2) if ((sel1 is None) and (sel2 is None) and (sel3 is None) and al_num_eq(mult, 1) and al_num_eq(sh, 16)) else (lambda kr: (lambda pr: (pr if al_num_eq(sh, 0) else xa_air_l_emit1("csh", "i64", "l.shr", [[sym("var"), head(pr)], [sym("imm-i"), sh]], tail(pr))))((kr if al_num_eq(mult, 1) else xa_air_l_emit1("csm", "i64", "l.mul", [[sym("var"), head(kr)], [sym("imm-i"), mult]], tail(kr)))))(xa_air_l_symcase_emit_key(nm, ln, lm1_opt, sel1, sel2, sel3, st2)))
+    slr = xa_air_l_emit1("cssl", "i64", "l.and", [[sym("var"), head(sr)], [sym("imm-i"), al_wrap((msz - 1))]], tail(sr))
+    margs = xa_air_l_mut_blk_args(tail(slr))
+    slb = xa_air_l_symcase_build_slots(0, msz, smap, ab_map, miss_b, margs, None, None, tail(slr))
+    sw_arms = nth(0, slb)
+    sblks = nth(1, slb)
+    sw_term = xa_air_mk_term("switch", cons([sym("var"), head(slr)], xa_append_fast(sw_arms, [[sym("blk-ref"), miss_b, margs]])), None, None)
+    st3 = xa_air_l_close_blk(sw_term, nth(2, slb))
+    st4 = xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st3)
+    if (nonphf is None):
+        return st4
+    else:
+        return xa_air_l_symcase_emit_nonphf(nonphf, subj, ab_map, def_b, xa_air_l_open_blk_mut(miss_b, None, None, st4))
+
+# Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
+def xa_air_l_case_fx_runs(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_l_case_fx_runs(tail(xs), cons([head(xs)], acc))
+
+# Merge two sorted lists of `(key . arm-idx)` pairs by ascending fixnum key.
+def xa_air_l_case_fx_merge(a, b, acc):
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    elif (head(head(a)) < head(head(b))):
+        return xa_air_l_case_fx_merge(tail(a), b, cons(head(a), acc))
+    else:
+        return xa_air_l_case_fx_merge(a, tail(b), cons(head(b), acc))
+
+# Perform one pairwise merge pass over a list of sorted fixnum-key runs.
+def xa_air_l_case_fx_merge_pass(runs, acc):
+    if (runs is None):
+        return reverse(acc)
+    elif (tail(runs) is None):
+        return reverse(cons(head(runs), acc))
+    else:
+        return xa_air_l_case_fx_merge_pass(tail(tail(runs)), cons(xa_air_l_case_fx_merge(head(runs), head(tail(runs)), None), acc))
+
+# Sort `(key . arm-idx)` runs to a single ascending list using bottom-up merge sort.
+def xa_air_l_case_fx_sort_loop(runs):
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_air_l_case_fx_sort_loop(xa_air_l_case_fx_merge_pass(runs, None))
+
+# Build `sw-arm` operands mapping each fixnum `(key . arm-idx)` entry to its shared arm block.
+def xa_air_l_case_fx_mk_arms(items, ab_map, margs, acc):
+    if (items is None):
+        return reverse(acc)
+    else:
+        it = head(items)
+        ab = xa_sb_get_val(tail(it), ab_map)
+        return xa_air_l_case_fx_mk_arms(tail(items), ab_map, margs, cons([sym("sw-arm"), head(it), [sym("blk-ref"), ab, margs]], acc))
+
+# Emit a balanced binary search tree of `l.lt`/`l.eq` compares over sorted vector `arr` using an explicit worklist.
+def xa_air_l_case_fx_emit_bst(work, arr, kv, ab_map, def_b, st):
+    if (work is None):
+        return st
+    else:
+        item = head(work)
+        rem = tail(work)
+        blk = nth(0, item)
+        lo = nth(1, item)
+        hi = nth(2, item)
+        open_p = nth(3, item)
+        n = al_wrap((hi - lo))
+        st0 = (st if al_truthy(open_p) else xa_air_l_open_blk_mut(blk, None, None, st))
+        if al_num_eq(n, 1):
+            e0 = al_vec_ref(arr, lo)
+            ab0 = xa_sb_get_val(tail(e0), ab_map)
+            cr = xa_air_l_emit1("csbe", "b1", "l.eq", [[sym("var"), kv], [sym("imm-i"), head(e0)]], st0)
+            st1 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab0, def_b, tail(cr)), tail(cr))
+            return xa_air_l_case_fx_emit_bst(rem, arr, kv, ab_map, def_b, st1)
+        elif al_num_eq(n, 2):
+            e0 = al_vec_ref(arr, lo)
+            ab0 = xa_sb_get_val(tail(e0), ab_map)
+            br1 = xa_air_l_fresh_blk("csb_", st0)
+            cr = xa_air_l_emit1("csbe", "b1", "l.eq", [[sym("var"), kv], [sym("imm-i"), head(e0)]], tail(br1))
+            st1 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab0, head(br1), tail(cr)), tail(cr))
+            return xa_air_l_case_fx_emit_bst(cons([head(br1), al_wrap((lo + 1)), hi, None], rem), arr, kv, ab_map, def_b, st1)
+        else:
+            mid = al_wrap((lo + (n >> 1)))
+            piv = head(al_vec_ref(arr, mid))
+            brl = xa_air_l_fresh_blk("csbl_", st0)
+            brr = xa_air_l_fresh_blk("csbr_", tail(brl))
+            cr = xa_air_l_emit1("csbl", "b1", "l.lt", [[sym("var"), kv], [sym("imm-i"), piv]], tail(brr))
+            st1 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), head(brl), head(brr), tail(cr)), tail(cr))
+            return xa_air_l_case_fx_emit_bst(cons([head(brl), lo, mid, None], cons([head(brr), mid, hi, None], rem)), arr, kv, ab_map, def_b, st1)
+
+# Emit fixnum `case` dispatch inside `int-b`: unbox `k`, then emit a dense/small `switch` or O(log n) balanced BST.
+def xa_air_l_case_fx_emit(int_b, subj, bits_opt, fx_spec, ab_map, def_b, st):
+    fx_items = nth(0, fx_spec)
+    fx_cnt = nth(1, fx_spec)
+    fx_min = nth(2, fx_spec)
+    fx_max = nth(3, fx_spec)
+    span = ((fx_max - fx_min) + 1)
+    dense_p = (al_bool((span > 0)) and (al_bool((span <= 256)) and al_bool((span <= (al_wrap((2 * fx_cnt)) + 8)))))
+    st0 = xa_air_l_open_blk_mut(int_b, None, None, st)
+    wr = (xa_air_l_emit1("sww", "i64", "l.val.bits", [[sym("var"), subj]], st0) if (bits_opt is None) else cons(bits_opt, st0))
+    kr = xa_air_l_emit1("swk", "i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3]], tail(wr))
+    if (al_truthy(dense_p) or (fx_cnt < 8)):
+        margs = xa_air_l_mut_blk_args(tail(kr))
+        sw_arms = xa_air_l_case_fx_mk_arms(fx_items, ab_map, margs, None)
+        sw_term = xa_air_mk_term("switch", cons([sym("var"), head(kr)], xa_append_fast(sw_arms, [[sym("blk-ref"), def_b, margs]])), None, None)
+        return xa_air_l_close_blk(sw_term, tail(kr))
+    else:
+        sorted = xa_air_l_case_fx_sort_loop(xa_air_l_case_fx_runs(fx_items, None))
+        arr = xa_air_list_to_vec(sorted)
+        return xa_air_l_case_fx_emit_bst([[int_b, 0, fx_cnt, True]], arr, head(kr), ab_map, def_b, tail(kr))
+
+# Emit one condition check (`h.null?`, `h.eq`, or `h.equal`) for a fallback-chain `case` key item.
+def xa_air_l_case_emit_rem_test(it, subj, st):
+    kd = nth(0, it)
+    k = nth(1, it)
+    if al_eq(kd, None):
+        return xa_air_l_emit1("c", "b1", "h.null?", [[sym("var"), subj]], st)
+    elif al_eq(kd, True):
+        r0 = xa_air_l_emit_t(st)
+        return xa_air_l_emit1("c", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0))
+    elif al_eq(kd, sym("sym")):
+        r0 = xa_air_l_emit_sym(k, st)
+        return xa_air_l_emit1("c", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0))
+    elif al_eq(kd, sym("fix")):
+        r0 = xa_air_l_emit_int(k, st)
+        return xa_air_l_emit1("c", "b1", "h.eq", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0))
+    else:
+        r0 = xa_air_l_quote_eval(k, st)
+        return xa_air_l_emit1("c", "b1", "h.equal", [[sym("var"), subj], [sym("var"), head(r0)]], tail(r0))
+
+# Emit the remaining linear chain over keys not handled by symbol PHF or fixnum dispatch, falling through to `def-b`.
+def xa_air_l_case_emit_rem_chain(items, subj, ab_map, def_b, st):
+    it = head(items)
+    rem = tail(items)
+    ab = xa_sb_get_val(nth(2, it), ab_map)
+    cr = xa_air_l_case_emit_rem_test(it, subj, st)
+    if (rem is None):
+        return xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab, def_b, tail(cr)), tail(cr))
+    else:
+        br = xa_air_l_fresh_blk("csr_", tail(cr))
+        nb = head(br)
+        __th_1 = br
+        __th_2 = tail(__th_1)
+        __th_3 = xa_air_l_close_blk(xa_air_l_br_term(head(cr), ab, nb, tail(br)), __th_2)
+        __th_4 = xa_air_l_open_blk_mut(nb, None, None, __th_3)
+        return xa_air_l_case_emit_rem_chain(rem, subj, ab_map, def_b, __th_4)
+
+# Lower each fast-path `case` arm block sequentially, finishing with the default block once all arms are emitted.
 def xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk, jcnt, kstk, st):
     if (arm_blks is None):
         st1 = xa_air_l_open_blk_mut(def_b, None, None, st)
@@ -3598,35 +4163,33 @@ def xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk,
         else:
             return xa_air_l_eval_seq(body, env, in_tail, want_mv, cons([sym("switch-after-arm"), rem, def_b, def_body, env, in_tail, want_mv, jblk, jcnt], kstk), st1)
 
-# Lower a qualifying integer `case` into a fixnum tag check, arithmetic shift unbox, AIR `switch`
-# terminator, and arm lowering sequence.
-def xa_air_l_emit_dense_switch(subj, spec, env, in_tail, want_mv, kstk, st):
-    arm_specs = nth(0, spec)
-    def_body = nth(1, spec)
-    margs = xa_air_l_mut_blk_args(st)
-    pr = xa_air_l_prep_sw_arms(arm_specs, margs, st, None, None)
-    arm_blks = nth(0, pr)
-    sw_arms = nth(1, pr)
-    st1 = nth(2, pr)
-    brd = xa_air_l_fresh_blk("swd_", st1)
+# Lower a planned fast-path `case`: partition by scrutinee tag into symbol PHF, fixnum switch/BST, and remaining chain.
+def xa_air_l_emit_case_plan(subj, plan, env, in_tail, want_mv, kstk, st):
+    arms = nth(0, plan)
+    def_body = nth(1, plan)
+    sym_spec = nth(2, plan)
+    fx_spec = nth(3, plan)
+    rem_items = nth(4, plan)
+    has_sym = al_bool((not (sym_spec is None)))
+    has_fx = al_bool((not (fx_spec is None)))
+    has_rem = al_bool((not (rem_items is None)))
+    ar = xa_air_l_case_alloc_arms(arms, {}, None, st)
+    ab_map = nth(0, ar)
+    arm_blks = nth(1, ar)
+    brd = xa_air_l_fresh_blk("csd_", nth(2, ar))
     def_b = head(brd)
-    brs = xa_air_l_fresh_blk("sws_", tail(brd))
-    sw_b = head(brs)
-    brj = xa_air_l_fresh_blk("swj_", tail(brs))
+    brj = xa_air_l_fresh_blk("csj_", tail(brd))
     jblk = head(brj)
-    st2 = tail(brj)
-    wr = xa_air_l_emit1("sww", "i64", "l.val.bits", [[sym("var"), subj]], st2)
-    w = head(wr)
-    tgr = xa_air_l_emit1("swtg", "i64", "l.and", [[sym("var"), w], [sym("imm-i"), 7]], tail(wr))
-    isf = xa_air_l_emit1("swfx", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0]], tail(tgr))
-    st3 = xa_air_l_close_blk(xa_air_l_br_term(head(isf), sw_b, def_b, tail(isf)), tail(isf))
-    st4 = xa_air_l_open_blk_mut(sw_b, None, None, st3)
-    margs_sw = xa_air_l_mut_blk_args(st4)
-    skr = xa_air_l_emit1("swk", "i64", "l.sar", [[sym("var"), w], [sym("imm-i"), 3]], st4)
-    sw_arms2 = (sw_arms if (margs_sw is None) else xa_air_l_prep_sw_arms_reuse(arm_specs, arm_blks, margs_sw, None))
-    sw_term = xa_air_mk_term("switch", cons([sym("var"), head(skr)], xa_append_fast(sw_arms2, [[sym("blk-ref"), def_b, margs_sw]])), None, None)
-    st5 = xa_air_l_close_blk(sw_term, tail(skr))
-    return xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk, 0, kstk, st5)
+    brn = (xa_air_l_fresh_blk("csn_", tail(brj)) if al_truthy(has_rem) else cons(def_b, tail(brj)))
+    next_b = head(brn)
+    brs = (xa_air_l_fresh_blk("cssy_", tail(brn)) if al_truthy(has_sym) else cons(None, tail(brn)))
+    sym_b = head(brs)
+    bri = (xa_air_l_fresh_blk("csi_", tail(brs)) if al_truthy(has_fx) else cons(None, tail(brs)))
+    int_b = head(bri)
+    st1 = tail(bri)
+    st2 = ((lambda brc: (lambda chk_b: (lambda wr: (lambda tgr: (lambda iss: (lambda sa: (lambda sb: (lambda sc: (lambda isf: (lambda sd: xa_air_l_case_fx_emit(int_b, subj, head(wr), fx_spec, ab_map, def_b, sd))(xa_air_l_close_blk(xa_air_l_br_term(head(isf), int_b, next_b, tail(isf)), tail(isf))))(xa_air_l_emit1("csfx", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 0]], sc)))(xa_air_l_open_blk_mut(chk_b, None, None, sb)))(xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, sa)))(xa_air_l_close_blk(xa_air_l_br_term(head(iss), sym_b, chk_b, tail(iss)), tail(iss))))(xa_air_l_emit1("cssm", "b1", "l.eq", [[sym("var"), head(tgr)], [sym("imm-i"), 3]], tail(tgr))))(xa_air_l_emit1("cstg", "i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))))(xa_air_l_emit1("csw", "i64", "l.val.bits", [[sym("var"), subj]], tail(brc))))(head(brc)))(xa_air_l_fresh_blk("csci_", st1)) if (al_truthy(has_sym) and al_truthy(has_fx)) else ((lambda iss: (lambda sa: xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, sa))(xa_air_l_close_blk(xa_air_l_br_term(head(iss), sym_b, next_b, tail(iss)), tail(iss))))(xa_air_l_emit1("cssm", "b1", "h.is", [[sym("imm-kind"), "symbol"], [sym("var"), subj]], st1)) if al_truthy(has_sym) else (lambda isf: (lambda sa: xa_air_l_case_fx_emit(int_b, subj, None, fx_spec, ab_map, def_b, sa))(xa_air_l_close_blk(xa_air_l_br_term(head(isf), int_b, next_b, tail(isf)), tail(isf))))(xa_air_l_emit1("csfx", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), subj]], st1))))
+    st3 = (xa_air_l_case_emit_rem_chain(rem_items, subj, ab_map, def_b, xa_air_l_open_blk_mut(next_b, None, None, st2)) if al_truthy(has_rem) else st2)
+    return xa_air_l_step_sw_arm(arm_blks, def_b, def_body, env, in_tail, want_mv, jblk, 0, kstk, st3)
 
 # Lower list expressions by dispatching all special forms (`quote`, `lambda`, bindings,
 # control flow, regions, raw structs, `while`/`setq`) and function/builtin/tail-apply calls.
@@ -4584,9 +5147,9 @@ def xa_air_l_cont(vres, kstk, st):
                 nr = xa_air_l_emit_nil(st)
                 return xa_air_l_return([sym("ok"), head(nr)], in_tail, want_mv, rem, tail(nr))
             else:
-                swspec = xa_air_l_case_dense_int_p(cls)
-                if (not (swspec is None)):
-                    return xa_air_l_emit_dense_switch(subj, swspec, env, in_tail, want_mv, rem, st)
+                plan = xa_air_l_case_plan(cls)
+                if (not (plan is None)):
+                    return xa_air_l_emit_case_plan(subj, plan, env, in_tail, want_mv, rem, st)
                 else:
                     brj = xa_air_l_fresh_blk("csj_", st)
                     return xa_air_l_step_case_clause(cls, subj, env, in_tail, want_mv, head(brj), 0, rem, tail(brj))

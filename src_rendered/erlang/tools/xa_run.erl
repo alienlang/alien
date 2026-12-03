@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 184 fns, 0 structs | 81 effectful]
-% effects: sys-exec=34, io=1
+% [Alien pure view (erlang) | 185 fns, 0 structs | 81 effectful]
+% effects: sys-exec=34, io=6
 -module(alien_mod).
--export([xar_write_stdout/1, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_left/3, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_find_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/5, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_split_lines_loop/5, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_loop/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/13, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
+-export([xar_write_stdout/1, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_left/3, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_find_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/5, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_split_lines_loop/5, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_loop/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4, xar_ensure_cache_dir_slow/1, xar_cache_sentinel_ok_p/3, xar_ensure_cache_dir/4, xar_default_tmp_cache/2, xar_resolve_cache_dir/5, xar_cache_check_owners_slow/3, xar_cache_check/4, xar_build_alien_cmd/6, xar_compile_to_bin/6, xar_ensure_file_mode/3, xar_publish_hint_in_stage/4, xar_refresh_hint_best_effort/3, xar_cache_compile_store/8, xar_build_exec_argv/3, xar_run_compiled/3, xar_report_compile_fail/1, xar_run_no_cache/4, xar_pick_fast_cache_dir/4, xar_make_hint_key/5, xar_read_valid_hint_key/2, xar_verify_fast_warm_entry/13, xar_try_fast_warm_hit/9, xar_run_cached/8, xar_caps_name_ok_p/1, xar_caps_parts_valid_loop/4, xar_caps_valid_p/1, xar_print_help/0, xar_default_opts/0, xar_take_opt/4, xar_take_caps/2, xar_parse_args_loop/2, xar_st_record/4, xar_st_inode_stamp/1, xar_st_dir_entry_count/1, xar_st_count_real_entries/2, xar_st_all_distinct_p/1, xar_st_base_cmd/4, xar_st_exec/1, xar_st_exec_tmpdir/2, xar_st_exec_env_nocache/2, xar_ends_with_p/2, xar_st_ino_nlink/1, xar_st_run_audit_checks/8, xar_st_run_safety_and_speed/4, xar_run_self_test/4, xa_cli_main/0]).
 -export_type([xar_strlist/0, xar_opts/0, xar_strset/0, xar_result/0, xar_tagresult/0, xar_vecres/0]).
 
 %% List of strings (CLI arguments, path segments, module names).
@@ -68,43 +68,63 @@ xar_let_err_with(ErrSpec, Bnds, Body) ->
             ['let', [['res#', al_nth(1, B)]], ['if', [eq, [car, 'res#'], [quote, err]], ['let', [[Evar, [cdr, 'res#']]], Ebody], ['let', [[al_car(B), [cdr, 'res#']]], (['xar-let-err-with'] ++ [ErrSpec] ++ [al_cdr(Bnds)] ++ Body)]]]
     end.
 
-%% Write non-empty text to stdout without duplicating a trailing newline.
-% !caps: !io
+%% Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
+% !caps: (!io !try)
 % -spec xar_write_stdout(string()) -> any().
 xar_write_stdout(S) ->
-    N = al_len(S),
-    case (N =:= 0) of
+    case (al_len(S) =:= 0) of
         true -> nil;
-        false -> case (al_at(S, -1) =:= 10) of
-            true -> print(al_sub(S, 0, al_wrap((N - 1))));
-            false -> print(S)
-        end
+        false ->
+            _R = al_try(fun() -> write_stdout(S) end),
+            nil
     end.
 
-%% Write non-empty text to fd 2 via print-err without duplicating a trailing newline.
-% !caps: !io
+%% Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
+% !caps: (!io !fs-ro !exec !try)
 % -spec xar_print_err_raw(string(), integer()) -> any().
 xar_print_err_raw(S, N) ->
-    case (al_at(S, -1) =:= 10) of
+    case (al_at(S, al_wrap((N - 1))) =:= 10) of
         true -> print_err(al_sub(S, 0, al_wrap((N - 1))));
-        false -> print_err(S)
+        false ->
+            CatBin = case al_truthy(xar_executable_p("/usr/bin/cat")) of
+                true -> "/usr/bin/cat";
+                false -> "/bin/cat"
+            end,
+            Sp = al_try(fun() -> proc_spawn(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", ("exec " ++ CatBin ++ " >&2")]) end),
+            case (not (al_at(Sp, 0) =:= ok)) of
+                true -> print_err(S);
+                false ->
+                    H = al_at(Sp, 1),
+                    Wr = al_try(fun() -> proc_write(H, S),
+    proc_write(H, nil),
+    true end),
+                    _Cl = case (al_at(Wr, 0) =:= ok) of
+                        true -> nil;
+                        false -> al_try(fun() -> proc_write(H, nil) end)
+                    end,
+                    Wt = al_try(fun() -> proc_wait(H) end),
+                    case ((al_at(Wr, 0) =:= ok) andalso (al_at(Wt, 0) =:= ok) andalso (al_at(Wt, 1) =:= 0)) of
+                        true -> nil;
+                        false -> print_err(S)
+                    end
+            end
     end.
 
 %% Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise.
-% !caps: (!io !fs-ro)
+% !caps: (!io !fs-ro !exec !try)
 % -spec xar_write_stderr(string()) -> any().
 xar_write_stderr(S) ->
     N = al_len(S),
     case (N =:= 0) of
         true -> nil;
-        false -> case (not al_null(sys_stat("/dev/stderr"))) of
+        false -> case (not al_null(xar_try_stat("/dev/stderr"))) of
             true -> xar_print_err_raw(S, N);
             false -> xar_write_stdout(S)
         end
     end.
 
-%% Relay captured child stdout and stderr faithfully without adding spurious blank lines.
-% !caps: (!io !fs-ro)
+%% Relay captured child stdout and stderr faithfully without adding spurious blank lines or trailing newlines.
+% !caps: (!io !fs-ro !exec !try)
 % -spec xar_forward_io(string(), string()) -> any().
 xar_forward_io(Out, Err) ->
     xar_write_stdout(Out),
@@ -120,7 +140,7 @@ xar_norm_rc(Rc) ->
     end.
 
 %% Print an alien-run error line to stderr and return the requested process exit code.
-% !caps: (!io !fs-ro)
+% !caps: (!io !fs-ro !exec !try)
 % -spec xar_err(string(), integer()) -> integer().
 xar_err(Msg, Code) ->
     xar_write_stderr(("alien-run: error: " ++ Msg ++ "\n")),
@@ -1227,16 +1247,27 @@ xar_real_self_dir(Argv0) ->
         false -> ""
     end.
 
-%% Resolve a binary name on PATH, accepting only absolute executable hits to prevent CWD hijacking.
+%% POSIX shell trust predicates for PATH tool discovery (matching tools/xa_cli.aln plus non-UPG group-write and
+%% intermediate symlink-hop checks): unsets shadow functions incl. '['/true, skips empty/relative/dot PATH entries,
+%% verifies owner under $HOME, and rejects world/untrusted-group writable hits, intermediate symlink dirs, and ancestors.
+% -spec xar_sh_trust_fns() -> string().
+xar_sh_trust_fns() ->
+    "IFS=' \t\n'; set -f; unset -f '[' test true ls id getent readlink printf 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_uw() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; under_home() { case \"${HOME-}\" in /*) ;; *) return 1;; esac; h=\"${HOME-}\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || :); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || :); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chain_ok() { _p=\"$1\"; _hops=0; while :; do case \"$_p\" in /*) ;; *) return 1;; esac; _cur=\"/\"; _rem=\"${_p#/}\"; while [ -n \"$_rem\" ]; do _seg=\"${_rem%%/*}\"; if [ \"$_seg\" = \"$_rem\" ]; then _rem=\"\"; else _rem=\"${_rem#*/}\"; fi; anc_ok \"$_cur\" || return 1; case \"$_seg\" in ''|.) continue;; ..) if [ \"$_cur\" != \"/\" ]; then _cur=\"${_cur%/*}\"; [ -n \"$_cur\" ] || _cur=\"/\"; fi; continue;; esac; if [ \"$_cur\" = \"/\" ]; then _nxt=\"/$_seg\"; else _nxt=\"$_cur/$_seg\"; fi; if [ -L \"$_nxt\" ]; then no_uw \"$_cur\" || return 1; if under_home \"$_cur\"; then chk \"$_cur\" || return 1; fi; _hops=$((_hops + 1)); [ \"$_hops\" -le 40 ] || return 1; _tgt=$(PATH=/usr/bin:/bin readlink -- \"$_nxt\" 2>/dev/null) || return 1; [ -n \"$_tgt\" ] || return 1; case \"$_tgt\" in /*) _p=\"$_tgt\";; *) if [ \"$_cur\" = \"/\" ]; then _p=\"/$_tgt\"; else _p=\"$_cur/$_tgt\"; fi;; esac; if [ -n \"$_rem\" ]; then _p=\"$_p/$_rem\"; fi; continue 2; fi; _cur=\"$_nxt\"; done; return 0; done; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; chain_ok \"$1\" || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_uw \"$hd\" && no_uw \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_uw \"$rhd\" && no_uw \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _nl='\n'; _ifs=\"$IFS\"; IFS=:; set -f; for _d in ${PATH-}; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d\" in *\"$_nl\"*) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; while [ \"${#_d}\" -gt 1 ]; do case \"$_d\" in */) _d=\"${_d%/}\";; *) break;; esac; done; if [ \"$_d\" = / ]; then _p=\"/$1\"; else _p=\"$_d/$1\"; fi; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )".
+
+%% Resolve a bare binary name on trusted absolute PATH entries, skipping empty/relative/dot entries and verifying owner/permissions.
 % !caps: (!fs-ro !exec !try)
 % -spec xar_which(string()) -> any().
 xar_which(Name) ->
-    Ex = sys_exec(["/bin/sh", "-c", "p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) [ -x \"$p\" ] && printf %s \"$p\" ;; esac", "_", Name], ""),
-    Rc = al_nth(0, Ex),
-    Out = xar_strip_one_nl(al_nth(1, Ex)),
-    case ((Rc =:= 0) andalso al_truthy(xar_abs_path_p(Out)) andalso al_truthy(xar_regular_file_p(Out)) andalso al_truthy(xar_executable_p(Out))) of
-        true -> Out;
-        false -> nil
+    case ((al_len(Name) =:= 0) orelse (Name =:= ".") orelse (Name =:= "..") orelse (bytes_find_byte(Name, 0, 47) >= 0) orelse al_truthy(xar_has_bad_ctrl_p(Name))) of
+        true -> nil;
+        false ->
+            Ex = sys_exec(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", (xar_sh_trust_fns() ++ "; case \"$1\" in ''|.|..|*/*) exit 1;; esac; path_hit \"$1\""), "_", Name], ""),
+            Rc = al_nth(0, Ex),
+            Out = xar_strip_one_nl(al_nth(1, Ex)),
+            case ((Rc =:= 0) andalso al_truthy(xar_abs_path_p(Out)) andalso (not al_truthy(xar_has_bad_ctrl_p(Out))) andalso al_truthy(xar_regular_file_p(Out)) andalso al_truthy(xar_executable_p(Out))) of
+                true -> Out;
+                false -> nil
+            end
     end.
 
 %% Join candidate binary names onto an absolute directory path for sibling probing.
@@ -2455,7 +2486,7 @@ xar_run_compiled(BinPath, ScriptPath, ScriptArgs) ->
     xar_norm_rc(Rc).
 
 %% Emit compiler diagnostics on failed script compilation and return its normalized exit code.
-% !caps: (!io !fs-ro)
+% !caps: (!io !fs-ro !exec !try)
 % -spec xar_report_compile_fail(xar_vecres()) -> integer().
 xar_report_compile_fail(Cres) ->
     Rc = al_vec_get_or(Cres, 1, 1),
