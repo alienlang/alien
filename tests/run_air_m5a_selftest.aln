@@ -1114,6 +1114,74 @@
                                       (if (not (at r-f64 0)) nil (fx+ p6 1))))))))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
+;; Step 10: AArch64 NEON execution fixture (AIR v.* lowering under qemu-aarch64)
+;; ---------------------------------------------------------------------------
+
+;; Case functions of tests/air_m5a_neon/neon_exec.aln and their output word counts, in "nexp" order.
+(def- neon-cases ()
+  (list (vec "c_press" 62) (vec "c_int" 74) (vec "c_flt" 30)))
+
+;; Raw compare forms for output words k..n-1 of one case: word k of the stack buffer against "nexp" word eoff/8 + k,
+;; with x19 = its 1-based global index (the exit code on mismatch).
+(def- neon-driver-words (k n code eoff acc)
+  (if (fx>= k n)
+    (reverse acc)
+    (neon-driver-words (fx+ k 1) n code eoff
+      (cons (cat "(movz 19 " (str (fx+ code k)) ")\n(ldr-x 3 31 " (str (fx* 8 k)) ")\n(ldr-x 4 21 "
+              (str (fx+ eoff (fx* 8 k))) ")\n(cmp-r 3 4)\n(bcond \"ne\" \"fail\")\n")
+            acc))))
+
+;; Raw call-and-compare forms for each case: x0 = output buffer (sp), x1 = "nin", a nonzero return exits 240 + case.
+(def- neon-driver-cases (cases ci code eoff acc)
+  (if (null cases)
+    (reverse acc)
+    (let* ((c (car cases))
+           (n (at c 1))
+           (hdr (cat "(movz 19 " (str (fx+ 240 ci)) ")\n(add-i 0 31 0)\n(add-i 1 20 0)\n(bl \"xfn_" (at c 0)
+                  "\")\n(cbnz 0 \"fail\")\n")))
+      (neon-driver-cases (cdr cases) (fx+ ci 1) (fx+ code n) (fx+ eoff (fx* 8 n))
+        (cons (bytes-concat (cons hdr (neon-driver-words 0 n code eoff nil))) acc)))))
+
+;; Raw `_start` driver for the NEON fixture: a 4 KiB stack area (output buffer at sp, x28 -> a scratch thread
+;; context the AIR epilogue writes), every case called and compared, exit 0 or the failure code.
+(def- neon-driver-src (cases)
+  (bytes-concat
+    (append
+      (list "(label \"_start\")\n(sub-i 31 31 4095)\n(sub-i 31 31 1)\n(add-i 28 31 2048)\n"
+            "(adr 20 \"nin\")\n(adr 21 \"nexp\")\n")
+      (neon-driver-cases cases 0 1 0 nil)
+      (list "(movz 0 0)\n(b \"exit\")\n(label \"fail\")\n(add-i 0 19 0)\n(label \"exit\")\n(movz 8 93)\n(svc 0)\n"))))
+
+;; Compile one NEON fixture variant with xa-be-a64-emit-air-raw-elf and run it under qemu-aarch64 (exit 0 = pass).
+(def- neon-exec-one (w comp qemu name src) (!io !fs !exec)
+  (let* ((aln (cat w "/" name ".aln"))
+         (a64 (cat w "/" name ".a64"))
+         (_w (write-file aln src))
+         (res (sh/exec-cmd (list comp "--call" "xa-be-a64-emit-air-raw-elf" "--aln-file-arg" aln "--out-elf" a64) "")))
+    (cond
+      ((not (fx= (at res 0) 0))
+       (print (cat "FAIL: " name " xa-be-a64-emit-air-raw-elf failed (rc=" (str (at res 0)) "): " (combined-out res)))
+       nil)
+      ((not (check-a64-elf-hdr a64)) nil)
+      (t
+       (let ((r (sh/exec-cmd (list qemu a64) "")))
+         (if (fx= (at r 0) 0)
+           t
+           (progn
+             (print (cat "FAIL: " name " under qemu-aarch64 exited " (str (at r 0))
+                      " (1-based index of the first mismatching output word, 240+case for a nonzero return)"))
+             nil)))))))
+
+;; Run checks 76-77: the NEON execution fixture compiled with the full and with the fast register allocator.
+(def- step-neon-exec (w comp qemu pass-cnt) (!io !fs !exec)
+  (let* ((fix (read-file "tests/air_m5a_neon/neon_exec.aln"))
+         (drv (neon-driver-src (neon-cases))))
+    (if (and (neon-exec-one w comp qemu "neon_exec_full" (cat fix "\n" drv))
+             (neon-exec-one w comp qemu "neon_exec_fast" (cat "(fast-ra)\n" fix "\n" drv)))
+      (fx+ pass-cnt 2)
+      nil)))
+
+;; ---------------------------------------------------------------------------
 ;; Suite orchestration & CLI entrypoint
 ;; ---------------------------------------------------------------------------
 
@@ -1157,11 +1225,12 @@
                                       1
                                       (let* ((p8 (at par-res 1))
                                              (arm64-cnt (at par-res 2))
-                                             (p9 (step-audit-regressions w comp alien qemu stress-elf-out p8)))
-                                        (if (null p9)
+                                             (p9 (step-audit-regressions w comp alien qemu stress-elf-out p8))
+                                             (p10 (if (null p9) nil (step-neon-exec w comp qemu p9))))
+                                        (if (null p10)
                                           1
                                           (progn
-                                            (print (cat "AIR-M5A SELFTEST: " (str p9) " checks passed (" (str arm64-cnt) " " parity-label " live-verified on qemu-aarch64)"))
+                                            (print (cat "AIR-M5A SELFTEST: " (str p10) " checks passed (" (str arm64-cnt) " " parity-label " live-verified on qemu-aarch64)"))
                                             0))))))))))))))))))))))
 
 ;; CLI entrypoint: validate preflight checks before entering with-temp-dir, then execute the AIR-M5A suite.

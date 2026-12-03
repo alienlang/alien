@@ -1850,6 +1850,15 @@
      (xa-air-rt-emit1 "vc_" extra "v.broadcast" (list (list 'imm-type extra) (car (nth 0 vals))) st))
     ((equal kind 'vmask)
      (xa-air-rt-emit1 "vm_" "i64" "v.movemask" (list (list 'imm-type (cdr (nth 0 vals))) (car (nth 0 vals))) st))
+    ((equal kind 'vred)
+     (let ((vty (cdr (nth 0 vals))))
+       (cond
+         ((not (xa-air-v-vec-type-p vty)) (error "xa-air-rt: vred expects a (vec ELEM LANES) operand"))
+         ((and (xa-air-v-float-type-p (nth 1 vty)) (or (equal extra "and") (equal extra "or") (equal extra "xor")))
+          (error "xa-air-rt: vred and/or/xor needs integer lanes"))
+         (t
+          (xa-air-rt-emit1 "vr_" (nth 1 vty) "v.reduce"
+            (list (list 'imm-sym extra) (list 'imm-type vty) (car (nth 0 vals))) st)))))
     ((equal kind 'vwiden)
      (xa-air-rt-emit1 "vw_" extra "v.widen" (list (list 'imm-type extra) (car (nth 0 vals))) st))
     ((equal kind 'vget)
@@ -2572,7 +2581,8 @@
           (xa-air-rt-eval-args 'sys-expr (xa-air-rt-lbl-str (nth 1 form)) (cdr (cdr form)) nil kstk st))
          ;; SIMD vectors: (vload TY base off), (vadd a b), (vmul a b), (veq a b), (vor a b), (vfma a b c) = a*b+c,
          ;; (vbcast TY x), (vzero TY), (vmask v) -> i64 lane-MSB bitmask, (vwiden TY v) widens the low lanes
-         ;; (f32 -> f64, i32 -> i64), (vget TY v k) extracts lane k (scalar TY) or half k (vector TY).
+         ;; (f32 -> f64, i32 -> i64), (vget TY v k) extracts lane k (scalar TY) or half k (vector TY),
+         ;; (vred OP v) folds the lanes with OP (add mul min max and or xor; integer min/max signed) to the element type.
          ((equal hd "vload")
           (xa-air-rt-eval-args 'vload (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
          ((or (equal hd "vadd") (equal hd "vmul") (equal hd "veq") (equal hd "vor"))
@@ -2591,6 +2601,14 @@
             (xa-air-rt-apply-k-val (car res) kstk (cdr res))))
          ((equal hd "vmask")
           (xa-air-rt-eval-args 'vmask nil (list (nth 1 form)) nil kstk st))
+         ((equal hd "vred")
+          (let ((rop (if (symbolp (nth 1 form)) (symbol-to-string (nth 1 form)) "")))
+            (cond
+              ((not (= (xa-list-len form) 3)) (error "xa-air-rt: vred expects (vred OP v)"))
+              ((not (or (equal rop "add") (equal rop "mul") (equal rop "min") (equal rop "max")
+                        (equal rop "and") (equal rop "or") (equal rop "xor")))
+               (error "xa-air-rt: vred op must be add, mul, min, max, and, or or xor"))
+              (t (xa-air-rt-eval-args 'vred rop (list (nth 2 form)) nil kstk st)))))
          ((equal hd "vwiden")
           (xa-air-rt-eval-args 'vwiden (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form)) nil kstk st))
          ((equal hd "vget")
@@ -4004,9 +4022,16 @@
               (ret (fix-word (- (shr hdr 8) 8))))))
         (let ((cur i64 w)
               (cnt i64 0))
-          (while (== (and cur 7) 1)
-            (set! cnt (+ cnt 1))
-            (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
+          ;; Sandbox mode 2 charges 1 fuel unit per 64 nodes (like the legacy runtime), so a long walk cannot
+          ;; outrun the fuel limit; unsandboxed code takes the uncharged loop.
+          (if (== (tc-load sandbox) 2)
+            (while (== (and cur 7) 1)
+              (set! cnt (+ cnt 1))
+              (if (== (and cnt 63) 0) (call-void "rt_sb_charge" 1))
+              (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
+            (while (== (and cur 7) 1)
+              (set! cnt (+ cnt 1))
+              (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16)))))
           (ret (fix-word (shl cnt 3))))))
 
     (routine "rt_b_nth" ((idx val) (lst val)) -> (val)
@@ -4016,9 +4041,15 @@
         (let ((i i64 (sar wi 3))
               (cur i64 (val->i64 lst)))
           (if (< i 0) (ret (nil)))
-          (while (and (> i 0) (== (and cur 7) 1))
-            (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16)))
-            (set! i (- i 1)))
+          ;; Sandbox mode 2 charges 1 fuel unit per 64 skipped nodes, as in rt_b_length.
+          (if (== (tc-load sandbox) 2)
+            (while (and (> i 0) (== (and cur 7) 1))
+              (if (== (and i 63) 0) (call-void "rt_sb_charge" 1))
+              (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16)))
+              (set! i (- i 1)))
+            (while (and (> i 0) (== (and cur 7) 1))
+              (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16)))
+              (set! i (- i 1))))
           (if (== (and cur 7) 1)
             (ret (load val (i64->ptr (- cur 1)) 8))
             (ret (nil))))))

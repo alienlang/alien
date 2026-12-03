@@ -2592,6 +2592,31 @@
                     (set! a (ptr+ a 16))
                     (set! b (ptr+ b 16))
                     (set! k (- k 1)))
+                  (ret (true)))))
+            ;; AArch64 (NEON): the same inline compare, SMAXV testing each CMEQ block for all-equal.
+            (aarch64
+              (let ((a ptr (i64->ptr (+ ws (+ i 14))))
+                    (b ptr (i64->ptr (+ wsub 14))))
+                (if (< n 16)
+                  (progn
+                    (if (>= n 8)
+                      (progn
+                        (if (and (== (load i64 a 0) (load i64 b 0)) (== (load i64 a (- n 8)) (load i64 b (- n 8))))
+                          (ret (true)))
+                        (ret (nil))))
+                    (let ((j i64 0))
+                      (while (< j n)
+                        (if (!= (zext i64 (load i8 a j)) (zext i64 (load i8 b j))) (ret (nil)))
+                        (set! j (+ j 1)))
+                      (ret (true)))))
+                (let ((k i64 (shr (- n 1) 4)))
+                  (if (== (vred max (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16)))) 0)
+                    (ret (nil)))
+                  (while (> k 0)
+                    (if (== (vred max (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0))) 0) (ret (nil)))
+                    (set! a (ptr+ a 16))
+                    (set! b (ptr+ b 16))
+                    (set! k (- k 1)))
                   (ret (true))))))
           (tailcall "rt_w1d_eq_bytes_val" (+ (+ (- ws 2) 16) i) n (+ (- wsub 2) 16) n))))
 
@@ -2611,6 +2636,32 @@
               (if (!= (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16)))) 65535) (ret (nil)))
               (while (> k 0)
                 (if (!= (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0))) 65535) (ret (nil)))
+                (set! a (ptr+ a 16))
+                (set! b (ptr+ b 16))
+                (set! k (- k 1)))
+              (ret (true))))
+          (if (>= n 8)
+            (progn
+              (if (and (== (load i64 (i64->ptr pa) 0) (load i64 (i64->ptr pb) 0))
+                       (== (load i64 (i64->ptr pa) (- n 8)) (load i64 (i64->ptr pb) (- n 8))))
+                (ret (true)))
+              (ret (nil))))
+          (let ((i i64 0))
+            (while (< i n)
+              (if (!= (zext i64 (load i8 (i64->ptr pa) i)) (zext i64 (load i8 (i64->ptr pb) i))) (ret (nil)))
+              (set! i (+ i 1)))
+            (ret (true))))
+        ;; AArch64 (NEON): the same compare with SMAXV testing each 16-byte CMEQ block for all-equal.
+        (aarch64
+          (if (!= n lb) (ret (nil)))
+          (if (== pa pb) (ret (true)))
+          (if (>= n 16)
+            (let ((a ptr (i64->ptr pa))
+                  (b ptr (i64->ptr pb))
+                  (k i64 (shr (- n 1) 4)))
+              (if (== (vred max (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16)))) 0) (ret (nil)))
+              (while (> k 0)
+                (if (== (vred max (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0))) 0) (ret (nil)))
                 (set! a (ptr+ a 16))
                 (set! b (ptr+ b 16))
                 (set! k (- k 1)))
@@ -3007,6 +3058,11 @@
           (let ((cur ptr (i64->ptr (+ (+ (- (val->i64 v) 5) 16) (shl start 3)))))
             (if (or (== has_avx 0) (< m 4)) (tailcall "rt_w1x_f64_sum_sse" cur m))
             (tailcall "rt_w1x_f64_sum_avx" cur m)))
+        ;; AArch64: NEON forms of the same two kernels (same lane groups and order, so the same bits).
+        (aarch64
+          (let ((cur ptr (i64->ptr (+ (+ (- (val->i64 v) 5) 16) (shl start 3)))))
+            (if (or (== has_avx 0) (< m 4)) (tailcall "rt_w1x_f64_sum_sse" cur m))
+            (tailcall "rt_w1x_f64_sum_avx" cur m)))
         (portable
           (let ((cur ptr (i64->ptr (+ (+ (- (val->i64 v) 5) 16) (shl start 3))))
                 (k i64 0)
@@ -3099,6 +3155,11 @@
       (attrs noguard)
       (impl
         (x86-64
+          (let ((ca ptr (i64->ptr (+ (+ (- (val->i64 a) 5) 16) (shl start 3))))
+                (cb ptr (i64->ptr (+ (+ (- (val->i64 b) 5) 16) (shl start 3)))))
+            (if (or (== has_avx 0) (< m 4)) (tailcall "rt_w1x_f64_dot_sse" ca cb m))
+            (tailcall "rt_w1x_f64_dot_avx" ca cb m)))
+        (aarch64
           (let ((ca ptr (i64->ptr (+ (+ (- (val->i64 a) 5) 16) (shl start 3))))
                 (cb ptr (i64->ptr (+ (+ (- (val->i64 b) 5) 16) (shl start 3)))))
             (if (or (== has_avx 0) (< m 4)) (tailcall "rt_w1x_f64_dot_sse" ca cb m))
@@ -3227,6 +3288,7 @@
         (x86-64
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (tailcall "rt_w1x_f64_add_sse" dp pa pb n))
           (tailcall "rt_w1x_f64_add_avx" dp pa pb n))
+        (aarch64 (tailcall "rt_w1x_f64_add_sse" dp pa pb n))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr pa))
@@ -3276,6 +3338,7 @@
         (x86-64
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (tailcall "rt_w1x_f64_mul_sse" dp pa pb n))
           (tailcall "rt_w1x_f64_mul_avx" dp pa pb n))
+        (aarch64 (tailcall "rt_w1x_f64_mul_sse" dp pa pb n))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr pa))
@@ -3325,6 +3388,7 @@
         (x86-64
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (tailcall "rt_w1x_f64_scale_sse" dp pv n sc))
           (tailcall "rt_w1x_f64_scale_avx" dp pv n sc))
+        (aarch64 (tailcall "rt_w1x_f64_scale_sse" dp pv n sc))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr pv))
@@ -3391,6 +3455,9 @@
       (attrs noguard)
       (impl
         (x86-64
+          (if (> nf 0) (tailcall "rt_w1x_f64_axpy_avx" dp px py nf nu sc))
+          (tailcall "rt_w1x_f64_axpy_sse" dp px py nu sc))
+        (aarch64
           (if (> nf 0) (tailcall "rt_w1x_f64_axpy_avx" dp px py nf nu sc))
           (tailcall "rt_w1x_f64_axpy_sse" dp px py nu sc))
         (portable
@@ -3673,6 +3740,29 @@
                   (set! pa (ptr+ pa 4))
                   (set! k (+ k 1))))
               (ret acc))))
+        ;; AArch64: the same dispatch to the NEON forms of the two kernels.
+        (aarch64
+          (let ((ca i64 (+ (+ (- (val->i64 a) 5) 16) (shl start 2)))
+                (cb i64 (+ (+ (- (val->i64 b) 5) 16) (shl start 2))))
+            (if (and (!= has_avx 0) (>= m 8))
+              (progn
+                (if (!= dot 0) (tailcall "rt_w1x_f32_dot_avx" ca cb m))
+                (tailcall "rt_w1x_f32_sum_avx" ca m)))
+            (let ((pa ptr (i64->ptr ca))
+                  (pb ptr (i64->ptr cb))
+                  (k i64 0)
+                  (acc f64 (f 0.0)))
+              (if (!= dot 0)
+                (while (< k m)
+                  (set! acc (fadd acc (fmul (f32->f64 (load f32 pa 0)) (f32->f64 (load f32 pb 0)))))
+                  (set! pa (ptr+ pa 4))
+                  (set! pb (ptr+ pb 4))
+                  (set! k (+ k 1)))
+                (while (< k m)
+                  (set! acc (fadd acc (f32->f64 (load f32 pa 0))))
+                  (set! pa (ptr+ pa 4))
+                  (set! k (+ k 1))))
+              (ret acc))))
         (portable
           (let ((ca i64 (+ (+ (- (val->i64 a) 5) 16) (shl start 2)))
                 (cb i64 (+ (+ (- (val->i64 b) 5) 16) (shl start 2)))
@@ -3759,6 +3849,7 @@
         (x86-64
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (tailcall "rt_w1x_f32_add_sse" dp pa pb n))
           (tailcall "rt_w1x_f32_add_avx" dp pa pb n))
+        (aarch64 (tailcall "rt_w1x_f32_add_sse" dp pa pb n))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr pa))
@@ -3809,6 +3900,7 @@
         (x86-64
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (tailcall "rt_w1x_f32_scale_sse" dp pv n sc64))
           (tailcall "rt_w1x_f32_scale_avx" dp pv n sc64))
+        (aarch64 (tailcall "rt_w1x_f32_scale_sse" dp pv n sc64))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr pv))
@@ -3994,6 +4086,8 @@
               (set! s (+ s (sext i64 (loadx i32 c i 4 0))))
               (set! i (+ i 1)))
             (ret s)))
+        ;; AArch64: the NEON form of rt_w1x_i32_sum_avx (an exact integer sum, so any lane grouping gives the same total).
+        (aarch64 (tailcall "rt_w1x_i32_sum_avx" p n))
         (portable
           (let ((c ptr (i64->ptr p))
                 (i i64 0)
@@ -4025,6 +4119,7 @@
         (x86-64
           (if (== (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (tailcall "rt_w1x_i32_add_sse" dp pa pb n))
           (tailcall "rt_w1x_i32_add_avx" dp pa pb n))
+        (aarch64 (tailcall "rt_w1x_i32_add_sse" dp pa pb n))
         (portable
           (let ((d ptr (i64->ptr dp))
                 (x ptr (i64->ptr pa))
@@ -4379,6 +4474,27 @@
           (if (and (>= (- slen start) 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
             (tailcall "rt_w1x_find_byte_avx" sp start slen target))
           (tailcall "rt_w1x_find_byte_sse" sp start slen target))
+        ;; AArch64: the NEON scan of rt_w1x_find_byte_sse from 16 bytes on, the SWAR words below that.
+        (aarch64
+          (if (>= (- slen start) 16) (tailcall "rt_w1x_find_byte_sse" sp start slen target))
+          (let* ((pos i64 start)
+                 (lim i64 (- slen 8))
+                 (ones i64 72340172838076673)
+                 (highs i64 -9187201950435737472)
+                 (pat i64 (* target ones)))
+            (while (<= pos lim)
+              ;; Borrow from a matching lane can mark later lanes too.
+              ;; The lowest marked lane is always the first match.
+              (let* ((x i64 (xor (load i64 sp pos) pat))
+                     (hz i64 (and (and (- x ones) (xor x -1)) highs)))
+                (if (!= hz 0)
+                  (ret (fix-word (shl (+ pos (shr (ctz hz) 3)) 3))))
+                (set! pos (+ pos 8))))
+            (while (< pos slen)
+              (if (== (zext i64 (load i8 sp pos)) target)
+                (ret (fix-word (shl pos 3))))
+              (set! pos (+ pos 1)))
+            (ret (i64->val -8))))
         (portable
           (let* ((pos i64 start)
                  (lim i64 (- slen 8))
@@ -4441,7 +4557,9 @@
       (impl
         (x86-64
           (if (and (>= (- slen pos) 32) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-            (tailcall "rt_w1x_skip_ws_avx" sp pos slen))))
+            (tailcall "rt_w1x_skip_ws_avx" sp pos slen)))
+        (aarch64
+          (if (>= (- slen pos) 16) (tailcall "rt_w1x_skip_ws_avx" sp pos slen))))
       (let ((lut ptr (i64->ptr (val->i64 (data "rt_d_lut_ws"))))
             (lim8 i64 (- slen 7))
             (lim4 i64 (- slen 3)))
@@ -4488,7 +4606,9 @@
       (impl
         (x86-64
           (if (and (>= (- slen pos) 32) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
-            (tailcall "rt_w1x_scan_atom_avx" sp pos slen))))
+            (tailcall "rt_w1x_scan_atom_avx" sp pos slen)))
+        (aarch64
+          (if (>= (- slen pos) 16) (tailcall "rt_w1x_scan_atom_avx" sp pos slen))))
       (let ((lut ptr (i64->ptr (val->i64 (data "rt_d_lut_delim"))))
             (lim4 i64 (- slen 3)))
         (while (< pos lim4)
@@ -5974,6 +6094,7 @@
 ;; Builds an x86-64 elementwise kernel d[i] = x[i] OP y[i] (or x[i] OP s, s broadcast from the expression `bcast` over
 ;; the f64 param sc) over n lanes: four W-byte vector steps per iteration, single vector steps, then scalar lanes via
 ;; `tail`. W = 32 (AVX/AVX2, ending in vzeroupper) or 16 (SSE2); per-lane ops make every width match the portable code.
+;; The 16-byte body is also the AArch64 arm (NEON).
 (def xa-air-rt-w1d-x64-ew-routine (rname vop vt w sh-grp sh-vec msk esz bcast tail)
   (let* ((step (if bcast
                  (list 'vstore vt 'd 'OFF (list vop (list 'vload vt 'x 'OFF) 'vs))
@@ -6010,9 +6131,11 @@
                     (append (list '(k i64 0)) vs-bind)))))
     (list 'routine rname params '-> '()
       '(attrs noguard)
-      (list 'impl
-        (list 'x86-64 (cons 'let (cons binds body)))
-        '(portable (ret))))))
+      (cons 'impl
+        (cons (list 'x86-64 (cons 'let (cons binds body)))
+          (if (= w 16)
+            (list (list 'aarch64 (cons 'let (cons binds body))) '(portable (ret)))
+            (list '(portable (ret)))))))))
 
 ;; Replaces the OFF placeholder of a vector step template with a byte offset.
 (def xa-air-rt-w1d-x64-subst-off (step off)
@@ -6075,12 +6198,61 @@
     (xa-air-rt-w1d-x64-ew-routine "rt_w1x_i32_add_sse" 'vadd '(vec i32 4) 16 4 2 3 4 nil
       '(store i32 d 0 (trunc i32 (+ (sext i64 (load i32 x 0)) (sext i64 (load i32 y 0))))))))
 
-;; Returns the x86-64 register-resident SIMD kernels behind the f64/f32/i32/u8 vector primitives. Each keeps the
+;; Names of the 16-byte SSE2 kernels whose x86-64 body is also their AArch64 (NEON) arm, unchanged.
+(def xa-air-rt-w1d-a64-shared ()
+  (list "rt_w1x_f64_sum_sse" "rt_w1x_f64_dot_sse" "rt_w1x_f64_axpy_sse"))
+
+;; Gives each routine form named in `names` an aarch64 `impl` arm equal to its x86-64 arm; others pass through. Raises
+;; unless every name matched exactly one routine, so a rename cannot leave a kernel on its portable stub.
+(def xa-air-rt-w1d-share-x64-arms (names forms acc)
+  (if (null forms)
+    (if (xa-air-rt-w1d-all-once-p names acc)
+      (reverse acc)
+      (error "xa-air-rt-w1d: a shared x86-64 kernel name matches no routine or several"))
+    (let ((f (car forms)))
+      (xa-air-rt-w1d-share-x64-arms names (cdr forms)
+        (cons (if (xa-air-rt-w1d-in-list-p (nth 1 f) names) (xa-air-rt-w1d-add-a64-arm f) f) acc)))))
+
+;; Number of routine forms in `forms` named `name`.
+(def xa-air-rt-w1d-name-count (forms name n)
+  (if (null forms)
+    n
+    (xa-air-rt-w1d-name-count (cdr forms) name (if (equal (nth 1 (car forms)) name) (fx+ n 1) n))))
+
+;; Whether every name in `names` names exactly one routine form in `forms`.
+(def xa-air-rt-w1d-all-once-p (names forms)
+  (cond
+    ((null names) t)
+    ((not (= (xa-air-rt-w1d-name-count forms (car names) 0) 1)) nil)
+    (t (xa-air-rt-w1d-all-once-p (cdr names) forms))))
+
+;; Whether an `impl` arm list already has an arm for target symbol `tgt`.
+(def xa-air-rt-w1d-has-arm-p (arms tgt)
+  (cond
+    ((null arms) nil)
+    ((and (pairp (car arms)) (eq (car (car arms)) tgt)) t)
+    (t (xa-air-rt-w1d-has-arm-p (cdr arms) tgt))))
+
+;; Inserts `(aarch64 . S)` right after the `(x86-64 . S)` arm of a `(routine name params -> rets (attrs ...) (impl ...))`
+;; form, raising if the form does not have that shape or already has an aarch64 arm.
+(def xa-air-rt-w1d-add-a64-arm (f)
+  (let* ((impl (nth 6 f))
+         (x86 (if (and (pairp impl) (eq (car impl) 'impl)) (nth 1 impl) nil)))
+    (if (not (and (pairp x86) (eq (car x86) 'x86-64) (= (xa-list-len f) 7)
+                  (not (xa-air-rt-w1d-has-arm-p (cdr impl) 'aarch64))))
+      (error (cat "xa-air-rt-w1d: cannot share the x86-64 arm of " (str (nth 1 f))))
+      (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 4 f) (nth 5 f)
+        (cons 'impl (cons x86 (cons (cons 'aarch64 (cdr x86)) (cdr (cdr impl)))))))))
+
+;; Returns the register-resident SIMD kernels behind the f64/f32/i32/u8 vector primitives and byte scans. Each keeps the
 ;; exact lane grouping and reduction order of its portable caller (and of the legacy x86-64 runtime), so results are
-;; bit-identical; 256-bit (AVX2) regions end in a single vzeroupper. Only the x86-64 arms of the callers' `impl`
-;; forms reach them, so their portable arms are unreachable stubs.
+;; bit-identical; 256-bit (AVX2) regions end in a single vzeroupper. AArch64 mirrors the AVX2+FMA order
+;; (rt_has_avx2_fma = 1): the `_avx` routines carry 128-bit NEON arms of the same order and the 16-byte SSE2 bodies
+;; double as NEON arms (xa-air-rt-w1d-a64-shared). Only the x86-64 and aarch64 arms of the callers' `impl` forms reach
+;; them, so their portable arms are unreachable stubs.
 (def xa-air-rt-w1d-x64-simd-routines ()
   (xa-append-fast (xa-air-rt-w1d-x64-ew-routines)
+  (xa-air-rt-w1d-share-x64-arms (xa-air-rt-w1d-a64-shared)
   '(
     ;; AVX2 f64 sum of m >= 4 lanes at p: 32-byte block j accumulates into ymm (j mod 4) (two 128-byte groups per
     ;; iteration), then ((y0+y1)+(y2+y3)), the remaining 32-byte blocks into y0, the high half folded onto the low
@@ -6135,6 +6307,53 @@
                     (set! k (+ k 2))))
                 (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
                 (if (< k m) (set! res (fadd res (load f64 cur 0))))))
+            (ret res)))
+        ;; AArch64 (NEON): the same order with 128-bit halves, a_j holding lanes 0-1 and b_j lanes 2-3 of the AVX2 block
+        ;; accumulator j: 128-byte groups into a_j/b_j, ((j0+j1)+(j2+j3)), 32-byte steps into a0/b0, lo+hi, one 16-byte
+        ;; step, the lane-pair sum and a final scalar lane.
+        (aarch64
+          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
+                (b0 (vec f64 2) (vzero (vec f64 2)))
+                (a1 (vec f64 2) (vzero (vec f64 2)))
+                (b1 (vec f64 2) (vzero (vec f64 2)))
+                (a2 (vec f64 2) (vzero (vec f64 2)))
+                (b2 (vec f64 2) (vzero (vec f64 2)))
+                (a3 (vec f64 2) (vzero (vec f64 2)))
+                (b3 (vec f64 2) (vzero (vec f64 2)))
+                (cur ptr p)
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (res f64 (f 0.0)))
+            (while (< k lim16)
+              (set! a0 (vadd a0 (vload (vec f64 2) cur 0)))
+              (set! b0 (vadd b0 (vload (vec f64 2) cur 16)))
+              (set! a1 (vadd a1 (vload (vec f64 2) cur 32)))
+              (set! b1 (vadd b1 (vload (vec f64 2) cur 48)))
+              (set! a2 (vadd a2 (vload (vec f64 2) cur 64)))
+              (set! b2 (vadd b2 (vload (vec f64 2) cur 80)))
+              (set! a3 (vadd a3 (vload (vec f64 2) cur 96)))
+              (set! b3 (vadd b3 (vload (vec f64 2) cur 112)))
+              (set! cur (ptr+ cur 128))
+              (set! k (+ k 16)))
+            (set! a0 (vadd a0 a1))
+            (set! b0 (vadd b0 b1))
+            (set! a2 (vadd a2 a3))
+            (set! b2 (vadd b2 b3))
+            (set! a0 (vadd a0 a2))
+            (set! b0 (vadd b0 b2))
+            (while (<= (+ k 4) m)
+              (set! a0 (vadd a0 (vload (vec f64 2) cur 0)))
+              (set! b0 (vadd b0 (vload (vec f64 2) cur 16)))
+              (set! cur (ptr+ cur 32))
+              (set! k (+ k 4)))
+            (let ((x (vec f64 2) (vadd a0 b0)))
+              (if (<= (+ k 2) m)
+                (progn
+                  (set! x (vadd x (vload (vec f64 2) cur 0)))
+                  (set! cur (ptr+ cur 16))
+                  (set! k (+ k 2))))
+              (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
+              (if (< k m) (set! res (fadd res (load f64 cur 0)))))
             (ret res)))
         (portable (ret (f 0.0)))))
 
@@ -6229,6 +6448,56 @@
                 (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
                 (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0)))))))
             (ret res)))
+        ;; AArch64 (NEON): rt_w1x_f64_sum_avx's NEON order with fused products (FMLA into each half's accumulator); the
+        ;; 16-byte step and the scalar lane are unfused.
+        (aarch64
+          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
+                (b0 (vec f64 2) (vzero (vec f64 2)))
+                (a1 (vec f64 2) (vzero (vec f64 2)))
+                (b1 (vec f64 2) (vzero (vec f64 2)))
+                (a2 (vec f64 2) (vzero (vec f64 2)))
+                (b2 (vec f64 2) (vzero (vec f64 2)))
+                (a3 (vec f64 2) (vzero (vec f64 2)))
+                (b3 (vec f64 2) (vzero (vec f64 2)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (res f64 (f 0.0)))
+            (while (< k lim16)
+              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
+              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
+              (set! a1 (vfma (vload (vec f64 2) ca 32) (vload (vec f64 2) cb 32) a1))
+              (set! b1 (vfma (vload (vec f64 2) ca 48) (vload (vec f64 2) cb 48) b1))
+              (set! a2 (vfma (vload (vec f64 2) ca 64) (vload (vec f64 2) cb 64) a2))
+              (set! b2 (vfma (vload (vec f64 2) ca 80) (vload (vec f64 2) cb 80) b2))
+              (set! a3 (vfma (vload (vec f64 2) ca 96) (vload (vec f64 2) cb 96) a3))
+              (set! b3 (vfma (vload (vec f64 2) ca 112) (vload (vec f64 2) cb 112) b3))
+              (set! ca (ptr+ ca 128))
+              (set! cb (ptr+ cb 128))
+              (set! k (+ k 16)))
+            (set! a0 (vadd a0 a1))
+            (set! b0 (vadd b0 b1))
+            (set! a2 (vadd a2 a3))
+            (set! b2 (vadd b2 b3))
+            (set! a0 (vadd a0 a2))
+            (set! b0 (vadd b0 b2))
+            (while (<= (+ k 4) m)
+              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
+              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
+              (set! ca (ptr+ ca 32))
+              (set! cb (ptr+ cb 32))
+              (set! k (+ k 4)))
+            (let ((x (vec f64 2) (vadd a0 b0)))
+              (if (<= (+ k 2) m)
+                (progn
+                  (set! x (vadd x (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
+                  (set! ca (ptr+ ca 16))
+                  (set! cb (ptr+ cb 16))
+                  (set! k (+ k 2))))
+              (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
+              (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))))
+            (ret res)))
         (portable (ret (f 0.0)))))
 
     ;; SSE2 f64 dot of m lane pairs: as rt_w1x_f64_sum_sse with unfused products (mulpd then addpd).
@@ -6294,6 +6563,36 @@
               (set! y (ptr+ y 32))
               (set! k (- k 1)))
             (vzeroupper)
+            (set! k nu)
+            (while (> k 0)
+              (store f64 d 0 (fadd (fmul (load f64 x 0) sc) (load f64 y 0)))
+              (set! d (ptr+ d 8))
+              (set! x (ptr+ x 8))
+              (set! y (ptr+ y 8))
+              (set! k (- k 1)))
+            (ret)))
+        ;; AArch64 (NEON): each 4-lane block as two fused 2-lane FMLA steps (sc*x + y, x and y loaded before d is
+        ;; stored; y is loaded first and both products precede the stores so linear scan gives each FMLA its y
+        ;; register as the accumulator), then nu unfused scalar lanes.
+        (aarch64
+          (let ((d ptr (i64->ptr dp))
+                (x ptr (i64->ptr px))
+                (y ptr (i64->ptr py))
+                (vs (vec f64 2) (vbcast (vec f64 2) sc))
+                (k i64 nf))
+            (while (> k 0)
+              (let* ((y0 (vec f64 2) (vload (vec f64 2) y 0))
+                     (y1 (vec f64 2) (vload (vec f64 2) y 16))
+                     (x0 (vec f64 2) (vload (vec f64 2) x 0))
+                     (x1 (vec f64 2) (vload (vec f64 2) x 16))
+                     (r0 (vec f64 2) (vfma vs x0 y0))
+                     (r1 (vec f64 2) (vfma vs x1 y1)))
+                (vstore (vec f64 2) d 0 r0)
+                (vstore (vec f64 2) d 16 r1))
+              (set! d (ptr+ d 32))
+              (set! x (ptr+ x 32))
+              (set! y (ptr+ y 32))
+              (set! k (- k 1)))
             (set! k nu)
             (while (> k 0)
               (store f64 d 0 (fadd (fmul (load f64 x 0) sc) (load f64 y 0)))
@@ -6377,6 +6676,50 @@
               (set! cur (ptr+ cur 4))
               (set! k (+ k 1)))
             (ret acc)))
+        ;; AArch64 (NEON): the same order with 128-bit halves: lanes 0-1 / 2-3 of 4-lane group j of each 16-lane block
+        ;; widened (FCVTL) into a_j / b_j, ((j0+j1)+(j2+j3)), remaining 4-lane groups into a0/b0, then the 0.0-seeded
+        ;; sequential sum of a0[0], a0[1], b0[0], b0[1] and of the scalar tail.
+        (aarch64
+          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
+                (b0 (vec f64 2) (vzero (vec f64 2)))
+                (a1 (vec f64 2) (vzero (vec f64 2)))
+                (b1 (vec f64 2) (vzero (vec f64 2)))
+                (a2 (vec f64 2) (vzero (vec f64 2)))
+                (b2 (vec f64 2) (vzero (vec f64 2)))
+                (a3 (vec f64 2) (vzero (vec f64 2)))
+                (b3 (vec f64 2) (vzero (vec f64 2)))
+                (cur ptr (i64->ptr p))
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (acc f64 (f 0.0)))
+            (while (< k lim16)
+              (set! a0 (vadd a0 (vwiden (vec f64 2) (vload (vec f32 2) cur 0))))
+              (set! b0 (vadd b0 (vwiden (vec f64 2) (vload (vec f32 2) cur 8))))
+              (set! a1 (vadd a1 (vwiden (vec f64 2) (vload (vec f32 2) cur 16))))
+              (set! b1 (vadd b1 (vwiden (vec f64 2) (vload (vec f32 2) cur 24))))
+              (set! a2 (vadd a2 (vwiden (vec f64 2) (vload (vec f32 2) cur 32))))
+              (set! b2 (vadd b2 (vwiden (vec f64 2) (vload (vec f32 2) cur 40))))
+              (set! a3 (vadd a3 (vwiden (vec f64 2) (vload (vec f32 2) cur 48))))
+              (set! b3 (vadd b3 (vwiden (vec f64 2) (vload (vec f32 2) cur 56))))
+              (set! cur (ptr+ cur 64))
+              (set! k (+ k 16)))
+            (set! a0 (vadd a0 a1))
+            (set! b0 (vadd b0 b1))
+            (set! a2 (vadd a2 a3))
+            (set! b2 (vadd b2 b3))
+            (set! a0 (vadd a0 a2))
+            (set! b0 (vadd b0 b2))
+            (while (<= (+ k 4) m)
+              (set! a0 (vadd a0 (vwiden (vec f64 2) (vload (vec f32 2) cur 0))))
+              (set! b0 (vadd b0 (vwiden (vec f64 2) (vload (vec f32 2) cur 8))))
+              (set! cur (ptr+ cur 16))
+              (set! k (+ k 4)))
+            (set! acc (fadd (fadd (fadd (fadd acc (vget f64 a0 0)) (vget f64 a0 1)) (vget f64 b0 0)) (vget f64 b0 1)))
+            (while (< k m)
+              (set! acc (fadd acc (f32->f64 (load f32 cur 0))))
+              (set! cur (ptr+ cur 4))
+              (set! k (+ k 1)))
+            (ret acc)))
         (portable (ret (f 0.0)))))
 
     ;; AVX2+FMA f32 dot of m >= 8 lane pairs (f64 total): as rt_w1x_f32_sum_avx with fused widened products; the
@@ -6435,6 +6778,53 @@
               (set! cb (ptr+ cb 4))
               (set! k (+ k 1)))
             (ret acc)))
+        ;; AArch64 (NEON): rt_w1x_f32_sum_avx's NEON order with fused widened products (FMLA); the scalar tail is
+        ;; unfused.
+        (aarch64
+          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
+                (b0 (vec f64 2) (vzero (vec f64 2)))
+                (a1 (vec f64 2) (vzero (vec f64 2)))
+                (b1 (vec f64 2) (vzero (vec f64 2)))
+                (a2 (vec f64 2) (vzero (vec f64 2)))
+                (b2 (vec f64 2) (vzero (vec f64 2)))
+                (a3 (vec f64 2) (vzero (vec f64 2)))
+                (b3 (vec f64 2) (vzero (vec f64 2)))
+                (ca ptr (i64->ptr pa))
+                (cb ptr (i64->ptr pb))
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (acc f64 (f 0.0)))
+            (while (< k lim16)
+              (set! a0 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 0)) (vwiden (vec f64 2) (vload (vec f32 2) cb 0)) a0))
+              (set! b0 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 8)) (vwiden (vec f64 2) (vload (vec f32 2) cb 8)) b0))
+              (set! a1 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 16)) (vwiden (vec f64 2) (vload (vec f32 2) cb 16)) a1))
+              (set! b1 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 24)) (vwiden (vec f64 2) (vload (vec f32 2) cb 24)) b1))
+              (set! a2 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 32)) (vwiden (vec f64 2) (vload (vec f32 2) cb 32)) a2))
+              (set! b2 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 40)) (vwiden (vec f64 2) (vload (vec f32 2) cb 40)) b2))
+              (set! a3 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 48)) (vwiden (vec f64 2) (vload (vec f32 2) cb 48)) a3))
+              (set! b3 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 56)) (vwiden (vec f64 2) (vload (vec f32 2) cb 56)) b3))
+              (set! ca (ptr+ ca 64))
+              (set! cb (ptr+ cb 64))
+              (set! k (+ k 16)))
+            (set! a0 (vadd a0 a1))
+            (set! b0 (vadd b0 b1))
+            (set! a2 (vadd a2 a3))
+            (set! b2 (vadd b2 b3))
+            (set! a0 (vadd a0 a2))
+            (set! b0 (vadd b0 b2))
+            (while (<= (+ k 4) m)
+              (set! a0 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 0)) (vwiden (vec f64 2) (vload (vec f32 2) cb 0)) a0))
+              (set! b0 (vfma (vwiden (vec f64 2) (vload (vec f32 2) ca 8)) (vwiden (vec f64 2) (vload (vec f32 2) cb 8)) b0))
+              (set! ca (ptr+ ca 16))
+              (set! cb (ptr+ cb 16))
+              (set! k (+ k 4)))
+            (set! acc (fadd (fadd (fadd (fadd acc (vget f64 a0 0)) (vget f64 a0 1)) (vget f64 b0 0)) (vget f64 b0 1)))
+            (while (< k m)
+              (set! acc (fadd acc (fmul (f32->f64 (load f32 ca 0)) (f32->f64 (load f32 cb 0)))))
+              (set! ca (ptr+ ca 4))
+              (set! cb (ptr+ cb 4))
+              (set! k (+ k 1)))
+            (ret acc)))
         (portable (ret (f 0.0)))))
 
     ;; AVX2 exact sum of n sign-extended i32 lanes at p: four ymm i64 accumulators of vpmovsxdq-widened lanes, then
@@ -6467,6 +6857,30 @@
             (vzeroupper)
             (set! s (+ (+ (load i64 buf 0) (load i64 buf 8)) (+ (load i64 buf 16) (load i64 buf 24))))
             (set! k (and n 3))
+            (while (> k 0)
+              (set! s (+ s (sext i64 (load i32 c 0))))
+              (set! c (ptr+ c 4))
+              (set! k (- k 1)))
+            (ret s)))
+        ;; AArch64 (NEON): four i64x2 accumulators of SXTL-widened lane pairs (8 lanes per step), then their total and
+        ;; the scalar tail (exact, as above).
+        (aarch64
+          (let ((s0 (vec i64 2) (vzero (vec i64 2)))
+                (s1 (vec i64 2) (vzero (vec i64 2)))
+                (s2 (vec i64 2) (vzero (vec i64 2)))
+                (s3 (vec i64 2) (vzero (vec i64 2)))
+                (c ptr (i64->ptr p))
+                (k i64 (shr n 3))
+                (s i64 0))
+            (while (> k 0)
+              (set! s0 (vadd s0 (vwiden (vec i64 2) (vload (vec i32 2) c 0))))
+              (set! s1 (vadd s1 (vwiden (vec i64 2) (vload (vec i32 2) c 8))))
+              (set! s2 (vadd s2 (vwiden (vec i64 2) (vload (vec i32 2) c 16))))
+              (set! s3 (vadd s3 (vwiden (vec i64 2) (vload (vec i32 2) c 24))))
+              (set! c (ptr+ c 32))
+              (set! k (- k 1)))
+            (set! s (vred add (vadd (vadd s0 s1) (vadd s2 s3))))
+            (set! k (and n 7))
             (while (> k 0)
               (set! s (+ s (sext i64 (load i32 c 0))))
               (set! c (ptr+ c 4))
@@ -6567,6 +6981,41 @@
                        (m i64 (and (vmask (veq (vload (vec i8 16) sp last) tv)) (load i64 hm (shl (- pos last) 3)))))
                   (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
               (ret (i64->val -8)))))
+        ;; AArch64 (NEON): 32 bytes per iteration (two CMEQs joined by ORR; SMINV tests for any hit, the bitmasks locate
+        ;; it), one more 16-byte block, then the overlapping block ending at slen with the scanned bytes masked off;
+        ;; fewer than 16 bytes use a byte loop. Reads stay inside [start, slen).
+        (aarch64
+          (if (> (+ start 16) slen)
+            (let ((pos i64 start))
+              (while (< pos slen)
+                (if (== (zext i64 (load i8 sp pos)) target)
+                  (ret (fix-word (shl pos 3))))
+                (set! pos (+ pos 1)))
+              (ret (i64->val -8))))
+          (let* ((tv (vec i8 16) (vbcast (vec i8 16) target))
+                 (cur ptr (ptr+ sp start))
+                 (k i64 (shr (- slen start) 5)))
+            (while (> k 0)
+              (let ((e0 (vec i8 16) (veq (vload (vec i8 16) cur 0) tv))
+                    (e1 (vec i8 16) (veq (vload (vec i8 16) cur 16) tv)))
+                (if (!= (vred min (vor e0 e1)) 0)
+                  (let ((at i64 (- (ptr->i64 cur) (ptr->i64 sp)))
+                        (m0 i64 (vmask e0)))
+                    (if (!= m0 0) (ret (fix-word (shl (+ at (ctz m0)) 3))))
+                    (ret (fix-word (shl (+ (+ at 16) (ctz (vmask e1))) 3))))))
+              (set! cur (ptr+ cur 32))
+              (set! k (- k 1)))
+            (let ((pos i64 (- (ptr->i64 cur) (ptr->i64 sp))))
+              (if (<= (+ pos 16) slen)
+                (let ((e (vec i8 16) (veq (vload (vec i8 16) cur 0) tv)))
+                  (if (!= (vred min e) 0) (ret (fix-word (shl (+ pos (ctz (vmask e))) 3))))
+                  (set! pos (+ pos 16))))
+              (if (< pos slen)
+                (let* ((last i64 (- slen 16))
+                       (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                       (m i64 (and (vmask (veq (vload (vec i8 16) sp last) tv)) (load i64 hm (shl (- pos last) 3)))))
+                  (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
+              (ret (i64->val -8)))))
         (portable (ret (i64->val -8)))))
 
     ;; AVX2 bytes-skip-ws from pos (slen - pos >= 32): 32-byte blocks matched against the 9/10/13/32 splats of
@@ -6597,6 +7046,31 @@
                               (load i64 hm (shl (- pos last) 3)))))
                 (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ last (ctz m)) 3)))))))
             (vzeroupper)
+            (ret (fix-word (shl slen 3)))))
+        ;; AArch64 (NEON, slen - pos >= 16): 16-byte blocks matched against the first 16 bytes of each 9/10/13/32 splat
+        ;; row (SMAXV tests for an all-whitespace block), then one overlapping block ending at slen with the
+        ;; already-scanned bytes masked off.
+        (aarch64
+          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_ws"))))
+                 (k0 (vec i8 16) (vload (vec i8 16) tb 0))
+                 (k1 (vec i8 16) (vload (vec i8 16) tb 32))
+                 (k2 (vec i8 16) (vload (vec i8 16) tb 64))
+                 (k3 (vec i8 16) (vload (vec i8 16) tb 96))
+                 (cur ptr (ptr+ sp pos)))
+            (while (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) cur 0))
+                     (w (vec i8 16) (vor (vor (veq v k0) (veq v k1)) (vor (veq v k2) (veq v k3)))))
+                (if (== (vred max w) 0)
+                  (ret (fix-word (shl (+ pos (ctz (xor (vmask w) 65535))) 3)))))
+              (set! cur (ptr+ cur 16))
+              (set! pos (+ pos 16)))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 16))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (m i64 (and (xor (vmask (vor (vor (veq v k0) (veq v k1)) (vor (veq v k2) (veq v k3)))) 65535)
+                              (load i64 hm (shl (- pos last) 3)))))
+                (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3))))))
             (ret (fix-word (shl slen 3)))))
         (portable (ret (nil)))))
 
@@ -6655,8 +7129,60 @@
                   (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ last (ctz m)) 3))))))))
             (vzeroupper)
             (ret (fix-word (shl slen 3)))))
+        ;; AArch64 (NEON, slen - pos >= 16): the first byte equal to one of the 11 delimiters (first 16 bytes of each
+        ;; rt_d_simd_delim row) in 16-byte blocks (SMINV tests for a hit), then one overlapping block ending at slen.
+        (aarch64
+          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_delim"))))
+                 (k0 (vec i8 16) (vload (vec i8 16) tb 0))
+                 (k1 (vec i8 16) (vload (vec i8 16) tb 32))
+                 (k2 (vec i8 16) (vload (vec i8 16) tb 64))
+                 (k3 (vec i8 16) (vload (vec i8 16) tb 96))
+                 (k4 (vec i8 16) (vload (vec i8 16) tb 128))
+                 (k5 (vec i8 16) (vload (vec i8 16) tb 160))
+                 (k6 (vec i8 16) (vload (vec i8 16) tb 192))
+                 (k7 (vec i8 16) (vload (vec i8 16) tb 224))
+                 (k8 (vec i8 16) (vload (vec i8 16) tb 256))
+                 (k9 (vec i8 16) (vload (vec i8 16) tb 288))
+                 (k10 (vec i8 16) (vload (vec i8 16) tb 320))
+                 (cur ptr (ptr+ sp pos)))
+            (while (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) cur 0))
+                     (acc (vec i8 16) (veq v k0)))
+                (set! acc (vor acc (veq v k1)))
+                (set! acc (vor acc (veq v k2)))
+                (set! acc (vor acc (veq v k3)))
+                (set! acc (vor acc (veq v k4)))
+                (set! acc (vor acc (veq v k5)))
+                (set! acc (vor acc (veq v k6)))
+                (set! acc (vor acc (veq v k7)))
+                (set! acc (vor acc (veq v k8)))
+                (set! acc (vor acc (veq v k9)))
+                (set! acc (vor acc (veq v k10)))
+                (if (!= (vred min acc) 0)
+                  (ret (fix-word (shl (+ pos (ctz (vmask acc))) 3)))))
+              (set! cur (ptr+ cur 16))
+              (set! pos (+ pos 16)))
+            (if (< pos slen)
+              (let* ((last i64 (- slen 16))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (acc (vec i8 16) (veq v k0)))
+                (set! acc (vor acc (veq v k1)))
+                (set! acc (vor acc (veq v k2)))
+                (set! acc (vor acc (veq v k3)))
+                (set! acc (vor acc (veq v k4)))
+                (set! acc (vor acc (veq v k5)))
+                (set! acc (vor acc (veq v k6)))
+                (set! acc (vor acc (veq v k7)))
+                (set! acc (vor acc (veq v k8)))
+                (set! acc (vor acc (veq v k9)))
+                (set! acc (vor acc (veq v k10)))
+                (let* ((hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                       (m i64 (and (vmask acc) (load i64 hm (shl (- pos last) 3)))))
+                  (if (!= m 0) (ret (fix-word (shl (+ last (ctz m)) 3)))))))
+            (ret (fix-word (shl slen 3)))))
         (portable (ret (nil)))))
-    )))
+    )
+    nil)))
 
 ;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 (def xa-air-rt-w1d-routines ()
