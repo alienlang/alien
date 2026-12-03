@@ -19,8 +19,8 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 
 ## Benchmarks & Examples
 
-- **[Benchmarks & Charts](benchmarks.md)** — Auto-updated SVG charts and tables for Edit-Compile-Run latency, steady-state execution, Lean 4 formal verifiability, code/binary footprint, and additional x86-64 performance measurements.
-- **[Benchmark Methodology](../bench/BENCHMARK.md)** — 4-language Mini-Alien benchmark methodology, optimization history, and full records ([`bench/SPEC.md`](../bench/SPEC.md)).
+- **[Benchmarks & Charts](benchmarks.md)** — Auto-updated 6-language SVG charts and tables for pure compile time, steady-state execution, Edit-Compile-Run latency, Lean 4 formal verifiability, agent token efficiency, code/binary footprint, and additional x86-64 performance measurements.
+- **[Benchmark Methodology](../bench/BENCHMARK.md)** — 6-language Mini-Alien benchmark methodology, optimization history, and full records ([`bench/SPEC.md`](../bench/SPEC.md)).
 - **[Rendered Source Views](../src_rendered/)** — Auto-generated human-readable views of the Alien compiler, tools, stdlib, and examples in Python, JavaScript, TypeScript, Rust, Go, and Erlang (`make render-src`).
 - **[Examples](../examples/)** — Runnable `.aln` demos (`hello_pure.aln`, `macros_demo.aln`, `multicore_actors.aln`, `tcp_actors.aln`, `remote_jit_tcp.aln`).
 - **[Brand & Logo Assets](assets/alien-logo.svg)** — Scalable SVG marks ([color](assets/alien-logo.svg), [monochrome](assets/alien-logo-mono.svg)), light/dark horizontal lockups ([light](assets/alien-lockup-light.svg), [dark](assets/alien-lockup-dark.svg)), and the 4-size pure-ASCII ladder ([`alien-logo-ascii.txt`](assets/alien-logo-ascii.txt)).

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-time idempotent dependency setup for Alien development, testing,
-# formal verification, and 4-language benchmarking on Linux x86-64.
+# formal verification, and 6-language benchmarking on Linux x86-64.
 #
 # NOTE: Compiled Alien binaries and Stage-2 self-hosting have ZERO external
 # runtime/compiler dependencies (0 gcc, 0 as/ld, 0 libc, 0 Python).
@@ -9,7 +9,7 @@
 #   - as / ld / objdump       : GAS parity & ELF disassembly checks in make test
 #   - node                    : JS syntax/runtime parity in alien-render --self-test
 #   - lean                    : Lean 4 kernel checks in make verify & alien-lean
-#   - gcc / cc / rustc        : C & Rust baselines in make bench
+#   - gcc / cc / rustc / go / erl / erlc : C, Rust, Go & Erlang baselines in make bench
 #
 # Works both with root/passwordless sudo (via apt-get) and completely rootless
 # (extracting user-local tools into ~/.local/{bin,opt,share} and ~/.cargo/bin).
@@ -74,7 +74,7 @@ Options:
             optional tools (make, cc, as, ld, objdump, node, lean, gcc, rustc, ...) are only reported.
   --strict  With --check: exit 1 if ANY tool of the selected profile is missing ("everything present").
   --core    Only check/install core, bootstrap & test deps (make, cc, as, ld, objdump, node, lean).
-  --all     Check/install all deps including bench compilers (gcc, rustc) [default].
+  --all     Check/install all deps including bench compilers (gcc, rustc; go/erl/erlc via apt when available) [default].
   --allow-unpinned
             Permit an install step whose pinned SHA-256 is still TODO-PIN to run anyway; the exact URL and
             the digest actually downloaded are printed first.  Without it such steps refuse to run.
@@ -152,7 +152,13 @@ check_deps_table() {
     "lean:OPTIONAL:Lean 4 kernel checks (make verify)"
   )
   if [ "$MODE" = "all" ]; then
-    rows+=("gcc:OPTIONAL:C baseline in make bench" "rustc:OPTIONAL:Rust baseline in make bench")
+    rows+=(
+      "gcc:OPTIONAL:C baseline in make bench"
+      "rustc:OPTIONAL:Rust baseline in make bench"
+      "go:EXTRA:Go baseline in make bench (installed via apt/dnf or host toolchain)"
+      "erl:EXTRA:Erlang baseline in make bench (installed via apt/dnf or host toolchain)"
+      "erlc:EXTRA:Erlang baseline in make bench (installed via apt/dnf or host toolchain)"
+    )
   fi
   printf "%-10s %-8s %-9s %s\n" "TOOL" "STATUS" "KIND" "PATH / USED FOR"
   printf "%-10s %-8s %-9s %s\n" "----" "------" "----" "---------------"
@@ -163,7 +169,7 @@ check_deps_table() {
       printf "%-10s %-8s %-9s %s\n" "$t" "OK" "$kind" "$p"
     else
       printf "%-10s %-8s %-9s %s\n" "$t" "MISSING" "$kind" "($(printf %s "$kind" | tr 'A-Z' 'a-z'): $why)"
-      if [ "$kind" = "REQUIRED" ] || [ "$STRICT" -eq 1 ]; then
+      if [ "$kind" = "REQUIRED" ] || ( [ "$STRICT" -eq 1 ] && [ "$kind" = "OPTIONAL" ] ); then
         missing=$((missing + 1))
       fi
     fi
@@ -617,6 +623,12 @@ install_system_packages() {
   fi
   if ! have_cmd node; then
     apt_pkgs+=(nodejs)
+  fi
+  if [ "$MODE" = "all" ]; then
+    have_cmd go || apt_pkgs+=(golang-go)
+    if ! have_cmd erl || ! have_cmd erlc; then
+      apt_pkgs+=(erlang-base)
+    fi
   fi
   if [ "${#apt_pkgs[@]}" -gt 0 ]; then
     echo "[SETUP] Installing system packages via apt-get: ${apt_pkgs[*]}"
