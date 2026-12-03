@@ -3199,29 +3199,43 @@
 (def xa-compile-air-a64-to-jit-sandbox (forms0 symalist jitvbase caps) !io
   (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps))
 
-;; Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase` (routing to AArch64 when `__xa_arch_a64` is seeded).
+;; Dispatch x86-64 W^X JIT compilation to the AIR x86-64 backend.
+(def xa-compile-air-x64-to-jit (forms symalist jitvbase) (!jit !io !try)
+  (xa-be-x64-compile-jit forms symalist jitvbase))
+
+;; Dispatch sandboxed x86-64 W^X JIT compilation to the AIR x86-64 backend.
+(def xa-compile-air-x64-to-jit-sandbox (forms0 symalist jitvbase caps) !io
+  (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
+
+;; Compile user forms into a relocatable W^X JIT code/data payload at `jitvbase`, routed by the host runtime's
+;; `rt_jit_symtab` sentinel: `__xa_arch_a64` -> AIR AArch64, `__xa_arch_x64_air` (air-m4b hosts) -> AIR x86-64,
+;; otherwise the legacy x86-64 codegen for legacy-runtime hosts.
 (def xa-jit-compile (forms symalist jitvbase) (!jit !io !try)
   (let ((seedtbl (xa-build-sym-tbl-loop symalist nil)))
-    (if (not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
-      (xa-be-a64-compile-jit forms symalist jitvbase)
-      (let* ((uforms (xa-expand-user-macros forms))
-             (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
-             (no-tc (xa-cli-no-typecheck-p))
-             (mod0a (xa-cmod-new))
-             (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
-             (mod1 (xa-scan-top-loop-pre mforms mod0))
-             (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
-             (mod1f (xa-infer-fixparams mod1s))
-             (mod1ty (xa-infer-types-mod mod1f))
-             (inltbl (xa-build-inline-tbl-mod mod1ty nil))
-             (mod1b (xa-cmod-upd mod1ty :inline inltbl))
-             (sst0 (xa-stream-new 0 seedtbl))
-             (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
-             (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
-             (modf (car ipr))
-             (sstf (cdr ipr))
-             (udata (xa-build-user-data modf)))
-        (xa-stream-finish-jit sstf udata jitvbase)))))
+    (cond
+      ((not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
+       (xa-be-a64-compile-jit forms symalist jitvbase))
+      ((not (null (xa-sb-get "__xa_arch_x64_air" seedtbl)))
+       (xa-be-x64-compile-jit forms symalist jitvbase))
+      (t
+       (let* ((uforms (xa-expand-user-macros forms))
+              (mforms (xa-prep-forms-with uforms (xa-forms-use-std-p (list uforms))))
+              (no-tc (xa-cli-no-typecheck-p))
+              (mod0a (xa-cmod-new))
+              (mod0 (if no-tc (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-no-tc nil t))) mod0a))
+              (mod1 (xa-scan-top-loop-pre mforms mod0))
+              (mod1s (xa-shake-mod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) nil)) nil))
+              (mod1f (xa-infer-fixparams mod1s))
+              (mod1ty (xa-infer-types-mod mod1f))
+              (inltbl (xa-build-inline-tbl-mod mod1ty nil))
+              (mod1b (xa-cmod-upd mod1ty :inline inltbl))
+              (sst0 (xa-stream-new 0 seedtbl))
+              (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
+              (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
+              (modf (car ipr))
+              (sstf (cdr ipr))
+              (udata (xa-build-user-data modf)))
+         (xa-stream-finish-jit sstf udata jitvbase))))))
 
 ;; Sandbox source shape/cost guard. Compilation runs before fuel applies and the compiler recurses over the
 ;; source shape, so hostile sources could (a) overflow the native stack of the host/daemon (nested ~10^5
@@ -3303,44 +3317,49 @@
   (let ((r (xa-sbx-depth-loop (list (list forms 0 0 nil)) 256 0 0 0)))
     (if (stringp r) (error r) t)))
 
-;; Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and no-defmacro rules.
+;; Hardened sandbox JIT compiler enforcing AST shape/cost limits, purity, capability isolation, fuel checks, and
+;; no-defmacro rules, routed like `xa-jit-compile` (AIR AArch64, AIR x86-64 on air-m4b hosts, else legacy x86-64).
 (def xa-jit-compile-sandbox (forms0 symalist jitvbase caps) !io
   (let ((seedtbl (xa-build-sym-tbl-loop symalist nil)))
-    (if (not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
-      (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps)
-      (let* ((forms (xa-norm-vec-lits forms0))
-             (_dchk (xa-sbx-check-depth forms))
-             (_chk (xa-check-no-internal-ops forms))
-             (_pchk (xa-check-pure-syntax forms))
-             (_sbok (xa-sb-validate-ast forms))
-             (_nchk (xa-mod-chk-nested-modimp forms))
-             (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules forms) forms))
-             (_nomac (if (xa-umac-has-defmacro-p mforms)
-                       (error "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
-                       t))
-             (expanded (xa-expand-macros-lim mforms 20000))
-             (_dchk2 (xa-sbx-check-depth expanded))
-             (_nstd (xa-sb-check-no-std-redef expanded))
-             (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
-             (cspec (xa-sandbox-caps-spec caps))
-             (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
-             (mod0a (xa-cmod-new))
-             (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
-             (mod1 (xa-scan-top-loop pforms mod0))
-             (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
-             (mod1s (xa-shake-mod mod1u nil))
-             (mod1c (xa-check-caps-mod mod1s))
-             (mod1f (xa-infer-fixparams mod1c))
-             (mod1ty (xa-infer-types-mod mod1f))
-             (inltbl nil)
-             (mod1b (xa-cmod-upd mod1ty :inline inltbl))
-             (sst0 (xa-stream-new 0 seedtbl))
-             (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
-             (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
-             (modf (car ipr))
-             (sstf (cdr ipr))
-             (udata (xa-build-user-data modf)))
-        (xa-stream-finish-jit sstf udata jitvbase)))))
+    (cond
+      ((not (null (xa-sb-get "__xa_arch_a64" seedtbl)))
+       (xa-be-a64-compile-jit-sandbox forms0 symalist jitvbase caps))
+      ((not (null (xa-sb-get "__xa_arch_x64_air" seedtbl)))
+       (xa-be-x64-compile-jit-sandbox forms0 symalist jitvbase caps))
+      (t
+       (let* ((forms (xa-norm-vec-lits forms0))
+              (_dchk (xa-sbx-check-depth forms))
+              (_chk (xa-check-no-internal-ops forms))
+              (_pchk (xa-check-pure-syntax forms))
+              (_sbok (xa-sb-validate-ast forms))
+              (_nchk (xa-mod-chk-nested-modimp forms))
+              (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules forms) forms))
+              (_nomac (if (xa-umac-has-defmacro-p mforms)
+                        (error "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
+                        t))
+              (expanded (xa-expand-macros-lim mforms 20000))
+              (_dchk2 (xa-sbx-check-depth expanded))
+              (_nstd (xa-sb-check-no-std-redef expanded))
+              (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
+              (cspec (xa-sandbox-caps-spec caps))
+              (cf (xa-cflags-with-no-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p)))
+              (mod0a (xa-cmod-new))
+              (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
+              (mod1 (xa-scan-top-loop pforms mod0))
+              (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
+              (mod1s (xa-shake-mod mod1u nil))
+              (mod1c (xa-check-caps-mod mod1s))
+              (mod1f (xa-infer-fixparams mod1c))
+              (mod1ty (xa-infer-types-mod mod1f))
+              (inltbl nil)
+              (mod1b (xa-cmod-upd mod1ty :inline inltbl))
+              (sst0 (xa-stream-new 0 seedtbl))
+              (dpr (xa-stream-compile-defuns (xa-cmod-xcmfunord mod1b) mod1b jitvbase sst0))
+              (ipr (xa-stream-compile-init-as "xa_init_program" (car dpr) jitvbase (cdr dpr)))
+              (modf (car ipr))
+              (sstf (cdr ipr))
+              (udata (xa-build-user-data modf)))
+         (xa-stream-finish-jit sstf udata jitvbase))))))
 
 ;; Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 (def xa-xao-text-rel5 (opc lbl pos rem tbl chs defs rels)
@@ -10593,17 +10612,25 @@
         (quad-label (car syms))
         (xa-air-m4b-rt-jsym-ents (cdr syms) (+ idx 1))))))
 
-;; Emit the `rt_jit_symtab` lookup table enabling runtime W^X JIT units to link against M4b runtime functions.
+;; Emit the `rt_jit_symtab` lookup table: an `__xa_arch_x64_air` sentinel entry (routing `xa-jit-compile` to the
+;; AIR x86-64 JIT, never the legacy codegen) then `(name-ptr, addr)` entries for every linkable M4b runtime symbol.
 (def xa-air-m4b-rt-symtab-onto (jit-syms acc)
   (if (null jit-syms)
     (xa-asm acc
       (label "rt_jit_symtab")
       (quad-data 0)
       (quad-data 0))
-    (->> acc
-      (xa-air-m4b-rt-jsym-strs jit-syms 0)
-      (xa-asm-lbl "rt_jit_symtab")
-      (xa-air-m4b-rt-jsym-ents jit-syms 0))))
+    (let ((acc1 (xa-asm acc
+                  (label "rt_js_arch")
+                  (ascii "__xa_arch_x64_air")
+                  (zero-bytes 1)
+                  (align8))))
+      (->> acc1
+        (xa-air-m4b-rt-jsym-strs jit-syms 0)
+        (xa-asm-lbl "rt_jit_symtab")
+        (xa-op1 "quad-label" "rt_js_arch")
+        (xa-op1 "quad-data" 1)
+        (xa-air-m4b-rt-jsym-ents jit-syms 0)))))
 
 ;; Emit a bare label pseudo-instruction `(0 nm)` onto an IR accumulator (pipeline helper).
 (def xa-asm-lbl (nm acc) (cons (list 0 nm) acc))
@@ -12887,7 +12914,10 @@
       (xa-air-m4b-unpack-fused-loop raw-vec (fx+ idx 1) n (cons pch chunks-rev) njit
         (car br) (cdr br) (car rr) (cdr rr) nhq))))
 
-(def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p)
+;; M4b Stage 2 from pre-scanned user runtime refs: shake (or keep whole for JIT hosts) and lower-compile the runtime,
+;; stream trampolines + compat/stubs from offset 176 (or 272 when `jit-note-p` reserves the AIR JIT ELF note), and
+;; collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms).
+(def xa-air-m4b-stage2-rt-from-refs (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p jit-note-p)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (er0 (if uses-jit-p nil (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil)))
          (extra-roots (if (and (not uses-jit-p) has-quos-p)
@@ -12907,7 +12937,7 @@
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
-         (sst0 (xa-stream-new 176 nil))
+         (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) 176) nil))
          (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 sst0))
          (sst1 (if uses-jit-p
                  (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
@@ -12994,12 +13024,22 @@
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b)))
     (list top-fn fn-lbl-map cmod0b data-map lmod uses-jit-p bclo-refs0)))
 
-;; M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
-(def xa-air-m4b-stage2-rt (lmod cmod0b uses-jit-p bclo-refs0)
+;; M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+;; compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+(def xa-air-m4b-stage2-rt-opts (lmod cmod0b uses-jit-p bclo-refs0 jit-note-p)
   (let ((u-refs (if (or uses-jit-p (null lmod))
                   nil
                   (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))))
-    (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b uses-jit-p bclo-refs0 nil)))
+    (xa-air-m4b-stage2-rt-from-refs u-refs cmod0b uses-jit-p bclo-refs0 nil jit-note-p)))
+
+;; M4b Stage 2: select full or shaken AIR runtime, emit trampolines + compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+(def xa-air-m4b-stage2-rt (lmod cmod0b uses-jit-p bclo-refs0)
+  (xa-air-m4b-stage2-rt-opts lmod cmod0b uses-jit-p bclo-refs0 nil))
+
+;; True iff an M4b x86-64 binary is a JIT-capable compiler host (it links the JIT runtime and exports `xa-jit-compile`),
+;; so it carries the `M4B_X64_JIT_V01` ELF note that `alien --backend air-m4b --jit-aln` requires.
+(def xa-air-m4b-jit-note-p (uses-jit-p cmod)
+  (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for cmod))))
 
 ;; M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 (def xa-air-m4b-stage3-compile (lfuncs fn-lbl-map data-map cmod0d top-fn sst2)
@@ -13067,9 +13107,10 @@
                  (cmod-bclos (if jit-chunks nil (xa-air-rt-collect-bclo-refs nil cmodp)))
                  (bclo-refs0 (if jit-chunks nil (xa-air-m4b-merge-bclos chunk-bclos cmod-bclos)))
                  (uses-jit-p (or jit-chunks (xa-air-rt-any-jit-ref-p bclo-refs0)))
+                 (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmodp))
                  ;; Keep RT label IDs strictly disjoint from user worker IDs [id0+10M .. id0+90M]
                  (cmod-rt0 (xa-cmod-upd cmodp :id (+ id0 100000000)))
-                 (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p))
+                 (s2 (xa-air-m4b-stage2-rt-from-refs u-refs cmod-rt0 uses-jit-p bclo-refs0 has-quos-p jit-note-p))
                  (cmod0d (nth 0 s2))
                  (sst2 (nth 1 s2))
                  (bclo-refs (nth 2 s2))
@@ -13095,7 +13136,7 @@
                                 (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
                  (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
                  (udata (xa-build-user-data modf)))
-            (xa-stream-finish-elf sstf rtdata udata 0))))
+            (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))))
       (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
              (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
              (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
@@ -13112,8 +13153,9 @@
                        (xa-air-attach-prof-fids-loop (xa-air-mod-funcs lmod0) (xa-cmod-xcmfuns cmod0b) top-fn nil)
                        (xa-air-mod-attrs lmod0))))
              (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
+             (jit-note-p (xa-air-m4b-jit-note-p uses-jit-p cmod0b))
              (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
-             (s2 (xa-air-m4b-stage2-rt lmod cmod0b uses-jit-p bclo-refs0))
+             (s2 (xa-air-m4b-stage2-rt-opts lmod cmod0b uses-jit-p bclo-refs0 jit-note-p))
              (cmod0d (nth 0 s2))
              (sst2 (nth 1 s2))
              (bclo-refs (nth 2 s2))
@@ -13126,7 +13168,7 @@
                             (xa-air-m4b-merge-bclos bclo-refs (xa-air-rt-collect-bclo-refs nil modf))))
              (rtdata (xa-air-m4b-rt-data-opts bclo-refs-f jit-syms))
              (udata (xa-build-user-data modf)))
-        (xa-stream-finish-elf sstf rtdata udata 0)))))
+        (xa-stream-finish-elf-opts sstf rtdata udata 0 (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))))
 
 ;; Default-option M4b build (no profiling, contracts, or tracing).
 (def xa-compile-air-m4b-elf-full (forms caps-str shk pure o2) (!jit !io !try)

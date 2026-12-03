@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 528 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 532 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9170,8 +9170,8 @@ export function xaPageAlign(n: unknown): unknown {
   }
 }
 
-/** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs). */
-export function xaPushElfEhdrRaw(entry: unknown, acc: unknown): unknown {
+/** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64. */
+export function xaPushElfEhdrPhnumRaw(entry: unknown, phnum: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = cons(xaPk4(127n, 69n, 76n, 70n), __th_1);
   const __th_3 = cons(xaPk4(2n, 1n, 1n, 0n), __th_2);
@@ -9182,8 +9182,47 @@ export function xaPushElfEhdrRaw(entry: unknown, acc: unknown): unknown {
   const __th_8 = xaPushU64Raw(64n, __th_7);
   const __th_9 = cons(-12n, __th_8);
   const __th_10 = cons(xaPk4(64n, 0n, 56n, 0n), __th_9);
-  const __th_11 = cons(xaPk4(2n, 0n, 0n, 0n), __th_10);
+  const __th_11 = cons(xaPkU32(phnum), __th_10);
   return cons(-4n, __th_11);
+}
+
+/** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs). */
+export function xaPushElfEhdrRaw(entry: unknown, acc: unknown): unknown {
+  return xaPushElfEhdrPhnumRaw(entry, 2n, acc);
+}
+
+/** First code byte offset of a 3-PHDR AIR ELF image: 64-byte header + 3 x 56-byte PHDRs + the 40-byte JIT note. */
+export function xaElfAirJitCodeOff(): unknown {
+  return 272n;
+}
+
+/**
+ * Emit the PT_NOTE PHDR (file offset 232, inside the first PT_LOAD) followed by the 40-byte `ALIEN_AIR_1` note
+ * (type 0x41495201) whose NUL-terminated 15-char `desc` (`M4B_X64_JIT_V01`, `A64_AIR_JIT_V01`) tags JIT-capable
+ * AIR compiler binaries; it must be the last PHDR so the note bytes land at 232..272.
+ */
+export function xaPushAirJitNoteRaw(vbase: unknown, desc: unknown, acc: unknown): unknown {
+  if ((!(stringp(desc) && (al_len(desc) === 15n)))) {
+    throw new Error("AIR JIT ELF note descriptor must be a 15-byte string");
+  } else {
+    const nva = (vbase + 232n);
+    const __th_1 = acc;
+    const __th_2 = cons(xaPkU32(4n), __th_1);
+    const __th_3 = cons(xaPkU32(4n), __th_2);
+    const __th_4 = xaPushU64Raw(232n, __th_3);
+    const __th_5 = xaPushU64Raw(nva, __th_4);
+    const __th_6 = xaPushU64Raw(nva, __th_5);
+    const __th_7 = xaPushU64Raw(40n, __th_6);
+    const __th_8 = xaPushU64Raw(40n, __th_7);
+    const __th_9 = xaPushU64Raw(4n, __th_8);
+    const __th_10 = cons(xaPkU32(12n), __th_9);
+    const __th_11 = cons(xaPkU32(16n), __th_10);
+    const __th_12 = cons(xaPkU32(1095324161n), __th_11);
+    const __th_13 = cons(("ALIEN_" + "AIR_1"), __th_12);
+    const __th_14 = cons(-1n, __th_13);
+    const __th_15 = cons(desc, __th_14);
+    return cons(-1n, __th_15);
+  }
 }
 
 /** Emit one 56-byte PT_LOAD ELF64 program header with 4096-byte page alignment. */
@@ -10321,8 +10360,11 @@ export function xaStreamResolveLoop(revacc: unknown, tbl: unknown, out: unknown)
   }
 }
 
-/** Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching. */
-export function xaStreamFinishElf(sst: unknown, rtdata: unknown, udata: unknown, bsssize: unknown): unknown {
+/**
+ * Finalize a streaming assembler session with .data/.bss layout, ELF64 headers, and relocation patching; a non-nil
+ * `note-desc` adds the AIR JIT capability PT_NOTE (the stream must then start at `xa-elf-air-jit-code-off`).
+ */
+export function xaStreamFinishElfOpts(sst: unknown, rtdata: unknown, udata: unknown, bsssize: unknown, noteDesc: unknown): unknown {
   const vbase = 4194304n;
   const codeend = head(sst);
   const tbl1 = nth(1n, sst);
@@ -10346,12 +10388,19 @@ export function xaStreamFinishElf(sst: unknown, rtdata: unknown, udata: unknown,
   const r5a = xaPass2RawLoop(rtnorm, 0n, datavaddr, tbl3, r4);
   const r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a);
   const bodychunks = xaStreamResolveAll(r5, tbl3);
-  const h0 = xaPushElfEhdrRaw(entry, null);
+  const noteP = al_bool((!(noteDesc === null)));
+  const h0 = xaPushElfEhdrPhnumRaw(entry, (al_truthy(noteP) ? 3n : 2n), null);
   const h1 = xaPushElfPhdrRaw(5n, 0n, vbase, codeend, codeend, h0);
   const h2 = xaPushElfPhdrRaw(6n, dataoff, datavaddr, datasz, dmemsz, h1);
-  const chunks = xaRevPrepend(h2, bodychunks);
+  const h3 = (al_truthy(noteP) ? xaPushAirJitNoteRaw(vbase, noteDesc, h2) : h2);
+  const chunks = xaRevPrepend(h3, bodychunks);
   const totbytes = (dataoff + datasz);
   return cons(totbytes, chunks);
+}
+
+/** Finalize a streaming assembler session into a plain 2-PHDR static ELF64 image. */
+export function xaStreamFinishElf(sst: unknown, rtdata: unknown, udata: unknown, bsssize: unknown): unknown {
+  return xaStreamFinishElfOpts(sst, rtdata, udata, bsssize, null);
 }
 
 /** Finalize a streaming W^X JIT session with page-aligned user data, relocation patching, and export addresses. */

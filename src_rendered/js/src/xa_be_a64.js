@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 558 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 559 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3589,10 +3589,13 @@ function xaBeA64PushResolvedChunks(placed, tbl3, acc) {
   }
 }
 
-/** Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image. */
-function xaBeA64ParMergePacked(codeChunks, dataForms, bssSize) {
+/**
+ * Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a 2-segment static ELF64 image;
+ * `jit-note-p` adds a third PT_NOTE PHDR carrying the `A64_AIR_JIT_V01` capability note (code then starts at 272).
+ */
+function xaBeA64ParMergePackedOpts(codeChunks, dataForms, bssSize, jitNoteP) {
   const vbase = 4194304n;
-  const codeOff = 176n;
+  const codeOff = (al_truthy(jitNoteP) ? xaElfAirJitCodeOff() : 176n);
   const sh = xaBeA64ShiftChunksLoop(codeChunks, codeOff, vbase, new Map(), null);
   const codeEnd = nth(0n, sh);
   const tbl1 = nth(1n, sh);
@@ -3607,15 +3610,21 @@ function xaBeA64ParMergePacked(codeChunks, dataForms, bssSize) {
   const tbl3 = mapPut(tbl2, "xa_bss_base", cons(bssVaddr, null));
   const entry = xaBeA64LookupLbl("_start", tbl3, true);
   const dmemsz = ((dataSz + bssPad) + bssSize);
-  const r0 = xaBeA64PushEhdr(entry, 2n, null);
+  const r0 = xaBeA64PushEhdr(entry, (al_truthy(jitNoteP) ? 3n : 2n), null);
   const r1 = xaBeA64PushPhdr(5n, 0n, vbase, codeEnd, codeEnd, 65536n, r0);
   const r2 = xaBeA64PushPhdr(6n, dataOff, dataVaddr, dataSz, dmemsz, 65536n, r1);
-  const r3 = xaBeA64PushResolvedChunks(placed, tbl3, r2);
+  const r2b = (al_truthy(jitNoteP) ? xaPushAirJitNoteRaw(vbase, ("A64_AIR_" + "JIT_V01"), r2) : r2);
+  const r3 = xaBeA64PushResolvedChunks(placed, tbl3, r2b);
   const gap = (dataOff - codeEnd);
   const r4 = xaPushZerosRaw(gap, r3);
   const r5 = xaBeA64EncodeLoop(dataForms, 0n, dataVaddr, tbl3, r4);
   const totBytes = (dataOff + dataSz);
   return cons(totBytes, reverse(r5));
+}
+
+/** Link parallel-assembled AArch64 packed code chunks, data forms, and BSS into a plain 2-PHDR static ELF64 image. */
+function xaBeA64ParMergePacked(codeChunks, dataForms, bssSize) {
+  return xaBeA64ParMergePackedOpts(codeChunks, dataForms, bssSize, null);
 }
 
 /**
@@ -13160,7 +13169,8 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
   const codeChunks = cons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, cons(initChunk, topChunks))));
   const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
   const dataForms = xaAppendFast(xaBeA64RtDataForOpts(bcloRefsF, jitSyms), udata);
-  return xaBeA64ParMergePacked(codeChunks, dataForms, 0n);
+  const jitNoteP = (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) : null);
+  return xaBeA64ParMergePackedOpts(codeChunks, dataForms, 0n, jitNoteP);
 }
 
 /** Link compiled user chunks into an AArch64 ELF64 binary with no separate post-init top chunks. */

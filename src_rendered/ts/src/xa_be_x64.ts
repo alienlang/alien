@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 390 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 422 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2553,8 +2553,41 @@ export function xaBeX64EmitEntryAliases(aliases: unknown, st: unknown): unknown 
 }
 
 /**
- * Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard),
- * counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
+ * Emit the sandbox fuel tick: decrement the gs:[328] budget through r11 and `jl rt_sandbox_fuel_err` once it goes
+ * negative (direct jump: only valid where rsp == 8 mod 16, i.e. a function entry or a frameless body).
+ */
+export function xaBeX64EmitSbFuel(st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([70n, 11n, 328n], __th_1);
+  const __th_3 = xaBeX64Emit([12n, 11n, 1n], __th_2);
+  const __th_4 = xaBeX64Emit([71n, 328n, 11n], __th_3);
+  return xaBeX64Emit([5n, "l", "rt_sandbox_fuel_err"], __th_4);
+}
+
+/**
+ * Loop-header sandbox fuel tick: frameless functions keep rsp == 8 (mod 16) so the direct `jl` matches the callee
+ * ABI; framed bodies sit at rsp == 0 (mod 16), so branch to a cold stub that CALLs rt_sandbox_fuel_err instead.
+ */
+export function xaBeX64EmitSbFuelLoop(framelessP: unknown, st: unknown): unknown {
+  if (al_truthy(framelessP)) {
+    return xaBeX64EmitSbFuel(st);
+  } else {
+    const lr = xaBeX64NewLbl(".Lsbf_", st);
+    const lsbf = head(lr);
+    const __th_1 = tail(lr);
+    const __th_2 = xaBeX64Emit([70n, 11n, 328n], __th_1);
+    const __th_3 = xaBeX64Emit([12n, 11n, 1n], __th_2);
+    const __th_4 = xaBeX64Emit([71n, 328n, 11n], __th_3);
+    const __th_5 = xaBeX64Emit([5n, "l", lsbf], __th_4);
+    const __th_6 = xaBeX64EmitCold([0n, lsbf], __th_5);
+    const __th_7 = xaBeX64EmitCold([9n, "rt_sandbox_fuel_err"], __th_6);
+    return xaBeX64EmitCold([75n], __th_7);
+  }
+}
+
+/**
+ * Emit the function entry label(s), gs:[504] stack overflow guard (unless noguard), the sandbox frame-size cap and
+ * fuel tick (sandbox JIT units), counted/uncounted/frameless frame setup, callee-root saves, and optional profiler hook.
  */
 export function xaBeX64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguardP: unknown, fr: unknown, st: unknown): unknown {
   const countedP = xaBeX64FrCountedP(fr);
@@ -2563,13 +2596,16 @@ export function xaBeX64EmitPrologueOpts(fnLbl: unknown, aliases: unknown, noguar
   const savedRoots = xaBeX64FrSavedRoots(fr);
   const kRoots = xaListLen(savedRoots);
   const rawSub = xaBeX64FrRawSub(fr);
+  const sbP = ((!al_truthy(noguardP)) ? xaCmodSandboxP(nth(2n, st)) : null);
+  const _sbFchk = ((al_truthy(sbP) && (xaBeX64FrTotBytes(fr) > 32768n)) ? (() => { throw new Error("Sandbox frame size limit exceeded"); })() : true);
   const st0 = xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([0n, fnLbl], st));
-  const st1 = (al_truthy(noguardP) ? st0 : (() => {
+  const st1a = (al_truthy(noguardP) ? st0 : (() => {
   const __th_1 = st0;
   const __th_2 = xaBeX64Emit([70n, 11n, 504n], __th_1);
   const __th_3 = xaBeX64Emit([22n, 4n, 11n], __th_2);
   return xaBeX64Emit([5n, "be", "rt_sb_stack_err"], __th_3);
 })());
+  const st1 = (al_truthy(sbP) ? xaBeX64EmitSbFuel(st1a) : st1a);
   if (al_truthy(framelessP)) {
     return st1;
   } else if (al_truthy(countedP)) {
@@ -8795,7 +8831,10 @@ export function xaBeX64NormTermBjoin(term: unknown, bjoinM: unknown): unknown {
   }
 }
 
-/** Emit all blocks in hot-before-cold order with 16B loop-header alignment, handler entries, and cmp+br fusion. */
+/**
+ * Emit all blocks in hot-before-cold order with 16B loop-header alignment, sandbox loop-header fuel ticks, handler
+ * entries, and cmp+br fusion.
+ */
 export function xaBeX64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
   if ((ord === null)) {
     return st;
@@ -8813,8 +8852,10 @@ export function xaBeX64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
     const lhAlignP = (al_eq(alignRecord, sym("body")) ? true : ((alignRecord === null) ? ((!(bid === 0n)) ? (pairp(battrs) ? xaAirVHasAttrP(battrs, "loop-header") : null) : null) : null));
     const stAl = (al_truthy(lhAlignP) ? xaBeX64Emit([51n], st) : st);
     const st0 = xaBeX64Emit([0n, blbl], stAl);
+    const lhTickP = (al_truthy(xaCmodSandboxP(nth(2n, st0))) ? (pairp(battrs) ? (al_truthy(xaAirVHasAttrP(battrs, "loop-header")) ? al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airFn), "noguard"))))) : null) : null) : null);
+    const st0b = (al_truthy(lhTickP) ? xaBeX64EmitSbFuelLoop(xaBeX64FrFramelessP(al_at(ctx, 4n)), st0) : st0);
     const handlerP = (pairp(battrs) ? xaAirVHasAttrP(battrs, "handler") : null);
-    const st1 = (al_truthy(handlerP) ? xaBeX64EmitHandlerEntry(blk, ctx, st0) : st0);
+    const st1 = (al_truthy(handlerP) ? xaBeX64EmitHandlerEntry(blk, ctx, st0b) : st0b);
     const insts = xaAirBlkInsts(blk);
     const ni = xaAirVNinsts(insts);
     const origTerm = xaAirBlkTerm(blk);
@@ -10214,6 +10255,399 @@ export function xaBeX64CompileMod(airLMod: unknown, fnLblMap: unknown, cmod: unk
   return xaBeX64CompileModOpts(airLMod, fnLblMap, cmod, fastRaP, null);
 }
 
+/** Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist. */
+export function xaBeX64JitExtTbl(symalist: unknown, tbl: unknown): unknown {
+  if ((symalist === null)) {
+    return tbl;
+  } else {
+    const ent = head(symalist);
+    return xaBeX64JitExtTbl(tail(symalist), mapPut(tbl, head(ent), tail(ent)));
+  }
+}
+
+/**
+ * Seed the assembler's global label table with host symbols not shadowed by a unit-local label, so a forward
+ * reference to a local definition can never be pre-bound to a same-named runtime address.
+ */
+export function xaBeX64JitSeedTbl(symalist: unknown, localLbls: unknown, tbl: unknown): unknown {
+  if ((symalist === null)) {
+    return tbl;
+  } else {
+    const ent = head(symalist);
+    return xaBeX64JitSeedTbl(tail(symalist), localLbls, (localLbls.has(head(ent)) ? tbl : xaLblPut(head(ent), tail(ent), tbl)));
+  }
+}
+
+/** Look up an external host symbol address, failing closed on names missing from `rt_jit_symtab`. */
+export function xaBeX64JitLookupExt(sym_2: unknown, extTbl: unknown): unknown {
+  const hit = extTbl.get(sym_2);
+  if ((hit === null)) {
+    throw new Error(("Unknown x86-64 JIT symbol: " + String(sym_2)));
+  } else {
+    return hit;
+  }
+}
+
+/**
+ * True iff a rel32/RIP-relative reference from anywhere inside the 32 MiB (+64 KiB) JIT buffer at `jitvbase`
+ * reaches `addr` without signed 32-bit displacement overflow.
+ */
+export function xaBeX64JitRel32SafeP(addr: unknown, jitvbase: unknown): unknown {
+  return (al_bool(((addr - (jitvbase + 33619968n)) >= -2147483648n)) && al_bool(((addr - jitvbase) <= 2147483647n)));
+}
+
+/** Record every string label defined in a normalized IR/data list (numeric labels stay function-local). */
+export function xaBeX64JitCollectLbls(insts: unknown, tbl: unknown): unknown {
+  if ((insts === null)) {
+    return tbl;
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) && (head(ins) === 0n) && stringp(nth(1n, ins)))) {
+      return xaBeX64JitCollectLbls(tail(insts), mapPut(tbl, nth(1n, ins), true));
+    } else {
+      return xaBeX64JitCollectLbls(tail(insts), tbl);
+    }
+  }
+}
+
+/** Record the string labels of every normalized function IR in `irs`. */
+export function xaBeX64JitCollectIrsLbls(irs: unknown, tbl: unknown): unknown {
+  if ((irs === null)) {
+    return tbl;
+  } else {
+    return xaBeX64JitCollectIrsLbls(tail(irs), xaBeX64JitCollectLbls(head(irs), tbl));
+  }
+}
+
+/** Normalize every function IR in `irs` to numeric opcodes, preserving order. */
+export function xaBeX64JitNormIrs(irs: unknown, acc: unknown): unknown {
+  if ((irs === null)) {
+    return reverse(acc);
+  } else {
+    return xaBeX64JitNormIrs(tail(irs), cons(xaNormInsts(head(irs)), acc));
+  }
+}
+
+/** External target of a label operand: a string label not defined by the unit itself, else nil. */
+export function xaBeX64JitExtTarget(lbl: unknown, localLbls: unknown): unknown {
+  if ((stringp(lbl) && (!localLbls.has(lbl)))) {
+    return lbl;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Clear the hot and cold code accumulators of an xa-cmod. Plain functions stand in for `xa-cmod-upd` here: that
+ * macro is defined in a later module, which the single-pass Stage-0 VM cannot expand inside this file.
+ */
+export function xaBeX64CmodResetCode(mod: unknown): unknown {
+  return cons(null, cons(null, tail(tail(mod))));
+}
+
+/** Clear only the hot code accumulator of an xa-cmod, keeping its cold code, id counter, and metadata. */
+export function xaBeX64CmodResetHot(mod: unknown): unknown {
+  return cons(null, tail(mod));
+}
+
+/** Set the pure flag (metadata slot 20) and `xcmo2` (slot 21) of an xa-cmod, as for sandboxed JIT modules. */
+export function xaBeX64CmodSetPureO2(mod: unknown, o2val: unknown): unknown {
+  return xaCmodWithV(mod, mapPut(mapPut(tail(tail(tail(mod))), 20n, true), 21n, o2val));
+}
+
+/** First veneer id at or after `id` whose `.Ljit_ven_<id>` label collides with no unit-local or external label. */
+export function xaBeX64JitFreeVenId(id: unknown, localLbls: unknown, extTbl: unknown): unknown {
+  const vlbl = (".Ljit_ven_" + String(id));
+  if ((localLbls.has(vlbl) || extTbl.has(vlbl))) {
+    return xaBeX64JitFreeVenId(al_wrap((id + 1n)), localLbls, extTbl);
+  } else {
+    return id;
+  }
+}
+
+/**
+ * Return (label next-id ven-map ven-rev) for the deduplicated register-free far veneer
+ * `jmp qword ptr [rip + 2]; ud2; .quad addr` (`FF 25 02 00 00 00 0F 0B` = 796855659068007935 LE + 8-byte addr).
+ * Preserves every GPR (including r11 live into rt_tail_guard / rt_tail_guard_chk), flags, and stack.
+ */
+export function xaBeX64JitAddVeneer(sym_2: unknown, jc: unknown, nextId: unknown, venMap: unknown, venRev: unknown): unknown {
+  const hit = venMap.get(sym_2);
+  if ((!(hit === null))) {
+    return [hit, nextId, venMap, venRev];
+  } else {
+    const addr = xaBeX64JitLookupExt(sym_2, nth(1n, jc));
+    const vid = xaBeX64JitFreeVenId(nextId, nth(0n, jc), nth(1n, jc));
+    const vlbl = (".Ljit_ven_" + String(vid));
+    const venRev2 = cons([46n, addr], cons([46n, 796855659068007935n], cons([0n, vlbl], venRev)));
+    return [vlbl, al_wrap((vid + 1n)), mapPut(venMap, sym_2, vlbl), venRev2];
+  }
+}
+
+/**
+ * Rewrite one branch (`op`/`cc` prefix + external `ext`) as a rel32 form when near, else through a far veneer;
+ * short rel8 forms are widened since external targets are never within rel8 range.
+ */
+export function xaBeX64JitRwBranch(wop: unknown, cc: unknown, ext: unknown, jc: unknown, nextId: unknown, venMap: unknown, venRev: unknown, acc: unknown): unknown {
+  const addr = xaBeX64JitLookupExt(ext, nth(1n, jc));
+  if (al_truthy(xaBeX64JitRel32SafeP(addr, nth(2n, jc)))) {
+    return [cons(((cc === null) ? [wop, ext] : [wop, cc, ext]), acc), nextId, venMap, venRev];
+  } else {
+    const vr = xaBeX64JitAddVeneer(ext, jc, nextId, venMap, venRev);
+    const vlbl = nth(0n, vr);
+    return [cons(((cc === null) ? [wop, vlbl] : [wop, cc, vlbl]), acc), nth(1n, vr), nth(2n, vr), nth(3n, vr)];
+  }
+}
+
+/**
+ * Rewrite one normalized instruction against the JIT link context `jc` = (local-lbls ext-tbl jitvbase), returning
+ * (acc next-id ven-map ven-rev): far `lea-rip`/`mov-rrip` become `movabs` (+ load), far `mov-ripr` stores go
+ * through r11, and external `quad-label` words become absolute quads.
+ */
+export function xaBeX64JitRwIns(ins: unknown, jc: unknown, nextId: unknown, venMap: unknown, venRev: unknown, acc: unknown): unknown {
+  const op = head(ins);
+  const localLbls = nth(0n, jc);
+  const extTbl = nth(1n, jc);
+  const jitvbase = nth(2n, jc);
+  if (((op === 7n) || (op === 8n) || (op === 9n))) {
+    const ext = xaBeX64JitExtTarget(nth(1n, ins), localLbls);
+    if ((ext === null)) {
+      return [cons(ins, acc), nextId, venMap, venRev];
+    } else {
+      return xaBeX64JitRwBranch(((op === 9n) ? 9n : 7n), null, ext, jc, nextId, venMap, venRev, acc);
+    }
+  } else if (((op === 5n) || (op === 6n))) {
+    const ext = xaBeX64JitExtTarget(nth(2n, ins), localLbls);
+    if ((ext === null)) {
+      return [cons(ins, acc), nextId, venMap, venRev];
+    } else {
+      return xaBeX64JitRwBranch(5n, nth(1n, ins), ext, jc, nextId, venMap, venRev, acc);
+    }
+  } else if (((op === 15n) || (op === 16n))) {
+    const ext = xaBeX64JitExtTarget(nth(2n, ins), localLbls);
+    if ((ext === null)) {
+      return [cons(ins, acc), nextId, venMap, venRev];
+    } else {
+      const addr = xaBeX64JitLookupExt(ext, extTbl);
+      const reg = nth(1n, ins);
+      if (al_truthy(xaBeX64JitRel32SafeP(addr, jitvbase))) {
+        return [cons(ins, acc), nextId, venMap, venRev];
+      } else if ((op === 15n)) {
+        return [cons([4n, reg, addr], acc), nextId, venMap, venRev];
+      } else {
+        return [cons([2n, reg, reg, 0n], cons([4n, reg, addr], acc)), nextId, venMap, venRev];
+      }
+    }
+  } else if ((op === 17n)) {
+    const ext = xaBeX64JitExtTarget(nth(1n, ins), localLbls);
+    if ((ext === null)) {
+      return [cons(ins, acc), nextId, venMap, venRev];
+    } else {
+      const addr = xaBeX64JitLookupExt(ext, extTbl);
+      const reg = nth(2n, ins);
+      if (al_truthy(xaBeX64JitRel32SafeP(addr, jitvbase))) {
+        return [cons(ins, acc), nextId, venMap, venRev];
+      } else if ((reg === 11n)) {
+        throw new Error("x86-64 JIT far mov-ripr from r11 unsupported");
+      } else {
+        return [cons([3n, 11n, 0n, reg], cons([4n, 11n, addr], acc)), nextId, venMap, venRev];
+      }
+    }
+  } else if ((op === 47n)) {
+    const ext = xaBeX64JitExtTarget(nth(1n, ins), localLbls);
+    if ((ext === null)) {
+      return [cons(ins, acc), nextId, venMap, venRev];
+    } else {
+      return [cons([46n, xaBeX64JitLookupExt(ext, extTbl)], acc), nextId, venMap, venRev];
+    }
+  } else {
+    return [cons(ins, acc), nextId, venMap, venRev];
+  }
+}
+
+/** Rewrite one normalized function IR's external references, returning (insts next-id ven-map ven-rev). */
+export function xaBeX64JitRwLoop(insts: unknown, jc: unknown, nextId: unknown, venMap: unknown, venRev: unknown, acc: unknown): unknown {
+  if ((insts === null)) {
+    return [reverse(acc), nextId, venMap, venRev];
+  } else {
+    const r = xaBeX64JitRwIns(head(insts), jc, nextId, venMap, venRev, acc);
+    return xaBeX64JitRwLoop(tail(insts), jc, nth(1n, r), nth(2n, r), nth(3n, r), nth(0n, r));
+  }
+}
+
+/** Resolve external `quad-label` words in JIT data to absolute host addresses (all data references are absolute). */
+export function xaBeX64JitRewriteData(dforms: unknown, localLbls: unknown, extTbl: unknown, acc: unknown): unknown {
+  if ((dforms === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(dforms);
+    const ext = ((head(ins) === 47n) ? xaBeX64JitExtTarget(nth(1n, ins), localLbls) : null);
+    return xaBeX64JitRewriteData(tail(dforms), localLbls, extTbl, cons(((ext === null) ? ins : [46n, xaBeX64JitLookupExt(ext, extTbl)]), acc));
+  }
+}
+
+/**
+ * Rewrite and stream each function IR into `sst` (per-function numeric label scopes), threading veneer state;
+ * returns (sst next-id ven-map ven-rev).
+ */
+export function xaBeX64JitStreamIrs(irs: unknown, jc: unknown, nextId: unknown, venMap: unknown, venRev: unknown, sst: unknown): unknown {
+  if ((irs === null)) {
+    return [sst, nextId, venMap, venRev];
+  } else {
+    const rw = xaBeX64JitRwLoop(head(irs), jc, nextId, venMap, venRev, null);
+    return xaBeX64JitStreamIrs(tail(irs), jc, nth(1n, rw), nth(2n, rw), nth(3n, rw), xaStreamAddFnIr(nth(0n, rw), nth(2n, jc), sst));
+  }
+}
+
+/**
+ * Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
+ * `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+ */
+export function xaBeX64EmitJit(uIrs: unknown, initIr: unknown, topIrs: unknown, udata: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  const uN = xaBeX64JitNormIrs(uIrs, null);
+  const initN = xaNormInsts(initIr);
+  const topN = xaBeX64JitNormIrs(topIrs, null);
+  const udataN = xaNormInsts(udata);
+  const localLbls = (() => {
+  const __th_1 = new Map();
+  const __th_2 = xaBeX64JitCollectIrsLbls(uN, __th_1);
+  const __th_3 = xaBeX64JitCollectLbls(initN, __th_2);
+  const __th_4 = xaBeX64JitCollectIrsLbls(topN, __th_3);
+  return xaBeX64JitCollectLbls(udataN, __th_4);
+})();
+  const extTbl = xaBeX64JitExtTbl(symalist, new Map());
+  const jc = [localLbls, extTbl, jitvbase];
+  const sst0 = xaStreamNew(0n, xaBeX64JitSeedTbl(symalist, localLbls, null));
+  const r1 = xaBeX64JitStreamIrs(uN, jc, 0n, new Map(), null, sst0);
+  const r2 = xaBeX64JitStreamIrs([initN], jc, nth(1n, r1), nth(2n, r1), nth(3n, r1), nth(0n, r1));
+  const r3 = xaBeX64JitStreamIrs(topN, jc, nth(1n, r2), nth(2n, r2), nth(3n, r2), nth(0n, r2));
+  const venRev = nth(3n, r3);
+  const sst4 = ((venRev === null) ? nth(0n, r3) : xaStreamAddIr(reverse(venRev), jitvbase, nth(0n, r3)));
+  return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN, localLbls, extTbl, null), jitvbase);
+}
+
+/**
+ * Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
+ * symbol/bigint/quote init, then a call to the post-init top-level function (no standalone const freeze or
+ * sandbox-worker skip: those belong to the host binary); returns (cmod . peepholed-ir).
+ */
+export function xaBeX64JitInitProgramIr(cmod: unknown, topFn: unknown, fnLblMap: unknown): unknown {
+  const initregs = [3n, 14n, 15n];
+  const ctx0 = makeXaFnctx("", "", null, null, 0n, 0n, null, null, null, null, null, initregs, 0n, null);
+  const qmod0 = xaBeX64CmodResetCode(cmod);
+  const rq = xaInitQuotesLoop(reverse(xaCmodXcmquos(qmod0)), ctx0, qmod0);
+  const qmod1 = tail(rq);
+  const quocode = reverse(xaCmodXcmcode(qmod1));
+  const smod2 = xaBeX64CmodResetHot(qmod1);
+  const objpfx = xaCmodXcmobjpfx(smod2);
+  const nslots0 = al_wrap((3n + xaFnctxXfcmaxslot(head(rq))));
+  const nslots = (((nslots0 & 1n) === 0n) ? al_wrap((nslots0 + 1n)) : nslots0);
+  const sbP = xaCmodSandboxP(smod2);
+  const _sbFchk = ((al_truthy(sbP) && (nslots > 4096n)) ? (() => { throw new Error("Sandbox frame size limit exceeded"); })() : true);
+  const b0 = xaAsm(null, label("xa_init_program"), movRgs(11n, 504n), addRi(11n, al_wrap((8n * al_wrap((((nslots > 4096n) ? 4096n : nslots) + 4n))))), cmpRr(4n, 11n), jcc("be", "rt_sb_stack_err"));
+  const b1 = (al_truthy(sbP) ? xaAsm(b0, movRgs(11n, 328n), subRi(11n, 1n), movGsr(328n, 11n), jcc("l", "rt_sandbox_fuel_err")) : b0);
+  const b2 = xaRtProWith(nslots, 0n, b1);
+  const b3 = xaInitSymsBuf(reverse(xaCmodXcmsymord(smod2)), objpfx, b2);
+  const b4 = xaInitBigsBuf(reverse(xaCmodXcmbigord(smod2)), objpfx, b3);
+  const b5 = xaRevPrepend(quocode, b4);
+  const b6 = ((xaCmodXcmtops(smod2) === null) ? b5 : xaAsm(b5, call(xaBeX64FnLbl(topFn, fnLblMap))));
+  const b7 = xaRtEpiOnto(b6);
+  return cons(smod2, xaPeepholeForMod(reverse(b7), smod2));
+}
+
+/**
+ * Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
+ * user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+ */
+export function xaBeX64JitCompileIrs(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, fastRaP: unknown, checkP: unknown, o2PeepP: unknown, target: unknown, acc: unknown): unknown {
+  if ((funcs === null)) {
+    return cons(reverse(acc), cmod);
+  } else {
+    const res = xaBeX64CompileFnWithTgt(head(funcs), fnLblMap, dataMap, cmod, fastRaP, checkP, target);
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const cmod1 = xaBeX64CmodResetHot(nth(1n, payload));
+      const ir = nth(0n, payload);
+      const opt = (al_truthy(o2PeepP) ? xaPeepholeO2(ir) : xaPeepholeForMod(ir, cmod1));
+      return xaBeX64JitCompileIrs(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, o2PeepP, target, cons(opt, acc));
+    }
+  }
+}
+
+/**
+ * Lower a prepared cmod through AIR (full H/L optimization, or verify-only with fast RA and post-RA checks for
+ * sandboxes) to x86-64 and link a W^X JIT package; the top-level function and its lifted lambdas are split past
+ * `xa_init_program` exactly like the AOT layout so top-level quotes and backtraces behave identically.
+ */
+export function xaBeX64CompileJitFromCmod(cmod0: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["jit", true, null]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hfuncs0 = xaAirModFuncs(hmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
+  const dataMap = xaAirBuildDataMapLoop(xaAirModData(hmod), new Map());
+  const sb = al_bool((!(xaCmodSandboxP(cmod0b) === null)));
+  const lmod = (al_truthy(sb) ? xaAirOptVerifyHmod(true, hmod) : xaAirOptCompileHmod(null, hmod));
+  const target = xaAirRaTargetX64();
+  const fSp = xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const upr = xaBeX64JitCompileIrs(head(fSp), fnLblMap, dataMap, cmod0b, sb, sb, al_bool((!al_truthy(sb))), target, null);
+  const tpr = xaBeX64JitCompileIrs(tail(fSp), fnLblMap, dataMap, tail(upr), sb, sb, null, target, null);
+  const ipr = xaBeX64JitInitProgramIr(tail(tpr), topFn, fnLblMap);
+  return xaBeX64EmitJit(head(upr), tail(ipr), head(tpr), xaBuildUserData(head(ipr)), symalist, jitvbase);
+}
+
+/**
+ * Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+ * AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+ */
+/** @caps (!jit !io !try) */
+export function xaBeX64CompileJit(forms: unknown, symalist: unknown, jitvbase: unknown): unknown {
+  const uforms = xaExpandUserMacros(forms);
+  const mforms = xaPrepFormsWith(uforms, xaFormsUseStdP([uforms]));
+  const noTc = xaCliNoTypecheckP();
+  const mod0a = xaCmodNew();
+  const mod0 = (al_truthy(noTc) ? xaCmodSetO2(mod0a, [null, null, null, xaCflagsWithNoTc(null, true)]) : mod0a);
+  const mod1 = xaScanTopLoopPre(mforms, mod0);
+  const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
+  const mod1f = xaInferFixparams(mod1s);
+  const mod1ty = xaInferTypesMod(mod1f);
+  return xaBeX64CompileJitFromCmod(mod1ty, symalist, jitvbase);
+}
+
+/**
+ * Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
+ * compiles untrusted forms into a fuel-ticked x86-64 AIR W^X JIT package.
+ */
+/** @caps !io */
+export function xaBeX64CompileJitSandbox(forms0: unknown, symalist: unknown, jitvbase: unknown, caps: unknown): unknown {
+  const forms = xaNormVecLits(forms0);
+  const _dchk = xaSbxCheckDepth(forms);
+  const _chk = xaCheckNoInternalOps(forms);
+  const _pchk = xaCheckPureSyntax(forms);
+  const _sbok = xaSbValidateAst(forms);
+  const _nchk = xaModChkNestedModimp(forms);
+  const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModules(forms) : forms);
+  const _nomac = (al_truthy(xaUmacHasDefmacroP(mforms)) ? (() => { throw new Error("defmacro is not supported inside xa-jit-sandbox; pre-expand macros first"); })() : true);
+  const expanded = xaExpandMacrosLim(mforms, 20000n);
+  const _dchk2 = xaSbxCheckDepth(expanded);
+  const _nstd = xaSbCheckNoStdRedef(expanded);
+  const pforms = xaAppendFast(xaPrepStdForms(expanded), expanded);
+  const cspec = xaSandboxCapsSpec(caps);
+  const cf = xaCflagsWithNoTc([null, cspec, true], xaCliNoTypecheckDirectP());
+  const mod0a = xaCmodNew();
+  const mod0 = xaBeX64CmodSetPureO2(mod0a, [null, null, null, cf]);
+  const mod1 = xaScanTopLoop(pforms, mod0);
+  const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true));
+  const mod1s = xaShakeMod(mod1u, null);
+  const mod1c = xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true));
+  const mod1f = xaInferFixparams(mod1c);
+  const mod1ty = xaInferTypesMod(mod1f);
+  return xaBeX64CompileJitFromCmod(mod1ty, symalist, jitvbase);
+}
+
 /** Re-run the post-emission IR checker across every compiled function in a selftest module. */
 export function xaBeX64CheckAllFnsIr(fnIrs: unknown, fns: unknown): unknown {
   if ((fnIrs === null)) {
@@ -10390,6 +10824,93 @@ export function xaBeX64TailFrameSelftest(a64P: unknown): unknown {
   const fns = (al_truthy(head(parsed)) ? xaAirModFuncs(tail(parsed)) : (() => { throw new Error(("tail frame fixture: " + tail(parsed))); })());
   const target = (al_truthy(a64P) ? xaAirRaTargetA64() : xaAirRaTargetX64());
   return (al_truthy(xaBeX64TailFrameTestLoop(fns, target, a64P, null)) ? xaBeX64TailFrameTestLoop(fns, target, a64P, true) : null);
+}
+
+/** Selftest helper: collect the `jl` targets of every contiguous sandbox fuel tick (gs:[328] load, `sub 1`, store, `jl`). */
+export function xaBeX64IrFuelTickTgts(ir: unknown, acc: unknown): unknown {
+  if ((ir === null)) {
+    return reverse(acc);
+  } else if ((al_equal(head(ir), [70n, 11n, 328n]) && al_equal(nth(1n, ir), [12n, 11n, 1n]) && al_equal(nth(2n, ir), [71n, 328n, 11n]) && pairp(nth(3n, ir)) && (head(nth(3n, ir)) === 5n) && al_equal(nth(1n, nth(3n, ir)), "l"))) {
+    return xaBeX64IrFuelTickTgts(tail(ir), cons(nth(2n, nth(3n, ir)), acc));
+  } else {
+    return xaBeX64IrFuelTickTgts(tail(ir), acc);
+  }
+}
+
+/** Selftest helper: true iff `ir` defines label `lbl` immediately followed by `call rt_sandbox_fuel_err; pause`. */
+export function xaBeX64IrHasFuelStubP(ir: unknown, lbl: unknown): unknown {
+  if ((ir === null)) {
+    return null;
+  } else if ((al_equal(head(ir), [0n, lbl]) && al_equal(nth(1n, ir), [9n, "rt_sandbox_fuel_err"]) && al_equal(nth(2n, ir), [75n]))) {
+    return true;
+  } else {
+    return xaBeX64IrHasFuelStubP(tail(ir), lbl);
+  }
+}
+
+/**
+ * Selftest helper: every loop-header tick target is a direct `rt_sandbox_fuel_err` (`cold-p` nil) or a local label
+ * whose cold stub CALLs it (`cold-p` t).
+ */
+export function xaBeX64FuelLoopTgtsOkP(ir: unknown, tgts: unknown, coldP: unknown): unknown {
+  if ((tgts === null)) {
+    return true;
+  } else if (al_truthy((al_truthy(coldP) ? (numberp(head(tgts)) ? xaBeX64IrHasFuelStubP(ir, head(tgts)) : null) : al_equal(head(tgts), "rt_sandbox_fuel_err")))) {
+    return xaBeX64FuelLoopTgtsOkP(ir, tail(tgts), coldP);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Selftest helper: true iff `ir` carries exactly one direct prologue fuel tick followed by `n-loop` loop-header ticks
+ * of the expected kind (direct `jl` when frameless, cold CALL stub when framed).
+ */
+export function xaBeX64FuelTicksOkP(ir: unknown, nLoop: unknown, coldP: unknown): unknown {
+  const tgts = xaBeX64IrFuelTickTgts(ir, null);
+  return ((xaListLen(tgts) === al_wrap((1n + nLoop))) ? (al_equal(head(tgts), "rt_sandbox_fuel_err") ? xaBeX64FuelLoopTgtsOkP(ir, tail(tgts), coldP) : null) : null);
+}
+
+/** Selftest helper: true iff `ir` references the sandbox fuel trap anywhere (it must not in non-sandbox code). */
+export function xaBeX64IrRefsFuelP(ir: unknown): unknown {
+  return al_or(xaBeX64IrHasExactOpP(ir, [5n, "l", "rt_sandbox_fuel_err"]), () => al_or(xaBeX64IrHasExactOpP(ir, [9n, "rt_sandbox_fuel_err"]), () => al_bool((!(xaBeX64IrFuelTickTgts(ir, null) === null)))));
+}
+
+/**
+ * Selftest for the M6 x86-64 AIR JIT: sandbox prologue/loop-header fuel ticks (direct `jl` in frameless bodies,
+ * cold CALL stub in framed ones) that survive both peepholes and stay out of non-sandbox code, plus near/far
+ * external-reference rewriting, data relocation, and shadow-safe seeding. Returns t or a diagnostic list.
+ */
+export function xaBeX64JitSelftest(cmod0: unknown): unknown {
+  const pr = xaAirParseStr("(air-module jit_sb_x64\n                  (func jsb_framed ((n i64) (f f64)) -> (i64)\n                    (attrs (effects read write alloc move hp trap div) (caps))\n                    (block entry ((n i64) (f f64))\n                      (jump (lh n)))\n                    (block lh ((k i64)) (attrs loop-header)\n                      (= (s val) (call.rt (sym rt_f64_to_str_raw) f))\n                      (= (k1 i64) (l.sub k (i 1)))\n                      (= (done b1) (l.eq k1 (i 0)))\n                      (br done (ex k1) (lh k1)))\n                    (block ex ((res i64))\n                      (ret res)))\n                  (func jsb_leaf ((x i64)) -> (i64)\n                    (attrs (effects div) (caps))\n                    (block entry ((x i64))\n                      (jump (lh2 x)))\n                    (block lh2 ((k i64)) (attrs loop-header)\n                      (= (k1 i64) (l.sub k (i 1)))\n                      (= (done b1) (l.eq k1 (i 0)))\n                      (br done (ex2 k1) (lh2 k1)))\n                    (block ex2 ((res i64))\n                      (ret res))))");
+  const amod = (al_truthy(head(pr)) ? tail(pr) : null);
+  const sbCmod = xaBeX64CmodSetPureO2(cmod0, [null, null, null, [null, null, true]]);
+  const faRes = ((amod === null) ? xaAirErr("jit parse") : xaBeX64CompileMod(amod, new Map(), sbCmod, true));
+  const fuRes = ((amod === null) ? xaAirErr("jit parse") : xaBeX64CompileMod(amod, new Map(), sbCmod, null));
+  const plRes = ((amod === null) ? xaAirErr("jit parse") : xaBeX64CompileMod(amod, new Map(), cmod0, null));
+  const faIrs = (al_truthy(xaAirErrP(faRes)) ? null : nth(0n, tail(faRes)));
+  const fuIrs = (al_truthy(xaAirErrP(fuRes)) ? null : nth(0n, tail(fuRes)));
+  const plIrs = (al_truthy(xaAirErrP(plRes)) ? null : nth(0n, tail(plRes)));
+  const frIr = nth(0n, faIrs);
+  const lfIr = nth(1n, fuIrs);
+  const fuelOk = ((!al_truthy(xaAirErrP(faRes))) ? ((!al_truthy(xaAirErrP(fuRes))) ? ((!al_truthy(xaAirErrP(plRes))) ? (al_truthy(xaBeX64IrHasExactOpP(frIr, [18n, 5n])) ? (al_truthy(xaBeX64FuelTicksOkP(frIr, 1n, true)) ? (al_truthy(xaBeX64FuelTicksOkP(xaPeepholeForMod(frIr, sbCmod), 1n, true)) ? (al_truthy(xaBeX64FuelTicksOkP(xaPeepholeO2(frIr), 1n, true)) ? ((!(al_truthy(xaBeX64IrHasExactOpP(lfIr, [18n, 5n])))) ? (al_truthy(xaBeX64FuelTicksOkP(lfIr, 1n, null)) ? (al_truthy(xaBeX64FuelTicksOkP(xaPeepholeForMod(lfIr, sbCmod), 1n, null)) ? (al_truthy(xaBeX64FuelTicksOkP(xaPeepholeO2(lfIr), 1n, null)) ? (al_bool((!(al_truthy(xaBeX64IrHasExactOpP(lfIr, [9n, "rt_sandbox_fuel_err"]))))) && (al_bool((!(al_truthy(xaBeX64IrRefsFuelP(nth(0n, plIrs)))))) && al_bool((!(al_truthy(xaBeX64IrRefsFuelP(nth(1n, plIrs)))))))) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const ext = xaBeX64JitExtTbl([cons("rt_alloc", 4200000n), cons("rt_val_t", 4204096n), cons("rt_clo_x", 4208192n)], new Map());
+  const lcl = mapPut(new Map(), "xfn_f", true);
+  const src = [[0n, "xfn_f"], [9n, "rt_alloc"], [6n, "e", "rt_alloc"], [8n, "rt_alloc"], [16n, 0n, "rt_val_t"], [15n, 1n, "rt_clo_x"], [17n, "rt_val_t", 2n], [9n, "xfn_f"], [21n]];
+  const far = xaBeX64JitRwLoop(src, [lcl, ext, 139637976727552n], 0n, new Map(), null, null);
+  const near = xaBeX64JitRwLoop(src, [lcl, ext, 134217728n], 0n, new Map(), null, null);
+  const rwOk = (al_equal(nth(0n, far), [[0n, "xfn_f"], [9n, ".Ljit_ven_0"], [5n, "e", ".Ljit_ven_0"], [7n, ".Ljit_ven_0"], [4n, 0n, 4204096n], [2n, 0n, 0n, 0n], [4n, 1n, 4208192n], [4n, 11n, 4204096n], [3n, 11n, 0n, 2n], [9n, "xfn_f"], [21n]]) ? ((nth(1n, far) === 1n) ? (al_equal(reverse(nth(3n, far)), [[0n, ".Ljit_ven_0"], [46n, 796855659068007935n], [46n, 4200000n]]) ? (al_equal(nth(0n, near), [[0n, "xfn_f"], [9n, "rt_alloc"], [5n, "e", "rt_alloc"], [7n, "rt_alloc"], [16n, 0n, "rt_val_t"], [15n, 1n, "rt_clo_x"], [17n, "rt_val_t", 2n], [9n, "xfn_f"], [21n]]) ? ((nth(3n, near) === null) ? (al_equal(xaBeX64JitRewriteData([[47n, "rt_clo_x"], [47n, "xfn_f"], [46n, 5n]], lcl, ext, null), [[46n, 4208192n], [47n, "xfn_f"], [46n, 5n]]) ? (al_truthy((() => {
+  const seed = xaBeX64JitSeedTbl([cons("xfn_f", 1n), cons("rt_alloc", 4200000n)], lcl, null);
+  return (al_equal(seed.get("rt_alloc"), 4200000n) && al_bool((!seed.has("xfn_f"))));
+})()) ? (al_truthy((() => {
+  const cv = xaBeX64JitRwLoop([[9n, "rt_alloc"], [9n, ".Ljit_ven_0"]], [mapPut(lcl, ".Ljit_ven_0", true), ext, 139637976727552n], 0n, new Map(), null, null);
+  return (al_equal(nth(0n, cv), [[9n, ".Ljit_ven_1"], [9n, ".Ljit_ven_0"]]) && (al_bool((nth(1n, cv) === 2n)) && al_equal(reverse(nth(3n, cv)), [[0n, ".Ljit_ven_1"], [46n, 796855659068007935n], [46n, 4200000n]])));
+})()) ? (al_truthy(xaBeX64JitRel32SafeP((134217728n + 2147483647n), 134217728n)) ? ((!(al_truthy(xaBeX64JitRel32SafeP((134217728n + 2147483648n), 134217728n)))) ? (al_truthy(xaBeX64JitRel32SafeP(((134217728n + 33619968n) - 2147483648n), 134217728n)) ? al_bool((!(al_truthy(xaBeX64JitRel32SafeP(((134217728n + 33619968n) - 2147483649n), 134217728n))))) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  if ((al_truthy(fuelOk) && al_truthy(rwOk))) {
+    return true;
+  } else {
+    return [sym("fuel"), fuelOk, sym("errs"), [(al_truthy(xaAirErrP(faRes)) ? tail(faRes) : true), (al_truthy(xaAirErrP(fuRes)) ? tail(fuRes) : true), (al_truthy(xaAirErrP(plRes)) ? tail(plRes) : true)], sym("framed"), xaBeX64IrFuelTickTgts(frIr, null), sym("leaf"), [xaBeX64IrHasExactOpP(lfIr, [18n, 5n]), xaBeX64IrFuelTickTgts(lfIr, null)], sym("rw"), rwOk, sym("far"), nth(0n, far)];
+  }
 }
 
 /**
@@ -10610,11 +11131,13 @@ export function xaBeX64Selftest(): unknown {
   const sxSpLd = reverse(nth(0n, xaBeX64EmitLoadx(cons(sym("gpr"), 2n), [[sym("imm-type"), "i64"], [sym("var"), "b"], [sym("var"), "i"], [sym("imm-i"), 8n], [sym("imm-i"), 16n]], "i64", sxSpLm, sxSpVm, sxSpFr, new Map(), [null, null, cmod0])));
   const advOk = ((!al_truthy(xaAirErrP(bjRes))) ? (al_truthy(xaBeX64IrHasOpP(bjIr, 140n)) ? (al_truthy(biAndOk) ? (al_truthy(biBjOk) ? (al_equal(zeroLive, liveFlags) ? (al_equal(zeroJump, cons([163n, 8n, 8n], tail(jumpDead))) ? (al_equal(zeroDead, [[163n, 8n, 8n], [1n, 3n, 2n], [28n, 8n, 8n], [21n]]) ? (al_truthy(xaBeX64IrHasExactOpP(zeroThroughO2, [4n, 11n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(testThroughO2, [28n, 6n, 6n])) ? (al_equal(leaCopy, [[14n, 2n, 2n, 8n], [14n, 11n, 2n, 8n], [21n]]) ? (al_equal(leaLive, xaBeX64PeepRun(leaLive, cons(new Map(), new Map()), -1000000000n, null, null, null, null, null, null)) ? (al_truthy(xaBeX64IrHasExactOpP(flPeep, [28n, 0n, 0n])) ? (al_truthy(xaBeX64IrHasExactOpP(pInv, [5n, "ne", 20n])) ? ((!(al_truthy(xaBeX64IrHasOpP(pInv, 7n)))) ? ((!(al_truthy(xaBeX64IrHasExactOpP(pDmv, [1n, 3n, 11n])))) ? (al_truthy(xaBeX64IrHasExactOpP(pDmv, [163n, 1n, 1n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [11n, 0n, 23n])) ? (al_truthy(xaBeX64IrHasExactOpP(pAdd, [2n, 1n, 3n, 11n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpSt, [43n, 0n, 11n, 2n, 16n])) ? ((xaListLen(sxSpSt) === 2n) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [2n, 11n, 5n, -16n])) ? (al_truthy(xaBeX64IrHasExactOpP(sxSpLd, [44n, 2n, 0n, 11n, 16n])) ? al_bool((xaListLen(sxSpLd) === 2n)) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   const rawOk = (al_truthy(xaBeX64RawStrAlignOkP(24n)) ? xaBeX64BcloAlignOkP() : null);
-  const allOk = (al_truthy(abiOk) ? (al_truthy(parsedOk) ? (al_truthy(fullOk) ? (al_truthy(fastOk) ? (al_truthy(m3Checks) ? (al_truthy(peepOk) ? (al_truthy(vbOk) ? (al_truthy(csOk) ? (al_truthy(parLblOk) ? (al_truthy(negOk) ? (al_truthy(h2Ok) ? (al_truthy(selfCountedOk) ? (al_truthy(privOk) ? (al_truthy(m4bOk) ? (al_truthy(shOk) ? (al_truthy(limOk) ? (al_truthy(sxOk) ? (al_truthy(r3Ok) ? (al_truthy(r4eOk) ? (al_truthy(r5Ok) ? (al_truthy(advOk) ? rawOk : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
+  const jitRes = xaBeX64JitSelftest(cmod0);
+  const jitOk = al_eq(jitRes, true);
+  const allOk = (al_truthy(abiOk) ? (al_truthy(parsedOk) ? (al_truthy(fullOk) ? (al_truthy(fastOk) ? (al_truthy(m3Checks) ? (al_truthy(peepOk) ? (al_truthy(vbOk) ? (al_truthy(csOk) ? (al_truthy(parLblOk) ? (al_truthy(negOk) ? (al_truthy(h2Ok) ? (al_truthy(selfCountedOk) ? (al_truthy(privOk) ? (al_truthy(m4bOk) ? (al_truthy(shOk) ? (al_truthy(limOk) ? (al_truthy(sxOk) ? (al_truthy(r3Ok) ? (al_truthy(r4eOk) ? (al_truthy(r5Ok) ? (al_truthy(advOk) ? (al_truthy(rawOk) ? jitOk : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null);
   if (al_truthy(allOk)) {
-    return xaAirOk([sym("abi"), abiOk, sym("full"), fullOk, sym("fast"), fastOk, sym("m3"), m3Checks, sym("peephole"), peepOk, sym("val-bits"), vbOk, sym("clo-self"), csOk, sym("par-lbl"), parLblOk, sym("neg-caught"), negOk, sym("h2-big-shift"), h2Ok, sym("priv"), privOk, sym("m4b"), m4bOk, sym("shift-clobber"), shOk, sym("limits"), limOk, sym("sib-loadx-storex"), sxOk, sym("r3"), r3Ok, sym("r4e"), r4eOk, sym("r5"), r5Ok, sym("raw-data"), rawOk, sym("n-funcs"), (al_truthy(fullOk) ? xaListLen(nth(0n, tail(resFull))) : 0n)]);
+    return xaAirOk([sym("abi"), abiOk, sym("full"), fullOk, sym("fast"), fastOk, sym("m3"), m3Checks, sym("peephole"), peepOk, sym("val-bits"), vbOk, sym("clo-self"), csOk, sym("par-lbl"), parLblOk, sym("neg-caught"), negOk, sym("h2-big-shift"), h2Ok, sym("priv"), privOk, sym("m4b"), m4bOk, sym("shift-clobber"), shOk, sym("limits"), limOk, sym("sib-loadx-storex"), sxOk, sym("r3"), r3Ok, sym("r4e"), r4eOk, sym("r5"), r5Ok, sym("raw-data"), rawOk, sym("jit"), jitOk, sym("n-funcs"), (al_truthy(fullOk) ? xaListLen(nth(0n, tail(resFull))) : 0n)]);
   } else {
-    return xaAirErr([sym("abi"), abiOk, sym("parsed"), (al_truthy(parsedOk) ? true : tail(pr)), sym("full"), (al_truthy(xaAirErrP(resFull)) ? tail(resFull) : fullOk), sym("fast"), (al_truthy(xaAirErrP(resFast)) ? tail(resFast) : fastOk), sym("m3"), m3Checks, sym("peephole"), peepOk, sym("val-bits"), (al_truthy(xaAirErrP(vbRes)) ? tail(vbRes) : vbOk), sym("clo-self"), (al_truthy(xaAirErrP(csResFull)) ? tail(csResFull) : csOk), sym("par-lbl"), parLblOk, sym("neg-caught"), negOk, sym("h2-big-shift"), (al_truthy(xaAirErrP(h2Res)) ? tail(h2Res) : h2Ok), sym("priv"), (al_truthy(xaAirErrP(privResFull)) ? tail(privResFull) : privOk), sym("m4b"), (al_truthy(xaAirErrP(m4bRes)) ? tail(m4bRes) : (al_truthy(m4bOk) ? true : [sym("sys"), m4bSysOk, sym("al18"), xaBeX64IrHasOpP(m4bAlIr, 18n), sym("al14"), xaBeX64IrHasOpP(m4bAlIr, 14n), sym("alchk"), xaBeX64CheckIrOpts(m4bAlIr, null, 0n, true), sym("fl18"), xaBeX64IrHasOpP(m4bFlIr, 18n), sym("flchk"), xaBeX64CheckIrOpts(m4bFlIr, null, 0n, true), sym("sy53"), xaBeX64IrHasOpP(m4bSyIr, 53n), sym("sychk"), xaBeX64CheckIrOpts(m4bSyIr, null, 0n, true)])), sym("shift-clobber"), shOk, sym("limits"), limOk, sym("sib-loadx-storex"), [sym("l64"), xaBeX64IrHasExactOpP(sxL64, [44n, 2n, 0n, 1n]), sym("l64len"), xaListLen(sxL64), sym("l32"), xaBeX64IrHasExactOpP(sxL32, [120n, 2n, 0n, 1n]), sym("l32sh"), xaBeX64IrCountOp(sxL32, 34n, 0n), sym("l32sa"), xaBeX64IrCountOp(sxL32, 36n, 0n), sym("l8"), xaBeX64IrHasExactOpP(sxL8, [40n, 2n, 0n, 1n]), sym("s64"), xaBeX64IrHasExactOpP(sxS64, [45n, 0n, 1n, 2n]), sym("s32"), xaBeX64IrHasExactOpP(sxS32, [43n, 0n, 1n, 2n]), sym("s8"), xaBeX64IrHasExactOpP(sxS8, [41n, 0n, 1n, 2n]), sym("rbp"), xaBeX64IrHasExactOpP(sxRbp, [44n, 2n, 5n, 1n]), sym("r13"), xaBeX64IrHasExactOpP(sxR13, [44n, 2n, 13n, 1n]), sym("rsp"), [al_bool((!(al_truthy(xaBeX64IrHasOpP(sxRsp, 44n))))), xaBeX64IrHasOpP(sxRsp, 34n)], sym("r12"), [al_bool((!(al_truthy(xaBeX64IrHasOpP(sxR12, 44n))))), xaBeX64IrHasOpP(sxR12, 34n)], sym("d16"), xaBeX64IrHasExactOpP(sxD16, [44n, 2n, 0n, 1n, 16n]), sym("sd16"), xaBeX64IrHasExactOpP(sxSd16, [45n, 0n, 1n, 2n, 16n]), sym("chk1"), xaBeX64CheckIrOpts(cons([0n, "xfn_sx"], xaAppendFast(sxRbp, [[21n]])), null, 0n, true), sym("chk2"), xaBeX64CheckIrOpts(cons([0n, "xfn_sx"], xaAppendFast(sxR13, [[21n]])), null, 0n, true)], sym("r3"), (al_truthy(xaAirErrP(r3Res)) ? tail(r3Res) : (al_truthy(r3Ok) ? true : [sym("nogc"), r3NogcOk, sym("chk"), xaBeX64CheckAllFnsIr(r3Irs, xaAirModFuncs(r3Mod)), sym("clz"), [xaBeX64IrHasOpP(r3ClzIr, 139n), al_bool((!(al_truthy(xaBeX64IrHasOpP(r3ClzIr, 18n)))))], sym("mem"), [xaBeX64IrHasExactOpP(r3MemIr, [4n, 0n, 72340172838076673n]), xaBeX64IrHasOpP(r3MemIr, 37n), xaBeX64IrHasExactOpP(r3MemIr, [3n, 7n, 0n, 0n]), xaBeX64IrHasOpP(r3MemIr, 39n), xaBeX64IrHasOpP(r3MemIr, 55n), xaBeX64IrHasOpP(r3MemIr, 54n)], sym("sel"), [xaBeX64IrHasOpP(r3SelIr, 76n), xaBeX64IrCountOp(r3SelIr, 5n, 0n), al_bool((!(al_truthy(xaBeX64IrHasOpP(r3SelIr, 7n))))), al_bool((!(al_truthy(xaBeX64IrHasOpP(r3SelIr, 18n))))), xaBeX64IrHasExactOpP(selCAlias, [28n, 0n, 0n]), xaBeX64IrHasExactOpP(selCAlias, [76n, "ne", 0n, 1n]), xaBeX64IrHasExactOpP(selTAlias, [76n, "e", 1n, 11n]), xaBeX64IrHasExactOpP(selFAlias, [76n, "ne", 2n, 11n]), xaBeX64IrHasOpP(selStrC, 5n)], sym("frameless"), [al_bool((!(al_truthy(xaBeX64IrHasOpP(r3LoadIr, 18n))))), xaBeX64IrHasOpP(r3BswIr, 18n)]])), sym("r4e"), (al_truthy(xaAirErrP(r4eRes)) ? tail(r4eRes) : r4eOk), sym("r5"), (al_truthy(xaAirErrP(r5Res)) ? tail(r5Res) : r5Ok), sym("raw-data"), rawOk]);
+    return xaAirErr([sym("abi"), abiOk, sym("parsed"), (al_truthy(parsedOk) ? true : tail(pr)), sym("full"), (al_truthy(xaAirErrP(resFull)) ? tail(resFull) : fullOk), sym("fast"), (al_truthy(xaAirErrP(resFast)) ? tail(resFast) : fastOk), sym("m3"), m3Checks, sym("peephole"), peepOk, sym("val-bits"), (al_truthy(xaAirErrP(vbRes)) ? tail(vbRes) : vbOk), sym("clo-self"), (al_truthy(xaAirErrP(csResFull)) ? tail(csResFull) : csOk), sym("par-lbl"), parLblOk, sym("neg-caught"), negOk, sym("h2-big-shift"), (al_truthy(xaAirErrP(h2Res)) ? tail(h2Res) : h2Ok), sym("priv"), (al_truthy(xaAirErrP(privResFull)) ? tail(privResFull) : privOk), sym("m4b"), (al_truthy(xaAirErrP(m4bRes)) ? tail(m4bRes) : (al_truthy(m4bOk) ? true : [sym("sys"), m4bSysOk, sym("al18"), xaBeX64IrHasOpP(m4bAlIr, 18n), sym("al14"), xaBeX64IrHasOpP(m4bAlIr, 14n), sym("alchk"), xaBeX64CheckIrOpts(m4bAlIr, null, 0n, true), sym("fl18"), xaBeX64IrHasOpP(m4bFlIr, 18n), sym("flchk"), xaBeX64CheckIrOpts(m4bFlIr, null, 0n, true), sym("sy53"), xaBeX64IrHasOpP(m4bSyIr, 53n), sym("sychk"), xaBeX64CheckIrOpts(m4bSyIr, null, 0n, true)])), sym("shift-clobber"), shOk, sym("limits"), limOk, sym("sib-loadx-storex"), [sym("l64"), xaBeX64IrHasExactOpP(sxL64, [44n, 2n, 0n, 1n]), sym("l64len"), xaListLen(sxL64), sym("l32"), xaBeX64IrHasExactOpP(sxL32, [120n, 2n, 0n, 1n]), sym("l32sh"), xaBeX64IrCountOp(sxL32, 34n, 0n), sym("l32sa"), xaBeX64IrCountOp(sxL32, 36n, 0n), sym("l8"), xaBeX64IrHasExactOpP(sxL8, [40n, 2n, 0n, 1n]), sym("s64"), xaBeX64IrHasExactOpP(sxS64, [45n, 0n, 1n, 2n]), sym("s32"), xaBeX64IrHasExactOpP(sxS32, [43n, 0n, 1n, 2n]), sym("s8"), xaBeX64IrHasExactOpP(sxS8, [41n, 0n, 1n, 2n]), sym("rbp"), xaBeX64IrHasExactOpP(sxRbp, [44n, 2n, 5n, 1n]), sym("r13"), xaBeX64IrHasExactOpP(sxR13, [44n, 2n, 13n, 1n]), sym("rsp"), [al_bool((!(al_truthy(xaBeX64IrHasOpP(sxRsp, 44n))))), xaBeX64IrHasOpP(sxRsp, 34n)], sym("r12"), [al_bool((!(al_truthy(xaBeX64IrHasOpP(sxR12, 44n))))), xaBeX64IrHasOpP(sxR12, 34n)], sym("d16"), xaBeX64IrHasExactOpP(sxD16, [44n, 2n, 0n, 1n, 16n]), sym("sd16"), xaBeX64IrHasExactOpP(sxSd16, [45n, 0n, 1n, 2n, 16n]), sym("chk1"), xaBeX64CheckIrOpts(cons([0n, "xfn_sx"], xaAppendFast(sxRbp, [[21n]])), null, 0n, true), sym("chk2"), xaBeX64CheckIrOpts(cons([0n, "xfn_sx"], xaAppendFast(sxR13, [[21n]])), null, 0n, true)], sym("r3"), (al_truthy(xaAirErrP(r3Res)) ? tail(r3Res) : (al_truthy(r3Ok) ? true : [sym("nogc"), r3NogcOk, sym("chk"), xaBeX64CheckAllFnsIr(r3Irs, xaAirModFuncs(r3Mod)), sym("clz"), [xaBeX64IrHasOpP(r3ClzIr, 139n), al_bool((!(al_truthy(xaBeX64IrHasOpP(r3ClzIr, 18n)))))], sym("mem"), [xaBeX64IrHasExactOpP(r3MemIr, [4n, 0n, 72340172838076673n]), xaBeX64IrHasOpP(r3MemIr, 37n), xaBeX64IrHasExactOpP(r3MemIr, [3n, 7n, 0n, 0n]), xaBeX64IrHasOpP(r3MemIr, 39n), xaBeX64IrHasOpP(r3MemIr, 55n), xaBeX64IrHasOpP(r3MemIr, 54n)], sym("sel"), [xaBeX64IrHasOpP(r3SelIr, 76n), xaBeX64IrCountOp(r3SelIr, 5n, 0n), al_bool((!(al_truthy(xaBeX64IrHasOpP(r3SelIr, 7n))))), al_bool((!(al_truthy(xaBeX64IrHasOpP(r3SelIr, 18n))))), xaBeX64IrHasExactOpP(selCAlias, [28n, 0n, 0n]), xaBeX64IrHasExactOpP(selCAlias, [76n, "ne", 0n, 1n]), xaBeX64IrHasExactOpP(selTAlias, [76n, "e", 1n, 11n]), xaBeX64IrHasExactOpP(selFAlias, [76n, "ne", 2n, 11n]), xaBeX64IrHasOpP(selStrC, 5n)], sym("frameless"), [al_bool((!(al_truthy(xaBeX64IrHasOpP(r3LoadIr, 18n))))), xaBeX64IrHasOpP(r3BswIr, 18n)]])), sym("r4e"), (al_truthy(xaAirErrP(r4eRes)) ? tail(r4eRes) : r4eOk), sym("r5"), (al_truthy(xaAirErrP(r5Res)) ? tail(r5Res) : r5Ok), sym("raw-data"), rawOk, sym("jit"), jitRes]);
   }
 }
 
