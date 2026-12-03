@@ -2,95 +2,128 @@
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, zero defvar/setq/while/lambda/macros, xa-air-ra- namespace)
 
 ;;; ============================================================================
-;;; 0. Pure Stage-0 Helpers (Sets, FIFO Queue, Skew Heap, Merge Sort, Binary Search)
+;;; 0. Type Aliases & Pure Stage-0 Helpers (Sets, FIFO Queue, Skew Heap, Merge Sort, Binary Search)
 ;;; ============================================================================
 
+;; List of physical register names for target register descriptors and ABI pools.
+(type xa-air-ra-reg-list (list str))
+
+;; Canonical sorted ascending deduplicated integer set used by liveness and CFG passes.
+(type xa-air-ra-iset (list i64))
+
+;; Sorted integer position vector used for safepoint, call, and clobber binary searches.
+(type xa-air-ra-int-vec (vec i64))
+
+;; Register-name to 0-based index map used by target descriptors.
+(type xa-air-ra-reg-idx-map (map str i64))
+
+;; Integer membership set used by worklists and handler must-spill maps.
+(type xa-air-ra-int-set (map i64 bool))
+
+;; String/register membership set used for physical register tracking.
+(type xa-air-ra-str-set (map str bool))
+
+;; Integer-to-integer map alias (e.g. block order positions, raw slot sizes).
+(type xa-air-ra-int-map (map i64 i64))
+
+;; Pair of fixnum integers (e.g. `[start . end]` live spans and slot tallies).
+(type xa-air-ra-int-pair (pair i64 i64))
+
+;; Map from vreg ID to its `[start . end]` linear live-interval span pair.
+(type xa-air-ra-span-map (map i64 xa-air-ra-int-pair))
+
+;; Amortized-O(1) two-list FIFO queue `(cons front back)` parameterized by element type.
+(type (xa-air-ra-queue a) (pair (list a) (list a)))
+
+;; Checked strict-less-than comparator function type for polymorphic sorting.
+(type (xa-air-ra-cmp a) (fn (a a) bool))
+
 ;; Normalizes a list or vector into a vector for O(1) indexed access in RA passes.
-(def xa-air-ra-to-vec (xs)
+(def xa-air-ra-to-vec (xs) -> vec
   (if (vecp xs) xs (xa-air-list-to-vec xs)))
 
 ;; Returns the element count of either a vector or a plain list.
-(def xa-air-ra-vlen (v)
+(def xa-air-ra-vlen (v) -> i64
   (if (vecp v) (vec-len v) (xa-list-len v)))
 
 ;; Indexed element lookup that works uniformly over vectors and lists.
-(def xa-air-ra-vref (v i)
+(def xa-air-ra-vref (v (i i64))
   (if (vecp v) (vec-ref v i) (nth i v)))
 
 ;; Structural membership predicate over a list using `equal`.
-(def xa-air-ra-in-list-p (x xs)
+(def (xa-air-ra-in-list-p a) ((x a) (xs (list a))) -> bool
   (cond
     ((null xs) nil)
     ((equal x (car xs)) t)
     (t (xa-air-ra-in-list-p x (cdr xs)))))
 
 ;; Prepends an element to a list only if an `equal` entry is not already present.
-(def xa-air-ra-add-unique (x xs)
+(def (xa-air-ra-add-unique a) ((x a) (xs (list a))) -> (list a)
   (if (xa-air-ra-in-list-p x xs) xs (cons x xs)))
 
 ;; Tail-recursively drops all elements `equal` to the target while preserving order.
-(def xa-air-ra-filter-neq (x xs acc)
+(def (xa-air-ra-filter-neq a) ((x a) (xs (list a)) (acc (list a))) -> (list a)
   (cond
     ((null xs) (reverse acc))
     ((equal x (car xs)) (xa-air-ra-filter-neq x (cdr xs) acc))
     (t (xa-air-ra-filter-neq x (cdr xs) (cons (car xs) acc)))))
 
 ;; Accumulator loop indexing list elements to their 0-based positions for O(1) class lookup.
-(def xa-air-ra-map-from-list-loop (xs idx m)
+(def (xa-air-ra-map-from-list-loop a) ((xs (list a)) (idx i64) (m (map a i64))) -> (map a i64)
   (if (null xs)
     m
-    (xa-air-ra-map-from-list-loop (cdr xs) (fx+ idx 1) (xa-sb-put (car xs) idx m))))
+    (xa-air-ra-map-from-list-loop (cdr xs) (fx+ idx 1) (put m (car xs) idx))))
 
 ;; Builds an element-to-index map from a register or symbol list for fast membership tests.
-(def xa-air-ra-map-from-list (xs)
+(def (xa-air-ra-map-from-list a) ((xs (list a))) -> (map a i64)
   (xa-air-ra-map-from-list-loop xs 0 (map)))
 
 ;; Inserts every item of a list into a boolean set map used by worklists and checks.
-(def xa-air-ra-wl-set-loop (xs m)
-  (if (null xs) m (xa-air-ra-wl-set-loop (cdr xs) (xa-sb-put (car xs) t m))))
+(def (xa-air-ra-wl-set-loop a) ((xs (list a)) (m (map a bool))) -> (map a bool)
+  (if (null xs) m (xa-air-ra-wl-set-loop (cdr xs) (put m (car xs) t))))
 
 ;; Rounds a byte size up to the next multiple of the required stack alignment boundary.
-(def xa-air-ra-align-up (n align)
+(def xa-air-ra-align-up ((n i64) (align i64)) -> i64
   (if (or (fx<= align 1) (fx<= n 0))
     (if (fx< n 0) 0 n)
     (let ((rem (fxmod n align)))
       (if (fx= rem 0) n (fx+ n (fx- align rem))))))
 
 ;; Fixnum maximum used for extending live-interval endpoints and frame alignment.
-(def xa-air-ra-max2 (a b)
+(def xa-air-ra-max2 ((a i64) (b i64)) -> i64
   (if (fx>= a b) a b))
 
 ;; Fixnum minimum used for tracking earliest live-interval start positions.
-(def xa-air-ra-min2 (a b)
+(def xa-air-ra-min2 ((a i64) (b i64)) -> i64
   (if (fx<= a b) a b))
 
 ;; Two-list FIFO queue: (cons front back)
 ;; Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
-(def xa-air-ra-q-empty-p (q)
+(def (xa-air-ra-q-empty-p a) ((q (xa-air-ra-queue a))) -> bool
   (and (null (car q)) (null (cdr q))))
 
 ;; Enqueues an item at the back of the two-list FIFO worklist queue in O(1).
-(def xa-air-ra-q-push (x q)
+(def (xa-air-ra-q-push a) ((x a) (q (xa-air-ra-queue a))) -> (xa-air-ra-queue a)
   (cons (car q) (cons x (cdr q))))
 
 ;; Enqueues every element of a list in order onto the FIFO worklist queue.
-(def xa-air-ra-q-push-list (xs q)
+(def (xa-air-ra-q-push-list a) ((xs (list a)) (q (xa-air-ra-queue a))) -> (xa-air-ra-queue a)
   (if (null xs)
     q
     (xa-air-ra-q-push-list (cdr xs) (xa-air-ra-q-push (car xs) q))))
 
 ;; Dequeues the head item and returns `(cons item next-queue)`, reversing the back stack when needed.
-(def xa-air-ra-q-pop (q)
+(def (xa-air-ra-q-pop a) ((q (xa-air-ra-queue a))) -> (pair a (xa-air-ra-queue a))
   (let ((front (car q))
         (back (cdr q)))
     (if (not (null front))
       (cons (car front) (cons (cdr front) back))
       (let ((nf (reverse back)))
-        (cons (car nf) (cons (cdr nf) nil))))))
+        (cons (car nf) (cons (cdr nf) front))))))
 
 ;; Sorted ascending integer lists (deduplicated)
 ;; Two-pointer merge loop computing the deduplicated union of two sorted integer sets.
-(def xa-air-ra-iset-union-loop (a b acc)
+(def xa-air-ra-iset-union-loop ((a xa-air-ra-iset) (b xa-air-ra-iset) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -103,14 +136,14 @@
          (t (xa-air-ra-iset-union-loop (cdr a) (cdr b) (cons x acc))))))))
 
 ;; Computes the sorted set union of two deduplicated integer lists for dataflow liveness.
-(def xa-air-ra-iset-union (a b)
+(def xa-air-ra-iset-union ((a xa-air-ra-iset) (b xa-air-ra-iset)) -> xa-air-ra-iset
   (cond
     ((null a) b)
     ((null b) a)
     (t (xa-air-ra-iset-union-loop a b nil))))
 
 ;; Two-pointer merge loop subtracting sorted integer set `b` from `a`.
-(def xa-air-ra-iset-diff-loop (a b acc)
+(def xa-air-ra-iset-diff-loop ((a xa-air-ra-iset) (b xa-air-ra-iset) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (cond
     ((null a) (reverse acc))
     ((null b) (xa-rev-prepend acc a))
@@ -123,14 +156,14 @@
          (t (xa-air-ra-iset-diff-loop (cdr a) (cdr b) acc)))))))
 
 ;; Computes the sorted set difference `a \ b` used for live-out minus block defs/params.
-(def xa-air-ra-iset-diff (a b)
+(def xa-air-ra-iset-diff ((a xa-air-ra-iset) (b xa-air-ra-iset)) -> xa-air-ra-iset
   (cond
     ((null a) nil)
     ((null b) a)
     (t (xa-air-ra-iset-diff-loop a b nil))))
 
 ;; Linear equality check on canonical sorted integer sets for liveness fixpoint detection.
-(def xa-air-ra-iset-eq-p (a b)
+(def xa-air-ra-iset-eq-p ((a xa-air-ra-iset) (b xa-air-ra-iset)) -> bool
   (cond
     ((and (null a) (null b)) t)
     ((or (null a) (null b)) nil)
@@ -138,7 +171,7 @@
     (t nil)))
 
 ;; Early-exit membership test on a sorted ascending integer set.
-(def xa-air-ra-iset-has-p (a x)
+(def xa-air-ra-iset-has-p ((a xa-air-ra-iset) (x i64)) -> bool
   (cond
     ((null a) nil)
     ((fx= (car a) x) t)
@@ -147,11 +180,11 @@
 
 ;; 60-bit fixnum bitmask helpers (valid for element IDs in 0..59)
 ;; Computes bitwise `a & ~b` on 60-bit fixnum bitmasks for fast small-CFG liveness.
-(def xa-air-ra-bm-andnot (a b)
+(def xa-air-ra-bm-andnot ((a i64) (b i64)) -> i64
   (fxxor a (fxand a b)))
 
 ;; Encodes integer IDs into a 60-bit bitmask, returning `-1` if any ID falls outside `0..59`.
-(def xa-air-ra-bm-from-list-loop (xs acc)
+(def xa-air-ra-bm-from-list-loop ((xs list) (acc i64)) -> i64
   (if (null xs)
     acc
     (let ((x (car xs)))
@@ -160,35 +193,60 @@
         (xa-air-ra-bm-from-list-loop (cdr xs) (fxor acc (fxshl 1 x)))))))
 
 ;; Extracts set bit indices from a bitmask into an ascending integer list.
-(def xa-air-ra-bm-to-list-loop (m v acc)
+(def xa-air-ra-bm-to-list-loop ((m i64) (v i64) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (if (fx= m 0)
     (reverse acc)
     (let ((nacc (if (not (fx= (fxand m 1) 0)) (cons v acc) acc)))
       (xa-air-ra-bm-to-list-loop (fxshr m 1) (fx+ v 1) nacc))))
 
 ;; Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
-(def xa-air-ra-bm-to-list (m)
+(def xa-air-ra-bm-to-list (m) -> xa-air-ra-iset
   (if (or (null m) (fx= m 0))
     nil
     (xa-air-ra-bm-to-list-loop m 0 nil)))
 
 ;; Tail-recursive bottom-up merge sort
+;; Strict-less-than comparator for ascending integer sorting.
+(def xa-air-ra-cmp-int-lt ((a i64) (b i64)) -> bool
+  (fx< a b))
+
+;; Strict-less-than comparator ordering live intervals by start position, breaking ties by vreg ID.
+(def xa-air-ra-cmp-iv-start-lt ((a list) (b list)) -> bool
+  (let ((sa (nth 2 a))
+        (sb (nth 2 b)))
+    (if (fx= sa sb)
+      (fx< (nth 0 a) (nth 0 b))
+      (fx< sa sb))))
+
+;; Strict-less-than comparator ordering pairs by their integer `car`.
+(def xa-air-ra-cmp-pair-car-lt ((a pair) (b pair)) -> bool
+  (fx< (car a) (car b)))
+
+;; Strict-less-than comparator ordering strings via fast length-first reverse-byte order.
+(def xa-air-ra-cmp-str-lt ((a str) (b str)) -> bool
+  (fx< (xa-str-cmp a b) 0))
+
 ;; Dispatches strict-less-than comparison for merge sort across ints, interval starts, pairs, and strings.
-(def xa-air-ra-cmp-lt (cmp-kind a b)
+(def xa-air-ra-cmp-lt (cmp-kind a b) -> bool
   (cond
-    ((eq cmp-kind 'int) (fx< a b))
-    ((eq cmp-kind 'iv-start)
-     (let ((sa (nth 2 a))
-           (sb (nth 2 b)))
-       (if (fx= sa sb)
-         (fx< (nth 0 a) (nth 0 b))
-         (fx< sa sb))))
-    ((eq cmp-kind 'pair-car-int) (fx< (car a) (car b)))
-    ((eq cmp-kind 'str) (fx< (xa-str-cmp a b) 0))
+    ((eq cmp-kind 'int) (xa-air-ra-cmp-int-lt a b))
+    ((eq cmp-kind 'iv-start) (xa-air-ra-cmp-iv-start-lt a b))
+    ((eq cmp-kind 'pair-car-int) (xa-air-ra-cmp-pair-car-lt a b))
+    ((eq cmp-kind 'str) (xa-air-ra-cmp-str-lt a b))
     (t nil)))
 
-;; Tail-recursive stable merge of two sorted runs under the selected comparator.
-(def xa-air-ra-msort-merge (a b cmp-kind acc)
+;; Tail-recursive stable merge of two sorted runs under a checked comparator function.
+(def (xa-air-ra-msort-merge-by a) ((xs (list a)) (ys (list a)) (lt (xa-air-ra-cmp a)) (acc (list a))) -> (list a)
+  (cond
+    ((null xs) (xa-rev-prepend acc ys))
+    ((null ys) (xa-rev-prepend acc xs))
+    ((funcall lt (car ys) (car xs))
+     (xa-air-ra-msort-merge-by xs (cdr ys) lt (cons (car ys) acc)))
+    (t
+     (xa-air-ra-msort-merge-by (cdr xs) ys lt (cons (car xs) acc)))))
+
+;; Tail-recursive stable merge of two sorted runs under the selected comparator kind.
+(def xa-air-ra-msort-merge ((a list) (b list) cmp-kind (acc list)) -> list
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
@@ -198,13 +256,37 @@
      (xa-air-ra-msort-merge (cdr a) b cmp-kind (cons (car a) acc)))))
 
 ;; Wraps each input element into a singleton run to seed bottom-up merge sort.
-(def xa-air-ra-msort-wrap (xs acc)
+(def (xa-air-ra-msort-wrap a) ((xs (list a)) (acc (list (list a)))) -> (list (list a))
   (if (null xs)
     (reverse acc)
     (xa-air-ra-msort-wrap (cdr xs) (cons (list (car xs)) acc))))
 
+;; Merges adjacent pairs of sorted runs for one bottom-up merge-sort level using a checked comparator.
+(def (xa-air-ra-msort-pass-by a) ((runs (list (list a))) (lt (xa-air-ra-cmp a)) (acc (list (list a)))) -> (list (list a))
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t
+     (xa-air-ra-msort-pass-by
+       (cdr (cdr runs))
+       lt
+       (cons (xa-air-ra-msort-merge-by (car runs) (car (cdr runs)) lt nil) acc)))))
+
+;; Repeatedly merges runs until a single fully sorted list remains under a checked comparator.
+(def (xa-air-ra-msort-outer-by a) ((runs (list (list a))) (lt (xa-air-ra-cmp a))) -> (list a)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-air-ra-msort-outer-by (xa-air-ra-msort-pass-by runs lt nil) lt))))
+
+;; Stable, polymorphic tail-recursive bottom-up merge sort parameterized by a checked comparator.
+(def (xa-air-ra-sort-by a) ((xs (list a)) (lt (xa-air-ra-cmp a))) -> (list a)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (xa-air-ra-msort-outer-by (xa-air-ra-msort-wrap xs nil) lt)))
+
 ;; Merges adjacent pairs of sorted runs for one bottom-up merge-sort level.
-(def xa-air-ra-msort-pass (runs cmp-kind acc)
+(def xa-air-ra-msort-pass ((runs list) cmp-kind (acc list)) -> list
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
@@ -215,20 +297,24 @@
        (cons (xa-air-ra-msort-merge (car runs) (car (cdr runs)) cmp-kind nil) acc)))))
 
 ;; Repeatedly merges runs until a single fully sorted list remains.
-(def xa-air-ra-msort-outer (runs cmp-kind)
+(def xa-air-ra-msort-outer ((runs list) cmp-kind) -> list
   (cond
     ((null runs) nil)
     ((null (cdr runs)) (car runs))
     (t (xa-air-ra-msort-outer (xa-air-ra-msort-pass runs cmp-kind nil) cmp-kind))))
 
 ;; Stable, tail-recursive bottom-up merge sort used to order intervals and integer sets.
-(def xa-air-ra-sort (xs cmp-kind)
-  (if (or (null xs) (null (cdr xs)))
-    xs
-    (xa-air-ra-msort-outer (xa-air-ra-msort-wrap xs nil) cmp-kind)))
+(def xa-air-ra-sort ((xs list) cmp-kind) -> list
+  (cond
+    ((or (null xs) (null (cdr xs))) xs)
+    ((eq cmp-kind 'int) (xa-air-ra-sort-by xs xa-air-ra-cmp-int-lt))
+    ((eq cmp-kind 'iv-start) (xa-air-ra-sort-by xs xa-air-ra-cmp-iv-start-lt))
+    ((eq cmp-kind 'pair-car-int) (xa-air-ra-sort-by xs xa-air-ra-cmp-pair-car-lt))
+    ((eq cmp-kind 'str) (xa-air-ra-sort-by xs xa-air-ra-cmp-str-lt))
+    (t (xa-air-ra-msort-outer (xa-air-ra-msort-wrap xs nil) cmp-kind))))
 
 ;; Collapses adjacent duplicate integers in an already-sorted list.
-(def xa-air-ra-dedup-sorted-int-loop (xs prev has-prev acc)
+(def xa-air-ra-dedup-sorted-int-loop ((xs xa-air-ra-iset) (prev i64) (has-prev bool) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
@@ -237,20 +323,20 @@
         (xa-air-ra-dedup-sorted-int-loop (cdr xs) x t (cons x acc))))))
 
 ;; Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
-(def xa-air-ra-iset-from-list (xs)
+(def xa-air-ra-iset-from-list ((xs xa-air-ra-iset)) -> xa-air-ra-iset
   (if (null xs)
     nil
-    (xa-air-ra-dedup-sorted-int-loop (xa-air-ra-sort xs 'int) 0 nil nil)))
+    (xa-air-ra-dedup-sorted-int-loop (xa-air-ra-sort-by xs xa-air-ra-cmp-int-lt) 0 nil nil)))
 
 ;; Iterative tail-recursive skew min-heap: node = (list key val left right)
 ;; Min-heap ordering comparator breaking key ties deterministically on numeric values.
-(def xa-air-ra-heap-lt (k1 v1 k2 v2)
+(def xa-air-ra-heap-lt ((k1 i64) v1 (k2 i64) v2) -> bool
   (if (fx= k1 k2)
     (if (and (numberp v1) (numberp v2)) (fx< v1 v2) nil)
     (fx< k1 k2)))
 
 ;; Rebuilds skew-heap nodes along the merge spine while swapping children to preserve amortized balance.
-(def xa-air-ra-heap-up (acc stk)
+(def xa-air-ra-heap-up ((acc list) (stk list)) -> list
   (if (null stk)
     acc
     (let ((fr (car stk)))
@@ -259,7 +345,7 @@
         (cdr stk)))))
 
 ;; Iteratively descends the right spines of two skew heaps onto an explicit continuation stack.
-(def xa-air-ra-heap-down (h1 h2 stk)
+(def xa-air-ra-heap-down ((h1 list) (h2 list) (stk list)) -> list
   (cond
     ((null h1) (xa-air-ra-heap-up h2 stk))
     ((null h2) (xa-air-ra-heap-up h1 stk))
@@ -271,27 +357,27 @@
        (cons (list (nth 0 h2) (nth 1 h2) (nth 2 h2)) stk)))))
 
 ;; Merges two skew min-heaps in amortized O(log n) for spill-slot expiration and recycling.
-(def xa-air-ra-heap-merge (h1 h2)
+(def xa-air-ra-heap-merge ((h1 list) (h2 list)) -> list
   (cond
     ((null h1) h2)
     ((null h2) h1)
     (t (xa-air-ra-heap-down h1 h2 nil))))
 
 ;; Inserts a `(key, val)` entry into the skew min-heap by merging a singleton node.
-(def xa-air-ra-heap-push (h k v)
+(def xa-air-ra-heap-push ((h list) (k i64) v) -> list
   (xa-air-ra-heap-merge h (list k v nil nil)))
 
 ;; Reads the minimum key at the root of a non-empty skew min-heap.
-(def xa-air-ra-heap-min-key (h) (nth 0 h))
+(def xa-air-ra-heap-min-key ((h list)) -> i64 (nth 0 h))
 ;; Reads the payload value associated with the root of a non-empty skew min-heap.
-(def xa-air-ra-heap-min-val (h) (nth 1 h))
+(def xa-air-ra-heap-min-val ((h list)) (nth 1 h))
 
 ;; Removes the minimum root node by merging its left and right sub-heaps.
-(def xa-air-ra-heap-pop (h)
+(def xa-air-ra-heap-pop ((h list)) -> list
   (xa-air-ra-heap-merge (nth 2 h) (nth 3 h)))
 
 ;; Binary search on sorted int vector: returns t iff any x in v satisfies lo < x < hi
-(def xa-air-ra-vec-any-between-loop (v lo hi l r)
+(def xa-air-ra-vec-any-between-loop ((v xa-air-ra-int-vec) (lo i64) (hi i64) (l i64) (r i64)) -> bool
   (if (fx> l r)
     nil
     (let* ((mid (fxshr (fx+ l r) 1))
@@ -303,7 +389,7 @@
 
 ;; Entry point checking via binary search whether any sorted position lies strictly inside `(lo, hi)`.
 ;; Used to detect safepoint, call, and register-clobber crossings over a live interval.
-(def xa-air-ra-vec-any-between-p (v lo hi)
+(def xa-air-ra-vec-any-between-p (v (lo i64) (hi i64)) -> bool
   (if (or (null v) (fx= (vec-len v) 0) (fx>= (fx+ lo 1) hi))
     nil
     (xa-air-ra-vec-any-between-loop v lo hi 0 (fx- (vec-len v) 1))))
@@ -313,7 +399,7 @@
 ;;; ============================================================================
 
 ;; Constructs a target register descriptor with pre-indexed class maps and combined unprotected pools.
-(def xa-air-ra-mk-target (name root rawsave scratch fp fpsave pinned reserved stack-align args rets)
+(def xa-air-ra-mk-target ((name str) (root xa-air-ra-reg-list) (rawsave xa-air-ra-reg-list) (scratch xa-air-ra-reg-list) (fp xa-air-ra-reg-list) (fpsave xa-air-ra-reg-list) (pinned xa-air-ra-reg-list) (reserved xa-air-ra-reg-list) (stack-align i64) (args xa-air-ra-reg-list) (rets xa-air-ra-reg-list)) -> list
   (list 'ra-target
     name
     root
@@ -339,52 +425,53 @@
     (xa-append-fast scratch fp)))
 
 ;; Accessor for the target architecture name (e.g. `"x86-64"` or `"aarch64"`).
-(def xa-air-ra-tgt-name (t) (nth 1 t))
+(def xa-air-ra-tgt-name ((tgt list)) -> str (nth 1 tgt))
 ;; Accessor for callee-saved GPRs scanned as GC roots across safepoints.
-(def xa-air-ra-tgt-root (t) (nth 2 t))
+(def xa-air-ra-tgt-root ((tgt list)) -> xa-air-ra-reg-list (nth 2 tgt))
 ;; Accessor for callee-saved GPRs reserved for raw non-GC integers across calls/safepoints.
-(def xa-air-ra-tgt-rawsave (t) (nth 3 t))
+(def xa-air-ra-tgt-rawsave ((tgt list)) -> xa-air-ra-reg-list (nth 3 tgt))
 ;; Accessor for caller-saved GPRs clobbered across calls and safepoints.
-(def xa-air-ra-tgt-scratch (t) (nth 4 t))
+(def xa-air-ra-tgt-scratch ((tgt list)) -> xa-air-ra-reg-list (nth 4 tgt))
 ;; Accessor for caller-saved FP/SIMD registers clobbered across calls and safepoints.
-(def xa-air-ra-tgt-fp (t) (nth 5 t))
+(def xa-air-ra-tgt-fp ((tgt list)) -> xa-air-ra-reg-list (nth 5 tgt))
 ;; Accessor for callee-saved FP registers preserved across calls and safepoints.
-(def xa-air-ra-tgt-fpsave (t) (nth 6 t))
+(def xa-air-ra-tgt-fpsave ((tgt list)) -> xa-air-ra-reg-list (nth 6 tgt))
 ;; Accessor for ABI/runtime-pinned registers (e.g. heap/frame/stack pointers) never allocatable.
-(def xa-air-ra-tgt-pinned (t) (nth 7 t))
+(def xa-air-ra-tgt-pinned ((tgt list)) -> xa-air-ra-reg-list (nth 7 tgt))
 ;; Accessor for dedicated scratch registers reserved for parallel-copy cycle breaking and fixups.
-(def xa-air-ra-tgt-reserved (t) (nth 8 t))
+(def xa-air-ra-tgt-reserved ((tgt list)) -> xa-air-ra-reg-list (nth 8 tgt))
 ;; Accessor for the target's minimum stack frame alignment in bytes (8 on x86-64, 16 on AArch64).
-(def xa-air-ra-tgt-stack-align (t) (nth 9 t))
+(def xa-air-ra-tgt-stack-align ((tgt list)) -> i64 (nth 9 tgt))
 ;; Accessor for the ordered integer ABI argument registers used when lowering call uses.
-(def xa-air-ra-tgt-args (t) (nth 10 t))
+(def xa-air-ra-tgt-args ((tgt list)) -> xa-air-ra-reg-list (nth 10 tgt))
 ;; Accessor for the ordered integer ABI return registers used when lowering call/ret defs.
-(def xa-air-ra-tgt-rets (t) (nth 11 t))
+(def xa-air-ra-tgt-rets ((tgt list)) -> xa-air-ra-reg-list (nth 11 tgt))
 ;; Accessor for the pre-concatenated `scratch + root` register pool for non-crossing GC values.
-(def xa-air-ra-tgt-val-unprot (t) (nth 19 t))
+(def xa-air-ra-tgt-val-unprot ((tgt list)) -> xa-air-ra-reg-list (nth 19 tgt))
 ;; Accessor for the pre-concatenated `scratch + rawsave` register pool for non-crossing raw ints.
-(def xa-air-ra-tgt-raw-unprot (t) (nth 20 t))
+(def xa-air-ra-tgt-raw-unprot ((tgt list)) -> xa-air-ra-reg-list (nth 20 tgt))
 ;; Accessor for the pre-concatenated `fp + fpsave` register pool for non-crossing FP values.
-(def xa-air-ra-tgt-fp-unprot (t) (nth 21 t))
-(def xa-air-ra-tgt-all-caller (t) (nth 22 t))
+(def xa-air-ra-tgt-fp-unprot ((tgt list)) -> xa-air-ra-reg-list (nth 21 tgt))
+;; Accessor for the combined caller-saved register pool (`scratch + fp`) clobbered across calls.
+(def xa-air-ra-tgt-all-caller ((tgt list)) -> xa-air-ra-reg-list (nth 22 tgt))
 
 ;; O(1) predicate testing whether a physical register belongs to the target's GC root class.
-(def xa-air-ra-tgt-is-root-p (tgt r) (xa-sb-has-p r (nth 12 tgt)))
+(def xa-air-ra-tgt-is-root-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 12 tgt)))
 ;; O(1) predicate testing whether a physical register belongs to the callee-saved raw GPR class.
-(def xa-air-ra-tgt-is-rawsave-p (tgt r) (xa-sb-has-p r (nth 13 tgt)))
+(def xa-air-ra-tgt-is-rawsave-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 13 tgt)))
 ;; O(1) predicate testing whether a physical register belongs to the caller-saved GPR class.
-(def xa-air-ra-tgt-is-scratch-p (tgt r) (xa-sb-has-p r (nth 14 tgt)))
+(def xa-air-ra-tgt-is-scratch-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 14 tgt)))
 ;; O(1) predicate testing whether a physical register belongs to the caller-saved FP/SIMD class.
-(def xa-air-ra-tgt-is-fp-p (tgt r) (xa-sb-has-p r (nth 15 tgt)))
+(def xa-air-ra-tgt-is-fp-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 15 tgt)))
 ;; O(1) predicate testing whether a physical register belongs to the callee-saved FP class.
-(def xa-air-ra-tgt-is-fpsave-p (tgt r) (xa-sb-has-p r (nth 16 tgt)))
+(def xa-air-ra-tgt-is-fpsave-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 16 tgt)))
 ;; O(1) predicate testing whether a physical register is runtime-pinned and forbidden to RA.
-(def xa-air-ra-tgt-is-pinned-p (tgt r) (xa-sb-has-p r (nth 17 tgt)))
+(def xa-air-ra-tgt-is-pinned-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 17 tgt)))
 ;; O(1) predicate testing whether a physical register is reserved for lowering temporaries.
-(def xa-air-ra-tgt-is-reserved-p (tgt r) (xa-sb-has-p r (nth 18 tgt)))
+(def xa-air-ra-tgt-is-reserved-p ((tgt list) r) -> bool (xa-sb-has-p r (nth 18 tgt)))
 
 ;; Classifies a physical register name into its target register class symbol for legality checks.
-(def xa-air-ra-tgt-reg-class (tgt r)
+(def xa-air-ra-tgt-reg-class ((tgt list) r) -> sym
   (cond
     ((xa-air-ra-tgt-is-root-p tgt r) 'root)
     ((xa-air-ra-tgt-is-rawsave-p tgt r) 'rawsave)
@@ -1626,34 +1713,36 @@
         (xa-air-ra-compute-must-spill-loop blks (cdr ord) live-in m)))))
 
 ;; Widens a vreg's `[start, end]` linear span to include `pos`, initializing it if first seen.
-(def xa-air-ra-iv-extend-span (vid pos spans)
-  (let ((sp (xa-sb-get-val vid spans)))
+(def xa-air-ra-iv-extend-span ((vid i64) (pos i64) (spans xa-air-ra-span-map)) -> xa-air-ra-span-map
+  (let ((sp (get spans vid)))
     (if (null sp)
-      (xa-sb-put vid (cons pos pos) spans)
+      (put spans vid (cons pos pos))
       (let ((s0 (car sp))
             (e0 (cdr sp)))
         (if (and (fx>= pos s0) (fx<= pos e0))
           spans
-          (xa-sb-put vid (cons (xa-air-ra-min2 s0 pos) (xa-air-ra-max2 e0 pos)) spans))))))
+          (put spans vid (cons (xa-air-ra-min2 s0 pos) (xa-air-ra-max2 e0 pos))))))))
 
-(def xa-air-ra-iv-extend-range (vid lo hi spans)
-  (let ((sp (xa-sb-get-val vid spans)))
+;; Widens a vreg's `[start, end]` linear span to cover `[lo, hi]`, initializing it if first seen.
+(def xa-air-ra-iv-extend-range ((vid i64) (lo i64) (hi i64) (spans xa-air-ra-span-map)) -> xa-air-ra-span-map
+  (let ((sp (get spans vid)))
     (if (null sp)
-      (xa-sb-put vid (cons lo hi) spans)
+      (put spans vid (cons lo hi))
       (let ((s0 (car sp))
             (e0 (cdr sp)))
         (if (and (fx<= s0 lo) (fx>= e0 hi))
           spans
-          (xa-sb-put vid (cons (xa-air-ra-min2 s0 lo) (xa-air-ra-max2 e0 hi)) spans))))))
+          (put spans vid (cons (xa-air-ra-min2 s0 lo) (xa-air-ra-max2 e0 hi))))))))
 
-(def xa-air-ra-iv-extend-vids-range (vids lo hi spans)
+;; Extends linear spans over `[lo, hi]` for every vreg ID in a list.
+(def xa-air-ra-iv-extend-vids-range ((vids xa-air-ra-iset) (lo i64) (hi i64) (spans xa-air-ra-span-map)) -> xa-air-ra-span-map
   (if (null vids)
     spans
     (xa-air-ra-iv-extend-vids-range (cdr vids) lo hi
       (xa-air-ra-iv-extend-range (car vids) lo hi spans))))
 
 ;; Extends linear spans at `pos` for every vreg ID in a list (such as block live-in or live-out sets).
-(def xa-air-ra-iv-extend-vids-list (vids pos spans)
+(def xa-air-ra-iv-extend-vids-list ((vids xa-air-ra-iset) (pos i64) (spans xa-air-ra-span-map)) -> xa-air-ra-span-map
   (if (null vids)
     spans
     (xa-air-ra-iv-extend-vids-list (cdr vids) pos (xa-air-ra-iv-extend-span (car vids) pos spans))))
@@ -2573,10 +2662,11 @@
 (def xa-air-ra-w-insts (minsts i n bw wm)
   (if (fx>= i n)
     wm
-    (let* ((mi (vec-ref minsts i))
-           (wm1 (xa-air-ra-w-opnds (xa-air-ra-minst-uses mi) bw wm))
-           (wm2 (xa-air-ra-w-opnds (xa-air-ra-minst-defs mi) bw wm1)))
-      (xa-air-ra-w-insts minsts (fx+ i 1) n bw wm2))))
+    (let ((mi (vec-ref minsts i)))
+      (->> wm
+        (xa-air-ra-w-opnds (xa-air-ra-minst-uses mi) bw)
+        (xa-air-ra-w-opnds (xa-air-ra-minst-defs mi) bw)
+        (xa-air-ra-w-insts minsts (fx+ i 1) n bw)))))
 
 ;; Accumulates loop-depth-weighted spill costs for all vregs across `order`.
 (def xa-air-ra-w-blks (ord blks ord-pos backedges hdr-m wm)
@@ -2595,10 +2685,11 @@
            (wm0 (if (and (pairp params) (xa-sb-has-p bid hdr-m))
                   (xa-air-ra-w-vids params (fx* 2 bw) wm)
                   (xa-air-ra-w-vids params bw wm)))
-           (minsts (xa-air-ra-mblk-minsts blk))
-           (wm1 (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw wm0))
-           (wm2 (xa-air-ra-w-ecs (xa-air-ra-mblk-edge-copies blk) bw wm1)))
-      (xa-air-ra-w-blks (cdr ord) blks ord-pos backedges hdr-m wm2))))
+           (minsts (xa-air-ra-mblk-minsts blk)))
+      (->> wm0
+        (xa-air-ra-w-insts minsts 0 (vec-len minsts) bw)
+        (xa-air-ra-w-ecs (xa-air-ra-mblk-edge-copies blk) bw)
+        (xa-air-ra-w-blks (cdr ord) blks ord-pos backedges hdr-m)))))
 
 ;; Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction.
 (def xa-air-ra-compute-weights (order blks)
@@ -2734,21 +2825,21 @@
       (xa-air-ra-ls-step (car sorted-ivs) target clob-map allow-gc-p allow-raw-root-p weight-m st))))
 
 ;; Collects the set of all physical registers actually assigned to at least one vreg.
-(def xa-air-ra-collect-used-regs-map (vregs i n loc-map used-m)
+(def xa-air-ra-collect-used-regs-map ((vregs vec) (i i64) (n i64) (loc-map map) (used-m xa-air-ra-str-set)) -> xa-air-ra-str-set
   (if (fx>= i n)
     used-m
     (let* ((vid (xa-air-ra-vreg-id (vec-ref vregs i)))
-           (loc (xa-sb-get-val vid loc-map)))
+           (loc (get loc-map vid)))
       (if (stringp loc)
-        (xa-air-ra-collect-used-regs-map vregs (fx+ i 1) n loc-map (xa-sb-put loc t used-m))
+        (xa-air-ra-collect-used-regs-map vregs (fx+ i 1) n loc-map (put used-m loc t))
         (xa-air-ra-collect-used-regs-map vregs (fx+ i 1) n loc-map used-m)))))
 
 ;; Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-(def xa-air-ra-filter-ordered-used (regs used-m acc)
+(def xa-air-ra-filter-ordered-used ((regs xa-air-ra-reg-list) (used-m xa-air-ra-str-set) (acc xa-air-ra-reg-list)) -> xa-air-ra-reg-list
   (if (null regs)
     (reverse acc)
     (let ((r (car regs)))
-      (if (xa-sb-has-p r used-m)
+      (if (has used-m r)
         (xa-air-ra-filter-ordered-used (cdr regs) used-m (cons r acc))
         (xa-air-ra-filter-ordered-used (cdr regs) used-m acc)))))
 
@@ -3900,10 +3991,10 @@
         (xa-air-ra-chk-parcopies (cdr pcs) (xa-air-ra-chk-parcopy-movs movs errs))))))
 
 ;; Tallies 16-byte SIMD vs 8-byte scalar raw slots observed by the checker to independently validate `raw-bytes`.
-(def xa-air-ra-chk-sum-raw-sizes (keys raw-sizes n16 n8)
+(def xa-air-ra-chk-sum-raw-sizes ((keys xa-air-ra-iset) (raw-sizes xa-air-ra-int-map) (n16 i64) (n8 i64)) -> xa-air-ra-int-pair
   (if (null keys)
     (cons n16 n8)
-    (let ((sz (xa-sb-get-val (car keys) raw-sizes)))
+    (let ((sz (get raw-sizes (car keys))))
       (if (fx> sz 8)
         (xa-air-ra-chk-sum-raw-sizes (cdr keys) raw-sizes (fx+ n16 1) n8)
         (xa-air-ra-chk-sum-raw-sizes (cdr keys) raw-sizes n16 (fx+ n8 1))))))
@@ -4113,7 +4204,7 @@
                  acc)))))))
 
 ;; Generates a contiguous list of sequential vreg IDs for stress-block parameters or body defs.
-(def xa-air-ra-gen-vid-list (start cnt acc)
+(def xa-air-ra-gen-vid-list ((start i64) (cnt i64) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (if (fx<= cnt 0) (reverse acc) (xa-air-ra-gen-vid-list (fx+ start 1) (fx- cnt 1) (cons start acc))))
 
 ;; Constructs a cyclic CFG with loops, diamonds, cold blocks, arena regions, and swapping edge copies for stress testing.
