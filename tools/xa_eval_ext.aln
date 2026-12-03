@@ -173,6 +173,10 @@
 (def xae-genv-stash ((genv vec)) -> (list any) (at genv 6))
 ;; Reads the unique environment identity used to detect cross-environment closure calls.
 (def xae-genv-id ((genv vec)) (at genv 7))
+;; Returns t iff genv is a sandboxed pure macro-expansion environment where effectful builtins are forbidden.
+(def xae-genv-pure-p ((genv vec)) -> bool
+  (let ((gid (xae-genv-id genv)))
+    (and (pairp gid) (eq (car gid) 'pure-env))))
 ;; Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
 (def xae-genv-depth ((genv vec)) -> i64 (at genv 8))
 ;; Reads whether --check-contracts runtime contract checking is enabled.
@@ -1854,7 +1858,8 @@
            (pargs (cdr pat)))
        (cond
          ((not (symbolp hd)) (xae-raise "match: invalid pattern"))
-         ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) seen)
+         ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
+          (if (xae-proper-list-p pargs) seen (xae-raise "match: invalid pattern list")))
          ((eq hd 'or) (xae-pat-check-dups-or pargs genv seen seen))
          (t (xae-pat-check-dups-list pargs genv seen)))))))
 
@@ -3491,11 +3496,35 @@
 (def xae-eval-recv-match (clauses lenv genv) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-recv-match-d clauses lenv genv (xae-genv-depth genv)))
 
+;; Recognizes unshadowable control/effectful builtins that module macro templates shield via __xa_b_* aliases.
+(def xae-mtp-shielded-bi-p ((nm str)) -> bool
+  (and (fx< (string-find nm "|" 0) 0)
+       (fx>= (string-find
+               "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|"
+               (cat "|" (cat nm "|")) 0)
+             0)))
+
+;; Extracts the canonical builtin name from a shielded __xa_b_* alias string, or nil when not a shielded alias.
+(def xae-shielded-bi-alias-name ((s str))
+  (if (and (fx> (len s) 7) (fx= (at s 0) 95) (fx= (at s 1) 95))
+    (let ((low (string-downcase s)))
+      (if (equal (sub low 0 7) "__xa_b_")
+        (let ((bn (sub low 7 (len low))))
+          (if (xae-mtp-shielded-bi-p bn) bn nil))
+        nil))
+    nil))
+
 ;; Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
 (def xae-eval-call-slow (hd args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (let ((fn (xae-env-lookup hd lenv genv)))
-    (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
-      (xae-apply-tail-d fn arg-vals ng1 d))))
+  (let ((bn (xae-shielded-bi-alias-name (str hd))))
+    (if bn
+      (if (and (not (equal bn "error")) (xae-genv-pure-p genv))
+        (xae-raise (cat "Undefined variable: " (str hd)))
+        (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+          (xae-dispatch-builtin-d (sym bn) arg-vals ng1 d)))
+      (let ((fn (xae-env-lookup hd lenv genv)))
+        (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
+          (xae-apply-tail-d fn arg-vals ng1 d))))))
 
 ;; Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
 (def xae-hot-unshadowed-p ((hd sym) (lenv xae-lenv) (genv vec)) -> bool
@@ -3872,12 +3901,6 @@
      (xae-raise "Module error: import must be at top level"))
     (__xa_vec_lit
      (values (apply vec args) genv))
-    (__xa_b_xa-try
-     (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
-       (xae-dispatch-builtin-d 'xa-try arg-vals ng1 d)))
-    (__xa_b_error
-     (bind (arg-vals ng1) (xae-eval-args-d args lenv genv d)
-       (xae-dispatch-builtin-d 'error arg-vals ng1 d)))
     ((fxshl fxshr)
      (if (and (pairp args) (pairp (cdr args)) (null (cddr args))
               (numberp (cadr args)) (not (xae-fix61p (cadr args))))
@@ -5130,7 +5153,7 @@
             (t
              (xae-raise (cat "Module error: unknown import option " ks)))))))))
 
-;; Binds unqualified imported names while rejecting conflicts with local defs, top-level macros, or other imports.
+;; Binds unqualified imported names while rejecting conflicts with local defs, top-level defs, top-level macros, or other imports.
 (def xae-mod-bind-unqual-keys ((keys xae-str-list) (tname str) curmod (localdefs xae-str-set) (unqual (map str xae-str-pair)) (macset xae-str-set)) -> (map str xae-str-pair)
   (if (null keys)
     unqual
@@ -5139,8 +5162,10 @@
         (xae-raise (cat "Module error: ambiguous import of " k " conflicts with local definition in " curmod))
         (let ((prev (get unqual k))
               (nq (cat tname "/" k)))
-          (if (and (null curmod) (has localdefs k) (has macset k))
-            (xae-raise (cat "Module error: local definition of " k " conflicts with imported macro " nq)))
+          (if (and (null curmod) (has localdefs k))
+            (if (has macset k)
+              (xae-raise (cat "Module error: local definition of " k " conflicts with imported macro " nq))
+              (xae-raise (cat "Module error: top-level definition of " k " conflicts with imported " nq))))
           (if (and (not (null prev)) (not (equal (cdr prev) nq)))
             (xae-raise (cat "Module error: ambiguous unqualified import of " k " from " (car prev) " and " tname))
             (xae-mod-bind-unqual-keys (cdr keys) tname curmod localdefs (put unqual k (cons tname nq)) macset)))))))
@@ -5306,13 +5331,17 @@
        (if (not (symbolp hd))
          (cons pat pvars)
          (let ((hn (string-downcase (str hd))))
-           (if (or (equal hn "quote") (equal hn "__xa_vec_lit"))
-             (cons pat pvars)
-             (let* ((nhd (if (or (equal hn "cons") (equal hn "vec") (equal hn "list") (equal hn "or"))
-                           hd
-                           (xae-mod-rw-sym hd (map) nil env)))
-                    (res (xae-mod-pat-list (cdr pat) env pvars nil)))
-               (cons (cons nhd (car res)) (cdr res))))))))))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+              (cons pat pvars))
+             ((not (xae-proper-list-p (cdr pat)))
+              (xae-raise (if (equal hn "or") "match: invalid or pattern" "match: invalid pattern list")))
+             (t
+              (let* ((nhd (if (or (equal hn "cons") (equal hn "vec") (equal hn "list") (equal hn "or"))
+                            hd
+                            (xae-mod-rw-sym hd (map) nil env)))
+                     (res (xae-mod-pat-list (cdr pat) env pvars nil)))
+                (cons (cons nhd (car res)) (cdr res)))))))))))
 
 ;; Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings.
 (def xae-mod-pat-list (xs env pvars acc)
@@ -5893,15 +5922,21 @@
              (list (xae-mtp-rw-type t0 mlex env) (xae-mtp-sub p0 sc mlex env)))))
         (xae-mtp-rw-type rawret mlex env)))))
 
-;; Rewrites template parameter list entries (types, defaults, unquote holes) while extending template binder scope.
-(def xae-mtp-params-loop (ps sc nsc mlex env acc)
+;; Collects literal parameter names before rewriting refinements, leaving unquote holes opaque.
+(def xae-mtp-params-scope (ps sc)
+  (if (or (null (pairp ps)) (xae-mtp-hole-p ps))
+    sc
+    (xae-mtp-params-scope (cdr ps) (xae-mtp-bind (car ps) sc))))
+
+;; Rewrites template parameter types, in-scope refinements, and unquote holes.
+(def xae-mtp-params-loop (ps sc mlex env acc)
   (cond
-    ((null ps) (cons (reverse acc) nsc))
-    ((null (pairp ps)) (cons (xae-mtp-rev-onto acc ps) nsc))
-    ((xae-mtp-hole-p ps) (cons (xae-mtp-rev-onto acc (xae-mtp-hole ps mlex env)) nsc))
+    ((null ps) (reverse acc))
+    ((null (pairp ps)) (xae-mtp-rev-onto acc ps))
+    ((xae-mtp-hole-p ps) (xae-mtp-rev-onto acc (xae-mtp-hole ps mlex env)))
     (t
      (let ((p (car ps)))
-       (xae-mtp-params-loop (cdr ps) sc (xae-mtp-bind p nsc) mlex env
+       (xae-mtp-params-loop (cdr ps) sc mlex env
          (cons
            (cond
              ((xae-mtp-hole-p p) (xae-mtp-hole p mlex env))
@@ -5912,21 +5947,51 @@
              (t p))
            acc))))))
 
+;; Returns rewritten template parameters and their scope for the surrounding body and contracts.
+(def xae-mtp-params (ps sc mlex env)
+  (let ((psc (xae-mtp-params-scope ps sc)))
+    (cons (xae-mtp-params-loop ps psc mlex env nil) psc)))
+
 ;; Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes.
 (def xae-mtp-lambda (f sc mlex env)
   (if (and (pairp (cdr f)) (xae-mtp-params-ok (nth 1 f)))
-    (let ((pr (xae-mtp-params-loop (nth 1 f) sc sc mlex env nil)))
+    (let ((pr (xae-mtp-params (nth 1 f) sc mlex env)))
       (cons (car f) (cons (car pr) (xae-mtp-list (cdr (cdr f)) (cdr pr) mlex env))))
     (xae-mtp-opaque f mlex env)))
 
-;; (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope body
+;; Rewrites leading requires/ensures/decreases clauses of a template def body, scoping result only inside ensures.
+(def xae-mtp-contracts-body (xs sc mlex env acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (pairp xs)) (xae-mtp-rev-onto acc xs))
+    ((xae-mtp-hole-p xs) (xae-mtp-rev-onto acc (xae-mtp-hole xs mlex env)))
+    (t
+     (let ((f (car xs)))
+       (cond
+         ((xae-mtp-hole-p f)
+          (xae-mtp-contracts-body (cdr xs) sc mlex env (cons (xae-mtp-hole f mlex env) acc)))
+         ((and (not (null (cdr xs))) (pairp f) (symbolp (car f)))
+          (let ((hn (string-downcase (str (car f)))))
+            (cond
+              ((equal hn "ensures")
+               (xae-mtp-contracts-body (cdr xs) sc mlex env
+                 (cons (cons (car f) (xae-mtp-list (cdr f) (put sc "result" t) mlex env)) acc)))
+              ((or (equal hn "requires") (equal hn "decreases"))
+               (xae-mtp-contracts-body (cdr xs) sc mlex env
+                 (cons (cons (car f) (xae-mtp-list (cdr f) sc mlex env)) acc)))
+              (t (xae-mtp-list-loop xs sc mlex env acc)))))
+         (t (xae-mtp-list-loop xs sc mlex env acc)))))))
+
+;; (def name|(name tp1 ...) params [-> ret] [!caps] body...) emitted by a template: name/tparams belong to use site; params scope contracts/body (`result` only in return refinements and `ensures`).
 (def xae-mtp-def (f sc mlex env)
   (let ((hdr (if (pairp (cdr f)) (nth 1 f) nil))
-        (after (if (and (pairp (cdr f)) (pairp (cdr (cdr f)))) (cdr (cdr (cdr f))) nil)))
+        (after (if (and (pairp (cdr f)) (pairp (cdr (cdr f)))) (cdr (cdr (cdr f))) nil))
+        (isdm (equal (string-downcase (str (car f))) "defmacro")))
     (if (and (pairp (cdr f)) (pairp (cdr (cdr f)))
              (xae-mtp-hdr-ok hdr)
+             (or (symbolp hdr) (xae-mtp-hole-p hdr) (not isdm))
              (xae-mtp-params-ok (nth 2 f)))
-      (let* ((hasret (and (pairp after) (symbolp (car after))
+      (let* ((hasret (and (not isdm) (pairp after) (symbolp (car after))
                           (equal (string-downcase (str (car after))) "->")))
              (retok (or (not hasret) (and (pairp (cdr after)) (pairp (cddr after))))))
         (if (not retok)
@@ -5935,16 +6000,18 @@
                           (xae-mtp-hdr-tpset (cdr hdr) (map))
                           (map)))
                  (env1 (xae-mod-env-with-tpset env tpset))
-                 (pr (xae-mtp-params-loop (nth 2 f) sc (put sc "result" t) mlex env1 nil))
-                 (sc1 (cdr pr))
+                 (pr (xae-mtp-params (nth 2 f) sc mlex env1))
+                 (bsc (cdr pr))
                  (nhdr (xae-mtp-rw-hdr hdr mlex env))
-                 (nret (if hasret (xae-mtp-rw-ret (cadr after) sc1 mlex env1) nil))
+                 (nret (if hasret (xae-mtp-rw-ret (cadr after) (put bsc "result" t) mlex env1) nil))
                  (after1 (if hasret (cddr after) after))
-                 (hascap (and (pairp after1) (pairp (cdr after1))
+                 (hascap (and (not isdm) (pairp after1) (pairp (cdr after1))
                               (or (xae-sym-bang-p (car after1))
                                   (and (pairp (car after1)) (xae-sym-bang-p (car (car after1)))))))
                  (rem (if hascap (cdr after1) after1))
-                 (nbody (xae-mtp-list rem sc1 mlex env1))
+                 (nbody (if isdm
+                          (xae-mtp-list rem bsc mlex env1)
+                          (xae-mtp-contracts-body rem bsc mlex env1 nil)))
                  (wcap (if hascap (cons (car after1) nbody) nbody))
                  (nrest (if hasret (cons (car after) (cons nret wcap)) wcap)))
             (cons (car f) (cons nhdr (cons (car pr) nrest))))))
@@ -6001,7 +6068,7 @@
 ;; Scope-aware template rewriter for (bind/mv-let vars producer body...), scoping vars only over body.
 (def xae-mtp-bind-form (f sc mlex env)
   (if (and (pairp (cdr f)) (pairp (cdr (cdr f))) (xae-mtp-params-ok (nth 1 f)))
-    (let ((pr (xae-mtp-params-loop (nth 1 f) sc sc mlex env nil)))
+    (let ((pr (xae-mtp-params (nth 1 f) sc mlex env)))
       (cons (car f)
         (cons (car pr)
           (cons (xae-mtp-sub (nth 2 f) sc mlex env)
@@ -6086,13 +6153,13 @@
                 (cons (car pr) (xae-mtp-list (cdr cl) (cdr pr) mlex env)))))
            acc))))))
 
-;; Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+;; Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable __xa_b_* aliases.
 (def xae-mtp-call-head (s sc env)
   (let ((r (xae-mtp-sym s sc env)))
     (if (and (symbolp r) (eq r s) (not (null s)))
       (let ((nm (string-downcase (str s))))
         (if (and (null (has sc nm))
-                 (or (equal nm "xa-try") (equal nm "error")))
+                 (xae-mtp-shielded-bi-p nm))
           (sym (cat "__xa_b_" nm))
           r))
       r)))
@@ -6667,12 +6734,93 @@
         (let ((_ok (xae-mod-chk-priv-stk (list f) privmap nil)))
           (xae-mod-enforce-privs-loop (cdr forms) privmap (cons f acc)))))))
 
+;; Collects lowercase symbol names from a top-level import's :only list without raising on malformed input.
+(def xae-mod-imp-only-set (syms acc)
+  (cond
+    ((null syms) (cons t acc))
+    ((and (pairp syms) (symbolp (car syms)) (not (null (car syms))))
+     (xae-mod-imp-only-set (cdr syms) (put acc (string-downcase (str (car syms))) t)))
+    (t nil)))
+
+;; Parses top-level import options to detect unqualified imports (:as absent) and any :only filter without raising.
+(def xae-mod-imp-unqual-opts (opts hasonly onlyset)
+  (cond
+    ((null opts) (vec t hasonly onlyset))
+    ((not (symbolp (car opts))) nil)
+    (t
+     (let ((ks (string-downcase (str (car opts)))))
+       (cond
+         ((equal ks ":as") nil)
+         ((equal ks ":only")
+          (if (or hasonly (not (pairp (cdr opts))) (not (xae-proper-list-p (cadr opts))))
+            nil
+            (let ((os (xae-mod-imp-only-set (cadr opts) (map))))
+              (if (null os)
+                nil
+                (xae-mod-imp-unqual-opts (cddr opts) t (cdr os))))))
+         (t nil))))))
+
+;; Adds unqualified-imported exported type arities from one module into the top-level type map for struct parsing.
+(def xae-mod-imp-add-types (ks expmap typmap hasonly onlyset acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (if (and (has expmap k) (or (null hasonly) (has onlyset k)))
+        (let* ((ar0 (get typmap k))
+               (ar (if (numberp ar0) ar0 0)))
+          (xae-mod-imp-add-types (cdr ks) expmap typmap hasonly onlyset (put acc k ar)))
+        (xae-mod-imp-add-types (cdr ks) expmap typmap hasonly onlyset acc)))))
+
+;; Extends top-level type arities with exported types brought into scope by an unqualified top-level (import ...).
+(def xae-mod-imp-types-step (impform modmap typs)
+  (if (or (not (xae-proper-list-p impform)) (not (pairp (cdr impform))) (not (symbolp (cadr impform))))
+    typs
+    (let ((mrec (get modmap (string-downcase (str (cadr impform))))))
+      (if (null mrec)
+        typs
+        (let ((opts (xae-mod-imp-unqual-opts (cddr impform) nil (map))))
+          (if (null opts)
+            typs
+            (let ((typmap (at mrec 2)))
+              (xae-mod-imp-add-types (map-keys typmap) (at mrec 0) typmap (at opts 1) (at opts 2) typs))))))))
+
+;; Adds the names a top-level struct/data/type declaration defines (type name, constructor, predicate, accessors,
+;; updaters) to the top-level definition set, tracking unqualified imported types in source order so single-field
+;; structs referencing imported types parse accurately before collision checks.
+(def xae-mod-top-decl-defs (forms modmap toptypes defs)
+  (if (null forms)
+    defs
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((equal hn "import")
+             (xae-mod-top-decl-defs (cdr forms) modmap (xae-mod-imp-types-step f modmap toptypes) defs))
+            ((or (equal hn "struct") (equal hn "defstruct"))
+             (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
+                    (sname (at hinfo 0))
+                    (d0 (put (put (put defs sname t) (cat "make-" sname) t) (cat sname "-p") t))
+                    (d1 (if (xae-proper-list-p f)
+                          (let ((fields (xae-mod-raw-struct-fields (cddr f) (xae-tparam-set (at hinfo 2) (map)) toptypes)))
+                            (if (xae-proper-list-p fields) (xae-mod-add-struct-defs sname fields d0) d0))
+                          d0)))
+               (xae-mod-top-decl-defs (cdr forms) modmap toptypes d1)))
+            ((equal hn "data")
+             (let ((tname (at (xae-parse-type-hdr (cadr f) "Data error") 0)))
+               (xae-mod-top-decl-defs (cdr forms) modmap toptypes (put (put defs tname t) (cat tname "-p") t))))
+            ((equal hn "type")
+             (let ((aname (at (xae-parse-type-alias-hdr (cadr f)) 0)))
+               (xae-mod-top-decl-defs (cdr forms) modmap toptypes (put defs aname t))))
+            (t (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs))))
+        (xae-mod-top-decl-defs (cdr forms) modmap toptypes defs)))))
+
 ;; Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
 (def xae-expand-modules-with-privs (forms)
   (let* ((col (xae-mod-collect-loop forms (map) (map) (map) (map)))
          (modmap (at col 0))
          (privmap (xae-mod-build-privmap-loop (map-keys modmap) modmap (map)))
-         (env0 (vec nil (at col 1) (at col 2) (at col 3) (map) (map) modmap nil nil (map) (map)))
+         (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
+         (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil nil (map) (map)))
          (rewritten (xae-mod-rw-top-list forms env0 nil nil)))
     (cons rewritten privmap)))
 
@@ -6812,15 +6960,14 @@
         (xae-mac-xam-pfx-p low)
         (and (xae-pv-xa-pfx-p low) (null (xae-pv-licm-pfx-p low))))))
 
-;; Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
+;; Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases).
 (def xae-pv-bad-op-head-p (s)
   (let ((low (string-downcase s)))
     (or (xae-pv-internal-op-p low)
         (xae-mac-xam-pfx-p low)
         (and (xae-pv-xa-pfx-p low)
              (not (equal low "__xa_vec_lit"))
-             (not (equal low "__xa_b_xa-try"))
-             (not (equal low "__xa_b_error"))))))
+             (null (xae-shielded-bi-alias-name low))))))
 
 ;; Raises the compiler-parity error for forbidden internal compiler operators in user code.
 (def xae-pv-forbid (s)
@@ -7621,8 +7768,7 @@
          (if (and (symbolp (car x))
                   (let ((sh (string-downcase (str (car x)))))
                     (or (equal sh "__xa_vec_lit")
-                        (equal sh "__xa_b_xa-try")
-                        (equal sh "__xa_b_error"))))
+                        (not (null (xae-shielded-bi-alias-name sh))))))
            (xae-mac-chk-out-loop (cons (cdr x) rem) args mid am dids gm)
            (xae-mac-chk-out-loop (cons (car x) (cons (cdr x) rem)) args mid am dids gm)))
         ((vecp x)
@@ -7838,7 +7984,7 @@
                    (equal (string-downcase (str (car pat))) ":after") (pairp (cdr pat)))
             (xae-mac-uses-match-cls (cdr cls) isrecv lex
               (cons (cons (cadr pat) lex) (xae-mac-push-lex crem lex stk)))
-            (let ((nlex (xae-mac-pat-lex (list pat) lex)))
+            (let ((nlex (xae-mac-clause-pat-lex pat lex)))
               (xae-mac-uses-match-cls (cdr cls) isrecv lex (xae-mac-push-lex crem nlex stk)))))))))
 
 ;; Scope-aware check testing whether an AST contains any unshadowed reference to a macro in mset.
@@ -8033,7 +8179,8 @@
     ((pairp xs) (xae-mac-push-any (cdr xs) (cons (car xs) stk)))
     (t (cons xs stk))))
 
-;; Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped.
+;; Extracts pattern-bound variable names into the lexical map so macro calls shadowed by match vars are skipped; a
+;; nested `else` binds like any name (a bare top-level `else` head is handled by `xae-mac-clause-pat-lex`).
 (def xae-mac-pat-lex (stk lex)
   (if (null stk)
     lex
@@ -8043,12 +8190,18 @@
         ((or (null p) (eq p t) (numberp p) (stringp p)) (xae-mac-pat-lex rem lex))
         ((symbolp p)
          (let ((s (string-downcase (str p))))
-           (if (or (equal s "_") (equal s "else")) (xae-mac-pat-lex rem lex) (xae-mac-pat-lex rem (put lex s t)))))
+           (if (equal s "_") (xae-mac-pat-lex rem lex) (xae-mac-pat-lex rem (put lex s t)))))
         ((pairp p)
          (if (and (symbolp (car p)) (or (eq (car p) 'quote) (eq (car p) '__xa_vec_lit)))
            (xae-mac-pat-lex rem lex)
            (xae-mac-pat-lex (xae-mac-push-any (cdr p) rem) lex)))
         (t (xae-mac-pat-lex rem lex))))))
+
+;; Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler.
+(def xae-mac-clause-pat-lex (pat lex)
+  (if (and (symbolp pat) (not (null pat)) (equal (string-downcase (str pat)) "else"))
+    lex
+    (xae-mac-pat-lex (list pat) lex)))
 
 ;; Macro-expands match/recv-match guards, bodies, and :after timeouts under per-arm pattern-bound scopes.
 (def xae-mac-exp-match (cls isrecv mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
@@ -8063,7 +8216,7 @@
             (bind (nt m1 t1) (xae-mac-exp-expr (cadr pat) mmap lex 0 mid tot menv)
               (bind (nb m2 t2) (xae-mac-exp-list crem mmap lex m1 t1 menv nil)
                 (xae-mac-exp-match (cdr cls) isrecv mmap lex m2 t2 menv (cons (cons (list (car pat) nt) nb) acc))))
-            (let ((nlex (xae-mac-pat-lex (list pat) lex)))
+            (let ((nlex (xae-mac-clause-pat-lex pat lex)))
               (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)) (pairp (cddr crem)))
                 (bind (ng m1 t1) (xae-mac-exp-expr (cadr crem) mmap nlex 0 mid tot menv)
                   (bind (nb m2 t2) (xae-mac-exp-list (cddr crem) mmap nlex m1 t1 menv nil)
@@ -9662,7 +9815,7 @@
                  node-listen node-connect xa-jit-call
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try))))
-    (xae-genv-with-bindings env bm)))
+    (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))
 
 ;; Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
 (def xae-make-env () -> vec

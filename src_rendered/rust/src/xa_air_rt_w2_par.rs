@@ -60,6 +60,7 @@ pub fn xa_air_rt_w2p_data() -> Val {
             vec![sym("data"), "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"],
             vec![sym("data"), "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
             vec![sym("data"), "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
+            vec![sym("data"), "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
             vec![sym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"],
             vec![sym("data"), "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
             vec![
@@ -7762,6 +7763,48 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
     vec![
         vec![
             sym("routine"),
+            "rt_w2p_in_jit_call_p",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("node"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 400]],
+                            0
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("while"),
+                    vec![sym("!="), sym("node"), 0],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("!="),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554352]], 0],
+                            2
+                        ],
+                        vec![sym("ret"), 1]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("node"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("node"), 33554424]], 0]
+                    ]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_call_clo_task",
             vec![vec![sym("clo"), sym("val")], vec![sym("argc"), sym("i64")], vec![sym("argv_i"), sym("i64")]],
             sym("->"),
@@ -11370,7 +11413,11 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("!="), vec![sym("tc-load"), sym("non-main")], 2],
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), vec![sym("tc-load"), sym("non-main")], 2],
+                            vec![sym("=="), vec![sym("call"), "rt_w2p_in_jit_call_p"], 0]
+                        ],
                         vec![
                             sym("progn"),
                             vec![sym("call-void"), "rt_w2p_enter_multicore"],
@@ -11660,7 +11707,8 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                                 sym("and"),
                                 vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
                                 vec![sym("!="), vec![sym("tc-load"), sym("non-main")], 2],
-                                vec![sym(">="), sym("n"), 4]
+                                vec![sym(">="), sym("n"), 4],
+                                vec![sym("=="), vec![sym("call"), "rt_w2p_in_jit_call_p"], 0]
                             ],
                             vec![
                                 sym("progn"),
@@ -12162,7 +12210,8 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                             sym("and"),
                             vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
                             vec![sym("!="), vec![sym("tc-load"), sym("non-main")], 2],
-                            vec![sym(">="), sym("nchunks"), 2]
+                            vec![sym(">="), sym("nchunks"), 2],
+                            vec![sym("=="), vec![sym("call"), "rt_w2p_in_jit_call_p"], 0]
                         ],
                         vec![
                             sym("progn"),
@@ -12704,7 +12753,8 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
                         vec![
                             sym("and"),
                             vec![sym("!="), vec![sym("tc-load"), sym("sandbox")], 2],
-                            vec![sym(">"), sym("n"), 1]
+                            vec![sym(">"), sym("n"), 1],
+                            vec![sym("=="), vec![sym("call"), "rt_w2p_in_jit_call_p"], 0]
                         ],
                         vec![
                             sym("if"),
@@ -13246,7 +13296,11 @@ pub fn xa_air_rt_w2p_pool_routines() -> Val {
             ],
             vec![
                 sym("if"),
-                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![
+                    sym("or"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("!="), vec![sym("call"), "rt_w2p_in_jit_call_p"], 0]
+                ],
                 vec![
                     sym("let"),
                     vec![vec![sym("fp"), sym("i64"), vec![sym("call"), "rt_alloc", 24]]],
@@ -15297,6 +15351,15 @@ pub fn xa_air_rt_w2p_actor_routines() -> Val {
                 vec![
                     sym("progn"),
                     vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_clone_err"]],
+                    vec![sym("ret"), vec![None]]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_w2p_in_jit_call_p"], 0],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_msg_jit_spawn"]],
                     vec![sym("ret"), vec![None]]
                 ]
             ],

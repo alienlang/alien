@@ -287,52 +287,53 @@ function xaRtEmitSandboxDataOnto(acc) {
   const __th_8 = xaRtDataCstr("rt_msg_sb_err", "Sandbox runtime error", __th_7);
   const __th_9 = xaRtDataCstr("rt_msg_type", "Runtime type error\n", __th_8);
   const __th_10 = xaRtDataCstr("rt_msg_clo_jit", "Cannot return closure from JIT/sandbox\n", __th_9);
-  const __th_11 = xaRtDataCstr("rt_msg_bad_ret", "return-val outside catch-return\n", __th_10);
-  const __th_12 = xaRtDataCstr("rt_msg_clo_str", "#<fn>", __th_11);
-  const __th_13 = xaRtDataCstr(
+  const __th_11 = xaRtDataCstr("rt_msg_jit_spawn", "spawn is not allowed inside xa-jit-call", __th_10);
+  const __th_12 = xaRtDataCstr("rt_msg_bad_ret", "return-val outside catch-return\n", __th_11);
+  const __th_13 = xaRtDataCstr("rt_msg_clo_str", "#<fn>", __th_12);
+  const __th_14 = xaRtDataCstr(
     "rt_msg_xfer_big",
     "Task value too large to transfer between threads (over 512 MiB)\n",
-    __th_12
-  );
-  const __th_14 = xaRtDataCstr(
-    "rt_msg_xfer_cell",
-    "Task value holds a mutable cell and cannot be transferred between threads\n",
     __th_13
   );
-  const __th_15 = xaRtDataCstr("rt_msg_xfer_bad", "Task value has a corrupt object header\n", __th_14);
-  const __th_16 = xaRtDataCstr("rt_msg_sb_ext_fut", "Sandbox error: cannot force external pending future", __th_15);
-  const __th_17 = xaRtDataCstr("rt_msg_not_fut", "Expected future\n", __th_16);
-  const __th_18 = xaRtDataCstr("rt_msg_fut_str", "#<future>", __th_17);
-  const __th_19 = xaRtDataCstr("rt_msg_obj_str", "#<obj>", __th_18);
-  const __th_20 = xaRtDataCstr("rt_msg_depth", "Maximum recursion depth exceeded\n", __th_19);
-  const __th_21 = xaRtDataCstr("rt_msg_catch_depth", "Catch-return nesting depth exceeded", __th_20);
-  const __th_22 = xaRtDataCstr("rt_msg_arena_depth", "with-arena nesting depth exceeded", __th_21);
-  const __th_23 = xaRtDataCstr("rt_msg_sb_mmap", "mmap-file not allowed in sandbox", __th_22);
-  const __th_24 = xaRtEmitVcfDataOnto(__th_23);
-  const __th_25 = xaRtDataCstr("rt_msg_sb_stack", "Sandbox stack limit exceeded", __th_24);
-  const __th_26 = xaRtDataCstr("rt_msg_stack_overflow", "Stack overflow\n", __th_25);
-  const __th_27 = xaRtDataCstr("rt_msg_mmf_notreg", "mmap-file: not a regular file\n", __th_26);
-  const __th_28 = xaRtDataCstr(
+  const __th_15 = xaRtDataCstr(
+    "rt_msg_xfer_cell",
+    "Task value holds a mutable cell and cannot be transferred between threads\n",
+    __th_14
+  );
+  const __th_16 = xaRtDataCstr("rt_msg_xfer_bad", "Task value has a corrupt object header\n", __th_15);
+  const __th_17 = xaRtDataCstr("rt_msg_sb_ext_fut", "Sandbox error: cannot force external pending future", __th_16);
+  const __th_18 = xaRtDataCstr("rt_msg_not_fut", "Expected future\n", __th_17);
+  const __th_19 = xaRtDataCstr("rt_msg_fut_str", "#<future>", __th_18);
+  const __th_20 = xaRtDataCstr("rt_msg_obj_str", "#<obj>", __th_19);
+  const __th_21 = xaRtDataCstr("rt_msg_depth", "Maximum recursion depth exceeded\n", __th_20);
+  const __th_22 = xaRtDataCstr("rt_msg_catch_depth", "Catch-return nesting depth exceeded", __th_21);
+  const __th_23 = xaRtDataCstr("rt_msg_arena_depth", "with-arena nesting depth exceeded", __th_22);
+  const __th_24 = xaRtDataCstr("rt_msg_sb_mmap", "mmap-file not allowed in sandbox", __th_23);
+  const __th_25 = xaRtEmitVcfDataOnto(__th_24);
+  const __th_26 = xaRtDataCstr("rt_msg_sb_stack", "Sandbox stack limit exceeded", __th_25);
+  const __th_27 = xaRtDataCstr("rt_msg_stack_overflow", "Stack overflow\n", __th_26);
+  const __th_28 = xaRtDataCstr("rt_msg_mmf_notreg", "mmap-file: not a regular file\n", __th_27);
+  const __th_29 = xaRtDataCstr(
     "rt_msg_rf_toolarge",
     "read-file: input exceeds the 67108864-byte limit for non-regular or unsized files\n",
-    __th_27
+    __th_28
   );
-  const __th_29 = xaRtDataCstr("rt_msg_sb_cap", "Capability violation", __th_28);
-  const __th_30 = xaRtDataCstr("rt_msg_bad_try", "xa-try expects a 0-arg function\n", __th_29);
-  const __th_31 = xaRtDataCstr("rt_msg_ellipsis", "...", __th_30);
-  const __th_32 = xaRtDataCstr("rt_msg_sb_lim", "Sandbox invalid limits", __th_31);
-  const __th_33 = xaRtDataCstr("rt_msg_unbound", "Unbound variable\n", __th_32);
-  const __th_34 = xaRtDataCstr(
+  const __th_30 = xaRtDataCstr("rt_msg_sb_cap", "Capability violation", __th_29);
+  const __th_31 = xaRtDataCstr("rt_msg_bad_try", "xa-try expects a 0-arg function\n", __th_30);
+  const __th_32 = xaRtDataCstr("rt_msg_ellipsis", "...", __th_31);
+  const __th_33 = xaRtDataCstr("rt_msg_sb_lim", "Sandbox invalid limits", __th_32);
+  const __th_34 = xaRtDataCstr("rt_msg_unbound", "Unbound variable\n", __th_33);
+  const __th_35 = xaRtDataCstr(
     "rt_msg_sexec_post",
     "' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)\n",
-    __th_33
+    __th_34
   );
-  const __th_35 = xaRtDataCstr("rt_msg_sexec_post2", "'\n", __th_34);
-  const __th_36 = xaRtDataCstr("rt_msg_sexec_pre", "sys-exec: cannot execute '", __th_35);
-  const __th_37 = xaRtDataCstr("rt_msg_pspawn_pre", "proc-spawn: cannot execute '", __th_36);
-  const __th_38 = xaRtDataCstr("rt_msg_rl_toolarge", "read-line exceeded 16 MiB limit\n", __th_37);
-  const __th_39 = xaRtDataCstr("rt_msg_proc_handle", "proc: invalid or closed handle\n", __th_38);
-  return xaRtDataCstr("rt_msg_proc_full", "proc-spawn: process table full\n", __th_39);
+  const __th_36 = xaRtDataCstr("rt_msg_sexec_post2", "'\n", __th_35);
+  const __th_37 = xaRtDataCstr("rt_msg_sexec_pre", "sys-exec: cannot execute '", __th_36);
+  const __th_38 = xaRtDataCstr("rt_msg_pspawn_pre", "proc-spawn: cannot execute '", __th_37);
+  const __th_39 = xaRtDataCstr("rt_msg_rl_toolarge", "read-line exceeded 16 MiB limit\n", __th_38);
+  const __th_40 = xaRtDataCstr("rt_msg_proc_handle", "proc: invalid or closed handle\n", __th_39);
+  return xaRtDataCstr("rt_msg_proc_full", "proc-spawn: process table full\n", __th_40);
 }
 
 /** Emit runtime error-trampoline labels (type/unbound/bad-ret/depth) and rt_check_no_nul rejecting embedded NUL bytes in OS paths. */
@@ -7280,6 +7281,9 @@ function xaRtEmitCliOutputOnto(acc) {
     movGsr(288n, 0n),
     movGsr(296n, 0n),
     movGsr(304n, 0n),
+    movRrip(1n, "rt_multicore_active"),
+    cmpRi(1n, 0n),
+    jcc("ne", "rt_rc_done_epi"),
     movRi(0n, 11n),
     movRi(6n, 33554432n),
     syscall(),
@@ -10184,7 +10188,7 @@ function xaRtEmitJitCallOnto(acc) {
     label("rt_b_xa_jit_call"),
     xaRtEmitJcSbChkOnto,
     xaRtEmitJitcFnchkOnto,
-    xaRtProWith(9n, 80n),
+    xaRtProWith(9n, 96n),
     movMr(5n, -40n, 7n),
     movMr(5n, -48n, 6n),
     movMr(5n, -56n, 2n),
@@ -10283,17 +10287,32 @@ function xaRtEmitJitCallOnto(acc) {
     movGsr(296n, 0n),
     movRm(11n, 5n, -104n),
     movGsr(304n, 11n),
+    movRgs(8n, 208n),
+    movMr(5n, -168n, 8n),
+    movRgs(9n, 224n),
+    movMr(5n, -176n, 9n),
+    cmpRi(8n, 0n),
+    jcc("e", "rt_jitc_nocb"),
+    call("rt_catch_barrier_task"),
+    label("rt_jitc_nocb"),
+    movRm(11n, 5n, -104n),
     callR(11n),
     movRm(7n, 5n, -96n),
     movRm(6n, 5n, -48n),
     leaRm(6n, 6n, 14n),
     call("rt_find_export"),
     cmpRi(0n, 0n),
-    jcc("e", "rt_rc_notfound"),
+    jcc("e", "rt_jitc_notfound"),
     movRr(7n, 0n),
     movRm(6n, 5n, -56n),
     call("rt_apply_list"),
     movMr(5n, -80n, 0n),
+    movRm(8n, 5n, -168n),
+    movGsr(208n, 8n),
+    movRm(8n, 5n, -176n),
+    movGsr(224n, 8n),
+    movRi(8n, 0n),
+    movGsr(200n, 8n),
     movRr(7n, 0n),
     movRm(6n, 5n, -88n),
     movRr(2n, 6n),
@@ -10315,7 +10334,34 @@ function xaRtEmitJitCallOnto(acc) {
     movRi(6n, 33554432n),
     xaRtEmitJitRstGs400Onto,
     movRm(0n, 5n, -80n),
-    xaRtEpiOnto
+    xaRtEpiOnto,
+    label("rt_jitc_notfound"),
+    movRm(8n, 5n, -168n),
+    movGsr(208n, 8n),
+    movRm(8n, 5n, -176n),
+    movGsr(224n, 8n),
+    movRi(8n, 0n),
+    movGsr(200n, 8n),
+    movRm(8n, 5n, -120n),
+    movGsr(280n, 8n),
+    movRm(8n, 5n, -128n),
+    movGsr(288n, 8n),
+    movRm(8n, 5n, -136n),
+    movGsr(296n, 8n),
+    movRm(8n, 5n, -144n),
+    movRm(9n, 5n, -160n),
+    cmpRi(9n, 0n),
+    jcc("e", "rt_jitc_nf_skip480"),
+    movRi(9n, 0n),
+    movGsr(480n, 9n),
+    movGsr(488n, 9n),
+    label("rt_jitc_nf_skip480"),
+    movGsr(304n, 8n),
+    movRi(0n, 11n),
+    movRm(7n, 5n, -88n),
+    movRi(6n, 33554432n),
+    xaRtEmitJitRstGs400Onto,
+    jmp("rt_rc_notfound")
   );
 }
 

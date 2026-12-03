@@ -1,0 +1,1 @@
+(8 7 7 6 #(err "Arity mismatch: function expects 1 argument, got 2\n") (5 2) (7 t) (3 2 5) #(ok 9) #(err "Expected pair\n") (5 9 49) 5 #(err "Type error: expected i64, got symbol\n") (5 6) 1000 (5) (5 5 5) 15 #(err "Expected integer\n") #(err "Expected integer\n"))

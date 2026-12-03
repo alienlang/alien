@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 399 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 400 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -8591,6 +8591,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
                             )
                         )
                     );
+                    let mv_call = (if al_truthy(is_user_call) { is_user_call } else { (tgt == "rt_b_funcall") });
                     let ret_vk = if (al_truthy(is_f64abi_tgt) || al_truthy(is_alloc_call) || al_truthy(xav_rt_i64_unbox_p(tgt))) {
                         2
                     } else {
@@ -8614,7 +8615,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
                     let nnfx = xav_nfx_put(nnfx0, 0, xav_rt_nonfx_ret_p(tgt));
                     let nfl_call = {
                         let fc = xav_flag_clr(f4, 31232);
-                        if al_truthy(is_user_call) {
+                        if al_truthy(mv_call) {
                             xav_flag_set(fc, 16384)
                         } else {
                             fc
@@ -9851,13 +9852,19 @@ pub fn xav_run_air_neg_loop(tests: XaiNegCaseList, cnt: i64, verbose: Val) -> Va
     (ok, ncnt, err)
 }
 
-/// Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
+/// Source fixture shared by the runtime regression corpus and the AIR verifier suites.
+pub fn xav_air_funcall_mv_path() -> String {
+    "tests/regress/sol1_r5_funcall_mv.aln"
+}
+
+/// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 pub fn xav_air_self_test_targets() -> XaiStrPairList {
     vec![
         cons("hello_pure", "examples/hello_pure.aln"),
         cons("multicore_actors", "examples/multicore_actors.aln"),
         cons("verif_targets", "bench/verify/verif_targets.aln"),
-        cons("mini_alien", "bench/mini_alien.aln")
+        cons("mini_alien", "bench/mini_alien.aln"),
+        cons("funcall_mv", xav_air_funcall_mv_path())
     ]
 }
 
@@ -10147,12 +10154,12 @@ pub fn xav_air_o2_self_test_targets() -> XaiStrPairList {
     vec![
         cons("hello_pure", "examples/hello_pure.aln"),
         cons("multicore_actors", "examples/multicore_actors.aln"),
-        cons("verif_targets", "bench/verify/verif_targets.aln")
+        cons("verif_targets", "bench/verify/verif_targets.aln"),
+        cons("funcall_mv", xav_air_funcall_mv_path())
     ]
 }
 
-/// Collect the 4x2 positive AIR results (xav-collect-air-pos) plus the `-O2` AIR target results ("air:<tag>:o2"),
-/// totaling verified AIR and MIR counts.
+/// Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
 // !caps: !io
 pub fn xav_collect_air_o2(targets: XaiStrPairList, rmap: Val, tot_af: i64, tot_mf: i64, tot_mi: i64, verbose: Val) -> Val {
     let (ok_p, af, mf, mi, err_p) = xav_collect_air_pos(xav_air_self_test_targets(), rmap, tot_af, tot_mf, tot_mi, verbose);
@@ -10276,6 +10283,9 @@ pub fn xav_run_air_suite_jobs(comp: String, td: String, verbose: Val, jobs: i64)
         vec![sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", None],
         vec![sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", true],
         vec![sym("air-o2"), "air:reg_n22:o2", n22_lp, "reg_n22_air_o2"],
+        vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
+        vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
+        vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         vec![sym("neg-air"), "neg:air"]
     ];
     let rmap = xav_st_run_pool(air_jobs, comp, td, rt_tbls, verbose, jobs);
@@ -10297,7 +10307,7 @@ pub fn xav_run_air_suite_jobs(comp: String, td: String, verbose: Val, jobs: i64)
                 if (al_at(rn, 0)).is_none() {
                     (None, (al_at(rn, 4)).to_string())
                 } else {
-                    (true, concat("air_targets=4x2+3xO2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", (al_at(rn, 1)).to_string(), "/", (al_at(rn, 2)).to_string()))
+                    (true, concat("air_targets=5x2+4xO2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", (al_at(rn, 1)).to_string(), "/", (al_at(rn, 2)).to_string()))
                 }
             }
         }
@@ -10380,15 +10390,13 @@ pub fn xav_run_gcd_units_rt_loop(cases: Val, comp: String, cnt: i64, verbose: Va
     }
 }
 
-/// Run the complete AIR+MIR verifier self-test suite (4x2 positive targets, 3 `-O2` targets with running GC slot counts,
-/// plus all fault-injection negative tests) and return a summary string.
+/// Run the complete AIR+MIR verifier self-test suite, including optimized and fault-injection cases.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xav_run_air_suite(comp: String, td: String, verbose: Val) -> Val {
     xav_run_air_suite_jobs(comp, td, verbose, 8)
 }
 
-/// Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
-/// AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
+/// Run the legacy, AIR/MIR, GC slot count, and encoder suites plus their regressions in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> Val {
     let rt_tbls = xav_make_rt_tables();
@@ -10457,6 +10465,9 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
         vec![sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", None],
         vec![sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", true],
         vec![sym("air-o2"), "air:reg_n22:o2", n22_lp, "reg_n22_air_o2"],
+        vec![sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
+        vec![sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", true],
+        vec![sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         vec![sym("gcd"), "gcd"],
         vec![sym("neg-leg"), "neg:leg"],
         vec![sym("neg-air"), "neg:air"]
@@ -10519,7 +10530,7 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                                         if (al_at(renc, 0)).is_none() {
                                             (None, concat("encoder cross-check failed: ", al_at(renc, 1)))
                                         } else {
-                                            xav_st_gcd_summary(rmap.get("gcd"), concat("targets=4x2 fns=", tot_fns.to_string(), " insts=", tot_insts.to_string(), " neg_rejected=", (al_at(rn_leg, 1)).to_string(), "/", (al_at(rn_leg, 2)).to_string()), concat("air_targets=4x2+3xO2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " ", al_at(renc, 1)))
+                                            xav_st_gcd_summary(rmap.get("gcd"), concat("targets=4x2 fns=", tot_fns.to_string(), " insts=", tot_insts.to_string(), " neg_rejected=", (al_at(rn_leg, 1)).to_string(), "/", (al_at(rn_leg, 2)).to_string()), concat("air_targets=5x2+4xO2 air_fns=", af.to_string(), " air_mir_fns=", mf.to_string(), " air_mir_insts=", mi.to_string(), " air_faults=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " ", al_at(renc, 1)))
                                         }
                                     }
                                 }
@@ -10545,7 +10556,7 @@ pub fn xav_print_help() -> Val {
     print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
     print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
     print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
-    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check");
+    print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (5x2+4xO2 + 71 neg) & encoder cross-check");
     print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --verbose, -v       Print per-target verification details");

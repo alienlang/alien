@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 399 fns, 0 structs | 57 effectful]
+// [Alien pure view (ts) | 400 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9342,6 +9342,7 @@ export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevV
               )
             )
           );
+          const mvCall = (al_truthy(isUserCall) ? isUserCall : al_equal(tgt, "rt_b_funcall"));
           const retVk = ((al_truthy(isF64abiTgt) || al_truthy(isAllocCall) || al_truthy(xavRtI64UnboxP(tgt))) ? 2n : 1n);
           const vk0 = xavVkClobberMaskLoop(vk, gset, 0n);
           const vk1a = xavVkSet(vk0, 0n, retVk);
@@ -9353,7 +9354,7 @@ export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevV
           const nnfx = xavNfxPut(nnfx0, 0n, xavRtNonfxRetP(tgt));
           const nflCall = (() => {
             const fc = xavFlagClr(f4, 31232n);
-            if (al_truthy(isUserCall)) {
+            if (al_truthy(mvCall)) {
               return xavFlagSet(fc, 16384n);
             } else {
               return fc;
@@ -10601,13 +10602,19 @@ export function xavRunAirNegLoop(tests: XaiNegCaseList, cnt: bigint, verbose: un
   return [ok, ncnt, err];
 }
 
-/** Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests. */
+/** Source fixture shared by the runtime regression corpus and the AIR verifier suites. */
+export function xavAirFuncallMvPath(): string {
+  return "tests/regress/sol1_r5_funcall_mv.aln";
+}
+
+/** Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression. */
 export function xavAirSelfTestTargets(): XaiStrPairList {
   return [
     cons("hello_pure", "examples/hello_pure.aln"),
     cons("multicore_actors", "examples/multicore_actors.aln"),
     cons("verif_targets", "bench/verify/verif_targets.aln"),
-    cons("mini_alien", "bench/mini_alien.aln")
+    cons("mini_alien", "bench/mini_alien.aln"),
+    cons("funcall_mv", xavAirFuncallMvPath())
   ];
 }
 
@@ -10901,14 +10908,12 @@ export function xavAirO2SelfTestTargets(): XaiStrPairList {
   return [
     cons("hello_pure", "examples/hello_pure.aln"),
     cons("multicore_actors", "examples/multicore_actors.aln"),
-    cons("verif_targets", "bench/verify/verif_targets.aln")
+    cons("verif_targets", "bench/verify/verif_targets.aln"),
+    cons("funcall_mv", xavAirFuncallMvPath())
   ];
 }
 
-/**
- * Collect the 4x2 positive AIR results (xav-collect-air-pos) plus the `-O2` AIR target results ("air:<tag>:o2"),
- * totaling verified AIR and MIR counts.
- */
+/** Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts. */
 /** @caps !io */
 export function xavCollectAirO2(targets: XaiStrPairList, rmap: unknown, totAf: bigint, totMf: bigint, totMi: bigint, verbose: unknown): unknown {
   const [okP, af, mf, mi, errP] = xavCollectAirPos(xavAirSelfTestTargets(), rmap, totAf, totMf, totMi, verbose);
@@ -11017,6 +11022,9 @@ export function xavRunAirSuiteJobs(comp: string, td: string, verbose: unknown, j
     [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null],
     [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true],
     [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"],
+    [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
+    [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
+    [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
     [sym("neg-air"), "neg:air"]
   ];
   const rmap = xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs);
@@ -11038,7 +11046,7 @@ export function xavRunAirSuiteJobs(comp: string, td: string, verbose: unknown, j
         if ((al_at(rn, 0n) === null)) {
           return [null, String(al_at(rn, 4n))];
         } else {
-          return [true, ("air_targets=4x2+3xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rn, 1n)) + "/" + String(al_at(rn, 2n)))];
+          return [true, ("air_targets=5x2+4xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rn, 1n)) + "/" + String(al_at(rn, 2n)))];
         }
       }
     }
@@ -11121,19 +11129,13 @@ export function xavRunGcdUnitsRtLoop(cases: unknown, comp: string, cnt: bigint, 
   }
 }
 
-/**
- * Run the complete AIR+MIR verifier self-test suite (4x2 positive targets, 3 `-O2` targets with running GC slot counts,
- * plus all fault-injection negative tests) and return a summary string.
- */
+/** Run the complete AIR+MIR verifier self-test suite, including optimized and fault-injection cases. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xavRunAirSuite(comp: string, td: string, verbose: unknown): unknown {
   return xavRunAirSuiteJobs(comp, td, verbose, 8n);
 }
 
-/**
- * Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
- * AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
- */
+/** Run the legacy, AIR/MIR, GC slot count, and encoder suites plus their regressions in parallel LPT order. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs: bigint): unknown {
   const rtTbls = xavMakeRtTables();
@@ -11185,6 +11187,9 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
     [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null],
     [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true],
     [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"],
+    [sym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", null],
+    [sym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true],
+    [sym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"],
     [sym("gcd"), "gcd"],
     [sym("neg-leg"), "neg:leg"],
     [sym("neg-air"), "neg:air"]
@@ -11247,7 +11252,7 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
                     if ((al_at(renc, 0n) === null)) {
                       return [null, ("encoder cross-check failed: " + al_at(renc, 1n))];
                     } else {
-                      return xavStGcdSummary(rmap.get("gcd"), ("targets=4x2 fns=" + String(totFns) + " insts=" + String(totInsts) + " neg_rejected=" + String(al_at(rnLeg, 1n)) + "/" + String(al_at(rnLeg, 2n))), ("air_targets=4x2+3xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rnAir, 1n)) + "/" + String(al_at(rnAir, 2n)) + " " + al_at(renc, 1n)));
+                      return xavStGcdSummary(rmap.get("gcd"), ("targets=4x2 fns=" + String(totFns) + " insts=" + String(totInsts) + " neg_rejected=" + String(al_at(rnLeg, 1n)) + "/" + String(al_at(rnLeg, 2n))), ("air_targets=5x2+4xO2 air_fns=" + String(af) + " air_mir_fns=" + String(mf) + " air_mir_insts=" + String(mi) + " air_faults=" + String(al_at(rnAir, 1n)) + "/" + String(al_at(rnAir, 2n)) + " " + al_at(renc, 1n)));
                     }
                   }
                 }
@@ -11273,7 +11278,7 @@ export function xavPrintHelp(): unknown {
   print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file");
   print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
-  print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check");
+  print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (5x2+4xO2 + 71 neg) & encoder cross-check");
   print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --verbose, -v       Print per-target verification details");

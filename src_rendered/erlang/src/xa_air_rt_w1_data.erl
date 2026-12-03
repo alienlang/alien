@@ -8520,7 +8520,7 @@ xa_air_rt_w1d_pvec_routines() ->
                     ['or', ['<', n, 0], ['>', n, 33554432]],
                     [progn, ['call-void', "rt_err_vsz", 33554432], [ret, [nil]]]
                 ],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', n, 1]]],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', [shr, n, 6], 1]]],
                 [
                     'let*',
                     [

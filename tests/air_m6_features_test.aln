@@ -913,7 +913,7 @@
          (ok3 (fast-pair-ok-p ctx dd (list "--backend" "air-m4b" "--no-typecheck") tsrc
                 (sh/path-join wd "fast_notc") (sh/path-join wd "cold_notc")))
          (sock (sh/path-join dd "alien.sock"))
-         (fp (s/trim (at (sh/exec-cmd (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y:%Z" "--" (ctx-comp ctx)) "") 1)))
+         (fp (s/trim (at (sh/exec-cmd (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y" "--" (ctx-comp ctx)) "") 1)))
          (tb (sh/path-join wd "rpc_tyerr"))
          (rt (daemon-rpc ctx sock (fast-req tsrc tb fp "air-m4b")))
          (f3 (chk (and ok3 (s/starts-with (at rt 1) "ERR ") (s/contains (at rt 1) "Type error") (not (sh/exists-p tb)))
@@ -936,7 +936,7 @@
                        " (" tag " daemon)")
                   (cat (both re) (both rer)) f4))
          (ro (sh/path-join wd "rpc_out"))
-         (r-bad (daemon-rpc ctx sock (fast-req src ro "0:0:0:0:0" "air-m4b")))
+         (r-bad (daemon-rpc ctx sock (fast-req src ro "0:0:0:0" "air-m4b")))
          (r-be (daemon-rpc ctx sock (fast-req src ro fp "rv64")))
          (r-elf (daemon-rpc ctx sock (fast-req src ro fp "elf")))
          (f6 (chk (and (s/contains (at r-bad 1) "ERR bad compile request or compiler identity mismatch")
@@ -1041,8 +1041,29 @@
          (f2 (chk (and (fx= (at rf 0) 0) (s/contains (at rf 1) "\"backend\":\"air-m4b\"")
                        (not (sh/exists-p (sh/path-join real "alien.sock"))))
                   "--fast --backend air-m4b with a symlinked --daemon-dir falls back to a cold build" (both rf) f1))
+         ;; R3-04: daemon identity ignores ctime (%Z), so adding a hardlink to the compiler binary keeps --fast warm.
+         (hl-dd (sh/path-join wd "hl_d"))
+         (hl-comp (sh/path-join wd "comp_copy"))
+         (hl-link (sh/path-join wd "comp_hl"))
+         (hl-bin (sh/path-join wd "hl_out"))
+         (_cp (sh/exec-cmd (list "/bin/cp" "--" (ctx-comp ctx) hl-comp) ""))
+         (_ch (sh/exec-cmd (list "/bin/chmod" "755" "--" hl-comp) ""))
+         (r-hs (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--backend" "air-m4b"
+                                  "--daemon-start" "--daemon-dir" hl-dd "--json") ""))
+         (_sl (sh/exec-cmd (list "/bin/sleep" "1.1") ""))
+         (_ln (sh/exec-cmd (list "/bin/ln" "--" hl-comp hl-link) ""))
+         (r-hf (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--backend" "air-m4b"
+                                  "--fast" "--daemon-dir" hl-dd "--json" "--file" (wpath ctx "fast_src.aln")
+                                  "--bin" hl-bin) ""))
+         (r-hr (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--backend" "air-m4b"
+                                  "--daemon-start" "--daemon-dir" hl-dd "--json") ""))
+         (_st (sh/exec-cmd (list (ctx-alien ctx) "--compiler" hl-comp "--daemon-stop" "--daemon-dir" hl-dd "--json") ""))
+         (f3 (chk (and (fx= (at r-hs 0) 0) (fx= (at r-hf 0) 0) (s/contains (at r-hf 1) "\"backend\":\"daemon\"")
+                       (fx= (at r-hr 0) 0) (s/contains (at r-hr 1) "\"ok\":true"))
+                  "R3-04: daemon identity ignores ctime (hardlink creation keeps --fast and --daemon-start warm)"
+                  (cat (both r-hs) (both r-hf) (both r-hr)) f2))
          (_rm (sh/rm-rf wd)))
-    f2))
+    f3))
 
 ;; Require start, stop and status to leave untrusted entries at alien.sock untouched.
 (def- fast-sock-control-refused-p (ctx dd actions) !exec

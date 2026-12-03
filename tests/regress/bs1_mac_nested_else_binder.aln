@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Only a bare top-level `else` clause head is a catch-all; an `else` nested inside a pattern is an ordinary
+;; binder, so it shadows a same-named top-level macro in its arm (the expander used to ignore it at any depth).
+(defmacro else (x) `(+ ,x ,x))
+(data (Option a) (None) (Some (val a)))
+
+;; Scales by 100 so a wrongly expanded `else` macro (which only doubles) is visible in the result.
+(def hundred (x) (* x 100))
+
+;; The nested binder calls the bound function; the top-level catch-all leaves the macro visible in its body.
+(def main ()
+  (list (match (Some hundred) ((Some else) (else 3)) (_ 0))
+        (match (None) ((Some f) (f 3)) (else (else 3)))))

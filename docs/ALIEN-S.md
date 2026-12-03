@@ -32,7 +32,9 @@ Typed Alien-S → runtime `routine` ──┘
 Migrated portable runtime leaves:
 
 - `src/xa_air_rt_w1_data.aln`: `rt_w1d_cmp_bytes` (unsigned lexicographic byte comparator for `map-keys` strings, symbols via `rt_w1d_cmp_str`, and slices), `rt_w1d_eq_bytes_raw` (shared across `rt_w1d_slice_eq_range`, `rt_b_slice_eq`, `rt_str_range_eq`, and `rt_b_string_eq_at`), and `rt_w1d_find_byte_raw` (called by `rt_b_u8_vec_find`).
-- `src/xa_air_rt_w1_num.aln`: `rt_w1n_parse_fixnum_fast` (shared by `rt_cstr_to_num` and `rt_b_string_to_number`) and `rt_w1n_scan_dec_exp` (shared by `rt_el_scan` and `rt_f64_parse_exact`).
+- `src/xa_air_rt_w1_num.aln`: `rt_w1n_scan_dec_exp` (shared by `rt_el_scan` and `rt_f64_parse_exact`).
+
+`rt_w1n_parse_fixnum_fast` (shared by `rt_cstr_to_num` and `rt_b_string_to_number`) started as a typed leaf but is now a hand-tuned portable `routine` that scans a bounded `(buf, n)` byte span with raw loads, so it is outside the typed subset. `tests/run_alien_s_num_selftest.aln` still checks both numeric leaves for AIR validity, `noguard`, no GC/caps/`val`, and native x86-64/AArch64 results.
 
 The legacy x86-64 runtime is unchanged. On x86-64 `air-m4b`, all portable runtime routines (including these Typed Alien-S leaves) are preassembled into `src/xa_air_rt_x64_tmpl.aln` via `make air-m4b-templates` (separate from the legacy x86 `make lowered` registry); on AArch64 (`--target aarch64-linux`), portable runtime lowering runs as part of compilation.
 

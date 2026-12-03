@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/run_alien_s_num_selftest.aln -- Isolated 6-stage verification for typed Alien-S numeric leaf migration
+;;; tests/run_alien_s_num_selftest.aln -- Isolated 6-stage verification for the portable numeric parse leaves
 ;;; Usage: [COMPILER=...] [ALIEN=...] [BASELINE_REF=...] ./tests/run_alien_s_num_selftest.aln [--use-compiler] [compiler-path]
 
 (import exp.str :as s)
@@ -259,7 +259,7 @@
                          nil)
                        (cons s2 alien-w)))))))))))))
 
-;; Stage 2: compile num_selftest and verify typed Alien-S leaf metadata, AIR verifier, and M4b selftest.
+;; Stage 2: compile num_selftest and verify numeric leaf metadata, AIR verifier, and M4b selftest.
 (def stage-2-verify-leaves (comp work-dir) (!io !fs !exec)
   (let* ((_p (print "=== 2. Typed Alien-S leaf metadata, AIR verifier, and M4b runtime selftest ==="))
          (comp-all (sh/path-join work-dir "xa_compiler_all.aln"))

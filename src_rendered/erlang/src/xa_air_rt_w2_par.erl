@@ -49,6 +49,7 @@ xa_air_rt_w2p_data() ->
     [data, "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"],
     [data, "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
     [data, "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
+    [data, "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
     [data, "rt_d_w2p_msg_net_err", "string", "Actor network error"],
     [data, "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
     [
@@ -4685,6 +4686,25 @@ xa_air_rt_w2p_pool_routines() ->
     [
         [
             routine,
+            "rt_w2p_in_jit_call_p",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[node, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 400]], 0]]],
+                [
+                    while,
+                    ['!=', node, 0],
+                    ['if', ['!=', [load, i64, ['i64->ptr', ['+', node, 33554352]], 0], 2], [ret, 1]],
+                    ['set!', node, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
             "rt_call_clo_task",
             [[clo, val], [argc, i64], [argv_i, i64]],
             '->',
@@ -6747,7 +6767,7 @@ xa_air_rt_w2p_pool_routines() ->
                     [[use_pool, i64, 0], [l0lk, i64, ['sym-addr', "rt_pool_l0_lock"]]],
                     [
                         'if',
-                        ['!=', ['tc-load', 'non-main'], 2],
+                        ['and', ['!=', ['tc-load', 'non-main'], 2], ['==', [call, "rt_w2p_in_jit_call_p"], 0]],
                         [
                             progn,
                             ['call-void', "rt_w2p_enter_multicore"],
@@ -6907,7 +6927,13 @@ xa_air_rt_w2p_pool_routines() ->
                         [[use_pool, i64, 0], [l0lk, i64, ['sym-addr', "rt_pool_l0_lock"]]],
                         [
                             'if',
-                            ['and', ['!=', ['tc-load', sandbox], 2], ['!=', ['tc-load', 'non-main'], 2], ['>=', n, 4]],
+                            [
+                                'and',
+                                ['!=', ['tc-load', sandbox], 2],
+                                ['!=', ['tc-load', 'non-main'], 2],
+                                ['>=', n, 4],
+                                ['==', [call, "rt_w2p_in_jit_call_p"], 0]
+                            ],
                             [
                                 progn,
                                 ['call-void', "rt_w2p_enter_multicore"],
@@ -7186,7 +7212,13 @@ xa_air_rt_w2p_pool_routines() ->
                     ],
                     [
                         'if',
-                        ['and', ['!=', ['tc-load', sandbox], 2], ['!=', ['tc-load', 'non-main'], 2], ['>=', nchunks, 2]],
+                        [
+                            'and',
+                            ['!=', ['tc-load', sandbox], 2],
+                            ['!=', ['tc-load', 'non-main'], 2],
+                            ['>=', nchunks, 2],
+                            ['==', [call, "rt_w2p_in_jit_call_p"], 0]
+                        ],
                         [
                             progn,
                             ['call-void', "rt_w2p_enter_multicore"],
@@ -7467,7 +7499,7 @@ xa_air_rt_w2p_pool_routines() ->
                     ['if', ['==', n, 0], [ret, [call, "rt_w2p_alloc_vec_nil", 0]]],
                     [
                         'if',
-                        ['and', ['!=', ['tc-load', sandbox], 2], ['>', n, 1]],
+                        ['and', ['!=', ['tc-load', sandbox], 2], ['>', n, 1], ['==', [call, "rt_w2p_in_jit_call_p"], 0]],
                         [
                             'if',
                             ['!=', ['tc-load', 'non-main'], 2],
@@ -7770,7 +7802,7 @@ xa_air_rt_w2p_pool_routines() ->
             ],
             [
                 'if',
-                ['==', ['tc-load', sandbox], 2],
+                ['or', ['==', ['tc-load', sandbox], 2], ['!=', [call, "rt_w2p_in_jit_call_p"], 0]],
                 [
                     'let',
                     [[fp, i64, [call, "rt_alloc", 24]]],
@@ -9067,6 +9099,11 @@ xa_air_rt_w2p_actor_routines() ->
                 'if',
                 ['==', ['tc-load', sandbox], 2],
                 [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_clone_err"]], [ret, [nil]]]
+            ],
+            [
+                'if',
+                ['!=', [call, "rt_w2p_in_jit_call_p"], 0],
+                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_w2p_msg_jit_spawn"]], [ret, [nil]]]
             ],
             [
                 'if',

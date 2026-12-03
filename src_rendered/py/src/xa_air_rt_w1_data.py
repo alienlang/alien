@@ -13095,7 +13095,7 @@ def xa_air_rt_w1d_pvec_routines():
                         [
                             sym("if"),
                             [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1]]
+                            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), [sym("shr"), sym("n"), 6], 1]]
                         ],
                         [
                             sym("let*"),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 821 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 822 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5345,14 +5345,12 @@ pub fn xa_cg_and(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
         let lp = xa_cmod_label(".Land_d_", mod_);
         let ldone = head(lp);
         let mod2 = tail(lp);
-        let res = xa_cg_and_loop(args, ldone, intail, ctx, mod2);
+        let sp = (if (intail == 2) { xa_cmod_label(".Land_s_", mod2) } else { cons(ldone, mod2) });
+        let lshort = head(sp);
+        let mod2s = tail(sp);
+        let res = xa_cg_and_loop(args, lshort, intail, ctx, mod2s);
         let ctxf = xa_ctx_with_fix(head(res), savedfix);
-        if (intail == true) {
-            xa_cg_and_tail_end(ldone, ctxf, tail(res))
-        } else {
-            let mod3 = xa_emit(tail(res), label(ldone));
-            cons(ctxf, mod3)
-        }
+        xa_cg_short_end(ldone, lshort, intail, ctxf, tail(res))
     }
 }
 
@@ -5360,6 +5358,19 @@ pub fn xa_cg_and(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
 pub fn xa_cg_and_tail_end(ldone: Val, ctx: Val, mod_: Val) -> Val {
     let mod2 = xa_emit(mod_, label(ldone));
     cons(ctx, xa_finish_tail(true, ctx, mod2))
+}
+
+/// Emit the short-circuit exit for `and`/`or`, clearing stale MV state on non-final short-circuits when `intail` is 2.
+pub fn xa_cg_short_end(ldone: Val, lshort: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
+    if (intail == true) {
+        xa_cg_and_tail_end(ldone, ctx, mod_)
+    } else if (intail == 2) {
+        let m1 = xa_emit(mod_, jmp(ldone), label(lshort));
+        let m2 = xa_clear_mv_if2(2, m1);
+        cons(ctx, xa_emit(m2, label(ldone)))
+    } else {
+        cons(ctx, xa_emit(mod_, label(ldone)))
+    }
 }
 
 /// Emit sequential short-circuit checks for `(and ...)`, branching out on `nil` (7) and narrowing subsequent operands.
@@ -5388,14 +5399,12 @@ pub fn xa_cg_or(args: Val, intail: Val, ctx: Val, mod_: Val) -> Val {
         let lp = xa_cmod_label(".Lor_d_", mod_);
         let ldone = head(lp);
         let mod2 = tail(lp);
-        let res = xa_cg_or_loop(args, ldone, intail, ctx, mod2);
+        let sp = (if (intail == 2) { xa_cmod_label(".Lor_s_", mod2) } else { cons(ldone, mod2) });
+        let lshort = head(sp);
+        let mod2s = tail(sp);
+        let res = xa_cg_or_loop(args, lshort, intail, ctx, mod2s);
         let ctxf = xa_ctx_with_fix(head(res), savedfix);
-        if (intail == true) {
-            xa_cg_and_tail_end(ldone, ctxf, tail(res))
-        } else {
-            let mod3 = xa_emit(tail(res), label(ldone));
-            cons(ctxf, mod3)
-        }
+        xa_cg_short_end(ldone, lshort, intail, ctxf, tail(res))
     }
 }
 

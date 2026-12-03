@@ -2249,10 +2249,10 @@ export function xacUxRpcControl(sock: string, req: string): XacResult<string> {
   return xacUxRpc(sock, req, "0.5s", "500");
 }
 
-/** Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons. */
+/** Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons. */
 /** @caps !exec */
 export function xacCompilerFingerprint(compiler: string): unknown {
-  const ex = sysExec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y:%Z", "--", compiler], "");
+  const ex = sysExec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y", "--", compiler], "");
   const fingerprint = xacTrim(head(tail(ex)));
   if (((head(ex) === 0n) && (al_len(fingerprint) > 0n))) {
     return fingerprint;

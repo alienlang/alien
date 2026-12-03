@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 399 fns, 0 structs | 57 effectful]
+// [Alien pure view (go) | 400 fns, 0 structs | 57 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -8702,6 +8702,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 							alEqual(tgt, "rt_call_clo") ||
 							alEqual(tgt, "rt_b_apply") ||
 							(!(alTruthy(xavStrStartsWithP(tgt, "rt_"))))))
+					mvCall := alOr(isUserCall, func() any { return alEqual(tgt, "rt_b_funcall") })
 					retVk := func() any { if (alTruthy(isF64abiTgt) || alTruthy(isAllocCall) || alTruthy(xavRtI64UnboxP(tgt))) { return 2 }; return 1 }()
 					vk0 := xavVkClobberMaskLoop(vk, gset, 0)
 					vk1a := xavVkSet(vk0, 0, retVk)
@@ -8713,7 +8714,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 					nnfx := xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt))
 					nflCall := func() any {
 						fc := xavFlagClr(f4, 31232)
-						if alTruthy(isUserCall) {
+						if alTruthy(mvCall) {
 							return xavFlagSet(fc, 16384)
 						} else {
 							return fc
@@ -9878,13 +9879,19 @@ func xavRunAirNegLoop(tests XaiNegCaseList, cnt int64, verbose any) (any, any, a
 	return ok, ncnt, err
 }
 
-// Return the four real `.aln` benchmark/example programs used for positive end-to-end AIR and AIR-M4b verifier self-tests.
+// Source fixture shared by the runtime regression corpus and the AIR verifier suites.
+func xavAirFuncallMvPath() string {
+	return "tests/regress/sol1_r5_funcall_mv.aln"
+}
+
+// Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 func xavAirSelfTestTargets() XaiStrPairList {
 	return []any{
 		alCons("hello_pure", "examples/hello_pure.aln"),
 		alCons("multicore_actors", "examples/multicore_actors.aln"),
 		alCons("verif_targets", "bench/verify/verif_targets.aln"),
 		alCons("mini_alien", "bench/mini_alien.aln"),
+		alCons("funcall_mv", xavAirFuncallMvPath()),
 	}
 }
 
@@ -10175,11 +10182,11 @@ func xavAirO2SelfTestTargets() XaiStrPairList {
 		alCons("hello_pure", "examples/hello_pure.aln"),
 		alCons("multicore_actors", "examples/multicore_actors.aln"),
 		alCons("verif_targets", "bench/verify/verif_targets.aln"),
+		alCons("funcall_mv", xavAirFuncallMvPath()),
 	}
 }
 
-// Collect the 4x2 positive AIR results (xav-collect-air-pos) plus the `-O2` AIR target results ("air:<tag>:o2"),
-// totaling verified AIR and MIR counts.
+// Collect the positive AIR, M4b and -O2 target results, totaling the verified AIR and MIR counts.
 // !caps: !io
 func xavCollectAirO2(targets XaiStrPairList, rmap any, totAf int64, totMf int64, totMi int64, verbose any) (any, any, any, any, any) {
 	okP, af, mf, mi, errP := xavCollectAirPos(xavAirSelfTestTargets(), rmap, totAf, totMf, totMi, verbose)
@@ -10303,6 +10310,9 @@ func xavRunAirSuiteJobs(comp string, td string, verbose any, jobs int64) (any, a
 		[]any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil},
 		[]any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"},
+		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
+		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
+		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
 		[]any{alSym("neg-air"), "neg:air"},
 	}
 	rmap := xavStRunPool(airJobs, comp, td, rtTbls, verbose, jobs)
@@ -10324,7 +10334,7 @@ func xavRunAirSuiteJobs(comp string, td string, verbose any, jobs int64) (any, a
 				if (alAt(rn, 0) == nil) {
 					return nil, alStr(alAt(rn, 4))
 				} else {
-					return true, alCat("air_targets=4x2+3xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rn, 1)), "/", alStr(alAt(rn, 2)))
+					return true, alCat("air_targets=5x2+4xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rn, 1)), "/", alStr(alAt(rn, 2)))
 				}
 			}
 		}
@@ -10403,15 +10413,13 @@ func xavRunGcdUnitsRtLoop(cases any, comp string, cnt int64, verbose any, logsRe
 	}
 }
 
-// Run the complete AIR+MIR verifier self-test suite (4x2 positive targets, 3 `-O2` targets with running GC slot counts,
-// plus all fault-injection negative tests) and return a summary string.
+// Run the complete AIR+MIR verifier self-test suite, including optimized and fault-injection cases.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunAirSuite(comp string, td string, verbose any) any {
 	return xavRunAirSuiteJobs(comp, td, verbose, 8)
 }
 
-// Part C driver: run positive 4x2 targets, rt_cmp_i/N-20/N-22 regressions, all negative fault tests, xa-gcd-run unit checks,
-// AIR/MIR suite (incl. 3 `-O2` targets), and encoder cross-check in parallel LPT order.
+// Run the legacy, AIR/MIR, GC slot count, and encoder suites plus their regressions in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
@@ -10492,6 +10500,9 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil},
 		[]any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"},
+		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
+		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
+		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
 		[]any{alSym("gcd"), "gcd"},
 		[]any{alSym("neg-leg"), "neg:leg"},
 		[]any{alSym("neg-air"), "neg:air"},
@@ -10554,7 +10565,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 										if (alAt(renc, 0) == nil) {
 											return nil, alCat("encoder cross-check failed: ", alAt(renc, 1))
 										} else {
-											return xavStGcdSummary(alGet(rmap, "gcd"), alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(alAt(rnLeg, 1)), "/", alStr(alAt(rnLeg, 2))), alCat("air_targets=4x2+3xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " ", alAt(renc, 1)))
+											return xavStGcdSummary(alGet(rmap, "gcd"), alCat("targets=4x2 fns=", alStr(totFns), " insts=", alStr(totInsts), " neg_rejected=", alStr(alAt(rnLeg, 1)), "/", alStr(alAt(rnLeg, 2))), alCat("air_targets=5x2+4xO2 air_fns=", alStr(af), " air_mir_fns=", alStr(mf), " air_mir_insts=", alStr(mi), " air_faults=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " ", alAt(renc, 1)))
 										}
 									}
 								}
@@ -10580,7 +10591,7 @@ func xavPrintHelp() any {
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
 	print("  --ir-file <ir>      Directly verify a dumped legacy IR S-expression file")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-	print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (4x2+3xO2 + 71 neg) & encoder cross-check")
+	print("  --self-test         Run legacy (4x2 + 80 neg + 9 gcd), AIR/MIR (5x2+4xO2 + 71 neg) & encoder cross-check")
 	print("  --jobs <N>          Parallel worker threads for --self-test / --air (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")

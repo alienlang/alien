@@ -18401,7 +18401,11 @@ func xaAirRtW1dPvecRoutines() any {
 					[]any{
 						alSym("if"),
 						[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
-						[]any{alSym("call-void"), "rt_w1d_sb_charge", []any{alSym("+"), alSym("n"), 1}},
+						[]any{
+							alSym("call-void"),
+							"rt_w1d_sb_charge",
+							[]any{alSym("+"), []any{alSym("shr"), alSym("n"), 6}, 1},
+						},
 					},
 					[]any{
 						alSym("let*"),

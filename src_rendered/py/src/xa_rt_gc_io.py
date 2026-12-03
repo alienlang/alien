@@ -281,52 +281,53 @@ def xa_rt_emit_sandbox_data_onto(acc):
     __th_8 = xa_rt_data_cstr("rt_msg_sb_err", "Sandbox runtime error", __th_7)
     __th_9 = xa_rt_data_cstr("rt_msg_type", "Runtime type error\n", __th_8)
     __th_10 = xa_rt_data_cstr("rt_msg_clo_jit", "Cannot return closure from JIT/sandbox\n", __th_9)
-    __th_11 = xa_rt_data_cstr("rt_msg_bad_ret", "return-val outside catch-return\n", __th_10)
-    __th_12 = xa_rt_data_cstr("rt_msg_clo_str", "#<fn>", __th_11)
-    __th_13 = xa_rt_data_cstr(
+    __th_11 = xa_rt_data_cstr("rt_msg_jit_spawn", "spawn is not allowed inside xa-jit-call", __th_10)
+    __th_12 = xa_rt_data_cstr("rt_msg_bad_ret", "return-val outside catch-return\n", __th_11)
+    __th_13 = xa_rt_data_cstr("rt_msg_clo_str", "#<fn>", __th_12)
+    __th_14 = xa_rt_data_cstr(
         "rt_msg_xfer_big",
         "Task value too large to transfer between threads (over 512 MiB)\n",
-        __th_12
-    )
-    __th_14 = xa_rt_data_cstr(
-        "rt_msg_xfer_cell",
-        "Task value holds a mutable cell and cannot be transferred between threads\n",
         __th_13
     )
-    __th_15 = xa_rt_data_cstr("rt_msg_xfer_bad", "Task value has a corrupt object header\n", __th_14)
-    __th_16 = xa_rt_data_cstr("rt_msg_sb_ext_fut", "Sandbox error: cannot force external pending future", __th_15)
-    __th_17 = xa_rt_data_cstr("rt_msg_not_fut", "Expected future\n", __th_16)
-    __th_18 = xa_rt_data_cstr("rt_msg_fut_str", "#<future>", __th_17)
-    __th_19 = xa_rt_data_cstr("rt_msg_obj_str", "#<obj>", __th_18)
-    __th_20 = xa_rt_data_cstr("rt_msg_depth", "Maximum recursion depth exceeded\n", __th_19)
-    __th_21 = xa_rt_data_cstr("rt_msg_catch_depth", "Catch-return nesting depth exceeded", __th_20)
-    __th_22 = xa_rt_data_cstr("rt_msg_arena_depth", "with-arena nesting depth exceeded", __th_21)
-    __th_23 = xa_rt_data_cstr("rt_msg_sb_mmap", "mmap-file not allowed in sandbox", __th_22)
-    __th_24 = xa_rt_emit_vcf_data_onto(__th_23)
-    __th_25 = xa_rt_data_cstr("rt_msg_sb_stack", "Sandbox stack limit exceeded", __th_24)
-    __th_26 = xa_rt_data_cstr("rt_msg_stack_overflow", "Stack overflow\n", __th_25)
-    __th_27 = xa_rt_data_cstr("rt_msg_mmf_notreg", "mmap-file: not a regular file\n", __th_26)
-    __th_28 = xa_rt_data_cstr(
+    __th_15 = xa_rt_data_cstr(
+        "rt_msg_xfer_cell",
+        "Task value holds a mutable cell and cannot be transferred between threads\n",
+        __th_14
+    )
+    __th_16 = xa_rt_data_cstr("rt_msg_xfer_bad", "Task value has a corrupt object header\n", __th_15)
+    __th_17 = xa_rt_data_cstr("rt_msg_sb_ext_fut", "Sandbox error: cannot force external pending future", __th_16)
+    __th_18 = xa_rt_data_cstr("rt_msg_not_fut", "Expected future\n", __th_17)
+    __th_19 = xa_rt_data_cstr("rt_msg_fut_str", "#<future>", __th_18)
+    __th_20 = xa_rt_data_cstr("rt_msg_obj_str", "#<obj>", __th_19)
+    __th_21 = xa_rt_data_cstr("rt_msg_depth", "Maximum recursion depth exceeded\n", __th_20)
+    __th_22 = xa_rt_data_cstr("rt_msg_catch_depth", "Catch-return nesting depth exceeded", __th_21)
+    __th_23 = xa_rt_data_cstr("rt_msg_arena_depth", "with-arena nesting depth exceeded", __th_22)
+    __th_24 = xa_rt_data_cstr("rt_msg_sb_mmap", "mmap-file not allowed in sandbox", __th_23)
+    __th_25 = xa_rt_emit_vcf_data_onto(__th_24)
+    __th_26 = xa_rt_data_cstr("rt_msg_sb_stack", "Sandbox stack limit exceeded", __th_25)
+    __th_27 = xa_rt_data_cstr("rt_msg_stack_overflow", "Stack overflow\n", __th_26)
+    __th_28 = xa_rt_data_cstr("rt_msg_mmf_notreg", "mmap-file: not a regular file\n", __th_27)
+    __th_29 = xa_rt_data_cstr(
         "rt_msg_rf_toolarge",
         "read-file: input exceeds the 67108864-byte limit for non-regular or unsized files\n",
-        __th_27
+        __th_28
     )
-    __th_29 = xa_rt_data_cstr("rt_msg_sb_cap", "Capability violation", __th_28)
-    __th_30 = xa_rt_data_cstr("rt_msg_bad_try", "xa-try expects a 0-arg function\n", __th_29)
-    __th_31 = xa_rt_data_cstr("rt_msg_ellipsis", "...", __th_30)
-    __th_32 = xa_rt_data_cstr("rt_msg_sb_lim", "Sandbox invalid limits", __th_31)
-    __th_33 = xa_rt_data_cstr("rt_msg_unbound", "Unbound variable\n", __th_32)
-    __th_34 = xa_rt_data_cstr(
+    __th_30 = xa_rt_data_cstr("rt_msg_sb_cap", "Capability violation", __th_29)
+    __th_31 = xa_rt_data_cstr("rt_msg_bad_try", "xa-try expects a 0-arg function\n", __th_30)
+    __th_32 = xa_rt_data_cstr("rt_msg_ellipsis", "...", __th_31)
+    __th_33 = xa_rt_data_cstr("rt_msg_sb_lim", "Sandbox invalid limits", __th_32)
+    __th_34 = xa_rt_data_cstr("rt_msg_unbound", "Unbound variable\n", __th_33)
+    __th_35 = xa_rt_data_cstr(
         "rt_msg_sexec_post",
         "' (bare names resolve only in /usr/bin:/bin:/usr/local/bin; use ./x or an absolute path)\n",
-        __th_33
+        __th_34
     )
-    __th_35 = xa_rt_data_cstr("rt_msg_sexec_post2", "'\n", __th_34)
-    __th_36 = xa_rt_data_cstr("rt_msg_sexec_pre", "sys-exec: cannot execute '", __th_35)
-    __th_37 = xa_rt_data_cstr("rt_msg_pspawn_pre", "proc-spawn: cannot execute '", __th_36)
-    __th_38 = xa_rt_data_cstr("rt_msg_rl_toolarge", "read-line exceeded 16 MiB limit\n", __th_37)
-    __th_39 = xa_rt_data_cstr("rt_msg_proc_handle", "proc: invalid or closed handle\n", __th_38)
-    return xa_rt_data_cstr("rt_msg_proc_full", "proc-spawn: process table full\n", __th_39)
+    __th_36 = xa_rt_data_cstr("rt_msg_sexec_post2", "'\n", __th_35)
+    __th_37 = xa_rt_data_cstr("rt_msg_sexec_pre", "sys-exec: cannot execute '", __th_36)
+    __th_38 = xa_rt_data_cstr("rt_msg_pspawn_pre", "proc-spawn: cannot execute '", __th_37)
+    __th_39 = xa_rt_data_cstr("rt_msg_rl_toolarge", "read-line exceeded 16 MiB limit\n", __th_38)
+    __th_40 = xa_rt_data_cstr("rt_msg_proc_handle", "proc: invalid or closed handle\n", __th_39)
+    return xa_rt_data_cstr("rt_msg_proc_full", "proc-spawn: process table full\n", __th_40)
 
 # Emit runtime error-trampoline labels (type/unbound/bad-ret/depth) and rt_check_no_nul rejecting embedded NUL bytes in OS paths.
 def xa_rt_emit_sec_helpers_onto(acc):
@@ -7096,6 +7097,9 @@ def xa_rt_emit_cli_output_onto(acc):
         mov_gsr(288, 0),
         mov_gsr(296, 0),
         mov_gsr(304, 0),
+        mov_rrip(1, "rt_multicore_active"),
+        cmp_ri(1, 0),
+        jcc("ne", "rt_rc_done_epi"),
         mov_ri(0, 11),
         mov_ri(6, 33554432),
         syscall(),
@@ -9945,7 +9949,7 @@ def xa_rt_emit_jit_call_onto(acc):
         label("rt_b_xa_jit_call"),
         xa_rt_emit_jc_sb_chk_onto,
         xa_rt_emit_jitc_fnchk_onto,
-        xa_rt_pro_with(9, 80),
+        xa_rt_pro_with(9, 96),
         mov_mr(5, -40, 7),
         mov_mr(5, -48, 6),
         mov_mr(5, -56, 2),
@@ -10044,17 +10048,32 @@ def xa_rt_emit_jit_call_onto(acc):
         mov_gsr(296, 0),
         mov_rm(11, 5, -104),
         mov_gsr(304, 11),
+        mov_rgs(8, 208),
+        mov_mr(5, -168, 8),
+        mov_rgs(9, 224),
+        mov_mr(5, -176, 9),
+        cmp_ri(8, 0),
+        jcc("e", "rt_jitc_nocb"),
+        call("rt_catch_barrier_task"),
+        label("rt_jitc_nocb"),
+        mov_rm(11, 5, -104),
         call_r(11),
         mov_rm(7, 5, -96),
         mov_rm(6, 5, -48),
         lea_rm(6, 6, 14),
         call("rt_find_export"),
         cmp_ri(0, 0),
-        jcc("e", "rt_rc_notfound"),
+        jcc("e", "rt_jitc_notfound"),
         mov_rr(7, 0),
         mov_rm(6, 5, -56),
         call("rt_apply_list"),
         mov_mr(5, -80, 0),
+        mov_rm(8, 5, -168),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(224, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
         mov_rr(7, 0),
         mov_rm(6, 5, -88),
         mov_rr(2, 6),
@@ -10076,7 +10095,34 @@ def xa_rt_emit_jit_call_onto(acc):
         mov_ri(6, 33554432),
         xa_rt_emit_jit_rst_gs400_onto,
         mov_rm(0, 5, -80),
-        xa_rt_epi_onto
+        xa_rt_epi_onto,
+        label("rt_jitc_notfound"),
+        mov_rm(8, 5, -168),
+        mov_gsr(208, 8),
+        mov_rm(8, 5, -176),
+        mov_gsr(224, 8),
+        mov_ri(8, 0),
+        mov_gsr(200, 8),
+        mov_rm(8, 5, -120),
+        mov_gsr(280, 8),
+        mov_rm(8, 5, -128),
+        mov_gsr(288, 8),
+        mov_rm(8, 5, -136),
+        mov_gsr(296, 8),
+        mov_rm(8, 5, -144),
+        mov_rm(9, 5, -160),
+        cmp_ri(9, 0),
+        jcc("e", "rt_jitc_nf_skip480"),
+        mov_ri(9, 0),
+        mov_gsr(480, 9),
+        mov_gsr(488, 9),
+        label("rt_jitc_nf_skip480"),
+        mov_gsr(304, 8),
+        mov_ri(0, 11),
+        mov_rm(7, 5, -88),
+        mov_ri(6, 33554432),
+        xa_rt_emit_jit_rst_gs400_onto,
+        jmp("rt_rc_notfound")
     )
 
 # Emit rt_write_json_cstr, rt_print_profile (top-25 RDTSC table in text or JSON), and rt_run_comp_daemon (persistent prefix-cached compiler server).

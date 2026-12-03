@@ -25,19 +25,19 @@ export namespace result_io {
    */
   // macro
   export function tryReadFile(path: unknown): unknown {
-    return [sym("let"), [[[sym("rio-path"), sym("str")], path]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("read-file"), sym("rio-path")]]]]]], sym("rio-res")]];
+    return [sym("let"), [[[sym("rio-path#"), sym("str")], path]], [sym("let"), [[[sym("rio-res#"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("read-file"), sym("rio-path#")]]]]]], sym("rio-res#")]];
   }
 
   /** Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try). */
   // macro
   export function tryMmapFile(path: unknown): unknown {
-    return [sym("let"), [[[sym("rio-path"), sym("str")], path]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("mmap-file"), sym("rio-path")]]]]]], sym("rio-res")]];
+    return [sym("let"), [[[sym("rio-path#"), sym("str")], path]], [sym("let"), [[[sym("rio-res#"), [sym("result"), sym("str"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("mmap-file"), sym("rio-path#")]]]]]], sym("rio-res#")]];
   }
 
   /** Writes string data to a file, returning Ok t on success or Err message on I/O failure (caller needs !fs-rw !try). */
   // macro
   export function tryWriteFile(path: unknown, data: unknown): unknown {
-    return [sym("let"), [[[sym("rio-path"), sym("str")], path], [[sym("rio-data"), sym("str")], data]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("bool"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("write-file"), sym("rio-path"), sym("rio-data")]]]]]], sym("rio-res")]];
+    return [sym("let"), [[[sym("rio-path#"), sym("str")], path], [[sym("rio-data#"), sym("str")], data]], [sym("let"), [[[sym("rio-res#"), [sym("result"), sym("bool"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("write-file"), sym("rio-path#"), sym("rio-data#")]]]]]], sym("rio-res#")]];
   }
 
   /**
@@ -46,7 +46,7 @@ export namespace result_io {
    */
   // macro
   export function trySysExec(argv: unknown, stdinStr: unknown): unknown {
-    return [sym("let"), [[[sym("rio-argv"), [sym("list"), sym("str")]], argv], [[sym("rio-stdin"), sym("str")], stdinStr]], [sym("let"), [[[sym("rio-res"), [sym("result"), sym("list"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("sys-exec"), sym("rio-argv"), sym("rio-stdin")]]]]]], sym("rio-res")]];
+    return [sym("let"), [[[sym("rio-argv#"), [sym("list"), sym("str")]], argv], [[sym("rio-stdin#"), sym("str")], stdinStr]], [sym("let"), [[[sym("rio-res#"), [sym("result"), sym("list"), sym("str")]], [sym("from-try"), [sym("xa-try"), [sym("lambda"), null, [sym("sys-exec"), sym("rio-argv#"), sym("rio-stdin#")]]]]]], sym("rio-res#")]];
   }
 
 }

@@ -1,0 +1,68 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Static closure dispatch before GVN: capture-free lambdas called through funcall/apply (direct-call
+;; specialization), captured and escaping closures (kept dynamic), arity errors, multi-value lambdas,
+;; typed return guards in tail position and nested immediately-applied lambdas must agree in every mode.
+(def op (s) (car (parse-lisp s)))
+
+;; Catches the first error raised by a thunk.
+(def tr (th) !try (xa-try th))
+
+;; Immediately applied capture-free lambda inside an expression.
+(def s1 (x) (+ 1 (funcall (lambda (a) (fx+ a 2)) x)))
+
+;; Let-bound lambda called in tail position with an untyped result.
+(def s2 (x) -> any (let ((f (lambda (a) (fx+ a 2)))) (funcall f x)))
+
+;; Tail call through a lambda from a function returning i64 (the fix return guard stays).
+(def s3 (x) -> i64 (funcall (lambda (a) (fx+ a 2)) x))
+
+;; Capturing lambda stays a closure call.
+(def s4 (x) (funcall (lambda (a) (fx+ a x)) 1))
+
+;; Dynamic arity mismatch through apply must still raise.
+(def s5 (x) !try (tr (lambda () (apply (lambda (a) (fx+ a 2)) (list x x)))))
+
+;; Two values returned by a lambda.
+(def s6 (x) (mv-let (a b) (funcall (lambda (a) (values a 2)) x) (list a b)))
+
+;; A lambda that is both called and used as a value.
+(def s7 (x) (let ((f (lambda (a) (fx+ a 2)))) (list (funcall f x) (functionp f))))
+
+;; apply over a fixed list.
+(def s8 (x) (apply (lambda (a b c) (list c b a)) (list x 2 3)))
+
+;; A trap inside the lambda body.
+(def s9 (x) !try (tr (lambda () (funcall (lambda (a) (car a)) x))))
+
+;; Nine-argument lambda.
+(def s10 (x) (funcall (lambda (a b c d e f g h i) (list a i (+ a b c d e f g h i))) x 2 3 4 5 6 7 8 9))
+
+;; Typed return guard rejecting a non-integer lambda result.
+(def s11 (x) -> i64 (funcall (lambda (a) (if (> a 0) a (op "neg"))) x))
+
+;; Catches s11's guard failure.
+(def s12 (x) !try (tr (lambda () (s11 x))))
+
+;; Nested immediately applied lambdas.
+(def s13 (x) (funcall (lambda (a) (funcall (lambda (b) (list a b)) (+ a 1))) x))
+
+;; Self tail loop calling a lambda each iteration.
+(def s14 (n acc) (if (= n 0) acc (s14 (- n 1) (funcall (lambda (a) (fx+ a 1)) acc))))
+
+;; Three values from a lambda in tail position.
+(def s15 (x) (funcall (lambda (a) (values a a a)) x))
+
+;; Single-value context truncates s15's values.
+(def s16 (x) (list (s15 x)))
+
+;; Multi-value context keeps all three.
+(def s17 (x) (mv-let (a b c) (s15 x) (list a b c)))
+
+;; Direct application of a lambda form.
+(def s18 (x) ((lambda (a) (fx* a 3)) x))
+
+;; Entry point over opaque fixnum, negative and list inputs plus error paths.
+(def main () !try
+  (let ((x (op "5")) (y (op "-4")) (p (op "(9 8)")))
+    (list (s1 x) (s2 x) (s3 x) (s4 x) (s5 x) (s6 x) (s7 x) (s8 x) (s9 p) (s9 x) (s10 x) (s11 x) (s12 y)
+          (s13 x) (s14 1000 0) (s16 x) (s17 x) (s18 x) (tr (lambda () (s3 (op "1.5")))) (tr (lambda () (s1 p))))))

@@ -1973,10 +1973,10 @@ def xac_ux_rpc(sock: str, req_str: str, deadline: str, wait_ms: str) -> XacResul
 def xac_ux_rpc_control(sock: str, req: str) -> XacResult[str]:
     return xac_ux_rpc(sock, req, "0.5s", "500")
 
-# Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
+# Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons.
 # !caps: !exec
 def xac_compiler_fingerprint(compiler: str) -> Any:
-    ex = sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y:%Z", "--", compiler], "")
+    ex = sys_exec(["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y", "--", compiler], "")
     fingerprint = xac_trim(head(tail(ex)))
     if (al_num_eq(head(ex), 0) and (al_len(fingerprint) > 0)):
         return fingerprint

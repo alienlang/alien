@@ -3837,17 +3837,29 @@
             (lp (xa-cmod-label ".Land_d_" mod))
             (ldone (car lp))
             (mod2 (cdr lp))
-            (res (xa-cg-and-loop args ldone intail ctx mod2))
+            (sp (if (equal intail 2) (xa-cmod-label ".Land_s_" mod2) (cons ldone mod2)))
+            (lshort (car sp))
+            (mod2s (cdr sp))
+            (res (xa-cg-and-loop args lshort intail ctx mod2s))
             (ctxf (xa-ctx-with-fix (car res) savedfix)))
-       (if (equal intail t)
-         (xa-cg-and-tail-end ldone ctxf (cdr res))
-         (let ((mod3 (xa-emit (cdr res) (label ldone))))
-           (cons ctxf mod3)))))))
+       (xa-cg-short-end ldone lshort intail ctxf (cdr res))))))
 
 ;; Emit the shared short-circuit exit label and tail epilogue for tail-position `and`/`or` expressions.
 (def xa-cg-and-tail-end (ldone ctx mod)
   (let ((mod2 (xa-emit mod (label ldone))))
     (cons ctx (xa-finish-tail t ctx mod2))))
+
+;; Emit the short-circuit exit for `and`/`or`, clearing stale MV state on non-final short-circuits when `intail` is 2.
+(def xa-cg-short-end (ldone lshort intail ctx mod)
+  (cond
+    ((equal intail t)
+     (xa-cg-and-tail-end ldone ctx mod))
+    ((equal intail 2)
+     (let* ((m1 (xa-emit mod (jmp ldone) (label lshort)))
+            (m2 (xa-clear-mv-if2 2 m1)))
+       (cons ctx (xa-emit m2 (label ldone)))))
+    (t
+     (cons ctx (xa-emit mod (label ldone))))))
 
 ;; Emit sequential short-circuit checks for `(and ...)`, branching out on `nil` (7) and narrowing subsequent operands.
 (def xa-cg-and-loop (args ldone intail ctx mod)
@@ -3872,12 +3884,12 @@
             (lp (xa-cmod-label ".Lor_d_" mod))
             (ldone (car lp))
             (mod2 (cdr lp))
-            (res (xa-cg-or-loop args ldone intail ctx mod2))
+            (sp (if (equal intail 2) (xa-cmod-label ".Lor_s_" mod2) (cons ldone mod2)))
+            (lshort (car sp))
+            (mod2s (cdr sp))
+            (res (xa-cg-or-loop args lshort intail ctx mod2s))
             (ctxf (xa-ctx-with-fix (car res) savedfix)))
-       (if (equal intail t)
-         (xa-cg-and-tail-end ldone ctxf (cdr res))
-         (let ((mod3 (xa-emit (cdr res) (label ldone))))
-           (cons ctxf mod3)))))))
+       (xa-cg-short-end ldone lshort intail ctxf (cdr res))))))
 
 ;; Emit sequential short-circuit checks for `(or ...)`, branching out on non-`nil` and narrowing falsy facts for remaining terms.
 (def xa-cg-or-loop (args ldone intail ctx mod)

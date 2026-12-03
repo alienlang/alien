@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 821 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 822 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4744,18 +4744,28 @@ def xa_cg_and(args, intail, ctx, mod):
         lp = xa_cmod_label(".Land_d_", mod)
         ldone = head(lp)
         mod2 = tail(lp)
-        res = xa_cg_and_loop(args, ldone, intail, ctx, mod2)
+        sp = (xa_cmod_label(".Land_s_", mod2) if al_equal(intail, 2) else cons(ldone, mod2))
+        lshort = head(sp)
+        mod2s = tail(sp)
+        res = xa_cg_and_loop(args, lshort, intail, ctx, mod2s)
         ctxf = xa_ctx_with_fix(head(res), savedfix)
-        if al_equal(intail, True):
-            return xa_cg_and_tail_end(ldone, ctxf, tail(res))
-        else:
-            mod3 = xa_emit(tail(res), label(ldone))
-            return cons(ctxf, mod3)
+        return xa_cg_short_end(ldone, lshort, intail, ctxf, tail(res))
 
 # Emit the shared short-circuit exit label and tail epilogue for tail-position `and`/`or` expressions.
 def xa_cg_and_tail_end(ldone, ctx, mod):
     mod2 = xa_emit(mod, label(ldone))
     return cons(ctx, xa_finish_tail(True, ctx, mod2))
+
+# Emit the short-circuit exit for `and`/`or`, clearing stale MV state on non-final short-circuits when `intail` is 2.
+def xa_cg_short_end(ldone, lshort, intail, ctx, mod):
+    if al_equal(intail, True):
+        return xa_cg_and_tail_end(ldone, ctx, mod)
+    elif al_equal(intail, 2):
+        m1 = xa_emit(mod, jmp(ldone), label(lshort))
+        m2 = xa_clear_mv_if2(2, m1)
+        return cons(ctx, xa_emit(m2, label(ldone)))
+    else:
+        return cons(ctx, xa_emit(mod, label(ldone)))
 
 # Emit sequential short-circuit checks for `(and ...)`, branching out on `nil` (7) and narrowing subsequent operands.
 def xa_cg_and_loop(args, ldone, intail, ctx, mod):
@@ -4781,13 +4791,12 @@ def xa_cg_or(args, intail, ctx, mod):
         lp = xa_cmod_label(".Lor_d_", mod)
         ldone = head(lp)
         mod2 = tail(lp)
-        res = xa_cg_or_loop(args, ldone, intail, ctx, mod2)
+        sp = (xa_cmod_label(".Lor_s_", mod2) if al_equal(intail, 2) else cons(ldone, mod2))
+        lshort = head(sp)
+        mod2s = tail(sp)
+        res = xa_cg_or_loop(args, lshort, intail, ctx, mod2s)
         ctxf = xa_ctx_with_fix(head(res), savedfix)
-        if al_equal(intail, True):
-            return xa_cg_and_tail_end(ldone, ctxf, tail(res))
-        else:
-            mod3 = xa_emit(tail(res), label(ldone))
-            return cons(ctxf, mod3)
+        return xa_cg_short_end(ldone, lshort, intail, ctxf, tail(res))
 
 # Emit sequential short-circuit checks for `(or ...)`, branching out on non-`nil` and narrowing falsy facts for remaining terms.
 def xa_cg_or_loop(args, ldone, intail, ctx, mod):

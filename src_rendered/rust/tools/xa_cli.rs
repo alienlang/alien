@@ -2214,10 +2214,10 @@ pub fn xac_ux_rpc_control(sock: String, req: String) -> XacResult<String> {
     xac_ux_rpc(sock, req, "0.5s", "500")
 }
 
-/// Fingerprint a compiler binary via stat device/inode/size/mtime/ctime to detect stale daemons.
+/// Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons.
 // !caps: !exec
 pub fn xac_compiler_fingerprint(compiler: String) -> Val {
-    let ex = sys_exec(vec!["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y:%Z", "--", compiler], "");
+    let ex = sys_exec(vec!["/usr/bin/stat", "-Lc", "%d:%i:%s:%Y", "--", compiler], "");
     let fingerprint = xac_trim(head(tail(ex)));
     if ((head(ex) == 0) && (fingerprint.len() > 0)) {
         fingerprint

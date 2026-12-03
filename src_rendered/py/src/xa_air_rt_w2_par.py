@@ -56,6 +56,7 @@ def xa_air_rt_w2p_data():
             [sym("data"), "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"],
             [sym("data"), "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
             [sym("data"), "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
+            [sym("data"), "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
             [sym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"],
             [sym("data"), "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
             [
@@ -6804,6 +6805,39 @@ def xa_air_rt_w2p_pool_routines():
     return [
         [
             sym("routine"),
+            "rt_w2p_in_jit_call_p",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("node"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 400]], 0]
+                    ]
+                ],
+                [
+                    sym("while"),
+                    [sym("!="), sym("node"), 0],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554352]], 0], 2],
+                        [sym("ret"), 1]
+                    ],
+                    [
+                        sym("set!"),
+                        sym("node"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("node"), 33554424]], 0]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_call_clo_task",
             [[sym("clo"), sym("val")], [sym("argc"), sym("i64")], [sym("argv_i"), sym("i64")]],
             sym("->"),
@@ -9910,7 +9944,11 @@ def xa_air_rt_w2p_pool_routines():
                     [[sym("use_pool"), sym("i64"), 0], [sym("l0lk"), sym("i64"), [sym("sym-addr"), "rt_pool_l0_lock"]]],
                     [
                         sym("if"),
-                        [sym("!="), [sym("tc-load"), sym("non-main")], 2],
+                        [
+                            sym("and"),
+                            [sym("!="), [sym("tc-load"), sym("non-main")], 2],
+                            [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0]
+                        ],
                         [
                             sym("progn"),
                             [sym("call-void"), "rt_w2p_enter_multicore"],
@@ -10134,7 +10172,8 @@ def xa_air_rt_w2p_pool_routines():
                                 sym("and"),
                                 [sym("!="), [sym("tc-load"), sym("sandbox")], 2],
                                 [sym("!="), [sym("tc-load"), sym("non-main")], 2],
-                                [sym(">="), sym("n"), 4]
+                                [sym(">="), sym("n"), 4],
+                                [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0]
                             ],
                             [
                                 sym("progn"),
@@ -10564,7 +10603,8 @@ def xa_air_rt_w2p_pool_routines():
                             sym("and"),
                             [sym("!="), [sym("tc-load"), sym("sandbox")], 2],
                             [sym("!="), [sym("tc-load"), sym("non-main")], 2],
-                            [sym(">="), sym("nchunks"), 2]
+                            [sym(">="), sym("nchunks"), 2],
+                            [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0]
                         ],
                         [
                             sym("progn"),
@@ -11020,7 +11060,12 @@ def xa_air_rt_w2p_pool_routines():
                     [sym("if"), [sym("=="), sym("n"), 0], [sym("ret"), [sym("call"), "rt_w2p_alloc_vec_nil", 0]]],
                     [
                         sym("if"),
-                        [sym("and"), [sym("!="), [sym("tc-load"), sym("sandbox")], 2], [sym(">"), sym("n"), 1]],
+                        [
+                            sym("and"),
+                            [sym("!="), [sym("tc-load"), sym("sandbox")], 2],
+                            [sym(">"), sym("n"), 1],
+                            [sym("=="), [sym("call"), "rt_w2p_in_jit_call_p"], 0]
+                        ],
                         [
                             sym("if"),
                             [sym("!="), [sym("tc-load"), sym("non-main")], 2],
@@ -11450,7 +11495,11 @@ def xa_air_rt_w2p_pool_routines():
             ],
             [
                 sym("if"),
-                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [
+                    sym("or"),
+                    [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                    [sym("!="), [sym("call"), "rt_w2p_in_jit_call_p"], 0]
+                ],
                 [
                     sym("let"),
                     [[sym("fp"), sym("i64"), [sym("call"), "rt_alloc", 24]]],
@@ -13244,6 +13293,15 @@ def xa_air_rt_w2p_actor_routines():
                 [
                     sym("progn"),
                     [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_clone_err"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_w2p_in_jit_call_p"], 0],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_jit_spawn"]],
                     [sym("ret"), [None]]
                 ]
             ],

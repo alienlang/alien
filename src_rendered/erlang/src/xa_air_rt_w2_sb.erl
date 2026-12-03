@@ -2914,66 +2914,116 @@ xa_air_rt_w2s_sb_routines() ->
                                     [ret, [nil]]
                                 ]
                             ],
-                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
-                            [store, i64, ['i64->ptr', ['+', tc, 400]], 0, jit_buf],
-                            [
-                                'if',
-                                ['==', saved_480, 0],
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_jrs],
-                                    [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_jre]
-                                ]
-                            ],
-                            [store, i64, ['i64->ptr', ['+', tc, 280]], 0, r_start],
-                            [store, i64, ['i64->ptr', ['+', tc, 288]], 0, r_end],
-                            [store, i64, ['i64->ptr', ['+', tc, 296]], 0, jit_exp],
-                            [store, i64, ['i64->ptr', ['+', tc, 304]], 0, init_fn],
                             [
                                 'let',
-                                [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
                                 [
-                                    'let',
-                                    [[fn_clo, val, [call, "rt_find_export", jit_exp, ['+', ['-', ['val->i64', fn_name], 2], 16]]]],
+                                    [saved_ct, i64, ['tc-load', 'catch-top']],
+                                    [saved_224, i64, [load, i64, ['i64->ptr', ['+', tc, 224]], 0]]
+                                ],
+                                [
+                                    'if',
+                                    ['!=', saved_ct, 0],
                                     [
-                                        'if',
-                                        ['==', ['val->i64', fn_clo], 0],
-                                        [
-                                            progn,
-                                            [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
-                                            [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
-                                            [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
-                                            [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
-                                            [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
-                                            [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
-                                            [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                            ['sys-void', munmap, jit_buf, 33554432],
-                                            ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]],
-                                            [ret, [nil]]
-                                        ]
-                                    ],
-                                    [
-                                        'let*',
-                                        [
-                                            [raw_res, val, [call, "rt_apply_list", fn_clo, args]],
-                                            [ev_res, val, [call, "rt_jit_evacuate_val", raw_res, jit_buf, ['+', jit_buf, 33554432]]],
-                                            [stash0, val, ['tc-load', 'root-stash']]
-                                        ],
+                                        'let',
+                                        [[rec, i64, ['+', saved_ct, 32]]],
                                         [
                                             'if',
-                                            ['!=', ['val->i64', stash0], 7],
-                                            ['tc-store', 'root-stash', [call, "rt_jit_evacuate_val", stash0, jit_buf, ['+', jit_buf, 33554432]]]
+                                            ['==', rec, ['+', tc, 63392]],
+                                            ['set!', rec, ['+', tc, 66624]],
+                                            [
+                                                'if',
+                                                ['u>=', rec, ['+', tc, 69632]],
+                                                [
+                                                    progn,
+                                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                                    ['sys-void', munmap, jit_buf, 33554432],
+                                                    ['call-void', "rt_err_catch_depth"],
+                                                    [ret, [nil]]
+                                                ]
+                                            ]
                                         ],
-                                        [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
-                                        [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
-                                        [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
-                                        [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
-                                        [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
-                                        [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
-                                        [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
-                                        ['sys-void', munmap, jit_buf, 33554432],
-                                        [ret, ev_res]
+                                        [
+                                            'let',
+                                            [[rp, ptr, ['i64->ptr', rec]]],
+                                            [store, i64, rp, 0, saved_ct],
+                                            [store, i64, rp, 8, ['fp-get']],
+                                            [store, i64, rp, 16, ['ptr->i64', [alloca, 8]]],
+                                            [store, i64, rp, 24, ['sym-addr', "rt_bad_ret"]],
+                                            ['tc-store', 'catch-top', rec]
+                                        ]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                [store, i64, ['i64->ptr', ['+', tc, 400]], 0, jit_buf],
+                                [
+                                    'if',
+                                    ['==', saved_480, 0],
+                                    [
+                                        progn,
+                                        [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_jrs],
+                                        [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_jre]
+                                    ]
+                                ],
+                                [store, i64, ['i64->ptr', ['+', tc, 280]], 0, r_start],
+                                [store, i64, ['i64->ptr', ['+', tc, 288]], 0, r_end],
+                                [store, i64, ['i64->ptr', ['+', tc, 296]], 0, jit_exp],
+                                [store, i64, ['i64->ptr', ['+', tc, 304]], 0, init_fn],
+                                [
+                                    'let',
+                                    [['_init_ign', val, ['call-rt', "rt_jit_invoke_tramp", init_fn, 0, 0, 0, 0, 0, 0]]],
+                                    [
+                                        'let',
+                                        [[fn_clo, val, [call, "rt_find_export", jit_exp, ['+', ['-', ['val->i64', fn_name], 2], 16]]]],
+                                        [
+                                            'if',
+                                            ['==', ['val->i64', fn_clo], 0],
+                                            [
+                                                progn,
+                                                ['tc-store', 'catch-top', saved_ct],
+                                                [store, i64, ['i64->ptr', ['+', tc, 224]], 0, saved_224],
+                                                ['tc-store', 'mv-count', 0],
+                                                [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
+                                                [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
+                                                [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
+                                                [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
+                                                [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
+                                                [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
+                                                [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
+                                                ['sys-void', munmap, jit_buf, 33554432],
+                                                ['call-void', "rt_fatal_str", [data, "rt_d_w2s_msg_notfound"]],
+                                                [ret, [nil]]
+                                            ]
+                                        ],
+                                        [
+                                            'let',
+                                            [[raw_res, val, [call, "rt_apply_list", fn_clo, args]]],
+                                            ['tc-store', 'catch-top', saved_ct],
+                                            [store, i64, ['i64->ptr', ['+', tc, 224]], 0, saved_224],
+                                            ['tc-store', 'mv-count', 0],
+                                            [
+                                                'let*',
+                                                [
+                                                    [ev_res, val, [call, "rt_jit_evacuate_val", raw_res, jit_buf, ['+', jit_buf, 33554432]]],
+                                                    [stash0, val, ['tc-load', 'root-stash']]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['!=', ['val->i64', stash0], 7],
+                                                    ['tc-store', 'root-stash', [call, "rt_jit_evacuate_val", stash0, jit_buf, ['+', jit_buf, 33554432]]]
+                                                ],
+                                                [store, i64, ['i64->ptr', ['+', tc, 280]], 0, saved_jrs],
+                                                [store, i64, ['i64->ptr', ['+', tc, 288]], 0, saved_jre],
+                                                [store, i64, ['i64->ptr', ['+', tc, 296]], 0, saved_exp],
+                                                [store, i64, ['i64->ptr', ['+', tc, 304]], 0, saved_ini],
+                                                [store, i64, ['i64->ptr', ['+', tc, 480]], 0, saved_480],
+                                                [store, i64, ['i64->ptr', ['+', tc, 488]], 0, saved_488],
+                                                [store, i64, ['i64->ptr', ['+', tc, 400]], 0, saved_chain],
+                                                ['sys-void', munmap, jit_buf, 33554432],
+                                                [ret, ev_res]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ]
@@ -3007,7 +3057,11 @@ xa_air_rt_w2s_sb_routines() ->
                             'let',
                             [[nxt, i64, [load, i64, ['i64->ptr', ['+', node, 33554424]], 0]]],
                             [store, i64, ['i64->ptr', ['+', tc, 400]], 0, nxt],
-                            ['sys-void', munmap, node, 33554432]
+                            [
+                                'if',
+                                ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0], 0],
+                                ['sys-void', munmap, node, 33554432]
+                            ]
                         ]
                     ]
                 ]

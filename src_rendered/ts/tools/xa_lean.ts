@@ -604,7 +604,12 @@ export function xalImpureOpP(sym_2: unknown): unknown {
   if ((!symbolp(sym_2))) {
     return null;
   } else {
-    const s = stringDowncase(String(sym_2));
+    const raw = stringDowncase(String(sym_2));
+    const s = (
+      ((al_len(raw) > 7n) && al_equal(al_sub(raw, 0n, 7n), "__xa_b_"))
+        ? al_sub(raw, 7n, al_len(raw))
+        : raw
+    );
     return (
       al_equal(s, "defvar")
         ? true
