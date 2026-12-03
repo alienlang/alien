@@ -2254,6 +2254,21 @@
                            (xav-taint-gc-range roff (fx+ roff 8) gc-lo rslots))
                          rslots)))
          (values (xav-vk-set vk d 3) nrslots (xav-nfx-clr nfx d))))
+      ((96 98 107 115 122 128 151)
+       ;; Float/SIMD stores to [rbp/rsp+disp]: mark overlapped tracked stack slots (<= -40) raw (t),
+       ;; clearing 'uninit after sub rsp while keeping those slots strictly non-GC-scannable.
+       (let* ((base (nth 1 ins))
+              (off (nth 2 ins))
+              (width (case op (115 4) (96 8) ((98 151) 16) (else 32))))
+         (if (and framed (or (fx= base 5) (fx= base 4)))
+           (let* ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off)))
+                  (minlo (if (fx< gc-lo -408) gc-lo -408))
+                  (alo (if (fx> roff minlo) roff minlo))
+                  (ahi (if (fx< (fx+ roff width) -32) (fx+ roff width) -32)))
+             (if (fx>= alo ahi)
+               (values vk rslots nfx)
+               (values vk (xav-taint-gc-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) rslots) nfx)))
+           (values vk rslots nfx))))
       ((11 12 32 33)
        ;; add-ri/sub-ri/or-ri/xor-ri: raw stays STICKY raw; imm%8 != 0 or non-zero op on nfx is 'raw (2)
        ;; unless tagging a non-code static .rodata object right after lea-rip or tagging a proven r10 alloc pointer!
@@ -4131,7 +4146,10 @@
       (list 12 4 16) (list 142 5 -40 7) (list 142 5 -48 7) (list 14 6 5 -48) (list 4 7 2) (list 9 "rt_b_list"))
     ;; 66. ... and the running count never exceeds the pass limit of 50 slots
     (xav-neg-framed "neg-gcd-count-above-limit" nil "xfn_neggcd9" 3
-      (list 12 4 512) (list 142 5 -8 55))))
+      (list 12 4 512) (list 142 5 -8 55))
+    ;; 67. ... a below-window float store clears 'uninit (marking raw), so widening the GC window over it is still rejected
+    (xav-neg-framed "neg-gcd-count-covers-raw-float" nil "xfn_neggcd10" 3
+      (list 12 4 16) (list 92 0 7) (list 96 4 8 0) (list 142 5 -8 4) (list 4 7 8) (list 4 6 7) (list 9 "rt_b_cons"))))
 
 ;; Run a suite of negative fault-injection cases through a checked verifier callback, failing if any is accepted.
 (def xav-run-neg-cases ((tests xai-neg-case-list) (cnt i64) verbose (fail-pfx str) (check-fn xai-neg-checker)) !io
@@ -5740,6 +5758,20 @@
                            (xav-amir-taint-gc-range roff (fx+ roff 8) gc-lo rslots))
                          rslots)))
          (values (xav-vk-set vk d 3) nrslots (xav-nfx-clr nfx d))))
+      ;; Float/SIMD stores (96/98/107/115/122/128/151): mark overlapped tracked AIR stack slots (<= -16) raw (t)
+      ((96 98 107 115 122 128 151)
+       (let* ((base (nth 1 ins))
+              (off (nth 2 ins))
+              (width (case op (115 4) (96 8) ((98 151) 16) (else 32))))
+         (if (and framed (or (fx= base 5) (fx= base 4)))
+           (let* ((roff (if (fx= base 5) off (fx+ (fx+ rsp 8) off)))
+                  (minlo (if (fx< gc-lo -408) gc-lo -408))
+                  (alo (if (fx> roff minlo) roff minlo))
+                  (ahi (if (fx< (fx+ roff width) -8) (fx+ roff width) -8)))
+             (if (fx>= alo ahi)
+               (values vk rslots nfx)
+               (values vk (xav-taint-gc-loop (xav-align-down-8 alo) (xav-align-down-8 (fx- ahi 1)) rslots) nfx)))
+           (values vk rslots nfx))))
       (else
        (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls)))))
 
