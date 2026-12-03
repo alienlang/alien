@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 670 fns, 0 structs | 116 effectful]
+// [Alien pure view (rust) | 671 fns, 0 structs | 116 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1239,9 +1239,25 @@ pub fn xae_intern_toks(toks: Val, m: Val, acc: Val) -> Val {
     }
 }
 
+/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+pub fn xae_skip_shebang(s: Val, n: Val) -> Val {
+    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
+        let nl = xae_skip_comment(s, 2, n);
+        if (nl < n) {
+            al_wrap((nl + 1))
+        } else {
+            n
+        }
+    } else {
+        0
+    }
+}
+
 /// Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
 pub fn xae_parse_lisp(src: Val) -> Val {
-    let toks = xae_intern_toks(xae_tok_loop(src, 0, src.len(), None), HashMap::new(), None);
+    let n = src.len();
+    let start = xae_skip_shebang(src, n);
+    let toks = xae_intern_toks(xae_tok_loop(src, start, n, None), HashMap::new(), None);
     xae_parse_loop(toks, vec![None], vec![0], vec![None])
 }
 

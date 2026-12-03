@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 380 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 383 fns, 0 structs | 21 effectful]
 // effects: sys-exec=9, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -752,9 +752,27 @@ export function xafParseLoop(src: unknown, i: unknown, n: unknown, ls: unknown, 
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+export function xafShebangEnd(src: unknown): unknown {
+  const n = al_len(src);
+  if (((n >= 2n) && (al_at(src, 0n) === 35n) && (al_at(src, 1n) === 33n))) {
+    const nl = bytesFindByte(src, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Parse Alien source text into top-level CST items plus trailing end-of-file trivia. */
 export function xafParseCst(src: unknown): unknown {
-  return xafParseLoop(src, 0n, al_len(src), 0n, [[sym("top"), null, 0n, 0n, null, 0n]], [null]);
+  const n = al_len(src);
+  const sbEnd = xafShebangEnd(src);
+  const start = (((sbEnd > 0n) && (al_at(src, al_wrap((sbEnd - 1n))) === 10n)) ? al_wrap((sbEnd - 1n)) : sbEnd);
+  return xafParseLoop(src, start, n, sbEnd, [[sym("top"), null, 0n, 0n, null, 0n]], [null]);
 }
 
 /** Reject special forms and control constructs that cannot be safely rewritten into `->>` steps. */
@@ -4600,6 +4618,43 @@ export function xafRefParse(src: unknown): unknown {
   }
 }
 
+/** Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang. */
+export function xafBarEscapeAtom(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return bytesConcat(reverse(cons("|", acc)));
+  } else {
+    const c = al_at(s, i);
+    if ((c === 124n)) {
+      return xafBarEscapeAtom(s, al_wrap((i + 1n)), n, cons("\\|", acc));
+    } else if ((c === 92n)) {
+      return xafBarEscapeAtom(s, al_wrap((i + 1n)), n, cons("\\\\", acc));
+    } else {
+      return xafBarEscapeAtom(s, al_wrap((i + 1n)), n, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
+    }
+  }
+}
+
+/** Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang. */
+export function xafGuardLeadShebang(sbPfx: unknown, items: unknown): unknown {
+  if (((al_len(sbPfx) > 0n) || (items === null))) {
+    return items;
+  } else {
+    const it = head(items);
+    const nd = xafItemNode(it);
+    if (((xafItemTriv(it) === null) && al_eq(al_at(nd, 0n), sym("atom")) && al_truthy((() => {
+  const raw = al_at(nd, 1n);
+  return (al_bool((al_len(raw) >= 2n)) && (al_bool((al_at(raw, 0n) === 35n)) && al_bool((al_at(raw, 1n) === 33n))));
+})()))) {
+      const raw = al_at(nd, 1n);
+      const qraw = xafBarEscapeAtom(raw, 0n, al_len(raw), ["|"]);
+      const nnd = [sym("atom"), qraw, al_at(nd, 2n), -1n, -1n, 0n, true];
+      return cons(xafMkItem(null, nnd, xafItemEol(it)), tail(items));
+    } else {
+      return items;
+    }
+  }
+}
+
 /** Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string. */
 /** @caps !try */
 export function xafFormatChecked(src: unknown, flags: unknown): unknown {
@@ -4607,6 +4662,7 @@ export function xafFormatChecked(src: unknown, flags: unknown): unknown {
   if ((ok === null)) {
     return [null, ("internal reader disagreement (parse-lisp accepts this source): " + items), null];
   } else {
+    const sbPfx = al_sub(src, 0n, xafShebangEnd(src));
     const hasUq = xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, null));
     const initB = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
     const [b0, mmods, mexports] = xafCollectMacrosWithMods(items, initB);
@@ -4618,27 +4674,32 @@ export function xafFormatChecked(src: unknown, flags: unknown): unknown {
       if ((!al_truthy(chg))) {
         return [true, null, src];
       } else {
-        return xafCheckedOut((xafEmitTopLoop(src, items2, null) + xafEmitTriv(trail, 0n, null)));
+        const gitems = xafGuardLeadShebang(sbPfx, items2);
+        return xafCheckedOut(sbPfx, (sbPfx + xafEmitTopLoop(src, gitems, null) + xafEmitTriv(trail, 0n, null)));
       }
     } else {
       const [chg, items2] = xafXformItems(items, b0, flags, null, null);
       if ((!al_truthy(chg))) {
         return [true, null, src];
       } else {
-        return xafCheckedOut((xafEmitTopLoop(src, items2, null) + xafEmitTriv(trail, 0n, null)));
+        const gitems = xafGuardLeadShebang(sbPfx, items2);
+        return xafCheckedOut(sbPfx, (sbPfx + xafEmitTopLoop(src, gitems, null) + xafEmitTriv(trail, 0n, null)));
       }
     }
   }
 }
 
-/** ours: a rewrite must still parse (fail closed instead of writing a broken file) */
+/** Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed). */
 /** @caps !try */
-export function xafCheckedOut(out: unknown): unknown {
+export function xafCheckedOut(sbPfx: unknown, out: unknown): unknown {
   const chk = xafRefParse(out);
-  if (al_truthy(head(chk))) {
-    return [true, true, out];
-  } else {
+  const outSb = al_sub(out, 0n, xafShebangEnd(out));
+  if ((head(chk) === null)) {
     return [null, ("internal error: rewritten output does not parse: " + tail(chk)), null];
+  } else if ((!(al_equal(outSb, sbPfx)))) {
+    return [null, "internal error: rewritten output altered byte-0 shebang prefix", null];
+  } else {
+    return [true, true, out];
   }
 }
 
@@ -6918,9 +6979,11 @@ export function xafCollectCmtsLoop(s: unknown, i: unknown, n: unknown, m: unknow
   }
 }
 
-/** Verify that formatting neither dropped, altered, nor reordered a single comment. */
+/** Verify that formatting neither dropped, altered, nor reordered any shebang line or comment. */
 export function xafCheckCommentsPreserved(before: unknown, after: unknown): unknown {
-  return al_equal(xafCollectCmtsLoop(before, 0n, al_len(before), null, null, null), xafCollectCmtsLoop(after, 0n, al_len(after), null, null, null));
+  const sbB = xafShebangEnd(before);
+  const sbA = xafShebangEnd(after);
+  return (al_equal(al_sub(before, 0n, sbB), al_sub(after, 0n, sbA)) && al_equal(xafCollectCmtsLoop(before, sbB, al_len(before), null, null, null), xafCollectCmtsLoop(after, sbA, al_len(after), null, null, null)));
 }
 
 /** Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency. */
@@ -7232,7 +7295,7 @@ export function xafRunSelfTest(): unknown {
   const ok = (al_equal(xafBarLow("|X|"), "x") && (al_equal(xafBarLow("|nil|"), "|nil") && (al_equal(xafBarLow("|T|"), "t") && (al_equal(xafBarLow("|12|"), "|12") && (al_equal(xafBarLow("||"), "|") && (al_equal(xafBarLow("|.|"), "|.") && (al_equal(xafBarLow("|\\|12|"), "||12") && (al_equal(xafBarLow("|\\|nil|"), "||nil") && (al_equal(xafBarLow("|\\|.|"), "||.") && (al_equal(xafBarLow("|\\||"), "||") && (al_equal(xafBarLow("|a\\|b|"), "a|b") && al_equal(xafBarLow("|a\\nb|"), "a\nb"))))))))))));
   print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "bar-symbol-keys"));
   return ok;
-})(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), (al_truthy(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? (al_truthy(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) : null) : null), (al_truthy(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) ? xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) : null), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests());
+})(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), (al_truthy(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? (al_truthy(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) : null) : null), (al_truthy(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) ? xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) : null), (al_truthy(xafStCase("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all)) ? (al_truthy(xafStCase("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) ? (al_truthy(xafStCase("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all)) ? (al_truthy(xafStCase("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) ? (al_truthy(xafStCase("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) ? xafStParseErr("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) : null) : null) : null) : null) : null), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests());
   if (al_truthy(ok)) {
     print("[PASS] alien-fmt self-test: 120/120 cases passed");
     return 0n;

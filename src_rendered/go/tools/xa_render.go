@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 913 fns, 0 structs | 74 effectful]
+// [Alien pure view (go) | 914 fns, 0 structs | 74 effectful]
 // effects: sys-exec=27, spawn=1
 package alien
 
@@ -718,6 +718,20 @@ func xarAnnotateLine(form any, lang any) any {
 	raw := formatSexp(form)
 	cmp := xarCompactStrLoop(raw, 0, alLen(raw), 0, nil, nil)
 	return alCat(pfx, cmp, "\n")
+}
+
+// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+func xarSkipShebang(s any, n any) any {
+	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
+		nl := bytesFindByte(s, 2, 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return alWrap((nl + 1))
+		}
+	} else {
+		return 0
+	}
 }
 
 // Advance past ASCII whitespace and `;`-to-newline comments during raw-source scanning.
@@ -2533,7 +2547,8 @@ func xarScanDeclCases(src any) any {
 	if ((src == nil) || (!stringp(src))) {
 		return map[any]any{}
 	} else {
-		return xarScanDeclCasesLoop(src, 0, alLen(src), 0, 0, nil, nil, map[any]any{})
+		n := alLen(src)
+		return xarScanDeclCasesLoop(src, xarSkipShebang(src, n), n, 0, 0, nil, nil, map[any]any{})
 	}
 }
 
@@ -2735,7 +2750,8 @@ func xarScanDocblocks(src any) any {
 	if ((src == nil) || (!stringp(src))) {
 		return map[any]any{}
 	} else {
-		return xarScanDocblocksLoop(src, 0, alLen(src), 0, 0, 0, 0, nil, true, nil, map[any]any{})
+		n := alLen(src)
+		return xarScanDocblocksLoop(src, xarSkipShebang(src, n), n, 0, 0, 0, 0, nil, true, nil, map[any]any{})
 	}
 }
 
@@ -9473,7 +9489,8 @@ func xarCsLoop(src any, idx any, n any, topfns any, stk any, pending any, spanSt
 // Entry point rewriting raw Alien source text in place with lexical-scope-aware compact alias
 // canonicalization.
 func xarCompactSrcRewrite(src any, forms any) any {
-	return xarCsLoop(src, 0, alLen(src), xarCsCollectTopfns(forms), nil, nil, 0, nil)
+	n := alLen(src)
+	return xarCsLoop(src, xarSkipShebang(src, n), n, xarCsCollectTopfns(forms), nil, nil, 0, nil)
 }
 
 // Render compact Alien by preserving original layout/comments via `xar-compact-src-rewrite` inside a

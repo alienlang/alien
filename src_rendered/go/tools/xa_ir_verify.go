@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 330 fns, 0 structs | 30 effectful]
+// [Alien pure view (go) | 331 fns, 0 structs | 30 effectful]
 // effects: sys-exec=5
 package alien
 
@@ -970,9 +970,24 @@ func xavParseLoop(s any, idx any, n any, stk any, qstk any, symtab any) any {
 	}
 }
 
+// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+func xavSkipShebang(s any, n any) any {
+	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
+		nl := bytesFindByte(s, 2, 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return alWrap((nl + 1))
+		}
+	} else {
+		return 0
+	}
+}
+
 // Parse an IR dump source string into a list of S-expression forms or an error pair.
 func xavParseSexps(src any) any {
-	return xavParseLoop(src, 0, alLen(src), []any{nil}, []any{0}, map[any]any{})
+	n := alLen(src)
+	return xavParseLoop(src, xavSkipShebang(src, n), n, []any{nil}, []any{0}, map[any]any{})
 }
 
 // Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.

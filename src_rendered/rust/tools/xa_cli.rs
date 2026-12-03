@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 367 fns, 0 structs | 146 effectful]
+// [Alien pure view (rust) | 368 fns, 0 structs | 146 effectful]
 // effects: sys-exec=63, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3630,12 +3630,27 @@ pub fn xac_may_have_defmacro_loop(s: Val, i: Val, n: Val, prev_delim: Val) -> Va
     }
 }
 
+/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+pub fn xac_skip_shebang(s: Val, n: Val) -> Val {
+    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
+        let nl = bytes_find_byte(s, 2, 10);
+        if (nl < 0) {
+            n
+        } else {
+            al_wrap((nl + 1))
+        }
+    } else {
+        0
+    }
+}
+
 /// Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 pub fn xac_may_have_defmacro_p(s: Val) -> Val {
     if s.is_none() {
         None
     } else {
-        xac_may_have_defmacro_loop(s, 0, s.len(), true)
+        let n = s.len();
+        xac_may_have_defmacro_loop(s, xac_skip_shebang(s, n), n, true)
     }
 }
 
@@ -4288,15 +4303,19 @@ pub fn xac_resolve_entry_deps(opts: Val, entry_path: Val) -> Val {
     }
 }
 
-/// Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string.
+/// Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
+/// stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
 pub fn xac_concat_pair_contents_loop(pairs: Val, acc: Val) -> Val {
     if pairs.is_none() {
         bytes_concat(reverse(acc))
     } else {
-        let txt = tail(head(pairs));
-        let n = txt.len();
+        let raw = tail(head(pairs));
+        let n = raw.len();
+        let sb = xac_skip_shebang(raw, n);
+        let txt = (if (sb > 0) { concat("\n", (&raw[sb..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) } else { raw });
+        let tn = txt.len();
         let acc1 = cons(txt, acc);
-        let acc2 = (if ((n > 0) && (al_at(txt, -1) == 10)) { acc1 } else { cons("\n", acc1) });
+        let acc2 = (if ((tn > 0) && (al_at(txt, -1) == 10)) { acc1 } else { cons("\n", acc1) });
         xac_concat_pair_contents_loop(tail(pairs), acc2)
     }
 }
@@ -6045,16 +6064,17 @@ pub fn xac_dispatch_build(opts: Val, self_dir: Val, t0: Val) -> Val {
     }
 }
 
-/// Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test.
+/// Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
 pub fn xac_rc_snippets() -> Val {
-    vec!["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", concat("(a", bytes_byte(12), "b", bytes_byte(11), "c ", bytes_byte(194), bytes_byte(160), "d ", bytes_byte(239), bytes_byte(187), bytes_byte(191), "e)"), concat(bytes_byte(239), bytes_byte(187), bytes_byte(191), "(a) (b)"), concat("(a) ; c", bytes_byte(13), "(b)", bytes_byte(10), "(d)"), concat("(a) ; c", bytes_byte(12), "(b)", bytes_byte(11), "(c)", bytes_byte(10), "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"]
+    vec!["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", " #!/bin/sh\n(a)", "(a)\n#!/bin/sh", concat(bytes_byte(239), bytes_byte(187), bytes_byte(191), "#!/bin/sh\n(a)"), " #!/bin/sh (\n1", "(a)\n#!/bin/sh (\n", concat("(a", bytes_byte(12), "b", bytes_byte(11), "c ", bytes_byte(194), bytes_byte(160), "d ", bytes_byte(239), bytes_byte(187), bytes_byte(191), "e)"), concat(bytes_byte(239), bytes_byte(187), bytes_byte(191), "(a) (b)"), concat("(a) ; c", bytes_byte(13), "(b)", bytes_byte(10), "(d)"), concat("(a) ; c", bytes_byte(12), "(b)", bytes_byte(11), "(c)", bytes_byte(10), "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"]
 }
 
 /// Agreed behaviour (readers review): these must be ACCEPTED by the native reader (agreement alone would also
-/// pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n.
+/// pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n;
+/// `#!` at byte offset 0 skips to `\n` or EOF.
 // !caps: !try
 pub fn xac_rc_must_parse_p() -> Val {
-    xac_rc_must_parse_loop(vec!["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", concat("(a", bytes_byte(12), "b", bytes_byte(11), "c)"), concat("(", bytes_byte(194), bytes_byte(160), "d)"), concat(bytes_byte(239), bytes_byte(187), bytes_byte(191), "(a) (b)"), concat("(a) ; c", bytes_byte(13), "(b)", bytes_byte(10), "(d)")])
+    xac_rc_must_parse_loop(vec!["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", concat("(a", bytes_byte(12), "b", bytes_byte(11), "c)"), concat("(", bytes_byte(194), bytes_byte(160), "d)"), concat(bytes_byte(239), bytes_byte(187), bytes_byte(191), "(a) (b)"), concat("(a) ; c", bytes_byte(13), "(b)", bytes_byte(10), "(d)")])
 }
 
 /// Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp.
@@ -6071,7 +6091,7 @@ pub fn xac_rc_must_parse_loop(items: Val) -> Val {
     }
 }
 
-/// Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases.
+/// Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases.
 // !caps: !try
 pub fn xac_rc_form_count_ok_p() -> Val {
     let a = xa_try((|| {
@@ -6083,7 +6103,28 @@ pub fn xac_rc_form_count_ok_p() -> Val {
     let q = xa_try((|| {
     parse_lisp("'(a,b)")
 }));
-    (al_eq(al_at(a, 0), sym("ok")) && (al_eq(al_at(c, 0), sym("ok")) && (al_eq(al_at(q, 0), sym("ok")) && (((head(al_at(a, 1))).len() == 1) && (((al_at(c, 1)).len() == 2) && ((head(tail(head(al_at(q, 1))))).len() == 2))))))
+    let sb1 = xa_try((|| {
+    parse_lisp("#!/usr/bin/env alien-run\n(+ 1 2)")
+}));
+    let sb0 = xa_try((|| {
+    parse_lisp("#!/bin/sh")
+}));
+    let sbs = xa_try((|| {
+    parse_lisp(" #!/bin/sh\n(a)")
+}));
+    let sb2 = xa_try((|| {
+    parse_lisp("(a)\n#!/bin/sh")
+}));
+    let sbb = xa_try((|| {
+    parse_lisp(concat(bytes_byte(239), bytes_byte(187), bytes_byte(191), "#!/bin/sh\n(a)"))
+}));
+    let sbe1 = xa_try((|| {
+    parse_lisp(" #!/bin/sh (\n1")
+}));
+    let sbe2 = xa_try((|| {
+    parse_lisp("(a)\n#!/bin/sh (\n")
+}));
+    (al_eq(al_at(a, 0), sym("ok")) && (al_eq(al_at(c, 0), sym("ok")) && (al_eq(al_at(q, 0), sym("ok")) && (al_eq(al_at(sb1, 0), sym("ok")) && (al_eq(al_at(sb0, 0), sym("ok")) && (al_eq(al_at(sbs, 0), sym("ok")) && (al_eq(al_at(sb2, 0), sym("ok")) && (al_eq(al_at(sbb, 0), sym("ok")) && ((!(al_eq(al_at(sbe1, 0), sym("ok")))) && ((!(al_eq(al_at(sbe2, 0), sym("ok")))) && (((head(al_at(a, 1))).len() == 1) && (((al_at(c, 1)).len() == 2) && (((head(tail(head(al_at(q, 1))))).len() == 2) && (((al_at(sb1, 1)).len() == 1) && ((head(al_at(sb1, 1)) == vec![sym("+"), 1, 2]) && ((al_at(sb0, 1)).is_none() && (((al_at(sbs, 1)).len() == 2) && (((al_at(sb2, 1)).len() == 2) && ((al_at(sbb, 1)).len() == 2)))))))))))))))))))
 }
 
 /// Check that two parsed ASTs are structurally equal and format identically via format-program.
@@ -6148,6 +6189,17 @@ pub fn xac_reader_self_test() -> Val {
     let cp = xac_rc_corpus_path();
     let e2 = (if cp.is_none() { None } else { xac_rc_check(read_file(cp)) });
     let e3 = (if (al_truthy(xac_rc_must_parse_p()) && al_truthy(xac_rc_form_count_ok_p())) { None } else { "agreed reader syntax or whitespace bytes not accepted" });
+    let b_ok = {
+    let b1 = xac_concat_pair_contents_loop(vec![cons("a.aln", "(module a (export f) (def f () 1))"), cons("b.aln", "#!/usr/bin/env alien\n(import a)\n(def main () (a/f))")], None);
+    let p1 = xa_try((|| {
+    parse_lisp(b1)
+}));
+    let b2 = xac_concat_pair_contents_loop(vec![cons("a.aln", "#!/bin/sh\n#!/not-a-shebang\n(a)")], None);
+    let p2 = xa_try((|| {
+    parse_lisp(b2)
+}));
+    (al_eq(al_at(p1, 0), sym("ok")) && (((al_at(p1, 1)).len() == 3) && (al_eq(al_at(p2, 0), sym("ok")) && ((al_at(p2, 1)).len() == 2))))
+};
     if cp.is_none() {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
     } else {
@@ -6156,7 +6208,8 @@ pub fn xac_reader_self_test() -> Val {
     print(concat((if e1.is_none() { "[PASS] " } else { "[FAIL] " }), "reader-snippets", (if e1.is_none() { "" } else { concat(": ", e1) })));
     print(concat((if e3.is_none() { "[PASS] " } else { "[FAIL] " }), "reader-agreed-syntax", (if e3.is_none() { "" } else { concat(": ", e3) })));
     print(concat((if al_truthy(imp_ok) { "[PASS] " } else { "[FAIL] " }), "import-prescan sees import after |...| tokens"));
-    if (e1.is_none() && e2.is_none() && e3.is_none() && al_truthy(imp_ok)) {
+    print(concat((if al_truthy(b_ok) { "[PASS] " } else { "[FAIL] " }), "bundle-concat strips per-file byte-0 shebangs safely"));
+    if (e1.is_none() && e2.is_none() && e3.is_none() && al_truthy(imp_ok) && al_truthy(b_ok)) {
         0
     } else {
         1

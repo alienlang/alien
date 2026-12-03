@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 670 fns, 0 structs | 116 effectful]
+// [Alien pure view (go) | 671 fns, 0 structs | 116 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
 package alien
 
@@ -1352,9 +1352,25 @@ func xaeInternToks(toks any, m any, acc any) any {
 	}
 }
 
+// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+func xaeSkipShebang(s any, n any) any {
+	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
+		nl := xaeSkipComment(s, 2, n)
+		if (nl < n) {
+			return alWrap((nl + 1))
+		} else {
+			return n
+		}
+	} else {
+		return 0
+	}
+}
+
 // Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
 func xaeParseLisp(src any) any {
-	toks := xaeInternToks(xaeTokLoop(src, 0, alLen(src), nil), map[any]any{}, nil)
+	n := alLen(src)
+	start := xaeSkipShebang(src, n)
+	toks := xaeInternToks(xaeTokLoop(src, start, n, nil), map[any]any{}, nil)
 	return xaeParseLoop(toks, []any{nil}, []any{0}, []any{nil})
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 466 fns, 0 structs | 116 effectful]
+// [Alien pure view (rust) | 467 fns, 0 structs | 116 effectful]
 // effects: sys-exec=21, spawn=5, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2717,10 +2717,25 @@ pub fn xal_scan_loop(s: Val, i: Val, n: Val, depth: Val, tq: Val, hst: Val, hkin
     }
 }
 
+/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+pub fn xal_skip_shebang(s: Val, n: Val) -> Val {
+    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
+        let nl = bytes_find_byte(s, 2, 10);
+        if (nl < 0) {
+            n
+        } else {
+            al_wrap((nl + 1))
+        }
+    } else {
+        0
+    }
+}
+
 /// Run the single-pass signature scanner over a source string to produce module/signature metadata.
 // !caps: !try
 pub fn xal_scan_sigs(src: Val) -> Val {
-    xal_scan_loop(src, 0, src.len(), 0, None, 0, 0, "", 0, HashMap::new(), HashMap::new(), None, HashMap::new(), vec!["", HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), None, 0, 0, HashMap::new(), 0, HashMap::new(), HashMap::new(), HashMap::new()])
+    let n = src.len();
+    xal_scan_loop(src, xal_skip_shebang(src, n), n, 0, None, 0, 0, "", 0, HashMap::new(), HashMap::new(), None, HashMap::new(), vec!["", HashMap::new(), None, HashMap::new(), HashMap::new(), HashMap::new(), None, 0, 0, HashMap::new(), 0, HashMap::new(), HashMap::new(), HashMap::new()])
 }
 
 /// Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
@@ -6397,7 +6412,8 @@ pub fn xal_may_have_defmacro_p(s: Val) -> Val {
     if s.is_none() {
         None
     } else {
-        xal_may_have_defmacro_loop(s, 0, s.len(), true)
+        let n = s.len();
+        xal_may_have_defmacro_loop(s, xal_skip_shebang(s, n), n, true)
     }
 }
 
@@ -7425,12 +7441,20 @@ pub fn xal_st_reader_parity() -> Val {
     let e2 = (if (!(refs1.contains_key("zz") && refs1.contains_key("def-not") && refs1.contains_key("ref-after") && refs1.contains_key("g h"))) { "sample: code after |;| |\"| |)| tokens was not scanned as code" } else { (if (refs1.contains_key("in-str") || refs1.contains_key("in-comment") || refs1.contains_key("|g h|")) { "sample: string/comment/bar-token text leaked into references" } else { None }) });
     let cp = xal_rc_corpus_path();
     let e3 = (if cp.is_none() { None } else { xal_rc_check_text("corpus", read_file(cp)) });
+    let sb_src = "#!/usr/bin/env alien-run ; (def in-shebang () 0) \"\n(def sb-f (x) (+ x 1))\n";
+    let e4 = xal_rc_check_text("shebang", sb_src);
+    let sb_refs = al_at(xal_scan_sigs(sb_src), 3);
+    let e5 = (if (sb_refs.contains_key("in-shebang") || sb_refs.contains_key("alien-run")) { "shebang: shebang line text leaked into references" } else { None });
     if (!e1.is_none()) {
         e1
     } else if (!e2.is_none()) {
         e2
     } else if (!e3.is_none()) {
         e3
+    } else if (!e4.is_none()) {
+        e4
+    } else if (!e5.is_none()) {
+        e5
     } else {
         None
     }

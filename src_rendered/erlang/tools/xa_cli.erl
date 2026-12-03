@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 367 fns, 0 structs | 146 effectful]
+% [Alien pure view (erlang) | 368 fns, 0 structs | 146 effectful]
 % effects: sys-exec=63, io=2
 -module(alien_mod).
--export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_probe_exec/1, xac_which/1, xac_realpath/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_take_uint/4, xac_take_backend/2, xac_a64_target_p/1, xac_take_target/2, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/2, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_launch_daemon/5, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_air_backend_p/1, xac_unsupported_xao_flags_err/2, xac_scan_sjit_args/7, xac_validate_sjit_args/1, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_sjit_run_driver/11, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_select_elf_entry/1, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_elf_args_str/2, xac_elf_full_args/1, xac_elf_full_prof_args/1, xac_m4_full_args/1, xac_m4_option_error/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_publish_gas/6, xac_resolve_ext_bin/1, xac_build_gas_ld/6, xac_build_gas_as/6, xac_compile_gas/6, xac_build_gas/5, xac_run_built/5, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_do_compile_file/5, xac_output_alias_p/2, xac_manifest_output_alias_loop/4, xac_gas_assembly_destination/1, xac_build_output_alias_p/3, xac_same_output_path_p/2, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/2, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_import_at_p/3, xac_may_have_import_loop/3, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_mod_probe_args_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_type_expr_p/2, xac_ret_has_refinement_p/2, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/4, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_has_action_after_assemble/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xa_cli_main/0]).
+-export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_probe_exec/1, xac_which/1, xac_realpath/1, xac_real_self_dir/1, xac_abs_join/2, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_take_uint/4, xac_take_backend/2, xac_a64_target_p/1, xac_take_target/2, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_compiler_modules/0, xac_read_modules_loop/4, xac_do_assemble/4, xac_resolve_daemon_dir/2, xac_check_daemon_sock/2, xac_read_trusted_pid/1, xac_do_daemon/3, xac_ux_rpc_worker/2, xac_ux_rpc/4, xac_ux_rpc_control/2, xac_compiler_fingerprint/1, xac_daemon_matches_p/2, xac_wait_daemon_loop/4, xac_emit_daemon_start_ok/5, xac_acquire_start_lock/2, xac_release_start_lock/1, xac_launch_daemon/5, xac_daemon_start_locked/5, xac_do_daemon_start/3, xac_stop_managed_daemon/2, xac_daemon_stop_locked/3, xac_do_daemon_stop/2, xac_do_daemon_status/2, xac_gitattributes_unsafe_p/0, xac_ensure_gitattributes/1, xac_in_git_work_tree_p/0, xac_do_setup_git_diff/3, xac_unsupported_sec_flags_err/2, xac_air_backend_p/1, xac_unsupported_xao_flags_err/2, xac_scan_sjit_args/7, xac_validate_sjit_args/1, xac_sjit_args_expr/2, xac_sjit_driver_src/8, xac_sjit_run_driver/11, xac_do_jit_sandboxed/4, xac_do_jit/3, xac_select_elf_entry/1, xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_elf_args_str/2, xac_elf_full_args/1, xac_elf_full_prof_args/1, xac_m4_full_args/1, xac_m4_option_error/1, xac_run_elf_compile/3, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_publish_gas/6, xac_resolve_ext_bin/1, xac_build_gas_ld/6, xac_build_gas_as/6, xac_compile_gas/6, xac_build_gas/5, xac_run_built/5, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_do_compile_file/5, xac_output_alias_p/2, xac_manifest_output_alias_loop/4, xac_gas_assembly_destination/1, xac_build_output_alias_p/3, xac_same_output_path_p/2, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/2, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_ascii_tolower/1, xac_import_at_p/3, xac_may_have_import_loop/3, xac_match_defmacro_at_p/3, xac_bar_unesc_char/1, xac_defmacro_byte/1, xac_scan_bar_defmacro/5, xac_may_have_defmacro_loop/4, xac_skip_shebang/2, xac_may_have_defmacro_p/1, xac_cleanup_mac/1, xac_maybe_expand_macros/3, xac_expand_macros_allowed_key_p/1, xac_expand_macros_bad_key/2, xac_expand_macros_conflict_err/1, xac_validate_expand_out/3, xac_do_expand_macros/3, xac_emit_air_allowed_key_p/1, xac_emit_air_bad_key/2, xac_emit_air_conflict_err/1, xac_emit_air_args_str/1, xac_do_emit_air/3, xac_may_have_import_p/1, xac_mod_seg_start_p/1, xac_mod_seg_char_p/1, xac_valid_mod_name_loop/5, xac_valid_mod_name_p/1, xac_split_mod_segs_loop/5, xac_split_mod_segs/1, xac_symlink_p/1, xac_path_symlink_hit/1, xac_validate_lib_dir/1, xac_mod_probe_args_loop/2, xac_probe_mod_in_root/2, xac_find_mod_file/3, xac_format_bad_mod_arg/1, xac_check_import_form/4, xac_scan_mod_children/4, xac_scan_ast_mods_loop/4, xac_scan_ast_mods_imports/1, xac_filter_ext_imports_loop/3, xac_format_cycle_loop/3, xac_push_visit_frames/3, xac_scan_file_imports/2, xac_resolve_dfs_loop/8, xac_module_output_alias_p/2, xac_resolve_entry_deps/2, xac_concat_pair_contents_loop/2, xac_prepare_bundled_file/2, xac_cleanup_bundle/1, xac_proper_list_len_loop/2, xac_bang_sym_p/1, xac_unbang_str/1, xac_arrow_sym_p/1, xac_valid_cap_name_p/1, xac_valid_cap_sym_p/1, xac_valid_cap_list_p/1, xac_cap_form_p/1, xac_skip_cap_spec/1, xac_known_prim_type_p/1, xac_tparam_cnt/1, xac_type_hdr_name/1, xac_last_slash_idx/3, xac_parse_imp_alias_only/4, xac_bind_imported_tkeys/5, xac_sym_names_loop/2, xac_apply_imp_types/5, xac_collect_tdecls_loop/5, xac_resolve_imp_tmap_loop/5, xac_type_expr_list_p/2, xac_type_expr_p/2, xac_ret_has_refinement_p/2, xac_split_contracts_has_ens_p/2, xac_defun_has_ensures_with/2, xac_defun_has_ensures_p/1, xac_count_contracts_loop/7, xac_collect_mod_tdecls_state/4, xac_count_contracts_file/1, xac_params_have_refinement_p/1, xac_split_contracts_has_any_p/2, xac_defun_has_any_contract_with/2, xac_is_law_form_p/1, xac_law_binders_valid_p/2, xac_law_form_valid_p/1, xac_verify_project_forms/4, xac_verify_runtime_source/2, xac_count_native_loop/8, xac_count_native_specs_and_laws_file/1, xac_scan_digits_end/3, xac_extract_stat_uint_loop/4, xac_extract_stat_uint/2, xac_extract_stat_uint_last_loop/5, xac_extract_stat_uint_last/2, xac_probe_regular/1, xac_resolve_opt_rules_lean/1, xac_str_list_contains_p/2, xac_str_ends_with_p/2, xac_str_starts_with_p/2, xac_count_opt_sound_thms/2, xac_run_opt_for_verify/3, xac_lean_scan_loop/9, xac_prelude_thm_p/1, xac_spec_thm_p/1, xac_count_spec_thms/2, xac_count_user_thms/2, xac_count_law_thms/2, xac_lean_scan_tokens/1, xac_build_print_axioms_loop/3, xac_allowed_axiom_p/1, xac_split_check_axioms_loop/4, xac_extract_quoted_thm/2, xac_scan_axiom_lines/4, xac_check_all_thms_reported/3, xac_verify_axioms_output/3, xac_verify_opt_cert/4, xac_emit_verify_ok/8, xac_verify_lean_kernel/10, xac_verify_file/11, xac_verify_snapshot/9, xac_run_opt_for_verify_native/4, xac_emit_verify_native_ok/11, xac_verify_native_file/12, xac_verify_native_snapshot/8, xac_verify_native_allowed_key_p/1, xac_verify_native_bad_key/2, xac_verify_native_conflict_err/1, xac_do_verify_native/3, xac_do_verify/3, xac_input_cap/0, xac_all_digits_p/1, xac_all_digits_loop/3, xac_has_prefix_p/2, xac_stream_fd/1, xac_read_stream/2, xac_mat_keys/3, xac_mat_keys_seen/4, xac_seen_key/2, xac_mat_note/3, xac_orig_label/2, xac_fmt_allowed_key_p/1, xac_flag_for_key/2, xac_fmt_bad_key/2, xac_fmt_only_opt_err/1, xac_fmt_conflict_err/1, xac_has_action_after_assemble/1, xac_dispatch/3, xac_dispatch_build/3, xac_rc_snippets/0, xac_rc_must_parse_p/0, xac_rc_must_parse_loop/1, xac_rc_form_count_ok_p/0, xac_rc_same/2, xac_rc_check/1, xac_rc_check_all/2, xac_rc_corpus_path/0, xac_reader_self_test/0, xa_cli_main/0]).
 
 %% Short-circuiting Result binder: (cons t val) binds val, (cons nil err) returns early.
 % @macro
@@ -3984,11 +3984,25 @@ xac_may_have_defmacro_loop(S, I, N, PrevDelim) ->
             end
     end.
 
+%% Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+xac_skip_shebang(S, N) ->
+    case ((N >= 2) andalso (al_at(S, 0) =:= 35) andalso (al_at(S, 1) =:= 33)) of
+        true ->
+            Nl = bytes_find_byte(S, 2, 10),
+            case (Nl < 0) of
+                true -> N;
+                false -> al_wrap((Nl + 1))
+            end;
+        false -> 0
+    end.
+
 %% Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 xac_may_have_defmacro_p(S) ->
     case (S =:= nil orelse S =:= []) of
         true -> nil;
-        false -> xac_may_have_defmacro_loop(S, 0, al_len(S), true)
+        false ->
+            N = al_len(S),
+            xac_may_have_defmacro_loop(S, xac_skip_shebang(S, N), N, true)
     end.
 
 %% Remove the temporary directory created for macro-expanded source.
@@ -4669,15 +4683,22 @@ end)
             end
     end.
 
-%% Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string.
+%% Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
+%% stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
 xac_concat_pair_contents_loop(Pairs, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> bytes_concat(lists:reverse(Acc));
         false ->
-            Txt = al_cdr(al_car(Pairs)),
-            N = al_len(Txt),
+            Raw = al_cdr(al_car(Pairs)),
+            N = al_len(Raw),
+            Sb = xac_skip_shebang(Raw, N),
+            Txt = case (Sb > 0) of
+                true -> ("\n" ++ al_sub(Raw, Sb, N));
+                false -> Raw
+            end,
+            Tn = al_len(Txt),
             Acc1 = [Txt | Acc],
-            Acc2 = case ((N > 0) andalso (al_at(Txt, -1) =:= 10)) of
+            Acc2 = case ((Tn > 0) andalso (al_at(Txt, -1) =:= 10)) of
                 true -> Acc1;
                 false -> ["\n" | Acc1]
             end,
@@ -6550,15 +6571,16 @@ xac_dispatch_build(Opts, SelfDir, T0) ->
         end
     end.
 
-%% Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test.
+%% Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
 xac_rc_snippets() ->
-    ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", ("(a" ++ bytes_byte(12) ++ "b" ++ bytes_byte(11) ++ "c " ++ bytes_byte(194) ++ bytes_byte(160) ++ "d " ++ bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "e)"), (bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "(a) (b)"), ("(a) ; c" ++ bytes_byte(13) ++ "(b)" ++ bytes_byte(10) ++ "(d)"), ("(a) ; c" ++ bytes_byte(12) ++ "(b)" ++ bytes_byte(11) ++ "(c)" ++ bytes_byte(10) ++ "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"].
+    ["(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", " #!/bin/sh\n(a)", "(a)\n#!/bin/sh", (bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "#!/bin/sh\n(a)"), " #!/bin/sh (\n1", "(a)\n#!/bin/sh (\n", ("(a" ++ bytes_byte(12) ++ "b" ++ bytes_byte(11) ++ "c " ++ bytes_byte(194) ++ bytes_byte(160) ++ "d " ++ bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "e)"), (bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "(a) (b)"), ("(a) ; c" ++ bytes_byte(13) ++ "(b)" ++ bytes_byte(10) ++ "(d)"), ("(a) ; c" ++ bytes_byte(12) ++ "(b)" ++ bytes_byte(11) ++ "(c)" ++ bytes_byte(10) ++ "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"].
 
 %% Agreed behaviour (readers review): these must be ACCEPTED by the native reader (agreement alone would also
-%% pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n.
+%% pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n;
+%% `#!` at byte offset 0 skips to `\n` or EOF.
 % !caps: !try
 xac_rc_must_parse_p() ->
-    xac_rc_must_parse_loop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", ("(a" ++ bytes_byte(12) ++ "b" ++ bytes_byte(11) ++ "c)"), ("(" ++ bytes_byte(194) ++ bytes_byte(160) ++ "d)"), (bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "(a) (b)"), ("(a) ; c" ++ bytes_byte(13) ++ "(b)" ++ bytes_byte(10) ++ "(d)")]).
+    xac_rc_must_parse_loop(["`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", ("(a" ++ bytes_byte(12) ++ "b" ++ bytes_byte(11) ++ "c)"), ("(" ++ bytes_byte(194) ++ bytes_byte(160) ++ "d)"), (bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "(a) (b)"), ("(a) ; c" ++ bytes_byte(13) ++ "(b)" ++ bytes_byte(10) ++ "(d)")]).
 
 %% Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp.
 % !caps: !try
@@ -6571,13 +6593,20 @@ xac_rc_must_parse_loop(Items) ->
         end
     end.
 
-%% Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases.
+%% Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases.
 % !caps: !try
 xac_rc_form_count_ok_p() ->
     A = al_try(fun() -> parse_lisp(("(a" ++ bytes_byte(12) ++ "b)")) end),
     C = al_try(fun() -> parse_lisp(("(a) ; c" ++ bytes_byte(13) ++ "(b)" ++ bytes_byte(10) ++ "(d)")) end),
     Q = al_try(fun() -> parse_lisp("'(a,b)") end),
-    ((al_at(A, 0) =:= ok) andalso (al_at(C, 0) =:= ok) andalso (al_at(Q, 0) =:= ok) andalso (al_len(al_car(al_at(A, 1))) =:= 1) andalso (al_len(al_at(C, 1)) =:= 2) andalso (al_len(al_car(al_cdr(al_car(al_at(Q, 1))))) =:= 2)).
+    Sb1 = al_try(fun() -> parse_lisp("#!/usr/bin/env alien-run\n(+ 1 2)") end),
+    Sb0 = al_try(fun() -> parse_lisp("#!/bin/sh") end),
+    Sbs = al_try(fun() -> parse_lisp(" #!/bin/sh\n(a)") end),
+    Sb2 = al_try(fun() -> parse_lisp("(a)\n#!/bin/sh") end),
+    Sbb = al_try(fun() -> parse_lisp((bytes_byte(239) ++ bytes_byte(187) ++ bytes_byte(191) ++ "#!/bin/sh\n(a)")) end),
+    Sbe1 = al_try(fun() -> parse_lisp(" #!/bin/sh (\n1") end),
+    Sbe2 = al_try(fun() -> parse_lisp("(a)\n#!/bin/sh (\n") end),
+    ((al_at(A, 0) =:= ok) andalso (al_at(C, 0) =:= ok) andalso (al_at(Q, 0) =:= ok) andalso (al_at(Sb1, 0) =:= ok) andalso (al_at(Sb0, 0) =:= ok) andalso (al_at(Sbs, 0) =:= ok) andalso (al_at(Sb2, 0) =:= ok) andalso (al_at(Sbb, 0) =:= ok) andalso (not (al_at(Sbe1, 0) =:= ok)) andalso (not (al_at(Sbe2, 0) =:= ok)) andalso (al_len(al_car(al_at(A, 1))) =:= 1) andalso (al_len(al_at(C, 1)) =:= 2) andalso (al_len(al_car(al_cdr(al_car(al_at(Q, 1))))) =:= 2) andalso (al_len(al_at(Sb1, 1)) =:= 1) andalso (al_car(al_at(Sb1, 1)) =:= ['+', 1, 2]) andalso al_null(al_at(Sb0, 1)) andalso (al_len(al_at(Sbs, 1)) =:= 2) andalso (al_len(al_at(Sb2, 1)) =:= 2) andalso (al_len(al_at(Sbb, 1)) =:= 2)).
 
 %% Check that two parsed ASTs are structurally equal and format identically via format-program.
 xac_rc_same(A, B) ->
@@ -6640,6 +6669,13 @@ xac_reader_self_test() ->
         true -> nil;
         false -> "agreed reader syntax or whitespace bytes not accepted"
     end,
+    BOk = begin
+        B1 = xac_concat_pair_contents_loop([["a.aln" | "(module a (export f) (def f () 1))"], ["b.aln" | "#!/usr/bin/env alien\n(import a)\n(def main () (a/f))"]], nil),
+        P1 = al_try(fun() -> parse_lisp(B1) end),
+        B2 = xac_concat_pair_contents_loop([["a.aln" | "#!/bin/sh\n#!/not-a-shebang\n(a)"]], nil),
+        P2 = al_try(fun() -> parse_lisp(B2) end),
+        ((al_at(P1, 0) =:= ok) andalso (al_len(al_at(P1, 1)) =:= 3) andalso (al_at(P2, 0) =:= ok) andalso (al_len(al_at(P2, 1)) =:= 2))
+    end,
     case (Cp =:= nil orelse Cp =:= []) of
         true -> print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
         false ->
@@ -6669,7 +6705,11 @@ end)),
     true -> "[PASS] ";
     false -> "[FAIL] "
 end ++ "import-prescan sees import after |...| tokens")),
-    case ((E1 =:= nil orelse E1 =:= []) andalso (E2 =:= nil orelse E2 =:= []) andalso (E3 =:= nil orelse E3 =:= []) andalso al_truthy(ImpOk)) of
+    print((case al_truthy(BOk) of
+    true -> "[PASS] ";
+    false -> "[FAIL] "
+end ++ "bundle-concat strips per-file byte-0 shebangs safely")),
+    case ((E1 =:= nil orelse E1 =:= []) andalso (E2 =:= nil orelse E2 =:= []) andalso (E3 =:= nil orelse E3 =:= []) andalso al_truthy(ImpOk) andalso al_truthy(BOk)) of
         true -> 0;
         false -> 1
     end.
