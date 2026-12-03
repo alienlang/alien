@@ -44,8 +44,25 @@
 (defmacro xan-err-cat (a b)
   `(cons nil (cat ,a ,b)))
 
+;; Type aliases for common native verifier container, result, and predicate shapes.
+(type xan-StrList (list str))
+(type xan-SymList (list sym))
+(type xan-IntList (list i64))
+(type xan-StrMap (map str str))
+(type xan-StrSet (map str bool))
+(type xan-SymSet (map sym bool))
+(type xan-IntSet (map i64 bool))
+(type xan-IntUSet (!map i64 bool))
+(type xan-IntAnyUMap (!map i64 any))
+(type xan-IntCntUMap (!map i64 i64))
+(type xan-AnyUMap (!map any any))
+(type xan-StrPair (pair str str))
+(type xan-ResPair (pair bool any))
+(type (xan-Res a) (pair bool a))
+(type (xan-Pred a) (fn (a) bool))
+
 ;; Write text to stdout without duplicating a trailing newline.
-(def xan-write-stdout (s) !io
+(def xan-write-stdout ((s str)) !io
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -53,7 +70,7 @@
       (t (print s)))))
 
 ;; Write text to stderr, falling back to stdout if /dev/stderr is absent.
-(def xan-write-stderr (s) (!io !fs-ro)
+(def xan-write-stderr ((s str)) (!io !fs-ro)
   (let ((n (len s)))
     (cond
       ((fx= n 0) nil)
@@ -64,38 +81,55 @@
       (t (xan-write-stdout s)))))
 
 ;; Print a formatted alien-verify CLI error to stderr and return exit code 1.
-(def xan-err (msg) (!io !fs-ro)
+(def xan-err ((msg str)) -> i64 (!io !fs-ro)
   (progn
     (xan-write-stderr (cat "alien-verify: error: " msg "\n"))
     1))
 
 ;; Tail-recursively prepend reversed list elements onto a tail without stack growth.
-(def xan-rev-append (rxs tail)
+(def (xan-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
   (if (null rxs)
     tail
     (xan-rev-append (cdr rxs) (cons (car rxs) tail))))
 
 ;; Concatenate two lists in O(n) via tail-recursive reverse-append.
-(def xan-append-fast (a b)
-  (xan-rev-append (reverse a) b))
+(def (xan-append-fast a) ((xs (list a)) (ys (list a))) -> (list a)
+  (xan-rev-append (reverse xs) ys))
+
+;; Tail-recursively verify that every element of a list satisfies a predicate function.
+(def (xan-list-all-p a) ((pred (xan-Pred a)) (xs (list a))) -> bool
+  (cond
+    ((null xs) t)
+    ((pred (car xs)) (xan-list-all-p pred (cdr xs)))
+    (t nil)))
+
+;; Tail-recursively transform each list element through a pure function into a reversed accumulator.
+(def (xan-list-map-rev a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs)
+    (reverse acc)
+    (xan-list-map-rev f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Map a pure function over a list in linear time preserving element order.
+(def (xan-list-map a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (xan-list-map-rev f xs nil))
 
 ;; Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
-(def xan-proper-list-len-loop (xs acc)
+(def xan-proper-list-len-loop ((xs any) (acc i64)) -> i64
   (cond
     ((null xs) acc)
     ((pairp xs) (xan-proper-list-len-loop (cdr xs) (fx+ acc 1)))
     (t -1)))
 
 ;; Return the length of a proper list, or -1 if improper/dotted.
-(def xan-proper-list-len (xs)
+(def xan-proper-list-len ((xs any)) -> i64
   (xan-proper-list-len-loop xs 0))
 
 ;; Return true if a value is a proper nil-terminated list.
-(def xan-proper-list-p (xs)
+(def xan-proper-list-p ((xs any)) -> bool
   (fx>= (xan-proper-list-len xs) 0))
 
 ;; Verify that every element of a proper list is a symbol.
-(def xan-all-symbols-p (xs)
+(def xan-all-symbols-p ((xs any)) -> bool
   (cond
     ((null xs) t)
     ((and (pairp xs) (symbolp (car xs))) (xan-all-symbols-p (cdr xs)))
@@ -133,13 +167,13 @@
     (if (= r 0) q (+ q 1))))
 
 ;; Return true if a filesystem path exists and is not a directory according to sys-stat.
-(def xan-regular-file-p (path) !fs-ro
+(def xan-regular-file-p ((path str)) -> bool !fs-ro
   (let ((st (sys-stat path)))
     (and (not (null st))
          (not (nth 3 st)))))
 
 ;; Format a nanosecond duration as milliseconds with one decimal place.
-(def xan-format-ms (dt-ns)
+(def xan-format-ms (dt-ns) -> str
   (let* ((safe-dt (if (< dt-ns 0) 0 dt-ns))
          (tenths (/ (+ safe-dt 50000) 100000))
          (whole (/ tenths 10))
@@ -147,7 +181,7 @@
     (cat (str whole) "." (str frac))))
 
 ;; Byte-by-byte equality loop backing prefix and substring matching.
-(def xan-match-at-loop (hay pos needle j nlen)
+(def xan-match-at-loop ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
   (cond
     ((fx>= j nlen) t)
     ((fx= (at hay (fx+ pos j)) (at needle j))
@@ -155,7 +189,7 @@
     (t nil)))
 
 ;; Return true if string begins with the literal prefix.
-(def xan-str-starts-with-p (s pfx)
+(def xan-str-starts-with-p ((s str) (pfx str)) -> bool
   (let ((slen (len s))
         (plen (len pfx)))
     (if (fx< slen plen)
@@ -163,14 +197,14 @@
       (xan-match-at-loop s 0 pfx 0 plen))))
 
 ;; Scan haystack offsets for a literal needle substring.
-(def xan-str-contains-loop (hay pos maxpos needle nlen)
+(def xan-str-contains-loop ((hay str) (pos i64) (maxpos i64) (needle str) (nlen i64)) -> bool
   (cond
     ((fx> pos maxpos) nil)
     ((xan-match-at-loop hay pos needle 0 nlen) t)
     (t (xan-str-contains-loop hay (fx+ pos 1) maxpos needle nlen))))
 
 ;; Return true if haystack contains the literal substring.
-(def xan-str-contains-p (hay needle)
+(def xan-str-contains-p ((hay str) (needle str)) -> bool
   (let ((hlen (len hay))
         (nlen (len needle)))
     (cond
@@ -179,18 +213,18 @@
       (t (xan-str-contains-loop hay 0 (fx- hlen nlen) needle nlen)))))
 
 ;; Accumulate strings interleaved with a separator into a byte buffer.
-(def xan-join-loop (items sep first acc)
+(def xan-join-loop ((items xan-StrList) (sep str) (first bool) (acc xan-StrList)) -> str
   (if (null items)
     (bytes-concat (reverse acc))
     (let ((acc1 (if first acc (cons sep acc))))
       (xan-join-loop (cdr items) sep nil (cons (car items) acc1)))))
 
 ;; Concatenate a list of strings with a separator.
-(def xan-join (items sep)
+(def xan-join ((items xan-StrList) (sep str)) -> str
   (if (null items) "" (xan-join-loop items sep t nil)))
 
 ;; Escape quotes, backslashes, and control characters for --json diagnostic output.
-(def xan-json-esc-loop (s i n acc)
+(def xan-json-esc-loop ((s str) (i i64) (n i64) (acc xan-StrList)) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
     (let ((c (at s i)))
@@ -206,17 +240,17 @@
               acc)))))
 
 ;; Format a string as a JSON-escaped double-quoted string literal.
-(def xan-json-str (s)
+(def xan-json-str ((s str)) -> str
   (cat "\"" (xan-json-esc-loop s 0 (len s) nil) "\""))
 
 ;; Convert vector elements from high to low index into a list.
-(def xan-vec-to-list-loop (v i acc)
+(def (xan-vec-to-list-loop a) ((v (vec a)) (i i64) (acc (list a))) -> (list a)
   (if (fx< i 0)
     acc
     (xan-vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
 
 ;; Convert a vector literal into a list for AST scanning.
-(def xan-vec-to-list (v)
+(def (xan-vec-to-list a) ((v (vec a))) -> (list a)
   (xan-vec-to-list-loop v (fx- (len v) 1) nil))
 
 ;; Runtime exact domain bounds (matching compiled Alien runtime & xa_lean)
@@ -242,14 +276,14 @@
 ;; Return the runtime maximum element count cap for u8-vec allocations.
 (def xan-u8vec-cap () 268435456)
 
-;; Source reader.  The verifier MUST read a program exactly as the compiler does, so it uses the builtin `parse-lisp` (the
+;; Source reader.  The verifier MUST read a program exactly as the compiler does, so it uses pure `try-parse-lisp` (the
 ;; compiler's own reader: `|...|` escaped symbols, string escapes, `#(..)`, quote/quasiquote chains, bare-`.` dotted tails, f64 literals,
 ;; ASCII case folding of symbols) instead of a private re-implementation.  The earlier private tokenizer did not know `|...|`
 ;; (so `|a b|`, `|;|` or `|"|` desynchronised it from the compiler, and a program could be verified against a different
 ;; AST than the one compiled) and read `1.5` as a symbol.  f64 values have no faithful model in the integer/Lean encoding, so a
 ;; float literal anywhere in the source (code or quoted data) is rejected rather than modelled (`|1.5|` is a symbol, not a
 ;; float literal, and is accepted).
-(def xan-has-f64-p (stk)
+(def xan-has-f64-p ((stk (list any))) -> bool
   (if (null stk)
     nil
     (let ((x (car stk))
@@ -260,10 +294,9 @@
         ((vecp x) (xan-has-f64-p (xan-rev-append (reverse (xan-vec-to-list x)) rest)))
         (t (xan-has-f64-p rest))))))
 
-;; parse-lisp raises on malformed source (unbalanced parens, unterminated string or |symbol|, ...): that is a reported verify
-;; error ("parse error: <compiler message>"), never a crash.
-(def xan-parse-lisp (src) !try
-  (let ((r (xa-try (lambda () (parse-lisp src)))))
+;; Parses Alien source with pure `try-parse-lisp` without `!try`, reporting syntax and f64-literal errors as `(nil . msg)`.
+(def xan-parse-lisp ((src str)) -> xan-ResPair
+  (let ((r (try-parse-lisp src)))
     (cond
       ((not (eq (at r 0) 'ok)) (cons nil (cat "parse error: " (str (at r 1)))))
       ((xan-has-f64-p (list (at r 1)))
@@ -749,14 +782,14 @@
          (xan-mod-parse-import-opts (cddr opts) alias (cadr opts) t))
         (t (cons nil "Module error: invalid import option"))))))
 
-;; Convert a list of symbols into a lowercased string membership map.
-(def xan-mod-list-to-str-set (syms m)
+;; Convert a list of symbols or strings into a lowercased string membership map.
+(def (xan-mod-list-to-str-set a) ((syms (list a)) (m xan-StrSet)) -> xan-StrSet
   (if (null syms)
     m
     (xan-mod-list-to-str-set (cdr syms) (put m (string-downcase (str (car syms))) t))))
 
 ;; Verify that every symbol requested in an import's :only list is exported by the target module.
-(def xan-mod-check-only-exported (onlys exp-set target)
+(def xan-mod-check-only-exported ((onlys xan-SymList) (exp-set xan-StrSet) (target str)) -> xan-ResPair
   (if (null onlys)
     (cons t nil)
     (let ((nm (string-downcase (str (car onlys)))))
@@ -778,7 +811,7 @@
         (xan-mod-add-unqual-exps (cdr exps) target only-set has-only mods umap amb uorig)
         (let ((q (xan-mod-qual-sym target nm)))
           (if (and (has umap nm) (not (eq (get umap nm) q)))
-            (let* ((old-o (if (has uorig nm) (get uorig nm) nil))
+            (let* ((old-o (get-or uorig nm nil))
                    (any-null (or (eq old-o 'amb-null)
                                  (xan-mod-is-nullary-orig-p old-o mods)
                                  (xan-mod-is-nullary-orig-p (cons target nm) mods)))
@@ -927,7 +960,7 @@
               (is-loc-null (and (not (null cur-mod)) (has ldefs s)
                                 (let ((minfo (get mods cur-mod)))
                                   (eq (get (at minfo 3) s) 'nullary))))
-              (imp-orig (if (has (at impenv 4) s) (get (at impenv 4) s) nil)))
+              (imp-orig (get-or (at impenv 4) s nil)))
          (cond
            ((and (not is-loc-null) (not (and (not (null cur-mod)) (has ldefs s))) (eq imp-orig 'amb-null))
             (cons nil (cat "Module error: ambiguous imported nullary ADT constructor '" s "' in match pattern")))
@@ -2079,7 +2112,7 @@
 (def xan-subst-type (ty subst)
   (cond
     ((symbolp ty)
-     (if (has subst ty) (get subst ty) ty))
+     (get-or subst ty ty))
     ((and (pairp ty) (xan-proper-list-p ty) (symbolp (car ty)))
      (let* ((hd (car ty))
             (hs (string-downcase (str hd))))
@@ -2668,12 +2701,9 @@
     (xan-let-ok ((r (xan-pat-collect-vars (car ps) vmap smap seen ctx)))
       (xan-pat-collect-vars-list (cdr ps) vmap smap r ctx))))
 
-;; Check that every symbol in a key list is present in a comparison map.
-(def xan-map-same-keys-loop (ks m2)
-  (cond
-    ((null ks) t)
-    ((has m2 (car ks)) (xan-map-same-keys-loop (cdr ks) m2))
-    (t nil)))
+;; Check that every key in a list is present in a comparison map.
+(def (xan-map-same-keys-loop k v) ((ks (list k)) (m2 (map k v))) -> bool
+  (xan-list-all-p (lambda (x) (has m2 x)) ks))
 
 ;; Extract the list of variables bound by a match pattern (excluding wildcards, literals, and nullary ADTs).
 (def xan-pat-var-list (pat vmap acc)
@@ -3620,7 +3650,7 @@
            (c (cdr p)))
       (if (= u v)
         (xan-k-poly-lin-loop v (cdr cs) pmap acc)
-        (let* ((pu (if (has pmap u) (get pmap u) (xan-poly-var u)))
+        (let* ((pu (get-or pmap u (xan-poly-var u)))
                (term (xan-poly-scale pu (- 0 c) nil)))
           (xan-k-poly-lin-loop v (cdr cs) pmap (xan-poly-add acc term nil)))))))
 
@@ -3660,8 +3690,8 @@
                            (not (xan-term-is-int-p va terms))
                            (not (xan-term-is-int-p vb terms)))
                      (cons nil nil)
-                     (let* ((pa (if (has pmap va) (get pmap va) (xan-poly-var va)))
-                            (pb (if (has pmap vb) (get pmap vb) (xan-poly-var vb)))
+                     (let* ((pa (get-or pmap va (xan-poly-var va)))
+                            (pb (get-or pmap vb (xan-poly-var vb)))
                             (pv (xan-poly-mul pa pb)))
                        (xan-k-poly-replay-defs (cdr steps) bank bank-n terms (put pmap v pv))))))))))
         (t (cons nil nil))))))
@@ -3675,8 +3705,8 @@
       (if (null (car r))
         nil
         (let* ((pmap (cdr r))
-               (p1 (if (has pmap v1) (get pmap v1) (xan-poly-var v1)))
-               (p2 (if (has pmap v2) (get pmap v2) (xan-poly-var v2))))
+               (p1 (get-or pmap v1 (xan-poly-var v1)))
+               (p2 (get-or pmap v2 (xan-poly-var v2))))
           (equal p1 p2))))))
 
 ;; Helper: check if pair (t1 . t2) or (t2 . t1) is in list of pairs (exact BigInt =)
@@ -4164,7 +4194,7 @@
       (xan-s-cc-init-hyps (cdr hyps-teq) (xan-s-adj-add adj (car p) (cdr p) (list 'hyp))))))
 
 ;; O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-(def xan-s-cc-bfs-step (edges cur pf qfront qback dst adj (visited !map))
+(def xan-s-cc-bfs-step (edges (cur i64) pf qfront qback (dst i64) adj (visited xan-IntUSet))
   (cond
     ((not (null edges))
      (let* ((e (car edges))
@@ -4200,7 +4230,7 @@
     ((fx= src dst) (list 'refl src))
     ((or (fx= (len adj) 0) (null (get adj src)) (null (get adj dst))) nil)
     (t
-     (let (((v0 !map) (put (map) src t)))
+     (let (((v0 xan-IntUSet) (put (map) src t)))
        (xan-s-cc-bfs-step (get adj src) src (list 'refl src) nil nil dst adj v0)))))
 
 ;; Add struct-proj edges directly from terms table
@@ -4401,7 +4431,7 @@
     (vec nbank (fx+ bn 1) (cons step srev) (cons (cons bn lin) act) lim)))
 
 ;; Initialize the untrusted CG solver state from linear inequality hypotheses with a 6000-step budget.
-(def xan-s-load-hyps (hyps idx (bank !map) act-rev)
+(def xan-s-load-hyps ((hyps (list any)) (idx i64) (bank xan-IntAnyUMap) (act-rev (list any))) -> (vec any)
   (if (null hyps)
     (vec bank idx nil (reverse act-rev) 6000)
     (let ((h (car hyps)))
@@ -4517,7 +4547,7 @@
 
 ;; Deduplicate by structural coeff-alist key + instant 1-step opposite-sign contradiction check
 ;; Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
-(def xan-s-dedup-active-loop (act (best-map !map) key-order)
+(def xan-s-dedup-active-loop ((act (list any)) (best-map xan-AnyUMap) (key-order (list any)))
   (if (null act)
     (cons nil (xan-s-dedup-collect key-order best-map nil))
     (let* ((item (car act))
@@ -4560,7 +4590,7 @@
 ;; Collect tightest unit single-var bounds from active:
 ;; lo-map: v -> (cons k idx) meaning -v + k <= 0 (v >= k)
 ;; hi-map: v -> (cons k idx) meaning  v + k <= 0 (v <= -k)
-(def xan-s-collect-bounds (act (lom !map) (him !map))
+(def xan-s-collect-bounds ((act (list any)) (lom xan-IntAnyUMap) (him xan-IntAnyUMap))
   (if (null act)
     (cons lom him)
     (let* ((item (car act))
@@ -4690,7 +4720,7 @@
   (xan-s-find-eq-pairs act (map) nil))
 
 ;; Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n).
-(def xan-s-find-eq-pairs (act (tbl !map) eqs)
+(def xan-s-find-eq-pairs ((act (list any)) (tbl xan-AnyUMap) (eqs (list any))) -> (list any)
   (if (null act)
     eqs
     (let* ((it (car act))
@@ -4757,8 +4787,8 @@
       (if (and (eq (at td 0) 'mul) (not (has pmap v)))
         (let* ((va (at td 1))
                (vb (at td 2))
-               (pa (if (has pmap va) (get pmap va) (xan-poly-var va)))
-               (pb (if (has pmap vb) (get pmap vb) (xan-poly-var vb)))
+               (pa (get-or pmap va (xan-poly-var va)))
+               (pb (get-or pmap vb (xan-poly-var vb)))
                (pv (xan-poly-mul pa pb)))
           (xan-s-poly-def-pass-muls (cdr tids) terms (put pmap v pv)
             (cons (list 'mul-def v) dsteps-rev) t))
@@ -4786,8 +4816,8 @@
                (v1 (car p1)) (c1 (cdr p1))
                (v2 (car p2)) (c2 (cdr p2)))
           (if (and (= (+ c1 c2) 0) (or (= c1 1) (= c1 -1)))
-            (let ((pv1 (if (has pmap v1) (get pmap v1) (xan-poly-var v1)))
-                  (pv2 (if (has pmap v2) (get pmap v2) (xan-poly-var v2))))
+            (let ((pv1 (get-or pmap v1 (xan-poly-var v1)))
+                  (pv2 (get-or pmap v2 (xan-poly-var v2))))
               (if (equal pv1 pv2)
                 (let* ((side (if (= c1 1) -1 1))
                        (peq-lin (if (= c1 1)
@@ -4889,7 +4919,7 @@
                 (xan-s-elim-unit-eqs (cdr nr) nl-vars (cons (vec v (list pos-it) (list neg-it)) eq-trace) (fx- max-iters 1))))))))))
 
 ;; Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
-(def xan-s-count-signs-fused (act cs (pcnt !map) (ncnt !map) vlist (seen !map))
+(def xan-s-count-signs-fused ((act (list any)) (cs (list any)) (pcnt xan-IntCntUMap) (ncnt xan-IntCntUMap) (vlist xan-IntList) (seen xan-IntUSet))
   (cond
     ((not (null cs))
      (let* ((p (car cs))
@@ -4897,11 +4927,11 @@
             (c (cdr p))
             (is-new (not (has seen v)))
             (vlist1 (if is-new (cons v vlist) vlist))
-            ((seen1 !map) (if is-new (put seen v t) seen))
-            (old-p (if (> c 0) (get pcnt v) nil))
-            ((pcnt1 !map) (if (> c 0) (put pcnt v (fx+ (if (null old-p) 0 old-p) 1)) pcnt))
-            (old-n (if (< c 0) (get ncnt v) nil))
-            ((ncnt1 !map) (if (< c 0) (put ncnt v (fx+ (if (null old-n) 0 old-n) 1)) ncnt)))
+            ((seen1 xan-IntUSet) (if is-new (put seen v t) seen))
+            (old-p (if (> c 0) (get-or pcnt v 0) 0))
+            ((pcnt1 xan-IntCntUMap) (if (> c 0) (put pcnt v (fx+ old-p 1)) pcnt))
+            (old-n (if (< c 0) (get-or ncnt v 0) 0))
+            ((ncnt1 xan-IntCntUMap) (if (< c 0) (put ncnt v (fx+ old-n 1)) ncnt)))
        (xan-s-count-signs-fused act (cdr cs) pcnt1 ncnt1 vlist1 seen1)))
     ((not (null act))
      (xan-s-count-signs-fused (cdr act) (cdr (cdr (car act))) pcnt ncnt vlist seen))
@@ -4909,14 +4939,12 @@
      (xan-s-pick-best-var vlist pcnt ncnt nil 0))))
 
 ;; Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
-(def xan-s-pick-best-var (vlist pcnt ncnt best-v best-score)
+(def xan-s-pick-best-var ((vlist xan-IntList) (pcnt (map i64 i64)) (ncnt (map i64 i64)) best-v best-score)
   (if (null vlist)
     best-v
     (let* ((v (car vlist))
-           (pc0 (get pcnt v))
-           (nc0 (get ncnt v))
-           (pc (if (null pc0) 0 pc0))
-           (nc (if (null nc0) 0 nc0))
+           (pc (get-or pcnt v 0))
+           (nc (get-or ncnt v 0))
            (sc (* pc nc)))
       (if (or (null best-v) (< sc best-score))
         (xan-s-pick-best-var (cdr vlist) pcnt ncnt v sc)
@@ -5034,7 +5062,7 @@
            (c (cdr p)))
       (if (fx= u skip-v)
         (xan-eval-other-vars (cdr cs) skip-v asgn acc)
-        (let ((val (if (has asgn u) (get asgn u) 0)))
+        (let ((val (get-or asgn u 0)))
           (xan-eval-other-vars (cdr cs) skip-v asgn (+ acc (* c val))))))))
 
 ;; For c*v + rest <= 0 with c > 0 => v <= (-rest)/c
@@ -5084,7 +5112,7 @@
 
 ;; Single-pass classification of nonlinear terms:
 ;; (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-(def xan-s-classify-nl-loop (tids terms snl dnl has-mul (nlv !map))
+(def xan-s-classify-nl-loop ((tids xan-IntList) (terms (map i64 any)) (snl xan-IntList) (dnl xan-IntList) (has-mul bool) (nlv xan-IntUSet)) -> (vec any)
   (if (null tids)
     (vec (reverse snl) (reverse dnl) has-mul nlv)
     (let* ((tid (car tids))
@@ -5095,19 +5123,19 @@
          (let* ((a (at td 1))
                 (b (at td 2))
                 (snl1 (if (fx= a b) (cons tid snl) snl))
-                ((m1 !map) (put nlv tid t))
-                ((m2 !map) (put m1 a t))
-                ((m3 !map) (put m2 b t)))
+                ((m1 xan-IntUSet) (put nlv tid t))
+                ((m2 xan-IntUSet) (put m1 a t))
+                ((m3 xan-IntUSet) (put m2 b t)))
            (xan-s-classify-nl-loop (cdr tids) terms snl1 (cons tid dnl) t m3)))
         ((eq tag 'fdiv)
-         (let* (((m1 !map) (put nlv tid t))
-                ((m2 !map) (put m1 (at td 1) t))
-                ((m3 !map) (put m2 (at td 2) t)))
+         (let* (((m1 xan-IntUSet) (put nlv tid t))
+                ((m2 xan-IntUSet) (put m1 (at td 1) t))
+                ((m3 xan-IntUSet) (put m2 (at td 2) t)))
            (xan-s-classify-nl-loop (cdr tids) terms snl (cons tid dnl) has-mul m3)))
         ((eq tag 'fmod)
-         (let* (((m1 !map) (put nlv tid t))
-                ((m2 !map) (put m1 (at td 1) t))
-                ((m3 !map) (put m2 (at td 2) t)))
+         (let* (((m1 xan-IntUSet) (put nlv tid t))
+                ((m2 xan-IntUSet) (put m1 (at td 1) t))
+                ((m3 xan-IntUSet) (put m2 (at td 2) t)))
            (xan-s-classify-nl-loop (cdr tids) terms snl dnl has-mul m3)))
         ((or (eq tag 'fdiv-c) (eq tag 'fmod-c))
          (xan-s-classify-nl-loop (cdr tids) terms (cons tid snl) dnl has-mul nlv))
@@ -5343,7 +5371,7 @@
 ;; Collect CC-relevant int terms (args of repeated-op app terms, hyps-tne int endpoints, or int nodes already in adj).
 ;; Any int term outside this set has degree 0 in adj, no tne, and no repeated-op app parent, so Nelson-Oppen LIA->CC
 ;; propagation on it can never trigger congr, ctor-inj, ctor-disjoint, or teq-contra.
-(def xan-s-add-int-args (args terms (m !map)) -> !map
+(def xan-s-add-int-args ((args xan-IntList) (terms (map i64 any)) (m xan-IntUSet)) -> xan-IntUSet
   (if (null args)
     m
     (let ((a (car args)))
@@ -5352,31 +5380,31 @@
         (xan-s-add-int-args (cdr args) terms m)))))
 
 ;; Record all integer-typed argument term IDs from applications in one congruence bucket for targeted Nelson-Oppen equality probing.
-(def xan-s-add-bucket-int-args (tids terms (m !map)) -> !map
+(def xan-s-add-bucket-int-args ((tids xan-IntList) (terms (map i64 any)) (m xan-IntUSet)) -> xan-IntUSet
   (if (null tids)
     m
     (let ((td (get terms (car tids))))
       (xan-s-add-bucket-int-args (cdr tids) terms (xan-s-add-int-args (at td 2) terms m)))))
 
 ;; Aggregate integer-typed application arguments across all multi-term congruence buckets into `m`.
-(def xan-s-add-buckets-int-args (buckets terms (m !map)) -> !map
+(def xan-s-add-buckets-int-args ((buckets (list xan-IntList)) (terms (map i64 any)) (m xan-IntUSet)) -> xan-IntUSet
   (if (null buckets)
     m
     (xan-s-add-buckets-int-args (cdr buckets) terms (xan-s-add-bucket-int-args (car buckets) terms m))))
 
 ;; Record integer-typed endpoints of term-disequality hypotheses in the set of Nelson-Oppen relevant integer terms.
-(def xan-s-add-tne-ints (hyps-tne terms (m !map)) -> !map
+(def xan-s-add-tne-ints ((hyps-tne (list (pair i64 i64))) (terms (map i64 any)) (m xan-IntUSet)) -> xan-IntUSet
   (if (null hyps-tne)
     m
     (let* ((p (car hyps-tne))
            (a (car p))
            (b (cdr p))
-           ((m1 !map) (if (xan-term-is-int-p a terms) (put m a t) m))
-           ((m2 !map) (if (xan-term-is-int-p b terms) (put m1 b t) m1)))
+           ((m1 xan-IntUSet) (if (xan-term-is-int-p a terms) (put m a t) m))
+           ((m2 xan-IntUSet) (if (xan-term-is-int-p b terms) (put m1 b t) m1)))
       (xan-s-add-tne-ints (cdr hyps-tne) terms m2))))
 
 ;; Record integer-typed nodes present in the congruence adjacency graph as Nelson-Oppen relevant integer terms.
-(def xan-s-add-adj-ints (ks terms (m !map)) -> !map
+(def xan-s-add-adj-ints ((ks xan-IntList) (terms (map i64 any)) (m xan-IntUSet)) -> xan-IntUSet
   (if (null ks)
     m
     (let ((k (car ks)))
@@ -5385,10 +5413,10 @@
         (xan-s-add-adj-ints (cdr ks) terms m)))))
 
 ;; Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-(def xan-s-cc-relevant-ints (buckets hyps-tne adj terms)
-  (let* (((m0 !map) (xan-s-add-buckets-int-args buckets terms (map)))
-         ((m1 !map) (xan-s-add-tne-ints hyps-tne terms m0))
-         ((m2 !map) (if (fx= (len adj) 0) m1 (xan-s-add-adj-ints (map-keys adj) terms m1))))
+(def xan-s-cc-relevant-ints ((buckets (list xan-IntList)) (hyps-tne (list (pair i64 i64))) (adj (map i64 any)) (terms (map i64 any))) -> xan-IntList
+  (let* (((m0 xan-IntUSet) (xan-s-add-buckets-int-args buckets terms (map)))
+         ((m1 xan-IntUSet) (xan-s-add-tne-ints hyps-tne terms m0))
+         ((m2 xan-IntUSet) (if (fx= (len adj) 0) m1 (xan-s-add-adj-ints (map-keys adj) terms m1))))
     (map-keys m2)))
 
 ;; Propagate LIA-proved equalities between CC-relevant int terms into CC (for congruence on app args!)
@@ -5790,10 +5818,10 @@
   (xan-vc-eval-args-typed-loop args exp-ks env (list (vec nil nil st)) genv))
 
 ;; Sequentially symbolically evaluate argument expressions across live branches with a 128-branch explosion cap.
-(def xan-vc-eval-args-typed-loop (args exp-ks env acc-brs genv)
+(def xan-vc-eval-args-typed-loop ((args (list any)) (exp-ks (list any)) env acc-brs genv)
   (if (null args)
     (cons t (xan-vc-rev-arg-brs acc-brs nil))
-    (let* ((ek (if (pairp exp-ks) (car exp-ks) nil))
+    (let* ((ek (list-head-or exp-ks nil))
            (next-eks (if (pairp exp-ks) (cdr exp-ks) nil)))
       (xan-let-ok ((r (xan-vc-eval-args-step-k (car args) ek env acc-brs genv nil)))
         (if (fx> (xan-proper-list-len r) 128)
@@ -7942,9 +7970,9 @@
         (xan-str-starts-with-p s "f64-vec-"))))
 
 ;; Returns (cons vec-kind len) or nil
-(def xan-untyped-const-vec-info (expr env)
+(def xan-untyped-const-vec-info (expr (env (map sym any)))
   (cond
-    ((and (symbolp expr) (has env expr)) (get env expr))
+    ((symbolp expr) (get-or env expr nil))
     ((and (pairp expr) (xan-proper-list-p expr) (symbolp (car expr)))
      (let ((hd (car expr))
            (args (cdr expr)))
@@ -8441,8 +8469,8 @@
                      (fx+ (at vd 1) (at vl 1))
                      (fx+ (at vd 2) (at vl 2))))))))
 
-;; Parse an Alien source string with builtin parse-lisp (failing closed on floats) and run full verification.
-(def xan-verify-source (src) !try
+;; Parse an Alien source string with pure try-parse-lisp (failing closed on floats) and run full verification.
+(def xan-verify-source ((src str)) -> xan-ResPair
   (xan-let-ok ((forms (xan-parse-lisp src)))
     (xan-verify-forms forms)))
 
@@ -8613,7 +8641,7 @@
       (xan-verify-all-laws laws smap dmap vmap fnmap tsigs cg sopmap 0 0 0))))
 
 ;; Master --equiv-orig driver: verify both original and optimized programs and certify equivalence of every rewrite.
-(def xan-verify-opt-equiv (orig-src opt-src) !try
+(def xan-verify-opt-equiv ((orig-src str) (opt-src str)) -> xan-ResPair
   (xan-let-ok ((pr1 (xan-parse-lisp orig-src))
                (pr2 (xan-parse-lisp opt-src))
                (p1r (xan-prepare-forms pr1))
@@ -8649,7 +8677,7 @@
     pass))
 
 ;; Assert that every adversarial source program in a list is rejected by xan-verify-source.
-(def xan-st-all-rejected (srcs idx) !try
+(def xan-st-all-rejected ((srcs xan-StrList) (idx i64)) -> xan-ResPair
   (if (null srcs)
     (cons t idx)
     (let ((r (xan-verify-source (car srcs))))
@@ -8752,7 +8780,7 @@
       (if all-rej "rejected=23/23 valid_cg=t valid_deg3=t" "a forged certificate was accepted or valid proof failed"))))
 
 ;; Test 2: Contracts (clamp, abs, max2, half-nonneg, plet, vectors, lists, fdiv-neg, fxshl)
-(def xan-st-contracts () (!io !try)
+(def xan-st-contracts () !io
   (let* ((src
            (cat
              "(def clamp ((x i64) (lo i64) (hi i64)) -> i64\n"
@@ -8834,7 +8862,7 @@
         (cdr r)))))
 
 ;; Test 3: ADTs, Structural Induction, Recursive Decreases, Non-Linear McCormick & Lex Decreases
-(def xan-st-rec-adt () (!io !try)
+(def xan-st-rec-adt () !io
   (let* ((src
            (cat
              "(data Expr (Lit (n i64)) (Add (a Expr) (b Expr)))\n"
@@ -8927,7 +8955,7 @@
 
 ;; A diamond into a singleton recursive component must keep its callers
 ;; acyclic. A cycle closed through a contract must still be rejected.
-(def xan-st-call-graph () (!io !try)
+(def xan-st-call-graph () !io
   (let* ((diamond (xan-verify-source
                     (cat "(def entry ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result 0)) (if (= n 0) (left n) (right n)))\n"
                          "(def right ((n i64)) -> i64 (requires (>= n 0)) (ensures (= result 0)) (leaf n))\n"
@@ -8954,7 +8982,7 @@
              " untyped=" (str untyped) " direct=" (str direct))))))
 
 ;; Test 4: Modules, Generics, Inline Refinements, Laws, Guards, Or-Pats, Hygiene
-(def xan-st-modules-laws-parity () (!io !try)
+(def xan-st-modules-laws-parity () !io
   (let* ((src
            (cat
              "(module math\n"
@@ -9066,7 +9094,7 @@
         (cdr r)))))
 
 ;; Test 5: Pure Integer Gaps (CG cuts + Branch-and-Bound) & SAT Non-False-Pass
-(def xan-st-int-gaps () (!io !try)
+(def xan-st-int-gaps () !io
   (let* ((ok-src
            (cat
              ;; Impossible odd=even inside branch (2*x = 1 => dead branch refutes (/ 1 0)!)
@@ -9102,7 +9130,7 @@
         (t (cdr r2))))))
 
 ;; Test 6: Hardening Fail-Closed Suite (60+ adversarial rejection cases matching xa_lean)
-(def xan-st-hardening () (!io !try)
+(def xan-st-hardening () !io
   (let* ((reject-srcs
            (list
              "(defun bad-ens (x) (ensures (= result x)) x)"
@@ -9315,7 +9343,7 @@
         (cdr r)))))
 
 ;; Test 7: Kernel-Certified Optimizer Equivalence (--equiv-orig)
-(def xan-st-opt-equiv () (!io !try)
+(def xan-st-opt-equiv () !io
   (let* ((ok1 (xan-verify-opt-equiv
                 "(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fx* x 2))"
                 "(def mul2 ((x i64)) -> i64 (requires (and (>= x -1000) (<= x 1000))) (ensures (= result (* x 2))) (fxshl x 1))"))
@@ -9417,7 +9445,7 @@
      (cons nil (cat "snippet #" (str idx) " disagrees with parse-lisp: " (car srcs))))))
 
 ;; Assert that every positive source program in a list passes xan-verify-source.
-(def xan-st-all-rejected-not (srcs idx) !try
+(def xan-st-all-rejected-not ((srcs xan-StrList) (idx i64)) -> xan-ResPair
   (if (null srcs)
     (cons t idx)
     (let ((r (xan-verify-source (car srcs))))
@@ -9425,7 +9453,8 @@
         (xan-st-all-rejected-not (cdr srcs) (fx+ idx 1))
         (cons nil (cat "case #" (str idx) " unexpectedly FAILED (" (str (cdr r)) "): " (car srcs)))))))
 
-(def xan-st-r5-or-hygiene () (!io !try)
+;; Verify hygienic short-circuiting `or` lowering when user parameters collide with `__xan_or`.
+(def xan-st-r5-or-hygiene () !io
   (let* ((ok-src
            (cat
              "(def hygiene-or-false ((__xan_or bool)) -> i64\n"
@@ -9456,7 +9485,7 @@
         (t (cdr bad-r))))))
 
 ;; Test 11: Wave 2 type aliases, polymorphic defs, parameterized/unique containers, and 6 safe stdlib helpers.
-(def xan-st-w2-aliases-poly-containers () (!io !try)
+(def xan-st-w2-aliases-poly-containers () !io
   (let* ((ok-src
            (cat
              "(type PosInt i64)\n"
@@ -9668,7 +9697,7 @@
     0))
 
 ;; Parse CLI flags (--file, --equiv-orig, --json, --stats, --self-test, --help) into an options map.
-(def xan-parse-args (args opts)
+(def xan-parse-args ((args xan-StrList) (opts (map str any))) -> xan-ResPair
   (if (null args)
     (cons t opts)
     (let ((a (car args))
@@ -9704,11 +9733,11 @@
           (xan-err (cdr pr))
           (let ((opts (cdr pr)))
             (cond
-              ((get opts "help") (xan-print-help))
-              ((get opts "self-test") (xan-run-self-test))
+              ((get-or opts "help" nil) (xan-print-help))
+              ((get-or opts "self-test" nil) (xan-run-self-test))
               (t
-               (let ((fp (get opts "file"))
-                     (orig-fp (get opts "equiv-orig")))
+               (let ((fp (get-or opts "file" nil))
+                     (orig-fp (get-or opts "equiv-orig" nil)))
                  (cond
                    ((null fp) (xan-err "missing --file <path> (or --self-test)"))
                    ((not (xan-regular-file-p fp)) (xan-err (cat "input file not found: " fp)))
