@@ -3710,15 +3710,14 @@
     (xa-rt-pro-with 3 192)
     (mov-mr 5 -40 6)
     (mov-mr 5 -48 2)
-    (mov-mr 5 -64 1)
     (mov-rr 2 1)
     (and-ri 2 4095)
-    (mov-ri 6 132161)
+    (mov-ri 6 656449)
     (mov-rgs 1 320)
     (cmp-ri 1 2)
-    (jcc "ne" "rt_anbf_132161")
+    (jcc "ne" "rt_anbf_656449")
     (or-ri 6 2048)
-    (label "rt_anbf_132161")
+    (label "rt_anbf_656449")
     (mov-ri 0 2)
     (syscall)
     (cmp-ri 0 0)
@@ -11300,7 +11299,6 @@
     (call "rt_str_from_buf")
     xa-rt-epi-onto
     (label "rt_b_sys_getcwd_err")
-    xa-rt-epi-onto
     (jmp "rt_io_err")))
 
 ;; Assemble OS builtins (Alien-S os-cold group: env/clock/exec/fs) and Unix-domain socket primitives.

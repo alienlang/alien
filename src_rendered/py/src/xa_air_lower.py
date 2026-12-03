@@ -1640,6 +1640,8 @@ def xa_air_l_rt_builtin(hn):
         return [1, 1, "rt_b_read_file", "fs-ro"]
     elif (hn == "write-file"):
         return [2, 2, "rt_b_write_file", "fs-rw"]
+    elif (hn == "append-file"):
+        return [2, 2, "rt_b_append_file", "fs-rw"]
     elif (hn == "xa-try"):
         return [1, 1, "rt_b_xa_try", "try"]
     elif (hn == "__xa_b_f64"):
