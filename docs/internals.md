@@ -9,6 +9,7 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
 1. [Compiler Architecture & Self-Hosting](#compiler-architecture--self-hosting)
    - [22-Module Source Layout (`src/`)](#22-module-source-layout-src)
    - [Bootstrap & Stage-2 == Stage-3 Fixed Point](#bootstrap--stage-2--stage-3-fixed-point)
+   - [Typechecker & Frontend Pipeline](#typechecker--frontend-pipeline)
    - [Direct x86-64 Machine Code Generation](#direct-x86-64-machine-code-generation)
    - [Deterministic 4-Chunk Parallel Codegen](#deterministic-4-chunk-parallel-codegen)
 2. [Optimization Tiers (`-O1` vs `-O2`)](#optimization-tiers--o1-vs--o2)
@@ -20,6 +21,7 @@ For user-facing documentation, see the [Docs Index](README.md), [Language Guide]
    - [Adaptive 2-Generation Cheney GC & Per-Thread Nurseries](#adaptive-2-generation-cheney-gc--per-thread-nurseries)
    - [Scoped `(with-arena ...)`, Shared Binaries & Persistent Collections](#scoped-with-arena--shared-binaries--persistent-collections)
    - [16K Lock-Free SWAR Symbol Table](#16k-lock-free-swar-symbol-table)
+   - [Nestable `xa-try` Runtime Internals](#nestable-xa-try-runtime-internals)
 4. [Concurrency Architecture & Future Green-Actor Runtime](#concurrency-architecture--future-green-actor-runtime)
    - [Zero-Copy Borrowed Fork-Join Parallelism](#zero-copy-borrowed-fork-join-parallelism)
    - [Native Linux `clone` Actors & Remote TCP Transport](#native-linux-clone-actors--remote-tcp-transport)
@@ -98,6 +100,17 @@ bootstrap/stage0_vm.c  (C11 + libm, one-time)
 
 - `make compiler` (`build/alien-compiler`) always verifies `cmp stage2 stage3` on cache miss and stores the SHA-256-checked binary in `.build_cache/` (`NO_CACHE=1` forces full re-verification).
 - After Stage-1 exists, `gcc`, `as`, `ld`, `libc`, and Python are never used to compile the compiler or tools.
+- **Stage-0 C VM & Phase 0 Wave 1 + Wave 2 typing syntax**: Both `bootstrap/stage0_vm.c` and Phase 0 of `alien-test` support `(type ...)` aliases, explicit function-level type parameters `(def (name a b) ...)`, parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(!vec T)`, `(!map K V)`), and typed `let`/`let*`/`lambda` annotations so compiler modules (`src/xa_*.aln`) can adopt them while remaining cold-bootstrappable.
+
+### Typechecker & Frontend Pipeline
+
+Alien's frontend (`src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `src/xa_air_lower.aln`) pairs gradual offline unification checking with unconditionally enforced runtime guards across all three backends:
+
+- **Type alias expansion (`xa-ta-*`)**: Runs **before `xa-mac-collect-structs`**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `let`/`let*`/`par-let`, and `lambda` annotations before macro/struct expansion.
+- **Unified generic & parameterized checker (`xa-gtyp-*`)**: Runs unification-based checking (`xa-gtyp-check-mod`) over parameterized containers (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(pair A B)`, `(!vec T)`, `(!map K V)`), generic `struct`/`data` declarations, and explicit function-level type parameters stored under scoped `?gfntp:` metadata keys.
+- **Bidirectional `(fn (A ...) R)` & heterogeneous container tracking**: Checks higher-order calls and `lambda` arguments bidirectionally against `(fn (A ...) R)` signatures, and tracks statically heterogeneous list/vector literals as `("h" C)` so gradual interop with bare `list`/`vec` stays sound without silently unifying conflicting element types into a homogeneous `(list T)`/`(vec T)`.
+- **`pvec` runtime guards across all backends**: Parameter/return/struct `pvec` runtime guards are emitted consistently across legacy x86-64 (`xa-emit-tg-pvec` in `src/xa_comp_mod.aln`), AIR x86-64 (`xa-air-l-cmod-struct-guard-expr` in `src/xa_air_lower.aln` + `xa-air-struct-guard-expr` in `src/xa_comp_mod.aln`), and AArch64 (`src/xa_be_a64.aln`).
+- **`--no-typecheck` control (`cflags` slot 6)**: `--no-typecheck` sets slot 6 (`no-tc`) of the compiler `cflags` tuple (`xa-cflags-with-no-tc` / `xa-cmod-no-typecheck-p`), skipping offline type-inference rounds (`xa-typ-infer-round`), `XIF1` type merges, static typechecking (`xa-typ-chk-defuns`, `xa-gtyp-check-mod`, `xa-o2-precheck-types`), and `-O2` `$f64` unboxed ABI attachment (`xa-o2-attach-f64abi`) — while keeping syntax, arity, `!T` uniqueness, `--caps`, and all runtime parameter/return/struct/`pvec` guards enabled.
 
 ### Direct x86-64 Machine Code Generation
 
@@ -180,6 +193,15 @@ Each execution context owns a private `gs:` TLS heap (eliminating global stop-th
 
 - Symbol interning (`rt_intern_buf`) uses a **lock-free read-only `16,384`-bucket** hash table with **8-byte SWAR ASCII-lowercase** hashing/comparison.
 - Remote actor wire decoding enforces an **8 MiB remote-symbol quota** so untrusted or malformed peers cannot exhaust symbol table memory.
+
+### Nestable `xa-try` Runtime Internals
+
+Outside sandboxes, `xa-try` is arbitrarily nestable (`TC+320 == 3`) across all three compiled runtimes — legacy x86-64 (`src/xa_rt_gc_io.aln`), AIR x86-64 (`src/xa_comp_mod.aln`), and AArch64 (`src/xa_be_a64.aln`), coordinated with the portable sandbox/unwind layer (`src/xa_air_rt_w2_sb.aln`):
+
+- **Per-frame TLS save/restore**: Each `rt_b_xa_try` frame stack-saves and restores the enclosing unwind and runtime slots on both normal return and error catch: `TC+320` (active trap/sandbox mode), `TC+344..392` (host `fp`/`sp`, unwind target `rt_try_catch`, and callee-saved register slots), `TC+208`/`TC+224` (`catch-return` barrier chain), `TC+496` (capability mask), `TC+504` (stack red-zone limit), `TC+63400` (sandbox `map-keys` sorter pointer), `TC+63408` (per-try JIT arena chain stop pointer), `TC+65496` (arena stack top, unwound on error via `rt_arena_unwind_to`), and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
+- **GC-safe callee-saved root reload**: Because allocations or Cheney collections may run inside the `xa-try` thunk before an error unwinds, the catch path reloads GC-updated callee-saved roots from the rooted `rt_b_xa_try` stack frame rather than relying on stale pre-call register copies.
+- **Actor selective-receive stash preservation (`TLS[65480]`)**: When an error inside `xa-try` unwinds and unmaps dying 32 MiB JIT arenas up to the saved `TC+63408` stop marker, any live actor selective-receive stash rooted in `TLS[65480]` is evacuated out of the expiring arena before unmapping so outer `recv-match` state is never lost or left dangling.
+- **Sandbox boundary**: Entering `xa-try` when `TC+320` indicates an active sandbox (neither `0` nor `3`) immediately fails closed with `"xa-try is not available inside a sandbox"`.
 
 ---
 
