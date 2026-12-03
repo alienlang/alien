@@ -6486,11 +6486,12 @@
     (xa-asm acc (mov-rm 2 5 -112))
     (xa-asm acc (mov-ri 2 added_mode))))
 
-;; Mutates a nursery hnode slot in place for FBIP map-put, falling back to persistent rt_hnode_replace for tenured nodes.
+;; Mutates a nursery hnode slot in place for FBIP map-put, falling back to persistent rt_hnode_replace for tenured nodes
+;; or nodes older than the map handle (xa-rt-emit-fbip-own-chk-onto).
 (def xa-rt-emit-fbip-slot-upd-onto (slow_lbl added_mode acc)
   (xa-asm acc
     (mov-rm 7 5 -40)
-    (xa-rt-emit-nursery-chk-onto 7 -5 slow_lbl)
+    (xa-rt-emit-fbip-own-chk-onto 7 -5 slow_lbl)
     (mov-rm 10 5 -104)
     (lea-rm 8 7 11)
     (mov-xr64 8 10 0)
@@ -6503,6 +6504,16 @@
     (call "rt_hnode_replace")
     (xa-rt-emit-fbip-rdx-added-onto added_mode)
     xa-rt-epi-onto))
+
+;; In-place eligibility of a HAMT node / leaf pair inside rt_fbip_hnode_put: the nursery check plus "allocated after the
+;; map handle" (address >= own_lo = handle + 1, kept at [rbp-120]), so a subtree a persistent map-put still shares with an
+;; older live map is copied, never mutated (R2-10). r11 holds the object address after the check.
+(def xa-rt-emit-fbip-own-chk-onto (vreg neg_tag fallback acc)
+  (xa-asm acc
+    (xa-rt-emit-nursery-chk-onto vreg neg_tag fallback)
+    (mov-rm 10 5 -120)
+    (cmp-rr 11 10)
+    (jcc "b" fallback)))
 
 ;; Emits the collision-bucket insertion/update path for rt_fbip_hnode_put.
 (def xa-rt-emit-fbip-hnode-coll-onto (acc)
@@ -6549,11 +6560,13 @@
     (mov-ri 2 1)
     xa-rt-epi-onto))
 
-;; Emits nursery-in-place FBIP HAMT node insertion (rt_fbip_hnode_put), mutating nursery pairs/nodes and copying tenured ones.
+;; Emits nursery-in-place FBIP HAMT node insertion (rt_fbip_hnode_put), mutating nursery pairs/nodes allocated after the map
+;; handle (own_lo in r9, saved at [rbp-120]) and copying tenured or older ones.
 (def xa-rt-emit-fbip-hnode-put-onto (acc)
   (xa-asm acc
     (label "rt_fbip_hnode_put")
-    (xa-rt-pro-with 7 48)
+    (xa-rt-pro-with 7 64)
+    (mov-mr 5 -120 9)
     (mov-mr 5 -40 7)
     (mov-mr 5 -48 1)
     (mov-mr 5 -56 8)
@@ -6629,7 +6642,7 @@
     (mov-rm 6 5 -56)
     (cmp-rr 9 6)
     (jcc "e" "rt_fhp_noop")
-    (xa-rt-emit-nursery-chk-onto 8 -1 "rt_fhp_leaf_old")
+    (xa-rt-emit-fbip-own-chk-onto 8 -1 "rt_fhp_leaf_old")
     (mov-rm 7 5 -48)
     (mov-rm 9 8 7)
     (cmp-rr 9 7)
@@ -6657,6 +6670,7 @@
     (add-ri 2 5)
     (mov-rm 1 5 -48)
     (mov-rm 8 5 -56)
+    (mov-rm 9 5 -120)
     (call "rt_fbip_hnode_put")
     (mov-rm 9 5 -64)
     (cmp-rr 0 9)
@@ -6668,7 +6682,10 @@
     xa-rt-epi-onto
     xa-rt-emit-fbip-hnode-coll-onto))
 
-;; Emits rt_fbip_map_put (and its hnode helper), updating uniquely owned nursery map headers in place when safe.
+;; Emits rt_fbip_map_put (and its hnode helper), updating uniquely owned nursery map headers in place when safe. A handle
+;; outside the mutable nursery window (tenured, or a with-arena result evacuated to old-gen while the subtrees it shares
+;; with an older map stay in the nursery) or a sandboxed call takes persistent rt_b_map_put; otherwise own_lo (r9) =
+;; handle address + 1, so only HAMT objects allocated after the handle are mutated (R2-10).
 (def xa-rt-emit-fbip-map-onto (acc)
   (xa-asm acc
     xa-rt-emit-fbip-hnode-put-onto
@@ -6681,6 +6698,7 @@
     (and-ri 0 248)
     (cmp-ri 0 168)
     (jcc "ne" "rt_err_not_map")
+    (xa-rt-emit-nursery-chk-onto 7 -5 "rt_b_map_put")
     (xa-rt-pro-with 6 16)
     (mov-mr 5 -40 7)
     (mov-mr 5 -48 6)
@@ -6714,6 +6732,7 @@
     (call "rt_map_alloc")
     xa-rt-epi-onto
     (label "rt_fmp_nonempty")
+    (lea-rm 9 8 -4)
     (mov-rm 6 5 -64)
     (mov-ri 2 0)
     (mov-rm 1 5 -48)
@@ -10116,8 +10135,13 @@
     xa-rt-epi-onto))
 
 ;; Verifies a tagged heap object lies in the active nursery (above the arena watermark gs:[65488]) so FBIP in-place mutation is GC-safe.
+;; Every legacy FBIP in-place path goes through this check, so it also refuses while sandboxed (gs:[320] == 2): xa-jit-sandbox
+;; shares the host nursery and must never mutate a host-owned collection in place (R2-10).
 (def xa-rt-emit-nursery-chk-onto (vreg neg_tag fallback acc)
   (xa-asm acc
+    (mov-rgs 10 320)
+    (cmp-ri 10 2)
+    (jcc "e" fallback)
     (mov-rgs 10 16)
     (mov-rgs 11 65488)
     (cmp-rr 10 11)
@@ -12332,6 +12356,58 @@
     (cmp-ri 8 7)
     (jcc "ne" "rt_apb_vbad")))
 
+;; Streaming >1030-arg apply of + / *: when the list starts with two boxed f64, charge fuel for both and fold the whole
+;; list as f64 with op_lbl (accumulator [rbp-56]), raising alien-eval's "expected an f64 value, got <type>" for a later
+;; non-f64 element; otherwise fall through to the exact loop at exact_lbl (R2-11).
+(def xa-rt-emit-apb-f64-seed-onto (exact_lbl floop_lbl ftail_lbl op_lbl acc)
+  (xa-asm acc
+    (mov-rm 8 5 -48)
+    (mov-rr 0 8)
+    (and-ri 0 7)
+    (cmp-ri 0 1)
+    (jcc "ne" exact_lbl)
+    (mov-rm 9 8 15)
+    (mov-rr 0 9)
+    (and-ri 0 7)
+    (cmp-ri 0 1)
+    (jcc "ne" exact_lbl)
+    (mov-rm 7 8 7)
+    (mov-rm 6 9 7)
+    (call "rt_f64_both")
+    (jcc "ne" exact_lbl)
+    (call "rt_sandbox_tick")
+    (call "rt_sandbox_tick")
+    (mov-rm 8 5 -48)
+    (mov-rm 9 8 15)
+    (mov-rm 7 8 7)
+    (mov-rm 6 9 7)
+    (mov-rm 1 9 15)
+    (mov-mr 5 -48 1)
+    (call op_lbl)
+    (mov-mr 5 -56 0)
+    (label floop_lbl)
+    (mov-rm 6 5 -48)
+    (mov-rr 0 6)
+    (and-ri 0 7)
+    (cmp-ri 0 1)
+    (jcc "ne" ftail_lbl)
+    (call "rt_sandbox_tick")
+    (mov-rm 0 5 -48)
+    (mov-rm 6 0 7)
+    (mov-rm 1 0 15)
+    (mov-mr 5 -48 1)
+    (mov-rm 7 5 -56)
+    (call "rt_f64_both")
+    (jcc "ne" "rt_err_f64_r6")
+    (call op_lbl)
+    (mov-mr 5 -56 0)
+    (jmp floop_lbl)
+    (label ftail_lbl)
+    (cmp-ri 6 7)
+    (jcc "ne" "rt_apb_notlist")
+    (mov-rm 0 5 -56)
+    xa-rt-epi-onto))
+
 ;; Emits the >1030-arg streaming apply dispatcher (rt_apply_big_core) plus streaming +, *, and list handlers.
 (def xa-rt-emit-rtfix-apply-a-onto (acc)
   (xa-asm acc
@@ -12440,6 +12516,8 @@
     (label "rt_apb_add")
     (mov-ri 0 0)
     (mov-mr 5 -56 0)
+    (xa-rt-emit-apb-chk-list-onto "ad")
+    (xa-rt-emit-apb-f64-seed-onto "rt_apb_addl" "rt_apb_addf" "rt_apb_addft" "rt_add2")
     (label "rt_apb_addl")
     (mov-rm 6 5 -48)
     (mov-rr 0 6)
@@ -12463,6 +12541,8 @@
     (label "rt_apb_mul")
     (mov-ri 0 8)
     (mov-mr 5 -56 0)
+    (xa-rt-emit-apb-chk-list-onto "mu")
+    (xa-rt-emit-apb-f64-seed-onto "rt_apb_mull" "rt_apb_mulf" "rt_apb_mulft" "rt_mul2")
     (label "rt_apb_mull")
     (mov-rm 6 5 -48)
     (mov-rr 0 6)
