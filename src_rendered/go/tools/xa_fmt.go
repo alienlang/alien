@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 380 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 383 fns, 0 structs | 21 effectful]
 // effects: sys-exec=9, pmap=2
 package alien
 
@@ -856,9 +856,27 @@ func xafParseLoop(src any, i any, n any, ls any, fstk any, qstk any) (any, any, 
 	}
 }
 
+// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+func xafShebangEnd(src any) any {
+	n := alLen(src)
+	if ((n >= 2) && (alAt(src, 0) == 35) && (alAt(src, 1) == 33)) {
+		nl := bytesFindByte(src, 2, 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return alWrap((nl + 1))
+		}
+	} else {
+		return 0
+	}
+}
+
 // Parse Alien source text into top-level CST items plus trailing end-of-file trivia.
 func xafParseCst(src any) any {
-	return xafParseLoop(src, 0, alLen(src), 0, []any{[]any{alSym("top"), nil, 0, 0, nil, 0}}, []any{nil})
+	n := alLen(src)
+	sbEnd := xafShebangEnd(src)
+	start := func() any { if ((sbEnd > 0) && (alAt(src, alWrap((sbEnd - 1))) == 10)) { return alWrap((sbEnd - 1)) }; return sbEnd }()
+	return xafParseLoop(src, start, n, sbEnd, []any{[]any{alSym("top"), nil, 0, 0, nil, 0}}, []any{nil})
 }
 
 // Reject special forms and control constructs that cannot be safely rewritten into `->>` steps.
@@ -4724,6 +4742,43 @@ func xafRefParse(src any) any {
 	}
 }
 
+// Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang.
+func xafBarEscapeAtom(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return bytesConcat(reverse(alCons("|", acc)))
+	} else {
+		c := alAt(s, i)
+		if (c == 124) {
+			return xafBarEscapeAtom(s, alWrap((i + 1)), n, alCons("\\|", acc))
+		} else if (c == 92) {
+			return xafBarEscapeAtom(s, alWrap((i + 1)), n, alCons("\\\\", acc))
+		} else {
+			return xafBarEscapeAtom(s, alWrap((i + 1)), n, alCons(alSub(s, i, alWrap((i + 1))), acc))
+		}
+	}
+}
+
+// Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang.
+func xafGuardLeadShebang(sbPfx any, items any) any {
+	if ((alLen(sbPfx) > 0) || (items == nil)) {
+		return items
+	} else {
+		it := alHead(items)
+		nd := xafItemNode(it)
+		if ((xafItemTriv(it) == nil) && alEq(alAt(nd, 0), alSym("atom")) && alTruthy(func() any {
+	raw := alAt(nd, 1)
+	return ((alLen(raw) >= 2) && (alAt(raw, 0) == 35) && (alAt(raw, 1) == 33))
+}())) {
+			raw := alAt(nd, 1)
+			qraw := xafBarEscapeAtom(raw, 0, alLen(raw), []any{"|"})
+			nnd := []any{alSym("atom"), qraw, alAt(nd, 2), -1, -1, 0, true}
+			return alCons(xafMkItem(nil, nnd, xafItemEol(it)), alTail(items))
+		} else {
+			return items
+		}
+	}
+}
+
 // Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
 // !caps: !try
 func xafFormatChecked(src any, flags any) (any, any, any) {
@@ -4731,6 +4786,7 @@ func xafFormatChecked(src any, flags any) (any, any, any) {
 	if (ok == nil) {
 		return nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", items), nil
 	} else {
+		sbPfx := alSub(src, 0, xafShebangEnd(src))
 		hasUq := xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, nil))
 		initB := func() any { if alTruthy(hasUq) { return alPut(map[any]any{}, "__xaf_uq_file__", true) }; return map[any]any{} }()
 		b0, mmods, mexports := xafCollectMacrosWithMods(items, initB)
@@ -4742,27 +4798,32 @@ func xafFormatChecked(src any, flags any) (any, any, any) {
 			if (!alTruthy(chg)) {
 				return true, nil, src
 			} else {
-				return xafCheckedOut(alCat(xafEmitTopLoop(src, items2, nil), xafEmitTriv(trail, 0, nil)))
+				gitems := xafGuardLeadShebang(sbPfx, items2)
+				return xafCheckedOut(sbPfx, alCat(sbPfx, xafEmitTopLoop(src, gitems, nil), xafEmitTriv(trail, 0, nil)))
 			}
 		} else {
 			chg, items2 := xafXformItems(items, b0, flags, nil, nil)
 			if (!alTruthy(chg)) {
 				return true, nil, src
 			} else {
-				return xafCheckedOut(alCat(xafEmitTopLoop(src, items2, nil), xafEmitTriv(trail, 0, nil)))
+				gitems := xafGuardLeadShebang(sbPfx, items2)
+				return xafCheckedOut(sbPfx, alCat(sbPfx, xafEmitTopLoop(src, gitems, nil), xafEmitTriv(trail, 0, nil)))
 			}
 		}
 	}
 }
 
-// ours: a rewrite must still parse (fail closed instead of writing a broken file)
+// Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
 // !caps: !try
-func xafCheckedOut(out any) (any, any, any) {
+func xafCheckedOut(sbPfx any, out any) any {
 	chk := xafRefParse(out)
-	if alTruthy(alHead(chk)) {
-		return true, true, out
+	outSb := alSub(out, 0, xafShebangEnd(out))
+	if (alHead(chk) == nil) {
+		return alValues(nil, alCat("internal error: rewritten output does not parse: ", alTail(chk)), nil)
+	} else if (!(alEqual(outSb, sbPfx))) {
+		return alValues(nil, "internal error: rewritten output altered byte-0 shebang prefix", nil)
 	} else {
-		return nil, alCat("internal error: rewritten output does not parse: ", alTail(chk)), nil
+		return alValues(true, true, out)
 	}
 }
 
@@ -7042,9 +7103,11 @@ func xafCollectCmtsLoop(s any, i any, n any, m any, esc any, acc any) any {
 	}
 }
 
-// Verify that formatting neither dropped, altered, nor reordered a single comment.
+// Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
 func xafCheckCommentsPreserved(before any, after any) any {
-	return alEqual(xafCollectCmtsLoop(before, 0, alLen(before), nil, nil, nil), xafCollectCmtsLoop(after, 0, alLen(after), nil, nil, nil))
+	sbB := xafShebangEnd(before)
+	sbA := xafShebangEnd(after)
+	return (alEqual(alSub(before, 0, sbB), alSub(after, 0, sbA)) && alEqual(xafCollectCmtsLoop(before, sbB, alLen(before), nil, nil, nil), xafCollectCmtsLoop(after, sbA, alLen(after), nil, nil, nil)))
 }
 
 // Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
@@ -7356,7 +7419,7 @@ func xafRunSelfTest() any {
 	ok := (alEqual(xafBarLow("|X|"), "x") && alEqual(xafBarLow("|nil|"), "|nil") && alEqual(xafBarLow("|T|"), "t") && alEqual(xafBarLow("|12|"), "|12") && alEqual(xafBarLow("||"), "|") && alEqual(xafBarLow("|.|"), "|.") && alEqual(xafBarLow("|\\|12|"), "||12") && alEqual(xafBarLow("|\\|nil|"), "||nil") && alEqual(xafBarLow("|\\|.|"), "||.") && alEqual(xafBarLow("|\\||"), "||") && alEqual(xafBarLow("|a\\|b|"), "a|b") && alEqual(xafBarLow("|a\\nb|"), "a\nb"))
 	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "bar-symbol-keys"))
 	return ok
-}(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), alAnd(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return alAnd(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) }) }), alAnd(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all), func() any { return xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) }), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests())
+}(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), alAnd(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return alAnd(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all), func() any { return xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) }) }), alAnd(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all), func() any { return xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) }), alAnd(xafStCase("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all), func() any { return alAnd(xafStCase("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return alAnd(xafStCase("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all), func() any { return xafStParseErr("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) }) }) }) }) }), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests())
 	if alTruthy(ok) {
 		print("[PASS] alien-fmt self-test: 120/120 cases passed")
 		return 0

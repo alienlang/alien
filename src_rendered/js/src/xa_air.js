@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 479 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 490 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1257,7 +1257,7 @@ function xaAirOpInfoV(op) {
   } else if (al_equal(op, "v.movemask")) {
     return ["l", "op", 1n, 2n, 0n, 0n];
   } else if (al_equal(op, "v.reduce")) {
-    return ["l", "op", 1n, 2n, 0n, 0n];
+    return ["l", "op", 1n, 3n, 0n, 0n];
   } else {
     return null;
   }
@@ -2208,7 +2208,7 @@ function xaAirParseTcArgs(op, a0, rest, n) {
 
 /** Identifies conversion and broadcast ops that accept an optional leading target-type argument. */
 function xaAirParseOptWidthOpP(op) {
-  return (al_equal(op, "l.zext") || (al_equal(op, "l.sext") || (al_equal(op, "l.trunc") || (al_equal(op, "l.bitcast") || al_equal(op, "v.broadcast")))));
+  return (al_equal(op, "l.zext") || (al_equal(op, "l.sext") || (al_equal(op, "l.trunc") || (al_equal(op, "l.bitcast") || (al_equal(op, "v.broadcast") || al_equal(op, "v.movemask"))))));
 }
 
 /** Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly. */
@@ -2262,7 +2262,7 @@ function xaAirParseOpArgs(op, rawArgs) {
       }
     } else if ((al_equal(op, "l.fcmp") && al_equal(n, 3n) && (symbolp(a0) || stringp(a0) || (pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "sym"))))) {
       return xaAirParseSym0AndRest(a0, rest);
-    } else if ((al_equal(op, "v.reduce") && al_equal(n, 2n) && (symbolp(a0) || stringp(a0) || (pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "sym"))))) {
+    } else if ((al_equal(op, "v.reduce") && (al_equal(n, 2n) || al_equal(n, 3n)) && (symbolp(a0) || stringp(a0) || (pairp(a0) && al_truthy(xaAirProperListP(a0)) && al_equal(xaAirIdentStr(head(a0)), "sym"))))) {
       return xaAirParseSym0AndRest(a0, rest);
     } else if ((al_equal(op, "l.fence") && al_equal(n, 1n) && symbolp(a0))) {
       const s = xaAirIdentStr(a0);
@@ -4061,6 +4061,19 @@ function xaAirVTypeIsP(ty, name) {
   return (al_bool((!(ty === null))) && al_equal(String(ty), name));
 }
 
+function xaAirVDataKindValP(kind) {
+  return (al_equal(kind, "string") || (al_equal(kind, "bytes") || (al_equal(kind, "symbol") || (al_equal(kind, "bigint") || (al_equal(kind, "u8-vec") || (al_equal(kind, "i32-vec") || (al_equal(kind, "i64-vec") || (al_equal(kind, "pair") || (al_equal(kind, "vec") || al_equal(kind, "map"))))))))));
+}
+
+function xaAirVOpIsValP(op, valtbl, dataMap) {
+  if (al_eq(xaAirVOpTag(op), sym("imm-data"))) {
+    const kind = xaSbGetVal(xaAirVOpArg1(op), dataMap);
+    return xaAirVDataKindValP(kind);
+  } else {
+    return xaAirVTypeIsP(xaAirVOpType(op, valtbl), "val");
+  }
+}
+
 /** Tests whether a type is one of the unboxed raw integer types (i8, i16, i32, i64). */
 function xaAirVRawIntTypeP(ty) {
   const s = (stringp(ty) ? ty : (symbolp(ty) ? String(ty) : ""));
@@ -5176,7 +5189,7 @@ function xaAirVOpImmutableP(op, valtbl, blocks) {
 }
 
 /** Performs per-opcode operand, destination, immutability, and call-signature type checks across AIR instructions. */
-function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, errs) {
+function xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs) {
   const opstr = String(xaAirInstOp(inst));
   const args = xaAirInstArgs(inst);
   const dsts = xaAirInstDsts(inst);
@@ -5226,14 +5239,16 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, err
     const rem = (al_truthy(hasTy) ? tail(args) : args);
     const bty = (pairp(rem) ? xaAirVOpType(head(rem), valtbl) : null);
     const oty = ((pairp(rem) && pairp(tail(rem))) ? xaAirVOpType(nth(1n, rem), valtbl) : null);
-    const vty = ((pairp(rem) && pairp(tail(tail(rem)))) ? xaAirVOpType(nth(2n, rem), valtbl) : null);
+    const vop = ((pairp(rem) && pairp(tail(tail(rem)))) ? nth(2n, rem) : null);
+    const vty = xaAirVOpType(vop, valtbl);
     const e1 = ((ndsts === 0n) ? errs : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " cannot have dsts")));
     const e2 = (((!(bty === null)) && (al_truthy(xaAirVTypeIsP(bty, "val")) || al_truthy(xaAirVTypeIsP(bty, "ptr")))) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, (opstr + " base must be val or ptr")));
     const e3 = (((!(oty === null)) && al_truthy(xaAirVTypeIsP(oty, "i64"))) ? e2 : xaAirVPushErr(e2, fnName, blkName, src, (opstr + " offset must be i64")));
-    if (((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))) {
-      return e3;
+    const e4 = (((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty)))) ? e3 : xaAirVPushErr(e3, fnName, blkName, src, (opstr + " stored value mismatches imm-type")));
+    if ((al_truthy(xaAirVTypeIsP(mty, "val")) && (!(al_truthy(xaAirVOpIsValP(vop, valtbl, dataMap)))))) {
+      return xaAirVPushErr(e4, fnName, blkName, src, (opstr + " val store requires tagged val operand"));
     } else {
-      return xaAirVPushErr(e3, fnName, blkName, src, (opstr + " stored value mismatches imm-type"));
+      return e4;
     }
   } else if (al_equal(opstr, "l.storex")) {
     const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
@@ -5246,10 +5261,11 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, err
     const e1 = ((ndsts === 0n) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.storex cannot have dsts"));
     const e2 = (((!(bty === null)) && (al_truthy(xaAirVTypeIsP(bty, "val")) || al_truthy(xaAirVTypeIsP(bty, "ptr")))) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, "l.storex base must be val or ptr"));
     const e3 = (((!(ity === null)) && al_truthy(xaAirVTypeIsP(ity, "i64"))) ? e2 : xaAirVPushErr(e2, fnName, blkName, src, "l.storex index must be i64"));
-    if (((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))) {
-      return e3;
+    const e4 = (((!(vty === null)) && ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty)))) ? e3 : xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type"));
+    if ((al_truthy(xaAirVTypeIsP(mty, "val")) && (!(al_truthy(xaAirVOpIsValP(vop, valtbl, dataMap)))))) {
+      return xaAirVPushErr(e4, fnName, blkName, src, "l.storex val store requires tagged val operand");
     } else {
-      return xaAirVPushErr(e3, fnName, blkName, src, "l.storex stored value mismatches imm-type");
+      return e4;
     }
   } else if (al_equal(opstr, "l.store.wb")) {
     const mops = xaAirVMemOperands(args);
@@ -5259,12 +5275,11 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, err
     const valOp = nth(3n, mops);
     const bty = xaAirVOpType(baseOp, valtbl);
     const oty = xaAirVOpType(offOp, valtbl);
-    const vty = xaAirVOpType(valOp, valtbl);
     const e1 = ((ndsts === 0n) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.store.wb cannot have dsts"));
     const e2 = (((mty === null) || al_truthy(xaAirVTypeIsP(mty, "val"))) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, "l.store.wb imm-type must be val"));
     const e3 = (((!(bty === null)) && (al_truthy(xaAirVTypeIsP(bty, "val")) || al_truthy(xaAirVTypeIsP(bty, "ptr")))) ? e2 : xaAirVPushErr(e2, fnName, blkName, src, "l.store.wb base must be val or ptr"));
     const e4 = (((!(oty === null)) && al_truthy(xaAirVTypeIsP(oty, "i64"))) ? e3 : xaAirVPushErr(e3, fnName, blkName, src, "l.store.wb offset must be i64"));
-    const e5 = (((!(vty === null)) && al_truthy(xaAirVTypeIsP(vty, "val"))) ? e4 : xaAirVPushErr(e4, fnName, blkName, src, "l.store.wb value must have type val"));
+    const e5 = (al_truthy(xaAirVOpIsValP(valOp, valtbl, dataMap)) ? e4 : xaAirVPushErr(e4, fnName, blkName, src, "l.store.wb value must have tagged val type"));
     if ((al_eq(xaAirVOpTag(baseOp), sym("imm-data")) || (al_eq(xaAirVOpTag(baseOp), sym("var")) && al_truthy(xaAirVValImmutableP(xaAirVOpArg1(baseOp), valtbl, blocks))))) {
       return xaAirVPushErr(e5, fnName, blkName, src, "l.store.wb illegal on immutable or constant base");
     } else {
@@ -5308,8 +5323,8 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, err
     const e3 = (((!(hty === null)) && al_truthy(xaAirVTypeIsP(hty, "i64"))) ? e2 : xaAirVPushErr(e2, fnName, blkName, src, (opstr + " header must be i64")));
     if (al_equal(opstr, "l.alloc.fill")) {
       const fty = ((pairp(args) && pairp(tail(tail(args)))) ? xaAirVOpType(nth(2n, args), valtbl) : null);
-      if ((fty === null)) {
-        return xaAirVPushErr(e3, fnName, blkName, src, "l.alloc.fill fill operand must be a value");
+      if (((fty === null) || al_truthy(xaAirVVecTypeP(fty)) || al_truthy(xaAirVTypeIsP(fty, "ptr")))) {
+        return xaAirVPushErr(e3, fnName, blkName, src, "l.alloc.fill fill operand must be a non-ptr scalar or val");
       } else {
         return e3;
       }
@@ -5448,10 +5463,17 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, err
     const vargs = ((al_equal(opstr, "h.is") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-kind"))) ? tail(args) : args);
     return xaAirVCheckAllArgsType(vargs, "val", valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "h.const")) {
-    if (((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "val")))) {
-      return errs;
+    const e1 = (((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "val"))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "h.const must produce 1 val dst"));
+    const a0 = (pairp(args) ? head(args) : null);
+    if (((privP === null) && al_eq(xaAirVOpTag(a0), sym("imm-data")))) {
+      const dk = xaSbGetVal(xaAirVOpArg1(a0), dataMap);
+      if ((al_truthy(xaAirVDataKindValP(dk)) || al_equal(dk, "f64"))) {
+        return e1;
+      } else {
+        return xaAirVPushErr(e1, fnName, blkName, src, ("h.const cannot load non-val data kind " + String(dk)));
+      }
     } else {
-      return xaAirVPushErr(errs, fnName, blkName, src, "h.const must produce 1 val dst");
+      return e1;
     }
   } else if ((al_equal(opstr, "h.check") || al_equal(opstr, "h.add") || al_equal(opstr, "h.sub") || al_equal(opstr, "h.mul") || al_equal(opstr, "h.div") || al_equal(opstr, "h.mod") || al_equal(opstr, "h.fx.add") || al_equal(opstr, "h.fx.sub") || al_equal(opstr, "h.fx.mul") || al_equal(opstr, "h.fx.div") || al_equal(opstr, "h.fx.mod") || al_equal(opstr, "h.fx.and") || al_equal(opstr, "h.fx.or") || al_equal(opstr, "h.fx.xor") || al_equal(opstr, "h.fx.shl") || al_equal(opstr, "h.fx.shr") || al_equal(opstr, "h.cons") || al_equal(opstr, "h.car") || al_equal(opstr, "h.cdr") || al_equal(opstr, "h.vec.new") || al_equal(opstr, "h.vec.len") || al_equal(opstr, "h.str.len") || al_equal(opstr, "h.str.cat") || al_equal(opstr, "h.map.get") || al_equal(opstr, "h.map.put") || al_equal(opstr, "h.map.put.reuse") || al_equal(opstr, "h.rev.reuse"))) {
     const e1 = (((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "val"))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce 1 val dst")));
@@ -5519,22 +5541,37 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, err
       return xaAirVPushErr(e1, fnName, blkName, src, "v.broadcast arg must match vec element type");
     }
   } else if (al_equal(opstr, "v.movemask")) {
-    const srcOp = (pairp(args) ? head(args) : null);
+    const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : null);
+    const rem = (al_truthy(hasTy) ? tail(args) : args);
+    const srcOp = (pairp(rem) ? head(rem) : null);
     const sty = xaAirVOpType(srcOp, valtbl);
-    const e1 = (((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "i64"))) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "v.movemask must produce i64 dst"));
+    const e0 = ((pairp(rem) && (tail(rem) === null)) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "v.movemask expects exactly 1 vector operand"));
+    const e1 = (((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "i64"))) ? e0 : xaAirVPushErr(e0, fnName, blkName, src, "v.movemask must produce i64 dst"));
+    const e2 = (((mty === null) || (sty === null) || al_truthy(xaAirTypeEqP(sty, mty))) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, "v.movemask arg mismatches imm-type"));
     if (al_truthy(xaAirVVecTypeP(sty))) {
-      return e1;
+      return e2;
     } else {
-      return xaAirVPushErr(e1, fnName, blkName, src, "v.movemask arg must be vec");
+      return xaAirVPushErr(e2, fnName, blkName, src, "v.movemask arg must be vec");
     }
   } else if (al_equal(opstr, "v.reduce")) {
-    const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
-    const srcOp = (al_truthy(hasTy) ? (pairp(tail(args)) ? nth(1n, args) : null) : head(args));
+    const hasRop = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")));
+    const rop = (al_truthy(hasRop) ? stringDowncase(xaAirVOpArg1(head(args))) : "add");
+    const rem0 = (al_truthy(hasRop) ? tail(args) : args);
+    const hasTy = (pairp(rem0) && al_eq(xaAirVOpTag(head(rem0)), sym("imm-type")));
+    const mty = (al_truthy(hasTy) ? xaAirVOpArg1(head(rem0)) : null);
+    const rem = (al_truthy(hasTy) ? tail(rem0) : rem0);
+    const srcOp = (pairp(rem) ? head(rem) : null);
     const sty = xaAirVOpType(srcOp, valtbl);
-    if (((ndsts === 1n) && al_truthy(xaAirVVecTypeP(sty)) && al_truthy(xaAirTypeEqP(d0ty, nth(1n, sty))))) {
-      return errs;
+    const e0 = ((pairp(rem) && (tail(rem) === null)) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "v.reduce expects exactly 1 vector operand"));
+    const e1 = (((mty === null) || (sty === null) || al_truthy(xaAirTypeEqP(sty, mty))) ? e0 : xaAirVPushErr(e0, fnName, blkName, src, "v.reduce arg mismatches imm-type"));
+    const ety = (al_truthy(xaAirVVecTypeP(sty)) ? nth(1n, sty) : null);
+    const ropOk = ((al_equal(rop, "add") || al_equal(rop, "mul") || al_equal(rop, "min") || al_equal(rop, "max")) ? true : ((al_equal(rop, "and") || al_equal(rop, "or") || al_equal(rop, "xor")) ? al_bool((!al_truthy(xaAirVFloatTypeP(ety)))) : null));
+    const e2 = (((ety === null) || al_truthy(ropOk)) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, xaCat4("v.reduce invalid reduction op ", rop, " for element type ", String(ety))));
+    if (((ndsts === 1n) && al_truthy(xaAirVVecTypeP(sty)) && al_truthy(xaAirTypeEqP(d0ty, ety)))) {
+      return e2;
     } else {
-      return xaAirVPushErr(errs, fnName, blkName, src, "v.reduce dst must match vec element type");
+      return xaAirVPushErr(e2, fnName, blkName, src, "v.reduce dst must match vec element type");
     }
   } else if (al_equal(opstr, "l.clo.self")) {
     if (((ndsts === 1n) && al_truthy(xaAirVTypeIsP(d0ty, "val")))) {
@@ -5890,7 +5927,7 @@ function xaAirVCheckInstsStruct(insts, i, n, b, seenNonRefine, blocks, blkidx, v
     const __th_2 = xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1);
     const __th_3 = xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_2);
     const __th_4 = xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_3);
-    const __th_5 = xaAirVCheckInstTyping(inst, valtbl, blocks, fnMap, fnName, blkName, __th_4);
+    const __th_5 = xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_4);
     return xaAirVCheckInstsStruct(insts, al_wrap((i + 1n)), n, b, nextNonRefine, blocks, blkidx, valtbl, dataMap, fnMap, ns, nmask, fnName, blkName, privP, __th_5);
   }
 }
@@ -7658,6 +7695,74 @@ function xaAirVHdrKindValidP(kind) {
   return (al_bool((kind === 8n)) || (al_bool((kind === 16n)) || (al_bool((kind === 24n)) || (al_bool((kind === 32n)) || (al_bool((kind === 40n)) || (al_bool((kind === 48n)) || (al_bool((kind === 56n)) || (al_bool((kind === 72n)) || (al_bool((kind === 88n)) || (al_bool((kind === 104n)) || (al_bool((kind === 120n)) || (al_bool((kind === 136n)) || (al_bool((kind === 152n)) || (al_bool((kind === 168n)) || (al_bool((kind === 176n)) || (al_bool((kind === 184n)) || (al_bool((kind === 200n)) || (al_bool((kind === 216n)) || (al_bool((kind === 232n)) || al_bool((kind === 248n)))))))))))))))))))));
 }
 
+function xaAirVHdrKindHasValP(kind) {
+  return (al_bool((kind === 8n)) || (al_bool((kind === 24n)) || (al_bool((kind === 32n)) || (al_bool((kind === 40n)) || (al_bool((kind === 104n)) || (al_bool((kind === 120n)) || (al_bool((kind === 152n)) || (al_bool((kind === 168n)) || (al_bool((kind === 176n)) || (al_bool((kind === 200n)) || al_bool((kind === 232n))))))))))));
+}
+
+function xaAirVHdrKindSizeOkP(kind, sz) {
+  if ((kind === 8n)) {
+    return al_bool((sz === 24n));
+  } else if (((kind === 40n) || (kind === 72n) || (kind === 216n))) {
+    return al_bool((sz === 16n));
+  } else if (((kind === 168n) || (kind === 176n))) {
+    return al_bool((sz === 24n));
+  } else if (((kind === 24n) || (kind === 200n))) {
+    return al_bool((sz === 32n));
+  } else if ((kind === 48n)) {
+    return al_bool((sz >= 24n));
+  } else if ((kind === 32n)) {
+    return al_bool((sz >= 40n));
+  } else if (((kind === 16n) || (kind === 56n) || (kind === 88n) || (kind === 104n) || (kind === 120n) || (kind === 136n) || (kind === 152n) || (kind === 184n) || (kind === 232n) || (kind === 248n))) {
+    return al_bool((sz >= 16n));
+  } else {
+    return null;
+  }
+}
+
+function xaAirVHdrKindPrivAllocP(kind) {
+  return (al_bool((kind === 24n)) || (al_bool((kind === 32n)) || (al_bool((kind === 168n)) || (al_bool((kind === 176n)) || (al_bool((kind === 200n)) || al_bool((kind === 232n)))))));
+}
+
+function xaAirVHdrKindNoFillP(kind) {
+  return al_or(xaAirVHdrKindPrivAllocP(kind), () => (al_bool((kind === 120n)) || al_bool((kind === 152n))));
+}
+
+function xaAirVHdrRangeHitsValP(kind, hsz, off, width) {
+  const end = (off + width);
+  if ((kind === 8n)) {
+    return (al_bool((off < 24n)) && al_bool((end > 8n)));
+  } else if (((kind === 24n) || (kind === 40n) || (kind === 120n) || (kind === 152n) || (kind === 176n) || (kind === 200n))) {
+    return (al_bool((off < 16n)) && al_bool((end > 8n)));
+  } else if ((kind === 168n)) {
+    return (al_bool((off < 24n)) && al_bool((end > 16n)));
+  } else if ((kind === 32n)) {
+    return (al_bool((off < hsz)) && al_bool((end > 32n)));
+  } else if (((kind === 104n) || (kind === 232n))) {
+    return (al_bool((off < hsz)) && al_bool((end > 16n)));
+  } else {
+    return null;
+  }
+}
+
+function xaAirVWriteBaseOp(opstr, args) {
+  if ((al_equal(opstr, "l.memset") || al_equal(opstr, "l.memcpy"))) {
+    if (pairp(args)) {
+      return head(args);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(opstr, "l.storex") || al_equal(opstr, "v.store") || al_equal(opstr, "l.cas") || al_equal(opstr, "l.xadd") || al_equal(opstr, "l.xchg"))) {
+    const rem = ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type"))) ? tail(args) : args);
+    if (pairp(rem)) {
+      return head(rem);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Generates an 8-byte-stepped list of field byte offsets up to a size limit for init checking. */
 function xaAirVSeqOffs(off, lim, acc) {
   if ((off >= lim)) {
@@ -7679,6 +7784,10 @@ function xaAirVReqInitOffsets(hdr) {
     } else if ((kind === 24n)) {
       return [8n];
     } else if ((kind === 40n)) {
+      return [8n];
+    } else if ((kind === 120n)) {
+      return [8n];
+    } else if ((kind === 152n)) {
       return [8n];
     } else if ((kind === 168n)) {
       return [16n];
@@ -7739,32 +7848,89 @@ function xaAirVEmitUntaggedErrs(keys, untagged, msgSfx, fnName, blkName, src, er
 }
 
 /** Validates constant l.alloc/l.alloc.fill size alignment, header kind validity, and header/size agreement. */
-function xaAirVCheckAllocImmArgs(opstr, args, fnName, blkName, src, errs) {
+function xaAirVCheckAllocImmArgs(opstr, args, valtbl, dataMap, privP, fnName, blkName, src, errs) {
   const a0 = (pairp(args) ? nth(0n, args) : null);
   const a1 = ((pairp(args) && pairp(tail(args))) ? nth(1n, args) : null);
+  const a2 = ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) ? nth(2n, args) : null);
+  const isFill = al_equal(opstr, "l.alloc.fill");
+  const fillValP = (al_truthy(isFill) ? xaAirVOpIsValP(a2, valtbl, dataMap) : null);
   const hasSz = al_eq(xaAirVOpTag(a0), sym("imm-i"));
   const sz = (al_truthy(hasSz) ? xaAirVOpArg1(a0) : null);
   const e1 = ((al_truthy(hasSz) && ((sz < 8n) || (!(al_mod(sz, 8n) === 0n)))) ? xaAirVPushErr(errs, fnName, blkName, src, (opstr + " constant size must be >= 8 and 8-byte aligned")) : errs);
   const hasHdr = al_eq(xaAirVOpTag(a1), sym("imm-i"));
   const hdr = (al_truthy(hasHdr) ? xaAirVOpArg1(a1) : null);
   if ((hasHdr === null)) {
-    return e1;
+    if ((privP === null)) {
+      return xaAirVPushErr(e1, fnName, blkName, src, (opstr + " requires constant header in unprivileged mode"));
+    } else {
+      return e1;
+    }
   } else if (((hdr < 0n) || (!(al_mod(hdr, 8n) === 0n)))) {
     return xaAirVPushErr(e1, fnName, blkName, src, (opstr + " constant header must be >= 0 and multiple of 8"));
   } else {
     const kind = al_mod(hdr, 256n);
     const hsz = al_div((hdr - kind), 256n);
     const ea = (al_truthy(xaAirVHdrKindValidP(kind)) ? e1 : xaAirVPushErr(e1, fnName, blkName, src, (opstr + (" unknown header kind " + String(kind)))));
-    if ((al_truthy(hasSz) && (!(hsz === sz)))) {
-      return xaAirVPushErr(ea, fnName, blkName, src, xaCat4(opstr, " header size ", String(hsz), (" does not match alloc size " + String(sz))));
+    const ea2 = ((al_truthy(xaAirVHdrKindValidP(kind)) && (!(al_truthy(xaAirVHdrKindSizeOkP(kind, hsz))))) ? xaAirVPushErr(ea, fnName, blkName, src, xaCat4(opstr, " header kind ", String(kind), (" invalid size " + String(hsz)))) : ea);
+    const eb = ((al_truthy(hasSz) && (!(hsz === sz))) ? xaAirVPushErr(ea2, fnName, blkName, src, xaCat4(opstr, " header size ", String(hsz), (" does not match alloc size " + String(sz)))) : (((hasSz === null) && (privP === null)) ? xaAirVPushErr(ea2, fnName, blkName, src, (opstr + " with constant header requires matching constant size")) : ea2));
+    const ec = (((privP === null) && al_truthy(xaAirVHdrKindPrivAllocP(kind))) ? xaAirVPushErr(eb, fnName, blkName, src, xaCat4(opstr, " on header kind ", String(kind), " requires privileged module")) : (((privP === null) && al_truthy(isFill) && al_truthy(xaAirVHdrKindNoFillP(kind))) ? xaAirVPushErr(eb, fnName, blkName, src, ("l.alloc.fill not allowed on mixed-layout header kind " + String(kind))) : eb));
+    if ((al_truthy(isFill) && (!al_truthy(fillValP)) && (al_truthy(xaAirVHdrKindHasValP(kind)) || (!(xaAirVReqInitOffsets(hdr) === null))))) {
+      return xaAirVPushErr(ec, fnName, blkName, src, ("l.alloc.fill on GC-scanned header kind " + (String(kind) + " requires tagged val fill operand")));
+    } else if (((privP === null) && al_truthy(isFill) && al_truthy(fillValP) && (!al_truthy(xaAirVHdrKindHasValP(kind))))) {
+      return xaAirVPushErr(ec, fnName, blkName, src, ("l.alloc.fill with tagged val fill not allowed on raw header kind " + String(kind)));
     } else {
-      return ea;
+      return ec;
     }
   }
 }
 
-/** Tracks the l.alloc -> init stores -> l.tag lifecycle through a block, checking tag match and pre-safepoint tagging. */
-function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, errs) {
+/** Validates writes to an untagged unprivileged allocation before `l.tag`, blocking header/OOB/raw-into-val stores. */
+function xaAirVCheckUntaggedStore(opstr, args, st, valtbl, dataMap, privP, fnName, blkName, src, emitP, errs) {
+  const mops = xaAirVMemOperands(args);
+  const mty = nth(0n, mops);
+  const offOp = nth(2n, mops);
+  const valOp = nth(3n, mops);
+  const vty = xaAirVOpType(valOp, valtbl);
+  const valStoreOk = (al_truthy((al_equal(opstr, "l.store.wb") ? true : ((mty === null) ? true : xaAirVTypeIsP(mty, "val")))) ? xaAirVOpIsValP(valOp, valtbl, dataMap) : null);
+  const hdr = head(st);
+  const wmap = nth(1n, st);
+  const pref = nth(2n, st);
+  const hasHdr = (numberp(hdr) && (al_bool((hdr >= 0n)) && al_bool((al_mod(hdr, 8n) === 0n))));
+  const kind = (al_truthy(hasHdr) ? al_mod(hdr, 256n) : -1n);
+  const hsz = (al_truthy(hasHdr) ? al_div((hdr - kind), 256n) : 0n);
+  const tb = ((!(mty === null)) ? xaAirTypeBytes(mty) : ((!(vty === null)) ? xaAirTypeBytes(vty) : 8n));
+  const sw = ((tb > 0n) ? tb : 8n);
+  if ((!(al_eq(xaAirVOpTag(offOp), sym("imm-i"))))) {
+    const e1 = ((al_truthy(emitP) && (privP === null)) ? xaAirVPushErr(errs, fnName, blkName, src, (opstr + " to untagged l.alloc ptr requires constant offset")) : errs);
+    return cons(st, e1);
+  } else {
+    const off = xaAirVOpArg1(offOp);
+    if (((privP === null) && al_truthy(hasHdr) && ((off < 8n) || ((off + sw) > hsz)))) {
+      const e1 = (al_truthy(emitP) ? xaAirVPushErr(errs, fnName, blkName, src, xaCat4(opstr, " to untagged l.alloc ptr offset ", String(off), " out of payload bounds")) : errs);
+      return cons(st, e1);
+    } else if ((al_truthy(hasHdr) && al_truthy(xaAirVHdrRangeHitsValP(kind, hsz, off, sw)))) {
+      if ((al_truthy(valStoreOk) && (sw === 8n) && (al_mod(off, 8n) === 0n))) {
+        return cons([hdr, xaSbPut(off, true, wmap), pref], errs);
+      } else {
+        const e1 = ((al_truthy(emitP) && (privP === null)) ? xaAirVPushErr(errs, fnName, blkName, src, xaCat4(opstr, " non-val or unaligned write to GC-scanned offset ", String(off), " of untagged l.alloc ptr")) : errs);
+        return cons([hdr, xaAirVSetDel(off, wmap), pref], e1);
+      }
+    } else if (((privP === null) && al_truthy(hasHdr) && (kind === 104n) && (off < 16n))) {
+      if (((off === 8n) && (sw === 8n) && al_truthy(xaAirVTypeIsP(vty, "i64")) && al_eq(xaAirVOpTag(valOp), sym("imm-i")) && (xaAirVOpArg1(valOp) >= 0n) && (xaAirVOpArg1(valOp) <= al_div((hsz - 16n), 8n)))) {
+        return cons([hdr, xaSbPut(sym("vec-len-ok"), true, wmap), pref], errs);
+      } else {
+        const e1 = (al_truthy(emitP) ? xaAirVPushErr(errs, fnName, blkName, src, (opstr + " to untagged vec length at offset 8 must be constant i64 in 0..(sz-16)/8")) : errs);
+        return cons([hdr, xaAirVSetDel(sym("vec-len-ok"), wmap), pref], e1);
+      }
+    } else if (al_truthy(valStoreOk)) {
+      return cons([hdr, xaSbPut(off, true, wmap), pref], errs);
+    } else {
+      return cons(st, errs);
+    }
+  }
+}
+
+function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, errs) {
   if ((i >= n)) {
     return [rstk, untagged, errs];
   } else {
@@ -7777,31 +7943,25 @@ function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, fnMap, privP,
     const flags = xaAirVOpFlags(xaAirOpInfo(op));
     const spP = xaAirVIsSafepointP(inst, fnMap, privP);
     if ((al_equal(opstr, "l.alloc") || al_equal(opstr, "l.alloc.fill"))) {
-      const e0 = (al_truthy(emitP) ? xaAirVCheckAllocImmArgs(opstr, args, fnName, blkName, src, errs) : errs);
+      const e0 = (al_truthy(emitP) ? xaAirVCheckAllocImmArgs(opstr, args, valtbl, dataMap, privP, fnName, blkName, src, errs) : errs);
       const e1 = ((al_truthy(emitP) && (al_len(untagged) > 0n)) ? xaAirVEmitUntaggedErrs(orderedVars, untagged, " not tagged with l.tag before safepoint", fnName, blkName, src, e0) : e0);
       const u1 = (al_truthy(spP) ? new Map() : untagged);
-      const hdr = ((pairp(tail(args)) && al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i"))) ? xaAirVOpArg1(nth(1n, args)) : null);
-      const prefilled = al_equal(opstr, "l.alloc.fill");
+      const hdr = ((pairp(args) && pairp(tail(args)) && al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i"))) ? xaAirVOpArg1(nth(1n, args)) : null);
+      const prefilled = (al_equal(opstr, "l.alloc.fill") ? (pairp(args) ? (pairp(tail(args)) ? (pairp(tail(tail(args))) ? xaAirVOpIsValP(nth(2n, args), valtbl, dataMap) : null) : null) : null) : null);
       const u2 = (pairp(dsts) ? xaSbPut(xaAirVDstName(head(dsts)), [hdr, new Map(), prefilled], u1) : u1);
-      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u2, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
-    } else if ((al_equal(opstr, "l.store") || al_equal(opstr, "l.store.wb"))) {
+      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u2, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
+    } else if ((al_equal(opstr, "l.store") || al_equal(opstr, "l.store.rel") || al_equal(opstr, "l.store.sc") || al_equal(opstr, "l.store.wb"))) {
       const mops = xaAirVMemOperands(args);
-      const mty = nth(0n, mops);
       const baseOp = nth(1n, mops);
-      const offOp = nth(2n, mops);
-      const valOp = nth(3n, mops);
-      const vty = xaAirVOpType(valOp, valtbl);
-      const valStoreOk = (al_truthy((al_equal(opstr, "l.store.wb") ? true : xaAirVTypeIsP(mty, "val"))) ? xaAirVTypeIsP(vty, "val") : null);
-      const u1 = ((al_truthy(valStoreOk) && al_eq(xaAirVOpTag(baseOp), sym("var")) && al_eq(xaAirVOpTag(offOp), sym("imm-i"))) ? (() => {
-  const bnm = xaAirVOpArg1(baseOp);
-  const st = xaSbGetVal(bnm, untagged);
-  if ((st === null)) {
-    return untagged;
-  } else {
-    return xaSbPut(bnm, [head(st), xaSbPut(xaAirVOpArg1(offOp), true, nth(1n, st)), nth(2n, st)], untagged);
-  }
-})() : untagged);
-      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, errs);
+      const bnm = (al_eq(xaAirVOpTag(baseOp), sym("var")) ? xaAirVOpArg1(baseOp) : null);
+      const st = ((bnm === null) ? null : xaSbGetVal(bnm, untagged));
+      if ((st === null)) {
+        return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, untagged, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, errs);
+      } else {
+        const sr = xaAirVCheckUntaggedStore(opstr, args, st, valtbl, dataMap, privP, fnName, blkName, src, emitP, errs);
+        const u1 = xaSbPut(bnm, head(sr), untagged);
+        return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u1, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, tail(sr));
+      }
     } else if (al_equal(opstr, "l.tag")) {
       const pOp = (pairp(args) ? head(args) : null);
       const tOp = ((pairp(args) && pairp(tail(args))) ? nth(1n, args) : null);
@@ -7819,19 +7979,22 @@ function xaAirVStepAllocInsts(insts, i, n, rstk, untagged, valtbl, fnMap, privP,
     return xaAirVPushErr(errs, fnName, blkName, src, xaCat5("l.tag tag ", String(gotTg), " does not match header kind ", String(kind), (" (expected " + (String(expTg) + ")"))));
   }
 })() : errs);
+  const eVlen = (((privP === null) && numberp(hdr) && (hdr >= 0n) && (al_mod(hdr, 8n) === 0n) && (al_mod(hdr, 256n) === 104n) && (!(al_truthy(xaSbHasP(sym("vec-len-ok"), nth(1n, st)))))) ? xaAirVPushErr(eTag, fnName, blkName, src, ("vec allocation " + (String(pname) + " missing valid i64 length store at offset 8 before l.tag"))) : eTag);
   const req = (al_truthy(nth(2n, st)) ? null : xaAirVReqInitOffsets(hdr));
-  return xaAirVCheckReqOffs(req, nth(1n, st), nth(2n, st), pname, fnName, blkName, src, eTag);
+  return xaAirVCheckReqOffs(req, nth(1n, st), nth(2n, st), pname, fnName, blkName, src, eVlen);
 })());
       const u1 = ((pname === null) ? untagged : xaAirVSetDel(pname, untagged));
-      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
+      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, rstk, u1, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
     } else {
+      const wbase = ((al_truthy(emitP) && (privP === null)) ? xaAirVWriteBaseOp(opstr, args) : null);
+      const e0 = (((!(wbase === null)) && al_eq(xaAirVOpTag(wbase), sym("var")) && al_truthy(xaSbHasP(xaAirVOpArg1(wbase), untagged))) ? xaAirVPushErr(errs, fnName, blkName, src, xaCat3("Illegal ", opstr, " on untagged l.alloc ptr before l.tag")) : errs);
       const isCe = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
       const inCatch = al_bool((!(xaAirVStackCatchFrame(rstk) === null)));
       const isCatchCall = (al_truthy(inCatch) ? xaAirVAnyCallOpP(opstr) : null);
-      const e1 = ((al_truthy(emitP) && (al_truthy(spP) || al_truthy(isCe) || al_truthy(isCatchCall)) && (al_len(untagged) > 0n)) ? xaAirVEmitUntaggedErrs(orderedVars, untagged, ((al_truthy(isCe) || al_truthy(isCatchCall)) ? " not tagged with l.tag before catch handler edge" : " not tagged with l.tag before safepoint"), fnName, blkName, src, errs) : errs);
+      const e1 = ((al_truthy(emitP) && (al_truthy(spP) || al_truthy(isCe) || al_truthy(isCatchCall)) && (al_len(untagged) > 0n)) ? xaAirVEmitUntaggedErrs(orderedVars, untagged, ((al_truthy(isCe) || al_truthy(isCatchCall)) ? " not tagged with l.tag before catch handler edge" : " not tagged with l.tag before safepoint"), fnName, blkName, src, e0) : e0);
       const nr = (al_truthy(isCe) ? cons([sym("catch"), null, 0n, 0n], rstk) : (((!((flags & 256n) === 0n)) || al_equal(opstr, "h.catch.exit")) ? ((pairp(rstk) && pairp(head(rstk)) && al_eq(head(head(rstk)), sym("catch"))) ? tail(rstk) : rstk) : (((!((flags & 32n) === 0n)) || al_equal(opstr, "h.arena.enter")) ? cons(sym("arena"), rstk) : (((!((flags & 64n) === 0n)) || al_equal(opstr, "h.arena.exit")) ? ((pairp(rstk) && al_eq(head(rstk), sym("arena"))) ? tail(rstk) : rstk) : rstk))));
       const u1 = (al_truthy(spP) ? new Map() : xaAirVSetDelDsts(dsts, untagged));
-      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, nr, u1, valtbl, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
+      return xaAirVStepAllocInsts(insts, al_wrap((i + 1n)), n, nr, u1, valtbl, dataMap, fnMap, privP, orderedVars, emitP, fnName, blkName, e1);
     }
   }
 }
@@ -7968,7 +8131,7 @@ function xaAirVAllocPropEdges(edges, uout, blocks, uinM, wl, inWl, orderedVars) 
 }
 
 /** Forward fixpoint dataflow tracking untagged l.alloc pointers and initialized offsets across blocks. */
-function xaAirVAllocDfLoop(wl, inWl, blocks, blkidx, rstackM, uinM, valtbl, fnMap, privP, orderedVars) {
+function xaAirVAllocDfLoop(wl, inWl, blocks, blkidx, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars) {
   if ((wl === null)) {
     return uinM;
   } else {
@@ -7987,12 +8150,12 @@ function xaAirVAllocDfLoop(wl, inWl, blocks, blkidx, rstackM, uinM, valtbl, fnMa
     return tail(h);
   }
 })();
-    const sres = xaAirVStepAllocInsts(insts, 0n, xaAirVNinsts(insts), rstk, ui, valtbl, fnMap, privP, orderedVars, null, null, null, null);
+    const sres = xaAirVStepAllocInsts(insts, 0n, xaAirVNinsts(insts), rstk, ui, valtbl, dataMap, fnMap, privP, orderedVars, null, null, null, null);
     const uout = nth(1n, sres);
     const term = xaAirBlkTerm(blk);
     const tedges = ((term === null) ? null : xaAirVTermEdgesLoop(xaAirTermArgs(term), blkidx, null));
     const r1 = xaAirVAllocPropEdges(tedges, uout, blocks, uinM, remWl, remIwl, orderedVars);
-    return xaAirVAllocDfLoop(nth(1n, r1), nth(2n, r1), blocks, blkidx, rstackM, head(r1), valtbl, fnMap, privP, orderedVars);
+    return xaAirVAllocDfLoop(nth(1n, r1), nth(2n, r1), blocks, blkidx, rstackM, head(r1), valtbl, dataMap, fnMap, privP, orderedVars);
   }
 }
 
@@ -8002,7 +8165,7 @@ function xaAirVAllocExitTermP(top) {
 }
 
 /** Emits final allocation-initialization and untagged-pointer diagnostics across all blocks. */
-function xaAirVAllocEmitBlks(blocks, b, nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, errs) {
+function xaAirVAllocEmitBlks(blocks, b, nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, errs) {
   if ((b >= nb)) {
     return errs;
   } else {
@@ -8019,14 +8182,14 @@ function xaAirVAllocEmitBlks(blocks, b, nb, rpoNum, rstackM, uinM, valtbl, fnMap
     return tail(h);
   }
 })());
-    const sres = xaAirVStepAllocInsts(insts, 0n, xaAirVNinsts(insts), rstk, ui, valtbl, fnMap, privP, orderedVars, true, fnName, bname, errs);
+    const sres = xaAirVStepAllocInsts(insts, 0n, xaAirVNinsts(insts), rstk, ui, valtbl, dataMap, fnMap, privP, orderedVars, true, fnName, bname, errs);
     const uout = nth(1n, sres);
     const e1 = nth(2n, sres);
     const term = xaAirBlkTerm(blk);
     if (((!(term === null)) && al_truthy(xaAirVAllocExitTermP(String(xaAirTermOp(term)))) && (al_len(uout) > 0n))) {
-      return xaAirVAllocEmitBlks(blocks, al_wrap((b + 1n)), nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, xaAirVEmitUntaggedErrs(orderedVars, uout, (" not tagged with l.tag before " + String(xaAirTermOp(term))), fnName, bname, xaAirTermSrc(term), e1));
+      return xaAirVAllocEmitBlks(blocks, al_wrap((b + 1n)), nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, xaAirVEmitUntaggedErrs(orderedVars, uout, (" not tagged with l.tag before " + String(xaAirTermOp(term))), fnName, bname, xaAirTermSrc(term), e1));
     } else {
-      return xaAirVAllocEmitBlks(blocks, al_wrap((b + 1n)), nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, e1);
+      return xaAirVAllocEmitBlks(blocks, al_wrap((b + 1n)), nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, e1);
     }
   }
 }
@@ -8046,7 +8209,7 @@ function xaAirVSeedPtrParams(params, valtbl, acc) {
 }
 
 /** Runs Rule P1 safepoint checking and/or l.alloc -> init -> l.tag verification as gated by flags. */
-function xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars, doP1, doAlloc, errs) {
+function xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, dataMap, fnMap, privP, orderedVars, doP1, doAlloc, errs) {
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);
   const blkidx = xaAirFnBlkidx(fn);
@@ -8061,14 +8224,14 @@ function xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars
   if ((doAlloc === null)) {
     return e1;
   } else {
-    const uinM = xaAirVAllocDfLoop([0n], xaSbPut(0n, true, new Map()), blocks, blkidx, rstackM, xaSbPut(0n, new Map(), new Map()), valtbl, fnMap, privP, orderedVars);
-    return xaAirVAllocEmitBlks(blocks, 0n, nb, rpoNum, rstackM, uinM, valtbl, fnMap, privP, orderedVars, fnName, e1);
+    const uinM = xaAirVAllocDfLoop([0n], xaSbPut(0n, true, new Map()), blocks, blkidx, rstackM, xaSbPut(0n, new Map(), new Map()), valtbl, dataMap, fnMap, privP, orderedVars);
+    return xaAirVAllocEmitBlks(blocks, 0n, nb, rpoNum, rstackM, uinM, valtbl, dataMap, fnMap, privP, orderedVars, fnName, e1);
   }
 }
 
 /** Runs both Rule P1 and allocation-lifecycle verification unconditionally on a function. */
 function xaAirVCheckP1AndAlloc(fn, rpoNum, rstackM, fnMap, privP, orderedVars, errs) {
-  return xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars, true, true, errs);
+  return xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, new Map(), fnMap, privP, orderedVars, true, true, errs);
 }
 
 /** Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op. */
@@ -8622,7 +8785,7 @@ function xaAirVVerifyFnOpts(fn, modAttrs, fnMap, dataMap, allowPrivP) {
     const doP1 = (al_truthy(allowPrivP) ? allowPrivP : al_bool((!((featMask & 2n) === 0n))));
     const hptrs = (al_truthy(doYoungWb) ? xaAirVComputeHeapPtrs(blocks, edgesM) : new Map());
     const e9 = (al_truthy(doYoungWb) ? xaAirVCheckYoungAndWb(fn, rpo, rpoNum, succsM, inEdgesM, hptrs, fnMap, privP, orderedVars, e8) : e8);
-    const e10 = xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, fnMap, privP, orderedVars, doP1, doYoungWb, e9);
+    const e10 = xaAirVCheckP1AndAllocExt(fn, rpoNum, rstackM, dataMap, fnMap, privP, orderedVars, doP1, doYoungWb, e9);
     const e11 = ((!((featMask & 8n) === 0n)) ? xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10) : e10);
     const e12 = xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11);
     const errs = reverse(e12);
@@ -8636,7 +8799,7 @@ function xaAirVerifyFn(fn, modAttrs, fnMap) {
 }
 
 /** Builds the module's static data label map while checking for duplicate labels, valid kinds, and valid payloads. */
-function xaAirVBuildDataMap(dataList, dataMap, errs) {
+function xaAirVBuildDataMapOpts(dataList, dataMap, privP, errs) {
   if ((dataList === null)) {
     return cons(dataMap, errs);
   } else {
@@ -8648,8 +8811,13 @@ function xaAirVBuildDataMap(dataList, dataMap, errs) {
     const e1 = ((!(al_truthy(xaSbHasP(lbl, dataMap)))) ? errs : xaAirVPushErr(errs, "<module>", null, null, ("Duplicate data label " + lbl)));
     const e2 = ((al_truthy(xaAirDataKindValidP(kind)) || al_truthy(xaAirTypeValidP(kind))) ? e1 : xaAirVPushErr(e1, "<module>", null, null, xaCat4("Invalid data kind ", kind, " on ", lbl)));
     const e3 = (((hasPl === null) || al_truthy(xaAirVDataPayloadOkP(kind, payload))) ? e2 : xaAirVPushErr(e2, "<module>", null, null, xaCat4("Invalid ", kind, " data payload on ", lbl)));
-    return xaAirVBuildDataMap(tail(dataList), xaSbPut(lbl, kind, dataMap), e3);
+    const e4 = (((privP === null) && al_equal(kind, "raw")) ? xaAirVPushErr(e3, "<module>", null, null, ("Raw data section requires privileged module on " + lbl)) : e3);
+    return xaAirVBuildDataMapOpts(tail(dataList), xaSbPut(lbl, kind, dataMap), privP, e4);
   }
+}
+
+function xaAirVBuildDataMap(dataList, dataMap, errs) {
+  return xaAirVBuildDataMapOpts(dataList, dataMap, true, errs);
 }
 
 /** Builds the module's function lookup table while rejecting duplicate function names. */
@@ -8736,7 +8904,8 @@ function xaAirVerifyModOpts(mod, allowPrivP) {
   const modAttrs = xaAirModAttrs(mod);
   const dataList = xaAirModData(mod);
   const ep = (((allowPrivP === null) && al_truthy(xaAirVHasAttrP(modAttrs, "privileged"))) ? [("[AIR verify] " + (String(xaAirModName(mod)) + ": Module declares privileged attr without allow-privileged-p"))] : null);
-  const dmRes = xaAirVBuildDataMap(dataList, new Map(), ep);
+  const modPrivP = (al_truthy(allowPrivP) ? xaAirVHasAttrP(modAttrs, "privileged") : null);
+  const dmRes = xaAirVBuildDataMapOpts(dataList, new Map(), modPrivP, ep);
   const dataMap = head(dmRes);
   const e0 = tail(dmRes);
   const fmRes = xaAirVBuildFnMap(funcs, new Map(), e0);
@@ -8808,6 +8977,26 @@ function xaAirM4aCheckRejectAll(cases, privOpt, errs) {
   }
 }
 
+function xaAirM4aCheckPassAll(cases, privOpt, errs) {
+  if ((cases === null)) {
+    return errs;
+  } else {
+    const c = head(cases);
+    const tag = head(c);
+    const src = nth(1n, c);
+    const pr = xaAirParseStr(src);
+    const e1 = ((head(pr) === null) ? cons(xaCat3(tag, ": parse failed: ", String(tail(pr))), errs) : (() => {
+  const vr = xaAirVerifyModOpts(tail(pr), privOpt);
+  if (al_truthy(head(vr))) {
+    return errs;
+  } else {
+    return cons(xaCat3(tag, ": expected pass, got ", String(nth(1n, vr))), errs);
+  }
+})());
+    return xaAirM4aCheckPassAll(tail(cases), privOpt, e1);
+  }
+}
+
 /** Self-test helper asserting that every malformed AIR test case is rejected by the parser. */
 function xaAirM4aCheckParseReject(cases, errs) {
   if ((cases === null)) {
@@ -8852,10 +9041,14 @@ function xaAirM4aSelftest() {
   const e3c = ((head(astBadData) === null) ? e3b : cons("ast-bad-data unexpectedly verified", e3b));
   const badEntry = xaAirParseStr("(air-module m (func f () -> () (attrs (entry)) (block entry () (ret))))");
   const e4 = ((head(badEntry) === null) ? e3c : cons("empty (entry) unexpectedly parsed", e3c));
-  if ((e4 === null)) {
+  const r1NegUnpriv = [["r1-3a-fill-raw-pair", "(air-module t_af\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (i 1)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3a-fill-raw-vec", "(air-module t_af_vec\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 65536) (i 16777320) (i 1)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["r1-3b-dyn-sz-const-hdr", "(air-module t_af2\n                  (func f ((n i64)) -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ((n i64))\n                      (= (p ptr) (l.alloc n (i 6152)))\n                      (l.store.wb (type val) p (i 8) nil)\n                      (l.store.wb (type val) p (i 16) nil)\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3b-fill-dyn-sz-const-hdr", "(air-module t_af2b\n                  (func f ((n i64)) -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ((n i64))\n                      (= (p ptr) (l.alloc.fill n (i 6152) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3c-dyn-hdr-unpriv", "(air-module t_af3\n                  (func f ((h i64)) -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ((h i64))\n                      (= (p ptr) (l.alloc (i 24) h))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-7-vmovemask-bad-imm-type", "(air-module t_mm_bad\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m i64) (v.movemask (type (vec i32 4)) v))\n                      (ret m))))"], ["r1-7-vreduce-bad-imm-type", "(air-module t_red_bad\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym min) (type (vec i32 4)) v))\n                      (ret r))))"], ["rev-c1-fill-raw-data", "(air-module e1\n                  (data bad raw 956347510529)\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data bad)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c1-fill-f64-data", "(air-module e1f\n                  (data badf f64 1.5000000000000002)\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) (data badf)))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c1-store-f64-data", "(air-module e1s\n                  (data badf f64 1.5000000000000002)\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 24) (i 6152)))\n                      (l.store (type val) p (i 8) (data badf))\n                      (l.store (type val) p (i 16) nil)\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c2-small-pair", "(air-module e3\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 8) (i 2056) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c2-small-cell", "(air-module e3c\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 8) (i 2088) nil))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-vec-fill-no-len", "(air-module e4\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (big val) (h.const (i 10000)))\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) big))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-vec-fill-oob-len", "(air-module e4b\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))\n                      (l.store (type i64) p (i 8) (i 3))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-empty-vec-no-len", "(air-module e4c\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc (i 16) (i 4200)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-clo-fill", "(air-module e5b\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (z val) (h.const (i 0)))\n                      (= (p ptr) (l.alloc.fill (i 40) (i 10272) z))\n                      (= (clo val) (l.tag p (i 4)))\n                      (ret clo))))"], ["rev-c3-rawstruct-fill", "(air-module e5r\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6264) nil))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c4-raw-store-untagged-pair", "(air-module e8\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (l.store (type i64) p (i 8) (i 956347510529))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-c4-hdr-store-untagged", "(air-module e8h\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (l.store (type i64) p (i 0) (i 0))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["rev-h1-fill-ptr", "(air-module e6\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (= (vp val) (l.tag p (i 1)))\n                      (= (xp ptr) (l.addr vp))\n                      (= (q ptr) (l.alloc.fill (i 32) (i 8328) xp))\n                      (= (vq val) (l.tag q (i 5)))\n                      (ret vq))))"], ["rev-h2-vreduce-bogus-op", "(air-module h2a\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym bogus) v))\n                      (ret r))))"], ["rev-h2-vreduce-two-vecs", "(air-module h2b\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v1 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (v2 (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce v1 v2))\n                      (ret r))))"], ["rev-h2-vreduce-float-and", "(air-module h2c\n                  (func f ((p ptr)) -> (f64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (vf (vec f64 2)) (v.load (type (vec f64 2)) p (i 0)))\n                      (= (r f64) (v.reduce (sym and) vf))\n                      (ret r))))"], ["rev-h3-vmovemask-extra-arg", "(air-module h3a\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m i64) (v.movemask v (i 999)))\n                      (ret m))))"], ["rev-h3-vreduce-extra-arg", "(air-module h3b\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (sym min) v (i 999)))\n                      (ret r))))"], ["rev-h3-vreduce-type-extra-arg", "(air-module h3c\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce (type (vec i64 2)) v (i 999)))\n                      (ret r))))"]];
+  const e5 = xaAirM4aCheckRejectAll(r1NegUnpriv, null, e4);
+  const r1PosUnpriv = [["r1-3-pos-fill-val-pair", "(air-module t_af_ok1\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 24) (i 6152) nil))\n                      (= (v val) (l.tag p (i 1)))\n                      (ret v))))"], ["r1-3-pos-fill-raw-i64vec", "(air-module t_af_ok2\n                  (func f () -> (val)\n                    (attrs (effects alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8328) (i 0)))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-c3-pos-vec-fill-with-len", "(air-module t_af_vec_ok\n                  (func f () -> (val)\n                    (attrs (effects write alloc move hp))\n                    (block entry ()\n                      (= (p ptr) (l.alloc.fill (i 32) (i 8296) nil))\n                      (l.store (type i64) p (i 8) (i 2))\n                      (= (v val) (l.tag p (i 5)))\n                      (ret v))))"], ["rev-h2-pos-vreduce-upper-min", "(air-module t_red_upper\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r i64) (v.reduce \"MIN\" v))\n                      (ret r))))"], ["r1-7-pos-vreduce-sym", "(air-module t_red\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (r1 i64) (v.reduce (sym min) v))\n                      (= (r2 i64) (v.reduce (sym add) (type (vec i64 2)) v))\n                      (= (r3 i64) (v.reduce (type (vec i64 2)) v))\n                      (= (r4 i64) (v.reduce v))\n                      (= (s1 i64) (l.add r1 r2))\n                      (= (s2 i64) (l.add r3 r4))\n                      (= (s3 i64) (l.add s1 s2))\n                      (ret s3))))"], ["r1-7-pos-vmovemask-type", "(air-module t_mm\n                  (func f ((p ptr)) -> (i64)\n                    (attrs (effects read))\n                    (block entry ((p ptr))\n                      (= (v (vec i64 2)) (v.load (type (vec i64 2)) p (i 0)))\n                      (= (m1 i64) (v.movemask (type (vec i64 2)) v))\n                      (= (m2 i64) (v.movemask v))\n                      (= (s i64) (l.add m1 m2))\n                      (ret s))))"]];
+  const e6 = xaAirM4aCheckPassAll(r1PosUnpriv, null, e5);
+  if ((e6 === null)) {
     return [true, "xa-air-m4a-selftest"];
   } else {
-    return [null, "xa-air-m4a-selftest", reverse(e4)];
+    return [null, "xa-air-m4a-selftest", reverse(e6)];
   }
 }
 

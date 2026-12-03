@@ -897,7 +897,16 @@ function xaStdParseRparen(rem, stk, kstk, qstk) {
 
 /** Tail-recursive Lisp reader entry point lexing and parsing source text into a list of S-expressions. */
 function xaStdParseLisp(src) {
-  const toks = xaStdTokLoop(src, 0n, al_len(src), null);
+  const n = al_len(src);
+  const start = (((n >= 2n) && al_equal(charCode(stringRef(src, 0n)), 35n) && al_equal(charCode(stringRef(src, 1n)), 33n)) ? (() => {
+  const nl = xaStdSkipComment(src, 2n, n);
+  if ((nl < n)) {
+    return (nl + 1n);
+  } else {
+    return n;
+  }
+})() : 0n);
+  const toks = xaStdTokLoop(src, start, n, null);
   return xaStdParseLoop(toks, [null], [0n], [null]);
 }
 
