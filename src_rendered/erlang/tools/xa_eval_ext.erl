@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 764 fns, 0 structs | 139 effectful]
+% [Alien pure view (erlang) | 763 fns, 0 structs | 138 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 -module(alien_mod).
--export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_crash_tag/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_adjust_down_msg/2, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_max_depth/1, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds/6, xae_bind_pairs/2, xae_eval_letstar_bnds/3, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_let_bnds_hd/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_match_first_arm_d/6, xae_recv_match_first_arm/5, xae_recv_stash_restore/3, xae_recv_match_loop_d/10, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_scan_body/6, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/5, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_loop/6, xae_mtp_lambda/4, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/4, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/8, xae_print_result/2, xae_cli_has_flag/2, xae_cli_eval_file/4, xae_cli_eval_expr/2, xa_cli_main/0, al_toplevel/0]).
+-export([xae_ok_sentinel/0, xae_ret_sentinel/0, xae_err_sentinel/0, xae_mv_sentinel/0, xae_future_sentinel/0, xae_raise/1, xae_raise_nonl/1, xae_err_text/1, xae_mvp/1, xae_single/1, xae_fix61p/1, xae_to_fix61/1, xae_clo_flags/5, xae_make_clo_t/10, xae_make_clo_cd/8, xae_make_clo_c/7, xae_make_clo/5, xae_make_builtin/1, xae_make_future_id/2, xae_make_future/1, xae_futurep/1, xae_genv_bindings/1, xae_genv_node/1, xae_genv_peers/1, xae_genv_crashed/1, xae_genv_is_child/1, xae_genv_structs/1, xae_genv_stash/1, xae_genv_id/1, xae_genv_depth/1, xae_genv_ctr/1, xae_genv_chk/1, xae_genv_fcache/1, xae_genv_barrier/1, xae_genv_try_depth/1, xae_genv_nest_try/1, xae_genv_arena_depth/1, xae_genv_hot_redef/1, xae_genv_with_bindings/2, xae_genv_with_node/2, xae_genv_with_peers/2, xae_genv_with_crashed/2, xae_genv_with_structs/2, xae_genv_with_stash/2, xae_genv_with_depth/2, xae_genv_with_ctr/2, xae_genv_with_chk/2, xae_genv_with_fcache/2, xae_genv_with_barrier/2, xae_genv_with_try_depth/2, xae_genv_with_nest_try/2, xae_genv_with_arena_depth/2, xae_lenv_find/2, xae_env_lookup/3, xae_hot_bi_p/1, xae_env_define_global/3, xae_list_all_p/2, xae_list_any_p/2, xae_list_map_acc/3, xae_proper_list_len_loop/2, xae_check_proper_list/2, xae_type_name/1, xae_arity_display_name/1, xae_raise_arity/3, xae_raise_arity_min/3, xae_len_gt_p/2, xae_arity0/2, xae_arity1/2, xae_arity2/2, xae_arity3/2, xae_arity4/2, xae_expect_int/2, xae_expect_idx/2, xae_expect_i64/2, xae_expect_str/2, xae_expect_vec/2, xae_expect_map/2, xae_expect_pid/2, xae_expect_slice/2, xae_expect_f64num/2, xae_check_str_list/2, xae_check_str_list_long/1, xae_check_sym_list/2, xae_esc_char/2, xae_esc_loop/4, xae_escape_str/1, xae_is_quote_form/1, xae_collect_list/2, xae_push_rev_elems/2, xae_push_vec_elems/3, xae_fmt_loop/2, xae_format_sexp/1, xae_spaces_loop/2, xae_spaces/1, xae_fmt_list_sep/3, xae_fmt_pretty_items/4, xae_format_pretty/2, xae_format_program_loop/2, xae_format_program/1, xae_is_ws/1, xae_is_delim/1, xae_skip_comment/3, xae_scan_atom/3, xae_unesc_char/2, xae_scan_str/6, xae_tok_loop/4, xae_all_digits/3, xae_is_int_str/1, xae_fl_digits/3, xae_fl_exp_end/3, xae_fl_lit_p/1, xae_parse_atom/1, xae_wrap_quotes/2, xae_dot_marker/0, xae_dot_p/1, xae_undot/1, xae_fix_dots/2, xae_build_dotted_rev/2, xae_has_dot_penult/1, xae_close_frame/2, xae_parse_attach/5, xae_parse_loop/4, xae_intern_toks/3, xae_skip_shebang/2, xae_parse_lisp/1, xae_push_vec_work/3, xae_push_map_work/3, xae_pure_loop/1, xae_is_pure_p/1, xae_check_pure/2, xae_pid_node_id/1, xae_pid_local_id/1, xae_snap_clo/2, xae_snap_lenv/3, xae_snap_fn/1, xae_snap_genv_loop/3, xae_snap_genv/1, xae_restore_lenv/3, xae_restore_val/2, xae_restore_genv_loop/3, xae_actor_entry/4, xae_recv_raw_blocking/1, xae_recv_raw_timeout/2, xae_recv_mbox_until/2, xae_recv_loop/1, xae_recv_timeout_loop/2, xae_max_depth/1, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt_d/4, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_seq/3, xae_eval_args_loop_d/5, xae_eval_args_d/4, xae_eval_args/3, xae_extract_bind_lhs/1, xae_eval_let_bnds/6, xae_bind_pairs/2, xae_eval_letstar_bnds/3, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_let_bnds_hd/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_eval_with_arena/3, xae_bind_params_loop/5, xae_bind_params/4, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_dispatch_builtin_d/4, xae_apply_tail_d/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_split_match_clause/1, xae_validate_match_clauses/3, xae_eval_match_clauses_d/6, xae_eval_match_clauses/5, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/2, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_parse_tparams_loop/4, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1, xae_parse_type_alias_hdr/1, xae_split_mod_prefix_loop/3, xae_split_mod_prefix/1, xae_lookup_tdecl_arity/2, xae_lookup_alias/2, xae_alias_refs_list/4, xae_alias_refs_loop/4, xae_alias_check_dfs_list/4, xae_alias_check_dfs/4, xae_alias_check_all/3, xae_validate_type_list/4, xae_validate_type_expr/4, xae_bind_tparam_sub/4, xae_expand_type_list_in/9, xae_expand_type_in/6, xae_expand_type/5, xae_validate_and_expand_type/3, xae_validate_qq_vec_types/6, xae_validate_qq_types/4, xae_validate_cond_types/3, xae_validate_let_bnds_types/3, xae_validate_case_types/3, xae_validate_match_types/4, xae_validate_exprs_types/3, xae_validate_expr_types/3, xae_validate_top_types/2, xae_unbang_type_str/1, xae_type_expr_list_p/3, xae_type_expr_p/3, xae_ret_mentions_result_loop/1, xae_ret_mentions_result_p/1, xae_ret_pred_head_p/1, xae_split_ret_refinement/3, xae_cap_name_valid_p/1, xae_check_one_cap/1, xae_check_cap_list_loop/1, xae_check_cap_spec/1, xae_split_defun_cap/1, xae_rev_append/2, xae_split_contracts_loop/4, xae_strip_param_types_loop/5, xae_strip_param_types/4, xae_parse_params_with_reqs_loop/6, xae_reject_typed_binders/1, xae_parse_params_with_reqs/4, xae_struct_pt/1, xae_norm_sym_type/1, xae_norm_type/3, xae_values_type_p/1, xae_ret_marker/3, xae_fix64p/1, xae_type_ok_p/3, xae_check_ptypes/4, xae_check_rets/4, xae_pt_trivial_p/1, xae_pt_remove/3, xae_eval_seq_rt_d/6, xae_eval_seq_rt/5, xae_params_ptypes/3, xae_all_trivial_p/1, xae_field_texpr_p/3, xae_defstruct_raw_fields/3, xae_field_pts/3, xae_all_i64_pts_p/1, xae_raw_i64_pts/1, xae_opt_pts/1, xae_collect_sym_strs/2, xae_smap_add_all_tparams/2, xae_tparam_set/2, xae_defstruct_fields_loop/7, xae_eval_defstruct/2, xae_data_hash_loop/4, xae_data_base_tag/1, xae_data_fields_loop/8, xae_data_validate_loop/7, xae_data_commit_loop/6, xae_eval_data/2, xae_eval_type/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_loop/5, xae_recv_reconcile/5, xae_recv_match_first_arm_d/8, xae_recv_match_loop_d/10, xae_eval_recv_match_d/4, xae_eval_recv_match/3, xae_eval_call_slow/5, xae_hot_unshadowed_p/3, xae_eval_special_d/5, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_eval_case_clauses_d/5, xae_eval_special/4, xae_eval_qq_vec_loop/7, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_thread_steps/4, xae_eval_raw_d/4, xae_eval_raw/3, xae_eval/2, xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_functionp/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_lt/2, xae_b_gt/2, xae_b_num_eq/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_b_fx_div/2, xae_b_fx_mod/2, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_scan_body/6, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/5, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_pat_list/4, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_rw_params_loop/4, xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_params_loop/6, xae_mtp_lambda/4, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_mod_rw_data_vars/5, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_top_list/4, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_priv_of_fn/1, xae_mod_chk_priv_stk/3, xae_mod_enforce_privs_loop/3, xae_expand_modules_with_privs/1, xae_expand_modules/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2, xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_def_form/1, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_chk_out_loop/6, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/6, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_exp_top_loop/6, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/4, xae_mac_chk_fn_clash/2, xae_mac_run_waves/3, xae_mod_chk_all_privs_pre/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/2, xae_b_map_from_pairs/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_map_kv_loop/2, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1, xae_assert_ok/3, xae_assert_run_ex/4, xae_assert_run/4, xae_assert_err/3, xae_test_vec/0, xae_test_mv/0, xae_test_fx/0, xae_test_case/0, xae_test_pmap/0, xae_test_bytes/0, xae_test_str/0, xae_test_vis/0, xae_assert_err_msg/4, xae_test_jit/0, xae_test_actor/0, xae_run_dist_node2/3, xae_dist_child_runner/5, xae_test_dist/0, xae_test_dist_try/1, xae_test_dist_at/1, xae_test_sys/0, xae_test_v2/0, xae_test_sprint234/0, xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_run_all_suites/3, xae_run_self_test/0, xae_cli_parse/8, xae_print_result/2, xae_cli_has_flag/2, xae_cli_eval_file/4, xae_cli_eval_expr/2, xa_cli_main/0, al_toplevel/0]).
 -export_type([xae_str_list/0, xae_sym_list/0, xae_str_set/0, xae_str_map/0, xae_str_int_map/0, xae_sym_map/0, xae_str_pair/0, xae_lenv/0, xae_tagged_list/0, xae_callable/0, xae_try_res/0, xae_pred/1]).
 
 %% List of strings (escaped chunks, formatted lines, exports, CLI argv, suite names).
@@ -59,10 +59,6 @@ xae_mv_sentinel() ->
 %% Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 xae_future_sentinel() ->
     nil.
-
-%% Internal actor message tag sent by crashed child actors so monitors report down/error.
-xae_crash_tag() ->
-    '__xae_internal_actor_crash_9c4e21'.
 
 %% Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
 % -spec xae_raise(string()) -> any().
@@ -1566,58 +1562,29 @@ xae_actor_entry(FnSnap, Args, GenvSnap, SpawnerPid) ->
     catch
         throw:{al_return, AlRv_1} -> AlRv_1
     end,
-    case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_err_sentinel/0)) of
-        true -> (SpawnerPid ! [xae_crash_tag(), self()]);
-        false -> nil
+    case ((is_list(Res) andalso Res =/= []) andalso (al_car(Res) =:= fun xae_ok_sentinel/0)) of
+        true -> nil;
+        false -> error("actor-crash")
     end,
     nil.
 
-%% Rewrites a native (down pid normal) monitor message to (down pid error) if that child sent an internal crash tag.
-xae_adjust_down_msg(Msg, Genv) ->
-    case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down) andalso al_pairp(al_cdr(Msg)) andalso al_pairp(al_cdr(al_cdr(Msg))) andalso al_null(al_cdr(al_cdr(al_cdr(Msg)))) andalso (al_nth(2, Msg) =:= normal)) of
-        true ->
-            Cmap = xae_genv_crashed(Genv),
-            Pid = al_car(al_cdr(Msg)),
-            case maps:is_key(Pid, Cmap) of
-                true -> {values, [down, Pid, error], xae_genv_with_crashed(Genv, maps:remove(Pid, Cmap))};
-                false -> {values, Msg, Genv}
-            end;
-        false -> {values, Msg, Genv}
-    end.
-
-%% Blocking mailbox receive that intercepts internal child crash tags before delivering user messages.
+%% Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 % !caps: !actors
 xae_recv_raw_blocking(Genv) ->
-    Msg = receive AlMsg_1 -> AlMsg_1 end,
-    case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= xae_crash_tag()) andalso al_pairp(al_cdr(Msg))) of
-        true -> xae_recv_raw_blocking(xae_genv_with_crashed(Genv, al_put(xae_genv_crashed(Genv), al_car(al_cdr(Msg)), true)));
-        false -> xae_adjust_down_msg(Msg, Genv)
-    end.
+    {values, receive AlMsg_1 -> AlMsg_1 end, Genv}.
 
-%% Timed mailbox receive that intercepts internal child crash tags and tags delivered messages as (ok . msg).
+%% Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 % !caps: !actors
 xae_recv_raw_timeout(Ms, Genv) ->
-    Res = receive AlMsg_1 -> AlMsg_1 after Ms -> nil end,
-    case (Res =:= nil orelse Res =:= []) of
-        true -> {values, nil, Genv};
-        false ->
-            Msg = al_cdr(Res),
-            case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= xae_crash_tag()) andalso al_pairp(al_cdr(Msg))) of
-                true -> xae_recv_raw_timeout(Ms, xae_genv_with_crashed(Genv, al_put(xae_genv_crashed(Genv), al_car(al_cdr(Msg)), true)));
-                false ->
-                    {values, Adj, Ng} = xae_adjust_down_msg(Msg, Genv),
-                    {values, [ok | Adj], Ng}
-            end
-    end.
+    {values, receive AlMsg_1 -> AlMsg_1 after Ms -> nil end, Genv}.
 
 %% Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match.
 % !caps: (!io !actors)
 xae_recv_mbox_until(Deadline, Genv) ->
     case (Deadline < 0) of
-        true -> {values, M, Ng} = xae_recv_raw_blocking(Genv),
-        {values, [ok | M], Ng};
+        true -> {values, [ok | receive AlMsg_1 -> AlMsg_1 end], Genv};
         false -> case (Deadline == 0) of
-            true -> xae_recv_raw_timeout(0, Genv);
+            true -> {values, receive AlMsg_2 -> AlMsg_2 after 0 -> nil end, Genv};
             false -> Rem = (Deadline - sys_time_ns()),
             case (Rem =< 0) of
                 true -> {values, nil, Genv};
@@ -1627,32 +1594,24 @@ xae_recv_mbox_until(Deadline, Genv) ->
                         true -> 1;
                         false -> Wms0
                     end,
-                    {values, Hit, Ng_1} = xae_recv_raw_timeout(Wms, Genv),
+                    Hit = receive AlMsg_3 -> AlMsg_3 after Wms -> nil end,
                     case (Hit =:= nil orelse Hit =:= []) of
-                        true -> xae_recv_mbox_until(Deadline, Ng_1);
-                        false -> {values, Hit, Ng_1}
+                        true -> xae_recv_mbox_until(Deadline, Genv);
+                        false -> {values, Hit, Genv}
                     end
             end
         end
     end.
 
-%% Serves (recv) from the selective-receive stash first before blocking on the native actor mailbox.
+%% Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 % !caps: !actors
 xae_recv_loop(Genv) ->
-    St = xae_genv_stash(Genv),
-    case (is_list(St) andalso St =/= []) of
-        true -> {values, al_car(St), xae_genv_with_stash(Genv, al_cdr(St))};
-        false -> xae_recv_raw_blocking(Genv)
-    end.
+    xae_recv_raw_blocking(Genv).
 
-%% Serves (recv-timeout) from the selective-receive stash first before waiting on the native mailbox.
+%% Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 % !caps: !actors
 xae_recv_timeout_loop(Ms, Genv) ->
-    St = xae_genv_stash(Genv),
-    case (is_list(St) andalso St =/= []) of
-        true -> {values, [ok | al_car(St)], xae_genv_with_stash(Genv, al_cdr(St))};
-        false -> xae_recv_raw_timeout(Ms, Genv)
-    end.
+    xae_recv_raw_timeout(Ms, Genv).
 
 %% Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
 xae_max_depth(Genv) ->
@@ -4426,12 +4385,41 @@ xae_recv_check_pcls(Pcls, Genv, IsAdt) ->
             xae_recv_check_pcls(al_cdr(Pcls), Genv, IsAdt)
     end.
 
-%% Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
+%% Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
+%% duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+xae_recv_reconcile_loop(Sf, Pre, Cur, Msg, Post) ->
+    case (not (is_list(Cur) andalso Cur =/= [])) of
+        true -> {values, nil, Post, true};
+        false -> case ((is_list(Sf) andalso Sf =/= []) andalso (al_car(Cur) =:= al_car(Sf))) of
+            true -> xae_recv_reconcile_loop(al_cdr(Sf), [al_car(Cur) | Pre], al_cdr(Cur), Msg, Post);
+            false -> case (is_list(Sf) andalso Sf =/= []) of
+                true -> xae_recv_reconcile_loop(al_cdr(Sf), Pre, Cur, Msg, Post);
+                false -> case (al_car(Cur) =:= Msg) of
+                    true -> {values, Pre, al_cdr(Cur), nil};
+                    false -> xae_recv_reconcile_loop(nil, [al_car(Cur) | Pre], al_cdr(Cur), Msg, Post)
+                end
+            end
+        end
+    end.
+
+%% Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
+xae_recv_reconcile(Post, Saved, SkRev, Msg, Q) ->
+    case (Post =:= Saved) of
+        true -> {values, SkRev, Q, nil};
+        false ->
+            xae_recv_reconcile_loop(case (SkRev =:= nil orelse SkRev =:= []) of
+    true -> nil;
+    false -> lists:reverse(SkRev)
+end, nil, Post, Msg, Post)
+    end.
+
+%% Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
+%% host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
 % !caps: (!io !fs !net !exec !actors !jit !try)
-% -spec xae_recv_match_first_arm_d(any(), any(), any(), any(), any(), integer()) -> any().
-xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, D) ->
+% -spec xae_recv_match_first_arm_d(any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
+xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, SkRev, Q, D) ->
     case (Pcls =:= nil orelse Pcls =:= []) of
-        true -> {values, nil, Genv};
+        true -> {values, nil, Genv, SkRev, Q, nil};
         false ->
             Sc = al_car(Pcls),
             Pat = al_at(Sc, 0),
@@ -4440,36 +4428,27 @@ xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, D) ->
             Body = al_at(Sc, 3),
             Res = xae_match_pat(xae_norm_top_pat(Pat, IsAdt), Msg, Lenv, Genv),
             case (Res =:= nil orelse Res =:= []) of
-                true -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Genv, IsAdt, D);
+                true -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Genv, IsAdt, SkRev, Q, D);
                 false -> case (not al_truthy(Hasg)) of
-                    true -> {values, [al_cdr(Res) | Body], Genv};
-                    false -> {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Genv, D),
+                    true -> {values, [al_cdr(Res) | Body], Genv, SkRev, Q, nil};
+                    false -> Saved = xae_rev_append(SkRev, [Msg | Q]),
+                    a___xa_recv_stash_put(Saved),
+                    {values, Gv, Ng} = xae_eval_nt_d(Guard, al_cdr(Res), Genv, D),
+                    Post = a___xa_recv_stash_take(),
+                    {values, Nsk, Nq, Stolen} = xae_recv_reconcile(Post, Saved, SkRev, Msg, Q),
                     case al_truthy(Gv) of
-                        true -> {values, [al_cdr(Res) | Body], Ng};
-                        false -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Ng, IsAdt, D)
+                        true -> {values, [al_cdr(Res) | Body], Ng, Nsk, Nq, Stolen};
+                        false -> case al_truthy(Stolen) of
+                            true -> {values, nil, Ng, Nsk, Nq, true};
+                            false -> xae_recv_match_first_arm_d(al_cdr(Pcls), Msg, Lenv, Ng, IsAdt, Nsk, Nq, D)
+                        end
                     end
                 end
             end
     end.
 
-%% Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
-% !caps: (!io !fs !net !exec !actors !jit !try)
-xae_recv_match_first_arm(Pcls, Msg, Lenv, Genv, IsAdt) ->
-    xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, xae_genv_depth(Genv)).
-
-%% Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
-xae_recv_stash_restore(Q, SkRev, Genv) ->
-    Front = case (SkRev =:= nil orelse SkRev =:= []) of
-        true -> Q;
-        false -> (lists:reverse(SkRev) ++ Q)
-    end,
-    Cur = xae_genv_stash(Genv),
-    case (Cur =:= nil orelse Cur =:= []) of
-        true -> xae_genv_with_stash(Genv, Front);
-        false -> xae_genv_with_stash(Genv, (Front ++ Cur))
-    end.
-
-%% Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
+%% Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
+%% FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_recv_match_loop_d(any(), any(), any(), any(), any(), any(), any(), any(), any(), integer()) -> any().
 xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Genv, D) ->
@@ -4477,41 +4456,53 @@ xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, SkRev, HasAfter, Abody, Lenv, Ge
         true ->
             Msg = al_car(Q),
             Nq = al_cdr(Q),
-            {values, Hit, Ng} = xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, D),
+            {values, Hit, Ng, Nsk, Nq2, Stolen} = xae_recv_match_first_arm_d(Pcls, Msg, Lenv, Genv, IsAdt, SkRev, Nq, D),
             case al_truthy(Hit) of
                 true ->
-                    Rg = xae_recv_stash_restore(Nq, SkRev, Ng),
+                    a___xa_recv_stash_put(xae_rev_append(Nsk, Nq2)),
                     case al_null(al_cdr(Hit)) of
-                        true -> {values, nil, Rg};
-                        false -> xae_eval_seq_d(al_cdr(Hit), al_car(Hit), Rg, D)
+                        true -> {values, nil, Ng};
+                        false -> xae_eval_seq_d(al_cdr(Hit), al_car(Hit), Ng, D)
                     end;
-                false -> xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Nq, [Msg | SkRev], HasAfter, Abody, Lenv, Ng, D)
+                false ->
+                    xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Nq2, case al_truthy(Stolen) of
+    true -> Nsk;
+    false -> [Msg | Nsk]
+end, HasAfter, Abody, Lenv, Ng, D)
             end;
         false ->
             {values, Got, Ng1} = xae_recv_mbox_until(Deadline, Genv),
             case (Got =:= nil orelse Got =:= []) of
                 true ->
-                    Rg_1 = xae_recv_stash_restore(nil, SkRev, Ng1),
+                    a___xa_recv_stash_put(case (SkRev =:= nil orelse SkRev =:= []) of
+    true -> nil;
+    false -> lists:reverse(SkRev)
+end),
                     case (Abody =:= nil orelse Abody =:= []) of
-                        true -> {values, nil, Rg_1};
-                        false -> xae_eval_seq_d(Abody, Lenv, Rg_1, D)
+                        true -> {values, nil, Ng1};
+                        false -> xae_eval_seq_d(Abody, Lenv, Ng1, D)
                     end;
                 false ->
                     Msg_1 = al_cdr(Got),
-                    {values, Hit_1, Ng2} = xae_recv_match_first_arm_d(Pcls, Msg_1, Lenv, Ng1, IsAdt, D),
+                    {values, Hit_1, Ng2, Nsk_1, Nq2_1, Stolen_1} = xae_recv_match_first_arm_d(Pcls, Msg_1, Lenv, Ng1, IsAdt, SkRev, nil, D),
                     case al_truthy(Hit_1) of
                         true ->
-                            Rg_2 = xae_recv_stash_restore(nil, SkRev, Ng2),
+                            a___xa_recv_stash_put(xae_rev_append(Nsk_1, Nq2_1)),
                             case al_null(al_cdr(Hit_1)) of
-                                true -> {values, nil, Rg_2};
-                                false -> xae_eval_seq_d(al_cdr(Hit_1), al_car(Hit_1), Rg_2, D)
+                                true -> {values, nil, Ng2};
+                                false -> xae_eval_seq_d(al_cdr(Hit_1), al_car(Hit_1), Ng2, D)
                             end;
-                        false -> xae_recv_match_loop_d(Pcls, IsAdt, Deadline, nil, [Msg_1 | SkRev], HasAfter, Abody, Lenv, Ng2, D)
+                        false ->
+                            xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Nq2_1, case al_truthy(Stolen_1) of
+    true -> Nsk_1;
+    false -> [Msg_1 | Nsk_1]
+end, HasAfter, Abody, Lenv, Ng2, D)
                     end
             end
     end.
 
-%% Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
+%% Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
+%% preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_recv_match_d(any(), any(), any(), integer()) -> any().
 xae_eval_recv_match_d(Clauses, Lenv, Genv, D) ->
@@ -4524,12 +4515,16 @@ xae_eval_recv_match_d(Clauses, Lenv, Genv, D) ->
     {values, Ams, Ng1} = case al_truthy(HasAfter) of
         true ->
             {values, Av, Ng0} = xae_eval_nt_d(al_car(Aspec), Lenv, Genv, D),
-            {values, xae_expect_int(Av, "recv-match :after"), Ng0};
+            Iv = xae_expect_int(Av, "recv-match :after"),
+            case al_truthy(xae_fix61p(Iv)) of
+                true -> {values, Iv, Ng0};
+                false -> xae_raise("Expected integer")
+            end;
         false -> {values, -1, Genv}
     end,
-    Deadline = case (Ams < 0) of
+    Deadline = case (not al_truthy(HasAfter)) of
         true -> -1;
-        false -> case (Ams == 0) of
+        false -> case (Ams =< 0) of
             true -> 0;
             false -> Cms = case (Ams > 1000000000) of
                 true -> 1000000000;
@@ -4542,9 +4537,8 @@ xae_eval_recv_match_d(Clauses, Lenv, Genv, D) ->
         true -> al_cdr(Aspec);
         false -> nil
     end,
-    Q = xae_genv_stash(Ng1),
-    Ng2 = xae_genv_with_stash(Ng1, nil),
-    xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, nil, HasAfter, Abody, Lenv, Ng2, D).
+    Q = a___xa_recv_stash_take(),
+    xae_recv_match_loop_d(Pcls, IsAdt, Deadline, Q, nil, HasAfter, Abody, Lenv, Ng1, D).
 
 %% Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -5006,6 +5000,10 @@ end),
         module -> xae_raise("Module error: module must be at top level");
         import -> xae_raise("Module error: import must be at top level");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
+        '__xa_b_xa-try' -> {values, ArgVals, Ng1_38} = xae_eval_args_d(Args, Lenv, Genv, D),
+        xae_dispatch_builtin_d('xa-try', ArgVals, Ng1_38, D);
+        '__xa_b_error' -> {values, ArgVals_1, Ng1_39} = xae_eval_args_d(Args, Lenv, Genv, D),
+        xae_dispatch_builtin_d(error, ArgVals_1, Ng1_39, D);
         AlCase_6 when AlCase_6 =:= fxshl; AlCase_6 =:= fxshr -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)) andalso al_null(al_cdr(al_cdr(Args))) andalso is_number(al_car(al_cdr(Args))) andalso (not al_truthy(xae_fix61p(al_car(al_cdr(Args)))))) of
             true -> xae_eval_raw_d([Hd, al_car(Args), al_mod(al_car(al_cdr(Args)), 64)], Lenv, Genv, D);
             false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
@@ -7669,6 +7667,19 @@ end | Acc])
         end
     end.
 
+%% Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+xae_mtp_call_head(S, Sc, Env) ->
+    R = xae_mtp_sym(S, Sc, Env),
+    case (is_atom(R) andalso (R =:= S) andalso (not (S =:= nil orelse S =:= []))) of
+        true ->
+            Nm = string:lowercase(al_str(S)),
+            case (al_null(maps:is_key(Nm, Sc)) andalso ((Nm =:= "xa-try") orelse (Nm =:= "error"))) of
+                true -> al_sym(("__xa_b_" ++ Nm));
+                false -> R
+            end;
+        false -> R
+    end.
+
 %% Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 xae_mtp_expr(F, Sc, Mlex, Env) ->
     case (is_tuple(F) andalso element(1, F) =:= al_vec) of
@@ -7711,7 +7722,7 @@ xae_mtp_expr(F, Sc, Mlex, Env) ->
                                                             true -> [al_car(F) | xae_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, nil)];
                                                             false -> case ((Hn =:= "if") orelse (Hn =:= "and") orelse (Hn =:= "or") orelse (Hn =:= "progn") orelse (Hn =:= "__xa_while") orelse (Hn =:= "catch-return") orelse (Hn =:= "return-val") orelse (Hn =:= "values") orelse (Hn =:= "with-arena") orelse (Hn =:= "future") orelse (Hn =:= "->>")) of
                                                                 true -> [al_car(F) | xae_mtp_list(al_cdr(F), Sc, Mlex, Env)];
-                                                                false -> [xae_mtp_sym(al_car(F), Sc, Env) | xae_mtp_list(al_cdr(F), Sc, Mlex, Env)]
+                                                                false -> [xae_mtp_call_head(al_car(F), Sc, Env) | xae_mtp_list(al_cdr(F), Sc, Mlex, Env)]
                                                             end
                                                         end
                                                     end
@@ -8589,10 +8600,10 @@ xae_pv_bad_val_sym_p(S) ->
     Low = string:lowercase(S),
     case (Low =:= "__xa_vec_lit") of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xae_pv_internal_op_p(Low) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case xae_mac_xam_pfx_p(Low) of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> case al_truthy(xae_pv_xa_pfx_p(Low)) of true -> al_null(xae_pv_licm_pfx_p(Low)); false -> nil end end end end.
 
-%% Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit).
+%% Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
 xae_pv_bad_op_head_p(S) ->
     Low = string:lowercase(S),
-    case xae_pv_internal_op_p(Low) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xae_mac_xam_pfx_p(Low) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case al_truthy(xae_pv_xa_pfx_p(Low)) of true -> (not (Low =:= "__xa_vec_lit")); false -> nil end end end.
+    case xae_pv_internal_op_p(Low) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> case xae_mac_xam_pfx_p(Low) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> case al_truthy(xae_pv_xa_pfx_p(Low)) of true -> ((not (Low =:= "__xa_vec_lit")) andalso (not (Low =:= "__xa_b_xa-try")) andalso (not (Low =:= "__xa_b_error"))); false -> nil end end end.
 
 %% Raises the compiler-parity error for forbidden internal compiler operators in user code.
 xae_pv_forbid(S) ->
@@ -9759,7 +9770,10 @@ end)) of
                     end
                 end;
                 false -> case (is_list(X) andalso X =/= []) of
-                    true -> case (is_atom(al_car(X)) andalso (string:lowercase(al_str(al_car(X))) =:= "__xa_vec_lit")) of
+                    true -> case (is_atom(al_car(X)) andalso al_truthy(begin
+    Sh = string:lowercase(al_str(al_car(X))),
+    ((Sh =:= "__xa_vec_lit") orelse (Sh =:= "__xa_b_xa-try") orelse (Sh =:= "__xa_b_error"))
+end)) of
                         true -> xae_mac_chk_out_loop([al_cdr(X) | Rem], Args, Mid, Am, Dids, Gm);
                         false -> xae_mac_chk_out_loop([al_car(X) | [al_cdr(X) | Rem]], Args, Mid, Am, Dids, Gm)
                     end;

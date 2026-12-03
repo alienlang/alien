@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 764 fns, 0 structs | 139 effectful]
+# [Alien pure view (python) | 763 fns, 0 structs | 138 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -129,10 +129,6 @@ def xae_mv_sentinel():
 # Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 def xae_future_sentinel():
     return None
-
-# Internal actor message tag sent by crashed child actors so monitors report down/error.
-def xae_crash_tag():
-    return sym("__xae_internal_actor_crash_9c4e21")
 
 # Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
 def xae_raise(msg: str) -> Any:
@@ -1369,53 +1365,29 @@ def xae_actor_entry(fn_snap, args, genv_snap, spawner_pid):
     cgenv = xae_restore_genv_loop(smap, map_keys(smap), cg4)
     fn = xae_restore_val(fn_snap, cgenv)
     res = catch_return(lambda: (lambda v, _ng: cons(xae_ok_sentinel, v))(*(xae_apply_tail(fn, args, cgenv))))
-    if (pairp(res) and al_eq(head(res), xae_err_sentinel)):
-        send(spawner_pid, [xae_crash_tag(), self()])
+    if (pairp(res) and al_eq(head(res), xae_ok_sentinel)):
+        None
+    else:
+        raise RuntimeError("actor-crash")
     return None
 
-# Rewrites a native (down pid normal) monitor message to (down pid error) if that child sent an internal crash tag.
-def xae_adjust_down_msg(msg, genv):
-    if (pairp(msg) and al_eq(head(msg), sym("down")) and pairp(tail(msg)) and pairp(tail(tail(msg))) and (tail(tail(tail(msg))) is None) and al_eq(nth(2, msg), sym("normal"))):
-        cmap = xae_genv_crashed(genv)
-        pid = head(tail(msg))
-        if (pid in cmap):
-            return ([sym("down"), pid, sym("error")], xae_genv_with_crashed(genv, map_del(cmap, pid)))
-        else:
-            return (msg, genv)
-    else:
-        return (msg, genv)
-
-# Blocking mailbox receive that intercepts internal child crash tags before delivering user messages.
+# Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 # !caps: !actors
 def xae_recv_raw_blocking(genv):
-    msg = recv()
-    if (pairp(msg) and al_eq(head(msg), xae_crash_tag()) and pairp(tail(msg))):
-        return xae_recv_raw_blocking(xae_genv_with_crashed(genv, map_put(xae_genv_crashed(genv), head(tail(msg)), True)))
-    else:
-        return xae_adjust_down_msg(msg, genv)
+    return (recv(), genv)
 
-# Timed mailbox receive that intercepts internal child crash tags and tags delivered messages as (ok . msg).
+# Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 # !caps: !actors
 def xae_recv_raw_timeout(ms, genv):
-    res = recv_timeout(ms)
-    if (res is None):
-        return (None, genv)
-    else:
-        msg = tail(res)
-        if (pairp(msg) and al_eq(head(msg), xae_crash_tag()) and pairp(tail(msg))):
-            return xae_recv_raw_timeout(ms, xae_genv_with_crashed(genv, map_put(xae_genv_crashed(genv), head(tail(msg)), True)))
-        else:
-            adj, ng = xae_adjust_down_msg(msg, genv)
-            return (cons(sym("ok"), adj), ng)
+    return (recv_timeout(ms), genv)
 
 # Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match.
 # !caps: (!io !actors)
 def xae_recv_mbox_until(deadline, genv):
     if (deadline < 0):
-        m, ng = xae_recv_raw_blocking(genv)
-        return (cons(sym("ok"), m), ng)
+        return (cons(sym("ok"), recv()), genv)
     elif al_num_eq(deadline, 0):
-        return xae_recv_raw_timeout(0, genv)
+        return (recv_timeout(0), genv)
     else:
         rem = (deadline - sys_time_ns())
         if (rem <= 0):
@@ -1423,29 +1395,21 @@ def xae_recv_mbox_until(deadline, genv):
         else:
             wms0 = al_div(rem, 1000000)
             wms = (1 if (wms0 <= 0) else wms0)
-            hit, ng = xae_recv_raw_timeout(wms, genv)
+            hit = recv_timeout(wms)
             if (hit is None):
-                return xae_recv_mbox_until(deadline, ng)
+                return xae_recv_mbox_until(deadline, genv)
             else:
-                return (hit, ng)
+                return (hit, genv)
 
-# Serves (recv) from the selective-receive stash first before blocking on the native actor mailbox.
+# Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 # !caps: !actors
 def xae_recv_loop(genv):
-    st = xae_genv_stash(genv)
-    if pairp(st):
-        return (head(st), xae_genv_with_stash(genv, tail(st)))
-    else:
-        return xae_recv_raw_blocking(genv)
+    return xae_recv_raw_blocking(genv)
 
-# Serves (recv-timeout) from the selective-receive stash first before waiting on the native mailbox.
+# Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 # !caps: !actors
 def xae_recv_timeout_loop(ms, genv):
-    st = xae_genv_stash(genv)
-    if pairp(st):
-        return (cons(sym("ok"), head(st)), xae_genv_with_stash(genv, tail(st)))
-    else:
-        return xae_recv_raw_timeout(ms, genv)
+    return xae_recv_raw_timeout(ms, genv)
 
 # Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
 def xae_max_depth(genv):
@@ -3766,11 +3730,33 @@ def xae_recv_check_pcls(pcls, genv, is_adt):
         xae_pat_check_dups(xae_norm_top_pat(al_at(head(pcls), 0), is_adt), genv, {})
         return xae_recv_check_pcls(tail(pcls), genv, is_adt)
 
-# Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
+# Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
+# duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+def xae_recv_reconcile_loop(sf, pre, cur, msg, post):
+    if (not pairp(cur)):
+        return (None, post, True)
+    elif (pairp(sf) and al_eq(head(cur), head(sf))):
+        return xae_recv_reconcile_loop(tail(sf), cons(head(cur), pre), tail(cur), msg, post)
+    elif pairp(sf):
+        return xae_recv_reconcile_loop(tail(sf), pre, cur, msg, post)
+    elif al_eq(head(cur), msg):
+        return (pre, tail(cur), None)
+    else:
+        return xae_recv_reconcile_loop(None, cons(head(cur), pre), tail(cur), msg, post)
+
+# Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
+def xae_recv_reconcile(post, saved, sk_rev, msg, q):
+    if al_eq(post, saved):
+        return (sk_rev, q, None)
+    else:
+        return xae_recv_reconcile_loop((None if (sk_rev is None) else reverse(sk_rev)), None, post, msg, post)
+
+# Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
+# host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
 # !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, d: int):
+def xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, sk_rev, q, d: int):
     if (pcls is None):
-        return (None, genv)
+        return (None, genv, sk_rev, q, None)
     else:
         sc = head(pcls)
         pat = al_at(sc, 0)
@@ -3779,66 +3765,60 @@ def xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, d: int):
         body = al_at(sc, 3)
         res = xae_match_pat(xae_norm_top_pat(pat, is_adt), msg, lenv, genv)
         if (res is None):
-            return xae_recv_match_first_arm_d(tail(pcls), msg, lenv, genv, is_adt, d)
+            return xae_recv_match_first_arm_d(tail(pcls), msg, lenv, genv, is_adt, sk_rev, q, d)
         elif (not al_truthy(hasg)):
-            return (cons(tail(res), body), genv)
+            return (cons(tail(res), body), genv, sk_rev, q, None)
         else:
+            saved = xae_rev_append(sk_rev, cons(msg, q))
+            __xa_recv_stash_put(saved)
             gv, ng = xae_eval_nt_d(guard, tail(res), genv, d)
+            post = __xa_recv_stash_take()
+            nsk, nq, stolen = xae_recv_reconcile(post, saved, sk_rev, msg, q)
             if al_truthy(gv):
-                return (cons(tail(res), body), ng)
+                return (cons(tail(res), body), ng, nsk, nq, stolen)
+            elif al_truthy(stolen):
+                return (None, ng, nsk, nq, True)
             else:
-                return xae_recv_match_first_arm_d(tail(pcls), msg, lenv, ng, is_adt, d)
+                return xae_recv_match_first_arm_d(tail(pcls), msg, lenv, ng, is_adt, nsk, nq, d)
 
-# Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
-# !caps: (!io !fs !net !exec !actors !jit !try)
-def xae_recv_match_first_arm(pcls, msg, lenv, genv, is_adt):
-    return xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, xae_genv_depth(genv))
-
-# Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
-def xae_recv_stash_restore(q, sk_rev, genv):
-    front = (q if (sk_rev is None) else append(reverse(sk_rev), q))
-    cur = xae_genv_stash(genv)
-    if (cur is None):
-        return xae_genv_with_stash(genv, front)
-    else:
-        return xae_genv_with_stash(genv, append(front, cur))
-
-# Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
+# Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
+# FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_recv_match_loop_d(pcls, is_adt, deadline, q, sk_rev, has_after, abody, lenv, genv, d: int):
     if pairp(q):
         msg = head(q)
         nq = tail(q)
-        hit, ng = xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, d)
+        hit, ng, nsk, nq2, stolen = xae_recv_match_first_arm_d(pcls, msg, lenv, genv, is_adt, sk_rev, nq, d)
         if al_truthy(hit):
-            rg = xae_recv_stash_restore(nq, sk_rev, ng)
+            __xa_recv_stash_put(xae_rev_append(nsk, nq2))
             if (tail(hit) is None):
-                return (None, rg)
+                return (None, ng)
             else:
-                return xae_eval_seq_d(tail(hit), head(hit), rg, d)
+                return xae_eval_seq_d(tail(hit), head(hit), ng, d)
         else:
-            return xae_recv_match_loop_d(pcls, is_adt, deadline, nq, cons(msg, sk_rev), has_after, abody, lenv, ng, d)
+            return xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (nsk if al_truthy(stolen) else cons(msg, nsk)), has_after, abody, lenv, ng, d)
     else:
         got, ng1 = xae_recv_mbox_until(deadline, genv)
         if (got is None):
-            rg = xae_recv_stash_restore(None, sk_rev, ng1)
+            __xa_recv_stash_put((None if (sk_rev is None) else reverse(sk_rev)))
             if (abody is None):
-                return (None, rg)
+                return (None, ng1)
             else:
-                return xae_eval_seq_d(abody, lenv, rg, d)
+                return xae_eval_seq_d(abody, lenv, ng1, d)
         else:
             msg = tail(got)
-            hit, ng2 = xae_recv_match_first_arm_d(pcls, msg, lenv, ng1, is_adt, d)
+            hit, ng2, nsk, nq2, stolen = xae_recv_match_first_arm_d(pcls, msg, lenv, ng1, is_adt, sk_rev, None, d)
             if al_truthy(hit):
-                rg = xae_recv_stash_restore(None, sk_rev, ng2)
+                __xa_recv_stash_put(xae_rev_append(nsk, nq2))
                 if (tail(hit) is None):
-                    return (None, rg)
+                    return (None, ng2)
                 else:
-                    return xae_eval_seq_d(tail(hit), head(hit), rg, d)
+                    return xae_eval_seq_d(tail(hit), head(hit), ng2, d)
             else:
-                return xae_recv_match_loop_d(pcls, is_adt, deadline, None, cons(msg, sk_rev), has_after, abody, lenv, ng2, d)
+                return xae_recv_match_loop_d(pcls, is_adt, deadline, nq2, (nsk if al_truthy(stolen) else cons(msg, nsk)), has_after, abody, lenv, ng2, d)
 
-# Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
+# Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
+# preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_recv_match_d(clauses, lenv, genv, d: int):
     parsed = xae_parse_recv_clauses_loop(clauses, None, None, None)
@@ -3847,12 +3827,11 @@ def xae_eval_recv_match_d(clauses, lenv, genv, d: int):
     aspec = al_at(parsed, 2)
     is_adt = xae_recv_match_adt_p(pcls, xae_genv_structs(genv))
     xae_recv_check_pcls(pcls, genv, is_adt)
-    ams, ng1 = ((lambda av, ng0: (xae_expect_int(av, "recv-match :after"), ng0))(*(xae_eval_nt_d(head(aspec), lenv, genv, d))) if al_truthy(has_after) else (-1, genv))
-    deadline = (-1 if (ams < 0) else (0 if al_num_eq(ams, 0) else (lambda cms: (sys_time_ns() + (cms * 1000000)))((1000000000 if (ams > 1000000000) else ams))))
+    ams, ng1 = ((lambda av, ng0: (lambda iv: ((iv, ng0) if al_truthy(xae_fix61p(iv)) else xae_raise("Expected integer")))(xae_expect_int(av, "recv-match :after")))(*(xae_eval_nt_d(head(aspec), lenv, genv, d))) if al_truthy(has_after) else (-1, genv))
+    deadline = (-1 if (not al_truthy(has_after)) else (0 if (ams <= 0) else (lambda cms: (sys_time_ns() + (cms * 1000000)))((1000000000 if (ams > 1000000000) else ams))))
     abody = (tail(aspec) if al_truthy(has_after) else None)
-    q = xae_genv_stash(ng1)
-    ng2 = xae_genv_with_stash(ng1, None)
-    return xae_recv_match_loop_d(pcls, is_adt, deadline, q, None, has_after, abody, lenv, ng2, d)
+    q = __xa_recv_stash_take()
+    return xae_recv_match_loop_d(pcls, is_adt, deadline, q, None, has_after, abody, lenv, ng1, d)
 
 # Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -4292,6 +4271,12 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_raise("Module error: import must be at top level")
     elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
         return (vec(*args), genv)
+    elif al_equal(__xar_case_k, sym("__xa_b_xa-try")):
+        arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
+        return xae_dispatch_builtin_d(sym("xa-try"), arg_vals, ng1, d)
+    elif al_equal(__xar_case_k, sym("__xa_b_error")):
+        arg_vals, ng1 = xae_eval_args_d(args, lenv, genv, d)
+        return xae_dispatch_builtin_d(sym("error"), arg_vals, ng1, d)
     elif al_equal(__xar_case_k, sym("fxshl")) or al_equal(__xar_case_k, sym("fxshr")):
         if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None) and numberp(head(tail(args))) and (not al_truthy(xae_fix61p(head(tail(args)))))):
             return xae_eval_raw_d([hd, head(args), (head(tail(args)) % 64)], lenv, genv, d)
@@ -6575,6 +6560,18 @@ def xae_mtp_match_cls(cls, isrecv, sc, mlex, env, acc):
         cl = head(cls)
         return xae_mtp_match_cls(tail(cls), isrecv, sc, mlex, env, cons((xae_mtp_hole(cl, mlex, env) if al_truthy(xae_mtp_hole_p(cl)) else (cl if (pairp(cl) is None) else (cons([head(head(cl)), xae_mtp_sub(nth(1, head(cl)), sc, mlex, env)], xae_mtp_list(tail(cl), sc, mlex, env)) if (al_truthy(isrecv) and pairp(head(cl)) and symbolp(head(head(cl))) and al_equal(string_downcase(str(head(head(cl)))), ":after") and pairp(tail(head(cl)))) else (cons(xae_mtp_opaque(head(cl), mlex, env), xae_mtp_list(tail(cl), xae_mtp_pat_syms([head(cl)], sc), mlex, env)) if al_truthy(xae_mtp_pat_has_hole([head(cl)])) else (lambda pr: cons(head(pr), xae_mtp_list(tail(cl), tail(pr), mlex, env)))(xae_mod_pat_eval(head(cl), None, env, sc)))))), acc))
 
+# Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+def xae_mtp_call_head(s, sc, env):
+    r = xae_mtp_sym(s, sc, env)
+    if (symbolp(r) and al_eq(r, s) and (not (s is None))):
+        nm = string_downcase(str(s))
+        if ((al_bool((nm in sc)) is None) and (al_equal(nm, "xa-try") or al_equal(nm, "error"))):
+            return string_to_symbol(("__xa_b_" + nm))
+        else:
+            return r
+    else:
+        return r
+
 # Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 def xae_mtp_expr(f, sc, mlex, env):
     if vecp(f):
@@ -6619,7 +6616,7 @@ def xae_mtp_expr(f, sc, mlex, env):
         elif (al_equal(hn, "if") or al_equal(hn, "and") or al_equal(hn, "or") or al_equal(hn, "progn") or al_equal(hn, "__xa_while") or al_equal(hn, "catch-return") or al_equal(hn, "return-val") or al_equal(hn, "values") or al_equal(hn, "with-arena") or al_equal(hn, "future") or al_equal(hn, "->>")):
             return cons(head(f), xae_mtp_list(tail(f), sc, mlex, env))
         else:
-            return cons(xae_mtp_sym(head(f), sc, env), xae_mtp_list(tail(f), sc, mlex, env))
+            return cons(xae_mtp_call_head(head(f), sc, env), xae_mtp_list(tail(f), sc, mlex, env))
 
 # names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
 def xae_mtp_def_names(stk, sc):
@@ -7282,10 +7279,10 @@ def xae_pv_bad_val_sym_p(s):
     low = string_downcase(s)
     return (True if al_equal(low, "__xa_vec_lit") else al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: (al_bool((xae_pv_licm_pfx_p(low) is None)) if al_truthy(xae_pv_xa_pfx_p(low)) else None))))
 
-# Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit).
+# Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
 def xae_pv_bad_op_head_p(s):
     low = string_downcase(s)
-    return al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: (al_bool((not al_equal(low, "__xa_vec_lit"))) if al_truthy(xae_pv_xa_pfx_p(low)) else None)))
+    return al_or(xae_pv_internal_op_p(low), lambda: al_or(xae_mac_xam_pfx_p(low), lambda: ((al_bool((not al_equal(low, "__xa_vec_lit"))) and (al_bool((not al_equal(low, "__xa_b_xa-try"))) and al_bool((not al_equal(low, "__xa_b_error"))))) if al_truthy(xae_pv_xa_pfx_p(low)) else None)))
 
 # Raises the compiler-parity error for forbidden internal compiler operators in user code.
 def xae_pv_forbid(s):
@@ -8143,7 +8140,7 @@ def xae_mac_chk_out_loop(stk: list[Any], args, mid, am, dids: XaeStrList, gm: di
             else:
                 return xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
         elif pairp(x):
-            if (symbolp(head(x)) and al_equal(string_downcase(str(head(x))), "__xa_vec_lit")):
+            if (symbolp(head(x)) and al_truthy((lambda sh: (al_equal(sh, "__xa_vec_lit") or (al_equal(sh, "__xa_b_xa-try") or al_equal(sh, "__xa_b_error"))))(string_downcase(str(head(x)))))):
                 return xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             else:
                 return xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)

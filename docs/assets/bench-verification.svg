@@ -14,7 +14,7 @@
   <text x="256.0" y="132.0" text-anchor="end" font-size="11" font-weight="700" fill="#0f766e">101 LOC</text>
   <rect x="36.0" y="138.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="138.0" width="43.2" height="11.0" rx="3" fill="#0f766e"/>
-  <text x="36.0" y="162.0" font-size="9.5" fill="#57606a">3.5 ms mechanical AST extraction (968 LOC)</text>
+  <text x="36.0" y="162.0" font-size="9.5" fill="#57606a">6.3 ms mechanical AST extraction (1,013 LOC)</text>
   <text x="36.0" y="202.0" font-size="11" font-weight="600" fill="#57606a">C11 Machine Model</text>
   <text x="256.0" y="202.0" text-anchor="end" font-size="11" font-weight="700" fill="#1f2328">514 LOC</text>
   <rect x="36.0" y="208.0" width="220.0" height="11.0" rx="3" fill="#eaeef2"/>
@@ -67,5 +67,5 @@
   <rect x="22" y="316.0" width="776" height="52.0" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="34" y="336.0" font-size="10.2" fill="#57606a"><tspan font-weight="700" fill="#0f766e">Alien: Immutable + Pure-by-default + GC + Lean 4</tspan>  ·  Erlang: Immutable + GC, no static purity/Lean</text>
   <text x="34" y="355.0" font-size="10" fill="#57606a">Go / Python: GC, mutable  ·  Rust: Manual ownership + unsafe/FFI  ·  C11: Manual memory + 715 ptrs + 230 UB</text>
-  <text x="22" y="388" font-size="10" fill="#6e7781">Source: bench/verify/verif_results.json · +504 formal security/compiler theorems (0 sorry, 0 sorryAx)</text>
+  <text x="22" y="388" font-size="10" fill="#6e7781">Source: bench/verify/verif_results.json · +512 formal security/compiler theorems (0 sorry, 0 sorryAx)</text>
 </svg>

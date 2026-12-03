@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 791 fns, 0 structs | 58 effectful]
+# [Alien pure view (python) | 794 fns, 0 structs | 58 effectful]
 # effects: sys-exec=6, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -6415,6 +6415,70 @@ def xal_match_has_unsafe_nested_catchall_p(clauses, tenv, marks):
             else:
                 return xal_match_has_unsafe_nested_catchall_p(tail(clauses), tenv, xal_pat_mark_nested_ctors(pat, tenv, marks))
 
+# Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
+def xal_eta_field_kinds(ftypes, tp_env, tenv, acc):
+    if (ftypes is None):
+        return cons(True, reverse(acc))
+    else:
+        fk = xal_field_type_kind_in(head(ftypes), tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv))
+        if (fk is None):
+            return cons(None, None)
+        else:
+            return xal_eta_field_kinds(tail(ftypes), tp_env, tenv, cons(fk, acc))
+
+# Check that every constructor sub-pattern is `_` or a variable symbol (no nested constructors/literals), returning
+# Lean binder identifiers (generating `__xal_rc<idx>` for `_`).
+def xal_eta_flat_binders(args, idx, vmap, acc):
+    if (args is None):
+        return cons(True, reverse(acc))
+    else:
+        a = head(args)
+        if al_eq(a, sym("_")):
+            return xal_eta_flat_binders(tail(args), al_wrap((idx + 1)), vmap, cons(("__xal_rc" + str(idx)), acc))
+        elif (symbolp(a) and (not (a is None)) and (not al_eq(a, True)) and (not al_eq(a, sym("else"))) and (not ((not (vmap is None)) and (a in vmap) and (al_at(vmap.get(a), 2) is None)))):
+            return xal_eta_flat_binders(tail(args), al_wrap((idx + 1)), vmap, cons(xal_lean_var(a), acc))
+        else:
+            return cons(None, None)
+
+# When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
+# / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
+# constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
+def xal_typed_match_ctor_eta(pat, body, scrut_str, bk, ret_k, tenv):
+    if (not (pairp(bk) and al_truthy(xaln_tag_p(bk, sym("data"))) and pairp(ret_k) and al_truthy(xaln_tag_p(ret_k, sym("data"))) and al_eq(head(tail(bk)), head(tail(ret_k))) and (not al_equal(bk, ret_k)) and pairp(body) and (tail(body) is None) and symbolp(head(body)) and al_equal(xal_lean_var(head(body)), scrut_str))):
+        return None
+    else:
+        vmap = xal_tenv_vmap(tenv)
+        hd = (head(pat) if (pairp(pat) and al_truthy(xal_proper_list_p(pat)) and symbolp(head(pat))) else (pat if (symbolp(pat) and (not (pat is None))) else None))
+        args = (tail(pat) if pairp(pat) else None)
+        if ((hd is None) or (vmap is None) or (not (hd in vmap))):
+            return None
+        else:
+            vi = vmap.get(hd)
+            tname = al_at(vi, 0)
+            vname = al_at(vi, 1)
+            fields = al_at(vi, 2)
+            ftypes = al_at(vi, 3)
+            tps = al_at(vi, 4)
+            if (not (al_eq(tname, head(tail(bk))) and al_num_eq(xal_proper_list_len(args), xal_proper_list_len(fields)))):
+                return None
+            else:
+                tp_b = xal_make_tp_env(tps, xal_kind_targs(bk), {})
+                tp_r = xal_make_tp_env(tps, xal_kind_targs(ret_k), {})
+                fkb = xal_eta_field_kinds(ftypes, tp_b, tenv, None)
+                fkr = xal_eta_field_kinds(ftypes, tp_r, tenv, None)
+                bnds = xal_eta_flat_binders(args, 0, vmap, None)
+                if (not (al_truthy(head(fkb)) and al_truthy(head(fkr)) and al_equal(tail(fkb), tail(fkr)) and al_truthy(head(bnds)))):
+                    return None
+                else:
+                    vn = xal_lean_variant_ident(vname)
+                    tn = xal_lean_type_ident(tname)
+                    cname = (tn + "." + vn)
+                    bs = tail(bnds)
+                    pstr = (("." + vn) if (bs is None) else ("." + vn + " " + xal_join(bs, " ")))
+                    app = (cname if (bs is None) else (cname + " " + xal_join(bs, " ")))
+                    bstr = ("(" + app + " : " + xal_kind_lean_type(ret_k) + ")")
+                    return cons(pstr, bstr)
+
 # Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
 def xal_typed_match_clauses_with(clauses, scrut_str, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild):
     bk = xal_strip_utd(sk)
@@ -6446,7 +6510,7 @@ def xal_typed_match_clauses_with(clauses, scrut_str, sk, vt, tsigs, tenv, ret_k,
                 if ((al_truthy(is_or_t_else) and pairp(bk) and al_truthy(xaln_tag_p(bk, sym("data")))) or (al_truthy(xal_utd_p(sk)) and pairp(bk) and (al_truthy(xaln_tag_p(bk, sym("data"))) or al_truthy(xaln_tag_p(bk, sym("struct")))) and al_truthy(xal_pat_catch_all_like_p(pat, tenv)))):
                     return cons(None, None)
                 else:
-                    return xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, al_bool((not al_truthy(from_or))), is_last)))(), (lambda pstr: (lambda vt1: (lambda irref: ((lambda br: (lambda jk: (cons(None, None) if (jk is None) else (lambda rk: (lambda arm: (lambda is_wild_cov: (lambda cv: (lambda sc2: (lambda syc2: (lambda su2: xal_typed_match_clauses_with(tail(clauses), scrut_str, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (cov_wild if al_truthy(cov_wild) else is_wild_cov), syc2, (syn_wild if al_truthy(syn_wild) else is_wild_cov)))((seen_ung if (cv is None) else cons(cons(cv, item), seen_ung))))((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True))))((seen_ctors if (cv is None) else map_put(seen_ctors, cv, True))))((xal_pat_bool_lit(pat) if al_eq(bk, sym("bool")) else (None if (al_eq(pat, True) and pairp(bk) and al_eq(head(bk), sym("data"))) else xal_pat_top_ctor_covered(pat, tenv)))))((irref if al_truthy(irref) else (al_bool((not al_truthy(from_or))) and (al_eq(pat, True) and (pairp(bk) and al_eq(head(bk), sym("data"))))))))(("| " + pstr + " => " + tail(br))))(jk)))((None if (br is None) else (head(br) if (ret_k is None) else xal_kind_join(ret_k, head(br))))))(xal_typed_progn(body, vt1, tsigs, tenv, ret_k)) if (hasg is None) else (lambda gr: (lambda vt_body: (lambda br: (lambda jk: (cons(None, None) if ((not al_truthy(xal_boolish_p(gr))) or (jk is None)) else (lambda rk: (cons(None, None) if (tail(clauses) is None) else (lambda vt_rem: (lambda rem0: (lambda rem_cls: (lambda rcr0: (cons(None, None) if (head(rcr0) is None) else (lambda rcr: (lambda rem_str: (lambda garm: (lambda cv: (lambda syc2: (lambda is_wild_syn: (lambda all_syn: (lambda acc2: cons(head(rcr0), reverse(acc2)))((cons(garm, acc) if al_truthy(all_syn) else cons(("| _ => " + rem_str), cons(garm, acc)))))(xal_match_cov_complete_p(bk, syc2, (syn_wild if al_truthy(syn_wild) else is_wild_syn), tenv)))((irref if al_truthy(irref) else (al_bool((not al_truthy(from_or))) and (al_eq(pat, True) and (pairp(bk) and al_eq(head(bk), sym("data"))))))))((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True))))((xal_pat_bool_lit(pat) if al_eq(bk, sym("bool")) else (None if (al_eq(pat, True) and pairp(bk) and al_eq(head(bk), sym("data"))) else xal_pat_top_ctor_covered(pat, tenv)))))(("| " + pstr + " => (if _h_wg : " + tail(gr) + " then " + tail(br) + " else " + rem_str + ")")))(("(match " + scrut_str + " with " + xal_join(rcr, " ") + ")")))(tail(rcr0))))(xal_typed_match_clauses_with(rem_cls, scrut_str, sk, vt_rem, tsigs, tenv, rk, None, {}, None, None, {}, None)))(((lambda rct: xal_append_fast(xal_filter_missing_unguarded(reverse(seen_ung), rct, None), rem0))(xal_clauses_collect_top_ctors(rem0, tenv, {})) if (pairp(bk) and al_eq(head(bk), sym("data")) and (not al_truthy(xal_clauses_have_fallback_p(rem0, tenv)))) else rem0)))(tail(clauses)))((xal_vt_add_nz_from_pred([sym("not"), guard], vt) if al_truthy(irref) else vt))))(jk)))((None if (br is None) else (head(br) if (ret_k is None) else xal_kind_join(ret_k, head(br))))))(xal_typed_progn(body, vt_body, tsigs, tenv, ret_k)))(xal_vt_add_nz_from_pred(guard, vt1)))(xal_typed_expr(guard, vt1, tsigs, tenv, True, sym("bool")))))((None if al_truthy(is_or_t_else) else xal_pat_irrefutable_p(pat, tenv))))(al_at(pinfo, 1)))(al_at(pinfo, 0)))
+                    return xal_let_ok_or(xal_fail_cons, (pinfo(xal_typed_match_pat(pat, sk, vt, tenv, al_bool((not al_truthy(from_or))), is_last)))(), (lambda pstr: (lambda vt1: (lambda irref: ((lambda eta: (lambda pstr_use: (lambda br: (lambda jk: (cons(None, None) if (jk is None) else (lambda rk: (lambda arm: (lambda is_wild_cov: (lambda cv: (lambda sc2: (lambda syc2: (lambda su2: xal_typed_match_clauses_with(tail(clauses), scrut_str, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (cov_wild if al_truthy(cov_wild) else is_wild_cov), syc2, (syn_wild if al_truthy(syn_wild) else is_wild_cov)))((seen_ung if (cv is None) else cons(cons(cv, item), seen_ung))))((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True))))((seen_ctors if (cv is None) else map_put(seen_ctors, cv, True))))((xal_pat_bool_lit(pat) if al_eq(bk, sym("bool")) else (None if (al_eq(pat, True) and pairp(bk) and al_eq(head(bk), sym("data"))) else xal_pat_top_ctor_covered(pat, tenv)))))((irref if al_truthy(irref) else (al_bool((not al_truthy(from_or))) and (al_eq(pat, True) and (pairp(bk) and al_eq(head(bk), sym("data"))))))))(("| " + pstr_use + " => " + tail(br))))(jk)))((None if (br is None) else (head(br) if (ret_k is None) else xal_kind_join(ret_k, head(br))))))((xal_typed_progn(body, vt1, tsigs, tenv, ret_k) if (eta is None) else cons(ret_k, tail(eta)))))((pstr if (eta is None) else head(eta))))(xal_typed_match_ctor_eta(pat, body, scrut_str, bk, ret_k, tenv)) if (hasg is None) else (lambda gr: (lambda vt_body: (lambda br: (lambda jk: (cons(None, None) if ((not al_truthy(xal_boolish_p(gr))) or (jk is None)) else (lambda rk: (cons(None, None) if (tail(clauses) is None) else (lambda vt_rem: (lambda rem0: (lambda rem_cls: (lambda rcr0: (cons(None, None) if (head(rcr0) is None) else (lambda rcr: (lambda rem_str: (lambda garm: (lambda cv: (lambda syc2: (lambda is_wild_syn: (lambda all_syn: (lambda acc2: cons(head(rcr0), reverse(acc2)))((cons(garm, acc) if al_truthy(all_syn) else cons(("| _ => " + rem_str), cons(garm, acc)))))(xal_match_cov_complete_p(bk, syc2, (syn_wild if al_truthy(syn_wild) else is_wild_syn), tenv)))((irref if al_truthy(irref) else (al_bool((not al_truthy(from_or))) and (al_eq(pat, True) and (pairp(bk) and al_eq(head(bk), sym("data"))))))))((syn_ctors if (cv is None) else map_put(syn_ctors, cv, True))))((xal_pat_bool_lit(pat) if al_eq(bk, sym("bool")) else (None if (al_eq(pat, True) and pairp(bk) and al_eq(head(bk), sym("data"))) else xal_pat_top_ctor_covered(pat, tenv)))))(("| " + pstr + " => (if _h_wg : " + tail(gr) + " then " + tail(br) + " else " + rem_str + ")")))(("(match " + scrut_str + " with " + xal_join(rcr, " ") + ")")))(tail(rcr0))))(xal_typed_match_clauses_with(rem_cls, scrut_str, sk, vt_rem, tsigs, tenv, rk, None, {}, None, None, {}, None)))(((lambda rct: xal_append_fast(xal_filter_missing_unguarded(reverse(seen_ung), rct, None), rem0))(xal_clauses_collect_top_ctors(rem0, tenv, {})) if (pairp(bk) and al_eq(head(bk), sym("data")) and (not al_truthy(xal_clauses_have_fallback_p(rem0, tenv)))) else rem0)))(tail(clauses)))((xal_vt_add_nz_from_pred([sym("not"), guard], vt) if al_truthy(irref) else vt))))(jk)))((None if (br is None) else (head(br) if (ret_k is None) else xal_kind_join(ret_k, head(br))))))(xal_typed_progn(body, vt_body, tsigs, tenv, ret_k)))(xal_vt_add_nz_from_pred(guard, vt1)))(xal_typed_expr(guard, vt1, tsigs, tenv, True, sym("bool")))))((None if al_truthy(is_or_t_else) else xal_pat_irrefutable_p(pat, tenv))))(al_at(pinfo, 1)))(al_at(pinfo, 0)))
 
 # Translates a typed `match` expression into Lean `match`, binding non-symbol scrutinees once in `__xal_tm`.
 def xal_typed_match(scrut, clauses, vt, tsigs, tenv, expected_k):

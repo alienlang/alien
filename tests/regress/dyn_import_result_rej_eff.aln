@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; X5 soundness: passing an effectful closure (directly or via captured indirect call) to a pure
+;; higher-order combinator without !dyn must still be rejected.
+(module res_x5_bad
+  (export Option None Some option-map)
+  (data (Option a) (None) (Some (val a)))
+  (def (option-map a b) ((o (Option a)) (f (fn (a) b))) -> (Option b)
+    (match o ((None) (None)) ((Some v) (Some (f v))))))
+
+(import res_x5_bad)
+
+(def main () (!io !dyn)
+  (let ((eff (lambda (x) (print x) x)))
+    (option-map (Some 1) (lambda (x) (funcall eff x)))))

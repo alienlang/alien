@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 764 fns, 0 structs | 139 effectful]
+// [Alien pure view (go) | 763 fns, 0 structs | 138 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -249,11 +249,6 @@ func xaeMvSentinel() any {
 // Unforgeable vector-slot-0 marker identifying interpreted future thunks.
 func xaeFutureSentinel() any {
 	return nil
-}
-
-// Internal actor message tag sent by crashed child actors so monitors report down/error.
-func xaeCrashTag() any {
-	return alSym("__xae_internal_actor_crash_9c4e21")
 }
 
 // Unwinds evaluation to the enclosing evaluator boundary with an error envelope.
@@ -1757,63 +1752,33 @@ func xaeActorEntry(fnSnap any, args any, genvSnap any, spawnerPid any) any {
 	v, _ng := xaeApplyTail(fn, args, cgenv)
 	return alCons(xaeOkSentinel, v)
 })
-	if (pairp(res) && alEq(alHead(res), xaeErrSentinel)) {
-		send(spawnerPid, []any{xaeCrashTag(), self()})
+	if (pairp(res) && alEq(alHead(res), xaeOkSentinel)) {
+		_ = nil
+	} else {
+		panic("actor-crash")
 	}
 	return nil
 }
 
-// Rewrites a native (down pid normal) monitor message to (down pid error) if that child sent an internal crash tag.
-func xaeAdjustDownMsg(msg any, genv any) (any, any) {
-	if (pairp(msg) && alEq(alHead(msg), alSym("down")) && pairp(alTail(msg)) && pairp(alTail(alTail(msg))) && (alTail(alTail(alTail(msg))) == nil) && alEq(nth(2, msg), alSym("normal"))) {
-		cmap := xaeGenvCrashed(genv)
-		pid := alHead(alTail(msg))
-		if alHas(cmap, pid) {
-			return []any{alSym("down"), pid, alSym("error")}, xaeGenvWithCrashed(genv, alDel(cmap, pid))
-		} else {
-			return msg, genv
-		}
-	} else {
-		return msg, genv
-	}
-}
-
-// Blocking mailbox receive that intercepts internal child crash tags before delivering user messages.
+// Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 // !caps: !actors
-func xaeRecvRawBlocking(genv any) any {
-	msg := recv()
-	if (pairp(msg) && alEq(alHead(msg), xaeCrashTag()) && pairp(alTail(msg))) {
-		return xaeRecvRawBlocking(xaeGenvWithCrashed(genv, alPut(xaeGenvCrashed(genv), alHead(alTail(msg)), true)))
-	} else {
-		return xaeAdjustDownMsg(msg, genv)
-	}
+func xaeRecvRawBlocking(genv any) (any, any) {
+	return recv(), genv
 }
 
-// Timed mailbox receive that intercepts internal child crash tags and tags delivered messages as (ok . msg).
+// Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox.
 // !caps: !actors
 func xaeRecvRawTimeout(ms any, genv any) (any, any) {
-	res := recvTimeout(ms)
-	if (res == nil) {
-		return nil, genv
-	} else {
-		msg := alTail(res)
-		if (pairp(msg) && alEq(alHead(msg), xaeCrashTag()) && pairp(alTail(msg))) {
-			return xaeRecvRawTimeout(ms, xaeGenvWithCrashed(genv, alPut(xaeGenvCrashed(genv), alHead(alTail(msg)), true)))
-		} else {
-			adj, ng := xaeAdjustDownMsg(msg, genv)
-			return alCons(alSym("ok"), adj), ng
-		}
-	}
+	return recvTimeout(ms), genv
 }
 
 // Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match.
 // !caps: (!io !actors)
 func xaeRecvMboxUntil(deadline any, genv any) any {
 	if (deadline < 0) {
-		m, ng := xaeRecvRawBlocking(genv)
-		return alValues(alCons(alSym("ok"), m), ng)
+		return alValues(alCons(alSym("ok"), recv()), genv)
 	} else if (deadline == 0) {
-		return xaeRecvRawTimeout(0, genv)
+		return alValues(recvTimeout(0), genv)
 	} else {
 		rem := (deadline - sysTimeNs())
 		if (rem <= 0) {
@@ -1821,36 +1786,26 @@ func xaeRecvMboxUntil(deadline any, genv any) any {
 		} else {
 			wms0 := alDiv(rem, 1000000)
 			wms := func() any { if (wms0 <= 0) { return 1 }; return wms0 }()
-			hit, ng := xaeRecvRawTimeout(wms, genv)
+			hit := recvTimeout(wms)
 			if (hit == nil) {
-				return xaeRecvMboxUntil(deadline, ng)
+				return xaeRecvMboxUntil(deadline, genv)
 			} else {
-				return alValues(hit, ng)
+				return alValues(hit, genv)
 			}
 		}
 	}
 }
 
-// Serves (recv) from the selective-receive stash first before blocking on the native actor mailbox.
+// Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 // !caps: !actors
-func xaeRecvLoop(genv any) (any, any) {
-	st := xaeGenvStash(genv)
-	if pairp(st) {
-		return alHead(st), xaeGenvWithStash(genv, alTail(st))
-	} else {
-		return xaeRecvRawBlocking(genv)
-	}
+func xaeRecvLoop(genv any) any {
+	return xaeRecvRawBlocking(genv)
 }
 
-// Serves (recv-timeout) from the selective-receive stash first before waiting on the native mailbox.
+// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
 // !caps: !actors
-func xaeRecvTimeoutLoop(ms any, genv any) (any, any) {
-	st := xaeGenvStash(genv)
-	if pairp(st) {
-		return alCons(alSym("ok"), alHead(st)), xaeGenvWithStash(genv, alTail(st))
-	} else {
-		return xaeRecvRawTimeout(ms, genv)
-	}
+func xaeRecvTimeoutLoop(ms any, genv any) any {
+	return xaeRecvRawTimeout(ms, genv)
 }
 
 // Returns the non-tail recursion ceiling (lower in child actor threads with smaller OS stacks).
@@ -4656,11 +4611,37 @@ func xaeRecvCheckPcls(pcls any, genv any, isAdt any) any {
 	}
 }
 
-// Tries recv-match arms and their :when guards against one message using unboxed depth `d`.
+// Reconciles host TLS[65480] after a :when guard touched the mailbox, matching the skipped prefix first so
+// duplicate eq messages preserve exact FIFO order and consumed peeked messages are flagged stolen.
+func xaeRecvReconcileLoop(sf any, pre any, cur any, msg any, post any) any {
+	if (!pairp(cur)) {
+		return alValues(nil, post, true)
+	} else if (pairp(sf) && alEq(alHead(cur), alHead(sf))) {
+		return xaeRecvReconcileLoop(alTail(sf), alCons(alHead(cur), pre), alTail(cur), msg, post)
+	} else if pairp(sf) {
+		return xaeRecvReconcileLoop(alTail(sf), pre, cur, msg, post)
+	} else if alEq(alHead(cur), msg) {
+		return alValues(pre, alTail(cur), nil)
+	} else {
+		return xaeRecvReconcileLoop(nil, alCons(alHead(cur), pre), alTail(cur), msg, post)
+	}
+}
+
+// Reconciles post-guard host stash against the pre-guard snapshot with an O(1) fast path when unchanged.
+func xaeRecvReconcile(post any, saved any, skRev any, msg any, q any) (any, any, any) {
+	if alEq(post, saved) {
+		return skRev, q, nil
+	} else {
+		return xaeRecvReconcileLoop(func() any { if (skRev == nil) { return nil }; return reverse(skRev) }(), nil, post, msg, post)
+	}
+}
+
+// Tries recv-match arms and their :when guards against one message using unboxed depth `d`, preserving
+// host TLS[65480] FIFO stash across guard unwinds and threading genv updates across falsy guards.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeRecvMatchFirstArmD(pcls any, msg any, lenv any, genv any, isAdt any, d int64) (any, any) {
+func xaeRecvMatchFirstArmD(pcls any, msg any, lenv any, genv any, isAdt any, skRev any, q any, d int64) (any, any, any, any, any) {
 	if (pcls == nil) {
-		return nil, genv
+		return nil, genv, skRev, q, nil
 	} else {
 		sc := alHead(pcls)
 		pat := alAt(sc, 0)
@@ -4669,81 +4650,72 @@ func xaeRecvMatchFirstArmD(pcls any, msg any, lenv any, genv any, isAdt any, d i
 		body := alAt(sc, 3)
 		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), msg, lenv, genv)
 		if (res == nil) {
-			return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, genv, isAdt, d)
+			return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, genv, isAdt, skRev, q, d)
 		} else if (!alTruthy(hasg)) {
-			return alCons(alTail(res), body), genv
+			return alCons(alTail(res), body), genv, skRev, q, nil
 		} else {
+			saved := xaeRevAppend(skRev, alCons(msg, q))
+			__xa_recv_stash_put(saved)
 			gv, ng := xaeEvalNtD(guard, alTail(res), genv, d)
+			post := __xa_recv_stash_take()
+			nsk, nq, stolen := xaeRecvReconcile(post, saved, skRev, msg, q)
 			if alTruthy(gv) {
-				return alCons(alTail(res), body), ng
+				return alCons(alTail(res), body), ng, nsk, nq, stolen
+			} else if alTruthy(stolen) {
+				return nil, ng, nsk, nq, true
 			} else {
-				return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, ng, isAdt, d)
+				return xaeRecvMatchFirstArmD(alTail(pcls), msg, lenv, ng, isAdt, nsk, nq, d)
 			}
 		}
 	}
 }
 
-// Tries recv-match arms and their :when guards against one message, returning the winning (lenv . body) pair.
-// !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeRecvMatchFirstArm(pcls any, msg any, lenv any, genv any, isAdt any) any {
-	return xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, xaeGenvDepth(genv))
-}
-
-// Prepends skipped unmatched messages ahead of any existing stash to preserve FIFO actor mailbox order.
-func xaeRecvStashRestore(q any, skRev any, genv any) any {
-	front := func() any { if (skRev == nil) { return q }; return append(reverse(skRev), q) }()
-	cur := xaeGenvStash(genv)
-	if (cur == nil) {
-		return xaeGenvWithStash(genv, front)
-	} else {
-		return xaeGenvWithStash(genv, append(front, cur))
-	}
-}
-
-// Scans stashed then newly arriving mailbox messages with explicit depth `d`, preserving tail-call optimization for matched bodies.
+// Scans host TLS[65480] stashed then newly arriving mailbox messages with explicit depth `d`, preserving
+// FIFO stash across xa-try/catch-return/guard unwinds and tail-call optimization for matched bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeRecvMatchLoopD(pcls any, isAdt any, deadline any, q any, skRev any, hasAfter any, abody any, lenv any, genv any, d int64) (any, any) {
 	if pairp(q) {
 		msg := alHead(q)
 		nq := alTail(q)
-		hit, ng := xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, d)
+		hit, ng, nsk, nq2, stolen := xaeRecvMatchFirstArmD(pcls, msg, lenv, genv, isAdt, skRev, nq, d)
 		if alTruthy(hit) {
-			rg := xaeRecvStashRestore(nq, skRev, ng)
+			__xa_recv_stash_put(xaeRevAppend(nsk, nq2))
 			if (alTail(hit) == nil) {
-				return nil, rg
+				return nil, ng
 			} else {
-				return xaeEvalSeqD(alTail(hit), alHead(hit), rg, d)
+				return xaeEvalSeqD(alTail(hit), alHead(hit), ng, d)
 			}
 		} else {
-			return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq, alCons(msg, skRev), hasAfter, abody, lenv, ng, d)
+			return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(), hasAfter, abody, lenv, ng, d)
 		}
 	} else {
 		got, ng1 := xaeRecvMboxUntil(deadline, genv)
 		if (got == nil) {
-			rg := xaeRecvStashRestore(nil, skRev, ng1)
+			__xa_recv_stash_put(func() any { if (skRev == nil) { return nil }; return reverse(skRev) }())
 			if (abody == nil) {
-				return nil, rg
+				return nil, ng1
 			} else {
-				return xaeEvalSeqD(abody, lenv, rg, d)
+				return xaeEvalSeqD(abody, lenv, ng1, d)
 			}
 		} else {
 			msg := alTail(got)
-			hit, ng2 := xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, d)
+			hit, ng2, nsk, nq2, stolen := xaeRecvMatchFirstArmD(pcls, msg, lenv, ng1, isAdt, skRev, nil, d)
 			if alTruthy(hit) {
-				rg := xaeRecvStashRestore(nil, skRev, ng2)
+				__xa_recv_stash_put(xaeRevAppend(nsk, nq2))
 				if (alTail(hit) == nil) {
-					return nil, rg
+					return nil, ng2
 				} else {
-					return xaeEvalSeqD(alTail(hit), alHead(hit), rg, d)
+					return xaeEvalSeqD(alTail(hit), alHead(hit), ng2, d)
 				}
 			} else {
-				return xaeRecvMatchLoopD(pcls, isAdt, deadline, nil, alCons(msg, skRev), hasAfter, abody, lenv, ng2, d)
+				return xaeRecvMatchLoopD(pcls, isAdt, deadline, nq2, func() any { if alTruthy(stolen) { return nsk }; return alCons(msg, nsk) }(), hasAfter, abody, lenv, ng2, d)
 			}
 		}
 	}
 }
 
-// Evaluates selective actor receive (recv-match ...) with explicit depth `d`, preserving tail-call optimization for arm bodies.
+// Evaluates selective actor receive (recv-match ...) with explicit depth `d`, host TLS[65480] stash
+// preservation across unwinds, fixnum :after timeout parity, and TCO for arm bodies.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalRecvMatchD(clauses any, lenv any, genv any, d int64) any {
 	parsed := xaeParseRecvClausesLoop(clauses, nil, nil, nil)
@@ -4755,15 +4727,20 @@ func xaeEvalRecvMatchD(clauses any, lenv any, genv any, d int64) any {
 	ams, ng1 := func() any {
 	if alTruthy(hasAfter) {
 		av, ng0 := xaeEvalNtD(alHead(aspec), lenv, genv, d)
-		return alValues(xaeExpectInt(av, "recv-match :after"), ng0)
+		iv := xaeExpectInt(av, "recv-match :after")
+		if alTruthy(xaeFix61p(iv)) {
+			return alValues(iv, ng0)
+		} else {
+			return xaeRaise("Expected integer")
+		}
 	} else {
 		return alValues(-1, genv)
 	}
 }()
 	deadline := func() any {
-	if (ams < 0) {
+	if (!alTruthy(hasAfter)) {
 		return -1
-	} else if (ams == 0) {
+	} else if (ams <= 0) {
 		return 0
 	} else {
 		cms := func() any { if (ams > 1000000000) { return 1000000000 }; return ams }()
@@ -4771,9 +4748,8 @@ func xaeEvalRecvMatchD(clauses any, lenv any, genv any, d int64) any {
 	}
 }()
 	abody := func() any { if alTruthy(hasAfter) { return alTail(aspec) }; return nil }()
-	q := xaeGenvStash(ng1)
-	ng2 := xaeGenvWithStash(ng1, nil)
-	return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, nil, hasAfter, abody, lenv, ng2, d)
+	q := __xa_recv_stash_take()
+	return xaeRecvMatchLoopD(pcls, isAdt, deadline, q, nil, hasAfter, abody, lenv, ng1, d)
 }
 
 // Evaluates selective actor receive (recv-match ...) with pattern guards, mailbox stashing, and bounded timeouts.
@@ -5282,6 +5258,12 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeRaise("Module error: import must be at top level")
 	case alSym("__xa_vec_lit"):
 		return alValues(alApply(vec, args), genv)
+	case alSym("__xa_b_xa-try"):
+		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+		return xaeDispatchBuiltinD(alSym("xa-try"), argVals, ng1, d)
+	case alSym("__xa_b_error"):
+		argVals, ng1 := xaeEvalArgsD(args, lenv, genv, d)
+		return xaeDispatchBuiltinD(alSym("error"), argVals, ng1, d)
 	case alSym("fxshl"), alSym("fxshr"):
 		if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil) && numberp(alHead(alTail(args))) && (!alTruthy(xaeFix61p(alHead(alTail(args)))))) {
 			return xaeEvalRawD([]any{hd, alHead(args), alMod(alHead(alTail(args)), 64)}, lenv, genv, d)
@@ -8270,6 +8252,21 @@ func xaeMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, acc any) any
 	}
 }
 
+// Qualifies a macro-template call head, rewriting unshadowed xa-try/error builtins to unshadowable __xa_b_* aliases.
+func xaeMtpCallHead(s any, sc any, env any) any {
+	r := xaeMtpSym(s, sc, env)
+	if (symbolp(r) && alEq(r, s) && (!(s == nil))) {
+		nm := stringDowncase(alStr(s))
+		if ((alHas(sc, nm) == nil) && (alEqual(nm, "xa-try") || alEqual(nm, "error"))) {
+			return alSym(alCat("__xa_b_", nm))
+		} else {
+			return r
+		}
+	} else {
+		return r
+	}
+}
+
 // Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 func xaeMtpExpr(f any, sc any, mlex any, env any) any {
 	if vecp(f) {
@@ -8317,7 +8314,7 @@ func xaeMtpExpr(f any, sc any, mlex any, env any) any {
 		} else if (alEqual(hn, "if") || alEqual(hn, "and") || alEqual(hn, "or") || alEqual(hn, "progn") || alEqual(hn, "__xa_while") || alEqual(hn, "catch-return") || alEqual(hn, "return-val") || alEqual(hn, "values") || alEqual(hn, "with-arena") || alEqual(hn, "future") || alEqual(hn, "->>")) {
 			return alCons(alHead(f), xaeMtpList(alTail(f), sc, mlex, env))
 		} else {
-			return alCons(xaeMtpSym(alHead(f), sc, env), xaeMtpList(alTail(f), sc, mlex, env))
+			return alCons(xaeMtpCallHead(alHead(f), sc, env), xaeMtpList(alTail(f), sc, mlex, env))
 		}
 	}
 }
@@ -9117,10 +9114,10 @@ func xaePvBadValSymP(s any) any {
 	return alOr(alEqual(low, "__xa_vec_lit"), func() any { return alOr(xaePvInternalOpP(low), func() any { return alOr(xaeMacXamPfxP(low), func() any { return alAnd(xaePvXaPfxP(low), func() any { return (xaePvLicmPfxP(low) == nil) }) }) }) })
 }
 
-// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit).
+// Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and safe hygienic builtin aliases).
 func xaePvBadOpHeadP(s any) any {
 	low := stringDowncase(s)
-	return alOr(xaePvInternalOpP(low), func() any { return alOr(xaeMacXamPfxP(low), func() any { return alAnd(xaePvXaPfxP(low), func() any { return (!(alEqual(low, "__xa_vec_lit"))) }) }) })
+	return alOr(xaePvInternalOpP(low), func() any { return alOr(xaeMacXamPfxP(low), func() any { return alAnd(xaePvXaPfxP(low), func() any { return ((!(alEqual(low, "__xa_vec_lit"))) && (!(alEqual(low, "__xa_b_xa-try"))) && (!(alEqual(low, "__xa_b_error")))) }) }) })
 }
 
 // Raises the compiler-parity error for forbidden internal compiler operators in user code.
@@ -10265,7 +10262,10 @@ func xaeMacChkOutLoop(stk []any, args any, mid any, am any, dids XaeStrList, gm 
 				return xaeMacChkOutLoop(rem, args, mid, am, dids, gm)
 			}
 		} else if pairp(x) {
-			if (symbolp(alHead(x)) && alEqual(stringDowncase(alStr(alHead(x))), "__xa_vec_lit")) {
+			if (symbolp(alHead(x)) && alTruthy(func() any {
+	sh := stringDowncase(alStr(alHead(x)))
+	return (alEqual(sh, "__xa_vec_lit") || alEqual(sh, "__xa_b_xa-try") || alEqual(sh, "__xa_b_error"))
+}())) {
 				return xaeMacChkOutLoop(alCons(alTail(x), rem), args, mid, am, dids, gm)
 			} else {
 				return xaeMacChkOutLoop(alCons(alHead(x), alCons(alTail(x), rem)), args, mid, am, dids, gm)

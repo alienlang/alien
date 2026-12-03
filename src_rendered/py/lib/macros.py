@@ -162,7 +162,7 @@ def macros__expand_let_ok(bnds, body, rgs, vgs, idx):
         rsym = string_to_symbol((str(rgs) + ("_" + str(idx))))
         vsym = string_to_symbol((str(vgs) + ("_" + str(idx))))
         rest = macros__expand_let_ok(tail(bnds), body, rgs, vgs, (idx + 1))
-        return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), None, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), True]], [sym("_"), None]], rsym, [sym("let"), [[var, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), True, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), [sym("error"), "let-ok: expected ok/err result"]]]]], rest]]]
+        return [sym("let"), [[rsym, expr]], [sym("if"), [sym("match"), rsym, [[sym("or"), [sym("cons"), [sym("quote"), sym("err")], sym("_")], [sym("cons"), None, sym("_")], [sym("vec"), [sym("quote"), sym("err")], sym("_")]], [sym("quote"), True]], [sym("_"), None]], rsym, [sym("let"), [[var, [sym("match"), rsym, [[sym("cons"), [sym("quote"), sym("ok")], vsym], vsym], [[sym("cons"), True, vsym], vsym], [[sym("vec"), [sym("quote"), sym("ok")], vsym], vsym], [sym("_"), quasiquote(raise_err("let-ok: expected ok/err result"))]]]], rest]]]
 
 # Expands cond-let into nested hygienic let/if checks, requiring (else ...) to be last
 # and returning the tested value directly when a clause has no body forms.
@@ -272,9 +272,9 @@ def macros__parse_adt_let(arg1, rest, def_c1, def_c2, who):
         _ok = macros__check_bnds_for(bnds, who)
         return [c1, c2, bnds, body]
 
-# Expands let-result into nested hygienic match forms that short-circuit and re-wrap Err values.
+# Expands let-result into nested hygienic match forms that short-circuit Err values without re-invoking err-ctor.
 # local
-def macros__expand_let_result(bnds, body, rgs, egs, idx, ok_ctor, err_ctor):
+def macros__expand_let_result(bnds, body, rgs, idx, ok_ctor, err_ctor):
     if (bnds is None):
         return macros__seq_body(body)
     else:
@@ -282,11 +282,10 @@ def macros__expand_let_result(bnds, body, rgs, egs, idx, ok_ctor, err_ctor):
         var = head(b)
         expr = nth(1, b)
         rsym = string_to_symbol((str(rgs) + ("_" + str(idx))))
-        esym = string_to_symbol((str(egs) + ("_" + str(idx))))
-        rest = macros__expand_let_result(tail(bnds), body, rgs, egs, (idx + 1), ok_ctor, err_ctor)
-        return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[err_ctor, esym], [err_ctor, esym]], [[ok_ctor, var], rest]]]
+        rest = macros__expand_let_result(tail(bnds), body, rgs, (idx + 1), ok_ctor, err_ctor)
+        return [sym("let"), [[rsym, expr]], [sym("match"), rsym, [[err_ctor, sym("_")], rsym], [[ok_ctor, var], rest]]]
 
-# Expands let-some into nested hygienic match forms that short-circuit and re-emit None.
+# Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
 # local
 def macros__expand_let_some(bnds, body, ogs, idx, some_ctor, none_ctor):
     if (bnds is None):
@@ -297,7 +296,7 @@ def macros__expand_let_some(bnds, body, ogs, idx, some_ctor, none_ctor):
         expr = nth(1, b)
         osym = string_to_symbol((str(ogs) + ("_" + str(idx))))
         rest = macros__expand_let_some(tail(bnds), body, ogs, (idx + 1), some_ctor, none_ctor)
-        return [sym("let"), [[osym, expr]], [sym("match"), osym, [[none_ctor], [none_ctor]], [[some_ctor, var], rest]]]
+        return [sym("let"), [[osym, expr]], [sym("match"), osym, [[none_ctor], osym], [[some_ctor, var], rest]]]
 
 # Builds the short-circuiting let/if chain for and-let*, yielding the last bound value when
 # body is empty or t when both bindings and body are empty.
@@ -367,20 +366,17 @@ def macros__do_with_shadowed_p(bf_low, bnds):
     else:
         return (True if al_equal(string_downcase(str(head(head(bnds)))), bf_low) else macros__do_with_shadowed_p(bf_low, tail(bnds)))
 
-# Right-folds do-with bindings into nested bind calls with fresh hygienic gensyms for '_' discards.
+# Right-folds do-with bindings into nested direct bind calls with fresh hygienic gensyms for '_' discards.
 # local
-def macros__expand_do_with(bf, dir, bnds, body, dgs, idx):
+def macros__expand_do_with(bf, bnds, body, dgs, idx):
     if (bnds is None):
         return macros__seq_body(body)
     else:
         b = head(bnds)
         var = head(b)
         p = (string_to_symbol((str(dgs) + ("_" + str(idx)))) if al_equal(str(var), "_") else var)
-        k = [sym("lambda"), [p], macros__expand_do_with(bf, dir, tail(bnds), body, dgs, (idx + 1))]
-        if al_truthy(dir):
-            return [bf, nth(1, b), k]
-        else:
-            return [sym("funcall"), bf, nth(1, b), k]
+        k = [sym("lambda"), [p], macros__expand_do_with(bf, tail(bnds), body, dgs, (idx + 1))]
+        return [bf, nth(1, b), k]
 
 # Evaluates body forms in sequence when cond is truthy and returns nil otherwise.
 defmacro(when, None, (quasiquote((None if al_truthy(unquote(cond)) else None)) if (body is None) else (quasiquote((unquote(head(body)) if al_truthy(unquote(cond)) else None)) if (tail(body) is None) else quasiquote((unquote_splicing(body) if al_truthy(unquote(cond)) else None)))))
@@ -427,7 +423,7 @@ defmacro(and_let_star_, bindings(_rest, body), (raise_err("and-let*: bindings mu
 
 # Short-circuiting sequential binder over Result ADTs; defaults to result/Ok and result/Err,
 # or accepts an explicit leading (OkCtor ErrCtor) pair for custom or module-local Result types.
-defmacro(let_result, arg1(_rest, rest), (lambda p: macros__expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), quasiquote(e_), 0, nth(0, p), nth(1, p)))(macros__parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result")))
+defmacro(let_result, arg1(_rest, rest), (lambda p: macros__expand_let_result(nth(2, p), nth(3, p), quasiquote(r_), 0, nth(0, p), nth(1, p)))(macros__parse_adt_let(arg1, rest, "result/Ok", "result/Err", "let-result")))
 
 # Short-circuiting sequential binder over Option ADTs; defaults to result/Some and result/None,
 # or accepts an explicit leading (SomeCtor NoneCtor) pair for custom or module-local Option types.
@@ -439,5 +435,5 @@ defmacro(newtype, hdr(base_type, _rest, rest), (lambda _h: (lambda _t: (lambda f
 
 # Generic monadic do-notation parameterized by a binary bind function; supports '_' discards,
 # direct calls for unshadowed symbol bind-fns, and single-evaluation hoisting even on empty bindings.
-defmacro(do_with, bind_fn(bindings, _rest, body), (raise_err(("do-with: invalid bind function " + format_sexp(bind_fn))) if (not (al_truthy(macros__valid_fn_sym_p(bind_fn)) or (pairp(bind_fn) and al_truthy(macros__proper_list_p(bind_fn))))) else (raise_err("do-with: bindings must be a proper list") if (macros__proper_list_p(bindings) is None) else (raise_err("do-with: body must be a proper list") if (macros__proper_list_p(body) is None) else (raise_err("do-with: expected body") if (body is None) else (lambda _bs: ([sym("let"), [[quasiquote(bf_), bind_fn]], macros__seq_body(body)] if (bindings is None) else (macros__expand_do_with(bind_fn, True, bindings, body, quasiquote(d_), 0) if (symbolp(bind_fn) and (macros__do_with_shadowed_p(string_downcase(str(bind_fn)), bindings) is None)) else (lambda bfsym: [sym("let"), [[bfsym, bind_fn]], macros__expand_do_with(bfsym, None, bindings, body, quasiquote(d_), 0)])(quasiquote(bf_)))))(macros__check_bnds_for(bindings, "do-with")))))))
+defmacro(do_with, bind_fn(bindings, _rest, body), (raise_err(("do-with: invalid bind function " + format_sexp(bind_fn))) if (not (al_truthy(macros__valid_fn_sym_p(bind_fn)) or (pairp(bind_fn) and al_truthy(macros__proper_list_p(bind_fn))))) else (raise_err("do-with: bindings must be a proper list") if (macros__proper_list_p(bindings) is None) else (raise_err("do-with: body must be a proper list") if (macros__proper_list_p(body) is None) else (raise_err("do-with: expected body") if (body is None) else (lambda _bs: ([sym("let"), [[quasiquote(bf_), bind_fn]], macros__seq_body(body)] if (bindings is None) else (macros__expand_do_with(bind_fn, bindings, body, quasiquote(d_), 0) if (symbolp(bind_fn) and (macros__do_with_shadowed_p(string_downcase(str(bind_fn)), bindings) is None)) else (lambda bfsym: [sym("let"), [[bfsym, bind_fn]], macros__expand_do_with(bfsym, bindings, body, quasiquote(d_), 0)])(quasiquote(bf_)))))(macros__check_bnds_for(bindings, "do-with")))))))
 

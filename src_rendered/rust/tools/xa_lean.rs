@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 791 fns, 0 structs | 58 effectful]
+// [Alien pure view (rust) | 794 fns, 0 structs | 58 effectful]
 // effects: sys-exec=6, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7724,6 +7724,81 @@ pub fn xal_match_has_unsafe_nested_catchall_p(clauses: Val, tenv: Val, marks: Va
     }
 }
 
+/// Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
+pub fn xal_eta_field_kinds(ftypes: Val, tp_env: Val, tenv: Val, acc: Val) -> Val {
+    if ftypes.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let fk = xal_field_type_kind_in(head(ftypes), tp_env, xal_tenv_smap(tenv), xal_tenv_dmap(tenv));
+        if fk.is_none() {
+            cons(None, None)
+        } else {
+            xal_eta_field_kinds(tail(ftypes), tp_env, tenv, cons(fk, acc))
+        }
+    }
+}
+
+/// Check that every constructor sub-pattern is `_` or a variable symbol (no nested constructors/literals), returning
+/// Lean binder identifiers (generating `__xal_rc<idx>` for `_`).
+pub fn xal_eta_flat_binders(args: Val, idx: Val, vmap: Val, acc: Val) -> Val {
+    if args.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let a = head(args);
+        if al_eq(a, sym("_")) {
+            xal_eta_flat_binders(tail(args), al_wrap((idx + 1)), vmap, cons(concat("__xal_rc", idx.to_string()), acc))
+        } else if (symbolp(a) && (!a.is_none()) && (!(al_eq(a, true))) && (!(al_eq(a, sym("else")))) && (!((!vmap.is_none()) && vmap.contains_key(a) && (al_at(vmap.get(a), 2)).is_none()))) {
+            xal_eta_flat_binders(tail(args), al_wrap((idx + 1)), vmap, cons(xal_lean_var(a), acc))
+        } else {
+            cons(None, None)
+        }
+    }
+}
+
+/// When a type-changing ADT match arm `((C p1..pk) scrut)` returns the scrutinee directly (e.g. hygienic `let-result`
+/// / `let-some`) and `C`'s field types are identical under both `bk` and `ret-k`, emit the eta-equivalent Lean
+/// constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
+pub fn xal_typed_match_ctor_eta(pat: Val, body: Val, scrut_str: Val, bk: Val, ret_k: Val, tenv: Val) -> Val {
+    if (!(pairp(bk) && al_truthy(xaln_tag_p(bk, sym("data"))) && pairp(ret_k) && al_truthy(xaln_tag_p(ret_k, sym("data"))) && al_eq(head(tail(bk)), head(tail(ret_k))) && (!(bk == ret_k)) && pairp(body) && tail(body).is_none() && symbolp(head(body)) && (xal_lean_var(head(body)) == scrut_str))) {
+        None
+    } else {
+        let vmap = xal_tenv_vmap(tenv);
+        let hd = (if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && symbolp(head(pat))) { head(pat) } else { (if (symbolp(pat) && (!pat.is_none())) { pat } else { None }) });
+        let args = (if pairp(pat) { tail(pat) } else { None });
+        if (hd.is_none() || vmap.is_none() || (!vmap.contains_key(hd))) {
+            None
+        } else {
+            let vi = vmap.get(hd);
+            let tname = al_at(vi, 0);
+            let vname = al_at(vi, 1);
+            let fields = al_at(vi, 2);
+            let ftypes = al_at(vi, 3);
+            let tps = al_at(vi, 4);
+            if (!(al_eq(tname, head(tail(bk))) && (xal_proper_list_len(args) == xal_proper_list_len(fields)))) {
+                None
+            } else {
+                let tp_b = xal_make_tp_env(tps, xal_kind_targs(bk), HashMap::new());
+                let tp_r = xal_make_tp_env(tps, xal_kind_targs(ret_k), HashMap::new());
+                let fkb = xal_eta_field_kinds(ftypes, tp_b, tenv, None);
+                let fkr = xal_eta_field_kinds(ftypes, tp_r, tenv, None);
+                let bnds = xal_eta_flat_binders(args, 0, vmap, None);
+                if (!(al_truthy(head(fkb)) && al_truthy(head(fkr)) && (tail(fkb) == tail(fkr)) && al_truthy(head(bnds)))) {
+                    None
+                } else {
+                    let vn = xal_lean_variant_ident(vname);
+                    let tn = xal_lean_type_ident(tname);
+                    let cname = concat(tn, ".", vn);
+                    let bs = tail(bnds);
+                    let pstr = (if bs.is_none() { concat(".", vn) } else { concat(".", vn, " ", xal_join(bs, " ")) });
+                    let app = (if bs.is_none() { cname } else { concat(cname, " ", xal_join(bs, " ")) });
+                    let bstr = concat("(", app, " : ", xal_kind_lean_type(ret_k), ")");
+                    cons(pstr, bstr)
+                }
+            }
+        }
+    }
+}
+
 /// Lowers typed `match` arms (including `:when` guards and `or` patterns) into exhaustive Lean `match` clauses.
 pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, sk: Val, vt: Val, tsigs: Val, tenv: Val, ret_k: Val, acc: Val, seen_ctors: Val, seen_ung: Val, cov_wild: Val, syn_ctors: Val, syn_wild: Val) -> Val {
     let bk = xal_strip_utd(sk);
@@ -7762,13 +7837,15 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, sk: Val, vt: V
     let vt1 = al_at(pinfo, 1);
     let irref = (if al_truthy(is_or_t_else) { None } else { xal_pat_irrefutable_p(pat, tenv) });
     if hasg.is_none() {
-        let br = xal_typed_progn(body, vt1, tsigs, tenv, ret_k);
+        let eta = xal_typed_match_ctor_eta(pat, body, scrut_str, bk, ret_k, tenv);
+        let pstr_use = (if eta.is_none() { pstr } else { head(eta) });
+        let br = (if eta.is_none() { xal_typed_progn(body, vt1, tsigs, tenv, ret_k) } else { cons(ret_k, tail(eta)) });
         let jk = (if br.is_none() { None } else { (if ret_k.is_none() { head(br) } else { xal_kind_join(ret_k, head(br)) }) });
         if jk.is_none() {
             cons(None, None)
         } else {
             let rk = jk;
-            let arm = concat("| ", pstr, " => ", tail(br));
+            let arm = concat("| ", pstr_use, " => ", tail(br));
             let is_wild_cov = (if al_truthy(irref) { irref } else { ((!al_truthy(from_or)) && (al_eq(pat, true) && (pairp(bk) && al_eq(head(bk), sym("data"))))) });
             let cv = (if al_eq(bk, sym("bool")) { xal_pat_bool_lit(pat) } else { (if (al_eq(pat, true) && pairp(bk) && al_eq(head(bk), sym("data"))) { None } else { xal_pat_top_ctor_covered(pat, tenv) }) });
             let sc2 = (if cv.is_none() { seen_ctors } else { map_put(seen_ctors, cv, true) });
