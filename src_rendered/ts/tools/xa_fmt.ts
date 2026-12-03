@@ -1,20 +1,23 @@
-// [Alien pure view (ts) | 380 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 383 fns, 0 structs | 21 effectful]
 // effects: sys-exec=9, pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a: any, b: any) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a: any, b: any): any { // equal: structural
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -66,10 +69,10 @@ defmacro(xafItemWithNode, it(nd), quasiquote((() => {
 })()));
 
 /** Return (values t (xaf-mk-list-node items trail)) if chg, else (values nil orig). */
-defmacro(xafRetListIf, chg(items, trail, orig), quasiquote((al_truthy(unquote(chg)) ? [(!al_truthy(null)), xafMkListNode(unquote(items), unquote(trail))] : [null, unquote(orig)])));
+defmacro(xafRetListIf, chg(items, trail, orig), quasiquote((al_truthy(unquote(chg)) ? [al_bool((!al_truthy(null))), xafMkListNode(unquote(items), unquote(trail))] : [null, unquote(orig)])));
 
 /** Eager self-test runner (runs every form without short-circuiting) + unchanged helper. */
-defmacro(xafAllPass, _rest(forms), ((forms === null) ? quasiquote((!al_truthy(null))) : ((tail(forms) === null) ? head(forms) : quasiquote((() => {
+defmacro(xafAllPass, _rest(forms), ((forms === null) ? quasiquote(al_bool((!al_truthy(null)))) : ((tail(forms) === null) ? head(forms) : quasiquote((() => {
   const ok_ = unquote(head(forms));
   const rest_ = xafAllPass(unquoteSplicing(tail(forms)));
   return (al_truthy(ok_) ? rest_ : null);
@@ -83,12 +86,12 @@ defmacro(xafStUnchanged, name(src, flags), quasiquote((() => {
 
 /** Classify ASCII whitespace bytes (space, tab, LF, CR) for tokenization. */
 export function xafWsP(cc: unknown): unknown {
-  return ((cc === 32n) || ((cc === 9n) || ((cc === 10n) || (cc === 13n))));
+  return (al_bool((cc === 32n)) || (al_bool((cc === 9n)) || (al_bool((cc === 10n)) || al_bool((cc === 13n)))));
 }
 
 /** Identify delimiter bytes that terminate plain atoms in the Alien reader grammar. */
 export function xafDelimP(cc: unknown): unknown {
-  return al_or(xafWsP(cc), () => ((cc === 40n) || ((cc === 41n) || ((cc === 59n) || ((cc === 34n) || ((cc === 39n) || ((cc === 44n) || (cc === 96n))))))));
+  return al_or(xafWsP(cc), () => (al_bool((cc === 40n)) || (al_bool((cc === 41n)) || (al_bool((cc === 59n)) || (al_bool((cc === 34n)) || (al_bool((cc === 39n)) || (al_bool((cc === 44n)) || al_bool((cc === 96n)))))))));
 }
 
 /** Tail-recursive accumulator measuring list length without stack growth. */
@@ -159,7 +162,7 @@ export function xafLineCol(src: unknown, pos: unknown): unknown {
 
 /** Check whether a rendered fragment spans multiple lines to decide inline vs. block layout. */
 export function xafHasNl(s: unknown): unknown {
-  return (bytesFindByte(s, 0n, 10n) >= 0n);
+  return al_bool((bytesFindByte(s, 0n, 10n) >= 0n));
 }
 
 /** Strip trailing horizontal whitespace and CR bytes from the end of a comment slice. */
@@ -195,7 +198,7 @@ export function xafFirstNlPos(s: unknown): unknown {
  * Check whether the raw-text scanner is currently inside a string or |symbol| literal.
  */
 export function xafLitP(m: unknown): unknown {
-  return (al_truthy(m) ? ((m === 34n) || (m === 124n)) : null);
+  return (al_truthy(m) ? (al_bool((m === 34n)) || al_bool((m === 124n))) : null);
 }
 
 /** Advance the raw-text scanner mode on one non-literal, non-comment byte. */
@@ -412,15 +415,15 @@ export function xafAtomIsNumP(raw: unknown): unknown {
       if ((e1 === i1)) {
         return null;
       } else {
-        const dot = ((e1 < n) && (al_at(raw, e1) === 46n));
+        const dot = (al_bool((e1 < n)) && al_bool((al_at(raw, e1) === 46n)));
         const e2 = (al_truthy(dot) ? xafDigitsEnd(raw, al_wrap((e1 + 1n)), n) : e1);
         if ((al_truthy(dot) && (e2 === al_wrap((e1 + 1n))))) {
           return null;
         } else if (((!al_truthy(dot)) && (e1 === n))) {
-          return (!(c0 === 43n));
+          return al_bool((!(c0 === 43n)));
         } else {
           const e3 = xafExpEnd(raw, e2, n);
-          return ((e3 === n) ? (al_truthy(dot) ? dot : (e3 > e2)) : null);
+          return ((e3 === n) ? (al_truthy(dot) ? dot : al_bool((e3 > e2))) : null);
         }
       }
     }
@@ -441,13 +444,14 @@ export function xafBarNameLoop(raw: unknown, i: unknown, n: unknown, acc: unknow
 
 /**
  * Matching key of a symbol token. A plain atom is its lower-cased text; |name| is the SAME symbol as the plain atom `name`
- * (so it keys like it), except that names the reader would not read back as a symbol (nil, t, numbers, `.`, the empty
- * name) get a "|" prefix so no plain atom can ever alias them.
+ * (so it keys like it, including |t| / |T| -> "t"), except that names the reader would not read back as a symbol (nil,
+ * numbers, `.`, the empty name) or names already starting with "|" get a "|" prefix so the map is bijective and no plain
+ * atom or distinct bar symbol can ever alias another.
  */
 export function xafBarLow(raw: unknown): unknown {
   const name = xafBarNameLoop(raw, 1n, al_len(raw), null);
   const low = stringDowncase(name);
-  if ((al_equal(low, "nil") || al_equal(low, "t") || al_equal(name, ".") || (al_len(name) === 0n) || al_truthy(xafAtomIsNumP(name)))) {
+  if ((al_equal(low, "nil") || al_equal(name, ".") || (al_len(name) === 0n) || (al_at(low, 0n) === 124n) || al_truthy(xafAtomIsNumP(name)))) {
     return ("|" + low);
   } else {
     return low;
@@ -625,7 +629,7 @@ export function xafParseLoop(src: unknown, i: unknown, n: unknown, ls: unknown, 
   } else {
     const c = al_at(src, p);
     if (((c === 39n) || (c === 96n) || (c === 44n))) {
-      const isSpl = ((c === 44n) && ((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)));
+      const isSpl = (al_bool((c === 44n)) && (al_bool((al_wrap((p + 1n)) < n)) && al_bool((al_at(src, al_wrap((p + 1n))) === 64n))));
       const qstr = ((c === 39n) ? "'" : ((c === 96n) ? "`" : (al_truthy(isSpl) ? ",@" : ",")));
       const nxtP = (al_truthy(isSpl) ? al_wrap((p + 2n)) : al_wrap((p + 1n)));
       const col = al_wrap((p - ls1));
@@ -708,7 +712,7 @@ export function xafParseLoop(src: unknown, i: unknown, n: unknown, ls: unknown, 
         const col = al_wrap((p - ls1));
         const ls2 = xafLitNextLs(src, p, endP, ls1);
         const raw = al_sub(src, p, endP);
-        const nd = [sym("atom"), raw, ((c === 34n) ? raw : xafBarLow(raw)), p, endP, col, (!(c === 34n))];
+        const nd = [sym("atom"), raw, ((c === 34n) ? raw : xafBarLow(raw)), p, endP, col, al_bool((!(c === 34n)))];
         const fr = head(fstk);
         const hasQ = (pairp(qstk) && pairp(head(qstk)));
         const nqstk = (al_truthy(hasQ) ? (() => {
@@ -729,7 +733,7 @@ export function xafParseLoop(src: unknown, i: unknown, n: unknown, ls: unknown, 
       const raw = al_sub(src, p, endP);
       const col = al_wrap((p - ls1));
       const low = stringDowncase(raw);
-      const nd = [sym("atom"), raw, low, p, endP, col, (!al_truthy(xafAtomIsNumP(raw)))];
+      const nd = [sym("atom"), raw, low, p, endP, col, al_bool((!al_truthy(xafAtomIsNumP(raw))))];
       const fr = head(fstk);
       const hasQ = (pairp(qstk) && pairp(head(qstk)));
       const nqstk = (al_truthy(hasQ) ? (() => {
@@ -748,9 +752,27 @@ export function xafParseLoop(src: unknown, i: unknown, n: unknown, ls: unknown, 
   }
 }
 
+/** Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent). */
+export function xafShebangEnd(src: unknown): unknown {
+  const n = al_len(src);
+  if (((n >= 2n) && (al_at(src, 0n) === 35n) && (al_at(src, 1n) === 33n))) {
+    const nl = bytesFindByte(src, 2n, 10n);
+    if ((nl < 0n)) {
+      return n;
+    } else {
+      return al_wrap((nl + 1n));
+    }
+  } else {
+    return 0n;
+  }
+}
+
 /** Parse Alien source text into top-level CST items plus trailing end-of-file trivia. */
 export function xafParseCst(src: unknown): unknown {
-  return xafParseLoop(src, 0n, al_len(src), 0n, [[sym("top"), null, 0n, 0n, null, 0n]], [null]);
+  const n = al_len(src);
+  const sbEnd = xafShebangEnd(src);
+  const start = (((sbEnd > 0n) && (al_at(src, al_wrap((sbEnd - 1n))) === 10n)) ? al_wrap((sbEnd - 1n)) : sbEnd);
+  return xafParseLoop(src, start, n, sbEnd, [[sym("top"), null, 0n, 0n, null, 0n]], [null]);
 }
 
 /** Reject special forms and control constructs that cannot be safely rewritten into `->>` steps. */
@@ -762,7 +784,7 @@ export function xafThreadBadHeadP(hn: unknown): unknown {
 export function xafIsKwSymP(nd: unknown): unknown {
   return (al_truthy(xafIsSymNode(nd)) ? (() => {
   const s = al_at(nd, 2n);
-  return ((al_len(s) > 1n) && (al_at(s, 0n) === 58n));
+  return (al_bool((al_len(s) > 1n)) && al_bool((al_at(s, 0n) === 58n)));
 })() : null);
 }
 
@@ -779,7 +801,7 @@ export function xafHasKwArgP(items: unknown): unknown {
 
 /** Identify calls to user-defined, compiler-internal, or opaque imported macros to block unsafe rewrites. */
 export function xafIsUserMacP(hn: unknown, bound: unknown): unknown {
-  return ((!(hn === null)) && (al_equal(hn, "xa-asm") || (al_equal(hn, "xa-emit") || (al_equal(hn, "xa-cmod-upd") || (al_equal(hn, "xa-fnctx-upd") || (bound.has(("__xaf_mac__" + hn)) || (bound.has("__xaf_ext_imp__") && ((!(bound.has(("__xaf_ldef__" + hn)))) && ((!al_truthy(xafThreadBadHeadP(hn))) && (!al_truthy(xafIsCoreFnP(hn))))))))))));
+  return (al_bool((!(hn === null))) && (al_equal(hn, "xa-asm") || (al_equal(hn, "xa-emit") || (al_equal(hn, "xa-cmod-upd") || (al_equal(hn, "xa-fnctx-upd") || (al_bool(bound.has(("__xaf_mac__" + hn))) || (al_bool(bound.has("__xaf_ext_imp__")) && (al_bool((!(bound.has(("__xaf_ldef__" + hn))))) && (al_bool((!al_truthy(xafThreadBadHeadP(hn)))) && al_bool((!al_truthy(xafIsCoreFnP(hn)))))))))))));
 }
 
 /** Whitelist built-in core functions known not to be macros even when opaque imports are present. */
@@ -1062,27 +1084,19 @@ export function xafMentionsAny(nd: unknown, tmap: unknown): unknown {
 }
 
 /**
- * t if nd contains (outside quotes) a call whose head is a user/opaque macro.
+ * t if nd contains (at quasiquote depth 0, outside quotes) a call whose head is a user/opaque macro.
  * Such calls may expand to arbitrary symbols, so textual capture checks are unsound.
  */
 export function xafHasUserMacCallLoop(stk: unknown, bound: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
-    const nd = head(stk);
+    const ent = head(stk);
+    const nd = head(ent);
+    const qq = tail(ent);
     const rem = tail(stk);
     const k = al_at(nd, 0n);
-    if (al_eq(k, sym("quote"))) {
-      if (al_equal(al_at(nd, 1n), "'")) {
-        return xafHasUserMacCallLoop(rem, bound);
-      } else {
-        return xafHasUserMacCallLoop(cons(xafItemNode(al_at(nd, 2n)), rem), bound);
-      }
-    } else if (al_eq(k, sym("vec"))) {
-      return xafHasUserMacCallLoop(xafPushItemNodes(al_at(nd, 1n), rem), bound);
-    } else if (al_eq(k, sym("dot"))) {
-      return xafHasUserMacCallLoop(cons(xafItemNode(al_at(nd, 2n)), xafPushItemNodes(al_at(nd, 1n), rem)), bound);
-    } else if (al_eq(k, sym("list"))) {
+    if ((al_eq(k, sym("list")) && (qq === 0n))) {
       const items = al_at(nd, 1n);
       const hn = (pairp(items) ? xafSymLow(xafItemNode(head(items))) : null);
       if (al_equal(hn, "quote")) {
@@ -1090,8 +1104,10 @@ export function xafHasUserMacCallLoop(stk: unknown, bound: unknown): unknown {
       } else if (al_truthy(xafIsUserMacP(hn, bound))) {
         return true;
       } else {
-        return xafHasUserMacCallLoop(xafPushItemNodes(items, rem), bound);
+        return xafHasUserMacCallLoop(xafMentionsPushChildren(nd, qq, rem), bound);
       }
+    } else if ((al_eq(k, sym("quote")) || al_eq(k, sym("vec")) || al_eq(k, sym("dot")) || al_eq(k, sym("list")))) {
+      return xafHasUserMacCallLoop(xafMentionsPushChildren(nd, qq, rem), bound);
     } else {
       return xafHasUserMacCallLoop(rem, bound);
     }
@@ -1100,7 +1116,7 @@ export function xafHasUserMacCallLoop(stk: unknown, bound: unknown): unknown {
 
 /** Check whether an expression contains an unquoted user/opaque macro call whose expansion could capture variables. */
 export function xafHasUserMacCallP(nd: unknown, bound: unknown): unknown {
-  return xafHasUserMacCallLoop([nd], bound);
+  return xafHasUserMacCallLoop([cons(nd, 0n)], bound);
 }
 
 /** t if nd contains (anywhere, including inside quotes) a compiler-internal __xa* /__xam* symbol. */
@@ -1256,7 +1272,7 @@ export function xafBndRhsItem(bndNd: unknown): unknown {
 
 /** Verify that a let-binding node is a well-formed 2-element list with a recognizable LHS symbol. */
 export function xafBndValidP(bndNd: unknown): unknown {
-  return (al_eq(al_at(bndNd, 0n), sym("list")) && ((xafListLen(al_at(bndNd, 1n)) === 2n) && (!(xafBndLhsSym(bndNd) === null))));
+  return (al_eq(al_at(bndNd, 0n), sym("list")) && (al_bool((xafListLen(al_at(bndNd, 1n)) === 2n)) && al_bool((!(xafBndLhsSym(bndNd) === null)))));
 }
 
 /** Ensure every binding in a let/let* header is well-formed before attempting flattening. */
@@ -1271,27 +1287,27 @@ export function xafAllBndsValidP(bitems: unknown): unknown {
 }
 
 /** Walk parallel `let` bindings checking that no RHS mentions an earlier binder in the same header. */
-export function xafParLetSeqSafeLoop(bitems: unknown, seen: unknown): unknown {
+export function xafParLetSeqSafeLoop(bitems: unknown, seen: unknown, bound: unknown): unknown {
   if ((bitems === null)) {
     return true;
   } else {
     const bnd = xafItemNode(head(bitems));
     const nm = xafBndLhsSym(bnd);
     const rhs = xafItemNode(xafBndRhsItem(bnd));
-    if (al_truthy(xafMentionsAny(rhs, seen))) {
+    if ((al_truthy(xafMentionsAny(rhs, seen)) || ((al_len(seen) > 0n) && al_truthy(xafHasUserMacCallP(rhs, bound))))) {
       return null;
     } else {
-      return xafParLetSeqSafeLoop(tail(bitems), ((nm === null) ? seen : mapPut(seen, nm, true)));
+      return xafParLetSeqSafeLoop(tail(bitems), ((nm === null) ? seen : mapPut(seen, nm, true)), bound);
     }
   }
 }
 
 /** Decide whether a parallel `let` can be safely converted to sequential `let*` without changing scoping. */
-export function xafParLetSeqSafeP(bitems: unknown): unknown {
+export function xafParLetSeqSafeP(bitems: unknown, bound: unknown): unknown {
   if (((bitems === null) || (tail(bitems) === null))) {
     return true;
   } else {
-    return xafParLetSeqSafeLoop(bitems, new Map());
+    return xafParLetSeqSafeLoop(bitems, new Map(), bound);
   }
 }
 
@@ -1447,7 +1463,7 @@ export function xafSplitLastLoop(xs: unknown, acc: unknown): unknown {
 
 /** Check whether a CST item carries any leading or end-of-line comments. */
 export function xafItemHasCmtsP(it: unknown): unknown {
-  return ((!(xafStripBlankTriv(xafItemTriv(it), null) === null)) || (al_len(xafItemEol(it)) > 0n));
+  return (al_bool((!(xafStripBlankTriv(xafItemTriv(it), null) === null))) || al_bool((al_len(xafItemEol(it)) > 0n)));
 }
 
 /** Check whether any item in a list carries comments that would be lost or reordered by a rewrite. */
@@ -1567,7 +1583,7 @@ export function xafThreadSuffixLoop(rbitems: unknown, curVar: unknown, curStepIt
 /** Verify that peeling an initial call leaves a non-unique leaf symbol without reordering side effects or comments. */
 export function xafPeelLeafSafeSymP(nd: unknown, bound: unknown): unknown {
   if (al_truthy(xafIsSymNode(nd))) {
-    return (!(al_eq(bound.get(al_at(nd, 2n)), sym("uniq"))));
+    return al_bool((!(al_eq(bound.get(al_at(nd, 2n)), sym("uniq")))));
   } else if ((al_eq(al_at(nd, 0n), sym("list")) && (xafStripBlankTriv(al_at(nd, 2n), null) === null) && pairp(al_at(nd, 1n)) && pairp(tail(al_at(nd, 1n))))) {
     const items = al_at(nd, 1n);
     const hdIt = head(items);
@@ -1604,7 +1620,7 @@ export function xafMaybePeelInit(initIt: unknown, steps: unknown, bound: unknown
       } else {
         const [mid, lastIt] = xafSplitLastLoop(tail(items), null);
         const lastNd = xafItemNode(lastIt);
-        const okSym = (al_truthy(xafIsSymNode(lastNd)) ? (!(al_eq(bound.get(al_at(lastNd, 2n)), sym("uniq")))) : null);
+        const okSym = (al_truthy(xafIsSymNode(lastNd)) ? al_bool((!(al_eq(bound.get(al_at(lastNd, 2n)), sym("uniq"))))) : null);
         const okNest = (al_truthy(allowNested) ? (al_eq(al_at(lastNd, 0n), sym("list")) ? (al_truthy(xafAllPureAtomsP(mid)) ? xafPeelLeafSafeSymP(lastNd, bound) : null) : null) : null);
         if (((al_truthy(okSym) || al_truthy(okNest)) && (!al_truthy(xafItemHasCmtsP(lastIt))) && (!al_truthy(xafItemsHaveCmtsP(mid))))) {
           const initCmts = xafStripBlankTriv(xafItemTriv(initIt), null);
@@ -1672,7 +1688,7 @@ export function xafTryThreadLetstar(hdIt: unknown, bndsIt: unknown, bodyIt: unkn
   } else {
     const bndsNd = xafItemNode(bndsIt);
     const bitems = al_at(bndsNd, 1n);
-    const allowUnwrap = (bound.get("__xaf_uq_file__") === null);
+    const allowUnwrap = al_bool((bound.get("__xaf_uq_file__") === null));
     if (((bitems === null) || (tail(bitems) === null))) {
       return [null, null];
     } else {
@@ -1720,7 +1736,7 @@ export function xafTryThreadLetstar(hdIt: unknown, bndsIt: unknown, bodyIt: unkn
  * Transform A: Flatten nested (let ...) / (let* ...) into a single (let* ...)
  * Preserves every comment in exact source order!
  */
-export function xafFlattenLetLoop(curNd: unknown, accBnds: unknown, accTrail: unknown, anyMerged: unknown): unknown {
+export function xafFlattenLetLoop(curNd: unknown, accBnds: unknown, accTrail: unknown, anyMerged: unknown, bound: unknown): unknown {
   const items = al_at(curNd, 1n);
   const hdIt = head(items);
   const hn = xafSymLow(xafItemNode(hdIt));
@@ -1733,7 +1749,7 @@ export function xafFlattenLetLoop(curNd: unknown, accBnds: unknown, accTrail: un
   } else {
     const bitems = al_at(bndsNd, 1n);
     const isLet = al_equal(hn, "let");
-    const seqOk = (al_truthy(isLet) ? xafParLetSeqSafeP(bitems) : true);
+    const seqOk = (al_truthy(isLet) ? xafParLetSeqSafeP(bitems, bound) : true);
     if (((anyMerged === null) && (!al_truthy(seqOk)))) {
       return [null, curNd];
     } else {
@@ -1749,14 +1765,14 @@ export function xafFlattenLetLoop(curNd: unknown, accBnds: unknown, accTrail: un
         const b0Hn = xafListHeadLow(b0Nd);
         if (((al_equal(b0Hn, "let") || al_equal(b0Hn, "let*")) && (xafListLen(al_at(b0Nd, 1n)) >= 3n) && al_truthy((() => {
   const ib = xafItemNode(head(tail(al_at(b0Nd, 1n))));
-  return (al_eq(al_at(ib, 0n), sym("list")) ? (al_truthy(xafAllBndsValidP(al_at(ib, 1n))) ? (al_equal(b0Hn, "let*") ? true : xafParLetSeqSafeP(al_at(ib, 1n))) : null) : null);
+  return (al_eq(al_at(ib, 0n), sym("list")) ? (al_truthy(xafAllBndsValidP(al_at(ib, 1n))) ? (al_equal(b0Hn, "let*") ? true : xafParLetSeqSafeP(al_at(ib, 1n), bound)) : null) : null);
 })()))) {
           const b0Lead = xafAppend(afterBnds, xafStripBlankTriv(xafItemTriv(b0It), null));
           const b0Eol = ((al_len(xafItemEol(b0It)) > 0n) ? [cons(sym("cmt"), xafItemEol(b0It))] : null);
           const iitems = al_at(b0Nd, 1n);
           const ihdIt = xafPrependTrivToItem(b0Lead, head(iitems));
           const nextNd = xafMkListNode(cons(ihdIt, tail(iitems)), al_at(b0Nd, 2n));
-          return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true);
+          return xafFlattenLetLoop(nextNd, nacc, xafAppend(b0Eol, ntrail), true, bound);
         } else if (al_truthy(anyMerged)) {
           const body2 = ((afterBnds === null) ? body : cons(xafPrependTrivToItem(afterBnds, head(body)), tail(body)));
           return [true, xafMkListNode(cons(xafMkSymItem("let*"), cons(xafMkItem(null, xafMkListNode(nacc, null), ""), body2)), ntrail)];
@@ -1779,7 +1795,7 @@ export function xafFlattenLetLoop(curNd: unknown, accBnds: unknown, accTrail: un
  */
 export function xafCondTestSafeP(tstNd: unknown): unknown {
   const low = xafSymLow(tstNd);
-  return (!(al_equal(low, "t") || al_equal(low, "else") || al_equal(low, "otherwise")));
+  return al_bool((!(al_equal(low, "t") || al_equal(low, "else") || al_equal(low, "otherwise"))));
 }
 
 /** Flatten a right-nested chain of 3-arg `if` forms (and trailing `cond`) into `cond` clauses while preserving comments. */
@@ -1858,7 +1874,7 @@ export function xafTryElseifToCond(nd: unknown, bound: unknown): unknown {
  */
 export function xafAndSpliceOkP(nd: unknown): unknown {
   if ((al_equal(xafListHeadLow(nd), "and") && pairp(tail(al_at(nd, 1n))))) {
-    return ((!(al_truthy(xafItemHasCmtsP(head(al_at(nd, 1n)))))) && (xafStripBlankTriv(al_at(nd, 2n), null) === null));
+    return (al_bool((!(al_truthy(xafItemHasCmtsP(head(al_at(nd, 1n))))))) && al_bool((xafStripBlankTriv(al_at(nd, 2n), null) === null)));
   } else {
     return true;
   }
@@ -1920,6 +1936,10 @@ export function xafValidMacroBinderP(low: unknown): unknown {
       return null;
     } else if (al_equal(low, "nil")) {
       return null;
+    } else if (al_equal(low, "|nil")) {
+      return null;
+    } else if (al_equal(low, "|")) {
+      return null;
     } else if (al_equal(low, "t")) {
       return null;
     } else if ((al_at(low, 0n) === 58n)) {
@@ -1956,7 +1976,7 @@ export function xafHasTrailingHashP(low: unknown): unknown {
     return null;
   } else {
     const n = al_len(low);
-    return ((n >= 2n) && (al_at(low, al_wrap((n - 1n))) === 35n));
+    return (al_bool((n >= 2n)) && al_bool((al_at(low, al_wrap((n - 1n))) === 35n)));
   }
 }
 
@@ -1971,7 +1991,7 @@ export function xafIsGsSymP(low: unknown): unknown {
     return null;
   } else {
     const n = al_len(low);
-    return ((n >= 2n) && ((al_at(low, al_wrap((n - 1n))) === 35n) && ((!(al_at(low, 0n) === 58n)) && ((!(al_at(low, 0n) === 33n)) && (bytesFindByte(low, 0n, 47n) < 0n)))));
+    return (al_bool((n >= 2n)) && (al_bool((al_at(low, al_wrap((n - 1n))) === 35n)) && (al_bool((!(al_at(low, 0n) === 58n))) && (al_bool((!(al_at(low, 0n) === 33n))) && al_bool((bytesFindByte(low, 0n, 47n) < 0n))))));
   }
 }
 
@@ -2151,7 +2171,7 @@ export function xafCstNodeCmts(nd: unknown): unknown {
 export function xafCoreUnshadowedP(sym_2: unknown, bound: unknown, fctx: unknown): unknown {
   const topdefs = al_at(fctx, 2n);
   const mcnts = al_at(fctx, 3n);
-  return ((bound.get(sym_2) === null) && ((topdefs.get(sym_2) === null) && ((mcnts.get(sym_2) === null) && (bound.get(("__xaf_mac__" + sym_2)) === null))));
+  return (al_bool((bound.get(sym_2) === null)) && (al_bool((topdefs.get(sym_2) === null)) && (al_bool((mcnts.get(sym_2) === null)) && al_bool((bound.get(("__xaf_mac__" + sym_2)) === null)))));
 }
 
 /** Whitelist side-effect-free pure operations safe to duplicate when collapsing repeated macro parameters. */
@@ -2171,13 +2191,13 @@ export function xafTmplSymModUnsafeP(sym_2: unknown, fctx: unknown): unknown {
   } else {
     const sl = xafFindLastSlash(sym_2, al_wrap((al_len(sym_2) - 1n)));
     if (((sl > 0n) && (!(al_equal(sym_2, "/"))) && (!(al_equal(sym_2, "fx/"))) && (!(al_equal(sym_2, "f64/"))))) {
-      return (al_at(fctx, 6n)).has(al_sub(sym_2, 0n, sl));
+      return al_bool((al_at(fctx, 6n)).has(al_sub(sym_2, 0n, sl)));
     } else {
       const modLocals = al_at(fctx, 4n);
       const impSyms = al_at(fctx, 5n);
       const hasOpaque = al_at(fctx, 7n);
       const fileTopdefs = al_at(fctx, 8n);
-      return (((!(modLocals === null)) && modLocals.has(sym_2)) ? true : (impSyms.has(sym_2) ? true : (al_truthy(hasOpaque) ? ((!al_truthy(xafIsCoreSymP(sym_2))) && (!fileTopdefs.has(sym_2))) : null)));
+      return (((!(modLocals === null)) && modLocals.has(sym_2)) ? true : (impSyms.has(sym_2) ? true : (al_truthy(hasOpaque) ? (al_bool((!al_truthy(xafIsCoreSymP(sym_2)))) && al_bool((!fileTopdefs.has(sym_2)))) : null)));
     }
   }
 }
@@ -2190,7 +2210,7 @@ export function xafBinderModUnsafeP(v: unknown, fctx: unknown): unknown {
     const modLocals = al_at(fctx, 4n);
     const impSyms = al_at(fctx, 5n);
     const hasOpaque = al_at(fctx, 7n);
-    return (al_truthy(hasOpaque) ? hasOpaque : (((!(modLocals === null)) && modLocals.has(v)) || impSyms.has(v)));
+    return (al_truthy(hasOpaque) ? hasOpaque : ((al_bool((!(modLocals === null))) && al_bool(modLocals.has(v))) || al_bool(impSyms.has(v))));
   }
 }
 
@@ -2217,7 +2237,7 @@ export function xafPatBindersModOkP(patNd: unknown, fctx: unknown): unknown {
         if ((al_equal(low, "_") || al_equal(low, "nil") || al_equal(low, "t") || ((al_len(low) > 0n) && (al_at(low, 0n) === 58n)))) {
           return true;
         } else {
-          return (!(al_truthy(xafBinderModUnsafeP(low, fctx))));
+          return al_bool((!(al_truthy(xafBinderModUnsafeP(low, fctx)))));
         }
       } else {
         return true;
@@ -2357,7 +2377,7 @@ export function xafIsBuiltinTypeNodeP(nd: unknown, tparams: unknown): unknown {
     return true;
   } else if (al_truthy(xafIsSymNode(nd))) {
     const s = al_at(nd, 2n);
-    return (tparams.has(s) || (((al_len(s) > 1n) && (al_at(s, 0n) === 33n)) || (al_equal(s, "int") || (al_equal(s, "i64") || (al_equal(s, "f64") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "bool") || (al_equal(s, "any") || (al_equal(s, "list") || (al_equal(s, "vec") || (al_equal(s, "map") || (al_equal(s, "pair") || (al_equal(s, "f64-vec") || (al_equal(s, "bytes") || (al_equal(s, "chan") || (al_equal(s, "pid") || (al_equal(s, "symbol") || (al_equal(s, "sym") || al_equal(s, "fn"))))))))))))))))))));
+    return (al_bool(tparams.has(s)) || ((al_bool((al_len(s) > 1n)) && al_bool((al_at(s, 0n) === 33n))) || (al_equal(s, "int") || (al_equal(s, "i64") || (al_equal(s, "f64") || (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "bool") || (al_equal(s, "any") || (al_equal(s, "list") || (al_equal(s, "vec") || (al_equal(s, "map") || (al_equal(s, "pair") || (al_equal(s, "f64-vec") || (al_equal(s, "bytes") || (al_equal(s, "chan") || (al_equal(s, "pid") || (al_equal(s, "symbol") || (al_equal(s, "sym") || al_equal(s, "fn"))))))))))))))))))));
   } else {
     return null;
   }
@@ -2495,7 +2515,7 @@ export function xafMacrosExportsList(): unknown {
 
 /** Validate a module alias or `:only` symbol name (non-keyword, non-cap, unqualified). */
 export function xafValidAliasSymP(low: unknown): unknown {
-  return ((!(low === null)) && ((al_len(low) > 0n) && ((!(al_at(low, 0n) === 58n)) && ((!(al_at(low, 0n) === 33n)) && (bytesFindByte(low, 0n, 47n) < 0n)))));
+  return (al_bool((!(low === null))) && (al_bool((al_len(low) > 0n)) && (al_bool((!(al_at(low, 0n) === 58n))) && (al_bool((!(al_at(low, 0n) === 33n))) && al_bool((bytesFindByte(low, 0n, 47n) < 0n))))));
 }
 
 /** Parse the symbol list following `:only` in an `(import ...)` form. */
@@ -2632,8 +2652,8 @@ export function xafApplyImportToFctx(nd: unknown, fctx: unknown, mmods: unknown,
           return [t1Map, t2List, topdefs, mcnts, modLocals, impSyms, aliases2, true, fileTopdefs];
         } else {
           const aliases2 = ((alias === null) ? impAliases : mapPut(impAliases, alias, true));
-          const isLocalMod = modExports.has(modn);
-          const isStdMacros = (al_equal(modn, "macros") && ((!mmods.has("macros")) && (!al_truthy(isLocalMod))));
+          const isLocalMod = al_bool(modExports.has(modn));
+          const isStdMacros = (al_equal(modn, "macros") && (al_bool((!mmods.has("macros"))) && al_bool((!al_truthy(isLocalMod)))));
           const t1New = ((al_truthy(isStdMacros) && ((alias === null) || al_equal(aconf.get(alias), "macros"))) ? (() => {
   const pfx = ((alias === null) ? "" : (alias + "/"));
   const m1 = xafT1PutIfAllowed(t1Map, "when", pfx, onlymap, hasOnly, impSyms, alias);
@@ -2743,7 +2763,7 @@ export function xafT2QuoteLiteralOkItems(items: unknown): unknown {
 export function xafT2QuoteLiteralOkP(nd: unknown): unknown {
   const k = al_at(nd, 0n);
   if (al_eq(k, sym("atom"))) {
-    return (!al_truthy(xafHasTrailingHashNodeP(nd)));
+    return al_bool((!al_truthy(xafHasTrailingHashNodeP(nd))));
   } else if (al_eq(k, sym("quote"))) {
     return (al_equal(al_at(nd, 1n), "'") ? xafT2QuoteLiteralOkP(xafItemNode(al_at(nd, 2n))) : null);
   } else if (al_eq(k, sym("list"))) {
@@ -3068,7 +3088,7 @@ export function xafBuildFoldCtxInit(items: unknown, isMod: unknown, fileTopdefs:
  * Check whether a `(progn ...)` branch can be spliced into `when`/`unless`/`when-let` without losing comments.
  */
 export function xafPrognUnwrapOkP(nd: unknown, it: unknown, nb: unknown, fctx: unknown): unknown {
-  return (al_eq(al_at(nd, 0n), sym("list")) ? (al_equal(xafListHeadLow(nd), "progn") ? (pairp(tail(al_at(nd, 1n))) ? (al_truthy(xafCoreUnshadowedP("progn", nb, fctx)) ? ((!(al_truthy(xafItemHasCmtsP(head(al_at(nd, 1n)))))) && ((xafStripBlankTriv(al_at(nd, 2n), null) === null) && (al_len(xafItemEol(it)) === 0n))) : null) : null) : null) : null);
+  return (al_eq(al_at(nd, 0n), sym("list")) ? (al_equal(xafListHeadLow(nd), "progn") ? (pairp(tail(al_at(nd, 1n))) ? (al_truthy(xafCoreUnshadowedP("progn", nb, fctx)) ? (al_bool((!(al_truthy(xafItemHasCmtsP(head(al_at(nd, 1n))))))) && (al_bool((xafStripBlankTriv(al_at(nd, 2n), null) === null)) && al_bool((al_len(xafItemEol(it)) === 0n)))) : null) : null) : null) : null);
 }
 
 /** Tier 1 fold: rewrite `(if c body nil)` to `when` and `(if c nil body)` to `unless` with shrinkage/comment checks. */
@@ -3957,7 +3977,7 @@ export function xafXformLetForm(nd: unknown, hn: unknown, bound: unknown, flags:
     if (al_truthy(lt1Chg)) {
       return [true, lt1Nd];
     } else {
-      const [flatChg, fnd] = ((al_truthy(al_at(flags, 0n)) && (!bound.has("let*")) && (al_equal(hn, "let") || al_equal(hn, "let*"))) ? xafFlattenLetLoop(nd, null, null, null) : [null, nd]);
+      const [flatChg, fnd] = ((al_truthy(al_at(flags, 0n)) && (!bound.has("let*")) && (al_equal(hn, "let") || al_equal(hn, "let*"))) ? xafFlattenLetLoop(nd, null, null, null, bound) : [null, nd]);
       const fitems = al_at(fnd, 1n);
       const fhn = xafSymLow(xafItemNode(head(fitems)));
       const fbndsIt = head(tail(fitems));
@@ -3968,7 +3988,7 @@ export function xafXformLetForm(nd: unknown, hn: unknown, bound: unknown, flags:
       const [bdchg, bd2] = xafXformItems(fbody, nb, flags, null, null);
       const any1 = (al_truthy(flatChg) ? flatChg : (al_truthy(bchg) ? bchg : bdchg));
       const cur = (al_truthy(any1) ? xafMkListNode(cons(head(fitems), cons(xafItemWithNode(fbndsIt, (al_truthy(bchg) ? xafMkListNode(b2, al_at(fbndsNd, 2n)) : fbndsNd)), bd2)), al_at(fnd, 2n)) : nd);
-      const [flat2, fnd2] = ((al_truthy(al_at(flags, 0n)) && (!bound.has("let*")) && (al_equal(fhn, "let") || al_equal(fhn, "let*"))) ? xafFlattenLetLoop(cur, null, null, null) : [null, cur]);
+      const [flat2, fnd2] = ((al_truthy(al_at(flags, 0n)) && (!bound.has("let*")) && (al_equal(fhn, "let") || al_equal(fhn, "let*"))) ? xafFlattenLetLoop(cur, null, null, null, bound) : [null, cur]);
       const any2 = (al_truthy(any1) ? any1 : flat2);
       const c2items = al_at(fnd2, 1n);
       const c2hn = xafSymLow(xafItemNode(head(c2items)));
@@ -4028,9 +4048,9 @@ export function xafSkipDefunHeader(rest: unknown): unknown {
   const h1 = ((pairp(rest) && al_equal(xafSymLow(xafItemNode(head(rest))), "->") && pairp(tail(rest)) && pairp(tail(tail(rest)))) ? [head(rest), head(tail(rest))] : null);
   const r1 = ((h1 === null) ? rest : tail(tail(rest)));
   const c0 = ((pairp(r1) && pairp(tail(r1))) ? xafItemNode(head(r1)) : null);
-  const isCap = ((!(c0 === null)) ? al_or((al_truthy(xafIsSymNode(c0)) ? ((al_len(al_at(c0, 2n)) > 0n) && (al_at(al_at(c0, 2n), 0n) === 33n)) : null), () => (al_eq(al_at(c0, 0n), sym("list")) ? (pairp(al_at(c0, 1n)) ? (() => {
+  const isCap = ((!(c0 === null)) ? al_or((al_truthy(xafIsSymNode(c0)) ? (al_bool((al_len(al_at(c0, 2n)) > 0n)) && al_bool((al_at(al_at(c0, 2n), 0n) === 33n))) : null), () => (al_eq(al_at(c0, 0n), sym("list")) ? (pairp(al_at(c0, 1n)) ? (() => {
   const s = xafSymLow(xafItemNode(head(al_at(c0, 1n))));
-  return ((!(s === null)) && ((al_len(s) > 0n) && (al_at(s, 0n) === 33n)));
+  return (al_bool((!(s === null))) && (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 33n))));
 })() : null) : null)) : null);
   if (al_truthy(isCap)) {
     return [xafAppend(h1, [head(r1)]), tail(r1)];
@@ -4335,7 +4355,7 @@ export function xafEmitCondClause(src: unknown, ci: unknown, col: unknown): unkn
       const ts = xafEmitItemBody(src, tIt, al_wrap((col + 1n)));
       const bTr = xafItemTriv(bIt);
       const bsInline = xafEmitItemBody(src, bIt, (col + 2n + al_len(ts)));
-      const inlineOk = ((tTr === null) && ((bTr === null) && ((al_at(cnd, 2n) === null) && ((!al_truthy(xafHasNl(ts))) && ((!al_truthy(xafHasTrailingLineCmt(ts))) && ((!al_truthy(xafHasNl(bsInline))) && ((!al_truthy(xafHasTrailingLineCmt(bsInline))) && ((col + 3n + al_len(ts) + al_len(bsInline)) <= 78n))))))));
+      const inlineOk = (al_bool((tTr === null)) && (al_bool((bTr === null)) && (al_bool((al_at(cnd, 2n) === null)) && (al_bool((!al_truthy(xafHasNl(ts)))) && (al_bool((!al_truthy(xafHasTrailingLineCmt(ts)))) && (al_bool((!al_truthy(xafHasNl(bsInline)))) && (al_bool((!al_truthy(xafHasTrailingLineCmt(bsInline)))) && al_bool(((col + 3n + al_len(ts) + al_len(bsInline)) <= 78n)))))))));
       if (al_truthy(inlineOk)) {
         return (tr + xafSpaces(col) + "(" + ts + " " + bsInline + ")" + eolS);
       } else {
@@ -4535,7 +4555,7 @@ export function xafEmitNode(src: unknown, nd: unknown, col: unknown): unknown {
           }
         } else if (al_truthy((() => {
   const bn = xafBaseSymName(hn);
-  return (pairp(args) && ((xafListLen(args) >= 3n) && (al_equal(bn, "if-let") || (al_equal(bn, "when") || (al_equal(bn, "unless") || al_equal(bn, "when-let"))))));
+  return (pairp(args) && (al_bool((xafListLen(args) >= 3n)) && (al_equal(bn, "if-let") || (al_equal(bn, "when") || (al_equal(bn, "unless") || al_equal(bn, "when-let"))))));
 })())) {
           const a0It = head(args);
           const a0S = xafEmitItemBody(src, a0It, (col + 2n + al_len(hdS)));
@@ -4598,6 +4618,43 @@ export function xafRefParse(src: unknown): unknown {
   }
 }
 
+/** Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang. */
+export function xafBarEscapeAtom(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return bytesConcat(reverse(cons("|", acc)));
+  } else {
+    const c = al_at(s, i);
+    if ((c === 124n)) {
+      return xafBarEscapeAtom(s, al_wrap((i + 1n)), n, cons("\\|", acc));
+    } else if ((c === 92n)) {
+      return xafBarEscapeAtom(s, al_wrap((i + 1n)), n, cons("\\\\", acc));
+    } else {
+      return xafBarEscapeAtom(s, al_wrap((i + 1n)), n, cons(al_sub(s, i, al_wrap((i + 1n))), acc));
+    }
+  }
+}
+
+/** Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang. */
+export function xafGuardLeadShebang(sbPfx: unknown, items: unknown): unknown {
+  if (((al_len(sbPfx) > 0n) || (items === null))) {
+    return items;
+  } else {
+    const it = head(items);
+    const nd = xafItemNode(it);
+    if (((xafItemTriv(it) === null) && al_eq(al_at(nd, 0n), sym("atom")) && al_truthy((() => {
+  const raw = al_at(nd, 1n);
+  return (al_bool((al_len(raw) >= 2n)) && (al_bool((al_at(raw, 0n) === 35n)) && al_bool((al_at(raw, 1n) === 33n))));
+})()))) {
+      const raw = al_at(nd, 1n);
+      const qraw = xafBarEscapeAtom(raw, 0n, al_len(raw), ["|"]);
+      const nnd = [sym("atom"), qraw, al_at(nd, 2n), -1n, -1n, 0n, true];
+      return cons(xafMkItem(null, nnd, xafItemEol(it)), tail(items));
+    } else {
+      return items;
+    }
+  }
+}
+
 /** Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string. */
 /** @caps !try */
 export function xafFormatChecked(src: unknown, flags: unknown): unknown {
@@ -4605,6 +4662,7 @@ export function xafFormatChecked(src: unknown, flags: unknown): unknown {
   if ((ok === null)) {
     return [null, ("internal reader disagreement (parse-lisp accepts this source): " + items), null];
   } else {
+    const sbPfx = al_sub(src, 0n, xafShebangEnd(src));
     const hasUq = xafItemsHaveUqOrImpLoop(xafPushItemNodes(items, null));
     const initB = (al_truthy(hasUq) ? mapPut(new Map(), "__xaf_uq_file__", true) : new Map());
     const [b0, mmods, mexports] = xafCollectMacrosWithMods(items, initB);
@@ -4616,27 +4674,32 @@ export function xafFormatChecked(src: unknown, flags: unknown): unknown {
       if ((!al_truthy(chg))) {
         return [true, null, src];
       } else {
-        return xafCheckedOut((xafEmitTopLoop(src, items2, null) + xafEmitTriv(trail, 0n, null)));
+        const gitems = xafGuardLeadShebang(sbPfx, items2);
+        return xafCheckedOut(sbPfx, (sbPfx + xafEmitTopLoop(src, gitems, null) + xafEmitTriv(trail, 0n, null)));
       }
     } else {
       const [chg, items2] = xafXformItems(items, b0, flags, null, null);
       if ((!al_truthy(chg))) {
         return [true, null, src];
       } else {
-        return xafCheckedOut((xafEmitTopLoop(src, items2, null) + xafEmitTriv(trail, 0n, null)));
+        const gitems = xafGuardLeadShebang(sbPfx, items2);
+        return xafCheckedOut(sbPfx, (sbPfx + xafEmitTopLoop(src, gitems, null) + xafEmitTriv(trail, 0n, null)));
       }
     }
   }
 }
 
-/** ours: a rewrite must still parse (fail closed instead of writing a broken file) */
+/** Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed). */
 /** @caps !try */
-export function xafCheckedOut(out: unknown): unknown {
+export function xafCheckedOut(sbPfx: unknown, out: unknown): unknown {
   const chk = xafRefParse(out);
-  if (al_truthy(head(chk))) {
-    return [true, true, out];
-  } else {
+  const outSb = al_sub(out, 0n, xafShebangEnd(out));
+  if ((head(chk) === null)) {
     return [null, ("internal error: rewritten output does not parse: " + tail(chk)), null];
+  } else if ((!(al_equal(outSb, sbPfx)))) {
+    return [null, "internal error: rewritten output altered byte-0 shebang prefix", null];
+  } else {
+    return [true, true, out];
   }
 }
 
@@ -4723,7 +4786,7 @@ export function xafDiscValidPrefixP(pfx: unknown): unknown {
   } else {
     const sample = (pfx + "1");
     const low = stringDowncase(sample);
-    return ((!al_truthy(xafAtomIsNumP(sample))) ? (al_truthy(xafValidMacroBinderP(low)) ? ((!al_truthy(xafT2ReservedNameP(low))) && (!al_truthy(xafIsGsSymP(low)))) : null) : null);
+    return ((!al_truthy(xafAtomIsNumP(sample))) ? (al_truthy(xafValidMacroBinderP(low)) ? (al_bool((!al_truthy(xafT2ReservedNameP(low)))) && al_bool((!al_truthy(xafIsGsSymP(low))))) : null) : null);
   }
 }
 
@@ -4825,7 +4888,7 @@ export function xafDiscDelIfHas(m: unknown, k: unknown): unknown {
 
 /** Check whether a local binder node can be safely alpha-renamed to a fresh `vN#` auto-gensym. */
 export function xafDiscFreshBinderP(nd: unknown, used: unknown): unknown {
-  return (al_truthy(xafIsSymNode(nd)) ? (al_truthy(xafValidMacroBinderP(al_at(nd, 2n))) ? ((!(al_truthy(xafIsCoreSymP(al_at(nd, 2n))))) && ((!al_truthy(xafIsGsNodeP(nd))) && (!(used.has(al_at(nd, 2n)))))) : null) : null);
+  return (al_truthy(xafIsSymNode(nd)) ? (al_truthy(xafValidMacroBinderP(al_at(nd, 2n))) ? (al_bool((!(al_truthy(xafIsCoreSymP(al_at(nd, 2n)))))) && (al_bool((!al_truthy(xafIsGsNodeP(nd)))) && al_bool((!(used.has(al_at(nd, 2n))))))) : null) : null);
 }
 
 /** Alpha-normalize `lambda`/`bind` parameter lists (renaming binders when scoped discovery is active). */
@@ -5181,7 +5244,7 @@ export function xafDiscWalkLoop(stk: unknown, fileIdx: unknown, fnHasCmts: unkno
             return xafDiscWalkLoop(rem, fileIdx, fnHasCmts, fileHasInt, seq, sitesRev, outMap);
           } else {
             const inId = al_wrap((seq + 1n));
-            const recOk = ((!(hn === null)) && (!al_truthy(xafT2BadTmplHeadP(hd))));
+            const recOk = (al_bool((!(hn === null))) && al_bool((!al_truthy(xafT2BadTmplHeadP(hd)))));
             const sites2 = (al_truthy(recOk) ? cons([fileIdx, inId, nd, bound, fctx, fnHasCmts, fileHasInt], sitesRev) : sitesRev);
             const rem1 = cons([sym("exit"), inId], rem);
             const stk2 = (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && (xafListLen(items) >= 3n) && al_eq(al_at(xafItemNode(head(tail(items))), 0n), sym("list"))) ? (() => {
@@ -5665,7 +5728,7 @@ export function xafDiscIsHoleP(nd: unknown): unknown {
 /** Identify AST nodes (vectors, dotted pairs, quotes/unquotes) that cannot appear literally inside a template. */
 export function xafDiscNonTmplNodeP(nd: unknown): unknown {
   const k = al_at(nd, 0n);
-  return (al_eq(k, sym("vec")) ? true : (al_eq(k, sym("dot")) ? true : al_or(xafIsAnyQqP(nd), () => al_or(xafIsUnqSpliceP(nd), () => ((!(xafUnqInner(nd) === null)) || (al_eq(k, sym("quote")) && (!(al_equal(al_at(nd, 1n), "'") && al_truthy(xafT2QuoteLiteralOkP(nd))))))))));
+  return (al_eq(k, sym("vec")) ? true : (al_eq(k, sym("dot")) ? true : al_or(xafIsAnyQqP(nd), () => al_or(xafIsUnqSpliceP(nd), () => (al_bool((!(xafUnqInner(nd) === null))) || (al_eq(k, sym("quote")) && al_bool((!(al_equal(al_at(nd, 1n), "'") && al_truthy(xafT2QuoteLiteralOkP(nd)))))))))));
 }
 
 /** Sanitize a list of CST items by replacing non-template nodes with holes. */
@@ -6535,11 +6598,11 @@ export function xafDiscChildMatchP(flt: unknown, nc: unknown): unknown {
   const its = al_at(nc, 1n);
   return (pairp(its) ? (() => {
   const hd = xafItemNode(head(its));
-  return (al_truthy(xafIsSymNode(hd)) ? (al_equal(al_at(hd, 2n), al_at(flt, 2n)) && (xafListLen(its) === al_at(flt, 1n))) : null);
+  return (al_truthy(xafIsSymNode(hd)) ? (al_equal(al_at(hd, 2n), al_at(flt, 2n)) && al_bool((xafListLen(its) === al_at(flt, 1n)))) : null);
 })() : null);
 })() : null);
     } else {
-      return (al_eq(al_at(nc, 0n), sym("list")) && (xafListLen(al_at(nc, 1n)) === al_at(flt, 1n)));
+      return (al_eq(al_at(nc, 0n), sym("list")) && al_bool((xafListLen(al_at(nc, 1n)) === al_at(flt, 1n))));
     }
   }
 }
@@ -6747,7 +6810,7 @@ export function xafDiscCandBetterP(a: unknown, b: unknown): unknown {
     } else if ((ma < mb)) {
       return null;
     } else {
-      return (xafDiscStrCmp(al_at(a, 4n), al_at(b, 4n)) < 0n);
+      return al_bool((xafDiscStrCmp(al_at(a, 4n), al_at(b, 4n)) < 0n));
     }
   }
 }
@@ -6916,9 +6979,11 @@ export function xafCollectCmtsLoop(s: unknown, i: unknown, n: unknown, m: unknow
   }
 }
 
-/** Verify that formatting neither dropped, altered, nor reordered a single comment. */
+/** Verify that formatting neither dropped, altered, nor reordered any shebang line or comment. */
 export function xafCheckCommentsPreserved(before: unknown, after: unknown): unknown {
-  return al_equal(xafCollectCmtsLoop(before, 0n, al_len(before), null, null, null), xafCollectCmtsLoop(after, 0n, al_len(after), null, null, null));
+  const sbB = xafShebangEnd(before);
+  const sbA = xafShebangEnd(after);
+  return (al_equal(al_sub(before, 0n, sbB), al_sub(after, 0n, sbA)) && al_equal(xafCollectCmtsLoop(before, sbB, al_len(before), null, null, null), xafCollectCmtsLoop(after, sbA, al_len(after), null, null, null)));
 }
 
 /** Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency. */
@@ -7191,6 +7256,9 @@ export function xafRunAuditRegressionTests(): unknown {
     print("[FAIL] audit-r4-h1-upper-bar-internal-sym-discover-blocked");
     return null;
   }
+})(), (() => {
+  const allDef = [true, true, true, true, null, null];
+  return xafAllPass(xafStUnchanged("audit-r4-4-cond-bar-t-let-blocked", "(def f (a b)\n  (let ((|t| nil))\n    (if a 1 (if b 2 3))))\n", allDef), xafStUnchanged("audit-r4-4-cond-bar-T-param-blocked", "(def f (|T| a b)\n  (if a 1 (if b 2 3)))\n", allDef), xafStUnchanged("audit-r4-4-cond-bar-t-test-blocked", "(def f (a b)\n  (if |t| 1 (if b 2 3)))\n", allDef), xafStUnchanged("audit-r4-4-fold-iflet-bar-t-blocked", "(import macros)\n(def f (x)\n  (let ((|t| x))\n    (if |t| (+ |t| 1) 99)))\n", allFold), xafStUnchanged("audit-r4-4-fold-iflet-bar-nil-empty-blocked", "(import macros)\n(def f (x)\n  (list\n    (let ((|nil| x)) (if |nil| (+ |nil| 1) 99))\n    (let ((|| x)) (if || (+ || 1) 99))))\n", allFold), xafStCase("audit-rev-h4-bar-pipe-bijective-let", "(def f (x)\n  (let ((|\\|12| x) (|12| 99))\n    (let ((z (+ |\\|12| |12|)))\n      z)))\n", "(def f (x)\n  (let* ((|\\|12| x)\n         (|12| 99)\n         (z (+ |\\|12| |12|)))\n    z))\n", allDef), xafStCase("audit-rev-h4-fold-bar-pipe-nil-valid-binder", "(import macros)\n(def f (x)\n  (let ((|\\|nil| x))\n    (if |\\|nil| (+ |\\|nil| 1) 99)))\n", "(import macros)\n(def f (x)\n  (if-let (|\\|nil| x)\n    (+ |\\|nil| 1)\n    99))\n", allFold), xafStUnchanged("audit-sol-4-par-let-inner-macro-not-letstar", "(defmacro get-x () `x)\n(def main ()\n  (let ((x 10))\n    (let ((x 20) (y (get-x)))\n      (list x y))))\n", allDef), xafStUnchanged("audit-sol-4-par-let-outer-macro-not-letstar", "(defmacro get-x () `x)\n(def main (x)\n  (let ((x 20) (y (get-x)))\n    (let ((z 30))\n      (list x y z))))\n", allDef));
 })());
 }
 
@@ -7205,7 +7273,7 @@ export function xafStAtomicGuards(): unknown {
   const rRo = sysExec(["/bin/sh", "-c", xafAtomicScript(), "_", (d + "/ro")], "new");
   const chk = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; cd \"$1\" && [ \"$(cat plain)\" = new ] && [ \"$(cat hl)\" = old ] && [ \"$(cat hl2)\" = old ] && [ \"$(cat ro)\" = old ]", "_", d], "");
   const _rm = sysExec(["/bin/sh", "-c", "PATH=/usr/bin:/bin; chmod -R u+w -- \"$1\"; rm -rf -- \"$1\"", "_", d], "");
-  const ok = ((nth(0n, setup) === 0n) && ((nth(0n, rPlain) === 0n) && ((nth(0n, rHl) === 1n) && ((nth(0n, rRo) === 1n) && (nth(0n, chk) === 0n)))));
+  const ok = (al_bool((nth(0n, setup) === 0n)) && (al_bool((nth(0n, rPlain) === 0n)) && (al_bool((nth(0n, rHl) === 1n)) && (al_bool((nth(0n, rRo) === 1n)) && al_bool((nth(0n, chk) === 0n))))));
   if (al_truthy(ok)) {
     print("  [PASS] in-place writer refuses hard-linked and read-only files");
     return true;
@@ -7220,16 +7288,16 @@ export function xafStAtomicGuards(): unknown {
 export function xafRunSelfTest(): unknown {
   const all = [true, true, true, true, null, null];
   const ok = xafAllPass(xafStCase("nested-let-to-letstar", "(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all), xafStCase("buf-chain-to-thread", "(def emit (acc)\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      (xa-rt-epi-onto buf))))\n", "(def emit (acc)\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    (xa-op2 \"and-ri\" 1 31)\n    xa-rt-epi-onto))\n", all), xafStCase("linear-renamed-chain-to-thread", "(def emit2 (mod)\n  (let ((m1 (xa-cmod-emit (list 1 11 0) mod)))\n    (let ((m2 (xa-cmod-emit (list 2 10 4 0) m1)))\n      (xa-cmod-emit (list 3 4 0 2) m2))))\n", "(def emit2 (mod)\n  (->> mod\n    (xa-cmod-emit (list 1 11 0))\n    (xa-cmod-emit (list 2 10 4 0))\n    (xa-cmod-emit (list 3 4 0 2))))\n", all), xafStCase("preserve-comments-in-thread", "(def emitc (acc)\n  ;; start\n  (let ((buf (xa-op1 \"label\" \"L1\" acc)))\n    ;; middle\n    (let ((buf (xa-op2 \"and-ri\" 1 31 buf)))\n      ;; end\n      (xa-op1 \"jmp\" \"done\" buf))))\n", "(def emitc (acc)\n  ;; start\n  (->> acc\n    (xa-op1 \"label\" \"L1\")\n    ;; middle\n    (xa-op2 \"and-ri\" 1 31)\n    ;; end\n    (xa-op1 \"jmp\" \"done\")))\n", all), xafStCase("elseif-to-cond", "(def g (x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      30)))\n", "(def g (x)\n  (cond\n    ((= x 1) 10)\n    ((= x 2) 20)\n    (t 30)))\n", all), xafStCase("then-guard-to-and", "(def h (a b)\n  (if a\n    (if b\n      42\n      nil)\n    nil))\n", "(def h (a b)\n  (if (and a b)\n    42\n    nil))\n", all), xafStUnchanged("no-corrupt-par-let-shadow", "(def s (a)\n  (let ((a 1) (b a))\n    (let ((c (+ a b)))\n      c)))\n", all), xafStUnchanged("no-cond-when-t-shadowed", "(def st (t x)\n  (if (= x 1)\n    10\n    (if (= x 2)\n      20\n      t)))\n", all), xafStCase("no-thread-when-double-use", "(def dbl (acc)\n  (let ((b (f acc)))\n    (let ((b (g b b)))\n      (h b))))\n", "(def dbl (acc)\n  (let* ((b (f acc))\n         (b (g b b)))\n    (h b)))\n", all), xafStUnchanged("skip-quoted-code", "(def q ()\n  '(let ((a 1)) (let ((b 2)) (if a (if b 1 2) 3))))\n", all), xafStCase("no-peel-impure-init-order", "(def ord (a)\n  (let ((b (f (err1 a) (err2 a))))\n    (let ((b (g b)))\n      (h b))))\n", "(def ord (a)\n  (->> (f (err1 a) (err2 a))\n    g\n    h))\n", all), xafStCase("nested-call-unwrap-in-thread", "(def nest (acc)\n  (let ((buf (xa-rt-data-q \"a\" 0 acc)))\n    (let ((buf (xa-rt-data-q \"c\" 0 (xa-rt-data-q \"b\" 0 buf))))\n      (xa-rt-data-q \"d\" 0 buf))))\n", "(def nest (acc)\n  (->> acc\n    (xa-rt-data-q \"a\" 0)\n    (xa-rt-data-q \"b\" 0)\n    (xa-rt-data-q \"c\" 0)\n    (xa-rt-data-q \"d\" 0)))\n", all), xafStCase("flatten-nested-and-or", "(def ao (a b c d)\n  (and a (and b (or c (or d nil)))))\n", "(def ao (a b c d)\n  (and a b (or c d nil)))\n", all), xafStUnchanged("no-splice-empty-and", "(def ea (a)\n  (and a (and)))\n", all), xafStUnchanged("quote-delim-after-atom", "(def q2 (a)\n  (list a'(if c1 (if c2 1 2) 3)))\n", all), xafStCmtOk("head-item-comment-preserved", "(def ; head-cmt\n  f (x)\n  (let ((a x))\n    (let ((b a))\n      b)))\n", all), xafStCmtOk("elseif-els-eol-and-trail-order", "(def f (x)\n  (if (= x 1)\n    10 ; thn1\n    (if (= x 2)\n      20\n      30 ; inner-els\n      ; inner-trail\n      ) ; els-eol\n    ; outer-trail\n    ))\n", all), xafStCmtOk("let-bnds-eol-and-trail-order", "(def f (x)\n  (let ((a x)) ; outer-bnds-eol\n    (let ((b a)) ; inner-bnds-eol\n      (+ a b)\n      ; inner-trail\n      )\n    ; outer-trail\n    ))\n", all), xafStCmtOk("thread-bnds-eol-and-trail-preserved", "(def f (acc)\n  (let ((buf (g1 acc))) ; b1-eol\n    (let ((buf (g2 buf))) ; b2-eol\n      (g3 buf)\n      ; t-inner\n      )\n    ; t-outer\n    ))\n", all), xafStCmtOk("if-and-andor-comments-preserved", "(def f (a b c)\n  (list\n    (if a ; tst1-eol\n      (if b ; tst2-eol\n        42\n        nil)\n      nil)\n    (and a (and ; spliced-hd\n      b c ; inner-trail\n      ) ; outer-trail\n      )))\n", all), xafAllPass(xafStCmtOk("nested-quote-comment", "(def nq ()\n  ' ; q1\n  'a)\n", all), xafStParseErr("reject-dotted-vec", "(def dv () #(1 . 2))\n", all)), xafStCmtOk("cond-test-leading-comment", "(def f (x)\n  (if\n    ;; tst-lead\n    (= x 1)\n    10\n    (if (= x 2) 20 30)))\n", all), xafStUnchanged("skip-const-vec-literal", "(def main ()\n  #((let ((a 1)) (let ((b 2)) (+ a b))) (if a 1 (if b 2 3))))\n", all), xafStCase("preserve-contracts-no-cond", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let ((a x))\n    (let ((b a))\n      b)))\n", "(def f ((x int)) -> int\n  (ensures (if (> x 0) (> result 0) (if (< x 0) (< result 0) (= result 0))))\n  (let* ((a x)\n         (b a))\n    b))\n", all), xafStCase("no-peel-unique-producer", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (let* ((a (consume (vec 1 2 3)))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def main ()\n  (->> (consume (vec 1 2 3))\n    g\n    h))\n", all), xafStCase("no-peel-unique-param", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (let* ((a (consume v))\n         (b (g a)))\n    (h b)))\n", "(def- consume ((v !vec)) -> !vec v)\n(def use-v ((v !vec))\n  (->> (consume v)\n    g\n    h))\n", all), xafStCase("no-thread-when-shadowed", "(def f ((->> i64) (x i64)) -> i64\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (- b 3))))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", "(def f ((->> i64) (x i64)) -> i64\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (- b 3)))\n(def g (x)\n  (let* ((->> 1)\n         (a (g1 x))\n         (b (g2 a)))\n    (g3 b)))\n", all), xafStUnchanged("no-letstar-when-shadowed", "(def f (let* x)\n  (let ((a x))\n    (let ((b a))\n      (+ a b))))\n", all), xafStUnchanged("no-cond-and-thread-in-match-shadow", "(def g (x a b y)\n  (list\n    (match x\n      ((Mk cond) (if a 1 (if b 2 3))))\n    (match x\n      ((Mk and) (if a (if b 1 nil) nil)))\n    (match x\n      ((Mk ->>) (let* ((p (g1 y)) (q (g2 p))) (g3 q))))))\n", all), xafStCase("preserve-quasiquote-unquote-splice", "(def qq (x xs)\n  (let ((a x))\n    (let ((b `(1 ,a ,@xs)))\n      b)))\n", "(def qq (x xs)\n  (let* ((a x)\n         (b `(1 ,a ,@xs)))\n    b))\n", all), xafStUnchanged("preserve-defmacro-and-calls", "(defmacro my-let-ok (bnds &rest body)\n  `(let ((r# ,(car bnds))) (if r# (progn ,@body) nil)))\n(def f (x)\n  (my-let-ok (x) (let ((a 1)) (let ((b 2)) (+ a b)))))\n", all), xafStUnchanged("no-thread-user-macro-call", "(defmacro mstep (x) `(+ ,x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-mod-qualified-and-aliased-macro", "(module mm (export mstep) (defmacro mstep (x) `(+ ,x 1)))\n(import mm :as a)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (mm/mstep b)))\n    (g2 b)))\n(def g (acc)\n  (let* ((b (g1 acc))\n         (b (a/mstep b)))\n    (g2 b)))\n", all), xafStUnchanged("no-thread-external-import-call", "(import extmod)\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (extmod/mstep b)))\n    (g2 b)))\n", all), xafStCase("mod-private-macro-does-not-leak", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (let* ((b (g1 acc))\n         (b (step b)))\n    (g2 b)))\n", "(module mm (defmacro step (x) `(+ ,x 1)))\n(def step (x) (+ x 1))\n(def f (acc)\n  (->> acc\n    g1\n    step\n    g2))\n", all), xafStCase("bar-symbols-with-delimiters-kept-verbatim", "(def f (x)\n  (let ((a |x ; y|))\n    (let ((b (g |)| |\"| a)))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |x ; y|)\n         (b (g |)| |\"| a)))\n    (+ a b)))\n", all), xafStCase("bar-symbol-mentions-its-plain-name", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", "(def f (x)\n  (let* ((a (f1 x))\n         (b (g1 |a| a)))\n    (h b)))\n", all), xafStCase("multiline-bar-symbol-never-reindented", "(def f (x)\n  (let ((a |p;\n  q|))\n    (let ((b a))\n      (+ a b))))\n", "(def f (x)\n  (let* ((a |p;\n  q|)\n         (b a))\n    (+ a b)))\n", all), (al_truthy(xafStCmtOk("comment-after-bar-with-quote", "(def f (x)\n  (list |a\"b| x)) ; real\n", all)) ? (al_truthy(xafStParseErr("reject-unterminated-bar", "(def f () |abc)\n", all)) ? xafStParseErr("reject-dotted-vec-after-bar", "(def f () #(|a| . 2))\n", all) : null) : null), (al_truthy(xafStCase("dot-is-ordinary-unless-penultimate-in-list", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", "(def f () (list '(. a) '(a . b c) #(. 1) '(a . b) '|.| '.))\n", all)) ? xafStCmtOk("comment-between-dot-and-tail", "(def f () '(a . ; c\n b))\n", all) : null), (() => {
-  const ok = (al_truthy(xafAtomIsNumP("1.5")) ? (al_truthy(xafAtomIsNumP("+1.5")) ? (al_truthy(xafAtomIsNumP("-0.0")) ? (al_truthy(xafAtomIsNumP("1e5")) ? (al_truthy(xafAtomIsNumP("2E-3")) ? (al_truthy(xafAtomIsNumP("-5")) ? (al_truthy(xafAtomIsNumP("5")) ? ((!al_truthy(xafAtomIsNumP("+5"))) && ((!al_truthy(xafAtomIsNumP("1."))) && ((!al_truthy(xafAtomIsNumP(".5"))) && ((!al_truthy(xafAtomIsNumP("1abc"))) && ((!al_truthy(xafAtomIsNumP("-"))) && ((!al_truthy(xafAtomIsNumP("1e"))) && ((!al_truthy(xafAtomIsNumP("1.2.3"))) && ((!al_truthy(xafAtomIsNumP("0x1f"))) && (!al_truthy(xafAtomIsNumP("1e+"))))))))))) : null) : null) : null) : null) : null) : null) : null);
+  const ok = (al_truthy(xafAtomIsNumP("1.5")) ? (al_truthy(xafAtomIsNumP("+1.5")) ? (al_truthy(xafAtomIsNumP("-0.0")) ? (al_truthy(xafAtomIsNumP("1e5")) ? (al_truthy(xafAtomIsNumP("2E-3")) ? (al_truthy(xafAtomIsNumP("-5")) ? (al_truthy(xafAtomIsNumP("5")) ? (al_bool((!al_truthy(xafAtomIsNumP("+5")))) && (al_bool((!al_truthy(xafAtomIsNumP("1.")))) && (al_bool((!al_truthy(xafAtomIsNumP(".5")))) && (al_bool((!al_truthy(xafAtomIsNumP("1abc")))) && (al_bool((!al_truthy(xafAtomIsNumP("-")))) && (al_bool((!al_truthy(xafAtomIsNumP("1e")))) && (al_bool((!al_truthy(xafAtomIsNumP("1.2.3")))) && (al_bool((!al_truthy(xafAtomIsNumP("0x1f")))) && al_bool((!al_truthy(xafAtomIsNumP("1e+")))))))))))) : null) : null) : null) : null) : null) : null) : null);
   print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "number-grammar-matches-reader"));
   return ok;
 })(), (() => {
-  const ok = (al_equal(xafBarLow("|X|"), "x") && (al_equal(xafBarLow("|nil|"), "|nil") && (al_equal(xafBarLow("|T|"), "|t") && (al_equal(xafBarLow("|12|"), "|12") && (al_equal(xafBarLow("||"), "|") && (al_equal(xafBarLow("|.|"), "|.") && (al_equal(xafBarLow("|a\\|b|"), "a|b") && al_equal(xafBarLow("|a\\nb|"), "a\nb"))))))));
+  const ok = (al_equal(xafBarLow("|X|"), "x") && (al_equal(xafBarLow("|nil|"), "|nil") && (al_equal(xafBarLow("|T|"), "t") && (al_equal(xafBarLow("|12|"), "|12") && (al_equal(xafBarLow("||"), "|") && (al_equal(xafBarLow("|.|"), "|.") && (al_equal(xafBarLow("|\\|12|"), "||12") && (al_equal(xafBarLow("|\\|nil|"), "||nil") && (al_equal(xafBarLow("|\\|.|"), "||.") && (al_equal(xafBarLow("|\\||"), "||") && (al_equal(xafBarLow("|a\\|b|"), "a|b") && al_equal(xafBarLow("|a\\nb|"), "a\nb"))))))))))));
   print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "bar-symbol-keys"));
   return ok;
-})(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), (al_truthy(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? (al_truthy(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) : null) : null), (al_truthy(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) ? xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) : null), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests());
+})(), xafStCase("no-thread-kw-macro-and-compiler-macros", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", "(def f (ctx x)\n  (let* ((mx (g1 x))\n         (nctx (xa-fnctx-upd ctx :slot 1 :maxslot mx)))\n    (cons 0 nctx)))\n(def g (obj x)\n  (let* ((v (h1 x))\n         (o2 (ext-upd obj :field v)))\n    (h2 o2)))\n", all), (al_truthy(xafStCase("no-capture-quasiquote-quote-unquote-let", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b `',a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? (al_truthy(xafStCase("no-capture-nested-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b ``',,a))\n    (let ((c (+ a b)))\n      c)))\n", all)) ? xafStCase("no-capture-explicit-quasiquote-quote-unquote", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", "(def f (a)\n  (let ((a 1) (b (quasiquote (quote (unquote a)))))\n    (let ((c (+ a b)))\n      c)))\n", all) : null) : null), (al_truthy(xafStCase("no-thread-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 `',a b)))\n", all)) ? xafStCase("no-thread-nested-quasiquote-quote-unquote", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", "(def f (x)\n  (let* ((a (g1 x))\n         (b (g2 a)))\n    (g3 ``',,a b)))\n", all) : null), (al_truthy(xafStCase("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all)) ? (al_truthy(xafStCase("preserve-shebang-blank-and-weird-chars", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) ? (al_truthy(xafStCase("preserve-shebang-only-no-newline", "#!/usr/bin/env alien-run", "#!/usr/bin/env alien-run", all)) ? (al_truthy(xafStCase("no-promote-leading-space-hashbang-atom", " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) ? (al_truthy(xafStCase("no-promote-leading-nl-hashbang-atom-with-bar-bs", "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n", "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n", all)) ? xafStParseErr("reject-shebang-after-space-with-unclosed", " #!/bin/sh (\n(def f () 1)\n", all) : null) : null) : null) : null) : null), xafStAtomicGuards(), xafRunFoldSelfTests(), xafRunDiscoverSelfTests(), xafRunAuditRegressionTests());
   if (al_truthy(ok)) {
-    print("[PASS] alien-fmt self-test: 111/111 cases passed");
+    print("[PASS] alien-fmt self-test: 120/120 cases passed");
     return 0n;
   } else {
     print("[FAIL] alien-fmt self-test failed");
@@ -7254,7 +7322,7 @@ export function xafWriteStdout(s: unknown): unknown {
 /** @caps !exec */
 export function xafNotRegularP(path: unknown): unknown {
   const ex = sysExec(["/bin/sh", "-c", "if [ -L \"$1\" ] || [ ! -f \"$1\" ]; then exit 0; else exit 1; fi", "_", path], "");
-  return (nth(0n, ex) === 0n);
+  return al_bool((nth(0n, ex) === 0n));
 }
 
 /** Return the POSIX shell script that safely writes via temp-file + chmod + atomic rename with symlink/hardlink/RO guards. */

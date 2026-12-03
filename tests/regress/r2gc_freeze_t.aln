@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R2-3: _start interns `t` into the nursery; when a quoted constant such as '(t) froze it into the permanent heap,
+;; rt_val_t (a static root) kept naming the forwarded nursery copy, so literal t, t from a quoted constant and
+;; (string-to-symbol "t") were distinct symbols until the first GC (portable runtime (nil nil), flipping under GC64K).
+(def mk (n acc) (if (<= n 0) acc (mk (- n 1) (cons n acc))))
+(def probe ()
+  (let ((q (car '(t))))
+    (list (eq q t) (equal q t) (map-get (map-put (map) t 42) q)
+          (equal '(t) (list t)) (eq (string-to-symbol "t") t) (eq (car '(t t)) (cadr '(x t))))))
+(def main ()
+  (let* ((before (probe))
+         (_ (mk 20000 nil))
+         (after (probe)))
+    (list before after)))

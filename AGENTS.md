@@ -12,12 +12,12 @@ All persistent instructions for working in `/home/yariv/alien` live here.
 
 ## Dependencies
 
-- **Everything Else Is Optional** (beyond the two exceptions stated in Core Invariants: `cc` + libm for the one-time cold `make bootstrap`, `python3` + `lean` for `make verify`): GNU `as`/`ld`/`objdump` (GAS-backend and disassembly cross-checks), `python3`/`node`/`gcc`/`rustc`/`cargo` (renderer execution checks and the 4-language benchmark), `lean` (Lean 4 kernel checks), and `make` are optional extras for every other gate, never requirements.
+- **Everything Else Is Optional** (beyond the two exceptions stated in Core Invariants: `cc` + libm for the one-time cold `make bootstrap`, `python3` + `lean` for `make verify`): GNU `as`/`ld`/`objdump` (GAS-backend and disassembly cross-checks), `python3`/`node`/`gcc`/`rustc`/`cargo`/`go`/`erl`/`erlc` (renderer execution checks and the 6-language benchmark), `lean` (Lean 4 kernel checks), and `make` are optional extras for every other gate, never requirements.
 - **Preflight Before Running Gates or Execs**: Before running any gate, self-test, benchmark, example, or `sys-exec` of an external program, check that each needed program exists (`command -v` / absolute-path check) and report missing ones. A check that needs a missing optional tool must print `[SKIP] <check>: <tool> not found`; it must never be reported as PASS or silently left out of the summary. Note that `sys-exec` resolves bare program names only in `/usr/bin`, `/bin` and `/usr/local/bin` (tools also probe `$HOME/.local/bin` via absolute path, only for files and a directory owned by the current user and not other-writable).
 
 ## Environment & Dependency Setup Rule (2026-11-29)
 
-- **One-Time Setup Script**: Compiled Alien binaries and the day-to-day toolchain have zero external dependencies beyond the POSIX shell/coreutils listed under Core Invariants (stated exceptions: the one-time cold `make bootstrap` needs a C11 compiler + libm; `make verify` needs `python3` + `lean`), and full `make test` (GAS `as`/`ld`/`objdump` parity & `alien-render` `node` checks), `make verify` (`lean` and `python3`; it fails closed without them), and `make bench` (`gcc`/`rustc`) require optional host tools. On any new or minimal host, run `./scripts/setup-deps.sh --check` first and `./scripts/setup-deps.sh` (or `make setup-deps`) to install any missing tools idempotently (works with `sudo apt-get` or completely rootless into `~/.local/bin`, `~/.local/opt`, `~/.cargo/bin`; `--check` fails only when a required tool is missing, `--check --strict` when any is; downloads are version/SHA-256 pinned).
+- **One-Time Setup Script**: Compiled Alien binaries and the day-to-day toolchain have zero external dependencies beyond the POSIX shell/coreutils listed under Core Invariants (stated exceptions: the one-time cold `make bootstrap` needs a C11 compiler + libm; `make verify` needs `python3` + `lean`), and full `make test` (GAS `as`/`ld`/`objdump` parity & `alien-render` `node`/`gofmt`/`erlc` checks), `make verify` (`lean` and `python3`; it fails closed without them), and `make bench` (`gcc`/`rustc`/`go`/`erl`/`erlc`) require optional host tools. On any new or minimal host, run `./scripts/setup-deps.sh --check` first and `./scripts/setup-deps.sh` (or `make setup-deps`) to install any missing tools idempotently (works with `sudo apt-get` or completely rootless into `~/.local/bin`, `~/.local/opt`, `~/.cargo/bin`; `--check` fails only when a required tool is missing, `--check --strict` when any is; downloads are version/SHA-256 pinned).
 - **Memory Cap for Risky Processes**: Hosts may have little RAM and no swap: run stress tests, fuzzers, sanitizer builds and parallel workers under a memory cap (e.g. `systemd-run --user --scope -p MemoryMax=...`) so a runaway process cannot take down the session.
 
 ## Default Branch Workflow Rule (2026-11-27)
@@ -56,10 +56,11 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
   - CLI options, runtime binary flags, daemon/XAO/deps/formatting/rendering -> `docs/cli-and-tooling.md`
   - Contracts, Lean 4 / `alien-verify` model fidelity, E-graph optimizer, capabilities, sandboxes, TCP auth -> `docs/verification-and-security.md`
   - Compiler passes, GC/symtab, extended benchmarks, Alien-S dialect updates, Known Issues & Open Work -> `docs/internals.md`
-  - Benchmark charts, auto-updated 4-language & Lean 4 tables, and reproduction commands -> `docs/benchmarks.md`
+  - Benchmark charts, auto-updated 6-language & Lean 4 tables, and reproduction commands -> `docs/benchmarks.md`
   - Portable AIR IR & backend design -> `docs/AIR.md`
 - **Benchmark Charts & Tables (`docs/assets/bench-*.svg`, `README.md`, `docs/benchmarks.md`)**:
-  - Never hand-edit delimited `<!-- BENCH:*:START/END -->` blocks or generated SVGs; regenerate via `make update-bench-docs` (`python3 scripts/update-bench-docs.py`, invoked automatically by `make bench` and `make verify`) and verify freshness with `python3 scripts/update-bench-docs.py --check`.
+  - **Re-run `make bench` after perf changes**: Whenever you land compiler, runtime, optimizer, or benchmark performance changes (or modify `bench/mini_alien.*`), run `make bench` (and `make verify` when verification/Lean metrics change) before committing and pushing to `main`. Both targets automatically invoke `scripts/update-bench-docs.py`, regenerating `docs/assets/bench-*.svg` and updating all benchmark tables, summaries, and speed/token highlights in `README.md` and `docs/benchmarks.md`.
+  - Never hand-edit delimited `<!-- BENCH:*:START/END -->` blocks or generated SVGs; regenerate via `make update-bench-docs` (`python3 scripts/update-bench-docs.py`) and confirm `python3 scripts/update-bench-docs.py --check` exits `0` before pushing.
 - **Verify Before Pushing Docs**:
   - Test every new or modified `.aln` example and CLI flag against the live `build/alien*` binaries (never copy stale counts or guess argument order).
   - Verify all relative Markdown links and `#anchor` fragments resolve with zero broken links.
@@ -71,5 +72,16 @@ Each worker gets an isolated git worktree/branch, a disjoint file scope where po
   - Keep docblocks factually grounded in the implementation, preserve existing section banners, and **never hand-edit generated regions** (`src/xa_rt_prims.aln` from `;; ==== BEGIN GENERATED` to EOF, or assembled `src/xa_compiler_all.aln`).
 - **Rendered Source Views (`src_rendered/`)**:
   - Never hand-edit generated files under `src_rendered/`; regenerate changed sources incrementally via `make render-src` (`sh scripts/render-src.sh`) or `make all`.
+
+## Alien-First Scripting Rule (2026-12-02)
+
+- **Prefer Executable Alien (`.aln`) Over Bash/Python**: Write all new repository scripts, test harnesses, benchmarks, doc/chart generators, and developer tooling in Alien (`.aln`, `chmod +x`, line 1 `#!/usr/bin/env alien-run`, defining `(def xa-cli-main () ...)` and using the opt-in `lib/exp/{str,sjson,cli,sh,bench,testkit}` extensions via `--lib-dir lib` — see `lib/exp/SCRIPTING.md`). Do not add new `.sh` or `.py` scripts unless the task strongly benefits from running outside Alien.
+- **Stated Non-Alien Exceptions**: Keep or write non-Alien code only when it genuinely needs to run outside Alien:
+  - Cold bootstrap and fresh-host setup before `build/alien-compiler` exists (`bootstrap/stage0_vm.c`, `scripts/setup-deps.sh`, `tests/alien_s_gen_lowered.sh`).
+  - The top-level `Makefile` build facade.
+  - Multi-language comparison baselines (`bench/mini_alien.{c,py,rs,go,erl}`) and Lean 4 proof files (`bench/verify/*.lean`).
+  - Independent raw-socket adversarial wire-protocol tests (`tests/{act_auth,act_tcp,node_auth}_check.sh`).
+- **Experimental Extensions, Zero Core Bloat**: Add any missing non-core-system scripting APIs to opt-in modules under `lib/exp/` rather than enlarging the embedded standard library or compiler runtime. Keep every `.aln` script compliant with `alien-fmt --check` and docblock rules.
+
 
 

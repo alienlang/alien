@@ -10,7 +10,20 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
-def al_eq(a, b): return a is b or (isinstance(a, int) and isinstance(b, int) and a == b)  # eq: identity (numbers by value)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 
@@ -31,7 +44,7 @@ TcpMsg = TcpReq | TcpOk
 # Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
 # local
 def valid_tcp_req_p(n, vals) -> bool:
-    return (numberp(n) and ((not f64p(n)) and vecp(vals)))
+    return (numberp(n) and (al_bool((not f64p(n))) and vecp(vals)))
 
 # Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 # local
@@ -78,7 +91,7 @@ def spawn_server(parent: Pid, program: str, server_port: int, client_port: int):
 # !caps: (!io !net !exec !actors)
 def demo():
     now = sys_time_ns()
-    server_port = (22000 + ((now // 1000) % 10000))
+    server_port = (22000 + (al_div(now, 1000) % 10000))
     client_port = (server_port + 1)
     _ = node_listen(2, client_port)
     parent = self()
@@ -87,7 +100,7 @@ def demo():
     early_exit = (lambda __xar_msg: (None if (__xar_msg is None) else (lambda __xar_m: ((lambda rc, _out, _err: raise_err(("Actor server exited early with code " + str(rc))))(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(200))
     result = (early_exit if al_truthy(early_exit) else run_client(server_port))
     server_rc = (lambda __xar_msg: (-1 if (__xar_msg is None) else (lambda __xar_m: ((lambda rc, _out, _err: rc)(head(__xar_m), head(tail(__xar_m)), head(tail(tail(__xar_m)))) if (is_pair(__xar_m) and True and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) else None))(__xar_msg[1])))(recv_timeout(2000))
-    if (pairp(result) and al_eq(head(result), sym("tcp-actors-ok")) and (server_rc == 0)):
+    if (pairp(result) and al_eq(head(result), sym("tcp-actors-ok")) and al_num_eq(server_rc, 0)):
         return result
     else:
         raise RuntimeError("Actor exchange did not complete")

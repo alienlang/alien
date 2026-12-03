@@ -606,9 +606,17 @@
                      (cons (cons (xav-wrap-quotes val q) (car stk)) (cdr stk))
                      (cons 0 (cdr qstk)) symtab2)))))))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xav-skip-shebang (s n)
+  (if (and (fx>= n 2) (fx= (at s 0) 35) (fx= (at s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
 ;; Parse an IR dump source string into a list of S-expression forms or an error pair.
 (def xav-parse-sexps (src)
-  (xav-parse-loop src 0 (len src) (list nil) (list 0) (map)))
+  (let ((n (len src)))
+    (xav-parse-loop src (xav-skip-shebang src n) n (list nil) (list 0) (map))))
 
 ;;; ============================================================================
 ;;; Section 3: Runtime Tables, Register Names & Opcode Classification
@@ -771,9 +779,9 @@
       "rt_b_make_map" "rt_b_map_get_sym_raw"
       "rt_b_map_has_sym_raw" "rt_map_get_str_range"
       ;; I/O / OS / Crypto / Actor helpers proven XMM-clean
-      "rt_b_read_file" "rt_b_read_line" "rt_b_write_file" "rt_b_write_elf_raw" "rt_b_mmap_file"
+      "rt_b_read_file" "rt_b_read_line" "rt_b_write_file" "rt_b_append_file" "rt_b_write_elf_raw" "rt_b_mmap_file"
       "rt_b_sys_argv" "rt_b_cli_args" "rt_b_sys_mkdir" "rt_b_sys_readdir" "rt_b_sys_rename"
-      "rt_b_sys_stat" "rt_b_sys_time_ns" "rt_b_sys_unlink"
+      "rt_b_sys_stat" "rt_b_sys_lstat" "rt_b_sys_readlink" "rt_b_sys_getcwd" "rt_b_sys_time_ns" "rt_b_sys_unlink"
       "rt_b_sha256" "rt_b_hmac_sha256"
       "rt_b_self" "rt_b_send" "rt_b_make_pid" "rt_b_monitor"
       "rt_b_node_connect" "rt_b_node_listen"
@@ -5138,13 +5146,11 @@
                   (xav-amir-hdr-has-p prev-aux dst))
            (values (xav-vk-set vk dst 1) rslots (xav-nfx-clr nfx dst))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
-      ;; imul-rr (37 d s): AIR fixnum constant multiply preserves fixnum tag ONLY when d (or s) is proven fixnum (fx-mask), never nil/ptr!
+      ;; imul-rr (37 d s): multiplying any integer by a proven fixnum (fx-mask, low 3 bits == 0) yields a valid tagged fixnum (mod 8 == 0)!
       ((37)
        (let* ((d (nth 1 ins)) (s (nth 2 ins))
-              (is-const-fx (and (not (null prev-ins)) (fx= (car prev-ins) 4)
-                                (or (and (fx= (nth 1 prev-ins) s) (xav-amir-fx-has-p aux d))
-                                    (and (fx= (nth 1 prev-ins) d) (xav-amir-fx-has-p aux s))))))
-         (if is-const-fx
+              (is-fx-prod (or (xav-amir-fx-has-p aux d) (xav-amir-fx-has-p aux s))))
+         (if is-fx-prod
            (values (xav-vk-set vk d 1) rslots (xav-nfx-clr nfx d))
            (xav-update-vkind ins prev-ins prev-vk prev-nfx rsp framed nslots vk rslots nil nfx code-lbls))))
       ;; add-ri (11 dst imm): if dst holds a fresh alloc ptr and 1 <= imm <= 6, l.tag produces tagged ptr (1) + nfx=1!

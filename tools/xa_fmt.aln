@@ -542,9 +542,22 @@
                  (values nil nxt nil)
                  (xaf-parse-loop src nxt n ls1 nf nq))))))))))
 
+;; Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+(def xaf-shebang-end (src)
+  (let ((n (len src)))
+    (if (and (fx>= n 2) (fx= (at src 0) 35) (fx= (at src 1) 33))
+      (let ((nl (bytes-find-byte src 2 10)))
+        (if (fx< nl 0) n (fx+ nl 1)))
+      0)))
+
 ;; Parse Alien source text into top-level CST items plus trailing end-of-file trivia.
 (def xaf-parse-cst (src)
-  (xaf-parse-loop src 0 (len src) 0 (list (vec 'top nil 0 0 nil 0)) (list nil)))
+  (let* ((n (len src))
+         (sb-end (xaf-shebang-end src))
+         (start (if (and (fx> sb-end 0) (fx= (at src (fx- sb-end 1)) 10))
+                  (fx- sb-end 1)
+                  sb-end)))
+    (xaf-parse-loop src start n sb-end (list (vec 'top nil 0 0 nil 0)) (list nil))))
 
 ;;; ============================================================================
 ;;; Section 3: AST Analysis Helpers (Free Symbols, Purity, Structural Equality)
@@ -4045,12 +4058,39 @@
   (let ((r (xa-try (lambda () (parse-lisp src)))))
     (if (eq (at r 0) 'ok) (cons t (at r 1)) (cons nil (at r 1)))))
 
+;; Bar-quote a bare atom (escaping '|' and '\') so a leading `#!` symbol cannot become a byte-0 shebang.
+(def xaf-bar-escape-atom (s i n acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse (cons "|" acc)))
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 124) (xaf-bar-escape-atom s (fx+ i 1) n (cons "\\|" acc)))
+        ((fx= c 92) (xaf-bar-escape-atom s (fx+ i 1) n (cons "\\\\" acc)))
+        (t (xaf-bar-escape-atom s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+;; Guard the first top-level item against starting at byte offset 0 with `#!` when the input had no shebang.
+(def xaf-guard-lead-shebang (sb-pfx items)
+  (if (or (fx> (len sb-pfx) 0) (null items))
+    items
+    (let* ((it (car items))
+           (nd (xaf-item-node it)))
+      (if (and (null (xaf-item-triv it))
+               (eq (at nd 0) 'atom)
+               (let ((raw (at nd 1)))
+                 (and (fx>= (len raw) 2) (fx= (at raw 0) 35) (fx= (at raw 1) 33))))
+        (let* ((raw (at nd 1))
+               (qraw (xaf-bar-escape-atom raw 0 (len raw) (list "|")))
+               (nnd (vec 'atom qraw (at nd 2) -1 -1 0 t)))
+          (cons (xaf-mk-item nil nnd (xaf-item-eol it)) (cdr items)))
+        items))))
+
 ;; Parse, collect scope/macro tables, transform, emit, and re-parse-check a source string.
 (def xaf-format-checked (src flags) !try
   (bind (ok items trail) (xaf-parse-cst src)
     (if (null ok)
       (values nil (cat "internal reader disagreement (parse-lisp accepts this source): " items) nil)
-      (let* ((has-uq (xaf-items-have-uq-or-imp-loop (xaf-push-item-nodes items nil)))
+      (let* ((sb-pfx (sub src 0 (xaf-shebang-end src)))
+             (has-uq (xaf-items-have-uq-or-imp-loop (xaf-push-item-nodes items nil)))
              (init-b (if has-uq (put (map) "__xaf_uq_file__" t) (map))))
         (bind (b0 mmods mexports) (xaf-collect-macros-with-mods items init-b)
           (if (at flags 4)
@@ -4063,20 +4103,30 @@
               (bind (chg items2) (xaf-xform-scope-items items b1 flags mmods mexports aconf nil nil)
                 (if (not chg)
                   (values t nil src)
-                  (xaf-checked-out (cat (xaf-emit-top-loop src items2 nil)
-                                        (xaf-emit-triv trail 0 nil))))))
+                  (let ((gitems (xaf-guard-lead-shebang sb-pfx items2)))
+                    (xaf-checked-out sb-pfx
+                      (cat sb-pfx
+                           (xaf-emit-top-loop src gitems nil)
+                           (xaf-emit-triv trail 0 nil)))))))
             (bind (chg items2) (xaf-xform-decl-items items b0 flags nil nil)
               (if (not chg)
                 (values t nil src)
-                (xaf-checked-out (cat (xaf-emit-top-loop src items2 nil)
-                                      (xaf-emit-triv trail 0 nil)))))))))))
+                (let ((gitems (xaf-guard-lead-shebang sb-pfx items2)))
+                  (xaf-checked-out sb-pfx
+                    (cat sb-pfx
+                         (xaf-emit-top-loop src gitems nil)
+                         (xaf-emit-triv trail 0 nil))))))))))))
 
-;; ours: a rewrite must still parse (fail closed instead of writing a broken file)
-(def xaf-checked-out (out) !try
-  (let ((chk (xaf-ref-parse out)))
-    (if (car chk)
-      (values t t out)
-      (values nil (cat "internal error: rewritten output does not parse: " (cdr chk)) nil))))
+;; Verify rewritten output still parses and preserves the exact byte-0 shebang prefix (fail closed).
+(def xaf-checked-out (sb-pfx out) !try
+  (let ((chk (xaf-ref-parse out))
+        (out-sb (sub out 0 (xaf-shebang-end out))))
+    (cond
+      ((null (car chk))
+       (values nil (cat "internal error: rewritten output does not parse: " (cdr chk)) nil))
+      ((not (equal out-sb sb-pfx))
+       (values nil "internal error: rewritten output altered byte-0 shebang prefix" nil))
+      (t (values t t out)))))
 
 ;; Public formatting pipeline: validate input via `parse-lisp`, transform, and fail closed on any parse error.
 (def xaf-format-source (src flags) !try
@@ -6044,10 +6094,13 @@
         ((and (eq m 1) (fx= c 124)) (xaf-collect-cmts-loop s (fx+ i 1) n 1 nil acc))
         (t (xaf-collect-cmts-loop s (fx+ i 1) n (xaf-step-mode c) nil acc))))))
 
-;; Verify that formatting neither dropped, altered, nor reordered a single comment.
+;; Verify that formatting neither dropped, altered, nor reordered any shebang line or comment.
 (def xaf-check-comments-preserved (before after)
-  (equal (xaf-collect-cmts-loop before 0 (len before) nil nil nil)
-         (xaf-collect-cmts-loop after 0 (len after) nil nil nil)))
+  (let ((sb-b (xaf-shebang-end before))
+        (sb-a (xaf-shebang-end after)))
+    (and (equal (sub before 0 sb-b) (sub after 0 sb-a))
+         (equal (xaf-collect-cmts-loop before sb-b (len before) nil nil nil)
+                (xaf-collect-cmts-loop after sb-a (len after) nil nil nil)))))
 
 ;; Self-test assertion checking exact formatted output, lossless comment preservation, and idempotency.
 (def xaf-st-case (name src expected flags) (!io !try)
@@ -6740,13 +6793,36 @@
                 "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n"
                 "(import macros)\n(def f (s m)\n  (let-result ((forms (parse-lisp-result s)))\n    (let-some ((v (map-get-opt m \"k\")))\n      (cons v forms))))\n"
                 all)
+             (and (xaf-st-case "preserve-shebang-line-on-rewrite"
+                    "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n"
+                    "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n"
+                    all)
+                  (xaf-st-case "preserve-shebang-blank-and-weird-chars"
+                    "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
+                    "#!/usr/bin/env -S alien-run ; \"quote |bar\n\n; real comment\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+                    all)
+                  (xaf-st-case "preserve-shebang-only-no-newline"
+                    "#!/usr/bin/env alien-run"
+                    "#!/usr/bin/env alien-run"
+                    all)
+                  (xaf-st-case "no-promote-leading-space-hashbang-atom"
+                    " #!/bin/sh\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
+                    "|#!/bin/sh|\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+                    all)
+                  (xaf-st-case "no-promote-leading-nl-hashbang-atom-with-bar-bs"
+                    "\n#!a|b\\c ; note\n(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a b))))\n"
+                    "|#!a\\|b\\\\c| ; note\n(def f (x)\n  (let* ((a 1)\n         (b 2))\n    (+ a b)))\n"
+                    all)
+                  (xaf-st-parse-err "reject-shebang-after-space-with-unclosed"
+                    " #!/bin/sh (\n(def f () 1)\n"
+                    all))
              (xaf-st-atomic-guards)
              (xaf-run-fold-self-tests)
              (xaf-run-discover-self-tests)
              (xaf-run-audit-regression-tests)
              (xaf-run-wave2-typing-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 145/145 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 151/151 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================

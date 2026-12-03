@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 670 fns, 0 structs | 116 effectful]
+// [Alien pure view (rust) | 671 fns, 0 structs | 116 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1239,9 +1239,25 @@ pub fn xae_intern_toks(toks: Val, m: Val, acc: Val) -> Val {
     }
 }
 
+/// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+pub fn xae_skip_shebang(s: Val, n: Val) -> Val {
+    if ((n >= 2) && (al_at(s, 0) == 35) && (al_at(s, 1) == 33)) {
+        let nl = xae_skip_comment(s, 2, n);
+        if (nl < n) {
+            al_wrap((nl + 1))
+        } else {
+            n
+        }
+    } else {
+        0
+    }
+}
+
 /// Tokenizes, interns string/BigInt literals for eq parity, and parses Alien source into a form list.
 pub fn xae_parse_lisp(src: Val) -> Val {
-    let toks = xae_intern_toks(xae_tok_loop(src, 0, src.len(), None), HashMap::new(), None);
+    let n = src.len();
+    let start = xae_skip_shebang(src, n);
+    let toks = xae_intern_toks(xae_tok_loop(src, start, n, None), HashMap::new(), None);
     xae_parse_loop(toks, vec![None], vec![0], vec![None])
 }
 
@@ -4476,6 +4492,8 @@ pub fn xae_b_read_file(args: Val, genv: Val) -> Val {
 }
 
 xae_def_b_cap(xae_b_write_file, "write-file", _bangfs, write_file, str, str);
+
+xae_def_b_cap(xae_b_append_file, "append-file", _bangfs, append_file, str, str);
 
 xae_def_b_cap(xae_b_read_line, "read-line", _bangio, read_line);
 
@@ -7857,10 +7875,10 @@ pub fn xae_mac_derived_p(s: Val, am: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged __mg_ gensyms.
-pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val) -> Val {
+/// Audits macro expansion output, rejecting emitted __xa_/__xam_ internals and forged/colliding __mg_ gensyms; returns updated global gensym map.
+pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val, gm: Val) -> Val {
     if stk.is_none() {
-        true
+        gm
     } else {
         let x = head(stk);
         let rem = tail(stk);
@@ -7870,29 +7888,36 @@ pub fn xae_mac_chk_out_loop(stk: Val, args: Val, mid: Val, am: Val, dids: Val) -
                 xae_raise(concat("Macro output cannot emit internal symbol ", x.to_string()))
             } else if ((s.len() >= 7) && ((&s[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__mg_")) {
                 let id = xae_mac_mgid_loop(s, 5, s.len(), 0);
-                if ((id < 0) || (id == mid)) {
-                    xae_mac_chk_out_loop(rem, args, mid, am, dids)
+                if (id < 0) {
+                    xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
+                } else if (id == mid) {
+                    xae_mac_chk_out_loop(rem, args, mid, am, dids, map_put(gm, s, mid))
                 } else {
                     let am2 = (if numberp(am) { xae_mac_ids_put(dids, xae_mac_mg_collect(vec![args], HashMap::new())) } else { am });
-                    if (am2.contains_key(s) || al_truthy(xae_mac_derived_p(s, am2, 7, s.len()))) {
-                        xae_mac_chk_out_loop(rem, args, mid, am2, dids)
+                    if am2.contains_key(s) {
+                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, gm)
+                    } else if (al_truthy(xae_mac_derived_p(s, am2, 7, s.len())) && al_truthy({
+    let ow = gm.get(s);
+    (ow.is_none() || (ow == mid))
+})) {
+                        xae_mac_chk_out_loop(rem, args, mid, am2, dids, map_put(gm, s, mid))
                     } else {
                         xae_raise(concat("Macro output cannot emit reserved gensym symbol ", x.to_string()))
                     }
                 }
             } else {
-                xae_mac_chk_out_loop(rem, args, mid, am, dids)
+                xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
             }
         } else if pairp(x) {
             if (symbolp(head(x)) && (string_downcase(head(x).to_string()) == "__xa_vec_lit")) {
-                xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids)
+                xae_mac_chk_out_loop(cons(tail(x), rem), args, mid, am, dids, gm)
             } else {
-                xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids)
+                xae_mac_chk_out_loop(cons(head(x), cons(tail(x), rem)), args, mid, am, dids, gm)
             }
         } else if vecp(x) {
-            xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), args, mid, am, dids)
+            xae_mac_chk_out_loop(xae_push_vec_work(x, al_wrap((x.len() - 1)), rem), args, mid, am, dids, gm)
         } else {
-            xae_mac_chk_out_loop(rem, args, mid, am, dids)
+            xae_mac_chk_out_loop(rem, args, mid, am, dids, gm)
         }
     }
 }
@@ -8314,9 +8339,9 @@ pub fn xae_mac_bind_args(fixed: Val, rest_sym: Val, args: Val, lenv: Val, mname:
     }
 }
 
-/// Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output.
+/// Executes one defmacro invocation in the sandboxed macro env with a fresh __xam_mid and audits its output against gm.
 // !caps: (!io !fs !net !exec !actors !jit !try)
-pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val) -> Val {
+pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val, gm: Val) -> Val {
     let mname = al_at(mrec, 0);
     let fixed = al_at(mrec, 1);
     let rest_sym = al_at(mrec, 2);
@@ -8327,8 +8352,8 @@ pub fn xae_mac_apply(mrec: Val, args: Val, mid: Val, menv: Val) -> Val {
     let _arity = (if (nargs < 0) { true } else { (if (rest_sym.is_none() && (!(nargs == nfix))) { xae_raise(concat("Macro ", mname, " expects ", nfix.to_string(), " arg(s)")) } else { (if ((!rest_sym.is_none()) && (nargs < nfix)) { xae_raise(concat("Macro ", mname, " expects at least ", nfix.to_string(), " arg(s)")) } else { true }) }) });
     let lenv = xae_mac_bind_args(fixed, rest_sym, args, lenv0, mname);
     let (res, _ng) = xae_eval_nt(body, lenv, menv);
-    xae_mac_chk_out_loop(vec![res], args, mid, 0, (if (mrec.len() > 4) { al_at(mrec, 4) } else { None }));
-    res
+    let gm2 = xae_mac_chk_out_loop(vec![res], args, mid, 0, (if (mrec.len() > 4) { al_at(mrec, 4) } else { None }), gm);
+    (res, gm2)
 }
 
 /// Macro-expands a list of expressions left-to-right, threading the gensym counter and total expansion budget.
@@ -8583,11 +8608,11 @@ pub fn xae_mac_exp_expr(expr: Val, mmap: Val, lex: Val, step: Val, mid: Val, tot
             } else if (mmap.contains_key(hn) && (!lex.contains_key(hn))) {
                 if (step >= 256) {
                     xae_raise(concat("Macro expansion depth limit exceeded in ", hn))
-                } else if (tot >= 200000) {
+                } else if (head(tot) >= 200000) {
                     xae_raise("Macro expansion count limit exceeded")
                 } else {
-                    let ex = xae_mac_apply(mmap.get(hn), args, mid, menv);
-                    xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), al_wrap((tot + 1)), menv)
+                    let (ex, gm2) = xae_mac_apply(mmap.get(hn), args, mid, menv, tail(tot));
+                    xae_mac_exp_expr(ex, mmap, lex, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
                 }
             } else {
                 let (na, m1, t1) = xae_mac_exp_list(args, mmap, lex, mid, tot, menv, None);
@@ -8606,10 +8631,11 @@ pub fn xae_mac_exp_top_mac(f: Val, mmap: Val, step: Val, mid: Val, tot: Val, men
             xae_raise(concat("Malformed macro call in ", hn))
         } else if (step >= 256) {
             xae_raise(concat("Macro expansion depth limit exceeded in ", hn))
-        } else if (tot >= 200000) {
+        } else if (head(tot) >= 200000) {
             xae_raise("Macro expansion count limit exceeded")
         } else {
-            xae_mac_exp_top_mac(xae_mac_apply(mmap.get(hn), tail(f), mid, menv), mmap, al_wrap((step + 1)), (mid + 1), al_wrap((tot + 1)), menv)
+            let (ex, gm2) = xae_mac_apply(mmap.get(hn), tail(f), mid, menv, tail(tot));
+            xae_mac_exp_top_mac(ex, mmap, al_wrap((step + 1)), (mid + 1), cons(al_wrap((head(tot) + 1)), gm2), menv)
         }
     } else {
         (f, mid, tot)
@@ -8840,7 +8866,7 @@ pub fn xae_mac_run_waves(forms: Val, start_id: Val, pass_num: Val) -> Val {
         if (mmap.len() == 0) {
             xae_raise("Macro dependency cycle: no defmacro can expand without another active defmacro")
         } else {
-            let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, 0, menv, None);
+            let (nforms, nid, _tot) = xae_mac_exp_top_loop(forms, mmap, start_id, cons(0, xae_mac_mg_collect(vec![forms], HashMap::new())), menv, None);
             xae_mac_run_waves(nforms, nid, al_wrap((pass_num + 1)))
         }
     }
@@ -9111,6 +9137,12 @@ pub fn xae_b_xa_jit_call(args: Val, genv: Val) -> Val {
 xae_def_b_cap(xae_b_sys_argv, "sys-argv", _bangio, sys_argv);
 
 xae_def_b_cap(xae_b_sys_stat, "sys-stat", _bangfs_ro, sys_stat, str);
+
+xae_def_b_cap(xae_b_sys_lstat, "sys-lstat", _bangfs_ro, sys_lstat, str);
+
+xae_def_b_cap(xae_b_sys_readlink, "sys-readlink", _bangfs_ro, sys_readlink, str);
+
+xae_def_b_cap(xae_b_sys_getcwd, "sys-getcwd", _bangfs_ro, sys_getcwd);
 
 xae_def_b_cap(xae_b_sys_mkdir, "sys-mkdir", _bangfs, sys_mkdir, str);
 
@@ -10394,6 +10426,8 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
         (xae_b_read_file(arg_vals, genv), genv)
     } else if __xar_case_k == sym("write-file") {
         (xae_b_write_file(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("append-file") {
+        (xae_b_append_file(arg_vals, genv), genv)
     } else if __xar_case_k == sym("read-line") {
         (xae_b_read_line(arg_vals, genv), genv)
     } else if __xar_case_k == sym("cli-args") {
@@ -10428,6 +10462,12 @@ pub fn xae_dispatch_builtin(bname: Val, arg_vals: Val, genv: Val) -> Val {
         (xae_b_sys_argv(arg_vals, genv), genv)
     } else if __xar_case_k == sym("sys-stat") {
         (xae_b_sys_stat(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("sys-lstat") {
+        (xae_b_sys_lstat(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("sys-readlink") {
+        (xae_b_sys_readlink(arg_vals, genv), genv)
+    } else if __xar_case_k == sym("sys-getcwd") {
+        (xae_b_sys_getcwd(arg_vals, genv), genv)
     } else if __xar_case_k == sym("sys-mkdir") {
         (xae_b_sys_mkdir(arg_vals, genv), genv)
     } else if __xar_case_k == sym("sys-rename") {
@@ -10468,8 +10508,8 @@ pub fn xae_reg_builtins(m: Val, specs: Val) -> Val {
 /// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
 pub fn xae_make_env_ex(is_child: Val) -> Val {
     let m0 = HashMap::new();
-    let m1 = xae_reg_builtins(m0, vec![sym("cons"), sym("car"), sym("cdr"), sym("cadr"), sym("cddr"), sym("caar"), sym("cdar"), sym("list"), sym("null"), sym("not"), sym("pairp"), sym("symbolp"), sym("stringp"), sym("numberp"), sym("functionp"), sym("eq"), sym("equal"), sym("append"), sym("reverse"), sym("length"), sym("nth"), sym("elt"), sym("assoc"), sym("member"), sym("+"), sym("-"), sym("*"), sym("/"), sym("mod"), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("string-length"), sym("string-ref"), sym("substring"), sym("string-append"), sym("string-downcase"), sym("sha256"), sym("hmac-sha256"), sym("char-code"), sym("string-to-symbol"), sym("symbol-to-string"), sym("string-to-number"), sym("number-to-string"), sym("funcall"), sym("apply"), sym("read-file"), sym("mmap-file"), sym("write-file"), sym("read-line"), sym("cli-args"), sym("format-sexp"), sym("format-program"), sym("parse-lisp"), sym("print"), sym("print-err"), sym("error")]);
-    let m2 = xae_reg_builtins(m1, vec![sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del")]);
+    let m1 = xae_reg_builtins(m0, vec![sym("cons"), sym("car"), sym("cdr"), sym("cadr"), sym("cddr"), sym("caar"), sym("cdar"), sym("list"), sym("null"), sym("not"), sym("pairp"), sym("symbolp"), sym("stringp"), sym("numberp"), sym("functionp"), sym("eq"), sym("equal"), sym("append"), sym("reverse"), sym("length"), sym("nth"), sym("elt"), sym("assoc"), sym("member"), sym("+"), sym("-"), sym("*"), sym("/"), sym("mod"), sym("<"), sym(">"), sym("<="), sym(">="), sym("="), sym("string-length"), sym("string-ref"), sym("substring"), sym("string-append"), sym("string-downcase"), sym("sha256"), sym("hmac-sha256"), sym("char-code"), sym("string-to-symbol"), sym("symbol-to-string"), sym("string-to-number"), sym("number-to-string"), sym("funcall"), sym("apply"), sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("format-sexp"), sym("format-program"), sym("parse-lisp"), sym("print"), sym("print-err"), sym("error")]);
+    let m2 = xae_reg_builtins(m1, vec![sym("vec"), sym("vec-ref"), sym("vec-set"), sym("vec-len"), sym("vecp"), sym("make-map"), sym("map-get"), sym("map-put"), sym("map-del"), sym("map-has"), sym("map-len"), sym("map-keys"), sym("mapp"), sym("bytes-byte"), sym("bytes-u32"), sym("bytes-u64"), sym("bytes-concat"), sym("bytes-patch-u32"), sym("bytes-write-file"), sym("bytes-u32-at"), sym("bytes-u64-at"), sym("char-code-at"), sym("string-eq-at"), sym("string-find"), sym("string-join"), sym("fx+"), sym("fx-"), sym("fx*"), sym("fx/"), sym("fxmod"), sym("fx<"), sym("fx>"), sym("fx<="), sym("fx>="), sym("fx="), sym("fxand"), sym("fxor"), sym("fxxor"), sym("fxshl"), sym("fxshr"), sym("spawn"), sym("self"), sym("pidp"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("pmap"), sym("pmap-vec"), sym("pfold"), sym("force"), sym("futurep"), sym("bytes-skip-ws"), sym("bytes-scan-atom"), sym("bytes-find-byte"), sym("bytes-i64-at"), sym("slice"), sym("slicep"), sym("slice-len"), sym("slice-ref"), sym("slice-to-string"), sym("slice-to-symbol"), sym("slice-eq"), sym("map-from-pairs"), sym("map-merge"), sym("f64-vec-from-list"), sym("f64-vec-len"), sym("f64-vec-ref"), sym("f64-vec-set"), sym("f64-vec-dot"), sym("f64-vec-add"), sym("f64-vec-mul"), sym("f64-vec-scale"), sym("f64-vec-sum"), sym("f64-vecp"), sym("f64-vec-axpy"), sym("i64-vec-make"), sym("i64-vec-from-list"), sym("i64-vec-len"), sym("i64-vec-ref"), sym("i64-vec-set"), sym("i64-vec-sum"), sym("i64-vecp"), sym("f32-vec-make"), sym("f32-vec-from-list"), sym("f32-vecp"), sym("f32-vec-len"), sym("f32-vec-ref"), sym("f32-vec-set"), sym("f32-vec-dot"), sym("f32-vec-add"), sym("f32-vec-scale"), sym("f32-vec-sum"), sym("i32-vec-make"), sym("i32-vec-from-list"), sym("i32-vecp"), sym("i32-vec-len"), sym("i32-vec-ref"), sym("i32-vec-set"), sym("i32-vec-add"), sym("i32-vec-dot"), sym("i32-vec-sum"), sym("u8-vec-make"), sym("u8-vec-from-list"), sym("u8-vecp"), sym("u8-vec-len"), sym("u8-vec-ref"), sym("u8-vec-set"), sym("u8-vec-find"), sym("u8-vec-sum"), sym("f64"), sym("f64->int"), sym("f64->str"), sym("f64p"), sym("f64+"), sym("f64-"), sym("f64*"), sym("f64/"), sym("f64sqrt"), sym("f64<"), sym("f64>"), sym("f64="), sym("pvec-empty"), sym("pvecp"), sym("pvec-len"), sym("pvec-ref"), sym("pvec-set"), sym("pvec-push"), sym("map"), sym("len"), sym("at"), sym("put"), sym("str"), sym("sym"), sym("int"), sym("cat"), sym("sub"), sym("byte"), sym("xa-try"), sym("get"), sym("has"), sym("del")]);
     vec![m2, 0, HashMap::new(), HashMap::new(), is_child, HashMap::new(), None, cons(sym("env-id"), is_child), 0, None, None, cons(0, HashMap::new()), None]
 }
 
@@ -10485,7 +10525,7 @@ pub fn xae_del_syms(m: Val, syms: Val) -> Val {
 /// Constructs a sandboxed pure evaluator environment for macro expansion by stripping all IO/FS/net/actor/JIT builtins.
 pub fn xae_make_pure_env() -> Val {
     let env = xae_make_env_ex(None);
-    let bm = xae_del_syms(xae_genv_bindings(env), vec![sym("read-file"), sym("mmap-file"), sym("write-file"), sym("read-line"), sym("cli-args"), sym("print"), sym("print-err"), sym("bytes-write-file"), sym("spawn"), sym("self"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("xa-try")]);
+    let bm = xae_del_syms(xae_genv_bindings(env), vec![sym("read-file"), sym("mmap-file"), sym("write-file"), sym("append-file"), sym("read-line"), sym("cli-args"), sym("print"), sym("print-err"), sym("bytes-write-file"), sym("spawn"), sym("self"), sym("make-pid"), sym("send"), sym("recv"), sym("recv-timeout"), sym("monitor"), sym("node-listen"), sym("node-connect"), sym("xa-jit-call"), sym("sys-argv"), sym("sys-stat"), sym("sys-lstat"), sym("sys-readlink"), sym("sys-getcwd"), sym("sys-mkdir"), sym("sys-rename"), sym("sys-unlink"), sym("sys-time-ns"), sym("sys-readdir"), sym("sys-exec"), sym("xa-try")]);
     xae_genv_with_bindings(env, bm)
 }
 

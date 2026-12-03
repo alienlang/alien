@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 367 fns, 0 structs | 146 effectful]
+// [Alien pure view (go) | 368 fns, 0 structs | 146 effectful]
 // effects: sys-exec=63, io=2
 package alien
 
@@ -3858,12 +3858,27 @@ func xacMayHaveDefmacroLoop(s any, i any, n any, prevDelim any) any {
 	}
 }
 
+// Return the byte offset immediately after an optional Unix `#!` shebang line at offset 0 (0 if absent).
+func xacSkipShebang(s any, n any) any {
+	if ((n >= 2) && (alAt(s, 0) == 35) && (alAt(s, 1) == 33)) {
+		nl := bytesFindByte(s, 2, 10)
+		if (nl < 0) {
+			return n
+		} else {
+			return alWrap((nl + 1))
+		}
+	} else {
+		return 0
+	}
+}
+
 // Conservative fast check determining whether a source file may contain a defmacro form needing expansion.
 func xacMayHaveDefmacroP(s any) any {
 	if (s == nil) {
 		return nil
 	} else {
-		return xacMayHaveDefmacroLoop(s, 0, alLen(s), true)
+		n := alLen(s)
+		return xacMayHaveDefmacroLoop(s, xacSkipShebang(s, n), n, true)
 	}
 }
 
@@ -4528,15 +4543,19 @@ func xacResolveEntryDeps(opts any, entryPath any) any {
 	}
 }
 
-// Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string.
+// Concatenate ordered (path . source) module pairs with trailing newlines into a single bundle string,
+// stripping any byte-0 `#!` shebang from each file (replacing with LF so line 2 cannot become a shebang).
 func xacConcatPairContentsLoop(pairs any, acc any) any {
 	if (pairs == nil) {
 		return bytesConcat(reverse(acc))
 	} else {
-		txt := alTail(alHead(pairs))
-		n := alLen(txt)
+		raw := alTail(alHead(pairs))
+		n := alLen(raw)
+		sb := xacSkipShebang(raw, n)
+		txt := func() any { if (sb > 0) { return alCat("\n", alSub(raw, sb, n)) }; return raw }()
+		tn := alLen(txt)
 		acc1 := alCons(txt, acc)
-		acc2 := func() any { if ((n > 0) && (alAt(txt, -1) == 10)) { return acc1 }; return alCons("\n", acc1) }()
+		acc2 := func() any { if ((tn > 0) && (alAt(txt, -1) == 10)) { return acc1 }; return alCons("\n", acc1) }()
 		return xacConcatPairContentsLoop(alTail(pairs), acc2)
 	}
 }
@@ -6301,16 +6320,17 @@ func xacDispatchBuild(opts any, selfDir any, t0 any) any {
 	}
 }
 
-// Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, malformed forms) for --reader-self-test.
+// Return embedded reader edge-case snippets (|...| escapes, quasiquote, BOM/NBSP/CR comments, shebang, malformed forms) for --reader-self-test.
 func xacRcSnippets() any {
-	return []any{"(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", alCat("(a", bytesByte(12), "b", bytesByte(11), "c ", bytesByte(194), bytesByte(160), "d ", bytesByte(239), bytesByte(187), bytesByte(191), "e)"), alCat(bytesByte(239), bytesByte(187), bytesByte(191), "(a) (b)"), alCat("(a) ; c", bytesByte(13), "(b)", bytesByte(10), "(d)"), alCat("(a) ; c", bytesByte(12), "(b)", bytesByte(11), "(c)", bytesByte(10), "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"}
+	return []any{"(def f (x) (+ x 1) '|;| (+ x 1000))", "(def zz () '|nil)|) (def y () 1)", "(a |b c| d) |;| |\"| |)| |(| 1.5 -0.0 1e5 a.b 1. .5", "(a . b) (a |.| b) '|x| #(|y| 1.5) ''q", "\"str \\\" ; | (\" (x) ; comment | \" ( \n (y)", "; only a comment |\n", "`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", " #!/bin/sh\n(a)", "(a)\n#!/bin/sh", alCat(bytesByte(239), bytesByte(187), bytesByte(191), "#!/bin/sh\n(a)"), " #!/bin/sh (\n1", "(a)\n#!/bin/sh (\n", alCat("(a", bytesByte(12), "b", bytesByte(11), "c ", bytesByte(194), bytesByte(160), "d ", bytesByte(239), bytesByte(187), bytesByte(191), "e)"), alCat(bytesByte(239), bytesByte(187), bytesByte(191), "(a) (b)"), alCat("(a) ; c", bytesByte(13), "(b)", bytesByte(10), "(d)"), alCat("(a) ; c", bytesByte(12), "(b)", bytesByte(11), "(c)", bytesByte(10), "(d)"), "(a", "\"abc", "(a |b)", ")", "#(a . b)", "'", "(a '(", "|"}
 }
 
 // Agreed behaviour (readers review): these must be ACCEPTED by the native reader (agreement alone would also
-// pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n.
+// pass if every reader rejected them).  \f, \v, NBSP and the BOM are ordinary symbol bytes; `;` comments end only at \n;
+// `#!` at byte offset 0 skips to `\n` or EOF.
 // !caps: !try
 func xacRcMustParseP() any {
-	return xacRcMustParseLoop([]any{"`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", alCat("(a", bytesByte(12), "b", bytesByte(11), "c)"), alCat("(", bytesByte(194), bytesByte(160), "d)"), alCat(bytesByte(239), bytesByte(187), bytesByte(191), "(a) (b)"), alCat("(a) ; c", bytesByte(13), "(b)", bytesByte(10), "(d)")})
+	return xacRcMustParseLoop([]any{"`(a ,x ,@xs) `(a `(b ,(c ,d)))", "'(a,b a`b a,@b ,,c `,d ,@e x# y#z)", "#!/usr/bin/env alien-run\n(+ 1 2)", "#!/bin/sh", "#!/bin/sh\n; comment\n(list 1 2)", "#!/bin/sh (unclosed \"quote\n(+ 3 4)", alCat("(a", bytesByte(12), "b", bytesByte(11), "c)"), alCat("(", bytesByte(194), bytesByte(160), "d)"), alCat(bytesByte(239), bytesByte(187), bytesByte(191), "(a) (b)"), alCat("(a) ; c", bytesByte(13), "(b)", bytesByte(10), "(d)")})
 }
 
 // Verify every snippet in the required-acceptance list parses cleanly under builtin parse-lisp.
@@ -6327,7 +6347,7 @@ func xacRcMustParseLoop(items any) any {
 	}
 }
 
-// Assert exact parsed form counts for form-feed, CR-in-comment, and comma-in-quoted-list edge cases.
+// Assert exact parsed form counts for form-feed, CR-in-comment, comma-in-quoted-list, and line-0-only shebang edge cases.
 // !caps: !try
 func xacRcFormCountOkP() any {
 	a := xaTry(func() any {
@@ -6339,7 +6359,28 @@ func xacRcFormCountOkP() any {
 	q := xaTry(func() any {
 	return parseLisp("'(a,b)")
 })
-	return (alEq(alAt(a, 0), alSym("ok")) && alEq(alAt(c, 0), alSym("ok")) && alEq(alAt(q, 0), alSym("ok")) && (alLen(alHead(alAt(a, 1))) == 1) && (alLen(alAt(c, 1)) == 2) && (alLen(alHead(alTail(alHead(alAt(q, 1))))) == 2))
+	sb1 := xaTry(func() any {
+	return parseLisp("#!/usr/bin/env alien-run\n(+ 1 2)")
+})
+	sb0 := xaTry(func() any {
+	return parseLisp("#!/bin/sh")
+})
+	sbs := xaTry(func() any {
+	return parseLisp(" #!/bin/sh\n(a)")
+})
+	sb2 := xaTry(func() any {
+	return parseLisp("(a)\n#!/bin/sh")
+})
+	sbb := xaTry(func() any {
+	return parseLisp(alCat(bytesByte(239), bytesByte(187), bytesByte(191), "#!/bin/sh\n(a)"))
+})
+	sbe1 := xaTry(func() any {
+	return parseLisp(" #!/bin/sh (\n1")
+})
+	sbe2 := xaTry(func() any {
+	return parseLisp("(a)\n#!/bin/sh (\n")
+})
+	return (alEq(alAt(a, 0), alSym("ok")) && alEq(alAt(c, 0), alSym("ok")) && alEq(alAt(q, 0), alSym("ok")) && alEq(alAt(sb1, 0), alSym("ok")) && alEq(alAt(sb0, 0), alSym("ok")) && alEq(alAt(sbs, 0), alSym("ok")) && alEq(alAt(sb2, 0), alSym("ok")) && alEq(alAt(sbb, 0), alSym("ok")) && (!(alEq(alAt(sbe1, 0), alSym("ok")))) && (!(alEq(alAt(sbe2, 0), alSym("ok")))) && (alLen(alHead(alAt(a, 1))) == 1) && (alLen(alAt(c, 1)) == 2) && (alLen(alHead(alTail(alHead(alAt(q, 1))))) == 2) && (alLen(alAt(sb1, 1)) == 1) && alEqual(alHead(alAt(sb1, 1)), []any{alSym("+"), 1, 2}) && (alAt(sb0, 1) == nil) && (alLen(alAt(sbs, 1)) == 2) && (alLen(alAt(sb2, 1)) == 2) && (alLen(alAt(sbb, 1)) == 2))
 }
 
 // Check that two parsed ASTs are structurally equal and format identically via format-program.
@@ -6404,6 +6445,17 @@ func xacReaderSelfTest() any {
 	cp := xacRcCorpusPath()
 	e2 := func() any { if (cp == nil) { return nil }; return xacRcCheck(readFile(cp)) }()
 	e3 := func() any { if (alTruthy(xacRcMustParseP()) && alTruthy(xacRcFormCountOkP())) { return nil }; return "agreed reader syntax or whitespace bytes not accepted" }()
+	bOk := func() any {
+	b1 := xacConcatPairContentsLoop([]any{alCons("a.aln", "(module a (export f) (def f () 1))"), alCons("b.aln", "#!/usr/bin/env alien\n(import a)\n(def main () (a/f))")}, nil)
+	p1 := xaTry(func() any {
+	return parseLisp(b1)
+})
+	b2 := xacConcatPairContentsLoop([]any{alCons("a.aln", "#!/bin/sh\n#!/not-a-shebang\n(a)")}, nil)
+	p2 := xaTry(func() any {
+	return parseLisp(b2)
+})
+	return (alEq(alAt(p1, 0), alSym("ok")) && (alLen(alAt(p1, 1)) == 3) && alEq(alAt(p2, 0), alSym("ok")) && (alLen(alAt(p2, 1)) == 2))
+}()
 	if (cp == nil) {
 		print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
 	} else {
@@ -6412,7 +6464,8 @@ func xacReaderSelfTest() any {
 	print(alCat(func() any { if (e1 == nil) { return "[PASS] " }; return "[FAIL] " }(), "reader-snippets", func() any { if (e1 == nil) { return "" }; return alCat(": ", e1) }()))
 	print(alCat(func() any { if (e3 == nil) { return "[PASS] " }; return "[FAIL] " }(), "reader-agreed-syntax", func() any { if (e3 == nil) { return "" }; return alCat(": ", e3) }()))
 	print(alCat(func() any { if alTruthy(impOk) { return "[PASS] " }; return "[FAIL] " }(), "import-prescan sees import after |...| tokens"))
-	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk)) {
+	print(alCat(func() any { if alTruthy(bOk) { return "[PASS] " }; return "[FAIL] " }(), "bundle-concat strips per-file byte-0 shebangs safely"))
+	if ((e1 == nil) && (e2 == nil) && (e3 == nil) && alTruthy(impOk) && alTruthy(bOk)) {
 		return 0
 	} else {
 		return 1

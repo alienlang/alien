@@ -1,5 +1,19 @@
 # [Alien pure view (python) | 6 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -13,7 +27,7 @@ def xa_std_find_special(raw, idx, lim):
         return idx
     else:
         cc = char_code(string_ref(raw, idx))
-        if ((cc == 96) or (cc == 36)):
+        if (al_equal(cc, 96) or al_equal(cc, 36)):
             return idx
         else:
             return xa_std_find_special(raw, (idx + 1), lim)
@@ -28,7 +42,7 @@ def xa_std_expand_loop(raw, idx, lim, lp, rp, acc):
             return xa_std_expand_loop(raw, pos, lim, lp, rp, cons(al_sub(raw, idx, pos), acc))
         else:
             cc = char_code(string_ref(raw, pos))
-            if (cc == 96):
+            if al_equal(cc, 96):
                 return xa_std_expand_loop(raw, (pos + 1), lim, lp, rp, cons(lp, acc))
             else:
                 return xa_std_expand_loop(raw, (pos + 1), lim, lp, rp, cons(rp, acc))
@@ -105,7 +119,7 @@ def xa_std_embedded_chunks():
 def xa_std_pvec_chunks():
     __th_1 = None
     __th_2 = cons("        `let ``atom `xa-std-parse-atom val$$$\n                          `xa-std-attach atom stk kstk qstk rem$$$$$$$$$$$$$$\n\n`defun xa-std-parse-rparen `rem stk kstk qstk$\n  `if `null `cdr stk$$\n    `error \"Unexpected '$'\"$\n    `if `not `null `car qstk$$$\n      `error \"Dangling quote before '$'\"$", __th_1)
-    __th_3 = cons("\n      `let ``closed `xa-std-close-frame `car kstk$ `car stk$$$$\n        `xa-std-attach closed `cdr stk$ `cdr kstk$ `cdr qstk$ rem$$$$$\n\n`defun xa-std-parse-lisp `src$\n  `let ``toks `xa-std-tok-loop src 0 `string-length src$ nil$$$\n    `xa-std-parse-loop toks `list nil$ `list 0$ `list nil$$$$\n\n\n`defun", __th_2)
+    __th_3 = cons("\n      `let ``closed `xa-std-close-frame `car kstk$ `car stk$$$$\n        `xa-std-attach closed `cdr stk$ `cdr kstk$ `cdr qstk$ rem$$$$$\n\n`defun xa-std-parse-lisp `src$\n  `let ``n `string-length src$$$\n    `let ``start `if `and `>= n 2$ `and `equal `char-code `string-ref src 0$$ 35$ `equal `char-code `string-ref src 1$$ 33$$$ `let ``nl `xa-std-skip-comment src 2 n$$$ `if `< nl n$ `+ nl 1$ n$$ 0$$$\n      `let ``toks `xa-std-tok-loop src start n nil$$$\n        `xa-std-parse-loop toks `list nil$ `list 0$ `list nil$$$$$$\n\n\n`defun", __th_2)
     __th_4 = cons(" xa-std-f64v-name-p `s$\n  `if `>= `len s$ 10$ `equal `substring s 0 10$ \"#<f64-vec:\"$ nil$$\n\n`defun xa-std-kr-tail `v$\n  `let ``s `format-sexp v$$$\n    `let ``c `char-code-at s 0$$$\n      `let ``n `len s$$$\n        `if `equal c 34$\n          8\n          `if `equal c 35$\n            `if `xa-std-f64v-name-p s$\n              11\n              `if `and `>= n 10$ `equal `substring s 0 10$ \"#<f32-vec:\"$$\n                12\n                `if `and `>= n 10$ `equal `substring s 0 10$ \"#<i32-vec:\"$$\n                  13\n                  `if `and `>= n 9$ `equal `substring s 0 9$ \"#<u8-vec:\"$$\n                    14\n                    10$$$$\n            1$$$$$$\n\n`defun xa-std-kr `v$\n  `if `number", __th_3)
     __th_5 = cons("p v$\n    0\n    `if `stringp v$\n      2\n      `if `symbolp v$\n        3\n        `if `null v$\n          4\n          `if `pairp v$\n            5\n            `if `vecp v$\n              6\n              `if `mapp v$ 7 `if `i64-vecp v$ 9 `xa-std-kr-tail v$$$$$$$$$$\n\n`defun xa-std-cmp-num `a b$ `if `< a b$ ", __th_4)
     __th_6 = cons("-1 `if `> a b$ 1 0$$$\n\n`defun xa-std-cmp-f64 `a b$\n  `if `< a b$\n    -1\n    `if `> a b$\n      1\n      `if `= a b$\n        `if `f64= a `f64 0$$\n          `let ``ra `f64/ `f64 1$ a$$$\n            `let ``rb `f64/ `f64 1$ b$$$\n              `if `f64< ra rb$ -1 `if `f64> ra rb$ 1 0$$$$\n          0$\n        `if `= a a$ -1 `if `= b b$ 1 0$$$$$$\n\n`defun xa-std-cmp-str-loop `a b i n m$\n  `if `>= i n$\n    `if `>= i m$ 0 -1$\n    `if `>= i m$\n      1\n      `let ``x `char-code-at a i$$$\n        `let ``y `char-code-", __th_5)

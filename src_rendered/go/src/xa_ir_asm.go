@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 464 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 471 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3415,23 +3415,24 @@ func xaPushU64Raw(n any, acc any) any {
 	}
 }
 
-// Emit cnt bytes of 0x90 NOP alignment padding using pre-packed 1..7-byte fixnum chunks.
+// Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
+// recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
 func xaPushNopsRaw(cnt any, acc any) any {
 	if (cnt <= 0) {
 		return acc
 	} else if (cnt >= 7) {
-		return xaPushNopsRaw(alWrap((cnt - 7)), alCons(545094505486913680, acc))
+		return xaPushNopsRaw(alWrap((cnt - 7)), alCons(504403158273892111, acc))
 	} else {
 		__xar_case_k := cnt
 		switch __xar_case_k {
 		case 6:
-			return alCons(432504514802651280, acc)
+			return alCons(432345565370453862, acc)
 		case 5:
-			return alCons(360288591090323600, acc)
+			return alCons(360287970194104079, acc)
 		case 4:
-			return alCons(288230378577105040, acc)
+			return alCons(288230376155913999, acc)
 		case 3:
-			return alCons(216172782123258000, acc)
+			return alCons(216172782113791759, acc)
 		case 2:
 			return alCons(144115188075892880, acc)
 		default:
@@ -3560,7 +3561,12 @@ func xaPeepEmit(ins any, acc any) any {
 			} else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
 				return acc
 			} else {
-				return alCons(ins, acc)
+				fw := xaPeepFwdStoreload2(ins, acc)
+				if (fw == nil) {
+					return alCons(ins, acc)
+				} else {
+					return fw
+				}
 			}
 		case 4:
 			if (((op1 == 4) || (op1 == 1)) && (nth(1, prev) == nth(1, ins))) {
@@ -3824,17 +3830,91 @@ func xaO2ThreadInst(ins any, ftbl any) any {
 	}
 }
 
+// Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
+// forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
+func xaPeepFwdDst(x any) any {
+	__xar_case_k := alHead(x)
+	switch __xar_case_k {
+	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44:
+		return nth(1, x)
+	case 10, 13, 22, 28:
+		return -1
+	default:
+		return nil
+	}
+}
+
+// Walk back over at most `k` already-emitted instructions looking for the store `mov [rbp+off], S` that a reload of
+// [rbp+off] can be forwarded from; `wmask` accumulates registers written on the way. Only register-only ops,
+// conditional branches (the reload sits on their fall-through path) and 8-byte stores to OTHER, non-overlapping rbp
+// slots may intervene; anything that writes rbp is a blocker. Returns S, or nil.
+func xaPeepFwdFind(xs any, off any, k any, wmask any) any {
+	if ((xs == nil) || (k <= 0)) {
+		return nil
+	} else {
+		x := alHead(xs)
+		op := alHead(x)
+		if (op == 3) {
+			if (!(nth(1, x) == 5)) {
+				return nil
+			} else if (nth(2, x) == off) {
+				sr := nth(3, x)
+				if ((sr == 5) || (sr == 4) || (!((wmask & alWrap((1 << sr))) == 0))) {
+					return nil
+				} else {
+					return sr
+				}
+			} else if ((alWrap((nth(2, x) - off)) >= 8) || (alWrap((off - nth(2, x))) >= 8)) {
+				return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), wmask)
+			} else {
+				return nil
+			}
+		} else if (op == 5) {
+			return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), wmask)
+		} else {
+			xd := xaPeepFwdDst(x)
+			if (xd == nil) {
+				return nil
+			} else if (xd == -1) {
+				return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), wmask)
+			} else if (xd == 5) {
+				return nil
+			} else {
+				return xaPeepFwdFind(alTail(xs), off, alWrap((k - 1)), (wmask | alWrap((1 << xd))))
+			}
+		}
+	}
+}
+
+// Store-to-load forwarding: `mov [rbp+off], S; ...; mov D, [rbp+off]` becomes `...; mov D, S` (or drops the reload
+// when D = S) when the instructions in between (see xa-peep-fwd-find) leave S and the slot intact. None of them can
+// reach GC, so the slot still holds exactly S. Returns the new accumulator, or nil when the pattern does not apply.
+func xaPeepFwdStoreload2(ins any, acc any) any {
+	if ((acc == nil) || (!(nth(2, ins) == 5))) {
+		return nil
+	} else {
+		sr := xaPeepFwdFind(acc, nth(3, ins), 6, 0)
+		if (sr == nil) {
+			return nil
+		} else if (sr == nth(1, ins)) {
+			return acc
+		} else {
+			return alCons([]any{1, nth(1, ins), sr}, acc)
+		}
+	}
+}
+
 // O2 peephole rule folding dead lea overwrites and combining lea + mov-rm/lea displacements within i32.
-func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any) any {
+func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any, nextIns any) any {
 	if (nth(1, prev) == nth(1, ins)) {
 		if (op2 == 4) {
-			return xaPeepO2Emit(ins, alTail(acc))
+			return xaPeepO2Emit(ins, alTail(acc), nextIns)
 		} else if ((op2 == 1) && (!(nth(2, ins) == nth(1, ins)))) {
-			return xaPeepO2Emit(ins, alTail(acc))
+			return xaPeepO2Emit(ins, alTail(acc), nextIns)
 		} else if (((op2 == 2) || (op2 == 14)) && (nth(1, prev) == nth(2, ins))) {
 			sum := (nth(3, prev) + nth(3, ins))
 			if alTruthy(xaI32Fits(sum)) {
-				return xaPeepO2Emit([]any{op2, nth(1, ins), nth(2, prev), sum}, alTail(acc))
+				return xaPeepO2Emit([]any{op2, nth(1, ins), nth(2, prev), sum}, alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
@@ -3846,8 +3926,71 @@ func xaPeepO2FoldLea(prev any, ins any, op2 any, acc any) any {
 	}
 }
 
+// Test whether an instruction writes a register or imposes a barrier to cross-instruction peephole copy tracking.
+func xaPeepOpModifiesRegP(ins any, reg any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134:
+		return nil
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 139, 141, 143, 145, 148:
+		return (nth(1, ins) == reg)
+	case 76, 140:
+		return (nth(2, ins) == reg)
+	default:
+		return true
+	}
+}
+
+// Test whether a single lookahead instruction is guaranteed to clobber EFLAGS without reading them.
+func xaPeepEflagsSafeNextP(ins any) any {
+	if (pairp(ins) == nil) {
+		return nil
+	} else {
+		__xar_case_k := alHead(ins)
+		switch __xar_case_k {
+		case 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 59:
+			return true
+		default:
+			return nil
+		}
+	}
+}
+
+// Scan lookahead instruction stream skipping nops and align directives to find the next real instruction.
+func xaPeepNextRealIns(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alTruthy(xaPeepNopP(alHead(xs))) {
+		return xaPeepNextRealIns(alTail(xs))
+	} else if alTruthy(func() any {
+	op := alHead(alHead(xs))
+	return ((op == 50) || (op == 51))
+}()) {
+		return xaPeepNextRealIns(alTail(xs))
+	} else {
+		return alHead(xs)
+	}
+}
+
+// Process mov-rr against immediate previous instruction in O2 peephole pass.
+func xaPeepO2EmitMov(prev any, ins any, acc any, nextIns any) any {
+	op1 := alHead(prev)
+	if (op1 == 1) {
+		return xaPeepO2FoldMovmov(prev, ins, acc, nextIns)
+	} else if (op1 == 14) {
+		return xaPeepO2FoldLea(prev, ins, 1, acc, nextIns)
+	} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+		return xaPeepO2Emit(ins, alTail(acc), nextIns)
+	} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
+		return xaPeepO2Emit(ins, alTail(acc), nextIns)
+	} else {
+		return alCons(ins, acc)
+	}
+}
+
 // Primary O2 streaming peephole emitter adding label branch-fallthrough elimination, base forwarding, and lea folding.
-func xaPeepO2Emit(ins any, acc any) any {
+func xaPeepO2Emit(ins any, acc any, nextIns any) any {
 	if (acc == nil) {
 		return alCons(ins, acc)
 	} else {
@@ -3857,80 +4000,163 @@ func xaPeepO2Emit(ins any, acc any) any {
 		__xar_case_k := op2
 		switch __xar_case_k {
 		case 0:
-			return xaPeepO2EmitLbl(ins, acc)
+			return xaPeepO2EmitLbl(ins, acc, nextIns)
 		case 1:
-			if (op1 == 1) {
-				return xaPeepO2FoldMovmov(prev, ins, acc)
-			} else if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 1, acc)
-			} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-				return xaPeepO2Emit(ins, alTail(acc))
-			} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins)) && (!(nth(2, ins) == nth(1, ins)))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+			if (nth(1, ins) == nth(2, ins)) {
+				return acc
+			} else if ((!(alTail(acc) == nil)) && (alHead(alHead(alTail(acc))) == 1)) {
+				prev2 := alHead(alTail(acc))
+				ra := nth(1, prev2)
+				rb := nth(2, prev2)
+				i1 := nth(1, ins)
+				i2 := nth(2, ins)
+				if ((((i1 == rb) && (i2 == ra)) || ((i1 == ra) && (i2 == rb))) && (xaPeepOpModifiesRegP(prev, ra) == nil) && (xaPeepOpModifiesRegP(prev, rb) == nil)) {
+					return acc
+				} else {
+					return xaPeepO2EmitMov(prev, ins, acc, nextIns)
+				}
 			} else {
-				return alCons(ins, acc)
+				return xaPeepO2EmitMov(prev, ins, acc, nextIns)
 			}
 		case 2:
 			if (op1 == 1) {
 				if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
-					return xaPeepO2Emit([]any{2, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc))
+					return xaPeepO2Emit([]any{2, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc), nextIns)
 				} else {
-					return xaPeepO2EmitCopy3(prev, ins, acc)
+					return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 				}
 			} else if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 2, acc)
+				return xaPeepO2FoldLea(prev, ins, 2, acc, nextIns)
 			} else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(2, ins) == 5) && (nth(2, prev) == nth(3, ins))) {
-				return xaPeepO2FoldStoreload(nth(3, prev), nth(1, ins), acc)
+				return xaPeepO2FoldStoreload(nth(3, prev), nth(1, ins), acc, nextIns)
 			} else if ((op1 == 2) && (nth(1, prev) == nth(1, ins)) && (nth(2, prev) == nth(2, ins)) && (nth(3, prev) == nth(3, ins)) && (!(nth(1, prev) == nth(2, prev)))) {
 				return acc
 			} else {
-				return alCons(ins, acc)
+				fw := xaPeepFwdStoreload2(ins, acc)
+				if (fw == nil) {
+					return alCons(ins, acc)
+				} else {
+					return fw
+				}
 			}
 		case 3:
 			if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, ins) == 5) && (nth(1, prev) == nth(3, ins)) && (nth(3, prev) == nth(2, ins)) && (!(nth(1, prev) == 5))) {
 				return acc
 			} else if ((op1 == 3) && (nth(1, prev) == 5) && (nth(1, ins) == 5) && (nth(2, prev) == nth(2, ins))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+				return xaPeepO2Emit(ins, alTail(acc), nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 4:
 			if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 4, acc)
+				return xaPeepO2FoldLea(prev, ins, 4, acc, nextIns)
 			} else if ((op1 == 4) && (nth(1, prev) == nth(1, ins))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+				return xaPeepO2Emit(ins, alTail(acc), nextIns)
 			} else if (op1 == 1) {
 				if (nth(1, prev) == nth(1, ins)) {
-					return xaPeepO2Emit(ins, alTail(acc))
+					return xaPeepO2Emit(ins, alTail(acc), nextIns)
 				} else {
-					return xaPeepO2EmitCopy3(prev, ins, acc)
+					return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 				}
 			} else if ((op1 == 2) && (nth(2, prev) == 5) && (nth(1, prev) == nth(1, ins))) {
-				return xaPeepO2Emit(ins, alTail(acc))
+				return xaPeepO2Emit(ins, alTail(acc), nextIns)
+			} else {
+				return alCons(ins, acc)
+			}
+		case 11:
+			if (alEqual(nth(2, ins), 0) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
+				return acc
+			} else if ((op1 == 11) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
+				sum := (nth(2, prev) + nth(2, ins))
+				if alEqual(sum, 0) {
+					return alTail(acc)
+				} else if alTruthy(xaI32Fits(sum)) {
+					return xaPeepO2Emit([]any{11, nth(1, ins), sum}, alTail(acc), nextIns)
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
+		case 12:
+			if (alEqual(nth(2, ins), 0) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
+				return acc
+			} else if ((op1 == 12) && (nth(1, prev) == nth(1, ins)) && alTruthy(xaPeepEflagsSafeNextP(nextIns))) {
+				sum := (nth(2, prev) + nth(2, ins))
+				if alEqual(sum, 0) {
+					return alTail(acc)
+				} else if alTruthy(xaI32Fits(sum)) {
+					return xaPeepO2Emit([]any{12, nth(1, ins), sum}, alTail(acc), nextIns)
+				} else {
+					return alCons(ins, acc)
+				}
 			} else {
 				return alCons(ins, acc)
 			}
 		case 14:
 			if (op1 == 1) {
 				if ((nth(1, prev) == nth(1, ins)) && (nth(1, prev) == nth(2, ins))) {
-					return xaPeepO2Emit([]any{14, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc))
+					return xaPeepO2Emit([]any{14, nth(1, ins), nth(2, prev), nth(3, ins)}, alTail(acc), nextIns)
 				} else {
-					return xaPeepO2EmitCopy3(prev, ins, acc)
+					return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 				}
 			} else if (op1 == 14) {
-				return xaPeepO2FoldLea(prev, ins, 14, acc)
+				return xaPeepO2FoldLea(prev, ins, 14, acc, nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 16:
 			if (op1 == 1) {
-				return xaPeepO2EmitCopy3(prev, ins, acc)
+				return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 			} else {
 				return alCons(ins, acc)
 			}
 		case 19:
 			if (op1 == 18) {
-				return xaPeepO2FoldPp(nth(1, prev), nth(1, ins), alTail(acc))
+				return xaPeepO2FoldPp(nth(1, prev), nth(1, ins), alTail(acc), nextIns)
+			} else {
+				return alCons(ins, acc)
+			}
+		case 31:
+			if ((op1 == 31) && (nth(1, prev) == nth(1, ins))) {
+				k := (nth(2, prev) & nth(2, ins))
+				return xaPeepO2Emit([]any{31, nth(1, ins), k}, alTail(acc), nextIns)
+			} else {
+				return alCons(ins, acc)
+			}
+		case 34:
+			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else if ((op1 == 34) && (nth(1, prev) == nth(1, ins))) {
+				k1 := nth(2, prev)
+				k2 := nth(2, ins)
+				sum := (k1 + k2)
+				if ((k1 > 0) && (k1 < 64) && (k2 > 0) && (k2 < 64) && (sum < 64)) {
+					return xaPeepO2Emit([]any{34, nth(1, ins), sum}, alTail(acc), nextIns)
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
+		case 36:
+			if alEqual(nth(2, ins), 0) {
+				return acc
+			} else if ((op1 == 36) && (nth(1, prev) == nth(1, ins))) {
+				k1 := nth(2, prev)
+				k2 := nth(2, ins)
+				sum := (k1 + k2)
+				if ((k1 > 0) && (k1 < 64) && (k2 > 0) && (k2 < 64) && (sum < 64)) {
+					return xaPeepO2Emit([]any{36, nth(1, ins), sum}, alTail(acc), nextIns)
+				} else {
+					return alCons(ins, acc)
+				}
+			} else {
+				return alCons(ins, acc)
+			}
+		case 32, 33, 35:
+			if alEqual(nth(2, ins), 0) {
+				return acc
 			} else {
 				return alCons(ins, acc)
 			}
@@ -3959,13 +4185,13 @@ func xaPeepO2Emit(ins any, acc any) any {
 }
 
 // Drop redundant jumps/conditional branches immediately preceding their target label (even across align16).
-func xaPeepO2EmitLbl(ins any, acc any) any {
+func xaPeepO2EmitLbl(ins any, acc any, nextIns any) any {
 	lbl := nth(1, ins)
 	prev := alHead(acc)
 	if alTruthy(xaO2BranchToP(prev, lbl)) {
-		return xaPeepO2Emit(ins, alTail(acc))
+		return xaPeepO2Emit(ins, alTail(acc), nextIns)
 	} else if ((alHead(prev) == 51) && (!(alTail(acc) == nil)) && alTruthy(xaO2BranchToP(alHead(alTail(acc)), lbl))) {
-		return xaPeepO2Emit(ins, alCons(prev, alTail(alTail(acc))))
+		return xaPeepO2Emit(ins, alCons(prev, alTail(alTail(acc))), nextIns)
 	} else {
 		return alCons(ins, acc)
 	}
@@ -3987,16 +4213,16 @@ func xaPeepO2Copy3Rewrite(prev2 any, rc any) any {
 }
 
 // O2 3-instruction window collapsing prod rB; mov rC, rB; kill rB directly into prod rC.
-func xaPeepO2EmitCopy3(prev any, ins any, acc any) any {
+func xaPeepO2EmitCopy3(prev any, ins any, acc any, nextIns any) any {
 	if ((!(alTail(acc) == nil)) && (alHead(prev) == 1)) {
 		prev2 := alHead(alTail(acc))
 		op2a := alHead(prev2)
 		if (alTruthy(xaPeepO2Copy3SrcP(op2a)) && (nth(2, prev) == nth(1, prev2)) && (!(nth(1, prev) == nth(2, prev))) && alTruthy(xaO2OverwritesRegP(ins, nth(1, prev2)))) {
 			rc := nth(1, prev)
 			if ((op2a == 1) && (rc == nth(2, prev2))) {
-				return xaPeepO2Emit(ins, alTail(alTail(acc)))
+				return xaPeepO2Emit(ins, alTail(alTail(acc)), nextIns)
 			} else {
-				return xaPeepO2Emit(ins, alCons(xaPeepO2Copy3Rewrite(prev2, rc), alTail(alTail(acc))))
+				return xaPeepO2Emit(ins, alCons(xaPeepO2Copy3Rewrite(prev2, rc), alTail(alTail(acc))), nextIns)
 			}
 		} else {
 			return alCons(ins, acc)
@@ -4007,7 +4233,7 @@ func xaPeepO2EmitCopy3(prev any, ins any, acc any) any {
 }
 
 // O2 peephole rule canceling redundant/inverse mov-rr pairs or delegating to 3-instruction copy folding.
-func xaPeepO2FoldMovmov(prev any, ins any, acc any) any {
+func xaPeepO2FoldMovmov(prev any, ins any, acc any, nextIns any) any {
 	p1 := nth(1, prev)
 	p2 := nth(2, prev)
 	i1 := nth(1, ins)
@@ -4018,30 +4244,30 @@ func xaPeepO2FoldMovmov(prev any, ins any, acc any) any {
 		if (p2 == i2) {
 			return acc
 		} else if (!(i2 == i1)) {
-			return xaPeepO2Emit(ins, alTail(acc))
+			return xaPeepO2Emit(ins, alTail(acc), nextIns)
 		} else {
 			return alCons(ins, acc)
 		}
 	} else {
-		return xaPeepO2EmitCopy3(prev, ins, acc)
+		return xaPeepO2EmitCopy3(prev, ins, acc, nextIns)
 	}
 }
 
 // Fold push src; pop dst into nothing or mov-rr dst, src during O2 peephole.
-func xaPeepO2FoldPp(src any, dst any, acc any) any {
+func xaPeepO2FoldPp(src any, dst any, acc any, nextIns any) any {
 	if (src == dst) {
 		return acc
 	} else {
-		return xaPeepO2Emit([]any{1, dst, src}, acc)
+		return xaPeepO2Emit([]any{1, dst, src}, acc, nextIns)
 	}
 }
 
 // Forward a stored rbp stack value directly into a subsequent reload during O2 peephole.
-func xaPeepO2FoldStoreload(sreg any, dreg any, acc any) any {
+func xaPeepO2FoldStoreload(sreg any, dreg any, acc any, nextIns any) any {
 	if (sreg == dreg) {
 		return acc
 	} else {
-		return xaPeepO2Emit([]any{1, dreg, sreg}, acc)
+		return xaPeepO2Emit([]any{1, dreg, sreg}, acc, nextIns)
 	}
 }
 
@@ -4062,13 +4288,14 @@ func xaPeepO2Loop(xs any, acc any, ftbl any, dead any, chg any) any {
 		orig := alHead(xs)
 		i0 := xaPeepO2NormLea(orig)
 		r1 := alTail(xs)
+		nextIns := xaPeepNextRealIns(r1)
 		op0 := alHead(i0)
 		if alTruthy(dead) {
 			if (op0 == 0) {
-				a1 := xaPeepO2Emit(i0, acc)
+				a1 := xaPeepO2Emit(i0, acc, nextIns)
 				return xaPeepO2Loop(r1, a1, ftbl, nil, alOr(chg, func() any { return (!(alEq(i0, orig) && pairp(a1) && alEq(alHead(a1), orig) && alEq(alTail(a1), acc))) }))
 			} else if alTruthy(xaO2PseudoP(op0)) {
-				a1 := xaPeepO2Emit(i0, acc)
+				a1 := xaPeepO2Emit(i0, acc, nextIns)
 				return xaPeepO2Loop(r1, a1, ftbl, true, alOr(chg, func() any { return (!(alEq(i0, orig) && pairp(a1) && alEq(alHead(a1), orig) && alEq(alTail(a1), acc))) }))
 			} else {
 				return xaPeepO2Loop(r1, acc, ftbl, true, true)
@@ -4078,7 +4305,7 @@ func xaPeepO2Loop(xs any, acc any, ftbl any, dead any, chg any) any {
 		} else {
 			ti := func() any { if ((!(ftbl == nil)) && ((op0 == 7) || (op0 == 8) || (op0 == 5) || (op0 == 6))) { return xaO2ThreadInst(i0, ftbl) }; return i0 }()
 			top := alHead(ti)
-			a1 := xaPeepO2Emit(ti, acc)
+			a1 := xaPeepO2Emit(ti, acc, nextIns)
 			nchg := alOr(chg, func() any { return (!(alEq(ti, orig) && pairp(a1) && alEq(alHead(a1), orig) && alEq(alTail(a1), acc))) })
 			return xaPeepO2Loop(r1, a1, ftbl, xaO2TermP(top), nchg)
 		}

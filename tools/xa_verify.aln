@@ -433,7 +433,7 @@
     (let ((s (string-downcase (str sym))))
       (or (equal s "defvar") (equal s "setq") (equal s "while")
           (equal s "print") (equal s "print-err")
-          (equal s "read-file") (equal s "write-file")
+          (equal s "read-file") (equal s "write-file") (equal s "append-file")
           (equal s "bytes-write-file") (equal s "bytes-patch-u32")
           (equal s "read-line") (equal s "mmap-file") (equal s "cli-args")
           (equal s "spawn") (equal s "pmap") (equal s "pmap-vec") (equal s "pfold")

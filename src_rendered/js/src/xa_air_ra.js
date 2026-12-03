@@ -1,19 +1,22 @@
-// [Alien pure view (js) | 353 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 367 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
-const al_eq = (a, b) => a === b; // eq: identity (numbers by value; string identity is not observable here)
-function al_equal(a, b) { // equal: structural
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
-  if (a instanceof Map && b instanceof Map) return a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)));
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
   if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => al_equal(a[k], b[k]));
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
-  return false;
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -46,6 +49,14 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -177,7 +188,7 @@ function xaAirRaMin2(a, b) {
  * Returns true when both front and back stacks of the amortized-O(1) FIFO queue are empty.
  */
 function xaAirRaQEmptyP(q) {
-  return ((head(q) === null) && (tail(q) === null));
+  return (al_bool((head(q) === null)) && al_bool((tail(q) === null)));
 }
 
 /** Enqueues an item at the back of the two-list FIFO worklist queue in O(1). */
@@ -312,7 +323,7 @@ function xaAirRaBmFromListLoop(xs, acc) {
     if (((!numberp(x)) || (x < 0n) || (x >= 60n))) {
       return -1n;
     } else {
-      return xaAirRaBmFromListLoop(tail(xs), (acc | al_wrap((1n << x))));
+      return xaAirRaBmFromListLoop(tail(xs), (acc | al_wrap((1n << (x & 63n)))));
     }
   }
 }
@@ -342,19 +353,19 @@ function xaAirRaBmToList(m) {
  */
 function xaAirRaCmpLt(cmpKind, a, b) {
   if (al_eq(cmpKind, sym("int"))) {
-    return (a < b);
+    return al_bool((a < b));
   } else if (al_eq(cmpKind, sym("iv-start"))) {
     const sa = nth(2n, a);
     const sb = nth(2n, b);
     if ((sa === sb)) {
-      return (nth(0n, a) < nth(0n, b));
+      return al_bool((nth(0n, a) < nth(0n, b)));
     } else {
-      return (sa < sb);
+      return al_bool((sa < sb));
     }
   } else if (al_eq(cmpKind, sym("pair-car-int"))) {
-    return (head(a) < head(b));
+    return al_bool((head(a) < head(b)));
   } else if (al_eq(cmpKind, sym("str"))) {
-    return (xaStrCmp(a, b) < 0n);
+    return al_bool((xaStrCmp(a, b) < 0n));
   } else {
     return null;
   }
@@ -443,12 +454,12 @@ function xaAirRaIsetFromList(xs) {
 function xaAirRaHeapLt(k1, v1, k2, v2) {
   if ((k1 === k2)) {
     if ((numberp(v1) && numberp(v2))) {
-      return (v1 < v2);
+      return al_bool((v1 < v2));
     } else {
       return null;
     }
   } else {
-    return (k1 < k2);
+    return al_bool((k1 < k2));
   }
 }
 
@@ -812,7 +823,7 @@ function xaAirRaMblkEdgeCopies(b) {
 function xaAirRaMblkHandlerP(b) {
   const t7 = tail(tail(tail(tail(tail(tail(tail(b)))))));
   if (pairp(t7)) {
-    return (!(head(t7) === null));
+    return al_bool((!(head(t7) === null)));
   } else {
     return null;
   }
@@ -1042,12 +1053,12 @@ function xaAirRaBridgeInst(ins, vmap, vrepM, target) {
   const cloCallP = (al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call"));
   const ngAttr = xaAirVGetAttr(attrs, "nogc");
   const aeres = xaAirVAttrEffMask(attrs, 0n, null);
-  const nogcCallP = (al_equal(opstr, "call.rt") && ((!(ngAttr === null)) && ((!(tail(ngAttr) === null)) && (((tail(aeres) & 28n) === 0n) && (xaAirVHasAttrP(attrs, "safepoint") === null)))));
+  const nogcCallP = (al_equal(opstr, "call.rt") && (al_bool((!(ngAttr === null))) && (al_bool((!(tail(ngAttr) === null))) && (al_bool(((tail(aeres) & 28n) === 0n)) && al_bool((xaAirVHasAttrP(attrs, "safepoint") === null))))));
   const arenaEnterP = al_equal(opstr, "h.arena.enter");
   const arenaExitP = al_equal(opstr, "h.arena.exit");
   const catchEnterP = al_equal(opstr, "h.catch.enter");
   const catchExitP = al_equal(opstr, "h.catch.exit");
-  const safepointP = al_or((al_truthy(callP) ? (!al_truthy(nogcCallP)) : null), () => (al_truthy(arenaExitP) ? arenaExitP : (al_truthy(catchEnterP) ? catchEnterP : (al_truthy(catchExitP) ? catchExitP : xaAirRaBridgeIsHGcOpP(opstr)))));
+  const safepointP = al_or((al_truthy(callP) ? al_bool((!al_truthy(nogcCallP))) : null), () => (al_truthy(arenaExitP) ? arenaExitP : (al_truthy(catchEnterP) ? catchEnterP : (al_truthy(catchExitP) ? catchExitP : xaAirRaBridgeIsHGcOpP(opstr)))));
   const flagDefP = xaAirRaBridgeIsFlagDefOpP(opstr);
   const flagUseP = al_equal(opstr, "l.select");
   const f0 = (al_truthy(safepointP) ? 1n : 0n);
@@ -1265,9 +1276,10 @@ function xaAirRaBridgeBlocksLoop(blocks, i, n, bmap, bpvids, vmap, vrepM, abnEdg
     const retP = al_equal(tmOp, "ret");
     const brP = al_equal(tmOp, "br");
     const cretP = al_equal(tmOp, "h.catch-ret");
+    const userTrapP = (al_equal(tmOp, "trap") && (pairp(tmArgs) && al_equal(xaAirVOpArg1(head(tmArgs)), "user")));
     const x64P = al_equal(xaAirRaTgtName(target), "x86-64");
     const tmUses = xaAirRaBridgeBuildUsesRaw(tmArgs, 0n, vmap, vrepM, tmOp, target, (al_truthy(retP) ? retP : tcallP), cloTcallP, x64P, 0n, 0n, null);
-    const tmFlags = ((al_truthy(brP) ? 8n : 0n) | (al_truthy(cretP) ? 1n : 0n));
+    const tmFlags = ((al_truthy(brP) ? 8n : 0n) | ((al_truthy(cretP) || al_truthy(userTrapP)) ? 1n : 0n));
     const tmMinst = xaAirRaMkMinst(tmOp, tmUses, null, null, tmFlags);
     const minsts = xaAppendFast(minstsBody, [tmMinst]);
     const hcaseRefs = xaAirRaBridgeHcaseRefsInsts(insts, 0n, xaAirVNinsts(insts), bmap, bpvids, vmap, null, null);
@@ -1637,7 +1649,7 @@ function xaAirRaLivBmScanUses(opnds, defBm, useBm) {
     if (((!numberp(v)) || (v < 0n) || (v >= 60n))) {
       return -1n;
     } else {
-      const bit = al_wrap((1n << v));
+      const bit = al_wrap((1n << (v & 63n)));
       if (((defBm & bit) === 0n)) {
         return xaAirRaLivBmScanUses(tail(opnds), defBm, (useBm | bit));
       } else {
@@ -1656,7 +1668,7 @@ function xaAirRaLivBmScanDefs(opnds, defBm) {
     if (((!numberp(v)) || (v < 0n) || (v >= 60n))) {
       return -1n;
     } else {
-      return xaAirRaLivBmScanDefs(tail(opnds), (defBm | al_wrap((1n << v))));
+      return xaAirRaLivBmScanDefs(tail(opnds), (defBm | al_wrap((1n << (v & 63n)))));
     }
   }
 }
@@ -1690,7 +1702,7 @@ function xaAirRaLivBmEcSrcs(pairs, acc) {
     if (((!numberp(v)) || (v < 0n) || (v >= 60n))) {
       return -1n;
     } else {
-      return xaAirRaLivBmEcSrcs(tail(pairs), (acc | al_wrap((1n << v))));
+      return xaAirRaLivBmEcSrcs(tail(pairs), (acc | al_wrap((1n << (v & 63n)))));
     }
   }
 }
@@ -1767,7 +1779,7 @@ function xaAirRaLivBmQPush(bs, q, inWl, bmWlP) {
   } else {
     const b = head(bs);
     if (al_truthy(bmWlP)) {
-      const bit = al_wrap((1n << b));
+      const bit = al_wrap((1n << (b & 63n)));
       if (((inWl & bit) === 0n)) {
         return xaAirRaLivBmQPush(tail(bs), xaAirRaQPush(b, q), (inWl | bit), true);
       } else {
@@ -1791,7 +1803,7 @@ function xaAirRaLivBmWlLoop(q, inWl, bmWlP, blks, nblks, useVec, defVec, paramVe
     const pop = xaAirRaQPop(q);
     const bid = head(pop);
     const q1 = tail(pop);
-    const inWl1 = (al_truthy(bmWlP) ? xaAirRaBmAndnot(inWl, al_wrap((1n << bid))) : mapDel(inWl, bid));
+    const inWl1 = (al_truthy(bmWlP) ? xaAirRaBmAndnot(inWl, al_wrap((1n << (bid & 63n)))) : mapDel(inWl, bid));
     const blk = al_vec_ref(blks, bid);
     const succs = xaAirRaMblkSuccs(blk);
     const ecMap = al_vec_ref(ecVec, bid);
@@ -1859,7 +1871,7 @@ function xaAirRaLiveness(mfn, order, maxIters) {
       const predsVec = xaAirRaLivPredsVecLoop(0n, nblks, nth(4n, bmPre), null);
       const initFront = reverse(order);
       const initQ = cons(initFront, null);
-      const bmWlP = (nblks <= 60n);
+      const bmWlP = al_bool((nblks <= 60n));
       const initInWl = (al_truthy(bmWlP) ? (() => {
   const b0 = xaAirRaBmFromListLoop(initFront, 0n);
   if ((b0 < 0n)) {
@@ -2203,12 +2215,12 @@ function xaAirRaIvWalkInsts(minsts, i, n, blkStart, bid, idMap, astk, spans, fix
     const clobs = xaAirRaMinstClobbers(mi);
     const fl = xaAirRaMinstFlags(mi);
     const tcallP = (((fl & 3n) === 0n) ? null : xaAirVTailcallOpP(xaAirRaMinstOp(mi)));
-    const spP = ((!al_truthy(tcallP)) && (!((fl & 1n) === 0n)));
-    const callP = ((!al_truthy(tcallP)) && (!((fl & 2n) === 0n)));
-    const fdefP = (!((fl & 4n) === 0n));
-    const fuseP = (!((fl & 8n) === 0n));
-    const aenterP = (!((fl & 16n) === 0n));
-    const aexitP = (!((fl & 32n) === 0n));
+    const spP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 1n) === 0n))));
+    const callP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 2n) === 0n))));
+    const fdefP = al_bool((!((fl & 4n) === 0n)));
+    const fuseP = al_bool((!((fl & 8n) === 0n)));
+    const aenterP = al_bool((!((fl & 16n) === 0n)));
+    const aexitP = al_bool((!((fl & 32n) === 0n)));
     const fclobAcc1 = (((!(flagOpen === null)) && (!al_truthy(fuseP)) && (al_truthy(fdefP) || al_truthy(callP) || al_truthy(xaAirRaInListP("flags", clobs)))) ? cons(ipos, fclobAcc) : fclobAcc);
     const frAcc1 = ((al_truthy(fuseP) && (!(flagOpen === null))) ? cons(cons(flagOpen, ipos), frAcc) : frAcc);
     const flagOpen1 = (al_truthy(fdefP) ? ipos : (al_truthy(fuseP) ? null : flagOpen));
@@ -2384,7 +2396,7 @@ function xaAirRaBuildIntervalsCore(mfn, order, liveIn, liveOut, singleBlkP) {
   const spans1 = (al_truthy(singleBlkP) ? spans0 : xaAirRaIvBackedgeLoop(order, blks, blkSpans, liveIn, spans0));
   const spVec = xaAirListToVec(spList);
   const callVec = xaAirListToVec(callList);
-  const ivs = xaAirRaIvBuildListLoop(vregs, 0n, al_len(vregs), spans1, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, (al_len(spVec) > 0n), (al_len(callVec) > 0n), (al_len(fixedM) > 0n), (al_len(tiedM) > 0n), (al_len(arenaM) > 0n), (al_len(mustSpillM) > 0n), null);
+  const ivs = xaAirRaIvBuildListLoop(vregs, 0n, al_len(vregs), spans1, fixedM, tiedM, arenaM, mustSpillM, spVec, callVec, al_bool((al_len(spVec) > 0n)), al_bool((al_len(callVec) > 0n)), al_bool((al_len(fixedM) > 0n)), al_bool((al_len(tiedM) > 0n)), al_bool((al_len(arenaM) > 0n)), al_bool((al_len(mustSpillM) > 0n)), null);
   return [sym("ra-ivinfo"), ivs, frList, spList, callList, clobList, aeList, blkSpans, mustSpillM, fclobList];
 }
 
@@ -2402,12 +2414,12 @@ function xaAirRaParcopySlotP(loc) {
 function xaAirRaParcopyStartsWithP(s, pfx) {
   const ls = al_len(s);
   const lp = al_len(pfx);
-  return ((ls >= lp) && al_equal(al_sub(s, 0n, lp), pfx));
+  return (al_bool((ls >= lp)) && al_equal(al_sub(s, 0n, lp), pfx));
 }
 
 /** Checks whether an ASCII code point is a decimal digit `'0'..'9'`. */
 function xaAirRaParcopyDigitP(cc) {
-  return ((cc >= 48n) && (cc <= 57n));
+  return (al_bool((cc >= 48n)) && al_bool((cc <= 57n)));
 }
 
 /** Identifies scalar/vector FP register names (`xmm*` on x86-64, `d<digit>*` on AArch64). */
@@ -2596,7 +2608,7 @@ function xaAirRaParcopyLoop(rem, cycleTmp, memTmp, slotCycleTmp, steps, maxSteps
       return xaAirRaParcopyLoop(nrem, cycleTmp, memTmp, slotCycleTmp, al_wrap((steps + 1n)), maxSteps, xaAirRaParcopyEmitMov(head(p), tail(p), memTmp, acc));
     } else {
       const slotP = xaAirRaParcopyFindSlotPair(rem);
-      const useSlotBreak = ((!(slotP === null)) && (!(slotCycleTmp === null)));
+      const useSlotBreak = (al_bool((!(slotP === null))) && al_bool((!(slotCycleTmp === null))));
       const p0 = (al_truthy(useSlotBreak) ? slotP : head(rem));
       const d0 = head(p0);
       const ctmp = (al_truthy(useSlotBreak) ? slotCycleTmp : cycleTmp);
@@ -2761,7 +2773,7 @@ function xaAirRaInFlagPreP(pos, flagRanges) {
     return null;
   } else if (al_truthy((() => {
   const fr = head(flagRanges);
-  return ((head(fr) < pos) && (pos <= tail(fr)));
+  return (al_bool((head(fr) < pos)) && al_bool((pos <= tail(fr))));
 })())) {
     return true;
   } else {
@@ -2775,7 +2787,7 @@ function xaAirRaInFlagPostP(pos, flagRanges) {
     return null;
   } else if (al_truthy((() => {
   const fr = head(flagRanges);
-  return ((head(fr) < pos) && (pos < tail(fr)));
+  return (al_bool((head(fr) < pos)) && al_bool((pos < tail(fr))));
 })())) {
     return true;
   } else {
@@ -2911,7 +2923,7 @@ function xaAirRaClobFinalizeRegs(regs, cmap, out) {
 
 /** Builds the per-physical-register sorted clobber position table from calls, safepoints, and explicit clobbers. */
 function xaAirRaBuildClobMap(target, safepoints, calls, clobList) {
-  const hasExp = (!(clobList === null));
+  const hasExp = al_bool((!(clobList === null)));
   const tgtAll = xaAirRaTgtAllCaller(target);
   const er = (al_truthy(hasExp) ? xaAirRaClobAddExplicit(clobList, tgtAll, null, null, new Map(), new Map()) : [new Map(), new Map(), null]);
   const expRaw = nth(0n, er);
@@ -3010,7 +3022,7 @@ function xaAirRaRegFreeAtP(preg, s, activeRegs) {
   if ((info === null)) {
     return true;
   } else {
-    return (head(info) < s);
+    return al_bool((head(info) < s));
   }
 }
 
@@ -3132,6 +3144,180 @@ function xaAirRaLsEvictAndTake(iv, preg, allowGcP, st) {
   }
 }
 
+/** Builds a map from block ID to RPO position index for back-edge detection. */
+function xaAirRaOrdPosLoop(ord, idx, m) {
+  if ((ord === null)) {
+    return m;
+  } else {
+    return xaAirRaOrdPosLoop(tail(ord), al_wrap((idx + 1n)), xaSbPut(head(ord), idx, m));
+  }
+}
+
+/** Appends backward CFG edges `(hdr-pos . latch-pos)` and marks loop-header block IDs for one block's successors. */
+function xaAirRaBeSuccsLoop(succs, srcPos, ordPos, beAcc, hdrM) {
+  if ((succs === null)) {
+    return cons(beAcc, hdrM);
+  } else {
+    const sbid = head(succs);
+    const spos = xaSbGetVal(sbid, ordPos);
+    if (((!(spos === null)) && (spos <= srcPos))) {
+      return xaAirRaBeSuccsLoop(tail(succs), srcPos, ordPos, cons(cons(spos, srcPos), beAcc), xaSbPut(sbid, true, hdrM));
+    } else {
+      return xaAirRaBeSuccsLoop(tail(succs), srcPos, ordPos, beAcc, hdrM);
+    }
+  }
+}
+
+/** Collects all backward RPO index ranges `(lo . hi)` and loop-header block IDs across `order`. */
+function xaAirRaCollectBackedges(ord, blks, ordPos, beAcc, hdrM) {
+  if ((ord === null)) {
+    return cons(beAcc, hdrM);
+  } else {
+    const bid = head(ord);
+    const blk = al_vec_ref(blks, bid);
+    const srcPos = xaSbGetVal(bid, ordPos);
+    const sr = xaAirRaBeSuccsLoop(xaAirRaMblkSuccs(blk), srcPos, ordPos, beAcc, hdrM);
+    return xaAirRaCollectBackedges(tail(ord), blks, ordPos, head(sr), tail(sr));
+  }
+}
+
+/** Counts enclosing back-edge spans containing RPO index `pos` (clamped at depth 2). */
+function xaAirRaLoopDepth(pos, backedges, depth) {
+  if (((backedges === null) || (depth >= 2n))) {
+    return depth;
+  } else {
+    const be = head(backedges);
+    if (((head(be) <= pos) && (pos <= tail(be)))) {
+      return xaAirRaLoopDepth(pos, tail(backedges), al_wrap((depth + 1n)));
+    } else {
+      return xaAirRaLoopDepth(pos, tail(backedges), depth);
+    }
+  }
+}
+
+/** Adds `delta` to `vid`'s accumulated spill weight in `wm`. */
+function xaAirRaWAdd(vid, delta, wm) {
+  const cur = xaSbGetVal(vid, wm);
+  return xaSbPut(vid, ((cur === null) ? delta : al_wrap((cur + delta))), wm);
+}
+
+/** Adds `delta` spill weight for every operand vreg in `opnds`. */
+function xaAirRaWOpnds(opnds, delta, wm) {
+  if ((opnds === null)) {
+    return wm;
+  } else {
+    return xaAirRaWOpnds(tail(opnds), delta, xaAirRaWAdd(xaAirRaOpndVid(head(opnds)), delta, wm));
+  }
+}
+
+/** Adds `delta` spill weight for every vreg ID in `vids`. */
+function xaAirRaWVids(vids, delta, wm) {
+  if ((vids === null)) {
+    return wm;
+  } else {
+    return xaAirRaWVids(tail(vids), delta, xaAirRaWAdd(head(vids), delta, wm));
+  }
+}
+
+/** Adds `delta` spill weight for source and destination vregs of edge-copy pairs. */
+function xaAirRaWEcPairs(pairs, delta, wm) {
+  if ((pairs === null)) {
+    return wm;
+  } else {
+    const p = head(pairs);
+    return xaAirRaWEcPairs(tail(pairs), delta, xaAirRaWAdd(head(p), delta, xaAirRaWAdd(tail(p), delta, wm)));
+  }
+}
+
+/** Adds `delta` spill weight across all outgoing edge copies of a block. */
+function xaAirRaWEcs(ecs, delta, wm) {
+  if ((ecs === null)) {
+    return wm;
+  } else {
+    return xaAirRaWEcs(tail(ecs), delta, xaAirRaWEcPairs(nth(1n, head(ecs)), delta, wm));
+  }
+}
+
+/** Accumulates per-vreg spill weights across one block's MIR instructions. */
+function xaAirRaWInsts(minsts, i, n, bw, wm) {
+  if ((i >= n)) {
+    return wm;
+  } else {
+    const mi = al_vec_ref(minsts, i);
+    const wm1 = xaAirRaWOpnds(xaAirRaMinstUses(mi), bw, wm);
+    const wm2 = xaAirRaWOpnds(xaAirRaMinstDefs(mi), bw, wm1);
+    return xaAirRaWInsts(minsts, al_wrap((i + 1n)), n, bw, wm2);
+  }
+}
+
+/** Accumulates loop-depth-weighted spill costs for all vregs across `order`. */
+function xaAirRaWBlks(ord, blks, ordPos, backedges, hdrM, wm) {
+  if ((ord === null)) {
+    return wm;
+  } else {
+    const bid = head(ord);
+    const blk = al_vec_ref(blks, bid);
+    const pos = xaSbGetVal(bid, ordPos);
+    const bw = (al_truthy(xaAirRaMblkColdP(blk)) ? 1n : ((backedges === null) ? 8n : (() => {
+  const d = xaAirRaLoopDepth(pos, backedges, 0n);
+  if ((d === 0n)) {
+    return 8n;
+  } else if ((d === 1n)) {
+    return 128n;
+  } else {
+    return 2048n;
+  }
+})()));
+    const params = xaAirRaMblkParams(blk);
+    const wm0 = ((pairp(params) && al_truthy(xaSbHasP(bid, hdrM))) ? xaAirRaWVids(params, al_wrap((2n * bw)), wm) : xaAirRaWVids(params, bw, wm));
+    const minsts = xaAirRaMblkMinsts(blk);
+    const wm1 = xaAirRaWInsts(minsts, 0n, al_len(minsts), bw, wm0);
+    const wm2 = xaAirRaWEcs(xaAirRaMblkEdgeCopies(blk), bw, wm1);
+    return xaAirRaWBlks(tail(ord), blks, ordPos, backedges, hdrM, wm2);
+  }
+}
+
+/** Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction. */
+function xaAirRaComputeWeights(order, blks) {
+  const ordPos = xaAirRaOrdPosLoop(order, 0n, new Map());
+  const ber = xaAirRaCollectBackedges(order, blks, ordPos, null, new Map());
+  return xaAirRaWBlks(order, blks, ordPos, head(ber), tail(ber), new Map());
+}
+
+/** Reads the accumulated spill weight for `vid`, defaulting to 0 when no weight table is active. */
+function xaAirRaIvWeight(vid, weightM) {
+  if ((weightM === null)) {
+    return 0n;
+  } else {
+    const w = xaSbGetVal(vid, weightM);
+    if ((w === null)) {
+      return 0n;
+    } else {
+      return w;
+    }
+  }
+}
+
+/**
+ * Computes the smoothed spill-density `weight * 1024 / (16 + max(0, e - s))` (with block weights
+ * 1/8/128/2048 for cold/depth0/depth1/depth2+) for linear-scan eviction decisions.
+ */
+function xaAirRaIvDensity(iv, weightM) {
+  if ((weightM === null)) {
+    return 0n;
+  } else {
+    const w = xaAirRaIvWeight(xaAirRaIvVid(iv), weightM);
+    if ((w <= 0n)) {
+      return 0n;
+    } else {
+      const s = xaAirRaIvStart(iv);
+      const e = xaAirRaIvEnd(iv);
+      const span = ((e > s) ? al_wrap((16n + al_wrap((e - s)))) : 16n);
+      return al_wrap(al_div(al_wrap((w * 1024n)), span));
+    }
+  }
+}
+
 /** Binds `iv` to physical register `preg` in `loc-map` and updates its active endpoint in `active-regs`. */
 function xaAirRaLsAssignReg(iv, preg, st) {
   const vid = xaAirRaIvVid(iv);
@@ -3141,8 +3327,11 @@ function xaAirRaLsAssignReg(iv, preg, st) {
   return [lm1, ar1, nth(2n, st), nth(3n, st), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st), nth(8n, st)];
 }
 
-/** Farthest-endpoint eviction heuristic picking the non-fixed, unclobbered active register ending farthest past `e`. */
-function xaAirRaLsFindEvictCand(cands, s, e, activeRegs, clobMap, bestPreg, bestEnd) {
+/**
+ * Spill-density eviction heuristic picking the lowest-density (farthest-end tie-break) non-fixed, unclobbered
+ * active register eligible when `(oend > e && ow <= iv-w)` or `2 * ow < iv-w`.
+ */
+function xaAirRaLsFindEvictCand(cands, s, e, ivW, activeRegs, clobMap, weightM, bestPreg, bestW, bestEnd) {
   if ((cands === null)) {
     return bestPreg;
   } else {
@@ -3151,21 +3340,23 @@ function xaAirRaLsFindEvictCand(cands, s, e, activeRegs, clobMap, bestPreg, best
     if (((!(info === null)) && (!(al_truthy(xaAirRaRegClobberedP(r, s, e, clobMap)))))) {
       const oend = head(info);
       const oiv = tail(info);
-      if (((xaAirRaIvFixed(oiv) === null) && (oend > e) && (oend > bestEnd))) {
-        return xaAirRaLsFindEvictCand(tail(cands), s, e, activeRegs, clobMap, r, oend);
+      const ow = xaAirRaIvDensity(oiv, weightM);
+      if (((xaAirRaIvFixed(oiv) === null) && (((oend > e) && (ow <= ivW)) || (al_wrap((ow * 2n)) < ivW)) && ((bestPreg === null) || (ow < bestW) || ((ow === bestW) && (oend > bestEnd))))) {
+        return xaAirRaLsFindEvictCand(tail(cands), s, e, ivW, activeRegs, clobMap, weightM, r, ow, oend);
       } else {
-        return xaAirRaLsFindEvictCand(tail(cands), s, e, activeRegs, clobMap, bestPreg, bestEnd);
+        return xaAirRaLsFindEvictCand(tail(cands), s, e, ivW, activeRegs, clobMap, weightM, bestPreg, bestW, bestEnd);
       }
     } else {
-      return xaAirRaLsFindEvictCand(tail(cands), s, e, activeRegs, clobMap, bestPreg, bestEnd);
+      return xaAirRaLsFindEvictCand(tail(cands), s, e, ivW, activeRegs, clobMap, weightM, bestPreg, bestW, bestEnd);
     }
   }
 }
 
-/** Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and farthest-end eviction. */
-function xaAirRaLsStep(iv, target, clobMap, allowGcP, allowRawRootP, st) {
+/** Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, free regs, and density eviction. */
+function xaAirRaLsStep(iv, target, clobMap, allowGcP, allowRawRootP, weightM, st) {
   const s = xaAirRaIvStart(iv);
   const e = xaAirRaIvEnd(iv);
+  const ivW = xaAirRaIvDensity(iv, weightM);
   const cands = xaAirRaCandRegsOpt(iv, target, allowRawRootP);
   const fixed = xaAirRaIvFixed(iv);
   const tied = xaAirRaIvTied(iv);
@@ -3184,9 +3375,21 @@ function xaAirRaLsStep(iv, target, clobMap, allowGcP, allowRawRootP, st) {
       if ((!(alt === null))) {
         return xaAirRaLsAssignReg(iv, alt, st);
       } else {
-        const ev = xaAirRaLsEvictAndTake(iv, fixed, allowGcP, st);
-        if ((!(ev === null))) {
-          return ev;
+        const finfo = xaSbGetVal(fixed, activeRegs);
+        const canEvFixed = ((!(finfo === null)) ? (() => {
+  const foend = head(finfo);
+  const foiv = tail(finfo);
+  const fow = xaAirRaIvDensity(foiv, weightM);
+  return (al_bool((xaAirRaIvFixed(foiv) === null)) && ((al_bool((foend > e)) && al_bool((fow <= ivW))) || al_bool((al_wrap((fow * 2n)) < ivW))));
+})() : null);
+        const evReg = (al_truthy(canEvFixed) ? fixed : xaAirRaLsFindEvictCand(cands, s, e, ivW, activeRegs, clobMap, weightM, null, 0n, -1n));
+        if ((!(evReg === null))) {
+          const ev = xaAirRaLsEvictAndTake(iv, evReg, allowGcP, st);
+          if ((!(ev === null))) {
+            return ev;
+          } else {
+            return xaAirRaLsSpillIv(iv, allowGcP, st);
+          }
         } else {
           return xaAirRaLsSpillIv(iv, allowGcP, st);
         }
@@ -3194,7 +3397,7 @@ function xaAirRaLsStep(iv, target, clobMap, allowGcP, allowRawRootP, st) {
     }
   } else if (((!(tied === null)) && al_truthy((() => {
   const tloc = xaSbGetVal(tied, locMap);
-  return (stringp(tloc) ? (al_truthy(xaAirRaInListP(tloc, cands)) ? (al_truthy(xaAirRaRegFreeAtP(tloc, s, activeRegs)) ? (!(al_truthy(xaAirRaRegClobberedP(tloc, s, e, clobMap)))) : null) : null) : null);
+  return (stringp(tloc) ? (al_truthy(xaAirRaInListP(tloc, cands)) ? (al_truthy(xaAirRaRegFreeAtP(tloc, s, activeRegs)) ? al_bool((!(al_truthy(xaAirRaRegClobberedP(tloc, s, e, clobMap))))) : null) : null) : null);
 })()))) {
     return xaAirRaLsAssignReg(iv, xaSbGetVal(tied, locMap), st);
   } else {
@@ -3202,7 +3405,7 @@ function xaAirRaLsStep(iv, target, clobMap, allowGcP, allowRawRootP, st) {
     if ((!(reg === null))) {
       return xaAirRaLsAssignReg(iv, reg, st);
     } else {
-      const evReg = xaAirRaLsFindEvictCand(cands, s, e, activeRegs, clobMap, null, -1n);
+      const evReg = xaAirRaLsFindEvictCand(cands, s, e, ivW, activeRegs, clobMap, weightM, null, 0n, -1n);
       if ((!(evReg === null))) {
         const ev = xaAirRaLsEvictAndTake(iv, evReg, allowGcP, st);
         if ((!(ev === null))) {
@@ -3218,11 +3421,11 @@ function xaAirRaLsStep(iv, target, clobMap, allowGcP, allowRawRootP, st) {
 }
 
 /** Drives the linear-scan allocator across all intervals sorted by start position. */
-function xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, st) {
+function xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, weightM, st) {
   if ((sortedIvs === null)) {
     return st;
   } else {
-    return xaAirRaLsLoop(tail(sortedIvs), target, clobMap, allowGcP, allowRawRootP, xaAirRaLsStep(head(sortedIvs), target, clobMap, allowGcP, allowRawRootP, st));
+    return xaAirRaLsLoop(tail(sortedIvs), target, clobMap, allowGcP, allowRawRootP, weightM, xaAirRaLsStep(head(sortedIvs), target, clobMap, allowGcP, allowRawRootP, weightM, st));
   }
 }
 
@@ -3406,7 +3609,7 @@ function xaAirRaLiveAcrossAeLocs(ivs, aePos, locMap, accM) {
     const rk = xaAirRaRepKind(xaAirRaIvRep(iv));
     const s = xaAirRaIvStart(iv);
     const e = xaAirRaIvEnd(iv);
-    const liveP = ((s >= 0n) && ((s < aePos) && (aePos < e)));
+    const liveP = (al_bool((s >= 0n)) && (al_bool((s < aePos)) && al_bool((aePos < e))));
     if ((al_truthy(liveP) && al_eq(rk, sym("val")))) {
       const loc = xaSbGetVal(vid, locMap);
       if ((!(loc === null))) {
@@ -3429,7 +3632,7 @@ function xaAirRaScrubLocsForAe(ivs, closingRid, resVids, liveLocs, locMap, targe
     const vid = xaAirRaIvVid(iv);
     const rk = xaAirRaRepKind(xaAirRaIvRep(iv));
     const abRid = xaAirRaIvArenaBorn(iv);
-    const matchesRegion = ((!(abRid === null)) && ((closingRid === null) || (abRid === closingRid)));
+    const matchesRegion = (al_bool((!(abRid === null))) && (al_bool((closingRid === null)) || al_bool((abRid === closingRid))));
     if ((al_truthy(matchesRegion) && al_eq(rk, sym("val")) && (!(al_truthy(xaAirRaInListP(vid, resVids)))))) {
       const loc = xaSbGetVal(vid, locMap);
       if ((loc === null)) {
@@ -3572,14 +3775,14 @@ function xaAirRaFinalizeFrameAndResOpts(mode, mfn, target, order, ivinfo, ivs, l
   const vregs = xaAirRaMfnVregs(mfn);
   const nv = al_len(vregs);
   const blks = xaAirRaMfnBlks(mfn);
-  const hasCatch = (!(xaAirRaMfnHasCatch(mfn) === null));
-  const hasSp = ((!(xaAirRaMfnHasSafepoint(mfn) === null)) ? true : ((!(xaAirRaIvinfoSafepoints(ivinfo) === null)) ? true : (al_truthy(hasCatch) ? hasCatch : (gcNext > 0n))));
+  const hasCatch = al_bool((!(xaAirRaMfnHasCatch(mfn) === null)));
+  const hasSp = ((!(xaAirRaMfnHasSafepoint(mfn) === null)) ? true : ((!(xaAirRaIvinfoSafepoints(ivinfo) === null)) ? true : (al_truthy(hasCatch) ? hasCatch : al_bool((gcNext > 0n)))));
   const usedM = xaAirRaCollectUsedRegsMap(vregs, 0n, nv, locMap, new Map());
   const savedRootNames = (al_truthy(hasCatch) ? xaAirRaTgtRoot(target) : xaAirRaFilterOrderedUsed(xaAirRaTgtRoot(target), usedM, null));
   const savedRawsave = (al_truthy(hasCatch) ? xaAirRaTgtRawsave(target) : xaAirRaFilterOrderedUsed(xaAirRaTgtRawsave(target), usedM, null));
   const savedFpsave = (al_truthy(hasCatch) ? xaAirRaTgtFpsave(target) : xaAirRaFilterOrderedUsed(xaAirRaTgtFpsave(target), usedM, null));
   const kRoots = xaListLen(savedRootNames);
-  const countedP = (!(hasSp === null));
+  const countedP = al_bool((!(hasSp === null)));
   const kShift = (al_truthy(countedP) ? kRoots : 0n);
   const locPair = (al_truthy(needMovesP) ? xaAirRaOffsetGcLocMap(vregs, 0n, nv, kShift, locMap, new Map(), null) : cons((((kShift > 0n) && (gcNext > 0n)) ? xaAirRaOffsetGcLocOnly(vregs, 0n, nv, kShift, locMap) : locMap), null));
   const finalLocMap = head(locPair);
@@ -3670,7 +3873,7 @@ function xaAirRaSingleBlkP(mfn) {
     return null;
   } else {
     const blk0 = al_vec_ref(blks, 0n);
-    return ((xaAirRaMblkSuccs(blk0) === null) && ((xaAirRaMblkEdgeCopies(blk0) === null) && ((xaAirRaMfnHasCatch(mfn) === null) && (!al_truthy(xaAirRaMblkHandlerP(blk0))))));
+    return (al_bool((xaAirRaMblkSuccs(blk0) === null)) && (al_bool((xaAirRaMblkEdgeCopies(blk0) === null)) && (al_bool((xaAirRaMfnHasCatch(mfn) === null)) && al_bool((!al_truthy(xaAirRaMblkHandlerP(blk0)))))));
   }
 }
 
@@ -3695,7 +3898,8 @@ function xaAirRaInstsMayStageP(minsts, i, n) {
   } else {
     const mi = al_vec_ref(minsts, i);
     const op = xaAirRaMinstOp(mi);
-    if ((al_equal(op, "tailcall.clo") || al_equal(op, "tailcall.rt") || al_equal(op, "trap") || al_equal(op, "call.clo") || (al_equal(op, "call.rt") && al_truthy(xaAirRaUsesHasUnfixedP(xaAirRaMinstUses(mi)))) || al_equal(op, "h.mv.call") || al_equal(op, "h.arena.exit") || al_equal(op, "h.clo.new") || al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
+    const fl = xaAirRaMinstFlags(mi);
+    if ((al_equal(op, "tailcall.clo") || (al_equal(op, "tailcall.rt") && ((!((fl & 1n) === 0n)) || al_truthy(xaAirRaUsesHasUnfixedP(xaAirRaMinstUses(mi))))) || (al_equal(op, "trap") && (!((fl & 1n) === 0n))) || al_equal(op, "call.clo") || (al_equal(op, "call.rt") && al_truthy(xaAirRaUsesHasUnfixedP(xaAirRaMinstUses(mi)))) || al_equal(op, "h.mv.call") || al_equal(op, "h.arena.exit") || al_equal(op, "h.clo.new") || al_equal(op, "l.alloc") || al_equal(op, "l.alloc.fill"))) {
       return true;
     } else {
       return xaAirRaInstsMayStageP(minsts, al_wrap((i + 1n)), n);
@@ -3732,10 +3936,10 @@ function xaAirRaAllocateOpts(mfn, target, needMovesP) {
     const ivs = xaAirRaIvinfoIvs(ivinfo);
     const sortedIvs = xaAirRaSort(ivs, sym("iv-start"));
     const clobMap = xaAirRaBuildClobMap(target, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCalls(ivinfo), xaAirRaIvinfoClobbers(ivinfo));
-    const allowGcP = ((!(xaAirRaMfnHasSafepoint(mfn) === null)) || (!(xaAirRaIvinfoSafepoints(ivinfo) === null)));
-    const allowRawRootP = ((!al_truthy(allowGcP)) && (!al_truthy(xaAirRaMfnMayStageP(mfn))));
+    const allowGcP = (al_bool((!(xaAirRaMfnHasSafepoint(mfn) === null))) || al_bool((!(xaAirRaIvinfoSafepoints(ivinfo) === null))));
+    const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
     const initSt = [new Map(), new Map(), null, null, 0n, null, null, 0n, new Map()];
-    const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, initSt);
+    const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, null, initSt);
     return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0n, st), nth(4n, st), nth(7n, st), nth(8n, st), true, needMovesP);
   } else {
     const order = xaAirRaRpoOrder(mfn);
@@ -3749,10 +3953,11 @@ function xaAirRaAllocateOpts(mfn, target, needMovesP) {
       const ivs = xaAirRaIvinfoIvs(ivinfo);
       const sortedIvs = xaAirRaSort(ivs, sym("iv-start"));
       const clobMap = xaAirRaBuildClobMap(target, xaAirRaIvinfoSafepoints(ivinfo), xaAirRaIvinfoCalls(ivinfo), xaAirRaIvinfoClobbers(ivinfo));
-      const allowGcP = ((!(xaAirRaMfnHasSafepoint(mfn) === null)) || ((!(xaAirRaMfnHasCatch(mfn) === null)) || (!(xaAirRaIvinfoSafepoints(ivinfo) === null))));
-      const allowRawRootP = ((!al_truthy(allowGcP)) && (!al_truthy(xaAirRaMfnMayStageP(mfn))));
+      const allowGcP = (al_bool((!(xaAirRaMfnHasSafepoint(mfn) === null))) || (al_bool((!(xaAirRaMfnHasCatch(mfn) === null))) || al_bool((!(xaAirRaIvinfoSafepoints(ivinfo) === null)))));
+      const allowRawRootP = (al_bool((!al_truthy(allowGcP))) && al_bool((!al_truthy(xaAirRaMfnMayStageP(mfn)))));
+      const weightM = xaAirRaComputeWeights(order, xaAirRaMfnBlks(mfn));
       const initSt = [new Map(), new Map(), null, null, 0n, null, null, 0n, new Map()];
-      const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, initSt);
+      const st = xaAirRaLsLoop(sortedIvs, target, clobMap, allowGcP, allowRawRootP, weightM, initSt);
       return xaAirRaFinalizeFrameAndResOpts(sym("full"), mfn, target, order, ivinfo, ivs, nth(0n, st), nth(4n, st), nth(7n, st), nth(8n, st), null, needMovesP);
     }
   }
@@ -3792,7 +3997,7 @@ function xaAirRaFastScanUses(uses, ipos, bid, spCnt, callCnt, defBlk, crossM, sp
     const vid = xaAirRaOpndVid(u);
     const con = xaAirRaOpndCon(u);
     const db = xaSbGetVal(vid, defBlk);
-    const crossP = ((db === null) || (!(db === bid)));
+    const crossP = (al_bool((db === null)) || al_bool((!(db === bid))));
     const cm1 = (al_truthy(crossP) ? xaSbPut(vid, true, crossM) : crossM);
     const dsp = xaSbGetVal(vid, defSpM);
     const dc = xaSbGetVal(vid, defCallM);
@@ -3838,12 +4043,12 @@ function xaAirRaFastScanInsts(minsts, i, n, blkStart, bid, idMap, spCnt, callCnt
     const clobs = xaAirRaMinstClobbers(mi);
     const fl = xaAirRaMinstFlags(mi);
     const tcallP = (((fl & 3n) === 0n) ? null : xaAirVTailcallOpP(xaAirRaMinstOp(mi)));
-    const spP = ((!al_truthy(tcallP)) && (!((fl & 1n) === 0n)));
-    const callP = ((!al_truthy(tcallP)) && (!((fl & 2n) === 0n)));
-    const fdefP = (!((fl & 4n) === 0n));
-    const fuseP = (!((fl & 8n) === 0n));
-    const aenterP = (!((fl & 16n) === 0n));
-    const aexitP = (!((fl & 32n) === 0n));
+    const spP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 1n) === 0n))));
+    const callP = (al_bool((!al_truthy(tcallP))) && al_bool((!((fl & 2n) === 0n))));
+    const fdefP = al_bool((!((fl & 4n) === 0n)));
+    const fuseP = al_bool((!((fl & 8n) === 0n)));
+    const aenterP = al_bool((!((fl & 16n) === 0n)));
+    const aexitP = al_bool((!((fl & 32n) === 0n)));
     const fclobAcc1 = (((!(flagOpen === null)) && (!al_truthy(fuseP)) && (al_truthy(fdefP) || al_truthy(callP) || al_truthy(xaAirRaInListP("flags", clobs)))) ? cons(ipos, fclobAcc) : fclobAcc);
     const frAcc1 = ((al_truthy(fuseP) && (!(flagOpen === null))) ? cons(cons(flagOpen, ipos), frAcc) : frAcc);
     const flagOpen1 = (al_truthy(fdefP) ? ipos : (al_truthy(fuseP) ? null : flagOpen));
@@ -3999,7 +4204,7 @@ function xaAirRaAllocateFastOpts(mfn, target, needMovesP) {
   const fclobList = nth(12n, scan);
   const blkSpans = nth(13n, scan);
   const clobMap = xaAirRaBuildClobMap(target, spList, callList, clobList);
-  const allowGcP = ((!(xaAirRaMfnHasSafepoint(mfn) === null)) || ((!(xaAirRaMfnHasCatch(mfn) === null)) || (!(spList === null))));
+  const allowGcP = (al_bool((!(xaAirRaMfnHasSafepoint(mfn) === null))) || (al_bool((!(xaAirRaMfnHasCatch(mfn) === null))) || al_bool((!(spList === null)))));
   const ares = xaAirRaFastAssignSafe(vregs, 0n, al_len(vregs), target, crossM, spCrossM, callCrossM, arenaM, fixedM, spans, defBlk, clobMap, allowGcP, new Map(), 0n, 0n, new Map(), null, new Map());
   const ivs = nth(4n, ares);
   const ivinfo = [sym("ra-ivinfo"), ivs, frList, spList, callList, clobList, aeList, blkSpans, new Map(), fclobList];
@@ -4019,13 +4224,13 @@ function xaAirRaChkLocAllowedP(rk, crossSp, crossCall, countedP, loc, target) {
     if (al_truthy(xaAirRaGcSlotP(loc))) {
       return countedP;
     } else if (al_truthy(xaAirRaRawSlotP(loc))) {
-      return (!al_truthy(countedP));
+      return al_bool((!al_truthy(countedP)));
     } else if (stringp(loc)) {
       const cls = xaAirRaTgtRegClass(target, loc);
       if (al_eq(cls, sym("root"))) {
         return true;
       } else if (al_eq(cls, sym("scratch"))) {
-        return ((!al_truthy(crossSp)) && (!al_truthy(crossCall)));
+        return (al_bool((!al_truthy(crossSp))) && al_bool((!al_truthy(crossCall))));
       } else {
         return null;
       }
@@ -4042,9 +4247,9 @@ function xaAirRaChkLocAllowedP(rk, crossSp, crossCall, countedP, loc, target) {
       if (al_eq(cls, sym("rawsave"))) {
         return true;
       } else if (al_eq(cls, sym("root"))) {
-        return (!al_truthy(countedP));
+        return al_bool((!al_truthy(countedP)));
       } else if (al_eq(cls, sym("scratch"))) {
-        return ((!al_truthy(crossSp)) && (!al_truthy(crossCall)));
+        return (al_bool((!al_truthy(crossSp))) && al_bool((!al_truthy(crossCall))));
       } else {
         return null;
       }
@@ -4061,7 +4266,7 @@ function xaAirRaChkLocAllowedP(rk, crossSp, crossCall, countedP, loc, target) {
       if (al_eq(cls, sym("fpsave"))) {
         return true;
       } else if (al_eq(cls, sym("fp"))) {
-        return ((!al_truthy(crossSp)) && (!al_truthy(crossCall)));
+        return (al_bool((!al_truthy(crossSp))) && al_bool((!al_truthy(crossCall))));
       } else {
         return null;
       }
@@ -4075,7 +4280,7 @@ function xaAirRaChkLocAllowedP(rk, crossSp, crossCall, countedP, loc, target) {
       return null;
     } else if (stringp(loc)) {
       const cls = xaAirRaTgtRegClass(target, loc);
-      return (al_eq(cls, sym("fp")) && ((!al_truthy(crossSp)) && (!al_truthy(crossCall))));
+      return (al_eq(cls, sym("fp")) && (al_bool((!al_truthy(crossSp))) && al_bool((!al_truthy(crossCall)))));
     } else {
       return null;
     }
@@ -4485,7 +4690,7 @@ function xaAirRaCheckResult(mfn, target, res) {
   const rawBytes = xaAirRaResRawBytes(res);
   const totBytes = xaAirRaResTotalFrameBytes(res);
   const align = xaAirRaTgtStackAlign(target);
-  const hasCatch = (!(xaAirRaMfnHasCatch(mfn) === null));
+  const hasCatch = al_bool((!(xaAirRaMfnHasCatch(mfn) === null)));
   const hasSp = ((!(xaAirRaMfnHasSafepoint(mfn) === null)) ? true : ((!(xaAirRaIvinfoSafepoints(ivinfo) === null)) ? true : hasCatch));
   const errs1 = (al_truthy(countedP) ? xaAirRaChkSavedRootSlotsOrder(savedRoots, 0n, errs0) : ((!(nGcSlots === 0n)) ? cons("uncounted frame must have n-gc-slots = 0", errs0) : errs0));
   const errs2 = ((al_truthy(hasSp) && (!al_truthy(countedP))) ? cons("safepointing/catch function must have counted frame", errs1) : errs1);
@@ -4520,7 +4725,7 @@ function xaAirRaCheckResult(mfn, target, res) {
   const errs15 = xaAirRaChkParcopies(xaAirRaResParcopies(res), errs14);
   const errs16 = xaAirRaChkArenaExits(xaAirRaIvinfoArenaExits(ivinfo), xaAirRaResScrubPlan(res), ivs, locMap, target, errs15);
   const finalErrs = reverse(errs16);
-  return [(finalErrs === null), finalErrs];
+  return [al_bool((finalErrs === null)), finalErrs];
 }
 
 /** Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks. */
@@ -4557,17 +4762,17 @@ function xaAirRaGenBlkInsts(vids, liveVal, liveI64, liveF64, liveSimd, bid, inAr
     const rest = tail(vids);
     const idx = al_wrap((bid + vid));
     const rep = xaAirRaGenRepFor(vid);
-    const isLast = (rest === null);
+    const isLast = al_bool((rest === null));
     if ((al_truthy(inArena) && al_truthy(isLast) && (al_mod(bid, 10n) === 7n))) {
       return xaAirRaGenBlkInsts(rest, vid, liveI64, liveF64, liveSimd, bid, null, cons(xaAirRaMkMinst("h.arena.exit", [xaAirRaMkUse(liveVal, sym("any"))], [xaAirRaMkDef(vid, sym("any"))], null, 33n), acc));
     } else if (((!al_truthy(inArena)) && (acc === null) && (al_mod(bid, 10n) === 6n))) {
       return xaAirRaGenBlkInsts(rest, vid, liveI64, liveF64, liveSimd, bid, true, cons(xaAirRaMkMinst("h.cons", [xaAirRaMkUse(liveVal, sym("any"))], [xaAirRaMkDef(vid, sym("any"))], null, 1n), cons(xaAirRaMkMinst("h.arena.enter", null, null, null, 16n), acc)));
     } else if (al_equal(rep, "val")) {
-      const isCall = (al_mod(idx, 5n) === 0n);
-      const isSp = (al_mod(idx, 3n) === 0n);
+      const isCall = al_bool((al_mod(idx, 5n) === 0n));
+      const isSp = al_bool((al_mod(idx, 3n) === 0n));
       return xaAirRaGenBlkInsts(rest, vid, liveI64, liveF64, liveSimd, bid, inArena, cons(xaAirRaMkMinst((al_truthy(isCall) ? "call" : (al_truthy(isSp) ? "h.cons" : "h.car")), [xaAirRaMkUse(liveVal, sym("any"))], [xaAirRaMkDef(vid, sym("any"))], null, (al_truthy(isCall) ? 3n : (al_truthy(isSp) ? 1n : 0n))), acc));
     } else if (al_equal(rep, "i64")) {
-      const isFdef = (al_truthy(isLast) ? (al_mod(bid, 10n) === 4n) : null);
+      const isFdef = (al_truthy(isLast) ? al_bool((al_mod(bid, 10n) === 4n)) : null);
       return xaAirRaGenBlkInsts(rest, liveVal, vid, liveF64, liveSimd, bid, inArena, cons(xaAirRaMkMinst((al_truthy(isFdef) ? "l.add.ovf" : "l.add"), [xaAirRaMkUse(liveI64, sym("any"))], [xaAirRaMkDef(vid, sym("any"))], null, (al_truthy(isFdef) ? 4n : 0n)), acc));
     } else if (al_equal(rep, "f64")) {
       return xaAirRaGenBlkInsts(rest, liveVal, liveI64, vid, liveSimd, bid, inArena, cons(xaAirRaMkMinst("l.fadd", [xaAirRaMkUse(liveF64, sym("fp"))], [xaAirRaMkDef(vid, sym("fp"))], null, 0n), acc));
@@ -4591,14 +4796,14 @@ function xaAirRaGenStressLoop(bid, nBlks, vpb, nextVid, liveVal, liveI64, liveF6
   if ((bid >= nBlks)) {
     return xaAirRaMkMfn("stress_fn", xaAirListToVec(reverse(vregAcc)), xaAirListToVec(reverse(blkAcc)), true, null, null);
   } else {
-    const isEntry = (bid === 0n);
+    const isEntry = al_bool((bid === 0n));
     const remBlks = al_wrap((nBlks - bid));
     const mod10 = al_mod(bid, 10n);
-    const isLoopHdr = ((!al_truthy(isEntry)) && ((mod10 === 2n) && (remBlks >= 3n)));
-    const isLoopBody = ((!al_truthy(isEntry)) && ((mod10 === 3n) && (bid >= 3n)));
-    const isDiamondSplit = ((!al_truthy(isEntry)) && ((mod10 === 4n) && (remBlks >= 4n)));
-    const isDiamondJoin = ((!al_truthy(isEntry)) && (mod10 === 7n));
-    const isCold = ((!al_truthy(isEntry)) && ((mod10 === 9n) && (al_wrap((bid + 1n)) < nBlks)));
+    const isLoopHdr = (al_bool((!al_truthy(isEntry))) && (al_bool((mod10 === 2n)) && al_bool((remBlks >= 3n))));
+    const isLoopBody = (al_bool((!al_truthy(isEntry))) && (al_bool((mod10 === 3n)) && al_bool((bid >= 3n))));
+    const isDiamondSplit = (al_bool((!al_truthy(isEntry))) && (al_bool((mod10 === 4n)) && al_bool((remBlks >= 4n))));
+    const isDiamondJoin = (al_bool((!al_truthy(isEntry))) && al_bool((mod10 === 7n)));
+    const isCold = (al_bool((!al_truthy(isEntry))) && (al_bool((mod10 === 9n)) && al_bool((al_wrap((bid + 1n)) < nBlks))));
     const nParams = (al_truthy(isEntry) ? 4n : ((al_truthy(isLoopHdr) || al_truthy(isDiamondJoin)) ? 2n : 0n));
     const nBody = xaAirRaMax2(2n, al_wrap((vpb - nParams)));
     const pvids = xaAirRaGenVidList(nextVid, nParams, null);
@@ -4609,7 +4814,7 @@ function xaAirRaGenStressLoop(bid, nBlks, vpb, nextVid, liveVal, liveI64, liveF6
     const li0 = (al_truthy(isEntry) ? nth(1n, pvids) : liveI64);
     const lf0 = (al_truthy(isEntry) ? nth(2n, pvids) : liveF64);
     const ls0 = (al_truthy(isEntry) ? nth(3n, pvids) : liveSimd);
-    const inArena0 = (mod10 === 7n);
+    const inArena0 = al_bool((mod10 === 7n));
     const bodyInsts = xaAirRaGenBlkInsts(bvids, lv0, li0, lf0, ls0, bid, inArena0, null);
     const lastBvid = nth(al_wrap((nBody - 1n)), bvids);
     const retInst = ((al_wrap((bid + 1n)) === nBlks) ? [xaAirRaMkMinst("ret", [xaAirRaMkUse(lv0, sym("any"))], null, null, 0n)] : [xaAirRaMkMinst((al_truthy(isDiamondSplit) ? "br" : "jump"), [xaAirRaMkUse(lastBvid, sym("any"))], null, null, (al_truthy(isDiamondSplit) ? 8n : 0n))]);
@@ -4788,7 +4993,7 @@ function xaAirRaBenchSuite() {
   const v0Loc = tail(xaSbGet(0n, xaAirRaResLocMap(arX64)));
   const v1Loc = tail(xaSbGet(1n, xaAirRaResLocMap(arX64)));
   const ae0Scrubs = nth(1n, nth(0n, xaAirRaResScrubPlan(arX64)));
-  const arenaNestedOk = (al_truthy(nth(0n, acX64)) ? (al_truthy(nth(0n, acFast)) ? (al_truthy(xaAirRaInListP(v2Loc, ae0Scrubs)) ? ((!(al_truthy(xaAirRaInListP(v0Loc, ae0Scrubs)))) && (!(al_truthy(xaAirRaInListP(v1Loc, ae0Scrubs))))) : null) : null) : null);
+  const arenaNestedOk = (al_truthy(nth(0n, acX64)) ? (al_truthy(nth(0n, acFast)) ? (al_truthy(xaAirRaInListP(v2Loc, ae0Scrubs)) ? (al_bool((!(al_truthy(xaAirRaInListP(v0Loc, ae0Scrubs))))) && al_bool((!(al_truthy(xaAirRaInListP(v1Loc, ae0Scrubs)))))) : null) : null) : null);
   const airCatch = "(func catch_test ((x val) (n i64)) -> (val)\n                       (attrs (effects alloc trap) (caps))\n                       (block entry ((x val) (n i64))\n                         (h.catch.enter (blk hblk))\n                         (= (sh i64) (l.shl (i 1) n))\n                         (= y (call.clo x sh))\n                         (h.catch.exit)\n                         (ret y))\n                       (block hblk () (attrs handler)\n                         (= r (h.cons x x))\n                         (ret r)))";
   const afCatch = tail(xaAirParseFunc(head(xaStdParseLisp(airCatch))));
   const mcX64 = xaAirRaFromAirFn(afCatch, tx64);
@@ -4833,7 +5038,7 @@ function xaAirRaBenchSuite() {
   const ctcX64 = xaAirRaCheckResult(mtcX64, tx64, rtcX64);
   const tcOrd = xaAirRaResOrder(rtcX64);
   const tcIvs = xaAirRaIvinfoIvs(xaAirRaResIvinfo(rtcX64));
-  const tcOk = (al_truthy(nth(0n, ctcX64)) ? (al_equal(tcOrd, [0n, 2n, 1n]) && ((xaAirRaIvinfoCalls(xaAirRaResIvinfo(rtcX64)) === null) && (xaAirRaIvCrossesCall(nth(1n, tcIvs)) === null))) : null);
+  const tcOk = (al_truthy(nth(0n, ctcX64)) ? (al_equal(tcOrd, [0n, 2n, 1n]) && (al_bool((xaAirRaIvinfoCalls(xaAirRaResIvinfo(rtcX64)) === null)) && al_bool((xaAirRaIvCrossesCall(nth(1n, tcIvs)) === null)))) : null);
   const ngVregs = xaAirListToVec([xaAirRaMkVreg(0n, "a", "i64"), xaAirRaMkVreg(1n, "b", "i64")]);
   const ngInsts = xaAirListToVec([xaAirRaMkMinst("call.rt", [xaAirRaMkUse(0n, [sym("fixed"), "rdi"])], [xaAirRaMkDef(0n, [sym("fixed"), "rax"])], xaAppendFast(xaAirRaTgtScratch(tx64), xaAirRaTgtFp(tx64)), 2n), xaAirRaMkMinst("l.add", [xaAirRaMkUse(0n, sym("any")), xaAirRaMkUse(1n, sym("any"))], [xaAirRaMkDef(0n, sym("any"))], null, 0n), xaAirRaMkMinst("ret", [xaAirRaMkUse(0n, [sym("fixed"), "rax"])], null, null, 0n)]);
   const ngMfn = xaAirRaMkMfn("nogc_raw_root", ngVregs, xaAirListToVec([xaAirRaMkMblk(0n, "entry", null, [0n, 1n], ngInsts, null, null)]), null, null, null);
@@ -4842,10 +5047,10 @@ function xaAirRaBenchSuite() {
   const locB = xaSbGetVal(1n, xaAirRaResLocMap(rngX64));
   const badNgRes = [sym("ra-result"), sym("full"), "x86-64", xaAirRaResLocMap(rngX64), xaAirRaResLocVec(rngX64), true, 1n, [cons(0n, locB)], null, null, 0n, 16n, null, null, null, xaAirRaResOrder(rngX64), xaAirRaResIvinfo(rngX64)];
   const negRawRoot = xaAirRaCheckResult(ngMfn, tx64, badNgRes);
-  const rawRootOk = (al_truthy(nth(0n, cngX64)) ? ((!al_truthy(xaAirRaResCountedP(rngX64))) ? (stringp(locB) ? (al_truthy(xaAirRaTgtIsRootP(tx64, locB)) ? (al_truthy(xaAirRaInListP(locB, xaAirRaResSavedRoots(rngX64))) ? (nth(0n, negRawRoot) === null) : null) : null) : null) : null) : null);
+  const rawRootOk = (al_truthy(nth(0n, cngX64)) ? ((!al_truthy(xaAirRaResCountedP(rngX64))) ? (stringp(locB) ? (al_truthy(xaAirRaTgtIsRootP(tx64, locB)) ? (al_truthy(xaAirRaInListP(locB, xaAirRaResSavedRoots(rngX64))) ? al_bool((nth(0n, negRawRoot) === null)) : null) : null) : null) : null) : null);
   const livBm = xaAirRaLiveness(mtcX64, tcOrd, 0n);
   const livGen = xaAirRaLivenessGeneral(mtcX64, tcOrd, 0n);
   const livEqOk = (al_equal(nth(0n, livBm), nth(0n, livGen)) && al_equal(nth(1n, livBm), nth(1n, livGen)));
-  return [(al_truthy(pc1) ? (al_truthy(pc2) ? (al_truthy(pc3) ? (al_truthy(pcA64SimdFpOk) ? (al_truthy(pcErrTmp) ? (al_truthy(pcErrDup) ? (al_truthy(nth(0n, bAirX64)) ? (al_truthy(nth(1n, bAirX64)) ? (al_truthy(nth(0n, bAirA64)) ? (al_truthy(nth(1n, bAirA64)) ? (al_truthy(arenaNestedOk) ? (al_truthy(catchOk) ? (al_truthy(rawSpOk) ? (al_truthy(rpoOk) ? (al_truthy(allocaOk) ? (al_truthy(tcOk) ? (al_truthy(rawRootOk) ? (al_truthy(livEqOk) ? ((nth(0n, negChk) === null) ? (al_truthy(nth(0n, bStressX64)) ? (al_truthy(nth(1n, bStressX64)) ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null), [sym("parcopy"), pc1, pc2, pc3, pcA64SimdFpOk, pcErrTmp, pcErrDup], [sym("air-x64"), nth(0n, bAirX64), nth(1n, bAirX64), nth(4n, bAirX64)], [sym("air-a64"), nth(0n, bAirA64), nth(1n, bAirA64), nth(4n, bAirA64)], [sym("nested-arena"), arenaNestedOk], [sym("catch"), catchOk], [sym("raw-sp"), rawSpOk], [sym("rpo"), rpoOk], [sym("alloca"), allocaOk], [sym("tailcall-rpo"), tcOk], [sym("raw-root"), rawRootOk], [sym("liv-bm-eq"), livEqOk], [sym("neg-caught"), (nth(0n, negChk) === null)], [sym("stress-x64"), bStressX64], [sym("stress-a64"), bStressA64]];
+  return [(al_truthy(pc1) ? (al_truthy(pc2) ? (al_truthy(pc3) ? (al_truthy(pcA64SimdFpOk) ? (al_truthy(pcErrTmp) ? (al_truthy(pcErrDup) ? (al_truthy(nth(0n, bAirX64)) ? (al_truthy(nth(1n, bAirX64)) ? (al_truthy(nth(0n, bAirA64)) ? (al_truthy(nth(1n, bAirA64)) ? (al_truthy(arenaNestedOk) ? (al_truthy(catchOk) ? (al_truthy(rawSpOk) ? (al_truthy(rpoOk) ? (al_truthy(allocaOk) ? (al_truthy(tcOk) ? (al_truthy(rawRootOk) ? (al_truthy(livEqOk) ? ((nth(0n, negChk) === null) ? (al_truthy(nth(0n, bStressX64)) ? (al_truthy(nth(1n, bStressX64)) ? (al_truthy(nth(0n, bStressA64)) ? nth(1n, bStressA64) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null) : null), [sym("parcopy"), pc1, pc2, pc3, pcA64SimdFpOk, pcErrTmp, pcErrDup], [sym("air-x64"), nth(0n, bAirX64), nth(1n, bAirX64), nth(4n, bAirX64)], [sym("air-a64"), nth(0n, bAirA64), nth(1n, bAirA64), nth(4n, bAirA64)], [sym("nested-arena"), arenaNestedOk], [sym("catch"), catchOk], [sym("raw-sp"), rawSpOk], [sym("rpo"), rpoOk], [sym("alloca"), allocaOk], [sym("tailcall-rpo"), tcOk], [sym("raw-root"), rawRootOk], [sym("liv-bm-eq"), livEqOk], [sym("neg-caught"), al_bool((nth(0n, negChk) === null))], [sym("stress-x64"), bStressX64], [sym("stress-a64"), bStressA64]];
 }
 
