@@ -1,0 +1,711 @@
+#!/usr/bin/env alien-run
+;;; experiments/beam/alien-beam.aln -- Standalone CLI for compiling and running Alien BEAM programs
+;;; Builds and SHA-256 caches the optional beam-compiler from stock alien-compiler + experiments/beam/*.aln
+;;; without modifying any stock file or stock build/ directory.
+
+(import exp.str :as s)
+(import exp.sh :as sh)
+(import exp.cli :as cli)
+
+;; ===========================================================================
+;; 1. CLI Option Specs, Pre-Pass Normalization & Usage
+;; ===========================================================================
+
+;; Return the declarative option specification list passed to exp.cli/parse-args.
+(def ab-cli-specs ()
+  (list
+    (list "file" 'str nil "" "Input Alien .aln source file")
+    (list "out-elf" 'str nil "" "Output static ELF64 path (published atomically)")
+    (list "O1" 'flag nil nil "Compile at -O1 optimization level (default)")
+    (list "O2" 'flag nil nil "Compile at -O2 optimization level")
+    (list "coop" 'flag nil nil "Cooperative mode (no preemption checkpoints, ablation)")
+    (list "run" 'flag nil nil "Execute the compiled ELF immediately after building")
+    (list "workers" 'pos-int nil nil "Set ALIEN_BEAM_WORKERS=<N> (1..64) when running (--run)")
+    (list "budget" 'pos-int nil nil "Set ALIEN_BEAM_BUDGET=<N> (1..100000000) when running (--run)")
+    (list "stack-kb" 'pos-int nil nil "Set ALIEN_BEAM_STACK_KB=<K> (32..2048) when running (--run)")
+    (list "compiler" 'str nil "" "Pinned stock alien-compiler used to build beam-compiler")
+    (list "beam-compiler" 'str nil "" "Explicit prebuilt beam-compiler path (skips auto-build/cache)")
+    (list "build-compiler" 'str nil "" "Build and atomically publish beam-compiler to <path> and exit")
+    (list "selftest" 'flag nil nil "Run beam-compiler --call xa-beam-selftest-all")
+    (list "cache-dir" 'str nil "" "Cache dir for auto-built beam-compiler (SHA-256 keyed)")
+    (list "lib-dir" 'str nil "" "Extra library search directory for (import ...) resolution")))
+
+;; Print formatted CLI usage documentation to stdout.
+(def ab-print-usage () !io
+  (print (cli/format-usage
+           "experiments/beam/alien-beam.aln"
+           "Compile and run Alien programs with the BEAM M:N preemptive green-actor runtime."
+           (ab-cli-specs)))
+  (print "")
+  (print "Notes:")
+  (print "  -O1 / -O2             Short forms accepted for --O1 / --O2 (default: -O1)")
+  (print "  -- [args...]          Forward remaining arguments to compiled binary (requires --run)")
+  (print "  Default --compiler:   <repo>/build/alien-compiler or /tmp/alien-beam-swarm/stock/alien-compiler")
+  (print "  Default --cache-dir:  $ALIEN_BEAM_CACHE or ${TMPDIR:-/tmp}/alien-beam-cache-<uid>"))
+
+;; True iff token names a value-taking CLI option that consumes the next argv element.
+(def- ab-val-opt-p (tok)
+  (or (equal tok "--file")
+      (equal tok "--out-elf")
+      (equal tok "--workers")
+      (equal tok "--budget")
+      (equal tok "--stack-kb")
+      (equal tok "--compiler")
+      (equal tok "--beam-compiler")
+      (equal tok "--build-compiler")
+      (equal tok "--cache-dir")
+      (equal tok "--lib-dir")))
+
+;; Split raw argv at `--` into (cli-args . fwd-args) and normalize `-O1`/`-O2` flags before `--`.
+(def- ab-split-norm-loop (args expect-val cli-rev)
+  (if (null args)
+    (cons (reverse cli-rev) nil)
+    (let ((tok (car args))
+          (rest (cdr args)))
+      (cond
+        (expect-val
+         (ab-split-norm-loop rest nil (cons tok cli-rev)))
+        ((equal tok "--")
+         (cons (reverse cli-rev) rest))
+        ((equal tok "-O1")
+         (ab-split-norm-loop rest nil (cons "--O1" cli-rev)))
+        ((equal tok "-O2")
+         (ab-split-norm-loop rest nil (cons "--O2" cli-rev)))
+        (t
+         (ab-split-norm-loop rest (ab-val-opt-p tok) (cons tok cli-rev)))))))
+
+;; Print an error message prefixed with `alien-beam: ` to stderr and return exit code 2.
+(def- ab-die (msg) !io
+  (print-err (cat "alien-beam: " msg))
+  2)
+
+;; Forward captured child stdout and stderr streams verbatim without extra blank lines.
+(def- ab-emit-io (out err) (!io !try)
+  (if (and (stringp out) (fx> (len out) 0))
+    (let ((_r (xa-try (lambda () (write-stdout out))))) nil)
+    nil)
+  (if (and (stringp err) (fx> (len err) 0))
+    (print-err (s/rstrip-nl err))
+    nil))
+
+;; ===========================================================================
+;; 2. Preflight, Repo Discovery & Path Safety
+;; ===========================================================================
+
+;; Verify required host POSIX tools exist in trusted system directories before executing commands.
+(def- ab-preflight-tools (need-env) (!fs-ro !exec)
+  (cond
+    ((null (sh/sys-which "chmod")) "required host tool not found: chmod")
+    ((null (sh/sys-which "mktemp")) "required host tool not found: mktemp")
+    ((null (sh/sys-which "rm")) "required host tool not found: rm")
+    ((and need-env (null (sh/sys-which "env"))) "required host tool not found: env")
+    (t nil)))
+
+;; Compute lowercase 64-hex SHA-256 of a regular file using builtin sha256, or nil on read failure.
+(def- ab-sha256-file (path) (!fs-ro !try)
+  (let ((data (sh/read-file-or path nil)))
+    (if (null data)
+      nil
+      (s/bytes-to-hex (sha256 data)))))
+
+;; True iff dir looks like the Alien repository root containing experiments/beam/driver.aln and src/xa_compiler_all.aln.
+(def- ab-repo-root-p (dir) !fs-ro
+  (and (stringp dir)
+       (fx> (len dir) 0)
+       (sh/file-p (sh/path-join dir "experiments/beam/driver.aln"))
+       (sh/file-p (sh/path-join dir "src/xa_compiler_all.aln"))))
+
+;; Locate the Alien repository root from ALIEN_SCRIPT_PATH, argv[0], or current working directory.
+(def- ab-find-repo-root () (!io !fs-ro !exec)
+  (let* ((sp (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (cand1 (if (fx> (len sp) 0)
+                  (let ((rp (sh/realpath sp)))
+                    (if (null rp) nil (sh/dirname (sh/dirname rp))))
+                  nil)))
+    (if (ab-repo-root-p cand1)
+      cand1
+      (let* ((av (sys-argv))
+             (a0 (if (pairp av) (car av) ""))
+             (rp0 (if (fx> (len a0) 0) (sh/realpath a0) nil))
+             (cand2 (if (null rp0) nil (sh/dirname (sh/dirname rp0)))))
+        (if (ab-repo-root-p cand2)
+          cand2
+          (let ((cwd (sh/cwd)))
+            (if (ab-repo-root-p cwd) cwd nil)))))))
+
+;; Return true iff path p equals prefix or lies strictly beneath prefix.
+(def- ab-path-under-p (p prefix)
+  (and (stringp p)
+       (stringp prefix)
+       (fx> (len prefix) 0)
+       (or (equal p prefix)
+           (s/starts-with p (cat prefix "/")))))
+
+;; Check whether a target output path would write into a protected stock tree (build/, src/, tools/, lib/, Makefile).
+(def- ab-stock-path-err (repo dest label) (!fs-ro !exec)
+  (if (or (null repo) (not (stringp dest)) (fx= (len dest) 0))
+    nil
+    (let* ((parent-raw (sh/dirname dest))
+           (parent-rp (or (sh/realpath parent-raw) (sh/abs-path parent-raw)))
+           (dest-abs (sh/path-join parent-rp (sh/basename dest)))
+           (r-rp (or (sh/realpath repo) repo)))
+      (cond
+        ((ab-path-under-p dest-abs (sh/path-join r-rp "build"))
+         (cat label " refuses to write into stock build/ directory: " dest))
+        ((ab-path-under-p dest-abs (sh/path-join r-rp "src"))
+         (cat label " refuses to write into stock src/ directory: " dest))
+        ((ab-path-under-p dest-abs (sh/path-join r-rp "tools"))
+         (cat label " refuses to write into stock tools/ directory: " dest))
+        ((ab-path-under-p dest-abs (sh/path-join r-rp "lib"))
+         (cat label " refuses to write into stock lib/ directory: " dest))
+        ((equal dest-abs (sh/path-join r-rp "Makefile"))
+         (cat label " refuses to overwrite stock Makefile: " dest))
+        (t nil)))))
+
+;; Resolve the pinned stock alien-compiler path from --compiler or default fallback locations.
+(def- ab-resolve-stock-compiler (explicit repo) !fs-ro
+  (if (fx> (len explicit) 0)
+    (if (sh/exec-p explicit)
+      (cons t explicit)
+      (cons nil (cat "--compiler is not an executable file: " explicit)))
+    (let ((cand-build (if (null repo) nil (sh/path-join repo "build/alien-compiler")))
+          (cand-swarm "/tmp/alien-beam-swarm/stock/alien-compiler"))
+      (cond
+        ((and (not (null cand-build)) (sh/exec-p cand-build)) (cons t cand-build))
+        ((sh/exec-p cand-swarm) (cons t cand-swarm))
+        (t (cons nil "stock alien-compiler not found (checked build/alien-compiler and /tmp/alien-beam-swarm/stock/alien-compiler; pass --compiler <path>)"))))))
+
+;; Return the ordered list of source files compiled into beam-compiler.
+(def- ab-beam-compiler-sources (repo)
+  (list
+    (sh/path-join repo "src/xa_compiler_all.aln")
+    (sh/path-join repo "experiments/beam/driver.aln")
+    (sh/path-join repo "experiments/beam/x64-switch.aln")
+    (sh/path-join repo "experiments/beam/beam-runtime.aln")
+    (sh/path-join repo "experiments/beam/beam-pass.aln")
+    (sh/path-join repo "experiments/beam/beam-compile.aln")))
+
+;; Hash a list of source file paths in order, failing closed if any file is missing or unreadable.
+(def- ab-hash-files-loop (paths acc) (!fs-ro !try)
+  (if (null paths)
+    (cons t (reverse acc))
+    (let ((p (car paths)))
+      (if (not (sh/file-p p))
+        (cons nil (cat "required compiler source missing: " p))
+        (let ((h (ab-sha256-file p)))
+          (if (null h)
+            (cons nil (cat "failed to read compiler source: " p))
+            (ab-hash-files-loop (cdr paths) (cons (cat p ":" h "\n") acc))))))))
+
+;; Compute the deterministic SHA-256 cache key over the stock compiler binary and all beam-compiler sources.
+(def- ab-compute-cache-key (stock-compiler sources) (!fs-ro !try)
+  (let ((c-sha (ab-sha256-file stock-compiler)))
+    (if (null c-sha)
+      (cons nil (cat "failed to hash stock compiler: " stock-compiler))
+      (let ((sr (ab-hash-files-loop sources nil)))
+        (if (not (car sr))
+          sr
+          (let ((payload (bytes-concat (cons (cat "alien-beam-compiler-v1\n" c-sha "\n") (cdr sr)))))
+            (cons t (s/bytes-to-hex (sha256 payload)))))))))
+
+;; Return current numeric UID string via `id -u`, or nil if unavailable (never falls back to a shared name).
+(def- ab-current-uid () (!fs-ro !exec)
+  (let ((id-bin (sh/sys-which "id")))
+    (if (null id-bin)
+      nil
+      (let ((r (sh/exec-cmd (list id-bin "-u") "")))
+        (if (fx= (at r 0) 0)
+          (let ((u (s/trim (at r 1))))
+            (if (fx> (len u) 0) u nil))
+          nil)))))
+
+;; Verify cache directory cdir is an existing non-symlink directory owned by uid with mode 0700.
+(def- ab-verify-private-cache-dir (cdir uid) (!fs-ro !exec)
+  (let ((stat-bin (sh/sys-which "stat")))
+    (cond
+      ((or (null uid) (null stat-bin)) nil)
+      ((or (sh/symlink-p cdir) (not (sh/dir-p cdir))) nil)
+      (t
+       (let ((r (sh/exec-cmd (list stat-bin "-c" "%u:%a" "--" cdir) "")))
+         (and (fx= (at r 0) 0)
+              (equal (s/trim (at r 1)) (cat uid ":700"))))))))
+
+;; Resolve the cache directory from --cache-dir, $ALIEN_BEAM_CACHE, or ${TMPDIR:-/tmp}/alien-beam-cache-<uid>.
+(def- ab-resolve-cache-dir (explicit uid) (!fs-ro !exec)
+  (if (null uid)
+    (cons nil "cannot determine current numeric uid via `id -u` for private cache directory")
+    (let ((raw (cond
+                 ((fx> (len explicit) 0) explicit)
+                 (t
+                  (let ((ev (sh/getenv-or "ALIEN_BEAM_CACHE" "")))
+                    (if (fx> (len ev) 0)
+                      ev
+                      (let* ((td-raw (sh/getenv-or "TMPDIR" "/tmp"))
+                             (td (if (fx> (len td-raw) 0) td-raw "/tmp")))
+                        (sh/path-join td (cat "alien-beam-cache-" uid)))))))))
+      (if (sh/symlink-p raw)
+        (cons nil (cat "refusing symlinked cache directory: " raw))
+        (cons t raw)))))
+
+;; Format a list of file paths into a newline-terminated --aln-manifest string.
+(def- ab-manifest-text (paths acc)
+  (if (null paths)
+    (bytes-concat (reverse acc))
+    (ab-manifest-text (cdr paths) (cons (cat (car paths) "\n") acc))))
+
+;; Atomically publish a staged executable file to dest via chmod 0755 and same-dir sys-rename.
+;; Always unlinks staged on failure so no partial ELF is ever left behind.
+(def- ab-publish-staged-elf (staged dest) (!fs !exec !try)
+  (cond
+    ((or (sh/symlink-p dest) (sh/dir-p dest))
+     (progn
+       (sys-unlink staged)
+       (cons nil (cat "refusing to overwrite symlink or directory: " dest))))
+    ((not (sh/chmod "0755" staged))
+     (progn
+       (sys-unlink staged)
+       (cons nil (cat "chmod 0755 failed on staged ELF: " staged))))
+    ((not (sys-rename staged dest))
+     (progn
+       (sys-unlink staged)
+       (cons nil (cat "atomic rename failed publishing ELF to: " dest))))
+    (t (cons t dest))))
+
+;; Build beam-compiler into a staged sibling path inside stage-parent using stock alien-compiler.
+(def- ab-build-compiler-into (stock-compiler sources stage-parent staged-name) (!fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "alien_beam_man")))
+    (if (null tdir)
+      (cons nil "failed to create temp directory for compiler manifest")
+      (let* ((man-path (sh/path-join tdir "beam-compiler.manifest"))
+             (staged (sh/path-join stage-parent staged-name))
+             (wrote (sh/write-atomic man-path (ab-manifest-text sources nil) 384)))
+        (if (not wrote)
+          (progn
+            (sh/rm-rf tdir)
+            (cons nil "failed to write compiler manifest"))
+          (let ((res (sh/exec-cmd
+                       (list stock-compiler
+                             "--call" "xa-compile-to-elf-packed"
+                             "--aln-manifest" man-path
+                             "--out-elf" staged)
+                       "")))
+            (sh/rm-rf tdir)
+            (if (not (fx= (at res 0) 0))
+              (progn
+                (if (sh/exists-p staged) (sys-unlink staged) nil)
+                (cons nil (cat "failed to build beam-compiler (exit " (str (at res 0)) "): "
+                               (s/trim (cat (at res 2) "\n" (at res 1))))))
+              (cons t staged))))))))
+
+;; Check whether a cached beam-compiler entry exists and matches its SHA-256 sidecar.
+(def- ab-cache-hit-p (entry sidecar) (!fs-ro !try)
+  (and (sh/file-p entry)
+       (not (sh/symlink-p entry))
+       (sh/exec-p entry)
+       (sh/file-p sidecar)
+       (not (sh/symlink-p sidecar))
+       (let ((want (s/trim (sh/read-file-or sidecar "")))
+             (got (ab-sha256-file entry)))
+         (and (fx= (len want) 64)
+              (not (null got))
+              (equal want got)))))
+
+;; Return a verified beam-compiler executable path from --beam-compiler or the SHA-256 cache (building on miss).
+(def- ab-ensure-beam-compiler (explicit-bc explicit-sc explicit-cache repo) (!fs !exec !try)
+  (cond
+    ((fx> (len explicit-bc) 0)
+     (if (sh/exec-p explicit-bc)
+       (cons t explicit-bc)
+       (cons nil (cat "--beam-compiler is not an executable file: " explicit-bc))))
+    ((null repo)
+     (cons nil "could not locate Alien repository root containing experiments/beam/driver.aln; pass --beam-compiler <path>"))
+    (t
+     (let ((scr (ab-resolve-stock-compiler explicit-sc repo)))
+       (if (not (car scr))
+         scr
+         (let* ((stock-compiler (cdr scr))
+                (sources (ab-beam-compiler-sources repo))
+                (kr (ab-compute-cache-key stock-compiler sources)))
+           (if (not (car kr))
+             kr
+             (let* ((ckey (cdr kr))
+                    (uid (ab-current-uid))
+                    (cdr-res (ab-resolve-cache-dir explicit-cache uid)))
+               (if (not (car cdr-res))
+                 cdr-res
+                 (let* ((cdir (cdr cdr-res))
+                        (serr (ab-stock-path-err repo cdir "--cache-dir")))
+                   (cond
+                     ((not (null serr)) (cons nil serr))
+                     ((not (and (sh/mkdir-p cdir) (sh/chmod "0700" cdir) (ab-verify-private-cache-dir cdir uid)))
+                      (cons nil (cat "cache directory must be owned by current user with mode 0700 (non-symlink): " cdir)))
+                     (t
+                      (let ((entry (sh/path-join cdir (cat "beam-compiler-" ckey)))
+                            (sidecar (sh/path-join cdir (cat "beam-compiler-" ckey ".sha256"))))
+                        (if (ab-cache-hit-p entry sidecar)
+                          (cons t entry)
+                          (let* ((sname (cat ".tmp.bc." (sh/rand-hex 8)))
+                                 (br (ab-build-compiler-into stock-compiler sources cdir sname)))
+                            (if (not (car br))
+                              br
+                              (let* ((staged (cdr br))
+                                     (bsha (ab-sha256-file staged)))
+                                (if (or (null bsha)
+                                        (not (sh/write-atomic sidecar (cat bsha "\n") 384)))
+                                  (progn
+                                    (sys-unlink staged)
+                                    (cons nil "failed to write beam-compiler cache sidecar"))
+                                  (ab-publish-staged-elf staged entry)))))))))))))))))))
+
+;; Copy a verified executable binary to dest atomically via sibling stage + chmod 0755 + sys-rename.
+(def- ab-publish-copy (src dest) (!fs !exec !try)
+  (let ((parent (sh/dirname dest)))
+    (if (not (sh/mkdir-p parent))
+      (cons nil (cat "failed to create output directory: " parent))
+      (let* ((staged (sh/path-join parent (cat ".tmp." (sh/basename dest) "." (sh/rand-hex 8))))
+             (data (sh/read-file-or src nil)))
+        (if (null data)
+          (cons nil (cat "failed to read built compiler: " src))
+          (let ((wr (xa-try (lambda () (bytes-write-file data staged 493)))))
+            (if (not (eq (at wr 0) 'ok))
+              (progn
+                (if (sh/exists-p staged) (sys-unlink staged) nil)
+                (cons nil (cat "failed to stage output binary: " staged)))
+              (ab-publish-staged-elf staged dest))))))))
+
+;; ===========================================================================
+;; 3. Optional (import ...) Resolution for --lib-dir
+;; ===========================================================================
+
+;; Check whether a module segment contains only safe path characters (no empty, `.`, `..`, or `/`).
+(def- ab-safe-mod-segs-p (segs)
+  (cond
+    ((null segs) t)
+    (t
+     (let ((seg (car segs)))
+       (if (or (fx= (len seg) 0)
+               (equal seg ".")
+               (equal seg "..")
+               (s/contains seg "/")
+               (fx>= (bytes-find-byte seg 0 0) 0))
+         nil
+         (ab-safe-mod-segs-p (cdr segs)))))))
+
+;; Scan top-level parsed forms for inline (module name ...) names and external (import mod ...) names.
+(def- ab-scan-forms-loop (forms inlines imps)
+  (if (null forms)
+    (cons inlines (reverse imps))
+    (let ((f (car forms)))
+      (if (and (pairp f) (pairp (cdr f)))
+        (let ((hd (car f))
+              (nm (car (cdr f))))
+          (cond
+            ((and (eq hd 'module) (symbolp nm))
+             (ab-scan-forms-loop (cdr forms) (put inlines (str nm) t) imps))
+            ((and (eq hd 'import) (symbolp nm))
+             (ab-scan-forms-loop (cdr forms) inlines (cons (str nm) imps)))
+            (t (ab-scan-forms-loop (cdr forms) inlines imps))))
+        (ab-scan-forms-loop (cdr forms) inlines imps)))))
+
+;; Filter out imports that refer to inline modules defined within the same file.
+(def- ab-filter-ext-imps (imps inlines acc)
+  (if (null imps)
+    (reverse acc)
+    (let ((m (car imps)))
+      (if (has inlines m)
+        (ab-filter-ext-imps (cdr imps) inlines acc)
+        (ab-filter-ext-imps (cdr imps) inlines (cons m acc))))))
+
+;; Locate module file <mod>.aln under entry-dir, optional lib-dir, or repo/lib.
+(def- ab-find-mod-file (mname entry-dir lib-dir repo-lib) !fs-ro
+  (let ((segs (s/split-char mname 46)))
+    (if (or (null segs) (not (ab-safe-mod-segs-p segs)))
+      (cons nil (cat "unsafe module name in import: " mname))
+      (let* ((rel (cat (s/join-nonempty segs "/") ".aln"))
+             (c1 (sh/path-join entry-dir rel))
+             (c2 (if (fx> (len lib-dir) 0) (sh/path-join lib-dir rel) ""))
+             (c3 (if (fx> (len repo-lib) 0) (sh/path-join repo-lib rel) "")))
+        (cond
+          ((sh/file-p c1) (cons t c1))
+          ((and (fx> (len c2) 0) (sh/file-p c2)) (cons t c2))
+          ((and (fx> (len c3) 0) (sh/file-p c3)) (cons t c3))
+          (t (cons nil (cat "imported module not found: " mname))))))))
+
+;; Push a list of module names onto an explicit DFS stack as (enter . mod-name) work items.
+(def- ab-push-enter (mods stack)
+  (if (null mods)
+    stack
+    (ab-push-enter (cdr mods) (cons (cons 'enter (car mods)) stack))))
+
+;; Resolve transitive module imports iteratively in DFS post-order, rejecting cycles and missing files.
+(def- ab-resolve-mods-loop (stack visiting visited ord-rev entry-dir lib-dir repo-lib) (!fs-ro !try)
+  (if (null stack)
+    (cons t (reverse ord-rev))
+    (let* ((top (car stack))
+           (rem (cdr stack))
+           (tag (car top))
+           (val (cdr top)))
+      (if (eq tag 'leave)
+        (let ((mname (car val))
+              (mpath (cdr val)))
+          (ab-resolve-mods-loop rem (del visiting mname) (put visited mname t)
+            (cons mpath ord-rev) entry-dir lib-dir repo-lib))
+        (let ((mname val))
+          (cond
+            ((has visited mname)
+             (ab-resolve-mods-loop rem visiting visited ord-rev entry-dir lib-dir repo-lib))
+            ((has visiting mname)
+             (cons nil (cat "cyclic module import detected: " mname)))
+            (t
+             (let ((fr (ab-find-mod-file mname entry-dir lib-dir repo-lib)))
+               (if (not (car fr))
+                 fr
+                 (let* ((mpath (cdr fr))
+                        (src (sh/read-file-or mpath nil)))
+                   (if (null src)
+                     (cons nil (cat "failed to read imported module: " mpath))
+                     (let ((pr (xa-try (lambda () (parse-lisp src)))))
+                       (if (not (eq (at pr 0) 'ok))
+                         (cons nil (cat "parse error in imported module " mpath ": " (str (at pr 1))))
+                         (let* ((sc (ab-scan-forms-loop (at pr 1) (map) nil))
+                                (ext (ab-filter-ext-imps (cdr sc) (car sc) nil))
+                                (st1 (cons (cons 'leave (cons mname mpath)) rem))
+                                (st2 (ab-push-enter (reverse ext) st1)))
+                           (ab-resolve-mods-loop st2 (put visiting mname t) visited ord-rev
+                             entry-dir lib-dir repo-lib)))))))))))))))
+
+;; Prepare compiler input flags for entry-file, materializing a temp --aln-manifest when imports exist.
+;; Returns #(ok-p tmp-dir-or-nil input-flags-or-err).
+(def- ab-prepare-user-input (entry-file lib-dir repo) (!fs !exec !try)
+  (cond
+    ((not (sh/file-p entry-file))
+     (vec nil nil (cat "input file not found: " entry-file)))
+    ((and (fx> (len lib-dir) 0) (sh/symlink-p lib-dir))
+     (vec nil nil (cat "refusing symlinked --lib-dir: " lib-dir)))
+    ((and (fx> (len lib-dir) 0) (not (sh/dir-p lib-dir)))
+     (vec nil nil (cat "--lib-dir is not an existing directory: " lib-dir)))
+    (t
+     (let ((src (sh/read-file-or entry-file nil)))
+       (cond
+         ((null src)
+          (vec nil nil (cat "failed to read input file: " entry-file)))
+         ((not (s/contains src "import"))
+          (vec t nil (list "--aln-file-arg" entry-file)))
+         (t
+          (let ((pr (xa-try (lambda () (parse-lisp src)))))
+            (if (not (eq (at pr 0) 'ok))
+              (vec t nil (list "--aln-file-arg" entry-file))
+              (let* ((sc (ab-scan-forms-loop (at pr 1) (map) nil))
+                     (ext (ab-filter-ext-imps (cdr sc) (car sc) nil)))
+                (if (null ext)
+                  (vec t nil (list "--aln-file-arg" entry-file))
+                  (let* ((entry-dir (sh/dirname entry-file))
+                         (repo-lib (if (and (not (null repo)) (sh/dir-p (sh/path-join repo "lib")))
+                                     (sh/path-join repo "lib")
+                                     ""))
+                         (rr (ab-resolve-mods-loop (ab-push-enter (reverse ext) nil)
+                               (map) (map) nil entry-dir lib-dir repo-lib)))
+                    (if (not (car rr))
+                      (vec nil nil (cdr rr))
+                      (let ((tdir (sh/mktemp-dir "alien_beam_imp")))
+                        (if (null tdir)
+                          (vec nil nil "failed to create temp directory for import manifest")
+                          (let* ((all-files (append (cdr rr) (list entry-file)))
+                                 (mpath (sh/path-join tdir "user.manifest"))
+                                 (ok (sh/write-atomic mpath (ab-manifest-text all-files nil) 384)))
+                            (if (not ok)
+                              (progn
+                                (sh/rm-rf tdir)
+                                (vec nil nil "failed to write import manifest"))
+                              (vec t tdir (list "--aln-manifest" mpath))))))))))))))))))
+
+;; ===========================================================================
+;; 4. Compilation, Execution & Main Dispatch
+;; ===========================================================================
+
+;; Compile user input via beam-compiler into a sibling staged file and atomically publish to dest.
+(def- ab-compile-user-elf (beam-compiler entry-fn input-flags dest) (!fs !exec !try)
+  (let ((parent (sh/dirname dest)))
+    (if (not (sh/mkdir-p parent))
+      (vec 1 "" (cat "failed to create output directory: " parent))
+      (let* ((staged (sh/path-join parent (cat ".tmp." (sh/basename dest) "." (sh/rand-hex 8))))
+             (cmd (append (list beam-compiler "--call" entry-fn)
+                          input-flags
+                          (list "--out-elf" staged)))
+             (res (sh/exec-cmd cmd "")))
+        (if (not (fx= (at res 0) 0))
+          (progn
+            (if (sh/exists-p staged) (sys-unlink staged) nil)
+            res)
+          (let ((pub (ab-publish-staged-elf staged dest)))
+            (if (not (car pub))
+              (vec 1 "" (cdr pub))
+              (vec 0 (at res 1) (at res 2)))))))))
+
+;; Build the environment-variable override list for --run from --workers, --budget, and --stack-kb.
+(def- ab-build-run-env (workers budget stack-kb)
+  (let* ((e0 nil)
+         (e1 (if (null stack-kb) e0 (cons (cons "ALIEN_BEAM_STACK_KB" (str stack-kb)) e0)))
+         (e2 (if (null budget) e1 (cons (cons "ALIEN_BEAM_BUDGET" (str budget)) e1)))
+         (e3 (if (null workers) e2 (cons (cons "ALIEN_BEAM_WORKERS" (str workers)) e2))))
+    e3))
+
+;; Validate optional runtime tuning bounds for --workers, --budget, and --stack-kb.
+(def- ab-validate-run-tuning (workers budget stack-kb)
+  (cond
+    ((and (not (null workers)) (or (fx< workers 1) (fx> workers 64)))
+     (cat "--workers must be in 1..64, got: " (str workers)))
+    ((and (not (null budget)) (or (fx< budget 1) (fx> budget 100000000)))
+     (cat "--budget must be in 1..100000000, got: " (str budget)))
+    ((and (not (null stack-kb)) (or (fx< stack-kb 32) (fx> stack-kb 2048)))
+     (cat "--stack-kb must be in 32..2048, got: " (str stack-kb)))
+    (t nil)))
+
+;; Execute --build-compiler mode: ensure beam-compiler is built and atomically publish it to dest.
+(def- ab-cmd-build-compiler (opts repo) (!io !fs !exec !try)
+  (let* ((dest (get opts "build-compiler"))
+         (serr (ab-stock-path-err repo dest "--build-compiler")))
+    (if (not (null serr))
+      (ab-die serr)
+      (let ((bcr (ab-ensure-beam-compiler "" (get opts "compiler") (get opts "cache-dir") repo)))
+        (if (not (car bcr))
+          (ab-die (cdr bcr))
+          (let ((pub (ab-publish-copy (cdr bcr) dest)))
+            (if (not (car pub))
+              (ab-die (cdr pub))
+              (progn
+                (print (cat "Published beam-compiler to " dest))
+                0))))))))
+
+;; Execute --selftest mode: ensure beam-compiler is ready and invoke xa-beam-selftest-all.
+(def- ab-cmd-selftest (opts repo) (!io !fs !exec !try)
+  (let ((bcr (ab-ensure-beam-compiler (get opts "beam-compiler") (get opts "compiler") (get opts "cache-dir") repo)))
+    (if (not (car bcr))
+      (ab-die (cdr bcr))
+      (let ((res (sh/exec-cmd (list (cdr bcr) "--call" "xa-beam-selftest-all") "")))
+        (ab-emit-io (at res 1) (at res 2))
+        (at res 0)))))
+
+;; Execute compile and optional --run mode for a user --file source.
+(def- ab-cmd-compile-run (opts fwd-args repo) (!io !fs !exec !try)
+  (let* ((in-file (get opts "file"))
+         (out-elf (get opts "out-elf"))
+         (do-run (get opts "run"))
+         (o2-p (get opts "O2"))
+         (coop-p (get opts "coop"))
+         (entry-fn (cond
+                     (coop-p "xa-beam-compile-elf-coop-packed")
+                     (o2-p "xa-beam-compile-elf-o2-packed")
+                     (t "xa-beam-compile-elf-packed")))
+         (serr (if (fx> (len out-elf) 0) (ab-stock-path-err repo out-elf "--out-elf") nil)))
+    (if (not (null serr))
+      (ab-die serr)
+      (let ((inp (ab-prepare-user-input in-file (get opts "lib-dir") repo)))
+        (if (not (at inp 0))
+          (ab-die (at inp 2))
+          (let* ((imp-tmp (at inp 1))
+                 (input-flags (at inp 2))
+                 (bcr (ab-ensure-beam-compiler (get opts "beam-compiler") (get opts "compiler") (get opts "cache-dir") repo)))
+            (if (not (car bcr))
+              (progn
+                (if (not (null imp-tmp)) (sh/rm-rf imp-tmp) nil)
+                (ab-die (cdr bcr)))
+              (let ((beam-compiler (cdr bcr)))
+                (if (fx> (len out-elf) 0)
+                  (let ((cres (ab-compile-user-elf beam-compiler entry-fn input-flags out-elf)))
+                    (if (not (null imp-tmp)) (sh/rm-rf imp-tmp) nil)
+                    (cond
+                      ((not (fx= (at cres 0) 0))
+                       (progn
+                         (ab-emit-io (at cres 1) (at cres 2))
+                         (at cres 0)))
+                      ((not do-run) 0)
+                      (t
+                       (let* ((env-pairs (ab-build-run-env (get opts "workers") (get opts "budget") (get opts "stack-kb")))
+                              (rres (sh/exec-env env-pairs (cons out-elf fwd-args) "")))
+                         (ab-emit-io (at rres 1) (at rres 2))
+                         (at rres 0)))))
+                  (let ((rdir (sh/mktemp-dir "alien_beam_run")))
+                    (if (null rdir)
+                      (progn
+                        (if (not (null imp-tmp)) (sh/rm-rf imp-tmp) nil)
+                        (ab-die "failed to create temp run directory"))
+                      (let* ((tmp-elf (sh/path-join rdir "prog.elf"))
+                             (cres (ab-compile-user-elf beam-compiler entry-fn input-flags tmp-elf)))
+                        (if (not (null imp-tmp)) (sh/rm-rf imp-tmp) nil)
+                        (if (not (fx= (at cres 0) 0))
+                          (progn
+                            (sh/rm-rf rdir)
+                            (ab-emit-io (at cres 1) (at cres 2))
+                            (at cres 0))
+                          (let* ((env-pairs (ab-build-run-env (get opts "workers") (get opts "budget") (get opts "stack-kb")))
+                                 (rres (sh/exec-env env-pairs (cons tmp-elf fwd-args) "")))
+                            (sh/rm-rf rdir)
+                            (ab-emit-io (at rres 1) (at rres 2))
+                            (at rres 0)))))))))))))))
+
+;; Validate parsed options and dispatch into --help, --build-compiler, --selftest, or --file compile/run mode.
+(def- ab-dispatch (opts fwd-args) (!io !fs !exec !try)
+  (let* ((pos (get opts "_pos"))
+         (in-file (get opts "file"))
+         (out-elf (get opts "out-elf"))
+         (o1-p (get opts "O1"))
+         (o2-p (get opts "O2"))
+         (coop-p (get opts "coop"))
+         (do-run (get opts "run"))
+         (workers (get opts "workers"))
+         (budget (get opts "budget"))
+         (stack-kb (get opts "stack-kb"))
+         (bc (get opts "beam-compiler"))
+         (build-c (get opts "build-compiler"))
+         (selftest (get opts "selftest"))
+         (has-tune (or (not (null workers)) (not (null budget)) (not (null stack-kb))))
+         (has-file (fx> (len in-file) 0))
+         (has-out (fx> (len out-elf) 0))
+         (has-build (fx> (len build-c) 0))
+         (tune-err (ab-validate-run-tuning workers budget stack-kb)))
+    (cond
+      ((get opts "help")
+       (progn (ab-print-usage) 0))
+      ((not (null pos))
+       (ab-die (cat "unexpected positional argument: " (car pos) " (use --file <path> or -- before run args)")))
+      ((not (null tune-err))
+       (ab-die tune-err))
+      ((and o1-p o2-p)
+       (ab-die "cannot combine -O1 and -O2"))
+      ((and coop-p o2-p)
+       (ab-die "--coop cannot be combined with -O2"))
+      ((and has-build selftest)
+       (ab-die "cannot combine --build-compiler and --selftest"))
+      ((and has-build (or has-file has-out do-run has-tune (not (null fwd-args)) (fx> (len bc) 0)))
+       (ab-die "--build-compiler cannot be combined with --file, --out-elf, --run, --beam-compiler, runtime flags, or forwarded args"))
+      ((and selftest (or has-file has-out do-run has-tune (not (null fwd-args))))
+       (ab-die "--selftest cannot be combined with --file, --out-elf, --run, runtime flags, or forwarded args"))
+      ((and (not do-run) (not (null fwd-args)))
+       (ab-die "forwarded arguments after `--` require --run"))
+      ((and (not do-run) has-tune)
+       (ab-die "--workers, --budget, and --stack-kb require --run"))
+      (t
+       (let ((pf (ab-preflight-tools (and do-run has-tune))))
+         (if (not (null pf))
+           (ab-die pf)
+           (let ((repo (ab-find-repo-root)))
+             (cond
+               (has-build (ab-cmd-build-compiler opts repo))
+               (selftest (ab-cmd-selftest opts repo))
+               ((not has-file)
+                (ab-die "missing required option: --file <path> (or --selftest / --build-compiler <path>; see --help)"))
+               ((and (not has-out) (not do-run))
+                (ab-die "specify --out-elf <path> and/or --run with --file"))
+               (t (ab-cmd-compile-run opts fwd-args repo))))))))))
+
+;; CLI entrypoint parsing argv via exp.cli and returning the process exit code.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((raw-args (cdr (sys-argv)))
+         (sp (ab-split-norm-loop raw-args nil nil))
+         (cli-args (car sp))
+         (fwd-args (cdr sp))
+         (pr (cli/parse-args cli-args (ab-cli-specs))))
+    (if (not (cli/ok-p pr))
+      (ab-die (cdr pr))
+      (ab-dispatch (cdr pr) fwd-args))))

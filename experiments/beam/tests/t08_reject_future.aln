@@ -1,0 +1,8 @@
+;;; experiments/beam/tests/t08_reject_future.aln -- Negative fixture: future must be rejected by alien-beam
+
+;; Entry point invoking unsupported future/force so alien-beam fails closed at compile time.
+(def xa-cli-main () !io
+  (let* ((f (future (fx+ 20 22)))
+         (v (force f)))
+    (print (str v))
+    0))
