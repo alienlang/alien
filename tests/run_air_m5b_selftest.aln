@@ -418,7 +418,17 @@
     "src/xa_be_a64.aln"
     "src/xa_comp_analysis.aln"
     "src/xa_comp_expr.aln"
-    "src/xa_comp_mod.aln"))
+    "src/xa_comp_mod.aln"
+    "src/xa_acr_driver.aln"
+    "src/xa_acr_x64_switch.aln"
+    "src/xa_acr_a64_switch.aln"
+    "src/xa_acr_links.aln"
+    "src/xa_acr_runtime.aln"
+    "src/xa_acr_dirty_io.aln"
+    "src/xa_acr_reactor.aln"
+    "src/xa_acr_pass.aln"
+    "src/xa_acr_compile.aln"
+    "src/xa_acr_compile_a64.aln"))
 
 ;; Return the 12 core regression program names checked in Section 6.
 (def regress-program-names ()

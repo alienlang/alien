@@ -1,0 +1,408 @@
+// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+func alSym(s string) AlSym { return AlSym(s) }
+
+// Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
+func xaAcrA64FrameBytes() any {
+	return 160
+}
+
+// Return the byte size reserved below 16-byte-aligned stack_top for a fresh synthesized frame (160 bytes).
+func xaAcrA64InitFrameBytes() any {
+	return 160
+}
+
+// Return the byte offset of saved x29 (frame pointer) from saved_sp.
+func xaAcrA64SavedX29Off() any {
+	return 0
+}
+
+// Return the byte offset of saved x30 (link register) from saved_sp.
+func xaAcrA64SavedX30Off() any {
+	return 8
+}
+
+// Return the byte offset of saved x19 (callee-saved GC root 0) from saved_sp.
+func xaAcrA64SavedX19Off() any {
+	return 16
+}
+
+// Return the byte offset of saved x20 (callee-saved GC root 1) from saved_sp.
+func xaAcrA64SavedX20Off() any {
+	return 24
+}
+
+// Return the byte offset of saved x21 (callee-saved GC root 2) from saved_sp.
+func xaAcrA64SavedX21Off() any {
+	return 32
+}
+
+// Return the byte offset of saved x22 (callee-saved GC root 3) from saved_sp.
+func xaAcrA64SavedX22Off() any {
+	return 40
+}
+
+// Return the byte offset of saved x23 (callee-saved raw GPR 0) from saved_sp.
+func xaAcrA64SavedX23Off() any {
+	return 48
+}
+
+// Return the byte offset of saved x24 (callee-saved raw GPR 1) from saved_sp.
+func xaAcrA64SavedX24Off() any {
+	return 56
+}
+
+// Return the byte offset of saved x25 (callee-saved raw GPR 2) from saved_sp.
+func xaAcrA64SavedX25Off() any {
+	return 64
+}
+
+// Return the byte offset of saved x26 (heap-limit / hl) from saved_sp.
+func xaAcrA64SavedX26Off() any {
+	return 72
+}
+
+// Return the byte offset of saved x27 (heap-ptr / hp) from saved_sp.
+func xaAcrA64SavedX27Off() any {
+	return 80
+}
+
+// Return the byte offset of the 8-byte alignment pad slot from saved_sp.
+func xaAcrA64SavedPadOff() any {
+	return 88
+}
+
+// Return the byte offset of saved d8 (callee-saved FP 0) from saved_sp.
+func xaAcrA64SavedD8Off() any {
+	return 96
+}
+
+// Return the byte offset of saved d9 (callee-saved FP 1) from saved_sp.
+func xaAcrA64SavedD9Off() any {
+	return 104
+}
+
+// Return the byte offset of saved d10 (callee-saved FP 2) from saved_sp.
+func xaAcrA64SavedD10Off() any {
+	return 112
+}
+
+// Return the byte offset of saved d11 (callee-saved FP 3) from saved_sp.
+func xaAcrA64SavedD11Off() any {
+	return 120
+}
+
+// Return the byte offset of saved d12 (callee-saved FP 4) from saved_sp.
+func xaAcrA64SavedD12Off() any {
+	return 128
+}
+
+// Return the byte offset of saved d13 (callee-saved FP 5) from saved_sp.
+func xaAcrA64SavedD13Off() any {
+	return 136
+}
+
+// Return the byte offset of saved d14 (callee-saved FP 6) from saved_sp.
+func xaAcrA64SavedD14Off() any {
+	return 144
+}
+
+// Return the byte offset of saved d15 (callee-saved FP 7) from saved_sp.
+func xaAcrA64SavedD15Off() any {
+	return 152
+}
+
+// Return the pinned AArch64 Thread Context (TC) register number (x28).
+func xaAcrA64TcReg() any {
+	return 28
+}
+
+// Return the pinned AArch64 heap-limit (hl) register number (x26).
+func xaAcrA64HlReg() any {
+	return 26
+}
+
+// Return the pinned AArch64 heap-pointer (hp) register number (x27).
+func xaAcrA64HpReg() any {
+	return 27
+}
+
+// Return the byte size of an Alien AArch64 Thread Context block (131072 bytes).
+func xaAcrA64TcBytes() any {
+	return 131072
+}
+
+// Return the byte offset of the initial nursery hp field inside TC (16).
+func xaAcrA64TcHpOff() any {
+	return 16
+}
+
+// Return the byte offset of the initial nursery hl field inside TC (24).
+func xaAcrA64TcHlOff() any {
+	return 24
+}
+
+// Return the byte offset of the green actor pointer slot inside TC (122888).
+func xaAcrA64TcActorOff() any {
+	return 122888
+}
+
+// Return the canonical Alien tagged nil value (7) seeded into fresh context root registers.
+func xaAcrA64NilVal() any {
+	return 7
+}
+
+// Return the Linux AArch64 SYS_write syscall number (64).
+func xaAcrA64SysWrite() any {
+	return 64
+}
+
+// Return the Linux AArch64 SYS_exit_group syscall number (94).
+func xaAcrA64SysExitGroup() any {
+	return 94
+}
+
+// Return the Linux AArch64 SYS_munmap syscall number (215).
+func xaAcrA64SysMunmap() any {
+	return 215
+}
+
+// Return the Linux AArch64 SYS_mmap syscall number (222).
+func xaAcrA64SysMmap() any {
+	return 222
+}
+
+// Return the Linux AArch64 SYS_mprotect syscall number (226).
+func xaAcrA64SysMprotect() any {
+	return 226
+}
+
+// Return the deterministic process exit code (125) on rt_acr_a64_ctx_switch contract violation.
+func xaAcrA64FailExitCode() any {
+	return 125
+}
+
+// Return the deterministic process exit code (124) if a green context entry function illegally returns.
+func xaAcrA64TrampExitCode() any {
+	return 124
+}
+
+// Emit forward AArch64 assembler IR for rt_acr_a64_ctx_switch / rt_acr_ctx_switch
+// (x0=out_sp_ptr, x1=in_sp, x2=in_tc). Validates all preconditions before mutating sp or x28,
+// saves AAPCS64+Alien callee-saved GPRs (x19..x27, x29, x30) and FP regs (d8..d15), switches TC
+// in one instruction (`mov x28, x2`, plus `msr tpidr_el0, x28`) with zero syscalls, swaps sp,
+// restores incoming registers, and returns.
+func xaAcrA64SwitchIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_a64_ctx_switch"},
+		[]any{alSym("lbl"), "rt_acr_ctx_switch"},
+		[]any{alSym("cbz"), 0, "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("tst-bm"), 0, 0, 2},
+		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("cbz"), 1, "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("tst-bm"), 1, 0, 3},
+		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("cbz"), 2, "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("tst-bm"), 2, 0, 2},
+		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("mov-rr"), 9, 31},
+		[]any{alSym("tst-bm"), 9, 0, 3},
+		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("stp-pre"), 29, 30, 31, -20},
+		[]any{alSym("stp-off"), 19, 20, 31, 2},
+		[]any{alSym("stp-off"), 21, 22, 31, 4},
+		[]any{alSym("stp-off"), 23, 24, 31, 6},
+		[]any{alSym("stp-off"), 25, 26, 31, 8},
+		[]any{alSym("str-x"), 27, 31, 80},
+		[]any{alSym("str-x"), 31, 31, 88},
+		[]any{alSym("str-d"), 8, 31, 96},
+		[]any{alSym("str-d"), 9, 31, 104},
+		[]any{alSym("str-d"), 10, 31, 112},
+		[]any{alSym("str-d"), 11, 31, 120},
+		[]any{alSym("str-d"), 12, 31, 128},
+		[]any{alSym("str-d"), 13, 31, 136},
+		[]any{alSym("str-d"), 14, 31, 144},
+		[]any{alSym("str-d"), 15, 31, 152},
+		[]any{alSym("mov-rr"), 9, 31},
+		[]any{alSym("str-x"), 9, 0, 0},
+		[]any{alSym("mov-rr"), 28, 2},
+		[]any{alSym("msr-tpidr"), 28},
+		[]any{alSym("mov-rr"), 31, 1},
+		[]any{alSym("ldr-d"), 8, 31, 96},
+		[]any{alSym("ldr-d"), 9, 31, 104},
+		[]any{alSym("ldr-d"), 10, 31, 112},
+		[]any{alSym("ldr-d"), 11, 31, 120},
+		[]any{alSym("ldr-d"), 12, 31, 128},
+		[]any{alSym("ldr-d"), 13, 31, 136},
+		[]any{alSym("ldr-d"), 14, 31, 144},
+		[]any{alSym("ldr-d"), 15, 31, 152},
+		[]any{alSym("ldr-x"), 27, 31, 80},
+		[]any{alSym("ldp-off"), 25, 26, 31, 8},
+		[]any{alSym("ldp-off"), 23, 24, 31, 6},
+		[]any{alSym("ldp-off"), 21, 22, 31, 4},
+		[]any{alSym("ldp-off"), 19, 20, 31, 2},
+		[]any{alSym("ldp-post"), 29, 30, 31, 20},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_a64_ctx_switch.fail"},
+		[]any{alSym("movz"), 0, 125, 0},
+		[]any{alSym("movz"), 8, 94, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("b"), "rt_acr_a64_ctx_switch.fail"},
+	}
+}
+
+// Emit forward AArch64 assembler IR for rt_acr_a64_ctx_trampoline, which extracts (entry_fn, arg0)
+// from (x19, x20), zeroes x29 (terminal FP), initializes Alien GC root registers (x19..x22) to
+// canonical nil (7), invokes entry_fn(arg0) via blr, and fail-stops with exit_group(124) on return.
+func xaAcrA64TrampolineIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_a64_ctx_trampoline"},
+		[]any{alSym("mov-rr"), 16, 19},
+		[]any{alSym("mov-rr"), 0, 20},
+		[]any{alSym("cbz"), 16, "rt_acr_a64_ctx_trampoline.trap"},
+		[]any{alSym("movz"), 29, 0, 0},
+		[]any{alSym("movz"), 19, 7, 0},
+		[]any{alSym("movz"), 20, 7, 0},
+		[]any{alSym("movz"), 21, 7, 0},
+		[]any{alSym("movz"), 22, 7, 0},
+		[]any{alSym("blr"), 16},
+		[]any{alSym("lbl"), "rt_acr_a64_ctx_trampoline.trap"},
+		[]any{alSym("movz"), 0, 124, 0},
+		[]any{alSym("movz"), 8, 94, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("b"), "rt_acr_a64_ctx_trampoline.trap"},
+	}
+}
+
+// Emit forward AArch64 assembler IR for rt_acr_a64_ctx_init_frame(x0=stack_top, x1=entry_fn, x2=arg0, x3=tc_ptr).
+// Validates stack_top (non-null, 16B aligned), entry_fn (non-null), and tc_ptr (non-null, 8B aligned),
+// returning 0 on invalid inputs. On valid inputs, synthesizes a 160-byte 16B-aligned frame seeding
+// x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn, x20=arg0, x21/x22=7, x26=[tc_ptr+24], x27=[tc_ptr+16],
+// x29=0, and d8..d15=0, returning init_sp in x0.
+func xaAcrA64InitFrameIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_a64_ctx_init_frame"},
+		[]any{alSym("cbz"), 0, "rt_acr_a64_ctx_init_frame.bad"},
+		[]any{alSym("tst-bm"), 0, 0, 3},
+		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_init_frame.bad"},
+		[]any{alSym("cbz"), 1, "rt_acr_a64_ctx_init_frame.bad"},
+		[]any{alSym("cbz"), 3, "rt_acr_a64_ctx_init_frame.bad"},
+		[]any{alSym("tst-bm"), 3, 0, 2},
+		[]any{alSym("bcond"), "ne", "rt_acr_a64_ctx_init_frame.bad"},
+		[]any{alSym("sub-i"), 9, 0, 160},
+		[]any{alSym("adr-lbl"), 10, "rt_acr_a64_ctx_trampoline"},
+		[]any{alSym("stp-off"), 31, 10, 9, 0},
+		[]any{alSym("stp-off"), 1, 2, 9, 2},
+		[]any{alSym("movz"), 10, 7, 0},
+		[]any{alSym("stp-off"), 10, 10, 9, 4},
+		[]any{alSym("stp-off"), 31, 31, 9, 6},
+		[]any{alSym("ldr-x"), 11, 3, 24},
+		[]any{alSym("stp-off"), 31, 11, 9, 8},
+		[]any{alSym("ldr-x"), 12, 3, 16},
+		[]any{alSym("stp-off"), 12, 31, 9, 10},
+		[]any{alSym("stp-off"), 31, 31, 9, 12},
+		[]any{alSym("stp-off"), 31, 31, 9, 14},
+		[]any{alSym("stp-off"), 31, 31, 9, 16},
+		[]any{alSym("stp-off"), 31, 31, 9, 18},
+		[]any{alSym("mov-rr"), 0, 9},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_a64_ctx_init_frame.bad"},
+		[]any{alSym("movz"), 0, 0, 0},
+		[]any{alSym("ret")},
+	}
+}
+
+// Emit forward AArch64 assembler IR for rt_acr_ctx_init_frame(x0=stack_top, x1=entry_fn, x2=hp, x3=hl),
+// matching the x86-64 ACR runtime 4-arg ABI used by acr-runtime.aln. Validates stack_top (non-null,
+// 16B aligned) and entry_fn (non-null), fail-stopping with exit_group(125) on invalid inputs.
+// Synthesizes a 160-byte 16B-aligned frame seeding x30=&rt_acr_a64_ctx_trampoline, x19=entry_fn,
+// x20=0, x21/x22=7, x26=hl, x27=hp, x29=0, and d8..d15=0, returning init_sp in x0.
+func xaAcrA64RtInitFrameIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_ctx_init_frame"},
+		[]any{alSym("cbz"), 0, "rt_acr_ctx_init_frame.fail"},
+		[]any{alSym("tst-bm"), 0, 0, 3},
+		[]any{alSym("bcond"), "ne", "rt_acr_ctx_init_frame.fail"},
+		[]any{alSym("cbz"), 1, "rt_acr_ctx_init_frame.fail"},
+		[]any{alSym("sub-i"), 9, 0, 160},
+		[]any{alSym("adr-lbl"), 10, "rt_acr_a64_ctx_trampoline"},
+		[]any{alSym("stp-off"), 31, 10, 9, 0},
+		[]any{alSym("stp-off"), 1, 31, 9, 2},
+		[]any{alSym("movz"), 10, 7, 0},
+		[]any{alSym("stp-off"), 10, 10, 9, 4},
+		[]any{alSym("stp-off"), 31, 31, 9, 6},
+		[]any{alSym("stp-off"), 31, 3, 9, 8},
+		[]any{alSym("stp-off"), 2, 31, 9, 10},
+		[]any{alSym("stp-off"), 31, 31, 9, 12},
+		[]any{alSym("stp-off"), 31, 31, 9, 14},
+		[]any{alSym("stp-off"), 31, 31, 9, 16},
+		[]any{alSym("stp-off"), 31, 31, 9, 18},
+		[]any{alSym("mov-rr"), 0, 9},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_ctx_init_frame.fail"},
+		[]any{alSym("movz"), 0, 125, 0},
+		[]any{alSym("movz"), 8, 94, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("b"), "rt_acr_ctx_init_frame.fail"},
+	}
+}
+
+// Emit forward AArch64 assembler IR for the rt_acr_poll fast path.
+// Decrements TC+122880 (30 << 12 = 122880) in x17 and tail-branches to rt_acr_poll_slow when <= 0.
+func xaAcrA64PollIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_poll"},
+		[]any{alSym("add-i12"), 16, 28, 30},
+		[]any{alSym("ldr-x"), 17, 16, 0},
+		[]any{alSym("subs-i"), 17, 17, 1},
+		[]any{alSym("str-x"), 17, 16, 0},
+		[]any{alSym("bcond"), "gt", "rt_acr_poll.ok"},
+		[]any{alSym("b"), "rt_acr_poll_slow"},
+		[]any{alSym("lbl"), "rt_acr_poll.ok"},
+		[]any{alSym("ret")},
+	}
+}
+
+// Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
+// Linux AArch64 SYS_madvise = 233.
+func xaAcrA64MadviseIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_madvise"},
+		[]any{alSym("movz"), 8, 233, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("ret")},
+	}
+}
+
+// Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
+// Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
+func xaAcrA64DioAsmIr() any {
+	return []any{
+		[]any{alSym("lbl"), "rt_acr_sys_epoll_wait"},
+		[]any{alSym("movz"), 4, 0, 0},
+		[]any{alSym("movz"), 5, 8, 0},
+		[]any{alSym("movz"), 8, 22, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("ret")},
+	}
+}
+
+// Combine all AArch64 ACR runtime handwritten ASM stubs (context switch, trampoline,
+// runtime init_frame, preemption poll, madvise, and dirty-IO epoll/eventfd2 syscalls).
+func xaAcrA64SwitchRuntimeIr() any {
+	return xaAppendFast(
+		xaAcrA64SwitchIr(),
+		xaAppendFast(
+			xaAcrA64TrampolineIr(),
+			xaAppendFast(
+				xaAcrA64RtInitFrameIr(),
+				xaAppendFast(xaAcrA64PollIr(), xaAppendFast(xaAcrA64MadviseIr(), xaAcrA64DioAsmIr())),
+			),
+		),
+	)
+}
+

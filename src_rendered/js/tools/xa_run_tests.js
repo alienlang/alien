@@ -1243,7 +1243,7 @@ function xrtStage0VmSelftest(repoRoot, ccCmd, augPath) {
   }
 }
 
-/** Canonical ordered list of the 23 compiler modules matching Makefile COMPILER_MODULES. */
+/** Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES. */
 function xrtCompilerModules() {
   return [
     "src/xa_ir_asm.aln",
@@ -1268,7 +1268,17 @@ function xrtCompilerModules() {
     "src/xa_be_a64.aln",
     "src/xa_comp_analysis.aln",
     "src/xa_comp_expr.aln",
-    "src/xa_comp_mod.aln"
+    "src/xa_comp_mod.aln",
+    "src/xa_acr_driver.aln",
+    "src/xa_acr_x64_switch.aln",
+    "src/xa_acr_a64_switch.aln",
+    "src/xa_acr_links.aln",
+    "src/xa_acr_runtime.aln",
+    "src/xa_acr_dirty_io.aln",
+    "src/xa_acr_reactor.aln",
+    "src/xa_acr_pass.aln",
+    "src/xa_acr_compile.aln",
+    "src/xa_acr_compile_a64.aln"
   ];
 }
 
@@ -1350,7 +1360,7 @@ function xrtAssembleAtomicityCheck(repoRoot, makeCmd, augPath) {
     const alienBin = sh.pathJoin(repoRoot, "build/alien");
     const out = sh.pathJoin(d, "src/xa_compiler_all.aln");
     const expected = sh.pathJoin(d, "expected");
-    const last = sh.pathJoin(d, "src/xa_comp_mod.aln");
+    const last = sh.pathJoin(d, "src/xa_acr_compile_a64.aln");
     const lastBak = sh.pathJoin(d, "last-module");
     const oldLink = sh.pathJoin(d, "old");
     if ((!al_truthy(sysMkdir(srcDir)))) {

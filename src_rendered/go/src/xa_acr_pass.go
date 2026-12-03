@@ -1,0 +1,2153 @@
+// [Alien pure view (go) | 63 fns, 0 structs | 3 effectful]
+package alien
+
+// Alien semantics helpers used below
+type AlSym string
+
+type AlPair struct {
+	Head any
+	Tail any
+}
+
+func alSym(s string) AlSym { return AlSym(s) }
+func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
+func alEq(a, b any) (eq bool) {
+	switch a.(type) {
+	case []any, map[any]any:
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
+}
+func alEqual(a, b any) bool { // structural equality
+	switch x := a.(type) {
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !alEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case map[any]any:
+		y, ok := b.(map[any]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			yv, exists := y[k]
+			if !exists || !alEqual(v, yv) {
+				return false
+			}
+		}
+		return true
+	default:
+		return alEq(a, b)
+	}
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	default:
+		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
+	}
+}
+func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
+func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
+func alHead(x any) any { return x.(AlPair).Head }
+func alTail(x any) any { return x.(AlPair).Tail }
+
+// Return t iff string s begins with prefix pfx.
+// local
+func xaAcrPStartsWithP(s any, pfx any) any {
+	return alAnd(
+		stringp(s),
+		func() any {
+			return func() any {
+				np := alLen(pfx)
+				return ((alLen(s) >= np) && alEqual(alSub(s, 0, np), pfx))
+			}()
+		},
+	)
+}
+
+// Return t iff string s ends with suffix sfx.
+// local
+func xaAcrPEndsWithP(s any, sfx any) any {
+	return alAnd(
+		stringp(s),
+		func() any {
+			return func() any {
+				ns := alLen(s)
+				nx := alLen(sfx)
+				return ((ns >= nx) && alEqual(alSub(s, alWrap((ns - nx)), ns), sfx))
+			}()
+		},
+	)
+}
+
+// Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+// local
+func xaAcrPRewriteLinkHook(nm any) any {
+	if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_link")) {
+		return "rt_acr_link"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_unlink")) {
+		return "rt_acr_unlink"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_trap_exit")) {
+		return "rt_acr_trap_exit"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_exit_signal")) {
+		return "rt_acr_exit_signal"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_epoll_wait_fd")) {
+		return "rt_acr_epoll_wait_fd"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_listen")) {
+		return "rt_acr_tcp_listen"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_accept")) {
+		return "rt_acr_tcp_accept"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_connect")) {
+		return "rt_acr_tcp_connect"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_read")) {
+		return "rt_acr_tcp_read"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_write")) {
+		return "rt_acr_tcp_write"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_close")) {
+		return "rt_acr_tcp_close"
+	} else {
+		return nil
+	}
+}
+
+// Strip the internal __xa_b_ builtin-alias prefix when present.
+// local
+func xaAcrPStripBPfx(nm any) any {
+	if (stringp(nm) && (alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "__xa_b_")) {
+		return alSub(nm, 7, alLen(nm))
+	} else {
+		return nm
+	}
+}
+
+// Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
+// local
+func xaAcrPForbiddenRtP(nm any) any {
+	return (alEqual(nm, "rt_b_node_listen") ||
+		alEqual(nm, "rt_b_node_connect") ||
+		alEqual(nm, "rt_b_xa_jit_call") ||
+		alEqual(nm, "rt_b_xa_jit_sandbox") ||
+		alEqual(nm, "rt_b_xa_jit_sandbox_stats") ||
+		alEqual(nm, "rt_b_xa_jit_sandbox_isolated") ||
+		alEqual(nm, "rt_b_future") ||
+		alEqual(nm, "rt_b_force") ||
+		alEqual(nm, "rt_b_pmap") ||
+		alEqual(nm, "rt_b_pmap_vec") ||
+		alEqual(nm, "rt_b_pfold") ||
+		alEqual(nm, "rt_b_par_run") ||
+		alEqual(nm, "rt_b_proc_spawn") ||
+		alEqual(nm, "rt_b_proc_write") ||
+		alEqual(nm, "rt_b_proc_read_line") ||
+		alEqual(nm, "rt_b_proc_wait") ||
+		alEqual(nm, "rt_b_sys_exec") ||
+		alEqual(nm, "rt_b_read_line") ||
+		alEqual(nm, "rt_b_mmap_file") ||
+		alEqual(nm, "rt_b_sys_lstat") ||
+		alEqual(nm, "rt_b_sys_readlink") ||
+		alEqual(nm, "rt_b_sys_getcwd") ||
+		alEqual(nm, "rt_b_sys_readdir"))
+}
+
+// Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
+// local
+func xaAcrPForbiddenCloP(lbl any) any {
+	return (alEqual(lbl, "rt_clo_node_listen") ||
+		alEqual(lbl, "rt_clo_node_connect") ||
+		alEqual(lbl, "rt_clo_xa_jit_call") ||
+		alEqual(lbl, "rt_clo_xa_jit_sandbox") ||
+		alEqual(lbl, "rt_clo_xa_jit_sandbox_stats") ||
+		alEqual(lbl, "rt_clo_xa_jit_sandbox_isolated") ||
+		alEqual(lbl, "rt_clo_future") ||
+		alEqual(lbl, "rt_clo_force") ||
+		alEqual(lbl, "rt_clo_pmap") ||
+		alEqual(lbl, "rt_clo_pmap_vec") ||
+		alEqual(lbl, "rt_clo_pfold") ||
+		alEqual(lbl, "rt_clo_par_run") ||
+		alEqual(lbl, "rt_clo_proc_spawn") ||
+		alEqual(lbl, "rt_clo_proc_write") ||
+		alEqual(lbl, "rt_clo_proc_read_line") ||
+		alEqual(lbl, "rt_clo_proc_wait") ||
+		alEqual(lbl, "rt_clo_sys_exec") ||
+		alEqual(lbl, "rt_clo_read_line") ||
+		alEqual(lbl, "rt_clo_mmap_file") ||
+		alEqual(lbl, "rt_clo_sys_lstat") ||
+		alEqual(lbl, "rt_clo_sys_readlink") ||
+		alEqual(lbl, "rt_clo_sys_getcwd") ||
+		alEqual(lbl, "rt_clo_sys_readdir"))
+}
+
+// Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
+// local
+func xaAcrPForbiddenBareP(nm any) any {
+	return (alEqual(nm, "node-listen") ||
+		alEqual(nm, "node-connect") ||
+		alEqual(nm, "xa-jit-call") ||
+		alEqual(nm, "xa-jit-sandbox") ||
+		alEqual(nm, "xa-jit-sandbox-stats") ||
+		alEqual(nm, "xa-jit-sandbox-isolated") ||
+		alEqual(nm, "future") ||
+		alEqual(nm, "__xa_future") ||
+		alEqual(nm, "force") ||
+		alEqual(nm, "pmap") ||
+		alEqual(nm, "pmap-vec") ||
+		alEqual(nm, "pfold") ||
+		alEqual(nm, "par-run") ||
+		alEqual(nm, "__xa_par_run") ||
+		alEqual(nm, "proc-spawn") ||
+		alEqual(nm, "proc-write") ||
+		alEqual(nm, "proc-read-line") ||
+		alEqual(nm, "proc-wait") ||
+		alEqual(nm, "sys-exec") ||
+		alEqual(nm, "read-line") ||
+		alEqual(nm, "mmap-file") ||
+		alEqual(nm, "sys-lstat") ||
+		alEqual(nm, "sys-readlink") ||
+		alEqual(nm, "sys-getcwd") ||
+		alEqual(nm, "sys-readdir"))
+}
+
+// Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
+// local
+func xaAcrPForbiddenSymP(nm any) any {
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alOr(xaAcrPForbiddenRtP(nm), func() any { return xaAcrPForbiddenCloP(nm) })
+		},
+	)
+}
+
+// Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+// local
+func xaAcrPRewriteActorRt(nm any) any {
+	if alEqual(nm, "rt_b_self") {
+		return "rt_acr_self"
+	} else if alEqual(nm, "rt_b_spawn") {
+		return "rt_acr_spawn"
+	} else if alEqual(nm, "rt_b_send") {
+		return "rt_acr_send"
+	} else if alEqual(nm, "rt_b_recv") {
+		return "rt_acr_recv"
+	} else if alEqual(nm, "rt_b_recv_timeout") {
+		return "rt_acr_recv_timeout"
+	} else if alEqual(nm, "rt_b_recv_mbox_raw") {
+		return "rt_acr_recv_mbox_raw"
+	} else if alEqual(nm, "rt_b_monitor") {
+		return "rt_acr_monitor"
+	} else if alEqual(nm, "rt_b_read_file") {
+		return "rt_acr_io_read_file"
+	} else if alEqual(nm, "rt_b_write_file") {
+		return "rt_acr_io_write_file"
+	} else if alEqual(nm, "rt_b_append_file") {
+		return "rt_acr_io_append_file"
+	} else if alEqual(nm, "rt_b_bytes_write_file") {
+		return "rt_acr_io_bytes_write_file"
+	} else if alEqual(nm, "rt_b_sys_stat") {
+		return "rt_acr_io_sys_stat"
+	} else if alEqual(nm, "rt_b_sys_mkdir") {
+		return "rt_acr_io_sys_mkdir"
+	} else if alEqual(nm, "rt_b_sys_rename") {
+		return "rt_acr_io_sys_rename"
+	} else if alEqual(nm, "rt_b_sys_unlink") {
+		return "rt_acr_io_sys_unlink"
+	} else if alEqual(nm, "rt_b_unix_listen") {
+		return "rt_acr_unix_listen"
+	} else if alEqual(nm, "rt_b_unix_connect") {
+		return "rt_acr_unix_connect"
+	} else if alEqual(nm, "rt_b_unix_accept") {
+		return "rt_acr_unix_accept"
+	} else if alEqual(nm, "rt_b_unix_read_line") {
+		return "rt_acr_unix_read_line"
+	} else if alEqual(nm, "rt_b_unix_read_line_bounded") {
+		return "rt_acr_unix_read_line_bounded"
+	} else if alEqual(nm, "rt_b_unix_write") {
+		return "rt_acr_unix_write"
+	} else if alEqual(nm, "rt_b_unix_write_bounded") {
+		return "rt_acr_unix_write_bounded"
+	} else if alEqual(nm, "rt_b_unix_close") {
+		return "rt_acr_unix_close"
+	} else {
+		return nil
+	}
+}
+
+// Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
+// local
+func xaAcrPRewriteActorClo(nm any) any {
+	s := xaAcrPStripBPfx(nm)
+	if (alEqual(s, "self") || alEqual(s, "rt_b_self") || alEqual(s, "rt_clo_self")) {
+		return "__acr_b_self"
+	} else if (alEqual(s, "spawn") || alEqual(s, "rt_b_spawn") || alEqual(s, "rt_clo_spawn")) {
+		return "__acr_b_spawn"
+	} else if (alEqual(s, "send") || alEqual(s, "rt_b_send") || alEqual(s, "rt_clo_send")) {
+		return "__acr_b_send"
+	} else if (alEqual(s, "recv") || alEqual(s, "rt_b_recv") || alEqual(s, "rt_clo_recv")) {
+		return "__acr_b_recv"
+	} else if (alEqual(s, "recv-timeout") ||
+		alEqual(s, "recv_timeout") ||
+		alEqual(s, "rt_b_recv_timeout") ||
+		alEqual(s, "rt_clo_recv_timeout")) {
+		return "__acr_b_recv_timeout"
+	} else if (alEqual(s, "__xa_recv_mbox_raw") ||
+		alEqual(s, "recv-mbox-raw") ||
+		alEqual(s, "recv_mbox_raw") ||
+		alEqual(s, "rt_b_recv_mbox_raw") ||
+		alEqual(s, "rt_clo_recv_mbox_raw")) {
+		return "__acr_b_recv_mbox_raw"
+	} else if (alEqual(s, "monitor") || alEqual(s, "rt_b_monitor") || alEqual(s, "rt_clo_monitor")) {
+		return "__acr_b_monitor"
+	} else if (alEqual(s, "read-file") ||
+		alEqual(s, "read_file") ||
+		alEqual(s, "rt_b_read_file") ||
+		alEqual(s, "rt_clo_read_file")) {
+		return "__acr_b_read_file"
+	} else if (alEqual(s, "write-file") ||
+		alEqual(s, "write_file") ||
+		alEqual(s, "rt_b_write_file") ||
+		alEqual(s, "rt_clo_write_file")) {
+		return "__acr_b_write_file"
+	} else if (alEqual(s, "append-file") ||
+		alEqual(s, "append_file") ||
+		alEqual(s, "rt_b_append_file") ||
+		alEqual(s, "rt_clo_append_file")) {
+		return "__acr_b_append_file"
+	} else if (alEqual(s, "bytes-write-file") ||
+		alEqual(s, "bytes_write_file") ||
+		alEqual(s, "rt_b_bytes_write_file") ||
+		alEqual(s, "rt_clo_bytes_write_file")) {
+		return "__acr_b_bytes_write_file"
+	} else if (alEqual(s, "sys-stat") ||
+		alEqual(s, "sys_stat") ||
+		alEqual(s, "rt_b_sys_stat") ||
+		alEqual(s, "rt_clo_sys_stat")) {
+		return "__acr_b_sys_stat"
+	} else if (alEqual(s, "sys-mkdir") ||
+		alEqual(s, "sys_mkdir") ||
+		alEqual(s, "rt_b_sys_mkdir") ||
+		alEqual(s, "rt_clo_sys_mkdir")) {
+		return "__acr_b_sys_mkdir"
+	} else if (alEqual(s, "sys-rename") ||
+		alEqual(s, "sys_rename") ||
+		alEqual(s, "rt_b_sys_rename") ||
+		alEqual(s, "rt_clo_sys_rename")) {
+		return "__acr_b_sys_rename"
+	} else if (alEqual(s, "sys-unlink") ||
+		alEqual(s, "sys_unlink") ||
+		alEqual(s, "rt_b_sys_unlink") ||
+		alEqual(s, "rt_clo_sys_unlink")) {
+		return "__acr_b_sys_unlink"
+	} else if (alEqual(s, "unix-listen") ||
+		alEqual(s, "unix_listen") ||
+		alEqual(s, "rt_b_unix_listen") ||
+		alEqual(s, "rt_clo_unix_listen")) {
+		return "__acr_b_unix_listen"
+	} else if (alEqual(s, "unix-connect") ||
+		alEqual(s, "unix_connect") ||
+		alEqual(s, "rt_b_unix_connect") ||
+		alEqual(s, "rt_clo_unix_connect")) {
+		return "__acr_b_unix_connect"
+	} else if (alEqual(s, "unix-accept") ||
+		alEqual(s, "unix_accept") ||
+		alEqual(s, "rt_b_unix_accept") ||
+		alEqual(s, "rt_clo_unix_accept")) {
+		return "__acr_b_unix_accept"
+	} else if (alEqual(s, "unix-read-line") ||
+		alEqual(s, "unix_read_line") ||
+		alEqual(s, "rt_b_unix_read_line") ||
+		alEqual(s, "rt_clo_unix_read_line")) {
+		return "__acr_b_unix_read_line"
+	} else if (alEqual(s, "unix-read-line-bounded") ||
+		alEqual(s, "unix_read_line_bounded") ||
+		alEqual(s, "rt_b_unix_read_line_bounded") ||
+		alEqual(s, "rt_clo_unix_read_line_bounded")) {
+		return "__acr_b_unix_read_line_bounded"
+	} else if (alEqual(s, "unix-write") ||
+		alEqual(s, "unix_write") ||
+		alEqual(s, "rt_b_unix_write") ||
+		alEqual(s, "rt_clo_unix_write")) {
+		return "__acr_b_unix_write"
+	} else if (alEqual(s, "unix-write-bounded") ||
+		alEqual(s, "unix_write_bounded") ||
+		alEqual(s, "rt_b_unix_write_bounded") ||
+		alEqual(s, "rt_clo_unix_write_bounded")) {
+		return "__acr_b_unix_write_bounded"
+	} else if (alEqual(s, "unix-close") ||
+		alEqual(s, "unix_close") ||
+		alEqual(s, "rt_b_unix_close") ||
+		alEqual(s, "rt_clo_unix_close")) {
+		return "__acr_b_unix_close"
+	} else {
+		return nil
+	}
+}
+
+// Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
+// local
+func xaAcrPActorStockCloP(lbl any) any {
+	return (alEqual(lbl, "rt_clo_self") ||
+		alEqual(lbl, "rt_clo_spawn") ||
+		alEqual(lbl, "rt_clo_send") ||
+		alEqual(lbl, "rt_clo_recv") ||
+		alEqual(lbl, "rt_clo_recv_timeout") ||
+		alEqual(lbl, "rt_clo_recv_mbox_raw") ||
+		alEqual(lbl, "rt_clo_monitor") ||
+		alEqual(lbl, "rt_clo_read_file") ||
+		alEqual(lbl, "rt_clo_write_file") ||
+		alEqual(lbl, "rt_clo_append_file") ||
+		alEqual(lbl, "rt_clo_bytes_write_file") ||
+		alEqual(lbl, "rt_clo_sys_stat") ||
+		alEqual(lbl, "rt_clo_sys_mkdir") ||
+		alEqual(lbl, "rt_clo_sys_rename") ||
+		alEqual(lbl, "rt_clo_sys_unlink") ||
+		alEqual(lbl, "rt_clo_unix_listen") ||
+		alEqual(lbl, "rt_clo_unix_connect") ||
+		alEqual(lbl, "rt_clo_unix_accept") ||
+		alEqual(lbl, "rt_clo_unix_read_line") ||
+		alEqual(lbl, "rt_clo_unix_read_line_bounded") ||
+		alEqual(lbl, "rt_clo_unix_write") ||
+		alEqual(lbl, "rt_clo_unix_write_bounded") ||
+		alEqual(lbl, "rt_clo_unix_close"))
+}
+
+// Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
+// local
+func xaAcrPForbiddenHcloP(nm any, userFns any) any {
+	if (!stringp(nm)) {
+		return nil
+	} else {
+		prefixedP := xaAcrPStartsWithP(nm, "__xa_b_")
+		shadowedP := alAnd((!alTruthy(prefixedP)), func() any { return xaSbHasP(nm, userFns) })
+		if alTruthy(xaAcrPForbiddenSymP(nm)) {
+			return true
+		} else if alTruthy(shadowedP) {
+			return nil
+		} else {
+			subnm := xaAcrPStripBPfx(nm)
+			bi := xaBuiltinInfo(subnm)
+			return alOr(
+				xaAcrPForbiddenBareP(subnm),
+				func() any {
+					return alAnd(
+						(!(bi == nil)),
+						func() any {
+							return alOr(xaAcrPForbiddenRtP(nth(1, bi)), func() any { return xaAcrPForbiddenCloP(nth(2, bi)) })
+						},
+					)
+				},
+			)
+		}
+	}
+}
+
+// Push all elements of vector v onto an explicit iterative scan stack.
+// local
+func xaAcrPPushVec(v any, i any, n any, stk any) any {
+	if (i >= n) {
+		return stk
+	} else {
+		return xaAcrPPushVec(v, alWrap((i + 1)), n, alCons(alAt(v, i), stk))
+	}
+}
+
+// Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols.
+// local
+func xaAcrPAuditSexpStk(stk any, where any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if stringp(x) {
+			if alTruthy(xaAcrPForbiddenSymP(x)) {
+				panic(xaCat4("acr-pass: unsupported runtime reference in ", where, ": ", x))
+			} else {
+				return xaAcrPAuditSexpStk(rest, where)
+			}
+		} else if symbolp(x) {
+			s := alStr(x)
+			if alTruthy(xaAcrPForbiddenSymP(s)) {
+				panic(xaCat4("acr-pass: unsupported runtime reference in ", where, ": ", s))
+			} else {
+				return xaAcrPAuditSexpStk(rest, where)
+			}
+		} else if pairp(x) {
+			return xaAcrPAuditSexpStk(alCons(alHead(x), alCons(alTail(x), rest)), where)
+		} else if vecp(x) {
+			return xaAcrPAuditSexpStk(xaAcrPPushVec(x, 0, alLen(x), rest), where)
+		} else {
+			return xaAcrPAuditSexpStk(rest, where)
+		}
+	}
+}
+
+// Audit bclo-refs0 for forbidden closures and drop the 7 stock actor rt_clo_* entries.
+// local
+func xaAcrPFilterBcloRefs(refs any, acc any) any {
+	if (refs == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(refs)
+		if alTruthy(xaAcrPForbiddenSymP(r)) {
+			panic(alCat("acr-pass: unsupported builtin closure reference: ", r))
+		} else if alTruthy(xaAcrPActorStockCloP(r)) {
+			return xaAcrPFilterBcloRefs(alTail(refs), acc)
+		} else {
+			return xaAcrPFilterBcloRefs(alTail(refs), alCons(r, acc))
+		}
+	}
+}
+
+// Build a membership map of all user-defined AIR-L function names in lmod.
+// local
+func xaAcrPFnNameSet(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		return xaAcrPFnNameSet(alTail(fns), xaSbPut(xaAirFnName(alHead(fns)), true, acc))
+	}
+}
+
+// Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
+// local
+func xaAcrPAuditOpsStk(stk any, fnName any, opstr any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		a := alHead(stk)
+		rest := alTail(stk)
+		tag := xaAirVOpTag(a)
+		if alEq(tag, alSym("imm-sym")) {
+			s := alStr(xaAirVOpArg1(a))
+			if alTruthy(xaAcrPForbiddenSymP(s)) {
+				panic(xaCat3("acr-pass: unsupported runtime symbol in ", fnName, xaCat4(" (", opstr, "): ", s)))
+			} else {
+				return xaAcrPAuditOpsStk(rest, fnName, opstr)
+			}
+		} else if alEq(tag, alSym("blk-ref")) {
+			return xaAcrPAuditOpsStk(xaAppendFast(xaAirVOpArg2(a), rest), fnName, opstr)
+		} else if alEq(tag, alSym("sw-arm")) {
+			bref := xaAirVOpArg2(a)
+			return xaAcrPAuditOpsStk(
+				func() any { if pairp(bref) { return alCons(bref, rest) }; return rest }(),
+				fnName,
+				opstr,
+			)
+		} else {
+			return xaAcrPAuditOpsStk(rest, fnName, opstr)
+		}
+	}
+}
+
+// Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
+// local
+func xaAcrPRwInst(ins any, fnName any, userFns any) any {
+	op := xaAirInstOp(ins)
+	opstr := alStr(op)
+	args := xaAirInstArgs(ins)
+	if alEqual(opstr, "call.rt") {
+		tgt := xaAirVCalleeName(args)
+		if alTruthy(xaAcrPForbiddenSymP(tgt)) {
+			panic(xaCat4("acr-pass: unsupported runtime call in ", fnName, ": ", tgt))
+		} else {
+			rw := xaAcrPRewriteActorRt(tgt)
+			xaAcrPAuditOpsStk(
+				func() any { if pairp(args) { return alTail(args) }; return nil }(),
+				fnName,
+				opstr,
+			)
+			if (rw == nil) {
+				return alCons(ins, 0)
+			} else {
+				return alCons(xaAirMkInst(
+					xaAirInstDsts(ins),
+					op,
+					alCons([]any{alSym("imm-sym"), rw}, alTail(args)),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				), 1)
+			}
+		}
+	} else if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
+		tgt := xaAirVCalleeName(args)
+		xaAcrPAuditOpsStk(
+			func() any { if pairp(args) { return alTail(args) }; return nil }(),
+			fnName,
+			opstr,
+		)
+		rw := xaAcrPRewriteLinkHook(tgt)
+		if (rw == nil) {
+			return alCons(ins, 0)
+		} else {
+			return alCons(xaAirMkInst(
+				xaAirInstDsts(ins),
+				"call.rt",
+				alCons([]any{alSym("imm-sym"), rw}, alTail(args)),
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			), 1)
+		}
+	} else if alEqual(opstr, "h.clo.new") {
+		tgt := xaAirVCalleeName(args)
+		if alTruthy(xaAcrPForbiddenHcloP(tgt, userFns)) {
+			panic(xaCat4("acr-pass: unsupported closure target in ", fnName, ": ", tgt))
+		} else {
+			prefixedP := xaAcrPStartsWithP(tgt, "__xa_b_")
+			shadowedP := alAnd((!alTruthy(prefixedP)), func() any { return xaSbHasP(tgt, userFns) })
+			rw := func() any { if alTruthy(shadowedP) { return nil }; return xaAcrPRewriteActorClo(tgt) }()
+			xaAcrPAuditOpsStk(
+				func() any { if pairp(args) { return alTail(args) }; return nil }(),
+				fnName,
+				opstr,
+			)
+			if (rw == nil) {
+				return alCons(ins, 0)
+			} else {
+				return alCons(xaAirMkInst(
+					xaAirInstDsts(ins),
+					op,
+					alCons([]any{alSym("imm-sym"), rw}, alTail(args)),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				), 1)
+			}
+		}
+	} else if (alEqual(opstr, "l.sym.addr") || alEqual(opstr, "l.sym-addr")) {
+		tgt := func() any { if pairp(args) { return alStr(xaAirVOpArg1(alHead(args))) }; return "" }()
+		if alTruthy(xaAcrPForbiddenSymP(tgt)) {
+			panic(xaCat4("acr-pass: unsupported l.sym.addr target in ", fnName, ": ", tgt))
+		} else {
+			xaAcrPAuditOpsStk(args, fnName, opstr)
+			return alCons(ins, 0)
+		}
+	} else {
+		xaAcrPAuditOpsStk(args, fnName, opstr)
+		return alCons(ins, 0)
+	}
+}
+
+// Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
+// local
+func xaAcrPRwTerm(term any, fnName any) any {
+	if (term == nil) {
+		return alCons(nil, 0)
+	} else {
+		op := xaAirTermOp(term)
+		opstr := alStr(op)
+		args := xaAirTermArgs(term)
+		if alEqual(opstr, "tailcall.rt") {
+			tgt := xaAirVCalleeName(args)
+			if alTruthy(xaAcrPForbiddenSymP(tgt)) {
+				panic(xaCat4("acr-pass: unsupported runtime tailcall in ", fnName, ": ", tgt))
+			} else {
+				rw := xaAcrPRewriteActorRt(tgt)
+				xaAcrPAuditOpsStk(
+					func() any { if pairp(args) { return alTail(args) }; return nil }(),
+					fnName,
+					opstr,
+				)
+				if (rw == nil) {
+					return alCons(term, 0)
+				} else {
+					return alCons(xaAirMkTerm(
+						op,
+						alCons([]any{alSym("imm-sym"), rw}, alTail(args)),
+						xaAirTermSrc(term),
+						xaAirTermAttrs(term),
+					), 1)
+				}
+			}
+		} else if (alEqual(opstr, "tailcall") || alEqual(opstr, "tailcall.u")) {
+			tgt := xaAirVCalleeName(args)
+			xaAcrPAuditOpsStk(
+				func() any { if pairp(args) { return alTail(args) }; return nil }(),
+				fnName,
+				opstr,
+			)
+			rw := xaAcrPRewriteLinkHook(tgt)
+			if (rw == nil) {
+				return alCons(term, 0)
+			} else {
+				return alCons(xaAirMkTerm(
+					"tailcall.rt",
+					alCons([]any{alSym("imm-sym"), rw}, alTail(args)),
+					xaAirTermSrc(term),
+					xaAirTermAttrs(term),
+				), 1)
+			}
+		} else {
+			xaAcrPAuditOpsStk(args, fnName, opstr)
+			return alCons(term, 0)
+		}
+	}
+}
+
+// Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
+// local
+func xaAcrPRwInstsLoop(insts any, i any, n any, fnName any, userFns any, acc any, nRw any) any {
+	if (i >= n) {
+		return alCons(reverse(acc), nRw)
+	} else {
+		r := xaAcrPRwInst(xaAirVInstAt(insts, i), fnName, userFns)
+		return xaAcrPRwInstsLoop(
+			insts,
+			alWrap((i + 1)),
+			n,
+			fnName,
+			userFns,
+			alCons(alHead(r), acc),
+			alWrap((nRw + alTail(r))),
+		)
+	}
+}
+
+// Construct a fresh block-name to block-index map for an AIR-L function.
+// local
+func xaAcrPBuildBlkidx(blocks any, i any, nb any, acc any) any {
+	if (i >= nb) {
+		return acc
+	} else {
+		return xaAcrPBuildBlkidx(
+			blocks,
+			alWrap((i + 1)),
+			nb,
+			xaSbPut(xaAirBlkName(xaAirVBlkAt(blocks, i)), i, acc),
+		)
+	}
+}
+
+// Extract deduplicated target block IDs from blk-ref and sw-arm operands.
+// local
+func xaAcrPCollectSuccArgs(args any, blkidx any, seen any, acc any) any {
+	if (args == nil) {
+		return alCons(seen, acc)
+	} else {
+		a := alHead(args)
+		tag := xaAirVOpTag(a)
+		bname := func() any {
+			if alEq(tag, alSym("blk-ref")) {
+				return xaAirVOpArg1(a)
+			} else if alEq(tag, alSym("sw-arm")) {
+				bref := xaAirVOpArg2(a)
+				if alEq(xaAirVOpTag(bref), alSym("blk-ref")) {
+					return xaAirVOpArg1(bref)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}()
+		bhit := func() any { if (bname == nil) { return nil }; return xaSbGet(bname, blkidx) }()
+		if ((bhit == nil) || alTruthy(xaSbHasP(alTail(bhit), seen))) {
+			return xaAcrPCollectSuccArgs(alTail(args), blkidx, seen, acc)
+		} else {
+			bid := alTail(bhit)
+			return xaAcrPCollectSuccArgs(alTail(args), blkidx, xaSbPut(bid, true, seen), alCons(bid, acc))
+		}
+	}
+}
+
+// Scan block instructions for h.catch.enter and h.case outgoing block edges.
+// local
+func xaAcrPCollectSuccInsts(insts any, i any, n any, blkidx any, seen any, acc any) any {
+	if (i >= n) {
+		return alCons(seen, acc)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		opstr := alStr(xaAirInstOp(ins))
+		if (alEqual(opstr, "h.catch.enter") || alEqual(opstr, "h.case")) {
+			r := xaAcrPCollectSuccArgs(xaAirInstArgs(ins), blkidx, seen, acc)
+			return xaAcrPCollectSuccInsts(insts, alWrap((i + 1)), n, blkidx, alHead(r), alTail(r))
+		} else {
+			return xaAcrPCollectSuccInsts(insts, alWrap((i + 1)), n, blkidx, seen, acc)
+		}
+	}
+}
+
+// Collect deduplicated successor block IDs for one AIR-L basic block.
+// local
+func xaAcrPBlkSuccs(blk any, blkidx any) any {
+	term := xaAirBlkTerm(blk)
+	r0 := func() any { if (term == nil) { return alCons(map[any]any{}, nil) }; return xaAcrPCollectSuccArgs(xaAirTermArgs(term), blkidx, map[any]any{}, nil) }()
+	insts := xaAirBlkInsts(blk)
+	r1 := xaAcrPCollectSuccInsts(insts, 0, xaAirVNinsts(insts), blkidx, alHead(r0), alTail(r0))
+	return reverse(alTail(r1))
+}
+
+// Build a map bid -> successor-bid-list for every block in an AIR-L function.
+// local
+func xaAcrPBuildSuccsMap(blocks any, i any, nb any, blkidx any, acc any) any {
+	if (i >= nb) {
+		return acc
+	} else {
+		return xaAcrPBuildSuccsMap(
+			blocks,
+			alWrap((i + 1)),
+			nb,
+			blkidx,
+			xaSbPut(i, xaAcrPBlkSuccs(xaAirVBlkAt(blocks, i), blkidx), acc),
+		)
+	}
+}
+
+// Explicit-stack 3-color DFS recording every back-edge target in headers, returning (cons state headers).
+// local
+func xaAcrPFindHeadersDfs(stk any, state any, headers any, succsM any) any {
+	if (stk == nil) {
+		return alCons(state, headers)
+	} else {
+		top := alHead(stk)
+		u := alHead(top)
+		rem := alTail(top)
+		if (rem == nil) {
+			return xaAcrPFindHeadersDfs(alTail(stk), xaSbPut(u, 2, state), headers, succsM)
+		} else {
+			v := alHead(rem)
+			stk1 := alCons(alCons(u, alTail(rem)), alTail(stk))
+			vhit := xaSbGet(v, state)
+			if (vhit == nil) {
+				vs := xaSbGetVal(v, succsM)
+				return xaAcrPFindHeadersDfs(alCons(alCons(v, vs), stk1), xaSbPut(v, 1, state), headers, succsM)
+			} else if (alTail(vhit) == 1) {
+				return xaAcrPFindHeadersDfs(stk1, state, xaSbPut(v, true, headers), succsM)
+			} else {
+				return xaAcrPFindHeadersDfs(stk1, state, headers, succsM)
+			}
+		}
+	}
+}
+
+// Run header discovery across every block 0..nb-1 so catch-handler/unlinked regions are also covered.
+// local
+func xaAcrPFindAllHeaders(b any, nb any, state any, headers any, succsM any) any {
+	if (b >= nb) {
+		return headers
+	} else if alTruthy(xaSbHasP(b, state)) {
+		return xaAcrPFindAllHeaders(alWrap((b + 1)), nb, state, headers, succsM)
+	} else {
+		sb := xaSbGetVal(b, succsM)
+		r := xaAcrPFindHeadersDfs([]any{alCons(b, sb)}, xaSbPut(b, 1, state), headers, succsM)
+		return xaAcrPFindAllHeaders(alWrap((b + 1)), nb, alHead(r), alTail(r), succsM)
+	}
+}
+
+// Fail closed if a cycle-header block carries any raw ptr-typed block parameter.
+// local
+func xaAcrPCheckNoPtrParams(params any, fnName any, blkName any) any {
+	if (params == nil) {
+		return true
+	} else {
+		pty := alStr(xaAirVParamType(alHead(params)))
+		if alEqual(pty, "ptr") {
+			panic(xaCat4("acr-pass: cycle header has raw ptr block parameter in ", fnName, " block ", blkName))
+		} else {
+			return xaAcrPCheckNoPtrParams(alTail(params), fnName, blkName)
+		}
+	}
+}
+
+// Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
+// local
+func xaAcrPMkPollInst() any {
+	return xaAirMkInst(nil, "call.rt", []any{[]any{alSym("imm-sym"), "rt_acr_poll"}}, nil, nil, nil)
+}
+
+// Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
+// local
+func xaAcrPInsertAfterCloSelf(insts any, pollInst any, acc any) any {
+	if (insts == nil) {
+		return reverse(alCons(pollInst, acc))
+	} else {
+		ins := alHead(insts)
+		opstr := alStr(xaAirInstOp(ins))
+		if alEqual(opstr, "l.clo.self") {
+			return xaAcrPInsertAfterCloSelf(alTail(insts), pollInst, alCons(ins, acc))
+		} else {
+			return xaRevPrepend(acc, alCons(pollInst, insts))
+		}
+	}
+}
+
+// Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
+// local
+func xaAcrPProcBlks(blocks any, i any, nb any, fnName any, userFns any, preemptP any, headers any, pollInst any, acc any, nRw any, nPolls any) any {
+	if (i >= nb) {
+		return []any{xaAirListToVec(reverse(acc)), nRw, nPolls}
+	} else {
+		blk := xaAirVBlkAt(blocks, i)
+		bname := xaAirBlkName(blk)
+		bparams := xaAirBlkParams(blk)
+		insts := xaAirBlkInsts(blk)
+		isHdr := alAnd(preemptP, func() any { return xaSbHasP(i, headers) })
+		_ = func() any { if alTruthy(isHdr) { return xaAcrPCheckNoPtrParams(bparams, fnName, bname) }; return true }()
+		ir := xaAcrPRwInstsLoop(insts, 0, xaAirVNinsts(insts), fnName, userFns, nil, 0)
+		insts1 := alHead(ir)
+		rwI := alTail(ir)
+		tr := xaAcrPRwTerm(xaAirBlkTerm(blk), fnName)
+		term1 := alHead(tr)
+		rwT := alTail(tr)
+		needPoll := alAnd(preemptP, func() any { return alOr((i == 0), func() any { return isHdr }) })
+		insts2 := func() any {
+			if (!alTruthy(needPoll)) {
+				return insts1
+			} else if (i == 0) {
+				return xaAcrPInsertAfterCloSelf(insts1, pollInst, nil)
+			} else {
+				return alCons(pollInst, insts1)
+			}
+		}()
+		nblk := xaAirMkBlk(i, bname, bparams, xaAirListToVec(insts2), term1, xaAirBlkAttrs(blk))
+		return xaAcrPProcBlks(
+			blocks,
+			alWrap((i + 1)),
+			nb,
+			fnName,
+			userFns,
+			preemptP,
+			headers,
+			pollInst,
+			alCons(nblk, acc),
+			alWrap((nRw + alWrap((rwI + rwT)))),
+			alWrap((nPolls + func() any { if alTruthy(needPoll) { return 1 }; return 0 }())),
+		)
+	}
+}
+
+// Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
+// local
+func xaAcrPProcFn(fn any, userFns any, preemptP any, pollInst any) any {
+	fname := xaAirFnName(fn)
+	blocks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blocks)
+	if (nb <= 0) {
+		return []any{fn, 0, 0}
+	} else {
+		headers := func() any {
+			if alTruthy(preemptP) {
+				blkidx := xaAcrPBuildBlkidx(blocks, 0, nb, map[any]any{})
+				succsM := xaAcrPBuildSuccsMap(blocks, 0, nb, blkidx, map[any]any{})
+				return xaAcrPFindAllHeaders(0, nb, map[any]any{}, map[any]any{}, succsM)
+			} else {
+				return map[any]any{}
+			}
+		}()
+		br := xaAcrPProcBlks(blocks, 0, nb, fname, userFns, preemptP, headers, pollInst, nil, 0, 0)
+		nfn := xaAirOptRebuildFn(fn, nth(0, br))
+		return []any{nfn, nth(1, br), nth(2, br)}
+	}
+}
+
+// Process every function in lmod, accumulating rebuilt functions and rewrite/poll counts.
+// local
+func xaAcrPProcFns(fns any, userFns any, preemptP any, pollInst any, acc any, nFns any, nRw any, nPolls any) any {
+	if (fns == nil) {
+		return []any{reverse(acc), nFns, nRw, nPolls}
+	} else {
+		r := xaAcrPProcFn(alHead(fns), userFns, preemptP, pollInst)
+		return xaAcrPProcFns(
+			alTail(fns),
+			userFns,
+			preemptP,
+			pollInst,
+			alCons(nth(0, r), acc),
+			alWrap((nFns + 1)),
+			alWrap((nRw + nth(1, r))),
+			alWrap((nPolls + nth(2, r))),
+		)
+	}
+}
+
+// Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
+// insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+func xaAcrAuditAndRewriteMod(lmod any, cmod0b any, bcloRefs0 any, preemptP any) any {
+	_d0 := xaAcrPAuditSexpStk([]any{xaAirModData(lmod)}, "lmod-data")
+	_d1 := func() any { if (cmod0b == nil) { return true }; return xaAcrPAuditSexpStk([]any{xaCmodXcmdata(cmod0b)}, "cmod-data") }()
+	_d2 := func() any { if (cmod0b == nil) { return true }; return xaAcrPAuditSexpStk([]any{xaCmodXcmquos(cmod0b)}, "cmod-quotes") }()
+	bcloNew := xaAcrPFilterBcloRefs(bcloRefs0, nil)
+	fns0 := xaAirModFuncs(lmod)
+	userFns := xaAcrPFnNameSet(fns0, map[any]any{})
+	pollInst := xaAcrPMkPollInst()
+	pr := xaAcrPProcFns(fns0, userFns, preemptP, pollInst, nil, 0, 0, 0)
+	fns1 := xaAirLFixEffectsOpts(nth(0, pr), nil)
+	lmodNew := xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns1, xaAirModAttrs(lmod))
+	ver := xaAirVerifyModOpts(lmodNew, nil)
+	if (nth(0, ver) == nil) {
+		panic(alCat("acr-pass: AIR verification failed: ", xaBeX64JoinErrs(nth(1, ver))))
+	} else {
+		return []any{lmodNew, bcloNew, []any{nth(1, pr), nth(2, pr), nth(3, pr)}}
+	}
+}
+
+// Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
+// local
+func xaAcrCfgKnownTrapP(lbl any) any {
+	return alAnd(
+		stringp(lbl),
+		func() any {
+			return alOr(
+				xaAcrPStartsWithP(lbl, "rt_err_"),
+				func() any {
+					return alOr(
+						xaAcrPStartsWithP(lbl, "rt_prim_oob"),
+						func() any {
+							return alOr(
+								xaAcrPStartsWithP(lbl, "rt_tail_guard"),
+								func() any {
+									return (alEqual(lbl, "rt_div_zero") ||
+										alEqual(lbl, "rt_fatal_str") ||
+										alEqual(lbl, "rt_gc_oom") ||
+										alEqual(lbl, "rt_sb_stack_err") ||
+										alEqual(lbl, "rt_sb_cap_err") ||
+										alEqual(lbl, "rt_sandbox_fuel_err") ||
+										alEqual(lbl, "rt_b_error") ||
+										alEqual(lbl, "rt_unwind_return"))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Update jump-table register tracking state across one non-terminating instruction using a strict
+// whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
+// local
+func xaAcrCfgStepJtbl(op any, ins any, jst any) any {
+	if (op == 15) {
+		r := nth(1, ins)
+		lbl := nth(2, ins)
+		if alTruthy(xaAcrPStartsWithP(lbl, "xjtbl_")) {
+			return alCons(alSym("lea"), r)
+		} else {
+			return nil
+		}
+	} else if (op == 44) {
+		dst := nth(1, ins)
+		base := nth(2, ins)
+		if (pairp(jst) && alEq(alHead(jst), alSym("lea")) && (alTail(jst) == dst) && (alTail(jst) == base)) {
+			return alCons(alSym("loaded"), dst)
+		} else {
+			return nil
+		}
+	} else if (op == 2) {
+		dst := nth(1, ins)
+		base := nth(2, ins)
+		if (pairp(jst) && alEq(alHead(jst), alSym("loaded")) && (base == 5) && (!(alTail(jst) == dst))) {
+			return jst
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Construct a raw machine basic block record before local-label resolution:
+// (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
+// local
+func xaAcrCfgMkRaw(bid any, icnt any, pollP any, tkind any, targ any, fallP any, lblsRev any) any {
+	return []any{bid, icnt, pollP, tkind, targ, fallP, lblsRev}
+}
+
+// Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
+// (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+// local
+func xaAcrCfgSplit(xs any, bid any, icnt any, jst any, lblsRev any, lblMap any, rawAcc any) any {
+	if (xs == nil) {
+		if ((icnt > 0) || (!(lblsRev == nil))) {
+			return alCons(reverse(alCons(xaAcrCfgMkRaw(bid, icnt, nil, alSym("none"), nil, nil, lblsRev), rawAcc)), lblMap)
+		} else {
+			return alCons(reverse(rawAcc), lblMap)
+		}
+	} else {
+		ins := alHead(xs)
+		rest := alTail(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		if (op == 0) {
+			lbl := nth(1, ins)
+			if (icnt > 0) {
+				blk := xaAcrCfgMkRaw(bid, icnt, nil, alSym("fall"), nil, true, lblsRev)
+				nbid := alWrap((bid + 1))
+				return xaAcrCfgSplit(rest, nbid, 0, nil, []any{lbl}, xaSbPut(lbl, nbid, lblMap), alCons(blk, rawAcc))
+			} else {
+				return xaAcrCfgSplit(rest, bid, 0, nil, alCons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc)
+			}
+		} else if ((op == 50) || (op == 51)) {
+			return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc)
+		} else if (op == 9) {
+			tgt := nth(1, ins)
+			nic := alWrap((icnt + 1))
+			if alEqual(tgt, "rt_acr_poll") {
+				blk := xaAcrCfgMkRaw(bid, nic, true, alSym("poll"), nil, nil, lblsRev)
+				return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			} else if alTruthy(xaAcrCfgKnownTrapP(tgt)) {
+				hasUd2 := (pairp(rest) && pairp(alHead(rest)) && (alHead(alHead(rest)) == 75))
+				rest1 := func() any { if alTruthy(hasUd2) { return alTail(rest) }; return rest }()
+				nic1 := func() any { if alTruthy(hasUd2) { return alWrap((nic + 1)) }; return nic }()
+				blk := xaAcrCfgMkRaw(bid, nic1, nil, alSym("trap"), tgt, nil, lblsRev)
+				return xaAcrCfgSplit(rest1, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+			} else {
+				return xaAcrCfgSplit(rest, bid, nic, nil, lblsRev, lblMap, rawAcc)
+			}
+		} else if ((op == 5) || (op == 6)) {
+			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("jcc"), nth(2, ins), true, lblsRev)
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+		} else if ((op == 7) || (op == 8)) {
+			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("jmp"), nth(1, ins), nil, lblsRev)
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+		} else if (op == 21) {
+			blk := xaAcrCfgMkRaw(bid, alWrap((icnt + 1)), nil, alSym("ret"), nil, nil, lblsRev)
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+		} else if (op == 60) {
+			r := nth(1, ins)
+			isJtbl := (pairp(jst) && (alTail(jst) == r))
+			blk := xaAcrCfgMkRaw(
+				bid,
+				alWrap((icnt + 1)),
+				nil,
+				func() any { if alTruthy(isJtbl) { return alSym("jtbl") }; return alSym("jmp-r") }(),
+				r,
+				nil,
+				lblsRev,
+			)
+			return xaAcrCfgSplit(rest, alWrap((bid + 1)), 0, nil, nil, lblMap, alCons(blk, rawAcc))
+		} else {
+			return xaAcrCfgSplit(
+				rest,
+				bid,
+				alWrap((icnt + 1)),
+				xaAcrCfgStepJtbl(op, ins, jst),
+				lblsRev,
+				lblMap,
+				rawAcc,
+			)
+		}
+	}
+}
+
+// True iff any label in lbls starts with pfx.
+// local
+func xaAcrCfgLblsHasPfxP(lbls any, pfx any) any {
+	if (lbls == nil) {
+		return nil
+	} else if alTruthy(xaAcrPStartsWithP(alHead(lbls), pfx)) {
+		return true
+	} else {
+		return xaAcrCfgLblsHasPfxP(alTail(lbls), pfx)
+	}
+}
+
+// Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
+// contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+// local
+func xaAcrCfgScanLocalJtbl(rawVec any, i any, nb any, acc any) any {
+	if (i >= nb) {
+		return reverse(acc)
+	} else {
+		lbls := nth(6, alAt(rawVec, i))
+		if alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) {
+			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, alCons(i, acc))
+		} else if alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_")) {
+			return reverse(alCons(i, acc))
+		} else if alTruthy(xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_")) {
+			return xaAcrCfgScanLocalJtbl(rawVec, alWrap((i + 1)), nb, acc)
+		} else {
+			return reverse(acc)
+		}
+	}
+}
+
+// Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+// local
+func xaAcrCfgAllJtblTargets(rawVec any, i any, nb any, acc any) any {
+	if (i >= nb) {
+		return reverse(acc)
+	} else {
+		lbls := nth(6, alAt(rawVec, i))
+		if (alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) {
+			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, alCons(i, acc))
+		} else {
+			return xaAcrCfgAllJtblTargets(rawVec, alWrap((i + 1)), nb, acc)
+		}
+	}
+}
+
+// Append block ID dst to succs if not already present.
+// local
+func xaAcrCfgAddSucc(dst any, succs any) any {
+	if alTruthy(xaAirVInListP(dst, succs)) {
+		return succs
+	} else {
+		return alCons(dst, succs)
+	}
+}
+
+// Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
+// local
+func xaAcrCfgResolve(rawVec any, i any, nb any, lblMap any, fnName any, icAcc any, scAcc any, exAcc any) any {
+	if (i >= nb) {
+		return []any{
+			xaAirListToVec(reverse(icAcc)),
+			xaAirListToVec(reverse(scAcc)),
+			xaAirListToVec(reverse(exAcc)),
+		}
+	} else {
+		rb := alAt(rawVec, i)
+		icnt := nth(1, rb)
+		pollP := nth(2, rb)
+		tkind := nth(3, rb)
+		targ := nth(4, rb)
+		fallP := nth(5, rb)
+		nextBid := alWrap((i + 1))
+		s0 := func() any { if ((!alTruthy(pollP)) && alTruthy(fallP) && (nextBid < nb)) { return []any{nextBid} }; return nil }()
+		res := func() any {
+			if alTruthy(pollP) {
+				return alCons(nil, nil)
+			} else if (alEq(tkind, alSym("jmp")) || alEq(tkind, alSym("jcc"))) {
+				hit := xaSbGet(targ, lblMap)
+				if (!(hit == nil)) {
+					return alCons(xaAcrCfgAddSucc(alTail(hit), s0), nil)
+				} else if alTruthy(xaAcrCfgKnownTrapP(targ)) {
+					return alCons(s0, nil)
+				} else {
+					return alCons(s0, targ)
+				}
+			} else if alEq(tkind, alSym("jtbl")) {
+				loc := xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, nil)
+				tgts := func() any { if (!(loc == nil)) { return loc }; return xaAcrCfgAllJtblTargets(rawVec, 0, nb, nil) }()
+				if (tgts == nil) {
+					panic(alCat("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in ", fnName))
+				} else {
+					return alCons(tgts, nil)
+				}
+			} else if alEq(tkind, alSym("jmp-r")) {
+				return alCons(nil, alCat("jmp-r:", alStr(targ)))
+			} else {
+				return alCons(s0, nil)
+			}
+		}()
+		return xaAcrCfgResolve(
+			rawVec,
+			alWrap((i + 1)),
+			nb,
+			lblMap,
+			fnName,
+			alCons(icnt, icAcc),
+			alCons(alHead(res), scAcc),
+			alCons(alTail(res), exAcc),
+		)
+	}
+}
+
+// Mark every target in succs as having at least one incoming CFG edge.
+// local
+func xaAcrCfgMarkSuccs(succs any, hasIn any) any {
+	if (succs == nil) {
+		return hasIn
+	} else {
+		return xaAcrCfgMarkSuccs(alTail(succs), xaSbPut(alHead(succs), true, hasIn))
+	}
+}
+
+// Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
+// local
+func xaAcrCfgCollectIndeg(rawVec any, succsV any, i any, nb any, hasIn any) any {
+	if (i >= nb) {
+		return hasIn
+	} else {
+		rb := alAt(rawVec, i)
+		pollP := nth(2, rb)
+		has1 := xaAcrCfgMarkSuccs(alAt(succsV, i), hasIn)
+		has2 := func() any { if (alTruthy(pollP) && (alWrap((i + 1)) < nb)) { return xaSbPut(alWrap((i + 1)), true, has1) }; return has1 }()
+		return xaAcrCfgCollectIndeg(rawVec, succsV, alWrap((i + 1)), nb, has2)
+	}
+}
+
+// Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+// local
+func xaAcrCfgCollectRoots(rawVec any, i any, nb any, hasIn any, acc any) any {
+	if (i >= nb) {
+		return reverse(acc)
+	} else {
+		lbls := nth(6, alAt(rawVec, i))
+		if ((i == 0) || ((!(lbls == nil)) && (!(alTruthy(xaSbHasP(i, hasIn)))))) {
+			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, hasIn, alCons(i, acc))
+		} else {
+			return xaAcrCfgCollectRoots(rawVec, alWrap((i + 1)), nb, hasIn, acc)
+		}
+	}
+}
+
+// Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+// local
+func xaAcrCfgCheckJtblCovered(rawVec any, i any, nb any, hasIn any, fnName any) any {
+	if (i >= nb) {
+		return true
+	} else {
+		lbls := nth(6, alAt(rawVec, i))
+		if ((alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || alTruthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) &&
+			(!(alTruthy(xaSbHasP(i, hasIn))))) {
+			panic(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", alStr(i)))
+		} else {
+			return xaAcrCfgCheckJtblCovered(rawVec, alWrap((i + 1)), nb, hasIn, fnName)
+		}
+	}
+}
+
+// Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
+// local
+func xaAcrCfgCheckEntryTail(stk any, seen any, succsV any, extV any, fnName any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		u := alHead(stk)
+		rest := alTail(stk)
+		if alTruthy(xaSbHasP(u, seen)) {
+			return xaAcrCfgCheckEntryTail(rest, seen, succsV, extV, fnName)
+		} else {
+			ext := alAt(extV, u)
+			if (!(ext == nil)) {
+				panic(xaCat4("acr-cfg: unpolled external tail-jump in ", fnName, " -> ", ext))
+			} else {
+				return xaAcrCfgCheckEntryTail(
+					xaAppendFast(alAt(succsV, u), rest),
+					xaSbPut(u, true, seen),
+					succsV,
+					extV,
+					fnName,
+				)
+			}
+		}
+	}
+}
+
+// Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+// local
+func xaAcrCfgDfsCycles(stk any, state any, post any, succsV any, fnName any) any {
+	if (stk == nil) {
+		return alCons(state, post)
+	} else {
+		top := alHead(stk)
+		u := alHead(top)
+		rem := alTail(top)
+		if (rem == nil) {
+			return xaAcrCfgDfsCycles(alTail(stk), xaSbPut(u, 2, state), alCons(u, post), succsV, fnName)
+		} else {
+			v := alHead(rem)
+			stk1 := alCons(alCons(u, alTail(rem)), alTail(stk))
+			vhit := xaSbGet(v, state)
+			if (vhit == nil) {
+				return xaAcrCfgDfsCycles(
+					alCons(alCons(v, alAt(succsV, v)), stk1),
+					xaSbPut(v, 1, state),
+					post,
+					succsV,
+					fnName,
+				)
+			} else if (alTail(vhit) == 1) {
+				panic(xaCat4("acr-cfg: poll-free cycle detected in ", fnName, " at block ", alStr(v)))
+			} else {
+				return xaAcrCfgDfsCycles(stk1, state, post, succsV, fnName)
+			}
+		}
+	}
+}
+
+// Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
+// local
+func xaAcrCfgAllCycles(b any, nb any, state any, post any, succsV any, fnName any) any {
+	if (b >= nb) {
+		return reverse(post)
+	} else if alTruthy(xaSbHasP(b, state)) {
+		return xaAcrCfgAllCycles(alWrap((b + 1)), nb, state, post, succsV, fnName)
+	} else {
+		r := xaAcrCfgDfsCycles([]any{alCons(b, alAt(succsV, b))}, xaSbPut(b, 1, state), post, succsV, fnName)
+		return xaAcrCfgAllCycles(alWrap((b + 1)), nb, alHead(r), alTail(r), succsV, fnName)
+	}
+}
+
+// Compute max dp[v] across successor block IDs succs (0 when succs is empty).
+// local
+func xaAcrCfgMaxSuccDp(succs any, dp any, best any) any {
+	if (succs == nil) {
+		return best
+	} else {
+		v := alHead(succs)
+		dv := xaSbGetVal(v, dp)
+		d := func() any { if (dv == nil) { return 0 }; return dv }()
+		return xaAcrCfgMaxSuccDp(alTail(succs), dp, func() any { if (d > best) { return d }; return best }())
+	}
+}
+
+// Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
+// local
+func xaAcrCfgLongestPath(rtopo any, icntV any, succsV any, dp any, best any) any {
+	if (rtopo == nil) {
+		return best
+	} else {
+		u := alHead(rtopo)
+		du := alWrap((alAt(icntV, u) + xaAcrCfgMaxSuccDp(alAt(succsV, u), dp, 0)))
+		nbest := func() any { if (du > best) { return du }; return best }()
+		return xaAcrCfgLongestPath(alTail(rtopo), icntV, succsV, xaSbPut(u, du, dp), nbest)
+	}
+}
+
+// Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
+// external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+func xaAcrVerifyPostRaCfg(fnName any, irList any) any {
+	insts := xaNormInsts(irList)
+	if (insts == nil) {
+		panic(alCat("acr-cfg: empty IR for ", fnName))
+	} else {
+		sr := xaAcrCfgSplit(insts, 0, 0, nil, nil, map[any]any{}, nil)
+		rawBlks := alHead(sr)
+		lblMap := alTail(sr)
+		rawVec := xaAirListToVec(rawBlks)
+		nb := alLen(rawVec)
+		if (nb <= 0) {
+			panic(alCat("acr-cfg: no machine blocks for ", fnName))
+		} else {
+			rr := xaAcrCfgResolve(rawVec, 0, nb, lblMap, fnName, nil, nil, nil)
+			icntV := nth(0, rr)
+			succsV := nth(1, rr)
+			extV := nth(2, rr)
+			hasIn := xaAcrCfgCollectIndeg(rawVec, succsV, 0, nb, map[any]any{})
+			_jcov := xaAcrCfgCheckJtblCovered(rawVec, 0, nb, hasIn, fnName)
+			roots := xaAcrCfgCollectRoots(rawVec, 0, nb, hasIn, nil)
+			_e := xaAcrCfgCheckEntryTail(roots, map[any]any{}, succsV, extV, fnName)
+			rtopo := xaAcrCfgAllCycles(0, nb, map[any]any{}, nil, succsV, fnName)
+			mx := xaAcrCfgLongestPath(rtopo, icntV, succsV, map[any]any{}, 0)
+			if (mx > 100000) {
+				panic(xaCat4("acr-cfg: straight-line non-poll bound exceeded in ", fnName, " max=", alStr(mx)))
+			} else {
+				return alCons(true, mx)
+			}
+		}
+	}
+}
+
+// Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
+// local
+func xaAcrStAddAcrBclos(fm any) any {
+	__th_1 := fm
+	__th_2 := xaSbPut("__acr_b_self", []any{"rt_acr_self", "rt_acr_clo_self", 0}, __th_1)
+	__th_3 := xaSbPut("__acr_b_spawn", []any{"rt_acr_spawn", "rt_acr_clo_spawn", 2}, __th_2)
+	__th_4 := xaSbPut("__acr_b_send", []any{"rt_acr_send", "rt_acr_clo_send", 2}, __th_3)
+	__th_5 := xaSbPut("__acr_b_recv", []any{"rt_acr_recv", "rt_acr_clo_recv", 0}, __th_4)
+	__th_6 := xaSbPut(
+		"__acr_b_recv_timeout",
+		[]any{"rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1},
+		__th_5,
+	)
+	__th_7 := xaSbPut(
+		"__acr_b_recv_mbox_raw",
+		[]any{"rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1},
+		__th_6,
+	)
+	return xaSbPut("__acr_b_monitor", []any{"rt_acr_monitor", "rt_acr_clo_monitor", 1}, __th_7)
+}
+
+// Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
+// local
+// !caps: (!jit !io !try)
+func xaAcrStExpectAuditErr(label any, forms any) any {
+	s1 := xaAirM4bStage1User(forms, "all", true, nil, nil)
+	r := xaTry(
+		func() any {
+			return xaAcrAuditAndRewriteMod(nth(4, s1), nth(2, s1), nth(6, s1), true)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("err")) && alTruthy(xaAcrPStartsWithP(alAt(r, 1), "acr-pass:"))) {
+		return true
+	} else {
+		panic(alCat("acr-pass-selftest FAILED (expected acr-pass reject for ", alCat(label, alCat("): ", formatSexp(r)))))
+	}
+}
+
+// Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
+// local
+// !caps: !try
+func xaAcrStExpectCfgErr(label any, fnName any, ir any) any {
+	r := xaTry(
+		func() any {
+			return xaAcrVerifyPostRaCfg(fnName, ir)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("err")) && alTruthy(xaAcrPStartsWithP(alAt(r, 1), "acr-cfg:"))) {
+		return true
+	} else {
+		panic(alCat("acr-pass-selftest FAILED (expected acr-cfg reject for ", alCat(label, alCat("): ", formatSexp(r)))))
+	}
+}
+
+// Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions.
+// local
+func xaAcrStScanInsts(insts any, i any, n any, rtM any, cloM any) any {
+	if (i >= n) {
+		return alCons(rtM, cloM)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		tgt := xaAirVCalleeName(xaAirInstArgs(ins))
+		if alEqual(op, "call.rt") {
+			return xaAcrStScanInsts(insts, alWrap((i + 1)), n, xaSbPut(tgt, true, rtM), cloM)
+		} else if alEqual(op, "h.clo.new") {
+			return xaAcrStScanInsts(insts, alWrap((i + 1)), n, rtM, xaSbPut(tgt, true, cloM))
+		} else {
+			return xaAcrStScanInsts(insts, alWrap((i + 1)), n, rtM, cloM)
+		}
+	}
+}
+
+// Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function.
+// local
+func xaAcrStScanBlks(blks any, i any, nb any, rtM any, cloM any) any {
+	if (i >= nb) {
+		return alCons(rtM, cloM)
+	} else {
+		blk := xaAirVBlkAt(blks, i)
+		insts := xaAirBlkInsts(blk)
+		r0 := xaAcrStScanInsts(insts, 0, xaAirVNinsts(insts), rtM, cloM)
+		tm := xaAirBlkTerm(blk)
+		rt1 := func() any { if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "tailcall.rt")) { return xaSbPut(xaAirVCalleeName(xaAirTermArgs(tm)), true, alHead(r0)) }; return alHead(r0) }()
+		return xaAcrStScanBlks(blks, alWrap((i + 1)), nb, rt1, alTail(r0))
+	}
+}
+
+// Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module.
+// local
+func xaAcrStScanMod(fns any, rtM any, cloM any) any {
+	if (fns == nil) {
+		return alCons(rtM, cloM)
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		r := xaAcrStScanBlks(blks, 0, xaAirVNblks(blks), rtM, cloM)
+		return xaAcrStScanMod(alTail(fns), alHead(r), alTail(r))
+	}
+}
+
+// Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+// local
+func xaAcrStCompileAndVerify(fns any, fnLblMap any, dataMap any, cmod any, cnt any, maxNp any) any {
+	if (fns == nil) {
+		return alCons(cnt, maxNp)
+	} else {
+		fn := alHead(fns)
+		fname := xaAirFnName(fn)
+		cr := xaBeX64CompileFn(fn, fnLblMap, dataMap, cmod, nil)
+		if alTruthy(xaAirErrP(cr)) {
+			panic(xaCat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", alTail(cr)))
+		} else {
+			ir := nth(0, alTail(cr))
+			ncmod := nth(1, alTail(cr))
+			vr := xaAcrVerifyPostRaCfg(fname, ir)
+			if ((alHead(vr) == nil) || (alTail(vr) <= 0)) {
+				panic(alCat("acr-pass-selftest: bad CFG verifier result for ", fname))
+			} else {
+				return xaAcrStCompileAndVerify(
+					alTail(fns),
+					fnLblMap,
+					dataMap,
+					ncmod,
+					alWrap((cnt + 1)),
+					func() any { if (alTail(vr) > maxNp) { return alTail(vr) }; return maxNp }(),
+				)
+			}
+		}
+	}
+}
+
+// Assert that condition cond-p holds, otherwise abort selftest with msg.
+// local
+func xaAcrStAssert(condP any, msg any) any {
+	if alTruthy(condP) {
+		return true
+	} else {
+		panic(alCat("acr-pass-selftest FAILED: ", msg))
+	}
+}
+
+// Check that no stock actor rt_clo_* label remains in bclo-refs.
+// local
+func xaAcrStNoStockActorBclos(refs any) any {
+	if (refs == nil) {
+		return true
+	} else if alTruthy(xaAcrPActorStockCloP(alHead(refs))) {
+		return nil
+	} else {
+		return xaAcrStNoStockActorBclos(alTail(refs))
+	}
+}
+
+// Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
+// poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+// !caps: (!jit !io !try)
+func xaAcrSelftestPass() any {
+	xaAcrStExpectAuditErr(
+		"pmap",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				[]any{alSym("xs")},
+				[]any{alSym("!actors")},
+				[]any{
+					alSym("pmap"),
+					[]any{alSym("lambda"), []any{alSym("x")}, []any{alSym("+"), alSym("x"), 1}},
+					alSym("xs"),
+				},
+			},
+		},
+	)
+	xaAcrStExpectAuditErr(
+		"node-listen",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!net"), alSym("!actors")},
+				[]any{alSym("node-listen"), 1, 9000},
+			},
+		},
+	)
+	xaAcrStExpectAuditErr(
+		"read-line",
+		[]any{[]any{alSym("def"), alSym("f"), nil, []any{alSym("!io")}, []any{alSym("read-line")}}},
+	)
+	xaAcrStExpectAuditErr(
+		"sys-exec",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!exec")},
+				[]any{alSym("sys-exec"), []any{alSym("list"), "/bin/true"}, ""},
+			},
+		},
+	)
+	xaAcrStExpectAuditErr(
+		"proc-spawn",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!exec")},
+				[]any{alSym("proc-spawn"), []any{alSym("list"), "/bin/true"}},
+			},
+		},
+	)
+	xaAcrStExpectAuditErr(
+		"xa-jit-call",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!jit"), alSym("!io"), alSym("!try")},
+				[]any{
+					alSym("xa-jit-call"),
+					[]any{alSym("quote"), []any{[]any{alSym("def"), alSym("g"), nil, 1}}},
+					[]any{alSym("quote"), alSym("g")},
+					nil,
+				},
+			},
+		},
+	)
+	xaAcrStExpectAuditErr(
+		"hclo-force",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!actors"), alSym("!dyn")},
+				[]any{alSym("let"), []any{[]any{alSym("g"), alSym("force")}}, alSym("g")},
+			},
+		},
+	)
+	xaAcrStExpectAuditErr(
+		"future-macro",
+		[]any{[]any{alSym("def"), alSym("f"), nil, []any{alSym("!actors")}, []any{alSym("future"), 42}}},
+	)
+	xaAcrStExpectAuditErr(
+		"par-let-macro",
+		[]any{
+			[]any{
+				alSym("def"),
+				alSym("f"),
+				nil,
+				[]any{alSym("!actors")},
+				[]any{
+					alSym("par-let"),
+					[]any{[]any{alSym("a"), 1}, []any{alSym("b"), 2}},
+					[]any{alSym("+"), alSym("a"), alSym("b")},
+				},
+			},
+		},
+	)
+	{
+		sOk := xaAirM4bStage1User(
+			[]any{[]any{alSym("def"), alSym("id"), []any{alSym("x")}, alSym("x")}},
+			"all",
+			true,
+			nil,
+			nil,
+		)
+		rBclo := xaTry(
+			func() any {
+				return xaAcrAuditAndRewriteMod(nth(4, sOk), nth(2, sOk), []any{"rt_clo_pmap"}, true)
+			},
+		)
+		badLmod := xaAirMkMod(
+			"m",
+			[]any{[]any{"d0", "sym", "rt_b_read_line"}},
+			xaAirModFuncs(nth(4, sOk)),
+			xaAirModAttrs(nth(4, sOk)),
+		)
+		rData := xaTry(
+			func() any {
+				return xaAcrAuditAndRewriteMod(badLmod, nth(2, sOk), nil, true)
+			},
+		)
+		xaAcrStAssert(alEq(alAt(rBclo, 0), alSym("err")), "bclo-refs0 rt_clo_pmap not rejected")
+		xaAcrStAssert(alEq(alAt(rData, 0), alSym("err")), "lmod-data rt_b_read_line not rejected")
+	}
+	forms := []any{
+		[]any{
+			alSym("def"),
+			alSym("spin-sum"),
+			[]any{alSym("n"), alSym("acc")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("fx<="), alSym("n"), 0},
+				alSym("acc"),
+				[]any{
+					alSym("spin-sum"),
+					[]any{alSym("fx-"), alSym("n"), 1},
+					[]any{alSym("fx+"), alSym("acc"), alSym("n")},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("nested-loop"),
+			[]any{alSym("i"), alSym("j"), alSym("acc")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("fx<="), alSym("i"), 0},
+				alSym("acc"),
+				[]any{
+					alSym("if"),
+					[]any{alSym("fx<="), alSym("j"), 0},
+					[]any{alSym("nested-loop"), []any{alSym("fx-"), alSym("i"), 1}, 5, alSym("acc")},
+					[]any{
+						alSym("nested-loop"),
+						alSym("i"),
+						[]any{alSym("fx-"), alSym("j"), 1},
+						[]any{alSym("fx+"), alSym("acc"), []any{alSym("fx+"), alSym("i"), alSym("j")}},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("two-switches"),
+			[]any{alSym("x"), alSym("y")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("a"),
+						[]any{
+							alSym("case"),
+							alSym("x"),
+							[]any{0, 10},
+							[]any{1, 20},
+							[]any{2, 30},
+							[]any{3, 40},
+							[]any{4, 50},
+							[]any{5, 60},
+							[]any{alSym("else"), 99},
+						},
+					},
+					[]any{
+						alSym("b"),
+						[]any{
+							alSym("case"),
+							alSym("y"),
+							[]any{0, 1},
+							[]any{1, 2},
+							[]any{2, 3},
+							[]any{3, 4},
+							[]any{4, 5},
+							[]any{5, 6},
+							[]any{alSym("else"), 7},
+						},
+					},
+				},
+				[]any{alSym("fx+"), alSym("a"), alSym("b")},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("make-adder"),
+			[]any{alSym("k")},
+			[]any{alSym("lambda"), []any{alSym("x")}, []any{alSym("fx+"), alSym("x"), alSym("k")}},
+		},
+		[]any{
+			alSym("def"),
+			alSym("ping"),
+			[]any{alSym("n")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("fx<="), alSym("n"), 0},
+				0,
+				[]any{alSym("pong"), []any{alSym("fx-"), alSym("n"), 1}},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("pong"),
+			[]any{alSym("n")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("fx<="), alSym("n"), 0},
+				1,
+				[]any{alSym("ping"), []any{alSym("fx-"), alSym("n"), 1}},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("try-demo"),
+			[]any{alSym("x")},
+			[]any{alSym("!try")},
+			[]any{
+				alSym("xa-try"),
+				[]any{
+					alSym("lambda"),
+					nil,
+					[]any{
+						alSym("if"),
+						[]any{alSym("fx="), alSym("x"), 0},
+						[]any{alSym("error"), "boom"},
+						[]any{alSym("fx+"), alSym("x"), 1},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("actor-demo"),
+			[]any{alSym("target")},
+			[]any{alSym("!actors"), alSym("!dyn")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("me"), []any{alSym("self")}},
+					[]any{
+						alSym("child"),
+						[]any{
+							alSym("spawn"),
+							[]any{
+								alSym("lambda"),
+								[]any{alSym("a"), alSym("b")},
+								[]any{alSym("fx+"), alSym("a"), alSym("b")},
+							},
+							[]any{alSym("list"), 1, 2},
+						},
+					},
+					[]any{alSym("mon"), []any{alSym("monitor"), alSym("child")}},
+					[]any{alSym("t1"), []any{alSym("recv-timeout"), 10}},
+					[]any{alSym("m1"), []any{alSym("recv")}},
+					[]any{
+						alSym("m2"),
+						[]any{
+							alSym("recv-match"),
+							[]any{[]any{alSym("list"), []any{alSym("quote"), alSym("ok")}, alSym("v")}, alSym("v")},
+							[]any{alSym("after"), 5, []any{alSym("quote"), alSym("to")}},
+						},
+					},
+					[]any{
+						alSym("clos"),
+						[]any{
+							alSym("list"),
+							alSym("self"),
+							alSym("spawn"),
+							alSym("send"),
+							alSym("recv"),
+							alSym("recv-timeout"),
+							alSym("monitor"),
+							alSym("car"),
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("null"), alSym("target")},
+					[]any{
+						alSym("list"),
+						alSym("me"),
+						alSym("child"),
+						alSym("mon"),
+						alSym("t1"),
+						alSym("m1"),
+						alSym("m2"),
+						alSym("clos"),
+					},
+					[]any{alSym("send"), alSym("target"), alSym("m2")},
+				},
+			},
+		},
+	}
+	s1 := xaAirM4bStage1User(forms, "all", true, nil, nil)
+	fnLblMap := xaAcrStAddAcrBclos(nth(1, s1))
+	cmod0b := nth(2, s1)
+	dataMap := nth(3, s1)
+	lmod0 := nth(4, s1)
+	bclo0 := nth(6, s1)
+	coopR := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bclo0, nil)
+	coopStats := nth(2, coopR)
+	preR := xaAcrAuditAndRewriteMod(lmod0, cmod0b, bclo0, true)
+	lmodNew := nth(0, preR)
+	bcloNew := nth(1, preR)
+	stats := nth(2, preR)
+	scan := xaAcrStScanMod(xaAirModFuncs(lmodNew), map[any]any{}, map[any]any{})
+	rtSeen := alHead(scan)
+	cloSeen := alTail(scan)
+	xaAcrStAssert((nth(2, coopStats) == 0), "coop mode should insert 0 polls")
+	xaAcrStAssert((nth(1, coopStats) > 0), "coop mode should rewrite actor ops")
+	xaAcrStAssert((nth(0, stats) > 0), "expected non-zero function count")
+	xaAcrStAssert((nth(1, stats) >= 12), "expected actor call + closure rewrites")
+	xaAcrStAssert((nth(2, stats) > 0), "expected preemption polls inserted")
+	xaAcrStAssert(
+		xaAcrStNoStockActorBclos(bcloNew),
+		"stock actor rt_clo_* leaked into bclo-refs-new",
+	)
+	xaAcrStAssert((!(alTruthy(xaSbHasP("rt_b_self", rtSeen)))), "rt_b_self not rewritten")
+	xaAcrStAssert((!(alTruthy(xaSbHasP("rt_b_spawn", rtSeen)))), "rt_b_spawn not rewritten")
+	xaAcrStAssert((!(alTruthy(xaSbHasP("rt_b_send", rtSeen)))), "rt_b_send not rewritten")
+	xaAcrStAssert((!(alTruthy(xaSbHasP("rt_b_recv", rtSeen)))), "rt_b_recv not rewritten")
+	xaAcrStAssert(
+		(!(alTruthy(xaSbHasP("rt_b_recv_timeout", rtSeen)))),
+		"rt_b_recv_timeout not rewritten",
+	)
+	xaAcrStAssert(
+		(!(alTruthy(xaSbHasP("rt_b_recv_mbox_raw", rtSeen)))),
+		"rt_b_recv_mbox_raw not rewritten",
+	)
+	xaAcrStAssert((!(alTruthy(xaSbHasP("rt_b_monitor", rtSeen)))), "rt_b_monitor not rewritten")
+	xaAcrStAssert(xaSbHasP("rt_acr_self", rtSeen), "missing rt_acr_self")
+	xaAcrStAssert(xaSbHasP("rt_acr_spawn", rtSeen), "missing rt_acr_spawn")
+	xaAcrStAssert(xaSbHasP("rt_acr_send", rtSeen), "missing rt_acr_send")
+	xaAcrStAssert(xaSbHasP("rt_acr_recv", rtSeen), "missing rt_acr_recv")
+	xaAcrStAssert(xaSbHasP("rt_acr_recv_timeout", rtSeen), "missing rt_acr_recv_timeout")
+	xaAcrStAssert(xaSbHasP("rt_acr_recv_mbox_raw", rtSeen), "missing rt_acr_recv_mbox_raw")
+	xaAcrStAssert(xaSbHasP("rt_acr_monitor", rtSeen), "missing rt_acr_monitor")
+	xaAcrStAssert(xaSbHasP("rt_acr_poll", rtSeen), "missing rt_acr_poll")
+	xaAcrStAssert(xaSbHasP("__acr_b_self", cloSeen), "missing __acr_b_self")
+	xaAcrStAssert(xaSbHasP("__acr_b_spawn", cloSeen), "missing __acr_b_spawn")
+	xaAcrStAssert(xaSbHasP("__acr_b_send", cloSeen), "missing __acr_b_send")
+	xaAcrStAssert(xaSbHasP("__acr_b_recv", cloSeen), "missing __acr_b_recv")
+	xaAcrStAssert(xaSbHasP("__acr_b_recv_timeout", cloSeen), "missing __acr_b_recv_timeout")
+	xaAcrStAssert(xaSbHasP("__acr_b_monitor", cloSeen), "missing __acr_b_monitor")
+	cv := xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, 0, 0)
+	s1O2 := xaAirM4bStage1User(forms, "all", true, nil, true)
+	preO2 := xaAcrAuditAndRewriteMod(nth(4, s1O2), nth(2, s1O2), nth(6, s1O2), true)
+	cvO2 := xaAcrStCompileAndVerify(
+		xaAirModFuncs(nth(0, preO2)),
+		xaAcrStAddAcrBclos(nth(1, s1O2)),
+		nth(3, s1O2),
+		nth(2, s1O2),
+		0,
+		0,
+	)
+	xaAcrStAssert((alHead(cvO2) > 0), "-O2 compile-and-verify returned 0 funcs")
+	{
+		ptrFn := xaAirOptRebuildFn(
+			xaAirMkFn(
+				"ptr_hdr_bad",
+				[]any{[]any{"p", "ptr", nil}},
+				[]any{"val"},
+				0,
+				0,
+				nil,
+				nil,
+				nil,
+				nil,
+				nil,
+			),
+			xaAirListToVec(
+				[]any{
+					xaAirMkBlk(
+						0,
+						"entry",
+						[]any{[]any{"p", "ptr", nil}},
+						[]any{},
+						xaAirMkTerm(
+							"jump",
+							[]any{[]any{alSym("blk-ref"), "hdr", []any{[]any{alSym("var"), "p"}}}},
+							nil,
+							nil,
+						),
+						nil,
+					),
+					xaAirMkBlk(
+						1,
+						"hdr",
+						[]any{[]any{"q", "ptr", nil}},
+						[]any{},
+						xaAirMkTerm(
+							"jump",
+							[]any{[]any{alSym("blk-ref"), "hdr", []any{[]any{alSym("var"), "q"}}}},
+							nil,
+							nil,
+						),
+						nil,
+					),
+				},
+			),
+		)
+		ptrMod := xaAirMkMod("ptr_bad", nil, []any{ptrFn}, nil)
+		ptrR := xaTry(
+			func() any {
+				return xaAcrAuditAndRewriteMod(ptrMod, nil, nil, true)
+			},
+		)
+		xaAcrStAssert(
+			alEq(alAt(ptrR, 0), alSym("err")),
+			"cycle header with raw ptr param was not rejected",
+		)
+	}
+	xaAcrStExpectCfgErr(
+		"poll-free-loop-after-entry",
+		"mut_loop",
+		[]any{
+			[]any{0, "xfn_mut_loop"},
+			[]any{18, 5},
+			[]any{9, "rt_acr_poll"},
+			[]any{0, ".Lhdr"},
+			[]any{12, 7, 8},
+			[]any{10, 7, 0},
+			[]any{5, "ne", ".Lhdr"},
+			[]any{19, 5},
+			[]any{21},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"poll-free-entry-loop",
+		"mut_entry_loop",
+		[]any{[]any{0, "xfn_mut_el"}, []any{12, 7, 8}, []any{5, "ne", "xfn_mut_el"}, []any{21}},
+	)
+	xaAcrStExpectCfgErr(
+		"unpolled-ext-tail-jmp",
+		"mut_tail",
+		[]any{[]any{0, "xfn_mut_tail"}, []any{7, "xfn_other"}},
+	)
+	xaAcrStExpectCfgErr(
+		"unpolled-indirect-jmp-r",
+		"mut_ind",
+		[]any{[]any{0, "xfn_mut_ind"}, []any{2, 11, 10, 4}, []any{60, 11}},
+	)
+	xaAcrStExpectCfgErr(
+		"spoofed-jtbl-clobbered-reg",
+		"mut_spoof",
+		[]any{
+			[]any{0, "xfn_mut_spoof"},
+			[]any{15, 11, "xjtbl_0"},
+			[]any{2, 11, 10, 4},
+			[]any{60, 11},
+			[]any{0, "xjta_0"},
+			[]any{21},
+		},
+	)
+	xaAcrStExpectCfgErr(
+		"backedge-lands-after-poll",
+		"mut_after_poll",
+		[]any{
+			[]any{0, "xfn_mut_ap"},
+			[]any{9, "rt_acr_poll"},
+			[]any{0, ".Lafter"},
+			[]any{11, 7, 8},
+			[]any{7, ".Lafter"},
+		},
+	)
+	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))
+}
+

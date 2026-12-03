@@ -16,7 +16,7 @@ XAO_WORKERS ?= 4
 NO_CACHE ?= 0
 NO_RENDER ?= 0
 RENDER_JOBS ?= 4
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln rt_gc_io.aln rt_num.aln rt_prims.aln rt_actors.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln air_rt.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_opt.aln air_ra.aln be_x64.aln be_a64.aln comp_analysis.aln comp_expr.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -62,7 +62,7 @@ else \
 fi
 endef
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-exp fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-exp test-acr test-acr-a64 bench-acr fuzz verify examples bench update-bench-docs bootstrap assemble air-m2-selftest air-m3-selftest air-m4a-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -329,6 +329,18 @@ test: all
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of exp.path
 test-exp: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_exp_pkg_test.aln all
+
+# Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite
+test-acr: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/run-acr-tests.aln --strict
+
+# Run the opt-in ACR AArch64 compilation & QEMU verification suite
+test-acr-a64: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln
+
+# Run the opt-in ACR vs stock air-m4b head-to-head actor benchmark harness
+bench-acr: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/acr/run_acr_bench.aln
 
 air-m2-selftest: build/alien-compiler build/alien build/alien-air-eval build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_air_m2_selftest.aln

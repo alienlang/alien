@@ -1,6 +1,6 @@
 # Alien Language Guide
 
-[Docs Index](README.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
+[Docs Index](README.md) · [Concurrency Guide](concurrency-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
 This guide covers the complete syntax, type system, uniqueness and arena model, module system, hygienic macros, concurrency primitives, and exact runtime semantics of **Alien**. For per-function signatures and capability tags, see the [API & Builtins Reference](api-reference.md).
 
@@ -45,13 +45,15 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Free Names & Module Template-Time Qualification](#free-names--module-template-time-qualification)
    - [Runtime Splicing, Name Clashes & Expansion Budgets](#runtime-splicing-name-clashes--expansion-budgets)
    - [Post-Expansion Pruning & Cross-Unit `.xao` Macros](#post-expansion-pruning--cross-unit-xao-macros)
-10. [Pure Concurrency & Erlang-Style Actors](#pure-concurrency--erlang-style-actors)
-    - [Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `future`)](#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-future)
+10. [Pure Concurrency & Actors](#pure-concurrency--actors)
+    - [Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `par-run`, `future`)](#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-par-run-future)
     - [Zero-Copy Borrowed `pmap`](#zero-copy-borrowed-pmap)
     - [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks)
-    - [Erlang-Style OS-Thread Actors (`!actors`)](#erlang-style-os-thread-actors-actors)
+    - [Actor Message-Passing Primitives (`!actors`)](#actor-message-passing-primitives-actors)
+    - [Fault Tolerance & Supervision (`lib/acr_supervisor.aln`)](#fault-tolerance--supervision-libacr_supervisoraln)
+    - [Non-Blocking Socket & File I/O under ACR](#non-blocking-socket--file-io-under-acr)
     - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
-    - [Future BEAM-Style Runtime Extension](#future-beam-style-runtime-extension)
+    - [Opt-In M:N Green Actors (ACR: `--acr`)](#opt-in-mn-green-actors-acr---acr)
 11. [Coding Best Practices](#coding-best-practices)
 12. [Detailed Runtime & Parity Semantics](#detailed-runtime--parity-semantics)
     - [Embedded Stdlib Everywhere](#embedded-stdlib-everywhere)
@@ -611,13 +613,13 @@ Every function without capability tags is **pure**. Functions performing side ef
 
 | Function Tag | `--caps` Token | Covers |
 |---|---|---|
-| *(none)* | — | Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`future`, `-O2` CSE/DCE/LICM, and Lean 4 extraction) |
+| *(none)* | - | Pure computation (zero side effects; eligible for `par-let`/`pmap-vec`/`pfold`/`par-run`/`future`, `-O2` CSE/DCE/LICM, and Lean 4 extraction) |
 | `!io` | `io` | `print`, `print-err`, `write-stdout`, `read-line`, `cli-args`, `sys-argv`, `sys-time-ns` |
 | `!fs-ro` | `fs-ro` | Read-only filesystem: `read-file`, `mmap-file`, `sys-stat`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, `sys-readdir` |
 | `!fs` *(or `!fs-rw`)* | `fs`, `fs-rw` | Filesystem writes (`write-file`, `append-file`, `bytes-write-file`, `xa-write-elf-raw`, `sys-mkdir`, `sys-rename`, `sys-unlink`). Note: `!fs` grants both `fs-ro` and `fs-rw`, and `fs-rw` implies `fs-ro`. |
 | `!net` | `net` | TCP actor nodes (`node-listen`, `node-connect`, `make-pid`) and `AF_UNIX` sockets (`unix-*`) |
 | `!exec` | `exec` | Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`) |
-| `!actors` | `actors` | OS-thread actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`) |
+| `!actors` | `actors` | OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_supervisor.aln`) |
 | `!jit` | `jit` | Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`) |
 | `!try` | `try` | Nestable error trapping (`xa-try`; independent of `!jit`; disallowed inside `xa-jit-sandbox*`) |
 | `!dyn` | *(fn-level)* | First-class effectful closures and indirect calls (`funcall`/`apply`) whose target may perform effects |
@@ -776,13 +778,14 @@ Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name 
 
 ---
 
-## Pure Concurrency & Erlang-Style Actors
+<a id="pure-concurrency--erlang-style-actors"></a>
+## Pure Concurrency & Actors
 
-Alien separates **zero-capability deterministic data parallelism** from **explicit `!actors` message-passing concurrency**.
+Alien separates **zero-capability deterministic data parallelism** from **explicit `!actors` message-passing concurrency**, and ships two actor execution models behind the same core message-passing API: stock OS-thread actors by default, and opt-in **ACR (`--acr`)** M:N preemptive green actors. For an end-to-end engineering guide, runnable examples, benchmarks, and guidance on when to pick each model, see the dedicated **[Concurrency Guide](concurrency-guide.md)**.
 
-### Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `future`)
+### Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `par-run`, `future`)
 
-These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure:
+These constructs require **no capability tags** on stock Alien; the compiler statically verifies that their worker expressions/functions are pure:
 
 - **[`(par-let ((x e1) (y e2) ...) body...)`](api-reference.md#zero-capability-pure-concurrency)**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
 - **[`(pmap-vec f v)`](api-reference.md#zero-capability-pure-concurrency)**: Chunked pure parallel map over a vector `v`, returning a new vector.
@@ -792,6 +795,7 @@ These constructs require **no capability tags**; the compiler statically verifie
   - Each chunk is folded left starting from `e` via `(c acc (f x))`.
   - The `K` chunk results are then folded left with `c`.
   - **Determinism guarantee**: The result is bit-for-bit identical across 1 core, 4+ cores, and `alien-eval` for *any* combiner `c`, and equals the plain left fold `c(...c(c(e, f(x0)), f(x1))..., f(xn-1))` whenever `n < 64` or whenever `c` is associative with identity `e`.
+- **`(par-run thunks)`**: Evaluates a list of zero-argument pure thunks in parallel and returns their results in order.
 - **[`(future expr)`](api-reference.md#zero-capability-pure-concurrency) / `(force fut)` / `(futurep v)`**: Lazy/async worker-pool computation (with inline fallback inside sandboxes).
   > **Known caveat**: On the default legacy backend, a `future` dropped without ever being forced (or an errored future, or one shared with another thread) retains its 4 KiB block and result message for the life of the process; forced, unshared futures are freed. The portable runtime reclaims all futures. See [Compiler Internals](internals.md).
 
@@ -810,12 +814,12 @@ Every concurrent task body (`pmap`, `pmap-vec`, `pfold`, `par-let`, and `future`
 - Executing `(return-val ...)` inside a task body **cannot** exit an enclosing `catch-return` outside the task and raises `return-val outside catch-return` in every mode (AOT, JIT, sandbox, and `alien-eval`).
 - The task barrier does **not** count toward the 1,709-level `catch-return` nesting limit.
 
-### Erlang-Style OS-Thread Actors (`!actors`)
+### Actor Message-Passing Primitives (`!actors`)
 
-Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`clone`) actors ([`examples/multicore_actors.aln`](../examples/multicore_actors.aln)):
+Functions tagged `!actors` spawn and communicate with isolated, share-nothing actors ([`examples/multicore_actors.aln`](../examples/multicore_actors.aln)) using the same core primitives on both stock OS-thread actors and ACR `--acr` green actors:
 
-- **Per-actor heaps & stacks**: Each actor runs on its own OS thread with a lean `256 KB` private `gs:` TLS nursery (zero global stop-the-world GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` with backtrace and exit code 1 rather than SIGSEGV; the main thread's stack limit comes from `RLIMIT_STACK`, capped at `1 GiB`).
-- **Lock-free MPSC mailboxes**: [`send`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues into the target's lock-free MPSC mailbox (`lock cmpxchg`/`xchg`); [`recv`](api-reference.md#os-thread-actors--distributed-tcp-nodes) and `(recv-timeout ms)` block via `futex`.
+- **Lifecycle & identity**: [`(spawn fn args)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) creates an isolated actor with a private heap and guarded stack; `(self)` returns the calling actor's `pid`.
+- **Mailboxes & receives**: [`(send pid msg)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) enqueues asynchronously into `pid`'s lock-free MPSC mailbox; [`(recv)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) blocks for the next message; `(recv-timeout ms)` returns `(cons t msg)` or `nil` on timeout.
 - **Selective [`recv-match`](api-reference.md#os-thread-actors--distributed-tcp-nodes)**: Matches messages out of order while preserving unmatched messages in a GC-rooted FIFO stash, supporting ADT/structural patterns, `:when` guards, and monotonic `(:after ms ...)` timeouts:
 
   **Alien:**
@@ -850,18 +854,40 @@ Functions tagged `!actors` can spawn and communicate with isolated OS-thread (`c
   ```
 
   See full rendered Erlang views of the runnable actor demos in [`src_rendered/erlang/examples/multicore_actors.erl`](../src_rendered/erlang/examples/multicore_actors.erl) and [`src_rendered/erlang/examples/tcp_actors.erl`](../src_rendered/erlang/examples/tcp_actors.erl).
-- **Monitoring**: [`(monitor pid)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) notifies the calling actor when `pid` exits.
-- **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across OS threads with zero copies (`eq` preserves pointer identity across fan-out).
-- **Distributed TCP nodes (`!net`)**: [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) and [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) route messages to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure. See [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect) for the full transport security protocol.
+- **Monitoring**: [`(monitor pid)`](api-reference.md#os-thread-actors--distributed-tcp-nodes) delivers a unidirectional `(down pid normal)` or `(down pid error)` notification to the calling actor when `pid` exits.
+- **Zero-copy large binaries**: Immutable strings/binaries `>= 4 KB` sent between actors are promoted once to off-heap atomic ref-counted `SHARED_BIN` buffers and shared across threads with zero copies (`eq` preserves pointer identity across fan-out).
+- **Stock OS-thread actors & distributed TCP nodes (`!net`)**: On stock Alien (default), each actor runs on its own Linux `clone` OS thread with a `256 KB` private `gs:` TLS nursery (zero global STW GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` rather than `SIGSEGV`; the main thread limit comes from `RLIMIT_STACK`, capped at `1 GiB`). Stock builds also support distributed [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) / [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) routing to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure (see [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect)).
+
+### Fault Tolerance & Supervision ([`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln))
+
+When compiling with `--acr --lib-dir lib`, import `(import acr_supervisor)` (or `(import acr_supervisor :as sup)`) for Erlang/OTP-style bidirectional links, exit trapping, explicit exit signals, and restart supervisors:
+
+- **`(link pid)` / `(unlink pid)`**: Establish or remove a bidirectional link; an abnormal exit propagates to linked peers unless they trap exits.
+- **`(trap-exit flag)`**: Enables (`t`) or disables (`nil`) exit trapping on the current actor, delivering exit signals as `(exit from-pid reason)` mailbox messages instead of terminating the actor.
+- **`(exit-actor pid reason)`**: Sends an exit signal (including untrappable `'kill`) to `pid`.
+- **`(start-supervisor strategy child-specs max-restarts)`** and **`(start-supervisor-opts strategy child-specs max-restarts max-seconds)`**: Starts a supervisor actor managing `(list id fn args)` child specs under `'one-for-one`, `'one-for-all`, or `'rest-for-one` restart strategies with a sliding restart-intensity window (`max-restarts` within `max-seconds`; `start-supervisor` defaults to 60 seconds). See [Concurrency Guide: Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees) for protocol messages and full examples.
+
+### Non-Blocking Socket & File I/O under ACR
+
+Under `--acr`, blocking sockets and filesystem builtins never stall scheduler worker threads:
+
+- **IPv4 TCP ([`lib/acr_net.aln`](../lib/acr_net.aln))**: `(import acr_net)` exposes `acr-tcp-listen`, `acr-tcp-accept`, `acr-tcp-connect`, `acr-tcp-read`, `acr-tcp-write`, and `acr-tcp-close`, backed by an owned 4,096-slot handle table, `MSG_NOSIGNAL`, and a single dedicated Linux `epoll` + `eventfd2` reactor OS thread (dual-arch x86-64 and AArch64).
+- **Unix domain sockets (`unix-*`)**: All 8 `AF_UNIX` builtins (`unix-listen`, `unix-connect`, `unix-accept`, `unix-read-line`, `unix-read-line-bounded`, `unix-write`, `unix-write-bounded`, `unix-close`) are multiplexed non-blockingly through the same `epoll` reactor.
+- **Dirty I/O file operations**: `read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-mkdir`, `sys-rename`, and `sys-unlink` park the calling green actor in `ST_WAITING_IO` (state 5) and offload syscalls to a bounded dirty I/O OS thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default 2, range 1..16).
 
 ### Futures & Closures in Actor Messages
 
 - **Futures**: Sending a `future` via `send` or as a `spawn` argument (bare or nested inside a list, vector, or map) is supported **only** on the portable runtime (`--backend air-m4b` and `--target aarch64-linux`). On the default backend and `--backend air` (legacy runtime), it raises `Unserializable message value`. Sending a future to a remote (TCP) PID is rejected on **every** backend.
-- **Closures**: Closures are rejected in both local and remote actor messages on every backend.
+- **Closures**: Closures are rejected in both local and remote actor messages on every backend (including `--acr`).
 
-### Future BEAM-Style Runtime Extension
+### Opt-In M:N Green Actors (ACR: `--acr`)
 
-Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and compute-heavy workloads avoid scheduler and preemption overhead. An opt-in BEAM-style preemptive green-actor runtime (**ACR**, Alien Concurrent Runtime) now exists as a prototype under [`experiments/acr/`](../experiments/acr/README.md) with zero stock cost on default builds (documented in [`docs/ACR.md`](ACR.md)). Because Alien programs already communicate strictly through immutable message-passing primitives (`spawn`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, `self`), existing actor code is designed to run on such a runtime with **no porting required** (see [Compiler Internals: Future Massive-Concurrency Server Runtime](internals.md#future-massive-concurrency-server-runtime)).
+Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and pure fork-join workloads pay zero scheduler or preemption overhead. For high-fanout servers, supervision trees, rapid actor churn, and preemptive fairness across tens to hundreds of thousands of actors, opt into **ACR (Alien Concurrent Runtime)** via `build/alien --acr` (or `--runtime=acr`, supporting both `--target x86-64-linux` and `--target aarch64-linux`):
+
+- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and single-file actor-free programs passed to `--acr` automatically delegate to stock `air-m4b` unless `--no-actor-fastpath` is specified.
+- **Lightweight green actors**: Each ACR actor uses a `64 KB` initial nursery and a `256 KB` guarded stack (`~31.4 KB` resident per actor at 100,000 simultaneously live actors on 4 workers / 5 OS threads), scheduled preemptively by reduction count (`ALIEN_ACR_BUDGET`, default 2000) with zero-syscall context switches (x86-64 `wrgsbase` / AArch64 `x28`), work-stealing with Dekker idle-worker wakeups, and `(stack, TC)` freelist pooling.
+- **Explicit fail-closed rejections under `--acr`**: To prevent silent worker blocking or cross-runtime conflicts, `--acr` rejects `node-listen`, `node-connect`, `xa-jit-call`, `xa-jit-sandbox*`, `future`, `force`, `pmap`, `pmap-vec`, `pfold`, `par-run`, `proc-*`, `sys-exec`, `read-line`, `mmap-file`, `sys-lstat`, `sys-readlink`, `sys-getcwd`, and `sys-readdir` at compile time.
+- **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](ACR.md)** for internal architecture and tuning details.
 
 ---
 

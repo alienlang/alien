@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 441 fns, 0 structs | 174 effectful]
+// [Alien pure view (js) | 448 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1428,7 +1428,7 @@ function xacPrintHelp() {
   print("Usage: alien [options]");
   print("");
   print("Modes:");
-  print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln");
+  print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln");
   print("  --file <path>             Input .aln source file to compile or extract");
   print("  --aln-manifest <path>     Manifest file listing .aln sources to compile");
   print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler");
@@ -1462,6 +1462,11 @@ function xacPrintHelp() {
   print("Backend & Output:");
   print("  --backend <elf|gas|air|air-m4a|air-m4b>");
   print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b");
+  print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)");
+  print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)");
+  print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)");
+  print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
+  print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
   print("  --target <x86-64-linux|aarch64-linux>");
   print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)");
   print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)");
@@ -1594,6 +1599,49 @@ function xacTakeBackend(rest, opts) {
     } else {
       return cons(null, ("invalid --backend value: " + b + " (expected elf, gas, air, air-m4a, or air-m4b)"));
     }
+  }
+}
+
+/** Validate and store a --runtime value ("stock" or "acr") into opts. */
+/** @param {string} val @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
+function xacSetRuntime(val, rest, opts) {
+  if (al_equal(val, "acr")) {
+    return xacParseArgsLoop(rest, mapPut(mapPut(opts, "acr", true), "runtime-set", true));
+  } else if (al_equal(val, "stock")) {
+    return xacParseArgsLoop(rest, mapPut(mapPut(opts, "acr", null), "runtime-set", true));
+  } else {
+    return cons(null, ("invalid --runtime value: " + val + " (expected stock or acr)"));
+  }
+}
+
+/** Consume and validate the --runtime <stock|acr> flag. */
+/** @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
+function xacTakeRuntime(rest, opts) {
+  if ((rest === null)) {
+    return cons(null, "missing value for --runtime (expected stock or acr)");
+  } else {
+    return xacSetRuntime(head(rest), tail(rest), opts);
+  }
+}
+
+/** Validate and store an --acr-workers integer in 1..64 into opts. */
+/** @param {string} raw @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
+function xacSetAcrWorkers(raw, rest, opts) {
+  const val = xacParseUint(raw);
+  if (((val === null) || (val < 1n) || (val > 64n))) {
+    return cons(null, ("invalid --acr-workers value: " + raw + " (expected integer 1..64)"));
+  } else {
+    return xacParseArgsLoop(rest, mapPut(opts, "acr-workers", String(val)));
+  }
+}
+
+/** Consume and validate the --acr-workers <1..64> flag. */
+/** @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
+function xacTakeAcrWorkers(rest, opts) {
+  if ((rest === null)) {
+    return cons(null, "missing integer value for --acr-workers (expected 1..64)");
+  } else {
+    return xacSetAcrWorkers(head(rest), tail(rest), opts);
   }
 }
 
@@ -1874,6 +1922,20 @@ function xacParseArgsLoop(args, opts) {
       return xacTakeCaps(rest, opts);
     } else if (al_equal(a, "--backend")) {
       return xacTakeBackend(rest, opts);
+    } else if (al_equal(a, "--acr")) {
+      return xacParseArgsLoop(rest, mapPut(mapPut(opts, "acr", true), "runtime-set", true));
+    } else if (al_equal(a, "--runtime")) {
+      return xacTakeRuntime(rest, opts);
+    } else if (al_truthy(xacStartsWithP(a, "--runtime="))) {
+      return xacSetRuntime(al_sub(a, 10n, al_len(a)), rest, opts);
+    } else if (al_equal(a, "--acr-coop")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "acr-coop", true));
+    } else if (al_equal(a, "--acr-workers")) {
+      return xacTakeAcrWorkers(rest, opts);
+    } else if (al_truthy(xacStartsWithP(a, "--acr-workers="))) {
+      return xacSetAcrWorkers(al_sub(a, 14n, al_len(a)), rest, opts);
+    } else if (al_equal(a, "--no-actor-fastpath")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "no-actor-fastpath", true));
     } else if (al_equal(a, "--target")) {
       return xacTakeTarget(rest, opts);
     } else if ((al_equal(a, "--bin") || al_equal(a, "--out-elf"))) {
@@ -2054,7 +2116,17 @@ function xacCompilerModules() {
     "xa_be_a64.aln",
     "xa_comp_analysis.aln",
     "xa_comp_expr.aln",
-    "xa_comp_mod.aln"
+    "xa_comp_mod.aln",
+    "xa_acr_driver.aln",
+    "xa_acr_x64_switch.aln",
+    "xa_acr_a64_switch.aln",
+    "xa_acr_links.aln",
+    "xa_acr_runtime.aln",
+    "xa_acr_dirty_io.aln",
+    "xa_acr_reactor.aln",
+    "xa_acr_pass.aln",
+    "xa_acr_compile.aln",
+    "xa_acr_compile_a64.aln"
   ];
 }
 
@@ -3726,7 +3798,12 @@ function xacRunElfCompile(opts, compiler, binPath) {
         : ["--out-elf", binPath]
     );
     const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : tail0);
-    const cmd = (al_truthy(isA64) ? (
+    const cmd = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
+      const coop = opts.get("acr-coop");
+      const o2 = opts.get("o2");
+      const entry = ((al_truthy(isA64) && al_truthy(coop)) ? "xa-acr-compile-a64-elf-coop-packed" : ((al_truthy(isA64) && al_truthy(o2)) ? "xa-acr-compile-a64-elf-o2-packed" : (al_truthy(isA64) ? "xa-acr-compile-a64-elf-packed" : (al_truthy(coop) ? "xa-acr-compile-elf-coop-packed" : (al_truthy(o2) ? "xa-acr-compile-elf-o2-packed" : "xa-acr-compile-elf-packed")))));
+      return append([compiler, "--call", entry], inFlags, tail_2);
+    })() : (al_truthy(isA64) ? (
       (al_truthy(prof) ||
         al_truthy(useFull) ||
         al_truthy(opts.get("no-shake")) ||
@@ -3784,7 +3861,7 @@ function xacRunElfCompile(opts, compiler, binPath) {
       inFlags,
       ["--args", xacElfFullArgs(opts)],
       tail_2
-    ) : append([compiler, "--call", xacSelectElfEntry(opts)], inFlags, tail_2)))))));
+    ) : append([compiler, "--call", xacSelectElfEntry(opts)], inFlags, tail_2))))))));
     return sysExec(cmd, "");
   }
 }
@@ -4054,55 +4131,90 @@ function xacBuildGas(opts, compiler, binPath, t0, emitOk) {
   }
 }
 
-/** Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward. */
+/**
+ * Execute the built binary's --run/--call entrypoint (or direct standalone execution for --acr without --bin),
+ * applying optional ALIEN_ACR_WORKERS and qemu-aarch64 emulation, and cleaning up temporary executables afterward.
+ */
 /** @param {XacOpts} opts @param {string} binPath @param {boolean} tmpBin @param {string} usedBackend @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacRunBuilt(opts, binPath, tmpBin, usedBackend, t0) {
   const runFn = opts.get("run");
-  if ((runFn === null)) {
+  const acrAutoRun = (al_truthy(opts.get("acr")) ? (al_truthy(tmpBin) ? al_bool((runFn === null)) : null) : null);
+  if (((runFn === null) && (!al_truthy(acrAutoRun)))) {
     if (al_truthy(tmpBin)) {
       xacSafeUnlink(binPath);
     }
     return 0n;
   } else {
-    const cmd = xacAppendRunFlags([xacExplicitPath(binPath), "--call", runFn], opts);
-    const ex = sysExec(cmd, "");
-    const rc = nth(0n, ex);
-    const out = nth(1n, ex);
-    const err = nth(2n, ex);
-    const nrc = xacNormRc(rc);
-    if (al_truthy(opts.get("json"))) {
-      if ((rc === 0n)) {
-        print(
-          bytesConcat(
-            [
-              "{\"ok\":true,\"stage\":\"run\",\"bin\":",
-              xacJsonStr((al_truthy(tmpBin) ? "" : binPath)),
-              ",\"backend\":",
-              xacJsonStr(usedBackend),
-              ",\"stdout\":",
-              xacJsonStr(out),
-              ",\"stderr\":",
-              xacJsonStr(err),
-              ",\"rc\":0,\"ms\":",
-              xacFormatMs((sysTimeNs() - t0)),
-              "}"
-            ]
-          )
-        );
-      } else {
-        xacEmitJsonErr("run", xacPickErrMsg(out, err, "program exited with non-zero status"), nrc, t0);
+    const needQemu = (
+      al_truthy(opts.get("acr"))
+        ? (al_truthy(xacA64TargetP(opts)) ? al_bool((!al_truthy(xacJitHostA64P()))) : null)
+        : null
+    );
+    const qbin = (al_truthy(needQemu) ? xacJitFindQemu() : null);
+    if ((al_truthy(needQemu) && (qbin === null))) {
+      if (al_truthy(tmpBin)) {
+        xacSafeUnlink(binPath);
       }
+      return xacErrOpts(opts, "run", "--acr --target aarch64-linux execution requires qemu-aarch64 (not found)", 1n, t0);
     } else {
-      xacForwardIo(out, err);
+      const exePath = (al_truthy(needQemu) ? xacJitAbsComp(binPath) : xacExplicitPath(binPath));
+      const baseCmd = ((runFn === null) ? [exePath] : [exePath, "--call", runFn]);
+      const cmd0 = xacAppendRunFlags(baseCmd, opts);
+      const cmd1 = (al_truthy(needQemu) ? cons(qbin, cmd0) : cmd0);
+      const acrW = opts.get("acr-workers");
+      const cmd = (
+        (!(acrW === null))
+          ? cons(
+            "/bin/sh",
+            cons(
+              "-c",
+              cons(
+                "ALIEN_ACR_WORKERS=\"$1\"; shift; export ALIEN_ACR_WORKERS; exec \"$@\"",
+                cons("alien-acr", cons(acrW, cmd1))
+              )
+            )
+          )
+          : cmd1
+      );
+      const ex = sysExec(cmd, "");
+      const rc = nth(0n, ex);
+      const out = nth(1n, ex);
+      const err = nth(2n, ex);
+      const nrc = xacNormRc(rc);
+      if (al_truthy(opts.get("json"))) {
+        if ((rc === 0n)) {
+          print(
+            bytesConcat(
+              [
+                "{\"ok\":true,\"stage\":\"run\",\"bin\":",
+                xacJsonStr((al_truthy(tmpBin) ? "" : binPath)),
+                ",\"backend\":",
+                xacJsonStr(usedBackend),
+                ",\"stdout\":",
+                xacJsonStr(out),
+                ",\"stderr\":",
+                xacJsonStr(err),
+                ",\"rc\":0,\"ms\":",
+                xacFormatMs((sysTimeNs() - t0)),
+                "}"
+              ]
+            )
+          );
+        } else {
+          xacEmitJsonErr("run", xacPickErrMsg(out, err, "program exited with non-zero status"), nrc, t0);
+        }
+      } else {
+        xacForwardIo(out, err);
+      }
+      if (al_truthy(tmpBin)) {
+        xacSafeUnlink(binPath);
+      }
+      return nrc;
     }
-    if (al_truthy(tmpBin)) {
-      xacSafeUnlink(binPath);
-    }
-    return nrc;
   }
 }
 
-/** Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it. */
+/** Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it. */
 /** @param {XacOpts} opts @param {string} compiler @param {string} selfDir @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDoCompileWith(opts, compiler, selfDir, t0) {
   const destination = opts.get("bin");
@@ -4110,14 +4222,22 @@ function xacDoCompileWith(opts, compiler, selfDir, t0) {
   return xacLetOkWith(e(xacErrOpts(opts, "compile", e, 1n, t0)), (tmpDir((al_truthy(xaoDestination) ? cons(true, null) : xacBuildStagingDir(destination))))(), (() => {
     const staged = (al_truthy(xaoDestination) ? xaoDestination : xacPathJoin(tmpDir, "out_bin"));
     const fastStaged = (al_truthy(tmpDir) ? xacPathJoin(tmpDir, "out_fast") : null);
-    const emitOk = (al_bool((opts.get("json") === null)) || al_bool((opts.get("run") === null)));
-    const res = (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? (al_equal(opts.get("backend"), "gas") ? cons(
+    const willRun = (
+      (!(opts.get("run") === null))
+        ? true
+        : (al_truthy(opts.get("acr")) ? al_bool((destination === null)) : null)
+    );
+    const emitOk = (al_truthy(opts.get("json")) ? al_bool((!al_truthy(willRun))) : ((al_truthy(opts.get("acr")) && (destination === null)) ? null : true));
+    const res = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
+      const bname = (al_truthy(xacA64TargetP(opts)) ? "acr-a64" : "acr");
+      return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
+    })() : (al_truthy(opts.get("xao-cache")) ? cons(xacBuildXao(opts, compiler, selfDir, staged, t0, emitOk), "xao") : (al_truthy(xacA64TargetP(opts)) ? (al_equal(opts.get("backend"), "gas") ? cons(
       xacErrOpts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1n, t0),
       "air-a64"
     ) : cons(xacBuildElfAs(opts, compiler, staged, "air-a64", t0, emitOk), "air-a64")) : (al_equal(opts.get("backend"), "gas") ? cons(xacBuildGas(opts, compiler, staged, t0, emitOk), "gas") : ((al_truthy(xacFastEligibleP(opts)) && al_truthy(xacTryBuildFast(opts, compiler, fastStaged))) ? cons(xacFinishBuild(opts, fastStaged, "daemon", "", t0, emitOk), "daemon") : (() => {
       const bname = opts.get("backend");
       return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
-    })()))));
+    })())))));
     const brc = head(res);
     const usedBackend = tail(res);
     const runPath = (al_truthy(destination) ? destination : (al_equal(usedBackend, "daemon") ? fastStaged : staged));
@@ -4484,13 +4604,84 @@ function xacEnsureBundleCached(xaoDir, bundleSrc) {
   }
 }
 
+/** Return true iff source text src contains none of the conservative actor/import/socket needles. */
+/** @param {string} src @param {XacStrList} needles @returns {boolean} */
+function xacAcrNoNeedlesP(src, needles) {
+  if ((needles === null)) {
+    return true;
+  } else if ((stringFind(src, head(needles), 0n) >= 0n)) {
+    return null;
+  } else {
+    return xacAcrNoNeedlesP(src, tail(needles));
+  }
+}
+
+/** Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr. */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
+function xacAcrSourceActorFreeP(path) {
+  const r = xaTry(
+    (() => {
+      return readFile(path);
+    })
+  );
+  if ((!(al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    return xacAcrNoNeedlesP(al_at(r, 1n), [
+      "(import",
+      "(load",
+      "(include",
+      "(require",
+      "spawn",
+      "self",
+      "send",
+      "recv",
+      "receive",
+      "monitor",
+      "!actors",
+      "supervisor",
+      "link",
+      "unlink",
+      "trap-exit",
+      "exit-actor",
+      "epoll",
+      "__acr",
+      "acr-",
+      "unix-",
+      "node-",
+      "future",
+      "pmap",
+      "pfold",
+      "par-run"
+    ]);
+  }
+}
+
 /** Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes. */
 /** @param {XacOpts} opts @param {string} fileP @param {string} compiler @param {string} selfDir @param {bigint} t0 @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDoCompileFile(opts, fileP, compiler, selfDir, t0) {
+  const acrFp = (
+    al_truthy(opts.get("acr"))
+      ? (
+        (opts.get("acr-coop") === null)
+          ? (
+            (opts.get("acr-workers") === null)
+              ? (
+                (opts.get("no-actor-fastpath") === null)
+                  ? ((!al_truthy(xacA64TargetP(opts))) ? xacAcrSourceActorFreeP(fileP) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const opts0 = (al_truthy(acrFp) ? mapPut(mapPut(opts, "acr-fastpath", true), "backend", "air-m4b") : opts);
   const effOpts = (
-    (al_truthy(opts.get("auto-xao")) && (opts.get("xao-cache") === null))
-      ? mapPut(opts, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache"))
-      : opts
+    (al_truthy(opts0.get("auto-xao")) && (opts0.get("xao-cache") === null))
+      ? mapPut(opts0, "xao-cache", xacPathJoin(xacDirname(fileP), ".alien_xao_cache"))
+      : opts0
   );
   const xaoDir = effOpts.get("xao-cache");
   const useXao = (al_bool((!(xaoDir === null))) && al_bool((effOpts.get("opt") === null)));
@@ -9634,6 +9825,54 @@ function xacReaderSelfTest() {
   }
 }
 
+/** Reject invalid --acr option combinations and ACR-only flags used without --acr. */
+/** @param {XacOpts} opts @returns {unknown} */
+function xacAcrConflictErr(opts) {
+  if ((opts.get("acr") === null)) {
+    if (al_truthy(opts.get("acr-coop"))) {
+      return cons("cli", "--acr-coop requires --acr (or --runtime acr)");
+    } else if ((!(opts.get("acr-workers") === null))) {
+      return cons("cli", "--acr-workers requires --acr (or --runtime acr)");
+    } else if (al_truthy(opts.get("no-actor-fastpath"))) {
+      return cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)");
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2")))) {
+    return cons("compile", "--acr-coop cannot be combined with -O2");
+  } else if ((!(opts.get("jit-aln") === null))) {
+    return cons("cli", "--acr cannot be combined with --jit-aln");
+  } else if ((al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit")))) {
+    return cons("cli", "--acr cannot be combined with --sandbox or --safe-jit");
+  } else if ((al_truthy(opts.get("backend-set")) && (!(al_equal(opts.get("backend"), "air-m4b"))))) {
+    return cons("compile", ("--acr does not support --backend " + opts.get("backend")));
+  } else if (al_truthy(opts.get("fast"))) {
+    return cons("compile", "--acr cannot be combined with --fast");
+  } else if ((al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao")))) {
+    return cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao");
+  } else if ((!(opts.get("eval-fast") === null))) {
+    return cons("cli", "--acr cannot be combined with --eval-fast");
+  } else if ((al_truthy(opts.get("compile-daemon")) ||
+    al_truthy(opts.get("daemon-start")) ||
+    al_truthy(opts.get("daemon-stop")) ||
+    al_truthy(opts.get("daemon-status")))) {
+    return cons("cli", "--acr cannot be combined with daemon modes");
+  } else if ((al_truthy(opts.get("verify")) ||
+    al_truthy(opts.get("verify-native")) ||
+    al_truthy(opts.get("lean")) ||
+    (!(opts.get("render") === null)) ||
+    al_truthy(opts.get("fmt")) ||
+    al_truthy(opts.get("expand-macros")) ||
+    al_truthy(opts.get("emit-air")) ||
+    al_truthy(opts.get("emit-air-l")) ||
+    (!(opts.get("setup-git-diff") === null)) ||
+    al_truthy(opts.get("reader-self-test")))) {
+    return cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)");
+  } else {
+    return null;
+  }
+}
+
 /** Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes. */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacNoTypecheckConflictErr(opts) {
@@ -9700,7 +9939,7 @@ function xaCliMain() {
         } else {
           return cons("verify-native", ce);
         }
-      })() : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
+      })() : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
         const ce = xacFmtConflictErr(opts0);
         if ((ce === null)) {
           return null;
@@ -9721,7 +9960,7 @@ function xaCliMain() {
         } else {
           return cons((al_truthy(opts0.get("emit-air-l")) ? "emit-air-l" : "emit-air"), ce);
         }
-      })() : null))))))));
+      })() : null)))))))));
       if ((!(preErr === null))) {
         return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
       } else {

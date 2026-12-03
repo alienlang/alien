@@ -24,7 +24,7 @@ Alien compiles pure S-expression ASTs directly into standalone, static, zero-lib
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed**: Compiles **5.7x–13.8x faster** than C `-O2` / Rust `-O` (~596 ms cold, ~29 ms warm daemon); in steady-state runtime, `-O2` beats `rustc -O` by up to **1.62x**, Go by up to **1.71x**, and `gcc -O2` by **5.1x** on AVX2 SIMD ([benchmarks](#benchmarks-at-a-glance)).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
-- **Unified Concurrency & Distribution**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-future) and [Erlang-style local or networked actors](docs/language-guide.md#erlang-style-os-thread-actors-actors) under one message-passing model, eliminating locks, data races, and separate RPC layers.
+- **Unified Concurrency & Opt-In Green Actors (`--acr`)**: Strict immutability unifies [zero-copy multicore parallelism](docs/language-guide.md#zero-capability-pure-fork-join-par-let-pmap-vec-pfold-future) (`par-let`/`pmap`/`pfold`), [Erlang-style local/distributed OS-thread actors](docs/language-guide.md#actor-message-passing-primitives-actors), and the first-party opt-in **ACR** (`--acr`) M:N preemptive green-actor runtime (supervision trees, non-blocking `epoll` TCP/Unix sockets, dirty file I/O, 100k+ live actors on x86-64 & AArch64 with zero stock overhead; [Concurrency Guide](docs/concurrency-guide.md)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
 - **Lowest Agent Token Cost**: Most compact of all 6 benchmarked languages, using **1.5x–1.9x fewer LLM tokens** than Go, Rust, and C11 (and fewer than Python) with zero ownership boilerplate ([charts](#verifiability--token-efficiency)).
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
@@ -377,7 +377,13 @@ main() ->
 ```bash
 build/alien --file actors.aln --run main
 # => 369
+
+# Or run the same actors on the opt-in ACR M:N preemptive green-actor runtime
+build/alien --acr --file actors.aln --run main
+# => 369
 ```
+
+For massive concurrency (hundreds to 100k+ live actors), supervision trees ([`lib/acr_supervisor.aln`](lib/acr_supervisor.aln)), and non-blocking `epoll` TCP/Unix networking ([`lib/acr_net.aln`](lib/acr_net.aln), `unix-*`), pass `--acr` (zero overhead on default stock builds). See the **[Concurrency Guide](docs/concurrency-guide.md)** for full examples, benchmarks, and guidance on when to pick pure fork-join, stock OS threads, or ACR.
 
 > **Shorter with hygienic macros (token efficiency):** Because Alien compiles pure S-expressions with staged hygienic [`defmacro`](docs/language-guide.md#staged-hygienic-macros-defmacro) (`var#` auto-gensyms prevent variable capture), recurring concurrency patterns collapse into reusable one-liners with zero runtime overhead. A single 2-worker example does not save many tokens on its own, but `await-sum` is a generic macro that scales to arbitrarily many workers or repetitive spawn/receive patterns across a codebase without repeating `spawn` or `recv-match`:
 >
@@ -423,6 +429,7 @@ On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/
 make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3) + all 14 native tools
 make examples     # Compile & run all runnable examples
 make test         # Run all 24 test phases + tool self-tests (zero Python)
+make test-acr     # Run x86-64 ACR green-actor suite (65/65); make test-acr-a64 for AArch64 QEMU
 make check        # Full gate: test + examples + verify (Lean 4 proofs)
 ```
 
@@ -455,6 +462,9 @@ build/alien-link --manifest app.manifest --out-elf build/app \
 
 # Cross-compile to Linux AArch64 via portable AIR
 build/alien --target aarch64-linux --file app.aln --out-elf build/app_arm64
+
+# Compile & run on the opt-in ACR M:N green-actor runtime (x86-64 or AArch64)
+build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file server.aln --run main
 ```
 
 > **Dependencies**: Compiled binaries and the compiler itself need only the Linux kernel; the day-to-day toolchain also assumes a POSIX shell and standard coreutils/findutils. Exactly two tasks need external tools: the one-time cold `make bootstrap` needs a C11 compiler + `libm`, and `make verify` needs only `lean` (zero `python3`; failing closed if `lean` is missing). Run [`./scripts/setup-deps.sh`](scripts/setup-deps.sh) `--check` to inspect optional cross-check tools (`as`/`ld`, `objdump`, `node`, `gcc`, `rustc`, `lean`). See [CLI & Tooling: Dependencies](docs/cli-and-tooling.md#2-dependencies--optional-tools) for the full matrix.
@@ -507,25 +517,26 @@ For full 6-language steady-state, verification-surface, token, and binary-footpr
 |---|---|
 | **[Documentation Index](docs/README.md)** | Overview and navigation map for all Alien docs |
 | **[Language Guide](docs/language-guide.md)** | Syntax, reader rules, parameterized containers & Haskell-style gradual typing (`(vec T)`, `(def (swap a b) ...)`, `(fn ...)`, `type`, `newtype`, `do-with`), ADTs & `match`, 3-layer error handling, `!unique` & [`with-arena`](docs/language-guide.md#scoped-pure-bump-arenas-with-arena), modules, hygienic macros, concurrency/actors, exact parity semantics (floats, tail calls, `map-keys`), and **[Coding Best Practices](docs/language-guide.md#coding-best-practices)** |
+| **[Concurrency Guide](docs/concurrency-guide.md)** | Practical guide (for humans & coding agents) to pure fork-join (`par-let`, `pmap`, `pfold`, `future`), stock OS-thread actors, and opt-in **ACR (`--acr`)** M:N green actors (`acr_supervisor`, `acr_net`, non-blocking `unix-*`, dirty I/O, head-to-head benchmarks, and when to use or skip ACR) |
+| **[ACR Runtime Reference](docs/ACR.md)** | Architecture and tuning reference for `--acr` (`src/xa_acr_*.aln`, x86-64 `FSGSBASE` / AArch64 `x28`, work-stealing, `(stack, TC)` pooling, dirty I/O pool, dual-arch `epoll` reactor, AIR-L preemption pass & post-RA CFG verifier, `ALIEN_ACR_*` env vars, x86-64 & AArch64 benchmarks) |
 | **[API & Builtins Reference](docs/api-reference.md)** | Complete reference for canonical builtins, 12 embedded stdlib functions (6 `pvec-*` + 6 safe lookup/parse helpers), 1-token polymorphic ops, HAMT/`pvec`/SIMD vectors, crypto, JIT/sandbox, Linux syscalls, [`lib/macros.aln`](lib/macros.aln) (`16` macros), [`lib/result.aln`](lib/result.aln) / [`lib/result_io.aln`](lib/result_io.aln), and [`lib/exp/`](lib/exp/SCRIPTING.md) |
 | **[CLI & Tooling](docs/cli-and-tooling.md)** | Execution & Checking Tradeoff Continuum, `--no-typecheck`, `alien` CLI modes, compiled-binary runtime flags, warm `AF_UNIX` daemon, `alien-link` `.xao` builds, `--render` & Git diffs, `alien-fmt` macro discovery, build targets & dependencies |
 | **[Verification & Security](docs/verification-and-security.md)** | Contracts & refinements, Lean 4 extraction & model-fidelity policy, native certifying verifier (`--verify-native`), proof-carrying E-graph optimizer, capabilities, W^X + `seccomp-bpf` sandboxing & authenticated TCP actors |
-| **[Compiler Internals & Known Issues](docs/internals.md)** | 23-module compiler layout, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable [`xa-try`](docs/api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) runtime internals, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
+| **[Compiler Internals & Known Issues](docs/internals.md)** | 33-module compiler layout, typechecker & frontend pipeline, `-O1`/`-O2` pass inventory, adaptive GC & symtab, nestable [`xa-try`](docs/api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) runtime internals, extended performance table, **Alien-S** unsafe runtime dialect, and current known issues / AIR roadmap |
 | **[AIR Design Spec](docs/AIR.md)** | Target-neutral Alien Intermediate Representation (`x86-64` & `aarch64`) design document |
-| **[Alien Concurrent Runtime (ACR)](docs/ACR.md)** | Opt-in M:N preemptive green-actor runtime (`experiments/acr/`) with zero stock cost, isolated actor heaps, link/supervisor fault handling, nonblocking dirty I/O, and benchmarks |
 | **[Benchmarks & Charts](docs/benchmarks.md)** | Auto-updated SVG benchmark charts, 6-language & Lean 4 tables, token efficiency, SIMD/FBIP/daemon numbers, and reproduction commands (full methodology in [`bench/BENCHMARK.md`](bench/BENCHMARK.md)) |
 
 ---
 
 ## Repository Layout
 
-- [`src/`](src/): 23 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 33 modular Alien compiler sources (legacy x86-64 IR/runtime, stdlib, portable AIR IR/runtime/optimizer/regalloc, x86-64 & AArch64 backends, frontend, and opt-in ACR `xa_acr_*.aln` modules) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
 - [`tools/`](tools/): 14 self-hosted native tools ([`alien`](tools/xa_cli.aln), [`alien-link`](tools/xa_xao_linker.aln), [`alien-opt`](tools/xa_opt.aln), [`alien-lean`](tools/xa_lean.aln), [`alien-verify`](tools/xa_verify.aln), [`alien-fmt`](tools/xa_fmt.aln), [`alien-ir-verify`](tools/xa_ir_verify.aln), [`alien-render`](tools/xa_render.aln), [`alien-eval`](tools/xa_eval_ext.aln), [`alien-air-eval`](tools/xa_air_eval.aln), [`alien-fuzz`](tools/xa_fuzz.aln), [`alien-test`](tools/xa_self_test.aln), [`alien-run`](tools/xa_run.aln), [`alien-runner`](tools/xa_run_tests.aln)).
-- [`lib/`](lib/): Standard pure, hygienic libraries: [`macros.aln`](lib/macros.aln) (`16` macros: [`when`](lib/macros.aln#L322), [`unless`](lib/macros.aln#L326), [`if-let`](lib/macros.aln#L331), [`when-let`](lib/macros.aln#L342), [`->`](lib/macros.aln#L349), [`doto`](lib/macros.aln#L353), [`let-ok`](lib/macros.aln#L361), [`cond-let`](lib/macros.aln#L368), [`some->`](lib/macros.aln#L372), [`as->`](lib/macros.aln#L378), [`cond->`](lib/macros.aln#L390), [`and-let*`](lib/macros.aln#L407), [`let-result`](lib/macros.aln#L417), [`let-some`](lib/macros.aln#L423), [`newtype`](lib/macros.aln#L429), [`do-with`](lib/macros.aln#L450)), pure [`result.aln`](lib/result.aln) ([`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions [`exp.str`](lib/exp/str.aln), [`exp.sjson`](lib/exp/sjson.aln), [`exp.cli`](lib/exp/cli.aln), [`exp.sh`](lib/exp/sh.aln), [`exp.bench`](lib/exp/bench.aln), [`exp.testkit`](lib/exp/testkit.aln); see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
+- [`lib/`](lib/): Standard libraries: pure hygienic [`macros.aln`](lib/macros.aln) (`16` macros: [`when`](lib/macros.aln#L322), [`unless`](lib/macros.aln#L326), [`if-let`](lib/macros.aln#L331), [`when-let`](lib/macros.aln#L342), [`->`](lib/macros.aln#L349), [`doto`](lib/macros.aln#L353), [`let-ok`](lib/macros.aln#L361), [`cond-let`](lib/macros.aln#L368), [`some->`](lib/macros.aln#L372), [`as->`](lib/macros.aln#L378), [`cond->`](lib/macros.aln#L390), [`and-let*`](lib/macros.aln#L407), [`let-result`](lib/macros.aln#L417), [`let-some`](lib/macros.aln#L423), [`newtype`](lib/macros.aln#L429), [`do-with`](lib/macros.aln#L450)), pure [`result.aln`](lib/result.aln) ([`Option`](lib/result.aln#L19)/[`Result`](lib/result.aln#L22) + combinators & safe lookups), effectful [`result_io.aln`](lib/result_io.aln) (`!try`/`!fs`/`!exec` wrappers), ACR green-actor standard libraries [`acr_supervisor.aln`](lib/acr_supervisor.aln) (links, `trap-exit`, `one-for-one`/`one-for-all`/`rest-for-one` supervisors with sliding intensity windows) and [`acr_net.aln`](lib/acr_net.aln) (non-blocking `epoll` IPv4 TCP sockets), and opt-in experimental modules under [`lib/exp/`](lib/exp/README.md) (JSON/path/JSONL/confinement/SSE/JSON-RPC plus scripting extensions [`exp.str`](lib/exp/str.aln), [`exp.sjson`](lib/exp/sjson.aln), [`exp.cli`](lib/exp/cli.aln), [`exp.sh`](lib/exp/sh.aln), [`exp.bench`](lib/exp/bench.aln), [`exp.testkit`](lib/exp/testkit.aln); see [`lib/exp/SCRIPTING.md`](lib/exp/SCRIPTING.md)).
 - [`examples/`](examples/): 5 runnable demos ([`hello_pure.aln`](examples/hello_pure.aln), [`macros_demo.aln`](examples/macros_demo.aln), [`multicore_actors.aln`](examples/multicore_actors.aln), [`tcp_actors.aln`](examples/tcp_actors.aln), [`remote_jit_tcp.aln`](examples/remote_jit_tcp.aln)).
 - [`src_rendered/`](src_rendered/): Auto-generated multi-language views ([`py/`](src_rendered/py/), [`js/`](src_rendered/js/), [`ts/`](src_rendered/ts/), [`rust/`](src_rendered/rust/), [`go/`](src_rendered/go/), [`erlang/`](src_rendered/erlang/)) of all modular Alien sources, incrementally kept up to date by `make all` / `make render-src`.
-- [`docs/`](docs/): User guides, API reference, verification & security specs, compiler internals, AIR design, ACR runtime, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
-- [`bench/`](bench/): 6-language Mini-Alien benchmark suite (`make bench`) and Workload 5 Lean 4 verification suite ([`bench/verify/`](bench/verify/), `make verify`).
+- [`docs/`](docs/): User guides, Concurrency Guide, API reference, verification & security specs, compiler internals, AIR design, ACR runtime reference, and brand/benchmark assets ([`docs/assets/`](docs/assets/)).
+- [`bench/`](bench/): 6-language Mini-Alien benchmark suite (`make bench`), ACR vs. stock actor benchmarks ([`bench/acr/`](bench/acr/), `make bench-acr`), and Workload 5 Lean 4 verification suite ([`bench/verify/`](bench/verify/), `make verify`).
 - [`tests/regress/`](tests/regress/README): Regression test corpus executed by the 24-phase `alien-test` suite.
 - [`bootstrap/`](bootstrap/): Minimal Stage-0 C11 bootstrapper used once on a host with no prebuilt compiler binary.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, branch/worktree workflow, coding best practices, documentation routing, and adversarial review policy.

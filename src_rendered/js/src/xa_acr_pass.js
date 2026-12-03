@@ -1,0 +1,1965 @@
+// [Alien pure view (js) | 63 fns, 0 structs | 3 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Return t iff string s begins with prefix pfx. */
+// local
+function xaAcrPStartsWithP(s, pfx) {
+  return (
+    stringp(s)
+      ? (() => {
+        const np = al_len(pfx);
+        return (al_bool((al_len(s) >= np)) && al_equal(al_sub(s, 0n, np), pfx));
+      })()
+      : null
+  );
+}
+
+/** Return t iff string s ends with suffix sfx. */
+// local
+function xaAcrPEndsWithP(s, sfx) {
+  return (
+    stringp(s)
+      ? (() => {
+        const ns = al_len(s);
+        const nx = al_len(sfx);
+        return (al_bool((ns >= nx)) && al_equal(al_sub(s, al_wrap((ns - nx)), ns), sfx));
+      })()
+      : null
+  );
+}
+
+/** Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil. */
+// local
+function xaAcrPRewriteLinkHook(nm) {
+  if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_link"))) {
+    return "rt_acr_link";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_unlink"))) {
+    return "rt_acr_unlink";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_trap_exit"))) {
+    return "rt_acr_trap_exit";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_exit_signal"))) {
+    return "rt_acr_exit_signal";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_epoll_wait_fd"))) {
+    return "rt_acr_epoll_wait_fd";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_listen"))) {
+    return "rt_acr_tcp_listen";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_accept"))) {
+    return "rt_acr_tcp_accept";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_connect"))) {
+    return "rt_acr_tcp_connect";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_read"))) {
+    return "rt_acr_tcp_read";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_write"))) {
+    return "rt_acr_tcp_write";
+  } else if (al_truthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_close"))) {
+    return "rt_acr_tcp_close";
+  } else {
+    return null;
+  }
+}
+
+/** Strip the internal __xa_b_ builtin-alias prefix when present. */
+// local
+function xaAcrPStripBPfx(nm) {
+  if ((stringp(nm) && (al_len(nm) >= 7n) && al_equal(al_sub(nm, 0n, 7n), "__xa_b_"))) {
+    return al_sub(nm, 7n, al_len(nm));
+  } else {
+    return nm;
+  }
+}
+
+/** Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime. */
+// local
+function xaAcrPForbiddenRtP(nm) {
+  return (
+    al_equal(nm, "rt_b_node_listen") ||
+    (
+      al_equal(nm, "rt_b_node_connect") ||
+      (
+        al_equal(nm, "rt_b_xa_jit_call") ||
+        (
+          al_equal(nm, "rt_b_xa_jit_sandbox") ||
+          (
+            al_equal(nm, "rt_b_xa_jit_sandbox_stats") ||
+            (
+              al_equal(nm, "rt_b_xa_jit_sandbox_isolated") ||
+              (
+                al_equal(nm, "rt_b_future") ||
+                (
+                  al_equal(nm, "rt_b_force") ||
+                  (
+                    al_equal(nm, "rt_b_pmap") ||
+                    (
+                      al_equal(nm, "rt_b_pmap_vec") ||
+                      (
+                        al_equal(nm, "rt_b_pfold") ||
+                        (
+                          al_equal(nm, "rt_b_par_run") ||
+                          (
+                            al_equal(nm, "rt_b_proc_spawn") ||
+                            (
+                              al_equal(nm, "rt_b_proc_write") ||
+                              (
+                                al_equal(nm, "rt_b_proc_read_line") ||
+                                (
+                                  al_equal(nm, "rt_b_proc_wait") ||
+                                  (
+                                    al_equal(nm, "rt_b_sys_exec") ||
+                                    (
+                                      al_equal(nm, "rt_b_read_line") ||
+                                      (
+                                        al_equal(nm, "rt_b_mmap_file") ||
+                                        (
+                                          al_equal(nm, "rt_b_sys_lstat") ||
+                                          (
+                                            al_equal(nm, "rt_b_sys_readlink") ||
+                                            (al_equal(nm, "rt_b_sys_getcwd") || al_equal(nm, "rt_b_sys_readdir"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime. */
+// local
+function xaAcrPForbiddenCloP(lbl) {
+  return (
+    al_equal(lbl, "rt_clo_node_listen") ||
+    (
+      al_equal(lbl, "rt_clo_node_connect") ||
+      (
+        al_equal(lbl, "rt_clo_xa_jit_call") ||
+        (
+          al_equal(lbl, "rt_clo_xa_jit_sandbox") ||
+          (
+            al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") ||
+            (
+              al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") ||
+              (
+                al_equal(lbl, "rt_clo_future") ||
+                (
+                  al_equal(lbl, "rt_clo_force") ||
+                  (
+                    al_equal(lbl, "rt_clo_pmap") ||
+                    (
+                      al_equal(lbl, "rt_clo_pmap_vec") ||
+                      (
+                        al_equal(lbl, "rt_clo_pfold") ||
+                        (
+                          al_equal(lbl, "rt_clo_par_run") ||
+                          (
+                            al_equal(lbl, "rt_clo_proc_spawn") ||
+                            (
+                              al_equal(lbl, "rt_clo_proc_write") ||
+                              (
+                                al_equal(lbl, "rt_clo_proc_read_line") ||
+                                (
+                                  al_equal(lbl, "rt_clo_proc_wait") ||
+                                  (
+                                    al_equal(lbl, "rt_clo_sys_exec") ||
+                                    (
+                                      al_equal(lbl, "rt_clo_read_line") ||
+                                      (
+                                        al_equal(lbl, "rt_clo_mmap_file") ||
+                                        (
+                                          al_equal(lbl, "rt_clo_sys_lstat") ||
+                                          (
+                                            al_equal(lbl, "rt_clo_sys_readlink") ||
+                                            (al_equal(lbl, "rt_clo_sys_getcwd") || al_equal(lbl, "rt_clo_sys_readdir"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR. */
+// local
+function xaAcrPForbiddenBareP(nm) {
+  return (
+    al_equal(nm, "node-listen") ||
+    (
+      al_equal(nm, "node-connect") ||
+      (
+        al_equal(nm, "xa-jit-call") ||
+        (
+          al_equal(nm, "xa-jit-sandbox") ||
+          (
+            al_equal(nm, "xa-jit-sandbox-stats") ||
+            (
+              al_equal(nm, "xa-jit-sandbox-isolated") ||
+              (
+                al_equal(nm, "future") ||
+                (
+                  al_equal(nm, "__xa_future") ||
+                  (
+                    al_equal(nm, "force") ||
+                    (
+                      al_equal(nm, "pmap") ||
+                      (
+                        al_equal(nm, "pmap-vec") ||
+                        (
+                          al_equal(nm, "pfold") ||
+                          (
+                            al_equal(nm, "par-run") ||
+                            (
+                              al_equal(nm, "__xa_par_run") ||
+                              (
+                                al_equal(nm, "proc-spawn") ||
+                                (
+                                  al_equal(nm, "proc-write") ||
+                                  (
+                                    al_equal(nm, "proc-read-line") ||
+                                    (
+                                      al_equal(nm, "proc-wait") ||
+                                      (
+                                        al_equal(nm, "sys-exec") ||
+                                        (
+                                          al_equal(nm, "read-line") ||
+                                          (
+                                            al_equal(nm, "mmap-file") ||
+                                            (
+                                              al_equal(nm, "sys-lstat") ||
+                                              (al_equal(nm, "sys-readlink") || (al_equal(nm, "sys-getcwd") || al_equal(nm, "sys-readdir")))
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label. */
+// local
+function xaAcrPForbiddenSymP(nm) {
+  return (stringp(nm) ? al_or(xaAcrPForbiddenRtP(nm), () => xaAcrPForbiddenCloP(nm)) : null);
+}
+
+/** Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil. */
+// local
+function xaAcrPRewriteActorRt(nm) {
+  if (al_equal(nm, "rt_b_self")) {
+    return "rt_acr_self";
+  } else if (al_equal(nm, "rt_b_spawn")) {
+    return "rt_acr_spawn";
+  } else if (al_equal(nm, "rt_b_send")) {
+    return "rt_acr_send";
+  } else if (al_equal(nm, "rt_b_recv")) {
+    return "rt_acr_recv";
+  } else if (al_equal(nm, "rt_b_recv_timeout")) {
+    return "rt_acr_recv_timeout";
+  } else if (al_equal(nm, "rt_b_recv_mbox_raw")) {
+    return "rt_acr_recv_mbox_raw";
+  } else if (al_equal(nm, "rt_b_monitor")) {
+    return "rt_acr_monitor";
+  } else if (al_equal(nm, "rt_b_read_file")) {
+    return "rt_acr_io_read_file";
+  } else if (al_equal(nm, "rt_b_write_file")) {
+    return "rt_acr_io_write_file";
+  } else if (al_equal(nm, "rt_b_append_file")) {
+    return "rt_acr_io_append_file";
+  } else if (al_equal(nm, "rt_b_bytes_write_file")) {
+    return "rt_acr_io_bytes_write_file";
+  } else if (al_equal(nm, "rt_b_sys_stat")) {
+    return "rt_acr_io_sys_stat";
+  } else if (al_equal(nm, "rt_b_sys_mkdir")) {
+    return "rt_acr_io_sys_mkdir";
+  } else if (al_equal(nm, "rt_b_sys_rename")) {
+    return "rt_acr_io_sys_rename";
+  } else if (al_equal(nm, "rt_b_sys_unlink")) {
+    return "rt_acr_io_sys_unlink";
+  } else if (al_equal(nm, "rt_b_unix_listen")) {
+    return "rt_acr_unix_listen";
+  } else if (al_equal(nm, "rt_b_unix_connect")) {
+    return "rt_acr_unix_connect";
+  } else if (al_equal(nm, "rt_b_unix_accept")) {
+    return "rt_acr_unix_accept";
+  } else if (al_equal(nm, "rt_b_unix_read_line")) {
+    return "rt_acr_unix_read_line";
+  } else if (al_equal(nm, "rt_b_unix_read_line_bounded")) {
+    return "rt_acr_unix_read_line_bounded";
+  } else if (al_equal(nm, "rt_b_unix_write")) {
+    return "rt_acr_unix_write";
+  } else if (al_equal(nm, "rt_b_unix_write_bounded")) {
+    return "rt_acr_unix_write_bounded";
+  } else if (al_equal(nm, "rt_b_unix_close")) {
+    return "rt_acr_unix_close";
+  } else {
+    return null;
+  }
+}
+
+/** Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil. */
+// local
+function xaAcrPRewriteActorClo(nm) {
+  const s = xaAcrPStripBPfx(nm);
+  if ((al_equal(s, "self") || al_equal(s, "rt_b_self") || al_equal(s, "rt_clo_self"))) {
+    return "__acr_b_self";
+  } else if ((al_equal(s, "spawn") || al_equal(s, "rt_b_spawn") || al_equal(s, "rt_clo_spawn"))) {
+    return "__acr_b_spawn";
+  } else if ((al_equal(s, "send") || al_equal(s, "rt_b_send") || al_equal(s, "rt_clo_send"))) {
+    return "__acr_b_send";
+  } else if ((al_equal(s, "recv") || al_equal(s, "rt_b_recv") || al_equal(s, "rt_clo_recv"))) {
+    return "__acr_b_recv";
+  } else if ((al_equal(s, "recv-timeout") ||
+    al_equal(s, "recv_timeout") ||
+    al_equal(s, "rt_b_recv_timeout") ||
+    al_equal(s, "rt_clo_recv_timeout"))) {
+    return "__acr_b_recv_timeout";
+  } else if ((al_equal(s, "__xa_recv_mbox_raw") ||
+    al_equal(s, "recv-mbox-raw") ||
+    al_equal(s, "recv_mbox_raw") ||
+    al_equal(s, "rt_b_recv_mbox_raw") ||
+    al_equal(s, "rt_clo_recv_mbox_raw"))) {
+    return "__acr_b_recv_mbox_raw";
+  } else if ((al_equal(s, "monitor") || al_equal(s, "rt_b_monitor") || al_equal(s, "rt_clo_monitor"))) {
+    return "__acr_b_monitor";
+  } else if ((al_equal(s, "read-file") ||
+    al_equal(s, "read_file") ||
+    al_equal(s, "rt_b_read_file") ||
+    al_equal(s, "rt_clo_read_file"))) {
+    return "__acr_b_read_file";
+  } else if ((al_equal(s, "write-file") ||
+    al_equal(s, "write_file") ||
+    al_equal(s, "rt_b_write_file") ||
+    al_equal(s, "rt_clo_write_file"))) {
+    return "__acr_b_write_file";
+  } else if ((al_equal(s, "append-file") ||
+    al_equal(s, "append_file") ||
+    al_equal(s, "rt_b_append_file") ||
+    al_equal(s, "rt_clo_append_file"))) {
+    return "__acr_b_append_file";
+  } else if ((al_equal(s, "bytes-write-file") ||
+    al_equal(s, "bytes_write_file") ||
+    al_equal(s, "rt_b_bytes_write_file") ||
+    al_equal(s, "rt_clo_bytes_write_file"))) {
+    return "__acr_b_bytes_write_file";
+  } else if ((al_equal(s, "sys-stat") ||
+    al_equal(s, "sys_stat") ||
+    al_equal(s, "rt_b_sys_stat") ||
+    al_equal(s, "rt_clo_sys_stat"))) {
+    return "__acr_b_sys_stat";
+  } else if ((al_equal(s, "sys-mkdir") ||
+    al_equal(s, "sys_mkdir") ||
+    al_equal(s, "rt_b_sys_mkdir") ||
+    al_equal(s, "rt_clo_sys_mkdir"))) {
+    return "__acr_b_sys_mkdir";
+  } else if ((al_equal(s, "sys-rename") ||
+    al_equal(s, "sys_rename") ||
+    al_equal(s, "rt_b_sys_rename") ||
+    al_equal(s, "rt_clo_sys_rename"))) {
+    return "__acr_b_sys_rename";
+  } else if ((al_equal(s, "sys-unlink") ||
+    al_equal(s, "sys_unlink") ||
+    al_equal(s, "rt_b_sys_unlink") ||
+    al_equal(s, "rt_clo_sys_unlink"))) {
+    return "__acr_b_sys_unlink";
+  } else if ((al_equal(s, "unix-listen") ||
+    al_equal(s, "unix_listen") ||
+    al_equal(s, "rt_b_unix_listen") ||
+    al_equal(s, "rt_clo_unix_listen"))) {
+    return "__acr_b_unix_listen";
+  } else if ((al_equal(s, "unix-connect") ||
+    al_equal(s, "unix_connect") ||
+    al_equal(s, "rt_b_unix_connect") ||
+    al_equal(s, "rt_clo_unix_connect"))) {
+    return "__acr_b_unix_connect";
+  } else if ((al_equal(s, "unix-accept") ||
+    al_equal(s, "unix_accept") ||
+    al_equal(s, "rt_b_unix_accept") ||
+    al_equal(s, "rt_clo_unix_accept"))) {
+    return "__acr_b_unix_accept";
+  } else if ((al_equal(s, "unix-read-line") ||
+    al_equal(s, "unix_read_line") ||
+    al_equal(s, "rt_b_unix_read_line") ||
+    al_equal(s, "rt_clo_unix_read_line"))) {
+    return "__acr_b_unix_read_line";
+  } else if ((al_equal(s, "unix-read-line-bounded") ||
+    al_equal(s, "unix_read_line_bounded") ||
+    al_equal(s, "rt_b_unix_read_line_bounded") ||
+    al_equal(s, "rt_clo_unix_read_line_bounded"))) {
+    return "__acr_b_unix_read_line_bounded";
+  } else if ((al_equal(s, "unix-write") ||
+    al_equal(s, "unix_write") ||
+    al_equal(s, "rt_b_unix_write") ||
+    al_equal(s, "rt_clo_unix_write"))) {
+    return "__acr_b_unix_write";
+  } else if ((al_equal(s, "unix-write-bounded") ||
+    al_equal(s, "unix_write_bounded") ||
+    al_equal(s, "rt_b_unix_write_bounded") ||
+    al_equal(s, "rt_clo_unix_write_bounded"))) {
+    return "__acr_b_unix_write_bounded";
+  } else if ((al_equal(s, "unix-close") ||
+    al_equal(s, "unix_close") ||
+    al_equal(s, "rt_b_unix_close") ||
+    al_equal(s, "rt_clo_unix_close"))) {
+    return "__acr_b_unix_close";
+  } else {
+    return null;
+  }
+}
+
+/** Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*. */
+// local
+function xaAcrPActorStockCloP(lbl) {
+  return (
+    al_equal(lbl, "rt_clo_self") ||
+    (
+      al_equal(lbl, "rt_clo_spawn") ||
+      (
+        al_equal(lbl, "rt_clo_send") ||
+        (
+          al_equal(lbl, "rt_clo_recv") ||
+          (
+            al_equal(lbl, "rt_clo_recv_timeout") ||
+            (
+              al_equal(lbl, "rt_clo_recv_mbox_raw") ||
+              (
+                al_equal(lbl, "rt_clo_monitor") ||
+                (
+                  al_equal(lbl, "rt_clo_read_file") ||
+                  (
+                    al_equal(lbl, "rt_clo_write_file") ||
+                    (
+                      al_equal(lbl, "rt_clo_append_file") ||
+                      (
+                        al_equal(lbl, "rt_clo_bytes_write_file") ||
+                        (
+                          al_equal(lbl, "rt_clo_sys_stat") ||
+                          (
+                            al_equal(lbl, "rt_clo_sys_mkdir") ||
+                            (
+                              al_equal(lbl, "rt_clo_sys_rename") ||
+                              (
+                                al_equal(lbl, "rt_clo_sys_unlink") ||
+                                (
+                                  al_equal(lbl, "rt_clo_unix_listen") ||
+                                  (
+                                    al_equal(lbl, "rt_clo_unix_connect") ||
+                                    (
+                                      al_equal(lbl, "rt_clo_unix_accept") ||
+                                      (
+                                        al_equal(lbl, "rt_clo_unix_read_line") ||
+                                        (
+                                          al_equal(lbl, "rt_clo_unix_read_line_bounded") ||
+                                          (
+                                            al_equal(lbl, "rt_clo_unix_write") ||
+                                            (al_equal(lbl, "rt_clo_unix_write_bounded") || al_equal(lbl, "rt_clo_unix_close"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing). */
+// local
+function xaAcrPForbiddenHcloP(nm, userFns) {
+  if ((!stringp(nm))) {
+    return null;
+  } else {
+    const prefixedP = xaAcrPStartsWithP(nm, "__xa_b_");
+    const shadowedP = ((!al_truthy(prefixedP)) ? xaSbHasP(nm, userFns) : null);
+    if (al_truthy(xaAcrPForbiddenSymP(nm))) {
+      return true;
+    } else if (al_truthy(shadowedP)) {
+      return null;
+    } else {
+      const subnm = xaAcrPStripBPfx(nm);
+      const bi = xaBuiltinInfo(subnm);
+      return al_or(
+        xaAcrPForbiddenBareP(subnm),
+        () => (
+          (!(bi === null))
+            ? al_or(xaAcrPForbiddenRtP(nth(1n, bi)), () => xaAcrPForbiddenCloP(nth(2n, bi)))
+            : null
+        )
+      );
+    }
+  }
+}
+
+/** Push all elements of vector v onto an explicit iterative scan stack. */
+// local
+function xaAcrPPushVec(v, i, n, stk) {
+  if ((i >= n)) {
+    return stk;
+  } else {
+    return xaAcrPPushVec(v, al_wrap((i + 1n)), n, cons(al_at(v, i), stk));
+  }
+}
+
+/** Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols. */
+// local
+function xaAcrPAuditSexpStk(stk, where) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const x = head(stk);
+    const rest = tail(stk);
+    if (stringp(x)) {
+      if (al_truthy(xaAcrPForbiddenSymP(x))) {
+        throw new Error(xaCat4("acr-pass: unsupported runtime reference in ", where, ": ", x));
+      } else {
+        return xaAcrPAuditSexpStk(rest, where);
+      }
+    } else if (symbolp(x)) {
+      const s = String(x);
+      if (al_truthy(xaAcrPForbiddenSymP(s))) {
+        throw new Error(xaCat4("acr-pass: unsupported runtime reference in ", where, ": ", s));
+      } else {
+        return xaAcrPAuditSexpStk(rest, where);
+      }
+    } else if (pairp(x)) {
+      return xaAcrPAuditSexpStk(cons(head(x), cons(tail(x), rest)), where);
+    } else if (vecp(x)) {
+      return xaAcrPAuditSexpStk(xaAcrPPushVec(x, 0n, al_len(x), rest), where);
+    } else {
+      return xaAcrPAuditSexpStk(rest, where);
+    }
+  }
+}
+
+/** Audit bclo-refs0 for forbidden closures and drop the 7 stock actor rt_clo_* entries. */
+// local
+function xaAcrPFilterBcloRefs(refs, acc) {
+  if ((refs === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(refs);
+    if (al_truthy(xaAcrPForbiddenSymP(r))) {
+      throw new Error(("acr-pass: unsupported builtin closure reference: " + r));
+    } else if (al_truthy(xaAcrPActorStockCloP(r))) {
+      return xaAcrPFilterBcloRefs(tail(refs), acc);
+    } else {
+      return xaAcrPFilterBcloRefs(tail(refs), cons(r, acc));
+    }
+  }
+}
+
+/** Build a membership map of all user-defined AIR-L function names in lmod. */
+// local
+function xaAcrPFnNameSet(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    return xaAcrPFnNameSet(tail(fns), xaSbPut(xaAirFnName(head(fns)), true, acc));
+  }
+}
+
+/** Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs. */
+// local
+function xaAcrPAuditOpsStk(stk, fnName, opstr) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const a = head(stk);
+    const rest = tail(stk);
+    const tag = xaAirVOpTag(a);
+    if (al_eq(tag, sym("imm-sym"))) {
+      const s = String(xaAirVOpArg1(a));
+      if (al_truthy(xaAcrPForbiddenSymP(s))) {
+        throw new Error(xaCat3("acr-pass: unsupported runtime symbol in ", fnName, xaCat4(" (", opstr, "): ", s)));
+      } else {
+        return xaAcrPAuditOpsStk(rest, fnName, opstr);
+      }
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAcrPAuditOpsStk(xaAppendFast(xaAirVOpArg2(a), rest), fnName, opstr);
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      const bref = xaAirVOpArg2(a);
+      return xaAcrPAuditOpsStk((pairp(bref) ? cons(bref, rest) : rest), fnName, opstr);
+    } else {
+      return xaAcrPAuditOpsStk(rest, fnName, opstr);
+    }
+  }
+}
+
+/** Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites). */
+// local
+function xaAcrPRwInst(ins, fnName, userFns) {
+  const op = xaAirInstOp(ins);
+  const opstr = String(op);
+  const args = xaAirInstArgs(ins);
+  if (al_equal(opstr, "call.rt")) {
+    const tgt = xaAirVCalleeName(args);
+    if (al_truthy(xaAcrPForbiddenSymP(tgt))) {
+      throw new Error(xaCat4("acr-pass: unsupported runtime call in ", fnName, ": ", tgt));
+    } else {
+      const rw = xaAcrPRewriteActorRt(tgt);
+      xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
+      if ((rw === null)) {
+        return cons(ins, 0n);
+      } else {
+        return cons(
+          xaAirMkInst(
+            xaAirInstDsts(ins),
+            op,
+            cons([sym("imm-sym"), rw], tail(args)),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          ),
+          1n
+        );
+      }
+    }
+  } else if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
+    const tgt = xaAirVCalleeName(args);
+    xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
+    const rw = xaAcrPRewriteLinkHook(tgt);
+    if ((rw === null)) {
+      return cons(ins, 0n);
+    } else {
+      return cons(
+        xaAirMkInst(
+          xaAirInstDsts(ins),
+          "call.rt",
+          cons([sym("imm-sym"), rw], tail(args)),
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        ),
+        1n
+      );
+    }
+  } else if (al_equal(opstr, "h.clo.new")) {
+    const tgt = xaAirVCalleeName(args);
+    if (al_truthy(xaAcrPForbiddenHcloP(tgt, userFns))) {
+      throw new Error(xaCat4("acr-pass: unsupported closure target in ", fnName, ": ", tgt));
+    } else {
+      const prefixedP = xaAcrPStartsWithP(tgt, "__xa_b_");
+      const shadowedP = ((!al_truthy(prefixedP)) ? xaSbHasP(tgt, userFns) : null);
+      const rw = (al_truthy(shadowedP) ? null : xaAcrPRewriteActorClo(tgt));
+      xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
+      if ((rw === null)) {
+        return cons(ins, 0n);
+      } else {
+        return cons(
+          xaAirMkInst(
+            xaAirInstDsts(ins),
+            op,
+            cons([sym("imm-sym"), rw], tail(args)),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          ),
+          1n
+        );
+      }
+    }
+  } else if ((al_equal(opstr, "l.sym.addr") || al_equal(opstr, "l.sym-addr"))) {
+    const tgt = (pairp(args) ? String(xaAirVOpArg1(head(args))) : "");
+    if (al_truthy(xaAcrPForbiddenSymP(tgt))) {
+      throw new Error(xaCat4("acr-pass: unsupported l.sym.addr target in ", fnName, ": ", tgt));
+    } else {
+      xaAcrPAuditOpsStk(args, fnName, opstr);
+      return cons(ins, 0n);
+    }
+  } else {
+    xaAcrPAuditOpsStk(args, fnName, opstr);
+    return cons(ins, 0n);
+  }
+}
+
+/** Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites). */
+// local
+function xaAcrPRwTerm(term, fnName) {
+  if ((term === null)) {
+    return cons(null, 0n);
+  } else {
+    const op = xaAirTermOp(term);
+    const opstr = String(op);
+    const args = xaAirTermArgs(term);
+    if (al_equal(opstr, "tailcall.rt")) {
+      const tgt = xaAirVCalleeName(args);
+      if (al_truthy(xaAcrPForbiddenSymP(tgt))) {
+        throw new Error(xaCat4("acr-pass: unsupported runtime tailcall in ", fnName, ": ", tgt));
+      } else {
+        const rw = xaAcrPRewriteActorRt(tgt);
+        xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
+        if ((rw === null)) {
+          return cons(term, 0n);
+        } else {
+          return cons(
+            xaAirMkTerm(op, cons([sym("imm-sym"), rw], tail(args)), xaAirTermSrc(term), xaAirTermAttrs(term)),
+            1n
+          );
+        }
+      }
+    } else if ((al_equal(opstr, "tailcall") || al_equal(opstr, "tailcall.u"))) {
+      const tgt = xaAirVCalleeName(args);
+      xaAcrPAuditOpsStk((pairp(args) ? tail(args) : null), fnName, opstr);
+      const rw = xaAcrPRewriteLinkHook(tgt);
+      if ((rw === null)) {
+        return cons(term, 0n);
+      } else {
+        return cons(
+          xaAirMkTerm(
+            "tailcall.rt",
+            cons([sym("imm-sym"), rw], tail(args)),
+            xaAirTermSrc(term),
+            xaAirTermAttrs(term)
+          ),
+          1n
+        );
+      }
+    } else {
+      xaAcrPAuditOpsStk(args, fnName, opstr);
+      return cons(term, 0n);
+    }
+  }
+}
+
+/** Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count). */
+// local
+function xaAcrPRwInstsLoop(insts, i, n, fnName, userFns, acc, nRw) {
+  if ((i >= n)) {
+    return cons(reverse(acc), nRw);
+  } else {
+    const r = xaAcrPRwInst(xaAirVInstAt(insts, i), fnName, userFns);
+    return xaAcrPRwInstsLoop(insts, al_wrap((i + 1n)), n, fnName, userFns, cons(head(r), acc), al_wrap((nRw + tail(r))));
+  }
+}
+
+/** Construct a fresh block-name to block-index map for an AIR-L function. */
+// local
+function xaAcrPBuildBlkidx(blocks, i, nb, acc) {
+  if ((i >= nb)) {
+    return acc;
+  } else {
+    return xaAcrPBuildBlkidx(blocks, al_wrap((i + 1n)), nb, xaSbPut(xaAirBlkName(xaAirVBlkAt(blocks, i)), i, acc));
+  }
+}
+
+/** Extract deduplicated target block IDs from blk-ref and sw-arm operands. */
+// local
+function xaAcrPCollectSuccArgs(args, blkidx, seen, acc) {
+  if ((args === null)) {
+    return cons(seen, acc);
+  } else {
+    const a = head(args);
+    const tag = xaAirVOpTag(a);
+    const bname = (al_eq(tag, sym("blk-ref")) ? xaAirVOpArg1(a) : (al_eq(tag, sym("sw-arm")) ? (() => {
+      const bref = xaAirVOpArg2(a);
+      if (al_eq(xaAirVOpTag(bref), sym("blk-ref"))) {
+        return xaAirVOpArg1(bref);
+      } else {
+        return null;
+      }
+    })() : null));
+    const bhit = ((bname === null) ? null : xaSbGet(bname, blkidx));
+    if (((bhit === null) || al_truthy(xaSbHasP(tail(bhit), seen)))) {
+      return xaAcrPCollectSuccArgs(tail(args), blkidx, seen, acc);
+    } else {
+      const bid = tail(bhit);
+      return xaAcrPCollectSuccArgs(tail(args), blkidx, xaSbPut(bid, true, seen), cons(bid, acc));
+    }
+  }
+}
+
+/** Scan block instructions for h.catch.enter and h.case outgoing block edges. */
+// local
+function xaAcrPCollectSuccInsts(insts, i, n, blkidx, seen, acc) {
+  if ((i >= n)) {
+    return cons(seen, acc);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const opstr = String(xaAirInstOp(ins));
+    if ((al_equal(opstr, "h.catch.enter") || al_equal(opstr, "h.case"))) {
+      const r = xaAcrPCollectSuccArgs(xaAirInstArgs(ins), blkidx, seen, acc);
+      return xaAcrPCollectSuccInsts(insts, al_wrap((i + 1n)), n, blkidx, head(r), tail(r));
+    } else {
+      return xaAcrPCollectSuccInsts(insts, al_wrap((i + 1n)), n, blkidx, seen, acc);
+    }
+  }
+}
+
+/** Collect deduplicated successor block IDs for one AIR-L basic block. */
+// local
+function xaAcrPBlkSuccs(blk, blkidx) {
+  const term = xaAirBlkTerm(blk);
+  const r0 = (
+    (term === null)
+      ? cons(new Map(), null)
+      : xaAcrPCollectSuccArgs(xaAirTermArgs(term), blkidx, new Map(), null)
+  );
+  const insts = xaAirBlkInsts(blk);
+  const r1 = xaAcrPCollectSuccInsts(insts, 0n, xaAirVNinsts(insts), blkidx, head(r0), tail(r0));
+  return reverse(tail(r1));
+}
+
+/** Build a map bid -> successor-bid-list for every block in an AIR-L function. */
+// local
+function xaAcrPBuildSuccsMap(blocks, i, nb, blkidx, acc) {
+  if ((i >= nb)) {
+    return acc;
+  } else {
+    return xaAcrPBuildSuccsMap(blocks, al_wrap((i + 1n)), nb, blkidx, xaSbPut(i, xaAcrPBlkSuccs(xaAirVBlkAt(blocks, i), blkidx), acc));
+  }
+}
+
+/** Explicit-stack 3-color DFS recording every back-edge target in headers, returning (cons state headers). */
+// local
+function xaAcrPFindHeadersDfs(stk, state, headers, succsM) {
+  if ((stk === null)) {
+    return cons(state, headers);
+  } else {
+    const top = head(stk);
+    const u = head(top);
+    const rem = tail(top);
+    if ((rem === null)) {
+      return xaAcrPFindHeadersDfs(tail(stk), xaSbPut(u, 2n, state), headers, succsM);
+    } else {
+      const v = head(rem);
+      const stk1 = cons(cons(u, tail(rem)), tail(stk));
+      const vhit = xaSbGet(v, state);
+      if ((vhit === null)) {
+        const vs = xaSbGetVal(v, succsM);
+        return xaAcrPFindHeadersDfs(cons(cons(v, vs), stk1), xaSbPut(v, 1n, state), headers, succsM);
+      } else if ((tail(vhit) === 1n)) {
+        return xaAcrPFindHeadersDfs(stk1, state, xaSbPut(v, true, headers), succsM);
+      } else {
+        return xaAcrPFindHeadersDfs(stk1, state, headers, succsM);
+      }
+    }
+  }
+}
+
+/** Run header discovery across every block 0..nb-1 so catch-handler/unlinked regions are also covered. */
+// local
+function xaAcrPFindAllHeaders(b, nb, state, headers, succsM) {
+  if ((b >= nb)) {
+    return headers;
+  } else if (al_truthy(xaSbHasP(b, state))) {
+    return xaAcrPFindAllHeaders(al_wrap((b + 1n)), nb, state, headers, succsM);
+  } else {
+    const sb = xaSbGetVal(b, succsM);
+    const r = xaAcrPFindHeadersDfs([cons(b, sb)], xaSbPut(b, 1n, state), headers, succsM);
+    return xaAcrPFindAllHeaders(al_wrap((b + 1n)), nb, head(r), tail(r), succsM);
+  }
+}
+
+/** Fail closed if a cycle-header block carries any raw ptr-typed block parameter. */
+// local
+function xaAcrPCheckNoPtrParams(params, fnName, blkName) {
+  if ((params === null)) {
+    return true;
+  } else {
+    const pty = String(xaAirVParamType(head(params)));
+    if (al_equal(pty, "ptr")) {
+      throw new Error(xaCat4("acr-pass: cycle header has raw ptr block parameter in ", fnName, " block ", blkName));
+    } else {
+      return xaAcrPCheckNoPtrParams(tail(params), fnName, blkName);
+    }
+  }
+}
+
+/** Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint). */
+// local
+function xaAcrPMkPollInst() {
+  return xaAirMkInst(null, "call.rt", [[sym("imm-sym"), "rt_acr_poll"]], null, null, null);
+}
+
+/** Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0. */
+// local
+function xaAcrPInsertAfterCloSelf(insts, pollInst, acc) {
+  if ((insts === null)) {
+    return reverse(cons(pollInst, acc));
+  } else {
+    const ins = head(insts);
+    const opstr = String(xaAirInstOp(ins));
+    if (al_equal(opstr, "l.clo.self")) {
+      return xaAcrPInsertAfterCloSelf(tail(insts), pollInst, cons(ins, acc));
+    } else {
+      return xaRevPrepend(acc, cons(pollInst, insts));
+    }
+  }
+}
+
+/** Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function. */
+// local
+function xaAcrPProcBlks(blocks, i, nb, fnName, userFns, preemptP, headers, pollInst, acc, nRw, nPolls) {
+  if ((i >= nb)) {
+    return [xaAirListToVec(reverse(acc)), nRw, nPolls];
+  } else {
+    const blk = xaAirVBlkAt(blocks, i);
+    const bname = xaAirBlkName(blk);
+    const bparams = xaAirBlkParams(blk);
+    const insts = xaAirBlkInsts(blk);
+    const isHdr = (al_truthy(preemptP) ? xaSbHasP(i, headers) : null);
+    const _ = (al_truthy(isHdr) ? xaAcrPCheckNoPtrParams(bparams, fnName, bname) : true);
+    const ir = xaAcrPRwInstsLoop(insts, 0n, xaAirVNinsts(insts), fnName, userFns, null, 0n);
+    const insts1 = head(ir);
+    const rwI = tail(ir);
+    const tr = xaAcrPRwTerm(xaAirBlkTerm(blk), fnName);
+    const term1 = head(tr);
+    const rwT = tail(tr);
+    const needPoll = (al_truthy(preemptP) ? ((i === 0n) ? true : isHdr) : null);
+    const insts2 = ((!al_truthy(needPoll)) ? insts1 : ((i === 0n) ? xaAcrPInsertAfterCloSelf(insts1, pollInst, null) : cons(pollInst, insts1)));
+    const nblk = xaAirMkBlk(i, bname, bparams, xaAirListToVec(insts2), term1, xaAirBlkAttrs(blk));
+    return xaAcrPProcBlks(blocks, al_wrap((i + 1n)), nb, fnName, userFns, preemptP, headers, pollInst, cons(nblk, acc), al_wrap((nRw + al_wrap((rwI + rwT)))), al_wrap((nPolls + (al_truthy(needPoll) ? 1n : 0n))));
+  }
+}
+
+/** Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn. */
+// local
+function xaAcrPProcFn(fn, userFns, preemptP, pollInst) {
+  const fname = xaAirFnName(fn);
+  const blocks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blocks);
+  if ((nb <= 0n)) {
+    return [fn, 0n, 0n];
+  } else {
+    const headers = (
+      al_truthy(preemptP)
+        ? (() => {
+          const blkidx = xaAcrPBuildBlkidx(blocks, 0n, nb, new Map());
+          const succsM = xaAcrPBuildSuccsMap(blocks, 0n, nb, blkidx, new Map());
+          return xaAcrPFindAllHeaders(0n, nb, new Map(), new Map(), succsM);
+        })()
+        : new Map()
+    );
+    const br = xaAcrPProcBlks(blocks, 0n, nb, fname, userFns, preemptP, headers, pollInst, null, 0n, 0n);
+    const nfn = xaAirOptRebuildFn(fn, nth(0n, br));
+    return [nfn, nth(1n, br), nth(2n, br)];
+  }
+}
+
+/** Process every function in lmod, accumulating rebuilt functions and rewrite/poll counts. */
+// local
+function xaAcrPProcFns(fns, userFns, preemptP, pollInst, acc, nFns, nRw, nPolls) {
+  if ((fns === null)) {
+    return [reverse(acc), nFns, nRw, nPolls];
+  } else {
+    const r = xaAcrPProcFn(head(fns), userFns, preemptP, pollInst);
+    return xaAcrPProcFns(tail(fns), userFns, preemptP, pollInst, cons(nth(0n, r), acc), al_wrap((nFns + 1n)), al_wrap((nRw + nth(1n, r))), al_wrap((nPolls + nth(2n, r))));
+  }
+}
+
+/**
+ * Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
+ * insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+ */
+function xaAcrAuditAndRewriteMod(lmod, cmod0b, bcloRefs0, preemptP) {
+  const _d0 = xaAcrPAuditSexpStk([xaAirModData(lmod)], "lmod-data");
+  const _d1 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmdata(cmod0b)], "cmod-data"));
+  const _d2 = ((cmod0b === null) ? true : xaAcrPAuditSexpStk([xaCmodXcmquos(cmod0b)], "cmod-quotes"));
+  const bcloNew = xaAcrPFilterBcloRefs(bcloRefs0, null);
+  const fns0 = xaAirModFuncs(lmod);
+  const userFns = xaAcrPFnNameSet(fns0, new Map());
+  const pollInst = xaAcrPMkPollInst();
+  const pr = xaAcrPProcFns(fns0, userFns, preemptP, pollInst, null, 0n, 0n, 0n);
+  const fns1 = xaAirLFixEffectsOpts(nth(0n, pr), null);
+  const lmodNew = xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns1, xaAirModAttrs(lmod));
+  const ver = xaAirVerifyModOpts(lmodNew, null);
+  if ((nth(0n, ver) === null)) {
+    throw new Error(("acr-pass: AIR verification failed: " + xaBeX64JoinErrs(nth(1n, ver))));
+  } else {
+    return [lmodNew, bcloNew, [nth(1n, pr), nth(2n, pr), nth(3n, pr)]];
+  }
+}
+
+/** Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit. */
+// local
+function xaAcrCfgKnownTrapP(lbl) {
+  return (
+    stringp(lbl)
+      ? al_or(
+        xaAcrPStartsWithP(lbl, "rt_err_"),
+        () => al_or(
+          xaAcrPStartsWithP(lbl, "rt_prim_oob"),
+          () => al_or(
+            xaAcrPStartsWithP(lbl, "rt_tail_guard"),
+            () => (
+              al_equal(lbl, "rt_div_zero") ||
+              (
+                al_equal(lbl, "rt_fatal_str") ||
+                (
+                  al_equal(lbl, "rt_gc_oom") ||
+                  (
+                    al_equal(lbl, "rt_sb_stack_err") ||
+                    (
+                      al_equal(lbl, "rt_sb_cap_err") ||
+                      (
+                        al_equal(lbl, "rt_sandbox_fuel_err") ||
+                        (al_equal(lbl, "rt_b_error") || al_equal(lbl, "rt_unwind_return"))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/**
+ * Update jump-table register tracking state across one non-terminating instruction using a strict
+ * whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
+ */
+// local
+function xaAcrCfgStepJtbl(op, ins, jst) {
+  if ((op === 15n)) {
+    const r = nth(1n, ins);
+    const lbl = nth(2n, ins);
+    if (al_truthy(xaAcrPStartsWithP(lbl, "xjtbl_"))) {
+      return cons(sym("lea"), r);
+    } else {
+      return null;
+    }
+  } else if ((op === 44n)) {
+    const dst = nth(1n, ins);
+    const base = nth(2n, ins);
+    if ((pairp(jst) && al_eq(head(jst), sym("lea")) && (tail(jst) === dst) && (tail(jst) === base))) {
+      return cons(sym("loaded"), dst);
+    } else {
+      return null;
+    }
+  } else if ((op === 2n)) {
+    const dst = nth(1n, ins);
+    const base = nth(2n, ins);
+    if ((pairp(jst) && al_eq(head(jst), sym("loaded")) && (base === 5n) && (!(tail(jst) === dst)))) {
+      return jst;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Construct a raw machine basic block record before local-label resolution:
+ * (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
+ */
+// local
+function xaAcrCfgMkRaw(bid, icnt, pollP, tkind, targ, fallP, lblsRev) {
+  return [bid, icnt, pollP, tkind, targ, fallP, lblsRev];
+}
+
+/**
+ * Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
+ * (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+ */
+// local
+function xaAcrCfgSplit(xs, bid, icnt, jst, lblsRev, lblMap, rawAcc) {
+  if ((xs === null)) {
+    if (((icnt > 0n) || (!(lblsRev === null)))) {
+      return cons(
+        reverse(cons(xaAcrCfgMkRaw(bid, icnt, null, sym("none"), null, null, lblsRev), rawAcc)),
+        lblMap
+      );
+    } else {
+      return cons(reverse(rawAcc), lblMap);
+    }
+  } else {
+    const ins = head(xs);
+    const rest = tail(xs);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    if ((op === 0n)) {
+      const lbl = nth(1n, ins);
+      if ((icnt > 0n)) {
+        const blk = xaAcrCfgMkRaw(bid, icnt, null, sym("fall"), null, true, lblsRev);
+        const nbid = al_wrap((bid + 1n));
+        return xaAcrCfgSplit(rest, nbid, 0n, null, [lbl], xaSbPut(lbl, nbid, lblMap), cons(blk, rawAcc));
+      } else {
+        return xaAcrCfgSplit(rest, bid, 0n, null, cons(lbl, lblsRev), xaSbPut(lbl, bid, lblMap), rawAcc);
+      }
+    } else if (((op === 50n) || (op === 51n))) {
+      return xaAcrCfgSplit(rest, bid, icnt, jst, lblsRev, lblMap, rawAcc);
+    } else if ((op === 9n)) {
+      const tgt = nth(1n, ins);
+      const nic = al_wrap((icnt + 1n));
+      if (al_equal(tgt, "rt_acr_poll")) {
+        const blk = xaAcrCfgMkRaw(bid, nic, true, sym("poll"), null, null, lblsRev);
+        return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      } else if (al_truthy(xaAcrCfgKnownTrapP(tgt))) {
+        const hasUd2 = (pairp(rest) && (pairp(head(rest)) && al_bool((head(head(rest)) === 75n))));
+        const rest1 = (al_truthy(hasUd2) ? tail(rest) : rest);
+        const nic1 = (al_truthy(hasUd2) ? al_wrap((nic + 1n)) : nic);
+        const blk = xaAcrCfgMkRaw(bid, nic1, null, sym("trap"), tgt, null, lblsRev);
+        return xaAcrCfgSplit(rest1, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+      } else {
+        return xaAcrCfgSplit(rest, bid, nic, null, lblsRev, lblMap, rawAcc);
+      }
+    } else if (((op === 5n) || (op === 6n))) {
+      const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("jcc"), nth(2n, ins), true, lblsRev);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+    } else if (((op === 7n) || (op === 8n))) {
+      const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("jmp"), nth(1n, ins), null, lblsRev);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+    } else if ((op === 21n)) {
+      const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, sym("ret"), null, null, lblsRev);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+    } else if ((op === 60n)) {
+      const r = nth(1n, ins);
+      const isJtbl = (pairp(jst) && al_bool((tail(jst) === r)));
+      const blk = xaAcrCfgMkRaw(bid, al_wrap((icnt + 1n)), null, (al_truthy(isJtbl) ? sym("jtbl") : sym("jmp-r")), r, null, lblsRev);
+      return xaAcrCfgSplit(rest, al_wrap((bid + 1n)), 0n, null, null, lblMap, cons(blk, rawAcc));
+    } else {
+      return xaAcrCfgSplit(rest, bid, al_wrap((icnt + 1n)), xaAcrCfgStepJtbl(op, ins, jst), lblsRev, lblMap, rawAcc);
+    }
+  }
+}
+
+/** True iff any label in lbls starts with pfx. */
+// local
+function xaAcrCfgLblsHasPfxP(lbls, pfx) {
+  if ((lbls === null)) {
+    return null;
+  } else if (al_truthy(xaAcrPStartsWithP(head(lbls), pfx))) {
+    return true;
+  } else {
+    return xaAcrCfgLblsHasPfxP(tail(lbls), pfx);
+  }
+}
+
+/**
+ * Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
+ * contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+ */
+// local
+function xaAcrCfgScanLocalJtbl(rawVec, i, nb, acc) {
+  if ((i >= nb)) {
+    return reverse(acc);
+  } else {
+    const lbls = nth(6n, al_at(rawVec, i));
+    if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_"))) {
+      return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, cons(i, acc));
+    } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) {
+      return reverse(cons(i, acc));
+    } else if (al_truthy(xaAcrCfgLblsHasPfxP(lbls, ".Lswdr_"))) {
+      return xaAcrCfgScanLocalJtbl(rawVec, al_wrap((i + 1n)), nb, acc);
+    } else {
+      return reverse(acc);
+    }
+  }
+}
+
+/** Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label. */
+// local
+function xaAcrCfgAllJtblTargets(rawVec, i, nb, acc) {
+  if ((i >= nb)) {
+    return reverse(acc);
+  } else {
+    const lbls = nth(6n, al_at(rawVec, i));
+    if ((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_")))) {
+      return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, cons(i, acc));
+    } else {
+      return xaAcrCfgAllJtblTargets(rawVec, al_wrap((i + 1n)), nb, acc);
+    }
+  }
+}
+
+/** Append block ID dst to succs if not already present. */
+// local
+function xaAcrCfgAddSucc(dst, succs) {
+  if (al_truthy(xaAirVInListP(dst, succs))) {
+    return succs;
+  } else {
+    return cons(dst, succs);
+  }
+}
+
+/** Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG. */
+// local
+function xaAcrCfgResolve(rawVec, i, nb, lblMap, fnName, icAcc, scAcc, exAcc) {
+  if ((i >= nb)) {
+    return [xaAirListToVec(reverse(icAcc)), xaAirListToVec(reverse(scAcc)), xaAirListToVec(reverse(exAcc))];
+  } else {
+    const rb = al_at(rawVec, i);
+    const icnt = nth(1n, rb);
+    const pollP = nth(2n, rb);
+    const tkind = nth(3n, rb);
+    const targ = nth(4n, rb);
+    const fallP = nth(5n, rb);
+    const nextBid = al_wrap((i + 1n));
+    const s0 = (((!al_truthy(pollP)) && al_truthy(fallP) && (nextBid < nb)) ? [nextBid] : null);
+    const res = (al_truthy(pollP) ? cons(null, null) : ((al_eq(tkind, sym("jmp")) || al_eq(tkind, sym("jcc"))) ? (() => {
+      const hit = xaSbGet(targ, lblMap);
+      if ((!(hit === null))) {
+        return cons(xaAcrCfgAddSucc(tail(hit), s0), null);
+      } else if (al_truthy(xaAcrCfgKnownTrapP(targ))) {
+        return cons(s0, null);
+      } else {
+        return cons(s0, targ);
+      }
+    })() : (al_eq(tkind, sym("jtbl")) ? (() => {
+      const loc = xaAcrCfgScanLocalJtbl(rawVec, nextBid, nb, null);
+      const tgts = ((!(loc === null)) ? loc : xaAcrCfgAllJtblTargets(rawVec, 0n, nb, null));
+      if ((tgts === null)) {
+        throw new Error(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " + fnName));
+      } else {
+        return cons(tgts, null);
+      }
+    })() : (al_eq(tkind, sym("jmp-r")) ? cons(null, ("jmp-r:" + String(targ))) : cons(s0, null)))));
+    return xaAcrCfgResolve(rawVec, al_wrap((i + 1n)), nb, lblMap, fnName, cons(icnt, icAcc), cons(head(res), scAcc), cons(tail(res), exAcc));
+  }
+}
+
+/** Mark every target in succs as having at least one incoming CFG edge. */
+// local
+function xaAcrCfgMarkSuccs(succs, hasIn) {
+  if ((succs === null)) {
+    return hasIn;
+  } else {
+    return xaAcrCfgMarkSuccs(tail(succs), xaSbPut(head(succs), true, hasIn));
+  }
+}
+
+/** Build set of blocks with at least one incoming edge (including fallthrough from poll blocks). */
+// local
+function xaAcrCfgCollectIndeg(rawVec, succsV, i, nb, hasIn) {
+  if ((i >= nb)) {
+    return hasIn;
+  } else {
+    const rb = al_at(rawVec, i);
+    const pollP = nth(2n, rb);
+    const has1 = xaAcrCfgMarkSuccs(al_at(succsV, i), hasIn);
+    const has2 = ((al_truthy(pollP) && (al_wrap((i + 1n)) < nb)) ? xaSbPut(al_wrap((i + 1n)), true, has1) : has1);
+    return xaAcrCfgCollectIndeg(rawVec, succsV, al_wrap((i + 1n)), nb, has2);
+  }
+}
+
+/** Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads). */
+// local
+function xaAcrCfgCollectRoots(rawVec, i, nb, hasIn, acc) {
+  if ((i >= nb)) {
+    return reverse(acc);
+  } else {
+    const lbls = nth(6n, al_at(rawVec, i));
+    if (((i === 0n) || ((!(lbls === null)) && (!(al_truthy(xaSbHasP(i, hasIn))))))) {
+      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, hasIn, cons(i, acc));
+    } else {
+      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, hasIn, acc);
+    }
+  }
+}
+
+/** Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge. */
+// local
+function xaAcrCfgCheckJtblCovered(rawVec, i, nb, hasIn, fnName) {
+  if ((i >= nb)) {
+    return true;
+  } else {
+    const lbls = nth(6n, al_at(rawVec, i));
+    if (((al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjta_")) || al_truthy(xaAcrCfgLblsHasPfxP(lbls, "xjtd_"))) &&
+      (!(al_truthy(xaSbHasP(i, hasIn)))))) {
+      throw new Error(xaCat4("acr-cfg: unclaimed jump-table target in ", fnName, " at block ", String(i)));
+    } else {
+      return xaAcrCfgCheckJtblCovered(rawVec, al_wrap((i + 1n)), nb, hasIn, fnName);
+    }
+  }
+}
+
+/** Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump. */
+// local
+function xaAcrCfgCheckEntryTail(stk, seen, succsV, extV, fnName) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const u = head(stk);
+    const rest = tail(stk);
+    if (al_truthy(xaSbHasP(u, seen))) {
+      return xaAcrCfgCheckEntryTail(rest, seen, succsV, extV, fnName);
+    } else {
+      const ext = al_at(extV, u);
+      if ((!(ext === null))) {
+        throw new Error(xaCat4("acr-cfg: unpolled external tail-jump in ", fnName, " -> ", ext));
+      } else {
+        return xaAcrCfgCheckEntryTail(xaAppendFast(al_at(succsV, u), rest), xaSbPut(u, true, seen), succsV, extV, fnName);
+      }
+    }
+  }
+}
+
+/** Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes. */
+// local
+function xaAcrCfgDfsCycles(stk, state, post, succsV, fnName) {
+  if ((stk === null)) {
+    return cons(state, post);
+  } else {
+    const top = head(stk);
+    const u = head(top);
+    const rem = tail(top);
+    if ((rem === null)) {
+      return xaAcrCfgDfsCycles(tail(stk), xaSbPut(u, 2n, state), cons(u, post), succsV, fnName);
+    } else {
+      const v = head(rem);
+      const stk1 = cons(cons(u, tail(rem)), tail(stk));
+      const vhit = xaSbGet(v, state);
+      if ((vhit === null)) {
+        return xaAcrCfgDfsCycles(cons(cons(v, al_at(succsV, v)), stk1), xaSbPut(v, 1n, state), post, succsV, fnName);
+      } else if ((tail(vhit) === 1n)) {
+        throw new Error(xaCat4("acr-cfg: poll-free cycle detected in ", fnName, " at block ", String(v)));
+      } else {
+        return xaAcrCfgDfsCycles(stk1, state, post, succsV, fnName);
+      }
+    }
+  }
+}
+
+/** Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list. */
+// local
+function xaAcrCfgAllCycles(b, nb, state, post, succsV, fnName) {
+  if ((b >= nb)) {
+    return reverse(post);
+  } else if (al_truthy(xaSbHasP(b, state))) {
+    return xaAcrCfgAllCycles(al_wrap((b + 1n)), nb, state, post, succsV, fnName);
+  } else {
+    const r = xaAcrCfgDfsCycles([cons(b, al_at(succsV, b))], xaSbPut(b, 1n, state), post, succsV, fnName);
+    return xaAcrCfgAllCycles(al_wrap((b + 1n)), nb, head(r), tail(r), succsV, fnName);
+  }
+}
+
+/** Compute max dp[v] across successor block IDs succs (0 when succs is empty). */
+// local
+function xaAcrCfgMaxSuccDp(succs, dp, best) {
+  if ((succs === null)) {
+    return best;
+  } else {
+    const v = head(succs);
+    const dv = xaSbGetVal(v, dp);
+    const d = ((dv === null) ? 0n : dv);
+    return xaAcrCfgMaxSuccDp(tail(succs), dp, ((d > best) ? d : best));
+  }
+}
+
+/** Compute exact finite longest poll-free instruction path over reverse-topological DAG order. */
+// local
+function xaAcrCfgLongestPath(rtopo, icntV, succsV, dp, best) {
+  if ((rtopo === null)) {
+    return best;
+  } else {
+    const u = head(rtopo);
+    const du = al_wrap((al_at(icntV, u) + xaAcrCfgMaxSuccDp(al_at(succsV, u), dp, 0n)));
+    const nbest = ((du > best) ? du : best);
+    return xaAcrCfgLongestPath(tail(rtopo), icntV, succsV, xaSbPut(u, du, dp), nbest);
+  }
+}
+
+/**
+ * Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
+ * external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+ */
+function xaAcrVerifyPostRaCfg(fnName, irList) {
+  const insts = xaNormInsts(irList);
+  if ((insts === null)) {
+    throw new Error(("acr-cfg: empty IR for " + fnName));
+  } else {
+    const sr = xaAcrCfgSplit(insts, 0n, 0n, null, null, new Map(), null);
+    const rawBlks = head(sr);
+    const lblMap = tail(sr);
+    const rawVec = xaAirListToVec(rawBlks);
+    const nb = al_len(rawVec);
+    if ((nb <= 0n)) {
+      throw new Error(("acr-cfg: no machine blocks for " + fnName));
+    } else {
+      const rr = xaAcrCfgResolve(rawVec, 0n, nb, lblMap, fnName, null, null, null);
+      const icntV = nth(0n, rr);
+      const succsV = nth(1n, rr);
+      const extV = nth(2n, rr);
+      const hasIn = xaAcrCfgCollectIndeg(rawVec, succsV, 0n, nb, new Map());
+      const _jcov = xaAcrCfgCheckJtblCovered(rawVec, 0n, nb, hasIn, fnName);
+      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, hasIn, null);
+      const _e = xaAcrCfgCheckEntryTail(roots, new Map(), succsV, extV, fnName);
+      const rtopo = xaAcrCfgAllCycles(0n, nb, new Map(), null, succsV, fnName);
+      const mx = xaAcrCfgLongestPath(rtopo, icntV, succsV, new Map(), 0n);
+      if ((mx > 100000n)) {
+        throw new Error(xaCat4("acr-cfg: straight-line non-poll bound exceeded in ", fnName, " max=", String(mx)));
+      } else {
+        return cons(true, mx);
+      }
+    }
+  }
+}
+
+/** Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests. */
+// local
+function xaAcrStAddAcrBclos(fm) {
+  const __th_1 = fm;
+  const __th_2 = xaSbPut("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0n], __th_1);
+  const __th_3 = xaSbPut("__acr_b_spawn", ["rt_acr_spawn", "rt_acr_clo_spawn", 2n], __th_2);
+  const __th_4 = xaSbPut("__acr_b_send", ["rt_acr_send", "rt_acr_clo_send", 2n], __th_3);
+  const __th_5 = xaSbPut("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0n], __th_4);
+  const __th_6 = xaSbPut("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1n], __th_5);
+  const __th_7 = xaSbPut("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1n], __th_6);
+  return xaSbPut("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1n], __th_7);
+}
+
+/** Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed. */
+// local
+/** @caps (!jit !io !try) */
+function xaAcrStExpectAuditErr(label, forms) {
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const r = xaTry(
+    (() => {
+      return xaAcrAuditAndRewriteMod(nth(4n, s1), nth(2n, s1), nth(6n, s1), true);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-pass:")))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-pass reject for " + (label + ("): " + formatSexp(r)))));
+  }
+}
+
+/** Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgErr(label, fnName, ir) {
+  const r = xaTry(
+    (() => {
+      return xaAcrVerifyPostRaCfg(fnName, ir);
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")))) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED (expected acr-cfg reject for " + (label + ("): " + formatSexp(r)))));
+  }
+}
+
+/** Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions. */
+// local
+function xaAcrStScanInsts(insts, i, n, rtM, cloM) {
+  if ((i >= n)) {
+    return cons(rtM, cloM);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = String(xaAirInstOp(ins));
+    const tgt = xaAirVCalleeName(xaAirInstArgs(ins));
+    if (al_equal(op, "call.rt")) {
+      return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, xaSbPut(tgt, true, rtM), cloM);
+    } else if (al_equal(op, "h.clo.new")) {
+      return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, rtM, xaSbPut(tgt, true, cloM));
+    } else {
+      return xaAcrStScanInsts(insts, al_wrap((i + 1n)), n, rtM, cloM);
+    }
+  }
+}
+
+/** Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function. */
+// local
+function xaAcrStScanBlks(blks, i, nb, rtM, cloM) {
+  if ((i >= nb)) {
+    return cons(rtM, cloM);
+  } else {
+    const blk = xaAirVBlkAt(blks, i);
+    const insts = xaAirBlkInsts(blk);
+    const r0 = xaAcrStScanInsts(insts, 0n, xaAirVNinsts(insts), rtM, cloM);
+    const tm = xaAirBlkTerm(blk);
+    const rt1 = (
+      ((!(tm === null)) && al_equal(String(xaAirTermOp(tm)), "tailcall.rt"))
+        ? xaSbPut(xaAirVCalleeName(xaAirTermArgs(tm)), true, head(r0))
+        : head(r0)
+    );
+    return xaAcrStScanBlks(blks, al_wrap((i + 1n)), nb, rt1, tail(r0));
+  }
+}
+
+/** Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module. */
+// local
+function xaAcrStScanMod(fns, rtM, cloM) {
+  if ((fns === null)) {
+    return cons(rtM, cloM);
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    const r = xaAcrStScanBlks(blks, 0n, xaAirVNblks(blks), rtM, cloM);
+    return xaAcrStScanMod(tail(fns), head(r), tail(r));
+  }
+}
+
+/** Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG. */
+// local
+function xaAcrStCompileAndVerify(fns, fnLblMap, dataMap, cmod, cnt, maxNp) {
+  if ((fns === null)) {
+    return cons(cnt, maxNp);
+  } else {
+    const fn = head(fns);
+    const fname = xaAirFnName(fn);
+    const cr = xaBeX64CompileFn(fn, fnLblMap, dataMap, cmod, null);
+    if (al_truthy(xaAirErrP(cr))) {
+      throw new Error(xaCat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)));
+    } else {
+      const ir = nth(0n, tail(cr));
+      const ncmod = nth(1n, tail(cr));
+      const vr = xaAcrVerifyPostRaCfg(fname, ir);
+      if (((head(vr) === null) || (tail(vr) <= 0n))) {
+        throw new Error(("acr-pass-selftest: bad CFG verifier result for " + fname));
+      } else {
+        return xaAcrStCompileAndVerify(tail(fns), fnLblMap, dataMap, ncmod, al_wrap((cnt + 1n)), ((tail(vr) > maxNp) ? tail(vr) : maxNp));
+      }
+    }
+  }
+}
+
+/** Assert that condition cond-p holds, otherwise abort selftest with msg. */
+// local
+function xaAcrStAssert(condP, msg) {
+  if (al_truthy(condP)) {
+    return true;
+  } else {
+    throw new Error(("acr-pass-selftest FAILED: " + msg));
+  }
+}
+
+/** Check that no stock actor rt_clo_* label remains in bclo-refs. */
+// local
+function xaAcrStNoStockActorBclos(refs) {
+  if ((refs === null)) {
+    return true;
+  } else if (al_truthy(xaAcrPActorStockCloP(head(refs)))) {
+    return null;
+  } else {
+    return xaAcrStNoStockActorBclos(tail(refs));
+  }
+}
+
+/**
+ * Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
+ * poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+ */
+/** @caps (!jit !io !try) */
+function xaAcrSelftestPass() {
+  xaAcrStExpectAuditErr("pmap", [
+    [
+      sym("def"),
+      sym("f"),
+      [sym("xs")],
+      [sym("!actors")],
+      [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1n]], sym("xs")]
+    ]
+  ]);
+  xaAcrStExpectAuditErr("node-listen", [[sym("def"), sym("f"), null, [sym("!net"), sym("!actors")], [sym("node-listen"), 1n, 9000n]]]);
+  xaAcrStExpectAuditErr("read-line", [[sym("def"), sym("f"), null, [sym("!io")], [sym("read-line")]]]);
+  xaAcrStExpectAuditErr("sys-exec", [[sym("def"), sym("f"), null, [sym("!exec")], [sym("sys-exec"), [sym("list"), "/bin/true"], ""]]]);
+  xaAcrStExpectAuditErr("proc-spawn", [[sym("def"), sym("f"), null, [sym("!exec")], [sym("proc-spawn"), [sym("list"), "/bin/true"]]]]);
+  xaAcrStExpectAuditErr("xa-jit-call", [
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!jit"), sym("!io"), sym("!try")],
+      [
+        sym("xa-jit-call"),
+        [sym("quote"), [[sym("def"), sym("g"), null, 1n]]],
+        [sym("quote"), sym("g")],
+        null
+      ]
+    ]
+  ]);
+  xaAcrStExpectAuditErr("hclo-force", [
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors"), sym("!dyn")],
+      [sym("let"), [[sym("g"), sym("force")]], sym("g")]
+    ]
+  ]);
+  xaAcrStExpectAuditErr("future-macro", [[sym("def"), sym("f"), null, [sym("!actors")], [sym("future"), 42n]]]);
+  xaAcrStExpectAuditErr("par-let-macro", [
+    [
+      sym("def"),
+      sym("f"),
+      null,
+      [sym("!actors")],
+      [sym("par-let"), [[sym("a"), 1n], [sym("b"), 2n]], [sym("+"), sym("a"), sym("b")]]
+    ]
+  ]);
+  {
+    const sOk = xaAirM4bStage1User([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", true, null, null);
+    const rBclo = xaTry(
+      (() => {
+        return xaAcrAuditAndRewriteMod(nth(4n, sOk), nth(2n, sOk), ["rt_clo_pmap"], true);
+      })
+    );
+    const badLmod = xaAirMkMod(
+      "m",
+      [["d0", "sym", "rt_b_read_line"]],
+      xaAirModFuncs(nth(4n, sOk)),
+      xaAirModAttrs(nth(4n, sOk))
+    );
+    const rData = xaTry(
+      (() => {
+        return xaAcrAuditAndRewriteMod(badLmod, nth(2n, sOk), null, true);
+      })
+    );
+    xaAcrStAssert(al_eq(al_at(rBclo, 0n), sym("err")), "bclo-refs0 rt_clo_pmap not rejected");
+    xaAcrStAssert(al_eq(al_at(rData, 0n), sym("err")), "lmod-data rt_b_read_line not rejected");
+  }
+  const forms = [
+    [
+      sym("def"),
+      sym("spin-sum"),
+      [sym("n"), sym("acc")],
+      [
+        sym("if"),
+        [sym("fx<="), sym("n"), 0n],
+        sym("acc"),
+        [sym("spin-sum"), [sym("fx-"), sym("n"), 1n], [sym("fx+"), sym("acc"), sym("n")]]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("nested-loop"),
+      [sym("i"), sym("j"), sym("acc")],
+      [
+        sym("if"),
+        [sym("fx<="), sym("i"), 0n],
+        sym("acc"),
+        [
+          sym("if"),
+          [sym("fx<="), sym("j"), 0n],
+          [sym("nested-loop"), [sym("fx-"), sym("i"), 1n], 5n, sym("acc")],
+          [
+            sym("nested-loop"),
+            sym("i"),
+            [sym("fx-"), sym("j"), 1n],
+            [sym("fx+"), sym("acc"), [sym("fx+"), sym("i"), sym("j")]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("two-switches"),
+      [sym("x"), sym("y")],
+      [
+        sym("let"),
+        [
+          [
+            sym("a"),
+            [
+              sym("case"),
+              sym("x"),
+              [0n, 10n],
+              [1n, 20n],
+              [2n, 30n],
+              [3n, 40n],
+              [4n, 50n],
+              [5n, 60n],
+              [sym("else"), 99n]
+            ]
+          ],
+          [
+            sym("b"),
+            [
+              sym("case"),
+              sym("y"),
+              [0n, 1n],
+              [1n, 2n],
+              [2n, 3n],
+              [3n, 4n],
+              [4n, 5n],
+              [5n, 6n],
+              [sym("else"), 7n]
+            ]
+          ]
+        ],
+        [sym("fx+"), sym("a"), sym("b")]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("make-adder"),
+      [sym("k")],
+      [sym("lambda"), [sym("x")], [sym("fx+"), sym("x"), sym("k")]]
+    ],
+    [
+      sym("def"),
+      sym("ping"),
+      [sym("n")],
+      [sym("if"), [sym("fx<="), sym("n"), 0n], 0n, [sym("pong"), [sym("fx-"), sym("n"), 1n]]]
+    ],
+    [
+      sym("def"),
+      sym("pong"),
+      [sym("n")],
+      [sym("if"), [sym("fx<="), sym("n"), 0n], 1n, [sym("ping"), [sym("fx-"), sym("n"), 1n]]]
+    ],
+    [
+      sym("def"),
+      sym("try-demo"),
+      [sym("x")],
+      [sym("!try")],
+      [
+        sym("xa-try"),
+        [
+          sym("lambda"),
+          null,
+          [sym("if"), [sym("fx="), sym("x"), 0n], [sym("error"), "boom"], [sym("fx+"), sym("x"), 1n]]
+        ]
+      ]
+    ],
+    [
+      sym("def"),
+      sym("actor-demo"),
+      [sym("target")],
+      [sym("!actors"), sym("!dyn")],
+      [
+        sym("let*"),
+        [
+          [sym("me"), [sym("self")]],
+          [
+            sym("child"),
+            [
+              sym("spawn"),
+              [sym("lambda"), [sym("a"), sym("b")], [sym("fx+"), sym("a"), sym("b")]],
+              [sym("list"), 1n, 2n]
+            ]
+          ],
+          [sym("mon"), [sym("monitor"), sym("child")]],
+          [sym("t1"), [sym("recv-timeout"), 10n]],
+          [sym("m1"), [sym("recv")]],
+          [
+            sym("m2"),
+            [
+              sym("recv-match"),
+              [[sym("list"), [sym("quote"), sym("ok")], sym("v")], sym("v")],
+              [sym("after"), 5n, [sym("quote"), sym("to")]]
+            ]
+          ],
+          [
+            sym("clos"),
+            [
+              sym("list"),
+              sym("self"),
+              sym("spawn"),
+              sym("send"),
+              sym("recv"),
+              sym("recv-timeout"),
+              sym("monitor"),
+              sym("car")
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("null"), sym("target")],
+          [sym("list"), sym("me"), sym("child"), sym("mon"), sym("t1"), sym("m1"), sym("m2"), sym("clos")],
+          [sym("send"), sym("target"), sym("m2")]
+        ]
+      ]
+    ]
+  ];
+  const s1 = xaAirM4bStage1User(forms, "all", true, null, null);
+  const fnLblMap = xaAcrStAddAcrBclos(nth(1n, s1));
+  const cmod0b = nth(2n, s1);
+  const dataMap = nth(3n, s1);
+  const lmod0 = nth(4n, s1);
+  const bclo0 = nth(6n, s1);
+  const coopR = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bclo0, null);
+  const coopStats = nth(2n, coopR);
+  const preR = xaAcrAuditAndRewriteMod(lmod0, cmod0b, bclo0, true);
+  const lmodNew = nth(0n, preR);
+  const bcloNew = nth(1n, preR);
+  const stats = nth(2n, preR);
+  const scan = xaAcrStScanMod(xaAirModFuncs(lmodNew), new Map(), new Map());
+  const rtSeen = head(scan);
+  const cloSeen = tail(scan);
+  xaAcrStAssert(al_bool((nth(2n, coopStats) === 0n)), "coop mode should insert 0 polls");
+  xaAcrStAssert(al_bool((nth(1n, coopStats) > 0n)), "coop mode should rewrite actor ops");
+  xaAcrStAssert(al_bool((nth(0n, stats) > 0n)), "expected non-zero function count");
+  xaAcrStAssert(al_bool((nth(1n, stats) >= 12n)), "expected actor call + closure rewrites");
+  xaAcrStAssert(al_bool((nth(2n, stats) > 0n)), "expected preemption polls inserted");
+  xaAcrStAssert(xaAcrStNoStockActorBclos(bcloNew), "stock actor rt_clo_* leaked into bclo-refs-new");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_self", rtSeen))))), "rt_b_self not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_spawn", rtSeen))))), "rt_b_spawn not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_send", rtSeen))))), "rt_b_send not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_recv", rtSeen))))), "rt_b_recv not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_recv_timeout", rtSeen))))), "rt_b_recv_timeout not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_recv_mbox_raw", rtSeen))))), "rt_b_recv_mbox_raw not rewritten");
+  xaAcrStAssert(al_bool((!(al_truthy(xaSbHasP("rt_b_monitor", rtSeen))))), "rt_b_monitor not rewritten");
+  xaAcrStAssert(xaSbHasP("rt_acr_self", rtSeen), "missing rt_acr_self");
+  xaAcrStAssert(xaSbHasP("rt_acr_spawn", rtSeen), "missing rt_acr_spawn");
+  xaAcrStAssert(xaSbHasP("rt_acr_send", rtSeen), "missing rt_acr_send");
+  xaAcrStAssert(xaSbHasP("rt_acr_recv", rtSeen), "missing rt_acr_recv");
+  xaAcrStAssert(xaSbHasP("rt_acr_recv_timeout", rtSeen), "missing rt_acr_recv_timeout");
+  xaAcrStAssert(xaSbHasP("rt_acr_recv_mbox_raw", rtSeen), "missing rt_acr_recv_mbox_raw");
+  xaAcrStAssert(xaSbHasP("rt_acr_monitor", rtSeen), "missing rt_acr_monitor");
+  xaAcrStAssert(xaSbHasP("rt_acr_poll", rtSeen), "missing rt_acr_poll");
+  xaAcrStAssert(xaSbHasP("__acr_b_self", cloSeen), "missing __acr_b_self");
+  xaAcrStAssert(xaSbHasP("__acr_b_spawn", cloSeen), "missing __acr_b_spawn");
+  xaAcrStAssert(xaSbHasP("__acr_b_send", cloSeen), "missing __acr_b_send");
+  xaAcrStAssert(xaSbHasP("__acr_b_recv", cloSeen), "missing __acr_b_recv");
+  xaAcrStAssert(xaSbHasP("__acr_b_recv_timeout", cloSeen), "missing __acr_b_recv_timeout");
+  xaAcrStAssert(xaSbHasP("__acr_b_monitor", cloSeen), "missing __acr_b_monitor");
+  const cv = xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, 0n, 0n);
+  const s1O2 = xaAirM4bStage1User(forms, "all", true, null, true);
+  const preO2 = xaAcrAuditAndRewriteMod(nth(4n, s1O2), nth(2n, s1O2), nth(6n, s1O2), true);
+  const cvO2 = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, preO2)), xaAcrStAddAcrBclos(nth(1n, s1O2)), nth(3n, s1O2), nth(2n, s1O2), 0n, 0n);
+  xaAcrStAssert(al_bool((head(cvO2) > 0n)), "-O2 compile-and-verify returned 0 funcs");
+  {
+    const ptrFn = xaAirOptRebuildFn(
+      xaAirMkFn("ptr_hdr_bad", [["p", "ptr", null]], ["val"], 0n, 0n, null, null, null, null, null),
+      xaAirListToVec(
+        [
+          xaAirMkBlk(
+            0n,
+            "entry",
+            [["p", "ptr", null]],
+            [],
+            xaAirMkTerm("jump", [[sym("blk-ref"), "hdr", [[sym("var"), "p"]]]], null, null),
+            null
+          ),
+          xaAirMkBlk(
+            1n,
+            "hdr",
+            [["q", "ptr", null]],
+            [],
+            xaAirMkTerm("jump", [[sym("blk-ref"), "hdr", [[sym("var"), "q"]]]], null, null),
+            null
+          )
+        ]
+      )
+    );
+    const ptrMod = xaAirMkMod("ptr_bad", null, [ptrFn], null);
+    const ptrR = xaTry(
+      (() => {
+        return xaAcrAuditAndRewriteMod(ptrMod, null, null, true);
+      })
+    );
+    xaAcrStAssert(al_eq(al_at(ptrR, 0n), sym("err")), "cycle header with raw ptr param was not rejected");
+  }
+  xaAcrStExpectCfgErr("poll-free-loop-after-entry", "mut_loop", [
+    [0n, "xfn_mut_loop"],
+    [18n, 5n],
+    [9n, "rt_acr_poll"],
+    [0n, ".Lhdr"],
+    [12n, 7n, 8n],
+    [10n, 7n, 0n],
+    [5n, "ne", ".Lhdr"],
+    [19n, 5n],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("poll-free-entry-loop", "mut_entry_loop", [[0n, "xfn_mut_el"], [12n, 7n, 8n], [5n, "ne", "xfn_mut_el"], [21n]]);
+  xaAcrStExpectCfgErr("unpolled-ext-tail-jmp", "mut_tail", [[0n, "xfn_mut_tail"], [7n, "xfn_other"]]);
+  xaAcrStExpectCfgErr("unpolled-indirect-jmp-r", "mut_ind", [[0n, "xfn_mut_ind"], [2n, 11n, 10n, 4n], [60n, 11n]]);
+  xaAcrStExpectCfgErr("spoofed-jtbl-clobbered-reg", "mut_spoof", [
+    [0n, "xfn_mut_spoof"],
+    [15n, 11n, "xjtbl_0"],
+    [2n, 11n, 10n, 4n],
+    [60n, 11n],
+    [0n, "xjta_0"],
+    [21n]
+  ]);
+  xaAcrStExpectCfgErr("backedge-lands-after-poll", "mut_after_poll", [[0n, "xfn_mut_ap"], [9n, "rt_acr_poll"], [0n, ".Lafter"], [11n, 7n, 8n], [7n, ".Lafter"]]);
+  return ("acr-pass-selftest ok: funcs=" + String(head(cv)) + " rewrites=" + String(nth(1n, stats)) + " polls=" + String(nth(2n, stats)) + " max_nonpoll=" + String(tail(cv)));
+}
+

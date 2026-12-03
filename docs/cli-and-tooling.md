@@ -2,7 +2,7 @@
 
 This page is the complete operational reference for building, testing, compiling, optimizing, formatting, rendering, and debugging Alien programs.
 
-> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](AIR.md)
+> **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Reference](ACR.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](AIR.md)
 
 ## Table of Contents
 
@@ -49,6 +49,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make assemble` | Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the modular `src/xa_*.aln` compiler files (`~14 ms`). Run after editing any compiler module. |
 | `make test` | Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-exp` ([`lib/exp/`](../lib/exp/)), `alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`, Alien-S, AIR, and legacy call-graph self-tests via `build/alien-runner`. Auto-generates a random `ALIEN_NODE_COOKIE` for TCP actor phases. |
 | `make test-exp` | Runs the [`lib/exp/`](../lib/exp/) package and scripting test suites ([`./tests/run_exp_pkg_test.aln`](../tests/run_exp_pkg_test.aln) `all`) across `-O1`, `-O2`, GC64K, and `air-m4b`, plus Lean 4 extraction of [`exp.path`](api-reference.md#exppath-libexppathaln). |
+| `make test-acr` | Runs the strict x86-64 ACR M:N green-actor test suite ([`tests/acr/run-acr-tests.aln`](../tests/acr/run-acr-tests.aln) `--strict`, 65/65 checks covering preemption, work-stealing, pooling, dirty I/O, links/supervisors, `epoll` TCP/Unix reactor, stock parity, negatives, and scale). |
+| `make test-acr-a64` | Runs the AArch64 ACR E2E test suite ([`tests/acr/run-acr-a64-tests.aln`](../tests/acr/run-acr-a64-tests.aln) plus `t12` supervisors and `t13` `epoll` TCP/Unix reactor under `qemu-aarch64`). |
+| `make bench-acr` | Runs the head-to-head ACR vs. stock OS-thread actor benchmark suite ([`bench/acr/run_acr_bench.aln`](../bench/acr/run_acr_bench.aln)). |
 | `make check` | Runs the consolidated full verification gate (`test` + `examples` + `verify` in one run with zero duplicate work). |
 | `make fuzz` | Runs the pure-Alien differential fuzzer (`alien-fuzz`) with the live Lean 4 oracle. |
 | `make examples` | Compiles and runs the pure-Lisp showcase examples in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). |
@@ -228,7 +231,12 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 | Flag | Description |
 |---|---|
 | `--backend <elf\|gas\|air\|air-m4a\|air-m4b>` | Codegen backend: `elf` (default direct ELF64), `gas`, `air` (AIR codegen + legacy runtime), `air-m4a` (AIR + core portable runtime), or `air-m4b` (AIR + full portable runtime). |
-| `--target <x86-64-linux\|aarch64-linux>` | Target OS/arch (default `x86-64-linux`; `aarch64-linux` routes via AIR AArch64). |
+| `--target <x86-64-linux\|aarch64-linux>` | Target OS/arch (default `x86-64-linux`; `aarch64-linux` routes via AIR AArch64, also supported under `--acr`). |
+| `--acr` | Opt into the first-party **ACR** M:N preemptive green-actor runtime (shorthand for `--runtime=acr`; default builds never invoke ACR and pay zero runtime overhead). See [Concurrency Guide](concurrency-guide.md) and [ACR Reference](ACR.md). |
+| `--runtime <stock\|acr>` | Explicitly select the default OS-thread runtime (`stock`) or the opt-in M:N green-actor runtime (`acr`). |
+| `--acr-workers <N>` | Override the ACR scheduler OS worker count when executing with `--run` (runtime binaries also honor `ALIEN_ACR_WORKERS`, default `min(nproc, 8)`). |
+| `--acr-coop` | Compile ACR in cooperative mode (omit preemption reduction polls; for preemption vs. starvation ablations). |
+| `--no-actor-fastpath` | Disable automatic delegation of single-file actor-free programs to stock `air-m4b` under `--acr`. |
 | `--bin`, `--out-elf <path>` | Output ELF64 path (default: temp file cleaned up after run). |
 | `--out-s <path>` | Keep generated GAS `.s` assembly at `<path>` (with `--backend gas`). |
 | `-O1`, `--O1` | Default fast optimization tier (`~45 ms` cold small-file compile). |
@@ -322,6 +330,10 @@ build/alien --verify-native --file app.aln --opt --json
 
 # Trace and profile a run
 build/alien --file app.aln --trace my-fn --profile-json --run main
+
+# Compile & run with the opt-in ACR M:N green-actor runtime (x86-64 or AArch64)
+build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file server.aln --run main
+build/alien --acr --target aarch64-linux -O2 --lib-dir lib --file server.aln --out-elf build/server_arm64
 ```
 
 ### `--json` Diagnostic Schema

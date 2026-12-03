@@ -1159,7 +1159,7 @@ xrt_stage0_vm_selftest(RepoRoot, CcCmd, AugPath) ->
             end
     end.
 
-%% Canonical ordered list of the 23 compiler modules matching Makefile COMPILER_MODULES.
+%% Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
 xrt_compiler_modules() ->
     [
         "src/xa_ir_asm.aln",
@@ -1184,7 +1184,17 @@ xrt_compiler_modules() ->
         "src/xa_be_a64.aln",
         "src/xa_comp_analysis.aln",
         "src/xa_comp_expr.aln",
-        "src/xa_comp_mod.aln"
+        "src/xa_comp_mod.aln",
+        "src/xa_acr_driver.aln",
+        "src/xa_acr_x64_switch.aln",
+        "src/xa_acr_a64_switch.aln",
+        "src/xa_acr_links.aln",
+        "src/xa_acr_runtime.aln",
+        "src/xa_acr_dirty_io.aln",
+        "src/xa_acr_reactor.aln",
+        "src/xa_acr_pass.aln",
+        "src/xa_acr_compile.aln",
+        "src/xa_acr_compile_a64.aln"
     ].
 
 %% Populate stub compiler module files under temp-dir/src for assemble atomicity verification.
@@ -1262,7 +1272,7 @@ xrt_assemble_atomicity_check(RepoRoot, MakeCmd, AugPath) ->
             AlienBin = exp_sh:path_join(RepoRoot, "build/alien"),
             Out = exp_sh:path_join(D, "src/xa_compiler_all.aln"),
             Expected = exp_sh:path_join(D, "expected"),
-            Last = exp_sh:path_join(D, "src/xa_comp_mod.aln"),
+            Last = exp_sh:path_join(D, "src/xa_acr_compile_a64.aln"),
             LastBak = exp_sh:path_join(D, "last-module"),
             OldLink = exp_sh:path_join(D, "old"),
             case (not al_truthy(sys_mkdir(SrcDir))) of

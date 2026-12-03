@@ -911,7 +911,7 @@
     (print "Usage: alien [options]")
     (print "")
     (print "Modes:")
-    (print "  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln")
+    (print "  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln")
     (print "  --file <path>             Input .aln source file to compile or extract")
     (print "  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     (print "  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
@@ -945,6 +945,11 @@
     (print "Backend & Output:")
     (print "  --backend <elf|gas|air|air-m4a|air-m4b>")
     (print "                            Backend: elf (default), gas, air, air-m4a, or air-m4b")
+    (print "  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)")
+    (print "  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
+    (print "  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
+    (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
+    (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     (print "  --target <x86-64-linux|aarch64-linux>")
     (print "                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
     (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
@@ -1054,6 +1059,35 @@
               (equal b "air-m4a") (equal b "air-m4b"))
         (xac-parse-args-loop (cdr rest) (put (put opts "backend" b) "backend-set" t))
         (cons nil (cat "invalid --backend value: " b " (expected elf, gas, air, air-m4a, or air-m4b)"))))))
+
+;; Validate and store a --runtime value ("stock" or "acr") into opts.
+(def xac-set-runtime ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (cond
+    ((equal val "acr")
+     (xac-parse-args-loop rest (put (put opts "acr" t) "runtime-set" t)))
+    ((equal val "stock")
+     (xac-parse-args-loop rest (put (put opts "acr" nil) "runtime-set" t)))
+    (t
+     (cons nil (cat "invalid --runtime value: " val " (expected stock or acr)")))))
+
+;; Consume and validate the --runtime <stock|acr> flag.
+(def xac-take-runtime ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil "missing value for --runtime (expected stock or acr)")
+    (xac-set-runtime (car rest) (cdr rest) opts)))
+
+;; Validate and store an --acr-workers integer in 1..64 into opts.
+(def xac-set-acr-workers ((raw str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (let ((val (xac-parse-uint raw)))
+    (if (or (null val) (< val 1) (> val 64))
+      (cons nil (cat "invalid --acr-workers value: " raw " (expected integer 1..64)"))
+      (xac-parse-args-loop rest (put opts "acr-workers" (str val))))))
+
+;; Consume and validate the --acr-workers <1..64> flag.
+(def xac-take-acr-workers ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (null rest)
+    (cons nil "missing integer value for --acr-workers (expected 1..64)")
+    (xac-set-acr-workers (car rest) (cdr rest) opts)))
 
 ;; Check whether the parsed CLI options target aarch64-linux.
 (def xac-a64-target-p ((opts xac-Opts)) -> bool
@@ -1226,6 +1260,20 @@
          (xac-take-caps rest opts))
         ((equal a "--backend")
          (xac-take-backend rest opts))
+        ((equal a "--acr")
+         (xac-parse-args-loop rest (put (put opts "acr" t) "runtime-set" t)))
+        ((equal a "--runtime")
+         (xac-take-runtime rest opts))
+        ((xac-starts-with-p a "--runtime=")
+         (xac-set-runtime (sub a 10 (len a)) rest opts))
+        ((equal a "--acr-coop")
+         (xac-parse-args-loop rest (put opts "acr-coop" t)))
+        ((equal a "--acr-workers")
+         (xac-take-acr-workers rest opts))
+        ((xac-starts-with-p a "--acr-workers=")
+         (xac-set-acr-workers (sub a 14 (len a)) rest opts))
+        ((equal a "--no-actor-fastpath")
+         (xac-parse-args-loop rest (put opts "no-actor-fastpath" t)))
         ((equal a "--target")
          (xac-take-target rest opts))
         ((or (equal a "--bin") (equal a "--out-elf"))
@@ -1366,7 +1414,7 @@
     (reverse r9)))
 
 ;; ---------------------------------------------------------------------------
-;; Mode 1: --assemble <dir> (23 modular .aln files -> xa_compiler_all.aln)
+;; Mode 1: --assemble <dir> (33 modular .aln files -> xa_compiler_all.aln)
 ;; ---------------------------------------------------------------------------
 
 ;; Return the ordered list of modular compiler .aln source files concatenated by --assemble.
@@ -1394,7 +1442,17 @@
     "xa_be_a64.aln"
     "xa_comp_analysis.aln"
     "xa_comp_expr.aln"
-    "xa_comp_mod.aln"))
+    "xa_comp_mod.aln"
+    "xa_acr_driver.aln"
+    "xa_acr_x64_switch.aln"
+    "xa_acr_a64_switch.aln"
+    "xa_acr_links.aln"
+    "xa_acr_runtime.aln"
+    "xa_acr_dirty_io.aln"
+    "xa_acr_reactor.aln"
+    "xa_acr_pass.aln"
+    "xa_acr_compile.aln"
+    "xa_acr_compile_a64.aln"))
 
 ;; Read all compiler module files in order, inserting newline separators and verifying each exists.
 (def xac-read-modules-loop ((dir str) (mods xac-StrList) (first bool) (acc-rev xac-StrList)) -> (xac-Result any) (!fs-ro !try)
@@ -2653,6 +2711,19 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    (append tail0 (list "--no-typecheck"))
                    tail0))
            (cmd (cond
+                  ((and (get opts "acr") (null (get opts "acr-fastpath")))
+                   (let* ((coop (get opts "acr-coop"))
+                          (o2 (get opts "o2"))
+                          (entry (cond
+                                   ((and is-a64 coop) "xa-acr-compile-a64-elf-coop-packed")
+                                   ((and is-a64 o2) "xa-acr-compile-a64-elf-o2-packed")
+                                   (is-a64 "xa-acr-compile-a64-elf-packed")
+                                   (coop "xa-acr-compile-elf-coop-packed")
+                                   (o2 "xa-acr-compile-elf-o2-packed")
+                                   (t "xa-acr-compile-elf-packed"))))
+                     (append (list compiler "--call" entry)
+                             in-flags
+                             tail)))
                   (is-a64
                    (if (or prof use-full (get opts "no-shake") (get opts "o2"))
                      (append (list compiler "--call" "xa-compile-air-a64-to-elf-full-prof")
@@ -2894,41 +2965,61 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (xac-rm-temp-dir dir)
            rc))))))
 
-;; Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward.
+;; Execute the built binary's --run/--call entrypoint (or direct standalone execution for --acr without --bin),
+;; applying optional ALIEN_ACR_WORKERS and qemu-aarch64 emulation, and cleaning up temporary executables afterward.
 (def xac-run-built ((opts xac-Opts) (bin-path str) (tmp-bin bool) (used-backend str) (t0 i64)) -> i64 (!io !fs !exec !try)
-  (let ((run-fn (get opts "run")))
-    (if (null run-fn)
+  (let* ((run-fn (get opts "run"))
+         (acr-auto-run (and (get opts "acr") tmp-bin (null run-fn))))
+    (if (and (null run-fn) (not acr-auto-run))
       (progn
         (if tmp-bin (xac-safe-unlink bin-path) nil)
         0)
-      (let* ((cmd (xac-append-run-flags (list (xac-explicit-path bin-path) "--call" run-fn) opts))
-             (ex (sys-exec cmd ""))
-             (rc (nth 0 ex))
-             (out (nth 1 ex))
-             (err (nth 2 ex))
-             (nrc (xac-norm-rc rc)))
-        (progn
-          (if (get opts "json")
-            (if (fx= rc 0)
-              (print
-                (bytes-concat
-                  (list
-                    "{\"ok\":true,\"stage\":\"run\",\"bin\":"
-                    (xac-json-str (if tmp-bin "" bin-path))
-                    ",\"backend\":" (xac-json-str used-backend)
-                    ",\"stdout\":" (xac-json-str out)
-                    ",\"stderr\":" (xac-json-str err)
-                    ",\"rc\":0,\"ms\":"
-                    (xac-format-ms (- (sys-time-ns) t0))
-                    "}")))
-              (xac-emit-json-err "run"
-                (xac-pick-err-msg out err "program exited with non-zero status")
-                nrc t0))
-            (xac-forward-io out err))
-          (if tmp-bin (xac-safe-unlink bin-path) nil)
-          nrc)))))
+      (let* ((need-qemu (and (get opts "acr") (xac-a64-target-p opts) (not (xac-jit-host-a64-p))))
+             (qbin (if need-qemu (xac-jit-find-qemu) nil)))
+        (if (and need-qemu (null qbin))
+          (progn
+            (if tmp-bin (xac-safe-unlink bin-path) nil)
+            (xac-err-opts opts "run" "--acr --target aarch64-linux execution requires qemu-aarch64 (not found)" 1 t0))
+          (let* ((exe-path (if need-qemu (xac-jit-abs-comp bin-path) (xac-explicit-path bin-path)))
+                 (base-cmd (if (null run-fn)
+                             (list exe-path)
+                             (list exe-path "--call" run-fn)))
+                 (cmd0 (xac-append-run-flags base-cmd opts))
+                 (cmd1 (if need-qemu (cons qbin cmd0) cmd0))
+                 (acr-w (get opts "acr-workers"))
+                 (cmd (if (not (null acr-w))
+                        (cons "/bin/sh"
+                          (cons "-c"
+                            (cons "ALIEN_ACR_WORKERS=\"$1\"; shift; export ALIEN_ACR_WORKERS; exec \"$@\""
+                              (cons "alien-acr" (cons acr-w cmd1)))))
+                        cmd1))
+                 (ex (sys-exec cmd ""))
+                 (rc (nth 0 ex))
+                 (out (nth 1 ex))
+                 (err (nth 2 ex))
+                 (nrc (xac-norm-rc rc)))
+            (progn
+              (if (get opts "json")
+                (if (fx= rc 0)
+                  (print
+                    (bytes-concat
+                      (list
+                        "{\"ok\":true,\"stage\":\"run\",\"bin\":"
+                        (xac-json-str (if tmp-bin "" bin-path))
+                        ",\"backend\":" (xac-json-str used-backend)
+                        ",\"stdout\":" (xac-json-str out)
+                        ",\"stderr\":" (xac-json-str err)
+                        ",\"rc\":0,\"ms\":"
+                        (xac-format-ms (- (sys-time-ns) t0))
+                        "}")))
+                  (xac-emit-json-err "run"
+                    (xac-pick-err-msg out err "program exited with non-zero status")
+                    nrc t0))
+                (xac-forward-io out err))
+              (if tmp-bin (xac-safe-unlink bin-path) nil)
+              nrc)))))))
 
-;; Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
+;; Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
 (def xac-do-compile-with ((opts xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let* ((destination (get opts "bin"))
          ;; An explicit XAO destination is published by the linker, including
@@ -2940,8 +3031,16 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              ;; A timed-out daemon can still finish writing to its private path
              ;; while the cold compiler writes to out_bin.
              (fast-staged (if tmp-dir (xac-path-join tmp-dir "out_fast") nil))
-             (emit-ok (or (null (get opts "json")) (null (get opts "run"))))
+             (will-run (or (not (null (get opts "run")))
+                           (and (get opts "acr") (null destination))))
+             (emit-ok (cond
+                        ((get opts "json") (not will-run))
+                        ((and (get opts "acr") (null destination)) nil)
+                        (t t)))
              (res (cond
+                    ((and (get opts "acr") (null (get opts "acr-fastpath")))
+                     (let ((bname (if (xac-a64-target-p opts) "acr-a64" "acr")))
+                       (cons (xac-build-elf-as opts compiler staged bname t0 emit-ok) bname)))
                     ((get opts "xao-cache")
                      (cons (xac-build-xao opts compiler self-dir staged t0 emit-ok) "xao"))
                     ((xac-a64-target-p opts)
@@ -3258,11 +3357,37 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
              (cons t (cadr ex))
              (cons nil (cat "Cannot prepare source bundle in private XAO cache: " xao-dir)))))))))
 
+;; Return true iff source text src contains none of the conservative actor/import/socket needles.
+(def xac-acr-no-needles-p ((src str) (needles xac-StrList)) -> bool
+  (cond
+    ((null needles) t)
+    ((fx>= (string-find src (car needles) 0) 0) nil)
+    (t (xac-acr-no-needles-p src (cdr needles)))))
+
+;; Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+(def xac-acr-source-actor-free-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (not (eq (at r 0) 'ok))
+      nil
+      (xac-acr-no-needles-p (at r 1)
+        (list "(import" "(load" "(include" "(require" "spawn" "self" "send" "recv" "receive"
+              "monitor" "!actors" "supervisor" "link" "unlink" "trap-exit" "exit-actor" "epoll"
+              "__acr" "acr-" "unix-" "node-" "future" "pmap" "pfold" "par-run")))))
+
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
-  (let* ((eff-opts (if (and (get opts "auto-xao") (null (get opts "xao-cache")))
-                     (put opts "xao-cache" (xac-path-join (xac-dirname file-p) ".alien_xao_cache"))
-                     opts))
+  (let* ((acr-fp (and (get opts "acr")
+                      (null (get opts "acr-coop"))
+                      (null (get opts "acr-workers"))
+                      (null (get opts "no-actor-fastpath"))
+                      (not (xac-a64-target-p opts))
+                      (xac-acr-source-actor-free-p file-p)))
+         (opts0 (if acr-fp
+                  (put (put opts "acr-fastpath" t) "backend" "air-m4b")
+                  opts))
+         (eff-opts (if (and (get opts0 "auto-xao") (null (get opts0 "xao-cache")))
+                     (put opts0 "xao-cache" (xac-path-join (xac-dirname file-p) ".alien_xao_cache"))
+                     opts0))
          (xao-dir (get eff-opts "xao-cache"))
          (use-xao (and (not (null xao-dir)) (null (get eff-opts "opt")))))
     (if use-xao
@@ -6547,6 +6672,42 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (print (cat (if dup-ok "[PASS] " "[FAIL] ") "dup-scan detects cross-file generic (def (f a) ...) duplicates"))
       (if (and (null e1) (null e2) (null e3) imp-ok b-ok args-ok dup-ok) 0 1))))
 
+;; Reject invalid --acr option combinations and ACR-only flags used without --acr.
+(def xac-acr-conflict-err ((opts xac-Opts)) -> any
+  (cond
+    ((null (get opts "acr"))
+     (cond
+       ((get opts "acr-coop")
+        (cons "cli" "--acr-coop requires --acr (or --runtime acr)"))
+       ((not (null (get opts "acr-workers")))
+        (cons "cli" "--acr-workers requires --acr (or --runtime acr)"))
+       ((get opts "no-actor-fastpath")
+        (cons "cli" "--no-actor-fastpath requires --acr (or --runtime acr)"))
+       (t nil)))
+    ((and (get opts "acr-coop") (get opts "o2"))
+     (cons "compile" "--acr-coop cannot be combined with -O2"))
+    ((not (null (get opts "jit-aln")))
+     (cons "cli" "--acr cannot be combined with --jit-aln"))
+    ((or (get opts "sandbox") (get opts "safe-jit"))
+     (cons "cli" "--acr cannot be combined with --sandbox or --safe-jit"))
+    ((and (get opts "backend-set") (not (equal (get opts "backend") "air-m4b")))
+     (cons "compile" (cat "--acr does not support --backend " (get opts "backend"))))
+    ((get opts "fast")
+     (cons "compile" "--acr cannot be combined with --fast"))
+    ((or (get opts "xao-cache") (get opts "auto-xao"))
+     (cons "compile" "--acr cannot be combined with --xao-cache or --auto-xao"))
+    ((not (null (get opts "eval-fast")))
+     (cons "cli" "--acr cannot be combined with --eval-fast"))
+    ((or (get opts "compile-daemon") (get opts "daemon-start")
+         (get opts "daemon-stop") (get opts "daemon-status"))
+     (cons "cli" "--acr cannot be combined with daemon modes"))
+    ((or (get opts "verify") (get opts "verify-native") (get opts "lean")
+         (not (null (get opts "render"))) (get opts "fmt")
+         (get opts "expand-macros") (get opts "emit-air") (get opts "emit-air-l")
+         (not (null (get opts "setup-git-diff"))) (get opts "reader-self-test"))
+     (cons "cli" "--acr can only be used with ELF compilation (--file or --aln-manifest)"))
+    (t nil)))
+
 ;; Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 (def xac-no-typecheck-conflict-err ((opts xac-Opts)) -> any
   (cond
@@ -6599,6 +6760,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    ((or (get opts0 "verify-native") (and (get opts0 "verify") (get opts0 "native")))
                     (let ((ce (xac-verify-native-conflict-err opts0)))
                       (if (null ce) nil (cons "verify-native" ce))))
+                   ((not (null (xac-acr-conflict-err opts0)))
+                    (xac-acr-conflict-err opts0))
                    ((not (null (xac-no-typecheck-conflict-err opts0)))
                     (xac-no-typecheck-conflict-err opts0))
                    ((not (null (xac-fmt-only-opt-err opts0)))

@@ -1,0 +1,1908 @@
+% [Alien pure view (erlang) | 63 fns, 0 structs | 3 effectful]
+-module(alien_mod).
+-export([xa_acr_audit_and_rewrite_mod/4, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
+
+%% Return t iff string s begins with prefix pfx.
+% local
+xa_acr_p_starts_with_p(S, Pfx) ->
+    case is_list(S) of
+        true ->
+            begin
+                Np = al_len(Pfx),
+                ((al_len(S) >= Np) andalso (al_sub(S, 0, Np) =:= Pfx))
+            end;
+        false -> nil
+    end.
+
+%% Return t iff string s ends with suffix sfx.
+% local
+xa_acr_p_ends_with_p(S, Sfx) ->
+    case is_list(S) of
+        true ->
+            begin
+                Ns = al_len(S),
+                Nx = al_len(Sfx),
+                ((Ns >= Nx) andalso (al_sub(S, al_wrap((Ns - Nx)), Ns) =:= Sfx))
+            end;
+        false -> nil
+    end.
+
+%% Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+% local
+xa_acr_p_rewrite_link_hook(Nm) ->
+    case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_link")) of
+        true -> "rt_acr_link";
+        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_unlink")) of
+            true -> "rt_acr_unlink";
+            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_trap_exit")) of
+                true -> "rt_acr_trap_exit";
+                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_exit_signal")) of
+                    true -> "rt_acr_exit_signal";
+                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_epoll_wait_fd")) of
+                        true -> "rt_acr_epoll_wait_fd";
+                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_listen")) of
+                            true -> "rt_acr_tcp_listen";
+                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_accept")) of
+                                true -> "rt_acr_tcp_accept";
+                                false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_connect")) of
+                                    true -> "rt_acr_tcp_connect";
+                                    false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_read")) of
+                                        true -> "rt_acr_tcp_read";
+                                        false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_write")) of
+                                            true -> "rt_acr_tcp_write";
+                                            false -> case al_truthy(xa_acr_p_ends_with_p(Nm, "__acr_rt_tcp_close")) of
+                                                true -> "rt_acr_tcp_close";
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Strip the internal __xa_b_ builtin-alias prefix when present.
+% local
+xa_acr_p_strip_b_pfx(Nm) ->
+    case (is_list(Nm) andalso (al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "__xa_b_")) of
+        true -> al_sub(Nm, 7, al_len(Nm));
+        false -> Nm
+    end.
+
+%% Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
+% local
+xa_acr_p_forbidden_rt_p(Nm) ->
+    ((Nm =:= "rt_b_node_listen") orelse
+        (Nm =:= "rt_b_node_connect") orelse
+        (Nm =:= "rt_b_xa_jit_call") orelse
+        (Nm =:= "rt_b_xa_jit_sandbox") orelse
+        (Nm =:= "rt_b_xa_jit_sandbox_stats") orelse
+        (Nm =:= "rt_b_xa_jit_sandbox_isolated") orelse
+        (Nm =:= "rt_b_future") orelse
+        (Nm =:= "rt_b_force") orelse
+        (Nm =:= "rt_b_pmap") orelse
+        (Nm =:= "rt_b_pmap_vec") orelse
+        (Nm =:= "rt_b_pfold") orelse
+        (Nm =:= "rt_b_par_run") orelse
+        (Nm =:= "rt_b_proc_spawn") orelse
+        (Nm =:= "rt_b_proc_write") orelse
+        (Nm =:= "rt_b_proc_read_line") orelse
+        (Nm =:= "rt_b_proc_wait") orelse
+        (Nm =:= "rt_b_sys_exec") orelse
+        (Nm =:= "rt_b_read_line") orelse
+        (Nm =:= "rt_b_mmap_file") orelse
+        (Nm =:= "rt_b_sys_lstat") orelse
+        (Nm =:= "rt_b_sys_readlink") orelse
+        (Nm =:= "rt_b_sys_getcwd") orelse
+        (Nm =:= "rt_b_sys_readdir")).
+
+%% Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
+% local
+xa_acr_p_forbidden_clo_p(Lbl) ->
+    ((Lbl =:= "rt_clo_node_listen") orelse
+        (Lbl =:= "rt_clo_node_connect") orelse
+        (Lbl =:= "rt_clo_xa_jit_call") orelse
+        (Lbl =:= "rt_clo_xa_jit_sandbox") orelse
+        (Lbl =:= "rt_clo_xa_jit_sandbox_stats") orelse
+        (Lbl =:= "rt_clo_xa_jit_sandbox_isolated") orelse
+        (Lbl =:= "rt_clo_future") orelse
+        (Lbl =:= "rt_clo_force") orelse
+        (Lbl =:= "rt_clo_pmap") orelse
+        (Lbl =:= "rt_clo_pmap_vec") orelse
+        (Lbl =:= "rt_clo_pfold") orelse
+        (Lbl =:= "rt_clo_par_run") orelse
+        (Lbl =:= "rt_clo_proc_spawn") orelse
+        (Lbl =:= "rt_clo_proc_write") orelse
+        (Lbl =:= "rt_clo_proc_read_line") orelse
+        (Lbl =:= "rt_clo_proc_wait") orelse
+        (Lbl =:= "rt_clo_sys_exec") orelse
+        (Lbl =:= "rt_clo_read_line") orelse
+        (Lbl =:= "rt_clo_mmap_file") orelse
+        (Lbl =:= "rt_clo_sys_lstat") orelse
+        (Lbl =:= "rt_clo_sys_readlink") orelse
+        (Lbl =:= "rt_clo_sys_getcwd") orelse
+        (Lbl =:= "rt_clo_sys_readdir")).
+
+%% Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
+% local
+xa_acr_p_forbidden_bare_p(Nm) ->
+    ((Nm =:= "node-listen") orelse
+        (Nm =:= "node-connect") orelse
+        (Nm =:= "xa-jit-call") orelse
+        (Nm =:= "xa-jit-sandbox") orelse
+        (Nm =:= "xa-jit-sandbox-stats") orelse
+        (Nm =:= "xa-jit-sandbox-isolated") orelse
+        (Nm =:= "future") orelse
+        (Nm =:= "__xa_future") orelse
+        (Nm =:= "force") orelse
+        (Nm =:= "pmap") orelse
+        (Nm =:= "pmap-vec") orelse
+        (Nm =:= "pfold") orelse
+        (Nm =:= "par-run") orelse
+        (Nm =:= "__xa_par_run") orelse
+        (Nm =:= "proc-spawn") orelse
+        (Nm =:= "proc-write") orelse
+        (Nm =:= "proc-read-line") orelse
+        (Nm =:= "proc-wait") orelse
+        (Nm =:= "sys-exec") orelse
+        (Nm =:= "read-line") orelse
+        (Nm =:= "mmap-file") orelse
+        (Nm =:= "sys-lstat") orelse
+        (Nm =:= "sys-readlink") orelse
+        (Nm =:= "sys-getcwd") orelse
+        (Nm =:= "sys-readdir")).
+
+%% Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
+% local
+xa_acr_p_forbidden_sym_p(Nm) ->
+    case is_list(Nm) of
+        true ->
+            case xa_acr_p_forbidden_rt_p(Nm) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_acr_p_forbidden_clo_p(Nm)
+            end;
+        false -> nil
+    end.
+
+%% Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+% local
+xa_acr_p_rewrite_actor_rt(Nm) ->
+    case (Nm =:= "rt_b_self") of
+        true -> "rt_acr_self";
+        false -> case (Nm =:= "rt_b_spawn") of
+            true -> "rt_acr_spawn";
+            false -> case (Nm =:= "rt_b_send") of
+                true -> "rt_acr_send";
+                false -> case (Nm =:= "rt_b_recv") of
+                    true -> "rt_acr_recv";
+                    false -> case (Nm =:= "rt_b_recv_timeout") of
+                        true -> "rt_acr_recv_timeout";
+                        false -> case (Nm =:= "rt_b_recv_mbox_raw") of
+                            true -> "rt_acr_recv_mbox_raw";
+                            false -> case (Nm =:= "rt_b_monitor") of
+                                true -> "rt_acr_monitor";
+                                false -> case (Nm =:= "rt_b_read_file") of
+                                    true -> "rt_acr_io_read_file";
+                                    false -> case (Nm =:= "rt_b_write_file") of
+                                        true -> "rt_acr_io_write_file";
+                                        false -> case (Nm =:= "rt_b_append_file") of
+                                            true -> "rt_acr_io_append_file";
+                                            false -> case (Nm =:= "rt_b_bytes_write_file") of
+                                                true -> "rt_acr_io_bytes_write_file";
+                                                false -> case (Nm =:= "rt_b_sys_stat") of
+                                                    true -> "rt_acr_io_sys_stat";
+                                                    false -> case (Nm =:= "rt_b_sys_mkdir") of
+                                                        true -> "rt_acr_io_sys_mkdir";
+                                                        false -> case (Nm =:= "rt_b_sys_rename") of
+                                                            true -> "rt_acr_io_sys_rename";
+                                                            false -> case (Nm =:= "rt_b_sys_unlink") of
+                                                                true -> "rt_acr_io_sys_unlink";
+                                                                false -> case (Nm =:= "rt_b_unix_listen") of
+                                                                    true -> "rt_acr_unix_listen";
+                                                                    false -> case (Nm =:= "rt_b_unix_connect") of
+                                                                        true -> "rt_acr_unix_connect";
+                                                                        false -> case (Nm =:= "rt_b_unix_accept") of
+                                                                            true -> "rt_acr_unix_accept";
+                                                                            false -> case (Nm =:= "rt_b_unix_read_line") of
+                                                                                true -> "rt_acr_unix_read_line";
+                                                                                false -> case (Nm =:= "rt_b_unix_read_line_bounded") of
+                                                                                    true -> "rt_acr_unix_read_line_bounded";
+                                                                                    false -> case (Nm =:= "rt_b_unix_write") of
+                                                                                        true -> "rt_acr_unix_write";
+                                                                                        false -> case (Nm =:= "rt_b_unix_write_bounded") of
+                                                                                            true -> "rt_acr_unix_write_bounded";
+                                                                                            false -> case (Nm =:= "rt_b_unix_close") of
+                                                                                                true -> "rt_acr_unix_close";
+                                                                                                false -> nil
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
+% local
+xa_acr_p_rewrite_actor_clo(Nm) ->
+    S = xa_acr_p_strip_b_pfx(Nm),
+    case ((S =:= "self") orelse (S =:= "rt_b_self") orelse (S =:= "rt_clo_self")) of
+        true -> "__acr_b_self";
+        false -> case ((S =:= "spawn") orelse (S =:= "rt_b_spawn") orelse (S =:= "rt_clo_spawn")) of
+            true -> "__acr_b_spawn";
+            false -> case ((S =:= "send") orelse (S =:= "rt_b_send") orelse (S =:= "rt_clo_send")) of
+                true -> "__acr_b_send";
+                false -> case ((S =:= "recv") orelse (S =:= "rt_b_recv") orelse (S =:= "rt_clo_recv")) of
+                    true -> "__acr_b_recv";
+                    false -> case ((S =:= "recv-timeout") orelse
+                        (S =:= "recv_timeout") orelse
+                        (S =:= "rt_b_recv_timeout") orelse
+                        (S =:= "rt_clo_recv_timeout")) of
+                        true -> "__acr_b_recv_timeout";
+                        false -> case ((S =:= "__xa_recv_mbox_raw") orelse
+                            (S =:= "recv-mbox-raw") orelse
+                            (S =:= "recv_mbox_raw") orelse
+                            (S =:= "rt_b_recv_mbox_raw") orelse
+                            (S =:= "rt_clo_recv_mbox_raw")) of
+                            true -> "__acr_b_recv_mbox_raw";
+                            false -> case ((S =:= "monitor") orelse (S =:= "rt_b_monitor") orelse (S =:= "rt_clo_monitor")) of
+                                true -> "__acr_b_monitor";
+                                false -> case ((S =:= "read-file") orelse
+                                    (S =:= "read_file") orelse
+                                    (S =:= "rt_b_read_file") orelse
+                                    (S =:= "rt_clo_read_file")) of
+                                    true -> "__acr_b_read_file";
+                                    false -> case ((S =:= "write-file") orelse
+                                        (S =:= "write_file") orelse
+                                        (S =:= "rt_b_write_file") orelse
+                                        (S =:= "rt_clo_write_file")) of
+                                        true -> "__acr_b_write_file";
+                                        false -> case ((S =:= "append-file") orelse
+                                            (S =:= "append_file") orelse
+                                            (S =:= "rt_b_append_file") orelse
+                                            (S =:= "rt_clo_append_file")) of
+                                            true -> "__acr_b_append_file";
+                                            false -> case ((S =:= "bytes-write-file") orelse
+                                                (S =:= "bytes_write_file") orelse
+                                                (S =:= "rt_b_bytes_write_file") orelse
+                                                (S =:= "rt_clo_bytes_write_file")) of
+                                                true -> "__acr_b_bytes_write_file";
+                                                false -> case ((S =:= "sys-stat") orelse
+                                                    (S =:= "sys_stat") orelse
+                                                    (S =:= "rt_b_sys_stat") orelse
+                                                    (S =:= "rt_clo_sys_stat")) of
+                                                    true -> "__acr_b_sys_stat";
+                                                    false -> case ((S =:= "sys-mkdir") orelse
+                                                        (S =:= "sys_mkdir") orelse
+                                                        (S =:= "rt_b_sys_mkdir") orelse
+                                                        (S =:= "rt_clo_sys_mkdir")) of
+                                                        true -> "__acr_b_sys_mkdir";
+                                                        false -> case ((S =:= "sys-rename") orelse
+                                                            (S =:= "sys_rename") orelse
+                                                            (S =:= "rt_b_sys_rename") orelse
+                                                            (S =:= "rt_clo_sys_rename")) of
+                                                            true -> "__acr_b_sys_rename";
+                                                            false -> case ((S =:= "sys-unlink") orelse
+                                                                (S =:= "sys_unlink") orelse
+                                                                (S =:= "rt_b_sys_unlink") orelse
+                                                                (S =:= "rt_clo_sys_unlink")) of
+                                                                true -> "__acr_b_sys_unlink";
+                                                                false -> case ((S =:= "unix-listen") orelse
+                                                                    (S =:= "unix_listen") orelse
+                                                                    (S =:= "rt_b_unix_listen") orelse
+                                                                    (S =:= "rt_clo_unix_listen")) of
+                                                                    true -> "__acr_b_unix_listen";
+                                                                    false -> case ((S =:= "unix-connect") orelse
+                                                                        (S =:= "unix_connect") orelse
+                                                                        (S =:= "rt_b_unix_connect") orelse
+                                                                        (S =:= "rt_clo_unix_connect")) of
+                                                                        true -> "__acr_b_unix_connect";
+                                                                        false -> case ((S =:= "unix-accept") orelse
+                                                                            (S =:= "unix_accept") orelse
+                                                                            (S =:= "rt_b_unix_accept") orelse
+                                                                            (S =:= "rt_clo_unix_accept")) of
+                                                                            true -> "__acr_b_unix_accept";
+                                                                            false -> case ((S =:= "unix-read-line") orelse
+                                                                                (S =:= "unix_read_line") orelse
+                                                                                (S =:= "rt_b_unix_read_line") orelse
+                                                                                (S =:= "rt_clo_unix_read_line")) of
+                                                                                true -> "__acr_b_unix_read_line";
+                                                                                false -> case ((S =:= "unix-read-line-bounded") orelse
+                                                                                    (S =:= "unix_read_line_bounded") orelse
+                                                                                    (S =:= "rt_b_unix_read_line_bounded") orelse
+                                                                                    (S =:= "rt_clo_unix_read_line_bounded")) of
+                                                                                    true -> "__acr_b_unix_read_line_bounded";
+                                                                                    false -> case ((S =:= "unix-write") orelse
+                                                                                        (S =:= "unix_write") orelse
+                                                                                        (S =:= "rt_b_unix_write") orelse
+                                                                                        (S =:= "rt_clo_unix_write")) of
+                                                                                        true -> "__acr_b_unix_write";
+                                                                                        false -> case ((S =:= "unix-write-bounded") orelse
+                                                                                            (S =:= "unix_write_bounded") orelse
+                                                                                            (S =:= "rt_b_unix_write_bounded") orelse
+                                                                                            (S =:= "rt_clo_unix_write_bounded")) of
+                                                                                            true -> "__acr_b_unix_write_bounded";
+                                                                                            false -> case ((S =:= "unix-close") orelse
+                                                                                                (S =:= "unix_close") orelse
+                                                                                                (S =:= "rt_b_unix_close") orelse
+                                                                                                (S =:= "rt_clo_unix_close")) of
+                                                                                                true -> "__acr_b_unix_close";
+                                                                                                false -> nil
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
+% local
+xa_acr_p_actor_stock_clo_p(Lbl) ->
+    ((Lbl =:= "rt_clo_self") orelse
+        (Lbl =:= "rt_clo_spawn") orelse
+        (Lbl =:= "rt_clo_send") orelse
+        (Lbl =:= "rt_clo_recv") orelse
+        (Lbl =:= "rt_clo_recv_timeout") orelse
+        (Lbl =:= "rt_clo_recv_mbox_raw") orelse
+        (Lbl =:= "rt_clo_monitor") orelse
+        (Lbl =:= "rt_clo_read_file") orelse
+        (Lbl =:= "rt_clo_write_file") orelse
+        (Lbl =:= "rt_clo_append_file") orelse
+        (Lbl =:= "rt_clo_bytes_write_file") orelse
+        (Lbl =:= "rt_clo_sys_stat") orelse
+        (Lbl =:= "rt_clo_sys_mkdir") orelse
+        (Lbl =:= "rt_clo_sys_rename") orelse
+        (Lbl =:= "rt_clo_sys_unlink") orelse
+        (Lbl =:= "rt_clo_unix_listen") orelse
+        (Lbl =:= "rt_clo_unix_connect") orelse
+        (Lbl =:= "rt_clo_unix_accept") orelse
+        (Lbl =:= "rt_clo_unix_read_line") orelse
+        (Lbl =:= "rt_clo_unix_read_line_bounded") orelse
+        (Lbl =:= "rt_clo_unix_write") orelse
+        (Lbl =:= "rt_clo_unix_write_bounded") orelse
+        (Lbl =:= "rt_clo_unix_close")).
+
+%% Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
+% local
+xa_acr_p_forbidden_hclo_p(Nm, UserFns) ->
+    case (not is_list(Nm)) of
+        true -> nil;
+        false ->
+            PrefixedP = xa_acr_p_starts_with_p(Nm, "__xa_b_"),
+            ShadowedP = case (not al_truthy(PrefixedP)) of true -> xa_sb_has_p(Nm, UserFns); false -> nil end,
+            case al_truthy(xa_acr_p_forbidden_sym_p(Nm)) of
+                true -> true;
+                false -> case al_truthy(ShadowedP) of
+                    true -> nil;
+                    false -> Subnm = xa_acr_p_strip_b_pfx(Nm),
+                    Bi = xa_builtin_info(Subnm),
+                    case xa_acr_p_forbidden_bare_p(Subnm) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (not (Bi =:= nil orelse Bi =:= [])) of
+                                true ->
+                                    case xa_acr_p_forbidden_rt_p(al_nth(1, Bi)) of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            xa_acr_p_forbidden_clo_p(al_nth(2, Bi))
+                                    end;
+                                false -> nil
+                            end
+                    end
+                end
+            end
+    end.
+
+%% Push all elements of vector v onto an explicit iterative scan stack.
+% local
+xa_acr_p_push_vec(V, I, N, Stk) ->
+    case (I >= N) of
+        true -> Stk;
+        false -> xa_acr_p_push_vec(V, al_wrap((I + 1)), N, al_cons(al_at(V, I), Stk))
+    end.
+
+%% Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols.
+% local
+xa_acr_p_audit_sexp_stk(Stk, Where) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false ->
+            X = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case is_list(X) of
+                true -> case al_truthy(xa_acr_p_forbidden_sym_p(X)) of
+                    true -> error(xa_cat4("acr-pass: unsupported runtime reference in ", Where, ": ", X));
+                    false -> xa_acr_p_audit_sexp_stk(Rest, Where)
+                end;
+                false -> case is_atom(X) of
+                    true -> S = al_str(X),
+                    case al_truthy(xa_acr_p_forbidden_sym_p(S)) of
+                        true -> error(xa_cat4("acr-pass: unsupported runtime reference in ", Where, ": ", S));
+                        false -> xa_acr_p_audit_sexp_stk(Rest, Where)
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_acr_p_audit_sexp_stk([al_car(X) | al_cons(al_cdr(X), Rest)], Where);
+                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                            true -> xa_acr_p_audit_sexp_stk(xa_acr_p_push_vec(X, 0, al_len(X), Rest), Where);
+                            false -> xa_acr_p_audit_sexp_stk(Rest, Where)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Audit bclo-refs0 for forbidden closures and drop the 7 stock actor rt_clo_* entries.
+% local
+xa_acr_p_filter_bclo_refs(Refs, Acc) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Refs),
+            case al_truthy(xa_acr_p_forbidden_sym_p(R)) of
+                true -> error(("acr-pass: unsupported builtin closure reference: " ++ R));
+                false -> case al_truthy(xa_acr_p_actor_stock_clo_p(R)) of
+                    true -> xa_acr_p_filter_bclo_refs(al_cdr(Refs), Acc);
+                    false -> xa_acr_p_filter_bclo_refs(al_cdr(Refs), al_cons(R, Acc))
+                end
+            end
+    end.
+
+%% Build a membership map of all user-defined AIR-L function names in lmod.
+% local
+xa_acr_p_fn_name_set(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false -> xa_acr_p_fn_name_set(al_cdr(Fns), xa_sb_put(xa_air_fn_name(al_car(Fns)), true, Acc))
+    end.
+
+%% Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
+% local
+xa_acr_p_audit_ops_stk(Stk, FnName, Opstr) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false ->
+            A = al_car(Stk),
+            Rest = al_cdr(Stk),
+            Tag = xa_air_v_op_tag(A),
+            case (Tag =:= 'imm-sym') of
+                true -> S = al_str(xa_air_v_op_arg1(A)),
+                case al_truthy(xa_acr_p_forbidden_sym_p(S)) of
+                    true -> error(xa_cat3("acr-pass: unsupported runtime symbol in ", FnName, xa_cat4(" (", Opstr, "): ", S)));
+                    false -> xa_acr_p_audit_ops_stk(Rest, FnName, Opstr)
+                end;
+                false -> case (Tag =:= 'blk-ref') of
+                    true -> xa_acr_p_audit_ops_stk(xa_append_fast(xa_air_v_op_arg2(A), Rest), FnName, Opstr);
+                    false -> case (Tag =:= 'sw-arm') of
+                        true -> Bref = xa_air_v_op_arg2(A),
+                        xa_acr_p_audit_ops_stk(
+                            case (is_list(Bref) andalso Bref =/= []) of
+                                true -> al_cons(Bref, Rest);
+                                false -> Rest
+                            end,
+                            FnName,
+                            Opstr
+                        );
+                        false -> xa_acr_p_audit_ops_stk(Rest, FnName, Opstr)
+                    end
+                end
+            end
+    end.
+
+%% Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
+% local
+xa_acr_p_rw_inst(Ins, FnName, UserFns) ->
+    Op = xa_air_inst_op(Ins),
+    Opstr = al_str(Op),
+    Args = xa_air_inst_args(Ins),
+    case (Opstr =:= "call.rt") of
+        true -> Tgt = xa_air_v_callee_name(Args),
+        case al_truthy(xa_acr_p_forbidden_sym_p(Tgt)) of
+            true -> error(xa_cat4("acr-pass: unsupported runtime call in ", FnName, ": ", Tgt));
+            false ->
+                Rw = xa_acr_p_rewrite_actor_rt(Tgt),
+                xa_acr_p_audit_ops_stk(
+                    case (is_list(Args) andalso Args =/= []) of
+                        true -> al_cdr(Args);
+                        false -> nil
+                    end,
+                    FnName,
+                    Opstr
+                ),
+                case (Rw =:= nil orelse Rw =:= []) of
+                    true -> al_cons(Ins, 0);
+                    false ->
+                        al_cons(xa_air_mk_inst(
+    xa_air_inst_dsts(Ins),
+    Op,
+    al_cons(['imm-sym', Rw], al_cdr(Args)),
+    xa_air_inst_facts(Ins),
+    xa_air_inst_src(Ins),
+    xa_air_inst_attrs(Ins)
+), 1)
+                end
+        end;
+        false -> case ((Opstr =:= "call") orelse (Opstr =:= "call.u")) of
+            true -> Tgt_1 = xa_air_v_callee_name(Args),
+            xa_acr_p_audit_ops_stk(
+                case (is_list(Args) andalso Args =/= []) of
+                    true -> al_cdr(Args);
+                    false -> nil
+                end,
+                FnName,
+                Opstr
+            ),
+            Rw_1 = xa_acr_p_rewrite_link_hook(Tgt_1),
+            case (Rw_1 =:= nil orelse Rw_1 =:= []) of
+                true -> al_cons(Ins, 0);
+                false ->
+                    al_cons(xa_air_mk_inst(
+    xa_air_inst_dsts(Ins),
+    "call.rt",
+    al_cons(['imm-sym', Rw_1], al_cdr(Args)),
+    xa_air_inst_facts(Ins),
+    xa_air_inst_src(Ins),
+    xa_air_inst_attrs(Ins)
+), 1)
+            end;
+            false -> case (Opstr =:= "h.clo.new") of
+                true -> Tgt_2 = xa_air_v_callee_name(Args),
+                case al_truthy(xa_acr_p_forbidden_hclo_p(Tgt_2, UserFns)) of
+                    true -> error(xa_cat4("acr-pass: unsupported closure target in ", FnName, ": ", Tgt_2));
+                    false ->
+                        PrefixedP = xa_acr_p_starts_with_p(Tgt_2, "__xa_b_"),
+                        ShadowedP = case (not al_truthy(PrefixedP)) of true -> xa_sb_has_p(Tgt_2, UserFns); false -> nil end,
+                        Rw_2 = case al_truthy(ShadowedP) of
+                            true -> nil;
+                            false -> xa_acr_p_rewrite_actor_clo(Tgt_2)
+                        end,
+                        xa_acr_p_audit_ops_stk(
+                            case (is_list(Args) andalso Args =/= []) of
+                                true -> al_cdr(Args);
+                                false -> nil
+                            end,
+                            FnName,
+                            Opstr
+                        ),
+                        case (Rw_2 =:= nil orelse Rw_2 =:= []) of
+                            true -> al_cons(Ins, 0);
+                            false ->
+                                al_cons(xa_air_mk_inst(
+    xa_air_inst_dsts(Ins),
+    Op,
+    al_cons(['imm-sym', Rw_2], al_cdr(Args)),
+    xa_air_inst_facts(Ins),
+    xa_air_inst_src(Ins),
+    xa_air_inst_attrs(Ins)
+), 1)
+                        end
+                end;
+                false -> case ((Opstr =:= "l.sym.addr") orelse (Opstr =:= "l.sym-addr")) of
+                    true -> Tgt_3 = case (is_list(Args) andalso Args =/= []) of
+                        true -> al_str(xa_air_v_op_arg1(al_car(Args)));
+                        false -> ""
+                    end,
+                    case al_truthy(xa_acr_p_forbidden_sym_p(Tgt_3)) of
+                        true -> error(xa_cat4("acr-pass: unsupported l.sym.addr target in ", FnName, ": ", Tgt_3));
+                        false ->
+                            xa_acr_p_audit_ops_stk(Args, FnName, Opstr),
+                            al_cons(Ins, 0)
+                    end;
+                    false -> xa_acr_p_audit_ops_stk(Args, FnName, Opstr),
+                    al_cons(Ins, 0)
+                end
+            end
+        end
+    end.
+
+%% Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
+% local
+xa_acr_p_rw_term(Term, FnName) ->
+    case (Term =:= nil orelse Term =:= []) of
+        true -> al_cons(nil, 0);
+        false ->
+            Op = xa_air_term_op(Term),
+            Opstr = al_str(Op),
+            Args = xa_air_term_args(Term),
+            case (Opstr =:= "tailcall.rt") of
+                true -> Tgt = xa_air_v_callee_name(Args),
+                case al_truthy(xa_acr_p_forbidden_sym_p(Tgt)) of
+                    true -> error(xa_cat4("acr-pass: unsupported runtime tailcall in ", FnName, ": ", Tgt));
+                    false ->
+                        Rw = xa_acr_p_rewrite_actor_rt(Tgt),
+                        xa_acr_p_audit_ops_stk(
+                            case (is_list(Args) andalso Args =/= []) of
+                                true -> al_cdr(Args);
+                                false -> nil
+                            end,
+                            FnName,
+                            Opstr
+                        ),
+                        case (Rw =:= nil orelse Rw =:= []) of
+                            true -> al_cons(Term, 0);
+                            false ->
+                                al_cons(xa_air_mk_term(
+    Op,
+    al_cons(['imm-sym', Rw], al_cdr(Args)),
+    xa_air_term_src(Term),
+    xa_air_term_attrs(Term)
+), 1)
+                        end
+                end;
+                false -> case ((Opstr =:= "tailcall") orelse (Opstr =:= "tailcall.u")) of
+                    true -> Tgt_1 = xa_air_v_callee_name(Args),
+                    xa_acr_p_audit_ops_stk(
+                        case (is_list(Args) andalso Args =/= []) of
+                            true -> al_cdr(Args);
+                            false -> nil
+                        end,
+                        FnName,
+                        Opstr
+                    ),
+                    Rw_1 = xa_acr_p_rewrite_link_hook(Tgt_1),
+                    case (Rw_1 =:= nil orelse Rw_1 =:= []) of
+                        true -> al_cons(Term, 0);
+                        false ->
+                            al_cons(xa_air_mk_term(
+    "tailcall.rt",
+    al_cons(['imm-sym', Rw_1], al_cdr(Args)),
+    xa_air_term_src(Term),
+    xa_air_term_attrs(Term)
+), 1)
+                    end;
+                    false -> xa_acr_p_audit_ops_stk(Args, FnName, Opstr),
+                    al_cons(Term, 0)
+                end
+            end
+    end.
+
+%% Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
+% local
+xa_acr_p_rw_insts_loop(Insts, I, N, FnName, UserFns, Acc, NRw) ->
+    case (I >= N) of
+        true -> al_cons(lists:reverse(Acc), NRw);
+        false ->
+            R = xa_acr_p_rw_inst(xa_air_v_inst_at(Insts, I), FnName, UserFns),
+            xa_acr_p_rw_insts_loop(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                FnName,
+                UserFns,
+                al_cons(al_car(R), Acc),
+                al_wrap((NRw + al_cdr(R)))
+            )
+    end.
+
+%% Construct a fresh block-name to block-index map for an AIR-L function.
+% local
+xa_acr_p_build_blkidx(Blocks, I, Nb, Acc) ->
+    case (I >= Nb) of
+        true -> Acc;
+        false ->
+            xa_acr_p_build_blkidx(
+                Blocks,
+                al_wrap((I + 1)),
+                Nb,
+                xa_sb_put(xa_air_blk_name(xa_air_v_blk_at(Blocks, I)), I, Acc)
+            )
+    end.
+
+%% Extract deduplicated target block IDs from blk-ref and sw-arm operands.
+% local
+xa_acr_p_collect_succ_args(Args, Blkidx, Seen, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> al_cons(Seen, Acc);
+        false ->
+            A = al_car(Args),
+            Tag = xa_air_v_op_tag(A),
+            Bname = case (Tag =:= 'blk-ref') of
+                true -> xa_air_v_op_arg1(A);
+                false -> case (Tag =:= 'sw-arm') of
+                    true -> Bref = xa_air_v_op_arg2(A),
+                    case (xa_air_v_op_tag(Bref) =:= 'blk-ref') of
+                        true -> xa_air_v_op_arg1(Bref);
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end,
+            Bhit = case (Bname =:= nil orelse Bname =:= []) of
+                true -> nil;
+                false -> xa_sb_get(Bname, Blkidx)
+            end,
+            case ((Bhit =:= nil orelse Bhit =:= []) orelse al_truthy(xa_sb_has_p(al_cdr(Bhit), Seen))) of
+                true -> xa_acr_p_collect_succ_args(al_cdr(Args), Blkidx, Seen, Acc);
+                false ->
+                    Bid = al_cdr(Bhit),
+                    xa_acr_p_collect_succ_args(al_cdr(Args), Blkidx, xa_sb_put(Bid, true, Seen), al_cons(Bid, Acc))
+            end
+    end.
+
+%% Scan block instructions for h.catch.enter and h.case outgoing block edges.
+% local
+xa_acr_p_collect_succ_insts(Insts, I, N, Blkidx, Seen, Acc) ->
+    case (I >= N) of
+        true -> al_cons(Seen, Acc);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Opstr = al_str(xa_air_inst_op(Ins)),
+            case ((Opstr =:= "h.catch.enter") orelse (Opstr =:= "h.case")) of
+                true ->
+                    R = xa_acr_p_collect_succ_args(xa_air_inst_args(Ins), Blkidx, Seen, Acc),
+                    xa_acr_p_collect_succ_insts(Insts, al_wrap((I + 1)), N, Blkidx, al_car(R), al_cdr(R));
+                false -> xa_acr_p_collect_succ_insts(Insts, al_wrap((I + 1)), N, Blkidx, Seen, Acc)
+            end
+    end.
+
+%% Collect deduplicated successor block IDs for one AIR-L basic block.
+% local
+xa_acr_p_blk_succs(Blk, Blkidx) ->
+    Term = xa_air_blk_term(Blk),
+    R0 = case (Term =:= nil orelse Term =:= []) of
+        true -> [#{}];
+        false -> xa_acr_p_collect_succ_args(xa_air_term_args(Term), Blkidx, #{}, nil)
+    end,
+    Insts = xa_air_blk_insts(Blk),
+    R1 = xa_acr_p_collect_succ_insts(Insts, 0, xa_air_v_ninsts(Insts), Blkidx, al_car(R0), al_cdr(R0)),
+    lists:reverse(al_cdr(R1)).
+
+%% Build a map bid -> successor-bid-list for every block in an AIR-L function.
+% local
+xa_acr_p_build_succs_map(Blocks, I, Nb, Blkidx, Acc) ->
+    case (I >= Nb) of
+        true -> Acc;
+        false ->
+            xa_acr_p_build_succs_map(
+                Blocks,
+                al_wrap((I + 1)),
+                Nb,
+                Blkidx,
+                xa_sb_put(I, xa_acr_p_blk_succs(xa_air_v_blk_at(Blocks, I), Blkidx), Acc)
+            )
+    end.
+
+%% Explicit-stack 3-color DFS recording every back-edge target in headers, returning (cons state headers).
+% local
+xa_acr_p_find_headers_dfs(Stk, State, Headers, SuccsM) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> al_cons(State, Headers);
+        false ->
+            Top = al_car(Stk),
+            U = al_car(Top),
+            Rem = al_cdr(Top),
+            case (Rem =:= nil orelse Rem =:= []) of
+                true -> xa_acr_p_find_headers_dfs(al_cdr(Stk), xa_sb_put(U, 2, State), Headers, SuccsM);
+                false ->
+                    V = al_car(Rem),
+                    Stk1 = al_cons(al_cons(U, al_cdr(Rem)), al_cdr(Stk)),
+                    Vhit = xa_sb_get(V, State),
+                    case (Vhit =:= nil orelse Vhit =:= []) of
+                        true -> Vs = xa_sb_get_val(V, SuccsM),
+                        xa_acr_p_find_headers_dfs(al_cons(al_cons(V, Vs), Stk1), xa_sb_put(V, 1, State), Headers, SuccsM);
+                        false -> case (al_cdr(Vhit) =:= 1) of
+                            true -> xa_acr_p_find_headers_dfs(Stk1, State, xa_sb_put(V, true, Headers), SuccsM);
+                            false -> xa_acr_p_find_headers_dfs(Stk1, State, Headers, SuccsM)
+                        end
+                    end
+            end
+    end.
+
+%% Run header discovery across every block 0..nb-1 so catch-handler/unlinked regions are also covered.
+% local
+xa_acr_p_find_all_headers(B, Nb, State, Headers, SuccsM) ->
+    case (B >= Nb) of
+        true -> Headers;
+        false -> case al_truthy(xa_sb_has_p(B, State)) of
+            true -> xa_acr_p_find_all_headers(al_wrap((B + 1)), Nb, State, Headers, SuccsM);
+            false -> Sb = xa_sb_get_val(B, SuccsM),
+            R = xa_acr_p_find_headers_dfs([al_cons(B, Sb)], xa_sb_put(B, 1, State), Headers, SuccsM),
+            xa_acr_p_find_all_headers(al_wrap((B + 1)), Nb, al_car(R), al_cdr(R), SuccsM)
+        end
+    end.
+
+%% Fail closed if a cycle-header block carries any raw ptr-typed block parameter.
+% local
+xa_acr_p_check_no_ptr_params(Params, FnName, BlkName) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> true;
+        false ->
+            Pty = al_str(xa_air_v_param_type(al_car(Params))),
+            case (Pty =:= "ptr") of
+                true -> error(xa_cat4("acr-pass: cycle header has raw ptr block parameter in ", FnName, " block ", BlkName));
+                false -> xa_acr_p_check_no_ptr_params(al_cdr(Params), FnName, BlkName)
+            end
+    end.
+
+%% Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
+% local
+xa_acr_p_mk_poll_inst() ->
+    xa_air_mk_inst(nil, "call.rt", [['imm-sym', "rt_acr_poll"]], nil, nil, nil).
+
+%% Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
+% local
+xa_acr_p_insert_after_clo_self(Insts, PollInst, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> lists:reverse(al_cons(PollInst, Acc));
+        false ->
+            Ins = al_car(Insts),
+            Opstr = al_str(xa_air_inst_op(Ins)),
+            case (Opstr =:= "l.clo.self") of
+                true -> xa_acr_p_insert_after_clo_self(al_cdr(Insts), PollInst, al_cons(Ins, Acc));
+                false -> xa_rev_prepend(Acc, al_cons(PollInst, Insts))
+            end
+    end.
+
+%% Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
+% local
+xa_acr_p_proc_blks(Blocks, I, Nb, FnName, UserFns, PreemptP, Headers, PollInst, Acc, NRw, NPolls) ->
+    case (I >= Nb) of
+        true -> [xa_air_list_to_vec(lists:reverse(Acc)), NRw, NPolls];
+        false ->
+            Blk = xa_air_v_blk_at(Blocks, I),
+            Bname = xa_air_blk_name(Blk),
+            Bparams = xa_air_blk_params(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            IsHdr = case al_truthy(PreemptP) of true -> xa_sb_has_p(I, Headers); false -> nil end,
+            _ = case al_truthy(IsHdr) of
+                true -> xa_acr_p_check_no_ptr_params(Bparams, FnName, Bname);
+                false -> true
+            end,
+            Ir = xa_acr_p_rw_insts_loop(Insts, 0, xa_air_v_ninsts(Insts), FnName, UserFns, nil, 0),
+            Insts1 = al_car(Ir),
+            RwI = al_cdr(Ir),
+            Tr = xa_acr_p_rw_term(xa_air_blk_term(Blk), FnName),
+            Term1 = al_car(Tr),
+            RwT = al_cdr(Tr),
+            NeedPoll = case al_truthy(PreemptP) of
+                true ->
+                    case (I =:= 0) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsHdr end;
+                false -> nil
+            end,
+            Insts2 = case (not al_truthy(NeedPoll)) of
+                true -> Insts1;
+                false -> case (I =:= 0) of
+                    true -> xa_acr_p_insert_after_clo_self(Insts1, PollInst, nil);
+                    false -> al_cons(PollInst, Insts1)
+                end
+            end,
+            Nblk = xa_air_mk_blk(I, Bname, Bparams, xa_air_list_to_vec(Insts2), Term1, xa_air_blk_attrs(Blk)),
+            xa_acr_p_proc_blks(
+                Blocks,
+                al_wrap((I + 1)),
+                Nb,
+                FnName,
+                UserFns,
+                PreemptP,
+                Headers,
+                PollInst,
+                al_cons(Nblk, Acc),
+                al_wrap((NRw + al_wrap((RwI + RwT)))),
+                al_wrap((NPolls + case al_truthy(NeedPoll) of
+                    true -> 1;
+                    false -> 0
+                end))
+            )
+    end.
+
+%% Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
+% local
+xa_acr_p_proc_fn(Fn, UserFns, PreemptP, PollInst) ->
+    Fname = xa_air_fn_name(Fn),
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blocks),
+    case (Nb =< 0) of
+        true -> [Fn, 0, 0];
+        false ->
+            Headers = case al_truthy(PreemptP) of
+                true ->
+                    Blkidx = xa_acr_p_build_blkidx(Blocks, 0, Nb, #{}),
+                    SuccsM = xa_acr_p_build_succs_map(Blocks, 0, Nb, Blkidx, #{}),
+                    xa_acr_p_find_all_headers(0, Nb, #{}, #{}, SuccsM);
+                false -> #{}
+            end,
+            Br = xa_acr_p_proc_blks(Blocks, 0, Nb, Fname, UserFns, PreemptP, Headers, PollInst, nil, 0, 0),
+            Nfn = xa_air_opt_rebuild_fn(Fn, al_nth(0, Br)),
+            [Nfn, al_nth(1, Br), al_nth(2, Br)]
+    end.
+
+%% Process every function in lmod, accumulating rebuilt functions and rewrite/poll counts.
+% local
+xa_acr_p_proc_fns(Fns, UserFns, PreemptP, PollInst, Acc, NFns, NRw, NPolls) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> [lists:reverse(Acc), NFns, NRw, NPolls];
+        false ->
+            R = xa_acr_p_proc_fn(al_car(Fns), UserFns, PreemptP, PollInst),
+            xa_acr_p_proc_fns(
+                al_cdr(Fns),
+                UserFns,
+                PreemptP,
+                PollInst,
+                al_cons(al_nth(0, R), Acc),
+                al_wrap((NFns + 1)),
+                al_wrap((NRw + al_nth(1, R))),
+                al_wrap((NPolls + al_nth(2, R)))
+            )
+    end.
+
+%% Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
+%% insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+xa_acr_audit_and_rewrite_mod(Lmod, Cmod0b, BcloRefs0, PreemptP) ->
+    _D0 = xa_acr_p_audit_sexp_stk([xa_air_mod_data(Lmod)], "lmod-data"),
+    _D1 = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
+        true -> true;
+        false -> xa_acr_p_audit_sexp_stk([xa_cmod_xcmdata(Cmod0b)], "cmod-data")
+    end,
+    _D2 = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
+        true -> true;
+        false -> xa_acr_p_audit_sexp_stk([xa_cmod_xcmquos(Cmod0b)], "cmod-quotes")
+    end,
+    BcloNew = xa_acr_p_filter_bclo_refs(BcloRefs0, nil),
+    Fns0 = xa_air_mod_funcs(Lmod),
+    UserFns = xa_acr_p_fn_name_set(Fns0, #{}),
+    PollInst = xa_acr_p_mk_poll_inst(),
+    Pr = xa_acr_p_proc_fns(Fns0, UserFns, PreemptP, PollInst, nil, 0, 0, 0),
+    Fns1 = xa_air_l_fix_effects_opts(al_nth(0, Pr), nil),
+    LmodNew = xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Fns1, xa_air_mod_attrs(Lmod)),
+    Ver = xa_air_verify_mod_opts(LmodNew, nil),
+    case al_null(al_nth(0, Ver)) of
+        true -> error(("acr-pass: AIR verification failed: " ++ xa_be_x64_join_errs(al_nth(1, Ver))));
+        false -> [LmodNew, BcloNew, [al_nth(1, Pr), al_nth(2, Pr), al_nth(3, Pr)]]
+    end.
+
+%% Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
+% local
+xa_acr_cfg_known_trap_p(Lbl) ->
+    case is_list(Lbl) of
+        true ->
+            case xa_acr_p_starts_with_p(Lbl, "rt_err_") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_acr_p_starts_with_p(Lbl, "rt_prim_oob") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xa_acr_p_starts_with_p(Lbl, "rt_tail_guard") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    ((Lbl =:= "rt_div_zero") orelse
+                                        (Lbl =:= "rt_fatal_str") orelse
+                                        (Lbl =:= "rt_gc_oom") orelse
+                                        (Lbl =:= "rt_sb_stack_err") orelse
+                                        (Lbl =:= "rt_sb_cap_err") orelse
+                                        (Lbl =:= "rt_sandbox_fuel_err") orelse
+                                        (Lbl =:= "rt_b_error") orelse
+                                        (Lbl =:= "rt_unwind_return"))
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Update jump-table register tracking state across one non-terminating instruction using a strict
+%% whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
+% local
+xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
+    case (Op =:= 15) of
+        true -> R = al_nth(1, Ins),
+        Lbl = al_nth(2, Ins),
+        case al_truthy(xa_acr_p_starts_with_p(Lbl, "xjtbl_")) of
+            true -> al_cons(lea, R);
+            false -> nil
+        end;
+        false -> case (Op =:= 44) of
+            true -> Dst = al_nth(1, Ins),
+            Base = al_nth(2, Ins),
+            case ((is_list(Jst) andalso Jst =/= []) andalso
+                (al_car(Jst) =:= lea) andalso
+                (al_cdr(Jst) =:= Dst) andalso
+                (al_cdr(Jst) =:= Base)) of
+                true -> al_cons(loaded, Dst);
+                false -> nil
+            end;
+            false -> case (Op =:= 2) of
+                true -> Dst_1 = al_nth(1, Ins),
+                Base_1 = al_nth(2, Ins),
+                case ((is_list(Jst) andalso Jst =/= []) andalso
+                    (al_car(Jst) =:= loaded) andalso
+                    (Base_1 =:= 5) andalso
+                    (not (al_cdr(Jst) =:= Dst_1))) of
+                    true -> Jst;
+                    false -> nil
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Construct a raw machine basic block record before local-label resolution:
+%% (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
+% local
+xa_acr_cfg_mk_raw(Bid, Icnt, PollP, Tkind, Targ, FallP, LblsRev) ->
+    [Bid, Icnt, PollP, Tkind, Targ, FallP, LblsRev].
+
+%% Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
+%% (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+% local
+xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true ->
+            case ((Icnt > 0) orelse (not (LblsRev =:= nil orelse LblsRev =:= []))) of
+                true -> al_cons(lists:reverse(al_cons(xa_acr_cfg_mk_raw(Bid, Icnt, nil, none, nil, nil, LblsRev), RawAcc)), LblMap);
+                false -> al_cons(lists:reverse(RawAcc), LblMap)
+            end;
+        false ->
+            Ins = al_car(Xs),
+            Rest = al_cdr(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> -1
+            end,
+            case (Op =:= 0) of
+                true -> Lbl = al_nth(1, Ins),
+                case (Icnt > 0) of
+                    true ->
+                        Blk = xa_acr_cfg_mk_raw(Bid, Icnt, nil, fall, nil, true, LblsRev),
+                        Nbid = al_wrap((Bid + 1)),
+                        xa_acr_cfg_split(Rest, Nbid, 0, nil, [Lbl], xa_sb_put(Lbl, Nbid, LblMap), al_cons(Blk, RawAcc));
+                    false -> xa_acr_cfg_split(Rest, Bid, 0, nil, al_cons(Lbl, LblsRev), xa_sb_put(Lbl, Bid, LblMap), RawAcc)
+                end;
+                false -> case ((Op =:= 50) orelse (Op =:= 51)) of
+                    true -> xa_acr_cfg_split(Rest, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc);
+                    false -> case (Op =:= 9) of
+                        true -> Tgt = al_nth(1, Ins),
+                        Nic = al_wrap((Icnt + 1)),
+                        case (Tgt =:= "rt_acr_poll") of
+                            true -> Blk_1 = xa_acr_cfg_mk_raw(Bid, Nic, true, poll, nil, nil, LblsRev),
+                            xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_1, RawAcc));
+                            false -> case al_truthy(xa_acr_cfg_known_trap_p(Tgt)) of
+                                true -> HasUd2 = ((is_list(Rest) andalso Rest =/= []) andalso
+                                    al_pairp(al_car(Rest)) andalso
+                                    (al_car(al_car(Rest)) =:= 75)),
+                                Rest1 = case al_truthy(HasUd2) of
+                                    true -> al_cdr(Rest);
+                                    false -> Rest
+                                end,
+                                Nic1 = case al_truthy(HasUd2) of
+                                    true -> al_wrap((Nic + 1));
+                                    false -> Nic
+                                end,
+                                Blk_2 = xa_acr_cfg_mk_raw(Bid, Nic1, nil, trap, Tgt, nil, LblsRev),
+                                xa_acr_cfg_split(Rest1, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_2, RawAcc));
+                                false -> xa_acr_cfg_split(Rest, Bid, Nic, nil, LblsRev, LblMap, RawAcc)
+                            end
+                        end;
+                        false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                            true -> Blk_3 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jcc, al_nth(2, Ins), true, LblsRev),
+                            xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_3, RawAcc));
+                            false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                                true -> Blk_4 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jmp, al_nth(1, Ins), nil, LblsRev),
+                                xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_4, RawAcc));
+                                false -> case (Op =:= 21) of
+                                    true -> Blk_5 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, ret, nil, nil, LblsRev),
+                                    xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_5, RawAcc));
+                                    false -> case (Op =:= 60) of
+                                        true -> R = al_nth(1, Ins),
+                                        IsJtbl = ((is_list(Jst) andalso Jst =/= []) andalso (al_cdr(Jst) =:= R)),
+                                        Blk_6 = xa_acr_cfg_mk_raw(
+                                            Bid,
+                                            al_wrap((Icnt + 1)),
+                                            nil,
+                                            case al_truthy(IsJtbl) of
+                                                true -> jtbl;
+                                                false -> 'jmp-r'
+                                            end,
+                                            R,
+                                            nil,
+                                            LblsRev
+                                        ),
+                                        xa_acr_cfg_split(Rest, al_wrap((Bid + 1)), 0, nil, nil, LblMap, al_cons(Blk_6, RawAcc));
+                                        false -> xa_acr_cfg_split(
+                                            Rest,
+                                            Bid,
+                                            al_wrap((Icnt + 1)),
+                                            xa_acr_cfg_step_jtbl(Op, Ins, Jst),
+                                            LblsRev,
+                                            LblMap,
+                                            RawAcc
+                                        )
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True iff any label in lbls starts with pfx.
+% local
+xa_acr_cfg_lbls_has_pfx_p(Lbls, Pfx) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), Pfx)) of
+            true -> true;
+            false -> xa_acr_cfg_lbls_has_pfx_p(al_cdr(Lbls), Pfx)
+        end
+    end.
+
+%% Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
+%% contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+% local
+xa_acr_cfg_scan_local_jtbl(RawVec, I, Nb, Acc) ->
+    case (I >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Lbls = al_nth(6, al_at(RawVec, I)),
+            case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) of
+                true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, al_cons(I, Acc));
+                false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_")) of
+                    true -> lists:reverse(al_cons(I, Acc));
+                    false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, ".Lswdr_")) of
+                        true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, Acc);
+                        false -> lists:reverse(Acc)
+                    end
+                end
+            end
+    end.
+
+%% Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+% local
+xa_acr_cfg_all_jtbl_targets(RawVec, I, Nb, Acc) ->
+    case (I >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Lbls = al_nth(6, al_at(RawVec, I)),
+            case (al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) orelse
+                al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_"))) of
+                true -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, al_cons(I, Acc));
+                false -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, Acc)
+            end
+    end.
+
+%% Append block ID dst to succs if not already present.
+% local
+xa_acr_cfg_add_succ(Dst, Succs) ->
+    case al_truthy(xa_air_v_in_list_p(Dst, Succs)) of
+        true -> Succs;
+        false -> al_cons(Dst, Succs)
+    end.
+
+%% Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
+% local
+xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, FnName, IcAcc, ScAcc, ExAcc) ->
+    case (I >= Nb) of
+        true ->
+            [
+                xa_air_list_to_vec(lists:reverse(IcAcc)),
+                xa_air_list_to_vec(lists:reverse(ScAcc)),
+                xa_air_list_to_vec(lists:reverse(ExAcc))
+            ];
+        false ->
+            Rb = al_at(RawVec, I),
+            Icnt = al_nth(1, Rb),
+            PollP = al_nth(2, Rb),
+            Tkind = al_nth(3, Rb),
+            Targ = al_nth(4, Rb),
+            FallP = al_nth(5, Rb),
+            NextBid = al_wrap((I + 1)),
+            S0 = case ((not al_truthy(PollP)) andalso al_truthy(FallP) andalso (NextBid < Nb)) of
+                true -> [NextBid];
+                false -> nil
+            end,
+            Res = case al_truthy(PollP) of
+                true -> [nil];
+                false -> case ((Tkind =:= jmp) orelse (Tkind =:= jcc)) of
+                    true -> Hit = xa_sb_get(Targ, LblMap),
+                    case (not (Hit =:= nil orelse Hit =:= [])) of
+                        true -> [xa_acr_cfg_add_succ(al_cdr(Hit), S0)];
+                        false -> case al_truthy(xa_acr_cfg_known_trap_p(Targ)) of
+                            true -> [S0];
+                            false -> al_cons(S0, Targ)
+                        end
+                    end;
+                    false -> case (Tkind =:= jtbl) of
+                        true -> Loc = xa_acr_cfg_scan_local_jtbl(RawVec, NextBid, Nb, nil),
+                        Tgts = case (not (Loc =:= nil orelse Loc =:= [])) of
+                            true -> Loc;
+                            false -> xa_acr_cfg_all_jtbl_targets(RawVec, 0, Nb, nil)
+                        end,
+                        case (Tgts =:= nil orelse Tgts =:= []) of
+                            true -> error(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " ++ FnName));
+                            false -> [Tgts]
+                        end;
+                        false -> case (Tkind =:= 'jmp-r') of
+                            true -> al_cons(nil, ("jmp-r:" ++ al_str(Targ)));
+                            false -> [S0]
+                        end
+                    end
+                end
+            end,
+            xa_acr_cfg_resolve(
+                RawVec,
+                al_wrap((I + 1)),
+                Nb,
+                LblMap,
+                FnName,
+                al_cons(Icnt, IcAcc),
+                al_cons(al_car(Res), ScAcc),
+                al_cons(al_cdr(Res), ExAcc)
+            )
+    end.
+
+%% Mark every target in succs as having at least one incoming CFG edge.
+% local
+xa_acr_cfg_mark_succs(Succs, HasIn) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> HasIn;
+        false -> xa_acr_cfg_mark_succs(al_cdr(Succs), xa_sb_put(al_car(Succs), true, HasIn))
+    end.
+
+%% Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
+% local
+xa_acr_cfg_collect_indeg(RawVec, SuccsV, I, Nb, HasIn) ->
+    case (I >= Nb) of
+        true -> HasIn;
+        false ->
+            Rb = al_at(RawVec, I),
+            PollP = al_nth(2, Rb),
+            Has1 = xa_acr_cfg_mark_succs(al_at(SuccsV, I), HasIn),
+            Has2 = case (al_truthy(PollP) andalso (al_wrap((I + 1)) < Nb)) of
+                true -> xa_sb_put(al_wrap((I + 1)), true, Has1);
+                false -> Has1
+            end,
+            xa_acr_cfg_collect_indeg(RawVec, SuccsV, al_wrap((I + 1)), Nb, Has2)
+    end.
+
+%% Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+% local
+xa_acr_cfg_collect_roots(RawVec, I, Nb, HasIn, Acc) ->
+    case (I >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Lbls = al_nth(6, al_at(RawVec, I)),
+            case ((I =:= 0) orelse
+                ((not (Lbls =:= nil orelse Lbls =:= [])) andalso (not al_truthy(xa_sb_has_p(I, HasIn))))) of
+                true -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, HasIn, al_cons(I, Acc));
+                false -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, HasIn, Acc)
+            end
+    end.
+
+%% Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+% local
+xa_acr_cfg_check_jtbl_covered(RawVec, I, Nb, HasIn, FnName) ->
+    case (I >= Nb) of
+        true -> true;
+        false ->
+            Lbls = al_nth(6, al_at(RawVec, I)),
+            case ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) orelse
+                    al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_"))) andalso
+                (not al_truthy(xa_sb_has_p(I, HasIn)))) of
+                true -> error(xa_cat4("acr-cfg: unclaimed jump-table target in ", FnName, " at block ", al_str(I)));
+                false -> xa_acr_cfg_check_jtbl_covered(RawVec, al_wrap((I + 1)), Nb, HasIn, FnName)
+            end
+    end.
+
+%% Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
+% local
+xa_acr_cfg_check_entry_tail(Stk, Seen, SuccsV, ExtV, FnName) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> true;
+        false ->
+            U = al_car(Stk),
+            Rest = al_cdr(Stk),
+            case al_truthy(xa_sb_has_p(U, Seen)) of
+                true -> xa_acr_cfg_check_entry_tail(Rest, Seen, SuccsV, ExtV, FnName);
+                false ->
+                    Ext = al_at(ExtV, U),
+                    case (not (Ext =:= nil orelse Ext =:= [])) of
+                        true -> error(xa_cat4("acr-cfg: unpolled external tail-jump in ", FnName, " -> ", Ext));
+                        false ->
+                            xa_acr_cfg_check_entry_tail(
+                                xa_append_fast(al_at(SuccsV, U), Rest),
+                                xa_sb_put(U, true, Seen),
+                                SuccsV,
+                                ExtV,
+                                FnName
+                            )
+                    end
+            end
+    end.
+
+%% Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+% local
+xa_acr_cfg_dfs_cycles(Stk, State, Post, SuccsV, FnName) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> al_cons(State, Post);
+        false ->
+            Top = al_car(Stk),
+            U = al_car(Top),
+            Rem = al_cdr(Top),
+            case (Rem =:= nil orelse Rem =:= []) of
+                true -> xa_acr_cfg_dfs_cycles(al_cdr(Stk), xa_sb_put(U, 2, State), al_cons(U, Post), SuccsV, FnName);
+                false ->
+                    V = al_car(Rem),
+                    Stk1 = al_cons(al_cons(U, al_cdr(Rem)), al_cdr(Stk)),
+                    Vhit = xa_sb_get(V, State),
+                    case (Vhit =:= nil orelse Vhit =:= []) of
+                        true -> xa_acr_cfg_dfs_cycles(
+                            al_cons(al_cons(V, al_at(SuccsV, V)), Stk1),
+                            xa_sb_put(V, 1, State),
+                            Post,
+                            SuccsV,
+                            FnName
+                        );
+                        false -> case (al_cdr(Vhit) =:= 1) of
+                            true -> error(xa_cat4("acr-cfg: poll-free cycle detected in ", FnName, " at block ", al_str(V)));
+                            false -> xa_acr_cfg_dfs_cycles(Stk1, State, Post, SuccsV, FnName)
+                        end
+                    end
+            end
+    end.
+
+%% Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
+% local
+xa_acr_cfg_all_cycles(B, Nb, State, Post, SuccsV, FnName) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Post);
+        false -> case al_truthy(xa_sb_has_p(B, State)) of
+            true -> xa_acr_cfg_all_cycles(al_wrap((B + 1)), Nb, State, Post, SuccsV, FnName);
+            false -> R = xa_acr_cfg_dfs_cycles([al_cons(B, al_at(SuccsV, B))], xa_sb_put(B, 1, State), Post, SuccsV, FnName),
+            xa_acr_cfg_all_cycles(al_wrap((B + 1)), Nb, al_car(R), al_cdr(R), SuccsV, FnName)
+        end
+    end.
+
+%% Compute max dp[v] across successor block IDs succs (0 when succs is empty).
+% local
+xa_acr_cfg_max_succ_dp(Succs, Dp, Best) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> Best;
+        false ->
+            V = al_car(Succs),
+            Dv = xa_sb_get_val(V, Dp),
+            D = case (Dv =:= nil orelse Dv =:= []) of
+                true -> 0;
+                false -> Dv
+            end,
+            xa_acr_cfg_max_succ_dp(
+                al_cdr(Succs),
+                Dp,
+                case (D > Best) of
+                    true -> D;
+                    false -> Best
+                end
+            )
+    end.
+
+%% Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
+% local
+xa_acr_cfg_longest_path(Rtopo, IcntV, SuccsV, Dp, Best) ->
+    case (Rtopo =:= nil orelse Rtopo =:= []) of
+        true -> Best;
+        false ->
+            U = al_car(Rtopo),
+            Du = al_wrap((al_at(IcntV, U) + xa_acr_cfg_max_succ_dp(al_at(SuccsV, U), Dp, 0))),
+            Nbest = case (Du > Best) of
+                true -> Du;
+                false -> Best
+            end,
+            xa_acr_cfg_longest_path(al_cdr(Rtopo), IcntV, SuccsV, xa_sb_put(U, Du, Dp), Nbest)
+    end.
+
+%% Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
+%% external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+xa_acr_verify_post_ra_cfg(FnName, IrList) ->
+    Insts = xa_norm_insts(IrList),
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> error(("acr-cfg: empty IR for " ++ FnName));
+        false ->
+            Sr = xa_acr_cfg_split(Insts, 0, 0, nil, nil, #{}, nil),
+            RawBlks = al_car(Sr),
+            LblMap = al_cdr(Sr),
+            RawVec = xa_air_list_to_vec(RawBlks),
+            Nb = al_len(RawVec),
+            case (Nb =< 0) of
+                true -> error(("acr-cfg: no machine blocks for " ++ FnName));
+                false ->
+                    Rr = xa_acr_cfg_resolve(RawVec, 0, Nb, LblMap, FnName, nil, nil, nil),
+                    IcntV = al_nth(0, Rr),
+                    SuccsV = al_nth(1, Rr),
+                    ExtV = al_nth(2, Rr),
+                    HasIn = xa_acr_cfg_collect_indeg(RawVec, SuccsV, 0, Nb, #{}),
+                    _Jcov = xa_acr_cfg_check_jtbl_covered(RawVec, 0, Nb, HasIn, FnName),
+                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, HasIn, nil),
+                    _E = xa_acr_cfg_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
+                    Rtopo = xa_acr_cfg_all_cycles(0, Nb, #{}, nil, SuccsV, FnName),
+                    Mx = xa_acr_cfg_longest_path(Rtopo, IcntV, SuccsV, #{}, 0),
+                    case (Mx > 100000) of
+                        true -> error(xa_cat4("acr-cfg: straight-line non-poll bound exceeded in ", FnName, " max=", al_str(Mx)));
+                        false -> al_cons(true, Mx)
+                    end
+            end
+    end.
+
+%% Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
+% local
+xa_acr_st_add_acr_bclos(Fm) ->
+    _Th1 = Fm,
+    _Th2 = xa_sb_put("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0], _Th1),
+    _Th3 = xa_sb_put("__acr_b_spawn", ["rt_acr_spawn", "rt_acr_clo_spawn", 2], _Th2),
+    _Th4 = xa_sb_put("__acr_b_send", ["rt_acr_send", "rt_acr_clo_send", 2], _Th3),
+    _Th5 = xa_sb_put("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0], _Th4),
+    _Th6 = xa_sb_put("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1], _Th5),
+    _Th7 = xa_sb_put("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1], _Th6),
+    xa_sb_put("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1], _Th7).
+
+%% Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_expect_audit_err(Label, Forms) ->
+    S1 = xa_air_m4b_stage1_user(Forms, "all", true, nil, nil),
+    R = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, S1), al_nth(2, S1), al_nth(6, S1), true) end),
+    case ((al_at(R, 0) =:= err) andalso al_truthy(xa_acr_p_starts_with_p(al_at(R, 1), "acr-pass:"))) of
+        true -> true;
+        false -> error(("acr-pass-selftest FAILED (expected acr-pass reject for " ++ (Label ++ ("): " ++ format_sexp(R)))))
+    end.
+
+%% Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
+% local
+% !caps: !try
+xa_acr_st_expect_cfg_err(Label, FnName, Ir) ->
+    R = al_try(fun() -> xa_acr_verify_post_ra_cfg(FnName, Ir) end),
+    case ((al_at(R, 0) =:= err) andalso al_truthy(xa_acr_p_starts_with_p(al_at(R, 1), "acr-cfg:"))) of
+        true -> true;
+        false -> error(("acr-pass-selftest FAILED (expected acr-cfg reject for " ++ (Label ++ ("): " ++ format_sexp(R)))))
+    end.
+
+%% Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions.
+% local
+xa_acr_st_scan_insts(Insts, I, N, RtM, CloM) ->
+    case (I >= N) of
+        true -> al_cons(RtM, CloM);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Tgt = xa_air_v_callee_name(xa_air_inst_args(Ins)),
+            case (Op =:= "call.rt") of
+                true -> xa_acr_st_scan_insts(Insts, al_wrap((I + 1)), N, xa_sb_put(Tgt, true, RtM), CloM);
+                false -> case (Op =:= "h.clo.new") of
+                    true -> xa_acr_st_scan_insts(Insts, al_wrap((I + 1)), N, RtM, xa_sb_put(Tgt, true, CloM));
+                    false -> xa_acr_st_scan_insts(Insts, al_wrap((I + 1)), N, RtM, CloM)
+                end
+            end
+    end.
+
+%% Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function.
+% local
+xa_acr_st_scan_blks(Blks, I, Nb, RtM, CloM) ->
+    case (I >= Nb) of
+        true -> al_cons(RtM, CloM);
+        false ->
+            Blk = xa_air_v_blk_at(Blks, I),
+            Insts = xa_air_blk_insts(Blk),
+            R0 = xa_acr_st_scan_insts(Insts, 0, xa_air_v_ninsts(Insts), RtM, CloM),
+            Tm = xa_air_blk_term(Blk),
+            Rt1 = case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_str(xa_air_term_op(Tm)) =:= "tailcall.rt")) of
+                true -> xa_sb_put(xa_air_v_callee_name(xa_air_term_args(Tm)), true, al_car(R0));
+                false -> al_car(R0)
+            end,
+            xa_acr_st_scan_blks(Blks, al_wrap((I + 1)), Nb, Rt1, al_cdr(R0))
+    end.
+
+%% Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module.
+% local
+xa_acr_st_scan_mod(Fns, RtM, CloM) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> al_cons(RtM, CloM);
+        false ->
+            Blks = xa_air_fn_blocks(al_car(Fns)),
+            R = xa_acr_st_scan_blks(Blks, 0, xa_air_v_nblks(Blks), RtM, CloM),
+            xa_acr_st_scan_mod(al_cdr(Fns), al_car(R), al_cdr(R))
+    end.
+
+%% Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+% local
+xa_acr_st_compile_and_verify(Fns, FnLblMap, DataMap, Cmod, Cnt, MaxNp) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> al_cons(Cnt, MaxNp);
+        false ->
+            Fn = al_car(Fns),
+            Fname = xa_air_fn_name(Fn),
+            Cr = xa_be_x64_compile_fn(Fn, FnLblMap, DataMap, Cmod, nil),
+            case al_truthy(xa_air_err_p(Cr)) of
+                true -> error(xa_cat4("acr-pass-selftest: x64 compile failed for ", Fname, ": ", al_cdr(Cr)));
+                false ->
+                    Ir = al_nth(0, al_cdr(Cr)),
+                    Ncmod = al_nth(1, al_cdr(Cr)),
+                    Vr = xa_acr_verify_post_ra_cfg(Fname, Ir),
+                    case (al_null(al_car(Vr)) orelse (al_cdr(Vr) =< 0)) of
+                        true -> error(("acr-pass-selftest: bad CFG verifier result for " ++ Fname));
+                        false ->
+                            xa_acr_st_compile_and_verify(
+                                al_cdr(Fns),
+                                FnLblMap,
+                                DataMap,
+                                Ncmod,
+                                al_wrap((Cnt + 1)),
+                                case (al_cdr(Vr) > MaxNp) of
+                                    true -> al_cdr(Vr);
+                                    false -> MaxNp
+                                end
+                            )
+                    end
+            end
+    end.
+
+%% Assert that condition cond-p holds, otherwise abort selftest with msg.
+% local
+xa_acr_st_assert(CondP, Msg) ->
+    case al_truthy(CondP) of
+        true -> true;
+        false -> error(("acr-pass-selftest FAILED: " ++ Msg))
+    end.
+
+%% Check that no stock actor rt_clo_* label remains in bclo-refs.
+% local
+xa_acr_st_no_stock_actor_bclos(Refs) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_acr_p_actor_stock_clo_p(al_car(Refs))) of
+            true -> nil;
+            false -> xa_acr_st_no_stock_actor_bclos(al_cdr(Refs))
+        end
+    end.
+
+%% Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
+%% poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+% !caps: (!jit !io !try)
+xa_acr_selftest_pass() ->
+    xa_acr_st_expect_audit_err(
+        "pmap",
+        [[def, f, [xs], ['!actors'], [pmap, [lambda, [x], ['+', x, 1]], xs]]]
+    ),
+    xa_acr_st_expect_audit_err(
+        "node-listen",
+        [[def, f, nil, ['!net', '!actors'], ['node-listen', 1, 9000]]]
+    ),
+    xa_acr_st_expect_audit_err("read-line", [[def, f, nil, ['!io'], ['read-line']]]),
+    xa_acr_st_expect_audit_err(
+        "sys-exec",
+        [[def, f, nil, ['!exec'], ['sys-exec', [list, "/bin/true"], ""]]]
+    ),
+    xa_acr_st_expect_audit_err(
+        "proc-spawn",
+        [[def, f, nil, ['!exec'], ['proc-spawn', [list, "/bin/true"]]]]
+    ),
+    xa_acr_st_expect_audit_err(
+        "xa-jit-call",
+        [
+            [
+                def,
+                f,
+                nil,
+                ['!jit', '!io', '!try'],
+                ['xa-jit-call', [quote, [[def, g, nil, 1]]], [quote, g], nil]
+            ]
+        ]
+    ),
+    xa_acr_st_expect_audit_err(
+        "hclo-force",
+        [[def, f, nil, ['!actors', '!dyn'], ['let', [[g, force]], g]]]
+    ),
+    xa_acr_st_expect_audit_err("future-macro", [[def, f, nil, ['!actors'], [future, 42]]]),
+    xa_acr_st_expect_audit_err(
+        "par-let-macro",
+        [[def, f, nil, ['!actors'], ['par-let', [[a, 1], [b, 2]], ['+', a, b]]]]
+    ),
+    begin
+        SOk = xa_air_m4b_stage1_user([[def, id, [x], x]], "all", true, nil, nil),
+        RBclo = al_try(fun() -> xa_acr_audit_and_rewrite_mod(al_nth(4, SOk), al_nth(2, SOk), ["rt_clo_pmap"], true) end),
+        BadLmod = xa_air_mk_mod(
+            "m",
+            [["d0", "sym", "rt_b_read_line"]],
+            xa_air_mod_funcs(al_nth(4, SOk)),
+            xa_air_mod_attrs(al_nth(4, SOk))
+        ),
+        RData = al_try(fun() -> xa_acr_audit_and_rewrite_mod(BadLmod, al_nth(2, SOk), nil, true) end),
+        xa_acr_st_assert((al_at(RBclo, 0) =:= err), "bclo-refs0 rt_clo_pmap not rejected"),
+        xa_acr_st_assert((al_at(RData, 0) =:= err), "lmod-data rt_b_read_line not rejected")
+    end,
+    Forms = [
+        [
+            def,
+            'spin-sum',
+            [n, acc],
+            ['if', ['fx<=', n, 0], acc, ['spin-sum', ['fx-', n, 1], ['fx+', acc, n]]]
+        ],
+        [
+            def,
+            'nested-loop',
+            [i, j, acc],
+            [
+                'if',
+                ['fx<=', i, 0],
+                acc,
+                [
+                    'if',
+                    ['fx<=', j, 0],
+                    ['nested-loop', ['fx-', i, 1], 5, acc],
+                    ['nested-loop', i, ['fx-', j, 1], ['fx+', acc, ['fx+', i, j]]]
+                ]
+            ]
+        ],
+        [
+            def,
+            'two-switches',
+            [x, y],
+            [
+                'let',
+                [
+                    [a, ['case', x, [0, 10], [1, 20], [2, 30], [3, 40], [4, 50], [5, 60], ['else', 99]]],
+                    [b, ['case', y, [0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], ['else', 7]]]
+                ],
+                ['fx+', a, b]
+            ]
+        ],
+        [def, 'make-adder', [k], [lambda, [x], ['fx+', x, k]]],
+        [def, ping, [n], ['if', ['fx<=', n, 0], 0, [pong, ['fx-', n, 1]]]],
+        [def, pong, [n], ['if', ['fx<=', n, 0], 1, [ping, ['fx-', n, 1]]]],
+        [
+            def,
+            'try-demo',
+            [x],
+            ['!try'],
+            ['xa-try', [lambda, nil, ['if', ['fx=', x, 0], [error, "boom"], ['fx+', x, 1]]]]
+        ],
+        [
+            def,
+            'actor-demo',
+            [target],
+            ['!actors', '!dyn'],
+            [
+                'let*',
+                [
+                    [me, [self]],
+                    [child, [spawn, [lambda, [a, b], ['fx+', a, b]], [list, 1, 2]]],
+                    [mon, [monitor, child]],
+                    [t1, ['recv-timeout', 10]],
+                    [m1, [recv]],
+                    [m2, ['recv-match', [[list, [quote, ok], v], v], ['after', 5, [quote, to]]]],
+                    [clos, [list, self, spawn, send, recv, 'recv-timeout', monitor, car]]
+                ],
+                ['if', [null, target], [list, me, child, mon, t1, m1, m2, clos], [send, target, m2]]
+            ]
+        ]
+    ],
+    S1 = xa_air_m4b_stage1_user(Forms, "all", true, nil, nil),
+    FnLblMap = xa_acr_st_add_acr_bclos(al_nth(1, S1)),
+    Cmod0b = al_nth(2, S1),
+    DataMap = al_nth(3, S1),
+    Lmod0 = al_nth(4, S1),
+    Bclo0 = al_nth(6, S1),
+    CoopR = xa_acr_audit_and_rewrite_mod(Lmod0, Cmod0b, Bclo0, nil),
+    CoopStats = al_nth(2, CoopR),
+    PreR = xa_acr_audit_and_rewrite_mod(Lmod0, Cmod0b, Bclo0, true),
+    LmodNew = al_nth(0, PreR),
+    BcloNew = al_nth(1, PreR),
+    Stats = al_nth(2, PreR),
+    Scan = xa_acr_st_scan_mod(xa_air_mod_funcs(LmodNew), #{}, #{}),
+    RtSeen = al_car(Scan),
+    CloSeen = al_cdr(Scan),
+    xa_acr_st_assert((al_nth(2, CoopStats) =:= 0), "coop mode should insert 0 polls"),
+    xa_acr_st_assert((al_nth(1, CoopStats) > 0), "coop mode should rewrite actor ops"),
+    xa_acr_st_assert((al_nth(0, Stats) > 0), "expected non-zero function count"),
+    xa_acr_st_assert((al_nth(1, Stats) >= 12), "expected actor call + closure rewrites"),
+    xa_acr_st_assert((al_nth(2, Stats) > 0), "expected preemption polls inserted"),
+    xa_acr_st_assert(
+        xa_acr_st_no_stock_actor_bclos(BcloNew),
+        "stock actor rt_clo_* leaked into bclo-refs-new"
+    ),
+    xa_acr_st_assert((not al_truthy(xa_sb_has_p("rt_b_self", RtSeen))), "rt_b_self not rewritten"),
+    xa_acr_st_assert((not al_truthy(xa_sb_has_p("rt_b_spawn", RtSeen))), "rt_b_spawn not rewritten"),
+    xa_acr_st_assert((not al_truthy(xa_sb_has_p("rt_b_send", RtSeen))), "rt_b_send not rewritten"),
+    xa_acr_st_assert((not al_truthy(xa_sb_has_p("rt_b_recv", RtSeen))), "rt_b_recv not rewritten"),
+    xa_acr_st_assert(
+        (not al_truthy(xa_sb_has_p("rt_b_recv_timeout", RtSeen))),
+        "rt_b_recv_timeout not rewritten"
+    ),
+    xa_acr_st_assert(
+        (not al_truthy(xa_sb_has_p("rt_b_recv_mbox_raw", RtSeen))),
+        "rt_b_recv_mbox_raw not rewritten"
+    ),
+    xa_acr_st_assert((not al_truthy(xa_sb_has_p("rt_b_monitor", RtSeen))), "rt_b_monitor not rewritten"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_self", RtSeen), "missing rt_acr_self"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_spawn", RtSeen), "missing rt_acr_spawn"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_send", RtSeen), "missing rt_acr_send"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv", RtSeen), "missing rt_acr_recv"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv_timeout", RtSeen), "missing rt_acr_recv_timeout"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv_mbox_raw", RtSeen), "missing rt_acr_recv_mbox_raw"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_monitor", RtSeen), "missing rt_acr_monitor"),
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_poll", RtSeen), "missing rt_acr_poll"),
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_self", CloSeen), "missing __acr_b_self"),
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_spawn", CloSeen), "missing __acr_b_spawn"),
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_send", CloSeen), "missing __acr_b_send"),
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_recv", CloSeen), "missing __acr_b_recv"),
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_recv_timeout", CloSeen), "missing __acr_b_recv_timeout"),
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_monitor", CloSeen), "missing __acr_b_monitor"),
+    Cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(LmodNew), FnLblMap, DataMap, Cmod0b, 0, 0),
+    S1O2 = xa_air_m4b_stage1_user(Forms, "all", true, nil, true),
+    PreO2 = xa_acr_audit_and_rewrite_mod(al_nth(4, S1O2), al_nth(2, S1O2), al_nth(6, S1O2), true),
+    CvO2 = xa_acr_st_compile_and_verify(
+        xa_air_mod_funcs(al_nth(0, PreO2)),
+        xa_acr_st_add_acr_bclos(al_nth(1, S1O2)),
+        al_nth(3, S1O2),
+        al_nth(2, S1O2),
+        0,
+        0
+    ),
+    xa_acr_st_assert((al_car(CvO2) > 0), "-O2 compile-and-verify returned 0 funcs"),
+    begin
+        PtrFn = xa_air_opt_rebuild_fn(
+            xa_air_mk_fn("ptr_hdr_bad", [["p", "ptr", nil]], ["val"], 0, 0, nil, nil, nil, nil, nil),
+            xa_air_list_to_vec(
+                [
+                    xa_air_mk_blk(
+                        0,
+                        "entry",
+                        [["p", "ptr", nil]],
+                        al_vec([]),
+                        xa_air_mk_term("jump", [['blk-ref', "hdr", [[var, "p"]]]], nil, nil),
+                        nil
+                    ),
+                    xa_air_mk_blk(
+                        1,
+                        "hdr",
+                        [["q", "ptr", nil]],
+                        al_vec([]),
+                        xa_air_mk_term("jump", [['blk-ref', "hdr", [[var, "q"]]]], nil, nil),
+                        nil
+                    )
+                ]
+            )
+        ),
+        PtrMod = xa_air_mk_mod("ptr_bad", nil, [PtrFn], nil),
+        PtrR = al_try(fun() -> xa_acr_audit_and_rewrite_mod(PtrMod, nil, nil, true) end),
+        xa_acr_st_assert((al_at(PtrR, 0) =:= err), "cycle header with raw ptr param was not rejected")
+    end,
+    xa_acr_st_expect_cfg_err(
+        "poll-free-loop-after-entry",
+        "mut_loop",
+        [
+            [0, "xfn_mut_loop"],
+            [18, 5],
+            [9, "rt_acr_poll"],
+            [0, ".Lhdr"],
+            [12, 7, 8],
+            [10, 7, 0],
+            [5, "ne", ".Lhdr"],
+            [19, 5],
+            [21]
+        ]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "poll-free-entry-loop",
+        "mut_entry_loop",
+        [[0, "xfn_mut_el"], [12, 7, 8], [5, "ne", "xfn_mut_el"], [21]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "unpolled-ext-tail-jmp",
+        "mut_tail",
+        [[0, "xfn_mut_tail"], [7, "xfn_other"]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "unpolled-indirect-jmp-r",
+        "mut_ind",
+        [[0, "xfn_mut_ind"], [2, 11, 10, 4], [60, 11]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "spoofed-jtbl-clobbered-reg",
+        "mut_spoof",
+        [[0, "xfn_mut_spoof"], [15, 11, "xjtbl_0"], [2, 11, 10, 4], [60, 11], [0, "xjta_0"], [21]]
+    ),
+    xa_acr_st_expect_cfg_err(
+        "backedge-lands-after-poll",
+        "mut_after_poll",
+        [[0, "xfn_mut_ap"], [9, "rt_acr_poll"], [0, ".Lafter"], [11, 7, 8], [7, ".Lafter"]]
+    ),
+    ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

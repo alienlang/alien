@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 441 fns, 0 structs | 174 effectful]
+// [Alien pure view (rust) | 448 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1322,7 +1322,7 @@ pub fn xac_print_help() -> i64 {
     print("Usage: alien [options]");
     print("");
     print("Modes:");
-    print("  --assemble [dir]          Assemble 23 compiler .aln modules -> <dir>/xa_compiler_all.aln");
+    print("  --assemble [dir]          Assemble 33 compiler .aln modules -> <dir>/xa_compiler_all.aln");
     print("  --file <path>             Input .aln source file to compile or extract");
     print("  --aln-manifest <path>     Manifest file listing .aln sources to compile");
     print("  --jit-aln <path>          Run in-process W^X JIT directly via native compiler");
@@ -1356,6 +1356,11 @@ pub fn xac_print_help() -> i64 {
     print("Backend & Output:");
     print("  --backend <elf|gas|air|air-m4a|air-m4b>");
     print("                            Backend: elf (default), gas, air, air-m4a, or air-m4b");
+    print("  --acr                     Opt-in ACR M:N preemptive green-actor runtime (zero stock overhead)");
+    print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)");
+    print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)");
+    print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)");
+    print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr");
     print("  --target <x86-64-linux|aarch64-linux>");
     print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)");
     print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)");
@@ -1479,6 +1484,45 @@ pub fn xac_take_backend(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
         } else {
             cons(None, concat("invalid --backend value: ", b, " (expected elf, gas, air, air-m4a, or air-m4b)"))
         }
+    }
+}
+
+/// Validate and store a --runtime value ("stock" or "acr") into opts.
+pub fn xac_set_runtime(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if (val == "acr") {
+        xac_parse_args_loop(rest, map_put(map_put(opts, "acr", true), "runtime-set", true))
+    } else if (val == "stock") {
+        xac_parse_args_loop(rest, map_put(map_put(opts, "acr", None), "runtime-set", true))
+    } else {
+        cons(None, concat("invalid --runtime value: ", val, " (expected stock or acr)"))
+    }
+}
+
+/// Consume and validate the --runtime <stock|acr> flag.
+pub fn xac_take_runtime(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if rest.is_none() {
+        cons(None, "missing value for --runtime (expected stock or acr)")
+    } else {
+        xac_set_runtime(head(rest), tail(rest), opts)
+    }
+}
+
+/// Validate and store an --acr-workers integer in 1..64 into opts.
+pub fn xac_set_acr_workers(raw: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    let val = xac_parse_uint(raw);
+    if (val.is_none() || (val < 1) || (val > 64)) {
+        cons(None, concat("invalid --acr-workers value: ", raw, " (expected integer 1..64)"))
+    } else {
+        xac_parse_args_loop(rest, map_put(opts, "acr-workers", val.to_string()))
+    }
+}
+
+/// Consume and validate the --acr-workers <1..64> flag.
+pub fn xac_take_acr_workers(rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if rest.is_none() {
+        cons(None, "missing integer value for --acr-workers (expected 1..64)")
+    } else {
+        xac_set_acr_workers(head(rest), tail(rest), opts)
     }
 }
 
@@ -1744,6 +1788,20 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_take_caps(rest, opts)
         } else if (a == "--backend") {
             xac_take_backend(rest, opts)
+        } else if (a == "--acr") {
+            xac_parse_args_loop(rest, map_put(map_put(opts, "acr", true), "runtime-set", true))
+        } else if (a == "--runtime") {
+            xac_take_runtime(rest, opts)
+        } else if al_truthy(xac_starts_with_p(a, "--runtime=")) {
+            xac_set_runtime((&a[10..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
+        } else if (a == "--acr-coop") {
+            xac_parse_args_loop(rest, map_put(opts, "acr-coop", true))
+        } else if (a == "--acr-workers") {
+            xac_take_acr_workers(rest, opts)
+        } else if al_truthy(xac_starts_with_p(a, "--acr-workers=")) {
+            xac_set_acr_workers((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
+        } else if (a == "--no-actor-fastpath") {
+            xac_parse_args_loop(rest, map_put(opts, "no-actor-fastpath", true))
         } else if (a == "--target") {
             xac_take_target(rest, opts)
         } else if ((a == "--bin") || (a == "--out-elf")) {
@@ -1927,7 +1985,17 @@ pub fn xac_compiler_modules() -> XacStrList {
         "xa_be_a64.aln",
         "xa_comp_analysis.aln",
         "xa_comp_expr.aln",
-        "xa_comp_mod.aln"
+        "xa_comp_mod.aln",
+        "xa_acr_driver.aln",
+        "xa_acr_x64_switch.aln",
+        "xa_acr_a64_switch.aln",
+        "xa_acr_links.aln",
+        "xa_acr_runtime.aln",
+        "xa_acr_dirty_io.aln",
+        "xa_acr_reactor.aln",
+        "xa_acr_pass.aln",
+        "xa_acr_compile.aln",
+        "xa_acr_compile_a64.aln"
     ]
 }
 
@@ -3624,7 +3692,12 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         } else {
             tail0
         };
-        let cmd = (if al_truthy(is_a64) { if (al_truthy(prof) ||
+        let cmd = (if (al_truthy(opts.get("acr")) && opts.get("acr-fastpath").is_none()) { {
+            let coop = opts.get("acr-coop");
+            let o2 = opts.get("o2");
+            let entry = (if (al_truthy(is_a64) && al_truthy(coop)) { "xa-acr-compile-a64-elf-coop-packed" } else { (if (al_truthy(is_a64) && al_truthy(o2)) { "xa-acr-compile-a64-elf-o2-packed" } else { (if al_truthy(is_a64) { "xa-acr-compile-a64-elf-packed" } else { (if al_truthy(coop) { "xa-acr-compile-elf-coop-packed" } else { (if al_truthy(o2) { "xa-acr-compile-elf-o2-packed" } else { "xa-acr-compile-elf-packed" }) }) }) }) });
+            append(vec![compiler, "--call", entry], in_flags, tail_2)
+        } } else { (if al_truthy(is_a64) { if (al_truthy(prof) ||
                 al_truthy(use_full) ||
                 al_truthy(opts.get("no-shake")) ||
                 al_truthy(opts.get("o2"))) {
@@ -3682,7 +3755,7 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
             in_flags,
             vec!["--args", xac_elf_full_args(opts)],
             tail_2
-        ) } else { append(vec![compiler, "--call", xac_select_elf_entry(opts)], in_flags, tail_2) }) }) }) }) }) });
+        ) } else { append(vec![compiler, "--call", xac_select_elf_entry(opts)], in_flags, tail_2) }) }) }) }) }) }) });
         sys_exec(cmd, "")
     }
 }
@@ -3952,55 +4025,92 @@ pub fn xac_build_gas(opts: XacOpts, compiler: String, bin_path: String, t0: i64,
     }
 }
 
-/// Execute the built binary's --run/--call entrypoint with forwarded run flags, cleaning up temporary executables afterward.
+/// Execute the built binary's --run/--call entrypoint (or direct standalone execution for --acr without --bin),
+/// applying optional ALIEN_ACR_WORKERS and qemu-aarch64 emulation, and cleaning up temporary executables afterward.
 // !caps: (!io !fs !exec !try)
 pub fn xac_run_built(opts: XacOpts, bin_path: String, tmp_bin: bool, used_backend: String, t0: i64) -> i64 {
     let run_fn = opts.get("run");
-    if run_fn.is_none() {
+    let acr_auto_run = if al_truthy(opts.get("acr")) {
+        (if al_truthy(tmp_bin) { run_fn.is_none() } else { None })
+    } else {
+        None
+    };
+    if (run_fn.is_none() && (!al_truthy(acr_auto_run))) {
         if al_truthy(tmp_bin) {
             xac_safe_unlink(bin_path);
         }
         0
     } else {
-        let cmd = xac_append_run_flags(vec![xac_explicit_path(bin_path), "--call", run_fn], opts);
-        let ex = sys_exec(cmd, "");
-        let rc = nth(0, ex);
-        let out = nth(1, ex);
-        let err = nth(2, ex);
-        let nrc = xac_norm_rc(rc);
-        if al_truthy(opts.get("json")) {
-            if (rc == 0) {
-                print(
-                    bytes_concat(
-                        vec![
-                            "{\"ok\":true,\"stage\":\"run\",\"bin\":",
-                            xac_json_str((if al_truthy(tmp_bin) { "" } else { bin_path })),
-                            ",\"backend\":",
-                            xac_json_str(used_backend),
-                            ",\"stdout\":",
-                            xac_json_str(out),
-                            ",\"stderr\":",
-                            xac_json_str(err),
-                            ",\"rc\":0,\"ms\":",
-                            xac_format_ms((sys_time_ns() - t0)),
-                            "}"
-                        ]
-                    )
-                );
-            } else {
-                xac_emit_json_err("run", xac_pick_err_msg(out, err, "program exited with non-zero status"), nrc, t0);
-            }
+        let need_qemu = if al_truthy(opts.get("acr")) {
+            (if al_truthy(xac_a64_target_p(opts)) { (!al_truthy(xac_jit_host_a64_p())) } else { None })
         } else {
-            xac_forward_io(out, err);
+            None
+        };
+        let qbin = (if al_truthy(need_qemu) { xac_jit_find_qemu() } else { None });
+        if (al_truthy(need_qemu) && qbin.is_none()) {
+            if al_truthy(tmp_bin) {
+                xac_safe_unlink(bin_path);
+            }
+            xac_err_opts(opts, "run", "--acr --target aarch64-linux execution requires qemu-aarch64 (not found)", 1, t0)
+        } else {
+            let exe_path = (if al_truthy(need_qemu) { xac_jit_abs_comp(bin_path) } else { xac_explicit_path(bin_path) });
+            let base_cmd = (if run_fn.is_none() { vec![exe_path] } else { vec![exe_path, "--call", run_fn] });
+            let cmd0 = xac_append_run_flags(base_cmd, opts);
+            let cmd1 = (if al_truthy(need_qemu) { cons(qbin, cmd0) } else { cmd0 });
+            let acr_w = opts.get("acr-workers");
+            let cmd = if (!acr_w.is_none()) {
+                cons(
+                    "/bin/sh",
+                    cons(
+                        "-c",
+                        cons(
+                            "ALIEN_ACR_WORKERS=\"$1\"; shift; export ALIEN_ACR_WORKERS; exec \"$@\"",
+                            cons("alien-acr", cons(acr_w, cmd1))
+                        )
+                    )
+                )
+            } else {
+                cmd1
+            };
+            let ex = sys_exec(cmd, "");
+            let rc = nth(0, ex);
+            let out = nth(1, ex);
+            let err = nth(2, ex);
+            let nrc = xac_norm_rc(rc);
+            if al_truthy(opts.get("json")) {
+                if (rc == 0) {
+                    print(
+                        bytes_concat(
+                            vec![
+                                "{\"ok\":true,\"stage\":\"run\",\"bin\":",
+                                xac_json_str((if al_truthy(tmp_bin) { "" } else { bin_path })),
+                                ",\"backend\":",
+                                xac_json_str(used_backend),
+                                ",\"stdout\":",
+                                xac_json_str(out),
+                                ",\"stderr\":",
+                                xac_json_str(err),
+                                ",\"rc\":0,\"ms\":",
+                                xac_format_ms((sys_time_ns() - t0)),
+                                "}"
+                            ]
+                        )
+                    );
+                } else {
+                    xac_emit_json_err("run", xac_pick_err_msg(out, err, "program exited with non-zero status"), nrc, t0);
+                }
+            } else {
+                xac_forward_io(out, err);
+            }
+            if al_truthy(tmp_bin) {
+                xac_safe_unlink(bin_path);
+            }
+            nrc
         }
-        if al_truthy(tmp_bin) {
-            xac_safe_unlink(bin_path);
-        }
-        nrc
     }
 }
 
-/// Stage and execute the selected compile backend (XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
+/// Stage and execute the selected compile backend (ACR, XAO, AArch64, AIR, GAS, fast daemon, or cold ELF) and optionally run it.
 // !caps: (!io !fs !net !exec !try)
 pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0: i64) -> i64 {
     let destination = opts.get("bin");
@@ -4008,15 +4118,23 @@ pub fn xac_do_compile_with(opts: XacOpts, compiler: String, self_dir: String, t0
     xac_let_ok_with(e(xac_err_opts(opts, "compile", e, 1, t0)), (tmp_dir((if al_truthy(xao_destination) { cons(true, None) } else { xac_build_staging_dir(destination) })))(), {
         let staged = (if al_truthy(xao_destination) { xao_destination } else { xac_path_join(tmp_dir, "out_bin") });
         let fast_staged = (if al_truthy(tmp_dir) { xac_path_join(tmp_dir, "out_fast") } else { None });
-        let emit_ok = (opts.get("json").is_none() || opts.get("run").is_none());
-        let res = (if al_truthy(opts.get("xao-cache")) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(xac_a64_target_p(opts)) { (if (opts.get("backend") == "gas") { cons(
+        let will_run = if (!opts.get("run").is_none()) {
+            true
+        } else {
+            (if al_truthy(opts.get("acr")) { destination.is_none() } else { None })
+        };
+        let emit_ok = (if al_truthy(opts.get("json")) { (!al_truthy(will_run)) } else { (if (al_truthy(opts.get("acr")) && destination.is_none()) { None } else { true }) });
+        let res = (if (al_truthy(opts.get("acr")) && opts.get("acr-fastpath").is_none()) { {
+            let bname = (if al_truthy(xac_a64_target_p(opts)) { "acr-a64" } else { "acr" });
+            cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
+        } } else { (if al_truthy(opts.get("xao-cache")) { cons(xac_build_xao(opts, compiler, self_dir, staged, t0, emit_ok), "xao") } else { (if al_truthy(xac_a64_target_p(opts)) { (if (opts.get("backend") == "gas") { cons(
             xac_err_opts(opts, "compile", "--target aarch64-linux does not support --backend gas", 1, t0),
             "air-a64"
         ) } else { cons(xac_build_elf_as(opts, compiler, staged, "air-a64", t0, emit_ok), "air-a64") }) } else { (if (opts.get("backend") == "gas") { cons(xac_build_gas(opts, compiler, staged, t0, emit_ok), "gas") } else { (if (al_truthy(xac_fast_eligible_p(opts)) &&
             al_truthy(xac_try_build_fast(opts, compiler, fast_staged))) { cons(xac_finish_build(opts, fast_staged, "daemon", "", t0, emit_ok), "daemon") } else { {
             let bname = opts.get("backend");
             cons(xac_build_elf_as(opts, compiler, staged, bname, t0, emit_ok), bname)
-        } }) }) }) });
+        } }) }) }) }) });
         let brc = head(res);
         let used_backend = tail(res);
         let run_path = if al_truthy(destination) {
@@ -4392,13 +4510,87 @@ pub fn xac_ensure_bundle_cached(xao_dir: Val, bundle_src: String) -> XacResult<S
     }
 }
 
+/// Return true iff source text src contains none of the conservative actor/import/socket needles.
+pub fn xac_acr_no_needles_p(src: String, needles: XacStrList) -> bool {
+    if needles.is_none() {
+        true
+    } else if (string_find(src, head(needles), 0) >= 0) {
+        None
+    } else {
+        xac_acr_no_needles_p(src, tail(needles))
+    }
+}
+
+/// Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+// !caps: (!fs-ro !try)
+pub fn xac_acr_source_actor_free_p(path: String) -> bool {
+    let r = xa_try(
+        (|| {
+            read_file(path)
+        })
+    );
+    if (!(al_eq(al_at(r, 0), sym("ok")))) {
+        None
+    } else {
+        xac_acr_no_needles_p(al_at(r, 1), vec![
+            "(import",
+            "(load",
+            "(include",
+            "(require",
+            "spawn",
+            "self",
+            "send",
+            "recv",
+            "receive",
+            "monitor",
+            "!actors",
+            "supervisor",
+            "link",
+            "unlink",
+            "trap-exit",
+            "exit-actor",
+            "epoll",
+            "__acr",
+            "acr-",
+            "unix-",
+            "node-",
+            "future",
+            "pmap",
+            "pfold",
+            "par-run"
+        ])
+    }
+}
+
 /// Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // !caps: (!io !fs !net !exec !try)
 pub fn xac_do_compile_file(opts: XacOpts, file_p: String, compiler: String, self_dir: String, t0: i64) -> i64 {
-    let eff_opts = if (al_truthy(opts.get("auto-xao")) && opts.get("xao-cache").is_none()) {
-        map_put(opts, "xao-cache", xac_path_join(xac_dirname(file_p), ".alien_xao_cache"))
+    let acr_fp = if al_truthy(opts.get("acr")) {
+        if opts.get("acr-coop").is_none() {
+            if opts.get("acr-workers").is_none() {
+                if opts.get("no-actor-fastpath").is_none() {
+                    (if (!al_truthy(xac_a64_target_p(opts))) { xac_acr_source_actor_free_p(file_p) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let opts0 = if al_truthy(acr_fp) {
+        map_put(map_put(opts, "acr-fastpath", true), "backend", "air-m4b")
     } else {
         opts
+    };
+    let eff_opts = if (al_truthy(opts0.get("auto-xao")) && opts0.get("xao-cache").is_none()) {
+        map_put(opts0, "xao-cache", xac_path_join(xac_dirname(file_p), ".alien_xao_cache"))
+    } else {
+        opts0
     };
     let xao_dir = eff_opts.get("xao-cache");
     let use_xao = ((!xao_dir.is_none()) && eff_opts.get("opt").is_none());
@@ -9406,6 +9598,53 @@ pub fn xac_reader_self_test() -> i64 {
     }
 }
 
+/// Reject invalid --acr option combinations and ACR-only flags used without --acr.
+pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
+    if opts.get("acr").is_none() {
+        if al_truthy(opts.get("acr-coop")) {
+            cons("cli", "--acr-coop requires --acr (or --runtime acr)")
+        } else if (!opts.get("acr-workers").is_none()) {
+            cons("cli", "--acr-workers requires --acr (or --runtime acr)")
+        } else if al_truthy(opts.get("no-actor-fastpath")) {
+            cons("cli", "--no-actor-fastpath requires --acr (or --runtime acr)")
+        } else {
+            None
+        }
+    } else if (al_truthy(opts.get("acr-coop")) && al_truthy(opts.get("o2"))) {
+        cons("compile", "--acr-coop cannot be combined with -O2")
+    } else if (!opts.get("jit-aln").is_none()) {
+        cons("cli", "--acr cannot be combined with --jit-aln")
+    } else if (al_truthy(opts.get("sandbox")) || al_truthy(opts.get("safe-jit"))) {
+        cons("cli", "--acr cannot be combined with --sandbox or --safe-jit")
+    } else if (al_truthy(opts.get("backend-set")) && (!(opts.get("backend") == "air-m4b"))) {
+        cons("compile", concat("--acr does not support --backend ", opts.get("backend")))
+    } else if al_truthy(opts.get("fast")) {
+        cons("compile", "--acr cannot be combined with --fast")
+    } else if (al_truthy(opts.get("xao-cache")) || al_truthy(opts.get("auto-xao"))) {
+        cons("compile", "--acr cannot be combined with --xao-cache or --auto-xao")
+    } else if (!opts.get("eval-fast").is_none()) {
+        cons("cli", "--acr cannot be combined with --eval-fast")
+    } else if (al_truthy(opts.get("compile-daemon")) ||
+        al_truthy(opts.get("daemon-start")) ||
+        al_truthy(opts.get("daemon-stop")) ||
+        al_truthy(opts.get("daemon-status"))) {
+        cons("cli", "--acr cannot be combined with daemon modes")
+    } else if (al_truthy(opts.get("verify")) ||
+        al_truthy(opts.get("verify-native")) ||
+        al_truthy(opts.get("lean")) ||
+        (!opts.get("render").is_none()) ||
+        al_truthy(opts.get("fmt")) ||
+        al_truthy(opts.get("expand-macros")) ||
+        al_truthy(opts.get("emit-air")) ||
+        al_truthy(opts.get("emit-air-l")) ||
+        (!opts.get("setup-git-diff").is_none()) ||
+        al_truthy(opts.get("reader-self-test"))) {
+        cons("cli", "--acr can only be used with ELF compilation (--file or --aln-manifest)")
+    } else {
+        None
+    }
+}
+
 /// Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 pub fn xac_no_typecheck_conflict_err(opts: XacOpts) -> Val {
     if opts.get("no-typecheck").is_none() {
@@ -9477,7 +9716,7 @@ pub fn xa_cli_main() -> i64 {
                 } else {
                     cons("verify-native", ce)
                 }
-            } } else { (if (!xac_no_typecheck_conflict_err(opts0).is_none()) { xac_no_typecheck_conflict_err(opts0) } else { (if (!xac_fmt_only_opt_err(opts0).is_none()) { cons("cli", xac_fmt_only_opt_err(opts0)) } else { (if al_truthy(opts0.get("fmt")) { {
+            } } else { (if (!xac_acr_conflict_err(opts0).is_none()) { xac_acr_conflict_err(opts0) } else { (if (!xac_no_typecheck_conflict_err(opts0).is_none()) { xac_no_typecheck_conflict_err(opts0) } else { (if (!xac_fmt_only_opt_err(opts0).is_none()) { cons("cli", xac_fmt_only_opt_err(opts0)) } else { (if al_truthy(opts0.get("fmt")) { {
                 let ce = xac_fmt_conflict_err(opts0);
                 if ce.is_none() {
                     None
@@ -9498,7 +9737,7 @@ pub fn xa_cli_main() -> i64 {
                 } else {
                     cons((if al_truthy(opts0.get("emit-air-l")) { "emit-air-l" } else { "emit-air" }), ce)
                 }
-            } } else { None }) }) }) }) }) }) }) });
+            } } else { None }) }) }) }) }) }) }) }) });
             if (!pre_err.is_none()) {
                 xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
             } else {

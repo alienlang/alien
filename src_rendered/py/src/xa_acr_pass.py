@@ -1,0 +1,1754 @@
+# [Alien pure view (python) | 63 fns, 0 structs | 3 effectful]
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Return t iff string s begins with prefix pfx.
+# local
+def xa_acr_p_starts_with_p(s, pfx):
+    return (
+        (lambda np: (al_bool((al_len(s) >= np)) and al_equal(al_sub(s, 0, np), pfx)))(al_len(pfx))
+        if stringp(s)
+        else None
+    )
+
+# Return t iff string s ends with suffix sfx.
+# local
+def xa_acr_p_ends_with_p(s, sfx):
+    return (
+        (
+            lambda ns, nx:
+                (al_bool((ns >= nx)) and al_equal(al_sub(s, al_wrap((ns - nx)), ns), sfx))
+        )(al_len(s), al_len(sfx))
+        if stringp(s)
+        else None
+    )
+
+# Map a direct call/tailcall to a __acr_rt_* supervision/epoll/tcp hook stub to rt_acr_*, or nil.
+# local
+def xa_acr_p_rewrite_link_hook(nm):
+    if al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_link")):
+        return "rt_acr_link"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_unlink")):
+        return "rt_acr_unlink"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_trap_exit")):
+        return "rt_acr_trap_exit"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_exit_signal")):
+        return "rt_acr_exit_signal"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_epoll_wait_fd")):
+        return "rt_acr_epoll_wait_fd"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_listen")):
+        return "rt_acr_tcp_listen"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_accept")):
+        return "rt_acr_tcp_accept"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_connect")):
+        return "rt_acr_tcp_connect"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_read")):
+        return "rt_acr_tcp_read"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_write")):
+        return "rt_acr_tcp_write"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_close")):
+        return "rt_acr_tcp_close"
+    else:
+        return None
+
+# Strip the internal __xa_b_ builtin-alias prefix when present.
+# local
+def xa_acr_p_strip_b_pfx(nm):
+    if (stringp(nm) and (al_len(nm) >= 7) and al_equal(al_sub(nm, 0, 7), "__xa_b_")):
+        return al_sub(nm, 7, al_len(nm))
+    else:
+        return nm
+
+# Return t iff rt-name is a stock runtime routine forbidden under the ACR green-actor runtime.
+# local
+def xa_acr_p_forbidden_rt_p(nm):
+    return (
+        al_equal(nm, "rt_b_node_listen") or
+        (
+            al_equal(nm, "rt_b_node_connect") or
+            (
+                al_equal(nm, "rt_b_xa_jit_call") or
+                (
+                    al_equal(nm, "rt_b_xa_jit_sandbox") or
+                    (
+                        al_equal(nm, "rt_b_xa_jit_sandbox_stats") or
+                        (
+                            al_equal(nm, "rt_b_xa_jit_sandbox_isolated") or
+                            (
+                                al_equal(nm, "rt_b_future") or
+                                (
+                                    al_equal(nm, "rt_b_force") or
+                                    (
+                                        al_equal(nm, "rt_b_pmap") or
+                                        (
+                                            al_equal(nm, "rt_b_pmap_vec") or
+                                            (
+                                                al_equal(nm, "rt_b_pfold") or
+                                                (
+                                                    al_equal(nm, "rt_b_par_run") or
+                                                    (
+                                                        al_equal(nm, "rt_b_proc_spawn") or
+                                                        (
+                                                            al_equal(nm, "rt_b_proc_write") or
+                                                            (
+                                                                al_equal(nm, "rt_b_proc_read_line") or
+                                                                (
+                                                                    al_equal(nm, "rt_b_proc_wait") or
+                                                                    (
+                                                                        al_equal(nm, "rt_b_sys_exec") or
+                                                                        (
+                                                                            al_equal(nm, "rt_b_read_line") or
+                                                                            (
+                                                                                al_equal(nm, "rt_b_mmap_file") or
+                                                                                (
+                                                                                    al_equal(nm, "rt_b_sys_lstat") or
+                                                                                    (
+                                                                                        al_equal(nm, "rt_b_sys_readlink") or
+                                                                                        (al_equal(nm, "rt_b_sys_getcwd") or al_equal(nm, "rt_b_sys_readdir"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
+# local
+def xa_acr_p_forbidden_clo_p(lbl):
+    return (
+        al_equal(lbl, "rt_clo_node_listen") or
+        (
+            al_equal(lbl, "rt_clo_node_connect") or
+            (
+                al_equal(lbl, "rt_clo_xa_jit_call") or
+                (
+                    al_equal(lbl, "rt_clo_xa_jit_sandbox") or
+                    (
+                        al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") or
+                        (
+                            al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") or
+                            (
+                                al_equal(lbl, "rt_clo_future") or
+                                (
+                                    al_equal(lbl, "rt_clo_force") or
+                                    (
+                                        al_equal(lbl, "rt_clo_pmap") or
+                                        (
+                                            al_equal(lbl, "rt_clo_pmap_vec") or
+                                            (
+                                                al_equal(lbl, "rt_clo_pfold") or
+                                                (
+                                                    al_equal(lbl, "rt_clo_par_run") or
+                                                    (
+                                                        al_equal(lbl, "rt_clo_proc_spawn") or
+                                                        (
+                                                            al_equal(lbl, "rt_clo_proc_write") or
+                                                            (
+                                                                al_equal(lbl, "rt_clo_proc_read_line") or
+                                                                (
+                                                                    al_equal(lbl, "rt_clo_proc_wait") or
+                                                                    (
+                                                                        al_equal(lbl, "rt_clo_sys_exec") or
+                                                                        (
+                                                                            al_equal(lbl, "rt_clo_read_line") or
+                                                                            (
+                                                                                al_equal(lbl, "rt_clo_mmap_file") or
+                                                                                (
+                                                                                    al_equal(lbl, "rt_clo_sys_lstat") or
+                                                                                    (
+                                                                                        al_equal(lbl, "rt_clo_sys_readlink") or
+                                                                                        (al_equal(lbl, "rt_clo_sys_getcwd") or al_equal(lbl, "rt_clo_sys_readdir"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
+# local
+def xa_acr_p_forbidden_bare_p(nm):
+    return (
+        al_equal(nm, "node-listen") or
+        (
+            al_equal(nm, "node-connect") or
+            (
+                al_equal(nm, "xa-jit-call") or
+                (
+                    al_equal(nm, "xa-jit-sandbox") or
+                    (
+                        al_equal(nm, "xa-jit-sandbox-stats") or
+                        (
+                            al_equal(nm, "xa-jit-sandbox-isolated") or
+                            (
+                                al_equal(nm, "future") or
+                                (
+                                    al_equal(nm, "__xa_future") or
+                                    (
+                                        al_equal(nm, "force") or
+                                        (
+                                            al_equal(nm, "pmap") or
+                                            (
+                                                al_equal(nm, "pmap-vec") or
+                                                (
+                                                    al_equal(nm, "pfold") or
+                                                    (
+                                                        al_equal(nm, "par-run") or
+                                                        (
+                                                            al_equal(nm, "__xa_par_run") or
+                                                            (
+                                                                al_equal(nm, "proc-spawn") or
+                                                                (
+                                                                    al_equal(nm, "proc-write") or
+                                                                    (
+                                                                        al_equal(nm, "proc-read-line") or
+                                                                        (
+                                                                            al_equal(nm, "proc-wait") or
+                                                                            (
+                                                                                al_equal(nm, "sys-exec") or
+                                                                                (
+                                                                                    al_equal(nm, "read-line") or
+                                                                                    (
+                                                                                        al_equal(nm, "mmap-file") or
+                                                                                        (
+                                                                                            al_equal(nm, "sys-lstat") or
+                                                                                            (al_equal(nm, "sys-readlink") or (al_equal(nm, "sys-getcwd") or al_equal(nm, "sys-readdir")))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
+# local
+def xa_acr_p_forbidden_sym_p(nm):
+    return (
+        al_or(xa_acr_p_forbidden_rt_p(nm), lambda: xa_acr_p_forbidden_clo_p(nm))
+        if stringp(nm)
+        else None
+    )
+
+# Map a stock actor or dirty-I/O call.rt/tailcall.rt target to its rt_acr_* replacement, or nil.
+# local
+def xa_acr_p_rewrite_actor_rt(nm):
+    if al_equal(nm, "rt_b_self"):
+        return "rt_acr_self"
+    elif al_equal(nm, "rt_b_spawn"):
+        return "rt_acr_spawn"
+    elif al_equal(nm, "rt_b_send"):
+        return "rt_acr_send"
+    elif al_equal(nm, "rt_b_recv"):
+        return "rt_acr_recv"
+    elif al_equal(nm, "rt_b_recv_timeout"):
+        return "rt_acr_recv_timeout"
+    elif al_equal(nm, "rt_b_recv_mbox_raw"):
+        return "rt_acr_recv_mbox_raw"
+    elif al_equal(nm, "rt_b_monitor"):
+        return "rt_acr_monitor"
+    elif al_equal(nm, "rt_b_read_file"):
+        return "rt_acr_io_read_file"
+    elif al_equal(nm, "rt_b_write_file"):
+        return "rt_acr_io_write_file"
+    elif al_equal(nm, "rt_b_append_file"):
+        return "rt_acr_io_append_file"
+    elif al_equal(nm, "rt_b_bytes_write_file"):
+        return "rt_acr_io_bytes_write_file"
+    elif al_equal(nm, "rt_b_sys_stat"):
+        return "rt_acr_io_sys_stat"
+    elif al_equal(nm, "rt_b_sys_mkdir"):
+        return "rt_acr_io_sys_mkdir"
+    elif al_equal(nm, "rt_b_sys_rename"):
+        return "rt_acr_io_sys_rename"
+    elif al_equal(nm, "rt_b_sys_unlink"):
+        return "rt_acr_io_sys_unlink"
+    elif al_equal(nm, "rt_b_unix_listen"):
+        return "rt_acr_unix_listen"
+    elif al_equal(nm, "rt_b_unix_connect"):
+        return "rt_acr_unix_connect"
+    elif al_equal(nm, "rt_b_unix_accept"):
+        return "rt_acr_unix_accept"
+    elif al_equal(nm, "rt_b_unix_read_line"):
+        return "rt_acr_unix_read_line"
+    elif al_equal(nm, "rt_b_unix_read_line_bounded"):
+        return "rt_acr_unix_read_line_bounded"
+    elif al_equal(nm, "rt_b_unix_write"):
+        return "rt_acr_unix_write"
+    elif al_equal(nm, "rt_b_unix_write_bounded"):
+        return "rt_acr_unix_write_bounded"
+    elif al_equal(nm, "rt_b_unix_close"):
+        return "rt_acr_unix_close"
+    else:
+        return None
+
+# Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
+# local
+def xa_acr_p_rewrite_actor_clo(nm):
+    s = xa_acr_p_strip_b_pfx(nm)
+    if (al_equal(s, "self") or al_equal(s, "rt_b_self") or al_equal(s, "rt_clo_self")):
+        return "__acr_b_self"
+    elif (al_equal(s, "spawn") or al_equal(s, "rt_b_spawn") or al_equal(s, "rt_clo_spawn")):
+        return "__acr_b_spawn"
+    elif (al_equal(s, "send") or al_equal(s, "rt_b_send") or al_equal(s, "rt_clo_send")):
+        return "__acr_b_send"
+    elif (al_equal(s, "recv") or al_equal(s, "rt_b_recv") or al_equal(s, "rt_clo_recv")):
+        return "__acr_b_recv"
+    elif (al_equal(s, "recv-timeout") or
+        al_equal(s, "recv_timeout") or
+        al_equal(s, "rt_b_recv_timeout") or
+        al_equal(s, "rt_clo_recv_timeout")):
+        return "__acr_b_recv_timeout"
+    elif (al_equal(s, "__xa_recv_mbox_raw") or
+        al_equal(s, "recv-mbox-raw") or
+        al_equal(s, "recv_mbox_raw") or
+        al_equal(s, "rt_b_recv_mbox_raw") or
+        al_equal(s, "rt_clo_recv_mbox_raw")):
+        return "__acr_b_recv_mbox_raw"
+    elif (al_equal(s, "monitor") or al_equal(s, "rt_b_monitor") or al_equal(s, "rt_clo_monitor")):
+        return "__acr_b_monitor"
+    elif (al_equal(s, "read-file") or
+        al_equal(s, "read_file") or
+        al_equal(s, "rt_b_read_file") or
+        al_equal(s, "rt_clo_read_file")):
+        return "__acr_b_read_file"
+    elif (al_equal(s, "write-file") or
+        al_equal(s, "write_file") or
+        al_equal(s, "rt_b_write_file") or
+        al_equal(s, "rt_clo_write_file")):
+        return "__acr_b_write_file"
+    elif (al_equal(s, "append-file") or
+        al_equal(s, "append_file") or
+        al_equal(s, "rt_b_append_file") or
+        al_equal(s, "rt_clo_append_file")):
+        return "__acr_b_append_file"
+    elif (al_equal(s, "bytes-write-file") or
+        al_equal(s, "bytes_write_file") or
+        al_equal(s, "rt_b_bytes_write_file") or
+        al_equal(s, "rt_clo_bytes_write_file")):
+        return "__acr_b_bytes_write_file"
+    elif (al_equal(s, "sys-stat") or
+        al_equal(s, "sys_stat") or
+        al_equal(s, "rt_b_sys_stat") or
+        al_equal(s, "rt_clo_sys_stat")):
+        return "__acr_b_sys_stat"
+    elif (al_equal(s, "sys-mkdir") or
+        al_equal(s, "sys_mkdir") or
+        al_equal(s, "rt_b_sys_mkdir") or
+        al_equal(s, "rt_clo_sys_mkdir")):
+        return "__acr_b_sys_mkdir"
+    elif (al_equal(s, "sys-rename") or
+        al_equal(s, "sys_rename") or
+        al_equal(s, "rt_b_sys_rename") or
+        al_equal(s, "rt_clo_sys_rename")):
+        return "__acr_b_sys_rename"
+    elif (al_equal(s, "sys-unlink") or
+        al_equal(s, "sys_unlink") or
+        al_equal(s, "rt_b_sys_unlink") or
+        al_equal(s, "rt_clo_sys_unlink")):
+        return "__acr_b_sys_unlink"
+    elif (al_equal(s, "unix-listen") or
+        al_equal(s, "unix_listen") or
+        al_equal(s, "rt_b_unix_listen") or
+        al_equal(s, "rt_clo_unix_listen")):
+        return "__acr_b_unix_listen"
+    elif (al_equal(s, "unix-connect") or
+        al_equal(s, "unix_connect") or
+        al_equal(s, "rt_b_unix_connect") or
+        al_equal(s, "rt_clo_unix_connect")):
+        return "__acr_b_unix_connect"
+    elif (al_equal(s, "unix-accept") or
+        al_equal(s, "unix_accept") or
+        al_equal(s, "rt_b_unix_accept") or
+        al_equal(s, "rt_clo_unix_accept")):
+        return "__acr_b_unix_accept"
+    elif (al_equal(s, "unix-read-line") or
+        al_equal(s, "unix_read_line") or
+        al_equal(s, "rt_b_unix_read_line") or
+        al_equal(s, "rt_clo_unix_read_line")):
+        return "__acr_b_unix_read_line"
+    elif (al_equal(s, "unix-read-line-bounded") or
+        al_equal(s, "unix_read_line_bounded") or
+        al_equal(s, "rt_b_unix_read_line_bounded") or
+        al_equal(s, "rt_clo_unix_read_line_bounded")):
+        return "__acr_b_unix_read_line_bounded"
+    elif (al_equal(s, "unix-write") or
+        al_equal(s, "unix_write") or
+        al_equal(s, "rt_b_unix_write") or
+        al_equal(s, "rt_clo_unix_write")):
+        return "__acr_b_unix_write"
+    elif (al_equal(s, "unix-write-bounded") or
+        al_equal(s, "unix_write_bounded") or
+        al_equal(s, "rt_b_unix_write_bounded") or
+        al_equal(s, "rt_clo_unix_write_bounded")):
+        return "__acr_b_unix_write_bounded"
+    elif (al_equal(s, "unix-close") or
+        al_equal(s, "unix_close") or
+        al_equal(s, "rt_b_unix_close") or
+        al_equal(s, "rt_clo_unix_close")):
+        return "__acr_b_unix_close"
+    else:
+        return None
+
+# Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
+# local
+def xa_acr_p_actor_stock_clo_p(lbl):
+    return (
+        al_equal(lbl, "rt_clo_self") or
+        (
+            al_equal(lbl, "rt_clo_spawn") or
+            (
+                al_equal(lbl, "rt_clo_send") or
+                (
+                    al_equal(lbl, "rt_clo_recv") or
+                    (
+                        al_equal(lbl, "rt_clo_recv_timeout") or
+                        (
+                            al_equal(lbl, "rt_clo_recv_mbox_raw") or
+                            (
+                                al_equal(lbl, "rt_clo_monitor") or
+                                (
+                                    al_equal(lbl, "rt_clo_read_file") or
+                                    (
+                                        al_equal(lbl, "rt_clo_write_file") or
+                                        (
+                                            al_equal(lbl, "rt_clo_append_file") or
+                                            (
+                                                al_equal(lbl, "rt_clo_bytes_write_file") or
+                                                (
+                                                    al_equal(lbl, "rt_clo_sys_stat") or
+                                                    (
+                                                        al_equal(lbl, "rt_clo_sys_mkdir") or
+                                                        (
+                                                            al_equal(lbl, "rt_clo_sys_rename") or
+                                                            (
+                                                                al_equal(lbl, "rt_clo_sys_unlink") or
+                                                                (
+                                                                    al_equal(lbl, "rt_clo_unix_listen") or
+                                                                    (
+                                                                        al_equal(lbl, "rt_clo_unix_connect") or
+                                                                        (
+                                                                            al_equal(lbl, "rt_clo_unix_accept") or
+                                                                            (
+                                                                                al_equal(lbl, "rt_clo_unix_read_line") or
+                                                                                (
+                                                                                    al_equal(lbl, "rt_clo_unix_read_line_bounded") or
+                                                                                    (
+                                                                                        al_equal(lbl, "rt_clo_unix_write") or
+                                                                                        (al_equal(lbl, "rt_clo_unix_write_bounded") or al_equal(lbl, "rt_clo_unix_close"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
+# local
+def xa_acr_p_forbidden_hclo_p(nm, user_fns):
+    if (not stringp(nm)):
+        return None
+    else:
+        prefixed_p = xa_acr_p_starts_with_p(nm, "__xa_b_")
+        shadowed_p = (xa_sb_has_p(nm, user_fns) if (not al_truthy(prefixed_p)) else None)
+        if al_truthy(xa_acr_p_forbidden_sym_p(nm)):
+            return True
+        elif al_truthy(shadowed_p):
+            return None
+        else:
+            subnm = xa_acr_p_strip_b_pfx(nm)
+            bi = xa_builtin_info(subnm)
+            return al_or(
+                xa_acr_p_forbidden_bare_p(subnm),
+                lambda: (
+                    al_or(xa_acr_p_forbidden_rt_p(nth(1, bi)), lambda: xa_acr_p_forbidden_clo_p(nth(2, bi)))
+                    if (not (bi is None))
+                    else None
+                )
+            )
+
+# Push all elements of vector v onto an explicit iterative scan stack.
+# local
+def xa_acr_p_push_vec(v, i, n, stk):
+    if (i >= n):
+        return stk
+    else:
+        return xa_acr_p_push_vec(v, al_wrap((i + 1)), n, cons(al_at(v, i), stk))
+
+# Iteratively audit arbitrary S-expression data/quotes for forbidden rt_b_* or rt_clo_* symbols.
+# local
+def xa_acr_p_audit_sexp_stk(stk, where):
+    if (stk is None):
+        return True
+    else:
+        x = head(stk)
+        rest = tail(stk)
+        if stringp(x):
+            if al_truthy(xa_acr_p_forbidden_sym_p(x)):
+                raise RuntimeError(xa_cat4("acr-pass: unsupported runtime reference in ", where, ": ", x))
+            else:
+                return xa_acr_p_audit_sexp_stk(rest, where)
+        elif symbolp(x):
+            s = str(x)
+            if al_truthy(xa_acr_p_forbidden_sym_p(s)):
+                raise RuntimeError(xa_cat4("acr-pass: unsupported runtime reference in ", where, ": ", s))
+            else:
+                return xa_acr_p_audit_sexp_stk(rest, where)
+        elif pairp(x):
+            return xa_acr_p_audit_sexp_stk(cons(head(x), cons(tail(x), rest)), where)
+        elif vecp(x):
+            return xa_acr_p_audit_sexp_stk(xa_acr_p_push_vec(x, 0, al_len(x), rest), where)
+        else:
+            return xa_acr_p_audit_sexp_stk(rest, where)
+
+# Audit bclo-refs0 for forbidden closures and drop the 7 stock actor rt_clo_* entries.
+# local
+def xa_acr_p_filter_bclo_refs(refs, acc):
+    if (refs is None):
+        return reverse(acc)
+    else:
+        r = head(refs)
+        if al_truthy(xa_acr_p_forbidden_sym_p(r)):
+            raise RuntimeError(("acr-pass: unsupported builtin closure reference: " + r))
+        elif al_truthy(xa_acr_p_actor_stock_clo_p(r)):
+            return xa_acr_p_filter_bclo_refs(tail(refs), acc)
+        else:
+            return xa_acr_p_filter_bclo_refs(tail(refs), cons(r, acc))
+
+# Build a membership map of all user-defined AIR-L function names in lmod.
+# local
+def xa_acr_p_fn_name_set(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        return xa_acr_p_fn_name_set(tail(fns), xa_sb_put(xa_air_fn_name(head(fns)), True, acc))
+
+# Audit every operand in an instruction or terminator for forbidden rt_b_* / rt_clo_* imm-sym refs.
+# local
+def xa_acr_p_audit_ops_stk(stk, fn_name, opstr):
+    if (stk is None):
+        return True
+    else:
+        a = head(stk)
+        rest = tail(stk)
+        tag = xa_air_v_op_tag(a)
+        if al_eq(tag, sym("imm-sym")):
+            s = str(xa_air_v_op_arg1(a))
+            if al_truthy(xa_acr_p_forbidden_sym_p(s)):
+                raise RuntimeError(xa_cat3("acr-pass: unsupported runtime symbol in ", fn_name, xa_cat4(" (", opstr, "): ", s)))
+            else:
+                return xa_acr_p_audit_ops_stk(rest, fn_name, opstr)
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_acr_p_audit_ops_stk(xa_append_fast(xa_air_v_op_arg2(a), rest), fn_name, opstr)
+        elif al_eq(tag, sym("sw-arm")):
+            bref = xa_air_v_op_arg2(a)
+            return xa_acr_p_audit_ops_stk((cons(bref, rest) if pairp(bref) else rest), fn_name, opstr)
+        else:
+            return xa_acr_p_audit_ops_stk(rest, fn_name, opstr)
+
+# Audit and rewrite one AIR-L instruction; returns (cons new-inst delta-rewrites).
+# local
+def xa_acr_p_rw_inst(ins, fn_name, user_fns):
+    op = xa_air_inst_op(ins)
+    opstr = str(op)
+    args = xa_air_inst_args(ins)
+    if al_equal(opstr, "call.rt"):
+        tgt = xa_air_v_callee_name(args)
+        if al_truthy(xa_acr_p_forbidden_sym_p(tgt)):
+            raise RuntimeError(xa_cat4("acr-pass: unsupported runtime call in ", fn_name, ": ", tgt))
+        else:
+            rw = xa_acr_p_rewrite_actor_rt(tgt)
+            xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
+            if (rw is None):
+                return cons(ins, 0)
+            else:
+                return cons(
+                    xa_air_mk_inst(
+                        xa_air_inst_dsts(ins),
+                        op,
+                        cons([sym("imm-sym"), rw], tail(args)),
+                        xa_air_inst_facts(ins),
+                        xa_air_inst_src(ins),
+                        xa_air_inst_attrs(ins)
+                    ),
+                    1
+                )
+    elif (al_equal(opstr, "call") or al_equal(opstr, "call.u")):
+        tgt = xa_air_v_callee_name(args)
+        xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
+        rw = xa_acr_p_rewrite_link_hook(tgt)
+        if (rw is None):
+            return cons(ins, 0)
+        else:
+            return cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "call.rt",
+                    cons([sym("imm-sym"), rw], tail(args)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                1
+            )
+    elif al_equal(opstr, "h.clo.new"):
+        tgt = xa_air_v_callee_name(args)
+        if al_truthy(xa_acr_p_forbidden_hclo_p(tgt, user_fns)):
+            raise RuntimeError(xa_cat4("acr-pass: unsupported closure target in ", fn_name, ": ", tgt))
+        else:
+            prefixed_p = xa_acr_p_starts_with_p(tgt, "__xa_b_")
+            shadowed_p = (xa_sb_has_p(tgt, user_fns) if (not al_truthy(prefixed_p)) else None)
+            rw = (None if al_truthy(shadowed_p) else xa_acr_p_rewrite_actor_clo(tgt))
+            xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
+            if (rw is None):
+                return cons(ins, 0)
+            else:
+                return cons(
+                    xa_air_mk_inst(
+                        xa_air_inst_dsts(ins),
+                        op,
+                        cons([sym("imm-sym"), rw], tail(args)),
+                        xa_air_inst_facts(ins),
+                        xa_air_inst_src(ins),
+                        xa_air_inst_attrs(ins)
+                    ),
+                    1
+                )
+    elif (al_equal(opstr, "l.sym.addr") or al_equal(opstr, "l.sym-addr")):
+        tgt = (str(xa_air_v_op_arg1(head(args))) if pairp(args) else "")
+        if al_truthy(xa_acr_p_forbidden_sym_p(tgt)):
+            raise RuntimeError(xa_cat4("acr-pass: unsupported l.sym.addr target in ", fn_name, ": ", tgt))
+        else:
+            xa_acr_p_audit_ops_stk(args, fn_name, opstr)
+            return cons(ins, 0)
+    else:
+        xa_acr_p_audit_ops_stk(args, fn_name, opstr)
+        return cons(ins, 0)
+
+# Audit and rewrite one AIR-L terminator; returns (cons new-term delta-rewrites).
+# local
+def xa_acr_p_rw_term(term, fn_name):
+    if (term is None):
+        return cons(None, 0)
+    else:
+        op = xa_air_term_op(term)
+        opstr = str(op)
+        args = xa_air_term_args(term)
+        if al_equal(opstr, "tailcall.rt"):
+            tgt = xa_air_v_callee_name(args)
+            if al_truthy(xa_acr_p_forbidden_sym_p(tgt)):
+                raise RuntimeError(xa_cat4("acr-pass: unsupported runtime tailcall in ", fn_name, ": ", tgt))
+            else:
+                rw = xa_acr_p_rewrite_actor_rt(tgt)
+                xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
+                if (rw is None):
+                    return cons(term, 0)
+                else:
+                    return cons(
+                        xa_air_mk_term(
+                            op,
+                            cons([sym("imm-sym"), rw], tail(args)),
+                            xa_air_term_src(term),
+                            xa_air_term_attrs(term)
+                        ),
+                        1
+                    )
+        elif (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")):
+            tgt = xa_air_v_callee_name(args)
+            xa_acr_p_audit_ops_stk((tail(args) if pairp(args) else None), fn_name, opstr)
+            rw = xa_acr_p_rewrite_link_hook(tgt)
+            if (rw is None):
+                return cons(term, 0)
+            else:
+                return cons(
+                    xa_air_mk_term(
+                        "tailcall.rt",
+                        cons([sym("imm-sym"), rw], tail(args)),
+                        xa_air_term_src(term),
+                        xa_air_term_attrs(term)
+                    ),
+                    1
+                )
+        else:
+            xa_acr_p_audit_ops_stk(args, fn_name, opstr)
+            return cons(term, 0)
+
+# Rewrite all instructions in a block; returns (cons new-insts-list rewrite-count).
+# local
+def xa_acr_p_rw_insts_loop(insts, i, n, fn_name, user_fns, acc, n_rw):
+    if (i >= n):
+        return cons(reverse(acc), n_rw)
+    else:
+        r = xa_acr_p_rw_inst(xa_air_v_inst_at(insts, i), fn_name, user_fns)
+        return xa_acr_p_rw_insts_loop(insts, al_wrap((i + 1)), n, fn_name, user_fns, cons(head(r), acc), al_wrap((n_rw + tail(r))))
+
+# Construct a fresh block-name to block-index map for an AIR-L function.
+# local
+def xa_acr_p_build_blkidx(blocks, i, nb, acc):
+    if (i >= nb):
+        return acc
+    else:
+        return xa_acr_p_build_blkidx(blocks, al_wrap((i + 1)), nb, xa_sb_put(xa_air_blk_name(xa_air_v_blk_at(blocks, i)), i, acc))
+
+# Extract deduplicated target block IDs from blk-ref and sw-arm operands.
+# local
+def xa_acr_p_collect_succ_args(args, blkidx, seen, acc):
+    if (args is None):
+        return cons(seen, acc)
+    else:
+        a = head(args)
+        tag = xa_air_v_op_tag(a)
+        bname = (xa_air_v_op_arg1(a) if al_eq(tag, sym("blk-ref")) else ((
+            lambda bref:
+                (xa_air_v_op_arg1(bref) if al_eq(xa_air_v_op_tag(bref), sym("blk-ref")) else None)
+        )(xa_air_v_op_arg2(a)) if al_eq(tag, sym("sw-arm")) else None))
+        bhit = (None if (bname is None) else xa_sb_get(bname, blkidx))
+        if ((bhit is None) or al_truthy(xa_sb_has_p(tail(bhit), seen))):
+            return xa_acr_p_collect_succ_args(tail(args), blkidx, seen, acc)
+        else:
+            bid = tail(bhit)
+            return xa_acr_p_collect_succ_args(tail(args), blkidx, xa_sb_put(bid, True, seen), cons(bid, acc))
+
+# Scan block instructions for h.catch.enter and h.case outgoing block edges.
+# local
+def xa_acr_p_collect_succ_insts(insts, i, n, blkidx, seen, acc):
+    if (i >= n):
+        return cons(seen, acc)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        opstr = str(xa_air_inst_op(ins))
+        if (al_equal(opstr, "h.catch.enter") or al_equal(opstr, "h.case")):
+            r = xa_acr_p_collect_succ_args(xa_air_inst_args(ins), blkidx, seen, acc)
+            return xa_acr_p_collect_succ_insts(insts, al_wrap((i + 1)), n, blkidx, head(r), tail(r))
+        else:
+            return xa_acr_p_collect_succ_insts(insts, al_wrap((i + 1)), n, blkidx, seen, acc)
+
+# Collect deduplicated successor block IDs for one AIR-L basic block.
+# local
+def xa_acr_p_blk_succs(blk, blkidx):
+    term = xa_air_blk_term(blk)
+    r0 = (
+        cons({}, None)
+        if (term is None)
+        else xa_acr_p_collect_succ_args(xa_air_term_args(term), blkidx, {}, None)
+    )
+    insts = xa_air_blk_insts(blk)
+    r1 = xa_acr_p_collect_succ_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, head(r0), tail(r0))
+    return reverse(tail(r1))
+
+# Build a map bid -> successor-bid-list for every block in an AIR-L function.
+# local
+def xa_acr_p_build_succs_map(blocks, i, nb, blkidx, acc):
+    if (i >= nb):
+        return acc
+    else:
+        return xa_acr_p_build_succs_map(blocks, al_wrap((i + 1)), nb, blkidx, xa_sb_put(i, xa_acr_p_blk_succs(xa_air_v_blk_at(blocks, i), blkidx), acc))
+
+# Explicit-stack 3-color DFS recording every back-edge target in headers, returning (cons state headers).
+# local
+def xa_acr_p_find_headers_dfs(stk, state, headers, succs_m):
+    if (stk is None):
+        return cons(state, headers)
+    else:
+        top = head(stk)
+        u = head(top)
+        rem = tail(top)
+        if (rem is None):
+            return xa_acr_p_find_headers_dfs(tail(stk), xa_sb_put(u, 2, state), headers, succs_m)
+        else:
+            v = head(rem)
+            stk1 = cons(cons(u, tail(rem)), tail(stk))
+            vhit = xa_sb_get(v, state)
+            if (vhit is None):
+                vs = xa_sb_get_val(v, succs_m)
+                return xa_acr_p_find_headers_dfs(cons(cons(v, vs), stk1), xa_sb_put(v, 1, state), headers, succs_m)
+            elif al_num_eq(tail(vhit), 1):
+                return xa_acr_p_find_headers_dfs(stk1, state, xa_sb_put(v, True, headers), succs_m)
+            else:
+                return xa_acr_p_find_headers_dfs(stk1, state, headers, succs_m)
+
+# Run header discovery across every block 0..nb-1 so catch-handler/unlinked regions are also covered.
+# local
+def xa_acr_p_find_all_headers(b, nb, state, headers, succs_m):
+    if (b >= nb):
+        return headers
+    elif al_truthy(xa_sb_has_p(b, state)):
+        return xa_acr_p_find_all_headers(al_wrap((b + 1)), nb, state, headers, succs_m)
+    else:
+        sb = xa_sb_get_val(b, succs_m)
+        r = xa_acr_p_find_headers_dfs([cons(b, sb)], xa_sb_put(b, 1, state), headers, succs_m)
+        return xa_acr_p_find_all_headers(al_wrap((b + 1)), nb, head(r), tail(r), succs_m)
+
+# Fail closed if a cycle-header block carries any raw ptr-typed block parameter.
+# local
+def xa_acr_p_check_no_ptr_params(params, fn_name, blk_name):
+    if (params is None):
+        return True
+    else:
+        pty = str(xa_air_v_param_type(head(params)))
+        if al_equal(pty, "ptr"):
+            raise RuntimeError(xa_cat4("acr-pass: cycle header has raw ptr block parameter in ", fn_name, " block ", blk_name))
+        else:
+            return xa_acr_p_check_no_ptr_params(tail(params), fn_name, blk_name)
+
+# Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
+# local
+def xa_acr_p_mk_poll_inst():
+    return xa_air_mk_inst(None, "call.rt", [[sym("imm-sym"), "rt_acr_poll"]], None, None, None)
+
+# Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
+# local
+def xa_acr_p_insert_after_clo_self(insts, poll_inst, acc):
+    if (insts is None):
+        return reverse(cons(poll_inst, acc))
+    else:
+        ins = head(insts)
+        opstr = str(xa_air_inst_op(ins))
+        if al_equal(opstr, "l.clo.self"):
+            return xa_acr_p_insert_after_clo_self(tail(insts), poll_inst, cons(ins, acc))
+        else:
+            return xa_rev_prepend(acc, cons(poll_inst, insts))
+
+# Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function.
+# local
+def xa_acr_p_proc_blks(blocks, i, nb, fn_name, user_fns, preempt_p, headers, poll_inst, acc, n_rw, n_polls):
+    if (i >= nb):
+        return [xa_air_list_to_vec(reverse(acc)), n_rw, n_polls]
+    else:
+        blk = xa_air_v_blk_at(blocks, i)
+        bname = xa_air_blk_name(blk)
+        bparams = xa_air_blk_params(blk)
+        insts = xa_air_blk_insts(blk)
+        is_hdr = (xa_sb_has_p(i, headers) if al_truthy(preempt_p) else None)
+        _ = (xa_acr_p_check_no_ptr_params(bparams, fn_name, bname) if al_truthy(is_hdr) else True)
+        ir = xa_acr_p_rw_insts_loop(insts, 0, xa_air_v_ninsts(insts), fn_name, user_fns, None, 0)
+        insts1 = head(ir)
+        rw_i = tail(ir)
+        tr = xa_acr_p_rw_term(xa_air_blk_term(blk), fn_name)
+        term1 = head(tr)
+        rw_t = tail(tr)
+        need_poll = ((True if al_num_eq(i, 0) else is_hdr) if al_truthy(preempt_p) else None)
+        insts2 = (insts1 if (not al_truthy(need_poll)) else (xa_acr_p_insert_after_clo_self(insts1, poll_inst, None) if al_num_eq(i, 0) else cons(poll_inst, insts1)))
+        nblk = xa_air_mk_blk(i, bname, bparams, xa_air_list_to_vec(insts2), term1, xa_air_blk_attrs(blk))
+        return xa_acr_p_proc_blks(blocks, al_wrap((i + 1)), nb, fn_name, user_fns, preempt_p, headers, poll_inst, cons(nblk, acc), al_wrap((n_rw + al_wrap((rw_i + rw_t)))), al_wrap((n_polls + (1 if al_truthy(need_poll) else 0))))
+
+# Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
+# local
+def xa_acr_p_proc_fn(fn, user_fns, preempt_p, poll_inst):
+    fname = xa_air_fn_name(fn)
+    blocks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blocks)
+    if (nb <= 0):
+        return [fn, 0, 0]
+    else:
+        headers = (
+            (
+                lambda blkidx:
+                    (
+                        lambda succs_m:
+                            xa_acr_p_find_all_headers(0, nb, {}, {}, succs_m)
+                    )(xa_acr_p_build_succs_map(blocks, 0, nb, blkidx, {}))
+            )(xa_acr_p_build_blkidx(blocks, 0, nb, {}))
+            if al_truthy(preempt_p)
+            else {}
+        )
+        br = xa_acr_p_proc_blks(blocks, 0, nb, fname, user_fns, preempt_p, headers, poll_inst, None, 0, 0)
+        nfn = xa_air_opt_rebuild_fn(fn, nth(0, br))
+        return [nfn, nth(1, br), nth(2, br)]
+
+# Process every function in lmod, accumulating rebuilt functions and rewrite/poll counts.
+# local
+def xa_acr_p_proc_fns(fns, user_fns, preempt_p, poll_inst, acc, n_fns, n_rw, n_polls):
+    if (fns is None):
+        return [reverse(acc), n_fns, n_rw, n_polls]
+    else:
+        r = xa_acr_p_proc_fn(head(fns), user_fns, preempt_p, poll_inst)
+        return xa_acr_p_proc_fns(tail(fns), user_fns, preempt_p, poll_inst, cons(nth(0, r), acc), al_wrap((n_fns + 1)), al_wrap((n_rw + nth(1, r))), al_wrap((n_polls + nth(2, r))))
+
+# Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
+# insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+def xa_acr_audit_and_rewrite_mod(lmod, cmod0b, bclo_refs0, preempt_p):
+    _d0 = xa_acr_p_audit_sexp_stk([xa_air_mod_data(lmod)], "lmod-data")
+    _d1 = (True if (cmod0b is None) else xa_acr_p_audit_sexp_stk([xa_cmod_xcmdata(cmod0b)], "cmod-data"))
+    _d2 = (
+        True
+        if (cmod0b is None)
+        else xa_acr_p_audit_sexp_stk([xa_cmod_xcmquos(cmod0b)], "cmod-quotes")
+    )
+    bclo_new = xa_acr_p_filter_bclo_refs(bclo_refs0, None)
+    fns0 = xa_air_mod_funcs(lmod)
+    user_fns = xa_acr_p_fn_name_set(fns0, {})
+    poll_inst = xa_acr_p_mk_poll_inst()
+    pr = xa_acr_p_proc_fns(fns0, user_fns, preempt_p, poll_inst, None, 0, 0, 0)
+    fns1 = xa_air_l_fix_effects_opts(nth(0, pr), None)
+    lmod_new = xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns1, xa_air_mod_attrs(lmod))
+    ver = xa_air_verify_mod_opts(lmod_new, None)
+    if (nth(0, ver) is None):
+        raise RuntimeError(("acr-pass: AIR verification failed: " + xa_be_x64_join_errs(nth(1, ver))))
+    else:
+        return [lmod_new, bclo_new, [nth(1, pr), nth(2, pr), nth(3, pr)]]
+
+# Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
+# local
+def xa_acr_cfg_known_trap_p(lbl):
+    return (
+        al_or(
+            xa_acr_p_starts_with_p(lbl, "rt_err_"),
+            lambda: al_or(
+                xa_acr_p_starts_with_p(lbl, "rt_prim_oob"),
+                lambda: al_or(
+                    xa_acr_p_starts_with_p(lbl, "rt_tail_guard"),
+                    lambda: (
+                        al_equal(lbl, "rt_div_zero") or
+                        (
+                            al_equal(lbl, "rt_fatal_str") or
+                            (
+                                al_equal(lbl, "rt_gc_oom") or
+                                (
+                                    al_equal(lbl, "rt_sb_stack_err") or
+                                    (
+                                        al_equal(lbl, "rt_sb_cap_err") or
+                                        (
+                                            al_equal(lbl, "rt_sandbox_fuel_err") or
+                                            (al_equal(lbl, "rt_b_error") or al_equal(lbl, "rt_unwind_return"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if stringp(lbl)
+        else None
+    )
+
+# Update jump-table register tracking state across one non-terminating instruction using a strict
+# whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
+# local
+def xa_acr_cfg_step_jtbl(op, ins, jst):
+    if al_num_eq(op, 15):
+        r = nth(1, ins)
+        lbl = nth(2, ins)
+        if al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_")):
+            return cons(sym("lea"), r)
+        else:
+            return None
+    elif al_num_eq(op, 44):
+        dst = nth(1, ins)
+        base = nth(2, ins)
+        if (pairp(jst) and
+            al_eq(head(jst), sym("lea")) and
+            al_num_eq(tail(jst), dst) and
+            al_num_eq(tail(jst), base)):
+            return cons(sym("loaded"), dst)
+        else:
+            return None
+    elif al_num_eq(op, 2):
+        dst = nth(1, ins)
+        base = nth(2, ins)
+        if (pairp(jst) and
+            al_eq(head(jst), sym("loaded")) and
+            al_num_eq(base, 5) and
+            (not al_num_eq(tail(jst), dst))):
+            return jst
+        else:
+            return None
+    else:
+        return None
+
+# Construct a raw machine basic block record before local-label resolution:
+# (list bid icnt poll-p term-kind term-arg fall-p lbls-rev).
+# local
+def xa_acr_cfg_mk_raw(bid, icnt, poll_p, tkind, targ, fall_p, lbls_rev):
+    return [bid, icnt, poll_p, tkind, targ, fall_p, lbls_rev]
+
+# Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
+# (call "rt_acr_poll") so every intra-procedural poll-free path is exact.
+# local
+def xa_acr_cfg_split(xs, bid, icnt, jst, lbls_rev, lbl_map, raw_acc):
+    if (xs is None):
+        if ((icnt > 0) or (not (lbls_rev is None))):
+            return cons(
+                reverse(cons(xa_acr_cfg_mk_raw(bid, icnt, None, sym("none"), None, None, lbls_rev), raw_acc)),
+                lbl_map
+            )
+        else:
+            return cons(reverse(raw_acc), lbl_map)
+    else:
+        ins = head(xs)
+        rest = tail(xs)
+        op = (head(ins) if pairp(ins) else -1)
+        if al_num_eq(op, 0):
+            lbl = nth(1, ins)
+            if (icnt > 0):
+                blk = xa_acr_cfg_mk_raw(bid, icnt, None, sym("fall"), None, True, lbls_rev)
+                nbid = al_wrap((bid + 1))
+                return xa_acr_cfg_split(rest, nbid, 0, None, [lbl], xa_sb_put(lbl, nbid, lbl_map), cons(blk, raw_acc))
+            else:
+                return xa_acr_cfg_split(rest, bid, 0, None, cons(lbl, lbls_rev), xa_sb_put(lbl, bid, lbl_map), raw_acc)
+        elif (al_num_eq(op, 50) or al_num_eq(op, 51)):
+            return xa_acr_cfg_split(rest, bid, icnt, jst, lbls_rev, lbl_map, raw_acc)
+        elif al_num_eq(op, 9):
+            tgt = nth(1, ins)
+            nic = al_wrap((icnt + 1))
+            if al_equal(tgt, "rt_acr_poll"):
+                blk = xa_acr_cfg_mk_raw(bid, nic, True, sym("poll"), None, None, lbls_rev)
+                return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            elif al_truthy(xa_acr_cfg_known_trap_p(tgt)):
+                has_ud2 = (pairp(rest) and (pairp(head(rest)) and al_bool(al_num_eq(head(head(rest)), 75))))
+                rest1 = (tail(rest) if al_truthy(has_ud2) else rest)
+                nic1 = (al_wrap((nic + 1)) if al_truthy(has_ud2) else nic)
+                blk = xa_acr_cfg_mk_raw(bid, nic1, None, sym("trap"), tgt, None, lbls_rev)
+                return xa_acr_cfg_split(rest1, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+            else:
+                return xa_acr_cfg_split(rest, bid, nic, None, lbls_rev, lbl_map, raw_acc)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jcc"), nth(2, ins), True, lbls_rev)
+            return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
+            blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("jmp"), nth(1, ins), None, lbls_rev)
+            return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif al_num_eq(op, 21):
+            blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, sym("ret"), None, None, lbls_rev)
+            return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        elif al_num_eq(op, 60):
+            r = nth(1, ins)
+            is_jtbl = (pairp(jst) and al_bool(al_num_eq(tail(jst), r)))
+            blk = xa_acr_cfg_mk_raw(bid, al_wrap((icnt + 1)), None, (sym("jtbl") if al_truthy(is_jtbl) else sym("jmp-r")), r, None, lbls_rev)
+            return xa_acr_cfg_split(rest, al_wrap((bid + 1)), 0, None, None, lbl_map, cons(blk, raw_acc))
+        else:
+            return xa_acr_cfg_split(rest, bid, al_wrap((icnt + 1)), xa_acr_cfg_step_jtbl(op, ins, jst), lbls_rev, lbl_map, raw_acc)
+
+# True iff any label in lbls starts with pfx.
+# local
+def xa_acr_cfg_lbls_has_pfx_p(lbls, pfx):
+    if (lbls is None):
+        return None
+    elif al_truthy(xa_acr_p_starts_with_p(head(lbls), pfx)):
+        return True
+    else:
+        return xa_acr_cfg_lbls_has_pfx_p(tail(lbls), pfx)
+
+# Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
+# contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+# local
+def xa_acr_cfg_scan_local_jtbl(raw_vec, i, nb, acc):
+    if (i >= nb):
+        return reverse(acc)
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")):
+            return xa_acr_cfg_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
+        elif al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_")):
+            return reverse(cons(i, acc))
+        elif al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, ".Lswdr_")):
+            return xa_acr_cfg_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, acc)
+        else:
+            return reverse(acc)
+
+# Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+# local
+def xa_acr_cfg_all_jtbl_targets(raw_vec, i, nb, acc):
+    if (i >= nb):
+        return reverse(acc)
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if (al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) or
+            al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))):
+            return xa_acr_cfg_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, cons(i, acc))
+        else:
+            return xa_acr_cfg_all_jtbl_targets(raw_vec, al_wrap((i + 1)), nb, acc)
+
+# Append block ID dst to succs if not already present.
+# local
+def xa_acr_cfg_add_succ(dst, succs):
+    if al_truthy(xa_air_v_in_list_p(dst, succs)):
+        return succs
+    else:
+        return cons(dst, succs)
+
+# Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
+# local
+def xa_acr_cfg_resolve(raw_vec, i, nb, lbl_map, fn_name, ic_acc, sc_acc, ex_acc):
+    if (i >= nb):
+        return [
+            xa_air_list_to_vec(reverse(ic_acc)),
+            xa_air_list_to_vec(reverse(sc_acc)),
+            xa_air_list_to_vec(reverse(ex_acc))
+        ]
+    else:
+        rb = al_at(raw_vec, i)
+        icnt = nth(1, rb)
+        poll_p = nth(2, rb)
+        tkind = nth(3, rb)
+        targ = nth(4, rb)
+        fall_p = nth(5, rb)
+        next_bid = al_wrap((i + 1))
+        s0 = ([next_bid] if ((not al_truthy(poll_p)) and al_truthy(fall_p) and (next_bid < nb)) else None)
+        res = (cons(None, None) if al_truthy(poll_p) else ((
+            lambda hit:
+                (cons(xa_acr_cfg_add_succ(tail(hit), s0), None) if (not (hit is None)) else (cons(s0, None) if al_truthy(xa_acr_cfg_known_trap_p(targ)) else cons(s0, targ)))
+        )(xa_sb_get(targ, lbl_map)) if (al_eq(tkind, sym("jmp")) or al_eq(tkind, sym("jcc"))) else ((
+            lambda loc:
+                (
+                    lambda tgts:
+                        (
+                            raise_err(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " + fn_name))
+                            if (tgts is None)
+                            else cons(tgts, None)
+                        )
+                )((loc if (not (loc is None)) else xa_acr_cfg_all_jtbl_targets(raw_vec, 0, nb, None)))
+        )(xa_acr_cfg_scan_local_jtbl(raw_vec, next_bid, nb, None)) if al_eq(tkind, sym("jtbl")) else (cons(None, ("jmp-r:" + str(targ))) if al_eq(tkind, sym("jmp-r")) else cons(s0, None)))))
+        return xa_acr_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
+
+# Mark every target in succs as having at least one incoming CFG edge.
+# local
+def xa_acr_cfg_mark_succs(succs, has_in):
+    if (succs is None):
+        return has_in
+    else:
+        return xa_acr_cfg_mark_succs(tail(succs), xa_sb_put(head(succs), True, has_in))
+
+# Build set of blocks with at least one incoming edge (including fallthrough from poll blocks).
+# local
+def xa_acr_cfg_collect_indeg(raw_vec, succs_v, i, nb, has_in):
+    if (i >= nb):
+        return has_in
+    else:
+        rb = al_at(raw_vec, i)
+        poll_p = nth(2, rb)
+        has1 = xa_acr_cfg_mark_succs(al_at(succs_v, i), has_in)
+        has2 = (
+            xa_sb_put(al_wrap((i + 1)), True, has1)
+            if (al_truthy(poll_p) and (al_wrap((i + 1)) < nb))
+            else has1
+        )
+        return xa_acr_cfg_collect_indeg(raw_vec, succs_v, al_wrap((i + 1)), nb, has2)
+
+# Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
+# local
+def xa_acr_cfg_collect_roots(raw_vec, i, nb, has_in, acc):
+    if (i >= nb):
+        return reverse(acc)
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if (al_num_eq(i, 0) or ((not (lbls is None)) and (not al_truthy(xa_sb_has_p(i, has_in))))):
+            return xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, cons(i, acc))
+        else:
+            return xa_acr_cfg_collect_roots(raw_vec, al_wrap((i + 1)), nb, has_in, acc)
+
+# Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+# local
+def xa_acr_cfg_check_jtbl_covered(raw_vec, i, nb, has_in, fn_name):
+    if (i >= nb):
+        return True
+    else:
+        lbls = nth(6, al_at(raw_vec, i))
+        if ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjta_")) or
+                al_truthy(xa_acr_cfg_lbls_has_pfx_p(lbls, "xjtd_"))) and
+            (not al_truthy(xa_sb_has_p(i, has_in)))):
+            raise RuntimeError(xa_cat4("acr-cfg: unclaimed jump-table target in ", fn_name, " at block ", str(i)))
+        else:
+            return xa_acr_cfg_check_jtbl_covered(raw_vec, al_wrap((i + 1)), nb, has_in, fn_name)
+
+# Iterative reachability from root blocks over the poll-free CFG; fail closed on any external tail-jump.
+# local
+def xa_acr_cfg_check_entry_tail(stk, seen, succs_v, ext_v, fn_name):
+    if (stk is None):
+        return True
+    else:
+        u = head(stk)
+        rest = tail(stk)
+        if al_truthy(xa_sb_has_p(u, seen)):
+            return xa_acr_cfg_check_entry_tail(rest, seen, succs_v, ext_v, fn_name)
+        else:
+            ext = al_at(ext_v, u)
+            if (not (ext is None)):
+                raise RuntimeError(xa_cat4("acr-cfg: unpolled external tail-jump in ", fn_name, " -> ", ext))
+            else:
+                return xa_acr_cfg_check_entry_tail(xa_append_fast(al_at(succs_v, u), rest), xa_sb_put(u, True, seen), succs_v, ext_v, fn_name)
+
+# Explicit-stack 3-color DFS over the poll-free CFG: reject any cycle and collect postorder nodes.
+# local
+def xa_acr_cfg_dfs_cycles(stk, state, post, succs_v, fn_name):
+    if (stk is None):
+        return cons(state, post)
+    else:
+        top = head(stk)
+        u = head(top)
+        rem = tail(top)
+        if (rem is None):
+            return xa_acr_cfg_dfs_cycles(tail(stk), xa_sb_put(u, 2, state), cons(u, post), succs_v, fn_name)
+        else:
+            v = head(rem)
+            stk1 = cons(cons(u, tail(rem)), tail(stk))
+            vhit = xa_sb_get(v, state)
+            if (vhit is None):
+                return xa_acr_cfg_dfs_cycles(cons(cons(v, al_at(succs_v, v)), stk1), xa_sb_put(v, 1, state), post, succs_v, fn_name)
+            elif al_num_eq(tail(vhit), 1):
+                raise RuntimeError(xa_cat4("acr-cfg: poll-free cycle detected in ", fn_name, " at block ", str(v)))
+            else:
+                return xa_acr_cfg_dfs_cycles(stk1, state, post, succs_v, fn_name)
+
+# Run cycle detection across every machine block 0..nb-1, returning reverse-postorder list.
+# local
+def xa_acr_cfg_all_cycles(b, nb, state, post, succs_v, fn_name):
+    if (b >= nb):
+        return reverse(post)
+    elif al_truthy(xa_sb_has_p(b, state)):
+        return xa_acr_cfg_all_cycles(al_wrap((b + 1)), nb, state, post, succs_v, fn_name)
+    else:
+        r = xa_acr_cfg_dfs_cycles([cons(b, al_at(succs_v, b))], xa_sb_put(b, 1, state), post, succs_v, fn_name)
+        return xa_acr_cfg_all_cycles(al_wrap((b + 1)), nb, head(r), tail(r), succs_v, fn_name)
+
+# Compute max dp[v] across successor block IDs succs (0 when succs is empty).
+# local
+def xa_acr_cfg_max_succ_dp(succs, dp, best):
+    if (succs is None):
+        return best
+    else:
+        v = head(succs)
+        dv = xa_sb_get_val(v, dp)
+        d = (0 if (dv is None) else dv)
+        return xa_acr_cfg_max_succ_dp(tail(succs), dp, (d if (d > best) else best))
+
+# Compute exact finite longest poll-free instruction path over reverse-topological DAG order.
+# local
+def xa_acr_cfg_longest_path(rtopo, icnt_v, succs_v, dp, best):
+    if (rtopo is None):
+        return best
+    else:
+        u = head(rtopo)
+        du = al_wrap((al_at(icnt_v, u) + xa_acr_cfg_max_succ_dp(al_at(succs_v, u), dp, 0)))
+        nbest = (du if (du > best) else best)
+        return xa_acr_cfg_longest_path(tail(rtopo), icnt_v, succs_v, xa_sb_put(u, du, dp), nbest)
+
+# Verify post-RA x86-64 machine CFG of one user function: reject any poll-free cycle or unpolled
+# external tail-jump, and return (cons t max-nonpoll-insts) on the verified poll-free DAG.
+def xa_acr_verify_post_ra_cfg(fn_name, ir_list):
+    insts = xa_norm_insts(ir_list)
+    if (insts is None):
+        raise RuntimeError(("acr-cfg: empty IR for " + fn_name))
+    else:
+        sr = xa_acr_cfg_split(insts, 0, 0, None, None, {}, None)
+        raw_blks = head(sr)
+        lbl_map = tail(sr)
+        raw_vec = xa_air_list_to_vec(raw_blks)
+        nb = al_len(raw_vec)
+        if (nb <= 0):
+            raise RuntimeError(("acr-cfg: no machine blocks for " + fn_name))
+        else:
+            rr = xa_acr_cfg_resolve(raw_vec, 0, nb, lbl_map, fn_name, None, None, None)
+            icnt_v = nth(0, rr)
+            succs_v = nth(1, rr)
+            ext_v = nth(2, rr)
+            has_in = xa_acr_cfg_collect_indeg(raw_vec, succs_v, 0, nb, {})
+            _jcov = xa_acr_cfg_check_jtbl_covered(raw_vec, 0, nb, has_in, fn_name)
+            roots = xa_acr_cfg_collect_roots(raw_vec, 0, nb, has_in, None)
+            _e = xa_acr_cfg_check_entry_tail(roots, {}, succs_v, ext_v, fn_name)
+            rtopo = xa_acr_cfg_all_cycles(0, nb, {}, None, succs_v, fn_name)
+            mx = xa_acr_cfg_longest_path(rtopo, icnt_v, succs_v, {}, 0)
+            if (mx > 100000):
+                raise RuntimeError(xa_cat4("acr-cfg: straight-line non-poll bound exceeded in ", fn_name, " max=", str(mx)))
+            else:
+                return cons(True, mx)
+
+# Register the 7 __acr_b_* actor closure labels in fn-lbl-map for backend compile-fn selftests.
+# local
+def xa_acr_st_add_acr_bclos(fm):
+    __th_1 = fm
+    __th_2 = xa_sb_put("__acr_b_self", ["rt_acr_self", "rt_acr_clo_self", 0], __th_1)
+    __th_3 = xa_sb_put("__acr_b_spawn", ["rt_acr_spawn", "rt_acr_clo_spawn", 2], __th_2)
+    __th_4 = xa_sb_put("__acr_b_send", ["rt_acr_send", "rt_acr_clo_send", 2], __th_3)
+    __th_5 = xa_sb_put("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0], __th_4)
+    __th_6 = xa_sb_put("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1], __th_5)
+    __th_7 = xa_sb_put("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1], __th_6)
+    return xa_sb_put("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1], __th_7)
+
+# Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
+# local
+# !caps: (!jit !io !try)
+def xa_acr_st_expect_audit_err(label, forms):
+    s1 = xa_air_m4b_stage1_user(forms, "all", True, None, None)
+    r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s1), nth(2, s1), nth(6, s1), True)))
+    if (al_eq(al_at(r, 0), sym("err")) and al_truthy(xa_acr_p_starts_with_p(al_at(r, 1), "acr-pass:"))):
+        return True
+    else:
+        raise RuntimeError(("acr-pass-selftest FAILED (expected acr-pass reject for " + (label + ("): " + format_sexp(r)))))
+
+# Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
+# local
+# !caps: !try
+def xa_acr_st_expect_cfg_err(label, fn_name, ir):
+    r = xa_try((lambda : xa_acr_verify_post_ra_cfg(fn_name, ir)))
+    if (al_eq(al_at(r, 0), sym("err")) and al_truthy(xa_acr_p_starts_with_p(al_at(r, 1), "acr-cfg:"))):
+        return True
+    else:
+        raise RuntimeError(("acr-pass-selftest FAILED (expected acr-cfg reject for " + (label + ("): " + format_sexp(r)))))
+
+# Collect call.rt/tailcall.rt and h.clo.new target names across one block's instructions.
+# local
+def xa_acr_st_scan_insts(insts, i, n, rt_m, clo_m):
+    if (i >= n):
+        return cons(rt_m, clo_m)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        tgt = xa_air_v_callee_name(xa_air_inst_args(ins))
+        if al_equal(op, "call.rt"):
+            return xa_acr_st_scan_insts(insts, al_wrap((i + 1)), n, xa_sb_put(tgt, True, rt_m), clo_m)
+        elif al_equal(op, "h.clo.new"):
+            return xa_acr_st_scan_insts(insts, al_wrap((i + 1)), n, rt_m, xa_sb_put(tgt, True, clo_m))
+        else:
+            return xa_acr_st_scan_insts(insts, al_wrap((i + 1)), n, rt_m, clo_m)
+
+# Collect call.rt/tailcall.rt and h.clo.new target names across all blocks of a function.
+# local
+def xa_acr_st_scan_blks(blks, i, nb, rt_m, clo_m):
+    if (i >= nb):
+        return cons(rt_m, clo_m)
+    else:
+        blk = xa_air_v_blk_at(blks, i)
+        insts = xa_air_blk_insts(blk)
+        r0 = xa_acr_st_scan_insts(insts, 0, xa_air_v_ninsts(insts), rt_m, clo_m)
+        tm = xa_air_blk_term(blk)
+        rt1 = (
+            xa_sb_put(xa_air_v_callee_name(xa_air_term_args(tm)), True, head(r0))
+            if ((not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "tailcall.rt"))
+            else head(r0)
+        )
+        return xa_acr_st_scan_blks(blks, al_wrap((i + 1)), nb, rt1, tail(r0))
+
+# Collect all call.rt/tailcall.rt and h.clo.new target names across an AIR-L module.
+# local
+def xa_acr_st_scan_mod(fns, rt_m, clo_m):
+    if (fns is None):
+        return cons(rt_m, clo_m)
+    else:
+        blks = xa_air_fn_blocks(head(fns))
+        r = xa_acr_st_scan_blks(blks, 0, xa_air_v_nblks(blks), rt_m, clo_m)
+        return xa_acr_st_scan_mod(tail(fns), head(r), tail(r))
+
+# Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
+# local
+def xa_acr_st_compile_and_verify(fns, fn_lbl_map, data_map, cmod, cnt, max_np):
+    if (fns is None):
+        return cons(cnt, max_np)
+    else:
+        fn = head(fns)
+        fname = xa_air_fn_name(fn)
+        cr = xa_be_x64_compile_fn(fn, fn_lbl_map, data_map, cmod, None)
+        if al_truthy(xa_air_err_p(cr)):
+            raise RuntimeError(xa_cat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)))
+        else:
+            ir = nth(0, tail(cr))
+            ncmod = nth(1, tail(cr))
+            vr = xa_acr_verify_post_ra_cfg(fname, ir)
+            if ((head(vr) is None) or (tail(vr) <= 0)):
+                raise RuntimeError(("acr-pass-selftest: bad CFG verifier result for " + fname))
+            else:
+                return xa_acr_st_compile_and_verify(tail(fns), fn_lbl_map, data_map, ncmod, al_wrap((cnt + 1)), (tail(vr) if (tail(vr) > max_np) else max_np))
+
+# Assert that condition cond-p holds, otherwise abort selftest with msg.
+# local
+def xa_acr_st_assert(cond_p, msg):
+    if al_truthy(cond_p):
+        return True
+    else:
+        raise RuntimeError(("acr-pass-selftest FAILED: " + msg))
+
+# Check that no stock actor rt_clo_* label remains in bclo-refs.
+# local
+def xa_acr_st_no_stock_actor_bclos(refs):
+    if (refs is None):
+        return True
+    elif al_truthy(xa_acr_p_actor_stock_clo_p(head(refs))):
+        return None
+    else:
+        return xa_acr_st_no_stock_actor_bclos(tail(refs))
+
+# Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
+# poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+# !caps: (!jit !io !try)
+def xa_acr_selftest_pass():
+    xa_acr_st_expect_audit_err("pmap", [
+        [
+            sym("def"),
+            sym("f"),
+            [sym("xs")],
+            [sym("!actors")],
+            [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1]], sym("xs")]
+        ]
+    ])
+    xa_acr_st_expect_audit_err("node-listen", [[sym("def"), sym("f"), None, [sym("!net"), sym("!actors")], [sym("node-listen"), 1, 9000]]])
+    xa_acr_st_expect_audit_err("read-line", [[sym("def"), sym("f"), None, [sym("!io")], [sym("read-line")]]])
+    xa_acr_st_expect_audit_err("sys-exec", [[sym("def"), sym("f"), None, [sym("!exec")], [sym("sys-exec"), [sym("list"), "/bin/true"], ""]]])
+    xa_acr_st_expect_audit_err("proc-spawn", [[sym("def"), sym("f"), None, [sym("!exec")], [sym("proc-spawn"), [sym("list"), "/bin/true"]]]])
+    xa_acr_st_expect_audit_err("xa-jit-call", [
+        [
+            sym("def"),
+            sym("f"),
+            None,
+            [sym("!jit"), sym("!io"), sym("!try")],
+            [
+                sym("xa-jit-call"),
+                [sym("quote"), [[sym("def"), sym("g"), None, 1]]],
+                [sym("quote"), sym("g")],
+                None
+            ]
+        ]
+    ])
+    xa_acr_st_expect_audit_err("hclo-force", [
+        [
+            sym("def"),
+            sym("f"),
+            None,
+            [sym("!actors"), sym("!dyn")],
+            [sym("let"), [[sym("g"), sym("force")]], sym("g")]
+        ]
+    ])
+    xa_acr_st_expect_audit_err("future-macro", [[sym("def"), sym("f"), None, [sym("!actors")], [sym("future"), 42]]])
+    xa_acr_st_expect_audit_err("par-let-macro", [
+        [
+            sym("def"),
+            sym("f"),
+            None,
+            [sym("!actors")],
+            [sym("par-let"), [[sym("a"), 1], [sym("b"), 2]], [sym("+"), sym("a"), sym("b")]]
+        ]
+    ])
+    s_ok = xa_air_m4b_stage1_user([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", True, None, None)
+    r_bclo = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), ["rt_clo_pmap"], True)))
+    bad_lmod = xa_air_mk_mod(
+        "m",
+        [["d0", "sym", "rt_b_read_line"]],
+        xa_air_mod_funcs(nth(4, s_ok)),
+        xa_air_mod_attrs(nth(4, s_ok))
+    )
+    r_data = xa_try((lambda : xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, True)))
+    xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_pmap not rejected")
+    xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_read_line not rejected")
+    forms = [
+        [
+            sym("def"),
+            sym("spin-sum"),
+            [sym("n"), sym("acc")],
+            [
+                sym("if"),
+                [sym("fx<="), sym("n"), 0],
+                sym("acc"),
+                [sym("spin-sum"), [sym("fx-"), sym("n"), 1], [sym("fx+"), sym("acc"), sym("n")]]
+            ]
+        ],
+        [
+            sym("def"),
+            sym("nested-loop"),
+            [sym("i"), sym("j"), sym("acc")],
+            [
+                sym("if"),
+                [sym("fx<="), sym("i"), 0],
+                sym("acc"),
+                [
+                    sym("if"),
+                    [sym("fx<="), sym("j"), 0],
+                    [sym("nested-loop"), [sym("fx-"), sym("i"), 1], 5, sym("acc")],
+                    [
+                        sym("nested-loop"),
+                        sym("i"),
+                        [sym("fx-"), sym("j"), 1],
+                        [sym("fx+"), sym("acc"), [sym("fx+"), sym("i"), sym("j")]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("def"),
+            sym("two-switches"),
+            [sym("x"), sym("y")],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("a"),
+                        [sym("case"), sym("x"), [0, 10], [1, 20], [2, 30], [3, 40], [4, 50], [5, 60], [sym("else"), 99]]
+                    ],
+                    [
+                        sym("b"),
+                        [sym("case"), sym("y"), [0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [sym("else"), 7]]
+                    ]
+                ],
+                [sym("fx+"), sym("a"), sym("b")]
+            ]
+        ],
+        [
+            sym("def"),
+            sym("make-adder"),
+            [sym("k")],
+            [sym("lambda"), [sym("x")], [sym("fx+"), sym("x"), sym("k")]]
+        ],
+        [
+            sym("def"),
+            sym("ping"),
+            [sym("n")],
+            [sym("if"), [sym("fx<="), sym("n"), 0], 0, [sym("pong"), [sym("fx-"), sym("n"), 1]]]
+        ],
+        [
+            sym("def"),
+            sym("pong"),
+            [sym("n")],
+            [sym("if"), [sym("fx<="), sym("n"), 0], 1, [sym("ping"), [sym("fx-"), sym("n"), 1]]]
+        ],
+        [
+            sym("def"),
+            sym("try-demo"),
+            [sym("x")],
+            [sym("!try")],
+            [
+                sym("xa-try"),
+                [
+                    sym("lambda"),
+                    None,
+                    [sym("if"), [sym("fx="), sym("x"), 0], [sym("error"), "boom"], [sym("fx+"), sym("x"), 1]]
+                ]
+            ]
+        ],
+        [
+            sym("def"),
+            sym("actor-demo"),
+            [sym("target")],
+            [sym("!actors"), sym("!dyn")],
+            [
+                sym("let*"),
+                [
+                    [sym("me"), [sym("self")]],
+                    [
+                        sym("child"),
+                        [
+                            sym("spawn"),
+                            [sym("lambda"), [sym("a"), sym("b")], [sym("fx+"), sym("a"), sym("b")]],
+                            [sym("list"), 1, 2]
+                        ]
+                    ],
+                    [sym("mon"), [sym("monitor"), sym("child")]],
+                    [sym("t1"), [sym("recv-timeout"), 10]],
+                    [sym("m1"), [sym("recv")]],
+                    [
+                        sym("m2"),
+                        [
+                            sym("recv-match"),
+                            [[sym("list"), [sym("quote"), sym("ok")], sym("v")], sym("v")],
+                            [sym("after"), 5, [sym("quote"), sym("to")]]
+                        ]
+                    ],
+                    [
+                        sym("clos"),
+                        [
+                            sym("list"),
+                            sym("self"),
+                            sym("spawn"),
+                            sym("send"),
+                            sym("recv"),
+                            sym("recv-timeout"),
+                            sym("monitor"),
+                            sym("car")
+                        ]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("null"), sym("target")],
+                    [sym("list"), sym("me"), sym("child"), sym("mon"), sym("t1"), sym("m1"), sym("m2"), sym("clos")],
+                    [sym("send"), sym("target"), sym("m2")]
+                ]
+            ]
+        ]
+    ]
+    s1 = xa_air_m4b_stage1_user(forms, "all", True, None, None)
+    fn_lbl_map = xa_acr_st_add_acr_bclos(nth(1, s1))
+    cmod0b = nth(2, s1)
+    data_map = nth(3, s1)
+    lmod0 = nth(4, s1)
+    bclo0 = nth(6, s1)
+    coop_r = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo0, None)
+    coop_stats = nth(2, coop_r)
+    pre_r = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo0, True)
+    lmod_new = nth(0, pre_r)
+    bclo_new = nth(1, pre_r)
+    stats = nth(2, pre_r)
+    scan = xa_acr_st_scan_mod(xa_air_mod_funcs(lmod_new), {}, {})
+    rt_seen = head(scan)
+    clo_seen = tail(scan)
+    xa_acr_st_assert(al_bool(al_num_eq(nth(2, coop_stats), 0)), "coop mode should insert 0 polls")
+    xa_acr_st_assert(al_bool((nth(1, coop_stats) > 0)), "coop mode should rewrite actor ops")
+    xa_acr_st_assert(al_bool((nth(0, stats) > 0)), "expected non-zero function count")
+    xa_acr_st_assert(al_bool((nth(1, stats) >= 12)), "expected actor call + closure rewrites")
+    xa_acr_st_assert(al_bool((nth(2, stats) > 0)), "expected preemption polls inserted")
+    xa_acr_st_assert(xa_acr_st_no_stock_actor_bclos(bclo_new), "stock actor rt_clo_* leaked into bclo-refs-new")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_self", rt_seen)))), "rt_b_self not rewritten")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_spawn", rt_seen)))), "rt_b_spawn not rewritten")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_send", rt_seen)))), "rt_b_send not rewritten")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_recv", rt_seen)))), "rt_b_recv not rewritten")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_recv_timeout", rt_seen)))), "rt_b_recv_timeout not rewritten")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_recv_mbox_raw", rt_seen)))), "rt_b_recv_mbox_raw not rewritten")
+    xa_acr_st_assert(al_bool((not al_truthy(xa_sb_has_p("rt_b_monitor", rt_seen)))), "rt_b_monitor not rewritten")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_self", rt_seen), "missing rt_acr_self")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_spawn", rt_seen), "missing rt_acr_spawn")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_send", rt_seen), "missing rt_acr_send")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv", rt_seen), "missing rt_acr_recv")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv_timeout", rt_seen), "missing rt_acr_recv_timeout")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_recv_mbox_raw", rt_seen), "missing rt_acr_recv_mbox_raw")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_monitor", rt_seen), "missing rt_acr_monitor")
+    xa_acr_st_assert(xa_sb_has_p("rt_acr_poll", rt_seen), "missing rt_acr_poll")
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_self", clo_seen), "missing __acr_b_self")
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_spawn", clo_seen), "missing __acr_b_spawn")
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_send", clo_seen), "missing __acr_b_send")
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_recv", clo_seen), "missing __acr_b_recv")
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_recv_timeout", clo_seen), "missing __acr_b_recv_timeout")
+    xa_acr_st_assert(xa_sb_has_p("__acr_b_monitor", clo_seen), "missing __acr_b_monitor")
+    cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(lmod_new), fn_lbl_map, data_map, cmod0b, 0, 0)
+    s1_o2 = xa_air_m4b_stage1_user(forms, "all", True, None, True)
+    pre_o2 = xa_acr_audit_and_rewrite_mod(nth(4, s1_o2), nth(2, s1_o2), nth(6, s1_o2), True)
+    cv_o2 = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, pre_o2)), xa_acr_st_add_acr_bclos(nth(1, s1_o2)), nth(3, s1_o2), nth(2, s1_o2), 0, 0)
+    xa_acr_st_assert(al_bool((head(cv_o2) > 0)), "-O2 compile-and-verify returned 0 funcs")
+    ptr_fn = xa_air_opt_rebuild_fn(
+        xa_air_mk_fn("ptr_hdr_bad", [["p", "ptr", None]], ["val"], 0, 0, None, None, None, None, None),
+        xa_air_list_to_vec(
+            [
+                xa_air_mk_blk(
+                    0,
+                    "entry",
+                    [["p", "ptr", None]],
+                    [],
+                    xa_air_mk_term("jump", [[sym("blk-ref"), "hdr", [[sym("var"), "p"]]]], None, None),
+                    None
+                ),
+                xa_air_mk_blk(
+                    1,
+                    "hdr",
+                    [["q", "ptr", None]],
+                    [],
+                    xa_air_mk_term("jump", [[sym("blk-ref"), "hdr", [[sym("var"), "q"]]]], None, None),
+                    None
+                )
+            ]
+        )
+    )
+    ptr_mod = xa_air_mk_mod("ptr_bad", None, [ptr_fn], None)
+    ptr_r = xa_try((lambda : xa_acr_audit_and_rewrite_mod(ptr_mod, None, None, True)))
+    xa_acr_st_assert(al_eq(al_at(ptr_r, 0), sym("err")), "cycle header with raw ptr param was not rejected")
+    xa_acr_st_expect_cfg_err("poll-free-loop-after-entry", "mut_loop", [
+        [0, "xfn_mut_loop"],
+        [18, 5],
+        [9, "rt_acr_poll"],
+        [0, ".Lhdr"],
+        [12, 7, 8],
+        [10, 7, 0],
+        [5, "ne", ".Lhdr"],
+        [19, 5],
+        [21]
+    ])
+    xa_acr_st_expect_cfg_err("poll-free-entry-loop", "mut_entry_loop", [[0, "xfn_mut_el"], [12, 7, 8], [5, "ne", "xfn_mut_el"], [21]])
+    xa_acr_st_expect_cfg_err("unpolled-ext-tail-jmp", "mut_tail", [[0, "xfn_mut_tail"], [7, "xfn_other"]])
+    xa_acr_st_expect_cfg_err("unpolled-indirect-jmp-r", "mut_ind", [[0, "xfn_mut_ind"], [2, 11, 10, 4], [60, 11]])
+    xa_acr_st_expect_cfg_err("spoofed-jtbl-clobbered-reg", "mut_spoof", [[0, "xfn_mut_spoof"], [15, 11, "xjtbl_0"], [2, 11, 10, 4], [60, 11], [0, "xjta_0"], [21]])
+    xa_acr_st_expect_cfg_err("backedge-lands-after-poll", "mut_after_poll", [[0, "xfn_mut_ap"], [9, "rt_acr_poll"], [0, ".Lafter"], [11, 7, 8], [7, ".Lafter"]])
+    return ("acr-pass-selftest ok: funcs=" + str(head(cv)) + " rewrites=" + str(nth(1, stats)) + " polls=" + str(nth(2, stats)) + " max_nonpoll=" + str(tail(cv)))
+

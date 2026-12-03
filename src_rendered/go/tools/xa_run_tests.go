@@ -1321,7 +1321,7 @@ func xrtStage0VmSelftest(repoRoot any, ccCmd any, augPath any) any {
 	}
 }
 
-// Canonical ordered list of the 23 compiler modules matching Makefile COMPILER_MODULES.
+// Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
 func xrtCompilerModules() any {
 	return []any{
 		"src/xa_ir_asm.aln",
@@ -1347,6 +1347,16 @@ func xrtCompilerModules() any {
 		"src/xa_comp_analysis.aln",
 		"src/xa_comp_expr.aln",
 		"src/xa_comp_mod.aln",
+		"src/xa_acr_driver.aln",
+		"src/xa_acr_x64_switch.aln",
+		"src/xa_acr_a64_switch.aln",
+		"src/xa_acr_links.aln",
+		"src/xa_acr_runtime.aln",
+		"src/xa_acr_dirty_io.aln",
+		"src/xa_acr_reactor.aln",
+		"src/xa_acr_pass.aln",
+		"src/xa_acr_compile.aln",
+		"src/xa_acr_compile_a64.aln",
 	}
 }
 
@@ -1437,7 +1447,7 @@ func xrtAssembleAtomicityCheck(repoRoot any, makeCmd any, augPath any) any {
 		alienBin := sh.pathJoin(repoRoot, "build/alien")
 		out := sh.pathJoin(d, "src/xa_compiler_all.aln")
 		expected := sh.pathJoin(d, "expected")
-		last := sh.pathJoin(d, "src/xa_comp_mod.aln")
+		last := sh.pathJoin(d, "src/xa_acr_compile_a64.aln")
 		lastBak := sh.pathJoin(d, "last-module")
 		oldLink := sh.pathJoin(d, "old")
 		if (!alTruthy(sysMkdir(srcDir))) {

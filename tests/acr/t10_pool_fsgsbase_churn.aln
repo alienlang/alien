@@ -1,0 +1,148 @@
+;;; tests/acr/t10_pool_fsgsbase_churn.aln -- Rapid ping-pong FSGSBASE switch and pooled spawn/exit churn test
+;;; Run: /tmp/t10 [-- <hops> [<spawns>]]  (defaults: hops=50000, spawns=20000)
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t10 FAIL: " label))))
+
+;; Parse optional positive integer positional arg at idx, or return fallback.
+(def- parse-arg-or ((args (list str)) (idx i64) (fallback i64)) -> i64
+  (if (fx< (length args) (fx+ idx 1))
+    fallback
+    (let ((v (int (nth idx args))))
+      (if (fx> v 0) v fallback))))
+
+;; Format an integer hundredths value (e.g. 425 -> "4.25") without floating-point dependencies.
+(def- fmt-x100 ((x100 i64)) -> str
+  (let* ((whole (/ x100 100))
+         (frac (mod x100 100))
+         (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+    (cat (str whole) "." fstr)))
+
+;; Green pong actor receiving an integer token and echoing token+1 back to peer for rem rounds.
+(def- pong-loop ((peer pid) (rem i64)) !actors
+  (if (fx<= rem 0)
+    nil
+    (let ((tok (recv)))
+      (send peer (fx+ tok 1))
+      (pong-loop peer (fx- rem 1)))))
+
+;; Entry point for green pong actor waiting for setup message (peer . rounds).
+(def- pong-actor () !actors
+  (let ((cfg (recv)))
+    (pong-loop (car cfg) (cdr cfg))))
+
+;; Execute rounds ping-pong exchanges with pong-pid, verifying token increments by 2 each round.
+(def- ping-loop ((pong-pid pid) (rem i64) (tok i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    tok
+    (progn
+      (send pong-pid tok)
+      (let ((rep (recv)))
+        (if (not (fx= rep (fx+ tok 1)))
+          (error (cat "t10 FAIL: ping-pong expected " (str (fx+ tok 1)) " got " (str rep)))
+          (ping-loop pong-pid (fx- rem 1) (fx+ rep 1)))))))
+
+;; Green ping driver actor timing Phase 1 pure green-to-green ping-pong hops.
+(def- ping-driver ((parent pid) (rounds i64)) (!io !actors)
+  (let* ((me (self))
+         (pong (spawn pong-actor nil))
+         (_cfg (send pong (cons me rounds)))
+         (t0 (sys-time-ns))
+         (final-tok (ping-loop pong rounds 0))
+         (t1 (sys-time-ns))
+         (dt-ns (if (> t1 t0) (- t1 t0) 1)))
+    (send parent (list 'phase1-done final-tok dt-ns))))
+
+;; Short-lived worker actor computing a deterministic value from id, replying to parent, and exiting.
+(def- churn-worker ((parent pid) (id i64)) !actors
+  (send parent (list 'val id (fx+ (fx* id 3) 7))))
+
+;; Spawn and monitor k short-lived churn workers starting at next-id.
+(def- spawn-churn-batch ((parent pid) (next-id i64) (k i64)) !actors
+  (if (fx<= k 0)
+    nil
+    (let ((p (spawn churn-worker (list parent next-id))))
+      (monitor p)
+      (spawn-churn-batch parent (fx+ next-id 1) (fx- k 1)))))
+
+;; Collect val replies and monitor down notices for one churn batch, accumulating checksum.
+(def- collect-churn-batch ((rem-vals i64) (rem-downs i64) (acc i64)) -> i64 !actors
+  (if (and (fx<= rem-vals 0) (fx<= rem-downs 0))
+    acc
+    (let ((r (recv-timeout 30000)))
+      (if (null r)
+        (error (cat "t10 FAIL: churn timed out rem_vals=" (str rem-vals) " rem_downs=" (str rem-downs)))
+        (let ((m (cdr r)))
+          (cond
+            ((and (pairp m) (eq (nth 0 m) 'val))
+             (collect-churn-batch (fx- rem-vals 1) rem-downs (+ acc (nth 2 m))))
+            ((and (pairp m) (eq (nth 0 m) 'down))
+             (let ((reason (nth 2 m)))
+               (if (or (eq reason 'normal) (eq reason 'noproc))
+                 (collect-churn-batch rem-vals (fx- rem-downs 1) acc)
+                 (error (cat "t10 FAIL: churn worker abnormal exit: " (format-sexp m))))))
+            (t
+             (error (cat "t10 FAIL: unexpected churn message: " (format-sexp m))))))))))
+
+;; Execute total short-lived spawn/reply/exit cycles in small batches to exercise stack+TC freelist pooling.
+(def- run-churn-waves ((parent pid) (done i64) (total i64) (batch-sz i64) (acc i64)) -> i64 !actors
+  (if (fx>= done total)
+    acc
+    (let* ((rem (fx- total done))
+           (k (if (fx< rem batch-sz) rem batch-sz)))
+      (spawn-churn-batch parent done k)
+      (let ((acc2 (collect-churn-batch k k acc)))
+        (run-churn-waves parent (fx+ done k) total batch-sz acc2)))))
+
+;; Green driver actor timing Phase 2 batched spawn/exit churn on the ACR scheduler.
+(def- churn-driver ((parent pid) (spawns i64) (batch-sz i64)) (!io !actors)
+  (let* ((me (self))
+         (t0 (sys-time-ns))
+         (chk (run-churn-waves me 0 spawns batch-sz 0))
+         (t1 (sys-time-ns))
+         (dt-ns (if (> t1 t0) (- t1 t0) 1)))
+    (send parent (list 'phase2-done chk dt-ns))))
+
+;; Compute exact expected arithmetic sum of (3*id + 7) for id in 0..n-1.
+(def- expected-churn-sum ((n i64)) -> i64
+  (+ (/ (* 3 (* n (- n 1))) 2) (* 7 n)))
+
+;; Entry point running Phase 1 (50k ping-pong hops) and Phase 2 (20k pooled churn actors).
+(def xa-cli-main () (!io !actors)
+  (let* ((args (cli-args))
+         (hops-arg (parse-arg-or args 0 50000))
+         (spawns (parse-arg-or args 1 20000))
+         (rounds (let ((r (/ hops-arg 2))) (if (fx> r 0) r 1)))
+         (total-hops (* rounds 2))
+         (batch-sz 8)
+         (me (self))
+         ;; Phase 1: rapid ping-pong context-switch hops between 2 green actors.
+         (_p1 (spawn ping-driver (list me rounds)))
+         (r1 (recv-timeout 30000)))
+    (assert-ok "phase1-received" (and (pairp r1) (pairp (cdr r1)) (eq (nth 0 (cdr r1)) 'phase1-done)))
+    (let* ((got-hops (nth 1 (cdr r1)))
+           (p1-ns (nth 2 (cdr r1)))
+           (p1-ms (/ p1-ns 1000000))
+           (hops-ns-op (/ p1-ns total-hops)))
+      (assert-ok "phase1-exact-hops" (= got-hops total-hops))
+      ;; Phase 2: batched short-lived actor spawn/reply/exit churn with monitor reap confirmation.
+      (spawn churn-driver (list me spawns batch-sz))
+      (let ((r2 (recv-timeout 60000)))
+        (assert-ok "phase2-received" (and (pairp r2) (pairp (cdr r2)) (eq (nth 0 (cdr r2)) 'phase2-done)))
+        (let* ((got-chk (nth 1 (cdr r2)))
+               (p2-ns (nth 2 (cdr r2)))
+               (p2-ms (/ p2-ns 1000000))
+               (exp-chk (expected-churn-sum spawns))
+               (churn-us-x100 (/ p2-ns (* spawns 10))))
+          (assert-ok "phase2-exact-checksum" (= got-chk exp-chk))
+          (print (cat "PASS t10_pool_fsgsbase_churn: hops=" (str total-hops)
+                      " hops_ms=" (str p1-ms)
+                      " hops_ns_per_op=" (str hops-ns-op)
+                      " spawns=" (str spawns)
+                      " churn_ms=" (str p2-ms)
+                      " churn_us_per_actor=" (fmt-x100 churn-us-x100)
+                      " checksum=" (str got-chk)))
+          0)))))
